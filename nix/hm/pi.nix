@@ -604,11 +604,12 @@ in
       description = "Load the additive pi-claude-code-subagents backend alongside the managed Claude Code provider and ponygirls-subagents.";
     };
 
-    smind.hm.dev.llm.pi.archeologist = lib.mapAttrs (_: description: lib.mkOption {
+    smind.hm.dev.llm.pi.archeologist = lib.mapAttrs (name: description: lib.mkOption {
       type = lib.types.bool;
-      default = false;
+      default = name != "enabled";
       inherit description;
     }) {
+      enabled = "Enable Archeologist automatic instruction discovery and its editor badge.";
       mainNested = "Discover nested instructions after successful main-session file access.";
       nested = "Discover nested instructions after successful subagent file access.";
       worktree = "Load instructions in the subagent checkout and allow named local instruction files.";

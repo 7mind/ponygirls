@@ -7,10 +7,14 @@ import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import test from "node:test";
-import { SessionManager } from "@earendil-works/pi-coding-agent";
+import { createAgentSession, createEventBus, DefaultResourceLoader, SessionManager } from "@earendil-works/pi-coding-agent";
+import { closeOpenAICodexWebSocketSessions, stream as streamCodex } from "@earendil-works/pi-ai/api/openai-codex-responses";
+import type { Model } from "@earendil-works/pi-ai";
+import { normalizeContext } from "@earendil-works/pi-ai/utils/transcript";
+import { requestAdmission } from "../../context-rules/bridge.ts";
 
 const extension = fileURLToPath(new URL("../index.ts", import.meta.url));
-const cases = ["direct", "codemode", "codemode-replaced", "direct-replaced", "direct-final-error", "codemode-final-error", "codemode-caught-error", "disabled", "blocked", "abort", "override"] as const;
+const cases = ["direct", "progressive", "codemode", "codemode-replaced", "direct-replaced", "direct-final-error", "codemode-final-error", "codemode-caught-error", "disabled", "disabled-mid-batch", "enabled-mid-response", "codemode-enabled-mid-script", "blocked", "abort", "override"] as const;
 for (const mode of cases) test(`standalone model requests: ${mode}`, async t => {
   const root = mkdtempSync(join(tmpdir(), "archeologist-")), cwd = join(root, 'project &<"\t'), agent = join(root, "agent");
   t.after(() => rmSync(root, { recursive: true, force: true }));
@@ -25,10 +29,28 @@ for (const mode of cases) test(`standalone model requests: ${mode}`, async t => 
   symlinkSync(join(cwd, "section"), join(cwd, "alias"));
   const code = mode.startsWith("codemode");
   write(join(agent, "settings.json"), { codemode: { mode: mode.endsWith("error") ? "on" : "only" }, retry: { enabled: false } });
-  if (mode !== "disabled") write(join(agent, "archeologist.json"), { version: 1, mainNested: true });
+  const enabledMidTurn = mode === "enabled-mid-response" || mode === "codemode-enabled-mid-script";
+  write(join(agent, "archeologist.json"), { version: 1, ...(mode === "disabled" || enabledMidTurn ? {} : { enabled: true }), mainNested: true });
+  if (mode === "codemode-enabled-mid-script") write(join(cwd, "unused/probe"), { number: 73 });
   if (mode.endsWith("-replaced")) write(join(cwd, "other/probe"), { number: 73 });
   const hook = join(root, "late.ts");
   const hooks: Record<string, string> = {
+    "disabled-mid-batch": `pi.on("tool_result", () => {
+      pi.sendUserMessage("/archeologist off", { expandPromptTemplates: true });
+      pi.sendUserMessage("/archeologist on", { expandPromptTemplates: true });
+    });`,
+    "enabled-mid-response": `pi.on("after_provider_response", (e, ctx) => {
+      if (e.headers["x-fixture-activate"] !== "1") return;
+      pi.sendUserMessage("/archeologist on", { expandPromptTemplates: true });
+      if (!ctx.sessionManager.getEntries().some(e => e.customType === "archeologist.preferences" && e.data.values.enabled)) {
+        throw new Error("The enable command did not complete before consuming the response");
+      }
+    });`,
+    "codemode-enabled-mid-script": `pi.on("tool_execution_end", e => {
+      if (e.toolName === "read" && e.parentToolCallId && e.toolCallId.endsWith("/1")) {
+        pi.sendUserMessage("/archeologist on", { expandPromptTemplates: true });
+      }
+    });`,
     blocked: 'pi.on("tool_call", () => ({ block:true, reason:"fixture" }));',
     abort: 'pi.on("tool_execution_end", (_e,ctx) => ctx.abort());',
     override: 'pi.registerTool({name:"read",description:"replacement",label:"Replacement",parameters:Type.Object({path:Type.String()}), execute:async()=>({content:[{type:"text",text:"override success"}],details:{}})});',
@@ -47,13 +69,17 @@ for (const mode of cases) test(`standalone model requests: ${mode}`, async t => 
     const { messages } = JSON.parse(Buffer.concat(parts).toString());
     requests.push(JSON.stringify(messages));
     toolResults.push(...messages.filter((m: { role: string }) => m.role === "tool").map((m: { content: string }) => m.content));
-    const calls = code ? [call("codemode", { code: `try { return JSON.parse(await tools.read({path:"@alias/probe"})).number; } catch { return "caught inner error"; }` })]
+    const script = mode === "codemode-enabled-mid-script"
+      ? `return [JSON.parse(await tools.read({path:"unused/probe"})).number, JSON.parse(await tools.read({path:"@alias/probe"})).number];`
+      : `try { return JSON.parse(await tools.read({path:"@alias/probe"})).number; } catch { return "caught inner error"; }`;
+    const calls = code ? [call("codemode", { code: script })]
       : mode === "direct" ? [call("read", { path: "@alias/probe" }), call("write", { path: "other/created", content: "already written" }), call("read", { path: "section/probe" }), call("read", { path: "unused/missing" }), call("read", { path: "../outside/probe" }), call("bash", {command: "printf unused/probe"})]
       : [call("read", { path: "section/probe" })];
-    const first = requests.length === 1;
-    const delta = first ? { role: "assistant", tool_calls: calls.map((fn, index) => ({ index, id: `call_${index}`, type: "function", function: fn })) } : { role: "assistant", content: "complete" };
-    res.writeHead(200, { "Content-Type": "text/event-stream" });
-    for (const choice of [{ index: 0, delta, finish_reason: null }, { index: 0, delta: {}, finish_reason: first ? "tool_calls" : "stop" }]) res.write(`data: ${JSON.stringify({ id: "fixture", choices: [choice] })}\n\n`);
+    const turn = requests.length;
+    const toolCalls = turn === 1 ? calls : mode === "progressive" && turn === 2 ? [call("read", { path: "other/probe" })] : [];
+    const delta = toolCalls.length ? { role: "assistant", tool_calls: toolCalls.map((fn, index) => ({ index, id: `call_${turn}_${index}`, type: "function", function: fn })) } : { role: "assistant", content: "complete" };
+    res.writeHead(200, { "Content-Type": "text/event-stream", ...(turn === 1 && mode === "enabled-mid-response" ? { "x-fixture-activate": "1" } : {}) });
+    for (const choice of [{ index: 0, delta, finish_reason: null }, { index: 0, delta: {}, finish_reason: toolCalls.length ? "tool_calls" : "stop" }]) res.write(`data: ${JSON.stringify({ id: "fixture", choices: [choice] })}\n\n`);
     res.end("data: [DONE]\n\n");
   });
   await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve));
@@ -75,7 +101,13 @@ for (const mode of cases) test(`standalone model requests: ${mode}`, async t => 
   assert.ok(system.content.includes(`<project_instructions path="${agent}/CLAUDE.md">\nGLOBAL_STARTUP\n</project_instructions>`));
   assert.ok(system.content.includes(`<project_instructions path="${cwd}/AGENTS.md">\nNATIVE_STARTUP\n</project_instructions>`));
   assert.doesNotMatch(requests[0], /SECTION_RULE|OTHER_RULE|UNVISITED_RULE|OUTSIDE_RULE/);
-  const accepted = mode === "direct" || mode === "codemode";
+  if (enabledMidTurn) {
+    const entries = readFileSync(session, "utf8").trim().split("\n").map(line => JSON.parse(line));
+    assert.deepEqual(entries.filter(e => e.customType === "archeologist.preferences").map(e => e.data.values.enabled), [true]);
+    assert.equal(requests.length, 2, "enabling adds no model turn");
+    assert.match(toolResults.join(""), code ? /73[\s\S]*42/ : /number.*42/);
+  }
+  const accepted = mode === "direct" || mode === "codemode" || enabledMidTurn;
   const section = `<project_instructions path="${cwd}/section/AGENTS.md">\n${sectionBody}\n</project_instructions>`;
   const other = `<project_instructions path="${cwd}/other/AGENTS.md">\nOTHER_RULE\n</project_instructions>`;
   if (accepted) {
@@ -83,14 +115,34 @@ for (const mode of cases) test(`standalone model requests: ${mode}`, async t => 
     assert.equal(message.role, "user");
     assert.deepEqual(message.content, [{ type: "text", text: mode === "direct" ? `${section}\n\n${other}` : section }]);
   }
+  if (mode === "progressive") {
+    assert.equal(requests.length, 3);
+    const before = JSON.parse(requests[1]), after = JSON.parse(requests[2]);
+    assert.deepEqual(before.at(-1).content, [{ type: "text", text: section }]);
+    assert.deepEqual(after[before.length - 1], before.at(-1),
+      `Previous request ended in ${before.at(-1).role} SECTION_RULE; the same slot now holds ${after[before.length - 1].role}`);
+    assert.equal(JSON.stringify(after.slice(0, before.length)), requests[1]);
+    assert.deepEqual(after.at(-1).content, [{ type: "text", text: other }]);
+    await run(["--session", session]);
+    const resumed = JSON.parse(requests[3]);
+    assert.equal(JSON.stringify(resumed.slice(0, after.length)), requests[2]);
+    assert.equal(resumed.at(-1).role, "user");
+    assert.deepEqual(resumed.at(-1).content, [{ type: "text", text: "Inspect." }]);
+    for (const request of [requests[2], requests[3]]) {
+      assert.equal(request.match(/SECTION_RULE/g)?.length, 1);
+      assert.equal(request.match(/OTHER_RULE/g)?.length, 1);
+    }
+    return;
+  }
   if (mode !== "abort") assert.equal(requests.length, 2);
   assert.equal((requests[1]?.match(/SECTION_RULE/g) ?? []).length, Number(accepted), requests[1]);
   assert.equal((requests[1]?.match(/OTHER_RULE/g) ?? []).length, Number(mode === "direct"));
   assert.doesNotMatch(requests.join(""), /UNVISITED_RULE|OUTSIDE_RULE/);
   const entries = readFileSync(session, "utf8").trim().split("\n").map(line => JSON.parse(line));
+  if (mode === "disabled-mid-batch") assert.deepEqual(entries.filter(e => e.customType === "archeologist.preferences").map(e => e.data.values.enabled), [false, true]);
   const deltas = entries.filter(e => e.customType === "archeologist.nested");
   assert.equal(deltas.length, Number(accepted));
-  assert.deepEqual(deltas.flatMap(e => e.data.files.map((f: { content: string }) => f.content)), mode === "direct" ? [sectionBody, "OTHER_RULE"] : mode === "codemode" ? [sectionBody] : []);
+  assert.deepEqual(deltas.flatMap(e => e.data.files.map((f: { content: string }) => f.content)), mode === "direct" ? [sectionBody, "OTHER_RULE"] : accepted ? [sectionBody] : []);
   if (code) { assert.match(toolResults.join(""), mode === "codemode-caught-error" ? /Script completed[\s\S]*caught inner error/ : /Script completed[\s\S]*42/); }
   if (mode.endsWith("-replaced")) {
     assert.equal(JSON.parse(readFileSync(join(cwd, "section/probe"), "utf8")).number, 73);
@@ -107,22 +159,124 @@ for (const mode of cases) test(`standalone model requests: ${mode}`, async t => 
   if (mode === "direct") {
     assert.equal(readFileSync(join(cwd, "other/created"), "utf8"), "already written");
     writeFileSync(join(cwd, "section/AGENTS.md"), "CHANGED_AFTER_ACCESS");
-    const manager = SessionManager.open(session);
-    manager.appendCompaction("FIXTURE_COMPACTED", null, 100);
+    const instructions = { role: "user", content: [{ type: "text", text: `${section}\n\n${other}` }] };
+    const firstUser = entries.find(e => e.type === "message" && e.message.role === "user");
+    SessionManager.open(session).appendCompaction("RETAINED_CONTEXT", firstUser.id, 100);
     await run(["--session", session]);
-    assert.match(requests.at(-1)!, /FIXTURE_COMPACTED/);
-    assert.doesNotMatch(requests.at(-1)!, /already written/);
-    assert.deepEqual(JSON.parse(requests.at(-1)!).at(-1).content, [{ type: "text", text: `${section}\n\n${other}` }]);
+    const retained = JSON.parse(requests.at(-1)!);
+    assert.match(JSON.stringify(retained[1]), /RETAINED_CONTEXT/);
+    const original = JSON.parse(requests[1]);
+    assert.deepEqual(retained.slice(2, original.length + 1), original.slice(1));
+    assert.deepEqual(retained.filter((m: unknown) => /SECTION_RULE/.test(JSON.stringify(m))), [instructions]);
     assert.doesNotMatch(requests.at(-1)!, /CHANGED_AFTER_ACCESS/);
+    SessionManager.open(session).appendCompaction("FIXTURE_COMPACTED", null, 100);
+    await run(["--session", session]);
+    const compacted = JSON.parse(requests.at(-1)!);
+    assert.match(JSON.stringify(compacted[1]), /FIXTURE_COMPACTED/);
+    assert.deepEqual(compacted[2], instructions);
+    assert.doesNotMatch(requests.at(-1)!, /already written|CHANGED_AFTER_ACCESS/);
+    await run(["--session", session]);
+    assert.deepEqual(JSON.parse(requests.at(-1)!).slice(0, compacted.length), compacted);
     await run(["--fork", session]); assert.doesNotMatch(requests.at(-1)!, /SECTION_RULE|OTHER_RULE/);
-    write(join(agent, "archeologist.json"), { version: 1, mainNested: false });
+    write(join(agent, "archeologist.json"), { version: 1, enabled: false, mainNested: true });
     await run(["--session", session]); assert.doesNotMatch(requests.at(-1)!, /SECTION_RULE|OTHER_RULE/);
-    write(join(agent, "archeologist.json"), { version: 1, mainNested: true });
-    await run(["--session", session]); assert.match(requests.at(-1)!, /SECTION_RULE/);
+    write(join(agent, "archeologist.json"), { version: 1, enabled: true, mainNested: true });
+    await run(["--session", session]);
+    assert.deepEqual(JSON.parse(requests.at(-1)!).filter((m: unknown) => /SECTION_RULE/.test(JSON.stringify(m))), [instructions]);
     const branch = SessionManager.open(session);
-    branch.branch(entries.find(e => e.type === "message" && e.message.role === "user").id);
+    branch.branch(firstUser.id);
     branch.appendCustomEntry("tree-navigation-fixture", {});
     await run(["--session", session]); assert.doesNotMatch(requests.at(-1)!, /SECTION_RULE|OTHER_RULE/);
     await run(["--no-session"]); assert.doesNotMatch(requests.at(-1)!, /SECTION_RULE|OTHER_RULE/);
   }
+});
+
+test("Codex WebSocket continues without replaying earlier nested instructions", { timeout: 15000 }, async t => {
+  const root = mkdtempSync(join(tmpdir(), "archeologist-codex-"));
+  const cwd = join(root, "cwd"), agentDir = join(root, "agent");
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const oldAgentDir = process.env.PI_CODING_AGENT_DIR;
+  process.env.PI_CODING_AGENT_DIR = agentDir;
+  t.after(() => { if (oldAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR; else process.env.PI_CODING_AGENT_DIR = oldAgentDir; });
+  mkdirSync(agentDir);
+  writeFileSync(join(agentDir, "archeologist.json"), JSON.stringify({ version: 1, enabled: true, mainNested: true }));
+  const instructions = ["section", "other"].map(name => ({ path: join(cwd, name, "AGENTS.md"), content: `${name.toUpperCase()}_RULE` }));
+  for (const [i, name] of ["section", "other"].entries()) {
+    mkdirSync(join(cwd, name), { recursive: true });
+    writeFileSync(instructions[i].path, instructions[i].content);
+    writeFileSync(join(cwd, name, "probe"), `${name} tool result`);
+  }
+  const requests: { previous_response_id?: string; input: unknown[] }[] = [];
+  class MockWebSocket extends EventTarget {
+    static OPEN = 1;
+    readyState = MockWebSocket.OPEN;
+    constructor() { super(); queueMicrotask(() => this.dispatchEvent(new Event("open"))); }
+    send(data: string) {
+      requests.push(JSON.parse(data));
+      const turn = requests.length, id = `resp_${turn}`;
+      const item = turn <= 2 ? { type: "function_call", id: `fc_${turn}`, call_id: `call_${turn}`, name: "read", arguments: JSON.stringify({ path: `${turn === 1 ? "section" : "other"}/probe` }) }
+        : { type: "message", id: `msg_${turn}`, role: "assistant", status: "completed", content: [{ type: "output_text", text: "complete", annotations: [] }] };
+      queueMicrotask(() => {
+        for (const event of [
+          { type: "response.created", response: { id } },
+          { type: "response.output_item.done", item, output_index: 0 },
+          { type: "response.completed", response: { id, status: "completed", usage: { input_tokens: 5, output_tokens: 3, total_tokens: 8 } } },
+        ]) this.dispatchEvent(new MessageEvent("message", { data: JSON.stringify(event) }));
+      });
+    }
+    close() { this.readyState = 3; }
+  }
+  const originalSocket = globalThis.WebSocket;
+  Object.defineProperty(globalThis, "WebSocket", { value: MockWebSocket, configurable: true, writable: true });
+  t.after(() => Object.defineProperty(globalThis, "WebSocket", { value: originalSocket, configurable: true, writable: true }));
+  const model: Model<"openai-codex-responses"> = {
+    id: "fixture", name: "Fixture Codex", api: "openai-codex-responses", provider: "openai-codex", baseUrl: "http://127.0.0.1:1",
+    reasoning: false, input: ["text"], cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }, contextWindow: 200000, maxTokens: 512,
+  };
+  const sessionManager = SessionManager.inMemory(cwd), eventBus = createEventBus();
+  const sessionId = sessionManager.getSessionId();
+  const apiKey = `fixture.${Buffer.from(JSON.stringify({ "https://api.openai.com/auth": { chatgpt_account_id: "fixture" } })).toString("base64")}.fixture`;
+  writeFileSync(join(agentDir, "auth.json"), JSON.stringify({ "openai-codex": { type: "oauth", access: apiKey, refresh: "fixture", expires: Date.now() + 3600000 } }));
+  const resourceLoader = new DefaultResourceLoader({ cwd, agentDir, eventBus, additionalExtensionPaths: [extension] });
+  await resourceLoader.reload();
+  const { session } = await createAgentSession({ cwd, agentDir, model, resourceLoader, sessionManager });
+  t.after(() => { session.dispose(); closeOpenAICodexWebSocketSessions(sessionId); });
+  const admissions: unknown[] = [];
+  session.agent.streamFunction = (_model, context, options) => {
+    admissions.push(requestAdmission(eventBus, { rootSessionId: sessionId, cwd })?.mainFiles);
+    return streamCodex(model, normalizeContext(context), { signal: options?.signal, sessionId, apiKey, transport: "websocket-cached", maxRetries: 0 });
+  };
+  await session.bindExtensions({});
+  await session.prompt("First.");
+  assert.equal(requests.length, 3);
+  assert.equal(requests[0].previous_response_id, undefined);
+  assert.equal(requests[1].previous_response_id, "resp_1");
+  assert.match(JSON.stringify(requests[1].input), /SECTION_RULE/);
+  assert.doesNotMatch(JSON.stringify(requests[1].input), /OTHER_RULE/);
+  assert.equal(requests[2].previous_response_id, "resp_2");
+  assert.match(JSON.stringify(requests[2].input), /OTHER_RULE/);
+  assert.doesNotMatch(JSON.stringify(requests[2].input), /SECTION_RULE/);
+  await session.prompt("Next.");
+  assert.equal(requests[3].previous_response_id, "resp_3");
+  assert.deepEqual(requests[3].input, [{ role: "user", content: [{ type: "input_text", text: "Next." }] }]);
+  writeFileSync(instructions[0].path, "CHANGED_AFTER_ACCESS");
+  await session.reload();
+  closeOpenAICodexWebSocketSessions(sessionId);
+  await session.prompt("After reload.");
+  assert.equal(requests[4].previous_response_id, undefined);
+  const full = JSON.stringify(requests[4].input);
+  assert.equal(full.match(/SECTION_RULE/g)?.length, 1);
+  assert.equal(full.match(/OTHER_RULE/g)?.length, 1);
+  assert.doesNotMatch(full, /CHANGED_AFTER_ACCESS/);
+  const originalLeaf = sessionManager.getLeafId(); assert.ok(originalLeaf);
+  const firstUser = sessionManager.getBranch().find(entry => entry.type === "message" && entry.message.role === "user"); assert.ok(firstUser);
+  await session.navigateTree(firstUser.id, { summarize: false });
+  await session.prompt("Alternate branch.");
+  assert.equal(requests[5].previous_response_id, undefined);
+  assert.doesNotMatch(JSON.stringify(requests[5].input), /SECTION_RULE|OTHER_RULE|CHANGED_AFTER_ACCESS/);
+  await session.navigateTree(originalLeaf, { summarize: false });
+  await session.prompt("Original branch.");
+  assert.equal(requests[6].previous_response_id, undefined);
+  for (const marker of [/SECTION_RULE/g, /OTHER_RULE/g]) assert.equal(JSON.stringify(requests[6].input).match(marker)?.length, 1);
+  assert.deepEqual(admissions, [[], instructions.slice(0, 1), instructions, instructions, instructions, [], instructions]);
 });

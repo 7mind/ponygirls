@@ -4,7 +4,7 @@ import fs, { symlinkSync, readFileSync, existsSync, mkdtempSync, mkdirSync, read
 import { tmpdir } from "node:os";
 import { syncBuiltinESMExports } from "node:module";
 import { basename, join } from "node:path";
-import test from "node:test";
+import test, { type TestContext } from "node:test";
 import { DISCOVERY_OFF } from "../../context-rules/rules.ts";
 import { HostToolExecutor, type ToolJobSpec, type ToolJobResult } from "../src/sandbox.ts";
 import { defaultSupervisorPolicy } from "../src/policy.ts";
@@ -12,6 +12,98 @@ import { Supervisor } from "../src/supervisor.ts";
 import { FileRunStore } from "../src/store.ts";
 import { CtlWorker } from "./ctl-worker.ts";
 import { testGovernor } from "./fake-worker.ts";
+
+function discoveryFixture(t: TestContext) {
+  const root = mkdtempSync(join(tmpdir(), "rules-live-")), cwd = join(root, "repo");
+  for (const dir of ["first", "second"]) {
+    mkdirSync(join(cwd, dir), { recursive: true });
+    writeFileSync(join(cwd, dir, "data"), `${dir} data`);
+    writeFileSync(join(cwd, dir, "AGENTS.md"), `${dir} rule`);
+  }
+  const settings: { nested: boolean | undefined } = { nested: true };
+  const entered = Promise.withResolvers<void>(), release = Promise.withResolvers<void>();
+  const host = new class extends HostToolExecutor {
+    tracked = 0;
+    lookups = 0;
+    pause = false;
+    override async exec(spec: ToolJobSpec): Promise<ToolJobResult> {
+      if (spec.trackAccess) this.tracked++;
+      if (!spec.argv.includes("--input-type=commonjs")) return super.exec(spec);
+      this.lookups++;
+      const result = await super.exec(spec);
+      if (this.pause) { entered.resolve(); await release.promise; }
+      return result;
+    }
+  }();
+  const workers: CtlWorker[] = [];
+  const sup = new Supervisor({ rootId: "live", rootDir: join(root, "store"), policy: { ...defaultSupervisorPolicy(), maxDepth: 2, nesting: true }, governor: () => ({ ...testGovernor(), cwd }), discovery: () => settings.nested === undefined ? undefined : ({ grants: { ...DISCOVERY_OFF, parent: true, nested: settings.nested }, mainFiles: [] }), executors: { host, sandbox: host }, workerFactory: o => { const worker = new CtlWorker(o.agentId); workers.push(worker); return worker; } });
+  t.after(async () => { release.resolve(); try { await sup.shutdown(); } finally { rmSync(root, { recursive: true, force: true }); } });
+  const spawn = () => sup.spawn("governor", { profile: "reader", isolation: "none", taskName: "reader", message: "Read." }, "reader");
+  const offers = () => sup.runStore.readSince(0, 10_000).records.filter(r => r.kind === "agent.instructions_added").length;
+  return { cwd, sup, settings, host, workers, entered, release, spawn, offers };
+}
+
+for (const nested of [false, undefined]) test(`current nested admission ${nested === undefined ? "absent" : "off"} pauses an already-admitted child before tracking`, async t => {
+  const f = discoveryFixture(t);
+  await f.spawn();
+  f.settings.nested = nested;
+  assert.deepEqual(await f.workers[0].call("read", { path: "first/data" }), { content: "first data", isError: false });
+  assert.equal(f.host.tracked, 0);
+  assert.equal(f.host.lookups, 0);
+  assert.equal(f.offers(), 0);
+});
+
+test("disabling nested admission during instruction lookup withholds the result", async t => {
+  const f = discoveryFixture(t);
+  const child = await f.spawn();
+  f.host.pause = true;
+  const call = f.workers[0].call("read", { path: "first/data" });
+  assert.equal(await Promise.race([f.entered.promise.then(() => "lookup"), call.then(() => "tool result")]), "lookup");
+  f.settings.nested = false;
+  f.release.resolve();
+  assert.deepEqual(await call, { content: "first data", isError: false });
+  assert.equal(f.offers(), 0);
+  assert.deepEqual(f.sup.instructionInventory().find(row => row.agentId === child.agentId)?.paths, []);
+});
+
+test("re-enabling nested admission resumes discovery without offering already-held snapshots", async t => {
+  const f = discoveryFixture(t);
+  const child = await f.spawn();
+  const worker = f.workers[0];
+  const first = await worker.call("read", { path: "first/data" });
+  assert.equal(first.isError, false);
+  assert.match(first.content, /first rule/);
+  assert.ok("instructionRevision" in first);
+  worker.fire("instructions_accepted", { revision: first.instructionRevision });
+  const heldPaths = () => f.sup.instructionInventory().find(row => row.agentId === child.agentId)?.paths;
+  f.settings.nested = false;
+  assert.deepEqual(await worker.call("read", { path: "second/data" }), { content: "second data", isError: false });
+  assert.deepEqual(heldPaths(), [join(f.cwd, "first/AGENTS.md")]);
+  f.settings.nested = true;
+  assert.deepEqual(await worker.call("read", { path: "first/data" }), { content: "first data", isError: false });
+  const second = await worker.call("read", { path: "second/data" });
+  assert.equal(second.isError, false);
+  assert.match(second.content, /second rule/);
+  assert.ok("instructionRevision" in second);
+  assert.equal(f.offers(), 2);
+});
+
+test("enabling root nested discovery cannot widen a denied child or its descendants", async t => {
+  const f = discoveryFixture(t);
+  f.settings.nested = false;
+  await f.spawn();
+  f.settings.nested = true;
+  const owner = f.workers[0];
+  const spawn = await owner.call("spawn_agent", { task_name: "grandchild", message: "Read.", profile: "reader", isolation: "none" });
+  assert.equal(spawn.isError, false, spawn.content);
+  assert.equal(f.workers.length, 2);
+  for (const worker of f.workers) {
+    assert.deepEqual(await worker.call("read", { path: "first/data" }), { content: "first data", isError: false });
+  }
+  assert.equal(f.host.tracked, 0);
+  assert.equal(f.host.lookups, 0);
+  assert.equal(f.offers(), 0);
+});
 
 class DelayedLookup extends HostToolExecutor {
   armed = true;

@@ -2,29 +2,86 @@ import { execFile } from "node:child_process";
 import { realpathSync, statSync } from "node:fs";
 import { dirname } from "node:path";
 import { fileURLToPath } from "node:url";
+import { isDeepStrictEqual } from "node:util";
 import {
   PROJECT_CONTEXT_FILE_NAMES, resolveReadPath, resolveToCwd,
-  type ExtensionAPI, type ExtensionContext, type ToolExecutionEndEvent, type ToolExecutionStartEvent, type ToolResultEvent,
+  type ContextWithSystemEvent, type ExtensionAPI, type ExtensionContext, type ToolExecutionEndEvent, type ToolExecutionStartEvent, type ToolResultEvent,
 } from "@earendil-works/pi-coding-agent";
-import { directoryIdentity, type AccessDirectory, type ContextFile } from "../context-rules/rules.ts";
+import { directoryIdentity, renderProjectContextFile, type AccessDirectory, type ContextFile } from "../context-rules/rules.ts";
 
 export const SNAPSHOTS = "archeologist.nested";
 const LIMIT = 128 * 1024;
 const READER = fileURLToPath(new URL("../context-rules/instruction-reader.cjs", import.meta.url));
 const PATH_TOOLS = new Set(["read", "write", "edit", "grep", "find", "ls"]);
 
-export function nestedFiles(ctx: ExtensionContext, base: readonly ContextFile[]): ContextFile[] {
+interface SnapshotBatch { id: string; timestamp: number; files: ContextFile[] }
+
+function snapshotBatches(ctx: ExtensionContext, base: readonly ContextFile[]): SnapshotBatch[] {
   const seen = new Set(base.map(f => f.path));
-  const result: ContextFile[] = [];
+  const batches: SnapshotBatch[] = [];
+  const sessionId = ctx.sessionManager.getSessionId();
   for (const entry of ctx.sessionManager.getBranch()) {
     if (entry.type !== "custom" || entry.customType !== SNAPSHOTS) continue;
     const data = entry.data as { sessionId: string; cwd: string; files: ContextFile[] };
-    if (data.sessionId !== ctx.sessionManager.getSessionId() || data.cwd !== ctx.cwd) continue;
+    if (data.sessionId !== sessionId || data.cwd !== ctx.cwd) continue;
+    const files: ContextFile[] = [];
     for (const file of data.files) {
-      if (!seen.has(file.path)) { result.push(file); seen.add(file.path); }
+      if (!seen.has(file.path)) { files.push(file); seen.add(file.path); }
     }
+    if (files.length) batches.push({ id: entry.id, timestamp: Date.parse(entry.timestamp), files });
   }
-  return result;
+  return batches;
+}
+
+export function nestedFiles(ctx: ExtensionContext, base: readonly ContextFile[]): ContextFile[] {
+  return snapshotBatches(ctx, base).flatMap(batch => batch.files);
+}
+
+type Message = ContextWithSystemEvent["messages"][number];
+
+function anchorKey(message: Message): string {
+  const key = `${message.role}:${message.timestamp}`;
+  return message.role === "toolResult" ? `${key}:${message.toolCallId}` : key;
+}
+
+export function projectNested(ctx: ExtensionContext, base: readonly ContextFile[], messages: Message[]) {
+  const batches = snapshotBatches(ctx, base);
+  const files = batches.flatMap(batch => batch.files);
+  if (!files.length) return { files, messages };
+
+  const positions = new Map<string, number[]>();
+  for (const [index, message] of messages.entries()) {
+    const key = anchorKey(message);
+    const indices = positions.get(key);
+    if (indices) indices.push(index);
+    else positions.set(key, [index]);
+  }
+  const { entries } = ctx.sessionManager.buildSessionProjection();
+  const kept = new Set(entries.map(entry => entry.sourceEntry.id));
+  const byId = new Map(batches.map(batch => [batch.id, batch]));
+  const inserts = new Map<number, Message[]>();
+  let position = messages[0]?.role === "system" ? 1 : 0;
+  function insert(batch: SnapshotBatch) {
+    const message: Message = {
+      role: "custom", customType: SNAPSHOTS, content: batch.files.map(renderProjectContextFile).join("\n\n"), display: false, timestamp: batch.timestamp,
+    };
+    const atPosition = inserts.get(position);
+    if (atPosition) atPosition.push(message);
+    else inserts.set(position, [message]);
+  }
+  for (const [index, entry] of entries.entries()) {
+    for (const message of entry.messages) {
+      const indices = positions.get(anchorKey(message));
+      const matched = indices?.find(i => i >= position && (indices.length === 1 || isDeepStrictEqual(message, messages[i])));
+      if (matched !== undefined) position = matched + 1;
+    }
+    if (index === 0 && entry.sourceEntry.type === "compaction") {
+      for (const batch of batches) if (!kept.has(batch.id)) insert(batch);
+    }
+    const batch = byId.get(entry.sourceEntry.id);
+    if (batch) insert(batch);
+  }
+  return { files, messages: [...messages.flatMap((message, i) => [...(inserts.get(i) ?? []), message]), ...(inserts.get(messages.length) ?? [])] };
 }
 
 function readNested(cwd: string, access: AccessDirectory, known: Set<string>, signal: AbortSignal): Promise<ContextFile[]> {
@@ -41,20 +98,36 @@ function readNested(cwd: string, access: AccessDirectory, known: Set<string>, si
 
 interface Call { name: string; parent: string | undefined; directory?: AccessDirectory; completed?: boolean }
 export class MainTurn {
-  readonly abort = new AbortController();
+  private discovery: AbortController | undefined;
   private readonly calls = new Map<string, Call>();
+  private readonly codemode = new Set<string>();
 
-  start(event: ToolExecutionStartEvent, pi: ExtensionAPI): void {
+  get discoverySignal(): AbortSignal | undefined { return this.discovery?.signal; }
+
+  cancelDiscovery(): void {
+    this.discovery?.abort();
+    this.discovery = undefined;
+    this.calls.clear();
+  }
+
+  start(event: ToolExecutionStartEvent, pi: ExtensionAPI, enabled: boolean): void {
     const { toolName: name, parentToolCallId: parent } = event;
-    if (parent !== undefined && this.calls.get(parent)?.name !== "codemode") return;
-    if (!PATH_TOOLS.has(name) && name !== "codemode") return;
+    if (!enabled) this.cancelDiscovery();
+    if (parent !== undefined && !this.codemode.has(parent)) return;
+    if (name !== "codemode" && (!enabled || !PATH_TOOLS.has(name))) return;
     const info = pi.getAllTools().find(t => t.name === name)?.sourceInfo;
-    if (info?.path === `builtin:${name}` && info.source === "builtin") this.calls.set(event.toolCallId, { name, parent });
+    if (info?.path !== `builtin:${name}` || info.source !== "builtin") return;
+    if (name === "codemode") {
+      this.codemode.add(event.toolCallId);
+    } else {
+      this.discovery ??= new AbortController();
+      this.calls.set(event.toolCallId, { name, parent });
+    }
   }
 
   stage(event: ToolResultEvent, ctx: ExtensionContext): void {
     const call = this.calls.get(event.toolCallId);
-    if (!call || call.completed || event.isError || ctx.signal?.aborted || !PATH_TOOLS.has(call.name) || event.toolName !== call.name || event.parentToolCallId !== call.parent) return;
+    if (!call || call.completed || event.isError || ctx.signal?.aborted || event.toolName !== call.name || event.parentToolCallId !== call.parent) return;
     const path = event.input.path ?? (["grep", "find", "ls"].includes(call.name) ? "." : undefined);
     if (typeof path !== "string") return;
     try {
@@ -65,14 +138,15 @@ export class MainTurn {
   }
 
   finish(event: ToolExecutionEndEvent): void {
+    if (event.toolName === "codemode") this.codemode.delete(event.toolCallId);
     const call = this.calls.get(event.toolCallId);
     if (call?.directory && !event.isError && call.name === event.toolName && call.parent === event.parentToolCallId) call.completed = true;
     else this.calls.delete(event.toolCallId);
   }
 
-  async flush(ctx: ExtensionContext, known: Set<string>): Promise<ContextFile[]> {
+  async flush(ctx: ExtensionContext, known: Set<string>, discoverySignal: AbortSignal): Promise<ContextFile[]> {
     const added: ContextFile[] = [];
-    const signal = ctx.signal ? AbortSignal.any([ctx.signal, this.abort.signal]) : this.abort.signal;
+    const signal = ctx.signal ? AbortSignal.any([ctx.signal, discoverySignal]) : discoverySignal;
     const targets = new Map([...this.calls.values()].flatMap(c => c.directory && c.completed ? [[JSON.stringify(c.directory), c.directory] as const] : []));
     for (const access of targets.values()) {
       if (signal.aborted) break;

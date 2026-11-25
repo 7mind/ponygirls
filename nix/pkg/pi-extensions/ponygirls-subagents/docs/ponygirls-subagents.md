@@ -502,10 +502,11 @@ restart, in-process journal reset, or replay of uncertain effects is performed.
   `all_context_files`) select from what the owner holds (the
   governing session: what pi loaded for its current run, observed on
   `before_agent_start`). The selection is snapshotted at spawn (128 KiB
-  ceiling) and survives reloads. With all discovery off, no AGENTS.md is
-  added automatically. `/archeologist` (optional Archeologist extension) can independently enable checkout
-  rules at startup, nested rules on file access, the direct parent’s loaded
-  project rules, and the user’s global rule. Omitting `context_files` does
+  ceiling) and survives reloads. With all discovery off, no new AGENTS.md is
+  added automatically, even for existing children. Previously delivered
+  snapshots remain with the child. The optional Archeologist extension’s master switch defaults to off.
+  When enabled, checkout rules at startup, nested rules on file access, the direct parent’s loaded
+  project rules, and the user’s global rule default to on and can be toggled independently in `/archeologist`. Omitting `context_files` does
   not suppress enabled discovery. See [Skills and context files](../README.md#skills-and-context-files).
   Children do not discover SYSTEM.md, skills, extensions, or settings packages. The governing session's other prompt
   additions (appended system prompts, extension prompt sections) are not

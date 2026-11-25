@@ -6,18 +6,24 @@ import { CONFIG_DIR_NAME, ProjectTrustStore, type ExtensionAPI, type ExtensionCo
 import { ScopedSettingsController, applyScopedSettingsChanges, readJsonPreferences, resolveScopedSettingsValues, scopedBooleanField, writeJsonPreferences, type ScopedSettingChange, type ScopedSettingsScope, type ScopedSettingsSnapshot } from "@ponygirls/pi-settings";
 import { DISCOVERY_KEYS, DISCOVERY_OFF, type Discovery } from "../context-rules/rules.ts";
 
-const KEYS = ["mainNested", ...DISCOVERY_KEYS] as const;
-type Preferences = Discovery & { mainNested: boolean };
-export const ALL_OFF: Readonly<Preferences> = Object.freeze({ mainNested: false, ...DISCOVERY_OFF });
+const KEYS = ["enabled", "mainNested", ...DISCOVERY_KEYS] as const;
+type Preferences = Discovery & { enabled: boolean; mainNested: boolean };
+const ALL_OFF: Readonly<Preferences> = Object.freeze({ enabled: false, mainNested: false, ...DISCOVERY_OFF });
+const DEFAULTS: Readonly<Preferences> = Object.freeze({ enabled: false, mainNested: true, nested: true, worktree: true, parent: true, global: true });
 const FILE = "archeologist.json";
 const ENTRY = "archeologist.preferences";
 export const discoveryFields = {
+  enabled: scopedBooleanField("Archeologist enabled", "Run automatic instruction discovery and show the editor badge."),
   mainNested: scopedBooleanField("Main: auto-discover nested AGENTS.md", "Discover instructions after successful file access below the main working directory."),
   nested: scopedBooleanField("Subagents: auto-discover nested AGENTS.md", "Discover rules when a subagent accesses a path below its working directory."),
   worktree: scopedBooleanField("Subagents: worktree AGENTS.md", "Load rules from the subagent checkout and allow explicitly named local instruction files."),
   parent: scopedBooleanField("Subagents: project AGENTS.md", "Use the direct parent's loaded project rules."),
   global: scopedBooleanField("Subagents: global AGENTS.md", "Use the Pi agent directory's instruction file."),
 };
+
+export function isMainSetting(key: string): boolean {
+  return key === "enabled" || key === "mainNested";
+}
 
 type Context = Pick<ExtensionContext, "cwd" | "sessionManager" | "isProjectTrusted">;
 function decode(raw: unknown): Partial<Preferences> {
@@ -73,14 +79,15 @@ export class InstructionPreferences {
       if (!data || typeof data.sessionId !== "string") throw new Error("Invalid Archeologist session preference");
       if (data.sessionId === targets.session) session = decode(data.values);
     }
-    return { targets, defaults: ALL_OFF, managed: read(join(this.agentDir, "archeologist-defaults.json")), global: read(targets.global), project: projectTrusted ? projectOverrides(ctx.cwd, this.agentDir) : {}, projectTrusted, session };
+    return { targets, defaults: DEFAULTS, managed: read(join(this.agentDir, "archeologist-defaults.json")), global: read(targets.global), project: projectTrusted ? projectOverrides(ctx.cwd, this.agentDir) : {}, projectTrusted, session };
   }
 
   effective(ctx: Context): Preferences {
-    return resolveScopedSettingsValues(discoveryFields, KEYS, this.snapshot(ctx), "session");
+    const configured = resolveScopedSettingsValues(discoveryFields, KEYS, this.snapshot(ctx), "session");
+    return configured.enabled ? configured : { ...ALL_OFF };
   }
 
-  controller(pi: Pick<ExtensionAPI, "appendEntry">, ctx: Context, available: () => boolean): ScopedSettingsController<Preferences> {
+  controller(pi: Pick<ExtensionAPI, "appendEntry">, ctx: Context, available: () => boolean, applied: () => void): ScopedSettingsController<Preferences> {
     return new ScopedSettingsController({
       fields: discoveryFields, order: KEYS,
       inactive: () => "",
@@ -88,10 +95,10 @@ export class InstructionPreferences {
         read: () => this.snapshot(ctx),
         apply: (scope, changes, signal) => {
           signal.throwIfAborted();
-          if (changes.some(c => c.key !== "mainNested") && !available()) throw new Error("ponygirls-subagents unavailable");
+          if (changes.some(c => !isMainSetting(c.key)) && !available()) throw new Error("ponygirls-subagents unavailable");
           this.apply(pi, ctx, scope, changes);
         },
-        applied: () => {},
+        applied,
       },
     });
   }

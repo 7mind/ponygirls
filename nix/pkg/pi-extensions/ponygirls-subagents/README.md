@@ -141,7 +141,7 @@ that category. They never enumerate a child workspace. Explicit selections
 work even when all discovery is off.
 
 With [Archeologist](../ponygirls-archeologist) loaded, `/archeologist` controls four independent AGENTS.md sources for **new**
-ordinary children. All are off by default:
+ordinary children. The Archeologist master switch is off by default, and these four choices default to on when it is enabled:
 
 | Setting | What the child receives |
 | --- | --- |
@@ -170,10 +170,13 @@ inherited text. The combined skills and rules have a 128 KiB serialized limit;
 an on-access addition must also fit half a 24,000-character tool result. A
 lookup or size failure after a successful tool does not undo the operation;
 the tool response reports the discovery error. Snapshots and discovery grants
-stay with the admitted child across follow-ups and reloads. A descendant's
-automatic discovery cannot exceed either the current settings or its direct
-parent's admitted switches. Gate and one-shot review bundles retain their
-separate, explicit review context and do not run discovery.
+stay with the admitted child across follow-ups and reloads. Turning off nested
+discovery or the Archeologist master switch, or unloading Archeologist, pauses new on-access discovery for
+existing children without removing snapshots they already received. Turning it
+back on resumes discovery only for children admitted with nested discovery.
+A descendant's automatic discovery cannot exceed either the current settings
+or its direct parent's admitted switches. Gate and one-shot review bundles
+retain their separate, explicit review context and do not run discovery.
 
 The operator pane lists paths confirmed installed by each ordinary worker,
 including explicit selections and closed agents. Missing or legacy delivery

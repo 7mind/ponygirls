@@ -4,19 +4,21 @@ import { KeybindingsManager, TUI_KEYBINDINGS, visibleWidth, type KeybindingsConf
 import { renderLayoutFrame } from "@earendil-works/pi-tui/dist/layout.js";
 import { applyScopedSettingsChanges, ScopedSettingsController, type ScopedSettingsAction, type ScopedSettingsSnapshot } from "@ponygirls/pi-settings";
 import { PLAIN_THEME } from "@ponygirls/pi-ui";
-import { ALL_OFF, discoveryFields } from "../preferences.ts";
+import { discoveryFields } from "../preferences.ts";
 import { ArcheologistPane } from "../src/pane.ts";
 import type { PaneInventory } from "../view-contract.ts";
 import type { InventoryRow } from "../../context-rules/bridge.ts";
 
 const explorer: InventoryRow = { agentId: "01234567-explorer", parentId: null, label: "explorer", state: "finished", paths: ["/shared", "/outer", "/shared"], complete: true };
 const docs: InventoryRow = { agentId: "01234567-docs", parentId: explorer.agentId, label: "docs", state: "closed", paths: ["/shared", "/nested", "/deeper"], complete: true };
-const fieldOrder = ["mainNested", "nested", "worktree", "parent", "global"] as const;
+const fieldOrder = ["enabled", "mainNested", "nested", "worktree", "parent", "global"] as const;
+
+const defaults = { enabled: false, mainNested: true, nested: true, worktree: true, parent: true, global: true };
 
 function fixture(rows: InventoryRow[] | undefined, bindings: KeybindingsConfig = {}) {
   let data: PaneInventory = { mainPaths: ["/main", "/main"], subagents: rows };
-  let store: ScopedSettingsSnapshot<typeof ALL_OFF> = { defaults: ALL_OFF, managed: {}, global: {}, project: {}, session: {}, projectTrusted: false, targets: { global: "global", project: "project", session: "session" } };
-  const settings = new ScopedSettingsController<typeof ALL_OFF>({ fields: discoveryFields, order: fieldOrder, inactive: () => "", adapter: {
+  let store: ScopedSettingsSnapshot<typeof defaults> = { defaults, managed: {}, global: {}, project: {}, session: {}, projectTrusted: false, targets: { global: "global", project: "project", session: "session" } };
+  const settings = new ScopedSettingsController<typeof defaults>({ fields: discoveryFields, order: fieldOrder, inactive: () => "", adapter: {
     read: () => store,
     apply(scope, changes) { store = { ...store, [scope]: applyScopedSettingsChanges(discoveryFields, fieldOrder, store[scope], changes) }; }, applied() {},
   } });
@@ -31,10 +33,11 @@ function fixture(rows: InventoryRow[] | undefined, bindings: KeybindingsConfig =
 
 const DOWN = "\x1b[B", UP = "\x1b[A", END = "\x1b[F", ESC = "\x1b", ENTER = "\r", SAVE = "\x13";
 
-test("the pane combines five scoped controls, current main and distinct session paths", () => {
+test("the pane combines the master switch, five scoped controls, current main and distinct session paths", () => {
   const f = fixture([docs, explorer]);
   const text = f.frame().join("\n");
-  for (const label of ["Main: auto-discover nested AGENTS.md", "Subagents: auto-discover nested AGENTS.md", "Subagents: worktree AGENTS.md", "Subagents: project AGENTS.md", "Subagents: global AGENTS.md"]) assert.ok(text.includes(label), label);
+  for (const label of ["Archeologist enabled", "Main: auto-discover nested AGENTS.md", "Subagents: auto-discover nested AGENTS.md", "Subagents: worktree AGENTS.md", "Subagents: project AGENTS.md", "Subagents: global AGENTS.md"]) assert.ok(text.includes(label), label);
+  assert.match(text, /▌ Archeologist enabled\s+inherit\s+off · default\n  Main: auto-discover nested AGENTS.md\s+inherit\s+on · default/);
   assert.match(text, /Main — current context files \(1\)\n\s+\/main/);
   assert.match(text, /Subagents: files received in this session \(4 unique\)/);
   assert.equal(text.match(/\/shared/g)?.length, 1);
@@ -43,7 +46,7 @@ test("the pane combines five scoped controls, current main and distinct session 
 
 test("a path opens its recipient; full IDs keep nested focus across refresh, and back keeps the draft and path selection", async () => {
   const f = fixture([explorer, docs], { "tui.select.confirm": "x", "tui.select.cancel": "z", "tui.select.up": "k" });
-  f.input(" ", END, ENTER);
+  f.input(DOWN, " ", END, ENTER);
   assert.match(f.frame().join("\n"), /▌ +\/deeper/);
   f.input("x");
   let text = f.frame().join("\n");
@@ -57,29 +60,30 @@ test("a path opens its recipient; full IDs keep nested focus across refresh, and
   f.input("z");
   text = f.frame().join("\n");
   assert.match(text, /▌ +\/deeper/);
-  assert.match(text, /Main: auto-discover nested AGENTS.md\s+on \*\s+on · session/);
+  assert.match(text, /Main: auto-discover nested AGENTS.md\s+off \*\s+off · session/);
   f.input(SAVE);
   await f.applied[0].run(new AbortController().signal);
-  assert.deepEqual(f.saved().session, { mainNested: true });
+  assert.deepEqual(f.saved().session, { mainNested: false });
 });
 
-test("unavailable preferences cannot be staged, inherited or saved; the main control still saves sparsely", async () => {
+test("unavailable preferences cannot be staged, inherited or saved; the master and main controls still save sparsely", async () => {
   const f = fixture(undefined);
   const text = f.frame().join("\n");
   assert.match(text, /Subagents: global AGENTS.md\s+—\s+ponygirls-subagents unavailable/);
   assert.doesNotMatch(text, /No subagent files/);
+  f.input(DOWN);
   for (let i = 0; i < 4; ++i) f.input(DOWN, " ", "r", ENTER, SAVE);
   assert.equal(f.applied.length, 0);
   f.input(END, ENTER);
   assert.doesNotMatch(f.frame().join("\n"), /Archeologist ›/);
-  f.input("\x1b[H", " ", SAVE);
+  f.input("\x1b[H", " ", DOWN, " ", SAVE);
   await f.applied[0].run(new AbortController().signal);
-  assert.deepEqual(f.saved().session, { mainNested: true });
+  assert.deepEqual(f.saved().session, { enabled: true, mainNested: false });
 });
 
 test("losing the peer with a pending subagent edit does not save that scope", () => {
   const f = fixture([]);
-  f.input(DOWN, " ");
+  f.input(DOWN, DOWN, " ");
   f.inventory(undefined);
   f.input(SAVE);
   assert.equal(f.applied.length, 0);
@@ -156,16 +160,16 @@ test("returning from a folded tree reveals the original path in a taller overvie
 test("the selected scope saves independently; inherit removes only its override", async () => {
   const f = fixture([]);
   const save = async () => { f.input(SAVE); const action = f.applied.shift(); assert.ok(action); await action.run(new AbortController().signal); };
-  f.input(" ", "\x1b[C", DOWN, " ", SAVE);
+  f.input(DOWN, " ", "\x1b[C", DOWN, " ", SAVE);
   assert.match(f.frame().join("\n"), /Project settings require a trusted project/);
   assert.equal(f.applied.length, 0);
   f.input("\x1b[C", " "); await save();
-  assert.deepEqual(f.saved().global, { nested: true });
+  assert.deepEqual(f.saved().global, { nested: false });
   assert.deepEqual(f.saved().project, {});
   assert.deepEqual(f.saved().session, {});
   f.input("\x1b[C", " "); await save();
-  assert.deepEqual(f.saved().session, { mainNested: true, nested: false });
+  assert.deepEqual(f.saved().session, { mainNested: false, nested: true });
   f.input("r"); await save();
-  assert.deepEqual(f.saved().session, { mainNested: true });
-  assert.match(f.frame().join("\n"), /Subagents: auto-discover nested AGENTS.md\s+inherit\s+on · global/);
+  assert.deepEqual(f.saved().session, { mainNested: false });
+  assert.match(f.frame().join("\n"), /Subagents: auto-discover nested AGENTS.md\s+inherit\s+off · global/);
 });

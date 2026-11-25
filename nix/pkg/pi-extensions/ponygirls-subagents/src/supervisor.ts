@@ -1967,23 +1967,25 @@ export class Supervisor implements GateHost {
   }
 
   private async nativeTool(caller: BrokerCaller, request: Parameters<ToolBroker["execute"]>[1]): Promise<Awaited<ReturnType<ToolBroker["execute"]>> & { instructionRevision?: number }> {
-    const track = this.agents.get(caller.agentId)?.record.discovery?.grants.nested === true;
+    const nestedAllowed = (record: AgentRecord | undefined) => record?.discovery?.grants.nested === true && this.opts.discovery?.()?.grants.nested === true;
+    const track = request.tool !== "bash" && nestedAllowed(this.agents.get(caller.agentId)?.record);
     const result = await this.broker.execute(caller, request, track);
     const rt = this.agents.get(caller.agentId);
-    const record = rt?.record;
     const access = result.accessDirectory;
-    if (!rt || !caller.taskRunId || caller.generation === null || !record?.discovery?.grants.nested || !access || request.tool === "bash" || result.exitCode !== 0 || result.timedOut) return result;
-    const current = () => !this.disposed && !this.suspended && !request.signal?.aborted && rt?.activeRun?.taskRunId === caller.taskRunId && rt?.activeRun?.generation === caller.generation && !rt?.activeRun?.interruptRequested;
+    if (!track || !rt || !caller.taskRunId || caller.generation === null || !access || result.exitCode !== 0 || result.timedOut) return result;
+    const { record } = rt;
+    const current = () => !this.disposed && !this.suspended && !request.signal?.aborted && rt.activeRun?.taskRunId === caller.taskRunId && rt.activeRun?.generation === caller.generation && !rt.activeRun?.interruptRequested && nestedAllowed(record);
     if (!current()) return result;
     try {
       const liveOffers = () => [...rt.pendingInstructions.values()].filter(p => p.generation === caller.generation && p.taskRunId === caller.taskRunId).flatMap(p => p.files);
       const known = [...this.heldInstructions(record).contextFiles, ...liveOffers()].map(f => f.path);
       const found = await this.broker.instructionFiles(caller, null, [], access, known);
+      if (!current()) return result;
       const held = this.heldInstructions(record);
       const outstanding = liveOffers();
       const seen = new Set([...held.contextFiles, ...outstanding].map(f => f.path));
       const files = found.filter(f => !seen.has(f.path));
-      if (!current() || files.length === 0) return result;
+      if (files.length === 0) return result;
       const prefix = files.map(renderProjectContextFile).join("\n\n");
       if (prefix.length > TOOL_RESULT_MAX / 2) throw err("PAYLOAD_TOO_LARGE", "Nested instruction text exceeds the tool response limit");
       mergeInstructions(held.skills, [...held.contextFiles, ...outstanding, ...files]);
@@ -1991,6 +1993,7 @@ export class Supervisor implements GateHost {
       rt.pendingInstructions.set(revision, { taskRunId: caller.taskRunId, generation: caller.generation, files });
       return { ...result, instructionRevision: revision, stdout: `${prefix}\n\n${result.stdout}` };
     } catch {
+      if (!nestedAllowed(record)) return result;
       return { ...result, stdout: `[Instruction discovery failed after ${request.tool} succeeded]\n${result.stdout}` };
     }
   }
