@@ -1,6 +1,7 @@
 import { Key, matchesKey, truncateToWidth, visibleWidth, wrapTextWithAnsi, type KeybindingsManager, type TuiMouseEvent } from "@earendil-works/pi-tui";
 import type { ScopedSettingsAction, ScopedSettingsPort, ScopedSettingsRow, ScopedSettingsState } from "@ponygirls/pi-settings";
 import { KEY, MARKER_WIDTH, PanelLayout, ctrlKey, fit, frameTitle, hintAt, keyHints, listRow, shortId, type KeyHint, type PanelParts, type Span, type UiTheme } from "@ponygirls/pi-ui";
+import { isMainSetting } from "../preferences.ts";
 import type { PaneInventory } from "../view-contract.ts";
 import { displayPath, displayText, incomplete, presentInventory } from "./pane-inventory.ts";
 
@@ -74,7 +75,7 @@ export class ArcheologistPane extends PanelLayout {
   }
 
   private available(row: ScopedSettingsRow): boolean {
-    return !row.inactive && (row.id === "mainNested" || this.inventory.available);
+    return !row.inactive && (isMainSetting(row.id) || this.inventory.available);
   }
 
   private targets(state: ScopedSettingsState): string[] {

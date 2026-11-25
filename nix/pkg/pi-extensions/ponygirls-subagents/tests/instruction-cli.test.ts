@@ -33,10 +33,10 @@ for (const scenario of ["implicit", "saved", "empty", "tilde"]) test(`Pi CLI AGE
   t.after(async () => { childMessages.resolve(""); server.closeAllConnections(); await new Promise<void>(resolve => server.close(() => resolve())); rmSync(dir, { recursive: true, force: true }); });
   const address = server.address(); assert.ok(address && typeof address !== "string");
   mkdirSync(join(cwd, ".pi"), { recursive: true }); mkdirSync(agent, { recursive: true });
-  write(join(cwd, ".pi", "archeologist.json"), { version: 1, global: true });
+  write(join(cwd, ".pi", "archeologist.json"), { version: 1, enabled: true, global: true, nested: false, worktree: false, parent: false });
   write(join(agent, "settings.json"), { defaultProjectTrust: "never", retry: { enabled: false }, quietStartup: true });
   if (scenario === "saved") write(join(agent, "trust.json"), { [cwd]: true });
-  if (["empty", "tilde"].includes(scenario)) write(join(agent, "archeologist.json"), { version: 1, global: true });
+  if (["empty", "tilde"].includes(scenario)) write(join(agent, "archeologist.json"), { version: 1, enabled: true, global: true, nested: false, worktree: false, parent: false });
   writeFileSync(join(agent, "AGENTS.md"), "SYNTHETIC_USER_RULE"); writeFileSync(join(cwd, "AGENTS.md"), "SYNTHETIC_CWD_RULE");
   write(join(agent, "models.json"), { providers: { fixture: { baseUrl: `http://127.0.0.1:${address.port}/v1`, apiKey: "local-fixture", api: "openai-completions", models: [{ id: "model", contextWindow: 8192, maxTokens: 128 }] } } });
   const extensions = [new URL("../index.ts", import.meta.url).pathname, new URL("../../ponygirls-archeologist/index.ts", import.meta.url).pathname];
