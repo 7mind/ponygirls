@@ -46,7 +46,7 @@ export default function archeologist(pi: ExtensionAPI): void {
 
   function refreshBadge(ctx: ExtensionContext, settings: ReturnType<InstructionPreferences["effective"]>) {
     if (ctx.mode !== "tui" || !ctx.hasUI) return;
-    const count = settings.enabled ? (settings.mainNested ? nestedFiles(ctx, base).length : 0) : undefined;
+    const count = settings.enabled ? nestedFiles(ctx, base).length : undefined;
     if (count === badgeCount) return;
     badgeCount = count;
     if (count === undefined) { ctx.ui.setWidget(COMMAND, undefined); return; }
@@ -69,7 +69,7 @@ export default function archeologist(pi: ExtensionAPI): void {
 
   function settingsApplied(ctx: ExtensionContext) {
     const settings = prefs.effective(ctx);
-    if (!settings.mainNested) { turn?.cancelDiscovery(); presented = []; }
+    if (!settings.mainNested) turn?.cancelDiscovery();
     refreshBadge(ctx, settings);
     return settings;
   }
@@ -123,7 +123,6 @@ export default function archeologist(pi: ExtensionAPI): void {
     if (!matches(ctx)) { presented = []; return; }
     const settings = prefs.effective(ctx);
     refreshBadge(ctx, settings);
-    if (!settings.mainNested) { presented = []; return; }
     const { files, messages } = projectNested(ctx, base, event.messages);
     presented = files;
     if (messages !== event.messages) return { messages };
@@ -131,8 +130,8 @@ export default function archeologist(pi: ExtensionAPI): void {
   pi.events.on(ADMISSION_CHANNEL, value => {
     const req = value as Partial<BridgeRequest<Admission>> | null;
     if (!current || !matches(current) || !req || req.rootSessionId !== id || req.cwd !== current.cwd || typeof req.respond !== "function") return;
-    const { enabled: _enabled, mainNested, ...grants } = prefs.effective(current);
-    req.respond({ grants, mainFiles: mainNested ? presented.map(f => ({ ...f })) : [] });
+    const { enabled: _enabled, mainNested: _mainNested, ...grants } = prefs.effective(current);
+    req.respond({ grants, mainFiles: presented.map(f => ({ ...f })) });
   });
   pi.registerCommand(COMMAND, {
     description: "Configure instruction discovery and inspect loaded files",
@@ -165,7 +164,7 @@ export default function archeologist(pi: ExtensionAPI): void {
         const { openArcheologist } = await import("./view.ts");
         await openArcheologist(ctx, controller, () => {
           const native = ctx.getSystemPromptOptions().contextFiles ?? [];
-          const nested = prefs.effective(ctx).mainNested ? nestedFiles(ctx, native) : [];
+          const nested = nestedFiles(ctx, native);
           return { mainPaths: [...new Set([...native, ...nested].map(f => f.path))], subagents: rows() };
         }, dialog.signal);
       } finally {
