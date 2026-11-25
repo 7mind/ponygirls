@@ -50,7 +50,10 @@ test("Pi dispatches the branch badge to the existing pane without a model reques
     rmSync(root, { recursive: true, force: true });
   });
   const eventBus = createEventBus();
-  const resourceLoader = new DefaultResourceLoader({ cwd, agentDir, eventBus, additionalExtensionPaths: [main] });
+  const resourceLoader = new DefaultResourceLoader({
+    cwd, agentDir, eventBus, additionalExtensionPaths: [main],
+    agentsFilesOverride: ({ agentsFiles }) => ({ agentsFiles: agentsFiles.filter(file => file.path === native) }),
+  });
   await resourceLoader.reload();
   assert.deepEqual(resourceLoader.getExtensions().errors, []);
   const sessionManager = SessionManager.inMemory(cwd);
@@ -78,7 +81,8 @@ test("Pi dispatches the branch badge to the existing pane without a model reques
       const closed = Promise.withResolvers<T>();
       const component = factory(tui, theme, keys, result => closed.resolve(result as T));
       assert.ok(!(component instanceof Promise));
-      const text = renderLayoutFrame(component, 112, 25, () => {}).lines.join("\n");
+      const width = Math.max(112, native.length + 16);
+      const text = renderLayoutFrame(component, width, 25, () => {}).lines.join("\n");
       views.push(text);
       if (save) { save = false; component.handleInput?.(" "); component.handleInput?.("\x13"); }
       else component.handleInput?.("\x1b");
@@ -145,6 +149,20 @@ test("Pi dispatches the branch badge to the existing pane without a model reques
   const clicked = Promise.withResolvers<string>(); viewReady = clicked.resolve;
   assert.deepEqual(badge().handleMouse?.({ ...mouse, type: "click" }), { handled: true });
   assert.equal(await clicked.promise, expected);
+  viewReady = undefined;
+  await session.prompt("/archeologist off");
+  assertDisabled();
+  await session.prompt("/archeologist status");
+  assert.match(views.at(-1)!, /Main — current context files \(3\)/);
+  for (const path of [native, ...snapshots.map(file => file.path)]) assert.ok(views.at(-1)!.includes(path));
+  writeFileSync(join(agentDir, "archeologist.json"), JSON.stringify({ version: 1, mainNested: false }));
+  await session.reload();
+  assertDisabled();
+  await session.prompt("/archeologist on");
+  assert.equal(badge().render(80)[0].trim(), "🏺 2");
+  await session.prompt("/archeologist status");
+  assert.match(views.at(-1)!, /Main: auto-discover nested AGENTS\.md\s+inherit\s+off · global/);
+  assert.match(views.at(-1)!, /Main — current context files \(3\)/);
   assert.equal(inferences, 0);
   assert.deepEqual(sessionManager.getEntries().filter(entry => entry.type === "message"), entries.filter(entry => entry.type === "message"));
   assert.deepEqual(errors, []);

@@ -11,7 +11,8 @@ import { createAgentSession, createEventBus, DefaultResourceLoader, SessionManag
 import { closeOpenAICodexWebSocketSessions, stream as streamCodex } from "@earendil-works/pi-ai/api/openai-codex-responses";
 import type { Model } from "@earendil-works/pi-ai";
 import { normalizeContext } from "@earendil-works/pi-ai/utils/transcript";
-import { requestAdmission } from "../../context-rules/bridge.ts";
+import { requestAdmission, type Admission } from "../../context-rules/bridge.ts";
+import { DISCOVERY_OFF } from "../../context-rules/rules.ts";
 
 const extension = fileURLToPath(new URL("../index.ts", import.meta.url));
 const cases = ["direct", "progressive", "codemode", "codemode-replaced", "direct-replaced", "direct-final-error", "codemode-final-error", "codemode-caught-error", "disabled", "disabled-mid-batch", "enabled-mid-response", "codemode-enabled-mid-script", "blocked", "abort", "override"] as const;
@@ -178,8 +179,11 @@ for (const mode of cases) test(`standalone model requests: ${mode}`, async t => 
     await run(["--session", session]);
     assert.deepEqual(JSON.parse(requests.at(-1)!).slice(0, compacted.length), compacted);
     await run(["--fork", session]); assert.doesNotMatch(requests.at(-1)!, /SECTION_RULE|OTHER_RULE/);
-    write(join(agent, "archeologist.json"), { version: 1, enabled: false, mainNested: true });
-    await run(["--session", session]); assert.doesNotMatch(requests.at(-1)!, /SECTION_RULE|OTHER_RULE/);
+    for (const [enabled, mainNested] of [[false, true], [true, false]]) {
+      write(join(agent, "archeologist.json"), { version: 1, enabled, mainNested });
+      await run(["--session", session]);
+      assert.deepEqual(JSON.parse(requests.at(-1)!).filter((m: unknown) => /SECTION_RULE|OTHER_RULE/.test(JSON.stringify(m))), [instructions]);
+    }
     write(join(agent, "archeologist.json"), { version: 1, enabled: true, mainNested: true });
     await run(["--session", session]);
     assert.deepEqual(JSON.parse(requests.at(-1)!).filter((m: unknown) => /SECTION_RULE/.test(JSON.stringify(m))), [instructions]);
@@ -191,7 +195,7 @@ for (const mode of cases) test(`standalone model requests: ${mode}`, async t => 
   }
 });
 
-test("Codex WebSocket continues without replaying earlier nested instructions", { timeout: 15000 }, async t => {
+test("Codex continues with held instructions across off, compaction and re-enable", { timeout: 15000 }, async t => {
   const root = mkdtempSync(join(tmpdir(), "archeologist-codex-"));
   const cwd = join(root, "cwd"), agentDir = join(root, "agent");
   t.after(() => rmSync(root, { recursive: true, force: true }));
@@ -200,22 +204,32 @@ test("Codex WebSocket continues without replaying earlier nested instructions", 
   t.after(() => { if (oldAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR; else process.env.PI_CODING_AGENT_DIR = oldAgentDir; });
   mkdirSync(agentDir);
   writeFileSync(join(agentDir, "archeologist.json"), JSON.stringify({ version: 1, enabled: true, mainNested: true }));
-  const instructions = ["section", "other"].map(name => ({ path: join(cwd, name, "AGENTS.md"), content: `${name.toUpperCase()}_RULE` }));
-  for (const [i, name] of ["section", "other"].entries()) {
+  writeFileSync(join(agentDir, "settings.json"), JSON.stringify({ compaction: { enabled: false, keepRecentTokens: 10 }, retry: { enabled: false } }));
+  const names = ["section", "other", "unvisited"];
+  const instructions = names.map(name => ({ path: join(cwd, name, "AGENTS.md"), content: `${name.toUpperCase()}_RULE` }));
+  const held = instructions.slice(0, 2);
+  for (const [i, name] of names.entries()) {
     mkdirSync(join(cwd, name), { recursive: true });
     writeFileSync(instructions[i].path, instructions[i].content);
     writeFileSync(join(cwd, name, "probe"), `${name} tool result`);
   }
-  const requests: { previous_response_id?: string; input: unknown[] }[] = [];
+  interface CodexRequest { previous_response_id?: string; input: unknown[] }
+  interface CapturedRequest { body: CodexRequest; socket: number }
+  const requests: CapturedRequest[] = [];
+  let socketCount = 0, summarizing = false;
+  let readPath: string | undefined;
   class MockWebSocket extends EventTarget {
     static OPEN = 1;
     readyState = MockWebSocket.OPEN;
+    readonly number = ++socketCount;
     constructor() { super(); queueMicrotask(() => this.dispatchEvent(new Event("open"))); }
     send(data: string) {
-      requests.push(JSON.parse(data));
+      requests.push({ body: JSON.parse(data), socket: this.number });
       const turn = requests.length, id = `resp_${turn}`;
-      const item = turn <= 2 ? { type: "function_call", id: `fc_${turn}`, call_id: `call_${turn}`, name: "read", arguments: JSON.stringify({ path: `${turn === 1 ? "section" : "other"}/probe` }) }
-        : { type: "message", id: `msg_${turn}`, role: "assistant", status: "completed", content: [{ type: "output_text", text: "complete", annotations: [] }] };
+      const path = turn <= 2 ? `${names[turn - 1]}/probe` : readPath;
+      readPath = undefined;
+      const item = path ? { type: "function_call", id: `fc_${turn}`, call_id: `call_${turn}`, name: "read", arguments: JSON.stringify({ path }) }
+        : { type: "message", id: `msg_${turn}`, role: "assistant", status: "completed", content: [{ type: "output_text", text: summarizing ? "SYNTHETIC_SUMMARY" : "complete", annotations: [] }] };
       queueMicrotask(() => {
         for (const event of [
           { type: "response.created", response: { id } },
@@ -229,6 +243,7 @@ test("Codex WebSocket continues without replaying earlier nested instructions", 
   const originalSocket = globalThis.WebSocket;
   Object.defineProperty(globalThis, "WebSocket", { value: MockWebSocket, configurable: true, writable: true });
   t.after(() => Object.defineProperty(globalThis, "WebSocket", { value: originalSocket, configurable: true, writable: true }));
+  t.mock.method(globalThis, "fetch", () => { throw new Error("Closed Codex fixture does not permit fetch"); });
   const model: Model<"openai-codex-responses"> = {
     id: "fixture", name: "Fixture Codex", api: "openai-codex-responses", provider: "openai-codex", baseUrl: "http://127.0.0.1:1",
     reasoning: false, input: ["text"], cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }, contextWindow: 200000, maxTokens: 512,
@@ -239,44 +254,124 @@ test("Codex WebSocket continues without replaying earlier nested instructions", 
   writeFileSync(join(agentDir, "auth.json"), JSON.stringify({ "openai-codex": { type: "oauth", access: apiKey, refresh: "fixture", expires: Date.now() + 3600000 } }));
   const resourceLoader = new DefaultResourceLoader({ cwd, agentDir, eventBus, additionalExtensionPaths: [extension] });
   await resourceLoader.reload();
+  assert.deepEqual(resourceLoader.getExtensions().errors, []);
   const { session } = await createAgentSession({ cwd, agentDir, model, resourceLoader, sessionManager });
-  t.after(() => { session.dispose(); closeOpenAICodexWebSocketSessions(sessionId); });
-  const admissions: unknown[] = [];
+  const streamSessions = new Set([sessionId]);
+  t.after(() => { session.dispose(); for (const id of streamSessions) closeOpenAICodexWebSocketSessions(id); });
+  const binding = { rootSessionId: sessionId, cwd };
+  interface RequestContext { admission: Admission; transcript: string }
+  const contexts: RequestContext[] = [];
   session.agent.streamFunction = (_model, context, options) => {
-    admissions.push(requestAdmission(eventBus, { rootSessionId: sessionId, cwd })?.mainFiles);
-    return streamCodex(model, normalizeContext(context), { signal: options?.signal, sessionId, apiKey, transport: "websocket-cached", maxRetries: 0 });
+    summarizing = options?.cacheRetention === "none" && options.sessionId !== sessionId;
+    const id = summarizing ? options?.sessionId : sessionId;
+    const admission = requestAdmission(eventBus, binding);
+    assert.ok(id && admission);
+    streamSessions.add(id);
+    contexts.push({ admission, transcript: JSON.stringify(context.messages) });
+    return streamCodex(model, normalizeContext(context), { ...options, sessionId: id, apiKey, transport: summarizing ? "websocket" : "websocket-cached", maxRetries: 0 });
   };
-  await session.bindExtensions({});
+  const errors: unknown[] = [];
+  await session.bindExtensions({ onError: error => errors.push(error) });
   await session.prompt("First.");
   assert.equal(requests.length, 3);
-  assert.equal(requests[0].previous_response_id, undefined);
-  assert.equal(requests[1].previous_response_id, "resp_1");
-  assert.match(JSON.stringify(requests[1].input), /SECTION_RULE/);
-  assert.doesNotMatch(JSON.stringify(requests[1].input), /OTHER_RULE/);
-  assert.equal(requests[2].previous_response_id, "resp_2");
-  assert.match(JSON.stringify(requests[2].input), /OTHER_RULE/);
-  assert.doesNotMatch(JSON.stringify(requests[2].input), /SECTION_RULE/);
+  const wire = (index: number) => JSON.stringify(requests[index].body.input);
+  const userDelta = (text: string) => [{ role: "user", content: [{ type: "input_text", text }] }];
+  const assertOriginals = (text: string) => {
+    for (const file of held) {
+      assert.equal(text.split(file.content).length - 1, 1, `${file.content} should be present exactly once`);
+      assert.equal(text.split(file.path).length - 1, 1);
+    }
+    assert.doesNotMatch(text, /CHANGED_AFTER_ACCESS/);
+  };
+  assert.equal(requests[0].body.previous_response_id, undefined);
+  assert.equal(requests[1].body.previous_response_id, "resp_1");
+  assert.match(wire(1), /SECTION_RULE/);
+  assert.doesNotMatch(wire(1), /OTHER_RULE/);
+  assert.equal(requests[2].body.previous_response_id, "resp_2");
+  assert.match(wire(2), /OTHER_RULE/);
+  assert.doesNotMatch(wire(2), /SECTION_RULE/);
   await session.prompt("Next.");
-  assert.equal(requests[3].previous_response_id, "resp_3");
-  assert.deepEqual(requests[3].input, [{ role: "user", content: [{ type: "input_text", text: "Next." }] }]);
-  writeFileSync(instructions[0].path, "CHANGED_AFTER_ACCESS");
+  assert.equal(requests[3].body.previous_response_id, "resp_3");
+  assert.deepEqual(requests[3].body.input, userDelta("Next."));
+  for (const file of held) writeFileSync(file.path, "CHANGED_AFTER_ACCESS");
   await session.reload();
   closeOpenAICodexWebSocketSessions(sessionId);
   await session.prompt("After reload.");
-  assert.equal(requests[4].previous_response_id, undefined);
-  const full = JSON.stringify(requests[4].input);
-  assert.equal(full.match(/SECTION_RULE/g)?.length, 1);
-  assert.equal(full.match(/OTHER_RULE/g)?.length, 1);
-  assert.doesNotMatch(full, /CHANGED_AFTER_ACCESS/);
+  assert.equal(requests[4].body.previous_response_id, undefined);
+  assertOriginals(wire(4));
   const originalLeaf = sessionManager.getLeafId(); assert.ok(originalLeaf);
   const firstUser = sessionManager.getBranch().find(entry => entry.type === "message" && entry.message.role === "user"); assert.ok(firstUser);
   await session.navigateTree(firstUser.id, { summarize: false });
   await session.prompt("Alternate branch.");
-  assert.equal(requests[5].previous_response_id, undefined);
-  assert.doesNotMatch(JSON.stringify(requests[5].input), /SECTION_RULE|OTHER_RULE|CHANGED_AFTER_ACCESS/);
+  assert.equal(requests[5].body.previous_response_id, undefined);
+  assert.doesNotMatch(wire(5), /SECTION_RULE|OTHER_RULE|CHANGED_AFTER_ACCESS/);
   await session.navigateTree(originalLeaf, { summarize: false });
   await session.prompt("Original branch.");
-  assert.equal(requests[6].previous_response_id, undefined);
-  for (const marker of [/SECTION_RULE/g, /OTHER_RULE/g]) assert.equal(JSON.stringify(requests[6].input).match(marker)?.length, 1);
-  assert.deepEqual(admissions, [[], instructions.slice(0, 1), instructions, instructions, instructions, [], instructions]);
+  assert.equal(requests[6].body.previous_response_id, undefined);
+  assertOriginals(wire(6));
+  assert.deepEqual(contexts.map(c => c.admission.mainFiles), [[], held.slice(0, 1), held, held, held, [], held]);
+
+  await session.prompt("/archeologist off");
+  assert.equal(requests.length, 7, "off is a command, not a model turn");
+  assert.deepEqual(requestAdmission(eventBus, binding), { grants: DISCOVERY_OFF, mainFiles: [] }, "idle bridge stays empty");
+  readPath = "unvisited/probe";
+  await session.prompt("Read C while off.");
+  assert.equal(requests.length, 9);
+  assert.match(wire(8), /unvisited tool result/);
+  for (const { admission, transcript } of contexts.slice(7)) {
+    assertOriginals(transcript);
+    assert.doesNotMatch(transcript, /UNVISITED_RULE/);
+    assert.deepEqual(admission, { grants: DISCOVERY_OFF, mainFiles: held });
+  }
+  assert.equal(requests[7].body.previous_response_id, "resp_7");
+  assert.deepEqual(requests[7].body.input, userDelta("Read C while off."));
+  assert.equal(requests[8].body.previous_response_id, "resp_8");
+  assert.doesNotMatch(wire(8), /SECTION_RULE|OTHER_RULE|UNVISITED_RULE/);
+
+  const keptPrompt = "Keep this turn. ".repeat(20).trim();
+  await session.prompt(keptPrompt);
+  assert.equal(requests[9].body.previous_response_id, "resp_9");
+  assert.deepEqual(requests[9].body.input, userDelta(keptPrompt));
+  const anchors = sessionManager.getBranch().filter(e => e.type === "custom" && e.customType === "archeologist.nested");
+  assert.equal(anchors.length, 2);
+  const beforeCompaction = sessionManager.buildContextEntries();
+  assert.ok(anchors.every(anchor => beforeCompaction.some(entry => entry.id === anchor.id)));
+  await session.compact("Summarize old history.");
+  assert.equal(requests.length, 11);
+  const compaction = sessionManager.getBranch().findLast(e => e.type === "compaction");
+  assert.ok(compaction && !compaction.fromHook);
+  assert.match(compaction.summary, /SYNTHETIC_SUMMARY/);
+  assert.notEqual(requests[10].socket, requests[9].socket, "compaction summary uses an isolated stream");
+  assert.equal(requests[10].body.previous_response_id, undefined);
+  const afterCompaction = sessionManager.buildContextEntries();
+  assert.ok(anchors.every(anchor => !afterCompaction.some(entry => entry.id === anchor.id)));
+
+  await session.prompt("After compaction.");
+  assert.equal(requests[11].socket, requests[9].socket, "ordinary stream did not reconnect");
+  assert.equal(requests[11].body.previous_response_id, undefined);
+  assertOriginals(wire(11));
+  assert.match(wire(11), /SYNTHETIC_SUMMARY.*SECTION_RULE.*OTHER_RULE.*Keep this turn/);
+  assert.doesNotMatch(wire(11), /First\.|UNVISITED_RULE/);
+  assert.deepEqual(contexts[11].admission, { grants: DISCOVERY_OFF, mainFiles: held });
+  await session.prompt("Still off.");
+  assert.equal(requests[12].body.previous_response_id, "resp_12");
+  assert.deepEqual(requests[12].body.input, userDelta("Still off."));
+  assertOriginals(contexts[12].transcript);
+  assert.deepEqual(contexts[12].admission, { grants: DISCOVERY_OFF, mainFiles: held });
+
+  await session.prompt("/archeologist on");
+  assert.equal(requests.length, 13, "on is a command, not a model turn");
+  readPath = "unvisited/probe";
+  await session.prompt("Read C after re-enable.");
+  assert.equal(requests.length, 15);
+  assert.equal(requests[13].body.previous_response_id, "resp_13");
+  assert.deepEqual(requests[13].body.input, userDelta("Read C after re-enable."));
+  assert.doesNotMatch(contexts[13].transcript, /UNVISITED_RULE/, "an off-time read is not revived");
+  assert.equal(requests[14].body.previous_response_id, "resp_14");
+  assert.match(wire(14), /unvisited tool result.*UNVISITED_RULE/);
+  assert.doesNotMatch(wire(14), /SECTION_RULE|OTHER_RULE|CHANGED_AFTER_ACCESS/);
+  assertOriginals(contexts[14].transcript);
+  assert.equal(contexts[14].transcript.split("UNVISITED_RULE").length - 1, 1);
+  assert.deepEqual(contexts[14].admission, { grants: { nested: true, worktree: true, parent: true, global: true }, mainFiles: instructions });
+  assert.deepEqual(errors, []);
 });
