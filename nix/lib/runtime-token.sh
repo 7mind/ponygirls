@@ -11,11 +11,16 @@
 # are read once, from that opened file. Output mode prints a file's exact bytes
 # (with its final LF, if any) or a literal followed by LF.
 #
+# Prerequisite: on Linux a token file is located through its open descriptor
+# in /proc/self/fd, so /proc must be mounted; without it the helper refuses
+# every token file with a message that names /proc. macOS reads by path.
+#
 # Consumers: yolo (Linux and macOS launchers), haystack-run, Pi's Haystack MCP
 # Authorization header (nix/hm/haystack.nix) and chronicle-run.
 
-# This script holds credentials: never trace it, also when tracing is inherited.
-{ set +x; } 2>/dev/null
+# This script holds credentials: never trace it and never export implicitly,
+# also when tracing or allexport is inherited.
+{ set +x +a; } 2>/dev/null
 set -euo pipefail
 export LC_ALL=C
 
@@ -43,12 +48,13 @@ in_store() {
 read_by_descriptor() {
   local +x loc hex octet char
   local -a octets
+  [[ -d /proc/self/fd ]] || reject 'reading a token file on Linux needs /proc (/proc/self/fd)'
   [[ -f "$file" ]] || reject 'token file not readable'
   { exec 3< "$file"; } 2>/dev/null || reject 'token file not readable'
   [[ -f /dev/fd/3 ]] || reject 'token file not readable'
-  loc="$(readlink -- /proc/self/fd/3 && printf x)" || reject 'token file location cannot be determined'
+  loc="$(readlink -- /proc/self/fd/3 && printf x)" || reject 'reading a token file on Linux needs /proc (/proc/self/fd)'
   loc="${loc%x}"
-  [[ "$loc" == *$'\n' ]] || reject 'token file location cannot be determined'
+  [[ "$loc" == *$'\n' ]] || reject 'reading a token file on Linux needs /proc (/proc/self/fd)'
   loc="${loc%$'\n'}"
   [[ "$loc" != *$'\n'* ]] || reject 'token file path contains a newline'
   if in_store "$loc"; then reject 'token file resolves into the Nix store'; fi
