@@ -1141,7 +1141,7 @@
           # The Blabber extension: type check, then its Node suites (in-memory service on a manual clock;
           # the HTTP client is exercised against that service behind a loopback listener).
           ponygirls-blabber = pkgs.runCommand "ponygirls-blabber-test" {
-            nativeBuildInputs = [ pkgs.nodejs pkgs.typescript ];
+            nativeBuildInputs = [ pkgs.nodejs pkgs.typescript pkgs.python3 ];
             PI_BLABBER_SDK_ROOT = "${self.packages.${system}.pi-coding-agent}/lib/node_modules/pi-monorepo";
             PI_OFFLINE = "1";
             PI_TELEMETRY = "0";
@@ -1159,8 +1159,13 @@
             ln -s "$PI_BLABBER_SDK_ROOT/node_modules/typebox" node_modules/typebox
             ln -s "$PI_BLABBER_SDK_ROOT/node_modules/@types" node_modules/@types
             tsc -p tsconfig.json
-            node --test tests/*.test.ts tests/*.test.mjs
-            touch $out
+            mkdir -p "$out/node"
+            status=0
+            node --test --test-reporter=spec --test-reporter-destination=stdout \
+              --test-reporter=junit --test-reporter-destination="$out/node/ponygirls-blabber.xml" \
+              tests/*.test.ts tests/*.test.mjs || status=$?
+            python3 ${./scripts/junit-gate.py} --counts "$out/counts.json" "$out/node"
+            exit "$status"
           '';
           ponygirls-tokemon = pkgs.runCommand "ponygirls-tokemon-test" {
             nativeBuildInputs = [ pkgs.nodejs pkgs.typescript pkgs.python3 ];
