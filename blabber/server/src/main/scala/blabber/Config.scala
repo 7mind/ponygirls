@@ -1,0 +1,102 @@
+package blabber
+
+import blabber.auth.{AuthConfig, TokenConfig, UserConfig}
+import blabber.domain.{ConfigFault, Limits, ParticipantKind}
+import io.circe.{Decoder, HCursor, Json}
+import java.nio.file.{Files, Path}
+import ponygirls.losslessjson.LosslessJson
+import ponygirls.runtime.{DatabaseWait, JdbcConfig, JdbcLimits, JdbcPoolSizing}
+import scala.concurrent.duration.*
+
+final case class RetentionConfig(defaultDays: Int, sweepInterval: FiniteDuration)
+final case class Config(
+  listenHost: String,
+  listenPort: Int,
+  maxConnections: Int,
+  database: JdbcConfig,
+  databaseStartWait: FiniteDuration,
+  databasePool: JdbcPoolSizing,
+  auth: AuthConfig,
+  limits: Limits,
+  presenceWindow: FiniteDuration,
+  retention: RetentionConfig
+)
+
+/** Every member is required and no other member is accepted; the only optional ones are those the shared database
+  * runtime defines (`database.limits.startWaitMs`, `requestConnections`, `backgroundConnections`). A failure names the
+  * member, never a value. */
+object Config {
+  private val MaxConfigBytes = 1024 * 1024
+  /** A pull must end before Ember's idle timeout (60 s by default) closes its connection. */
+  val MaxPullWait: FiniteDuration = 50.seconds
+
+  private def fail(member: String): Nothing = throw ConfigFault("invalid configuration: " + member)
+  private def expand(raw: String): String = {
+    val prefix = "$CREDENTIALS_DIRECTORY/"
+    if (!raw.startsWith(prefix)) raw
+    else sys.env.get("CREDENTIALS_DIRECTORY").fold(fail("CREDENTIALS_DIRECTORY"))(_ + "/" + raw.drop(prefix.length))
+  }
+
+  /** One object of the configuration; `path` names it in failures. */
+  private final class Section(cursor: HCursor, path: String, required: Set[String], optional: Set[String]) {
+    private val keys = cursor.keys.fold(fail(path))(_.toSet)
+    (required -- keys).headOption.foreach(missing => fail(path + missing))
+    (keys -- required -- optional).headOption.foreach(_ => fail(path + "(unknown member)"))
+
+    private def get[A: Decoder](key: String): A = cursor.get[A](key).getOrElse(fail(path + key))
+    def string(key: String): String = get[String](key)
+    def boolean(key: String): Boolean = get[Boolean](key)
+    def int(key: String, min: Int, max: Int): Int = {
+      if (!cursor.downField(key).focus.exists(_.isNumber)) fail(path + key)
+      val value = get[Int](key)
+      if (value < min || value > max) fail(path + key)
+      value
+    }
+    def millis(key: String, min: Int, max: Int): FiniteDuration = int(key, min, max).millis
+    def optionalInt(key: String, min: Int, max: Int): Option[Int] = Option.when(keys(key))(int(key, min, max))
+    def section(key: String, required: Set[String], optional: Set[String]): Section =
+      new Section(cursor.downField(key).success.getOrElse(fail(path + key)), path + key + ".", required, optional)
+    def sections(key: String, required: Set[String]): Vector[Section] =
+      get[Vector[Json]](key).zipWithIndex.map((raw, index) => new Section(raw.hcursor, s"$path$key[$index].", required, Set.empty))
+  }
+
+  def load(path: Path): Config = {
+    val bytes = try {
+      val stream = Files.newInputStream(path)
+      try stream.readNBytes(MaxConfigBytes + 1) finally stream.close()
+    } catch { case _: java.io.IOException => throw ConfigFault("unreadable configuration file") }
+    if (bytes.length > MaxConfigBytes) throw ConfigFault("configuration file too large")
+    val json = LosslessJson.parseUtf8(bytes, LosslessJson.StandardLimits).toOption.flatMap(value => io.circe.parser.parse(LosslessJson.encode(value)).toOption)
+      .getOrElse(throw ConfigFault("configuration is not valid JSON"))
+    val root = new Section(json.hcursor, "", Set("listenHost", "listenPort", "maxConnections", "database", "auth", "limits", "presenceWindowMs", "retention"), Set.empty)
+
+    val host = root.string("listenHost")
+    if (host.isEmpty) fail("listenHost")
+    val d = root.section("database", Set("jdbcUrl", "user", "passwordFile", "limits"), Set.empty)
+    val l = d.section("limits", Set("maxConnections", "maxQueued", "queueTimeoutMs", "connectTimeoutMs", "statementTimeoutMs", "lockTimeoutMs",
+      "idleTransactionTimeoutMs", "socketTimeoutMs"), Set("startWaitMs", "requestConnections", "backgroundConnections"))
+    val hour = 3600000
+    val database = JdbcConfig(d.string("jdbcUrl"), d.string("user"), Path.of(expand(d.string("passwordFile"))), JdbcLimits(
+      l.int("maxConnections", 1, 1024), l.int("maxQueued", 0, 65536), l.millis("queueTimeoutMs", 1, 600000), l.millis("connectTimeoutMs", 1, hour),
+      l.millis("statementTimeoutMs", 1, hour), l.millis("lockTimeoutMs", 1, hour), l.millis("idleTransactionTimeoutMs", 1, hour), l.millis("socketTimeoutMs", 1, hour)))
+    try database.validate() catch { case _: IllegalArgumentException | _: ponygirls.runtime.RuntimeFailure => fail("database") }
+    val startWait = l.optionalInt("startWaitMs", 1, hour).fold(DatabaseWait.defaultBound)(ms => DatabaseWait.startWait(ms.toLong).getOrElse(fail("database.limits.startWaitMs")))
+    val pool = JdbcPoolSizing.partitioned(database.limits, l.optionalInt("requestConnections", 1, 1024), l.optionalInt("backgroundConnections", 0, 1024), 0)
+      .getOrElse(fail("database.limits.requestConnections"))
+
+    val users = root.section("auth", Set("users"), Set.empty).sections("users", Set("id", "type", "displayName", "admin", "enabled", "tokens")).map { u =>
+      val kind = ParticipantKind.values.find(_.wire == u.string("type")).getOrElse(fail("auth.users.type"))
+      UserConfig(u.string("id"), kind, u.string("displayName"), u.boolean("admin"), u.boolean("enabled"),
+        u.sections("tokens", Set("id", "hashFile")).map(t => TokenConfig(t.string("id"), expand(t.string("hashFile")))))
+    }
+
+    val m = root.section("limits", Set("bodyBytes", "recipients", "participantsPerRoom", "postsPerMinute", "duplicateWindowMs", "pullMaxWaitMs",
+      "pullMaxLimit", "historyMaxLimit"), Set.empty)
+    val limits = Limits(m.int("bodyBytes", 1, 1024 * 1024), m.int("recipients", 1, 256), m.int("participantsPerRoom", 2, 1024),
+      m.int("postsPerMinute", 1, 6000), m.millis("duplicateWindowMs", 1, hour), m.millis("pullMaxWaitMs", 0, MaxPullWait.toMillis.toInt),
+      m.int("pullMaxLimit", 1, 1000), m.int("historyMaxLimit", 1, 1000))
+    val r = root.section("retention", Set("defaultDays", "sweepIntervalMs"), Set.empty)
+    Config(host, root.int("listenPort", 1, 65535), root.int("maxConnections", 1, 65536), database, startWait, pool, AuthConfig(users), limits,
+      root.millis("presenceWindowMs", 1000, hour), RetentionConfig(r.int("defaultDays", 1, 3650), r.millis("sweepIntervalMs", 1000, 24 * hour)))
+  }
+}
