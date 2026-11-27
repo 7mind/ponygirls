@@ -1162,7 +1162,9 @@
             tsc -p tsconfig.json
             mkdir -p "$out/node"
             status=0
-            node --test --test-reporter=spec --test-reporter-destination=stdout \
+            # The sandbox's output is a terminal: without NO_COLOR a failure message carries ANSI sequences into the JUnit
+            # XML, and the gate crashes instead of reporting.
+            NO_COLOR=1 node --test --test-reporter=spec --test-reporter-destination=stdout \
               --test-reporter=junit --test-reporter-destination="$out/node/ponygirls-blabber.xml" \
               tests/*.test.ts tests/*.test.mjs || status=$?
             python3 ${./scripts/junit-gate.py} --counts "$out/counts.json" "$out/node"

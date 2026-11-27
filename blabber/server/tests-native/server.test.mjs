@@ -14,14 +14,19 @@ import { promisify } from 'node:util';
 const command = process.env.BLABBER_SERVER_COMMAND;
 const database = JSON.parse(process.env.BLABBER_NATIVE_DATABASE);
 const psql = path.join(process.env.PG_BIN, 'psql');
+// The one contract version the server speaks; our clients always send it (rulings set 1, R10).
+const Version = '0.2.0';
+// The bound for a request-log line to arrive after its response: the HTTP answer and the child's stdout are
+// independent channels.
+const LogMs = 5000;
 // The server's longest wait for a pull, set in its configuration (the production value, 25 s, is asserted by
 // ConfigSuite on the example configuration). The disconnected pull asks for all of it.
 const PullWaitMs = 8000;
 // A disconnect is noticed when the connection's read ahead sees the end of input, not by a timer: the 499 must be
 // logged within half the pull's wait. Without the notice the pull would end only at PullWaitMs, with status 200.
 const ClosedPullBoundMs = PullWaitMs / 2;
-// After a waiter would have been woken (a post) and its timer would have fired (PullWaitMs), the time its read (one
-// short transaction) has to commit before the roster is read.
+// After a pull still running would have been woken (a post) and its deadline would have passed (PullWaitMs), the time
+// its read (one short transaction) has to commit before the roster is read.
 const SettleMs = 1000;
 const ReadyMs = 30000;
 const PollMs = 20;
@@ -32,9 +37,12 @@ let work, config, port, server, exited, password;
 const lines = [];
 const tokens = { alice: randomBytes(32).toString('base64url'), bob: randomBytes(32).toString('base64url') };
 
+// psql reaches only the endpoint the runner validated: every connection value is in the connection string, and its
+// environment is explicit, so no inherited libpq setting (PGHOSTADDR, PGSERVICE, a password or service file) applies.
 async function sql(statement) {
-  const { stdout } = await promisify(execFile)(psql, ['-X', '-A', '-t', '-v', 'ON_ERROR_STOP=1', '-h', target.hostname, '-p', target.port,
-    '-U', database.user, '-d', target.pathname.slice(1), '-c', statement], { env: { ...process.env, PGPASSWORD: password } });
+  const connection = `host=${target.hostname} hostaddr=${target.hostname} port=${target.port} dbname=${target.pathname.slice(1)} user=${database.user}`;
+  const { stdout } = await promisify(execFile)(psql, ['-X', '-A', '-t', '-v', 'ON_ERROR_STOP=1', '-d', connection, '-c', statement],
+    { env: { HOME: work, PGPASSWORD: password } });
   return stdout.trim();
 }
 async function freePort() {
@@ -54,7 +62,7 @@ async function until(what, deadline, check) {
 }
 const url = route => `http://127.0.0.1:${port}/api/${route}`;
 async function call(route, user, body) {
-  const headers = user ? { authorization: `Bearer ${tokens[user]}` } : {};
+  const headers = { 'x-blabber-version': Version, ...(user ? { authorization: `Bearer ${tokens[user]}` } : {}) };
   const response = body === undefined ? await fetch(url(route), { headers })
     : await fetch(url(route), { method: 'POST', headers: { ...headers, 'content-type': 'application/json' }, body: JSON.stringify(body) });
   return { status: response.status, body: await response.json() };
@@ -66,7 +74,7 @@ async function ok(route, user, body) {
 }
 const agent = session => ({ username: '', hostname: '', harness: 'pi', sessionId: session, model: '', effort: '' });
 const attach = (session, nick) => ({ room: 'deploy-sync', sessionKey: `pi:${session}`, agent: agent(session), nick, about: '', accept: 'Room', topic: null });
-const pull = (session, after, waitMs) => ({ room: 'deploy-sync', sessionKey: `pi:${session}`, after, limit: 50, waitMs, activity: 'Idle' });
+const pull = (session, after, waitMs) => ({ room: 'deploy-sync', sessionKey: `pi:${session}`, after, limit: 50, waitMs, activity: 'Busy' });
 async function participant(handle) {
   const roster = await ok('v1/roster', 'alice', { room: 'deploy-sync' });
   const found = roster.participants.find(p => p.handle === handle);
@@ -74,16 +82,22 @@ async function participant(handle) {
   return found;
 }
 const events = () => lines.filter(line => line.startsWith('{')).map(line => JSON.parse(line));
+const logged = (what, route, count) => until(what, performance.now() + LogMs, () => {
+  const found = events().filter(event => event.route === route);
+  return found.length >= count ? found : undefined;
+});
 
 before(async () => {
   work = await mkdtemp(path.join(os.tmpdir(), 'blabber-native-'));
   password = (await readFile(database.passwordFile, 'utf8')).replace(/\n$/, '');
   port = await freePort();
   const users = [];
+  // alice: a person's account with the administrator flag, whose token is still an ordinary agent credential.
+  const accounts = { alice: { type: 'human', admin: true }, bob: { type: 'agent', admin: false } };
   for (const [id, token] of Object.entries(tokens)) {
     const hashFile = path.join(work, `${id}.sha256`);
     await writeFile(hashFile, createHash('sha256').update(token, 'ascii').digest('hex') + '\n', { mode: 0o600 });
-    users.push({ id, type: 'agent', displayName: id, admin: false, enabled: true, tokens: [{ id: 'native', hashFile }] });
+    users.push({ id, ...accounts[id], displayName: id, enabled: true, tokens: [{ id: 'native', hashFile }] });
   }
   config = path.join(work, 'config.json');
   await writeFile(config, JSON.stringify({
@@ -94,6 +108,7 @@ before(async () => {
       pullMaxWaitMs: PullWaitMs, pullMaxLimit: 50, historyMaxLimit: 100 },
     presenceWindowMs: 60000,
     retention: { defaultDays: 30, sweepIntervalMs: 3600000 },
+    administrators: { othersDirect: false },
   }), { mode: 0o600 });
 });
 
@@ -136,29 +151,35 @@ describe('the native server', () => {
     tokens.mallory = randomBytes(32).toString('base64url');
     assert.equal((await call('v1/whoami', 'mallory')).status, 401);
     const identity = await ok('v1/whoami', 'alice');
-    assert.deepEqual([identity.userId, identity.userType, identity.admin], ['alice', 'agent', false]);
-    const logged = events().filter(event => event.route === 'whoami').map(event => [event.status, event.userId ?? null]);
-    assert.deepEqual(logged, [[401, null], [401, null], [200, 'alice']]);
+    assert.deepEqual([identity.userId, identity.userType, identity.tokenId, identity.browser, identity.admin], ['alice', 'human', 'native', false, false]);
+    const whoami = await logged('the three whoami requests are logged', 'whoami', 3);
+    assert.deepEqual(whoami.map(event => [event.status, event.userId ?? null, event.tokenId ?? null]), [[401, null, null], [401, null, null], [200, 'alice', 'native']]);
   });
 
-  it('logs a pull whose client closes the connection with status 499 before its wait ends, and leaves no waiter', async t => {
+  // What this case shows under native image: the client's disconnect reaches the pull's handler through the proxied
+  // listener sockets (an early 499, attributable to this pull alone), and afterwards no pull of that session reads (the
+  // roster's record of it stays as the pull left it, through a waking post and past the pull's deadline) or logs.
+  // That a cancelled pull releases its waiter (room subscription, timer, transaction) is the JVM suites' subject:
+  // PullContract "a cancelled pull leaves no subscriber, no timer and no open transaction behind" (in-memory store and
+  // PostgreSQL) and EmberSuite "a client that disconnects from a long poll leaves no waiter behind, without the pull's
+  // time passing" (the same listener wrapper as Main). The server has no surface that shows its waiters from outside.
+  it('under native image, a pull whose client closes the connection is logged with 499 before its wait ends, and no pull of that session reads or logs afterwards', async t => {
     await ok('v1/attach', 'alice', attach('a1', 'api'));
     const attached = await ok('v1/attach', 'bob', attach('b1', 'reviewer'));
     const handle = attached.participant.handle;
-    const attachedSeen = attached.participant.lastSeenAt;
-    assert.ok(attachedSeen);
+    assert.equal(attached.participant.activity, 'Unknown');
     const body = Buffer.from(JSON.stringify(pull('b1', attached.cursor, PullWaitMs)));
     const socket = net.connect(port, '127.0.0.1');
     await new Promise((resolve, reject) => socket.once('connect', resolve).once('error', reject));
     let answered = '';
     socket.on('data', chunk => { answered += chunk; });
     const sent = performance.now();
-    socket.write(Buffer.concat([Buffer.from(`POST /api/v1/pull HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer ${tokens.bob}\r\n`
-      + `Content-Type: application/json\r\nContent-Length: ${body.length}\r\n\r\n`), body]));
-    // The pull's read records the participant as seen: from then on it waits.
-    const waiting = await until('the pull has read and waits', sent + PullWaitMs, async () => {
-      const seen = (await participant(handle)).lastSeenAt;
-      return seen !== attachedSeen ? seen : undefined;
+    socket.write(Buffer.concat([Buffer.from(`POST /api/v1/pull HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Blabber-Version: ${Version}\r\n`
+      + `Authorization: Bearer ${tokens.bob}\r\nContent-Type: application/json\r\nContent-Length: ${body.length}\r\n\r\n`), body]));
+    // The pull's first read records the activity it reports (Busy) and the time: the pull has read and found nothing.
+    const read = await until('the pull has read', sent + PullWaitMs, async () => {
+      const seen = await participant(handle);
+      return seen.activity === 'Busy' ? seen : undefined;
     });
     assert.equal(answered, '');
     socket.destroy();
@@ -168,15 +189,18 @@ describe('the native server', () => {
     t.diagnostic(`pull logged ${closed.status} after ${closed.durationMs} ms (bound ${ClosedPullBoundMs}), seen ${Math.round(performance.now() - disconnected)} ms after the disconnect`);
     assert.equal(closed.status, 499);
     assert.ok(closed.durationMs <= ClosedPullBoundMs, `the closed pull took ${closed.durationMs} ms`);
-    // A waiter left behind would be woken by this post and by its timer, and its read would record Bob as seen again.
+    // A pull of this session still running would read again when this post wakes it and at its deadline, and record
+    // the time of that read; it would log when it ended.
     await ok('v1/post', 'alice', { room: 'deploy-sync', sessionKey: 'pi:a1', to: [], body: 'wake', replyTo: null, requestId: 'wake-1' });
     await sleep(Math.max(0, sent + PullWaitMs + SettleMs - performance.now()));
     const later = await participant(handle);
-    assert.deepEqual([later.lastSeenAt, later.ackedSeq], [waiting, attached.cursor]);
+    assert.deepEqual([later.lastSeenAt, later.ackedSeq], [read.lastSeenAt, read.ackedSeq]);
     assert.deepEqual(events().filter(event => event.route === 'pull').map(event => event.status), [499]);
-    // The control: a pull that does read changes what the roster shows.
+    // The control: a pull that does read changes what the roster shows, and is logged.
     const pulled = await ok('v1/pull', 'bob', pull('b1', attached.cursor, 0));
     assert.deepEqual(pulled.messages.map(message => message.body), ['wake']);
-    assert.notEqual((await participant(handle)).lastSeenAt, waiting);
+    assert.notEqual((await participant(handle)).lastSeenAt, read.lastSeenAt);
+    const pulls = await logged('the control pull is logged', 'pull', 2);
+    assert.deepEqual(pulls.map(event => [event.status, event.userId ?? null]), [[499, null], [200, 'bob']]);
   });
 });
