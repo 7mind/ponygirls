@@ -3,6 +3,7 @@
 export * from './Accept.js';
 export * from './Ack.js';
 export * from './Activity.js';
+export * from './AgentInfo.js';
 export * from './AttachRequest.js';
 export * from './AttachResult.js';
 export * from './DetachRequest.js';

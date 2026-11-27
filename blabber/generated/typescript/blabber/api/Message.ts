@@ -1,5 +1,6 @@
 import {type BaboonGeneratedLatest} from '../../BaboonSharedRuntime.js'
 import {BaboonCodecContext, Lazy} from '../../BaboonSharedRuntime.js'
+import {AgentInfo, AgentInfo_JsonCodec} from './AgentInfo.js'
 import {MessageKind, MessageKind_JsonCodec} from './MessageKind.js'
 
 export class Message implements BaboonGeneratedLatest {
@@ -7,16 +8,18 @@ export class Message implements BaboonGeneratedLatest {
     private readonly _seq: number;
     private readonly _kind: MessageKind;
     private readonly _sender: string;
+    private readonly _agent: AgentInfo;
     private readonly _to: Array<string>;
     private readonly _body: string;
     private readonly _replyTo: number | undefined;
     private readonly _createdAt: string;
 
-    constructor(room: string, seq: number, kind: MessageKind, sender: string, to: Array<string>, body: string, replyTo: number | undefined, createdAt: string) {
+    constructor(room: string, seq: number, kind: MessageKind, sender: string, agent: AgentInfo, to: Array<string>, body: string, replyTo: number | undefined, createdAt: string) {
         this._room = room
         this._seq = seq
         this._kind = kind
         this._sender = sender
+        this._agent = agent
         this._to = to
         this._body = body
         this._replyTo = replyTo
@@ -34,6 +37,9 @@ export class Message implements BaboonGeneratedLatest {
     }
     public get sender(): string {
         return this._sender;
+    }
+    public get agent(): AgentInfo {
+        return this._agent;
     }
     public get to(): Array<string> {
         return this._to;
@@ -54,6 +60,7 @@ export class Message implements BaboonGeneratedLatest {
             seq: this._seq,
             kind: this._kind,
             sender: this._sender,
+            agent: this._agent,
             to: this._to,
             body: this._body,
             replyTo: this._replyTo !== undefined ? this._replyTo : undefined,
@@ -61,12 +68,13 @@ export class Message implements BaboonGeneratedLatest {
         };
     }
 
-    public with(overrides: {room?: string; seq?: number; kind?: MessageKind; sender?: string; to?: Array<string>; body?: string; replyTo?: number | undefined; createdAt?: string}): Message {
+    public with(overrides: {room?: string; seq?: number; kind?: MessageKind; sender?: string; agent?: AgentInfo; to?: Array<string>; body?: string; replyTo?: number | undefined; createdAt?: string}): Message {
         return new Message(
             'room' in overrides ? overrides.room! : this._room,
             'seq' in overrides ? overrides.seq! : this._seq,
             'kind' in overrides ? overrides.kind! : this._kind,
             'sender' in overrides ? overrides.sender! : this._sender,
+            'agent' in overrides ? overrides.agent! : this._agent,
             'to' in overrides ? overrides.to! : this._to,
             'body' in overrides ? overrides.body! : this._body,
             'replyTo' in overrides ? overrides.replyTo! : this._replyTo,
@@ -74,12 +82,13 @@ export class Message implements BaboonGeneratedLatest {
         );
     }
 
-    public static fromPlain(obj: {room: string; seq: number; kind: MessageKind; sender: string; to: Array<string>; body: string; replyTo: number | undefined; createdAt: string}): Message {
+    public static fromPlain(obj: {room: string; seq: number; kind: MessageKind; sender: string; agent: AgentInfo; to: Array<string>; body: string; replyTo: number | undefined; createdAt: string}): Message {
         return new Message(
             obj.room,
             obj.seq,
             obj.kind,
             obj.sender,
+            obj.agent,
             obj.to,
             obj.body,
             obj.replyTo,
@@ -127,6 +136,7 @@ export class Message_JsonCodec {
             "seq": value.seq,
             "kind": MessageKind_JsonCodec.instance.encode(BaboonCodecContext.Default, value.kind),
             "sender": value.sender,
+            "agent": AgentInfo_JsonCodec.instance.encode(BaboonCodecContext.Default, value.agent),
             "to": Array.from(value.to),
             "body": value.body,
             "replyTo": value.replyTo === undefined ? null : value.replyTo,
@@ -144,6 +154,7 @@ export class Message_JsonCodec {
             obj["seq"] as number,
             MessageKind_JsonCodec.instance.decode(BaboonCodecContext.Default, obj["kind"]),
             obj["sender"] as string,
+            AgentInfo_JsonCodec.instance.decode(BaboonCodecContext.Default, obj["agent"]),
             (obj["to"] as unknown[]).map(item => item as string),
             obj["body"] as string,
             obj["replyTo"] === undefined || obj["replyTo"] === null ? undefined : obj["replyTo"] === undefined || obj["replyTo"] === null ? undefined : obj["replyTo"] as number,

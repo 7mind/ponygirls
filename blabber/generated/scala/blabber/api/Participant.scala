@@ -8,7 +8,7 @@ package blabber.api {
     owner: String,
     nick: String,
     kind: ParticipantKind,
-    harness: String,
+    agent: AgentInfo,
     about: String,
     presence: Presence,
     activity: Activity,
@@ -48,7 +48,7 @@ package blabber.api {
         "owner" -> Json.fromString(value.owner),
         "nick" -> Json.fromString(value.nick),
         "kind" -> ParticipantKind_JsonCodec.instance.encode(ctx, value.kind),
-        "harness" -> Json.fromString(value.harness),
+        "agent" -> AgentInfo_JsonCodec.instance.encode(ctx, value.agent),
         "about" -> Json.fromString(value.about),
         "presence" -> Presence_JsonCodec.instance.encode(ctx, value.presence),
         "activity" -> Activity_JsonCodec.instance.encode(ctx, value.activity),
@@ -69,14 +69,14 @@ package blabber.api {
             owner <- getField(jsonObject, "owner").flatMap(v => decodeString(v.hcursor))
             nick <- getField(jsonObject, "nick").flatMap(v => decodeString(v.hcursor))
             kind <- getField(jsonObject, "kind").flatMap(v => ParticipantKind_JsonCodec.circeDecoder(v.hcursor))
-            harness <- getField(jsonObject, "harness").flatMap(v => decodeString(v.hcursor))
+            agent <- getField(jsonObject, "agent").flatMap(v => AgentInfo_JsonCodec.circeDecoder(v.hcursor))
             about <- getField(jsonObject, "about").flatMap(v => decodeString(v.hcursor))
             presence <- getField(jsonObject, "presence").flatMap(v => Presence_JsonCodec.circeDecoder(v.hcursor))
             activity <- getField(jsonObject, "activity").flatMap(v => Activity_JsonCodec.circeDecoder(v.hcursor))
             accept <- getField(jsonObject, "accept").flatMap(v => Accept_JsonCodec.circeDecoder(v.hcursor))
             lastSeenAt <- getField(jsonObject, "lastSeenAt").flatMap(v => decodeOption(decodeString)(v.hcursor))
             ackedSeq <- getField(jsonObject, "ackedSeq").flatMap(v => BaboonJsonCodec.decodeInt(v.hcursor))
-          } yield Participant(handle,owner,nick,kind,harness,about,presence,activity,accept,lastSeenAt,ackedSeq)
+          } yield Participant(handle,owner,nick,kind,agent,about,presence,activity,accept,lastSeenAt,ackedSeq)
         case _ => Left(new IllegalArgumentException("Cannot decode $wire to Participant: object expected"))
       }
     }
