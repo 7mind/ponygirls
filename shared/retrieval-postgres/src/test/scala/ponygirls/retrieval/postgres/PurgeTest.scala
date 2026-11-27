@@ -170,6 +170,37 @@ class PurgeTest extends munit.FunSuite {
     IO.blocking(f.tx(c => Jdbc.one(c,"SELECT ?=ANY(pg_blocking_pids(?))",holder,waiter)(_.getBoolean(1)).contains(true)))
       .flatMap(blocked => if(blocked) IO.unit else IO.sleep(10.millis) *> waitBlocked(f,holder,waiter))
 
+  test("Effectual-GoodCommunication: a put whose source row is purged after its insert found the row completes as a fresh projection") {
+    val f=new PgFixture(Some(profile)); f.store.put(source("raced","alpha old",Set("reader")))
+    val claim=f.tx(c => f.index.claim(c,30,Instant.now())).get
+    val renewed=source("raced","alpha renewed",Set("reader")).copy(version="version-2")
+    def pidOf(c: Connection): Int = Jdbc.one(c,"SELECT pg_backend_pid()")(_.getInt(1)).get
+    // A worker renewing its lease holds the source row. Behind it the purge waits, and behind the purge the put's lock of
+    // the row it found: when the holder commits, the purge deletes the row before the put can lock it.
+    val (purged,put)=Using.resource(DriverManager.getConnection(f.url,"postgres","")) { holder =>
+      holder.setAutoCommit(false)
+      f.index.renew(holder,claim,30)
+      (for {
+        purgePid <- Deferred[IO,Int]
+        purge <- IO.blocking(f.tx { c => purgePid.complete(pidOf(c)).unsafeRunSync(); f.index.purge(c,"raced") }).attempt.start
+        purger <- purgePid.get
+        _ <- waitBlocked(f,pidOf(holder),purger)
+        putPid <- Deferred[IO,Int]
+        put <- IO.blocking(f.tx { c => putPid.complete(pidOf(c)).unsafeRunSync(); f.index.put(c,renewed) }).attempt.start
+        putter <- putPid.get
+        _ <- waitBlocked(f,purger,putter)
+        _ <- IO.blocking(holder.commit())
+        purged <- purge.joinWithNever
+        put <- put.joinWithNever
+      } yield (purged,put)).timeout(30.seconds).unsafeRunSync()
+    }
+    assertEquals(purged,Right(()))
+    assertEquals(put,Right(()))
+    assertEquals(f.tx(c => Jdbc.one(c,"SELECT epoch,version FROM pony_retrieval_sources WHERE namespace=? AND id=?",Jdbc.key(f.index.namespace),Jdbc.key("raced"))(r => (r.getLong(1),Jdbc.unkey(r.getString(2))))),Some((1L,"version-2")))
+    assertEquals(intercept[RetrievalError](f.tx(c => f.index.accept(c,claim,0,List(vector)))).code,"stale-claim")
+    f.store.publishAll()
+    modes.foreach(mode => assertEquals(f.store.search(query(mode)).hits.map(h => (h.id,h.version,h.chunk.text)),List(("raced","version-2","alpha renewed"))))
+  }
   test("Effectual-GoodCommunication: a purge that waits for an uncommitted publication deletes what that publication commits") {
     val f=new PgFixture(Some(profile)); f.store.put(source("purged","alpha",Set("reader"))); f.store.put(source("kept","alpha",Set("reader")))
     val claim=f.tx(c => f.index.claim(c,30,Instant.now())).get

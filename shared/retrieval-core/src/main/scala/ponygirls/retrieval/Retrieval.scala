@@ -106,13 +106,24 @@ final case class InputChunk(id: String,text: String,provenance: ChunkProvenance)
 /** `owners` are the exact account IDs of this version's contributors, for indexing policy only (not audience). */
 final case class SourceProjection(id: String,version: String,chunks: List[InputChunk],attributes: Vector[ProjectionAttribute],audience: Set[String],eligible: Boolean,archived: Boolean,expiresAt: Option[EpochSeconds],owners: Set[String] = Set.empty)
 /** The principals of one query: a source is visible when its audience contains at least one of them. Non-empty and
-  * bounded; there is no value meaning "every source". */
-final case class Principals private (values: Set[String])
+  * bounded; there is no value meaning "every source". Not a case class: no mirror, `apply` or `copy` skips `of`. */
+final class Principals private (val values: Set[String]) {
+  override def equals(other: Any): Boolean = other match {
+    case that: Principals => values==that.values
+    case _ => false
+  }
+  override def hashCode: Int = values.hashCode
+  override def toString: String = s"Principals($values)"
+}
 object Principals {
   /** Blabber's largest query: 512 rooms, three labels each (`r:R`, `d:R:<account>`, `x:R`). */
   val Max = 1536
-  def of(values: Set[String]): Principals = {
+  /** The invariant, also checked by the adapter at each entry where principals reach SQL. */
+  def check(principals: Principals): Unit = check(principals.values)
+  private def check(values: Set[String]): Unit =
     RetrievalChecks(values.nonEmpty && values.size<=Max && values.forall(_.nonEmpty),"invalid","invalid retrieval principals")
+  def of(values: Set[String]): Principals = {
+    check(values)
     new Principals(values)
   }
   def one(value: String): Principals = of(Set(value))

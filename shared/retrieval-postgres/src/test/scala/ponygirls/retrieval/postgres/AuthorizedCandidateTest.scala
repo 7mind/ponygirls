@@ -1,5 +1,6 @@
 package ponygirls.retrieval.postgres
 
+import ponygirls.auth.{IndexingChoice,IndexingPolicy,IndexingPreferenceSql,IndexingService}
 import ponygirls.retrieval.*
 import java.time.Instant
 
@@ -84,6 +85,30 @@ class AuthorizedCandidateTest extends munit.FunSuite {
     // The lexical path is exact, not the candidate-window total, even beyond the window.
     val lexical=f.store.search(query(RetrievalMode.Lexical))
     assertEquals(lexical.total,(FilteredSources+AuthorizedSources).toLong); assertEquals(lexical.countScope,CountScope.ExactMatches)
+  }
+  test("Blackbox-GoodCommunication: in a controlled store, parked heads are matched against the set after opt-in and before materialisation") {
+    val f=new PgFixture(Some(profile)); val service=IndexingService.Manure; val policy=IndexingPolicy(true,allowOptIn=true,allowOptOut=true)
+    val index=new PostgresRetrieval(f.index.namespace,f.profile,service,policy); f.tx(index.initialize)
+    val parkedOwner=s"${f.index.namespace}/parked"; val indexedOwner=s"${f.index.namespace}/indexed"
+    def choice(value: IndexingChoice): Unit = f.tx(c => { IndexingPreferenceSql.store(c,service,policy).setChoice(parkedOwner,value); () })
+    val labels=Set("r:one","r:two","d:one:reader","absent")
+    val parked=Map("parked-room-one" -> Set("r:one"),"parked-room-two" -> Set("r:two","other"),"parked-direct" -> Set("d:one:reader"),"parked-other-room" -> Set("r:three","d:one:other"))
+    choice(IndexingChoice.Disable)
+    f.tx { c =>
+      parked.foreach((id,audience) => index.put(c,source(id,"alpha parked",audience).copy(owners=Set(parkedOwner))))
+      index.put(c,source("indexed-room-two","alpha indexed",Set("r:two")).copy(owners=Set(indexedOwner)))
+    }
+    choice(IndexingChoice.Enable)
+    val stillParked=f.tx(c => Jdbc.rows(c,"SELECT id FROM pony_retrieval_sources WHERE namespace=? AND head_parked",Jdbc.key(index.namespace))(r => Jdbc.unkey(r.getString(1)))).toSet
+    assertEquals(stillParked,parked.keySet)
+    val q=query(RetrievalMode.Lexical).copy(principals=Principals.of(labels))
+    val page=f.tx(c => index.search(c,q,None))
+    val expected=Set("parked-room-one","parked-room-two","parked-direct","indexed-room-two")
+    assertEquals((page.hits.map(_.id).toSet,page.total),(expected,expected.size.toLong))
+    f.tx { c =>
+      page.hits.foreach(hit => assert(index.visible(c,q,hit),hit.id))
+      assert(!index.visible(c,q,"parked-other-room"))
+    }
   }
   test("Blackbox-GoodCommunication: a set of principals is matched against each audience before each candidate-window leg, the counts, pending and visible") {
     val f=new PgFixture(Some(windowProfile),Window)
