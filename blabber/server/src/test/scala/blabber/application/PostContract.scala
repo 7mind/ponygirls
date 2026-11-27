@@ -180,7 +180,8 @@ trait PostContract { self: ContractBase =>
     _ <- world.attach(Carol, "pi:c1", "worker")
     _ <- world.attach(Alice, "pi:a2", "second")
     room <- world.post(Alice, "pi:a1", "to the room")
-    _ = assertEquals(room.recipients.map(_.handle), Vector("bob/reviewer", "carol/worker", "alice/second"))
+    // A room message reports every other active participant by handle; a direct message its recipients as addressed.
+    _ = assertEquals(room.recipients.map(_.handle), Vector("alice/second", "bob/reviewer", "carol/worker"))
     direct <- world.post(Alice, "pi:a1", "to two", to = Vector("carol/worker", "alice/second", "carol/worker"))
     _ = assertEquals(direct.recipients.map(_.handle), Vector("carol/worker", "alice/second"))
     stored <- world.all()

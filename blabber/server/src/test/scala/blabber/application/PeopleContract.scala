@@ -12,7 +12,8 @@ trait PeopleContract { self: ContractBase =>
     _ = assertEquals(joined.room, Room(MainRoom, "", RetentionDays, 0, "alice", Start, None))
     person = joined.participant.participant
     _ = assertEquals((person.handle.text, person.kind, person.displayName, person.agent, person.sessionKey), ("alice/human", ParticipantKind.Human, "Alice Liddell", None, None))
-    _ = assertEquals((person.about, person.accept, person.activity, joined.participant.presence, person.lastSeenAt), ("reviews", Accept.Room, Activity.Unknown, Presence.Online, Some(Start)))
+    // A join is not a sight of the person: without a live socket the person is Away.
+    _ = assertEquals((person.about, person.accept, person.activity, joined.participant.presence, person.lastSeenAt), ("reviews", Accept.Room, Activity.Unknown, Presence.Away, None))
     _ = assertEquals((joined.readSeq, joined.roster), (0, Vector(joined.participant)))
     _ <- world.attach(Bob, "pi:b1", "reviewer")
     _ <- world.post(Bob, "pi:b1", "one")
@@ -49,25 +50,28 @@ trait PeopleContract { self: ContractBase =>
     _ <- world.attach(Alice, "pi:a1", "humans")
   } yield () }
 
-  check("a person's message is a person's: senderKind Human, no agent; the outlook of a person is Present within the presence window and Away after it") { world => for {
+  check("a person's message is a person's: senderKind Human, no agent; the outlook of a person is Present while its tab was seen within the presence window, Away otherwise") { world => for {
     _ <- world.attach(Bob, "pi:b1", "reviewer")
     _ <- world.join(AlicePerson)
     _ <- world.join(BobPerson)
+    unseen <- world.say(AlicePerson, "before bob's tab shows the room")
+    _ = assertEquals(unseen.recipients, Vector(RecipientOutlook("bob/human", Outlook.Away), RecipientOutlook("bob/reviewer", Outlook.IdleNoWake)))
+    _ <- world.service.shows(BobPerson, MainRoom)
     room <- world.say(AlicePerson, "hello")
-    _ = assertEquals(room.recipients, Vector(RecipientOutlook("bob/reviewer", Outlook.IdleNoWake), RecipientOutlook("bob/human", Outlook.Present)))
-    pulled <- world.pull(Bob, "pi:b1", after = 0)
+    _ = assertEquals(room.recipients, Vector(RecipientOutlook("bob/human", Outlook.Present), RecipientOutlook("bob/reviewer", Outlook.IdleNoWake)))
+    pulled <- world.pull(Bob, "pi:b1", after = 1)
     _ = assertEquals(pulled.messages.map(m => (m.seq, m.kind, m.actor, m.sender.map(s => s.handle -> s.kind), m.agent, m.event, m.body)),
-      Vector((1, MessageKind.Chat, "alice", Some("alice/human" -> ParticipantKind.Human), None, None, "hello")))
+      Vector((2, MessageKind.Chat, "alice", Some("alice/human" -> ParticipantKind.Human), None, None, "hello")))
     _ <- world.time.advance(PresenceWindow + 1.milli)
     direct <- world.say(AlicePerson, "to bob in person", to = Vector("bob/human"))
     _ = assertEquals(direct.recipients, Vector(RecipientOutlook("bob/human", Outlook.Away)))
     toAgent <- world.say(AlicePerson, "to bob's agent", to = Vector("bob/reviewer"))
-    _ = assertEquals(toAgent.seq, 3)
+    _ = assertEquals(toAgent.seq, 4)
     toPerson <- world.post(Bob, "pi:b1", "to alice in person", to = Vector("alice/human"))
-    agentSide <- world.pull(Bob, "pi:b1", after = 1)
-    _ = assertEquals(seqs(agentSide.messages), Vector(3))
+    agentSide <- world.pull(Bob, "pi:b1", after = 2)
+    _ = assertEquals(seqs(agentSide.messages), Vector(4))
     alice <- world.history(AlicePerson)
-    _ = assertEquals(seqs(alice), Vector(1, 2, 3, toPerson.seq))
+    _ = assertEquals(seqs(alice), Vector(1, 2, 3, 4, toPerson.seq))
   } yield () }
 
   checkWith("say has the limits and the replay of post, and a person cannot address itself", limits.copy(bodyBytes = 16, postsPerMinute = 3)) { world => for {
@@ -118,7 +122,7 @@ trait PeopleContract { self: ContractBase =>
     read <- world.history(AlicePerson)
     _ = assertEquals(bodies(read), Vector("to the room"))
     back <- world.join(AlicePerson)
-    _ = assertEquals((back.participant.participant.id, back.participant.presence, back.readSeq), (left.participant.id, Presence.Online, 0))
+    _ = assertEquals((back.participant.participant.id, back.participant.presence, back.readSeq), (left.participant.id, Presence.Away, 0))
   } yield () }
 
   check("the read mark moves forward only and never beyond the head; it needs the caller's active person") { world => for {
@@ -144,7 +148,7 @@ trait PeopleContract { self: ContractBase =>
     _ <- world.join(AlicePerson)
     _ <- world.join(BobPerson)
     fromBob <- world.say(BobPerson, "from bob in person")
-    _ = assertEquals(fromBob.recipients, Vector(RecipientOutlook("alice/api", Outlook.NotAccepting), RecipientOutlook("alice/human", Outlook.Present)))
+    _ = assertEquals(fromBob.recipients, Vector(RecipientOutlook("alice/api", Outlook.NotAccepting), RecipientOutlook("alice/human", Outlook.Away)))
     fromAlice <- world.say(AlicePerson, "from alice in person", to = Vector("alice/api"))
     _ = assertEquals(fromAlice.recipients, Vector(RecipientOutlook("alice/api", Outlook.IdleNoWake)))
     pulled <- world.pull(Alice, "pi:a1", after = 0)
@@ -179,4 +183,34 @@ trait PeopleContract { self: ContractBase =>
     lines <- world.moderated
     _ = assertEquals(lines, Vector(s"moderation action=detach account=root room=$MainRoom target=alice/human", s"moderation action=detach account=root room=$MainRoom target=bob/reviewer"))
   } yield () }
+
+  check("the presence port: a report that a visible tab shows the room makes the person Online, at most once per third of the presence window; a token is forbidden; without an active person nothing changes") { world =>
+    val third = PresenceWindow / ChatService.PresenceRefreshDivisor.toLong
+    for {
+      _ <- world.attach(Bob, "pi:b1", "reviewer")
+      _ <- world.join(AlicePerson)
+      _ <- expectFault(world.service.shows(Alice, MainRoom), FaultCode.Forbidden)
+      _ <- expectFault(world.service.shows(AlicePerson, "Bad Room"), FaultCode.Invalid)
+      _ <- world.service.shows(BobPerson, MainRoom)
+      _ <- world.service.shows(AlicePerson, "nowhere")
+      before <- world.announced
+      _ <- world.service.shows(AlicePerson, MainRoom)
+      seen <- world.participant(Bob, "alice/human")
+      _ = assertEquals((seen.presence, seen.participant.lastSeenAt), (Presence.Online, Some(Start)))
+      _ <- world.time.advance(third - 1.milli)
+      _ <- world.service.shows(AlicePerson, MainRoom)
+      kept <- world.participant(Bob, "alice/human")
+      _ <- world.time.advance(1.milli)
+      _ <- world.service.shows(AlicePerson, MainRoom)
+      moved <- world.participant(Bob, "alice/human")
+      _ = assertEquals((kept.participant.lastSeenAt, moved.participant.lastSeenAt), (Some(Start), Some(Start.plusMillis(third.toMillis))))
+      announced <- world.announced
+      _ = assertEquals(announced.drop(before.size), Vector(blabber.support.Announced(MainRoom, 0), blabber.support.Announced(MainRoom, 0)))
+      _ <- world.time.advance(PresenceWindow + 1.milli)
+      away <- world.participant(Bob, "alice/human")
+      _ = assertEquals(away.presence, Presence.Away)
+      // The production value: a third of the window.
+      _ = assertEquals(ChatService.PresenceRefreshDivisor, 3)
+    } yield ()
+  }
 }

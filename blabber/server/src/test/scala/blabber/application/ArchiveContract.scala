@@ -18,7 +18,7 @@ trait ArchiveContract { self: ContractBase =>
     _ <- expectFault(world.archive(Root, true, room = "nowhere"), FaultCode.NotFound)
     _ <- expectFault(world.archive(Root, true, room = "Bad Room"), FaultCode.Invalid)
     roster <- world.service.roster(Root, MainRoom)
-    _ = assertEquals((roster.room.archived, roster.room.lastSeq, roster.participants.map(_.presence)), (None, 0, Vector(Presence.Online, Presence.Online)))
+    _ = assertEquals((roster.room.archived, roster.room.lastSeq, roster.participants.map(_.presence)), (None, 0, Vector(Presence.Online, Presence.Away)))
   } yield () }
 
   check("archive detaches every active participant, records a System message Archived of the administrator without a sender, and marks the room") { world => for {
@@ -122,7 +122,7 @@ trait ArchiveContract { self: ContractBase =>
     missed <- world.pull(Alice, "pi:a1", after = back.cursor)
     _ = assertEquals(missed.messages.map(m => (m.event, m.actor, m.sender)), Vector((Some(SystemEvent.Archived), "root", None), (Some(SystemEvent.Unarchived), "root", None)))
     joined <- world.join(BobPerson)
-    _ = assertEquals(joined.participant.presence, Presence.Online)
+    _ = assertEquals((joined.participant.presence, joined.participant.participant.state), (Presence.Away, ParticipantState.Active))
     lines <- world.moderated
     _ = assertEquals(lines, Vector(s"moderation action=archive account=root room=$MainRoom", s"moderation action=unarchive account=root room=$MainRoom"))
   } yield () }

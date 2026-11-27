@@ -14,6 +14,7 @@ trait RoomListContract { self: ContractBase =>
     _ <- world.attach(Bob, "pi:b2", "gone")
     _ <- world.detachSession(Bob, "pi:b2")
     _ <- world.join(BobPerson)
+    _ <- world.service.shows(BobPerson, MainRoom)
     _ <- world.post(Alice, "pi:a1", "to the room")
     _ <- world.time.advance(1.second)
     _ <- world.post(Alice, "pi:a1", "to bob", to = Vector("bob/reviewer"))

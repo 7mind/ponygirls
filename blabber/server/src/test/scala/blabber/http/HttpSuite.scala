@@ -136,7 +136,7 @@ final class HttpSuite extends ChatSuite {
       routes.call("say", Accounts.Alice, api.SayRequest.codecJson, api.SayRequest("deploy-sync", Nil, "hello", None, "r1")),
       routes.call("read-mark", Accounts.Alice, api.MarkReadRequest.codecJson, api.MarkReadRequest("deploy-sync", 0)),
       routes.call("archive", Accounts.Root, api.ArchiveRequest.codecJson, api.ArchiveRequest("deploy-sync", true)),
-      routes.call("history", Accounts.Root, api.HistoryRequest.codecJson, api.HistoryRequest("deploy-sync", None, None, 10, true))).sequence
+      routes.call("history", Accounts.Alice, api.HistoryRequest.codecJson, api.HistoryRequest("deploy-sync", None, None, 10, true))).sequence
     _ = refused.foreach(reply => assertFailure(reply, 403, "forbidden"))
     stored <- routes.world.all()
     roster <- routes.world.service.roster(Fixtures.Root, "deploy-sync")
@@ -149,8 +149,8 @@ final class HttpSuite extends ChatSuite {
     root <- routes.browserGet("/api/v1/whoami", "root").map(_.as(api.Identity.codecJson))
     _ = assertEquals((root.admin, root.browser), (true, true))
     joined <- routes.browser("join", "alice", api.JoinRequest.codecJson, api.JoinRequest("deploy-sync", "in person", None)).map(_.as(api.JoinResult.codecJson))
-    person = api.Participant("alice/human", "alice", "human", api.ParticipantKind.Human, "Alice", None, "in person", api.Presence.Online, api.Activity.Unknown,
-      api.Accept.Room, Some("2026-11-26T18:40:00Z"), None)
+    person = api.Participant("alice/human", "alice", "human", api.ParticipantKind.Human, "Alice", None, "in person", api.Presence.Away, api.Activity.Unknown,
+      api.Accept.Room, None, None)
     _ = assertEquals(joined, api.JoinResult(api.RoomInfo("deploy-sync", "", 30, 0, "alice", "2026-11-26T18:40:00Z", None, None), person, 0, List(person)))
     _ <- routes.attach(Accounts.Bob, "pi:b1", "reviewer")
     _ <- routes.post(Accounts.Bob, "pi:b1", "for alice in person", to = List("alice/human"))
@@ -160,7 +160,7 @@ final class HttpSuite extends ChatSuite {
     _ = assertEquals(marked, api.MarkReadResult("deploy-sync", 1))
     rooms <- routes.browserGet("/api/v1/rooms", "alice").map(_.as(api.RoomsResult.codecJson))
     _ = assertEquals(rooms.rooms.map(e => (e.member, e.joined, e.people, e.agents, e.peopleOnline, e.agentsOnline, e.lastVisibleAt, e.readSeq, e.unread, e.unreadDirect)),
-      List((true, true, 1, 1, 1, 1, Some("2026-11-26T18:40:00Z"), Some(1), Some(0), Some(0))))
+      List((true, true, 1, 1, 0, 1, Some("2026-11-26T18:40:00Z"), Some(1), Some(0), Some(0))))
     bobRooms <- routes.get("/api/v1/rooms", Some(Accounts.Bob)).map(_.as(api.RoomsResult.codecJson))
     _ = assertEquals(bobRooms.rooms.map(e => (e.joined, e.readSeq, e.unread, e.unreadDirect)), List((false, None, None, None)))
     roster <- routes.call("roster", Accounts.Bob, api.RosterRequest.codecJson, api.RosterRequest("deploy-sync")).map(_.as(api.RosterResult.codecJson))

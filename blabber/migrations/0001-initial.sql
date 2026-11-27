@@ -40,7 +40,12 @@ CREATE TABLE participants (
   accept text NOT NULL CHECK (accept IN ('room', 'own')),
   -- An agent session's acknowledged sequence; a person's read mark.
   acked_seq integer NOT NULL CHECK (acked_seq >= 0),
+  -- When the participant was last seen: an agent session's attach and pulls; for a person only the live socket's report
+  -- that a visible tab shows the room. Absent for a person never seen.
   last_seen_at timestamptz,
+  -- When the participant last became active (attach, join, or again after leaving): with last_seen_at the measure of
+  -- the absence sweep.
+  active_since timestamptz NOT NULL,
   activity text NOT NULL CHECK (activity IN ('unknown', 'busy', 'idle', 'idle-nowake', 'blocked-on-user')),
   left_at timestamptz,
   CHECK ((state = 'left') = (left_at IS NOT NULL)),

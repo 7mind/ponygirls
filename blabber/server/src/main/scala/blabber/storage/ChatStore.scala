@@ -22,7 +22,8 @@ final case class NewParticipant(
   about: String,
   accept: Accept,
   ackedSeq: Int,
-  lastSeenAt: Instant
+  lastSeenAt: Option[Instant],
+  activeSince: Instant
 )
 
 /** One read of a room for a participant: the room head, the newest deliverable messages above the cursor, oldest
@@ -103,8 +104,12 @@ trait ChatTransaction {
     * set only when one is given; its acknowledged sequence is never touched: a pull, which holds no room lock, may
     * have recorded both since the caller read the participant. */
   def reattach(id: Long, nick: String, agent: AgentInfo, about: String, accept: Accept, activity: Option[Activity], seenAt: Instant): Participant
-  /** Makes the person participant active with the given display name and description; the read mark is kept. */
-  def rejoin(id: Long, displayName: String, about: String, seenAt: Instant): Participant
+  /** Makes the person participant active since `at` with the given display name and description; the read mark and the
+    * last-seen time are kept. */
+  def rejoin(id: Long, displayName: String, about: String, at: Instant): Participant
+  /** Records that the active participant was seen at `at`, unless it was seen after `unlessAfter`; the room head when it
+    * was recorded, empty otherwise. */
+  def touch(id: Long, at: Instant, unlessAfter: Instant): Option[Int]
   def leave(id: Long, at: Instant): Unit
   /** Records a pull of an active participant: it acknowledges `after`, never backwards and never beyond the head of
     * its room. The participant as it is after that, and as it stays until the transaction ends (nothing else can
@@ -126,10 +131,13 @@ trait ChatTransaction {
     * Empty when the room does not exist or the reader may not read it (no participant, active or left, of its account,
     * unless `reader.anyRoom`): membership, messages and head are one state of the store. */
   def history(room: String, reader: Reader, page: HistoryPage, limit: Int): Option[HistoryRead]
+  /** The room when the reader may read it, under the same condition as [[history]]. */
+  def readable(room: String, reader: Reader): Option[Room]
   /** The room and its participants in creation order, under the same condition and as one state of the store. */
   def roster(room: String, reader: Reader): Option[(Room, Vector[Participant])]
 
-  /** Marks the room's active participants last seen before `seenBefore` as left at `at`; how many. */
+  /** Marks as left at `at` the room's active participants whose last sight (the later of the last-seen time and the time
+    * they became active) is before `seenBefore`; how many. */
   def absent(room: String, seenBefore: Instant, at: Instant): Int
   /** Deletes the room's messages created before `cutoff` and its participants that left before `cutoff`. A remaining
     * message keeps the owner, handle and agent of a sender or recipient that is deleted. */
