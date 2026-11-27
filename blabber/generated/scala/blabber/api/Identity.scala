@@ -1,0 +1,76 @@
+import io.circe.Decoder.{decodeBoolean, decodeString}
+import io.circe.Json
+import _root_.baboon.runtime.shared.{BaboonJsonCodec, BaboonCodecContext, BaboonGeneratedLatest, Lazy}
+
+package blabber.api {
+  final case class Identity(
+    userId: String,
+    userType: String,
+    displayName: String,
+    admin: Boolean,
+    versions: VersionInfo
+  ) extends BaboonGeneratedLatest {
+    override def baboonDomainVersion: String = Identity.baboonDomainVersion
+    override def baboonDomainIdentifier: String = Identity.baboonDomainIdentifier
+    override def baboonTypeIdentifier: String = Identity.baboonTypeIdentifier
+    override def baboonSameInVersions: List[String] = Identity.baboonSameInVersions
+    override def baboonForwardReadable: Map[String, String] = Identity.baboonForwardReadable
+    override def baboonMinReaderVersions: Map[String, String] = Identity.baboonMinReaderVersions
+  }
+  
+  object Identity {
+    def baboonDomainVersion: String = "0.1.0"
+    def baboonDomainIdentifier: String = "blabber.api"
+    def baboonTypeIdentifier: String = "blabber.api/:#Identity"
+    private lazy val _baboonSameInVersions: List[String] = List("0.1.0")
+    def baboonSameInVersions: List[String] = _baboonSameInVersions
+    private lazy val _baboonForwardReadable: Map[String, String] = Map("0.1.0" -> "identical")
+    def baboonForwardReadable: Map[String, String] = _baboonForwardReadable
+    private lazy val _baboonMinReaderVersions: Map[String, String] = Map("json-additive" -> "0.1.0", "prefix-compact" -> "0.1.0", "prefix-any-mode" -> "0.1.0", "identical" -> "0.1.0")
+    def baboonMinReaderVersions: Map[String, String] = _baboonMinReaderVersions
+    def codecJson: BaboonJsonCodec[Identity] = Identity_JsonCodec.instance
+  }
+  
+  object Identity_JsonCodec extends BaboonJsonCodec.BaseGenerated[Identity, BaboonJsonCodec[Identity]] {
+    def encode(ctx: BaboonCodecContext, value: Identity): Json = {
+      if (this ne LazyInstance.value) {
+        return LazyInstance.value.encode(ctx, value)
+      }
+      
+      Json.obj(
+        "userId" -> Json.fromString(value.userId),
+        "userType" -> Json.fromString(value.userType),
+        "displayName" -> Json.fromString(value.displayName),
+        "admin" -> Json.fromBoolean(value.admin),
+        "versions" -> VersionInfo_JsonCodec.instance.encode(ctx, value.versions)
+      )
+    }
+    
+    def decode(ctx: BaboonCodecContext, wire: Json): Either[Throwable, Identity] = {
+      if (this ne LazyInstance.value) {
+        return LazyInstance.value.decode(ctx, wire)
+      }
+      
+      wire.asObject match {
+        case Some(jsonObject) => for {
+            userId <- getField(jsonObject, "userId").flatMap(v => decodeString(v.hcursor))
+            userType <- getField(jsonObject, "userType").flatMap(v => decodeString(v.hcursor))
+            displayName <- getField(jsonObject, "displayName").flatMap(v => decodeString(v.hcursor))
+            admin <- getField(jsonObject, "admin").flatMap(v => decodeBoolean(v.hcursor))
+            versions <- getField(jsonObject, "versions").flatMap(v => VersionInfo_JsonCodec.circeDecoder(v.hcursor))
+          } yield Identity(userId,userType,displayName,admin,versions)
+        case _ => Left(new IllegalArgumentException("Cannot decode $wire to Identity: object expected"))
+      }
+    }
+  
+    def baboonDomainVersion: String = Identity.baboonDomainVersion
+    
+    def baboonDomainIdentifier: String = Identity.baboonDomainIdentifier
+    
+    def baboonTypeIdentifier: String = Identity.baboonTypeIdentifier
+  
+    private lazy val cachedLazyInstance: Lazy[BaboonJsonCodec[Identity]] = Lazy(Identity_JsonCodec)
+    override protected def LazyInstance: Lazy[BaboonJsonCodec[Identity]] = cachedLazyInstance
+    override def instance: BaboonJsonCodec[Identity] = LazyInstance.value
+  }
+}

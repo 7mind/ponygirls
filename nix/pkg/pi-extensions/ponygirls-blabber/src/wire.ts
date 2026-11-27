@@ -1,0 +1,50 @@
+/**
+ * Shape checks for response JSON. The generated codecs cast fields without
+ * checking them, so a response is checked here before it is decoded.
+ */
+import { Accept_values } from "@ponygirls/blabber-api/blabber/api/Accept.js";
+import { Activity_values } from "@ponygirls/blabber-api/blabber/api/Activity.js";
+import { MessageKind_values } from "@ponygirls/blabber-api/blabber/api/MessageKind.js";
+import { Outlook_values } from "@ponygirls/blabber-api/blabber/api/Outlook.js";
+import { ParticipantKind_values } from "@ponygirls/blabber-api/blabber/api/ParticipantKind.js";
+import { Presence_values } from "@ponygirls/blabber-api/blabber/api/Presence.js";
+
+export type Check = (value: unknown) => boolean;
+
+/** Sequence numbers and counters are `i32` in the contract and never negative. */
+const I32_MAX = 2 ** 31 - 1;
+
+const text: Check = (value) => typeof value === "string";
+const flag: Check = (value) => typeof value === "boolean";
+const count: Check = (value) => typeof value === "number" && Number.isInteger(value) && value >= 0 && value <= I32_MAX;
+const optional = (check: Check): Check => (value) => value === undefined || value === null || check(value);
+const list = (check: Check): Check => (value) => Array.isArray(value) && value.every(check);
+const oneOf = (values: readonly string[]): Check => (value) => typeof value === "string" && values.includes(value);
+const record = (fields: Readonly<Record<string, Check>>): Check => (value) => {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) return false;
+  const row = value as Record<string, unknown>;
+  return Object.entries(fields).every(([name, check]) => check(row[name]));
+};
+
+const agent = record({ username: text, hostname: text, harness: text, sessionId: text, model: text, effort: text });
+const participant = record({
+  handle: text, owner: text, nick: text, kind: oneOf(ParticipantKind_values), agent, about: text,
+  presence: oneOf(Presence_values), activity: oneOf(Activity_values), accept: oneOf(Accept_values),
+  lastSeenAt: optional(text), ackedSeq: count,
+});
+const room = record({ id: text, topic: text, retentionDays: count, lastSeq: count, createdBy: text, createdAt: text });
+const message = record({
+  room: text, seq: count, kind: oneOf(MessageKind_values), sender: text, agent, to: list(text), body: text,
+  replyTo: optional(count), createdAt: text,
+});
+
+export const isFailure = record({ code: text, message: text });
+export const isVersionInfo = record({ current: text, minimum: text, supported: list(text) });
+export const isAck = record({ ok: flag });
+export const isAttachResult = record({ room, participant, cursor: count, roster: list(participant) });
+export const isPostResult = record({
+  seq: count, createdAt: text, recipients: list(record({ handle: text, outlook: oneOf(Outlook_values) })), replayed: flag,
+});
+export const isPullResult = record({ messages: list(message), omitted: count, next: count });
+export const isHistoryResult = record({ messages: list(message) });
+export const isRosterResult = record({ room, participants: list(participant) });
