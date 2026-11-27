@@ -4,6 +4,7 @@
 { lib, runCommand, runCommandCC, stdenv, typescript, ponygirls-pi-ui, ponygirls-pi-settings }:
 let
   chronicleApi = import ./chronicle-api.nix { inherit runCommand typescript; };
+  blabberApi = import ./blabber-api.nix { inherit runCommand typescript; };
 in
 (if stdenv.hostPlatform.isDarwin then runCommandCC else runCommand) "ponygirls-pi-extensions" {
   src = lib.cleanSourceWith {
@@ -20,4 +21,5 @@ in
   ln -s ${ponygirls-pi-ui} $out/node_modules/@ponygirls/pi-ui
   ln -s ${ponygirls-pi-settings} $out/node_modules/@ponygirls/pi-settings
   ln -s ${chronicleApi} $out/node_modules/@ponygirls/chronicle-api
+  ln -s ${blabberApi} $out/node_modules/@ponygirls/blabber-api
 ''

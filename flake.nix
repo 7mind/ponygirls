@@ -1138,6 +1138,30 @@
             node --test tests/*.test.ts tests/*.test.mjs
             touch $out
           '';
+          # The Blabber extension: type check, then its Node suites (in-memory service on a manual clock;
+          # the HTTP client is exercised against that service behind a loopback listener).
+          ponygirls-blabber = pkgs.runCommand "ponygirls-blabber-test" {
+            nativeBuildInputs = [ pkgs.nodejs pkgs.typescript ];
+            PI_BLABBER_SDK_ROOT = "${self.packages.${system}.pi-coding-agent}/lib/node_modules/pi-monorepo";
+            PI_OFFLINE = "1";
+            PI_TELEMETRY = "0";
+          } ''
+            export HOME=$TMPDIR
+            cp -r ${./nix/pkg/pi-extensions/ponygirls-blabber} ponygirls-blabber
+            chmod -R u+w ponygirls-blabber
+            cd ponygirls-blabber
+            mkdir -p node_modules/@earendil-works node_modules/@ponygirls
+            ln -s ${self.packages.${system}.ponygirls-pi-extensions}/node_modules/@ponygirls/blabber-api node_modules/@ponygirls/blabber-api
+            ln -s ${self.packages.${system}.ponygirls-pi-ui} node_modules/@ponygirls/pi-ui
+            ln -s ${self.packages.${system}.ponygirls-pi-settings} node_modules/@ponygirls/pi-settings
+            ln -s "$PI_BLABBER_SDK_ROOT" node_modules/@earendil-works/pi-coding-agent
+            ln -s "$PI_BLABBER_SDK_ROOT/node_modules/@earendil-works/pi-tui" node_modules/@earendil-works/pi-tui
+            ln -s "$PI_BLABBER_SDK_ROOT/node_modules/typebox" node_modules/typebox
+            ln -s "$PI_BLABBER_SDK_ROOT/node_modules/@types" node_modules/@types
+            tsc -p tsconfig.json
+            node --test tests/*.test.ts tests/*.test.mjs
+            touch $out
+          '';
           ponygirls-tokemon = pkgs.runCommand "ponygirls-tokemon-test" {
             nativeBuildInputs = [ pkgs.nodejs pkgs.typescript pkgs.python3 ];
             PI_SDK_ROOT = "${self.packages.${system}.pi-coding-agent}/lib/node_modules/pi-monorepo";
