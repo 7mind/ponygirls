@@ -2,6 +2,7 @@ package blabber
 
 import blabber.auth.{AuthConfig, TokenConfig, UserConfig}
 import blabber.domain.{AccountType, ConfigFault, Limits, LiveLimits}
+import blabber.application.SearchService
 import blabber.retrieval.{MessageProjection, ProjectionPolicy}
 import io.circe.{Decoder, HCursor, Json}
 import java.nio.file.{Files, Path}
@@ -96,12 +97,35 @@ object Config {
       get[Vector[Json]](key).zipWithIndex.map((raw, index) => new Section(raw.hcursor, s"$path$key[$index].", required, Set.empty))
   }
 
-  /** The largest document request the worker can send: `batchSize` chunks of `maxChunkBytes` bytes, each with the
-    * document prefix, serialised by the shared client's codec, every byte a control character (JSON escapes it as six). */
-  def worstDocumentRequestBytes(endpoint: EmbeddingEndpoint, maxChunkBytes: Int, batchSize: Int): Long =
-    EmbeddingCodec.payload(endpoint.model, List.fill(batchSize)(endpoint.documentPrefix + WorstChunkByte.toString * maxChunkBytes), endpoint.dimensions,
-      endpoint.sendDimensions).noSpaces.getBytes(java.nio.charset.StandardCharsets.UTF_8).length.toLong
-  private val WorstChunkByte = '\u0001'
+  /** The sizes of the shared client's requests and answers, by bounded integer arithmetic (F9): the envelope and each
+    * prefix are serialised once, the variable text is counted, never built. */
+  object EmbeddingSizes {
+    /** JSON escapes a control character as six bytes, the most any byte of text takes. */
+    val EscapedByteBytes = 6L
+    /** The most UTF-8 bytes of one UTF-16 unit (three; a surrogate pair is four for two units). */
+    val Utf8BytesPerUnit = 3L
+    private def utf8(text: String): Long = text.getBytes(java.nio.charset.StandardCharsets.UTF_8).length.toLong
+    /** A JSON string's serialised bytes, quotes included. */
+    private def string(text: String): Long = utf8(Json.fromString(text).noSpaces)
+    /** A request of `inputs` inputs whose serialised strings take `inputBytes` in all. */
+    private def request(endpoint: EmbeddingEndpoint, inputs: Long, inputBytes: Long): Long =
+      utf8(EmbeddingCodec.payload(endpoint.model, Nil, endpoint.dimensions, endpoint.sendDimensions).noSpaces) + inputBytes + (inputs - 1).max(0L)
+    /** The largest document request: `batchSize` chunks of `maxChunkBytes` control characters, each after the prefix. */
+    def worstDocumentRequest(endpoint: EmbeddingEndpoint, maxChunkBytes: Int, batchSize: Int): Long =
+      request(endpoint, batchSize.toLong, batchSize.toLong * (string(endpoint.documentPrefix) + EscapedByteBytes * maxChunkBytes))
+    /** The largest query request: one query of `queryUnits` control characters after the prefix. */
+    def worstQueryRequest(endpoint: EmbeddingEndpoint, queryUnits: Int): Long =
+      request(endpoint, 1L, string(endpoint.queryPrefix) + EscapedByteBytes * queryUnits)
+    /** The UTF-8 bytes of the largest query input, prefix included. */
+    def worstQueryInput(endpoint: EmbeddingEndpoint, queryUnits: Int): Long = utf8(endpoint.queryPrefix) + Utf8BytesPerUnit * queryUnits
+    /** The smallest answer the shared client decodes for `inputs` inputs: `{"data":[...]}` of one object per input,
+      * `{"index":i,"embedding":[1,0,...]}` with the configured number of dimensions. */
+    def smallestAnswer(endpoint: EmbeddingEndpoint, inputs: Int): Long = {
+      val vector = 2L * endpoint.dimensions - 1
+      val items = (0 until inputs).iterator.map(i => utf8(s"""{"index":$i,"embedding":[]}""") + vector).sum
+      utf8("""{"data":[]}""") + items + (inputs - 1).max(0)
+    }
+  }
 
   def load(path: Path): Config = {
     val bytes = try {
@@ -163,7 +187,12 @@ object Config {
       // Every chunk with its prefix must fit one input, and every batch one request: otherwise it is retried for ever.
       if (batchSize > endpoint.maxBatch) fail("retrieval.batchSize")
       if (policy.maxChunkBytes + endpoint.documentPrefix.getBytes(java.nio.charset.StandardCharsets.UTF_8).length > endpoint.maxInputBytes) fail("retrieval.maxChunkBytes")
-      if (worstDocumentRequestBytes(endpoint, policy.maxChunkBytes, batchSize) > endpoint.maxRequestBytes) fail("retrieval.embedding.maxRequestBytes")
+      if (EmbeddingSizes.worstDocumentRequest(endpoint, policy.maxChunkBytes, batchSize) > endpoint.maxRequestBytes) fail("retrieval.embedding.maxRequestBytes")
+      // F8: every legal query fits one input and one request, and the smallest decodable answer of a full batch fits the
+      // response bound.
+      if (EmbeddingSizes.worstQueryInput(endpoint, SearchService.MaxQueryUnits) > endpoint.maxInputBytes) fail("retrieval.embedding.maxInputBytes")
+      if (EmbeddingSizes.worstQueryRequest(endpoint, SearchService.MaxQueryUnits) > endpoint.maxRequestBytes) fail("retrieval.embedding.maxRequestBytes")
+      if (EmbeddingSizes.smallestAnswer(endpoint, batchSize) > endpoint.maxResponseBytes) fail("retrieval.embedding.maxResponseBytes")
       endpoint
     }
     val retrieval = RetrievalConfig(policy, embedding, q.int("maxConcurrent", 1, MaxEmbeddingConcurrent), q.int("maxQueued", 0, MaxEmbeddingQueued), batchSize,

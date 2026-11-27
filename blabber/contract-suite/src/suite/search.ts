@@ -188,10 +188,12 @@ export function searchCases(scenario: Scenario): void {
     await refusedWith(FAILURE_CODE.invalid, stranger.search(new SearchRequest(word(), SearchMode.Lexical, "Not A Room", undefined, undefined, false, false, 0, 0), never));
   });
 
-  scenario("R37, R43, R46: a blank query and an offset beyond the mode's ranking window are invalid, before an unserved mode; a sender without a message gives an empty result", ["search", "wire"], async (world, room) => {
+  scenario("R37, R43, R46: a blank query (JavaScript's white space), a query with a NUL and an offset beyond the mode's ranking window are invalid, before an unserved mode; a sender without a message gives an empty result", ["search", "wire"], async (world, room) => {
     await agent(world, "first", room, "api");
     const search = tokenSearchOf(world, "first");
     await refusedWith(FAILURE_CODE.invalid, search.search(new SearchRequest(" \t ", SearchMode.Lexical, room, undefined, undefined, false, false, 0, 10), never));
+    await refusedWith(FAILURE_CODE.invalid, search.search(new SearchRequest("\u2003\u3000\ufeff", SearchMode.Lexical, room, undefined, undefined, false, false, 0, 10), never));
+    await refusedWith(FAILURE_CODE.invalid, search.search(new SearchRequest(`${word()}\u0000`, SearchMode.Lexical, room, undefined, undefined, false, false, 0, 10), never));
     await refusedWith(FAILURE_CODE.invalid, search.search(new SearchRequest(word(), SearchMode.Semantic, room, undefined, undefined, false, false, 1_000, 10), never));
     await refusedWith(FAILURE_CODE.invalid, search.search(new SearchRequest(word(), SearchMode.Hybrid, room, undefined, undefined, false, false, 2_000, 10), never));
     const nobody = await search.search(new SearchRequest(word(), SearchMode.Lexical, room, undefined, unique("nobody").replace("-", ""), false, false, 0, 10), never);

@@ -51,21 +51,24 @@ object MessageProjection {
     case ParticipantKind.Human => "human"
   }
 
-  /** The body's chunks: at most `maxChunkBytes` UTF-8 bytes each, cut on code point boundaries; each names its UTF-16
-    * offsets in the body. */
-  def chunks(body: String, maxChunkBytes: Int): List[InputChunk] = {
-    val out = List.newBuilder[InputChunk]
-    def emit(start: Int, end: Int): Unit = out += InputChunk(start.toString, body.substring(start, end), ChunkProvenance(BodyField, None, Some(start), Some(end)))
+  /** The UTF-16 bounds of the body's chunks: at most `maxChunkBytes` UTF-8 bytes each, cut on code point boundaries. */
+  private def bounds(body: String, maxChunkBytes: Int): Vector[(Int, Int)] = {
+    val out = Vector.newBuilder[(Int, Int)]
     var start = 0; var at = 0; var bytes = 0
     while (at < body.length) {
       val point = body.codePointAt(at)
       val width = if (point < 0x80) 1 else if (point < 0x800) 2 else if (point < 0x10000) 3 else 4
-      if (bytes + width > maxChunkBytes && at > start) { emit(start, at); start = at; bytes = 0 }
+      if (bytes + width > maxChunkBytes && at > start) { out += start -> at; start = at; bytes = 0 }
       at += Character.charCount(point); bytes += width
     }
-    if (at > start) emit(start, at)
+    if (at > start) out += start -> at
     out.result()
   }
+  /** The body's chunks, each naming its UTF-16 offsets in the body. */
+  def chunks(body: String, maxChunkBytes: Int): List[InputChunk] =
+    bounds(body, maxChunkBytes).toList.map((start, end) => InputChunk(start.toString, body.substring(start, end), ChunkProvenance(BodyField, None, Some(start), Some(end))))
+  /** How many chunks the body is cut into. */
+  def chunkCount(body: String, maxChunkBytes: Int): Int = bounds(body, maxChunkBytes).size
 
   /** The projection of a Chat message of `room`: its body and nothing else as text (no handle, room, self-description or
     * replied-to text), visible to its audience until the room's retention removes it. */

@@ -1,19 +1,21 @@
 package blabber.retrieval
 
 import blabber.domain.{Message, MessageKind, Room}
-import blabber.storage.ChatTransaction
+import blabber.storage.{ChatTransaction, SearchSource}
 
-/** Keeps the search index equal to what the messages and the senders' answers say (ruling R48): every Chat message has
-  * its projection, eligible (found by search, embedded) exactly while its sender's messages are indexed; a pause keeps
-  * what was indexed. System messages are never indexed. Called in the transaction that stores the message or projects
-  * it again, under the lock of its room, which records the room in `searchable` before an eligible source can commit. */
-final class MessageIndexer(policy: ProjectionPolicy, preferences: IndexingPreferences, val searchable: SearchableRooms) {
-  /** Whether the message's source is eligible after this; false for a System message. */
-  def project(transaction: ChatTransaction, room: Room, message: Message): Boolean =
-    message.kind == MessageKind.Chat && {
-      val indexed = preferences.indexed(message.actor)
-      if (indexed) searchable.add(message.actor, room.id)
-      transaction.indexSource(MessageProjection.of(policy, room, message).copy(eligible = indexed))
-      indexed
+/** Keeps the search index equal to what the messages and the senders' answers say: a Chat message whose sender's
+  * messages are indexed has its projection; any other message has no searchable source. System messages are never
+  * indexed. Called under the lock of the message's room, in the transaction that stores it or projects it again. */
+final class MessageIndexer(policy: ProjectionPolicy, preferences: IndexingPreferences) {
+  /** At the post: a message whose sender is not indexed writes nothing to the index. */
+  def stored(transaction: ChatTransaction, room: Room, message: Message): Unit =
+    if (message.kind == MessageKind.Chat && preferences.indexed(message.actor)) transaction.indexSource(MessageProjection.of(policy, room, message))
+  /** At start: the projection under the current policy and answer; a message whose sender is not indexed (the
+    * configuration changed since it was indexed) is hidden: its source is neither found nor embedded, nothing is created
+    * for it, and retention purges what is left. */
+  def reproject(transaction: ChatTransaction, room: Room, message: Message): Unit =
+    if (message.kind == MessageKind.Chat) {
+      if (preferences.indexed(message.actor)) transaction.indexSource(MessageProjection.of(policy, room, message))
+      else transaction.hideSource(SearchSource.id(room.id, message.seq))
     }
 }

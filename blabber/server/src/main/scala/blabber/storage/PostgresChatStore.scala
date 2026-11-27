@@ -303,6 +303,9 @@ object PostgresChatStore {
 
     def indexSource(source: SourceProjection): Unit = index.put(c, source)
     def purgeSource(id: String): Unit = index.purge(c, id)
+    def hideSource(id: String): Unit = index.remove(c, id)
+    def chatMessagesOf(bytes: Int): Vector[Message] =
+      rows(c, s"SELECT $MessageColumns FROM messages m WHERE m.kind='chat' AND octet_length(m.body)>=?", bytes)(PostgresChatStore.message)
     def searchIndex(query: RetrievalQuery, vector: Option[List[Double]]): RetrievalPage = index.search(c, query, vector)
 
     def absent(room: String, seenBefore: Instant, at: Instant): Int =

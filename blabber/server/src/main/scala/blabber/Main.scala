@@ -1,10 +1,10 @@
 package blabber
 
-import blabber.application.{ChatService, EmbeddingWorker, PostLimiter, RoomSignals, SearchService, Sweeper, TimeSource}
+import blabber.application.{ChatService, PostLimiter, RoomSignals, SearchService, Sweeper, TimeSource}
 import blabber.auth.Auth
 import blabber.domain.ConfigFault
 import blabber.http.{Callers, Connections, Http, LiveCommits, LiveHub, LiveSessions, LiveTiming}
-import blabber.retrieval.{EmbeddingClients, IndexingPreferences, MessageIndexer, SearchIndex, SearchableRooms}
+import blabber.retrieval.{EmbeddingClients, IndexingPreferences, MessageIndexer, SearchIndex}
 import blabber.storage.{Migrations, PostgresChatStore}
 import cats.effect.{ExitCode, IO, IOApp, Resource}
 import cats.syntax.all.*
@@ -74,7 +74,7 @@ object Main extends IOApp {
     val notice: String => IO[Unit] = line => IO.println(s"$Service: $line")
     // Until the account unit, every account's messages follow the configuration's one answer.
     val preferences = IndexingPreferences.configured(config.indexing.defaultEnabled)
-    val indexer = new MessageIndexer(config.retrieval.policy, preferences, new SearchableRooms)
+    val indexer = new MessageIndexer(config.retrieval.policy, preferences)
     val requests = new PostgresChatStore(database, index)
     val background = new PostgresChatStore(database.background, index)
     // Requests through the request admission; retention through the background admission of the same pool. The live
@@ -82,13 +82,14 @@ object Main extends IOApp {
     val service = new ChatService(requests, background, signals,
       new PostLimiter(config.limits.postsPerMinute, Duration.ofMillis(config.limits.duplicateWindow.toMillis), PostLimiter.Capacity),
       time, config.limits, config.presenceWindow, config.retention.defaultDays, config.administrators.othersDirect, commits, indexer, notice)
-    val search = new SearchService(requests, background, indexer, preferences, time, embedding.map(_.queries), config.administrators.othersDirect,
-      CandidatePolicy.candidatesPerLeg, notice)
-    // The worker on the background admission, beside retention: requests never wait behind it. Without an endpoint
-    // there is none, and nothing is embedded.
+    val search = new SearchService(requests, background, indexer, config.retrieval.policy, time, embedding.map(_.queries), config.administrators.othersDirect,
+      CandidatePolicy.candidatesPerLeg)
+    // The library's worker on the background admission, beside retention, as Haystack starts it: requests never wait
+    // behind it. It sends through the documents' client, whose admission is not the queries'. Without an endpoint there
+    // is none, and nothing is embedded.
     val worker = embedding.fold(IO.never[Unit]) { clients =>
-      new EmbeddingWorker(index, database.background, clients.documents, preferences, config.retrieval.batchSize, config.retrieval.leaseSeconds,
-        config.retrieval.pollInterval, time, event => notice(event.line)).run
+      SearchIndex.worker(index, database.background, clients.documents, config.retrieval.batchSize, config.retrieval.leaseSeconds,
+        config.retrieval.pollInterval, time.now, event => notice(event.line)).run
     }
     // Until the account unit, every caller holds a bearer token: the socket refuses them all (LiveSessions.bearerOnly).
     val sessions = LiveSessions.bearerOnly
@@ -109,7 +110,7 @@ object Main extends IOApp {
           .withShutdownTimeout(2.seconds).withMaxConnections(config.maxConnections).withMaxHeaderSize(16384)
             // The listener refuses a frame whose declared length exceeds this before it reads the frame's payload.
             .withMaxWebSocketMessageSize(config.live.frameBytes).withHttpWebSocketApp(services.http.app).build.use { _ =>
-            IO(unobserved.settle(None)) *> IO.println(s"$Service: ready") *> stage("serve", (services.sweeper.run, worker, services.search.follow).parTupled.void)
+            IO(unobserved.settle(None)) *> IO.println(s"$Service: ready") *> stage("serve", (services.sweeper.run, worker).parTupled.void)
           }, Some(config.listenPort))
       })
     }

@@ -73,6 +73,11 @@ trait SearchContract { self: ContractBase =>
         world.find(Grace, "harbour", room = room, mode = RetrievalMode.Semantic, offset = 1000)).traverse(expectFault(_, FaultCode.NotFound))
     }
     _ = assertEquals(hidden.map(_.message).distinct, Vector("no such room"))
+    // R37 as the contract suite judges blankness (JavaScript's trim: an em space is blank); a NUL is invalid.
+    _ <- Vector(world.find(Alice, "\u2003\u3000\uFEFF"), world.find(Alice, "\u2028 \t"), world.find(Alice, "harbour\u0000")).traverse_(expectFault(_, FaultCode.Invalid))
+    _ <- expectFault(world.find(Grace, "harbour\u0000", room = Some(MainRoom)), FaultCode.NotFound)
+    zeroWidth <- world.find(Alice, "\u200B")
+    _ = assertEquals(zeroWidth.total, 0L)
     invalid = Vector(world.find(Alice, "   "), world.find(Alice, "a" * (SearchService.MaxQueryUnits + 1)), world.find(Alice, "harbour", limit = 0),
       world.find(Alice, "harbour", limit = SearchService.MaxLimit + 1), world.find(Alice, "harbour", offset = -1), world.find(Alice, "harbour", room = Some("Bad Room")),
       world.find(Alice, "harbour", sender = Some("Not An Account")), world.find(Alice, "harbour", room = Some(MainRoom), limit = 0, othersDirect = true),
@@ -192,40 +197,47 @@ trait SearchContract { self: ContractBase =>
     } yield ()
   }
 
-  private def preferenceWorld(initial: Boolean)(body: (World, TestPreferences) => IO[Unit]): IO[Unit] =
-    TestPreferences.create(initial).flatMap(preferences => fresh(SearchSetup(preferences, None, CandidatePolicy.candidatesPerLeg, Projection), othersDirectAllowed = true)(world =>
-      body(world, preferences)))
-
-  test(s"R48: from the moment a sender is answered off nobody finds or counts its messages (R44 until the pause is applied), and on again finds them [${label}]") {
-    run(preferenceWorld(initial = true) { (world, preferences) => for {
+  test(s"the configured answer off: nothing is indexed and nobody finds a message, history shows it [${label}]") {
+    run(fresh(SearchSetup(blabber.retrieval.IndexingPreferences.configured(defaultEnabled = false), None, CandidatePolicy.candidatesPerLeg, Projection),
+      othersDirectAllowed = true) { world => for {
       _ <- world.attach(Alice, "pi:a1", "api")
       _ <- world.attach(Bob, "pi:b1", "reviewer")
       _ <- world.post(Bob, "pi:b1", "harbour room of bob")
       _ <- world.post(Bob, "pi:b1", "harbour direct of bob", to = Vector("alice/api"))
-      _ <- world.post(Alice, "pi:a1", "harbour room of alice")
-      _ <- world.attach(Alice, "pi:a1", "api", room = "quiet")
-      _ <- world.post(Alice, "pi:a1", "harbour quiet of alice", room = "quiet")
-      before <- world.find(Alice, "harbour")
-      _ = assertEquals(before.total, 4L)
-      // Answered off, not applied yet: a scope with a room where bob may still be found answers R44.
-      _ <- preferences.set("bob", false)
-      changing <- Vector(world.find(Alice, "harbour"), world.find(Bob, "harbour"), world.find(Root, "harbour", room = Some(MainRoom), othersDirect = true))
-        .traverse(expectFault(_, FaultCode.Unavailable))
-      _ = assertEquals(changing.map(fault => (fault.message, fault.retryAfterSeconds)).distinct, Vector((SearchService.Changing.message, Some(1L))))
-      quiet <- world.find(Alice, "harbour", room = Some("quiet"))
-      _ = assertEquals(quiet.total, 1L)
-      _ <- world.search.follow.background.surround(for {
-        paused <- world.reported
-        _ = assertEquals(paused, "search preference applied account=bob")
-        _ <- world.post(Bob, "pi:b1", "harbour posted while paused")
-        hidden <- Vector(world.find(Alice, "harbour"), world.find(Bob, "harbour"), world.find(Root, "harbour", room = Some(MainRoom), othersDirect = true)).sequence
-        _ = assertEquals(hidden.map(page => (page.total, page.hits.map(_.message.actor).distinct)), Vector((2L, Vector("alice")), (1L, Vector("alice")), (1L, Vector("alice"))))
-        _ <- preferences.set("bob", true)
-        resumed <- world.reported
-        _ = assertEquals(resumed, "search preference applied account=bob")
-        on <- world.find(Alice, "harbour")
-        _ = assertEquals((on.total, on.hits.count(_.message.actor == "bob")), (5L, 3))
-      } yield ())
+      pages <- Vector(world.find(Alice, "harbour"), world.find(Bob, "harbour"), world.find(Root, "harbour", room = Some(MainRoom), othersDirect = true)).sequence
+      _ = assertEquals(pages.map(page => (page.total, page.pending)), Vector.fill(3)((0L, 0L)))
+      _ <- world.search.reproject
+      again <- world.find(Alice, "harbour")
+      _ = assertEquals(again.total, 0L)
+      index <- world.store.transaction(_.searchIndex(ponygirls.retrieval.RetrievalQuery(ponygirls.retrieval.Principals.of(Set(blabber.retrieval.Labels.room(MainRoom),
+        blabber.retrieval.Labels.othersDirect(MainRoom))), "harbour", RetrievalMode.Lexical, Vector.empty, true, 0, 10, ponygirls.retrieval.EpochSeconds.fromInstant(Start)), None))
+      _ = assertEquals(index.total, 0L)
+      shown <- world.history(Alice)
+      _ = assertEquals(shown.size, 2)
     } yield () })
+  }
+
+  check("F5: equal scores are ordered by numeric sequence across a digit boundary, whether or not a hidden message precedes them") { world =>
+    /** Alice's view of two messages of equal score: the same words in another order. */
+    def ordered(hidden: Boolean): IO[Vector[String]] = fresh { other => for {
+      _ <- other.attach(Alice, "pi:a1", "api")
+      _ <- other.attach(Bob, "pi:b1", "reviewer")
+      _ <- other.attach(Carol, "pi:c1", "worker")
+      _ <- (1 to 7).toVector.traverse_(i => other.post(Bob, "pi:b1", s"filler $i"))
+      _ <- IO.whenA(hidden)(other.post(Bob, "pi:b1", "hidden note", to = Vector("carol/worker")).void)
+      _ <- other.post(Carol, "pi:c1", "kestrel alpha")
+      _ <- other.post(Bob, "pi:b1", "alpha kestrel")
+      _ <- other.post(Carol, "pi:c1", "kestrel alpha!")
+      page <- other.find(Alice, "kestrel alpha")
+      _ = assertEquals(page.hits.map(_.score).distinct.size, 1, page.hits.map(_.score))
+    } yield page.hits.map(hit => s"${hit.message.seq} ${hit.message.body}") }
+    for {
+      without <- ordered(hidden = false)
+      present <- ordered(hidden = true)
+      _ = assertEquals(without, Vector("8 kestrel alpha", "9 alpha kestrel", "10 kestrel alpha!"))
+      _ = assertEquals(present, Vector("9 kestrel alpha", "10 alpha kestrel", "11 kestrel alpha!"))
+      _ = assertEquals(blabber.storage.SearchSource.parse(blabber.storage.SearchSource.id("a-b.c_9", 2147483647)), ("a-b.c_9", 2147483647))
+      _ = assert(Vector(9, 10, 99, 100, 2147483647).map(seq => blabber.storage.SearchSource.id("aa", seq)).sliding(2).forall(pair => pair(0) < pair(1)))
+    } yield ()
   }
 }

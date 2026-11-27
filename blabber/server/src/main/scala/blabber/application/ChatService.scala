@@ -262,7 +262,7 @@ final class ChatService(
               .map(r => RecipientOutlook(r.handle.text, Outlook.of(r, now, presenceWindow, own.kind, own.owner, addressee = message.direct)))
             transaction.appendMessage(message, Some(requestId), reported)
             // Searchable from the commit that stores it, and not before; a post that rolls back leaves no index row.
-            indexer.project(transaction, room, message)
+            indexer.stored(transaction, room, message)
             worked.set(true)
             (Posted(message.seq, message.createdAt, reported, replayed = false), Some(message.seq))
         }

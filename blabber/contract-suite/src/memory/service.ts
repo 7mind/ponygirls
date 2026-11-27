@@ -944,6 +944,7 @@ export class MemoryBlabber {
     check(request.room === undefined || ROOM_ID.test(request.room), "invalid room id");
     const named = request.room === undefined ? undefined : this.readable(caller, request.room);
     check(request.query.trim() !== "" && request.query.length <= QUERY_UNITS, "the query must have 1 to 2048 UTF-16 units");
+    check(!request.query.includes("\u0000"), "the query must not contain NUL");
     check(integerIn(request.limit, 1, SEARCH_LIMIT) && integerIn(request.offset, 0, I32_MAX), "limit must be 1 to 50 and offset not negative");
     const rankingLimit = RANKING_LIMIT[request.mode];
     check(rankingLimit === undefined || request.offset < rankingLimit, "offset beyond the ranking limit of the mode");
