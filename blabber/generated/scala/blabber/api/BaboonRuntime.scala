@@ -29,6 +29,7 @@ package blabber.api {
     register("blabber.api/:#VersionInfo", Lazy(VersionInfo_JsonCodec))
     register("blabber.api/:#Identity", Lazy(Identity_JsonCodec))
     register("blabber.api/:#MessageKind", Lazy(MessageKind_JsonCodec))
+    register("blabber.api/:#AgentInfo", Lazy(AgentInfo_JsonCodec))
     register("blabber.api/:#Failure", Lazy(Failure_JsonCodec))
     register("blabber.api/:#RecipientOutlook", Lazy(RecipientOutlook_JsonCodec))
     register("blabber.api/:#Outlook", Lazy(Outlook_JsonCodec))
