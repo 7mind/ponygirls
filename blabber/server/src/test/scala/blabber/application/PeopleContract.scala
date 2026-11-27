@@ -213,4 +213,18 @@ trait PeopleContract { self: ContractBase =>
       _ = assertEquals(ChatService.PresenceRefreshDivisor, 3)
     } yield ()
   }
+
+  check("a person's reply to a direct message is addressed to its participants' accounts only") { world => for {
+    _ <- world.attach(Alice, "pi:a1", "api")
+    _ <- world.attach(Bob, "pi:b1", "reviewer")
+    _ <- world.attach(Carol, "pi:c1", "worker")
+    _ <- world.join(AlicePerson)
+    direct <- world.post(Bob, "pi:b1", "to alice's agent", to = Vector("alice/api"))
+    refused <- List(world.say(AlicePerson, "to the room", replyTo = Some(direct.seq)),
+      world.say(AlicePerson, "to carol", to = Vector("carol/worker"), replyTo = Some(direct.seq))).traverse(expectFault(_, FaultCode.Invalid))
+    _ = assertEquals(refused.map(_.message).distinct, List("a reply to a direct message can only be addressed to its participants"))
+    reply <- world.say(AlicePerson, "to bob's agent", to = Vector("bob/reviewer"), replyTo = Some(direct.seq))
+    carol <- world.history(Carol)
+    _ = assertEquals(seqs(carol).filter(Set(direct.seq, reply.seq)), Vector.empty)
+  } yield () }
 }

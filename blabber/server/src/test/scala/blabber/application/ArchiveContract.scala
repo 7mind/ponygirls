@@ -82,6 +82,19 @@ trait ArchiveContract { self: ContractBase =>
     _ = assertEquals((reopened.seq, reopened.replayed), (5, false))
   } yield () }
 
+  check("in an archived room a new post of a sender that left before the archive is conflict, and its stored post is replayed") { world => for {
+    _ <- world.attach(Alice, "pi:a1", "api")
+    _ <- world.attach(Bob, "pi:b1", "reviewer")
+    posted <- world.post(Bob, "pi:b1", "stored", requestId = "post-1")
+    _ <- world.detachSession(Bob, "pi:b1")
+    _ <- expectFault(world.post(Bob, "pi:b1", "while open", requestId = "post-2"), FaultCode.Forbidden)
+    _ <- world.archive(Root, true)
+    refused <- expectFault(world.post(Bob, "pi:b1", "while archived", requestId = "post-3"), FaultCode.Conflict)
+    _ = assertEquals(refused.message, Archived)
+    replay <- world.post(Bob, "pi:b1", "stored", requestId = "post-1")
+    _ = assertEquals(replay, posted.copy(replayed = true))
+  } yield () }
+
   check("a sender removed by an administrator after its post committed gets the stored result on retry, and nothing new") { world => for {
     _ <- world.attach(Alice, "pi:a1", "api")
     _ <- world.attach(Bob, "pi:b1", "reviewer")
@@ -127,7 +140,7 @@ trait ArchiveContract { self: ContractBase =>
     _ = assertEquals(lines, Vector(s"moderation action=archive account=root room=$MainRoom", s"moderation action=unarchive account=root room=$MainRoom"))
   } yield () }
 
-  check("archiving an archived room and unarchiving an open one change nothing and record nothing") { world => for {
+  check("archiving an archived room and unarchiving an open one change nothing and record no System message and no announcement; the calls are logged") { world => for {
     _ <- world.attach(Alice, "pi:a1", "api")
     open <- world.archive(Root, false)
     archived <- world.archive(Root, true)
@@ -136,8 +149,11 @@ trait ArchiveContract { self: ContractBase =>
     _ = assertEquals((open.archived, open.lastSeq, again), (None, 0, archived))
     stored <- world.all()
     _ = assertEquals(stored.map(_.event), Vector(Some(SystemEvent.Archived)))
+    announced <- world.announced
+    _ = assertEquals(announced.map(_.head), Vector(0, 1))
     lines <- world.moderated
-    _ = assertEquals(lines, Vector(s"moderation action=archive account=root room=$MainRoom"))
+    _ = assertEquals(lines, Vector(s"moderation action=unarchive account=root room=$MainRoom", s"moderation action=archive account=root room=$MainRoom",
+      s"moderation action=archive account=root room=$MainRoom"))
   } yield () }
 
   check("every commit that changes a room is announced to the listener with the room and its head; reads and refusals are not") { world => for {

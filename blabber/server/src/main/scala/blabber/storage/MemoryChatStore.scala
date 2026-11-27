@@ -124,11 +124,11 @@ object MemoryChatStore {
         existingRoom(participant.room).lastSeq
       }
     def leave(id: Long, at: Instant): Unit = update(existingParticipant(id).copy(state = ParticipantState.Left, leftAt = Some(at)))
-    def seen(id: Long, after: Int, at: Instant, activity: Activity): Option[Participant] = state.participants.get(id).filter(_.active).map { participant =>
-      val acknowledged = participant.ackedSeq.max(after.min(existingRoom(participant.room).lastSeq))
-      val recorded = participant.copy(ackedSeq = acknowledged, lastSeenAt = Some(at), activity = activity)
+    def seen(id: Long, after: Int, at: Instant, activity: Activity): Option[Seen] = state.participants.get(id).filter(_.active).map { participant =>
+      val head = existingRoom(participant.room).lastSeq
+      val recorded = participant.copy(ackedSeq = participant.ackedSeq.max(after.min(head)), lastSeenAt = Some(at), activity = activity)
       update(recorded)
-      recorded
+      Seen(recorded, head)
     }
     def markRead(id: Long, seq: Int): Option[Int] = state.participants.get(id).filter(_.active).map { participant =>
       val marked = participant.ackedSeq.max(seq.min(existingRoom(participant.room).lastSeq))
@@ -153,9 +153,9 @@ object MemoryChatStore {
         rooms = state.rooms.updated(room.id, room.copy(lastSeq = message.seq)),
         messages = state.messages.updated(room.id, stored(room.id).updated(message.seq, Stored(message, requestId, outlooks))))
     }
-    def pending(participant: Participant, after: Int, limit: Int): Option[Pending] = room(participant.room).map { found =>
-      val visible = stored(found.id).valuesIterator.map(_.message).filter(m => m.seq > after && m.deliverableTo(participant)).toVector
-      Pending(found.lastSeq, visible.takeRight(limit), (visible.size - limit).max(0))
+    def pending(participant: Participant, after: Int, head: Int, limit: Int): Option[Pending] = room(participant.room).map { found =>
+      val visible = stored(found.id).valuesIterator.map(_.message).filter(m => m.seq > after && m.seq <= head && m.deliverableTo(participant)).toVector
+      Pending(head, visible.takeRight(limit), (visible.size - limit).max(0))
     }
     def history(room: String, reader: Reader, page: HistoryPage, limit: Int): Option[HistoryRead] = readable(room, reader).map { found =>
       val visible = stored(found.id).valuesIterator.map(_.message).filter(_.visibleTo(reader)).toVector

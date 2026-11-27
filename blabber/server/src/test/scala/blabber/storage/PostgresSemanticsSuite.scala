@@ -462,30 +462,47 @@ final class PostgresSemanticsSuite extends ChatSuite {
     } yield ()
   }
 
-  check("the read mark under concurrent posts: never beyond the head a reader saw, never backwards, and at the head once the posts are done") { (world, _) =>
-    val senders = (1 to 4).toList.map(n => s"pi:b$n")
-    val each = 25
-    val total = senders.size * each
-    def follow(done: Ref[IO, Boolean], marks: Vector[Int]): IO[Vector[Int]] = for {
-      finished <- done.get
-      mark <- world.service.markRead(AlicePerson, MarkRead(MainRoom, Int.MaxValue))
-      head <- world.service.roster(AlicePerson, MainRoom).map(_.room.lastSeq)
-      _ = assert(mark <= head, s"mark $mark beyond head $head")
-      next = marks :+ mark
-      result <- if (finished) IO.pure(next) else follow(done, next)
-    } yield result
-    for {
+  check("the read mark under a post that has written and not committed: the mark stops at the committed head, and moves on, never backwards, once the post commits") { (world, database) =>
+    val elsewhere = World.create(new PostgresChatStore(database), limits)
+    session.use { observer => for {
       _ <- world.join(AlicePerson)
-      _ <- senders.traverse_(key => world.attach(Bob, key, key.drop(3)))
-      done <- Ref.of[IO, Boolean](false)
-      reader <- follow(done, Vector.empty).start
-      _ <- senders.parTraverse_(key => (1 to each).toList.traverse_(n => world.post(Bob, key, s"$key says $n", to = Vector("alice/human"))))
-      _ <- done.set(true)
-      marks <- reader.joinWithNever
-      _ = assertEquals(marks, marks.sorted)
-      _ = assertEquals(marks.last, total)
+      _ <- world.attach(Bob, "pi:b1", "reviewer")
+      _ <- (1 to 3).toList.traverse_(n => world.post(Bob, "pi:b1", s"message $n"))
+      other <- elsewhere
+      marks <- Ref.of[IO, Vector[Int]](Vector.empty)
+      // The post's sixth statement inserts its message: the writer holds the room and has written, and has not committed.
+      store = new InterleavedStore(database, 6, () => {
+        val writing = number(observer, "SELECT count(*) FROM pg_locks l JOIN pg_class c ON c.oid = l.relation WHERE c.relname = 'messages' " +
+          "AND l.mode = 'RowExclusiveLock' AND l.granted AND l.pid <> pg_backend_pid()").unsafeRunSync()
+        assertEquals(writing, 1L, "the writer has not written yet")
+        other.service.markRead(AlicePerson, MarkRead(MainRoom, Int.MaxValue)).flatMap(mark => marks.update(_ :+ mark)).unsafeRunSync()
+      })
+      writer <- World.create(store, limits)
+      posted <- writer.post(Bob, "pi:b1", "message 4")
+      after <- world.service.markRead(AlicePerson, MarkRead(MainRoom, Int.MaxValue))
+      during <- marks.get
+      _ = assertEquals((during, posted.seq, after), (Vector(3), 4, 4))
       entry <- world.entry(AlicePerson)
-      _ = assertEquals(entry.reading, Some(Reading(total, 0, 0)))
+      _ = assertEquals(entry.reading, Some(Reading(4, 0, 0)))
+    } yield () }
+  }
+
+  check("a pull's acknowledgement belongs to the state of its answer: a post that commits between the pull's statements moves neither") { (world, database) =>
+    val elsewhere = World.create(new PostgresChatStore(database), limits)
+    for {
+      _ <- world.attach(Alice, "pi:a1", "api")
+      _ <- world.attach(Bob, "pi:b1", "reviewer")
+      _ <- world.post(Alice, "pi:a1", "one")
+      other <- elsewhere
+      // After the pull's second statement, which records the acknowledgement: another post commits.
+      store = new InterleavedStore(database, 2, () => { other.post(Alice, "pi:a1", "two").unsafeRunSync(); () })
+      reader <- World.create(store, limits)
+      pulled <- reader.pull(Bob, "pi:b1", after = 100)
+      bob <- world.participant(Alice, "bob/reviewer")
+      _ = assertEquals((pulled.messages, pulled.next, bob.participant.ackedSeq), (Vector.empty, 1, 1))
+      back <- world.attach(Bob, "pi:b1", "reviewer")
+      missed <- world.pull(Bob, "pi:b1", after = back.cursor)
+      _ = assertEquals((back.cursor, missed.messages.map(_.body), missed.next), (1, Vector("two"), 2))
     } yield ()
   }
 

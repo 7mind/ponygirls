@@ -187,12 +187,14 @@ object PostgresChatStore {
             RETURNING (SELECT r.last_seq FROM rooms r WHERE r.id=p.room_id) AS head""", at, id, unlessAfter)(_.getInt("head")).headOption
     def leave(id: Long, at: Instant): Unit =
       if (update(c, "UPDATE participants SET state='left',left_at=? WHERE id=?", at, id) != 1) refuse("unknown participant")
-    def seen(id: Long, after: Int, at: Instant, activity: Activity): Option[Participant] =
-      // The update locks the row until the transaction ends: an attach that would change it waits.
+    def seen(id: Long, after: Int, at: Instant, activity: Activity): Option[Seen] =
+      // The update locks the participant's row until the transaction ends: an attach that would change it waits. The head
+      // is read once, by this statement, without a lock on the room: the acknowledgement and the answer's head agree.
       rows(c,
-        s"""UPDATE participants p SET acked_seq=GREATEST(p.acked_seq,LEAST(?,(SELECT r.last_seq FROM rooms r WHERE r.id=p.room_id))),last_seen_at=?,activity=?
-            WHERE p.id=? AND p.state='active' RETURNING $ParticipantColumns""",
-        after, at, Activities(activity), id)(participant).headOption
+        s"""WITH room AS (SELECT r.last_seq FROM rooms r JOIN participants q ON q.room_id=r.id WHERE q.id=?)
+            UPDATE participants p SET acked_seq=GREATEST(p.acked_seq,LEAST(?,room.last_seq)),last_seen_at=?,activity=?
+            FROM room WHERE p.id=? AND p.state='active' RETURNING ${ParticipantColumns.split(',').map("p." + _).mkString(",")},room.last_seq AS head""",
+        id, after, at, Activities(activity), id)(r => Seen(participant(r), r.getInt("head"))).headOption
     def markRead(id: Long, seq: Int): Option[Int] =
       rows(c,
         """UPDATE participants p SET acked_seq=GREATEST(p.acked_seq,LEAST(?,(SELECT r.last_seq FROM rooms r WHERE r.id=p.room_id)))
@@ -219,18 +221,18 @@ object PostgresChatStore {
           message.room, message.seq, position, recipient.participantId, recipient.owner, recipient.handle)
       }
     }
-    def pending(participant: Participant, after: Int, limit: Int): Option[Pending] = {
-      // One statement: the head, the messages (Message.deliverableTo, evaluated by the database), their recipients and
-      // the count are one snapshot. A room without a deliverable message is one row without a message.
+    def pending(participant: Participant, after: Int, head: Int, limit: Int): Option[Pending] = {
+      // One statement: the messages up to the given head (Message.deliverableTo, evaluated by the database), their
+      // recipients and the count are one snapshot. A room without a deliverable message is one row without a message.
       val found = rows(c,
-        s"""SELECT room.last_seq AS head, v.* FROM rooms room LEFT JOIN LATERAL (
+        s"""SELECT ? AS head, v.* FROM rooms room LEFT JOIN LATERAL (
               SELECT $MessageColumns, count(*) OVER () AS visible FROM messages m
-              WHERE m.room_id=room.id AND m.seq>? AND m.seq<=room.last_seq AND m.sender_id IS DISTINCT FROM ?
+              WHERE m.room_id=room.id AND m.seq>? AND m.seq<=? AND m.sender_id IS DISTINCT FROM ?
                 AND (NOT m.direct OR EXISTS (SELECT 1 FROM message_recipients r WHERE r.room_id=m.room_id AND r.seq=m.seq AND r.participant_id=?))
                 AND (? OR m.sender_owner=?)
               ORDER BY m.seq DESC LIMIT ?) v ON true
             WHERE room.id=?""",
-        after, participant.id, participant.id, participant.accept == Accept.Room, participant.owner, limit, participant.room) { r =>
+        head, after, head, participant.id, participant.id, participant.accept == Accept.Room, participant.owner, limit, participant.room) { r =>
         val head = r.getInt("head")
         (head, Option.when(r.getObject("seq") != null)(PostgresChatStore.message(r) -> r.getLong("visible")))
       }

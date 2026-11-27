@@ -77,18 +77,18 @@ final class HttpSuite extends ChatSuite {
     _ = assertEquals(posted, api.PostResult(2, "2026-11-26T18:40:01.500Z", List(api.RecipientOutlook("bob/reviewer", api.Outlook.NotAccepting)), false))
     replayed <- routes.post(Accounts.Alice, "pi:a1", "Review a2eae616.", to = List("bob/reviewer"), requestId = "toolu_01").map(_.as(api.PostResult.codecJson))
     _ = assertEquals(replayed, posted.copy(replayed = true))
-    reply <- routes.call("post", Accounts.Bob, api.PostRequest.codecJson, api.PostRequest("deploy-sync", "pi:b1", Nil, "On it.", Some(2), "toolu_02")).map(_.as(api.PostResult.codecJson))
+    reply <- routes.call("post", Accounts.Bob, api.PostRequest.codecJson, api.PostRequest("deploy-sync", "pi:b1", List("alice/api"), "On it.", Some(2), "toolu_02")).map(_.as(api.PostResult.codecJson))
     _ = assertEquals(reply, api.PostResult(3, "2026-11-26T18:40:01.500Z", List(api.RecipientOutlook("alice/api", api.Outlook.IdleNoWake)), false))
     pulled <- routes.pull(Accounts.Alice, "pi:a1", after = attached.cursor).map(_.as(api.PullResult.codecJson))
     _ = assertEquals(pulled, api.PullResult(List(api.Message("deploy-sync", 3, api.MessageKind.Chat, "bob", Some("bob/reviewer"), Some(api.ParticipantKind.Agent),
-      Some(Routes.agent("pi:b1")), None, Nil, "On it.", Some(2), "2026-11-26T18:40:01.500Z")), 0, 3))
+      Some(Routes.agent("pi:b1")), None, List("alice/api"), "On it.", Some(2), "2026-11-26T18:40:01.500Z")), 0, 3))
     history <- routes.call("history", Accounts.Bob, api.HistoryRequest.codecJson, api.HistoryRequest("deploy-sync", None, None, 100, false)).map(_.as(api.HistoryResult.codecJson))
     _ = assertEquals((history.head, history.next), (3, 3))
     _ = assertEquals(history.messages.map(_.agent), List(Some(Routes.agent("pi:a1")), Some(Routes.agent("pi:a1")), Some(Routes.agent("pi:b1"))))
     _ = assertEquals(history.messages.map(m => (m.seq, m.kind, m.event, m.actor, m.sender, m.to, m.body)), List(
       (1, api.MessageKind.System, Some(api.SystemEvent.Topic), "alice", Some("alice/api"), Nil, "release 12"),
       (2, api.MessageKind.Chat, None, "alice", Some("alice/api"), List("bob/reviewer"), "Review a2eae616."),
-      (3, api.MessageKind.Chat, None, "bob", Some("bob/reviewer"), Nil, "On it.")))
+      (3, api.MessageKind.Chat, None, "bob", Some("bob/reviewer"), List("alice/api"), "On it.")))
     forward <- routes.call("history", Accounts.Bob, api.HistoryRequest.codecJson, api.HistoryRequest("deploy-sync", None, Some(1), 1, false)).map(_.as(api.HistoryResult.codecJson))
     _ = assertEquals((forward.messages.map(_.seq), forward.head, forward.next), (List(2), 3, 2))
     page <- routes.call("history", Accounts.Bob, api.HistoryRequest.codecJson, api.HistoryRequest("deploy-sync", Some(3), None, 1, false)).map(_.as(api.HistoryResult.codecJson))
@@ -154,7 +154,7 @@ final class HttpSuite extends ChatSuite {
     _ = assertEquals(joined, api.JoinResult(api.RoomInfo("deploy-sync", "", 30, 0, "alice", "2026-11-26T18:40:00Z", None, None), person, 0, List(person)))
     _ <- routes.attach(Accounts.Bob, "pi:b1", "reviewer")
     _ <- routes.post(Accounts.Bob, "pi:b1", "for alice in person", to = List("alice/human"))
-    said <- routes.browser("say", "alice", api.SayRequest.codecJson, api.SayRequest("deploy-sync", Nil, "hello from a person", Some(1), "say-1")).map(_.as(api.PostResult.codecJson))
+    said <- routes.browser("say", "alice", api.SayRequest.codecJson, api.SayRequest("deploy-sync", List("bob/reviewer"), "hello from a person", Some(1), "say-1")).map(_.as(api.PostResult.codecJson))
     _ = assertEquals(said, api.PostResult(2, "2026-11-26T18:40:00Z", List(api.RecipientOutlook("bob/reviewer", api.Outlook.IdleNoWake)), false))
     marked <- routes.browser("read-mark", "alice", api.MarkReadRequest.codecJson, api.MarkReadRequest("deploy-sync", 1)).map(_.as(api.MarkReadResult.codecJson))
     _ = assertEquals(marked, api.MarkReadResult("deploy-sync", 1))
