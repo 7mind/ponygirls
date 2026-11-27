@@ -3,7 +3,14 @@
  * bridge and its suite. The suite and the service have a failure class of their own; these adapters carry a failure
  * across unchanged in code, message, status and `Retry-After`, so that each side sees its own class.
  */
+import type { AttachRequest } from "@ponygirls/blabber-api/blabber/api/AttachRequest.js";
+import type { DetachRequest } from "@ponygirls/blabber-api/blabber/api/DetachRequest.js";
+import type { HistoryRequest } from "@ponygirls/blabber-api/blabber/api/HistoryRequest.js";
+import type { PostRequest } from "@ponygirls/blabber-api/blabber/api/PostRequest.js";
+import type { PullRequest } from "@ponygirls/blabber-api/blabber/api/PullRequest.js";
+import type { RosterRequest } from "@ponygirls/blabber-api/blabber/api/RosterRequest.js";
 import { SearchMode } from "@ponygirls/blabber-api/blabber/api/SearchMode.js";
+import { VersionInfo } from "@ponygirls/blabber-api/blabber/api/VersionInfo.js";
 import { BlabberFailure as SuiteFailure, type PersonClient, type SessionClient } from "../../../../../../blabber/contract-suite/src/client.ts";
 import { PRODUCTION_LIMITS } from "../../../../../../blabber/contract-suite/src/limits.ts";
 import { type MemoryAccount, MemoryBlabber } from "../../../../../../blabber/contract-suite/src/memory/service.ts";
@@ -94,5 +101,67 @@ export class ContractService {
     const cookie = this.service.signIn(account, undefined);
     const identity = await this.service.personClient(() => cookie, "").whoami(new AbortController().signal);
     return this.service.personClient(() => cookie, identity.actor);
+  }
+}
+
+export type Operation = "versions" | "attach" | "detach" | "post" | "pull" | "history" | "roster";
+
+export interface LoggedCall {
+  operation: Operation;
+  /** The account of the token the request was made with. */
+  owner: string;
+  request: unknown;
+}
+
+/**
+ * The contract service as the extension's own tests drive it: every request of a client made here is logged with the
+ * account of its token, a failure can be injected before it reaches the service, and the versions the service lists
+ * can be replaced.
+ */
+export class ScriptedService {
+  readonly contract: ContractService;
+  /** Every request of the clients made here, in order. */
+  readonly log: LoggedCall[] = [];
+  /** Consulted before every request; a returned failure is thrown instead of sending it. */
+  fault: (operation: Operation, owner: string) => BlabberFailure | null = () => null;
+  /** The versions `GET /api/versions` lists; null: what the service lists. */
+  supported: string[] | null = null;
+
+  constructor(scheduler: Scheduler, accounts: readonly string[]) {
+    this.contract = new ContractService(scheduler, accounts);
+    // The extension's cases assert which timers the extension arms on the clock they share with the service; retention
+    // and the absence sweep are not their subject, so the sweep timer is stopped. Long polls keep their timers.
+    this.contract.service.close();
+  }
+
+  /** Long polls that wait at the service now. */
+  waiting(): number {
+    return this.contract.service.waiting();
+  }
+
+  person(account: string): Promise<PersonClient> {
+    return this.contract.person(account);
+  }
+
+  client(owner: string): BlabberClient {
+    const client = this.contract.client(owner);
+    const enter = <Q, R>(operation: Operation, work: (request: Q, signal: AbortSignal) => Promise<R>) => async (request: Q, signal: AbortSignal): Promise<R> => {
+      this.log.push({ operation, owner, request });
+      const injected = this.fault(operation, owner);
+      if (injected !== null) throw injected;
+      return work(request, signal);
+    };
+    return {
+      versions: (signal) => enter("versions", async (_request: undefined, inner: AbortSignal) => {
+        const info = await client.versions(inner);
+        return this.supported === null ? info : new VersionInfo(info.current, info.minimum, [...this.supported]);
+      })(undefined, signal),
+      attach: enter("attach", (request: AttachRequest, signal) => client.attach(request, signal)),
+      detach: enter("detach", (request: DetachRequest, signal) => client.detach(request, signal)),
+      post: enter("post", (request: PostRequest, signal) => client.post(request, signal)),
+      pull: enter("pull", (request: PullRequest, signal) => client.pull(request, signal)),
+      history: enter("history", (request: HistoryRequest, signal) => client.history(request, signal)),
+      roster: enter("roster", (request: RosterRequest, signal) => client.roster(request, signal)),
+    };
   }
 }
