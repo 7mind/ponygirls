@@ -78,7 +78,11 @@ let
   '';
   # Runtime token variables: NAME=fallback-file. Runtime NAME/NAME_FILE take
   # precedence; _TOKEN_FILE keys preserve read-only file transport.
-  validatedVarLines = lib.mapAttrsToList (name: path: "${name}=${path}") validatedSessionVariables;
+  validatedVarLines = lib.mapAttrsToList (name: path:
+    # One registration per line: a newline in the path would read as another.
+    lib.throwIf (lib.hasInfix "\n" path)
+      "validatedSessionVariables.${name}: the fallback path contains a newline"
+      "${name}=${path}") validatedSessionVariables;
   validatedVarsExports = lib.optionalString (validatedSessionVariables != { }) ''
     export YOLO_RUNTIME_TOKEN_HELPER=${import ../../lib/runtime-token.nix { inherit pkgs; }}
     export YOLO_VALIDATED_VARS=${lib.escapeShellArg (lib.concatStringsSep "\n" validatedVarLines)}

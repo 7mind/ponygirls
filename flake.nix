@@ -784,34 +784,37 @@
                 ];
               });
               good43 = nixpkgs.lib.concatStringsSep "" (builtins.genList (_: "A") 43);
-              tok43 = pkgs.writeText "haystack-good-token" good43;
-              tok44 = pkgs.writeText "haystack-good-token-lf" (good43 + "\n");
-              tokBad = pkgs.writeText "haystack-bad-token" "short";
+              # A valid token file in the Nix store: the helper refuses it.
+              storeTok = pkgs.writeText "haystack-store-token" good43;
               runFor = file: builtins.head (builtins.filter
                 (p: (p.pname or p.name) == "haystack-run")
                 (evalWithToken file).config.home.packages);
-              goodRun = runFor tok43;
-              lfRun = runFor tok44;
-              badRun = runFor tokBad;
+              storeRun = runFor storeTok;
               missingRun = runFor "/run/does-not-exist";
             in
             pkgs.runCommandLocal "haystack-run-test"
               { nativeBuildInputs = [ pkgs.coreutils pkgs.ripgrep ]; }
               ''
-                if ${goodRun}/bin/haystack-run > no-command.out 2> no-command.err; then echo 'unexpected: haystack-run without a command succeeded' >&2; exit 1; fi
+                # Runtime token files outside the store, in the build directory.
+                printf '%s' '${good43}' > tok43
+                printf '%s\n' '${good43}' > tok44
+                printf 'short' > tokBad
+                run=${missingRun}/bin/haystack-run
+                if HAYSTACK_TOKEN_FILE=$PWD/tok43 $run > no-command.out 2> no-command.err; then echo 'unexpected: haystack-run without a command succeeded' >&2; exit 1; fi
                 test ! -s no-command.out
                 if grep -q "${good43}" no-command.err; then echo 'unexpected: the token in the stderr of haystack-run without a command' >&2; exit 1; fi
-                ${goodRun}/bin/haystack-run true
-                ${goodRun}/bin/haystack-run sh -c 'test "$HAYSTACK_TOKEN" = "${good43}"'
-                ${lfRun}/bin/haystack-run sh -c 'test "$HAYSTACK_TOKEN" = "${good43}"'
-                if ${badRun}/bin/haystack-run true; then echo 'unexpected: haystack-run accepted a malformed token file' >&2; exit 1; fi
-                if ${missingRun}/bin/haystack-run true; then echo 'unexpected: haystack-run accepted a missing token file' >&2; exit 1; fi
-                HAYSTACK_TOKEN="${good43}" ${missingRun}/bin/haystack-run true
-                HAYSTACK_TOKEN_FILE=${tok44} ${missingRun}/bin/haystack-run true
-                if env HAYSTACK_TOKEN="${good43}" HAYSTACK_TOKEN_FILE=${tok43} ${goodRun}/bin/haystack-run true; then echo 'unexpected: haystack-run accepted both HAYSTACK_TOKEN and HAYSTACK_TOKEN_FILE' >&2; exit 1; fi
+                HAYSTACK_TOKEN_FILE=$PWD/tok43 $run true
+                HAYSTACK_TOKEN_FILE=$PWD/tok43 $run sh -c 'test "$HAYSTACK_TOKEN" = "${good43}"'
+                HAYSTACK_TOKEN_FILE=$PWD/tok44 $run sh -c 'test "$HAYSTACK_TOKEN" = "${good43}"'
+                if HAYSTACK_TOKEN_FILE=$PWD/tokBad $run true; then echo 'unexpected: haystack-run accepted a malformed token file' >&2; exit 1; fi
+                if $run true; then echo 'unexpected: haystack-run accepted a missing token file' >&2; exit 1; fi
+                HAYSTACK_TOKEN="${good43}" $run true
+                if env HAYSTACK_TOKEN="${good43}" HAYSTACK_TOKEN_FILE=$PWD/tok43 $run true; then echo 'unexpected: haystack-run accepted both HAYSTACK_TOKEN and HAYSTACK_TOKEN_FILE' >&2; exit 1; fi
+                # A configured token file in the Nix store is refused.
+                if ${storeRun}/bin/haystack-run true 2> store.err; then echo 'unexpected: haystack-run accepted a token file in the Nix store' >&2; exit 1; fi
+                grep -q -x 'runtime-token: HAYSTACK_TOKEN: token file resolves into the Nix store' store.err
                 # The wrapper embeds the token FILE path, never its content.
-                ${goodRun}/bin/haystack-run sh -c 'echo "$HAYSTACK_TOKEN"' | grep -q "${good43}"
-                if rg -q "${good43}" ${goodRun}; then echo 'unexpected: the token content in the haystack-run package' >&2; exit 1; fi
+                if rg -q "${good43}" ${storeRun}; then echo 'unexpected: the token content in the haystack-run package' >&2; exit 1; fi
                 touch $out
               '';
           pi-codegraph-wiring = import ./nix/lib/pi-codegraph-test.nix { inherit pkgs; };
@@ -1311,6 +1314,9 @@
             bash yolo-darwin/profile-test.sh
             touch $out
           '';
+          yolo-token-registrations-eval = import ./nix/tests/yolo-token-registrations-eval.nix {
+            inherit pkgs nixpkgs;
+          };
           yolo-forge-tokens-eval = import ./nix/tests/yolo-forge-tokens-eval.nix {
             inherit pkgs nixpkgs;
             yoloHmModule = import ./nix/hm/yolo.nix { inherit inputs; };
