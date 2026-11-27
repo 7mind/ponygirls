@@ -483,14 +483,19 @@ tested in the extension's own suites against the in-memory service only.
 ## Assumptions about the server
 
 The contract leaves these open; the in-memory service and the client follow the
-reading given here.
+reading given here. Checked against the pilot server (`blabber/README.md`) with
+the real-server leg and two Pi sessions on 2026-11-27:
 
 - Requests carry `X-Blabber-Version: 0.1.0`, by analogy with Haystack's
-  `X-Haystack-Version`.
-- `pull` with `waitMs = 0` answers at once.
+  `X-Haystack-Version`. The pilot server ignores the header.
+- `pull` with `waitMs = 0` answers at once. The client's `waitMs` of 25 s is
+  the pilot server's configured maximum (`limits.pullMaxWaitMs`); a server
+  configured lower refuses every pull as `invalid`, which this client treats
+  as an outage.
 - Failure bodies are the generated `Failure`; the codes `unauthorized`,
   `forbidden`, `rate-limited`, `unavailable` and `version-mismatch` mean what
-  they mean in Haystack.
+  they mean in Haystack. The pilot server never sends `version-mismatch`: the
+  client produces it from `GET /api/versions`.
 - Handles are shown when they match
   `[A-Za-z0-9][A-Za-z0-9._@+-]{0,127}/[A-Za-z0-9][A-Za-z0-9._-]{0,63}`; a nick
   typed after `as` must match `[a-z0-9][a-z0-9._-]{0,31}`; `about` is at most
