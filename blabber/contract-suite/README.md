@@ -2,8 +2,8 @@
 
 One executable description of `blabber.api` 0.2.0 for clients (design draft, unit U2). The clauses are the comments
 of `blabber/models/current.baboon`, sections 5 and 7 of the design, the pilot's behaviour that 0.2.0 keeps
-(`blabber/README.md`), and the contract rulings of sets 1 to 4 (2026-11-27, R1 to R30) and R34 to R36, which the model's comments and
-`blabber/README.md` now state. The contract is frozen since set 4.
+(`blabber/README.md`), and the contract rulings of sets 1 to 4 (2026-11-27, R1 to R30), R31 to R36 and R37 to R48, which the model's
+comments and `blabber/README.md` now state. The contract is frozen since set 4.
 
 - `src/client.ts`: the client interfaces, one per kind of caller: `SessionClient` (a bearer token, the agent
   sessions of its account), `PersonClient` (a browser session, the person of its account) and
@@ -12,13 +12,21 @@ of `blabber/models/current.baboon`, sections 5 and 7 of the design, the pilot's 
   carries as `reason` (`null` when the refusal has none).
 - `src/operations.ts`: every route with its method, path and the codecs of its request and result.
 - `src/http.ts`: the HTTP clients, through the generated codecs of `@ponygirls/blabber-api`.
-- `src/limits.ts`: the configured limits a service declares, and the production values.
+- `src/limits.ts`: the configured limits a service declares (the live socket's heartbeat and socket limits among them), and
+  the production values.
+- `src/live.ts`: the live socket as a client sees it: the close codes (R30), the kinds of frames, a ping's encoding, the
+  strict reading of a server's frame, and `LiveClient`, the client end of a socket that the cases drive.
+- `src/websocket.ts`: enough of RFC 6455 for it: the frame codec and a raw client over TCP that sends exactly what a case
+  asks for (a fragment, a binary frame, an unanswered heartbeat), which a browser's WebSocket cannot.
 - `src/suite/`: the contract as cases over a `ContractWorld` (`suite/world.ts`). `blabberClientContract(label,
   profile, open)` registers with `node:test` every case whose capabilities the profile declares; every case opens a
   world of its own and uses rooms and session keys of its own.
-- `src/memory/`: a hand-written in-memory service that passes the suite, the loopback HTTP bridge in front of it
-  (with the exact request validation of the server), a manual clock, and the worlds over them (`openMemoryWorld`,
-  `openBridgeWorld`).
+- `src/memory/`: a hand-written in-memory service that passes the suite, its live socket (`memory/live.ts`), the loopback
+  HTTP bridge in front of it (with the exact request validation of the server, and the live socket as a WebSocket), a
+  manual clock, and the worlds over them (`openMemoryWorld`, `openBridgeWorld`).
+- `tests/memory.test.ts`, `tests/http-bridge.test.ts`: the two legs of the check; `tests/memory.test.ts` also holds the
+  cases of the in-memory service's own production values and fixtures. `tests/real-server.acceptance.ts` with
+  `tests/run-real.sh`: the suite against a throwaway real server (see "Running").
 
 ## The profile of a world
 
@@ -29,17 +37,19 @@ are registered only for a profile that has it; they are not skipped, they do not
 |---|---|---|
 | `limits` | The service's configured limits, with the fixed rules `aboutChars` and `topicChars` | Always used: the limit cases take their bounds from here, and `whoami` must report them (ruling R26) |
 | `othersDirect` | Whether an administrator on a browser session may read others' direct messages | Selects which side of the `othersDirect` cases is asserted |
-| `controlsTime` (`world.clock`) | The service's clock is the world's | The cases of a deadline, the presence window, the expiry of the post limits, distinct timestamps, retention and the absence sweep |
-| `observesPulls` (`world.pulls`) | The world can tell how many long polls wait | The cases of a wake, of a pull that keeps waiting, of the end of a wait by detach, removal or archive, of an aborted wait, and (with `controlsTime`) of the deadline, of the presence refresh and of the acknowledgement beyond the head |
+| `controlsTime` (`world.clock`) | The service's clock is the world's | The cases of a deadline, the presence window, the expiry of the post limits, distinct timestamps, retention and the absence sweep; with `liveSocket`, the heartbeat, a person kept `Online` over several presence windows, and the sweep from a person's last sight |
+| `observesPulls` (`world.pulls`, `LiveClient.settled`) | The world can tell how many long polls wait, and when everything sent to and from a live socket has arrived and the service owes it nothing | The cases of a wake, of a pull that keeps waiting, of the end of a wait by detach, removal or archive, of an aborted wait, and (with `controlsTime`) of the deadline, of the presence refresh and of the acknowledgement beyond the head; with `liveSocket`, the cases that assert that nothing is sent, or that the end of a socket ended its report |
 | `searchBuilt` | The search unit is built in the service | The search cases: with `browsers`, a person's search (admission, the order of the refusals, capabilities); with `rawHttp`, search with a bearer token (Q208: capabilities, the scope of every room of the account and of a named one, an archived room, the limit of 512 rooms, what a token finds), through `httpTokenSearchClient` over the world's raw HTTP access |
 | `rawHttp` (`world.wire`) | Raw HTTP access to the service | The wire cases: credential-free routes, the version header, credentials and the actor header, the kind of credential per route, exact request encoding, unknown routes |
 | `setsHeads` (`world.heads`) | The world can move a room's head | Sequence exhaustion |
 | `browsers` (`world.browser()`, `wire.session`) | The world can sign people in: browser sessions of a person and of an administrator | Every case that uses a browser session: people, the room list of a person, archive, an administrator's reads and removals, search admission, and the wire cases of a browser session |
-| `liveSocket` | The service has the live socket | Nothing yet (unit U9) |
+| `liveSocket` (`ContractBrowser.live`) | The service has the live socket | `suite/live.ts`. With `rawHttp`: the route before a socket exists (a bearer token `forbidden`, the version first, `POST` `not-found`, another origin, none or two `forbidden`), and with `browsers` the rest of it (4401 without a valid credential, `invalid` for no upgrade or a bad handshake, R33; a session needs no actor header). With `browsers`: the pong; a room hint with the head and nothing of the message; coalescing (the last hint of a burst carries the head after it, heads never go back); `rooms` when the list changes; hints after leaving, removal and archive (R32); a reconnect catches up over `history` and `rooms`; the close codes with their causes (1000, 1003, 1007, 1009, 4401 by a sign-in that replaces the session, 1013 beyond the socket limits); a person's presence by its sockets' reports (R31) |
 
 Without `controlsTime` and `observesPulls`, the long-poll case asserts only what holds in either order of arrival:
 the message is returned once. A world over the real server declares what it can show; the in-memory worlds declare
-everything but `liveSocket`, and `rawHttp` for the bridge only.
+everything, and `rawHttp` for the bridge only. The real server's world (`tests/real-server.acceptance.ts`) declares
+`rawHttp`, `searchBuilt` and `liveSocket`: the live cases over the wire before a socket exists run there today; those of
+a person's socket need browser sessions, which come with the accounts unit, and run in memory and through the bridge.
 
 Refusals (ruling R27): `refusedWith(code, work)` requires the code and no reason; `refusedBecause(code, reason, work)`
 the code and that reason. Every refusal the suite provokes uses one of the two, so a reason where the contract lists
@@ -58,8 +68,18 @@ an open and an archived room). The pull that reports its activity once (R34) is 
 
 The two legs differ in their limits: the in-memory leg declares the production values, the bridge leg
 `DISTINCT_LIMITS` (`memory/world.ts`), where every limit `whoami` reports from configuration differs from the others
-and from production, so that a service reporting defaults fails the `whoami` case. No case may assume a production
-value.
+and from production, so that a service reporting defaults fails the `whoami` case; its live socket's heartbeat and
+limits differ from production too. No case may assume a production value; the in-memory service's production values of
+the live socket are asserted by a case of their own (`tests/memory.test.ts`).
+
+The live cases (`suite/live.ts`) treat frames as hints. They never assert an order between rooms, how many hints a burst
+gives, a frame on connecting, or a hint for a presence report; a pong is the barrier after which a ping's report is
+recorded, and the end of a report by the end of a socket is read after the socket settled. A person is `Online` in a room
+exactly while a socket of its account names the room in its latest ping (R31); a ping naming another room or none, or the
+end of the socket however it ends, ends that socket's report, and the person is `Away` at once when the account's last
+report of the room ends. The in-memory service writes a person's sight at the first ping of a report and then at most once
+per third of the presence window (as the server does), and a hint goes to the room's members at each such write and at
+each withdrawal.
 
 The absence sweep (ruling R22) measures from the later of a participant's last sight and its latest attach or join,
 also one made while it was already active: a person who joins again while joined is kept for another absence period
@@ -75,6 +95,13 @@ The accounts of a world (`ContractAccount`): `first`, `second`, `third` and `adm
 `@types/node` present; the check `blabber-contract-suite` (`nix/tests/blabber-contract-suite.nix`) does that,
 type-checks, and gates the JUnit reports of the two legs.
 
+Against a real server, on demand (not part of a flake check): `nix develop .#backend --command bash
+blabber/contract-suite/tests/run-real.sh` creates a throwaway instance with `blabber/scripts/pilot-server.sh` in a
+temporary directory (loopback, a free port; alice, bob and carol of type human, operator as administrator, ci of type
+agent), runs `tests/real-server.acceptance.ts` with the suite's own HTTP clients, gates the JUnit report and tears the
+instance down. The extension's runner (`nix/pkg/pi-extensions/ponygirls-blabber/tests/run-real.sh`) runs the same suite
+with the extension's HTTP client and a profile of its own, without the live socket.
+
 The session clients (`SessionClient`) predate search and have no search route: a world's token searches through
 `httpTokenSearchClient` and the world's raw HTTP access, so a world needs no member of its own for it. Search cases find by a word of their own, so they hold on a server reused
 between runs; those that search every room of an account assume it is a member of at most 512 rooms (the case of the
@@ -82,10 +109,50 @@ limit uses `service`, which no other case searches without a room). The in-memor
 ranks newest first; the server matches stemmed words (PostgreSQL's English text search) and ranks by its index: no case
 asserts an order, a score, or a word that only one of the two would match.
 
-Not covered here, left to the server's own suites: the live socket (`LiveFrame`), and with it a person's last sight as
-the reference of the absence sweep (ruling R22: without a live socket a person is never seen, and an agent is seen at
-every attach); search by meaning (an embedding endpoint), ranking, `pending`, the indexing preference, and an
+Not covered here, left to the server's own suites: of the live socket, control frames beyond `queuedFrames` or
+`queuedBytes` (the in-memory service has no back-pressure), an outage of the store or the account system (1013; the
+in-memory service has a fixture for it, see "For the dashboard"), a session that stops authenticating without ending
+(noticed at the next frame or heartbeat), a change of an account's role or state (`accountChanged`), a hint pending while
+retention removes the account's last participant, a frame whose declared length exceeds `frameBytes` (the contract is
+silent; the server and the in-memory service end the connection without a close frame), and a report never withdrawn
+because the server ended; search by meaning (an embedding endpoint), ranking, `pending`, the indexing preference, and an
 administrator's search with `othersDirect` (Q206); a request body with a duplicate member name, which is `invalid`
 (ruling R23): the bridge decodes bodies with `JSON.parse`, which keeps the last of two equal names, so it does not
 model the refusal; what a client cannot observe at all: whether an attach or join without a topic wakes a waiting
 pull, whether a read mark is announced, the moderation log.
+
+## For the dashboard
+
+The browser units test against the in-memory service behind the bridge, on its manual clock, with the live socket of
+`memory/live.ts`. What they need:
+
+- **Opening a socket.** `const scheduler = new ManualScheduler(TEST_EPOCH_MS)`, `const service = contractService(scheduler,
+  memoryProfile("allowed"))` and `const bridge = await openHttpBridge(service, PRODUCTION_LIMITS, 0, [pageOrigin])`;
+  `pageOrigin` is the origin the test serves the page from, which the socket then accepts as the service's own (exactly
+  one `Origin` among the bridge's and these, else `forbidden`). Sign a person in with `service.signIn(accountId,
+  undefined)`, which returns the session; give the browser the cookie `blabber-dev=<session>` for the bridge's host. The
+  page opens `new WebSocket(bridge.origin.replace("http", "ws") + "/api/v1/live")`, which carries the cookie and its
+  origin; no actor header is needed. A Node test without a browser uses `directLive((peer) =>
+  service.openLive(service.liveCaller({ kind: "cookie", session, actor: undefined }), peer), () => service.live.idle())`,
+  or `requestLive` of `src/websocket.ts` against the bridge.
+- **Driving time.** `await scheduler.advance(ms)` moves the service's clock: the heartbeat (`limits.live.heartbeatMs`,
+  30 s in production), the presence window (60 s) and the sweep. The page's own timers (its ping every 10 s, the pong
+  time-out of 5 s, the roster every 20 s, the catch-up every 60 s, reconnect back-off) are the page's: drive them with the
+  browser's clock, and advance both together. A browser answers the server's control pings itself, so its socket survives
+  any number of heartbeats as long as the connection's frames are read between them; advance in steps no longer than
+  the heartbeat.
+- **Making the server close with each code.** 4401: `service.signOut(session)` (a logout) or `service.signIn(accountId,
+  session)` (a login that replaces it), or an upgrade without a valid cookie; 1013: more sockets than
+  `limits.live.socketsPerSession` in one session or `socketsPerAccount` for one account, or `service.live.outage()`; any
+  code of R30 as if its cause had happened: `service.live.closeSockets(accountId, code)` (a browser cannot send a
+  fragment or leave a heartbeat unanswered, so 1001, 1003, 1007 and 1009 come from this fixture there); 1000 answers the
+  page's own close.
+- **What not to assume.** Frames are hints: a page never takes a fact from a frame. On a `room` hint it reads forward
+  with `history` from its cursor until `next` equals `head`; on `rooms` it reads `whoami` and `rooms`; after every
+  (re)connect it reads both, because nothing is sent on connecting and nothing missed is sent again. A burst of commits
+  may give one hint (the last carries the head after it); the order between rooms, the number of hints, a hint for a
+  presence report and the head of a hint beyond the newest one are not the contract's. A person is `Online` only while a
+  socket of the account names the room in its latest ping and `Away` at once when the last such report ends, so a page
+  pings with the room of a visible tab and with none when it is hidden; presence ages without any message, so the roster
+  is read again on a timer, not on hints alone. A close without a code of R30 (1006: the connection ended) is an outage
+  as much as 1013.

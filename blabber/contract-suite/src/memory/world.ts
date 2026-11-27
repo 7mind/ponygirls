@@ -1,15 +1,19 @@
 /**
  * Worlds of the contract suite over the in-memory service: called directly, and through the HTTP clients behind the
- * loopback bridge. Both run on a manual clock, observe the service's waiting pulls, can move a room's head, and have
- * search; the bridge also gives raw HTTP access. Neither has the live socket.
+ * loopback bridge. Both run on a manual clock, observe the service's waiting pulls (and when a live socket has settled),
+ * can move a room's head, and have search and the live socket; the bridge also gives raw HTTP access, and its sockets
+ * are WebSockets over TCP.
  */
 import { SearchMode } from "@ponygirls/blabber-api/blabber/api/SearchMode.js";
 import type { OthersDirectPolicy, PersonClient } from "../client.ts";
 import { httpPersonClient, httpSessionClient, PLAIN_HTTP_COOKIE } from "../http.ts";
 import { PRODUCTION_LIMITS, type ServiceLimits } from "../limits.ts";
+import { LIVE_PATH, type LiveClient } from "../live.ts";
+import { type RawLiveSocket, requestLive, upgradeHeaders, websocketKey } from "../websocket.ts";
 import type { ContractAccount, ContractWorld, PersonAccount, PullObserver, WorldProfile } from "../suite/world.ts";
-import { openHttpBridge } from "./bridge.ts";
+import { type HttpBridge, openHttpBridge } from "./bridge.ts";
 import { ManualScheduler, settle, TEST_EPOCH_MS } from "./clock.ts";
+import { directLive } from "./live.ts";
 import { type MemoryAccount, MemoryBlabber } from "./service.ts";
 
 const ACCOUNTS: Readonly<Record<ContractAccount, MemoryAccount>> = {
@@ -25,7 +29,7 @@ const ARMING_TURNS = 10_000;
 
 export function memoryProfile(othersDirect: OthersDirectPolicy): WorldProfile {
   return {
-    controlsTime: true, observesPulls: true, othersDirect, searchBuilt: true, liveSocket: false, rawHttp: false, setsHeads: true, browsers: true,
+    controlsTime: true, observesPulls: true, othersDirect, searchBuilt: true, liveSocket: true, rawHttp: false, setsHeads: true, browsers: true,
     limits: PRODUCTION_LIMITS,
   };
 }
@@ -33,7 +37,8 @@ export function memoryProfile(othersDirect: OthersDirectPolicy): WorldProfile {
 /**
  * The limits of the bridge's service: every limit that `whoami` reports from configuration is distinct from the others
  * and from its production value, so that a service reporting defaults or one limit for another cannot pass (ruling
- * R26). The fixed rules (about, topic) and the presence, retention and sweep settings keep their production values.
+ * R26). The fixed rules (about, topic) and the presence, retention and sweep settings keep their production values. The
+ * live socket's heartbeat and limits differ from production too, so that no live case assumes them.
  */
 export const DISTINCT_LIMITS: ServiceLimits = Object.freeze({
   ...PRODUCTION_LIMITS,
@@ -45,6 +50,7 @@ export const DISTINCT_LIMITS: ServiceLimits = Object.freeze({
   pullMaxWaitMs: 20_000,
   pullMaxLimit: 40,
   historyMaxLimit: 80,
+  live: Object.freeze({ heartbeatMs: 20_000, socketsPerAccount: 5, socketsPerSession: 3, frameBytes: 900 }),
 });
 
 export function bridgeProfile(othersDirect: OthersDirectPolicy): WorldProfile {
@@ -104,6 +110,8 @@ export async function openMemoryWorld(profile: WorldProfile): Promise<ContractWo
           const identity = await service.personClient(() => cookie, "").whoami(never);
           return service.personClient(() => cookie, identity.actor);
         },
+        live: async (): Promise<LiveClient> =>
+          directLive((peer) => service.openLive(service.liveCaller({ kind: "cookie", session: cookie, actor: undefined }), peer), () => service.live.idle()),
       };
     },
     clock: { advance: (ms) => scheduler.advance(ms) },
@@ -114,11 +122,22 @@ export async function openMemoryWorld(profile: WorldProfile): Promise<ContractWo
   };
 }
 
+/** A socket of the bridge as a page of its origin opens it, with `credentials` (the cookie, or none). */
+async function bridgeSocket(bridge: HttpBridge, service: MemoryBlabber, credentials: Array<[string, string]>): Promise<LiveClient> {
+  const quiet = (raw: RawLiveSocket) => (): boolean => {
+    const traffic = bridge.traffic(raw.localPort);
+    return traffic !== undefined && traffic.sent === raw.received && traffic.received === raw.sent && (!traffic.ended || raw.gone) && service.live.idle();
+  };
+  const answer = await requestLive(bridge.origin, "GET", LIVE_PATH, [["Origin", bridge.origin], ...upgradeHeaders(websocketKey()), ...credentials], quiet);
+  if (answer.kind === "refused") throw new Error(`the bridge refused a browser's live socket: ${answer.status} ${answer.body}`);
+  return answer.socket.connection;
+}
+
 export async function openBridgeWorld(profile: WorldProfile): Promise<ContractWorld> {
   const scheduler = new ManualScheduler(TEST_EPOCH_MS);
   const service = contractService(scheduler, profile);
   const secrets = tokens(service);
-  const bridge = await openHttpBridge(service, profile.limits, 0);
+  const bridge = await openHttpBridge(service, profile.limits, 0, []);
   const fetcher: typeof fetch = (input, init) => fetch(input, init);
   const origin = bridge.origin;
   const signedIn = async (account: PersonAccount, replacing: string | undefined): Promise<{ session: string; actor: string }> => {
@@ -137,6 +156,7 @@ export async function openBridgeWorld(profile: WorldProfile): Promise<ContractWo
           session = fresh.session;
           return httpPersonClient({ origin, cookie, actor: fresh.actor, fetch: fetcher });
         },
+        live: () => bridgeSocket(bridge, service, session === undefined ? [] : [["Cookie", cookie()]]),
       };
     },
     clock: { advance: (ms) => scheduler.advance(ms) },

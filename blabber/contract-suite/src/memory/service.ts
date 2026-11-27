@@ -6,10 +6,12 @@
  *
  * Every operation enters through `invoke`: the credential is checked first, then the request, which is copied
  * through its codec; the result is copied through its codec too, so nothing a client receives shares state with the
- * service. Time and timers come from the injected scheduler: presence, the post limits, long polls, retention and
- * the absence sweep. There is no live socket, so a person is never seen and is always away (ruling R5), and no
- * index: `search` matches words by substring and ranks newest first, which the suite does not assert (the server
- * matches stemmed words and ranks by its index).
+ * service. Time and timers come from the injected scheduler: presence, the post limits, long polls, retention, the
+ * absence sweep and the live socket's heartbeat. The live socket is `memory/live.ts`; every commit that changes a room
+ * (a message, the roster, a person's presence report, the topic, an archive, the sweep) is announced to it. A person is
+ * seen only by its live sockets' reports (ruling R31): `Online` while one of them names the room, `Away` at once when the
+ * last of them ends. There is no index: `search` matches words by substring and ranks newest first, which the suite does
+ * not assert (the server matches stemmed words and ranks by its index).
  */
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { Accept } from "@ponygirls/blabber-api/blabber/api/Accept.js";
@@ -58,6 +60,7 @@ import { BlabberFailure, CLIENT_CODE, FAILURE_CODE, FAILURE_REASON, type Failure
 import { detached, type Operation, OPERATIONS, type RequestOf, type ResultOf } from "../operations.ts";
 import type { ServiceLimits } from "../limits.ts";
 import type { Scheduler } from "./clock.ts";
+import { type LiveCaller, type LiveEndpoint, type LivePeer, MemoryLive } from "./live.ts";
 
 /** The fixed text of a mode that cannot be served without an embedding endpoint (design, section 8.5). */
 export const SEMANTIC_NOT_CONFIGURED = "semantic retrieval is not configured; lexical-only capability";
@@ -95,6 +98,9 @@ const EXACT_MATCHES = "ExactMatches";
 const CANDIDATE_WINDOW = "CandidateWindow";
 const RANKING_LIMIT: Readonly<Record<SearchMode, number | undefined>> = { Lexical: undefined, Semantic: 1_000, Hybrid: 2_000 };
 const TOKEN_BYTES = 32;
+/** A person's sight is written at most once per this fraction of the presence window while a report stands (the
+ * server's `ChatService.PresenceRefreshDivisor`). */
+const PRESENCE_REFRESH_DIVISOR = 3;
 
 export interface MemoryAccount {
   id: string;
@@ -146,8 +152,10 @@ interface Member {
   accept: Accept;
   active: boolean;
   activity: Activity;
-  /** Epoch milliseconds. A person is seen only by a heartbeat of the live socket, which this service has not. */
+  /** Epoch milliseconds. An agent is seen at its attach and each pull; a person only by its live sockets' reports. */
   lastSeenAt: number | undefined;
+  /** A person's latest written report while one stands (ruling R31); undefined once the last report ended. Agents: undefined. */
+  reportedAt: number | undefined;
   /** The time of the participant's latest attach or join, one while it was active included: with `lastSeenAt` the
    * absence sweep's reference (ruling R22). */
   activeSince: number;
@@ -259,6 +267,8 @@ export class MemoryBlabber {
   fault: (operation: Operation, account: string) => BlabberFailure | null = () => null;
   /** Every operation that reached the service, in order. */
   readonly log: LoggedCall[] = [];
+  /** The live sockets. */
+  readonly live: MemoryLive;
 
   constructor(scheduler: Scheduler, config: MemoryConfig) {
     this.scheduler = scheduler;
@@ -284,6 +294,13 @@ export class MemoryBlabber {
       archive: (caller, request) => this.archive(caller, request),
       search: (caller, request) => this.search(caller, request),
     };
+    this.live = new MemoryLive(scheduler, config.limits.live, {
+      standing: (caller) => this.standing(caller),
+      readable: (account, administrator) => this.readableRooms(account, administrator),
+      members: (room) => this.memberAccounts(room),
+      shows: (account, room) => this.shows(account, room),
+      withdrawn: (account, room) => this.withdrawn(account, room),
+    });
     this.armSweep();
   }
 
@@ -307,10 +324,83 @@ export class MemoryBlabber {
   signIn(accountId: string, replacing: string | undefined): string {
     const account = this.account(accountId);
     if (account.type !== "human") throw new Error(`account ${accountId} is of type ${account.type} and has no login`);
-    if (replacing !== undefined) this.sessions.delete(replacing);
+    if (replacing !== undefined) this.signOut(replacing);
     const secret = randomBytes(TOKEN_BYTES).toString("base64url");
     this.sessions.set(secret, { account, id: `session-${randomUUID()}` });
     return secret;
+  }
+
+  /** A logout: the session ends, and its live sockets close with 4401 now. An unknown session changes nothing. */
+  signOut(session: string): void {
+    const ended = this.sessions.get(session);
+    if (ended === undefined) return;
+    this.sessions.delete(session);
+    this.live.endSession(ended.id);
+  }
+
+  /**
+   * The caller of a live socket's upgrade, after the version header and before the origin (`blabber/README.md`, "The
+   * live socket"): a bearer token is refused with `forbidden` and not upgraded; a missing or unknown credential is null,
+   * upgraded and closed with 4401. A browser session needs no actor header.
+   */
+  liveCaller(credential: Credential): LiveCaller | null {
+    switch (credential.kind) {
+      case "none":
+      case "both":
+        return null;
+      case "bearer":
+        if (this.tokens.has(credential.token)) throw failure(FAILURE_CODE.forbidden, "this operation needs a browser session");
+        return null;
+      case "cookie": {
+        const found = this.sessions.get(credential.session);
+        return found === undefined ? null : { account: found.account.id, credentialId: found.id, administrator: found.account.admin };
+      }
+    }
+  }
+
+  /** A socket switched protocols for `caller` (`liveCaller`), written to through `peer`. */
+  openLive(caller: LiveCaller | null, peer: LivePeer): LiveEndpoint {
+    return this.live.open(caller, peer);
+  }
+
+  private memberAccounts(roomId: string): Set<string> {
+    const room = this.rooms.get(roomId);
+    if (room === undefined) throw new Error(`a commit in ${roomId}, which does not exist`);
+    return new Set(room.members.map((member) => member.owner));
+  }
+
+  private standing(caller: LiveCaller): { administrator: boolean } | null {
+    const session = [...this.sessions.values()].find((candidate) => candidate.id === caller.credentialId);
+    return session === undefined ? null : { administrator: session.account.admin };
+  }
+
+  private readableRooms(account: string, administrator: boolean): Map<string, number> {
+    return new Map([...this.rooms.values()].filter((room) => administrator || this.isMember(room, account)).map((room) => [room.id, room.lastSeq]));
+  }
+
+  /**
+   * A visible tab of the account's person shows the room: the report stands and the person is seen now. Written at most
+   * once per `PRESENCE_REFRESH_DIVISOR`-th of the presence window while a report stands, at once after a withdrawal; a
+   * report for a room without an active person of the account changes nothing.
+   */
+  private shows(account: string, roomId: string): void {
+    const room = this.rooms.get(roomId);
+    const person = room === undefined ? undefined : this.person(room, account);
+    if (room === undefined || person === undefined || !person.active) return;
+    const now = this.scheduler.now();
+    if (person.reportedAt !== undefined && person.reportedAt > now - Math.floor(this.limits.presenceWindowMs / PRESENCE_REFRESH_DIVISOR)) return;
+    person.reportedAt = now;
+    person.lastSeenAt = now;
+    this.live.committed(room.id);
+  }
+
+  /** The account's last report of the room ended: the person is Away there at once; its last sight is kept. */
+  private withdrawn(account: string, roomId: string): void {
+    const room = this.rooms.get(roomId);
+    const person = room === undefined ? undefined : this.person(room, account);
+    if (room === undefined || person === undefined || person.reportedAt === undefined) return;
+    person.reportedAt = undefined;
+    this.live.committed(room.id);
   }
 
   /** Long polls that are waiting now. */
@@ -431,9 +521,11 @@ export class MemoryBlabber {
     return new Date(at).toISOString();
   }
 
+  /** An agent: seen within the presence window. A person: while a report of its live sockets stands (ruling R31); a
+   * report never withdrawn would hold for the window after its last written sight. */
   private presence(member: Member): Presence {
     if (!member.active) return Presence.Left;
-    const seen = member.lastSeenAt;
+    const seen = member.kind === ParticipantKind.Human ? member.reportedAt : member.lastSeenAt;
     return seen !== undefined && this.scheduler.now() - seen <= this.limits.presenceWindowMs ? Presence.Online : Presence.Away;
   }
 
@@ -531,6 +623,7 @@ export class MemoryBlabber {
     const stored: Stored = { message, at, causedBy, owner, recipients, requestId: undefined, outcome: undefined };
     room.messages.push(stored);
     this.wake(room);
+    this.live.committed(room.id);
     return stored;
   }
 
@@ -566,6 +659,7 @@ export class MemoryBlabber {
     member.leftAt = this.scheduler.now();
     this.counted.delete(member);
     this.wake(room);
+    this.live.committed(room.id);
   }
 
   private whoami(caller: Caller): Identity {
@@ -635,7 +729,7 @@ export class MemoryBlabber {
     if (own === undefined) {
       member = {
         id: this.nextMember++, kind: ParticipantKind.Agent, owner, nick: request.nick, sessionKey: request.sessionKey, agent, about: request.about,
-        accept: request.accept, active: true, activity: Activity.Unknown, lastSeenAt: now, activeSince: now, leftAt: undefined, mark: head,
+        accept: request.accept, active: true, activity: Activity.Unknown, lastSeenAt: now, reportedAt: undefined, activeSince: now, leftAt: undefined, mark: head,
       };
       room.members.push(member);
     } else {
@@ -655,6 +749,7 @@ export class MemoryBlabber {
       member.lastSeenAt = now;
     }
     if (topic !== undefined) this.setTopic(room, member, topic);
+    this.live.committed(room.id);
     return new AttachResult(this.info(room), this.view(member), own === undefined ? head : member.mark, this.roster_(room));
   }
 
@@ -685,7 +780,7 @@ export class MemoryBlabber {
 
   /**
    * Ruling R25: what `sender` can expect of `recipient`; `addressee`: the message is direct, so it names the recipient.
-   * A person: Present while seen within the presence window. An agent session, the first that applies: NotAccepting,
+   * A person: Present while it is Online by its live sockets' report (ruling R31). An agent session, the first that applies: NotAccepting,
    * Away, then by its last reported activity; a spent budget is restored only by a direct message of its own account's
    * person.
    */
@@ -883,7 +978,7 @@ export class MemoryBlabber {
     if (found === undefined) {
       person = {
         id: this.nextMember++, kind: ParticipantKind.Human, owner, nick: HUMAN_NICK, sessionKey: undefined, agent: undefined, about: request.about,
-        accept: Accept.Room, active: true, activity: Activity.Unknown, lastSeenAt: undefined, activeSince: now, leftAt: undefined, mark: head,
+        accept: Accept.Room, active: true, activity: Activity.Unknown, lastSeenAt: undefined, reportedAt: undefined, activeSince: now, leftAt: undefined, mark: head,
       };
       room.members.push(person);
     } else {
@@ -895,6 +990,7 @@ export class MemoryBlabber {
       person.active = true;
     }
     if (topic !== undefined) this.setTopic(room, person, topic);
+    this.live.committed(room.id);
     return new JoinResult(this.info(room), this.view(person), person.mark, this.roster_(room));
   }
 
@@ -989,8 +1085,11 @@ export class MemoryBlabber {
       for (const member of room.members) {
         if (member.active && Math.max(member.lastSeenAt ?? member.activeSince, member.activeSince) < cutoff) this.depart(room, member);
       }
+      const messages = room.messages.length;
+      const members = room.members.length;
       room.messages = room.messages.filter((stored) => stored.at >= cutoff);
       room.members = room.members.filter((member) => member.leftAt === undefined || member.leftAt >= cutoff);
+      if (room.messages.length !== messages || room.members.length !== members) this.live.committed(room.id);
     }
     for (const [member, entries] of this.counted) {
       const kept = entries.filter((entry) => now - entry.at < Math.max(RATE_WINDOW_MS, this.limits.duplicateWindowMs));
