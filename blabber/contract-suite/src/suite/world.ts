@@ -32,6 +32,7 @@ import { RosterRequest } from "@ponygirls/blabber-api/blabber/api/RosterRequest.
 import { SayRequest } from "@ponygirls/blabber-api/blabber/api/SayRequest.js";
 import { BlabberFailure, CLIENT_CODE, FAILURE_STATUS, type FailureReason, isFailureCode, type OthersDirectPolicy, type PersonClient, type SessionClient } from "../client.ts";
 import type { ServiceLimits } from "../limits.ts";
+import type { LiveClient } from "../live.ts";
 
 /** Accounts with a login: three ordinary people and an administrator of the service. All are of type `human`. */
 export type PersonAccount = "first" | "second" | "third" | "administrator";
@@ -48,7 +49,7 @@ export interface WorldProfile {
   othersDirect: OthersDirectPolicy;
   /** The search unit is built in the service. */
   searchBuilt: boolean;
-  /** The service has the live socket. No case of this suite uses it yet (unit U9). */
+  /** The service has the live socket: over `wire` its route, with `browsers` a browser's socket (`ContractBrowser.live`). */
   liveSocket: boolean;
   /** Raw HTTP access to the service (`ContractWorld.wire`). */
   rawHttp: boolean;
@@ -61,7 +62,7 @@ export interface WorldProfile {
 }
 
 /** What a case may require of a profile. */
-export type Capability = "clock" | "pulls" | "search" | "wire" | "heads" | "browsers";
+export type Capability = "clock" | "pulls" | "search" | "wire" | "heads" | "browsers" | "live";
 
 function provides(profile: WorldProfile, capability: Capability): boolean {
   switch (capability) {
@@ -71,6 +72,7 @@ function provides(profile: WorldProfile, capability: Capability): boolean {
     case "wire": return profile.rawHttp;
     case "heads": return profile.setsHeads;
     case "browsers": return profile.browsers;
+    case "live": return profile.liveSocket;
   }
 }
 
@@ -81,6 +83,12 @@ export interface ContractBrowser {
    * read and sends the browser's cookie, which is now the new session's.
    */
   signIn(account: PersonAccount): Promise<PersonClient>;
+  /**
+   * A live socket of this browser as a page of the service opens it: the service's own origin and the browser's cookie
+   * (no credential before a sign-in), no actor header. In a world that observes pulls its `settled` works. Only a world
+   * whose profile declares `liveSocket` serves it.
+   */
+  live(): Promise<LiveClient>;
 }
 
 export interface ContractClock {
