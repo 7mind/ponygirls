@@ -46,7 +46,8 @@ CREATE TABLE participants (
   -- When the participant last became active (attach, join, or again after leaving): with last_seen_at the measure of
   -- the absence sweep.
   active_since timestamptz NOT NULL,
-  activity text NOT NULL CHECK (activity IN ('unknown', 'busy', 'idle', 'idle-nowake', 'blocked-on-user')),
+  -- What the agent's client reported with its last pull (ruling R24); 'unknown' before the first and for a person.
+  activity text NOT NULL CHECK (activity IN ('unknown', 'busy', 'idle', 'idle-nowake', 'idle-budget-spent', 'idle-held', 'blocked-on-user')),
   left_at timestamptz,
   CHECK ((state = 'left') = (left_at IS NOT NULL)),
   CHECK (kind <> 'agent' OR (

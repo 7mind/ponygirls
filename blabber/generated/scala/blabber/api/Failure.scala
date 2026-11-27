@@ -1,11 +1,12 @@
-import io.circe.Decoder.decodeString
+import io.circe.Decoder.{decodeOption, decodeString}
 import io.circe.Json
 import _root_.baboon.runtime.shared.{BaboonJsonCodec, BaboonCodecContext, BaboonGeneratedLatest, Lazy}
 
 package blabber.api {
   final case class Failure(
     code: String,
-    message: String
+    message: String,
+    reason: Option[String]
   ) extends BaboonGeneratedLatest {
     override def baboonDomainVersion: String = Failure.baboonDomainVersion
     override def baboonDomainIdentifier: String = Failure.baboonDomainIdentifier
@@ -36,7 +37,8 @@ package blabber.api {
       
       Json.obj(
         "code" -> Json.fromString(value.code),
-        "message" -> Json.fromString(value.message)
+        "message" -> Json.fromString(value.message),
+        "reason" -> value.reason.map(v => Json.fromString(v)).getOrElse(Json.Null)
       )
     }
     
@@ -49,7 +51,8 @@ package blabber.api {
         case Some(jsonObject) => for {
             code <- getField(jsonObject, "code").flatMap(v => decodeString(v.hcursor))
             message <- getField(jsonObject, "message").flatMap(v => decodeString(v.hcursor))
-          } yield Failure(code,message)
+            reason <- getField(jsonObject, "reason").flatMap(v => decodeOption(decodeString)(v.hcursor))
+          } yield Failure(code,message,reason)
         case _ => Left(new IllegalArgumentException("Cannot decode $wire to Failure: object expected"))
       }
     }

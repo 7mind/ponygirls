@@ -152,6 +152,9 @@ describe('the native server', () => {
     assert.equal((await call('v1/whoami', 'mallory')).status, 401);
     const identity = await ok('v1/whoami', 'alice');
     assert.deepEqual([identity.userId, identity.userType, identity.tokenId, identity.browser, identity.admin], ['alice', 'human', 'native', false, false]);
+    // The limits it enforces (ruling R26): the configured ones, and the fixed rules of about and topic.
+    assert.deepEqual(identity.limits, { bodyBytes: 8192, recipients: 16, postsPerMinute: 20, duplicateWindowMs: 60000, participantsPerRoom: 64,
+      aboutChars: 200, topicChars: 200, pullLimit: 50, pullWaitMs: PullWaitMs, historyLimit: 100 });
     const whoami = await logged('the three whoami requests are logged', 'whoami', 3);
     assert.deepEqual(whoami.map(event => [event.status, event.userId ?? null, event.tokenId ?? null]), [[401, null, null], [401, null, null], [200, 'alice', 'native']]);
   });
@@ -202,5 +205,16 @@ describe('the native server', () => {
     assert.notEqual((await participant(handle)).lastSeenAt, read.lastSeenAt);
     const pulls = await logged('the control pull is logged', 'pull', 2);
     assert.deepEqual(pulls.map(event => [event.status, event.userId ?? null]), [[499, null], [200, 'bob']]);
+  });
+
+  it('stores and shows the activities of ruling R24, and a refusal carries its reason (R27) or a null one', async () => {
+    await ok('v1/pull', 'bob', { ...pull('b1', 0, 0), activity: 'IdleBudgetSpent' });
+    assert.equal((await participant('bob/reviewer')).activity, 'IdleBudgetSpent');
+    const posted = await ok('v1/post', 'alice', { room: 'deploy-sync', sessionKey: 'pi:a1', to: ['bob/reviewer'], body: 'twice', replyTo: null, requestId: 'twice-1' });
+    assert.deepEqual(posted.recipients, [{ handle: 'bob/reviewer', outlook: 'BudgetSpent' }]);
+    const duplicate = await call('v1/post', 'alice', { room: 'deploy-sync', sessionKey: 'pi:a1', to: [], body: 'twice', replyTo: null, requestId: 'twice-2' });
+    assert.deepEqual([duplicate.status, duplicate.body.code, duplicate.body.reason], [409, 'conflict', 'duplicate-body']);
+    const stranger = await call('v1/post', 'bob', { room: 'deploy-sync', sessionKey: 'pi:nobody', to: [], body: 'x', replyTo: null, requestId: 'x-1' });
+    assert.deepEqual([stranger.status, Object.keys(stranger.body).sort(), stranger.body.reason], [403, ['code', 'message', 'reason'], null]);
   });
 });

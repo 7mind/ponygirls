@@ -4,10 +4,12 @@ import {BaboonCodecContext, Lazy} from '../../BaboonSharedRuntime.js'
 export class Failure implements BaboonGeneratedLatest {
     private readonly _code: string;
     private readonly _message: string;
+    private readonly _reason: string | undefined;
 
-    constructor(code: string, message: string) {
+    constructor(code: string, message: string, reason: string | undefined) {
         this._code = code
         this._message = message
+        this._reason = reason
     }
 
     public get code(): string {
@@ -16,25 +18,31 @@ export class Failure implements BaboonGeneratedLatest {
     public get message(): string {
         return this._message;
     }
+    public get reason(): string | undefined {
+        return this._reason;
+    }
 
     public toJSON(): Record<string, unknown> {
         return {
             code: this._code,
-            message: this._message
+            message: this._message,
+            reason: this._reason !== undefined ? this._reason : undefined
         };
     }
 
-    public with(overrides: {code?: string; message?: string}): Failure {
+    public with(overrides: {code?: string; message?: string; reason?: string | undefined}): Failure {
         return new Failure(
             'code' in overrides ? overrides.code! : this._code,
-            'message' in overrides ? overrides.message! : this._message
+            'message' in overrides ? overrides.message! : this._message,
+            'reason' in overrides ? overrides.reason! : this._reason
         );
     }
 
-    public static fromPlain(obj: {code: string; message: string}): Failure {
+    public static fromPlain(obj: {code: string; message: string; reason: string | undefined}): Failure {
         return new Failure(
             obj.code,
-            obj.message
+            obj.message,
+            obj.reason
         );
     }
 
@@ -76,6 +84,7 @@ export class Failure_JsonCodec {
         return {
             "code": value.code,
             "message": value.message,
+            "reason": value.reason === undefined ? null : value.reason,
         }
     }
     public decode(ctx: BaboonCodecContext, json: unknown): Failure {
@@ -87,6 +96,7 @@ export class Failure_JsonCodec {
         return new Failure (
             obj["code"] as string,
             obj["message"] as string,
+            obj["reason"] === undefined || obj["reason"] === null ? undefined : obj["reason"] === undefined || obj["reason"] === null ? undefined : obj["reason"] as string,
         )
     }
 

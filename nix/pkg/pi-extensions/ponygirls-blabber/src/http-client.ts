@@ -13,6 +13,7 @@ import { AttachRequest, AttachRequest_JsonCodec } from "@ponygirls/blabber-api/b
 import { AttachResult, AttachResult_JsonCodec } from "@ponygirls/blabber-api/blabber/api/AttachResult.js";
 import { DetachRequest, DetachRequest_JsonCodec } from "@ponygirls/blabber-api/blabber/api/DetachRequest.js";
 import { Failure_JsonCodec } from "@ponygirls/blabber-api/blabber/api/Failure.js";
+import { Identity, Identity_JsonCodec } from "@ponygirls/blabber-api/blabber/api/Identity.js";
 import { HistoryRequest, HistoryRequest_JsonCodec } from "@ponygirls/blabber-api/blabber/api/HistoryRequest.js";
 import { HistoryResult, HistoryResult_JsonCodec } from "@ponygirls/blabber-api/blabber/api/HistoryResult.js";
 import { PostRequest, PostRequest_JsonCodec } from "@ponygirls/blabber-api/blabber/api/PostRequest.js";
@@ -26,7 +27,7 @@ import { BlabberFailure, CLIENT_CODE, PROTOCOL_VERSION, clientFailure, type Blab
 import { sanitizeLine } from "./framing.ts";
 import { ENDPOINT_CARRIES_CREDENTIAL, endpointCarriesToken, SettingsError } from "./settings.ts";
 import type { Scheduler, Timing } from "./timing.ts";
-import { isAck, isAttachResult, isFailure, isHistoryResult, isPostResult, isPullResult, isRosterResult, isVersionInfo, type Check } from "./wire.ts";
+import { isAck, isAttachResult, isFailure, isHistoryResult, isIdentity, isPostResult, isPullResult, isRosterResult, isVersionInfo, type Check } from "./wire.ts";
 
 export const VERSION_HEADER = "X-Blabber-Version";
 /** A pull of 50 bodies of 8 KiB is under half of this. */
@@ -34,12 +35,15 @@ const MAX_RESPONSE_BYTES = 2 * 1024 * 1024;
 const MAX_FAILURE_DETAIL_CHARS = 500;
 /** The form of a failure code. */
 const SERVER_CODE = /^[a-z][a-z0-9-]{0,63}$/;
+/** The form of a failure reason (ruling R27); a reason of another form is dropped. */
+const SERVER_REASON = /^[a-z][a-z0-9-]{0,63}$/;
 /** Codes that only this client may produce: the poller and the tool act on them. */
 const LOCAL_CODES: ReadonlySet<string> = new Set([CLIENT_CODE.network, CLIENT_CODE.aborted, CLIENT_CODE.redirectRefused, CLIENT_CODE.invalidCredential, CLIENT_CODE.invalidResponse, CLIENT_CODE.cursorNotOfRoom]);
 const MS_PER_SECOND = 1000;
 
 export const ROUTES = {
   versions: "/api/versions",
+  whoami: "/api/v1/whoami",
   attach: "/api/v1/attach",
   detach: "/api/v1/detach",
   post: "/api/v1/post",
@@ -87,6 +91,10 @@ export class HttpBlabberClient implements BlabberClient {
 
   versions(signal: AbortSignal): Promise<VersionInfo> {
     return this.request("GET", ROUTES.versions, undefined, false, this.init.timing.requestDeadlineMs, signal, isVersionInfo, VersionInfo_JsonCodec.instance);
+  }
+
+  whoami(signal: AbortSignal): Promise<Identity> {
+    return this.request("GET", ROUTES.whoami, undefined, true, this.init.timing.requestDeadlineMs, signal, isIdentity, Identity_JsonCodec.instance);
   }
 
   attach(request: AttachRequest, signal: AbortSignal): Promise<AttachResult> {
@@ -154,7 +162,7 @@ export class HttpBlabberClient implements BlabberClient {
       const status = response.status;
       if (status >= 300 && status < 400) {
         await response.body?.cancel();
-        throw new BlabberFailure(CLIENT_CODE.redirectRefused, "the server answered with a redirect", status, null);
+        throw new BlabberFailure(CLIENT_CODE.redirectRefused, "the server answered with a redirect", status, null, null);
       }
       const content = await readContent(response);
       // 401 and 403 are answers, whatever happened to the body or the caller meanwhile: they are not withdrawn.
@@ -162,11 +170,11 @@ export class HttpBlabberClient implements BlabberClient {
       if (signal.aborted) throw interrupted();
       if (!response.ok) throw failureOf(status, retryAfterMs(response.headers.get("retry-after")), content, token);
       if (content.kind === "interrupted") throw interrupted();
-      if (content.kind === "oversized") throw new BlabberFailure(CLIENT_CODE.invalidResponse, "the response exceeds the size limit", status, null);
-      if (content.kind !== "json") throw new BlabberFailure(CLIENT_CODE.invalidResponse, `the response does not match contract ${PROTOCOL_VERSION}`, status, null);
+      if (content.kind === "oversized") throw new BlabberFailure(CLIENT_CODE.invalidResponse, "the response exceeds the size limit", status, null, null);
+      if (content.kind !== "json") throw new BlabberFailure(CLIENT_CODE.invalidResponse, `the response does not match contract ${PROTOCOL_VERSION}`, status, null, null);
       // Nothing of a response that repeats the credential is decoded, shown or stored.
-      if (token !== null && repeats(content.value, token)) throw new BlabberFailure(CLIENT_CODE.invalidResponse, "the response repeated the credential and was discarded", status, null);
-      if (!check(content.value)) throw new BlabberFailure(CLIENT_CODE.invalidResponse, `the response does not match contract ${PROTOCOL_VERSION}`, status, null);
+      if (token !== null && repeats(content.value, token)) throw new BlabberFailure(CLIENT_CODE.invalidResponse, "the response repeated the credential and was discarded", status, null, null);
+      if (!check(content.value)) throw new BlabberFailure(CLIENT_CODE.invalidResponse, `the response does not match contract ${PROTOCOL_VERSION}`, status, null, null);
       return codec.decode(BaboonCodecContext.Default, content.value);
     } finally {
       this.init.scheduler.clearTimeout(timer);
@@ -257,9 +265,9 @@ function repeats(value: unknown, token: string): boolean {
  * after the display steps, is replaced by local text too.
  */
 function failureOf(status: number, retryAfter: number | null, content: Content, token: string | null): BlabberFailure {
-  if (status === 401) return new BlabberFailure("unauthorized", "the server rejected the token (HTTP 401)", status, retryAfter);
+  if (status === 401) return new BlabberFailure("unauthorized", "the server rejected the token (HTTP 401)", status, retryAfter, null);
   const statusCode = status === 403 ? "forbidden" : codeOfStatus(status);
-  const local = (detail: string): BlabberFailure => new BlabberFailure(statusCode, detail, status, retryAfter);
+  const local = (detail: string): BlabberFailure => new BlabberFailure(statusCode, detail, status, retryAfter, null);
   const plain = status === 403 ? "the server refused the request (HTTP 403)" : `HTTP ${status} without a usable failure body`;
   if (token === null) return local(status === 403 ? plain : `HTTP ${status}`);
   try {
@@ -269,10 +277,11 @@ function failureOf(status: number, retryAfter: number | null, content: Content, 
     const stated = Failure_JsonCodec.instance.decode(BaboonCodecContext.Default, content.value);
     const message = sanitizeLine(stated.message, MAX_FAILURE_DETAIL_CHARS);
     const code = SERVER_CODE.test(stated.code) && !LOCAL_CODES.has(stated.code) ? stated.code : null;
+    const reason = stated.reason !== undefined && SERVER_REASON.test(stated.reason) ? stated.reason : null;
     let failure: BlabberFailure;
     if (status === 403) failure = local(message === "" ? plain : code === null || code === "forbidden" ? message : `${code}: ${message}`);
     else if (code === null) failure = local(plain);
-    else failure = new BlabberFailure(code, message, status, retryAfter);
+    else failure = new BlabberFailure(code, message, status, retryAfter, reason);
     // What is about to be shown is checked once more, as it will be shown.
     return carries(failure.message, token) ? local(`HTTP ${status}; the failure response repeated the credential and was discarded`) : failure;
   } catch {

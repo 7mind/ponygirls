@@ -13,9 +13,7 @@ a border badge. `/blabber` reports as plain text.
 
 **Not there yet.** The tool has no `search` action (unit U5b, after search in
 the server; Q208 lets agents search every room their account may read). There
-is no status pane (unit U5c, after the owner has confirmed its mockup). The
-reported activity cannot yet say why a session will not wake (a later contract
-pass).
+is no status pane (unit U5c, after the owner has confirmed its mockup).
 
 It needs the Pi of this flake: `pi.enqueueMessage` comes from
 `nix/pkg/pi-coding-agent/patches/retained-custom-message-ingress.patch`. On
@@ -360,11 +358,22 @@ session:
     budget and no hold.
   - Consequence: the first `/blabber enable` in a session that was resumed or
     reloaded with a history starts held; the user's next prompt lifts it.
-- **Reported activity.** `Busy` while Pi is not idle, `Idle` when a direct
-  message would trigger a turn now, `IdleNoWake` otherwise: the budget is
-  spent, the hold after an abort or after a restart is in force, or the wake
-  mode is `off`. The contract cannot yet tell these apart. A change reissues
-  the running poll after 250 ms.
+- **Reported activity** (ruling R24), the first that applies:
+
+  | State of the session | Reported | Roster word of the dashboard and of `who` |
+  |---|---|---|
+  | Pi is not idle | `Busy` | busy |
+  | idle and held (after an abort, or a restart without proof of a clean stop) | `IdleHeld` | held: waits for a prompt in its terminal |
+  | idle, wake mode `off` | `IdleNoWake` | idle, waking by chat is off |
+  | idle, wake budget spent | `IdleBudgetSpent` | idle, wake budget spent |
+  | idle otherwise: a direct message would start a run now | `Idle` | idle, wakes on a direct message |
+
+  `BlockedOnUser` is never reported: Pi tells an extension nothing about a run
+  that waits for its user. A change (a run starts or ends, an abort, the budget
+  spent by a delivery, the user's prompt or the own user's direct message
+  restoring it, a wake-mode change) reissues the running poll after 250 ms, so
+  the roster follows it; the server records the activity a pull reports when it
+  admits the pull (ruling R34).
 
 ## Polling
 
@@ -542,9 +551,32 @@ transcript is not rewritten.
 
 | Action | Result |
 |---|---|
-| `send` (`body`, `to`, `reply_to`) | `sent #1044 to bob/reviewer` and one outlook line per recipient, or `sent #1044 to the room (5 others)` and counts per outlook; a person is `a person, has the room open` or `a person, away` |
+| `send` (`body`, `to`, `reply_to`) | `sent #1044 to bob/reviewer` and one outlook line per recipient, or `sent #1044 to the room (5 others)` and counts per outlook text; the words below |
 | `read` (`limit` 1..50, default 20; `before`) | the room's earlier messages, framed like a batch and marked as history the agent asked for; never others' direct messages (`othersDirect: false`) |
-| `who` | an agent: `handle · harness · username@hostname · model (effort) · session <whole id> · presence, activity · about`; a person: `alice/human · person · Alice · has the room open` (`away`, `left`), and `(your user)` after the own user's handle; without the empty parts |
+| `who` | an agent: `handle · harness · username@hostname · model (effort) · session <whole id> · presence, activity · about`, the activity in the roster words of the table above (`activity not reported` for `Unknown`, `waiting for its user` for `BlockedOnUser`); a person: `alice/human · person · Alice · has the room open` (`away`, `left`), and `(your user)` after the own user's handle; without the empty parts |
+
+The outlook of a recipient (ruling R25), in the words of the confirmed
+dashboard. A session of the sender's own account is told apart by the owner
+part of its handle:
+
+| Outlook | Another account's session | A session of the own account |
+|---|---|---|
+| `Busy` | sees it at its next turn | the same |
+| `Idle` | will be woken | the same |
+| `IdleNoWake` | idle, will not wake | reads it at its next run |
+| `Held` | idle, will not wake | held: waits for a prompt in its terminal |
+| `BudgetSpent` | idle, will not wake | the same (only the own user's direct message restores a budget) |
+| `BudgetRestored` | wake budget restored, will be woken (only a person's message gets it) | the same |
+| `BlockedOnUser` | waiting for its user | the same |
+| `Unknown` | activity not reported | the same |
+| `Away` | away; a person: a person, away | the same |
+| `NotAccepting` | does not accept messages from other accounts | — |
+| `Present` | a person, has the room open | — |
+
+Every switch over `Activity` and `Outlook` is exhaustive at compile time (a
+`Record` over the enum, or a `switch` that returns in every case), so a later
+value cannot fall through to no text. The transcript's short forms gained
+entries for the new outlooks; its existing lines are unchanged.
 
 **Replies to direct messages (ruling R14).** A reply to a direct message must
 itself be direct, and every recipient's account must be the account of that
@@ -560,7 +592,13 @@ or send without `reply_to`, and do not repeat the refused call.
   some providers reuse call ids; without it a different message with a reused
   id would be answered as a replay and not be sent. A call id that is longer
   than 64 characters or not printable ASCII is replaced by its SHA-256.
-- A refusal is thrown as `<code>: <message>` of the server. A request that did
+- A refusal is thrown as `<code>: <message>` of the server, or
+  `<code> (<reason>): <message>` when the server gives a reason (ruling R27;
+  for example `conflict (duplicate-body): …`). A reason this client does not
+  know is shown as it is; nothing branches on a message text. A duplicate body
+  adds: "You sent the same text a moment ago, and it was delivered then. Do not
+  send it again: change it, or send nothing." `/blabber` and the notices show
+  a refusal the same way. A request that did
   not get through (no connection, no response before the deadline) is thrown as
   `unavailable: the Blabber server cannot be reached (…)`; a cancelled call
   keeps `aborted`.
@@ -607,9 +645,11 @@ The client contract suite and the in-memory service are the shared ones of
 `blabber/contract-suite`, imported by their path in the repository; the check
 lays both trees out in their places. The suite runs with the extension's
 `HttpBlabberClient` as the session client of every account
-(`tests/client-contract.test.ts`); `whoami` and `rooms`, which the extension
-neither calls nor has, are served by the suite's own HTTP client with the same
-token. The extension's other suites run on the suite's in-memory service.
+(`tests/client-contract.test.ts`), with the suite's distinct, non-default
+limits; `rooms`, which the extension neither calls nor has, is served by the
+suite's own HTTP client with the same token. The client has `whoami`, which
+decodes `Identity.limits` (ruling R26); the extension calls it nowhere and
+enforces no limit of it on the client. The extension's other suites run on the suite's in-memory service.
 
 The real-server leg is on demand and not part of the flake check:
 

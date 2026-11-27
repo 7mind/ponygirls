@@ -49,13 +49,13 @@ trait AttachContract { self: ContractBase =>
 
   check("a nick held by another active session of the same owner is a conflict; another owner may use it; it is free after a detach") { world => for {
     _ <- world.attach(Alice, "pi:a1", "api")
-    _ <- expectFault(world.attach(Alice, "pi:a2", "api"), FaultCode.Conflict)
+    _ <- expectRefusal(world.attach(Alice, "pi:a2", "api"), FaultCode.Conflict, FaultReason.NickTaken)
     other <- world.attach(Bob, "pi:b1", "api")
     _ = assertEquals(other.participant.participant.handle.text, "bob/api")
     _ <- world.detachSession(Alice, "pi:a1")
     second <- world.attach(Alice, "pi:a2", "api")
     _ = assertEquals(second.participant.participant.handle.text, "alice/api")
-    _ <- expectFault(world.attach(Alice, "pi:a1", "api"), FaultCode.Conflict)
+    _ <- expectRefusal(world.attach(Alice, "pi:a1", "api"), FaultCode.Conflict, FaultReason.NickTaken)
     back <- world.attach(Alice, "pi:a1", "api-old")
     _ = assertEquals(back.participant.presence, Presence.Online)
   } yield () }

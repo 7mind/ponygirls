@@ -179,6 +179,36 @@ test("a failure response carries the server's code and message, its status and R
   assert.deepEqual([multiline.code, multiline.detail], ["conflict", "the nick is taken Connection: connected Wake: all"], "a message is one line whatever the server wrote");
 });
 
+test("a failure carries the server's reason (R27): a word of any form the contract allows, none for another form, an absent or a null one, or a 403", async () => {
+  const f = fixture([
+    json(409, { code: "conflict", message: "identical message sent within the duplicate window", reason: "duplicate-body" }),
+    json(400, { code: "invalid", message: "x", reason: "a-word-of-a-later-version" }),
+    json(409, { code: "conflict", message: "x", reason: "Not A Word" }),
+    json(409, { code: "conflict", message: "x", reason: null }),
+    json(409, { code: "conflict", message: "x" }),
+    json(403, { code: "forbidden", message: "x", reason: "room-archived" }),
+    json(409, { code: "conflict", message: "x", reason: 7 }),
+  ]);
+  const reasons: Array<string | null> = [];
+  for (let index = 0; index < 6; index++) reasons.push((await failureOf(f.client.pull(PULL, never))).reason);
+  assert.deepEqual(reasons, ["duplicate-body", "a-word-of-a-later-version", null, null, null, null]);
+  const malformed = await failureOf(f.client.pull(PULL, never));
+  assert.deepEqual([malformed.code, malformed.reason], ["invalid-response", null], "a body whose reason is no text is no Failure");
+});
+
+test("whoami is a GET with the token and reads the limits the server enforces (R26)", async () => {
+  const limits = { bodyBytes: 8192, recipients: 16, postsPerMinute: 20, duplicateWindowMs: 60000, participantsPerRoom: 64, aboutChars: 200, topicChars: 200,
+    pullLimit: 50, pullWaitMs: 25000, historyLimit: 100 };
+  const identity = { userId: "pavel", userType: "human", displayName: "Pavel", tokenId: "laptop", browser: false, actor: "a".repeat(64), admin: false,
+    versions: { current: "0.2.0", minimum: "0.2.0", supported: ["0.2.0"] }, limits };
+  const { limits: _dropped, ...withoutLimits } = identity;
+  const f = fixture([json(200, identity), json(200, withoutLimits)]);
+  const read = await f.client.whoami(never);
+  assert.deepEqual([f.seen[0]!.method, f.seen[0]!.url, f.seen[0]!.headers.Authorization], ["GET", `${ENDPOINT}/api/v1/whoami`, `Bearer ${TOKEN}`]);
+  assert.deepEqual(read.limits.toJSON(), limits);
+  assert.equal((await failureOf(f.client.whoami(never))).code, "invalid-response", "an identity without the limits is not the contract's");
+});
+
 test("authentication is decided by the status: 401 and 403 are unauthorized and forbidden whatever the body says", async () => {
   const cutOff = (status: number): Response => new Response(new ReadableStream<Uint8Array>({
     start(controller) {

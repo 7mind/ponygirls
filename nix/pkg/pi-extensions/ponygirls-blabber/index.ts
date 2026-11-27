@@ -711,26 +711,26 @@ export function registerBlabber(pi: ExtensionAPI, deps: BlabberDependencies): vo
       notify(s, message, "error");
     };
     if (typeof pi.enqueueMessage !== "function") {
-      halt({ code: "unsupported-sdk", detail: "this Pi has no pi.enqueueMessage", retryAfterMs: null }, UNSUPPORTED_SDK);
+      halt({ code: "unsupported-sdk", detail: "this Pi has no pi.enqueueMessage", retryAfterMs: null, reason: null }, UNSUPPORTED_SDK);
       return;
     }
     const settings = readSettings();
     if (settings.kind !== "ready") {
       const failure: PollFailure = settings.kind === "error"
-        ? { code: settings.code, detail: settings.detail, retryAfterMs: null }
-        : { code: HALT_UNCONFIGURED, detail: "no connection settings", retryAfterMs: null };
+        ? { code: settings.code, detail: settings.detail, retryAfterMs: null, reason: null }
+        : { code: HALT_UNCONFIGURED, detail: "no connection settings", retryAfterMs: null, reason: null };
       halt(failure, `Blabber: this session is enabled for room ${room}, but the connection settings are unusable (${failureText(failure)}). Nothing is polled; run /blabber for details.`);
       return;
     }
     if (!savedEndpointUsable(endpoint, settings.token)) {
       // Not shown: it may carry the token or fail another rule of today's.
-      halt({ code: "endpoint-changed", detail: "the saved membership is of another endpoint than the settings name", retryAfterMs: null },
+      halt({ code: "endpoint-changed", detail: "the saved membership is of another endpoint than the settings name", retryAfterMs: null, reason: null },
         `Blabber: this session is enabled for room ${room} on another endpoint than the connection settings name. Nothing is polled; run /blabber enable ${room} to join there, or /blabber disable.`);
       return;
     }
     if (settings.connection.endpoint !== endpoint) {
       // A cursor of one service instance says nothing about a room of the same name on another.
-      halt({ code: "endpoint-changed", detail: `the saved membership is of ${endpoint}; the settings now name ${settings.connection.endpoint}`, retryAfterMs: null },
+      halt({ code: "endpoint-changed", detail: `the saved membership is of ${endpoint}; the settings now name ${settings.connection.endpoint}`, retryAfterMs: null, reason: null },
         `Blabber: this session is enabled for room ${room} on ${endpoint}, but the connection settings now name ${settings.connection.endpoint}. Nothing is polled; run /blabber enable ${room} to join there, or /blabber disable.`);
       return;
     }

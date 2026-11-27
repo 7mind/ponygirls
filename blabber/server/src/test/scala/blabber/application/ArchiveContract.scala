@@ -51,7 +51,7 @@ trait ArchiveContract { self: ContractBase =>
     _ <- world.join(AlicePerson)
     _ <- world.archive(Root, true)
     refused <- List(world.attach(Alice, "pi:a1", "api").void, world.attach(Bob, "pi:b1", "reviewer").void, world.join(AlicePerson).void, world.join(BobPerson).void,
-      world.post(Alice, "pi:a1", "new").void, world.say(AlicePerson, "new").void).traverse(expectFault(_, FaultCode.Conflict))
+      world.post(Alice, "pi:a1", "new").void, world.say(AlicePerson, "new").void).traverse(expectRefusal(_, FaultCode.Conflict, FaultReason.RoomArchived))
     _ = assertEquals(refused.map(_.message).distinct, List(Archived))
     // Nobody who is no member learns that the room exists.
     _ <- expectFault(world.post(Bob, "pi:b1", "not a member"), FaultCode.Forbidden)
@@ -73,8 +73,8 @@ trait ArchiveContract { self: ContractBase =>
     postReplay <- world.post(Alice, "pi:a1", "stored", requestId = "post-1")
     sayReplay <- world.say(AlicePerson, "said", requestId = "say-1")
     _ = assertEquals((postReplay, sayReplay), (posted.copy(replayed = true), said.copy(replayed = true)))
-    _ <- expectFault(world.post(Alice, "pi:a1", "new", requestId = "post-2"), FaultCode.Conflict)
-    _ <- expectFault(world.say(AlicePerson, "new", requestId = "say-2"), FaultCode.Conflict)
+    _ <- expectRefusal(world.post(Alice, "pi:a1", "new", requestId = "post-2"), FaultCode.Conflict, FaultReason.RoomArchived)
+    _ <- expectRefusal(world.say(AlicePerson, "new", requestId = "say-2"), FaultCode.Conflict, FaultReason.RoomArchived)
     _ <- world.archive(Root, false)
     // Reopened: the request that was refused may be sent again once the session is back, and creates its message now.
     _ <- world.attach(Alice, "pi:a1", "api")
@@ -92,7 +92,7 @@ trait ArchiveContract { self: ContractBase =>
     _ <- world.detachSession(Bob, "pi:b1")
     _ <- expectFault(world.post(Bob, "pi:b1", "while open", requestId = "post-2"), FaultCode.Forbidden)
     _ <- world.archive(Root, true)
-    refused <- expectFault(world.post(Bob, "pi:b1", "while archived", requestId = "post-3"), FaultCode.Conflict)
+    refused <- expectRefusal(world.post(Bob, "pi:b1", "while archived", requestId = "post-3"), FaultCode.Conflict, FaultReason.RoomArchived)
     _ = assertEquals(refused.message, Archived)
     replay <- world.post(Bob, "pi:b1", "stored", requestId = "post-1")
     _ = assertEquals(replay, posted.copy(replayed = true))
@@ -119,7 +119,7 @@ trait ArchiveContract { self: ContractBase =>
     // A record of its own, ended by the archive: the replay comes first, a new message is conflict.
     replay <- world.post(Alice, "pi:a1", "stored", requestId = "post-1")
     _ = assertEquals(replay, posted.copy(replayed = true))
-    refused <- List(world.post(Alice, "pi:a1", "new").void, world.say(AlicePerson, "new").void).traverse(expectFault(_, FaultCode.Conflict))
+    refused <- List(world.post(Alice, "pi:a1", "new").void, world.say(AlicePerson, "new").void).traverse(expectRefusal(_, FaultCode.Conflict, FaultReason.RoomArchived))
     _ = assertEquals(refused.map(_.message).distinct, List(Archived))
     stored <- world.all()
     _ = assertEquals(stored.map(_.seq), Vector(1, 2))

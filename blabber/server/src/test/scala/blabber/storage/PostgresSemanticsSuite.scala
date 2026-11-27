@@ -144,8 +144,8 @@ final class PostgresSemanticsSuite extends ChatSuite {
       _ <- world.attach(Alice, "pi:a1", "api")
       _ <- world.post(Alice, "pi:a1", "one")
       _ <- execute(raw, s"UPDATE rooms SET last_seq = 2147483647 WHERE id = '$MainRoom'")
-      _ <- expectFault(world.post(Alice, "pi:a1", "beyond"), FaultCode.Conflict)
-      _ <- expectFault(world.attach(Alice, "pi:a1", "api", topic = Some("beyond")), FaultCode.Conflict)
+      _ <- expectRefusal(world.post(Alice, "pi:a1", "beyond"), FaultCode.Conflict, FaultReason.SequenceExhausted)
+      _ <- expectRefusal(world.attach(Alice, "pi:a1", "api", topic = Some("beyond")), FaultCode.Conflict, FaultReason.SequenceExhausted)
       refused <- sqlState(execute(raw, s"UPDATE rooms SET last_seq = last_seq + 1 WHERE id = '$MainRoom'"))
       _ = assertEquals(refused, Some("22003"))
       head <- number(raw, s"SELECT last_seq FROM rooms WHERE id = '$MainRoom'")
@@ -394,8 +394,9 @@ final class PostgresSemanticsSuite extends ChatSuite {
     _ <- world.attach(Alice, "pi:a1", "api")
     (archiveFirst, postSecond) <- queued(world, world.archive(Root, true), world.post(Alice, "pi:a1", "second", requestId = "second-1"))
     _ = assertEquals(archiveFirst.map(_.lastSeq), Right(4))
-    _ = assertEquals(postSecond.left.toOption.collect { case fault: Fault => fault.code -> fault.message }, Some(FaultCode.Conflict -> "room is archived"))
-    _ <- expectFault(world.post(Alice, "pi:a1", "second", requestId = "second-1"), FaultCode.Conflict)
+    _ = assertEquals(postSecond.left.toOption.collect { case fault: Fault => (fault.code, fault.message, fault.reason) },
+      Some((FaultCode.Conflict, "room is archived", Some(FaultReason.RoomArchived))))
+    _ <- expectRefusal(world.post(Alice, "pi:a1", "second", requestId = "second-1"), FaultCode.Conflict, FaultReason.RoomArchived)
     all <- world.all()
     _ = assertEquals(all.map(m => (m.seq, m.event, m.body)), Vector((1, None, "first"), (2, Some(SystemEvent.Archived), ""), (3, Some(SystemEvent.Unarchived), ""),
       (4, Some(SystemEvent.Archived), "")))
@@ -417,8 +418,8 @@ final class PostgresSemanticsSuite extends ChatSuite {
             assertEquals(retry, Right(original.copy(replayed = true)))
             assertEquals(stored.map(_.kind), Vector(MessageKind.Chat, MessageKind.System))
           case Left(fault: Fault) =>
-            assertEquals((fault.code, archived.lastSeq), (FaultCode.Conflict, 1))
-            assertEquals(retry.left.toOption.collect { case f: Fault => f.code }, Some(FaultCode.Conflict))
+            assertEquals((fault.code, fault.reason, archived.lastSeq), (FaultCode.Conflict, Some(FaultReason.RoomArchived), 1))
+            assertEquals(retry.left.toOption.collect { case f: Fault => (f.code, f.reason) }, Some((FaultCode.Conflict, Some(FaultReason.RoomArchived))))
             assertEquals(stored.map(_.kind), Vector(MessageKind.System))
           case Left(other) => fail("unexpected failure " + other.getClass.getName)
         }

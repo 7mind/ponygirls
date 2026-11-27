@@ -9,6 +9,8 @@ package blabber.api {
     case object Busy extends Activity
     case object Idle extends Activity
     case object IdleNoWake extends Activity
+    case object IdleBudgetSpent extends Activity
+    case object IdleHeld extends Activity
     case object BlockedOnUser extends Activity
     
     def parse(s: String): Option[Activity] = {
@@ -17,6 +19,8 @@ package blabber.api {
         case "Busy" => Some(Busy)
         case "Idle" => Some(Idle)
         case "IdleNoWake" => Some(IdleNoWake)
+        case "IdleBudgetSpent" => Some(IdleBudgetSpent)
+        case "IdleHeld" => Some(IdleHeld)
         case "BlockedOnUser" => Some(BlockedOnUser)
         case _ => None
       }
@@ -27,6 +31,8 @@ package blabber.api {
       Busy,
       Idle,
       IdleNoWake,
+      IdleBudgetSpent,
+      IdleHeld,
       BlockedOnUser
     ) 
   }

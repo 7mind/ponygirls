@@ -18,11 +18,11 @@ import { BlabberFailure, type BlabberClient } from "../../src/client.ts";
 import type { Scheduler } from "../../src/timing.ts";
 
 function toExtension(error: unknown): unknown {
-  return error instanceof SuiteFailure ? new BlabberFailure(error.code, error.detail, error.status, error.retryAfterMs) : error;
+  return error instanceof SuiteFailure ? new BlabberFailure(error.code, error.detail, error.status, error.retryAfterMs, error.reason) : error;
 }
 
 function toSuite(error: unknown): unknown {
-  return error instanceof BlabberFailure ? new SuiteFailure(error.code, error.detail, error.status, error.retryAfterMs) : error;
+  return error instanceof BlabberFailure ? new SuiteFailure(error.code, error.detail, error.status, error.retryAfterMs, error.reason) : error;
 }
 
 function carried<A extends unknown[], R>(call: (...args: A) => Promise<R>, translate: (error: unknown) => unknown): (...args: A) => Promise<R> {
@@ -39,6 +39,7 @@ function carried<A extends unknown[], R>(call: (...args: A) => Promise<R>, trans
 export function extensionClient(client: SessionClient): BlabberClient {
   return {
     versions: carried((signal) => client.versions(signal), toExtension),
+    whoami: carried((signal) => client.whoami(signal), toExtension),
     attach: carried((request, signal) => client.attach(request, signal), toExtension),
     detach: carried((request, signal) => client.detach(request, signal), toExtension),
     post: carried((request, signal) => client.post(request, signal), toExtension),
@@ -49,13 +50,13 @@ export function extensionClient(client: SessionClient): BlabberClient {
 }
 
 /**
- * The extension's client as the suite's session client. `whoami` and `rooms` are routes the extension does not call
- * and its client does not have; `others` serves them with the same credential.
+ * The extension's client as the suite's session client. `rooms` is a route the extension does not call and its client
+ * does not have; `others` serves it with the same credential.
  */
-export function suiteSessionClient(client: BlabberClient, others: Pick<SessionClient, "whoami" | "rooms">): SessionClient {
+export function suiteSessionClient(client: BlabberClient, others: Pick<SessionClient, "rooms">): SessionClient {
   return {
     versions: carried((signal) => client.versions(signal), toSuite),
-    whoami: (signal) => others.whoami(signal),
+    whoami: carried((signal) => client.whoami(signal), toSuite),
     rooms: (signal) => others.rooms(signal),
     attach: carried((request, signal) => client.attach(request, signal), toSuite),
     detach: carried((request, signal) => client.detach(request, signal), toSuite),
@@ -104,7 +105,7 @@ export class ContractService {
   }
 }
 
-export type Operation = "versions" | "attach" | "detach" | "post" | "pull" | "history" | "roster";
+export type Operation = "versions" | "whoami" | "attach" | "detach" | "post" | "pull" | "history" | "roster";
 
 export interface LoggedCall {
   operation: Operation;
@@ -156,6 +157,7 @@ export class ScriptedService {
         const info = await client.versions(inner);
         return this.supported === null ? info : new VersionInfo(info.current, info.minimum, [...this.supported]);
       })(undefined, signal),
+      whoami: (signal) => enter("whoami", (_request: undefined, inner: AbortSignal) => client.whoami(inner))(undefined, signal),
       attach: enter("attach", (request: AttachRequest, signal) => client.attach(request, signal)),
       detach: enter("detach", (request: DetachRequest, signal) => client.detach(request, signal)),
       post: enter("post", (request: PostRequest, signal) => client.post(request, signal)),

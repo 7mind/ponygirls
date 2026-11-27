@@ -21,10 +21,10 @@ import { PostRequest } from "@ponygirls/blabber-api/blabber/api/PostRequest.js";
 import { Presence } from "@ponygirls/blabber-api/blabber/api/Presence.js";
 import { PullRequest } from "@ponygirls/blabber-api/blabber/api/PullRequest.js";
 import { RosterRequest } from "@ponygirls/blabber-api/blabber/api/RosterRequest.js";
-import { FAILURE_CODE } from "../client.ts";
+import { FAILURE_CODE, FAILURE_REASON } from "../client.ts";
 import {
   aborted, agent, assertTimestamp, attachAgent, attachRequest, byCodePoint, clockOf, find, HARNESS, head, headsOf, isLeft, joined, never,
-  newest, post, presenceOf, pullNow, pullsOf, pullWaiting, RATE_WINDOW_MS, reattach, refused, refusedWith, reported, requireEntry, rosterOf,
+  newest, post, presenceOf, pullNow, pullsOf, pullWaiting, RATE_WINDOW_MS, reattach, refusedBecause, refusedWith, reported, requireEntry, rosterOf,
   type Scenario, seqs, sessionKey, signIn, unique,
 } from "./world.ts";
 
@@ -73,7 +73,7 @@ export function agentCases(scenario: Scenario): void {
     const plain = new AgentInfo("", "", HARNESS, id, "", "");
     const attempt = (requestKey: string, nick: string, info: AgentInfo, about: string, topic: string | undefined): Promise<AttachResult> =>
       client.attach(new AttachRequest(room, requestKey, info, nick, about, Accept.Room, topic), never);
-    await refused(attempt(key, "human", plain, "", undefined));
+    await refusedWith(FAILURE_CODE.invalid, attempt(key, "human", plain, "", undefined));
     await refusedWith(FAILURE_CODE.invalid, attempt(`${HARNESS}:${id}-other`, "worker", plain, "", undefined));
     await refusedWith(FAILURE_CODE.invalid, attempt(`claude:${id}`, "worker", plain, "", undefined));
     await refusedWith(FAILURE_CODE.invalid, attempt(key, "n".repeat(NICK_BOUND + 1), plain, "", undefined));
@@ -91,7 +91,7 @@ export function agentCases(scenario: Scenario): void {
 
   scenario("a nick held by another active session of the account is conflict; the nick of a participant that left is free", [], async (world, room) => {
     const alice = await agent(world, "first", room, "worker");
-    await refusedWith(FAILURE_CODE.conflict, agent(world, "first", room, "worker"));
+    await refusedBecause(FAILURE_CODE.conflict, FAILURE_REASON.nickTaken, agent(world, "first", room, "worker"));
     const other = await agent(world, "second", room, "worker");
     assert.notEqual(other.handle, alice.handle, "another account may use the same nick");
     await alice.client.detach(new DetachRequest(room, alice.key, undefined), never);
@@ -181,9 +181,9 @@ export function agentCases(scenario: Scenario): void {
     const bob = await agent(world, "second", room, "reviewer");
     const gone = await agent(world, "second", room, "gone");
     await gone.client.detach(new DetachRequest(room, gone.key, undefined), never);
-    const unknown = await refusedWith(FAILURE_CODE.invalid, post(alice, room, [`${bob.owner}/nobody`], "hello?", undefined));
+    const unknown = await refusedBecause(FAILURE_CODE.invalid, FAILURE_REASON.recipientNotActive, post(alice, room, [`${bob.owner}/nobody`], "hello?", undefined));
     assert.ok(unknown.detail.includes(bob.handle) && unknown.detail.includes(alice.handle), unknown.detail);
-    await refusedWith(FAILURE_CODE.invalid, post(alice, room, [gone.handle], "are you still there?", undefined));
+    await refusedBecause(FAILURE_CODE.invalid, FAILURE_REASON.recipientNotActive, post(alice, room, [gone.handle], "are you still there?", undefined));
     await refusedWith(FAILURE_CODE.invalid, post(alice, room, ["Not/A Handle"], "malformed", undefined));
     assert.deepEqual((await pullNow(bob, room, bob.attached.cursor, 20, Activity.Idle)).messages, []);
   });
@@ -208,7 +208,7 @@ export function agentCases(scenario: Scenario): void {
     const widest = await post(alice, room, crowd.slice(0, limits.recipients), "to as many as allowed", undefined);
     assert.equal(widest.recipients.length, limits.recipients);
     const once = await post(alice, room, [], "said once", undefined);
-    await refusedWith(FAILURE_CODE.conflict, post(alice, room, [], "said once", undefined));
+    await refusedBecause(FAILURE_CODE.conflict, FAILURE_REASON.duplicateBody, post(alice, room, [], "said once", undefined));
     assert.deepEqual([largest.seq, widest.seq, once.seq], [start + 1, start + 2, start + 3]);
     assert.equal(await head(alice.client, room), once.seq);
   });
@@ -243,14 +243,14 @@ export function agentCases(scenario: Scenario): void {
     for (let index = 0; index < profile.limits.participantsPerRoom; index++) {
       members.push(await agent(world, owners[index % owners.length]!, room, `member-${index}`));
     }
-    await refusedWith(FAILURE_CODE.conflict, agent(world, "administrator", room, "one-too-many"));
+    await refusedBecause(FAILURE_CODE.conflict, FAILURE_REASON.roomFull, agent(world, "administrator", room, "one-too-many"));
     const person = await signIn(world, "administrator");
-    await refusedWith(FAILURE_CODE.conflict, person.client.join(new JoinRequest(room, "", undefined), never));
+    await refusedBecause(FAILURE_CODE.conflict, FAILURE_REASON.roomFull, person.client.join(new JoinRequest(room, "", undefined), never));
     const first = members[0]!;
     assert.equal((await reattach(first, room, "member-0")).participant.handle, first.handle, "an active session attaches again");
     await first.client.detach(new DetachRequest(room, first.key, undefined), never);
     await person.client.join(new JoinRequest(room, "", undefined), never);
-    await refusedWith(FAILURE_CODE.conflict, reattach(first, room, "member-0"));
+    await refusedBecause(FAILURE_CODE.conflict, FAILURE_REASON.roomFull, reattach(first, room, "member-0"));
   });
 
   scenario("replyTo must name a message the sender's account may see", [], async (world, room) => {
@@ -329,11 +329,11 @@ export function agentCases(scenario: Scenario): void {
     await pulls.drained();
   });
 
-  scenario("the sender learns each recipient's outlook from the activity it reported; a session that has not pulled is IdleNoWake", [], async (world, room) => {
+  scenario("the sender learns each recipient's outlook from the activity it reported; a session that has not pulled is Unknown", [], async (world, room) => {
     const alice = await agent(world, "first", room, "worker");
     const bob = await agent(world, "second", room, "reviewer");
     const fresh = await post(alice, room, [bob.handle], "before bob pulled", undefined);
-    assert.equal(fresh.recipients[0]?.outlook, Outlook.IdleNoWake);
+    assert.equal(fresh.recipients[0]?.outlook, Outlook.Unknown);
     const outlookAfter = async (activity: Activity): Promise<Outlook | undefined> => {
       await pullNow(bob, room, bob.attached.cursor, 1, activity);
       return (await post(alice, room, [bob.handle], `to a ${activity} session`, undefined)).recipients[0]?.outlook;
@@ -342,7 +342,9 @@ export function agentCases(scenario: Scenario): void {
     assert.equal(await outlookAfter(Activity.Idle), Outlook.Idle);
     assert.equal(await outlookAfter(Activity.IdleNoWake), Outlook.IdleNoWake);
     assert.equal(await outlookAfter(Activity.BlockedOnUser), Outlook.BlockedOnUser);
-    assert.equal(await outlookAfter(Activity.Unknown), Outlook.IdleNoWake);
+    assert.equal(await outlookAfter(Activity.IdleHeld), Outlook.Held);
+    assert.equal(await outlookAfter(Activity.IdleBudgetSpent), Outlook.BudgetSpent, "another account's message restores no budget");
+    assert.equal(await outlookAfter(Activity.Unknown), Outlook.Unknown);
   });
 
   scenario("a session not seen within the presence window is away, and its outlook is Away", ["clock"], async (world, room, profile) => {
@@ -526,15 +528,15 @@ export function agentCases(scenario: Scenario): void {
     headsOf(world).setHead(room, I32_MAX - 1);
     const last = await post(alice, room, [], "the last message", undefined);
     assert.equal(last.seq, I32_MAX);
-    await refusedWith(FAILURE_CODE.conflict, post(alice, room, [], "one more", undefined));
-    await refusedWith(FAILURE_CODE.conflict, administrator.client.archive(new ArchiveRequest(room, true), never));
+    await refusedBecause(FAILURE_CODE.conflict, FAILURE_REASON.sequenceExhausted, post(alice, room, [], "one more", undefined));
+    await refusedBecause(FAILURE_CODE.conflict, FAILURE_REASON.sequenceExhausted, administrator.client.archive(new ArchiveRequest(room, true), never));
     const entry = await requireEntry(alice.client, room);
     assert.deepEqual([entry.room.archivedAt, entry.room.lastSeq], [undefined, I32_MAX]);
     assert.equal(isLeft(await rosterOf(alice.client, room), alice.handle), false, "a refused archive detaches nobody");
     const key = sessionKey();
-    await refusedWith(FAILURE_CODE.conflict, world.token("second").attach(attachRequest(room, key, "newcomer", Accept.Room, "a new topic"), never));
+    await refusedBecause(FAILURE_CODE.conflict, FAILURE_REASON.sequenceExhausted, world.token("second").attach(attachRequest(room, key, "newcomer", Accept.Room, "a new topic"), never));
     const person = await signIn(world, "third");
-    await refusedWith(FAILURE_CODE.conflict, person.client.join(new JoinRequest(room, "", "another topic"), never));
+    await refusedBecause(FAILURE_CODE.conflict, FAILURE_REASON.sequenceExhausted, person.client.join(new JoinRequest(room, "", "another topic"), never));
     const roster = await rosterOf(alice.client, room);
     assert.deepEqual(roster.map((participant) => participant.handle), [alice.handle]);
     assert.equal((await requireEntry(alice.client, room)).room.topic, "");
