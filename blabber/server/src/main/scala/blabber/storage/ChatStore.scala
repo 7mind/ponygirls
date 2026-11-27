@@ -10,13 +10,15 @@ trait ChatStore {
   def transaction[A](work: ChatTransaction => A): IO[A]
 }
 
+/** `agent` and `sessionKey` are present exactly for kind Agent; `displayName` is empty for kind Agent. */
 final case class NewParticipant(
   room: String,
   owner: String,
   nick: String,
   kind: ParticipantKind,
-  agent: AgentInfo,
-  sessionKey: String,
+  displayName: String,
+  agent: Option[AgentInfo],
+  sessionKey: Option[String],
   about: String,
   accept: Accept,
   ackedSeq: Int,
@@ -27,41 +29,90 @@ final case class NewParticipant(
   * first, and how many older ones the limit left out. All of it is one state of the store. */
 final case class Pending(head: Int, messages: Vector[Message], omitted: Int)
 
+/** Which messages a history read selects: the newest, the newest below a sequence, or the oldest above one. */
+enum HistoryPage {
+  case Newest
+  case Before(seq: Int)
+  case After(seq: Int)
+}
+/** One history read: the room head and the selected messages, oldest first, as one state of the store. `more`: for
+  * [[HistoryPage.After]], whether a visible message beyond the returned ones exists; false for the other pages. */
+final case class HistoryRead(head: Int, messages: Vector[Message], more: Boolean)
+
+/** The caller's own position in a room it has joined as a person: the read mark, and the counts of the room list
+  * (each at most the cap the read was given). */
+final case class Reading(readSeq: Int, unread: Int, unreadDirect: Int)
+/** One entry of a room list, read with every other entry of the list in one state of the store. `member`: the reader's
+  * account has a participant in the room. Counts are of active participants. `lastVisibleAt`: the creation time of the
+  * newest message the reader may see. `reading`: present exactly when the reader's account has an active person in the
+  * room. */
+final case class RoomSummary(
+  room: Room,
+  member: Boolean,
+  people: Int,
+  agents: Int,
+  peopleOnline: Int,
+  agentsOnline: Int,
+  lastVisibleAt: Option[Instant],
+  reading: Option[Reading]
+)
+
 /** A stored post: the message and what its post reported to the sender. */
 final case class StoredPost(message: Message, outlooks: Vector[RecipientOutlook])
 
-/** What one room's retention sweep deleted. */
-final case class Expired(messages: Int, participants: Int)
+/** What one room's sweep did: messages and left participants deleted by retention, active participants marked as left
+  * for absence. */
+final case class Expired(messages: Int, participants: Int, absent: Int) {
+  def +(other: Expired): Expired = Expired(messages + other.messages, participants + other.participants, absent + other.absent)
+  def changed: Boolean = messages > 0 || participants > 0 || absent > 0
+}
+object Expired {
+  val none: Expired = Expired(0, 0, 0)
+}
 
 /** Storage primitives. They hold no rule of the service except the two visibility predicates of [[Message]], which a
   * store evaluates inside its own queries. Every primitive that returns messages returns each with its recipients as
   * one state of the store, whatever commits meanwhile. A store refuses a write that breaks one of its invariants (an
-  * unknown room or participant, a second participant of one owner and session key in a room, a second active holder
-  * of one handle, a sequence other than the room head plus one, a second message of one sender and request id) by
-  * throwing. */
+  * unknown room or participant, a second participant of one owner and session key in a room, a second person of one
+  * owner in a room, a second active holder of one handle, a participant whose kind does not match its columns, a
+  * sequence other than the room head plus one, a second message of one sender and request id, a message whose columns
+  * do not match its kind) by throwing. */
 trait ChatTransaction {
   def room(id: String): Option[Room]
   /** The room, locked against every other `lockRoom` and `lockOrCreateRoom` of it until the transaction ends. */
   def lockRoom(id: String): Option[Room]
-  /** As [[lockRoom]], creating the room (no topic, head 0) when it is absent. */
+  /** As [[lockRoom]], creating the room (no topic, head 0, not archived) when it is absent. */
   def lockOrCreateRoom(id: String, retentionDays: Int, createdBy: String, createdAt: Instant): Room
-  /** Every room when `owner` is empty, otherwise the rooms with a participant (active or left) of that owner; by id. */
-  def rooms(owner: Option[String]): Vector[Room]
+  /** Every room id, in order. */
+  def roomIds: Vector[String]
+  /** The rooms `reader` may read (every room when `reader.anyRoom`, otherwise those in which its account has a
+    * participant, active or left), by id, with what the room list shows of each; one state of the store. `lastVisibleAt`
+    * and the counts of [[Reading]] follow [[Message.visibleTo]]; a participant counts as online when it was seen at
+    * or after `onlineSince`; unread counts stop at `unreadCap`. */
+  def rooms(reader: Reader, onlineSince: Instant, unreadCap: Int): Vector[RoomSummary]
   def setTopic(room: String, topic: String): Unit
+  def setArchived(room: String, archived: Option[Archive]): Unit
 
   /** Active and left participants of the room, in creation order. */
   def participants(room: String): Vector[Participant]
   def participantBySession(room: String, owner: String, sessionKey: String): Option[Participant]
+  /** The participant of kind Human of the owner in the room, active or left. */
+  def person(room: String, owner: String): Option[Participant]
   def insertParticipant(participant: NewParticipant): Participant
-  /** Makes the participant active with the given description and returns it as it is after that. Its activity is
+  /** Makes the agent participant active with the given description and returns it as it is after that. Its activity is
     * set only when one is given; its acknowledged sequence is never touched: a pull, which holds no room lock, may
     * have recorded both since the caller read the participant. */
   def reattach(id: Long, nick: String, agent: AgentInfo, about: String, accept: Accept, activity: Option[Activity], seenAt: Instant): Participant
+  /** Makes the person participant active with the given display name and description; the read mark is kept. */
+  def rejoin(id: Long, displayName: String, about: String, seenAt: Instant): Participant
   def leave(id: Long, at: Instant): Unit
   /** Records a pull of an active participant: it acknowledges `after`, never backwards and never beyond the head of
     * its room. The participant as it is after that, and as it stays until the transaction ends (nothing else can
     * change it meanwhile); empty when it is not active (any more). */
   def seen(id: Long, after: Int, at: Instant, activity: Activity): Option[Participant]
+  /** Moves the acknowledged sequence of an active participant forward to `seq`, never backwards and never beyond the
+    * head of its room, in one statement; the value afterwards, or empty when it is not active. */
+  def markRead(id: Long, seq: Int): Option[Int]
 
   def message(room: String, seq: Int): Option[Message]
   def postByRequest(senderId: Long, requestId: String): Option[StoredPost]
@@ -71,13 +122,15 @@ trait ChatTransaction {
   /** The head of the participant's room and the newest `limit` messages above `after` that are
     * [[Message.deliverableTo]] the participant. Empty when the room is gone. */
   def pending(participant: Participant, after: Int, limit: Int): Option[Pending]
-  /** The newest `limit` messages with `seq < before` (no upper bound when empty), oldest first: all of them when
-    * `owner` is empty, otherwise those [[Message.visibleToAccount]]. Empty when the room does not exist or, with an
-    * `owner`, holds no participant (active or left) of that owner: membership and messages are one state of the store. */
-  def history(room: String, owner: Option[String], before: Option[Int], limit: Int): Option[Vector[Message]]
+  /** The messages of `page` that are [[Message.visibleTo]] the reader, at most `limit`, oldest first, with the room head.
+    * Empty when the room does not exist or the reader may not read it (no participant, active or left, of its account,
+    * unless `reader.anyRoom`): membership, messages and head are one state of the store. */
+  def history(room: String, reader: Reader, page: HistoryPage, limit: Int): Option[HistoryRead]
   /** The room and its participants in creation order, under the same condition and as one state of the store. */
-  def roster(room: String, owner: Option[String]): Option[(Room, Vector[Participant])]
+  def roster(room: String, reader: Reader): Option[(Room, Vector[Participant])]
 
+  /** Marks the room's active participants last seen before `seenBefore` as left at `at`; how many. */
+  def absent(room: String, seenBefore: Instant, at: Instant): Int
   /** Deletes the room's messages created before `cutoff` and its participants that left before `cutoff`. A remaining
     * message keeps the owner, handle and agent of a sender or recipient that is deleted. */
   def expire(room: String, cutoff: Instant): Expired

@@ -3,14 +3,16 @@ package blabber.http
 import baboon.runtime.shared.{BaboonCodecContext, BaboonJsonCodec}
 import blabber.api
 import blabber.application.*
+import blabber.auth.Actor
 import blabber.domain.*
+import blabber.storage.RoomSummary
 import io.circe.Json
 import ponygirls.losslessjson.LosslessJson
 
-/** The wire contract 0.1.0: bounded strict JSON in, generated Baboon DTOs both ways. */
+/** The wire contract 0.2.0: bounded strict JSON in, generated Baboon DTOs both ways. */
 object Wire {
   val ctx: BaboonCodecContext = BaboonCodecContext.Default
-  val Version = "0.1.0"
+  val Version = "0.2.0"
   val versions: api.VersionInfo = api.VersionInfo(Version, Version, List(Version))
 
   /** A request is an object of scalars, one array of strings and one object of strings. */
@@ -34,7 +36,8 @@ object Wire {
   }
 
   def failure(fault: Fault): api.Failure = api.Failure(fault.code.wire, fault.message)
-  def identity(principal: Principal): api.Identity = api.Identity(principal.userId, principal.accountType.wire, principal.displayName, principal.admin, versions)
+  def identity(caller: Caller): api.Identity = api.Identity(caller.accountId, caller.accountType.wire, caller.displayName, caller.credentialId,
+    caller.credential == CredentialKind.BrowserSession, Actor.of(caller.accountId), caller.administrator, versions)
 
   private def accept(value: api.Accept): Accept = value match {
     case api.Accept.Room => Accept.Room
@@ -70,6 +73,12 @@ object Wire {
     case Outlook.BlockedOnUser => api.Outlook.BlockedOnUser
     case Outlook.Away => api.Outlook.Away
     case Outlook.NotAccepting => api.Outlook.NotAccepting
+    case Outlook.Present => api.Outlook.Present
+  }
+  private def event(value: SystemEvent): api.SystemEvent = value match {
+    case SystemEvent.Topic => api.SystemEvent.Topic
+    case SystemEvent.Archived => api.SystemEvent.Archived
+    case SystemEvent.Unarchived => api.SystemEvent.Unarchived
   }
   private def kind(value: ParticipantKind): api.ParticipantKind = value match {
     case ParticipantKind.Agent => api.ParticipantKind.Agent
@@ -88,16 +97,30 @@ object Wire {
   def detach(request: api.DetachRequest): Detach = Detach(request.room, request.sessionKey, request.handle)
   def post(request: api.PostRequest): Post = Post(request.room, request.sessionKey, request.to.toVector, request.body, request.replyTo, request.requestId)
   def pull(request: api.PullRequest): Pull = Pull(request.room, request.sessionKey, request.after, request.limit, request.waitMs, activity(request.activity))
-  def history(request: api.HistoryRequest): History = History(request.room, request.before, request.limit)
+  def history(request: api.HistoryRequest): History = History(request.room, request.before, request.after, request.limit, request.othersDirect)
+  def join(request: api.JoinRequest): Join = Join(request.room, request.about, request.topic)
+  def say(request: api.SayRequest): Say = Say(request.room, request.to.toVector, request.body, request.replyTo, request.requestId)
+  def markRead(request: api.MarkReadRequest): MarkRead = MarkRead(request.room, request.seq)
+  def archive(request: api.ArchiveRequest): ArchiveRoom = ArchiveRoom(request.room, request.archived)
 
-  def room(value: Room): api.RoomInfo = api.RoomInfo(value.id, value.topic, value.retentionDays, value.lastSeq, value.createdBy, value.createdAt.toString)
+  def room(value: Room): api.RoomInfo = api.RoomInfo(value.id, value.topic, value.retentionDays, value.lastSeq, value.createdBy, value.createdAt.toString,
+    value.archived.map(_.at.toString), value.archived.map(_.by))
+  /** A person's read position is never sent in a participant: only agent sessions carry their acknowledged sequence. */
   def participant(value: ParticipantView): api.Participant = {
     val p = value.participant
-    api.Participant(p.handle.text, p.owner, p.nick, kind(p.kind), agent(p.agent), p.about, presence(value.presence), activity(p.activity), accept(p.accept),
-      p.lastSeenAt.map(_.toString), p.ackedSeq)
+    val agentSession = p.kind == ParticipantKind.Agent
+    api.Participant(p.handle.text, p.owner, p.nick, kind(p.kind), p.displayName, p.agent.map(agent), p.about, presence(value.presence), activity(p.activity),
+      accept(p.accept), p.lastSeenAt.map(_.toString), Option.when(agentSession)(p.ackedSeq))
   }
   def message(value: Message): api.Message =
-    api.Message(value.room, value.seq, kind(value.kind), value.senderHandle, agent(value.agent), value.to.map(_.handle).toList, value.body, value.replyTo, value.createdAt.toString)
+    api.Message(value.room, value.seq, kind(value.kind), value.actor, value.sender.map(_.handle), value.sender.map(s => kind(s.kind)), value.agent.map(agent),
+      value.event.map(event), value.to.map(_.handle).toList, value.body, value.replyTo, value.createdAt.toString)
+  def entry(s: RoomSummary): api.RoomEntry = {
+    api.RoomEntry(room(s.room), s.member, s.reading.nonEmpty, s.people, s.agents, s.peopleOnline, s.agentsOnline, s.lastVisibleAt.map(_.toString),
+      s.reading.map(_.readSeq), s.reading.map(_.unread), s.reading.map(_.unreadDirect))
+  }
+  def joined(value: Joined): api.JoinResult = api.JoinResult(room(value.room), participant(value.participant), value.readSeq, value.roster.map(participant).toList)
+  def historyResult(value: HistoryResult): api.HistoryResult = api.HistoryResult(value.messages.map(message).toList, value.head, value.next)
   def attached(value: Attached): api.AttachResult =
     api.AttachResult(room(value.room), participant(value.participant), value.cursor, value.roster.map(participant).toList)
   def posted(value: Posted): api.PostResult =

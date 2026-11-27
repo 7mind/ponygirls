@@ -30,21 +30,23 @@ trait VisibilityContract { self: ContractBase =>
     _ = assertEquals(seqs(carol.messages), Vector(1, 2, 5, 6))
     _ = assertEquals(List(api, second, bob, carol).map(p => (p.next, p.omitted)), List.fill(4)((7, 0)))
     system = api.messages.head
-    _ = assertEquals((system.kind, system.senderHandle, system.body, system.to), (MessageKind.System, "bob/reviewer", "topic: release", Vector.empty))
+    _ = assertEquals((system.kind, system.event, from(system), system.body, system.to), (MessageKind.System, Some(SystemEvent.Topic), Some("bob/reviewer"), "release", Vector.empty))
     direct = carol.messages.last
-    _ = assertEquals((direct.kind, direct.senderHandle, direct.to.map(_.handle)), (MessageKind.Chat, "bob/reviewer", Vector("alice/api", "carol/worker")))
+    _ = assertEquals((direct.kind, from(direct), direct.to.map(_.handle)), (MessageKind.Chat, Some("bob/reviewer"), Vector("alice/api", "carol/worker")))
   } yield () }
 
-  check("history shows an account the room messages and the direct messages of its own participants; an administrator sees all") { world => for {
+  check("history shows an account the room messages and the direct messages of its own participants; an administrator who asks sees all") { world => for {
     _ <- conversation(world)
-    _ <- world.attach(Root, "pi:r1", "watcher")
+    _ <- world.attach(RootToken, "pi:r1", "watcher")
     _ <- world.detachSession(Alice, "pi:a2")
-    alice <- world.history(Alice); bob <- world.history(Bob); carol <- world.history(Carol); root <- world.history(Root)
+    alice <- world.history(Alice); bob <- world.history(Bob); carol <- world.history(Carol)
+    root <- world.history(Root); rootToken <- world.history(RootToken); asked <- world.read(Root, othersDirect = true)
     _ = assertEquals(seqs(alice), Vector(1, 3, 4, 5, 6, 7))
     _ = assertEquals(seqs(bob), Vector(1, 2, 5, 6, 7))
     _ = assertEquals(seqs(carol), Vector(1, 2, 3, 5, 6, 7))
-    _ = assertEquals(seqs(root), Vector(1, 2, 3, 4, 5, 6, 7))
-    _ = assertEquals(root.map(_.body).take(2), Vector("1 alice to the room", "2 bob to carol"))
+    _ = assertEquals((seqs(root), seqs(rootToken)), (Vector(1, 5, 7), Vector(1, 5, 7)))
+    _ = assertEquals(seqs(asked.messages), Vector(1, 2, 3, 4, 5, 6, 7))
+    _ = assertEquals(asked.messages.map(_.body).take(2), Vector("1 alice to the room", "2 bob to carol"))
   } yield () }
 
   check("history pages backwards: the newest messages below before, oldest first; without before the newest messages, the room head included") { world => for {

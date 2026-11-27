@@ -1,0 +1,166 @@
+package blabber.application
+
+import blabber.domain.*
+import blabber.support.{Announced, StoreUse}
+import blabber.support.Fixtures.*
+import cats.effect.IO
+import cats.syntax.all.*
+import scala.concurrent.duration.*
+
+trait ArchiveContract { self: ContractBase =>
+  private val Archived = "room is archived"
+
+  check("archive is for an administrator on a browser session; a token of an administrator's account is forbidden; an absent room is not-found") { world => for {
+    _ <- world.attach(Alice, "pi:a1", "api")
+    _ <- world.join(AlicePerson)
+    _ <- List(world.archive(Alice, true), world.archive(AlicePerson, true), world.archive(RootToken, true), world.archive(RootToken, false))
+      .traverse_(expectFault(_, FaultCode.Forbidden))
+    _ <- expectFault(world.archive(Root, true, room = "nowhere"), FaultCode.NotFound)
+    _ <- expectFault(world.archive(Root, true, room = "Bad Room"), FaultCode.Invalid)
+    roster <- world.service.roster(Root, MainRoom)
+    _ = assertEquals((roster.room.archived, roster.room.lastSeq, roster.participants.map(_.presence)), (None, 0, Vector(Presence.Online, Presence.Online)))
+  } yield () }
+
+  check("archive detaches every active participant, records a System message Archived of the administrator without a sender, and marks the room") { world => for {
+    _ <- world.attach(Alice, "pi:a1", "api")
+    _ <- world.attach(Bob, "pi:b1", "reviewer")
+    _ <- world.join(AlicePerson)
+    // An administrator who has joined causes the event as an account, not as its person.
+    _ <- world.join(Root)
+    _ <- world.post(Alice, "pi:a1", "before")
+    _ <- world.time.advance(1.second)
+    room <- world.archive(Root, true)
+    archivedAt = Start.plusSeconds(1)
+    _ = assertEquals((room.archived, room.lastSeq), (Some(Archive(archivedAt, "root")), 2))
+    roster <- world.service.roster(Alice, MainRoom)
+    _ = assertEquals((roster.room, roster.participants.map(v => v.participant.handle.text -> v.participant.leftAt)), (room,
+      Vector("alice/api" -> Some(archivedAt), "alice/human" -> Some(archivedAt), "bob/reviewer" -> Some(archivedAt), "root/human" -> Some(archivedAt))))
+    stored <- world.history(Bob)
+    _ = assertEquals(stored.map(m => (m.seq, m.kind, m.event, m.actor, m.sender, m.agent, m.to, m.body, m.createdAt)), Vector(
+      (1, MessageKind.Chat, None, "alice", Some(Sender(1L, "alice/api", ParticipantKind.Agent)), Some(agentOf("pi:a1")), Vector.empty, "before", Start),
+      (2, MessageKind.System, Some(SystemEvent.Archived), "root", None, None, Vector.empty, "", archivedAt)))
+    lines <- world.moderated
+    _ = assertEquals(lines, Vector(s"moderation action=archive account=root room=$MainRoom"))
+  } yield () }
+
+  check("while a room is archived, attach, join, a new post and a new say are conflict; members still read history, roster and the room list") { world => for {
+    _ <- world.attach(Alice, "pi:a1", "api")
+    _ <- world.join(AlicePerson)
+    _ <- world.archive(Root, true)
+    refused <- List(world.attach(Alice, "pi:a1", "api").void, world.attach(Bob, "pi:b1", "reviewer").void, world.join(AlicePerson).void, world.join(BobPerson).void,
+      world.post(Alice, "pi:a1", "new").void, world.say(AlicePerson, "new").void).traverse(expectFault(_, FaultCode.Conflict))
+    _ = assertEquals(refused.map(_.message).distinct, List(Archived))
+    // Nobody who is no member learns that the room exists.
+    _ <- expectFault(world.post(Bob, "pi:b1", "not a member"), FaultCode.Forbidden)
+    _ <- expectFault(world.say(BobPerson, "not a member"), FaultCode.Forbidden)
+    _ <- expectFault(world.pull(Alice, "pi:a1", after = 0), FaultCode.Forbidden)
+    history <- world.history(Alice)
+    roster <- world.service.roster(AlicePerson, MainRoom)
+    entry <- world.entry(AlicePerson)
+    _ = assertEquals((seqs(history), roster.participants.size, entry.room.archived.map(_.by), entry.reading), (Vector(1), 2, Some("root"), None))
+  } yield () }
+
+  check("a post or say stored before the archive is replayed after it, also for a sender the archive detached; the same request never creates a message in an archived room") { world => for {
+    _ <- world.attach(Alice, "pi:a1", "api")
+    _ <- world.attach(Bob, "pi:b1", "reviewer")
+    _ <- world.join(AlicePerson)
+    posted <- world.post(Alice, "pi:a1", "stored", requestId = "post-1")
+    said <- world.say(AlicePerson, "said", requestId = "say-1")
+    _ <- world.archive(Root, true)
+    postReplay <- world.post(Alice, "pi:a1", "stored", requestId = "post-1")
+    sayReplay <- world.say(AlicePerson, "said", requestId = "say-1")
+    _ = assertEquals((postReplay, sayReplay), (posted.copy(replayed = true), said.copy(replayed = true)))
+    _ <- expectFault(world.post(Alice, "pi:a1", "new", requestId = "post-2"), FaultCode.Conflict)
+    _ <- expectFault(world.say(AlicePerson, "new", requestId = "say-2"), FaultCode.Conflict)
+    _ <- world.archive(Root, false)
+    // Reopened: the request that was refused may be sent again once the session is back, and creates its message now.
+    _ <- world.attach(Alice, "pi:a1", "api")
+    reopened <- world.post(Alice, "pi:a1", "new", requestId = "post-2")
+    stored <- world.all()
+    _ = assertEquals(stored.map(m => (m.seq, m.kind, m.event, m.body)), Vector((1, MessageKind.Chat, None, "stored"), (2, MessageKind.Chat, None, "said"),
+      (3, MessageKind.System, Some(SystemEvent.Archived), ""), (4, MessageKind.System, Some(SystemEvent.Unarchived), ""), (5, MessageKind.Chat, None, "new")))
+    _ = assertEquals((reopened.seq, reopened.replayed), (5, false))
+  } yield () }
+
+  check("a sender removed by an administrator after its post committed gets the stored result on retry, and nothing new") { world => for {
+    _ <- world.attach(Alice, "pi:a1", "api")
+    _ <- world.attach(Bob, "pi:b1", "reviewer")
+    posted <- world.post(Alice, "pi:a1", "stored", requestId = "post-1")
+    _ <- world.detachHandle(Root, "alice/api")
+    replay <- world.post(Alice, "pi:a1", "stored", requestId = "post-1")
+    _ = assertEquals(replay, posted.copy(replayed = true))
+    _ <- expectFault(world.post(Alice, "pi:a1", "new", requestId = "post-2"), FaultCode.Forbidden)
+  } yield () }
+
+  check("archive wakes every waiting pull of the room, which ends forbidden, whether or not the System message is deliverable to it") { world =>
+    for {
+      _ <- world.attach(Alice, "pi:a1", "api", accept = Accept.Own)
+      _ <- world.attach(Bob, "pi:b1", "reviewer")
+      before <- world.store.used
+      pulls <- List(world.pull(Alice, "pi:a1", after = 0, waitMs = 20000), world.pull(Bob, "pi:b1", after = 0, waitMs = 20000)).traverse(_.start)
+      _ <- eventually("both pulls wait")((world.store.used, world.signals.subscribers(MainRoom), world.time.sleepers).mapN((used, subscribers, timers) =>
+        used == StoreUse(0, before.ended + 2) && subscribers == 2 && timers.size == 2))
+      _ <- world.archive(Root, true)
+      outcomes <- pulls.traverse(_.joinWithNever.attempt)
+      _ = assertEquals(outcomes.map(_.left.toOption.collect { case fault: Fault => fault.code }), List(Some(FaultCode.Forbidden), Some(FaultCode.Forbidden)))
+      now <- world.time.now
+      left <- (world.signals.rooms, world.time.sleepers).tupled
+      _ = assertEquals((now, left), (Start, (0, Vector.empty)))
+    } yield ()
+  }
+
+  check("unarchive reopens the room with a System message Unarchived and attaches nobody; sessions attach and people join again") { world => for {
+    _ <- world.attach(Alice, "pi:a1", "api")
+    _ <- world.join(BobPerson)
+    _ <- world.archive(Root, true)
+    reopened <- world.archive(Root, false)
+    _ = assertEquals((reopened.archived, reopened.lastSeq), (None, 2))
+    roster <- world.service.roster(Alice, MainRoom)
+    _ = assertEquals(roster.participants.map(_.presence), Vector(Presence.Left, Presence.Left))
+    back <- world.attach(Alice, "pi:a1", "api")
+    // The returning session resumes from its acknowledged sequence: it is told of the archive and the reopening.
+    missed <- world.pull(Alice, "pi:a1", after = back.cursor)
+    _ = assertEquals(missed.messages.map(m => (m.event, m.actor, m.sender)), Vector((Some(SystemEvent.Archived), "root", None), (Some(SystemEvent.Unarchived), "root", None)))
+    joined <- world.join(BobPerson)
+    _ = assertEquals(joined.participant.presence, Presence.Online)
+    lines <- world.moderated
+    _ = assertEquals(lines, Vector(s"moderation action=archive account=root room=$MainRoom", s"moderation action=unarchive account=root room=$MainRoom"))
+  } yield () }
+
+  check("archiving an archived room and unarchiving an open one change nothing and record nothing") { world => for {
+    _ <- world.attach(Alice, "pi:a1", "api")
+    open <- world.archive(Root, false)
+    archived <- world.archive(Root, true)
+    _ <- world.time.advance(1.second)
+    again <- world.archive(Root, true)
+    _ = assertEquals((open.archived, open.lastSeq, again), (None, 0, archived))
+    stored <- world.all()
+    _ = assertEquals(stored.map(_.event), Vector(Some(SystemEvent.Archived)))
+    lines <- world.moderated
+    _ = assertEquals(lines, Vector(s"moderation action=archive account=root room=$MainRoom"))
+  } yield () }
+
+  check("every commit that changes a room is announced to the listener with the room and its head; reads and refusals are not") { world => for {
+    _ <- world.attach(Alice, "pi:a1", "api")
+    _ <- world.attach(Alice, "pi:a1", "api", topic = Some("one"))
+    _ <- world.post(Alice, "pi:a1", "hello")
+    _ <- world.join(BobPerson)
+    _ <- world.say(BobPerson, "hi")
+    _ <- world.pull(Alice, "pi:a1", after = 0)
+    _ <- world.history(Alice)
+    _ <- world.service.roster(Alice, MainRoom)
+    _ <- world.service.rooms(Alice)
+    _ <- world.service.markRead(BobPerson, MarkRead(MainRoom, 3))
+    _ <- expectFault(world.post(Bob, "pi:b1", "refused"), FaultCode.Forbidden)
+    _ <- world.post(Alice, "pi:a1", "hello again", requestId = "replayed-1")
+    _ <- world.post(Alice, "pi:a1", "hello again", requestId = "replayed-1")
+    _ <- world.service.leave(BobPerson, MainRoom)
+    _ <- world.detachSession(Alice, "pi:a1")
+    _ <- world.archive(Root, true)
+    _ <- world.archive(Root, true)
+    _ <- world.archive(Root, false)
+    announced <- world.announced
+    _ = assertEquals(announced.map(_.head), Vector(0, 1, 2, 2, 3, 4, 4, 4, 5, 6))
+    _ = assertEquals(announced.map(_.room).distinct, Vector(MainRoom))
+  } yield () }
+}

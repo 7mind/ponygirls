@@ -10,15 +10,23 @@ abstract class ContractBase(adapter: StoreAdapter) extends ChatSuite {
   def check(name: String)(body: World => IO[Unit]): Unit = checkWith(name, Fixtures.limits)(body)
   def checkWith(name: String, limits: Limits)(body: World => IO[Unit]): Unit =
     test(s"$name [${adapter.label}]") { run(adapter.store.use(store => World.create(store, limits).flatMap(body))) }
+  /** A service whose setting refuses administrators the reading of others' direct messages. */
+  def checkWithoutOthersDirect(name: String)(body: World => IO[Unit]): Unit =
+    test(s"$name [${adapter.label}]") {
+      run(adapter.store.use(store => World.create(store, store, Fixtures.limits, PostLimiter.Capacity, othersDirectAllowed = false).flatMap(body)))
+    }
   /** The service's time and limits over the same store, for what a second process or a restart sees. */
   def restarted(world: World): IO[World] = World.create(world.store, Fixtures.limits)
 
   def seqs(messages: Vector[Message]): Vector[Int] = messages.map(_.seq)
   def bodies(messages: Vector[Message]): Vector[String] = messages.map(_.body)
+  /** The handle of the participant that posted or caused a message. */
+  def from(message: Message): Option[String] = message.sender.map(_.handle)
 }
 
 abstract class ChatContract(adapter: StoreAdapter) extends ContractBase(adapter)
   with AttachContract with DetachContract with PostContract with VisibilityContract with PullContract with LimitsContract with RetentionContract
+  with PeopleContract with ArchiveContract with HistoryContract with RoomListContract
 
 final class MemoryChatSuite extends ChatContract(MemoryAdapter)
 final class PostgresChatSuite extends ChatContract(PostgresAdapter)
