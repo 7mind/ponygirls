@@ -1075,6 +1075,69 @@ assert_absent "the relative path refusal starts no sandbox" "$PROBE_DIR/argv"
 rm -f "$PROJECT_DIR/relative-token"
 unset YOLO_VALIDATED_VARS
 
+# Round 3. F10: a host pre-start hook that creates a registered token's file:
+# capture and conflict checks stay early, reading the file follows the hooks.
+HOOK_MADE_TOKEN="$WORKDIR/hook-made-token"
+rm -f "$HOOK_MADE_TOKEN"
+export YOLO_VALIDATED_VARS="MANURE_TOKEN_FILE=$HOOK_MADE_TOKEN"
+YOLO_PREHOOKS_JSON="[{\"command\":\"cp '$TOKEN_FILE' '$HOOK_MADE_TOKEN'\",\"tags\":[]}]" \
+  run_token_probe pi
+assert_zero "a host hook may create the registered token file" "$STATUS"
+rm -f "$HOOK_MADE_TOKEN"
+
+# F03: allexport, inherited, exports no credential-carrying scratch variable.
+export YOLO_VALIDATED_VARS="MANURE_TOKEN_FILE=$TOKEN_FILE"$'\n'"HAYSTACK_TOKEN="
+export HAYSTACK_TOKEN="$OTHER_TOKEN"
+PROBE_PREFIX=(env SHELLOPTS=allexport)
+run_token_probe cmd true
+PROBE_PREFIX=()
+assert_zero "allexport launch succeeds" "$STATUS"
+assert_file_lacks "allexport: no literal in a host child's environment" "$PROBE_DIR/env" "$OTHER_TOKEN"
+assert_file_lacks "allexport: no file token in a host child's environment" "$PROBE_DIR/env" "$TOKEN"
+
+# Tracing (ruling): inherited tracing keeps tracing the launcher outside the
+# statements that expand a credential.
+PROBE_PREFIX=(env SHELLOPTS=xtrace)
+run_token_probe cmd true
+PROBE_PREFIX=()
+assert_zero "traced launch succeeds" "$STATUS"
+assert_contains "a traced launch with registered tokens still traces the launcher" "$OUT" $'\n+ SUBCMD=cmd\n'
+assert_not_contains "...and shows no literal" "$OUT" "$OTHER_TOKEN"
+assert_not_contains "...and no file token" "$OUT" "$TOKEN"
+unset HAYSTACK_TOKEN
+
+# F05: a generic secret value that contains a newline is refused before the
+# environment file is composed.
+GENERIC_SECRET="$WORKDIR/generic-secret"
+printf 'x\nMANURE_TOKEN=%s\n' "$OTHER_TOKEN" > "$GENERIC_SECRET"
+export YOLO_VALIDATED_VARS="MANURE_TOKEN_FILE=$TOKEN_FILE"
+YOLO_SECRET_VARS="OTHER_SECRET=$GENERIC_SECRET" run_token_probe "${TOKEN_CHILD[@]}"
+assert_eq "a multi-line generic secret is refused" "3" "$STATUS"
+assert_contains "the multi-line refusal names the variable" "$OUT" "OTHER_SECRET: a secret value cannot contain a newline"
+assert_not_contains "the multi-line refusal shows no value" "$OUT" "$OTHER_TOKEN"
+assert_absent "the multi-line refusal starts no sandbox" "$PROBE_DIR/argv"
+assert_no_leftover "multi-line generic secret"
+
+# F07: generic and registered secrets share one checked composition: the first
+# creation fails once; the launch stops, naming the variable, before any handoff.
+printf 'generic-value\n' > "$GENERIC_SECRET"
+printf '%s\n' \
+  "#!$_bash_path" \
+  "for a in \"\$@\"; do [[ \"\$a\" == */yolo-darwin-secrets.* && ! -e '$PROBE_DIR/mktemp-failed' ]] && { : > '$PROBE_DIR/mktemp-failed'; echo 'mktemp: refused once by the test' >&2; exit 1; }; done" \
+  "exec '$(command -v mktemp)' \"\$@\"" > "$SHADOW_BIN/mktemp"
+chmod +x "$SHADOW_BIN/mktemp"
+rm -f "$PROBE_DIR/mktemp-failed"
+export YOLO_VALIDATED_VARS="HAYSTACK_TOKEN=$TOKEN_FILE"
+PROBE_PATH="$SHADOW_BIN:$FAKE_BIN:$PATH"
+YOLO_SECRET_VARS="OTHER_SECRET=$GENERIC_SECRET" run_token_probe "${TOKEN_CHILD[@]}"
+PROBE_PATH="$FAKE_BIN:$PATH"
+rm -f "$SHADOW_BIN/mktemp"
+assert_eq "a failed shared composition stops the launch" "3" "$STATUS"
+assert_contains "the failed composition names the variable" "$OUT" "OTHER_SECRET: cannot stage the credential"
+assert_absent "the failed composition starts no sandbox" "$PROBE_DIR/argv"
+assert_no_leftover "failed shared composition"
+unset YOLO_VALIDATED_VARS
+
 # ── summary ─────────────────────────────────────────────────────────────────
 # Specified: managed assets replace conflicting native assets only for named profiles.
 MANAGED_HOME="$WORKDIR/managed home"
