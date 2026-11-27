@@ -2,6 +2,7 @@
 process.env.TZ = "UTC";
 
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import test from "node:test";
 import { Accept } from "@ponygirls/blabber-api/blabber/api/Accept.js";
 import { Activity } from "@ponygirls/blabber-api/blabber/api/Activity.js";
@@ -164,14 +165,19 @@ function fixture(options = {}) {
     readDefaults: () => host.defaults,
     env,
     readToken: (credential) => (credential.kind === "literal" ? credential.token : host.token),
-    connect: (connection) => {
+    connect: (connection, readToken) => {
       connections.push(connection);
-      // The token is read for each request, so the account is the one the token names at the time of the call.
-      const as = () => serviceAt(connection.endpoint).client(host.owner);
+      // As the HTTP client: the token is read for each authenticated request, and a throw sends nothing. The account
+      // is the one the token names at the time of the call.
+      const as = (operation, request) => {
+        readToken({ operation, request });
+        return serviceAt(connection.endpoint).client(host.owner);
+      };
       const client = {
-        versions: (signal) => as().versions(signal), attach: (request, signal) => as().attach(request, signal), detach: (request, signal) => as().detach(request, signal),
-        post: (request, signal) => as().post(request, signal), pull: (request, signal) => as().pull(request, signal),
-        history: (request, signal) => as().history(request, signal), roster: (request, signal) => as().roster(request, signal),
+        versions: (signal) => serviceAt(connection.endpoint).client(host.owner).versions(signal),
+        attach: async (request, signal) => as("attach", request).attach(request, signal), detach: async (request, signal) => as("detach", request).detach(request, signal),
+        post: async (request, signal) => as("post", request).post(request, signal), pull: async (request, signal) => as("pull", request).pull(request, signal),
+        history: async (request, signal) => as("history", request).history(request, signal), roster: async (request, signal) => as("roster", request).roster(request, signal),
       };
       return {
         ...client,
@@ -1971,6 +1977,170 @@ test("an endpoint that carries the credential is refused before it is shown, req
   assert.equal(f.toolShown(), false);
   assert.match(f.notifications.at(-1).message, /connection settings are unusable \(invalid-endpoint: the endpoint contains the credential/);
   assert.doesNotMatch(f.notifications.at(-1).message, new RegExp(TOKEN.slice(0, 12)));
+});
+
+test("an endpoint whose path holds a percent sign is refused before it is shown, requested or recorded, also with the token encoded next to an undecodable escape", async () => {
+  const encoded = `${TOKEN.slice(0, 10)}%${TOKEN.charCodeAt(10).toString(16).toUpperCase()}${TOKEN.slice(11)}`;
+  const refused = "invalid-endpoint: the endpoint must not contain a percent sign: it is an origin with an optional plain path prefix";
+  const variants = [
+    // The literal token in BLABBER_URL next to an invalid escape.
+    [`https://blabber.example/${encoded}/%zz`, (f, endpoint) => { f.env.BLABBER_URL = endpoint; f.env.BLABBER_TOKEN = TOKEN; }],
+    // The token of the file in the defaults file's endpoint, next to an invalid UTF-8 sequence.
+    [`https://blabber.example/x/${encoded}/%C3%28`, (f, endpoint) => { f.host.defaults = JSON.stringify({ version: 1, endpoint, tokenFile: "/run/secrets/blabber-token", allowInsecureHttp: false }); }],
+    // A harmless escape that decodes.
+    ["https://blabber.example/base%2Dprefix", (f, endpoint) => { f.env.BLABBER_URL = endpoint; }],
+  ];
+  for (const [endpoint, variant] of variants) {
+    const f = fixture();
+    variant(f, endpoint);
+    await f.start();
+    await f.command("");
+    await f.command(`enable ${ROOM}`);
+    assert.deepEqual(f.notifications.map((notification) => notification.level), ["error", "error"], endpoint);
+    assert.match(f.notifications[0].message, new RegExp(`^Settings: invalid \\(${refused}\\); fix `, "m"), endpoint);
+    assert.equal(f.notifications[1].message, `Blabber: the connection settings are invalid (${refused}). Fix /agent/blabber.json or the BLABBER_* variables.`, endpoint);
+    for (const notification of f.notifications) {
+      assert.doesNotMatch(notification.message, /blabber\.example|%/, `${endpoint}: the endpoint is not shown`);
+      assert.doesNotMatch(notification.message, new RegExp(TOKEN.slice(0, 10)), endpoint);
+    }
+    assert.deepEqual([f.service.log, f.connections, f.entries], [[], [], []], `${endpoint}: nothing requested or recorded`);
+  }
+  // A plain path prefix is accepted.
+  const f = fixture();
+  f.env.BLABBER_URL = "https://blabber.example/base/prefix";
+  await f.start();
+  await f.command(`enable ${ROOM}`);
+  assert.deepEqual(f.connections.map((connection) => connection.endpoint), ["https://blabber.example/base/prefix"]);
+  assert.equal(f.states().at(-1).endpoint, "https://blabber.example/base/prefix");
+  assert.equal(f.toolShown(), true);
+});
+
+const CAROL_TOKEN = "CarolCarolCarolCarolCarolCarolCarolCarol123";
+
+/** The forms a digest of either token could take in a record. */
+function tokenDigests() {
+  return [TOKEN, CAROL_TOKEN].flatMap((token) => {
+    const digest = createHash("sha256").update(token, "utf8").digest();
+    return [digest.toString("hex"), digest.toString("base64").replace(/=+$/, ""), digest.toString("base64url")];
+  });
+}
+
+/**
+ * Two accounts with an active membership of this session key in the room and
+ * different checkpoints in the journal: carol's at 2 (a reload under her
+ * token), pavel's at 4. The session runs as pavel, polling.
+ */
+async function twoOwners() {
+  const { f, alice } = await enabled();
+  await alice.say([], "for pavel 1");
+  await f.shutdown("reload");
+  f.host.token = CAROL_TOKEN;
+  f.host.owner = "carol";
+  await f.start("reload");
+  await alice.say([], "for carol 2");
+  await f.shutdown("reload");
+  f.host.token = TOKEN;
+  f.host.owner = "pavel";
+  await f.start("reload");
+  await alice.say([], "for pavel 3");
+  await alice.say([], "for pavel 4");
+  assert.deepEqual(f.enqueued.map((delivery) => [delivery.message.details.owner, delivery.message.details.firstSeq, delivery.message.details.lastSeq]),
+    [["pavel", 1, 1], ["carol", 2, 2], ["pavel", 2, 2], ["pavel", 3, 3], ["pavel", 4, 4]]);
+  assert.equal(f.lastPull().after, 4, "pavel polls after his cursor");
+  assert.deepEqual(f.noticeMessages(), [], "no notice so far");
+  return { f, alice };
+}
+
+function pullsSince(f, from) {
+  return f.service.log.slice(from).filter((call) => call.operation === "pull").map((call) => [call.owner, call.request.after]);
+}
+
+test("a token that changes while polling: nothing is pulled with the old cursor, the attach under the new token selects its owner's checkpoint, one notice", async () => {
+  const { f, alice } = await twoOwners();
+  const from = f.service.log.length;
+  const delivered = f.enqueued.length;
+  // The token file now holds carol's token. The running long poll went out under pavel's before the change.
+  f.host.token = CAROL_TOKEN;
+  f.host.owner = "carol";
+  await f.scheduler.advance(PRODUCTION_TIMING.pollWaitMs);
+  const after = f.service.log.slice(from);
+  assert.deepEqual(after.filter((call) => call.operation === "attach").map((call) => call.owner), ["carol"], "attached again, once, under the new token");
+  assert.deepEqual(pullsSince(f, from)[0], ["carol", 2], "the next pull carries carol's checkpoint");
+  assert.ok(!pullsSince(f, from).some(([owner]) => owner === "pavel"), "no pull under pavel after the change");
+  assert.deepEqual(after.findIndex((call) => call.operation === "attach") < after.findIndex((call) => call.operation === "pull"), true, "nothing pulled before the attach");
+  assert.deepEqual(f.enqueued.slice(delivered).map((delivery) => [delivery.message.details.owner, delivery.message.details.firstSeq, delivery.message.details.lastSeq]),
+    [["carol", 3, 4]], "what carol had not seen is delivered, recorded under carol");
+  assert.deepEqual(f.noticeMessages().map((item) => [item.message.details.kind, item.message.content]),
+    [["credential-changed", `Blabber: the credential changed; this session continues in room ${ROOM} as carol/ponygirls-4964.`]]);
+  // Polling resumes under carol.
+  await alice.say([], "for carol 5");
+  assert.deepEqual(f.enqueued.slice(delivered + 1).map((delivery) => [delivery.message.details.owner, delivery.message.details.lastSeq]), [["carol", 5]]);
+  assert.equal(f.noticeMessages().length, 1, "exactly one notice");
+  // The digest is kept in memory only: no journal entry, no message details, no notification carries it.
+  const records = JSON.stringify([f.entries, f.enqueued.map((delivery) => delivery.message.details), f.noticeMessages().map((item) => item.message), f.notifications]);
+  for (const form of [...tokenDigests(), TOKEN, CAROL_TOKEN]) assert.ok(!records.includes(form), "no digest or token in a record");
+});
+
+test("a tool call that meets a changed token withdraws the running pull and attaches under the new token before it sends anything", async () => {
+  const { f, alice } = await twoOwners();
+  const from = f.service.log.length;
+  const delivered = f.enqueued.length;
+  f.host.token = CAROL_TOKEN;
+  f.host.owner = "carol";
+  const result = await f.tool().execute("call-1", { action: "send", body: "hello from the new token" }, undefined, undefined, f.ctx);
+  await settle();
+  assert.match(result.content[0].text, /^sent #5 to the room/);
+  const after = f.service.log.slice(from).map((call) => [call.owner, call.operation]);
+  assert.deepEqual(after.filter(([, operation]) => operation === "attach" || operation === "post"), [["carol", "attach"], ["carol", "post"]], "the post went out after the attach, under carol");
+  assert.ok(!after.some(([owner]) => owner === "pavel"), "nothing went out under pavel");
+  assert.deepEqual(pullsSince(f, from)[0], ["carol", 2]);
+  assert.equal(f.noticeMessages().length, 1);
+  assert.equal(f.noticeMessages()[0].message.details.kind, "credential-changed");
+  // pavel's withdrawn long poll delivers nothing: what alice says now reaches carol only.
+  await alice.say([], "for carol 6");
+  assert.deepEqual(f.enqueued.slice(delivered).map((delivery) => [delivery.message.details.owner, delivery.message.details.firstSeq, delivery.message.details.lastSeq]),
+    [["carol", 3, 4], ["carol", 6, 6]]);
+});
+
+test("an attach under the changed token that fails backs off with nothing pulled meanwhile; an unauthorized one stops polling", async () => {
+  const { f } = await twoOwners();
+  const from = f.service.log.length;
+  f.host.token = CAROL_TOKEN;
+  f.host.owner = "carol";
+  f.service.fault = (operation, owner) => (owner === "carol" && operation === "attach" ? new BlabberFailure("network", "the request failed", null, null) : null);
+  await f.scheduler.advance(PRODUCTION_TIMING.pollWaitMs);
+  assert.deepEqual(pullsSince(f, from), [], "nothing is pulled while the attach fails");
+  assert.deepEqual(f.notices().map((line) => line.split(":")[0]), ["outage"]);
+  await f.scheduler.advance(1_000 + 2_000);
+  assert.deepEqual(pullsSince(f, from), []);
+  f.service.fault = () => null;
+  await f.scheduler.advance(4_000);
+  assert.deepEqual(pullsSince(f, from)[0], ["carol", 2]);
+  assert.deepEqual(f.notices().map((line) => line.split(":")[0]), ["outage", "credential-changed", "recovered"]);
+  // Another change, and the server refuses the new token: polling stops.
+  const next = f.service.log.length;
+  f.host.token = TOKEN;
+  f.host.owner = "pavel";
+  f.service.fault = (operation, owner) => (owner === "pavel" && operation === "attach" ? new BlabberFailure("unauthorized", "unauthorized", 401, null) : null);
+  await f.scheduler.advance(PRODUCTION_TIMING.pollWaitMs);
+  assert.deepEqual(pullsSince(f, next), []);
+  assert.equal(f.notices().at(-1).split(":")[0], "stopped");
+  assert.deepEqual(f.scheduler.pending(), []);
+});
+
+test("an unchanged token makes no extra attach: polls, a tool call and an activity change go out under the confirmed membership", async () => {
+  const { f, alice } = await enabled();
+  const attaches = f.calls("attach").length;
+  await alice.say([], "one");
+  await f.scheduler.advance(3 * PRODUCTION_TIMING.pollWaitMs);
+  f.runStarts();
+  await f.scheduler.advance(PRODUCTION_TIMING.activityDebounceMs);
+  await f.tool().execute("call-1", { action: "who" }, undefined, undefined, f.ctx);
+  f.runSettles();
+  await f.scheduler.advance(PRODUCTION_TIMING.pollWaitMs);
+  assert.equal(f.calls("attach").length, attaches);
+  assert.ok(f.calls("pull").length >= 5);
+  assert.deepEqual(f.noticeMessages(), []);
 });
 
 /** Pi mounts the published badge: what it draws in the padded and the compact form. */

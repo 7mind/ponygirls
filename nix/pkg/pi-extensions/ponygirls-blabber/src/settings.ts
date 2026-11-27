@@ -86,16 +86,21 @@ export function parseDefaults(text: string): ConnectionDefaults {
   return { endpoint: row.endpoint, tokenFile: row.tokenFile, allowInsecureHttp: row.allowInsecureHttp };
 }
 
+/** Said instead of an endpoint that holds a percent sign; does not repeat it. */
+export const ENDPOINT_HAS_PERCENT = "the endpoint must not contain a percent sign: it is an origin with an optional plain path prefix";
+
 function isLoopback(hostname: string): boolean {
   const host = hostname.toLowerCase();
   return LOOPBACK_HOSTS.has(host) || host.endsWith(LOOPBACK_SUFFIX);
 }
 
-/** `https:` always; `http:` only to a loopback host or with the explicit opt-in. No credentials, query or fragment. */
+/** `https:` always; `http:` only to a loopback host or with the explicit opt-in. No credentials, query, fragment or percent sign. */
 export function normalizeEndpoint(value: string, allowInsecureHttp: boolean): string {
   if (value.length > MAX_ENDPOINT_CHARS || /[\x00-\x20\x7f\\]/.test(value)) throw new SettingsError(SETTINGS_CODE.invalidEndpoint, "the endpoint is not a URL");
   // WHATWG parsing drops an empty query or fragment, so their markers are refused in the text.
   if (value.includes("?") || value.includes("#")) throw new SettingsError(SETTINGS_CODE.invalidEndpoint, "the endpoint must not carry a query or a fragment");
+  // No legitimate endpoint needs an escape, and one that cannot be decoded would hide a token encoded beside it.
+  if (value.includes("%")) throw new SettingsError(SETTINGS_CODE.invalidEndpoint, ENDPOINT_HAS_PERCENT);
   let url: URL;
   try {
     url = new URL(value);
@@ -109,7 +114,10 @@ export function normalizeEndpoint(value: string, allowInsecureHttp: boolean): st
   if (url.protocol === "http:" && !isLoopback(url.hostname) && !allowInsecureHttp) {
     throw new SettingsError(SETTINGS_CODE.insecureTransport, "plain http is allowed only to a loopback host or with allowInsecureHttp set to true in the defaults file");
   }
-  return `${url.origin}${url.pathname.replace(/\/+$/, "")}`;
+  const normalized = `${url.origin}${url.pathname.replace(/\/+$/, "")}`;
+  // The parser escapes characters it does not take as they are (non-ASCII, quotes, braces): that is no plain path either.
+  if (normalized.includes("%")) throw new SettingsError(SETTINGS_CODE.invalidEndpoint, ENDPOINT_HAS_PERCENT);
+  return normalized;
 }
 
 /** The token-file codec: exactly one token and at most one trailing LF. */

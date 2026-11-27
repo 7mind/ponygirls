@@ -130,6 +130,7 @@ function harness(options: { cursor: number; attach: boolean }): Harness {
       if (h.deliveryFault !== null) throw h.deliveryFault;
       h.delivered.push(result);
     },
+    credentialChanged: () => h.notices.push("credential-changed"),
     reporter: {
       failing: (kind: StreakKind, problem: PollFailure) => h.notices.push(`failing ${kind} ${problem.code}`),
       recovered: (kind: StreakKind) => h.notices.push(`recovered ${kind}`),
@@ -366,6 +367,7 @@ async function polledOverHttp(response: () => Response): Promise<{ notices: stri
   seen.poller = new Poller({
     client, timing: PRODUCTION_TIMING, scheduler, room: ROOM, sessionKey: KEY, cursor: 0, attach: null, activity: () => Activity.Idle,
     deliver: () => { throw new Error("nothing is delivered in these cases"); },
+    credentialChanged: () => seen.notices.push("credential-changed"),
     reporter: {
       failing: (kind, problem) => seen.notices.push(`failing ${kind} ${problem.code}`),
       recovered: (kind) => seen.notices.push(`recovered ${kind}`),
@@ -438,6 +440,7 @@ test("a 401 whose body is still being read when the activity changes stops polli
   const poller = new Poller({
     client, timing: PRODUCTION_TIMING, scheduler, room: ROOM, sessionKey: KEY, cursor: 0, attach: null, activity: () => activity,
     deliver: () => { throw new Error("nothing is delivered in this case"); },
+    credentialChanged: () => notices.push("credential-changed"),
     reporter: {
       failing: (kind, problem) => notices.push(`failing ${kind} ${problem.code}`),
       recovered: (kind) => notices.push(`recovered ${kind}`),
@@ -610,4 +613,52 @@ test("stop aborts the running poll, cancels every timer and makes no further cal
   assert.equal(second.client.pulls.length, 1);
   assert.deepEqual(second.notices, ["failing outage network"]);
   assert.throws(() => second.poller.start(), /starts once/);
+});
+
+test("a pull that meets a changed token ends the poller without a report, a back-off or another request, and hands over once", async () => {
+  const h = await started({ cursor: 7, attach: false });
+  h.client.answer(new PullResult([], 0, 7));
+  await settle();
+  await h.scheduler.advance(1_000);
+  h.client.fail(failure("credential-changed", null, null));
+  await settle();
+  assert.deepEqual(h.notices, ["credential-changed"]);
+  assert.deepEqual(h.scheduler.pending(), []);
+  assert.equal(h.poller.cursor, 7, "the cursor is not moved");
+  assert.equal(h.client.pulls.length, 2);
+  await h.scheduler.advance(600_000);
+  assert.equal(h.client.pulls.length, 2, "the ended poller pulls nothing more");
+});
+
+test("the outcome of the attach before the first pull: at once without one, the last failure during the back-off, else when the attempt ends", async () => {
+  const plain = await started({ cursor: 0, attach: false });
+  assert.deepEqual(await plain.poller.attachOutcome(new AbortController().signal), { ok: true });
+  plain.poller.stop();
+  const h = harness({ cursor: 0, attach: true });
+  const gate = new AbortController();
+  h.client.attachScript = [failure("network", null, null), null];
+  h.poller.start();
+  // The first attempt is under way: the outcome waits for it.
+  const first = h.poller.attachOutcome(gate.signal);
+  await settle();
+  const failed = await first;
+  assert.equal(failed.ok, false);
+  assert.equal(!failed.ok && failed.error instanceof BlabberFailure ? failed.error.code : null, "network");
+  assert.equal(h.poller.confirming, true);
+  const during = await h.poller.attachOutcome(gate.signal);
+  assert.equal(!during.ok && during.error instanceof BlabberFailure ? during.error.code : null, "network", "while backing off, the last failure at once");
+  // The next attempt succeeds after the back-off; from then on there is nothing to wait for.
+  await h.scheduler.advance(1_000);
+  assert.equal(h.poller.confirming, false);
+  assert.deepEqual(await h.poller.attachOutcome(gate.signal), { ok: true });
+  // A caller that gives up is answered with aborted; so is one whose poller ends.
+  const stopped = harness({ cursor: 0, attach: true });
+  stopped.poller.start();
+  const withdrawn = new AbortController();
+  const waiting = stopped.poller.attachOutcome(withdrawn.signal);
+  const ending = stopped.poller.attachOutcome(gate.signal);
+  withdrawn.abort();
+  stopped.poller.stop();
+  for (const outcome of [await waiting, await ending]) assert.equal(!outcome.ok && outcome.error instanceof BlabberFailure ? outcome.error.code : null, "aborted");
+  h.poller.stop();
 });

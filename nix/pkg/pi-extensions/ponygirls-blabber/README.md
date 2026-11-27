@@ -44,9 +44,14 @@ file (`allowInsecureHttp` is then false).
 
 - The endpoint is `https:`. `http:` is accepted only for `127.0.0.1`, `::1`,
   `localhost`, `*.localhost`, or with `allowInsecureHttp: true`. It carries no
-  credentials, query or fragment; a path prefix is allowed.
+  credentials, query or fragment; a plain path prefix is allowed.
+- An endpoint with a percent sign anywhere (a valid escape or not, or a
+  character the URL parser would escape) is `invalid-endpoint`, with a text
+  that does not repeat it. This is decided before the token is read and before
+  the endpoint is shown, requested or recorded: no Blabber endpoint needs an
+  escape, and one that cannot be decoded could hide a token encoded beside it.
 - An endpoint that contains the token (literal or from the file; as typed,
-  percent-decoded, split by separators, or in another case) is refused before
+  split by separators, or in another case) is refused before
   it is shown, requested or recorded: `/blabber` reports `invalid-endpoint`
   with a text that repeats neither, and every request checks it again with the
   token it read.
@@ -316,8 +321,8 @@ One long poll at a time: `pull(after = cursor, limit = 20, waitMs = 25000, activ
 
 ### Notices
 
-Wake-budget exhaustion, the start and the end of an outage, and the stop of
-polling are `blabber-notice` custom messages: plain text, `display: true`,
+Wake-budget exhaustion, the start and the end of an outage, the stop of
+polling, and a membership confirmed under a changed token are `blabber-notice` custom messages: plain text, `display: true`,
 `triggerTurn: false`, `details {v:1, sessionId, room, kind}`. They are in the
 session journal, so a reload keeps them, and Pi shows them with its default
 rendering. The `context` handler leaves them out of every provider request,
@@ -361,6 +366,19 @@ that account's checkpoint, or without one the cursor `attach` returned; a
 resumed session takes the account its confirming attach names; the cursor a
 running poller reached is not carried over to another account. Entries
 written before owners were recorded match no confirmed account.
+
+**A token that changes while the session is enabled.** The extension keeps a
+SHA-256 digest of the token the last successful attach used, in memory only
+(never in the journal or in message details), and every pull, post, history,
+roster and detach compares the token it has just read with it. On a difference
+nothing is sent: the running pull is withdrawn, the session attaches again under
+the new token (which confirms room, nick, owner and policy and selects that
+owner's checkpoint, or without one the cursor `attach` returned), one
+`credential-changed` notice names the handle it continues under, and polling
+resumes; an attach that fails backs off, or stops polling on `unauthorized`,
+with nothing pulled meanwhile. A tool call that meets the change goes the same
+way before it sends, a detach is not sent and is reported as failed, and an
+unchanged token adds no attach.
 
 **Checkpoints are bound to the service instance.** State entries and batch
 details carry the normalized `endpoint`; a cursor counts only for the same
@@ -421,12 +439,6 @@ messages out of provider requests. The stored transcript is not rewritten.
 - **No client-side bound on a message body** beyond the HTTP response limit
   (2 MiB). The server enforces its configured body limit; a body over the
   batch cap of 12 KiB forms a batch of its own.
-- **A token that switches accounts while polling** is noticed at the next
-  attach (an enable, an accept change, a reported model change, a reload);
-  until then the running poller's requests go out under the new token.
-- **A percent-encoded token next to an invalid escape** in the endpoint's path
-  is not recognized: an invalid escape makes the whole path undecodable, so
-  only the text as typed is compared with the token.
 
 ## Layout
 
@@ -436,6 +448,7 @@ messages out of provider requests. The stored transcript is not rewritten.
 | `src/client.ts` | the client contract and `BlabberFailure` |
 | `src/http-client.ts`, `src/wire.ts` | the HTTP implementation: generated codecs, response checks, deadlines |
 | `src/settings.ts` | defaults file, environment overrides, endpoint and token rules |
+| `src/credential.ts` | the digest of the token the membership was confirmed with, and the check before each request |
 | `src/identity.ts` | the session's `AgentInfo`, the patterns, how others' reports are shown |
 | `src/policy.ts` | batching, the `triggerTurn` decision, the reported activity (pure) |
 | `src/framing.ts` | the text of a batch, sanitizing, markers |
