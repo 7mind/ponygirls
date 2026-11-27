@@ -2,7 +2,7 @@ package blabber.http
 
 import blabber.api
 import blabber.auth.Actor
-import blabber.domain.{FaultReason, Limits, Message, Syntax}
+import blabber.domain.{AccountType, Caller, CredentialKind, FaultReason, Limits, Message, Syntax}
 import blabber.storage.{ChatStore, ChatTransaction, MemoryChatStore}
 import blabber.support.{ChatSuite, Fixtures, ForwardingTransaction}
 import cats.effect.IO
@@ -14,6 +14,7 @@ import org.typelevel.ci.CIString
 import scala.concurrent.duration.*
 
 final class HttpSuite extends ChatSuite {
+  private val SearchMaxUnits = blabber.application.SearchService.MaxQueryUnits
   private def check(name: String, limits: Limits = Fixtures.limits)(body: Routes => IO[Unit]): Unit = test(name) { run(Routes.create(limits).use(body)) }
   /** A refusal without a reason: the member is present and null. */
   private def assertFailure(reply: Reply, status: Int, code: String): api.Failure = refusal(reply, status, code, None)
@@ -278,7 +279,7 @@ final class HttpSuite extends ChatSuite {
       _ = assertEquals(assertFailure(query, 400, "invalid").message, "query parameters are not supported")
       unknown <- List(routes.get("/api/v1/nothing", Some(Accounts.Alice)), routes.get("/api/v1/attach", Some(Accounts.Alice)), routes.raw("rooms", Accounts.Alice, "{}"),
         routes.get("/", None), routes.get("/api/v2/health", None), routes.raw("live", Accounts.Alice, "{}"),
-        routes.raw("search", Accounts.Alice, "{}"), routes.get("/api/v1/capabilities", Some(Accounts.Alice)),
+        routes.get("/api/v1/search", Some(Accounts.Alice)), routes.raw("capabilities", Accounts.Alice, "{}"),
         routes.send(routes.request(Method.POST, "/api/account/v1/login", None, Some("{}"))), routes.get("/api/account/v1", None)).sequence
       _ = unknown.foreach(reply => assertEquals(assertFailure(reply, 404, "not-found").message, "unknown operation"))
     } yield ()
@@ -346,6 +347,78 @@ final class HttpSuite extends ChatSuite {
     timedOut <- empty.joinWithNever
     _ = assertEquals(timedOut.as(api.PullResult.codecJson), api.PullResult(Nil, 0, 1))
   } yield () }
+
+  check("search and capabilities admit a bearer token and a browser session alike; a hit carries the message as history shows it") { routes =>
+    val request = api.SearchRequest("kestrel", api.SearchMode.Lexical, None, None, None, false, false, 0, 10)
+    for {
+      _ <- routes.attach(Accounts.Alice, "pi:a1", "api")
+      _ <- routes.attach(Accounts.Bob, "pi:b1", "reviewer")
+      _ <- routes.post(Accounts.Bob, "pi:b1", "harbour kestrel", to = List("alice/api"))
+      token <- routes.call("search", Accounts.Alice, api.SearchRequest.codecJson, request)
+      browser <- routes.browser("search", "alice", api.SearchRequest.codecJson, request)
+      _ = assertEquals((token.status, browser.status), (200, 200), token.body)
+      _ = assertEquals(token.body, browser.body)
+      _ = assertEquals((token.header("Content-Type"), token.header("Cache-Control")), (Some("application/json"), Some("no-store")))
+      history <- routes.call("history", Accounts.Alice, api.HistoryRequest.codecJson, api.HistoryRequest("deploy-sync", None, None, 10, false))
+      result = token.as(api.SearchResult.codecJson)
+      _ = assertEquals(result.hits.map(hit => (hit.message, hit.chunkStart, hit.chunkEnd)), history.as(api.HistoryResult.codecJson).messages.map(m => (m, 0, m.body.length)))
+      _ = assertEquals((result.mode, result.countScope, result.total, result.rankingLimit, result.pending), (api.SearchMode.Lexical, "ExactMatches", 1L, None, 0L))
+      _ = assertEquals(token.json.hcursor.downField("rankingLimit").focus, Some(Json.Null))
+      other <- routes.call("search", Accounts.Bob, api.SearchRequest.codecJson, request.copy(room = Some("deploy-sync")))
+      _ = assertEquals(other.as(api.SearchResult.codecJson).total, 1L)
+      root <- routes.call("search", Accounts.Root, api.SearchRequest.codecJson, request.copy(room = Some("deploy-sync")))
+      _ = assertFailure(root, 404, "not-found")
+      capabilities <- List(routes.get("/api/v1/capabilities", Some(Accounts.Alice)), routes.browserGet("/api/v1/capabilities", "root")).sequence
+      _ = capabilities.foreach(reply => assertEquals((reply.status, reply.body), (200, """{"modes":["Lexical"],"directModes":["Lexical"]}""")))
+      semantic <- routes.call("search", Accounts.Alice, api.SearchRequest.codecJson, request.copy(mode = api.SearchMode.Semantic))
+      _ = assertEquals(assertFailure(semantic, 503, "unavailable").message, "semantic retrieval is not configured; lexical-only capability")
+      _ = assertEquals(semantic.header("Retry-After"), None)
+      anonymous <- routes.get("/api/v1/capabilities", None)
+      _ = assertFailure(anonymous, 401, "unauthorized")
+      lines <- routes.lines.get
+      _ = assert(lines.exists(line => line.contains("\"route\":\"search\"") && line.contains("\"status\":200")), lines.mkString("\n"))
+      _ = assert(lines.exists(line => line.contains("\"route\":\"capabilities\"") && line.contains("\"status\":200")), lines.mkString("\n"))
+      _ = assert(!lines.exists(_.contains("kestrel")), lines.mkString("\n"))
+    } yield ()
+  }
+
+  check("search checks the caller's standing again through the Callers port before it reads the page") { routes =>
+    val request = api.SearchRequest("kestrel", api.SearchMode.Lexical, Some("deploy-sync"), None, None, false, true, 0, 10)
+    for {
+      _ <- routes.attach(Accounts.Alice, "pi:a1", "api")
+      _ <- routes.post(Accounts.Alice, "pi:a1", "harbour kestrel")
+      _ <- routes.browser("join", "alice", api.JoinRequest.codecJson, api.JoinRequest("deploy-sync", "", None))
+      served <- routes.browser("search", "root", api.SearchRequest.codecJson, request)
+      _ = assertEquals((served.status, served.as(api.SearchResult.codecJson).total), (200, 1L), served.body)
+      // The administrator demoted, and alice's session ended, after the request was admitted.
+      _ <- routes.rechecked.set(Map("session-root" -> Some(Caller("root", AccountType.Human, "Root", CredentialKind.BrowserSession, "session-root", accountAdministrator = false)),
+        "session-alice" -> None))
+      demoted <- routes.browser("search", "root", api.SearchRequest.codecJson, request)
+      _ = assertFailure(demoted, 404, "not-found")
+      revoked <- routes.browser("search", "alice", api.SearchRequest.codecJson, request.copy(othersDirect = false))
+      _ = assertFailure(revoked, 401, "unauthorized")
+    } yield ()
+  }
+
+  check("F11, F12: the search route admits its largest legal request whatever the posting limits; a NUL in the query is invalid",
+    limits = Fixtures.limits.copy(bodyBytes = 1, recipients = 1)) { routes =>
+    def request(query: String, padding: Int): String =
+      s"""{"query":"$query","mode":"Lexical","room":null,"direct":null,"sender":null,"includeArchived":false,"othersDirect":false,"offset":0,"limit":10}""" + " " * padding
+    // Every unit of the longest query spelled as a six-byte escape: beyond what the posting limits admit.
+    val escaped = "\\u0061" * SearchMaxUnits
+    for {
+      _ <- routes.attach(Accounts.Alice, "pi:a1", "api")
+      largest <- routes.raw("search", Accounts.Alice, request(escaped, 0))
+      _ = assert(request(escaped, 0).length > Http.maxRequestBytes(Fixtures.limits.copy(bodyBytes = 1, recipients = 1)))
+      _ = assertEquals(largest.status, 200, largest.body)
+      atBound <- routes.raw("search", Accounts.Alice, request("kestrel", Http.SearchRequestBytes - request("kestrel", 0).length))
+      _ = assertEquals(atBound.status, 200, atBound.body)
+      beyond <- routes.raw("search", Accounts.Alice, request("kestrel", Http.SearchRequestBytes - request("kestrel", 0).length + 1))
+      _ = assertFailure(beyond, 413, "too-large")
+      nul <- routes.raw("search", Accounts.Alice, request("kestrel\\u0000", 0))
+      _ = assertFailure(nul, 400, "invalid")
+    } yield ()
+  }
 
   /** A store whose transactions fail with a text no caller may see. */
   private final class BrokenStore(text: String) extends ChatStore {

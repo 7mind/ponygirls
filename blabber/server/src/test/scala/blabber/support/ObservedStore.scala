@@ -5,6 +5,7 @@ import blabber.storage.*
 import cats.effect.{IO, Ref}
 import cats.syntax.all.*
 import java.time.Instant
+import ponygirls.retrieval.{RetrievalPage, RetrievalQuery, SourceProjection}
 
 /** What a test may know about the store's use: how many transactions are open and how many have ended. */
 final case class StoreUse(open: Int, ended: Int)
@@ -63,4 +64,12 @@ class ForwardingTransaction(underlying: ChatTransaction) extends ChatTransaction
   def roster(room: String, reader: Reader): Option[(Room, Vector[Participant])] = underlying.roster(room, reader)
   def absent(room: String, seenBefore: Instant, at: Instant): Int = underlying.absent(room, seenBefore, at)
   def expire(room: String, cutoff: Instant): Expired = underlying.expire(room, cutoff)
+  def memberRooms(account: String): Map[String, Boolean] = underlying.memberRooms(account)
+  def visibleMessage(room: String, seq: Int, reader: Reader): Option[Message] = underlying.visibleMessage(room, seq, reader)
+  def chatMessages(room: String, sender: Option[String], after: Int, limit: Int): Vector[Message] = underlying.chatMessages(room, sender, after, limit)
+  def indexSource(source: SourceProjection): Unit = underlying.indexSource(source)
+  def purgeSource(id: String): Unit = underlying.purgeSource(id)
+  def hideSource(id: String): Unit = underlying.hideSource(id)
+  def chatMessagesOf(bytes: Int): Vector[Message] = underlying.chatMessagesOf(bytes)
+  def searchIndex(query: RetrievalQuery, vector: Option[List[Double]]): RetrievalPage = underlying.searchIndex(query, vector)
 }
