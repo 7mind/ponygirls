@@ -14,6 +14,7 @@ import org.typelevel.ci.CIString
 import scala.concurrent.duration.*
 
 final class HttpSuite extends ChatSuite {
+  private val SearchMaxUnits = blabber.application.SearchService.MaxQueryUnits
   private def check(name: String, limits: Limits = Fixtures.limits)(body: Routes => IO[Unit]): Unit = test(name) { run(Routes.create(limits).use(body)) }
   /** A refusal without a reason: the member is present and null. */
   private def assertFailure(reply: Reply, status: Int, code: String): api.Failure = refusal(reply, status, code, None)
@@ -396,6 +397,26 @@ final class HttpSuite extends ChatSuite {
       _ = assertFailure(demoted, 404, "not-found")
       revoked <- routes.browser("search", "alice", api.SearchRequest.codecJson, request.copy(othersDirect = false))
       _ = assertFailure(revoked, 401, "unauthorized")
+    } yield ()
+  }
+
+  check("F11, F12: the search route admits its largest legal request whatever the posting limits; a NUL in the query is invalid",
+    limits = Fixtures.limits.copy(bodyBytes = 1, recipients = 1)) { routes =>
+    def request(query: String, padding: Int): String =
+      s"""{"query":"$query","mode":"Lexical","room":null,"direct":null,"sender":null,"includeArchived":false,"othersDirect":false,"offset":0,"limit":10}""" + " " * padding
+    // Every unit of the longest query spelled as a six-byte escape: beyond what the posting limits admit.
+    val escaped = "\\u0061" * SearchMaxUnits
+    for {
+      _ <- routes.attach(Accounts.Alice, "pi:a1", "api")
+      largest <- routes.raw("search", Accounts.Alice, request(escaped, 0))
+      _ = assert(request(escaped, 0).length > Http.maxRequestBytes(Fixtures.limits.copy(bodyBytes = 1, recipients = 1)))
+      _ = assertEquals(largest.status, 200, largest.body)
+      atBound <- routes.raw("search", Accounts.Alice, request("kestrel", Http.SearchRequestBytes - request("kestrel", 0).length))
+      _ = assertEquals(atBound.status, 200, atBound.body)
+      beyond <- routes.raw("search", Accounts.Alice, request("kestrel", Http.SearchRequestBytes - request("kestrel", 0).length + 1))
+      _ = assertFailure(beyond, 413, "too-large")
+      nul <- routes.raw("search", Accounts.Alice, request("kestrel\\u0000", 0))
+      _ = assertFailure(nul, 400, "invalid")
     } yield ()
   }
 

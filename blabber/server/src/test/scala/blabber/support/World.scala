@@ -3,14 +3,13 @@ package blabber.support
 import blabber.application.*
 import blabber.domain.*
 import blabber.http.LiveCommits
-import blabber.retrieval.{IndexingPreferences, MessageIndexer, ProjectionPolicy, SearchIndex, SearchableRooms}
+import blabber.retrieval.{IndexingPreferences, MessageIndexer, ProjectionPolicy, SearchIndex}
 import blabber.storage.{ChatStore, MemoryChatStore, Migrations, PostgresChatStore, RoomSummary}
 import cats.effect.{IO, Ref, Resource}
 import cats.syntax.all.*
 import java.nio.file.Path
 import java.time.{Duration, Instant}
 import java.util.concurrent.atomic.AtomicLong
-import cats.effect.std.Queue
 import ponygirls.retrieval.{CandidatePolicy, EmbeddingClient, RetrievalMode}
 import ponygirls.retrieval.postgres.PostgresRetrieval
 import ponygirls.runtime.{JdbcConfig, JdbcDatabase, JdbcLimits, JdbcPoolSizing}
@@ -56,14 +55,11 @@ final case class Announced(room: String, head: Int)
   * inspects. Every announcement also reaches `commits`, the live hints' listener, which a test of the live socket
   * hands to its hub. */
 final class World(val store: ObservedStore, val time: ManualTime, val signals: RoomSignals, val limiter: PostLimiter, val service: ChatService,
-  val search: SearchService, val commits: LiveCommits, announcements: Ref[IO, Vector[Announced]], moderation: Ref[IO, Vector[String]],
-  reports: Queue[IO, String]) {
+  val search: SearchService, val commits: LiveCommits, announcements: Ref[IO, Vector[Announced]], moderation: Ref[IO, Vector[String]]) {
   import Fixtures.*
 
   def announced: IO[Vector[Announced]] = announcements.get
   def moderated: IO[Vector[String]] = moderation.get
-  /** The next line the search service reports (an application of an answer, applied or failed), when it reports it. */
-  def reported: IO[String] = reports.take
 
   def attach(caller: Caller, session: String, nick: String, room: String = MainRoom, about: String = "", accept: Accept = Accept.Room,
     topic: Option[String] = None, agent: Option[AgentInfo] = None): IO[Attached] =
@@ -118,19 +114,17 @@ object World {
     signals <- RoomSignals.create
     announcements <- Ref.of[IO, Vector[Announced]](Vector.empty)
     moderation <- Ref.of[IO, Vector[String]](Vector.empty)
-    reports <- Queue.unbounded[IO, String]
     commits <- LiveCommits.create
     limiter = new PostLimiter(limits.postsPerMinute, Duration.ofMillis(limits.duplicateWindow.toMillis), limiterCapacity)
     listener = new CommitListener {
       def committed(room: String, head: Int): IO[Unit] = announcements.update(_ :+ Announced(room, head)) *> commits.committed(room, head)
     }
-    indexer = new MessageIndexer(setup.projection, setup.preferences, new SearchableRooms)
+    indexer = new MessageIndexer(setup.projection, setup.preferences)
     backgroundStore = if (background eq store) observed else background
     service = new ChatService(observed, backgroundStore, signals, limiter, time, limits, Fixtures.PresenceWindow,
       Fixtures.RetentionDays, othersDirectAllowed, listener, indexer, line => moderation.update(_ :+ line))
-    search = new SearchService(observed, backgroundStore, indexer, setup.preferences, time, setup.queries, othersDirectAllowed, setup.candidatesPerLeg,
-      reports.offer)
-  } yield new World(observed, time, signals, limiter, service, search, commits, announcements, moderation, reports)
+    search = new SearchService(observed, backgroundStore, indexer, setup.projection, time, setup.queries, othersDirectAllowed, setup.candidatesPerLeg)
+  } yield new World(observed, time, signals, limiter, service, search, commits, announcements, moderation)
 }
 
 /** How a world indexes and searches: the senders' answers, and the client of the embedding endpoint (none: lexical search

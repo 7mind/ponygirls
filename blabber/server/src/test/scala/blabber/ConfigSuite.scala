@@ -155,15 +155,17 @@ final class ConfigSuite extends munit.FunSuite {
 
   test("U13-06: the largest document batch the settings allow must fit the request budget, as the shared client serialises and checks it") {
     import cats.effect.unsafe.implicits.global
-    // One input of four control characters, each escaped as six: the request the shared client builds, byte for byte.
-    val exact = "{\"model\":\"embedder\",\"input\":[\"\\u0001\\u0001\\u0001\\u0001\"],\"encoding_format\":\"float\"}"
+    // One input of 4096 control characters, each escaped as six: the request the shared client builds, byte for byte (larger
+    // than the largest query's, which the budget must carry too).
+    val chunk = 4096
+    val exact = "{\"model\":\"embedder\",\"input\":[\"" + "\\u0001" * chunk + "\"],\"encoding_format\":\"float\"}"
     val budget = exact.getBytes("UTF-8").length
     def configured(maxRequestBytes: Int): Json = withEmbedding("/run/credentials/embedder")(_.mapObject(_.add("documentPrefix", Json.fromString(""))
-      .add("maxRequestBytes", Json.fromInt(maxRequestBytes)))).hcursor.downField("retrieval").withFocus(_.mapObject(_.add("maxChunkBytes", Json.fromInt(4))
+      .add("maxRequestBytes", Json.fromInt(maxRequestBytes)))).hcursor.downField("retrieval").withFocus(_.mapObject(_.add("maxChunkBytes", Json.fromInt(chunk))
       .add("batchSize", Json.fromInt(1)))).top.get
     val accepted = Config.load(write(configured(budget)))
     val endpoint = accepted.retrieval.embedding.get
-    assertEquals(Config.worstDocumentRequestBytes(endpoint, 4, 1), budget.toLong)
+    assertEquals(Config.EmbeddingSizes.worstDocumentRequest(endpoint, chunk, 1), budget.toLong)
     assertEquals(refused(configured(budget - 1)), "invalid configuration: retrieval.embedding.maxRequestBytes")
     // The shared client sends that batch within the budget and refuses one byte more of it.
     val credential = Files.createTempFile("blabber-credential", "")
@@ -174,12 +176,43 @@ final class ConfigSuite extends munit.FunSuite {
     }))
     val within = endpoint.copy(credentialFile = credential.toString, dimensions = 8)
     ponygirls.retrieval.EmbeddingClient.make(transport, within, 1, 0, ponygirls.retrieval.EmbeddingTelemetry.noop)
-      .flatMap(_.documents(List("\u0001" * 4))).unsafeRunSync()
+      .flatMap(_.documents(List("\u0001" * chunk))).unsafeRunSync()
     assertEquals(sent.toArray.toVector, Vector(exact))
     val beyond = ponygirls.retrieval.EmbeddingClient.make(transport, within.copy(maxRequestBytes = budget - 1), 1, 0, ponygirls.retrieval.EmbeddingTelemetry.noop)
-      .flatMap(_.documents(List("\u0001" * 4))).attempt.unsafeRunSync()
+      .flatMap(_.documents(List("\u0001" * chunk))).attempt.unsafeRunSync()
     assert(beyond.isLeft)
     assertEquals(sent.size, 1)
+  }
+
+  test("F8: a response bound below the smallest decodable answer and a query budget that cannot carry the largest query are refused") {
+    def at(edit: Json => Json): Json = withEmbedding("/run/credentials/embedder")(edit)
+    val endpoint = Config.load(write(at(identity))).retrieval.embedding.get
+    // batchSize 4, 8 dimensions: {"data":[{"index":0,"embedding":[1,0,0,0,0,0,0,0]},...]}
+    val answer = """{"data":[""" + (0 until 4).map(i => s"""{"index":$i,"embedding":[1,0,0,0,0,0,0,0]}""").mkString(",") + "]}"
+    assertEquals(Config.EmbeddingSizes.smallestAnswer(endpoint, 4), answer.length.toLong)
+    assertEquals(Config.load(write(at(_.mapObject(_.add("maxResponseBytes", Json.fromInt(answer.length)))))).retrieval.embedding.map(_.maxResponseBytes), Some(answer.length))
+    assertEquals(refused(at(_.mapObject(_.add("maxResponseBytes", Json.fromInt(answer.length - 1))))), "invalid configuration: retrieval.embedding.maxResponseBytes")
+    assertEquals(refused(at(_.mapObject(_.add("maxResponseBytes", Json.fromInt(1))))), "invalid configuration: retrieval.embedding.maxResponseBytes")
+    // The largest query: 2048 UTF-16 units of three UTF-8 bytes after the prefix "query: " (7 bytes).
+    def narrow(maxInputBytes: Int): Json = at(_.mapObject(_.add("maxInputBytes", Json.fromInt(maxInputBytes)).add("documentPrefix", Json.fromString(""))))
+      .hcursor.downField("retrieval").withFocus(_.mapObject(_.add("maxChunkBytes", Json.fromInt(4096)))).top.get
+    assertEquals(Config.load(write(narrow(6144 + 7))).retrieval.embedding.map(_.maxInputBytes), Some(6151))
+    assertEquals(refused(narrow(6144 + 6)), "invalid configuration: retrieval.embedding.maxInputBytes")
+    assertEquals(refused(at(_.mapObject(_.add("queryPrefix", Json.fromString("q" * 16384))))), "invalid configuration: retrieval.embedding.maxInputBytes")
+    // Every query unit escaped as six bytes in a request: 2048 * 6 = 12288 bytes beyond the envelope and the prefix.
+    val query = Config.EmbeddingSizes.worstQueryRequest(endpoint, 2048)
+    assertEquals(query, ("""{"model":"embedder","input":["query: """ + "\\u0001" * 2048 + """"],"encoding_format":"float"}""").length.toLong)
+  }
+
+  test("F9: the worst-case sizes are counted, never built: the largest chunk and batch against a small request budget are refused at once") {
+    val huge = withEmbedding("/run/credentials/embedder")(_.mapObject(_.add("maxBatch", Json.fromInt(1024)).add("maxInputBytes", Json.fromInt(Int.MaxValue))
+      .add("maxRequestBytes", Json.fromInt(1048576)).add("maxResponseBytes", Json.fromInt(Int.MaxValue))))
+      .hcursor.downField("retrieval").withFocus(_.mapObject(_.add("maxChunkBytes", Json.fromInt(256 * 1024)).add("batchSize", Json.fromInt(1024)))).top.get
+    assertEquals(refused(huge), "invalid configuration: retrieval.embedding.maxRequestBytes")
+    val endpoint = Config.load(write(withEmbedding("/run/credentials/embedder")(identity))).retrieval.embedding.get
+    // 1024 chunks of 262144 bytes, six bytes each, with the document prefix and commas: beyond 1.5 GiB, as a number.
+    assertEquals(Config.EmbeddingSizes.worstDocumentRequest(endpoint, 256 * 1024, 1024),
+      Config.EmbeddingSizes.worstDocumentRequest(endpoint, 0, 1024) + 1024L * 6 * 256 * 1024)
   }
 
   test("the optional database members are those of the shared runtime") {

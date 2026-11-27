@@ -242,7 +242,8 @@ enum SearchMode { Lexical Semantic Hybrid }
 // direct: only direct messages (true) or only room messages (false). sender: only messages of this account.
 // includeArchived: also messages of archived rooms. othersDirect: as in HistoryRequest.
 // An account without any room in scope gets an empty result.
-// query: 1 to 2048 UTF-16 units; a blank query is invalid (R37). limit: 1 to 50. offset: below the mode's
+// query: 1 to 2048 UTF-16 units, without NUL; a blank query (only white space and line terminators as JavaScript's trim
+// removes them) is invalid (R37). limit: 1 to 50. offset: below the mode's
 // rankingLimit, else invalid; a client pages within rankingLimit (R43). sender: an account id; a malformed one is
 // invalid, a well-formed one without a visible message (or without an account) gives an empty result (R46).
 // Order of refusals (R38): an undecodable body or a malformed room id, invalid; then a named room that is absent or
@@ -254,14 +255,15 @@ enum SearchMode { Lexical Semantic Hybrid }
 // An empty scope answers with the requested mode, its countScope and rankingLimit, total 0 and pending 0, and does not
 // call the embedding endpoint (R39). A named archived room without includeArchived is an empty scope (R40).
 // R44: while what the caller may see is changing under the search (the scope changed on each of the server's bounded
-// re-reads, or a change of a sender's indexing preference to off is not yet applied to a room in scope), the answer
-// is unavailable (503) with Retry-After and a message of its own, without a reason; a client retries after the stated
-// time and classifies by the code, never by the text.
+// re-reads), the answer is unavailable (503) with Retry-After and a message of its own, without a reason; a client
+// retries after the stated time and classifies by the code, never by the text. An answer that asks to retry must never
+// depend on the existence of a message the caller may not read.
 // Search never returns a message past its retention time, also before the sweep removed it; history may show it until
 // the sweep, which purges it from the index (R45).
 // R48: while a sender's indexing preference (Q207, as in the other tools) is off, no search by anybody finds or counts
 // its messages and no call to the embedding endpoint carries their text; what was indexed before is kept; turning it on
-// again resumes without sending unchanged text again; retention purges regardless.
+// again resumes without sending unchanged text again; retention purges regardless. Until accounts exist the preference
+// is one constant of the server's configuration; a preference that changes while the server runs must meet R48.
 root data SearchRequest { query: str mode: SearchMode room: opt[str] direct: opt[bit] sender: opt[str] includeArchived: bit othersDirect: bit offset: i32 limit: i32 }
 // message: the message as it is now, read under the rules of history. chunkStart, chunkEnd: the UTF-16 offsets,
 // in its body, of the chunk that ranked best. They name a chunk, not a match: a semantic hit need not contain a word

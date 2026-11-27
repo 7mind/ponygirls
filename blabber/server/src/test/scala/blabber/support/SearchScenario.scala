@@ -166,18 +166,6 @@ object ScriptedEmbedding {
   }
 }
 
-/** An indexing preference whose answers a test changes: each account answers `initial` until it is set. */
-final class TestPreferences private (initial: Boolean, queue: cats.effect.std.Queue[IO, String]) extends blabber.retrieval.IndexingPreferences {
-  private val answers = new AtomicReference(Map.empty[String, Boolean])
-  def indexed(account: String): Boolean = answers.get.getOrElse(account, initial)
-  def changes: fs2.Stream[IO, String] = fs2.Stream.fromQueueUnterminated(queue)
-  /** Changes the answer, then announces the change. */
-  def set(account: String, value: Boolean): IO[Unit] = IO(answers.updateAndGet(_.updated(account, value))) *> queue.offer(account)
-}
-object TestPreferences {
-  def create(initial: Boolean): IO[TestPreferences] = cats.effect.std.Queue.unbounded[IO, String].map(new TestPreferences(initial, _))
-}
-
 /** A scripted embedding endpoint behind the shared client's HTTP transport: an `http4s` client over an application
   * that answers each request with the vectors of [[ScriptedEmbedding]] for its inputs (without their prefix), records
   * every request that reached it, and holds document requests (inputs with the document prefix) while a test holds

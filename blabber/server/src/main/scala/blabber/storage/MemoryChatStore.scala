@@ -186,6 +186,9 @@ object MemoryChatStore {
 
     def indexSource(source: SourceProjection): Unit = state = state.copy(index = state.index.updated(source.id, source))
     def purgeSource(id: String): Unit = state = state.copy(index = state.index - id)
+    def hideSource(id: String): Unit = state = state.copy(index = state.index.updatedWith(id)(_.map(_.copy(eligible = false))))
+    def chatMessagesOf(bytes: Int): Vector[Message] = state.messages.valuesIterator.flatMap(_.valuesIterator).map(_.message)
+      .filter(m => m.kind == MessageKind.Chat && m.body.getBytes(java.nio.charset.StandardCharsets.UTF_8).length >= bytes).toVector
     def searchIndex(query: RetrievalQuery, vector: Option[List[Double]]): RetrievalPage = MemorySearchIndex.search(state.index.values, query, vector)
 
     def absent(room: String, seenBefore: Instant, at: Instant): Int = {

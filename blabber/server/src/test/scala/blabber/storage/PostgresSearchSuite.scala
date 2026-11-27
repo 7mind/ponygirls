@@ -1,13 +1,12 @@
 package blabber.storage
 
-import blabber.application.{EmbeddingWorker, Found, PostLimiter, SearchPage}
+import blabber.application.{Found, PostLimiter, SearchPage}
 import blabber.domain.*
-import blabber.retrieval.{EmbeddingClients, IndexingPreferences, SearchIndex}
+import blabber.retrieval.{EmbeddingClients, IndexingPreferences, MessageProjection, ProjectionPolicy, SearchIndex}
 import blabber.support.*
 import blabber.support.Fixtures.*
 import blabber.support.SearchScenario.*
-import cats.effect.{Deferred, IO}
-import cats.effect.std.Queue
+import cats.effect.IO
 import cats.effect.unsafe.implicits.global
 import cats.syntax.all.*
 import java.nio.charset.StandardCharsets
@@ -18,7 +17,7 @@ import java.util.concurrent.atomic.{AtomicBoolean, AtomicInteger, AtomicReferenc
 import ponygirls.retrieval.*
 import java.time.Instant
 import java.time.temporal.ChronoUnit
-import ponygirls.retrieval.postgres.{IndexingEvent, PostgresRetrieval}
+import ponygirls.retrieval.postgres.{IndexingEvent, IndexingWorker, PostgresRetrieval}
 import ponygirls.runtime.JdbcDatabase
 import scala.concurrent.duration.*
 import scala.jdk.CollectionConverters.*
@@ -38,7 +37,7 @@ final class PostgresSearchSuite extends ChatSuite {
   private def start: IO[Instant] = IO.realTimeInstant.map(_.truncatedTo(ChronoUnit.MILLIS))
 
   /** A world whose index has the scripted endpoint's profile, the endpoint, and the worker on the world's clock. */
-  private final class Embedded(val world: World, val database: JdbcDatabase, val embedding: ScriptedEmbedding, val worker: EmbeddingWorker,
+  private final class Embedded(val world: World, val database: JdbcDatabase, val embedding: ScriptedEmbedding, val worker: IndexingWorker,
     val events: ConcurrentLinkedQueue[IndexingEvent]) {
     /** Runs the worker until no job is due; how many it completed. */
     def drain: IO[Int] = worker.once.flatMap(worked => if (worked) drain.map(_ + 1) else IO.pure(0))
@@ -56,7 +55,7 @@ final class PostgresSearchSuite extends ChatSuite {
     World.create(store, background, limits, PostLimiter.Capacity, othersDirectAllowed,
       SearchSetup(preferences, Some(queries), candidatesPerLeg, Projection), at).flatMap { world =>
       val events = new ConcurrentLinkedQueue[IndexingEvent]
-      val worker = new EmbeddingWorker(index, database, documents, preferences, BatchSize, LeaseSeconds, PollInterval, world.time, event => IO(events.add(event)).void)
+      val worker = SearchIndex.worker(index, database, documents, BatchSize, LeaseSeconds, PollInterval, world.time.now, event => IO(events.add(event)).void)
       body(new Embedded(world, database, embedding, worker, events))
     }
   }
@@ -236,8 +235,7 @@ final class PostgresSearchSuite extends ChatSuite {
     run(PostgresAdapter.database(PostgresAdapter.config).use { database =>
       World.create(PostgresAdapter.chatStore(database), limits).flatMap { world =>
         val embedding = new ScriptedEmbedding
-        val worker = new EmbeddingWorker(PostgresAdapter.index, database, embedding.client, IndexingPreferences.configured(defaultEnabled = true), BatchSize, LeaseSeconds,
-          PollInterval, world.time, _ => IO.unit)
+        val worker = SearchIndex.worker(PostgresAdapter.index, database, embedding.client, BatchSize, LeaseSeconds, PollInterval, world.time.now, _ => IO.unit)
         for {
           _ <- world.attach(Alice, "pi:a1", "api")
           _ <- world.post(Alice, "pi:a1", "harbour plain")
@@ -378,181 +376,101 @@ final class PostgresSearchSuite extends ChatSuite {
     }))
   }
 
-  /** A store whose transactions that apply a change of bob's answer to the main room (their read of his messages there)
-    * fail once while `failing` is set, and wait while `holding` holds a pair of gates (the first completed when the read
-    * is held, the second releasing it). */
-  private final class PassGate(underlying: ChatStore) extends ChatStore {
-    val failing = new AtomicBoolean(false)
-    val holding = new AtomicReference(Option.empty[(Deferred[IO, Unit], Deferred[IO, Unit])])
-    def transaction[A](work: ChatTransaction => A): IO[A] = underlying.transaction(transaction => work(new ForwardingTransaction(transaction) {
-      override def chatMessages(room: String, sender: Option[String], after: Int, limit: Int): Vector[Message] = {
-        if (room == MainRoom && sender.contains("bob")) {
-          if (failing.getAndSet(false)) throw new IllegalStateException("synthetic failure of a room's update")
-          holding.getAndSet(None).foreach { (held, release) => (held.complete(()) *> release.get).unsafeRunSync() }
-        }
-        super.chatMessages(room, sender, after, limit)
-      }
-    }))
-  }
-  private def held(e: Embedded, gate: PassGate): IO[Deferred[IO, Unit]] = for {
-    held <- Deferred[IO, Unit]
-    release <- Deferred[IO, Unit]
-    _ <- IO(gate.holding.set(Some(held -> release)))
-  } yield release
-  /** Bob and alice in the main room and in `second`, alice alone in `quiet`; each posts; everything embedded. */
-  private def twoRooms(e: Embedded): IO[Unit] = for {
-    _ <- Vector(MainRoom, "second").traverse_(room => e.world.attach(Alice, "pi:a1", "api", room = room) *> e.world.attach(Bob, "pi:b1", "reviewer", room = room))
-    _ <- e.world.attach(Alice, "pi:a1", "api", room = "quiet")
-    _ <- Vector(MainRoom, "second").traverse_(room => e.world.post(Bob, "pi:b1", s"harbour of bob in $room", room = room) *>
-      e.world.post(Alice, "pi:a1", s"harbour of alice in $room", room = room))
-    _ <- e.world.post(Alice, "pi:a1", "harbour of alice in quiet", room = "quiet")
-    _ <- e.drain
-  } yield ()
-
-  test("R48: while a pause is applied room by room, a scope with a room not yet applied answers R44, the worker sends nothing of the sender; then nobody finds or counts its messages and what was indexed stays") {
-    run(embeddedDatabase { database =>
-      val plain = new PostgresChatStore(database, embeddedIndex)
-      val gate = new PassGate(plain)
-      TestPreferences.create(initial = true).flatMap { preferences =>
-        withEmbedded(database, plain, gate, embeddedIndex, preferences, othersDirectAllowed = true, None, CandidatePolicy.candidatesPerLeg) { e => for {
-          _ <- twoRooms(e)
-          _ <- e.world.post(Bob, "pi:b1", "harbour not embedded yet of bob")
-          stored <- held(e.database)
-          sent = e.embedding.sent
-          released <- held(e, gate)
-          heldSignal = gate.holding.get.map(_._1).get
-          // The held read blocks a JDBC thread: whatever happens here releases it before the follower is cancelled.
-          _ <- e.world.search.follow.background.surround((for {
-            _ <- preferences.set("bob", false)
-            _ <- heldSignal.get
-            // The pass holds the main room: neither it nor `second`, which it has not reached, may be searched.
-            changing <- Vector(e.world.find(Alice, "harbour"), e.world.find(Alice, "harbour", room = Some("second")),
-              e.world.find(Alice, "harbour", RetrievalMode.Semantic, room = Some(MainRoom)), e.world.find(Root, "harbour", room = Some("second"), othersDirect = true))
-              .traverse(expectFault(_, FaultCode.Unavailable))
-            _ = assertEquals(changing.map(fault => (fault.message, fault.retryAfterSeconds)).distinct, Vector(("what this search may see is changing; retry", Some(1L))))
-            quiet <- e.world.find(Alice, "harbour", RetrievalMode.Semantic, room = Some("quiet"))
-            _ = assertEquals(quiet.total, 1L)
-            // Bob's pending source is still eligible in the index; its request is refused where it would reach the endpoint.
-            worked <- e.worker.once.attempt
-            _ = assert(worked.isLeft)
-            _ = assertEquals(e.embedding.sent, sent)
-            _ = assertEquals(e.events.asScala.toVector.map { case IndexingEvent.AttemptFailed(_, source, _, _, code) => (source, code); case other => fail(other.line) },
-              Vector((SearchSource.id(MainRoom, 3), EmbeddingWorker.Paused)))
-            _ <- released.complete(())
-            applied <- e.world.reported
-            _ = assertEquals(applied, "search preference applied account=bob")
-          } yield ()).guarantee(released.complete(()).void))
-          paused <- Vector(e.world.find(Alice, "harbour"), e.world.find(Alice, "harbour", RetrievalMode.Semantic), e.world.find(Alice, "harbour", RetrievalMode.Hybrid),
-            e.world.find(Root, "harbour", room = Some(MainRoom), othersDirect = true)).sequence
-          _ = assertEquals(paused.map(page => (page.total, page.pending, page.hits.map(_.message.actor).distinct)),
-            Vector((3L, 0L, Vector("alice")), (3L, 0L, Vector("alice")), (3L, 0L, Vector("alice")), (1L, 0L, Vector("alice"))))
-          kept <- held(e.database)
-          _ = assertEquals(kept, stored)
-        } yield () }
-      }
-    })
-  }
-
-  test("R48: a failed application of a pause keeps the rooms it did not apply answering R44, is reported without message text, and is retried on the service's clock") {
-    run(embeddedDatabase { database =>
-      val plain = new PostgresChatStore(database, embeddedIndex)
-      val gate = new PassGate(plain)
-      TestPreferences.create(initial = true).flatMap { preferences =>
-        withEmbedded(database, plain, gate, embeddedIndex, preferences, othersDirectAllowed = true, None, CandidatePolicy.candidatesPerLeg) { e => for {
-          _ <- twoRooms(e)
-          _ <- e.world.search.follow.background.surround(for {
-            _ <- IO(gate.failing.set(true))
-            _ <- preferences.set("bob", false)
-            failed <- e.world.reported
-            _ = assertEquals(failed, "search preference failed account=bob error=IllegalStateException")
-            _ <- expectFault(e.world.find(Alice, "harbour", room = Some(MainRoom)), FaultCode.Unavailable)
-            _ <- e.world.time.sleeping(1)
-            _ <- e.world.time.advance(blabber.application.SearchService.ReindexRetry - 1.milli)
-            stillChanging <- expectFault(e.world.find(Alice, "harbour"), FaultCode.Unavailable)
-            _ = assertEquals(stillChanging.retryAfterSeconds, Some(1L))
-            _ <- e.world.time.advance(1.milli)
-            applied <- e.world.reported
-            _ = assertEquals(applied, "search preference applied account=bob")
-          } yield ())
-          paused <- e.world.find(Alice, "harbour")
-          _ = assertEquals((paused.total, paused.hits.map(_.message.actor).distinct), (3L, Vector("alice")))
-        } yield () }
-      }
-    })
-  }
-
-  test("R48: a document request queued behind the endpoint's only slot when its sender is answered off is never sent") {
-    run(embeddedDatabase { database => for {
-      transport <- ScriptedTransport.create
-      preferences <- TestPreferences.create(initial = true)
-      queuedSignals <- Queue.unbounded[IO, EmbeddingPurpose]
-      telemetry = new EmbeddingTelemetry {
-        def queued(purpose: EmbeddingPurpose): IO[Unit] = queuedSignals.offer(purpose)
-        def started(purpose: EmbeddingPurpose): IO[Unit] = IO.unit
-        def finished(purpose: EmbeddingPurpose, outcome: ModelOutcome): IO[Unit] = IO.unit
-      }
-      documents <- transport.embeddingClient(1, 1, telemetry)
-      queries <- transport.embeddingClient(1, 0, EmbeddingTelemetry.noop)
-      plain = new PostgresChatStore(database, embeddedIndex)
-      _ <- withEmbedded(database, plain, plain, embeddedIndex, preferences, othersDirectAllowed = true, Some(EmbeddingClients(queries, documents)),
-        CandidatePolicy.candidatesPerLeg) { e => for {
-        _ <- e.world.attach(Bob, "pi:b1", "reviewer")
-        _ <- e.world.post(Bob, "pi:b1", "harbour of bob")
-        gate <- transport.hold
-        // Another document request holds the only running slot at the transport.
-        filler <- documents.documents(List("filler")).start
-        _ <- queuedSignals.take
-        _ <- transport.arrival
-        working <- e.worker.once.attempt.start
-        _ <- queuedSignals.take
-        // Bob's request waits in the client's queue; bob is answered off, and nothing has applied it to the index yet.
-        _ <- preferences.set("bob", false)
-        _ <- transport.release(gate)
-        _ <- filler.joinWithNever
-        outcome <- working.joinWithNever
-        _ = assert(outcome.isLeft)
-        _ = assertEquals(transport.received.asScala.toVector, Vector(ScriptedTransport.DocumentPrefix + "filler"))
-        _ = assertEquals(e.events.asScala.toVector.collect { case IndexingEvent.AttemptFailed(_, source, _, _, code) => (source, code) },
-          Vector((SearchSource.id(MainRoom, 1), EmbeddingWorker.Paused)))
-      } yield () }
+  test("the configured answer off: nothing is indexed, the endpoint receives nothing, nobody finds a message; retention still deletes it") {
+    run(fresh(IndexingPreferences.configured(defaultEnabled = false), othersDirectAllowed = true) { e => for {
+      _ <- e.world.attach(Alice, "pi:a1", "api")
+      _ <- e.world.attach(Bob, "pi:b1", "reviewer")
+      _ <- e.world.post(Bob, "pi:b1", "harbour of bob")
+      _ <- e.world.post(Alice, "pi:a1", "harbour for bob", to = Vector("bob/reviewer"))
+      _ <- e.world.search.reproject
+      worked <- e.drain
+      rows <- held(e.database)
+      _ = assertEquals((worked, e.embedding.sent, rows.filter(_._2 > 0)), (0, Vector.empty, Map.empty[String, Long]))
+      pages <- Vector(RetrievalMode.Lexical, RetrievalMode.Semantic, RetrievalMode.Hybrid).flatTraverse(mode =>
+        Vector(e.world.find(Alice, "harbour", mode), e.world.find(Root, "harbour", mode, room = Some(MainRoom), othersDirect = true)).sequence)
+      _ = assertEquals(pages.map(page => (page.total, page.pending)).distinct, Vector((0L, 0L)))
+      _ <- e.world.time.advance(RetentionDays.days + 1.milli)
+      swept <- e.world.service.sweep
+      _ = assertEquals(swept.messages, 2)
     } yield () })
   }
 
-  test("R48: a pause keeps what was indexed; resuming sends no unchanged text again and embeds what was posted meanwhile; retention purges regardless") {
-    run(TestPreferences.create(initial = true).flatMap { preferences =>
-      fresh(preferences, othersDirectAllowed = true) { e => for {
-        _ <- e.world.attach(Alice, "pi:a1", "api")
-        _ <- e.world.attach(Bob, "pi:b1", "reviewer")
-        _ <- e.world.post(Bob, "pi:b1", "harbour kept of bob")
-        _ <- e.world.post(Alice, "pi:a1", "harbour of alice")
-        _ <- e.drain
-        _ = assertEquals(e.embedding.sent.toSet, Set("harbour kept of bob", "harbour of alice"))
-        stored <- held(e.database)
-        _ <- e.world.search.follow.background.surround(for {
-          _ <- preferences.set("bob", false)
-          _ <- e.world.reported
-          kept <- held(e.database)
-          _ = assertEquals(kept, stored)
-          paused <- e.world.find(Alice, "harbour", RetrievalMode.Semantic)
-          _ = assertEquals((paused.total, paused.pending, paused.hits.map(_.message.actor)), (1L, 0L, Vector("alice")))
-          _ <- e.world.post(Bob, "pi:b1", "harbour while paused of bob")
-          idle <- e.drain
-          _ = assertEquals((idle, e.embedding.sent.size), (0, 2))
-          _ <- preferences.set("bob", true)
-          _ <- e.world.reported
-          resumed <- e.drain
-          _ = assertEquals((resumed, e.embedding.sent.drop(2)), (1, Vector("harbour while paused of bob")))
-          on <- e.world.find(Alice, "harbour", RetrievalMode.Semantic)
-          _ = assertEquals((on.total, on.pending, on.hits.count(_.message.actor == "bob")), (3L, 0L, 2))
-          _ <- preferences.set("bob", false)
-          _ <- e.world.reported
-        } yield ())
-        _ <- e.world.time.advance(RetentionDays.days + 1.milli)
-        swept <- e.world.service.sweep
-        _ = assertEquals(swept.messages, 3)
-        after <- held(e.database)
-        _ = assertEquals(after.filter(_._2 > 0), Map.empty[String, Long])
-      } yield () }
+  test("the configured answer turned off between two starts hides what was indexed: nobody finds it, nothing more is embedded; retention purges it") {
+    run(embeddedDatabase { database =>
+      val store = new PostgresChatStore(database, embeddedIndex)
+      for {
+        at <- start
+        _ <- withEmbeddedAt(database, store, store, embeddedIndex, IndexingPreferences.configured(defaultEnabled = true), othersDirectAllowed = true, None,
+          CandidatePolicy.candidatesPerLeg, at) { e => for {
+          _ <- e.world.attach(Alice, "pi:a1", "api")
+          _ <- e.world.post(Alice, "pi:a1", "harbour embedded")
+          _ <- e.drain
+          _ <- e.world.post(Alice, "pi:a1", "harbour not yet embedded")
+        } yield () }
+        _ <- withEmbeddedAt(database, store, store, embeddedIndex, IndexingPreferences.configured(defaultEnabled = false), othersDirectAllowed = true, None,
+          CandidatePolicy.candidatesPerLeg, at) { e => for {
+          _ <- e.world.search.reproject
+          worked <- e.drain
+          _ = assertEquals((worked, e.embedding.sent), (0, Vector.empty))
+          pages <- Vector(RetrievalMode.Lexical, RetrievalMode.Semantic, RetrievalMode.Hybrid).traverse(mode => e.world.find(Alice, "harbour", mode))
+          _ = assertEquals(pages.map(page => (page.total, page.pending)).distinct, Vector((0L, 0L)))
+          _ <- e.world.time.advance(RetentionDays.days + 1.milli)
+          _ <- e.world.service.sweep
+          after <- held(e.database)
+          _ = assertEquals(after.filter(_._2 > 0), Map.empty[String, Long])
+        } yield () }
+      } yield ()
+    })
+  }
+
+  for (mode <- semantic) {
+    test(s"F5, $mode: equal scores are ordered by numeric sequence across a digit boundary, whether or not a hidden message precedes them") {
+      def ordered(hidden: Boolean, at: Instant): IO[Vector[(Int, String, Double)]] = embeddedDatabase { database =>
+        val store = new PostgresChatStore(database, embeddedIndex)
+        withEmbeddedAt(database, store, store, embeddedIndex, IndexingPreferences.configured(defaultEnabled = true), othersDirectAllowed = true, None,
+          CandidatePolicy.candidatesPerLeg, at) { e => for {
+          _ <- e.world.attach(Alice, "pi:a1", "api")
+          _ <- e.world.attach(Bob, "pi:b1", "reviewer")
+          _ <- e.world.attach(Carol, "pi:c1", "worker")
+          _ <- (1 to 7).toVector.traverse_(i => e.world.post(Bob, "pi:b1", s"filler $i"))
+          _ <- IO.whenA(hidden)(e.world.post(Bob, "pi:b1", "kestrel alpha", to = Vector("carol/worker")).void)
+          _ <- e.world.post(Carol, "pi:c1", "kestrel alpha")
+          _ <- e.world.post(Bob, "pi:b1", "alpha kestrel")
+          _ <- e.world.post(Carol, "pi:c1", "kestrel alpha!")
+          _ <- e.drain
+          page <- e.world.find(Alice, "kestrel alpha", mode, room = Some(MainRoom))
+        } yield page.hits.filter(_.message.body.contains("kestrel")).map(hit => (hit.message.seq, hit.message.body, hit.score)) }
+      }
+      run(for {
+        at <- start
+        without <- ordered(hidden = false, at)
+        present <- ordered(hidden = true, at)
+        // Semantic: the three have one distance. Hybrid: its reciprocal ranks part ties by the same order, so the hidden
+        // message must leave every rank, and so every score, as it is.
+        _ = if (mode == RetrievalMode.Semantic) assertEquals(without.map(_._3).distinct.size, 1, without)
+        _ = assertEquals(without.map(hit => (hit._1, hit._2)), Vector(8 -> "kestrel alpha", 9 -> "alpha kestrel", 10 -> "kestrel alpha!"))
+        _ = assertEquals(present.map(hit => (hit._1, hit._2)), Vector(9 -> "kestrel alpha", 10 -> "alpha kestrel", 11 -> "kestrel alpha!"))
+        _ = assertEquals(present.map(_._3), without.map(_._3))
+      } yield ())
+    }
+  }
+
+  test("F10: a start refuses, naming the limit and the size it found, a retained message the configured chunk size cannot project") {
+    run(embeddedDatabase { database =>
+      val store = new PostgresChatStore(database, embeddedIndex)
+      val roomy = limits.copy(bodyBytes = 1024 * 1024)
+      val body = "a" * (4 * MessageProjection.MaxSourceChunks + 1)
+      for {
+        at <- start
+        first <- World.create(store, store, roomy, PostLimiter.Capacity, othersDirectAllowed = true, SearchSetup.lexical, at)
+        _ <- first.attach(Alice, "pi:a1", "api")
+        _ <- first.post(Alice, "pi:a1", body)
+        smaller <- World.create(store, store, roomy, PostLimiter.Capacity, othersDirectAllowed = true,
+          SearchSetup(IndexingPreferences.configured(defaultEnabled = true), None, CandidatePolicy.candidatesPerLeg, ProjectionPolicy(4)), at)
+        refused <- smaller.search.reproject.attempt
+        _ = assertEquals(refused.left.toOption.collect { case fault: ConfigFault => fault.message },
+          Some(s"retrieval.maxChunkBytes: a retained message needs ${MessageProjection.MaxSourceChunks + 1} chunks, at most ${MessageProjection.MaxSourceChunks}"))
+      } yield ()
     })
   }
 
