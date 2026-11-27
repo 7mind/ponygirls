@@ -51,8 +51,8 @@ export function classifyFailure(failure: PollFailure): FailureClass {
 export type ConnectionState =
   | { kind: "connecting" }
   | { kind: "connected" }
-  /** `since`: epoch milliseconds of the first failure of the streak. */
-  | { kind: "retrying"; since: number; failure: PollFailure }
+  /** `since`: epoch milliseconds of the first failure of the streak; `retryAt`: of the next attempt. */
+  | { kind: "retrying"; since: number; retryAt: number; failure: PollFailure }
   | { kind: "stopped"; failure: PollFailure };
 
 /** What interrupted the loop: the server (or the way to it), or handing a result to Pi. */
@@ -74,6 +74,8 @@ export interface PollerInit {
   room: string;
   sessionKey: string;
   cursor: number;
+  /** Epoch milliseconds of the server's answer that established the membership (the attach of an enable); null when none did yet. */
+  contact: number | null;
   /**
    * A resumed session attaches before its first pull; a session enabled just
    * now already has (null). The owner performs the attach, in line with its
@@ -109,10 +111,12 @@ export class Poller {
   private sleepTimer: unknown = null;
   private wakeSleeper: (() => void) | null = null;
   private debounceTimer: unknown = null;
+  private contact: number | null;
 
   constructor(init: PollerInit) {
     this.init = init;
     this.cursorValue = init.cursor;
+    this.contact = init.contact;
     this.attach = init.attach;
     this.state = init.attach === null ? { kind: "connected" } : { kind: "connecting" };
   }
@@ -123,6 +127,11 @@ export class Poller {
 
   get connection(): ConnectionState {
     return this.state;
+  }
+
+  /** Epoch milliseconds of the last answer of the server to this poller's pull or attach; null before the first. */
+  get lastContact(): number | null {
+    return this.contact;
   }
 
   /** Whether the attach this poller had to make before its first pull has succeeded, or none was needed. */
@@ -203,12 +212,17 @@ export class Poller {
       this.init.reporter.stopped(failure);
       return null;
     }
-    const since = this.state.kind === "retrying" ? this.state.since : this.init.scheduler.now();
-    this.state = { kind: "retrying", since, failure };
+    const now = this.init.scheduler.now();
+    const since = this.state.kind === "retrying" ? this.state.since : now;
     this.failures++;
     const backoff = backoffDelayMs(this.init.timing, this.failures);
     // The server's hint is honoured when it asks for more than the local back-off; a short or zero hint cannot speed the loop up.
-    if (category === RATE_LIMITED) return failure.retryAfterMs === null ? backoff : Math.max(backoff, Math.min(failure.retryAfterMs, this.init.timing.retryAfterMaxMs));
+    if (category === RATE_LIMITED) {
+      const delay = failure.retryAfterMs === null ? backoff : Math.max(backoff, Math.min(failure.retryAfterMs, this.init.timing.retryAfterMaxMs));
+      this.state = { kind: "retrying", since, retryAt: now + delay, failure };
+      return delay;
+    }
+    this.state = { kind: "retrying", since, retryAt: now + backoff, failure };
     if (this.streak === null || this.streak.kind !== kind) {
       this.streak = { kind, since };
       this.init.reporter.failing(kind, failure);
@@ -223,6 +237,7 @@ export class Poller {
       await requireSupportedVersion(this.init.client, controller.signal);
       const cursor = await attach(controller.signal);
       if (this.ended) return;
+      this.contact = this.init.scheduler.now();
       if (cursor !== null) this.cursorValue = cursor;
       this.attach = null;
       if (this.state.kind === "connecting") this.state = { kind: "connected" };
@@ -267,6 +282,7 @@ export class Poller {
         const result = await this.pullOnce(waitMs);
         if (this.ended) return;
         if (result === null) continue;
+        this.contact = scheduler.now();
         this.endStreak("outage");
         try {
           this.init.deliver(result);
