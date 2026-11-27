@@ -1,6 +1,6 @@
 package blabber.auth
 
-import blabber.domain.{AccountType, ConfigFault, Fault, FaultCode, Principal}
+import blabber.domain.{AccountType, Caller, ConfigFault, CredentialKind, Fault, FaultCode}
 import blabber.support.Credentials
 import java.util.HexFormat
 
@@ -9,12 +9,13 @@ final class AuthSuite extends munit.FunSuite {
   private val aliceToken = credentials.token()
   private val secondToken = credentials.token()
   private val disabledToken = credentials.token()
+  private val rootToken = credentials.token()
   private def user(id: String, tokens: Vector[TokenConfig], enabled: Boolean = true, admin: Boolean = false, accountType: AccountType = AccountType.Agent, name: String = "A user"): UserConfig =
     UserConfig(id, accountType, name, admin, enabled, tokens)
   private lazy val auth = Auth.load(AuthConfig(Vector(
     user("alice", Vector(credentials.tokenConfig("laptop", aliceToken), credentials.tokenConfig("desktop", secondToken)), accountType = AccountType.Human, name = "Alice"),
     user("mallory", Vector(credentials.tokenConfig("old", disabledToken)), enabled = false),
-    user("root", Vector.empty, admin = true))))
+    user("root", Vector(credentials.tokenConfig("cli", rootToken)), admin = true))))
 
   private def unauthorized(headers: String*): Unit = {
     val fault = intercept[Fault](auth.authenticate(headers.toVector))
@@ -39,9 +40,15 @@ final class AuthSuite extends munit.FunSuite {
     assertEquals(HexFormat.of().formatHex(Tokens.digest("A" * 43)), "0f007385b6f9d4b7eeb2748605afe1a984a0a3bfa3f014d09e2a784ce9e5cd1a")
   }
 
-  test("a bearer token of an enabled user authenticates as that user, with the id of the token") {
-    assertEquals(auth.authenticate(Vector("Bearer " + aliceToken)), Principal("alice", AccountType.Human, "Alice", admin = false, "laptop"))
-    assertEquals(auth.authenticate(Vector("bearer " + secondToken)).tokenId, "desktop")
+  test("a bearer token of an enabled user authenticates as that user, with the id of the token and the credential kind bearer") {
+    assertEquals(auth.authenticate(Vector("Bearer " + aliceToken)), Caller("alice", AccountType.Human, "Alice", CredentialKind.Bearer, "laptop", accountAdministrator = false))
+    assertEquals(auth.authenticate(Vector("bearer " + secondToken)).credentialId, "desktop")
+  }
+
+  test("a token of an administrator's account carries the account's flag and no administrator power") {
+    val root = auth.authenticate(Vector("Bearer " + rootToken))
+    assertEquals((root.accountId, root.credential, root.accountAdministrator, root.administrator), ("root", CredentialKind.Bearer, true, false))
+    assertEquals(root.copy(credential = CredentialKind.BrowserSession).administrator, true)
   }
 
   test("an unknown token, a disabled user's token and every malformed credential are unauthorized alike") {
@@ -87,7 +94,7 @@ final class AuthSuite extends munit.FunSuite {
     refused("unreadable credential file")(configured("relative/path.sha256"))
     val target = credentials.file("linked-target", digest + "\n")
     val link = java.nio.file.Files.createSymbolicLink(credentials.directory.resolve("link.sha256"), java.nio.file.Path.of(target))
-    assertEquals(Auth.load(configured(link.toString)).authenticate(Vector("Bearer " + aliceToken)).userId, "alice")
+    assertEquals(Auth.load(configured(link.toString)).authenticate(Vector("Bearer " + aliceToken)).accountId, "alice")
   }
 
   test("user ids are owner parts of handles; ids, token ids and tokens are unique") {

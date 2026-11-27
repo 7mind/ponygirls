@@ -1,6 +1,7 @@
 package blabber.application
 
 import blabber.domain.*
+import blabber.storage.Expired
 import blabber.support.Fixtures.*
 import cats.effect.{IO, Ref}
 import cats.syntax.all.*
@@ -27,23 +28,25 @@ trait RetentionContract { self: ContractBase =>
     _ <- swept(1)
     _ <- world.post(Alice, "pi:a1", "young message")
     _ <- world.detachSession(Bob, "pi:b1")
-    untouched <- world.history(Root)
+    untouched <- world.all()
     _ = assertEquals(seqs(untouched), Vector(1, 2, 3, 4))
     _ <- world.time.advance(1.day)
     _ <- swept(2)
-    atTheEdge <- world.history(Root)
+    atTheEdge <- world.all()
     _ = assertEquals(seqs(atTheEdge), Vector(1, 2, 3, 4))
     _ <- world.time.advance(Interval)
+    // Alice's session is seen, so the sweep does not take it for absent.
+    _ <- world.pull(Alice, "pi:a1", after = 0)
     _ <- swept(3)
-    kept <- world.history(Root)
+    kept <- world.all()
     _ = assertEquals(kept.map(m => m.seq -> m.body), Vector(4 -> "young message"))
     roster <- world.service.roster(Root, MainRoom)
-    _ = assertEquals(roster.participants.map(v => v.participant.handle.text -> v.presence), Vector("alice/api" -> Presence.Away, "bob/reviewer" -> Presence.Left))
+    _ = assertEquals(roster.participants.map(v => v.participant.handle.text -> v.presence), Vector("alice/api" -> Presence.Online, "bob/reviewer" -> Presence.Left))
     _ = assertEquals((roster.room.lastSeq, roster.room.topic), (4, "old topic"))
     next <- world.post(Alice, "pi:a1", "after the sweep")
     _ = assertEquals(next.seq, 5)
     lines <- reports.get
-    _ = assertEquals(lines, Vector("sweep messages=3 participants=2"))
+    _ = assertEquals(lines, Vector("sweep messages=3 participants=2 absent=0"))
     _ <- sweeper.cancel
   } yield () }
 
@@ -59,18 +62,50 @@ trait RetentionContract { self: ContractBase =>
     _ <- List("pi:b1", "pi:b2", "pi:b3").traverse_(world.detachSession(Bob, _))
     // The cutoff falls after the three leaves and before the message.
     _ <- world.time.advance(RetentionDays.days + 30.minutes)
+    _ <- world.pull(Alice, "pi:a1", after = 1)
     swept <- world.service.sweep
     _ = assertEquals((swept.messages, swept.participants), (0, 3))
     roster <- world.service.roster(Root, MainRoom)
     _ = assertEquals(roster.participants.map(_.participant.handle.text), Vector("alice/api"))
     history <- world.history(Alice)
-    _ = assertEquals(history.map(m => (m.senderHandle, m.senderOwner, m.agent.model, m.to.map(_.handle), m.body)),
-      Vector(("bob/sender", "bob", "provider/model", Vector("bob/recipient", "alice/api"), "kept")))
+    _ = assertEquals(history.map(m => (from(m), m.actor, m.agent.map(_.model), m.to.map(_.handle), m.body)),
+      Vector((Some("bob/sender"), "bob", Some("provider/model"), Vector("bob/recipient", "alice/api"), "kept")))
     pulled <- world.pull(Alice, "pi:a1", after = 0)
     _ = assertEquals(pulled.messages, history)
     // The account without a participant left in the room is no member any more; its sessions may come back.
     _ <- expectFault(world.history(Bob), FaultCode.NotFound)
     back <- world.attach(Bob, "pi:b1", "sender")
     _ = assertEquals((back.cursor, back.roster.size), (1, 2))
+  } yield () }
+
+  check("the sweep marks an active participant not seen for longer than its room's retention as left, announces it, and wakes nothing it should not; it may attach or join again") { world => for {
+    _ <- world.attach(Alice, "pi:a1", "api")
+    _ <- world.attach(Bob, "pi:b1", "reviewer")
+    _ <- world.join(AlicePerson)
+    _ <- world.join(BobPerson)
+    _ <- world.attach(Carol, "pi:c1", "worker", room = "elsewhere")
+    _ <- world.time.advance(RetentionDays.days)
+    // Bob's session and Bob in person are seen now; nobody is absent yet at exactly the retention.
+    _ <- world.pull(Bob, "pi:b1", after = 0)
+    _ <- world.join(BobPerson)
+    edge <- world.service.sweep
+    _ = assertEquals(edge, Expired(0, 0, 0))
+    before <- world.announced
+    _ <- world.time.advance(1.milli)
+    swept <- world.service.sweep
+    _ = assertEquals(swept, Expired(0, 0, 3))
+    roster <- world.service.roster(Root, MainRoom)
+    _ = assertEquals(roster.participants.map(v => (v.participant.handle.text, v.presence, v.participant.leftAt)), Vector(
+      ("bob/human", Presence.Online, None), ("bob/reviewer", Presence.Online, None),
+      ("alice/api", Presence.Left, Some(Start.plus(java.time.Duration.ofDays(RetentionDays.toLong)).plusMillis(1))),
+      ("alice/human", Presence.Left, Some(Start.plus(java.time.Duration.ofDays(RetentionDays.toLong)).plusMillis(1)))))
+    elsewhere <- world.service.roster(Root, "elsewhere")
+    _ = assertEquals(elsewhere.participants.map(_.presence), Vector(Presence.Left))
+    announced <- world.announced
+    _ = assertEquals(announced.drop(before.size).map(_.room).sorted, Vector("deploy-sync", "elsewhere"))
+    _ <- expectFault(world.pull(Alice, "pi:a1", after = 0), FaultCode.Forbidden)
+    back <- world.attach(Alice, "pi:a1", "api")
+    rejoined <- world.join(AlicePerson)
+    _ = assertEquals((back.participant.presence, rejoined.participant.presence), (Presence.Online, Presence.Online))
   } yield () }
 }

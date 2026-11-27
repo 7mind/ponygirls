@@ -24,6 +24,8 @@ trait DetachContract { self: ContractBase =>
     _ <- world.attach(Bob, "pi:b1", "reviewer")
     _ <- expectFault(world.detachHandle(Bob, "alice/worker"), FaultCode.Forbidden)
     _ <- expectFault(world.detachHandle(Bob, "alice/absent"), FaultCode.Forbidden)
+    // A token of an administrator's account is an ordinary token.
+    _ <- expectFault(world.detachHandle(RootToken, "bob/reviewer"), FaultCode.Forbidden)
     _ <- world.detachHandle(Alice, "alice/worker")
     own <- world.participant(Alice, "alice/worker")
     _ = assertEquals(own.presence, Presence.Left)

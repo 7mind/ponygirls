@@ -31,6 +31,24 @@ object MemoryChatStore {
 
   private def refuse(invariant: String): Nothing = throw new IllegalStateException("memory store invariant: " + invariant)
 
+  /** The checks of the schema on a participant's columns. */
+  private def shaped(p: Participant): Boolean = p.kind match {
+    case ParticipantKind.Agent =>
+      p.agent.nonEmpty && p.sessionKey == p.agent.map(_.sessionKey) && p.displayName.isEmpty && p.nick != Syntax.PersonNick
+    case ParticipantKind.Human =>
+      p.agent.isEmpty && p.sessionKey.isEmpty && p.nick == Syntax.PersonNick && p.accept == Accept.Room && p.activity == Activity.Unknown
+  }
+  /** The checks of the schema on a message's columns. */
+  private def shaped(m: Message): Boolean = {
+    val agentMatchesSender = m.agent.isDefined == m.sender.exists(_.kind == ParticipantKind.Agent)
+    val byKind = m.kind match {
+      case MessageKind.Chat => m.event.isEmpty && m.sender.nonEmpty
+      case MessageKind.System => m.event.nonEmpty && m.to.isEmpty && m.replyTo.isEmpty &&
+        (m.event.contains(SystemEvent.Topic) == m.sender.nonEmpty) && (m.event.contains(SystemEvent.Topic) || m.body.isEmpty)
+    }
+    agentMatchesSender && byKind
+  }
+
   private final class Transaction(var state: State) extends ChatTransaction {
     private def existingRoom(id: String): Room = state.rooms.getOrElse(id, refuse("unknown room"))
     private def existingParticipant(id: Long): Participant = state.participants.getOrElse(id, refuse("unknown participant"))
@@ -38,31 +56,50 @@ object MemoryChatStore {
     private def update(participant: Participant): Unit = {
       val others = state.participants.values.filter(p => p.room == participant.room && p.id != participant.id)
       if (participant.active && others.exists(p => p.active && p.handle == participant.handle)) refuse("active handle taken")
-      if (participant.sessionKey != participant.agent.sessionKey) refuse("session key is not the agent's")
+      if (participant.kind == ParticipantKind.Human && others.exists(p => p.kind == ParticipantKind.Human && p.owner == participant.owner)) refuse("second person")
+      if (!shaped(participant)) refuse("participant columns do not match its kind")
+      if (participant.state == ParticipantState.Left && participant.leftAt.isEmpty) refuse("left without a time")
       state = state.copy(participants = state.participants.updated(participant.id, participant))
     }
+    private def member(room: String, account: String): Boolean = state.participants.values.exists(p => p.room == room && p.owner == account)
+    private def readable(id: String, reader: Reader): Option[Room] = room(id).filter(found => reader.anyRoom || member(found.id, reader.account))
 
     def room(id: String): Option[Room] = state.rooms.get(id)
     def lockRoom(id: String): Option[Room] = room(id)
     def lockOrCreateRoom(id: String, retentionDays: Int, createdBy: String, createdAt: Instant): Room = room(id).getOrElse {
       if (!id.matches(Syntax.RoomId) || retentionDays < 1) refuse("room shape")
-      val created = Room(id, "", retentionDays, 0, createdBy, createdAt)
+      val created = Room(id, "", retentionDays, 0, createdBy, createdAt, None)
       state = state.copy(rooms = state.rooms.updated(id, created))
       created
     }
-    def rooms(owner: Option[String]): Vector[Room] = state.rooms.values.toVector
-      .filter(room => owner.forall(o => state.participants.values.exists(p => p.room == room.id && p.owner == o)))
-      .sortBy(_.id)
+    def roomIds: Vector[String] = state.rooms.keys.toVector.sorted
+    def rooms(reader: Reader, onlineSince: Instant, unreadCap: Int): Vector[RoomSummary] = roomIds.flatMap(id => readable(id, reader)).map { found =>
+      val present = participants(found.id)
+      val active = present.filter(_.active)
+      def count(kind: ParticipantKind, online: Boolean): Int =
+        active.count(p => p.kind == kind && (!online || p.lastSeenAt.exists(!_.isBefore(onlineSince))))
+      val visible = stored(found.id).valuesIterator.map(_.message).filter(_.visibleTo(reader)).toVector
+      val reading = present.find(p => p.active && p.kind == ParticipantKind.Human && p.owner == reader.account).map { person =>
+        val unread = visible.filter(m => m.seq > person.ackedSeq && m.kind == MessageKind.Chat && !m.sender.exists(_.participantId == person.id))
+        Reading(person.ackedSeq, unread.size.min(unreadCap), unread.count(_.to.exists(_.participantId == person.id)).min(unreadCap))
+      }
+      RoomSummary(found, member(found.id, reader.account), count(ParticipantKind.Human, online = false), count(ParticipantKind.Agent, online = false),
+        count(ParticipantKind.Human, online = true), count(ParticipantKind.Agent, online = true), visible.lastOption.map(_.createdAt), reading)
+    }
     def setTopic(room: String, topic: String): Unit =
       state = state.copy(rooms = state.rooms.updated(room, existingRoom(room).copy(topic = topic)))
+    def setArchived(room: String, archived: Option[Archive]): Unit =
+      state = state.copy(rooms = state.rooms.updated(room, existingRoom(room).copy(archived = archived)))
 
     def participants(room: String): Vector[Participant] = state.participants.values.filter(_.room == room).toVector
     def participantBySession(room: String, owner: String, sessionKey: String): Option[Participant] =
-      state.participants.values.find(p => p.room == room && p.owner == owner && p.sessionKey == sessionKey)
+      state.participants.values.find(p => p.room == room && p.owner == owner && p.sessionKey.contains(sessionKey))
+    def person(room: String, owner: String): Option[Participant] =
+      state.participants.values.find(p => p.room == room && p.owner == owner && p.kind == ParticipantKind.Human)
     def insertParticipant(participant: NewParticipant): Participant = {
       existingRoom(participant.room)
-      if (participantBySession(participant.room, participant.owner, participant.sessionKey).nonEmpty) refuse("session key taken")
-      val created = Participant(state.nextParticipant, participant.room, participant.owner, participant.nick, participant.kind,
+      if (participant.sessionKey.exists(key => participantBySession(participant.room, participant.owner, key).nonEmpty)) refuse("session key taken")
+      val created = Participant(state.nextParticipant, participant.room, participant.owner, participant.nick, participant.kind, participant.displayName,
         participant.agent, participant.sessionKey, participant.about, ParticipantState.Active, participant.accept,
         participant.ackedSeq, Some(participant.lastSeenAt), Activity.Unknown, None)
       state = state.copy(nextParticipant = state.nextParticipant + 1)
@@ -71,8 +108,13 @@ object MemoryChatStore {
     }
     def reattach(id: Long, nick: String, agent: AgentInfo, about: String, accept: Accept, activity: Option[Activity], seenAt: Instant): Participant = {
       val before = existingParticipant(id)
-      val after = before.copy(nick = nick, agent = agent, about = about, accept = accept, activity = activity.getOrElse(before.activity),
+      val after = before.copy(nick = nick, agent = Some(agent), about = about, accept = accept, activity = activity.getOrElse(before.activity),
         lastSeenAt = Some(seenAt), state = ParticipantState.Active, leftAt = None)
+      update(after)
+      after
+    }
+    def rejoin(id: Long, displayName: String, about: String, seenAt: Instant): Participant = {
+      val after = existingParticipant(id).copy(displayName = displayName, about = about, lastSeenAt = Some(seenAt), state = ParticipantState.Active, leftAt = None)
       update(after)
       after
     }
@@ -83,19 +125,25 @@ object MemoryChatStore {
       update(recorded)
       recorded
     }
+    def markRead(id: Long, seq: Int): Option[Int] = state.participants.get(id).filter(_.active).map { participant =>
+      val marked = participant.ackedSeq.max(seq.min(existingRoom(participant.room).lastSeq))
+      update(participant.copy(ackedSeq = marked))
+      marked
+    }
 
     def message(room: String, seq: Int): Option[Message] = stored(room).get(seq).map(_.message)
     def postByRequest(senderId: Long, requestId: String): Option[StoredPost] =
-      state.messages.valuesIterator.flatMap(_.valuesIterator).find(s => s.message.senderId == senderId && s.requestId.contains(requestId))
+      state.messages.valuesIterator.flatMap(_.valuesIterator).find(s => s.message.sender.exists(_.participantId == senderId) && s.requestId.contains(requestId))
         .map(s => StoredPost(s.message, s.outlooks))
     def appendMessage(message: Message, requestId: Option[String], outlooks: Vector[RecipientOutlook]): Unit = {
       val room = existingRoom(message.room)
       if (room.lastSeq == Int.MaxValue || message.seq != room.lastSeq + 1) refuse("sequence is not the head plus one")
-      (message.senderId +: message.to.map(_.participantId)).foreach { id =>
+      (message.sender.map(_.participantId).toVector ++ message.to.map(_.participantId)).foreach { id =>
         if (existingParticipant(id).room != room.id) refuse("participant of another room")
       }
+      if (!shaped(message)) refuse("message columns do not match its kind")
       if (message.to.map(_.participantId).distinct.size != message.to.size) refuse("recipient named twice")
-      if (requestId.exists(postByRequest(message.senderId, _).nonEmpty)) refuse("request id taken")
+      if (requestId.exists(id => message.sender.exists(sender => postByRequest(sender.participantId, id).nonEmpty))) refuse("request id taken")
       state = state.copy(
         rooms = state.rooms.updated(room.id, room.copy(lastSeq = message.seq)),
         messages = state.messages.updated(room.id, stored(room.id).updated(message.seq, Stored(message, requestId, outlooks))))
@@ -104,18 +152,28 @@ object MemoryChatStore {
       val visible = stored(found.id).valuesIterator.map(_.message).filter(m => m.seq > after && m.deliverableTo(participant)).toVector
       Pending(found.lastSeq, visible.takeRight(limit), (visible.size - limit).max(0))
     }
-    private def readable(id: String, owner: Option[String]): Option[Room] =
-      room(id).filter(found => owner.forall(account => state.participants.values.exists(p => p.room == found.id && p.owner == account)))
-    def history(room: String, owner: Option[String], before: Option[Int], limit: Int): Option[Vector[Message]] = readable(room, owner).map { found =>
-      stored(found.id).valuesIterator.map(_.message).filter(m => before.forall(m.seq < _) && owner.forall(m.visibleToAccount)).toVector.takeRight(limit)
+    def history(room: String, reader: Reader, page: HistoryPage, limit: Int): Option[HistoryRead] = readable(room, reader).map { found =>
+      val visible = stored(found.id).valuesIterator.map(_.message).filter(_.visibleTo(reader)).toVector
+      page match {
+        case HistoryPage.Newest => HistoryRead(found.lastSeq, visible.takeRight(limit), more = false)
+        case HistoryPage.Before(seq) => HistoryRead(found.lastSeq, visible.filter(_.seq < seq).takeRight(limit), more = false)
+        case HistoryPage.After(seq) =>
+          val above = visible.filter(_.seq > seq)
+          HistoryRead(found.lastSeq, above.take(limit), more = above.size > limit)
+      }
     }
-    def roster(room: String, owner: Option[String]): Option[(Room, Vector[Participant])] = readable(room, owner).map(found => found -> participants(found.id))
+    def roster(room: String, reader: Reader): Option[(Room, Vector[Participant])] = readable(room, reader).map(found => found -> participants(found.id))
 
+    def absent(room: String, seenBefore: Instant, at: Instant): Int = {
+      val gone = participants(room).filter(p => p.active && p.lastSeenAt.exists(_.isBefore(seenBefore)))
+      gone.foreach(p => leave(p.id, at))
+      gone.size
+    }
     def expire(room: String, cutoff: Instant): Expired = {
       val (old, kept) = stored(room).partition { case (_, s) => s.message.createdAt.isBefore(cutoff) }
       val gone = state.participants.values.filter(p => p.room == room && p.leftAt.exists(_.isBefore(cutoff))).map(_.id).toSet
       state = state.copy(messages = state.messages.updated(room, kept), participants = state.participants.filterNot { case (id, _) => gone(id) })
-      Expired(old.size, gone.size)
+      Expired(old.size, gone.size, 0)
     }
   }
 }

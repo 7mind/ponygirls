@@ -19,11 +19,11 @@ trait PostContract { self: ContractBase =>
       Vector((1, Start, false), (2, Start, false), (3, Start.plusMillis(1500), false)))
     roster <- world.service.roster(Alice, MainRoom)
     _ = assertEquals(roster.room.lastSeq, 3)
-    stored <- world.history(Root)
-    _ = assertEquals(stored.map(m => (m.seq, m.kind, m.senderHandle, m.to.map(_.handle), m.body, m.replyTo, m.createdAt)), Vector(
-      (1, MessageKind.Chat, "alice/api", Vector.empty, "one", None, Start),
-      (2, MessageKind.Chat, "bob/reviewer", Vector.empty, "two", None, Start),
-      (3, MessageKind.Chat, "alice/api", Vector("bob/reviewer"), "three", None, Start.plusMillis(1500))))
+    stored <- world.all()
+    _ = assertEquals(stored.map(m => (m.seq, m.kind, m.actor, from(m), m.sender.map(_.kind), m.event, m.to.map(_.handle), m.body, m.replyTo, m.createdAt)), Vector(
+      (1, MessageKind.Chat, "alice", Some("alice/api"), Some(ParticipantKind.Agent), None, Vector.empty, "one", None, Start),
+      (2, MessageKind.Chat, "bob", Some("bob/reviewer"), Some(ParticipantKind.Agent), None, Vector.empty, "two", None, Start),
+      (3, MessageKind.Chat, "alice", Some("alice/api"), Some(ParticipantKind.Agent), None, Vector("bob/reviewer"), "three", None, Start.plusMillis(1500))))
   } yield () }
 
   check("a message carries its sender's self-description as it was when posted; a later attach changes the participant, not the message") { world =>
@@ -39,14 +39,14 @@ trait PostContract { self: ContractBase =>
       _ <- world.post(Bob, "pi:b1", "from bob")
       pulled <- world.pull(Bob, "pi:b1", after = 0)
       _ = assertEquals(pulled.messages.map(m => (m.seq, m.kind, m.agent)),
-        Vector((1, MessageKind.Chat, sonnet), (2, MessageKind.Chat, sonnet), (3, MessageKind.System, opus), (4, MessageKind.Chat, opus)))
+        Vector((1, MessageKind.Chat, Some(sonnet)), (2, MessageKind.Chat, Some(sonnet)), (3, MessageKind.System, Some(opus)), (4, MessageKind.Chat, Some(opus))))
       history <- world.history(Bob)
-      _ = assertEquals(history.map(_.agent), Vector(sonnet, sonnet, opus, opus, agentOf("pi:b1")))
+      _ = assertEquals(history.map(_.agent), Vector(sonnet, sonnet, opus, opus, agentOf("pi:b1")).map(Some(_)))
       alice <- world.participant(Bob, "alice/api")
-      _ = assertEquals(alice.participant.agent, opus)
+      _ = assertEquals(alice.participant.agent, Some(opus))
       afterRestart <- restarted(world)
-      again <- afterRestart.history(Root, before = Some(3))
-      _ = assertEquals(again.map(_.agent), Vector(sonnet, sonnet))
+      again <- afterRestart.read(Root, before = Some(3), othersDirect = true)
+      _ = assertEquals(again.messages.map(_.agent), Vector(Some(sonnet), Some(sonnet)))
     } yield ()
   }
 
@@ -128,17 +128,17 @@ trait PostContract { self: ContractBase =>
     _ <- world.attach(Alice, "pi:a1", "api")
     _ <- world.attach(Bob, "pi:b1", "reviewer", room = "other")
     refusals = List(
-      world.post(Bob, "pi:b1", "not attached here"), world.post(Bob, "pi:a1", "alice's key"), world.post(Root, "pi:a1", "administrator"),
+      world.post(Bob, "pi:b1", "not attached here"), world.post(Bob, "pi:a1", "alice's key"), world.post(RootToken, "pi:a1", "administrator's token"),
       world.post(Alice, "pi:a2", "another session"), world.post(Alice, "pi:a1", "unknown room", room = "nowhere"),
       world.post(Alice, "pi:a1", "another room", room = "other"))
     faults <- refusals.traverse(expectFault(_, FaultCode.Forbidden))
     _ = assertEquals(faults.map(_.message).distinct.size, 1)
-    pulls <- List(world.pull(Bob, "pi:b1", 0), world.pull(Bob, "pi:a1", 0), world.pull(Root, "pi:a1", 0), world.pull(Alice, "pi:a2", 0),
+    pulls <- List(world.pull(Bob, "pi:b1", 0), world.pull(Bob, "pi:a1", 0), world.pull(RootToken, "pi:a1", 0), world.pull(Alice, "pi:a2", 0),
       world.pull(Alice, "pi:a1", 0, room = "nowhere"), world.pull(Alice, "pi:a1", 0, waitMs = 1000, room = "nowhere")).traverse(expectFault(_, FaultCode.Forbidden))
     _ = assertEquals((faults ++ pulls).map(_.message).distinct.size, 1)
     _ <- expectFault(world.post(Alice, "bad key", "x"), FaultCode.Invalid)
     _ <- expectFault(world.post(Alice, "pi:a1", "x", room = "Bad Room"), FaultCode.Invalid)
-    stored <- world.history(Root)
+    stored <- world.all()
     _ = assertEquals(stored, Vector.empty)
     idle <- world.signals.rooms
     _ = assertEquals(idle, 0)
@@ -150,7 +150,7 @@ trait PostContract { self: ContractBase =>
     _ <- expectFault(world.post(Alice, "pi:a1", "to me", to = Vector("alice/api")), FaultCode.Invalid)
     _ <- expectFault(world.post(Alice, "pi:a1", "to both", to = Vector("bob/reviewer", "alice/api")), FaultCode.Invalid)
     _ <- List("bob", "bob/", "/reviewer", "bob/reviewer/x", "Bob/reviewer", "").traverse_(h => expectFault(world.post(Alice, "pi:a1", "x", to = Vector(h)), FaultCode.Invalid))
-    stored <- world.history(Root)
+    stored <- world.all()
     _ = assertEquals(stored, Vector.empty)
   } yield () }
 
@@ -168,7 +168,7 @@ trait PostContract { self: ContractBase =>
     _ <- expectFault(world.post(Carol, "pi:c1", "reply to a direct message of others", replyTo = Some(2)), FaultCode.Invalid)
     _ <- expectFault(world.post(Carol, "pi:c1", "reply to a message of another room", replyTo = Some(5)), FaultCode.Invalid)
     _ <- expectFault(world.post(Carol, "pi:c1", "reply to zero", replyTo = Some(0)), FaultCode.Invalid)
-    stored <- world.history(Root)
+    stored <- world.all()
     _ = assertEquals(stored.map(m => m.seq -> m.replyTo), Vector(1 -> None, 2 -> None, 3 -> Some(1), 4 -> Some(2)))
     delivered <- world.pull(Alice, "pi:a1", after = 2)
     _ = assertEquals(delivered.messages.map(m => m.seq -> m.replyTo), Vector(3 -> Some(1), 4 -> Some(2)))
@@ -183,7 +183,7 @@ trait PostContract { self: ContractBase =>
     _ = assertEquals(room.recipients.map(_.handle), Vector("bob/reviewer", "carol/worker", "alice/second"))
     direct <- world.post(Alice, "pi:a1", "to two", to = Vector("carol/worker", "alice/second", "carol/worker"))
     _ = assertEquals(direct.recipients.map(_.handle), Vector("carol/worker", "alice/second"))
-    stored <- world.history(Root)
+    stored <- world.all()
     _ = assertEquals(stored.last.to.map(_.handle), Vector("carol/worker", "alice/second"))
   } yield () }
 
