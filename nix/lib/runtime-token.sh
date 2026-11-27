@@ -21,6 +21,15 @@ if [[ -z "$token" ]]; then
   file="${file:-$default_file}"
   [[ -n "$file" ]] || reject 'missing credential'
   [[ -f "$file" && -r "$file" ]] || reject 'token file not readable'
+  # Judged by where the path leads, not its spelling: a file in the
+  # world-readable Nix store is no secret. The resolved path is then the one
+  # read, so the check and the read name the same file.
+  file="$(realpath -- "$file")" || reject 'token file path cannot be resolved'
+  store="${NIX_STORE_DIR:-/nix/store}"
+  if [[ -d "$store" ]]; then
+    store="$(realpath -- "$store")" || reject 'Nix store path cannot be resolved'
+  fi
+  [[ "$file" != "$store" && "$file" != "$store"/* ]] || reject 'token file resolves into the Nix store'
   size="$(wc -c < "$file" | tr -d '[:space:]')"
   [[ "$size" == 43 || "$size" == 44 ]] || reject 'token file must contain 43 bytes with at most one final LF'
   content="$(cat -- "$file"; printf x)"
