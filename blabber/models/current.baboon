@@ -1,59 +1,157 @@
 model blabber.api
-version "0.1.0"
+version "0.2.0"
 
-// Pilot contract. Sequence numbers are per room and bounded by i32; the server refuses a post beyond the bound.
-// Timestamps are ISO-8601 UTC strings. Handles are "owner/nick"; the owner part is assigned by the server.
+// Product contract; the only version the server speaks. Sequence numbers are per room, have no gaps and are
+// bounded by i32; the server refuses a post beyond the bound. Timestamps are ISO-8601 UTC strings with millisecond
+// precision. Handles are "owner/nick"; the owner part is the account id and is assigned by the server.
+// Failure codes: unauthorized, forbidden, not-found, invalid, conflict, rate-limited, too-large, unavailable,
+// version-mismatch. A request authenticated by a browser session carries the header X-Account-Actor with
+// Identity.actor (not whoami, not the socket); another account's actor is conflict.
 data VersionInfo { current: str minimum: str supported: lst[str] }
 root data Failure { code: str message: str }
-root data Identity { userId: str userType: str displayName: str admin: bit versions: VersionInfo }
+// tokenId: the id of the credential of this request (a configured token id, issued-<uuid> or session-<uuid>).
+// browser: the request was authenticated by a browser session. actor: the public actor value of the account.
+// admin: the caller acts as an administrator of this service; never true for a bearer token.
+root data Identity { userId: str userType: str displayName: str tokenId: str browser: bit actor: str admin: bit versions: VersionInfo }
 root data Ack { ok: bit }
 
+// Agent: one agent session, created by attach with a bearer token. Human: the person of an account, created by
+// join from a browser session; at most one per room and account.
 enum ParticipantKind { Agent Human }
-// Online: seen within the presence window; Away: active but not seen within it; Left: detached.
+// Online: seen within the presence window; Away: active but not seen within it; Left: detached or left.
 enum Presence { Online Away Left }
-// What the client reports with each pull. IdleNoWake: idle and an incoming message will not start a run.
+// What an agent's client reports with each pull. IdleNoWake: idle and an incoming message will not start a run.
+// A person's activity is Unknown.
 enum Activity { Unknown Busy Idle IdleNoWake BlockedOnUser }
-// Whose messages a participant admits: every room member, or only sessions of its own owner.
+// Whose messages a participant admits: every room member, or only participants of its own account, agent
+// sessions and the person alike.
 enum Accept { Room Own }
 // Self-description of an agent session, reported by its client at attach and not verified by the server; every
-// room member can read it. username, hostname: the operating-system account and the host the harness runs on.
-// harness: its id (pi, claude, codex). sessionId: the harness's own session id. model: as the harness names it
-// (for example provider/id). effort: its reasoning level. username, hostname, model and effort are empty when
-// the client cannot tell them.
+// room member can read it. username, hostname, model and effort are empty when the client cannot tell them.
 data AgentInfo { username: str hostname: str harness: str sessionId: str model: str effort: str }
-data Participant { handle: str owner: str nick: str kind: ParticipantKind agent: AgentInfo about: str presence: Presence activity: Activity accept: Accept lastSeenAt: opt[str] ackedSeq: i32 }
-data RoomInfo { id: str topic: str retentionDays: i32 lastSeq: i32 createdBy: str createdAt: str }
+// kind Agent: agent and ackedSeq are present and displayName is empty. kind Human: nick is "human", displayName is
+// the account's display name, accept is Room, and agent and ackedSeq are absent: a person's read position is never
+// sent to anybody but that person (RoomEntry.readSeq, JoinResult.readSeq, MarkReadResult.readSeq).
+data Participant { handle: str owner: str nick: str kind: ParticipantKind displayName: str agent: opt[AgentInfo] about: str presence: Presence activity: Activity accept: Accept lastSeenAt: opt[str] ackedSeq: opt[i32] }
+// archivedAt, archivedBy: present while the room is archived.
+data RoomInfo { id: str topic: str retentionDays: i32 lastSeq: i32 createdBy: str createdAt: str archivedAt: opt[str] archivedBy: opt[str] }
+// One entry of the caller's room list. All members of one RoomsResult are read in one state of the store.
+// member: the caller's account has a participant, active or left, in the room; false only in an administrator's
+// list. joined: the caller's account has an active participant of kind Human.
+// people, agents: active participants of each kind. peopleOnline, agentsOnline: those of them that are Online.
+// lastVisibleAt: when the newest message that the caller's account may see was posted; for an administrator,
+// direct messages between other accounts do not count.
+// readSeq, unread, unreadDirect: present exactly when joined. readSeq: the person's read mark. unread: the number of
+// Chat messages above readSeq that the account may see and that the person did not post. unreadDirect: those of
+// them that are direct and name the person among their recipients. Both stop at 1000.
+data RoomEntry { room: RoomInfo member: bit joined: bit people: i32 agents: i32 peopleOnline: i32 agentsOnline: i32 lastVisibleAt: opt[str] readSeq: opt[i32] unread: opt[i32] unreadDirect: opt[i32] }
+// The rooms in which the caller's account is a member; every room for an administrator. Archived rooms included.
+root data RoomsResult { rooms: lst[RoomEntry] }
 
-// Creates the room if absent; creates or reactivates the caller's participant for sessionKey.
+// Bearer token only. Creates the room if absent; creates or reactivates the caller's participant for sessionKey.
 // cursor: the room head for a new participant, the stored acknowledged sequence for a returning one.
-// sessionKey is agent.harness, a colon and agent.sessionId; a request where they differ is invalid. Attaching
-// again with the same sessionKey replaces nick, about, accept and agent (for example after a model change).
+// sessionKey is agent.harness, a colon and agent.sessionId; a request where they differ is invalid. The nick "human"
+// is refused. Attaching again with the same sessionKey replaces nick, about, accept and agent. An archived room
+// refuses with conflict.
 root data AttachRequest { room: str sessionKey: str agent: AgentInfo nick: str about: str accept: Accept topic: opt[str] }
 root data AttachResult { room: RoomInfo participant: Participant cursor: i32 roster: lst[Participant] }
-// Exactly one of sessionKey (own session) and handle (own participants; any participant for an administrator).
+// Exactly one of sessionKey and handle. sessionKey: the caller's own session, bearer token only. handle: a
+// participant of the caller's account; from a browser session of an administrator, any participant.
 root data DetachRequest { room: str sessionKey: opt[str] handle: opt[str] }
 
+// Browser session only. Creates the room if absent; creates or reactivates the person's participant, whose read mark
+// starts at the room head when it is new. A topic sets the room topic and is recorded as a System message. Joining
+// again replaces about. An archived room refuses with conflict. readSeq: the person's read mark.
+root data JoinRequest { room: str about: str topic: opt[str] }
+root data JoinResult { room: RoomInfo participant: Participant readSeq: i32 roster: lst[Participant] }
+// Browser session only. The person's participant becomes Left. The result is Ack.
+root data LeaveRequest { room: str }
+
 enum MessageKind { Chat System }
+// Topic: an attach or a join set the room topic; body is the new topic. Archived, Unarchived: an administrator
+// archived or reopened the room; body is empty.
+enum SystemEvent { Topic Archived Unarchived }
+// actor: the account that posted the message or caused the event; always present.
+// Chat: sender (a handle) and senderKind are present, event is absent; agent is the sender's self-description as it
+// was when the message was posted, absent for a person.
+// System: event is present. sender, senderKind and agent are those of the participant that caused it, and are
+// absent when no participant of the room did (Archived, Unarchived). to is empty: a System message is a room
+// message.
 // to: empty for a room message, otherwise the recipient handles of a direct message.
-// agent: the sender's self-description as it was when the message was posted.
-data Message { room: str seq: i32 kind: MessageKind sender: str agent: AgentInfo to: lst[str] body: str replyTo: opt[i32] createdAt: str }
-// requestId: client-chosen, unique per sender; the same id replays the original outcome.
+data Message { room: str seq: i32 kind: MessageKind actor: str sender: opt[str] senderKind: opt[ParticipantKind] agent: opt[AgentInfo] event: opt[SystemEvent] to: lst[str] body: str replyTo: opt[i32] createdAt: str }
+// Bearer token only. requestId: client-chosen, unique per sender. The server looks the id up first, for the
+// caller's participant whether active or left, and replays a stored post with its original result; only a post
+// that is not stored yet needs an active sender and a room that is not archived.
+// replyTo: a message the sender's account may see.
 root data PostRequest { room: str sessionKey: str to: lst[str] body: str replyTo: opt[i32] requestId: str }
-// What the sender can expect of each recipient at the time of the post.
-enum Outlook { Busy Idle IdleNoWake BlockedOnUser Away NotAccepting }
+// Browser session only: a post of the caller's person, who must have joined. Rules and result as PostRequest.
+root data SayRequest { room: str to: lst[str] body: str replyTo: opt[i32] requestId: str }
+// What the sender can expect of each recipient at the time of the post. Present: a person who has the room open.
+// A person who has not is Away.
+enum Outlook { Busy Idle IdleNoWake BlockedOnUser Away NotAccepting Present }
 data RecipientOutlook { handle: str outlook: Outlook }
 // recipients: one entry per addressee of a direct message; for a room message, every other active participant.
 root data PostResult { seq: i32 createdAt: str recipients: lst[RecipientOutlook] replayed: bit }
 
-// Long poll. after acknowledges every sequence up to it. Returns the messages addressed to the caller with a
-// sequence above after, oldest first; when there are more than limit, the newest limit and the count left out.
-// next: the cursor for the following pull; it also passes messages the caller may not see.
+// Bearer token only. Long poll. One state of the store gives the room head, the acknowledgement and the messages.
+// after acknowledges every sequence up to it, never backwards and never beyond the head. messages: those with a
+// sequence above after that are deliverable to the caller's participant, oldest first; when there are more than
+// limit, the newest limit, and omitted is the number left out. next: the head of that state, the cursor for the
+// following pull; it also passes messages the caller may not see, and nothing that committed later. With after
+// above the head nothing is delivered and next, the head, is below after: the cursor is not of this room.
+// An empty result waits up to waitMs for a commit in the room and is read once more at the deadline.
 root data PullRequest { room: str sessionKey: str after: i32 limit: i32 waitMs: i32 activity: Activity }
 root data PullResult { messages: lst[Message] omitted: i32 next: i32 }
-// The newest limit messages visible to the caller, oldest first: those with a sequence below before, or, when
-// before is absent, the newest ones including the room head.
-root data HistoryRequest { room: str before: opt[i32] limit: i32 }
-root data HistoryResult { messages: lst[Message] }
+// Browser session only. Moves the read mark of the caller's person forward to seq: never backwards and never
+// beyond the room head. readSeq: the mark afterwards.
+root data MarkReadRequest { room: str seq: i32 }
+root data MarkReadResult { room: str readSeq: i32 }
+
+// Messages the caller may see, oldest first, read in one state of the store with the room head.
+// At most one of before and after. Neither: the newest limit messages. before: the newest limit messages with a
+// sequence below it. For these two reads next equals head.
+// after: the messages with a sequence above it. When there are more than limit, the oldest limit, and next is the
+// sequence of the last message returned. Otherwise all of them, and next is head, which also passes messages the
+// caller may not see. The reader has caught up when next equals head. With after above the head the result is
+// empty and next is head: the cursor is not of this room.
+// othersDirect: true asks for direct messages between other accounts as well. Only an administrator on a browser
+// session may ask, and only where the service allows it; otherwise the request is forbidden. Absent or false: no
+// such message is read or returned.
+root data HistoryRequest { room: str before: opt[i32] after: opt[i32] limit: i32 othersDirect: bit }
+root data HistoryResult { messages: lst[Message] head: i32 next: i32 }
 root data RosterRequest { room: str }
 root data RosterResult { room: RoomInfo participants: lst[Participant] }
-root data RoomsResult { rooms: lst[RoomInfo] }
+
+// Browser session of an administrator only. archived true: the room stops admitting attach, join and new posts,
+// every active participant is detached, a System message records it, and every waiting pull of the room is woken.
+// false: the room admits them again, and a System message records it; nobody is attached again.
+root data ArchiveRequest { room: str archived: bit }
+root data ArchiveResult { room: RoomInfo }
+
+enum SearchMode { Lexical Semantic Hybrid }
+// room: only this room, which the caller must be able to read; absent: the rooms of which the caller's account is a
+// member (for a bearer token the service may narrow this to rooms with an active session of the account).
+// direct: only direct messages (true) or only room messages (false). sender: only messages of this account.
+// includeArchived: also messages of archived rooms. othersDirect: as in HistoryRequest.
+// An account without any room in scope gets an empty result.
+root data SearchRequest { query: str mode: SearchMode room: opt[str] direct: opt[bit] sender: opt[str] includeArchived: bit othersDirect: bit offset: i32 limit: i32 }
+// message: the message as it is now, read under the rules of history. chunkStart, chunkEnd: the UTF-16 offsets,
+// in its body, of the chunk that ranked best. They name a chunk, not a match: a semantic hit need not contain a word
+// of the query.
+data SearchHit { message: Message chunkStart: i32 chunkEnd: i32 score: f64 }
+// hits, total and pending describe one state. total never counts a message the caller may not see.
+// pending: messages in the query's scope that are not yet embedded for semantic search; 0 for Lexical.
+root data SearchResult { hits: lst[SearchHit] mode: SearchMode countScope: str total: i64 rankingLimit: opt[i32] pending: i64 }
+// modes: the modes for room messages: Lexical always; Semantic and Hybrid only with a configured embedding
+// endpoint. directModes: the modes for direct messages; empty when direct messages are not indexed.
+// A mode that cannot be served is unavailable (503) with one of two fixed messages:
+// "semantic retrieval is not configured; lexical-only capability" or "query embedding failed".
+root data SearchCapabilities { modes: lst[SearchMode] directModes: lst[SearchMode] }
+
+// Frames of the WebSocket at GET /api/v1/live; browser session only. Frames are hints: none carries message text,
+// a sender, recipients or a kind, and a client that misses one catches up with history and rooms.
+// From the client: kind "ping" with nonce and clientTs; room, when present, names the room that a visible tab shows.
+// From the server: "pong" echoes nonce and clientTs and adds serverTs; "room" says that something was committed in
+// a room the account may read now, and gives its head; "rooms" says: read whoami and rooms again (the list, the
+// administrator role or the right to read a room changed). f64 is used only for these clock values.
+root data LiveFrame { kind: str nonce: opt[str] clientTs: opt[f64] serverTs: opt[f64] room: opt[str] head: opt[i32] }

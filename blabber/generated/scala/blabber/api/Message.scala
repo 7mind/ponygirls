@@ -7,8 +7,11 @@ package blabber.api {
     room: String,
     seq: Int,
     kind: MessageKind,
-    sender: String,
-    agent: AgentInfo,
+    actor: String,
+    sender: Option[String],
+    senderKind: Option[ParticipantKind],
+    agent: Option[AgentInfo],
+    event: Option[SystemEvent],
     to: List[String],
     body: String,
     replyTo: Option[Int],
@@ -23,14 +26,14 @@ package blabber.api {
   }
   
   object Message {
-    def baboonDomainVersion: String = "0.1.0"
+    def baboonDomainVersion: String = "0.2.0"
     def baboonDomainIdentifier: String = "blabber.api"
     def baboonTypeIdentifier: String = "blabber.api/:#Message"
-    private lazy val _baboonSameInVersions: List[String] = List("0.1.0")
+    private lazy val _baboonSameInVersions: List[String] = List("0.2.0")
     def baboonSameInVersions: List[String] = _baboonSameInVersions
-    private lazy val _baboonForwardReadable: Map[String, String] = Map("0.1.0" -> "identical")
+    private lazy val _baboonForwardReadable: Map[String, String] = Map("0.2.0" -> "identical")
     def baboonForwardReadable: Map[String, String] = _baboonForwardReadable
-    private lazy val _baboonMinReaderVersions: Map[String, String] = Map("json-additive" -> "0.1.0", "prefix-compact" -> "0.1.0", "prefix-any-mode" -> "0.1.0", "identical" -> "0.1.0")
+    private lazy val _baboonMinReaderVersions: Map[String, String] = Map("json-additive" -> "0.2.0", "prefix-compact" -> "0.2.0", "prefix-any-mode" -> "0.2.0", "identical" -> "0.2.0")
     def baboonMinReaderVersions: Map[String, String] = _baboonMinReaderVersions
     def codecJson: BaboonJsonCodec[Message] = Message_JsonCodec.instance
   }
@@ -45,8 +48,11 @@ package blabber.api {
         "room" -> Json.fromString(value.room),
         "seq" -> Json.fromInt(value.seq),
         "kind" -> MessageKind_JsonCodec.instance.encode(ctx, value.kind),
-        "sender" -> Json.fromString(value.sender),
-        "agent" -> AgentInfo_JsonCodec.instance.encode(ctx, value.agent),
+        "actor" -> Json.fromString(value.actor),
+        "sender" -> value.sender.map(v => Json.fromString(v)).getOrElse(Json.Null),
+        "senderKind" -> value.senderKind.map(v => ParticipantKind_JsonCodec.instance.encode(ctx, v)).getOrElse(Json.Null),
+        "agent" -> value.agent.map(v => AgentInfo_JsonCodec.instance.encode(ctx, v)).getOrElse(Json.Null),
+        "event" -> value.event.map(v => SystemEvent_JsonCodec.instance.encode(ctx, v)).getOrElse(Json.Null),
         "to" -> Json.fromValues(value.to.map(e => Json.fromString(e))),
         "body" -> Json.fromString(value.body),
         "replyTo" -> value.replyTo.map(v => Json.fromInt(v)).getOrElse(Json.Null),
@@ -64,13 +70,16 @@ package blabber.api {
             room <- getField(jsonObject, "room").flatMap(v => decodeString(v.hcursor))
             seq <- getField(jsonObject, "seq").flatMap(v => BaboonJsonCodec.decodeInt(v.hcursor))
             kind <- getField(jsonObject, "kind").flatMap(v => MessageKind_JsonCodec.circeDecoder(v.hcursor))
-            sender <- getField(jsonObject, "sender").flatMap(v => decodeString(v.hcursor))
-            agent <- getField(jsonObject, "agent").flatMap(v => AgentInfo_JsonCodec.circeDecoder(v.hcursor))
+            actor <- getField(jsonObject, "actor").flatMap(v => decodeString(v.hcursor))
+            sender <- getField(jsonObject, "sender").flatMap(v => decodeOption(decodeString)(v.hcursor))
+            senderKind <- getField(jsonObject, "senderKind").flatMap(v => decodeOption(ParticipantKind_JsonCodec.circeDecoder)(v.hcursor))
+            agent <- getField(jsonObject, "agent").flatMap(v => decodeOption(AgentInfo_JsonCodec.circeDecoder)(v.hcursor))
+            event <- getField(jsonObject, "event").flatMap(v => decodeOption(SystemEvent_JsonCodec.circeDecoder)(v.hcursor))
             to <- getField(jsonObject, "to").flatMap(v => decodeList(decodeString)(v.hcursor))
             body <- getField(jsonObject, "body").flatMap(v => decodeString(v.hcursor))
             replyTo <- getField(jsonObject, "replyTo").flatMap(v => decodeOption(BaboonJsonCodec.decodeInt)(v.hcursor))
             createdAt <- getField(jsonObject, "createdAt").flatMap(v => decodeString(v.hcursor))
-          } yield Message(room,seq,kind,sender,agent,to,body,replyTo,createdAt)
+          } yield Message(room,seq,kind,actor,sender,senderKind,agent,event,to,body,replyTo,createdAt)
         case _ => Left(new IllegalArgumentException("Cannot decode $wire to Message: object expected"))
       }
     }
