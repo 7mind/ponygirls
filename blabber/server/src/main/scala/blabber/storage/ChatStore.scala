@@ -57,8 +57,9 @@ trait ChatTransaction {
   def reattach(id: Long, nick: String, agent: AgentInfo, about: String, accept: Accept, activity: Activity, seenAt: Instant): Unit
   def leave(id: Long, at: Instant): Unit
   /** Records a pull of an active participant: it acknowledges `after`, never backwards and never beyond the head of
-    * its room. False when the participant is not active (any more). */
-  def seen(id: Long, after: Int, at: Instant, activity: Activity): Boolean
+    * its room. The participant as it is after that, and as it stays until the transaction ends (nothing else can
+    * change it meanwhile); empty when it is not active (any more). */
+  def seen(id: Long, after: Int, at: Instant, activity: Activity): Option[Participant]
 
   def message(room: String, seq: Int): Option[Message]
   def postByRequest(senderId: Long, requestId: String): Option[StoredPost]
@@ -69,8 +70,11 @@ trait ChatTransaction {
     * [[Message.deliverableTo]] the participant. Empty when the room is gone. */
   def pending(participant: Participant, after: Int, limit: Int): Option[Pending]
   /** The newest `limit` messages with `seq < before` (no upper bound when empty), oldest first: all of them when
-    * `owner` is empty, otherwise those [[Message.visibleToAccount]]. */
-  def history(room: String, owner: Option[String], before: Option[Int], limit: Int): Vector[Message]
+    * `owner` is empty, otherwise those [[Message.visibleToAccount]]. Empty when the room does not exist or, with an
+    * `owner`, holds no participant (active or left) of that owner: membership and messages are one state of the store. */
+  def history(room: String, owner: Option[String], before: Option[Int], limit: Int): Option[Vector[Message]]
+  /** The room and its participants in creation order, under the same condition and as one state of the store. */
+  def roster(room: String, owner: Option[String]): Option[(Room, Vector[Participant])]
 
   /** Deletes the room's messages created before `cutoff` and its participants that left before `cutoff`. A remaining
     * message keeps the owner, handle and agent of a sender or recipient that is deleted. */

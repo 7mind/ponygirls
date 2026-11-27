@@ -227,9 +227,61 @@ final class PostgresSemanticsSuite extends ChatSuite {
         assert(Set(whole, Vector.empty).contains(pulled.messages.map(m => m.body -> m.to.map(_.handle))), pulled.toString)
         assertEquals((pulled.omitted, pulled.next), (0, 2))
       }
-      // Retention ran inside the read in at least three cases of each kind, and both outcomes occurred.
-      _ = assert(histories.count(_._2) >= 3 && pulls.count(_._2) >= 3, (histories.map(_._2), pulls.map(_._2)).toString)
-      _ = assertEquals((histories.map(_._1.size).toSet, pulls.map(_._1.messages.size).toSet), (Set(0, 2), Set(0, 2)))
+      // Retention ran inside every statement boundary there is: a history read is one statement, a pull three, and
+      // the pull saw both outcomes.
+      _ = assertEquals((histories.map(_._2), pulls.map(_._2)), (List(true, false, false, false, false), List(true, true, true, false, false)))
+      _ = assertEquals((histories.map(_._1.size).toSet, pulls.map(_._1.messages.size)), (Set(2), List(0, 0, 2, 2, 2)))
+    } yield ()
+  }
+
+  check("a pull applies what its participant accepts now: an attach that restricts it and a post of another owner, both after the pull found its participant, deliver nothing") { (world, database) =>
+    val elsewhere = World.create(new PostgresChatStore(database), limits)
+    for {
+      _ <- world.attach(Alice, "pi:a1", "api")
+      _ <- world.attach(Bob, "pi:b1", "reviewer")
+      other <- elsewhere
+      // After the pull's first statement, which finds the participant: it now accepts its own owner only, and then
+      // another owner's session writes to it.
+      store = new InterleavedStore(database, 1, () => {
+        (other.attach(Bob, "pi:b1", "reviewer", accept = Accept.Own) *> other.post(Alice, "pi:a1", "after the restriction", to = Vector("bob/reviewer"))).unsafeRunSync(); ()
+      })
+      reader <- World.create(store, limits)
+      pulled <- reader.pull(Bob, "pi:b1", after = 0)
+      _ = assertEquals((pulled.messages, pulled.omitted, pulled.next, store.executed.get), (Vector.empty, 0, 1, 3))
+      bob <- world.participant(Alice, "bob/reviewer")
+      _ = assertEquals(bob.participant.accept, Accept.Own)
+    } yield ()
+  }
+
+  check("membership is read with what it protects: an account that retention removes from a room during its read sees the room as it was, or nothing, never what came after") { (world, database) =>
+    val plain = new PostgresChatStore(database)
+    val elsewhere = World.create(plain, limits)
+    /** Bob has left `room`; `read` runs with retention removing him, a post and a join after its `nth` statement. */
+    def interleaved[A](room: String, nth: Int)(read: World => IO[A]): IO[(Either[Throwable, A], Boolean)] = for {
+      _ <- world.attach(Alice, "pi:a1", "api", room = room)
+      _ <- world.attach(Bob, "pi:b1", "reviewer", room = room)
+      _ <- world.post(Alice, "pi:a1", "while bob was a member", room = room)
+      _ <- world.detachSession(Bob, "pi:b1", room = room)
+      other <- elsewhere
+      store = new InterleavedStore(database, nth, () => {
+        (plain.transaction(_.expire(room, Start.plusSeconds(86400))) *> other.post(Alice, "pi:a1", "after bob's access ended", room = room) *>
+          other.attach(Carol, "pi:c1", "late", room = room)).unsafeRunSync(); ()
+      })
+      reader <- World.create(store, limits)
+      result <- read(reader).attempt
+    } yield (result, store.executed.get >= nth)
+    def notFound(result: Either[Throwable, Any]): Boolean = result.left.exists { case fault: Fault => fault.code == FaultCode.NotFound; case _ => false }
+    for {
+      histories <- (1 to 3).toList.traverse(nth => interleaved(s"history-$nth", nth)(_.history(Bob, room = s"history-$nth")))
+      rosters <- (1 to 3).toList.traverse(nth => interleaved(s"roster-$nth", nth)(_.service.roster(Bob, s"roster-$nth")))
+      _ = histories.foreach { case (result, _) => assert(notFound(result) || result.map(_.map(_.body)) == Right(Vector("while bob was a member")), result.toString) }
+      _ = rosters.foreach { case (result, _) =>
+        assert(notFound(result) || result.map(r => (r.room.lastSeq, r.participants.map(_.participant.handle.text))) == Right((1, Vector("alice/api", "bob/reviewer"))), result.toString)
+      }
+      _ = assertEquals((histories.map(_._2), rosters.map(_._2)), (List(true, false, false), List(true, false, false)))
+      // Afterwards Bob's account is no member: both reads are refused as for a room that does not exist.
+      refused <- List(world.history(Bob, room = "history-1").attempt, world.service.roster(Bob, "roster-1").attempt).sequence
+      _ = assert(refused.forall(notFound), refused.toString)
     } yield ()
   }
 

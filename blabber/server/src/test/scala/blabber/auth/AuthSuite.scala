@@ -72,6 +72,24 @@ final class AuthSuite extends munit.FunSuite {
     refused("unreadable credential file")(AuthConfig(Vector(user("alice", Vector(TokenConfig("t", credentials.directory.resolve("absent").toString))))))
   }
 
+  test("a digest file is a regular file: a FIFO, a directory and an oversized file are refused without being read, a symbolic link to a digest is followed") {
+    val digest = credentials.digestHex(aliceToken)
+    def configured(path: String) = AuthConfig(Vector(user("alice", Vector(TokenConfig("t", path)))))
+    val fifo = credentials.directory.resolve("fifo")
+    assertEquals(new ProcessBuilder("mkfifo", fifo.toString).inheritIO().start().waitFor(), 0)
+    // Opening a FIFO that nobody writes to blocks: the refusal has to come before the open. Should it not, the reader
+    // is released by the writer opened below and the case fails on the missing refusal.
+    val outcome = scala.concurrent.Future(scala.util.Try(Auth.load(configured(fifo.toString))))(scala.concurrent.ExecutionContext.global)
+    val refusal = try scala.concurrent.Await.result(outcome, scala.concurrent.duration.Duration(10, "s")) finally new java.io.RandomAccessFile(fifo.toFile, "rw").close()
+    assertEquals(refusal.failed.toOption.collect { case fault: ConfigFault => fault.message }, Some("unreadable credential file"))
+    refused("unreadable credential file")(configured(credentials.directory.toString))
+    refused("unreadable credential file")(configured(credentials.file("oversized", digest + "\n" + " " * Tokens.MaxDigestFileBytes)))
+    refused("unreadable credential file")(configured("relative/path.sha256"))
+    val target = credentials.file("linked-target", digest + "\n")
+    val link = java.nio.file.Files.createSymbolicLink(credentials.directory.resolve("link.sha256"), java.nio.file.Path.of(target))
+    assertEquals(Auth.load(configured(link.toString)).authenticate(Vector("Bearer " + aliceToken)).userId, "alice")
+  }
+
   test("user ids are owner parts of handles; ids, token ids and tokens are unique") {
     val token = credentials.tokenConfig("shared", credentials.token())
     List("Alice", "", "a/b", "-a", "a" * 33, "a b").foreach(id => refused("invalid user id")(AuthConfig(Vector(user(id, Vector.empty)))))

@@ -9,6 +9,20 @@ import cats.syntax.all.*
 import java.util.concurrent.atomic.AtomicBoolean
 import scala.concurrent.duration.*
 
+/** While `failing` is set, lets the work of a transaction end and then rolls the transaction back with an error: for
+  * the caller a commit that failed, here one that certainly stored nothing. */
+private final class RollingBackStore(underlying: ChatStore, failing: AtomicBoolean) extends ChatStore {
+  def transaction[A](work: ChatTransaction => A): IO[A] = underlying.transaction { transaction =>
+    val result = work(transaction)
+    if (failing.get) throw new IllegalStateException("synthetic commit failure, rolled back") else result
+  }
+}
+/** While `failing` is set, commits a transaction and then reports an error: a commit whose answer was lost. */
+private final class LostAnswerStore(underlying: ChatStore, failing: AtomicBoolean) extends ChatStore {
+  def transaction[A](work: ChatTransaction => A): IO[A] =
+    underlying.transaction(work).flatMap(result => if (failing.get) IO.raiseError(new IllegalStateException("synthetic lost commit answer")) else IO.pure(result))
+}
+
 /** Fails the storing of a message while `failing` is set, after every check of the service has passed. */
 private final class RefusingStore(underlying: ChatStore, failing: AtomicBoolean) extends ChatStore {
   def transaction[A](work: ChatTransaction => A): IO[A] = underlying.transaction(transaction => work(new ForwardingTransaction(transaction) {
@@ -130,6 +144,59 @@ trait LimitsContract { self: ContractBase =>
     _ <- world.service.sweep
     _ = assertEquals(world.limiter.participants, 1)
   } yield () }
+
+  check("a detach that is rolled back drops nothing of the participant's count") { world =>
+    val failing = new AtomicBoolean(false)
+    World.create(new RollingBackStore(world.store, failing), limits.copy(postsPerMinute = 2)).flatMap { failed => for {
+      _ <- failed.attach(Alice, "pi:a1", "api")
+      _ <- failed.post(Alice, "pi:a1", "same words")
+      _ = failing.set(true)
+      lost <- failed.detachSession(Alice, "pi:a1").attempt
+      _ = assert(lost.left.exists(_.isInstanceOf[IllegalStateException]), lost.toString)
+      _ = failing.set(false)
+      still <- failed.participant(Alice, "alice/api")
+      _ = assertEquals((still.presence, failed.limiter.participants), (Presence.Online, 1))
+      _ <- expectFault(failed.post(Alice, "pi:a1", "same words"), FaultCode.Conflict)
+      _ <- failed.post(Alice, "pi:a1", "other words")
+      _ <- expectFault(failed.post(Alice, "pi:a1", "third words"), FaultCode.RateLimited)
+    } yield () }
+  }
+
+  check("a post whose commit succeeded and whose answer was lost stays counted, and its retry is the replay") { world =>
+    val failing = new AtomicBoolean(false)
+    World.create(new LostAnswerStore(world.store, failing), limits.copy(postsPerMinute = 2)).flatMap { lossy => for {
+      _ <- lossy.attach(Alice, "pi:a1", "api")
+      _ = failing.set(true)
+      lost <- lossy.post(Alice, "pi:a1", "same words", requestId = "call-1").attempt
+      _ = assert(lost.left.exists(_.isInstanceOf[IllegalStateException]), lost.toString)
+      _ = failing.set(false)
+      _ <- expectFault(lossy.post(Alice, "pi:a1", "same words", requestId = "call-2"), FaultCode.Conflict)
+      retried <- lossy.post(Alice, "pi:a1", "same words", requestId = "call-1")
+      _ = assertEquals((retried.seq, retried.replayed), (1, true))
+      _ <- lossy.post(Alice, "pi:a1", "other words")
+      _ <- expectFault(lossy.post(Alice, "pi:a1", "third words"), FaultCode.RateLimited)
+      stored <- lossy.history(Alice)
+      _ = assertEquals(bodies(stored), Vector("same words", "other words"))
+    } yield () }
+  }
+
+  check("a post whose commit failed without storing it stays counted once: its retry is admitted on that count and stored") { world =>
+    val failing = new AtomicBoolean(false)
+    World.create(new RollingBackStore(world.store, failing), limits.copy(postsPerMinute = 2)).flatMap { failed => for {
+      _ <- failed.attach(Alice, "pi:a1", "api")
+      _ = failing.set(true)
+      lost <- failed.post(Alice, "pi:a1", "same words", requestId = "call-1").attempt
+      _ = assert(lost.left.exists(_.isInstanceOf[IllegalStateException]), lost.toString)
+      _ = failing.set(false)
+      // The outcome was unknown to the service: the body stays counted against another request.
+      _ <- expectFault(failed.post(Alice, "pi:a1", "same words", requestId = "call-2"), FaultCode.Conflict)
+      retried <- failed.post(Alice, "pi:a1", "same words", requestId = "call-1")
+      _ = assertEquals((retried.seq, retried.replayed), (1, false))
+      // One count for both attempts: one more post fits the minute, a third does not.
+      _ <- failed.post(Alice, "pi:a1", "other words")
+      _ <- expectFault(failed.post(Alice, "pi:a1", "third words"), FaultCode.RateLimited)
+    } yield () }
+  }
 
   check("a participant that does not fit the limiter is refused as rate-limited until another participant's windows have passed") { world =>
     World.create(world.store, world.store, limits, limiterCapacity = 2).flatMap { small => for {

@@ -91,6 +91,40 @@ final class EmberSuite extends ChatSuite {
     _ <- eventually("the connection is forgotten")(server.routes.connections.count.map(_ == others))
   } yield () }
 
+  check("a client that disconnects after its next request was read ahead leaves no waiter behind either") { server => for {
+    _ <- server.post("attach", Accounts.Bob, attach("pi:b1", "reviewer"))
+    others <- server.routes.connections.count
+    socket <- connect(server)
+    _ <- write(socket, request("pull", Accounts.Bob, pull(25000)))
+    _ <- eventually("the pull waits")((server.routes.world.signals.subscribers("deploy-sync"), server.routes.world.time.sleepers).mapN((subscribers, timers) => subscribers == 1 && timers.size == 1))
+    // Two pipelined requests, sent apart: the watch has read them and still reads.
+    next = request("roster", Accounts.Bob, """{"room":"deploy-sync"}""")
+    _ <- write(socket, next)
+    _ <- eventually("the first request is read ahead")(server.routes.connections.readAhead.map(_ == next.length))
+    _ <- write(socket, next)
+    _ <- eventually("the second request is read ahead")(server.routes.connections.readAhead.map(_ == 2 * next.length))
+    waiting <- (server.routes.world.signals.subscribers("deploy-sync"), server.routes.world.time.sleepers.map(_.size)).tupled
+    _ = assertEquals(waiting, (1, 1))
+    _ <- IO.blocking(socket.close())
+    _ <- eventually("the waiter is gone")((server.routes.world.signals.rooms, server.routes.world.time.sleepers).mapN((rooms, timers) => rooms == 0 && timers.isEmpty))
+    now <- server.routes.world.time.now
+    _ = assertEquals(now, Fixtures.Start)
+    _ <- eventually("the connection is forgotten")(server.routes.connections.count.map(_ == others))
+  } yield () }
+
+  check("read-ahead is bounded: a client that keeps sending while its poll waits is not buffered beyond the bound") { server => for {
+    _ <- server.post("attach", Accounts.Bob, attach("pi:b1", "reviewer"))
+    socket <- connect(server)
+    _ <- write(socket, request("pull", Accounts.Bob, pull(25000)))
+    _ <- eventually("the pull waits")(server.routes.world.signals.subscribers("deploy-sync").map(_ == 1))
+    // Twice the bound, sent from a thread of its own: the server stops reading at the bound and the rest waits in the socket.
+    sender <- IO.blocking(try socket.getOutputStream.write(new Array[Byte](2 * Connections.ReadAheadBytes)) catch { case _: java.io.IOException => () }).start
+    // At the bound the watch stops: nothing reads the socket any more, so nothing more can be held.
+    _ <- eventually("the watch has stopped at the bound")((server.routes.connections.readAhead, server.routes.connections.watching).mapN((bytes, watches) =>
+      bytes == Connections.ReadAheadBytes && watches == 0))
+    _ <- IO.blocking(socket.close()) *> sender.joinWithNever
+  } yield () }
+
   check("a connection whose long poll was answered serves its next requests, also one sent while the poll was waiting") { server => for {
     _ <- server.post("attach", Accounts.Alice, attach("pi:a1", "api"))
     _ <- server.post("attach", Accounts.Bob, attach("pi:b1", "reviewer"))

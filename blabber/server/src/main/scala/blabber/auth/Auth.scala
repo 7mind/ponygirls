@@ -2,7 +2,8 @@ package blabber.auth
 
 import blabber.domain.{ConfigFault, Fault, ParticipantKind, Principal, Syntax}
 import java.nio.charset.StandardCharsets
-import java.nio.file.{Files, Path}
+import java.nio.file.Path
+import ponygirls.runtime.{BoundedSecretFile, RuntimeFailure}
 import java.security.MessageDigest
 import java.util.Base64
 
@@ -15,21 +16,21 @@ final case class AuthConfig(users: Vector[UserConfig])
 object Tokens {
   val TokenChars = 43
   val DigestChars = 64
+  /** A larger file is unreadable; a file up to this size with other content is malformed. */
+  val MaxDigestFileBytes = 1024
   private val encoder = Base64.getUrlEncoder.withoutPadding()
   def canonical(token: String): Boolean = token.matches("[A-Za-z0-9_-]{43}") && (try {
     val bytes = Base64.getUrlDecoder.decode(token)
     bytes.length == 32 && encoder.encodeToString(bytes) == token
   } catch { case _: IllegalArgumentException => false })
   def digest(token: String): Array[Byte] = MessageDigest.getInstance("SHA-256").digest(token.getBytes(StandardCharsets.US_ASCII))
-  /** The digest file: 64 lowercase hex characters and at most one line feed. Reads at most that plus one byte. */
+  /** The digest file: 64 lowercase hex characters and at most one line feed. Read by the shared runtime's bounded
+    * secret reader: an absolute path, managed symbolic links resolved, a regular file only (a FIFO or a device is
+    * refused before it is opened), a bounded number of bytes. */
   def readDigest(path: String): Array[Byte] = {
-    val raw = try {
-      val input = Files.newInputStream(Path.of(path))
-      try input.readNBytes(DigestChars + 2) finally input.close()
-    } catch { case _: Exception => throw ConfigFault("unreadable credential file") }
-    val body = if (raw.lastOption.contains('\n'.toByte)) raw.dropRight(1) else raw
-    val text = new String(body, StandardCharsets.US_ASCII)
-    if (body.length != DigestChars || !text.matches("[0-9a-f]{64}")) throw ConfigFault("malformed credential file")
+    val raw = try BoundedSecretFile.read(Path.of(path), MaxDigestFileBytes) catch { case _: RuntimeFailure => throw ConfigFault("unreadable credential file") }
+    val text = raw.stripSuffix("\n")
+    if (!text.matches("[0-9a-f]{64}")) throw ConfigFault("malformed credential file")
     java.util.HexFormat.of().parseHex(text)
   }
 }
