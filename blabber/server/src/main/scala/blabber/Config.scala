@@ -23,20 +23,14 @@ final case class Config(
 )
 
 /** Every member is required and no other member is accepted; the only optional ones are those the shared database
-  * runtime defines (`database.limits.startWaitMs`, `requestConnections`, `backgroundConnections`). A failure names the
-  * member, never a value. */
+  * runtime defines (`database.limits.startWaitMs`, `requestConnections`, `backgroundConnections`). Credential files
+  * are named by absolute paths. A failure names the member, never a value. */
 object Config {
   private val MaxConfigBytes = 1024 * 1024
   /** A pull must end before Ember's idle timeout (60 s by default) closes its connection. */
   val MaxPullWait: FiniteDuration = 50.seconds
 
   private def fail(member: String): Nothing = throw ConfigFault("invalid configuration: " + member)
-  private def expand(raw: String): String = {
-    val prefix = "$CREDENTIALS_DIRECTORY/"
-    if (!raw.startsWith(prefix)) raw
-    else sys.env.get("CREDENTIALS_DIRECTORY").fold(fail("CREDENTIALS_DIRECTORY"))(_ + "/" + raw.drop(prefix.length))
-  }
-
   /** One object of the configuration; `path` names it in failures. */
   private final class Section(cursor: HCursor, path: String, required: Set[String], optional: Set[String]) {
     private val keys = cursor.keys.fold(fail(path))(_.toSet)
@@ -46,6 +40,11 @@ object Config {
     private def get[A: Decoder](key: String): A = cursor.get[A](key).getOrElse(fail(path + key))
     def string(key: String): String = get[String](key)
     def boolean(key: String): Boolean = get[Boolean](key)
+    def absolutePath(key: String): String = {
+      val value = string(key)
+      if (!value.startsWith("/")) fail(path + key)
+      value
+    }
     def int(key: String, min: Int, max: Int): Int = {
       if (!cursor.downField(key).focus.exists(_.isNumber)) fail(path + key)
       val value = get[Int](key)
@@ -76,7 +75,7 @@ object Config {
     val l = d.section("limits", Set("maxConnections", "maxQueued", "queueTimeoutMs", "connectTimeoutMs", "statementTimeoutMs", "lockTimeoutMs",
       "idleTransactionTimeoutMs", "socketTimeoutMs"), Set("startWaitMs", "requestConnections", "backgroundConnections"))
     val hour = 3600000
-    val database = JdbcConfig(d.string("jdbcUrl"), d.string("user"), Path.of(expand(d.string("passwordFile"))), JdbcLimits(
+    val database = JdbcConfig(d.string("jdbcUrl"), d.string("user"), Path.of(d.string("passwordFile")), JdbcLimits(
       l.int("maxConnections", 1, 1024), l.int("maxQueued", 0, 65536), l.millis("queueTimeoutMs", 1, 600000), l.millis("connectTimeoutMs", 1, hour),
       l.millis("statementTimeoutMs", 1, hour), l.millis("lockTimeoutMs", 1, hour), l.millis("idleTransactionTimeoutMs", 1, hour), l.millis("socketTimeoutMs", 1, hour)))
     try database.validate() catch { case _: IllegalArgumentException | _: ponygirls.runtime.RuntimeFailure => fail("database") }
@@ -87,7 +86,7 @@ object Config {
     val users = root.section("auth", Set("users"), Set.empty).sections("users", Set("id", "type", "displayName", "admin", "enabled", "tokens")).map { u =>
       val kind = ParticipantKind.values.find(_.wire == u.string("type")).getOrElse(fail("auth.users.type"))
       UserConfig(u.string("id"), kind, u.string("displayName"), u.boolean("admin"), u.boolean("enabled"),
-        u.sections("tokens", Set("id", "hashFile")).map(t => TokenConfig(t.string("id"), expand(t.string("hashFile")))))
+        u.sections("tokens", Set("id", "hashFile")).map(t => TokenConfig(t.string("id"), t.absolutePath("hashFile"))))
     }
 
     val m = root.section("limits", Set("bodyBytes", "recipients", "participantsPerRoom", "postsPerMinute", "duplicateWindowMs", "pullMaxWaitMs",
