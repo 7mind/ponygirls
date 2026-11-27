@@ -1,20 +1,21 @@
 import {type BaboonGeneratedLatest} from '../../BaboonSharedRuntime.js'
 import {BaboonCodecContext, Lazy} from '../../BaboonSharedRuntime.js'
 import {Accept, Accept_JsonCodec} from './Accept.js'
+import {AgentInfo, AgentInfo_JsonCodec} from './AgentInfo.js'
 
 export class AttachRequest implements BaboonGeneratedLatest {
     private readonly _room: string;
     private readonly _sessionKey: string;
-    private readonly _harness: string;
+    private readonly _agent: AgentInfo;
     private readonly _nick: string;
     private readonly _about: string;
     private readonly _accept: Accept;
     private readonly _topic: string | undefined;
 
-    constructor(room: string, sessionKey: string, harness: string, nick: string, about: string, accept: Accept, topic: string | undefined) {
+    constructor(room: string, sessionKey: string, agent: AgentInfo, nick: string, about: string, accept: Accept, topic: string | undefined) {
         this._room = room
         this._sessionKey = sessionKey
-        this._harness = harness
+        this._agent = agent
         this._nick = nick
         this._about = about
         this._accept = accept
@@ -27,8 +28,8 @@ export class AttachRequest implements BaboonGeneratedLatest {
     public get sessionKey(): string {
         return this._sessionKey;
     }
-    public get harness(): string {
-        return this._harness;
+    public get agent(): AgentInfo {
+        return this._agent;
     }
     public get nick(): string {
         return this._nick;
@@ -47,7 +48,7 @@ export class AttachRequest implements BaboonGeneratedLatest {
         return {
             room: this._room,
             sessionKey: this._sessionKey,
-            harness: this._harness,
+            agent: this._agent,
             nick: this._nick,
             about: this._about,
             accept: this._accept,
@@ -55,11 +56,11 @@ export class AttachRequest implements BaboonGeneratedLatest {
         };
     }
 
-    public with(overrides: {room?: string; sessionKey?: string; harness?: string; nick?: string; about?: string; accept?: Accept; topic?: string | undefined}): AttachRequest {
+    public with(overrides: {room?: string; sessionKey?: string; agent?: AgentInfo; nick?: string; about?: string; accept?: Accept; topic?: string | undefined}): AttachRequest {
         return new AttachRequest(
             'room' in overrides ? overrides.room! : this._room,
             'sessionKey' in overrides ? overrides.sessionKey! : this._sessionKey,
-            'harness' in overrides ? overrides.harness! : this._harness,
+            'agent' in overrides ? overrides.agent! : this._agent,
             'nick' in overrides ? overrides.nick! : this._nick,
             'about' in overrides ? overrides.about! : this._about,
             'accept' in overrides ? overrides.accept! : this._accept,
@@ -67,11 +68,11 @@ export class AttachRequest implements BaboonGeneratedLatest {
         );
     }
 
-    public static fromPlain(obj: {room: string; sessionKey: string; harness: string; nick: string; about: string; accept: Accept; topic: string | undefined}): AttachRequest {
+    public static fromPlain(obj: {room: string; sessionKey: string; agent: AgentInfo; nick: string; about: string; accept: Accept; topic: string | undefined}): AttachRequest {
         return new AttachRequest(
             obj.room,
             obj.sessionKey,
-            obj.harness,
+            obj.agent,
             obj.nick,
             obj.about,
             obj.accept,
@@ -117,7 +118,7 @@ export class AttachRequest_JsonCodec {
         return {
             "room": value.room,
             "sessionKey": value.sessionKey,
-            "harness": value.harness,
+            "agent": AgentInfo_JsonCodec.instance.encode(BaboonCodecContext.Default, value.agent),
             "nick": value.nick,
             "about": value.about,
             "accept": Accept_JsonCodec.instance.encode(BaboonCodecContext.Default, value.accept),
@@ -133,7 +134,7 @@ export class AttachRequest_JsonCodec {
         return new AttachRequest (
             obj["room"] as string,
             obj["sessionKey"] as string,
-            obj["harness"] as string,
+            AgentInfo_JsonCodec.instance.decode(BaboonCodecContext.Default, obj["agent"]),
             obj["nick"] as string,
             obj["about"] as string,
             Accept_JsonCodec.instance.decode(BaboonCodecContext.Default, obj["accept"]),

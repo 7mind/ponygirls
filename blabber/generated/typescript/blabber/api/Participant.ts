@@ -2,6 +2,7 @@ import {type BaboonGeneratedLatest} from '../../BaboonSharedRuntime.js'
 import {BaboonCodecContext, Lazy} from '../../BaboonSharedRuntime.js'
 import {Accept, Accept_JsonCodec} from './Accept.js'
 import {Activity, Activity_JsonCodec} from './Activity.js'
+import {AgentInfo, AgentInfo_JsonCodec} from './AgentInfo.js'
 import {ParticipantKind, ParticipantKind_JsonCodec} from './ParticipantKind.js'
 import {Presence, Presence_JsonCodec} from './Presence.js'
 
@@ -10,7 +11,7 @@ export class Participant implements BaboonGeneratedLatest {
     private readonly _owner: string;
     private readonly _nick: string;
     private readonly _kind: ParticipantKind;
-    private readonly _harness: string;
+    private readonly _agent: AgentInfo;
     private readonly _about: string;
     private readonly _presence: Presence;
     private readonly _activity: Activity;
@@ -18,12 +19,12 @@ export class Participant implements BaboonGeneratedLatest {
     private readonly _lastSeenAt: string | undefined;
     private readonly _ackedSeq: number;
 
-    constructor(handle: string, owner: string, nick: string, kind: ParticipantKind, harness: string, about: string, presence: Presence, activity: Activity, accept: Accept, lastSeenAt: string | undefined, ackedSeq: number) {
+    constructor(handle: string, owner: string, nick: string, kind: ParticipantKind, agent: AgentInfo, about: string, presence: Presence, activity: Activity, accept: Accept, lastSeenAt: string | undefined, ackedSeq: number) {
         this._handle = handle
         this._owner = owner
         this._nick = nick
         this._kind = kind
-        this._harness = harness
+        this._agent = agent
         this._about = about
         this._presence = presence
         this._activity = activity
@@ -44,8 +45,8 @@ export class Participant implements BaboonGeneratedLatest {
     public get kind(): ParticipantKind {
         return this._kind;
     }
-    public get harness(): string {
-        return this._harness;
+    public get agent(): AgentInfo {
+        return this._agent;
     }
     public get about(): string {
         return this._about;
@@ -72,7 +73,7 @@ export class Participant implements BaboonGeneratedLatest {
             owner: this._owner,
             nick: this._nick,
             kind: this._kind,
-            harness: this._harness,
+            agent: this._agent,
             about: this._about,
             presence: this._presence,
             activity: this._activity,
@@ -82,13 +83,13 @@ export class Participant implements BaboonGeneratedLatest {
         };
     }
 
-    public with(overrides: {handle?: string; owner?: string; nick?: string; kind?: ParticipantKind; harness?: string; about?: string; presence?: Presence; activity?: Activity; accept?: Accept; lastSeenAt?: string | undefined; ackedSeq?: number}): Participant {
+    public with(overrides: {handle?: string; owner?: string; nick?: string; kind?: ParticipantKind; agent?: AgentInfo; about?: string; presence?: Presence; activity?: Activity; accept?: Accept; lastSeenAt?: string | undefined; ackedSeq?: number}): Participant {
         return new Participant(
             'handle' in overrides ? overrides.handle! : this._handle,
             'owner' in overrides ? overrides.owner! : this._owner,
             'nick' in overrides ? overrides.nick! : this._nick,
             'kind' in overrides ? overrides.kind! : this._kind,
-            'harness' in overrides ? overrides.harness! : this._harness,
+            'agent' in overrides ? overrides.agent! : this._agent,
             'about' in overrides ? overrides.about! : this._about,
             'presence' in overrides ? overrides.presence! : this._presence,
             'activity' in overrides ? overrides.activity! : this._activity,
@@ -98,13 +99,13 @@ export class Participant implements BaboonGeneratedLatest {
         );
     }
 
-    public static fromPlain(obj: {handle: string; owner: string; nick: string; kind: ParticipantKind; harness: string; about: string; presence: Presence; activity: Activity; accept: Accept; lastSeenAt: string | undefined; ackedSeq: number}): Participant {
+    public static fromPlain(obj: {handle: string; owner: string; nick: string; kind: ParticipantKind; agent: AgentInfo; about: string; presence: Presence; activity: Activity; accept: Accept; lastSeenAt: string | undefined; ackedSeq: number}): Participant {
         return new Participant(
             obj.handle,
             obj.owner,
             obj.nick,
             obj.kind,
-            obj.harness,
+            obj.agent,
             obj.about,
             obj.presence,
             obj.activity,
@@ -154,7 +155,7 @@ export class Participant_JsonCodec {
             "owner": value.owner,
             "nick": value.nick,
             "kind": ParticipantKind_JsonCodec.instance.encode(BaboonCodecContext.Default, value.kind),
-            "harness": value.harness,
+            "agent": AgentInfo_JsonCodec.instance.encode(BaboonCodecContext.Default, value.agent),
             "about": value.about,
             "presence": Presence_JsonCodec.instance.encode(BaboonCodecContext.Default, value.presence),
             "activity": Activity_JsonCodec.instance.encode(BaboonCodecContext.Default, value.activity),
@@ -174,7 +175,7 @@ export class Participant_JsonCodec {
             obj["owner"] as string,
             obj["nick"] as string,
             ParticipantKind_JsonCodec.instance.decode(BaboonCodecContext.Default, obj["kind"]),
-            obj["harness"] as string,
+            AgentInfo_JsonCodec.instance.decode(BaboonCodecContext.Default, obj["agent"]),
             obj["about"] as string,
             Presence_JsonCodec.instance.decode(BaboonCodecContext.Default, obj["presence"]),
             Activity_JsonCodec.instance.decode(BaboonCodecContext.Default, obj["activity"]),

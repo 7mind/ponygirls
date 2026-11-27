@@ -8,6 +8,7 @@ package blabber.api {
     seq: Int,
     kind: MessageKind,
     sender: String,
+    agent: AgentInfo,
     to: List[String],
     body: String,
     replyTo: Option[Int],
@@ -45,6 +46,7 @@ package blabber.api {
         "seq" -> Json.fromInt(value.seq),
         "kind" -> MessageKind_JsonCodec.instance.encode(ctx, value.kind),
         "sender" -> Json.fromString(value.sender),
+        "agent" -> AgentInfo_JsonCodec.instance.encode(ctx, value.agent),
         "to" -> Json.fromValues(value.to.map(e => Json.fromString(e))),
         "body" -> Json.fromString(value.body),
         "replyTo" -> value.replyTo.map(v => Json.fromInt(v)).getOrElse(Json.Null),
@@ -63,11 +65,12 @@ package blabber.api {
             seq <- getField(jsonObject, "seq").flatMap(v => BaboonJsonCodec.decodeInt(v.hcursor))
             kind <- getField(jsonObject, "kind").flatMap(v => MessageKind_JsonCodec.circeDecoder(v.hcursor))
             sender <- getField(jsonObject, "sender").flatMap(v => decodeString(v.hcursor))
+            agent <- getField(jsonObject, "agent").flatMap(v => AgentInfo_JsonCodec.circeDecoder(v.hcursor))
             to <- getField(jsonObject, "to").flatMap(v => decodeList(decodeString)(v.hcursor))
             body <- getField(jsonObject, "body").flatMap(v => decodeString(v.hcursor))
             replyTo <- getField(jsonObject, "replyTo").flatMap(v => decodeOption(BaboonJsonCodec.decodeInt)(v.hcursor))
             createdAt <- getField(jsonObject, "createdAt").flatMap(v => decodeString(v.hcursor))
-          } yield Message(room,seq,kind,sender,to,body,replyTo,createdAt)
+          } yield Message(room,seq,kind,sender,agent,to,body,replyTo,createdAt)
         case _ => Left(new IllegalArgumentException("Cannot decode $wire to Message: object expected"))
       }
     }
