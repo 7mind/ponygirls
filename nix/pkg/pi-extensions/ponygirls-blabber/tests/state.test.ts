@@ -10,18 +10,19 @@ const FORK = "01a1d779-0000-7154-a879-aaaaaaaaaaaa";
 
 const E = "https://blabber.example";
 const OTHER = "https://blabber-test.example";
+const OWNER = "pavel";
 
-function key(sessionId: string, room: string): CheckpointKey {
-  return { sessionId, endpoint: E, room };
+function key(sessionId: string, room: string, owner: string | null = OWNER): CheckpointKey {
+  return { sessionId, endpoint: E, owner, room };
 }
 
 function state(overrides: Partial<BlabberState>): JournalEntry {
-  const data: BlabberState = { v: 1, sessionId: SESSION, enabled: true, endpoint: E, room: "deploy-sync", nick: "ponygirls-4964", about: "", wake: "dm", accept: "room", cursor: 0, ...overrides };
+  const data: BlabberState = { v: 1, sessionId: SESSION, enabled: true, endpoint: E, owner: OWNER, room: "deploy-sync", nick: "ponygirls-4964", about: "", wake: "dm", accept: "room", cursor: 0, ...overrides };
   return { type: "custom", customType: STATE_TYPE, data };
 }
 
 function batch(overrides: Partial<BatchDetails>): JournalEntry {
-  const details: BatchDetails = { v: 1, sessionId: SESSION, endpoint: E, room: "deploy-sync", firstSeq: 1, lastSeq: 1, count: 1, omitted: 0, direct: 0, triggered: false, ...overrides };
+  const details: BatchDetails = { v: 1, sessionId: SESSION, endpoint: E, owner: OWNER, room: "deploy-sync", firstSeq: 1, lastSeq: 1, count: 1, omitted: 0, direct: 0, triggered: false, ...overrides };
   return { type: "custom_message", customType: MESSAGE_TYPE, details };
 }
 
@@ -35,7 +36,7 @@ const NOISE: JournalEntry[] = [
 test("a session without a state entry of its own is disabled", () => {
   assert.deepEqual(reconstructState([], SESSION), disabledState(SESSION));
   assert.deepEqual(reconstructState(NOISE, SESSION), disabledState(SESSION));
-  assert.deepEqual(disabledState(SESSION), { v: 1, sessionId: SESSION, enabled: false, endpoint: null, room: null, nick: null, about: "", wake: "dm", accept: "room", cursor: 0 });
+  assert.deepEqual(disabledState(SESSION), { v: 1, sessionId: SESSION, enabled: false, endpoint: null, owner: null, room: null, nick: null, about: "", wake: "dm", accept: "room", cursor: 0 });
 });
 
 test("reload and resume find the newest state entry of the session", () => {
@@ -118,16 +119,21 @@ test("an unreadable newest state entry of the session disables it instead of rev
 });
 
 test("state and batch details are validated field by field", () => {
-  const good = { v: 1, sessionId: SESSION, enabled: true, endpoint: E, room: "deploy-sync", nick: "n", about: "a", wake: "off", accept: "own", cursor: 3 };
+  const good = { v: 1, sessionId: SESSION, enabled: true, endpoint: E, owner: OWNER, room: "deploy-sync", nick: "n", about: "a", wake: "off", accept: "own", cursor: 3 };
   assert.deepEqual(parseState(good), good);
+  // An entry written before owners were recorded reads as one without an owner.
+  const { owner: _owner, ...unowned } = good;
+  assert.deepEqual(parseState(unowned), { ...good, owner: null });
   for (const bad of [
     null, [], "x", { ...good, v: 2 }, { ...good, sessionId: 5 }, { ...good, enabled: "yes" }, { ...good, room: null }, { ...good, nick: null },
-    { ...good, wake: "sometimes" }, { ...good, accept: "all" }, { ...good, cursor: -1 }, { ...good, cursor: 1.5 }, { ...good, about: null }, { ...good, endpoint: null }, { ...good, endpoint: 7 },
+    { ...good, wake: "sometimes" }, { ...good, accept: "all" }, { ...good, cursor: -1 }, { ...good, cursor: 1.5 }, { ...good, about: null }, { ...good, endpoint: null }, { ...good, endpoint: 7 }, { ...good, owner: 7 },
   ]) assert.equal(parseState(bad), null, JSON.stringify(bad));
   assert.deepEqual(parseState({ ...good, enabled: false, endpoint: null, room: null, nick: null }), { ...good, enabled: false, endpoint: null, room: null, nick: null });
-  const details = { v: 1, sessionId: SESSION, endpoint: E, room: "deploy-sync", firstSeq: 1, lastSeq: 2, count: 2, omitted: 0, direct: 1, triggered: true };
+  const details = { v: 1, sessionId: SESSION, endpoint: E, owner: OWNER, room: "deploy-sync", firstSeq: 1, lastSeq: 2, count: 2, omitted: 0, direct: 1, triggered: true };
   assert.deepEqual(parseBatchDetails(details), details);
-  for (const bad of [null, { ...details, v: 0 }, { ...details, lastSeq: "2" }, { ...details, triggered: 1 }, { ...details, room: 7 }, { ...details, count: -1 }]) {
+  const { owner: _batchOwner, ...unownedBatch } = details;
+  assert.deepEqual(parseBatchDetails(unownedBatch), { ...details, owner: null });
+  for (const bad of [null, { ...details, v: 0 }, { ...details, lastSeq: "2" }, { ...details, triggered: 1 }, { ...details, room: 7 }, { ...details, count: -1 }, { ...details, owner: 3 }]) {
     assert.equal(parseBatchDetails(bad), null, JSON.stringify(bad));
   }
   assert.equal(journalCursor([{ type: "custom_message", customType: MESSAGE_TYPE, details: { ...details, lastSeq: "900" } }], key(SESSION, "deploy-sync")), null);
@@ -135,7 +141,7 @@ test("state and batch details are validated field by field", () => {
 
 test("a checkpoint belongs to one service instance: a room of the same name elsewhere has none", () => {
   const entries = [state({ cursor: 1000 }), batch({ firstSeq: 1001, lastSeq: 1040, count: 20 })];
-  const elsewhere: CheckpointKey = { sessionId: SESSION, endpoint: OTHER, room: "deploy-sync" };
+  const elsewhere: CheckpointKey = { sessionId: SESSION, endpoint: OTHER, owner: OWNER, room: "deploy-sync" };
   assert.equal(resumeCursor(entries, key(SESSION, "deploy-sync")), 1040);
   assert.equal(journalCursor(entries, elsewhere), null);
   assert.equal(stateCursor(entries, elsewhere), null);
@@ -148,6 +154,25 @@ test("a checkpoint belongs to one service instance: a room of the same name else
   const unbound: JournalEntry = { type: "custom_message", customType: MESSAGE_TYPE, details: { v: 1, sessionId: SESSION, room: "deploy-sync", firstSeq: 1, lastSeq: 5000, count: 1, omitted: 0, direct: 0, triggered: false } };
   assert.equal(journalCursor([unbound], key(SESSION, "deploy-sync")), null);
   assert.equal(deliveredCount([unbound], SESSION), 1);
+});
+
+test("a checkpoint belongs to one authenticated account: another owner on the same instance has its own, and an unowned one is nobody's", () => {
+  const entries = [
+    state({ cursor: 100 }), batch({ firstSeq: 101, lastSeq: 120, count: 20 }),
+    state({ owner: "carol", cursor: 7 }), batch({ owner: "carol", firstSeq: 8, lastSeq: 9, count: 2 }),
+  ];
+  assert.equal(resumeCursor(entries, key(SESSION, "deploy-sync")), 120);
+  assert.equal(resumeCursor(entries, key(SESSION, "deploy-sync", "carol")), 9);
+  assert.equal(stateCursor(entries, key(SESSION, "deploy-sync", "carol")), 7);
+  assert.equal(enableCursor(entries, key(SESSION, "deploy-sync", "dave"), 1500), 1500, "an account without a checkpoint starts where attach says");
+  assert.equal(enableCursor(entries, key(SESSION, "deploy-sync", "carol"), 1500), 9);
+  // Records from before owners were recorded match no confirmed account.
+  const old: JournalEntry[] = [
+    { type: "custom", customType: STATE_TYPE, data: { v: 1, sessionId: SESSION, enabled: true, endpoint: E, room: "deploy-sync", nick: "n", about: "", wake: "dm", accept: "room", cursor: 50 } },
+    { type: "custom_message", customType: MESSAGE_TYPE, details: { v: 1, sessionId: SESSION, endpoint: E, room: "deploy-sync", firstSeq: 51, lastSeq: 60, count: 10, omitted: 0, direct: 0, triggered: false } },
+  ];
+  assert.equal(enableCursor(old, key(SESSION, "deploy-sync"), 1500), 1500);
+  assert.equal(resumeCursor(old, key(SESSION, "deploy-sync", null)), 60);
 });
 
 function wake(budget: number, abortHold: boolean, sealed: boolean, sessionId: string = SESSION): JournalEntry {

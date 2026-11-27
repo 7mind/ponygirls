@@ -4,7 +4,7 @@
  * `BLABBER_TOKEN_FILE`. Nothing here opens a connection, and no message of
  * this module contains a token.
  */
-import { closeSync, fstatSync, openSync, readSync } from "node:fs";
+import { closeSync, constants, fstatSync, openSync, readSync } from "node:fs";
 import { isAbsolute } from "node:path";
 
 export const DEFAULTS_FILENAME = "blabber.json";
@@ -162,11 +162,15 @@ export function resolveConnection(defaultsText: string | null, env: SettingsEnvi
   }
 }
 
-/** Reads the token file now; the caller decides how long the value lives. */
+/**
+ * Reads the token file now; the caller decides how long the value lives.
+ * The file is opened without blocking: opening a FIFO without a writer would
+ * otherwise stop Pi's event loop. Anything but a regular file is refused.
+ */
 export function readTokenFile(path: string): string {
   let fd: number;
   try {
-    fd = openSync(path, "r");
+    fd = openSync(path, constants.O_RDONLY | constants.O_NONBLOCK);
   } catch {
     throw new SettingsError(SETTINGS_CODE.invalidCredential, "the token file cannot be opened");
   }
@@ -191,6 +195,45 @@ export function readTokenFile(path: string): string {
 
 export function readToken(credential: Credential): string {
   return credential.kind === "literal" ? credential.token : readTokenFile(credential.path);
+}
+
+/** Said instead of the endpoint when it carries the credential; repeats neither. */
+export const ENDPOINT_CARRIES_CREDENTIAL = "the endpoint contains the credential; set an endpoint without it and replace the token";
+const NOT_TOKEN_CHARACTERS = /[^A-Za-z0-9_-]/g;
+
+/**
+ * Whether the endpoint carries the token, as typed or percent-decoded. As in
+ * the response check, every character a token cannot contain is dropped
+ * first, so separators cannot hide it; the comparison ignores case because
+ * URL normalization lowercases the host.
+ */
+export function endpointCarriesToken(endpoint: string, token: string): boolean {
+  const forms = [endpoint];
+  try {
+    forms.push(decodeURIComponent(endpoint));
+  } catch {
+    // A malformed escape decodes to nothing; the text as typed is still compared.
+  }
+  const needle = token.toLowerCase();
+  return forms.some((form) => form.replace(NOT_TOKEN_CHARACTERS, "").toLowerCase().includes(needle));
+}
+
+/**
+ * A ready resolution whose token can be read now and is not part of the
+ * endpoint; otherwise the error, without the endpoint or the token in it.
+ * This runs before the endpoint is shown, requested or recorded.
+ */
+export function requireUsableCredential(resolution: SettingsResolution, read: (credential: Credential) => string): SettingsResolution {
+  if (resolution.kind !== "ready") return resolution;
+  let token: string;
+  try {
+    token = read(resolution.connection.credential);
+  } catch (error) {
+    if (error instanceof SettingsError) return { kind: "error", code: error.code, detail: error.detail };
+    throw error;
+  }
+  if (endpointCarriesToken(resolution.connection.endpoint, token)) return { kind: "error", code: SETTINGS_CODE.invalidEndpoint, detail: ENDPOINT_CARRIES_CREDENTIAL };
+  return resolution;
 }
 
 /** What `/blabber` prints when nothing is configured. */

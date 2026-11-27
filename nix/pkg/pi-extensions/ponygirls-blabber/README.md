@@ -45,8 +45,17 @@ file (`allowInsecureHttp` is then false).
 - The endpoint is `https:`. `http:` is accepted only for `127.0.0.1`, `::1`,
   `localhost`, `*.localhost`, or with `allowInsecureHttp: true`. It carries no
   credentials, query or fragment; a path prefix is allowed.
+- An endpoint that contains the token (literal or from the file; as typed,
+  percent-decoded, split by separators, or in another case) is refused before
+  it is shown, requested or recorded: `/blabber` reports `invalid-endpoint`
+  with a text that repeats neither, and every request checks it again with the
+  token it read.
+- The settings count as usable only while the token can be read: `/blabber`
+  and `/blabber enable` read it once to check the endpoint.
 - The token is 43 base64url characters. A token file holds exactly that and at
-  most one trailing line feed. It is read for each request and held by no
+  most one trailing line feed. It is opened without blocking, and anything but
+  a regular file (a FIFO, a device, a directory) is an invalid credential, so
+  a FIFO without a writer cannot stop Pi. It is read for each request and held by no
   field, so a rotated file is picked up and nothing survives a failure; it is
   never logged or shown. A response that carries the token in any string or
   key, JSON escapes resolved, is discarded whole: the failure is then named
@@ -125,9 +134,9 @@ k3m7qa| Which commit should I review for the auth change?
 - Handles, room and times are shown only when they match their patterns,
   otherwise as `?`; that holds for this session's own handle in the join
   notice and in the status too.
-- `details`: `{v:1, sessionId, endpoint, room, firstSeq, lastSeq, count, omitted, direct, triggered}`;
-  `direct` is the number of direct messages in the batch, `omitted` is set on
-  the first batch of a pull.
+- `details`: `{v:1, sessionId, endpoint, owner, room, firstSeq, lastSeq, count, omitted, direct, triggered}`;
+  `owner` is the account the batch was pulled for, `direct` the number of
+  direct messages in the batch, `omitted` is set on the first batch of a pull.
 
 ## When a message starts or continues a run
 
@@ -163,6 +172,10 @@ session:
   - A unit is debited in the journal *before* Pi is asked for the turn. If the
     journal refuses the debit, the batch is delivered without a wake intent, so
     no reload can find the unit unspent. The refusal is said once.
+  - A batch Pi does not accept (`enqueueMessage` throws) asked for nothing, so
+    its unit is given back in memory; the journal keeps the debit, which is
+    less than the session has, until the next debit or the seal writes the
+    real figure. A batch that cannot be framed is not debited at all.
   - A session that existed before (reload, resume, a start on an existing file)
     carries budget and hold over only with proof of a clean stop: its newest
     `blabber-wake` entry is a *seal*, written at `session_shutdown` of an idle
@@ -204,8 +217,16 @@ One long poll at a time: `pull(after = cursor, limit = 20, waitMs = 25000, activ
   first message. `next` may pass messages that were left out or are not
   visible. `read` checks history the same way.
 - **An attach result is checked too** before its cursor can become a
-  checkpoint: the requested room, the requested nick, a cursor not beyond the
-  room's head.
+  checkpoint and before anything is pulled under it: the requested room, the
+  requested nick under a handle `owner/nick` of its own owner, the requested
+  acceptance policy, a cursor not beyond the room's head. An answer that fails
+  this is no success: enable and accept report the failure, and a session
+  whose membership the room may now hold otherwise (a resumed one, an
+  uncertain accept change, a report of a changed model, an enable of the same
+  room) pulls nothing until an attach with the recorded state is confirmed.
+- **401 and 403 are answers even when the request is withdrawn** while their
+  body is read (a change of the reported activity): polling stops after that
+  one request, nothing is reissued.
 - **401 and 403 are decided before the body is looked at**, and everything
   done with a failure body is best effort: a body that cannot be read, is too
   large, or is nested deeper than a stack changes nothing about the code.
@@ -233,7 +254,7 @@ does not take a notice, it goes through `ctx.ui.notify` instead. Answers to
 ## State and cursor
 
 Every change appends a `blabber-state` entry
-`{v:1, sessionId, enabled, endpoint, room, nick, about, wake, accept, cursor}`. At
+`{v:1, sessionId, enabled, endpoint, owner, room, nick, about, wake, accept, cursor}`. At
 `session_start` the state is the newest such entry stamped with the current
 session id; an entry of this session that cannot be read counts as disabled.
 With an enabled state the extension attaches again and resumes polling; at
@@ -255,6 +276,16 @@ between acceptance and the turn boundary the batch is delivered again; it is
 never skipped. When Pi accepts the first batch of a pull and refuses a later
 one, nothing of the pull is acknowledged and the whole pull is repeated: the
 accepted batch arrives twice.
+
+**Checkpoints are bound to the authenticated account.** `owner` is the owner
+part of the handle that `attach` confirmed. Another token can name another
+account, whose membership of the room has its own cursor on the server. A
+cursor counts only for the account it was established under, in the journal
+and in memory: after `/blabber enable` under another account the cursor is
+that account's checkpoint, or without one the cursor `attach` returned; a
+resumed session takes the account its confirming attach names; the cursor a
+running poller reached is not carried over to another account. Entries
+written before owners were recorded match no confirmed account.
 
 **Checkpoints are bound to the service instance.** State entries and batch
 details carry the normalized `endpoint`; a cursor counts only for the same
@@ -306,6 +337,18 @@ messages out of provider requests. The stored transcript is not rewritten.
   `unavailable: the Blabber server cannot be reached (…)`; a cancelled call
   keeps `aborted`.
 - Parameters of another action are ignored.
+
+## Known limits
+
+- **Horizontal tabs in message text are kept.** Code snippets need them, and
+  a tab cannot start a line of the batch text (every body line starts with
+  the marker prefix), so it cannot forge a header line.
+- **No client-side bound on a message body** beyond the HTTP response limit
+  (2 MiB). The server enforces its configured body limit; a body over the
+  batch cap of 12 KiB forms a batch of its own.
+- **A token that switches accounts while polling** is noticed at the next
+  attach (an enable, an accept change, a reported model change, a reload);
+  until then the running poller's requests go out under the new token.
 
 ## Layout
 

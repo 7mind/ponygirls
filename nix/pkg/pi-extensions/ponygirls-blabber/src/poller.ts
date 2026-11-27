@@ -73,9 +73,11 @@ export interface PollerInit {
   /**
    * A resumed session attaches before its first pull; a session enabled just
    * now already has (null). The owner performs the attach, in line with its
-   * other membership changes; a rejection is retried with back-off.
+   * other membership changes; a rejection is retried with back-off. It
+   * resolves to the cursor to pull from when the confirmed membership is not
+   * the one `cursor` belongs to (another account), otherwise to null.
    */
-  attach: ((signal: AbortSignal) => Promise<void>) | null;
+  attach: ((signal: AbortSignal) => Promise<number | null>) | null;
   /** The activity to report with the next pull. */
   activity(): Activity;
   /** Hand a pull result to Pi. A throw means nothing of it counts as delivered. */
@@ -92,7 +94,7 @@ interface Inflight {
 export class Poller {
   private readonly init: PollerInit;
   private cursorValue: number;
-  private attach: ((signal: AbortSignal) => Promise<void>) | null;
+  private attach: ((signal: AbortSignal) => Promise<number | null>) | null;
   private state: ConnectionState;
   private running = false;
   private ended = false;
@@ -205,13 +207,14 @@ export class Poller {
     return backoff;
   }
 
-  private async attachFirst(attach: (signal: AbortSignal) => Promise<void>): Promise<void> {
+  private async attachFirst(attach: (signal: AbortSignal) => Promise<number | null>): Promise<void> {
     const controller = new AbortController();
     this.attaching = controller;
     try {
       await requireSupportedVersion(this.init.client, controller.signal);
-      await attach(controller.signal);
+      const cursor = await attach(controller.signal);
       if (this.ended) return;
+      if (cursor !== null) this.cursorValue = cursor;
       this.attach = null;
       if (this.state.kind === "connecting") this.state = { kind: "connected" };
     } finally {
@@ -230,7 +233,8 @@ export class Poller {
       requireCoherentPull(request, result);
       return result;
     } catch (error) {
-      if (flight.reissue && !this.ended) return null;
+      // Only the withdrawal itself is swallowed; an answer that arrived meanwhile (a 401, a 403) still counts.
+      if (flight.reissue && !this.ended && error instanceof BlabberFailure && error.code === CLIENT_CODE.aborted) return null;
       throw error;
     } finally {
       this.inflight = null;

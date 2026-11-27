@@ -403,3 +403,62 @@ test("the caller's signal ends a call with the code aborted and cancels the dead
   assert.equal((await failureOf(f.client.pull(PULL, controller.signal))).code, "aborted");
   assert.equal(f.seen.length, 1, "an already aborted signal sends nothing");
 });
+
+/** A failure response whose body arrives in part and then stalls until the request is withdrawn. */
+function stalledBody(status: number, signal: () => AbortSignal): Response {
+  return new Response(new ReadableStream<Uint8Array>({
+    start(controller) {
+      controller.enqueue(new TextEncoder().encode('{"code":"unav'));
+      signal().addEventListener("abort", () => controller.error(new DOMException("aborted", "AbortError")), { once: true });
+    },
+  }), { status });
+}
+
+test("a 401 or 403 is the answer even when the caller withdraws the request while its body is read", async () => {
+  for (const [status, code] of [[401, "unauthorized"], [403, "forbidden"]] as const) {
+    let requestSignal: AbortSignal | null = null;
+    const scheduler = new ManualScheduler(TEST_EPOCH_MS);
+    const client = new HttpBlabberClient({
+      endpoint: ENDPOINT, readToken: () => TOKEN, timing: PRODUCTION_TIMING, scheduler,
+      fetch: async (_input, init) => {
+        requestSignal = init!.signal!;
+        return stalledBody(status, () => requestSignal!);
+      },
+    });
+    const caller = new AbortController();
+    const outcome = failureOf(client.pull(PULL, caller.signal));
+    await settle();
+    caller.abort();
+    const failure = await outcome;
+    assert.deepEqual([failure.code, failure.status], [code, status], `HTTP ${status}`);
+  }
+  // Any other status withdrawn while its body is read is a withdrawal.
+  let requestSignal: AbortSignal | null = null;
+  const client = new HttpBlabberClient({
+    endpoint: ENDPOINT, readToken: () => TOKEN, timing: PRODUCTION_TIMING, scheduler: new ManualScheduler(TEST_EPOCH_MS),
+    fetch: async (_input, init) => {
+      requestSignal = init!.signal!;
+      return stalledBody(503, () => requestSignal!);
+    },
+  });
+  const caller = new AbortController();
+  const outcome = failureOf(client.pull(PULL, caller.signal));
+  await settle();
+  caller.abort();
+  assert.equal((await outcome).code, "aborted");
+});
+
+test("nothing is sent to an endpoint that carries the token read for the request, and the error does not repeat it", async () => {
+  let fetched = 0;
+  const client = new HttpBlabberClient({
+    endpoint: `https://blabber.example/${TOKEN.slice(0, 21)}/${TOKEN.slice(21)}`, readToken: () => TOKEN, timing: PRODUCTION_TIMING, scheduler: new ManualScheduler(TEST_EPOCH_MS),
+    fetch: async () => {
+      fetched++;
+      return json(200, EMPTY_PULL);
+    },
+  });
+  const failure = await failureOf(client.pull(PULL, never));
+  assert.equal(failure.code, "invalid-credential");
+  assert.equal(failure.detail, "the endpoint contains the credential; set an endpoint without it and replace the token");
+  assert.equal(fetched, 0);
+});

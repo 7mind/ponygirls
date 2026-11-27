@@ -1,9 +1,13 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { execFileSync, spawnSync } from "node:child_process";
 import { chmodSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { decodeTokenFile, normalizeEndpoint, parseDefaults, readToken, readTokenFile, resolveConnection, SettingsError, type SettingsResolution } from "../src/settings.ts";
+import {
+  decodeTokenFile, ENDPOINT_CARRIES_CREDENTIAL, endpointCarriesToken, normalizeEndpoint, parseDefaults, readToken, readTokenFile, requireUsableCredential, resolveConnection,
+  SettingsError, type Credential, type SettingsResolution,
+} from "../src/settings.ts";
 
 const TOKEN = "AbCdEfGhIjKlMnOpQrStUvWxYz0123456789-_AbCdE";
 const OTHER_TOKEN = "zzCdEfGhIjKlMnOpQrStUvWxYz0123456789-_AbCzz";
@@ -155,4 +159,52 @@ test("the token file is read from disk each time it is asked for", (t) => {
   assert.equal(settingsCode(() => readTokenFile(join(dir, "absent"))), "invalid-credential");
   assert.equal(settingsCode(() => readTokenFile(dir)), "invalid-credential");
   assert.equal(readToken({ kind: "literal", token: TOKEN }), TOKEN);
+});
+
+/** How long the child that opens a FIFO may take before it counts as blocked. It bounds a hang; a pass never depends on it. */
+const BLOCKED_AFTER_MS = 10_000;
+
+test("a token path that is not a regular file is refused without blocking: a FIFO without a writer, a directory", (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "blabber-fifo-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const fifo = join(dir, "token");
+  execFileSync("mkfifo", [fifo]);
+  // In a child process, so that a regression stops that child at the bound instead of hanging this suite.
+  const settings = new URL("../src/settings.ts", import.meta.url).href;
+  const script = `import { readTokenFile } from ${JSON.stringify(settings)};
+try { readTokenFile(${JSON.stringify(fifo)}); console.log("read"); } catch (error) { console.log(error.code + ": " + error.detail); }`;
+  const child = spawnSync(process.execPath, ["--input-type=module", "-e", script], { encoding: "utf8", timeout: BLOCKED_AFTER_MS });
+  assert.equal(child.signal, null, `the read blocked: ${child.stderr}`);
+  assert.equal(child.stdout.trim(), "invalid-credential: the token file is not a regular file");
+  assert.equal(settingsCode(() => readTokenFile(dir)), "invalid-credential");
+});
+
+test("an endpoint that carries the credential is refused, literal or from the file, and the error repeats neither", () => {
+  const ready = (endpoint: string, credential: Credential): SettingsResolution => ({ kind: "ready", connection: { endpoint, credential } });
+  const fromFile = (): string => TOKEN;
+  const literal: Credential = { kind: "literal", token: TOKEN };
+  const file: Credential = { kind: "file", path: "/run/secrets/blabber-token" };
+  for (const endpoint of [
+    `https://blabber.example/${TOKEN}`,
+    `https://blabber.example/a/${TOKEN.slice(0, 20)}/${TOKEN.slice(20)}`,
+    // One character percent-encoded.
+    `https://blabber.example/${TOKEN.slice(0, 10)}%${TOKEN.charCodeAt(10).toString(16).toUpperCase()}${TOKEN.slice(11)}`,
+    `https://${TOKEN.toLowerCase()}.blabber.example`,
+  ]) {
+    for (const credential of [literal, file]) {
+      const resolution = requireUsableCredential(ready(endpoint, credential), fromFile);
+      assert.deepEqual(resolution, { kind: "error", code: "invalid-endpoint", detail: ENDPOINT_CARRIES_CREDENTIAL }, endpoint);
+    }
+    assert.equal(endpointCarriesToken(endpoint, TOKEN), true, endpoint);
+  }
+  assert.doesNotMatch(ENDPOINT_CARRIES_CREDENTIAL, new RegExp(`${TOKEN}|blabber\\.example`));
+  // Through the variables: BLABBER_URL with the literal token in it.
+  const resolved = resolveConnection(null, { BLABBER_URL: `https://blabber.example/${TOKEN}`, BLABBER_TOKEN: TOKEN });
+  assert.equal(code(requireUsableCredential(resolved, readToken)), "invalid-endpoint");
+  // An endpoint without it passes, and a token that cannot be read is the token's error.
+  assert.deepEqual(requireUsableCredential(ready("https://blabber.example/base", file), fromFile), ready("https://blabber.example/base", file));
+  assert.equal(endpointCarriesToken("https://blabber.example/base", TOKEN), false);
+  const unreadable = requireUsableCredential(ready("https://blabber.example", file), () => { throw new SettingsError("invalid-credential", "the token file cannot be opened"); });
+  assert.deepEqual(unreadable, { kind: "error", code: "invalid-credential", detail: "the token file cannot be opened" });
+  assert.deepEqual(requireUsableCredential({ kind: "unconfigured" }, fromFile), { kind: "unconfigured" });
 });
