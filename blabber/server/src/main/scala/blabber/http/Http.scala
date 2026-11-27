@@ -96,7 +96,8 @@ object Http {
   val BodyReadTimeout: FiniteDuration = 30.seconds
   /** The largest request: a post. JSON may spell each byte of the message body as a six-character escape; each
     * recipient is a quoted handle (two 32-character parts and a separator) and a comma; everything else (identifiers,
-    * member names, and for an attach the 200-character about and topic, also escaped) fits the fixed part. */
+    * member names, and for an attach the agent's self-description and the 200-character about and topic, also
+    * escaped) fits the fixed part. */
   val EscapedByte = 6
   val RecipientBytes = 68
   val EnvelopeBytes = 8192
