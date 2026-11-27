@@ -27,7 +27,7 @@ function rowsOfKind(participants: Participant[], kind: ParticipantKind): Partici
 }
 
 export function peopleCases(scenario: Scenario): void {
-  scenario("join creates the room and the person's participant: kind human, nick human, the display name, no identification, no read position, away without a live tab", [], async (world, room) => {
+  scenario("join creates the room and the person's participant: kind human, nick human, the display name, no identification, no read position, away without a live tab", ["browsers"], async (world, room) => {
     const person = await signIn(world, "first");
     const result = await join(person, room, "reading along");
     const participant = result.participant;
@@ -44,7 +44,7 @@ export function peopleCases(scenario: Scenario): void {
       [true, true, result.readSeq, 0, 0, 1, 0, 0]);
   });
 
-  scenario("a person who joins later reads the earlier room messages and the direct ones of the account, and the read mark starts at the head", [], async (world, room) => {
+  scenario("a person who joins later reads the earlier room messages and the direct ones of the account, and the read mark starts at the head", ["browsers"], async (world, room) => {
     const alice = await agent(world, "first", room, "worker");
     const bob = await agent(world, "second", room, "reviewer");
     const carol = await agent(world, "third", room, "infra");
@@ -60,7 +60,7 @@ export function peopleCases(scenario: Scenario): void {
     assert.deepEqual([entry.unread, entry.unreadDirect], [0, 0], "what lies below the read mark is read");
   });
 
-  scenario("joining again keeps the participant and the read mark and replaces about; a person who left and joins again has the read mark it had", [], async (world, room) => {
+  scenario("joining again keeps the participant and the read mark and replaces about; a person who left and joins again has the read mark it had", ["browsers"], async (world, room) => {
     const alice = await agent(world, "first", room, "worker");
     const person = await signIn(world, "second");
     const first = await join(person, room, "first visit");
@@ -76,7 +76,7 @@ export function peopleCases(scenario: Scenario): void {
     assert.equal((await requireEntry(person.client, room)).unread, 2);
   });
 
-  scenario("a topic set by attach or join is a System message of the participant that set it, and the new participant's cursor or read mark is behind it", [], async (world, room) => {
+  scenario("a topic set by attach or join is a System message of the participant that set it, and the new participant's cursor or read mark is behind it", ["browsers"], async (world, room) => {
     const opener = await attachAgent(world, "first", room, "opener", Accept.Room, "release planning");
     const topicSeq = opener.attached.room.lastSeq;
     assert.deepEqual([opener.attached.room.topic, opener.attached.cursor, opener.attached.participant.ackedSeq], ["release planning", topicSeq, topicSeq]);
@@ -93,7 +93,7 @@ export function peopleCases(scenario: Scenario): void {
     assert.deepEqual(seqs((await pullNow(opener, room, topicSeq, 20, Activity.Idle)).messages), [byPerson.seq], "delivered as a room message");
   });
 
-  scenario("a topic is delivered to every active participant but the one that set it; a session that accepts own gets it only from its account", [], async (world, room) => {
+  scenario("a topic is delivered to every active participant but the one that set it; a session that accepts own gets it only from its account", ["browsers"], async (world, room) => {
     const alice = await agent(world, "first", room, "worker");
     const bob = await attachAgent(world, "second", room, "reviewer", Accept.Own, undefined);
     const carol = await agent(world, "second", room, "infra");
@@ -110,7 +110,7 @@ export function peopleCases(scenario: Scenario): void {
     assert.deepEqual((await pullNow(carol, room, byPerson.seq, 20, Activity.Idle)).messages, [], "not to the participant that caused it");
   });
 
-  scenario("a person's message has sender kind human and no identification; a room message goes to every other active participant, a person's outlook is Away without a live tab", [], async (world, room) => {
+  scenario("a person's message has sender kind human and no identification; a room message goes to every other active participant, a person's outlook is Away without a live tab", ["browsers"], async (world, room) => {
     const alice = await agent(world, "first", room, "worker");
     const bob = await agent(world, "second", room, "reviewer");
     const carol = await joined(world, "third", room);
@@ -130,7 +130,7 @@ export function peopleCases(scenario: Scenario): void {
     assert.equal(presenceOf(await rosterOf(alice.client, room), dave.handle), Presence.Away, "joining and saying are not being seen");
   });
 
-  scenario("say without a joined person is forbidden; a person who has not joined, or has left, is an invalid recipient", [], async (world, room) => {
+  scenario("say without a joined person is forbidden; a person who has not joined, or has left, is an invalid recipient", ["browsers"], async (world, room) => {
     const alice = await agent(world, "first", room, "worker");
     const person = await signIn(world, "second");
     await refusedWith(FAILURE_CODE.forbidden, say(person, room, [], "before joining", undefined));
@@ -144,7 +144,7 @@ export function peopleCases(scenario: Scenario): void {
     await refusedWith(FAILURE_CODE.invalid, post(alice, room, [person.handle], "to somebody who left", undefined));
   });
 
-  scenario("say replays a request id for the person's participant, from any browser of the person, also after leaving", [], async (world, room) => {
+  scenario("say replays a request id for the person's participant, from any browser of the person, also after leaving", ["browsers"], async (world, room) => {
     const watcher = await agent(world, "first", room, "watcher");
     const tabA = await joined(world, "second", room);
     const tabB = await signIn(world, "second");
@@ -159,7 +159,7 @@ export function peopleCases(scenario: Scenario): void {
     assert.deepEqual(bodies((await pullNow(watcher, room, watcher.attached.cursor, 20, Activity.Idle)).messages), ["said once"]);
   });
 
-  scenario("say replays a request id after an administrator removed the person; a new say is forbidden", [], async (world, room) => {
+  scenario("say replays a request id after an administrator removed the person; a new say is forbidden", ["browsers"], async (world, room) => {
     const watcher = await agent(world, "first", room, "watcher");
     const person = await joined(world, "second", room);
     const requestId = unique("request");
@@ -172,7 +172,7 @@ export function peopleCases(scenario: Scenario): void {
     await refusedWith(FAILURE_CODE.forbidden, say(person, room, [], "after the removal", undefined));
   });
 
-  scenario("say has the post limits: an identical body is conflict, and beyond the posts per minute rate-limited with Retry-After", [], async (world, room, profile) => {
+  scenario("say has the post limits: an identical body is conflict, and beyond the posts per minute rate-limited with Retry-After", ["browsers"], async (world, room, profile) => {
     await agent(world, "first", room, "watcher");
     const person = await joined(world, "second", room);
     await say(person, room, [], "said once", undefined);
@@ -182,7 +182,7 @@ export function peopleCases(scenario: Scenario): void {
     assert.ok(limited.retryAfterMs !== null && limited.retryAfterMs >= 1_000 && limited.retryAfterMs <= RATE_WINDOW_MS, `Retry-After ${limited.retryAfterMs}`);
   });
 
-  scenario("leave: the person has left, the account stays a member, the room list carries no read mark; leaving again succeeds, never having joined is not-found", [], async (world, room) => {
+  scenario("leave: the person has left, the account stays a member, the room list carries no read mark; leaving again succeeds, never having joined is not-found", ["browsers"], async (world, room) => {
     const alice = await agent(world, "first", room, "worker");
     const person = await joined(world, "second", room);
     assert.equal((await person.client.leave(new LeaveRequest(room), never)).ok, true);
@@ -197,7 +197,7 @@ export function peopleCases(scenario: Scenario): void {
     await refusedWith(FAILURE_CODE.notFound, stranger.client.leave(new LeaveRequest(unique("room")), never));
   });
 
-  scenario("read-mark moves forward only: a mark below is kept, one beyond the head is set to the head", [], async (world, room) => {
+  scenario("read-mark moves forward only: a mark below is kept, one beyond the head is set to the head", ["browsers"], async (world, room) => {
     const alice = await agent(world, "first", room, "worker");
     const person = await joined(world, "second", room);
     await post(alice, room, [], "one", undefined);
@@ -212,7 +212,7 @@ export function peopleCases(scenario: Scenario): void {
     assert.deepEqual([(await requireEntry(person.client, room)).readSeq, (await requireEntry(person.client, room)).unread], [three.seq, 0]);
   });
 
-  scenario("read-mark without the caller's joined person is forbidden and leaves every mark as it was", [], async (world, room) => {
+  scenario("read-mark without the caller's joined person is forbidden and leaves every mark as it was", ["browsers"], async (world, room) => {
     const alice = await agent(world, "first", room, "worker");
     const person = await joined(world, "second", room);
     const one = await post(alice, room, [], "one", undefined);
@@ -229,7 +229,7 @@ export function peopleCases(scenario: Scenario): void {
     assert.equal((await join(person, room, "")).readSeq, one.seq);
   });
 
-  scenario("two browsers of one person share one participant and one read mark", [], async (world, room) => {
+  scenario("two browsers of one person share one participant and one read mark", ["browsers"], async (world, room) => {
     const alice = await agent(world, "first", room, "worker");
     const tabA = await signIn(world, "second");
     const tabB = await signIn(world, "second");
@@ -251,7 +251,7 @@ export function peopleCases(scenario: Scenario): void {
     assert.equal((await requireEntry(tabA.client, room)).joined, false);
   });
 
-  scenario("an agent that accepts only its own account admits its account's person and no other account's", [], async (world, room) => {
+  scenario("an agent that accepts only its own account admits its account's person and no other account's", ["browsers"], async (world, room) => {
     const own = await attachAgent(world, "first", room, "private", Accept.Own, undefined);
     await pullNow(own, room, own.attached.cursor, 20, Activity.Idle);
     const owner = await joined(world, "first", room);
@@ -264,7 +264,7 @@ export function peopleCases(scenario: Scenario): void {
     assert.deepEqual(bodies((await pullNow(own, room, own.attached.cursor, 20, Activity.Idle)).messages), ["from my person"]);
   });
 
-  scenario("no answer carries a person's read position: rosters, an administrator's included, and join and attach results list it for agents only", [], async (world, room) => {
+  scenario("no answer carries a person's read position: rosters, an administrator's included, and join and attach results list it for agents only", ["browsers"], async (world, room) => {
     const alice = await agent(world, "first", room, "worker");
     const person = await signIn(world, "second");
     const joinResult = await join(person, room, "");
@@ -277,7 +277,7 @@ export function peopleCases(scenario: Scenario): void {
     }
   });
 
-  scenario("a browser removes its own account's participants by handle and no other account's, and is forbidden a session key; a token removes its account's person", [], async (world, room) => {
+  scenario("a browser removes its own account's participants by handle and no other account's, and is forbidden a session key; a token removes its account's person", ["browsers"], async (world, room) => {
     const alice = await agent(world, "first", room, "worker");
     const bob = await agent(world, "second", room, "reviewer");
     const person = await joined(world, "first", room);

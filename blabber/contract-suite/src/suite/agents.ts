@@ -236,7 +236,7 @@ export function agentCases(scenario: Scenario): void {
     await post(alice, room, [bob.handle], "message 1", undefined);
   });
 
-  scenario("a room at its limit of active participants refuses attach and join with conflict until one leaves", [], async (world, room, profile) => {
+  scenario("a room at its limit of active participants refuses attach and join with conflict until one leaves", ["browsers"], async (world, room, profile) => {
     const owners = ["first", "second", "third", "service"] as const;
     const members = [];
     for (let index = 0; index < profile.limits.participantsPerRoom; index++) {
@@ -459,7 +459,7 @@ export function agentCases(scenario: Scenario): void {
     assert.equal(find(await rosterOf(bob.client, room), alice.handle).agent?.model, "provider/model-2");
   });
 
-  scenario("limits, cursors and sequence numbers out of range, and a malformed room id, are invalid", [], async (world, room, profile) => {
+  scenario("limits, cursors and sequence numbers out of range, and a malformed room id, are invalid", ["browsers"], async (world, room, profile) => {
     const limits = profile.limits;
     const alice = await agent(world, "first", room, "worker");
     const person = await joined(world, "second", room);
@@ -497,7 +497,7 @@ export function agentCases(scenario: Scenario): void {
     assert.equal((await rosterOf(carol.client, room)).length, 3);
   });
 
-  scenario("a room whose sequence is exhausted refuses with conflict whatever would append, and changes nothing", ["heads"], async (world, room) => {
+  scenario("a room whose sequence is exhausted refuses with conflict whatever would append, and changes nothing", ["heads", "browsers"], async (world, room) => {
     const alice = await agent(world, "first", room, "worker");
     const administrator = await signIn(world, "administrator");
     headsOf(world).setHead(room, I32_MAX - 1);

@@ -6,7 +6,7 @@ import { FAILURE_CODE } from "../client.ts";
 import { agent, entryOf, never, newest, post, pullNow, refusedWith, type Scenario, seqs, signIn, unique } from "./world.ts";
 
 export function visibilityCases(scenario: Scenario): void {
-  scenario("pull delivers per participant, history shows per account: room messages, the account's direct ones, never others'", [], async (world, room) => {
+  scenario("pull delivers per participant, history shows per account: room messages, the account's direct ones, never others'", ["browsers"], async (world, room) => {
     const y = await agent(world, "second", room, "sender");
     const early = await post(y, room, [], "before the first account came", undefined);
     const p = await agent(world, "first", room, "p");
@@ -28,7 +28,7 @@ export function visibilityCases(scenario: Scenario): void {
     assert.deepEqual(seqs((await newest(z.client, room, 20)).messages), [early.seq, toZ.seq, toRoom.seq]);
   });
 
-  scenario("a room of which the account is not a member does not exist for it, for every credential", [], async (world, room) => {
+  scenario("a room of which the account is not a member does not exist for it, for every credential", ["browsers"], async (world, room) => {
     const alice = await agent(world, "first", room, "worker");
     await post(alice, room, [], "inside", undefined);
     const nowhere = unique("room");

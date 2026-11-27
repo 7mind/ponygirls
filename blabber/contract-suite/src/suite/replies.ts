@@ -33,7 +33,7 @@ async function outsideDirect(work: Promise<PostResult>): Promise<void> {
 }
 
 export function replyCases(scenario: Scenario): void {
-  scenario("a reply to a direct message with several participants reaches its sender and the other recipients; a participant that left cannot be addressed", [], async (world, room) => {
+  scenario("a reply to a direct message with several participants reaches its sender and the other recipients; a participant that left cannot be addressed", ["browsers"], async (world, room) => {
     const sender = await agent(world, "first", room, "worker");
     const bob = await agent(world, "second", room, "reviewer");
     const carol = await joined(world, "third", room);
@@ -82,7 +82,7 @@ export function replyCases(scenario: Scenario): void {
     assert.deepEqual(seqs((await newest(carol.client, room, 10)).messages), [announcement.seq, toRoom.seq, toOne.seq]);
   });
 
-  scenario("say: a reply to a direct message goes only to accounts that took part in it, and only directly; a reply to a System message may go anywhere", [], async (world, room) => {
+  scenario("say: a reply to a direct message goes only to accounts that took part in it, and only directly; a reply to a System message may go anywhere", ["browsers"], async (world, room) => {
     const alice = await agent(world, "first", room, "worker");
     const bob = await joined(world, "second", room);
     const carol = await agent(world, "third", room, "infra");
@@ -98,7 +98,7 @@ export function replyCases(scenario: Scenario): void {
     assert.equal((await newest(carol.client, room, 1)).messages[0]!.seq, onTopic.seq);
   });
 
-  scenario("a replay of a stored reply to a direct message is answered from the store without the check", [], async (world, room) => {
+  scenario("a replay of a stored reply to a direct message is answered from the store without the check", ["browsers"], async (world, room) => {
     const alice = await agent(world, "first", room, "worker");
     const bob = await agent(world, "second", room, "reviewer");
     const person = await joined(world, "second", room);
