@@ -62,6 +62,11 @@ Try 'pilot-server.sh --help'."
 
 "$tool" init "$state" --listen "127.0.0.1:$port" >/dev/null
 check "init leaves the cluster stopped" equals "$(status_of running)" 3
+# A port with leading zeros is decimal and is written without them.
+"$tool" init "$work/padded" --listen 127.0.0.1:00080 >/dev/null
+check "a zero-padded port is read as decimal" equals "$(jq .listenPort "$work/padded/config.json")" 80
+check "a port beyond the range is a usage error" equals "$(status_of "$tool" init "$work/beyond" --listen 127.0.0.1:65536)" 2
+check "a refused init creates nothing" test ! -e "$work/beyond"
 check "the state directory is private" equals "$(stat -c %a "$state")" 700
 
 # Eight concurrent add-user calls for one id: one adds the user, seven are refused, nothing is overwritten.
@@ -112,5 +117,29 @@ replacement=$(identity)
 check "the restart replaced the process" test "$replacement" != "$started"
 stop_run
 check "the replacement still runs after the run ended" equals "$(identity)" "$replacement"
+
+"$POSTGRES_HOME/bin/pg_ctl" -D "$state/pgdata" -m fast -w stop >/dev/null
+
+# A cluster replaced while the run still waits for the PostgreSQL it launched: before the run could look at what
+# runs in the directory. The run reads postmaster.pid with sed while it waits; this sed, on its first call, lets the
+# launched postmaster come up, restarts the cluster, and then is sed.
+mkdir "$work/shim"
+real_sed=$(command -v sed)
+cat >"$work/shim/sed" <<SHIM
+#!$BASH
+if mkdir "$work/replacing" 2>/dev/null; then
+  until [[ "\$("$real_sed" -n '8p' "$state/pgdata/postmaster.pid" 2>/dev/null | tr -d ' ')" == ready ]]; do sleep 0.1; done
+  "$real_sed" -n '1p;3p' "$state/pgdata/postmaster.pid" | tr '\\n' ' ' >"$work/launched"
+  "$POSTGRES_HOME/bin/pg_ctl" -D "$state/pgdata" -l "$state/postgres.log" -m fast -w restart >/dev/null
+  "$real_sed" -n '1p;3p' "$state/pgdata/postmaster.pid" | tr '\\n' ' ' >"$work/replaced"
+fi
+exec "$real_sed" "\$@"
+SHIM
+chmod +x "$work/shim/sed"
+PATH="$work/shim:$PATH" start_run
+check "the cluster was replaced while the run waited for the one it launched" test "$(cat "$work/replaced")" != "$(cat "$work/launched")"
+check "the run serves on the replacement" equals "$(identity)" "$(cat "$work/replaced")"
+stop_run
+check "a replacement made during the run's own start still runs after the run ended" equals "$(identity)" "$(cat "$work/replaced")"
 
 printf 'pilot-server.sh: %s checks passed\n' "$checks"
