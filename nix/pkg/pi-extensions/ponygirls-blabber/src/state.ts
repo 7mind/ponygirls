@@ -149,10 +149,31 @@ function batchesOf(entries: readonly JournalEntry[], sessionId: string): BatchDe
   return batches;
 }
 
-/** The largest `lastSeq` among the delivered batches of this membership, anywhere in the journal; null without one. */
+function isOfMembership(state: BlabberState, key: CheckpointKey): boolean {
+  return state.sessionId === key.sessionId && state.room === key.room && state.endpoint === key.endpoint && state.owner === key.owner;
+}
+
+/** The index of the newest state entry of this membership; -1 without one. */
+function newestStateIndex(entries: readonly JournalEntry[], key: CheckpointKey): number {
+  for (let index = entries.length - 1; index >= 0; index--) {
+    const entry = entries[index]!;
+    if (entry.type !== "custom" || entry.customType !== STATE_TYPE) continue;
+    const state = parseState(entry.data);
+    if (state !== null && isOfMembership(state, key)) return index;
+  }
+  return -1;
+}
+
+/**
+ * The largest `lastSeq` among the delivered batches of this membership that
+ * the journal holds after its newest state entry; null without one. A state
+ * entry's cursor already covers every batch before it, so a state entry that
+ * discards a checkpoint (`enableCursor`) leaves nothing older to count.
+ */
 export function journalCursor(entries: readonly JournalEntry[], key: CheckpointKey): number | null {
+  const from = newestStateIndex(entries, key) + 1;
   let cursor: number | null = null;
-  for (const batch of batchesOf(entries, key.sessionId)) {
+  for (const batch of batchesOf(entries.slice(from), key.sessionId)) {
     if (batch.room === key.room && batch.endpoint === key.endpoint && batch.owner === key.owner && (cursor === null || batch.lastSeq > cursor)) cursor = batch.lastSeq;
   }
   return cursor;
@@ -160,18 +181,25 @@ export function journalCursor(entries: readonly JournalEntry[], key: CheckpointK
 
 /** The cursor of the newest state entry of this membership; null without one. */
 export function stateCursor(entries: readonly JournalEntry[], key: CheckpointKey): number | null {
-  for (let index = entries.length - 1; index >= 0; index--) {
-    const entry = entries[index]!;
-    if (entry.type !== "custom" || entry.customType !== STATE_TYPE) continue;
-    const state = parseState(entry.data);
-    if (state !== null && state.sessionId === key.sessionId && state.room === key.room && state.endpoint === key.endpoint && state.owner === key.owner) return state.cursor;
-  }
-  return null;
+  const index = newestStateIndex(entries, key);
+  return index < 0 ? null : parseState(entries[index]!.data)!.cursor;
 }
 
 /** The cursor to resume a membership from: the larger of its delivered batches and its recorded state. */
 export function resumeCursor(entries: readonly JournalEntry[], key: CheckpointKey): number {
   return Math.max(journalCursor(entries, key) ?? 0, stateCursor(entries, key) ?? 0);
+}
+
+/** The cursor a session pulls from after an attach, and whether the checkpoint it had was discarded. */
+export interface CursorChoice {
+  cursor: number;
+  /** The checkpoint lay beyond the room's head: the cursor is the attach's, and the checkpoint must not count again. */
+  discarded: boolean;
+}
+
+/** After an attach that reported `head`: a checkpoint beyond the head is not of this room as it is now, and the attach's cursor is used. */
+export function checkpointAfterAttach(checkpoint: number, attachCursor: number, head: number): CursorChoice {
+  return checkpoint > head ? { cursor: attachCursor, discarded: true } : { cursor: checkpoint, discarded: false };
 }
 
 /**
@@ -182,11 +210,13 @@ export function resumeCursor(entries: readonly JournalEntry[], key: CheckpointKe
  * the journal holds it: after a restart in that window the server is ahead
  * of what the session really has. A checkpoint of a room with the same name
  * on another service instance, or of the same room under another account,
- * is not a checkpoint of this membership.
+ * is not a checkpoint of this membership. A checkpoint beyond the head the
+ * attach reported is discarded: every sequence of the room as it is now lies
+ * at or below its head, so the attach's cursor skips nothing.
  */
-export function enableCursor(entries: readonly JournalEntry[], key: CheckpointKey, attachCursor: number): number {
+export function enableCursor(entries: readonly JournalEntry[], key: CheckpointKey, attachCursor: number, head: number): CursorChoice {
   const known = journalCursor(entries, key) !== null || stateCursor(entries, key) !== null;
-  return known ? resumeCursor(entries, key) : attachCursor;
+  return known ? checkpointAfterAttach(resumeCursor(entries, key), attachCursor, head) : { cursor: attachCursor, discarded: false };
 }
 
 export interface WakeState {

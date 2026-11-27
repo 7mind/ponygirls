@@ -54,6 +54,7 @@ function connectionText(input: StatusInput): string {
     case "stopped":
       if (connection.failure.code === "unauthorized") return `unauthorized (${connection.failure.detail}); polling stopped`;
       if (connection.failure.code === CLIENT_CODE.versionMismatch) return `incompatible server (${connection.failure.detail}); polling stopped`;
+      if (connection.failure.code === "forbidden") return `refused (${connection.failure.detail}): this session was removed from the room, or the room was archived; polling stopped`;
       return `stopped (${failureText(connection.failure)})`;
   }
 }

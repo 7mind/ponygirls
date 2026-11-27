@@ -6,7 +6,7 @@
 import type { Activity } from "@ponygirls/blabber-api/blabber/api/Activity.js";
 import { PullRequest } from "@ponygirls/blabber-api/blabber/api/PullRequest.js";
 import type { PullResult } from "@ponygirls/blabber-api/blabber/api/PullResult.js";
-import { BlabberFailure, CLIENT_CODE, requireCoherentPull, requireSupportedVersion, type BlabberClient } from "./client.ts";
+import { BlabberFailure, CLIENT_CODE, clientFailure, cursorNotOfRoom, requireCoherentPull, requireSupportedVersion, type BlabberClient } from "./client.ts";
 import { sanitizeLine } from "./framing.ts";
 import { PULL_LIMIT } from "./policy.ts";
 import { SettingsError } from "./settings.ts";
@@ -14,7 +14,7 @@ import { backoffDelayMs, type Scheduler, type Timing } from "./timing.ts";
 
 /** Failures that retrying cannot repair: polling stops until the user enables again or the session reloads. */
 const TERMINAL_CODES: ReadonlySet<string> = new Set([
-  "unauthorized", "forbidden", CLIENT_CODE.versionMismatch, CLIENT_CODE.invalidCredential, "ambiguous-credentials",
+  "unauthorized", "forbidden", CLIENT_CODE.versionMismatch, CLIENT_CODE.invalidCredential, "ambiguous-credentials", CLIENT_CODE.cursorNotOfRoom,
 ]);
 const RATE_LIMITED = "rate-limited";
 /** `waitMs` of the first pull after a failure. */
@@ -236,6 +236,10 @@ export class Poller {
       const request = new PullRequest(room, sessionKey, this.cursorValue, PULL_LIMIT, waitMs, flight.activity);
       const result = await this.init.client.pull(request, flight.controller.signal);
       requireCoherentPull(request, result);
+      // Nothing was delivered and nothing can be: every sequence of the room lies at or below the head it reported.
+      if (cursorNotOfRoom(request, result)) {
+        throw clientFailure(CLIENT_CODE.cursorNotOfRoom, `the room's head #${result.next} is below this session's position #${request.after}`);
+      }
       return result;
     } catch (error) {
       // Only the withdrawal itself is swallowed; an answer that arrived meanwhile (a 401, a 403) still counts.

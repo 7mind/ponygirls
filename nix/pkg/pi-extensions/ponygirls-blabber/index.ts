@@ -24,14 +24,17 @@ import { COMMAND_DESCRIPTION, COMMAND_NAME, completeBlabberArguments, defaultNic
 import { drawMarker, frame, safeHandle, sanitizeNotice } from "./src/framing.ts";
 import { HttpBlabberClient } from "./src/http-client.ts";
 import { sameAgent, selfIdentity, type SelfIdentity } from "./src/identity.ts";
-import { decideDelivery, isDirect, isEligible, reportedActivity, splitBatches, WAKE_BUDGET } from "./src/policy.ts";
+import {
+  afterOwnUserMessages, decideDelivery, isDirect, isEligible, isOwnUserMessage, OWN_USER_MESSAGE_RULES, OWN_USER_MESSAGE_VARIANT, reportedActivity, splitBatches, WAKE_BUDGET,
+  type OwnUserMessageRule,
+} from "./src/policy.ts";
 import { describeFailure, Poller, type PollFailure } from "./src/poller.ts";
 import {
   configurationHelp, DEFAULTS_FILENAME, readToken, requireUsableCredential, resolveConnection, savedEndpointUsable, type Connection, type Credential, type SettingsEnvironment,
   type SettingsResolution,
 } from "./src/settings.ts";
 import {
-  deliveredCount, enableCursor, hasBlabberRecord, holdCauseAtStart, journalCursor, MESSAGE_TYPE, NOTICE_TYPE, reconstructState, reconstructWake, resumeCursor, STATE_TYPE, STATE_VERSION, WAKE_TYPE,
+  checkpointAfterAttach, deliveredCount, enableCursor, hasBlabberRecord, holdCauseAtStart, MESSAGE_TYPE, NOTICE_TYPE, reconstructState, reconstructWake, resumeCursor, STATE_TYPE, STATE_VERSION, WAKE_TYPE,
   type AcceptMode, type BlabberState, type HoldCause, type JournalEntry, type WakeEntry, type WakeState,
 } from "./src/state.ts";
 import { ACCEPT_TEXT, failureText, statusText, WAKE_TEXT } from "./src/status.ts";
@@ -67,6 +70,8 @@ export interface BlabberDependencies {
   nextMarker(): string;
   /** The operating-system account and the host this Pi runs on; null when it cannot be told. */
   host: { username(): string | null; hostname(): string | null };
+  /** Whether a chat message of the session's own user counts as the user's next prompt for the wake limits (Q213). */
+  ownUserMessage: OwnUserMessageRule;
 }
 
 /** One session runtime: its recorded state and, while enabled, its connection. */
@@ -158,6 +163,21 @@ function isStale(error: unknown): boolean {
 /** An answer that does not answer the request (another room, participant, policy): what the room did is unknown. */
 function doesNotAnswer(error: unknown): boolean {
   return error instanceof BlabberFailure && error.code === CLIENT_CODE.invalidResponse;
+}
+
+/**
+ * The notice of a poller that stopped. `forbidden` has two causes the server
+ * does not tell apart: the session was removed, or the room was archived.
+ */
+function stopNotice(room: string, failure: PollFailure): string {
+  const cause = `Blabber: polling of room ${room} stopped (${failureText(failure)}).`;
+  if (failure.code === "forbidden") {
+    return `${cause} This session was removed from the room, or the room was archived; the server does not say which. Run /blabber enable ${room} to join again; an archived room refuses until it is reopened.`;
+  }
+  if (failure.code === CLIENT_CODE.cursorNotOfRoom) {
+    return `${cause} The room is not the one this session's position was taken in. Run /blabber enable ${room} to join it again from its present head.`;
+  }
+  return `${cause} Run /blabber enable ${room} again once this is resolved.`;
 }
 
 export function registerBlabber(pi: ExtensionAPI, deps: BlabberDependencies): void {
@@ -341,8 +361,13 @@ export function registerBlabber(pi: ExtensionAPI, deps: BlabberDependencies): vo
    */
   const record = (s: Session, next: BlabberState, entries: readonly JournalEntry[], base: number): void => {
     const known = next.room !== null && next.endpoint !== null;
-    const delivered = known ? journalCursor(entries, { sessionId: s.sessionId, endpoint: next.endpoint!, owner: next.owner, room: next.room! }) : null;
-    const state: BlabberState = { ...next, cursor: known ? Math.max(base, delivered === null ? 0 : delivered) : 0 };
+    const checkpoint = known ? resumeCursor(entries, { sessionId: s.sessionId, endpoint: next.endpoint!, owner: next.owner, room: next.room! }) : 0;
+    recordAt(s, next, known ? Math.max(base, checkpoint) : 0);
+  };
+
+  /** Appends the state entry with exactly this cursor: the one that discards a checkpoint beyond the room's head. */
+  const recordAt = (s: Session, next: BlabberState, cursor: number): void => {
+    const state: BlabberState = { ...next, cursor };
     pi.appendEntry(STATE_TYPE, state);
     s.state = state;
     s.tracked = true;
@@ -466,7 +491,15 @@ export function registerBlabber(pi: ExtensionAPI, deps: BlabberDependencies): vo
     splitBatches(result.messages).forEach((batch, index) => {
       const direct = batch.filter(isDirect).length;
       const omitted = index === 0 ? result.omitted : 0;
-      const framed = frame({ kind: "incoming", room, self: confirmed.handle, messages: batch, omitted }, deps.nextMarker);
+      const framed = frame({ kind: "incoming", room, self: confirmed.handle, owner, messages: batch, omitted }, deps.nextMarker);
+      // Whether the own user's message counts as the next prompt is Q213's answer, applied before the delivery is decided.
+      const granted = afterOwnUserMessages({ budget: s.budget, abortHold: s.abortHold }, batch.filter((message) => isOwnUserMessage(message, owner)).length, deps.ownUserMessage);
+      if (granted.budget !== s.budget || granted.abortHold !== s.abortHold) {
+        s.budget = granted.budget;
+        s.abortHold = granted.abortHold;
+        // As for a prompt: a grant the journal refuses holds for this runtime only; each wake still needs its own debit written first.
+        if (s.tracked) writeWake(s, granted, false);
+      }
       // The unit is debited in the journal before Pi is asked for the turn: a wake whose debit
       // cannot be written is not asked for, so no reload can find it unspent.
       const triggerTurn = decideDelivery(direct, s.state.wake, s.budget, s.abortHold).triggerTurn
@@ -478,7 +511,7 @@ export function registerBlabber(pi: ExtensionAPI, deps: BlabberDependencies): vo
       const details: BatchView = {
         v: STATE_VERSION, sessionId: s.sessionId, endpoint, owner, room, firstSeq: batch[0]!.seq, lastSeq: batch[batch.length - 1]!.seq,
         count: batch.length, omitted, direct, triggered: triggerTurn,
-        self: confirmed.handle, running, held, messages: batch.map(shownMessage),
+        self: confirmed.handle, running, held, messages: batch.map((message) => shownMessage(message, owner)),
       };
       try {
         pi.enqueueMessage({ customType: MESSAGE_TYPE, content: framed.text, display: true, details }, { triggerTurn, deliverAs: "steer" });
@@ -529,11 +562,13 @@ export function registerBlabber(pi: ExtensionAPI, deps: BlabberDependencies): vo
           // Kept in memory: every later state entry carries this account, and every start confirms it again.
           s.state = { ...s.state, owner };
         }
-        if (owner === cursorOwner) return null;
-        const key = { sessionId: s.sessionId, endpoint, owner, room };
-        const rebased = enableCursor(withHost(s, [], () => s.ctx.sessionManager.getEntries()), key, result.cursor);
-        s.baseCursor = rebased;
-        return rebased;
+        const head = result.room.lastSeq;
+        const choice = owner === cursorOwner ? checkpointAfterAttach(cursor, result.cursor, head)
+          : enableCursor(withHost(s, [], () => s.ctx.sessionManager.getEntries()), { sessionId: s.sessionId, endpoint, owner, room }, result.cursor, head);
+        if (choice.discarded) discardCheckpoint(s, room, choice.cursor);
+        if (owner === cursorOwner && !choice.discarded) return null;
+        s.baseCursor = choice.cursor;
+        return choice.cursor;
       }),
       activity: () => withHost(s, Activity.Unknown, () => reportedActivity(!s.ctx.isIdle(), s.state.wake, s.budget, s.abortHold)),
       deliver: (result) => deliver(s, membership, result),
@@ -560,8 +595,7 @@ export function registerBlabber(pi: ExtensionAPI, deps: BlabberDependencies): vo
         },
         stopped: (failure) => {
           refreshBadge(s);
-          transcriptNotice(s, room, "stopped",
-            `Blabber: polling of room ${room} stopped (${failureText(failure)}). Run /blabber enable ${room} again once this is resolved.`, "error");
+          transcriptNotice(s, room, "stopped", stopNotice(room, failure), "error");
         },
       },
     });
@@ -569,6 +603,22 @@ export function registerBlabber(pi: ExtensionAPI, deps: BlabberDependencies): vo
     s.outage = false;
     poller.start();
     refreshBadge(s);
+  };
+
+  /**
+   * The checkpoint of the membership lies beyond the room's head: the room is
+   * not the one it was taken in. A state entry with the attach's cursor makes
+   * the journal forget it; if the journal refuses, the runtime pulls from the
+   * attach's cursor all the same and the next start finds the stale checkpoint
+   * and discards it again.
+   */
+  const discardCheckpoint = (s: Session, room: string, cursor: number): void => {
+    try {
+      recordAt(s, s.state, cursor);
+    } catch (error) {
+      if (isStale(error)) return;
+      notify(s, `Blabber: room ${room} is behind this session's saved position, which was discarded for this run only: the session journal refused the change (${failureText(describeFailure(error))}).`, "warning");
+    }
   };
 
   /**
@@ -742,7 +792,10 @@ export function registerBlabber(pi: ExtensionAPI, deps: BlabberDependencies): vo
       }
       const combined = signal === undefined ? s.lifetime.signal : AbortSignal.any([signal, s.lifetime.signal]);
       try {
-        const outcome = await runTool({ client: membership.client, room: membership.room, sessionKey: sessionKeyFor(s.sessionId), self: membership.confirmed.handle, nextMarker: deps.nextMarker },
+        const outcome = await runTool({
+          client: membership.client, room: membership.room, sessionKey: sessionKeyFor(s.sessionId), self: membership.confirmed.handle, owner: membership.confirmed.owner,
+          nextMarker: deps.nextMarker,
+        },
           toolCallId, params, combined);
         return { content: [{ type: "text", text: outcome.text }], details: outcome.details };
       } catch (error) {
@@ -896,9 +949,12 @@ export function registerBlabber(pi: ExtensionAPI, deps: BlabberDependencies): vo
       }
     };
     const entries = ctx.sessionManager.getEntries();
-    const base = enableCursor(entries, { sessionId: s.sessionId, endpoint, owner, room: command.room }, result.cursor);
+    const choice = enableCursor(entries, { sessionId: s.sessionId, endpoint, owner, room: command.room }, result.cursor, result.room.lastSeq);
+    const base = choice.cursor;
     try {
-      record(s, { ...previous, enabled: true, endpoint, owner, room: command.room, nick, about }, entries, base);
+      const next: BlabberState = { ...previous, enabled: true, endpoint, owner, room: command.room, nick, about };
+      if (choice.discarded) recordAt(s, next, base);
+      else record(s, next, entries, base);
     } catch (error) {
       const reason = reasonOf(error);
       // No membership without a record: the room is left again and nothing is polled.
@@ -916,7 +972,7 @@ export function registerBlabber(pi: ExtensionAPI, deps: BlabberDependencies): vo
       return;
     }
     const membership: Membership = { endpoint, room: command.room, client, confirmed: { owner, handle } };
-    const carried = sameRoom && old !== null && old.confirmed !== null && old.confirmed.owner === owner ? handedOver : 0;
+    const carried = sameRoom && !choice.discarded && old !== null && old.confirmed !== null && old.confirmed.owner === owner ? handedOver : 0;
     stopPolling(s);
     if (!sameRoom) {
       s.waiting = 0;
@@ -996,7 +1052,8 @@ export function registerBlabber(pi: ExtensionAPI, deps: BlabberDependencies): vo
       const result = await attachNow(s, membership.client, room, nick, s.state.about, mode, s.lifetime.signal);
       const owner = result.participant.owner;
       // Another account answered for the same token: its own checkpoint, or the cursor it was given.
-      const base = owner === cursorOwner ? s.baseCursor : enableCursor(ctx.sessionManager.getEntries(), { sessionId: s.sessionId, endpoint, owner, room }, result.cursor);
+      const base = owner === cursorOwner ? s.baseCursor
+        : enableCursor(ctx.sessionManager.getEntries(), { sessionId: s.sessionId, endpoint, owner, room }, result.cursor, result.room.lastSeq).cursor;
       confirmed = { owner, handle: result.participant.handle, cursor: owner === cursorOwner ? cursor : base, base };
     } catch (error) {
       if (!alive(s)) return;
@@ -1116,6 +1173,7 @@ export default function blabberExtension(pi: ExtensionAPI): void {
     timing: PRODUCTION_TIMING,
     scheduler: systemScheduler,
     nextMarker: marker,
+    ownUserMessage: OWN_USER_MESSAGE_RULES[OWN_USER_MESSAGE_VARIANT],
     host: {
       username: () => {
         try {
