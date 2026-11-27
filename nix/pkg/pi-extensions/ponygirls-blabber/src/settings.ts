@@ -244,6 +244,20 @@ export function requireUsableCredential(resolution: SettingsResolution, read: (c
   return resolution;
 }
 
+/**
+ * Whether an endpoint saved in a state entry passes today's rules: it is its
+ * own normalized form and does not carry the token. One that fails is never
+ * shown and counts as another endpoint than any the settings name.
+ */
+export function savedEndpointUsable(endpoint: string, token: string): boolean {
+  try {
+    return normalizeEndpoint(endpoint, true) === endpoint && !endpointCarriesToken(endpoint, token);
+  } catch (error) {
+    if (error instanceof SettingsError) return false;
+    throw error;
+  }
+}
+
 /** What `/blabber` prints when nothing is configured. */
 export function configurationHelp(defaultsPath: string): string {
   return [

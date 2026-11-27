@@ -6,7 +6,7 @@
 import type { Activity } from "@ponygirls/blabber-api/blabber/api/Activity.js";
 import { PullRequest } from "@ponygirls/blabber-api/blabber/api/PullRequest.js";
 import type { PullResult } from "@ponygirls/blabber-api/blabber/api/PullResult.js";
-import { BlabberFailure, CLIENT_CODE, clientFailure, requireCoherentPull, requireSupportedVersion, type BlabberClient } from "./client.ts";
+import { BlabberFailure, CLIENT_CODE, requireCoherentPull, requireSupportedVersion, type BlabberClient } from "./client.ts";
 import { sanitizeLine } from "./framing.ts";
 import { PULL_LIMIT } from "./policy.ts";
 import { SettingsError } from "./settings.ts";
@@ -82,17 +82,8 @@ export interface PollerInit {
   activity(): Activity;
   /** Hand a pull result to Pi. A throw means nothing of it counts as delivered. */
   deliver(result: PullResult): void;
-  /**
-   * A pull met another token than the membership's last attach used, and
-   * nothing was sent. The poller has ended without a report; the owner
-   * confirms the membership under the new token before anything is pulled.
-   */
-  credentialChanged(): void;
   reporter: PollerReporter;
 }
-
-/** How an attempt of the attach before the first pull ended. */
-export type AttachOutcome = { ok: true } | { ok: false; error: unknown };
 
 interface Inflight {
   controller: AbortController;
@@ -109,9 +100,6 @@ export class Poller {
   private ended = false;
   private inflight: Inflight | null = null;
   private attaching: AbortController | null = null;
-  /** Why the last attempt of the attach failed, while the loop waits for the next one. */
-  private attachFailure: unknown = null;
-  private attachWaiters: Array<(outcome: AttachOutcome) => void> = [];
   private failures = 0;
   private streak: { kind: StreakKind; since: number } | null = null;
   private sleepTimer: unknown = null;
@@ -133,40 +121,9 @@ export class Poller {
     return this.state;
   }
 
-  /** Nothing is pulled until an attach has confirmed the membership. */
-  get confirming(): boolean {
-    return this.attach !== null && !this.ended;
-  }
-
-  /**
-   * How the attach before the first pull ends: at once when none is pending,
-   * or with the failure of the last attempt while the loop backs off from it;
-   * otherwise when the attempt under way ends. `aborted` when the poller or
-   * the caller's signal ends first.
-   */
-  attachOutcome(signal: AbortSignal): Promise<AttachOutcome> {
-    const aborted: AttachOutcome = { ok: false, error: clientFailure(CLIENT_CODE.aborted, "the request was cancelled") };
-    if (this.ended || signal.aborted) return Promise.resolve(aborted);
-    if (this.attach === null) return Promise.resolve({ ok: true });
-    if (this.attaching === null && this.attachFailure !== null) return Promise.resolve({ ok: false, error: this.attachFailure });
-    return new Promise((resolve) => {
-      const waiter = (outcome: AttachOutcome): void => {
-        signal.removeEventListener("abort", withdraw);
-        resolve(outcome);
-      };
-      const withdraw = (): void => {
-        this.attachWaiters = this.attachWaiters.filter((candidate) => candidate !== waiter);
-        resolve(aborted);
-      };
-      this.attachWaiters.push(waiter);
-      signal.addEventListener("abort", withdraw, { once: true });
-    });
-  }
-
-  private settleAttach(outcome: AttachOutcome): void {
-    const waiters = this.attachWaiters;
-    this.attachWaiters = [];
-    for (const waiter of waiters) waiter(outcome);
+  /** Whether the attach this poller had to make before its first pull has succeeded, or none was needed. */
+  get attached(): boolean {
+    return this.attach === null;
   }
 
   start(): void {
@@ -187,7 +144,6 @@ export class Poller {
     this.clearTimers();
     this.inflight?.controller.abort();
     this.attaching?.abort();
-    this.settleAttach({ ok: false, error: clientFailure(CLIENT_CODE.aborted, "polling ended") });
   }
 
   private clearTimers(): void {
@@ -259,7 +215,6 @@ export class Poller {
   private async attachFirst(attach: (signal: AbortSignal) => Promise<number | null>): Promise<void> {
     const controller = new AbortController();
     this.attaching = controller;
-    this.attachFailure = null;
     try {
       await requireSupportedVersion(this.init.client, controller.signal);
       const cursor = await attach(controller.signal);
@@ -267,11 +222,6 @@ export class Poller {
       if (cursor !== null) this.cursorValue = cursor;
       this.attach = null;
       if (this.state.kind === "connecting") this.state = { kind: "connected" };
-      this.settleAttach({ ok: true });
-    } catch (error) {
-      this.attachFailure = error;
-      this.settleAttach({ ok: false, error });
-      throw error;
     } finally {
       this.attaching = null;
     }
@@ -330,12 +280,6 @@ export class Poller {
         continue;
       } catch (error) {
         if (this.ended) return;
-        if (error instanceof BlabberFailure && error.code === CLIENT_CODE.credentialChanged) {
-          // Nothing went out; the cursor and owner belong to the old token's membership and are not used again here.
-          this.stop();
-          this.init.credentialChanged();
-          return;
-        }
         delay = this.failed("outage", error);
       }
       if (delay === null) return;

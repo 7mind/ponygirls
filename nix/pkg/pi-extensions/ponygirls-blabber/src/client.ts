@@ -41,18 +41,7 @@ export const CLIENT_CODE = {
   invalidCredential: "invalid-credential",
   /** `GET /api/versions` does not list this client's version. */
   versionMismatch: "version-mismatch",
-  /** The token read for a request of the membership is not the one its last attach used; nothing was sent. */
-  credentialChanged: "credential-changed",
 } as const;
-
-/** The routes that carry the token; the version check carries none. */
-export type AuthenticatedOperation = "attach" | "detach" | "post" | "pull" | "history" | "roster";
-
-/** What a token is read for: one request of one operation. */
-export interface TokenUse {
-  operation: AuthenticatedOperation;
-  request: object;
-}
 
 export class BlabberFailure extends Error {
   readonly code: string;

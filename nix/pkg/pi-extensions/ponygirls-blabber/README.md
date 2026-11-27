@@ -54,15 +54,16 @@ file (`allowInsecureHttp` is then false).
   split by separators, or in another case) is refused before
   it is shown, requested or recorded: `/blabber` reports `invalid-endpoint`
   with a text that repeats neither, and every request checks it again with the
-  token it read.
-- The settings count as usable only while the token can be read: `/blabber`
-  and `/blabber enable` read it once to check the endpoint.
+  token it carries.
+- `/blabber enable` and a session start with Blabber enabled read the token
+  once; the settings count as usable only when it can be read. `/blabber`
+  reads it too, only to check the endpoint before showing it, and drops it.
 - The token is 43 base64url characters. A token file holds exactly that and at
   most one trailing line feed. It is opened without blocking, and anything but
   a regular file (a FIFO, a device, a directory) is an invalid credential, so
-  a FIFO without a writer cannot stop Pi. It is read for each request and held by no
-  field, so a rotated file is picked up and nothing survives a failure; it is
-  never logged or shown. A response that carries the token in any string or
+  a FIFO without a writer cannot stop Pi. It is held in memory by the
+  membership it was read for (see "The token is bound to the membership"); it
+  is never logged, shown or written to the journal. A response that carries the token in any string or
   key, JSON escapes resolved, is discarded whole: the failure is then named
   from the HTTP status with a text of the client's own. The comparison drops
   every character a token cannot contain, so a token with controls or
@@ -322,7 +323,8 @@ One long poll at a time: `pull(after = cursor, limit = 20, waitMs = 25000, activ
 ### Notices
 
 Wake-budget exhaustion, the start and the end of an outage, the stop of
-polling, and a membership confirmed under a changed token are `blabber-notice` custom messages: plain text, `display: true`,
+polling, and a session start whose token names another account than the saved
+state are `blabber-notice` custom messages: plain text, `display: true`,
 `triggerTurn: false`, `details {v:1, sessionId, room, kind}`. They are in the
 session journal, so a reload keeps them, and Pi shows them with its default
 rendering. The `context` handler leaves them out of every provider request,
@@ -367,24 +369,27 @@ resumed session takes the account its confirming attach names; the cursor a
 running poller reached is not carried over to another account. Entries
 written before owners were recorded match no confirmed account.
 
-**A token that changes while the session is enabled.** The extension keeps a
-SHA-256 digest of the token the last successful attach used, in memory only
-(never in the journal or in message details), and every pull, post, history,
-roster and detach compares the token it has just read with it. On a difference
-nothing is sent: the running pull is withdrawn, the session attaches again under
-the new token (which confirms room, nick, owner and policy and selects that
-owner's checkpoint, or without one the cursor `attach` returned), one
-`credential-changed` notice names the handle it continues under, and polling
-resumes; an attach that fails backs off, or stops polling on `unauthorized`,
-with nothing pulled meanwhile. A tool call that meets the change goes the same
-way before it sends, a detach is not sent and is reported as failed, and an
-unchanged token adds no attach.
+**The token is bound to the membership.** The token is read at `/blabber
+enable` and at session start and kept in memory until disable or shutdown;
+every request of the membership (pull, post, history, roster, detach, and the
+attaches the extension sends by itself) carries it, and the file is not read
+again. To use a rotated token, run `/blabber enable` again or restart the
+session; a revoked token stops polling with a notice. `/blabber enable` first
+withdraws the running pull and drops what it still returns, then reads the
+token and attaches; only an attach that confirmed room, nick, owner and policy,
+and a state the journal took, replace the membership, and a refused state
+leaves the session without one. A start whose token names another account than
+the saved state says so once, with the handle; while a resumed session's first
+attach is pending or has failed, the tool sends nothing and fails as
+`unavailable`.
 
 **Checkpoints are bound to the service instance.** State entries and batch
 details carry the normalized `endpoint`; a cursor counts only for the same
 session, endpoint and room. A session saved as enabled on one endpoint is not
 resumed when the settings name another: nothing is polled, the tool stays
-hidden, and one notice names both. `/blabber enable <room>` then is a fresh
+hidden, and one notice names both; a saved endpoint that today's rules refuse
+(one that carries the token, for instance) is not named and counts as another.
+`/blabber enable <room>` then is a fresh
 attach on the new instance and starts from that instance's cursor; in a
 running session it also leaves the room on the old instance first.
 
@@ -448,7 +453,6 @@ messages out of provider requests. The stored transcript is not rewritten.
 | `src/client.ts` | the client contract and `BlabberFailure` |
 | `src/http-client.ts`, `src/wire.ts` | the HTTP implementation: generated codecs, response checks, deadlines |
 | `src/settings.ts` | defaults file, environment overrides, endpoint and token rules |
-| `src/credential.ts` | the digest of the token the membership was confirmed with, and the check before each request |
 | `src/identity.ts` | the session's `AgentInfo`, the patterns, how others' reports are shown |
 | `src/policy.ts` | batching, the `triggerTurn` decision, the reported activity (pure) |
 | `src/framing.ts` | the text of a batch, sanitizing, markers |

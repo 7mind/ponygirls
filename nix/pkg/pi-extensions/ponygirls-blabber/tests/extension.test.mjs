@@ -2,7 +2,6 @@
 process.env.TZ = "UTC";
 
 import assert from "node:assert/strict";
-import { createHash } from "node:crypto";
 import test from "node:test";
 import { Accept } from "@ponygirls/blabber-api/blabber/api/Accept.js";
 import { Activity } from "@ponygirls/blabber-api/blabber/api/Activity.js";
@@ -25,6 +24,7 @@ const KEY = `pi:${SESSION}`;
 const ROOM = "deploy-sync";
 const SELF = "pavel/ponygirls-4964";
 const TOKEN = "AbCdEfGhIjKlMnOpQrStUvWxYz0123456789-_AbCdE";
+const CAROL_TOKEN = "CarolCarolCarolCarolCarolCarolCarolCarol123";
 const ENDPOINT = "https://blabber.example";
 const DEFAULTS = JSON.stringify({ version: 1, endpoint: ENDPOINT, tokenFile: "/run/secrets/blabber-token", allowInsecureHttp: false });
 const never = new AbortController().signal;
@@ -101,9 +101,14 @@ function fixture(options = {}) {
     attachGate: null,
     /** A promise the answer of the next pull waits for after the server produced it, once. */
     pullGate: null,
-    /** What the token file holds now, and the account the service authenticates it as. */
+    /** What the token file holds now. */
     token: TOKEN,
-    owner: "pavel",
+    /** The account the service authenticates each token as. */
+    accounts: new Map([[TOKEN, "pavel"], [CAROL_TOKEN, "carol"]]),
+    /** How often the extension read the token (the file, or BLABBER_TOKEN). */
+    tokenReads: 0,
+    /** Token reads, attaches and withdrawn pulls, in order. */
+    trace: [],
     /** `() => Error | null`: what the marker source throws instead of drawing (framing then fails). */
     markerFault: () => null,
   };
@@ -164,30 +169,29 @@ function fixture(options = {}) {
     defaultsPath: "/agent/blabber.json",
     readDefaults: () => host.defaults,
     env,
-    readToken: (credential) => (credential.kind === "literal" ? credential.token : host.token),
-    connect: (connection, readToken) => {
+    readToken: (credential) => {
+      host.tokenReads++;
+      host.trace.push("read");
+      return credential.kind === "literal" ? credential.token : host.token;
+    },
+    connect: (connection, token) => {
       connections.push(connection);
-      // As the HTTP client: the token is read for each authenticated request, and a throw sends nothing. The account
-      // is the one the token names at the time of the call.
-      const as = (operation, request) => {
-        readToken({ operation, request });
-        return serviceAt(connection.endpoint).client(host.owner);
-      };
-      const client = {
-        versions: (signal) => serviceAt(connection.endpoint).client(host.owner).versions(signal),
-        attach: async (request, signal) => as("attach", request).attach(request, signal), detach: async (request, signal) => as("detach", request).detach(request, signal),
-        post: async (request, signal) => as("post", request).post(request, signal), pull: async (request, signal) => as("pull", request).pull(request, signal),
-        history: async (request, signal) => as("history", request).history(request, signal), roster: async (request, signal) => as("roster", request).roster(request, signal),
-      };
+      // As the HTTP client: every request carries the token the client was made with. The service authenticates it as
+      // the account that token names; the service's log records that account for each request.
+      const owner = host.accounts.get(token);
+      if (owner === undefined) throw new Error("the fixture has no account for this token");
+      const client = serviceAt(connection.endpoint).client(owner);
       return {
         ...client,
         attach: async (request, signal) => {
+          host.trace.push(`attach ${owner}`);
           const gate = host.attachGate;
           host.attachGate = null;
           if (gate !== null) await gate;
           return host.attachResult(await client.attach(request, signal));
         },
         pull: async (request, signal) => {
+          signal.addEventListener("abort", () => host.trace.push(`withdrawn ${owner}`), { once: true });
           const result = await client.pull(request, signal);
           const gate = host.pullGate;
           host.pullGate = null;
@@ -1402,7 +1406,7 @@ test("an enable the session journal refuses leaves the room again and no half-en
   assert.deepEqual(f.scheduler.pending(), []);
   assert.deepEqual(f.states(), []);
   assert.deepEqual(f.notifications.map(text), [
-    `error: Blabber: could not enable: the session journal refused the state (error: ${REFUSED}). Left room ${ROOM} again; this session is disabled.`,
+    `error: Blabber: could not enable: the session journal refused the state (error: ${REFUSED}). Left room ${ROOM} again; this session is not enabled.`,
   ]);
   await assert.rejects(f.tool().execute("call_1", { action: "who" }, undefined, undefined, f.ctx), /Blabber is not enabled in this session/);
   await f.command("");
@@ -1417,15 +1421,16 @@ test("an enable the session journal refuses leaves the room again and no half-en
   assert.deepEqual(g.operations().slice(-4), ["versions", "detach", "attach", "detach"]);
   assert.equal(g.toolShown(), false);
   assert.equal(g.service.waiting(), 0);
-  assert.match(g.notifications.at(-1).message, /^Blabber: could not enable: the session journal refused the state .* Left room perf-hunt again; this session is disabled\. The session journal refused the change .*the saved session still says enabled/);
-  // A change within the same room keeps the running session as it was.
+  assert.match(g.notifications.at(-1).message, /^Blabber: could not enable: the session journal refused the state .* Left room perf-hunt again; this session is not enabled\. The session journal refused the change .*the saved session still says enabled/);
+  // Within the same room too: without a record there is no membership, and nothing is polled.
   const { f: h, alice } = await enabled();
   h.host.appendFault = refuseType("blabber-state");
   await h.command(`enable ${ROOM} about changed`);
-  assert.match(h.notifications.at(-1).message, /^Blabber: the session journal refused the change .* The session keeps polling room deploy-sync as before/);
-  assert.equal(h.toolShown(), true);
-  await alice.say([SELF], "still delivered");
-  assert.equal(h.enqueued.length, 1);
+  assert.match(h.notifications.at(-1).message, /^Blabber: could not enable: the session journal refused the state .* Left room deploy-sync again; this session is not enabled\./);
+  assert.equal(h.toolShown(), false);
+  await alice.say([], "not delivered");
+  await h.scheduler.advance(PRODUCTION_TIMING.pollWaitMs);
+  assert.deepEqual(h.enqueued, []);
 });
 
 test("wake and accept changes the session journal refuses are not applied, and the room is put back", async () => {
@@ -1911,8 +1916,7 @@ test("checkpoints belong to the account attach confirmed: two owners on one endp
   await alice.say([], "between 4");
   await alice.say([], "between 5");
   // The token file now names carol's account: her membership of the room is new, at the head.
-  f.host.token = "CarolCarolCarolCarolCarolCarolCarolCarol123";
-  f.host.owner = "carol";
+  f.host.token = CAROL_TOKEN;
   await f.command(`enable ${ROOM}`);
   const carolPulls = () => f.service.log.filter((call) => call.owner === "carol" && call.operation === "pull");
   assert.equal(carolPulls().at(-1).request.after, 5, "carol starts where attach put her, not at pavel's 3");
@@ -1923,14 +1927,13 @@ test("checkpoints belong to the account attach confirmed: two owners on one endp
   // Back to pavel's token: his own checkpoint, 3, decides; nothing after it is skipped.
   await f.command("disable");
   f.host.token = TOKEN;
-  f.host.owner = "pavel";
   await alice.say([], "for pavel 7");
   await f.command(`enable ${ROOM}`);
   assert.equal(f.calls("pull").at(-2).request.after, 3);
   assert.deepEqual(f.enqueued.slice(-1).map((delivery) => [delivery.message.details.owner, delivery.message.details.firstSeq, delivery.message.details.lastSeq]), [["pavel", 4, 7]]);
   // A token change while enabled, then a reload: the resume attach confirms carol, so carol's checkpoint (6) decides, not pavel's 7.
   await f.shutdown("reload");
-  f.host.owner = "carol";
+  f.host.token = CAROL_TOKEN;
   const carolBefore = carolPulls().length;
   await f.start("reload");
   assert.equal(carolPulls()[carolBefore].request.after, 6);
@@ -1940,7 +1943,7 @@ test("checkpoints belong to the account attach confirmed: two owners on one endp
   assert.deepEqual(f.enqueued.at(-1).message.details.owner, "carol");
   assert.deepEqual([f.enqueued.at(-1).message.details.firstSeq, f.enqueued.at(-1).message.details.lastSeq], [8, 8]);
   // Enabling the same room again in the running session under pavel does not carry carol's in-memory cursor over.
-  f.host.owner = "pavel";
+  f.host.token = TOKEN;
   const pavelBefore = f.calls("pull").length;
   await f.command(`enable ${ROOM}`);
   assert.equal(f.calls("pull")[pavelBefore].request.after, 7, "pavel's own checkpoint, not carol's 8");
@@ -2015,14 +2018,9 @@ test("an endpoint whose path holds a percent sign is refused before it is shown,
   assert.equal(f.toolShown(), true);
 });
 
-const CAROL_TOKEN = "CarolCarolCarolCarolCarolCarolCarolCarol123";
-
-/** The forms a digest of either token could take in a record. */
-function tokenDigests() {
-  return [TOKEN, CAROL_TOKEN].flatMap((token) => {
-    const digest = createHash("sha256").update(token, "utf8").digest();
-    return [digest.toString("hex"), digest.toString("base64").replace(/=+$/, ""), digest.toString("base64url")];
-  });
+/** Each pull since `from` as the account the service authenticated it as and the cursor it carried. */
+function pullsSince(f, from) {
+  return f.service.log.slice(from).filter((call) => call.operation === "pull").map((call) => [call.owner, call.request.after]);
 }
 
 /**
@@ -2035,112 +2033,176 @@ async function twoOwners() {
   await alice.say([], "for pavel 1");
   await f.shutdown("reload");
   f.host.token = CAROL_TOKEN;
-  f.host.owner = "carol";
   await f.start("reload");
   await alice.say([], "for carol 2");
   await f.shutdown("reload");
   f.host.token = TOKEN;
-  f.host.owner = "pavel";
   await f.start("reload");
   await alice.say([], "for pavel 3");
   await alice.say([], "for pavel 4");
   assert.deepEqual(f.enqueued.map((delivery) => [delivery.message.details.owner, delivery.message.details.firstSeq, delivery.message.details.lastSeq]),
     [["pavel", 1, 1], ["carol", 2, 2], ["pavel", 2, 2], ["pavel", 3, 3], ["pavel", 4, 4]]);
-  assert.equal(f.lastPull().after, 4, "pavel polls after his cursor");
-  assert.deepEqual(f.noticeMessages(), [], "no notice so far");
+  assert.deepEqual(f.lastPull().after, 4);
   return { f, alice };
 }
 
-function pullsSince(f, from) {
-  return f.service.log.slice(from).filter((call) => call.operation === "pull").map((call) => [call.owner, call.request.after]);
-}
-
-test("a token that changes while polling: nothing is pulled with the old cursor, the attach under the new token selects its owner's checkpoint, one notice", async () => {
-  const { f, alice } = await twoOwners();
-  const from = f.service.log.length;
-  const delivered = f.enqueued.length;
-  // The token file now holds carol's token. The running long poll went out under pavel's before the change.
-  f.host.token = CAROL_TOKEN;
-  f.host.owner = "carol";
-  await f.scheduler.advance(PRODUCTION_TIMING.pollWaitMs);
-  const after = f.service.log.slice(from);
-  assert.deepEqual(after.filter((call) => call.operation === "attach").map((call) => call.owner), ["carol"], "attached again, once, under the new token");
-  assert.deepEqual(pullsSince(f, from)[0], ["carol", 2], "the next pull carries carol's checkpoint");
-  assert.ok(!pullsSince(f, from).some(([owner]) => owner === "pavel"), "no pull under pavel after the change");
-  assert.deepEqual(after.findIndex((call) => call.operation === "attach") < after.findIndex((call) => call.operation === "pull"), true, "nothing pulled before the attach");
-  assert.deepEqual(f.enqueued.slice(delivered).map((delivery) => [delivery.message.details.owner, delivery.message.details.firstSeq, delivery.message.details.lastSeq]),
-    [["carol", 3, 4]], "what carol had not seen is delivered, recorded under carol");
-  assert.deepEqual(f.noticeMessages().map((item) => [item.message.details.kind, item.message.content]),
-    [["credential-changed", `Blabber: the credential changed; this session continues in room ${ROOM} as carol/ponygirls-4964.`]]);
-  // Polling resumes under carol.
-  await alice.say([], "for carol 5");
-  assert.deepEqual(f.enqueued.slice(delivered + 1).map((delivery) => [delivery.message.details.owner, delivery.message.details.lastSeq]), [["carol", 5]]);
-  assert.equal(f.noticeMessages().length, 1, "exactly one notice");
-  // The digest is kept in memory only: no journal entry, no message details, no notification carries it.
-  const records = JSON.stringify([f.entries, f.enqueued.map((delivery) => delivery.message.details), f.noticeMessages().map((item) => item.message), f.notifications]);
-  for (const form of [...tokenDigests(), TOKEN, CAROL_TOKEN]) assert.ok(!records.includes(form), "no digest or token in a record");
-});
-
-test("a tool call that meets a changed token withdraws the running pull and attaches under the new token before it sends anything", async () => {
-  const { f, alice } = await twoOwners();
-  const from = f.service.log.length;
-  const delivered = f.enqueued.length;
-  f.host.token = CAROL_TOKEN;
-  f.host.owner = "carol";
-  const result = await f.tool().execute("call-1", { action: "send", body: "hello from the new token" }, undefined, undefined, f.ctx);
-  await settle();
-  assert.match(result.content[0].text, /^sent #5 to the room/);
-  const after = f.service.log.slice(from).map((call) => [call.owner, call.operation]);
-  assert.deepEqual(after.filter(([, operation]) => operation === "attach" || operation === "post"), [["carol", "attach"], ["carol", "post"]], "the post went out after the attach, under carol");
-  assert.ok(!after.some(([owner]) => owner === "pavel"), "nothing went out under pavel");
-  assert.deepEqual(pullsSince(f, from)[0], ["carol", 2]);
-  assert.equal(f.noticeMessages().length, 1);
-  assert.equal(f.noticeMessages()[0].message.details.kind, "credential-changed");
-  // pavel's withdrawn long poll delivers nothing: what alice says now reaches carol only.
-  await alice.say([], "for carol 6");
-  assert.deepEqual(f.enqueued.slice(delivered).map((delivery) => [delivery.message.details.owner, delivery.message.details.firstSeq, delivery.message.details.lastSeq]),
-    [["carol", 3, 4], ["carol", 6, 6]]);
-});
-
-test("an attach under the changed token that fails backs off with nothing pulled meanwhile; an unauthorized one stops polling", async () => {
-  const { f } = await twoOwners();
-  const from = f.service.log.length;
-  f.host.token = CAROL_TOKEN;
-  f.host.owner = "carol";
-  f.service.fault = (operation, owner) => (owner === "carol" && operation === "attach" ? new BlabberFailure("network", "the request failed", null, null) : null);
-  await f.scheduler.advance(PRODUCTION_TIMING.pollWaitMs);
-  assert.deepEqual(pullsSince(f, from), [], "nothing is pulled while the attach fails");
-  assert.deepEqual(f.notices().map((line) => line.split(":")[0]), ["outage"]);
-  await f.scheduler.advance(1_000 + 2_000);
-  assert.deepEqual(pullsSince(f, from), []);
-  f.service.fault = () => null;
-  await f.scheduler.advance(4_000);
-  assert.deepEqual(pullsSince(f, from)[0], ["carol", 2]);
-  assert.deepEqual(f.notices().map((line) => line.split(":")[0]), ["outage", "credential-changed", "recovered"]);
-  // Another change, and the server refuses the new token: polling stops.
-  const next = f.service.log.length;
-  f.host.token = TOKEN;
-  f.host.owner = "pavel";
-  f.service.fault = (operation, owner) => (owner === "pavel" && operation === "attach" ? new BlabberFailure("unauthorized", "unauthorized", 401, null) : null);
-  await f.scheduler.advance(PRODUCTION_TIMING.pollWaitMs);
-  assert.deepEqual(pullsSince(f, next), []);
-  assert.equal(f.notices().at(-1).split(":")[0], "stopped");
-  assert.deepEqual(f.scheduler.pending(), []);
-});
-
-test("an unchanged token makes no extra attach: polls, a tool call and an activity change go out under the confirmed membership", async () => {
+test("the token is bound to the membership: a token file replaced while polling changes nothing, no attach, no notice, no read", async () => {
   const { f, alice } = await enabled();
-  const attaches = f.calls("attach").length;
   await alice.say([], "one");
-  await f.scheduler.advance(3 * PRODUCTION_TIMING.pollWaitMs);
+  const from = f.service.log.length;
+  const reads = f.host.tokenReads;
+  const notices = f.noticeMessages().length;
+  f.host.token = CAROL_TOKEN;
+  await f.scheduler.advance(2 * PRODUCTION_TIMING.pollWaitMs);
+  await alice.say([], "two");
   f.runStarts();
   await f.scheduler.advance(PRODUCTION_TIMING.activityDebounceMs);
-  await f.tool().execute("call-1", { action: "who" }, undefined, undefined, f.ctx);
   f.runSettles();
+  await f.tool().execute("call-1", { action: "send", body: "still pavel" }, undefined, undefined, f.ctx);
+  await f.tool().execute("call-2", { action: "who" }, undefined, undefined, f.ctx);
   await f.scheduler.advance(PRODUCTION_TIMING.pollWaitMs);
-  assert.equal(f.calls("attach").length, attaches);
-  assert.ok(f.calls("pull").length >= 5);
+  const after = f.service.log.slice(from);
+  assert.deepEqual([...new Set(after.filter((call) => call.owner !== "alice").map((call) => call.owner))], ["pavel"], "every request carries the first token");
+  assert.deepEqual(after.filter((call) => call.operation === "attach"), []);
+  const pulls = pullsSince(f, from);
+  assert.ok(pulls.length >= 4);
+  assert.deepEqual(pulls.slice(0, 2), [["pavel", 1], ["pavel", 1]], "with the first owner's cursor");
+  assert.ok(pulls.every(([owner, cursor]) => owner === "pavel" && cursor >= 1));
+  assert.deepEqual(f.enqueued.map((delivery) => [delivery.message.details.owner, delivery.message.details.lastSeq]), [["pavel", 1], ["pavel", 2]]);
+  assert.equal(f.noticeMessages().length, notices);
+  assert.equal(f.host.tokenReads, reads, "the token file is not read while enabled");
+});
+
+test("enable after the token file changed: the old pull is withdrawn first and what it still returns is dropped; polling resumes from the new owner's checkpoint", async () => {
+  const { f, alice } = await twoOwners();
+  f.host.token = CAROL_TOKEN;
+  let release;
+  f.host.pullGate = new Promise((resolve) => { release = resolve; });
+  // The server answers pavel's waiting pull; the answer is held on its way back.
+  await alice.say([], "five");
+  const from = f.service.log.length;
+  const delivered = f.enqueued.length;
+  f.host.trace.length = 0;
+  f.notifications.length = 0;
+  await f.command(`enable ${ROOM}`);
+  assert.deepEqual(f.host.trace.slice(0, 3), ["withdrawn pavel", "read", "attach carol"], "withdrawn, then read, then attached");
+  release();
+  await settle();
+  assert.deepEqual(pullsSince(f, from)[0], ["carol", 2], "carol's checkpoint");
+  assert.ok(!pullsSince(f, from).some(([owner]) => owner === "pavel"));
+  assert.deepEqual(f.enqueued.slice(delivered).map((delivery) => [delivery.message.details.owner, delivery.message.details.firstSeq, delivery.message.details.lastSeq]),
+    [["carol", 3, 5]], "the old pull delivered nothing; carol gets what she had not seen");
+  assert.equal(Math.max(...f.journal("blabber-message").filter((entry) => entry.details.owner === "pavel").map((entry) => entry.details.lastSeq)), 4, "pavel's cursor did not move");
+  assert.deepEqual([f.states().at(-1).owner, f.states().at(-1).enabled], ["carol", true]);
+  assert.equal(f.notifications.length, 1);
+  assert.match(f.notifications[0].message, /^Blabber: joined room deploy-sync as carol\/ponygirls-4964; .* This session now acts as carol\/ponygirls-4964, under another account than before\./);
+  await alice.say([], "six");
+  assert.deepEqual(f.enqueued.at(-1).message.details.owner, "carol");
+});
+
+test("an enable whose state the journal refuses leaves the session without a membership: nothing polled under either owner, tool hidden", async () => {
+  const { f } = await twoOwners();
+  f.host.token = CAROL_TOKEN;
+  f.host.appendFault = refuseType("blabber-state");
+  f.notifications.length = 0;
+  await f.command(`enable ${ROOM}`);
+  const from = f.service.log.length;
+  await f.scheduler.advance(5 * PRODUCTION_TIMING.pollWaitMs);
+  assert.deepEqual(pullsSince(f, from), []);
+  assert.equal(f.toolShown(), false);
+  assert.equal(f.notifications.length, 1);
+  assert.match(f.notifications[0].message, /^Blabber: could not enable: the session journal refused the state .*; this session is not enabled\./);
+  await assert.rejects(f.tool().execute("call-1", { action: "who" }, undefined, undefined, f.ctx), /Blabber is not enabled in this session/);
+});
+
+test("a model change and an accept change after the token file changed attach with the membership's token", async () => {
+  const { f } = await enabled();
+  const from = f.service.log.length;
+  const reads = f.host.tokenReads;
+  f.host.token = CAROL_TOKEN;
+  f.selectModel("openai", "gpt-6");
+  await f.scheduler.advance(PRODUCTION_TIMING.identityDebounceMs);
+  await f.command("accept own");
+  const attaches = f.service.log.slice(from).filter((call) => call.operation === "attach");
+  assert.deepEqual(attaches.map((call) => [call.owner, call.request.agent.model, call.request.accept]), [["pavel", "openai/gpt-6", "Room"], ["pavel", "openai/gpt-6", "Own"]]);
+  assert.equal(f.host.tokenReads, reads);
+  assert.deepEqual(pullsSince(f, from).filter(([owner]) => owner !== "pavel"), []);
+});
+
+test("unauthorized on a pull stops polling with one notice: no further request, no read of the token file", async () => {
+  const { f } = await enabled();
+  const reads = f.host.tokenReads;
+  f.service.fault = (operation, owner) => (owner === "pavel" && operation === "pull" ? new BlabberFailure("unauthorized", "unauthorized", 401, null) : null);
+  await f.scheduler.advance(PRODUCTION_TIMING.pollWaitMs);
+  const requests = f.service.log.length;
+  await f.scheduler.advance(10 * PRODUCTION_TIMING.pollWaitMs);
+  assert.equal(f.service.log.length, requests);
+  assert.deepEqual(f.notices().map((line) => line.split(":")[0]), ["stopped"]);
+  assert.match(f.notices()[0], /Run \/blabber enable deploy-sync again/);
+  assert.equal(f.host.tokenReads, reads);
+});
+
+const notAttached = (error) => error.message.startsWith("unavailable: this session is not attached to room deploy-sync yet, so nothing was sent");
+
+test("a resumed session whose first attach is pending or failed sends nothing for a tool call and fails it as unavailable", async () => {
+  const { f } = await enabled();
+  await f.shutdown("reload");
+  let release;
+  f.host.attachGate = new Promise((resolve) => { release = resolve; });
+  await f.start("reload");
+  const pending = f.service.log.length;
+  await assert.rejects(f.tool().execute("call-1", { action: "send", body: "too early" }, undefined, undefined, f.ctx),
+    notAttached);
+  assert.equal(f.service.log.length, pending, "nothing sent");
+  release();
+  await settle();
+  // A failed first attach.
+  await f.shutdown("reload");
+  f.service.fault = (operation, owner) => (owner === "pavel" && operation === "attach" ? new BlabberFailure("network", "the request failed", null, null) : null);
+  await f.start("reload");
+  const failed = f.service.log.length;
+  await assert.rejects(f.tool().execute("call-2", { action: "who" }, undefined, undefined, f.ctx), notAttached);
+  assert.equal(f.service.log.length, failed);
+  f.service.fault = () => null;
+  await f.scheduler.advance(1_000);
+  const who = await f.tool().execute("call-3", { action: "who" }, undefined, undefined, f.ctx);
+  assert.match(who.content[0].text, /^room deploy-sync: 2 participants/);
+});
+
+test("a session start with an enabled state reads the token once; another account than the saved state names is said once", async () => {
+  const { f, alice } = await enabled();
+  await f.shutdown("reload");
+  const reads = f.host.tokenReads;
+  await f.start("reload");
+  await alice.say([], "one");
+  await f.scheduler.advance(3 * PRODUCTION_TIMING.pollWaitMs);
+  assert.equal(f.host.tokenReads, reads + 1);
   assert.deepEqual(f.noticeMessages(), []);
+  await f.shutdown("reload");
+  f.host.token = CAROL_TOKEN;
+  await f.start("resume");
+  await f.scheduler.advance(3 * PRODUCTION_TIMING.pollWaitMs);
+  assert.equal(f.host.tokenReads, reads + 2);
+  assert.deepEqual(f.noticeMessages().map((item) => [item.message.details.kind, item.message.content]),
+    [["account-changed", "Blabber: the token names another account than this session's saved state; it now acts in room deploy-sync as carol/ponygirls-4964."]]);
+  // No record holds a token.
+  const records = JSON.stringify([f.entries, f.noticeMessages().map((item) => item.message), f.notifications]);
+  for (const token of [TOKEN, CAROL_TOKEN]) assert.ok(!records.includes(token));
+});
+
+test("a saved endpoint that today's rules refuse is neither shown nor resumed: it counts as another endpoint, named generically", async () => {
+  const { f } = await enabled();
+  await f.exit();
+  const saved = f.states().at(-1);
+  f.entries.push({ type: "custom", customType: "blabber-state", data: { ...saved, endpoint: `https://blabber.example/${TOKEN}` } });
+  const requests = f.service.log.length;
+  f.notifications.length = 0;
+  await f.start("resume");
+  assert.equal(f.service.log.length, requests);
+  assert.equal(f.toolShown(), false);
+  assert.equal(f.notifications.length, 1);
+  assert.equal(f.notifications[0].message,
+    `Blabber: this session is enabled for room ${ROOM} on another endpoint than the connection settings name. Nothing is polled; run /blabber enable ${ROOM} to join there, or /blabber disable.`);
 });
 
 /** Pi mounts the published badge: what it draws in the padded and the compact form. */
