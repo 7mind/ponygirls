@@ -2,7 +2,7 @@ package blabber.http
 
 import blabber.api
 import blabber.auth.Actor
-import blabber.domain.{FaultReason, Limits, Message, Syntax}
+import blabber.domain.{AccountType, Caller, CredentialKind, FaultReason, Limits, Message, Syntax}
 import blabber.storage.{ChatStore, ChatTransaction, MemoryChatStore}
 import blabber.support.{ChatSuite, Fixtures, ForwardingTransaction}
 import cats.effect.IO
@@ -378,6 +378,24 @@ final class HttpSuite extends ChatSuite {
       _ = assert(lines.exists(line => line.contains("\"route\":\"search\"") && line.contains("\"status\":200")), lines.mkString("\n"))
       _ = assert(lines.exists(line => line.contains("\"route\":\"capabilities\"") && line.contains("\"status\":200")), lines.mkString("\n"))
       _ = assert(!lines.exists(_.contains("kestrel")), lines.mkString("\n"))
+    } yield ()
+  }
+
+  check("search checks the caller's standing again through the Callers port before it reads the page") { routes =>
+    val request = api.SearchRequest("kestrel", api.SearchMode.Lexical, Some("deploy-sync"), None, None, false, true, 0, 10)
+    for {
+      _ <- routes.attach(Accounts.Alice, "pi:a1", "api")
+      _ <- routes.post(Accounts.Alice, "pi:a1", "harbour kestrel")
+      _ <- routes.browser("join", "alice", api.JoinRequest.codecJson, api.JoinRequest("deploy-sync", "", None))
+      served <- routes.browser("search", "root", api.SearchRequest.codecJson, request)
+      _ = assertEquals((served.status, served.as(api.SearchResult.codecJson).total), (200, 1L), served.body)
+      // The administrator demoted, and alice's session ended, after the request was admitted.
+      _ <- routes.rechecked.set(Map("session-root" -> Some(Caller("root", AccountType.Human, "Root", CredentialKind.BrowserSession, "session-root", accountAdministrator = false)),
+        "session-alice" -> None))
+      demoted <- routes.browser("search", "root", api.SearchRequest.codecJson, request)
+      _ = assertFailure(demoted, 404, "not-found")
+      revoked <- routes.browser("search", "alice", api.SearchRequest.codecJson, request.copy(othersDirect = false))
+      _ = assertFailure(revoked, 401, "unauthorized")
     } yield ()
   }
 

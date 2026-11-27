@@ -939,15 +939,16 @@ export class MemoryBlabber {
     return new ArchiveResult(this.info(room));
   }
 
+  /** The order of refusals of ruling R38: the room's syntax, its readability, the other members, othersDirect, the mode, the scope. */
   private search(caller: Caller, request: SearchRequest): SearchResult {
+    check(request.room === undefined || ROOM_ID.test(request.room), "invalid room id");
+    const named = request.room === undefined ? undefined : this.readable(caller, request.room);
     check(request.query.trim() !== "" && request.query.length <= QUERY_UNITS, "the query must have 1 to 2048 UTF-16 units");
     check(integerIn(request.limit, 1, SEARCH_LIMIT) && integerIn(request.offset, 0, I32_MAX), "limit must be 1 to 50 and offset not negative");
     const rankingLimit = RANKING_LIMIT[request.mode];
     check(rankingLimit === undefined || request.offset < rankingLimit, "offset beyond the ranking limit of the mode");
-    check(request.room === undefined || ROOM_ID.test(request.room), "invalid room id");
     check(request.sender === undefined || USER_ID.test(request.sender), "invalid sender");
     const account = caller.account.id;
-    const named = request.room === undefined ? undefined : this.readable(caller, request.room);
     const othersDirect = this.othersDirect(caller, request.othersDirect);
     const modes = request.direct === true ? this.config.directModes : this.config.modes;
     if (!modes.includes(request.mode)) throw failure(FAILURE_CODE.unavailable, SEMANTIC_NOT_CONFIGURED);

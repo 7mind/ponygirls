@@ -136,7 +136,8 @@ final class Http(callers: Callers, sessions: LiveSessions, service: ChatService,
         service.archive(caller, Wire.archive(input)).map(room => api.ArchiveResult(Wire.room(room))))
     // Both credential kinds (owner decision Q208); the scope follows the account, for a token as for a browser session.
     case POST -> Root / "api" / "v1" / "search" =>
-      "search" -> call(request, api.SearchRequest.codecJson, api.SearchResult.codecJson)((caller, input) => search.search(caller, Wire.search(input)).map(Wire.searchResult))
+      "search" -> call(request, api.SearchRequest.codecJson, api.SearchResult.codecJson)((caller, input) =>
+        search.search(caller, Wire.search(input), callers.recheck(request, caller)).map(Wire.searchResult))
     case GET -> Root / "api" / "v1" / "capabilities" =>
       "capabilities" -> read(request, api.SearchCapabilities.codecJson)(_ => IO.pure(Wire.capabilities(search.capabilities)))
     // The account routes come with a later stage: until then they are unknown.

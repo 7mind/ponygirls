@@ -177,6 +177,8 @@ object MemoryChatStore {
       }
     }
     def roster(room: String, reader: Reader): Option[(Room, Vector[Participant])] = readable(room, reader).map(found => found -> participants(found.id))
+    def visibleMessage(room: String, seq: Int, reader: Reader): Option[Message] =
+      readable(room, reader).flatMap(found => message(found.id, seq)).filter(_.visibleTo(reader))
     def memberRooms(account: String): Map[String, Boolean] =
       roomIds.filter(member(_, account)).map(id => id -> existingRoom(id).archived.nonEmpty).toMap
     def chatMessages(room: String, sender: Option[String], after: Int, limit: Int): Vector[Message] =

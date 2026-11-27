@@ -1,17 +1,19 @@
 package blabber.retrieval
 
 import blabber.domain.{Message, MessageKind, Room}
-import blabber.storage.{ChatTransaction, SearchSource}
+import blabber.storage.ChatTransaction
 
-/** Keeps the search index equal to what the messages and the senders' answers say: a Chat message whose sender's
-  * messages are indexed has its projection; any other message has no row in the index. System messages are never
-  * indexed. Called in the transaction that stores the message or projects it again, under the lock of its room, so a
-  * change of an answer that is applied room by room under the same lock leaves no message behind. */
-final class MessageIndexer(policy: ProjectionPolicy, preferences: IndexingPreferences) {
-  def project(transaction: ChatTransaction, room: Room, message: Message): Unit =
-    if (message.kind == MessageKind.Chat) {
-      if (preferences.indexed(message.actor)) transaction.indexSource(MessageProjection.of(policy, room, message))
-      // Off: whatever the index held of the message, its vectors included, is deleted (design 8.2: not found, not embedded).
-      else transaction.purgeSource(SearchSource.id(room.id, message.seq))
+/** Keeps the search index equal to what the messages and the senders' answers say (ruling R48): every Chat message has
+  * its projection, eligible (found by search, embedded) exactly while its sender's messages are indexed; a pause keeps
+  * what was indexed. System messages are never indexed. Called in the transaction that stores the message or projects
+  * it again, under the lock of its room, which records the room in `searchable` before an eligible source can commit. */
+final class MessageIndexer(policy: ProjectionPolicy, preferences: IndexingPreferences, val searchable: SearchableRooms) {
+  /** Whether the message's source is eligible after this; false for a System message. */
+  def project(transaction: ChatTransaction, room: Room, message: Message): Boolean =
+    message.kind == MessageKind.Chat && {
+      val indexed = preferences.indexed(message.actor)
+      if (indexed) searchable.add(message.actor, room.id)
+      transaction.indexSource(MessageProjection.of(policy, room, message).copy(eligible = indexed))
+      indexed
     }
 }

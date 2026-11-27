@@ -8,7 +8,7 @@ import blabber.support.SearchScenario.*
 import cats.effect.IO
 import cats.syntax.all.*
 import java.util.concurrent.atomic.AtomicBoolean
-import ponygirls.retrieval.{CountScope, RetrievalMode, UnavailableReason}
+import ponygirls.retrieval.{CandidatePolicy, CountScope, RetrievalMode, UnavailableReason}
 import scala.concurrent.duration.*
 
 /** Search on both stores, by words: the in-memory store has no embedding profile, as a server without an endpoint. What
@@ -62,14 +62,24 @@ trait SearchContract { self: ContractBase =>
     } yield ())
   }
 
-  check("a request is checked in order: its syntax, the room's readability, othersDirect, the mode; an empty scope is an empty page") { world => for {
+  check("R38: a request is checked in order: the room's syntax, its readability before any other member, the members, othersDirect, the mode; an empty scope is an empty page") { world => for {
     _ <- world.attach(Alice, "pi:a1", "api")
     _ <- world.post(Alice, "pi:a1", "harbour notes")
+    _ <- expectFault(world.find(Grace, "   ", room = Some("Bad Room"), limit = 0), FaultCode.Invalid)
+    // An unreadable and an absent room alike, whatever else the request holds.
+    hidden <- Vector(Some(MainRoom), Some("nowhere")).flatTraverse { room =>
+      Vector(world.find(Grace, "   ", room = room), world.find(Grace, "harbour", room = room, limit = 0), world.find(Grace, "harbour", room = room, offset = -1),
+        world.find(Grace, "harbour", room = room, sender = Some("Not An Account")), world.find(Grace, "harbour", room = room, othersDirect = true),
+        world.find(Grace, "harbour", room = room, mode = RetrievalMode.Semantic, offset = 1000)).traverse(expectFault(_, FaultCode.NotFound))
+    }
+    _ = assertEquals(hidden.map(_.message).distinct, Vector("no such room"))
     invalid = Vector(world.find(Alice, "   "), world.find(Alice, "a" * (SearchService.MaxQueryUnits + 1)), world.find(Alice, "harbour", limit = 0),
       world.find(Alice, "harbour", limit = SearchService.MaxLimit + 1), world.find(Alice, "harbour", offset = -1), world.find(Alice, "harbour", room = Some("Bad Room")),
-      world.find(Alice, "harbour", sender = Some("Not An Account")), world.find(Grace, "harbour", room = Some(MainRoom), limit = 0),
+      world.find(Alice, "harbour", sender = Some("Not An Account")), world.find(Alice, "harbour", room = Some(MainRoom), limit = 0, othersDirect = true),
       world.find(Alice, "harbour", mode = RetrievalMode.Semantic, offset = 1000), world.find(Alice, "harbour", mode = RetrievalMode.Hybrid, offset = 2000))
     _ <- invalid.traverse_(expectFault(_, FaultCode.Invalid))
+    nobody <- world.find(Alice, "harbour", sender = Some("nobody"))
+    _ = assertEquals((nobody.hits, nobody.total), (Vector.empty, 0L))
     // The bounds themselves are admitted.
     bound <- world.find(Alice, "😀" * (SearchService.MaxQueryUnits / 2), limit = SearchService.MaxLimit)
     _ = assertEquals(bound.total, 0L)
@@ -183,31 +193,39 @@ trait SearchContract { self: ContractBase =>
   }
 
   private def preferenceWorld(initial: Boolean)(body: (World, TestPreferences) => IO[Unit]): IO[Unit] =
-    TestPreferences.create(initial).flatMap(preferences => fresh(SearchSetup(preferences, None), othersDirectAllowed = true)(world => body(world, preferences)))
+    TestPreferences.create(initial).flatMap(preferences => fresh(SearchSetup(preferences, None, CandidatePolicy.candidatesPerLeg, Projection), othersDirectAllowed = true)(world =>
+      body(world, preferences)))
 
-  test(s"a sender whose answer is off is found by nobody; turning it on finds what it sent, off again hides it [${label}]") {
+  test(s"R48: from the moment a sender is answered off nobody finds or counts its messages (R44 until the pause is applied), and on again finds them [${label}]") {
     run(preferenceWorld(initial = true) { (world, preferences) => for {
-      _ <- preferences.set("bob", false)
       _ <- world.attach(Alice, "pi:a1", "api")
       _ <- world.attach(Bob, "pi:b1", "reviewer")
       _ <- world.post(Bob, "pi:b1", "harbour room of bob")
       _ <- world.post(Bob, "pi:b1", "harbour direct of bob", to = Vector("alice/api"))
       _ <- world.post(Alice, "pi:a1", "harbour room of alice")
-      hidden <- Vector(world.find(Alice, "harbour"), world.find(Bob, "harbour"), world.find(Root, "harbour", room = Some(MainRoom), othersDirect = true))
-        .sequence
-      _ = assertEquals(hidden.map(SearchScenario.words), Vector.fill(3)(Vector("room")))
-      _ = assertEquals(hidden.map(_.hits.map(_.message.actor)), Vector.fill(3)(Vector("alice")))
-      found <- world.search.follow.background.surround(for {
+      _ <- world.attach(Alice, "pi:a1", "api", room = "quiet")
+      _ <- world.post(Alice, "pi:a1", "harbour quiet of alice", room = "quiet")
+      before <- world.find(Alice, "harbour")
+      _ = assertEquals(before.total, 4L)
+      // Answered off, not applied yet: a scope with a room where bob may still be found answers R44.
+      _ <- preferences.set("bob", false)
+      changing <- Vector(world.find(Alice, "harbour"), world.find(Bob, "harbour"), world.find(Root, "harbour", room = Some(MainRoom), othersDirect = true))
+        .traverse(expectFault(_, FaultCode.Unavailable))
+      _ = assertEquals(changing.map(fault => (fault.message, fault.retryAfterSeconds)).distinct, Vector((SearchService.Changing.message, Some(1L))))
+      quiet <- world.find(Alice, "harbour", room = Some("quiet"))
+      _ = assertEquals(quiet.total, 1L)
+      _ <- world.search.follow.background.surround(for {
+        paused <- world.reported
+        _ = assertEquals(paused, "search preference applied account=bob")
+        _ <- world.post(Bob, "pi:b1", "harbour posted while paused")
+        hidden <- Vector(world.find(Alice, "harbour"), world.find(Bob, "harbour"), world.find(Root, "harbour", room = Some(MainRoom), othersDirect = true)).sequence
+        _ = assertEquals(hidden.map(page => (page.total, page.hits.map(_.message.actor).distinct)), Vector((2L, Vector("alice")), (1L, Vector("alice")), (1L, Vector("alice"))))
         _ <- preferences.set("bob", true)
-        _ <- eventually("bob's messages are found")(world.find(Alice, "harbour").map(_.total == 3L))
-        _ <- world.post(Bob, "pi:b1", "harbour posted while on")
+        resumed <- world.reported
+        _ = assertEquals(resumed, "search preference applied account=bob")
         on <- world.find(Alice, "harbour")
-        _ <- preferences.set("bob", false)
-        _ <- eventually("bob's messages are hidden")(world.find(Alice, "harbour").map(_.total == 1L))
-      } yield on)
-      _ = assertEquals(found.total, 4L)
-      off <- Vector(world.find(Alice, "harbour"), world.find(Root, "harbour", room = Some(MainRoom), othersDirect = true)).sequence
-      _ = assertEquals(off.map(_.hits.map(_.message.actor)), Vector.fill(2)(Vector("alice")))
+        _ = assertEquals((on.total, on.hits.count(_.message.actor == "bob")), (5L, 3))
+      } yield ())
     } yield () })
   }
 }

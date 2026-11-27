@@ -7,6 +7,7 @@ import cats.syntax.all.*
 import java.util.concurrent.ConcurrentLinkedQueue
 import java.util.concurrent.atomic.AtomicReference
 import ponygirls.retrieval.*
+import scala.concurrent.duration.*
 import scala.jdk.CollectionConverters.*
 
 /** The accounts and messages of the search visibility table. Every Chat message holds the word `harbour` and a word of
@@ -34,6 +35,9 @@ object SearchScenario {
   val ErinToFrank = "osprey"
   val Hidden = "egret"
   val Archived = "gannet"
+  /** In the archived room: alice to bob, and bob to carol. */
+  val ArchivedFromAlice = "petrel"
+  val ArchivedHidden = "skua"
   val Topic = s"$Common topic"
 
   /** Builds the scenario; `hidden`: whether bob's direct message to carol is posted. */
@@ -54,7 +58,10 @@ object SearchScenario {
     _ <- world.detachHandle(Root, "frank/runner")
     _ <- world.attach(Alice, "pi:a1", "api", room = ArchivedRoom)
     _ <- world.attach(Bob, "pi:b1", "reviewer", room = ArchivedRoom)
+    _ <- world.attach(Carol, "pi:c1", "worker", room = ArchivedRoom)
     _ <- world.post(Bob, "pi:b1", s"$Common $Archived in the archived room", room = ArchivedRoom)
+    _ <- world.post(Alice, "pi:a1", s"$Common $ArchivedFromAlice for bob", to = Vector("bob/reviewer"), room = ArchivedRoom)
+    _ <- world.post(Bob, "pi:b1", s"$Common $ArchivedHidden for carol", to = Vector("carol/worker"), room = ArchivedRoom)
     _ <- world.archive(Root, archived = true, room = ArchivedRoom)
   } yield ()
 
@@ -75,16 +82,20 @@ object SearchScenario {
   def table(othersDirectAllowed: Boolean): Vector[Row] = Vector(
     row("a member's token", Alice, found(Room, ToAlice, FromAlice)),
     row("a member's browser session", AlicePerson, found(Room, ToAlice, FromAlice)),
-    row("a member's token, archived rooms included", Alice, found(Room, ToAlice, FromAlice, Archived), includeArchived = true),
+    row("a member's token, archived rooms included", Alice, found(Room, ToAlice, FromAlice, Archived, ArchivedFromAlice), includeArchived = true),
     row("a member's token, the room named", Alice, found(Room, ToAlice, FromAlice), room = R),
     row("a member's token, the archived room named without includeArchived", Alice, found(), room = Q),
-    row("a member's token, the archived room named with includeArchived", Alice, found(Archived), room = Q, includeArchived = true),
+    row("a member's token, the archived room named with includeArchived", Alice, found(Archived, ArchivedFromAlice), room = Q, includeArchived = true),
+    row("a member's token, the archived room's direct messages", Alice, found(ArchivedFromAlice), room = Q, includeArchived = true, direct = Some(true)),
     row("a member's token, direct messages only", Alice, found(ToAlice, FromAlice), direct = Some(true)),
     row("a member's token, room messages only", Alice, found(Room), direct = Some(false)),
     row("a member's token, messages of bob", Alice, found(Room, ToAlice), sender = Some("bob")),
     row("a member's token, messages of carol", Alice, found(), sender = Some("carol")),
     row("the sender of a direct message to others", Bob, found(Room, ToAlice, FromAlice, Hidden)),
     row("the recipient of a direct message", Carol, found(Room, Hidden)),
+    row("the recipient of a direct message, archived rooms included", Carol, found(Room, Hidden, Archived, ArchivedHidden), includeArchived = true),
+    row("the sender of direct messages to others, archived rooms included", Bob, found(Room, ToAlice, FromAlice, Hidden, Archived, ArchivedFromAlice,
+      ArchivedHidden), includeArchived = true),
     row("an account that joined after the messages", Dave, found(Room)),
     row("an account whose participants all left", Erin, found(Room, ErinToFrank)),
     row("an account removed by an administrator", Frank, found(Room, ErinToFrank)),
@@ -100,6 +111,10 @@ object SearchScenario {
     row("an administrator's browser session, its rooms", Root, found()),
     row("an administrator's browser session, the room named", Root, found(Room), room = R),
     row("an administrator's browser session, the archived room named", Root, found(Archived), room = Q, includeArchived = true),
+    row("an administrator's browser session with othersDirect, the archived room named", Root,
+      if (othersDirectAllowed) found(Archived, ArchivedFromAlice, ArchivedHidden) else Left(FaultCode.Forbidden), room = Q, includeArchived = true, othersDirect = true),
+    row("an administrator's browser session with othersDirect, the archived room named without includeArchived", Root,
+      if (othersDirectAllowed) found() else Left(FaultCode.Forbidden), room = Q, othersDirect = true),
     row("an administrator's browser session with othersDirect, an absent room named", Root, Left(FaultCode.NotFound), room = Some("nowhere"), othersDirect = true),
     row("an administrator's browser session with othersDirect, the room named", Root,
       if (othersDirectAllowed) found(Room, ToAlice, FromAlice, ErinToFrank, Hidden) else Left(FaultCode.Forbidden), room = R, othersDirect = true),
@@ -140,7 +155,9 @@ final class ScriptedEmbedding {
 }
 object ScriptedEmbedding {
   val Dimensions = 8
-  val space: EmbeddingSpace = EmbeddingSpace("scripted-bag-of-words", "v1", Dimensions, sendDimensions = false, "", "", "cosine")
+  /** The space of [[ScriptedTransport.endpoint]]; the direct client above applies no prefix. */
+  val space: EmbeddingSpace = EmbeddingSpace("scripted-bag-of-words", "v1", Dimensions, sendDimensions = false, ScriptedTransport.QueryPrefix,
+    ScriptedTransport.DocumentPrefix, "cosine")
   def vector(text: String): List[Double] = {
     val buckets = Array.fill(Dimensions)(0.0)
     buckets(0) = 1.0
@@ -159,4 +176,48 @@ final class TestPreferences private (initial: Boolean, queue: cats.effect.std.Qu
 }
 object TestPreferences {
   def create(initial: Boolean): IO[TestPreferences] = cats.effect.std.Queue.unbounded[IO, String].map(new TestPreferences(initial, _))
+}
+
+/** A scripted embedding endpoint behind the shared client's HTTP transport: an `http4s` client over an application
+  * that answers each request with the vectors of [[ScriptedEmbedding]] for its inputs (without their prefix), records
+  * every request that reached it, and holds document requests (inputs with the document prefix) while a test holds
+  * them. */
+final class ScriptedTransport private (arrivals: cats.effect.std.Queue[IO, List[String]], held: cats.effect.Ref[IO, Option[cats.effect.Deferred[IO, Unit]]]) {
+  import ScriptedTransport.*
+  val received = new ConcurrentLinkedQueue[String]
+  val client: org.http4s.client.Client[IO] = org.http4s.client.Client.fromHttpApp(org.http4s.HttpApp[IO] { request =>
+    request.as[String].flatMap { body =>
+      val inputs = io.circe.parser.parse(body).flatMap(_.hcursor.get[List[String]]("input")).fold(throw _, identity)
+      val documents = inputs.exists(_.startsWith(DocumentPrefix))
+      IO(inputs.foreach(received.add)) *> arrivals.offer(inputs) *> IO.whenA(documents)(held.get.flatMap(_.traverse_(_.get))).as {
+        val data = inputs.zipWithIndex.map { (input, index) =>
+          io.circe.Json.obj("index" -> io.circe.Json.fromInt(index), "embedding" -> io.circe.Json.arr(ScriptedEmbedding.vector(input.dropWhile(_ != ' ').drop(1)).map(io.circe.Json.fromDoubleOrNull)*))
+        }
+        org.http4s.Response[IO](org.http4s.Status.Ok).withEntity(io.circe.Json.obj("data" -> io.circe.Json.arr(data*)).noSpaces)
+      }
+    }
+  })
+  /** Document requests wait from now until the returned gate is completed. */
+  def hold: IO[cats.effect.Deferred[IO, Unit]] = cats.effect.Deferred[IO, Unit].flatTap(gate => held.set(Some(gate)))
+  def release(gate: cats.effect.Deferred[IO, Unit]): IO[Unit] = held.set(None) *> gate.complete(()).void
+  /** The inputs of the next request that reaches the transport. */
+  def arrival: IO[List[String]] = arrivals.take
+  /** A client of this transport with its own admission, as `SearchIndex.clients` makes each. */
+  def embeddingClient(maxConcurrent: Int, maxQueued: Int, telemetry: EmbeddingTelemetry): IO[EmbeddingClient] =
+    EmbeddingClient.make(client, endpoint, maxConcurrent, maxQueued, telemetry)
+  lazy val endpoint: EmbeddingEndpoint = ScriptedTransport.endpoint(MaxRequestBytes)
+}
+object ScriptedTransport {
+  val DocumentPrefix = "passage: "
+  val QueryPrefix = "query: "
+  val MaxRequestBytes = 1048576
+  /** An endpoint description of the scripted space; its credential file is empty (no authentication). */
+  def endpoint(maxRequestBytes: Int): EmbeddingEndpoint = {
+    val credential = java.nio.file.Files.createTempFile("blabber-embedding-credential", "")
+    EmbeddingEndpoint("http://embedder.test/v1/embeddings", ScriptedEmbedding.space.model, ScriptedEmbedding.space.revision, ScriptedEmbedding.Dimensions,
+      sendDimensions = false, DocumentPrefix, QueryPrefix, "cosine", credential.toString, 1.day,
+      1048576, 64, 16384, maxRequestBytes)
+  }
+  def create: IO[ScriptedTransport] =
+    (cats.effect.std.Queue.unbounded[IO, List[String]], cats.effect.Ref.of[IO, Option[cats.effect.Deferred[IO, Unit]]](None)).mapN(new ScriptedTransport(_, _))
 }

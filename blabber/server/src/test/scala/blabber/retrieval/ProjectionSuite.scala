@@ -20,6 +20,29 @@ final class ProjectionSuite extends munit.FunSuite {
     assertEquals(MessageProjection.chunks(body, 8192).map(c => (c.text, c.provenance.start, c.provenance.end)), List((body, Some(0), Some(body.length))))
   }
 
+  test("U13-06: no body of at most bodyBytes is cut into more chunks than maxChunks; alternating 1- and 4-byte code points reach it") {
+    val budget = 600
+    /** The longest prefix of `unit` repeated that fits the budget. */
+    def filled(unit: String): String = {
+      val out = new java.lang.StringBuilder
+      Iterator.continually(unit.codePoints().toArray.toVector).flatten.takeWhile { point =>
+        val fits = out.toString.getBytes("UTF-8").length + new String(Character.toChars(point)).getBytes("UTF-8").length <= budget
+        if (fits) out.appendCodePoint(point)
+        fits
+      }.foreach(_ => ())
+      out.toString
+    }
+    for (maxChunkBytes <- Vector(4, 5, 7, 16)) {
+      val bound = MessageProjection.maxChunks(budget, maxChunkBytes)
+      Vector(filled("a😀"), filled("a" * (maxChunkBytes - 3) + "😀"), filled("a"), filled("é"), filled("€"), filled("😀")).foreach { body =>
+        assert(body.getBytes("UTF-8").length <= budget)
+        val count = MessageProjection.chunks(body, maxChunkBytes).size
+        assert(count <= bound, s"$maxChunkBytes: $count > $bound")
+      }
+    }
+    assertEquals(MessageProjection.chunks(filled("a😀"), 4).size.toLong, MessageProjection.maxChunks(budget, 4) - 1)
+  }
+
   test("a room message is for its room; a direct message for each party and for others' direct messages; nothing but the body is text") {
     val policy = ProjectionPolicy(8192)
     val roomMessage = MessageProjection.of(policy, room, message(Vector.empty, "harbour"))

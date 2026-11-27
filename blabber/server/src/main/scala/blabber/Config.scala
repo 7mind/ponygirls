@@ -2,11 +2,11 @@ package blabber
 
 import blabber.auth.{AuthConfig, TokenConfig, UserConfig}
 import blabber.domain.{AccountType, ConfigFault, Limits, LiveLimits}
-import blabber.retrieval.ProjectionPolicy
+import blabber.retrieval.{MessageProjection, ProjectionPolicy}
 import io.circe.{Decoder, HCursor, Json}
 import java.nio.file.{Files, Path}
 import ponygirls.losslessjson.LosslessJson
-import ponygirls.retrieval.{EmbeddingEndpoint, RetrievalError}
+import ponygirls.retrieval.{EmbeddingCodec, EmbeddingEndpoint, RetrievalError}
 import ponygirls.runtime.{DatabaseWait, JdbcConfig, JdbcLimits, JdbcPoolSizing}
 import scala.concurrent.duration.*
 
@@ -96,6 +96,13 @@ object Config {
       get[Vector[Json]](key).zipWithIndex.map((raw, index) => new Section(raw.hcursor, s"$path$key[$index].", required, Set.empty))
   }
 
+  /** The largest document request the worker can send: `batchSize` chunks of `maxChunkBytes` bytes, each with the
+    * document prefix, serialised by the shared client's codec, every byte a control character (JSON escapes it as six). */
+  def worstDocumentRequestBytes(endpoint: EmbeddingEndpoint, maxChunkBytes: Int, batchSize: Int): Long =
+    EmbeddingCodec.payload(endpoint.model, List.fill(batchSize)(endpoint.documentPrefix + WorstChunkByte.toString * maxChunkBytes), endpoint.dimensions,
+      endpoint.sendDimensions).noSpaces.getBytes(java.nio.charset.StandardCharsets.UTF_8).length.toLong
+  private val WorstChunkByte = '\u0001'
+
   def load(path: Path): Config = {
     val bytes = try {
       val stream = Files.newInputStream(path)
@@ -142,6 +149,8 @@ object Config {
     val indexing = IndexingConfig(root.section("indexing", Set("defaultEnabled"), Set.empty).boolean("defaultEnabled"))
     val q = root.section("retrieval", Set("maxChunkBytes", "embedding", "maxConcurrent", "maxQueued", "batchSize", "leaseSeconds", "pollIntervalMs"), Set.empty)
     val policy = ProjectionPolicy(q.int("maxChunkBytes", ProjectionPolicy.MinChunkBytes, ProjectionPolicy.MaxChunkBytes))
+    // Every body the limits admit is cut into chunks the library accepts in one source: a post never fails for indexing.
+    if (MessageProjection.maxChunks(limits.bodyBytes, policy.maxChunkBytes) > MessageProjection.MaxSourceChunks) fail("retrieval.maxChunkBytes")
     val batchSize = q.int("batchSize", 1, MaxBatchSize)
     val embedding = Option.unless(q.nullable("embedding")) {
       val e = q.section("embedding", Set("operationUrl", "model", "revision", "dimensions", "sendDimensions", "documentPrefix", "queryPrefix", "normalization",
@@ -154,6 +163,7 @@ object Config {
       // Every chunk with its prefix must fit one input, and every batch one request: otherwise it is retried for ever.
       if (batchSize > endpoint.maxBatch) fail("retrieval.batchSize")
       if (policy.maxChunkBytes + endpoint.documentPrefix.getBytes(java.nio.charset.StandardCharsets.UTF_8).length > endpoint.maxInputBytes) fail("retrieval.maxChunkBytes")
+      if (worstDocumentRequestBytes(endpoint, policy.maxChunkBytes, batchSize) > endpoint.maxRequestBytes) fail("retrieval.embedding.maxRequestBytes")
       endpoint
     }
     val retrieval = RetrievalConfig(policy, embedding, q.int("maxConcurrent", 1, MaxEmbeddingConcurrent), q.int("maxQueued", 0, MaxEmbeddingQueued), batchSize,

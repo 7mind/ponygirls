@@ -291,6 +291,9 @@ object PostgresChatStore {
       }
       found.headOption.map((read, _) => read -> found.flatMap(_._2))
     }
+    def visibleMessage(room: String, seq: Int, reader: Reader): Option[Message] =
+      rows(c, s"SELECT $MessageColumns FROM messages m JOIN rooms room ON room.id=m.room_id WHERE m.room_id=? AND m.seq=? AND $Readable AND $Visible",
+        (Seq[Any](room, seq) ++ readableBy(reader) ++ visible(reader))*)(PostgresChatStore.message).headOption
     def memberRooms(account: String): Map[String, Boolean] =
       rows(c, "SELECT room.id, room.archived_at IS NOT NULL AS archived FROM rooms room WHERE EXISTS (SELECT 1 FROM participants member WHERE member.room_id=room.id AND member.owner=?)",
         account)(r => r.getString("id") -> r.getBoolean("archived")).toMap

@@ -167,4 +167,34 @@ export function searchCases(scenario: Scenario): void {
     await refusedWith(FAILURE_CODE.invalid, find(search, word(), undefined, undefined, false, false));
     assert.deepEqual(bodies(await find(search, word(), rooms[0], undefined, false, false)), []);
   });
+
+  scenario("R38: a named room that is absent or that the caller may not read is not-found, alike, before any other member of the request is judged", ["search", "wire"], async (world, room) => {
+    const owner = await agent(world, "second", room, "worker");
+    await post(owner, room, [], `${word()} notes`, undefined);
+    const stranger = tokenSearchOf(world, "first");
+    const absent = unique("room");
+    const requests = (named: string) => [
+      new SearchRequest("   ", SearchMode.Lexical, named, undefined, undefined, false, false, 0, 10),
+      new SearchRequest(word(), SearchMode.Lexical, named, undefined, undefined, false, false, 0, 0),
+      new SearchRequest(word(), SearchMode.Lexical, named, undefined, "Not An Account", false, false, 0, 10),
+      new SearchRequest(word(), SearchMode.Lexical, named, undefined, undefined, false, true, 0, 10),
+      new SearchRequest(word(), SearchMode.Semantic, named, undefined, undefined, false, false, 1_000_000, 10),
+    ];
+    const messages = new Set<string>();
+    for (const named of [room, absent]) {
+      for (const request of requests(named)) messages.add((await refusedWith(FAILURE_CODE.notFound, stranger.search(request, never))).message);
+    }
+    assert.equal(messages.size, 1, [...messages].join(" | "));
+    await refusedWith(FAILURE_CODE.invalid, stranger.search(new SearchRequest(word(), SearchMode.Lexical, "Not A Room", undefined, undefined, false, false, 0, 0), never));
+  });
+
+  scenario("R37, R43, R46: a blank query and an offset beyond the mode's ranking window are invalid, before an unserved mode; a sender without a message gives an empty result", ["search", "wire"], async (world, room) => {
+    await agent(world, "first", room, "api");
+    const search = tokenSearchOf(world, "first");
+    await refusedWith(FAILURE_CODE.invalid, search.search(new SearchRequest(" \t ", SearchMode.Lexical, room, undefined, undefined, false, false, 0, 10), never));
+    await refusedWith(FAILURE_CODE.invalid, search.search(new SearchRequest(word(), SearchMode.Semantic, room, undefined, undefined, false, false, 1_000, 10), never));
+    await refusedWith(FAILURE_CODE.invalid, search.search(new SearchRequest(word(), SearchMode.Hybrid, room, undefined, undefined, false, false, 2_000, 10), never));
+    const nobody = await search.search(new SearchRequest(word(), SearchMode.Lexical, room, undefined, unique("nobody").replace("-", ""), false, false, 0, 10), never);
+    assert.deepEqual([nobody.hits.length, nobody.total, nobody.countScope, nobody.rankingLimit], [0, 0n, "ExactMatches", undefined]);
+  });
 }

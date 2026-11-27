@@ -2,7 +2,7 @@ model blabber.api
 version "0.2.0"
 
 // Product contract; the only version the server speaks. It incorporates the contract rulings of 2026-11-27 (R1 to
-// R30, R34 to R36 and the owner decisions Q208 to Q210 and Q213); these comments, blabber/README.md and the tests are
+// R30, R34 to R48 and the owner decisions Q208 to Q210 and Q213); these comments, blabber/README.md and the tests are
 // their reference. Frozen since the rulings R24 to R30: a change needs a ruling of the contract's owner.
 // Sequence numbers are per room, have no gaps and are bounded by i32; the server refuses a post beyond the bound.
 // Every timestamp is ISO-8601 UTC with exactly three fraction digits: 2026-11-27T16:00:00.000Z, never
@@ -40,6 +40,8 @@ data VersionInfo { current: str minimum: str supported: lst[str] }
 // participants; a nick held by another active session of the account; an exhausted room sequence; attach and join
 // in an archived room, and a new post or say there by a caller that has a participant record in it, with the message
 // "room is archived".
+// unavailable: a search mode the server does not serve, or a query that could not be embedded (SearchCapabilities);
+// a search while what the caller may see is changing (R44: SearchRequest), with Retry-After.
 // reason (R27): a stable word for a refusal that a client must tell apart, absent unless listed here; a client ignores
 // a word it does not know and never compares message texts. duplicate-body (conflict; post, say); room-archived
 // (conflict; attach, join, post, say); room-full (conflict; attach, join); nick-taken (conflict; attach);
@@ -240,12 +242,34 @@ enum SearchMode { Lexical Semantic Hybrid }
 // direct: only direct messages (true) or only room messages (false). sender: only messages of this account.
 // includeArchived: also messages of archived rooms. othersDirect: as in HistoryRequest.
 // An account without any room in scope gets an empty result.
+// query: 1 to 2048 UTF-16 units; a blank query is invalid (R37). limit: 1 to 50. offset: below the mode's
+// rankingLimit, else invalid; a client pages within rankingLimit (R43). sender: an account id; a malformed one is
+// invalid, a well-formed one without a visible message (or without an account) gives an empty result (R46).
+// Order of refusals (R38): an undecodable body or a malformed room id, invalid; then a named room that is absent or
+// that the caller may not read, not-found, with the same code and message in both cases, before any other member is
+// judged; then the remaining members (query, limit, offset, sender), invalid; then othersDirect without the right to
+// it, forbidden; then a mode the server does not serve, unavailable; then a scope of more than 512 rooms, invalid
+// (counted after archived rooms are dropped; a named room counts as one, R41); then an empty scope gives an empty
+// result; then a failed query embedding, unavailable.
+// An empty scope answers with the requested mode, its countScope and rankingLimit, total 0 and pending 0, and does not
+// call the embedding endpoint (R39). A named archived room without includeArchived is an empty scope (R40).
+// R44: while what the caller may see is changing under the search (the scope changed on each of the server's bounded
+// re-reads, or a change of a sender's indexing preference to off is not yet applied to a room in scope), the answer
+// is unavailable (503) with Retry-After and a message of its own, without a reason; a client retries after the stated
+// time and classifies by the code, never by the text.
+// Search never returns a message past its retention time, also before the sweep removed it; history may show it until
+// the sweep, which purges it from the index (R45).
+// R48: while a sender's indexing preference (Q207, as in the other tools) is off, no search by anybody finds or counts
+// its messages and no call to the embedding endpoint carries their text; what was indexed before is kept; turning it on
+// again resumes without sending unchanged text again; retention purges regardless.
 root data SearchRequest { query: str mode: SearchMode room: opt[str] direct: opt[bit] sender: opt[str] includeArchived: bit othersDirect: bit offset: i32 limit: i32 }
 // message: the message as it is now, read under the rules of history. chunkStart, chunkEnd: the UTF-16 offsets,
 // in its body, of the chunk that ranked best. They name a chunk, not a match: a semantic hit need not contain a word
-// of the query.
+// of the query. score: comparable within one answer only; its scale differs per mode (R47).
 data SearchHit { message: Message chunkStart: i32 chunkEnd: i32 score: f64 }
 // hits, total and pending describe one state. total never counts a message the caller may not see.
+// countScope: ExactMatches (Lexical: total counts every match, rankingLimit absent) or CandidateWindow (Semantic and
+// Hybrid: total counts the candidate window, rankingLimit its size), as the shared retrieval library reports it (R42).
 // pending: messages in the query's scope that are not yet embedded for semantic search; 0 for Lexical.
 root data SearchResult { hits: lst[SearchHit] mode: SearchMode countScope: str total: i64 rankingLimit: opt[i32] pending: i64 }
 // GET with a browser session or a bearer token (Q208). modes: the modes for room messages: Lexical always; Semantic

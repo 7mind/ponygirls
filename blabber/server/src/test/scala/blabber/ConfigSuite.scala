@@ -143,6 +143,45 @@ final class ConfigSuite extends munit.FunSuite {
     assertEquals(Config.load(write(change(List("indexing", "defaultEnabled"), Some(Json.False)))).indexing, IndexingConfig(defaultEnabled = false))
   }
 
+  test("U13-06: every body the limits admit must fit the library's bound on a source's chunks; the boundary is accepted, one byte more refused") {
+    def sized(bodyBytes: Int, maxChunkBytes: Int): Json =
+      change(List("limits", "bodyBytes"), Some(Json.fromInt(bodyBytes))).hcursor.downField("retrieval").downField("maxChunkBytes").set(Json.fromInt(maxChunkBytes)).top.get
+    // 2 * (249999 / 5) + 1 = 99999 chunks at most; 250000 bytes could be 100001.
+    assertEquals(Config.load(write(sized(249999, 4))).retrieval.policy.maxChunkBytes, 4)
+    assertEquals(refused(sized(250000, 4)), "invalid configuration: retrieval.maxChunkBytes")
+    assertEquals(refused(sized(1024 * 1024, 4)), "invalid configuration: retrieval.maxChunkBytes")
+    assertEquals(Config.load(write(sized(1024 * 1024, 21))).limits.bodyBytes, 1024 * 1024)
+  }
+
+  test("U13-06: the largest document batch the settings allow must fit the request budget, as the shared client serialises and checks it") {
+    import cats.effect.unsafe.implicits.global
+    // One input of four control characters, each escaped as six: the request the shared client builds, byte for byte.
+    val exact = "{\"model\":\"embedder\",\"input\":[\"\\u0001\\u0001\\u0001\\u0001\"],\"encoding_format\":\"float\"}"
+    val budget = exact.getBytes("UTF-8").length
+    def configured(maxRequestBytes: Int): Json = withEmbedding("/run/credentials/embedder")(_.mapObject(_.add("documentPrefix", Json.fromString(""))
+      .add("maxRequestBytes", Json.fromInt(maxRequestBytes)))).hcursor.downField("retrieval").withFocus(_.mapObject(_.add("maxChunkBytes", Json.fromInt(4))
+      .add("batchSize", Json.fromInt(1)))).top.get
+    val accepted = Config.load(write(configured(budget)))
+    val endpoint = accepted.retrieval.embedding.get
+    assertEquals(Config.worstDocumentRequestBytes(endpoint, 4, 1), budget.toLong)
+    assertEquals(refused(configured(budget - 1)), "invalid configuration: retrieval.embedding.maxRequestBytes")
+    // The shared client sends that batch within the budget and refuses one byte more of it.
+    val credential = Files.createTempFile("blabber-credential", "")
+    val sent = new java.util.concurrent.ConcurrentLinkedQueue[String]
+    val transport = org.http4s.client.Client.fromHttpApp(org.http4s.HttpApp[cats.effect.IO](request => request.as[String].map { body =>
+      sent.add(body)
+      org.http4s.Response[cats.effect.IO](org.http4s.Status.Ok).withEntity("""{"data":[{"index":0,"embedding":[1,0,0,0,0,0,0,0]}]}""")
+    }))
+    val within = endpoint.copy(credentialFile = credential.toString, dimensions = 8)
+    ponygirls.retrieval.EmbeddingClient.make(transport, within, 1, 0, ponygirls.retrieval.EmbeddingTelemetry.noop)
+      .flatMap(_.documents(List("\u0001" * 4))).unsafeRunSync()
+    assertEquals(sent.toArray.toVector, Vector(exact))
+    val beyond = ponygirls.retrieval.EmbeddingClient.make(transport, within.copy(maxRequestBytes = budget - 1), 1, 0, ponygirls.retrieval.EmbeddingTelemetry.noop)
+      .flatMap(_.documents(List("\u0001" * 4))).attempt.unsafeRunSync()
+    assert(beyond.isLeft)
+    assertEquals(sent.size, 1)
+  }
+
   test("the optional database members are those of the shared runtime") {
     val limits = exampleJson.hcursor.downField("database").downField("limits")
     val sized = limits.withFocus(_.mapObject(_.add("startWaitMs", Json.fromInt(5000)).add("requestConnections", Json.fromInt(6)).add("backgroundConnections", Json.fromInt(2)))).top.get

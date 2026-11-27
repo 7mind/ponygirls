@@ -48,7 +48,10 @@ one. The activities of ruling R24 and the outlook rule of R25 (its precedence, t
 hold, the unreported activity, a replay) are `suite/outlooks.ts`; the precedence of `NotAccepting` and `Away` needs
 `controlsTime`, the cases with a person `browsers`.
 
-`suite/refusals.ts` holds ruling R35 (the order of the refusals of `attach` and `join`: a taken nick in a full room,
+`suite/search.ts` holds the search rulings a client can observe without an endpoint: R37 (a blank query), R38 (the order
+of refusals; an unreadable and an absent named room alike before any other member), R39 to R41 (the empty scope, an
+archived room named without `includeArchived`, the scope limit), R43 (the ranking window of an offset) and R46 (a
+sender without a message). `suite/refusals.ts` holds ruling R35 (the order of the refusals of `attach` and `join`: a taken nick in a full room,
 a full room or a taken nick at the end of the sequence, an archived room at the end of the sequence, invalid input in
 an archived room) and R36 (the routes that need a participant record answer a caller without one alike for an absent,
 an open and an archived room). The pull that reports its activity once (R34) is in `suite/outlooks.ts`.

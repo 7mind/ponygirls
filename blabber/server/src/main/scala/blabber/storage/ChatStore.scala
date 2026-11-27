@@ -160,6 +160,9 @@ trait ChatTransaction {
   def readableRooms(reader: Reader): Map[String, Int]
   /** The room and its participants in creation order, under the same condition and as one state of the store. */
   def roster(room: String, reader: Reader): Option[(Room, Vector[Participant])]
+  /** The message when the reader may read its room and see it, under the predicates of [[history]] (membership and
+    * [[Message.visibleTo]]), evaluated by one statement. */
+  def visibleMessage(room: String, seq: Int, reader: Reader): Option[Message]
   /** The rooms in which the account has a participant, active or left, each with whether it is archived; one state of
     * the store. */
   def memberRooms(account: String): Map[String, Boolean]
