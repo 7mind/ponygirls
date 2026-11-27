@@ -54,12 +54,14 @@ export interface WorldProfile {
   rawHttp: boolean;
   /** The world can move a room's head (`ContractWorld.heads`). */
   setsHeads: boolean;
+  /** The world can sign people in: browser sessions of a person and of an administrator (`ContractWorld.browser`, `WireAccess.session`). */
+  browsers: boolean;
   /** The service's configured limits. */
   limits: ServiceLimits;
 }
 
 /** What a case may require of a profile. */
-export type Capability = "clock" | "pulls" | "search" | "wire" | "heads";
+export type Capability = "clock" | "pulls" | "search" | "wire" | "heads" | "browsers";
 
 function provides(profile: WorldProfile, capability: Capability): boolean {
   switch (capability) {
@@ -68,6 +70,7 @@ function provides(profile: WorldProfile, capability: Capability): boolean {
     case "search": return profile.searchBuilt;
     case "wire": return profile.rawHttp;
     case "heads": return profile.setsHeads;
+    case "browsers": return profile.browsers;
   }
 }
 

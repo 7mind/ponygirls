@@ -22,7 +22,7 @@ export function identityCases(scenario: Scenario): void {
     }
   });
 
-  scenario("whoami with a browser session: the account's actor, a session credential, and the administrator role for an administrator only", [], async (world) => {
+  scenario("whoami with a browser session: the account's actor, a session credential, and the administrator role for an administrator only", ["browsers"], async (world) => {
     const byToken = await world.token("first").whoami(never);
     const one = await (await world.browser().signIn("first")).whoami(never);
     const two = await (await world.browser().signIn("first")).whoami(never);
@@ -39,7 +39,7 @@ export function identityCases(scenario: Scenario): void {
     assert.deepEqual([administrator.browser, administrator.admin], [true, true]);
   });
 
-  scenario("a tab whose browser has since signed in to another account is refused with conflict, before any effect", [], async (world, room) => {
+  scenario("a tab whose browser has since signed in to another account is refused with conflict, before any effect", ["browsers"], async (world, room) => {
     const browser = world.browser();
     const stale = await browser.signIn("first");
     const current = await browser.signIn("second");

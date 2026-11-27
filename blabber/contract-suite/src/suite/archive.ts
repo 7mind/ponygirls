@@ -29,7 +29,7 @@ function archive(administrator: PersonClient, room: string, archived: boolean) {
 }
 
 export function archiveCases(scenario: Scenario): void {
-  scenario("archive marks the room, detaches every active participant, records a System message without a sender, and members still read it", [], async (world, room) => {
+  scenario("archive marks the room, detaches every active participant, records a System message without a sender, and members still read it", ["browsers"], async (world, room) => {
     const alice = await agent(world, "first", room, "worker");
     const bob = await agent(world, "second", room, "reviewer");
     const person = await joined(world, "first", room);
@@ -50,7 +50,7 @@ export function archiveCases(scenario: Scenario): void {
     assert.equal((await newest(alice.client, room, 1)).messages[0]!.seq, record.seq, "and read its history");
   });
 
-  scenario("archive ends every waiting pull of the room with forbidden", ["pulls"], async (world, room, profile) => {
+  scenario("archive ends every waiting pull of the room with forbidden", ["pulls", "browsers"], async (world, room, profile) => {
     const pulls = pullsOf(world);
     const alice = await agent(world, "first", room, "worker");
     const bob = await agent(world, "second", room, "reviewer");
@@ -64,7 +64,7 @@ export function archiveCases(scenario: Scenario): void {
     await refusedWith(FAILURE_CODE.forbidden, waitingBob);
   });
 
-  scenario("an archived room refuses attach, join and new posts with conflict, room is archived", [], async (world, room) => {
+  scenario("an archived room refuses attach, join and new posts with conflict, room is archived", ["browsers"], async (world, room) => {
     const alice = await agent(world, "first", room, "worker");
     const person = await joined(world, "second", room);
     const administrator = await signIn(world, "administrator");
@@ -80,7 +80,7 @@ export function archiveCases(scenario: Scenario): void {
     await archived(say(person, room, [], "into the archive too", undefined));
   });
 
-  scenario("a new post or say in an archived room is conflict whatever the sender's state: removed, or left before the archive", [], async (world, room) => {
+  scenario("a new post or say in an archived room is conflict whatever the sender's state: removed, or left before the archive", ["browsers"], async (world, room) => {
     const alice = await agent(world, "first", room, "worker");
     const removed = await agent(world, "second", room, "removed");
     const person = await joined(world, "third", room);
@@ -94,7 +94,7 @@ export function archiveCases(scenario: Scenario): void {
     }
   });
 
-  scenario("a post and a say stored before the archive are replayed after it with their whole stored outcome", [], async (world, room) => {
+  scenario("a post and a say stored before the archive are replayed after it with their whole stored outcome", ["browsers"], async (world, room) => {
     const alice = await agent(world, "first", room, "worker");
     const bob = await agent(world, "second", room, "reviewer");
     const person = await joined(world, "second", room);
@@ -111,7 +111,7 @@ export function archiveCases(scenario: Scenario): void {
     assert.equal(said.recipients.length, 2, "the room message went to the other two active participants");
   });
 
-  scenario("a post stored before its sender was removed is replayed; a new one is forbidden", [], async (world, room) => {
+  scenario("a post stored before its sender was removed is replayed; a new one is forbidden", ["browsers"], async (world, room) => {
     const alice = await agent(world, "first", room, "worker");
     const watcher = await agent(world, "second", room, "watcher");
     const requestId = unique("request");
@@ -124,7 +124,7 @@ export function archiveCases(scenario: Scenario): void {
     assert.deepEqual((await pullNow(watcher, room, watcher.attached.cursor, 20, Activity.Idle)).messages.map((message) => message.seq), [posted.seq]);
   });
 
-  scenario("archive with the value the room already has returns it as it is and records nothing", [], async (world, room) => {
+  scenario("archive with the value the room already has returns it as it is and records nothing", ["browsers"], async (world, room) => {
     const alice = await agent(world, "first", room, "worker");
     const administrator = await signIn(world, "administrator");
     const open = await archive(administrator.client, room, false);
@@ -137,7 +137,7 @@ export function archiveCases(scenario: Scenario): void {
     assert.equal((await newest(alice.client, room, 1)).head, before + 1, "one System message for the two requests");
   });
 
-  scenario("unarchive records a System message and attaches nobody again; attach returns the acknowledged cursor and join continues from the read mark", [], async (world, room) => {
+  scenario("unarchive records a System message and attaches nobody again; attach returns the acknowledged cursor and join continues from the read mark", ["browsers"], async (world, room) => {
     const alice = await agent(world, "first", room, "worker");
     const bob = await agent(world, "second", room, "reviewer");
     const person = await joined(world, "third", room);
@@ -159,7 +159,7 @@ export function archiveCases(scenario: Scenario): void {
     assert.equal((await requireEntry(person.client, room)).unread, 1);
   });
 
-  scenario("archive is forbidden for a person who is not an administrator; an administrator who has joined archives without being the sender", [], async (world, room) => {
+  scenario("archive is forbidden for a person who is not an administrator; an administrator who has joined archives without being the sender", ["browsers"], async (world, room) => {
     const alice = await agent(world, "first", room, "worker");
     const person = await joined(world, "first", room);
     await refusedWith(FAILURE_CODE.forbidden, archive(person.client, room, true));

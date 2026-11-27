@@ -92,7 +92,7 @@ export function wireCases(scenario: Scenario): void {
     assert.equal((await send(wire, "GET", OPERATIONS.whoami.path, token, undefined)).status, 200);
   });
 
-  scenario("a missing or unknown credential is unauthorized; a bearer token and a session cookie together are refused", ["wire"], async (world) => {
+  scenario("a missing or unknown credential is unauthorized; a bearer token and a session cookie together are refused", ["wire", "browsers"], async (world) => {
     const wire = wireOf(world);
     const version = { [VERSION_HEADER]: PROTOCOL_VERSION };
     assertFailure(await send(wire, "GET", OPERATIONS.whoami.path, version, undefined), FAILURE_CODE.unauthorized);
@@ -102,7 +102,7 @@ export function wireCases(scenario: Scenario): void {
     assertContractFailure(await send(wire, "GET", OPERATIONS.whoami.path, { ...version, Cookie: session.cookie, Authorization: `Bearer ${wire.token("first")}` }, undefined));
   });
 
-  scenario("a browser request without the actor, or with a malformed one, is invalid; whoami needs none", ["wire"], async (world) => {
+  scenario("a browser request without the actor, or with a malformed one, is invalid; whoami needs none", ["wire", "browsers"], async (world) => {
     const wire = wireOf(world);
     const session = await wire.session("first");
     const browser = { Cookie: session.cookie, Origin: wire.origin, [VERSION_HEADER]: PROTOCOL_VERSION };
@@ -112,7 +112,7 @@ export function wireCases(scenario: Scenario): void {
     assert.equal((await send(wire, "GET", OPERATIONS.whoami.path, browser, undefined)).status, 200);
   });
 
-  scenario("a route used with the other kind of credential is forbidden", ["wire"], async (world, room) => {
+  scenario("a route used with the other kind of credential is forbidden", ["wire", "browsers"], async (world, room) => {
     const wire = wireOf(world);
     const alice = await agent(world, "first", room, "worker");
     const session = await wire.session("first");
