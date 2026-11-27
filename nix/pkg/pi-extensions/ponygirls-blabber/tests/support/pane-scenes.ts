@@ -14,7 +14,8 @@ import { ParticipantKind } from "@ponygirls/blabber-api/blabber/api/ParticipantK
 import { Presence } from "@ponygirls/blabber-api/blabber/api/Presence.js";
 import { RosterResult } from "@ponygirls/blabber-api/blabber/api/RosterResult.js";
 import { RoomInfo } from "@ponygirls/blabber-api/blabber/api/RoomInfo.js";
-import { NO_SELECTION, type PaneModel, type PaneRoomModel, type PaneSelection } from "../../src/pane.ts";
+import { NO_SELECTION, type PaneModel, type PaneRoomModel, type PaneSelection, type PaneViewport } from "../../src/pane.ts";
+import type { PaneSnapshot } from "../../src/pane-feed.ts";
 
 /** 2026-11-26T14:09:00Z; the tests run with TZ=UTC, so local times read as UTC. */
 export const NOW = Date.UTC(2026, 10, 26, 14, 9, 0);
@@ -77,11 +78,19 @@ export const RECENT: readonly Message[] = [
 
 const ROOM_INFO = new RoomInfo(ROOM, "release 2.4 freeze", 30, 44, "alice", at(600), undefined, undefined);
 
+export function snapshot(participants: readonly Participant[] = ROSTER, messages: readonly Message[] = RECENT, changes: Partial<PaneSnapshot> = {}, readAt = NOW - 4 * MINUTE): PaneSnapshot {
+  return {
+    generation: 1, room: ROOM,
+    roster: { result: new RosterResult(ROOM_INFO, [...participants]), readAt }, rosterFailure: null,
+    history: { result: new HistoryResult([...messages], 44, 44), readAt }, historyFailure: null,
+    ...changes,
+  };
+}
+
 export function roomModel(changes: Partial<PaneRoomModel> = {}, participants: readonly Participant[] = ROSTER, messages: readonly Message[] = RECENT, readAt = NOW - 4 * MINUTE): PaneRoomModel {
   return {
     kind: "room", room: ROOM, self: SELF, selfHandle: SELF, link: { kind: "connected" }, wake: "dm", accept: "room", budget: 6, hold: null, waiting: 0,
-    activity: Activity.Idle, stale: false,
-    data: { room: ROOM, roster: new RosterResult(ROOM_INFO, [...participants]), history: new HistoryResult([...messages], 44, 44), readAt },
+    activity: Activity.Idle, data: snapshot(participants, messages, {}, readAt),
     ...changes,
   };
 }
@@ -91,25 +100,28 @@ export interface Scene {
   name: string;
   model: PaneModel;
   selection: PaneSelection;
+  /** The part of the body Pi shows; null where it shows all of it. */
+  viewport: PaneViewport | null;
 }
 
 export const SCENES: readonly Scene[] = [
-  { id: "12a", name: "enabled and connected", model: roomModel(), selection: NO_SELECTION },
-  { id: "12b", name: "a selected roster row with its identification", model: roomModel(), selection: { selected: "bob/reviewer", details: true, top: 0 } },
-  { id: "12c", name: "wake budget spent", model: roomModel({ budget: 0, waiting: 2, activity: Activity.IdleBudgetSpent }), selection: NO_SELECTION },
-  { id: "12d", name: "held after an abort", model: roomModel({ hold: "abort", activity: Activity.IdleHeld }), selection: NO_SELECTION },
-  { id: "12e", name: "held after a restart", model: roomModel({ hold: "restart", activity: Activity.IdleHeld }), selection: NO_SELECTION },
+  { id: "12a", name: "enabled and connected", model: roomModel(), selection: NO_SELECTION, viewport: null },
+  { id: "12b", name: "a selected roster row with its identification", model: roomModel(), selection: { selected: "bob/reviewer", details: true }, viewport: null },
+  { id: "12c", name: "wake budget spent", model: roomModel({ budget: 0, waiting: 2, activity: Activity.IdleBudgetSpent }), selection: NO_SELECTION, viewport: null },
+  { id: "12d", name: "held after an abort", model: roomModel({ hold: "abort", activity: Activity.IdleHeld }), selection: NO_SELECTION, viewport: null },
+  { id: "12e", name: "held after a restart", model: roomModel({ hold: "restart", activity: Activity.IdleHeld }), selection: NO_SELECTION, viewport: null },
   {
     id: "12f", name: "offline",
-    model: roomModel({ link: { kind: "offline", retryAt: NOW + 8_000, lastContact: NOW - 4 * MINUTE } }), selection: NO_SELECTION,
+    model: roomModel({ link: { kind: "offline", retryAt: NOW + 8_000, lastContact: NOW - 4 * MINUTE } }), selection: NO_SELECTION, viewport: null,
   },
   {
     id: "12g", name: "stopped",
     model: roomModel({ link: { kind: "stopped", failure: { code: "forbidden", detail: "this session is not an active participant of the room", retryAfterMs: null, reason: null } } }),
-    selection: NO_SELECTION,
+    selection: NO_SELECTION, viewport: null,
   },
-  { id: "12h", name: "not enabled", model: { kind: "off" }, selection: NO_SELECTION },
-  { id: "12i", name: "not configured", model: { kind: "unconfigured", defaultsPath: "~/.pi/agent/blabber.json" }, selection: NO_SELECTION },
-  { id: "12j", name: "a roster longer than the pane", model: roomModel({}, [...ROSTER, ...EXTRA]), selection: NO_SELECTION },
-  { id: "12k", name: "a narrow terminal", model: roomModel(), selection: NO_SELECTION },
+  { id: "12h", name: "not enabled", model: { kind: "off" }, selection: NO_SELECTION, viewport: null },
+  { id: "12i", name: "not configured", model: { kind: "unconfigured", defaultsPath: "~/.pi/agent/blabber.json" }, selection: NO_SELECTION, viewport: null },
+  // Pi allots 15 body lines: at 100 columns twelve participants show.
+  { id: "12j", name: "a roster longer than the pane", model: roomModel({}, [...ROSTER, ...EXTRA]), selection: NO_SELECTION, viewport: { top: 0, height: 15 } },
+  { id: "12k", name: "a narrow terminal", model: roomModel(), selection: NO_SELECTION, viewport: null },
 ];

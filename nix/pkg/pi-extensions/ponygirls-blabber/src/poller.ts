@@ -74,6 +74,8 @@ export interface PollerInit {
   room: string;
   sessionKey: string;
   cursor: number;
+  /** Epoch milliseconds of the server's answer that established the membership (the attach of an enable); null when none did yet. */
+  contact: number | null;
   /**
    * A resumed session attaches before its first pull; a session enabled just
    * now already has (null). The owner performs the attach, in line with its
@@ -109,11 +111,12 @@ export class Poller {
   private sleepTimer: unknown = null;
   private wakeSleeper: (() => void) | null = null;
   private debounceTimer: unknown = null;
-  private contact: number | null = null;
+  private contact: number | null;
 
   constructor(init: PollerInit) {
     this.init = init;
     this.cursorValue = init.cursor;
+    this.contact = init.contact;
     this.attach = init.attach;
     this.state = init.attach === null ? { kind: "connected" } : { kind: "connecting" };
   }
