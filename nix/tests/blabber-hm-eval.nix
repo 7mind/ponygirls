@@ -12,7 +12,7 @@ let
   agentDir = "/home/alice/.pi/agent";
   tokenFile = "/run/user/1000/secrets/blabber.token";
 
-  evaluate = llmEnable: blabber: (lib.evalModules {
+  evaluateWith = llmEnable: extraModules: blabber: (lib.evalModules {
     specialArgs = { pkgs = import nixpkgs { inherit system; }; inherit inputs; };
     modules = [
       (import ../hm/tools.nix { inherit inputs; })
@@ -42,8 +42,9 @@ let
         smind.hm.dev.llm.enable = llmEnable;
         smind.hm.dev.llm.blabber = blabber;
       }
-    ];
+    ] ++ extraModules;
   }).config;
+  evaluate = llmEnable: evaluateWith llmEnable [ ];
 
   enabled = settings: evaluate true ({ enable = true; url = "https://blabber.example/chat"; inherit tokenFile; } // settings);
   rendered = config: config.home.file."${agentDir}/blabber.json".text;
@@ -64,9 +65,11 @@ let
     { url = "HTTPS://Blabber.Example:443/a/b-c_d.e~f"; }
     { url = "https://192.0.2.10:65535"; }
     { url = "https://blabber.example."; }
+    { url = "https://xn.example/xn--a"; }
+    { url = "https://axn--a.example"; }
     { url = "https://blabber.example/${lib.concatStrings (lib.replicate 2020 "a")}"; }
   ];
-  accepted = map enabled acceptedUrls;
+  accepted = map enabled acceptedUrls ++ acceptedTokenFiles;
 
   credentials = "credentials";
   queryOrFragment = "a query or a fragment";
@@ -89,6 +92,8 @@ let
     { pattern = shape; url = "https://blabber.example:65536"; }
     { pattern = shape; url = "https://999.1.1.1"; }
     { pattern = shape; url = "https://blabber.0x1"; }
+    { pattern = shape; url = "https://xn--a.example"; }
+    { pattern = shape; url = "https://blabber.XN--a.example"; }
     { pattern = shape; url = "https://blabber.example/a b"; }
     { pattern = shape; url = "https://blabber.example/a\\b"; }
     { pattern = shape; url = "https://blabber.example/ü"; }
@@ -97,8 +102,42 @@ let
   ];
   refused = map (c: { inherit (c) pattern; config = enabled { inherit (c) url; }; }) refusedUrls;
 
-  refusedTokenFiles = [ "relative/blabber.token" "" "/nix/store" "/nix/store/0000-blabber.token" "/run/user/1000/a\nb" "/run/user/1000/a\tb" ];
-  refusedByTokenFile = map (path: enabled { tokenFile = path; }) refusedTokenFiles;
+  absoluteOutsideStore = ".*tokenFile must be an absolute runtime file path outside /nix/store.*";
+  normalForm = ".*tokenFile must be in normal form.*";
+  storeContext = ".*tokenFile carries Nix store context.*";
+  underNix = ".*tokenFile must not be under /nix.*";
+  placeholder = pkgs.writeText "blabber-placeholder" "";
+  refusedTokenFiles = [
+    { pattern = absoluteOutsideStore; path = "relative/blabber.token"; }
+    { pattern = absoluteOutsideStore; path = ""; }
+    { pattern = absoluteOutsideStore; path = "/run/user/1000/a\nb"; }
+    { pattern = absoluteOutsideStore; path = "/run/user/1000/a\tb"; }
+    { pattern = absoluteOutsideStore; path = "/nix/store/0000-blabber.token"; }
+    { pattern = underNix; path = "/nix/store"; }
+    { pattern = underNix; path = "/nix"; }
+    { pattern = underNix; path = "/nix/credentials/blabber.token"; }
+    { pattern = underNix; path = "/nix//store/0000-blabber.token"; }
+    { pattern = normalForm; path = "/run//user/1000/blabber.token"; }
+    { pattern = normalForm; path = "/run/user/1000/./blabber.token"; }
+    { pattern = normalForm; path = "/run/user/1000/../1000/blabber.token"; }
+    { pattern = normalForm; path = "/run/user/1000/secrets/"; }
+    { pattern = normalForm; path = "/"; }
+    { pattern = storeContext; path = "/run/user/1000/secrets/blabber.token${lib.substring 0 0 "${placeholder}"}"; }
+    { pattern = storeContext; path = "${placeholder}"; }
+  ];
+  refusedByTokenFile = map (c: { inherit (c) pattern; config = enabled { tokenFile = c.path; }; }) refusedTokenFiles;
+  acceptedTokenFiles = map (path: enabled { tokenFile = path; }) [
+    "/run/user/1000/secrets/blabber..token"
+    "/run/user/1000/secrets/.blabber.token"
+    "/run/user/1000/nix/store/blabber.token"
+    "/nixos/blabber.token"
+  ];
+
+  # A list of shared Pi assets that leaves the settings file out.
+  withoutSharedFile = evaluateWith true [ { smind.hm.dev.llm.yolo.piSharedAssets = [ "settings.json" ]; } ]
+    { enable = true; url = "https://blabber.example"; inherit tokenFile; };
+  withSharedFile = evaluateWith true [ { smind.hm.dev.llm.yolo.piSharedAssets = [ "settings.json" "blabber.json" ]; } ]
+    { enable = true; url = "https://blabber.example"; inherit tokenFile; };
 
   withoutLlm = evaluate false { enable = true; url = "https://blabber.example"; inherit tokenFile; };
 
@@ -142,7 +181,9 @@ assert builtins.fromJSON (rendered (builtins.elemAt accepted 4)) == {
 };
 assert lib.all (c: failures c == [ ]) accepted;
 assert lib.all (c: refusedWith ".*${c.pattern}.*" c.config) refused;
-assert lib.all (refusedWith ".*tokenFile must be an absolute runtime file path outside /nix/store.*") refusedByTokenFile;
+assert lib.all (c: refusedWith c.pattern c.config) refusedByTokenFile;
+assert refusedWith ".*piSharedAssets.*blabber[.]json.*no endpoint.*" withoutSharedFile;
+assert failures withSharedFile == [ ];
 assert refusedWith ".*requires dev[.]llm[.]enable.*" withoutLlm;
 pkgs.runCommandLocal "blabber-hm-eval-test" { nativeBuildInputs = [ pkgs.nodejs ]; } ''
   node ${checkScript} ${../pkg/pi-extensions/ponygirls-blabber/src/settings.ts} ${acceptedFiles} ${refusedFiles}
