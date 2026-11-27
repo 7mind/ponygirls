@@ -136,7 +136,7 @@ in
       }
       {
         assertion = !(underNixRoot cfg.tokenFile);
-        message = "smind.hm.dev.llm.blabber.tokenFile must not be under ${nixRoot}: the Linux sandbox launcher does not bind ${nixRoot} paths, and no runtime credential belongs there.";
+        message = "smind.hm.dev.llm.blabber.tokenFile must not be under ${nixRoot}: no runtime credential belongs there.";
       }
       {
         assertion = normalForm cfg.tokenFile;
