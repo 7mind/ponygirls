@@ -2,10 +2,14 @@
 # Exercises pilot-server.sh against a state directory of its own: usage, concurrent add-user, and which PostgreSQL
 # process a `run` stops when it exits. Run inside the backend shell; it builds the server jar when that is stale.
 #   nix develop .#backend --command blabber/scripts/test-pilot-server.sh
+# Everything runs without jq: the backend shell does not provide it, and a personal profile must not be needed.
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 : "${POSTGRES_HOME:?run inside nix develop .#backend}"
 tool=blabber/scripts/pilot-server.sh
+# The PATH of this test: every directory of the caller's that does not hold a jq.
+PATH=$(python3 -c 'import os, sys; print(os.pathsep.join(d for d in os.environ["PATH"].split(os.pathsep) if d and not os.path.exists(os.path.join(d, "jq"))))')
+export PATH
 work=$(mktemp -d "${TMPDIR:-/tmp}/blabber-pilot-test.XXXXXX")
 state="$work/state"
 runner=""
@@ -29,6 +33,8 @@ check() { # description, command...
 }
 equals() { [[ "$1" == "$2" ]] || { printf '  expected %q, got %q\n' "$2" "$1" >&2; return 1; }; }
 status_of() { local status=0; "$@" >/dev/null 2>&1 || status=$?; printf '%s\n' "$status"; }
+# A Python expression over the configuration `c`, as compact JSON.
+config() { python3 -c 'import json, sys; c = json.load(open(sys.argv[1])); print(json.dumps(eval(sys.argv[2]), separators=(",", ":")))' "$1" "$2"; }
 identity() { sed -n '1p;3p' "$state/pgdata/postmaster.pid" 2>/dev/null | tr '\n' ' '; }
 running() { "$POSTGRES_HOME/bin/pg_ctl" -D "$state/pgdata" status >/dev/null 2>&1; }
 port=$(python3 -c 'import socket;s=socket.socket();s.bind(("127.0.0.1",0));print(s.getsockname()[1]);s.close()')
@@ -52,6 +58,7 @@ stop_run() {
   check "run ends with status 0 on TERM" equals "$status" 0
 }
 
+check "jq is not on the PATH" equals "$(status_of command -v jq)" 1
 check "--help exits 0" equals "$(status_of "$tool" --help)" 0
 check "--help exits 0 without the backend environment" equals "$(status_of env -i PATH="$PATH" "$BASH" "$tool" run --help)" 0
 check "no subcommand is a usage error" equals "$(status_of "$tool")" 2
@@ -64,10 +71,14 @@ Try 'pilot-server.sh --help'."
 check "init leaves the cluster stopped" equals "$(status_of running)" 3
 # A port with leading zeros is decimal and is written without them.
 "$tool" init "$work/padded" --listen 127.0.0.1:00080 >/dev/null
-check "a zero-padded port is read as decimal" equals "$(jq .listenPort "$work/padded/config.json")" 80
+check "a zero-padded port is read as decimal" equals "$(config "$work/padded/config.json" 'c["listenPort"]')" 80
 check "a port beyond the range is a usage error" equals "$(status_of "$tool" init "$work/beyond" --listen 127.0.0.1:65536)" 2
 check "a refused init creates nothing" test ! -e "$work/beyond"
 check "the state directory is private" equals "$(stat -c %a "$state")" 700
+check "init wrote the example's values with this directory's listener, database and no users" equals \
+  "$(config "$state/config.json" '[c["listenHost"], c["listenPort"], c["database"]["user"], c["database"]["passwordFile"], c["auth"]["users"], c["limits"]["bodyBytes"], c["retention"]["defaultDays"]]')" \
+  "[\"127.0.0.1\",$port,\"blabber\",\"$state/database-password\",[],8192,30]"
+check "init refuses a directory that is not empty and leaves its configuration alone" equals "$(status_of "$tool" init "$state")" 1
 
 # Eight concurrent add-user calls for one id: one adds the user, seven are refused, nothing is overwritten.
 for n in 1 2 3 4 5 6 7 8; do
@@ -75,9 +86,12 @@ for n in 1 2 3 4 5 6 7 8; do
 done
 wait
 check "exactly one of eight concurrent add-user calls for one id succeeds" equals "$(cat "$work"/same.*.status | sort | uniq -c | tr -s ' ' | tr '\n' ';')" " 1 0; 7 1;"
-check "the id is in the configuration once" equals "$(jq '[.auth.users[] | select(.id == "same")] | length' "$state/config.json")" 1
+check "the id is in the configuration once" equals "$(config "$state/config.json" 'sum(u["id"] == "same" for u in c["auth"]["users"])')" 1
 check "its digest is the digest of its token" equals "$(head -c 43 "$state/tokens/same.token" | sha256sum | cut -d' ' -f1)" "$(cat "$state/tokens/same.sha256")"
-check "add-user prints the path of the token file and not the token" equals "$("$tool" add-user "$state" printed | head -1)" "token file: $state/tokens/printed.token"
+check "add-user prints the path of the token file and not the token" equals "$("$tool" add-user "$state" printed --admin --name 'Printed "user" ü' | head -1)" "token file: $state/tokens/printed.token"
+check "the added user is as given" equals "$(config "$state/config.json" '[u for u in c["auth"]["users"] if u["id"] == "printed"]')" \
+  "[{\"id\":\"printed\",\"type\":\"agent\",\"displayName\":\"Printed \\\"user\\\" \\u00fc\",\"admin\":true,\"enabled\":true,\"tokens\":[{\"id\":\"pilot\",\"hashFile\":\"$state/tokens/printed.sha256\"}]}]"
+check "adding it again is refused" equals "$(status_of "$tool" add-user "$state" printed)" 1
 
 # Eight concurrent add-user calls for different ids: every user is in the configuration with a working token.
 for n in 1 2 3 4 5 6 7 8; do
@@ -85,10 +99,10 @@ for n in 1 2 3 4 5 6 7 8; do
 done
 wait
 check "all eight concurrent add-user calls for different ids succeed" equals "$(cat "$work"/user.*.status | sort -u)" 0
-check "all ten users are in the configuration" equals "$(jq -c '[.auth.users[].id] | sort' "$state/config.json")" '["printed","same","user1","user2","user3","user4","user5","user6","user7","user8"]'
+check "all ten users are in the configuration" equals "$(config "$state/config.json" 'sorted(u["id"] for u in c["auth"]["users"])')" '["printed","same","user1","user2","user3","user4","user5","user6","user7","user8"]'
 for n in 1 2 3 4 5 6 7 8; do
   check "user$n: the configured digest file holds the digest of its token" equals \
-    "$(cat "$(jq -r --arg id "user$n" '.auth.users[] | select(.id == $id) | .tokens[0].hashFile' "$state/config.json")")" \
+    "$(cat "$(python3 -c 'import json, sys; print(next(u["tokens"][0]["hashFile"] for u in json.load(open(sys.argv[1]))["auth"]["users"] if u["id"] == sys.argv[2]))' "$state/config.json" "user$n")")" \
     "$(head -c 43 "$state/tokens/user$n.token" | sha256sum | cut -d' ' -f1)"
 done
 check "no temporary configuration is left" equals "$(find "$state" -maxdepth 1 -name 'config.json.*' | wc -l)" 0

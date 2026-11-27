@@ -27,7 +27,8 @@ run       Builds the server when its jar is missing or older than its sources, s
           applies the migrations and serves in the foreground. On exit it stops the PostgreSQL process it launched
           (its own child), and no other: a cluster that ran before, or was restarted meanwhile, keeps running.
 
-Needs the backend shell (nix develop .#backend) for POSTGRES_HOME, java, the sbt launcher, flock and setsid, and jq.
+Needs nothing but the backend shell (nix develop .#backend): POSTGRES_HOME, java, the sbt launcher, python3, flock
+and setsid.
 EOF
 }
 usage_error() {
@@ -54,6 +55,38 @@ need_postgres() {
 }
 need_tool() {
   command -v "$1" >/dev/null || fail "$1 not found on PATH"
+}
+# The JSON edits of config.json, by the python3 of the backend shell. Each prints the whole new configuration on
+# standard output (the caller decides where it lands) or answers by its exit status; none writes a file itself.
+#   config_json init EXAMPLE HOST PORT JDBC_URL DATABASE_USER PASSWORD_FILE
+#   config_json has-user CONFIG USER_ID                  exit 0 when the user is in CONFIG, 3 when it is not
+#   config_json add-user CONFIG USER_ID NAME ADMIN HASH_FILE
+config_json() {
+  python3 - "$@" <<'PY'
+import json, sys
+
+action, path, arguments = sys.argv[1], sys.argv[2], sys.argv[3:]
+with open(path, encoding="utf-8") as source:
+    config = json.load(source)
+if action == "init":
+    host, port, jdbc_url, user, password_file = arguments
+    config["listenHost"] = host
+    config["listenPort"] = int(port)
+    config["database"]["jdbcUrl"] = jdbc_url
+    config["database"]["user"] = user
+    config["database"]["passwordFile"] = password_file
+    config["auth"]["users"] = []
+elif action == "has-user":
+    sys.exit(0 if any(user["id"] == arguments[0] for user in config["auth"]["users"]) else 3)
+elif action == "add-user":
+    user, name, admin, hash_file = arguments
+    config["auth"]["users"].append({"id": user, "type": "agent", "displayName": name, "admin": admin == "true", "enabled": True,
+                                    "tokens": [{"id": "pilot", "hashFile": hash_file}]})
+else:
+    sys.exit("unknown action: " + action)
+json.dump(config, sys.stdout, indent=2, ensure_ascii=False)
+sys.stdout.write("\n")
+PY
 }
 # An existing state directory, as an absolute path in $state.
 existing_state() {
@@ -123,7 +156,6 @@ init() {
   port=$((10#$port))
   ((port >= 1 && port <= 65535)) || usage_error "--listen port must be 1 to 65535"
   need_postgres
-  need_tool jq
   need_tool python3
   if [[ -e "$directory" ]]; then
     [[ -d "$directory" && -z "$(ls -A "$directory")" ]] || fail "exists and is not an empty directory: $directory"
@@ -152,11 +184,11 @@ EOF
     { stop_cluster; fail "could not create the database; see $state/postgres.log"; }
   stop_cluster
   # The values of blabber/docs/config.example.json, with this directory's database, listener and no users.
-  jq --arg host "$host" --argjson port "$port" --arg password "$state/database-password" \
-    --arg jdbc "jdbc:postgresql://127.0.0.1:$database_port/$database" --arg user "$database_user" \
-    '.listenHost = $host | .listenPort = $port | .database.jdbcUrl = $jdbc | .database.user = $user
-     | .database.passwordFile = $password | .auth.users = []' \
-    "$repository/blabber/docs/config.example.json" >"$state/config.json"
+  # Created, never overwritten: the directory was empty.
+  set -o noclobber
+  config_json init "$repository/blabber/docs/config.example.json" "$host" "$port" "jdbc:postgresql://127.0.0.1:$database_port/$database" \
+    "$database_user" "$state/database-password" >"$state/config.json" || fail "could not write $state/config.json"
+  set +o noclobber
   printf 'state directory: %s\n' "$state"
   printf 'next: %s add-user %s USER_ID, then %s run %s\n' "$tool" "$state" "$tool" "$state"
 }
@@ -178,14 +210,20 @@ add_user() {
   [[ "$user" =~ ^[a-z0-9][a-z0-9._-]{0,31}$ ]] || usage_error "USER_ID must match [a-z0-9][a-z0-9._-]{0,31}"
   [[ -n "$name" ]] || name=$user
   [[ ${#name} -le 64 && ! "$name" =~ [[:cntrl:]] ]] || usage_error "--name must be at most 64 characters without control characters"
-  need_tool jq
+  need_tool python3
   need_tool flock
   existing_state "$directory"
   umask 077
   # One add-user at a time per state directory: the check, the credential files and the configuration are one step.
   exec 9>"$state/add-user.lock"
   flock 9
-  jq -e --arg id "$user" '.auth.users | all(.id != $id)' "$state/config.json" >/dev/null || fail "user exists: $user"
+  local known=0
+  config_json has-user "$state/config.json" "$user" || known=$?
+  case "$known" in
+    0) fail "user exists: $user" ;;
+    3) ;;
+    *) fail "could not read $state/config.json" ;;
+  esac
   local token_file="$state/tokens/$user.token" digest_file="$state/tokens/$user.sha256" next_config
   [[ ! -e "$token_file" && ! -e "$digest_file" ]] || fail "token files exist for $user: remove them deliberately before adding the user again"
   # Credential files are created, never overwritten.
@@ -198,9 +236,8 @@ add_user() {
   printf '\n' >>"$token_file"
   # The new configuration is written beside the old one and replaces it in one rename.
   next_config=$(mktemp "$state/config.json.XXXXXX")
-  jq --arg id "$user" --arg name "$name" --argjson admin "$admin" --arg hash "$digest_file" \
-    '.auth.users += [{id: $id, type: "agent", displayName: $name, admin: $admin, enabled: true, tokens: [{id: "pilot", hashFile: $hash}]}]' \
-    "$state/config.json" >"$next_config" || { rm -f "$next_config" "$token_file" "$digest_file"; fail "could not update config.json"; }
+  config_json add-user "$state/config.json" "$user" "$name" "$admin" "$digest_file" >"$next_config" ||
+    { rm -f "$next_config" "$token_file" "$digest_file"; fail "could not update config.json"; }
   mv "$next_config" "$state/config.json"
   printf 'token file: %s\n' "$token_file"
   printf 'a running server reads the users at its start: restart it to admit %s\n' "$user"
