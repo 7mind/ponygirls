@@ -1,12 +1,13 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { Activity } from "@ponygirls/blabber-api/blabber/api/Activity.js";
+import { AgentInfo } from "@ponygirls/blabber-api/blabber/api/AgentInfo.js";
 import { Message } from "@ponygirls/blabber-api/blabber/api/Message.js";
 import { MessageKind } from "@ponygirls/blabber-api/blabber/api/MessageKind.js";
 import { decideDelivery, isDirect, reportedActivity, splitBatches, type WakeMode } from "../src/policy.ts";
 
 function message(seq: number, body: string, to: string[] = []): Message {
-  return new Message("room", seq, MessageKind.Chat, "alice/a", to, body, undefined, "2026-11-26T14:00:00Z");
+  return new Message("room", seq, MessageKind.Chat, "alice/a", new AgentInfo("", "", "pi", "s1", "", ""), to, body, undefined, "2026-11-26T14:00:00Z");
 }
 
 test("a batch triggers a turn only when its wake mode admits it, budget is left and no abort hold is set", () => {

@@ -76,7 +76,7 @@ for rel in "${rels[@]}"; do
 done
 
 # The extensions import the compiled shared libraries (@ponygirls/pi-ui,
-# pi-settings, chronicle-api) through ./node_modules, which only the packaged
+# pi-settings, chronicle-api, blabber-api) through ./node_modules, which only the packaged
 # tree has. Build that tree from this checkout and link its node_modules beside
 # the checkout sources (git-ignored). Flake builds see tracked files only:
 # `git add` new library files first.

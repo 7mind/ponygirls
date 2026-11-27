@@ -3,6 +3,7 @@ import test from "node:test";
 import { Accept } from "@ponygirls/blabber-api/blabber/api/Accept.js";
 import { Ack } from "@ponygirls/blabber-api/blabber/api/Ack.js";
 import { Activity } from "@ponygirls/blabber-api/blabber/api/Activity.js";
+import { AgentInfo } from "@ponygirls/blabber-api/blabber/api/AgentInfo.js";
 import { AttachRequest } from "@ponygirls/blabber-api/blabber/api/AttachRequest.js";
 import { AttachResult } from "@ponygirls/blabber-api/blabber/api/AttachResult.js";
 import { HistoryResult } from "@ponygirls/blabber-api/blabber/api/HistoryResult.js";
@@ -37,12 +38,14 @@ function failure(code: string, status: number | null, retryAfterMs: number | nul
 }
 
 const ROOM_INFO = new RoomInfo(ROOM, "", 30, 0, "alice", "2026-11-26T14:00:00Z");
-const SELF = new Participant("pavel/p-1", "pavel", "p-1", ParticipantKind.Agent, "pi", "", Presence.Online, Activity.Unknown, Accept.Room, undefined, 0);
+const AGENT = new AgentInfo("pavel", "build01", "pi", "session-1", "anthropic/claude-opus-5-5", "high");
+const SELF = new Participant("pavel/p-1", "pavel", "p-1", ParticipantKind.Agent, AGENT, "", Presence.Online, Activity.Unknown, Accept.Room, undefined, 0);
 
 /** A client whose pulls the test settles one by one, and whose other calls follow a script. */
 class ScriptedClient implements BlabberClient {
   readonly pulls: PendingPull[] = [];
   readonly calls: string[] = [];
+  readonly attachRequests: AttachRequest[] = [];
   supported: string[] = ["0.1.0"];
   /** Outcomes of the next attach calls; an empty script succeeds. */
   attachScript: Array<BlabberFailure | null> = [];
@@ -51,8 +54,9 @@ class ScriptedClient implements BlabberClient {
     this.calls.push("versions");
     return new VersionInfo("0.1.0", "0.1.0", this.supported);
   }
-  async attach(): Promise<AttachResult> {
+  async attach(request: AttachRequest): Promise<AttachResult> {
     this.calls.push("attach");
+    this.attachRequests.push(request);
     const outcome = this.attachScript.shift();
     if (outcome !== undefined && outcome !== null) throw outcome;
     return new AttachResult(ROOM_INFO, SELF, 99, [SELF]);
@@ -89,7 +93,7 @@ class ScriptedClient implements BlabberClient {
 }
 
 function message(seq: number, to: string[] = []): Message {
-  return new Message(ROOM, seq, MessageKind.Chat, "alice/a", to, `body ${seq}`, undefined, "2026-11-26T14:00:00Z");
+  return new Message(ROOM, seq, MessageKind.Chat, "alice/a", AGENT, to, `body ${seq}`, undefined, "2026-11-26T14:00:00Z");
 }
 
 interface Harness {
@@ -101,15 +105,17 @@ interface Harness {
   attached: AttachResult[];
   activity: Activity;
   deliveryFault: Error | null;
+  /** The model the session has when an attach request is built. */
+  model: string;
 }
 
 function harness(options: { cursor: number; attach: boolean }): Harness {
   const client = new ScriptedClient();
   const scheduler = new ManualScheduler(TEST_EPOCH_MS);
-  const h: Harness = { client, scheduler, delivered: [], notices: [], attached: [], activity: Activity.Idle, deliveryFault: null, poller: undefined as unknown as Poller };
+  const h: Harness = { client, scheduler, delivered: [], notices: [], attached: [], activity: Activity.Idle, deliveryFault: null, model: "anthropic/claude-opus-5-5", poller: undefined as unknown as Poller };
   h.poller = new Poller({
     client, timing: PRODUCTION_TIMING, scheduler, room: ROOM, sessionKey: KEY, cursor: options.cursor,
-    attach: options.attach ? new AttachRequest(ROOM, KEY, "pi", "p-1", "", Accept.Room, undefined) : null,
+    attach: options.attach ? () => new AttachRequest(ROOM, KEY, new AgentInfo("pavel", "build01", "pi", "session-1", h.model, "high"), "p-1", "", Accept.Room, undefined) : null,
     activity: () => h.activity,
     deliver: (result) => {
       if (h.deliveryFault !== null) throw h.deliveryFault;
@@ -322,8 +328,10 @@ test("a resumed session checks the version and attaches before its first pull, r
   assert.deepEqual(h.client.calls, ["versions", "attach"]);
   assert.deepEqual(h.notices, ["failing outage network"]);
   assert.deepEqual(h.scheduler.pending(), [1_000]);
+  h.model = "openai/gpt-6";
   await h.scheduler.advance(1_000);
   assert.deepEqual(h.client.calls, ["versions", "attach", "versions", "attach"]);
+  assert.deepEqual(h.client.attachRequests.map((request) => request.agent.model), ["anthropic/claude-opus-5-5", "openai/gpt-6"], "each attempt sends the request as it is then");
   assert.deepEqual(h.scheduler.pending(), [2_000]);
   await h.scheduler.advance(2_000);
   assert.deepEqual(h.client.calls, ["versions", "attach", "versions", "attach", "versions", "attach", "pull"]);
