@@ -386,7 +386,7 @@ export function batchLine(view: BatchView, theme: TranscriptTheme, width: number
 }
 
 /** `14:02` in local time, or `?` for a time that does not match the contract's form. */
-function clock(createdAt: string): string {
+export function clock(createdAt: string): string {
   if (!/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2}(?:\.\d{1,9})?)?Z$/.test(createdAt)) return UNKNOWN;
   const time = new Date(createdAt);
   if (Number.isNaN(time.getTime())) return UNKNOWN;

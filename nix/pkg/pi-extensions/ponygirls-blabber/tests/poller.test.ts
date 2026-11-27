@@ -192,7 +192,8 @@ test("failures back off from 1 s to 5 min, with one notice for the outage and on
     h.client.fail(index % 3 === 0 ? failure("network", null, null) : index % 3 === 1 ? failure("unavailable", 503, 5_000) : failure("internal", 500, null));
     await settle();
     assert.deepEqual(h.scheduler.pending(), [delay], `delay after failure ${index + 1}`);
-    assert.equal(h.poller.connection.kind, "retrying");
+    const retrying = h.poller.connection;
+    assert.equal(retrying.kind === "retrying" ? retrying.retryAt : null, h.scheduler.now() + delay, "the state says when the next attempt is");
     await h.scheduler.advance(delay - 1);
     assert.equal(h.client.pulls.length, index + 1, "no attempt before the delay has passed");
     await h.scheduler.advance(1);
@@ -202,8 +203,10 @@ test("failures back off from 1 s to 5 min, with one notice for the outage and on
   assert.deepEqual(h.notices, ["failing outage network"]);
   const connection = h.poller.connection;
   assert.equal(connection.kind === "retrying" ? connection.since : null, TEST_EPOCH_MS, "the streak is dated by its first failure");
+  assert.equal(h.poller.lastContact, null, "the server has not answered yet");
   h.client.answer(new PullResult([message(1)], 0, 1));
   await settle();
+  assert.equal(h.poller.lastContact, h.scheduler.now(), "the last answer of the server is dated");
   assert.deepEqual(h.notices, ["failing outage network", "recovered outage"]);
   assert.deepEqual(h.poller.connection, { kind: "connected" });
   assert.equal(h.client.open.request.waitMs, 25_000);
@@ -220,6 +223,8 @@ test("rate-limited waits for Retry-After, without an outage notice", async () =>
   h.client.fail(failure("rate-limited", 429, 7_000));
   await settle();
   assert.deepEqual(h.scheduler.pending(), [7_000]);
+  const limited = h.poller.connection;
+  assert.equal(limited.kind === "retrying" ? limited.retryAt : null, h.scheduler.now() + 7_000);
   await h.scheduler.advance(6_999);
   assert.equal(h.client.pulls.length, 1);
   await h.scheduler.advance(1);
