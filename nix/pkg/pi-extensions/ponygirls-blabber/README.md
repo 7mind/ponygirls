@@ -462,6 +462,24 @@ service and against `HttpBlabberClient` in front of it; the same call with
 clients for a real server runs it there. Each case uses a room and session keys
 of its own, so a persistent server can be reused.
 
+The real-server leg is on demand and not part of the flake check:
+
+```bash
+nix develop .#backend --command bash nix/pkg/pi-extensions/ponygirls-blabber/tests/run-real.sh
+# or, in that shell, from this directory: npm run test:real
+```
+
+`tests/run-real.sh` creates a throwaway instance with
+`blabber/scripts/pilot-server.sh` in a temporary directory (loopback, a free
+port, users `alice` and `bob` and the administrator `operator`), runs the suite
+(`tests/real-server.acceptance.ts`) with `HttpBlabberClient` and the token files
+of `alice` and `bob`, and tears the instance down. It fails on any failure or
+skip and on an empty run (`scripts/junit-gate.py`), and when the server or its
+PostgreSQL outlives the teardown; it prints paths, never a token. Every case of
+the shared suite runs there: none of them controls time. What needs a manual
+clock (back-off, the poll pause, presence, the wake budget across reloads) is
+tested in the extension's own suites against the in-memory service only.
+
 ## Assumptions about the server
 
 The contract leaves these open; the in-memory service and the client follow the
