@@ -24,10 +24,10 @@ init      Creates STATE_DIR (mode 0700) with an owned PostgreSQL cluster (scram 
 add-user  Mints a token into STATE_DIR/tokens/USER_ID.token (0600) and adds the user, of type agent, to config.json.
           Prints the path of the token file, never the token. A running server reads the users at its start only.
 run       Builds the server when its jar is missing or older than its sources, starts the cluster unless it runs,
-          applies the migrations and serves in the foreground. On exit it stops the PostgreSQL process it started,
-          and no other: a cluster that ran before, or was restarted meanwhile, keeps running.
+          applies the migrations and serves in the foreground. On exit it stops the PostgreSQL process it launched
+          (its own child), and no other: a cluster that ran before, or was restarted meanwhile, keeps running.
 
-Needs the backend shell (nix develop .#backend) for POSTGRES_HOME, java, the sbt launcher and flock, and jq.
+Needs the backend shell (nix develop .#backend) for POSTGRES_HOME, java, the sbt launcher, flock and setsid, and jq.
 EOF
 }
 usage_error() {
@@ -70,20 +70,37 @@ start_cluster() {
 stop_cluster() {
   "$POSTGRES_HOME/bin/pg_ctl" -D "$state/pgdata" -m fast -w stop >/dev/null || true
 }
-# The running postmaster of the cluster as "PID START_TIME" (lines 1 and 3 of postmaster.pid); empty when none runs.
-postmaster_identity() {
-  cluster_running || return 0
-  sed -n '1p;3p' "$state/pgdata/postmaster.pid" 2>/dev/null | tr '\n' ' '
-}
-# Stops the postmaster with that identity and no other: a cluster that was restarted meanwhile is not this one.
-stop_postmaster() {
-  local identity=$1 pid=${1%% *} waited=0
-  [[ -n "$identity" && "$(postmaster_identity)" == "$identity" ]] || return 0
-  kill -INT "$pid" 2>/dev/null || return 0 # INT: PostgreSQL's fast shutdown
-  while kill -0 "$pid" 2>/dev/null && ((waited < 300)); do
+# Starts the cluster's postmaster as a child of this shell, in a session of its own, and waits until it accepts
+# connections. $launched_postmaster is that child: the process this invocation launched and no other, whatever
+# runs in the cluster directory later.
+launched_postmaster=""
+launch_postmaster() {
+  need_tool setsid
+  setsid "$POSTGRES_HOME/bin/postgres" -D "$state/pgdata" >>"$state/postgres.log" 2>&1 &
+  launched_postmaster=$!
+  local waited=0
+  # Ready: postmaster.pid is this child's and its status line says so.
+  until [[ "$(sed -n '1p' "$state/pgdata/postmaster.pid" 2>/dev/null)" == "$launched_postmaster" &&
+    "$(sed -n '8p' "$state/pgdata/postmaster.pid" 2>/dev/null | tr -d ' ')" == ready ]]; do
+    if ! kill -0 "$launched_postmaster" 2>/dev/null; then
+      wait "$launched_postmaster" 2>/dev/null || true
+      launched_postmaster=""
+      # Another postmaster took the directory first, or replaced ours at once: the cluster runs, and is not ours.
+      cluster_running || fail "PostgreSQL did not start; see $state/postgres.log"
+      return 0
+    fi
+    ((waited < 600)) || fail "PostgreSQL did not become ready within 60 s; see $state/postgres.log"
     sleep 0.1
     waited=$((waited + 1))
   done
+}
+# Stops the postmaster this invocation launched, if it still runs: a signal to that child, never to whatever
+# postmaster.pid names now.
+stop_launched_postmaster() {
+  [[ -n "$launched_postmaster" ]] || return 0
+  kill -INT "$launched_postmaster" 2>/dev/null || true # INT: PostgreSQL's fast shutdown
+  wait "$launched_postmaster" 2>/dev/null || true
+  launched_postmaster=""
 }
 # URL-safe base64 without padding of N random bytes, on standard output.
 random_token() {
@@ -102,6 +119,8 @@ init() {
   [[ -n "$directory" ]] || usage_error "init needs STATE_DIR"
   local host=${listen%:*} port=${listen##*:}
   [[ "$listen" == *:* && "$host" =~ ^[A-Za-z0-9.-]+$ && "$port" =~ ^[0-9]{1,5}$ ]] || usage_error "--listen must be HOST:PORT"
+  # Decimal whatever its leading zeros (the shell would read 00080 as octal), and written without them.
+  port=$((10#$port))
   ((port >= 1 && port <= 65535)) || usage_error "--listen port must be 1 to 65535"
   need_postgres
   need_tool jq
@@ -210,18 +229,15 @@ run() {
     (cd "$repository" && bash scripts/backend-sbt.sh blabberServer/assembly) >"$state/build.log" 2>&1 || fail "the build failed; see $state/build.log"
     [[ -f "$jar" ]] || fail "the build did not produce $jar; see $state/build.log"
   fi
-  # The postmaster this invocation started, if any: the only one its exit stops.
-  started_postmaster=""
   server=""
   cleanup() {
     [[ -z "$server" ]] || kill -TERM "$server" 2>/dev/null || true
     [[ -z "$server" ]] || wait "$server" 2>/dev/null || true
-    stop_postmaster "$started_postmaster"
+    stop_launched_postmaster
   }
   trap cleanup EXIT
   if ! cluster_running; then
-    start_cluster
-    started_postmaster=$(postmaster_identity)
+    launch_postmaster
   fi
   java -jar "$jar" migrate "$state/config.json"
   java -jar "$jar" serve "$state/config.json" &
