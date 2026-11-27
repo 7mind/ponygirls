@@ -637,23 +637,33 @@ in
         (empty path requires a runtime credential). Nonempty NAME and NAME_FILE
         conflict; otherwise either runtime source overrides the fallback file.
         Values must be canonical unpadded base64url for 32 bytes; files may have
-        one final LF. A token file is judged by where its path leads: one that
-        resolves into the Nix store is refused. Invalid or absent credentials
-        fail the launch.
+        one final LF. A token file is judged by the file actually opened: it
+        must be a regular file outside the Nix store (/nix/store, and also
+        NIX_STORE_DIR when set), its path must not contain a newline, and on
+        Linux its bytes are read once from that opened file. Invalid or absent
+        credentials fail the launch. The same runtime-token helper and checks
+        serve haystack-run, Pi's Haystack MCP Authorization header and
+        chronicle-run.
 
-        yolo resolves these before it starts any host-side helper, then removes
-        NAME and NAME_FILE from its own environment, so they reach no host-side
-        child. `yolo --env NAME=...` and `--env NAME_FILE=...` are refused for a
-        registered NAME: set them in yolo's environment instead.
+        yolo (also with --cowboy-ride) captures NAME and NAME_FILE of every
+        registration and removes them from its own environment before it
+        runs anything else, so they reach no host-side child; shell tracing is
+        off for such a launch, also when inherited. A base name registered
+        twice (as NAME and NAME_FILE) is refused, and so is setting a
+        registered NAME or NAME_FILE through `yolo --env`, `sessionVariables`
+        or `secretSessionVariables`: set them in yolo's environment instead.
+        A failure to stage a credential stops the launch before any tool
+        starts; the staged files are removed on every exit, signals included.
 
         Keys ending in _TOKEN normalize to a literal token in the private
         composed environment file. Keys ending in _TOKEN_FILE preserve file
         transport when no literal token is supplied, validating on the host:
-        on Linux the sandbox gets a private read-only copy of the validated
-        bytes and NAME_FILE names that copy (under /run/yolo-tokens); on macOS
-        the selected absolute path is granted read-only. Literal mode never
-        exports the companion file variable. Existing unrelated secrets keep
-        their generic transport semantics.
+        on Linux the sandbox gets a private read-only copy with exactly the
+        validated bytes and NAME_FILE names that copy (under /run/yolo-tokens;
+        with --cowboy-ride, its host path); on macOS the selected absolute
+        path is granted read-only. Literal mode never exports the companion
+        file variable. Existing unrelated secrets keep their generic transport
+        semantics.
       '';
     };
 
