@@ -35,6 +35,15 @@ export function isOwnUserMessage(message: Message, owner: string | null): boolea
     && message.actor === owner && message.sender === `${owner}/human`;
 }
 
+/**
+ * A chat message of the own user that is addressed to this session (`self`
+ * among its recipients): only such a message restores the wake budget (Q213).
+ * The own user's room message is framed as the user's but restores nothing.
+ */
+export function isOwnUserMessageToSession(message: Message, owner: string | null, self: string): boolean {
+  return isOwnUserMessage(message, owner) && message.to.includes(self);
+}
+
 /** What the wake budget and the hold are; the hold covers an abort and a restart without proof of a clean stop. */
 export interface WakeLimits {
   budget: number;

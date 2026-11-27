@@ -168,7 +168,7 @@ function newestStateIndex(entries: readonly JournalEntry[], key: CheckpointKey):
  * The largest `lastSeq` among the delivered batches of this membership that
  * the journal holds after its newest state entry; null without one. A state
  * entry's cursor already covers every batch before it, so a state entry that
- * discards a checkpoint (`enableCursor`) leaves nothing older to count.
+ * discards a position (`positionAfterAttach`) leaves nothing older to count.
  */
 export function journalCursor(entries: readonly JournalEntry[], key: CheckpointKey): number | null {
   const from = newestStateIndex(entries, key) + 1;
@@ -190,33 +190,40 @@ export function resumeCursor(entries: readonly JournalEntry[], key: CheckpointKe
   return Math.max(journalCursor(entries, key) ?? 0, stateCursor(entries, key) ?? 0);
 }
 
-/** The cursor a session pulls from after an attach, and whether the checkpoint it had was discarded. */
+/** The cursor a session pulls from after an attach, and whether the position it had was discarded. */
 export interface CursorChoice {
   cursor: number;
-  /** The checkpoint lay beyond the room's head: the cursor is the attach's, and the checkpoint must not count again. */
+  /** The position lay beyond the room's head: the cursor is the attach's, and the position must not count again. */
   discarded: boolean;
 }
 
-/** After an attach that reported `head`: a checkpoint beyond the head is not of this room as it is now, and the attach's cursor is used. */
-export function checkpointAfterAttach(checkpoint: number, attachCursor: number, head: number): CursorChoice {
-  return checkpoint > head ? { cursor: attachCursor, discarded: true } : { cursor: checkpoint, discarded: false };
+/**
+ * The saved position of a membership: the larger of its delivered batches and
+ * its recorded state; null without either. The server's cursor is what the
+ * session acknowledged, and a batch Pi accepted during a run is acknowledged
+ * before the journal holds it: after a restart in that window the server is
+ * ahead of what the session really has, so a saved position decides over it.
+ * A position of a room with the same name on another service instance, or of
+ * the same room under another account, is not one of this membership.
+ */
+export function savedPosition(entries: readonly JournalEntry[], key: CheckpointKey): number | null {
+  const known = journalCursor(entries, key) !== null || stateCursor(entries, key) !== null;
+  return known ? resumeCursor(entries, key) : null;
 }
 
 /**
- * The cursor after `/blabber enable`. A checkpoint of this membership (a
- * delivered batch or a recorded state) decides; only without one is it the
- * cursor `attach` returned. The server's cursor is what the session
- * acknowledged, and a batch Pi accepted during a run is acknowledged before
- * the journal holds it: after a restart in that window the server is ahead
- * of what the session really has. A checkpoint of a room with the same name
- * on another service instance, or of the same room under another account,
- * is not a checkpoint of this membership. A checkpoint beyond the head the
- * attach reported is discarded: every sequence of the room as it is now lies
- * at or below its head, so the attach's cursor skips nothing.
+ * The one decision of every attach: where to pull from. `saved` is the
+ * membership's saved position, `carried` the live position of a poller of the
+ * same membership; the further of the two decides, and without either the
+ * attach's cursor. A position beyond the head the attach reports is not of
+ * this room as it is now: it is discarded and the attach's cursor is used.
+ * That skips nothing, since every sequence of the room lies at or below its head.
  */
-export function enableCursor(entries: readonly JournalEntry[], key: CheckpointKey, attachCursor: number, head: number): CursorChoice {
-  const known = journalCursor(entries, key) !== null || stateCursor(entries, key) !== null;
-  return known ? checkpointAfterAttach(resumeCursor(entries, key), attachCursor, head) : { cursor: attachCursor, discarded: false };
+export function positionAfterAttach(saved: number | null, carried: number | null, attachCursor: number, head: number): CursorChoice {
+  const known = [saved, carried].filter((value): value is number => value !== null);
+  if (known.length === 0) return { cursor: attachCursor, discarded: false };
+  const position = Math.max(...known);
+  return position > head ? { cursor: attachCursor, discarded: true } : { cursor: position, discarded: false };
 }
 
 export interface WakeState {
@@ -226,18 +233,45 @@ export interface WakeState {
   abortHold: boolean;
 }
 
+/** The own user's message a grant was made for (Q213): one grant per message, never again for it or an older one. */
+export interface WakeGrant {
+  endpoint: string;
+  owner: string;
+  room: string;
+  seq: number;
+}
+
 export interface WakeEntry extends WakeState {
   v: typeof STATE_VERSION;
   sessionId: string;
   /** Written at an orderly end of the runtime: the state then, with nothing left open. */
   sealed: boolean;
+  /** Present on the entry that records a grant, written before the grant is applied. */
+  grant?: WakeGrant;
 }
 
 export function parseWake(data: unknown): WakeEntry | null {
   const value = row(data);
   if (value === null || value.v !== STATE_VERSION || typeof value.sessionId !== "string" || typeof value.abortHold !== "boolean" || typeof value.sealed !== "boolean") return null;
   if (typeof value.budget !== "number" || !Number.isInteger(value.budget) || value.budget < 0 || value.budget > WAKE_BUDGET) return null;
-  return { v: STATE_VERSION, sessionId: value.sessionId, budget: value.budget, abortHold: value.abortHold, sealed: value.sealed };
+  const entry: WakeEntry = { v: STATE_VERSION, sessionId: value.sessionId, budget: value.budget, abortHold: value.abortHold, sealed: value.sealed };
+  if (value.grant === undefined) return entry;
+  const grant = row(value.grant);
+  if (grant === null || typeof grant.endpoint !== "string" || typeof grant.owner !== "string" || typeof grant.room !== "string" || !sequence(grant.seq)) return null;
+  return { ...entry, grant: { endpoint: grant.endpoint, owner: grant.owner, room: grant.room, seq: grant.seq } };
+}
+
+/** The sequence of the newest own-user message this membership was granted for; null without a grant. */
+export function lastGrantedSeq(entries: readonly JournalEntry[], key: CheckpointKey): number | null {
+  let last: number | null = null;
+  for (const entry of entries) {
+    if (entry.type !== "custom" || entry.customType !== WAKE_TYPE) continue;
+    const wake = parseWake(entry.data);
+    if (wake === null || wake.sessionId !== key.sessionId || wake.grant === undefined) continue;
+    const { endpoint, owner, room, seq } = wake.grant;
+    if (endpoint === key.endpoint && owner === key.owner && room === key.room && (last === null || seq > last)) last = seq;
+  }
+  return last;
 }
 
 /** An entry that a run, a prompt or an injected message leaves behind. */

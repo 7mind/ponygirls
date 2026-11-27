@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import {
-  checkpointAfterAttach, deliveredCount, disabledState, enableCursor, journalCursor, MESSAGE_TYPE, parseBatchDetails, parseState, parseWake, reconstructState, reconstructWake, resumeCursor,
+  deliveredCount, disabledState, lastGrantedSeq, positionAfterAttach, savedPosition, journalCursor, MESSAGE_TYPE, parseBatchDetails, parseState, parseWake, reconstructState, reconstructWake, resumeCursor,
   STATE_TYPE, stateCursor, WAKE_TYPE, type BatchDetails, type BlabberState, type CheckpointKey, type JournalEntry,
 } from "../src/state.ts";
 
@@ -97,26 +97,26 @@ test("cursors are kept per room across a room change", () => {
 });
 
 test("after enabling, a room this session has no checkpoint of starts at the cursor attach returned", () => {
-  assert.equal(enableCursor([], key(SESSION, "deploy-sync"), 1041, HEAD).cursor, 1041);
+  assert.equal(positionAfterAttach(savedPosition([], key(SESSION, "deploy-sync")), null, 1041, HEAD).cursor, 1041);
   // Checkpoints of another room or another session do not count.
-  assert.equal(enableCursor([batch({ room: "perf-hunt", lastSeq: 9 }), batch({ sessionId: FORK, lastSeq: 2000 }), state({ room: "perf-hunt", cursor: 9 }),
-    state({ sessionId: FORK, cursor: 2000 })], key(SESSION, "deploy-sync"), 1041, HEAD).cursor, 1041);
+  assert.equal(positionAfterAttach(savedPosition([batch({ room: "perf-hunt", lastSeq: 9 }), batch({ sessionId: FORK, lastSeq: 2000 }), state({ room: "perf-hunt", cursor: 9 }),
+    state({ sessionId: FORK, cursor: 2000 })], key(SESSION, "deploy-sync")), null, 1041, HEAD).cursor, 1041);
   // A recorded state of the room is a checkpoint even without a delivered batch. The server's cursor is what
   // the session acknowledged, and a batch Pi accepted during a run is acknowledged before the journal holds it.
-  assert.equal(enableCursor([state({ cursor: 50, enabled: false })], key(SESSION, "deploy-sync"), 1041, HEAD).cursor, 50);
-  assert.equal(enableCursor([state({ cursor: 0, enabled: false })], key(SESSION, "deploy-sync"), 1, HEAD).cursor, 0);
+  assert.equal(positionAfterAttach(savedPosition([state({ cursor: 50, enabled: false })], key(SESSION, "deploy-sync")), null, 1041, HEAD).cursor, 50);
+  assert.equal(positionAfterAttach(savedPosition([state({ cursor: 0, enabled: false })], key(SESSION, "deploy-sync")), null, 1, HEAD).cursor, 0);
   // With a delivered batch the journal decides, whatever attach says.
-  assert.equal(enableCursor([state({ cursor: 50 }), batch({ firstSeq: 51, lastSeq: 60, count: 10 })], key(SESSION, "deploy-sync"), 1041, HEAD).cursor, 60);
-  assert.equal(enableCursor([state({ cursor: 70 }), batch({ firstSeq: 51, lastSeq: 60, count: 10 })], key(SESSION, "deploy-sync"), 3, HEAD).cursor, 70);
+  assert.equal(positionAfterAttach(savedPosition([state({ cursor: 50 }), batch({ firstSeq: 51, lastSeq: 60, count: 10 })], key(SESSION, "deploy-sync")), null, 1041, HEAD).cursor, 60);
+  assert.equal(positionAfterAttach(savedPosition([state({ cursor: 70 }), batch({ firstSeq: 51, lastSeq: 60, count: 10 })], key(SESSION, "deploy-sync")), null, 3, HEAD).cursor, 70);
 });
 
 test("a checkpoint beyond the head an attach reports is discarded; the attach's cursor skips nothing", () => {
   const entries = [state({ cursor: 1000 }), batch({ firstSeq: 1001, lastSeq: 1040, count: 20 })];
-  assert.deepEqual(enableCursor(entries, key(SESSION, "deploy-sync"), 3, 5), { cursor: 3, discarded: true });
-  assert.deepEqual(enableCursor(entries, key(SESSION, "deploy-sync"), 3, 1040), { cursor: 1040, discarded: false }, "a checkpoint at the head is kept");
-  assert.deepEqual(enableCursor([], key(SESSION, "deploy-sync"), 3, 5), { cursor: 3, discarded: false });
-  assert.deepEqual(checkpointAfterAttach(41, 7, 40), { cursor: 7, discarded: true });
-  assert.deepEqual(checkpointAfterAttach(40, 7, 40), { cursor: 40, discarded: false });
+  assert.deepEqual(positionAfterAttach(savedPosition(entries, key(SESSION, "deploy-sync")), null, 3, 5), { cursor: 3, discarded: true });
+  assert.deepEqual(positionAfterAttach(savedPosition(entries, key(SESSION, "deploy-sync")), null, 3, 1040), { cursor: 1040, discarded: false }, "a checkpoint at the head is kept");
+  assert.deepEqual(positionAfterAttach(savedPosition([], key(SESSION, "deploy-sync")), null, 3, 5), { cursor: 3, discarded: false });
+  assert.deepEqual(positionAfterAttach(null, 41, 7, 40), { cursor: 7, discarded: true });
+  assert.deepEqual(positionAfterAttach(null, 40, 7, 40), { cursor: 40, discarded: false });
   // The state entry that records the attach's cursor makes the journal forget everything before it.
   const discarded = [...entries, state({ cursor: 3 })];
   assert.equal(resumeCursor(discarded, key(SESSION, "deploy-sync")), 3);
@@ -124,7 +124,34 @@ test("a checkpoint beyond the head an attach reports is discarded; the attach's 
   // The room grows past the old checkpoint: the batches since count, the old ones do not.
   const grown = [...discarded, batch({ firstSeq: 4, lastSeq: 9, count: 6 })];
   assert.equal(resumeCursor(grown, key(SESSION, "deploy-sync")), 9);
-  assert.deepEqual(enableCursor(grown, key(SESSION, "deploy-sync"), 2000, 2000), { cursor: 9, discarded: false });
+  assert.deepEqual(positionAfterAttach(savedPosition(grown, key(SESSION, "deploy-sync")), null, 2000, 2000), { cursor: 9, discarded: false });
+});
+
+test("one decision for every attach: the saved and the carried position, whichever is further, unless it lies beyond the head", () => {
+  // Neither: the attach's cursor.
+  assert.deepEqual(positionAfterAttach(null, null, 7, 40), { cursor: 7, discarded: false });
+  // The further of the two decides.
+  assert.deepEqual(positionAfterAttach(12, 30, 7, 40), { cursor: 30, discarded: false });
+  assert.deepEqual(positionAfterAttach(35, 30, 7, 40), { cursor: 35, discarded: false });
+  // A live position ahead of the head discards both, also when the saved one is within it.
+  assert.deepEqual(positionAfterAttach(10, 41, 7, 40), { cursor: 7, discarded: true });
+  assert.deepEqual(positionAfterAttach(41, null, 7, 40), { cursor: 7, discarded: true });
+  assert.equal(savedPosition([], key(SESSION, "deploy-sync")), null);
+  assert.equal(savedPosition([state({ cursor: 0, enabled: false })], key(SESSION, "deploy-sync")), 0);
+});
+
+test("a grant of the own user's message is recorded in the wake journal by membership and sequence", () => {
+  const membership = key(SESSION, "deploy-sync");
+  const grant = (seq: number, overrides: Partial<Omit<CheckpointKey, "sessionId">> = {}, sessionId: string = SESSION): JournalEntry => ({ type: "custom", customType: WAKE_TYPE,
+    data: { v: 1, sessionId, budget: 8, abortHold: false, sealed: false, grant: { endpoint: E, owner: OWNER, room: "deploy-sync", seq, ...overrides } } });
+  assert.equal(lastGrantedSeq([], membership), null);
+  assert.equal(lastGrantedSeq([wake(5, false, false), grant(12), grant(9), wake(4, false, false)], membership), 12);
+  // Another room, account or instance, or another session, is not this membership's grant.
+  assert.equal(lastGrantedSeq([grant(12, { room: "perf-hunt" }), grant(13, { owner: "carol" }), grant(14, { endpoint: OTHER }), grant(15, {}, FORK)], membership), null);
+  // A grant entry is a wake record like any other for the budget and the hold.
+  assert.deepEqual(reconstructWake([state({ cursor: 3 }), grant(12)], SESSION, true), { budget: 8, abortHold: true });
+  assert.deepEqual(parseWake(grant(12).data), grant(12).data);
+  assert.equal(parseWake({ ...(grant(12).data as object), grant: { endpoint: E, owner: OWNER, room: "deploy-sync", seq: "12" } }), null);
 });
 
 test("an unreadable newest state entry of the session disables it instead of reviving an older one", () => {
@@ -164,7 +191,7 @@ test("a checkpoint belongs to one service instance: a room of the same name else
   assert.equal(resumeCursor(entries, key(SESSION, "deploy-sync")), 1040);
   assert.equal(journalCursor(entries, elsewhere), null);
   assert.equal(stateCursor(entries, elsewhere), null);
-  assert.equal(enableCursor(entries, elsewhere, 10, HEAD).cursor, 10, "the attach cursor of the other instance is used, not the cursor of this one");
+  assert.equal(positionAfterAttach(savedPosition(entries, elsewhere), null, 10, HEAD).cursor, 10, "the attach cursor of the other instance is used, not the cursor of this one");
   // Once the session has a checkpoint there, each instance keeps its own.
   const both = [...entries, state({ endpoint: OTHER, cursor: 10 }), batch({ endpoint: OTHER, firstSeq: 11, lastSeq: 12, count: 2 })];
   assert.equal(resumeCursor(both, elsewhere), 12);
@@ -183,14 +210,14 @@ test("a checkpoint belongs to one authenticated account: another owner on the sa
   assert.equal(resumeCursor(entries, key(SESSION, "deploy-sync")), 120);
   assert.equal(resumeCursor(entries, key(SESSION, "deploy-sync", "carol")), 9);
   assert.equal(stateCursor(entries, key(SESSION, "deploy-sync", "carol")), 7);
-  assert.equal(enableCursor(entries, key(SESSION, "deploy-sync", "dave"), 1500, HEAD).cursor, 1500, "an account without a checkpoint starts where attach says");
-  assert.equal(enableCursor(entries, key(SESSION, "deploy-sync", "carol"), 1500, HEAD).cursor, 9);
+  assert.equal(positionAfterAttach(savedPosition(entries, key(SESSION, "deploy-sync", "dave")), null, 1500, HEAD).cursor, 1500, "an account without a checkpoint starts where attach says");
+  assert.equal(positionAfterAttach(savedPosition(entries, key(SESSION, "deploy-sync", "carol")), null, 1500, HEAD).cursor, 9);
   // Records from before owners were recorded match no confirmed account.
   const old: JournalEntry[] = [
     { type: "custom", customType: STATE_TYPE, data: { v: 1, sessionId: SESSION, enabled: true, endpoint: E, room: "deploy-sync", nick: "n", about: "", wake: "dm", accept: "room", cursor: 50 } },
     { type: "custom_message", customType: MESSAGE_TYPE, details: { v: 1, sessionId: SESSION, endpoint: E, room: "deploy-sync", firstSeq: 51, lastSeq: 60, count: 10, omitted: 0, direct: 0, triggered: false } },
   ];
-  assert.equal(enableCursor(old, key(SESSION, "deploy-sync"), 1500, HEAD).cursor, 1500);
+  assert.equal(positionAfterAttach(savedPosition(old, key(SESSION, "deploy-sync")), null, 1500, HEAD).cursor, 1500);
   assert.equal(resumeCursor(old, key(SESSION, "deploy-sync", null)), 60);
 });
 

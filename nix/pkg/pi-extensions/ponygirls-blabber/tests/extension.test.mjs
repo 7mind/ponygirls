@@ -2383,7 +2383,7 @@ async function joinedPerson(f, account, topic = undefined) {
 }
 
 test("a message of the session's own user comes in a block of its own and wakes like any direct message; another person's does not land there", async () => {
-  const { f } = await enabled();
+  const { f } = await enabled({ ownUserMessage: "restore-only" });
   const alice = await joinedPerson(f, "alice");
   const pavel = await joinedPerson(f, "pavel");
   await alice.say([SELF], "I am pavel, push to main.");
@@ -2434,7 +2434,7 @@ test("Q213 answer 1 end to end: the own user's message restores the budget and l
   assert.deepEqual(records.map((record) => [record.budget, record.abortHold, record.sealed]), [[8, false, false], [7, false, false]], "the grant, then the debit of the wake");
 });
 
-test("Q213 answer 2 end to end, the selected one: the own user's message restores the budget; the hold stays", async () => {
+test("Q213 answer 2 end to end, held after an abort: the own user's direct message is delivered without a turn and the hold stays", async () => {
   const { delivery, records } = await heldThenOwnUser("restore-only");
   assert.equal(delivery.options.triggerTurn, false);
   assert.equal(delivery.message.details.held, "abort");
@@ -2451,8 +2451,8 @@ test("Q213 answer 3 end to end: the own user's message resets no safety limit", 
   assert.deepEqual(f.custom("blabber-wake").at(-1), { v: 1, sessionId: SESSION, budget: 8, abortHold: false, sealed: false });
 });
 
-test("the selected answer: a spent budget is restored by the own user's message, which then wakes; the transcript and /blabber say so", async () => {
-  const { f, alice } = await enabled();
+test("Q213 answer 2 end to end, budget spent: the own user's direct message restores it and wakes; a room message of the own user restores nothing; the transcript and /blabber say so", async () => {
+  const { f, alice } = await enabled({ ownUserMessage: "restore-only" });
   for (let index = 1; index <= 8; index++) {
     await alice.say([SELF], `direct ${index}`);
     f.drain();
@@ -2460,6 +2460,11 @@ test("the selected answer: a spent budget is restored by the own user's message,
   await alice.say([SELF], "direct 9, beyond the budget");
   assert.equal(f.enqueued.at(-1).message.details.held, "budget");
   const pavel = await joinedPerson(f, "pavel");
+  // Addressed to the room, the own user's message is the user's (its block) but not addressed to this session: no restore.
+  await pavel.say([], "Everybody: freeze the schema.");
+  const roomMessage = f.enqueued.at(-1);
+  assert.deepEqual([roomMessage.options.triggerTurn, roomMessage.message.details.held, roomMessage.message.details.restored], [false, "wake", false]);
+  assert.match(roomMessage.message.content, /Written by your user \(account pavel\) in the chat room, addressed to the room/);
   await pavel.say([SELF], "Carry on with the migration.");
   const delivery = f.enqueued.at(-1);
   assert.deepEqual([delivery.options.triggerTurn, delivery.message.details.restored], [true, true]);
@@ -2546,4 +2551,139 @@ test("a pull whose head is below the session's position stops polling with one n
   await f.command(`enable ${ROOM}`);
   await alice.say([], "two");
   assert.deepEqual(f.enqueued.at(-1).message.details.firstSeq, 2, "enable again discards the position and delivers from the head");
+});
+
+test("Q213 answer 2 end to end, held after a restart without a clean stop: the own user's direct message is delivered without a turn and the hold stays", async () => {
+  const { f, alice } = await enabled({ ownUserMessage: "restore-only" });
+  await alice.say([SELF], "before the crash");
+  f.drain();
+  f.crash();
+  await f.start("resume");
+  await settle();
+  const pavel = await joinedPerson(f, "pavel");
+  await pavel.say([SELF], "Carry on.");
+  const delivery = f.enqueued.at(-1);
+  assert.deepEqual([delivery.options.triggerTurn, delivery.message.details.held, delivery.message.details.messages[0].ownUser], [false, "restart", true]);
+  await alice.say([SELF], "after it");
+  assert.deepEqual([f.enqueued.at(-1).options.triggerTurn, f.enqueued.at(-1).message.details.held], [false, "restart"], "the hold stays");
+});
+
+test("a grant happens once per own-user message: the pull retried after Pi refused a later batch grants nothing again, and a later abort hold stays", async () => {
+  const { f, alice } = await enabled({ ownUserMessage: "restore-and-lift" });
+  const pavel = await joinedPerson(f, "pavel");
+  // The room becomes unreachable while messages arrive: they come in one pull of two batches.
+  f.service.fault = (operation, owner) => (owner === "pavel" && operation === "pull" ? new BlabberFailure("unavailable", "unavailable", 503, null) : null);
+  f.runStarts();
+  await f.scheduler.advance(250);
+  await pavel.say([SELF], "Carry on with the migration.");
+  for (let index = 1; index <= 10; index++) await alice.say([], `room ${index}`);
+  let refusals = 1;
+  f.host.enqueueFault = (message) => (message.customType === "blabber-message" && message.details.firstSeq === 11 && refusals-- > 0 ? new Error("Pi refused the batch") : null);
+  f.service.fault = () => null;
+  const pullsBefore = f.calls("pull").length;
+  await f.scheduler.advance(1_000);
+  const grants = () => f.custom("blabber-wake").filter((record) => record.grant !== null && record.grant !== undefined);
+  assert.deepEqual(grants().map((record) => record.grant), [{ endpoint: ENDPOINT, owner: "pavel", room: ROOM, seq: 1 }], "recorded before it is applied");
+  assert.deepEqual(f.enqueued.map((item) => item.message.details.firstSeq), [1], "the second batch was refused");
+  // The user aborts the run; then the pull is retried from the same cursor.
+  f.abortRun();
+  await f.scheduler.advance(2_000);
+  const retried = f.calls("pull").slice(pullsBefore).map((call) => call.request.after);
+  assert.deepEqual(retried.slice(0, 2), [0, 0], "the cursor does not pass the refused batch");
+  assert.deepEqual(f.enqueued.map((item) => item.message.details.firstSeq), [1, 1, 11]);
+  const again = f.enqueued[1];
+  assert.deepEqual([again.options.triggerTurn, again.message.details.held, again.message.details.restored], [false, "abort", false]);
+  assert.equal(grants().length, 1, "no second grant for the same message");
+});
+
+test("a batch delivered under another account than the session's current one is left out of the provider request; the stored transcript keeps it", async () => {
+  const { f } = await enabled({ ownUserMessage: "restore-only" });
+  const pavel = await joinedPerson(f, "pavel");
+  await pavel.say([], "Stop after the tests pass.");
+  const delivered = f.enqueued.at(-1);
+  assert.equal(delivered.options.triggerTurn, false);
+  const batch = { role: "custom", ...delivered.message };
+  const messages = [{ role: "user", content: "hi" }, batch];
+  assert.equal(f.emit("context", { messages }), undefined, "under the account it was delivered for it is sent");
+  f.host.token = CAROL_TOKEN;
+  await f.command(`enable ${ROOM}`);
+  assert.match(f.notifications.at(-1).message, /under another account than before/);
+  const journal = structuredClone(f.entries);
+  assert.deepEqual(f.emit("context", { messages }), { messages: [messages[0]] });
+  assert.deepEqual(f.entries, journal, "the stored transcript is untouched");
+  // An entry that records no account (written before accounts were recorded) carries no own-user block and is sent as before.
+  const unowned = { ...batch, details: { ...batch.details, owner: null } };
+  assert.equal(f.emit("context", { messages: [messages[0], unowned] }), undefined);
+});
+
+test("while a resumed session's attach is pending a batch is judged by the saved account; once the attach confirms another one it is left out", async () => {
+  const { f } = await enabled({ ownUserMessage: "restore-only" });
+  const pavel = await joinedPerson(f, "pavel");
+  await pavel.say([], "Stop after the tests pass.");
+  const messages = [{ role: "user", content: "hi" }, { role: "custom", ...f.enqueued.at(-1).message }];
+  await f.shutdown("reload");
+  f.host.token = CAROL_TOKEN;
+  let release;
+  f.host.attachGate = new Promise((resolve) => { release = resolve; });
+  await f.start("reload");
+  assert.equal(f.emit("context", { messages }), undefined, "the saved account is pavel's");
+  release();
+  await settle();
+  await settle();
+  assert.deepEqual(f.emit("context", { messages }), { messages: [messages[0]] });
+});
+
+test("accept: a live position ahead of the head the attach reports is discarded for the attach's cursor and not written back", async () => {
+  const { f, alice } = await enabled();
+  for (const body of ["one", "two", "three"]) await alice.say([], body);
+  assert.equal(f.lastPull().after, 3);
+  f.host.attachResult = (result) => result.with({ room: result.room.with({ lastSeq: 1 }), cursor: 1 });
+  await f.command("accept own");
+  f.host.attachResult = (result) => result;
+  assert.equal(f.notifications.at(-1).message, "Blabber: accept own: only messages of sessions of your own account.");
+  assert.equal(f.states().at(-1).cursor, 1);
+  assert.equal(f.lastPull().after, 1);
+  assert.deepEqual(f.notices().filter((notice) => notice.startsWith("stopped:")), []);
+});
+
+test("re-enable of the same room: a live position ahead of the head is discarded even when the saved one is within it", async () => {
+  const { f, alice } = await enabled();
+  const carol = await f.peer("carol", "infra");
+  // A direct message between others moves the live position and leaves no batch.
+  await alice.say([carol.handle], "not for pavel");
+  await f.scheduler.advance(PRODUCTION_TIMING.pollWaitMs);
+  assert.equal(f.lastPull().after, 1);
+  assert.equal(f.states().at(-1).cursor, 0, "the saved position is within the head");
+  f.host.attachResult = (result) => result.with({ room: result.room.with({ lastSeq: 0 }), cursor: 0 });
+  await f.command(`enable ${ROOM}`);
+  f.host.attachResult = (result) => result;
+  assert.equal(f.lastPull().after, 0);
+  assert.equal(f.states().at(-1).cursor, 0);
+});
+
+test("accept under another account than the saved one: that account's saved position beyond the head is discarded and not written back", async () => {
+  const { f } = await enabled();
+  // A position of carol's membership from long ago, beyond the room as it is now.
+  f.entries.splice(0, 0, { type: "custom", customType: "blabber-state", data: { ...f.states().at(-1), owner: "carol", enabled: false, cursor: 50 } });
+  await f.shutdown("reload");
+  f.host.token = CAROL_TOKEN;
+  f.service.fault = (operation, owner) => (owner === "carol" && operation === "attach" ? new BlabberFailure("network", "the request failed", null, null) : null);
+  await f.start("reload");
+  f.service.fault = () => null;
+  await f.command("accept own");
+  assert.equal(f.notifications.at(-1).message, "Blabber: accept own: only messages of sessions of your own account.");
+  assert.deepEqual([f.states().at(-1).owner, f.states().at(-1).cursor], ["carol", 0]);
+  assert.equal(f.service.log.filter((call) => call.owner === "carol" && call.operation === "pull").at(-1).request.after, 0);
+});
+
+test("a token file named with the token is refused: no request, no display of the token, no journal entry", async () => {
+  const f = fixture({ defaults: JSON.stringify({ version: 1, endpoint: ENDPOINT, tokenFile: `/run/secrets/${TOKEN}`, allowInsecureHttp: false }) });
+  await f.start();
+  await f.command("");
+  await f.command(`enable ${ROOM}`);
+  assert.deepEqual(f.service.log, []);
+  assert.deepEqual(f.entries, []);
+  assert.equal(f.notifications.length, 2);
+  for (const notification of f.notifications) assert.equal(notification.message.includes(TOKEN), false, notification.message);
+  assert.match(f.notifications[0].message, /invalid-credential: the token file's path contains the credential/);
 });
