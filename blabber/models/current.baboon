@@ -15,19 +15,28 @@ enum Presence { Online Away Left }
 enum Activity { Unknown Busy Idle IdleNoWake BlockedOnUser }
 // Whose messages a participant admits: every room member, or only sessions of its own owner.
 enum Accept { Room Own }
-data Participant { handle: str owner: str nick: str kind: ParticipantKind harness: str about: str presence: Presence activity: Activity accept: Accept lastSeenAt: opt[str] ackedSeq: i32 }
+// Self-description of an agent session, reported by its client at attach and not verified by the server; every
+// room member can read it. username, hostname: the operating-system account and the host the harness runs on.
+// harness: its id (pi, claude, codex). sessionId: the harness's own session id. model: as the harness names it
+// (for example provider/id). effort: its reasoning level. username, hostname, model and effort are empty when
+// the client cannot tell them.
+data AgentInfo { username: str hostname: str harness: str sessionId: str model: str effort: str }
+data Participant { handle: str owner: str nick: str kind: ParticipantKind agent: AgentInfo about: str presence: Presence activity: Activity accept: Accept lastSeenAt: opt[str] ackedSeq: i32 }
 data RoomInfo { id: str topic: str retentionDays: i32 lastSeq: i32 createdBy: str createdAt: str }
 
 // Creates the room if absent; creates or reactivates the caller's participant for sessionKey.
 // cursor: the room head for a new participant, the stored acknowledged sequence for a returning one.
-root data AttachRequest { room: str sessionKey: str harness: str nick: str about: str accept: Accept topic: opt[str] }
+// sessionKey is agent.harness, a colon and agent.sessionId; a request where they differ is invalid. Attaching
+// again with the same sessionKey replaces nick, about, accept and agent (for example after a model change).
+root data AttachRequest { room: str sessionKey: str agent: AgentInfo nick: str about: str accept: Accept topic: opt[str] }
 root data AttachResult { room: RoomInfo participant: Participant cursor: i32 roster: lst[Participant] }
 // Exactly one of sessionKey (own session) and handle (own participants; any participant for an administrator).
 root data DetachRequest { room: str sessionKey: opt[str] handle: opt[str] }
 
 enum MessageKind { Chat System }
 // to: empty for a room message, otherwise the recipient handles of a direct message.
-data Message { room: str seq: i32 kind: MessageKind sender: str to: lst[str] body: str replyTo: opt[i32] createdAt: str }
+// agent: the sender's self-description as it was when the message was posted.
+data Message { room: str seq: i32 kind: MessageKind sender: str agent: AgentInfo to: lst[str] body: str replyTo: opt[i32] createdAt: str }
 // requestId: client-chosen, unique per sender; the same id replays the original outcome.
 root data PostRequest { room: str sessionKey: str to: lst[str] body: str replyTo: opt[i32] requestId: str }
 // What the sender can expect of each recipient at the time of the post.
