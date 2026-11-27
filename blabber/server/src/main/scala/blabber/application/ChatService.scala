@@ -252,8 +252,13 @@ final class ChatService(
             if (addressed.contains(own.handle)) throw Fault.invalid("a participant cannot address itself")
             val recipients = addressed.map(handle => others.find(_.handle == handle).getOrElse(throw unknownRecipient(handle, present.filter(_.active))))
             replyTo.foreach { seq =>
-              if (!transaction.message(room.id, seq).exists(_.visibleTo(Reader(own.owner, anyRoom = false, othersDirect = false))))
-                throw Fault.invalid("replyTo names no message visible to the sender")
+              val target = transaction.message(room.id, seq).filter(_.visibleTo(Reader(own.owner, anyRoom = false, othersDirect = false)))
+                .getOrElse(throw Fault.invalid("replyTo names no message visible to the sender"))
+              // Every reader of a reply learns its target: a reply to a direct message reaches only that message's parties.
+              if (target.direct) {
+                val parties = target.to.map(_.owner).toSet + target.actor
+                if (recipients.isEmpty || !recipients.forall(r => parties(r.owner))) throw ReplyBeyondParties
+              }
             }
             if (room.lastSeq == Int.MaxValue) throw SequenceExhausted
             limiter.admit(own.id, requestId, body, now) match {
@@ -301,9 +306,10 @@ final class ChatService(
     val read = clock.flatMap { now =>
       store.transaction { transaction =>
         val found = transaction.participantBySession(command.room, caller.accountId, command.sessionKey).filter(_.active).getOrElse(throw NotParticipating)
-        // The participant as recorded, which nothing changes before this transaction ends: what it accepts now.
-        val participant = transaction.seen(found.id, command.after, now, command.activity).getOrElse(throw NotParticipating)
-        val pending = transaction.pending(participant, command.after, command.limit).getOrElse(throw NotParticipating)
+        // The participant as recorded, which nothing changes before this transaction ends: what it accepts now. The head
+        // its acknowledgement was clamped to is the answer's head: a commit after it is neither returned nor passed.
+        val seen = transaction.seen(found.id, command.after, now, command.activity).getOrElse(throw NotParticipating)
+        val pending = transaction.pending(seen.participant, command.after, seen.head, command.limit).getOrElse(throw NotParticipating)
         Pulled(pending.messages, pending.omitted, pending.head)
       }
     }
@@ -416,11 +422,11 @@ final class ChatService(
         }
       }
     }.flatTap {
-      case (room, Some(held)) =>
-        IO(held.foreach(limiter.forget)) *> committed(room.id, room.lastSeq, wake = true) *>
-          moderationLog(s"moderation action=${if (command.archived) "archive" else "unarchive"} account=${caller.accountId} room=${room.id}")
+      case (room, Some(held)) => IO(held.foreach(limiter.forget)) *> committed(room.id, room.lastSeq, wake = true)
       case (_, None) => IO.unit
-    }.map(_._1))
+      // Every successful call is moderation, also one that found the room as requested.
+    }.flatTap((room, _) => moderationLog(s"moderation action=${if (command.archived) "archive" else "unarchive"} account=${caller.accountId} room=${room.id}"))
+      .map(_._1))
   }
 
   /** One retention pass through the background admission: each room in a transaction of its own, under the room's
@@ -457,6 +463,7 @@ object ChatService {
   private val NeedsAdministrator = Fault.forbidden("this operation needs an administrator on a browser session")
   private val OthersDirectRefused = Fault.forbidden("direct messages between other accounts are not available to this caller")
   private val RoomArchived = Fault.conflict("room is archived")
+  private val ReplyBeyondParties = Fault.invalid("a reply to a direct message can only be addressed to its participants")
   private val SequenceExhausted = Fault.conflict("room sequence is exhausted")
   private val NoSuchRoom = Fault.notFound("no such room")
   private val NoSuchParticipant = Fault.notFound("no such participant")

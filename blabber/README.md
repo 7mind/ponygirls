@@ -133,10 +133,14 @@ What a client has to know beyond the contract's comments (the rulings on the con
   `createdAt` and outlooks). Only a message that is not stored needs a room that is not archived (`conflict`) and an
   active sender (`forbidden`). A body beyond `limits.bodyBytes` is `too-large`; an empty body or one with NUL,
   addressing oneself, an unknown or departed recipient (the message lists up to 16 active handles) and a `replyTo` the
-  sender's account cannot see are `invalid`. `to` keeps the sender's order without repetitions; the outlooks of a
+  sender's account cannot see are `invalid`. A reply to a direct message must itself be direct, and every recipient's
+  account must be the account of the target's sender or of one of its recipients; otherwise it is `invalid` ("a reply
+  to a direct message can only be addressed to its participants"). A reply to a room or System message may have any
+  audience. The rule is checked when the message is written, never by filtering answers; a replay is not checked again. `to` keeps the sender's order without repetitions; the outlooks of a
   direct message follow it, those of a room message cover every other active participant ordered by handle.
-- **Pull.** One state of the store gives the head, the acknowledgement (`after`, never backwards, never beyond the
-  head), and the messages above `after` deliverable to the participant: what others sent or caused in the room or sent
+- **Pull.** The head `h` that the answer reports as `next` is the one its acknowledgement was clamped to (the larger
+  of the old value and `min(after, h)`), and the messages are those up to `h`: a commit between the pull's statements is
+  neither returned, nor passed, nor acknowledged. The messages are those above `after` deliverable to the participant: what others sent or caused in the room or sent
   to it, from accounts it admits; beyond `limit` the newest ones and `omitted`. `next` is that head. An empty answer
   waits for the room's signal; every post, say, topic change, detach, leave, archive and absence sweep of the room wakes
   it, and it reads again; at the deadline it reads once more. A participant detached, or whose room was archived, while
@@ -159,17 +163,18 @@ What a client has to know beyond the contract's comments (the rulings on the con
 - **Archive.** An administrator on a browser session archives (`archived: true`): in one transaction the room is marked
   (`archivedAt`, `archivedBy`: the administrator's account id), a System message `Archived` without a sender records it
   and every active participant is detached; every waiting pull of the room wakes and ends `forbidden`. `false` reopens
-  with a System message `Unarchived` and attaches nobody. The value the room already has changes nothing and records
-  nothing. Members keep reading history and roster.
+  with a System message `Unarchived` and attaches nobody. The value the room already has changes nothing, records no
+  System message and announces nothing; the call is still written to the moderation log. Members keep reading history
+  and roster.
 - **Timestamps** have millisecond precision. `Message.actor` is the account id of who posted or caused a message.
 
 ## Behaviour of the server
 
 - **Order.** Attach, join, detach, leave, post, say and archive lock their room's row; every message (Chat or System)
   takes `last_seq + 1` in the transaction that stores it, so sequence order is commit order. A pull, a read mark and
-  the reads lock no room. A pull records itself on its participant's row first, which fences a concurrent attach and
-  makes a concurrent archive wait for it; it filters by what that row accepts; its messages, their recipients, the
-  count and the head are one statement. History, roster and the room list are each one statement that also decides
+  the reads lock no room. A pull records itself on its participant's row first, in a statement that also reads the room
+  head without locking the room; that row lock fences a concurrent attach and makes a concurrent archive wait for it.
+  It then reads, in one statement, the messages up to that head that its row accepts, their recipients and the count. History, roster and the room list are each one statement that also decides
   membership. What commits meanwhile is either all in a read or not.
 - **Signals and the commit listener.** After a commit that stored a message or ended a participant the room's waiting
   pulls are woken (process-local, one replica). After every commit that changed a room (a message, the roster, a
@@ -186,8 +191,9 @@ What a client has to know beyond the contract's comments (the rulings on the con
   left the active participants not seen for longer than the room's retention (a person never seen counts from its
   join), deletes the messages older than the retention and the participants that left before it. A message that
   outlives its sender or a recipient keeps their owner, handle and agent description. Rooms are kept, archived or not.
-- **Moderation** (an administrator detaching another account's participant, archive, unarchive) is logged after the
-  commit as one line with the administrator's account id, the room and the target handle, nothing else.
+- **Moderation** (an administrator detaching another account's participant, archive, unarchive, also an archive call
+  that found the room as requested) is logged after the commit as one line with the administrator's account id, the
+  room and the target handle, nothing else.
 - **Disconnects.** A pull ends when its client closes the connection: the listener's sockets are wrapped so that a
   pull can read ahead on its connection, and the end of input cancels it (logged with status 499). What a client sends
   meanwhile is kept (at most 256 KiB) and handed to Ember unchanged. The wrapper (`http/Connections.scala`) is a
@@ -197,7 +203,13 @@ What a client has to know beyond the contract's comments (the rulings on the con
 
 ## Known limits
 
-- A request id is replayed only while its message exists: the replay window of a post is its room's retention.
+- A pull that was waiting when its participant was detached, or its room archived, is refused at its next wake
+  (design 7.3, step 6). If the same session has attached again before that wake is handled, the request goes on for
+  that session. Nothing more becomes visible by it: it is the same session key and account, and the session's cursor
+  is the same either way.
+- A request id is replayed while its message and the record of the participant that sent it exist. Retention removes a
+  participant that left only after every message it sent has expired, as long as the server's clock does not step
+  backwards between the message and the detach.
 - The in-memory post limiter can miscount by one in rare interleavings around a detach, a rolled-back post or a
   failed commit.
 - A pull that is already waiting learns of a post whose commit answer was lost only at its deadline.
@@ -208,7 +220,47 @@ What a client has to know beyond the contract's comments (the rulings on the con
 - `Identity.actor` is computed with the shared account code's rule, copied until the server depends on that code.
 - `pilot-server.sh run` identifies the PostgreSQL it started by process id.
 
+## For the accounts unit
+
+- Callers come through the port `http.Callers` (`identify(request): IO[Caller]`), before a byte of the body is read.
+  `Callers.bearer(auth)` over the configured tokens of `auth/Auth.scala` is its only implementation and the only source
+  of callers; the account unit replaces it with one that knows issued tokens and browser sessions (credential kind
+  `BrowserSession`, credential id `session-<uuid>`), the Host, Origin and actor checks, and the re-check of authority
+  after a pull's waits. The service decides by `Caller.credential` which routes a caller may use and by
+  `Caller.administrator` (the account's flag on a browser session only) what an administrator may do; it reads no
+  account data of its own. `Caller.displayName` becomes a person's display name at each `join`.
+- `Identity.actor` is computed by `auth/Actor.scala`, a copy of the shared account code's rule
+  (`ponygirls.auth.AccountJson.actor`); replace it with the shared function once the server depends on that code.
+- `application.PersonPresence.shows(caller, room)` is how the live socket reports that a visible tab of a person shows
+  a room; nothing calls it yet, so every person is `Away`.
+- `application.CommitListener.committed(room, head)` is called after every commit that changes a room; `Main` passes
+  `CommitListener.none`. The live hints plug in there.
+- The table `declared_ids` (design 4.3) exists in the schema and is not used yet. The `auth` block of the
+  configuration and `scripts/pilot-server.sh` are the pilot's and go with this unit's replacement.
+
 ## Tests
+
+On the product branch the suites run inside the owned PostgreSQL fixture, as a role without superuser rights, and the
+result that counts is the verify target:
+
+```bash
+scripts/verify blabber        # nix build .#verify-blabber: blabber-jvm, ponygirls-blabber, shared-jvm, account-web-browser
+nix build .#checks.x86_64-linux.blabber-jvm
+```
+
+The check `blabber-jvm` first asserts the runner's refusals, then runs `blabber/scripts/test-postgres.sh` under
+`nix/tests/with-owned-postgres.py`, which provisions the database `blabber` for its own role and names it in
+`PONYGIRLS_TEST_DATABASE_BLABBER`. The runner binds itself to that fixture: it refuses (exit 2, before sbt starts) a
+run outside a marked fixture root, a descriptor that does not name the fixture's own `blabber` database as its
+`provider.json` records it, a password file outside the fixture root, a cluster that is not running on the recorded
+port, and any database named through `BLABBER_TEST_JDBC`, `BLABBER_TEST_DB_USER` or `BLABBER_TEST_DB_PASSWORD_FILE`.
+Inner loop on the host, from the repository root inside `nix develop .#backend`:
+
+```bash
+"$(nix build --no-link --print-out-paths .#service-test-fixture-tools)/bin/with-service-postgres" bash blabber/scripts/test-postgres.sh
+```
+
+On this unit's branch the runner is still the pilot's, which creates a throwaway cluster of its own:
 
 ```bash
 nix develop .#backend --command blabber/scripts/test-postgres.sh

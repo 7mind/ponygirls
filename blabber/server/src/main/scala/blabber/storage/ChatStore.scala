@@ -58,6 +58,10 @@ final case class RoomSummary(
   reading: Option[Reading]
 )
 
+/** A pull recorded on its participant: the participant as it is after that, and the room head its acknowledgement was
+  * clamped to, which the same answer reports as `next`. */
+final case class Seen(participant: Participant, head: Int)
+
 /** A stored post: the message and what its post reported to the sender. */
 final case class StoredPost(message: Message, outlooks: Vector[RecipientOutlook])
 
@@ -112,9 +116,10 @@ trait ChatTransaction {
   def touch(id: Long, at: Instant, unlessAfter: Instant): Option[Int]
   def leave(id: Long, at: Instant): Unit
   /** Records a pull of an active participant: it acknowledges `after`, never backwards and never beyond the head of
-    * its room. The participant as it is after that, and as it stays until the transaction ends (nothing else can
-    * change it meanwhile); empty when it is not active (any more). */
-  def seen(id: Long, after: Int, at: Instant, activity: Activity): Option[Participant]
+    * its room, read by the same statement and returned with it. The participant as it is after that, and as it stays
+    * until the transaction ends (nothing else can change it meanwhile); empty when it is not active (any more). Takes no
+    * lock on the room. */
+  def seen(id: Long, after: Int, at: Instant, activity: Activity): Option[Seen]
   /** Moves the acknowledged sequence of an active participant forward to `seq`, never backwards and never beyond the
     * head of its room, in one statement; the value afterwards, or empty when it is not active. */
   def markRead(id: Long, seq: Int): Option[Int]
@@ -124,9 +129,10 @@ trait ChatTransaction {
   /** Stores the message with the outlooks its post reports and advances the room head to its sequence, which must be
     * the head plus one. */
   def appendMessage(message: Message, requestId: Option[String], outlooks: Vector[RecipientOutlook]): Unit
-  /** The head of the participant's room and the newest `limit` messages above `after` that are
-    * [[Message.deliverableTo]] the participant. Empty when the room is gone. */
-  def pending(participant: Participant, after: Int, limit: Int): Option[Pending]
+  /** The newest `limit` messages above `after` and not above `head` that are [[Message.deliverableTo]] the participant,
+    * with `head` as the answer's head: what commits above it later is neither returned nor passed. Empty when the room
+    * is gone. */
+  def pending(participant: Participant, after: Int, head: Int, limit: Int): Option[Pending]
   /** The messages of `page` that are [[Message.visibleTo]] the reader, at most `limit`, oldest first, with the room head.
     * Empty when the room does not exist or the reader may not read it (no participant, active or left, of its account,
     * unless `reader.anyRoom`): membership, messages and head are one state of the store. */
