@@ -888,14 +888,15 @@ CMD_ARGS=("$@")
 # --auth-override placeholders). When credential files will be written, the
 # cleanup is installed here, before the first of them exists, and fatal
 # signals exit through it (an untrapped TERM/HUP/INT would skip the EXIT trap).
+STAGING_DIR=""
 SECRET_TMPFILE=""
 SANDBOX_HOOKS_TMPFILE=""
 SSH_CONFIG_TMPFILE=""
 CLIP_BROKER_PID=""
 CLIP_PROXY_DIR=""
 _yolo_cleanup() {
-  rm -f "$SECRET_TMPFILE" "$SANDBOX_HOOKS_TMPFILE" "$SSH_CONFIG_TMPFILE"
-  [[ -n "$TOKEN_COPY_DIR" ]] && rm -rf -- "$TOKEN_COPY_DIR"
+  rm -f "$SANDBOX_HOOKS_TMPFILE" "$SSH_CONFIG_TMPFILE"
+  [[ -n "$STAGING_DIR" ]] && rm -rf -- "$STAGING_DIR"
   local _placeholder
   for _placeholder in "${AUTH_PLACEHOLDERS[@]}"; do
     [[ -f "$_placeholder" && ! -s "$_placeholder" ]] && rm -f "$_placeholder"
@@ -1622,33 +1623,41 @@ esac
 # host path is handed over by its name (wherever it lies, /nix included).
 # Every creation and write is checked before any handoff is recorded; a
 # failure names the variable and stops the launch before any tool starts, and
-# the EXIT trap removes what exists. The handoff (CREDENTIAL_ARGS) follows
-# every other bind, so no later bind covers it. The sandbox reads the files at
-# fixed paths below /run; a cowboy ride shares the host's filesystem and reads
-# them where they are.
+# the EXIT trap removes what exists. Everything lives in one private staging
+# directory (mode 0700) in XDG_RUNTIME_DIR, else /tmp: the composed file
+# "env", the copies under "tokens". The handoff (CREDENTIAL_ARGS) follows
+# every other bind, so no later bind covers it; where a bind exposes the
+# staging directory's host path in the sandbox, an empty directory is bound
+# over it there (check_staged_credentials). The sandbox reads the files at
+# fixed paths below /run; a cowboy ride shares the host's filesystem, reads
+# them where they are, and can write them like any of the user's files.
 CREDENTIAL_ARGS=()
 SANDBOX_SECRETS_PATH="/run/yolo-secrets.env"
-_yolo_staging_checked=0
 stage_failure() {
   echo "yolo: $1: cannot stage the credential ($2)" >&2
   exit 3
 }
-# check_staging_directory NAME: the staging directory can be carried by a
-# bind specification (no comma).
-check_staging_directory() {
+# ensure_staging_directory NAME: create the private staging directory once.
+# Its path is carried in bind specifications, which split at a comma: an
+# XDG_RUNTIME_DIR with a comma is the one case refused.
+ensure_staging_directory() {
   local +x dir="${XDG_RUNTIME_DIR:-/tmp}"
-  [[ $_yolo_staging_checked -eq 0 ]] || return 0
+  [[ -z "$STAGING_DIR" ]] || return 0
   if [[ $COWBOY_RIDE -eq 0 && "$dir" == *,* ]]; then
     stage_failure "$1" "the staging directory '$dir' contains a comma, which a bind specification cannot carry"
   fi
-  _yolo_staging_checked=1
+  STAGING_DIR="$(mktemp -d "$dir/yolo-secrets.XXXXXX")" ||
+    stage_failure "$1" 'the private staging directory cannot be created'
+  chmod 700 "$STAGING_DIR" ||
+    stage_failure "$1" 'the private staging directory cannot be restricted'
 }
 # secret_line NAME VALUE: append NAME=VALUE to the composed file.
 secret_line() {
   if [[ -z "$SECRET_TMPFILE" ]]; then
-    check_staging_directory "$1"
-    SECRET_TMPFILE="$(mktemp "${XDG_RUNTIME_DIR:-/tmp}/yolo-secrets.XXXXXX")" ||
+    ensure_staging_directory "$1"
+    (umask 077 && : > "$STAGING_DIR/env") ||
       stage_failure "$1" 'the composed credential file cannot be created'
+    SECRET_TMPFILE="$STAGING_DIR/env"
   fi
   printf '%s=%s\n' "$1" "$2" >> "$SECRET_TMPFILE" ||
     stage_failure "$1" 'the composed credential file cannot be written'
@@ -1681,9 +1690,10 @@ compose_credentials() {
     var="${TOKEN_SANDBOX_VARS[i]}"
     if [[ "$var" == *_FILE ]]; then
       if [[ -z "$TOKEN_COPY_DIR" ]]; then
-        check_staging_directory "$var"
-        TOKEN_COPY_DIR="$(mktemp -d "${XDG_RUNTIME_DIR:-/tmp}/yolo-tokens.XXXXXX")" ||
+        ensure_staging_directory "$var"
+        mkdir -m 700 "$STAGING_DIR/tokens" ||
           stage_failure "$var" 'the private token directory cannot be created'
+        TOKEN_COPY_DIR="$STAGING_DIR/tokens"
       fi
       (umask 077 && printf '%s' "${TOKEN_VALUES[i]}" > "$TOKEN_COPY_DIR/${var%_FILE}") ||
         stage_failure "$var" 'the private copy cannot be written'
@@ -1800,11 +1810,13 @@ if [[ $TRACE -eq 1 ]]; then
 fi
 
 # Before the launch: every staged credential still exists (llm-sandbox skips a
-# bind whose source is missing), and in the ordinary mode no staged credential
-# lies inside a directory the sandbox can write, where the read-only copy
-# would have a writable alias.
+# bind whose source is missing), and in the ordinary mode the staging
+# directory is masked wherever a bind exposes its host path in the sandbox: an
+# empty directory is bound over the projected path after every other bind, so
+# the tool can neither read nor replace the staged files through such a bind
+# (the workspace at /tmp or /, an XDG_RUNTIME_DIR inside the workspace).
 check_staged_credentials() {
-  local +x i var arg source real_source staging
+  local +x i var arg source dest real_source staging suffix projected
   if [[ -n "$SECRET_TMPFILE" && ! -f "$SECRET_TMPFILE" ]]; then
     echo "yolo: the composed credential file is missing: $SECRET_TMPFILE" >&2
     exit 3
@@ -1816,26 +1828,38 @@ check_staged_credentials() {
       exit 3
     fi
   done
-  [[ $COWBOY_RIDE -eq 0 && ( -n "$SECRET_TMPFILE" || -n "$TOKEN_COPY_DIR" ) ]] || return 0
-  staging="$(realpath -- "${XDG_RUNTIME_DIR:-/tmp}")" || {
-    echo "yolo: the credential staging directory cannot be resolved" >&2
+  [[ $COWBOY_RIDE -eq 0 && -n "$STAGING_DIR" ]] || return 0
+  staging="$(realpath -- "$STAGING_DIR")" || {
+    echo "yolo: the credential staging directory $STAGING_DIR cannot be resolved" >&2
     exit 3
   }
   set -- "${BASE_ARGS[@]}" "${EXTRA_ARGS[@]}" "${EXTRA_PATH_ARGS[@]}" "${ADHOC_BIND_ARGS[@]}"
   while [[ $# -gt 0 ]]; do
     arg="$1"
     case "$arg" in
-      --rw) source="$2"; shift 2 ;;
-      --bind|--dev-bind) source="${2%%,*}"; shift 2 ;;
-      --ro|--ro-bind|--env|--confine-socket) shift 2; continue ;;
+      --rw|--ro) source="$2"; dest="$2"; shift 2 ;;
+      --bind|--ro-bind|--dev-bind) source="${2%%,*}"; dest="${2#*,}"; shift 2 ;;
+      --env|--confine-socket) shift 2; continue ;;
       *) shift; continue ;;
     esac
     [[ -e "$source" ]] || continue
     real_source="$(realpath -- "$source")" || continue
-    if [[ "$staging" == "$real_source" || "$staging" == "$real_source"/* || "$real_source" == / ]]; then
-      echo "yolo: the credential staging directory ${XDG_RUNTIME_DIR:-/tmp} lies inside $source, which the sandbox can write; set XDG_RUNTIME_DIR to a private directory outside it" >&2
-      exit 3
+    if [[ "$real_source" == / ]]; then
+      suffix="${staging#/}"
+    elif [[ "$staging" == "$real_source"/* ]]; then
+      suffix="${staging#"$real_source"/}"
+    else
+      continue
     fi
+    dest="${dest%/}"
+    projected="$dest/$suffix"
+    if [[ ! -d "$STAGING_DIR/mask" ]]; then
+      mkdir -m 700 "$STAGING_DIR/mask" || {
+        echo "yolo: the mask for the credential staging directory cannot be created" >&2
+        exit 3
+      }
+    fi
+    CREDENTIAL_ARGS+=(--ro-bind "$STAGING_DIR/mask,$projected")
   done
 }
 check_staged_credentials
@@ -1858,7 +1882,7 @@ _yolo_entrypoint="$YOLO_SANDBOX_ENTRYPOINT"
 # the foreground behind a trap rather than exec'ing when any of them is active.
 # The entrypoint layer is added only when secrets/hooks are in play — the
 # ssh_config bind and clipboard broker socket are plain binds.
-if [[ -n "$SECRET_TMPFILE" || -n "$TOKEN_COPY_DIR" || -n "$SANDBOX_HOOKS_TMPFILE" || -n "$SSH_CONFIG_TMPFILE" || -n "$CLIP_BROKER_PID" || ${#AUTH_PLACEHOLDERS[@]} -gt 0 ]]; then
+if [[ -n "$STAGING_DIR" || -n "$SANDBOX_HOOKS_TMPFILE" || -n "$SSH_CONFIG_TMPFILE" || -n "$CLIP_BROKER_PID" || ${#AUTH_PLACEHOLDERS[@]} -gt 0 ]]; then
   trap '_yolo_cleanup' EXIT
   # Fatal signals must also pass through cleanup (an untrapped TERM/INT/HUP
   # would skip the EXIT trap). A trapped signal only interrupts a `wait`
