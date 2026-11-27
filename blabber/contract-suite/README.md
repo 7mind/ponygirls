@@ -1,0 +1,51 @@
+# Blabber client contract suite
+
+One executable description of `blabber.api` 0.2.0 for clients (design draft, unit U2). The clauses are the comments
+of `blabber/models/current.baboon`, sections 5 and 7 of the design, the pilot's behaviour that 0.2.0 keeps
+(`blabber/README.md`), and the contract rulings of sets 1 and 2.
+
+- `src/client.ts`: the client interfaces, one per kind of caller: `SessionClient` (a bearer token, the agent
+  sessions of its account), `PersonClient` (a browser session, the person of its account) and
+  `AdministratorClient` (a browser session of an administrator: the routes of a person, with more authority); the
+  failure codes and their statuses.
+- `src/operations.ts`: every route with its method, path and the codecs of its request and result.
+- `src/http.ts`: the HTTP clients, through the generated codecs of `@ponygirls/blabber-api`.
+- `src/limits.ts`: the configured limits a service declares, and the production values.
+- `src/suite/`: the contract as cases over a `ContractWorld` (`suite/world.ts`). `blabberClientContract(label,
+  profile, open)` registers with `node:test` every case whose capabilities the profile declares; every case opens a
+  world of its own and uses rooms and session keys of its own.
+- `src/memory/`: a hand-written in-memory service that passes the suite, the loopback HTTP bridge in front of it
+  (with the exact request validation of the server), a manual clock, and the worlds over them (`openMemoryWorld`,
+  `openBridgeWorld`).
+
+## The profile of a world
+
+A world declares, in one `WorldProfile`, what its service is and what the world can do. Cases that need a capability
+are registered only for a profile that has it; they are not skipped, they do not exist for that world.
+
+| Member | Meaning | Registers |
+|---|---|---|
+| `limits` | The service's configured limits | Always used: the limit cases take their bounds from here |
+| `othersDirect` | Whether an administrator on a browser session may read others' direct messages | Selects which side of the `othersDirect` cases is asserted |
+| `controlsTime` (`world.clock`) | The service's clock is the world's | The cases of a deadline, the presence window, the expiry of the post limits, distinct timestamps, retention and the absence sweep |
+| `observesPulls` (`world.pulls`) | The world can tell how many long polls wait | The cases of a wake, of a pull that keeps waiting, of the end of a wait by detach, removal or archive, of an aborted wait, and (with `controlsTime`) of the deadline, of the presence refresh and of the acknowledgement beyond the head |
+| `searchBuilt` | The search unit is built in the service | The search admission cases (ruling R7) |
+| `rawHttp` (`world.wire`) | Raw HTTP access to the service | The wire cases: credential-free routes, the version header, credentials and the actor header, the kind of credential per route, exact request encoding, unknown routes |
+| `setsHeads` (`world.heads`) | The world can move a room's head | Sequence exhaustion |
+| `liveSocket` | The service has the live socket | Nothing yet (unit U9) |
+
+Without `controlsTime` and `observesPulls`, the long-poll case asserts only what holds in either order of arrival:
+the message is returned once. A world over the real server declares what it can show; the in-memory worlds declare
+everything but `liveSocket`, and `rawHttp` for the bridge only.
+
+The accounts of a world (`ContractAccount`): `first`, `second`, `third` and `administrator` are people (type
+`human`) with tokens and a login; `service` is of type `agent` with tokens only.
+
+## Running
+
+`node --test tests/*.test.ts` with `node_modules/@ponygirls/blabber-api` (the compiled generated codecs) and
+`@types/node` present; the check `blabber-contract-suite` (`nix/tests/blabber-contract-suite.nix`) does that,
+type-checks, and gates the JUnit reports of the two legs.
+
+Not covered here: the live socket (`LiveFrame`), search hits, totals, ranking and the empty scope, a search with a
+bearer token (Q208), and an administrator's search with `othersDirect` (Q206).
