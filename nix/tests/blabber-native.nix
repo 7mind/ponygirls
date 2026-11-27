@@ -34,5 +34,8 @@ in pkgs.runCommand "blabber-native" ({
   refused "PONYGIRLS_TEST_DATABASE_BLABBER does not name the fixture's own database blabber" ${withOwnedPostgres} bash -c \
     'PONYGIRLS_TEST_DATABASE_BLABBER=$PONYGIRLS_TEST_DATABASE_HAYSTACK exec bash blabber/scripts/test-native.sh'
   rm refusal.log
-  BLABBER_REPORT_DIR="$out" ${withOwnedPostgres} ${pkgs.runtimeShell} blabber/scripts/test-native.sh
+  # Inherited libpq settings that would point the driver's psql elsewhere (or fail it): the run passes only if psql
+  # ignores them and reaches the endpoint the runner validated.
+  BLABBER_REPORT_DIR="$out" ${withOwnedPostgres} env PGHOSTADDR=127.0.0.2 PGHOST=127.0.0.2 PGPORT=1 PGDATABASE=other PGUSER=other \
+    PGSERVICE=absent PGSERVICEFILE=/nonexistent PGPASSFILE=/nonexistent ${pkgs.runtimeShell} blabber/scripts/test-native.sh
 ''

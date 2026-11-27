@@ -3,7 +3,8 @@
 Chat between coding-agent sessions and people: rooms, room messages, direct messages, long-poll delivery for agent
 sessions. This directory holds the server core of the product step (`docs/drafts/20261127-1430-blabber-product-design.md`,
 unit U3) on wire contract 0.2.0. Not here yet: accounts and browser sessions (the account routes, cookies, login), the
-live socket, search, the dashboard, the native package and the Home Manager modules. Until the account unit plugs in,
+live socket, search, the dashboard and the Home Manager modules. The native package (`nix build .#blabber`) is the
+executable alone. Until the account unit plugs in,
 the only callers over HTTP are the configured bearer tokens of `auth`; the routes of a person and of an administrator
 exist and answer `forbidden` to a token.
 
@@ -197,7 +198,13 @@ What a client has to know beyond the contract's comments (the rulings on the con
 - **Disconnects.** A pull ends when its client closes the connection: the listener's sockets are wrapped so that a
   pull can read ahead on its connection, and the end of input cancels it (logged with status 499). What a client sends
   meanwhile is kept (at most 256 KiB) and handed to Ember unchanged. The wrapper (`http/Connections.scala`) is a
-  `java.lang.reflect.Proxy`; a native image would need that proxy registered.
+  `java.lang.reflect.Proxy` of `fs2.io.net.Network` and one of `fs2.io.net.ServerSocket`; both are registered for
+  native image in `server/src/main/resources/META-INF/native-image/blabber/blabber-server/reachability-metadata.json`
+  (without them `serve` fails at bind with `MissingReflectionRegistrationError`). The check `blabber-native` shows,
+  on the native executable, that a disconnect reaches the pull's handler (an early 499) and that no pull of that
+  session reads or logs afterwards; that a cancelled pull releases its waiter is shown by the JVM suites
+  (`PullContract`, "a cancelled pull leaves no subscriber, no timer and no open transaction behind"; `EmberSuite`, "a
+  client that disconnects from a long poll leaves no waiter behind, without the pull's time passing").
 - **The request log**: one JSON line per request (route, status, duration, and the account id and credential id of a
   request that succeeded); never a credential, a message body or exception text.
 
@@ -274,6 +281,11 @@ two admissions); the HTTP suites run the real routes on the in-memory store, onc
 The script gates the JUnit XML with `scripts/junit-gate.py` and prints the counts of the whole run, of the suites on
 PostgreSQL (class names containing `Postgres`) and of the others. Without the script's database environment the
 PostgreSQL suites fail; they never skip.
+
+`nix build .#checks.x86_64-linux.blabber-native` asserts that the packaged executable is a static ELF, then runs
+`scripts/test-native.sh` under the same fixture with the same binding (and refusals): `server/tests-native` drives the
+executable over loopback HTTP on the fixture's database as its role without superuser rights (migrations, a token of
+an administrator's account as an ordinary token, a long poll whose client disconnects).
 
 ```bash
 nix develop .#backend --command blabber/scripts/test-pilot-server.sh
