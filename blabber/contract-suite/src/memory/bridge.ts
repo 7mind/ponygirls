@@ -1,51 +1,28 @@
 /**
- * The in-memory service behind a loopback HTTP listener that speaks the wire form of contract 0.2.0 through the
- * generated codecs, so that the HTTP clients run the contract over real HTTP. A bearer token and the session cookie
- * are passed to the service as they are; it decides what they authenticate. Only the parts of sections 4.4, 4.5 and
- * 7.1 of the design that a client of the domain routes meets are modelled: the credential, the actor header, the
- * version header. Host and Origin rules, the account routes and the live socket are not.
+ * The in-memory service behind a loopback HTTP listener that speaks the wire form of contract 0.2.0, so that the
+ * HTTP clients run the contract over real HTTP and the wire cases have a server to talk to. It does what the server's
+ * transport does before the rules (`blabber/README.md`, "API"; the pilot's `http/Http.scala` and `http/Wire.scala`;
+ * rulings R9, R10 and R16): the version header, the credential (a bearer token, the session cookie and the actor header),
+ * then the body, which must be the exact encoding of its DTO. Host and Origin rules, the account routes and the live
+ * socket are not modelled.
  */
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import type { AddressInfo } from "node:net";
-import { BaboonCodecContext } from "@ponygirls/blabber-api/BaboonSharedRuntime.js";
-import { Ack_JsonCodec } from "@ponygirls/blabber-api/blabber/api/Ack.js";
-import { ArchiveRequest_JsonCodec } from "@ponygirls/blabber-api/blabber/api/ArchiveRequest.js";
-import { ArchiveResult_JsonCodec } from "@ponygirls/blabber-api/blabber/api/ArchiveResult.js";
-import { AttachRequest_JsonCodec } from "@ponygirls/blabber-api/blabber/api/AttachRequest.js";
-import { AttachResult_JsonCodec } from "@ponygirls/blabber-api/blabber/api/AttachResult.js";
-import { DetachRequest_JsonCodec } from "@ponygirls/blabber-api/blabber/api/DetachRequest.js";
 import { Failure, Failure_JsonCodec } from "@ponygirls/blabber-api/blabber/api/Failure.js";
-import { HistoryRequest_JsonCodec } from "@ponygirls/blabber-api/blabber/api/HistoryRequest.js";
-import { HistoryResult_JsonCodec } from "@ponygirls/blabber-api/blabber/api/HistoryResult.js";
-import { Identity_JsonCodec } from "@ponygirls/blabber-api/blabber/api/Identity.js";
-import { JoinRequest_JsonCodec } from "@ponygirls/blabber-api/blabber/api/JoinRequest.js";
-import { JoinResult_JsonCodec } from "@ponygirls/blabber-api/blabber/api/JoinResult.js";
-import { LeaveRequest_JsonCodec } from "@ponygirls/blabber-api/blabber/api/LeaveRequest.js";
-import { MarkReadRequest_JsonCodec } from "@ponygirls/blabber-api/blabber/api/MarkReadRequest.js";
-import { MarkReadResult_JsonCodec } from "@ponygirls/blabber-api/blabber/api/MarkReadResult.js";
-import { PostRequest_JsonCodec } from "@ponygirls/blabber-api/blabber/api/PostRequest.js";
-import { PostResult_JsonCodec } from "@ponygirls/blabber-api/blabber/api/PostResult.js";
-import { PullRequest_JsonCodec } from "@ponygirls/blabber-api/blabber/api/PullRequest.js";
-import { PullResult_JsonCodec } from "@ponygirls/blabber-api/blabber/api/PullResult.js";
-import { RoomsResult_JsonCodec } from "@ponygirls/blabber-api/blabber/api/RoomsResult.js";
-import { RosterRequest_JsonCodec } from "@ponygirls/blabber-api/blabber/api/RosterRequest.js";
-import { RosterResult_JsonCodec } from "@ponygirls/blabber-api/blabber/api/RosterResult.js";
-import { SayRequest_JsonCodec } from "@ponygirls/blabber-api/blabber/api/SayRequest.js";
-import { SearchCapabilities_JsonCodec } from "@ponygirls/blabber-api/blabber/api/SearchCapabilities.js";
-import { SearchRequest_JsonCodec } from "@ponygirls/blabber-api/blabber/api/SearchRequest.js";
-import { SearchResult_JsonCodec } from "@ponygirls/blabber-api/blabber/api/SearchResult.js";
-import { VersionInfo_JsonCodec } from "@ponygirls/blabber-api/blabber/api/VersionInfo.js";
-import { BlabberFailure, FAILURE_CODE, PROTOCOL_VERSION, type PersonClient, type SessionClient } from "../client.ts";
-import { ACTOR_HEADER, type Codec, PLAIN_HTTP_COOKIE, ROUTES, VERSION_HEADER } from "../http.ts";
-import type { MemoryBlabber } from "./service.ts";
+import { BlabberFailure, FAILURE_CODE, FAILURE_STATUS, isFailureCode, PROTOCOL_VERSION } from "../client.ts";
+import { ACTOR_HEADER, PLAIN_HTTP_COOKIE, VERSION_HEADER } from "../http.ts";
+import { CODEC_CONTEXT, type Operation, OPERATION_NAMES, OPERATIONS, type RequestOf } from "../operations.ts";
+import { conforms, REQUEST_SHAPES } from "./exact.ts";
+import type { ServiceLimits } from "../limits.ts";
+import type { Credential, MemoryBlabber } from "./service.ts";
 
-const STATUS: Readonly<Record<string, number>> = {
-  [FAILURE_CODE.invalid]: 400, [FAILURE_CODE.versionMismatch]: 400, [FAILURE_CODE.unauthorized]: 401, [FAILURE_CODE.forbidden]: 403,
-  [FAILURE_CODE.notFound]: 404, [FAILURE_CODE.conflict]: 409, [FAILURE_CODE.tooLarge]: 413, [FAILURE_CODE.rateLimited]: 429,
-  [FAILURE_CODE.unavailable]: 503,
-};
-const CONTEXT = BaboonCodecContext.Default;
 const BEARER = "Bearer ";
+const MS_PER_SECOND = 1000;
+/** The largest request, as the pilot bounds it (`Http.maxRequestBytes`): a post whose every body byte is escaped. */
+const ESCAPED_BYTE = 6;
+const RECIPIENT_BYTES = 68;
+const ENVELOPE_BYTES = 8192;
+const JSON_MEDIA_TYPE = "application/json";
 
 export interface HttpBridge {
   /** `http://127.0.0.1:<port>`. */
@@ -53,122 +30,110 @@ export interface HttpBridge {
   close(): Promise<void>;
 }
 
-function send(response: ServerResponse, status: number, body: unknown): void {
-  response.writeHead(status, { "Content-Type": "application/json", "Cache-Control": "no-store" });
+function send(response: ServerResponse, status: number, body: unknown, headers: Record<string, string>): void {
+  response.writeHead(status, { "Content-Type": JSON_MEDIA_TYPE, "Cache-Control": "no-store", ...headers });
   response.end(JSON.stringify(body));
 }
 
 function refuse(response: ServerResponse, error: BlabberFailure): void {
-  const status = STATUS[error.code];
-  if (status === undefined) throw new Error(`the service produced a code outside the contract: ${error.code}`);
-  send(response, status, Failure_JsonCodec.instance.encode(CONTEXT, new Failure(error.code, error.detail)));
+  if (!isFailureCode(error.code)) throw new Error(`the service produced a code outside the contract: ${error.code}`);
+  const headers: Record<string, string> = error.retryAfterMs === null ? {} : { "Retry-After": String(Math.ceil(error.retryAfterMs / MS_PER_SECOND)) };
+  send(response, FAILURE_STATUS[error.code], Failure_JsonCodec.instance.encode(CODEC_CONTEXT, new Failure(error.code, error.detail)), headers);
 }
 
-async function read(request: IncomingMessage): Promise<string> {
+function invalid(message: string): BlabberFailure {
+  return new BlabberFailure(FAILURE_CODE.invalid, message, null, null);
+}
+
+async function read(request: IncomingMessage, maxBytes: number): Promise<Buffer | null> {
   const chunks: Buffer[] = [];
-  for await (const chunk of request) chunks.push(chunk as Buffer);
-  return Buffer.concat(chunks).toString("utf8");
+  let size = 0;
+  for await (const chunk of request) {
+    size += (chunk as Buffer).length;
+    if (size > maxBytes) return null;
+    chunks.push(chunk as Buffer);
+  }
+  return Buffer.concat(chunks);
 }
 
 /** The one value of a header that may appear at most once; a repeated one is refused. */
 function single(request: IncomingMessage, name: string): string | undefined {
   const values = request.headersDistinct[name.toLowerCase()];
   if (values === undefined) return undefined;
-  if (values.length !== 1) throw new BlabberFailure(FAILURE_CODE.invalid, `${name} is repeated`, null);
+  if (values.length !== 1) throw invalid(`${name} is repeated`);
   return values[0];
 }
 
 function sessionCookie(header: string | undefined): string | undefined {
   if (header === undefined) return undefined;
   const values = header.split(";").map((part) => part.trim()).filter((part) => part.startsWith(`${PLAIN_HTTP_COOKIE}=`));
-  if (values.length > 1) throw new BlabberFailure(FAILURE_CODE.invalid, "the session cookie is repeated", null);
+  if (values.length > 1) throw invalid("the session cookie is repeated");
   return values[0]?.slice(PLAIN_HTTP_COOKIE.length + 1);
 }
 
-type Handler = (json: unknown, signal: AbortSignal) => Promise<unknown>;
+function credentialOf(request: IncomingMessage): Credential {
+  const authorization = single(request, "Authorization");
+  const cookie = sessionCookie(single(request, "Cookie"));
+  if (authorization !== undefined && cookie !== undefined) return { kind: "both" };
+  if (authorization !== undefined) return { kind: "bearer", token: authorization.startsWith(BEARER) ? authorization.slice(BEARER.length) : "" };
+  if (cookie !== undefined) return { kind: "cookie", session: cookie, actor: single(request, ACTOR_HEADER) };
+  return { kind: "none" };
+}
 
-function route<Q, R>(requestCodec: Codec<Q>, call: (request: Q, signal: AbortSignal) => Promise<R>, resultCodec: Codec<R>): Handler {
-  return async (json, signal) => {
-    let request: Q;
-    try {
-      request = requestCodec.decode(CONTEXT, json);
-    } catch (error) {
-      throw new BlabberFailure(FAILURE_CODE.invalid, `the body is not the request's DTO: ${String(error)}`, null);
-    }
-    return resultCodec.encode(CONTEXT, await call(request, signal));
+function routeOf(method: string | undefined, path: string): Operation | undefined {
+  return OPERATION_NAMES.find((operation) => OPERATIONS[operation].method === method && OPERATIONS[operation].path === path);
+}
+
+/** The body of a `POST`, refused unless it is the exact encoding of the operation's request DTO. */
+function decode<K extends Operation>(operation: K, contentType: string | undefined, body: Buffer): RequestOf<K> {
+  const codec = OPERATIONS[operation].request;
+  const shape = REQUEST_SHAPES[operation];
+  if (codec === null || shape === undefined) throw new Error(`${operation} has no request body`);
+  if (contentType === undefined || contentType.split(";")[0]!.trim().toLowerCase() !== JSON_MEDIA_TYPE) throw invalid("application/json required");
+  let json: unknown;
+  try {
+    json = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(body));
+  } catch {
+    throw invalid("malformed JSON");
+  }
+  if (!conforms(shape, json)) {
+    throw invalid("request does not match the contract: every member is required (an absent optional value is null), numbers are 32-bit integers, no other member is accepted");
+  }
+  return codec.decode(CODEC_CONTEXT, json);
+}
+
+/** Runs one operation with the request in `body` and returns the encoding of its result. */
+async function serve<K extends Operation>(service: MemoryBlabber, operation: K, credential: Credential, contentType: string | undefined,
+  body: Buffer | null, signal: AbortSignal): Promise<unknown> {
+  const route = OPERATIONS[operation];
+  const supply = (): RequestOf<K> => {
+    if (route.request === null) return undefined as RequestOf<K>;
+    if (body === null) throw new BlabberFailure(FAILURE_CODE.tooLarge, "request too large", null, null);
+    return decode(operation, contentType, body);
   };
+  return route.result.encode(CODEC_CONTEXT, await service.invoke(operation, credential, supply, signal));
 }
 
-function query<R>(call: (signal: AbortSignal) => Promise<R>, resultCodec: Codec<R>): Handler {
-  return async (_json, signal) => resultCodec.encode(CONTEXT, await call(signal));
-}
-
-function bearerRoutes(client: SessionClient): ReadonlyMap<string, Handler> {
-  return new Map<string, Handler>([
-    [`GET ${ROUTES.whoami}`, query((signal) => client.whoami(signal), Identity_JsonCodec.instance)],
-    [`GET ${ROUTES.rooms}`, query((signal) => client.rooms(signal), RoomsResult_JsonCodec.instance)],
-    [`POST ${ROUTES.attach}`, route(AttachRequest_JsonCodec.instance, (request, signal) => client.attach(request, signal), AttachResult_JsonCodec.instance)],
-    [`POST ${ROUTES.detach}`, route(DetachRequest_JsonCodec.instance, (request, signal) => client.detach(request, signal), Ack_JsonCodec.instance)],
-    [`POST ${ROUTES.post}`, route(PostRequest_JsonCodec.instance, (request, signal) => client.post(request, signal), PostResult_JsonCodec.instance)],
-    [`POST ${ROUTES.pull}`, route(PullRequest_JsonCodec.instance, (request, signal) => client.pull(request, signal), PullResult_JsonCodec.instance)],
-    [`POST ${ROUTES.history}`, route(HistoryRequest_JsonCodec.instance, (request, signal) => client.history(request, signal), HistoryResult_JsonCodec.instance)],
-    [`POST ${ROUTES.roster}`, route(RosterRequest_JsonCodec.instance, (request, signal) => client.roster(request, signal), RosterResult_JsonCodec.instance)],
-  ]);
-}
-
-function cookieRoutes(client: PersonClient): ReadonlyMap<string, Handler> {
-  return new Map<string, Handler>([
-    [`GET ${ROUTES.whoami}`, query((signal) => client.whoami(signal), Identity_JsonCodec.instance)],
-    [`GET ${ROUTES.rooms}`, query((signal) => client.rooms(signal), RoomsResult_JsonCodec.instance)],
-    [`GET ${ROUTES.capabilities}`, query((signal) => client.capabilities(signal), SearchCapabilities_JsonCodec.instance)],
-    [`POST ${ROUTES.join}`, route(JoinRequest_JsonCodec.instance, (request, signal) => client.join(request, signal), JoinResult_JsonCodec.instance)],
-    [`POST ${ROUTES.leave}`, route(LeaveRequest_JsonCodec.instance, (request, signal) => client.leave(request, signal), Ack_JsonCodec.instance)],
-    [`POST ${ROUTES.say}`, route(SayRequest_JsonCodec.instance, (request, signal) => client.say(request, signal), PostResult_JsonCodec.instance)],
-    [`POST ${ROUTES.readMark}`, route(MarkReadRequest_JsonCodec.instance, (request, signal) => client.readMark(request, signal), MarkReadResult_JsonCodec.instance)],
-    [`POST ${ROUTES.history}`, route(HistoryRequest_JsonCodec.instance, (request, signal) => client.history(request, signal), HistoryResult_JsonCodec.instance)],
-    [`POST ${ROUTES.roster}`, route(RosterRequest_JsonCodec.instance, (request, signal) => client.roster(request, signal), RosterResult_JsonCodec.instance)],
-    [`POST ${ROUTES.detach}`, route(DetachRequest_JsonCodec.instance, (request, signal) => client.detach(request, signal), Ack_JsonCodec.instance)],
-    [`POST ${ROUTES.archive}`, route(ArchiveRequest_JsonCodec.instance, (request, signal) => client.archive(request, signal), ArchiveResult_JsonCodec.instance)],
-    [`POST ${ROUTES.search}`, route(SearchRequest_JsonCodec.instance, (request, signal) => client.search(request, signal), SearchResult_JsonCodec.instance)],
-  ]);
-}
-
-/** Listens on 127.0.0.1; `port` 0 lets the system choose. */
-export async function openHttpBridge(service: MemoryBlabber, port: number): Promise<HttpBridge> {
+/** Listens on 127.0.0.1; `port` 0 lets the system choose. Rejects when the listener cannot start. */
+export async function openHttpBridge(service: MemoryBlabber, limits: ServiceLimits, port: number): Promise<HttpBridge> {
+  const maxRequestBytes = limits.bodyBytes * ESCAPED_BYTE + limits.recipients * RECIPIENT_BYTES + ENVELOPE_BYTES;
   const handle = async (request: IncomingMessage, response: ServerResponse): Promise<void> => {
-    const path = request.url === undefined ? "" : request.url;
-    const body = await read(request);
+    const url = request.url === undefined ? "" : request.url;
+    const [path, query] = url.split("?", 2);
     // A client that goes away withdraws its long poll.
     const gone = new AbortController();
     response.on("close", () => { if (!response.writableEnded) gone.abort(); });
     try {
-      const version = single(request, VERSION_HEADER);
-      if (version !== undefined && version !== PROTOCOL_VERSION) throw new BlabberFailure(FAILURE_CODE.versionMismatch, `this server speaks ${PROTOCOL_VERSION}`, null);
-      if (request.method === "GET" && path === ROUTES.versions) {
-        send(response, 200, VersionInfo_JsonCodec.instance.encode(CONTEXT, await service.sessionClient("").versions(gone.signal)));
-        return;
+      const body = await read(request, maxRequestBytes);
+      // More than one version header is a mismatch too, whatever the values (ruling R16).
+      const versions = request.headersDistinct[VERSION_HEADER.toLowerCase()];
+      if (versions !== undefined && (versions.length !== 1 || versions[0] !== PROTOCOL_VERSION)) {
+        throw new BlabberFailure(FAILURE_CODE.versionMismatch, `this server speaks ${PROTOCOL_VERSION}`, null, null);
       }
-      const authorization = single(request, "Authorization");
-      const cookie = sessionCookie(single(request, "Cookie"));
-      if (authorization !== undefined && cookie !== undefined) throw new BlabberFailure(FAILURE_CODE.unauthorized, "a bearer token and a session cookie together", null);
-      let routes: ReadonlyMap<string, Handler>;
-      if (authorization !== undefined) {
-        if (!authorization.startsWith(BEARER)) throw new BlabberFailure(FAILURE_CODE.unauthorized, "unauthorized", null);
-        routes = bearerRoutes(service.sessionClient(authorization.slice(BEARER.length)));
-      } else if (cookie !== undefined) {
-        routes = cookieRoutes(service.personClient(() => cookie, single(request, ACTOR_HEADER)));
-      } else {
-        throw new BlabberFailure(FAILURE_CODE.unauthorized, "unauthorized", null);
-      }
-      const handler = routes.get(`${request.method} ${path}`);
-      if (handler === undefined) throw new BlabberFailure(FAILURE_CODE.notFound, "no such route for this credential", null);
-      let json: unknown;
-      try {
-        json = request.method === "POST" ? JSON.parse(body) : undefined;
-      } catch {
-        throw new BlabberFailure(FAILURE_CODE.invalid, "the body is not JSON", null);
-      }
-      send(response, 200, await handler(json, gone.signal));
+      const operation = routeOf(request.method, path ?? "");
+      if (operation === undefined) throw new BlabberFailure(FAILURE_CODE.notFound, "unknown operation", null, null);
+      if (query !== undefined) throw invalid("query parameters are not supported");
+      send(response, 200, await serve(service, operation, credentialOf(request), single(request, "Content-Type"), body, gone.signal), {});
     } catch (error) {
       if (response.destroyed) return;
       if (error instanceof BlabberFailure) refuse(response, error);
@@ -177,12 +142,18 @@ export async function openHttpBridge(service: MemoryBlabber, port: number): Prom
   };
   const server: Server = createServer((request, response) => {
     handle(request, response).catch((error: unknown) => {
-      // A defect of the bridge or the service: answer 500 and let the test that caused it fail on the status.
-      if (!response.headersSent) send(response, 500, { code: "defect", message: String(error) });
+      // A defect of the bridge or the service: a status outside the contract, which fails the case that caused it.
+      if (!response.headersSent) send(response, 500, { code: "defect", message: String(error) }, {});
       else response.destroy();
     });
   });
-  await new Promise<void>((resolve) => server.listen(port, "127.0.0.1", resolve));
+  await new Promise<void>((resolve, reject) => {
+    server.once("error", reject);
+    server.listen(port, "127.0.0.1", () => {
+      server.off("error", reject);
+      resolve();
+    });
+  });
   return {
     origin: `http://127.0.0.1:${(server.address() as AddressInfo).port}`,
     close: () => new Promise<void>((resolve, reject) => {

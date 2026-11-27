@@ -8,6 +8,9 @@ let
   sdkModules = "${piSdk}/lib/node_modules/pi-monorepo/node_modules";
 in pkgs.runCommand "blabber-contract-suite" {
   nativeBuildInputs = [ pkgs.nodejs pkgs.typescript pkgs.python3 ];
+  # The build's standard output may count as a terminal: without this a failing run writes ANSI sequences into the
+  # JUnit XML, which the gate cannot parse.
+  NO_COLOR = "1";
 } ''
   export HOME=$TMPDIR
   cp -r ${../../blabber/contract-suite} suite

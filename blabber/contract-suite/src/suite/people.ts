@@ -1,11 +1,10 @@
 /**
- * People in rooms (design, section 5): join, leave, say, the read mark, topics as System messages, two browsers of
- * one person, and removal by handle from a browser.
+ * People in rooms (design, section 5; rulings R2 to R5, R9, R11 to R13): join, leave, say, the read mark, topics as
+ * System messages, two browsers of one person, and removal by handle.
  */
 import assert from "node:assert/strict";
 import { Accept } from "@ponygirls/blabber-api/blabber/api/Accept.js";
 import { Activity } from "@ponygirls/blabber-api/blabber/api/Activity.js";
-import { AttachRequest } from "@ponygirls/blabber-api/blabber/api/AttachRequest.js";
 import { DetachRequest } from "@ponygirls/blabber-api/blabber/api/DetachRequest.js";
 import { JoinRequest } from "@ponygirls/blabber-api/blabber/api/JoinRequest.js";
 import { LeaveRequest } from "@ponygirls/blabber-api/blabber/api/LeaveRequest.js";
@@ -17,37 +16,35 @@ import { ParticipantKind } from "@ponygirls/blabber-api/blabber/api/ParticipantK
 import { Presence } from "@ponygirls/blabber-api/blabber/api/Presence.js";
 import { SayRequest } from "@ponygirls/blabber-api/blabber/api/SayRequest.js";
 import { SystemEvent } from "@ponygirls/blabber-api/blabber/api/SystemEvent.js";
-import { BlabberFailure } from "../client.ts";
+import { FAILURE_CODE } from "../client.ts";
 import {
-  agent, agentInfo, attachAgent, bodies, find, isGone, join, joined, never, newest, post, pullNow, refused, requireEntry, rosterOf,
-  say, type Scenario, seqs, signIn, unique,
+  agent, attachAgent, attachRequest, bodies, byCodePoint, find, isLeft, join, joined, never, newest, post, presenceOf, pullNow,
+  RATE_WINDOW_MS, refusedWith, requireEntry, rosterOf, say, type Scenario, seqs, signIn, unique,
 } from "./world.ts";
-
-const PERSON_OUTLOOKS: ReadonlyArray<Outlook | undefined> = [Outlook.Present, Outlook.Away];
 
 function rowsOfKind(participants: Participant[], kind: ParticipantKind): Participant[] {
   return participants.filter((participant) => participant.kind === kind);
 }
 
 export function peopleCases(scenario: Scenario): void {
-  scenario("join creates the room and the person's participant: kind human, nick human, the display name, no identification and no read position", async (world, room) => {
+  scenario("join creates the room and the person's participant: kind human, nick human, the display name, no identification, no read position, away without a live tab", [], async (world, room) => {
     const person = await signIn(world, "first");
     const result = await join(person, room, "reading along");
     const participant = result.participant;
     assert.deepEqual(
-      [participant.handle, participant.owner, participant.nick, participant.kind, participant.displayName, participant.accept, participant.activity, participant.about],
-      [`${person.identity.userId}/human`, person.identity.userId, "human", ParticipantKind.Human, person.identity.displayName, Accept.Room, Activity.Unknown, "reading along"]);
+      [participant.handle, participant.owner, participant.nick, participant.kind, participant.displayName, participant.accept, participant.activity, participant.about, participant.presence],
+      [`${person.identity.userId}/human`, person.identity.userId, "human", ParticipantKind.Human, person.identity.displayName, Accept.Room, Activity.Unknown, "reading along", Presence.Away]);
     assert.equal(participant.agent, undefined);
     assert.equal(participant.ackedSeq, undefined, "a person's read position is sent to nobody but the person");
     assert.equal(result.room.id, room);
     assert.equal(result.readSeq, result.room.lastSeq, "the read mark of a new person starts at the room head");
     assert.equal(find(result.roster, person.handle).ackedSeq, undefined);
     const entry = await requireEntry(person.client, room);
-    assert.deepEqual([entry.member, entry.joined, entry.readSeq, entry.unread, entry.unreadDirect, entry.people, entry.agents],
-      [true, true, result.readSeq, 0, 0, 1, 0]);
+    assert.deepEqual([entry.member, entry.joined, entry.readSeq, entry.unread, entry.unreadDirect, entry.people, entry.agents, entry.peopleOnline],
+      [true, true, result.readSeq, 0, 0, 1, 0, 0]);
   });
 
-  scenario("a person who joins later reads the earlier room messages and the direct ones of the account, and the read mark starts at the head", async (world, room) => {
+  scenario("a person who joins later reads the earlier room messages and the direct ones of the account, and the read mark starts at the head", [], async (world, room) => {
     const alice = await agent(world, "first", room, "worker");
     const bob = await agent(world, "second", room, "reviewer");
     const carol = await agent(world, "third", room, "infra");
@@ -63,7 +60,7 @@ export function peopleCases(scenario: Scenario): void {
     assert.deepEqual([entry.unread, entry.unreadDirect], [0, 0], "what lies below the read mark is read");
   });
 
-  scenario("joining again keeps the participant and the read mark and replaces about; a person who left and joins again has the read mark it had", async (world, room) => {
+  scenario("joining again keeps the participant and the read mark and replaces about; a person who left and joins again has the read mark it had", [], async (world, room) => {
     const alice = await agent(world, "first", room, "worker");
     const person = await signIn(world, "second");
     const first = await join(person, room, "first visit");
@@ -79,95 +76,128 @@ export function peopleCases(scenario: Scenario): void {
     assert.equal((await requireEntry(person.client, room)).unread, 2);
   });
 
-  scenario("a topic set by join or attach is a System message of the participant that set it, delivered as a room message", async (world, room) => {
+  scenario("a topic set by attach or join is a System message of the participant that set it, and the new participant's cursor or read mark is behind it", [], async (world, room) => {
+    const opener = await attachAgent(world, "first", room, "opener", Accept.Room, "release planning");
+    const topicSeq = opener.attached.room.lastSeq;
+    assert.deepEqual([opener.attached.room.topic, opener.attached.cursor, opener.attached.participant.ackedSeq], ["release planning", topicSeq, topicSeq]);
+    const byAgent = (await newest(opener.client, room, 1)).messages[0]!;
+    assert.deepEqual([byAgent.seq, byAgent.kind, byAgent.event, byAgent.body, byAgent.sender, byAgent.senderKind, byAgent.to, byAgent.actor, byAgent.replyTo],
+      [topicSeq, MessageKind.System, SystemEvent.Topic, "release planning", opener.handle, ParticipantKind.Agent, [], opener.owner, undefined]);
+    assert.equal(byAgent.agent?.sessionId, opener.key.slice(3));
+    const person = await signIn(world, "second");
+    const result = await person.client.join(new JoinRequest(room, "", "release week"), never);
+    assert.deepEqual([result.room.topic, result.readSeq, result.room.lastSeq], ["release week", topicSeq + 1, topicSeq + 1]);
+    const byPerson = (await newest(opener.client, room, 1)).messages[0]!;
+    assert.deepEqual([byPerson.seq, byPerson.kind, byPerson.event, byPerson.body, byPerson.sender, byPerson.senderKind, byPerson.agent, byPerson.to, byPerson.actor],
+      [topicSeq + 1, MessageKind.System, SystemEvent.Topic, "release week", person.handle, ParticipantKind.Human, undefined, [], person.identity.userId]);
+    assert.deepEqual(seqs((await pullNow(opener, room, topicSeq, 20, Activity.Idle)).messages), [byPerson.seq], "delivered as a room message");
+  });
+
+  scenario("a topic is delivered to every active participant but the one that set it; a session that accepts own gets it only from its account", [], async (world, room) => {
     const alice = await agent(world, "first", room, "worker");
     const bob = await attachAgent(world, "second", room, "reviewer", Accept.Own, undefined);
     const carol = await agent(world, "second", room, "infra");
-    const chatOfFirst = await post(alice, room, [], "a chat message of the first account", undefined);
-    const chatOfSecond = await post(carol, room, [], "a chat message of the second account", undefined);
+    const start = alice.attached.cursor;
     const person = await signIn(world, "first");
-    const result = await person.client.join(new JoinRequest(room, "", "release planning"), never);
-    assert.equal(result.room.topic, "release planning");
+    await person.client.join(new JoinRequest(room, "", "from the first account"), never);
     const byPerson = (await newest(alice.client, room, 1)).messages[0]!;
-    assert.deepEqual([byPerson.kind, byPerson.event, byPerson.body, byPerson.sender, byPerson.senderKind, byPerson.agent, byPerson.to],
-      [MessageKind.System, SystemEvent.Topic, "release planning", person.handle, ParticipantKind.Human, undefined, []]);
-    const actors = (await newest(alice.client, room, 3)).messages.map((message) => message.actor);
-    assert.equal(actors[2], actors[0], "the actor of the topic is the person's account");
-    assert.notEqual(actors[2], actors[1]);
-    assert.equal(chatOfFirst.seq + 1, chatOfSecond.seq);
-    assert.deepEqual(seqs((await pullNow(alice, room, chatOfSecond.seq, 20, Activity.Idle)).messages), [byPerson.seq]);
-    assert.deepEqual(seqs((await pullNow(carol, room, chatOfSecond.seq, 20, Activity.Idle)).messages), [byPerson.seq]);
-    assert.deepEqual((await pullNow(bob, room, chatOfSecond.seq, 20, Activity.Idle)).messages, [], "a session that accepts own gets it only from its account");
-    const reattached = await carol.client.attach(new AttachRequest(room, carol.key, agentInfo(carol.key, "provider/model-1"), "infra", "", Accept.Room, "release week"), never);
-    assert.equal(reattached.room.topic, "release week");
+    assert.deepEqual(seqs((await pullNow(alice, room, start, 20, Activity.Idle)).messages), [byPerson.seq]);
+    assert.deepEqual(seqs((await pullNow(carol, room, start, 20, Activity.Idle)).messages), [byPerson.seq]);
+    assert.deepEqual((await pullNow(bob, room, start, 20, Activity.Idle)).messages, []);
+    await carol.client.attach(attachRequest(room, carol.key, "infra", Accept.Room, "from the second account"), never);
     const byAgent = (await newest(alice.client, room, 1)).messages[0]!;
-    assert.deepEqual([byAgent.kind, byAgent.event, byAgent.body, byAgent.sender, byAgent.senderKind, byAgent.to, byAgent.actor],
-      [MessageKind.System, SystemEvent.Topic, "release week", carol.handle, ParticipantKind.Agent, [], actors[1]]);
-    assert.equal(byAgent.agent?.sessionId, carol.key.slice(3));
     assert.deepEqual(seqs((await pullNow(bob, room, byPerson.seq, 20, Activity.Idle)).messages), [byAgent.seq]);
     assert.deepEqual((await pullNow(carol, room, byPerson.seq, 20, Activity.Idle)).messages, [], "not to the participant that caused it");
   });
 
-  scenario("a person's message has sender kind human and no identification; a room message goes to every other active participant", async (world, room) => {
+  scenario("a person's message has sender kind human and no identification; a room message goes to every other active participant, a person's outlook is Away without a live tab", [], async (world, room) => {
     const alice = await agent(world, "first", room, "worker");
     const bob = await agent(world, "second", room, "reviewer");
     const carol = await joined(world, "third", room);
     const dave = await joined(world, "second", room);
     const toRoom = await say(carol, room, [], "hello, room", undefined);
     assert.equal(toRoom.replayed, false);
-    assert.deepEqual(toRoom.recipients.map((recipient) => recipient.handle).sort(), [alice.handle, bob.handle, dave.handle].sort());
-    assert.ok(PERSON_OUTLOOKS.includes(toRoom.recipients.find((recipient) => recipient.handle === dave.handle)?.outlook), "a person is present or away");
+    assert.deepEqual(toRoom.recipients.map((recipient) => recipient.handle), [alice.handle, bob.handle, dave.handle].sort(byCodePoint));
+    assert.equal(toRoom.recipients.find((recipient) => recipient.handle === dave.handle)?.outlook, Outlook.Away);
     const pulled = await pullNow(alice, room, alice.attached.cursor, 20, Activity.Idle);
-    assert.deepEqual(pulled.messages.map((message) => [message.seq, message.kind, message.sender, message.senderKind, message.agent, message.event, message.to, message.body]),
-      [[toRoom.seq, MessageKind.Chat, carol.handle, ParticipantKind.Human, undefined, undefined, [], "hello, room"]]);
-    const direct = await say(carol, room, [bob.handle, dave.handle], "to bob's agent and dave", undefined);
-    assert.deepEqual(direct.recipients.map((recipient) => recipient.handle), [bob.handle, dave.handle]);
-    assert.ok(PERSON_OUTLOOKS.includes(direct.recipients[1]?.outlook));
+    assert.deepEqual(pulled.messages.map((message) => [message.seq, message.kind, message.sender, message.senderKind, message.agent, message.event, message.to, message.body, message.actor]),
+      [[toRoom.seq, MessageKind.Chat, carol.handle, ParticipantKind.Human, undefined, undefined, [], "hello, room", carol.identity.userId]]);
+    const direct = await say(carol, room, [dave.handle, bob.handle], "to dave and bob's agent", undefined);
+    assert.deepEqual(direct.recipients.map((recipient) => [recipient.handle, recipient.outlook]), [[dave.handle, Outlook.Away], [bob.handle, Outlook.IdleNoWake]]);
     assert.deepEqual(seqs((await pullNow(bob, room, bob.attached.cursor, 20, Activity.Idle)).messages), [toRoom.seq, direct.seq]);
     assert.deepEqual((await pullNow(alice, room, pulled.next, 20, Activity.Idle)).messages, []);
     assert.deepEqual(seqs((await newest(dave.client, room, 20)).messages), [toRoom.seq, direct.seq]);
+    assert.equal(presenceOf(await rosterOf(alice.client, room), dave.handle), Presence.Away, "joining and saying are not being seen");
   });
 
-  scenario("say needs a person who has joined; a person who has not joined, or has left, cannot be addressed", async (world, room) => {
+  scenario("say without a joined person is forbidden; a person who has not joined, or has left, is an invalid recipient", [], async (world, room) => {
     const alice = await agent(world, "first", room, "worker");
     const person = await signIn(world, "second");
-    await refused(say(person, room, [], "before joining", undefined));
-    await refused(post(alice, room, [person.handle], "to somebody not here", undefined));
+    await refusedWith(FAILURE_CODE.forbidden, say(person, room, [], "before joining", undefined));
+    await refusedWith(FAILURE_CODE.forbidden, say(person, unique("room"), [], "into a room that does not exist", undefined));
+    await refusedWith(FAILURE_CODE.invalid, post(alice, room, [person.handle], "to somebody not here", undefined));
     await join(person, room, "");
     const reached = await post(alice, room, [person.handle], "to the person", undefined);
     assert.deepEqual(reached.recipients.map((recipient) => recipient.handle), [person.handle]);
     await person.client.leave(new LeaveRequest(room), never);
-    await refused(say(person, room, [], "after leaving", undefined));
-    await refused(post(alice, room, [person.handle], "to somebody who left", undefined));
+    await refusedWith(FAILURE_CODE.forbidden, say(person, room, [], "after leaving", undefined));
+    await refusedWith(FAILURE_CODE.invalid, post(alice, room, [person.handle], "to somebody who left", undefined));
   });
 
-  scenario("say replays a request id for the person's participant, from any browser of the person, also after leaving", async (world, room) => {
+  scenario("say replays a request id for the person's participant, from any browser of the person, also after leaving", [], async (world, room) => {
     const watcher = await agent(world, "first", room, "watcher");
     const tabA = await joined(world, "second", room);
     const tabB = await signIn(world, "second");
     const requestId = unique("request");
-    const original = await tabA.client.say(new SayRequest(room, [], "said once", undefined, requestId), never);
-    const fromB = await tabB.client.say(new SayRequest(room, [], "said once", undefined, requestId), never);
-    assert.deepEqual([fromB.replayed, fromB.seq, fromB.createdAt], [true, original.seq, original.createdAt]);
+    const original = await tabA.client.say(new SayRequest(room, [watcher.handle], "said once", undefined, requestId), never);
+    const fromB = await tabB.client.say(new SayRequest(room, [watcher.handle], "said once", undefined, requestId), never);
+    assert.deepEqual(fromB.toJSON(), original.with({ replayed: true }).toJSON());
     await tabB.client.leave(new LeaveRequest(room), never);
-    const afterLeaving = await tabA.client.say(new SayRequest(room, [], "said once", undefined, requestId), never);
-    assert.deepEqual([afterLeaving.replayed, afterLeaving.seq], [true, original.seq]);
-    await refused(tabA.client.say(new SayRequest(room, [], "said twice", undefined, unique("request")), never));
+    const afterLeaving = await tabA.client.say(new SayRequest(room, [watcher.handle], "said once", undefined, requestId), never);
+    assert.deepEqual(afterLeaving.toJSON(), original.with({ replayed: true }).toJSON());
+    await refusedWith(FAILURE_CODE.forbidden, tabA.client.say(new SayRequest(room, [], "said twice", undefined, unique("request")), never));
     assert.deepEqual(bodies((await pullNow(watcher, room, watcher.attached.cursor, 20, Activity.Idle)).messages), ["said once"]);
   });
 
-  scenario("leave: the person has left, the account stays a member, and the room list carries no read mark", async (world, room) => {
+  scenario("say replays a request id after an administrator removed the person; a new say is forbidden", [], async (world, room) => {
+    const watcher = await agent(world, "first", room, "watcher");
+    const person = await joined(world, "second", room);
+    const requestId = unique("request");
+    const original = await person.client.say(new SayRequest(room, [], "before the removal", undefined, requestId), never);
+    const administrator = await signIn(world, "administrator");
+    await administrator.client.detach(new DetachRequest(room, undefined, person.handle), never);
+    assert.ok(isLeft(await rosterOf(watcher.client, room), person.handle));
+    const again = await person.client.say(new SayRequest(room, [], "before the removal", undefined, requestId), never);
+    assert.deepEqual(again.toJSON(), original.with({ replayed: true }).toJSON());
+    await refusedWith(FAILURE_CODE.forbidden, say(person, room, [], "after the removal", undefined));
+  });
+
+  scenario("say has the post limits: an identical body is conflict, and beyond the posts per minute rate-limited with Retry-After", [], async (world, room, profile) => {
+    await agent(world, "first", room, "watcher");
+    const person = await joined(world, "second", room);
+    await say(person, room, [], "said once", undefined);
+    await refusedWith(FAILURE_CODE.conflict, say(person, room, [], "said once", undefined));
+    for (let index = 1; index < profile.limits.postsPerMinute; index++) await say(person, room, [], `said ${index}`, undefined);
+    const limited = await refusedWith(FAILURE_CODE.rateLimited, say(person, room, [], "beyond the limit", undefined));
+    assert.ok(limited.retryAfterMs !== null && limited.retryAfterMs >= 1_000 && limited.retryAfterMs <= RATE_WINDOW_MS, `Retry-After ${limited.retryAfterMs}`);
+  });
+
+  scenario("leave: the person has left, the account stays a member, the room list carries no read mark; leaving again succeeds, never having joined is not-found", [], async (world, room) => {
     const alice = await agent(world, "first", room, "worker");
     const person = await joined(world, "second", room);
     assert.equal((await person.client.leave(new LeaveRequest(room), never)).ok, true);
-    assert.ok(isGone(await rosterOf(alice.client, room), person.handle));
+    assert.equal(presenceOf(await rosterOf(alice.client, room), person.handle), Presence.Left);
     const entry = await requireEntry(person.client, room);
     assert.deepEqual([entry.member, entry.joined, entry.readSeq, entry.unread, entry.unreadDirect], [true, false, undefined, undefined, undefined]);
     const later = await post(alice, room, [], "after the person left", undefined);
     assert.deepEqual(seqs((await newest(person.client, room, 10)).messages), [later.seq]);
+    assert.equal((await person.client.leave(new LeaveRequest(room), never)).ok, true);
+    const stranger = await signIn(world, "third");
+    await refusedWith(FAILURE_CODE.notFound, stranger.client.leave(new LeaveRequest(room), never));
+    await refusedWith(FAILURE_CODE.notFound, stranger.client.leave(new LeaveRequest(unique("room")), never));
   });
 
-  scenario("the read mark moves forward only and never beyond the room head", async (world, room) => {
+  scenario("read-mark moves forward only: a mark below is kept, one beyond the head is set to the head", [], async (world, room) => {
     const alice = await agent(world, "first", room, "worker");
     const person = await joined(world, "second", room);
     await post(alice, room, [], "one", undefined);
@@ -178,18 +208,28 @@ export function peopleCases(scenario: Scenario): void {
     assert.deepEqual([backwards.room, backwards.readSeq], [room, two.seq]);
     const entry = await requireEntry(person.client, room);
     assert.deepEqual([entry.readSeq, entry.unread], [two.seq, 1]);
-    // Whether a mark beyond the head is refused or stopped at the head, the mark never passes the head.
-    try {
-      const beyond = await person.client.readMark(new MarkReadRequest(room, three.seq + 10), never);
-      assert.ok(beyond.readSeq <= three.seq && beyond.readSeq >= two.seq, `readSeq ${beyond.readSeq}`);
-    } catch (error) {
-      assert.ok(error instanceof BlabberFailure, String(error));
-    }
-    const after = await requireEntry(person.client, room);
-    assert.ok(after.readSeq !== undefined && after.readSeq <= three.seq && after.readSeq >= two.seq, `readSeq ${after.readSeq}`);
+    assert.equal((await person.client.readMark(new MarkReadRequest(room, three.seq + 10), never)).readSeq, three.seq);
+    assert.deepEqual([(await requireEntry(person.client, room)).readSeq, (await requireEntry(person.client, room)).unread], [three.seq, 0]);
   });
 
-  scenario("two browsers of one person share one participant and one read mark", async (world, room) => {
+  scenario("read-mark without the caller's joined person is forbidden and leaves every mark as it was", [], async (world, room) => {
+    const alice = await agent(world, "first", room, "worker");
+    const person = await joined(world, "second", room);
+    const one = await post(alice, room, [], "one", undefined);
+    await post(alice, room, [], "two", undefined);
+    await person.client.readMark(new MarkReadRequest(room, one.seq), never);
+    const member = await signIn(world, "first");
+    await refusedWith(FAILURE_CODE.forbidden, member.client.readMark(new MarkReadRequest(room, one.seq + 1), never));
+    const stranger = await signIn(world, "third");
+    await refusedWith(FAILURE_CODE.forbidden, stranger.client.readMark(new MarkReadRequest(room, one.seq + 1), never));
+    await refusedWith(FAILURE_CODE.forbidden, stranger.client.readMark(new MarkReadRequest(unique("room"), 1), never));
+    assert.deepEqual([(await requireEntry(person.client, room)).readSeq, (await requireEntry(person.client, room)).unread], [one.seq, 1]);
+    await person.client.leave(new LeaveRequest(room), never);
+    await refusedWith(FAILURE_CODE.forbidden, person.client.readMark(new MarkReadRequest(room, one.seq + 1), never));
+    assert.equal((await join(person, room, "")).readSeq, one.seq);
+  });
+
+  scenario("two browsers of one person share one participant and one read mark", [], async (world, room) => {
     const alice = await agent(world, "first", room, "worker");
     const tabA = await signIn(world, "second");
     const tabB = await signIn(world, "second");
@@ -207,44 +247,50 @@ export function peopleCases(scenario: Scenario): void {
     const history = (await newest(alice.client, room, 2)).messages;
     assert.deepEqual(history.map((message) => [message.seq, message.sender]), [[fromA.seq, joinedA.participant.handle], [fromB.seq, joinedA.participant.handle]]);
     await tabB.client.leave(new LeaveRequest(room), never);
-    await refused(say(tabA, room, [], "after the other tab left", undefined));
+    await refusedWith(FAILURE_CODE.forbidden, say(tabA, room, [], "after the other tab left", undefined));
     assert.equal((await requireEntry(tabA.client, room)).joined, false);
   });
 
-  scenario("an agent that accepts only its own account admits its account's person and no other account's", async (world, room) => {
+  scenario("an agent that accepts only its own account admits its account's person and no other account's", [], async (world, room) => {
     const own = await attachAgent(world, "first", room, "private", Accept.Own, undefined);
     await pullNow(own, room, own.attached.cursor, 20, Activity.Idle);
     const owner = await joined(world, "first", room);
     const stranger = await joined(world, "second", room);
     const fromOwner = await say(owner, room, [own.handle], "from my person", undefined);
-    assert.notEqual(fromOwner.recipients[0]?.outlook, Outlook.NotAccepting);
+    assert.equal(fromOwner.recipients[0]?.outlook, Outlook.Idle);
     const fromStranger = await say(stranger, room, [own.handle], "from another account's person", undefined);
     assert.equal(fromStranger.recipients[0]?.outlook, Outlook.NotAccepting);
     await say(stranger, room, [], "to the room from another account's person", undefined);
     assert.deepEqual(bodies((await pullNow(own, room, own.attached.cursor, 20, Activity.Idle)).messages), ["from my person"]);
   });
 
-  scenario("no answer carries a person's read position: rosters and join and attach results list it for agents only", async (world, room) => {
+  scenario("no answer carries a person's read position: rosters, an administrator's included, and join and attach results list it for agents only", [], async (world, room) => {
     const alice = await agent(world, "first", room, "worker");
     const person = await signIn(world, "second");
     const joinResult = await join(person, room, "");
     const late = await agent(world, "third", room, "late");
-    const rosters = [joinResult.roster, late.attached.roster, await rosterOf(alice.client, room), await rosterOf(person.client, room)];
+    const administrator = await signIn(world, "administrator");
+    const rosters = [joinResult.roster, late.attached.roster, await rosterOf(alice.client, room), await rosterOf(person.client, room), await rosterOf(administrator.client, room)];
     for (const roster of rosters) {
       assert.equal(find(roster, person.handle).ackedSeq, undefined);
       assert.ok(find(roster, alice.handle).ackedSeq !== undefined);
     }
   });
 
-  scenario("a browser removes its own account's participants by handle and no other account's; it cannot name a session key", async (world, room) => {
+  scenario("a browser removes its own account's participants by handle and no other account's, and is forbidden a session key; a token removes its account's person", [], async (world, room) => {
     const alice = await agent(world, "first", room, "worker");
     const bob = await agent(world, "second", room, "reviewer");
-    const person = await signIn(world, "first");
-    await refused(person.client.detach(new DetachRequest(room, alice.key, undefined), never));
-    await refused(person.client.detach(new DetachRequest(room, undefined, bob.handle), never));
-    assert.equal(find(await rosterOf(alice.client, room), bob.handle).presence === Presence.Left, false);
+    const person = await joined(world, "first", room);
+    await refusedWith(FAILURE_CODE.forbidden, person.client.detach(new DetachRequest(room, alice.key, undefined), never));
+    await refusedWith(FAILURE_CODE.forbidden, person.client.detach(new DetachRequest(room, undefined, bob.handle), never));
+    assert.equal(isLeft(await rosterOf(alice.client, room), bob.handle), false);
     assert.equal((await person.client.detach(new DetachRequest(room, undefined, alice.handle), never)).ok, true);
-    assert.ok(isGone(await rosterOf(bob.client, room), alice.handle));
-    await refused(pullNow(alice, room, 0, 20, Activity.Idle));
+    assert.ok(isLeft(await rosterOf(bob.client, room), alice.handle));
+    await refusedWith(FAILURE_CODE.forbidden, pullNow(alice, room, 0, 20, Activity.Idle));
+    const helper = await agent(world, "first", room, "helper");
+    assert.equal((await helper.client.detach(new DetachRequest(room, undefined, person.handle), never)).ok, true);
+    assert.ok(isLeft(await rosterOf(bob.client, room), person.handle));
+    assert.equal((await requireEntry(person.client, room)).joined, false);
+    await refusedWith(FAILURE_CODE.forbidden, bob.client.detach(new DetachRequest(room, undefined, person.handle), never));
   });
 }

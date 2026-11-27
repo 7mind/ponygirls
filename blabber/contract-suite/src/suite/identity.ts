@@ -3,25 +3,26 @@ import assert from "node:assert/strict";
 import { JoinRequest } from "@ponygirls/blabber-api/blabber/api/JoinRequest.js";
 import { RosterRequest } from "@ponygirls/blabber-api/blabber/api/RosterRequest.js";
 import { FAILURE_CODE, PROTOCOL_VERSION } from "../client.ts";
-import { agent, never, refusedWith, type Scenario } from "./world.ts";
+import { agent, type ContractAccount, never, refusedWith, type Scenario } from "./world.ts";
 
 export function identityCases(scenario: Scenario): void {
-  scenario("versions lists 0.2.0 as the current, the minimum and the only version", async (world) => {
+  scenario("versions lists 0.2.0 as the current, the minimum and the only version", [], async (world) => {
     const info = await world.token("first").versions(never);
     assert.deepEqual([info.current, info.minimum, info.supported], [PROTOCOL_VERSION, PROTOCOL_VERSION, [PROTOCOL_VERSION]]);
   });
 
-  scenario("whoami with a bearer token: not a browser and never an administrator, also for an administrator's account", async (world, room) => {
-    for (const account of ["first", "administrator"] as const) {
+  scenario("whoami with a bearer token: the account's type, not a browser and never an administrator", [], async (world, room) => {
+    const accounts: ReadonlyArray<[ContractAccount, string]> = [["first", "human"], ["administrator", "human"], ["service", "agent"]];
+    for (const [account, type] of accounts) {
       const identity = await world.token(account).whoami(never);
-      assert.deepEqual([identity.browser, identity.admin, identity.versions.current], [false, false, PROTOCOL_VERSION]);
+      assert.deepEqual([identity.userType, identity.browser, identity.admin, identity.versions.current], [type, false, false, PROTOCOL_VERSION]);
       assert.notEqual(identity.tokenId, "");
       const attached = await agent(world, account, room, `as-${account}`);
       assert.equal(attached.owner, identity.userId, "the owner part of a handle is the account id");
     }
   });
 
-  scenario("whoami with a browser session: the account's actor, a session credential, and the administrator role for an administrator only", async (world) => {
+  scenario("whoami with a browser session: the account's actor, a session credential, and the administrator role for an administrator only", [], async (world) => {
     const byToken = await world.token("first").whoami(never);
     const one = await (await world.browser().signIn("first")).whoami(never);
     const two = await (await world.browser().signIn("first")).whoami(never);
@@ -38,7 +39,7 @@ export function identityCases(scenario: Scenario): void {
     assert.deepEqual([administrator.browser, administrator.admin], [true, true]);
   });
 
-  scenario("a tab whose browser has since signed in to another account is refused with conflict, before any effect", async (world, room) => {
+  scenario("a tab whose browser has since signed in to another account is refused with conflict, before any effect", [], async (world, room) => {
     const browser = world.browser();
     const stale = await browser.signIn("first");
     const current = await browser.signIn("second");

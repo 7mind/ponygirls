@@ -1,27 +1,31 @@
 /**
  * The two cursor rules of section 7.3 of the design, as the comments of `PullRequest` and `HistoryRequest` state
- * them: an invisible gap, a truncated answer, a cursor beyond the head, the deadline, and the end of a wait by a
- * detach.
+ * them: an invisible gap, a truncated answer, an exactly full page, a cursor beyond the head, the wake and the
+ * deadline of a waiting pull, and the end of a wait by a detach.
  */
 import assert from "node:assert/strict";
 import { Activity } from "@ponygirls/blabber-api/blabber/api/Activity.js";
-import { AttachRequest } from "@ponygirls/blabber-api/blabber/api/AttachRequest.js";
-import { Accept } from "@ponygirls/blabber-api/blabber/api/Accept.js";
 import { DetachRequest } from "@ponygirls/blabber-api/blabber/api/DetachRequest.js";
 import { HistoryRequest } from "@ponygirls/blabber-api/blabber/api/HistoryRequest.js";
-import { PullRequest } from "@ponygirls/blabber-api/blabber/api/PullRequest.js";
-import type { PullResult } from "@ponygirls/blabber-api/blabber/api/PullResult.js";
+import { Presence } from "@ponygirls/blabber-api/blabber/api/Presence.js";
 import { FAILURE_CODE } from "../client.ts";
 import {
-  agent, agentInfo, find, forwards, LONG_WAIT_MS, never, newest, post, pullNow, refused, refusedWith, rosterOf, type Scenario,
-  seqs, signIn,
+  agent, clockOf, find, forwards, never, newest, post, presenceOf, pullNow, pullsOf, pullWaiting, reattach, refusedWith, rosterOf,
+  type Scenario, seqs, signIn,
 } from "./world.ts";
 
 /** A wait that the case ends by moving the clock. */
 const SHORT_WAIT_MS = 1_000;
+/** When, during a long wait, the case commits a message the waiting session may not see. */
+const WAKE_AFTER_MS = 20_000;
+
+function later(iso: string | undefined, ms: number): string {
+  assert.ok(iso !== undefined);
+  return new Date(Date.parse(iso) + ms).toISOString();
+}
 
 export function pullCursorCases(scenario: Scenario): void {
-  scenario("pull acknowledges min(after, head), never backwards; a cursor beyond the head delivers nothing and next, the head, is below it", async (world, room) => {
+  scenario("pull acknowledges min(after, head), never backwards; a cursor beyond the head delivers nothing and next, the head, is below it", [], async (world, room) => {
     const alice = await agent(world, "first", room, "worker");
     const bob = await agent(world, "second", room, "reviewer");
     const acked = async (): Promise<number | undefined> => find(await rosterOf(alice.client, room), bob.handle).ackedSeq;
@@ -37,11 +41,10 @@ export function pullCursorCases(scenario: Scenario): void {
     assert.deepEqual([beyond.messages, beyond.omitted, beyond.next], [[], 0, three.seq]);
     assert.equal(await acked(), three.seq, "the acknowledgement stops at the head");
     await bob.client.detach(new DetachRequest(room, bob.key, undefined), never);
-    const back = await bob.client.attach(new AttachRequest(room, bob.key, agentInfo(bob.key, "provider/model-1"), "reviewer", "back", Accept.Room, undefined), never);
-    assert.equal(back.cursor, three.seq);
+    assert.equal((await reattach(bob, room, "reviewer")).cursor, three.seq);
   });
 
-  scenario("with nothing deliverable above the cursor the answer is empty, and next is the head that passes what the caller may not see", async (world, room) => {
+  scenario("with nothing deliverable above the cursor the answer is empty, and next is the head that passes what the caller may not see", [], async (world, room) => {
     const alice = await agent(world, "first", room, "worker");
     const bob = await agent(world, "second", room, "reviewer");
     const carol = await agent(world, "third", room, "infra");
@@ -51,13 +54,13 @@ export function pullCursorCases(scenario: Scenario): void {
     assert.deepEqual([pulled.messages, pulled.omitted, pulled.next], [[], 0, last.seq]);
   });
 
-  scenario("a truncated pull holds the newest deliverable messages; omitted counts only deliverable ones, and next is the head", async (world, room) => {
+  scenario("a truncated pull holds the newest deliverable messages; omitted counts only deliverable ones, and next is the head", [], async (world, room) => {
     const alice = await agent(world, "first", room, "worker");
     const bob = await agent(world, "second", room, "reviewer");
     const carol = await agent(world, "third", room, "infra");
-    const room1 = await post(alice, room, [], "room 1", undefined);
+    await post(alice, room, [], "room 1", undefined);
     await post(alice, room, [carol.handle], "hidden 1", undefined);
-    const room2 = await post(alice, room, [], "room 2", undefined);
+    await post(alice, room, [], "room 2", undefined);
     const room3 = await post(alice, room, [], "room 3", undefined);
     await post(alice, room, [carol.handle], "hidden 2", undefined);
     const room4 = await post(alice, room, [bob.handle], "direct to bob", undefined);
@@ -65,52 +68,100 @@ export function pullCursorCases(scenario: Scenario): void {
     const room5 = await post(alice, room, [], "room 5", undefined);
     const last = await post(alice, room, [carol.handle], "hidden 4", undefined);
     const pulled = await pullNow(bob, room, bob.attached.cursor, 3, Activity.Idle);
-    assert.deepEqual(seqs(pulled.messages), [room3.seq, room4.seq, room5.seq]);
-    assert.equal(pulled.omitted, 2, `${room1.seq} and ${room2.seq} are left out; the hidden ones are not counted`);
-    assert.equal(pulled.next, last.seq);
+    assert.deepEqual([seqs(pulled.messages), pulled.omitted, pulled.next], [[room3.seq, room4.seq, room5.seq], 2, last.seq]);
     assert.deepEqual((await pullNow(bob, room, pulled.next, 3, Activity.Idle)).messages, [], "the messages left out are passed, not queued");
   });
 
-  scenario("a waiting pull is not ended by a commit it may not see, and returns at the first one it may", async (world, room) => {
+  scenario("a waiting pull is not ended by a commit it may not see, and returns at the first one it may", ["pulls"], async (world, room, profile) => {
+    const pulls = pullsOf(world);
     const alice = await agent(world, "first", room, "worker");
     const bob = await agent(world, "second", room, "reviewer");
     const carol = await agent(world, "third", room, "infra");
-    const waiting = bob.client.pull(new PullRequest(room, bob.key, bob.attached.cursor, 20, LONG_WAIT_MS, Activity.Idle), never);
-    await world.waiting(1);
+    const waiting = pullWaiting(bob, room, bob.attached.cursor, profile.limits.pullMaxWaitMs, Activity.Idle, never);
+    await pulls.armed(1);
     await post(alice, room, [carol.handle], "not for bob", undefined);
+    assert.equal(pulls.waiting(), 1, "the pull still waits");
     const visible = await post(alice, room, [], "for everybody", undefined);
+    assert.equal(pulls.waiting(), 0);
     const pulled = await waiting;
     assert.deepEqual([seqs(pulled.messages), pulled.omitted, pulled.next], [[visible.seq], 0, visible.seq]);
   });
 
-  scenario("at its deadline a waiting pull is read once more: empty, with next at the head that passed a commit it may not see", async (world, room) => {
+  scenario("at its deadline a waiting pull is read once more: empty, with next at the head that passed a commit it may not see", ["clock", "pulls"], async (world, room) => {
+    const pulls = pullsOf(world);
+    const clock = clockOf(world);
     const alice = await agent(world, "first", room, "worker");
     const bob = await agent(world, "second", room, "reviewer");
     const carol = await agent(world, "third", room, "infra");
-    let answered: PullResult | undefined;
-    const waiting = bob.client.pull(new PullRequest(room, bob.key, bob.attached.cursor, 20, SHORT_WAIT_MS, Activity.Idle), never)
-      .then((result) => { answered = result; return result; });
-    await world.waiting(1);
+    const waiting = pullWaiting(bob, room, bob.attached.cursor, SHORT_WAIT_MS, Activity.Idle, never);
+    await pulls.armed(1);
     const hidden = await post(alice, room, [carol.handle], "not for bob", undefined);
-    await world.advance(SHORT_WAIT_MS - 1);
-    assert.equal(answered, undefined, "the pull waits until its deadline");
-    await world.advance(1);
+    await clock.advance(SHORT_WAIT_MS - 1);
+    assert.equal(pulls.waiting(), 1, "the pull waits until its deadline");
+    await clock.advance(1);
+    assert.equal(pulls.waiting(), 0, "and answers at it");
     const pulled = await waiting;
     assert.deepEqual([pulled.messages, pulled.omitted, pulled.next], [[], 0, hidden.seq]);
   });
 
-  scenario("a session detached while its pull waits gets forbidden", async (world, room) => {
+  scenario("a waiting pull with a cursor beyond the head acknowledges the head its answer reports", ["clock", "pulls"], async (world, room) => {
+    const pulls = pullsOf(world);
+    const clock = clockOf(world);
+    const alice = await agent(world, "first", room, "worker");
+    const bob = await agent(world, "second", room, "reviewer");
+    const start = alice.attached.room.lastSeq;
+    const waiting = pullWaiting(bob, room, start + 100, SHORT_WAIT_MS, Activity.Idle, never);
+    await pulls.armed(1);
+    const committed = await post(alice, room, [], "below bob's cursor", undefined);
+    assert.equal(pulls.waiting(), 1, "a message at or below the cursor is not delivered");
+    await clock.advance(SHORT_WAIT_MS);
+    const pulled = await waiting;
+    assert.deepEqual([pulled.messages, pulled.next], [[], committed.seq]);
+    assert.equal(find(await rosterOf(alice.client, room), bob.handle).ackedSeq, pulled.next, "the acknowledgement of the state that produced the answer");
+  });
+
+  scenario("every wake and the deadline of a waiting pull record the session as seen", ["clock", "pulls"], async (world, room, profile) => {
+    const pulls = pullsOf(world);
+    const clock = clockOf(world);
+    const alice = await agent(world, "first", room, "worker");
+    const bob = await agent(world, "second", room, "reviewer");
+    const carol = await agent(world, "third", room, "infra");
+    const seenAt = bob.attached.participant.lastSeenAt;
+    const waiting = pullWaiting(bob, room, bob.attached.cursor, profile.limits.pullMaxWaitMs, Activity.Busy, never);
+    await pulls.armed(1);
+    await clock.advance(WAKE_AFTER_MS);
+    await post(alice, room, [carol.handle], "wakes bob's pull without being for it", undefined);
+    assert.equal(pulls.waiting(), 1);
+    assert.equal(find(await rosterOf(alice.client, room), bob.handle).lastSeenAt, later(seenAt, WAKE_AFTER_MS));
+    await clock.advance(profile.limits.pullMaxWaitMs - WAKE_AFTER_MS);
+    assert.deepEqual((await waiting).messages, []);
+    const row = find(await rosterOf(alice.client, room), bob.handle);
+    assert.deepEqual([row.lastSeenAt, row.activity], [later(seenAt, profile.limits.pullMaxWaitMs), Activity.Busy]);
+    await clock.advance(profile.limits.presenceWindowMs);
+    assert.equal(presenceOf(await rosterOf(alice.client, room), bob.handle), Presence.Online, "seen at the deadline");
+    await clock.advance(1);
+    assert.equal(presenceOf(await rosterOf(alice.client, room), bob.handle), Presence.Away);
+  });
+
+  scenario("a session detached while its pull waits gets forbidden; the other waiting pulls of the room keep waiting", ["pulls"], async (world, room, profile) => {
+    const pulls = pullsOf(world);
     await agent(world, "first", room, "worker");
     const bob = await agent(world, "second", room, "reviewer");
-    const waiting = bob.client.pull(new PullRequest(room, bob.key, bob.attached.cursor, 20, LONG_WAIT_MS, Activity.Idle), never);
-    await world.waiting(1);
+    const carol = await agent(world, "third", room, "infra");
+    const waiting = pullWaiting(bob, room, bob.attached.cursor, profile.limits.pullMaxWaitMs, Activity.Idle, never);
+    const other = new AbortController();
+    const carolWaiting = pullWaiting(carol, room, carol.attached.cursor, profile.limits.pullMaxWaitMs, Activity.Idle, other.signal).catch((error: unknown) => error);
+    await pulls.armed(2);
     await bob.client.detach(new DetachRequest(room, bob.key, undefined), never);
+    assert.equal(pulls.waiting(), 1, "the detach ended bob's wait and only bob's");
     await refusedWith(FAILURE_CODE.forbidden, waiting);
+    other.abort();
+    await carolWaiting;
   });
 }
 
 export function historyCursorCases(scenario: Scenario): void {
-  scenario("history after a cursor pages forwards: the oldest limit visible messages with next at the last one, then the rest with next at the head", async (world, room) => {
+  scenario("history after a cursor pages forwards: the oldest limit visible messages with next at the last one, then the rest with next at the head", [], async (world, room) => {
     const alice = await agent(world, "first", room, "worker");
     const bob = await agent(world, "second", room, "reviewer");
     const carol = await agent(world, "third", room, "infra");
@@ -134,7 +185,20 @@ export function historyCursorCases(scenario: Scenario): void {
     assert.deepEqual([page4.messages, page4.next, page4.head], [[], last.seq, last.seq]);
   });
 
-  scenario("history after a cursor with only invisible messages above it is empty with next at the head; beyond the head it is empty and next is below the cursor", async (world, room) => {
+  scenario("history after a cursor with exactly limit visible messages followed only by hidden ones returns them with next at the head", [], async (world, room) => {
+    const alice = await agent(world, "first", room, "worker");
+    const bob = await agent(world, "second", room, "reviewer");
+    const carol = await agent(world, "third", room, "infra");
+    const start = alice.attached.cursor;
+    const visible = [];
+    for (let index = 0; index < 3; index++) visible.push((await post(bob, room, [], `visible ${index}`, undefined)).seq);
+    await post(bob, room, [carol.handle], "hidden 1", undefined);
+    const last = await post(bob, room, [carol.handle], "hidden 2", undefined);
+    const page = await forwards(alice.client, room, start, 3);
+    assert.deepEqual([seqs(page.messages), page.next, page.head], [visible, last.seq, last.seq]);
+  });
+
+  scenario("history after a cursor with only invisible messages above it is empty with next at the head; beyond the head it is empty and next is below the cursor", [], async (world, room) => {
     const alice = await agent(world, "first", room, "worker");
     const bob = await agent(world, "second", room, "reviewer");
     const carol = await agent(world, "third", room, "infra");
@@ -146,14 +210,14 @@ export function historyCursorCases(scenario: Scenario): void {
     assert.deepEqual([beyond.messages, beyond.next, beyond.head], [[], hidden.seq, hidden.seq]);
   });
 
-  scenario("history takes at most one of before and after", async (world, room) => {
+  scenario("history takes at most one of before and after", [], async (world, room) => {
     const alice = await agent(world, "first", room, "worker");
     const one = await post(alice, room, [], "one", undefined);
     await post(alice, room, [], "two", undefined);
-    await refused(alice.client.history(new HistoryRequest(room, one.seq + 1, one.seq - 1, 10, false), never));
+    await refusedWith(FAILURE_CODE.invalid, alice.client.history(new HistoryRequest(room, one.seq + 1, one.seq - 1, 10, false), never));
   });
 
-  scenario("an account whose participants have all left stays a member: it reads the history, also what was posted later, and keeps the room in its list", async (world, room) => {
+  scenario("an account whose participants have all left stays a member: it reads the history, also what was posted later, and keeps the room in its list", [], async (world, room) => {
     const alice = await agent(world, "first", room, "worker");
     const bob = await agent(world, "second", room, "reviewer");
     const person = await signIn(world, "second");
