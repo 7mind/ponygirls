@@ -215,11 +215,11 @@ test("authentication is decided by the status: 401 and 403 are unauthorized and 
 test("a server cannot return a code that only this client produces", async () => {
   const f = fixture([
     json(503, { code: "aborted", message: "x" }), json(500, { code: "network", message: "x" }), json(400, { code: "invalid-credential", message: "x" }),
-    json(400, { code: "Not A Code", message: "x" }), json(400, { code: "", message: "x" }), json(409, { code: "credential-changed", message: "x" }),
+    json(400, { code: "Not A Code", message: "x" }), json(400, { code: "", message: "x" }),
   ]);
   const codes: string[] = [];
-  for (let index = 0; index < 6; index++) codes.push((await failureOf(f.client.pull(PULL, never))).code);
-  assert.deepEqual(codes, ["unavailable", "unavailable", "invalid-response", "invalid-response", "invalid-response", "invalid-response"]);
+  for (let index = 0; index < 5; index++) codes.push((await failureOf(f.client.pull(PULL, never))).code);
+  assert.deepEqual(codes, ["unavailable", "unavailable", "invalid-response", "invalid-response", "invalid-response"]);
 });
 
 test("a response that repeats the bearer token is discarded whole: no error, result or message carries it", async () => {
@@ -461,29 +461,4 @@ test("nothing is sent to an endpoint that carries the token read for the request
   assert.equal(failure.code, "invalid-credential");
   assert.equal(failure.detail, "the endpoint contains the credential; set an endpoint without it and replace the token");
   assert.equal(fetched, 0);
-});
-
-test("the token is read with the operation and the request it is for, and a refusal of the reader sends nothing", async () => {
-  const uses: Array<[string, unknown]> = [];
-  let refuse = false;
-  let fetched = 0;
-  const client = new HttpBlabberClient({
-    endpoint: ENDPOINT, timing: PRODUCTION_TIMING, scheduler: new ManualScheduler(TEST_EPOCH_MS),
-    readToken: (use) => {
-      uses.push([use.operation, use.request]);
-      if (refuse) throw new BlabberFailure("credential-changed", "the token changed since the last attach; nothing was sent", null, null);
-      return TOKEN;
-    },
-    fetch: async () => {
-      fetched++;
-      return json(200, EMPTY_PULL);
-    },
-  });
-  await client.pull(PULL, never);
-  const roster = new RosterRequest("deploy-sync");
-  refuse = true;
-  const refused = await failureOf(client.roster(roster, never));
-  assert.equal(refused.code, "credential-changed");
-  assert.equal(fetched, 1, "the refused request was not sent");
-  assert.deepEqual(uses, [["pull", PULL], ["roster", roster]]);
 });

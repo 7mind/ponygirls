@@ -2,8 +2,9 @@
  * The HTTP implementation of the client contract: generated DTOs through the
  * generated JSON codecs, a bearer token, no redirects.
  *
- * The token is read for each request and held by no field, so a rotated file
- * is picked up and a failure keeps nothing. A response that repeats the token
+ * The token comes from `readToken` for each request and is held by no field
+ * of the client; the caller decides where it comes from (the extension: the
+ * token its membership was made with). A response that repeats the token
  * is discarded whole: nothing of it reaches an error, a notice or the transcript.
  */
 import { BaboonCodecContext } from "@ponygirls/blabber-api/BaboonSharedRuntime.js";
@@ -21,7 +22,7 @@ import { PullResult, PullResult_JsonCodec } from "@ponygirls/blabber-api/blabber
 import { RosterRequest, RosterRequest_JsonCodec } from "@ponygirls/blabber-api/blabber/api/RosterRequest.js";
 import { RosterResult, RosterResult_JsonCodec } from "@ponygirls/blabber-api/blabber/api/RosterResult.js";
 import { VersionInfo, VersionInfo_JsonCodec } from "@ponygirls/blabber-api/blabber/api/VersionInfo.js";
-import { BlabberFailure, CLIENT_CODE, PROTOCOL_VERSION, clientFailure, type AuthenticatedOperation, type BlabberClient, type TokenUse } from "./client.ts";
+import { BlabberFailure, CLIENT_CODE, PROTOCOL_VERSION, clientFailure, type BlabberClient } from "./client.ts";
 import { sanitizeLine } from "./framing.ts";
 import { ENDPOINT_CARRIES_CREDENTIAL, endpointCarriesToken, SettingsError } from "./settings.ts";
 import type { Scheduler, Timing } from "./timing.ts";
@@ -34,7 +35,7 @@ const MAX_FAILURE_DETAIL_CHARS = 500;
 /** The form of a failure code. */
 const SERVER_CODE = /^[a-z][a-z0-9-]{0,63}$/;
 /** Codes that only this client may produce: the poller and the tool act on them. */
-const LOCAL_CODES: ReadonlySet<string> = new Set([CLIENT_CODE.network, CLIENT_CODE.aborted, CLIENT_CODE.redirectRefused, CLIENT_CODE.invalidCredential, CLIENT_CODE.invalidResponse, CLIENT_CODE.credentialChanged]);
+const LOCAL_CODES: ReadonlySet<string> = new Set([CLIENT_CODE.network, CLIENT_CODE.aborted, CLIENT_CODE.redirectRefused, CLIENT_CODE.invalidCredential, CLIENT_CODE.invalidResponse]);
 const MS_PER_SECOND = 1000;
 
 export const ROUTES = {
@@ -55,11 +56,8 @@ interface Codec<T> {
 export interface HttpClientInit {
   /** Base URL without a trailing slash. */
   endpoint: string;
-  /**
-   * Reads the token now, for one request. Throws `SettingsError` when it is
-   * unavailable; any other throw also keeps the request from being sent.
-   */
-  readToken(use: TokenUse): string;
+  /** The token for the request now. Throws `SettingsError` when it is unavailable. */
+  readToken(): string;
   fetch: typeof fetch;
   timing: Timing;
   scheduler: Scheduler;
@@ -88,47 +86,46 @@ export class HttpBlabberClient implements BlabberClient {
   }
 
   versions(signal: AbortSignal): Promise<VersionInfo> {
-    return this.request("GET", ROUTES.versions, undefined, null, this.init.timing.requestDeadlineMs, signal, isVersionInfo, VersionInfo_JsonCodec.instance);
+    return this.request("GET", ROUTES.versions, undefined, false, this.init.timing.requestDeadlineMs, signal, isVersionInfo, VersionInfo_JsonCodec.instance);
   }
 
   attach(request: AttachRequest, signal: AbortSignal): Promise<AttachResult> {
-    return this.call("attach", AttachRequest_JsonCodec.instance, request, this.init.timing.requestDeadlineMs, signal, isAttachResult, AttachResult_JsonCodec.instance);
+    return this.call(ROUTES.attach, AttachRequest_JsonCodec.instance, request, this.init.timing.requestDeadlineMs, signal, isAttachResult, AttachResult_JsonCodec.instance);
   }
 
   detach(request: DetachRequest, signal: AbortSignal): Promise<Ack> {
-    return this.call("detach", DetachRequest_JsonCodec.instance, request, this.init.timing.requestDeadlineMs, signal, isAck, Ack_JsonCodec.instance);
+    return this.call(ROUTES.detach, DetachRequest_JsonCodec.instance, request, this.init.timing.requestDeadlineMs, signal, isAck, Ack_JsonCodec.instance);
   }
 
   post(request: PostRequest, signal: AbortSignal): Promise<PostResult> {
-    return this.call("post", PostRequest_JsonCodec.instance, request, this.init.timing.requestDeadlineMs, signal, isPostResult, PostResult_JsonCodec.instance);
+    return this.call(ROUTES.post, PostRequest_JsonCodec.instance, request, this.init.timing.requestDeadlineMs, signal, isPostResult, PostResult_JsonCodec.instance);
   }
 
   pull(request: PullRequest, signal: AbortSignal): Promise<PullResult> {
     const deadline = request.waitMs + this.init.timing.pollDeadlineSlackMs;
-    return this.call("pull", PullRequest_JsonCodec.instance, request, deadline, signal, isPullResult, PullResult_JsonCodec.instance);
+    return this.call(ROUTES.pull, PullRequest_JsonCodec.instance, request, deadline, signal, isPullResult, PullResult_JsonCodec.instance);
   }
 
   history(request: HistoryRequest, signal: AbortSignal): Promise<HistoryResult> {
-    return this.call("history", HistoryRequest_JsonCodec.instance, request, this.init.timing.requestDeadlineMs, signal, isHistoryResult, HistoryResult_JsonCodec.instance);
+    return this.call(ROUTES.history, HistoryRequest_JsonCodec.instance, request, this.init.timing.requestDeadlineMs, signal, isHistoryResult, HistoryResult_JsonCodec.instance);
   }
 
   roster(request: RosterRequest, signal: AbortSignal): Promise<RosterResult> {
-    return this.call("roster", RosterRequest_JsonCodec.instance, request, this.init.timing.requestDeadlineMs, signal, isRosterResult, RosterResult_JsonCodec.instance);
+    return this.call(ROUTES.roster, RosterRequest_JsonCodec.instance, request, this.init.timing.requestDeadlineMs, signal, isRosterResult, RosterResult_JsonCodec.instance);
   }
 
-  private call<Q extends object, R>(operation: AuthenticatedOperation, requestCodec: Codec<Q>, request: Q, deadlineMs: number, signal: AbortSignal, check: Check, responseCodec: Codec<R>): Promise<R> {
-    return this.request("POST", ROUTES[operation], requestCodec.encode(BaboonCodecContext.Default, request), { operation, request }, deadlineMs, signal, check, responseCodec);
+  private call<Q, R>(path: string, requestCodec: Codec<Q>, request: Q, deadlineMs: number, signal: AbortSignal, check: Check, responseCodec: Codec<R>): Promise<R> {
+    return this.request("POST", path, requestCodec.encode(BaboonCodecContext.Default, request), true, deadlineMs, signal, check, responseCodec);
   }
 
-  /** `use`: what the token is read for; null for the version check, which sends none. */
-  private async request<R>(method: "GET" | "POST", path: string, body: unknown, use: TokenUse | null, deadlineMs: number,
+  private async request<R>(method: "GET" | "POST", path: string, body: unknown, authenticated: boolean, deadlineMs: number,
     signal: AbortSignal, check: Check, codec: Codec<R>): Promise<R> {
     if (signal.aborted) throw clientFailure(CLIENT_CODE.aborted, "the request was cancelled");
     // The token lives for this one exchange: it is read now and held by no field.
     let token: string | null = null;
-    if (use !== null) {
+    if (authenticated) {
       try {
-        token = this.init.readToken(use);
+        token = this.init.readToken();
       } catch (error) {
         if (error instanceof SettingsError) throw clientFailure(CLIENT_CODE.invalidCredential, error.detail);
         throw error;
