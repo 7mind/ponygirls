@@ -2,7 +2,7 @@ package blabber.http
 
 import blabber.api
 import blabber.auth.Actor
-import blabber.domain.{Limits, Message}
+import blabber.domain.{FaultReason, Limits, Message, Syntax}
 import blabber.storage.{ChatStore, ChatTransaction, MemoryChatStore}
 import blabber.support.{ChatSuite, Fixtures, ForwardingTransaction}
 import cats.effect.IO
@@ -15,10 +15,14 @@ import scala.concurrent.duration.*
 
 final class HttpSuite extends ChatSuite {
   private def check(name: String, limits: Limits = Fixtures.limits)(body: Routes => IO[Unit]): Unit = test(name) { run(Routes.create(limits).use(body)) }
-  private def assertFailure(reply: Reply, status: Int, code: String): api.Failure = {
-    assertEquals((reply.status, reply.failure.code), (status, code), reply.body)
+  /** A refusal without a reason: the member is present and null. */
+  private def assertFailure(reply: Reply, status: Int, code: String): api.Failure = refusal(reply, status, code, None)
+  private def assertRefusal(reply: Reply, status: Int, code: String, reason: FaultReason): api.Failure = refusal(reply, status, code, Some(reason.wire))
+  private def refusal(reply: Reply, status: Int, code: String, reason: Option[String]): api.Failure = {
+    assertEquals((reply.status, reply.failure.code, reply.failure.reason), (status, code, reason), reply.body)
     assertEquals(reply.header("Content-Type"), Some("application/json"))
-    assertEquals(reply.json.asObject.map(_.keys.toSet), Some(Set("code", "message")))
+    assertEquals(reply.json.asObject.map(_.keys.toSet), Some(Set("code", "message", "reason")))
+    assertEquals(reply.json.hcursor.downField("reason").focus, Some(reason.fold(Json.Null)(Json.fromString)))
     reply.failure
   }
 
@@ -36,12 +40,33 @@ final class HttpSuite extends ChatSuite {
     alice <- routes.get("/api/v1/whoami", Some(Accounts.Alice))
     _ = assertEquals(alice.status, 200)
     _ = assertEquals(alice.as(api.Identity.codecJson), api.Identity("alice", "human", "Alice", "alice", false, Actor.of("alice"), false,
-      api.VersionInfo("0.2.0", "0.2.0", List("0.2.0"))))
+      api.VersionInfo("0.2.0", "0.2.0", List("0.2.0")), Wire.limits(Fixtures.limits)))
     bob <- routes.get("/api/v1/whoami", Some(Accounts.Bob))
     root <- routes.get("/api/v1/whoami", Some(Accounts.Root))
     _ = assertEquals((bob.as(api.Identity.codecJson).userType, root.as(api.Identity.codecJson).admin, root.as(api.Identity.codecJson).browser), ("agent", false, false))
     // The rule of the shared account code: SHA-256 of "account-actor-v1:" and the id.
     _ = assertEquals(Actor.of("alice"), java.util.HexFormat.of().formatHex(java.security.MessageDigest.getInstance("SHA-256").digest("account-actor-v1:alice".getBytes("UTF-8"))))
+  } yield () }
+
+  /** Every member a distinct value, so that a member reported from another one cannot pass. */
+  private val Distinct = Limits(bodyBytes = 1001, recipients = 7, participantsPerRoom = 9, postsPerMinute = 13, duplicateWindow = 17.seconds,
+    pullMaxWait = 19.seconds, pullMaxLimit = 23, historyMaxLimit = 29)
+
+  check("whoami reports the limits the service enforces: each configured one from its member, about and topic from the fixed rule", limits = Distinct) { routes => for {
+    token <- routes.get("/api/v1/whoami", Some(Accounts.Bob)).map(_.as(api.Identity.codecJson).limits)
+    session <- routes.browserGet("/api/v1/whoami", "root").map(_.as(api.Identity.codecJson).limits)
+    _ = assertEquals(session, token)
+    _ = assertEquals(token, api.Limits(bodyBytes = 1001, recipients = 7, postsPerMinute = 13, duplicateWindowMs = 17000, participantsPerRoom = 9,
+      aboutChars = Syntax.MaxAboutChars, topicChars = Syntax.MaxTopicChars, pullLimit = 23, pullWaitMs = 19000, historyLimit = 29))
+    // The fixed rules as the service enforces them: the reported number of code points is accepted, one more is not.
+    attached <- routes.call("attach", Accounts.Bob, api.AttachRequest.codecJson, api.AttachRequest("limits", "pi:b1", Routes.agent("pi:b1"), "reviewer",
+      "\u00e9" * token.aboutChars, api.Accept.Room, Some("\ud83d\ude00" * token.topicChars)))
+    _ = assertEquals(attached.status, 200, attached.body)
+    tooLong <- List(
+      api.AttachRequest("limits", "pi:b1", Routes.agent("pi:b1"), "reviewer", "a" * (token.aboutChars + 1), api.Accept.Room, None),
+      api.AttachRequest("limits", "pi:b1", Routes.agent("pi:b1"), "reviewer", "", api.Accept.Room, Some("a" * (token.topicChars + 1)))
+    ).traverse(request => routes.call("attach", Accounts.Bob, api.AttachRequest.codecJson, request))
+    _ = tooLong.foreach(reply => assertFailure(reply, 400, "invalid"))
   } yield () }
 
   check("every other route refuses a missing, unknown or disabled token as unauthorized, before it reads the body") { routes =>
@@ -78,7 +103,7 @@ final class HttpSuite extends ChatSuite {
     replayed <- routes.post(Accounts.Alice, "pi:a1", "Review a2eae616.", to = List("bob/reviewer"), requestId = "toolu_01").map(_.as(api.PostResult.codecJson))
     _ = assertEquals(replayed, posted.copy(replayed = true))
     reply <- routes.call("post", Accounts.Bob, api.PostRequest.codecJson, api.PostRequest("deploy-sync", "pi:b1", List("alice/api"), "On it.", Some(2), "toolu_02")).map(_.as(api.PostResult.codecJson))
-    _ = assertEquals(reply, api.PostResult(3, "2026-11-26T18:40:01.500Z", List(api.RecipientOutlook("alice/api", api.Outlook.IdleNoWake)), false))
+    _ = assertEquals(reply, api.PostResult(3, "2026-11-26T18:40:01.500Z", List(api.RecipientOutlook("alice/api", api.Outlook.Unknown)), false))
     pulled <- routes.pull(Accounts.Alice, "pi:a1", after = attached.cursor).map(_.as(api.PullResult.codecJson))
     _ = assertEquals(pulled, api.PullResult(List(api.Message("deploy-sync", 3, api.MessageKind.Chat, "bob", Some("bob/reviewer"), Some(api.ParticipantKind.Agent),
       Some(Routes.agent("pi:b1")), None, List("alice/api"), "On it.", Some(2), "2026-11-26T18:40:01.500Z")), 0, 3))
@@ -169,7 +194,7 @@ final class HttpSuite extends ChatSuite {
 
   check("a person over the wire: join, say, read-mark, rooms, roster and history; a person's read position is sent to nobody") { routes => for {
     me <- routes.browserGet("/api/v1/whoami", "alice").map(_.as(api.Identity.codecJson))
-    _ = assertEquals(me, api.Identity("alice", "human", "Alice", "session-alice", true, Actor.of("alice"), false, Wire.versions))
+    _ = assertEquals(me, api.Identity("alice", "human", "Alice", "session-alice", true, Actor.of("alice"), false, Wire.versions, Wire.limits(Fixtures.limits)))
     root <- routes.browserGet("/api/v1/whoami", "root").map(_.as(api.Identity.codecJson))
     _ = assertEquals((root.admin, root.browser), (true, true))
     joined <- routes.browser("join", "alice", api.JoinRequest.codecJson, api.JoinRequest("deploy-sync", "in person", None)).map(_.as(api.JoinResult.codecJson))
@@ -179,7 +204,7 @@ final class HttpSuite extends ChatSuite {
     _ <- routes.attach(Accounts.Bob, "pi:b1", "reviewer")
     _ <- routes.post(Accounts.Bob, "pi:b1", "for alice in person", to = List("alice/human"))
     said <- routes.browser("say", "alice", api.SayRequest.codecJson, api.SayRequest("deploy-sync", List("bob/reviewer"), "hello from a person", Some(1), "say-1")).map(_.as(api.PostResult.codecJson))
-    _ = assertEquals(said, api.PostResult(2, "2026-11-26T18:40:00.000Z", List(api.RecipientOutlook("bob/reviewer", api.Outlook.IdleNoWake)), false))
+    _ = assertEquals(said, api.PostResult(2, "2026-11-26T18:40:00.000Z", List(api.RecipientOutlook("bob/reviewer", api.Outlook.Unknown)), false))
     marked <- routes.browser("read-mark", "alice", api.MarkReadRequest.codecJson, api.MarkReadRequest("deploy-sync", 1)).map(_.as(api.MarkReadResult.codecJson))
     _ = assertEquals(marked, api.MarkReadResult("deploy-sync", 1))
     rooms <- routes.browserGet("/api/v1/rooms", "alice").map(_.as(api.RoomsResult.codecJson))
@@ -207,7 +232,7 @@ final class HttpSuite extends ChatSuite {
     archived <- routes.browser("archive", "root", api.ArchiveRequest.codecJson, api.ArchiveRequest("deploy-sync", true)).map(_.as(api.ArchiveResult.codecJson))
     _ = assertEquals(archived.room, api.RoomInfo("deploy-sync", "", 30, 2, "alice", "2026-11-26T18:40:00.000Z", Some("2026-11-26T18:40:00.000Z"), Some("root")))
     conflict <- routes.attach(Accounts.Alice, "pi:a1", "api")
-    _ = assertEquals(assertFailure(conflict, 409, "conflict").message, "room is archived")
+    _ = assertEquals(assertRefusal(conflict, 409, "conflict", FaultReason.RoomArchived).message, "room is archived")
     system <- routes.call("history", Accounts.Bob, api.HistoryRequest.codecJson, api.HistoryRequest("deploy-sync", None, Some(1), 10, false)).map(_.as(api.HistoryResult.codecJson))
     _ = assertEquals(system.messages, List(api.Message("deploy-sync", 2, api.MessageKind.System, "root", None, None, None, Some(api.SystemEvent.Archived), Nil, "", None,
       "2026-11-26T18:40:00.000Z")))
@@ -269,9 +294,9 @@ final class HttpSuite extends ChatSuite {
     notFound <- routes.call("history", Accounts.Alice, api.HistoryRequest.codecJson, api.HistoryRequest("nowhere", None, None, 10, false))
     _ = assertFailure(notFound, 404, "not-found")
     conflict <- routes.attach(Accounts.Alice, "pi:a2", "api")
-    _ = assertFailure(conflict, 409, "conflict")
+    _ = assertRefusal(conflict, 409, "conflict", FaultReason.NickTaken)
     invalid <- routes.post(Accounts.Alice, "pi:a1", "to nobody", to = List("carol/worker"))
-    _ = assertEquals(assertFailure(invalid, 400, "invalid").message, "no active participant carol/worker; active: alice/api, bob/reviewer")
+    _ = assertEquals(assertRefusal(invalid, 400, "invalid", FaultReason.RecipientNotActive).message, "no active participant carol/worker; active: alice/api, bob/reviewer")
     first <- routes.post(Accounts.Alice, "pi:a1", "one")
     _ = assertEquals(first.status, 200)
     _ <- routes.world.time.advance(12500.millis)

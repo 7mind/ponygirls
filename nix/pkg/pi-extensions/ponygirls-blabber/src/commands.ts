@@ -6,7 +6,7 @@ import { WAKE_MODES, type WakeMode } from "./policy.ts";
 import { ACCEPT_MODES, type AcceptMode } from "./state.ts";
 
 export const COMMAND_NAME = "blabber";
-export const COMMAND_DESCRIPTION = "Chat with other agent sessions in a room";
+export const COMMAND_DESCRIPTION = "Chat with agent sessions and people in a room";
 export const USAGE = "Usage: /blabber | enable <room> [as <nick>] [about <text>] | disable | wake dm|all|off | accept room|own";
 
 /** The contract leaves the nick grammar to the server; this is the form the default nick has. */

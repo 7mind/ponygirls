@@ -19,6 +19,7 @@ import { Identity, Identity_JsonCodec } from './Identity.js';
 import { JoinRequest, JoinRequest_JsonCodec } from './JoinRequest.js';
 import { JoinResult, JoinResult_JsonCodec } from './JoinResult.js';
 import { LeaveRequest, LeaveRequest_JsonCodec } from './LeaveRequest.js';
+import { Limits, Limits_JsonCodec } from './Limits.js';
 import { LiveFrame, LiveFrame_JsonCodec } from './LiveFrame.js';
 import { MarkReadRequest, MarkReadRequest_JsonCodec } from './MarkReadRequest.js';
 import { MarkReadResult, MarkReadResult_JsonCodec } from './MarkReadResult.js';
@@ -66,6 +67,7 @@ class DomainBlabberApiV0_2_0JsonCodecs extends AbstractBaboonJsonCodecs {
         this.register(JoinRequest_JsonCodec.BaboonTypeIdentifier, new Lazy<BaboonJsonCodec<unknown>>(() => JoinRequest_JsonCodec.instance as unknown as BaboonJsonCodec<unknown>));
         this.register(JoinResult_JsonCodec.BaboonTypeIdentifier, new Lazy<BaboonJsonCodec<unknown>>(() => JoinResult_JsonCodec.instance as unknown as BaboonJsonCodec<unknown>));
         this.register(LeaveRequest_JsonCodec.BaboonTypeIdentifier, new Lazy<BaboonJsonCodec<unknown>>(() => LeaveRequest_JsonCodec.instance as unknown as BaboonJsonCodec<unknown>));
+        this.register(Limits_JsonCodec.BaboonTypeIdentifier, new Lazy<BaboonJsonCodec<unknown>>(() => Limits_JsonCodec.instance as unknown as BaboonJsonCodec<unknown>));
         this.register(LiveFrame_JsonCodec.BaboonTypeIdentifier, new Lazy<BaboonJsonCodec<unknown>>(() => LiveFrame_JsonCodec.instance as unknown as BaboonJsonCodec<unknown>));
         this.register(MarkReadRequest_JsonCodec.BaboonTypeIdentifier, new Lazy<BaboonJsonCodec<unknown>>(() => MarkReadRequest_JsonCodec.instance as unknown as BaboonJsonCodec<unknown>));
         this.register(MarkReadResult_JsonCodec.BaboonTypeIdentifier, new Lazy<BaboonJsonCodec<unknown>>(() => MarkReadResult_JsonCodec.instance as unknown as BaboonJsonCodec<unknown>));
@@ -126,6 +128,7 @@ class DomainBlabberApiV0_2_0Meta implements BaboonMeta {
         "blabber.api/:#JoinRequest": ['0.2.0'],
         "blabber.api/:#JoinResult": ['0.2.0'],
         "blabber.api/:#LeaveRequest": ['0.2.0'],
+        "blabber.api/:#Limits": ['0.2.0'],
         "blabber.api/:#LiveFrame": ['0.2.0'],
         "blabber.api/:#MarkReadRequest": ['0.2.0'],
         "blabber.api/:#MarkReadResult": ['0.2.0'],
@@ -171,6 +174,7 @@ class DomainBlabberApiV0_2_0Meta implements BaboonMeta {
         "blabber.api/:#JoinRequest": { '0.2.0': 'identical' },
         "blabber.api/:#JoinResult": { '0.2.0': 'identical' },
         "blabber.api/:#LeaveRequest": { '0.2.0': 'identical' },
+        "blabber.api/:#Limits": { '0.2.0': 'identical' },
         "blabber.api/:#LiveFrame": { '0.2.0': 'identical' },
         "blabber.api/:#MarkReadRequest": { '0.2.0': 'identical' },
         "blabber.api/:#MarkReadResult": { '0.2.0': 'identical' },

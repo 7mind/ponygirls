@@ -17,9 +17,9 @@ import { PullRequest } from "@ponygirls/blabber-api/blabber/api/PullRequest.js";
 import { Presence } from "@ponygirls/blabber-api/blabber/api/Presence.js";
 import { SayRequest } from "@ponygirls/blabber-api/blabber/api/SayRequest.js";
 import { SystemEvent } from "@ponygirls/blabber-api/blabber/api/SystemEvent.js";
-import { FAILURE_CODE, type PersonClient } from "../client.ts";
+import { FAILURE_CODE, FAILURE_REASON, type PersonClient } from "../client.ts";
 import {
-  agent, assertTimestamp, attachRequest, joined, never, newest, post, pullNow, pullsOf, pullWaiting, reattach, refusedWith, requireEntry,
+  agent, assertTimestamp, attachRequest, joined, never, newest, post, pullNow, pullsOf, pullWaiting, reattach, refusedBecause, refusedWith, requireEntry,
   rosterOf, say, type Scenario, sessionKey, signIn, unique,
 } from "./world.ts";
 
@@ -72,7 +72,7 @@ export function archiveCases(scenario: Scenario): void {
     const administrator = await signIn(world, "administrator");
     await archive(administrator.client, room, true);
     const archived = async (work: Promise<unknown>): Promise<void> => {
-      assert.equal((await refusedWith(FAILURE_CODE.conflict, work)).detail, ROOM_ARCHIVED);
+      assert.equal((await refusedBecause(FAILURE_CODE.conflict, FAILURE_REASON.roomArchived, work)).detail, ROOM_ARCHIVED);
     };
     await archived(alice.client.attach(attachRequest(room, alice.key, "worker", Accept.Room, undefined), never));
     await archived(world.token("third").attach(attachRequest(room, sessionKey(), "newcomer", Accept.Room, undefined), never));
@@ -92,7 +92,7 @@ export function archiveCases(scenario: Scenario): void {
     await refusedWith(FAILURE_CODE.forbidden, post(alice, room, [], "left in an open room", undefined));
     await archive(administrator.client, room, true);
     for (const work of [post(alice, room, [], "left before", undefined), post(removed, room, [], "removed before", undefined), say(person, room, [], "detached by the archive", undefined)]) {
-      assert.equal((await refusedWith(FAILURE_CODE.conflict, work)).detail, ROOM_ARCHIVED);
+      assert.equal((await refusedBecause(FAILURE_CODE.conflict, FAILURE_REASON.roomArchived, work)).detail, ROOM_ARCHIVED);
     }
   });
 
@@ -127,7 +127,7 @@ export function archiveCases(scenario: Scenario): void {
     const again = await alice.client.post(new PostRequest(room, alice.key, [], "stored before", undefined, requestId), never);
     assert.deepEqual(again.toJSON(), posted.with({ replayed: true }).toJSON());
     for (const work of [post(alice, room, [], "after the archive", undefined), say(person, room, [], "after the archive too", undefined)]) {
-      assert.equal((await refusedWith(FAILURE_CODE.conflict, work)).detail, ROOM_ARCHIVED);
+      assert.equal((await refusedBecause(FAILURE_CODE.conflict, FAILURE_REASON.roomArchived, work)).detail, ROOM_ARCHIVED);
     }
   });
 

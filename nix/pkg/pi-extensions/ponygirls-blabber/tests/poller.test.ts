@@ -17,6 +17,7 @@ import type { PullRequest } from "@ponygirls/blabber-api/blabber/api/PullRequest
 import { PullResult } from "@ponygirls/blabber-api/blabber/api/PullResult.js";
 import { RoomInfo } from "@ponygirls/blabber-api/blabber/api/RoomInfo.js";
 import { RosterResult } from "@ponygirls/blabber-api/blabber/api/RosterResult.js";
+import type { Identity } from "@ponygirls/blabber-api/blabber/api/Identity.js";
 import { VersionInfo } from "@ponygirls/blabber-api/blabber/api/VersionInfo.js";
 import { BlabberFailure, type BlabberClient } from "../src/client.ts";
 import { HttpBlabberClient } from "../src/http-client.ts";
@@ -35,25 +36,28 @@ interface PendingPull {
 }
 
 function failure(code: string, status: number | null, retryAfterMs: number | null): BlabberFailure {
-  return new BlabberFailure(code, `${code} detail`, status, retryAfterMs);
+  return new BlabberFailure(code, `${code} detail`, status, retryAfterMs, null);
 }
 
-const ROOM_INFO = new RoomInfo(ROOM, "", 30, 0, "alice", "2026-11-26T14:00:00Z");
+const ROOM_INFO = new RoomInfo(ROOM, "", 30, 0, "alice", "2026-11-26T14:00:00.000Z", undefined, undefined);
 const AGENT = new AgentInfo("pavel", "build01", "pi", "session-1", "anthropic/claude-opus-5-5", "high");
-const SELF = new Participant("pavel/p-1", "pavel", "p-1", ParticipantKind.Agent, AGENT, "", Presence.Online, Activity.Unknown, Accept.Room, undefined, 0);
+const SELF = new Participant("pavel/p-1", "pavel", "p-1", ParticipantKind.Agent, "", AGENT, "", Presence.Online, Activity.Unknown, Accept.Room, undefined, 0);
 
 /** A client whose pulls the test settles one by one, and whose other calls follow a script. */
 class ScriptedClient implements BlabberClient {
   readonly pulls: PendingPull[] = [];
   readonly calls: string[] = [];
   readonly attachRequests: AttachRequest[] = [];
-  supported: string[] = ["0.1.0"];
+  supported: string[] = ["0.2.0"];
   /** Outcomes of the next attach calls; an empty script succeeds. */
   attachScript: Array<BlabberFailure | null> = [];
 
   async versions(): Promise<VersionInfo> {
     this.calls.push("versions");
-    return new VersionInfo("0.1.0", "0.1.0", this.supported);
+    return new VersionInfo("0.2.0", "0.2.0", this.supported);
+  }
+  async whoami(): Promise<Identity> {
+    throw new Error("the poller does not ask whoami");
   }
   async attach(request: AttachRequest, _signal: AbortSignal): Promise<AttachResult> {
     this.calls.push("attach");
@@ -94,7 +98,7 @@ class ScriptedClient implements BlabberClient {
 }
 
 function message(seq: number, to: string[] = []): Message {
-  return new Message(ROOM, seq, MessageKind.Chat, "alice/a", AGENT, to, `body ${seq}`, undefined, "2026-11-26T14:00:00Z");
+  return new Message(ROOM, seq, MessageKind.Chat, "alice", "alice/a", ParticipantKind.Agent, AGENT, undefined, to, `body ${seq}`, undefined, "2026-11-26T14:00:00.000Z");
 }
 
 interface Harness {
@@ -289,7 +293,7 @@ test("a terminal failure cancels the timers that were armed", async () => {
 });
 
 function messageOf(room: string, seq: number): Message {
-  return new Message(room, seq, MessageKind.Chat, "alice/a", AGENT, [], `body ${seq}`, undefined, "2026-11-26T14:00:00Z");
+  return new Message(room, seq, MessageKind.Chat, "alice", "alice/a", ParticipantKind.Agent, AGENT, undefined, [], `body ${seq}`, undefined, "2026-11-26T14:00:00.000Z");
 }
 
 test("a pull result that does not answer its request is not delivered and does not move the cursor", async () => {
@@ -301,7 +305,8 @@ test("a pull result that does not answer its request is not delivered and does n
     ["messages out of order", new PullResult([messageOf(ROOM, 12), messageOf(ROOM, 11)], 0, 12)],
     ["a repeated message", new PullResult([messageOf(ROOM, 11), messageOf(ROOM, 11)], 0, 11)],
     ["a message beyond next", new PullResult([messageOf(ROOM, 11), messageOf(ROOM, 15)], 0, 12)],
-    ["a cursor that moves backwards", new PullResult([], 0, 9)],
+    ["a head below the cursor with a message", new PullResult([messageOf(ROOM, 11)], 0, 9)],
+    ["a head below the cursor with messages left out", new PullResult([], 2, 9)],
     ["more messages than the limit", new PullResult(Array.from({ length: 21 }, (_unused, index) => messageOf(ROOM, 11 + index)), 0, 31)],
     // A truncated result is the newest `limit` messages: a count of left-out ones without them acknowledges a jump and shows nothing.
     ["messages left out and none returned", new PullResult([], 5, 40)],
@@ -458,7 +463,7 @@ test("a 401 whose body is still being read when the activity changes stops polli
 });
 
 test("failures are classified by code", () => {
-  const of = (code: string): string => classifyFailure({ code, detail: "", retryAfterMs: null });
+  const of = (code: string): string => classifyFailure({ code, detail: "", retryAfterMs: null, reason: null });
   assert.deepEqual(["unauthorized", "forbidden", "version-mismatch", "invalid-credential", "ambiguous-credentials"].map(of), ["stop", "stop", "stop", "stop", "stop"]);
   assert.equal(of("rate-limited"), "rate-limited");
   assert.deepEqual(["network", "unavailable", "invalid-response", "not-found", "bad-envelope", "anything-else"].map(of), ["retry", "retry", "retry", "retry", "retry", "retry"]);
@@ -563,12 +568,26 @@ test("a resumed session checks the version and attaches before its first pull, r
 
 test("a resumed session stops when the server does not support the contract version", async () => {
   const h = harness({ cursor: 0, attach: true });
-  h.client.supported = ["0.2.0"];
+  h.client.supported = ["0.1.0"];
   h.poller.start();
   await settle();
   assert.deepEqual(h.client.calls, ["versions"]);
   assert.deepEqual(h.notices, ["stopped version-mismatch"]);
   assert.deepEqual(h.scheduler.pending(), []);
+});
+
+test("a head below the cursor stops polling with one failure: the cursor is not of this room, and nothing is delivered", async () => {
+  const h = await started({ cursor: 10, attach: false });
+  h.client.answer(new PullResult([], 0, 4));
+  await settle();
+  assert.deepEqual(h.delivered, []);
+  assert.equal(h.poller.cursor, 10, "the cursor is not moved backwards");
+  assert.deepEqual(h.notices, ["stopped cursor-not-of-room"]);
+  const state = h.poller.connection;
+  assert.ok(state.kind === "stopped");
+  assert.equal(state.failure.detail, "the room's head #4 is below this session's position #10");
+  assert.deepEqual(h.scheduler.pending(), [], "no retry is armed");
+  assert.equal(h.client.pulls.length, 1);
 });
 
 test("an empty result that came at once is followed by a pause; one that took its time is not", async () => {

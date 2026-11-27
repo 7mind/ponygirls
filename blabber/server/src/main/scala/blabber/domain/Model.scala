@@ -17,17 +17,32 @@ enum FaultCode(val wire: String) {
   case VersionMismatch extends FaultCode("version-mismatch")
 }
 
+/** The stable reasons of the wire contract (ruling R27): what a client must tell apart among refusals of one code. A
+  * reason is set only where the caller may learn the fact behind it. `actor-mismatch` belongs to browser sessions over
+  * HTTP, which the account unit builds. */
+enum FaultReason(val wire: String) {
+  case DuplicateBody extends FaultReason("duplicate-body")
+  case RoomArchived extends FaultReason("room-archived")
+  case RoomFull extends FaultReason("room-full")
+  case NickTaken extends FaultReason("nick-taken")
+  case SequenceExhausted extends FaultReason("sequence-exhausted")
+  case ReplyAudience extends FaultReason("reply-audience")
+  case RecipientNotActive extends FaultReason("recipient-not-active")
+}
+
 /** A refusal the caller is told about. `message` is a fixed text, possibly with validated domain values (handles,
-  * bounds): never a secret, a message body, SQL or exception text. */
-final case class Fault(code: FaultCode, message: String, retryAfterSeconds: Option[Long]) extends RuntimeException(code.wire) with NoStackTrace
+  * bounds): never a secret, a message body, SQL or exception text. Every conflict has a reason. */
+final case class Fault(code: FaultCode, message: String, retryAfterSeconds: Option[Long], reason: Option[FaultReason])
+  extends RuntimeException(code.wire) with NoStackTrace
 object Fault {
-  def unauthorized: Fault = Fault(FaultCode.Unauthorized, "invalid credentials", None)
-  def forbidden(message: String): Fault = Fault(FaultCode.Forbidden, message, None)
-  def notFound(message: String): Fault = Fault(FaultCode.NotFound, message, None)
-  def invalid(message: String): Fault = Fault(FaultCode.Invalid, message, None)
-  def conflict(message: String): Fault = Fault(FaultCode.Conflict, message, None)
-  def tooLarge(message: String): Fault = Fault(FaultCode.TooLarge, message, None)
-  def rateLimited(retryAfterSeconds: Long): Fault = Fault(FaultCode.RateLimited, "too many posts", Some(retryAfterSeconds))
+  def unauthorized: Fault = Fault(FaultCode.Unauthorized, "invalid credentials", None, None)
+  def forbidden(message: String): Fault = Fault(FaultCode.Forbidden, message, None, None)
+  def notFound(message: String): Fault = Fault(FaultCode.NotFound, message, None, None)
+  def invalid(message: String): Fault = Fault(FaultCode.Invalid, message, None, None)
+  def invalid(message: String, reason: FaultReason): Fault = Fault(FaultCode.Invalid, message, None, Some(reason))
+  def conflict(message: String, reason: FaultReason): Fault = Fault(FaultCode.Conflict, message, None, Some(reason))
+  def tooLarge(message: String): Fault = Fault(FaultCode.TooLarge, message, None, None)
+  def rateLimited(retryAfterSeconds: Long): Fault = Fault(FaultCode.RateLimited, "too many posts", Some(retryAfterSeconds), None)
 }
 
 /** A configuration the service refuses to start with. `message` is fixed text and key names, never a value. */
@@ -45,12 +60,51 @@ enum ParticipantKind { case Agent, Human }
 enum ParticipantState { case Active, Left }
 /** Whose messages a participant admits: every room member, or only sessions of its own owner. */
 enum Accept { case Room, Own }
-enum Activity { case Unknown, Busy, Idle, IdleNoWake, BlockedOnUser }
+/** What an agent's client reports with each pull (ruling R24); a person's is Unknown, as is a session's before its
+  * first pull. */
+enum Activity { case Unknown, Busy, Idle, IdleNoWake, IdleBudgetSpent, IdleHeld, BlockedOnUser }
 enum MessageKind { case Chat, System }
 /** What a System message records. */
 enum SystemEvent { case Topic, Archived, Unarchived }
 enum Presence { case Online, Away, Left }
-enum Outlook { case Busy, Idle, IdleNoWake, BlockedOnUser, Away, NotAccepting, Present }
+object Presence {
+  /** Online: active and, for an agent session, seen within `window` of `now`; for a person, while a live tab's report
+    * stands (ruling R31), within `window` of its latest report: a withdrawn report is Away at once, whatever the last
+    * sight. Away: active and not Online; Left: not active. */
+  def of(participant: Participant, now: Instant, window: FiniteDuration): Presence = {
+    val sight = if (participant.kind == ParticipantKind.Human) participant.reportedAt else participant.lastSeenAt
+    if (!participant.active) Presence.Left
+    else if (sight.exists(seen => !seen.isBefore(now.minusMillis(window.toMillis)))) Presence.Online
+    else Presence.Away
+  }
+}
+enum Outlook { case Busy, Idle, IdleNoWake, BudgetSpent, BudgetRestored, Held, BlockedOnUser, Away, NotAccepting, Present, Unknown }
+object Outlook {
+  /** Rule R25: what the sender of a message (`senderKind`, `senderAccount`) can expect of one recipient when it is posted
+    * at `now`; `addressee`: the message is direct and names the recipient. A person is Present while it is Online by
+    * [[Presence.of]] (a live tab's report stands, R31), otherwise Away. For an agent session the first that applies: NotAccepting (it admits only its own
+    * account and the sender's is another), Away (not seen within the window), then by the activity it last reported;
+    * a spent wake budget is restored only by a direct message to it from its own account's person. */
+  def of(recipient: Participant, now: Instant, presenceWindow: FiniteDuration, senderKind: ParticipantKind, senderAccount: String, addressee: Boolean): Outlook = {
+    val online = Presence.of(recipient, now, presenceWindow) == Presence.Online
+    recipient.kind match {
+      case ParticipantKind.Human => if (online) Outlook.Present else Outlook.Away
+      case ParticipantKind.Agent =>
+        if (!recipient.admits(senderAccount)) Outlook.NotAccepting
+        else if (!online) Outlook.Away
+        else recipient.activity match {
+          case Activity.Busy => Outlook.Busy
+          case Activity.BlockedOnUser => Outlook.BlockedOnUser
+          case Activity.IdleHeld => Outlook.Held
+          case Activity.IdleNoWake => Outlook.IdleNoWake
+          case Activity.Idle => Outlook.Idle
+          case Activity.Unknown => Outlook.Unknown
+          case Activity.IdleBudgetSpent =>
+            if (addressee && senderKind == ParticipantKind.Human && senderAccount == recipient.owner) Outlook.BudgetRestored else Outlook.BudgetSpent
+        }
+    }
+  }
+}
 
 /** How a request was authenticated. A bearer token acts for agent sessions; a browser session for the person. */
 enum CredentialKind { case Bearer, BrowserSession }

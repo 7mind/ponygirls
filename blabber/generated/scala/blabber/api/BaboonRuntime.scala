@@ -49,6 +49,7 @@ package blabber.api {
     register("blabber.api/:#MarkReadRequest", Lazy(MarkReadRequest_JsonCodec))
     register("blabber.api/:#ParticipantKind", Lazy(ParticipantKind_JsonCodec))
     register("blabber.api/:#Ack", Lazy(Ack_JsonCodec))
+    register("blabber.api/:#Limits", Lazy(Limits_JsonCodec))
     register("blabber.api/:#SearchRequest", Lazy(SearchRequest_JsonCodec))
     register("blabber.api/:#MessageKind", Lazy(MessageKind_JsonCodec))
     register("blabber.api/:#LeaveRequest", Lazy(LeaveRequest_JsonCodec))

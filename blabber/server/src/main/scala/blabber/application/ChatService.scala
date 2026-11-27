@@ -43,7 +43,7 @@ final class ChatService(
   signals: RoomSignals,
   limiter: PostLimiter,
   time: TimeSource,
-  limits: Limits,
+  val limits: Limits,
   presenceWindow: FiniteDuration,
   defaultRetentionDays: Int,
   othersDirectAllowed: Boolean,
@@ -55,33 +55,13 @@ final class ChatService(
   /** Stored timestamps keep milliseconds, which PostgreSQL and the wire format both hold exactly. */
   private val clock: IO[Instant] = time.now.map(_.truncatedTo(ChronoUnit.MILLIS))
 
-  /** A person is `Online` while a live tab's report stands, within the window of its latest one (ruling R31); an agent
-    * session within the window of its last sight. */
-  private def presence(participant: Participant, now: Instant): Presence = {
-    val sight = if (participant.kind == ParticipantKind.Human) participant.reportedAt else participant.lastSeenAt
-    if (!participant.active) Presence.Left
-    else if (sight.exists(seen => !seen.isBefore(now.minusMillis(presenceWindow.toMillis)))) Presence.Online
-    else Presence.Away
-  }
+  /** Ruling R31 for a person (its live tabs' report), the presence window for an agent session ([[Presence.of]]). */
+  private def presence(participant: Participant, now: Instant): Presence = Presence.of(participant, now, presenceWindow)
   private def view(now: Instant)(participant: Participant): ParticipantView = ParticipantView(participant, presence(participant, now))
   /** Active participants first, then by handle; participants that left by the same order. */
   private def ordered(participants: Vector[Participant]): Vector[Participant] = participants.sortBy(p => (!p.active, p.owner, p.nick, p.id))
   private def rosterOf(transaction: ChatTransaction, room: String, now: Instant): Vector[ParticipantView] =
     ordered(transaction.participants(room)).map(view(now))
-  /** What a sender of `senderOwner` can expect of a recipient: a person is Present while seen within the presence window;
-    * an agent session reports its activity. */
-  private def outlook(senderOwner: String, recipient: Participant, now: Instant): Outlook = recipient.kind match {
-    case ParticipantKind.Human => if (presence(recipient, now) == Presence.Online) Outlook.Present else Outlook.Away
-    case ParticipantKind.Agent =>
-      if (!recipient.admits(senderOwner)) Outlook.NotAccepting
-      else if (presence(recipient, now) != Presence.Online) Outlook.Away
-      else recipient.activity match {
-        case Activity.Busy => Outlook.Busy
-        case Activity.Idle => Outlook.Idle
-        case Activity.BlockedOnUser => Outlook.BlockedOnUser
-        case Activity.IdleNoWake | Activity.Unknown => Outlook.IdleNoWake
-      }
-  }
 
   /** After a commit that changed `room`: wakes its waiting pulls when the change can matter to them (a message, a
     * participant that ended), then tells the listener. */
@@ -118,7 +98,7 @@ final class ChatService(
         val own = present.find(p => p.owner == caller.accountId && p.sessionKey.contains(command.sessionKey))
         val active = present.filter(_.active)
         if (active.exists(p => p.owner == caller.accountId && p.nick == command.nick && !own.exists(_.id == p.id)))
-          throw Fault.conflict("nick is held by another active session of this account")
+          throw Fault.conflict("nick is held by another active session of this account", FaultReason.NickTaken)
         if (!own.exists(_.active) && active.size >= limits.participantsPerRoom) throw roomFull(limits.participantsPerRoom)
         val topic = command.topic.filter(_ != found.topic)
         if (topic.nonEmpty && found.lastSeq == Int.MaxValue) throw SequenceExhausted
@@ -269,13 +249,14 @@ final class ChatService(
               case PostLimiter.Admission.Admitted(charge) => charged.set(Some(charge))
               case PostLimiter.Admission.RateLimited(retryAfter) => throw Fault.rateLimited(wholeSeconds(retryAfter))
               case PostLimiter.Admission.Saturated(retryAfter) => throw Fault.rateLimited(wholeSeconds(retryAfter))
-              case PostLimiter.Admission.Duplicate => throw Fault.conflict("identical message sent within the duplicate window")
+              case PostLimiter.Admission.Duplicate => throw Fault.conflict("identical message sent within the duplicate window", FaultReason.DuplicateBody)
             }
             val message = Message(room.id, room.lastSeq + 1, MessageKind.Chat, own.owner, Some(Sender(own.id, own.handle.text, own.kind)), own.agent, None,
               recipients.map(r => Recipient(r.id, r.owner, r.handle.text)), body, replyTo, now)
             // A direct message reports its recipients in the order of `to`; a room message every other active participant
             // by handle.
-            val reported = (if (message.direct) recipients else others.sortBy(_.handle.text)).map(r => RecipientOutlook(r.handle.text, outlook(own.owner, r, now)))
+            val reported = (if (message.direct) recipients else others.sortBy(_.handle.text))
+              .map(r => RecipientOutlook(r.handle.text, Outlook.of(r, now, presenceWindow, own.kind, own.owner, addressee = message.direct)))
             transaction.appendMessage(message, Some(requestId), reported)
             worked.set(true)
             (Posted(message.seq, message.createdAt, reported, replayed = false), Some(message.seq))
@@ -307,32 +288,34 @@ final class ChatService(
     check(command.limit >= 1 && command.limit <= limits.pullMaxLimit, s"limit must be 1 to ${limits.pullMaxLimit}")
     check(command.waitMs >= 0 && command.waitMs <= limits.pullMaxWait.toMillis, s"waitMs must be 0 to ${limits.pullMaxWait.toMillis}")
     // `next` is the head of the state the messages were read in: what commits later is neither returned nor passed.
-    val read = clock.flatMap { now =>
+    // The activity is recorded by the first read only, at admission (R34): a later read of a waiting pull must not
+    // replace what a newer pull of the session reported meanwhile.
+    def read(report: Option[Activity]): IO[Pulled] = clock.flatMap { now =>
       store.transaction { transaction =>
         val found = transaction.participantBySession(command.room, caller.accountId, command.sessionKey).filter(_.active).getOrElse(throw NotParticipating)
         // The participant as recorded, which nothing changes before this transaction ends: what it accepts now. The head
         // its acknowledgement was clamped to is the answer's head: a commit after it is neither returned nor passed.
-        val seen = transaction.seen(found.id, command.after, now, command.activity).getOrElse(throw NotParticipating)
+        val seen = transaction.seen(found.id, command.after, now, report).getOrElse(throw NotParticipating)
         val pending = transaction.pending(seen.participant, command.after, seen.head, command.limit).getOrElse(throw NotParticipating)
         Pulled(pending.messages, pending.omitted, pending.head)
       }
     }
-    if (command.waitMs == 0) read
+    if (command.waitMs == 0) read(Some(command.activity))
     else signals.subscribe(command.room).use { subscription =>
       Deferred[IO, Unit].flatMap { expired =>
         // One timer for the whole request: a wake that shows nothing visible waits for the rest of it. At its end the
         // store is read once more: a post that committed in time is returned even when its announcement is late.
         (time.sleep(command.waitMs.millis) *> expired.complete(())).background.surround {
-          def attempt: IO[Pulled] = subscription.arm.flatMap { committed =>
-            read.flatMap { pulled =>
+          def attempt(report: Option[Activity]): IO[Pulled] = subscription.arm.flatMap { committed =>
+            read(report).flatMap { pulled =>
               if (pulled.messages.nonEmpty) IO.pure(pulled)
               else IO.race(committed, expired.get).flatMap {
-                case Left(_) => attempt
-                case Right(_) => read
+                case Left(_) => attempt(None)
+                case Right(_) => read(None)
               }
             }
           }
-          attempt
+          attempt(Some(command.activity))
         }
       }
     }
@@ -480,12 +463,12 @@ object ChatService {
   private val NeedsBrowser = Fault.forbidden("this operation needs a browser session")
   private val NeedsAdministrator = Fault.forbidden("this operation needs an administrator on a browser session")
   private val OthersDirectRefused = Fault.forbidden("direct messages between other accounts are not available to this caller")
-  private val RoomArchived = Fault.conflict("room is archived")
-  private val ReplyBeyondParties = Fault.invalid("a reply to a direct message can only be addressed to its participants")
-  private val SequenceExhausted = Fault.conflict("room sequence is exhausted")
+  private val RoomArchived = Fault.conflict("room is archived", FaultReason.RoomArchived)
+  private val ReplyBeyondParties = Fault.invalid("a reply to a direct message can only be addressed to its participants", FaultReason.ReplyAudience)
+  private val SequenceExhausted = Fault.conflict("room sequence is exhausted", FaultReason.SequenceExhausted)
   private val NoSuchRoom = Fault.notFound("no such room")
   private val NoSuchParticipant = Fault.notFound("no such participant")
-  private def roomFull(limit: Int): Fault = Fault.conflict(s"room has $limit active participants")
+  private def roomFull(limit: Int): Fault = Fault.conflict(s"room has $limit active participants", FaultReason.RoomFull)
 
   private def check(condition: Boolean, message: => String): Unit = if (!condition) throw Fault.invalid(message)
   private def wholeSeconds(wait: Duration): Long = ((wait.toMillis + 999) / 1000).max(1)
@@ -493,6 +476,6 @@ object ChatService {
   private def unknownRecipient(handle: Handle, active: Vector[Participant]): Fault = {
     val handles = active.map(_.handle.text).sorted
     val listed = handles.take(RosterHint).mkString(", ") + (if (handles.size > RosterHint) s" and ${handles.size - RosterHint} more" else "")
-    Fault.invalid(s"no active participant ${handle.text}; active: $listed")
+    Fault.invalid(s"no active participant ${handle.text}; active: $listed", FaultReason.RecipientNotActive)
   }
 }

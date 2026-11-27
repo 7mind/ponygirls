@@ -26,7 +26,7 @@ class Transport {
 
   async call<K extends Operation>(operation: K, credentials: Record<string, string>, request: RequestOf<K>, signal: AbortSignal): Promise<ResultOf<K>> {
     const route = OPERATIONS[operation];
-    if (signal.aborted) throw new BlabberFailure(CLIENT_CODE.aborted, "the request was cancelled", null, null);
+    if (signal.aborted) throw new BlabberFailure(CLIENT_CODE.aborted, "the request was cancelled", null, null, null);
     const headers: Record<string, string> = { Accept: "application/json", [VERSION_HEADER]: PROTOCOL_VERSION, ...credentials };
     let body: string | undefined;
     if (route.request !== null) {
@@ -39,25 +39,25 @@ class Transport {
       response = await this.fetch(`${this.origin}${route.path}`, { method: route.method, headers, body, redirect: "manual", signal });
       text = await response.text();
     } catch (error) {
-      if (signal.aborted) throw new BlabberFailure(CLIENT_CODE.aborted, "the request was cancelled", null, null);
-      throw new BlabberFailure(CLIENT_CODE.network, error instanceof Error ? error.message : String(error), null, null);
+      if (signal.aborted) throw new BlabberFailure(CLIENT_CODE.aborted, "the request was cancelled", null, null, null);
+      throw new BlabberFailure(CLIENT_CODE.network, error instanceof Error ? error.message : String(error), null, null, null);
     }
     if (response.status === 200) {
       try {
         return route.result.decode(CODEC_CONTEXT, JSON.parse(text));
       } catch (error) {
-        throw new BlabberFailure(CLIENT_CODE.invalidResponse, `the response of ${route.path} is not its DTO: ${String(error)}`, response.status, null);
+        throw new BlabberFailure(CLIENT_CODE.invalidResponse, `the response of ${route.path} is not its DTO: ${String(error)}`, response.status, null, null);
       }
     }
     let failure;
     try {
       failure = Failure_JsonCodec.instance.decode(CODEC_CONTEXT, JSON.parse(text));
     } catch {
-      throw new BlabberFailure(CLIENT_CODE.invalidResponse, `status ${response.status} without a Failure body`, response.status, null);
+      throw new BlabberFailure(CLIENT_CODE.invalidResponse, `status ${response.status} without a Failure body`, response.status, null, null);
     }
     const retryAfter = response.headers.get("Retry-After");
     const retryAfterMs = retryAfter !== null && RETRY_AFTER_SECONDS.test(retryAfter) ? Number(retryAfter) * MS_PER_SECOND : null;
-    throw new BlabberFailure(failure.code, failure.message, response.status, retryAfterMs);
+    throw new BlabberFailure(failure.code, failure.message, response.status, retryAfterMs, failure.reason ?? null);
   }
 }
 

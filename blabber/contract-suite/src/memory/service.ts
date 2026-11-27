@@ -1,7 +1,7 @@
 /**
  * A hand-written in-memory Blabber service for contract 0.2.0: a second implementation of the rules of
  * `blabber/models/current.baboon`, of sections 5 and 7 of the design, of the pilot's behaviour (`blabber/README.md`)
- * where 0.2.0 keeps it, and of the contract rulings of sets 1 to 3. The contract suite (`suite/`) keeps it and the server
+ * where 0.2.0 keeps it, and of the contract rulings of sets 1 to 4. The contract suite (`suite/`) keeps it and the server
  * equivalent.
  *
  * Every operation enters through `invoke`: the credential is checked first, then the request, which is copied
@@ -23,6 +23,7 @@ import type { DetachRequest } from "@ponygirls/blabber-api/blabber/api/DetachReq
 import type { HistoryRequest } from "@ponygirls/blabber-api/blabber/api/HistoryRequest.js";
 import { HistoryResult } from "@ponygirls/blabber-api/blabber/api/HistoryResult.js";
 import { Identity } from "@ponygirls/blabber-api/blabber/api/Identity.js";
+import { Limits } from "@ponygirls/blabber-api/blabber/api/Limits.js";
 import type { JoinRequest } from "@ponygirls/blabber-api/blabber/api/JoinRequest.js";
 import { JoinResult } from "@ponygirls/blabber-api/blabber/api/JoinResult.js";
 import type { LeaveRequest } from "@ponygirls/blabber-api/blabber/api/LeaveRequest.js";
@@ -52,7 +53,7 @@ import type { SearchRequest } from "@ponygirls/blabber-api/blabber/api/SearchReq
 import { SearchResult } from "@ponygirls/blabber-api/blabber/api/SearchResult.js";
 import { SystemEvent } from "@ponygirls/blabber-api/blabber/api/SystemEvent.js";
 import { VersionInfo } from "@ponygirls/blabber-api/blabber/api/VersionInfo.js";
-import { BlabberFailure, CLIENT_CODE, FAILURE_CODE, type OthersDirectPolicy, type PersonClient, PROTOCOL_VERSION, type SessionClient } from "../client.ts";
+import { BlabberFailure, CLIENT_CODE, FAILURE_CODE, FAILURE_REASON, type FailureReason, type OthersDirectPolicy, type PersonClient, PROTOCOL_VERSION, type SessionClient } from "../client.ts";
 import { detached, type Operation, OPERATIONS, type RequestOf, type ResultOf } from "../operations.ts";
 import type { ServiceLimits } from "../limits.ts";
 import type { Scheduler } from "./clock.ts";
@@ -77,7 +78,6 @@ const AGENT_OPTIONAL: ReadonlyArray<["username" | "hostname" | "model" | "effort
   ["username", /^[A-Za-z0-9._@-]{0,64}$/], ["hostname", /^[A-Za-z0-9.-]{0,253}$/], ["model", /^[A-Za-z0-9._:/@+-]{0,200}$/], ["effort", /^[a-z0-9-]{0,16}$/],
 ];
 const CONTROL = /\p{Cc}/u;
-const MAX_TEXT_CHARS = 200;
 const HUMAN_NICK = "human";
 const I32_MAX = 2 ** 31 - 1;
 const RATE_WINDOW_MS = 60_000;
@@ -173,7 +173,6 @@ interface Waiter {
   member: Member;
   after: number;
   limit: number;
-  activity: Activity;
   settle(result: PullResult): void;
   fail(error: BlabberFailure): void;
   timer: unknown;
@@ -201,15 +200,20 @@ const BEARER_ONLY: ReadonlySet<Operation> = new Set(["attach", "post", "pull"]);
 const PUBLIC: ReadonlySet<Operation> = new Set(["versions", "health"]);
 
 function failure(code: string, message: string): BlabberFailure {
-  return new BlabberFailure(code, message, null, null);
+  return new BlabberFailure(code, message, null, null, null);
+}
+
+/** A refusal that a client must tell apart (ruling R27). */
+function because(code: string, reason: FailureReason, message: string): BlabberFailure {
+  return new BlabberFailure(code, message, null, null, reason);
 }
 
 function check(condition: boolean, message: string): void {
   if (!condition) throw failure(FAILURE_CODE.invalid, message);
 }
 
-function plainText(text: string): boolean {
-  return [...text].length <= MAX_TEXT_CHARS && !CONTROL.test(text);
+function plainText(text: string, maxChars: number): boolean {
+  return [...text].length <= maxChars && !CONTROL.test(text);
 }
 
 function integerIn(value: number, minimum: number, maximum: number): boolean {
@@ -396,7 +400,7 @@ export class MemoryBlabber {
         if (found === undefined) throw failure(FAILURE_CODE.unauthorized, "unauthorized");
         if (operation !== "whoami") {
           if (credential.actor === undefined || !ACTOR.test(credential.actor)) throw failure(FAILURE_CODE.invalid, "X-Account-Actor is missing or malformed");
-          if (credential.actor !== actorOf(found.account.id)) throw failure(FAILURE_CODE.conflict, "the actor is not the signed-in account");
+          if (credential.actor !== actorOf(found.account.id)) throw because(FAILURE_CODE.conflict, FAILURE_REASON.actorMismatch, "the actor is not the signed-in account");
         }
         if (BEARER_ONLY.has(operation)) throw failure(FAILURE_CODE.forbidden, "this route needs a bearer token");
         return { account: found.account, browser: true, credentialId: found.id };
@@ -496,13 +500,17 @@ export class MemoryBlabber {
   }
 
   private requireCapacity(room: Room): void {
-    if (room.lastSeq >= I32_MAX) throw failure(FAILURE_CODE.conflict, "room sequence is exhausted");
+    if (room.lastSeq >= I32_MAX) throw because(FAILURE_CODE.conflict, FAILURE_REASON.sequenceExhausted, "room sequence is exhausted");
   }
 
-  private requireRoomFor(room: Room, member: Member | undefined): void {
-    if (room.archivedAt !== undefined) throw failure(FAILURE_CODE.conflict, ROOM_ARCHIVED);
+  private requireOpen(room: Room): void {
+    if (room.archivedAt !== undefined) throw because(FAILURE_CODE.conflict, FAILURE_REASON.roomArchived, ROOM_ARCHIVED);
+  }
+
+  /** Room for `member` unless it is active already. */
+  private requireSpace(room: Room, member: Member | undefined): void {
     if ((member === undefined || !member.active) && room.members.filter((candidate) => candidate.active).length >= this.limits.participantsPerRoom) {
-      throw failure(FAILURE_CODE.conflict, `room has ${this.limits.participantsPerRoom} active participants`);
+      throw because(FAILURE_CODE.conflict, FAILURE_REASON.roomFull, `room has ${this.limits.participantsPerRoom} active participants`);
     }
   }
 
@@ -529,7 +537,7 @@ export class MemoryBlabber {
         waiter.fail(failure(FAILURE_CODE.forbidden, "no active participant of this account and session in the room"));
         continue;
       }
-      const answer = this.read(room, waiter.member, waiter.after, waiter.limit, waiter.activity);
+      const answer = this.read(room, waiter.member, waiter.after, waiter.limit, null);
       if (answer.messages.length > 0) {
         this.end(room, waiter);
         waiter.settle(answer);
@@ -557,8 +565,11 @@ export class MemoryBlabber {
 
   private whoami(caller: Caller): Identity {
     const account = caller.account;
+    const limits = this.limits;
     return new Identity(account.id, account.type, account.displayName, caller.credentialId, caller.browser, actorOf(account.id),
-      this.isAdministrator(caller), this.versionInfo());
+      this.isAdministrator(caller), this.versionInfo(),
+      new Limits(limits.bodyBytes, limits.recipients, limits.postsPerMinute, limits.duplicateWindowMs, limits.participantsPerRoom, limits.aboutChars,
+        limits.topicChars, limits.pullMaxLimit, limits.pullMaxWaitMs, limits.historyMaxLimit));
   }
 
   private roomList(caller: Caller): RoomsResult {
@@ -598,16 +609,19 @@ export class MemoryBlabber {
     check(request.sessionKey === `${agent.harness}:${agent.sessionId}`, "sessionKey must be agent.harness, a colon and agent.sessionId");
     check(NICK.test(request.nick), "invalid nick");
     check(request.nick !== HUMAN_NICK, "the nick human is reserved for people");
-    check(plainText(request.about), "about must be at most 200 characters without control characters");
-    check(request.topic === undefined || plainText(request.topic), "topic must be at most 200 characters without control characters");
+    check(plainText(request.about, this.limits.aboutChars), `about must be at most ${this.limits.aboutChars} characters without control characters`);
+    check(request.topic === undefined || plainText(request.topic, this.limits.topicChars),
+      `topic must be at most ${this.limits.topicChars} characters without control characters`);
     const owner = caller.account.id;
     const now = this.scheduler.now();
     const room = this.openRoom(request.room, owner);
     const own = room.members.find((member) => member.kind === ParticipantKind.Agent && member.owner === owner && member.sessionKey === request.sessionKey);
-    this.requireRoomFor(room, own);
+    // The order of the refusals is the server's (ruling R35): archived, the nick, the capacity, then the sequence.
+    this.requireOpen(room);
     if (room.members.some((member) => member.active && member !== own && member.owner === owner && member.nick === request.nick)) {
-      throw failure(FAILURE_CODE.conflict, "nick is held by another active session of this account");
+      throw because(FAILURE_CODE.conflict, FAILURE_REASON.nickTaken, "nick is held by another active session of this account");
     }
+    this.requireSpace(room, own);
     const topic = request.topic !== undefined && request.topic !== room.topic ? request.topic : undefined;
     if (topic !== undefined) this.requireCapacity(room);
     // The cursor of a new participant is the head after its own topic message (ruling R3).
@@ -664,16 +678,26 @@ export class MemoryBlabber {
     return new Ack(true);
   }
 
-  private outlook(sender: Member, recipient: Member): Outlook {
-    if (recipient.kind === ParticipantKind.Human) return this.presence(recipient) === Presence.Online ? Outlook.Present : Outlook.Away;
+  /**
+   * Ruling R25: what `sender` can expect of `recipient`; `addressee`: the message is direct, so it names the recipient.
+   * A person: Present while seen within the presence window. An agent session, the first that applies: NotAccepting,
+   * Away, then by its last reported activity; a spent budget is restored only by a direct message of its own account's
+   * person.
+   */
+  private outlook(recipient: Member, sender: Member, addressee: boolean): Outlook {
+    const online = this.presence(recipient) === Presence.Online;
+    if (recipient.kind === ParticipantKind.Human) return online ? Outlook.Present : Outlook.Away;
     if (recipient.accept === Accept.Own && recipient.owner !== sender.owner) return Outlook.NotAccepting;
-    if (this.presence(recipient) !== Presence.Online) return Outlook.Away;
+    if (!online) return Outlook.Away;
     switch (recipient.activity) {
       case Activity.Busy: return Outlook.Busy;
-      case Activity.Idle: return Outlook.Idle;
       case Activity.BlockedOnUser: return Outlook.BlockedOnUser;
-      case Activity.IdleNoWake:
-      case Activity.Unknown: return Outlook.IdleNoWake;
+      case Activity.IdleHeld: return Outlook.Held;
+      case Activity.IdleNoWake: return Outlook.IdleNoWake;
+      case Activity.Idle: return Outlook.Idle;
+      case Activity.Unknown: return Outlook.Unknown;
+      case Activity.IdleBudgetSpent:
+        return addressee && sender.kind === ParticipantKind.Human && sender.owner === recipient.owner ? Outlook.BudgetRestored : Outlook.BudgetSpent;
     }
   }
 
@@ -695,7 +719,7 @@ export class MemoryBlabber {
   private store(room: Room, sender: Member, to: string[], body: string, replyTo: number | undefined, requestId: string): PostResult {
     const earlier = room.messages.find((stored) => stored.causedBy === sender && stored.requestId === requestId);
     if (earlier !== undefined && earlier.outcome !== undefined) return earlier.outcome.with({ replayed: true });
-    if (room.archivedAt !== undefined) throw failure(FAILURE_CODE.conflict, ROOM_ARCHIVED);
+    if (room.archivedAt !== undefined) throw because(FAILURE_CODE.conflict, FAILURE_REASON.roomArchived, ROOM_ARCHIVED);
     if (!sender.active) throw failure(FAILURE_CODE.forbidden, "no active participant of this account and session in the room");
     const active = room.members.filter((member) => member.active);
     const others = active.filter((member) => member !== sender);
@@ -705,7 +729,7 @@ export class MemoryBlabber {
       if (found === undefined) {
         const handles = active.map(handleOf).sort(byCodePoint);
         const more = handles.length > ROSTER_HINT ? ` and ${handles.length - ROSTER_HINT} more` : "";
-        throw failure(FAILURE_CODE.invalid, `no active participant ${handle}; active: ${handles.slice(0, ROSTER_HINT).join(", ")}${more}`);
+        throw because(FAILURE_CODE.invalid, FAILURE_REASON.recipientNotActive, `no active participant ${handle}; active: ${handles.slice(0, ROSTER_HINT).join(", ")}${more}`);
       }
       return found;
     });
@@ -715,7 +739,7 @@ export class MemoryBlabber {
       // A reply to a direct message reaches no account that did not take part in it (ruling R14).
       if (target.recipients.length > 0) {
         const parties = new Set([target.owner, ...target.recipients.map((recipient) => recipient.owner)]);
-        if (recipients.length === 0 || recipients.some((recipient) => !parties.has(recipient.owner))) throw failure(FAILURE_CODE.invalid, REPLY_TO_DIRECT);
+        if (recipients.length === 0 || recipients.some((recipient) => !parties.has(recipient.owner))) throw because(FAILURE_CODE.invalid, FAILURE_REASON.replyAudience, REPLY_TO_DIRECT);
       }
     }
     this.requireCapacity(room);
@@ -725,13 +749,13 @@ export class MemoryBlabber {
     if (recent.length >= this.limits.postsPerMinute) {
       const oldest = Math.min(...recent.map((entry) => entry.at));
       const seconds = Math.max(1, Math.ceil((oldest + RATE_WINDOW_MS - now) / MS_PER_SECOND));
-      throw new BlabberFailure(FAILURE_CODE.rateLimited, "too many posts", null, seconds * MS_PER_SECOND);
+      throw new BlabberFailure(FAILURE_CODE.rateLimited, "too many posts", null, seconds * MS_PER_SECOND, null);
     }
     if (kept.some((entry) => now - entry.at < this.limits.duplicateWindowMs && entry.body === body)) {
-      throw failure(FAILURE_CODE.conflict, "identical message sent within the duplicate window");
+      throw because(FAILURE_CODE.conflict, FAILURE_REASON.duplicateBody, "identical message sent within the duplicate window");
     }
     const addressed = to.length > 0 ? recipients : [...others].sort((a, b) => byCodePoint(handleOf(a), handleOf(b)));
-    const outlooks = addressed.map((recipient) => new RecipientOutlook(handleOf(recipient), this.outlook(sender, recipient)));
+    const outlooks = addressed.map((recipient) => new RecipientOutlook(handleOf(recipient), this.outlook(recipient, sender, to.length > 0)));
     const stored = this.append(room, MessageKind.Chat, sender, sender.owner, undefined, recipients, body, replyTo);
     const outcome = new PostResult(stored.message.seq, stored.message.createdAt, outlooks, false);
     stored.requestId = requestId;
@@ -757,11 +781,15 @@ export class MemoryBlabber {
     return this.store(room, sender, to, request.body, request.replyTo, request.requestId);
   }
 
-  /** Steps 1 and 2 of the cursor rule of `pull` (design, section 7.3); every read records the participant as seen. */
-  private read(room: Room, member: Member, after: number, limit: number, activity: Activity): PullResult {
+  /**
+   * Steps 1 and 2 of the cursor rule of `pull` (design, section 7.3); every read records the participant as seen. Only
+   * the first read of a pull records the activity it reports (`report`; ruling R34): a later read of a waiting pull
+   * passes null, so that it cannot replace what a newer pull of the session reported meanwhile.
+   */
+  private read(room: Room, member: Member, after: number, limit: number, report: Activity | null): PullResult {
     const head = room.lastSeq;
     member.lastSeenAt = this.scheduler.now();
-    member.activity = activity;
+    if (report !== null) member.activity = report;
     member.mark = Math.max(member.mark, Math.min(after, head));
     const deliverable = room.messages.filter((stored) => stored.message.seq > after && this.deliverable(stored, member));
     const kept = deliverable.slice(Math.max(0, deliverable.length - limit));
@@ -786,7 +814,7 @@ export class MemoryBlabber {
         fail(failure(CLIENT_CODE.aborted, "the request was cancelled"));
       };
       const waiter: Waiter = {
-        member, after: request.after, limit: request.limit, activity: request.activity, timer: null,
+        member, after: request.after, limit: request.limit, timer: null,
         settle: (result) => { signal.removeEventListener("abort", withdraw); settle(result); },
         fail: (error) => { signal.removeEventListener("abort", withdraw); fail(error); },
       };
@@ -795,7 +823,7 @@ export class MemoryBlabber {
         if (!room.waiters.has(waiter)) return;
         this.end(room, waiter);
         if (!member.active) waiter.fail(failure(FAILURE_CODE.forbidden, "no active participant of this account and session in the room"));
-        else waiter.settle(this.read(room, member, request.after, request.limit, request.activity));
+        else waiter.settle(this.read(room, member, request.after, request.limit, null));
       }, request.waitMs);
       room.waiters.add(waiter);
       signal.addEventListener("abort", withdraw, { once: true });
@@ -834,13 +862,15 @@ export class MemoryBlabber {
 
   private join(caller: Caller, request: JoinRequest): JoinResult {
     check(ROOM_ID.test(request.room), "invalid room id");
-    check(plainText(request.about), "about must be at most 200 characters without control characters");
-    check(request.topic === undefined || plainText(request.topic), "topic must be at most 200 characters without control characters");
+    check(plainText(request.about, this.limits.aboutChars), `about must be at most ${this.limits.aboutChars} characters without control characters`);
+    check(request.topic === undefined || plainText(request.topic, this.limits.topicChars),
+      `topic must be at most ${this.limits.topicChars} characters without control characters`);
     const owner = caller.account.id;
     const now = this.scheduler.now();
     const room = this.openRoom(request.room, owner);
     const found = this.person(room, owner);
-    this.requireRoomFor(room, found);
+    this.requireOpen(room);
+    this.requireSpace(room, found);
     const topic = request.topic !== undefined && request.topic !== room.topic ? request.topic : undefined;
     if (topic !== undefined) this.requireCapacity(room);
     const head = room.lastSeq + (topic === undefined ? 0 : 1);

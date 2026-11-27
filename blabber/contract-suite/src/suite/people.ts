@@ -16,10 +16,10 @@ import { ParticipantKind } from "@ponygirls/blabber-api/blabber/api/ParticipantK
 import { Presence } from "@ponygirls/blabber-api/blabber/api/Presence.js";
 import { SayRequest } from "@ponygirls/blabber-api/blabber/api/SayRequest.js";
 import { SystemEvent } from "@ponygirls/blabber-api/blabber/api/SystemEvent.js";
-import { FAILURE_CODE } from "../client.ts";
+import { FAILURE_CODE, FAILURE_REASON } from "../client.ts";
 import {
   agent, attachAgent, attachRequest, bodies, byCodePoint, find, isLeft, join, joined, never, newest, post, presenceOf, pullNow,
-  RATE_WINDOW_MS, refusedWith, requireEntry, rosterOf, say, type Scenario, seqs, signIn, unique,
+  RATE_WINDOW_MS, refusedBecause, refusedWith, requireEntry, rosterOf, say, type Scenario, seqs, signIn, unique,
 } from "./world.ts";
 
 function rowsOfKind(participants: Participant[], kind: ParticipantKind): Participant[] {
@@ -149,7 +149,7 @@ export function peopleCases(scenario: Scenario): void {
     assert.deepEqual(pulled.messages.map((message) => [message.seq, message.kind, message.sender, message.senderKind, message.agent, message.event, message.to, message.body, message.actor]),
       [[toRoom.seq, MessageKind.Chat, carol.handle, ParticipantKind.Human, undefined, undefined, [], "hello, room", carol.identity.userId]]);
     const direct = await say(carol, room, [dave.handle, bob.handle], "to dave and bob's agent", undefined);
-    assert.deepEqual(direct.recipients.map((recipient) => [recipient.handle, recipient.outlook]), [[dave.handle, Outlook.Away], [bob.handle, Outlook.IdleNoWake]]);
+    assert.deepEqual(direct.recipients.map((recipient) => [recipient.handle, recipient.outlook]), [[dave.handle, Outlook.Away], [bob.handle, Outlook.Unknown]]);
     assert.deepEqual(seqs((await pullNow(bob, room, bob.attached.cursor, 20, Activity.Idle)).messages), [toRoom.seq, direct.seq]);
     assert.deepEqual((await pullNow(alice, room, pulled.next, 20, Activity.Idle)).messages, []);
     assert.deepEqual(seqs((await newest(dave.client, room, 20)).messages), [toRoom.seq, direct.seq]);
@@ -161,13 +161,13 @@ export function peopleCases(scenario: Scenario): void {
     const person = await signIn(world, "second");
     await refusedWith(FAILURE_CODE.forbidden, say(person, room, [], "before joining", undefined));
     await refusedWith(FAILURE_CODE.forbidden, say(person, unique("room"), [], "into a room that does not exist", undefined));
-    await refusedWith(FAILURE_CODE.invalid, post(alice, room, [person.handle], "to somebody not here", undefined));
+    await refusedBecause(FAILURE_CODE.invalid, FAILURE_REASON.recipientNotActive, post(alice, room, [person.handle], "to somebody not here", undefined));
     await join(person, room, "");
     const reached = await post(alice, room, [person.handle], "to the person", undefined);
     assert.deepEqual(reached.recipients.map((recipient) => recipient.handle), [person.handle]);
     await person.client.leave(new LeaveRequest(room), never);
     await refusedWith(FAILURE_CODE.forbidden, say(person, room, [], "after leaving", undefined));
-    await refusedWith(FAILURE_CODE.invalid, post(alice, room, [person.handle], "to somebody who left", undefined));
+    await refusedBecause(FAILURE_CODE.invalid, FAILURE_REASON.recipientNotActive, post(alice, room, [person.handle], "to somebody who left", undefined));
   });
 
   scenario("say replays a request id for the person's participant, from any browser of the person, also after leaving", ["browsers"], async (world, room) => {
@@ -202,7 +202,7 @@ export function peopleCases(scenario: Scenario): void {
     await agent(world, "first", room, "watcher");
     const person = await joined(world, "second", room);
     await say(person, room, [], "said once", undefined);
-    await refusedWith(FAILURE_CODE.conflict, say(person, room, [], "said once", undefined));
+    await refusedBecause(FAILURE_CODE.conflict, FAILURE_REASON.duplicateBody, say(person, room, [], "said once", undefined));
     for (let index = 1; index < profile.limits.postsPerMinute; index++) await say(person, room, [], `said ${index}`, undefined);
     const limited = await refusedWith(FAILURE_CODE.rateLimited, say(person, room, [], "beyond the limit", undefined));
     assert.ok(limited.retryAfterMs !== null && limited.retryAfterMs >= 1_000 && limited.retryAfterMs <= RATE_WINDOW_MS, `Retry-After ${limited.retryAfterMs}`);

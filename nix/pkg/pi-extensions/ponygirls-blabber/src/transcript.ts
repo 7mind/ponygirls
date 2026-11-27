@@ -16,8 +16,11 @@ import { AgentInfo } from "@ponygirls/blabber-api/blabber/api/AgentInfo.js";
 import type { Message } from "@ponygirls/blabber-api/blabber/api/Message.js";
 import { MessageKind } from "@ponygirls/blabber-api/blabber/api/MessageKind.js";
 import { Outlook, Outlook_values } from "@ponygirls/blabber-api/blabber/api/Outlook.js";
-import { safeHandle, safeRoom, sanitizeBody, sanitizeLine, UNKNOWN } from "./framing.ts";
+import { ParticipantKind, ParticipantKind_values } from "@ponygirls/blabber-api/blabber/api/ParticipantKind.js";
+import { SystemEvent, SystemEvent_values } from "@ponygirls/blabber-api/blabber/api/SystemEvent.js";
+import { isPersonHandle, safeAccount, safeHandle, safeRoom, sanitizeBody, sanitizeLine, UNKNOWN } from "./framing.ts";
 import { agentSummaryParts } from "./identity.ts";
+import { isOwnUserMessage } from "./policy.ts";
 import { parseBatchDetails, type BatchDetails } from "./state.ts";
 
 export const GLYPH = "💬";
@@ -67,8 +70,18 @@ export interface AgentSnapshot {
 export interface ShownMessage {
   seq: number;
   kind: string;
-  sender: string;
-  agent: AgentSnapshot;
+  /** The account that posted the message or caused the event. */
+  actor: string;
+  /** Null for a System message that no participant of the room caused. */
+  sender: string | null;
+  /** `Agent` or `Human`; null where `sender` is. */
+  senderKind: string | null;
+  /** The sender's self-report; null for a person and where `sender` is. */
+  agent: AgentSnapshot | null;
+  /** The event of a System message; null for Chat. */
+  event: string | null;
+  /** Written by the session's own user (Q210). */
+  ownUser: boolean;
   to: string[];
   /** The body after `sanitizeBody`. */
   text: string;
@@ -84,16 +97,22 @@ export interface BatchPresentation {
   running: boolean;
   /** Why the delivery did not ask for a turn; null when it did. */
   held: Held | null;
+  /** A message of the session's own user in the batch restored the wake budget (Q213). */
+  restored: boolean;
   messages: ShownMessage[];
 }
 
 export type BatchView = BatchDetails & BatchPresentation;
 
-export function shownMessage(message: Message): ShownMessage {
+/** `owner`: the account of the session's confirmed membership. */
+export function shownMessage(message: Message, owner: string | null): ShownMessage {
   const agent = message.agent;
   return {
-    seq: message.seq, kind: message.kind, sender: message.sender,
-    agent: { username: agent.username, hostname: agent.hostname, harness: agent.harness, sessionId: agent.sessionId, model: agent.model, effort: agent.effort },
+    seq: message.seq, kind: message.kind, actor: message.actor, sender: message.sender === undefined ? null : message.sender,
+    senderKind: message.senderKind === undefined ? null : message.senderKind,
+    agent: agent === undefined ? null
+      : { username: agent.username, hostname: agent.hostname, harness: agent.harness, sessionId: agent.sessionId, model: agent.model, effort: agent.effort },
+    event: message.event === undefined ? null : message.event, ownUser: isOwnUserMessage(message, owner),
     to: [...message.to], text: sanitizeBody(message.body), replyTo: message.replyTo === undefined ? null : message.replyTo, createdAt: message.createdAt,
   };
 }
@@ -116,11 +135,14 @@ function parseAgent(value: unknown): AgentSnapshot | null {
 function parseShownMessage(value: unknown): ShownMessage | null {
   const message = row(value);
   if (message === null) return null;
-  const { seq, kind, sender, to, text, replyTo, createdAt } = message;
-  const agent = parseAgent(message.agent);
-  if (!isCount(seq) || !isText(kind) || !KINDS.includes(kind) || !isText(sender) || agent === null || !isText(text) || !isText(createdAt)) return null;
+  const { seq, kind, actor, sender, senderKind, event, ownUser, to, text, replyTo, createdAt } = message;
+  const agent = message.agent === null ? null : parseAgent(message.agent);
+  if (!isCount(seq) || !isText(kind) || !KINDS.includes(kind) || !isText(actor) || !isText(text) || !isText(createdAt) || typeof ownUser !== "boolean") return null;
+  if ((sender !== null && !isText(sender)) || (message.agent !== null && agent === null)) return null;
+  if (senderKind !== null && !ParticipantKind_values.some((candidate) => candidate === senderKind)) return null;
+  if (event !== null && !SystemEvent_values.some((candidate) => candidate === event)) return null;
   if (!Array.isArray(to) || !to.every(isText) || (replyTo !== null && !isCount(replyTo))) return null;
-  return { seq, kind, sender, agent, to: [...to], text, replyTo, createdAt };
+  return { seq, kind, actor, sender, senderKind: senderKind as string | null, agent, event: event as string | null, ownUser, to: [...to], text, replyTo, createdAt };
 }
 
 /** The batch with its presentation fields; null for an entry without them, which keeps Pi's default rendering. */
@@ -128,13 +150,13 @@ export function parseBatchView(details: unknown): BatchView | null {
   const batch = parseBatchDetails(details);
   const value = row(details);
   if (batch === null || value === null) return null;
-  const { self, running, held, messages } = value;
-  if ((self !== null && !isText(self)) || typeof running !== "boolean" || !Array.isArray(messages)) return null;
+  const { self, running, held, restored, messages } = value;
+  if ((self !== null && !isText(self)) || typeof running !== "boolean" || typeof restored !== "boolean" || !Array.isArray(messages)) return null;
   if (held !== null && !HELD_VALUES.some((candidate) => candidate === held)) return null;
   if ((held === null) !== batch.triggered) return null;
   const shown = messages.map(parseShownMessage);
   if (shown.length !== batch.count || shown.length === 0 || shown.some((message) => message === null)) return null;
-  return { ...batch, self, running, held: held as Held | null, messages: shown as ShownMessage[] };
+  return { ...batch, self, running, held: held as Held | null, restored, messages: shown as ShownMessage[] };
 }
 
 // ---- outcome --------------------------------------------------------------------------------
@@ -155,8 +177,17 @@ export const OUTCOME = {
   unsaved: { long: "wake not saved: waits for next run", short: "not saved", state: "error" },
 } as const satisfies Record<string, Outcome>;
 
+/** What the outcome adds when the own user's message restored the wake budget, long and short. */
+export const RESTORED_TEXT = "wake budget restored by your message in the chat room";
+const RESTORED_SHORT = "budget restored";
+
 /** What the delivery did: a batch delivered during a run joins it; an idle one woke the session or says what held it. */
-export function outcomeOf(view: Pick<BatchView, "running" | "triggered" | "held">): Outcome {
+export function outcomeOf(view: Pick<BatchView, "running" | "triggered" | "held" | "restored">): Outcome {
+  const outcome = deliveryOutcome(view);
+  return view.restored ? { ...outcome, long: `${outcome.long} · ${RESTORED_TEXT}`, short: `${outcome.short}, ${RESTORED_SHORT}` } : outcome;
+}
+
+function deliveryOutcome(view: Pick<BatchView, "running" | "triggered" | "held">): Outcome {
   if (view.running) return OUTCOME.joined;
   if (view.triggered) return OUTCOME.woke;
   switch (view.held) {
@@ -266,14 +297,34 @@ function outcomePieces(theme: TranscriptTheme, outcome: Outcome): { long: Piece;
   return { long: piece(theme, color, outcome.long), short: piece(theme, color, outcome.short) };
 }
 
-/** The addressing after the sender: ` → you`, or ` (system)` for a message of the room itself. */
+const EVENT_TEXT: Readonly<Record<string, string>> = {
+  [SystemEvent.Topic]: "set the topic",
+  [SystemEvent.Archived]: "archived the room",
+  [SystemEvent.Unarchived]: "reopened the room",
+};
+
+/** Who caused a System message: its sender, or the account when no participant of the room did. */
+function systemCause(message: ShownMessage): string {
+  return message.sender === null ? `account ${safeAccount(message.actor)}` : safeHandle(message.sender);
+}
+
+/** The name a line starts with: the sender's handle, or `system` for a message of the room itself. */
+function senderName(message: ShownMessage): string {
+  return message.kind === MessageKind.System ? "system" : message.sender === null ? UNKNOWN : safeHandle(message.sender);
+}
+
+/** The addressing after the sender: ` → you`, or `: alice/x set the topic` for a message of the room itself. */
 function addressingPiece(theme: TranscriptTheme, message: ShownMessage, self: string | null): Piece {
-  return piece(theme, "muted", message.kind === MessageKind.System ? " (system)" : ` → ${target(message, self)}`);
+  if (message.kind === MessageKind.System) {
+    const event = message.event === null ? undefined : EVENT_TEXT[message.event];
+    return piece(theme, "muted", `: ${systemCause(message)} ${event === undefined ? "changed the room" : event}`);
+  }
+  return piece(theme, "muted", ` → ${target(message, self)}`);
 }
 
 /** Several messages: the senders in order of their first message, as many whole names as fit and a count of the rest. */
 function sendersDetail(theme: TranscriptTheme, view: BatchView): (columns: number) => string | null {
-  const senders = [...new Set(view.messages.map((message) => safeHandle(message.sender)))];
+  const senders = [...new Set(view.messages.map(senderName))];
   return (columns) => {
     for (let shown = senders.length; shown >= 1; shown--) {
       const rest = senders.length - shown;
@@ -296,7 +347,7 @@ function batchLayouts(view: BatchView, theme: TranscriptTheme, withDetail: boole
   const { long, short } = outcomePieces(theme, outcomeOf(view));
   if (view.messages.length === 1) {
     const message = view.messages[0]!;
-    const sender = piece(theme, "text", safeHandle(message.sender));
+    const sender = piece(theme, "text", senderName(message));
     const core = joinPieces(theme, [room, sender], SEPARATOR);
     const addressed = concat(core, addressingPiece(theme, message, view.self));
     const preview = firstLine(message.text);
@@ -342,6 +393,19 @@ function clock(createdAt: string): string {
   return `${String(time.getHours()).padStart(2, "0")}:${String(time.getMinutes()).padStart(2, "0")}`;
 }
 
+/**
+ * What the expanded header says of the sender after the time: an agent's
+ * self-report, `person` for a person (`person, your account` for the
+ * session's own user), nothing for a message of the room.
+ */
+function senderParts(message: ShownMessage): string[] {
+  if (message.kind === MessageKind.System) return [];
+  if (message.senderKind === ParticipantKind.Human) return [message.ownUser ? "person, your account" : "person"];
+  const agent = message.agent;
+  if (agent === null) return [UNKNOWN];
+  return agentSummaryParts(new AgentInfo(agent.username, agent.hostname, agent.harness, agent.sessionId, agent.model, agent.effort));
+}
+
 /** Before each continuation line of a header: the header's indent and a dot that ties it to the line above. */
 const CONTINUATION = `${" ".repeat(HEADER_INDENT)}· `;
 
@@ -354,7 +418,7 @@ const CONTINUATION = `${" ".repeat(HEADER_INDENT)}· `;
 function messageHeader(theme: TranscriptTheme, message: ShownMessage, self: string | null, width: number): string[] {
   const seq = piece(theme, "muted", `#${message.seq}`);
   const direct = message.to.length > 0 && message.kind !== MessageKind.System ? " (direct)" : "";
-  const sender = concat(piece(theme, "text", safeHandle(message.sender)), addressingPiece(theme, message, self));
+  const sender = concat(piece(theme, "text", senderName(message)), addressingPiece(theme, message, self));
   const facts = [concat(seq, piece(theme, "muted", " "), sender, piece(theme, "muted", direct)), piece(theme, "muted", clock(message.createdAt))];
   if (message.replyTo !== null) facts.push(piece(theme, "muted", `reply to #${message.replyTo}`));
   const indent = " ".repeat(HEADER_INDENT);
@@ -363,7 +427,8 @@ function messageHeader(theme: TranscriptTheme, message: ShownMessage, self: stri
     header = joinPieces(theme, facts.slice(0, shown), SEPARATOR);
     if (HEADER_INDENT + visibleWidth(header.plain) <= width) break;
   }
-  const agent = agentSummaryParts(new AgentInfo(message.agent.username, message.agent.hostname, message.agent.harness, message.agent.sessionId, message.agent.model, message.agent.effort));
+  const agent = senderParts(message);
+  if (agent.length === 0) return [truncateToWidth(`${indent}${header.styled}`, width, "…")];
   const together = `${header.plain}${SEPARATOR}${agent.join(SEPARATOR)}`;
   if (HEADER_INDENT + visibleWidth(together) <= width) {
     return [`${indent}${header.styled}${theme.fg("dim", SEPARATOR)}${theme.fg("muted", agent.join(SEPARATOR))}`];
@@ -447,6 +512,11 @@ const SHORT_OUTLOOK: Readonly<Record<Outlook, string>> = {
   [Outlook.BlockedOnUser]: "blocked on its user",
   [Outlook.Away]: "away",
   [Outlook.NotAccepting]: "does not accept it",
+  [Outlook.Present]: "a person, room open",
+  [Outlook.BudgetSpent]: "idle, budget spent",
+  [Outlook.BudgetRestored]: "budget restored, wakes on it",
+  [Outlook.Held]: "held",
+  [Outlook.Unknown]: "activity not reported",
 };
 const COUNTED_OUTLOOK: Readonly<Record<Outlook, string>> = {
   [Outlook.Busy]: "busy",
@@ -455,8 +525,16 @@ const COUNTED_OUTLOOK: Readonly<Record<Outlook, string>> = {
   [Outlook.BlockedOnUser]: "blocked",
   [Outlook.Away]: "away",
   [Outlook.NotAccepting]: "not accepting",
+  [Outlook.Present]: "room open",
+  [Outlook.BudgetSpent]: "budget spent",
+  [Outlook.BudgetRestored]: "budget restored",
+  [Outlook.Held]: "held",
+  [Outlook.Unknown]: "not reported",
 };
-const OUTLOOK_ORDER: readonly Outlook[] = [Outlook.Busy, Outlook.Idle, Outlook.IdleNoWake, Outlook.BlockedOnUser, Outlook.Away, Outlook.NotAccepting];
+const OUTLOOK_ORDER: readonly Outlook[] = [Outlook.Busy, Outlook.Idle, Outlook.IdleNoWake, Outlook.BlockedOnUser, Outlook.Away, Outlook.NotAccepting, Outlook.Present,
+  Outlook.BudgetSpent, Outlook.BudgetRestored, Outlook.Held, Outlook.Unknown];
+/** A person who does not have the room open. */
+const PERSON_AWAY = "a person, away";
 
 function textArg(args: LooseArgs, name: string): string | null {
   const value = args[name];
@@ -540,17 +618,19 @@ function successEnds(details: unknown): string[] | null {
   if (value === null) return null;
   if (value.action === "send" && isCount(value.seq) && Array.isArray(value.to) && Array.isArray(value.recipients) && typeof value.replayed === "boolean") {
     const outlooks: Outlook[] = [];
+    let personAway = false;
     for (const recipient of value.recipients) {
       const entry = row(recipient);
       const outlook = entry === null ? undefined : Outlook_values.find((candidate) => candidate === entry.outlook);
       if (outlook === undefined) return null;
       outlooks.push(outlook);
+      personAway = outlook === Outlook.Away && entry !== null && isText(entry.handle) && isPersonHandle(entry.handle);
     }
     const seq = `#${value.seq}`;
     const replayed = value.replayed ? " · replayed" : "";
     let facts: string;
     if (value.to.length === 0) facts = outlooks.length === 0 ? "nobody else here" : `${plural(outlooks.length, "other", "others")}: ${counted(outlooks)}`;
-    else if (outlooks.length === 1) facts = SHORT_OUTLOOK[outlooks[0]!];
+    else if (outlooks.length === 1) facts = personAway ? PERSON_AWAY : SHORT_OUTLOOK[outlooks[0]!];
     else facts = `${plural(outlooks.length, "recipient", "recipients")}: ${counted(outlooks)}`;
     return [`${seq} · ${facts}${replayed}`, `${seq}${replayed}`];
   }

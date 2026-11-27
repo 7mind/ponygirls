@@ -6,7 +6,7 @@
 import { SearchMode } from "@ponygirls/blabber-api/blabber/api/SearchMode.js";
 import type { OthersDirectPolicy, PersonClient } from "../client.ts";
 import { httpPersonClient, httpSessionClient, PLAIN_HTTP_COOKIE } from "../http.ts";
-import { PRODUCTION_LIMITS } from "../limits.ts";
+import { PRODUCTION_LIMITS, type ServiceLimits } from "../limits.ts";
 import type { ContractAccount, ContractWorld, PersonAccount, PullObserver, WorldProfile } from "../suite/world.ts";
 import { openHttpBridge } from "./bridge.ts";
 import { ManualScheduler, settle, TEST_EPOCH_MS } from "./clock.ts";
@@ -30,8 +30,25 @@ export function memoryProfile(othersDirect: OthersDirectPolicy): WorldProfile {
   };
 }
 
+/**
+ * The limits of the bridge's service: every limit that `whoami` reports from configuration is distinct from the others
+ * and from its production value, so that a service reporting defaults or one limit for another cannot pass (ruling
+ * R26). The fixed rules (about, topic) and the presence, retention and sweep settings keep their production values.
+ */
+export const DISTINCT_LIMITS: ServiceLimits = Object.freeze({
+  ...PRODUCTION_LIMITS,
+  bodyBytes: 4_096,
+  recipients: 12,
+  participantsPerRoom: 48,
+  postsPerMinute: 25,
+  duplicateWindowMs: 45_000,
+  pullMaxWaitMs: 20_000,
+  pullMaxLimit: 40,
+  historyMaxLimit: 80,
+});
+
 export function bridgeProfile(othersDirect: OthersDirectPolicy): WorldProfile {
-  return { ...memoryProfile(othersDirect), rawHttp: true };
+  return { ...memoryProfile(othersDirect), rawHttp: true, limits: DISTINCT_LIMITS };
 }
 
 /** The service of a contract world: five accounts, no embedding endpoint, direct messages indexed by words. */

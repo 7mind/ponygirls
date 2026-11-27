@@ -62,17 +62,22 @@ function encoded<T>(codec: Codec<T>, value: T): Record<string, unknown> {
   return codec.encode(CODEC_CONTEXT, value) as Record<string, unknown>;
 }
 
+/** A refusal without a reason: the member is present and null (ruling R27). */
 function assertFailure(answer: Answer, code: FailureCode): void {
-  const failure = answer.json as { code?: unknown; message?: unknown };
+  const failure = answer.json as { code?: unknown; message?: unknown; reason?: unknown };
   assert.equal(failure.code, code, JSON.stringify(answer.json));
   assert.equal(typeof failure.message, "string");
+  assert.equal(failure.reason, null, JSON.stringify(answer.json));
   assert.equal(answer.status, FAILURE_STATUS[code]);
 }
 
+/** A refusal with one of the contract's codes, not fixed here, and without a reason (ruling R27 lists none for it). */
 function assertContractFailure(answer: Answer): void {
-  const code = (answer.json as { code?: unknown }).code;
+  const failure = answer.json as { code?: unknown; reason?: unknown };
+  const code = failure.code;
   assert.ok(typeof code === "string" && isFailureCode(code), JSON.stringify(answer.json));
   assert.equal(answer.status, FAILURE_STATUS[code]);
+  assert.equal(failure.reason, null, JSON.stringify(answer.json));
 }
 
 export function wireCases(scenario: Scenario): void {
