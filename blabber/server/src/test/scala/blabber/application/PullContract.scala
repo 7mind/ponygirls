@@ -111,6 +111,23 @@ trait PullContract { self: ContractBase =>
     _ = assertEquals(left, (0, Vector.empty))
   } yield () }
 
+  check("attach and join without a topic, or with the current one, do not wake a waiting pull; a topic that differs does") { world => for {
+    _ <- world.attach(Alice, "pi:a1", "api", topic = Some("plans"))
+    _ <- world.attach(Bob, "pi:b1", "reviewer")
+    before <- world.store.used
+    pull <- world.pull(Bob, "pi:b1", after = 1, waitMs = 20000).start
+    _ <- waiting(world, before.ended, reads = 1)
+    _ <- world.attach(Carol, "pi:c1", "worker")
+    _ <- world.attach(Alice, "pi:a1", "api", topic = Some("plans"))
+    _ <- world.join(CarolPerson)
+    _ <- world.join(AlicePerson, topic = Some("plans"))
+    // Four transactions, and the pull has not read again.
+    _ <- waiting(world, before.ended + 4, reads = 1)
+    _ <- world.join(BobPerson, topic = Some("release"))
+    result <- pull.joinWithNever
+    _ = assertEquals(result.messages.map(m => (m.seq, m.event, m.body)), Vector((2, Some(SystemEvent.Topic), "release")))
+  } yield () }
+
   check("a pull that already has messages does not wait") { world => for {
     _ <- twoParticipants(world)
     _ <- world.post(Alice, "pi:a1", "already here")

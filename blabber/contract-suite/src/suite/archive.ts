@@ -1,7 +1,8 @@
 /**
- * Archiving a room (design, section 5.5; rulings R2, R9, R11, R15): the effect at once, the waiting pulls, what an
- * archived room refuses and still answers, the replay of a request stored before the archive or before a removal,
- * archiving with the value the room already has, and unarchiving.
+ * Archiving a room (design, section 5.5; rulings R2, R9, R11, R15, R18): the effect at once, the waiting pulls, what an
+ * archived room refuses and still answers, what a caller without a participant record of its own learns of it
+ * (nothing), the replay of a request stored before the archive or before a removal, archiving with the value the room
+ * already has, and unarchiving.
  */
 import assert from "node:assert/strict";
 import { Accept } from "@ponygirls/blabber-api/blabber/api/Accept.js";
@@ -12,6 +13,7 @@ import { JoinRequest } from "@ponygirls/blabber-api/blabber/api/JoinRequest.js";
 import { MarkReadRequest } from "@ponygirls/blabber-api/blabber/api/MarkReadRequest.js";
 import { MessageKind } from "@ponygirls/blabber-api/blabber/api/MessageKind.js";
 import { PostRequest } from "@ponygirls/blabber-api/blabber/api/PostRequest.js";
+import { PullRequest } from "@ponygirls/blabber-api/blabber/api/PullRequest.js";
 import { Presence } from "@ponygirls/blabber-api/blabber/api/Presence.js";
 import { SayRequest } from "@ponygirls/blabber-api/blabber/api/SayRequest.js";
 import { SystemEvent } from "@ponygirls/blabber-api/blabber/api/SystemEvent.js";
@@ -90,6 +92,41 @@ export function archiveCases(scenario: Scenario): void {
     await refusedWith(FAILURE_CODE.forbidden, post(alice, room, [], "left in an open room", undefined));
     await archive(administrator.client, room, true);
     for (const work of [post(alice, room, [], "left before", undefined), post(removed, room, [], "removed before", undefined), say(person, room, [], "detached by the archive", undefined)]) {
+      assert.equal((await refusedWith(FAILURE_CODE.conflict, work)).detail, ROOM_ARCHIVED);
+    }
+  });
+
+  scenario("in an archived room a caller without a participant record of its own is forbidden, as in a room that does not exist; one with a record replays first, then conflict", ["browsers"], async (world, room) => {
+    const alice = await agent(world, "first", room, "worker");
+    await agent(world, "third", room, "infra");
+    const person = await joined(world, "first", room);
+    const requestId = unique("request");
+    const posted = await alice.client.post(new PostRequest(room, alice.key, [], "stored before", undefined, requestId), never);
+    const administrator = await signIn(world, "administrator");
+    await archive(administrator.client, room, true);
+    const nowhere = unique("room");
+    /** The refusal in the archived room is the one of a room that does not exist: forbidden, with the same text. */
+    const asIfAbsent = async (request: (id: string) => Promise<unknown>): Promise<void> => {
+      const absent = await refusedWith(FAILURE_CODE.forbidden, request(nowhere));
+      assert.equal((await refusedWith(FAILURE_CODE.forbidden, request(room))).detail, absent.detail);
+    };
+    // No record for that session key: another session of a member account, a session of another account.
+    const sessions = [world.token("first"), world.token("second")];
+    for (const client of sessions) {
+      const key = sessionKey();
+      await asIfAbsent((id) => client.post(new PostRequest(id, key, [], "no record", undefined, unique("request")), never));
+      await asIfAbsent((id) => client.pull(new PullRequest(id, key, 0, 20, 0, Activity.Idle), never));
+    }
+    // No person: an account that never took part, an account with an agent session only.
+    for (const account of ["second", "third"] as const) {
+      const stranger = await signIn(world, account);
+      await asIfAbsent((id) => stranger.client.say(new SayRequest(id, [], "no record", undefined, unique("request")), never));
+      await asIfAbsent((id) => stranger.client.readMark(new MarkReadRequest(id, 1), never));
+    }
+    // A record of its own, ended by the archive: the stored post is replayed, a new message is conflict.
+    const again = await alice.client.post(new PostRequest(room, alice.key, [], "stored before", undefined, requestId), never);
+    assert.deepEqual(again.toJSON(), posted.with({ replayed: true }).toJSON());
+    for (const work of [post(alice, room, [], "after the archive", undefined), say(person, room, [], "after the archive too", undefined)]) {
       assert.equal((await refusedWith(FAILURE_CODE.conflict, work)).detail, ROOM_ARCHIVED);
     }
   });
