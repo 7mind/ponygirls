@@ -91,10 +91,9 @@ final class ChatService(
             transaction.insertParticipant(NewParticipant(found.id, caller.userId, command.nick, caller.kind, command.agent, command.sessionKey,
               command.about, command.accept, head, now))
           case Some(returning) =>
-            val activity = if (returning.active) returning.activity else Activity.Unknown
-            transaction.reattach(returning.id, command.nick, command.agent, command.about, command.accept, activity, now)
-            returning.copy(nick = command.nick, agent = command.agent, about = command.about, accept = command.accept, activity = activity,
-              lastSeenAt = Some(now), state = ParticipantState.Active, leftAt = None)
+            // A participant that left starts without a reported activity. An active one keeps what its pulls report:
+            // a pull holds no room lock, so the row may be newer than `returning`, and the result is the row.
+            transaction.reattach(returning.id, command.nick, command.agent, command.about, command.accept, Option.unless(returning.active)(Activity.Unknown), now)
         }
         topic.foreach { text =>
           transaction.setTopic(found.id, text)
