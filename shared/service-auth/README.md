@@ -1,8 +1,12 @@
 # Shared service accounts
 
 `serviceAuth` owns password verification, opaque browser sessions, issued API
-credentials, and the separately versioned account JSON protocol. It does not own
-service permissions, origins, HTTP admission, database connections or transactions.
+credentials, the separately versioned account JSON protocol, the mechanisms of the
+request boundary (`ponygirls.auth.boundary`), the declared users' account service and
+the http4s account plane (below). Each service owns its policy
+values: allowed hosts and origins, cookie names, which rule variants it selects, and
+the failure codes, messages and statuses of every refusal. It does not own service
+permissions, database connections or transactions.
 `AccountSql` receives the caller's existing `Connection`; initialize once at startup
 and reconcile the complete loaded declarative directory on startup/configuration
 replacement before accepting account operations. Reconciliation persists current
@@ -45,6 +49,182 @@ References to password/hash files are runtime secrets, never Nix-store values.
 - Persistent cookies use 400-day browser retention, refreshed on use. This is not
   a session timeout. Browsers may cap/evict cookies or users may clear them; the
   server cannot guarantee retention of client-side storage indefinitely.
+
+## Request boundary (`ponygirls.auth.boundary`)
+
+HTTP-neutral transport and configuration rules; nothing in the package imports an
+HTTP library. Request-time rules throw `BoundaryRefused(Refusal)`; configuration
+loaders return `Either[ConfigRefusal, A]`. An `OriginPolicy` from `deferred` checks a
+configured origin only when a request check first needs it and then throws
+`ConfigRefused`; one from `load` (or `checked`) has validated every origin. A service maps each refusal to its own
+failure with an exhaustive match, so a refusal added here cannot fall through to a
+generic 503. Refusals and failures never carry a presented secret.
+
+| Mechanism | What the service passes |
+|---|---|
+| `CanonicalOrigin`, `RequestAuthority` | — (canonical `scheme://host[:port]` origins; the authority a `Host` names) |
+| `OriginPolicy.load` or `deferred`, `secureCookie`, `validateTransport`, `csrf`, `accountTransport` | allowed host names, allowed origins, opted-in plain-HTTP origins, `cookieSecure` (build the policy once per configuration value) |
+| `SessionCookie.serialize`, `select` | cookie name, `SecureAttribute` (`Last` or `BeforeMaxAge`), `CookieValue` (`Trimmed` or `Exact`) |
+| `CredentialSelection.resolve` | `SessionCookies` (secure and plain names, value reading), `CredentialAccept` per route, `mutate` |
+| `DeclaredUsers.load` | parsed users (`DeclaredUserConfig`), `DeclaredIdRules` (`Haystack`, `Manure`, `Blabber`), `DigestRead` (`Snapshot` or `PerCheck`), `DigestReader` (`Stream` or `Bounded`) |
+| `ConfiguredTokens` | — (lookup by secret; liveness of a persisted grant by user id, token id and digest; listing with `source: "configured"` and scope `api`; `configures`: whether a secret is any configured token's, enabled owner or not) |
+| `ImperativeConfig.settings` | service name, parsed `accounts` settings, the declared directory, `KeyFilePolicy` (`LiteralStorePrefix` or `NormalizedPath`) |
+
+`OriginPolicy` is the origin model of Haystack: host names admitted on any port,
+an Origin of the request's own security class, a cookie write proven by an allowed
+`Origin` or by `Sec-Fetch-Site: same-origin` without one, and the account plane on
+the exact authority, where an opted-in plain-HTTP origin's GET may prove same origin
+with `X-Account-Request: 1` instead. Services with another origin model keep it and
+use the other mechanisms. Configuration parsing (key names, file layout) stays in the
+service; the loaders take parsed values. Users today: Haystack.
+
+## Account service and account plane
+
+`DeclarativeAccountService[S]` (package `ponygirls.auth`, HTTP-neutral) serves the
+declared users' accounts over an `AccountStorage`: credential resolution (configured
+tokens first, then issued tokens; browser sessions), liveness, password login, the
+operations of the five account endpoints, and the imperative and indexing dispatch.
+`S` is the service's configuration snapshot (`AccountSnapshot`: declared users and
+directory, imperative settings, configured tokens); every account decision reads it
+once through the supplier the service passes, inside the transaction where the
+decision has one, so a reload published meanwhile decides it. Refusals are
+`AccountRefused(AccountRefusal)`; the service maps them. `SharedAccountStorage` is the
+store over the shared tables in the service's `ConnectionTransactions`, with the
+service's retained identities as `IdentityHistory`; owner keys are the user ids.
+
+`AccountPlane[S]` (package `ponygirls.auth.http4s`) serves every request under
+`/api/account/`: the five endpoints, the imperative paths (404 with the master switch
+off) and the indexing paths, behind one boundary (exactly one `Host`, at most one
+`Sec-Fetch-Site`, no query, `OriginPolicy.accountTransport`, bounded JSON bodies) and
+with one reply writer (status, body, `Retry-After`, `Set-Cookie`, then the reply's
+security events). `AccountPlaneSettings` carries the service's choices: its
+transport configuration supplier and origin policy, cookie names and attribute order,
+JSON responses, failure codes and statuses, the audit sink, what ends with a session,
+the client address, its admission and labelling of authenticated requests, the body
+timeout, `Retry-After` on a `503` outside the dispatcher, and what guards a declared
+user's password login before its password is verified (`LoginAdmission`, no default).
+The plane normalises a failure code the protocol does not know to `unavailable` before
+deriving body and status, and every final response carries exactly one
+`Cache-Control: no-store`. Issued and configured tokens carry `AccountScopes.Api`, the
+only scope the shared tables represent; the account read offers exactly it.
+Users today: Haystack.
+
+Three more choices of the service, without defaults:
+
+- `BearerSecretPasswords`. `Accepted`: a password equal to a bearer secret signs in.
+  `Refused`: a password that is the secret of any configured token (whatever its owner's
+  state, whether or not its digest is shared: `ConfiguredTokens.configures`) or of a live
+  issued token is verified as a wrong password is, on the same path and with the same
+  failure (declared logins and every verification of the imperative core). A sign-in is
+  decided without the presented cookie: a wrong or refused one reads and locks no earlier
+  session; once a sign-in succeeded, the earlier session, if still live, ends in a
+  transaction of its own. Offered as a new password (sign-up, redemption, recovery,
+  password change), a bearer secret is `weak-password` (`400`) once the operation's checks
+  that do not depend on the password passed (a taken name stays `username-unavailable`),
+  and the operation's transaction rolls back: nothing kept, no session replaced, nobody
+  signed in.
+- `DeclaredInstallation`. `Reconciled`: the shared check against imperative accounts and
+  the reconciliation. `Own`: the service's installation, for example
+  `SharedAccountStorage.checked(check)`, which runs the service's own rule on its declared
+  ids on the installing connection, under the directory lock, after the shared check and
+  before the reconciliation, so that a refused installation writes nothing.
+- `AccountLifecycle`. `Unobserved`: nothing is told and nothing read for it.
+  `Observed(credentialEnded, accountChanged, log)`: `credentialEnded(id)` for the session
+  (`session-<uuid>`) a sign-out deleted or a sign-in, sign-up, redemption or recovery
+  replaced, and for a revoked issued token (`issued-<uuid>`): the id the committing
+  operation itself deleted or replaced. `accountChanged(id)` for an account whose rights
+  ended or changed: its sessions or tokens revoked in bulk (told through the account, not
+  one by one), disabled or enabled, activated (sign-up, redemption, approval), its
+  password or administrator role changed, its declared entry, administrator flag or
+  configured tokens changed or removed by a reload (a removed or rotated configured
+  token is told as its owner's change: the consumer re-checks that account's
+  credentials), its imperative accounts suspended or restored by the master switch.
+  Delivery: once the commit succeeded, never after a rollback, in a region that cannot
+  be cancelled, and also when releasing the connection afterwards fails (the storage's
+  `afterCommit`; `ConnectionTransactions.jdbc(database)` recognises `JdbcDatabase`'s close
+  failure). Each callback on its own: one that fails is reported to `log` (one line, kind
+  and id, no secret) and changes neither the operation's result nor later
+  notifications. **The callbacks run on the operation's fiber, after its commit: they must
+  be quick and must not block.** No queue. A reload (`reloaded(next, publish)`) installs,
+  then `publish`es its result, then tells; a failing notification does not fail it.
+
+`ImperativeAccounts.administrator` and `ImperativeAccountSql.administrator(c, settings,
+declared, userId)` read an account's effective administrator flag (the rule of the
+authenticated operations) in the caller's transaction.
+
+## A service's own routes (`ServiceCallers`)
+
+`DeclarativeAccountService.identify(select)` resolves a credential as `resolve` does and
+returns an `Identified`: the `Captured` credential, the display name of its directory
+entry and `administrator`, the account's effective flag on a browser session and never
+true for a bearer token. The whole decision — the transport rule and the credential
+selection, the precedence of configured tokens over issued ones, the lookup — is taken
+under one configuration: for a configured token the current one, without waiting; for a
+lookup, the one read inside its transaction's callback, so that a reload published while
+the check waited for a connection decides all of it. `standing(captured)` reads it again (empty once the credential no longer
+authenticates the same authority); a live socket asks it.
+
+`ServiceCallers[S, C]` (package `ponygirls.auth.http4s`) takes the callers of a service's
+own routes. `ServiceCallerSettings` carries the transport values, `RequestAmbiguity`
+(`FirstHostClassCookie`: the first `Host` decides and only the cookie of the request's
+security class makes a bearer ambiguous; `OneHostAnyCookie`: exactly one `Host`, and a
+bearer beside a session cookie of either name, however often it occurs, is
+`AmbiguousCredentials`) and `CallerReads[C]`
+(`CredentialOnly`: `Captured`, exactly the reads of `resolve`; `WithAdministrator`:
+`Identified`, one more read for an imperative account's flag). Per route the service
+passes a `CallerRoute`: `CredentialAccept` (`BearerOrCookie`, or `BearerOnly`, which
+refuses a session cookie before any lookup), `RouteCredential` (`Bearer`,
+`BrowserSession`, `Either`: the other kind is refused after authentication), `mutate` (a
+session cookie needs the same-origin proof of a write) and `ActorRule` (`Required`: a
+browser-session request carries exactly one `X-Account-Actor` naming the session owner).
+`admit` runs before the body, in this order: the ambiguity rule, transport and the one
+credential, its authority, the kind the route serves, the actor. `recheck` runs after the
+body and after every wait: the request still presents the admitted credential and it
+still authenticates the same authority, with what `reads` names read again. `renewed`
+renews a browser session's cookie on the response. Refusals: `BoundaryRefused`,
+`AccountRefused`, and `CallerRefused` (`CredentialKindNotServed`, `ActorRequired`,
+`ActorMismatch`), each mapped by the service. Users today: Haystack
+(`FirstHostClassCookie`, `CredentialOnly`, either credential, no actor; `/mcp`
+`BearerOnly`) and the shared suites' test consumer (`ServiceCallersContract`), which is
+wired the way Blabber's accounts unit will be.
+
+## What a new service passes (Blabber)
+
+Blabber's accounts unit uses the module without code of its own for these mechanisms. Its
+choices, by its contract (`blabber/models/current.baboon`) and design (§4):
+
+```scala
+val storage = new SharedAccountStorage(ConnectionTransactions.jdbc(database), (c, fingerprints) => new ChatIdentityHistory(c, fingerprints))
+val service = new DeclarativeAccountService[BlabberAuth](storage, () => current, runtime, IndexingService.Blabber,
+  indexingPolicy, BearerSecretPasswords.Refused, storage.checked[BlabberAuth](DeclaredIds.check),
+  AccountLifecycle.Observed(credentialEnded = hub.endSession, accountChanged = hub.accountChanged, log = line => log(line)))  // ids, not secrets
+val reload = service.reloaded(load, result => IO(published.set(result)))  // published first, told afterwards
+val plane = new AccountPlane[BlabberAuth](service, AccountPlaneSettings(/* its responses, codes, statuses, audit */
+  endSession = _ => IO.unit,  // keyed by the session secret; Blabber's hub is told by credential id above
+  loginAdmission = LoginAdmission.Guarded(perClientAddressLimit), /* ... */))
+val callers = new ServiceCallers[BlabberAuth, Identified](service, ServiceCallerSettings(_.originPolicy,
+  SessionCookies("__Host-blabber", "blabber-dev", CookieValue.Trimmed), SecureAttribute.Last,
+  RequestAmbiguity.OneHostAnyCookie, CallerReads.WithAdministrator))
+val attach = CallerRoute(CredentialAccept.BearerOrCookie, RouteCredential.Bearer, mutate = true, ActorRule.Required)
+val say = CallerRoute(CredentialAccept.BearerOrCookie, RouteCredential.BrowserSession, mutate = true, ActorRule.Required)
+val history = CallerRoute(CredentialAccept.BearerOrCookie, RouteCredential.Either, mutate = true, ActorRule.Required)
+val whoami = CallerRoute(CredentialAccept.BearerOrCookie, RouteCredential.Either, mutate = false, ActorRule.NotRequired)
+```
+
+Declared users load with `DeclaredIdRules.Blabber`. `CallerRefused(ActorMismatch)` is its
+`conflict` with reason `actor-mismatch`, `ActorRequired` its `invalid`,
+`CredentialKindNotServed` its `forbidden`. Its reload loop publishes a failed reload as
+Haystack's does (the supplier then throws the failure, and every decision fails closed);
+`reloaded` publishes through the function it is given, before it tells.
+
+**Login admission.** `LoginAdmission` has no default, and `Unguarded` is a value a service
+has to write out (Haystack does, stating that it never limited declared logins). Blabber
+passes `Guarded` with a per-client-address limit of password-login attempts (design
+§4.6); the shared limit for that is the later fix 1. Blabber's contract requires
+`Retry-After` on every `429`. A `429` that a guard raises does not carry it: the plane's
+login path adds `Retry-After` only to a dispatcher reply. Until fix 1, a guard a service
+builds (for example over `AttemptLimiter`) answers a `429` without `Retry-After`, which
+does not meet that contract.
 
 ## Account HTTP protocol v1
 

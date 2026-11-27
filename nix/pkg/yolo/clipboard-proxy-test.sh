@@ -18,7 +18,76 @@ SCHEDULING_TOLERANCE_SECONDS=5
 FAILURES=0
 TESTS_RUN=0
 WORKDIR="$(mktemp -d)"
-trap 'rm -rf "$WORKDIR"; [[ -n "${BROKER_PID:-}" ]] && kill "$BROKER_PID" 2>/dev/null || true' EXIT
+
+# Background helpers (brokers, a fake server) run under holders. A holder is a
+# coprocess started with job control, so it leads a new process group; it starts
+# its helper in that group and lives until the helper is ended, so the group is
+# never empty and its id cannot pass to another process meanwhile. The holder
+# waits on its coprocess input, whose writing end bash gives only to this shell
+# (close-on-exec, closed in subshells other than command substitutions). When
+# that end closes -- end_helper, cleanup, or this shell dying in any way -- the
+# holder ends its own group: TERM, a bounded wait for the helper, then KILL.
+# The suite never signals a process or group id that it recorded.
+HELPER_TERM_GRACE_SECONDS=2
+declare -A HELPER_END_FD=()
+declare -A HELPER_HOLDER_PID=()
+
+# Several holders run at once; bash keeps several coprocesses from 5.3 on.
+if (( BASH_VERSINFO[0] < 5 || (BASH_VERSINFO[0] == 5 && BASH_VERSINFO[1] < 3) )); then
+  echo "FAIL: this suite needs bash >= 5.3, running $BASH_VERSION" >&2
+  exit 1
+fi
+
+# hold_helper REPORT CMD...: the holder's body. fd 0 is the coprocess input; fd 3
+# and 4 are the caller's stdin and stdout, which CMD gets. The holder reports
+# CMD's process id in REPORT for test cases that check the helper itself.
+hold_helper() {
+  local report="$1"
+  shift
+  trap ':' TERM
+  "$@" 0<&3 1>&4 3<&- 4>&- &
+  printf '%s\n' "$!" > "$report.tmp" && mv "$report.tmp" "$report"
+  read -r _
+  kill -TERM 0
+  sleep "$HELPER_TERM_GRACE_SECONDS" &
+  wait -n
+  kill -KILL 0
+}
+
+# start_helper NAME CMD...: run CMD in the background under a holder; its
+# process id is reported in $WORKDIR/NAME.pid.
+start_helper() {
+  local name="$1"
+  shift
+  set -m
+  { coproc HOLDER { hold_helper "$WORKDIR/$name.pid" "$@"; }; } 3<&0 4>&1
+  set +m
+  HELPER_END_FD[$name]=${HOLDER[1]}
+  HELPER_HOLDER_PID[$name]=$HOLDER_PID
+}
+
+# end_helper NAME: close the holder's input and reap the holder, which has ended
+# its group by then.
+end_helper() {
+  local name="$1" fd="${HELPER_END_FD[$1]}"
+  exec {fd}>&-
+  wait "${HELPER_HOLDER_PID[$name]}" 2>/dev/null
+  unset "HELPER_END_FD[$name]" "HELPER_HOLDER_PID[$name]"
+}
+
+# cleanup is not interrupted by a further INT or TERM.
+cleanup() {
+  local status=$? name
+  trap '' INT TERM
+  for name in "${!HELPER_END_FD[@]}"; do
+    end_helper "$name"
+  done
+  rm -rf "$WORKDIR"
+  exit "$status"
+}
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
 assert_eq() {
   local desc="$1" expected="$2" actual="$3"
@@ -52,6 +121,22 @@ assert_fail() {
   TESTS_RUN=$((TESTS_RUN + 1))
   if [[ "$status" -eq 0 ]]; then
     echo "FAIL: $desc -- expected non-zero exit"
+    FAILURES=$((FAILURES + 1))
+  fi
+}
+
+# assert_diagnostic_bound DESC TEXT: TEXT is at most DIAGNOSTIC_MAX_BYTES bytes.
+# The byte count runs on its own, so a failed count fails the case.
+assert_diagnostic_bound() {
+  local desc="$1" text="$2" bytes status
+  TESTS_RUN=$((TESTS_RUN + 1))
+  bytes="$(set -o pipefail; printf '%s' "$text" | wc -c)"
+  status=$?
+  if [[ $status -ne 0 || -z "$bytes" ]]; then
+    echo "FAIL: $desc -- byte count failed (exit $status)"
+    FAILURES=$((FAILURES + 1))
+  elif [[ $bytes -gt $DIAGNOSTIC_MAX_BYTES ]]; then
+    echo "FAIL: $desc exceeds its bound (> $DIAGNOSTIC_MAX_BYTES bytes)"
     FAILURES=$((FAILURES + 1))
   fi
 }
@@ -153,29 +238,34 @@ assert_last_argv() {
 ANNOUNCE_STATE="$WORKDIR/announce-state"
 mkdir -p "$ANNOUNCE_STATE"
 printf 'announce-buffer' > "$ANNOUNCE_STATE/buffer"
-# broker_startup_stderr NAME [broker flags...]: stderr of a broker that served one request.
-broker_startup_stderr() {
-  local name="$1" pid
+# serve_one_request NAME [broker flags...]: a broker serves one request and is
+# ended; STARTUP_STDERR is set to its stderr. It runs in this shell, not in a
+# command substitution, so cleanup on any way out knows the broker.
+serve_one_request() {
+  local name="$1"
   shift
-  FAKE_TMUX_STATE="$ANNOUNCE_STATE" "$PROXY" broker \
+  FAKE_TMUX_STATE="$ANNOUNCE_STATE" start_helper "$name" "$PROXY" broker \
     --listen "$WORKDIR/$name.sock" \
     --tmux-socket /tmp/does-not-need-to-exist.sock \
-    --tmux "$FAKE_TMUX" "$@" 2> "$WORKDIR/$name.err" &
-  pid=$!
+    --tmux "$FAKE_TMUX" "$@" 2> "$WORKDIR/$name.err"
   for _ in $(seq 1 50); do
     [[ -S "$WORKDIR/$name.sock" ]] && break
     sleep 0.05
   done
   YOLO_CLIPBOARD_SOCK="$WORKDIR/$name.sock" "$PROXY" client get > "$WORKDIR/$name.out" 2>/dev/null
-  kill "$pid" 2>/dev/null
-  wait "$pid" 2>/dev/null
-  cat "$WORKDIR/$name.err"
+  end_helper "$name"
+  if ! STARTUP_STDERR="$(cat "$WORKDIR/$name.err")"; then
+    echo "FAIL: stderr of the $name broker is unreadable"
+    exit 1
+  fi
 }
-assert_eq "broker prints nothing on startup by default" "" "$(broker_startup_stderr quiet)"
+serve_one_request quiet
+assert_eq "broker prints nothing on startup by default" "" "$STARTUP_STDERR"
 assert_eq "silent broker served its request" "announce-buffer" "$(cat "$WORKDIR/quiet.out")"
+serve_one_request traced --trace
 assert_eq "broker --trace announces its socket" \
   "yolo-clipboard-proxy broker: listening on $WORKDIR/traced.sock (tmux socket /tmp/does-not-need-to-exist.sock)" \
-  "$(broker_startup_stderr traced --trace)"
+  "$STARTUP_STDERR"
 assert_eq "announcing broker served its request" "announce-buffer" "$(cat "$WORKDIR/traced.out")"
 ERR="$("$PROXY" broker --listen "$WORKDIR/unconfigured.sock" 2>&1)"
 assert_fail "broker without a tmux socket fails" "$?"
@@ -186,11 +276,10 @@ mkdir -p "$SOCK_DIR"
 chmod 700 "$SOCK_DIR"
 SOCK="$SOCK_DIR/sock"
 
-"$PROXY" broker \
+start_helper broker "$PROXY" broker \
   --listen "$SOCK" \
   --tmux-socket /tmp/does-not-need-to-exist.sock \
-  --tmux "$FAKE_TMUX" &
-BROKER_PID=$!
+  --tmux "$FAKE_TMUX"
 
 for _ in $(seq 1 50); do
   [[ -S "$SOCK" ]] && break
@@ -395,12 +484,7 @@ ERR="$("$PROXY" client get 2>&1)"
 ST=$?
 assert_fail "limit-plus-one adapter stdout rejected" "$ST"
 assert_contains "stdout overflow is attributed by the broker" "$ERR" "stdout exceeds the"
-TESTS_RUN=$((TESTS_RUN + 1))
-diag="${ERR#yolo-clipboard-proxy client: }"
-if [[ $(printf '%s' "$diag" | wc -c) -gt $DIAGNOSTIC_MAX_BYTES ]]; then
-  echo "FAIL: stdout-overflow diagnostic exceeds its bound (> $DIAGNOSTIC_MAX_BYTES bytes)"
-  FAILURES=$((FAILURES + 1))
-fi
+assert_diagnostic_bound "stdout-overflow diagnostic" "${ERR#yolo-clipboard-proxy client: }"
 
 # Oversized adapter stderr on failure: the diagnostic stays within its bound.
 printf 'big-stderr-fail\n' > "$FAKE_STATE/mode"
@@ -409,12 +493,7 @@ ERR="$(printf 'x' | "$PROXY" client set 2>&1)"
 ST=$?
 assert_fail "adapter failure surfaces" "$ST"
 assert_contains "adapter failure keeps the broker diagnostic form" "$ERR" "failed (status"
-TESTS_RUN=$((TESTS_RUN + 1))
-diag="${ERR#yolo-clipboard-proxy client: }"
-if [[ $(printf '%s' "$diag" | wc -c) -gt $DIAGNOSTIC_MAX_BYTES ]]; then
-  echo "FAIL: adapter-failure diagnostic exceeds its bound (> $DIAGNOSTIC_MAX_BYTES bytes)"
-  FAILURES=$((FAILURES + 1))
-fi
+assert_diagnostic_bound "adapter-failure diagnostic" "${ERR#yolo-clipboard-proxy client: }"
 
 # stderr filled beyond pipe capacity before the child consumes stdin:
 # concurrent pumping must avoid the pipe deadlock.
@@ -443,16 +522,12 @@ if [[ $elapsed -gt $((ADAPTER_DEADLINE_SECONDS + SCHEDULING_TOLERANCE_SECONDS)) 
   echo "FAIL: hanging adapter was not killed within deadline+tolerance (${elapsed}s > $((ADAPTER_DEADLINE_SECONDS + SCHEDULING_TOLERANCE_SECONDS))s)"
   FAILURES=$((FAILURES + 1))
 fi
-TESTS_RUN=$((TESTS_RUN + 1))
-diag="${ERR#yolo-clipboard-proxy client: }"
-if [[ $(printf '%s' "$diag" | wc -c) -gt $DIAGNOSTIC_MAX_BYTES ]]; then
-  echo "FAIL: hang diagnostic exceeds its bound (> $DIAGNOSTIC_MAX_BYTES bytes)"
-  FAILURES=$((FAILURES + 1))
-fi
+assert_diagnostic_bound "hang diagnostic" "${ERR#yolo-clipboard-proxy client: }"
 
 # The broker stays available: the next valid request succeeds.
+# The hanging adapter's grandchild stays in the broker's process group and
+# ends with it at cleanup.
 printf 'normal\n' > "$FAKE_STATE/mode"
-pkill -f 'sleep 3600' 2>/dev/null || true
 printf 'after-hang' | "$PROXY" client set
 ST=$?
 assert_ok "broker serves the next valid request after overflow and hang" "$ST"
@@ -462,7 +537,7 @@ assert_eq "next request round-trips" "after-hang" "$GOT"
 # --- Malformed responses (client side): garbage tags and oversized frames
 # are rejected; the strict adapter is not involved at all.
 BOGUS_SOCK="$WORKDIR/bogus.sock"
-"$_python_path" - "$BOGUS_SOCK" <<'PY' &
+start_helper bogus "$_python_path" - "$BOGUS_SOCK" <<'PY'
 import socket
 import struct
 import sys
@@ -475,7 +550,6 @@ for reply in (bytes([77]), bytes([2]) + struct.pack("<I", 1048577), bytes([1]) +
     conn.sendall(reply)
     conn.close()
 PY
-BOGUS_PID=$!
 for _ in $(seq 1 50); do [[ -S "$BOGUS_SOCK" ]] && break; sleep 0.05; done
 YOLO_CLIPBOARD_SOCK="$BOGUS_SOCK" "$PROXY" client get >/dev/null 2>&1
 ST1=$?
@@ -483,12 +557,16 @@ YOLO_CLIPBOARD_SOCK="$BOGUS_SOCK" "$PROXY" client get >/dev/null 2>&1
 ST2=$?
 YOLO_CLIPBOARD_SOCK="$BOGUS_SOCK" "$PROXY" client get >/dev/null 2>&1
 ST3=$?
-wait "$BOGUS_PID" 2>/dev/null || true
+end_helper bogus
 assert_fail "garbage response tag rejected" "$ST1"
 assert_fail "oversized DATA frame rejected" "$ST2"
 assert_fail "oversized ERR frame rejected" "$ST3"
 
-# Broker must still be alive after everything
+# Broker must still be alive after everything; its holder reported its process id.
+if ! BROKER_PID="$(cat "$WORKDIR/broker.pid")"; then
+  echo "FAIL: the broker's holder reported no process id"
+  exit 1
+fi
 kill -0 "$BROKER_PID" 2>/dev/null
 assert_ok "broker still running" "$?"
 
