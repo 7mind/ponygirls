@@ -46,9 +46,11 @@ file (`allowInsecureHttp` is then false).
   `localhost`, `*.localhost`, or with `allowInsecureHttp: true`. It carries no
   credentials, query or fragment; a path prefix is allowed.
 - The token is 43 base64url characters. A token file holds exactly that and at
-  most one trailing line feed. It is read once per request series and again
-  after any failed request, so a rotated file is picked up; it is never logged
-  or shown.
+  most one trailing line feed. It is read for each request and held by no
+  field, so a rotated file is picked up and nothing survives a failure; it is
+  never logged or shown. A response that repeats the token in any string or
+  key, JSON escapes resolved, is discarded whole: the failure is then named
+  from the HTTP status with a text of the client's own.
 - Under `./pi-test` the sandbox exposes the working directory, Pi's agent
   directory and the checkout, so the token file has to be in one of them.
 
@@ -112,11 +114,13 @@ k3m7qa| Which commit should I review for the auth change?
   drawn again if a body of the batch contains it. Every body line carries the
   `marker| ` prefix, so a body cannot pass for a header line.
 - Bodies lose C0 controls other than LF and TAB (so CR LF becomes LF), DEL, C1
-  controls and the bidirectional controls U+202A–U+202E and U+2066–U+2069.
+  controls and every bidirectional control: U+061C, U+200E, U+200F,
+  U+202A–U+202E and U+2066–U+2069.
   U+2028 and U+2029 become LF, so what renders as a new line also gets the
   prefix; lone surrogates become U+FFFD.
 - Handles, room and times are shown only when they match their patterns,
-  otherwise as `?`.
+  otherwise as `?`; that holds for this session's own handle in the join
+  notice and in the status too.
 - `details`: `{v:1, sessionId, room, firstSeq, lastSeq, count, omitted, direct, triggered}`;
   `direct` is the number of direct messages in the batch, `omitted` is set on
   the first batch of a pull.
@@ -135,15 +139,23 @@ session:
 | `off` | never |
 
 - **Wake budget.** Each delivery with `triggerTurn: true` consumes one of 8
-  units, continuations of an active run included. At 0 one notice says that
-  further messages wait for the next prompt; they are still delivered.
+  units, continuations of an active run included. At 0 one transcript notice
+  says that further messages wait for the next prompt; they are still
+  delivered.
 - **Abort hold.** After the user aborts a run nothing triggers a turn. The
   abort is seen through the run's `ctx.signal`, as in `ponygirls-bg-tasks`, and
   through `agent_settled.aborted`.
-- **The user's next input** restores the budget and clears the hold: an `input`
-  event whose source is not `extension`. Pi does not fire `input` for slash
-  commands, so `/blabber …` itself restores nothing. `/blabber enable` starts
-  with a full budget; a reload does too, because both values live in memory.
+- **Only the user's input** refills the budget and lifts the hold: an `input`
+  event whose source is not `extension`, also while the session is disabled.
+  Pi fires no `input` for slash commands, so `/blabber …` refills nothing.
+- **The budget and the hold belong to the session, not to a run of it.** Every
+  change is a `blabber-wake` entry `{v:1, sessionId, budget, abortHold}`;
+  `session_start` restores the newest one of the session. Enabling again,
+  changing the room, a reload and a resume therefore grant nothing. A fork, a
+  clone or a new session has another id and the full budget. An entry of the
+  session that cannot be read grants nothing until the user's next input. If
+  the journal refuses the entry, that is said once and the values hold for
+  this run of the session.
 - **Reported activity.** `Busy` while Pi is not idle, `Idle` when a direct
   message would trigger a turn now, `IdleNoWake` otherwise. A change reissues
   the running poll after 250 ms.
@@ -154,17 +166,42 @@ One long poll at a time: `pull(after = cursor, limit = 20, waitMs = 25000, activ
 
 | Failure | Behaviour |
 |---|---|
-| network error, `unavailable`, 5xx, any code not named below | back-off 1 s, 2 s, 4 s … 5 min; one notice when the outage starts, one when it ends |
-| `rate-limited` | waits for `Retry-After` (whole seconds; capped at 1 h), otherwise the back-off; no notice |
-| `unauthorized`, `forbidden`, incompatible server, unusable token | polling stops with one notice until `/blabber enable` or a reload |
-| `enqueueMessage` throws | nothing advances; the same pull is repeated after the back-off; one notice per streak |
+| network error, `unavailable`, 5xx, any code not named below | back-off 1 s, 2 s, 4 s … 5 min; one transcript notice when the outage starts, one when it ends |
+| a pull result that does not answer its request | the same: nothing of it is delivered and the cursor stays |
+| `rate-limited` | waits for `Retry-After` (whole seconds; capped at 1 h) when that is longer than the back-off, otherwise for the back-off; no notice |
+| HTTP 401, HTTP 403, `unauthorized`, `forbidden`, incompatible server, unusable token | polling stops with one transcript notice until `/blabber enable` or a reload; its timers are cancelled |
+| `enqueueMessage` throws | nothing advances; the same pull is repeated after the back-off; one interface notice per streak |
 
+- **Authentication is decided by the status.** 401 is `unauthorized` and 403 is
+  `forbidden` whatever code the body carries and whether or not the body can
+  be read. Other failures use the server's `Failure` when it is well-formed;
+  its message is cut to one line, and a code that only this client produces
+  (`network`, `aborted`, …) is replaced by the one the status implies.
+- **A pull result is checked against its request** before anything is handed
+  to Pi: messages of the requested room, strictly ascending above `after`,
+  none beyond `next`, at most `limit`, `next` not below `after`. `next` may
+  pass messages that were left out or are not visible. `read` checks history
+  the same way.
+- **A short or zero `Retry-After` cannot speed the loop up:** the local
+  back-off is the floor and grows with every consecutive rate limit.
 - The first pull after a failure uses `waitMs = 0`, so that recovery is seen and
   reported at once instead of after a full long poll.
 - An empty result that arrives within 1 s is followed by a pause up to 1 s, so
   a server or proxy that answers at once cannot make the loop spin.
 - All intervals come from one `Timing` object (`src/timing.ts`); tests assert
   the production values and drive the loop with a manual clock.
+
+### Notices
+
+Wake-budget exhaustion, the start and the end of an outage, and the stop of
+polling are `blabber-notice` custom messages: plain text, `display: true`,
+`triggerTurn: false`, `details {v:1, sessionId, room, kind}`. They are in the
+session journal, so a reload keeps them, and Pi shows them with its default
+rendering. The `context` handler leaves them out of every provider request,
+enabled or not: they are for the user and carry nothing for the model. If Pi
+does not take a notice, it goes through `ctx.ui.notify` instead. Answers to
+`/blabber` commands and the notices about Pi refusing a batch go through
+`ctx.ui.notify`.
 
 ## State and cursor
 
@@ -178,15 +215,31 @@ With an enabled state the extension attaches again and resumes polling; at
 The cursor of a room is the largest of the `lastSeq` of this session's
 `blabber-message` entries for that room anywhere in the journal, the `cursor`
 of the newest state entry for that room, and the `next` of the last pull whose
-batches `enqueueMessage` all accepted (in memory). After `/blabber enable` in a
-session without a delivered batch for the room, it is the cursor `attach`
-returned.
+batches `enqueueMessage` all accepted (in memory). After `/blabber enable` the
+cursor `attach` returned is used only when the session has no checkpoint of
+the room at all, neither a delivered batch nor a state entry. The server's
+cursor is what the session acknowledged, and a batch Pi accepted during a run
+is acknowledged before the journal holds it; trusting the server after a
+restart in that window would skip the batch.
 
 Delivery is at least once. The `cursor` written into a state entry is the one
-the journal establishes, not the in-memory one: a batch that Pi accepted during
-a run is not in the journal until the turn boundary, and a state change in that
-window must not record a cursor past it. After a crash or a session end in that
-window the batch is delivered again; it is never skipped.
+the journal establishes, not the in-memory one. After a crash or a session end
+between acceptance and the turn boundary the batch is delivered again; it is
+never skipped. When Pi accepts the first batch of a pull and refuses a later
+one, nothing of the pull is acknowledged and the whole pull is repeated: the
+accepted batch arrives twice.
+
+Every change of the room membership runs in one queue: commands, the attach of
+a resumed session, and the attach after a model change. An older attach cannot
+arrive after a newer one and undo it.
+
+If the session journal refuses a state entry:
+
+| Change | What happens |
+|---|---|
+| `disable` | the runtime is disabled, the tool hidden and the room told all the same; the answer says that the saved session still says enabled and will attach when reopened, `/blabber` shows `Not saved`, and `/blabber disable` again writes it |
+| `enable` | the room is left again and the session stays disabled; within the same room the running session is kept as it was |
+| `wake`, `accept` | not applied; for `accept` the room is put back to the previous value |
 
 While the session is disabled, a `context` handler leaves `blabber-message`
 messages out of provider requests. The stored transcript is not rewritten.
@@ -206,7 +259,10 @@ messages out of provider requests. The stored transcript is not rewritten.
   some providers reuse call ids; without it a different message with a reused
   id would be answered as a replay and not be sent. A call id that is longer
   than 64 characters or not printable ASCII is replaced by its SHA-256.
-- A refusal is thrown as `<code>: <message>` of the server.
+- A refusal is thrown as `<code>: <message>` of the server. A request that did
+  not get through (no connection, no response before the deadline) is thrown as
+  `unavailable: the Blabber server cannot be reached (…)`; a cancelled call
+  keeps `aborted`.
 - Parameters of another action are ignored.
 
 ## Layout

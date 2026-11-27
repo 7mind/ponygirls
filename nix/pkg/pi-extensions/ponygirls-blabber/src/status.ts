@@ -1,5 +1,6 @@
 /** The plain-text report of `/blabber` without arguments. State first, provenance last. */
 import { CLIENT_CODE } from "./client.ts";
+import { safeHandle } from "./framing.ts";
 import { describeAgent, unreportedText, type SelfIdentity } from "./identity.ts";
 import { WAKE_BUDGET, type WakeMode } from "./policy.ts";
 import type { ConnectionState, PollFailure } from "./poller.ts";
@@ -34,6 +35,8 @@ export interface StatusInput {
   identity: SelfIdentity;
   /** Why the room still has an older identification. */
   identityFailure: PollFailure | null;
+  /** A disable that the session journal refused: the saved session still says enabled. */
+  unsavedDisable: boolean;
 }
 
 export function failureText(failure: PollFailure): string {
@@ -68,10 +71,11 @@ export function statusText(input: StatusInput): string {
   }
   const lines: string[] = [];
   if (state.enabled && state.room !== null) {
-    lines.push(`Blabber: enabled · room ${state.room} · ${input.handle === null ? `nick ${String(state.nick)}` : input.handle}`);
+    lines.push(`Blabber: enabled · room ${state.room} · ${input.handle === null ? `nick ${String(state.nick)}` : safeHandle(input.handle)}`);
     lines.push(`Connection: ${connectionText(input)}`);
   } else {
     lines.push("Blabber: disabled in this session. /blabber enable <room> joins a room.");
+    if (input.unsavedDisable) lines.push("Not saved: the session journal still says enabled and the session will attach again when it is reopened; run /blabber disable again.");
   }
   const hold = input.abortHold ? "; held after your abort until your next prompt" : "";
   lines.push(`Wake: ${state.wake} (${WAKE_TEXT[state.wake]})`);

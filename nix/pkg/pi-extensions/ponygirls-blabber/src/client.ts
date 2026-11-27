@@ -78,10 +78,48 @@ export interface BlabberClient {
   roster(request: RosterRequest, signal: AbortSignal): Promise<RosterResult>;
 }
 
+/**
+ * A pull result must answer its request: messages of the requested room, in
+ * strictly ascending order above `after`, none beyond `next`, at most `limit`
+ * of them. `next` may pass messages that were left out or are not visible.
+ */
+export function requireCoherentPull(request: PullRequest, result: PullResult): void {
+  const refuse = (detail: string): never => {
+    throw clientFailure(CLIENT_CODE.invalidResponse, `the pull result ${detail}`);
+  };
+  if (result.next < request.after) refuse("moves the cursor backwards");
+  if (result.messages.length > request.limit) refuse("holds more messages than were asked for");
+  let previous = request.after;
+  for (const message of result.messages) {
+    if (message.room !== request.room) refuse("holds a message of another room");
+    if (message.seq <= previous) refuse("holds a message at or below the acknowledged sequence, or out of order");
+    if (message.seq > result.next) refuse("holds a message beyond its own cursor");
+    previous = message.seq;
+  }
+}
+
+/** A history result must answer its request: the requested room, ascending, below `before`, at most `limit`. */
+export function requireCoherentHistory(request: HistoryRequest, result: HistoryResult): void {
+  const refuse = (detail: string): never => {
+    throw clientFailure(CLIENT_CODE.invalidResponse, `the history result ${detail}`);
+  };
+  if (result.messages.length > request.limit) refuse("holds more messages than were asked for");
+  let previous = -1;
+  for (const message of result.messages) {
+    if (message.room !== request.room) refuse("holds a message of another room");
+    if (message.seq <= previous) refuse("is not in ascending order");
+    if (request.before !== undefined && message.seq >= request.before) refuse("holds a message at or above the requested bound");
+    previous = message.seq;
+  }
+}
+
+const VERSION_PATTERN = /^[0-9A-Za-z.+-]{1,32}$/;
+
 /** Fails with `version-mismatch` unless the server lists this client's contract version. */
 export async function requireSupportedVersion(client: BlabberClient, signal: AbortSignal): Promise<void> {
   const info = await client.versions(signal);
   if (!info.supported.includes(PROTOCOL_VERSION)) {
-    throw clientFailure(CLIENT_CODE.versionMismatch, `the server does not support contract ${PROTOCOL_VERSION} (it supports ${info.supported.join(", ") || "none"})`);
+    const listed = info.supported.map((version) => (VERSION_PATTERN.test(version) ? version : "?")).join(", ");
+    throw clientFailure(CLIENT_CODE.versionMismatch, `the server does not support contract ${PROTOCOL_VERSION} (it supports ${listed || "none"})`);
   }
 }

@@ -18,7 +18,7 @@ blabberClientContract("in-memory service", async () => {
 
 blabberClientContract("HTTP client against the in-memory service", async () => {
   const service = new MemoryBlabber(systemScheduler);
-  const bridge = await openHttpBridge(service, new Map([[TOKEN.first, OWNER.first], [TOKEN.second, OWNER.second]]));
+  const bridge = await openHttpBridge(service, new Map([[TOKEN.first, OWNER.first], [TOKEN.second, OWNER.second]]), 0);
   return {
     client: (account) => new HttpBlabberClient({
       endpoint: bridge.origin, readToken: () => TOKEN[account], fetch: (input, init) => fetch(input, init), timing: PRODUCTION_TIMING, scheduler: systemScheduler,

@@ -12,7 +12,7 @@ import { PostRequest } from "@ponygirls/blabber-api/blabber/api/PostRequest.js";
 import type { PostResult } from "@ponygirls/blabber-api/blabber/api/PostResult.js";
 import { RosterRequest } from "@ponygirls/blabber-api/blabber/api/RosterRequest.js";
 import type { RosterResult } from "@ponygirls/blabber-api/blabber/api/RosterResult.js";
-import type { BlabberClient } from "./client.ts";
+import { BlabberFailure, CLIENT_CODE, requireCoherentHistory, type BlabberClient } from "./client.ts";
 import { frame, HANDLE_PATTERN, safeHandle, safeRoom, sanitizeLine } from "./framing.ts";
 import { rosterAgentColumns } from "./identity.ts";
 
@@ -140,7 +140,9 @@ export async function runTool(session: ToolSession, toolCallId: string, params: 
   }
   if (params.action === "read") {
     const limit = params.limit === undefined ? READ_LIMIT_DEFAULT : params.limit;
-    const result = await session.client.history(new HistoryRequest(session.room, params.before, limit), signal);
+    const request = new HistoryRequest(session.room, params.before, limit);
+    const result = await session.client.history(request, signal);
+    requireCoherentHistory(request, result);
     const framed = frame({ kind: "history", room: session.room, self: session.self, messages: result.messages, omitted: 0 }, session.nextMarker);
     const first = result.messages[0];
     const last = result.messages[result.messages.length - 1];
@@ -149,4 +151,19 @@ export async function runTool(session: ToolSession, toolCallId: string, params: 
   }
   const result = await session.client.roster(new RosterRequest(session.room), signal);
   return { text: formatRoster(result, session.self), details: { action: "who", room: session.room, count: result.participants.length } };
+}
+
+/** What the model is told when the room cannot be reached; the cause follows in parentheses. */
+export const TOOL_UNAVAILABLE = "unavailable";
+
+/**
+ * The error of a failed tool call, as `<code>: <message>`. A request that did
+ * not get through (no connection, no response before the deadline) is
+ * `unavailable`; a cancelled call and a refusal of the server keep their code.
+ */
+export function toolError(error: unknown): Error {
+  if (!(error instanceof BlabberFailure)) return error instanceof Error ? error : new Error(String(error));
+  const line = (text: string): string => sanitizeLine(text, 500);
+  if (error.code === CLIENT_CODE.network) return new Error(`${TOOL_UNAVAILABLE}: the Blabber server cannot be reached (${line(error.detail)})`);
+  return new Error(`${line(error.code)}: ${line(error.detail)}`);
 }

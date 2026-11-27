@@ -19,6 +19,7 @@ import { RoomInfo } from "@ponygirls/blabber-api/blabber/api/RoomInfo.js";
 import { RosterResult } from "@ponygirls/blabber-api/blabber/api/RosterResult.js";
 import { VersionInfo } from "@ponygirls/blabber-api/blabber/api/VersionInfo.js";
 import { BlabberFailure, type BlabberClient } from "../src/client.ts";
+import { HttpBlabberClient } from "../src/http-client.ts";
 import { classifyFailure, Poller, type PollFailure, type StreakKind } from "../src/poller.ts";
 import { PRODUCTION_TIMING } from "../src/timing.ts";
 import { ManualScheduler, settle, TEST_EPOCH_MS } from "./support/manual-scheduler.ts";
@@ -54,7 +55,7 @@ class ScriptedClient implements BlabberClient {
     this.calls.push("versions");
     return new VersionInfo("0.1.0", "0.1.0", this.supported);
   }
-  async attach(request: AttachRequest): Promise<AttachResult> {
+  async attach(request: AttachRequest, _signal: AbortSignal): Promise<AttachResult> {
     this.calls.push("attach");
     this.attachRequests.push(request);
     const outcome = this.attachScript.shift();
@@ -102,7 +103,8 @@ interface Harness {
   poller: Poller;
   delivered: PullResult[];
   notices: string[];
-  attached: AttachResult[];
+  /** Attaches the owner completed. */
+  attached: number;
   activity: Activity;
   deliveryFault: Error | null;
   /** The model the session has when an attach request is built. */
@@ -112,16 +114,19 @@ interface Harness {
 function harness(options: { cursor: number; attach: boolean }): Harness {
   const client = new ScriptedClient();
   const scheduler = new ManualScheduler(TEST_EPOCH_MS);
-  const h: Harness = { client, scheduler, delivered: [], notices: [], attached: [], activity: Activity.Idle, deliveryFault: null, model: "anthropic/claude-opus-5-5", poller: undefined as unknown as Poller };
+  const h: Harness = { client, scheduler, delivered: [], notices: [], attached: 0, activity: Activity.Idle, deliveryFault: null, model: "anthropic/claude-opus-5-5", poller: undefined as unknown as Poller };
   h.poller = new Poller({
     client, timing: PRODUCTION_TIMING, scheduler, room: ROOM, sessionKey: KEY, cursor: options.cursor,
-    attach: options.attach ? () => new AttachRequest(ROOM, KEY, new AgentInfo("pavel", "build01", "pi", "session-1", h.model, "high"), "p-1", "", Accept.Room, undefined) : null,
+    // The owner of the poller performs the attach; here with the model the session has at that time.
+    attach: options.attach ? async (signal) => {
+      await client.attach(new AttachRequest(ROOM, KEY, new AgentInfo("pavel", "build01", "pi", "session-1", h.model, "high"), "p-1", "", Accept.Room, undefined), signal);
+      h.attached++;
+    } : null,
     activity: () => h.activity,
     deliver: (result) => {
       if (h.deliveryFault !== null) throw h.deliveryFault;
       h.delivered.push(result);
     },
-    attached: (result) => { h.attached.push(result); },
     reporter: {
       failing: (kind: StreakKind, problem: PollFailure) => h.notices.push(`failing ${kind} ${problem.code}`),
       recovered: (kind: StreakKind) => h.notices.push(`recovered ${kind}`),
@@ -164,10 +169,11 @@ test("the cursor follows next even when no message was returned", async () => {
   await settle();
   assert.equal(h.poller.cursor, 9);
   assert.equal(h.client.open.request.after, 9);
-  // A next below the cursor never moves it back.
-  h.client.answer(new PullResult([message(10)], 0, 4));
+  // A cursor far beyond the returned messages is valid: it passes what was left out or is not visible.
+  h.client.answer(new PullResult([message(10), message(12)], 3, 40));
   await settle();
-  assert.equal(h.poller.cursor, 9);
+  assert.equal(h.poller.cursor, 40);
+  assert.deepEqual(h.delivered.at(-1)?.messages.map((item) => item.seq), [10, 12]);
   h.poller.stop();
 });
 
@@ -211,16 +217,43 @@ test("rate-limited waits for Retry-After, without an outage notice", async () =>
   assert.equal(h.client.pulls.length, 1);
   await h.scheduler.advance(1);
   assert.equal(h.client.pulls.length, 2);
-  // A value beyond the bound is cut to it; a missing one falls back to the back-off.
+  // A value beyond the bound is cut to it; a missing one falls back to the back-off, here of the third failure.
   h.client.fail(failure("rate-limited", 429, 86_400_000));
   await settle();
   assert.deepEqual(h.scheduler.pending(), [3_600_000]);
   await h.scheduler.advance(3_600_000);
   h.client.fail(failure("rate-limited", 429, null));
   await settle();
-  assert.deepEqual(h.scheduler.pending(), [1_000]);
+  assert.deepEqual(h.scheduler.pending(), [4_000]);
   assert.deepEqual(h.notices, []);
   assert.equal(h.poller.connection.kind, "retrying");
+  h.poller.stop();
+});
+
+test("a zero or short Retry-After cannot make the loop spin: the local back-off is the floor", async () => {
+  const h = await started({ cursor: 0, attach: false });
+  const expected = [1_000, 2_000, 4_000, 8_000, 16_000, 32_000];
+  for (const [index, delay] of expected.entries()) {
+    h.client.fail(failure("rate-limited", 429, index % 2 === 0 ? 0 : 500));
+    await settle();
+    assert.deepEqual(h.scheduler.pending(), [delay], `after rate limit ${index + 1}`);
+    await h.scheduler.advance(delay - 1);
+    assert.equal(h.client.pulls.length, index + 1, "no request before the floor has passed");
+    await h.scheduler.advance(1);
+    assert.equal(h.client.pulls.length, index + 2);
+  }
+  // A hint above the floor is honoured as given.
+  h.client.fail(failure("rate-limited", 429, 90_000));
+  await settle();
+  assert.deepEqual(h.scheduler.pending(), [90_000]);
+  assert.deepEqual(h.notices, []);
+  // A success ends the streak: the next rate limit starts at the first step again.
+  await h.scheduler.advance(90_000);
+  h.client.answer(new PullResult([message(1)], 0, 1));
+  await settle();
+  h.client.fail(failure("rate-limited", 429, 0));
+  await settle();
+  assert.deepEqual(h.scheduler.pending(), [1_000]);
   h.poller.stop();
 });
 
@@ -238,6 +271,122 @@ test("unauthorized, forbidden and an incompatible server stop polling with one n
     assert.equal(h.client.pulls.length, 1, "nothing is polled later either");
     h.poller.activityChanged();
     assert.deepEqual(h.scheduler.pending(), []);
+  }
+});
+
+test("a terminal failure cancels the timers that were armed", async () => {
+  const h = await started({ cursor: 0, attach: false });
+  h.activity = Activity.Busy;
+  h.poller.activityChanged();
+  assert.deepEqual(h.scheduler.pending(), [250]);
+  h.client.fail(failure("unauthorized", 401, null));
+  await settle();
+  assert.deepEqual(h.notices, ["stopped unauthorized"]);
+  assert.deepEqual(h.scheduler.pending(), [], "the debounce timer does not outlive the loop");
+});
+
+function messageOf(room: string, seq: number): Message {
+  return new Message(room, seq, MessageKind.Chat, "alice/a", AGENT, [], `body ${seq}`, undefined, "2026-11-26T14:00:00Z");
+}
+
+test("a pull result that does not answer its request is not delivered and does not move the cursor", async () => {
+  const cases: Array<[string, PullResult]> = [
+    ["a message of another room", new PullResult([messageOf("perf-hunt", 11)], 0, 11)],
+    ["a cursor of another room, with one of its messages", new PullResult([messageOf(ROOM, 11), messageOf("perf-hunt", 12)], 0, 500)],
+    ["a message at the acknowledged sequence", new PullResult([messageOf(ROOM, 10)], 0, 10)],
+    ["a message below it", new PullResult([messageOf(ROOM, 3), messageOf(ROOM, 11)], 0, 11)],
+    ["messages out of order", new PullResult([messageOf(ROOM, 12), messageOf(ROOM, 11)], 0, 12)],
+    ["a repeated message", new PullResult([messageOf(ROOM, 11), messageOf(ROOM, 11)], 0, 11)],
+    ["a message beyond next", new PullResult([messageOf(ROOM, 11), messageOf(ROOM, 15)], 0, 12)],
+    ["a cursor that moves backwards", new PullResult([], 0, 9)],
+    ["more messages than the limit", new PullResult(Array.from({ length: 21 }, (_unused, index) => messageOf(ROOM, 11 + index)), 0, 31)],
+  ];
+  for (const [label, result] of cases) {
+    const h = await started({ cursor: 10, attach: false });
+    h.client.answer(result);
+    await settle();
+    assert.deepEqual(h.delivered, [], label);
+    assert.equal(h.poller.cursor, 10, label);
+    assert.deepEqual(h.notices, ["failing outage invalid-response"], label);
+    assert.deepEqual(h.scheduler.pending(), [1_000], label);
+    h.poller.stop();
+  }
+});
+
+test("a server that keeps returning stale messages is backed off from, not polled in a loop", async () => {
+  const h = await started({ cursor: 10, attach: false });
+  for (const delay of [1_000, 2_000, 4_000, 8_000]) {
+    h.client.answer(new PullResult([messageOf(ROOM, 9), messageOf(ROOM, 10)], 0, 10));
+    await settle();
+    assert.deepEqual(h.scheduler.pending(), [delay]);
+    await h.scheduler.advance(delay - 1);
+    const before = h.client.pulls.length;
+    await h.scheduler.advance(1);
+    assert.equal(h.client.pulls.length, before + 1);
+    assert.equal(h.client.open.request.after, 10, "the same acknowledgement is sent again");
+  }
+  assert.deepEqual(h.delivered, []);
+  assert.deepEqual(h.notices, ["failing outage invalid-response"], "one notice for the streak");
+  h.client.answer(new PullResult([messageOf(ROOM, 11)], 0, 11));
+  await settle();
+  assert.equal(h.poller.cursor, 11);
+  assert.deepEqual(h.notices, ["failing outage invalid-response", "recovered outage"]);
+  h.poller.stop();
+});
+
+/** The HTTP client in front of scripted responses, polled by a real poller. */
+async function polledOverHttp(response: () => Response): Promise<{ notices: string[]; requests: number; scheduler: ManualScheduler; poller: Poller }> {
+  const scheduler = new ManualScheduler(TEST_EPOCH_MS);
+  const seen = { notices: [] as string[], requests: 0, scheduler, poller: undefined as unknown as Poller };
+  const client = new HttpBlabberClient({
+    endpoint: "https://blabber.example", readToken: () => "AbCdEfGhIjKlMnOpQrStUvWxYz0123456789-_AbCdE", timing: PRODUCTION_TIMING, scheduler,
+    fetch: async () => {
+      seen.requests++;
+      return response();
+    },
+  });
+  seen.poller = new Poller({
+    client, timing: PRODUCTION_TIMING, scheduler, room: ROOM, sessionKey: KEY, cursor: 0, attach: null, activity: () => Activity.Idle,
+    deliver: () => { throw new Error("nothing is delivered in these cases"); },
+    reporter: {
+      failing: (kind, problem) => seen.notices.push(`failing ${kind} ${problem.code}`),
+      recovered: (kind) => seen.notices.push(`recovered ${kind}`),
+      stopped: (problem) => seen.notices.push(`stopped ${problem.code}`),
+    },
+  });
+  seen.poller.start();
+  await settle();
+  await settle();
+  return seen;
+}
+
+test("HTTP 401 and 403 stop polling whatever the body is: another failure code, too large, or cut off", async () => {
+  const json = (status: number, body: unknown): Response => new Response(JSON.stringify(body), { status, headers: { "Content-Type": "application/json" } });
+  const cutOff = (status: number): Response => new Response(new ReadableStream<Uint8Array>({
+    start(controller) {
+      controller.enqueue(new TextEncoder().encode('{"code":"unav'));
+      controller.error(new Error("connection reset"));
+    },
+  }), { status });
+  const cases: Array<[string, () => Response, string]> = [
+    ["401 with another code", () => json(401, { code: "invalid-token", message: "the token is not known" }), "unauthorized"],
+    ["401 with a retryable code", () => json(401, { code: "unavailable", message: "try later" }), "unauthorized"],
+    ["401 with an oversized body", () => new Response("x".repeat(2 * 1024 * 1024 + 1), { status: 401 }), "unauthorized"],
+    ["401 with a declared oversized body", () => new Response("{}", { status: 401, headers: { "Content-Length": String(64 * 1024 * 1024) } }), "unauthorized"],
+    ["401 cut off", () => cutOff(401), "unauthorized"],
+    ["401 with HTML", () => new Response("<html>login</html>", { status: 401 }), "unauthorized"],
+    ["403 with another code", () => json(403, { code: "pending-approval", message: "the account awaits approval" }), "forbidden"],
+    ["403 cut off", () => cutOff(403), "forbidden"],
+  ];
+  for (const [label, response, code] of cases) {
+    const seen = await polledOverHttp(response);
+    assert.deepEqual(seen.notices, [`stopped ${code}`], label);
+    assert.equal(seen.requests, 1, label);
+    assert.deepEqual(seen.scheduler.pending(), [], `${label}: no retry and no deadline timer is left`);
+    const connection = seen.poller.connection;
+    assert.equal(connection.kind === "stopped" ? connection.failure.code : null, code, label);
+    await seen.scheduler.advance(3_600_000);
+    assert.equal(seen.requests, 1, label);
   }
 });
 
@@ -335,7 +484,7 @@ test("a resumed session checks the version and attaches before its first pull, r
   assert.deepEqual(h.scheduler.pending(), [2_000]);
   await h.scheduler.advance(2_000);
   assert.deepEqual(h.client.calls, ["versions", "attach", "versions", "attach", "versions", "attach", "pull"]);
-  assert.equal(h.attached.length, 1);
+  assert.equal(h.attached, 1);
   assert.equal(h.client.open.request.after, 42, "the cursor is the session's own, not the one attach returned");
   h.client.answer(new PullResult([], 0, 42));
   await settle();

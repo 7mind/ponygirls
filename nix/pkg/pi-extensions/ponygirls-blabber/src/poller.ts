@@ -4,11 +4,10 @@
  * The cursor advances only after the whole result of a pull was handed over.
  */
 import type { Activity } from "@ponygirls/blabber-api/blabber/api/Activity.js";
-import type { AttachRequest } from "@ponygirls/blabber-api/blabber/api/AttachRequest.js";
-import type { AttachResult } from "@ponygirls/blabber-api/blabber/api/AttachResult.js";
 import { PullRequest } from "@ponygirls/blabber-api/blabber/api/PullRequest.js";
 import type { PullResult } from "@ponygirls/blabber-api/blabber/api/PullResult.js";
-import { BlabberFailure, CLIENT_CODE, requireSupportedVersion, type BlabberClient } from "./client.ts";
+import { BlabberFailure, CLIENT_CODE, requireCoherentPull, requireSupportedVersion, type BlabberClient } from "./client.ts";
+import { sanitizeLine } from "./framing.ts";
 import { PULL_LIMIT } from "./policy.ts";
 import { SettingsError } from "./settings.ts";
 import { backoffDelayMs, type Scheduler, type Timing } from "./timing.ts";
@@ -29,10 +28,14 @@ export interface PollFailure {
   retryAfterMs: number | null;
 }
 
+const DETAIL_SHOWN_CHARS = 500;
+
+/** What a failure is called in notices and in the status: one line, whatever its origin wrote. */
 export function describeFailure(error: unknown): PollFailure {
-  if (error instanceof BlabberFailure) return { code: error.code, detail: error.detail, retryAfterMs: error.retryAfterMs };
-  if (error instanceof SettingsError) return { code: error.code, detail: error.detail, retryAfterMs: null };
-  return { code: "error", detail: error instanceof Error ? error.message : String(error), retryAfterMs: null };
+  const line = (text: string): string => sanitizeLine(text, DETAIL_SHOWN_CHARS);
+  if (error instanceof BlabberFailure) return { code: line(error.code), detail: line(error.detail), retryAfterMs: error.retryAfterMs };
+  if (error instanceof SettingsError) return { code: error.code, detail: line(error.detail), retryAfterMs: null };
+  return { code: "error", detail: line(error instanceof Error ? error.message : String(error)), retryAfterMs: null };
 }
 
 /** Network errors, `unavailable`, 5xx and every code not named here are retried with back-off. */
@@ -67,13 +70,16 @@ export interface PollerInit {
   room: string;
   sessionKey: string;
   cursor: number;
-  /** A resumed session attaches before its first pull, with the request as it is at that time; a session enabled just now already has. */
-  attach: (() => AttachRequest) | null;
+  /**
+   * A resumed session attaches before its first pull; a session enabled just
+   * now already has (null). The owner performs the attach, in line with its
+   * other membership changes; a rejection is retried with back-off.
+   */
+  attach: ((signal: AbortSignal) => Promise<void>) | null;
   /** The activity to report with the next pull. */
   activity(): Activity;
   /** Hand a pull result to Pi. A throw means nothing of it counts as delivered. */
   deliver(result: PullResult): void;
-  attached(result: AttachResult): void;
   reporter: PollerReporter;
 }
 
@@ -86,7 +92,7 @@ interface Inflight {
 export class Poller {
   private readonly init: PollerInit;
   private cursorValue: number;
-  private attachRequest: (() => AttachRequest) | null;
+  private attach: ((signal: AbortSignal) => Promise<void>) | null;
   private state: ConnectionState;
   private running = false;
   private ended = false;
@@ -101,7 +107,7 @@ export class Poller {
   constructor(init: PollerInit) {
     this.init = init;
     this.cursorValue = init.cursor;
-    this.attachRequest = init.attach;
+    this.attach = init.attach;
     this.state = init.attach === null ? { kind: "connected" } : { kind: "connecting" };
   }
 
@@ -128,6 +134,12 @@ export class Poller {
   stop(): void {
     if (this.ended) return;
     this.ended = true;
+    this.clearTimers();
+    this.inflight?.controller.abort();
+    this.attaching?.abort();
+  }
+
+  private clearTimers(): void {
     const { scheduler } = this.init;
     if (this.debounceTimer !== null) scheduler.clearTimeout(this.debounceTimer);
     this.debounceTimer = null;
@@ -135,8 +147,6 @@ export class Poller {
     this.sleepTimer = null;
     this.wakeSleeper?.();
     this.wakeSleeper = null;
-    this.inflight?.controller.abort();
-    this.attaching?.abort();
   }
 
   /**
@@ -178,42 +188,47 @@ export class Poller {
     if (category === "stop") {
       this.state = { kind: "stopped", failure };
       this.ended = true;
+      this.clearTimers();
       this.init.reporter.stopped(failure);
       return null;
     }
     const since = this.state.kind === "retrying" ? this.state.since : this.init.scheduler.now();
     this.state = { kind: "retrying", since, failure };
-    if (category === RATE_LIMITED && failure.retryAfterMs !== null) return Math.min(failure.retryAfterMs, this.init.timing.retryAfterMaxMs);
     this.failures++;
-    if (category === "retry" && (this.streak === null || this.streak.kind !== kind)) {
+    const backoff = backoffDelayMs(this.init.timing, this.failures);
+    // The server's hint is honoured when it asks for more than the local back-off; a short or zero hint cannot speed the loop up.
+    if (category === RATE_LIMITED) return failure.retryAfterMs === null ? backoff : Math.max(backoff, Math.min(failure.retryAfterMs, this.init.timing.retryAfterMaxMs));
+    if (this.streak === null || this.streak.kind !== kind) {
       this.streak = { kind, since };
       this.init.reporter.failing(kind, failure);
     }
-    return backoffDelayMs(this.init.timing, this.failures);
+    return backoff;
   }
 
-  private async attachFirst(request: () => AttachRequest): Promise<void> {
+  private async attachFirst(attach: (signal: AbortSignal) => Promise<void>): Promise<void> {
     const controller = new AbortController();
     this.attaching = controller;
     try {
       await requireSupportedVersion(this.init.client, controller.signal);
-      const result = await this.init.client.attach(request(), controller.signal);
+      await attach(controller.signal);
       if (this.ended) return;
-      this.attachRequest = null;
+      this.attach = null;
       if (this.state.kind === "connecting") this.state = { kind: "connected" };
-      this.init.attached(result);
     } finally {
       this.attaching = null;
     }
   }
 
-  /** Null: the poll was withdrawn to report another activity. */
+  /** Null: the poll was withdrawn to report another activity. A result that does not answer its request is a failure. */
   private async pullOnce(waitMs: number): Promise<PullResult | null> {
     const { room, sessionKey } = this.init;
     const flight: Inflight = { controller: new AbortController(), activity: this.init.activity(), reissue: false };
     this.inflight = flight;
     try {
-      return await this.init.client.pull(new PullRequest(room, sessionKey, this.cursorValue, PULL_LIMIT, waitMs, flight.activity), flight.controller.signal);
+      const request = new PullRequest(room, sessionKey, this.cursorValue, PULL_LIMIT, waitMs, flight.activity);
+      const result = await this.init.client.pull(request, flight.controller.signal);
+      requireCoherentPull(request, result);
+      return result;
     } catch (error) {
       if (flight.reissue && !this.ended) return null;
       throw error;
@@ -227,7 +242,7 @@ export class Poller {
     while (!this.ended) {
       let delay: number | null;
       try {
-        if (this.attachRequest !== null) await this.attachFirst(this.attachRequest);
+        if (this.attach !== null) await this.attachFirst(this.attach);
         if (this.ended) return;
         // After a failure the first pull does not wait, so that recovery is seen and reported at once.
         const waitMs = this.state.kind === "retrying" ? RECOVERY_PROBE_WAIT_MS : timing.pollWaitMs;
