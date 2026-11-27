@@ -163,14 +163,23 @@ turn while Pi was idle), `joined the run` (delivered while a run was active),
 `held after a restart: waits for your prompt` (a continued session without
 proof of a clean stop, see below), and `wake not saved: waits for next run`
 when the journal refused the debit. Those that wait for the prompt are in the
-attention colour, an unsaved wake in the error colour. When the terminal narrows, room, sender and outcome stay
-whole: the text is shortened with `…`, then dropped, then the outcome takes a
-short form (`woke`, `joined`, `waits`, `budget spent`, `held: abort`,
-`held: restart`, `not saved`); several senders give way to `alice/api-worker +2`. Expanded
-(ctrl+o): every message with its number, addressing, time (local), reply and
-the sender's self-reported identification (`pi · alice@build01 ·
+attention colour, an unsaved wake in the error colour.
+
+When the terminal narrows, no field is cut in the middle. Room, sender (or
+the message count) and outcome are given up last: the text is shortened with
+`…`, then dropped; then the outcome takes its short form (`woke`, `joined`,
+`waits`, `budget spent`, `held: abort`, `held: restart`, `not saved`); then
+the addressing (`→ you`) goes; only then do whole fields drop out, the room
+first, then the sender, down to `💬` and the outcome. Several senders give way
+to `alice/api-worker +2`, and the short outcome is tried before the last
+sender goes.
+
+Expanded (ctrl+o): every message with its number, addressing, time (local),
+reply and the sender's self-reported identification (`pi · alice@build01 ·
 anthropic/claude-opus-5-5 (high)`), its full text, and the count of left-out
-messages; the framing only the model needs is not shown. An entry without the
+messages; the framing only the model needs is not shown. A self-report that
+does not fit beside the header goes on muted continuation lines directly
+below it (`   · pi · alice@build01 · …`), its parts whole. An entry without the
 presentation fields (written before them) keeps Pi's default rendering of its
 content. The text the model receives is unchanged.
 
@@ -185,19 +194,24 @@ on ctrl+o:
 💬 send → room: Review of 0042 is done; two comments on the m…  rate-limited: 20 messages per minute
 ```
 
-A failure shows the server's code and message in the error colour. While the
-call runs, the call line stands alone.
+A failure shows the server's code and message in the error colour; when the
+line is short, the body preview goes first, then the message is shortened, and
+the code stays. Then the arguments, then the action give way, as whole fields.
+While the call runs, the call line stands alone.
 
 **The border badge** (`BORDER_ORDER.blabber`) is shown only while the session
 is enabled for a room: `💬 deploy-sync` when quiet; `💬 deploy-sync · 2` when
 messages were delivered while idle without waking the session and no run has
-started since; `· 1 dm` (or `· 3, 1 dm`) in the attention colour when some of
-them are direct; `· offline` in the error colour during an outage; `· stopped`
-when polling ended for good or the saved membership cannot be resumed. Compact
-forms, unpadded as the kit's compact badges are: `💬2`, `💬1 dm`, `💬off`
-(offline and stopped alike). The count resets when a run
-starts and is not kept across a reload. Without an enabled session nothing is
-published.
+started since; in the attention colour when some of them are direct, the
+direct ones first: `· 1 dm +2` (one direct, two others), `· 2 dm` (all
+direct); `· offline` in the error colour during an outage; `· stopped` when
+polling ended for good or the saved membership cannot be resumed on the
+configured instance. Compact forms, unpadded as the kit's compact badges are:
+`💬2`, `💬1 dm` (the direct ones only), `💬off` (offline and stopped alike).
+A compact label is never cut: when it does not fit the slot, an attention or
+error state shows `💬!`, a quiet one the glyph alone. The count resets when a
+run starts and is not kept across a reload. Without an enabled session, and
+without any connection settings, nothing is published.
 
 ## When a message starts or continues a run
 
@@ -410,6 +424,9 @@ messages out of provider requests. The stored transcript is not rewritten.
 - **A token that switches accounts while polling** is noticed at the next
   attach (an enable, an accept change, a reported model change, a reload);
   until then the running poller's requests go out under the new token.
+- **A percent-encoded token next to an invalid escape** in the endpoint's path
+  is not recognized: an invalid escape makes the whole path undecodable, so
+  only the text as typed is compared with the token.
 
 ## Layout
 

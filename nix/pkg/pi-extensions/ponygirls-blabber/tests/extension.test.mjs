@@ -1995,7 +1995,7 @@ test("the badge: published on enable, counts what waits without waking, resets w
   assert.ok(badge.tui.renders > 0, "Pi is asked to redraw");
   await f.command("wake off");
   await alice.say([SELF], "a direct message under wake off");
-  assert.deepEqual(badge.draw(), [" 💬 deploy-sync · 2, 1 dm ", "💬2, 1 dm"]);
+  assert.deepEqual(badge.draw(), [" 💬 deploy-sync · 1 dm +1 ", "💬1 dm"]);
   // A run starts: it reads what waited.
   f.runStarts();
   assert.deepEqual(badge.draw(), [" 💬 deploy-sync ", "💬"]);
@@ -2032,6 +2032,22 @@ test("the badge: published on enable, counts what waits without waking, resets w
   f.runSettles();
   assert.equal(f.widgetCalls.length, 2);
   assert.deepEqual(f.scheduler.pending(), []);
+});
+
+test("a session saved as enabled and reopened without any connection settings shows its diagnostic and no badge", async () => {
+  const { f } = await enabled();
+  await f.exit();
+  f.host.defaults = null;
+  const published = f.widgetCalls.length;
+  f.notifications.length = 0;
+  await f.start("resume");
+  assert.deepEqual(f.notifications.map(text), [
+    `error: Blabber: this session is enabled for room ${ROOM}, but the connection settings are unusable (unconfigured: no connection settings). Nothing is polled; run /blabber for details.`,
+  ]);
+  assert.equal(f.widgetCalls.length, published, "no badge is published");
+  assert.deepEqual(f.scheduler.pending(), []);
+  await f.command("");
+  assert.equal(f.widgetCalls.length, published);
 });
 
 test("the badge of a resumed session is published at start, says stopped when its settings are unusable, and goes when the runtime ends", async () => {
