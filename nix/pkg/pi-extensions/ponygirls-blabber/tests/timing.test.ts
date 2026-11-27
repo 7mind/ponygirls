@@ -14,6 +14,7 @@ test("the production intervals are the specified ones", () => {
     retryAfterMaxMs: 3_600_000,
     activityDebounceMs: 250,
     emptyPollFloorMs: 1_000,
+    identityDebounceMs: 1_000,
   });
   assert.ok(Object.isFrozen(PRODUCTION_TIMING));
 });

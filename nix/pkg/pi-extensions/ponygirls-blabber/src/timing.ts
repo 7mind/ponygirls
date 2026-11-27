@@ -17,6 +17,8 @@ export interface Timing {
   readonly activityDebounceMs: number;
   /** An empty pull result that arrives sooner than this is followed by a pause up to it. */
   readonly emptyPollFloorMs: number;
+  /** A change of the session's model or thinking level is reported this long after the last one. */
+  readonly identityDebounceMs: number;
 }
 
 export const PRODUCTION_TIMING: Timing = Object.freeze({
@@ -28,6 +30,7 @@ export const PRODUCTION_TIMING: Timing = Object.freeze({
   retryAfterMaxMs: 3_600_000,
   activityDebounceMs: 250,
   emptyPollFloorMs: 1_000,
+  identityDebounceMs: 1_000,
 });
 
 export interface Scheduler {

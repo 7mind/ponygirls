@@ -6,19 +6,22 @@
  */
 import { randomInt } from "node:crypto";
 import { readFileSync } from "node:fs";
+import { hostname, userInfo } from "node:os";
 import { join } from "node:path";
 import { defineTool, getAgentDir, type ExtensionAPI, type ExtensionCommandContext, type ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { Accept } from "@ponygirls/blabber-api/blabber/api/Accept.js";
+import type { AgentInfo } from "@ponygirls/blabber-api/blabber/api/AgentInfo.js";
 import { Activity } from "@ponygirls/blabber-api/blabber/api/Activity.js";
 import { AttachRequest } from "@ponygirls/blabber-api/blabber/api/AttachRequest.js";
 import type { AttachResult } from "@ponygirls/blabber-api/blabber/api/AttachResult.js";
 import { DetachRequest } from "@ponygirls/blabber-api/blabber/api/DetachRequest.js";
 import { Presence } from "@ponygirls/blabber-api/blabber/api/Presence.js";
 import type { PullResult } from "@ponygirls/blabber-api/blabber/api/PullResult.js";
-import { BlabberFailure, HARNESS, requireSupportedVersion, sessionKeyFor, type BlabberClient } from "./src/client.ts";
+import { BlabberFailure, requireSupportedVersion, sessionKeyFor, type BlabberClient } from "./src/client.ts";
 import { COMMAND_DESCRIPTION, COMMAND_NAME, completeBlabberArguments, defaultNick, parseCommand, type Command } from "./src/commands.ts";
 import { drawMarker, frame } from "./src/framing.ts";
 import { HttpBlabberClient } from "./src/http-client.ts";
+import { sameAgent, selfIdentity, type SelfIdentity } from "./src/identity.ts";
 import { decideDelivery, isDirect, reportedActivity, splitBatches, WAKE_BUDGET } from "./src/policy.ts";
 import { describeFailure, Poller, type PollFailure } from "./src/poller.ts";
 import { configurationHelp, DEFAULTS_FILENAME, readToken, resolveConnection, type Connection, type SettingsEnvironment, type SettingsResolution } from "./src/settings.ts";
@@ -44,6 +47,8 @@ export interface BlabberDependencies {
   scheduler: Scheduler;
   /** A fresh framing marker. */
   nextMarker(): string;
+  /** The operating-system account and the host this Pi runs on; null when it cannot be told. */
+  host: { username(): string | null; hostname(): string | null };
 }
 
 /** One session runtime: its recorded state and, while enabled, its connection. */
@@ -62,6 +67,11 @@ interface Session {
   delivered: number;
   /** Why an enabled session has no poller. */
   halted: PollFailure | null;
+  /** The identification the room has for this session: that of the last successful attach. */
+  reportedAgent: AgentInfo | null;
+  /** Why a changed identification could not be sent. */
+  identityFailure: PollFailure | null;
+  identityTimer: unknown;
   /** Aborted when the runtime ends: cancels requests of commands and tool calls. */
   lifetime: AbortController;
   /** Commands run one at a time. */
@@ -101,10 +111,16 @@ export function registerBlabber(pi: ExtensionAPI, deps: BlabberDependencies): vo
     pi.setActiveTools(enabled ? [...active, TOOL_NAME] : active.filter((name) => name !== TOOL_NAME));
   };
 
+  const cancelIdentityTimer = (s: Session): void => {
+    if (s.identityTimer !== null) deps.scheduler.clearTimeout(s.identityTimer);
+    s.identityTimer = null;
+  };
+
   /** Ends a session runtime's work without telling the server: a resumed session attaches again. */
   const release = (s: Session): void => {
     s.poller?.stop();
     s.poller = null;
+    cancelIdentityTimer(s);
     s.lifetime.abort();
     if (session === s) session = null;
   };
@@ -137,6 +153,58 @@ export function registerBlabber(pi: ExtensionAPI, deps: BlabberDependencies): vo
     const delivered = next.room === null ? null : journalCursor(entries, s.sessionId, next.room);
     s.state = { ...next, cursor: next.room === null ? 0 : Math.max(s.baseCursor, delivered === null ? 0 : delivered) };
     pi.appendEntry(STATE_TYPE, s.state);
+  };
+
+  /** What this session reports about itself now. Model and thinking level are read from Pi at the time of the call. */
+  const identityOf = (s: Session): SelfIdentity => {
+    const { model, effort } = withHost(s, { model: null, effort: null }, () => {
+      const current = s.ctx.model;
+      const level = s.ctx.thinkingLevel;
+      return { model: current === undefined ? null : `${current.provider}/${current.id}`, effort: level === undefined ? null : level };
+    });
+    return selfIdentity(s.sessionId, { username: deps.host.username(), hostname: deps.host.hostname(), model, effort });
+  };
+
+  const attachRequest = (s: Session, room: string, nick: string, about: string, accept: AcceptMode, agent: AgentInfo): AttachRequest =>
+    new AttachRequest(room, sessionKeyFor(s.sessionId), agent, nick, about, acceptOf(accept), undefined);
+
+  /** The room has an older identification than the current one: send it, unless nothing can be sent now. */
+  const reportIdentity = async (s: Session): Promise<void> => {
+    const { room, nick } = s.state;
+    const client = s.client;
+    if (session !== s || !s.state.enabled || room === null || nick === null || client === null || s.poller === null) return;
+    // A stopped poller needs /blabber enable; before the first attach of a resumed session the poller's own attach carries the identity.
+    if (s.poller.connection.kind === "stopped" || s.reportedAgent === null) return;
+    const { agent } = identityOf(s);
+    if (sameAgent(agent, s.reportedAgent)) {
+      s.identityFailure = null;
+      return;
+    }
+    try {
+      const result = await client.attach(attachRequest(s, room, nick, s.state.about, s.state.accept, agent), s.lifetime.signal);
+      if (session !== s) return;
+      s.reportedAgent = agent;
+      s.handle = result.participant.handle;
+      s.identityFailure = null;
+    } catch (error) {
+      if (session !== s) return;
+      const first = s.identityFailure === null;
+      s.identityFailure = describeFailure(error);
+      // During an outage the poller has said so already; the change is sent when the room is back.
+      if (first && s.poller !== null && s.poller.connection.kind === "connected") {
+        notify(s, `Blabber: the changed model or thinking level could not be reported to room ${room} (${failureText(s.identityFailure)}); the room keeps the previous identification.`, "warning");
+      }
+    }
+  };
+
+  /** Reports the identification one debounce interval after the last change, in line with the commands. */
+  const scheduleIdentity = (s: Session): void => {
+    if (session !== s || !s.state.enabled || s.client === null || s.poller === null) return;
+    cancelIdentityTimer(s);
+    s.identityTimer = deps.scheduler.setTimeout(() => {
+      s.identityTimer = null;
+      s.queue = s.queue.then(() => reportIdentity(s)).catch(() => undefined);
+    }, deps.timing.identityDebounceMs);
   };
 
   const pokePoller = (s: Session): void => {
@@ -174,17 +242,31 @@ export function registerBlabber(pi: ExtensionAPI, deps: BlabberDependencies): vo
     });
   };
 
-  const startPoller = (s: Session, client: BlabberClient, room: string, attach: AttachRequest | null, cursor: number): void => {
+  /** `resumeNick`: the nick a resumed session attaches with before its first pull; null when the session attached just now. */
+  const startPoller = (s: Session, client: BlabberClient, room: string, resumeNick: string | null, cursor: number): void => {
+    let sent: AgentInfo | null = null;
     const poller = new Poller({
-      client, timing: deps.timing, scheduler: deps.scheduler, room, sessionKey: sessionKeyFor(s.sessionId), cursor, attach,
+      client, timing: deps.timing, scheduler: deps.scheduler, room, sessionKey: sessionKeyFor(s.sessionId), cursor,
+      attach: resumeNick === null ? null : () => {
+        sent = identityOf(s).agent;
+        return attachRequest(s, room, resumeNick, s.state.about, s.state.accept, sent);
+      },
       activity: () => withHost(s, Activity.Unknown, () => reportedActivity(!s.ctx.isIdle(), s.state.wake, s.budget, s.abortHold)),
       deliver: (result) => deliver(s, room, result),
-      attached: (result) => { s.handle = result.participant.handle; },
+      attached: (result) => {
+        s.handle = result.participant.handle;
+        s.reportedAgent = sent;
+        // The model may have changed while the attach was under way.
+        if (sent !== null && !sameAgent(sent, identityOf(s).agent)) scheduleIdentity(s);
+      },
       reporter: {
         failing: (kind, failure) => notify(s, kind === "outage"
           ? `Blabber: room ${room} is unreachable (${failureText(failure)}). Retrying; messages sent meanwhile arrive once it is back.`
           : `Blabber: messages of room ${room} could not be handed to Pi (${failureText(failure)}). Retrying.`, "warning"),
-        recovered: (kind) => notify(s, kind === "outage" ? `Blabber: room ${room} is reachable again.` : `Blabber: delivery of room ${room} resumed.`, "info"),
+        recovered: (kind) => {
+          notify(s, kind === "outage" ? `Blabber: room ${room} is reachable again.` : `Blabber: delivery of room ${room} resumed.`, "info");
+          if (kind === "outage" && s.identityFailure !== null) scheduleIdentity(s);
+        },
         stopped: (failure) => notify(s, `Blabber: polling of room ${room} stopped (${failureText(failure)}). Run /blabber enable ${room} again once this is resolved.`, "error"),
       },
     });
@@ -214,7 +296,7 @@ export function registerBlabber(pi: ExtensionAPI, deps: BlabberDependencies): vo
     s.client = client;
     s.baseCursor = resumeCursor(entries, s.sessionId, room);
     reconcileTool(true);
-    startPoller(s, client, room, new AttachRequest(room, sessionKeyFor(s.sessionId), HARNESS, nick, s.state.about, acceptOf(s.state.accept), undefined), s.baseCursor);
+    startPoller(s, client, room, nick, s.baseCursor);
   };
 
   pi.on("session_start", (_event, ctx) => {
@@ -224,7 +306,8 @@ export function registerBlabber(pi: ExtensionAPI, deps: BlabberDependencies): vo
     const state = reconstructState(entries, sessionId);
     const s: Session = {
       ctx, sessionId, state, client: null, poller: null, handle: null, baseCursor: 0, budget: WAKE_BUDGET, abortHold: false,
-      delivered: deliveredCount(entries, sessionId), halted: null, lifetime: new AbortController(), queue: Promise.resolve(),
+      delivered: deliveredCount(entries, sessionId), halted: null, reportedAgent: null, identityFailure: null, identityTimer: null,
+      lifetime: new AbortController(), queue: Promise.resolve(),
     };
     session = s;
     if (state.enabled && state.room !== null && state.nick !== null) resume(s, state.room, state.nick, entries);
@@ -262,6 +345,17 @@ export function registerBlabber(pi: ExtensionAPI, deps: BlabberDependencies): vo
     if (s === null || !s.state.enabled) return;
     if (event.aborted) hold(s);
     pokePoller(s);
+  });
+
+  // Pi's two notifications of a changed model and of a changed thinking level (a model change can clamp the level and fire both).
+  pi.on("model_select", (_event, ctx) => {
+    const s = current(ctx);
+    if (s !== null) scheduleIdentity(s);
+  });
+
+  pi.on("thinking_level_select", (_event, ctx) => {
+    const s = current(ctx);
+    if (s !== null) scheduleIdentity(s);
   });
 
   pi.on("input", (event, ctx) => {
@@ -319,6 +413,7 @@ export function registerBlabber(pi: ExtensionAPI, deps: BlabberDependencies): vo
     const sessionKey = sessionKeyFor(s.sessionId);
     const signal = s.lifetime.signal;
     const client = deps.connect(connection);
+    const { agent } = identityOf(s);
     try {
       await requireSupportedVersion(client, signal);
     } catch (error) {
@@ -344,13 +439,15 @@ export function registerBlabber(pi: ExtensionAPI, deps: BlabberDependencies): vo
     }
     let result: AttachResult;
     try {
-      result = await client.attach(new AttachRequest(command.room, sessionKey, HARNESS, nick, about, acceptOf(previous.accept), undefined), signal);
+      result = await client.attach(attachRequest(s, command.room, nick, about, previous.accept, agent), signal);
     } catch (error) {
       if (!alive(s)) return;
       const reason = failureText(describeFailure(error));
       if (leftPrevious) {
         s.client = null;
         s.handle = null;
+        s.reportedAgent = null;
+        cancelIdentityTimer(s);
         record(s, { ...previous, enabled: false }, ctx.sessionManager.getEntries());
         reconcileTool(false);
         say(ctx, `Blabber: could not join room ${command.room} as ${nick} (${reason}). This session left room ${String(previous.room)} and is now disabled.`, "error");
@@ -367,6 +464,8 @@ export function registerBlabber(pi: ExtensionAPI, deps: BlabberDependencies): vo
     s.poller = null;
     s.client = client;
     s.handle = result.participant.handle;
+    s.reportedAgent = agent;
+    s.identityFailure = null;
     s.baseCursor = enableCursor(entries, s.sessionId, command.room, result.cursor);
     s.budget = WAKE_BUDGET;
     s.abortHold = false;
@@ -388,9 +487,12 @@ export function registerBlabber(pi: ExtensionAPI, deps: BlabberDependencies): vo
     const client = s.client;
     s.poller?.stop();
     s.poller = null;
+    cancelIdentityTimer(s);
     s.client = null;
     s.handle = null;
     s.halted = null;
+    s.reportedAgent = null;
+    s.identityFailure = null;
     record(s, { ...s.state, enabled: false }, ctx.sessionManager.getEntries());
     reconcileTool(false);
     if (client === null) {
@@ -414,9 +516,12 @@ export function registerBlabber(pi: ExtensionAPI, deps: BlabberDependencies): vo
         return;
       }
       try {
-        const result = await s.client.attach(new AttachRequest(room, sessionKeyFor(s.sessionId), HARNESS, nick, s.state.about, acceptOf(mode), undefined), s.lifetime.signal);
+        const { agent } = identityOf(s);
+        const result = await s.client.attach(attachRequest(s, room, nick, s.state.about, mode, agent), s.lifetime.signal);
         if (!alive(s)) return;
         s.handle = result.participant.handle;
+        s.reportedAgent = agent;
+        s.identityFailure = null;
       } catch (error) {
         if (alive(s)) say(ctx, `Blabber: could not change accept (${failureText(describeFailure(error))}). Nothing changed.`, "error");
         return;
@@ -436,6 +541,7 @@ export function registerBlabber(pi: ExtensionAPI, deps: BlabberDependencies): vo
       say(ctx, statusText({
         settings, defaultsPath: deps.defaultsPath, state: s.state, handle: s.handle, connection: s.poller === null ? null : s.poller.connection,
         halted: s.halted, budget: s.budget, abortHold: s.abortHold, delivered: s.delivered,
+        identity: identityOf(s), identityFailure: s.identityFailure,
       }), settings.kind === "error" ? "error" : "info");
       return;
     }
@@ -511,5 +617,17 @@ export default function blabberExtension(pi: ExtensionAPI): void {
     timing: PRODUCTION_TIMING,
     scheduler: systemScheduler,
     nextMarker: marker,
+    host: {
+      username: () => {
+        try {
+          return userInfo().username;
+        } catch {
+          // No passwd entry for this uid (a container, a sandbox): the login variables are what is left.
+          const name = process.env.USER || process.env.LOGNAME;
+          return name === undefined || name === "" ? null : name;
+        }
+      },
+      hostname: () => hostname(),
+    },
   });
 }

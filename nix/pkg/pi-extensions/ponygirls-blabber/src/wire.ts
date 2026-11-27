@@ -26,14 +26,15 @@ const record = (fields: Readonly<Record<string, Check>>): Check => (value) => {
   return Object.entries(fields).every(([name, check]) => check(row[name]));
 };
 
+const agent = record({ username: text, hostname: text, harness: text, sessionId: text, model: text, effort: text });
 const participant = record({
-  handle: text, owner: text, nick: text, kind: oneOf(ParticipantKind_values), harness: text, about: text,
+  handle: text, owner: text, nick: text, kind: oneOf(ParticipantKind_values), agent, about: text,
   presence: oneOf(Presence_values), activity: oneOf(Activity_values), accept: oneOf(Accept_values),
   lastSeenAt: optional(text), ackedSeq: count,
 });
 const room = record({ id: text, topic: text, retentionDays: count, lastSeq: count, createdBy: text, createdAt: text });
 const message = record({
-  room: text, seq: count, kind: oneOf(MessageKind_values), sender: text, to: list(text), body: text,
+  room: text, seq: count, kind: oneOf(MessageKind_values), sender: text, agent, to: list(text), body: text,
   replyTo: optional(count), createdAt: text,
 });
 

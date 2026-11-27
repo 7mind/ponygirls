@@ -1,5 +1,6 @@
 /** The plain-text report of `/blabber` without arguments. State first, provenance last. */
 import { CLIENT_CODE } from "./client.ts";
+import { describeAgent, unreportedText, type SelfIdentity } from "./identity.ts";
 import { WAKE_BUDGET, type WakeMode } from "./policy.ts";
 import type { ConnectionState, PollFailure } from "./poller.ts";
 import type { Connection, SettingsResolution } from "./settings.ts";
@@ -29,6 +30,10 @@ export interface StatusInput {
   budget: number;
   abortHold: boolean;
   delivered: number;
+  /** What this session reports about itself, as it is sent at attach. */
+  identity: SelfIdentity;
+  /** Why the room still has an older identification. */
+  identityFailure: PollFailure | null;
 }
 
 export function failureText(failure: PollFailure): string {
@@ -72,6 +77,9 @@ export function statusText(input: StatusInput): string {
   lines.push(`Wake: ${state.wake} (${WAKE_TEXT[state.wake]})`);
   if (state.enabled) lines.push(`Wake budget: ${input.budget} of ${WAKE_BUDGET} left until your next prompt${hold}`);
   lines.push(`Accept: ${state.accept} (${ACCEPT_TEXT[state.accept]})`);
+  lines.push(`Identifies as: ${describeAgent(input.identity.agent, true)} (self-reported to the room, not verified by the server)`);
+  if (input.identity.unreported.length > 0) lines.push(`Not reported: ${unreportedText(input.identity.unreported)}`);
+  if (input.identityFailure !== null) lines.push(`The room has an older identification: the change could not be sent (${failureText(input.identityFailure)})`);
   lines.push(input.delivered === 0 ? "Delivered: no messages in this session" : `Delivered: ${input.delivered} ${input.delivered === 1 ? "message" : "messages"} in this session`);
   lines.push(settings.kind === "ready"
     ? settingsText(settings.connection, input.defaultsPath)

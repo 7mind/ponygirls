@@ -3,8 +3,9 @@
  * cases run against the in-memory implementation, against the HTTP client
  * in front of it, and later against the real server.
  *
- * The clauses are those of `blabber/models/current.baboon` and sections 5.2
- * and 5.3 of the design draft. Each case uses a room and session keys of its
+ * The clauses are those of `blabber/models/current.baboon` (with the server
+ * patterns of the agent identification) and sections 5.2 and 5.3 of the
+ * design draft. Each case uses a room and session keys of its
  * own, so a persistent server can be reused between runs. The contract names
  * no failure codes; a refused call is asserted as a `BlabberFailure`.
  */
@@ -13,6 +14,7 @@ import { randomBytes } from "node:crypto";
 import test from "node:test";
 import { Accept } from "@ponygirls/blabber-api/blabber/api/Accept.js";
 import { Activity } from "@ponygirls/blabber-api/blabber/api/Activity.js";
+import { AgentInfo } from "@ponygirls/blabber-api/blabber/api/AgentInfo.js";
 import { AttachRequest } from "@ponygirls/blabber-api/blabber/api/AttachRequest.js";
 import type { AttachResult } from "@ponygirls/blabber-api/blabber/api/AttachResult.js";
 import { DetachRequest } from "@ponygirls/blabber-api/blabber/api/DetachRequest.js";
@@ -49,6 +51,23 @@ interface Party {
   attached: AttachResult;
 }
 
+const HARNESS = "pi";
+
+/** A session id and the session key the contract derives from it. */
+function session(): { id: string; key: string } {
+  const id = unique("contract");
+  return { id, key: `${HARNESS}:${id}` };
+}
+
+/** The identification a case's client reports: that of a session with the given key. */
+function agentFor(key: string, model: string): AgentInfo {
+  return new AgentInfo("tester", "contract-host", HARNESS, key.slice(HARNESS.length + 1), model, "high");
+}
+
+function reported(agent: AgentInfo): string[] {
+  return [agent.username, agent.hostname, agent.harness, agent.sessionId, agent.model, agent.effort];
+}
+
 export function blabberClientContract(label: string, open: () => Promise<ContractWorld>): void {
   const never = new AbortController().signal;
 
@@ -65,8 +84,8 @@ export function blabberClientContract(label: string, open: () => Promise<Contrac
 
   const join = async (world: ContractWorld, account: ContractAccount, room: string, nick: string, accept: Accept): Promise<Party> => {
     const client = world.client(account);
-    const key = unique("pi:contract");
-    const attached = await client.attach(new AttachRequest(room, key, "pi", nick, `${nick} at work`, accept, undefined), never);
+    const { key } = session();
+    const attached = await client.attach(new AttachRequest(room, key, agentFor(key, "provider/model-1"), nick, `${nick} at work`, accept, undefined), never);
     return { client, key, handle: attached.participant.handle, attached };
   };
   const say = (party: Party, room: string, to: string[], body: string, replyTo?: number): Promise<PostResult> =>
@@ -94,7 +113,7 @@ export function blabberClientContract(label: string, open: () => Promise<Contrac
     assert.equal(alice.attached.room.id, room);
     assert.equal(alice.attached.participant.nick, "worker");
     assert.equal(alice.handle, `${alice.attached.participant.owner}/worker`);
-    assert.equal(alice.attached.participant.harness, "pi");
+    assert.deepEqual(reported(alice.attached.participant.agent), ["tester", "contract-host", "pi", alice.key.slice(3), "provider/model-1", "high"]);
     assert.equal(alice.attached.participant.about, "worker at work");
     assert.equal(alice.attached.cursor, alice.attached.room.lastSeq, "a new participant has no backlog");
     assert.ok(alice.attached.roster.some((participant) => participant.handle === alice.handle));
@@ -222,7 +241,7 @@ export function blabberClientContract(label: string, open: () => Promise<Contrac
     const pulled = await poll(bob, room, bob.attached.cursor, 20, Activity.Idle);
     assert.deepEqual(pulled.messages.map((message) => message.body), ["from the same owner"]);
     // Attaching again with the other value changes the policy.
-    const again = await bob.client.attach(new AttachRequest(room, bob.key, "pi", "reviewer", "reviewer at work", Accept.Room, undefined), never);
+    const again = await bob.client.attach(new AttachRequest(room, bob.key, agentFor(bob.key, "provider/model-1"), "reviewer", "reviewer at work", Accept.Room, undefined), never);
     assert.equal(again.participant.accept, Accept.Room);
     assert.equal(again.participant.handle, bob.handle);
     const later = await say(alice, room, [bob.handle], "admitted now");
@@ -239,7 +258,7 @@ export function blabberClientContract(label: string, open: () => Promise<Contrac
     await bob.client.detach(new DetachRequest(room, bob.key, undefined), never);
     const third = await say(alice, room, [], "three, while bob was away");
     assert.deepEqual(third.recipients, [], "a detached participant is no recipient");
-    const back = await bob.client.attach(new AttachRequest(room, bob.key, "pi", "reviewer", "back", Accept.Room, undefined), never);
+    const back = await bob.client.attach(new AttachRequest(room, bob.key, agentFor(bob.key, "provider/model-1"), "reviewer", "back", Accept.Room, undefined), never);
     assert.equal(back.cursor, first.seq);
     assert.equal(back.participant.handle, bob.handle);
     assert.deepEqual((await poll(bob, room, back.cursor, 20, Activity.Idle)).messages.map((message) => message.body), ["two", "three, while bob was away"]);
@@ -272,8 +291,8 @@ export function blabberClientContract(label: string, open: () => Promise<Contrac
     assert.equal(roster.room.id, room);
     const row = roster.participants.find((participant) => participant.handle === bob.handle);
     assert.ok(row !== undefined);
-    assert.deepEqual([row.nick, row.harness, row.about, row.activity, row.accept, row.presence],
-      ["reviewer", "pi", "reviewer at work", Activity.Busy, Accept.Own, Presence.Online]);
+    assert.deepEqual([row.nick, row.about, row.activity, row.accept, row.presence], ["reviewer", "reviewer at work", Activity.Busy, Accept.Own, Presence.Online]);
+    assert.deepEqual(reported(row.agent), ["tester", "contract-host", "pi", bob.key.slice(3), "provider/model-1", "high"]);
     await bob.client.detach(new DetachRequest(room, bob.key, undefined), never);
     const after = await alice.client.roster(new RosterRequest(room), never);
     const gone = after.participants.find((participant) => participant.handle === bob.handle);
@@ -283,7 +302,7 @@ export function blabberClientContract(label: string, open: () => Promise<Contrac
   scenario("post, pull, history and roster need a participant of the caller's account in the room", async (world, room) => {
     const alice = await join(world, "first", room, "worker", Accept.Room);
     const stranger = world.client("second");
-    const key = unique("pi:contract");
+    const { key } = session();
     await refused(stranger.post(new PostRequest(room, key, [], "let me in", undefined, unique("request")), never));
     await refused(stranger.pull(new PullRequest(room, key, 0, 20, 0, Activity.Idle), never));
     await refused(stranger.history(new HistoryRequest(room, undefined, 20), never));
@@ -292,6 +311,43 @@ export function blabberClientContract(label: string, open: () => Promise<Contrac
     await alice.client.detach(new DetachRequest(room, alice.key, undefined), never);
     await refused(say(alice, room, [], "after leaving"));
     await refused(poll(alice, room, 0, 20, Activity.Idle));
+  });
+
+  scenario("a message carries its sender's identification as it was when the message was posted", async (world, room) => {
+    const alice = await join(world, "first", room, "worker", Accept.Room);
+    const bob = await join(world, "second", room, "reviewer", Accept.Room);
+    const before = await say(alice, room, [], "with the first model");
+    // Attaching again with the same session key replaces the identification, for example after a model change.
+    const changed = new AgentInfo("", "", HARNESS, alice.key.slice(3), "provider/model-2", "");
+    const again = await alice.client.attach(new AttachRequest(room, alice.key, changed, "worker", "worker at work", Accept.Room, undefined), never);
+    assert.equal(again.participant.handle, alice.handle);
+    assert.deepEqual(reported(again.participant.agent), ["", "", "pi", alice.key.slice(3), "provider/model-2", ""], "empty values are admitted and kept");
+    const after = await say(alice, room, [], "with the second model");
+    const pulled = await poll(bob, room, bob.attached.cursor, 20, Activity.Idle);
+    assert.deepEqual(pulled.messages.map((message) => [message.seq, ...reported(message.agent)]), [
+      [before.seq, "tester", "contract-host", "pi", alice.key.slice(3), "provider/model-1", "high"],
+      [after.seq, "", "", "pi", alice.key.slice(3), "provider/model-2", ""],
+    ]);
+    const history = await bob.client.history(new HistoryRequest(room, undefined, 20), never);
+    assert.deepEqual(history.messages.map((message) => message.agent.model), ["provider/model-1", "provider/model-2"], "history keeps the snapshots too");
+    const roster = await bob.client.roster(new RosterRequest(room), never);
+    assert.equal(roster.participants.find((participant) => participant.handle === alice.handle)?.agent.model, "provider/model-2");
+  });
+
+  scenario("attach refuses a session key that is not harness:sessionId and values outside the identification patterns", async (world, room) => {
+    const client = world.client("first");
+    const { id, key } = session();
+    const attempt = (sessionKey: string, agent: AgentInfo): Promise<unknown> =>
+      client.attach(new AttachRequest(room, sessionKey, agent, "worker", "", Accept.Room, undefined), never);
+    await refused(attempt(`${HARNESS}:${id}-other`, new AgentInfo("", "", HARNESS, id, "", "")));
+    await refused(attempt(`claude:${id}`, new AgentInfo("", "", HARNESS, id, "", "")));
+    await refused(attempt(key, new AgentInfo("two words", "", HARNESS, id, "", "")));
+    await refused(attempt(key, new AgentInfo("", "host_name", HARNESS, id, "", "")));
+    await refused(attempt(key, new AgentInfo("", "", HARNESS, id, "a model (x)", "")));
+    await refused(attempt(key, new AgentInfo("", "", HARNESS, id, "", "High")));
+    // The same request with admissible values is accepted.
+    const attached = await attempt(key, new AgentInfo("", "", HARNESS, id, "", "")) as AttachResult;
+    assert.equal(attached.participant.nick, "worker");
   });
 
   scenario("a second session of one account cannot take a nick that is in use in the room", async (world, room) => {

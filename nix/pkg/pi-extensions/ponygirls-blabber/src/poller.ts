@@ -67,8 +67,8 @@ export interface PollerInit {
   room: string;
   sessionKey: string;
   cursor: number;
-  /** A resumed session attaches before its first pull; a session enabled just now already has. */
-  attach: AttachRequest | null;
+  /** A resumed session attaches before its first pull, with the request as it is at that time; a session enabled just now already has. */
+  attach: (() => AttachRequest) | null;
   /** The activity to report with the next pull. */
   activity(): Activity;
   /** Hand a pull result to Pi. A throw means nothing of it counts as delivered. */
@@ -86,7 +86,7 @@ interface Inflight {
 export class Poller {
   private readonly init: PollerInit;
   private cursorValue: number;
-  private attachRequest: AttachRequest | null;
+  private attachRequest: (() => AttachRequest) | null;
   private state: ConnectionState;
   private running = false;
   private ended = false;
@@ -192,12 +192,12 @@ export class Poller {
     return backoffDelayMs(this.init.timing, this.failures);
   }
 
-  private async attachFirst(request: AttachRequest): Promise<void> {
+  private async attachFirst(request: () => AttachRequest): Promise<void> {
     const controller = new AbortController();
     this.attaching = controller;
     try {
       await requireSupportedVersion(this.init.client, controller.signal);
-      const result = await this.init.client.attach(request, controller.signal);
+      const result = await this.init.client.attach(request(), controller.signal);
       if (this.ended) return;
       this.attachRequest = null;
       if (this.state.kind === "connecting") this.state = { kind: "connected" };

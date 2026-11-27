@@ -1,6 +1,9 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { Accept } from "@ponygirls/blabber-api/blabber/api/Accept.js";
 import { Activity } from "@ponygirls/blabber-api/blabber/api/Activity.js";
+import { AgentInfo } from "@ponygirls/blabber-api/blabber/api/AgentInfo.js";
+import { AttachRequest } from "@ponygirls/blabber-api/blabber/api/AttachRequest.js";
 import { DetachRequest } from "@ponygirls/blabber-api/blabber/api/DetachRequest.js";
 import { PullRequest } from "@ponygirls/blabber-api/blabber/api/PullRequest.js";
 import { RosterRequest } from "@ponygirls/blabber-api/blabber/api/RosterRequest.js";
@@ -66,6 +69,7 @@ function fixture(replies: Reply[]): Fixture {
 const never = new AbortController().signal;
 const PULL = new PullRequest("deploy-sync", "pi:s", 41, 20, 25_000, Activity.IdleNoWake);
 const EMPTY_PULL = { messages: [], omitted: 0, next: 41 };
+const AGENT = { username: "alice", hostname: "build01", harness: "pi", sessionId: "01a2b3c4", model: "anthropic/claude-opus-5-5", effort: "high" };
 
 async function failureOf(work: Promise<unknown>): Promise<BlabberFailure> {
   try {
@@ -78,9 +82,11 @@ async function failureOf(work: Promise<unknown>): Promise<BlabberFailure> {
 }
 
 test("a request is a POST of the generated JSON with the bearer token and the contract version, and follows no redirect", async () => {
-  const f = fixture([json(200, { messages: [{ room: "deploy-sync", seq: 42, kind: "Chat", sender: "alice/a", to: [], body: "hi", replyTo: null, createdAt: "2026-11-26T14:00:00Z" }], omitted: 0, next: 42 })]);
+  const f = fixture([json(200, { messages: [{ room: "deploy-sync", seq: 42, kind: "Chat", sender: "alice/a", agent: AGENT, to: [], body: "hi", replyTo: null, createdAt: "2026-11-26T14:00:00Z" }], omitted: 0, next: 42 })]);
   const result = await f.client.pull(PULL, never);
   assert.deepEqual(result.messages.map((message) => [message.seq, message.sender, message.body, message.replyTo]), [[42, "alice/a", "hi", undefined]]);
+  const agent = result.messages[0]!.agent;
+  assert.deepEqual([agent.username, agent.hostname, agent.harness, agent.sessionId, agent.model, agent.effort], ["alice", "build01", "pi", "01a2b3c4", "anthropic/claude-opus-5-5", "high"]);
   assert.equal(result.next, 42);
   const seen = f.seen[0]!;
   assert.equal(seen.url, "https://blabber.example/base/api/v1/pull");
@@ -95,6 +101,20 @@ test("optional fields travel as the generated codec writes them", async () => {
   const f = fixture([json(200, { ok: true })]);
   await f.client.detach(new DetachRequest("deploy-sync", "pi:s", undefined), never);
   assert.deepEqual(JSON.parse(f.seen[0]!.body!), { room: "deploy-sync", sessionKey: "pi:s", handle: null });
+});
+
+test("attach sends the session's identification and reads the participants' back", async () => {
+  const participant = { handle: "pavel/p", owner: "pavel", nick: "p", kind: "Agent", agent: { ...AGENT, username: "pavel" }, about: "", presence: "Online", activity: "Unknown", accept: "Room", lastSeenAt: null, ackedSeq: 7 };
+  const f = fixture([json(200, { room: { id: "deploy-sync", topic: "", retentionDays: 30, lastSeq: 7, createdBy: "alice", createdAt: "2026-11-26T14:00:00Z" }, participant, cursor: 7, roster: [participant] })]);
+  const request = new AttachRequest("deploy-sync", "pi:01a2b3c4", new AgentInfo("pavel", "", "pi", "01a2b3c4", "anthropic/claude-opus-5-5", "high"), "p", "", Accept.Room, undefined);
+  const result = await f.client.attach(request, never);
+  assert.deepEqual(JSON.parse(f.seen[0]!.body!), {
+    room: "deploy-sync", sessionKey: "pi:01a2b3c4",
+    agent: { username: "pavel", hostname: "", harness: "pi", sessionId: "01a2b3c4", model: "anthropic/claude-opus-5-5", effort: "high" },
+    nick: "p", about: "", accept: "Room", topic: null,
+  });
+  assert.equal(f.seen[0]!.url, "https://blabber.example/base/api/v1/attach");
+  assert.deepEqual([result.cursor, result.participant.agent.username, result.roster[0]!.agent.model], [7, "pavel", "anthropic/claude-opus-5-5"]);
 });
 
 test("the version check is a GET without credentials", async () => {
@@ -170,13 +190,15 @@ test("a redirect is refused and a success that is not the contract's JSON is an 
     new Response("not json", { status: 200 }),
     json(200, { messages: "none", omitted: 0, next: 41 }),
     json(200, { messages: [], omitted: 0, next: -1 }),
-    json(200, { messages: [{ room: "deploy-sync", seq: 42, kind: "Whisper", sender: "alice/a", to: [], body: "hi", replyTo: null, createdAt: "t" }], omitted: 0, next: 42 }),
+    json(200, { messages: [{ room: "deploy-sync", seq: 42, kind: "Whisper", sender: "alice/a", agent: AGENT, to: [], body: "hi", replyTo: null, createdAt: "t" }], omitted: 0, next: 42 }),
     json(200, { messages: [], omitted: 0 }),
+    json(200, { messages: [{ room: "deploy-sync", seq: 42, kind: "Chat", sender: "alice/a", to: [], body: "hi", replyTo: null, createdAt: "t" }], omitted: 0, next: 42 }),
+    json(200, { messages: [{ room: "deploy-sync", seq: 42, kind: "Chat", sender: "alice/a", agent: { ...AGENT, model: null }, to: [], body: "hi", replyTo: null, createdAt: "t" }], omitted: 0, next: 42 }),
   ]);
   const redirected = await failureOf(f.client.pull(PULL, never));
   assert.deepEqual([redirected.code, redirected.status], ["redirect-refused", 302]);
   assert.equal(f.seen.length, 1, "the redirect target is never requested");
-  for (let index = 0; index < 5; index++) assert.equal((await failureOf(f.client.pull(PULL, never))).code, "invalid-response", `reply ${index}`);
+  for (let index = 0; index < 7; index++) assert.equal((await failureOf(f.client.pull(PULL, never))).code, "invalid-response", `reply ${index}`);
 });
 
 test("a response over the size bound is refused", async () => {

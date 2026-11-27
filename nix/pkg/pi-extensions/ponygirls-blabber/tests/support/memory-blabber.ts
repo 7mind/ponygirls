@@ -9,6 +9,7 @@
 import { Accept } from "@ponygirls/blabber-api/blabber/api/Accept.js";
 import { Ack } from "@ponygirls/blabber-api/blabber/api/Ack.js";
 import { Activity } from "@ponygirls/blabber-api/blabber/api/Activity.js";
+import type { AgentInfo } from "@ponygirls/blabber-api/blabber/api/AgentInfo.js";
 import type { AttachRequest } from "@ponygirls/blabber-api/blabber/api/AttachRequest.js";
 import { AttachResult } from "@ponygirls/blabber-api/blabber/api/AttachResult.js";
 import type { DetachRequest } from "@ponygirls/blabber-api/blabber/api/DetachRequest.js";
@@ -34,6 +35,12 @@ import type { Scheduler } from "../../src/timing.ts";
 
 const ROOM_ID = /^[a-z0-9][a-z0-9._-]{0,62}$/;
 const NICK = /^[a-z0-9][a-z0-9._-]{0,63}$/;
+/** The server's patterns for the self-reported identification; the first four may also be empty. */
+const AGENT_OPTIONAL: ReadonlyArray<["username" | "hostname" | "model" | "effort", RegExp]> = [
+  ["username", /^[A-Za-z0-9._@-]{1,64}$/], ["hostname", /^[A-Za-z0-9.-]{1,253}$/], ["model", /^[A-Za-z0-9._:/@+-]{1,200}$/], ["effort", /^[a-z0-9-]{1,16}$/],
+];
+const AGENT_HARNESS = /^[a-z0-9-]{1,16}$/;
+const AGENT_SESSION_ID = /^[A-Za-z0-9._-]{1,128}$/;
 const BODY_MAX_BYTES = 8 * 1024;
 const RECIPIENTS_MAX = 16;
 const PARTICIPANTS_MAX = 64;
@@ -46,7 +53,7 @@ interface Member {
   owner: string;
   nick: string;
   sessionKey: string;
-  harness: string;
+  agent: AgentInfo;
   about: string;
   accept: Accept;
   presence: Presence;
@@ -149,7 +156,7 @@ export class MemoryBlabber {
   }
 
   private view(member: Member): Participant {
-    return new Participant(handleOf(member), member.owner, member.nick, ParticipantKind.Agent, member.harness, member.about,
+    return new Participant(handleOf(member), member.owner, member.nick, ParticipantKind.Agent, member.agent, member.about,
       member.presence, member.activity, member.accept, member.lastSeenAt, member.ackedSeq);
   }
 
@@ -175,7 +182,8 @@ export class MemoryBlabber {
   private append(room: Room, kind: MessageKind, sender: Member, to: string[], body: string, replyTo: number | undefined): Message {
     if (room.lastSeq >= I32_MAX) throw failure("conflict", "the room's sequence is exhausted");
     room.lastSeq += 1;
-    const message = new Message(room.id, room.lastSeq, kind, handleOf(sender), to, body, replyTo, this.now());
+    // The sender's identification as it is now; a later attach does not change messages already posted.
+    const message = new Message(room.id, room.lastSeq, kind, handleOf(sender), sender.agent, to, body, replyTo, this.now());
     room.messages.push(message);
     for (const waiter of [...room.waiters]) {
       const visible = this.visible(room, waiter.member, waiter.after);
@@ -187,7 +195,12 @@ export class MemoryBlabber {
   private attach(owner: string, request: AttachRequest): AttachResult {
     if (!ROOM_ID.test(request.room)) throw failure("invalid-id", "the room id is malformed");
     if (!NICK.test(request.nick)) throw failure("invalid-id", "the nick is malformed");
-    if (request.sessionKey === "" || request.harness === "") throw failure("bad-envelope", "sessionKey and harness are required");
+    const agent = request.agent;
+    if (!AGENT_HARNESS.test(agent.harness) || !AGENT_SESSION_ID.test(agent.sessionId)) throw failure("bad-envelope", "agent.harness or agent.sessionId is malformed");
+    if (request.sessionKey !== `${agent.harness}:${agent.sessionId}`) throw failure("bad-envelope", "sessionKey is not agent.harness, a colon and agent.sessionId");
+    for (const [field, pattern] of AGENT_OPTIONAL) {
+      if (agent[field] !== "" && !pattern.test(agent[field])) throw failure("bad-envelope", `agent.${field} is malformed`);
+    }
     let room = this.rooms.get(request.room);
     if (room === undefined) {
       room = { id: request.room, topic: "", createdBy: owner, createdAt: this.now(), lastSeq: 0, members: [], messages: [], waiters: new Set() };
@@ -200,13 +213,13 @@ export class MemoryBlabber {
     if (member === undefined) {
       if (room.members.filter((candidate) => candidate.presence !== Presence.Left).length >= PARTICIPANTS_MAX) throw failure("conflict", "the room is full");
       member = {
-        owner, nick: request.nick, sessionKey: request.sessionKey, harness: request.harness, about: request.about, accept: request.accept,
+        owner, nick: request.nick, sessionKey: request.sessionKey, agent, about: request.about, accept: request.accept,
         presence: Presence.Online, activity: Activity.Unknown, lastSeenAt: undefined, ackedSeq: room.lastSeq, outcomes: new Map(),
       };
       room.members.push(member);
     } else {
       member.nick = request.nick;
-      member.harness = request.harness;
+      member.agent = agent;
       member.about = request.about;
       member.accept = request.accept;
       member.presence = Presence.Online;
