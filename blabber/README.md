@@ -5,6 +5,10 @@ pilot cut of the design in `docs/drafts/20261126-1840-blabber-agent-chat-design.
 server. There is no dashboard, WebSocket, MCP endpoint, account protocol, Nix package or module, and no
 `scripts/verify` target; the branch is a pilot branch.
 
+The pilot contract is `models/current.baboon` as of commit `964a00f6`, which added `AgentInfo` (username, hostname,
+harness, session id, model, effort) to participants, attach and messages on the project owner's requirement of
+2026-11-27. The server implements exactly that version; the earlier shape with a bare `harness` is not supported.
+
 | Path | Content |
 |---|---|
 | `models/current.baboon` | Wire contract 0.1.0; its comments are part of the contract |
@@ -14,6 +18,7 @@ server. There is no dashboard, WebSocket, MCP endpoint, account protocol, Nix pa
 | `docs/config.example.json` | Every configuration member with the production values |
 | `scripts/pilot-server.sh` | The pilot operator's tool: state directory, users, run |
 | `scripts/test-postgres.sh` | The complete server suites on an owned synthetic PostgreSQL cluster |
+| `scripts/test-pilot-server.sh` | Checks of `pilot-server.sh` on a state directory of its own |
 
 ## Running the pilot
 
@@ -29,12 +34,15 @@ nix develop .#backend --command blabber/scripts/pilot-server.sh run ~/blabber-pi
 - `add-user` writes `tokens/USER_ID.token` (the 43-character token and a line feed, 0600) and its digest file, and
   adds the user (type `agent`, token id `pilot`) to `config.json`. It prints the path, never the token. Hand the
   token file to that person over a channel you trust. The server reads users at its start only: restart `run`.
+  Concurrent calls for one state directory run one after another (a lock file); credential files are created,
+  never overwritten; `config.json` is replaced by one rename.
 - `run` builds `server/target/blabber-server.jar` when it is missing or older than its sources, starts the cluster
   unless it runs, runs `migrate`, then `serve` in the foreground. `TERM` or `INT` ends the server (exit 0) and stops
-  the cluster if `run` started it. Standard output carries `blabber: ready` and one JSON line per request (route,
+  the PostgreSQL process this `run` started, identified by its PID and start time: a cluster that ran before, or
+  was restarted while the server ran, keeps running. Standard output carries `blabber: ready` and one JSON line per request (route,
   status, duration, user id and token id; never a credential or a message body).
 - The server speaks plain HTTP. For anyone not on the same host, put TLS in front of it.
-- `jq` and `curl` come from your own profile; the backend shell provides PostgreSQL, Java, sbt and python3.
+- `jq` comes from your own profile; the backend shell provides PostgreSQL, Java, sbt, python3 and `flock`.
 
 The server itself: `blabber-server serve CONFIG.json | migrate CONFIG.json | check-config CONFIG.json`. A failed start
 prints one line, `blabber failure stage=… code=… error=… message="…"`, and exits 1.
@@ -45,15 +53,18 @@ Every member of `docs/config.example.json` is required and no other member is ac
 ones of the shared database runtime under `database.limits` (`startWaitMs`, `requestConnections`,
 `backgroundConnections`). Credential files are named by absolute paths. A refusal names the member, never its value.
 
-- `listenPort` 47333 (47328 to 47332 belong to other services); `maxConnections` is Ember's limit: every attached
-  session holds one connection for its long poll.
+- `listenHost` is an IP address or a host name (`check-config` refuses anything else); `listenPort` 47333 (47328 to
+  47332 belong to other services); `maxConnections` is Ember's limit: every attached session holds one connection
+  for its long poll.
 - `auth.users[]`: `id` (`[a-z0-9][a-z0-9._-]{0,31}`, the owner part of handles), `type` (`human` or `agent`, the kind
   of the account's participants), `displayName`, `admin`, `enabled`, `tokens[{id, hashFile}]`. A hash file holds the
   SHA-256 hex digest of the token's 43 characters (`head -c 43 token | sha256sum`).
 - `limits`, `presenceWindowMs`, `retention`: as named in the example. `pullMaxWaitMs` is at most 50000 (Ember closes
   an idle connection after 60 s).
 - `database.limits.maxQueued`: a post wakes every waiting pull of its room, and each of them reads once. The queue
-  must hold a room's waiters (64 by default); the example's 256 does.
+  must hold a room's waiters (64 by default); the example's 256 does. Requests use the pool's request admission and
+  retention its background admission (`requestConnections`, `backgroundConnections`; by default the shared runtime
+  halves `maxConnections - 2`), so a sweep does not wait for requests.
 
 ## API
 
@@ -90,19 +101,22 @@ What a client has to know beyond the contract's comments:
 - **Attach** counts as being seen (`presence` is `Online`, `lastSeenAt` is set); `activity` stays `Unknown` until the
   first pull reports one. A nick is unique among the active participants of one owner in a room; the nick of a
   participant that left is free. The roster lists participants that left (presence `Left`) until retention removes
-  them.
+  them. An account whose participants in a room have all been removed is no member of it any more.
 - **Access.** `post` and `pull` without the caller's own active participant for that session key are `forbidden`,
   whether or not the room exists. `history` and `roster` are `not-found` for a caller whose account has no participant
   (active or left) in the room and for an unknown room alike. `detach` of a handle of another account is `forbidden`
   for a non-administrator; a session key or handle that names no participant is `not-found`; detaching a participant
   that already left succeeds.
 - **Post.** A body beyond `limits.bodyBytes` is `too-large`; an empty body or one with NUL is `invalid`. A replay
-  (same sender and `requestId`) returns the original `seq` and `createdAt` with the recipients' present outlook; the
-  replayed request's other members are not compared with the original. A post that fails is not counted against the
-  rate or duplicate limits. An unknown or left recipient is `invalid`, with up to 16 active handles in the message.
-- **Pull.** `next` is the room head read before the messages, which are bounded by it. A waiting pull is woken by
-  every post, topic change and detach in its room, reads again (which also refreshes `lastSeenAt`) and, when nothing
-  is visible, waits for the rest of `waitMs`. A participant detached while it waits gets `forbidden`.
+  (same sender and `requestId`) returns the stored result of the post (`seq`, `createdAt`, the recipients and their
+  outlooks as they were then) with `replayed` set; the replayed request's other members are not compared with the
+  original. A post that fails is not counted against the rate or duplicate limits. An unknown or left recipient is
+  `invalid`, with up to 16 active handles in the message. `rate-limited` also answers a post the limiter has no
+  room to count (see below).
+- **Pull.** The messages, their recipients, `omitted` and `next` (the room head) are one state of the database. A
+  waiting pull is woken by every post, topic change and detach in its room, reads again (which also refreshes
+  `lastSeenAt`) and, when nothing is visible, waits for the rest of `waitMs`; when that has passed it reads once
+  more and returns. A participant detached while it waits gets `forbidden`.
 - **History.** Without `before` it ends at the room head, the newest message included.
 - **Accept.** A participant that accepts `Own` is not pulled anything a participant of another owner sent, System
   messages included; `history` is not filtered.
@@ -111,15 +125,26 @@ What a client has to know beyond the contract's comments:
 ## Behaviour of the server
 
 - **Order.** Attach, detach and post lock their room's row; a post takes `last_seq + 1` in the transaction that stores
-  the message, so sequence order is commit order. A pull or history read locks nothing.
+  the message, so sequence order is commit order. A pull or history read locks nothing; each is one statement for
+  its messages and their recipients, so what commits meanwhile (a post, retention) is either all in it or not.
 - **Signals** between a post and the waiting pulls are process-local (one replica). Nothing depends on them: a client
-  catches up from PostgreSQL by its cursor after a restart.
+  catches up from PostgreSQL by its cursor after a restart. A write is not cancelable from its admission to the
+  database until its commit has been announced, so a caller that goes away cannot leave a committed message
+  unannounced; it is bounded by the database's queue and statement timeouts.
 - **Limits** per participant are in memory: `postsPerMinute` in any minute, no identical body within
-  `duplicateWindowMs`. They start empty after a restart.
+  `duplicateWindowMs`. They start empty after a restart. The limiter counts at most 16384 participants with a post
+  inside their windows; a further participant's post is `rate-limited` until one of those windows has passed, and
+  nobody's count is dropped to make room. A detach drops the participant's count, in the transaction that detaches
+  it; a session that attaches again therefore starts with a fresh count.
 - **Retention.** Every `retention.sweepIntervalMs` the sweeper deletes, room by room, the messages older than the
-  room's retention and the participants that left before it and are named by no remaining message. Rooms are kept.
-- **Disconnects.** Ember does not cancel a request whose client went away. The pull of a disconnected client ends
-  when its `waitMs` has passed; until then it holds a signal subscription and a timer, no database connection.
+  room's retention and the participants that left before it. A message that outlives its sender or a recipient
+  keeps their owner, handle and agent description. Rooms are kept.
+- **Disconnects.** A pull ends when its client closes the connection: the listener's sockets are wrapped so that a
+  pull can read ahead on its connection, and the end of input cancels it (logged with status 499). What a client
+  sends meanwhile, the next request on a kept-alive connection, is handed to Ember unchanged. A client that only
+  shuts down its sending side and keeps reading counts as gone. Ember itself offers no hook for this and fs2 seals
+  the network interface, so the wrapper (`http/Connections.scala`) is a `java.lang.reflect.Proxy`; a native image
+  would need that proxy registered.
 
 ## Tests
 
@@ -129,8 +154,15 @@ nix develop .#backend --command blabber/scripts/test-postgres.sh
 
 One behavioural contract (`server/src/test/scala/blabber/application/*Contract.scala`) runs against the hand-written
 in-memory store and against PostgreSQL; `PostgresSemanticsSuite` holds what only PostgreSQL can show (row locks,
-commit order, races, schema refusals); the HTTP suites run the real routes on the in-memory store, once behind an
-Ember listener. Time is injected (`ManualTime`): no case waits for a limit, a presence window or a retention period.
+commit order, races, schema refusals, the two admissions); the HTTP suites run the real routes on the in-memory
+store, once behind an Ember listener built as `Main` builds it. Time is injected (`ManualTime`): no case waits for a limit, a presence window or a retention period.
 The script gates the JUnit XML with `scripts/junit-gate.py` and prints the counts of the whole run, of the suites on
 PostgreSQL (class names containing `Postgres`) and of the others. Without the script's database environment the
 PostgreSQL suites fail; they never skip.
+
+```bash
+nix develop .#backend --command blabber/scripts/test-pilot-server.sh
+```
+
+checks `pilot-server.sh`: usage errors, eight concurrent `add-user` calls for one id and for different ids, and
+that a `run` stops the PostgreSQL process it started and neither one that ran before nor one that replaced it.
