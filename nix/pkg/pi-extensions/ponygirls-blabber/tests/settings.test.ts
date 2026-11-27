@@ -208,3 +208,34 @@ test("an endpoint that carries the credential is refused, literal or from the fi
   assert.deepEqual(unreadable, { kind: "error", code: "invalid-credential", detail: "the token file cannot be opened" });
   assert.deepEqual(requireUsableCredential({ kind: "unconfigured" }, fromFile), { kind: "unconfigured" });
 });
+
+test("an endpoint whose path holds a percent sign is refused as invalid before the credential is read, and the error repeats neither", () => {
+  const PERCENT_REFUSED = "the endpoint must not contain a percent sign: it is an origin with an optional plain path prefix";
+  // The token with one character percent-encoded, next to an escape that cannot be decoded: an invalid escape, invalid UTF-8.
+  const encoded = `${TOKEN.slice(0, 10)}%${TOKEN.charCodeAt(10).toString(16).toUpperCase()}${TOKEN.slice(11)}`;
+  const endpoints = [
+    `https://blabber.example/${encoded}/%zz`, `https://blabber.example/%C3%28/${encoded}`,
+    // A harmless escape that decodes, and dot segments the URL parser would remove together with their escapes.
+    "https://blabber.example/base%2Dprefix", "https://blabber.example/base/%2e%2e/x",
+  ];
+  for (const endpoint of endpoints) {
+    for (const credential of [{ BLABBER_TOKEN: TOKEN }, { BLABBER_TOKEN_FILE: "/run/secrets/blabber-token" }]) {
+      let reads = 0;
+      const resolution = requireUsableCredential(resolveConnection(null, { BLABBER_URL: endpoint, ...credential }), () => {
+        reads++;
+        return TOKEN;
+      });
+      assert.deepEqual(resolution, { kind: "error", code: "invalid-endpoint", detail: PERCENT_REFUSED }, endpoint);
+      assert.equal(reads, 0, `${endpoint}: refused before the credential check`);
+    }
+    // The defaults file is held to the same rule.
+    const fromFile = resolveConnection(JSON.stringify({ version: 1, endpoint, tokenFile: "/run/secrets/blabber-token", allowInsecureHttp: false }), {});
+    assert.deepEqual(fromFile, { kind: "error", code: "invalid-endpoint", detail: PERCENT_REFUSED }, endpoint);
+  }
+  assert.doesNotMatch(PERCENT_REFUSED, /blabber\.example|AbCdEfGh/);
+  // A plain path prefix is still an endpoint.
+  assert.equal(normalizeEndpoint("https://blabber.example/base/prefix/", false), "https://blabber.example/base/prefix");
+  assert.deepEqual(requireUsableCredential(resolveConnection(null, { BLABBER_URL: "https://blabber.example/base/prefix", BLABBER_TOKEN: TOKEN }), () => TOKEN), {
+    kind: "ready", connection: { endpoint: "https://blabber.example/base/prefix", credential: { kind: "literal", token: TOKEN } },
+  });
+});

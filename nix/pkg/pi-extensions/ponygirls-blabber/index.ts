@@ -19,8 +19,9 @@ import { Presence } from "@ponygirls/blabber-api/blabber/api/Presence.js";
 import type { PullResult } from "@ponygirls/blabber-api/blabber/api/PullResult.js";
 import { BORDER_ORDER, borderBadge } from "@ponygirls/pi-ui";
 import { blabberBadge, blabberBadgeCompact, type BadgeInput } from "./src/badge.ts";
-import { BlabberFailure, CLIENT_CODE, requireCoherentAttach, requireSupportedVersion, sessionKeyFor, type BlabberClient } from "./src/client.ts";
+import { BlabberFailure, CLIENT_CODE, requireCoherentAttach, requireSupportedVersion, sessionKeyFor, type BlabberClient, type TokenUse } from "./src/client.ts";
 import { COMMAND_DESCRIPTION, COMMAND_NAME, completeBlabberArguments, defaultNick, parseCommand, type Command } from "./src/commands.ts";
+import { CredentialBinding } from "./src/credential.ts";
 import { drawMarker, frame, safeHandle, sanitizeNotice } from "./src/framing.ts";
 import { HttpBlabberClient } from "./src/http-client.ts";
 import { sameAgent, selfIdentity, type SelfIdentity } from "./src/identity.ts";
@@ -46,7 +47,7 @@ const BADGE_KEY = "ponygirls-blabber";
 
 type NoticeLevel = "info" | "warning" | "error";
 /** The transitions that leave a line in the transcript. */
-type NoticeKind = "wake-budget-spent" | "outage" | "recovered" | "stopped";
+type NoticeKind = "wake-budget-spent" | "outage" | "recovered" | "stopped" | "credential-changed";
 
 export interface BlabberDependencies {
   /** Path of the defaults file, for messages. */
@@ -56,7 +57,8 @@ export interface BlabberDependencies {
   env: SettingsEnvironment;
   /** Reads the token now; throws `SettingsError` when it is unusable. */
   readToken(credential: Credential): string;
-  connect(connection: Connection): BlabberClient;
+  /** A client of the instance; `readToken` is called for each request with what it is for, and a throw sends nothing. */
+  connect(connection: Connection, readToken: (use: TokenUse) => string): BlabberClient;
   timing: Timing;
   scheduler: Scheduler;
   /** A fresh framing marker. */
@@ -76,6 +78,8 @@ interface Session {
   handle: string | null;
   /** The account `attach` confirmed for the running membership; null before the first confirmation. */
   owner: string | null;
+  /** The token the last successful attach used, as a digest in memory: other requests of the membership carry only it. */
+  credential: CredentialBinding;
   /** The cursor of the current room that the journal, the recorded state or `attach` established. */
   baseCursor: number;
   /** Restored from the journal at session start; only the user's input refills it. */
@@ -109,6 +113,12 @@ interface Session {
   waitingDirect: number;
   /** The published border badge; null while none is shown. */
   badge: BadgeHandle | null;
+}
+
+/** An attach that answered its request, and whether it replaced the token the membership was confirmed with. */
+interface Attached {
+  result: AttachResult;
+  replaced: boolean;
 }
 
 interface BadgeHandle {
@@ -335,19 +345,34 @@ export function registerBlabber(pi: ExtensionAPI, deps: BlabberDependencies): vo
    * Attaches with the identification as it is now. Every caller runs inside
    * the session's queue, so two attaches never overtake each other.
    */
-  const attachNow = async (s: Session, client: BlabberClient, room: string, nick: string, about: string, accept: AcceptMode, signal: AbortSignal): Promise<AttachResult> => {
+  const attachNow = async (s: Session, client: BlabberClient, room: string, nick: string, about: string, accept: AcceptMode, signal: AbortSignal): Promise<Attached> => {
     const { agent } = identityOf(s);
     const request = new AttachRequest(room, sessionKeyFor(s.sessionId), agent, nick, about, acceptOf(accept), undefined);
     const result = await client.attach(request, signal);
     // Before anything of it is used: its cursor may become a checkpoint.
     requireCoherentAttach(request, result);
+    let replaced = false;
     if (session === s) {
       s.handle = result.participant.handle;
       s.reportedAgent = agent;
       s.identityFailure = null;
+      replaced = s.credential.confirm(request);
     }
-    return result;
+    return { result, replaced };
   };
+
+  /** The membership was confirmed under another token than before, while the session was enabled. */
+  const credentialNotice = (s: Session, room: string): void => {
+    transcriptNotice(s, room, "credential-changed",
+      `Blabber: the credential changed; this session continues in room ${room} as ${safeHandle(s.handle === null ? "" : s.handle)}.`, "info");
+  };
+
+  /** A client whose every request first reads the token and holds it against the one the membership was confirmed with. */
+  const connectFor = (s: Session, connection: Connection): BlabberClient => deps.connect(connection, (use) => {
+    const token = deps.readToken(connection.credential);
+    s.credential.admit(use, token);
+    return token;
+  });
 
   /** The room has an older identification than the current one: send it, unless nothing can be sent now. */
   const reportIdentity = async (s: Session): Promise<void> => {
@@ -361,7 +386,8 @@ export function registerBlabber(pi: ExtensionAPI, deps: BlabberDependencies): vo
       return;
     }
     try {
-      const result = await attachNow(s, client, room, nick, s.state.about, s.state.accept, s.lifetime.signal);
+      const { result, replaced } = await attachNow(s, client, room, nick, s.state.about, s.state.accept, s.lifetime.signal);
+      if (replaced) credentialNotice(s, room);
       // Another account answered (the token changed): its membership has a cursor of its own.
       if (session === s && result.participant.owner !== s.owner) reconfirm(s);
     } catch (error) {
@@ -465,8 +491,9 @@ export function registerBlabber(pi: ExtensionAPI, deps: BlabberDependencies): vo
         const { nick } = s.state;
         // A command that ran first may have ended this poller or changed what is to be sent.
         if (session !== s || s.poller !== poller || !s.state.enabled || s.state.room !== room || nick === null) return null;
-        const result = await attachNow(s, client, room, nick, s.state.about, s.state.accept, signal);
+        const { result, replaced } = await attachNow(s, client, room, nick, s.state.about, s.state.accept, signal);
         if (session !== s || s.poller !== poller) return null;
+        if (replaced) credentialNotice(s, room);
         const owner = result.participant.owner;
         s.owner = owner;
         if (owner === cursorOwner) return null;
@@ -479,6 +506,9 @@ export function registerBlabber(pi: ExtensionAPI, deps: BlabberDependencies): vo
       }),
       activity: () => withHost(s, Activity.Unknown, () => reportedActivity(!s.ctx.isIdle(), s.state.wake, s.budget, s.abortHold)),
       deliver: (result) => deliver(s, endpoint, room, result),
+      credentialChanged: () => {
+        if (s.poller === poller) recredential(s);
+      },
       reporter: {
         failing: (kind, failure) => {
           if (kind === "outage") {
@@ -528,6 +558,19 @@ export function registerBlabber(pi: ExtensionAPI, deps: BlabberDependencies): vo
     startPoller(s, client, endpoint, room, true, cursor, s.owner);
   };
 
+  /**
+   * A request of the membership met another token than its last attach used,
+   * and nothing was sent. The running pull is withdrawn and nothing is pulled
+   * until an attach under the new token has confirmed room, nick, owner and
+   * policy; the owner it confirms selects the cursor. Returns the poller that
+   * confirms, or null when none can (polling stopped).
+   */
+  const recredential = (s: Session): Poller | null => {
+    if (s.poller === null || s.poller.connection.kind === "stopped") return null;
+    if (!s.poller.confirming) reconfirm(s);
+    return s.poller;
+  };
+
   const resume = (s: Session, endpoint: string, room: string, entries: readonly JournalEntry[]): void => {
     const halt = (failure: PollFailure, message: string): void => {
       s.halted = failure;
@@ -553,7 +596,7 @@ export function registerBlabber(pi: ExtensionAPI, deps: BlabberDependencies): vo
         `Blabber: this session is enabled for room ${room} on ${endpoint}, but the connection settings now name ${settings.connection.endpoint}. Nothing is polled; run /blabber enable ${room} to join there, or /blabber disable.`);
       return;
     }
-    const client = deps.connect(settings.connection);
+    const client = connectFor(s, settings.connection);
     s.client = client;
     // Provisional: the attach before the first pull confirms the account, and another account has another cursor.
     s.baseCursor = resumeCursor(entries, { sessionId: s.sessionId, endpoint, owner: s.state.owner, room });
@@ -570,7 +613,7 @@ export function registerBlabber(pi: ExtensionAPI, deps: BlabberDependencies): vo
     // them over only with proof of a clean stop; a new one (a new session, a fork, a clone) starts full.
     const wake = reconstructWake(entries, sessionId, event.reason !== "new" && event.reason !== "fork");
     const s: Session = {
-      ctx, sessionId, state, client: null, poller: null, handle: null, owner: null, baseCursor: 0, budget: wake.budget, abortHold: wake.abortHold,
+      ctx, sessionId, state, client: null, poller: null, handle: null, owner: null, credential: new CredentialBinding(), baseCursor: 0, budget: wake.budget, abortHold: wake.abortHold,
       holdCause: holdCauseAtStart(entries, sessionId),
       tracked: hasBlabberRecord(entries, sessionId),
       delivered: deliveredCount(entries, sessionId), halted: null, reportedAgent: null, identityFailure: null, identityTimer: null,
@@ -673,9 +716,24 @@ export function registerBlabber(pi: ExtensionAPI, deps: BlabberDependencies): vo
       const s = current(ctx);
       if (s === null || !s.state.enabled || s.client === null || s.state.room === null) throw new Error(NOT_ENABLED);
       const combined = signal === undefined ? s.lifetime.signal : AbortSignal.any([signal, s.lifetime.signal]);
-      try {
-        const outcome = await runTool({ client: s.client, room: s.state.room, sessionKey: sessionKeyFor(s.sessionId), self: s.handle, nextMarker: deps.nextMarker },
+      const attempt = async () => {
+        if (!s.state.enabled || s.client === null || s.state.room === null) throw new Error(NOT_ENABLED);
+        return runTool({ client: s.client, room: s.state.room, sessionKey: sessionKeyFor(s.sessionId), self: s.handle, nextMarker: deps.nextMarker },
           toolCallId, params, combined);
+      };
+      try {
+        let outcome;
+        try {
+          outcome = await attempt();
+        } catch (error) {
+          if (!(error instanceof BlabberFailure && error.code === CLIENT_CODE.credentialChanged)) throw error;
+          // Nothing was sent: the call goes out once the membership is confirmed under the new token.
+          const poller = recredential(s);
+          if (poller === null) throw error;
+          const confirmed = await poller.attachOutcome(combined);
+          if (!confirmed.ok) throw confirmed.error;
+          outcome = await attempt();
+        }
         return { content: [{ type: "text", text: outcome.text }], details: outcome.details };
       } catch (error) {
         throw toolError(error);
@@ -746,7 +804,7 @@ export function registerBlabber(pi: ExtensionAPI, deps: BlabberDependencies): vo
     const about = command.about !== null ? command.about : sameRoom ? previous.about : "";
     const sessionKey = sessionKeyFor(s.sessionId);
     const signal = s.lifetime.signal;
-    const client = deps.connect(connection);
+    const client = connectFor(s, connection);
     try {
       await requireSupportedVersion(client, signal);
     } catch (error) {
@@ -772,7 +830,8 @@ export function registerBlabber(pi: ExtensionAPI, deps: BlabberDependencies): vo
     }
     let result: AttachResult;
     try {
-      result = await attachNow(s, client, command.room, nick, about, previous.accept, signal);
+      // A user's enable names the handle in its answer; a replaced token needs no notice of its own.
+      ({ result } = await attachNow(s, client, command.room, nick, about, previous.accept, signal));
     } catch (error) {
       if (!alive(s)) return;
       const reason = reasonOf(error);
@@ -890,7 +949,8 @@ export function registerBlabber(pi: ExtensionAPI, deps: BlabberDependencies): vo
     let refused: string | null = null;
     let confirmed: { owner: string; cursor: number; base: number } | null = null;
     try {
-      const result = await attachNow(s, client, room, nick, s.state.about, mode, s.lifetime.signal);
+      const { result, replaced } = await attachNow(s, client, room, nick, s.state.about, mode, s.lifetime.signal);
+      if (replaced) credentialNotice(s, room);
       const owner = result.participant.owner;
       // Another account answered (the token changed): its own checkpoint, or the cursor it was given.
       const base = owner === cursorOwner ? s.baseCursor : enableCursor(ctx.sessionManager.getEntries(), { sessionId: s.sessionId, endpoint, owner, room }, result.cursor);
@@ -1003,8 +1063,8 @@ export default function blabberExtension(pi: ExtensionAPI): void {
     },
     env: process.env,
     readToken,
-    connect: (connection) => new HttpBlabberClient({
-      endpoint: connection.endpoint, readToken: () => readToken(connection.credential),
+    connect: (connection, readTokenFor) => new HttpBlabberClient({
+      endpoint: connection.endpoint, readToken: readTokenFor,
       fetch: (input, init) => fetch(input, init), timing: PRODUCTION_TIMING, scheduler: systemScheduler,
     }),
     timing: PRODUCTION_TIMING,
