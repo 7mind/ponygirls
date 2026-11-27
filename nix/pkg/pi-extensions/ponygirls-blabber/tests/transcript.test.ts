@@ -87,7 +87,7 @@ test("narrowing shortens the text, then drops it, then shortens the outcome; roo
       const line = at(batch, width);
       assert.ok(visibleWidth(line) <= width, `${width}: ${line}`);
       assert.match(line, /^💬 deploy-sync · /, `${width}: the room stays`);
-      assert.ok(batch.messages.length > 1 || line.includes(batch.messages[0]!.sender), `${width}: the sender stays`);
+      assert.ok(batch.messages.length > 1 || line.includes(batch.messages[0]!.sender!), `${width}: the sender stays`);
       assert.doesNotMatch(line, /[a-z]…\S|\S…[a-z]/, `${width}: no cell is cut in the middle`);
     }
   }

@@ -1139,8 +1139,11 @@
             node --test tests/*.test.ts tests/*.test.mjs
             touch $out
           '';
-          # The Blabber extension: type check, then its Node suites (in-memory service on a manual clock;
-          # the HTTP client is exercised against that service behind a loopback listener).
+          # The Blabber extension: type check, then its Node suites (the in-memory service of the shared client
+          # contract suite on a manual clock; the suite itself with the extension's HTTP client against that service
+          # behind its loopback bridge). The suite is imported by its path in the repository, so both trees keep
+          # their places: the extension under nix/pkg/pi-extensions, the suite under blabber/contract-suite, which
+          # resolves the generated codecs and the Node type declarations as the check blabber-contract-suite does.
           ponygirls-blabber = pkgs.runCommand "ponygirls-blabber-test" {
             nativeBuildInputs = [ pkgs.nodejs pkgs.typescript pkgs.python3 ];
             PI_BLABBER_SDK_ROOT = "${self.packages.${system}.pi-coding-agent}/lib/node_modules/pi-monorepo";
@@ -1148,9 +1151,15 @@
             PI_TELEMETRY = "0";
           } ''
             export HOME=$TMPDIR
-            cp -r ${./nix/pkg/pi-extensions/ponygirls-blabber} ponygirls-blabber
-            chmod -R u+w ponygirls-blabber
-            cd ponygirls-blabber
+            mkdir -p nix/pkg/pi-extensions blabber
+            cp -r ${./blabber/contract-suite} blabber/contract-suite
+            chmod -R u+w blabber/contract-suite
+            mkdir -p blabber/contract-suite/node_modules/@ponygirls
+            ln -s ${self.packages.${system}.ponygirls-pi-extensions}/node_modules/@ponygirls/blabber-api blabber/contract-suite/node_modules/@ponygirls/blabber-api
+            ln -s "$PI_BLABBER_SDK_ROOT/node_modules/@types" blabber/contract-suite/node_modules/@types
+            cp -r ${./nix/pkg/pi-extensions/ponygirls-blabber} nix/pkg/pi-extensions/ponygirls-blabber
+            chmod -R u+w nix/pkg/pi-extensions/ponygirls-blabber
+            cd nix/pkg/pi-extensions/ponygirls-blabber
             mkdir -p node_modules/@earendil-works node_modules/@ponygirls
             ln -s ${self.packages.${system}.ponygirls-pi-extensions}/node_modules/@ponygirls/blabber-api node_modules/@ponygirls/blabber-api
             ln -s ${self.packages.${system}.ponygirls-pi-ui} node_modules/@ponygirls/pi-ui
