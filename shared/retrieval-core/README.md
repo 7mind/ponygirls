@@ -10,7 +10,7 @@ Namespace `ponygirls.retrieval`; all public arguments are explicit.
 - Attributes: `Vector[ProjectionAttribute(AttributeKey.parse(key),AttributeValue(value))]`.
 - Filters: `Vector[AttributeFilter]`, currently `AttributeFilter.Equal(key,value)`.
 - `EpochSeconds.fromDouble` preserves the exact binary64 value (not a microsecond timestamp). Query time is caller-bound, explicitly `EpochSeconds`.
-- `RetrievalQuery(principal,text,mode,filters,includeArchived,offset,limit,now)`.
+- `RetrievalQuery(principals,text,mode,filters,includeArchived,offset,limit,now)`. `principals: Principals` is a set of labels built by `Principals.of(set)` or `Principals.one(label)`: non-empty, each label non-empty, at most `Principals.Max` (1536: 512 rooms of three labels), else `invalid`. A source is in scope when its audience holds at least one of them; no value means "every source".
 - `RetrievalPage(hits,total,countScope,rankingLimit,pending)`; hit carries immutable version/generation/profile/space/provenance. `pending` counts the sources inside the query's scope (audience, filters, archived, expiry) whose current head has no publication under the active profile; lexical reports 0.
 - `RetrievalError(code,detail,reason)`: query-time unavailability is `code = "unavailable"` with `reason = Some(UnavailableReason)` from the closed set `NotConfigured` (`not-configured`, "semantic retrieval is not configured; lexical-only capability") and `EmbeddingFailed` (`embedding-failed`, "query embedding failed"); build it with `RetrievalError.unavailable(reason)`. `reason.text` is the fixed client-safe message.
 

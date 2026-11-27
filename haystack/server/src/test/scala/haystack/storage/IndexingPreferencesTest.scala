@@ -103,7 +103,7 @@ class IndexingPreferencesTest extends ContractSuite {
       restored <- page(shared, RetrievalMode.Semantic, List(key.qualified), 1L).map(_.hits.head)
       _ = assertEquals((restored.version, restored.generation, restored.chunk), (s"2/${projection.id}", old.generation, old.chunk))
       republished <- once(shared); _ = assert(republished)
-      query = RetrievalQuery("authenticated", "witness", RetrievalMode.Semantic, Vector.empty, false, 0, 10, EpochSeconds.fromInstant(Now))
+      query = RetrievalQuery(Principals.one("authenticated"), "witness", RetrievalMode.Semantic, Vector.empty, false, 0, 10, EpochSeconds.fromInstant(Now))
       _ <- choose(db, editor, IndexingChoice.Disable)
       pinned <- db.transaction(c => shared.store.visible(c, query, restored))
       _ = assert(!pinned)
