@@ -80,6 +80,30 @@ trait PostContract { self: ContractBase =>
     _ = assertEquals((again.seq, again.createdAt, again.replayed), (1, Start, true))
   } yield () }
 
+  check("a replay returns what the post reported, whatever has changed among the recipients since") { world => for {
+    _ <- world.attach(Alice, "pi:a1", "api")
+    _ <- world.attach(Bob, "pi:b1", "reviewer")
+    _ <- world.attach(Carol, "pi:c1", "worker")
+    _ <- world.pull(Bob, "pi:b1", after = 0, activity = Activity.Busy)
+    room <- world.post(Alice, "pi:a1", "to the room", requestId = "room-1")
+    direct <- world.post(Alice, "pi:a1", "to two", to = Vector("carol/worker", "bob/reviewer"), requestId = "direct-1")
+    _ = assertEquals(room.recipients, Vector(RecipientOutlook("bob/reviewer", Outlook.Busy), RecipientOutlook("carol/worker", Outlook.IdleNoWake)))
+    _ = assertEquals(direct.recipients, Vector(RecipientOutlook("carol/worker", Outlook.IdleNoWake), RecipientOutlook("bob/reviewer", Outlook.Busy)))
+    // A recipient renames itself and stops accepting, another leaves, a third joins, and everybody goes away.
+    _ <- world.attach(Bob, "pi:b1", "renamed", accept = Accept.Own)
+    _ <- world.detachSession(Carol, "pi:c1")
+    _ <- world.attach(Carol, "pi:c2", "late")
+    _ <- world.time.advance(PresenceWindow + 1.second)
+    roomReplay <- world.post(Alice, "pi:a1", "to the room", requestId = "room-1")
+    directReplay <- world.post(Alice, "pi:a1", "to two", to = Vector("carol/worker", "bob/reviewer"), requestId = "direct-1")
+    _ = assertEquals((roomReplay, directReplay), (room.copy(replayed = true), direct.copy(replayed = true)))
+    afterRestart <- restarted(world)
+    again <- afterRestart.post(Alice, "pi:a1", "to two", to = Vector("carol/worker", "bob/reviewer"), requestId = "direct-1")
+    _ = assertEquals(again, direct.copy(replayed = true))
+    fresh <- world.post(Alice, "pi:a1", "to the room now", requestId = "room-2")
+    _ = assertEquals(fresh.recipients, Vector(RecipientOutlook("bob/renamed", Outlook.NotAccepting), RecipientOutlook("carol/late", Outlook.Away)))
+  } yield () }
+
   checkWith("a replay is neither counted against the rate limit nor refused as a duplicate body", limits.copy(postsPerMinute = 2)) { world => for {
     _ <- world.attach(Alice, "pi:a1", "api")
     _ <- world.post(Alice, "pi:a1", "once", requestId = "call-1")

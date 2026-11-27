@@ -47,22 +47,30 @@ trait RetentionContract { self: ContractBase =>
     _ <- sweeper.cancel
   } yield () }
 
-  check("a participant that left stays while a kept message names it, also when the wall clock stepped back between the post and the detach") { world => for {
+  check("a participant that left is deleted by its own cutoff; a kept message that names it keeps its sender and recipients") { world => for {
     _ <- world.attach(Alice, "pi:a1", "api")
-    _ <- world.attach(Bob, "pi:b1", "sender")
+    _ <- world.attach(Bob, "pi:b1", "sender", agent = Some(AgentInfo("bob", "host-b", "pi", "b1", "provider/model", "low")))
     _ <- world.attach(Bob, "pi:b2", "recipient")
     _ <- world.attach(Bob, "pi:b3", "neither")
     _ <- world.time.advance(1.hour)
-    _ <- world.post(Bob, "pi:b1", "kept", to = Vector("bob/recipient"))
+    _ <- world.post(Bob, "pi:b1", "kept", to = Vector("bob/recipient", "alice/api"), requestId = "kept-1")
+    // The wall clock steps back, so the three leave "before" the message they are named by.
     _ <- world.time.advance((-1).hour)
     _ <- List("pi:b1", "pi:b2", "pi:b3").traverse_(world.detachSession(Bob, _))
     // The cutoff falls after the three leaves and before the message.
     _ <- world.time.advance(RetentionDays.days + 30.minutes)
     swept <- world.service.sweep
-    _ = assertEquals((swept.messages, swept.participants), (0, 1))
+    _ = assertEquals((swept.messages, swept.participants), (0, 3))
     roster <- world.service.roster(Root, MainRoom)
-    _ = assertEquals(roster.participants.map(_.participant.handle.text), Vector("alice/api", "bob/recipient", "bob/sender"))
-    history <- world.history(Bob)
-    _ = assertEquals(history.map(m => (m.senderHandle, m.to.map(_.handle))), Vector(("bob/sender", Vector("bob/recipient"))))
+    _ = assertEquals(roster.participants.map(_.participant.handle.text), Vector("alice/api"))
+    history <- world.history(Alice)
+    _ = assertEquals(history.map(m => (m.senderHandle, m.senderOwner, m.agent.model, m.to.map(_.handle), m.body)),
+      Vector(("bob/sender", "bob", "provider/model", Vector("bob/recipient", "alice/api"), "kept")))
+    pulled <- world.pull(Alice, "pi:a1", after = 0)
+    _ = assertEquals(pulled.messages, history)
+    // The account without a participant left in the room is no member any more; its sessions may come back.
+    _ <- expectFault(world.history(Bob), FaultCode.NotFound)
+    back <- world.attach(Bob, "pi:b1", "sender")
+    _ = assertEquals((back.cursor, back.roster.size), (1, 2))
   } yield () }
 }

@@ -21,7 +21,7 @@ final class MemoryChatStore extends ChatStore {
 }
 
 object MemoryChatStore {
-  private final case class Stored(message: Message, requestId: Option[String])
+  private final case class Stored(message: Message, requestId: Option[String], outlooks: Vector[RecipientOutlook])
   private final case class State(
     rooms: Map[String, Room],
     participants: SortedMap[Long, Participant],
@@ -73,32 +73,33 @@ object MemoryChatStore {
       update(existingParticipant(id).copy(nick = nick, agent = agent, about = about, accept = accept, activity = activity,
         lastSeenAt = Some(seenAt), state = ParticipantState.Active, leftAt = None))
     def leave(id: Long, at: Instant): Unit = update(existingParticipant(id).copy(state = ParticipantState.Left, leftAt = Some(at)))
-    def seen(id: Long, ackedSeq: Int, at: Instant, activity: Activity): Boolean = state.participants.get(id).filter(_.active) match {
+    def seen(id: Long, after: Int, at: Instant, activity: Activity): Boolean = state.participants.get(id).filter(_.active) match {
       case None => false
       case Some(participant) =>
-        update(participant.copy(ackedSeq = participant.ackedSeq.max(ackedSeq), lastSeenAt = Some(at), activity = activity))
+        val acknowledged = participant.ackedSeq.max(after.min(existingRoom(participant.room).lastSeq))
+        update(participant.copy(ackedSeq = acknowledged, lastSeenAt = Some(at), activity = activity))
         true
     }
 
     def message(room: String, seq: Int): Option[Message] = stored(room).get(seq).map(_.message)
-    def messageByRequest(senderId: Long, requestId: String): Option[Message] =
-      state.messages.valuesIterator.flatMap(_.valuesIterator).find(s => s.message.senderId == senderId && s.requestId.contains(requestId)).map(_.message)
-    def appendMessage(message: Message, requestId: Option[String]): Unit = {
+    def postByRequest(senderId: Long, requestId: String): Option[StoredPost] =
+      state.messages.valuesIterator.flatMap(_.valuesIterator).find(s => s.message.senderId == senderId && s.requestId.contains(requestId))
+        .map(s => StoredPost(s.message, s.outlooks))
+    def appendMessage(message: Message, requestId: Option[String], outlooks: Vector[RecipientOutlook]): Unit = {
       val room = existingRoom(message.room)
       if (room.lastSeq == Int.MaxValue || message.seq != room.lastSeq + 1) refuse("sequence is not the head plus one")
       (message.senderId +: message.to.map(_.participantId)).foreach { id =>
         if (existingParticipant(id).room != room.id) refuse("participant of another room")
       }
       if (message.to.map(_.participantId).distinct.size != message.to.size) refuse("recipient named twice")
-      if (requestId.exists(messageByRequest(message.senderId, _).nonEmpty)) refuse("request id taken")
+      if (requestId.exists(postByRequest(message.senderId, _).nonEmpty)) refuse("request id taken")
       state = state.copy(
         rooms = state.rooms.updated(room.id, room.copy(lastSeq = message.seq)),
-        messages = state.messages.updated(room.id, stored(room.id).updated(message.seq, Stored(message, requestId))))
+        messages = state.messages.updated(room.id, stored(room.id).updated(message.seq, Stored(message, requestId, outlooks))))
     }
-    def pending(participant: Participant, after: Int, head: Int, limit: Int): Pending = {
-      val visible = stored(participant.room).valuesIterator.map(_.message)
-        .filter(m => m.seq > after && m.seq <= head && m.deliverableTo(participant)).toVector
-      Pending(visible.takeRight(limit), (visible.size - limit).max(0))
+    def pending(participant: Participant, after: Int, limit: Int): Option[Pending] = room(participant.room).map { found =>
+      val visible = stored(found.id).valuesIterator.map(_.message).filter(m => m.seq > after && m.deliverableTo(participant)).toVector
+      Pending(found.lastSeq, visible.takeRight(limit), (visible.size - limit).max(0))
     }
     def history(room: String, owner: Option[String], before: Option[Int], limit: Int): Vector[Message] =
       stored(room).valuesIterator.map(_.message)
@@ -106,8 +107,7 @@ object MemoryChatStore {
 
     def expire(room: String, cutoff: Instant): Expired = {
       val (old, kept) = stored(room).partition { case (_, s) => s.message.createdAt.isBefore(cutoff) }
-      val referenced = kept.valuesIterator.flatMap(s => s.message.senderId +: s.message.to.map(_.participantId)).toSet
-      val gone = state.participants.values.filter(p => p.room == room && p.leftAt.exists(_.isBefore(cutoff)) && !referenced(p.id)).map(_.id).toSet
+      val gone = state.participants.values.filter(p => p.room == room && p.leftAt.exists(_.isBefore(cutoff))).map(_.id).toSet
       state = state.copy(messages = state.messages.updated(room, kept), participants = state.participants.filterNot { case (id, _) => gone(id) })
       Expired(old.size, gone.size)
     }

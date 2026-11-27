@@ -3,7 +3,7 @@ package blabber.application
 import blabber.domain.*
 import blabber.support.StoreUse
 import blabber.support.Fixtures.*
-import cats.effect.IO
+import cats.effect.{Deferred, IO}
 import cats.syntax.all.*
 import scala.concurrent.duration.*
 
@@ -66,24 +66,30 @@ trait PullContract { self: ContractBase =>
     _ = assertEquals(widest.next, 0)
   } yield () }
 
-  check("a pull that finds nothing waits waitMs, not less, holding no transaction, and returns an empty list") { world => for {
-    _ <- twoParticipants(world)
-    before <- world.store.used
-    pull <- world.pull(Bob, "pi:b1", after = 0, waitMs = limits.pullMaxWait.toMillis.toInt).start
-    _ <- waiting(world, before.ended, reads = 1)
-    sleepers <- world.time.sleepers
-    _ = assertEquals(sleepers, Vector(Start.plusMillis(limits.pullMaxWait.toMillis)))
-    _ <- world.time.advance(limits.pullMaxWait - 1.milli)
-    early <- pull.join.timeout(50.millis).attempt
-    _ = assert(early.isLeft, "the pull returned before waitMs had passed")
-    _ <- world.time.advance(1.milli)
-    result <- pull.joinWithNever
-    _ = assertEquals((result.messages, result.omitted, result.next), (Vector.empty, 0, 0))
-    after <- world.store.used
-    _ = assertEquals(after, StoreUse(0, before.ended + 1))
-    left <- (world.signals.rooms, world.time.sleepers).tupled
-    _ = assertEquals(left, (0, Vector.empty))
-  } yield () }
+  check("a pull that finds nothing waits until waitMs has passed on the injected clock, holding no transaction, and returns an empty list") { world =>
+    val deadline = Start.plusMillis(limits.pullMaxWait.toMillis)
+    for {
+      _ <- twoParticipants(world)
+      before <- world.store.used
+      pull <- world.pull(Bob, "pi:b1", after = 0, waitMs = limits.pullMaxWait.toMillis.toInt).flatMap(result => world.time.now.map(result -> _)).start
+      _ <- waiting(world, before.ended, reads = 1)
+      sleepers <- world.time.sleepers
+      _ = assertEquals(sleepers, Vector(deadline))
+      _ <- world.time.advance(limits.pullMaxWait - 1.milli)
+      // One millisecond short. The clock wakes a sleeper inside `advance`: the pull's one timer is still set, so the
+      // pull, which ends by that timer or by a post, is still waiting; it is still subscribed and has not read again.
+      short <- (world.store.used, world.signals.subscribers(MainRoom), world.time.sleepers).tupled
+      _ = assertEquals(short, (StoreUse(0, before.ended + 1), 1, Vector(deadline)))
+      _ <- world.time.advance(1.milli)
+      (result, endedAt) <- pull.joinWithNever
+      _ = assertEquals((result.messages, result.omitted, result.next, endedAt), (Vector.empty, 0, 0, deadline))
+      // One read at the start and one at the deadline.
+      after <- world.store.used
+      _ = assertEquals(after, StoreUse(0, before.ended + 2))
+      left <- (world.signals.rooms, world.time.sleepers).tupled
+      _ = assertEquals(left, (0, Vector.empty))
+    } yield ()
+  }
 
   check("a pull without waitMs returns at once and registers nothing") { world => for {
     _ <- twoParticipants(world)
@@ -124,26 +130,59 @@ trait PullContract { self: ContractBase =>
     _ = assertEquals(now, Start)
   } yield () }
 
-  check("a post only others can see wakes the pull, which waits for the rest of its time and returns nothing with the advanced next") { world => for {
+  check("a post only others can see wakes the pull, which waits for the rest of its time and returns nothing with the advanced next") { world =>
+    val deadline = Start.plusSeconds(20)
+    for {
+      _ <- twoParticipants(world)
+      _ <- world.attach(Carol, "pi:c1", "worker")
+      before <- world.store.used
+      pull <- world.pull(Carol, "pi:c1", after = 0, waitMs = 20000).flatMap(result => world.time.now.map(result -> _)).start
+      _ <- waiting(world, before.ended, reads = 1)
+      _ <- world.time.advance(12.seconds)
+      _ <- world.post(Alice, "pi:a1", "for bob only", to = Vector("bob/reviewer"))
+      // The post is one more transaction; then the pull reads again and waits again, by the timer it started with.
+      _ <- waiting(world, before.ended + 1, reads = 2)
+      sleepers <- world.time.sleepers
+      _ = assertEquals(sleepers, Vector(deadline))
+      _ <- world.time.advance(8.seconds - 1.milli)
+      short <- (world.store.used, world.signals.subscribers(MainRoom), world.time.sleepers).tupled
+      _ = assertEquals(short, (StoreUse(0, before.ended + 3), 1, Vector(deadline)))
+      _ <- world.time.advance(1.milli)
+      (result, endedAt) <- pull.joinWithNever
+      _ = assertEquals((result.messages, result.omitted, result.next, endedAt), (Vector.empty, 0, 1, deadline))
+    } yield ()
+  }
+
+  check("a post that committed before the deadline is returned at the deadline, even when its announcement comes late") { world => for {
     _ <- twoParticipants(world)
-    _ <- world.attach(Carol, "pi:c1", "worker")
     before <- world.store.used
-    pull <- world.pull(Carol, "pi:c1", after = 0, waitMs = 20000).start
+    pull <- world.pull(Bob, "pi:b1", after = 0, waitMs = 20000).start
     _ <- waiting(world, before.ended, reads = 1)
-    _ <- world.time.advance(12.seconds)
-    _ <- world.post(Alice, "pi:a1", "for bob only", to = Vector("bob/reviewer"))
-    // The post is one more transaction; then the pull reads again and waits again.
-    _ <- waiting(world, before.ended + 1, reads = 2)
-    sleepers <- world.time.sleepers
-    _ = assertEquals(sleepers, Vector(Start.plusSeconds(20)))
-    _ <- world.time.advance(8.seconds - 1.milli)
-    early <- pull.join.timeout(50.millis).attempt
-    _ = assert(early.isLeft, "the pull returned before the rest of waitMs had passed")
-    _ <- world.time.advance(1.milli)
+    returned <- Deferred[IO, Pulled]
+    // Runs when the post has committed and before it is announced: the pull's time passes and the pull returns.
+    _ <- world.store.afterNextTransaction(world.time.advance(20.seconds) *> pull.joinWithNever.flatMap(returned.complete).void)
+    posted <- world.post(Alice, "pi:a1", "committed in time")
+    result <- returned.get
+    _ = assertEquals((bodies(result.messages), result.next), (Vector("committed in time"), posted.seq))
+  } yield () }
+
+  check("a post whose caller is cancelled after the commit is still announced to the waiting pulls") { world => for {
+    _ <- twoParticipants(world)
+    before <- world.store.used
+    pull <- world.pull(Bob, "pi:b1", after = 0, waitMs = 20000).start
+    _ <- waiting(world, before.ended, reads = 1)
+    committed <- Deferred[IO, Unit]
+    release <- Deferred[IO, Unit]
+    // Holds the post between its commit and its announcement until the test has cancelled it.
+    _ <- world.store.afterNextTransaction(committed.complete(()) *> release.get)
+    post <- world.post(Alice, "pi:a1", "announced anyway").start
+    _ <- committed.get
+    cancelling <- post.cancel.start
+    _ <- release.complete(())
+    _ <- cancelling.joinWithNever
     result <- pull.joinWithNever
-    _ = assertEquals((result.messages, result.omitted, result.next), (Vector.empty, 0, 1))
-    carol <- world.participant(Alice, "carol/worker")
-    _ = assertEquals(carol.participant.lastSeenAt, Some(Start.plusSeconds(12)))
+    now <- world.time.now
+    _ = assertEquals((bodies(result.messages), result.next, now), (Vector("announced anyway"), 1, Start))
   } yield () }
 
   check("a cancelled pull leaves no subscriber, no timer and no open transaction behind") { world => for {

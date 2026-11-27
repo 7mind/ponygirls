@@ -8,7 +8,7 @@ import cats.syntax.all.*
 import java.nio.file.Path
 import java.time.{Duration, Instant}
 import java.util.concurrent.atomic.AtomicLong
-import ponygirls.runtime.{JdbcConfig, JdbcDatabase, JdbcLimits}
+import ponygirls.runtime.{JdbcConfig, JdbcDatabase, JdbcLimits, JdbcPoolSizing}
 import scala.concurrent.duration.*
 
 object Fixtures {
@@ -54,12 +54,17 @@ final class World(val store: ObservedStore, val time: ManualTime, val signals: R
     service.roster(caller, room).map(_.participants.find(_.participant.handle.text == handle).getOrElse(throw new AssertionError("no participant " + handle)))
 }
 object World {
-  def create(store: ChatStore, limits: Limits): IO[World] = for {
+  /** Requests and retention through the same store. */
+  def create(store: ChatStore, limits: Limits): IO[World] = create(store, store, limits)
+  /** Retention through `background`, which the world does not observe. */
+  def create(store: ChatStore, background: ChatStore, limits: Limits): IO[World] = create(store, background, limits, PostLimiter.Capacity)
+  def create(store: ChatStore, background: ChatStore, limits: Limits, limiterCapacity: Int): IO[World] = for {
     observed <- ObservedStore.create(store)
     time <- ManualTime.create(Fixtures.Start)
     signals <- RoomSignals.create
-    limiter = new PostLimiter(limits.postsPerMinute, Duration.ofMillis(limits.duplicateWindow.toMillis))
-  } yield new World(observed, time, signals, limiter, new ChatService(observed, signals, limiter, time, limits, Fixtures.PresenceWindow, Fixtures.RetentionDays))
+    limiter = new PostLimiter(limits.postsPerMinute, Duration.ofMillis(limits.duplicateWindow.toMillis), limiterCapacity)
+    service = new ChatService(observed, if (background eq store) observed else background, signals, limiter, time, limits, Fixtures.PresenceWindow, Fixtures.RetentionDays)
+  } yield new World(observed, time, signals, limiter, service)
 }
 
 /** One store per test. The contract runs against each adapter. */
@@ -80,7 +85,8 @@ object PostgresAdapter extends StoreAdapter {
   def config: JdbcConfig = JdbcConfig(required("BLABBER_TEST_JDBC"), required("BLABBER_TEST_DB_USER"), Path.of(required("BLABBER_TEST_DB_PASSWORD_FILE")),
     JdbcLimits(16, 64, 10.seconds, 5.seconds, 15.seconds, 10.seconds, 15.seconds, 20.seconds))
   /** A migrated, empty database. */
-  def database(config: JdbcConfig): Resource[IO, JdbcDatabase] = JdbcDatabase.resource(config).evalTap(Migrations.initialize).evalTap(_.transaction { connection =>
+  def database(config: JdbcConfig): Resource[IO, JdbcDatabase] = database(config, JdbcPoolSizing.compatible(config.limits))
+  def database(config: JdbcConfig, sizing: JdbcPoolSizing): Resource[IO, JdbcDatabase] = JdbcDatabase.resource(config, sizing).evalTap(Migrations.initialize).evalTap(_.transaction { connection =>
     val statement = connection.createStatement()
     try statement.execute("TRUNCATE message_recipients, messages, participants, rooms RESTART IDENTITY") finally statement.close()
     ()

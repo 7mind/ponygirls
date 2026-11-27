@@ -24,9 +24,10 @@ init      Creates STATE_DIR (mode 0700) with an owned PostgreSQL cluster (scram 
 add-user  Mints a token into STATE_DIR/tokens/USER_ID.token (0600) and adds the user, of type agent, to config.json.
           Prints the path of the token file, never the token. A running server reads the users at its start only.
 run       Builds the server when its jar is missing or older than its sources, starts the cluster unless it runs,
-          applies the migrations and serves in the foreground. Stops the cluster if it started it.
+          applies the migrations and serves in the foreground. On exit it stops the PostgreSQL process it started,
+          and no other: a cluster that ran before, or was restarted meanwhile, keeps running.
 
-Needs the backend shell (nix develop .#backend) for POSTGRES_HOME, java and the sbt launcher, and jq.
+Needs the backend shell (nix develop .#backend) for POSTGRES_HOME, java, the sbt launcher and flock, and jq.
 EOF
 }
 usage_error() {
@@ -68,6 +69,21 @@ start_cluster() {
 }
 stop_cluster() {
   "$POSTGRES_HOME/bin/pg_ctl" -D "$state/pgdata" -m fast -w stop >/dev/null || true
+}
+# The running postmaster of the cluster as "PID START_TIME" (lines 1 and 3 of postmaster.pid); empty when none runs.
+postmaster_identity() {
+  cluster_running || return 0
+  sed -n '1p;3p' "$state/pgdata/postmaster.pid" 2>/dev/null | tr '\n' ' '
+}
+# Stops the postmaster with that identity and no other: a cluster that was restarted meanwhile is not this one.
+stop_postmaster() {
+  local identity=$1 pid=${1%% *} waited=0
+  [[ -n "$identity" && "$(postmaster_identity)" == "$identity" ]] || return 0
+  kill -INT "$pid" 2>/dev/null || return 0 # INT: PostgreSQL's fast shutdown
+  while kill -0 "$pid" 2>/dev/null && ((waited < 300)); do
+    sleep 0.1
+    waited=$((waited + 1))
+  done
 }
 # URL-safe base64 without padding of N random bytes, on standard output.
 random_token() {
@@ -144,20 +160,29 @@ add_user() {
   [[ -n "$name" ]] || name=$user
   [[ ${#name} -le 64 && ! "$name" =~ [[:cntrl:]] ]] || usage_error "--name must be at most 64 characters without control characters"
   need_tool jq
+  need_tool flock
   existing_state "$directory"
-  jq -e --arg id "$user" '.auth.users | all(.id != $id)' "$state/config.json" >/dev/null || fail "user exists: $user"
-  local token_file="$state/tokens/$user.token" digest_file="$state/tokens/$user.sha256"
-  [[ ! -e "$token_file" && ! -e "$digest_file" ]] || fail "token files exist for $user: remove them deliberately before adding the user again"
   umask 077
-  random_token "$token_bytes" >"$token_file"
+  # One add-user at a time per state directory: the check, the credential files and the configuration are one step.
+  exec 9>"$state/add-user.lock"
+  flock 9
+  jq -e --arg id "$user" '.auth.users | all(.id != $id)' "$state/config.json" >/dev/null || fail "user exists: $user"
+  local token_file="$state/tokens/$user.token" digest_file="$state/tokens/$user.sha256" next_config
+  [[ ! -e "$token_file" && ! -e "$digest_file" ]] || fail "token files exist for $user: remove them deliberately before adding the user again"
+  # Credential files are created, never overwritten.
+  set -o noclobber
+  random_token "$token_bytes" >"$token_file" || fail "could not create $token_file"
   [[ $(wc -c <"$token_file") -eq $token_chars ]] || { rm -f "$token_file"; fail "could not mint a token"; }
   # The digest of the 43 characters, without the line feed that ends the token file.
-  head -c "$token_chars" "$token_file" | sha256sum | cut -d' ' -f1 >"$digest_file"
+  head -c "$token_chars" "$token_file" | sha256sum | cut -d' ' -f1 >"$digest_file" || { rm -f "$token_file"; fail "could not create $digest_file"; }
+  set +o noclobber
   printf '\n' >>"$token_file"
+  # The new configuration is written beside the old one and replaces it in one rename.
+  next_config=$(mktemp "$state/config.json.XXXXXX")
   jq --arg id "$user" --arg name "$name" --argjson admin "$admin" --arg hash "$digest_file" \
     '.auth.users += [{id: $id, type: "agent", displayName: $name, admin: $admin, enabled: true, tokens: [{id: "pilot", hashFile: $hash}]}]' \
-    "$state/config.json" >"$state/config.json.new"
-  mv "$state/config.json.new" "$state/config.json"
+    "$state/config.json" >"$next_config" || { rm -f "$next_config" "$token_file" "$digest_file"; fail "could not update config.json"; }
+  mv "$next_config" "$state/config.json"
   printf 'token file: %s\n' "$token_file"
   printf 'a running server reads the users at its start: restart it to admit %s\n' "$user"
 }
@@ -185,17 +210,18 @@ run() {
     (cd "$repository" && bash scripts/backend-sbt.sh blabberServer/assembly) >"$state/build.log" 2>&1 || fail "the build failed; see $state/build.log"
     [[ -f "$jar" ]] || fail "the build did not produce $jar; see $state/build.log"
   fi
-  started_cluster=false
+  # The postmaster this invocation started, if any: the only one its exit stops.
+  started_postmaster=""
   server=""
   cleanup() {
     [[ -z "$server" ]] || kill -TERM "$server" 2>/dev/null || true
     [[ -z "$server" ]] || wait "$server" 2>/dev/null || true
-    if [[ "$started_cluster" == true ]]; then stop_cluster; fi
+    stop_postmaster "$started_postmaster"
   }
   trap cleanup EXIT
   if ! cluster_running; then
     start_cluster
-    started_cluster=true
+    started_postmaster=$(postmaster_identity)
   fi
   java -jar "$jar" migrate "$state/config.json"
   java -jar "$jar" serve "$state/config.json" &

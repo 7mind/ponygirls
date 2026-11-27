@@ -119,6 +119,9 @@ final case class Message(
   def visibleToAccount(owner: String): Boolean = !direct || senderOwner == owner || to.exists(_.owner == owner)
 }
 
+/** What a post tells its sender to expect of one recipient, as it was when the message was posted. */
+final case class RecipientOutlook(handle: String, outlook: Outlook)
+
 /** The request limits of the configuration (`limits`). */
 final case class Limits(
   bodyBytes: Int,

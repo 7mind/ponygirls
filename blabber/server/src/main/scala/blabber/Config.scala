@@ -70,7 +70,7 @@ object Config {
     val root = new Section(json.hcursor, "", Set("listenHost", "listenPort", "maxConnections", "database", "auth", "limits", "presenceWindowMs", "retention"), Set.empty)
 
     val host = root.string("listenHost")
-    if (host.isEmpty) fail("listenHost")
+    if (com.comcast.ip4s.Host.fromString(host).isEmpty) fail("listenHost")
     val d = root.section("database", Set("jdbcUrl", "user", "passwordFile", "limits"), Set.empty)
     val l = d.section("limits", Set("maxConnections", "maxQueued", "queueTimeoutMs", "connectTimeoutMs", "statementTimeoutMs", "lockTimeoutMs",
       "idleTransactionTimeoutMs", "socketTimeoutMs"), Set("startWaitMs", "requestConnections", "backgroundConnections"))

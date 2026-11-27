@@ -15,8 +15,8 @@ import scala.concurrent.duration.*
 
 /** Transport: credentials, bounded decoding, status codes and the access log. Every rule lives in [[ChatService]].
   * `log` receives one line per request and one per unexpected failure; neither carries a credential, a message body
-  * or exception text. */
-final class Http(auth: Auth, service: ChatService, maxRequestBytes: Int, log: String => IO[Unit]) {
+  * or exception text. A pull ends when its client closes the connection ([[Connections]]). */
+final class Http(auth: Auth, service: ChatService, connections: Connections, maxRequestBytes: Int, log: String => IO[Unit]) {
   import Http.*
 
   private def all(request: Request[IO], name: String): Vector[String] = request.headers.headers.filter(_.name == CIString(name)).map(_.value).toVector
@@ -64,7 +64,9 @@ final class Http(auth: Auth, service: ChatService, maxRequestBytes: Int, log: St
     case POST -> Root / "api" / "v1" / "post" =>
       "post" -> call(request, api.PostRequest.codecJson, api.PostResult.codecJson)((principal, input) => service.post(principal, Wire.post(input)).map(Wire.posted))
     case POST -> Root / "api" / "v1" / "pull" =>
-      "pull" -> call(request, api.PullRequest.codecJson, api.PullResult.codecJson)((principal, input) => service.pull(principal, Wire.pull(input)).map(Wire.pulled))
+      "pull" -> call(request, api.PullRequest.codecJson, api.PullResult.codecJson)((principal, input) =>
+        // The loser is cancelled: a pull whose client is gone leaves no waiter behind.
+        IO.race(connections.closed(request), service.pull(principal, Wire.pull(input))).flatMap(_.fold(_ => IO.raiseError(ClientClosed), pulled => IO.pure(Wire.pulled(pulled)))))
     case POST -> Root / "api" / "v1" / "history" =>
       "history" -> call(request, api.HistoryRequest.codecJson, api.HistoryResult.codecJson)((principal, input) =>
         service.history(principal, Wire.history(input)).map(messages => api.HistoryResult(messages.map(Wire.message).toList)))
@@ -76,7 +78,10 @@ final class Http(auth: Auth, service: ChatService, maxRequestBytes: Int, log: St
   val app: HttpApp[IO] = HttpApp[IO] { request =>
     IO.monotonic.flatMap { start =>
       val (route, operation) = dispatch(request)
-      IO.defer(operation).handleErrorWith(error => failure(route, error).map((_, None))).flatMap { case (response, principal) =>
+      IO.defer(operation).handleErrorWith {
+        case ClientClosed => IO.pure((Response[IO](ClientClosedRequest), None))
+        case error => failure(route, error).map((_, None))
+      }.flatMap { case (response, principal) =>
         IO.monotonic.flatMap { end =>
           val event = Json.obj(
             "requestId" -> Json.fromString(java.util.UUID.randomUUID().toString),
@@ -102,6 +107,10 @@ object Http {
   val RecipientBytes = 68
   val EnvelopeBytes = 8192
   def maxRequestBytes(limits: Limits): Int = limits.bodyBytes * EscapedByte + limits.recipients * RecipientBytes + EnvelopeBytes
+
+  /** The log's status of a request whose client went away before the answer; nobody receives it. */
+  val ClientClosedRequest: Status = Status.fromInt(499).fold(throw _, identity)
+  private object ClientClosed extends RuntimeException with scala.util.control.NoStackTrace
 
   private val Unavailable = Fault(FaultCode.Unavailable, "service unavailable", None)
   private val TooLarge = Fault.tooLarge("request too large")

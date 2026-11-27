@@ -1,0 +1,116 @@
+#!/usr/bin/env bash
+# Exercises pilot-server.sh against a state directory of its own: usage, concurrent add-user, and which PostgreSQL
+# process a `run` stops when it exits. Run inside the backend shell; it builds the server jar when that is stale.
+#   nix develop .#backend --command blabber/scripts/test-pilot-server.sh
+set -euo pipefail
+cd "$(dirname "$0")/../.."
+: "${POSTGRES_HOME:?run inside nix develop .#backend}"
+tool=blabber/scripts/pilot-server.sh
+work=$(mktemp -d "${TMPDIR:-/tmp}/blabber-pilot-test.XXXXXX")
+state="$work/state"
+runner=""
+checks=0
+cleanup() {
+  [[ -z "$runner" ]] || kill -TERM "$runner" 2>/dev/null || true
+  [[ -z "$runner" ]] || wait "$runner" 2>/dev/null || true
+  "$POSTGRES_HOME/bin/pg_ctl" -D "$state/pgdata" -m immediate -w stop >/dev/null 2>&1 || true
+  rm -rf "$work"
+}
+trap cleanup EXIT
+check() { # description, command...
+  local description=$1
+  shift
+  if "$@"; then
+    checks=$((checks + 1))
+  else
+    printf 'FAILED: %s\n' "$description" >&2
+    exit 1
+  fi
+}
+equals() { [[ "$1" == "$2" ]] || { printf '  expected %q, got %q\n' "$2" "$1" >&2; return 1; }; }
+status_of() { local status=0; "$@" >/dev/null 2>&1 || status=$?; printf '%s\n' "$status"; }
+identity() { sed -n '1p;3p' "$state/pgdata/postmaster.pid" 2>/dev/null | tr '\n' ' '; }
+running() { "$POSTGRES_HOME/bin/pg_ctl" -D "$state/pgdata" status >/dev/null 2>&1; }
+port=$(python3 -c 'import socket;s=socket.socket();s.bind(("127.0.0.1",0));print(s.getsockname()[1]);s.close()')
+healthy() { python3 -c 'import sys,urllib.request;urllib.request.urlopen("http://127.0.0.1:%s/api/v1/health" % sys.argv[1], timeout=2).read()' "$port" 2>/dev/null; }
+start_run() {
+  "$tool" run "$state" >"$work/run.out" 2>"$work/run.err" &
+  runner=$!
+  local waited=0
+  until healthy; do
+    kill -0 "$runner" 2>/dev/null || { cat "$work/run.err" >&2; printf 'FAILED: run ended before it served\n' >&2; exit 1; }
+    ((waited < 600)) || { printf 'FAILED: run did not serve within 300 s\n' >&2; exit 1; }
+    sleep 0.5
+    waited=$((waited + 1))
+  done
+}
+stop_run() {
+  kill -TERM "$runner"
+  local status=0
+  wait "$runner" || status=$?
+  runner=""
+  check "run ends with status 0 on TERM" equals "$status" 0
+}
+
+check "--help exits 0" equals "$(status_of "$tool" --help)" 0
+check "--help exits 0 without the backend environment" equals "$(status_of env -i PATH="$PATH" "$BASH" "$tool" run --help)" 0
+check "no subcommand is a usage error" equals "$(status_of "$tool")" 2
+check "an unknown subcommand is a usage error" equals "$(status_of "$tool" frobnicate)" 2
+check "a malformed user id is a usage error" equals "$(status_of "$tool" add-user "$state" Bad_User)" 2
+check "a usage error is one line and the hint" equals "$("$tool" frobnicate 2>&1 >/dev/null || true)" "pilot-server.sh: unknown subcommand: frobnicate
+Try 'pilot-server.sh --help'."
+
+"$tool" init "$state" --listen "127.0.0.1:$port" >/dev/null
+check "init leaves the cluster stopped" equals "$(status_of running)" 3
+check "the state directory is private" equals "$(stat -c %a "$state")" 700
+
+# Eight concurrent add-user calls for one id: one adds the user, seven are refused, nothing is overwritten.
+for n in 1 2 3 4 5 6 7 8; do
+  (status_of "$tool" add-user "$state" same >"$work/same.$n.status") &
+done
+wait
+check "exactly one of eight concurrent add-user calls for one id succeeds" equals "$(cat "$work"/same.*.status | sort | uniq -c | tr -s ' ' | tr '\n' ';')" " 1 0; 7 1;"
+check "the id is in the configuration once" equals "$(jq '[.auth.users[] | select(.id == "same")] | length' "$state/config.json")" 1
+check "its digest is the digest of its token" equals "$(head -c 43 "$state/tokens/same.token" | sha256sum | cut -d' ' -f1)" "$(cat "$state/tokens/same.sha256")"
+check "add-user prints the path of the token file and not the token" equals "$("$tool" add-user "$state" printed | head -1)" "token file: $state/tokens/printed.token"
+
+# Eight concurrent add-user calls for different ids: every user is in the configuration with a working token.
+for n in 1 2 3 4 5 6 7 8; do
+  (status_of "$tool" add-user "$state" "user$n" >"$work/user.$n.status") &
+done
+wait
+check "all eight concurrent add-user calls for different ids succeed" equals "$(cat "$work"/user.*.status | sort -u)" 0
+check "all ten users are in the configuration" equals "$(jq -c '[.auth.users[].id] | sort' "$state/config.json")" '["printed","same","user1","user2","user3","user4","user5","user6","user7","user8"]'
+for n in 1 2 3 4 5 6 7 8; do
+  check "user$n: the configured digest file holds the digest of its token" equals \
+    "$(cat "$(jq -r --arg id "user$n" '.auth.users[] | select(.id == $id) | .tokens[0].hashFile' "$state/config.json")")" \
+    "$(head -c 43 "$state/tokens/user$n.token" | sha256sum | cut -d' ' -f1)"
+done
+check "no temporary configuration is left" equals "$(find "$state" -maxdepth 1 -name 'config.json.*' | wc -l)" 0
+check "the configuration is private" equals "$(stat -c %a "$state/config.json")" 600
+check "credential files are private" equals "$(stat -c %a "$state"/tokens/* | sort -u)" 600
+
+# A cluster that this run starts is stopped by it.
+start_run
+check "run started the cluster" running
+stop_run
+check "run stopped the cluster it started" equals "$(status_of running)" 3
+
+# A cluster that ran before the run survives it.
+"$POSTGRES_HOME/bin/pg_ctl" -D "$state/pgdata" -l "$state/postgres.log" -w start >/dev/null
+before=$(identity)
+start_run
+stop_run
+check "a cluster that ran before the run still runs, the same process" equals "$(identity)" "$before"
+"$POSTGRES_HOME/bin/pg_ctl" -D "$state/pgdata" -m fast -w stop >/dev/null
+
+# A cluster restarted while the run serves is another process: the run leaves it running.
+start_run
+started=$(identity)
+"$POSTGRES_HOME/bin/pg_ctl" -D "$state/pgdata" -l "$state/postgres.log" -m fast -w restart >/dev/null
+replacement=$(identity)
+check "the restart replaced the process" test "$replacement" != "$started"
+stop_run
+check "the replacement still runs after the run ended" equals "$(identity)" "$replacement"
+
+printf 'pilot-server.sh: %s checks passed\n' "$checks"
