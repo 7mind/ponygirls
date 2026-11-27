@@ -796,7 +796,7 @@ for KEY in HAYSTACK_TOKEN MANURE_TOKEN_FILE; do
   assert_eq "$KEY fallback succeeds" "0" "$?"
   if [[ "$KEY" == *_FILE ]]; then
     assert_contains "file fallback preserves transport" "$OUT" "MANURE_TOKEN_FILE=/run/yolo-tokens/MANURE_TOKEN"
-    assert_contains "file fallback binds the private copy read-only" "$OUT" $'--ro-bind\n'"$FAKE_XDG/yolo-tokens."
+    assert_contains "file fallback binds the private copy read-only" "$OUT" $'--ro-bind\n'"$FAKE_XDG/yolo-secrets."
     assert_not_contains "file fallback binds no host path by name" "$OUT" "$TOKEN_FILE"
   else
     assert_contains "Haystack fallback normalizes token" "$OUT" "HAYSTACK_TOKEN=$TOKEN"
@@ -1266,7 +1266,7 @@ PROBE_XDG="$FAKE_XDG"
 # token copies once they exist.
 printf '%s\n' \
   "#!$_bash_path" \
-  "for d in '$FAKE_XDG'/yolo-tokens.*; do [[ -d \"\$d\" ]] && rm -rf -- \"\$d\"; done" \
+  "for d in '$FAKE_XDG'/yolo-secrets.*/tokens; do [[ -d \"\$d\" ]] && rm -rf -- \"\$d\"; done" \
   "exec '$(command -v jq)' \"\$@\"" > "$SHADOW_BIN/jq"
 chmod +x "$SHADOW_BIN/jq"
 PROBE_JQ="$SHADOW_BIN/jq"
