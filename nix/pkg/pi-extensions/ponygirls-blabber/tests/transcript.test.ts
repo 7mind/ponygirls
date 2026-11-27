@@ -23,11 +23,25 @@ function shown(line: string): string {
 }
 
 function message(seq: number, sender: string, to: string[], text: string, extra: Partial<ShownMessage> = {}): ShownMessage {
-  return { seq, kind: "Chat", sender, agent: sender.startsWith("alice") ? ALICE : BOB, to, text, replyTo: null, createdAt: `2026-11-26T14:${String(seq % 60).padStart(2, "0")}:00Z`, ...extra };
+  return {
+    seq, kind: "Chat", actor: sender.split("/")[0]!, sender, senderKind: "Agent", agent: sender.startsWith("alice") ? ALICE : BOB, event: null, ownUser: false, to, text, replyTo: null,
+    createdAt: `2026-11-26T14:${String(seq % 60).padStart(2, "0")}:00Z`, ...extra,
+  };
 }
 
-function view(messages: ShownMessage[], outcome: Pick<BatchView, "triggered" | "running" | "held">, omitted = 0): BatchView {
+/** A message of the person of `account`; `ownUser` for the session's own account. */
+function person(seq: number, account: string, to: string[], text: string, ownUser: boolean): ShownMessage {
+  return message(seq, `${account}/human`, to, text, { actor: account, senderKind: "Human", agent: null, ownUser });
+}
+
+/** A System message; no sender when no participant of the room caused it. */
+function system(seq: number, event: string, actor: string, sender: string | null, text: string): ShownMessage {
+  return message(seq, "x/y", [], text, { kind: "System", actor, sender, senderKind: sender === null ? null : "Agent", agent: sender === null ? null : ALICE, event });
+}
+
+function view(messages: ShownMessage[], outcome: Pick<BatchView, "triggered" | "running" | "held"> & Partial<Pick<BatchView, "restored">>, omitted = 0): BatchView {
   return {
+    restored: false,
     v: 1, sessionId: "s", endpoint: "https://blabber.example", owner: "pavel", room: "deploy-sync", firstSeq: messages[0]!.seq, lastSeq: messages.at(-1)!.seq,
     count: messages.length, omitted, direct: messages.filter((item) => item.to.length > 0).length, self: SELF, messages, ...outcome,
   };
@@ -74,7 +88,7 @@ test("narrowing shortens the text, then drops it, then shortens the outcome; roo
       const line = at(batch, width);
       assert.ok(visibleWidth(line) <= width, `${width}: ${line}`);
       assert.match(line, /^💬 deploy-sync · /, `${width}: the room stays`);
-      assert.ok(batch.messages.length > 1 || line.includes(batch.messages[0]!.sender), `${width}: the sender stays`);
+      assert.ok(batch.messages.length > 1 || line.includes(batch.messages[0]!.sender!), `${width}: the sender stays`);
       assert.doesNotMatch(line, /[a-z]…\S|\S…[a-z]/, `${width}: no cell is cut in the middle`);
     }
   }
@@ -224,7 +238,10 @@ test("an entry without the presentation fields, or a damaged one, keeps Pi's def
   assert.deepEqual(parseBatchView(good), WAITS);
   for (const damaged of [
     { ...good, messages: [] }, { ...good, messages: [{ ...good.messages[0], seq: "1" }] }, { ...good, held: "maybe" }, { ...good, held: null },
-    { ...good, running: "no" }, { ...good, self: 3 }, { ...good, count: 2 }, { ...good, messages: [{ ...good.messages[0], agent: null }] },
+    { ...good, running: "no" }, { ...good, self: 3 }, { ...good, count: 2 }, { ...good, messages: [{ ...good.messages[0], agent: "pi" }] },
+    { ...good, messages: [{ ...good.messages[0], actor: 3 }] }, { ...good, messages: [{ ...good.messages[0], senderKind: "Robot" }] },
+    { ...good, messages: [{ ...good.messages[0], event: "Exploded" }] }, { ...good, messages: [{ ...good.messages[0], ownUser: "yes" }] },
+    { ...good, messages: [{ ...good.messages[0], sender: 5 }] },
     { ...good, messages: [{ ...good.messages[0], kind: "Shout" }] }, { ...good, triggered: true },
   ]) assert.equal(parseBatchView(damaged), null, JSON.stringify(damaged).slice(0, 120));
   assert.equal(renderBatch(WAITS, false, THEME, 1).render(100).length, 1);
@@ -298,4 +315,48 @@ test("tool calls: while running the call line alone; collapsed with a result the
   assert.equal(shown(toolCallLine({}, THEME, 100)), "💬 blabber");
   assert.equal(shown(toolCallLine({ action: "send" }, THEME, 100)), "💬 send → room");
   assert.equal(shown(toolCallLine({ action: "read" }, THEME, 100)), "💬 read 20");
+});
+
+/** A line at width 100 with the run of spaces before its outcome made two: the layout is the cases' subject elsewhere. */
+function squeezed(line: string): string {
+  assert.ok(visibleWidth(line) <= 100);
+  return shown(line).replace(/ {2,}/g, "  ");
+}
+
+test("a person's handle is shown as it is; the expanded form says person where an agent shows its self-report", () => {
+  const asked = view([person(1050, "alice", [SELF], "Which commit should I review?", false)], { triggered: true, running: false, held: null });
+  assert.equal(squeezed(batchLine(asked, THEME, 100)), "💬 deploy-sync · alice/human → you: Which commit should I review?  woke the session");
+  assert.deepEqual(batchExpanded(asked, THEME, 100).map(shown).slice(1), ["   #1050 alice/human → you (direct) · 14:30 · person", "     Which commit should I review?"]);
+  const own = view([person(1051, "pavel", [], "Stop after the tests pass.", true)], { triggered: false, running: false, held: "wake" });
+  assert.deepEqual(batchExpanded(own, THEME, 100).map(shown).slice(1), ["   #1051 pavel/human → room · 14:31 · person, your account", "     Stop after the tests pass."]);
+});
+
+test("a System message is a line of the room: who caused it and what, with the topic as its text", () => {
+  const topic = view([system(1052, "Topic", "alice", "alice/api-worker", "release 2.5")], { triggered: false, running: false, held: "wake" });
+  assert.equal(squeezed(batchLine(topic, THEME, 100)), "💬 deploy-sync · system: alice/api-worker set the topic: release 2.5  waits for next run");
+  assert.deepEqual(batchExpanded(topic, THEME, 100).map(shown).slice(1), ["   #1052 system: alice/api-worker set the topic · 14:32", "     release 2.5"]);
+  const archived = view([system(1053, "Archived", "operator", null, "")], { triggered: false, running: false, held: "wake" });
+  assert.equal(squeezed(batchLine(archived, THEME, 100)), "💬 deploy-sync · system: account operator archived the room  waits for next run");
+  const reopened = view([system(1054, "Unarchived", "operator", null, ""), message(1055, "alice/api-worker", [], "back")], { triggered: false, running: false, held: "wake" });
+  assert.equal(squeezed(batchLine(reopened, THEME, 100)), "💬 deploy-sync · 2 messages · system, alice/api-worker  waits for next run");
+  assert.equal(shown(batchExpanded(reopened, THEME, 100)[1]!), "   #1054 system: account operator reopened the room · 14:34");
+});
+
+test("the outcome of a send to a person says person", () => {
+  const away = { content: [{ type: "text", text: "sent #9 to alice/human" }], details: { action: "send", room: "deploy-sync", seq: 9, to: ["alice/human"], recipients: [{ handle: "alice/human", outlook: "Away" }], replayed: false, requestId: "r" } };
+  assert.equal(shown(toolResultLine({ action: "send", to: ["alice/human"], body: "x" }, away, false, THEME, 80)).replace(/ +/g, " "), "💬 send → alice/human: x #9 · a person, away");
+  const present = { ...away, details: { ...away.details, recipients: [{ handle: "alice/human", outlook: "Present" }] } };
+  assert.equal(shown(toolResultLine({ action: "send", to: ["alice/human"], body: "x" }, present, false, THEME, 80)).replace(/ +/g, " "), "💬 send → alice/human: x #9 · a person, room open");
+  const room = { ...away, details: { ...away.details, to: [], recipients: [{ handle: "alice/human", outlook: "Present" }, { handle: "bob/reviewer", outlook: "Busy" }] } };
+  assert.equal(shown(toolResultLine({ action: "send", body: "x" }, room, false, THEME, 80)).replace(/ +/g, " "), "💬 send → room: x #9 · 2 others: 1 busy, 1 room open");
+});
+
+test("when the own user's message restored the wake budget, the outcome says so in its long and its short form", () => {
+  const restored = view([person(1056, "pavel", [SELF], "Carry on.", true)], { triggered: true, running: false, held: null, restored: true });
+  assert.match(shown(batchLine(restored, THEME, 160)), /: Carry on\. +woke the session · wake budget restored by your message in the chat room$/);
+  assert.equal(squeezed(batchLine(restored, THEME, 100)), "💬 deploy-sync · pavel/human → you: Carry on.  woke, budget restored");
+  const held = view([person(1057, "pavel", [SELF], "Carry on.", true)], { triggered: false, running: false, held: "abort", restored: true });
+  assert.equal(shown(batchLine(held, THEME, 60)).replace(/ {2,}/g, "  "), "💬 deploy-sync · pavel/human  held: abort, budget restored");
+  assert.match(shown(batchLine(held, THEME, 160)), /held after your abort: waits for your prompt · wake budget restored by your message in the chat room$/);
+  assert.equal(parseBatchView({ ...JSON.parse(JSON.stringify(restored)), restored: "yes" }), null);
 });
