@@ -47,6 +47,8 @@ const HANDLE_COLUMN_MAX = 40;
 const KIND_COLUMN_MIN = 10;
 /** The handle column gives way until the state has at least this many columns. */
 const MIN_STATE_COLUMNS = 16;
+/** The handle column is never narrower than its heading `Roster` and a space. */
+const MIN_HANDLE_COLUMN = 6;
 /** Below this many columns for the handle, the kind column is dropped. */
 const MIN_HANDLE_COLUMNS = 8;
 /** The glyph of a row and the space after it. */
@@ -109,7 +111,7 @@ export type PaneModel =
 /** What the user can do from the pane; each runs the command of the same name. */
 export type PaneAction = "wake" | "accept" | "disable";
 
-/** Which participant is selected and whether its identification is open. */
+/** Which participant is selected (its row key: the handle as shown) and whether its identification is open. */
 export interface PaneSelection {
   selected: string | null;
   details: boolean;
@@ -130,7 +132,7 @@ export interface RowSpan {
 }
 
 export interface RenderedPane extends PanelParts {
-  /** Where each participant's lines are in the body, by handle as shown. */
+  /** Where each participant's lines are in the body, by row key (the handle as shown, `#<n>` for a repeated one). */
   rows: ReadonlyMap<string, RowSpan>;
 }
 
@@ -202,6 +204,8 @@ function awayWords(lastSeenAt: string | undefined, now: number): string {
 
 /** One participant as the pane shows it; every text in it is safe for the terminal. */
 interface RosterRow {
+  /** Names the row for selection: the handle, with `#<n>` for a later row of the same handle (one that left and came back). */
+  key: string;
   handle: string;
   kind: string;
   glyph: string;
@@ -216,7 +220,8 @@ interface RosterRow {
 
 function rosterRow(participant: Participant, model: PaneRoomModel, now: number): RosterRow {
   const handle = safeHandle(participant.handle);
-  const self = model.selfHandle !== null && participant.handle === model.selfHandle;
+  // A participant that left under the same handle (an earlier attach with the same nick) is not this session.
+  const self = model.selfHandle !== null && participant.handle === model.selfHandle && participant.presence !== Presence.Left;
   const person = participant.kind === ParticipantKind.Human;
   const about = sanitizeLine(participant.about, ABOUT_SHOWN_CHARS);
   const agent = participant.agent === undefined ? null : agentParts(participant.agent);
@@ -254,7 +259,7 @@ function rosterRow(participant: Participant, model: PaneRoomModel, now: number):
     ];
   }
   return {
-    handle, kind: person ? "person" : agent === null ? UNKNOWN : agent.harness, glyph, state, color, self, details, selfReported: !person,
+    key: handle, handle, kind: person ? "person" : agent === null ? UNKNOWN : agent.harness, glyph, state, color, self, details, selfReported: !person,
   };
 }
 
@@ -301,8 +306,10 @@ function columnsFor(rows: readonly RosterRow[], width: number): Columns {
   const wantedKind = Math.max(KIND_COLUMN_MIN, widestKind + 2);
   const kindHidden = width < NARROW_COLUMNS || room - wantedKind - MIN_STATE_COLUMNS < MIN_HANDLE_COLUMNS;
   const kind = kindHidden ? 0 : wantedKind;
-  const widest = Math.max(0, ...rows.map((row) => visibleWidth(row.handle)));
-  const handle = Math.max(1, Math.min(HANDLE_COLUMN_MAX, widest + 2, room - kind - MIN_STATE_COLUMNS));
+  // The column fits the widest handle that fits it at all; a longer one keeps lines of its own and does not widen it.
+  const cap = Math.min(HANDLE_COLUMN_MAX, room - kind - MIN_STATE_COLUMNS);
+  const widest = Math.max(0, ...rows.map((row) => visibleWidth(row.handle)).filter((size) => size + 2 <= cap));
+  const handle = Math.max(MIN_HANDLE_COLUMN, Math.min(cap, widest + 2));
   return { kindHidden, handle, kind, state: LEAD + handle + kind };
 }
 
@@ -361,11 +368,11 @@ function detailLines(theme: UiTheme, row: RosterRow, width: number): string[] {
 /** `↑ 2 more above · ↓ 1 more below · 3–14 of 16`: where the visible part of the body is in the roster; null when all of it shows. */
 function rosterPosition(rows: readonly RosterRow[], spans: ReadonlyMap<string, RowSpan>, viewport: PaneViewport): string | null {
   const bottom = viewport.top + viewport.height;
-  const visible = rows.map((row, index) => ({ index, span: spans.get(row.handle)! }))
+  const visible = rows.map((row, index) => ({ index, span: spans.get(row.key)! }))
     .filter(({ span }) => span.start >= viewport.top && span.start < bottom).map(({ index }) => index);
   if (visible.length === rows.length) return null;
   if (visible.length === 0) {
-    const first = spans.get(rows[0]!.handle)!;
+    const first = spans.get(rows[0]!.key)!;
     return first.start >= bottom ? `↓ ${rows.length} more below` : `↑ ${rows.length} more above`;
   }
   const first = visible[0]!;
@@ -395,7 +402,8 @@ function recentItem(message: Message, self: string | null): RecentItem {
   if (message.kind === MessageKind.System) {
     const cause = message.sender === undefined ? `account ${safeAccount(message.actor)}` : safeHandle(message.sender);
     const event = message.event === undefined ? "changed the room" : EVENT_WORDS[message.event];
-    return { time, addressing: ["system"], text: message.event === SystemEvent.Topic ? `${cause} ${event}: ${body}` : `${cause} ${event}` };
+    // Whoever caused it is named whole beside `system`; only the event's text may be shortened.
+    return { time, addressing: ["system:", cause], text: message.event === SystemEvent.Topic ? `${event}: ${body}` : event };
   }
   const name = (handle: string): string => (self !== null && handle === self ? "you" : safeHandle(handle));
   const sender = message.sender === undefined ? UNKNOWN : name(message.sender);
@@ -538,7 +546,13 @@ function hintsFor(model: PaneRoomModel, rows: number, selection: PaneSelection, 
 export function rosterRows(model: PaneRoomModel, now: number): RosterRow[] {
   const data = model.data;
   if (data === null || data.room !== model.room || data.roster === null) return [];
-  return data.roster.result.participants.map((participant) => rosterRow(participant, model, now));
+  const seen = new Map<string, number>();
+  return data.roster.result.participants.map((participant) => {
+    const row = rosterRow(participant, model, now);
+    const occurrence = seen.get(row.handle) ?? 0;
+    seen.set(row.handle, occurrence + 1);
+    return { ...row, key: occurrence === 0 ? row.handle : `${row.handle}#${occurrence}` };
+  });
 }
 
 function titleOf(theme: UiTheme, width: number, right: string, state: UiState, meta: string | undefined): string {
@@ -602,11 +616,11 @@ function renderRoom(theme: UiTheme, width: number, now: number, model: PaneRoomM
       const columns = columnsFor(rows, width);
       body.push(`${GUTTER}${pad(theme.bold("Roster"), LEAD + columns.handle)}${columns.kindHidden ? "" : theme.fg("dim", pad("kind", columns.kind))}${theme.fg("dim", "state")}`);
       for (const row of rows) {
-        const selected = row.handle === selection.selected;
+        const selected = row.key === selection.selected;
         const start = body.length;
         for (const line of rowLines(theme, row, columns, width, selected, stale)) body.push(listRow(theme, width, line, selected));
         if (selected && selection.details) body.push(...detailLines(theme, row, width));
-        spans.set(row.handle, { start, end: body.length });
+        spans.set(row.key, { start, end: body.length });
       }
       if (columns.kindHidden && rows.length > 0) body.push(`${GUTTER}${theme.fg("dim", "hidden at this width: kind")}`);
       if (stale) body.push(`${GUTTER}${theme.fg("muted", `as of ${localClock(data.roster.readAt)}`)}`);
@@ -696,7 +710,7 @@ export class BlabberPane extends PanelLayout {
     }
     if (model.kind !== "room" || this.selection.selected === null) return;
     const rows = rosterRows(model, this.host.now());
-    if (!rows.some((row) => row.handle === this.selection.selected)) this.selection = NO_SELECTION;
+    if (!rows.some((row) => row.key === this.selection.selected)) this.selection = NO_SELECTION;
   }
 
   handleInput(data: string): void {
@@ -709,11 +723,11 @@ export class BlabberPane extends PanelLayout {
     this.settle(model);
     const rows = rosterRows(model, this.host.now());
     const stopped = model.link.kind === "stopped";
-    const index = this.selection.selected === null ? -1 : rows.findIndex((row) => row.handle === this.selection.selected);
+    const index = this.selection.selected === null ? -1 : rows.findIndex((row) => row.key === this.selection.selected);
     const select = (next: number, details: boolean): void => {
       const row = rows[Math.max(0, Math.min(rows.length - 1, next))];
       if (row === undefined) return;
-      this.selection = { selected: row.handle, details };
+      this.selection = { selected: row.key, details };
       this.reveal = true;
     };
     if (matchesKey(data, Key.down)) select(index < 0 ? 0 : index + 1, this.selection.details);

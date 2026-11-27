@@ -201,7 +201,7 @@ test("states the drawings do not show have words of their own: waking off, conne
   // A system message, a direct message to several, the session's own one to several.
   const system = new Message(ROOM, 45, MessageKind.System, "carol", "carol/infra", undefined, undefined, SystemEvent.Topic, [], "release 2.5", undefined, "2026-11-26T14:08:00Z");
   const recent = lines(roomModel({}, ROSTER, [system, message(46, 1, "bob/reviewer", [SELF, "carol/infra"], "both of you"), message(47, 0, SELF, ["bob/reviewer", "carol/infra"], "ok")]), 100);
-  includesLine(recent, "  14:08  system                           carol/infra set the topic: release 2.5");
+  includesLine(recent, "  14:08  system: carol/infra              set the topic: release 2.5");
   includesLine(recent, "  14:08  bob/reviewer → you, carol/infra  both of you");
   includesLine(recent, "  14:09  you → bob/reviewer, carol/infra  ok");
   assert.equal(formatDuration(8_000), "8s");
@@ -263,7 +263,8 @@ test("nothing that identifies somebody is cut: handles and harness names of the 
     agent(second, harness, Activity.Idle, { info: info("second") }),
     agent(SELF, "pi", Activity.Idle),
   ];
-  const messages = [message(60, 1, first, [second], "between two sessions of one account"), message(61, 0, second, [SELF, first], "to you and the other")];
+  const topic = new Message(ROOM, 59, MessageKind.System, account, second, undefined, undefined, SystemEvent.Topic, [], "a topic set by the long handle", undefined, "2026-11-26T14:07:00Z");
+  const messages = [topic, message(60, 1, first, [second], "between two sessions of one account"), message(61, 0, second, [SELF, first], "to you and the other")];
   const model = roomModel({}, participants, messages);
   for (const width of WIDTHS) {
     for (const selection of [NO_SELECTION, { selected: first, details: true }]) {
@@ -271,9 +272,9 @@ test("nothing that identifies somebody is cut: handles and harness names of the 
       for (const line of shown) assert.ok(visibleWidth(line) <= width, `at ${width}: ${JSON.stringify(line)} is wider than the pane`);
       const joined = shown.join("").replace(/[ ▌]/g, "");
       // Each handle is there whole, in the roster and in Recent: on one line, or broken across lines with nothing left out.
-      for (const handle of [first, second]) {
+      for (const [handle, times] of [[first, 3], [second, 4]] as const) {
         const occurrences = joined.split(handle).length - 1;
-        assert.ok(occurrences >= 3, `at ${width}: ${handle.slice(-4)} is shown ${occurrences} times whole; expected the roster row and both messages`);
+        assert.ok(occurrences >= times, `at ${width}: ${handle.slice(-4)} is shown ${occurrences} times whole; expected the roster row and both messages`);
       }
       assert.equal(shown.some((line) => /[cnxy]…/.test(line)), false, `at ${width}: an identifier was shortened`);
       // The text follows the addressing; it is what gets shortened.
@@ -679,4 +680,18 @@ test("the accept policy and the waking of other participants are named as the da
   includesLine(spent, "  ● bob/spent    pi        idle, wake budget spent");
   includesLine(spent, "  ● bob/unknown  pi        activity not reported");
   includesLine(lines(roomModel({}, [agent("bob/gone", "pi", Activity.Idle, { presence: Presence.Left })]), 100), "  ○ bob/gone  pi        left");
+});
+
+test("a handle twice in the roster (this session's nick, attached again after it left) is two rows: one is this session, both can be selected", () => {
+  const participants = [agent(SELF, "pi", Activity.Idle), agent("bob/reviewer", "claude", Activity.Idle), agent(SELF, "pi", Activity.Idle, { presence: Presence.Left })];
+  const model = roomModel({}, participants);
+  const shown = lines(model, 100);
+  includesLine(shown, "  ● alice/webapp-7a1b  pi        idle, wakes on direct   (this session)");
+  includesLine(shown, "  ○ alice/webapp-7a1b  pi        left");
+  const p = paneWith(model);
+  for (const expected of [SELF, "bob/reviewer", `${SELF}#1`]) {
+    p.pane.handleInput(DOWN);
+    assert.equal(p.pane.state.selected, expected);
+  }
+  assert.ok(p.screen().includes("▌ ○ alice/webapp-7a1b  pi        left"));
 });
