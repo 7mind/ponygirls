@@ -1,7 +1,7 @@
 package blabber
 
 import blabber.auth.TokenConfig
-import blabber.domain.{ConfigFault, Limits, ParticipantKind}
+import blabber.domain.{AccountType, ConfigFault, Limits}
 import blabber.http.Http
 import io.circe.Json
 import io.circe.parser.parse
@@ -31,8 +31,8 @@ final class ConfigSuite extends munit.FunSuite {
     assertEquals(config.database.limits.maxConnections, 12)
     assertEquals(config.databasePool, JdbcPoolSizing.partitioned(config.database.limits, None, None, 0).toOption.get)
     assertEquals(config.databaseStartWait, 120.seconds)
-    assertEquals(config.auth.users.map(u => (u.id, u.kind, u.displayName, u.admin, u.enabled)), Vector(
-      ("operator", ParticipantKind.Human, "Operator", true, true), ("alice", ParticipantKind.Agent, "Alice's agents", false, true)))
+    assertEquals(config.auth.users.map(u => (u.id, u.accountType, u.displayName, u.admin, u.enabled)), Vector(
+      ("operator", AccountType.Human, "Operator", true, true), ("alice", AccountType.Agent, "Alice's agents", false, true)))
     assertEquals(config.auth.users.head.tokens, Vector(TokenConfig("cli", "/var/lib/blabber/credentials/operator.sha256")))
     assertEquals(Http.maxRequestBytes(config.limits), 8192 * 6 + 16 * 68 + 8192)
   }

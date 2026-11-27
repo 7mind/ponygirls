@@ -88,7 +88,7 @@ final class ChatService(
         val head = if (topic.nonEmpty) found.lastSeq + 1 else found.lastSeq
         val participant = own match {
           case None =>
-            transaction.insertParticipant(NewParticipant(found.id, caller.userId, command.nick, caller.kind, command.agent, command.sessionKey,
+            transaction.insertParticipant(NewParticipant(found.id, caller.userId, command.nick, ParticipantKind.Agent, command.agent, command.sessionKey,
               command.about, command.accept, head, now))
           case Some(returning) =>
             // A participant that left starts without a reported activity. An active one keeps what its pulls report:

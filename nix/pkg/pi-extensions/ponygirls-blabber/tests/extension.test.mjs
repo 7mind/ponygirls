@@ -1090,8 +1090,8 @@ test("the tool acts for the enabled session and throws the server's code and mes
   const who = await tool.execute("call_2", { action: "who" }, undefined, undefined, f.ctx);
   assert.deepEqual(who.content[0].text.split("\n").slice(0, 3), [
     "room deploy-sync: 2 participants",
-    "alice/api-worker · pi · alice@peer-host · peer/model (low) · session i-worker · online, unknown",
-    "pavel/ponygirls-4964 (you) · pi · pavel@devbox · anthropic/claude-opus-5-5 (high) · session 36224964 · online, idle",
+    "alice/api-worker · pi · alice@peer-host · peer/model (low) · session alice-api-worker · online, unknown",
+    "pavel/ponygirls-4964 (you) · pi · pavel@devbox · anthropic/claude-opus-5-5 (high) · session 01a1d778-c90f-7154-a879-c88f36224964 · online, idle",
   ]);
   await alice.say([SELF], "On it.", 1);
   const read = await tool.execute("call_3", { action: "read", limit: 5 }, undefined, undefined, f.ctx);

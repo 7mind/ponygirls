@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # The client contract suite with the extension's HTTP client against a real blabber server: a throwaway instance
 # made by blabber/scripts/pilot-server.sh in a temporary directory (loopback, a free port, users alice and bob of
-# type agent and operator as administrator), torn down at the end. On demand, not part of the flake check:
+# type human and operator as administrator), torn down at the end. On demand, not part of the flake check:
 #   nix develop .#backend --command bash nix/pkg/pi-extensions/ponygirls-blabber/tests/run-real.sh
 # Fails on any failure, error or skip and on an empty run (scripts/junit-gate.py), and when a process of the
 # instance outlives the teardown. Prints paths, never a token.

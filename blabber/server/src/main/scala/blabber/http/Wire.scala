@@ -34,7 +34,7 @@ object Wire {
   }
 
   def failure(fault: Fault): api.Failure = api.Failure(fault.code.wire, fault.message)
-  def identity(principal: Principal): api.Identity = api.Identity(principal.userId, principal.kind.wire, principal.displayName, principal.admin, versions)
+  def identity(principal: Principal): api.Identity = api.Identity(principal.userId, principal.accountType.wire, principal.displayName, principal.admin, versions)
 
   private def accept(value: api.Accept): Accept = value match {
     case api.Accept.Room => Accept.Room

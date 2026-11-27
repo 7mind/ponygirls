@@ -1,7 +1,7 @@
 package blabber
 
 import blabber.auth.{AuthConfig, TokenConfig, UserConfig}
-import blabber.domain.{ConfigFault, Limits, ParticipantKind}
+import blabber.domain.{AccountType, ConfigFault, Limits}
 import io.circe.{Decoder, HCursor, Json}
 import java.nio.file.{Files, Path}
 import ponygirls.losslessjson.LosslessJson
@@ -84,8 +84,8 @@ object Config {
       .getOrElse(fail("database.limits.requestConnections"))
 
     val users = root.section("auth", Set("users"), Set.empty).sections("users", Set("id", "type", "displayName", "admin", "enabled", "tokens")).map { u =>
-      val kind = ParticipantKind.values.find(_.wire == u.string("type")).getOrElse(fail("auth.users.type"))
-      UserConfig(u.string("id"), kind, u.string("displayName"), u.boolean("admin"), u.boolean("enabled"),
+      val accountType = AccountType.values.find(_.wire == u.string("type")).getOrElse(fail("auth.users.type"))
+      UserConfig(u.string("id"), accountType, u.string("displayName"), u.boolean("admin"), u.boolean("enabled"),
         u.sections("tokens", Set("id", "hashFile")).map(t => TokenConfig(t.string("id"), t.absolutePath("hashFile"))))
     }
 

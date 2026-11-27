@@ -3,7 +3,7 @@ package blabber.http
 import baboon.runtime.shared.BaboonJsonCodec
 import blabber.api
 import blabber.auth.{Auth, AuthConfig, UserConfig}
-import blabber.domain.{Limits, ParticipantKind}
+import blabber.domain.{AccountType, Limits}
 import blabber.storage.{ChatStore, MemoryChatStore}
 import blabber.support.{Credentials, World}
 import cats.effect.{IO, Ref}
@@ -19,13 +19,13 @@ object Accounts {
   val Root: String = credentials.token()
   val Mallory: String = credentials.token()
   val Unknown: String = credentials.token()
-  private def user(id: String, kind: ParticipantKind, name: String, token: String, admin: Boolean, enabled: Boolean): UserConfig =
-    UserConfig(id, kind, name, admin, enabled, Vector(credentials.tokenConfig(id, token)))
+  private def user(id: String, accountType: AccountType, name: String, token: String, admin: Boolean, enabled: Boolean): UserConfig =
+    UserConfig(id, accountType, name, admin, enabled, Vector(credentials.tokenConfig(id, token)))
   val auth: Auth = Auth.load(AuthConfig(Vector(
-    user("alice", ParticipantKind.Human, "Alice", Alice, admin = false, enabled = true),
-    user("bob", ParticipantKind.Agent, "Bob's agents", Bob, admin = false, enabled = true),
-    user("root", ParticipantKind.Human, "Root", Root, admin = true, enabled = true),
-    user("mallory", ParticipantKind.Agent, "Mallory", Mallory, admin = false, enabled = false))))
+    user("alice", AccountType.Human, "Alice", Alice, admin = false, enabled = true),
+    user("bob", AccountType.Agent, "Bob's agents", Bob, admin = false, enabled = true),
+    user("root", AccountType.Human, "Root", Root, admin = true, enabled = true),
+    user("mallory", AccountType.Agent, "Mallory", Mallory, admin = false, enabled = false))))
   /** Everything a log line or a failure must never show. */
   val secrets: Vector[String] = Vector(Alice, Bob, Root, Mallory, Unknown).flatMap(token => Vector(token, credentials.digestHex(token)))
 }

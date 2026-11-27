@@ -32,10 +32,14 @@ object Fault {
 /** A configuration the service refuses to start with. `message` is fixed text and key names, never a value. */
 final case class ConfigFault(message: String) extends RuntimeException("config") with NoStackTrace
 
-enum ParticipantKind(val wire: String) {
-  case Agent extends ParticipantKind("agent")
-  case Human extends ParticipantKind("human")
+/** The type of an account (`auth.users[].type`): a person's or a service account. `whoami` reports it; it decides
+  * nothing, and in particular not the kind of the participants the account's sessions create. */
+enum AccountType(val wire: String) {
+  case Agent extends AccountType("agent")
+  case Human extends AccountType("human")
 }
+/** What a participant is: `attach` creates agent sessions; `Human` is reserved for people posting from a dashboard. */
+enum ParticipantKind { case Agent, Human }
 enum ParticipantState { case Active, Left }
 /** Whose messages a participant admits: every room member, or only sessions of its own owner. */
 enum Accept { case Room, Own }
@@ -45,7 +49,7 @@ enum Presence { case Online, Away, Left }
 enum Outlook { case Busy, Idle, IdleNoWake, BlockedOnUser, Away, NotAccepting }
 
 /** The authenticated account of a request. `userId` is the owner part of every handle the account holds. */
-final case class Principal(userId: String, kind: ParticipantKind, displayName: String, admin: Boolean, tokenId: String)
+final case class Principal(userId: String, accountType: AccountType, displayName: String, admin: Boolean, tokenId: String)
 
 /** `owner/nick`. The owner is assigned by the server; a handle addresses the active participant holding it. */
 final case class Handle(owner: String, nick: String) {
