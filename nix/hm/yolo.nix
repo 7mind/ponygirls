@@ -661,17 +661,20 @@ in
         /tmp when that is unset or unusable (with a warning); they are bound
         read-only after every other bind, and where a bind would expose the
         staging directory in the sandbox (the workspace at /tmp, say) an empty
-        directory masks it there. With --cowboy-ride nothing is masked: the
-        tool shares the host filesystem and can read and write the staged
-        files like any other file of the user.
+        directory masks it there. With --cowboy-ride nothing is masked or
+        mounted: the tool shares the host filesystem and can read and write
+        the staged files like any other file of the user.
 
         Keys ending in _TOKEN normalize to a literal token in the private
         composed environment file. Keys ending in _TOKEN_FILE preserve file
         transport when no literal token is supplied, validating on the host:
-        on Linux the sandbox gets a private read-only copy with exactly the
-        validated bytes and NAME_FILE names that copy (under /run/yolo-tokens;
-        with --cowboy-ride, its host path); on macOS the selected absolute
-        path is granted read-only. Literal mode never exports the companion
+        NAME_FILE keeps the selected absolute path. On Linux a private copy
+        with exactly the validated bytes is mounted read-only at that path,
+        after every other bind (a read-only bind that shows another directory
+        lacking the file there makes the launch fail with a message); with
+        --cowboy-ride nothing can be mounted, so NAME_FILE is the validated
+        file itself, which the tool could read and write anyway. On macOS the
+        selected path is granted read-only. Literal mode never exports the companion
         file variable. Existing unrelated secrets keep their generic transport
         semantics.
       '';
