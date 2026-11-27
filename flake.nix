@@ -1179,6 +1179,7 @@
             python3 ${./scripts/junit-gate.py} --counts "$out/counts.json" "$out/node"
             exit "$status"
           '';
+          blabber-hm-eval = import ./nix/tests/blabber-hm-eval.nix { inherit pkgs nixpkgs inputs; };
           blabber-contract-suite = import ./nix/tests/blabber-contract-suite.nix { inherit pkgs; piExtensions = self.packages.${system}.ponygirls-pi-extensions; piSdk = self.packages.${system}.pi-coding-agent; };
           ponygirls-tokemon = pkgs.runCommand "ponygirls-tokemon-test" {
             nativeBuildInputs = [ pkgs.nodejs pkgs.typescript pkgs.python3 ];
@@ -1471,7 +1472,7 @@
                 manure-posix-acceptance manure-nixos-eval manure-hm-eval shared-jvm account-web-browser;
             };
             blabber = {
-              inherit (checks) blabber blabber-jvm blabber-native ponygirls-blabber shared-jvm account-web-browser;
+              inherit (checks) blabber blabber-jvm blabber-native blabber-hm-eval ponygirls-blabber shared-jvm account-web-browser;
             };
             crossService = {
               inherit (checks) shared-services-modules service-accounts service-cli-hm shared-postgres shared-postgres-modules

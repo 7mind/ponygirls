@@ -41,5 +41,7 @@
     ./manure.nix
     # Session collection remains explicitly opt-in, independently of MCP access.
     ./chronicle.nix
+    # Blabber connection defaults for Pi's extension: explicitly opt-in.
+    ./blabber.nix
   ];
 }

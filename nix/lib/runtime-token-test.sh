@@ -4,7 +4,7 @@ set -euo pipefail
 helper="${1:-$(dirname "$0")/runtime-token.sh}"
 work="$(mktemp -d)"
 trap 'rm -rf "$work"' EXIT
-unset HAYSTACK_TOKEN HAYSTACK_TOKEN_FILE MANURE_TOKEN MANURE_TOKEN_FILE
+unset HAYSTACK_TOKEN HAYSTACK_TOKEN_FILE MANURE_TOKEN MANURE_TOKEN_FILE BLABBER_TOKEN BLABBER_TOKEN_FILE
 token="$(printf '%043d' 0 | tr 0 A)"
 printf '%s' "$token" > "$work/raw"
 printf '%s\n' "$token" > "$work/lf"
@@ -13,7 +13,7 @@ reject() {
   [[ ! -s "$work/out" ]]
   ! grep -q "$token" "$work/err"
 }
-for name in HAYSTACK_TOKEN MANURE_TOKEN; do
+for name in HAYSTACK_TOKEN MANURE_TOKEN BLABBER_TOKEN; do
   [[ "$(bash "$helper" "$name" "$work/raw")" == "$token" ]]
   [[ "$(env "$name=$token" bash "$helper" "$name" /missing)" == "$token" ]]
   [[ "$(env "${name}_FILE=$work/lf" bash "$helper" "$name" /missing)" == "$token" ]]
