@@ -1,0 +1,28 @@
+# The client contract suite of blabber.api 0.2.0 (blabber/contract-suite): type check, then the suite against the
+# in-memory service directly and through the HTTP clients behind the loopback bridge, on a manual clock. Each run
+# writes its own JUnit report; the gate fails on any failure, error or skip and on an empty report, and writes the
+# counts to counts.json. The generated codecs come from the extension tree, as for the check ponygirls-blabber, and
+# the Node type declarations from the Pi SDK.
+{ pkgs, piExtensions, piSdk }:
+let
+  sdkModules = "${piSdk}/lib/node_modules/pi-monorepo/node_modules";
+in pkgs.runCommand "blabber-contract-suite" {
+  nativeBuildInputs = [ pkgs.nodejs pkgs.typescript pkgs.python3 ];
+} ''
+  export HOME=$TMPDIR
+  cp -r ${../../blabber/contract-suite} suite
+  chmod -R u+w suite
+  cd suite
+  mkdir -p node_modules/@ponygirls
+  ln -s ${piExtensions}/node_modules/@ponygirls/blabber-api node_modules/@ponygirls/blabber-api
+  ln -s ${sdkModules}/@types node_modules/@types
+  tsc -p tsconfig.json
+  status=0
+  for run in memory http-bridge; do
+    mkdir -p "$out/$run"
+    node --test --test-reporter=spec --test-reporter-destination=stdout \
+      --test-reporter=junit --test-reporter-destination="$out/$run/contract.xml" "tests/$run.test.ts" || status=1
+  done
+  python3 ${../../scripts/junit-gate.py} --counts "$out/counts.json" "$out/memory" "$out/http-bridge"
+  exit "$status"
+''
