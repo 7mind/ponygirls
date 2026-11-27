@@ -854,10 +854,11 @@ PROBE_PATH="$PATH"
 PROBE_PREFIX=()
 PROBE_XDG="$FAKE_XDG"
 PROBE_JQ="$(command -v jq)"
+PROBE_CWD="$PROJECT_DIR"
 run_probe_yolo() {
   rm -f "$PROBE_DIR"/argv "$PROBE_DIR"/env "$PROBE_DIR"/hook-env "$PROBE_DIR"/helper-env.* "$PROBE_DIR"/realpath-env
   OUT="$(
-    cd "$PROJECT_DIR" &&
+    cd "$PROBE_CWD" &&
       HOME="$FAKE_HOME" \
       PATH="$PROBE_PATH" \
       XDG_RUNTIME_DIR="$PROBE_XDG" \
@@ -1179,18 +1180,78 @@ assert_contains "the failed composition names the variable" "$OUT" "OTHER_SECRET
 assert_absent "the failed composition starts no sandbox" "$PROBE_DIR/argv"
 assert_no_leftover "failed shared composition"
 
-# F04: a staging directory inside a directory bound writable is refused.
+# The staging directory is masked in the sandbox wherever a bind exposes it
+# (an empty directory bound over its projected path after every other bind),
+# so the launch proceeds also where the temporary directory is writable in the
+# sandbox: no XDG_RUNTIME_DIR (a VM, su, cron) with the workspace at /tmp (the
+# Manure VM step) or at / (a systemd unit's default working directory).
+# staging_of_argv: the staging directory named by the composed file's bind.
+staging_of_argv() {
+  local previous="" arg
+  while IFS= read -r arg; do
+    if [[ "$previous" == --ro-bind && "$arg" == *,/run/yolo-secrets.env ]]; then
+      arg="${arg%%,*}"
+      printf '%s\n' "${arg%/*}"
+      return 0
+    fi
+    previous="$arg"
+  done < "$PROBE_DIR/argv"
+  return 1
+}
+# assert_masked DESC EXPOSING_FLAG EXPOSING_VALUE PROJECTED: the recorded
+# arguments mask the staging directory at PROJECTED after the exposing bind.
+assert_masked() {
+  local desc="$1" flag="$2" value="$3" projected="$4" staging previous="" arg index=0 exposed_at="" masked_at=""
+  TESTS_RUN=$((TESTS_RUN + 1))
+  if [[ ! -f "$PROBE_DIR/argv" ]] || ! staging="$(staging_of_argv)"; then
+    echo "FAIL: $desc -- no composed credential bind recorded"
+    FAILURES=$((FAILURES + 1))
+    return
+  fi
+  [[ -n "$projected" ]] || projected="$staging"
+  while IFS= read -r arg; do
+    index=$((index + 1))
+    [[ "$previous" == "$flag" && "$arg" == "$value" && -z "$exposed_at" ]] && exposed_at="$index"
+    [[ "$previous" == --ro-bind && "$arg" == "$staging/mask,$projected" ]] && masked_at="$index"
+    previous="$arg"
+  done < "$PROBE_DIR/argv"
+  if [[ -z "$exposed_at" || -z "$masked_at" || "$masked_at" -le "$exposed_at" ]]; then
+    echo "FAIL: $desc -- staging $staging exposed by $flag $value at [$exposed_at], mask at $projected at [$masked_at]"
+    FAILURES=$((FAILURES + 1))
+  fi
+  TESTS_RUN=$((TESTS_RUN + 1))
+  if [[ -e "$staging" ]]; then
+    echo "FAIL: $desc -- the staging directory $staging remains"
+    FAILURES=$((FAILURES + 1))
+  fi
+}
+export YOLO_VALIDATED_VARS="MANURE_TOKEN_FILE=$TOKEN_FILE"
+PROBE_PREFIX=(env -u XDG_RUNTIME_DIR)
+PROBE_CWD=/tmp
+run_probe_yolo cmd true
+assert_eq "no XDG_RUNTIME_DIR, workspace /tmp: the launch proceeds" "0" "$STATUS"
+assert_not_contains "no XDG_RUNTIME_DIR, workspace /tmp: no refusal" "$OUT" "which the sandbox can write"
+assert_masked "no XDG_RUNTIME_DIR, workspace /tmp: the staging directory is masked" --rw /tmp ""
+PROBE_CWD=/
+run_probe_yolo cmd true
+assert_eq "no XDG_RUNTIME_DIR, workspace /: the launch proceeds" "0" "$STATUS"
+assert_masked "no XDG_RUNTIME_DIR, workspace /: the staging directory is masked" --rw / ""
+# A workspace path with a comma and a space under the temporary directory.
+SPACED_WORKSPACE="$WORKDIR/work, with space"
+mkdir -p "$SPACED_WORKSPACE"
+PROBE_CWD="$SPACED_WORKSPACE"
+run_probe_yolo cmd true
+assert_eq "no XDG_RUNTIME_DIR, workspace with a comma and a space: the launch proceeds" "0" "$STATUS"
+PROBE_CWD="$PROJECT_DIR"
+PROBE_PREFIX=()
+# XDG_RUNTIME_DIR inside the workspace: masked at its path in the workspace.
 PROBE_XDG="$PROJECT_DIR/xdg-inside-workspace"
 mkdir -p "$PROBE_XDG"
-export YOLO_VALIDATED_VARS="MANURE_TOKEN_FILE=$TOKEN_FILE"
 run_probe_yolo cmd true
-assert_eq "a staging directory inside the workspace is refused" "3" "$STATUS"
-assert_contains "the refusal names the writable bind" "$OUT" "lies inside $PROJECT_DIR, which the sandbox can write"
-assert_absent "the writable-staging refusal starts no sandbox" "$PROBE_DIR/argv"
-LEFTOVER="$(find "$PROBE_XDG" -mindepth 1 -print)"
-assert_eq "writable-staging refusal: leftover search runs" "0" "$?"
-assert_eq "writable-staging refusal: nothing remains" "" "$LEFTOVER"
+assert_eq "a staging directory inside the workspace: the launch proceeds" "0" "$STATUS"
+assert_masked "a staging directory inside the workspace is masked" --rw "$PROJECT_DIR" ""
 rm -rf "$PROBE_XDG"
+PROBE_XDG="$FAKE_XDG"
 # F08: a staging path the bind specification cannot carry (a comma) is refused.
 PROBE_XDG="$WORKDIR/xdg,comma"
 mkdir -p "$PROBE_XDG"
@@ -1657,13 +1718,14 @@ TOKEN_E2E_TOOL="$WORKDIR/token-e2e-tool.sh"
   printf '%s\n' '  printf "same-bytes=%s\n" "$cmp_status"'
   printf '%s\n' 'fi'
 } > "$TOKEN_E2E_TOOL"
+TOKEN_E2E_XDG="$FAKE_XDG"
 # run_token_e2e STDERR_FILE [yolo flags...]
 run_token_e2e() {
   local stderr_file="$1"
   shift
   cd "$PROJECT_DIR" &&
     HOME="$FAKE_HOME" \
-    XDG_RUNTIME_DIR="$FAKE_XDG" \
+    XDG_RUNTIME_DIR="$TOKEN_E2E_XDG" \
     PATH="$TOKEN_E2E_BIN:$E2E_BIN:$PATH" \
     YOLO_LLM_SANDBOX="$E2E_BIN/llm-sandbox" \
     YOLO_SANDBOX_ENTRYPOINT="$E2E_BIN/entrypoint" \
@@ -1704,6 +1766,33 @@ for COVER in /run/yolo-tokens /run; do
   assert_eq "a bind at $COVER launches" "0" "$?"
   assert_eq "a bind at $COVER does not cover the private copy" $'literal=\nbound='"$TOKEN" "$OUT"
 done
+
+# The staging directory inside the workspace: through the real llm-sandbox,
+# bwrap receives the workspace bind, then an empty directory over the staging
+# directory's path in it, and the client still reads the private copy.
+TOKEN_E2E_XDG="$PROJECT_DIR/xdg-inside-workspace"
+mkdir -p "$TOKEN_E2E_XDG"
+OUT="$(run_token_e2e "$WORKDIR/token-e2e.err")"
+assert_eq "staging inside the workspace: launch succeeds end to end" "0" "$?"
+assert_eq "staging inside the workspace: the private copy is read" $'literal=\nbound='"$TOKEN" "$OUT"
+WORKSPACE_BIND_AT=""
+MASK_AT=""
+BIND_INDEX=0
+while IFS=$'\t' read -r DEST SOURCE; do
+  BIND_INDEX=$((BIND_INDEX + 1))
+  [[ "$DEST" == "$PROJECT_DIR" && "$SOURCE" == "$PROJECT_DIR" ]] && WORKSPACE_BIND_AT="$BIND_INDEX"
+  [[ "$DEST" == "$TOKEN_E2E_XDG"/yolo-secrets.* && "$SOURCE" == "$DEST/mask" ]] && MASK_AT="$BIND_INDEX"
+done < "$TOKEN_E2E_BINDS"
+TESTS_RUN=$((TESTS_RUN + 1))
+if [[ -z "$WORKSPACE_BIND_AT" || -z "$MASK_AT" || "$MASK_AT" -le "$WORKSPACE_BIND_AT" ]]; then
+  echo "FAIL: staging inside the workspace: bwrap masks it after the workspace bind -- workspace [$WORKSPACE_BIND_AT], mask [$MASK_AT]"
+  FAILURES=$((FAILURES + 1))
+fi
+LEFTOVER="$(find "$TOKEN_E2E_XDG" -mindepth 1 -print)"
+assert_eq "staging inside the workspace: leftover search runs" "0" "$?"
+assert_eq "staging inside the workspace: nothing remains" "" "$LEFTOVER"
+rm -rf "$TOKEN_E2E_XDG"
+TOKEN_E2E_XDG="$FAKE_XDG"
 
 # Tracing (ruling): --trace with a registered token still prints the launch trace.
 OUT="$(run_token_e2e "$WORKDIR/token-e2e.err" --trace)"
