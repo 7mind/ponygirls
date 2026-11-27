@@ -25,10 +25,10 @@ final class EmberSuite extends ChatSuite {
         .header("Content-Type", "application/json").POST(HttpRequest.BodyPublishers.ofString(body)).build(), HttpResponse.BodyHandlers.ofString())))
   }
   private val listening: Resource[IO, Listening] = for {
-    routes <- Resource.eval(Routes.create(Fixtures.limits))
+    routes <- Routes.create(Fixtures.limits)
     // As Main builds it: the listener's connections are watched.
     server <- EmberServerBuilder.default[IO](using IO.asyncForIO, routes.connections.network(Network[IO])).withHost(Host.fromString("127.0.0.1").get).withPort(Port.fromInt(0).get)
-      .withShutdownTimeout(1.second).withMaxConnections(16).withHttpApp(routes.http.app).build
+      .withShutdownTimeout(1.second).withMaxConnections(16).withHttpWebSocketApp(routes.http.app).build
   } yield new Listening(routes, server.addressIp4s.toInetSocketAddress)
   private def check(name: String)(body: Listening => IO[Unit]): Unit = test(name) { run(listening.use(body)) }
 

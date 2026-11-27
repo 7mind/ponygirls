@@ -2,6 +2,7 @@ package blabber.support
 
 import blabber.application.*
 import blabber.domain.*
+import blabber.http.LiveCommits
 import blabber.storage.{ChatStore, MemoryChatStore, Migrations, PostgresChatStore, RoomSummary}
 import cats.effect.{IO, Ref, Resource}
 import cats.syntax.all.*
@@ -26,6 +27,8 @@ object Fixtures {
   val Root: Caller = Caller("root", AccountType.Human, "Root", CredentialKind.BrowserSession, "session-r", accountAdministrator = true)
   /** The values of `blabber/docs/config.example.json`; a test of one limit lowers that limit. */
   val limits: Limits = Limits(8192, 16, 64, 20, 60.seconds, 25.seconds, 50, 100)
+  /** The values of `live` in `blabber/docs/config.example.json`. */
+  val live: LiveLimits = LiveLimits(socketsPerAccount = 32, socketsPerSession = 8, frameBytes = 1024, queuedFrames = 64, queuedBytes = 65536)
   val PresenceWindow: FiniteDuration = 60.seconds
   val RetentionDays = 30
   val MainRoom = "deploy-sync"
@@ -40,13 +43,14 @@ object Fixtures {
   def requestId(): String = "request-" + counter.incrementAndGet()
 }
 
-/** What the service told its commit listener and its moderation log. */
+/** What the service told its commit listener. */
 final case class Announced(room: String, head: Int)
 
 /** One service instance over a store, with the clock, signals, limiter, commit listener and moderation log a test
-  * inspects. */
+  * inspects. Every announcement also reaches `commits`, the live hints' listener, which a test of the live socket
+  * hands to its hub. */
 final class World(val store: ObservedStore, val time: ManualTime, val signals: RoomSignals, val limiter: PostLimiter, val service: ChatService,
-  announcements: Ref[IO, Vector[Announced]], moderation: Ref[IO, Vector[String]]) {
+  val commits: LiveCommits, announcements: Ref[IO, Vector[Announced]], moderation: Ref[IO, Vector[String]]) {
   import Fixtures.*
 
   def announced: IO[Vector[Announced]] = announcements.get
@@ -95,11 +99,14 @@ object World {
     signals <- RoomSignals.create
     announcements <- Ref.of[IO, Vector[Announced]](Vector.empty)
     moderation <- Ref.of[IO, Vector[String]](Vector.empty)
+    commits <- LiveCommits.create
     limiter = new PostLimiter(limits.postsPerMinute, Duration.ofMillis(limits.duplicateWindow.toMillis), limiterCapacity)
-    listener = new CommitListener { def committed(room: String, head: Int): IO[Unit] = announcements.update(_ :+ Announced(room, head)) }
+    listener = new CommitListener {
+      def committed(room: String, head: Int): IO[Unit] = announcements.update(_ :+ Announced(room, head)) *> commits.committed(room, head)
+    }
     service = new ChatService(observed, if (background eq store) observed else background, signals, limiter, time, limits, Fixtures.PresenceWindow,
       Fixtures.RetentionDays, othersDirectAllowed, listener, line => moderation.update(_ :+ line))
-  } yield new World(observed, time, signals, limiter, service, announcements, moderation)
+  } yield new World(observed, time, signals, limiter, service, commits, announcements, moderation)
 }
 
 /** One store per test. The contract runs against each adapter. */

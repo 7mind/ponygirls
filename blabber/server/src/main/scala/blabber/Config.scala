@@ -1,7 +1,7 @@
 package blabber
 
 import blabber.auth.{AuthConfig, TokenConfig, UserConfig}
-import blabber.domain.{AccountType, ConfigFault, Limits}
+import blabber.domain.{AccountType, ConfigFault, Limits, LiveLimits}
 import io.circe.{Decoder, HCursor, Json}
 import java.nio.file.{Files, Path}
 import ponygirls.losslessjson.LosslessJson
@@ -21,6 +21,7 @@ final case class Config(
   databasePool: JdbcPoolSizing,
   auth: AuthConfig,
   limits: Limits,
+  live: LiveLimits,
   presenceWindow: FiniteDuration,
   retention: RetentionConfig,
   administrators: AdministratorsConfig
@@ -33,6 +34,14 @@ object Config {
   private val MaxConfigBytes = 1024 * 1024
   /** A pull must end before Ember's idle timeout (60 s by default) closes its connection. */
   val MaxPullWait: FiniteDuration = 50.seconds
+  /** The bounds of `live`. A frame bound leaves room for a ping naming a room; the queued bytes hold several of the
+    * largest frames the server queues (a pong echoes a nonce of at most 64 characters). */
+  val MaxLiveSockets = 1024
+  val MinLiveFrameBytes = 256
+  val MaxLiveFrameBytes = 65536
+  val MaxLiveQueuedFrames = 1024
+  val MinLiveQueuedBytes = 1024
+  val MaxLiveQueuedBytes = 16 * 1024 * 1024
 
   private def fail(member: String): Nothing = throw ConfigFault("invalid configuration: " + member)
   /** One object of the configuration; `path` names it in failures. */
@@ -71,8 +80,8 @@ object Config {
     if (bytes.length > MaxConfigBytes) throw ConfigFault("configuration file too large")
     val json = LosslessJson.parseUtf8(bytes, LosslessJson.StandardLimits).toOption.flatMap(value => io.circe.parser.parse(LosslessJson.encode(value)).toOption)
       .getOrElse(throw ConfigFault("configuration is not valid JSON"))
-    val root = new Section(json.hcursor, "", Set("listenHost", "listenPort", "maxConnections", "database", "auth", "limits", "presenceWindowMs", "retention",
-      "administrators"), Set.empty)
+    val root = new Section(json.hcursor, "", Set("listenHost", "listenPort", "maxConnections", "database", "auth", "limits", "live", "presenceWindowMs",
+      "retention", "administrators"), Set.empty)
 
     val host = root.string("listenHost")
     if (com.comcast.ip4s.Host.fromString(host).isEmpty) fail("listenHost")
@@ -99,9 +108,14 @@ object Config {
     val limits = Limits(m.int("bodyBytes", 1, 1024 * 1024), m.int("recipients", 1, 256), m.int("participantsPerRoom", 2, 1024),
       m.int("postsPerMinute", 1, 6000), m.millis("duplicateWindowMs", 1, hour), m.millis("pullMaxWaitMs", 0, MaxPullWait.toMillis.toInt),
       m.int("pullMaxLimit", 1, 1000), m.int("historyMaxLimit", 1, 1000))
+    val v = root.section("live", Set("socketsPerAccount", "socketsPerSession", "frameBytes", "queuedFrames", "queuedBytes"), Set.empty)
+    val socketsPerSession = v.int("socketsPerSession", 1, MaxLiveSockets)
+    // A session's sockets are the account's: an account limit below the session limit would make the latter unreachable.
+    val live = LiveLimits(v.int("socketsPerAccount", socketsPerSession, MaxLiveSockets), socketsPerSession, v.int("frameBytes", MinLiveFrameBytes, MaxLiveFrameBytes),
+      v.int("queuedFrames", 1, MaxLiveQueuedFrames), v.int("queuedBytes", MinLiveQueuedBytes, MaxLiveQueuedBytes))
     val r = root.section("retention", Set("defaultDays", "sweepIntervalMs"), Set.empty)
     val a = root.section("administrators", Set("othersDirect"), Set.empty)
-    Config(host, root.int("listenPort", 1, 65535), root.int("maxConnections", 1, 65536), database, startWait, pool, AuthConfig(users), limits,
+    Config(host, root.int("listenPort", 1, 65535), root.int("maxConnections", 1, 65536), database, startWait, pool, AuthConfig(users), limits, live,
       root.millis("presenceWindowMs", 1000, hour), RetentionConfig(r.int("defaultDays", 1, 3650), r.millis("sweepIntervalMs", 1000, 24 * hour)),
       AdministratorsConfig(a.boolean("othersDirect")))
   }

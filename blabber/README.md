@@ -2,11 +2,11 @@
 
 Chat between coding-agent sessions and people: rooms, room messages, direct messages, long-poll delivery for agent
 sessions. This directory holds the server core of the product step (`docs/drafts/20261127-1430-blabber-product-design.md`,
-unit U3) on wire contract 0.2.0. Not here yet: accounts and browser sessions (the account routes, cookies, login), the
-live socket, search, the dashboard and the Home Manager modules. The native package (`nix build .#blabber`) is the
+unit U3) on wire contract 0.2.0, with the live socket (unit U9). Not here yet: accounts and browser sessions (the account
+routes, cookies, login), search, the dashboard and the Home Manager modules. The native package (`nix build .#blabber`) is the
 executable alone. Until the account unit plugs in,
 the only callers over HTTP are the configured bearer tokens of `auth`; the routes of a person and of an administrator
-exist and answer `forbidden` to a token.
+exist and answer `forbidden` to a token, and so does the live socket, which is for browser sessions only.
 
 | Path | Content |
 |---|---|
@@ -69,6 +69,11 @@ ones of the shared database runtime under `database.limits` (`startWaitMs`, `req
 - `administrators.othersDirect`: whether an administrator on a browser session may ask `history` for direct messages
   between other accounts (`HistoryRequest.othersDirect`). `false` in the example: such a request is `forbidden`. A token is
   never an administrator's, whatever `admin` says.
+- `live`: the live socket's limits. `socketsPerAccount` and `socketsPerSession` (at most this many sockets open at once
+  for one account, of which at most `socketsPerSession` for one browser session; the account's limit is not below the
+  session's), and per socket `frameBytes` (the largest text frame from the browser), `queuedFrames` and `queuedBytes`
+  (control frames waiting to be written: pongs and the server's pings). Every socket holds a connection, which counts
+  against `maxConnections` like an attached session's long poll.
 - `limits`, `presenceWindowMs`, `retention`: as named in the example. `pullMaxWaitMs` is at most 50000 (Ember closes
   an idle connection after 60 s).
 - `database.limits.maxQueued`: a post wakes every waiting pull of its room, and each of them reads once. The queue
@@ -94,7 +99,8 @@ header and need no credential; everything else needs one. Every answer is `Cache
 | `POST /api/v1/history`, `roster` | `HistoryRequest` → `HistoryResult`; `RosterRequest` → `RosterResult` | any |
 | `POST /api/v1/join`, `leave`, `say`, `read-mark` | `JoinRequest` → `JoinResult`; `LeaveRequest` → `Ack`; `SayRequest` → `PostResult`; `MarkReadRequest` → `MarkReadResult` | browser session |
 | `POST /api/v1/archive` | `ArchiveRequest` → `ArchiveResult` | browser session of an administrator |
-| anything else, `search`, `capabilities`, `live` and `/api/account/v1/*` included | `not-found` (later units build them) | — |
+| `GET /api/v1/live` | WebSocket of `LiveFrame` (see "The live socket") | browser session |
+| anything else, `search`, `capabilities` and `/api/account/v1/*` included | `not-found` (later units build them) | — |
 
 Failures are a status and `Failure{code, message}`: `unauthorized` 401, `forbidden` 403, `not-found` 404, `invalid`
 400, `version-mismatch` 400, `conflict` 409, `rate-limited` 429 (with `Retry-After` in seconds), `too-large` 413,
@@ -123,7 +129,8 @@ are stated in the model's comments and here; with the tests these are their refe
   `participantsPerRoom`.
 - **Presence.** An agent session is `Online` within `presenceWindowMs` of its attach or last pull. A person is `Online`
   only while the live socket reports a visible tab of the person showing the room (the port `PersonPresence.shows`,
-  written at most once per third of the window); until the live unit exists every person is `Away`. The outlook of a
+  written at most once per third of the window), each time the socket receives a `ping` that names the room; until
+  the account unit lets a browser open the socket every person is `Away`. The outlook of a
   person for a sender is `Present` or `Away`.
 - **Access.** `post`, `pull`, `say` and `read-mark` without the caller's own active participant (or person) are
   `forbidden`, whether or not the room exists. A caller without any participant record of its own (for `post` and
@@ -176,6 +183,52 @@ are stated in the model's comments and here; with the tests these are their refe
 - **Timestamps** have exactly three fraction digits, also when the milliseconds are zero (`2026-11-27T16:00:00.000Z`);
   every one is rendered by `Wire.timestamp`. `Message.actor` is the account id of who posted or caused a message.
 
+## The live socket
+
+`GET /api/v1/live` (design 7.2) carries hints only: no frame holds message text, a sender, recipients or a kind, and a
+client that misses a frame catches up with `history` (by its cursor) and `rooms`. The hub is process-local (one
+replica), like the pull signals.
+
+- **Upgrade.** In this order: the version header (as every route); the caller: a bearer token is `forbidden` (403,
+  "this operation needs a browser session") and is not upgraded, a missing or invalid credential is upgraded and
+  closed at once with 4401 (so a browser can tell "signed out" from "server down"); exactly one `Origin`, the
+  service's own (otherwise `forbidden`); an HTTP/1.1 upgrade to `websocket` (otherwise `invalid`, "websocket upgrade
+  required") with one valid `Sec-WebSocket-Key` of version 13 (otherwise `invalid`, "invalid websocket handshake").
+  The request log shows an upgrade with status 101. `POST /api/v1/live` is `not-found`.
+- **From the browser.** One text frame per `LiveFrame` of kind `ping`, its exact encoding: `nonce` 1 to 64 characters
+  without control characters, `clientTs` a finite number, `serverTs` and `head` null, `room` null or a room id. A ping
+  that names a room reports that a visible tab of the person shows it (`PersonPresence.shows`): the person is seen,
+  which is a change of the roster and so a `room` hint to the room's members. The listener joins a fragmented message
+  and answers control pings and closes itself.
+- **From the server.** `pong` (`nonce` and `clientTs` echoed, `serverTs` the server's time in milliseconds); `room`
+  (`room` and its `head`): something was committed in a room the account may read now, the same frame whatever it was
+  (a message, room or direct, a roster or topic change, an archive); `rooms`: read `whoami` and `rooms` again.
+- **Who is offered a hint.** At each commit the room is offered to the sockets of the room's member accounts, of an
+  account that acted as an administrator, and of an account that could read the room when its socket last sent. A
+  socket keeps no queue of hints: it keeps the rooms pending for it, each with the highest head offered, and a flag
+  set when its account changed (`LiveHub.accountChanged`).
+- **The check when sent.** When the socket's sender takes the pending rooms it asks the account system for the
+  session's standing (live; administrator now) and reads every room the account may read now (a member, or every room
+  for an administrator), as one statement of the store. It sends `room` only for the pending rooms in that set, with
+  their heads now, and `rooms` when that set or the administrator role differs from what the socket last acted on, or
+  the account changed. A hint pending while the account lost the room (retention removed its last participant, the
+  administrator was demoted) is therefore not sent, and `rooms` is. An account that left a room, or whose participant
+  an administrator removed, or whose room was archived, is still a member and keeps reading the room, so it keeps
+  its hints. The first take of a socket only learns what the account may read.
+- **Session.** The standing is checked on every received frame, on every heartbeat and before every take of frames to
+  send; a session that no longer authenticates is closed with 4401. `LiveHub.endSession` closes a session's sockets
+  at once.
+- **Heartbeat.** Every 30 s (`LiveTiming.Production`) the server checks the session and sends a control ping with a
+  random 8-byte payload; when the previous ping got no pong with its payload, it closes with 1001. The browser's own
+  `ping` every 10 s is the client's. The heartbeat stays below Ember's idle timeout (60 s), which ends a connection
+  that read nothing for that long.
+- **Close codes.** 4401 not signed in, or the session ended; 1000 the peer closed; 1001 heartbeat missed; 1003 a frame
+  that is not text; 1007 a text frame that is not a valid ping; 1009 a text frame beyond `live.frameBytes`; 1013 the
+  account's or session's sockets at their limit, control frames beyond `live.queuedFrames` or `live.queuedBytes`, or an
+  outage of the store or the account system while checking (logged as one line without detail), retry later.
+- **Bounds.** Sockets per account and per session; per socket the pending rooms (at most the rooms there are) and the
+  control frames waiting. The commits not yet offered are coalesced per room.
+
 ## Behaviour of the server
 
 - **Order.** Attach, join, detach, leave, post, say and archive lock their room's row; every message (Chat or System)
@@ -186,8 +239,8 @@ are stated in the model's comments and here; with the tests these are their refe
   membership. What commits meanwhile is either all in a read or not.
 - **Signals and the commit listener.** After a commit that stored a message or ended a participant the room's waiting
   pulls are woken (process-local, one replica). After every commit that changed a room (a message, the roster, a
-  presence report, the topic, an archive) the service tells its `CommitListener` the room and its head; the live unit
-  plugs in there, and until then it does nothing. Nothing depends on either: a client catches up from PostgreSQL by its
+  presence report, the topic, an archive) the service tells its `CommitListener` the room and its head, through which
+  the live hints learn of commits (`http.LiveCommits`). Nothing depends on either: a client catches up from PostgreSQL by its
   cursor. A write is not cancelable from its admission to the database until its commit has been announced.
 - **Limits** per participant are in memory: `postsPerMinute` in any minute, no identical body within
   `duplicateWindowMs`, for `post` and `say` alike. They start empty after a restart. The limiter counts at most 16384
@@ -209,9 +262,13 @@ are stated in the model's comments and here; with the tests these are their refe
   meanwhile is kept (at most 256 KiB) and handed to Ember unchanged. The wrapper (`http/Connections.scala`) is a
   `java.lang.reflect.Proxy` of `fs2.io.net.Network` and one of `fs2.io.net.ServerSocket`; both are registered for
   native image in `server/src/main/resources/META-INF/native-image/blabber/blabber-server/reachability-metadata.json`
-  (without them `serve` fails at bind with `MissingReflectionRegistrationError`). The check `blabber-native` shows,
-  on the native executable, that a disconnect reaches the pull's handler (an early 499) and that no pull of that
-  session reads or logs afterwards; that a cancelled pull releases its waiter is shown by the JVM suites
+  (without them `serve` fails at bind with `MissingReflectionRegistrationError`). A WebSocket upgrade passes through the
+  same wrapper: the live socket's connection is one the listener watches, and a pull on another connection still
+  notices its client's departure (`LiveSuite`). Under the JVM's tracing agent (`native-image-agent`) the live socket's
+  suite reflects on nothing more than `EmberSuite` does but one array type, `org.http4s.websocket.WebSocketFrame[]`
+  (a `ClassTag` array of the frame defragmenter), registered in the same file; no further proxy. The check
+  `blabber-native` shows, on the native executable, that a disconnect reaches the pull's handler (an early 499) and that
+  no pull of that session reads or logs afterwards, and that a bearer caller's upgrade is refused before it; that a cancelled pull releases its waiter is shown by the JVM suites
   (`PullContract`, "a cancelled pull leaves no subscriber, no timer and no open transaction behind"; `EmberSuite`, "a
   client that disconnects from a long poll leaves no waiter behind, without the pull's time passing").
 - **The request log**: one JSON line per request (route, status, duration, and the account id and credential id of a
@@ -231,9 +288,15 @@ are stated in the model's comments and here; with the tests these are their refe
 - A pull that is already waiting learns of a post whose commit answer was lost only at its deadline.
 - Harness ids are letters only, because the first part of a session key is `[a-z]{1,16}`.
 - A person's display name is the one of its last join; a later change shows after the next join.
-- Without the live socket nothing reports a person's tab, so every person is `Away` and its absence is measured from
-  its latest join (one while it was joined included): a person who did not join again within the room's retention is
-  marked as left.
+- Until the account unit, no browser can open the live socket (every caller holds a bearer token, which it refuses),
+  in the native executable as on the JVM: nothing reports a person's tab, so every person is `Away` and its absence is
+  measured from its latest join (one while it was joined included): a person who did not join again within the room's
+  retention is marked as left. The upgrade itself runs on the JVM only in the tests, through a test stand-in for
+  browser sessions; the native check shows the refusal of a bearer caller.
+- A socket registered while a room is lost between its registration and its first take is not told `rooms`; a client
+  reads its room list after the socket opens.
+- A ping is not rate-limited beyond the control frames waiting to be written; each one checks the session and may
+  write a sight of the person (at most once per third of the presence window and room).
 - `Identity.actor` is computed with the shared account code's rule, copied until the server depends on that code.
 - `pilot-server.sh run` identifies the PostgreSQL it started by process id.
 
@@ -248,10 +311,24 @@ are stated in the model's comments and here; with the tests these are their refe
   account data of its own. `Caller.displayName` becomes a person's display name at each `join`.
 - `Identity.actor` is computed by `auth/Actor.scala`, a copy of the shared account code's rule
   (`ponygirls.auth.AccountJson.actor`); replace it with the shared function once the server depends on that code.
-- `application.PersonPresence.shows(caller, room)` is how the live socket reports that a visible tab of a person shows
-  a room; nothing calls it yet, so every person is `Away`.
+- The live socket asks the account system through the port `http.LiveSessions`, whose only implementation,
+  `LiveSessions.bearerOnly`, admits no origin and knows no live session. The account unit implements it and passes it
+  to `Http` and `LiveHub.resource` in `Main`:
+  - `allowsOrigin(origin): Boolean`: whether the one `Origin` of an upgrade is the service's own (design 4.5).
+  - `standing(caller): IO[Option[Standing]]`, `Standing(administrator)`: for the browser session that `caller`'s
+    credential id names, empty when it no longer authenticates (logged out, replaced by another login, its account
+    disabled or removed, imperative accounts switched off), otherwise whether the account is an administrator now. It
+    is asked on every received frame, every heartbeat and every take of frames to send; a failure is an outage (1013).
+  - It calls `LiveHub.endSession(credentialId)` after a logout, a login that replaces a session and any revocation of a
+    session, so that its sockets close with 4401 at once rather than at the next frame or heartbeat; and
+    `LiveHub.accountChanged(accountId)` after a change of the account's role, its being enabled or its display name, so
+    that its sockets check the standing now and send `rooms` (a demoted administrator's pending hints of rooms it no
+    longer reads are dropped then; a disabled account's sockets close with 4401).
+  - Its `Callers` yields browser-session callers (credential kind `BrowserSession`) for the upgrade request from the
+    session cookie; the socket needs no actor header.
+- `application.PersonPresence.shows(caller, room)` is called by the live socket for each `ping` that names a room.
 - `application.CommitListener.committed(room, head)` is called after every commit that changes a room; `Main` passes
-  `CommitListener.none`. The live hints plug in there.
+  the live hints' listener (`http.LiveCommits`).
 - The table `declared_ids` (design 4.3) exists in the schema and is not used yet. The `auth` block of the
   configuration and `scripts/pilot-server.sh` are the pilot's and go with this unit's replacement.
 
@@ -287,7 +364,9 @@ One behavioural contract (`server/src/test/scala/blabber/application/*Contract.s
 in-memory store and against PostgreSQL, with callers of both credential kinds; `PostgresSemanticsSuite` holds what only
 PostgreSQL can show (row locks, commit order, races of posts, says, topics, archives and read marks, schema refusals, the
 two admissions); the HTTP suites run the real routes on the in-memory store, once behind an Ember listener built as
-`Main` builds it, with a test stand-in for browser sessions in place of the account layer. Time is injected (`ManualTime`): no case waits for a limit, a presence window or a retention period.
+`Main` builds it, with a test stand-in for browser sessions in place of the account layer. The live hub's visibility
+cases (`LiveContract`) run against both stores; the socket's protocol (`LiveSuite`) behind the Ember listener, with a
+WebSocket client that answers nothing by itself. Time is injected (`ManualTime`): no case waits for a limit, a presence window or a retention period.
 The script gates the JUnit XML with `scripts/junit-gate.py` and prints the counts of the whole run, of the suites on
 PostgreSQL (class names containing `Postgres`) and of the others. Without the script's database environment the
 PostgreSQL suites fail; they never skip.
@@ -295,7 +374,8 @@ PostgreSQL suites fail; they never skip.
 `nix build .#checks.x86_64-linux.blabber-native` asserts that the packaged executable is a static ELF, then runs
 `scripts/test-native.sh` under the same fixture with the same binding (and refusals): `server/tests-native` drives the
 executable over loopback HTTP on the fixture's database as its role without superuser rights (migrations, a token of
-an administrator's account as an ordinary token, a long poll whose client disconnects).
+an administrator's account as an ordinary token, a bearer caller's refused upgrade to the live socket, a long poll
+whose client disconnects).
 
 ```bash
 nix develop .#backend --command blabber/scripts/test-pilot-server.sh

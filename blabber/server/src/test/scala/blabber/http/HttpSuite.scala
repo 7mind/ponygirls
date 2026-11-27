@@ -14,7 +14,7 @@ import org.typelevel.ci.CIString
 import scala.concurrent.duration.*
 
 final class HttpSuite extends ChatSuite {
-  private def check(name: String, limits: Limits = Fixtures.limits)(body: Routes => IO[Unit]): Unit = test(name) { run(Routes.create(limits).flatMap(body)) }
+  private def check(name: String, limits: Limits = Fixtures.limits)(body: Routes => IO[Unit]): Unit = test(name) { run(Routes.create(limits).use(body)) }
   private def assertFailure(reply: Reply, status: Int, code: String): api.Failure = {
     assertEquals((reply.status, reply.failure.code), (status, code), reply.body)
     assertEquals(reply.header("Content-Type"), Some("application/json"))
@@ -252,7 +252,7 @@ final class HttpSuite extends ChatSuite {
       query <- routes.send(routes.request(Method.POST, "/api/v1/attach?room=x", Some(Accounts.Alice), Some(attach)))
       _ = assertEquals(assertFailure(query, 400, "invalid").message, "query parameters are not supported")
       unknown <- List(routes.get("/api/v1/nothing", Some(Accounts.Alice)), routes.get("/api/v1/attach", Some(Accounts.Alice)), routes.raw("rooms", Accounts.Alice, "{}"),
-        routes.get("/", None), routes.get("/api/v2/health", None), routes.raw("live", Accounts.Alice, "{}"), routes.get("/api/v1/live", Some(Accounts.Alice)),
+        routes.get("/", None), routes.get("/api/v2/health", None), routes.raw("live", Accounts.Alice, "{}"),
         routes.raw("search", Accounts.Alice, "{}"), routes.get("/api/v1/capabilities", Some(Accounts.Alice)),
         routes.send(routes.request(Method.POST, "/api/account/v1/login", None, Some("{}"))), routes.get("/api/account/v1", None)).sequence
       _ = unknown.foreach(reply => assertEquals(assertFailure(reply, 404, "not-found").message, "unknown operation"))
@@ -328,7 +328,7 @@ final class HttpSuite extends ChatSuite {
   }
 
   test("an unexpected failure is unavailable, with a fixed message and a log line that names only its class") {
-    run(Routes.create(Fixtures.limits, new BrokenStore("relation \"messages\" does not exist; password=hunter2")).flatMap { routes => for {
+    run(Routes.create(Fixtures.limits, new BrokenStore("relation \"messages\" does not exist; password=hunter2")).use { routes => for {
       reply <- routes.attach(Accounts.Alice, "pi:a1", "api")
       _ = assertEquals(assertFailure(reply, 503, "unavailable").message, "service unavailable")
       lines <- routes.lines.get

@@ -24,6 +24,7 @@
     "pullMaxLimit": 50,
     "historyMaxLimit": 100
   },
+  "live": {"socketsPerAccount": 32, "socketsPerSession": 8, "frameBytes": 1024, "queuedFrames": 64, "queuedBytes": 65536},
   "presenceWindowMs": 60000,
   "retention": {"defaultDays": 30, "sweepIntervalMs": 3600000},
   "administrators": {"othersDirect": false}

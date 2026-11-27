@@ -3,13 +3,15 @@ package blabber.http
 import baboon.runtime.shared.BaboonJsonCodec
 import blabber.api
 import blabber.auth.{Auth, AuthConfig, UserConfig}
-import blabber.domain.{AccountType, Caller, CredentialKind, Limits}
+import blabber.domain.{AccountType, Caller, CredentialKind, Limits, LiveLimits}
 import blabber.storage.{ChatStore, MemoryChatStore}
-import blabber.support.{Credentials, World}
-import cats.effect.{IO, Ref}
+import blabber.support.{Credentials, Fixtures, World}
+import cats.effect.{IO, Ref, Resource}
 import io.circe.Json
-import org.http4s.{Header, Headers, Method, Request, Uri}
+import org.http4s.{Header, Headers, HttpApp, Method, Request, Uri}
+import org.http4s.server.websocket.WebSocketBuilder2
 import org.typelevel.ci.CIString
+import scala.concurrent.duration.*
 
 /** Four accounts with synthetic tokens: two users, an administrator's account and a disabled user. Every request of the
   * fixture is a bearer request: none of them is an administrator's. */
@@ -46,6 +48,19 @@ object TestCallers {
     }
 }
 
+/** In place of the account layer for the live socket: the one origin the tests' pages come from, and the standing of
+  * each browser session, which is its account's flag until a test changes it. */
+final class TestSessions private (changed: Ref[IO, Map[String, Option[Standing]]]) extends LiveSessions {
+  def allowsOrigin(origin: String): Boolean = origin == TestSessions.Origin
+  def standing(caller: Caller): IO[Option[Standing]] = changed.get.map(_.getOrElse(caller.credentialId, Some(Standing(caller.accountAdministrator))))
+  /** The standing of the session `credentialId` from now on; empty: it no longer authenticates. */
+  def set(credentialId: String, standing: Option[Standing]): IO[Unit] = changed.update(_.updated(credentialId, standing))
+}
+object TestSessions {
+  val Origin = "http://blabber.test"
+  def create: IO[TestSessions] = Ref.of[IO, Map[String, Option[Standing]]](Map.empty).map(new TestSessions(_))
+}
+
 final case class Reply(status: Int, body: String, headers: Headers) {
   def json: Json = io.circe.parser.parse(body).fold(throw _, identity)
   def as[A](codec: BaboonJsonCodec[A]): A = codec.decode(Wire.ctx, json).fold(throw _, identity)
@@ -53,10 +68,13 @@ final case class Reply(status: Int, body: String, headers: Headers) {
   def header(name: String): Option[String] = headers.get(CIString(name)).map(_.head.value)
 }
 
-/** The real routes over a service on the in-memory store, with the log lines they wrote. */
-final class Routes(val world: World, val http: Http, val lines: Ref[IO, Vector[String]], val connections: Connections) {
+/** The real routes over a service on the in-memory store, with the log lines they wrote, the live hub and the sessions it
+  * asks. `app` serves through a WebSocket builder of its own; a listener passes its own to [[Http.app]]. */
+final class Routes(val world: World, val http: Http, val hub: LiveHub, val sessions: TestSessions, val lines: Ref[IO, Vector[String]],
+  val connections: Connections, ws: WebSocketBuilder2[IO]) {
+  val app: HttpApp[IO] = http.app(ws)
   def send(request: Request[IO]): IO[Reply] =
-    http.app.run(request).flatMap(response => response.bodyText.compile.string.map(Reply(response.status.code, _, response.headers)))
+    app.run(request).flatMap(response => response.bodyText.compile.string.map(Reply(response.status.code, _, response.headers)))
   def request(method: Method, path: String, token: Option[String], body: Option[String]): Request[IO] = {
     val base = Request[IO](method, Uri.unsafeFromString(path)).putHeaders(Header.Raw(CIString(Http.VersionHeader), Wire.Version))
     val entity = body.fold(base)(text => base.withEntity(text).putHeaders(Header.Raw(CIString("Content-Type"), "application/json")))
@@ -82,10 +100,19 @@ object Routes {
   /** What the fixture's clients report for a `pi:<id>` session. */
   def agent(session: String): api.AgentInfo = api.AgentInfo("tester", "host-1.example", "pi", session.stripPrefix("pi:"), "anthropic/claude-sonnet-4-5", "medium")
 
-  def create(limits: Limits, store: ChatStore): IO[Routes] = for {
-    world <- World.create(store, limits)
-    lines <- Ref.of[IO, Vector[String]](Vector.empty)
-    connections <- Connections.create
-  } yield new Routes(world, new Http(TestCallers(Callers.bearer(Accounts.auth)), world.service, connections, Http.maxRequestBytes(limits), line => lines.update(_ :+ line)), lines, connections)
-  def create(limits: Limits): IO[Routes] = IO(new MemoryChatStore).flatMap(create(limits, _))
+  /** The interval a test of the live socket injects; the production heartbeat is asserted on its own. */
+  val Heartbeat: FiniteDuration = 7.seconds
+
+  def create(limits: Limits, store: ChatStore, live: LiveLimits): Resource[IO, Routes] = for {
+    world <- Resource.eval(World.create(store, limits))
+    lines <- Resource.eval(Ref.of[IO, Vector[String]](Vector.empty))
+    connections <- Resource.eval(Connections.create)
+    sessions <- Resource.eval(TestSessions.create)
+    log = (line: String) => lines.update(_ :+ line)
+    hub <- LiveHub.resource(world.service, sessions, world.service, world.commits, live, LiveTiming(Heartbeat), world.time, log)
+    ws <- Resource.eval(WebSocketBuilder2[IO])
+  } yield new Routes(world, new Http(TestCallers(Callers.bearer(Accounts.auth)), sessions, world.service, hub, connections, Http.maxRequestBytes(limits), log),
+    hub, sessions, lines, connections, ws)
+  def create(limits: Limits, store: ChatStore): Resource[IO, Routes] = create(limits, store, Fixtures.live)
+  def create(limits: Limits): Resource[IO, Routes] = Resource.eval(IO(new MemoryChatStore)).flatMap(create(limits, _))
 }

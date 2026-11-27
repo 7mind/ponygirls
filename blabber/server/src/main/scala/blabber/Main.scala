@@ -1,9 +1,9 @@
 package blabber
 
-import blabber.application.{ChatService, CommitListener, PostLimiter, RoomSignals, Sweeper, TimeSource}
+import blabber.application.{ChatService, PostLimiter, RoomSignals, Sweeper, TimeSource}
 import blabber.auth.Auth
 import blabber.domain.ConfigFault
-import blabber.http.{Callers, Connections, Http}
+import blabber.http.{Callers, Connections, Http, LiveCommits, LiveHub, LiveSessions, LiveTiming}
 import blabber.storage.{Migrations, PostgresChatStore}
 import cats.effect.{ExitCode, IO, IOApp}
 import cats.syntax.all.*
@@ -59,23 +59,32 @@ object Main extends IOApp {
 
   private def serve(config: Config, auth: Auth, database: JdbcDatabase, address: (Host, Port)): IO[Unit] =
     GracefulShutdown.resource.use(stop => serveOwned(config, auth, database, address).race(stop).void)
-  private def serveOwned(config: Config, auth: Auth, database: JdbcDatabase, address: (Host, Port)): IO[Unit] = (RoomSignals.create, Connections.create).flatMapN { (signals, connections) =>
+  private def serveOwned(config: Config, auth: Auth, database: JdbcDatabase, address: (Host, Port)): IO[Unit] = (RoomSignals.create, Connections.create, LiveCommits.create).flatMapN { (signals, connections, commits) =>
     val time = TimeSource.system
     val notice: String => IO[Unit] = line => IO.println(s"$Service: $line")
-    val graph = new ModuleDef {
-      // Requests through the request admission; retention through the background admission of the same pool.
-      make[ChatService].fromValue(new ChatService(new PostgresChatStore(database), new PostgresChatStore(database.background), signals,
-        new PostLimiter(config.limits.postsPerMinute, Duration.ofMillis(config.limits.duplicateWindow.toMillis), PostLimiter.Capacity),
-        time, config.limits, config.presenceWindow, config.retention.defaultDays, config.administrators.othersDirect, CommitListener.none, notice))
-      make[Http].from((service: ChatService) => new Http(Callers.bearer(auth), service, connections, Http.maxRequestBytes(config.limits), IO.println(_)))
-      make[Sweeper].from((service: ChatService) => new Sweeper(service, time, config.retention.sweepInterval, notice))
-      make[Services]
+    // Requests through the request admission; retention through the background admission of the same pool. The live
+    // hints learn of commits through `commits`.
+    val service = new ChatService(new PostgresChatStore(database), new PostgresChatStore(database.background), signals,
+      new PostLimiter(config.limits.postsPerMinute, Duration.ofMillis(config.limits.duplicateWindow.toMillis), PostLimiter.Capacity),
+      time, config.limits, config.presenceWindow, config.retention.defaultDays, config.administrators.othersDirect, commits, notice)
+    // Until the account unit, every caller holds a bearer token: the socket refuses them all (LiveSessions.bearerOnly).
+    val sessions = LiveSessions.bearerOnly
+    // The hub's failure lines go where the request log's do.
+    LiveHub.resource(service, sessions, service, commits, config.live, LiveTiming.Production, time, IO.println(_)).use { hub =>
+      val graph = new ModuleDef {
+        make[ChatService].fromValue(service)
+        make[LiveHub].fromValue(hub)
+        make[Http].from((service: ChatService, hub: LiveHub) =>
+          new Http(Callers.bearer(auth), sessions, service, hub, connections, Http.maxRequestBytes(config.limits), IO.println(_)))
+        make[Sweeper].from((service: ChatService) => new Sweeper(service, time, config.retention.sweepInterval, notice))
+        make[Services]
+      }
+      stage("wiring", CatsIOInjector().produceGet[Services](graph).use { services =>
+        stage("bind", EmberServerBuilder.default[IO](using IO.asyncForIO, connections.network(Network[IO])).withHost(address._1).withPort(address._2)
+          .withShutdownTimeout(2.seconds).withMaxConnections(config.maxConnections).withMaxHeaderSize(16384).withHttpWebSocketApp(services.http.app).build.use { _ =>
+            IO(unobserved.settle(None)) *> IO.println(s"$Service: ready") *> stage("serve", services.sweeper.run)
+          }, Some(config.listenPort))
+      })
     }
-    stage("wiring", CatsIOInjector().produceGet[Services](graph).use { services =>
-      stage("bind", EmberServerBuilder.default[IO](using IO.asyncForIO, connections.network(Network[IO])).withHost(address._1).withPort(address._2)
-        .withShutdownTimeout(2.seconds).withMaxConnections(config.maxConnections).withMaxHeaderSize(16384).withHttpApp(services.http.app).build.use { _ =>
-          IO(unobserved.settle(None)) *> IO.println(s"$Service: ready") *> stage("serve", services.sweeper.run)
-        }, Some(config.listenPort))
-    })
   }
 }

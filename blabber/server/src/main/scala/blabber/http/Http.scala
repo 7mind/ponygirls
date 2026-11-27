@@ -3,20 +3,24 @@ package blabber.http
 import baboon.runtime.shared.BaboonJsonCodec
 import blabber.api
 import blabber.application.ChatService
-import blabber.domain.{Caller, Fault, FaultCode, Limits}
-import cats.effect.IO
+import blabber.domain.{Caller, CredentialKind, Fault, FaultCode, Limits}
+import cats.effect.{Deferred, IO}
 import cats.syntax.all.*
+import fs2.Stream
 import io.circe.Json
 import org.http4s.*
 import org.http4s.dsl.io.*
+import org.http4s.server.websocket.WebSocketBuilder2
 import org.typelevel.ci.CIString
 import scala.concurrent.duration.*
 
 /** Transport: the version header, credentials, bounded decoding, status codes and the access log. Every rule lives in
   * [[ChatService]], including which credential kind an operation needs. `log` receives one line per request and one per
   * unexpected failure; neither carries a credential, a message body or exception text. A pull ends when its client
-  * closes the connection ([[Connections]]). */
-final class Http(callers: Callers, service: ChatService, connections: Connections, maxRequestBytes: Int, log: String => IO[Unit]) {
+  * closes the connection ([[Connections]]). The live socket's frames and checks are the [[LiveHub]]'s; `sessions` is
+  * what the socket asks the account system. */
+final class Http(callers: Callers, sessions: LiveSessions, service: ChatService, hub: LiveHub, connections: Connections, maxRequestBytes: Int,
+  log: String => IO[Unit]) {
   import Http.*
 
   private def all(request: Request[IO], name: String): Vector[String] = request.headers.headers.filter(_.name == CIString(name)).map(_.value).toVector
@@ -40,6 +44,19 @@ final class Http(callers: Callers, service: ChatService, connections: Connection
     val offered = all(request, VersionHeader)
     if (offered.size > 1 || offered.exists(_ != Wire.Version)) throw VersionMismatch
   }
+  /** An HTTP/1.1 upgrade to websocket with one valid key of version 13; refused as `invalid` otherwise, before the
+    * listener's builder could answer in a shape of its own. */
+  private def handshake(request: Request[IO]): Unit = {
+    val connection = all(request, "Connection").flatMap(_.split(",")).exists(_.trim.equalsIgnoreCase("upgrade"))
+    val upgrade = all(request, "Upgrade").exists(_.trim.equalsIgnoreCase("websocket"))
+    if (!connection || !upgrade || request.httpVersion != HttpVersion.`HTTP/1.1`) throw UpgradeRequired
+    val keys = all(request, "Sec-WebSocket-Key")
+    val key = keys.size == 1 && (try {
+      val decoded = java.util.Base64.getDecoder.decode(keys.head)
+      decoded.length == KeyBytes && java.util.Base64.getEncoder.encodeToString(decoded) == keys.head
+    } catch { case _: IllegalArgumentException => false })
+    if (all(request, "Sec-WebSocket-Version") != Vector(WebSocketVersion) || !key) throw InvalidHandshake
+  }
   /** The version, then the caller, before a byte of the body is read. */
   private def admitted(request: Request[IO]): IO[Caller] = IO(version(request)) *> callers.identify(request)
   private def body[A](request: Request[IO], codec: BaboonJsonCodec[A]): IO[A] = IO {
@@ -57,10 +74,37 @@ final class Http(callers: Callers, service: ChatService, connections: Connection
   private def open[B](output: BaboonJsonCodec[B], value: B): IO[(Response[IO], Option[Caller])] = IO.pure((ok(output, value), None))
   private val acknowledged = api.Ack(true)
 
-  private def dispatch(request: Request[IO]): (String, IO[(Response[IO], Option[Caller])]) = request match {
+  /** The live socket (design 7.2), for a browser session only: a bearer caller is refused before the upgrade. A request
+    * without a valid credential is upgraded and closed with [[LiveHub.SignedOut]], so that a browser can tell "signed
+    * out" from "server down". Both need exactly one `Origin`, the service's own, and a valid handshake. */
+  private def live(request: Request[IO], ws: WebSocketBuilder2[IO]): IO[(Response[IO], Option[Caller])] =
+    IO(version(request)) *> callers.identify(request).map(Option(_)).recover { case fault: Fault if fault.code == FaultCode.Unauthorized => None }.flatMap { caller =>
+      IO {
+        if (caller.exists(_.credential != CredentialKind.BrowserSession)) throw NeedsBrowser
+        val origins = all(request, "Origin")
+        if (origins.size != 1 || !sessions.allowsOrigin(origins.head)) throw LiveOrigin
+        handshake(request)
+      } *> {
+        val upgrade = ws.withFilterPingPongs(false).withHeaders(Headers(Header.Raw(CIString("Cache-Control"), "no-store")))
+        caller match {
+          case None => upgrade.build(Stream.emit(LiveHub.closeFrame(LiveHub.SignedOut)), _.drain)
+          case Some(browser) => Deferred[IO, Option[LiveSocket]].flatMap { opened =>
+            // The socket is registered for as long as its frames are sent, which ends with its close frame or the connection.
+            val send = Stream.resource(hub.register(browser)).flatMap {
+              case None => Stream.eval(opened.complete(None)).drain ++ Stream.emit(LiveHub.closeFrame(LiveHub.TryLater))
+              case Some(socket) => Stream.eval(opened.complete(Some(socket))).drain ++ socket.frames.concurrently(Stream.eval(socket.heartbeat))
+            }
+            upgrade.withOnClose(opened.complete(None).void).build(send, _.evalMap(frame => opened.get.flatMap(_.traverse_(_.receive(frame)))))
+          }
+        }
+      }.map(response => (response.withAttribute(Upgrade, ()), caller))
+    }
+
+  private def dispatch(request: Request[IO], ws: WebSocketBuilder2[IO]): (String, IO[(Response[IO], Option[Caller])]) = request match {
     case GET -> Root / "api" / "versions" => "versions" -> open(api.VersionInfo.codecJson, Wire.versions)
     case GET -> Root / "api" / "v1" / "health" => "health" -> open(api.Ack.codecJson, acknowledged)
     case GET -> Root / "api" / "v1" / "whoami" => "whoami" -> read(request, api.Identity.codecJson)(caller => IO.pure(Wire.identity(caller)))
+    case GET -> Root / "api" / "v1" / "live" => "live" -> live(request, ws)
     case GET -> Root / "api" / "v1" / "rooms" =>
       "rooms" -> read(request, api.RoomsResult.codecJson)(caller => service.rooms(caller).map(rooms => api.RoomsResult(rooms.map(Wire.entry).toList)))
     case POST -> Root / "api" / "v1" / "attach" =>
@@ -89,22 +133,25 @@ final class Http(callers: Callers, service: ChatService, connections: Connection
     case POST -> Root / "api" / "v1" / "archive" =>
       "archive" -> call(request, api.ArchiveRequest.codecJson, api.ArchiveResult.codecJson)((caller, input) =>
         service.archive(caller, Wire.archive(input)).map(room => api.ArchiveResult(Wire.room(room))))
-    // Search, capabilities, the live socket and the account routes come with later stages: until then they are unknown.
+    // Search, capabilities and the account routes come with later stages: until then they are unknown.
     case _ => "unknown" -> IO.raiseError(Fault.notFound("unknown operation"))
   }
 
-  val app: HttpApp[IO] = HttpApp[IO] { request =>
+  /** `ws`: the listener's WebSocket builder, through which the live route upgrades. */
+  def app(ws: WebSocketBuilder2[IO]): HttpApp[IO] = HttpApp[IO] { request =>
     IO.monotonic.flatMap { start =>
-      val (route, operation) = dispatch(request)
+      val (route, operation) = dispatch(request, ws)
       IO.defer(operation).handleErrorWith {
         case ClientClosed => IO.pure((Response[IO](ClientClosedRequest), None))
         case error => failure(route, error).map((_, None))
       }.flatMap { case (response, caller) =>
         IO.monotonic.flatMap { end =>
+          // An upgrade's response is the listener's to write: it switches protocols.
+          val status = if (response.attributes.contains(Upgrade)) Status.SwitchingProtocols else response.status
           val event = Json.obj(
             "requestId" -> Json.fromString(java.util.UUID.randomUUID().toString),
             "route" -> Json.fromString(route),
-            "status" -> Json.fromInt(response.status.code),
+            "status" -> Json.fromInt(status.code),
             "durationMs" -> Json.fromLong((end - start).toMillis)
           ).deepMerge(caller.fold(Json.obj())(c => Json.obj("userId" -> Json.fromString(c.accountId), "tokenId" -> Json.fromString(c.credentialId))))
           log(event.noSpaces).as(response)
@@ -135,6 +182,16 @@ object Http {
   private val Unavailable = Fault(FaultCode.Unavailable, "service unavailable", None)
   private val VersionMismatch = Fault(FaultCode.VersionMismatch, "unsupported API version", None)
   private val TooLarge = Fault.tooLarge("request too large")
+  /** Marks the response of an upgrade, whose status the listener writes. */
+  private val Upgrade: org.typelevel.vault.Key[Unit] = org.typelevel.vault.Key.newKey[cats.effect.SyncIO, Unit].unsafeRunSync()
+  private val NeedsBrowser = Fault.forbidden("this operation needs a browser session")
+  private val LiveOrigin = Fault.forbidden("the live socket needs the service's own origin")
+  private val UpgradeRequired = Fault.invalid("websocket upgrade required")
+  private val InvalidHandshake = Fault.invalid("invalid websocket handshake")
+  /** The WebSocket version of RFC 6455 and the size of a handshake key (16 bytes, base64). */
+  private val WebSocketVersion = "13"
+  private val KeyBytes = 16
+
 
   def status(code: FaultCode): Status = code match {
     case FaultCode.Unauthorized => Status.Unauthorized

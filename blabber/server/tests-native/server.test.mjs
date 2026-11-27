@@ -6,6 +6,7 @@ import { after, before, describe, it } from 'node:test';
 import { execFile, spawn } from 'node:child_process';
 import { createHash, randomBytes } from 'node:crypto';
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import http from 'node:http';
 import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
@@ -106,6 +107,7 @@ before(async () => {
     auth: { users },
     limits: { bodyBytes: 8192, recipients: 16, participantsPerRoom: 64, postsPerMinute: 20, duplicateWindowMs: 60000,
       pullMaxWaitMs: PullWaitMs, pullMaxLimit: 50, historyMaxLimit: 100 },
+    live: { socketsPerAccount: 32, socketsPerSession: 8, frameBytes: 1024, queuedFrames: 64, queuedBytes: 65536 },
     presenceWindowMs: 60000,
     retention: { defaultDays: 30, sweepIntervalMs: 3600000 },
     administrators: { othersDirect: false },
@@ -154,6 +156,26 @@ describe('the native server', () => {
     assert.deepEqual([identity.userId, identity.userType, identity.tokenId, identity.browser, identity.admin], ['alice', 'human', 'native', false, false]);
     const whoami = await logged('the three whoami requests are logged', 'whoami', 3);
     assert.deepEqual(whoami.map(event => [event.status, event.userId ?? null, event.tokenId ?? null]), [[401, null, null], [401, null, null], [200, 'alice', 'native']]);
+  });
+
+  // Until the account unit, every caller holds a bearer token: the live socket refuses it before the upgrade. A browser
+  // session's upgrade cannot be made against the native executable yet; the JVM suites drive it (LiveSuite).
+  it('refuses the live socket to a bearer caller before the upgrade', async () => {
+    const answer = await new Promise((resolve, reject) => {
+      const request = http.request({ host: '127.0.0.1', port, path: '/api/v1/live', headers: {
+        'x-blabber-version': Version, authorization: `Bearer ${tokens.alice}`, origin: 'http://blabber.test',
+        connection: 'Upgrade', upgrade: 'websocket', 'sec-websocket-key': randomBytes(16).toString('base64'), 'sec-websocket-version': '13' } });
+      request.once('upgrade', (_, socket) => { socket.destroy(); reject(new Error('the server switched protocols')); });
+      request.once('response', response => {
+        let text = '';
+        response.setEncoding('utf8').on('data', chunk => { text += chunk; }).once('end', () => resolve({ status: response.statusCode, body: JSON.parse(text) }));
+      });
+      request.once('error', reject);
+      request.end();
+    });
+    assert.deepEqual(answer, { status: 403, body: { code: 'forbidden', message: 'this operation needs a browser session' } });
+    const [event] = await logged('the refused upgrade is logged', 'live', 1);
+    assert.deepEqual([event.status, event.userId ?? null], [403, null]);
   });
 
   // What this case shows under native image: the client's disconnect reaches the pull's handler through the proxied

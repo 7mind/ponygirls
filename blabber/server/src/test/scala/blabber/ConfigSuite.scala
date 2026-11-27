@@ -1,7 +1,7 @@
 package blabber
 
 import blabber.auth.TokenConfig
-import blabber.domain.{AccountType, ConfigFault, Limits}
+import blabber.domain.{AccountType, ConfigFault, Limits, LiveLimits}
 import blabber.http.Http
 import io.circe.Json
 import io.circe.parser.parse
@@ -26,6 +26,7 @@ final class ConfigSuite extends munit.FunSuite {
     assertEquals((config.listenHost, config.listenPort, config.maxConnections), ("127.0.0.1", 47333, 1024))
     assertEquals(config.limits, Limits(bodyBytes = 8192, recipients = 16, participantsPerRoom = 64, postsPerMinute = 20, duplicateWindow = 60000.millis,
       pullMaxWait = 25000.millis, pullMaxLimit = 50, historyMaxLimit = 100))
+    assertEquals(config.live, LiveLimits(socketsPerAccount = 32, socketsPerSession = 8, frameBytes = 1024, queuedFrames = 64, queuedBytes = 65536))
     assertEquals(config.presenceWindow, 60000.millis)
     assertEquals(config.retention, RetentionConfig(defaultDays = 30, sweepInterval = 3600000.millis))
     assertEquals(config.administrators, AdministratorsConfig(othersDirect = false))
@@ -40,7 +41,7 @@ final class ConfigSuite extends munit.FunSuite {
 
   test("every member is required: a configuration without one names it") {
     val members = List(
-      List("listenHost"), List("listenPort"), List("maxConnections"), List("database"), List("auth"), List("limits"), List("presenceWindowMs"), List("retention"), List("administrators"),
+      List("listenHost"), List("listenPort"), List("maxConnections"), List("database"), List("auth"), List("limits"), List("live"), List("presenceWindowMs"), List("retention"), List("administrators"),
       List("database", "jdbcUrl"), List("database", "user"), List("database", "passwordFile"), List("database", "limits"),
       List("database", "limits", "maxConnections"), List("database", "limits", "maxQueued"), List("database", "limits", "queueTimeoutMs"),
       List("database", "limits", "connectTimeoutMs"), List("database", "limits", "statementTimeoutMs"), List("database", "limits", "lockTimeoutMs"),
@@ -48,6 +49,7 @@ final class ConfigSuite extends munit.FunSuite {
       List("auth", "users"),
       List("limits", "bodyBytes"), List("limits", "recipients"), List("limits", "participantsPerRoom"), List("limits", "postsPerMinute"),
       List("limits", "duplicateWindowMs"), List("limits", "pullMaxWaitMs"), List("limits", "pullMaxLimit"), List("limits", "historyMaxLimit"),
+      List("live", "socketsPerAccount"), List("live", "socketsPerSession"), List("live", "frameBytes"), List("live", "queuedFrames"), List("live", "queuedBytes"),
       List("retention", "defaultDays"), List("retention", "sweepIntervalMs"), List("administrators", "othersDirect"))
     members.foreach(path => assertEquals(refused(change(path, None)), "invalid configuration: " + path.mkString("."), path.toString))
     val user = exampleJson.hcursor.downField("auth").downField("users").downArray
@@ -75,6 +77,17 @@ final class ConfigSuite extends munit.FunSuite {
     assertEquals(at("limits", "pullMaxWaitMs")(Json.fromInt(Config.MaxPullWait.toMillis.toInt + 1)), "invalid configuration: limits.pullMaxWaitMs")
     assertEquals(at("limits", "pullMaxLimit")(Json.fromInt(0)), "invalid configuration: limits.pullMaxLimit")
     assertEquals(at("presenceWindowMs")(Json.fromInt(999)), "invalid configuration: presenceWindowMs")
+    assertEquals(at("live", "extra")(Json.fromInt(1)), "invalid configuration: live.(unknown member)")
+    assertEquals(at("live", "socketsPerSession")(Json.fromInt(0)), "invalid configuration: live.socketsPerSession")
+    // An account holds its sessions' sockets: a limit per account below the one per session is refused.
+    assertEquals(at("live", "socketsPerAccount")(Json.fromInt(7)), "invalid configuration: live.socketsPerAccount")
+    assertEquals(Config.load(write(change(List("live", "socketsPerAccount"), Some(Json.fromInt(8))))).live.socketsPerAccount, 8)
+    assertEquals(at("live", "socketsPerAccount")(Json.fromInt(Config.MaxLiveSockets + 1)), "invalid configuration: live.socketsPerAccount")
+    assertEquals(at("live", "frameBytes")(Json.fromInt(Config.MinLiveFrameBytes - 1)), "invalid configuration: live.frameBytes")
+    assertEquals(at("live", "frameBytes")(Json.fromInt(Config.MaxLiveFrameBytes + 1)), "invalid configuration: live.frameBytes")
+    assertEquals(at("live", "queuedFrames")(Json.fromInt(0)), "invalid configuration: live.queuedFrames")
+    assertEquals(at("live", "queuedBytes")(Json.fromInt(Config.MinLiveQueuedBytes - 1)), "invalid configuration: live.queuedBytes")
+    assertEquals(at("live", "queuedBytes")(Json.fromString("65536")), "invalid configuration: live.queuedBytes")
     assertEquals(at("retention", "defaultDays")(Json.fromInt(0)), "invalid configuration: retention.defaultDays")
     assertEquals(at("retention", "sweepIntervalMs")(Json.fromInt(999)), "invalid configuration: retention.sweepIntervalMs")
     assertEquals(at("administrators", "othersDirect")(Json.fromString("true")), "invalid configuration: administrators.othersDirect")

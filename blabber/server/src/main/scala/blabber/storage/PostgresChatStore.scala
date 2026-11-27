@@ -268,6 +268,8 @@ object PostgresChatStore {
     }
     def readable(room: String, reader: Reader): Option[Room] =
       rows(c, s"SELECT ${RoomColumns.split(',').map("room." + _).mkString(",")} FROM rooms room WHERE room.id=? AND $Readable", (Seq[Any](room) ++ readableBy(reader))*)(PostgresChatStore.room).headOption
+    def readableRooms(reader: Reader): Map[String, Int] =
+      rows(c, s"SELECT room.id, room.last_seq FROM rooms room WHERE $Readable", readableBy(reader)*)(r => r.getString("id") -> r.getInt("last_seq")).toMap
     def roster(room: String, reader: Reader): Option[(Room, Vector[Participant])] = {
       // One statement, as history: the room, whether it is readable, and its participants.
       val found = rows(c,

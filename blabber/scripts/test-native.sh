@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # The native executable against the owned PostgreSQL fixture's database `blabber`, as the fixture's role without
-# superuser rights: blabber/server/tests-native drives it over loopback HTTP (migrations, authentication, a long poll
-# whose client disconnects). JUnit XML lands in the report directory; scripts/junit-gate.py fails the run on any
-# failure, error or skip and on an empty run.
+# superuser rights: blabber/server/tests-native drives it over loopback HTTP (migrations, authentication, the live
+# socket's refusal of a bearer caller, a long poll whose client disconnects). JUnit XML lands in the report directory;
+# scripts/junit-gate.py fails the run on any failure, error or skip and on an empty run.
 # The database is only the owned fixture's: run under nix/tests/with-owned-postgres.py (on the host,
 # `with-service-postgres` of `.#service-test-fixture-tools`), which provisions the database `blabber` and names it in
 # PONYGIRLS_TEST_DATABASE_BLABBER. The executable migrates and serves on it, so the descriptor must name the fixture's
