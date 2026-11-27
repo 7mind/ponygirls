@@ -4,7 +4,7 @@
 import assert from 'node:assert/strict';
 import { after, before, describe, it } from 'node:test';
 import { execFile, spawn } from 'node:child_process';
-import { createHash, randomBytes } from 'node:crypto';
+import { createHash, pbkdf2Sync, randomBytes } from 'node:crypto';
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import http from 'node:http';
 import net from 'node:net';
@@ -37,6 +37,15 @@ const target = new URL(database.jdbcUrl.slice('jdbc:'.length));
 let work, config, port, server, exited, password;
 const lines = [];
 const tokens = { alice: randomBytes(32).toString('base64url'), bob: randomBytes(32).toString('base64url') };
+// Alice's password (invented, 64 hexadecimal characters as the pilot tool mints them) and the server's one browser
+// origin, its own over plain HTTP (cookie blabber-dev).
+const alicePassword = randomBytes(32).toString('hex');
+const origin = () => `http://127.0.0.1:${port}`;
+/** The shared account code's password hash: pbkdf2-sha256$600000$<16-byte salt>$<32-byte key>, standard base64. */
+function passwordHash(text) {
+  const salt = randomBytes(16);
+  return `pbkdf2-sha256$600000$${salt.toString('base64')}$${pbkdf2Sync(text, salt, 600000, 32, 'sha256').toString('base64')}`;
+}
 
 // psql reaches only the endpoint the runner validated: every connection value is in the connection string, and its
 // environment is explicit, so no inherited libpq setting (PGHOSTADDR, PGSERVICE, a password or service file) applies.
@@ -93,8 +102,11 @@ before(async () => {
   password = (await readFile(database.passwordFile, 'utf8')).replace(/\n$/, '');
   port = await freePort();
   const users = [];
-  // alice: a person's account with the administrator flag, whose token is still an ordinary agent credential.
-  const accounts = { alice: { type: 'human', admin: true }, bob: { type: 'agent', admin: false } };
+  // alice: a person's account with a login and the administrator flag, whose token is still an ordinary agent credential;
+  // bob: a service account.
+  const passwordHashFile = path.join(work, 'alice.pbkdf2');
+  await writeFile(passwordHashFile, passwordHash(alicePassword) + '\n', { mode: 0o600 });
+  const accounts = { alice: { type: 'human', admin: true, login: 'alice', passwordHashFile }, bob: { type: 'agent', admin: false, login: null, passwordHashFile: null } };
   for (const [id, token] of Object.entries(tokens)) {
     const hashFile = path.join(work, `${id}.sha256`);
     await writeFile(hashFile, createHash('sha256').update(token, 'ascii').digest('hex') + '\n', { mode: 0o600 });
@@ -104,14 +116,17 @@ before(async () => {
   await writeFile(config, JSON.stringify({
     listenHost: '127.0.0.1', listenPort: port, maxConnections: 64,
     database: { jdbcUrl: database.jdbcUrl, user: database.user, passwordFile: database.passwordFile, limits: database.limits },
-    auth: { users },
+    auth: { users, reinstatedIds: [], cookieSecure: true, allowedHosts: ['127.0.0.1'], allowedOrigins: [origin()], insecureHttpOrigins: [origin()],
+      accounts: { enabled: false, keyFile: null, signup: { enabled: false, requireApproval: true, maxUsers: 100 }, enrollment: { enabled: false, ttlSeconds: 86400 },
+        issuer: null, reservedUsernames: [] } },
+    authReloadMs: 1000,
     limits: { bodyBytes: 8192, recipients: 16, participantsPerRoom: 64, postsPerMinute: 20, duplicateWindowMs: 60000,
       pullMaxWaitMs: PullWaitMs, pullMaxLimit: 50, historyMaxLimit: 100 },
     live: { socketsPerAccount: 32, socketsPerSession: 8, frameBytes: 1024, queuedFrames: 64, queuedBytes: 65536 },
     presenceWindowMs: 60000,
     retention: { defaultDays: 30, sweepIntervalMs: 3600000 },
     administrators: { othersDirect: false },
-    indexing: { defaultEnabled: true },
+    indexing: { defaultEnabled: true, allowOptIn: false, allowOptOut: false },
     retrieval: { maxChunkBytes: 8192, embedding: null, maxConcurrent: 2, maxQueued: 8, batchSize: 4, leaseSeconds: 120, pollIntervalMs: 500 },
   }), { mode: 0o600 });
 });
@@ -165,12 +180,11 @@ describe('the native server', () => {
     assert.deepEqual(whoami.map(event => [event.status, event.userId ?? null, event.tokenId ?? null]), [[401, null, null], [401, null, null], [200, 'alice', 'native']]);
   });
 
-  // Until the account unit, every caller holds a bearer token: the live socket refuses it before the upgrade. A browser
-  // session's upgrade cannot be made against the native executable yet; the JVM suites drive it (LiveSuite).
+  // The live socket is for browser sessions: a bearer caller is refused before the upgrade.
   it('refuses the live socket to a bearer caller before the upgrade', async () => {
     const answer = await new Promise((resolve, reject) => {
       const request = http.request({ host: '127.0.0.1', port, path: '/api/v1/live', headers: {
-        'x-blabber-version': Version, authorization: `Bearer ${tokens.alice}`, origin: 'http://blabber.test',
+        'x-blabber-version': Version, authorization: `Bearer ${tokens.alice}`, origin: origin(),
         connection: 'Upgrade', upgrade: 'websocket', 'sec-websocket-key': randomBytes(16).toString('base64'), 'sec-websocket-version': '13' } });
       request.once('upgrade', (_, socket) => { socket.destroy(); reject(new Error('the server switched protocols')); });
       request.once('response', response => {
@@ -183,6 +197,29 @@ describe('the native server', () => {
     assert.deepEqual(answer, { status: 403, body: { code: 'forbidden', message: 'this operation needs a browser session', reason: null } });
     const [event] = await logged('the refused upgrade is logged', 'live', 1);
     assert.deepEqual([event.status, event.userId ?? null], [403, null]);
+  });
+
+  // Design 4.10's acceptance, on the account plane: a person signs in with the password (PBKDF2 under native image) and
+  // the session is the administrator's; the person's token offered as the password is refused as a wrong password is;
+  // a bearer token on the account plane is unauthorized.
+  it('signs a person in with a password; the token as a password is refused like a wrong one; a bearer token is no account credential', async () => {
+    const login = async passwordText => {
+      const response = await fetch(`${origin()}/api/account/v1/login`, { method: 'POST',
+        headers: { 'content-type': 'application/json', origin: origin() }, body: JSON.stringify({ login: 'alice', password: passwordText }) });
+      return { status: response.status, body: await response.text(), cookie: response.headers.getSetCookie().map(line => line.split(';')[0]).find(pair => pair.startsWith('blabber-dev=')) };
+    };
+    const signed = await login(alicePassword);
+    assert.equal(signed.status, 200);
+    assert.ok(signed.cookie !== undefined && signed.cookie !== 'blabber-dev=', 'a session cookie');
+    const who = await fetch(url('v1/whoami'), { headers: { 'x-blabber-version': Version, cookie: signed.cookie, origin: origin() } });
+    const identity = await who.json();
+    assert.deepEqual([who.status, identity.userId, identity.browser, identity.admin, identity.tokenId.startsWith('session-')], [200, 'alice', true, true, true]);
+    const asToken = await login(tokens.alice);
+    const wrong = await login(randomBytes(32).toString('hex'));
+    assert.deepEqual([asToken.status, asToken.body, asToken.cookie], [wrong.status, wrong.body, undefined]);
+    assert.equal(wrong.status, 401);
+    const bearer = await fetch(`${origin()}/api/account/v1`, { headers: { authorization: `Bearer ${tokens.alice}`, origin: origin() } });
+    assert.equal(bearer.status, 401);
   });
 
   // What this case shows under native image: the client's disconnect reaches the pull's handler through the proxied

@@ -82,19 +82,20 @@ export function refusalCases(scenario: Scenario): void {
     const key = sessionKey();
     const person = await signIn(world, "second");
     const answers = async (id: string): Promise<unknown[][]> => {
+      // Each request is sent when the one before it was answered: none is left without a handler while another waits.
       const refusals = [
-        token.post(new PostRequest(id, key, [], "hello", undefined, unique("request")), never),
-        token.pull(new PullRequest(id, key, 0, 1, 0, Activity.Idle), never),
-        person.client.say(new SayRequest(id, [], "hello", undefined, unique("request")), never),
-        person.client.readMark(new MarkReadRequest(id, 1), never),
-        token.history(new HistoryRequest(id, undefined, undefined, 1, false), never),
-        person.client.history(new HistoryRequest(id, undefined, undefined, 1, false), never),
-        token.roster(new RosterRequest(id), never),
-        person.client.roster(new RosterRequest(id), never),
+        () => token.post(new PostRequest(id, key, [], "hello", undefined, unique("request")), never),
+        () => token.pull(new PullRequest(id, key, 0, 1, 0, Activity.Idle), never),
+        () => person.client.say(new SayRequest(id, [], "hello", undefined, unique("request")), never),
+        () => person.client.readMark(new MarkReadRequest(id, 1), never),
+        () => token.history(new HistoryRequest(id, undefined, undefined, 1, false), never),
+        () => person.client.history(new HistoryRequest(id, undefined, undefined, 1, false), never),
+        () => token.roster(new RosterRequest(id), never),
+        () => person.client.roster(new RosterRequest(id), never),
       ];
       const answered = [];
       for (const work of refusals) {
-        const failure = await refused(work);
+        const failure = await refused(work());
         answered.push([failure.code, failure.status, failure.reason, failure.detail]);
       }
       return answered;
