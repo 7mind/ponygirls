@@ -1472,7 +1472,8 @@
                 manure-posix-acceptance manure-nixos-eval manure-hm-eval shared-jvm account-web-browser;
             };
             blabber = {
-              inherit (checks) blabber blabber-jvm blabber-native blabber-hm-eval ponygirls-blabber shared-jvm account-web-browser;
+              inherit (checks) blabber blabber-jvm blabber-native blabber-contract-suite blabber-hm-eval ponygirls-blabber shared-jvm
+                account-web-browser;
             };
             crossService = {
               inherit (checks) shared-services-modules service-accounts service-cli-hm shared-postgres shared-postgres-modules
