@@ -23,7 +23,7 @@ import { RosterResult, RosterResult_JsonCodec } from "@ponygirls/blabber-api/bla
 import { VersionInfo, VersionInfo_JsonCodec } from "@ponygirls/blabber-api/blabber/api/VersionInfo.js";
 import { BlabberFailure, CLIENT_CODE, PROTOCOL_VERSION, clientFailure, type BlabberClient } from "./client.ts";
 import { sanitizeLine } from "./framing.ts";
-import { SettingsError } from "./settings.ts";
+import { ENDPOINT_CARRIES_CREDENTIAL, endpointCarriesToken, SettingsError } from "./settings.ts";
 import type { Scheduler, Timing } from "./timing.ts";
 import { isAck, isAttachResult, isFailure, isHistoryResult, isPostResult, isPullResult, isRosterResult, isVersionInfo, type Check } from "./wire.ts";
 
@@ -129,6 +129,8 @@ export class HttpBlabberClient implements BlabberClient {
         if (error instanceof SettingsError) throw clientFailure(CLIENT_CODE.invalidCredential, error.detail);
         throw error;
       }
+      // The token may have changed since the settings were checked: nothing is sent to an address that carries it.
+      if (endpointCarriesToken(this.init.endpoint, token)) throw clientFailure(CLIENT_CODE.invalidCredential, ENDPOINT_CARRIES_CREDENTIAL);
     }
     const headers: Record<string, string> = { Accept: "application/json", [VERSION_HEADER]: PROTOCOL_VERSION };
     if (method === "POST") headers["Content-Type"] = "application/json";
@@ -154,6 +156,8 @@ export class HttpBlabberClient implements BlabberClient {
         throw new BlabberFailure(CLIENT_CODE.redirectRefused, "the server answered with a redirect", status, null);
       }
       const content = await readContent(response);
+      // 401 and 403 are answers, whatever happened to the body or the caller meanwhile: they are not withdrawn.
+      if (status === 401 || status === 403) throw failureOf(status, retryAfterMs(response.headers.get("retry-after")), content, token);
       if (signal.aborted) throw interrupted();
       if (!response.ok) throw failureOf(status, retryAfterMs(response.headers.get("retry-after")), content, token);
       if (content.kind === "interrupted") throw interrupted();

@@ -26,6 +26,8 @@ export interface BlabberState {
   enabled: boolean;
   /** The service instance of the last enable (the normalized endpoint); null in a session that never enabled. */
   endpoint: string | null;
+  /** The account `attach` confirmed for the membership (the owner part of its handle); null when none was confirmed. */
+  owner: string | null;
   /** The room of the last enable; null in a session that never enabled. */
   room: string | null;
   nick: string | null;
@@ -36,10 +38,16 @@ export interface BlabberState {
   cursor: number;
 }
 
-/** What a cursor belongs to: one session's membership of one room of one service instance. */
+/**
+ * What a cursor belongs to: one session's membership of one room of one
+ * service instance under one authenticated account. Another token can be
+ * another account, whose membership has a cursor of its own on the server.
+ */
 export interface CheckpointKey {
   sessionId: string;
   endpoint: string;
+  /** The owner part of the handle `attach` confirmed; null only for records written before owners were recorded. */
+  owner: string | null;
   room: string;
 }
 
@@ -48,6 +56,8 @@ export interface BatchDetails {
   sessionId: string;
   /** The service instance the batch was pulled from; null on an entry that does not say. */
   endpoint: string | null;
+  /** The account the batch was pulled for; null on an entry that does not say. */
+  owner: string | null;
   room: string;
   firstSeq: number;
   lastSeq: number;
@@ -77,7 +87,7 @@ function sequence(value: unknown): value is number {
 }
 
 export function disabledState(sessionId: string): BlabberState {
-  return { v: STATE_VERSION, sessionId, enabled: false, endpoint: null, room: null, nick: null, about: "", wake: DEFAULT_WAKE, accept: DEFAULT_ACCEPT, cursor: 0 };
+  return { v: STATE_VERSION, sessionId, enabled: false, endpoint: null, owner: null, room: null, nick: null, about: "", wake: DEFAULT_WAKE, accept: DEFAULT_ACCEPT, cursor: 0 };
 }
 
 export function parseState(data: unknown): BlabberState | null {
@@ -86,20 +96,25 @@ export function parseState(data: unknown): BlabberState | null {
   if (value.room !== null && (typeof value.room !== "string" || !ROOM_PATTERN.test(value.room))) return null;
   if (value.nick !== null && typeof value.nick !== "string") return null;
   if (value.endpoint !== null && typeof value.endpoint !== "string") return null;
+  // An entry written before owners were recorded has none: its checkpoint matches no confirmed account.
+  if (value.owner !== undefined && value.owner !== null && typeof value.owner !== "string") return null;
+  const owner = typeof value.owner === "string" ? value.owner : null;
   if (typeof value.about !== "string" || !sequence(value.cursor)) return null;
   const wake = WAKE_MODES.find((mode) => mode === value.wake);
   const accept = ACCEPT_MODES.find((mode) => mode === value.accept);
   if (wake === undefined || accept === undefined) return null;
   if (value.enabled && (value.room === null || value.nick === null || value.endpoint === null)) return null;
-  return { v: STATE_VERSION, sessionId: value.sessionId, enabled: value.enabled, endpoint: value.endpoint, room: value.room, nick: value.nick, about: value.about, wake, accept, cursor: value.cursor };
+  return { v: STATE_VERSION, sessionId: value.sessionId, enabled: value.enabled, endpoint: value.endpoint, owner, room: value.room, nick: value.nick, about: value.about, wake, accept, cursor: value.cursor };
 }
 
 export function parseBatchDetails(details: unknown): BatchDetails | null {
   const value = row(details);
   if (value === null || value.v !== STATE_VERSION || typeof value.sessionId !== "string" || typeof value.room !== "string") return null;
   if (value.endpoint !== undefined && value.endpoint !== null && typeof value.endpoint !== "string") return null;
+  if (value.owner !== undefined && value.owner !== null && typeof value.owner !== "string") return null;
   if (!sequence(value.firstSeq) || !sequence(value.lastSeq) || !sequence(value.count) || !sequence(value.omitted) || !sequence(value.direct) || typeof value.triggered !== "boolean") return null;
-  return { v: STATE_VERSION, sessionId: value.sessionId, endpoint: typeof value.endpoint === "string" ? value.endpoint : null, room: value.room,
+  return { v: STATE_VERSION, sessionId: value.sessionId, endpoint: typeof value.endpoint === "string" ? value.endpoint : null,
+    owner: typeof value.owner === "string" ? value.owner : null, room: value.room,
     firstSeq: value.firstSeq, lastSeq: value.lastSeq, count: value.count, omitted: value.omitted, direct: value.direct, triggered: value.triggered };
 }
 
@@ -138,7 +153,7 @@ function batchesOf(entries: readonly JournalEntry[], sessionId: string): BatchDe
 export function journalCursor(entries: readonly JournalEntry[], key: CheckpointKey): number | null {
   let cursor: number | null = null;
   for (const batch of batchesOf(entries, key.sessionId)) {
-    if (batch.room === key.room && batch.endpoint === key.endpoint && (cursor === null || batch.lastSeq > cursor)) cursor = batch.lastSeq;
+    if (batch.room === key.room && batch.endpoint === key.endpoint && batch.owner === key.owner && (cursor === null || batch.lastSeq > cursor)) cursor = batch.lastSeq;
   }
   return cursor;
 }
@@ -149,7 +164,7 @@ export function stateCursor(entries: readonly JournalEntry[], key: CheckpointKey
     const entry = entries[index]!;
     if (entry.type !== "custom" || entry.customType !== STATE_TYPE) continue;
     const state = parseState(entry.data);
-    if (state !== null && state.sessionId === key.sessionId && state.room === key.room && state.endpoint === key.endpoint) return state.cursor;
+    if (state !== null && state.sessionId === key.sessionId && state.room === key.room && state.endpoint === key.endpoint && state.owner === key.owner) return state.cursor;
   }
   return null;
 }
@@ -166,7 +181,8 @@ export function resumeCursor(entries: readonly JournalEntry[], key: CheckpointKe
  * acknowledged, and a batch Pi accepted during a run is acknowledged before
  * the journal holds it: after a restart in that window the server is ahead
  * of what the session really has. A checkpoint of a room with the same name
- * on another service instance is not a checkpoint of this one.
+ * on another service instance, or of the same room under another account,
+ * is not a checkpoint of this membership.
  */
 export function enableCursor(entries: readonly JournalEntry[], key: CheckpointKey, attachCursor: number): number {
   const known = journalCursor(entries, key) !== null || stateCursor(entries, key) !== null;

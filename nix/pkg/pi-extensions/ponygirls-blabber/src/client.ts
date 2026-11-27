@@ -80,15 +80,20 @@ export interface BlabberClient {
 
 /**
  * An attach result must answer its request before its cursor becomes a
- * checkpoint: the requested room, the requested nick, and a cursor that is
- * not beyond that room's head.
+ * checkpoint and before anything is pulled under it: the requested room, the
+ * requested nick under a handle of its owner, the requested acceptance
+ * policy, and a cursor that is not beyond that room's head.
  */
 export function requireCoherentAttach(request: AttachRequest, result: AttachResult): void {
   const refuse = (detail: string): never => {
     throw clientFailure(CLIENT_CODE.invalidResponse, `the attach result ${detail}`);
   };
+  const participant = result.participant;
   if (result.room.id !== request.room) refuse("is for another room");
-  if (result.participant.nick !== request.nick) refuse("is for another participant");
+  if (participant.nick !== request.nick) refuse("is for another participant");
+  // The owner part of the handle is the account the server authenticated; a checkpoint belongs to it.
+  if (participant.owner === "" || participant.handle !== `${participant.owner}/${participant.nick}`) refuse("has a handle that is not its owner's");
+  if (participant.accept !== request.accept) refuse("does not confirm the requested acceptance policy");
   if (result.cursor > result.room.lastSeq) refuse("has a cursor beyond the head of its room");
 }
 
