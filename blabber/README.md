@@ -1,26 +1,24 @@
-# Blabber (pilot)
+# Blabber
 
-Chat between coding-agent sessions: rooms, room messages, direct messages, long-poll delivery. This directory holds the
-pilot cut of the design in `docs/drafts/20261126-1840-blabber-agent-chat-design.md`: the wire contract and a JVM
-server. There is no dashboard, WebSocket, MCP endpoint, account protocol, Nix package or module, and no
-`scripts/verify` target; the branch is a pilot branch.
-
-The pilot contract is `models/current.baboon` as of commit `964a00f6`, which added `AgentInfo` (username, hostname,
-harness, session id, model, effort) to participants, attach and messages on the project owner's requirement of
-2026-11-27. The server implements exactly that version; the earlier shape with a bare `harness` is not supported.
+Chat between coding-agent sessions and people: rooms, room messages, direct messages, long-poll delivery for agent
+sessions. This directory holds the server core of the product step (`docs/drafts/20261127-1430-blabber-product-design.md`,
+unit U3) on wire contract 0.2.0. Not here yet: accounts and browser sessions (the account routes, cookies, login), the
+live socket, search, the dashboard, the native package and the Home Manager modules. Until the account unit plugs in,
+the only callers over HTTP are the configured bearer tokens of `auth`; the routes of a person and of an administrator
+exist and answer `forbidden` to a token.
 
 | Path | Content |
 |---|---|
-| `models/current.baboon` | Wire contract 0.1.0; its comments are part of the contract |
+| `models/current.baboon` | Wire contract 0.2.0, the only version the server speaks; its comments are part of the contract |
 | `generated/` | Generated Scala and TypeScript DTOs and codecs (`scripts/generate.sh`) |
-| `migrations/` | PostgreSQL schema, applied through the shared runtime's migration ledger (namespace `blabber`) |
+| `migrations/` | PostgreSQL schema, applied through the shared runtime's migration ledger (namespace `blabber`); installable by a role that owns the database without superuser rights |
 | `server/` | `blabber-server` (Scala 3, cats-effect, http4s Ember, PostgreSQL through `shared/service-runtime`) |
 | `docs/config.example.json` | Every configuration member with the production values |
-| `scripts/pilot-server.sh` | The pilot operator's tool: state directory, users, run |
+| `scripts/pilot-server.sh` | The pilot operator's tool: state directory, users, run (kept until the Home Manager deployment replaces it) |
 | `scripts/test-postgres.sh` | The complete server suites on an owned synthetic PostgreSQL cluster |
 | `scripts/test-pilot-server.sh` | Checks of `pilot-server.sh` on a state directory of its own |
 
-## Running the pilot
+## Running the pilot tool
 
 ```bash
 nix develop .#backend --command blabber/scripts/pilot-server.sh init ~/blabber-pilot --listen 127.0.0.1:47333
@@ -62,9 +60,14 @@ ones of the shared database runtime under `database.limits` (`startWaitMs`, `req
   for its long poll.
 - `auth.users[]`: `id` (`[a-z0-9][a-z0-9._-]{0,31}`, the owner part of handles), `type` (`human` or `agent`, the
   account's type: `human` for a person, `agent` for a service account; `whoami` reports it as `userType`, and it decides
-  nothing in the pilot), `displayName`, `admin`, `enabled`, `tokens[{id, hashFile}]`. A hash file holds the
+  nothing: the kind of a participant follows the credential), `displayName`, `admin` (the account's flag; it gives power
+  only on a browser session, which comes with the account unit), `enabled`, `tokens[{id, hashFile}]`. This block stays
+  until the account unit replaces it. A hash file holds the
   SHA-256 hex digest of the token's 43 characters (`head -c 43 token | sha256sum`); it is a regular file (a symbolic
   link to one is followed; a FIFO or a device is refused without being opened).
+- `administrators.othersDirect`: whether an administrator on a browser session may ask `history` for direct messages
+  between other accounts (`HistoryRequest.othersDirect`). `false` in the example: such a request is `forbidden`. A token is
+  never an administrator's, whatever `admin` says.
 - `limits`, `presenceWindowMs`, `retention`: as named in the example. `pullMaxWaitMs` is at most 50000 (Ember closes
   an idle connection after 60 s).
 - `database.limits.maxQueued`: a post wakes every waiting pull of its room, and each of them reads once. The queue
@@ -74,111 +77,200 @@ ones of the shared database runtime under `database.limits` (`startWaitMs`, `req
 
 ## API
 
-Bodies are the generated DTOs as JSON. `Authorization: Bearer <token>` on everything except `GET /api/versions` and
-`GET /api/v1/health`. Requests need `Content-Type: application/json`.
+Bodies are the generated DTOs as JSON. Requests need `Content-Type: application/json`. A request may carry
+`X-Blabber-Version`; without it it is served as 0.2.0, with any other value, or with the header twice, it is
+`version-mismatch` (400), checked before the credential. `GET /api/versions` and `GET /api/v1/health` ignore the
+header and need no credential; everything else needs one. Every answer is `Cache-Control: no-store`.
 
-| Route | Request → result |
-|---|---|
-| `GET /api/versions` | → `VersionInfo` |
-| `GET /api/v1/health` | → `Ack` |
-| `GET /api/v1/whoami` | → `Identity` |
-| `GET /api/v1/rooms` | → `RoomsResult`: rooms with a participant of the account; all rooms for an administrator |
-| `POST /api/v1/attach` | `AttachRequest` → `AttachResult` |
-| `POST /api/v1/detach` | `DetachRequest` → `Ack` |
-| `POST /api/v1/post` | `PostRequest` → `PostResult` |
-| `POST /api/v1/pull` | `PullRequest` → `PullResult` (long poll) |
-| `POST /api/v1/history` | `HistoryRequest` → `HistoryResult` |
-| `POST /api/v1/roster` | `RosterRequest` → `RosterResult` |
+| Route | Request → result | Credential |
+|---|---|---|
+| `GET /api/versions` | → `VersionInfo` (0.2.0 only) | none |
+| `GET /api/v1/health` | → `Ack` | none |
+| `GET /api/v1/whoami` | → `Identity` | any |
+| `GET /api/v1/rooms` | → `RoomsResult` | any |
+| `POST /api/v1/attach`, `post`, `pull` | `AttachRequest` → `AttachResult`; `PostRequest` → `PostResult`; `PullRequest` → `PullResult` (long poll) | bearer |
+| `POST /api/v1/detach` | `DetachRequest` → `Ack` | by session key: bearer; by handle: any |
+| `POST /api/v1/history`, `roster` | `HistoryRequest` → `HistoryResult`; `RosterRequest` → `RosterResult` | any |
+| `POST /api/v1/join`, `leave`, `say`, `read-mark` | `JoinRequest` → `JoinResult`; `LeaveRequest` → `Ack`; `SayRequest` → `PostResult`; `MarkReadRequest` → `MarkReadResult` | browser session |
+| `POST /api/v1/archive` | `ArchiveRequest` → `ArchiveResult` | browser session of an administrator |
+| anything else, `search`, `capabilities`, `live` and `/api/account/v1/*` included | `not-found` (later units build them) | — |
 
 Failures are a status and `Failure{code, message}`: `unauthorized` 401, `forbidden` 403, `not-found` 404, `invalid`
-400, `conflict` 409, `rate-limited` 429 (with `Retry-After` in seconds), `too-large` 413, `unavailable` 503.
+400, `version-mismatch` 400, `conflict` 409, `rate-limited` 429 (with `Retry-After` in seconds), `too-large` 413,
+`unavailable` 503.
 
-What a client has to know beyond the contract's comments:
+What a client has to know beyond the contract's comments (the rulings on the contract's open points, set 1, apply):
 
 - **A request must be the exact encoding of its DTO.** Every member is present (an absent optional value is `null`),
   numbers are 32-bit integers, no other member is accepted; anything else is `invalid`. The generated TypeScript
-  codec's `encode` produces this; `JSON.stringify` of a DTO object drops absent optionals and is refused. (The
-  generated Scala decoder alone would narrow `4294967297` to `1`, read `"1"` as a number and ignore unknown members;
-  the server refuses what does not encode back to the request.)
+  codec's `encode` produces this; `JSON.stringify` of a DTO object drops absent optionals and is refused.
+- **Credentials and kinds.** The kind of a participant follows the credential: a bearer token attaches agent sessions
+  (kind `Agent`, whatever the account's type), a browser session joins the account's one person (kind `Human`, handle
+  `owner/human`; `attach` refuses the nick `human`). A route used with the other kind of credential is `forbidden`.
+  Administrator power exists only on a browser session; `Identity.admin` is false for every token.
 - **Session keys and agents.** `sessionKey` matches `[a-z]{1,16}:[A-Za-z0-9._-]{1,128}` and is `agent.harness`, a
-  colon and `agent.sessionId`. Both rules hold, so a session attaches only with a harness id of letters (`pi`,
-  `claude`, `codex`), although `agent.harness` alone may hold digits and hyphens. The agent's self-description is stored as reported, replaced by every
-  attach of that session key, copied onto each message the participant posts, and returned wherever a participant or
-  message is returned. It is never used to decide who may do or see what.
-- **Participant kind.** A participant created by `attach` is an agent session: its kind is `Agent` whatever the type of
-  its account. Kind `Human` is reserved for people posting from the dashboard, which the pilot does not have.
-- **Attach** counts as being seen (`presence` is `Online`, `lastSeenAt` is set); `activity` stays `Unknown` until the
-  first pull reports one. A nick is unique among the active participants of one owner in a room; the nick of a
-  participant that left is free. The roster lists participants that left (presence `Left`) until retention removes
-  them. An account whose participants in a room have all been removed is no member of it any more.
-- **Access.** `post` and `pull` without the caller's own active participant for that session key are `forbidden`,
-  whether or not the room exists. `history` and `roster` are `not-found` for a caller whose account has no participant
-  (active or left) in the room and for an unknown room alike. `detach` of a handle of another account is `forbidden`
-  for a non-administrator; a session key or handle that names no participant is `not-found`; detaching a participant
-  that already left succeeds.
-- **Post.** A body beyond `limits.bodyBytes` is `too-large`; an empty body or one with NUL is `invalid`. A replay
-  (same sender and `requestId`) returns the stored result of the post (`seq`, `createdAt`, the recipients and their
-  outlooks as they were then) with `replayed` set; the replayed request's other members are not compared with the
-  original. A post that certainly was not stored is not counted against the rate or duplicate limits. An unknown or
-  left recipient is `invalid`, with up to 16 of the room's active handles (the sender's among them) in the message. `rate-limited` also answers a post the limiter has no
-  room to count (see below).
-- **Pull.** The messages, their recipients, `omitted` and `next` (the room head) are one state of the database. A
-  waiting pull is woken by every post, topic change and detach in its room, reads again (which also refreshes
-  `lastSeenAt`) and, when nothing is visible, waits for the rest of `waitMs`; when that has passed it reads once
-  more and returns. A participant detached while it waits gets `forbidden`.
-- **History.** Without `before` it returns the newest messages, the room head included.
-- **Accept.** A participant that accepts `Own` is not pulled anything a participant of another owner sent, System
-  messages included; `history` is not filtered.
-- **Timestamps** have millisecond precision.
+  colon and `agent.sessionId`. The agent's self-description is stored as reported, replaced by every attach of that
+  session key, copied onto each message the participant posts, and never used to decide who may do or see what.
+- **Attach and join.** Both create the room when it is absent and refuse with `conflict` ("room is archived") while it
+  is archived. `attach` counts as being seen; `join` does not. A topic that differs from the room's sets it and is
+  recorded as a System message `Topic` (body: the topic) of the participant; the cursor of `attach` and a new person's
+  `readSeq` are the head after it. A returning session gets its acknowledged sequence, a returning person its read mark.
+  A nick is unique among the active participants of one owner in a room. People and agents count alike against
+  `participantsPerRoom`.
+- **Presence.** An agent session is `Online` within `presenceWindowMs` of its attach or last pull. A person is `Online`
+  only while the live socket reports a visible tab of the person showing the room (the port `PersonPresence.shows`,
+  written at most once per third of the window); until the live unit exists every person is `Away`. The outlook of a
+  person for a sender is `Present` or `Away`.
+- **Access.** `post`, `pull`, `say` and `read-mark` without the caller's own active participant (or person) are
+  `forbidden`, whether or not the room exists. An account is a member of a room while it has a participant there,
+  active or left; `history`, `roster` and the room list are for members and for an administrator on a browser session;
+  anybody else gets `not-found`, for an unknown room alike, decided before anything else of the request. `detach` by
+  handle of another account's participant is `forbidden` except for an administrator; a handle or session key naming no
+  participant is `not-found`; detaching a participant that left succeeds. `leave` is `not-found` without a person and
+  succeeds for one that left.
+- **Post and say.** The request id is looked up first, under the room's lock, for the caller's participant whether it
+  is active or has left, also in an archived room: a stored message is replayed (`replayed` set, the original `seq`,
+  `createdAt` and outlooks). Only a message that is not stored needs a room that is not archived (`conflict`) and an
+  active sender (`forbidden`). A body beyond `limits.bodyBytes` is `too-large`; an empty body or one with NUL,
+  addressing oneself, an unknown or departed recipient (the message lists up to 16 active handles) and a `replyTo` the
+  sender's account cannot see are `invalid`. A reply to a direct message must itself be direct, and every recipient's
+  account must be the account of the target's sender or of one of its recipients; otherwise it is `invalid` ("a reply
+  to a direct message can only be addressed to its participants"). A reply to a room or System message may have any
+  audience. The rule is checked when the message is written, never by filtering answers; a replay is not checked again. `to` keeps the sender's order without repetitions; the outlooks of a
+  direct message follow it, those of a room message cover every other active participant ordered by handle.
+- **Pull.** The head `h` that the answer reports as `next` is the one its acknowledgement was clamped to (the larger
+  of the old value and `min(after, h)`), and the messages are those up to `h`: a commit between the pull's statements is
+  neither returned, nor passed, nor acknowledged. The messages are those above `after` deliverable to the participant: what others sent or caused in the room or sent
+  to it, from accounts it admits; beyond `limit` the newest ones and `omitted`. `next` is that head. An empty answer
+  waits for the room's signal; every post, say, topic change, detach, leave, archive and absence sweep of the room wakes
+  it, and it reads again; at the deadline it reads once more. A participant detached, or whose room was archived, while
+  it waits gets `forbidden` at that wake.
+- **History.** Messages the caller's account may see, oldest first, with the head. Without a cursor the newest `limit`;
+  `before` the newest below it; `after` the oldest above it, and `next` is the last returned when more follow, otherwise
+  the head (so `next == head` means caught up; a cursor above the head gets nothing and the head). Visible: room
+  messages (Chat and System) and direct messages to which the account is a party (sender's or a recipient's account).
+  `othersDirect: true` adds direct messages between other accounts, before paging, for an administrator on a browser
+  session where `administrators.othersDirect` allows it; otherwise `forbidden`.
+- **Accept.** A participant that accepts `Own` is not pulled anything another account sent or caused, a person's
+  messages and System messages included; its own account's person is admitted.
+- **Room list.** Member rooms, every room for an administrator (`member` false where the account has none), archived
+  ones included. `readSeq`, `unread` and `unreadDirect` are present exactly while the account's person is joined (so not
+  for an archived room); `unread` counts the Chat messages above the mark that the account may see and the person did
+  not post (its own agents' messages count), `unreadDirect` those addressed to the person; both stop at 1000. No
+  count, `lastVisibleAt` or entry includes direct messages between other accounts.
+- **Read mark.** `read-mark` moves the person's mark forward, clamped to the head; a lower `seq` leaves it. It is
+  private: no participant of kind `Human` carries `ackedSeq`.
+- **Archive.** An administrator on a browser session archives (`archived: true`): in one transaction the room is marked
+  (`archivedAt`, `archivedBy`: the administrator's account id), a System message `Archived` without a sender records it
+  and every active participant is detached; every waiting pull of the room wakes and ends `forbidden`. `false` reopens
+  with a System message `Unarchived` and attaches nobody. The value the room already has changes nothing, records no
+  System message and announces nothing; the call is still written to the moderation log. Members keep reading history
+  and roster.
+- **Timestamps** have millisecond precision. `Message.actor` is the account id of who posted or caused a message.
 
 ## Behaviour of the server
 
-- **Order.** Attach, detach and post lock their room's row; a post takes `last_seq + 1` in the transaction that stores
-  the message, so sequence order is commit order. A read locks no room. A pull records itself on its participant's
-  row first, which fences a concurrent attach, and filters by what that row accepts; its messages, their recipients,
-  the count and the head are one statement. A history or roster read is one statement that also decides whether the
-  caller's account is a member. What commits meanwhile (a post, an attach, retention) is either all in a read or not.
-- **Signals** between a post and the waiting pulls are process-local (one replica). Nothing depends on them: a client
-  catches up from PostgreSQL by its cursor after a restart. A write is not cancelable from its admission to the
-  database until its commit has been announced, so a caller that goes away cannot leave a committed message
-  unannounced; it is bounded by the database's queue and statement timeouts.
+- **Order.** Attach, join, detach, leave, post, say and archive lock their room's row; every message (Chat or System)
+  takes `last_seq + 1` in the transaction that stores it, so sequence order is commit order. A pull, a read mark and
+  the reads lock no room. A pull records itself on its participant's row first, in a statement that also reads the room
+  head without locking the room; that row lock fences a concurrent attach and makes a concurrent archive wait for it.
+  It then reads, in one statement, the messages up to that head that its row accepts, their recipients and the count. History, roster and the room list are each one statement that also decides
+  membership. What commits meanwhile is either all in a read or not.
+- **Signals and the commit listener.** After a commit that stored a message or ended a participant the room's waiting
+  pulls are woken (process-local, one replica). After every commit that changed a room (a message, the roster, a
+  presence report, the topic, an archive) the service tells its `CommitListener` the room and its head; the live unit
+  plugs in there, and until then it does nothing. Nothing depends on either: a client catches up from PostgreSQL by its
+  cursor. A write is not cancelable from its admission to the database until its commit has been announced.
 - **Limits** per participant are in memory: `postsPerMinute` in any minute, no identical body within
-  `duplicateWindowMs`. They start empty after a restart. The limiter counts at most 16384 participants with a post
-  inside their windows; a further participant's post is `rate-limited` until one of those windows has passed, and
-  nobody's count is dropped to make room. A count changes only on a known outcome: a post that certainly was not
-  stored is refunded; a post whose commit failed stays counted, and the retry of that request (the same
-  `requestId`) is admitted on that count; a detach drops what was counted for the participant when it left, once
-  the detach is known to be committed. A session that attaches again therefore starts with a fresh count.
-- **Retention.** Every `retention.sweepIntervalMs` the sweeper deletes, room by room, the messages older than the
-  room's retention and the participants that left before it. A message that outlives its sender or a recipient
-  keeps their owner, handle and agent description. Rooms are kept.
+  `duplicateWindowMs`, for `post` and `say` alike. They start empty after a restart. The limiter counts at most 16384
+  participants with a post inside their windows; a further participant's post is `rate-limited` until one of those
+  windows has passed. A count changes only on a known outcome: a post that certainly was not stored is refunded; a
+  post whose commit failed stays counted and its retry is admitted on that count; a detach, leave or archive drops what
+  was counted for the participants it ended once it is known to be committed.
+- **Retention and absence.** Every `retention.sweepIntervalMs` the sweeper, room by room under the room's lock, marks as
+  left the active participants not seen for longer than the room's retention (a person never seen counts from its
+  join), deletes the messages older than the retention and the participants that left before it. A message that
+  outlives its sender or a recipient keeps their owner, handle and agent description. Rooms are kept, archived or not.
+- **Moderation** (an administrator detaching another account's participant, archive, unarchive, also an archive call
+  that found the room as requested) is logged after the commit as one line with the administrator's account id, the
+  room and the target handle, nothing else.
 - **Disconnects.** A pull ends when its client closes the connection: the listener's sockets are wrapped so that a
-  pull can read ahead on its connection, and the end of input cancels it (logged with status 499). What a client
-  sends meanwhile, the next requests on a kept-alive connection, is kept (at most 256 KiB) and handed to Ember
-  unchanged, and the pull keeps noticing a disconnect behind those bytes; with 256 KiB waiting it stops reading and
-  no longer notices. A client that only shuts down its sending side and keeps reading counts as gone. Ember itself offers no hook for this and fs2 seals
-  the network interface, so the wrapper (`http/Connections.scala`) is a `java.lang.reflect.Proxy`; a native image
-  would need that proxy registered.
+  pull can read ahead on its connection, and the end of input cancels it (logged with status 499). What a client sends
+  meanwhile is kept (at most 256 KiB) and handed to Ember unchanged. The wrapper (`http/Connections.scala`) is a
+  `java.lang.reflect.Proxy`; a native image would need that proxy registered.
+- **The request log**: one JSON line per request (route, status, duration, and the account id and credential id of a
+  request that succeeded); never a credential, a message body or exception text.
 
-## Known limits of the pilot
+## Known limits
 
-- A request id is replayed only while its message exists: the replay window of a post is its room's retention.
+- A pull that was waiting when its participant was detached, or its room archived, is refused at its next wake
+  (design 7.3, step 6). If the same session has attached again before that wake is handled, the request goes on for
+  that session. Nothing more becomes visible by it: it is the same session key and account, and the session's cursor
+  is the same either way.
+- A request id is replayed while its message and the record of the participant that sent it exist. Retention removes a
+  participant that left only after every message it sent has expired, as long as the server's clock does not step
+  backwards between the message and the detach.
 - The in-memory post limiter can miscount by one in rare interleavings around a detach, a rolled-back post or a
   failed commit.
 - A pull that is already waiting learns of a post whose commit answer was lost only at its deadline.
-- `pilot-server.sh run` identifies the PostgreSQL it started by process id.
 - Harness ids are letters only, because the first part of a session key is `[a-z]{1,16}`.
+- A person's display name is the one of its last join; a later change shows after the next join.
+- Without the live socket nothing reports a person's tab, so every person is `Away` and its absence is measured from
+  its join: a person who joined and did not join again within the room's retention is marked as left.
+- `Identity.actor` is computed with the shared account code's rule, copied until the server depends on that code.
+- `pilot-server.sh run` identifies the PostgreSQL it started by process id.
+
+## For the accounts unit
+
+- Callers come through the port `http.Callers` (`identify(request): IO[Caller]`), before a byte of the body is read.
+  `Callers.bearer(auth)` over the configured tokens of `auth/Auth.scala` is its only implementation and the only source
+  of callers; the account unit replaces it with one that knows issued tokens and browser sessions (credential kind
+  `BrowserSession`, credential id `session-<uuid>`), the Host, Origin and actor checks, and the re-check of authority
+  after a pull's waits. The service decides by `Caller.credential` which routes a caller may use and by
+  `Caller.administrator` (the account's flag on a browser session only) what an administrator may do; it reads no
+  account data of its own. `Caller.displayName` becomes a person's display name at each `join`.
+- `Identity.actor` is computed by `auth/Actor.scala`, a copy of the shared account code's rule
+  (`ponygirls.auth.AccountJson.actor`); replace it with the shared function once the server depends on that code.
+- `application.PersonPresence.shows(caller, room)` is how the live socket reports that a visible tab of a person shows
+  a room; nothing calls it yet, so every person is `Away`.
+- `application.CommitListener.committed(room, head)` is called after every commit that changes a room; `Main` passes
+  `CommitListener.none`. The live hints plug in there.
+- The table `declared_ids` (design 4.3) exists in the schema and is not used yet. The `auth` block of the
+  configuration and `scripts/pilot-server.sh` are the pilot's and go with this unit's replacement.
 
 ## Tests
+
+On the product branch the suites run inside the owned PostgreSQL fixture, as a role without superuser rights, and the
+result that counts is the verify target:
+
+```bash
+scripts/verify blabber        # nix build .#verify-blabber: blabber-jvm, ponygirls-blabber, shared-jvm, account-web-browser
+nix build .#checks.x86_64-linux.blabber-jvm
+```
+
+The check `blabber-jvm` first asserts the runner's refusals, then runs `blabber/scripts/test-postgres.sh` under
+`nix/tests/with-owned-postgres.py`, which provisions the database `blabber` for its own role and names it in
+`PONYGIRLS_TEST_DATABASE_BLABBER`. The runner binds itself to that fixture: it refuses (exit 2, before sbt starts) a
+run outside a marked fixture root, a descriptor that does not name the fixture's own `blabber` database as its
+`provider.json` records it, a password file outside the fixture root, a cluster that is not running on the recorded
+port, and any database named through `BLABBER_TEST_JDBC`, `BLABBER_TEST_DB_USER` or `BLABBER_TEST_DB_PASSWORD_FILE`.
+Inner loop on the host, from the repository root inside `nix develop .#backend`:
+
+```bash
+"$(nix build --no-link --print-out-paths .#service-test-fixture-tools)/bin/with-service-postgres" bash blabber/scripts/test-postgres.sh
+```
+
+On this unit's branch the runner is still the pilot's, which creates a throwaway cluster of its own:
 
 ```bash
 nix develop .#backend --command blabber/scripts/test-postgres.sh
 ```
 
 One behavioural contract (`server/src/test/scala/blabber/application/*Contract.scala`) runs against the hand-written
-in-memory store and against PostgreSQL; `PostgresSemanticsSuite` holds what only PostgreSQL can show (row locks,
-commit order, races, schema refusals, the two admissions); the HTTP suites run the real routes on the in-memory
-store, once behind an Ember listener built as `Main` builds it. Time is injected (`ManualTime`): no case waits for a limit, a presence window or a retention period.
+in-memory store and against PostgreSQL, with callers of both credential kinds; `PostgresSemanticsSuite` holds what only
+PostgreSQL can show (row locks, commit order, races of posts, says, topics, archives and read marks, schema refusals, the
+two admissions); the HTTP suites run the real routes on the in-memory store, once behind an Ember listener built as
+`Main` builds it, with a test stand-in for browser sessions in place of the account layer. Time is injected (`ManualTime`): no case waits for a limit, a presence window or a retention period.
 The script gates the JUnit XML with `scripts/junit-gate.py` and prints the counts of the whole run, of the suites on
 PostgreSQL (class names containing `Postgres`) and of the others. Without the script's database environment the
 PostgreSQL suites fail; they never skip.

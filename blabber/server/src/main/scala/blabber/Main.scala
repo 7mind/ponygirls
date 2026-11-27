@@ -1,9 +1,9 @@
 package blabber
 
-import blabber.application.{ChatService, PostLimiter, RoomSignals, Sweeper, TimeSource}
+import blabber.application.{ChatService, CommitListener, PostLimiter, RoomSignals, Sweeper, TimeSource}
 import blabber.auth.Auth
 import blabber.domain.ConfigFault
-import blabber.http.{Connections, Http}
+import blabber.http.{Callers, Connections, Http}
 import blabber.storage.{Migrations, PostgresChatStore}
 import cats.effect.{ExitCode, IO, IOApp}
 import cats.syntax.all.*
@@ -66,8 +66,8 @@ object Main extends IOApp {
       // Requests through the request admission; retention through the background admission of the same pool.
       make[ChatService].fromValue(new ChatService(new PostgresChatStore(database), new PostgresChatStore(database.background), signals,
         new PostLimiter(config.limits.postsPerMinute, Duration.ofMillis(config.limits.duplicateWindow.toMillis), PostLimiter.Capacity),
-        time, config.limits, config.presenceWindow, config.retention.defaultDays))
-      make[Http].from((service: ChatService) => new Http(auth, service, connections, Http.maxRequestBytes(config.limits), IO.println(_)))
+        time, config.limits, config.presenceWindow, config.retention.defaultDays, config.administrators.othersDirect, CommitListener.none, notice))
+      make[Http].from((service: ChatService) => new Http(Callers.bearer(auth), service, connections, Http.maxRequestBytes(config.limits), IO.println(_)))
       make[Sweeper].from((service: ChatService) => new Sweeper(service, time, config.retention.sweepInterval, notice))
       make[Services]
     }
