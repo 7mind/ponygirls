@@ -5,7 +5,7 @@ import { chmodSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
-  decodeTokenFile, ENDPOINT_CARRIES_CREDENTIAL, endpointCarriesToken, normalizeEndpoint, parseDefaults, readToken, readTokenFile, requireUsableCredential, resolveConnection,
+  decodeTokenFile, ENDPOINT_CARRIES_CREDENTIAL, TOKEN_PATH_CARRIES_CREDENTIAL, endpointCarriesToken, normalizeEndpoint, parseDefaults, readToken, readTokenFile, requireUsableCredential, resolveConnection,
   SettingsError, type Credential, type SettingsResolution,
 } from "../src/settings.ts";
 
@@ -207,6 +207,15 @@ test("an endpoint that carries the credential is refused, literal or from the fi
   const unreadable = requireUsableCredential(ready("https://blabber.example", file), () => { throw new SettingsError("invalid-credential", "the token file cannot be opened"); });
   assert.deepEqual(unreadable, { kind: "error", code: "invalid-credential", detail: "the token file cannot be opened" });
   assert.deepEqual(requireUsableCredential({ kind: "unconfigured" }, fromFile), { kind: "unconfigured" });
+});
+
+test("a token file whose path carries the token is refused like such an endpoint, and the error repeats neither", () => {
+  const ready = (path: string): SettingsResolution => ({ kind: "ready", connection: { endpoint: "https://blabber.example", credential: { kind: "file", path } } });
+  for (const path of [`/run/secrets/${TOKEN}`, `/run/${TOKEN.slice(0, 20)}/${TOKEN.slice(20)}.token`, `/run/secrets/${TOKEN.toLowerCase()}`]) {
+    assert.deepEqual(requireUsableCredential(ready(path), () => TOKEN), { kind: "error", code: "invalid-credential", detail: TOKEN_PATH_CARRIES_CREDENTIAL }, path);
+  }
+  assert.doesNotMatch(TOKEN_PATH_CARRIES_CREDENTIAL, new RegExp(`${TOKEN}|/run`));
+  assert.deepEqual(requireUsableCredential(ready("/run/secrets/blabber-token"), () => TOKEN), ready("/run/secrets/blabber-token"));
 });
 
 test("an endpoint whose path holds a percent sign is refused as invalid before the credential is read, and the error repeats neither", () => {

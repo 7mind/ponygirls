@@ -798,20 +798,20 @@
             pkgs.runCommandLocal "haystack-run-test"
               { nativeBuildInputs = [ pkgs.coreutils pkgs.ripgrep ]; }
               ''
-                ! ${goodRun}/bin/haystack-run > no-command.out 2> no-command.err
+                if ${goodRun}/bin/haystack-run > no-command.out 2> no-command.err; then echo 'unexpected: haystack-run without a command succeeded' >&2; exit 1; fi
                 test ! -s no-command.out
-                ! grep -q "${good43}" no-command.err
+                if grep -q "${good43}" no-command.err; then echo 'unexpected: the token in the stderr of haystack-run without a command' >&2; exit 1; fi
                 ${goodRun}/bin/haystack-run true
                 ${goodRun}/bin/haystack-run sh -c 'test "$HAYSTACK_TOKEN" = "${good43}"'
                 ${lfRun}/bin/haystack-run sh -c 'test "$HAYSTACK_TOKEN" = "${good43}"'
-                ! ${badRun}/bin/haystack-run true
-                ! ${missingRun}/bin/haystack-run true
+                if ${badRun}/bin/haystack-run true; then echo 'unexpected: haystack-run accepted a malformed token file' >&2; exit 1; fi
+                if ${missingRun}/bin/haystack-run true; then echo 'unexpected: haystack-run accepted a missing token file' >&2; exit 1; fi
                 HAYSTACK_TOKEN="${good43}" ${missingRun}/bin/haystack-run true
                 HAYSTACK_TOKEN_FILE=${tok44} ${missingRun}/bin/haystack-run true
-                ! env HAYSTACK_TOKEN="${good43}" HAYSTACK_TOKEN_FILE=${tok43} ${goodRun}/bin/haystack-run true
+                if env HAYSTACK_TOKEN="${good43}" HAYSTACK_TOKEN_FILE=${tok43} ${goodRun}/bin/haystack-run true; then echo 'unexpected: haystack-run accepted both HAYSTACK_TOKEN and HAYSTACK_TOKEN_FILE' >&2; exit 1; fi
                 # The wrapper embeds the token FILE path, never its content.
                 ${goodRun}/bin/haystack-run sh -c 'echo "$HAYSTACK_TOKEN"' | grep -q "${good43}"
-                ! rg -q "${good43}" ${goodRun}
+                if rg -q "${good43}" ${goodRun}; then echo 'unexpected: the token content in the haystack-run package' >&2; exit 1; fi
                 touch $out
               '';
           pi-codegraph-wiring = import ./nix/lib/pi-codegraph-test.nix { inherit pkgs; };
@@ -875,6 +875,13 @@
           '';
           subagents-policy-shape = subagentsPolicyShapeCheck;
           tokemon = self.packages.${system}.tokemon;
+          ponygirls-yolo-badge = pkgs.runCommand "ponygirls-yolo-badge-test" {
+            nativeBuildInputs = [ pkgs.nodejs ];
+            PI_SDK_ROOT = "${self.packages.${system}.pi-coding-agent}/lib/node_modules/pi-monorepo";
+          } ''
+            node --test ${self.packages.${system}.ponygirls-pi-extensions}/ponygirls-yolo-badge.test.mjs
+            touch $out
+          '';
           ponygirls-quirk-kimi-401-retry = pkgs.runCommand "ponygirls-quirk-kimi-401-retry-test" {
             nativeBuildInputs = [ pkgs.bun ];
           } ''
@@ -1139,8 +1146,11 @@
             node --test tests/*.test.ts tests/*.test.mjs
             touch $out
           '';
-          # The Blabber extension: type check, then its Node suites (in-memory service on a manual clock;
-          # the HTTP client is exercised against that service behind a loopback listener).
+          # The Blabber extension: type check, then its Node suites (the in-memory service of the shared client
+          # contract suite on a manual clock; the suite itself with the extension's HTTP client against that service
+          # behind its loopback bridge). The suite is imported by its path in the repository, so both trees keep
+          # their places: the extension under nix/pkg/pi-extensions, the suite under blabber/contract-suite, which
+          # resolves the generated codecs and the Node type declarations as the check blabber-contract-suite does.
           ponygirls-blabber = pkgs.runCommand "ponygirls-blabber-test" {
             nativeBuildInputs = [ pkgs.nodejs pkgs.typescript pkgs.python3 ];
             PI_BLABBER_SDK_ROOT = "${self.packages.${system}.pi-coding-agent}/lib/node_modules/pi-monorepo";
@@ -1148,9 +1158,15 @@
             PI_TELEMETRY = "0";
           } ''
             export HOME=$TMPDIR
-            cp -r ${./nix/pkg/pi-extensions/ponygirls-blabber} ponygirls-blabber
-            chmod -R u+w ponygirls-blabber
-            cd ponygirls-blabber
+            mkdir -p nix/pkg/pi-extensions blabber
+            cp -r ${./blabber/contract-suite} blabber/contract-suite
+            chmod -R u+w blabber/contract-suite
+            mkdir -p blabber/contract-suite/node_modules/@ponygirls
+            ln -s ${self.packages.${system}.ponygirls-pi-extensions}/node_modules/@ponygirls/blabber-api blabber/contract-suite/node_modules/@ponygirls/blabber-api
+            ln -s "$PI_BLABBER_SDK_ROOT/node_modules/@types" blabber/contract-suite/node_modules/@types
+            cp -r ${./nix/pkg/pi-extensions/ponygirls-blabber} nix/pkg/pi-extensions/ponygirls-blabber
+            chmod -R u+w nix/pkg/pi-extensions/ponygirls-blabber
+            cd nix/pkg/pi-extensions/ponygirls-blabber
             mkdir -p node_modules/@earendil-works node_modules/@ponygirls
             ln -s ${self.packages.${system}.ponygirls-pi-extensions}/node_modules/@ponygirls/blabber-api node_modules/@ponygirls/blabber-api
             ln -s ${self.packages.${system}.ponygirls-pi-ui} node_modules/@ponygirls/pi-ui
@@ -1170,6 +1186,7 @@
             python3 ${./scripts/junit-gate.py} --counts "$out/counts.json" "$out/node"
             exit "$status"
           '';
+          blabber-hm-eval = import ./nix/tests/blabber-hm-eval.nix { inherit pkgs nixpkgs inputs; };
           blabber-contract-suite = import ./nix/tests/blabber-contract-suite.nix { inherit pkgs; piExtensions = self.packages.${system}.ponygirls-pi-extensions; piSdk = self.packages.${system}.pi-coding-agent; };
           ponygirls-tokemon = pkgs.runCommand "ponygirls-tokemon-test" {
             nativeBuildInputs = [ pkgs.nodejs pkgs.typescript pkgs.python3 ];
@@ -1462,7 +1479,8 @@
                 manure-posix-acceptance manure-nixos-eval manure-hm-eval shared-jvm account-web-browser;
             };
             blabber = {
-              inherit (checks) blabber blabber-jvm blabber-native ponygirls-blabber shared-jvm account-web-browser;
+              inherit (checks) blabber blabber-jvm blabber-native blabber-contract-suite blabber-hm-eval ponygirls-blabber shared-jvm
+                account-web-browser;
             };
             crossService = {
               inherit (checks) shared-services-modules service-accounts service-cli-hm shared-postgres shared-postgres-modules

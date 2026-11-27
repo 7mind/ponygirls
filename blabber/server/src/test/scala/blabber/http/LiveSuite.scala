@@ -86,6 +86,7 @@ final class LiveSuite extends ChatSuite {
     } yield ()
   }
 
+  // The live route's refusals carry no reason (ruling R27 lists none for them): the member is present and null.
   check("without a credential the upgrade is switched and closed with 4401; a bearer caller, another origin and an invalid handshake are refused before it") { server =>
     val routes = server.routes
     for {
@@ -94,10 +95,10 @@ final class LiveSuite extends ChatSuite {
       unknown <- server.open(Some("nobody")).map(_.fold(refusal => fail("refused: " + refusal), identity))
       _ <- closesWith(unknown, LiveHub.SignedOut)
       bearer <- server.open(None, Vector("Authorization" -> s"Bearer ${Accounts.Alice}"))
-      _ = assertEquals(bearer, Left(Refusal(403, """{"code":"forbidden","message":"this operation needs a browser session"}""")))
+      _ = assertEquals(bearer, Left(Refusal(403, """{"code":"forbidden","message":"this operation needs a browser session","reason":null}""")))
       tokenOnly <- routes.send(routes.request(Method.GET, "/api/v1/live", Some(Accounts.Root), None))
       _ = assertEquals((tokenOnly.status, tokenOnly.failure.code), (403, "forbidden"))
-      foreignOrigin = """{"code":"forbidden","message":"the live socket needs the service's own origin"}"""
+      foreignOrigin = """{"code":"forbidden","message":"the live socket needs the service's own origin","reason":null}"""
       key = RawWebSocket.key()
       withoutOrigin <- RawWebSocket.open(server.port, "/api/v1/live", key, RawWebSocket.upgrade(key) :+ (TestCallers.SessionHeader -> "alice"))
       foreign <- RawWebSocket.open(server.port, "/api/v1/live", key, RawWebSocket.upgrade(key) ++ Vector("Origin" -> "http://other.test", TestCallers.SessionHeader -> "alice"))
@@ -106,13 +107,13 @@ final class LiveSuite extends ChatSuite {
       _ = List(withoutOrigin, foreign, twice, signedOutForeign).foreach(reply => assertEquals(reply, Left(Refusal(403, foreignOrigin))))
       browser = (request: org.http4s.Request[IO]) => request.putHeaders(Header.Raw(CIString(TestCallers.SessionHeader), "alice"), Header.Raw(CIString("Origin"), TestSessions.Origin))
       plain <- routes.send(browser(routes.request(Method.GET, "/api/v1/live", None, None)))
-      _ = assertEquals((plain.status, plain.body), (400, """{"code":"invalid","message":"websocket upgrade required"}"""))
+      _ = assertEquals((plain.status, plain.body), (400, """{"code":"invalid","message":"websocket upgrade required","reason":null}"""))
       upgrade = (key: String, version: String) => browser(routes.request(Method.GET, "/api/v1/live", None, None)).putHeaders(
         Header.Raw(CIString("Upgrade"), "websocket"), Header.Raw(CIString("Connection"), "keep-alive, Upgrade"), Header.Raw(CIString("Sec-WebSocket-Key"), key),
         Header.Raw(CIString("Sec-WebSocket-Version"), version))
       badKey <- routes.send(upgrade("not-a-key", "13"))
       badVersion <- routes.send(upgrade(RawWebSocket.key(), "8"))
-      _ = List(badKey, badVersion).foreach(reply => assertEquals((reply.status, reply.body), (400, """{"code":"invalid","message":"invalid websocket handshake"}""")))
+      _ = List(badKey, badVersion).foreach(reply => assertEquals((reply.status, reply.body), (400, """{"code":"invalid","message":"invalid websocket handshake","reason":null}""")))
       mismatch <- routes.send(upgrade(RawWebSocket.key(), "13").putHeaders(Header.Raw(CIString(Http.VersionHeader), "0.1.0")))
       _ = assertEquals((mismatch.status, mismatch.failure.code), (400, "version-mismatch"))
       posted <- routes.send(browser(routes.request(Method.POST, "/api/v1/live", None, Some("{}"))))

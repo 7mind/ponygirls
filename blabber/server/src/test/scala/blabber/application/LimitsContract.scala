@@ -58,13 +58,13 @@ trait LimitsContract { self: ContractBase =>
     _ <- world.attach(Alice, "pi:a1", "api")
     _ <- world.attach(Bob, "pi:b1", "reviewer")
     _ <- world.post(Alice, "pi:a1", "same words")
-    _ <- expectFault(world.post(Alice, "pi:a1", "same words"), FaultCode.Conflict)
-    _ <- expectFault(world.post(Alice, "pi:a1", "same words", to = Vector("bob/reviewer")), FaultCode.Conflict)
+    _ <- expectRefusal(world.post(Alice, "pi:a1", "same words"), FaultCode.Conflict, FaultReason.DuplicateBody)
+    _ <- expectRefusal(world.post(Alice, "pi:a1", "same words", to = Vector("bob/reviewer")), FaultCode.Conflict, FaultReason.DuplicateBody)
     fromBob <- world.post(Bob, "pi:b1", "same words")
     different <- world.post(Alice, "pi:a1", "same words.")
     _ = assertEquals((fromBob.seq, different.seq), (2, 3))
     _ <- world.time.advance(limits.duplicateWindow - 1.milli)
-    _ <- expectFault(world.post(Alice, "pi:a1", "same words"), FaultCode.Conflict)
+    _ <- expectRefusal(world.post(Alice, "pi:a1", "same words"), FaultCode.Conflict, FaultReason.DuplicateBody)
     _ <- world.time.advance(1.milli)
     again <- world.post(Alice, "pi:a1", "same words")
     _ = assertEquals(again.seq, 4)
@@ -75,7 +75,7 @@ trait LimitsContract { self: ContractBase =>
     World.create(new RefusingStore(world.store, failing), limits.copy(postsPerMinute = 2)).flatMap { limited => for {
       _ <- limited.attach(Alice, "pi:a1", "api")
       _ <- limited.attach(Bob, "pi:b1", "reviewer")
-      _ <- expectFault(limited.post(Alice, "pi:a1", "review this", to = Vector("bob/reviewr")), FaultCode.Invalid)
+      _ <- expectRefusal(limited.post(Alice, "pi:a1", "review this", to = Vector("bob/reviewr")), FaultCode.Invalid, FaultReason.RecipientNotActive)
       _ <- expectFault(limited.post(Alice, "pi:a1", "review this", replyTo = Some(9)), FaultCode.Invalid)
       _ = failing.set(true)
       lost <- limited.post(Alice, "pi:a1", "review this", requestId = "call-7").attempt
@@ -118,13 +118,13 @@ trait LimitsContract { self: ContractBase =>
   checkWith("a room holds participantsPerRoom active participants; an attach beyond that is a conflict until one leaves", limits.copy(participantsPerRoom = 2)) { world => for {
     _ <- world.attach(Alice, "pi:a1", "api")
     _ <- world.attach(Bob, "pi:b1", "reviewer")
-    _ <- expectFault(world.attach(Carol, "pi:c1", "worker"), FaultCode.Conflict)
+    _ <- expectRefusal(world.attach(Carol, "pi:c1", "worker"), FaultCode.Conflict, FaultReason.RoomFull)
     _ <- world.attach(Bob, "pi:b1", "reviewer-2")
     elsewhere <- world.attach(Carol, "pi:c1", "worker", room = "other")
     _ = assertEquals(elsewhere.roster.size, 1)
     _ <- world.detachSession(Alice, "pi:a1")
     _ <- world.attach(Carol, "pi:c1", "worker")
-    _ <- expectFault(world.attach(Alice, "pi:a1", "api"), FaultCode.Conflict)
+    _ <- expectRefusal(world.attach(Alice, "pi:a1", "api"), FaultCode.Conflict, FaultReason.RoomFull)
     roster <- world.service.roster(Root, MainRoom)
     _ = assertEquals(roster.participants.map(v => v.participant.handle.text -> v.presence),
       Vector("bob/reviewer-2" -> Presence.Online, "carol/worker" -> Presence.Online, "alice/api" -> Presence.Left))
@@ -156,7 +156,7 @@ trait LimitsContract { self: ContractBase =>
       _ = failing.set(false)
       still <- failed.participant(Alice, "alice/api")
       _ = assertEquals((still.presence, failed.limiter.participants), (Presence.Online, 1))
-      _ <- expectFault(failed.post(Alice, "pi:a1", "same words"), FaultCode.Conflict)
+      _ <- expectRefusal(failed.post(Alice, "pi:a1", "same words"), FaultCode.Conflict, FaultReason.DuplicateBody)
       _ <- failed.post(Alice, "pi:a1", "other words")
       _ <- expectFault(failed.post(Alice, "pi:a1", "third words"), FaultCode.RateLimited)
     } yield () }
@@ -170,7 +170,7 @@ trait LimitsContract { self: ContractBase =>
       lost <- lossy.post(Alice, "pi:a1", "same words", requestId = "call-1").attempt
       _ = assert(lost.left.exists(_.isInstanceOf[IllegalStateException]), lost.toString)
       _ = failing.set(false)
-      _ <- expectFault(lossy.post(Alice, "pi:a1", "same words", requestId = "call-2"), FaultCode.Conflict)
+      _ <- expectRefusal(lossy.post(Alice, "pi:a1", "same words", requestId = "call-2"), FaultCode.Conflict, FaultReason.DuplicateBody)
       retried <- lossy.post(Alice, "pi:a1", "same words", requestId = "call-1")
       _ = assertEquals((retried.seq, retried.replayed), (1, true))
       _ <- lossy.post(Alice, "pi:a1", "other words")
@@ -189,7 +189,7 @@ trait LimitsContract { self: ContractBase =>
       _ = assert(lost.left.exists(_.isInstanceOf[IllegalStateException]), lost.toString)
       _ = failing.set(false)
       // The outcome was unknown to the service: the body stays counted against another request.
-      _ <- expectFault(failed.post(Alice, "pi:a1", "same words", requestId = "call-2"), FaultCode.Conflict)
+      _ <- expectRefusal(failed.post(Alice, "pi:a1", "same words", requestId = "call-2"), FaultCode.Conflict, FaultReason.DuplicateBody)
       retried <- failed.post(Alice, "pi:a1", "same words", requestId = "call-1")
       _ = assertEquals((retried.seq, retried.replayed), (1, false))
       // One count for both attempts: one more post fits the minute, a third does not.
@@ -223,7 +223,7 @@ trait LimitsContract { self: ContractBase =>
     _ <- world.store.afterNextTransaction(world.attach(Alice, "pi:a1", "api") *> world.post(Alice, "pi:a1", "same words").void)
     _ <- world.detachSession(Alice, "pi:a1")
     _ = assertEquals(world.limiter.participants, 1)
-    _ <- expectFault(world.post(Alice, "pi:a1", "same words"), FaultCode.Conflict)
+    _ <- expectRefusal(world.post(Alice, "pi:a1", "same words"), FaultCode.Conflict, FaultReason.DuplicateBody)
     stored <- world.history(Alice)
     _ = assertEquals(bodies(stored), Vector("before the detach", "same words"))
   } yield () }

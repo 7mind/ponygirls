@@ -1,9 +1,10 @@
 /** Versions, `whoami` through each kind of credential, and the actor that binds a tab to its account. */
 import assert from "node:assert/strict";
+import type { Identity } from "@ponygirls/blabber-api/blabber/api/Identity.js";
 import { JoinRequest } from "@ponygirls/blabber-api/blabber/api/JoinRequest.js";
 import { RosterRequest } from "@ponygirls/blabber-api/blabber/api/RosterRequest.js";
-import { FAILURE_CODE, PROTOCOL_VERSION } from "../client.ts";
-import { agent, type ContractAccount, never, refusedWith, type Scenario } from "./world.ts";
+import { FAILURE_CODE, FAILURE_REASON, PROTOCOL_VERSION } from "../client.ts";
+import { agent, type ContractAccount, never, refusedBecause, refusedWith, type Scenario } from "./world.ts";
 
 export function identityCases(scenario: Scenario): void {
   scenario("versions lists 0.2.0 as the current, the minimum and the only version", [], async (world) => {
@@ -20,6 +21,24 @@ export function identityCases(scenario: Scenario): void {
       const attached = await agent(world, account, room, `as-${account}`);
       assert.equal(attached.owner, identity.userId, "the owner part of a handle is the account id");
     }
+  });
+
+  scenario("whoami reports the limits the service is configured with, the same for every caller and kind of credential", [], async (world, _room, profile) => {
+    const declared = profile.limits;
+    const expected = [declared.bodyBytes, declared.recipients, declared.postsPerMinute, declared.duplicateWindowMs, declared.participantsPerRoom,
+      declared.aboutChars, declared.topicChars, declared.pullMaxLimit, declared.pullMaxWaitMs, declared.historyMaxLimit];
+    const reported = (identity: Identity): number[] => {
+      const limits = identity.limits;
+      return [limits.bodyBytes, limits.recipients, limits.postsPerMinute, limits.duplicateWindowMs, limits.participantsPerRoom, limits.aboutChars,
+        limits.topicChars, limits.pullLimit, limits.pullWaitMs, limits.historyLimit];
+    };
+    for (const account of ["first", "administrator", "service"] as const) assert.deepEqual(reported(await world.token(account).whoami(never)), expected);
+  });
+
+  scenario("whoami with a browser session reports the same limits", ["browsers"], async (world, _room, profile) => {
+    const identity = await (await world.browser().signIn("administrator")).whoami(never);
+    assert.deepEqual(identity.limits.toJSON(), (await world.token("service").whoami(never)).limits.toJSON());
+    assert.equal(identity.limits.bodyBytes, profile.limits.bodyBytes);
   });
 
   scenario("whoami with a browser session: the account's actor, a session credential, and the administrator role for an administrator only", ["browsers"], async (world) => {
@@ -43,8 +62,8 @@ export function identityCases(scenario: Scenario): void {
     const browser = world.browser();
     const stale = await browser.signIn("first");
     const current = await browser.signIn("second");
-    await refusedWith(FAILURE_CODE.conflict, stale.join(new JoinRequest(room, "", undefined), never));
-    await refusedWith(FAILURE_CODE.conflict, stale.rooms(never));
+    await refusedBecause(FAILURE_CODE.conflict, FAILURE_REASON.actorMismatch, stale.join(new JoinRequest(room, "", undefined), never));
+    await refusedBecause(FAILURE_CODE.conflict, FAILURE_REASON.actorMismatch, stale.rooms(never));
     assert.equal((await stale.whoami(never)).userId, (await world.token("second").whoami(never)).userId, "whoami answers for the session the browser holds");
     await refusedWith(FAILURE_CODE.notFound, current.roster(new RosterRequest(room), never));
   });

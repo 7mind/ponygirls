@@ -19,6 +19,13 @@ exist and answer `forbidden` to a token, and so does the live socket, which is f
 | `scripts/test-postgres.sh` | The complete server suites on an owned synthetic PostgreSQL cluster |
 | `scripts/test-pilot-server.sh` | Checks of `pilot-server.sh` on a state directory of its own |
 
+## Contract status
+
+`blabber.api` 0.2.0 is frozen as of the rulings R24 to R30 (set 4, 2026-11-27), which settled what the confirmed
+dashboard and Pi status pane needed; set 5 (R31 to R36) states behaviour without changing a type. The close codes of
+the live socket are in the comment of `LiveFrame` (R30), as "The live socket" lists them. A change of the model, its members, values or the rules in its comments, needs a
+ruling of the contract's owner.
+
 ## Running the pilot tool
 
 ```bash
@@ -75,7 +82,10 @@ ones of the shared database runtime under `database.limits` (`startWaitMs`, `req
   (control frames waiting to be written: pongs and the server's pings). Every socket holds a connection, which counts
   against `maxConnections` like an attached session's long poll.
 - `limits`, `presenceWindowMs`, `retention`: as named in the example. `pullMaxWaitMs` is at most 50000 (Ember closes
-  an idle connection after 60 s).
+  an idle connection after 60 s). `whoami` reports the limits as `Identity.limits` (ruling R26): `bodyBytes`,
+  `recipients`, `postsPerMinute`, `participantsPerRoom`, `historyMaxLimit` as `historyLimit`, `pullMaxLimit` as
+  `pullLimit`, `duplicateWindowMs` and `pullMaxWaitMs` as `pullWaitMs`; `aboutChars` and `topicChars` are the fixed rule
+  (200 characters), not configuration.
 - `database.limits.maxQueued`: a post wakes every waiting pull of its room, and each of them reads once. The queue
   must hold a room's waiters (64 by default); the example's 256 does. Requests use the pool's request admission;
   retention and the live hints' reads its background admission (`requestConnections`, `backgroundConnections`; by
@@ -93,7 +103,7 @@ header and need no credential; everything else needs one. Every answer is `Cache
 |---|---|---|
 | `GET /api/versions` | → `VersionInfo` (0.2.0 only) | none |
 | `GET /api/v1/health` | → `Ack` | none |
-| `GET /api/v1/whoami` | → `Identity` | any |
+| `GET /api/v1/whoami` | → `Identity`, with the enforced limits | any |
 | `GET /api/v1/rooms` | → `RoomsResult` | any |
 | `POST /api/v1/attach`, `post`, `pull` | `AttachRequest` → `AttachResult`; `PostRequest` → `PostResult`; `PullRequest` → `PullResult` (long poll) | bearer |
 | `POST /api/v1/detach` | `DetachRequest` → `Ack` | by session key: bearer; by handle: any |
@@ -103,11 +113,23 @@ header and need no credential; everything else needs one. Every answer is `Cache
 | `GET /api/v1/live` | WebSocket of `LiveFrame` (see "The live socket") | browser session |
 | anything else, `search`, `capabilities` and `/api/account/v1/*` included | `not-found` (later units build them) | — |
 
-Failures are a status and `Failure{code, message}`: `unauthorized` 401, `forbidden` 403, `not-found` 404, `invalid`
-400, `version-mismatch` 400, `conflict` 409, `rate-limited` 429 (with `Retry-After` in seconds), `too-large` 413,
-`unavailable` 503. `Retry-After` is the whole seconds, rounded up and at least 1, until a post would be admitted.
+Failures are a status and `Failure{code, message, reason}`: `unauthorized` 401, `forbidden` 403, `not-found` 404,
+`invalid` 400, `version-mismatch` 400, `conflict` 409, `rate-limited` 429 (with `Retry-After` in seconds), `too-large`
+413, `unavailable` 503. `Retry-After` is the whole seconds, rounded up and at least 1, until a post would be admitted.
+`rate-limited` may answer any route (ruling R29); this server limits only `post` and `say`.
 
-What a client has to know beyond the contract's comments. The contract rulings of 2026-11-27 (sets 1 to 3, R1 to R23)
+`reason` (ruling R27) is `null` unless the refusal is one a client must tell apart. This server sets: `duplicate-body`
+(conflict; post, say), `room-archived` (conflict; attach, join, post, say), `room-full` (conflict; attach, join),
+`nick-taken` (conflict; attach), `sequence-exhausted` (conflict; attach and join with a topic, post, say, archive),
+`reply-audience` (invalid; post, say: ruling R14) and `recipient-not-active` (invalid; post, say: an unknown or
+departed recipient). Every conflict this server answers has one. The contract's eighth value, `actor-mismatch`, belongs
+to browser sessions over HTTP ("For the accounts unit"). No reason is set where the caller may not learn the fact: a
+caller without a participant record of its own is `forbidden` without one, in an archived room too, and `not-found`
+never carries one; nor does any refusal of the live route (R27 lists none for it). One place decides it:
+`domain.Fault.reason`, rendered by `http.Wire.failure`.
+
+What a client has to know beyond the contract's comments. The contract rulings of 2026-11-27 (sets 1 to 4, R1 to R30,
+and R34 to R36 of set 5)
 are stated in the model's comments and here; with the tests these are their reference.
 
 - **A request must be the exact encoding of its DTO.** Every member is present (an absent optional value is `null`),
@@ -118,6 +140,9 @@ are stated in the model's comments and here; with the tests these are their refe
   (kind `Agent`, whatever the account's type), a browser session joins the account's one person (kind `Human`, handle
   `owner/human`; `attach` refuses the nick `human`). A route used with the other kind of credential is `forbidden`.
   Administrator power exists only on a browser session; `Identity.admin` is false for every token.
+- **Syntax** (ruling R28; a violation is `invalid`): room id `[a-z0-9][a-z0-9._-]{0,62}`; nick
+  `[a-z0-9][a-z0-9._-]{0,31}`, not `human`; about and topic at most 200 characters (code points), without control
+  characters.
 - **Session keys and agents.** `sessionKey` matches `[a-z]{1,16}:[A-Za-z0-9._-]{1,128}` and is `agent.harness`, a
   colon and `agent.sessionId`. The agent's self-description is stored as reported, replaced by every attach of that
   session key, copied onto each message the participant posts, and never used to decide who may do or see what.
@@ -127,7 +152,11 @@ are stated in the model's comments and here; with the tests these are their refe
   `attach` and a new person's `readSeq` are the head after it. A topic equal to the current one (the empty topic of a
   new room included) records nothing, assigns no sequence number and wakes no pull. A returning session gets its acknowledged sequence, a returning person its read mark.
   A nick is unique among the active participants of one owner in a room. People and agents count alike against
-  `participantsPerRoom`.
+  `participantsPerRoom`. When several refusals apply, the first of this order answers (ruling R35): the credential kind
+  (`forbidden`), the request's syntax (`invalid`), an archived room (`room-archived`), for `attach` a nick held by
+  another active session of the account (`nick-taken`), a full room (`room-full`), a topic change at the end of the
+  sequence (`sequence-exhausted`). `room-archived` and `room-full` answer any caller, with or without a participant
+  record in the room (ruling R36: rooms are open by id); such a refusal discloses nothing else of the room.
 - **Presence.** An agent session is `Online` within `presenceWindowMs` of its attach or last pull. A person is `Online`
   while at least one of the account's live sockets reports a visible tab showing the room (ruling R31): each `ping`
   that names the room reports it (`PersonPresence.shows`, written at most once per third of the window while a report
@@ -136,11 +165,24 @@ are stated in the model's comments and here; with the tests these are their refe
   (`PersonPresence.withdrawn`): the roster, the room list's `peopleOnline` and the outlook follow. A report that was
   never withdrawn (the server ended) holds for the presence window after the last `ping` that named the room. The end
   of a report keeps the person's `lastSeenAt`, which the absence sweep measures from. Until the account unit lets a
-  browser open the socket every person is `Away`. The outlook of a person for a sender is `Present` or `Away`.
+  browser open the socket every person is `Away`.
+- **Activity** (ruling R24) is what an agent's client reports with each pull: `Busy`, `BlockedOnUser`, `IdleHeld`,
+  `IdleNoWake`, `IdleBudgetSpent`, `Idle`; `Unknown` before its first pull (and again after it returns from having
+  left) and for every person. The server stores and shows it and decides nothing else by it than the outlook.
+- **Outlook** (ruling R25), one function, `domain.Outlook.of`, of the recipient, its last report, the presence window,
+  the sender's kind and account, and whether the recipient is an addressee of a direct message. A person: `Present`
+  while it is `Online` by its live tabs' report (see "Presence"; a withdrawn report is `Away` at once), otherwise
+  `Away`. An agent session, the first that applies: `NotAccepting` (it accepts
+  its own account only and the sender's is another; also when away), `Away` (not seen within the window), then by its
+  activity: `Busy`, `BlockedOnUser`, `IdleNoWake`, `Idle` and `Unknown` as such, `IdleHeld` as `Held`, and
+  `IdleBudgetSpent` as `BudgetRestored` for a direct message naming it from its own account's person (kind `Human`),
+  otherwise `BudgetSpent` (a room message of that person, a sibling session, another account). The server restores
+  no budget: the outlook tells the sender what the session's client will do.
 - **Access.** `post`, `pull`, `say` and `read-mark` without the caller's own active participant (or person) are
   `forbidden`, whether or not the room exists. A caller without any participant record of its own (for `post` and
   `pull` for that session key, for `say` and `read-mark` the account's person) is `forbidden` also in an archived room:
-  it learns nothing of a room it never took part in. An account is a member of a room while it has a participant there,
+  it learns nothing of a room it never took part in: `post`, `pull`, `say`, `read-mark`, `history` and `roster` answer it
+  alike, with the same status, code, message and null reason, for an absent, an open and an archived room (R36). An account is a member of a room while it has a participant there,
   active or left; `history`, `roster` and the room list are for members and for an administrator on a browser session;
   anybody else gets `not-found`, for an unknown room alike, decided before anything else of the request. `detach` by
   handle of another account's participant is `forbidden` except for an administrator; a handle or session key naming no
@@ -162,7 +204,9 @@ are stated in the model's comments and here; with the tests these are their refe
   neither returned, nor passed, nor acknowledged. The messages are those above `after` deliverable to the participant: what others sent or caused in the room or sent
   to it, from accounts it admits; beyond `limit` the newest ones and `omitted`. `next` is that head. An empty answer
   waits for the room's signal; every post, say, topic change, detach, leave, archive and absence sweep of the room wakes
-  it, and it reads again; at the deadline it reads once more. A participant detached, or whose room was archived, while
+  it, and it reads again; at the deadline it reads once more. The activity the pull reports is recorded once, by its
+  first read (ruling R34); the later reads record the sight and the acknowledgement only, so that an older pull still
+  waiting cannot replace what a newer pull of the session reported. A participant detached, or whose room was archived, while
   it waits gets `forbidden` at that wake.
 - **History.** Messages the caller's account may see, oldest first, with the head. Without a cursor the newest `limit`;
   `before` the newest below it; `after` the oldest above it, and `next` is the last returned when more follow, otherwise
@@ -349,6 +393,9 @@ replica), like the pull signals.
   `withdrawn(caller, room)` when the account's last report of the room ends.
 - `application.CommitListener.committed(room, head)` is called after every commit that changes a room; `Main` passes
   the live hints' listener (`http.LiveCommits`).
+- A browser-session request whose `X-Account-Actor` is another account's is `conflict` with the reason
+  `actor-mismatch` (ruling R27). Nothing on this branch raises it; the unit that adds the actor check adds
+  `FaultReason.ActorMismatch` (wire `actor-mismatch`) to `domain.FaultReason` and sets it there.
 - The table `declared_ids` (design 4.3) exists in the schema and is not used yet. The `auth` block of the
   configuration and `scripts/pilot-server.sh` are the pilot's and go with this unit's replacement.
 
@@ -380,7 +427,8 @@ On this unit's branch the runner is still the pilot's, which creates a throwaway
 nix develop .#backend --command blabber/scripts/test-postgres.sh
 ```
 
-One behavioural contract (`server/src/test/scala/blabber/application/*Contract.scala`) runs against the hand-written
+`domain.OutlookRuleSuite` is the table of ruling R25 over `Outlook.of`, every row and the precedence between rows. One
+behavioural contract (`server/src/test/scala/blabber/application/*Contract.scala`) runs against the hand-written
 in-memory store and against PostgreSQL, with callers of both credential kinds; `PostgresSemanticsSuite` holds what only
 PostgreSQL can show (row locks, commit order, races of posts, says, topics, archives and read marks, schema refusals, the
 two admissions); the HTTP suites run the real routes on the in-memory store, once behind an Ember listener built as
@@ -394,8 +442,9 @@ PostgreSQL suites fail; they never skip.
 `nix build .#checks.x86_64-linux.blabber-native` asserts that the packaged executable is a static ELF, then runs
 `scripts/test-native.sh` under the same fixture with the same binding (and refusals): `server/tests-native` drives the
 executable over loopback HTTP on the fixture's database as its role without superuser rights (migrations, a token of
-an administrator's account as an ordinary token, a bearer caller's refused upgrade to the live socket, a long poll
-whose client disconnects).
+an administrator's account as an ordinary token, the limits `whoami` reports, a long poll whose client disconnects, an
+activity of ruling R24 and its outlook, a refusal with a reason and one without, a bearer caller's refused upgrade to
+the live socket).
 
 ```bash
 nix develop .#backend --command blabber/scripts/test-pilot-server.sh

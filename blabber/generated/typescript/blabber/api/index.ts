@@ -17,6 +17,7 @@ export * from './Identity.js';
 export * from './JoinRequest.js';
 export * from './JoinResult.js';
 export * from './LeaveRequest.js';
+export * from './Limits.js';
 export * from './LiveFrame.js';
 export * from './MarkReadRequest.js';
 export * from './MarkReadResult.js';

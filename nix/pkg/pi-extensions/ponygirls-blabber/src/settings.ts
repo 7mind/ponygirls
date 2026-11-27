@@ -207,6 +207,8 @@ export function readToken(credential: Credential): string {
 
 /** Said instead of the endpoint when it carries the credential; repeats neither. */
 export const ENDPOINT_CARRIES_CREDENTIAL = "the endpoint contains the credential; set an endpoint without it and replace the token";
+/** Said instead of the token file's path when it carries the credential; repeats neither. */
+export const TOKEN_PATH_CARRIES_CREDENTIAL = "the token file's path contains the credential; keep the token in a file whose path does not contain it, and replace the token";
 const NOT_TOKEN_CHARACTERS = /[^A-Za-z0-9_-]/g;
 
 /**
@@ -227,9 +229,10 @@ export function endpointCarriesToken(endpoint: string, token: string): boolean {
 }
 
 /**
- * A ready resolution whose token can be read now and is not part of the
- * endpoint; otherwise the error, without the endpoint or the token in it.
- * This runs before the endpoint is shown, requested or recorded.
+ * A ready resolution whose token can be read now and is part of neither the
+ * endpoint nor the token file's path; otherwise the error, without the
+ * endpoint, the path or the token in it. This runs before either is shown,
+ * requested or recorded.
  */
 export function requireUsableCredential(resolution: SettingsResolution, read: (credential: Credential) => string): SettingsResolution {
   if (resolution.kind !== "ready") return resolution;
@@ -241,6 +244,9 @@ export function requireUsableCredential(resolution: SettingsResolution, read: (c
     throw error;
   }
   if (endpointCarriesToken(resolution.connection.endpoint, token)) return { kind: "error", code: SETTINGS_CODE.invalidEndpoint, detail: ENDPOINT_CARRIES_CREDENTIAL };
+  // The path is shown by /blabber; one that carries the token is refused like such an endpoint, by the same comparison.
+  const credential = resolution.connection.credential;
+  if (credential.kind === "file" && endpointCarriesToken(credential.path, token)) return { kind: "error", code: SETTINGS_CODE.invalidCredential, detail: TOKEN_PATH_CARRIES_CREDENTIAL };
   return resolution;
 }
 

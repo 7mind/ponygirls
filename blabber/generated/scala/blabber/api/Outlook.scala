@@ -8,20 +8,28 @@ package blabber.api {
     case object Busy extends Outlook
     case object Idle extends Outlook
     case object IdleNoWake extends Outlook
+    case object BudgetSpent extends Outlook
+    case object BudgetRestored extends Outlook
+    case object Held extends Outlook
     case object BlockedOnUser extends Outlook
     case object Away extends Outlook
     case object NotAccepting extends Outlook
     case object Present extends Outlook
+    case object Unknown extends Outlook
     
     def parse(s: String): Option[Outlook] = {
       s match {
         case "Busy" => Some(Busy)
         case "Idle" => Some(Idle)
         case "IdleNoWake" => Some(IdleNoWake)
+        case "BudgetSpent" => Some(BudgetSpent)
+        case "BudgetRestored" => Some(BudgetRestored)
+        case "Held" => Some(Held)
         case "BlockedOnUser" => Some(BlockedOnUser)
         case "Away" => Some(Away)
         case "NotAccepting" => Some(NotAccepting)
         case "Present" => Some(Present)
+        case "Unknown" => Some(Unknown)
         case _ => None
       }
     }
@@ -30,10 +38,14 @@ package blabber.api {
       Busy,
       Idle,
       IdleNoWake,
+      BudgetSpent,
+      BudgetRestored,
+      Held,
       BlockedOnUser,
       Away,
       NotAccepting,
-      Present
+      Present,
+      Unknown
     ) 
   }
   

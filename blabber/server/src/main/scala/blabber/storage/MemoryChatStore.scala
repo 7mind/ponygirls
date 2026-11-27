@@ -130,9 +130,9 @@ object MemoryChatStore {
       existingRoom(participant.room).lastSeq
     }
     def leave(id: Long, at: Instant): Unit = update(existingParticipant(id).copy(state = ParticipantState.Left, leftAt = Some(at)))
-    def seen(id: Long, after: Int, at: Instant, activity: Activity): Option[Seen] = state.participants.get(id).filter(_.active).map { participant =>
+    def seen(id: Long, after: Int, at: Instant, activity: Option[Activity]): Option[Seen] = state.participants.get(id).filter(_.active).map { participant =>
       val head = existingRoom(participant.room).lastSeq
-      val recorded = participant.copy(ackedSeq = participant.ackedSeq.max(after.min(head)), lastSeenAt = Some(at), activity = activity)
+      val recorded = participant.copy(ackedSeq = participant.ackedSeq.max(after.min(head)), lastSeenAt = Some(at), activity = activity.getOrElse(participant.activity))
       update(recorded)
       Seen(recorded, head)
     }

@@ -2,15 +2,18 @@
  * The client contract of `blabber.api` 0.2.0 as a suite over a world factory, so that the same cases run against the
  * in-memory service, against the HTTP clients in front of it, and against the real server. The clauses are the
  * comments of `blabber/models/current.baboon`, sections 5 and 7 of the design, the pilot's behaviour that 0.2.0 keeps
- * (`blabber/README.md`) and the contract rulings of sets 1 to 3. A refusal is asserted with its code where one of
- * them pins it, and otherwise as one of the contract's codes.
+ * (`blabber/README.md`) and the contract rulings of sets 1 to 4. A refusal is asserted with its code where one of
+ * them pins it, and otherwise as one of the contract's codes; with its code, also with its reason or the absence of
+ * one (ruling R27).
  */
 import { administratorCases } from "./administrator.ts";
 import { agentCases } from "./agents.ts";
 import { archiveCases } from "./archive.ts";
 import { historyCursorCases, pullCursorCases } from "./cursors.ts";
 import { identityCases } from "./identity.ts";
+import { outlookCases } from "./outlooks.ts";
 import { peopleCases } from "./people.ts";
+import { refusalCases } from "./refusals.ts";
 import { replyCases } from "./replies.ts";
 import { retentionCases } from "./retention.ts";
 import { roomListCases } from "./rooms.ts";
@@ -26,6 +29,7 @@ export function blabberClientContract(label: string, profile: WorldProfile, open
   const scenario = scenarios(label, profile, open);
   identityCases(scenario);
   agentCases(scenario);
+  outlookCases(scenario);
   pullCursorCases(scenario);
   historyCursorCases(scenario);
   peopleCases(scenario);
@@ -34,6 +38,7 @@ export function blabberClientContract(label: string, profile: WorldProfile, open
   administratorCases(scenario);
   archiveCases(scenario);
   replyCases(scenario);
+  refusalCases(scenario);
   retentionCases(scenario);
   searchCases(scenario);
   wireCases(scenario);

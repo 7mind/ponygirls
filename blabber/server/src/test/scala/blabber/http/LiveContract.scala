@@ -461,6 +461,56 @@ abstract class LiveContract(adapter: StoreAdapter) extends ChatSuite {
     _ <- presence("alice/human").map(assertEquals(_, Presence.Away))
   } yield () }
 
+  check("the person's last tab goes away: a direct message to the person then answers Away, and the roster and the room list's online count agree") { live =>
+    import live.*
+    for {
+      _ <- world.join(AlicePerson)
+      _ <- world.attach(Bob, "pi:b1", "reviewer")
+      tab <- socket(AlicePerson).allocated
+      _ <- tab._1.receive(ping(Some(MainRoom)))
+      shown <- (world.post(Bob, "pi:b1", "while shown", to = Vector("alice/human")).map(_.recipients), presence("alice/human"),
+        world.entry(Root).map(_.peopleOnline)).tupled
+      _ = assertEquals(shown, (Vector(RecipientOutlook("alice/human", Outlook.Present)), Presence.Online, 1))
+      // The tab closes; no time passes.
+      _ <- tab._2
+      gone <- (world.post(Bob, "pi:b1", "after the tab", to = Vector("alice/human")).map(_.recipients), presence("alice/human"),
+        world.entry(Root).map(_.peopleOnline)).tupled
+      _ = assertEquals(gone, (Vector(RecipientOutlook("alice/human", Outlook.Away)), Presence.Away, 0))
+    } yield ()
+  }
+
+  check("a pull's activity (R34) and a person's report touch only their own rows; the absence sweep measures from the last sight (R22), which a withdrawal keeps") { live =>
+    import live.*
+    for {
+      _ <- world.join(AlicePerson)
+      _ <- world.attach(Bob, "pi:b1", "reviewer")
+      _ <- world.pull(Bob, "pi:b1", after = 0, activity = Activity.IdleBudgetSpent)
+      bobBefore <- world.participant(Root, "bob/reviewer")
+      tab <- socket(AlicePerson).allocated
+      _ <- world.time.advance(1.day)
+      _ <- tab._1.receive(ping(Some(MainRoom)))
+      _ <- world.time.advance(1.day)
+      _ <- tab._1.receive(ping(None))
+      bobAfter <- world.participant(Root, "bob/reviewer")
+      _ = assertEquals((bobAfter.participant.activity, bobAfter.participant.lastSeenAt, bobAfter.participant.reportedAt),
+        (Activity.IdleBudgetSpent, bobBefore.participant.lastSeenAt, None))
+      _ <- world.pull(Bob, "pi:b1", after = 0, activity = Activity.Busy)
+      alice <- world.participant(Root, "alice/human")
+      _ = assertEquals((alice.participant.activity, alice.participant.lastSeenAt, alice.participant.reportedAt), (Activity.Unknown, Some(Start.plusSeconds(86400)), None))
+      // One retention after the last sight (one day after the join), not after the withdrawal, the person is absent.
+      _ <- world.time.advance(RetentionDays.days - 1.day)
+      _ <- world.pull(Bob, "pi:b1", after = 0)
+      _ <- world.service.sweep
+      kept <- presence("alice/human")
+      _ = assertEquals(kept, Presence.Away)
+      _ <- world.time.advance(1.milli)
+      _ <- world.pull(Bob, "pi:b1", after = 0)
+      _ <- world.service.sweep
+      swept <- presence("alice/human")
+      _ = assertEquals(swept, Presence.Left)
+    } yield ()
+  }
+
   check("a report that is never withdrawn ends with the presence window") { live => import live.*; for {
     _ <- world.join(AlicePerson)
     alice <- socket(AlicePerson).allocated.map(_._1)

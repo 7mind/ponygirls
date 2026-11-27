@@ -104,7 +104,7 @@ final class Http(callers: Callers, sessions: LiveSessions, service: ChatService,
   private def dispatch(request: Request[IO], ws: WebSocketBuilder2[IO]): (String, IO[(Response[IO], Option[Caller])]) = request match {
     case GET -> Root / "api" / "versions" => "versions" -> open(api.VersionInfo.codecJson, Wire.versions)
     case GET -> Root / "api" / "v1" / "health" => "health" -> open(api.Ack.codecJson, acknowledged)
-    case GET -> Root / "api" / "v1" / "whoami" => "whoami" -> read(request, api.Identity.codecJson)(caller => IO.pure(Wire.identity(caller)))
+    case GET -> Root / "api" / "v1" / "whoami" => "whoami" -> read(request, api.Identity.codecJson)(caller => IO.pure(Wire.identity(caller, service.limits)))
     case GET -> Root / "api" / "v1" / "live" => "live" -> live(request, ws)
     case GET -> Root / "api" / "v1" / "rooms" =>
       "rooms" -> read(request, api.RoomsResult.codecJson)(caller => service.rooms(caller).map(rooms => api.RoomsResult(rooms.map(Wire.entry).toList)))
@@ -180,8 +180,8 @@ object Http {
 
   /** The request header that names the contract version a client speaks. */
   val VersionHeader = "X-Blabber-Version"
-  private val Unavailable = Fault(FaultCode.Unavailable, "service unavailable", None)
-  private val VersionMismatch = Fault(FaultCode.VersionMismatch, "unsupported API version", None)
+  private val Unavailable = Fault(FaultCode.Unavailable, "service unavailable", None, None)
+  private val VersionMismatch = Fault(FaultCode.VersionMismatch, "unsupported API version", None, None)
   private val TooLarge = Fault.tooLarge("request too large")
   /** Marks the response of an upgrade, whose status the listener writes. */
   private val Upgrade: org.typelevel.vault.Key[Unit] = org.typelevel.vault.Key.newKey[cats.effect.SyncIO, Unit].unsafeRunSync()
@@ -192,7 +192,6 @@ object Http {
   /** The WebSocket version of RFC 6455 and the size of a handshake key (16 bytes, base64). */
   private val WebSocketVersion = "13"
   private val KeyBytes = 16
-
 
   def status(code: FaultCode): Status = code match {
     case FaultCode.Unauthorized => Status.Unauthorized
