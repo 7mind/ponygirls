@@ -72,7 +72,7 @@ By default, `yolo-darwin` refuses to launch from your home directory (`$HOME`) b
 
 Pass arbitrary environment variables into the confined agent:
 
-- `--env KEY=VAL` — Set an environment variable `KEY` to `VAL` inside the sandbox. Repeatable. The `KEY` must be a valid POSIX environment-variable name (starting with a letter or underscore, followed by letters, digits, or underscores). These variables are applied **only** to the agent's exec environment, not to the launcher's own environment or command-line arguments.
+- `--env KEY=VAL` — Set an environment variable `KEY` to `VAL` inside the sandbox. Repeatable. The `KEY` must be a valid POSIX environment-variable name (starting with a letter or underscore, followed by letters, digits, or underscores). A registered runtime token variable (`NAME_TOKEN` or `NAME_TOKEN_FILE` of `validatedSessionVariables`) is refused; set it in yolo's own environment instead. These variables are applied **only** to the agent's exec environment, not to the launcher's own environment or command-line arguments.
 
 Example:
 
@@ -242,6 +242,7 @@ When an agent runs under `yolo-darwin`:
   tmux socket. The shim supports clipboard buffers and, where enabled, the
   fixed read-only window metadata query.
 - **Secret session variables** are read from their configured files into one mode-0600 temporary file, loaded by the child entrypoint without placing secret values in argv, and removed after the session.
+- **Registered runtime tokens** (`validatedSessionVariables`, e.g. `HAYSTACK_TOKEN`, `MANURE_TOKEN_FILE`) are resolved before any host-side helper starts: the caller's `NAME_TOKEN` / `NAME_TOKEN_FILE` and the fallback file reach only the runtime-token helper, then leave the launcher's environment. A token file that resolves into the Nix store is refused. A literal token goes into the mode-0600 file above; a file-mode key is passed as its path with a read-only grant. `--env` cannot set a registered token variable.
 - **Host and sandbox pre-start hooks** run for agent modes only; sandbox hooks run after secrets load and can export environment variables to the agent. Separate shell/cmd hook phases run only for their respective subcommands. All phases filter hooks by `targets` (default `["*"]`) within the phase and by `--disable` tags.
 - **CodeGraph project indexes** are initialized or synchronized before Claude/Codex launch by the same `codegraph`-tagged sandbox pre-start hook as Linux. Pi instead prepares its index asynchronously through its extension when the codegraph MCP server is registered in Pi. `--disable=codegraph` skips both the launcher bootstrap and Pi's automatic setup for one launch; it does not disable the MCP server. Setting `smind.hm.dev.llm.yolo.codegraph = null` removes yolo's package, bootstrap hook, and prompt contribution, not Pi's independent registry-driven integration.
 - **`--env KEY=VAL` pairs** are applied to the agent process **only**, not to the launcher itself, and not visible in the command-line arguments of the spawned process.
