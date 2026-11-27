@@ -127,7 +127,10 @@ final class AccountOrigins(current: () => BlabberAuth) extends LiveSessions {
 /** The guard of a declared user's password login on the account plane (design 4.6): the shared per-address window of
   * `AttemptLimiter` (10 attempts a minute per client address). Blabber's contract requires `Retry-After` on every `429`;
   * the plane adds it only to a dispatcher's reply, so the guard leaves the wait in an attribute of the request that
-  * [[routes]] put there, and [[routes]] writes it on the guard's answer. */
+  * [[routes]] put there, and [[routes]] writes it on the guard's answer. The account protocol requires it on every `503`
+  * too; one the plane raises outside its dispatcher on a route it does not dispatch (the declared login, the account
+  * read, token issue and revocation, sign-out: an unavailable database or a failed reload) gets the dispatcher's
+  * value, `ImperativeAccountApi.UnavailableRetryAfterSeconds`. */
 final class LoginGuard(limiter: AttemptLimiter) {
   import LoginGuard.*
   val admission: LoginAdmission = LoginAdmission.Guarded(r =>
@@ -140,8 +143,11 @@ final class LoginGuard(limiter: AttemptLimiter) {
     case request if plane.routes.isDefinedAt(request) =>
       Ref.of[IO, Option[Duration]](None).flatMap { waited =>
         plane.routes(request.withAttribute(Waited, waited)).flatMap { response =>
-          if (response.status != Status.TooManyRequests || response.headers.get(RetryAfter).nonEmpty) IO.pure(response)
-          else waited.get.map(_.fold(response)(wait => response.putHeaders(Header.Raw(RetryAfter, seconds(wait).toString))))
+          if (response.headers.get(RetryAfter).nonEmpty) IO.pure(response)
+          else if (response.status == Status.TooManyRequests) waited.get.map(_.fold(response)(wait => response.putHeaders(Header.Raw(RetryAfter, seconds(wait).toString))))
+          else if (response.status == Status.ServiceUnavailable)
+            IO.pure(response.putHeaders(Header.Raw(RetryAfter, ponygirls.auth.ImperativeAccountApi.UnavailableRetryAfterSeconds.toString)))
+          else IO.pure(response)
         }
       }
   }
