@@ -126,8 +126,10 @@ final class PostgresRetrieval private[postgres](val namespace: String,val profil
     RetrievalChecks(source.id.nonEmpty && source.version.nonEmpty && source.chunks.size<=100000 && source.chunks.map(_.id).distinct.size==source.chunks.size,"invalid","invalid source projection")
     RetrievalChecks(source.attributes.map(_.key).distinct.size==source.attributes.size,"invalid","duplicate projection attribute")
     val id=key(source.id); val version=key(source.version); val digest=inputDigest(source.chunks); val target=profile.fold("")(_.id)
-    exec(c,"INSERT INTO pony_retrieval_sources(namespace,id,version,input_digest,target_profile,head_generation) VALUES(?,?,?,?,?,?) ON CONFLICT DO NOTHING",ns,id,version,digest,target,UUID.randomUUID().toString)
-    val old=one(c,"SELECT version,input_digest,target_profile,epoch,head_generation,array_to_string(owner_keys,','),head_parked FROM pony_retrieval_sources WHERE namespace=? AND id=? FOR UPDATE",ns,id)(r => (r.getString(1),r.getString(2),r.getString(3),r.getLong(4),r.getString(5),r.getString(6),r.getBoolean(7))).get
+    // Creates or locks the row in one statement: a row deleted (purged) between finding and locking it is inserted afresh.
+    // Assigning the key column takes the FOR UPDATE lock strength of a locking read.
+    val old=one(c,"""INSERT INTO pony_retrieval_sources(namespace,id,version,input_digest,target_profile,head_generation) VALUES(?,?,?,?,?,?)
+      ON CONFLICT(namespace,id) DO UPDATE SET id=EXCLUDED.id RETURNING version,input_digest,target_profile,epoch,head_generation,array_to_string(owner_keys,','),head_parked""",ns,id,version,digest,target,UUID.randomUUID().toString)(r => (r.getString(1),r.getString(2),r.getString(3),r.getLong(4),r.getString(5),r.getString(6),r.getBoolean(7))).get
     val owners=if(controlsIndexing) encodedOwners(source.owners) else ""
     RetrievalChecks(old._1!=version || old._2==digest,"conflict","source version reused with different retrieval content")
     RetrievalChecks(!controlsIndexing || old._1!=version || old._6.isEmpty || old._6==owners,"conflict","source version reused with different indexing owners")
@@ -292,7 +294,10 @@ final class PostgresRetrieval private[postgres](val namespace: String,val profil
     retryAt
   }
   /** Encoded keys are base64url: a comma never occurs in one. */
-  private def principalKeys(principals: Principals): String = principals.values.iterator.map(key).toList.sorted.mkString(",")
+  private def principalKeys(principals: Principals): String = {
+    Principals.check(principals)
+    principals.values.iterator.map(key).toList.sorted.mkString(",")
+  }
   /** The audience matches when it holds any of the query's principals. */
   private def authorization(query: RetrievalQuery): (String,List[Value]) = {
     val attributes=query.filters.map {
@@ -308,6 +313,7 @@ final class PostgresRetrieval private[postgres](val namespace: String,val profil
   }
   private[postgres] def plan(c: Connection,query: RetrievalQuery,vector: Option[List[Double]]): RetrievalPlan = {
     transaction(c)
+    Principals.check(query.principals)
     RetrievalChecks(query.text.length<=2048 && query.offset>=0 && query.limit>=1 && query.filters.size<=PostgresRetrieval.MaxFilters,"invalid","invalid retrieval query")
     val semantic=query.mode!=RetrievalMode.Lexical
     RetrievalChecks(!semantic || query.offset<rankingLimit(query.mode),"invalid","offset exceeds candidate ranking window")
@@ -376,7 +382,7 @@ final class PostgresRetrieval private[postgres](val namespace: String,val profil
   /** Delivery-time reauthorization on a fresh snapshot, including the pinned indexed version's own policy. */
   def visible(c: Connection,query: RetrievalQuery,hit: RetrievalHit): Boolean = visibleSource(c,query,hit.id,Some(hit))
   private def visibleSource(c: Connection,query: RetrievalQuery,id: String,hit: Option[RetrievalHit]): Boolean = {
-    transaction(c); val (scope,args)=authorization(query)
+    transaction(c); Principals.check(query.principals); val (scope,args)=authorization(query)
     def scoped(extra: String,extraArgs: List[Value]): Boolean =
       one(c,s"SELECT 1 FROM pony_retrieval_sources s WHERE $scope AND s.id=?$extra",(args++List[Value](key(id))++extraArgs)*)(_ => true).contains(true)
     if(!controlsIndexing) scoped("",Nil)

@@ -45,6 +45,15 @@ class RetrievalCoreTest extends munit.FunSuite {
     }
     assertEquals(intercept[RetrievalError](Principals.one("")).code,"invalid")
   }
+  test("BA: Principals has no construction path that skips its checks: no mirror, no constructor, no apply, no copy") {
+    assert(compileErrors("summon[scala.deriving.Mirror.ProductOf[Principals]]").nonEmpty)
+    assert(compileErrors("new Principals(Set.empty[String])").nonEmpty)
+    assert(compileErrors("Principals(Set.empty[String])").nonEmpty)
+    assert(compileErrors("Principals.one(\"reader\").copy(values=Set.empty[String])").nonEmpty)
+    assertEquals(Principals.of(Set("a","b")),Principals.of(Set("b","a")))
+    assertEquals(Principals.of(Set("a","b")).hashCode,Principals.of(Set("b","a")).hashCode)
+    assertNotEquals(Principals.one("a"),Principals.one("b"))
+  }
   test("BA: exact binary64 expiry never rounds to microsecond") {
     val x=1000.0000001
     val seconds=EpochSeconds.fromDouble(x)

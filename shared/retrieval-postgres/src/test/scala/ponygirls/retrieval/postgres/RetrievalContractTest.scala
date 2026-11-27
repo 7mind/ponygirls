@@ -216,6 +216,25 @@ class PostgresRetrievalContractTest extends RetrievalContractTest {
       assert(fixture.store.visible(q,"matching")); assert(!fixture.store.visible(q,"excluded"))
     }
   }
+  test("Blackbox-GoodCommunication: the adapter refuses principals that break the invariant at search and at both visible checks") {
+    import ControlledFixtures.*
+    // Only reflection reaches the private constructor; the adapter is the boundary and checks again.
+    def unchecked(values: Set[String]): Principals = {
+      val constructor=classOf[Principals].getDeclaredConstructor(classOf[Set[?]])
+      constructor.setAccessible(true)
+      constructor.newInstance(values)
+    }
+    val fixture=new PgFixture(Some(profile)); val s=source("one","alpha",Set("reader","")); fixture.store.put(s); fixture.store.publishAll()
+    val hit=fixture.store.search(query(RetrievalMode.Semantic)).hits.head
+    List(Set.empty[String],(0 to Principals.Max).map(i => s"label-$i").toSet,Set("reader","")).foreach { values =>
+      List(RetrievalMode.Lexical,RetrievalMode.Semantic,RetrievalMode.Hybrid).foreach { mode =>
+        val q=query(mode).copy(principals=unchecked(values))
+        assertEquals(intercept[RetrievalError](fixture.store.search(q)).code,"invalid",s"$mode ${values.size}")
+        assertEquals(intercept[RetrievalError](fixture.tx(c => fixture.index.visible(c,q,"one"))).code,"invalid")
+        assertEquals(intercept[RetrievalError](fixture.tx(c => fixture.index.visible(c,q,hit))).code,"invalid")
+      }
+    }
+  }
   test("Blackbox-GoodCommunication: nonpositive page limits remain invalid in every mode") {
     import ControlledFixtures.*
     val store=fresh()
