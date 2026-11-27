@@ -1,10 +1,14 @@
 { lib, stdenv, callPackage, zlib, squishLib, service }:
-assert builtins.elem service [ "haystack" "manure" ];
+assert builtins.elem service [ "haystack" "manure" "blabber" ];
 let
   environment = callPackage ../chronicle/sbt-environment.nix { inherit squishLib; };
   sources = callPackage ../chronicle/source.nix { };
   project = "${service}Server";
-  jar = if service == "manure" then "manure/backend/target/manure-server.jar" else "haystack/server/target/haystack-server.jar";
+  jar = {
+    haystack = "haystack/server/target/haystack-server.jar";
+    manure = "manure/backend/target/manure-server.jar";
+    blabber = "blabber/server/target/blabber-server.jar";
+  }.${service};
   bridge = callPackage ../manure/posix.nix { };
 in stdenv.mkDerivation {
   pname = "${service}-native-artifact";

@@ -430,6 +430,7 @@
           ontology-web = pkgs.callPackage ./nix/pkg/ontology/web.nix { };
         } // pkgs.lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux {
           chronicle = self.lib.mkChroniclePackage { inherit pkgs; };
+          blabber = self.lib.mkBlabberPackage { inherit pkgs; };
           rites = self.lib.mkRitesPackage { inherit pkgs; };
           ontology = self.lib.mkOntologyPackage { inherit pkgs; };
           ontology-worker = self.packages.${system}.ontology.worker;
@@ -1330,6 +1331,8 @@
             fixtureTools = self.packages.${system}.service-test-fixture-tools;
           };
           haystack-native = import ./nix/tests/haystack-native.nix { inherit pkgs; haystackPackage = self.packages.${system}.haystack; };
+          blabber = self.packages.${system}.blabber;
+          blabber-native = import ./nix/tests/blabber-native.nix { inherit pkgs; blabberPackage = self.packages.${system}.blabber; };
           chronicle-operations-example = import ./nix/tests/chronicle-operations-example.nix { inherit pkgs nixpkgs inputs; ponygirls = self; };
           readme-hm-server = import ./nix/tests/readme-hm-server.nix { inherit pkgs inputs; ponygirls = self; };
           shared-services-modules = import ./nix/tests/shared-services-modules.nix { inherit pkgs nixpkgs inputs; };
@@ -1456,7 +1459,7 @@
                 manure-posix-acceptance manure-nixos-eval manure-hm-eval shared-jvm account-web-browser;
             };
             blabber = {
-              inherit (checks) blabber-jvm ponygirls-blabber shared-jvm account-web-browser;
+              inherit (checks) blabber blabber-jvm blabber-native ponygirls-blabber shared-jvm account-web-browser;
             };
             crossService = {
               inherit (checks) shared-services-modules service-accounts service-cli-hm shared-postgres shared-postgres-modules
@@ -1498,6 +1501,7 @@
         lib.mkChronicleClientPackage = { pkgs }: pkgs.callPackage ./nix/pkg/chronicle/client.nix { };
         lib.mkManureClientPackage = { pkgs }: pkgs.callPackage ./nix/pkg/manure/client.nix { };
         lib.mkManurePackage = { pkgs }: pkgs.callPackage ./nix/pkg/manure/package.nix { squishLib = inputs.squish.lib; };
+        lib.mkBlabberPackage = { pkgs }: pkgs.callPackage ./nix/pkg/blabber/package.nix { squishLib = inputs.squish.lib; };
         lib.mkChroniclePackage = { pkgs }: pkgs.callPackage ./nix/pkg/chronicle/server.nix { squishLib = inputs.squish.lib; };
         lib.mkOntologyPackage = { pkgs }: pkgs.callPackage ./nix/pkg/ontology/package.nix {
           squishLib = inputs.squish.lib;

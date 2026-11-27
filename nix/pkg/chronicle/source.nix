@@ -88,6 +88,10 @@ in {
   blabberJvmTests = backendSource "blabber-jvm-tests-source" (common ++ shared ++ [ "blabber/generated/scala"
     "blabber/server/src" "blabber/migrations" "blabber/docs/config.example.json" "blabber/scripts/test-postgres.sh"
     "scripts/junit-gate.py" ]);
+  # The native executable: the server's main sources, its generated contract code and the migrations it embeds.
+  blabberServer = backendSource "blabber-native-source" (common ++ shared ++ [ "blabber/generated/scala" "blabber/server/src/main" "blabber/migrations" ]);
+  # The native check's runner and its HTTP driver; the executable comes from the package.
+  blabberNativeTests = backendSource "blabber-native-tests-source" [ "blabber/server/tests-native" "blabber/scripts/test-native.sh" "scripts/junit-gate.py" ];
   manureJvmTests = backendSource "manure-jvm-tests-source" (common ++ shared ++ manureSharedTestFixtures ++ manureServedAssets ++ [
     "manure/generated/scala" "manure/backend/src" "manure/server/src" "manure/migration/schema.sql" "manure/models/fixtures"
     # LegacyFreeCheckSuite runs the retained post-deployment check.
