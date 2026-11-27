@@ -47,6 +47,17 @@ export const FAILURE_CODE = {
   unavailable: "unavailable",
   versionMismatch: "version-mismatch",
 } as const;
+export type FailureCode = (typeof FAILURE_CODE)[keyof typeof FAILURE_CODE];
+
+/** The HTTP status of each failure code (`blabber/README.md`, "API"; design, section 7.1). */
+export const FAILURE_STATUS: Readonly<Record<FailureCode, number>> = {
+  unauthorized: 401, forbidden: 403, "not-found": 404, invalid: 400, conflict: 409, "rate-limited": 429, "too-large": 413, unavailable: 503,
+  "version-mismatch": 400,
+};
+
+export function isFailureCode(code: string): code is FailureCode {
+  return Object.hasOwn(FAILURE_STATUS, code);
+}
 
 /** Codes a client produces itself; they never come from a server. */
 export const CLIENT_CODE = {
@@ -70,13 +81,16 @@ export class BlabberFailure extends Error {
   readonly detail: string;
   /** HTTP status when a response was received. */
   readonly status: number | null;
+  /** `Retry-After` in milliseconds, when the refusal carries one. */
+  readonly retryAfterMs: number | null;
 
-  constructor(code: string, detail: string, status: number | null) {
+  constructor(code: string, detail: string, status: number | null, retryAfterMs: number | null) {
     super(`${code}: ${detail}`);
     this.name = "BlabberFailure";
     this.code = code;
     this.detail = detail;
     this.status = status;
+    this.retryAfterMs = retryAfterMs;
   }
 }
 

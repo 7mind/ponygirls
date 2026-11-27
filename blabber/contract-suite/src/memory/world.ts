@@ -1,11 +1,13 @@
 /**
  * Worlds of the contract suite over the in-memory service: called directly, and through the HTTP clients behind the
- * loopback bridge. Both run on a manual clock, so no case waits for real time.
+ * loopback bridge. Both run on a manual clock, observe the service's waiting pulls, can move a room's head, and have
+ * search; the bridge also gives raw HTTP access. Neither has the live socket.
  */
 import { SearchMode } from "@ponygirls/blabber-api/blabber/api/SearchMode.js";
 import type { OthersDirectPolicy, PersonClient } from "../client.ts";
-import { HttpPersonClient, HttpSessionClient, PLAIN_HTTP_COOKIE } from "../http.ts";
-import type { ContractAccount, ContractWorld } from "../suite/world.ts";
+import { httpPersonClient, httpSessionClient, PLAIN_HTTP_COOKIE } from "../http.ts";
+import { PRODUCTION_LIMITS } from "../limits.ts";
+import type { ContractAccount, ContractWorld, PersonAccount, PullObserver, WorldProfile } from "../suite/world.ts";
 import { openHttpBridge } from "./bridge.ts";
 import { ManualScheduler, settle, TEST_EPOCH_MS } from "./clock.ts";
 import { type MemoryAccount, MemoryBlabber } from "./service.ts";
@@ -13,29 +15,50 @@ import { type MemoryAccount, MemoryBlabber } from "./service.ts";
 const ACCOUNTS: Readonly<Record<ContractAccount, MemoryAccount>> = {
   first: { id: "alice", type: "human", displayName: "Alice", admin: false },
   second: { id: "bob", type: "human", displayName: "Bob", admin: false },
-  third: { id: "carol", type: "agent", displayName: "Carol's automation", admin: false },
+  third: { id: "carol", type: "human", displayName: "Carol", admin: false },
   administrator: { id: "operator", type: "human", displayName: "Operator", admin: true },
+  service: { id: "ci", type: "agent", displayName: "CI service", admin: false },
 };
-const CONTRACT_ACCOUNTS: readonly ContractAccount[] = ["first", "second", "third", "administrator"];
-/** Event-loop turns `waiting` lets pass before it declares that the long polls never arrived. */
-const WAITING_TURNS = 10_000;
+const CONTRACT_ACCOUNTS: readonly ContractAccount[] = ["first", "second", "third", "administrator", "service"];
+/** Event-loop turns `armed` and `drained` let pass before they declare that the expected long polls never came or went. */
+const ARMING_TURNS = 10_000;
 
-/** The service of a contract world: four accounts, no embedding endpoint, direct messages indexed by words. */
-export function contractService(scheduler: ManualScheduler, othersDirect: OthersDirectPolicy): MemoryBlabber {
+export function memoryProfile(othersDirect: OthersDirectPolicy): WorldProfile {
+  return {
+    controlsTime: true, observesPulls: true, othersDirect, searchBuilt: true, liveSocket: false, rawHttp: false, setsHeads: true,
+    limits: PRODUCTION_LIMITS,
+  };
+}
+
+export function bridgeProfile(othersDirect: OthersDirectPolicy): WorldProfile {
+  return { ...memoryProfile(othersDirect), rawHttp: true };
+}
+
+/** The service of a contract world: five accounts, no embedding endpoint, direct messages indexed by words. */
+export function contractService(scheduler: ManualScheduler, profile: WorldProfile): MemoryBlabber {
   return new MemoryBlabber(scheduler, {
     accounts: CONTRACT_ACCOUNTS.map((account) => ACCOUNTS[account]),
-    othersDirect,
+    othersDirect: profile.othersDirect,
     modes: [SearchMode.Lexical],
     directModes: [SearchMode.Lexical],
+    limits: profile.limits,
   });
 }
 
-async function untilWaiting(service: MemoryBlabber, count: number): Promise<void> {
-  for (let turn = 0; turn < WAITING_TURNS; turn++) {
-    if (service.waiting() >= count) return;
+async function until(service: MemoryBlabber, holds: (waiting: number) => boolean, expected: string): Promise<void> {
+  for (let turn = 0; turn < ARMING_TURNS; turn++) {
+    if (holds(service.waiting())) return;
     await settle();
   }
-  throw new Error(`${count} long polls were expected to wait; ${service.waiting()} do`);
+  throw new Error(`${expected} long polls were expected to wait; ${service.waiting()} do`);
+}
+
+function observer(service: MemoryBlabber): PullObserver {
+  return {
+    waiting: () => service.waiting(),
+    armed: (count) => until(service, (waiting) => waiting >= count, `at least ${count}`),
+    drained: () => until(service, (waiting) => waiting === 0, "no"),
+  };
 }
 
 function tokens(service: MemoryBlabber): Record<ContractAccount, string> {
@@ -44,56 +67,75 @@ function tokens(service: MemoryBlabber): Record<ContractAccount, string> {
     second: service.issueToken(ACCOUNTS.second.id),
     third: service.issueToken(ACCOUNTS.third.id),
     administrator: service.issueToken(ACCOUNTS.administrator.id),
+    service: service.issueToken(ACCOUNTS.service.id),
   };
 }
 
 const never = new AbortController().signal;
 
-export async function openMemoryWorld(othersDirect: OthersDirectPolicy): Promise<ContractWorld> {
+export async function openMemoryWorld(profile: WorldProfile): Promise<ContractWorld> {
   const scheduler = new ManualScheduler(TEST_EPOCH_MS);
-  const service = contractService(scheduler, othersDirect);
+  const service = contractService(scheduler, profile);
   const secrets = tokens(service);
   return {
-    othersDirect,
     token: (account) => service.sessionClient(secrets[account]),
     browser: () => {
-      let cookie: string | undefined;
+      let cookie = "";
       return {
-        signIn: async (account): Promise<PersonClient> => {
-          cookie = service.signIn(ACCOUNTS[account].id, cookie);
-          const identity = await service.personClient(() => cookie, undefined).whoami(never);
+        signIn: async (account: PersonAccount): Promise<PersonClient> => {
+          cookie = service.signIn(ACCOUNTS[account].id, cookie === "" ? undefined : cookie);
+          const identity = await service.personClient(() => cookie, "").whoami(never);
           return service.personClient(() => cookie, identity.actor);
         },
       };
     },
-    advance: (ms) => scheduler.advance(ms),
-    waiting: (count) => untilWaiting(service, count),
-    close: async () => {},
+    clock: { advance: (ms) => scheduler.advance(ms) },
+    pulls: observer(service),
+    wire: undefined,
+    heads: { setHead: (room, head) => service.setHead(room, head) },
+    close: async () => service.close(),
   };
 }
 
-export async function openBridgeWorld(othersDirect: OthersDirectPolicy): Promise<ContractWorld> {
+export async function openBridgeWorld(profile: WorldProfile): Promise<ContractWorld> {
   const scheduler = new ManualScheduler(TEST_EPOCH_MS);
-  const service = contractService(scheduler, othersDirect);
+  const service = contractService(scheduler, profile);
   const secrets = tokens(service);
-  const bridge = await openHttpBridge(service, 0);
+  const bridge = await openHttpBridge(service, profile.limits, 0);
   const fetcher: typeof fetch = (input, init) => fetch(input, init);
+  const origin = bridge.origin;
+  const signedIn = async (account: PersonAccount, replacing: string | undefined): Promise<{ session: string; actor: string }> => {
+    const session = service.signIn(ACCOUNTS[account].id, replacing);
+    const identity = await httpPersonClient({ origin, cookie: () => `${PLAIN_HTTP_COOKIE}=${session}`, actor: "", fetch: fetcher }).whoami(never);
+    return { session, actor: identity.actor };
+  };
   return {
-    othersDirect,
-    token: (account) => new HttpSessionClient({ origin: bridge.origin, token: secrets[account], fetch: fetcher }),
+    token: (account) => httpSessionClient({ origin, token: secrets[account], fetch: fetcher }),
     browser: () => {
       let session: string | undefined;
       const cookie = (): string => (session === undefined ? "" : `${PLAIN_HTTP_COOKIE}=${session}`);
       return {
-        signIn: async (account): Promise<PersonClient> => {
-          session = service.signIn(ACCOUNTS[account].id, session);
-          const identity = await new HttpPersonClient({ origin: bridge.origin, cookie, actor: "", fetch: fetcher }).whoami(never);
-          return new HttpPersonClient({ origin: bridge.origin, cookie, actor: identity.actor, fetch: fetcher });
+        signIn: async (account: PersonAccount): Promise<PersonClient> => {
+          const fresh = await signedIn(account, session);
+          session = fresh.session;
+          return httpPersonClient({ origin, cookie, actor: fresh.actor, fetch: fetcher });
         },
       };
     },
-    advance: (ms) => scheduler.advance(ms),
-    waiting: (count) => untilWaiting(service, count),
-    close: () => bridge.close(),
+    clock: { advance: (ms) => scheduler.advance(ms) },
+    pulls: observer(service),
+    wire: {
+      origin,
+      token: (account) => secrets[account],
+      session: async (account) => {
+        const fresh = await signedIn(account, undefined);
+        return { cookie: `${PLAIN_HTTP_COOKIE}=${fresh.session}`, actor: fresh.actor };
+      },
+    },
+    heads: { setHead: (room, head) => service.setHead(room, head) },
+    close: async () => {
+      service.close();
+      await bridge.close();
+    },
   };
 }

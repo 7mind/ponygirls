@@ -1,10 +1,14 @@
 /**
  * A hand-written in-memory Blabber service for contract 0.2.0: a second implementation of the rules of
- * `blabber/models/current.baboon` and of sections 5 and 7 of the design, kept equivalent to the server by the
- * contract suite (`suite/`). It has no index: `search` matches words by substring, which the suite does not assert,
- * and no live socket, so a person is never seen by a heartbeat and is always away.
+ * `blabber/models/current.baboon`, of sections 5 and 7 of the design, of the pilot's behaviour (`blabber/README.md`)
+ * where 0.2.0 keeps it, and of the contract rulings of set 1. The contract suite (`suite/`) keeps it and the server
+ * equivalent.
  *
- * Where the contract names no failure code for a refusal, the code here is this model's choice.
+ * Every operation enters through `invoke`: the credential is checked first, then the request, which is copied
+ * through its codec; the result is copied through its codec too, so nothing a client receives shares state with the
+ * service. Time and timers come from the injected scheduler: presence, the post limits, long polls, retention and
+ * the absence sweep. There is no live socket, so a person is never seen and is always away (ruling R5), and no
+ * index: `search` matches words by substring, which the suite does not assert.
  */
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { Accept } from "@ponygirls/blabber-api/blabber/api/Accept.js";
@@ -48,47 +52,49 @@ import type { SearchRequest } from "@ponygirls/blabber-api/blabber/api/SearchReq
 import { SearchResult } from "@ponygirls/blabber-api/blabber/api/SearchResult.js";
 import { SystemEvent } from "@ponygirls/blabber-api/blabber/api/SystemEvent.js";
 import { VersionInfo } from "@ponygirls/blabber-api/blabber/api/VersionInfo.js";
-import { BlabberFailure, CLIENT_CODE, FAILURE_CODE, type OthersDirectPolicy, PROTOCOL_VERSION, type PersonClient, type SessionClient } from "../client.ts";
+import { BlabberFailure, CLIENT_CODE, FAILURE_CODE, type OthersDirectPolicy, type PersonClient, PROTOCOL_VERSION, type SessionClient } from "../client.ts";
+import { detached, type Operation, OPERATIONS, type RequestOf, type ResultOf } from "../operations.ts";
+import type { ServiceLimits } from "../limits.ts";
 import type { Scheduler } from "./clock.ts";
-
-/** The pilot's limits and the new ones of section 7.6 of the design. */
-export const LIMITS = Object.freeze({
-  bodyBytes: 8 * 1024,
-  recipients: 16,
-  activeParticipants: 64,
-  postsPerWindow: 20,
-  postWindowMs: 60_000,
-  pullLimit: 50,
-  pullWaitMs: 25_000,
-  historyLimit: 100,
-  searchLimit: 50,
-  queryUnits: 2_048,
-  searchRooms: 512,
-  unreadCap: 1_000,
-  presenceWindowMs: 60_000,
-  retentionDays: 30,
-});
 
 /** The fixed text of a mode that cannot be served without an embedding endpoint (design, section 8.5). */
 export const SEMANTIC_NOT_CONFIGURED = "semantic retrieval is not configured; lexical-only capability";
+/** The text of a reply to a direct message that would reach another account (ruling R14). */
+export const REPLY_TO_DIRECT = "a reply to a direct message can only be addressed to its participants";
+/** The text of a refusal by an archived room (design, section 5.5). */
+export const ROOM_ARCHIVED = "room is archived";
 
 const ROOM_ID = /^[a-z0-9][a-z0-9._-]{0,62}$/;
-const NICK = /^[a-z0-9][a-z0-9._-]{0,63}$/;
-const HUMAN_NICK = "human";
+const USER_ID = /^[a-z0-9][a-z0-9._-]{0,31}$/;
+const NICK = /^[a-z0-9][a-z0-9._-]{0,31}$/;
+const SESSION_KEY = /^[a-z]{1,16}:[A-Za-z0-9._-]{1,128}$/;
+const REQUEST_ID = /^[\x20-\x7E]{1,128}$/;
 const ACTOR = /^[0-9a-f]{64}$/;
-/** The server's patterns for the self-reported identification; the first four may also be empty. */
-const AGENT_OPTIONAL: ReadonlyArray<["username" | "hostname" | "model" | "effort", RegExp]> = [
-  ["username", /^[A-Za-z0-9._@-]{1,64}$/], ["hostname", /^[A-Za-z0-9.-]{1,253}$/], ["model", /^[A-Za-z0-9._:/@+-]{1,200}$/], ["effort", /^[a-z0-9-]{1,16}$/],
-];
 const AGENT_HARNESS = /^[a-z0-9-]{1,16}$/;
 const AGENT_SESSION_ID = /^[A-Za-z0-9._-]{1,128}$/;
+/** The patterns of the self-reported identification; these four may be empty. */
+const AGENT_OPTIONAL: ReadonlyArray<["username" | "hostname" | "model" | "effort", RegExp]> = [
+  ["username", /^[A-Za-z0-9._@-]{0,64}$/], ["hostname", /^[A-Za-z0-9.-]{0,253}$/], ["model", /^[A-Za-z0-9._:/@+-]{0,200}$/], ["effort", /^[a-z0-9-]{0,16}$/],
+];
+const CONTROL = /\p{Cc}/u;
+const MAX_TEXT_CHARS = 200;
+const HUMAN_NICK = "human";
 const I32_MAX = 2 ** 31 - 1;
-const TOKEN_BYTES = 32;
+const RATE_WINDOW_MS = 60_000;
+const MS_PER_SECOND = 1_000;
+const MS_PER_DAY = 86_400_000;
+/** How many active handles the refusal of an unknown recipient lists (`ChatService.RosterHint`). */
+const ROSTER_HINT = 16;
+const UNREAD_CAP = 1_000;
+const SEARCH_LIMIT = 50;
+const QUERY_UNITS = 2_048;
+const SEARCH_ROOMS = 512;
 const COUNT_SCOPE = "ExactMatches";
-const ROOM_ARCHIVED = "room is archived";
+const TOKEN_BYTES = 32;
 
 export interface MemoryAccount {
   id: string;
+  /** `human`: a person, who can sign in in a browser. `agent`: a service account with bearer tokens only. */
   type: "human" | "agent";
   displayName: string;
   /** An administrator of this service; the authority exists on a browser session only. */
@@ -101,14 +107,19 @@ export interface MemoryConfig {
   /** `modes` and `directModes` of `capabilities`. */
   modes: readonly SearchMode[];
   directModes: readonly SearchMode[];
+  limits: ServiceLimits;
 }
 
-export type Operation = "versions" | "whoami" | "rooms" | "attach" | "detach" | "post" | "pull" | "join" | "leave" | "say"
-  | "readMark" | "history" | "roster" | "archive" | "search" | "capabilities";
+/** What a request presents. `both`: a bearer token and a session cookie together. */
+export type Credential =
+  | { kind: "none" }
+  | { kind: "both" }
+  | { kind: "bearer"; token: string }
+  | { kind: "cookie"; session: string; actor: string | undefined };
 
 export interface LoggedCall {
   operation: Operation;
-  /** The account of the request; empty for `versions`. */
+  /** The account of the request; empty for `versions` and `health`. */
   account: string;
   request: unknown;
 }
@@ -120,6 +131,7 @@ interface Caller {
 }
 
 interface Member {
+  id: number;
   kind: ParticipantKind;
   owner: string;
   nick: string;
@@ -130,27 +142,37 @@ interface Member {
   accept: Accept;
   active: boolean;
   activity: Activity;
-  /** Epoch milliseconds; a person is seen only by a heartbeat of the live socket, which this service has not. */
+  /** Epoch milliseconds. A person is seen only by a heartbeat of the live socket, which this service has not. */
   lastSeenAt: number | undefined;
+  /** When the participant became active the last time: the absence sweep's reference for a person never seen. */
+  activeSince: number;
+  leftAt: number | undefined;
   /** The acknowledged sequence of an agent; the read mark of a person. */
   mark: number;
-  outcomes: Map<string, PostResult>;
-  sent: { at: number; body: string }[];
 }
 
 interface Stored {
   message: Message;
+  at: number;
   /** The participant that posted the message or caused the event. */
   causedBy: Member | undefined;
-  /** The account that posted the message or caused the event. */
+  /** The account that posted the message or caused the event (`Message.actor`). */
   owner: string;
   recipients: Member[];
+  requestId: string | undefined;
+  outcome: PostResult | undefined;
+}
+
+interface Counted {
+  at: number;
+  body: string;
 }
 
 interface Waiter {
   member: Member;
   after: number;
   limit: number;
+  activity: Activity;
   settle(result: PullResult): void;
   fail(error: BlabberFailure): void;
   timer: unknown;
@@ -159,6 +181,7 @@ interface Waiter {
 interface Room {
   id: string;
   topic: string;
+  retentionDays: number;
   createdBy: string;
   createdAt: string;
   lastSeq: number;
@@ -169,12 +192,40 @@ interface Room {
   waiters: Set<Waiter>;
 }
 
+type Handler<K extends Operation> = (caller: Caller, request: RequestOf<K>, signal: AbortSignal) => ResultOf<K> | Promise<ResultOf<K>>;
+
+/** Routes a bearer token may not use, and routes a browser session may not use (ruling R9). */
+const COOKIE_ONLY: ReadonlySet<Operation> = new Set(["join", "leave", "say", "readMark", "archive", "search", "capabilities"]);
+const BEARER_ONLY: ReadonlySet<Operation> = new Set(["attach", "post", "pull"]);
+const PUBLIC: ReadonlySet<Operation> = new Set(["versions", "health"]);
+
 function failure(code: string, message: string): BlabberFailure {
-  return new BlabberFailure(code, message, null);
+  return new BlabberFailure(code, message, null, null);
+}
+
+function check(condition: boolean, message: string): void {
+  if (!condition) throw failure(FAILURE_CODE.invalid, message);
+}
+
+function plainText(text: string): boolean {
+  return [...text].length <= MAX_TEXT_CHARS && !CONTROL.test(text);
+}
+
+function integerIn(value: number, minimum: number, maximum: number): boolean {
+  return Number.isInteger(value) && value >= minimum && value <= maximum;
 }
 
 function handleOf(member: Member): string {
   return `${member.owner}/${member.nick}`;
+}
+
+function byCodePoint(a: string, b: string): number {
+  return a < b ? -1 : a > b ? 1 : 0;
+}
+
+function validHandle(text: string): boolean {
+  const parts = text.split("/");
+  return parts.length === 2 && USER_ID.test(parts[0]!) && NICK.test(parts[1]!);
 }
 
 /** The public actor value of an account (`shared/service-auth`, `AccountJson.actor`). */
@@ -182,17 +233,18 @@ export function actorOf(accountId: string): string {
   return createHash("sha256").update(`account-actor-v1:${accountId}`, "utf8").digest("hex");
 }
 
-function integerIn(value: number, minimum: number, maximum: number): boolean {
-  return Number.isInteger(value) && value >= minimum && value <= maximum;
-}
-
 export class MemoryBlabber {
   private readonly scheduler: Scheduler;
   private readonly config: MemoryConfig;
+  private readonly limits: ServiceLimits;
   private readonly accounts: Map<string, MemoryAccount>;
   private readonly rooms = new Map<string, Room>();
   private readonly tokens = new Map<string, { account: MemoryAccount; id: string }>();
   private readonly sessions = new Map<string, { account: MemoryAccount; id: string }>();
+  private readonly counted = new Map<Member, Counted[]>();
+  private readonly handlers: { readonly [K in Operation]: Handler<K> };
+  private nextMember = 1;
+  private sweepTimer: unknown;
   /** Consulted before every operation; a returned failure is thrown instead of running it. */
   fault: (operation: Operation, account: string) => BlabberFailure | null = () => null;
   /** Every operation that reached the service, in order. */
@@ -201,7 +253,33 @@ export class MemoryBlabber {
   constructor(scheduler: Scheduler, config: MemoryConfig) {
     this.scheduler = scheduler;
     this.config = config;
+    this.limits = config.limits;
     this.accounts = new Map(config.accounts.map((account) => [account.id, account]));
+    this.handlers = {
+      versions: () => this.versionInfo(),
+      health: () => new Ack(true),
+      whoami: (caller) => this.whoami(caller),
+      rooms: (caller) => this.roomList(caller),
+      capabilities: () => new SearchCapabilities([...this.config.modes], [...this.config.directModes]),
+      attach: (caller, request) => this.attach(caller, request),
+      detach: (caller, request) => this.detach(caller, request),
+      post: (caller, request) => this.post(caller, request),
+      pull: (caller, request, signal) => this.pull(caller, request, signal),
+      join: (caller, request) => this.join(caller, request),
+      leave: (caller, request) => this.leave(caller, request),
+      say: (caller, request) => this.say(caller, request),
+      readMark: (caller, request) => this.readMark(caller, request),
+      history: (caller, request) => this.history(caller, request),
+      roster: (caller, request) => this.roster(caller, request),
+      archive: (caller, request) => this.archive(caller, request),
+      search: (caller, request) => this.search(caller, request),
+    };
+    this.armSweep();
+  }
+
+  /** Stops the sweep timer. Waiting pulls stay as they are. */
+  close(): void {
+    this.scheduler.clearTimeout(this.sweepTimer);
   }
 
   /** A configured bearer token of the account; returns its secret. */
@@ -212,9 +290,13 @@ export class MemoryBlabber {
     return secret;
   }
 
-  /** A password login in a browser: ends the session the browser held (`replacing`) and returns the new one's secret. */
+  /**
+   * A password login in a browser: ends the session the browser held (`replacing`) and returns the new one's secret.
+   * Only a person's account (type `human`) has a login.
+   */
   signIn(accountId: string, replacing: string | undefined): string {
     const account = this.account(accountId);
+    if (account.type !== "human") throw new Error(`account ${accountId} is of type ${account.type} and has no login`);
     if (replacing !== undefined) this.sessions.delete(replacing);
     const secret = randomBytes(TOKEN_BYTES).toString("base64url");
     this.sessions.set(secret, { account, id: `session-${randomUUID()}` });
@@ -228,63 +310,97 @@ export class MemoryBlabber {
     return count;
   }
 
-  sessionClient(token: string): SessionClient {
-    const as = <Q, R>(operation: Operation, work: (caller: Caller, request: Q, signal: AbortSignal) => R | Promise<R>) =>
-      this.entry(operation, () => this.bearer(token), work);
-    return {
-      versions: (signal) => this.versionsCall(signal),
-      whoami: (signal) => as("whoami", (caller) => this.whoami(caller))(undefined, signal),
-      rooms: (signal) => as("rooms", (caller) => this.roomList(caller))(undefined, signal),
-      attach: as("attach", (caller, request: AttachRequest) => this.attach(caller, request)),
-      detach: as("detach", (caller, request: DetachRequest) => this.detach(caller, request)),
-      post: as("post", (caller, request: PostRequest) => this.post(caller, request)),
-      pull: as("pull", (caller, request: PullRequest, signal) => this.pull(caller, request, signal)),
-      history: as("history", (caller, request: HistoryRequest) => this.history(caller, request)),
-      roster: as("roster", (caller, request: RosterRequest) => this.roster(caller, request)),
-    };
+  /** Test fixture: sets the head of an existing room, as if that many messages had been posted. */
+  setHead(roomId: string, head: number): void {
+    const room = this.rooms.get(roomId);
+    if (room === undefined || !integerIn(head, room.lastSeq, I32_MAX)) throw new Error(`cannot set the head of ${roomId} to ${head}`);
+    room.lastSeq = head;
   }
 
   /**
-   * The routes of a browser session. `cookie` is the session the browser holds at the time of each request;
-   * `actor` is the `X-Account-Actor` the tab sends (`undefined`: none).
+   * One operation. The credential is checked first; then `supply` gives the request, which may refuse with
+   * `invalid`; then the rules run. Request and result are copied through their codecs.
    */
-  personClient(cookie: () => string | undefined, actor: string | undefined): PersonClient {
-    const as = <Q, R>(operation: Operation, work: (caller: Caller, request: Q, signal: AbortSignal) => R | Promise<R>) =>
-      this.entry(operation, () => this.browserSession(cookie(), actor, true), work);
-    return {
-      versions: (signal) => this.versionsCall(signal),
-      whoami: (signal) => this.entry("whoami", () => this.browserSession(cookie(), actor, false), (caller) => this.whoami(caller))(undefined, signal),
-      rooms: (signal) => as("rooms", (caller) => this.roomList(caller))(undefined, signal),
-      join: as("join", (caller, request: JoinRequest) => this.join(caller, request)),
-      leave: as("leave", (caller, request: LeaveRequest) => this.leave(caller, request)),
-      say: as("say", (caller, request: SayRequest) => this.say(caller, request)),
-      readMark: as("readMark", (caller, request: MarkReadRequest) => this.readMark(caller, request)),
-      history: as("history", (caller, request: HistoryRequest) => this.history(caller, request)),
-      roster: as("roster", (caller, request: RosterRequest) => this.roster(caller, request)),
-      detach: as("detach", (caller, request: DetachRequest) => this.detach(caller, request)),
-      archive: as("archive", (caller, request: ArchiveRequest) => this.archive(caller, request)),
-      search: as("search", (caller, request: SearchRequest) => this.search(caller, request)),
-      capabilities: (signal) => as("capabilities", () => new SearchCapabilities([...this.config.modes], [...this.config.directModes]))(undefined, signal),
-    };
-  }
-
-  private entry<Q, R>(operation: Operation, authenticate: () => Caller, work: (caller: Caller, request: Q, signal: AbortSignal) => R | Promise<R>) {
-    return async (request: Q, signal: AbortSignal): Promise<R> => {
-      if (signal.aborted) throw failure(CLIENT_CODE.aborted, "the request was cancelled");
-      const caller = authenticate();
-      this.log.push({ operation, account: caller.account.id, request });
-      const injected = this.fault(operation, caller.account.id);
-      if (injected !== null) throw injected;
-      return work(caller, request, signal);
-    };
-  }
-
-  private async versionsCall(signal: AbortSignal): Promise<VersionInfo> {
+  async invoke<K extends Operation>(operation: K, credential: Credential, supply: () => RequestOf<K>, signal: AbortSignal): Promise<ResultOf<K>> {
     if (signal.aborted) throw failure(CLIENT_CODE.aborted, "the request was cancelled");
-    this.log.push({ operation: "versions", account: "", request: undefined });
-    const injected = this.fault("versions", "");
+    const route = OPERATIONS[operation];
+    const caller = this.authenticate(operation, credential);
+    const request = route.request === null ? supply() : detached(route.request, supply());
+    const account = caller === null ? "" : caller.account.id;
+    this.log.push({ operation, account, request });
+    const injected = this.fault(operation, account);
     if (injected !== null) throw injected;
-    return this.versionInfo();
+    const handler: Handler<K> = this.handlers[operation];
+    const result = await handler(caller ?? this.anonymous(), request, signal);
+    return detached(route.result, result);
+  }
+
+  sessionClient(token: string): SessionClient {
+    const credential: Credential = { kind: "bearer", token };
+    const call = <K extends Operation>(operation: K) => (request: RequestOf<K>, signal: AbortSignal) =>
+      this.invoke(operation, credential, () => request, signal);
+    return {
+      versions: (signal) => call("versions")(undefined, signal),
+      whoami: (signal) => call("whoami")(undefined, signal),
+      rooms: (signal) => call("rooms")(undefined, signal),
+      attach: call("attach"),
+      detach: call("detach"),
+      post: call("post"),
+      pull: call("pull"),
+      history: call("history"),
+      roster: call("roster"),
+    };
+  }
+
+  /** The routes of a browser session. `cookie` is the session the browser holds at each request; `actor` the tab's. */
+  personClient(cookie: () => string, actor: string): PersonClient {
+    const call = <K extends Operation>(operation: K) => (request: RequestOf<K>, signal: AbortSignal) =>
+      this.invoke(operation, { kind: "cookie", session: cookie(), actor }, () => request, signal);
+    return {
+      versions: (signal) => call("versions")(undefined, signal),
+      whoami: (signal) => call("whoami")(undefined, signal),
+      rooms: (signal) => call("rooms")(undefined, signal),
+      join: call("join"),
+      leave: call("leave"),
+      say: call("say"),
+      readMark: call("readMark"),
+      history: call("history"),
+      roster: call("roster"),
+      detach: call("detach"),
+      archive: call("archive"),
+      search: call("search"),
+      capabilities: (signal) => call("capabilities")(undefined, signal),
+    };
+  }
+
+  private anonymous(): Caller {
+    return { account: { id: "", type: "human", displayName: "", admin: false }, browser: false, credentialId: "" };
+  }
+
+  private authenticate(operation: Operation, credential: Credential): Caller | null {
+    if (PUBLIC.has(operation)) return null;
+    switch (credential.kind) {
+      case "none":
+        throw failure(FAILURE_CODE.unauthorized, "unauthorized");
+      case "both":
+        throw failure(FAILURE_CODE.unauthorized, "a bearer token and a session cookie together");
+      case "bearer": {
+        const found = this.tokens.get(credential.token);
+        if (found === undefined) throw failure(FAILURE_CODE.unauthorized, "unauthorized");
+        if (COOKIE_ONLY.has(operation)) throw failure(FAILURE_CODE.forbidden, "this route needs a browser session");
+        return { account: found.account, browser: false, credentialId: found.id };
+      }
+      case "cookie": {
+        const found = this.sessions.get(credential.session);
+        if (found === undefined) throw failure(FAILURE_CODE.unauthorized, "unauthorized");
+        if (operation !== "whoami") {
+          if (credential.actor === undefined || !ACTOR.test(credential.actor)) throw failure(FAILURE_CODE.invalid, "X-Account-Actor is missing or malformed");
+          if (credential.actor !== actorOf(found.account.id)) throw failure(FAILURE_CODE.conflict, "the actor is not the signed-in account");
+        }
+        if (BEARER_ONLY.has(operation)) throw failure(FAILURE_CODE.forbidden, "this route needs a bearer token");
+        return { account: found.account, browser: true, credentialId: found.id };
+      }
+    }
   }
 
   private versionInfo(): VersionInfo {
@@ -297,67 +413,47 @@ export class MemoryBlabber {
     return account;
   }
 
-  private bearer(token: string): Caller {
-    const found = this.tokens.get(token);
-    if (found === undefined) throw failure(FAILURE_CODE.unauthorized, "unauthorized");
-    return { account: found.account, browser: false, credentialId: found.id };
-  }
-
-  private browserSession(cookie: string | undefined, actor: string | undefined, acting: boolean): Caller {
-    const found = cookie === undefined ? undefined : this.sessions.get(cookie);
-    if (found === undefined) throw failure(FAILURE_CODE.unauthorized, "unauthorized");
-    if (acting) {
-      if (actor === undefined || !ACTOR.test(actor)) throw failure(FAILURE_CODE.invalid, "X-Account-Actor is missing or malformed");
-      if (actor !== actorOf(found.account.id)) throw failure(FAILURE_CODE.conflict, "the actor is not the signed-in account");
-    }
-    return { account: found.account, browser: true, credentialId: found.id };
-  }
-
   private isAdministrator(caller: Caller): boolean {
     return caller.browser && caller.account.admin;
   }
 
-  private now(): string {
-    return new Date(this.scheduler.now()).toISOString();
+  private iso(at: number): string {
+    return new Date(at).toISOString();
   }
 
   private presence(member: Member): Presence {
     if (!member.active) return Presence.Left;
     const seen = member.lastSeenAt;
-    return seen !== undefined && this.scheduler.now() - seen <= LIMITS.presenceWindowMs ? Presence.Online : Presence.Away;
+    return seen !== undefined && this.scheduler.now() - seen <= this.limits.presenceWindowMs ? Presence.Online : Presence.Away;
   }
 
   private info(room: Room): RoomInfo {
-    return new RoomInfo(room.id, room.topic, LIMITS.retentionDays, room.lastSeq, room.createdBy, room.createdAt, room.archivedAt, room.archivedBy);
+    return new RoomInfo(room.id, room.topic, room.retentionDays, room.lastSeq, room.createdBy, room.createdAt, room.archivedAt, room.archivedBy);
   }
 
   private view(member: Member): Participant {
     const agent = member.kind === ParticipantKind.Agent;
     const displayName = agent ? "" : this.account(member.owner).displayName;
-    const lastSeenAt = member.lastSeenAt === undefined ? undefined : new Date(member.lastSeenAt).toISOString();
+    const lastSeenAt = member.lastSeenAt === undefined ? undefined : this.iso(member.lastSeenAt);
     return new Participant(handleOf(member), member.owner, member.nick, member.kind, displayName, member.agent, member.about,
       this.presence(member), member.activity, member.accept, lastSeenAt, agent ? member.mark : undefined);
   }
 
-  private activeRoster(room: Room): Participant[] {
-    return room.members.filter((member) => member.active).map((member) => this.view(member));
+  /** Active participants first, then by handle; participants that left by the same order (as the pilot). */
+  private roster_(room: Room): Participant[] {
+    return [...room.members]
+      .sort((a, b) => Number(!a.active) - Number(!b.active) || byCodePoint(a.owner, b.owner) || byCodePoint(a.nick, b.nick) || a.id - b.id)
+      .map((member) => this.view(member));
   }
 
   private isMember(room: Room, account: string): boolean {
     return room.members.some((member) => member.owner === account);
   }
 
-  /** The room, when the caller may read it; otherwise `not-found`, as if it did not exist. */
+  /** The room, when the caller may read it; otherwise `not-found`, as if it did not exist (ruling R8). */
   private readable(caller: Caller, id: string): Room {
     const room = this.rooms.get(id);
     if (room === undefined || !(this.isMember(room, caller.account.id) || this.isAdministrator(caller))) throw failure(FAILURE_CODE.notFound, "no such room");
-    return room;
-  }
-
-  /** The room, when the caller's account is a member. */
-  private memberRoom(caller: Caller, id: string): Room {
-    const room = this.rooms.get(id);
-    if (room === undefined || !this.isMember(room, caller.account.id)) throw failure(FAILURE_CODE.notFound, "no such room");
     return room;
   }
 
@@ -367,14 +463,14 @@ export class MemoryBlabber {
 
   /** Section 5.6 for an account that may read the room: room messages, direct ones it is a party to, and others' when asked. */
   private visible(stored: Stored, account: string, othersDirect: boolean): boolean {
-    if (stored.message.to.length === 0) return true;
+    if (stored.recipients.length === 0) return true;
     if (stored.owner === account || stored.recipients.some((recipient) => recipient.owner === account)) return true;
     return othersDirect;
   }
 
   private deliverable(stored: Stored, member: Member): boolean {
     if (stored.causedBy === member) return false;
-    if (stored.message.to.length > 0 && !stored.recipients.includes(member)) return false;
+    if (stored.recipients.length > 0 && !stored.recipients.includes(member)) return false;
     return member.accept === Accept.Room || stored.owner === member.owner;
   }
 
@@ -387,36 +483,62 @@ export class MemoryBlabber {
   }
 
   private openRoom(id: string, creator: string): Room {
-    if (!ROOM_ID.test(id)) throw failure(FAILURE_CODE.invalid, "the room id is malformed");
     let room = this.rooms.get(id);
     if (room === undefined) {
-      room = { id, topic: "", createdBy: creator, createdAt: this.now(), lastSeq: 0, archivedAt: undefined, archivedBy: undefined, members: [], messages: [], waiters: new Set() };
+      room = {
+        id, topic: "", retentionDays: this.limits.retentionDays, createdBy: creator, createdAt: this.iso(this.scheduler.now()), lastSeq: 0,
+        archivedAt: undefined, archivedBy: undefined, members: [], messages: [], waiters: new Set(),
+      };
       this.rooms.set(id, room);
     }
     return room;
   }
 
-  private admit(room: Room, member: Member | undefined): void {
+  private requireCapacity(room: Room): void {
+    if (room.lastSeq >= I32_MAX) throw failure(FAILURE_CODE.conflict, "room sequence is exhausted");
+  }
+
+  private requireRoomFor(room: Room, member: Member | undefined): void {
     if (room.archivedAt !== undefined) throw failure(FAILURE_CODE.conflict, ROOM_ARCHIVED);
-    if ((member === undefined || !member.active) && room.members.filter((candidate) => candidate.active).length >= LIMITS.activeParticipants) {
-      throw failure(FAILURE_CODE.conflict, "the room is full");
+    if ((member === undefined || !member.active) && room.members.filter((candidate) => candidate.active).length >= this.limits.participantsPerRoom) {
+      throw failure(FAILURE_CODE.conflict, `room has ${this.limits.participantsPerRoom} active participants`);
     }
   }
 
+  /** Appends a message at the head; the caller checked the capacity before it changed anything. */
   private append(room: Room, kind: MessageKind, causedBy: Member | undefined, owner: string, event: SystemEvent | undefined,
     recipients: Member[], body: string, replyTo: number | undefined): Stored {
-    if (room.lastSeq >= I32_MAX) throw failure(FAILURE_CODE.conflict, "the room's sequence is exhausted");
+    if (room.lastSeq >= I32_MAX) throw new Error("append beyond the sequence bound: the capacity was not checked");
     room.lastSeq += 1;
+    const at = this.scheduler.now();
     // The sender's identification as it is now; a later attach does not change messages already posted.
     const message = new Message(room.id, room.lastSeq, kind, owner, causedBy === undefined ? undefined : handleOf(causedBy), causedBy?.kind,
-      causedBy?.agent, event, recipients.map(handleOf), body, replyTo, this.now());
-    const stored: Stored = { message, causedBy, owner, recipients };
+      causedBy?.agent, event, recipients.map(handleOf), body, replyTo, this.iso(at));
+    const stored: Stored = { message, at, causedBy, owner, recipients, requestId: undefined, outcome: undefined };
     room.messages.push(stored);
-    for (const waiter of [...room.waiters]) {
-      const answer = this.read(room, waiter.member, waiter.after, waiter.limit);
-      if (answer.messages.length > 0) this.finish(room, waiter, answer);
-    }
+    this.wake(room);
     return stored;
+  }
+
+  /** Every waiting pull of the room reads again; one whose participant left ends with `forbidden`. */
+  private wake(room: Room): void {
+    for (const waiter of [...room.waiters]) {
+      if (!waiter.member.active) {
+        this.end(room, waiter);
+        waiter.fail(failure(FAILURE_CODE.forbidden, "no active participant of this account and session in the room"));
+        continue;
+      }
+      const answer = this.read(room, waiter.member, waiter.after, waiter.limit, waiter.activity);
+      if (answer.messages.length > 0) {
+        this.end(room, waiter);
+        waiter.settle(answer);
+      }
+    }
+  }
+
+  private end(room: Room, waiter: Waiter): void {
+    room.waiters.delete(waiter);
+    this.scheduler.clearTimeout(waiter.timer);
   }
 
   private setTopic(room: Room, member: Member, topic: string): void {
@@ -424,15 +546,12 @@ export class MemoryBlabber {
     this.append(room, MessageKind.System, member, member.owner, SystemEvent.Topic, [], topic, undefined);
   }
 
-  /** The participant becomes Left; a long poll it is waiting in ends with `forbidden`. */
+  /** The participant becomes Left; its post counts are dropped; the room's waiting pulls read again. */
   private depart(room: Room, member: Member): void {
     member.active = false;
-    for (const waiter of [...room.waiters]) {
-      if (waiter.member !== member) continue;
-      room.waiters.delete(waiter);
-      this.scheduler.clearTimeout(waiter.timer);
-      waiter.fail(failure(FAILURE_CODE.forbidden, "this session is not a participant of the room"));
-    }
+    member.leftAt = this.scheduler.now();
+    this.counted.delete(member);
+    this.wake(room);
   }
 
   private whoami(caller: Caller): Identity {
@@ -445,7 +564,7 @@ export class MemoryBlabber {
     const account = caller.account.id;
     const entries = [...this.rooms.values()]
       .filter((room) => this.isMember(room, account) || this.isAdministrator(caller))
-      .sort((a, b) => a.id.localeCompare(b.id))
+      .sort((a, b) => byCodePoint(a.id, b.id))
       .map((room) => {
         const active = room.members.filter((member) => member.active);
         const people = active.filter((member) => member.kind === ParticipantKind.Human);
@@ -453,77 +572,100 @@ export class MemoryBlabber {
         const online = (members: Member[]): number => members.filter((member) => this.presence(member) === Presence.Online).length;
         const visible = room.messages.filter((stored) => this.visible(stored, account, false));
         const person = this.person(room, account);
-        const joined = person !== undefined && person.active;
         let readSeq: number | undefined;
         let unread: number | undefined;
         let unreadDirect: number | undefined;
-        if (joined) {
+        if (person !== undefined && person.active) {
           const pending = visible.filter((stored) => stored.message.kind === MessageKind.Chat && stored.message.seq > person.mark && stored.causedBy !== person);
           readSeq = person.mark;
-          unread = Math.min(pending.length, LIMITS.unreadCap);
-          unreadDirect = Math.min(pending.filter((stored) => stored.recipients.includes(person)).length, LIMITS.unreadCap);
+          unread = Math.min(pending.length, UNREAD_CAP);
+          unreadDirect = Math.min(pending.filter((stored) => stored.recipients.includes(person)).length, UNREAD_CAP);
         }
-        return new RoomEntry(this.info(room), this.isMember(room, account), joined, people.length, agents.length, online(people), online(agents),
+        return new RoomEntry(this.info(room), this.isMember(room, account), readSeq !== undefined, people.length, agents.length, online(people), online(agents),
           visible.at(-1)?.message.createdAt, readSeq, unread, unreadDirect);
       });
     return new RoomsResult(entries);
   }
 
   private attach(caller: Caller, request: AttachRequest): AttachResult {
-    if (!NICK.test(request.nick)) throw failure(FAILURE_CODE.invalid, "the nick is malformed");
-    if (request.nick === HUMAN_NICK) throw failure(FAILURE_CODE.invalid, "the nick human is reserved for people");
     const agent = request.agent;
-    if (!AGENT_HARNESS.test(agent.harness) || !AGENT_SESSION_ID.test(agent.sessionId)) throw failure(FAILURE_CODE.invalid, "agent.harness or agent.sessionId is malformed");
-    if (request.sessionKey !== `${agent.harness}:${agent.sessionId}`) throw failure(FAILURE_CODE.invalid, "sessionKey is not agent.harness, a colon and agent.sessionId");
-    for (const [field, pattern] of AGENT_OPTIONAL) {
-      if (agent[field] !== "" && !pattern.test(agent[field])) throw failure(FAILURE_CODE.invalid, `agent.${field} is malformed`);
-    }
+    check(ROOM_ID.test(request.room), "invalid room id");
+    check(AGENT_HARNESS.test(agent.harness), "invalid agent harness");
+    check(AGENT_SESSION_ID.test(agent.sessionId), "invalid agent sessionId");
+    for (const [field, pattern] of AGENT_OPTIONAL) check(pattern.test(agent[field]), `invalid agent ${field}`);
+    check(SESSION_KEY.test(request.sessionKey), "invalid session key");
+    check(request.sessionKey === `${agent.harness}:${agent.sessionId}`, "sessionKey must be agent.harness, a colon and agent.sessionId");
+    check(NICK.test(request.nick), "invalid nick");
+    check(request.nick !== HUMAN_NICK, "the nick human is reserved for people");
+    check(plainText(request.about), "about must be at most 200 characters without control characters");
+    check(request.topic === undefined || plainText(request.topic), "topic must be at most 200 characters without control characters");
     const owner = caller.account.id;
+    const now = this.scheduler.now();
     const room = this.openRoom(request.room, owner);
-    let member = room.members.find((candidate) => candidate.kind === ParticipantKind.Agent && candidate.owner === owner && candidate.sessionKey === request.sessionKey);
-    this.admit(room, member);
-    if (room.members.some((candidate) => candidate !== member && candidate.owner === owner && candidate.nick === request.nick)) {
-      throw failure(FAILURE_CODE.conflict, "another participant of this account uses the nick in this room");
+    const own = room.members.find((member) => member.kind === ParticipantKind.Agent && member.owner === owner && member.sessionKey === request.sessionKey);
+    this.requireRoomFor(room, own);
+    if (room.members.some((member) => member.active && member !== own && member.owner === owner && member.nick === request.nick)) {
+      throw failure(FAILURE_CODE.conflict, "nick is held by another active session of this account");
     }
-    if (member === undefined) {
+    const topic = request.topic !== undefined && request.topic !== room.topic ? request.topic : undefined;
+    if (topic !== undefined) this.requireCapacity(room);
+    // The cursor of a new participant is the head after its own topic message (ruling R3).
+    const head = room.lastSeq + (topic === undefined ? 0 : 1);
+    let member: Member;
+    if (own === undefined) {
       member = {
-        kind: ParticipantKind.Agent, owner, nick: request.nick, sessionKey: request.sessionKey, agent, about: request.about, accept: request.accept,
-        active: true, activity: Activity.Unknown, lastSeenAt: undefined, mark: room.lastSeq, outcomes: new Map(), sent: [],
+        id: this.nextMember++, kind: ParticipantKind.Agent, owner, nick: request.nick, sessionKey: request.sessionKey, agent, about: request.about,
+        accept: request.accept, active: true, activity: Activity.Unknown, lastSeenAt: now, activeSince: now, leftAt: undefined, mark: head,
       };
       room.members.push(member);
     } else {
+      member = own;
+      if (!member.active) {
+        // A participant that left starts without a reported activity; an active one keeps what its pulls report.
+        member.activity = Activity.Unknown;
+        member.activeSince = now;
+        member.leftAt = undefined;
+      }
       member.nick = request.nick;
       member.agent = agent;
       member.about = request.about;
       member.accept = request.accept;
       member.active = true;
+      member.lastSeenAt = now;
     }
-    member.lastSeenAt = this.scheduler.now();
-    if (request.topic !== undefined) this.setTopic(room, member, request.topic);
-    return new AttachResult(this.info(room), this.view(member), member.mark, this.activeRoster(room));
+    if (topic !== undefined) this.setTopic(room, member, topic);
+    return new AttachResult(this.info(room), this.view(member), own === undefined ? head : member.mark, this.roster_(room));
   }
 
   private detach(caller: Caller, request: DetachRequest): Ack {
-    if ((request.sessionKey === undefined) === (request.handle === undefined)) throw failure(FAILURE_CODE.invalid, "exactly one of sessionKey and handle is required");
-    if (request.sessionKey !== undefined && caller.browser) throw failure(FAILURE_CODE.invalid, "sessionKey needs a bearer token");
-    const room = this.readable(caller, request.room);
+    check(ROOM_ID.test(request.room), "invalid room id");
     const owner = caller.account.id;
-    let target: Member | undefined;
-    if (request.sessionKey !== undefined) {
-      target = room.members.find((member) => member.active && member.kind === ParticipantKind.Agent && member.owner === owner && member.sessionKey === request.sessionKey);
+    let target: (member: Member) => boolean;
+    if (request.sessionKey !== undefined && request.handle === undefined) {
+      const key = request.sessionKey;
+      check(SESSION_KEY.test(key), "invalid session key");
+      if (caller.browser) throw failure(FAILURE_CODE.forbidden, "detach by session key needs a bearer token");
+      target = (member) => member.kind === ParticipantKind.Agent && member.owner === owner && member.sessionKey === key;
+    } else if (request.sessionKey === undefined && request.handle !== undefined) {
+      const handle = request.handle;
+      check(validHandle(handle), "invalid handle");
+      if (handle.split("/")[0] !== owner && !this.isAdministrator(caller)) throw failure(FAILURE_CODE.forbidden, "handle of another account");
+      target = (member) => handleOf(member) === handle;
     } else {
-      target = room.members.find((member) => member.active && handleOf(member) === request.handle);
-      if (target !== undefined && target.owner !== owner && !this.isAdministrator(caller)) throw failure(FAILURE_CODE.forbidden, "the participant is not of this account");
+      throw failure(FAILURE_CODE.invalid, "exactly one of sessionKey and handle is required");
     }
-    if (target === undefined) throw failure(FAILURE_CODE.notFound, "no such active participant");
-    this.depart(room, target);
+    const room = this.rooms.get(request.room);
+    const matching = room === undefined ? [] : room.members.filter(target);
+    if (room === undefined || matching.length === 0) throw failure(FAILURE_CODE.notFound, "no such participant");
+    const leaving = matching.find((member) => member.active);
+    if (leaving !== undefined) this.depart(room, leaving);
     return new Ack(true);
   }
 
   private outlook(sender: Member, recipient: Member): Outlook {
     if (recipient.kind === ParticipantKind.Human) return this.presence(recipient) === Presence.Online ? Outlook.Present : Outlook.Away;
     if (recipient.accept === Accept.Own && recipient.owner !== sender.owner) return Outlook.NotAccepting;
-    if (this.presence(recipient) === Presence.Away) return Outlook.Away;
+    if (this.presence(recipient) !== Presence.Online) return Outlook.Away;
     switch (recipient.activity) {
       case Activity.Busy: return Outlook.Busy;
       case Activity.Idle: return Outlook.Idle;
@@ -533,94 +675,125 @@ export class MemoryBlabber {
     }
   }
 
-  /** `post` and `say`: the stored result first, then the checks of a new message (design, section 5.5). */
+  /** The checks of `post` and `say` that need no state; returns the recipients without repetitions, in their order. */
+  private outgoing(room: string, to: string[], body: string, replyTo: number | undefined, requestId: string): string[] {
+    check(ROOM_ID.test(room), "invalid room id");
+    check(REQUEST_ID.test(requestId), "requestId must be 1 to 128 printable ASCII characters");
+    const bytes = Buffer.byteLength(body, "utf8");
+    check(bytes >= 1 && !body.includes("\u0000"), "body must not be empty or contain NUL");
+    if (bytes > this.limits.bodyBytes) throw failure(FAILURE_CODE.tooLarge, `body exceeds ${this.limits.bodyBytes} bytes`);
+    for (const handle of to) check(validHandle(handle), "invalid recipient handle");
+    const addressed = [...new Set(to)];
+    check(addressed.length <= this.limits.recipients, `at most ${this.limits.recipients} recipients`);
+    check(replyTo === undefined || integerIn(replyTo, 1, I32_MAX), "invalid replyTo");
+    return addressed;
+  }
+
+  /** `post` and `say` after the stateless checks: the stored result first, then a new message (design, section 5.5). */
   private store(room: Room, sender: Member, to: string[], body: string, replyTo: number | undefined, requestId: string): PostResult {
-    if (requestId === "") throw failure(FAILURE_CODE.invalid, "requestId is required");
-    const earlier = sender.outcomes.get(requestId);
-    if (earlier !== undefined) return earlier.with({ replayed: true });
+    const earlier = room.messages.find((stored) => stored.causedBy === sender && stored.requestId === requestId);
+    if (earlier !== undefined && earlier.outcome !== undefined) return earlier.outcome.with({ replayed: true });
     if (room.archivedAt !== undefined) throw failure(FAILURE_CODE.conflict, ROOM_ARCHIVED);
-    if (!sender.active) throw failure(FAILURE_CODE.forbidden, "the sender is not an active participant of the room");
-    if (body === "") throw failure(FAILURE_CODE.invalid, "the body is empty");
-    if (Buffer.byteLength(body, "utf8") > LIMITS.bodyBytes) throw failure(FAILURE_CODE.tooLarge, "the body exceeds 8 KiB");
-    if (to.length > LIMITS.recipients) throw failure(FAILURE_CODE.tooLarge, "more than 16 recipients");
-    if (new Set(to).size !== to.length) throw failure(FAILURE_CODE.invalid, "a recipient is named twice");
-    const recipients: Member[] = [];
-    for (const handle of to) {
-      const recipient = room.members.find((member) => member.active && handleOf(member) === handle);
-      if (recipient === undefined) throw failure(FAILURE_CODE.notFound, `${handle} is not an active participant of the room`);
-      if (recipient === sender) throw failure(FAILURE_CODE.invalid, "a participant cannot address itself");
-      recipients.push(recipient);
-    }
+    if (!sender.active) throw failure(FAILURE_CODE.forbidden, "no active participant of this account and session in the room");
+    const active = room.members.filter((member) => member.active);
+    const others = active.filter((member) => member !== sender);
+    if (to.includes(handleOf(sender))) throw failure(FAILURE_CODE.invalid, "a participant cannot address itself");
+    const recipients = to.map((handle) => {
+      const found = others.find((member) => handleOf(member) === handle);
+      if (found === undefined) {
+        const handles = active.map(handleOf).sort(byCodePoint);
+        const more = handles.length > ROSTER_HINT ? ` and ${handles.length - ROSTER_HINT} more` : "";
+        throw failure(FAILURE_CODE.invalid, `no active participant ${handle}; active: ${handles.slice(0, ROSTER_HINT).join(", ")}${more}`);
+      }
+      return found;
+    });
     if (replyTo !== undefined) {
       const target = room.messages.find((stored) => stored.message.seq === replyTo);
-      if (target === undefined || !this.visible(target, sender.owner, false)) throw failure(FAILURE_CODE.invalid, "replyTo is not a message the sender's account may see");
+      if (target === undefined || !this.visible(target, sender.owner, false)) throw failure(FAILURE_CODE.invalid, "replyTo names no message visible to the sender");
+      // A reply to a direct message reaches no account that did not take part in it (ruling R14).
+      if (target.recipients.length > 0) {
+        const parties = new Set([target.owner, ...target.recipients.map((recipient) => recipient.owner)]);
+        if (recipients.length === 0 || recipients.some((recipient) => !parties.has(recipient.owner))) throw failure(FAILURE_CODE.invalid, REPLY_TO_DIRECT);
+      }
     }
+    this.requireCapacity(room);
     const now = this.scheduler.now();
-    sender.sent = sender.sent.filter((sent) => now - sent.at < LIMITS.postWindowMs);
-    if (sender.sent.some((sent) => sent.body === body)) throw failure(FAILURE_CODE.rateLimited, "the same body was posted within 60 s");
-    if (sender.sent.length >= LIMITS.postsPerWindow) throw failure(FAILURE_CODE.rateLimited, "more than 20 posts within 60 s");
-    const addressed = to.length > 0 ? recipients : room.members.filter((member) => member.active && member !== sender);
+    const kept = (this.counted.get(sender) ?? []).filter((entry) => now - entry.at < Math.max(RATE_WINDOW_MS, this.limits.duplicateWindowMs));
+    const recent = kept.filter((entry) => now - entry.at < RATE_WINDOW_MS);
+    if (recent.length >= this.limits.postsPerMinute) {
+      const oldest = Math.min(...recent.map((entry) => entry.at));
+      const seconds = Math.max(1, Math.ceil((oldest + RATE_WINDOW_MS - now) / MS_PER_SECOND));
+      throw new BlabberFailure(FAILURE_CODE.rateLimited, "too many posts", null, seconds * MS_PER_SECOND);
+    }
+    if (kept.some((entry) => now - entry.at < this.limits.duplicateWindowMs && entry.body === body)) {
+      throw failure(FAILURE_CODE.conflict, "identical message sent within the duplicate window");
+    }
+    const addressed = to.length > 0 ? recipients : [...others].sort((a, b) => byCodePoint(handleOf(a), handleOf(b)));
     const outlooks = addressed.map((recipient) => new RecipientOutlook(handleOf(recipient), this.outlook(sender, recipient)));
     const stored = this.append(room, MessageKind.Chat, sender, sender.owner, undefined, recipients, body, replyTo);
-    const result = new PostResult(stored.message.seq, stored.message.createdAt, outlooks, false);
-    sender.outcomes.set(requestId, result);
-    sender.sent.push({ at: now, body });
-    return result;
+    const outcome = new PostResult(stored.message.seq, stored.message.createdAt, outlooks, false);
+    stored.requestId = requestId;
+    stored.outcome = outcome;
+    this.counted.set(sender, [...kept, { at: now, body }]);
+    return outcome;
   }
 
   private post(caller: Caller, request: PostRequest): PostResult {
-    const room = this.memberRoom(caller, request.room);
-    const sender = room.members.find((member) => member.kind === ParticipantKind.Agent && member.owner === caller.account.id && member.sessionKey === request.sessionKey);
-    if (sender === undefined) throw failure(FAILURE_CODE.forbidden, "this session is not a participant of the room");
-    return this.store(room, sender, request.to, request.body, request.replyTo, request.requestId);
+    check(SESSION_KEY.test(request.sessionKey), "invalid session key");
+    const to = this.outgoing(request.room, request.to, request.body, request.replyTo, request.requestId);
+    const room = this.rooms.get(request.room);
+    const sender = room?.members.find((member) => member.kind === ParticipantKind.Agent && member.owner === caller.account.id && member.sessionKey === request.sessionKey);
+    if (room === undefined || sender === undefined) throw failure(FAILURE_CODE.forbidden, "no active participant of this account and session in the room");
+    return this.store(room, sender, to, request.body, request.replyTo, request.requestId);
   }
 
   private say(caller: Caller, request: SayRequest): PostResult {
-    const room = this.memberRoom(caller, request.room);
-    const sender = this.person(room, caller.account.id);
-    if (sender === undefined) throw failure(FAILURE_CODE.forbidden, "the person has not joined the room");
-    return this.store(room, sender, request.to, request.body, request.replyTo, request.requestId);
+    const to = this.outgoing(request.room, request.to, request.body, request.replyTo, request.requestId);
+    const room = this.rooms.get(request.room);
+    const sender = room === undefined ? undefined : this.person(room, caller.account.id);
+    if (room === undefined || sender === undefined) throw failure(FAILURE_CODE.forbidden, "the person has not joined the room");
+    return this.store(room, sender, to, request.body, request.replyTo, request.requestId);
   }
 
-  /** Steps 1 and 2 of the cursor rule of `pull` (design, section 7.3). */
-  private read(room: Room, member: Member, after: number, limit: number): PullResult {
+  /** Steps 1 and 2 of the cursor rule of `pull` (design, section 7.3); every read records the participant as seen. */
+  private read(room: Room, member: Member, after: number, limit: number, activity: Activity): PullResult {
     const head = room.lastSeq;
+    member.lastSeenAt = this.scheduler.now();
+    member.activity = activity;
     member.mark = Math.max(member.mark, Math.min(after, head));
     const deliverable = room.messages.filter((stored) => stored.message.seq > after && this.deliverable(stored, member));
     const kept = deliverable.slice(Math.max(0, deliverable.length - limit));
     return new PullResult(kept.map((stored) => stored.message), deliverable.length - kept.length, head);
   }
 
-  private finish(room: Room, waiter: Waiter, answer: PullResult): void {
-    room.waiters.delete(waiter);
-    this.scheduler.clearTimeout(waiter.timer);
-    waiter.settle(answer);
-  }
-
   private pull(caller: Caller, request: PullRequest, signal: AbortSignal): PullResult | Promise<PullResult> {
-    const room = this.memberRoom(caller, request.room);
-    const member = room.members.find((candidate) => candidate.active && candidate.kind === ParticipantKind.Agent && candidate.owner === caller.account.id && candidate.sessionKey === request.sessionKey);
-    if (member === undefined) throw failure(FAILURE_CODE.forbidden, "this session is not a participant of the room");
-    if (!integerIn(request.limit, 1, LIMITS.pullLimit)) throw failure(FAILURE_CODE.invalid, "limit must be 1..50");
-    if (!integerIn(request.waitMs, 0, LIMITS.pullWaitMs)) throw failure(FAILURE_CODE.invalid, "waitMs must be 0..25000");
-    if (!integerIn(request.after, 0, I32_MAX)) throw failure(FAILURE_CODE.invalid, "after must not be negative");
-    member.activity = request.activity;
-    member.lastSeenAt = this.scheduler.now();
-    const answer = this.read(room, member, request.after, request.limit);
+    check(ROOM_ID.test(request.room), "invalid room id");
+    check(SESSION_KEY.test(request.sessionKey), "invalid session key");
+    check(integerIn(request.after, 0, I32_MAX), "invalid after");
+    check(integerIn(request.limit, 1, this.limits.pullMaxLimit), `limit must be 1 to ${this.limits.pullMaxLimit}`);
+    check(integerIn(request.waitMs, 0, this.limits.pullMaxWaitMs), `waitMs must be 0 to ${this.limits.pullMaxWaitMs}`);
+    const room = this.rooms.get(request.room);
+    const member = room?.members.find((candidate) => candidate.active && candidate.kind === ParticipantKind.Agent && candidate.owner === caller.account.id && candidate.sessionKey === request.sessionKey);
+    if (room === undefined || member === undefined) throw failure(FAILURE_CODE.forbidden, "no active participant of this account and session in the room");
+    const answer = this.read(room, member, request.after, request.limit, request.activity);
     if (answer.messages.length > 0 || request.waitMs === 0) return answer;
     return new Promise<PullResult>((settle, fail) => {
       const withdraw = (): void => {
-        if (!room.waiters.delete(waiter)) return;
-        this.scheduler.clearTimeout(waiter.timer);
+        if (!room.waiters.has(waiter)) return;
+        this.end(room, waiter);
         fail(failure(CLIENT_CODE.aborted, "the request was cancelled"));
       };
       const waiter: Waiter = {
-        member, after: request.after, limit: request.limit, timer: null,
+        member, after: request.after, limit: request.limit, activity: request.activity, timer: null,
         settle: (result) => { signal.removeEventListener("abort", withdraw); settle(result); },
         fail: (error) => { signal.removeEventListener("abort", withdraw); fail(error); },
       };
+      // At the deadline the store is read once more, and that answer is returned, empty or not.
       waiter.timer = this.scheduler.setTimeout(() => {
-        if (room.waiters.has(waiter)) this.finish(room, waiter, this.read(room, member, request.after, request.limit));
+        if (!room.waiters.has(waiter)) return;
+        this.end(room, waiter);
+        if (!member.active) waiter.fail(failure(FAILURE_CODE.forbidden, "no active participant of this account and session in the room"));
+        else waiter.settle(this.read(room, member, request.after, request.limit, request.activity));
       }, request.waitMs);
       room.waiters.add(waiter);
       signal.addEventListener("abort", withdraw, { once: true });
@@ -628,10 +801,13 @@ export class MemoryBlabber {
   }
 
   private history(caller: Caller, request: HistoryRequest): HistoryResult {
+    check(ROOM_ID.test(request.room), "invalid room id");
+    check(request.before === undefined || integerIn(request.before, 1, I32_MAX), "invalid before");
+    check(request.after === undefined || integerIn(request.after, 0, I32_MAX), "invalid after");
+    check(request.before === undefined || request.after === undefined, "at most one of before and after");
+    check(integerIn(request.limit, 1, this.limits.historyMaxLimit), `limit must be 1 to ${this.limits.historyMaxLimit}`);
     const room = this.readable(caller, request.room);
     const othersDirect = this.othersDirect(caller, request.othersDirect);
-    if (request.before !== undefined && request.after !== undefined) throw failure(FAILURE_CODE.invalid, "at most one of before and after");
-    if (!integerIn(request.limit, 1, LIMITS.historyLimit)) throw failure(FAILURE_CODE.invalid, "limit must be 1..100");
     const head = room.lastSeq;
     const visible = room.messages.filter((stored) => this.visible(stored, caller.account.id, othersDirect)).map((stored) => stored.message);
     if (request.after !== undefined) {
@@ -649,58 +825,77 @@ export class MemoryBlabber {
   }
 
   private roster(caller: Caller, request: RosterRequest): RosterResult {
+    check(ROOM_ID.test(request.room), "invalid room id");
     const room = this.readable(caller, request.room);
-    return new RosterResult(this.info(room), room.members.map((member) => this.view(member)));
+    return new RosterResult(this.info(room), this.roster_(room));
   }
 
   private join(caller: Caller, request: JoinRequest): JoinResult {
+    check(ROOM_ID.test(request.room), "invalid room id");
+    check(plainText(request.about), "about must be at most 200 characters without control characters");
+    check(request.topic === undefined || plainText(request.topic), "topic must be at most 200 characters without control characters");
     const owner = caller.account.id;
+    const now = this.scheduler.now();
     const room = this.openRoom(request.room, owner);
-    let person = this.person(room, owner);
-    this.admit(room, person);
-    if (person === undefined) {
+    const found = this.person(room, owner);
+    this.requireRoomFor(room, found);
+    const topic = request.topic !== undefined && request.topic !== room.topic ? request.topic : undefined;
+    if (topic !== undefined) this.requireCapacity(room);
+    const head = room.lastSeq + (topic === undefined ? 0 : 1);
+    let person: Member;
+    if (found === undefined) {
       person = {
-        kind: ParticipantKind.Human, owner, nick: HUMAN_NICK, sessionKey: undefined, agent: undefined, about: request.about, accept: Accept.Room,
-        active: true, activity: Activity.Unknown, lastSeenAt: undefined, mark: room.lastSeq, outcomes: new Map(), sent: [],
+        id: this.nextMember++, kind: ParticipantKind.Human, owner, nick: HUMAN_NICK, sessionKey: undefined, agent: undefined, about: request.about,
+        accept: Accept.Room, active: true, activity: Activity.Unknown, lastSeenAt: undefined, activeSince: now, leftAt: undefined, mark: head,
       };
       room.members.push(person);
     } else {
+      person = found;
+      if (!person.active) {
+        person.activeSince = now;
+        person.leftAt = undefined;
+      }
       person.about = request.about;
       person.active = true;
     }
-    if (request.topic !== undefined) this.setTopic(room, person, request.topic);
-    return new JoinResult(this.info(room), this.view(person), person.mark, this.activeRoster(room));
+    if (topic !== undefined) this.setTopic(room, person, topic);
+    return new JoinResult(this.info(room), this.view(person), person.mark, this.roster_(room));
   }
 
   private leave(caller: Caller, request: LeaveRequest): Ack {
-    const room = this.memberRoom(caller, request.room);
-    const person = this.person(room, caller.account.id);
-    if (person === undefined || !person.active) throw failure(FAILURE_CODE.notFound, "the person has not joined the room");
-    this.depart(room, person);
+    check(ROOM_ID.test(request.room), "invalid room id");
+    const room = this.rooms.get(request.room);
+    const person = room === undefined ? undefined : this.person(room, caller.account.id);
+    if (room === undefined || person === undefined) throw failure(FAILURE_CODE.notFound, "no such participant");
+    if (person.active) this.depart(room, person);
     return new Ack(true);
   }
 
   private readMark(caller: Caller, request: MarkReadRequest): MarkReadResult {
-    const room = this.memberRoom(caller, request.room);
-    const person = this.person(room, caller.account.id);
-    if (person === undefined || !person.active) throw failure(FAILURE_CODE.forbidden, "the person has not joined the room");
-    if (!integerIn(request.seq, 0, I32_MAX)) throw failure(FAILURE_CODE.invalid, "seq must not be negative");
+    check(ROOM_ID.test(request.room), "invalid room id");
+    check(integerIn(request.seq, 0, I32_MAX), "invalid seq");
+    const room = this.rooms.get(request.room);
+    const person = room === undefined ? undefined : this.person(room, caller.account.id);
+    if (room === undefined || person === undefined || !person.active) throw failure(FAILURE_CODE.forbidden, "the person has not joined the room");
     person.mark = Math.max(person.mark, Math.min(request.seq, room.lastSeq));
     return new MarkReadResult(room.id, person.mark);
   }
 
   private archive(caller: Caller, request: ArchiveRequest): ArchiveResult {
     if (!this.isAdministrator(caller)) throw failure(FAILURE_CODE.forbidden, "only an administrator archives a room");
-    const room = this.readable(caller, request.room);
+    check(ROOM_ID.test(request.room), "invalid room id");
+    const room = this.rooms.get(request.room);
+    if (room === undefined) throw failure(FAILURE_CODE.notFound, "no such room");
+    // The value the room already has: nothing changes and nothing is recorded (ruling R11).
+    if (request.archived === (room.archivedAt !== undefined)) return new ArchiveResult(this.info(room));
+    this.requireCapacity(room);
     const administrator = caller.account.id;
     if (request.archived) {
-      if (room.archivedAt !== undefined) throw failure(FAILURE_CODE.conflict, ROOM_ARCHIVED);
-      room.archivedAt = this.now();
+      room.archivedAt = this.iso(this.scheduler.now());
       room.archivedBy = administrator;
       for (const member of room.members) if (member.active) this.depart(room, member);
       this.append(room, MessageKind.System, undefined, administrator, SystemEvent.Archived, [], "", undefined);
     } else {
-      if (room.archivedAt === undefined) throw failure(FAILURE_CODE.conflict, "room is not archived");
       room.archivedAt = undefined;
       room.archivedBy = undefined;
       this.append(room, MessageKind.System, undefined, administrator, SystemEvent.Unarchived, [], "", undefined);
@@ -709,25 +904,54 @@ export class MemoryBlabber {
   }
 
   private search(caller: Caller, request: SearchRequest): SearchResult {
-    if (request.query.trim() === "" || request.query.length > LIMITS.queryUnits) throw failure(FAILURE_CODE.invalid, "the query must have 1..2048 UTF-16 units");
-    if (!integerIn(request.limit, 1, LIMITS.searchLimit) || !integerIn(request.offset, 0, I32_MAX)) throw failure(FAILURE_CODE.invalid, "limit must be 1..50 and offset not negative");
+    check(request.query.trim() !== "" && request.query.length <= QUERY_UNITS, "the query must have 1 to 2048 UTF-16 units");
+    check(integerIn(request.limit, 1, SEARCH_LIMIT) && integerIn(request.offset, 0, I32_MAX), "limit must be 1 to 50 and offset not negative");
+    const account = caller.account.id;
+    const named = request.room === undefined ? undefined : this.readable(caller, request.room);
     const othersDirect = this.othersDirect(caller, request.othersDirect);
     const modes = request.direct === true ? this.config.directModes : this.config.modes;
     if (!modes.includes(request.mode)) throw failure(FAILURE_CODE.unavailable, SEMANTIC_NOT_CONFIGURED);
-    const account = caller.account.id;
-    const named = request.room === undefined ? undefined : this.readable(caller, request.room);
     const scope = (named === undefined ? [...this.rooms.values()].filter((room) => this.isMember(room, account)) : [named])
       .filter((room) => request.includeArchived || room.archivedAt === undefined);
-    if (scope.length > LIMITS.searchRooms) throw failure(FAILURE_CODE.invalid, "more than 512 rooms in scope; name a room");
+    check(scope.length <= SEARCH_ROOMS, "more than 512 rooms in scope; name a room");
     const terms = request.query.toLowerCase().split(/\s+/).filter((term) => term !== "");
     const matches = scope.flatMap((room) => room.messages)
       .filter((stored) => stored.message.kind === MessageKind.Chat && this.visible(stored, account, othersDirect))
-      .filter((stored) => request.direct === undefined || request.direct === (stored.message.to.length > 0))
+      .filter((stored) => request.direct === undefined || request.direct === (stored.recipients.length > 0))
       .filter((stored) => request.sender === undefined || stored.owner === request.sender)
       .filter((stored) => terms.every((term) => stored.message.body.toLowerCase().includes(term)))
       .reverse();
     const hits = matches.slice(request.offset, request.offset + request.limit)
       .map((stored) => new SearchHit(stored.message, 0, stored.message.body.length, 1));
     return new SearchResult(hits, request.mode, COUNT_SCOPE, BigInt(matches.length), undefined, 0n);
+  }
+
+  private armSweep(): void {
+    this.sweepTimer = this.scheduler.setTimeout(() => {
+      this.sweep();
+      this.armSweep();
+    }, this.limits.sweepIntervalMs);
+  }
+
+  /**
+   * One retention pass (`blabber/README.md`, "Retention"; design section 7.6): an active participant not seen for
+   * longer than its room's retention becomes Left; messages older than the retention and participants that left
+   * before it are deleted. Rooms and their heads are kept.
+   */
+  private sweep(): void {
+    const now = this.scheduler.now();
+    for (const room of this.rooms.values()) {
+      const cutoff = now - room.retentionDays * MS_PER_DAY;
+      for (const member of room.members) {
+        if (member.active && Math.max(member.lastSeenAt ?? member.activeSince, member.activeSince) < cutoff) this.depart(room, member);
+      }
+      room.messages = room.messages.filter((stored) => stored.at >= cutoff);
+      room.members = room.members.filter((member) => member.leftAt === undefined || member.leftAt >= cutoff);
+    }
+    for (const [member, entries] of this.counted) {
+      const kept = entries.filter((entry) => now - entry.at < Math.max(RATE_WINDOW_MS, this.limits.duplicateWindowMs));
+      if (kept.length === 0) this.counted.delete(member);
+      else this.counted.set(member, kept);
+    }
   }
 }
