@@ -17,25 +17,30 @@ import type { AttachResult } from "@ponygirls/blabber-api/blabber/api/AttachResu
 import { DetachRequest } from "@ponygirls/blabber-api/blabber/api/DetachRequest.js";
 import { Presence } from "@ponygirls/blabber-api/blabber/api/Presence.js";
 import type { PullResult } from "@ponygirls/blabber-api/blabber/api/PullResult.js";
+import { BORDER_ORDER, borderBadge, borderBadgeCompact } from "@ponygirls/pi-ui";
+import { blabberBadge, type BadgeInput } from "./src/badge.ts";
 import { BlabberFailure, CLIENT_CODE, requireCoherentAttach, requireSupportedVersion, sessionKeyFor, type BlabberClient } from "./src/client.ts";
 import { COMMAND_DESCRIPTION, COMMAND_NAME, completeBlabberArguments, defaultNick, parseCommand, type Command } from "./src/commands.ts";
 import { drawMarker, frame, safeHandle, sanitizeNotice } from "./src/framing.ts";
 import { HttpBlabberClient } from "./src/http-client.ts";
 import { sameAgent, selfIdentity, type SelfIdentity } from "./src/identity.ts";
-import { decideDelivery, isDirect, reportedActivity, splitBatches, WAKE_BUDGET } from "./src/policy.ts";
+import { decideDelivery, isDirect, isEligible, reportedActivity, splitBatches, WAKE_BUDGET } from "./src/policy.ts";
 import { describeFailure, Poller, type PollFailure } from "./src/poller.ts";
 import { configurationHelp, DEFAULTS_FILENAME, readToken, requireUsableCredential, resolveConnection, type Connection, type Credential, type SettingsEnvironment, type SettingsResolution } from "./src/settings.ts";
 import {
-  deliveredCount, enableCursor, hasBlabberRecord, journalCursor, MESSAGE_TYPE, NOTICE_TYPE, reconstructState, reconstructWake, resumeCursor, STATE_TYPE, STATE_VERSION, WAKE_TYPE,
-  type AcceptMode, type BatchDetails, type BlabberState, type JournalEntry, type WakeEntry, type WakeState,
+  deliveredCount, enableCursor, hasBlabberRecord, holdCauseAtStart, journalCursor, MESSAGE_TYPE, NOTICE_TYPE, reconstructState, reconstructWake, resumeCursor, STATE_TYPE, STATE_VERSION, WAKE_TYPE,
+  type AcceptMode, type BlabberState, type HoldCause, type JournalEntry, type WakeEntry, type WakeState,
 } from "./src/state.ts";
 import { ACCEPT_TEXT, failureText, statusText, WAKE_TEXT } from "./src/status.ts";
 import { PRODUCTION_TIMING, systemScheduler, type Scheduler, type Timing } from "./src/timing.ts";
 import { runTool, TOOL_DESCRIPTION, TOOL_GUIDELINES, TOOL_NAME, TOOL_PARAMETERS, toolError } from "./src/tool.ts";
+import { parseBatchView, renderBatch, shownMessage, toolRenderers, type BatchView, type Held } from "./src/transcript.ts";
 
 const UNSUPPORTED_SDK = "UNSUPPORTED_SDK: Blabber needs the Pi of this flake, whose retained-ingress patch provides pi.enqueueMessage; this Pi cannot deliver messages between turns.";
 const STALE_CONTEXT = "This extension ctx is stale";
 const NOT_ENABLED = "Blabber is not enabled in this session; the user enables it with /blabber enable <room>";
+/** Widget key of the border badge; its place on the border is BORDER_ORDER.blabber. */
+const BADGE_KEY = "ponygirls-blabber";
 
 type NoticeLevel = "info" | "warning" | "error";
 /** The transitions that leave a line in the transcript. */
@@ -75,6 +80,8 @@ interface Session {
   budget: number;
   /** Set by an aborted run, enabled or not, and by a start without proof of a clean stop; only the user's input lifts it. */
   abortHold: boolean;
+  /** What set the hold, for the transcript line; meaningful while `abortHold` is set. */
+  holdCause: HoldCause;
   /** The session has Blabber records of its own: only then is anything written to its journal. */
   tracked: boolean;
   delivered: number;
@@ -93,6 +100,20 @@ interface Session {
   lifetime: AbortController;
   /** Commands and every other change of the room membership run one at a time. */
   queue: Promise<void>;
+  /** An outage of the running poller is under way. */
+  outage: boolean;
+  /** Messages delivered while idle without waking the session since the last run started, and the direct ones among them. */
+  waiting: number;
+  waitingDirect: number;
+  /** The published border badge; null while none is shown. */
+  badge: BadgeHandle | null;
+}
+
+interface BadgeHandle {
+  /** Redraws the badge; null until Pi has mounted it. */
+  requestRender: (() => void) | null;
+  /** What the badge showed last, for a render after the session left the room. */
+  last: BadgeInput;
 }
 
 function acceptOf(mode: AcceptMode): Accept {
@@ -144,10 +165,22 @@ export function registerBlabber(pi: ExtensionAPI, deps: BlabberDependencies): vo
     cancelIdentityTimer(s);
   };
 
+  /** Takes the badge off the border; a context Pi has replaced already took it with it. */
+  const removeBadge = (s: Session): void => {
+    if (s.badge === null) return;
+    s.badge = null;
+    try {
+      s.ctx.ui.setWidget(BADGE_KEY, undefined);
+    } catch (error) {
+      if (!isStale(error)) throw error;
+    }
+  };
+
   /** Ends a session runtime's work without telling the server: a resumed session attaches again. */
   const release = (s: Session): void => {
     stopPolling(s);
     s.lifetime.abort();
+    removeBadge(s);
     if (session === s) session = null;
   };
 
@@ -187,6 +220,54 @@ export function registerBlabber(pi: ExtensionAPI, deps: BlabberDependencies): vo
       if (isStale(error)) release(s);
       else notify(s, message, level);
     }
+  };
+
+  /** What the badge shows now; null while the session is in no room. */
+  const badgeInput = (s: Session): BadgeInput | null => {
+    const { enabled, room } = s.state;
+    if (!enabled || room === null) return null;
+    const stopped = s.halted !== null || (s.poller !== null && s.poller.connection.kind === "stopped");
+    return { room, link: stopped ? "stopped" : s.outage ? "offline" : "ok", waiting: s.waiting, waitingDirect: s.waitingDirect };
+  };
+
+  /**
+   * Publishes, redraws or removes the border badge after a change of what it
+   * shows. A session that is in no room publishes nothing and arms nothing.
+   */
+  const refreshBadge = (s: Session): void => {
+    if (session !== s) return;
+    const input = badgeInput(s);
+    if (input === null) {
+      removeBadge(s);
+      return;
+    }
+    if (s.badge !== null) {
+      s.badge.last = input;
+      s.badge.requestRender?.();
+      return;
+    }
+    withHost(s, undefined, () => {
+      if (!s.ctx.hasUI) return;
+      const handle: BadgeHandle = { requestRender: null, last: input };
+      s.badge = handle;
+      const look = () => {
+        const now = session === s && s.badge === handle ? badgeInput(s) : null;
+        if (now !== null) handle.last = now;
+        return blabberBadge(handle.last);
+      };
+      // Styled when drawn, through the theme Pi hands over: a theme switch restyles the badge.
+      s.ctx.ui.setWidget(BADGE_KEY, (tui, theme) => {
+        handle.requestRender = () => tui.requestRender();
+        return {
+          render: (width: number) => [borderBadge(theme, look(), width)],
+          renderCompact: (width: number) => borderBadgeCompact(theme, look(), width),
+          invalidate: () => {},
+          dispose: () => {
+            handle.requestRender = null;
+          },
+        };
+      }, { placement: "borderBottomLeft", order: BORDER_ORDER.blabber });
+    });
   };
 
   const current = (ctx: ExtensionContext): Session | null =>
@@ -314,7 +395,9 @@ export function registerBlabber(pi: ExtensionAPI, deps: BlabberDependencies): vo
    * the last seal in the journal, so a later start finds no proof of a clean stop.
    */
   const hold = (s: Session): void => {
-    if (session !== s || s.abortHold) return;
+    if (session !== s) return;
+    s.holdCause = "abort";
+    if (s.abortHold) return;
     s.abortHold = true;
     if (s.tracked) writeWake(s, { budget: s.budget, abortHold: true }, false);
     pokePoller(s);
@@ -324,6 +407,7 @@ export function registerBlabber(pi: ExtensionAPI, deps: BlabberDependencies): vo
     const owner = s.owner;
     // The poller pulls only after an attach confirmed the account.
     if (owner === null) throw new Error("a pull result arrived for a membership no attach has confirmed");
+    const running = withHost(s, false, () => !s.ctx.isIdle());
     splitBatches(result.messages).forEach((batch, index) => {
       const direct = batch.filter(isDirect).length;
       const omitted = index === 0 ? result.omitted : 0;
@@ -333,9 +417,13 @@ export function registerBlabber(pi: ExtensionAPI, deps: BlabberDependencies): vo
       const triggerTurn = decideDelivery(direct, s.state.wake, s.budget, s.abortHold).triggerTurn
         && writeWake(s, { budget: s.budget - 1, abortHold: false }, false);
       if (triggerTurn) s.budget -= 1;
-      const details: BatchDetails = {
+      // What kept the batch from asking for a turn, in the order decideDelivery weighs it; a refused debit last.
+      const held: Held | null = triggerTurn ? null
+        : !isEligible(direct, s.state.wake) ? "wake" : s.abortHold ? s.holdCause : s.budget === 0 ? "budget" : "unsaved";
+      const details: BatchView = {
         v: STATE_VERSION, sessionId: s.sessionId, endpoint, owner, room, firstSeq: batch[0]!.seq, lastSeq: batch[batch.length - 1]!.seq,
         count: batch.length, omitted, direct, triggered: triggerTurn,
+        self: s.handle, running, held, messages: batch.map(shownMessage),
       };
       try {
         pi.enqueueMessage({ customType: MESSAGE_TYPE, content: framed.text, display: true, details }, { triggerTurn, deliverAs: "steer" });
@@ -347,6 +435,11 @@ export function registerBlabber(pi: ExtensionAPI, deps: BlabberDependencies): vo
         throw error;
       }
       s.delivered += batch.length;
+      if (!running && !triggerTurn) {
+        s.waiting += batch.length;
+        s.waitingDirect += direct;
+        refreshBadge(s);
+      }
       if (triggerTurn && s.budget === 0) {
         transcriptNotice(s, room, "wake-budget-spent",
           `Blabber: the wake budget of ${WAKE_BUDGET} is spent. Further messages will wait for your next prompt; they are still added to the transcript.`, "warning");
@@ -386,6 +479,8 @@ export function registerBlabber(pi: ExtensionAPI, deps: BlabberDependencies): vo
       reporter: {
         failing: (kind, failure) => {
           if (kind === "outage") {
+            s.outage = true;
+            refreshBadge(s);
             transcriptNotice(s, room, "outage", `Blabber: room ${room} cannot be polled (${failureText(failure)}). Retrying; messages sent meanwhile arrive once it works again.`, "warning");
           } else {
             // Pi refused a message, so the notice does not go the same way.
@@ -394,18 +489,25 @@ export function registerBlabber(pi: ExtensionAPI, deps: BlabberDependencies): vo
         },
         recovered: (kind) => {
           if (kind === "outage") {
+            s.outage = false;
+            refreshBadge(s);
             transcriptNotice(s, room, "recovered", `Blabber: room ${room} is polled again.`, "info");
             if (s.identityFailure !== null) scheduleIdentity(s);
           } else {
             notify(s, `Blabber: delivery of room ${room} resumed.`, "info");
           }
         },
-        stopped: (failure) => transcriptNotice(s, room, "stopped",
-          `Blabber: polling of room ${room} stopped (${failureText(failure)}). Run /blabber enable ${room} again once this is resolved.`, "error"),
+        stopped: (failure) => {
+          refreshBadge(s);
+          transcriptNotice(s, room, "stopped",
+            `Blabber: polling of room ${room} stopped (${failureText(failure)}). Run /blabber enable ${room} again once this is resolved.`, "error");
+        },
       },
     });
     s.poller = poller;
+    s.outage = false;
     poller.start();
+    refreshBadge(s);
   };
 
   /**
@@ -427,6 +529,7 @@ export function registerBlabber(pi: ExtensionAPI, deps: BlabberDependencies): vo
     const halt = (failure: PollFailure, message: string): void => {
       s.halted = failure;
       reconcileTool(false);
+      refreshBadge(s);
       notify(s, message, "error");
     };
     if (typeof pi.enqueueMessage !== "function") {
@@ -465,9 +568,11 @@ export function registerBlabber(pi: ExtensionAPI, deps: BlabberDependencies): vo
     const wake = reconstructWake(entries, sessionId, event.reason !== "new" && event.reason !== "fork");
     const s: Session = {
       ctx, sessionId, state, client: null, poller: null, handle: null, owner: null, baseCursor: 0, budget: wake.budget, abortHold: wake.abortHold,
+      holdCause: holdCauseAtStart(entries, sessionId),
       tracked: hasBlabberRecord(entries, sessionId),
       delivered: deliveredCount(entries, sessionId), halted: null, reportedAgent: null, identityFailure: null, identityTimer: null,
       unsavedDisable: false, wakeUnsaved: false, lifetime: new AbortController(), queue: Promise.resolve(),
+      outage: false, waiting: 0, waitingDirect: 0, badge: null,
     };
     session = s;
     if (state.enabled && state.room !== null && state.nick !== null && state.endpoint !== null) resume(s, state.endpoint, state.room, entries);
@@ -497,6 +602,12 @@ export function registerBlabber(pi: ExtensionAPI, deps: BlabberDependencies): vo
     if (signal !== undefined) {
       if (signal.aborted) hold(s);
       else signal.addEventListener("abort", () => hold(s), { once: true });
+    }
+    // A run reads what waited; the badge counts from here.
+    if (s.waiting > 0) {
+      s.waiting = 0;
+      s.waitingDirect = 0;
+      refreshBadge(s);
     }
     pokePoller(s);
   });
@@ -553,6 +664,8 @@ export function registerBlabber(pi: ExtensionAPI, deps: BlabberDependencies): vo
     promptGuidelines: [...TOOL_GUIDELINES],
     annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: true },
     parameters: TOOL_PARAMETERS,
+    renderCall: (args, theme, context) => toolRenderers.renderCall(args, theme, context),
+    renderResult: (result, options, theme, context) => toolRenderers.renderResult(result, options, theme, context),
     async execute(toolCallId, params, signal, _onUpdate, ctx) {
       const s = current(ctx);
       if (s === null || !s.state.enabled || s.client === null || s.state.room === null) throw new Error(NOT_ENABLED);
@@ -569,6 +682,12 @@ export function registerBlabber(pi: ExtensionAPI, deps: BlabberDependencies): vo
 
   pi.registerTool({ ...tool, exposure: "hidden" });
 
+  // One line per delivered batch; an entry without the presentation fields keeps Pi's default rendering.
+  pi.registerMessageRenderer(MESSAGE_TYPE, (message, options, theme) => {
+    const view = parseBatchView(message.details);
+    return view === null ? undefined : renderBatch(view, options.expanded, theme, options.outputPad);
+  });
+
   const say = (ctx: ExtensionCommandContext, message: string, level: NoticeLevel): void => ctx.ui.notify(sanitizeNotice(message), level);
   const alive = (s: Session): boolean => session === s && !s.lifetime.signal.aborted;
   const reasonOf = (error: unknown): string => failureText(describeFailure(error));
@@ -582,6 +701,9 @@ export function registerBlabber(pi: ExtensionAPI, deps: BlabberDependencies): vo
     s.halted = null;
     s.reportedAgent = null;
     s.identityFailure = null;
+    s.outage = false;
+    s.waiting = 0;
+    s.waitingDirect = 0;
     reconcileTool(false);
   };
 
@@ -600,6 +722,8 @@ export function registerBlabber(pi: ExtensionAPI, deps: BlabberDependencies): vo
       s.state = disabled;
       s.unsavedDisable = true;
       return reasonOf(error);
+    } finally {
+      refreshBadge(s);
     }
   };
 
@@ -690,6 +814,10 @@ export function registerBlabber(pi: ExtensionAPI, deps: BlabberDependencies): vo
     // What the running poller of the same membership already handed to Pi is not pulled again; another account's is not this one's.
     const handedOver = s.poller === null || s.owner !== owner ? 0 : s.poller.cursor;
     stopPolling(s);
+    if (!sameRoom) {
+      s.waiting = 0;
+      s.waitingDirect = 0;
+    }
     s.client = client;
     s.owner = owner;
     s.baseCursor = base;

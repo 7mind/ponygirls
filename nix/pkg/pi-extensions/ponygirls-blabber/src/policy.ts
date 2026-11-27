@@ -22,6 +22,11 @@ export function isDirect(message: Message): boolean {
   return message.to.length > 0;
 }
 
+/** Whether the wake mode lets a batch with `directCount` direct messages start or continue a run. */
+export function isEligible(directCount: number, wake: WakeMode): boolean {
+  return wake === "all" || (wake === "dm" && directCount > 0);
+}
+
 export interface DeliveryDecision {
   triggerTurn: boolean;
 }
@@ -32,8 +37,7 @@ export interface DeliveryDecision {
  * trigger is still appended at the next turn boundary.
  */
 export function decideDelivery(directCount: number, wake: WakeMode, budget: number, abortHold: boolean): DeliveryDecision {
-  const eligible = wake === "all" || (wake === "dm" && directCount > 0);
-  return { triggerTurn: eligible && budget > 0 && !abortHold };
+  return { triggerTurn: isEligible(directCount, wake) && budget > 0 && !abortHold };
 }
 
 /** What senders are told about this session; `running` is true while Pi is not idle. */

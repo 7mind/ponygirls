@@ -114,6 +114,20 @@ export function describeAgent(agent: AgentInfo, fullSession: boolean): string {
   return sections.join(", ");
 }
 
+/**
+ * `pi · alice@build01 · anthropic/claude-opus-5-5 (high)`: harness, user and
+ * host, model and effort, without the parts that were not reported. The
+ * session id is left to `who`.
+ */
+export function agentSummary(agent: AgentInfo): string {
+  const parts = agentParts(agent);
+  const sections = [parts.harness];
+  if (parts.location !== null) sections.push(parts.location);
+  if (parts.model !== null) sections.push(`${parts.model}${parts.effort === null ? "" : ` (${parts.effort})`}`);
+  else if (parts.effort !== null) sections.push(`(${parts.effort})`);
+  return sections.join(" · ");
+}
+
 /** The roster columns between handle and presence: harness, `username@hostname`, `model (effort)`, `session <8>`. */
 export function rosterAgentColumns(agent: AgentInfo): string[] {
   const parts = agentParts(agent);

@@ -252,6 +252,18 @@ export function reconstructWake(entries: readonly JournalEntry[], sessionId: str
   return { budget: wake.budget, abortHold: true };
 }
 
+/**
+ * Why a continued session that starts held is held: an abort its newest wake
+ * record states, or otherwise the missing proof of a clean stop (a restart).
+ */
+export function holdCauseAtStart(entries: readonly JournalEntry[], sessionId: string): HoldCause {
+  const newest = ownWakeIndex(entries, sessionId);
+  const wake = newest < 0 ? null : parseWake(entries[newest]!.data);
+  return wake !== null && wake.abortHold ? "abort" : "restart";
+}
+
+export type HoldCause = "abort" | "restart";
+
 /** Messages delivered into this session, all rooms. */
 export function deliveredCount(entries: readonly JournalEntry[], sessionId: string): number {
   return batchesOf(entries, sessionId).reduce((sum, batch) => sum + batch.count, 0);
