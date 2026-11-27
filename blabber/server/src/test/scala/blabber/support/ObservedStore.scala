@@ -45,11 +45,11 @@ class ForwardingTransaction(underlying: ChatTransaction) extends ChatTransaction
   def reattach(id: Long, nick: String, agent: AgentInfo, about: String, accept: Accept, activity: Activity, seenAt: Instant): Unit =
     underlying.reattach(id, nick, agent, about, accept, activity, seenAt)
   def leave(id: Long, at: Instant): Unit = underlying.leave(id, at)
-  def seen(id: Long, ackedSeq: Int, at: Instant, activity: Activity): Boolean = underlying.seen(id, ackedSeq, at, activity)
+  def seen(id: Long, after: Int, at: Instant, activity: Activity): Boolean = underlying.seen(id, after, at, activity)
   def message(room: String, seq: Int): Option[Message] = underlying.message(room, seq)
-  def messageByRequest(senderId: Long, requestId: String): Option[Message] = underlying.messageByRequest(senderId, requestId)
-  def appendMessage(message: Message, requestId: Option[String]): Unit = underlying.appendMessage(message, requestId)
-  def pending(participant: Participant, after: Int, head: Int, limit: Int): Pending = underlying.pending(participant, after, head, limit)
+  def postByRequest(senderId: Long, requestId: String): Option[StoredPost] = underlying.postByRequest(senderId, requestId)
+  def appendMessage(message: Message, requestId: Option[String], outlooks: Vector[RecipientOutlook]): Unit = underlying.appendMessage(message, requestId, outlooks)
+  def pending(participant: Participant, after: Int, limit: Int): Option[Pending] = underlying.pending(participant, after, limit)
   def history(room: String, owner: Option[String], before: Option[Int], limit: Int): Vector[Message] = underlying.history(room, owner, before, limit)
   def expire(room: String, cutoff: Instant): Expired = underlying.expire(room, cutoff)
 }

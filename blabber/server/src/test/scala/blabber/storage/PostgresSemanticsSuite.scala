@@ -6,9 +6,13 @@ import blabber.support.*
 import blabber.support.Fixtures.*
 import cats.effect.{IO, Ref, Resource}
 import cats.syntax.all.*
-import java.sql.{Connection, DriverManager, SQLException}
+import cats.effect.unsafe.implicits.global
+import java.lang.reflect.{InvocationHandler, InvocationTargetException, Proxy}
+import java.sql.{Connection, DriverManager, PreparedStatement, SQLException}
 import java.util.Properties
-import ponygirls.runtime.{CredentialFile, JdbcConfig, JdbcDatabase}
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.atomic.AtomicInteger
+import ponygirls.runtime.{CredentialFile, JdbcConfig, JdbcDatabase, JdbcPoolSizing, RuntimeFailure}
 import scala.concurrent.duration.*
 import scala.util.Using
 
@@ -75,7 +79,7 @@ final class PostgresSemanticsSuite extends ChatSuite {
 
   private def seqs(messages: Vector[Message]): Vector[Int] = messages.map(_.seq)
   private val MessageColumns = "room_id,seq,kind,sender_id,sender_owner,sender_handle,direct,body,reply_to,request_id,created_at," +
-    "agent_username,agent_hostname,agent_harness,agent_session_id,agent_model,agent_effort"
+    "agent_username,agent_hostname,agent_harness,agent_session_id,agent_model,agent_effort,outlook_handles,outlooks"
 
   check("a post waits for the row lock of its room and takes the head it finds after the holder committed") { (world, _) =>
     (session, session).tupled.use { (holder, observer) => for {
@@ -88,7 +92,7 @@ final class PostgresSemanticsSuite extends ChatSuite {
       // What another post would do under the lock: one message, the head advanced with it.
       _ <- execute(holder, s"UPDATE rooms SET last_seq = 1 WHERE id = '$MainRoom'")
       _ <- execute(holder, s"""INSERT INTO messages($MessageColumns)
-        VALUES('$MainRoom',1,'chat',${bob.participant.participant.id},'bob','bob/reviewer',false,'holder',NULL,'holder-1',now(),'','','pi','b1','','')""")
+        VALUES('$MainRoom',1,'chat',${bob.participant.participant.id},'bob','bob/reviewer',false,'holder',NULL,'holder-1',now(),'','','pi','b1','','','{}','{}')""")
       uncommitted <- world.history(Root)
       _ = assertEquals(uncommitted, Vector.empty)
       waitingStill <- blocked(observer)
@@ -156,7 +160,7 @@ final class PostgresSemanticsSuite extends ChatSuite {
       _ <- world.post(Alice, "pi:a1", "one", requestId = "call-1")
       id = alice.participant.participant.id
       message <- sqlState(execute(raw, s"""INSERT INTO messages($MessageColumns)
-        VALUES('$MainRoom',2,'chat',$id,'alice','alice/api',false,'two',NULL,'call-1',now(),'','','pi','a1','','')"""))
+        VALUES('$MainRoom',2,'chat',$id,'alice','alice/api',false,'two',NULL,'call-1',now(),'','','pi','a1','','','{}','{}')"""))
       participant = (session: String, sessionId: String, nick: String) => execute(raw, s"""INSERT INTO participants(room_id,owner,nick,kind,
           agent_username,agent_hostname,agent_harness,agent_session_id,agent_model,agent_effort,session_key,about,state,accept,acked_seq,last_seen_at,activity,left_at)
         VALUES('$MainRoom','alice','$nick','human','','','pi','$sessionId','','','$session','','active','room',0,NULL,'unknown',NULL)""")
@@ -180,6 +184,81 @@ final class PostgresSemanticsSuite extends ChatSuite {
     result <- pull.joinWithNever
     _ = assertEquals((result.messages.map(_.body), result.next), (Vector("through the only connection"), posted.seq))
   } yield () }
+
+  /** A store whose transactions run `step` once, right after the `nth` statement they execute: what another session
+    * commits between two statements of one READ COMMITTED transaction. */
+  private final class InterleavedStore(database: JdbcDatabase, nth: Int, step: () => Unit) extends ChatStore {
+    val executed = new AtomicInteger(0)
+    private def after(result: AnyRef): AnyRef = { if (executed.incrementAndGet() == nth) step(); result }
+    private def forwarding[A <: AnyRef](kind: Class[A], target: A)(replace: PartialFunction[(String, AnyRef), AnyRef]): A = {
+      val handler: InvocationHandler = (_, method, arguments) => {
+        val result = try method.invoke(target, Option(arguments).getOrElse(Array.empty[AnyRef])*) catch { case failed: InvocationTargetException => throw failed.getCause }
+        replace.applyOrElse((method.getName, result), _ => result)
+      }
+      kind.cast(Proxy.newProxyInstance(kind.getClassLoader, Array[Class[?]](kind), handler))
+    }
+    def transaction[A](work: ChatTransaction => A): IO[A] = database.transaction { connection =>
+      work(PostgresChatStore.on(forwarding(classOf[Connection], connection) {
+        case ("prepareStatement", statement: PreparedStatement) => forwarding(classOf[PreparedStatement], statement) {
+          case ("executeQuery" | "executeUpdate" | "execute", result) => after(result)
+        }
+      }))
+    }
+  }
+
+  check("a read is one state of the database: retention that commits after any one of its statements neither empties the recipients of a returned direct message nor splits the count from the messages") { (world, database) =>
+    val plain = new PostgresChatStore(database)
+    val whole = Vector("to the room" -> Vector.empty[String], "to bob" -> Vector("bob/reviewer"))
+    /** A room with a room message and a direct message; `read` runs with all of the room's messages deleted after its `nth` statement. */
+    def interleaved[A](room: String, nth: Int)(read: World => IO[A]): IO[(A, Boolean)] = for {
+      _ <- world.attach(Alice, "pi:a1", "api", room = room)
+      _ <- world.attach(Bob, "pi:b1", "reviewer", room = room)
+      _ <- world.post(Alice, "pi:a1", "to the room", room = room)
+      _ <- world.post(Alice, "pi:a1", "to bob", to = Vector("bob/reviewer"), room = room)
+      store = new InterleavedStore(database, nth, () => { plain.transaction(_.expire(room, Start.plusSeconds(86400))).unsafeRunSync(); () })
+      reader <- World.create(store, limits)
+      result <- read(reader)
+    } yield (result, store.executed.get >= nth)
+    for {
+      histories <- (1 to 5).toList.traverse(nth => interleaved(s"history-$nth", nth)(_.history(Bob, room = s"history-$nth")))
+      pulls <- (1 to 5).toList.traverse(nth => interleaved(s"pull-$nth", nth)(_.pull(Bob, "pi:b1", after = 0, room = s"pull-$nth")))
+      _ = histories.foreach { case (messages, _) => assert(Set(whole, Vector.empty).contains(messages.map(m => m.body -> m.to.map(_.handle))), messages.toString) }
+      _ = pulls.foreach { case (pulled, _) =>
+        assert(Set(whole, Vector.empty).contains(pulled.messages.map(m => m.body -> m.to.map(_.handle))), pulled.toString)
+        assertEquals((pulled.omitted, pulled.next), (0, 2))
+      }
+      // Retention ran inside the read in at least three cases of each kind, and both outcomes occurred.
+      _ = assert(histories.count(_._2) >= 3 && pulls.count(_._2) >= 3, (histories.map(_._2), pulls.map(_._2)).toString)
+      _ = assertEquals((histories.map(_._1.size).toSet, pulls.map(_._1.messages.size).toSet), (Set(0, 2), Set(0, 2)))
+    } yield ()
+  }
+
+  test("retention runs through the background admission: a sweep proceeds while the request admission is full") {
+    val config = PostgresAdapter.config.copy(limits = PostgresAdapter.config.limits.copy(maxConnections = 4, maxQueued = 0))
+    val sizing = JdbcPoolSizing.partitioned(config.limits, Some(1), Some(1), 0).fold(message => fail(message), identity)
+    run(PostgresAdapter.database(config, sizing).use { database =>
+      val requests = new PostgresChatStore(database)
+      World.create(requests, new PostgresChatStore(database.background), limits).flatMap { world =>
+        val entered = new CountDownLatch(1)
+        val release = new CountDownLatch(1)
+        for {
+          _ <- world.attach(Alice, "pi:a1", "api")
+          _ <- world.post(Alice, "pi:a1", "old")
+          _ <- world.time.advance((RetentionDays + 1).days)
+          // The one request connection is taken and nothing may queue.
+          holder <- requests.transaction { _ => entered.countDown(); release.await() }.start
+          _ <- IO.blocking(entered.await())
+          refused <- world.history(Root).attempt
+          _ = assertEquals(refused.left.toOption, Some(RuntimeFailure("admission-full")))
+          swept <- world.service.sweep
+          _ = assertEquals((swept.messages, swept.participants), (1, 0))
+          _ <- IO(release.countDown()) *> holder.joinWithNever
+          kept <- world.history(Root)
+          _ = assertEquals(kept, Vector.empty)
+        } yield ()
+      }
+    })
+  }
 
   check("the migration is recorded once and a second start changes nothing") { (world, database) =>
     session.use { raw => for {

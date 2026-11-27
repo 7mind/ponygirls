@@ -43,7 +43,9 @@ CREATE TABLE messages (
   room_id text NOT NULL REFERENCES rooms(id),
   seq integer NOT NULL CHECK (seq >= 1),
   kind text NOT NULL CHECK (kind IN ('chat', 'system')),
-  sender_id bigint NOT NULL REFERENCES participants(id),
+  -- The participant's id when the message was posted. No foreign key: retention removes a participant that left
+  -- by its own cutoff, and the messages it sent or received keep what they need of it (owner, handle, agent).
+  sender_id bigint NOT NULL,
   sender_owner text NOT NULL,
   sender_handle text NOT NULL,
   -- The sender's self-description as it was when the message was posted.
@@ -58,6 +60,10 @@ CREATE TABLE messages (
   reply_to integer,
   -- Client-chosen and unique per sender; absent for System messages.
   request_id text,
+  -- What the post reported to its sender: one entry per recipient, kept so that a replay returns the same result.
+  outlook_handles text[] NOT NULL,
+  outlooks text[] NOT NULL,
+  CHECK (cardinality(outlook_handles) = cardinality(outlooks)),
   created_at timestamptz NOT NULL,
   PRIMARY KEY (room_id, seq),
   UNIQUE (sender_id, request_id)
@@ -68,10 +74,9 @@ CREATE TABLE message_recipients (
   room_id text NOT NULL,
   seq integer NOT NULL,
   position integer NOT NULL,
-  participant_id bigint NOT NULL REFERENCES participants(id),
+  participant_id bigint NOT NULL,
   owner text NOT NULL,
   handle text NOT NULL,
   PRIMARY KEY (room_id, seq, participant_id),
   FOREIGN KEY (room_id, seq) REFERENCES messages(room_id, seq) ON DELETE CASCADE
 );
-CREATE INDEX message_recipients_participant ON message_recipients (participant_id);

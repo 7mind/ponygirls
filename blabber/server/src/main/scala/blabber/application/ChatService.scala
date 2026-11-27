@@ -18,15 +18,17 @@ final case class History(room: String, before: Option[Int], limit: Int)
 
 final case class ParticipantView(participant: Participant, presence: Presence)
 final case class Attached(room: Room, participant: ParticipantView, cursor: Int, roster: Vector[ParticipantView])
-final case class RecipientOutlook(handle: String, outlook: Outlook)
 final case class Posted(seq: Int, createdAt: Instant, recipients: Vector[RecipientOutlook], replayed: Boolean)
 final case class Pulled(messages: Vector[Message], omitted: Int, next: Int)
 final case class Roster(room: Room, participants: Vector[ParticipantView])
 
 /** Every rule of the service, over a [[ChatStore]]. Attach, detach and post lock their room, so they are serial per
-  * room; a pull and a history read lock nothing. */
+  * room; a pull and a history read lock nothing. A write is not cancelable from its admission to the store until its
+  * commit has been announced to the room's waiting pulls: a caller that goes away cannot leave a committed message
+  * unannounced. `background` is the same store through the admission reserved for work no request waits for. */
 final class ChatService(
   store: ChatStore,
+  background: ChatStore,
   signals: RoomSignals,
   limiter: PostLimiter,
   time: TimeSource,
@@ -69,7 +71,7 @@ final class ChatService(
     check(command.nick.matches(Syntax.Nick), "invalid nick")
     check(Syntax.plainText(command.about, Syntax.MaxAboutChars), s"about must be at most ${Syntax.MaxAboutChars} characters without control characters")
     check(command.topic.forall(Syntax.plainText(_, Syntax.MaxTopicChars)), s"topic must be at most ${Syntax.MaxTopicChars} characters without control characters")
-    clock.flatMap { now =>
+    IO.uncancelable(_ => clock.flatMap { now =>
       store.transaction { transaction =>
         val found = transaction.lockOrCreateRoom(command.room, defaultRetentionDays, caller.userId, now)
         val present = transaction.participants(found.id)
@@ -95,12 +97,12 @@ final class ChatService(
         topic.foreach { text =>
           transaction.setTopic(found.id, text)
           transaction.appendMessage(Message(found.id, head, MessageKind.System, participant.id, participant.owner, participant.handle.text,
-            participant.agent, Vector.empty, TopicPrefix + text, None, now), None)
+            participant.agent, Vector.empty, TopicPrefix + text, None, now), None, Vector.empty)
         }
         val room = found.copy(topic = topic.getOrElse(found.topic), lastSeq = head)
         (Attached(room, view(now)(participant), if (own.isEmpty) head else participant.ackedSeq, rosterOf(transaction, room.id, now)), topic.nonEmpty)
       }
-    }.flatMap { case (attached, posted) => IO.whenA(posted)(signals.publish(command.room)).as(attached) }
+    }.flatMap { case (attached, posted) => IO.whenA(posted)(signals.publish(command.room)).as(attached) })
   }
 
   def detach(caller: Principal, command: Detach): IO[Unit] = IO.defer {
@@ -116,15 +118,20 @@ final class ChatService(
         p => p.handle == handle
       case _ => throw Fault.invalid("exactly one of sessionKey and handle is required")
     }
-    clock.flatMap { now =>
+    IO.uncancelable(_ => clock.flatMap { now =>
       store.transaction { transaction =>
         val matching = transaction.lockRoom(command.room).toVector.flatMap(room => transaction.participants(room.id)).filter(target)
         if (matching.isEmpty) throw Fault.notFound("no such participant")
         val leaving = matching.find(_.active)
-        leaving.foreach(participant => transaction.leave(participant.id, now))
-        leaving.map(_.id)
+        leaving.foreach { participant =>
+          transaction.leave(participant.id, now)
+          // Under the room's lock, as every post of this participant is counted: a later attach and post of the same
+          // session cannot have its count dropped by this detach.
+          limiter.forget(participant.id)
+        }
+        leaving.nonEmpty
       }
-    }.flatMap(_.traverse_(left => IO(limiter.forget(left)) *> signals.publish(command.room)))
+    }.flatMap(left => IO.whenA(left)(signals.publish(command.room))))
   }
 
   def post(caller: Principal, command: Post): IO[Posted] = IO.defer {
@@ -138,18 +145,15 @@ final class ChatService(
     check(addressed.size <= limits.recipients, s"at most ${limits.recipients} recipients")
     check(command.replyTo.forall(_ >= 1), "invalid replyTo")
     val charged = new AtomicReference(Option.empty[PostLimiter.Charge])
-    clock.flatMap { now =>
+    IO.uncancelable(_ => clock.flatMap { now =>
       store.transaction { transaction =>
         val room = transaction.lockRoom(command.room).getOrElse(throw NotParticipating)
         val present = transaction.participants(room.id)
         val sender = present.find(p => p.active && p.owner == caller.userId && p.sessionKey == command.sessionKey).getOrElse(throw NotParticipating)
         val others = present.filter(p => p.active && p.id != sender.id)
         def outlooks(recipients: Vector[Participant]): Vector[RecipientOutlook] = recipients.map(r => RecipientOutlook(r.handle.text, outlook(sender, r, now)))
-        transaction.messageByRequest(sender.id, command.requestId) match {
-          case Some(original) =>
-            // The outlook is the present one of the original addressees; one that has left is not listed.
-            val recipients = if (original.direct) original.to.flatMap(r => others.find(_.id == r.participantId)) else others
-            (Posted(original.seq, original.createdAt, outlooks(recipients), replayed = true), false)
+        transaction.postByRequest(sender.id, command.requestId) match {
+          case Some(original) => (Posted(original.message.seq, original.message.createdAt, original.outlooks, replayed = true), false)
           case None =>
             if (addressed.contains(sender.handle)) throw Fault.invalid("a participant cannot address itself")
             val recipients = addressed.map(handle => others.find(_.handle == handle).getOrElse(throw unknownRecipient(handle, others)))
@@ -160,16 +164,18 @@ final class ChatService(
             limiter.admit(sender.id, command.body, now) match {
               case PostLimiter.Admission.Admitted(charge) => charged.set(Some(charge))
               case PostLimiter.Admission.RateLimited(retryAfter) => throw Fault.rateLimited(wholeSeconds(retryAfter))
+              case PostLimiter.Admission.Saturated(retryAfter) => throw Fault.rateLimited(wholeSeconds(retryAfter))
               case PostLimiter.Admission.Duplicate => throw Fault.conflict("identical message sent within the duplicate window")
             }
             val message = Message(room.id, room.lastSeq + 1, MessageKind.Chat, sender.id, sender.owner, sender.handle.text, sender.agent,
               recipients.map(r => Recipient(r.id, r.owner, r.handle.text)), command.body, command.replyTo, now)
-            transaction.appendMessage(message, Some(command.requestId))
-            (Posted(message.seq, message.createdAt, outlooks(if (message.direct) recipients else others), replayed = false), true)
+            val reported = outlooks(if (message.direct) recipients else others)
+            transaction.appendMessage(message, Some(command.requestId), reported)
+            (Posted(message.seq, message.createdAt, reported, replayed = false), true)
         }
       }
     }.onError { case _ => IO(charged.get.foreach(limiter.refund)) }
-      .flatMap { case (posted, stored) => IO.whenA(stored)(signals.publish(command.room)).as(posted) }
+      .flatMap { case (posted, stored) => IO.whenA(stored)(signals.publish(command.room)).as(posted) })
   }
 
   def pull(caller: Principal, command: Pull): IO[Pulled] = IO.defer {
@@ -178,27 +184,27 @@ final class ChatService(
     check(command.after >= 0, "invalid after")
     check(command.limit >= 1 && command.limit <= limits.pullMaxLimit, s"limit must be 1 to ${limits.pullMaxLimit}")
     check(command.waitMs >= 0 && command.waitMs <= limits.pullMaxWait.toMillis, s"waitMs must be 0 to ${limits.pullMaxWait.toMillis}")
-    // The head is read first and bounds the messages: whatever commits later is neither returned nor passed by `next`.
+    // `next` is the head of the state the messages were read in: what commits later is neither returned nor passed.
     val read = clock.flatMap { now =>
       store.transaction { transaction =>
-        val room = transaction.room(command.room).getOrElse(throw NotParticipating)
-        val participant = transaction.participantBySession(room.id, caller.userId, command.sessionKey).filter(_.active).getOrElse(throw NotParticipating)
-        if (!transaction.seen(participant.id, command.after.min(room.lastSeq), now, command.activity)) throw NotParticipating
-        val pending = transaction.pending(participant, command.after, room.lastSeq, command.limit)
-        Pulled(pending.messages, pending.omitted, room.lastSeq)
+        val participant = transaction.participantBySession(command.room, caller.userId, command.sessionKey).filter(_.active).getOrElse(throw NotParticipating)
+        if (!transaction.seen(participant.id, command.after, now, command.activity)) throw NotParticipating
+        val pending = transaction.pending(participant, command.after, command.limit).getOrElse(throw NotParticipating)
+        Pulled(pending.messages, pending.omitted, pending.head)
       }
     }
     if (command.waitMs == 0) read
     else signals.subscribe(command.room).use { subscription =>
       Deferred[IO, Unit].flatMap { expired =>
-        // One timer for the whole request: a wake that shows nothing visible waits for the rest of it.
+        // One timer for the whole request: a wake that shows nothing visible waits for the rest of it. At its end the
+        // store is read once more: a post that committed in time is returned even when its announcement is late.
         (time.sleep(command.waitMs.millis) *> expired.complete(())).background.surround {
           def attempt: IO[Pulled] = subscription.arm.flatMap { committed =>
             read.flatMap { pulled =>
               if (pulled.messages.nonEmpty) IO.pure(pulled)
               else IO.race(committed, expired.get).flatMap {
                 case Left(_) => attempt
-                case Right(_) => IO.pure(pulled)
+                case Right(_) => read
               }
             }
           }
@@ -233,10 +239,11 @@ final class ChatService(
 
   def rooms(caller: Principal): IO[Vector[Room]] = store.transaction(_.rooms(Option.unless(caller.admin)(caller.userId)))
 
-  /** One retention pass: each room in a transaction of its own, under the room's lock. */
+  /** One retention pass through the background admission: each room in a transaction of its own, under the room's
+    * lock. */
   def sweep: IO[Expired] = clock.flatMap { now =>
-    IO(limiter.prune(now)) *> store.transaction(_.rooms(None).map(_.id)).flatMap(_.traverse { id =>
-      store.transaction(transaction => transaction.lockRoom(id).fold(Expired(0, 0))(room => transaction.expire(room.id, now.minus(Duration.ofDays(room.retentionDays.toLong)))))
+    IO(limiter.prune(now)) *> background.transaction(_.rooms(None).map(_.id)).flatMap(_.traverse { id =>
+      background.transaction(transaction => transaction.lockRoom(id).fold(Expired(0, 0))(room => transaction.expire(room.id, now.minus(Duration.ofDays(room.retentionDays.toLong)))))
     }).map(_.foldLeft(Expired(0, 0))((sum, next) => Expired(sum.messages + next.messages, sum.participants + next.participants)))
   }
 }

@@ -12,8 +12,8 @@ import scala.concurrent.duration.*
 /** Fails the storing of a message while `failing` is set, after every check of the service has passed. */
 private final class RefusingStore(underlying: ChatStore, failing: AtomicBoolean) extends ChatStore {
   def transaction[A](work: ChatTransaction => A): IO[A] = underlying.transaction(transaction => work(new ForwardingTransaction(transaction) {
-    override def appendMessage(message: Message, requestId: Option[String]): Unit =
-      if (failing.get) throw new IllegalStateException("synthetic storage failure") else super.appendMessage(message, requestId)
+    override def appendMessage(message: Message, requestId: Option[String], outlooks: Vector[RecipientOutlook]): Unit =
+      if (failing.get) throw new IllegalStateException("synthetic storage failure") else super.appendMessage(message, requestId, outlooks)
   }))
 }
 
@@ -127,6 +127,37 @@ trait LimitsContract { self: ContractBase =>
     _ = assertEquals(world.limiter.participants, 1)
     _ <- world.time.advance(limits.duplicateWindow)
     _ <- world.post(Carol, "pi:c1", "from carol")
+    _ <- world.service.sweep
     _ = assertEquals(world.limiter.participants, 1)
+  } yield () }
+
+  check("a participant that does not fit the limiter is refused as rate-limited until another participant's windows have passed") { world =>
+    World.create(world.store, world.store, limits, limiterCapacity = 2).flatMap { small => for {
+      _ <- small.attach(Alice, "pi:a1", "api")
+      _ <- small.attach(Bob, "pi:b1", "reviewer")
+      _ <- small.attach(Carol, "pi:c1", "worker")
+      _ <- small.post(Alice, "pi:a1", "one")
+      _ <- small.time.advance(10.seconds)
+      _ <- small.post(Bob, "pi:b1", "two")
+      refused <- expectFault(small.post(Carol, "pi:c1", "three"), FaultCode.RateLimited)
+      _ = assertEquals(refused.retryAfterSeconds, Some(50L))
+      inside <- small.post(Bob, "pi:b1", "four")
+      _ = assertEquals((inside.seq, small.limiter.participants), (3, 2))
+      _ <- small.time.advance(50.seconds)
+      admitted <- small.post(Carol, "pi:c1", "three")
+      _ = assertEquals((admitted.seq, small.limiter.participants), (4, 2))
+    } yield () }
+  }
+
+  check("a detach forgets the participant's count before the session can attach and post again: its next count is kept") { world => for {
+    _ <- world.attach(Alice, "pi:a1", "api")
+    _ <- world.post(Alice, "pi:a1", "before the detach")
+    // Runs when the detach has committed and before the detach goes on: the session returns and posts.
+    _ <- world.store.afterNextTransaction(world.attach(Alice, "pi:a1", "api") *> world.post(Alice, "pi:a1", "same words").void)
+    _ <- world.detachSession(Alice, "pi:a1")
+    _ = assertEquals(world.limiter.participants, 1)
+    _ <- expectFault(world.post(Alice, "pi:a1", "same words"), FaultCode.Conflict)
+    stored <- world.history(Alice)
+    _ = assertEquals(bodies(stored), Vector("before the detach", "same words"))
   } yield () }
 }

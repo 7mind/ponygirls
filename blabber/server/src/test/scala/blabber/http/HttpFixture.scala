@@ -38,7 +38,7 @@ final case class Reply(status: Int, body: String, headers: Headers) {
 }
 
 /** The real routes over a service on the in-memory store, with the log lines they wrote. */
-final class Routes(val world: World, val http: Http, val lines: Ref[IO, Vector[String]]) {
+final class Routes(val world: World, val http: Http, val lines: Ref[IO, Vector[String]], val connections: Connections) {
   def send(request: Request[IO]): IO[Reply] =
     http.app.run(request).flatMap(response => response.bodyText.compile.string.map(Reply(response.status.code, _, response.headers)))
   def request(method: Method, path: String, token: Option[String], body: Option[String]): Request[IO] = {
@@ -64,6 +64,7 @@ object Routes {
   def create(limits: Limits, store: ChatStore): IO[Routes] = for {
     world <- World.create(store, limits)
     lines <- Ref.of[IO, Vector[String]](Vector.empty)
-  } yield new Routes(world, new Http(Accounts.auth, world.service, Http.maxRequestBytes(limits), line => lines.update(_ :+ line)), lines)
+    connections <- Connections.create
+  } yield new Routes(world, new Http(Accounts.auth, world.service, connections, Http.maxRequestBytes(limits), line => lines.update(_ :+ line)), lines, connections)
   def create(limits: Limits): IO[Routes] = IO(new MemoryChatStore).flatMap(create(limits, _))
 }

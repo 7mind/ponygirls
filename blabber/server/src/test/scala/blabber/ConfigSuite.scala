@@ -65,6 +65,9 @@ final class ConfigSuite extends munit.FunSuite {
     assertEquals(at("listenPort")(Json.fromInt(0)), "invalid configuration: listenPort")
     assertEquals(at("listenPort")(Json.fromInt(65536)), "invalid configuration: listenPort")
     assertEquals(at("listenHost")(Json.fromString("")), "invalid configuration: listenHost")
+    assertEquals(at("listenHost")(Json.fromString("not a host")), "invalid configuration: listenHost")
+    assertEquals(Config.load(write(change(List("listenHost"), Some(Json.fromString("::1"))))).listenHost, "::1")
+    assertEquals(Config.load(write(change(List("listenHost"), Some(Json.fromString("blabber.example"))))).listenHost, "blabber.example")
     assertEquals(at("maxConnections")(Json.fromInt(0)), "invalid configuration: maxConnections")
     assertEquals(at("limits", "bodyBytes")(Json.fromInt(0)), "invalid configuration: limits.bodyBytes")
     assertEquals(at("limits", "postsPerMinute")(Json.fromDoubleOrNull(1.5)), "invalid configuration: limits.postsPerMinute")
@@ -119,6 +122,11 @@ final class ConfigSuite extends munit.FunSuite {
     assertEquals(line, "blabber failure stage=config code=config error=ConfigFault message=\"malformed credential file\"\n")
     assertEquals(startFailure("check-config", configured(operator, operator).toString),
       (cats.effect.ExitCode.Error, "blabber failure stage=config code=config error=ConfigFault message=\"duplicate token\"\n"))
+    // check-config refuses what serve would refuse: a listen host that is none.
+    val users2 = Json.arr()
+    val invalidHost = write(change(List("listenHost"), Some(Json.fromString("not a host"))).mapObject(_.add("auth", Json.obj("users" -> users2))))
+    assertEquals(startFailure("check-config", invalidHost.toString),
+      (cats.effect.ExitCode.Error, "blabber failure stage=config code=config error=ConfigFault message=\"invalid configuration: listenHost\"\n"))
     val (missingCode, missingLine) = startFailure("check-config", write(change(List("limits", "bodyBytes"), None)).toString)
     assertEquals((missingCode, missingLine), (cats.effect.ExitCode.Error, "blabber failure stage=config code=config error=ConfigFault message=\"invalid configuration: limits.bodyBytes\"\n"))
   }
