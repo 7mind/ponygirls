@@ -13,6 +13,7 @@ import { historyCursorCases, pullCursorCases } from "./cursors.ts";
 import { identityCases } from "./identity.ts";
 import { outlookCases } from "./outlooks.ts";
 import { peopleCases } from "./people.ts";
+import { refusalCases } from "./refusals.ts";
 import { replyCases } from "./replies.ts";
 import { retentionCases } from "./retention.ts";
 import { roomListCases } from "./rooms.ts";
@@ -37,6 +38,7 @@ export function blabberClientContract(label: string, profile: WorldProfile, open
   administratorCases(scenario);
   archiveCases(scenario);
   replyCases(scenario);
+  refusalCases(scenario);
   retentionCases(scenario);
   searchCases(scenario);
   wireCases(scenario);

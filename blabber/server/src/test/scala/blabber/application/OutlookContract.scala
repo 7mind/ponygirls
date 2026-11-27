@@ -23,6 +23,24 @@ trait OutlookContract { self: ContractBase =>
     } yield ()
   }
 
+  check("a pull records its activity once, at admission: an older pull still waiting does not replace a newer report at its deadline (R34)") { world => for {
+    _ <- world.attach(Alice, "pi:a1", "api")
+    _ <- world.attach(Bob, "pi:b1", "worker")
+    _ <- world.join(BobPerson)
+    older <- world.pull(Bob, "pi:b1", after = 0, waitMs = 10000, activity = Activity.IdleBudgetSpent).start
+    _ <- eventually("the older pull waits")((world.signals.subscribers(MainRoom), world.time.sleepers).mapN((subscribers, timers) => subscribers == 1 && timers.size == 1))
+    _ <- world.time.advance(1.second)
+    _ <- world.pull(Bob, "pi:b1", after = 0, activity = Activity.IdleHeld)
+    _ <- world.time.advance(9.seconds)
+    expired <- older.joinWithNever
+    _ = assertEquals(expired.messages, Vector.empty)
+    seen <- world.participant(Alice, "bob/worker")
+    // The deadline's read is a sight of the session: it records the time, not the activity.
+    _ = assertEquals((seen.participant.activity, seen.participant.lastSeenAt), (Activity.IdleHeld, Some(Start.plusSeconds(10))))
+    fromPerson <- world.say(BobPerson, "from bob in person", to = Vector("bob/worker"))
+    _ = assertEquals(fromPerson.recipients, Vector(RecipientOutlook("bob/worker", Outlook.Held)))
+  } yield () }
+
   check("the outlook of a spent budget, a hold and an unreported activity depends on who sends and to whom; a replay returns what was stored") { world =>
     def outlooks(posted: Posted): Map[String, Outlook] = posted.recipients.map(r => r.handle -> r.outlook).toMap
     for {

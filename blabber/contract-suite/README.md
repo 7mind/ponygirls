@@ -2,7 +2,7 @@
 
 One executable description of `blabber.api` 0.2.0 for clients (design draft, unit U2). The clauses are the comments
 of `blabber/models/current.baboon`, sections 5 and 7 of the design, the pilot's behaviour that 0.2.0 keeps
-(`blabber/README.md`), and the contract rulings of sets 1 to 4 (2026-11-27, R1 to R30), which the model's comments and
+(`blabber/README.md`), and the contract rulings of sets 1 to 4 (2026-11-27, R1 to R30) and R34 to R36, which the model's comments and
 `blabber/README.md` now state. The contract is frozen since set 4.
 
 - `src/client.ts`: the client interfaces, one per kind of caller: `SessionClient` (a bearer token, the agent
@@ -47,6 +47,16 @@ none fails a case as much as a missing one; the wire cases require `"reason": nu
 one. The activities of ruling R24 and the outlook rule of R25 (its precedence, the restored and the spent budget, the
 hold, the unreported activity, a replay) are `suite/outlooks.ts`; the precedence of `NotAccepting` and `Away` needs
 `controlsTime`, the cases with a person `browsers`.
+
+`suite/refusals.ts` holds ruling R35 (the order of the refusals of `attach` and `join`: a taken nick in a full room,
+a full room or a taken nick at the end of the sequence, an archived room at the end of the sequence, invalid input in
+an archived room) and R36 (the routes that need a participant record answer a caller without one alike for an absent,
+an open and an archived room). The pull that reports its activity once (R34) is in `suite/outlooks.ts`.
+
+The two legs differ in their limits: the in-memory leg declares the production values, the bridge leg
+`DISTINCT_LIMITS` (`memory/world.ts`), where every limit `whoami` reports from configuration differs from the others
+and from production, so that a service reporting defaults fails the `whoami` case. No case may assume a production
+value.
 
 The absence sweep (ruling R22) measures from the later of a participant's last sight and its latest attach or join,
 also one made while it was already active: a person who joins again while joined is kept for another absence period

@@ -287,32 +287,34 @@ final class ChatService(
     check(command.limit >= 1 && command.limit <= limits.pullMaxLimit, s"limit must be 1 to ${limits.pullMaxLimit}")
     check(command.waitMs >= 0 && command.waitMs <= limits.pullMaxWait.toMillis, s"waitMs must be 0 to ${limits.pullMaxWait.toMillis}")
     // `next` is the head of the state the messages were read in: what commits later is neither returned nor passed.
-    val read = clock.flatMap { now =>
+    // The activity is recorded by the first read only, at admission (R34): a later read of a waiting pull must not
+    // replace what a newer pull of the session reported meanwhile.
+    def read(report: Option[Activity]): IO[Pulled] = clock.flatMap { now =>
       store.transaction { transaction =>
         val found = transaction.participantBySession(command.room, caller.accountId, command.sessionKey).filter(_.active).getOrElse(throw NotParticipating)
         // The participant as recorded, which nothing changes before this transaction ends: what it accepts now. The head
         // its acknowledgement was clamped to is the answer's head: a commit after it is neither returned nor passed.
-        val seen = transaction.seen(found.id, command.after, now, command.activity).getOrElse(throw NotParticipating)
+        val seen = transaction.seen(found.id, command.after, now, report).getOrElse(throw NotParticipating)
         val pending = transaction.pending(seen.participant, command.after, seen.head, command.limit).getOrElse(throw NotParticipating)
         Pulled(pending.messages, pending.omitted, pending.head)
       }
     }
-    if (command.waitMs == 0) read
+    if (command.waitMs == 0) read(Some(command.activity))
     else signals.subscribe(command.room).use { subscription =>
       Deferred[IO, Unit].flatMap { expired =>
         // One timer for the whole request: a wake that shows nothing visible waits for the rest of it. At its end the
         // store is read once more: a post that committed in time is returned even when its announcement is late.
         (time.sleep(command.waitMs.millis) *> expired.complete(())).background.surround {
-          def attempt: IO[Pulled] = subscription.arm.flatMap { committed =>
-            read.flatMap { pulled =>
+          def attempt(report: Option[Activity]): IO[Pulled] = subscription.arm.flatMap { committed =>
+            read(report).flatMap { pulled =>
               if (pulled.messages.nonEmpty) IO.pure(pulled)
               else IO.race(committed, expired.get).flatMap {
-                case Left(_) => attempt
-                case Right(_) => read
+                case Left(_) => attempt(None)
+                case Right(_) => read(None)
               }
             }
           }
-          attempt
+          attempt(Some(command.activity))
         }
       }
     }

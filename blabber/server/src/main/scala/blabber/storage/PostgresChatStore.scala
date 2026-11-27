@@ -189,14 +189,14 @@ object PostgresChatStore {
             RETURNING (SELECT r.last_seq FROM rooms r WHERE r.id=p.room_id) AS head""", at, id, unlessAfter)(_.getInt("head")).headOption
     def leave(id: Long, at: Instant): Unit =
       if (update(c, "UPDATE participants SET state='left',left_at=? WHERE id=?", at, id) != 1) refuse("unknown participant")
-    def seen(id: Long, after: Int, at: Instant, activity: Activity): Option[Seen] =
+    def seen(id: Long, after: Int, at: Instant, activity: Option[Activity]): Option[Seen] =
       // The update locks the participant's row until the transaction ends: an attach that would change it waits. The head
       // is read once, by this statement, without a lock on the room: the acknowledgement and the answer's head agree.
       rows(c,
         s"""WITH room AS (SELECT r.last_seq FROM rooms r JOIN participants q ON q.room_id=r.id WHERE q.id=?)
-            UPDATE participants p SET acked_seq=GREATEST(p.acked_seq,LEAST(?,room.last_seq)),last_seen_at=?,activity=?
+            UPDATE participants p SET acked_seq=GREATEST(p.acked_seq,LEAST(?,room.last_seq)),last_seen_at=?,activity=COALESCE(?,p.activity)
             FROM room WHERE p.id=? AND p.state='active' RETURNING ${ParticipantColumns.split(',').map("p." + _).mkString(",")},room.last_seq AS head""",
-        id, after, at, Activities(activity), id)(r => Seen(participant(r), r.getInt("head"))).headOption
+        id, after, at, activity.map(Activities), id)(r => Seen(participant(r), r.getInt("head"))).headOption
     def markRead(id: Long, seq: Int): Option[Int] =
       rows(c,
         """UPDATE participants p SET acked_seq=GREATEST(p.acked_seq,LEAST(?,(SELECT r.last_seq FROM rooms r WHERE r.id=p.room_id)))

@@ -116,10 +116,11 @@ trait ChatTransaction {
   def touch(id: Long, at: Instant, unlessAfter: Instant): Option[Int]
   def leave(id: Long, at: Instant): Unit
   /** Records a pull of an active participant: it acknowledges `after`, never backwards and never beyond the head of
-    * its room, read by the same statement and returned with it. The participant as it is after that, and as it stays
+    * its room, read by the same statement and returned with it, and the reported activity when one is given (only a
+    * pull's first read gives one). The participant as it is after that, and as it stays
     * until the transaction ends (nothing else can change it meanwhile); empty when it is not active (any more). Takes no
     * lock on the room. */
-  def seen(id: Long, after: Int, at: Instant, activity: Activity): Option[Seen]
+  def seen(id: Long, after: Int, at: Instant, activity: Option[Activity]): Option[Seen]
   /** Moves the acknowledged sequence of an active participant forward to `seq`, never backwards and never beyond the
     * head of its room, in one statement; the value afterwards, or empty when it is not active. */
   def markRead(id: Long, seq: Int): Option[Int]
