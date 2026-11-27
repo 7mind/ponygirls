@@ -97,12 +97,16 @@ export function agentParts(agent: AgentInfo): AgentParts {
   };
 }
 
+/**
+ * The last characters: a Pi session id is a UUIDv7, whose leading digits are a
+ * timestamp that sessions started within days of each other share.
+ */
 function shortSession(session: string): string {
-  return session.slice(0, SESSION_SHOWN_CHARS);
+  return session.slice(-SESSION_SHOWN_CHARS);
 }
 
 /**
- * `pi on alice@build01, model anthropic/claude-opus-5-5 (high), session 01a2b3c4`,
+ * `pi on alice@build01, model anthropic/claude-opus-5-5 (high), session e3f4a5b6`,
  * without the parts that were not reported. `fullSession` shows the whole session id.
  */
 export function describeAgent(agent: AgentInfo, fullSession: boolean): string {
@@ -133,7 +137,7 @@ export function agentSummaryParts(agent: AgentInfo): string[] {
   return sections;
 }
 
-/** The roster columns between handle and presence: harness, `username@hostname`, `model (effort)`, `session <8>`. */
+/** The roster columns between handle and presence: harness, `username@hostname`, `model (effort)`, `session <last 8>`. */
 export function rosterAgentColumns(agent: AgentInfo): string[] {
   const parts = agentParts(agent);
   const columns = [parts.harness];
