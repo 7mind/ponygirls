@@ -1,7 +1,7 @@
 package blabber.http
 
 import blabber.auth.Auth
-import blabber.domain.Caller
+import blabber.domain.{Caller, Fault}
 import cats.effect.IO
 import org.http4s.Request
 import org.typelevel.ci.CIString
@@ -11,9 +11,19 @@ import org.typelevel.ci.CIString
   * knows browser sessions. */
 trait Callers {
   def identify(request: Request[IO]): IO[Caller]
+  /** The standing of the same credential now, for a request that waited after [[identify]] (search, after its query
+    * vector): the caller as it is now, with its current role, or `unauthorized` when the credential no longer
+    * authenticates the same account and credential id. */
+  def recheck(request: Request[IO], caller: Caller): IO[Caller]
 }
 object Callers {
-  /** The configured bearer tokens of [[Auth]]: every caller holds credential kind Bearer. */
-  def bearer(auth: Auth): Callers = request =>
-    IO(auth.authenticate(request.headers.headers.filter(_.name == CIString("Authorization")).map(_.value).toVector))
+  /** The configured bearer tokens of [[Auth]]: every caller holds credential kind Bearer. A recheck authenticates the
+    * request's token again. */
+  def bearer(auth: Auth): Callers = new Callers {
+    def identify(request: Request[IO]): IO[Caller] =
+      IO(auth.authenticate(request.headers.headers.filter(_.name == CIString("Authorization")).map(_.value).toVector))
+    def recheck(request: Request[IO], caller: Caller): IO[Caller] = identify(request).flatMap { now =>
+      if (now.accountId == caller.accountId && now.credentialId == caller.credentialId) IO.pure(now) else IO.raiseError(Fault.unauthorized)
+    }
+  }
 }

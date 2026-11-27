@@ -84,12 +84,16 @@ ones of the shared database runtime under `database.limits` (`startWaitMs`, `req
 - `indexing.defaultEnabled`: whether an account's messages are indexed for search, the one answer of every account until
   the account unit gives each its own ("Search"). `true` in the example, as in the other services.
 - `retrieval`: the search index. `maxChunkBytes` (4 to 262144; 8192, the body limit, makes every message one chunk; a
-  change projects every message again); `embedding`: `null` (lexical search only, nothing leaves the machine) or the
-  shared endpoint description of Haystack's configuration (`operationUrl`, `model`, `revision`, `dimensions`,
-  `sendDimensions`, `documentPrefix`, `queryPrefix`, `normalization` `cosine`, `credentialFile` an absolute path,
-  `deadlineMs`, `maxResponseBytes`, `maxBatch`, `maxInputBytes`, `maxRequestBytes`), refused when a chunk with the
-  document prefix exceeds `maxInputBytes` or `batchSize` exceeds `maxBatch`; `maxConcurrent` and `maxQueued`: the
-  endpoint client's admission; `batchSize`, `leaseSeconds` (3 to 86400) and `pollIntervalMs`: the embedding worker's
+  change projects every message again), refused when a body of `limits.bodyBytes` could be cut into more chunks than
+  the library accepts in one source (100000; at most `2 * (bodyBytes / (maxChunkBytes + 1)) + 1`), so that a post never
+  fails for indexing; `embedding`: `null` (lexical search only, nothing leaves the machine) or the shared endpoint
+  description of Haystack's configuration (`operationUrl`, `model`, `revision`, `dimensions`, `sendDimensions`,
+  `documentPrefix`, `queryPrefix`, `normalization` `cosine`, `credentialFile` an absolute path, `deadlineMs`,
+  `maxResponseBytes`, `maxBatch`, `maxInputBytes`, `maxRequestBytes`), refused when a chunk with the document prefix
+  exceeds `maxInputBytes`, `batchSize` exceeds `maxBatch`, or the largest document request (`batchSize` chunks of
+  `maxChunkBytes` control characters, each escaped as six bytes, as the shared client serialises them) exceeds
+  `maxRequestBytes`; `maxConcurrent` and `maxQueued`: the admission of each of the endpoint's two clients (queries,
+  documents); `batchSize`, `leaseSeconds` (3 to 86400) and `pollIntervalMs`: the embedding worker's
   chunks per request, claim lease, and wait when idle or after a failure.
 - `limits`, `presenceWindowMs`, `retention`: as named in the example. `pullMaxWaitMs` is at most 50000 (Ember closes
   an idle connection after 60 s). `whoami` reports the limits as `Identity.limits` (ruling R26): `bodyBytes`,
@@ -248,15 +252,16 @@ are stated in the model's comments and here; with the tests these are their refe
 
 One index of room and direct messages (owner decision Q207) in the shared retrieval library (`shared/retrieval-core`,
 `shared/retrieval-postgres`), namespace `blabber`, searched by words always and by meaning with a configured embedding
-endpoint (design section 8; `application.SearchService`, `retrieval/`).
+endpoint (design section 8; rulings R37 to R48 in the model's comments; `application.SearchService`, `retrieval/`).
 
 - **What is indexed.** Each Chat message is one source, `<room>/<seq>`, whose only text is its body, cut into chunks of
   at most `maxChunkBytes` on code point boundaries (`retrieval.MessageProjection`); its attributes are `room`,
   `direct`, `senderOwner` and `senderKind`; its expiry is its creation plus the room's retention, after which no search
-  finds it, before any sweep. System messages are not indexed. The projection is written by the transaction that stores
-  the message (a post or say that rolls back leaves nothing) and only when the sender's messages are indexed
-  (`retrieval.IndexingPreferences`, below). The retention sweep deletes every row of the library's tables that belongs
-  to a message it deletes (`purge`, in the sweep's transaction), accepted vectors included.
+  finds it, before any sweep (R45). System messages are not indexed. The projection is written by the transaction that
+  stores the message (a post or say that rolls back leaves nothing), eligible (found, embedded) exactly while the
+  sender's messages are indexed ("The preference", below). The retention sweep deletes every row of the library's
+  tables that belongs to a message it deletes (`purge`, in the sweep's transaction), accepted vectors included, paused
+  or not.
 - **Visibility by labels** (owner decision Q206). A room message of room R carries the audience `r:R`; a direct
   message `d:R:<account>` of each party (its sender's account and each recipient's) and `x:R`. A query carries, for each
   room of its scope, `r:R` and `d:R:<caller's account>`, and `x:R` when the caller asked for `othersDirect` and may: an
@@ -269,26 +274,57 @@ endpoint (design section 8; `application.SearchService`, `retrieval/`).
   the rooms of which the caller's account is a member, for a token as for a browser session (an administrator's reach
   beyond its rooms needs `room`). Archived rooms only with `includeArchived`; a named archived room without it is an
   empty scope. More than 512 rooms is `invalid` ("name a room").
-- **Order.** The request's syntax (`invalid`: a blank query or one beyond 2048 UTF-16 units, `limit` outside 1 to 50,
-  a negative `offset` or one at or beyond the ranking window of Semantic (1000) and Hybrid (2000), a malformed `room` or
-  `sender`); the named room's readability (`not-found`); `othersDirect` (`forbidden`); a mode the service cannot serve
-  (`unavailable`, "semantic retrieval is not configured; lexical-only capability", also for an empty scope); the scope
-  limit (`invalid`); an empty scope is then the empty result (no hit, `total` 0, `pending` 0, the mode's `countScope`
-  and `rankingLimit`) without asking the endpoint; then the query vector (`unavailable`, "query embedding failed").
-- **One state.** The scope is read in the transaction that asks the index, and again after it with every hit's message
-  (read from Blabber's table, the message as history shows it). When the two reads differ or a hit's message is gone
-  (a sweep, a removal or an archive committed in between), the page is discarded whole and read again; after three
-  reads the answer is `unavailable` with `Retry-After: 1`. A hit outside what history shows the caller is a violated
-  invariant (503, logged by class name), never an answer.
+- **Order** (R38). An undecodable body or a malformed `room`, `invalid`; a named room that is absent or that the caller
+  may not read, `not-found` ("no such room", alike for both) before any other member is judged; the other members,
+  `invalid` (a blank query (R37) or one beyond 2048 UTF-16 units, `limit` outside 1 to 50, a negative `offset` or one
+  at or beyond the mode's ranking window, 1000 for Semantic and 2000 for Hybrid (R43), a malformed `sender` (R46));
+  `othersDirect` without the right, `forbidden`; a mode the service cannot serve, `unavailable` ("semantic retrieval is
+  not configured; lexical-only capability", also for an empty scope); more than 512 rooms after archived ones are
+  dropped, `invalid` (R41); an empty scope is then the empty result (no hit, `total` 0, `pending` 0, the mode's
+  `countScope` and `rankingLimit`) without asking the endpoint (R39, R40); then the query vector (`unavailable`, "query
+  embedding failed"). A well-formed `sender` without a visible message gives an empty result (R46).
+- **One state.** After the query vector the caller's standing is read again (`Callers.recheck`), and that caller reads
+  the page and its re-reads. The scope is read in the transaction that asks the index, and again after it with every
+  hit's message, read under the reader's own predicates (membership and direct-message party, as `history` reads).
+  When the two reads differ or a hit is gone or no longer readable (a sweep, a removal or an archive committed in
+  between), the page is discarded whole and read again; after three reads the answer is R44: `unavailable` with
+  `Retry-After: 1` and the message "what this search may see is changing; retry". A hit outside the query's scope is a
+  violated invariant (503, logged by class name), never an answer.
+- **The semantic leg is exact** (`SemanticScan.Exact` of `shared/retrieval-postgres`, U13-01): Semantic and Hybrid
+  rank by an exact scan over the published chunks the caller may see, so no row hidden from the caller chooses the
+  path or takes part in an index walk, and the hidden rows change no hit, score, `total` or `pending`. The cost is a
+  cosine distance for every published chunk in the query's scope per semantic query (and the authorisation join over
+  the namespace's chunks): linear in that scope, without the HNSW index. It is meant to hold to about the library's own
+  exact-scan bound, 20000 published chunks in one caller's scope, at interactive latency; beyond it a search slows in
+  proportion. Scores are comparable within one answer only (R47).
 - **The result.** `countScope` is the library's: `ExactMatches` for Lexical (`total` counts every match, `rankingLimit`
   null, `pending` 0); `CandidateWindow` for Semantic and Hybrid (`total` counts the candidate window, `rankingLimit` 1000
   or 2000, `pending` the sources in scope not embedded yet). `chunkStart` and `chunkEnd` are the UTF-16 offsets of the
   hit's best chunk. `capabilities`: `modes` Lexical, with an endpoint also Semantic and Hybrid; `directModes` the same
   list (direct messages are in the same index).
-- **The worker.** With an endpoint, the library's `IndexingWorker` runs on the background admission beside retention:
-  it claims a job, sends the chunks in batches of `batchSize` and publishes the vectors; a failed attempt is requeued
-  with the library's back-off (2 s doubling to 5 min, on the service's clock) and logged as one line of identifiers and
-  a fixed code. Without an endpoint no job is queued and no worker runs.
+- **The endpoint's two admissions** (U13-02). Queries and documents have a client each (`retrieval.EmbeddingClients`),
+  each with `maxConcurrent` running and `maxQueued` waiting requests and connections of its own: the worker cannot fill
+  the queue a query waits in. The endpoint therefore sees up to twice `maxConcurrent` requests at once.
+- **The worker** (`application.EmbeddingWorker`). With an endpoint it runs on the background admission beside
+  retention, through the library's claim, reuse of accepted batches, acceptance, publication, lease renewal and back-off
+  (2 s doubling to 5 min, on the service's clock), as the library's `IndexingWorker` does, with one check more: each
+  document request is admitted to the endpoint's transport only after a fresh transaction renewed the claim and found
+  the sender's messages indexed now, so a pause stops every request not yet sent, also one that waited in the client's
+  queue (a request already sent can finish; its answer is discarded once the source is paused). A failed attempt is
+  logged as one line of identifiers and a fixed code (`paused` for a paused sender). Without an endpoint no job is
+  queued and no worker runs.
+- **The preference** (R48, Q207). While a sender's messages are not indexed, nobody finds or counts them and no request
+  to the endpoint carries their text; what was indexed is kept; resuming sends no unchanged text again (an embedded
+  message is found again with its vectors; one posted while paused is embedded then); retention purges regardless. The
+  other services get this from the library's account-controlled form (the preference read inside the library's SQL at
+  query time, and checked by its worker before each document request); that form needs a `Blabber` case of
+  `IndexingService` in `shared/service-auth`, which this unit does not change. Here: a message's source is eligible
+  exactly while its sender's answer is on (`MessageIndexer`, at each post and at start); a change of an answer is
+  applied room by room, each room in one transaction under its lock (`SearchService.follow`), and reported as one line
+  (the account id; for a failure the error's class), a failed application retried every 5 s. From the moment the port
+  answers off, until that application committed for a room, a search whose scope holds the room answers R44
+  (`retrieval.SearchableRooms`: for each sender, the rooms where it may still have an eligible source, process-local),
+  and the worker refuses the sender's requests at the transport.
 - **At start**, after the migrations, every retained Chat message is projected again under the current policy, profile
   and answers, room by room under the room's lock: a changed `maxChunkBytes` or embedding profile rebuilds the index (the
   worker embeds again), a changed default answer applies to every message.
@@ -428,15 +464,11 @@ replica), like the pull signals.
   write a sight of the person (at most once per third of the presence window and room).
 - `Identity.actor` is computed with the shared account code's rule, copied until the server depends on that code.
 - `pilot-server.sh run` identifies the PostgreSQL it started by process id.
-- Search: with more than 20000 published chunks in the namespace, the semantic leg uses the library's approximate HNSW
-  scan, which applies the caller's labels as a filter while it walks the graph, within 200000 scanned tuples
-  (`CandidatePolicy`). Where that many chunks the caller may not see lie nearer to the query than its own, it gets fewer
-  candidates than the window; below 20000 the leg is an exact scan over what the caller may see. (The library makes that
-  choice over in-scope publications only in its account-controlled form, which needs a `Blabber` case of
-  `IndexingService` in `shared/service-auth`.) The projection at start rewrites every retained message (about ten statements
-  each), so a start takes longer with more retained messages. A changed answer is applied room by room: a failure is
-  logged (account id and error class) and retried every 5 s; until it succeeds the account's messages keep their earlier
-  state.
+- Search: the semantic leg's exact scan costs time linear in the published chunks of a caller's scope ("Search"). The
+  projection at start rewrites every retained message (about ten statements each), so a start takes longer with more
+  retained messages. A changed answer is applied room by room, each room in one transaction that holds the room's lock
+  while it rewrites the account's messages there; until it succeeds, searches of a room it has not applied answer R44.
+  `SearchableRooms` is process-local: one replica.
 
 ## For the accounts unit
 
@@ -474,19 +506,21 @@ replica), like the pull signals.
 - A browser-session request whose `X-Account-Actor` is another account's is `conflict` with the reason
   `actor-mismatch` (ruling R27). Nothing on this branch raises it; the unit that adds the actor check adds
   `FaultReason.ActorMismatch` (wire `actor-mismatch`) to `domain.FaultReason` and sets it there.
-- **The indexing preference** (design 8.2, Q207) is the port `retrieval.IndexingPreferences`: `indexed(account):
-  Boolean`, read under the lock of the room whose message is projected, and `changes: Stream[IO, String]`, each account
-  whose answer changed, emitted after `indexed` answers the new value. `IndexingPreferences.configured(defaultEnabled)`
-  answers `indexing.defaultEnabled` for everybody and never changes. The account unit implements the port over the shared
-  account tables (`IndexingPolicy.enabled(userChoice, adminOverride)` of `shared/service-auth`) and passes it to `Main`'s
-  `MessageIndexer` and `SearchService`; `SearchService.follow` applies each change: for every room, under its lock, it
-  projects every retained message of the account again. On: each is put into the index (a message posted while off is
-  indexed then, and embedded again by the worker). Off: every row the index holds of the account's messages is purged,
-  vectors included, so that they are neither found by anybody nor embedded; a provider request admitted before the
-  purge can still finish, and its answer is discarded. Delivery and history are not affected. The `indexing` block then
-  gains the shared `allowOptIn` and `allowOptOut`.
-- Search reads the caller once per request (`Callers`); the account unit's re-check of a credential after the query
-  vector's wait belongs before `SearchService.search`'s transaction (design 8.3, step 3).
+- **The indexing preference** (design 8.2, Q207, R48) is the port `retrieval.IndexingPreferences`: `indexed(account):
+  Boolean`, read under the lock of the room whose message is projected, by every search for the senders of its scope
+  and by the worker at each document request's admission, and `changes: Stream[IO, String]`, each account whose answer
+  changed, emitted after `indexed` answers the new value. `IndexingPreferences.configured(defaultEnabled)` answers
+  `indexing.defaultEnabled` for everybody and never changes. The account unit implements the port over the shared
+  account tables (`IndexingPolicy.enabled(userChoice, adminOverride)` of `shared/service-auth`); `indexed` must answer
+  off from the moment the change is decided, before the change is emitted. `SearchService.follow` then applies it
+  ("Search", "The preference"): off pauses (the index keeps every row, nobody finds the messages, nothing more is sent),
+  on resumes. Delivery and history are not affected. Alternatively the unit may add a `Blabber` case to
+  `IndexingService` and construct the index in the library's account-controlled form, as Haystack does. The `indexing`
+  block then gains the shared `allowOptIn` and `allowOptOut`.
+- **`Callers.recheck(request, caller): IO[Caller]`** reads the standing of the request's credential again: the caller as
+  it is now (its role included), or `unauthorized` when the credential no longer authenticates the same account and
+  credential id. Search calls it after its query vector and reads the page as the returned caller. The bearer
+  implementation authenticates the token again; the account unit's reads the session again.
 - The table `declared_ids` (design 4.3) exists in the schema and is not used yet. The `auth` block of the
   configuration and `scripts/pilot-server.sh` are the pilot's and go with this unit's replacement.
 
@@ -521,14 +555,21 @@ nix develop .#backend --command blabber/scripts/test-postgres.sh
 `domain.OutlookRuleSuite` is the table of ruling R25 over `Outlook.of`, every row and the precedence between rows.
 Search: `application.SearchContract` (both stores, by words; the in-memory store's index, `storage.MemorySearchIndex`, is
 a second implementation of the library's guarantees without an embedding profile) holds the visibility table (every
-kind of caller against every kind of message, `total` and `pending` included), the comparison of every answer a
-non-party gets with and without a direct message between others, the order of the refusals, the scope limit, paging,
-expiry and retention, a rolled-back post and the indexing preference through a test port that changes its answer;
-`storage.PostgresSearchSuite` holds the same table and comparison for Semantic and Hybrid with a scripted endpoint
-(before and after its worker), the transaction of a post, the purge by retention inspected in every table of the
-library, the worker's back-off on the service's clock, a server without an endpoint, what the endpoint receives under
-the preference, the fixed `unavailable` texts, commits during the query's embedding and between the scope's reads, the
-projection at start and the schema's installation by a role without superuser rights. One
+kind of caller against every kind of message, direct messages in an archived room included, with the service's
+`othersDirect` setting on and off, `total` and `pending` included), the comparison of every answer a non-party gets with
+and without a direct message between others, the order of the refusals (R38), the scope limit, paging, expiry and
+retention, a rolled-back post and the indexing preference (R44 until a pause is applied, then paused, then resumed)
+through a test port that changes its answer; `storage.PostgresSearchSuite` holds the same table (both settings) and
+comparison for Semantic and Hybrid with a scripted endpoint (before and after the worker), hidden sources nearer to the
+query than every visible one and more than a small ranking window, the statements of a semantic query (no count of the
+namespace, no index walk), the transaction of a post, the purge by retention inspected in every table of the library,
+the worker's back-off on the service's clock, a server without an endpoint, the two admissions of the endpoint with the
+document slot held on a scripted transport, the pause applied while a room's update is held, a failed application, a
+document request queued when its sender is paused, a resume that sends no unchanged text, the recheck of the caller
+after the query's wait, the fixed `unavailable` texts, commits during the query's embedding and between the scope's
+reads, the projection at start and the schema's installation by a role without superuser rights. A service clock that
+drives the worker starts at the time of the run (the library judges a claim's expiry by the real clock); preference
+cases wait on the service's reports and the clock's sleepers, never on elapsed time. One
 behavioural contract (`server/src/test/scala/blabber/application/*Contract.scala`) runs against the hand-written
 in-memory store and against PostgreSQL, with callers of both credential kinds; `PostgresSemanticsSuite` holds what only
 PostgreSQL can show (row locks, commit order, races of posts, says, topics, archives and read marks, schema refusals, the

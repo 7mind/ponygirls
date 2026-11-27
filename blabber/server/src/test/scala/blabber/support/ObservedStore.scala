@@ -65,6 +65,7 @@ class ForwardingTransaction(underlying: ChatTransaction) extends ChatTransaction
   def absent(room: String, seenBefore: Instant, at: Instant): Int = underlying.absent(room, seenBefore, at)
   def expire(room: String, cutoff: Instant): Expired = underlying.expire(room, cutoff)
   def memberRooms(account: String): Map[String, Boolean] = underlying.memberRooms(account)
+  def visibleMessage(room: String, seq: Int, reader: Reader): Option[Message] = underlying.visibleMessage(room, seq, reader)
   def chatMessages(room: String, sender: Option[String], after: Int, limit: Int): Vector[Message] = underlying.chatMessages(room, sender, after, limit)
   def indexSource(source: SourceProjection): Unit = underlying.indexSource(source)
   def purgeSource(id: String): Unit = underlying.purgeSource(id)

@@ -1,10 +1,10 @@
 package blabber
 
-import blabber.application.{ChatService, PostLimiter, RoomSignals, SearchService, Sweeper, TimeSource}
+import blabber.application.{ChatService, EmbeddingWorker, PostLimiter, RoomSignals, SearchService, Sweeper, TimeSource}
 import blabber.auth.Auth
 import blabber.domain.ConfigFault
 import blabber.http.{Callers, Connections, Http, LiveCommits, LiveHub, LiveSessions, LiveTiming}
-import blabber.retrieval.{IndexingPreferences, MessageIndexer, SearchIndex}
+import blabber.retrieval.{EmbeddingClients, IndexingPreferences, MessageIndexer, SearchIndex, SearchableRooms}
 import blabber.storage.{Migrations, PostgresChatStore}
 import cats.effect.{ExitCode, IO, IOApp, Resource}
 import cats.syntax.all.*
@@ -14,7 +14,7 @@ import fs2.io.net.Network
 import java.nio.file.Path
 import java.time.Duration
 import org.http4s.ember.server.EmberServerBuilder
-import ponygirls.retrieval.{EmbeddingClient, EmbeddingTelemetry}
+import ponygirls.retrieval.CandidatePolicy
 import ponygirls.retrieval.postgres.PostgresRetrieval
 import ponygirls.runtime.{CatsIOInjector, DatabaseWait, JdbcDatabase, JdbcPoolSizing, StartFailure}
 import scala.concurrent.duration.*
@@ -31,7 +31,7 @@ object Main extends IOApp {
         if (command == "check-config") IO.unit
         else stage("database-wait", IO.interruptibleMany(DatabaseWait.await(config.database, config.databaseStartWait, line => System.err.println(s"$Service $line")))) *>
           JdbcDatabase.service(config.database, poolSizing(config, address.nonEmpty)).adaptError(staged("database")).use { database =>
-            val index = SearchIndex.create(config.retrieval.policy, config.retrieval.embedding.map(_.space))
+            val index = SearchIndex.create(config.retrieval.policy, config.retrieval.embedding.map(_.space), CandidatePolicy.candidatesPerLeg)
             stage("migrate", Migrations.initialize(database) *> SearchIndex.initialize(database, index)) *> address.fold(IO.unit)(serve(config, auth, database, index, _))
           }
       }.as(ExitCode.Success)
@@ -63,18 +63,18 @@ object Main extends IOApp {
 
   private def serve(config: Config, auth: Auth, database: JdbcDatabase, index: PostgresRetrieval, address: (Host, Port)): IO[Unit] =
     GracefulShutdown.resource.use(stop => embeddingClient(config).use(serveOwned(config, auth, database, index, _, address)).race(stop).void)
-  /** The configured endpoint's client, or none: then nothing is embedded and only lexical search is served. */
-  private def embeddingClient(config: Config): Resource[IO, Option[EmbeddingClient]] = config.retrieval.embedding match {
+  /** The configured endpoint's clients, or none: then nothing is embedded and only lexical search is served. */
+  private def embeddingClient(config: Config): Resource[IO, Option[EmbeddingClients]] = config.retrieval.embedding match {
     case None => Resource.pure(None)
-    case Some(endpoint) => EmbeddingClient.resource(endpoint, config.retrieval.maxConcurrent, config.retrieval.maxQueued, EmbeddingTelemetry.noop).map(Some(_))
+    case Some(endpoint) => SearchIndex.clients(endpoint, config.retrieval.maxConcurrent, config.retrieval.maxQueued).map(Some(_))
   }
-  private def serveOwned(config: Config, auth: Auth, database: JdbcDatabase, index: PostgresRetrieval, embedding: Option[EmbeddingClient], address: (Host, Port)): IO[Unit] =
+  private def serveOwned(config: Config, auth: Auth, database: JdbcDatabase, index: PostgresRetrieval, embedding: Option[EmbeddingClients], address: (Host, Port)): IO[Unit] =
     (RoomSignals.create, Connections.create, LiveCommits.create).flatMapN { (signals, connections, commits) =>
     val time = TimeSource.system
     val notice: String => IO[Unit] = line => IO.println(s"$Service: $line")
     // Until the account unit, every account's messages follow the configuration's one answer.
     val preferences = IndexingPreferences.configured(config.indexing.defaultEnabled)
-    val indexer = new MessageIndexer(config.retrieval.policy, preferences)
+    val indexer = new MessageIndexer(config.retrieval.policy, preferences, new SearchableRooms)
     val requests = new PostgresChatStore(database, index)
     val background = new PostgresChatStore(database.background, index)
     // Requests through the request admission; retention through the background admission of the same pool. The live
@@ -82,12 +82,13 @@ object Main extends IOApp {
     val service = new ChatService(requests, background, signals,
       new PostLimiter(config.limits.postsPerMinute, Duration.ofMillis(config.limits.duplicateWindow.toMillis), PostLimiter.Capacity),
       time, config.limits, config.presenceWindow, config.retention.defaultDays, config.administrators.othersDirect, commits, indexer, notice)
-    val search = new SearchService(requests, background, indexer, preferences, time, embedding, config.administrators.othersDirect, notice)
-    // The library's worker on the background admission, beside retention: requests never wait behind it. Without an
-    // endpoint there is none, and nothing is embedded.
-    val worker = embedding.fold(IO.never[Unit]) { client =>
-      SearchIndex.worker(index, database.background, client, config.retrieval.batchSize, config.retrieval.leaseSeconds, config.retrieval.pollInterval,
-        time.now, event => notice(event.line)).run
+    val search = new SearchService(requests, background, indexer, preferences, time, embedding.map(_.queries), config.administrators.othersDirect,
+      CandidatePolicy.candidatesPerLeg, notice)
+    // The worker on the background admission, beside retention: requests never wait behind it. Without an endpoint
+    // there is none, and nothing is embedded.
+    val worker = embedding.fold(IO.never[Unit]) { clients =>
+      new EmbeddingWorker(index, database.background, clients.documents, preferences, config.retrieval.batchSize, config.retrieval.leaseSeconds,
+        config.retrieval.pollInterval, time, event => notice(event.line)).run
     }
     // Until the account unit, every caller holds a bearer token: the socket refuses them all (LiveSessions.bearerOnly).
     val sessions = LiveSessions.bearerOnly
