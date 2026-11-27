@@ -8,6 +8,7 @@ import { DetachRequest } from "@ponygirls/blabber-api/blabber/api/DetachRequest.
 import { PullRequest } from "@ponygirls/blabber-api/blabber/api/PullRequest.js";
 import { RosterRequest } from "@ponygirls/blabber-api/blabber/api/RosterRequest.js";
 import { BlabberFailure } from "../src/client.ts";
+import { sanitizeBody, sanitizeLine, sanitizeNotice } from "../src/framing.ts";
 import { HttpBlabberClient, retryAfterMs } from "../src/http-client.ts";
 import { SettingsError } from "../src/settings.ts";
 import { PRODUCTION_TIMING } from "../src/timing.ts";
@@ -253,9 +254,78 @@ test("a response that repeats the bearer token is discarded whole: no error, res
   assert.equal(failures[0]!.detail, "HTTP 500; the failure response repeated the credential and was discarded");
 });
 
-test("a request without credentials has nothing to be reflected", async () => {
-  const f = fixture([json(200, { current: "0.1.0", minimum: "0.1.0", supported: ["0.1.0", TOKEN] })]);
-  assert.equal((await f.client.versions(never)).supported.length, 2, "the version check sends no token, so no response can repeat it");
+test("a token that display would put back together is caught: the check ignores every character a token cannot contain", async () => {
+  // Characters the framing and the notices strip or turn into separators, placed inside the reflected token.
+  const split = (separator: string): string => `${TOKEN.slice(0, 20)}${separator}${TOKEN.slice(20)}`;
+  const everyOther = [...TOKEN].join("\u200e");
+  const message = (body: string): unknown => ({ room: "deploy-sync", seq: 42, kind: "Chat", sender: "alice/a", agent: AGENT, to: [], body, replyTo: null, createdAt: "2026-11-26T14:00:00Z" });
+  // What the display steps would do with these strings if the response were used: the attack is real.
+  assert.equal(sanitizeLine(`saw ${split("\u202e")}`, 500).includes(TOKEN), true);
+  assert.equal(sanitizeBody(`saw ${everyOther}`).includes(TOKEN), true);
+  assert.equal(sanitizeNotice(`saw ${split("\u2028")}`).includes(TOKEN), true);
+  const f = fixture([
+    json(400, { code: "bad-envelope", message: `saw ${split("\u202e")}` }),
+    json(403, { code: "forbidden", message: `token ${split("\u061c")} may not post` }),
+    json(500, { code: "unavailable", message: split("\x07") }),
+    json(409, { code: "conflict", message: everyOther }),
+    json(400, { code: "bad-envelope", message: split("\u2028") }),
+    json(200, { messages: [message(`saw ${everyOther}`)], omitted: 0, next: 42 }),
+    json(200, { messages: [message(split("\u202e"))], omitted: 0, next: 42 }),
+    json(200, { messages: [message(split("\x1b"))], omitted: 0, next: 42 }),
+    json(200, { messages: [message(`one\n${split("\r")}`)], omitted: 0, next: 42 }),
+  ]);
+  const failures: BlabberFailure[] = [];
+  for (let index = 0; index < 9; index++) failures.push(await failureOf(f.client.pull(PULL, never)));
+  assert.deepEqual(failures.map((failure) => failure.code), [
+    "invalid-response", "forbidden", "unavailable", "invalid-response", "invalid-response", "invalid-response", "invalid-response", "invalid-response", "invalid-response",
+  ]);
+  for (const [index, failure] of failures.entries()) {
+    // The error as it is, and as every display step leaves it.
+    const shown = `${failure.message}|${failure.detail}|${failure.code}|${JSON.stringify(failure)}`;
+    for (const text of [shown, sanitizeLine(shown, 10_000), sanitizeBody(shown), sanitizeNotice(shown), shown.replace(/[^A-Za-z0-9_-]/g, "")]) {
+      assert.equal(text.includes(TOKEN), false, `failure ${index} cannot be read as the token`);
+    }
+  }
+  assert.equal(failures[1]!.detail, "HTTP 403; the failure response repeated the credential and was discarded");
+  // A token only similar to the sent one, or shorter than it, is none.
+  const g = fixture([json(409, { code: "conflict", message: `${TOKEN.slice(0, 42)}x and ${TOKEN.slice(1)}` })]);
+  assert.equal((await failureOf(g.client.pull(PULL, never))).code, "conflict");
+});
+
+test("the version check has no credential to compare with, so its failures are worded by the client", async () => {
+  const f = fixture([
+    json(503, { code: "unavailable", message: `the last request carried Bearer ${TOKEN}` }),
+    json(400, { code: TOKEN.toLowerCase().replace(/_/g, "-"), message: "x" }),
+    json(403, { code: "forbidden", message: TOKEN }),
+    json(401, { code: "unauthorized", message: TOKEN }),
+    json(200, { current: "0.1.0", minimum: "0.1.0", supported: ["0.1.0", TOKEN] }),
+  ]);
+  const failures: BlabberFailure[] = [];
+  for (let index = 0; index < 4; index++) failures.push(await failureOf(f.client.versions(never)));
+  assert.deepEqual(failures.map((failure) => [failure.code, failure.detail]), [
+    ["unavailable", "HTTP 503"], ["invalid-response", "HTTP 400"], ["forbidden", "the server refused the request (HTTP 403)"],
+    ["unauthorized", "the server rejected the token (HTTP 401)"],
+  ]);
+  assert.equal(f.tokenReads, 0);
+  // A success is shape-checked; what is shown of it later is limited to version-like strings.
+  assert.equal((await f.client.versions(never)).supported.length, 2);
+});
+
+test("a body nested deeper than any stack does not change what a response is", async () => {
+  const deep = (depth: number): string => `${"[".repeat(depth)}${"]".repeat(depth)}`;
+  const raw = (status: number, body: string): Response => new Response(body, { status, headers: { "Content-Type": "application/json" } });
+  const f = fixture([
+    raw(401, `{"code":"unavailable","message":"x","deep":${deep(5_000)}}`),
+    raw(403, `{"code":"unavailable","message":"x","deep":${deep(5_000)}}`),
+    raw(401, deep(300_000)),
+    raw(503, `{"code":"unavailable","message":"x","deep":${deep(5_000)}}`),
+    raw(200, `{"messages":[],"omitted":0,"next":41,"deep":${deep(5_000)}}`),
+  ]);
+  assert.equal((await failureOf(f.client.pull(PULL, never))).code, "unauthorized");
+  assert.equal((await failureOf(f.client.pull(PULL, never))).code, "forbidden");
+  assert.equal((await failureOf(f.client.pull(PULL, never))).code, "unauthorized");
+  assert.equal((await failureOf(f.client.pull(PULL, never))).code, "unavailable");
+  assert.equal((await f.client.pull(PULL, never)).next, 41, "an unknown field is ignored however deep it is");
 });
 
 test("Retry-After is read in whole seconds only", () => {

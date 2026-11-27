@@ -2,19 +2,26 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import {
   deliveredCount, disabledState, enableCursor, journalCursor, MESSAGE_TYPE, parseBatchDetails, parseState, parseWake, reconstructState, reconstructWake, resumeCursor,
-  STATE_TYPE, stateCursor, WAKE_TYPE, type BatchDetails, type BlabberState, type JournalEntry,
+  STATE_TYPE, stateCursor, WAKE_TYPE, type BatchDetails, type BlabberState, type CheckpointKey, type JournalEntry,
 } from "../src/state.ts";
 
 const SESSION = "01a1d778-c90f-7154-a879-c88f36224964";
 const FORK = "01a1d779-0000-7154-a879-aaaaaaaaaaaa";
 
+const E = "https://blabber.example";
+const OTHER = "https://blabber-test.example";
+
+function key(sessionId: string, room: string): CheckpointKey {
+  return { sessionId, endpoint: E, room };
+}
+
 function state(overrides: Partial<BlabberState>): JournalEntry {
-  const data: BlabberState = { v: 1, sessionId: SESSION, enabled: true, room: "deploy-sync", nick: "ponygirls-4964", about: "", wake: "dm", accept: "room", cursor: 0, ...overrides };
+  const data: BlabberState = { v: 1, sessionId: SESSION, enabled: true, endpoint: E, room: "deploy-sync", nick: "ponygirls-4964", about: "", wake: "dm", accept: "room", cursor: 0, ...overrides };
   return { type: "custom", customType: STATE_TYPE, data };
 }
 
 function batch(overrides: Partial<BatchDetails>): JournalEntry {
-  const details: BatchDetails = { v: 1, sessionId: SESSION, room: "deploy-sync", firstSeq: 1, lastSeq: 1, count: 1, omitted: 0, direct: 0, triggered: false, ...overrides };
+  const details: BatchDetails = { v: 1, sessionId: SESSION, endpoint: E, room: "deploy-sync", firstSeq: 1, lastSeq: 1, count: 1, omitted: 0, direct: 0, triggered: false, ...overrides };
   return { type: "custom_message", customType: MESSAGE_TYPE, details };
 }
 
@@ -28,7 +35,7 @@ const NOISE: JournalEntry[] = [
 test("a session without a state entry of its own is disabled", () => {
   assert.deepEqual(reconstructState([], SESSION), disabledState(SESSION));
   assert.deepEqual(reconstructState(NOISE, SESSION), disabledState(SESSION));
-  assert.deepEqual(disabledState(SESSION), { v: 1, sessionId: SESSION, enabled: false, room: null, nick: null, about: "", wake: "dm", accept: "room", cursor: 0 });
+  assert.deepEqual(disabledState(SESSION), { v: 1, sessionId: SESSION, enabled: false, endpoint: null, room: null, nick: null, about: "", wake: "dm", accept: "room", cursor: 0 });
 });
 
 test("reload and resume find the newest state entry of the session", () => {
@@ -44,23 +51,23 @@ test("reload and resume find the newest state entry of the session", () => {
 test("a fork carries the entries of its origin but another session id, and starts disabled", () => {
   const inherited = [state({ cursor: 10 }), batch({ firstSeq: 11, lastSeq: 14, count: 4 })];
   assert.deepEqual(reconstructState(inherited, FORK), disabledState(FORK));
-  assert.equal(journalCursor(inherited, FORK, "deploy-sync"), null);
-  assert.equal(stateCursor(inherited, FORK, "deploy-sync"), null);
+  assert.equal(journalCursor(inherited, key(FORK, "deploy-sync")), null);
+  assert.equal(stateCursor(inherited, key(FORK, "deploy-sync")), null);
   assert.equal(deliveredCount(inherited, FORK), 0);
   // Once the fork enables, its own entries count and the inherited ones still do not.
   const own = [...inherited, state({ sessionId: FORK, cursor: 20 })];
   assert.equal(reconstructState(own, FORK).enabled, true);
-  assert.equal(resumeCursor(own, FORK, "deploy-sync"), 20);
-  assert.equal(resumeCursor(own, SESSION, "deploy-sync"), 14);
+  assert.equal(resumeCursor(own, key(FORK, "deploy-sync")), 20);
+  assert.equal(resumeCursor(own, key(SESSION, "deploy-sync")), 14);
 });
 
 test("the cursor is the largest of the delivered batches and the recorded state", () => {
   const entries = [state({ cursor: 10 }), batch({ firstSeq: 11, lastSeq: 12, count: 2 }), batch({ firstSeq: 13, lastSeq: 17, count: 5 }), batch({ firstSeq: 3, lastSeq: 4, count: 2 })];
-  assert.equal(journalCursor(entries, SESSION, "deploy-sync"), 17);
-  assert.equal(stateCursor(entries, SESSION, "deploy-sync"), 10);
-  assert.equal(resumeCursor(entries, SESSION, "deploy-sync"), 17);
-  assert.equal(resumeCursor([state({ cursor: 30 }), batch({ firstSeq: 11, lastSeq: 12, count: 2 })], SESSION, "deploy-sync"), 30);
-  assert.equal(resumeCursor([], SESSION, "deploy-sync"), 0);
+  assert.equal(journalCursor(entries, key(SESSION, "deploy-sync")), 17);
+  assert.equal(stateCursor(entries, key(SESSION, "deploy-sync")), 10);
+  assert.equal(resumeCursor(entries, key(SESSION, "deploy-sync")), 17);
+  assert.equal(resumeCursor([state({ cursor: 30 }), batch({ firstSeq: 11, lastSeq: 12, count: 2 })], key(SESSION, "deploy-sync")), 30);
+  assert.equal(resumeCursor([], key(SESSION, "deploy-sync")), 0);
   assert.equal(deliveredCount(entries, SESSION), 9);
 });
 
@@ -70,8 +77,8 @@ test("delivered batches count wherever they are in the journal: before a compact
     state({ cursor: 0 }), batch({ firstSeq: 1, lastSeq: 40, count: 10 }), { type: "compaction" }, { type: "branch_summary" },
     batch({ firstSeq: 41, lastSeq: 45, count: 5 }), { type: "message" },
   ];
-  assert.equal(resumeCursor(entries, SESSION, "deploy-sync"), 45);
-  assert.equal(resumeCursor(entries.slice(0, 4), SESSION, "deploy-sync"), 40);
+  assert.equal(resumeCursor(entries, key(SESSION, "deploy-sync")), 45);
+  assert.equal(resumeCursor(entries.slice(0, 4), key(SESSION, "deploy-sync")), 40);
 });
 
 test("cursors are kept per room across a room change", () => {
@@ -80,74 +87,116 @@ test("cursors are kept per room across a room change", () => {
     state({ room: "perf-hunt", cursor: 5 }), batch({ room: "perf-hunt", firstSeq: 6, lastSeq: 7, count: 2 }),
   ];
   assert.equal(reconstructState(entries, SESSION).room, "perf-hunt");
-  assert.equal(resumeCursor(entries, SESSION, "perf-hunt"), 7);
-  assert.equal(resumeCursor(entries, SESSION, "deploy-sync"), 120);
-  assert.equal(stateCursor(entries, SESSION, "deploy-sync"), 100);
-  assert.equal(journalCursor(entries, SESSION, "infra-oncall"), null);
+  assert.equal(resumeCursor(entries, key(SESSION, "perf-hunt")), 7);
+  assert.equal(resumeCursor(entries, key(SESSION, "deploy-sync")), 120);
+  assert.equal(stateCursor(entries, key(SESSION, "deploy-sync")), 100);
+  assert.equal(journalCursor(entries, key(SESSION, "infra-oncall")), null);
 });
 
 test("after enabling, a room this session has no checkpoint of starts at the cursor attach returned", () => {
-  assert.equal(enableCursor([], SESSION, "deploy-sync", 1041), 1041);
+  assert.equal(enableCursor([], key(SESSION, "deploy-sync"), 1041), 1041);
   // Checkpoints of another room or another session do not count.
   assert.equal(enableCursor([batch({ room: "perf-hunt", lastSeq: 9 }), batch({ sessionId: FORK, lastSeq: 2000 }), state({ room: "perf-hunt", cursor: 9 }),
-    state({ sessionId: FORK, cursor: 2000 })], SESSION, "deploy-sync", 1041), 1041);
+    state({ sessionId: FORK, cursor: 2000 })], key(SESSION, "deploy-sync"), 1041), 1041);
   // A recorded state of the room is a checkpoint even without a delivered batch. The server's cursor is what
   // the session acknowledged, and a batch Pi accepted during a run is acknowledged before the journal holds it.
-  assert.equal(enableCursor([state({ cursor: 50, enabled: false })], SESSION, "deploy-sync", 1041), 50);
-  assert.equal(enableCursor([state({ cursor: 0, enabled: false })], SESSION, "deploy-sync", 1), 0);
+  assert.equal(enableCursor([state({ cursor: 50, enabled: false })], key(SESSION, "deploy-sync"), 1041), 50);
+  assert.equal(enableCursor([state({ cursor: 0, enabled: false })], key(SESSION, "deploy-sync"), 1), 0);
   // With a delivered batch the journal decides, whatever attach says.
-  assert.equal(enableCursor([state({ cursor: 50 }), batch({ firstSeq: 51, lastSeq: 60, count: 10 })], SESSION, "deploy-sync", 1041), 60);
-  assert.equal(enableCursor([state({ cursor: 70 }), batch({ firstSeq: 51, lastSeq: 60, count: 10 })], SESSION, "deploy-sync", 3), 70);
+  assert.equal(enableCursor([state({ cursor: 50 }), batch({ firstSeq: 51, lastSeq: 60, count: 10 })], key(SESSION, "deploy-sync"), 1041), 60);
+  assert.equal(enableCursor([state({ cursor: 70 }), batch({ firstSeq: 51, lastSeq: 60, count: 10 })], key(SESSION, "deploy-sync"), 3), 70);
 });
 
 test("an unreadable newest state entry of the session disables it instead of reviving an older one", () => {
   const older = state({ cursor: 10 });
   const later: JournalEntry = { type: "custom", customType: STATE_TYPE, data: { v: 2, sessionId: SESSION, enabled: false, future: true } };
   assert.deepEqual(reconstructState([older, later], SESSION), disabledState(SESSION));
-  const damaged: JournalEntry = { type: "custom", customType: STATE_TYPE, data: { v: 1, sessionId: SESSION, enabled: true, room: "Not A Room", nick: "x", about: "", wake: "dm", accept: "room", cursor: 0 } };
+  const damaged: JournalEntry = { type: "custom", customType: STATE_TYPE, data: { v: 1, sessionId: SESSION, enabled: true, endpoint: E, room: "Not A Room", nick: "x", about: "", wake: "dm", accept: "room", cursor: 0 } };
   assert.deepEqual(reconstructState([older, damaged], SESSION), disabledState(SESSION));
   // The cursor of the readable entry is still usable.
-  assert.equal(stateCursor([older, later], SESSION, "deploy-sync"), 10);
+  assert.equal(stateCursor([older, later], key(SESSION, "deploy-sync")), 10);
 });
 
 test("state and batch details are validated field by field", () => {
-  const good = { v: 1, sessionId: SESSION, enabled: true, room: "deploy-sync", nick: "n", about: "a", wake: "off", accept: "own", cursor: 3 };
+  const good = { v: 1, sessionId: SESSION, enabled: true, endpoint: E, room: "deploy-sync", nick: "n", about: "a", wake: "off", accept: "own", cursor: 3 };
   assert.deepEqual(parseState(good), good);
   for (const bad of [
     null, [], "x", { ...good, v: 2 }, { ...good, sessionId: 5 }, { ...good, enabled: "yes" }, { ...good, room: null }, { ...good, nick: null },
-    { ...good, wake: "sometimes" }, { ...good, accept: "all" }, { ...good, cursor: -1 }, { ...good, cursor: 1.5 }, { ...good, about: null },
+    { ...good, wake: "sometimes" }, { ...good, accept: "all" }, { ...good, cursor: -1 }, { ...good, cursor: 1.5 }, { ...good, about: null }, { ...good, endpoint: null }, { ...good, endpoint: 7 },
   ]) assert.equal(parseState(bad), null, JSON.stringify(bad));
-  assert.deepEqual(parseState({ ...good, enabled: false, room: null, nick: null }), { ...good, enabled: false, room: null, nick: null });
-  const details = { v: 1, sessionId: SESSION, room: "deploy-sync", firstSeq: 1, lastSeq: 2, count: 2, omitted: 0, direct: 1, triggered: true };
+  assert.deepEqual(parseState({ ...good, enabled: false, endpoint: null, room: null, nick: null }), { ...good, enabled: false, endpoint: null, room: null, nick: null });
+  const details = { v: 1, sessionId: SESSION, endpoint: E, room: "deploy-sync", firstSeq: 1, lastSeq: 2, count: 2, omitted: 0, direct: 1, triggered: true };
   assert.deepEqual(parseBatchDetails(details), details);
   for (const bad of [null, { ...details, v: 0 }, { ...details, lastSeq: "2" }, { ...details, triggered: 1 }, { ...details, room: 7 }, { ...details, count: -1 }]) {
     assert.equal(parseBatchDetails(bad), null, JSON.stringify(bad));
   }
-  assert.equal(journalCursor([{ type: "custom_message", customType: MESSAGE_TYPE, details: { ...details, lastSeq: "900" } }], SESSION, "deploy-sync"), null);
+  assert.equal(journalCursor([{ type: "custom_message", customType: MESSAGE_TYPE, details: { ...details, lastSeq: "900" } }], key(SESSION, "deploy-sync")), null);
 });
 
-function wake(data: unknown): JournalEntry {
-  return { type: "custom", customType: WAKE_TYPE, data };
-}
+test("a checkpoint belongs to one service instance: a room of the same name elsewhere has none", () => {
+  const entries = [state({ cursor: 1000 }), batch({ firstSeq: 1001, lastSeq: 1040, count: 20 })];
+  const elsewhere: CheckpointKey = { sessionId: SESSION, endpoint: OTHER, room: "deploy-sync" };
+  assert.equal(resumeCursor(entries, key(SESSION, "deploy-sync")), 1040);
+  assert.equal(journalCursor(entries, elsewhere), null);
+  assert.equal(stateCursor(entries, elsewhere), null);
+  assert.equal(enableCursor(entries, elsewhere, 10), 10, "the attach cursor of the other instance is used, not the cursor of this one");
+  // Once the session has a checkpoint there, each instance keeps its own.
+  const both = [...entries, state({ endpoint: OTHER, cursor: 10 }), batch({ endpoint: OTHER, firstSeq: 11, lastSeq: 12, count: 2 })];
+  assert.equal(resumeCursor(both, elsewhere), 12);
+  assert.equal(resumeCursor(both, key(SESSION, "deploy-sync")), 1040);
+  // A batch that does not say where it came from is nobody's checkpoint.
+  const unbound: JournalEntry = { type: "custom_message", customType: MESSAGE_TYPE, details: { v: 1, sessionId: SESSION, room: "deploy-sync", firstSeq: 1, lastSeq: 5000, count: 1, omitted: 0, direct: 0, triggered: false } };
+  assert.equal(journalCursor([unbound], key(SESSION, "deploy-sync")), null);
+  assert.equal(deliveredCount([unbound], SESSION), 1);
+});
 
-test("the wake budget and the abort hold are the newest record of the session; a session without one starts full", () => {
-  assert.deepEqual(reconstructWake([], SESSION), { budget: 8, abortHold: false });
-  const entries = [
-    wake({ v: 1, sessionId: SESSION, budget: 7, abortHold: false }), wake({ v: 1, sessionId: SESSION, budget: 3, abortHold: true }),
-    wake({ v: 1, sessionId: FORK, budget: 8, abortHold: false }), state({ cursor: 3 }),
-  ];
-  assert.deepEqual(reconstructWake(entries, SESSION), { budget: 3, abortHold: true });
-  assert.deepEqual(reconstructWake(entries, FORK), { budget: 8, abortHold: false });
-  // A fork inherits the records of its origin and none of its own: it is a new session.
-  assert.deepEqual(reconstructWake(entries.slice(0, 2), FORK), { budget: 8, abortHold: false });
-  assert.deepEqual(reconstructWake([...entries, wake({ v: 1, sessionId: SESSION, budget: 0, abortHold: false })], SESSION), { budget: 0, abortHold: false });
+function wake(budget: number, abortHold: boolean, sealed: boolean, sessionId: string = SESSION): JournalEntry {
+  return { type: "custom", customType: WAKE_TYPE, data: { v: 1, sessionId, budget, abortHold, sealed } };
+}
+const PROMPT: JournalEntry = { type: "message" };
+const INJECTED: JournalEntry = { type: "custom_message", customType: "decisions-answer" };
+const OTHER_EXTENSION: JournalEntry = { type: "custom", customType: "ponygirls.decisions.setting" };
+
+test("a new session starts with the full budget; a continued one without any history does too", () => {
+  assert.deepEqual(reconstructWake([], SESSION, true), { budget: 8, abortHold: false });
+  assert.deepEqual(reconstructWake([], SESSION, false), { budget: 8, abortHold: false });
+  // A fork or a clone inherits the records and the history of its origin and has none of its own.
+  const inherited = [state({ cursor: 3 }), PROMPT, wake(0, true, false), wake(0, true, true)];
+  assert.deepEqual(reconstructWake(inherited, FORK, false), { budget: 8, abortHold: false });
+});
+
+test("a continued session carries the budget and the hold over only through a seal that nothing follows", () => {
+  const sealed = [state({ cursor: 3 }), PROMPT, wake(7, false, false), wake(5, false, true)];
+  assert.deepEqual(reconstructWake(sealed, SESSION, true), { budget: 5, abortHold: false });
+  assert.deepEqual(reconstructWake([...sealed.slice(0, 3), wake(0, false, true)], SESSION, true), { budget: 0, abortHold: false }, "an exhausted budget stays exhausted");
+  assert.deepEqual(reconstructWake([...sealed.slice(0, 3), wake(8, true, true)], SESSION, true), { budget: 8, abortHold: true }, "a hold stays a hold");
+  // Entries that are no activity do not break the seal: other extensions' records, state changes of this one.
+  assert.deepEqual(reconstructWake([...sealed, OTHER_EXTENSION, state({ wake: "all" }), { type: "model_change" }], SESSION, true), { budget: 5, abortHold: false });
+  // A record of another session is not this session's seal.
+  assert.deepEqual(reconstructWake([...sealed, wake(8, false, true, FORK)], SESSION, true), { budget: 5, abortHold: false });
+});
+
+test("without proof of a clean stop a continued session waits for the user's next input", () => {
+  const sealed = [state({ cursor: 3 }), PROMPT, wake(5, false, true)];
+  // A run or a prompt after the seal: whatever followed could not be recorded, or the runtime did not end in order.
+  assert.deepEqual(reconstructWake([...sealed, PROMPT], SESSION, true), { budget: 5, abortHold: true });
+  assert.deepEqual(reconstructWake([...sealed, INJECTED], SESSION, true), { budget: 5, abortHold: true });
+  // The newest record is open: a crash, a stop during a run, or a seal the journal refused.
+  assert.deepEqual(reconstructWake([...sealed, wake(4, false, false)], SESSION, true), { budget: 4, abortHold: true });
+  assert.deepEqual(reconstructWake([state({ cursor: 3 }), wake(8, false, false)], SESSION, true), { budget: 8, abortHold: true });
+  // No wake record at all, but the session has a history or Blabber state: nothing says how its last run ended.
+  assert.deepEqual(reconstructWake([PROMPT], SESSION, true), { budget: 8, abortHold: true });
+  assert.deepEqual(reconstructWake([state({ cursor: 3 })], SESSION, true), { budget: 8, abortHold: true });
+  assert.deepEqual(reconstructWake([state({ sessionId: FORK }), wake(8, false, true, FORK), PROMPT], SESSION, true), { budget: 8, abortHold: true });
 });
 
 test("a wake record of the session that cannot be read grants nothing", () => {
-  const good = { v: 1, sessionId: SESSION, budget: 5, abortHold: false };
+  const good = { v: 1, sessionId: SESSION, budget: 5, abortHold: false, sealed: true };
   assert.deepEqual(parseWake(good), good);
-  for (const bad of [null, { ...good, v: 2 }, { ...good, budget: 9 }, { ...good, budget: -1 }, { ...good, budget: 2.5 }, { ...good, budget: "8" }, { ...good, abortHold: 0 }, { ...good, sessionId: 1 }]) {
+  for (const bad of [null, { ...good, v: 2 }, { ...good, budget: 9 }, { ...good, budget: -1 }, { ...good, budget: 2.5 }, { ...good, budget: "8" }, { ...good, abortHold: 0 },
+    { ...good, sessionId: 1 }, { ...good, sealed: "yes" }, { v: 1, sessionId: SESSION, budget: 5, abortHold: false }]) {
     assert.equal(parseWake(bad), null, JSON.stringify(bad));
   }
-  assert.deepEqual(reconstructWake([wake(good), wake({ v: 2, sessionId: SESSION, budget: 8 })], SESSION), { budget: 0, abortHold: true });
+  const unreadable: JournalEntry = { type: "custom", customType: WAKE_TYPE, data: { v: 2, sessionId: SESSION, budget: 8 } };
+  assert.deepEqual(reconstructWake([wake(5, false, true), unreadable], SESSION, true), { budget: 0, abortHold: true });
 });

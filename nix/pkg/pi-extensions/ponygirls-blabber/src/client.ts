@@ -79,9 +79,24 @@ export interface BlabberClient {
 }
 
 /**
+ * An attach result must answer its request before its cursor becomes a
+ * checkpoint: the requested room, the requested nick, and a cursor that is
+ * not beyond that room's head.
+ */
+export function requireCoherentAttach(request: AttachRequest, result: AttachResult): void {
+  const refuse = (detail: string): never => {
+    throw clientFailure(CLIENT_CODE.invalidResponse, `the attach result ${detail}`);
+  };
+  if (result.room.id !== request.room) refuse("is for another room");
+  if (result.participant.nick !== request.nick) refuse("is for another participant");
+  if (result.cursor > result.room.lastSeq) refuse("has a cursor beyond the head of its room");
+}
+
+/**
  * A pull result must answer its request: messages of the requested room, in
  * strictly ascending order above `after`, none beyond `next`, at most `limit`
- * of them. `next` may pass messages that were left out or are not visible.
+ * of them, and a count of left-out messages only on a full result. `next` may
+ * pass messages that were left out or are not visible.
  */
 export function requireCoherentPull(request: PullRequest, result: PullResult): void {
   const refuse = (detail: string): never => {
@@ -89,6 +104,12 @@ export function requireCoherentPull(request: PullRequest, result: PullResult): v
   };
   if (result.next < request.after) refuse("moves the cursor backwards");
   if (result.messages.length > request.limit) refuse("holds more messages than were asked for");
+  // A truncated result is the newest `limit` messages; the ones left out lie between `after` and the first of them.
+  if (result.omitted > 0) {
+    const first = result.messages[0];
+    if (first === undefined || result.messages.length !== request.limit) refuse("counts messages as left out without being full");
+    else if (first.seq - request.after - 1 < result.omitted) refuse("counts more messages as left out than fit below its first one");
+  }
   let previous = request.after;
   for (const message of result.messages) {
     if (message.room !== request.room) refuse("holds a message of another room");

@@ -155,13 +155,13 @@ export class HttpBlabberClient implements BlabberClient {
       }
       const content = await readContent(response);
       if (signal.aborted) throw interrupted();
-      // Nothing of a response that repeats the credential is shown, stored or decoded.
-      const reflected = token !== null && content.kind === "json" && repeats(content.value, token);
-      if (!response.ok) throw failureOf(status, retryAfterMs(response.headers.get("retry-after")), content, reflected);
+      if (!response.ok) throw failureOf(status, retryAfterMs(response.headers.get("retry-after")), content, token);
       if (content.kind === "interrupted") throw interrupted();
       if (content.kind === "oversized") throw new BlabberFailure(CLIENT_CODE.invalidResponse, "the response exceeds the size limit", status, null);
-      if (reflected) throw new BlabberFailure(CLIENT_CODE.invalidResponse, "the response repeated the credential and was discarded", status, null);
-      if (content.kind !== "json" || !check(content.value)) throw new BlabberFailure(CLIENT_CODE.invalidResponse, "the response does not match contract 0.1.0", status, null);
+      if (content.kind !== "json") throw new BlabberFailure(CLIENT_CODE.invalidResponse, "the response does not match contract 0.1.0", status, null);
+      // Nothing of a response that repeats the credential is decoded, shown or stored.
+      if (token !== null && repeats(content.value, token)) throw new BlabberFailure(CLIENT_CODE.invalidResponse, "the response repeated the credential and was discarded", status, null);
+      if (!check(content.value)) throw new BlabberFailure(CLIENT_CODE.invalidResponse, "the response does not match contract 0.1.0", status, null);
       return codec.decode(BaboonCodecContext.Default, content.value);
     } finally {
       this.init.scheduler.clearTimeout(timer);
@@ -208,33 +208,69 @@ async function readContent(response: Response): Promise<Content> {
   }
 }
 
-/** Whether the token occurs in any string or key of the response, with the JSON escapes resolved. */
+/** Everything a token cannot contain. */
+const NOT_TOKEN_CHARACTERS = /[^A-Za-z0-9_-]/g;
+
+/**
+ * Whether the token can be read out of a string once characters are removed
+ * from it. Display removes controls and separators and would join what the
+ * server sent apart, so the comparison drops every character a token cannot
+ * contain: stricter than any step that shows or stores the text.
+ */
+function carries(text: string, token: string): boolean {
+  return text.replace(NOT_TOKEN_CHARACTERS, "").includes(token);
+}
+
+/** Whether any string or key of the response carries the token, JSON escapes resolved. Iterative: the nesting is the server's. */
 function repeats(value: unknown, token: string): boolean {
-  if (typeof value === "string") return value.includes(token);
-  if (Array.isArray(value)) return value.some((item) => repeats(item, token));
-  if (typeof value === "object" && value !== null) return Object.entries(value).some(([key, item]) => key.includes(token) || repeats(item, token));
+  const pending: unknown[] = [value];
+  while (pending.length > 0) {
+    const item = pending.pop();
+    if (typeof item === "string") {
+      if (carries(item, token)) return true;
+    } else if (Array.isArray(item)) {
+      for (const element of item) pending.push(element);
+    } else if (typeof item === "object" && item !== null) {
+      for (const [key, element] of Object.entries(item)) {
+        pending.push(key);
+        pending.push(element);
+      }
+    }
+  }
   return false;
 }
 
 /**
- * The failure of a response that is not a success. Authentication is decided
- * by the status alone: 401 and 403 are `unauthorized` and `forbidden` whatever
- * the body says, and whether or not it can be read. The server's code and
- * message are used only when they are a well-formed `Failure` that does not
- * repeat the credential; the code must not pass for one this client produces.
+ * The failure of a response that is not a success.
+ *
+ * Authentication is decided by the status before the body is looked at: 401
+ * is `unauthorized` and 403 is `forbidden` whatever the body says and whatever
+ * happens while it is examined. The server's code and message are used on a
+ * best-effort basis, and only for a request that sent a credential: without
+ * one there is nothing to check the text against, so the version route gets
+ * the client's own text. A `Failure` that carries the credential, before or
+ * after the display steps, is replaced by local text too.
  */
-function failureOf(status: number, retryAfter: number | null, content: Content, reflected: boolean): BlabberFailure {
-  const stated = content.kind === "json" && !reflected && isFailure(content.value)
-    ? Failure_JsonCodec.instance.decode(BaboonCodecContext.Default, content.value)
-    : null;
-  const message = stated === null ? null : sanitizeLine(stated.message, MAX_FAILURE_DETAIL_CHARS);
-  const code = stated !== null && SERVER_CODE.test(stated.code) && !LOCAL_CODES.has(stated.code) ? stated.code : null;
+function failureOf(status: number, retryAfter: number | null, content: Content, token: string | null): BlabberFailure {
   if (status === 401) return new BlabberFailure("unauthorized", "the server rejected the token (HTTP 401)", status, retryAfter);
-  if (status === 403) {
-    const detail = message === null || message === "" ? "the server refused the request (HTTP 403)" : code === null || code === "forbidden" ? message : `${code}: ${message}`;
-    return new BlabberFailure("forbidden", detail, status, retryAfter);
+  const statusCode = status === 403 ? "forbidden" : codeOfStatus(status);
+  const local = (detail: string): BlabberFailure => new BlabberFailure(statusCode, detail, status, retryAfter);
+  const plain = status === 403 ? "the server refused the request (HTTP 403)" : `HTTP ${status} without a usable failure body`;
+  if (token === null) return local(status === 403 ? plain : `HTTP ${status}`);
+  try {
+    if (content.kind !== "json") return local(plain);
+    if (repeats(content.value, token)) return local(`HTTP ${status}; the failure response repeated the credential and was discarded`);
+    if (!isFailure(content.value)) return local(plain);
+    const stated = Failure_JsonCodec.instance.decode(BaboonCodecContext.Default, content.value);
+    const message = sanitizeLine(stated.message, MAX_FAILURE_DETAIL_CHARS);
+    const code = SERVER_CODE.test(stated.code) && !LOCAL_CODES.has(stated.code) ? stated.code : null;
+    let failure: BlabberFailure;
+    if (status === 403) failure = local(message === "" ? plain : code === null || code === "forbidden" ? message : `${code}: ${message}`);
+    else if (code === null) failure = local(plain);
+    else failure = new BlabberFailure(code, message, status, retryAfter);
+    // What is about to be shown is checked once more, as it will be shown.
+    return carries(failure.message, token) ? local(`HTTP ${status}; the failure response repeated the credential and was discarded`) : failure;
+  } catch {
+    return local(plain);
   }
-  if (reflected) return new BlabberFailure(codeOfStatus(status), `HTTP ${status}; the failure response repeated the credential and was discarded`, status, retryAfter);
-  if (code === null || message === null) return new BlabberFailure(codeOfStatus(status), `HTTP ${status} without a usable failure body`, status, retryAfter);
-  return new BlabberFailure(code, message, status, retryAfter);
 }

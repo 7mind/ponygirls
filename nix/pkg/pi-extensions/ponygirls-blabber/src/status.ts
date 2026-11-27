@@ -77,9 +77,9 @@ export function statusText(input: StatusInput): string {
     lines.push("Blabber: disabled in this session. /blabber enable <room> joins a room.");
     if (input.unsavedDisable) lines.push("Not saved: the session journal still says enabled and the session will attach again when it is reopened; run /blabber disable again.");
   }
-  const hold = input.abortHold ? "; held after your abort until your next prompt" : "";
+  const hold = input.abortHold ? "; held until then (a run was aborted, or this session was continued without proof of a clean stop)" : "";
   lines.push(`Wake: ${state.wake} (${WAKE_TEXT[state.wake]})`);
-  if (state.enabled) lines.push(`Wake budget: ${input.budget} of ${WAKE_BUDGET} left until your next prompt${hold}`);
+  if (state.enabled || input.abortHold || input.budget !== WAKE_BUDGET) lines.push(`Wake budget: ${input.budget} of ${WAKE_BUDGET} left until your next prompt${hold}`);
   lines.push(`Accept: ${state.accept} (${ACCEPT_TEXT[state.accept]})`);
   lines.push(`Identifies as: ${describeAgent(input.identity.agent, true)} (self-reported to the room, not verified by the server)`);
   if (input.identity.unreported.length > 0) lines.push(`Not reported: ${unreportedText(input.identity.unreported)}`);

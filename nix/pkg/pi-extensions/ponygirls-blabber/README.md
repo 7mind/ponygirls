@@ -48,9 +48,13 @@ file (`allowInsecureHttp` is then false).
 - The token is 43 base64url characters. A token file holds exactly that and at
   most one trailing line feed. It is read for each request and held by no
   field, so a rotated file is picked up and nothing survives a failure; it is
-  never logged or shown. A response that repeats the token in any string or
+  never logged or shown. A response that carries the token in any string or
   key, JSON escapes resolved, is discarded whole: the failure is then named
-  from the HTTP status with a text of the client's own.
+  from the HTTP status with a text of the client's own. The comparison drops
+  every character a token cannot contain, so a token with controls or
+  separators put between its characters, which display would remove and so
+  join again, is caught as well. The version check sends no token and has
+  nothing to compare with: its failures are worded by the client alone.
 - Under `./pi-test` the sandbox exposes the working directory, Pi's agent
   directory and the checkout, so the token file has to be in one of them.
 
@@ -121,7 +125,7 @@ k3m7qa| Which commit should I review for the auth change?
 - Handles, room and times are shown only when they match their patterns,
   otherwise as `?`; that holds for this session's own handle in the join
   notice and in the status too.
-- `details`: `{v:1, sessionId, room, firstSeq, lastSeq, count, omitted, direct, triggered}`;
+- `details`: `{v:1, sessionId, endpoint, room, firstSeq, lastSeq, count, omitted, direct, triggered}`;
   `direct` is the number of direct messages in the batch, `omitted` is set on
   the first batch of a pull.
 
@@ -144,18 +148,34 @@ session:
   delivered.
 - **Abort hold.** After the user aborts a run nothing triggers a turn. The
   abort is seen through the run's `ctx.signal`, as in `ponygirls-bg-tasks`, and
-  through `agent_settled.aborted`.
+  through `agent_settled.aborted`. It counts whether or not the session is
+  enabled at that moment: enabling afterwards is a slash command, not input.
+  Noting it sends nothing and arms no timer.
 - **Only the user's input** refills the budget and lifts the hold: an `input`
   event whose source is not `extension`, also while the session is disabled.
   Pi fires no `input` for slash commands, so `/blabber …` refills nothing.
-- **The budget and the hold belong to the session, not to a run of it.** Every
-  change is a `blabber-wake` entry `{v:1, sessionId, budget, abortHold}`;
-  `session_start` restores the newest one of the session. Enabling again,
-  changing the room, a reload and a resume therefore grant nothing. A fork, a
-  clone or a new session has another id and the full budget. An entry of the
-  session that cannot be read grants nothing until the user's next input. If
-  the journal refuses the entry, that is said once and the values hold for
-  this run of the session.
+- **The budget and the hold belong to the session, not to a run of it.**
+  Enabling again and changing the room change neither. They are kept in
+  `blabber-wake` entries `{v:1, sessionId, budget, abortHold, sealed}`, written
+  only in a session that has Blabber records of its own (one that never used
+  `/blabber` keeps the hold in memory and its journal untouched).
+- **Wake accounting fails closed.**
+  - A unit is debited in the journal *before* Pi is asked for the turn. If the
+    journal refuses the debit, the batch is delivered without a wake intent, so
+    no reload can find the unit unspent. The refusal is said once.
+  - A session that existed before (reload, resume, a start on an existing file)
+    carries budget and hold over only with proof of a clean stop: its newest
+    `blabber-wake` entry is a *seal*, written at `session_shutdown` of an idle
+    session, and no message entry (a prompt, a run, an injected message)
+    follows it in the journal. Otherwise it starts held until the user's next
+    input: after a crash, after a stop during a run, when the seal could not be
+    written, when a run followed the seal (an abort whose record the journal
+    refused still leaves the run's own messages), when the session has a
+    history but no wake record, and when the record cannot be read (budget 0).
+  - A new session, a fork and a clone have another id and start with the full
+    budget and no hold.
+  - Consequence: the first `/blabber enable` in a session that was resumed or
+    reloaded with a history starts held; the user's next prompt lifts it.
 - **Reported activity.** `Busy` while Pi is not idle, `Idle` when a direct
   message would trigger a turn now, `IdleNoWake` otherwise. A change reissues
   the running poll after 250 ms.
@@ -179,9 +199,16 @@ One long poll at a time: `pull(after = cursor, limit = 20, waitMs = 25000, activ
   (`network`, `aborted`, …) is replaced by the one the status implies.
 - **A pull result is checked against its request** before anything is handed
   to Pi: messages of the requested room, strictly ascending above `after`,
-  none beyond `next`, at most `limit`, `next` not below `after`. `next` may
-  pass messages that were left out or are not visible. `read` checks history
-  the same way.
+  none beyond `next`, at most `limit`, `next` not below `after`, and a count
+  of left-out messages only on a full result with room for them below its
+  first message. `next` may pass messages that were left out or are not
+  visible. `read` checks history the same way.
+- **An attach result is checked too** before its cursor can become a
+  checkpoint: the requested room, the requested nick, a cursor not beyond the
+  room's head.
+- **401 and 403 are decided before the body is looked at**, and everything
+  done with a failure body is best effort: a body that cannot be read, is too
+  large, or is nested deeper than a stack changes nothing about the code.
 - **A short or zero `Retry-After` cannot speed the loop up:** the local
   back-off is the floor and grows with every consecutive rate limit.
 - The first pull after a failure uses `waitMs = 0`, so that recovery is seen and
@@ -206,7 +233,7 @@ does not take a notice, it goes through `ctx.ui.notify` instead. Answers to
 ## State and cursor
 
 Every change appends a `blabber-state` entry
-`{v:1, sessionId, enabled, room, nick, about, wake, accept, cursor}`. At
+`{v:1, sessionId, enabled, endpoint, room, nick, about, wake, accept, cursor}`. At
 `session_start` the state is the newest such entry stamped with the current
 session id; an entry of this session that cannot be read counts as disabled.
 With an enabled state the extension attaches again and resumes polling; at
@@ -217,7 +244,7 @@ The cursor of a room is the largest of the `lastSeq` of this session's
 of the newest state entry for that room, and the `next` of the last pull whose
 batches `enqueueMessage` all accepted (in memory). After `/blabber enable` the
 cursor `attach` returned is used only when the session has no checkpoint of
-the room at all, neither a delivered batch nor a state entry. The server's
+that membership at all, neither a delivered batch nor a state entry. The server's
 cursor is what the session acknowledged, and a batch Pi accepted during a run
 is acknowledged before the journal holds it; trusting the server after a
 restart in that window would skip the batch.
@@ -229,9 +256,24 @@ never skipped. When Pi accepts the first batch of a pull and refuses a later
 one, nothing of the pull is acknowledged and the whole pull is repeated: the
 accepted batch arrives twice.
 
+**Checkpoints are bound to the service instance.** State entries and batch
+details carry the normalized `endpoint`; a cursor counts only for the same
+session, endpoint and room. A session saved as enabled on one endpoint is not
+resumed when the settings name another: nothing is polled, the tool stays
+hidden, and one notice names both. `/blabber enable <room>` then is a fresh
+attach on the new instance and starts from that instance's cursor; in a
+running session it also leaves the room on the old instance first.
+
 Every change of the room membership runs in one queue: commands, the attach of
 a resumed session, and the attach after a model change. An older attach cannot
 arrive after a newer one and undo it.
+
+**`/blabber accept` withdraws the running pull** before it tells the room, and
+whatever that pull still returns is dropped: it was answered under the old
+policy. If the room's answer to the change does not arrive, or the journal
+refuses the new value, the recorded value stands and nothing is delivered
+until an attach with it has succeeded; the room may have made the change or
+not, and neither is assumed.
 
 If the session journal refuses a state entry:
 
@@ -239,7 +281,7 @@ If the session journal refuses a state entry:
 |---|---|
 | `disable` | the runtime is disabled, the tool hidden and the room told all the same; the answer says that the saved session still says enabled and will attach when reopened, `/blabber` shows `Not saved`, and `/blabber disable` again writes it |
 | `enable` | the room is left again and the session stays disabled; within the same room the running session is kept as it was |
-| `wake`, `accept` | not applied; for `accept` the room is put back to the previous value |
+| `wake`, `accept` | not applied; for `accept` the room is put back to the recorded value before anything is delivered |
 
 While the session is disabled, a `context` handler leaves `blabber-message`
 messages out of provider requests. The stored transcript is not rewritten.

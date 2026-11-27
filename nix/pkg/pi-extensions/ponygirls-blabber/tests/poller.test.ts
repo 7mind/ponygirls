@@ -169,8 +169,8 @@ test("the cursor follows next even when no message was returned", async () => {
   await settle();
   assert.equal(h.poller.cursor, 9);
   assert.equal(h.client.open.request.after, 9);
-  // A cursor far beyond the returned messages is valid: it passes what was left out or is not visible.
-  h.client.answer(new PullResult([message(10), message(12)], 3, 40));
+  // A cursor far beyond the returned messages is valid: it passes messages the session may not see.
+  h.client.answer(new PullResult([message(10), message(12)], 0, 40));
   await settle();
   assert.equal(h.poller.cursor, 40);
   assert.deepEqual(h.delivered.at(-1)?.messages.map((item) => item.seq), [10, 12]);
@@ -300,6 +300,10 @@ test("a pull result that does not answer its request is not delivered and does n
     ["a message beyond next", new PullResult([messageOf(ROOM, 11), messageOf(ROOM, 15)], 0, 12)],
     ["a cursor that moves backwards", new PullResult([], 0, 9)],
     ["more messages than the limit", new PullResult(Array.from({ length: 21 }, (_unused, index) => messageOf(ROOM, 11 + index)), 0, 31)],
+    // A truncated result is the newest `limit` messages: a count of left-out ones without them acknowledges a jump and shows nothing.
+    ["messages left out and none returned", new PullResult([], 5, 40)],
+    ["messages left out of a result that is not full", new PullResult([messageOf(ROOM, 30), messageOf(ROOM, 31)], 5, 31)],
+    ["more left out than fit below the first message", new PullResult(Array.from({ length: 20 }, (_unused, index) => messageOf(ROOM, 13 + index)), 3, 32)],
   ];
   for (const [label, result] of cases) {
     const h = await started({ cursor: 10, attach: false });
@@ -311,6 +315,17 @@ test("a pull result that does not answer its request is not delivered and does n
     assert.deepEqual(h.scheduler.pending(), [1_000], label);
     h.poller.stop();
   }
+});
+
+test("a full result with a count of left-out messages is delivered, and next passes them", async () => {
+  const h = await started({ cursor: 10, attach: false });
+  // Sequences 11 to 13 were left out; the newest twenty follow.
+  h.client.answer(new PullResult(Array.from({ length: 20 }, (_unused, index) => messageOf(ROOM, 14 + index)), 3, 33));
+  await settle();
+  assert.deepEqual(h.delivered.map((result) => [result.messages.length, result.omitted]), [[20, 3]]);
+  assert.equal(h.poller.cursor, 33);
+  assert.deepEqual(h.notices, []);
+  h.poller.stop();
 });
 
 test("a server that keeps returning stale messages is backed off from, not polled in a loop", async () => {
@@ -368,6 +383,9 @@ test("HTTP 401 and 403 stop polling whatever the body is: another failure code, 
       controller.error(new Error("connection reset"));
     },
   }), { status });
+  /** `{"code":…,"message":…,"deep":[[[…]]]}` with `depth` levels, well under the response bound. */
+  const nested = (status: number, depth: number): Response => new Response(`{"code":"unavailable","message":"try later","deep":${"[".repeat(depth)}${"]".repeat(depth)}}`,
+    { status, headers: { "Content-Type": "application/json" } });
   const cases: Array<[string, () => Response, string]> = [
     ["401 with another code", () => json(401, { code: "invalid-token", message: "the token is not known" }), "unauthorized"],
     ["401 with a retryable code", () => json(401, { code: "unavailable", message: "try later" }), "unauthorized"],
@@ -377,6 +395,11 @@ test("HTTP 401 and 403 stop polling whatever the body is: another failure code, 
     ["401 with HTML", () => new Response("<html>login</html>", { status: 401 }), "unauthorized"],
     ["403 with another code", () => json(403, { code: "pending-approval", message: "the account awaits approval" }), "forbidden"],
     ["403 cut off", () => cutOff(403), "forbidden"],
+    // Under the size bound, parseable or not, and nested far deeper than any recursive walk survives.
+    ["401 with deeply nested JSON", () => nested(401, 200_000), "unauthorized"],
+    ["403 with deeply nested JSON", () => nested(403, 200_000), "forbidden"],
+    ["401 with nesting a recursive walk overflows on", () => nested(401, 5_000), "unauthorized"],
+    ["403 with nesting a recursive walk overflows on", () => nested(403, 5_000), "forbidden"],
   ];
   for (const [label, response, code] of cases) {
     const seen = await polledOverHttp(response);
