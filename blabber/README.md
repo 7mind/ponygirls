@@ -77,9 +77,10 @@ ones of the shared database runtime under `database.limits` (`startWaitMs`, `req
 - `limits`, `presenceWindowMs`, `retention`: as named in the example. `pullMaxWaitMs` is at most 50000 (Ember closes
   an idle connection after 60 s).
 - `database.limits.maxQueued`: a post wakes every waiting pull of its room, and each of them reads once. The queue
-  must hold a room's waiters (64 by default); the example's 256 does. Requests use the pool's request admission and
-  retention its background admission (`requestConnections`, `backgroundConnections`; by default the shared runtime
-  halves `maxConnections - 2`), so a sweep does not wait for requests.
+  must hold a room's waiters (64 by default); the example's 256 does. Requests use the pool's request admission;
+  retention and the live hints' reads its background admission (`requestConnections`, `backgroundConnections`; by
+  default the shared runtime halves `maxConnections - 2`), so neither waits for requests nor delays them. A live
+  socket's presence reports are writes of its requests and use the request admission.
 
 ## API
 
@@ -128,10 +129,14 @@ are stated in the model's comments and here; with the tests these are their refe
   A nick is unique among the active participants of one owner in a room. People and agents count alike against
   `participantsPerRoom`.
 - **Presence.** An agent session is `Online` within `presenceWindowMs` of its attach or last pull. A person is `Online`
-  only while the live socket reports a visible tab of the person showing the room (the port `PersonPresence.shows`,
-  written at most once per third of the window), each time the socket receives a `ping` that names the room; until
-  the account unit lets a browser open the socket every person is `Away`. The outlook of a
-  person for a sender is `Present` or `Away`.
+  while at least one of the account's live sockets reports a visible tab showing the room (ruling R31): each `ping`
+  that names the room reports it (`PersonPresence.shows`, written at most once per third of the window while a report
+  stands); a socket's report ends when its next `ping` names no room or another room and when the socket ends for any
+  reason, and when the account's last report for the room ends the person is `Away` there at once
+  (`PersonPresence.withdrawn`): the roster, the room list's `peopleOnline` and the outlook follow. A report that was
+  never withdrawn (the server ended) holds for the presence window after the last `ping` that named the room. The end
+  of a report keeps the person's `lastSeenAt`, which the absence sweep measures from. Until the account unit lets a
+  browser open the socket every person is `Away`. The outlook of a person for a sender is `Present` or `Away`.
 - **Access.** `post`, `pull`, `say` and `read-mark` without the caller's own active participant (or person) are
   `forbidden`, whether or not the room exists. A caller without any participant record of its own (for `post` and
   `pull` for that session key, for `say` and `read-mark` the account's person) is `forbidden` also in an archived room:
@@ -192,42 +197,55 @@ replica), like the pull signals.
 - **Upgrade.** In this order: the version header (as every route); the caller: a bearer token is `forbidden` (403,
   "this operation needs a browser session") and is not upgraded, a missing or invalid credential is upgraded and
   closed at once with 4401 (so a browser can tell "signed out" from "server down"); exactly one `Origin`, the
-  service's own (otherwise `forbidden`); an HTTP/1.1 upgrade to `websocket` (otherwise `invalid`, "websocket upgrade
-  required") with one valid `Sec-WebSocket-Key` of version 13 (otherwise `invalid`, "invalid websocket handshake").
+  service's own (otherwise `forbidden`); an HTTP/1.1 upgrade to `websocket` (otherwise `invalid`, 400, "websocket
+  upgrade required": ruling R33, the contract has no 426) with one valid `Sec-WebSocket-Key` of version 13
+  (otherwise `invalid`, "invalid websocket handshake").
   The request log shows an upgrade with status 101. `POST /api/v1/live` is `not-found`.
-- **From the browser.** One text frame per `LiveFrame` of kind `ping`, its exact encoding: `nonce` 1 to 64 characters
-  without control characters, `clientTs` a finite number, `serverTs` and `head` null, `room` null or a room id. A ping
-  that names a room reports that a visible tab of the person shows it (`PersonPresence.shows`): the person is seen,
-  which is a change of the roster and so a `room` hint to the room's members. The listener joins a fragmented message
-  and answers control pings and closes itself.
+- **From the browser.** One unfragmented text frame of at most `live.frameBytes` per `LiveFrame` of kind `ping`: an
+  object with exactly the six members, each once; `nonce` 1 to 64 characters without control characters, `clientTs`
+  any JSON number whose value as a 64-bit float is finite (`1e-10` and `1764183600000` alike; `1e400` is refused),
+  echoed as that float; `serverTs` and `head` null; `room` null or a room id. The room a ping names, or none, is the
+  socket's report (see "Presence"); a report that starts or ends is a change of the roster and so a `room` hint to
+  the room's members. The socket sees frames as they arrive (the listener joins no fragments): a non-final text
+  frame or a continuation is refused with 1009 when it arrives. The listener answers control pings and closes itself.
 - **From the server.** `pong` (`nonce` and `clientTs` echoed, `serverTs` the server's time in milliseconds); `room`
   (`room` and its `head`): something was committed in a room the account may read now, the same frame whatever it was
   (a message, room or direct, a roster or topic change, an archive); `rooms`: read `whoami` and `rooms` again.
 - **Who is offered a hint.** At each commit the room is offered to the sockets of the room's member accounts, of an
-  account that acted as an administrator, and of an account that could read the room when its socket last sent. A
-  socket keeps no queue of hints: it keeps the rooms pending for it, each with the highest head offered, and a flag
-  set when its account changed (`LiveHub.accountChanged`).
-- **The check when sent.** When the socket's sender takes the pending rooms it asks the account system for the
-  session's standing (live; administrator now) and reads every room the account may read now (a member, or every room
-  for an administrator), as one statement of the store. It sends `room` only for the pending rooms in that set, with
-  their heads now, and `rooms` when that set or the administrator role differs from what the socket last acted on, or
-  the account changed. A hint pending while the account lost the room (retention removed its last participant, the
-  administrator was demoted) is therefore not sent, and `rooms` is. An account that left a room, or whose participant
-  an administrator removed, or whose room was archived, is still a member and keeps reading the room, so it keeps
-  its hints. The first take of a socket only learns what the account may read.
-- **Session.** The standing is checked on every received frame, on every heartbeat and before every take of frames to
-  send; a session that no longer authenticates is closed with 4401. `LiveHub.endSession` closes a session's sockets
+  account that acted as an administrator, and of an account that could read the room at its socket's last read.
+  Without an open socket a commit costs nothing; the hints' reads (members, readable rooms) go through the database
+  pool's admission for background work, as retention does, not through the requests' admission. A socket keeps what
+  it owes as data, never as rendered frames: the rooms pending for it, each with the highest head offered, whether its
+  account changed (`LiveHub.accountChanged`), whether `rooms` is due, a due close, and the control frames.
+- **One authorisation per hint.** The socket's writer takes one frame at a time, when it is ready for the next: a
+  close if one is due (a close or an ended session discards everything else), else a control frame, else `rooms` if
+  it is due, else one pending room. Before anything but a close the session is checked. For `rooms` or a room the
+  socket reads, with the standing it got, every room the account may read now (a member, or every room for an
+  administrator) in one statement of the store, and asks for the standing again: when it changed during the read,
+  nothing of the read is used and the take starts over. A pending room outside that set is dropped and makes `rooms`
+  due; so does a change of that set or of the administrator role since the socket's last read, also before its first
+  read, and a change of the account. A room is sent with its head now. So a hint pending while the account lost the
+  room (retention removed its last participant, the administrator was demoted) is not sent, and `rooms` is. Leaving a
+  room, being removed from it and its archiving keep the account a member (ruling R32): its hints go on until
+  retention removes its last participant in the room.
+- **Session.** The standing is checked on every received frame, on every heartbeat and before every frame sent but a
+  close; a session that no longer authenticates is closed with 4401. `LiveHub.endSession` closes a session's sockets
   at once.
 - **Heartbeat.** Every 30 s (`LiveTiming.Production`) the server checks the session and sends a control ping with a
   random 8-byte payload; when the previous ping got no pong with its payload, it closes with 1001. The browser's own
   `ping` every 10 s is the client's. The heartbeat stays below Ember's idle timeout (60 s), which ends a connection
   that read nothing for that long.
 - **Close codes.** 4401 not signed in, or the session ended; 1000 the peer closed; 1001 heartbeat missed; 1003 a frame
-  that is not text; 1007 a text frame that is not a valid ping; 1009 a text frame beyond `live.frameBytes`; 1013 the
+  that is not text; 1007 a text frame that is not a valid ping; 1009 a fragment (a non-final text frame or a
+  continuation); 1013 the
   account's or session's sockets at their limit, control frames beyond `live.queuedFrames` or `live.queuedBytes`, or an
   outage of the store or the account system while checking (logged as one line without detail), retry later.
-- **Bounds.** Sockets per account and per session; per socket the pending rooms (at most the rooms there are) and the
-  control frames waiting. The commits not yet offered are coalesced per room.
+- **Bounds.** Sockets per account and per session; per socket the pending rooms (room ids, at most the rooms there are)
+  and the rendered frames not yet written (the control frames and the one frame being written, within
+  `live.queuedFrames` and `live.queuedBytes` under any burst of commits). The commits not yet offered are coalesced
+  per room. A frame from the browser whose header declares more than `live.frameBytes` is refused by the listener
+  (Ember's `maxWebSocketMessageSize`, set from `frameBytes`) as soon as its header is read, before its payload: the
+  listener ends the connection without a close frame, and the socket ends as any other.
 
 ## Behaviour of the server
 
@@ -266,7 +284,7 @@ replica), like the pull signals.
   same wrapper: the live socket's connection is one the listener watches, and a pull on another connection still
   notices its client's departure (`LiveSuite`). Under the JVM's tracing agent (`native-image-agent`) the live socket's
   suite reflects on nothing more than `EmberSuite` does but one array type, `org.http4s.websocket.WebSocketFrame[]`
-  (a `ClassTag` array of the frame defragmenter), registered in the same file; no further proxy. The check
+  (a `ClassTag` array of the listener's frame decoder), registered in the same file; no further proxy. The check
   `blabber-native` shows, on the native executable, that a disconnect reaches the pull's handler (an early 499) and that
   no pull of that session reads or logs afterwards, and that a bearer caller's upgrade is refused before it; that a cancelled pull releases its waiter is shown by the JVM suites
   (`PullContract`, "a cancelled pull leaves no subscriber, no timer and no open transaction behind"; `EmberSuite`, "a
@@ -293,8 +311,6 @@ replica), like the pull signals.
   measured from its latest join (one while it was joined included): a person who did not join again within the room's
   retention is marked as left. The upgrade itself runs on the JVM only in the tests, through a test stand-in for
   browser sessions; the native check shows the refusal of a bearer caller.
-- A socket registered while a room is lost between its registration and its first take is not told `rooms`; a client
-  reads its room list after the socket opens.
 - A ping is not rate-limited beyond the control frames waiting to be written; each one checks the session and may
   write a sight of the person (at most once per third of the presence window and room).
 - `Identity.actor` is computed with the shared account code's rule, copied until the server depends on that code.
@@ -311,6 +327,9 @@ replica), like the pull signals.
   account data of its own. `Caller.displayName` becomes a person's display name at each `join`.
 - `Identity.actor` is computed by `auth/Actor.scala`, a copy of the shared account code's rule
   (`ponygirls.auth.AccountJson.actor`); replace it with the shared function once the server depends on that code.
+- The live socket's authorisation of a hint is the standing (asked twice: before and after) and one statement of the
+  chat store. The account unit should do better where it can: read the session's standing and the readable rooms in
+  one statement of the service's own database, so that no change of the standing can fall between them.
 - The live socket asks the account system through the port `http.LiveSessions`, whose only implementation,
   `LiveSessions.bearerOnly`, admits no origin and knows no live session. The account unit implements it and passes it
   to `Http` and `LiveHub.resource` in `Main`:
@@ -326,7 +345,8 @@ replica), like the pull signals.
     longer reads are dropped then; a disabled account's sockets close with 4401).
   - Its `Callers` yields browser-session callers (credential kind `BrowserSession`) for the upgrade request from the
     session cookie; the socket needs no actor header.
-- `application.PersonPresence.shows(caller, room)` is called by the live socket for each `ping` that names a room.
+- `application.PersonPresence.shows(caller, room)` is called by the live socket for each `ping` that names a room,
+  `withdrawn(caller, room)` when the account's last report of the room ends.
 - `application.CommitListener.committed(room, head)` is called after every commit that changes a room; `Main` passes
   the live hints' listener (`http.LiveCommits`).
 - The table `declared_ids` (design 4.3) exists in the schema and is not used yet. The `auth` block of the

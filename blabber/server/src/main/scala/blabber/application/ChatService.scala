@@ -55,10 +55,14 @@ final class ChatService(
   /** Stored timestamps keep milliseconds, which PostgreSQL and the wire format both hold exactly. */
   private val clock: IO[Instant] = time.now.map(_.truncatedTo(ChronoUnit.MILLIS))
 
-  private def presence(participant: Participant, now: Instant): Presence =
+  /** A person is `Online` while a live tab's report stands, within the window of its latest one (ruling R31); an agent
+    * session within the window of its last sight. */
+  private def presence(participant: Participant, now: Instant): Presence = {
+    val sight = if (participant.kind == ParticipantKind.Human) participant.reportedAt else participant.lastSeenAt
     if (!participant.active) Presence.Left
-    else if (participant.lastSeenAt.exists(seen => !seen.isBefore(now.minusMillis(presenceWindow.toMillis)))) Presence.Online
+    else if (sight.exists(seen => !seen.isBefore(now.minusMillis(presenceWindow.toMillis)))) Presence.Online
     else Presence.Away
+  }
   private def view(now: Instant)(participant: Participant): ParticipantView = ParticipantView(participant, presence(participant, now))
   /** Active participants first, then by handle; participants that left by the same order. */
   private def ordered(participants: Vector[Participant]): Vector[Participant] = participants.sortBy(p => (!p.active, p.owner, p.nick, p.id))
@@ -387,13 +391,14 @@ final class ChatService(
   def rooms(caller: Caller): IO[Vector[RoomSummary]] =
     clock.flatMap(now => store.transaction(_.rooms(reader(caller, othersDirect = false), now.minusMillis(presenceWindow.toMillis), UnreadCap)))
 
+  // The live hints' reads go through the admission for work no request waits for.
   def members(rooms: Set[String]): IO[Map[String, Set[String]]] =
-    store.transaction(transaction => rooms.iterator.map(room => room -> transaction.participants(room).map(_.owner).toSet).toMap)
-  def readableRooms(caller: Caller): IO[Map[String, Int]] = store.transaction(_.readableRooms(reader(caller, othersDirect = false)))
+    background.transaction(transaction => rooms.iterator.map(room => room -> transaction.participants(room).map(_.owner).toSet).toMap)
+  def readableRooms(caller: Caller): IO[Map[String, Int]] = background.transaction(_.readableRooms(reader(caller, othersDirect = false)))
 
-  /** A visible tab of the caller's person shows `room`: the person is seen now. Written at most once per
-    * [[PresenceRefreshDivisor]]-th of the presence window; a report for a room in which the caller has no active person
-    * changes nothing. */
+  /** A visible tab of the caller's person shows `room`: the person's report stands and it is seen now. Written at most
+    * once per [[PresenceRefreshDivisor]]-th of the presence window while a report stands, at once after a withdrawal; a
+    * report for a room in which the caller has no active person changes nothing. */
   def shows(caller: Caller, room: String): IO[Unit] = IO.defer {
     browser(caller)
     check(room.matches(Syntax.RoomId), "invalid room id")
@@ -401,6 +406,15 @@ final class ChatService(
       val recently = now.minusMillis(presenceWindow.toMillis / PresenceRefreshDivisor)
       store.transaction(transaction => transaction.person(room, caller.accountId).filter(_.active).flatMap(person => transaction.touch(person.id, now, recently)))
     }.flatMap(_.traverse_(head => committed(room, head, wake = false)))
+  }
+
+  /** The last report of a live tab of the caller's person for `room` ended: one statement, no room lock. A person
+    * without a recorded report changes nothing. */
+  def withdrawn(caller: Caller, room: String): IO[Unit] = IO.defer {
+    browser(caller)
+    check(room.matches(Syntax.RoomId), "invalid room id")
+    store.transaction(transaction => transaction.person(room, caller.accountId).flatMap(person => transaction.withdraw(person.id)))
+      .flatMap(_.traverse_(head => committed(room, head, wake = false)))
   }
 
   /** Archives or reopens a room, as an administrator on a browser session. Archiving detaches every active participant

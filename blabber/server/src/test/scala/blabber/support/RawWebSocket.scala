@@ -30,13 +30,14 @@ final case class Refusal(status: Int, body: String)
 final class RawWebSocket private (socket: Socket, in: DataInputStream) {
   private val random = new SecureRandom()
 
-  def send(opcode: Int, payload: Array[Byte], fin: Boolean): IO[Unit] = IO.blocking {
+  def send(opcode: Int, payload: Array[Byte], fin: Boolean): IO[Unit] = declaring(opcode, payload.length.toLong, payload, fin)
+  /** A frame whose header declares `length` bytes, of which only `payload` is sent. */
+  def declaring(opcode: Int, length: Long, payload: Array[Byte], fin: Boolean): IO[Unit] = IO.blocking {
     val header = new java.io.ByteArrayOutputStream()
     header.write((if (fin) 0x80 else 0) | opcode)
-    val length = payload.length
-    if (length < 126) header.write(0x80 | length)
-    else if (length < 65536) { header.write(0x80 | 126); header.write(length >> 8); header.write(length & 0xff) }
-    else { header.write(0x80 | 127); (7 to 0 by -1).foreach(i => header.write(((length.toLong >> (8 * i)) & 0xff).toInt)) }
+    if (length < 126) header.write(0x80 | length.toInt)
+    else if (length < 65536) { header.write(0x80 | 126); header.write((length >> 8).toInt); header.write((length & 0xff).toInt) }
+    else { header.write(0x80 | 127); (7 to 0 by -1).foreach(i => header.write(((length >> (8 * i)) & 0xff).toInt)) }
     val mask = new Array[Byte](4)
     random.nextBytes(mask)
     header.write(mask)

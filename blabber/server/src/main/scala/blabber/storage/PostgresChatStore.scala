@@ -82,12 +82,12 @@ object PostgresChatStore {
   /** The room columns of `alias` renamed with the prefix `r_`, for a statement that also selects participant columns. */
   private def prefixedRoom(alias: String): String = RoomColumns.split(',').map(column => s"$alias.$column AS r_$column").mkString(",")
 
-  private val ParticipantColumns = s"id,room_id,owner,nick,kind,display_name,$AgentColumns,session_key,about,state,accept,acked_seq,last_seen_at,active_since,activity,left_at"
+  private val ParticipantColumns = s"id,room_id,owner,nick,kind,display_name,$AgentColumns,session_key,about,state,accept,acked_seq,last_seen_at,active_since,activity,left_at,reported_at"
   private def participant(r: ResultSet): Participant = Participant(
     r.getLong("id"), r.getString("room_id"), r.getString("owner"), r.getString("nick"), decode(Kinds, r.getString("kind")), r.getString("display_name"),
     agent(r), Option(r.getString("session_key")), r.getString("about"), decode(States, r.getString("state")), decode(Accepts, r.getString("accept")),
     r.getInt("acked_seq"), Option(r.getTimestamp("last_seen_at")).map(_.toInstant), r.getTimestamp("active_since").toInstant, decode(Activities, r.getString("activity")),
-    Option(r.getTimestamp("left_at")).map(_.toInstant))
+    Option(r.getTimestamp("left_at")).map(_.toInstant), Option(r.getTimestamp("reported_at")).map(_.toInstant))
 
   /** A row `room` of `rooms` is readable: by every room's reader (the first parameter), or by the owner (the second) of
     * one of its participants, active or left. */
@@ -141,7 +141,7 @@ object PostgresChatStore {
               ${unread.format("")} AS unread, ${unread.format(direct)} AS unread_direct
             FROM rooms room
             CROSS JOIN LATERAL (SELECT count(*) FILTER (WHERE p.kind='human') AS people, count(*) FILTER (WHERE p.kind='agent') AS agents,
-                count(*) FILTER (WHERE p.kind='human' AND p.last_seen_at>=?) AS people_online,
+                count(*) FILTER (WHERE p.kind='human' AND p.reported_at>=?) AS people_online,
                 count(*) FILTER (WHERE p.kind='agent' AND p.last_seen_at>=?) AS agents_online
               FROM participants p WHERE p.room_id=room.id AND p.state='active') counts
             LEFT JOIN LATERAL (SELECT p.id, p.acked_seq FROM participants p
@@ -183,8 +183,13 @@ object PostgresChatStore {
         displayName, about, at, id)(participant).headOption.getOrElse(refuse("unknown participant"))
     def touch(id: Long, at: Instant, unlessAfter: Instant): Option[Int] =
       rows(c,
-        """UPDATE participants p SET last_seen_at=? WHERE p.id=? AND p.state='active' AND (p.last_seen_at IS NULL OR p.last_seen_at<=?)
-            RETURNING (SELECT r.last_seq FROM rooms r WHERE r.id=p.room_id) AS head""", at, id, unlessAfter)(_.getInt("head")).headOption
+        """UPDATE participants p SET last_seen_at=?,reported_at=? WHERE p.id=? AND p.kind='human' AND p.state='active'
+            AND (p.reported_at IS NULL OR p.reported_at<=?) RETURNING (SELECT r.last_seq FROM rooms r WHERE r.id=p.room_id) AS head""",
+        at, at, id, unlessAfter)(_.getInt("head")).headOption
+    def withdraw(id: Long): Option[Int] =
+      rows(c,
+        """UPDATE participants p SET reported_at=NULL WHERE p.id=? AND p.reported_at IS NOT NULL
+            RETURNING (SELECT r.last_seq FROM rooms r WHERE r.id=p.room_id) AS head""", id)(_.getInt("head")).headOption
     def leave(id: Long, at: Instant): Unit =
       if (update(c, "UPDATE participants SET state='left',left_at=? WHERE id=?", at, id) != 1) refuse("unknown participant")
     def seen(id: Long, after: Int, at: Instant, activity: Activity): Option[Seen] =

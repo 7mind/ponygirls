@@ -49,6 +49,7 @@ class ForwardingTransaction(underlying: ChatTransaction) extends ChatTransaction
     underlying.reattach(id, nick, agent, about, accept, activity, seenAt)
   def rejoin(id: Long, displayName: String, about: String, at: Instant): Participant = underlying.rejoin(id, displayName, about, at)
   def touch(id: Long, at: Instant, unlessAfter: Instant): Option[Int] = underlying.touch(id, at, unlessAfter)
+  def withdraw(id: Long): Option[Int] = underlying.withdraw(id)
   def readable(room: String, reader: Reader): Option[Room] = underlying.readable(room, reader)
   def readableRooms(reader: Reader): Map[String, Int] = underlying.readableRooms(reader)
   def leave(id: Long, at: Instant): Unit = underlying.leave(id, at)

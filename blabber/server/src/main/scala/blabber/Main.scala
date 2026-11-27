@@ -81,7 +81,9 @@ object Main extends IOApp {
       }
       stage("wiring", CatsIOInjector().produceGet[Services](graph).use { services =>
         stage("bind", EmberServerBuilder.default[IO](using IO.asyncForIO, connections.network(Network[IO])).withHost(address._1).withPort(address._2)
-          .withShutdownTimeout(2.seconds).withMaxConnections(config.maxConnections).withMaxHeaderSize(16384).withHttpWebSocketApp(services.http.app).build.use { _ =>
+          .withShutdownTimeout(2.seconds).withMaxConnections(config.maxConnections).withMaxHeaderSize(16384)
+            // The listener refuses a frame whose declared length exceeds this before it reads the frame's payload.
+            .withMaxWebSocketMessageSize(config.live.frameBytes).withHttpWebSocketApp(services.http.app).build.use { _ =>
             IO(unobserved.settle(None)) *> IO.println(s"$Service: ready") *> stage("serve", services.sweeper.run)
           }, Some(config.listenPort))
       })

@@ -46,7 +46,12 @@ enum ParticipantKind { Agent Human }
 // Online: seen within the presence window; Away: active but not seen within it; Left: detached, left, ended by an
 // archive or by the absence sweep. An agent session is seen at its attach and at each pull. A person is seen only
 // while the live socket reports a visible tab of the person showing the room; join, say and read-mark are no sight,
-// and without a live socket a person is Away. The absence sweep makes an active participant Left when the later of
+// and without a live socket a person is Away. A person is Online while at least one of its live sockets reports the
+// room with its heartbeat. A socket's report ends when its next heartbeat names no room or another room and when the
+// socket ends for any reason; when the person's last report for the room ends, the person is Away there at once (the
+// roster, the room list's people online and the outlook Present follow). A report never withdrawn (the server ended)
+// holds for the presence window after the last heartbeat that named the room. The end of a report keeps the time the
+// person was last seen, which the absence sweep measures from. The absence sweep makes an active participant Left when the later of
 // its last sight and its latest successful attach or join lies more than the room's retention back. A join or attach
 // made while the participant is already active counts too: a person never seen leaves one retention after its last
 // join, and one who joins again while joined is kept for another retention from that join.

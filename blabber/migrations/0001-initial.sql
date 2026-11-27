@@ -48,7 +48,11 @@ CREATE TABLE participants (
   active_since timestamptz NOT NULL,
   activity text NOT NULL CHECK (activity IN ('unknown', 'busy', 'idle', 'idle-nowake', 'blocked-on-user')),
   left_at timestamptz,
+  -- A person's latest report of a live tab that shows the room, while one reports (ruling R31): cleared when the last
+  -- report ends, which leaves last_seen_at. Always absent for an agent session.
+  reported_at timestamptz,
   CHECK ((state = 'left') = (left_at IS NOT NULL)),
+  CHECK (kind = 'human' OR reported_at IS NULL),
   CHECK (kind <> 'agent' OR (
     agent_username IS NOT NULL AND agent_hostname IS NOT NULL AND agent_harness IS NOT NULL AND agent_session_id IS NOT NULL
     AND agent_model IS NOT NULL AND agent_effort IS NOT NULL
