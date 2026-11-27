@@ -795,8 +795,9 @@ for KEY in HAYSTACK_TOKEN MANURE_TOKEN_FILE; do
   OUT="$(run_yolo cmd true)"
   assert_eq "$KEY fallback succeeds" "0" "$?"
   if [[ "$KEY" == *_FILE ]]; then
-    assert_contains "file fallback preserves transport" "$OUT" "MANURE_TOKEN_FILE=$TOKEN_FILE"
-    assert_contains "file fallback receives RO bind" "$OUT" "$TOKEN_FILE"
+    assert_contains "file fallback preserves transport" "$OUT" "MANURE_TOKEN_FILE=/run/yolo-tokens/MANURE_TOKEN"
+    assert_contains "file fallback binds the private copy read-only" "$OUT" $'--ro-bind\n'"$FAKE_XDG/yolo-tokens."
+    assert_not_contains "file fallback binds no host path by name" "$OUT" "$TOKEN_FILE"
   else
     assert_contains "Haystack fallback normalizes token" "$OUT" "HAYSTACK_TOKEN=$TOKEN"
   fi

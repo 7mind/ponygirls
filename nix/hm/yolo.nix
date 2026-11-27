@@ -637,14 +637,23 @@ in
         (empty path requires a runtime credential). Nonempty NAME and NAME_FILE
         conflict; otherwise either runtime source overrides the fallback file.
         Values must be canonical unpadded base64url for 32 bytes; files may have
-        one final LF. Invalid or absent credentials fail the launch.
+        one final LF. A token file is judged by where its path leads: one that
+        resolves into the Nix store is refused. Invalid or absent credentials
+        fail the launch.
+
+        yolo resolves these before it starts any host-side helper, then removes
+        NAME and NAME_FILE from its own environment, so they reach no host-side
+        child. `yolo --env NAME=...` and `--env NAME_FILE=...` are refused for a
+        registered NAME: set them in yolo's environment instead.
 
         Keys ending in _TOKEN normalize to a literal token in the private
         composed environment file. Keys ending in _TOKEN_FILE preserve file
-        transport when no literal token is supplied, validating on the host
-        and binding the selected absolute file path read-only. Literal mode
-        never exports the companion file variable. Existing unrelated secrets
-        keep their generic transport semantics.
+        transport when no literal token is supplied, validating on the host:
+        on Linux the sandbox gets a private read-only copy of the validated
+        bytes and NAME_FILE names that copy (under /run/yolo-tokens); on macOS
+        the selected absolute path is granted read-only. Literal mode never
+        exports the companion file variable. Existing unrelated secrets keep
+        their generic transport semantics.
       '';
     };
 
