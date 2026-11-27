@@ -2,7 +2,7 @@ package blabber.http
 
 import baboon.runtime.shared.BaboonJsonCodec
 import blabber.api
-import blabber.application.ChatService
+import blabber.application.{ChatService, SearchService}
 import blabber.domain.{Caller, CredentialKind, Fault, FaultCode, Limits}
 import cats.effect.{Deferred, IO}
 import cats.syntax.all.*
@@ -19,8 +19,8 @@ import scala.concurrent.duration.*
   * unexpected failure; neither carries a credential, a message body or exception text. A pull ends when its client
   * closes the connection ([[Connections]]). The live socket's frames and checks are the [[LiveHub]]'s; `sessions` is
   * what the socket asks the account system. */
-final class Http(callers: Callers, sessions: LiveSessions, service: ChatService, hub: LiveHub, connections: Connections, maxRequestBytes: Int,
-  log: String => IO[Unit]) {
+final class Http(callers: Callers, sessions: LiveSessions, service: ChatService, search: SearchService, hub: LiveHub, connections: Connections,
+  maxRequestBytes: Int, log: String => IO[Unit]) {
   import Http.*
 
   private def all(request: Request[IO], name: String): Vector[String] = request.headers.headers.filter(_.name == CIString(name)).map(_.value).toVector
@@ -59,16 +59,19 @@ final class Http(callers: Callers, sessions: LiveSessions, service: ChatService,
   }
   /** The version, then the caller, before a byte of the body is read. */
   private def admitted(request: Request[IO]): IO[Caller] = IO(version(request)) *> callers.identify(request)
-  private def body[A](request: Request[IO], codec: BaboonJsonCodec[A]): IO[A] = IO {
+  /** `bound`: the largest body of the route. */
+  private def body[A](request: Request[IO], codec: BaboonJsonCodec[A], bound: Int): IO[A] = IO {
     if (request.uri.query.nonEmpty) throw Fault.invalid("query parameters are not supported")
     if (!request.contentType.exists(_.mediaType == MediaType.application.json)) throw Fault.invalid("application/json required")
-    if (request.contentLength.exists(_ > maxRequestBytes)) throw TooLarge
-  } *> request.body.take(maxRequestBytes.toLong + 1).compile.to(Array).timeoutTo(BodyReadTimeout, IO.raiseError(Fault.invalid("request body not received in time"))).map { bytes =>
-    if (bytes.length > maxRequestBytes) throw TooLarge
-    Wire.decode(codec, Wire.parse(bytes, maxRequestBytes))
+    if (request.contentLength.exists(_ > bound)) throw TooLarge
+  } *> request.body.take(bound.toLong + 1).compile.to(Array).timeoutTo(BodyReadTimeout, IO.raiseError(Fault.invalid("request body not received in time"))).map { bytes =>
+    if (bytes.length > bound) throw TooLarge
+    Wire.decode(codec, Wire.parse(bytes, bound))
   }
   private def call[A, B](request: Request[IO], input: BaboonJsonCodec[A], output: BaboonJsonCodec[B])(handler: (Caller, A) => IO[B]): IO[(Response[IO], Option[Caller])] =
-    admitted(request).flatMap(caller => body(request, input).flatMap(handler(caller, _)).map(result => (ok(output, result), Some(caller))))
+    callWithin(request, input, output, maxRequestBytes)(handler)
+  private def callWithin[A, B](request: Request[IO], input: BaboonJsonCodec[A], output: BaboonJsonCodec[B], bound: Int)(handler: (Caller, A) => IO[B]): IO[(Response[IO], Option[Caller])] =
+    admitted(request).flatMap(caller => body(request, input, bound).flatMap(handler(caller, _)).map(result => (ok(output, result), Some(caller))))
   private def read[B](request: Request[IO], output: BaboonJsonCodec[B])(handler: Caller => IO[B]): IO[(Response[IO], Option[Caller])] =
     admitted(request).flatMap(caller => handler(caller).map(result => (ok(output, result), Some(caller))))
   private def open[B](output: BaboonJsonCodec[B], value: B): IO[(Response[IO], Option[Caller])] = IO.pure((ok(output, value), None))
@@ -134,7 +137,13 @@ final class Http(callers: Callers, sessions: LiveSessions, service: ChatService,
     case POST -> Root / "api" / "v1" / "archive" =>
       "archive" -> call(request, api.ArchiveRequest.codecJson, api.ArchiveResult.codecJson)((caller, input) =>
         service.archive(caller, Wire.archive(input)).map(room => api.ArchiveResult(Wire.room(room))))
-    // Search, capabilities and the account routes come with later stages: until then they are unknown.
+    // Both credential kinds (owner decision Q208); the scope follows the account, for a token as for a browser session.
+    case POST -> Root / "api" / "v1" / "search" =>
+      "search" -> callWithin(request, api.SearchRequest.codecJson, api.SearchResult.codecJson, SearchRequestBytes)((caller, input) =>
+        search.search(caller, Wire.search(input), callers.recheck(request, caller)).map(Wire.searchResult))
+    case GET -> Root / "api" / "v1" / "capabilities" =>
+      "capabilities" -> read(request, api.SearchCapabilities.codecJson)(_ => IO.pure(Wire.capabilities(search.capabilities)))
+    // The account routes come with a later stage: until then they are unknown.
     case _ => "unknown" -> IO.raiseError(Fault.notFound("unknown operation"))
   }
 
@@ -173,6 +182,11 @@ object Http {
   val RecipientBytes = 68
   val EnvelopeBytes = 8192
   def maxRequestBytes(limits: Limits): Int = limits.bodyBytes * EscapedByte + limits.recipients * RecipientBytes + EnvelopeBytes
+  /** A room id (63), a sender (32) and the longest mode name (8). */
+  private val SearchStringChars = 63 + 32 + 8
+  /** The largest search request, whatever the posting limits (F11): its strings, every character spelled as a six-byte
+    * escape (the query of its largest length, a room id, a sender, the mode's name), and the fixed part. */
+  val SearchRequestBytes: Int = (SearchService.MaxQueryUnits + SearchStringChars) * EscapedByte + EnvelopeBytes
 
   /** The log's status of a request whose client went away before the answer; nobody receives it. */
   val ClientClosedRequest: Status = Status.fromInt(499).fold(throw _, identity)

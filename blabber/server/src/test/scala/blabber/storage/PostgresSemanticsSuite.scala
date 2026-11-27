@@ -21,7 +21,7 @@ final class PostgresSemanticsSuite extends ChatSuite {
   private val roomy = limits.copy(postsPerMinute = 6000, pullMaxLimit = 1000, historyMaxLimit = 1000)
 
   private def check(name: String, config: JdbcConfig = PostgresAdapter.config, limits: Limits = roomy)(body: (World, JdbcDatabase) => IO[Unit]): Unit =
-    test(name) { run(PostgresAdapter.database(config).use(database => World.create(new PostgresChatStore(database), limits).flatMap(body(_, database)))) }
+    test(name) { run(PostgresAdapter.database(config).use(database => World.create(PostgresAdapter.chatStore(database), limits).flatMap(body(_, database)))) }
 
   /** A session of its own beside the service's pool, as another process would hold. Autocommit unless a test turns it off. */
   private val session: Resource[IO, Connection] = Resource.make(IO.blocking {
@@ -202,12 +202,12 @@ final class PostgresSemanticsSuite extends ChatSuite {
         case ("prepareStatement", statement: PreparedStatement) => forwarding(classOf[PreparedStatement], statement) {
           case ("executeQuery" | "executeUpdate" | "execute", result) => after(result)
         }
-      }))
+      }, PostgresAdapter.index))
     }
   }
 
   check("a read is one state of the database: retention that commits after any one of its statements neither empties the recipients of a returned direct message nor splits the count from the messages") { (world, database) =>
-    val plain = new PostgresChatStore(database)
+    val plain = PostgresAdapter.chatStore(database)
     val whole = Vector("to the room" -> Vector.empty[String], "to bob" -> Vector("bob/reviewer"))
     /** A room with a room message and a direct message; `read` runs with all of the room's messages deleted after its `nth` statement. */
     def interleaved[A](room: String, nth: Int)(read: World => IO[A]): IO[(A, Boolean)] = for {
@@ -235,7 +235,7 @@ final class PostgresSemanticsSuite extends ChatSuite {
   }
 
   check("a pull applies what its participant accepts now: an attach that restricts it and a post of another owner, both after the pull found its participant, deliver nothing") { (world, database) =>
-    val elsewhere = World.create(new PostgresChatStore(database), limits)
+    val elsewhere = World.create(PostgresAdapter.chatStore(database), limits)
     for {
       _ <- world.attach(Alice, "pi:a1", "api")
       _ <- world.attach(Bob, "pi:b1", "reviewer")
@@ -254,7 +254,7 @@ final class PostgresSemanticsSuite extends ChatSuite {
   }
 
   check("a reattach keeps what a pull committed after the attach looked its participant up: the reported activity and the acknowledgement, in the row and in its result") { (world, database) =>
-    val elsewhere = World.create(new PostgresChatStore(database), limits)
+    val elsewhere = World.create(PostgresAdapter.chatStore(database), limits)
     for {
       _ <- world.attach(Alice, "pi:a1", "api")
       _ <- world.attach(Bob, "pi:b1", "reviewer")
@@ -275,7 +275,7 @@ final class PostgresSemanticsSuite extends ChatSuite {
   }
 
   check("membership is read with what it protects: an account that retention removes from a room during its read sees the room as it was, or nothing, never what came after") { (world, database) =>
-    val plain = new PostgresChatStore(database)
+    val plain = PostgresAdapter.chatStore(database)
     val elsewhere = World.create(plain, limits)
     /** Bob has left `room`; `read` runs with retention removing him, a post and a join after its `nth` statement. */
     def interleaved[A](room: String, nth: Int)(read: World => IO[A]): IO[(Either[Throwable, A], Boolean)] = for {
@@ -310,8 +310,8 @@ final class PostgresSemanticsSuite extends ChatSuite {
     val config = PostgresAdapter.config.copy(limits = PostgresAdapter.config.limits.copy(maxConnections = 4, maxQueued = 0))
     val sizing = JdbcPoolSizing.partitioned(config.limits, Some(1), Some(1), 0).fold(message => fail(message), identity)
     run(PostgresAdapter.database(config, sizing).use { database =>
-      val requests = new PostgresChatStore(database)
-      World.create(requests, new PostgresChatStore(database.background), limits).flatMap { world =>
+      val requests = PostgresAdapter.chatStore(database)
+      World.create(requests, PostgresAdapter.chatStore(database.background), limits).flatMap { world =>
         val entered = new CountDownLatch(1)
         val release = new CountDownLatch(1)
         for {
@@ -429,7 +429,7 @@ final class PostgresSemanticsSuite extends ChatSuite {
   }
 
   check("an archive waits for a pull that has recorded itself: the pull answers the state before the archive, and the next pull is forbidden") { (world, database) =>
-    val elsewhere = World.create(new PostgresChatStore(database), limits)
+    val elsewhere = World.create(PostgresAdapter.chatStore(database), limits)
     session.use { observer => for {
       _ <- world.attach(Alice, "pi:a1", "api")
       _ <- world.attach(Bob, "pi:b1", "reviewer")
@@ -452,7 +452,7 @@ final class PostgresSemanticsSuite extends ChatSuite {
   }
 
   check("an archive that commits after a pull found its participant and before the pull recorded itself makes that pull forbidden") { (world, database) =>
-    val elsewhere = World.create(new PostgresChatStore(database), limits)
+    val elsewhere = World.create(PostgresAdapter.chatStore(database), limits)
     for {
       _ <- world.attach(Alice, "pi:a1", "api")
       _ <- world.attach(Bob, "pi:b1", "reviewer")
@@ -464,7 +464,7 @@ final class PostgresSemanticsSuite extends ChatSuite {
   }
 
   check("the read mark under a post that has written and not committed: the mark stops at the committed head, and moves on, never backwards, once the post commits") { (world, database) =>
-    val elsewhere = World.create(new PostgresChatStore(database), limits)
+    val elsewhere = World.create(PostgresAdapter.chatStore(database), limits)
     session.use { observer => for {
       _ <- world.join(AlicePerson)
       _ <- world.attach(Bob, "pi:b1", "reviewer")
@@ -489,7 +489,7 @@ final class PostgresSemanticsSuite extends ChatSuite {
   }
 
   check("a pull's acknowledgement belongs to the state of its answer: a post that commits between the pull's statements moves neither") { (world, database) =>
-    val elsewhere = World.create(new PostgresChatStore(database), limits)
+    val elsewhere = World.create(PostgresAdapter.chatStore(database), limits)
     for {
       _ <- world.attach(Alice, "pi:a1", "api")
       _ <- world.attach(Bob, "pi:b1", "reviewer")

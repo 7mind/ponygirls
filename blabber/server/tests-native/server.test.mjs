@@ -111,6 +111,8 @@ before(async () => {
     presenceWindowMs: 60000,
     retention: { defaultDays: 30, sweepIntervalMs: 3600000 },
     administrators: { othersDirect: false },
+    indexing: { defaultEnabled: true },
+    retrieval: { maxChunkBytes: 8192, embedding: null, maxConcurrent: 2, maxQueued: 8, batchSize: 4, leaseSeconds: 120, pollIntervalMs: 500 },
   }), { mode: 0o600 });
 });
 
@@ -130,6 +132,8 @@ describe('the native server', () => {
     assert.equal(await sql("SELECT string_agg(version || ':' || name, ',' ORDER BY version) FROM ponygirls_runtime_migrations WHERE namespace = 'blabber'"),
       '1:0001-initial');
     assert.equal(await sql("SELECT to_regclass('public.participants') IS NOT NULL"), 't');
+    // The search index's tables, by the shared retrieval library's own ledger.
+    assert.equal(await sql("SELECT string_agg(version::text, ',' ORDER BY version) FROM pony_retrieval_migrations"), '1,2,3');
   });
 
   it('serves: health is open, an operation without a valid token is refused, one with a token is answered', async () => {
@@ -238,5 +242,19 @@ describe('the native server', () => {
     assert.deepEqual([duplicate.status, duplicate.body.code, duplicate.body.reason], [409, 'conflict', 'duplicate-body']);
     const stranger = await call('v1/post', 'bob', { room: 'deploy-sync', sessionKey: 'pi:nobody', to: [], body: 'x', replyTo: null, requestId: 'x-1' });
     assert.deepEqual([stranger.status, Object.keys(stranger.body).sort(), stranger.body.reason], [403, ['code', 'message', 'reason'], null]);
+  });
+
+  // Search under native image: the shared retrieval library's projection in the post's transaction and its lexical query.
+  it('finds a posted message by a word of it, with a bearer token, and offers lexical search only without an embedding endpoint', async () => {
+    assert.deepEqual(await ok('v1/capabilities', 'bob'), { modes: ['Lexical'], directModes: ['Lexical'] });
+    const request = { query: 'wake', mode: 'Lexical', room: null, direct: null, sender: null, includeArchived: false, othersDirect: false, offset: 0, limit: 10 };
+    const found = await ok('v1/search', 'bob', request);
+    assert.deepEqual(found.hits.map(hit => [hit.message.body, hit.chunkStart, hit.chunkEnd]), [['wake', 0, 4]]);
+    assert.deepEqual([String(found.total), String(found.pending), found.countScope, found.rankingLimit], ['1', '0', 'ExactMatches', null]);
+    const semantic = await call('v1/search', 'bob', { ...request, mode: 'Semantic' });
+    assert.deepEqual(semantic, { status: 503, body: { code: 'unavailable', message: 'semantic retrieval is not configured; lexical-only capability', reason: null } });
+    const [event] = await logged('the search is logged', 'search', 1);
+    assert.deepEqual([event.status, event.userId], [200, 'bob']);
+    assert.ok(!lines.some(line => line.includes('wake') && line.startsWith('{')), 'no request-log line holds a message body');
   });
 });

@@ -30,6 +30,9 @@ final class ConfigSuite extends munit.FunSuite {
     assertEquals(config.presenceWindow, 60000.millis)
     assertEquals(config.retention, RetentionConfig(defaultDays = 30, sweepInterval = 3600000.millis))
     assertEquals(config.administrators, AdministratorsConfig(othersDirect = false))
+    assertEquals(config.indexing, IndexingConfig(defaultEnabled = true))
+    assertEquals(config.retrieval, RetrievalConfig(blabber.retrieval.ProjectionPolicy(8192), None, maxConcurrent = 2, maxQueued = 8, batchSize = 4,
+      leaseSeconds = 120, pollInterval = 500.millis))
     assertEquals(config.database.limits.maxConnections, 12)
     assertEquals(config.databasePool, JdbcPoolSizing.partitioned(config.database.limits, None, None, 0).toOption.get)
     assertEquals(config.databaseStartWait, 120.seconds)
@@ -41,7 +44,7 @@ final class ConfigSuite extends munit.FunSuite {
 
   test("every member is required: a configuration without one names it") {
     val members = List(
-      List("listenHost"), List("listenPort"), List("maxConnections"), List("database"), List("auth"), List("limits"), List("live"), List("presenceWindowMs"), List("retention"), List("administrators"),
+      List("listenHost"), List("listenPort"), List("maxConnections"), List("database"), List("auth"), List("limits"), List("live"), List("presenceWindowMs"), List("retention"), List("administrators"), List("indexing"), List("retrieval"),
       List("database", "jdbcUrl"), List("database", "user"), List("database", "passwordFile"), List("database", "limits"),
       List("database", "limits", "maxConnections"), List("database", "limits", "maxQueued"), List("database", "limits", "queueTimeoutMs"),
       List("database", "limits", "connectTimeoutMs"), List("database", "limits", "statementTimeoutMs"), List("database", "limits", "lockTimeoutMs"),
@@ -50,7 +53,9 @@ final class ConfigSuite extends munit.FunSuite {
       List("limits", "bodyBytes"), List("limits", "recipients"), List("limits", "participantsPerRoom"), List("limits", "postsPerMinute"),
       List("limits", "duplicateWindowMs"), List("limits", "pullMaxWaitMs"), List("limits", "pullMaxLimit"), List("limits", "historyMaxLimit"),
       List("live", "socketsPerAccount"), List("live", "socketsPerSession"), List("live", "frameBytes"), List("live", "queuedFrames"), List("live", "queuedBytes"),
-      List("retention", "defaultDays"), List("retention", "sweepIntervalMs"), List("administrators", "othersDirect"))
+      List("retention", "defaultDays"), List("retention", "sweepIntervalMs"), List("administrators", "othersDirect"), List("indexing", "defaultEnabled"),
+      List("retrieval", "maxChunkBytes"), List("retrieval", "embedding"), List("retrieval", "maxConcurrent"), List("retrieval", "maxQueued"),
+      List("retrieval", "batchSize"), List("retrieval", "leaseSeconds"), List("retrieval", "pollIntervalMs"))
     members.foreach(path => assertEquals(refused(change(path, None)), "invalid configuration: " + path.mkString("."), path.toString))
     val user = exampleJson.hcursor.downField("auth").downField("users").downArray
     List("id", "type", "displayName", "admin", "enabled", "tokens").foreach { member =>
@@ -104,6 +109,110 @@ final class ConfigSuite extends munit.FunSuite {
     assertEquals(intercept[ConfigFault](Config.load(Files.writeString(Files.createTempFile("blabber-config", ".json"), s"""{"listenHost": "$secret" """))).message,
       "configuration is not valid JSON")
     assertEquals(intercept[ConfigFault](Config.load(Path.of("/nonexistent/blabber.json"))).message, "unreadable configuration file")
+  }
+
+  /** An embedding endpoint of the shape of Haystack's, with this test's own values. */
+  private def endpoint(credentialFile: String): Json = parse(s"""{"operationUrl":"http://127.0.0.1:9/v1/embeddings","model":"embedder","revision":"r1",
+    "dimensions":8,"sendDimensions":false,"documentPrefix":"passage: ","queryPrefix":"query: ","normalization":"cosine","credentialFile":"$credentialFile",
+    "deadlineMs":30000,"maxResponseBytes":1048576,"maxBatch":16,"maxInputBytes":16384,"maxRequestBytes":1048576}""").fold(throw _, identity)
+  private def withEmbedding(credentialFile: String)(edit: Json => Json): Json = change(List("retrieval", "embedding"), Some(edit(endpoint(credentialFile))))
+
+  test("retrieval: an embedding endpoint is the shared description, refused by member; a chunk with its prefix and a batch must fit it") {
+    val loaded = Config.load(write(withEmbedding("/run/credentials/embedder")(identity)))
+    assertEquals(loaded.retrieval.embedding.map(e => (e.model, e.revision, e.dimensions, e.documentPrefix, e.maxBatch, e.deadline)),
+      Some(("embedder", "r1", 8, "passage: ", 16, 30.seconds)))
+    def refusedWith(edit: Json => Json): String = refused(withEmbedding("/run/credentials/embedder")(edit))
+    assertEquals(refusedWith(_.mapObject(_.remove("model"))), "invalid configuration: retrieval.embedding.model")
+    assertEquals(refusedWith(_.mapObject(_.add("extra", Json.True))), "invalid configuration: retrieval.embedding.(unknown member)")
+    assertEquals(refusedWith(_.mapObject(_.add("normalization", Json.fromString("dot")))), "invalid configuration: retrieval.embedding")
+    assertEquals(refusedWith(_.mapObject(_.add("operationUrl", Json.fromString("ftp://127.0.0.1/embeddings")))), "invalid configuration: retrieval.embedding")
+    assertEquals(refusedWith(_.mapObject(_.add("maxBatch", Json.fromInt(3)))), "invalid configuration: retrieval.batchSize")
+    assertEquals(refusedWith(_.mapObject(_.add("maxInputBytes", Json.fromInt(8192)))), "invalid configuration: retrieval.maxChunkBytes")
+    assertEquals(refused(withEmbedding("relative/credential")(identity)), "invalid configuration: retrieval.embedding.credentialFile")
+    assertEquals(refused(change(List("retrieval", "embedding"), Some(Json.fromString("http://127.0.0.1:9")))), "invalid configuration: retrieval.embedding")
+    def at(path: String*)(value: Json): String = refused(change(path.toList, Some(value)))
+    assertEquals(at("retrieval", "maxChunkBytes")(Json.fromInt(3)), "invalid configuration: retrieval.maxChunkBytes")
+    assertEquals(at("retrieval", "maxChunkBytes")(Json.fromInt(256 * 1024 + 1)), "invalid configuration: retrieval.maxChunkBytes")
+    assertEquals(at("retrieval", "leaseSeconds")(Json.fromInt(2)), "invalid configuration: retrieval.leaseSeconds")
+    assertEquals(at("retrieval", "pollIntervalMs")(Json.fromInt(0)), "invalid configuration: retrieval.pollIntervalMs")
+    assertEquals(at("retrieval", "batchSize")(Json.fromInt(0)), "invalid configuration: retrieval.batchSize")
+    assertEquals(at("retrieval", "maxConcurrent")(Json.fromInt(0)), "invalid configuration: retrieval.maxConcurrent")
+    assertEquals(at("retrieval", "extra")(Json.True), "invalid configuration: retrieval.(unknown member)")
+    assertEquals(at("indexing", "defaultEnabled")(Json.fromString("true")), "invalid configuration: indexing.defaultEnabled")
+    assertEquals(at("indexing", "allowOptOut")(Json.True), "invalid configuration: indexing.(unknown member)")
+    assertEquals(Config.load(write(change(List("indexing", "defaultEnabled"), Some(Json.False)))).indexing, IndexingConfig(defaultEnabled = false))
+  }
+
+  test("U13-06: every body the limits admit must fit the library's bound on a source's chunks; the boundary is accepted, one byte more refused") {
+    def sized(bodyBytes: Int, maxChunkBytes: Int): Json =
+      change(List("limits", "bodyBytes"), Some(Json.fromInt(bodyBytes))).hcursor.downField("retrieval").downField("maxChunkBytes").set(Json.fromInt(maxChunkBytes)).top.get
+    // 2 * (249999 / 5) + 1 = 99999 chunks at most; 250000 bytes could be 100001.
+    assertEquals(Config.load(write(sized(249999, 4))).retrieval.policy.maxChunkBytes, 4)
+    assertEquals(refused(sized(250000, 4)), "invalid configuration: retrieval.maxChunkBytes")
+    assertEquals(refused(sized(1024 * 1024, 4)), "invalid configuration: retrieval.maxChunkBytes")
+    assertEquals(Config.load(write(sized(1024 * 1024, 21))).limits.bodyBytes, 1024 * 1024)
+  }
+
+  test("U13-06: the largest document batch the settings allow must fit the request budget, as the shared client serialises and checks it") {
+    import cats.effect.unsafe.implicits.global
+    // One input of 4096 control characters, each escaped as six: the request the shared client builds, byte for byte (larger
+    // than the largest query's, which the budget must carry too).
+    val chunk = 4096
+    val exact = "{\"model\":\"embedder\",\"input\":[\"" + "\\u0001" * chunk + "\"],\"encoding_format\":\"float\"}"
+    val budget = exact.getBytes("UTF-8").length
+    def configured(maxRequestBytes: Int): Json = withEmbedding("/run/credentials/embedder")(_.mapObject(_.add("documentPrefix", Json.fromString(""))
+      .add("maxRequestBytes", Json.fromInt(maxRequestBytes)))).hcursor.downField("retrieval").withFocus(_.mapObject(_.add("maxChunkBytes", Json.fromInt(chunk))
+      .add("batchSize", Json.fromInt(1)))).top.get
+    val accepted = Config.load(write(configured(budget)))
+    val endpoint = accepted.retrieval.embedding.get
+    assertEquals(Config.EmbeddingSizes.worstDocumentRequest(endpoint, chunk, 1), budget.toLong)
+    assertEquals(refused(configured(budget - 1)), "invalid configuration: retrieval.embedding.maxRequestBytes")
+    // The shared client sends that batch within the budget and refuses one byte more of it.
+    val credential = Files.createTempFile("blabber-credential", "")
+    val sent = new java.util.concurrent.ConcurrentLinkedQueue[String]
+    val transport = org.http4s.client.Client.fromHttpApp(org.http4s.HttpApp[cats.effect.IO](request => request.as[String].map { body =>
+      sent.add(body)
+      org.http4s.Response[cats.effect.IO](org.http4s.Status.Ok).withEntity("""{"data":[{"index":0,"embedding":[1,0,0,0,0,0,0,0]}]}""")
+    }))
+    val within = endpoint.copy(credentialFile = credential.toString, dimensions = 8)
+    ponygirls.retrieval.EmbeddingClient.make(transport, within, 1, 0, ponygirls.retrieval.EmbeddingTelemetry.noop)
+      .flatMap(_.documents(List("\u0001" * chunk))).unsafeRunSync()
+    assertEquals(sent.toArray.toVector, Vector(exact))
+    val beyond = ponygirls.retrieval.EmbeddingClient.make(transport, within.copy(maxRequestBytes = budget - 1), 1, 0, ponygirls.retrieval.EmbeddingTelemetry.noop)
+      .flatMap(_.documents(List("\u0001" * chunk))).attempt.unsafeRunSync()
+    assert(beyond.isLeft)
+    assertEquals(sent.size, 1)
+  }
+
+  test("F8: a response bound below the smallest decodable answer and a query budget that cannot carry the largest query are refused") {
+    def at(edit: Json => Json): Json = withEmbedding("/run/credentials/embedder")(edit)
+    val endpoint = Config.load(write(at(identity))).retrieval.embedding.get
+    // batchSize 4, 8 dimensions: {"data":[{"index":0,"embedding":[1,0,0,0,0,0,0,0]},...]}
+    val answer = """{"data":[""" + (0 until 4).map(i => s"""{"index":$i,"embedding":[1,0,0,0,0,0,0,0]}""").mkString(",") + "]}"
+    assertEquals(Config.EmbeddingSizes.smallestAnswer(endpoint, 4), answer.length.toLong)
+    assertEquals(Config.load(write(at(_.mapObject(_.add("maxResponseBytes", Json.fromInt(answer.length)))))).retrieval.embedding.map(_.maxResponseBytes), Some(answer.length))
+    assertEquals(refused(at(_.mapObject(_.add("maxResponseBytes", Json.fromInt(answer.length - 1))))), "invalid configuration: retrieval.embedding.maxResponseBytes")
+    assertEquals(refused(at(_.mapObject(_.add("maxResponseBytes", Json.fromInt(1))))), "invalid configuration: retrieval.embedding.maxResponseBytes")
+    // The largest query: 2048 UTF-16 units of three UTF-8 bytes after the prefix "query: " (7 bytes).
+    def narrow(maxInputBytes: Int): Json = at(_.mapObject(_.add("maxInputBytes", Json.fromInt(maxInputBytes)).add("documentPrefix", Json.fromString(""))))
+      .hcursor.downField("retrieval").withFocus(_.mapObject(_.add("maxChunkBytes", Json.fromInt(4096)))).top.get
+    assertEquals(Config.load(write(narrow(6144 + 7))).retrieval.embedding.map(_.maxInputBytes), Some(6151))
+    assertEquals(refused(narrow(6144 + 6)), "invalid configuration: retrieval.embedding.maxInputBytes")
+    assertEquals(refused(at(_.mapObject(_.add("queryPrefix", Json.fromString("q" * 16384))))), "invalid configuration: retrieval.embedding.maxInputBytes")
+    // Every query unit escaped as six bytes in a request: 2048 * 6 = 12288 bytes beyond the envelope and the prefix.
+    val query = Config.EmbeddingSizes.worstQueryRequest(endpoint, 2048)
+    assertEquals(query, ("""{"model":"embedder","input":["query: """ + "\\u0001" * 2048 + """"],"encoding_format":"float"}""").length.toLong)
+  }
+
+  test("F9: the worst-case sizes are counted, never built: the largest chunk and batch against a small request budget are refused at once") {
+    val huge = withEmbedding("/run/credentials/embedder")(_.mapObject(_.add("maxBatch", Json.fromInt(1024)).add("maxInputBytes", Json.fromInt(Int.MaxValue))
+      .add("maxRequestBytes", Json.fromInt(1048576)).add("maxResponseBytes", Json.fromInt(Int.MaxValue))))
+      .hcursor.downField("retrieval").withFocus(_.mapObject(_.add("maxChunkBytes", Json.fromInt(256 * 1024)).add("batchSize", Json.fromInt(1024)))).top.get
+    assertEquals(refused(huge), "invalid configuration: retrieval.embedding.maxRequestBytes")
+    val endpoint = Config.load(write(withEmbedding("/run/credentials/embedder")(identity))).retrieval.embedding.get
+    // 1024 chunks of 262144 bytes, six bytes each, with the document prefix and commas: beyond 1.5 GiB, as a number.
+    assertEquals(Config.EmbeddingSizes.worstDocumentRequest(endpoint, 256 * 1024, 1024),
+      Config.EmbeddingSizes.worstDocumentRequest(endpoint, 0, 1024) + 1024L * 6 * 256 * 1024)
   }
 
   test("the optional database members are those of the shared runtime") {

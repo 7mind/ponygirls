@@ -3,6 +3,7 @@ package blabber.storage
 import blabber.domain.*
 import cats.effect.IO
 import java.time.Instant
+import ponygirls.retrieval.{RetrievalPage, RetrievalQuery, SourceProjection}
 import scala.collection.immutable.SortedMap
 
 /** The hand-written in-memory store: one transaction at a time over an immutable state that a failing transaction
@@ -10,7 +11,7 @@ import scala.collection.immutable.SortedMap
   * survives the process. */
 final class MemoryChatStore extends ChatStore {
   import MemoryChatStore.*
-  private var state = State(Map.empty, SortedMap.empty, Map.empty, 1L)
+  private var state = State(Map.empty, SortedMap.empty, Map.empty, 1L, Map.empty)
 
   def transaction[A](work: ChatTransaction => A): IO[A] = IO.blocking(synchronized {
     val transaction = new Transaction(state)
@@ -26,7 +27,9 @@ object MemoryChatStore {
     rooms: Map[String, Room],
     participants: SortedMap[Long, Participant],
     messages: Map[String, SortedMap[Int, Stored]],
-    nextParticipant: Long
+    nextParticipant: Long,
+    /** The search index: the projection of each source, by its id. */
+    index: Map[String, SourceProjection]
   )
 
   private def refuse(invariant: String): Nothing = throw new IllegalStateException("memory store invariant: " + invariant)
@@ -174,6 +177,19 @@ object MemoryChatStore {
       }
     }
     def roster(room: String, reader: Reader): Option[(Room, Vector[Participant])] = readable(room, reader).map(found => found -> participants(found.id))
+    def visibleMessage(room: String, seq: Int, reader: Reader): Option[Message] =
+      readable(room, reader).flatMap(found => message(found.id, seq)).filter(_.visibleTo(reader))
+    def memberRooms(account: String): Map[String, Boolean] =
+      roomIds.filter(member(_, account)).map(id => id -> existingRoom(id).archived.nonEmpty).toMap
+    def chatMessages(room: String, sender: Option[String], after: Int, limit: Int): Vector[Message] =
+      stored(room).valuesIterator.map(_.message).filter(m => m.kind == MessageKind.Chat && m.seq > after && sender.forall(_ == m.actor)).take(limit).toVector
+
+    def indexSource(source: SourceProjection): Unit = state = state.copy(index = state.index.updated(source.id, source))
+    def purgeSource(id: String): Unit = state = state.copy(index = state.index - id)
+    def hideSource(id: String): Unit = state = state.copy(index = state.index.updatedWith(id)(_.map(_.copy(eligible = false))))
+    def chatMessagesOf(bytes: Int): Vector[Message] = state.messages.valuesIterator.flatMap(_.valuesIterator).map(_.message)
+      .filter(m => m.kind == MessageKind.Chat && m.body.getBytes(java.nio.charset.StandardCharsets.UTF_8).length >= bytes).toVector
+    def searchIndex(query: RetrievalQuery, vector: Option[List[Double]]): RetrievalPage = MemorySearchIndex.search(state.index.values, query, vector)
 
     def absent(room: String, seenBefore: Instant, at: Instant): Int = {
       val gone = participants(room).filter(p => p.active && p.lastSeenAt.fold(p.activeSince)(seen => if (seen.isAfter(p.activeSince)) seen else p.activeSince).isBefore(seenBefore))
@@ -183,7 +199,8 @@ object MemoryChatStore {
     def expire(room: String, cutoff: Instant): Expired = {
       val (old, kept) = stored(room).partition { case (_, s) => s.message.createdAt.isBefore(cutoff) }
       val gone = state.participants.values.filter(p => p.room == room && p.leftAt.exists(_.isBefore(cutoff))).map(_.id).toSet
-      state = state.copy(messages = state.messages.updated(room, kept), participants = state.participants.filterNot { case (id, _) => gone(id) })
+      state = state.copy(messages = state.messages.updated(room, kept), participants = state.participants.filterNot { case (id, _) => gone(id) },
+        index = state.index -- old.keys.map(SearchSource.id(room, _)))
       Expired(old.size, gone.size, 0)
     }
   }

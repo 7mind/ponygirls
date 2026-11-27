@@ -3,6 +3,7 @@ package blabber.storage
 import blabber.domain.*
 import cats.effect.IO
 import java.time.Instant
+import ponygirls.retrieval.{RetrievalPage, RetrievalQuery, SourceProjection}
 
 /** The durable state of the service. One `transaction` is atomic and isolated from the effects of unfinished ones;
   * `work` is synchronous, runs once, and its failure leaves the state unchanged. */
@@ -73,6 +74,41 @@ final case class Expired(messages: Int, participants: Int, absent: Int) {
 }
 object Expired {
   val none: Expired = Expired(0, 0, 0)
+}
+
+/** How the search index names the source of a message, so that sources of equal score are ordered by room and by
+  * numeric sequence (F5): the library orders ties by the base64url form of the id's UTF-8 bytes, compared byte by byte
+  * (the databases are `C.UTF-8`). The id is the room, one digit per character padded to the longest room id, then the
+  * sequence in a fixed number of digits, all in the base of [[Digits]]: every three-byte group of such an id encodes to
+  * four letters, whose order is the order of the bytes, and the id's fixed length keeps every group aligned. A hidden
+  * message therefore moves no visible one past another, across a digit boundary too. */
+object SearchSource {
+  /** Bytes whose three-byte groups, whatever their order, encode to letters only (A-Z, a-z), in ascending order. */
+  private val Digits = "!$%&()*,012@ABDEFHIJLPQRTUVXYZabdefhijlpqr"
+  /** The characters of a room id in byte order; a room id's digit is one more than its character's index, 0 pads. */
+  private val RoomChars = "-.0123456789_abcdefghijklmnopqrstuvwxyz"
+  private val RoomWidth = 63
+  /** 42^6 is above the largest sequence (i32). */
+  private val SeqWidth = 6
+  private val Base = Digits.length
+  /** 69 digits: 23 groups of three bytes. */
+  val Length: Int = RoomWidth + SeqWidth
+  private def invalid: Nothing = throw new IllegalStateException("search index invariant: a source id that names no message")
+
+  def id(room: String, seq: Int): String = {
+    if (room.isEmpty || room.length > RoomWidth || seq < 0) throw new IllegalArgumentException("a source of a message of a valid room")
+    val roomDigits = room.map { c => val at = RoomChars.indexOf(c); if (at < 0) throw new IllegalArgumentException("a room id character"); Digits(at + 1) }
+    val seqDigits = (0 until SeqWidth).foldLeft((List.empty[Char], seq.toLong)) { case ((out, rest), _) => (Digits((rest % Base).toInt) :: out, rest / Base) }._1
+    roomDigits + Digits(0).toString * (RoomWidth - room.length) + seqDigits.mkString
+  }
+  /** The room and sequence of a source id this store wrote. */
+  def parse(id: String): (String, Int) = {
+    if (id.length != Length) invalid
+    val room = id.take(RoomWidth).takeWhile(_ != Digits(0)).map { d => val at = Digits.indexOf(d); if (at < 1 || at > RoomChars.length) invalid; RoomChars(at - 1) }
+    val seq = id.drop(RoomWidth).foldLeft(0L) { (value, d) => val at = Digits.indexOf(d); if (at < 0) invalid; value * Base + at }
+    if (room.isEmpty || seq > Int.MaxValue) invalid
+    (room, seq.toInt)
+  }
 }
 
 /** Storage primitives. They hold no rule of the service except the two visibility predicates of [[Message]], which a
@@ -147,11 +183,32 @@ trait ChatTransaction {
   def readableRooms(reader: Reader): Map[String, Int]
   /** The room and its participants in creation order, under the same condition and as one state of the store. */
   def roster(room: String, reader: Reader): Option[(Room, Vector[Participant])]
+  /** The message when the reader may read its room and see it, under the predicates of [[history]] (membership and
+    * [[Message.visibleTo]]), evaluated by one statement. */
+  def visibleMessage(room: String, seq: Int, reader: Reader): Option[Message]
+  /** The rooms in which the account has a participant, active or left, each with whether it is archived; one state of
+    * the store. */
+  def memberRooms(account: String): Map[String, Boolean]
+  /** The Chat messages of the room with a sequence above `after`, of the sender account when one is given, oldest first,
+    * at most `limit`. */
+  def chatMessages(room: String, sender: Option[String], after: Int, limit: Int): Vector[Message]
+
+  /** Stores the projection in the search index, replacing what the index held for its source. */
+  def indexSource(source: SourceProjection): Unit
+  /** Removes every row the search index holds for the source; nothing for a source it does not hold. */
+  def purgeSource(id: String): Unit
+  /** Makes a source the index holds neither found nor embedded (the library's `remove`); nothing for one it does not hold. */
+  def hideSource(id: String): Unit
+  /** The Chat messages whose body has at least `bytes` UTF-8 bytes, in no particular order. */
+  def chatMessagesOf(bytes: Int): Vector[Message]
+  /** One page of the search index for the query: hits, total and pending of one state of the store. */
+  def searchIndex(query: RetrievalQuery, vector: Option[List[Double]]): RetrievalPage
 
   /** Marks as left at `at` the room's active participants whose last sight (the later of the last-seen time and the time
     * they became active) is before `seenBefore`; how many. */
   def absent(room: String, seenBefore: Instant, at: Instant): Int
-  /** Deletes the room's messages created before `cutoff` and its participants that left before `cutoff`. A remaining
-    * message keeps the owner, handle and agent of a sender or recipient that is deleted. */
+  /** Deletes the room's messages created before `cutoff`, with every row the search index holds for them, and its
+    * participants that left before `cutoff`. A remaining message keeps the owner, handle and agent of a sender or
+    * recipient that is deleted. */
   def expire(room: String, cutoff: Instant): Expired
 }

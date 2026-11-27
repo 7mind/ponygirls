@@ -41,11 +41,21 @@ object TestCallers {
     "alice" -> Caller("alice", AccountType.Human, "Alice", CredentialKind.BrowserSession, "session-alice", accountAdministrator = false),
     "bob" -> Caller("bob", AccountType.Human, "Bob", CredentialKind.BrowserSession, "session-bob", accountAdministrator = false),
     "root" -> Caller("root", AccountType.Human, "Root", CredentialKind.BrowserSession, "session-root", accountAdministrator = true))
-  def apply(bearer: Callers): Callers = request =>
-    request.headers.get(CIString(SessionHeader)).map(_.head.value) match {
+  /** `rechecked`: the scripted standing of a browser session at a recheck, by credential id (absent: unchanged; None:
+    * it no longer authenticates). */
+  def apply(bearer: Callers, rechecked: Ref[IO, Map[String, Option[Caller]]]): Callers = new Callers {
+    def identify(request: org.http4s.Request[IO]): IO[Caller] = request.headers.get(CIString(SessionHeader)).map(_.head.value) match {
       case Some(account) => IO(people.getOrElse(account, throw blabber.domain.Fault.unauthorized))
       case None => bearer.identify(request)
     }
+    def recheck(request: org.http4s.Request[IO], caller: Caller): IO[Caller] =
+      if (caller.credential == CredentialKind.Bearer) bearer.recheck(request, caller)
+      else rechecked.get.map(_.get(caller.credentialId) match {
+        case None => caller
+        case Some(Some(now)) => now
+        case Some(None) => throw blabber.domain.Fault.unauthorized
+      })
+  }
 }
 
 /** In place of the account layer for the live socket: the one origin the tests' pages come from, and the standing of
@@ -71,7 +81,7 @@ final case class Reply(status: Int, body: String, headers: Headers) {
 /** The real routes over a service on the in-memory store, with the log lines they wrote, the live hub and the sessions it
   * asks. `app` serves through a WebSocket builder of its own; a listener passes its own to [[Http.app]]. */
 final class Routes(val world: World, val http: Http, val hub: LiveHub, val sessions: TestSessions, val lines: Ref[IO, Vector[String]],
-  val connections: Connections, val readsFail: Ref[IO, Boolean], ws: WebSocketBuilder2[IO]) {
+  val connections: Connections, val readsFail: Ref[IO, Boolean], val rechecked: Ref[IO, Map[String, Option[Caller]]], ws: WebSocketBuilder2[IO]) {
   val app: HttpApp[IO] = http.app(ws)
   def send(request: Request[IO]): IO[Reply] =
     app.run(request).flatMap(response => response.bodyText.compile.string.map(Reply(response.status.code, _, response.headers)))
@@ -109,6 +119,7 @@ object Routes {
     connections <- Resource.eval(Connections.create)
     sessions <- Resource.eval(TestSessions.create)
     readsFail <- Resource.eval(Ref.of[IO, Boolean](false))
+    rechecked <- Resource.eval(Ref.of[IO, Map[String, Option[Caller]]](Map.empty))
     log = (line: String) => lines.update(_ :+ line)
     // The service's reads; while `readsFail` is set, what an account may read cannot be read.
     reads = new blabber.application.LiveReads {
@@ -118,8 +129,8 @@ object Routes {
     }
     hub <- LiveHub.resource(reads, sessions, world.service, world.commits, live, LiveTiming(Heartbeat), world.time, log)
     ws <- Resource.eval(WebSocketBuilder2[IO])
-  } yield new Routes(world, new Http(TestCallers(Callers.bearer(Accounts.auth)), sessions, world.service, hub, connections, Http.maxRequestBytes(limits), log),
-    hub, sessions, lines, connections, readsFail, ws)
+  } yield new Routes(world, new Http(TestCallers(Callers.bearer(Accounts.auth), rechecked), sessions, world.service, world.search, hub, connections,
+    Http.maxRequestBytes(limits), log), hub, sessions, lines, connections, readsFail, rechecked, ws)
   def create(limits: Limits, store: ChatStore): Resource[IO, Routes] = create(limits, store, Fixtures.live)
   def create(limits: Limits): Resource[IO, Routes] = Resource.eval(IO(new MemoryChatStore)).flatMap(create(limits, _))
 }

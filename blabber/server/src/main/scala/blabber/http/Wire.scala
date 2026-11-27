@@ -10,6 +10,7 @@ import io.circe.Json
 import java.time.{Instant, ZoneOffset}
 import java.time.format.DateTimeFormatter
 import ponygirls.losslessjson.LosslessJson
+import ponygirls.retrieval.RetrievalMode
 
 /** The wire contract 0.2.0: bounded strict JSON in, generated Baboon DTOs both ways. */
 object Wire {
@@ -106,6 +107,17 @@ object Wire {
     case MessageKind.System => api.MessageKind.System
   }
 
+  private def mode(value: api.SearchMode): RetrievalMode = value match {
+    case api.SearchMode.Lexical => RetrievalMode.Lexical
+    case api.SearchMode.Semantic => RetrievalMode.Semantic
+    case api.SearchMode.Hybrid => RetrievalMode.Hybrid
+  }
+  private def mode(value: RetrievalMode): api.SearchMode = value match {
+    case RetrievalMode.Lexical => api.SearchMode.Lexical
+    case RetrievalMode.Semantic => api.SearchMode.Semantic
+    case RetrievalMode.Hybrid => api.SearchMode.Hybrid
+  }
+
   private def agent(value: api.AgentInfo): AgentInfo = AgentInfo(value.username, value.hostname, value.harness, value.sessionId, value.model, value.effort)
   private def agent(value: AgentInfo): api.AgentInfo = api.AgentInfo(value.username, value.hostname, value.harness, value.sessionId, value.model, value.effort)
 
@@ -119,6 +131,8 @@ object Wire {
   def say(request: api.SayRequest): Say = Say(request.room, request.to.toVector, request.body, request.replyTo, request.requestId)
   def markRead(request: api.MarkReadRequest): MarkRead = MarkRead(request.room, request.seq)
   def archive(request: api.ArchiveRequest): ArchiveRoom = ArchiveRoom(request.room, request.archived)
+  def search(request: api.SearchRequest): Search = Search(request.query, mode(request.mode), request.room, request.direct, request.sender,
+    request.includeArchived, request.othersDirect, request.offset, request.limit)
 
   def room(value: Room): api.RoomInfo = api.RoomInfo(value.id, value.topic, value.retentionDays, value.lastSeq, value.createdBy, timestamp(value.createdAt),
     value.archived.map(archive => timestamp(archive.at)), value.archived.map(_.by))
@@ -143,5 +157,10 @@ object Wire {
   def posted(value: Posted): api.PostResult =
     api.PostResult(value.seq, timestamp(value.createdAt), value.recipients.map(r => api.RecipientOutlook(r.handle, outlook(r.outlook))).toList, value.replayed)
   def pulled(value: Pulled): api.PullResult = api.PullResult(value.messages.map(message).toList, value.omitted, value.next)
+  /** `countScope`: the name of the shared library's count scope, `ExactMatches` or `CandidateWindow`, as Haystack's. */
+  def searchResult(value: SearchPage): api.SearchResult = api.SearchResult(
+    value.hits.map(hit => api.SearchHit(message(hit.message), hit.chunkStart, hit.chunkEnd, hit.score)).toList, mode(value.mode),
+    value.countScope.toString, value.total, value.rankingLimit, value.pending)
+  def capabilities(value: Capabilities): api.SearchCapabilities = api.SearchCapabilities(value.modes.map(mode).toList, value.directModes.map(mode).toList)
   def roster(value: Roster): api.RosterResult = api.RosterResult(room(value.room), value.participants.map(participant).toList)
 }
