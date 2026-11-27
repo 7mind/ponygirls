@@ -4,7 +4,7 @@ import _root_.baboon.runtime.shared.{BaboonJsonCodec, BaboonCodecContext, Baboon
 
 package blabber.api {
   final case class RoomsResult(
-    rooms: List[RoomInfo]
+    rooms: List[RoomEntry]
   ) extends BaboonGeneratedLatest {
     override def baboonDomainVersion: String = RoomsResult.baboonDomainVersion
     override def baboonDomainIdentifier: String = RoomsResult.baboonDomainIdentifier
@@ -15,14 +15,14 @@ package blabber.api {
   }
   
   object RoomsResult {
-    def baboonDomainVersion: String = "0.1.0"
+    def baboonDomainVersion: String = "0.2.0"
     def baboonDomainIdentifier: String = "blabber.api"
     def baboonTypeIdentifier: String = "blabber.api/:#RoomsResult"
-    private lazy val _baboonSameInVersions: List[String] = List("0.1.0")
+    private lazy val _baboonSameInVersions: List[String] = List("0.2.0")
     def baboonSameInVersions: List[String] = _baboonSameInVersions
-    private lazy val _baboonForwardReadable: Map[String, String] = Map("0.1.0" -> "identical")
+    private lazy val _baboonForwardReadable: Map[String, String] = Map("0.2.0" -> "identical")
     def baboonForwardReadable: Map[String, String] = _baboonForwardReadable
-    private lazy val _baboonMinReaderVersions: Map[String, String] = Map("json-additive" -> "0.1.0", "prefix-compact" -> "0.1.0", "prefix-any-mode" -> "0.1.0", "identical" -> "0.1.0")
+    private lazy val _baboonMinReaderVersions: Map[String, String] = Map("json-additive" -> "0.2.0", "prefix-compact" -> "0.2.0", "prefix-any-mode" -> "0.2.0", "identical" -> "0.2.0")
     def baboonMinReaderVersions: Map[String, String] = _baboonMinReaderVersions
     def codecJson: BaboonJsonCodec[RoomsResult] = RoomsResult_JsonCodec.instance
   }
@@ -34,7 +34,7 @@ package blabber.api {
       }
       
       Json.obj(
-        "rooms" -> Json.fromValues(value.rooms.map(e => RoomInfo_JsonCodec.instance.encode(ctx, e)))
+        "rooms" -> Json.fromValues(value.rooms.map(e => RoomEntry_JsonCodec.instance.encode(ctx, e)))
       )
     }
     
@@ -45,7 +45,7 @@ package blabber.api {
       
       wire.asObject match {
         case Some(jsonObject) => for {
-            rooms <- getField(jsonObject, "rooms").flatMap(v => decodeList(RoomInfo_JsonCodec.circeDecoder)(v.hcursor))
+            rooms <- getField(jsonObject, "rooms").flatMap(v => decodeList(RoomEntry_JsonCodec.circeDecoder)(v.hcursor))
           } yield RoomsResult(rooms)
         case _ => Left(new IllegalArgumentException("Cannot decode $wire to RoomsResult: object expected"))
       }

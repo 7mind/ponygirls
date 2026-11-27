@@ -14,6 +14,7 @@ enum FaultCode(val wire: String) {
   case RateLimited extends FaultCode("rate-limited")
   case TooLarge extends FaultCode("too-large")
   case Unavailable extends FaultCode("unavailable")
+  case VersionMismatch extends FaultCode("version-mismatch")
 }
 
 /** A refusal the caller is told about. `message` is a fixed text, possibly with validated domain values (handles,
@@ -38,18 +39,41 @@ enum AccountType(val wire: String) {
   case Agent extends AccountType("agent")
   case Human extends AccountType("human")
 }
-/** What a participant is: `attach` creates agent sessions; `Human` is reserved for people posting from a dashboard. */
+/** What a participant is: `attach` (a bearer token) creates agent sessions, `join` (a browser session) the one person
+  * of an account in a room. The kind follows the credential, never the account's type. */
 enum ParticipantKind { case Agent, Human }
 enum ParticipantState { case Active, Left }
 /** Whose messages a participant admits: every room member, or only sessions of its own owner. */
 enum Accept { case Room, Own }
 enum Activity { case Unknown, Busy, Idle, IdleNoWake, BlockedOnUser }
 enum MessageKind { case Chat, System }
+/** What a System message records. */
+enum SystemEvent { case Topic, Archived, Unarchived }
 enum Presence { case Online, Away, Left }
-enum Outlook { case Busy, Idle, IdleNoWake, BlockedOnUser, Away, NotAccepting }
+enum Outlook { case Busy, Idle, IdleNoWake, BlockedOnUser, Away, NotAccepting, Present }
 
-/** The authenticated account of a request. `userId` is the owner part of every handle the account holds. */
-final case class Principal(userId: String, accountType: AccountType, displayName: String, admin: Boolean, tokenId: String)
+/** How a request was authenticated. A bearer token acts for agent sessions; a browser session for the person. */
+enum CredentialKind { case Bearer, BrowserSession }
+
+/** The caller of the service, as the account layer establishes it for one request. `accountId` is the owner part of
+  * every handle the account holds; `credentialId` names the credential (a configured token id, `issued-<uuid>` or
+  * `session-<uuid>`). `accountAdministrator` is the account's flag; administrator power exists only on a browser
+  * session: [[administrator]]. */
+final case class Caller(
+  accountId: String,
+  accountType: AccountType,
+  displayName: String,
+  credential: CredentialKind,
+  credentialId: String,
+  accountAdministrator: Boolean
+) {
+  def administrator: Boolean = accountAdministrator && credential == CredentialKind.BrowserSession
+}
+
+/** Who reads a room through the account-level reads (history, roster, the room list): the account; whether it may
+  * read rooms of which it is no member (an administrator); whether direct messages between other accounts are
+  * included (only an administrator who asked, where the service allows it). */
+final case class Reader(account: String, anyRoom: Boolean, othersDirect: Boolean)
 
 /** `owner/nick`. The owner is assigned by the server; a handle addresses the active participant holding it. */
 final case class Handle(owner: String, nick: String) {
@@ -73,21 +97,28 @@ object AgentInfo {
   val KeySeparator = ":"
 }
 
-final case class Room(id: String, topic: String, retentionDays: Int, lastSeq: Int, createdBy: String, createdAt: Instant)
+/** An administrator's archive of a room: when and by which account. */
+final case class Archive(at: Instant, by: String)
 
+final case class Room(id: String, topic: String, retentionDays: Int, lastSeq: Int, createdBy: String, createdAt: Instant, archived: Option[Archive])
+
+/** `agent` and `sessionKey` are present exactly for kind Agent; `displayName` is the account's display name for kind
+  * Human (as it was at the person's last join) and empty for an agent. For a person, `ackedSeq` is the read mark. */
 final case class Participant(
   id: Long,
   room: String,
   owner: String,
   nick: String,
   kind: ParticipantKind,
-  agent: AgentInfo,
-  sessionKey: String,
+  displayName: String,
+  agent: Option[AgentInfo],
+  sessionKey: Option[String],
   about: String,
   state: ParticipantState,
   accept: Accept,
   ackedSeq: Int,
   lastSeenAt: Option[Instant],
+  activeSince: Instant,
   activity: Activity,
   leftAt: Option[Instant]
 ) {
@@ -100,27 +131,35 @@ final case class Participant(
 /** An addressee of a direct message, with the handle it held when the message was posted. */
 final case class Recipient(participantId: Long, owner: String, handle: String)
 
-/** `to` is empty for a room message (and for a System message), otherwise the addressees of a direct message.
-  * `agent` is the sender's self-description as it was when the message was posted. */
+/** The participant that posted a message or caused a System message, with the handle and kind it had then. */
+final case class Sender(participantId: Long, handle: String, kind: ParticipantKind)
+
+/** `actor` is the account that posted the message or caused the event. `sender` is absent only for a System message
+  * that no participant of the room caused (archive, unarchive); `event` is present exactly for a System message.
+  * `to` is empty for a room message (and for a System message), otherwise the addressees of a direct message.
+  * `agent` is the sender's self-description as it was when the message was posted, present exactly when the sender is
+  * an agent session. */
 final case class Message(
   room: String,
   seq: Int,
   kind: MessageKind,
-  senderId: Long,
-  senderOwner: String,
-  senderHandle: String,
-  agent: AgentInfo,
+  actor: String,
+  sender: Option[Sender],
+  agent: Option[AgentInfo],
+  event: Option[SystemEvent],
   to: Vector[Recipient],
   body: String,
   replyTo: Option[Int],
   createdAt: Instant
 ) {
   def direct: Boolean = to.nonEmpty
-  /** `pull`: what others sent to the room or to this participant, from senders it admits; never its own. */
+  /** `pull`: what others sent or caused in the room or sent to this participant, from accounts it admits; never what it
+    * caused itself. */
   def deliverableTo(participant: Participant): Boolean =
-    senderId != participant.id && (!direct || to.exists(_.participantId == participant.id)) && participant.admits(senderOwner)
-  /** `history`: room messages, and direct messages whose sender or a recipient is a participant of that account. */
-  def visibleToAccount(owner: String): Boolean = !direct || senderOwner == owner || to.exists(_.owner == owner)
+    !sender.exists(_.participantId == participant.id) && (!direct || to.exists(_.participantId == participant.id)) && participant.admits(actor)
+  /** The account-level reads (history, the room list's counts): room messages, direct messages to which the reader's
+    * account is a party (the account of the sender or of a recipient), and the others only when it reads them. */
+  def visibleTo(reader: Reader): Boolean = !direct || reader.othersDirect || actor == reader.account || to.exists(_.owner == reader.account)
 }
 
 /** What a post tells its sender to expect of one recipient, as it was when the message was posted. */
@@ -144,6 +183,8 @@ object Syntax {
   val UserId = "[a-z0-9][a-z0-9._-]{0,31}"
   val RoomId = "[a-z0-9][a-z0-9._-]{0,62}"
   val Nick = "[a-z0-9][a-z0-9._-]{0,31}"
+  /** The nick of every person's participant; `attach` refuses it. */
+  val PersonNick = "human"
   val Harness = "[a-z0-9-]{1,16}"
   val SessionId = "[A-Za-z0-9._-]{1,128}"
   /** A session key is its agent's harness, a colon and that harness's session id, and has this shape of its own:

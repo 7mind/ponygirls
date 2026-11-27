@@ -34,7 +34,7 @@ export class Accept_JsonCodec {
         return Accept_parse(json as string)
     }
 
-    public static readonly BaboonDomainVersion = '0.1.0'
+    public static readonly BaboonDomainVersion = '0.2.0'
     public baboonDomainVersion() {
         return Accept_JsonCodec.BaboonDomainVersion
     }

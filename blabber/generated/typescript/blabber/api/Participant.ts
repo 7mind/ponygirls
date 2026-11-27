@@ -11,19 +11,21 @@ export class Participant implements BaboonGeneratedLatest {
     private readonly _owner: string;
     private readonly _nick: string;
     private readonly _kind: ParticipantKind;
-    private readonly _agent: AgentInfo;
+    private readonly _displayName: string;
+    private readonly _agent: AgentInfo | undefined;
     private readonly _about: string;
     private readonly _presence: Presence;
     private readonly _activity: Activity;
     private readonly _accept: Accept;
     private readonly _lastSeenAt: string | undefined;
-    private readonly _ackedSeq: number;
+    private readonly _ackedSeq: number | undefined;
 
-    constructor(handle: string, owner: string, nick: string, kind: ParticipantKind, agent: AgentInfo, about: string, presence: Presence, activity: Activity, accept: Accept, lastSeenAt: string | undefined, ackedSeq: number) {
+    constructor(handle: string, owner: string, nick: string, kind: ParticipantKind, displayName: string, agent: AgentInfo | undefined, about: string, presence: Presence, activity: Activity, accept: Accept, lastSeenAt: string | undefined, ackedSeq: number | undefined) {
         this._handle = handle
         this._owner = owner
         this._nick = nick
         this._kind = kind
+        this._displayName = displayName
         this._agent = agent
         this._about = about
         this._presence = presence
@@ -45,7 +47,10 @@ export class Participant implements BaboonGeneratedLatest {
     public get kind(): ParticipantKind {
         return this._kind;
     }
-    public get agent(): AgentInfo {
+    public get displayName(): string {
+        return this._displayName;
+    }
+    public get agent(): AgentInfo | undefined {
         return this._agent;
     }
     public get about(): string {
@@ -63,7 +68,7 @@ export class Participant implements BaboonGeneratedLatest {
     public get lastSeenAt(): string | undefined {
         return this._lastSeenAt;
     }
-    public get ackedSeq(): number {
+    public get ackedSeq(): number | undefined {
         return this._ackedSeq;
     }
 
@@ -73,22 +78,24 @@ export class Participant implements BaboonGeneratedLatest {
             owner: this._owner,
             nick: this._nick,
             kind: this._kind,
-            agent: this._agent,
+            displayName: this._displayName,
+            agent: this._agent !== undefined ? this._agent : undefined,
             about: this._about,
             presence: this._presence,
             activity: this._activity,
             accept: this._accept,
             lastSeenAt: this._lastSeenAt !== undefined ? this._lastSeenAt : undefined,
-            ackedSeq: this._ackedSeq
+            ackedSeq: this._ackedSeq !== undefined ? this._ackedSeq : undefined
         };
     }
 
-    public with(overrides: {handle?: string; owner?: string; nick?: string; kind?: ParticipantKind; agent?: AgentInfo; about?: string; presence?: Presence; activity?: Activity; accept?: Accept; lastSeenAt?: string | undefined; ackedSeq?: number}): Participant {
+    public with(overrides: {handle?: string; owner?: string; nick?: string; kind?: ParticipantKind; displayName?: string; agent?: AgentInfo | undefined; about?: string; presence?: Presence; activity?: Activity; accept?: Accept; lastSeenAt?: string | undefined; ackedSeq?: number | undefined}): Participant {
         return new Participant(
             'handle' in overrides ? overrides.handle! : this._handle,
             'owner' in overrides ? overrides.owner! : this._owner,
             'nick' in overrides ? overrides.nick! : this._nick,
             'kind' in overrides ? overrides.kind! : this._kind,
+            'displayName' in overrides ? overrides.displayName! : this._displayName,
             'agent' in overrides ? overrides.agent! : this._agent,
             'about' in overrides ? overrides.about! : this._about,
             'presence' in overrides ? overrides.presence! : this._presence,
@@ -99,12 +106,13 @@ export class Participant implements BaboonGeneratedLatest {
         );
     }
 
-    public static fromPlain(obj: {handle: string; owner: string; nick: string; kind: ParticipantKind; agent: AgentInfo; about: string; presence: Presence; activity: Activity; accept: Accept; lastSeenAt: string | undefined; ackedSeq: number}): Participant {
+    public static fromPlain(obj: {handle: string; owner: string; nick: string; kind: ParticipantKind; displayName: string; agent: AgentInfo | undefined; about: string; presence: Presence; activity: Activity; accept: Accept; lastSeenAt: string | undefined; ackedSeq: number | undefined}): Participant {
         return new Participant(
             obj.handle,
             obj.owner,
             obj.nick,
             obj.kind,
+            obj.displayName,
             obj.agent,
             obj.about,
             obj.presence,
@@ -115,7 +123,7 @@ export class Participant implements BaboonGeneratedLatest {
         );
     }
 
-    public static readonly BaboonDomainVersion = '0.1.0'
+    public static readonly BaboonDomainVersion = '0.2.0'
     public baboonDomainVersion() {
         return Participant.BaboonDomainVersion
     }
@@ -127,15 +135,15 @@ export class Participant implements BaboonGeneratedLatest {
     public baboonTypeIdentifier() {
         return Participant.BaboonTypeIdentifier
     }
-    public static readonly BaboonSameInVersions = ["0.1.0"]
+    public static readonly BaboonSameInVersions = ["0.2.0"]
     public baboonSameInVersions() {
         return Participant.BaboonSameInVersions
     }
-    public static readonly BaboonForwardReadable: { readonly [version: string]: string } = { "0.1.0": "identical" }
+    public static readonly BaboonForwardReadable: { readonly [version: string]: string } = { "0.2.0": "identical" }
     public baboonForwardReadable() {
         return Participant.BaboonForwardReadable
     }
-    public static readonly BaboonMinReaderVersions: { readonly [tier: string]: string } = { "json-additive": "0.1.0", "prefix-compact": "0.1.0", "prefix-any-mode": "0.1.0", "identical": "0.1.0" }
+    public static readonly BaboonMinReaderVersions: { readonly [tier: string]: string } = { "json-additive": "0.2.0", "prefix-compact": "0.2.0", "prefix-any-mode": "0.2.0", "identical": "0.2.0" }
     public baboonMinReaderVersions() {
         return Participant.BaboonMinReaderVersions
     }
@@ -155,13 +163,14 @@ export class Participant_JsonCodec {
             "owner": value.owner,
             "nick": value.nick,
             "kind": ParticipantKind_JsonCodec.instance.encode(BaboonCodecContext.Default, value.kind),
-            "agent": AgentInfo_JsonCodec.instance.encode(BaboonCodecContext.Default, value.agent),
+            "displayName": value.displayName,
+            "agent": value.agent === undefined ? null : AgentInfo_JsonCodec.instance.encode(BaboonCodecContext.Default, value.agent),
             "about": value.about,
             "presence": Presence_JsonCodec.instance.encode(BaboonCodecContext.Default, value.presence),
             "activity": Activity_JsonCodec.instance.encode(BaboonCodecContext.Default, value.activity),
             "accept": Accept_JsonCodec.instance.encode(BaboonCodecContext.Default, value.accept),
             "lastSeenAt": value.lastSeenAt === undefined ? null : value.lastSeenAt,
-            "ackedSeq": value.ackedSeq,
+            "ackedSeq": value.ackedSeq === undefined ? null : value.ackedSeq,
         }
     }
     public decode(ctx: BaboonCodecContext, json: unknown): Participant {
@@ -175,17 +184,18 @@ export class Participant_JsonCodec {
             obj["owner"] as string,
             obj["nick"] as string,
             ParticipantKind_JsonCodec.instance.decode(BaboonCodecContext.Default, obj["kind"]),
-            AgentInfo_JsonCodec.instance.decode(BaboonCodecContext.Default, obj["agent"]),
+            obj["displayName"] as string,
+            obj["agent"] === undefined || obj["agent"] === null ? undefined : obj["agent"] === undefined || obj["agent"] === null ? undefined : AgentInfo_JsonCodec.instance.decode(BaboonCodecContext.Default, obj["agent"]),
             obj["about"] as string,
             Presence_JsonCodec.instance.decode(BaboonCodecContext.Default, obj["presence"]),
             Activity_JsonCodec.instance.decode(BaboonCodecContext.Default, obj["activity"]),
             Accept_JsonCodec.instance.decode(BaboonCodecContext.Default, obj["accept"]),
             obj["lastSeenAt"] === undefined || obj["lastSeenAt"] === null ? undefined : obj["lastSeenAt"] === undefined || obj["lastSeenAt"] === null ? undefined : obj["lastSeenAt"] as string,
-            obj["ackedSeq"] as number,
+            obj["ackedSeq"] === undefined || obj["ackedSeq"] === null ? undefined : obj["ackedSeq"] === undefined || obj["ackedSeq"] === null ? undefined : obj["ackedSeq"] as number,
         )
     }
 
-    public static readonly BaboonDomainVersion = '0.1.0'
+    public static readonly BaboonDomainVersion = '0.2.0'
     public baboonDomainVersion() {
         return Participant_JsonCodec.BaboonDomainVersion
     }

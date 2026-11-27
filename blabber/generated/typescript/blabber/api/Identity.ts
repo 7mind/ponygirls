@@ -6,13 +6,19 @@ export class Identity implements BaboonGeneratedLatest {
     private readonly _userId: string;
     private readonly _userType: string;
     private readonly _displayName: string;
+    private readonly _tokenId: string;
+    private readonly _browser: boolean;
+    private readonly _actor: string;
     private readonly _admin: boolean;
     private readonly _versions: VersionInfo;
 
-    constructor(userId: string, userType: string, displayName: string, admin: boolean, versions: VersionInfo) {
+    constructor(userId: string, userType: string, displayName: string, tokenId: string, browser: boolean, actor: string, admin: boolean, versions: VersionInfo) {
         this._userId = userId
         this._userType = userType
         this._displayName = displayName
+        this._tokenId = tokenId
+        this._browser = browser
+        this._actor = actor
         this._admin = admin
         this._versions = versions
     }
@@ -26,6 +32,15 @@ export class Identity implements BaboonGeneratedLatest {
     public get displayName(): string {
         return this._displayName;
     }
+    public get tokenId(): string {
+        return this._tokenId;
+    }
+    public get browser(): boolean {
+        return this._browser;
+    }
+    public get actor(): string {
+        return this._actor;
+    }
     public get admin(): boolean {
         return this._admin;
     }
@@ -38,32 +53,41 @@ export class Identity implements BaboonGeneratedLatest {
             userId: this._userId,
             userType: this._userType,
             displayName: this._displayName,
+            tokenId: this._tokenId,
+            browser: this._browser,
+            actor: this._actor,
             admin: this._admin,
             versions: this._versions
         };
     }
 
-    public with(overrides: {userId?: string; userType?: string; displayName?: string; admin?: boolean; versions?: VersionInfo}): Identity {
+    public with(overrides: {userId?: string; userType?: string; displayName?: string; tokenId?: string; browser?: boolean; actor?: string; admin?: boolean; versions?: VersionInfo}): Identity {
         return new Identity(
             'userId' in overrides ? overrides.userId! : this._userId,
             'userType' in overrides ? overrides.userType! : this._userType,
             'displayName' in overrides ? overrides.displayName! : this._displayName,
+            'tokenId' in overrides ? overrides.tokenId! : this._tokenId,
+            'browser' in overrides ? overrides.browser! : this._browser,
+            'actor' in overrides ? overrides.actor! : this._actor,
             'admin' in overrides ? overrides.admin! : this._admin,
             'versions' in overrides ? overrides.versions! : this._versions
         );
     }
 
-    public static fromPlain(obj: {userId: string; userType: string; displayName: string; admin: boolean; versions: VersionInfo}): Identity {
+    public static fromPlain(obj: {userId: string; userType: string; displayName: string; tokenId: string; browser: boolean; actor: string; admin: boolean; versions: VersionInfo}): Identity {
         return new Identity(
             obj.userId,
             obj.userType,
             obj.displayName,
+            obj.tokenId,
+            obj.browser,
+            obj.actor,
             obj.admin,
             obj.versions
         );
     }
 
-    public static readonly BaboonDomainVersion = '0.1.0'
+    public static readonly BaboonDomainVersion = '0.2.0'
     public baboonDomainVersion() {
         return Identity.BaboonDomainVersion
     }
@@ -75,15 +99,15 @@ export class Identity implements BaboonGeneratedLatest {
     public baboonTypeIdentifier() {
         return Identity.BaboonTypeIdentifier
     }
-    public static readonly BaboonSameInVersions = ["0.1.0"]
+    public static readonly BaboonSameInVersions = ["0.2.0"]
     public baboonSameInVersions() {
         return Identity.BaboonSameInVersions
     }
-    public static readonly BaboonForwardReadable: { readonly [version: string]: string } = { "0.1.0": "identical" }
+    public static readonly BaboonForwardReadable: { readonly [version: string]: string } = { "0.2.0": "identical" }
     public baboonForwardReadable() {
         return Identity.BaboonForwardReadable
     }
-    public static readonly BaboonMinReaderVersions: { readonly [tier: string]: string } = { "json-additive": "0.1.0", "prefix-compact": "0.1.0", "prefix-any-mode": "0.1.0", "identical": "0.1.0" }
+    public static readonly BaboonMinReaderVersions: { readonly [tier: string]: string } = { "json-additive": "0.2.0", "prefix-compact": "0.2.0", "prefix-any-mode": "0.2.0", "identical": "0.2.0" }
     public baboonMinReaderVersions() {
         return Identity.BaboonMinReaderVersions
     }
@@ -102,6 +126,9 @@ export class Identity_JsonCodec {
             "userId": value.userId,
             "userType": value.userType,
             "displayName": value.displayName,
+            "tokenId": value.tokenId,
+            "browser": value.browser,
+            "actor": value.actor,
             "admin": value.admin,
             "versions": VersionInfo_JsonCodec.instance.encode(BaboonCodecContext.Default, value.versions),
         }
@@ -116,12 +143,15 @@ export class Identity_JsonCodec {
             obj["userId"] as string,
             obj["userType"] as string,
             obj["displayName"] as string,
+            obj["tokenId"] as string,
+            obj["browser"] as boolean,
+            obj["actor"] as string,
             obj["admin"] as boolean,
             VersionInfo_JsonCodec.instance.decode(BaboonCodecContext.Default, obj["versions"]),
         )
     }
 
-    public static readonly BaboonDomainVersion = '0.1.0'
+    public static readonly BaboonDomainVersion = '0.2.0'
     public baboonDomainVersion() {
         return Identity_JsonCodec.BaboonDomainVersion
     }

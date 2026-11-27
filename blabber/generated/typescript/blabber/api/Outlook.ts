@@ -6,7 +6,8 @@ export enum Outlook {
     IdleNoWake = "IdleNoWake",
     BlockedOnUser = "BlockedOnUser",
     Away = "Away",
-    NotAccepting = "NotAccepting"
+    NotAccepting = "NotAccepting",
+    Present = "Present"
 }
 
 export const Outlook_values: ReadonlyArray<Outlook> = [
@@ -15,7 +16,8 @@ export const Outlook_values: ReadonlyArray<Outlook> = [
     Outlook.IdleNoWake,
     Outlook.BlockedOnUser,
     Outlook.Away,
-    Outlook.NotAccepting
+    Outlook.NotAccepting,
+    Outlook.Present
 ] as const;
 
 export function Outlook_parse(s: string): Outlook {
@@ -42,7 +44,7 @@ export class Outlook_JsonCodec {
         return Outlook_parse(json as string)
     }
 
-    public static readonly BaboonDomainVersion = '0.1.0'
+    public static readonly BaboonDomainVersion = '0.2.0'
     public baboonDomainVersion() {
         return Outlook_JsonCodec.BaboonDomainVersion
     }
