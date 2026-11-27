@@ -57,12 +57,13 @@ trait DetachContract { self: ContractBase =>
     posted <- world.post(Alice, "pi:a1", "to the room")
     _ = assertEquals(posted.recipients.map(_.handle), Vector("bob/reviewer"))
     left <- expectFault(world.post(Alice, "pi:a1", "to carol", to = Vector("carol/worker")), FaultCode.Invalid)
-    _ = assertEquals(left.message, "no active participant carol/worker; active: bob/reviewer")
+    _ = assertEquals(left.message, "no active participant carol/worker; active: alice/api, bob/reviewer")
     unknown <- expectFault(world.post(Alice, "pi:a1", "to nobody", to = Vector("bob/reviewer", "dave/x")), FaultCode.Invalid)
-    _ = assertEquals(unknown.message, "no active participant dave/x; active: bob/reviewer")
+    _ = assertEquals(unknown.message, "no active participant dave/x; active: alice/api, bob/reviewer")
     _ <- world.detachSession(Bob, "pi:b1")
     alone <- expectFault(world.post(Alice, "pi:a1", "to bob", to = Vector("bob/reviewer")), FaultCode.Invalid)
-    _ = assertEquals(alone.message, "no active participant bob/reviewer; active: none")
+    // The sender is active in the room, though it cannot address itself.
+    _ = assertEquals(alone.message, "no active participant bob/reviewer; active: alice/api")
     stored <- world.history(Root)
     _ = assertEquals(bodies(stored), Vector("to the room"))
   } yield () }
@@ -71,7 +72,7 @@ trait DetachContract { self: ContractBase =>
     _ <- world.attach(Alice, "pi:a1", "api")
     _ <- (1 to ChatService.RosterHint + 3).toList.traverse_(n => world.attach(Bob, s"pi:b$n", f"n$n%02d"))
     refused <- expectFault(world.post(Alice, "pi:a1", "hello", to = Vector("bob/absent")), FaultCode.Invalid)
-    listed = (1 to ChatService.RosterHint).map(n => f"bob/n$n%02d").mkString(", ")
-    _ = assertEquals(refused.message, s"no active participant bob/absent; active: $listed and 3 more")
+    listed = ("alice/api" +: (1 until ChatService.RosterHint).map(n => f"bob/n$n%02d")).mkString(", ")
+    _ = assertEquals(refused.message, s"no active participant bob/absent; active: $listed and 4 more")
   } yield () }
 }

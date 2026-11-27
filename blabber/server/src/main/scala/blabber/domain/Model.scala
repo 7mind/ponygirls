@@ -142,8 +142,9 @@ object Syntax {
   val Nick = "[a-z0-9][a-z0-9._-]{0,31}"
   val Harness = "[a-z0-9-]{1,16}"
   val SessionId = "[A-Za-z0-9._-]{1,128}"
-  /** A harness id, a colon and that harness's session id. */
-  val SessionKey: String = Harness + AgentInfo.KeySeparator + SessionId
+  /** A session key is its agent's harness, a colon and that harness's session id, and has this shape of its own:
+    * the harness of a session that attaches has letters only. */
+  val SessionKey = "[a-z]{1,16}:[A-Za-z0-9._-]{1,128}"
   /** Empty, or the given shape: what a client cannot tell is empty. */
   val Username = "[A-Za-z0-9._@-]{0,64}"
   val Hostname = "[A-Za-z0-9.-]{0,253}"

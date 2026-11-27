@@ -76,6 +76,10 @@ object PostgresChatStore {
     r.getInt("acked_seq"), Option(r.getTimestamp("last_seen_at")).map(_.toInstant), decode(Activities, r.getString("activity")),
     Option(r.getTimestamp("left_at")).map(_.toInstant))
 
+  /** A row `room` of `rooms` is readable: by everybody (the first parameter), or by the owner (the second) of one of
+    * its participants, active or left. */
+  private val Readable = "(? OR EXISTS (SELECT 1 FROM participants member WHERE member.room_id=room.id AND member.owner=?))"
+
   private val Outlooks = Map(Outlook.Busy -> "busy", Outlook.Idle -> "idle", Outlook.IdleNoWake -> "idle-nowake", Outlook.BlockedOnUser -> "blocked-on-user",
     Outlook.Away -> "away", Outlook.NotAccepting -> "not-accepting")
 
@@ -127,11 +131,12 @@ object PostgresChatStore {
         (Seq[Any](nick) ++ agentValues(agent) ++ Seq[Any](about, Accepts(accept), Activities(activity), seenAt, id))*) != 1) refuse("unknown participant")
     def leave(id: Long, at: Instant): Unit =
       if (update(c, "UPDATE participants SET state='left',left_at=? WHERE id=?", at, id) != 1) refuse("unknown participant")
-    def seen(id: Long, after: Int, at: Instant, activity: Activity): Boolean =
-      update(c,
-        """UPDATE participants p SET acked_seq=GREATEST(p.acked_seq,LEAST(?,(SELECT r.last_seq FROM rooms r WHERE r.id=p.room_id))),last_seen_at=?,activity=?
-           WHERE p.id=? AND p.state='active'""",
-        after, at, Activities(activity), id) == 1
+    def seen(id: Long, after: Int, at: Instant, activity: Activity): Option[Participant] =
+      // The update locks the row until the transaction ends: an attach that would change it waits.
+      rows(c,
+        s"""UPDATE participants p SET acked_seq=GREATEST(p.acked_seq,LEAST(?,(SELECT r.last_seq FROM rooms r WHERE r.id=p.room_id))),last_seen_at=?,activity=?
+            WHERE p.id=? AND p.state='active' RETURNING $ParticipantColumns""",
+        after, at, Activities(activity), id)(participant).headOption
 
     def message(room: String, seq: Int): Option[Message] =
       rows(c, s"SELECT $MessageColumns FROM messages m WHERE m.room_id=? AND m.seq=?", room, seq)(PostgresChatStore.message).headOption
@@ -173,15 +178,34 @@ object PostgresChatStore {
         Pending(head, messages.map(_._1).reverse, Math.toIntExact(messages.headOption.fold(0L)(_._2) - messages.size))
       }
     }
-    def history(room: String, owner: Option[String], before: Option[Int], limit: Int): Vector[Message] =
-      // Message.visibleToAccount, evaluated by the database. No `before`: one above the largest sequence.
-      rows(c,
-        s"""SELECT $MessageColumns FROM messages m
-            WHERE m.room_id=? AND m.seq<?
-              AND (? OR NOT m.direct OR m.sender_owner=?
-                OR EXISTS (SELECT 1 FROM message_recipients r WHERE r.room_id=m.room_id AND r.seq=m.seq AND r.owner=?))
-            ORDER BY m.seq DESC LIMIT ?""",
-        room, before.fold(Int.MaxValue.toLong + 1)(_.toLong), owner.isEmpty, owner.getOrElse(""), owner.getOrElse(""), limit)(PostgresChatStore.message).reverse
+    def history(room: String, owner: Option[String], before: Option[Int], limit: Int): Option[Vector[Message]] = {
+      // One statement: whether the room is readable for the owner, and the messages (Message.visibleToAccount,
+      // evaluated by the database) with their recipients. A readable room without a message is one row without one;
+      // no row is a room that is absent or not the owner's to read. No `before`: one above the largest sequence.
+      val found = rows(c,
+        s"""SELECT v.* FROM (SELECT room.id FROM rooms room WHERE room.id=? AND $Readable) readable LEFT JOIN LATERAL (
+              SELECT $MessageColumns FROM messages m
+              WHERE m.room_id=readable.id AND m.seq<?
+                AND (? OR NOT m.direct OR m.sender_owner=?
+                  OR EXISTS (SELECT 1 FROM message_recipients r WHERE r.room_id=m.room_id AND r.seq=m.seq AND r.owner=?))
+              ORDER BY m.seq DESC LIMIT ?) v ON true""",
+        room, owner.isEmpty, owner.getOrElse(""), before.fold(Int.MaxValue.toLong + 1)(_.toLong), owner.isEmpty, owner.getOrElse(""), owner.getOrElse(""), limit)(r =>
+        Option.when(r.getObject("seq") != null)(PostgresChatStore.message(r)))
+      Option.when(found.nonEmpty)(found.flatten.reverse)
+    }
+    def roster(room: String, owner: Option[String]): Option[(Room, Vector[Participant])] = {
+      // One statement, as history: the room, whether it is readable, and its participants.
+      val found = rows(c,
+        s"""SELECT room.id AS r_id,room.topic AS r_topic,room.retention_days AS r_retention_days,room.last_seq AS r_last_seq,
+                   room.created_by AS r_created_by,room.created_at AS r_created_at,p.*
+            FROM rooms room LEFT JOIN participants p ON p.room_id=room.id WHERE room.id=? AND $Readable ORDER BY p.id""",
+        room, owner.isEmpty, owner.getOrElse("")) { r =>
+        val read = Room(r.getString("r_id"), r.getString("r_topic"), r.getInt("r_retention_days"), r.getInt("r_last_seq"), r.getString("r_created_by"),
+          r.getTimestamp("r_created_at").toInstant)
+        read -> Option.when(r.getObject("id") != null)(participant(r))
+      }
+      found.headOption.map((read, _) => read -> found.flatMap(_._2))
+    }
 
     def expire(room: String, cutoff: Instant): Expired = {
       val messages = update(c, "DELETE FROM messages WHERE room_id=? AND created_at<?", room, cutoff)

@@ -7,7 +7,7 @@ import cats.syntax.all.*
 import java.nio.charset.StandardCharsets
 import java.time.{Duration, Instant}
 import java.time.temporal.ChronoUnit
-import java.util.concurrent.atomic.AtomicReference
+import java.util.concurrent.atomic.{AtomicBoolean, AtomicReference}
 import scala.concurrent.duration.*
 
 final case class Attach(room: String, sessionKey: String, agent: AgentInfo, nick: String, about: String, accept: Accept, topic: Option[String])
@@ -47,8 +47,9 @@ final class ChatService(
     else Presence.Away
   private def view(now: Instant)(participant: Participant): ParticipantView = ParticipantView(participant, presence(participant, now))
   /** Active participants first, then by handle; participants that left by the same order. */
+  private def ordered(participants: Vector[Participant]): Vector[Participant] = participants.sortBy(p => (!p.active, p.owner, p.nick, p.id))
   private def rosterOf(transaction: ChatTransaction, room: String, now: Instant): Vector[ParticipantView] =
-    transaction.participants(room).sortBy(p => (!p.active, p.owner, p.nick, p.id)).map(view(now))
+    ordered(transaction.participants(room)).map(view(now))
   private def outlook(sender: Participant, recipient: Participant, now: Instant): Outlook =
     if (!recipient.admits(sender.owner)) Outlook.NotAccepting
     else if (presence(recipient, now) != Presence.Online) Outlook.Away
@@ -67,6 +68,7 @@ final class ChatService(
     check(command.agent.hostname.matches(Syntax.Hostname), "invalid agent hostname")
     check(command.agent.model.matches(Syntax.Model), "invalid agent model")
     check(command.agent.effort.matches(Syntax.Effort), "invalid agent effort")
+    check(command.sessionKey.matches(Syntax.SessionKey), "invalid session key")
     check(command.sessionKey == command.agent.sessionKey, "sessionKey must be agent.harness, a colon and agent.sessionId")
     check(command.nick.matches(Syntax.Nick), "invalid nick")
     check(Syntax.plainText(command.about, Syntax.MaxAboutChars), s"about must be at most ${Syntax.MaxAboutChars} characters without control characters")
@@ -123,15 +125,15 @@ final class ChatService(
         val matching = transaction.lockRoom(command.room).toVector.flatMap(room => transaction.participants(room.id)).filter(target)
         if (matching.isEmpty) throw Fault.notFound("no such participant")
         val leaving = matching.find(_.active)
-        leaving.foreach { participant =>
+        leaving.map { participant =>
           transaction.leave(participant.id, now)
-          // Under the room's lock, as every post of this participant is counted: a later attach and post of the same
-          // session cannot have its count dropped by this detach.
-          limiter.forget(participant.id)
+          // Taken under the room's lock, as every post of this participant is counted: what the session posts after
+          // attaching again is not part of it.
+          limiter.held(participant.id)
         }
-        leaving.nonEmpty
       }
-    }.flatMap(left => IO.whenA(left)(signals.publish(command.room))))
+      // Only a detach that is known to be committed drops the count: after a rollback the participant is still active.
+    }.flatMap(_.traverse_(held => IO(limiter.forget(held)) *> signals.publish(command.room))))
   }
 
   def post(caller: Principal, command: Post): IO[Posted] = IO.defer {
@@ -145,6 +147,8 @@ final class ChatService(
     check(addressed.size <= limits.recipients, s"at most ${limits.recipients} recipients")
     check(command.replyTo.forall(_ >= 1), "invalid replyTo")
     val charged = new AtomicReference(Option.empty[PostLimiter.Charge])
+    // Set when the transaction's work has ended: a failure after that is a failed commit, whose outcome is unknown.
+    val worked = new AtomicBoolean(false)
     IO.uncancelable(_ => clock.flatMap { now =>
       store.transaction { transaction =>
         val room = transaction.lockRoom(command.room).getOrElse(throw NotParticipating)
@@ -156,12 +160,12 @@ final class ChatService(
           case Some(original) => (Posted(original.message.seq, original.message.createdAt, original.outlooks, replayed = true), false)
           case None =>
             if (addressed.contains(sender.handle)) throw Fault.invalid("a participant cannot address itself")
-            val recipients = addressed.map(handle => others.find(_.handle == handle).getOrElse(throw unknownRecipient(handle, others)))
+            val recipients = addressed.map(handle => others.find(_.handle == handle).getOrElse(throw unknownRecipient(handle, present.filter(_.active))))
             command.replyTo.foreach { seq =>
               if (!transaction.message(room.id, seq).exists(_.visibleToAccount(sender.owner))) throw Fault.invalid("replyTo names no message visible to the sender")
             }
             if (room.lastSeq == Int.MaxValue) throw SequenceExhausted
-            limiter.admit(sender.id, command.body, now) match {
+            limiter.admit(sender.id, command.requestId, command.body, now) match {
               case PostLimiter.Admission.Admitted(charge) => charged.set(Some(charge))
               case PostLimiter.Admission.RateLimited(retryAfter) => throw Fault.rateLimited(wholeSeconds(retryAfter))
               case PostLimiter.Admission.Saturated(retryAfter) => throw Fault.rateLimited(wholeSeconds(retryAfter))
@@ -171,10 +175,13 @@ final class ChatService(
               recipients.map(r => Recipient(r.id, r.owner, r.handle.text)), command.body, command.replyTo, now)
             val reported = outlooks(if (message.direct) recipients else others)
             transaction.appendMessage(message, Some(command.requestId), reported)
+            worked.set(true)
             (Posted(message.seq, message.createdAt, reported, replayed = false), true)
         }
       }
-    }.onError { case _ => IO(charged.get.foreach(limiter.refund)) }
+      // A post that certainly was not stored is not counted. One whose commit failed may be stored: it stays counted,
+      // and its retry (the same request id) is admitted on that count.
+    }.onError { case _ => IO.unlessA(worked.get)(IO(charged.get.foreach(limiter.refund))) }
       .flatMap { case (posted, stored) => IO.whenA(stored)(signals.publish(command.room)).as(posted) })
   }
 
@@ -187,8 +194,9 @@ final class ChatService(
     // `next` is the head of the state the messages were read in: what commits later is neither returned nor passed.
     val read = clock.flatMap { now =>
       store.transaction { transaction =>
-        val participant = transaction.participantBySession(command.room, caller.userId, command.sessionKey).filter(_.active).getOrElse(throw NotParticipating)
-        if (!transaction.seen(participant.id, command.after, now, command.activity)) throw NotParticipating
+        val found = transaction.participantBySession(command.room, caller.userId, command.sessionKey).filter(_.active).getOrElse(throw NotParticipating)
+        // The participant as recorded, which nothing changes before this transaction ends: what it accepts now.
+        val participant = transaction.seen(found.id, command.after, now, command.activity).getOrElse(throw NotParticipating)
         val pending = transaction.pending(participant, command.after, command.limit).getOrElse(throw NotParticipating)
         Pulled(pending.messages, pending.omitted, pending.head)
       }
@@ -214,26 +222,23 @@ final class ChatService(
     }
   }
 
-  /** The room for a reader of it: a member account (a participant, active or left) or an administrator. A caller that
-    * is neither learns nothing about the room's existence. */
-  private def readable(transaction: ChatTransaction, caller: Principal, id: String): Room =
-    transaction.room(id).filter(room => caller.admin || transaction.participants(room.id).exists(_.owner == caller.userId)).getOrElse(throw Fault.notFound("no such room"))
+  /** For a reader of the room: a member account (a participant, active or left) or an administrator. A caller that is
+    * neither learns nothing about the room's existence. Membership is read with what it protects, as one state of
+    * the store. */
+  private def reader(caller: Principal): Option[String] = Option.unless(caller.admin)(caller.userId)
 
   def history(caller: Principal, command: History): IO[Vector[Message]] = IO.defer {
     check(command.room.matches(Syntax.RoomId), "invalid room id")
     check(command.before.forall(_ >= 1), "invalid before")
     check(command.limit >= 1 && command.limit <= limits.historyMaxLimit, s"limit must be 1 to ${limits.historyMaxLimit}")
-    store.transaction { transaction =>
-      val room = readable(transaction, caller, command.room)
-      transaction.history(room.id, Option.unless(caller.admin)(caller.userId), command.before, command.limit)
-    }
+    store.transaction(_.history(command.room, reader(caller), command.before, command.limit).getOrElse(throw NoSuchRoom))
   }
 
   def roster(caller: Principal, room: String): IO[Roster] = IO.defer {
     check(room.matches(Syntax.RoomId), "invalid room id")
     clock.flatMap(now => store.transaction { transaction =>
-      val found = readable(transaction, caller, room)
-      Roster(found, rosterOf(transaction, found.id, now))
+      val (found, participants) = transaction.roster(room, reader(caller)).getOrElse(throw NoSuchRoom)
+      Roster(found, ordered(participants).map(view(now)))
     })
   }
 
@@ -256,12 +261,14 @@ object ChatService {
 
   private val NotParticipating = Fault.forbidden("no active participant of this account and session in the room")
   private val SequenceExhausted = Fault.conflict("room sequence is exhausted")
+  private val NoSuchRoom = Fault.notFound("no such room")
 
   private def check(condition: Boolean, message: => String): Unit = if (!condition) throw Fault.invalid(message)
   private def wholeSeconds(wait: Duration): Long = ((wait.toMillis + 999) / 1000).max(1)
-  private def unknownRecipient(handle: Handle, others: Vector[Participant]): Fault = {
-    val handles = others.map(_.handle.text).sorted
-    val listed = if (handles.isEmpty) "none" else handles.take(RosterHint).mkString(", ") + (if (handles.size > RosterHint) s" and ${handles.size - RosterHint} more" else "")
+  /** `active`: the active participants of the room, the sender among them. */
+  private def unknownRecipient(handle: Handle, active: Vector[Participant]): Fault = {
+    val handles = active.map(_.handle.text).sorted
+    val listed = handles.take(RosterHint).mkString(", ") + (if (handles.size > RosterHint) s" and ${handles.size - RosterHint} more" else "")
     Fault.invalid(s"no active participant ${handle.text}; active: $listed")
   }
 }

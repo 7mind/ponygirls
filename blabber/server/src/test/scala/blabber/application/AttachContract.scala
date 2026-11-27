@@ -18,8 +18,8 @@ trait AttachContract { self: ContractBase =>
     _ = assertEquals((own.participant.about, own.participant.accept, own.participant.ackedSeq), ("writes the API", Accept.Room, 0))
     _ = assertEquals((own.presence, own.participant.activity, own.participant.lastSeenAt), (Presence.Online, Activity.Unknown, Some(Start)))
     _ = assertEquals(attached.roster, Vector(own))
-    agent <- world.attach(Bob, "claude-code:b1", "reviewer")
-    _ = assertEquals((agent.participant.participant.kind, agent.participant.participant.agent.harness), (ParticipantKind.Agent, "claude-code"))
+    agent <- world.attach(Bob, "claude:b1", "reviewer")
+    _ = assertEquals((agent.participant.participant.kind, agent.participant.participant.agent.harness), (ParticipantKind.Agent, "claude"))
     _ = assertEquals(agent.roster.map(_.participant.handle.text), Vector("alice/api", "bob/reviewer"))
     _ = assertEquals(agent.room.createdBy, "alice")
   } yield () }
@@ -39,7 +39,7 @@ trait AttachContract { self: ContractBase =>
 
   check("attach accepts the longest identifiers and 200 characters beyond the basic plane") { world =>
     val astral = "\ud83d\udcac" * 200
-    val agent = AgentInfo("u" * 64, "h" * 253, "abcdefghij-12345", "s" * 128, "m" * 200, "e" * 16)
+    val agent = AgentInfo("u" * 64, "h" * 253, "abcdefghijklmnop", "s" * 128, "m" * 200, "e" * 16)
     world.attach(Alice, agent.sessionKey, "n" * 32, room = "r" * 63, about = astral, topic = Some(astral), agent = Some(agent)).map { attached =>
       assertEquals(attached.participant.participant.about, astral)
       assertEquals(attached.participant.participant.agent, agent)
@@ -85,6 +85,8 @@ trait AttachContract { self: ContractBase =>
     val refused = List(
       "pi:a2" -> agent, "codex:a1" -> agent, "pi:a1" -> agent.copy(harness = "codex"), "pi:a1" -> agent.copy(sessionId = "a2"), "pi:a1:x" -> agent.copy(sessionId = "a1:x"),
       "Pi:a1" -> agent.copy(harness = "Pi"), ":a1" -> agent.copy(harness = ""), ("h" * 17 + ":a1") -> agent.copy(harness = "h" * 17), "pi_x:a1" -> agent.copy(harness = "pi_x"),
+      // A harness id may hold digits and hyphens, a session key's prefix letters only: such a session cannot attach.
+      "claude-code:a1" -> agent.copy(harness = "claude-code"), "pi2:a1" -> agent.copy(harness = "pi2"),
       "pi:" -> agent.copy(sessionId = ""), ("pi:" + "s" * 129) -> agent.copy(sessionId = "s" * 129), "pi:a 1" -> agent.copy(sessionId = "a 1"),
       "pi:a1" -> agent.copy(username = "u" * 65), "pi:a1" -> agent.copy(username = "al ice"), "pi:a1" -> agent.copy(username = "alice/root"),
       "pi:a1" -> agent.copy(hostname = "h" * 254), "pi:a1" -> agent.copy(hostname = "host_1"), "pi:a1" -> agent.copy(hostname = "host name"),

@@ -73,12 +73,11 @@ object MemoryChatStore {
       update(existingParticipant(id).copy(nick = nick, agent = agent, about = about, accept = accept, activity = activity,
         lastSeenAt = Some(seenAt), state = ParticipantState.Active, leftAt = None))
     def leave(id: Long, at: Instant): Unit = update(existingParticipant(id).copy(state = ParticipantState.Left, leftAt = Some(at)))
-    def seen(id: Long, after: Int, at: Instant, activity: Activity): Boolean = state.participants.get(id).filter(_.active) match {
-      case None => false
-      case Some(participant) =>
-        val acknowledged = participant.ackedSeq.max(after.min(existingRoom(participant.room).lastSeq))
-        update(participant.copy(ackedSeq = acknowledged, lastSeenAt = Some(at), activity = activity))
-        true
+    def seen(id: Long, after: Int, at: Instant, activity: Activity): Option[Participant] = state.participants.get(id).filter(_.active).map { participant =>
+      val acknowledged = participant.ackedSeq.max(after.min(existingRoom(participant.room).lastSeq))
+      val recorded = participant.copy(ackedSeq = acknowledged, lastSeenAt = Some(at), activity = activity)
+      update(recorded)
+      recorded
     }
 
     def message(room: String, seq: Int): Option[Message] = stored(room).get(seq).map(_.message)
@@ -101,9 +100,12 @@ object MemoryChatStore {
       val visible = stored(found.id).valuesIterator.map(_.message).filter(m => m.seq > after && m.deliverableTo(participant)).toVector
       Pending(found.lastSeq, visible.takeRight(limit), (visible.size - limit).max(0))
     }
-    def history(room: String, owner: Option[String], before: Option[Int], limit: Int): Vector[Message] =
-      stored(room).valuesIterator.map(_.message)
-        .filter(m => before.forall(m.seq < _) && owner.forall(m.visibleToAccount)).toVector.takeRight(limit)
+    private def readable(id: String, owner: Option[String]): Option[Room] =
+      room(id).filter(found => owner.forall(account => state.participants.values.exists(p => p.room == found.id && p.owner == account)))
+    def history(room: String, owner: Option[String], before: Option[Int], limit: Int): Option[Vector[Message]] = readable(room, owner).map { found =>
+      stored(found.id).valuesIterator.map(_.message).filter(m => before.forall(m.seq < _) && owner.forall(m.visibleToAccount)).toVector.takeRight(limit)
+    }
+    def roster(room: String, owner: Option[String]): Option[(Room, Vector[Participant])] = readable(room, owner).map(found => found -> participants(found.id))
 
     def expire(room: String, cutoff: Instant): Expired = {
       val (old, kept) = stored(room).partition { case (_, s) => s.message.createdAt.isBefore(cutoff) }

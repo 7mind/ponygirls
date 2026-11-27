@@ -143,7 +143,7 @@ final class HttpSuite extends ChatSuite {
     conflict <- routes.attach(Accounts.Alice, "pi:a2", "api")
     _ = assertFailure(conflict, 409, "conflict")
     invalid <- routes.post(Accounts.Alice, "pi:a1", "to nobody", to = List("carol/worker"))
-    _ = assertEquals(assertFailure(invalid, 400, "invalid").message, "no active participant carol/worker; active: bob/reviewer")
+    _ = assertEquals(assertFailure(invalid, 400, "invalid").message, "no active participant carol/worker; active: alice/api, bob/reviewer")
     first <- routes.post(Accounts.Alice, "pi:a1", "one")
     _ = assertEquals(first.status, 200)
     _ <- routes.world.time.advance(12500.millis)
