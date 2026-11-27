@@ -621,7 +621,7 @@ in
         through the sandbox process's argv: yolo composes one mode-0600 file,
         sources it through the shared in-sandbox entrypoint before exec, and
         removes it on exit. Unreadable files are skipped with a warning. Values
-        are single-line API tokens; use
+        are single-line API tokens (a value with a newline stops the launch); use
         {option}`smind.hm.dev.llm.llmSshKeyPath` for multi-line key files.
       '';
     };
@@ -647,13 +647,19 @@ in
 
         yolo (also with --cowboy-ride) captures NAME and NAME_FILE of every
         registration and removes them from its own environment before it
-        runs anything else, so they reach no host-side child; shell tracing is
-        off for such a launch, also when inherited. A base name registered
-        twice (as NAME and NAME_FILE) is refused, and so is setting a
-        registered NAME or NAME_FILE through `yolo --env`, `sessionVariables`
-        or `secretSessionVariables`: set them in yolo's environment instead.
-        A failure to stage a credential stops the launch before any tool
-        starts; the staged files are removed on every exit, signals included.
+        runs anything else, so they reach no host-side child; the token files
+        are read after the host pre-start hooks, so a hook may create them.
+        Shell tracing and allexport, set or inherited, are suspended around the
+        statements that expand a credential. A base name registered twice (as
+        NAME and NAME_FILE) is refused, and so is setting a registered NAME or
+        NAME_FILE through `yolo --env`, `sessionVariables` or
+        `secretSessionVariables`: set them in yolo's environment instead. A
+        fallback path with a newline fails evaluation. A failure to stage a
+        credential stops the launch before any tool starts; the staged files
+        are removed on every exit, signals included. On Linux the staging
+        directory (XDG_RUNTIME_DIR, else /tmp) must not contain a comma nor lie
+        inside a directory the sandbox can write, and the staged files are
+        bound after every other bind.
 
         Keys ending in _TOKEN normalize to a literal token in the private
         composed environment file. Keys ending in _TOKEN_FILE preserve file
