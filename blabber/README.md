@@ -40,7 +40,8 @@ nix develop .#backend --command blabber/scripts/pilot-server.sh run ~/blabber-pi
   unless it runs, runs `migrate`, then `serve` in the foreground. `TERM` or `INT` ends the server (exit 0) and stops
   the PostgreSQL process this `run` launched, its own child: a cluster that ran before, or was restarted at any
   time after the launch, keeps running. Standard output carries `blabber: ready` and one JSON line per request (route,
-  status, duration, user id and token id; never a credential or a message body).
+  status, duration, and the user id and token id of a request that succeeded; a refused request, 499 included, is
+  logged without them; never a credential or a message body).
 - The server speaks plain HTTP. For anyone not on the same host, put TLS in front of it.
 - The backend shell provides everything the script uses (PostgreSQL, Java, sbt, python3, `flock`, `setsid`); the
   JSON edits of `config.json` are done by its python3. Nothing from a personal profile is needed.
