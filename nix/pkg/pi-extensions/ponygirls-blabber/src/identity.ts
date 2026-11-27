@@ -137,14 +137,14 @@ export function agentSummaryParts(agent: AgentInfo): string[] {
   return sections;
 }
 
-/** The roster columns between handle and presence: harness, `username@hostname`, `model (effort)`, `session <last 8>`. */
+/** The roster columns between handle and presence: harness, `username@hostname`, `model (effort)`, `session <whole id>`. */
 export function rosterAgentColumns(agent: AgentInfo): string[] {
   const parts = agentParts(agent);
   const columns = [parts.harness];
   if (parts.location !== null) columns.push(parts.location);
   if (parts.model !== null) columns.push(`${parts.model}${parts.effort === null ? "" : ` (${parts.effort})`}`);
   else if (parts.effort !== null) columns.push(`(${parts.effort})`);
-  columns.push(`session ${shortSession(parts.session)}`);
+  columns.push(`session ${parts.session}`);
   return columns;
 }
 

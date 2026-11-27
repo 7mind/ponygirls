@@ -63,7 +63,7 @@ final class HttpSuite extends ChatSuite {
   check("a conversation over the wire: attach, post, pull, history, roster, rooms, detach") { routes => for {
     attached <- routes.attach(Accounts.Alice, "pi:a1", "api", topic = Some("release 12")).map(_.as(api.AttachResult.codecJson))
     _ = assertEquals(attached.room, api.RoomInfo("deploy-sync", "release 12", 30, 1, "alice", "2026-11-26T18:40:00Z"))
-    _ = assertEquals(attached.participant, api.Participant("alice/api", "alice", "api", api.ParticipantKind.Human, Routes.agent("pi:a1"), "", api.Presence.Online, api.Activity.Unknown,
+    _ = assertEquals(attached.participant, api.Participant("alice/api", "alice", "api", api.ParticipantKind.Agent, Routes.agent("pi:a1"), "", api.Presence.Online, api.Activity.Unknown,
       api.Accept.Room, Some("2026-11-26T18:40:00Z"), 1))
     _ = assertEquals((attached.cursor, attached.roster), (1, List(attached.participant)))
     joined <- routes.attach(Accounts.Bob, "pi:b1", "reviewer", accept = api.Accept.Own).map(_.as(api.AttachResult.codecJson))

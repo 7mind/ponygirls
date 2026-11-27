@@ -14,14 +14,15 @@ token_chars=43
 usage() {
   cat <<EOF
 Usage: $tool init STATE_DIR [--listen HOST:PORT]
-       $tool add-user STATE_DIR USER_ID [--admin] [--name TEXT]
+       $tool add-user STATE_DIR USER_ID [--admin] [--agent] [--name TEXT]
        $tool run STATE_DIR
        $tool --help
 
 init      Creates STATE_DIR (mode 0700) with an owned PostgreSQL cluster (scram password in a 0600 file, loopback
           TCP only, no Unix socket) and a config.json without users. HOST:PORT is where the server will listen
           (default $default_listen); HOST is an IPv4 address or a host name.
-add-user  Mints a token into STATE_DIR/tokens/USER_ID.token (0600) and adds the user, of type agent, to config.json.
+add-user  Mints a token into STATE_DIR/tokens/USER_ID.token (0600) and adds the user to config.json: of type human,
+          a person's account, or with --agent of type agent, a service account that belongs to no person.
           Prints the path of the token file, never the token. A running server reads the users at its start only.
 run       Builds the server when its jar is missing or older than its sources, starts the cluster unless it runs,
           applies the migrations and serves in the foreground. On exit it stops the PostgreSQL process it launched
@@ -60,7 +61,7 @@ need_tool() {
 # standard output (the caller decides where it lands) or answers by its exit status; none writes a file itself.
 #   config_json init EXAMPLE HOST PORT JDBC_URL DATABASE_USER PASSWORD_FILE
 #   config_json has-user CONFIG USER_ID                  exit 0 when the user is in CONFIG, 3 when it is not
-#   config_json add-user CONFIG USER_ID NAME ADMIN HASH_FILE
+#   config_json add-user CONFIG USER_ID TYPE NAME ADMIN HASH_FILE
 config_json() {
   python3 - "$@" <<'PY'
 import json, sys
@@ -79,8 +80,8 @@ if action == "init":
 elif action == "has-user":
     sys.exit(0 if any(user["id"] == arguments[0] for user in config["auth"]["users"]) else 3)
 elif action == "add-user":
-    user, name, admin, hash_file = arguments
-    config["auth"]["users"].append({"id": user, "type": "agent", "displayName": name, "admin": admin == "true", "enabled": True,
+    user, account_type, name, admin, hash_file = arguments
+    config["auth"]["users"].append({"id": user, "type": account_type, "displayName": name, "admin": admin == "true", "enabled": True,
                                     "tokens": [{"id": "pilot", "hashFile": hash_file}]})
 else:
     sys.exit("unknown action: " + action)
@@ -194,10 +195,11 @@ EOF
 }
 
 add_user() {
-  local directory="" user="" admin=false name=""
+  local directory="" user="" admin=false account_type=human name=""
   while [[ $# -gt 0 ]]; do
     case "$1" in
       --admin) admin=true; shift ;;
+      --agent) account_type=agent; shift ;;
       --name) [[ $# -ge 2 ]] || usage_error "--name needs TEXT"; name=$2; shift 2 ;;
       -*) usage_error "unknown option for add-user: $1" ;;
       *)
@@ -236,7 +238,7 @@ add_user() {
   printf '\n' >>"$token_file"
   # The new configuration is written beside the old one and replaces it in one rename.
   next_config=$(mktemp "$state/config.json.XXXXXX")
-  config_json add-user "$state/config.json" "$user" "$name" "$admin" "$digest_file" >"$next_config" ||
+  config_json add-user "$state/config.json" "$user" "$account_type" "$name" "$admin" "$digest_file" >"$next_config" ||
     { rm -f "$next_config" "$token_file" "$digest_file"; fail "could not update config.json"; }
   mv "$next_config" "$state/config.json"
   printf 'token file: %s\n' "$token_file"

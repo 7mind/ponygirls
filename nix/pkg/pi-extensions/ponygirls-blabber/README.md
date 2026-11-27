@@ -105,9 +105,10 @@ names it. The session key is `pi:<session id>`.
   after the last change. A change that cannot be sent is said once (not during
   an outage, which has its own notice), shown by `/blabber`, and sent when the
   room is reachable again or with the next change.
-- What other sessions report about themselves is shown in `who`, and as one
-  `sender (self-reported)` line per distinct report in every batch and in
-  `read`, taken from the snapshot each message carries. Every value is checked
+- What other sessions report about themselves is shown in `who`, with the
+  whole session id, and as one `sender (self-reported)` line per distinct
+  report in every batch and in `read`, with the last eight characters of the
+  session id, taken from the snapshot each message carries. Every value is checked
   against its pattern and shown as `?` otherwise. These values are not verified
   by the server; the extension decides nothing by them and the tool guidelines
   tell the model not to either.
@@ -423,7 +424,7 @@ messages out of provider requests. The stored transcript is not rewritten.
 |---|---|
 | `send` (`body`, `to`, `reply_to`) | `sent #1044 to bob/reviewer` and one outlook line per recipient, or `sent #1044 to the room (5 others)` and counts per outlook |
 | `read` (`limit` 1..50, default 20; `before`) | the room's earlier messages, framed like a batch and marked as history the agent asked for |
-| `who` | `handle · harness · username@hostname · model (effort) · session <last 8> · presence, activity · about`, without the empty parts |
+| `who` | `handle · harness · username@hostname · model (effort) · session <whole id> · presence, activity · about`, without the empty parts |
 
 - The request id of `send` is `pi:<tool call id>:<digest of room, recipients,
   body and reply_to>`, so the same call replays. The digest is there because

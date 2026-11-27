@@ -87,11 +87,22 @@ done
 wait
 check "exactly one of eight concurrent add-user calls for one id succeeds" equals "$(cat "$work"/same.*.status | sort | uniq -c | tr -s ' ' | tr '\n' ';')" " 1 0; 7 1;"
 check "the id is in the configuration once" equals "$(config "$state/config.json" 'sum(u["id"] == "same" for u in c["auth"]["users"])')" 1
+check "an account is of type human by default" equals "$(config "$state/config.json" '[(u["type"], u["displayName"], u["admin"]) for u in c["auth"]["users"] if u["id"] == "same"]')" '[["human","same",false]]'
 check "its digest is the digest of its token" equals "$(head -c 43 "$state/tokens/same.token" | sha256sum | cut -d' ' -f1)" "$(cat "$state/tokens/same.sha256")"
 check "add-user prints the path of the token file and not the token" equals "$("$tool" add-user "$state" printed --admin --name 'Printed "user" ü' | head -1)" "token file: $state/tokens/printed.token"
 check "the added user is as given" equals "$(config "$state/config.json" '[u for u in c["auth"]["users"] if u["id"] == "printed"]')" \
-  "[{\"id\":\"printed\",\"type\":\"agent\",\"displayName\":\"Printed \\\"user\\\" \\u00fc\",\"admin\":true,\"enabled\":true,\"tokens\":[{\"id\":\"pilot\",\"hashFile\":\"$state/tokens/printed.sha256\"}]}]"
+  "[{\"id\":\"printed\",\"type\":\"human\",\"displayName\":\"Printed \\\"user\\\" \\u00fc\",\"admin\":true,\"enabled\":true,\"tokens\":[{\"id\":\"pilot\",\"hashFile\":\"$state/tokens/printed.sha256\"}]}]"
 check "adding it again is refused" equals "$(status_of "$tool" add-user "$state" printed)" 1
+"$tool" add-user "$state" robot --agent >/dev/null
+check "--agent adds a service account of type agent" equals "$(config "$state/config.json" '[(u["type"], u["displayName"], u["admin"]) for u in c["auth"]["users"] if u["id"] == "robot"]')" '[["agent","robot",false]]'
+"$tool" add-user "$state" service --name "Build service" --agent --admin >/dev/null
+check "--agent goes with --admin and --name" equals "$(config "$state/config.json" '[(u["type"], u["displayName"], u["admin"]) for u in c["auth"]["users"] if u["id"] == "service"]')" '[["agent","Build service",true]]'
+before_unknown=$(sha256sum <"$state/config.json")
+check "an unknown option of add-user is a usage error" equals "$("$tool" add-user "$state" unknown --agnet 2>&1 >/dev/null; printf 'status %s' "$?")" "pilot-server.sh: unknown option for add-user: --agnet
+Try 'pilot-server.sh --help'.
+status 2"
+check "a refused add-user leaves the configuration alone" equals "$(sha256sum <"$state/config.json")" "$before_unknown"
+check "a refused add-user mints no token" equals "$(find "$state/tokens" -name 'unknown.*' | wc -l)" 0
 
 # Eight concurrent add-user calls for different ids: every user is in the configuration with a working token.
 for n in 1 2 3 4 5 6 7 8; do
@@ -99,7 +110,7 @@ for n in 1 2 3 4 5 6 7 8; do
 done
 wait
 check "all eight concurrent add-user calls for different ids succeed" equals "$(cat "$work"/user.*.status | sort -u)" 0
-check "all ten users are in the configuration" equals "$(config "$state/config.json" 'sorted(u["id"] for u in c["auth"]["users"])')" '["printed","same","user1","user2","user3","user4","user5","user6","user7","user8"]'
+check "all twelve users are in the configuration" equals "$(config "$state/config.json" 'sorted(u["id"] for u in c["auth"]["users"])')" '["printed","robot","same","service","user1","user2","user3","user4","user5","user6","user7","user8"]'
 for n in 1 2 3 4 5 6 7 8; do
   check "user$n: the configured digest file holds the digest of its token" equals \
     "$(cat "$(python3 -c 'import json, sys; print(next(u["tokens"][0]["hashFile"] for u in json.load(open(sys.argv[1]))["auth"]["users"] if u["id"] == sys.argv[2]))' "$state/config.json" "user$n")")" \

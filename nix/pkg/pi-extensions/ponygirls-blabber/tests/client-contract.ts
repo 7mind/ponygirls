@@ -21,6 +21,7 @@ import { DetachRequest } from "@ponygirls/blabber-api/blabber/api/DetachRequest.
 import { HistoryRequest } from "@ponygirls/blabber-api/blabber/api/HistoryRequest.js";
 import { MessageKind } from "@ponygirls/blabber-api/blabber/api/MessageKind.js";
 import { Outlook } from "@ponygirls/blabber-api/blabber/api/Outlook.js";
+import { ParticipantKind } from "@ponygirls/blabber-api/blabber/api/ParticipantKind.js";
 import { PostRequest } from "@ponygirls/blabber-api/blabber/api/PostRequest.js";
 import type { PostResult } from "@ponygirls/blabber-api/blabber/api/PostResult.js";
 import { Presence } from "@ponygirls/blabber-api/blabber/api/Presence.js";
@@ -123,6 +124,14 @@ export function blabberClientContract(label: string, open: () => Promise<Contrac
     assert.equal(bob.attached.cursor, first.seq, "the cursor of a new participant is the head at that time");
     assert.deepEqual((await poll(bob, room, bob.attached.cursor, 20, Activity.Idle)).messages, []);
     assert.deepEqual(bob.attached.roster.map((participant) => participant.handle).sort(), [alice.handle, bob.handle].sort());
+  });
+
+  scenario("a participant created by attach is of kind agent, whatever its account's type", async (world, room) => {
+    const alice = await join(world, "first", room, "worker", Accept.Room);
+    assert.equal(alice.attached.participant.kind, ParticipantKind.Agent);
+    assert.equal(alice.attached.roster.find((participant) => participant.handle === alice.handle)?.kind, ParticipantKind.Agent);
+    const roster = await alice.client.roster(new RosterRequest(room), never);
+    assert.equal(roster.participants.find((participant) => participant.handle === alice.handle)?.kind, ParticipantKind.Agent);
   });
 
   scenario("a room message gets the next sequence number and reaches every other participant, not its sender", async (world, room) => {

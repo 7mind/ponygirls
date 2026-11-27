@@ -1,6 +1,6 @@
 package blabber.auth
 
-import blabber.domain.{ConfigFault, Fault, FaultCode, ParticipantKind, Principal}
+import blabber.domain.{AccountType, ConfigFault, Fault, FaultCode, Principal}
 import blabber.support.Credentials
 import java.util.HexFormat
 
@@ -9,10 +9,10 @@ final class AuthSuite extends munit.FunSuite {
   private val aliceToken = credentials.token()
   private val secondToken = credentials.token()
   private val disabledToken = credentials.token()
-  private def user(id: String, tokens: Vector[TokenConfig], enabled: Boolean = true, admin: Boolean = false, kind: ParticipantKind = ParticipantKind.Agent, name: String = "A user"): UserConfig =
-    UserConfig(id, kind, name, admin, enabled, tokens)
+  private def user(id: String, tokens: Vector[TokenConfig], enabled: Boolean = true, admin: Boolean = false, accountType: AccountType = AccountType.Agent, name: String = "A user"): UserConfig =
+    UserConfig(id, accountType, name, admin, enabled, tokens)
   private lazy val auth = Auth.load(AuthConfig(Vector(
-    user("alice", Vector(credentials.tokenConfig("laptop", aliceToken), credentials.tokenConfig("desktop", secondToken)), kind = ParticipantKind.Human, name = "Alice"),
+    user("alice", Vector(credentials.tokenConfig("laptop", aliceToken), credentials.tokenConfig("desktop", secondToken)), accountType = AccountType.Human, name = "Alice"),
     user("mallory", Vector(credentials.tokenConfig("old", disabledToken)), enabled = false),
     user("root", Vector.empty, admin = true))))
 
@@ -40,7 +40,7 @@ final class AuthSuite extends munit.FunSuite {
   }
 
   test("a bearer token of an enabled user authenticates as that user, with the id of the token") {
-    assertEquals(auth.authenticate(Vector("Bearer " + aliceToken)), Principal("alice", ParticipantKind.Human, "Alice", admin = false, "laptop"))
+    assertEquals(auth.authenticate(Vector("Bearer " + aliceToken)), Principal("alice", AccountType.Human, "Alice", admin = false, "laptop"))
     assertEquals(auth.authenticate(Vector("bearer " + secondToken)).tokenId, "desktop")
   }
 

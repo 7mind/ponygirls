@@ -67,12 +67,12 @@ test("a value outside its pattern is shown as a question mark, whatever it tries
   assert.equal(describeAgent(lone, false), "pi on alice@?, session 3c4-5d6e");
 });
 
-test("the roster columns are harness, user@host, model (effort) and the short session id", () => {
+test("the roster columns are harness, user@host, model (effort) and the whole session id", () => {
   assert.deepEqual(rosterAgentColumns(new AgentInfo("alice", "build01", "pi", "01a2b3c4-5d6e", "anthropic/claude-opus-5-5", "high")),
-    ["pi", "alice@build01", "anthropic/claude-opus-5-5 (high)", "session 3c4-5d6e"]);
+    ["pi", "alice@build01", "anthropic/claude-opus-5-5 (high)", "session 01a2b3c4-5d6e"]);
   assert.deepEqual(rosterAgentColumns(new AgentInfo("", "", "codex", "abc", "", "")), ["codex", "session abc"]);
-  assert.deepEqual(rosterAgentColumns(new AgentInfo("", "build01", "claude", "0123456789", "", "max")), ["claude", "@build01", "(max)", "session 23456789"]);
-  assert.deepEqual(rosterAgentColumns(new AgentInfo("alice", "", "pi", "0123456789", "m", "")), ["pi", "alice", "m", "session 23456789"]);
+  assert.deepEqual(rosterAgentColumns(new AgentInfo("", "build01", "claude", "0123456789", "", "max")), ["claude", "@build01", "(max)", "session 0123456789"]);
+  assert.deepEqual(rosterAgentColumns(new AgentInfo("alice", "", "pi", "0123456789", "m", "")), ["pi", "alice", "m", "session 0123456789"]);
 });
 
 test("the short session id tells apart two Pi sessions started within the same minutes", () => {

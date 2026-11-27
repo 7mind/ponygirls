@@ -1,6 +1,6 @@
 package blabber.auth
 
-import blabber.domain.{ConfigFault, Fault, ParticipantKind, Principal, Syntax}
+import blabber.domain.{AccountType, ConfigFault, Fault, Principal, Syntax}
 import java.nio.charset.StandardCharsets
 import java.nio.file.Path
 import ponygirls.runtime.{BoundedSecretFile, RuntimeFailure}
@@ -8,7 +8,7 @@ import java.security.MessageDigest
 import java.util.Base64
 
 final case class TokenConfig(id: String, hashFile: String)
-final case class UserConfig(id: String, kind: ParticipantKind, displayName: String, admin: Boolean, enabled: Boolean, tokens: Vector[TokenConfig])
+final case class UserConfig(id: String, accountType: AccountType, displayName: String, admin: Boolean, enabled: Boolean, tokens: Vector[TokenConfig])
 final case class AuthConfig(users: Vector[UserConfig])
 
 /** The token codec of `haystack.auth.Tokens`: a token is the unpadded base64url form of 32 random bytes (43
@@ -67,6 +67,6 @@ object Auth {
     }
     val all = config.users.flatMap(user => user.tokens.map(token => (Tokens.readDigest(token.hashFile), user, token.id)))
     unique(all.map((digest, _, _) => java.util.HexFormat.of().formatHex(digest)), "token")
-    new Auth(all.collect { case (digest, user, tokenId) if user.enabled => digest -> Principal(user.id, user.kind, user.displayName, user.admin, tokenId) })
+    new Auth(all.collect { case (digest, user, tokenId) if user.enabled => digest -> Principal(user.id, user.accountType, user.displayName, user.admin, tokenId) })
   }
 }

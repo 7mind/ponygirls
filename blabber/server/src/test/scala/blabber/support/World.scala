@@ -13,10 +13,10 @@ import scala.concurrent.duration.*
 
 object Fixtures {
   val Start: Instant = Instant.parse("2026-11-26T18:40:00Z")
-  val Alice: Principal = Principal("alice", ParticipantKind.Human, "Alice", admin = false, "laptop")
-  val Bob: Principal = Principal("bob", ParticipantKind.Agent, "Bob", admin = false, "t1")
-  val Carol: Principal = Principal("carol", ParticipantKind.Agent, "Carol", admin = false, "t1")
-  val Root: Principal = Principal("root", ParticipantKind.Human, "Root", admin = true, "t1")
+  val Alice: Principal = Principal("alice", AccountType.Human, "Alice", admin = false, "laptop")
+  val Bob: Principal = Principal("bob", AccountType.Agent, "Bob", admin = false, "t1")
+  val Carol: Principal = Principal("carol", AccountType.Agent, "Carol", admin = false, "t1")
+  val Root: Principal = Principal("root", AccountType.Human, "Root", admin = true, "t1")
   /** The values of `blabber/docs/config.example.json`; a test of one limit lowers that limit. */
   val limits: Limits = Limits(8192, 16, 64, 20, 60.seconds, 25.seconds, 50, 100)
   val PresenceWindow: FiniteDuration = 60.seconds
