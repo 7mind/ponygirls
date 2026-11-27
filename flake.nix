@@ -1450,6 +1450,9 @@
               inherit (checks) manure manure-backend manure-native manure-client manure-config manure-direct-jni
                 manure-posix-acceptance manure-nixos-eval manure-hm-eval shared-jvm account-web-browser;
             };
+            blabber = {
+              inherit (checks) blabber-jvm ponygirls-blabber shared-jvm account-web-browser;
+            };
             crossService = {
               inherit (checks) shared-services-modules service-accounts service-cli-hm shared-postgres shared-postgres-modules
                 provider-credential-transports agentic-services-credentials agentic-services-hm-eval runtime-token oci-images
@@ -1459,7 +1462,8 @@
             verify-chronicle = pkgs.linkFarm "verify-chronicle" chronicle;
             verify-haystack = pkgs.linkFarm "verify-haystack" haystack;
             verify-manure = pkgs.linkFarm "verify-manure" manure;
-            verify-all = pkgs.linkFarm "verify-all" (chronicle // haystack // manure // crossService);
+            verify-blabber = pkgs.linkFarm "verify-blabber" blabber;
+            verify-all = pkgs.linkFarm "verify-all" (chronicle // haystack // manure // blabber // crossService);
             onDemand = {
               manure-vm = import ./nix/tests/manure-vm.nix {
                 inherit pkgs nixpkgs;
