@@ -144,7 +144,8 @@ interface Member {
   activity: Activity;
   /** Epoch milliseconds. A person is seen only by a heartbeat of the live socket, which this service has not. */
   lastSeenAt: number | undefined;
-  /** When the participant became active the last time: the absence sweep's reference for a person never seen. */
+  /** The time of the participant's latest attach or join, one while it was active included: with `lastSeenAt` the
+   * absence sweep's reference (ruling R22). */
   activeSince: number;
   leftAt: number | undefined;
   /** The acknowledged sequence of an agent; the read mark of a person. */
@@ -623,9 +624,10 @@ export class MemoryBlabber {
       if (!member.active) {
         // A participant that left starts without a reported activity; an active one keeps what its pulls report.
         member.activity = Activity.Unknown;
-        member.activeSince = now;
         member.leftAt = undefined;
       }
+      // Every attach starts the current participation anew, also one of an active participant (ruling R22).
+      member.activeSince = now;
       member.nick = request.nick;
       member.agent = agent;
       member.about = request.about;
@@ -851,10 +853,9 @@ export class MemoryBlabber {
       room.members.push(person);
     } else {
       person = found;
-      if (!person.active) {
-        person.activeSince = now;
-        person.leftAt = undefined;
-      }
+      if (!person.active) person.leftAt = undefined;
+      // Every join starts the current participation anew, also one of a person who is already joined (ruling R22).
+      person.activeSince = now;
       person.about = request.about;
       person.active = true;
     }
@@ -934,9 +935,9 @@ export class MemoryBlabber {
   }
 
   /**
-   * One retention pass (`blabber/README.md`, "Retention"; design section 7.6): an active participant not seen for
-   * longer than its room's retention becomes Left; messages older than the retention and participants that left
-   * before it are deleted. Rooms and their heads are kept.
+   * One retention pass (`blabber/README.md`, "Retention"; design section 7.6): an active participant becomes Left when
+   * the later of its last sight and its latest attach or join is longer than its room's retention ago; messages older
+   * than the retention and participants that left before it are deleted. Rooms and their heads are kept.
    */
   private sweep(): void {
     const now = this.scheduler.now();
