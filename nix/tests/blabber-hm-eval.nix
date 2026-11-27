@@ -4,7 +4,7 @@
 #
 # The build step hands every rendered blabber.json to the extension's own
 # settings parser: what the module accepts, the extension accepts; the
-# endpoints the module refuses here, the extension refuses too.
+# endpoints in `refusedUrls`, the extension refuses too.
 { pkgs, nixpkgs, inputs }:
 let
   lib = nixpkgs.lib;
@@ -92,8 +92,6 @@ let
     { pattern = shape; url = "https://blabber.example:65536"; }
     { pattern = shape; url = "https://999.1.1.1"; }
     { pattern = shape; url = "https://blabber.0x1"; }
-    { pattern = shape; url = "https://xn--a.example"; }
-    { pattern = shape; url = "https://blabber.XN--a.example"; }
     { pattern = shape; url = "https://blabber.example/a b"; }
     { pattern = shape; url = "https://blabber.example/a\\b"; }
     { pattern = shape; url = "https://blabber.example/ü"; }
@@ -101,6 +99,9 @@ let
     { pattern = shape; url = "https://blabber.example/${lib.concatStrings (lib.replicate 2030 "a")}"; }
   ];
   refused = map (c: { inherit (c) pattern; config = enabled { inherit (c) url; }; }) refusedUrls;
+  # Refused by the module's narrower grammar only: the URL parser of the
+  # extension's Node accepts these, others refuse invalid IDNA labels.
+  refusedByModuleOnly = map (url: enabled { inherit url; }) [ "https://xn--a.example" "https://blabber.XN--a.example" ];
 
   absoluteOutsideStore = ".*tokenFile must be an absolute runtime file path outside /nix/store.*";
   normalForm = ".*tokenFile must be in normal form.*";
@@ -181,6 +182,7 @@ assert builtins.fromJSON (rendered (builtins.elemAt accepted 4)) == {
 };
 assert lib.all (c: failures c == [ ]) accepted;
 assert lib.all (c: refusedWith ".*${c.pattern}.*" c.config) refused;
+assert lib.all (refusedWith ".*${shape}.*") refusedByModuleOnly;
 assert lib.all (c: refusedWith c.pattern c.config) refusedByTokenFile;
 assert refusedWith ".*piSharedAssets.*blabber[.]json.*no endpoint.*" withoutSharedFile;
 assert failures withSharedFile == [ ];
