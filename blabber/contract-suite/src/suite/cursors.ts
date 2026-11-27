@@ -217,7 +217,7 @@ export function historyCursorCases(scenario: Scenario): void {
     await refusedWith(FAILURE_CODE.invalid, alice.client.history(new HistoryRequest(room, one.seq + 1, one.seq - 1, 10, false), never));
   });
 
-  scenario("an account whose participants have all left stays a member: it reads the history, also what was posted later, and keeps the room in its list", [], async (world, room) => {
+  scenario("an account whose participants have all left stays a member: it reads the history, also what was posted later, and keeps the room in its list", ["browsers"], async (world, room) => {
     const alice = await agent(world, "first", room, "worker");
     const bob = await agent(world, "second", room, "reviewer");
     const person = await signIn(world, "second");

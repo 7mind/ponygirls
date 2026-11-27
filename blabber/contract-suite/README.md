@@ -32,6 +32,7 @@ are registered only for a profile that has it; they are not skipped, they do not
 | `searchBuilt` | The search unit is built in the service | The search admission cases (ruling R7) |
 | `rawHttp` (`world.wire`) | Raw HTTP access to the service | The wire cases: credential-free routes, the version header, credentials and the actor header, the kind of credential per route, exact request encoding, unknown routes |
 | `setsHeads` (`world.heads`) | The world can move a room's head | Sequence exhaustion |
+| `browsers` (`world.browser()`, `wire.session`) | The world can sign people in: browser sessions of a person and of an administrator | Every case that uses a browser session: people, the room list of a person, archive, an administrator's reads and removals, search admission, and the wire cases of a browser session |
 | `liveSocket` | The service has the live socket | Nothing yet (unit U9) |
 
 Without `controlsTime` and `observesPulls`, the long-poll case asserts only what holds in either order of arrival:

@@ -25,7 +25,7 @@ const ARMING_TURNS = 10_000;
 
 export function memoryProfile(othersDirect: OthersDirectPolicy): WorldProfile {
   return {
-    controlsTime: true, observesPulls: true, othersDirect, searchBuilt: true, liveSocket: false, rawHttp: false, setsHeads: true,
+    controlsTime: true, observesPulls: true, othersDirect, searchBuilt: true, liveSocket: false, rawHttp: false, setsHeads: true, browsers: true,
     limits: PRODUCTION_LIMITS,
   };
 }
