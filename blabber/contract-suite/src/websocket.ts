@@ -133,6 +133,7 @@ export class RawLiveSocket implements LiveWire {
   received = 0;
   private readonly tcp: Socket;
   private ended = false;
+  private ending = false;
 
   constructor(tcp: Socket, rest: Buffer, quiet: ((socket: RawLiveSocket) => () => boolean) | null) {
     this.tcp = tcp;
@@ -176,6 +177,12 @@ export class RawLiveSocket implements LiveWire {
     this.write({ final, opcode: OPCODE.text, payload: Buffer.from(text, "utf8") });
   }
 
+  burst(texts: readonly string[]): void {
+    if (this.tcp.destroyed || this.tcp.writableEnded) return;
+    this.sent += texts.length;
+    this.tcp.write(Buffer.concat(texts.map((text) => encodeFrame({ final: true, opcode: OPCODE.text, payload: Buffer.from(text, "utf8") }, true))));
+  }
+
   binary(): void {
     this.write({ final: true, opcode: OPCODE.binary, payload: Buffer.from([1]) });
   }
@@ -192,9 +199,15 @@ export class RawLiveSocket implements LiveWire {
     this.write({ final: true, opcode: OPCODE.close, payload: closePayload(code, "") });
   }
 
-  /** Ends the TCP connection. */
+  /** Ends the TCP connection from this side. */
   end(): void {
+    this.ending = true;
     this.tcp.end();
+  }
+
+  /** Whether this side has ended the connection (or answered the server's close by ending it). */
+  get endedHere(): boolean {
+    return this.ending;
   }
 }
 
@@ -242,7 +255,10 @@ export function requestLive(origin: string, method: "GET" | "POST", path: string
     let raw = Buffer.alloc(0);
     let head: Head | null = null;
     const finish = (): void => {
-      if (head === null) return;
+      if (head === null) {
+        reject(new Error(`the connection ended before a complete response header (${raw.length} bytes received)`));
+        return;
+      }
       const body = head.headers.get("transfer-encoding")?.[0]?.toLowerCase() === "chunked" ? dechunk(head.rest) : head.rest;
       const text = body.toString("utf8");
       let failure: Failure | null = null;
@@ -283,6 +299,7 @@ export function requestLive(origin: string, method: "GET" | "POST", path: string
     };
     tcp.on("data", onData);
     tcp.on("end", finish);
+    tcp.on("close", () => { if (head === null) finish(); });
     tcp.on("error", reject);
     tcp.on("connect", () => {
       const lines = [`${method} ${path} HTTP/1.1`, `Host: ${url.host}`, ...headers.map(([name, value]) => `${name}: ${value}`)];

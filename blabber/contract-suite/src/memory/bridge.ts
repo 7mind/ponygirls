@@ -23,7 +23,9 @@ import type { LiveCaller } from "./live.ts";
 import type { ServiceLimits } from "../limits.ts";
 import type { Credential, MemoryBlabber } from "./service.ts";
 
-const BEARER = "Bearer ";
+/** The scheme of a bearer token, matched without regard to case (as the server's `Auth.authenticate`). */
+const BEARER = /^bearer /i;
+const BEARER_LENGTH = "Bearer ".length;
 const MS_PER_SECOND = 1000;
 /** The largest request, as the pilot bounds it (`Http.maxRequestBytes`): a post whose every body byte is escaped. */
 const ESCAPED_BYTE = 6;
@@ -97,7 +99,7 @@ function credentialOf(request: IncomingMessage): Credential {
   const authorization = single(request, "Authorization");
   const cookie = sessionCookie(single(request, "Cookie"));
   if (authorization !== undefined && cookie !== undefined) return { kind: "both" };
-  if (authorization !== undefined) return { kind: "bearer", token: authorization.startsWith(BEARER) ? authorization.slice(BEARER.length) : "" };
+  if (authorization !== undefined) return { kind: "bearer", token: BEARER.test(authorization) ? authorization.slice(BEARER_LENGTH) : "" };
   if (cookie !== undefined) return { kind: "cookie", session: cookie, actor: single(request, ACTOR_HEADER) };
   return { kind: "none" };
 }
@@ -143,7 +145,7 @@ function versionChecked(request: IncomingMessage): void {
  */
 function liveAdmission(service: MemoryBlabber, request: IncomingMessage, origins: readonly string[]): LiveCaller | null {
   versionChecked(request);
-  const caller = service.liveCaller(credentialOf(request));
+  const caller = service.liveCaller(liveCredential(request));
   const origin = request.headersDistinct.origin;
   if (origin === undefined || origin.length !== 1 || !origins.includes(origin[0]!)) throw forbidden("the live socket needs the service's own origin");
   const connection = (request.headersDistinct.connection ?? []).flatMap((value) => value.split(",")).some((value) => value.trim().toLowerCase() === "upgrade");
@@ -153,6 +155,26 @@ function liveAdmission(service: MemoryBlabber, request: IncomingMessage, origins
   const versions = request.headersDistinct["sec-websocket-version"] ?? [];
   if (keys.length !== 1 || !validKey(keys[0]!) || versions.length !== 1 || versions[0] !== "13") throw invalid("invalid websocket handshake");
   return caller;
+}
+
+/**
+ * The credential of an upgrade as the server identifies it today: an `Authorization` header decides alone (exactly one,
+ * with the bearer scheme in any case; anything else is no credential, so the request goes on to the origin and is closed
+ * with 4401), and a cookie counts only without one. A repeated or malformed cookie is no credential either.
+ */
+function liveCredential(request: IncomingMessage): Credential {
+  const authorization = request.headersDistinct.authorization;
+  if (authorization !== undefined) {
+    return authorization.length === 1 && BEARER.test(authorization[0]!) ? { kind: "bearer", token: authorization[0]!.slice(BEARER_LENGTH) } : { kind: "none" };
+  }
+  const cookies = request.headersDistinct.cookie;
+  if (cookies === undefined || cookies.length !== 1) return { kind: "none" };
+  try {
+    const session = sessionCookie(cookies[0]);
+    return session === undefined ? { kind: "none" } : { kind: "cookie", session, actor: undefined };
+  } catch {
+    return { kind: "none" };
+  }
 }
 
 /** A refusal on a connection that asked to switch protocols: the status and the `Failure`, then the connection ends. */
@@ -201,6 +223,12 @@ function serveSocket(service: MemoryBlabber, socket: Duplex, head: Buffer, calle
   };
   socket.on("data", take);
   socket.on("error", () => undefined);
+  // The end of the client's stream without a close frame ends the socket as much as the connection's close does.
+  socket.on("end", () => {
+    traffic.ended = true;
+    endpoint.ended();
+    socket.end();
+  });
   socket.on("close", () => {
     traffic.ended = true;
     endpoint.ended();

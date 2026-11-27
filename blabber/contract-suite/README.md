@@ -43,7 +43,7 @@ are registered only for a profile that has it; they are not skipped, they do not
 | `rawHttp` (`world.wire`) | Raw HTTP access to the service | The wire cases: credential-free routes, the version header, credentials and the actor header, the kind of credential per route, exact request encoding, unknown routes |
 | `setsHeads` (`world.heads`) | The world can move a room's head | Sequence exhaustion |
 | `browsers` (`world.browser()`, `wire.session`) | The world can sign people in: browser sessions of a person and of an administrator | Every case that uses a browser session: people, the room list of a person, archive, an administrator's reads and removals, search admission, and the wire cases of a browser session |
-| `liveSocket` (`ContractBrowser.live`) | The service has the live socket | `suite/live.ts`. With `rawHttp`: the route before a socket exists (a bearer token `forbidden`, the version first, `POST` `not-found`, another origin, none or two `forbidden`), and with `browsers` the rest of it (4401 without a valid credential, `invalid` for no upgrade or a bad handshake, R33; a session needs no actor header). With `browsers`: the pong; a room hint with the head and nothing of the message; coalescing (the last hint of a burst carries the head after it, heads never go back); `rooms` when the list changes; hints after leaving, removal and archive (R32); a reconnect catches up over `history` and `rooms`; the close codes with their causes (1000, 1003, 1007, 1009, 4401 by a sign-in that replaces the session, 1013 beyond the socket limits); a person's presence by its sockets' reports (R31) |
+| `liveSocket` (`ContractBrowser.live`) | The service has the live socket | `suite/live.ts`. With `rawHttp`: the route before a socket exists (a bearer token `forbidden`, the version first, `POST` `not-found`, another origin, none or two `forbidden`), and with `browsers` the rest of it (4401 without a valid credential, `invalid` for no upgrade or a bad handshake, R33; a session needs no actor header; the `Authorization` header decides the credential, its scheme in any case). With `browsers`: the pong; the shape of a room hint (the room and a head, nothing of the message) and reading forward after any hint converges, also after a burst; `rooms` when the list changes and when the account changes (`ContractBrowser.changeAccount`); hints after leaving, removal and archive (R32); a reconnect catches up over `history` and `rooms`; the close codes with their causes (1000, 1003, 1007 including a member given twice, 1009, 4401 by a sign-in that replaces the session or a disabled account, 1013 beyond the socket limits); the end of the transport without a close frame; a person's presence by its sockets' reports (R31). A room member who is no party of a direct message (any world) learns only that its sequence passed, and with a socket only a hint of the room |
 
 Without `controlsTime` and `observesPulls`, the long-poll case asserts only what holds in either order of arrival:
 the message is returned once. A world over the real server declares what it can show; the in-memory worlds declare
@@ -72,9 +72,12 @@ and from production, so that a service reporting defaults fails the `whoami` cas
 limits differ from production too. No case may assume a production value; the in-memory service's production values of
 the live socket are asserted by a case of their own (`tests/memory.test.ts`).
 
-The live cases (`suite/live.ts`) treat frames as hints. They never assert an order between rooms, how many hints a burst
-gives, a frame on connecting, or a hint for a presence report; a pong is the barrier after which a ping's report is
-recorded, and the end of a report by the end of a socket is read after the socket settled. A person is `Online` in a room
+The live cases (`suite/live.ts`) treat frames as hints and rely on nothing more than the contract promises: a hint names a
+room the account may read and a head, and after any hint the client reads over the ordinary routes. They never wait for a
+hint with a particular head, never assert that heads grow, how many hints a burst gives, an order between rooms, a frame
+on connecting, or a hint for a presence report; a case that needs to know which commit a hint answers first takes
+everything owed (`settled`, then `drain`). A pong is the barrier after which a ping's report is recorded, and the end of
+a report by the end of a socket is read after the socket settled. A person is `Online` in a room
 exactly while a socket of its account names the room in its latest ping (R31); a ping naming another room or none, or the
 end of the socket however it ends, ends that socket's report, and the person is `Away` at once when the account's last
 report of the room ends. The in-memory service writes a person's sight at the first ping of a report and then at most once
@@ -98,8 +101,10 @@ type-checks, and gates the JUnit reports of the two legs.
 Against a real server, on demand (not part of a flake check): `nix develop .#backend --command bash
 blabber/contract-suite/tests/run-real.sh` creates a throwaway instance with `blabber/scripts/pilot-server.sh` in a
 temporary directory (loopback, a free port; alice, bob and carol of type human, operator as administrator, ci of type
-agent), runs `tests/real-server.acceptance.ts` with the suite's own HTTP clients, gates the JUnit report and tears the
-instance down. The extension's runner (`nix/pkg/pi-extensions/ponygirls-blabber/tests/run-real.sh`) runs the same suite
+agent), waits for the server's own readiness line (`blabber: ready`, read from its output through a FIFO, with a deadline
+and no polling), runs `tests/real-server.acceptance.ts` with the suite's own HTTP clients, gates the JUnit report and on
+every way out ends only the process it started, by its process id, with a bounded wait; a PostgreSQL that outlives the
+run is reported, left running and its state directory kept. The extension's runner (`nix/pkg/pi-extensions/ponygirls-blabber/tests/run-real.sh`) runs the same suite
 with the extension's HTTP client and a profile of its own, without the live socket.
 
 The session clients (`SessionClient`) predate search and have no search route: a world's token searches through
@@ -109,11 +114,17 @@ limit uses `service`, which no other case searches without a room). The in-memor
 ranks newest first; the server matches stemmed words (PostgreSQL's English text search) and ranks by its index: no case
 asserts an order, a score, or a word that only one of the two would match.
 
-Not covered here, left to the server's own suites: of the live socket, control frames beyond `queuedFrames` or
-`queuedBytes` (the in-memory service has no back-pressure), an outage of the store or the account system (1013; the
-in-memory service has a fixture for it, see "For the dashboard"), a session that stops authenticating without ending
-(noticed at the next frame or heartbeat), a change of an account's role or state (`accountChanged`), a hint pending while
-retention removes the account's last participant, a frame whose declared length exceeds `frameBytes` (the contract is
+The in-memory service's own cases (`tests/memory.test.ts`, not shared): its production values; the bound of the control
+frames (a burst of pings beyond `queuedFrames` or `queuedBytes` before the writer runs closes with 1013); the ping
+parser, which never throws; a demotion while a hint is pending (`rooms`, no hint); hints held back and coalesced on the
+clock (`live.delayHints`) with a client that reads forward after every hint and on its own timer and converges; the
+service's end, which ends its sockets; the fixtures; a request of the live route whose connection ends before a complete
+response header, which fails.
+
+Not covered here, left to the server's own suites: of the live socket, the control frames' bound through a real network
+(it depends on how fast the writer runs, which no world here controls), an outage of the store or the account system
+(1013; the in-memory service has a fixture for it, see "For the dashboard"), a session that stops authenticating without
+ending (noticed at the next frame or heartbeat), a hint pending while retention removes the account's last participant, a frame whose declared length exceeds `frameBytes` (the contract is
 silent; the server and the in-memory service end the connection without a close frame), and a report never withdrawn
 because the server ended; search by meaning (an embedding endpoint), ranking, `pending`, the indexing preference, and an
 administrator's search with `othersDirect` (Q206); a request body with a duplicate member name, which is `invalid`
@@ -141,18 +152,24 @@ The browser units test against the in-memory service behind the bridge, on its m
   browser's clock, and advance both together. A browser answers the server's control pings itself, so its socket survives
   any number of heartbeats as long as the connection's frames are read between them; advance in steps no longer than
   the heartbeat.
-- **Making the server close with each code.** 4401: `service.signOut(session)` (a logout) or `service.signIn(accountId,
-  session)` (a login that replaces it), or an upgrade without a valid cookie; 1013: more sockets than
-  `limits.live.socketsPerSession` in one session or `socketsPerAccount` for one account, or `service.live.outage()`; any
-  code of R30 as if its cause had happened: `service.live.closeSockets(accountId, code)` (a browser cannot send a
-  fragment or leave a heartbeat unanswered, so 1001, 1003, 1007 and 1009 come from this fixture there); 1000 answers the
-  page's own close.
-- **What not to assume.** Frames are hints: a page never takes a fact from a frame. On a `room` hint it reads forward
-  with `history` from its cursor until `next` equals `head`; on `rooms` it reads `whoami` and `rooms`; after every
-  (re)connect it reads both, because nothing is sent on connecting and nothing missed is sent again. A burst of commits
-  may give one hint (the last carries the head after it); the order between rooms, the number of hints, a hint for a
-  presence report and the head of a hint beyond the newest one are not the contract's. A person is `Online` only while a
-  socket of the account names the room in its latest ping and `Away` at once when the last such report ends, so a page
-  pings with the room of a visible tab and with none when it is hidden; presence ages without any message, so the roster
-  is read again on a timer, not on hints alone. A close without a code of R30 (1006: the connection ended) is an outage
-  as much as 1013.
+- **Making the server close with each code.** 4401: `service.signOut(session)` (a logout), `service.signIn(accountId,
+  session)` (a login that replaces it), `service.changeAccount(accountId, "disable")`, or an upgrade without a valid
+  cookie; 1013: more sockets than `limits.live.socketsPerSession` in one session or `socketsPerAccount` for one account,
+  more control frames waiting than `queuedFrames` or `queuedBytes`, or `service.live.outage()`; any code of R30 as if its
+  cause had happened: `service.live.closeSockets(accountId, code)` (a browser cannot send a fragment or leave a heartbeat
+  unanswered, so 1001, 1003, 1007 and 1009 come from this fixture there); 1000 answers the page's own close; the end of
+  the connection without a close frame (the page sees 1006): `service.close()`. `service.changeAccount(accountId,
+  "promote" | "demote")` sends `rooms` to the account's sockets at once, as the accounts unit will.
+- **Late and coalesced hints.** `service.live.delayHints(ms)` holds every hint back for `ms` on the service's clock, and
+  hints of a room held together become one. A page must stay correct with any delay and any coalescing; test it so.
+- **What not to assume.** Frames are hints and promise only this: a `room` frame names a room the account may read and
+  some head of it, a `rooms` frame says to read `whoami` and `rooms` again. A page never takes a fact from a frame, and
+  never waits for a hint with a particular head: hints may be coalesced, may come late, may name a head older than what
+  the page already read, and a commit is not promised a hint of its own. On any `room` hint it reads forward with
+  `history` from its cursor until `next` equals `head`; on `rooms` it reads `whoami` and `rooms`; after every
+  (re)connect, on return to a hidden tab and on its own timer it reads both, because nothing is sent on connecting and
+  nothing missed is sent again. The order between rooms, the number of hints and a hint for a presence report are not
+  the contract's. A person is `Online` only while a socket of the account names the room in its latest ping and `Away`
+  at once when the last such report ends, so a page pings with the room of a visible tab and with none when it is
+  hidden; presence ages without any message, so the roster is read again on a timer, not on hints alone. A close
+  without a code of R30 (1006: the connection ended) is an outage as much as 1013.
