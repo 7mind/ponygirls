@@ -5,6 +5,8 @@ import { Activity } from "@ponygirls/blabber-api/blabber/api/Activity.js";
 import { AgentInfo } from "@ponygirls/blabber-api/blabber/api/AgentInfo.js";
 import { AttachRequest } from "@ponygirls/blabber-api/blabber/api/AttachRequest.js";
 import { DetachRequest } from "@ponygirls/blabber-api/blabber/api/DetachRequest.js";
+import { HistoryRequest } from "@ponygirls/blabber-api/blabber/api/HistoryRequest.js";
+import { PostRequest } from "@ponygirls/blabber-api/blabber/api/PostRequest.js";
 import { PullRequest } from "@ponygirls/blabber-api/blabber/api/PullRequest.js";
 import { RosterRequest } from "@ponygirls/blabber-api/blabber/api/RosterRequest.js";
 import { BlabberFailure } from "../src/client.ts";
@@ -83,17 +85,17 @@ async function failureOf(work: Promise<unknown>): Promise<BlabberFailure> {
 }
 
 test("a request is a POST of the generated JSON with the bearer token and the contract version, and follows no redirect", async () => {
-  const f = fixture([json(200, { messages: [{ room: "deploy-sync", seq: 42, kind: "Chat", sender: "alice/a", agent: AGENT, to: [], body: "hi", replyTo: null, createdAt: "2026-11-26T14:00:00Z" }], omitted: 0, next: 42 })]);
+  const f = fixture([json(200, { messages: [{ room: "deploy-sync", seq: 42, kind: "Chat", actor: "alice", sender: "alice/a", senderKind: "Agent", agent: AGENT, event: null, to: [], body: "hi", replyTo: null, createdAt: "2026-11-26T14:00:00Z" }], omitted: 0, next: 42 })]);
   const result = await f.client.pull(PULL, never);
   assert.deepEqual(result.messages.map((message) => [message.seq, message.sender, message.body, message.replyTo]), [[42, "alice/a", "hi", undefined]]);
-  const agent = result.messages[0]!.agent;
+  const agent = result.messages[0]!.agent!;
   assert.deepEqual([agent.username, agent.hostname, agent.harness, agent.sessionId, agent.model, agent.effort], ["alice", "build01", "pi", "01a2b3c4", "anthropic/claude-opus-5-5", "high"]);
   assert.equal(result.next, 42);
   const seen = f.seen[0]!;
   assert.equal(seen.url, "https://blabber.example/base/api/v1/pull");
   assert.equal(seen.method, "POST");
   assert.equal(seen.redirect, "manual");
-  assert.deepEqual(seen.headers, { Accept: "application/json", "X-Blabber-Version": "0.1.0", "Content-Type": "application/json", Authorization: `Bearer ${TOKEN}` });
+  assert.deepEqual(seen.headers, { Accept: "application/json", "X-Blabber-Version": "0.2.0", "Content-Type": "application/json", Authorization: `Bearer ${TOKEN}` });
   assert.deepEqual(JSON.parse(seen.body!), { room: "deploy-sync", sessionKey: "pi:s", after: 41, limit: 20, waitMs: 25_000, activity: "IdleNoWake" });
   assert.deepEqual(f.scheduler.pending(), [], "the deadline timer is cancelled once the response is read");
 });
@@ -105,8 +107,8 @@ test("optional fields travel as the generated codec writes them", async () => {
 });
 
 test("attach sends the session's identification and reads the participants' back", async () => {
-  const participant = { handle: "pavel/p", owner: "pavel", nick: "p", kind: "Agent", agent: { ...AGENT, username: "pavel" }, about: "", presence: "Online", activity: "Unknown", accept: "Room", lastSeenAt: null, ackedSeq: 7 };
-  const f = fixture([json(200, { room: { id: "deploy-sync", topic: "", retentionDays: 30, lastSeq: 7, createdBy: "alice", createdAt: "2026-11-26T14:00:00Z" }, participant, cursor: 7, roster: [participant] })]);
+  const participant = { handle: "pavel/p", owner: "pavel", nick: "p", kind: "Agent", displayName: "", agent: { ...AGENT, username: "pavel" }, about: "", presence: "Online", activity: "Unknown", accept: "Room", lastSeenAt: null, ackedSeq: 7 };
+  const f = fixture([json(200, { room: { id: "deploy-sync", topic: "", retentionDays: 30, lastSeq: 7, createdBy: "alice", createdAt: "2026-11-26T14:00:00.000Z", archivedAt: null, archivedBy: null }, participant, cursor: 7, roster: [participant] })]);
   const request = new AttachRequest("deploy-sync", "pi:01a2b3c4", new AgentInfo("pavel", "", "pi", "01a2b3c4", "anthropic/claude-opus-5-5", "high"), "p", "", Accept.Room, undefined);
   const result = await f.client.attach(request, never);
   assert.deepEqual(JSON.parse(f.seen[0]!.body!), {
@@ -115,15 +117,15 @@ test("attach sends the session's identification and reads the participants' back
     nick: "p", about: "", accept: "Room", topic: null,
   });
   assert.equal(f.seen[0]!.url, "https://blabber.example/base/api/v1/attach");
-  assert.deepEqual([result.cursor, result.participant.agent.username, result.roster[0]!.agent.model], [7, "pavel", "anthropic/claude-opus-5-5"]);
+  assert.deepEqual([result.cursor, result.participant.agent?.username, result.roster[0]!.agent?.model], [7, "pavel", "anthropic/claude-opus-5-5"]);
 });
 
 test("the version check is a GET without credentials", async () => {
-  const f = fixture([json(200, { current: "0.1.0", minimum: "0.1.0", supported: ["0.1.0"] })]);
-  assert.deepEqual((await f.client.versions(never)).supported, ["0.1.0"]);
+  const f = fixture([json(200, { current: "0.2.0", minimum: "0.2.0", supported: ["0.2.0"] })]);
+  assert.deepEqual((await f.client.versions(never)).supported, ["0.2.0"]);
   assert.equal(f.seen[0]!.url, "https://blabber.example/base/api/versions");
   assert.equal(f.seen[0]!.method, "GET");
-  assert.deepEqual(f.seen[0]!.headers, { Accept: "application/json", "X-Blabber-Version": "0.1.0" });
+  assert.deepEqual(f.seen[0]!.headers, { Accept: "application/json", "X-Blabber-Version": "0.2.0" });
   assert.equal(f.tokenReads, 0);
 });
 
@@ -225,7 +227,7 @@ test("a server cannot return a code that only this client produces", async () =>
 test("a response that repeats the bearer token is discarded whole: no error, result or message carries it", async () => {
   const escaped = [...TOKEN].map((char) => `\\u${char.charCodeAt(0).toString(16).padStart(4, "0")}`).join("");
   const raw = (status: number, body: string): Response => new Response(body, { status, headers: { "Content-Type": "application/json" } });
-  const message = (body: string): unknown => ({ room: "deploy-sync", seq: 42, kind: "Chat", sender: "alice/a", agent: AGENT, to: [], body, replyTo: null, createdAt: "2026-11-26T14:00:00Z" });
+  const message = (body: string): unknown => ({ room: "deploy-sync", seq: 42, kind: "Chat", actor: "alice", sender: "alice/a", senderKind: "Agent", agent: AGENT, event: null, to: [], body, replyTo: null, createdAt: "2026-11-26T14:00:00Z" });
   const f = fixture([
     json(500, { code: TOKEN, message: "internal" }),
     json(400, { code: "bad-envelope", message: `rejected Authorization: Bearer ${TOKEN}` }),
@@ -258,7 +260,7 @@ test("a token that display would put back together is caught: the check ignores 
   // Characters the framing and the notices strip or turn into separators, placed inside the reflected token.
   const split = (separator: string): string => `${TOKEN.slice(0, 20)}${separator}${TOKEN.slice(20)}`;
   const everyOther = [...TOKEN].join("\u200e");
-  const message = (body: string): unknown => ({ room: "deploy-sync", seq: 42, kind: "Chat", sender: "alice/a", agent: AGENT, to: [], body, replyTo: null, createdAt: "2026-11-26T14:00:00Z" });
+  const message = (body: string): unknown => ({ room: "deploy-sync", seq: 42, kind: "Chat", actor: "alice", sender: "alice/a", senderKind: "Agent", agent: AGENT, event: null, to: [], body, replyTo: null, createdAt: "2026-11-26T14:00:00Z" });
   // What the display steps would do with these strings if the response were used: the attack is real.
   assert.equal(sanitizeLine(`saw ${split("\u202e")}`, 500).includes(TOKEN), true);
   assert.equal(sanitizeBody(`saw ${everyOther}`).includes(TOKEN), true);
@@ -298,7 +300,7 @@ test("the version check has no credential to compare with, so its failures are w
     json(400, { code: TOKEN.toLowerCase().replace(/_/g, "-"), message: "x" }),
     json(403, { code: "forbidden", message: TOKEN }),
     json(401, { code: "unauthorized", message: TOKEN }),
-    json(200, { current: "0.1.0", minimum: "0.1.0", supported: ["0.1.0", TOKEN] }),
+    json(200, { current: "0.2.0", minimum: "0.2.0", supported: ["0.2.0", TOKEN] }),
   ]);
   const failures: BlabberFailure[] = [];
   for (let index = 0; index < 4; index++) failures.push(await failureOf(f.client.versions(never)));
@@ -341,10 +343,10 @@ test("a redirect is refused and a success that is not the contract's JSON is an 
     new Response("not json", { status: 200 }),
     json(200, { messages: "none", omitted: 0, next: 41 }),
     json(200, { messages: [], omitted: 0, next: -1 }),
-    json(200, { messages: [{ room: "deploy-sync", seq: 42, kind: "Whisper", sender: "alice/a", agent: AGENT, to: [], body: "hi", replyTo: null, createdAt: "t" }], omitted: 0, next: 42 }),
+    json(200, { messages: [{ room: "deploy-sync", seq: 42, kind: "Whisper", actor: "alice", sender: "alice/a", senderKind: "Agent", agent: AGENT, event: null, to: [], body: "hi", replyTo: null, createdAt: "t" }], omitted: 0, next: 42 }),
     json(200, { messages: [], omitted: 0 }),
-    json(200, { messages: [{ room: "deploy-sync", seq: 42, kind: "Chat", sender: "alice/a", to: [], body: "hi", replyTo: null, createdAt: "t" }], omitted: 0, next: 42 }),
-    json(200, { messages: [{ room: "deploy-sync", seq: 42, kind: "Chat", sender: "alice/a", agent: { ...AGENT, model: null }, to: [], body: "hi", replyTo: null, createdAt: "t" }], omitted: 0, next: 42 }),
+    json(200, { messages: [{ room: "deploy-sync", seq: 42, kind: "Chat", sender: "alice/a", senderKind: "Agent", agent: AGENT, event: null, to: [], body: "hi", replyTo: null, createdAt: "t" }], omitted: 0, next: 42 }),
+    json(200, { messages: [{ room: "deploy-sync", seq: 42, kind: "Chat", actor: "alice", sender: "alice/a", senderKind: "Agent", agent: { ...AGENT, model: null }, event: null, to: [], body: "hi", replyTo: null, createdAt: "t" }], omitted: 0, next: 42 }),
   ]);
   const redirected = await failureOf(f.client.pull(PULL, never));
   assert.deepEqual([redirected.code, redirected.status], ["redirect-refused", 302]);
@@ -461,4 +463,22 @@ test("nothing is sent to an endpoint that carries the token read for the request
   assert.equal(failure.code, "invalid-credential");
   assert.equal(failure.detail, "the endpoint contains the credential; set an endpoint without it and replace the token");
   assert.equal(fetched, 0);
+});
+
+test("the members of 0.2.0 are read: a person's message, a System message, the outlook Present and a history result's head and cursor", async () => {
+  const personMessage = { room: "deploy-sync", seq: 42, kind: "Chat", actor: "alice", sender: "alice/human", senderKind: "Human", agent: null, event: null, to: ["pavel/p"], body: "hi", replyTo: null, createdAt: "2026-11-26T14:00:00.000Z" };
+  const topic = { room: "deploy-sync", seq: 43, kind: "System", actor: "operator", sender: null, senderKind: null, agent: null, event: "Archived", to: [], body: "", replyTo: null, createdAt: "2026-11-26T14:00:00.000Z" };
+  const f = fixture([
+    json(200, { messages: [personMessage, topic], head: 43, next: 43 }),
+    json(200, { seq: 44, createdAt: "2026-11-26T14:00:00.000Z", recipients: [{ handle: "alice/human", outlook: "Present" }], replayed: false }),
+    json(200, { messages: [personMessage] }),
+  ]);
+  const history = await f.client.history(new HistoryRequest("deploy-sync", undefined, undefined, 20, false), never);
+  assert.deepEqual(history.messages.map((message) => [message.actor, message.sender, message.senderKind, message.agent, message.event]),
+    [["alice", "alice/human", "Human", undefined, undefined], ["operator", undefined, undefined, undefined, "Archived"]]);
+  assert.deepEqual([history.head, history.next], [43, 43]);
+  assert.deepEqual(JSON.parse(f.seen[0]!.body!), { room: "deploy-sync", before: null, after: null, limit: 20, othersDirect: false });
+  const posted = await f.client.post(new PostRequest("deploy-sync", "pi:s", ["alice/human"], "x", undefined, "r"), never);
+  assert.equal(posted.recipients[0]!.outlook, "Present");
+  assert.equal((await failureOf(f.client.history(new HistoryRequest("deploy-sync", undefined, undefined, 20, false), never))).code, "invalid-response", "a history result without its head");
 });

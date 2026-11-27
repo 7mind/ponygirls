@@ -1,7 +1,9 @@
 #!/usr/bin/env bash
-# The client contract suite with the extension's HTTP client against a real blabber server: a throwaway instance
-# made by blabber/scripts/pilot-server.sh in a temporary directory (loopback, a free port, users alice and bob of
-# type human and operator as administrator), torn down at the end. On demand, not part of the flake check:
+# The shared client contract suite (blabber/contract-suite) with the extension's HTTP client as the session client,
+# against a real blabber server: a throwaway instance made by blabber/scripts/pilot-server.sh in a temporary directory
+# (loopback, a free port; alice, bob and carol of type human, operator as administrator, ci of type agent), torn down
+# at the end. The server has bearer tokens only, so the suite registers the cases that need no browser session, no
+# controlled clock, no view of waiting pulls and no head setting. On demand, not part of the flake check:
 #   nix develop .#backend --command bash nix/pkg/pi-extensions/ponygirls-blabber/tests/run-real.sh
 # Fails on any failure, error or skip and on an empty run (scripts/junit-gate.py), and when a process of the
 # instance outlives the teardown. Prints paths, never a token.
@@ -16,15 +18,16 @@ pilot="$repository/blabber/scripts/pilot-server.sh"
 # Seconds for the first start, which may build the server jar.
 start_deadline_s=900
 
-# The extension imports the compiled generated codecs through ../node_modules, which only the packaged tree has:
-# link this checkout's build there, as ./pi-test does (git-ignored).
-modules="$extension/../node_modules"
-if [[ -e "$modules" && ! -L "$modules" ]]; then
-  printf 'run-real.sh: %s is not a link to a package build; remove it\n' "$modules" >&2
-  exit 1
-fi
+# The extension and the suite import the compiled generated codecs through a node_modules above them, which only the
+# packaged tree has: link this checkout's build there, as ./pi-test does (git-ignored).
 package=$(nix build "$repository#ponygirls-pi-extensions" --no-link --print-out-paths)
-ln -sfn "$package/node_modules" "$modules"
+for modules in "$extension/../node_modules" "$repository/blabber/contract-suite/node_modules"; do
+  if [[ -e "$modules" && ! -L "$modules" ]]; then
+    printf 'run-real.sh: %s is not a link to a package build; remove it\n' "$modules" >&2
+    exit 1
+  fi
+  ln -sfn "$package/node_modules" "$modules"
+done
 
 report=$(mktemp -d "${TMPDIR:-/tmp}/blabber-real-report.XXXXXX")
 work=$(mktemp -d "${TMPDIR:-/tmp}/blabber-real.XXXXXX")
@@ -57,9 +60,11 @@ trap teardown EXIT
 
 port=$(python3 -c 'import socket;s=socket.socket();s.bind(("127.0.0.1",0));print(s.getsockname()[1]);s.close()')
 "$pilot" init "$state" --listen "127.0.0.1:$port" >"$work/init.log"
-"$pilot" add-user "$state" alice --name "Alice's agents" >>"$work/init.log"
-"$pilot" add-user "$state" bob --name "Bob's agents" >>"$work/init.log"
+"$pilot" add-user "$state" alice --name "Alice" >>"$work/init.log"
+"$pilot" add-user "$state" bob --name "Bob" >>"$work/init.log"
+"$pilot" add-user "$state" carol --name "Carol" >>"$work/init.log"
 "$pilot" add-user "$state" operator --admin --name "Operator" >>"$work/init.log"
+"$pilot" add-user "$state" ci --agent --name "CI service" >>"$work/init.log"
 
 # A session of its own, so that the run and its PostgreSQL never get the caller's terminal signals.
 setsid "$pilot" run "$state" >"$work/server.log" 2>&1 &
@@ -85,6 +90,10 @@ status=0
   BLABBER_REAL_URL="http://127.0.0.1:$port" \
     BLABBER_REAL_TOKEN_FILE_FIRST="$state/tokens/alice.token" \
     BLABBER_REAL_TOKEN_FILE_SECOND="$state/tokens/bob.token" \
+    BLABBER_REAL_TOKEN_FILE_THIRD="$state/tokens/carol.token" \
+    BLABBER_REAL_TOKEN_FILE_ADMINISTRATOR="$state/tokens/operator.token" \
+    BLABBER_REAL_TOKEN_FILE_SERVICE="$state/tokens/ci.token" \
+    NO_COLOR=1 \
     timeout --signal=TERM --kill-after=10s 300s node --test --test-concurrency=1 --test-timeout=60000 \
     --test-reporter=spec --test-reporter-destination=stdout \
     --test-reporter=junit --test-reporter-destination="$report/real-server.xml" tests/real-server.acceptance.ts
