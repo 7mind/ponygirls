@@ -85,4 +85,62 @@ class AuthorizedCandidateTest extends munit.FunSuite {
     val lexical=f.store.search(query(RetrievalMode.Lexical))
     assertEquals(lexical.total,(FilteredSources+AuthorizedSources).toLong); assertEquals(lexical.countScope,CountScope.ExactMatches)
   }
+  test("Blackbox-GoodCommunication: a set of principals is matched against each audience before each candidate-window leg, the counts, pending and visible") {
+    val f=new PgFixture(Some(windowProfile),Window)
+    val labels=Set("r:one","r:two","d:one:reader","absent")
+    // Authorized by one label each, or by two; never by the other room's labels.
+    def authorized(i: Int): Set[String] = i%3 match { case 0 => Set("r:one"); case 1 => Set("r:two","other"); case _ => Set("d:one:reader","r:one") }
+    f.tx { c =>
+      (0 until ForbiddenSources).foreach(i => f.index.put(c,source(s"forbidden-$i",ExcludedText,Set("r:three","d:one:other","x:one"))))
+      (0 until AuthorizedSources).foreach(i => f.index.put(c,source(s"authorized-$i",if(i<NearAuthorizedSources) NearText else LexicalOnlyText,authorized(i))))
+      var claim=f.index.claim(c,60,Instant.now())
+      while(claim.nonEmpty) {
+        val work=claim.get
+        val ordinal=work.sourceId.dropWhile(_!='-').drop(1).toInt
+        val vector=if(work.sourceId.startsWith("authorized-")) leaning(0.2+ordinal*0.01) else leaning(ordinal*0.001)
+        f.index.accept(c,work,0,List(vector)); f.index.publish(c,work)
+        claim=f.index.claim(c,60,Instant.now())
+      }
+      // Projected, not yet embedded: two in scope, one outside it.
+      List("pending-one" -> Set("r:one"),"pending-two" -> Set("d:one:reader"),"pending-other" -> Set("r:three")).foreach((id,audience) => f.index.put(c,source(id,NearText,audience)))
+    }
+    val q=query(RetrievalMode.Semantic).copy(principals=Principals.of(labels))
+    val oracle=f.tx { c =>
+      val keys=labels.toList.sorted.map(Jdbc.key)
+      Jdbc.rows(c,s"""SELECT s.id FROM pony_retrieval_chunks ch JOIN pony_retrieval_sources s ON s.namespace=ch.namespace AND s.id=ch.source_id
+        WHERE s.namespace=? AND s.eligible AND NOT s.archived AND EXISTS(SELECT 1 FROM pony_retrieval_audience a WHERE a.namespace=s.namespace AND a.source_id=s.id AND a.principal IN (${keys.map(_ => "?").mkString(",")}))
+        ORDER BY ch.embedding <=> ?::vector,s.id""",(List[Jdbc.Value](Jdbc.key(f.index.namespace))++keys:+leaning(0.0).mkString("[",",","]"))*)(r => Jdbc.unkey(r.getString(1)))
+    }
+    assertEquals(oracle.toSet,(0 until AuthorizedSources).map(i => s"authorized-$i").toSet)
+    val approximate=new PostgresRetrieval(f.index.namespace,f.profile,Window,0)
+    def search(index: PostgresRetrieval,mode: RetrievalMode): RetrievalPage = f.tx { c =>
+      Jdbc.exec(c,"SET LOCAL enable_sort = off")
+      index.search(c,q.copy(mode=mode),Some(leaning(0.0)))
+    }
+    val plan=f.tx { c => Jdbc.exec(c,"SET LOCAL enable_sort = off"); val compiled=approximate.plan(c,q,Some(leaning(0.0))); Jdbc.rows(c,"EXPLAIN "+compiled.sql,compiled.args*)(_.getString(1)) }
+    assert(plan.exists(_.contains(s"pony_retrieval_hnsw_d$Dimensions")),plan.mkString("\n"))
+    List(RetrievalMode.Lexical,RetrievalMode.Semantic,RetrievalMode.Hybrid).foreach { mode =>
+      List(f.index,approximate).foreach { index =>
+        val page=search(index,mode)
+        if(mode==RetrievalMode.Lexical) {
+          // The exact lexical scope includes the two unembedded heads in scope.
+          assertEquals(page.hits.map(_.id).toSet,oracle.toSet++Set("pending-one","pending-two")); assertEquals(page.total,oracle.size+2L)
+          assertEquals(page.pending,0L)
+        } else {
+          val expected=if(mode==RetrievalMode.Semantic) oracle.take(Window) else oracle
+          assertEquals(page.total,expected.size.toLong); assertEquals(page.hits.map(_.id).toSet,expected.toSet)
+          if(mode==RetrievalMode.Semantic) assertEquals(page.hits.map(_.id),expected)
+          assertEquals(page.pending,2L)
+        }
+        f.tx { c => page.hits.foreach(hit => assert(index.visible(c,q.copy(mode=mode),hit),hit.id)) }
+      }
+    }
+    f.tx { c =>
+      List(RetrievalMode.Lexical,RetrievalMode.Semantic).foreach { mode =>
+        assert(!f.index.visible(c,q.copy(mode=mode),"forbidden-0"))
+        assert(f.index.visible(c,q.copy(mode=mode,principals=Principals.one("x:one")),"forbidden-0"))
+        (0 until AuthorizedSources).foreach(i => assert(f.index.visible(c,q.copy(mode=mode),s"authorized-$i"),s"authorized-$i"))
+      }
+    }
+  }
 }

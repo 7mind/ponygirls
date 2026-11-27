@@ -73,7 +73,7 @@ final class HaystackRetrieval(val database:JdbcDatabase,val policy:ProjectionPol
   def initialize(items:Vector[StoredItem]):IO[Unit]=database.transaction{ c=>store.initialize(c);items.foreach(put(c,_)) }
   def search(text:String,mode:RetrievalMode,project:Option[String],includeArchived:Boolean,offset:Int,limit:Int):IO[RetrievalPage]=for{
     now<-IO.realTimeInstant
-    query=RetrievalQuery("authenticated",text,mode,project.toVector.map(p=>AttributeFilter.Equal(AttributeKey.parse("project"),AttributeValue(p))),includeArchived,offset,limit,EpochSeconds.fromInstant(now))
+    query=RetrievalQuery(Principals.one("authenticated"),text,mode,project.toVector.map(p=>AttributeFilter.Equal(AttributeKey.parse("project"),AttributeValue(p))),includeArchived,offset,limit,EpochSeconds.fromInstant(now))
     vector<-QueryVector(embedding,mode,text)
     page<-database.transaction(c=>store.search(c,query,vector))
     // Fresh delivery-time eligibility/ACL check, preserving immutable hit version.

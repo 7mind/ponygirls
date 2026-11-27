@@ -1,0 +1,194 @@
+package ponygirls.retrieval.postgres
+
+import ponygirls.auth.{IndexingChoice,IndexingPolicy,IndexingPreferenceSql,IndexingService}
+import ponygirls.retrieval.*
+import cats.effect.{Deferred,IO}
+import cats.effect.unsafe.implicits.global
+import io.circe.Json
+import java.sql.{Connection,DriverManager}
+import java.time.Instant
+import java.util.UUID
+import java.util.concurrent.ConcurrentLinkedQueue
+import scala.concurrent.duration.*
+import scala.jdk.CollectionConverters.*
+import scala.util.Using
+
+/** Every table of the library's schema, read from the catalogue: a table added by a later migration is covered too. */
+private[postgres] final case class SchemaSnapshot(rows: Map[String,Set[Json]],foreignKeys: List[SchemaSnapshot.ForeignKey]) {
+  import SchemaSnapshot.*
+  /** The rows derived from one source: its source row and, transitively, every row whose foreign key reaches a derived row. */
+  def derived(namespace: String,id: String): Map[String,Set[Json]] = {
+    val seed=rows.map((table,values) => table -> (if(table==SourcesTable) values.filter(r => field(r,"namespace")==Json.fromString(Jdbc.key(namespace)) && field(r,"id")==Json.fromString(Jdbc.key(id))) else Set.empty[Json]))
+    Iterator.iterate(seed) { current =>
+      foreignKeys.foldLeft(current) { (acc,fk) =>
+        acc.updated(fk.child,acc(fk.child)++rows(fk.child).filter(row => acc(fk.parent).exists(parent => fk.columns.forall((c,p) => field(row,c)==field(parent,p)))))
+      }
+    }.sliding(2).collectFirst { case Seq(a,b) if a==b => a }.get
+  }
+  /** Rows of the namespace in which any column holds the encoded id, whether or not a foreign key declares the reference. */
+  def mentioning(namespace: String,id: String): Map[String,Set[Json]] =
+    rows.map((table,values) => table -> values.filter(r => field(r,"namespace")==Json.fromString(Jdbc.key(namespace)) && r.asObject.exists(_.values.exists(_==Json.fromString(Jdbc.key(id)))))).filter(_._2.nonEmpty)
+}
+private[postgres] object SchemaSnapshot {
+  val SourcesTable = "pony_retrieval_sources"
+  final case class ForeignKey(child: String,parent: String,columns: List[(String,String)])
+  private def field(row: Json,name: String): Json = row.hcursor.downField(name).focus.getOrElse(Json.Null)
+  /** Rows of the given namespaces in tables with a namespace column; every row of the others. */
+  def read(c: Connection,namespaces: Set[String]): SchemaSnapshot = {
+    val tables=Jdbc.rows(c,"""SELECT t.relname,EXISTS(SELECT 1 FROM pg_attribute a WHERE a.attrelid=t.oid AND a.attname='namespace' AND NOT a.attisdropped)
+      FROM pg_class t JOIN pg_namespace n ON n.oid=t.relnamespace WHERE n.nspname=current_schema() AND t.relkind='r' AND t.relname LIKE 'pony\_retrieval\_%'""")(r => (r.getString(1),r.getBoolean(2)))
+    val keys=namespaces.toList.sorted.map(Jdbc.key)
+    val rows=tables.map { (table,scoped) =>
+      // Table names come from the catalogue, not from a caller.
+      val where=if(scoped) s" WHERE namespace IN (${keys.map(_ => "?").mkString(",")})" else ""
+      table -> Jdbc.rows(c,s"SELECT row_to_json(t)::text FROM $table t$where",(if(scoped) keys else Nil)*)(r => io.circe.parser.parse(r.getString(1)).toOption.get).toSet
+    }.toMap
+    val foreignKeys=Jdbc.rows(c,"""SELECT child.relname,parent.relname,
+        array_to_string(array(SELECT a.attname FROM unnest(k.conkey) WITH ORDINALITY u(n,i) JOIN pg_attribute a ON a.attrelid=k.conrelid AND a.attnum=u.n ORDER BY u.i),','),
+        array_to_string(array(SELECT a.attname FROM unnest(k.confkey) WITH ORDINALITY u(n,i) JOIN pg_attribute a ON a.attrelid=k.confrelid AND a.attnum=u.n ORDER BY u.i),',')
+      FROM pg_constraint k JOIN pg_class child ON child.oid=k.conrelid JOIN pg_class parent ON parent.oid=k.confrelid JOIN pg_namespace n ON n.oid=child.relnamespace
+      WHERE k.contype='f' AND n.nspname=current_schema() AND child.relname LIKE 'pony\_retrieval\_%'""")(r => ForeignKey(r.getString(1),r.getString(2),r.getString(3).split(',').toList.zip(r.getString(4).split(',').toList)))
+    assert(rows.contains(SourcesTable) && foreignKeys.forall(fk => rows.contains(fk.child) && rows.contains(fk.parent)),"retrieval schema not found")
+    SchemaSnapshot(rows,foreignKeys)
+  }
+}
+
+class PurgeTest extends munit.FunSuite {
+  import ControlledFixtures.*
+  import IndexingChoice.*
+  private val vector=List(1.0,0.0,0.0)
+  private val modes=List(RetrievalMode.Lexical,RetrievalMode.Semantic,RetrievalMode.Hybrid)
+  private def snapshot(f: PgFixture,namespaces: String*): SchemaSnapshot = f.tx(c => SchemaSnapshot.read(c,namespaces.toSet+f.index.namespace))
+  private def assertGone(f: PgFixture,id: String): Unit = {
+    val after=snapshot(f)
+    assertEquals(after.derived(f.index.namespace,id).filter(_._2.nonEmpty),Map.empty[String,Set[Json]])
+    assertEquals(after.mentioning(f.index.namespace,id),Map.empty[String,Set[Json]])
+  }
+
+  test("Effectual-GoodCommunication: purge deletes every row derived from the source in every table, and nothing of another source or namespace") {
+    val db=new PgFixture(Some(profile)); val policy=IndexingPolicy(true,allowOptIn=true,allowOptOut=true); val service=IndexingService.Manure
+    val owner=s"${db.index.namespace}/owner"
+    val index=new PostgresRetrieval(db.index.namespace,db.profile,service,policy)
+    val other=new PostgresRetrieval("controlled-"+UUID.randomUUID().toString,db.profile,service,policy)
+    db.tx(index.initialize); db.tx(other.initialize)
+    def choice(value: IndexingChoice): Unit = db.tx(c => { IndexingPreferenceSql.store(c,service,policy).setChoice(owner,value); () })
+    // The same history for the purged source, a source beside it and a source of the same id in another namespace.
+    val subjects=List(index -> "purged",index -> "kept",other -> "purged")
+    def projected(id: String,version: String,text: String): SourceProjection =
+      source(id,text,Set("reader","writer")).copy(version=version,chunks=List(InputChunk("a",s"$text a",provenance),InputChunk("b",s"$text b",provenance)),owners=Set(owner))
+    def claimed(store: PostgresRetrieval,id: String): WorkClaim = Iterator.continually(db.tx(c => store.claim(c,120,Instant.now()))).map(_.get).find(_.sourceId==id).get
+    subjects.foreach { (store,id) =>
+      db.tx(c => store.put(c,projected(id,"version-1","alpha")))
+      val first=claimed(store,id)
+      db.tx { c => store.accept(c,first,0,List(vector,vector)); store.publish(c,first) }
+      // A newer head with an accepted batch, superseded before publication.
+      db.tx(c => store.put(c,projected(id,"version-2","alpha newer")))
+      val second=claimed(store,id)
+      db.tx(c => store.accept(c,second,0,List(vector)))
+    }
+    // An opted-out owner parks the next head.
+    choice(Disable)
+    subjects.foreach((store,id) => db.tx(c => store.put(c,projected(id,"version-3","alpha parked"))))
+    choice(Enable)
+    val before=snapshot(db,other.namespace)
+    val derived=before.derived(index.namespace,"purged")
+    // The history reaches every table that refers to a source, directly or through another table.
+    val referring=Iterator.iterate(Set(SchemaSnapshot.SourcesTable))(known => known++before.foreignKeys.filter(fk => known(fk.parent)).map(_.child)).sliding(2).collectFirst { case Seq(a,b) if a==b => a }.get
+    referring.foreach(table => assert(derived(table).nonEmpty,s"no row of the purged source in $table"))
+    db.tx(c => index.purge(c,"purged"))
+    val after=snapshot(db,other.namespace)
+    assertEquals(after.rows,before.rows.map((table,rows) => table -> (rows--derived(table))))
+    assertEquals(after.mentioning(index.namespace,"purged"),Map.empty[String,Set[Json]])
+    // Idempotent; a source that never existed is a no-op.
+    db.tx(c => index.purge(c,"purged")); db.tx(c => index.purge(c,"never-projected"))
+    assertEquals(snapshot(db,other.namespace),after)
+    def search(store: PostgresRetrieval,mode: RetrievalMode): List[String] = db.tx(c => store.search(c,query(mode),Option.when(mode!=RetrievalMode.Lexical)(vector))).hits.map(_.id)
+    modes.foreach { mode =>
+      assertEquals(search(index,mode),List("kept")); assertEquals(search(other,mode),List("purged"))
+    }
+  }
+
+  test("Effectual-GoodCommunication: a worker whose claimed source is purged during the model call is refused and re-creates nothing") {
+    val f=new PgFixture(Some(profile)); val events=new ConcurrentLinkedQueue[IndexingEvent]()
+    f.store.put(source("purged","alpha",Set("reader")).copy(chunks=List(InputChunk("a","alpha a",provenance),InputChunk("b","alpha b",provenance))))
+    f.store.put(source("kept","alpha",Set("reader")))
+    val transactions=new RetrievalTransactions { def transaction[A](run: Connection => A): IO[A] = IO.blocking(f.tx(run)) }
+    val embedder=new EmbeddingClient {
+      def documents(text: List[String]): IO[List[List[Double]]] = IO.blocking(f.tx(c => f.index.purge(c,"purged"))).as(text.map(_ => vector))
+      def query(text: String): IO[List[Double]] = IO.raiseError(new AssertionError("not a query"))
+    }
+    // The first claim is the first source by id: "kept" < "purged". Process "kept" with an embedder that does not purge.
+    val plain=new EmbeddingClient {
+      def documents(text: List[String]): IO[List[List[Double]]] = IO.pure(text.map(_ => vector))
+      def query(text: String): IO[List[Double]] = IO.raiseError(new AssertionError("not a query"))
+    }
+    val clock=new ManualClock(Instant.parse("2030-01-01T00:00:00Z"))
+    assertEquals(new IndexingWorker(f.index,transactions,plain,1,30,100.millis,clock.now,_ => IO.unit).once.unsafeRunSync(),true)
+    val worker=new IndexingWorker(f.index,transactions,embedder,1,30,100.millis,clock.now,event => IO(events.add(event)).void)
+    assertEquals(worker.once.attempt.unsafeRunSync().left.map(IndexingEvent.code),Left("stale-claim"))
+    assertEquals(events.asScala.toList,List(IndexingEvent.AttemptFailed(f.index.namespace,"purged",1,None,"stale-claim")))
+    assertGone(f,"purged")
+    clock.advance(PostgresRetrieval.RetryCap)
+    assertEquals(worker.once.unsafeRunSync(),false)
+    assertGone(f,"purged")
+    modes.foreach(mode => assertEquals(f.store.search(query(mode)).hits.map(_.id),List("kept")))
+  }
+
+  test("Effectual-GoodCommunication: after a purge every call of a held claim is refused: accept, renew, publish, fail") {
+    val f=new PgFixture(Some(profile)); f.store.put(source("purged","alpha",Set("reader")))
+    val claim=f.tx(c => f.index.claim(c,30,Instant.now())).get
+    f.tx(c => f.index.accept(c,claim,0,List(vector)))
+    f.store.purge("purged")
+    assertEquals(intercept[RetrievalError](f.tx(c => f.index.accepted(c,claim,0,1))).code,"stale-claim")
+    assertEquals(intercept[RetrievalError](f.tx(c => f.index.accept(c,claim,0,List(vector)))).code,"stale-claim")
+    assertEquals(intercept[RetrievalError](f.tx(c => f.index.renew(c,claim,30))).code,"stale-claim")
+    assertEquals(intercept[RetrievalError](f.tx(c => f.index.publish(c,claim))).code,"stale-claim")
+    assertEquals(f.tx(c => f.index.fail(c,claim,Instant.now())),None)
+    assertEquals(f.tx(c => f.index.claim(c,30,Instant.now())),None)
+    assertGone(f,"purged")
+  }
+
+  /** Runs `held` in an open transaction on one connection, starts `waiting` on another, observes that it waits for a
+    * lock held by the first, then commits the first and returns the outcome of the second. */
+  private def interleave[A,B](f: PgFixture)(held: Connection => A)(waiting: Connection => B): (A,Either[Throwable,B]) =
+    Using.resource(DriverManager.getConnection(f.url,"postgres","")) { holder =>
+      holder.setAutoCommit(false)
+      val first=held(holder)
+      val holderPid=Jdbc.one(holder,"SELECT pg_backend_pid()")(_.getInt(1)).get
+      val outcome=(for {
+        pid <- Deferred[IO,Int]
+        second <- IO.blocking(f.tx { c => pid.complete(Jdbc.one(c,"SELECT pg_backend_pid()")(_.getInt(1)).get).unsafeRunSync(); waiting(c) }).attempt.start
+        waiter <- pid.get
+        _ <- waitBlocked(f,holderPid,waiter)
+        _ <- IO.blocking(holder.commit())
+        result <- second.joinWithNever
+      } yield result).timeout(30.seconds).unsafeRunSync()
+      (first,outcome)
+    }
+  /** Waits for an observed state, the second transaction blocked by the first one's lock; it retries no assertion. */
+  private def waitBlocked(f: PgFixture,holder: Int,waiter: Int): IO[Unit] =
+    IO.blocking(f.tx(c => Jdbc.one(c,"SELECT ?=ANY(pg_blocking_pids(?))",holder,waiter)(_.getBoolean(1)).contains(true)))
+      .flatMap(blocked => if(blocked) IO.unit else IO.sleep(10.millis) *> waitBlocked(f,holder,waiter))
+
+  test("Effectual-GoodCommunication: a purge that waits for an uncommitted publication deletes what that publication commits") {
+    val f=new PgFixture(Some(profile)); f.store.put(source("purged","alpha",Set("reader"))); f.store.put(source("kept","alpha",Set("reader")))
+    val claim=f.tx(c => f.index.claim(c,30,Instant.now())).get
+    assertEquals(claim.sourceId,"kept"); f.tx { c => f.index.accept(c,claim,0,List(vector)); f.index.publish(c,claim) }
+    val held=f.tx(c => f.index.claim(c,30,Instant.now())).get
+    f.tx(c => f.index.accept(c,held,0,List(vector)))
+    val (generation,purged)=interleave(f)(c => f.index.publish(c,held))(c => f.index.purge(c,"purged"))
+    assertEquals(purged,Right(()))
+    assertEquals(f.tx(c => Jdbc.one(c,"SELECT count(*) FROM pony_retrieval_generations WHERE namespace=? AND id=?",Jdbc.key(f.index.namespace),generation)(_.getLong(1))),Some(0L))
+    assertGone(f,"purged")
+    modes.foreach(mode => assertEquals(f.store.search(query(mode)).hits.map(_.id),List("kept")))
+  }
+
+  test("Effectual-GoodCommunication: a publication that waits for an uncommitted purge is refused as stale and re-creates nothing") {
+    val f=new PgFixture(Some(profile)); f.store.put(source("purged","alpha",Set("reader")))
+    val claim=f.tx(c => f.index.claim(c,30,Instant.now())).get
+    f.tx(c => f.index.accept(c,claim,0,List(vector)))
+    val (_,published)=interleave(f)(c => f.index.purge(c,"purged"))(c => f.index.publish(c,claim))
+    assertEquals(published.left.map { case e: RetrievalError => e.code; case other => other.toString },Left("stale-claim"))
+    assertGone(f,"purged")
+  }
+}

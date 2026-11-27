@@ -183,6 +183,21 @@ final class PostgresRetrieval private[postgres](val namespace: String,val profil
       if(controlsIndexing) clearParked(c,encoded)
     }
   }
+  /** Deletes every row derived from the source in this namespace, in every table that holds rows of a source; a no-op for an unknown
+    * id. The source row is locked first, as every writer locks it: a worker transaction holding it commits first and
+    * its rows are deleted here; a later call of a held claim finds neither source nor job and is refused as stale.
+    * Afterwards a projection of the same id is a new source: nothing binds its version to earlier content. */
+  def purge(c: Connection,id: String): Unit = {
+    transaction(c)
+    one(c,"SELECT id FROM pony_retrieval_sources WHERE namespace=? AND id=? FOR UPDATE",ns,key(id))(_.getString(1)).foreach { encoded =>
+      exec(c,"DELETE FROM pony_retrieval_accepted a USING pony_retrieval_jobs j WHERE a.namespace=? AND j.namespace=a.namespace AND j.id=a.job_id AND j.source_id=?",ns,encoded)
+      exec(c,"DELETE FROM pony_retrieval_jobs WHERE namespace=? AND source_id=?",ns,encoded)
+      exec(c,"DELETE FROM pony_retrieval_chunks WHERE namespace=? AND (source_id=? OR generation IN (SELECT id FROM pony_retrieval_generations WHERE namespace=? AND source_id=?))",ns,encoded,ns,encoded)
+      List("pony_retrieval_generations","pony_retrieval_head_chunks","pony_retrieval_parked_chunks","pony_retrieval_attributes","pony_retrieval_audience")
+        .foreach(table => exec(c,s"DELETE FROM $table WHERE namespace=? AND source_id=?",ns,encoded))
+      exec(c,"DELETE FROM pony_retrieval_sources WHERE namespace=? AND id=?",ns,encoded)
+    }
+  }
   /** `now` (caller's retry clock) decides back-off and expiry; leases use the database clock.
     * Due: Queued past its back-off, or Running past its lease (an expired lease is its own back-off). */
   def claim(c: Connection,leaseSeconds: Int,now: Instant): Option[WorkClaim] = {
@@ -276,12 +291,15 @@ final class PostgresRetrieval private[postgres](val namespace: String,val profil
     exec(c,"UPDATE pony_retrieval_jobs SET state='Queued',lease_until=NULL,not_before=? WHERE namespace=? AND id=?",retryAt,ns,claim.jobId)
     retryAt
   }
+  /** Encoded keys are base64url: a comma never occurs in one. */
+  private def principalKeys(principals: Principals): String = principals.values.iterator.map(key).toList.sorted.mkString(",")
+  /** The audience matches when it holds any of the query's principals. */
   private def authorization(query: RetrievalQuery): (String,List[Value]) = {
     val attributes=query.filters.map {
       case AttributeFilter.Equal(_,_) => " AND EXISTS(SELECT 1 FROM pony_retrieval_attributes f WHERE f.namespace=s.namespace AND f.source_id=s.id AND f.key=? AND f.value=?)"
     }.mkString
     val arguments=query.filters.toList.flatMap { case AttributeFilter.Equal(k,v) => List[Value](k.value,bytes(v.value)) }
-    ("s.namespace=? AND s.eligible AND (? OR NOT s.archived) AND (s.expires_at IS NULL OR s.expires_at>?) AND EXISTS(SELECT 1 FROM pony_retrieval_audience acl WHERE acl.namespace=s.namespace AND acl.source_id=s.id AND acl.principal=?)"+attributes,List[Value](ns,query.includeArchived,query.now.value,key(query.principal))++arguments)
+    ("s.namespace=? AND s.eligible AND (? OR NOT s.archived) AND (s.expires_at IS NULL OR s.expires_at>?) AND EXISTS(SELECT 1 FROM pony_retrieval_audience acl WHERE acl.namespace=s.namespace AND acl.source_id=s.id AND acl.principal=ANY(string_to_array(?,',')))"+attributes,List[Value](ns,query.includeArchived,query.now.value,principalKeys(query.principals))++arguments)
   }
   /** Decided per query, from a count bounded at threshold + 1. In controlled stores hidden data cannot force ANN. */
   private def exactScan(c: Connection,base: String,baseArgs: List[Value]): Boolean = {
@@ -290,7 +308,7 @@ final class PostgresRetrieval private[postgres](val namespace: String,val profil
   }
   private[postgres] def plan(c: Connection,query: RetrievalQuery,vector: Option[List[Double]]): RetrievalPlan = {
     transaction(c)
-    RetrievalChecks(query.principal.nonEmpty && query.text.length<=2048 && query.offset>=0 && query.limit>=1 && query.filters.size<=PostgresRetrieval.MaxFilters,"invalid","invalid retrieval query")
+    RetrievalChecks(query.text.length<=2048 && query.offset>=0 && query.limit>=1 && query.filters.size<=PostgresRetrieval.MaxFilters,"invalid","invalid retrieval query")
     val semantic=query.mode!=RetrievalMode.Lexical
     RetrievalChecks(!semantic || query.offset<rankingLimit(query.mode),"invalid","offset exceeds candidate ranking window")
     val (scope,scopeArgs)=authorization(query)

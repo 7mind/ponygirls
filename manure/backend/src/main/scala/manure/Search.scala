@@ -106,7 +106,7 @@ final class Search(database: JdbcTransactions, root: manure.storage.RootLease, c
   }.flatMap { (mode,filters) =>
     QueryVector(embedding,mode,q.query).flatMap { values => database.transaction { c => root.run {
       Require(auth.live(new PostgresAuthTxn(c),identity), "unauthorized")
-      val query = RetrievalQuery(ManagementSearchPrincipal.all.value,q.query,mode,filters,false,0,q.limit,EpochSeconds.fromDouble(clock.now))
+      val query = RetrievalQuery(Principals.one(ManagementSearchPrincipal.all.value),q.query,mode,filters,false,0,q.limit,EpochSeconds.fromDouble(clock.now))
       val page = engine.search(c,query,values)
       val hits = page.hits.flatMap { hit =>
         // Reauthorize the exact head/publication before returning its pinned metadata.
