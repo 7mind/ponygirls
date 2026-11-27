@@ -69,9 +69,13 @@ object MemoryChatStore {
       update(created)
       created
     }
-    def reattach(id: Long, nick: String, agent: AgentInfo, about: String, accept: Accept, activity: Activity, seenAt: Instant): Unit =
-      update(existingParticipant(id).copy(nick = nick, agent = agent, about = about, accept = accept, activity = activity,
-        lastSeenAt = Some(seenAt), state = ParticipantState.Active, leftAt = None))
+    def reattach(id: Long, nick: String, agent: AgentInfo, about: String, accept: Accept, activity: Option[Activity], seenAt: Instant): Participant = {
+      val before = existingParticipant(id)
+      val after = before.copy(nick = nick, agent = agent, about = about, accept = accept, activity = activity.getOrElse(before.activity),
+        lastSeenAt = Some(seenAt), state = ParticipantState.Active, leftAt = None)
+      update(after)
+      after
+    }
     def leave(id: Long, at: Instant): Unit = update(existingParticipant(id).copy(state = ParticipantState.Left, leftAt = Some(at)))
     def seen(id: Long, after: Int, at: Instant, activity: Activity): Option[Participant] = state.participants.get(id).filter(_.active).map { participant =>
       val acknowledged = participant.ackedSeq.max(after.min(existingRoom(participant.room).lastSeq))

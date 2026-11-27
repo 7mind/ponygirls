@@ -124,11 +124,12 @@ object PostgresChatStore {
           VALUES(?,?,?,?,?,?,?,?,?,?,?,?,'active',?,?,?,?,NULL) RETURNING $ParticipantColumns""",
       (Seq[Any](p.room, p.owner, p.nick, Kinds(p.kind)) ++ agentValues(p.agent) ++
         Seq[Any](p.sessionKey, p.about, Accepts(p.accept), p.ackedSeq, p.lastSeenAt, Activities(Activity.Unknown)))*)(participant).head
-    def reattach(id: Long, nick: String, agent: AgentInfo, about: String, accept: Accept, activity: Activity, seenAt: Instant): Unit =
-      if (update(c,
-        """UPDATE participants SET nick=?,agent_username=?,agent_hostname=?,agent_harness=?,agent_session_id=?,agent_model=?,agent_effort=?,
-           about=?,accept=?,activity=?,last_seen_at=?,state='active',left_at=NULL WHERE id=?""",
-        (Seq[Any](nick) ++ agentValues(agent) ++ Seq[Any](about, Accepts(accept), Activities(activity), seenAt, id))*) != 1) refuse("unknown participant")
+    def reattach(id: Long, nick: String, agent: AgentInfo, about: String, accept: Accept, activity: Option[Activity], seenAt: Instant): Participant =
+      rows(c,
+        s"""UPDATE participants SET nick=?,agent_username=?,agent_hostname=?,agent_harness=?,agent_session_id=?,agent_model=?,agent_effort=?,
+            about=?,accept=?,activity=COALESCE(?,activity),last_seen_at=?,state='active',left_at=NULL WHERE id=? RETURNING $ParticipantColumns""",
+        (Seq[Any](nick) ++ agentValues(agent) ++ Seq[Any](about, Accepts(accept), activity.map(Activities), seenAt, id))*)(participant)
+        .headOption.getOrElse(refuse("unknown participant"))
     def leave(id: Long, at: Instant): Unit =
       if (update(c, "UPDATE participants SET state='left',left_at=? WHERE id=?", at, id) != 1) refuse("unknown participant")
     def seen(id: Long, after: Int, at: Instant, activity: Activity): Option[Participant] =

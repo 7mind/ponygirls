@@ -53,8 +53,10 @@ trait ChatTransaction {
   def participants(room: String): Vector[Participant]
   def participantBySession(room: String, owner: String, sessionKey: String): Option[Participant]
   def insertParticipant(participant: NewParticipant): Participant
-  /** Makes the participant active with the given description. */
-  def reattach(id: Long, nick: String, agent: AgentInfo, about: String, accept: Accept, activity: Activity, seenAt: Instant): Unit
+  /** Makes the participant active with the given description and returns it as it is after that. Its activity is
+    * set only when one is given; its acknowledged sequence is never touched: a pull, which holds no room lock, may
+    * have recorded both since the caller read the participant. */
+  def reattach(id: Long, nick: String, agent: AgentInfo, about: String, accept: Accept, activity: Option[Activity], seenAt: Instant): Participant
   def leave(id: Long, at: Instant): Unit
   /** Records a pull of an active participant: it acknowledges `after`, never backwards and never beyond the head of
     * its room. The participant as it is after that, and as it stays until the transaction ends (nothing else can

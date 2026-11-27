@@ -113,6 +113,22 @@ trait AttachContract { self: ContractBase =>
     _ <- expectFault(world.detachHandle(Bob, "alice/api"), FaultCode.Forbidden)
   } yield () }
 
+  check("a reattach of an active participant keeps the activity and the acknowledgement its last pull recorded; one that left starts without an activity") { world => for {
+    _ <- world.attach(Alice, "pi:a1", "api")
+    _ <- world.attach(Bob, "pi:b1", "reviewer")
+    _ <- (1 to 3).toList.traverse_(n => world.post(Alice, "pi:a1", s"message $n"))
+    _ <- world.pull(Bob, "pi:b1", after = 2, activity = Activity.BlockedOnUser)
+    _ <- world.time.advance(5.seconds)
+    active <- world.attach(Bob, "pi:b1", "renamed")
+    _ = assertEquals((active.participant.participant.activity, active.participant.participant.ackedSeq, active.cursor), (Activity.BlockedOnUser, 2, 2))
+    _ = assertEquals(active.participant.participant.lastSeenAt, Some(Start.plusSeconds(5)))
+    row <- world.participant(Alice, "bob/renamed")
+    _ = assertEquals(row, active.participant)
+    _ <- world.detachSession(Bob, "pi:b1")
+    returning <- world.attach(Bob, "pi:b1", "renamed")
+    _ = assertEquals((returning.participant.participant.activity, returning.participant.participant.ackedSeq, returning.cursor), (Activity.Unknown, 2, 2))
+  } yield () }
+
   check("the cursor is the room head for a new participant and the acknowledged sequence for a returning one, also after a detach") { world => for {
     _ <- world.attach(Alice, "pi:a1", "api")
     _ <- world.post(Alice, "pi:a1", "one")

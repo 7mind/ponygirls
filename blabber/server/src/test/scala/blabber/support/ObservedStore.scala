@@ -42,7 +42,7 @@ class ForwardingTransaction(underlying: ChatTransaction) extends ChatTransaction
   def participants(room: String): Vector[Participant] = underlying.participants(room)
   def participantBySession(room: String, owner: String, sessionKey: String): Option[Participant] = underlying.participantBySession(room, owner, sessionKey)
   def insertParticipant(participant: NewParticipant): Participant = underlying.insertParticipant(participant)
-  def reattach(id: Long, nick: String, agent: AgentInfo, about: String, accept: Accept, activity: Activity, seenAt: Instant): Unit =
+  def reattach(id: Long, nick: String, agent: AgentInfo, about: String, accept: Accept, activity: Option[Activity], seenAt: Instant): Participant =
     underlying.reattach(id, nick, agent, about, accept, activity, seenAt)
   def leave(id: Long, at: Instant): Unit = underlying.leave(id, at)
   def seen(id: Long, after: Int, at: Instant, activity: Activity): Option[Participant] = underlying.seen(id, after, at, activity)

@@ -253,6 +253,27 @@ final class PostgresSemanticsSuite extends ChatSuite {
     } yield ()
   }
 
+  check("a reattach keeps what a pull committed after the attach looked its participant up: the reported activity and the acknowledgement, in the row and in its result") { (world, database) =>
+    val elsewhere = World.create(new PostgresChatStore(database), limits)
+    for {
+      _ <- world.attach(Alice, "pi:a1", "api")
+      _ <- world.attach(Bob, "pi:b1", "reviewer")
+      _ <- (1 to 3).toList.traverse_(n => world.post(Alice, "pi:a1", s"message $n"))
+      _ <- world.pull(Bob, "pi:b1", after = 1, activity = Activity.Idle)
+      other <- elsewhere
+      // The attach's third statement reads the room's participants. Right after it a pull of the same session
+      // commits a new activity and a higher acknowledgement; then the attach updates the participant.
+      store = new InterleavedStore(database, 3, () => { other.pull(Bob, "pi:b1", after = 3, activity = Activity.Busy).unsafeRunSync(); () })
+      attaching <- World.create(store, limits)
+      attached <- attaching.attach(Bob, "pi:b1", "renamed", about = "new words")
+      _ = assert(store.executed.get >= 3)
+      row <- world.participant(Alice, "bob/renamed")
+      _ = assertEquals((row.participant.activity, row.participant.ackedSeq, row.participant.about), (Activity.Busy, 3, "new words"))
+      _ = assertEquals((attached.participant.participant.activity, attached.participant.participant.ackedSeq, attached.cursor), (Activity.Busy, 3, 3))
+      _ = assertEquals(attached.roster.find(_.participant.owner == "bob").map(v => (v.participant.activity, v.participant.ackedSeq)), Some((Activity.Busy, 3)))
+    } yield ()
+  }
+
   check("membership is read with what it protects: an account that retention removes from a room during its read sees the room as it was, or nothing, never what came after") { (world, database) =>
     val plain = new PostgresChatStore(database)
     val elsewhere = World.create(plain, limits)
