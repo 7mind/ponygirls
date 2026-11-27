@@ -4,20 +4,28 @@ export enum Outlook {
     Busy = "Busy",
     Idle = "Idle",
     IdleNoWake = "IdleNoWake",
+    BudgetSpent = "BudgetSpent",
+    BudgetRestored = "BudgetRestored",
+    Held = "Held",
     BlockedOnUser = "BlockedOnUser",
     Away = "Away",
     NotAccepting = "NotAccepting",
-    Present = "Present"
+    Present = "Present",
+    Unknown = "Unknown"
 }
 
 export const Outlook_values: ReadonlyArray<Outlook> = [
     Outlook.Busy,
     Outlook.Idle,
     Outlook.IdleNoWake,
+    Outlook.BudgetSpent,
+    Outlook.BudgetRestored,
+    Outlook.Held,
     Outlook.BlockedOnUser,
     Outlook.Away,
     Outlook.NotAccepting,
-    Outlook.Present
+    Outlook.Present,
+    Outlook.Unknown
 ] as const;
 
 export function Outlook_parse(s: string): Outlook {

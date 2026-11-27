@@ -30,7 +30,7 @@ import type { PullResult } from "@ponygirls/blabber-api/blabber/api/PullResult.j
 import type { RoomEntry } from "@ponygirls/blabber-api/blabber/api/RoomEntry.js";
 import { RosterRequest } from "@ponygirls/blabber-api/blabber/api/RosterRequest.js";
 import { SayRequest } from "@ponygirls/blabber-api/blabber/api/SayRequest.js";
-import { BlabberFailure, CLIENT_CODE, FAILURE_STATUS, isFailureCode, type OthersDirectPolicy, type PersonClient, type SessionClient } from "../client.ts";
+import { BlabberFailure, CLIENT_CODE, FAILURE_STATUS, type FailureReason, isFailureCode, type OthersDirectPolicy, type PersonClient, type SessionClient } from "../client.ts";
 import type { ServiceLimits } from "../limits.ts";
 
 /** Accounts with a login: three ordinary people and an administrator of the service. All are of type `human`. */
@@ -344,9 +344,17 @@ export async function refused(work: Promise<unknown>): Promise<BlabberFailure> {
   return assert.fail("the call was not refused");
 }
 
+/** A refusal with `code` and without a reason: ruling R27 sets one only where the contract lists it. */
 export async function refusedWith(code: string, work: Promise<unknown>): Promise<BlabberFailure> {
   const failure = await refused(work);
-  assert.equal(failure.code, code, failure.message);
+  assert.deepEqual([failure.code, failure.reason], [code, null], failure.message);
+  return failure;
+}
+
+/** A refusal with `code` and `reason` (ruling R27). */
+export async function refusedBecause(code: string, reason: FailureReason, work: Promise<unknown>): Promise<BlabberFailure> {
+  const failure = await refused(work);
+  assert.deepEqual([failure.code, failure.reason], [code, reason], failure.message);
   return failure;
 }
 

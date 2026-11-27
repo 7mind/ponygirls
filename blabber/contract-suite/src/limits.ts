@@ -9,6 +9,9 @@ export interface ServiceLimits {
   pullMaxWaitMs: number;
   pullMaxLimit: number;
   historyMaxLimit: number;
+  /** The fixed rules of a participant's about and of a topic: at most this many characters (code points). */
+  aboutChars: number;
+  topicChars: number;
   presenceWindowMs: number;
   /** The retention of a new room. */
   retentionDays: number;
@@ -26,6 +29,8 @@ export const PRODUCTION_LIMITS: ServiceLimits = Object.freeze({
   pullMaxWaitMs: 25_000,
   pullMaxLimit: 50,
   historyMaxLimit: 100,
+  aboutChars: 200,
+  topicChars: 200,
   presenceWindowMs: 60_000,
   retentionDays: 30,
   sweepIntervalMs: 3_600_000,

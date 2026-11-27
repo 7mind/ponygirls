@@ -485,7 +485,7 @@ test("a backlog arrives as its newest twenty in batches of ten, with the count l
   // A second session of alice's account: each participant may post twenty messages a minute.
   const other = await f.peer("alice", "api-worker-2");
   // The room becomes unreachable; the poll that is reissued for the run finds out.
-  f.service.fault = (operation, owner) => (owner === "pavel" && operation === "pull" ? new BlabberFailure("unavailable", "unavailable", 503, null) : null);
+  f.service.fault = (operation, owner) => (owner === "pavel" && operation === "pull" ? new BlabberFailure("unavailable", "unavailable", 503, null, null) : null);
   f.runStarts();
   await f.scheduler.advance(250);
   assert.deepEqual(f.scheduler.pending(), [1_000], "backing off");
@@ -528,7 +528,8 @@ test("the wake budget is eight deliveries; then messages wait, and the user's ne
     "wake-budget-spent: Blabber: the wake budget of 8 is spent. Further messages will wait for your next prompt; they are still added to the transcript.",
   ]);
   assert.deepEqual(f.noticeMessages()[0].options, { triggerTurn: false, deliverAs: "steer" }, "the notice itself asks for no turn");
-  assert.equal(f.lastPull().activity, Activity.IdleNoWake, "senders are told that this session will not be woken");
+  assert.equal(f.lastPull().activity, Activity.IdleBudgetSpent, "senders are told that this session's wake budget is spent");
+  assert.equal((await f.roster()).find((participant) => participant.handle === SELF).activity, Activity.IdleBudgetSpent, "and the roster shows it");
   await alice.say([SELF], "a ninth, direct");
   await alice.say([], "a tenth");
   assert.deepEqual(f.enqueued.slice(8).map((delivery) => [delivery.options.triggerTurn, delivery.options.deliverAs, delivery.message.details.triggered]),
@@ -540,9 +541,10 @@ test("the wake budget is eight deliveries; then messages wait, and the user's ne
   assert.equal(f.enqueued.at(-1).options.triggerTurn, false);
   f.userInput("rpc");
   await f.scheduler.advance(249);
-  assert.equal(f.lastPull().activity, Activity.IdleNoWake, "the poll is reissued only after the debounce interval");
+  assert.equal(f.lastPull().activity, Activity.IdleBudgetSpent, "the poll is reissued only after the debounce interval");
   await f.scheduler.advance(1);
   assert.equal(f.lastPull().activity, Activity.Idle);
+  assert.equal((await f.roster()).find((participant) => participant.handle === SELF).activity, Activity.Idle, "the roster follows the restored budget");
   await alice.say([], "after the user's input");
   assert.equal(f.enqueued.at(-1).options.triggerTurn, true);
   f.notifications.length = 0;
@@ -568,7 +570,8 @@ test("after the user aborts a run nothing triggers a turn until the user's next 
   assert.equal(f.enqueued[0].options.triggerTurn, true);
   f.abortRun();
   await f.scheduler.advance(250);
-  assert.equal(f.lastPull().activity, Activity.IdleNoWake);
+  assert.equal(f.lastPull().activity, Activity.IdleHeld, "an abort holds the session, and senders are told so");
+  assert.equal((await f.roster()).find((participant) => participant.handle === SELF).activity, Activity.IdleHeld);
   await alice.say([SELF], "after the abort");
   assert.deepEqual([f.enqueued[1].options.triggerTurn, f.enqueued[1].message.details.triggered], [false, false]);
   f.notifications.length = 0;
@@ -577,6 +580,7 @@ test("after the user aborts a run nothing triggers a turn until the user's next 
   f.userInput();
   await f.scheduler.advance(250);
   assert.equal(f.lastPull().activity, Activity.Idle);
+  assert.equal((await f.roster()).find((participant) => participant.handle === SELF).activity, Activity.Idle, "the user's prompt lifts the hold");
   await alice.say([SELF], "after the user's prompt");
   assert.equal(f.enqueued[2].options.triggerTurn, true);
 });
@@ -620,7 +624,7 @@ test("disable stops polling, detaches, hides the tool and records the state", as
 
 test("a failed detach is reported, and the session is disabled regardless", async () => {
   const { f } = await enabled();
-  f.service.fault = (operation) => (operation === "detach" ? new BlabberFailure("unavailable", "unavailable", 503, null) : null);
+  f.service.fault = (operation) => (operation === "detach" ? new BlabberFailure("unavailable", "unavailable", 503, null, null) : null);
   await f.command("disable");
   assert.equal(f.states().at(-1).enabled, false);
   assert.equal(f.toolShown(), false);
@@ -719,7 +723,7 @@ test("an acknowledged first batch that never reached the journal is delivered af
 test("when Pi accepts the first batch of a pull and refuses the second, the cursor stays and nothing is lost", async () => {
   const { f, alice } = await enabled();
   // Twelve messages pile up while the room cannot be polled, then arrive as two batches.
-  f.service.fault = (operation, owner) => (owner === "pavel" && operation === "pull" ? new BlabberFailure("unavailable", "unavailable", 503, null) : null);
+  f.service.fault = (operation, owner) => (owner === "pavel" && operation === "pull" ? new BlabberFailure("unavailable", "unavailable", 503, null, null) : null);
   f.runStarts();
   await f.scheduler.advance(250);
   f.runSettles();
@@ -739,7 +743,7 @@ test("when Pi accepts the first batch of a pull and refuses the second, the curs
   assert.equal(f.lastPull().after, 12);
   // A restart between the two attempts would have resumed after the batch the journal holds, not after the pull.
   const { f: g, alice: sender } = await enabled();
-  g.service.fault = (operation, owner) => (owner === "pavel" && operation === "pull" ? new BlabberFailure("unavailable", "unavailable", 503, null) : null);
+  g.service.fault = (operation, owner) => (owner === "pavel" && operation === "pull" ? new BlabberFailure("unavailable", "unavailable", 503, null, null) : null);
   g.runStarts();
   await g.scheduler.advance(250);
   g.runSettles();
@@ -844,7 +848,7 @@ test("when enqueueMessage throws, the cursor stays and the pull is repeated afte
 test("unauthorized stops polling with one notice until the user enables again", async () => {
   const { f, alice } = await enabled();
   f.notifications.length = 0;
-  f.service.fault = (operation, owner) => (owner === "pavel" && operation === "pull" ? new BlabberFailure("unauthorized", "unauthorized", 401, null) : null);
+  f.service.fault = (operation, owner) => (owner === "pavel" && operation === "pull" ? new BlabberFailure("unauthorized", "unauthorized", 401, null, null) : null);
   f.runStarts();
   await f.scheduler.advance(250);
   assert.deepEqual(f.notices(), [`stopped: Blabber: polling of room ${ROOM} stopped (unauthorized: unauthorized). Run /blabber enable ${ROOM} again once this is resolved.`]);
@@ -888,7 +892,7 @@ test("an incompatible server refuses enable and stops a resumed session", async 
 test("an outage is reported once, shown in the status with its start, and its end is reported once", async () => {
   const { f } = await enabled();
   f.notifications.length = 0;
-  f.service.fault = (operation, owner) => (owner === "pavel" && operation === "pull" ? new BlabberFailure("network", "the request failed", null, null) : null);
+  f.service.fault = (operation, owner) => (owner === "pavel" && operation === "pull" ? new BlabberFailure("network", "the request failed", null, null, null) : null);
   f.runStarts();
   await f.scheduler.advance(250);
   await f.scheduler.advance(1_000 + 2_000 + 4_000);
@@ -955,7 +959,7 @@ test("a failed join after leaving another room disables the session; one within 
   await f.peer("pavel", "taken", ROOM);
   await f.command(`enable ${ROOM} as taken`);
   assert.deepEqual(f.notifications.map(text), [
-    `error: Blabber: could not join room ${ROOM} as taken (conflict: nick is held by another active session of this account). Nothing changed.`,
+    `error: Blabber: could not join room ${ROOM} as taken (conflict (nick-taken): nick is held by another active session of this account). Nothing changed.`,
   ]);
   assert.equal(f.states().length, 1);
   assert.equal(f.service.waiting(), 1, "the session keeps polling as before");
@@ -963,7 +967,7 @@ test("a failed join after leaving another room disables the session; one within 
   await f.peer("pavel", "taken", "perf-hunt");
   await f.command("enable perf-hunt as taken");
   assert.equal(f.notifications.at(-1).message,
-    `Blabber: could not join room perf-hunt as taken (conflict: nick is held by another active session of this account). This session left room ${ROOM} and is now disabled.`);
+    `Blabber: could not join room perf-hunt as taken (conflict (nick-taken): nick is held by another active session of this account). This session left room ${ROOM} and is now disabled.`);
   assert.equal(f.states().at(-1).enabled, false);
   assert.equal(f.toolShown(), false);
   assert.equal(f.service.waiting(), 0);
@@ -985,7 +989,7 @@ test("wake and accept record the state; accept attaches again with the new value
     "info: Blabber: accept own: only messages of sessions of your own account.",
   ]);
   // A refused change is not recorded, and the room is asked to confirm the recorded value before anything else is delivered.
-  f.service.fault = (operation) => (operation === "attach" ? new BlabberFailure("unavailable", "unavailable", 503, null) : null);
+  f.service.fault = (operation) => (operation === "attach" ? new BlabberFailure("unavailable", "unavailable", 503, null, null) : null);
   await f.command("accept room");
   assert.equal(f.states().length, 3);
   assert.equal(f.notifications.at(-1).message, "Blabber: could not change accept (unavailable: unavailable). Accept stays own; nothing is delivered until the room has confirmed that.");
@@ -1098,15 +1102,15 @@ test("the tool acts for the enabled session and throws the server's code and mes
   assert.deepEqual(tool.parameters.required, ["action"]);
   assert.equal(tool.promptGuidelines.length, 6);
   const sent = await tool.execute("call_1", { action: "send", to: ["alice/api-worker"], body: "Review a2eae616." }, undefined, undefined, f.ctx);
-  assert.deepEqual(sent.content, [{ type: "text", text: "sent #1 to alice/api-worker\nalice/api-worker: idle, will see it at its next run" }]);
+  assert.deepEqual(sent.content, [{ type: "text", text: "sent #1 to alice/api-worker\nalice/api-worker: activity not reported" }]);
   const post = f.calls("post")[0].request;
   assert.deepEqual([post.room, post.sessionKey, post.to, post.body], [ROOM, KEY, ["alice/api-worker"], "Review a2eae616."]);
   assert.match(post.requestId, /^pi:call_1:[0-9a-f]{16}$/);
   const who = await tool.execute("call_2", { action: "who" }, undefined, undefined, f.ctx);
   assert.deepEqual(who.content[0].text.split("\n").slice(0, 3), [
     "room deploy-sync: 2 participants",
-    "alice/api-worker · pi · alice@peer-host · peer/model (low) · session alice-api-worker · online, unknown",
-    "pavel/ponygirls-4964 (you) · pi · pavel@devbox · anthropic/claude-opus-5-5 (high) · session 01a1d778-c90f-7154-a879-c88f36224964 · online, idle",
+    "alice/api-worker · pi · alice@peer-host · peer/model (low) · session alice-api-worker · online, activity not reported",
+    "pavel/ponygirls-4964 (you) · pi · pavel@devbox · anthropic/claude-opus-5-5 (high) · session 01a1d778-c90f-7154-a879-c88f36224964 · online, idle, wakes on a direct message",
   ]);
   await alice.say([SELF], "On it.", 1);
   const read = await tool.execute("call_3", { action: "read", limit: 5 }, undefined, undefined, f.ctx);
@@ -1118,7 +1122,7 @@ test("the tool acts for the enabled session and throws the server's code and mes
     `[blabber aaaaab] ${ALICE_LINE}`,
   ]);
   await assert.rejects(tool.execute("call_4", { action: "send", to: ["alice/nobody"], body: "x" }, undefined, undefined, f.ctx),
-    (error) => error.constructor === Error && error.message === "invalid: no active participant alice/nobody; active: alice/api-worker, pavel/ponygirls-4964");
+    (error) => error.constructor === Error && error.message === "invalid (recipient-not-active): no active participant alice/nobody; active: alice/api-worker, pavel/ponygirls-4964");
   const aborted = new AbortController();
   aborted.abort();
   await assert.rejects(tool.execute("call_5", { action: "who" }, aborted.signal, undefined, f.ctx), /^Error: aborted: /);
@@ -1212,7 +1216,7 @@ test("the status of a disabled session shows the identification it would send", 
 test("a change that cannot be reported is said once, shown in the status, and sent with the next change", async () => {
   const { f } = await enabled();
   f.notifications.length = 0;
-  f.service.fault = (operation) => (operation === "attach" ? new BlabberFailure("bad-envelope", "invalid", 400, null) : null);
+  f.service.fault = (operation) => (operation === "attach" ? new BlabberFailure("bad-envelope", "invalid", 400, null, null) : null);
   f.selectModel("openai", "gpt-6");
   await f.scheduler.advance(1_000);
   assert.deepEqual(f.notifications.map(text), [
@@ -1236,7 +1240,7 @@ test("a change that cannot be reported is said once, shown in the status, and se
 test("a change during an outage adds no notice and is reported once the room is back", async () => {
   const { f } = await enabled();
   f.notifications.length = 0;
-  f.service.fault = (operation, owner) => (owner === "pavel" && (operation === "pull" || operation === "attach") ? new BlabberFailure("network", "the request failed", null, null) : null);
+  f.service.fault = (operation, owner) => (owner === "pavel" && (operation === "pull" || operation === "attach") ? new BlabberFailure("network", "the request failed", null, null, null) : null);
   f.runStarts();
   await f.scheduler.advance(250);
   assert.equal(f.notices().length, 1, "the outage notice");
@@ -1645,7 +1649,7 @@ test("a resume attach that is still under way cannot overwrite accept own: membe
   // The other order: a command decided before the resume attach is what that attach sends.
   const { f: g } = await enabled();
   await g.shutdown("reload");
-  g.service.fault = (operation) => (operation === "versions" ? new BlabberFailure("network", "the request failed", null, null) : null);
+  g.service.fault = (operation) => (operation === "versions" ? new BlabberFailure("network", "the request failed", null, null, null) : null);
   await g.start("reload");
   g.service.fault = () => null;
   await g.command("accept own");
@@ -1676,12 +1680,12 @@ test("a malformed handle from the server cannot add a line to the join notice or
 
 test("a tool call during an outage fails as unavailable", async () => {
   const { f } = await enabled();
-  f.service.fault = (operation) => (operation === "post" || operation === "roster" || operation === "history" ? new BlabberFailure("network", "the request failed", null, null) : null);
+  f.service.fault = (operation) => (operation === "post" || operation === "roster" || operation === "history" ? new BlabberFailure("network", "the request failed", null, null, null) : null);
   for (const params of [{ action: "send", body: "x" }, { action: "who" }, { action: "read" }]) {
     await assert.rejects(f.tool().execute("call_1", params, undefined, undefined, f.ctx),
       (error) => error.constructor === Error && error.message === "unavailable: the Blabber server cannot be reached (the request failed)", params.action);
   }
-  f.service.fault = () => new BlabberFailure("unavailable", "unavailable", 503, null);
+  f.service.fault = () => new BlabberFailure("unavailable", "unavailable", 503, null, null);
   await assert.rejects(f.tool().execute("call_2", { action: "who" }, undefined, undefined, f.ctx), /^Error: unavailable: unavailable$/);
 });
 
@@ -1720,8 +1724,8 @@ test("an accept change whose answer is lost is not assumed either way: delivery 
   f.host.attachResult = (result) => {
     if (!lost) return result;
     lost = false;
-    f.service.fault = (operation, owner) => (owner === "pavel" && operation === "attach" ? new BlabberFailure("network", "the request failed", null, null) : null);
-    throw new BlabberFailure("network", "the request failed", null, null);
+    f.service.fault = (operation, owner) => (owner === "pavel" && operation === "attach" ? new BlabberFailure("network", "the request failed", null, null, null) : null);
+    throw new BlabberFailure("network", "the request failed", null, null, null);
   };
   f.notifications.length = 0;
   await f.command("accept room");
@@ -2147,7 +2151,7 @@ test("a model change and an accept change after the token file changed attach wi
 test("unauthorized on a pull stops polling with one notice: no further request, no read of the token file", async () => {
   const { f } = await enabled();
   const reads = f.host.tokenReads;
-  f.service.fault = (operation, owner) => (owner === "pavel" && operation === "pull" ? new BlabberFailure("unauthorized", "unauthorized", 401, null) : null);
+  f.service.fault = (operation, owner) => (owner === "pavel" && operation === "pull" ? new BlabberFailure("unauthorized", "unauthorized", 401, null, null) : null);
   await f.scheduler.advance(PRODUCTION_TIMING.pollWaitMs);
   const requests = f.service.log.length;
   await f.scheduler.advance(10 * PRODUCTION_TIMING.pollWaitMs);
@@ -2173,7 +2177,7 @@ test("a resumed session whose first attach is pending or failed sends nothing fo
   await settle();
   // A failed first attach.
   await f.shutdown("reload");
-  f.service.fault = (operation, owner) => (owner === "pavel" && operation === "attach" ? new BlabberFailure("network", "the request failed", null, null) : null);
+  f.service.fault = (operation, owner) => (owner === "pavel" && operation === "attach" ? new BlabberFailure("network", "the request failed", null, null, null) : null);
   await f.start("reload");
   const failed = f.service.log.length;
   await assert.rejects(f.tool().execute("call-2", { action: "who" }, undefined, undefined, f.ctx), notAttached);
@@ -2256,7 +2260,7 @@ test("the badge: published on enable, counts what waits without waking, resets w
   await alice.say([SELF], "waits");
   assert.deepEqual(badge.draw(), [" 💬 deploy-sync · 1 dm ", "💬1 dm"]);
   // An outage, and its end.
-  f.service.fault = (operation, owner) => (owner === "pavel" && operation === "pull" ? new BlabberFailure("network", "the request failed", null, null) : null);
+  f.service.fault = (operation, owner) => (owner === "pavel" && operation === "pull" ? new BlabberFailure("network", "the request failed", null, null, null) : null);
   f.runStarts();
   await f.scheduler.advance(250);
   assert.deepEqual(badge.draw(), [" 💬 deploy-sync · offline ", "💬off"]);
@@ -2264,7 +2268,7 @@ test("the badge: published on enable, counts what waits without waking, resets w
   await f.scheduler.advance(1_000);
   assert.deepEqual(badge.draw(), [" 💬 deploy-sync ", "💬"]);
   // Polling stops for good.
-  f.service.fault = (operation, owner) => (owner === "pavel" && operation === "pull" ? new BlabberFailure("unauthorized", "unauthorized", 401, null) : null);
+  f.service.fault = (operation, owner) => (owner === "pavel" && operation === "pull" ? new BlabberFailure("unauthorized", "unauthorized", 401, null, null) : null);
   f.runSettles();
   // The pull after the empty recovery probe waits out the pause before it is sent.
   await f.scheduler.advance(1_000);
@@ -2572,7 +2576,7 @@ test("a grant happens once per own-user message: the pull retried after Pi refus
   const { f, alice } = await enabled({ ownUserMessage: "restore-and-lift" });
   const pavel = await joinedPerson(f, "pavel");
   // The room becomes unreachable while messages arrive: they come in one pull of two batches.
-  f.service.fault = (operation, owner) => (owner === "pavel" && operation === "pull" ? new BlabberFailure("unavailable", "unavailable", 503, null) : null);
+  f.service.fault = (operation, owner) => (owner === "pavel" && operation === "pull" ? new BlabberFailure("unavailable", "unavailable", 503, null, null) : null);
   f.runStarts();
   await f.scheduler.advance(250);
   await pavel.say([SELF], "Carry on with the migration.");
@@ -2667,7 +2671,7 @@ test("accept under another account than the saved one: that account's saved posi
   f.entries.splice(0, 0, { type: "custom", customType: "blabber-state", data: { ...f.states().at(-1), owner: "carol", enabled: false, cursor: 50 } });
   await f.shutdown("reload");
   f.host.token = CAROL_TOKEN;
-  f.service.fault = (operation, owner) => (owner === "carol" && operation === "attach" ? new BlabberFailure("network", "the request failed", null, null) : null);
+  f.service.fault = (operation, owner) => (owner === "carol" && operation === "attach" ? new BlabberFailure("network", "the request failed", null, null, null) : null);
   await f.start("reload");
   f.service.fault = () => null;
   await f.command("accept own");

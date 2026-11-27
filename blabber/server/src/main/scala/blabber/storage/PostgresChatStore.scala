@@ -56,7 +56,8 @@ object PostgresChatStore {
   private val States = Map(ParticipantState.Active -> "active", ParticipantState.Left -> "left")
   private val Accepts = Map(Accept.Room -> "room", Accept.Own -> "own")
   private val Activities = Map(Activity.Unknown -> "unknown", Activity.Busy -> "busy", Activity.Idle -> "idle",
-    Activity.IdleNoWake -> "idle-nowake", Activity.BlockedOnUser -> "blocked-on-user")
+    Activity.IdleNoWake -> "idle-nowake", Activity.IdleBudgetSpent -> "idle-budget-spent", Activity.IdleHeld -> "idle-held",
+    Activity.BlockedOnUser -> "blocked-on-user")
   private val MessageKinds = Map(MessageKind.Chat -> "chat", MessageKind.System -> "system")
   private val Events = Map(SystemEvent.Topic -> "topic", SystemEvent.Archived -> "archived", SystemEvent.Unarchived -> "unarchived")
   private def decode[A](names: Map[A, String], stored: String): A =
@@ -98,8 +99,9 @@ object PostgresChatStore {
   private val Visible = "(NOT m.direct OR ? OR m.sender_owner=? OR EXISTS (SELECT 1 FROM message_recipients r WHERE r.room_id=m.room_id AND r.seq=m.seq AND r.owner=?))"
   private def visible(reader: Reader): Seq[Any] = Seq(reader.othersDirect, reader.account, reader.account)
 
-  private val Outlooks = Map(Outlook.Busy -> "busy", Outlook.Idle -> "idle", Outlook.IdleNoWake -> "idle-nowake", Outlook.BlockedOnUser -> "blocked-on-user",
-    Outlook.Away -> "away", Outlook.NotAccepting -> "not-accepting", Outlook.Present -> "present")
+  private val Outlooks = Map(Outlook.Busy -> "busy", Outlook.Idle -> "idle", Outlook.IdleNoWake -> "idle-nowake", Outlook.BudgetSpent -> "budget-spent",
+    Outlook.BudgetRestored -> "budget-restored", Outlook.Held -> "held", Outlook.BlockedOnUser -> "blocked-on-user",
+    Outlook.Away -> "away", Outlook.NotAccepting -> "not-accepting", Outlook.Present -> "present", Outlook.Unknown -> "unknown")
 
   /** A message with its recipients, read by the statement that selects the message. */
   private val MessageColumns = "m.room_id,m.seq,m.kind,m.event,m.sender_owner,m.sender_id,m.sender_handle,m.sender_kind,m.body,m.reply_to,m.created_at," +
@@ -187,14 +189,14 @@ object PostgresChatStore {
             RETURNING (SELECT r.last_seq FROM rooms r WHERE r.id=p.room_id) AS head""", at, id, unlessAfter)(_.getInt("head")).headOption
     def leave(id: Long, at: Instant): Unit =
       if (update(c, "UPDATE participants SET state='left',left_at=? WHERE id=?", at, id) != 1) refuse("unknown participant")
-    def seen(id: Long, after: Int, at: Instant, activity: Activity): Option[Seen] =
+    def seen(id: Long, after: Int, at: Instant, activity: Option[Activity]): Option[Seen] =
       // The update locks the participant's row until the transaction ends: an attach that would change it waits. The head
       // is read once, by this statement, without a lock on the room: the acknowledgement and the answer's head agree.
       rows(c,
         s"""WITH room AS (SELECT r.last_seq FROM rooms r JOIN participants q ON q.room_id=r.id WHERE q.id=?)
-            UPDATE participants p SET acked_seq=GREATEST(p.acked_seq,LEAST(?,room.last_seq)),last_seen_at=?,activity=?
+            UPDATE participants p SET acked_seq=GREATEST(p.acked_seq,LEAST(?,room.last_seq)),last_seen_at=?,activity=COALESCE(?,p.activity)
             FROM room WHERE p.id=? AND p.state='active' RETURNING ${ParticipantColumns.split(',').map("p." + _).mkString(",")},room.last_seq AS head""",
-        id, after, at, Activities(activity), id)(r => Seen(participant(r), r.getInt("head"))).headOption
+        id, after, at, activity.map(Activities), id)(r => Seen(participant(r), r.getInt("head"))).headOption
     def markRead(id: Long, seq: Int): Option[Int] =
       rows(c,
         """UPDATE participants p SET acked_seq=GREATEST(p.acked_seq,LEAST(?,(SELECT r.last_seq FROM rooms r WHERE r.id=p.room_id)))

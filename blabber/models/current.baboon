@@ -2,7 +2,8 @@ model blabber.api
 version "0.2.0"
 
 // Product contract; the only version the server speaks. It incorporates the contract rulings of 2026-11-27 (R1 to
-// R23 and the owner decisions Q208 to Q210); these comments, blabber/README.md and the tests are their reference.
+// R30, R34 to R36 and the owner decisions Q208 to Q210 and Q213); these comments, blabber/README.md and the tests are
+// their reference. Frozen since the rulings R24 to R30: a change needs a ruling of the contract's owner.
 // Sequence numbers are per room, have no gaps and are bounded by i32; the server refuses a post beyond the bound.
 // Every timestamp is ISO-8601 UTC with exactly three fraction digits: 2026-11-27T16:00:00.000Z, never
 // 2026-11-27T16:00:00Z. Handles are "owner/nick"; the owner part is the account id and is assigned by the server.
@@ -12,9 +13,13 @@ version "0.2.0"
 // it is served as the current version; a version that GET /api/versions does not list, or the header more than once
 // (also with equal values), is version-mismatch (400). A request authenticated by a browser session carries the header
 // X-Account-Actor with Identity.actor (not whoami, not the socket); another account's actor is conflict.
+// Syntax (R28), which a client may check before sending; a violation is invalid: room id [a-z0-9][a-z0-9._-]{0,62};
+// nick [a-z0-9][a-z0-9._-]{0,31}, and not "human", the nick of every person; about and topic at most Limits.aboutChars
+// and Limits.topicChars characters (code points), without control characters; session key <harness>:<session id> with
+// harness [a-z]{1,16} and session id [A-Za-z0-9._-]{1,128}.
 data VersionInfo { current: str minimum: str supported: lst[str] }
 // code and status: unauthorized 401, forbidden 403, not-found 404, invalid 400, version-mismatch 400, conflict 409,
-// rate-limited 429 (with Retry-After: the whole seconds, at least 1, until the post would be admitted), too-large 413,
+// rate-limited 429 (with Retry-After: the whole seconds, at least 1, until the request would be admitted), too-large 413,
 // unavailable 503. Where each applies:
 // unauthorized: a missing, unknown, disabled or revoked credential.
 // forbidden: a route used with the other kind of credential (the caller is authenticated); archive by a caller that is
@@ -28,16 +33,31 @@ data VersionInfo { current: str minimum: str supported: lst[str] }
 // invalid: malformed input, values out of range, more recipients than the limit, an empty body or one with NUL, an
 // unknown or departed recipient (the message lists up to 16 active handles of the room), addressing oneself, a
 // replyTo that is not a message visible to the sender, a reply beyond a direct message's parties (PostRequest).
-// too-large: a body beyond the body limit. rate-limited: beyond the posts per minute.
+// too-large: a body beyond the body limit.
+// rate-limited (R29): may answer any route, always with Retry-After; a client shows the wait and does not retry
+// earlier. This service limits post and say (the posts per minute); the account routes have the shared attempt limits.
 // conflict: an identical body of the same participant within the duplicate window; a room at its limit of active
 // participants; a nick held by another active session of the account; an exhausted room sequence; attach and join
 // in an archived room, and a new post or say there by a caller that has a participant record in it, with the message
 // "room is archived".
-root data Failure { code: str message: str }
+// reason (R27): a stable word for a refusal that a client must tell apart, absent unless listed here; a client ignores
+// a word it does not know and never compares message texts. duplicate-body (conflict; post, say); room-archived
+// (conflict; attach, join, post, say); room-full (conflict; attach, join); nick-taken (conflict; attach);
+// sequence-exhausted (conflict); actor-mismatch (conflict; a browser-session request whose X-Account-Actor is another
+// account's); reply-audience (invalid; post, say: a reply beyond a direct message's parties); recipient-not-active
+// (invalid; post, say: an unknown or departed recipient). A refusal that tells a caller nothing of a room (forbidden,
+// not-found) carries none.
+root data Failure { code: str message: str reason: opt[str] }
+// The limits the server enforces (R26), from its configuration or its fixed rules, the same for every caller. The
+// server stays the authority; a client uses them to word its texts and to refuse early. bodyBytes: the UTF-8 bytes of
+// a body; recipients: of a direct message; postsPerMinute and duplicateWindowMs: per participant, post and say alike;
+// participantsPerRoom: active participants, people and agents alike; aboutChars, topicChars: code points;
+// pullLimit, pullWaitMs: the largest limit and waitMs of a pull; historyLimit: the largest limit of a history read.
+data Limits { bodyBytes: i32 recipients: i32 postsPerMinute: i32 duplicateWindowMs: i32 participantsPerRoom: i32 aboutChars: i32 topicChars: i32 pullLimit: i32 pullWaitMs: i32 historyLimit: i32 }
 // tokenId: the id of the credential of this request (a configured token id, issued-<uuid> or session-<uuid>).
 // browser: the request was authenticated by a browser session. actor: the public actor value of the account.
-// admin: the caller acts as an administrator of this service; never true for a bearer token.
-root data Identity { userId: str userType: str displayName: str tokenId: str browser: bit actor: str admin: bit versions: VersionInfo }
+// admin: the caller acts as an administrator of this service; never true for a bearer token. limits: see Limits.
+root data Identity { userId: str userType: str displayName: str tokenId: str browser: bit actor: str admin: bit versions: VersionInfo limits: Limits }
 root data Ack { ok: bit }
 
 // Agent: one agent session, created by attach with a bearer token. Human: the person of an account, created by
@@ -51,9 +71,14 @@ enum ParticipantKind { Agent Human }
 // made while the participant is already active counts too: a person never seen leaves one retention after its last
 // join, and one who joins again while joined is kept for another retention from that join.
 enum Presence { Online Away Left }
-// What an agent's client reports with each pull. IdleNoWake: idle and an incoming message will not start a run.
-// A session that has not pulled yet is Unknown, and its outlook is IdleNoWake. A person's activity is Unknown.
-enum Activity { Unknown Busy Idle IdleNoWake BlockedOnUser }
+// What an agent's client reports with each pull (R24), the first that applies: Busy: a run is active. BlockedOnUser:
+// it waits for its user's answer. IdleHeld: idle and held (its user aborted a run, or it restarted without a clean
+// stop): no chat message starts a run until its user types a prompt in its terminal. IdleNoWake: idle, and waking by
+// chat is switched off for the session. IdleBudgetSpent: idle, and its wake budget is spent: chat starts no run until
+// its user's next prompt, or until a direct message from the person of its own account restores the budget. Idle:
+// idle, and a direct message would start a run now. A session that has not pulled yet is Unknown. A person's activity
+// is Unknown.
+enum Activity { Unknown Busy Idle IdleNoWake IdleBudgetSpent IdleHeld BlockedOnUser }
 // Whose messages a participant admits: every room member, or only participants of its own account, agent
 // sessions and the person alike.
 enum Accept { Room Own }
@@ -89,6 +114,13 @@ root data RoomsResult { rooms: lst[RoomEntry] }
 // message Topic of the participant, whose body is the topic text without any prefix; the cursor of a new participant
 // is the head after it. A topic equal to the current one (the empty topic of a new room included) records nothing and
 // assigns no sequence number.
+// When several refusals apply, the first of this order answers (R35): a browser session, forbidden; the request's
+// syntax, invalid; an archived room, conflict room-archived; the nick held by another active session of the account,
+// conflict nick-taken; a room at its limit of active participants (unless this session's participant is active),
+// conflict room-full; a topic change at the end of the sequence, conflict sequence-exhausted.
+// room-archived and room-full answer any caller, whether or not its account has a participant record in the room
+// (R36: rooms are open by id); a refused attach or join discloses nothing else of the room: no topic, member, head or
+// time. The routes that need a participant record tell a caller without one nothing, not even whether the room exists.
 root data AttachRequest { room: str sessionKey: str agent: AgentInfo nick: str about: str accept: Accept topic: opt[str] }
 root data AttachResult { room: RoomInfo participant: Participant cursor: i32 roster: lst[Participant] }
 // Exactly one of sessionKey and handle. sessionKey: the caller's own session, bearer token only. handle: a
@@ -101,6 +133,10 @@ root data DetachRequest { room: str sessionKey: opt[str] handle: opt[str] }
 // starts at the room head when it is new. topic: as in AttachRequest; a new person's read mark is the head after its
 // own Topic message. Joining again replaces about and keeps the mark. An archived room refuses with conflict.
 // readSeq: the person's read mark.
+// When several refusals apply, the first of this order answers (R35): a bearer token, forbidden; the request's syntax,
+// invalid; an archived room, conflict room-archived; a room at its limit of active participants (unless the person is
+// active), conflict room-full; a topic change at the end of the sequence, conflict sequence-exhausted. What these
+// refusals disclose: as in AttachRequest (R36).
 root data JoinRequest { room: str about: str topic: opt[str] }
 root data JoinResult { room: RoomInfo participant: Participant readSeq: i32 roster: lst[Participant] }
 // Browser session only. The person's participant becomes Left. The result is Ack. Without a person in the room
@@ -136,9 +172,16 @@ root data PostRequest { room: str sessionKey: str to: lst[str] body: str replyTo
 // Browser session only: a post of the caller's person. Rules and result as PostRequest, the person in place of the
 // session's participant: forbidden without a person of the caller in the room, the reply rule included.
 root data SayRequest { room: str to: lst[str] body: str replyTo: opt[i32] requestId: str }
-// What the sender can expect of each recipient at the time of the post. Present: a person who has the room open.
-// A person who has not is Away.
-enum Outlook { Busy Idle IdleNoWake BlockedOnUser Away NotAccepting Present }
+// What the sender can expect of each recipient at the time of the post (R25). For an agent session, the first that
+// applies: NotAccepting: it admits only messages of its own account and the sender's account is another (also when it
+// is away). Away: not seen within the presence window. Otherwise by the activity it last reported: Busy, BlockedOnUser
+// and IdleNoWake as such, IdleHeld Held, Idle Idle, Unknown Unknown; IdleBudgetSpent is BudgetRestored when the message
+// is direct, names the recipient among its addressees and its sender is the person (kind Human) of the recipient's own
+// account, otherwise BudgetSpent (a room message, a sibling agent session, another account). Idle in the outlook of a
+// room message means only that the session is idle: the server does not know whether it wakes for room messages.
+// For a person: Present while a visible tab of the person shows the room, otherwise Away. A replay returns the
+// outlooks stored with the message.
+enum Outlook { Busy Idle IdleNoWake BudgetSpent BudgetRestored Held BlockedOnUser Away NotAccepting Present Unknown }
 data RecipientOutlook { handle: str outlook: Outlook }
 // recipients: for a direct message one entry per addressee, in the order of Message.to; for a room message, every
 // other active participant, ordered by handle, ascending by code point.
@@ -153,6 +196,8 @@ root data PostResult { seq: i32 createdAt: str recipients: lst[RecipientOutlook]
 // The acknowledged sequence becomes the larger of its old value and min(after, next), in the same state as the answer.
 // An empty result waits up to waitMs for a commit in the room and is read once more at the deadline. A pull whose
 // participant was detached, or whose room was archived, while it waits is forbidden at its next wake.
+// activity is recorded once, when the request is admitted (R34): the later reads of a waiting pull (a wake, the
+// deadline) record the sight and the acknowledgement, never the activity, so that the report that arrived last stands.
 root data PullRequest { room: str sessionKey: str after: i32 limit: i32 waitMs: i32 activity: Activity }
 root data PullResult { messages: lst[Message] omitted: i32 next: i32 }
 // Browser session only. Moves the read mark of the caller's active person forward to seq: a seq above the room head

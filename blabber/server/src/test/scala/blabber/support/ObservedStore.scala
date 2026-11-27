@@ -51,7 +51,7 @@ class ForwardingTransaction(underlying: ChatTransaction) extends ChatTransaction
   def touch(id: Long, at: Instant, unlessAfter: Instant): Option[Int] = underlying.touch(id, at, unlessAfter)
   def readable(room: String, reader: Reader): Option[Room] = underlying.readable(room, reader)
   def leave(id: Long, at: Instant): Unit = underlying.leave(id, at)
-  def seen(id: Long, after: Int, at: Instant, activity: Activity): Option[Seen] = underlying.seen(id, after, at, activity)
+  def seen(id: Long, after: Int, at: Instant, activity: Option[Activity]): Option[Seen] = underlying.seen(id, after, at, activity)
   def markRead(id: Long, seq: Int): Option[Int] = underlying.markRead(id, seq)
   def message(room: String, seq: Int): Option[Message] = underlying.message(room, seq)
   def postByRequest(senderId: Long, requestId: String): Option[StoredPost] = underlying.postByRequest(senderId, requestId)

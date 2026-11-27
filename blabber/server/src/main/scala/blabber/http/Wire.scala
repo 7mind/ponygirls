@@ -41,9 +41,12 @@ object Wire {
   private val TimestampFormat = DateTimeFormatter.ofPattern("uuuu-MM-dd'T'HH:mm:ss.SSS'Z'").withZone(ZoneOffset.UTC)
   def timestamp(at: Instant): String = TimestampFormat.format(at)
 
-  def failure(fault: Fault): api.Failure = api.Failure(fault.code.wire, fault.message)
-  def identity(caller: Caller): api.Identity = api.Identity(caller.accountId, caller.accountType.wire, caller.displayName, caller.credentialId,
-    caller.credential == CredentialKind.BrowserSession, Actor.of(caller.accountId), caller.administrator, versions)
+  def failure(fault: Fault): api.Failure = api.Failure(fault.code.wire, fault.message, fault.reason.map(_.wire))
+  /** The limits the service enforces (ruling R26): the configured ones and the fixed rules of [[Syntax]]. */
+  def limits(value: Limits): api.Limits = api.Limits(value.bodyBytes, value.recipients, value.postsPerMinute, value.duplicateWindow.toMillis.toInt,
+    value.participantsPerRoom, Syntax.MaxAboutChars, Syntax.MaxTopicChars, value.pullMaxLimit, value.pullMaxWait.toMillis.toInt, value.historyMaxLimit)
+  def identity(caller: Caller, enforced: Limits): api.Identity = api.Identity(caller.accountId, caller.accountType.wire, caller.displayName, caller.credentialId,
+    caller.credential == CredentialKind.BrowserSession, Actor.of(caller.accountId), caller.administrator, versions, limits(enforced))
 
   private def accept(value: api.Accept): Accept = value match {
     case api.Accept.Room => Accept.Room
@@ -58,6 +61,8 @@ object Wire {
     case api.Activity.Busy => Activity.Busy
     case api.Activity.Idle => Activity.Idle
     case api.Activity.IdleNoWake => Activity.IdleNoWake
+    case api.Activity.IdleBudgetSpent => Activity.IdleBudgetSpent
+    case api.Activity.IdleHeld => Activity.IdleHeld
     case api.Activity.BlockedOnUser => Activity.BlockedOnUser
   }
   private def activity(value: Activity): api.Activity = value match {
@@ -65,6 +70,8 @@ object Wire {
     case Activity.Busy => api.Activity.Busy
     case Activity.Idle => api.Activity.Idle
     case Activity.IdleNoWake => api.Activity.IdleNoWake
+    case Activity.IdleBudgetSpent => api.Activity.IdleBudgetSpent
+    case Activity.IdleHeld => api.Activity.IdleHeld
     case Activity.BlockedOnUser => api.Activity.BlockedOnUser
   }
   private def presence(value: Presence): api.Presence = value match {
@@ -76,10 +83,14 @@ object Wire {
     case Outlook.Busy => api.Outlook.Busy
     case Outlook.Idle => api.Outlook.Idle
     case Outlook.IdleNoWake => api.Outlook.IdleNoWake
+    case Outlook.BudgetSpent => api.Outlook.BudgetSpent
+    case Outlook.BudgetRestored => api.Outlook.BudgetRestored
+    case Outlook.Held => api.Outlook.Held
     case Outlook.BlockedOnUser => api.Outlook.BlockedOnUser
     case Outlook.Away => api.Outlook.Away
     case Outlook.NotAccepting => api.Outlook.NotAccepting
     case Outlook.Present => api.Outlook.Present
+    case Outlook.Unknown => api.Outlook.Unknown
   }
   private def event(value: SystemEvent): api.SystemEvent = value match {
     case SystemEvent.Topic => api.SystemEvent.Topic

@@ -52,7 +52,7 @@ final class EmberSuite extends ChatSuite {
 
   check("a request larger than the bound is refused over a socket") { server => for {
     reply <- server.post("post", Accounts.Alice, "{\"body\":\"" + "x" * Http.maxRequestBytes(Fixtures.limits) + "\"}")
-    _ = assertEquals((reply.statusCode, reply.body), (413, """{"code":"too-large","message":"request too large"}"""))
+    _ = assertEquals((reply.statusCode, reply.body), (413, """{"code":"too-large","message":"request too large","reason":null}"""))
   } yield () }
 
   private def request(operation: String, token: String, body: String): Array[Byte] = {

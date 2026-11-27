@@ -47,18 +47,23 @@ test("a batch triggers a turn only when its wake mode admits it, budget is left 
   }
 });
 
-test("the reported activity is busy during a run, otherwise whether a direct message would wake the session now", () => {
-  // running, wake, budget, abortHold -> activity
+test("the reported activity (R24): busy during a run; idle and held, then waking off, then a spent budget, then idle", () => {
+  // running, wake, budget, abortHold -> activity; the first that applies wins.
   const table: Array<[boolean, WakeMode, number, boolean, Activity]> = [
     [true, "dm", 8, false, Activity.Busy],
     [true, "off", 0, true, Activity.Busy],
     [false, "dm", 8, false, Activity.Idle],
     [false, "all", 1, false, Activity.Idle],
     [false, "off", 8, false, Activity.IdleNoWake],
-    [false, "dm", 0, false, Activity.IdleNoWake],
-    [false, "all", 0, false, Activity.IdleNoWake],
-    [false, "dm", 8, true, Activity.IdleNoWake],
-    [false, "all", 8, true, Activity.IdleNoWake],
+    [false, "dm", 0, false, Activity.IdleBudgetSpent],
+    [false, "all", 0, false, Activity.IdleBudgetSpent],
+    [false, "dm", 8, true, Activity.IdleHeld],
+    [false, "all", 8, true, Activity.IdleHeld],
+    // Several at once: the hold before waking off, waking off before a spent budget.
+    [false, "off", 8, true, Activity.IdleHeld],
+    [false, "dm", 0, true, Activity.IdleHeld],
+    [false, "off", 0, true, Activity.IdleHeld],
+    [false, "off", 0, false, Activity.IdleNoWake],
   ];
   for (const [running, wake, budget, abortHold, expected] of table) {
     assert.equal(reportedActivity(running, wake, budget, abortHold), expected, `running=${running} wake=${wake} budget=${budget} abortHold=${abortHold}`);
