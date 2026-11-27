@@ -167,6 +167,9 @@ trait AttachContract { self: ContractBase =>
     _ = assertEquals(all.map(_.agent), Vector(Some(agentOf("pi:a1")), Some(agentOf("pi:b1")), Some(agentOf("pi:b1"))))
     listed <- world.service.rooms(Alice)
     _ = assertEquals(listed.map(entry => (entry.room.topic, entry.room.lastSeq)), Vector(("", 3)))
+    // The empty topic of a new room is its current one.
+    fresh <- world.attach(Carol, "pi:c1", "worker", room = "fresh", topic = Some(""))
+    _ = assertEquals((fresh.room.topic, fresh.room.lastSeq, fresh.cursor), ("", 0, 0))
   } yield () }
 
   check("presence is Online within the presence window, Away after it, Online again after a pull, Left after a detach") { world => for {

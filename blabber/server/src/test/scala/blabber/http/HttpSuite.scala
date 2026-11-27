@@ -66,9 +66,9 @@ final class HttpSuite extends ChatSuite {
 
   check("a conversation over the wire: attach, post, pull, history, roster, rooms, detach") { routes => for {
     attached <- routes.attach(Accounts.Alice, "pi:a1", "api", topic = Some("release 12")).map(_.as(api.AttachResult.codecJson))
-    _ = assertEquals(attached.room, api.RoomInfo("deploy-sync", "release 12", 30, 1, "alice", "2026-11-26T18:40:00Z", None, None))
+    _ = assertEquals(attached.room, api.RoomInfo("deploy-sync", "release 12", 30, 1, "alice", "2026-11-26T18:40:00.000Z", None, None))
     _ = assertEquals(attached.participant, api.Participant("alice/api", "alice", "api", api.ParticipantKind.Agent, "", Some(Routes.agent("pi:a1")), "", api.Presence.Online,
-      api.Activity.Unknown, api.Accept.Room, Some("2026-11-26T18:40:00Z"), Some(1)))
+      api.Activity.Unknown, api.Accept.Room, Some("2026-11-26T18:40:00.000Z"), Some(1)))
     _ = assertEquals((attached.cursor, attached.roster), (1, List(attached.participant)))
     joined <- routes.attach(Accounts.Bob, "pi:b1", "reviewer", accept = api.Accept.Own).map(_.as(api.AttachResult.codecJson))
     _ = assertEquals((joined.cursor, joined.roster.map(_.handle), joined.participant.kind, joined.participant.accept), (1, List("alice/api", "bob/reviewer"), api.ParticipantKind.Agent, api.Accept.Own))
@@ -94,7 +94,7 @@ final class HttpSuite extends ChatSuite {
     page <- routes.call("history", Accounts.Bob, api.HistoryRequest.codecJson, api.HistoryRequest("deploy-sync", Some(3), None, 1, false)).map(_.as(api.HistoryResult.codecJson))
     _ = assertEquals((page.messages.map(_.seq), page.next), (List(2), 3))
     rooms <- routes.get("/api/v1/rooms", Some(Accounts.Bob)).map(_.as(api.RoomsResult.codecJson))
-    _ = assertEquals(rooms.rooms, List(api.RoomEntry(api.RoomInfo("deploy-sync", "release 12", 30, 3, "alice", "2026-11-26T18:40:00Z", None, None), true, false,
+    _ = assertEquals(rooms.rooms, List(api.RoomEntry(api.RoomInfo("deploy-sync", "release 12", 30, 3, "alice", "2026-11-26T18:40:00.000Z", None, None), true, false,
       0, 2, 0, 2, Some("2026-11-26T18:40:01.500Z"), None, None, None)))
     // The token of an administrator's account removes nobody else's participant; the owner's token does.
     refused <- routes.call("detach", Accounts.Root, api.DetachRequest.codecJson, api.DetachRequest("deploy-sync", None, Some("bob/reviewer")))
@@ -105,6 +105,30 @@ final class HttpSuite extends ChatSuite {
     _ = assertEquals(roster.participants.map(p => (p.handle, p.presence, p.ackedSeq)), List(("alice/api", api.Presence.Online, Some(1)), ("bob/reviewer", api.Presence.Left, Some(1))))
     _ = assertEquals(roster.room.lastSeq, 3)
   } yield () }
+
+  check("every timestamp on the wire has exactly three fraction digits, also at a whole second") { routes =>
+    val whole = "2026-11-26T18:40:00.000Z"
+    for {
+      attached <- routes.attach(Accounts.Alice, "pi:a1", "api", topic = Some("plans")).map(_.as(api.AttachResult.codecJson))
+      _ <- routes.attach(Accounts.Bob, "pi:b1", "reviewer")
+      posted <- routes.post(Accounts.Alice, "pi:a1", "at a whole second").map(_.as(api.PostResult.codecJson))
+      pulled <- routes.pull(Accounts.Bob, "pi:b1", after = 0).map(_.as(api.PullResult.codecJson))
+      history <- routes.call("history", Accounts.Bob, api.HistoryRequest.codecJson, api.HistoryRequest("deploy-sync", None, None, 10, false)).map(_.as(api.HistoryResult.codecJson))
+      roster <- routes.call("roster", Accounts.Bob, api.RosterRequest.codecJson, api.RosterRequest("deploy-sync")).map(_.as(api.RosterResult.codecJson))
+      rooms <- routes.get("/api/v1/rooms", Some(Accounts.Bob)).map(_.as(api.RoomsResult.codecJson))
+      archived <- routes.browser("archive", "root", api.ArchiveRequest.codecJson, api.ArchiveRequest("deploy-sync", true)).map(_.as(api.ArchiveResult.codecJson))
+      stamps = List(attached.room.createdAt, posted.createdAt) ++ attached.participant.lastSeenAt ++ pulled.messages.map(_.createdAt) ++
+        history.messages.map(_.createdAt) ++ roster.participants.flatMap(_.lastSeenAt) ++ rooms.rooms.flatMap(entry => entry.lastVisibleAt.toList :+ entry.room.createdAt) ++
+        archived.room.archivedAt :+ archived.room.createdAt
+      _ = assertEquals(stamps.size, 13)
+      _ = assertEquals(stamps.distinct, List(whole))
+      _ <- routes.browser("archive", "root", api.ArchiveRequest.codecJson, api.ArchiveRequest("deploy-sync", false))
+      _ <- routes.attach(Accounts.Bob, "pi:b1", "reviewer")
+      _ <- routes.world.time.advance(10.millis)
+      later <- routes.post(Accounts.Bob, "pi:b1", "ten milliseconds later").map(_.as(api.PostResult.codecJson))
+      _ = assertEquals((later.seq, later.createdAt), (5, "2026-11-26T18:40:00.010Z"))
+    } yield ()
+  }
 
   check("a request may name the version it speaks; another version, or the header twice, is version-mismatch before the credential is looked at") { routes =>
     def whoami(token: String, versions: List[String]): IO[Reply] = {
@@ -151,16 +175,16 @@ final class HttpSuite extends ChatSuite {
     joined <- routes.browser("join", "alice", api.JoinRequest.codecJson, api.JoinRequest("deploy-sync", "in person", None)).map(_.as(api.JoinResult.codecJson))
     person = api.Participant("alice/human", "alice", "human", api.ParticipantKind.Human, "Alice", None, "in person", api.Presence.Away, api.Activity.Unknown,
       api.Accept.Room, None, None)
-    _ = assertEquals(joined, api.JoinResult(api.RoomInfo("deploy-sync", "", 30, 0, "alice", "2026-11-26T18:40:00Z", None, None), person, 0, List(person)))
+    _ = assertEquals(joined, api.JoinResult(api.RoomInfo("deploy-sync", "", 30, 0, "alice", "2026-11-26T18:40:00.000Z", None, None), person, 0, List(person)))
     _ <- routes.attach(Accounts.Bob, "pi:b1", "reviewer")
     _ <- routes.post(Accounts.Bob, "pi:b1", "for alice in person", to = List("alice/human"))
     said <- routes.browser("say", "alice", api.SayRequest.codecJson, api.SayRequest("deploy-sync", List("bob/reviewer"), "hello from a person", Some(1), "say-1")).map(_.as(api.PostResult.codecJson))
-    _ = assertEquals(said, api.PostResult(2, "2026-11-26T18:40:00Z", List(api.RecipientOutlook("bob/reviewer", api.Outlook.IdleNoWake)), false))
+    _ = assertEquals(said, api.PostResult(2, "2026-11-26T18:40:00.000Z", List(api.RecipientOutlook("bob/reviewer", api.Outlook.IdleNoWake)), false))
     marked <- routes.browser("read-mark", "alice", api.MarkReadRequest.codecJson, api.MarkReadRequest("deploy-sync", 1)).map(_.as(api.MarkReadResult.codecJson))
     _ = assertEquals(marked, api.MarkReadResult("deploy-sync", 1))
     rooms <- routes.browserGet("/api/v1/rooms", "alice").map(_.as(api.RoomsResult.codecJson))
     _ = assertEquals(rooms.rooms.map(e => (e.member, e.joined, e.people, e.agents, e.peopleOnline, e.agentsOnline, e.lastVisibleAt, e.readSeq, e.unread, e.unreadDirect)),
-      List((true, true, 1, 1, 0, 1, Some("2026-11-26T18:40:00Z"), Some(1), Some(0), Some(0))))
+      List((true, true, 1, 1, 0, 1, Some("2026-11-26T18:40:00.000Z"), Some(1), Some(0), Some(0))))
     bobRooms <- routes.get("/api/v1/rooms", Some(Accounts.Bob)).map(_.as(api.RoomsResult.codecJson))
     _ = assertEquals(bobRooms.rooms.map(e => (e.joined, e.readSeq, e.unread, e.unreadDirect)), List((false, None, None, None)))
     roster <- routes.call("roster", Accounts.Bob, api.RosterRequest.codecJson, api.RosterRequest("deploy-sync")).map(_.as(api.RosterResult.codecJson))
@@ -181,12 +205,12 @@ final class HttpSuite extends ChatSuite {
     asked <- routes.browser("history", "root", api.HistoryRequest.codecJson, api.HistoryRequest("deploy-sync", None, None, 10, true)).map(_.as(api.HistoryResult.codecJson))
     _ = assertEquals((plain.messages.map(_.seq), asked.messages.map(_.seq), plain.next, plain.head), (Nil, List(1), 1, 1))
     archived <- routes.browser("archive", "root", api.ArchiveRequest.codecJson, api.ArchiveRequest("deploy-sync", true)).map(_.as(api.ArchiveResult.codecJson))
-    _ = assertEquals(archived.room, api.RoomInfo("deploy-sync", "", 30, 2, "alice", "2026-11-26T18:40:00Z", Some("2026-11-26T18:40:00Z"), Some("root")))
+    _ = assertEquals(archived.room, api.RoomInfo("deploy-sync", "", 30, 2, "alice", "2026-11-26T18:40:00.000Z", Some("2026-11-26T18:40:00.000Z"), Some("root")))
     conflict <- routes.attach(Accounts.Alice, "pi:a1", "api")
     _ = assertEquals(assertFailure(conflict, 409, "conflict").message, "room is archived")
     system <- routes.call("history", Accounts.Bob, api.HistoryRequest.codecJson, api.HistoryRequest("deploy-sync", None, Some(1), 10, false)).map(_.as(api.HistoryResult.codecJson))
     _ = assertEquals(system.messages, List(api.Message("deploy-sync", 2, api.MessageKind.System, "root", None, None, None, Some(api.SystemEvent.Archived), Nil, "", None,
-      "2026-11-26T18:40:00Z")))
+      "2026-11-26T18:40:00.000Z")))
     reopened <- routes.browser("archive", "root", api.ArchiveRequest.codecJson, api.ArchiveRequest("deploy-sync", false)).map(_.as(api.ArchiveResult.codecJson))
     _ = assertEquals((reopened.room.archivedAt, reopened.room.archivedBy, reopened.room.lastSeq), (None, None, 3))
     notAdmin <- routes.browser("archive", "alice", api.ArchiveRequest.codecJson, api.ArchiveRequest("deploy-sync", true))
@@ -203,7 +227,8 @@ final class HttpSuite extends ChatSuite {
       _ = assertEquals(ok.status, 200, ok.body)
       malformed <- List("", "{", "[1,", attach + "{}", attach.replace("\"about\":\"\"", "\"about\":\"\",\"about\":\"twice\""),
         attach.replace("\"about\":\"\"", "\"about\":\"nul\\u0000\""), attach.replace("\"about\":\"\"", "\"about\":\"\\ud83d\""),
-        attach.replace("\"about\":\"\"", "\"about\":{\"a\":{\"b\":{}}}")).traverse(body => routes.raw("attach", Accounts.Alice, body))
+        attach.replace("\"about\":\"\"", "\"about\":{\"a\":{\"b\":{}}}"), attach.replace("\"harness\":\"pi\"", "\"harness\":\"pi\",\"harness\":\"pi\""),
+        attach.replace("\"nick\":\"api\"", "\"nick\":\"api\",\"nick\":\"api\"")).traverse(body => routes.raw("attach", Accounts.Alice, body))
       _ = malformed.foreach(reply => assertEquals(assertFailure(reply, 400, "invalid").message, "malformed JSON"))
       foreign <- List(
         "attach" -> "[]", "attach" -> "null", "attach" -> "{}", "attach" -> attach.replace("\"topic\":null", "\"topic\":7"),

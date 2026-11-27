@@ -2,7 +2,7 @@
  * The client contract of `blabber.api` 0.2.0 as a suite over a world factory, so that the same cases run against the
  * in-memory service, against the HTTP clients in front of it, and against the real server. The clauses are the
  * comments of `blabber/models/current.baboon`, sections 5 and 7 of the design, the pilot's behaviour that 0.2.0 keeps
- * (`blabber/README.md`) and the contract rulings of sets 1 and 2. A refusal is asserted with its code where one of
+ * (`blabber/README.md`) and the contract rulings of sets 1 to 3. A refusal is asserted with its code where one of
  * them pins it, and otherwise as one of the contract's codes.
  */
 import { administratorCases } from "./administrator.ts";
