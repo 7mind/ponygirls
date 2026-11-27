@@ -11,6 +11,7 @@ package blabber.api {
     case object BlockedOnUser extends Outlook
     case object Away extends Outlook
     case object NotAccepting extends Outlook
+    case object Present extends Outlook
     
     def parse(s: String): Option[Outlook] = {
       s match {
@@ -20,6 +21,7 @@ package blabber.api {
         case "BlockedOnUser" => Some(BlockedOnUser)
         case "Away" => Some(Away)
         case "NotAccepting" => Some(NotAccepting)
+        case "Present" => Some(Present)
         case _ => None
       }
     }
@@ -30,7 +32,8 @@ package blabber.api {
       IdleNoWake,
       BlockedOnUser,
       Away,
-      NotAccepting
+      NotAccepting,
+      Present
     ) 
   }
   
@@ -58,7 +61,7 @@ package blabber.api {
       }
     }
   
-    def baboonDomainVersion: String = "0.1.0"
+    def baboonDomainVersion: String = "0.2.0"
     
     def baboonDomainIdentifier: String = "blabber.api"
     
