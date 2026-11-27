@@ -1624,7 +1624,7 @@ esac
 # Every creation and write is checked before any handoff is recorded; a
 # failure names the variable and stops the launch before any tool starts, and
 # the EXIT trap removes what exists. Everything lives in one private staging
-# directory (mode 0700) in XDG_RUNTIME_DIR, else /tmp: the composed file
+# directory (mode 0700) in XDG_RUNTIME_DIR, or /tmp: the composed file
 # "env", the copies under "tokens". The handoff (CREDENTIAL_ARGS) follows
 # every other bind, so no later bind covers it; where a bind exposes the
 # staging directory's host path in the sandbox, an empty directory is bound
@@ -1637,14 +1637,19 @@ stage_failure() {
   echo "yolo: $1: cannot stage the credential ($2)" >&2
   exit 3
 }
-# ensure_staging_directory NAME: create the private staging directory once.
-# Its path is carried in bind specifications, which split at a comma: an
-# XDG_RUNTIME_DIR with a comma is the one case refused.
+# ensure_staging_directory NAME: create the private staging directory once, in
+# XDG_RUNTIME_DIR when it is a writable directory of the user's whose path a
+# bind specification can carry (no comma), else in /tmp: as the XDG base
+# directory specification asks, an unusable XDG_RUNTIME_DIR (missing after
+# su, not writable) is set aside with a warning.
 ensure_staging_directory() {
-  local +x dir="${XDG_RUNTIME_DIR:-/tmp}"
+  local +x dir="${XDG_RUNTIME_DIR:-}"
   [[ -z "$STAGING_DIR" ]] || return 0
-  if [[ $COWBOY_RIDE -eq 0 && "$dir" == *,* ]]; then
-    stage_failure "$1" "the staging directory '$dir' contains a comma, which a bind specification cannot carry"
+  if [[ -z "$dir" ]]; then
+    dir=/tmp
+  elif [[ "$dir" == *,* || ! -d "$dir" || ! -O "$dir" || ! -w "$dir" || ! -x "$dir" ]]; then
+    echo "warning: XDG_RUNTIME_DIR '$dir' cannot hold the credential staging directory (a writable directory of yours, without a comma); staging in /tmp" >&2
+    dir=/tmp
   fi
   STAGING_DIR="$(mktemp -d "$dir/yolo-secrets.XXXXXX")" ||
     stage_failure "$1" 'the private staging directory cannot be created'
