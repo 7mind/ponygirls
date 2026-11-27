@@ -3,6 +3,7 @@ package blabber.storage
 import blabber.domain.*
 import cats.effect.IO
 import java.time.Instant
+import ponygirls.retrieval.{RetrievalPage, RetrievalQuery, SourceProjection}
 
 /** The durable state of the service. One `transaction` is atomic and isolated from the effects of unfinished ones;
   * `work` is synchronous, runs once, and its failure leaves the state unchanged. */
@@ -73,6 +74,18 @@ final case class Expired(messages: Int, participants: Int, absent: Int) {
 }
 object Expired {
   val none: Expired = Expired(0, 0, 0)
+}
+
+/** How the search index names the source of a message: room ids hold no `/`, and a room's sequences never repeat. */
+object SearchSource {
+  private val Separator = '/'
+  def id(room: String, seq: Int): String = s"$room$Separator$seq"
+  /** The room and sequence of a source id this store wrote. */
+  def parse(id: String): (String, Int) = {
+    val at = id.lastIndexOf(Separator)
+    if (at <= 0) throw new IllegalStateException("search index invariant: a source id that names no message")
+    (id.substring(0, at), id.substring(at + 1).toIntOption.getOrElse(throw new IllegalStateException("search index invariant: a source id that names no message")))
+  }
 }
 
 /** Storage primitives. They hold no rule of the service except the two visibility predicates of [[Message]], which a
@@ -147,11 +160,25 @@ trait ChatTransaction {
   def readableRooms(reader: Reader): Map[String, Int]
   /** The room and its participants in creation order, under the same condition and as one state of the store. */
   def roster(room: String, reader: Reader): Option[(Room, Vector[Participant])]
+  /** The rooms in which the account has a participant, active or left, each with whether it is archived; one state of
+    * the store. */
+  def memberRooms(account: String): Map[String, Boolean]
+  /** The Chat messages of the room with a sequence above `after`, of the sender account when one is given, oldest first,
+    * at most `limit`. */
+  def chatMessages(room: String, sender: Option[String], after: Int, limit: Int): Vector[Message]
+
+  /** Stores the projection in the search index, replacing what the index held for its source. */
+  def indexSource(source: SourceProjection): Unit
+  /** Removes every row the search index holds for the source; nothing for a source it does not hold. */
+  def purgeSource(id: String): Unit
+  /** One page of the search index for the query: hits, total and pending of one state of the store. */
+  def searchIndex(query: RetrievalQuery, vector: Option[List[Double]]): RetrievalPage
 
   /** Marks as left at `at` the room's active participants whose last sight (the later of the last-seen time and the time
     * they became active) is before `seenBefore`; how many. */
   def absent(room: String, seenBefore: Instant, at: Instant): Int
-  /** Deletes the room's messages created before `cutoff` and its participants that left before `cutoff`. A remaining
-    * message keeps the owner, handle and agent of a sender or recipient that is deleted. */
+  /** Deletes the room's messages created before `cutoff`, with every row the search index holds for them, and its
+    * participants that left before `cutoff`. A remaining message keeps the owner, handle and agent of a sender or
+    * recipient that is deleted. */
   def expire(room: String, cutoff: Instant): Expired
 }

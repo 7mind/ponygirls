@@ -2,7 +2,7 @@ package blabber.http
 
 import baboon.runtime.shared.BaboonJsonCodec
 import blabber.api
-import blabber.application.ChatService
+import blabber.application.{ChatService, SearchService}
 import blabber.domain.{Caller, CredentialKind, Fault, FaultCode, Limits}
 import cats.effect.{Deferred, IO}
 import cats.syntax.all.*
@@ -19,8 +19,8 @@ import scala.concurrent.duration.*
   * unexpected failure; neither carries a credential, a message body or exception text. A pull ends when its client
   * closes the connection ([[Connections]]). The live socket's frames and checks are the [[LiveHub]]'s; `sessions` is
   * what the socket asks the account system. */
-final class Http(callers: Callers, sessions: LiveSessions, service: ChatService, hub: LiveHub, connections: Connections, maxRequestBytes: Int,
-  log: String => IO[Unit]) {
+final class Http(callers: Callers, sessions: LiveSessions, service: ChatService, search: SearchService, hub: LiveHub, connections: Connections,
+  maxRequestBytes: Int, log: String => IO[Unit]) {
   import Http.*
 
   private def all(request: Request[IO], name: String): Vector[String] = request.headers.headers.filter(_.name == CIString(name)).map(_.value).toVector
@@ -134,7 +134,12 @@ final class Http(callers: Callers, sessions: LiveSessions, service: ChatService,
     case POST -> Root / "api" / "v1" / "archive" =>
       "archive" -> call(request, api.ArchiveRequest.codecJson, api.ArchiveResult.codecJson)((caller, input) =>
         service.archive(caller, Wire.archive(input)).map(room => api.ArchiveResult(Wire.room(room))))
-    // Search, capabilities and the account routes come with later stages: until then they are unknown.
+    // Both credential kinds (owner decision Q208); the scope follows the account, for a token as for a browser session.
+    case POST -> Root / "api" / "v1" / "search" =>
+      "search" -> call(request, api.SearchRequest.codecJson, api.SearchResult.codecJson)((caller, input) => search.search(caller, Wire.search(input)).map(Wire.searchResult))
+    case GET -> Root / "api" / "v1" / "capabilities" =>
+      "capabilities" -> read(request, api.SearchCapabilities.codecJson)(_ => IO.pure(Wire.capabilities(search.capabilities)))
+    // The account routes come with a later stage: until then they are unknown.
     case _ => "unknown" -> IO.raiseError(Fault.notFound("unknown operation"))
   }
 

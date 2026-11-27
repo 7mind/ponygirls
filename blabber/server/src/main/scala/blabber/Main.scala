@@ -1,11 +1,12 @@
 package blabber
 
-import blabber.application.{ChatService, PostLimiter, RoomSignals, Sweeper, TimeSource}
+import blabber.application.{ChatService, PostLimiter, RoomSignals, SearchService, Sweeper, TimeSource}
 import blabber.auth.Auth
 import blabber.domain.ConfigFault
 import blabber.http.{Callers, Connections, Http, LiveCommits, LiveHub, LiveSessions, LiveTiming}
+import blabber.retrieval.{IndexingPreferences, MessageIndexer, SearchIndex}
 import blabber.storage.{Migrations, PostgresChatStore}
-import cats.effect.{ExitCode, IO, IOApp}
+import cats.effect.{ExitCode, IO, IOApp, Resource}
 import cats.syntax.all.*
 import com.comcast.ip4s.{Host, Port}
 import distage.*
@@ -13,10 +14,12 @@ import fs2.io.net.Network
 import java.nio.file.Path
 import java.time.Duration
 import org.http4s.ember.server.EmberServerBuilder
+import ponygirls.retrieval.{EmbeddingClient, EmbeddingTelemetry}
+import ponygirls.retrieval.postgres.PostgresRetrieval
 import ponygirls.runtime.{CatsIOInjector, DatabaseWait, JdbcDatabase, JdbcPoolSizing, StartFailure}
 import scala.concurrent.duration.*
 
-final class Services(val http: Http, val sweeper: Sweeper)
+final class Services(val http: Http, val sweeper: Sweeper, val search: SearchService)
 
 object Main extends IOApp {
   private val Service = "blabber"
@@ -28,7 +31,8 @@ object Main extends IOApp {
         if (command == "check-config") IO.unit
         else stage("database-wait", IO.interruptibleMany(DatabaseWait.await(config.database, config.databaseStartWait, line => System.err.println(s"$Service $line")))) *>
           JdbcDatabase.service(config.database, poolSizing(config, address.nonEmpty)).adaptError(staged("database")).use { database =>
-            stage("migrate", Migrations.initialize(database)) *> address.fold(IO.unit)(serve(config, auth, database, _))
+            val index = SearchIndex.create(config.retrieval.policy, config.retrieval.embedding.map(_.space))
+            stage("migrate", Migrations.initialize(database) *> SearchIndex.initialize(database, index)) *> address.fold(IO.unit)(serve(config, auth, database, index, _))
           }
       }.as(ExitCode.Success)
     case _ => IO.println("usage: blabber-server serve CONFIG.json | migrate CONFIG.json | check-config CONFIG.json").as(ExitCode.Error)
@@ -57,34 +61,54 @@ object Main extends IOApp {
   private def listener(config: Config): (Host, Port) =
     (Host.fromString(config.listenHost).getOrElse(throw ConfigFault("invalid configuration: listenHost")), Port.fromInt(config.listenPort).getOrElse(throw ConfigFault("invalid configuration: listenPort")))
 
-  private def serve(config: Config, auth: Auth, database: JdbcDatabase, address: (Host, Port)): IO[Unit] =
-    GracefulShutdown.resource.use(stop => serveOwned(config, auth, database, address).race(stop).void)
-  private def serveOwned(config: Config, auth: Auth, database: JdbcDatabase, address: (Host, Port)): IO[Unit] = (RoomSignals.create, Connections.create, LiveCommits.create).flatMapN { (signals, connections, commits) =>
+  private def serve(config: Config, auth: Auth, database: JdbcDatabase, index: PostgresRetrieval, address: (Host, Port)): IO[Unit] =
+    GracefulShutdown.resource.use(stop => embeddingClient(config).use(serveOwned(config, auth, database, index, _, address)).race(stop).void)
+  /** The configured endpoint's client, or none: then nothing is embedded and only lexical search is served. */
+  private def embeddingClient(config: Config): Resource[IO, Option[EmbeddingClient]] = config.retrieval.embedding match {
+    case None => Resource.pure(None)
+    case Some(endpoint) => EmbeddingClient.resource(endpoint, config.retrieval.maxConcurrent, config.retrieval.maxQueued, EmbeddingTelemetry.noop).map(Some(_))
+  }
+  private def serveOwned(config: Config, auth: Auth, database: JdbcDatabase, index: PostgresRetrieval, embedding: Option[EmbeddingClient], address: (Host, Port)): IO[Unit] =
+    (RoomSignals.create, Connections.create, LiveCommits.create).flatMapN { (signals, connections, commits) =>
     val time = TimeSource.system
     val notice: String => IO[Unit] = line => IO.println(s"$Service: $line")
+    // Until the account unit, every account's messages follow the configuration's one answer.
+    val preferences = IndexingPreferences.configured(config.indexing.defaultEnabled)
+    val indexer = new MessageIndexer(config.retrieval.policy, preferences)
+    val requests = new PostgresChatStore(database, index)
+    val background = new PostgresChatStore(database.background, index)
     // Requests through the request admission; retention through the background admission of the same pool. The live
     // hints learn of commits through `commits`.
-    val service = new ChatService(new PostgresChatStore(database), new PostgresChatStore(database.background), signals,
+    val service = new ChatService(requests, background, signals,
       new PostLimiter(config.limits.postsPerMinute, Duration.ofMillis(config.limits.duplicateWindow.toMillis), PostLimiter.Capacity),
-      time, config.limits, config.presenceWindow, config.retention.defaultDays, config.administrators.othersDirect, commits, notice)
+      time, config.limits, config.presenceWindow, config.retention.defaultDays, config.administrators.othersDirect, commits, indexer, notice)
+    val search = new SearchService(requests, background, indexer, preferences, time, embedding, config.administrators.othersDirect, notice)
+    // The library's worker on the background admission, beside retention: requests never wait behind it. Without an
+    // endpoint there is none, and nothing is embedded.
+    val worker = embedding.fold(IO.never[Unit]) { client =>
+      SearchIndex.worker(index, database.background, client, config.retrieval.batchSize, config.retrieval.leaseSeconds, config.retrieval.pollInterval,
+        time.now, event => notice(event.line)).run
+    }
     // Until the account unit, every caller holds a bearer token: the socket refuses them all (LiveSessions.bearerOnly).
     val sessions = LiveSessions.bearerOnly
     // The hub's failure lines go where the request log's do.
     LiveHub.resource(service, sessions, service, commits, config.live, LiveTiming.Production, time, IO.println(_)).use { hub =>
       val graph = new ModuleDef {
         make[ChatService].fromValue(service)
+        make[SearchService].fromValue(search)
         make[LiveHub].fromValue(hub)
-        make[Http].from((service: ChatService, hub: LiveHub) =>
-          new Http(Callers.bearer(auth), sessions, service, hub, connections, Http.maxRequestBytes(config.limits), IO.println(_)))
+        make[Http].from((service: ChatService, search: SearchService, hub: LiveHub) =>
+          new Http(Callers.bearer(auth), sessions, service, search, hub, connections, Http.maxRequestBytes(config.limits), IO.println(_)))
         make[Sweeper].from((service: ChatService) => new Sweeper(service, time, config.retention.sweepInterval, notice))
         make[Services]
       }
       stage("wiring", CatsIOInjector().produceGet[Services](graph).use { services =>
-        stage("bind", EmberServerBuilder.default[IO](using IO.asyncForIO, connections.network(Network[IO])).withHost(address._1).withPort(address._2)
+        // Every retained message under the current policy, profile and answers, before the first request.
+        stage("projection", services.search.reproject) *> stage("bind", EmberServerBuilder.default[IO](using IO.asyncForIO, connections.network(Network[IO])).withHost(address._1).withPort(address._2)
           .withShutdownTimeout(2.seconds).withMaxConnections(config.maxConnections).withMaxHeaderSize(16384)
             // The listener refuses a frame whose declared length exceeds this before it reads the frame's payload.
             .withMaxWebSocketMessageSize(config.live.frameBytes).withHttpWebSocketApp(services.http.app).build.use { _ =>
-            IO(unobserved.settle(None)) *> IO.println(s"$Service: ready") *> stage("serve", services.sweeper.run)
+            IO(unobserved.settle(None)) *> IO.println(s"$Service: ready") *> stage("serve", (services.sweeper.run, worker, services.search.follow).parTupled.void)
           }, Some(config.listenPort))
       })
     }

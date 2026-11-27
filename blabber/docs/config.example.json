@@ -27,5 +27,7 @@
   "live": {"socketsPerAccount": 32, "socketsPerSession": 8, "frameBytes": 1024, "queuedFrames": 64, "queuedBytes": 65536},
   "presenceWindowMs": 60000,
   "retention": {"defaultDays": 30, "sweepIntervalMs": 3600000},
-  "administrators": {"othersDirect": false}
+  "administrators": {"othersDirect": false},
+  "indexing": {"defaultEnabled": true},
+  "retrieval": {"maxChunkBytes": 8192, "embedding": null, "maxConcurrent": 2, "maxQueued": 8, "batchSize": 4, "leaseSeconds": 120, "pollIntervalMs": 500}
 }

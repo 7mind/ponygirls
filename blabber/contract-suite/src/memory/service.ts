@@ -8,7 +8,8 @@
  * through its codec; the result is copied through its codec too, so nothing a client receives shares state with the
  * service. Time and timers come from the injected scheduler: presence, the post limits, long polls, retention and
  * the absence sweep. There is no live socket, so a person is never seen and is always away (ruling R5), and no
- * index: `search` matches words by substring, which the suite does not assert.
+ * index: `search` matches words by substring and ranks newest first, which the suite does not assert (the server
+ * matches stemmed words and ranks by its index).
  */
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { Accept } from "@ponygirls/blabber-api/blabber/api/Accept.js";
@@ -89,7 +90,10 @@ const UNREAD_CAP = 1_000;
 const SEARCH_LIMIT = 50;
 const QUERY_UNITS = 2_048;
 const SEARCH_ROOMS = 512;
-const COUNT_SCOPE = "ExactMatches";
+/** The shared library's count scopes and the ranking window of each mode that ranks by meaning. */
+const EXACT_MATCHES = "ExactMatches";
+const CANDIDATE_WINDOW = "CandidateWindow";
+const RANKING_LIMIT: Readonly<Record<SearchMode, number | undefined>> = { Lexical: undefined, Semantic: 1_000, Hybrid: 2_000 };
 const TOKEN_BYTES = 32;
 
 export interface MemoryAccount {
@@ -195,7 +199,8 @@ interface Room {
 type Handler<K extends Operation> = (caller: Caller, request: RequestOf<K>, signal: AbortSignal) => ResultOf<K> | Promise<ResultOf<K>>;
 
 /** Routes a bearer token may not use, and routes a browser session may not use (ruling R9). */
-const COOKIE_ONLY: ReadonlySet<Operation> = new Set(["join", "leave", "say", "readMark", "archive", "search", "capabilities"]);
+/** `search` and `capabilities` admit both kinds (owner decision Q208). */
+const COOKIE_ONLY: ReadonlySet<Operation> = new Set(["join", "leave", "say", "readMark", "archive"]);
 const BEARER_ONLY: ReadonlySet<Operation> = new Set(["attach", "post", "pull"]);
 const PUBLIC: ReadonlySet<Operation> = new Set(["versions", "health"]);
 
@@ -937,6 +942,10 @@ export class MemoryBlabber {
   private search(caller: Caller, request: SearchRequest): SearchResult {
     check(request.query.trim() !== "" && request.query.length <= QUERY_UNITS, "the query must have 1 to 2048 UTF-16 units");
     check(integerIn(request.limit, 1, SEARCH_LIMIT) && integerIn(request.offset, 0, I32_MAX), "limit must be 1 to 50 and offset not negative");
+    const rankingLimit = RANKING_LIMIT[request.mode];
+    check(rankingLimit === undefined || request.offset < rankingLimit, "offset beyond the ranking limit of the mode");
+    check(request.room === undefined || ROOM_ID.test(request.room), "invalid room id");
+    check(request.sender === undefined || USER_ID.test(request.sender), "invalid sender");
     const account = caller.account.id;
     const named = request.room === undefined ? undefined : this.readable(caller, request.room);
     const othersDirect = this.othersDirect(caller, request.othersDirect);
@@ -945,8 +954,10 @@ export class MemoryBlabber {
     const scope = (named === undefined ? [...this.rooms.values()].filter((room) => this.isMember(room, account)) : [named])
       .filter((room) => request.includeArchived || room.archivedAt === undefined);
     check(scope.length <= SEARCH_ROOMS, "more than 512 rooms in scope; name a room");
+    // A message is not found from the end of its room's retention, before the sweep deletes it.
+    const now = this.scheduler.now();
     const terms = request.query.toLowerCase().split(/\s+/).filter((term) => term !== "");
-    const matches = scope.flatMap((room) => room.messages)
+    const matches = scope.flatMap((room) => room.messages.filter((stored) => stored.at + room.retentionDays * MS_PER_DAY > now))
       .filter((stored) => stored.message.kind === MessageKind.Chat && this.visible(stored, account, othersDirect))
       .filter((stored) => request.direct === undefined || request.direct === (stored.recipients.length > 0))
       .filter((stored) => request.sender === undefined || stored.owner === request.sender)
@@ -954,7 +965,7 @@ export class MemoryBlabber {
       .reverse();
     const hits = matches.slice(request.offset, request.offset + request.limit)
       .map((stored) => new SearchHit(stored.message, 0, stored.message.body.length, 1));
-    return new SearchResult(hits, request.mode, COUNT_SCOPE, BigInt(matches.length), undefined, 0n);
+    return new SearchResult(hits, request.mode, rankingLimit === undefined ? EXACT_MATCHES : CANDIDATE_WINDOW, BigInt(matches.length), rankingLimit, 0n);
   }
 
   private armSweep(): void {

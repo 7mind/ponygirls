@@ -1,6 +1,7 @@
 package blabber.application
 
 import blabber.domain.*
+import blabber.retrieval.MessageIndexer
 import blabber.storage.{ChatStore, ChatTransaction, Expired, HistoryPage, NewParticipant, RoomSummary}
 import cats.effect.{Deferred, IO}
 import cats.syntax.all.*
@@ -35,7 +36,8 @@ final case class Roster(room: Room, participants: Vector[ParticipantView])
   * message or ended a participant) and to the commit listener (whenever it changed the room). A caller that goes away
   * therefore cannot leave a committed change unannounced. `background` is the same store through the admission reserved
   * for work no request waits for. `othersDirectAllowed`: whether an administrator on a browser session may ask for
-  * direct messages between other accounts. `moderationLog` receives one line per moderation call: the administrator's
+  * direct messages between other accounts. `indexer` projects every Chat message it stores into the search index in the
+  * transaction that stores it. `moderationLog` receives one line per moderation call: the administrator's
   * account, the room and the target handle, nothing else. */
 final class ChatService(
   store: ChatStore,
@@ -48,6 +50,7 @@ final class ChatService(
   defaultRetentionDays: Int,
   othersDirectAllowed: Boolean,
   listener: CommitListener,
+  indexer: MessageIndexer,
   moderationLog: String => IO[Unit]
 ) extends PersonPresence with LiveReads {
   import ChatService.*
@@ -258,6 +261,8 @@ final class ChatService(
             val reported = (if (message.direct) recipients else others.sortBy(_.handle.text))
               .map(r => RecipientOutlook(r.handle.text, Outlook.of(r, now, presenceWindow, own.kind, own.owner, addressee = message.direct)))
             transaction.appendMessage(message, Some(requestId), reported)
+            // Searchable from the commit that stores it, and not before; a post that rolls back leaves no index row.
+            indexer.project(transaction, room, message)
             worked.set(true)
             (Posted(message.seq, message.createdAt, reported, replayed = false), Some(message.seq))
         }

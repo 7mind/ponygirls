@@ -1,24 +1,61 @@
 /**
- * What a browser client can observe of search without depending on an index: admission, refusals, the shape of the
- * capabilities. Registered only for a world whose service has the search unit built (ruling R7). Hits, totals,
- * ranking, `pending`, an empty scope, the scope limit, the scope of a search with a bearer token (Q208) and an
- * administrator's search with othersDirect (Q206) belong to the search unit (U13).
+ * What a client can observe of search: admission by both kinds of credential (Q208), refusals and their order, the
+ * capabilities, the scope of a search (the rooms of which the caller's account is a member, or the room it names), an
+ * empty scope and the scope limit, and which messages a lexical search finds. Registered only for a world whose service
+ * has the search unit built. Ranking, scores, `pending` beyond lexical search, the modes that need an embedding
+ * endpoint and an administrator's search with othersDirect are the server's own suites (`blabber/server`): the
+ * in-memory service matches by substring and has no endpoint.
+ *
+ * A world may be a server reused between runs: each case finds by a word of its own, and the cases that search every
+ * room of an account assume that the account is a member of at most 512 rooms (the case of the limit uses the
+ * `service` account, which no other case searches without a room).
  */
 import assert from "node:assert/strict";
 import { SearchMode } from "@ponygirls/blabber-api/blabber/api/SearchMode.js";
 import { SearchRequest } from "@ponygirls/blabber-api/blabber/api/SearchRequest.js";
 import type { SearchResult } from "@ponygirls/blabber-api/blabber/api/SearchResult.js";
-import { FAILURE_CODE, type PersonClient } from "../client.ts";
-import { agent, joined, never, post, refused, refusedWith, type Scenario, signIn, unique } from "./world.ts";
+import { randomBytes } from "node:crypto";
+import { ArchiveRequest } from "@ponygirls/blabber-api/blabber/api/ArchiveRequest.js";
+import { DetachRequest } from "@ponygirls/blabber-api/blabber/api/DetachRequest.js";
+import { FAILURE_CODE, type PersonClient, type TokenSearchClient } from "../client.ts";
+import { httpTokenSearchClient } from "../http.ts";
+import { type ContractAccount, type ContractWorld, agent, joined, never, post, refused, refusedWith, type Scenario, signIn, unique, wireOf } from "./world.ts";
 
 /** The fixed text of section 8.5 of the design for a mode that needs an embedding endpoint that is not configured. */
 const NOT_CONFIGURED = "semantic retrieval is not configured; lexical-only capability";
 /** Section 7.6 of the design. */
 const QUERY_UNITS = 2_048;
 const PAGE_LIMIT = 50;
+/** At most this many rooms in the scope of one search (design 7.6). */
+const SCOPE_ROOMS = 512;
 
 function search(client: PersonClient, query: string, mode: SearchMode, room: string | undefined, othersDirect: boolean, limit: number): Promise<SearchResult> {
   return client.search(new SearchRequest(query, mode, room, undefined, undefined, false, othersDirect, 0, limit), never);
+}
+
+/**
+ * Search with a bearer token of the account (Q208), over the world's raw HTTP access: the session clients of the
+ * suite's worlds predate search and have no search route.
+ */
+function tokenSearchOf(world: ContractWorld, account: ContractAccount): TokenSearchClient {
+  const wire = wireOf(world);
+  return httpTokenSearchClient({ origin: wire.origin, token: wire.token(account), fetch: (input, init) => fetch(input, init) });
+}
+
+/** A word no other case uses: letters and digits only, one word for every index. */
+function word(): string {
+  return `w${randomBytes(6).toString("hex")}`;
+}
+
+function find(client: TokenSearchClient, query: string, room: string | undefined, direct: boolean | undefined, othersDirect: boolean, includeArchived: boolean): Promise<SearchResult> {
+  return client.search(new SearchRequest(query, SearchMode.Lexical, room, direct, undefined, includeArchived, othersDirect, 0, PAGE_LIMIT), never);
+}
+
+/** The bodies a result holds, sorted; and that its total counts exactly them. */
+function bodies(result: SearchResult): string[] {
+  assert.equal(result.total, BigInt(result.hits.length), "total counts what the caller may see, all of it on this page");
+  assert.equal(result.pending, 0n, "pending is 0 for a lexical search");
+  return result.hits.map((hit) => hit.message.body).sort();
 }
 
 export function searchCases(scenario: Scenario): void {
@@ -62,5 +99,72 @@ export function searchCases(scenario: Scenario): void {
     await refused(search(person.client, "harbour", SearchMode.Lexical, room, false, PAGE_LIMIT + 1));
     // The bounds themselves are admitted; what the answer holds is the search unit's.
     await search(person.client, "😀".repeat(QUERY_UNITS / 2), SearchMode.Lexical, room, false, PAGE_LIMIT);
+  });
+
+  scenario("a bearer token is admitted to capabilities and to search (Q208), and gets the capabilities of a browser session", ["search", "wire"], async (world) => {
+    const capabilities = await tokenSearchOf(world, "first").capabilities(never);
+    assert.ok(capabilities.modes.includes(SearchMode.Lexical), capabilities.modes.join(", "));
+    assert.ok(capabilities.directModes.every((mode) => capabilities.modes.includes(mode)), capabilities.directModes.join(", "));
+    const service = await tokenSearchOf(world, "service").capabilities(never);
+    assert.deepEqual([service.modes, service.directModes], [capabilities.modes, capabilities.directModes]);
+  });
+
+  scenario("a bearer token searches every room of which its account is a member, also after its sessions left, and finds what history shows the account", ["search", "wire"], async (world, room) => {
+    const term = word();
+    const elsewhere = unique("room");
+    const first = await agent(world, "first", room, "api");
+    const second = await agent(world, "second", room, "peer");
+    const third = await agent(world, "third", room, "other");
+    await post(second, room, [], `${term} to the room`, undefined);
+    await post(second, room, [first.handle], `${term} to first`, undefined);
+    await post(second, room, [third.handle], `${term} between second and third`, undefined);
+    const lonely = await agent(world, "second", elsewhere, "alone");
+    await post(lonely, elsewhere, [], `${term} where first never was`, undefined);
+    const firstSearch = tokenSearchOf(world, "first");
+    const expected = [`${term} to first`, `${term} to the room`];
+    assert.deepEqual(bodies(await find(firstSearch, term, undefined, undefined, false, false)), expected);
+    assert.deepEqual(bodies(await find(firstSearch, term, room, undefined, false, false)), expected);
+    assert.deepEqual(bodies(await find(firstSearch, term, undefined, true, false, false)), [`${term} to first`]);
+    assert.deepEqual(bodies(await find(tokenSearchOf(world, "third"), term, undefined, undefined, false, false)), [`${term} between second and third`, `${term} to the room`]);
+    await first.client.detach(new DetachRequest(room, first.key, undefined), never);
+    assert.deepEqual(bodies(await find(firstSearch, term, undefined, undefined, false, false)), expected);
+    await refusedWith(FAILURE_CODE.notFound, find(firstSearch, term, elsewhere, undefined, false, false));
+    await refusedWith(FAILURE_CODE.notFound, find(firstSearch, term, unique("room"), undefined, false, false));
+    const found = (await find(firstSearch, term, room, true, false, false)).hits[0];
+    assert.ok(found !== undefined);
+    assert.deepEqual([found.chunkStart, found.chunkEnd], [0, found.message.body.length]);
+  });
+
+  scenario("a bearer token is never an administrator's: othersDirect is forbidden to it, a room its account is no member of is not-found", ["search", "wire"], async (world, room) => {
+    const term = word();
+    const owner = await agent(world, "second", room, "worker");
+    await post(owner, room, [], `${term} notes`, undefined);
+    const administrator = tokenSearchOf(world, "administrator");
+    await refusedWith(FAILURE_CODE.notFound, find(administrator, term, room, undefined, false, false));
+    await refusedWith(FAILURE_CODE.notFound, find(administrator, term, room, undefined, true, false));
+    await refusedWith(FAILURE_CODE.forbidden, find(administrator, term, undefined, undefined, true, false));
+    await refusedWith(FAILURE_CODE.forbidden, find(tokenSearchOf(world, "second"), term, room, undefined, true, false));
+  });
+
+  scenario("an archived room is searched only when archived rooms are included: named without them, the scope is empty and the result too", ["search", "wire", "browsers"], async (world, room) => {
+    const term = word();
+    const first = await agent(world, "first", room, "api");
+    await post(first, room, [], `${term} before the archive`, undefined);
+    const administrator = await signIn(world, "administrator");
+    await administrator.client.archive(new ArchiveRequest(room, true), never);
+    const search = tokenSearchOf(world, "first");
+    for (const named of [room, undefined]) {
+      const empty = await find(search, term, named, undefined, false, false);
+      assert.deepEqual([empty.hits.length, empty.total, empty.pending, empty.mode], [0, 0n, 0n, SearchMode.Lexical]);
+      assert.deepEqual(bodies(await find(search, term, named, undefined, false, true)), [`${term} before the archive`]);
+    }
+  });
+
+  scenario("a search covers at most 512 rooms: beyond them a search without a room is invalid, one that names a room is served", ["search", "wire"], async (world) => {
+    const rooms = Array.from({ length: SCOPE_ROOMS + 1 }, () => unique("room"));
+    for (const each of rooms) await agent(world, "service", each, "scope");
+    const search = tokenSearchOf(world, "service");
+    await refusedWith(FAILURE_CODE.invalid, find(search, word(), undefined, undefined, false, false));
+    assert.deepEqual(bodies(await find(search, word(), rooms[0], undefined, false, false)), []);
   });
 }
