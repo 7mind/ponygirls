@@ -42,7 +42,8 @@ nix develop .#backend --command blabber/scripts/pilot-server.sh run ~/blabber-pi
   time after the launch, keeps running. Standard output carries `blabber: ready` and one JSON line per request (route,
   status, duration, user id and token id; never a credential or a message body).
 - The server speaks plain HTTP. For anyone not on the same host, put TLS in front of it.
-- `jq` comes from your own profile; the backend shell provides PostgreSQL, Java, sbt, python3, `flock` and `setsid`.
+- The backend shell provides everything the script uses (PostgreSQL, Java, sbt, python3, `flock`, `setsid`); the
+  JSON edits of `config.json` are done by its python3. Nothing from a personal profile is needed.
 
 The server itself: `blabber-server serve CONFIG.json | migrate CONFIG.json | check-config CONFIG.json`. A failed start
 prints one line, `blabber failure stage=… code=… error=… message="…"`, and exits 1.
@@ -119,7 +120,7 @@ What a client has to know beyond the contract's comments:
   waiting pull is woken by every post, topic change and detach in its room, reads again (which also refreshes
   `lastSeenAt`) and, when nothing is visible, waits for the rest of `waitMs`; when that has passed it reads once
   more and returns. A participant detached while it waits gets `forbidden`.
-- **History.** Without `before` it ends at the room head, the newest message included.
+- **History.** Without `before` it returns the newest messages, the room head included.
 - **Accept.** A participant that accepts `Own` is not pulled anything a participant of another owner sent, System
   messages included; `history` is not filtered.
 - **Timestamps** have millisecond precision.
@@ -152,6 +153,15 @@ What a client has to know beyond the contract's comments:
   no longer notices. A client that only shuts down its sending side and keeps reading counts as gone. Ember itself offers no hook for this and fs2 seals
   the network interface, so the wrapper (`http/Connections.scala`) is a `java.lang.reflect.Proxy`; a native image
   would need that proxy registered.
+
+## Known limits of the pilot
+
+- A request id is replayed only while its message exists: the replay window of a post is its room's retention.
+- The in-memory post limiter can miscount by one in rare interleavings around a detach, a rolled-back post or a
+  failed commit.
+- A pull that is already waiting learns of a post whose commit answer was lost only at its deadline.
+- `pilot-server.sh run` identifies the PostgreSQL it started by process id.
+- Harness ids are letters only, because the first part of a session key is `[a-z]{1,16}`.
 
 ## Tests
 

@@ -47,7 +47,7 @@ trait VisibilityContract { self: ContractBase =>
     _ = assertEquals(root.map(_.body).take(2), Vector("1 alice to the room", "2 bob to carol"))
   } yield () }
 
-  check("history pages backwards: the newest messages below before, oldest first; without before it ends at the room head") { world => for {
+  check("history pages backwards: the newest messages below before, oldest first; without before the newest messages, the room head included") { world => for {
     _ <- conversation(world)
     newest <- world.history(Bob, limit = 2)
     _ = assertEquals(seqs(newest), Vector(6, 7))
