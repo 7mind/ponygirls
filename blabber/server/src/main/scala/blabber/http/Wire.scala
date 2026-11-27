@@ -13,7 +13,7 @@ object Wire {
   val Version = "0.1.0"
   val versions: api.VersionInfo = api.VersionInfo(Version, Version, List(Version))
 
-  /** A request is an object of scalars and one array of strings. */
+  /** A request is an object of scalars, one array of strings and one object of strings. */
   private val MaxDepth = 2
   private val MaxNumberChars = 32
   private val MaxExponent = 9
@@ -80,8 +80,11 @@ object Wire {
     case MessageKind.System => api.MessageKind.System
   }
 
+  private def agent(value: api.AgentInfo): AgentInfo = AgentInfo(value.username, value.hostname, value.harness, value.sessionId, value.model, value.effort)
+  private def agent(value: AgentInfo): api.AgentInfo = api.AgentInfo(value.username, value.hostname, value.harness, value.sessionId, value.model, value.effort)
+
   def attach(request: api.AttachRequest): Attach =
-    Attach(request.room, request.sessionKey, request.harness, request.nick, request.about, accept(request.accept), request.topic)
+    Attach(request.room, request.sessionKey, agent(request.agent), request.nick, request.about, accept(request.accept), request.topic)
   def detach(request: api.DetachRequest): Detach = Detach(request.room, request.sessionKey, request.handle)
   def post(request: api.PostRequest): Post = Post(request.room, request.sessionKey, request.to.toVector, request.body, request.replyTo, request.requestId)
   def pull(request: api.PullRequest): Pull = Pull(request.room, request.sessionKey, request.after, request.limit, request.waitMs, activity(request.activity))
@@ -90,11 +93,11 @@ object Wire {
   def room(value: Room): api.RoomInfo = api.RoomInfo(value.id, value.topic, value.retentionDays, value.lastSeq, value.createdBy, value.createdAt.toString)
   def participant(value: ParticipantView): api.Participant = {
     val p = value.participant
-    api.Participant(p.handle.text, p.owner, p.nick, kind(p.kind), p.harness, p.about, presence(value.presence), activity(p.activity), accept(p.accept),
+    api.Participant(p.handle.text, p.owner, p.nick, kind(p.kind), agent(p.agent), p.about, presence(value.presence), activity(p.activity), accept(p.accept),
       p.lastSeenAt.map(_.toString), p.ackedSeq)
   }
   def message(value: Message): api.Message =
-    api.Message(value.room, value.seq, kind(value.kind), value.senderHandle, value.to.map(_.handle).toList, value.body, value.replyTo, value.createdAt.toString)
+    api.Message(value.room, value.seq, kind(value.kind), value.senderHandle, agent(value.agent), value.to.map(_.handle).toList, value.body, value.replyTo, value.createdAt.toString)
   def attached(value: Attached): api.AttachResult =
     api.AttachResult(room(value.room), participant(value.participant), value.cursor, value.roster.map(participant).toList)
   def posted(value: Posted): api.PostResult =

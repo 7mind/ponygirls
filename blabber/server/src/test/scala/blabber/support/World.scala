@@ -23,6 +23,12 @@ object Fixtures {
   val RetentionDays = 30
   val MainRoom = "deploy-sync"
 
+  /** The least a client reports: the harness and session id of the session key, nothing else. */
+  def agentOf(sessionKey: String): AgentInfo = {
+    val (harness, rest) = sessionKey.span(_ != ':')
+    AgentInfo("", "", harness, rest.drop(1), "", "")
+  }
+
   private val counter = new AtomicLong
   def requestId(): String = "request-" + counter.incrementAndGet()
 }
@@ -32,8 +38,8 @@ final class World(val store: ObservedStore, val time: ManualTime, val signals: R
   import Fixtures.*
 
   def attach(caller: Principal, session: String, nick: String, room: String = MainRoom, about: String = "", accept: Accept = Accept.Room,
-    topic: Option[String] = None, harness: String = "pi"): IO[Attached] =
-    service.attach(caller, Attach(room, session, harness, nick, about, accept, topic))
+    topic: Option[String] = None, agent: Option[AgentInfo] = None): IO[Attached] =
+    service.attach(caller, Attach(room, session, agent.getOrElse(agentOf(session)), nick, about, accept, topic))
   def post(caller: Principal, session: String, body: String, to: Vector[String] = Vector.empty, replyTo: Option[Int] = None,
     requestId: String = Fixtures.requestId(), room: String = MainRoom): IO[Posted] =
     service.post(caller, Post(room, session, to, body, replyTo, requestId))

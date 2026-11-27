@@ -59,6 +59,16 @@ object Handle {
   }
 }
 
+/** What a client says about its agent session at attach. Self-reported and unverified: shown to room members, never
+  * used to decide who may do or see what. `username`, `hostname`, `model` and `effort` are empty when unknown. */
+final case class AgentInfo(username: String, hostname: String, harness: String, sessionId: String, model: String, effort: String) {
+  /** The session key a participant of this agent attaches with. */
+  def sessionKey: String = harness + AgentInfo.KeySeparator + sessionId
+}
+object AgentInfo {
+  val KeySeparator = ":"
+}
+
 final case class Room(id: String, topic: String, retentionDays: Int, lastSeq: Int, createdBy: String, createdAt: Instant)
 
 final case class Participant(
@@ -67,7 +77,7 @@ final case class Participant(
   owner: String,
   nick: String,
   kind: ParticipantKind,
-  harness: String,
+  agent: AgentInfo,
   sessionKey: String,
   about: String,
   state: ParticipantState,
@@ -86,7 +96,8 @@ final case class Participant(
 /** An addressee of a direct message, with the handle it held when the message was posted. */
 final case class Recipient(participantId: Long, owner: String, handle: String)
 
-/** `to` is empty for a room message (and for a System message), otherwise the addressees of a direct message. */
+/** `to` is empty for a room message (and for a System message), otherwise the addressees of a direct message.
+  * `agent` is the sender's self-description as it was when the message was posted. */
 final case class Message(
   room: String,
   seq: Int,
@@ -94,6 +105,7 @@ final case class Message(
   senderId: Long,
   senderOwner: String,
   senderHandle: String,
+  agent: AgentInfo,
   to: Vector[Recipient],
   body: String,
   replyTo: Option[Int],
@@ -125,8 +137,15 @@ object Syntax {
   val UserId = "[a-z0-9][a-z0-9._-]{0,31}"
   val RoomId = "[a-z0-9][a-z0-9._-]{0,62}"
   val Nick = "[a-z0-9][a-z0-9._-]{0,31}"
-  val SessionKey = "[a-z]{1,16}:[A-Za-z0-9._-]{1,128}"
   val Harness = "[a-z0-9-]{1,16}"
+  val SessionId = "[A-Za-z0-9._-]{1,128}"
+  /** A harness id, a colon and that harness's session id. */
+  val SessionKey: String = Harness + AgentInfo.KeySeparator + SessionId
+  /** Empty, or the given shape: what a client cannot tell is empty. */
+  val Username = "[A-Za-z0-9._@-]{0,64}"
+  val Hostname = "[A-Za-z0-9.-]{0,253}"
+  val Model = "[A-Za-z0-9._:/@+-]{0,200}"
+  val Effort = "[a-z0-9-]{0,16}"
   /** 1..128 printable ASCII characters. */
   val RequestId = "[\\x20-\\x7E]{1,128}"
   val MaxAboutChars = 200

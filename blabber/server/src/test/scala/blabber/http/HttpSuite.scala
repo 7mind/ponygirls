@@ -63,7 +63,7 @@ final class HttpSuite extends ChatSuite {
   check("a conversation over the wire: attach, post, pull, history, roster, rooms, detach") { routes => for {
     attached <- routes.attach(Accounts.Alice, "pi:a1", "api", topic = Some("release 12")).map(_.as(api.AttachResult.codecJson))
     _ = assertEquals(attached.room, api.RoomInfo("deploy-sync", "release 12", 30, 1, "alice", "2026-11-26T18:40:00Z"))
-    _ = assertEquals(attached.participant, api.Participant("alice/api", "alice", "api", api.ParticipantKind.Human, "pi", "", api.Presence.Online, api.Activity.Unknown,
+    _ = assertEquals(attached.participant, api.Participant("alice/api", "alice", "api", api.ParticipantKind.Human, Routes.agent("pi:a1"), "", api.Presence.Online, api.Activity.Unknown,
       api.Accept.Room, Some("2026-11-26T18:40:00Z"), 1))
     _ = assertEquals((attached.cursor, attached.roster), (1, List(attached.participant)))
     joined <- routes.attach(Accounts.Bob, "pi:b1", "reviewer", accept = api.Accept.Own).map(_.as(api.AttachResult.codecJson))
@@ -76,8 +76,9 @@ final class HttpSuite extends ChatSuite {
     reply <- routes.call("post", Accounts.Bob, api.PostRequest.codecJson, api.PostRequest("deploy-sync", "pi:b1", Nil, "On it.", Some(2), "toolu_02")).map(_.as(api.PostResult.codecJson))
     _ = assertEquals(reply, api.PostResult(3, "2026-11-26T18:40:01.500Z", List(api.RecipientOutlook("alice/api", api.Outlook.IdleNoWake)), false))
     pulled <- routes.pull(Accounts.Alice, "pi:a1", after = attached.cursor).map(_.as(api.PullResult.codecJson))
-    _ = assertEquals(pulled, api.PullResult(List(api.Message("deploy-sync", 3, api.MessageKind.Chat, "bob/reviewer", Nil, "On it.", Some(2), "2026-11-26T18:40:01.500Z")), 0, 3))
+    _ = assertEquals(pulled, api.PullResult(List(api.Message("deploy-sync", 3, api.MessageKind.Chat, "bob/reviewer", Routes.agent("pi:b1"), Nil, "On it.", Some(2), "2026-11-26T18:40:01.500Z")), 0, 3))
     history <- routes.call("history", Accounts.Bob, api.HistoryRequest.codecJson, api.HistoryRequest("deploy-sync", None, 100)).map(_.as(api.HistoryResult.codecJson))
+    _ = assertEquals(history.messages.map(_.agent), List(Routes.agent("pi:a1"), Routes.agent("pi:a1"), Routes.agent("pi:b1")))
     _ = assertEquals(history.messages.map(m => (m.seq, m.kind, m.sender, m.to, m.body)), List(
       (1, api.MessageKind.System, "alice/api", Nil, "topic: release 12"),
       (2, api.MessageKind.Chat, "alice/api", List("bob/reviewer"), "Review a2eae616."),
@@ -94,7 +95,7 @@ final class HttpSuite extends ChatSuite {
   } yield () }
 
   check("malformed and unknown input is invalid") { routes =>
-    val attach = """{"room":"deploy-sync","sessionKey":"pi:a1","harness":"pi","nick":"api","about":"","accept":"Room","topic":null}"""
+    val attach = """{"room":"deploy-sync","sessionKey":"pi:a1","agent":{"username":"","hostname":"","harness":"pi","sessionId":"a1","model":"","effort":""},"nick":"api","about":"","accept":"Room","topic":null}"""
     def pull(after: String): String = s"""{"room":"deploy-sync","sessionKey":"pi:a1","after":$after,"limit":50,"waitMs":0,"activity":"Idle"}"""
     for {
       ok <- routes.raw("attach", Accounts.Alice, attach)
@@ -106,7 +107,8 @@ final class HttpSuite extends ChatSuite {
       foreign <- List(
         "attach" -> "[]", "attach" -> "null", "attach" -> "{}", "attach" -> attach.replace("\"topic\":null", "\"topic\":7"),
         "attach" -> attach.replace(",\"topic\":null", ""), "attach" -> attach.replace("\"Room\"", "\"Everyone\""), "attach" -> attach.replace("\"Room\"", "\" Room \""),
-        "attach" -> attach.replace("\"topic\":null", "\"topic\":null,\"extra\":1"),
+        "attach" -> attach.replace("\"topic\":null", "\"topic\":null,\"extra\":1"), "attach" -> attach.replace("\"effort\":\"\"", "\"effort\":\"\",\"extra\":1"),
+        "attach" -> attach.replace(",\"effort\":\"\"", ""), "attach" -> attach.replace("\"model\":\"\"", "\"model\":null"), "attach" -> attach.replace("\"agent\":{", "\"harness\":\"pi\",\"agent\":{"),
         "pull" -> pull("4294967297"), "pull" -> pull("2147483648"), "pull" -> pull("-2147483649"), "pull" -> pull("1.5"), "pull" -> pull("\"1\""), "pull" -> pull("null"),
         "pull" -> pull("0").replace("\"Idle\"", "\"Sleeping\""),
         "post" -> """{"room":"deploy-sync","sessionKey":"pi:a1","to":"bob/reviewer","body":"x","replyTo":null,"requestId":"r"}""",
@@ -117,6 +119,8 @@ final class HttpSuite extends ChatSuite {
       _ = assertEquals(valid.status, 200, valid.body)
       semantic <- routes.raw("attach", Accounts.Alice, attach.replace("\"nick\":\"api\"", "\"nick\":\"Not A Nick\""))
       _ = assertEquals(assertFailure(semantic, 400, "invalid").message, "invalid nick")
+      mismatch <- routes.raw("attach", Accounts.Alice, attach.replace("\"sessionId\":\"a1\"", "\"sessionId\":\"a2\""))
+      _ = assertEquals(assertFailure(mismatch, 400, "invalid").message, "sessionKey must be agent.harness, a colon and agent.sessionId")
       text <- routes.send(routes.request(Method.POST, "/api/v1/attach", Some(Accounts.Alice), Some(attach)).putHeaders(Header.Raw(CIString("Content-Type"), "text/plain")))
       _ = assertEquals(assertFailure(text, 400, "invalid").message, "application/json required")
       query <- routes.send(routes.request(Method.POST, "/api/v1/attach?room=x", Some(Accounts.Alice), Some(attach)))

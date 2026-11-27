@@ -15,7 +15,7 @@ final case class NewParticipant(
   owner: String,
   nick: String,
   kind: ParticipantKind,
-  harness: String,
+  agent: AgentInfo,
   sessionKey: String,
   about: String,
   accept: Accept,
@@ -48,7 +48,7 @@ trait ChatTransaction {
   def participantBySession(room: String, owner: String, sessionKey: String): Option[Participant]
   def insertParticipant(participant: NewParticipant): Participant
   /** Makes the participant active with the given description. */
-  def reattach(id: Long, nick: String, harness: String, about: String, accept: Accept, activity: Activity, seenAt: Instant): Unit
+  def reattach(id: Long, nick: String, agent: AgentInfo, about: String, accept: Accept, activity: Activity, seenAt: Instant): Unit
   def leave(id: Long, at: Instant): Unit
   /** Records a pull of an active participant: the acknowledged sequence never decreases. False when the participant
     * is not active (any more). */

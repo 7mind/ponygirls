@@ -31,7 +31,7 @@ final class EmberSuite extends ChatSuite {
 
   private def pull(waitMs: Int): String = s"""{"room":"deploy-sync","sessionKey":"pi:b1","after":0,"limit":50,"waitMs":$waitMs,"activity":"Idle"}"""
   private def attach(session: String, nick: String): String =
-    s"""{"room":"deploy-sync","sessionKey":"$session","harness":"pi","nick":"$nick","about":"","accept":"Room","topic":null}"""
+    s"""{"room":"deploy-sync","sessionKey":"$session","agent":{"username":"","hostname":"","harness":"pi","sessionId":"${session.stripPrefix("pi:")}","model":"","effort":""},"nick":"$nick","about":"","accept":"Room","topic":null}"""
 
   check("a long poll over a socket returns when a post commits") { server => for {
     health <- server.get("/api/v1/health")
