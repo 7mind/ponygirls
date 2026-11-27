@@ -8,6 +8,7 @@ import { MessageKind_values } from "@ponygirls/blabber-api/blabber/api/MessageKi
 import { Outlook_values } from "@ponygirls/blabber-api/blabber/api/Outlook.js";
 import { ParticipantKind_values } from "@ponygirls/blabber-api/blabber/api/ParticipantKind.js";
 import { Presence_values } from "@ponygirls/blabber-api/blabber/api/Presence.js";
+import { SystemEvent_values } from "@ponygirls/blabber-api/blabber/api/SystemEvent.js";
 
 export type Check = (value: unknown) => boolean;
 
@@ -28,14 +29,16 @@ const record = (fields: Readonly<Record<string, Check>>): Check => (value) => {
 
 const agent = record({ username: text, hostname: text, harness: text, sessionId: text, model: text, effort: text });
 const participant = record({
-  handle: text, owner: text, nick: text, kind: oneOf(ParticipantKind_values), agent, about: text,
+  handle: text, owner: text, nick: text, kind: oneOf(ParticipantKind_values), displayName: text, agent: optional(agent), about: text,
   presence: oneOf(Presence_values), activity: oneOf(Activity_values), accept: oneOf(Accept_values),
-  lastSeenAt: optional(text), ackedSeq: count,
+  lastSeenAt: optional(text), ackedSeq: optional(count),
 });
-const room = record({ id: text, topic: text, retentionDays: count, lastSeq: count, createdBy: text, createdAt: text });
+const room = record({
+  id: text, topic: text, retentionDays: count, lastSeq: count, createdBy: text, createdAt: text, archivedAt: optional(text), archivedBy: optional(text),
+});
 const message = record({
-  room: text, seq: count, kind: oneOf(MessageKind_values), sender: text, agent, to: list(text), body: text,
-  replyTo: optional(count), createdAt: text,
+  room: text, seq: count, kind: oneOf(MessageKind_values), actor: text, sender: optional(text), senderKind: optional(oneOf(ParticipantKind_values)),
+  agent: optional(agent), event: optional(oneOf(SystemEvent_values)), to: list(text), body: text, replyTo: optional(count), createdAt: text,
 });
 
 export const isFailure = record({ code: text, message: text });
@@ -46,5 +49,5 @@ export const isPostResult = record({
   seq: count, createdAt: text, recipients: list(record({ handle: text, outlook: oneOf(Outlook_values) })), replayed: flag,
 });
 export const isPullResult = record({ messages: list(message), omitted: count, next: count });
-export const isHistoryResult = record({ messages: list(message) });
+export const isHistoryResult = record({ messages: list(message), head: count, next: count });
 export const isRosterResult = record({ room, participants: list(participant) });

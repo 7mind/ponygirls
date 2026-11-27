@@ -4,10 +4,21 @@ import { Activity } from "@ponygirls/blabber-api/blabber/api/Activity.js";
 import { AgentInfo } from "@ponygirls/blabber-api/blabber/api/AgentInfo.js";
 import { Message } from "@ponygirls/blabber-api/blabber/api/Message.js";
 import { MessageKind } from "@ponygirls/blabber-api/blabber/api/MessageKind.js";
-import { decideDelivery, isDirect, reportedActivity, splitBatches, type WakeMode } from "../src/policy.ts";
+import { ParticipantKind } from "@ponygirls/blabber-api/blabber/api/ParticipantKind.js";
+import { SystemEvent } from "@ponygirls/blabber-api/blabber/api/SystemEvent.js";
+import {
+  afterOwnUserMessages, decideDelivery, isDirect, isOwnUserMessage, OWN_USER_MESSAGE_RULES, OWN_USER_MESSAGE_VARIANT, reportedActivity, splitBatches, WAKE_BUDGET,
+  type OwnUserMessageVariant, type WakeMode,
+} from "../src/policy.ts";
+
+const AGENT = new AgentInfo("", "", "pi", "s1", "", "");
 
 function message(seq: number, body: string, to: string[] = []): Message {
-  return new Message("room", seq, MessageKind.Chat, "alice/a", new AgentInfo("", "", "pi", "s1", "", ""), to, body, undefined, "2026-11-26T14:00:00Z");
+  return new Message("room", seq, MessageKind.Chat, "alice", "alice/a", ParticipantKind.Agent, AGENT, undefined, to, body, undefined, "2026-11-26T14:00:00.000Z");
+}
+
+function personMessage(actor: string, sender: string, to: string[]): Message {
+  return new Message("room", 1, MessageKind.Chat, actor, sender, ParticipantKind.Human, undefined, undefined, to, "x", undefined, "2026-11-26T14:00:00.000Z");
 }
 
 test("a batch triggers a turn only when its wake mode admits it, budget is left and no abort hold is set", () => {
@@ -81,4 +92,80 @@ test("a body larger than the batch bound forms its own batch and order is kept",
   const large = "b".repeat(13 * 1024);
   const batches = splitBatches([message(1, "x"), message(2, large), message(3, "y"), message(4, "z")]);
   assert.deepEqual(batches.map((batch) => batch.map((item) => item.seq)), [[1], [2], [3, 4]]);
+});
+
+test("a message is the own user's exactly when it is a chat message of the person of the confirmed account", () => {
+  assert.equal(isOwnUserMessage(personMessage("pavel", "pavel/human", []), "pavel"), true);
+  assert.equal(isOwnUserMessage(personMessage("pavel", "pavel/human", ["pavel/ponygirls-1"]), "pavel"), true);
+  assert.equal(isOwnUserMessage(personMessage("alice", "alice/human", []), "pavel"), false, "another account's person");
+  assert.equal(isOwnUserMessage(new Message("room", 1, MessageKind.Chat, "pavel", "pavel/reviewer", ParticipantKind.Agent, AGENT, undefined, [], "x", undefined, "t"), "pavel"), false,
+    "a sibling session of the account");
+  assert.equal(isOwnUserMessage(personMessage("pavel", "alice/human", []), "pavel"), false, "an actor that is not the sender's account");
+  assert.equal(isOwnUserMessage(personMessage("pavel", "pavel/boss", []), "pavel"), false, "not the account's person");
+  assert.equal(isOwnUserMessage(new Message("room", 1, MessageKind.System, "pavel", "pavel/human", ParticipantKind.Human, undefined, SystemEvent.Topic, [], "x", undefined, "t"), "pavel"), false,
+    "a System message");
+  assert.equal(isOwnUserMessage(personMessage("pavel", "pavel/human", []), null), false, "no confirmed account");
+  assert.equal(isOwnUserMessage(personMessage("", "/human", []), ""), false, "an empty account");
+});
+
+/**
+ * One table per answer to Q213: the limits before, how many own-user messages the batch holds, whether it holds a
+ * direct message and the wake mode, and then the limits after the grant and whether the batch asks for a turn.
+ */
+type Row = [budget: number, abortHold: boolean, own: number, direct: number, wake: WakeMode, budgetAfter: number, holdAfter: boolean, triggers: boolean];
+
+function check(variant: OwnUserMessageVariant, rows: readonly Row[]): void {
+  for (const [budget, abortHold, own, direct, wake, budgetAfter, holdAfter, triggers] of rows) {
+    const after = afterOwnUserMessages({ budget, abortHold }, own, OWN_USER_MESSAGE_RULES[variant]);
+    const label = `${variant}: budget=${budget} hold=${abortHold} own=${own} direct=${direct} wake=${wake}`;
+    assert.deepEqual(after, { budget: budgetAfter, abortHold: holdAfter }, label);
+    assert.equal(decideDelivery(direct, wake, after.budget, after.abortHold).triggerTurn, triggers, label);
+  }
+}
+
+test("Q213 answer 1: a message of the own user restores the budget and lifts both holds, as the user's next prompt", () => {
+  check("restore-and-lift", [
+    [0, false, 1, 1, "dm", WAKE_BUDGET, false, true],
+    [3, true, 1, 1, "dm", WAKE_BUDGET, false, true],
+    [0, true, 2, 0, "all", WAKE_BUDGET, false, true],
+    // The wake rules stay: a room message waits in dm, nothing wakes in off.
+    [0, true, 1, 0, "dm", WAKE_BUDGET, false, false],
+    [0, true, 1, 1, "off", WAKE_BUDGET, false, false],
+    // Without a message of the own user nothing changes.
+    [0, true, 0, 1, "dm", 0, true, false],
+    [5, false, 0, 1, "dm", 5, false, true],
+  ]);
+});
+
+test("Q213 answer 2: a message of the own user restores the budget only; a hold stays", () => {
+  check("restore-only", [
+    [0, false, 1, 1, "dm", WAKE_BUDGET, false, true],
+    [3, true, 1, 1, "dm", WAKE_BUDGET, true, false],
+    [0, true, 2, 0, "all", WAKE_BUDGET, true, false],
+    [0, false, 1, 0, "dm", WAKE_BUDGET, false, false],
+    [0, false, 1, 1, "off", WAKE_BUDGET, false, false],
+    [0, true, 0, 1, "dm", 0, true, false],
+    [5, false, 0, 1, "dm", 5, false, true],
+  ]);
+});
+
+test("Q213 answer 3: a message of the own user resets no safety limit", () => {
+  check("neither", [
+    [0, false, 1, 1, "dm", 0, false, false],
+    [3, true, 1, 1, "dm", 3, true, false],
+    [0, true, 2, 0, "all", 0, true, false],
+    [3, false, 1, 1, "dm", 3, false, true],
+    [3, false, 1, 0, "dm", 3, false, false],
+    [3, false, 1, 1, "off", 3, false, false],
+    [5, false, 0, 1, "dm", 5, false, true],
+  ]);
+});
+
+test("the owner answered Q213 with answer 2: a message of the own user restores the budget only", () => {
+  assert.equal(OWN_USER_MESSAGE_VARIANT, "restore-only");
+  assert.deepEqual(OWN_USER_MESSAGE_RULES, {
+    "restore-and-lift": { restoresBudget: true, liftsHolds: true },
+    "restore-only": { restoresBudget: true, liftsHolds: false },
+    neither: { restoresBudget: false, liftsHolds: false },
+  });
 });

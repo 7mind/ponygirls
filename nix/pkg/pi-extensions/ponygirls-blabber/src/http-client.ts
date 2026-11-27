@@ -35,7 +35,7 @@ const MAX_FAILURE_DETAIL_CHARS = 500;
 /** The form of a failure code. */
 const SERVER_CODE = /^[a-z][a-z0-9-]{0,63}$/;
 /** Codes that only this client may produce: the poller and the tool act on them. */
-const LOCAL_CODES: ReadonlySet<string> = new Set([CLIENT_CODE.network, CLIENT_CODE.aborted, CLIENT_CODE.redirectRefused, CLIENT_CODE.invalidCredential, CLIENT_CODE.invalidResponse]);
+const LOCAL_CODES: ReadonlySet<string> = new Set([CLIENT_CODE.network, CLIENT_CODE.aborted, CLIENT_CODE.redirectRefused, CLIENT_CODE.invalidCredential, CLIENT_CODE.invalidResponse, CLIENT_CODE.cursorNotOfRoom]);
 const MS_PER_SECOND = 1000;
 
 export const ROUTES = {
@@ -163,10 +163,10 @@ export class HttpBlabberClient implements BlabberClient {
       if (!response.ok) throw failureOf(status, retryAfterMs(response.headers.get("retry-after")), content, token);
       if (content.kind === "interrupted") throw interrupted();
       if (content.kind === "oversized") throw new BlabberFailure(CLIENT_CODE.invalidResponse, "the response exceeds the size limit", status, null);
-      if (content.kind !== "json") throw new BlabberFailure(CLIENT_CODE.invalidResponse, "the response does not match contract 0.1.0", status, null);
+      if (content.kind !== "json") throw new BlabberFailure(CLIENT_CODE.invalidResponse, `the response does not match contract ${PROTOCOL_VERSION}`, status, null);
       // Nothing of a response that repeats the credential is decoded, shown or stored.
       if (token !== null && repeats(content.value, token)) throw new BlabberFailure(CLIENT_CODE.invalidResponse, "the response repeated the credential and was discarded", status, null);
-      if (!check(content.value)) throw new BlabberFailure(CLIENT_CODE.invalidResponse, "the response does not match contract 0.1.0", status, null);
+      if (!check(content.value)) throw new BlabberFailure(CLIENT_CODE.invalidResponse, `the response does not match contract ${PROTOCOL_VERSION}`, status, null);
       return codec.decode(BaboonCodecContext.Default, content.value);
     } finally {
       this.init.scheduler.clearTimeout(timer);

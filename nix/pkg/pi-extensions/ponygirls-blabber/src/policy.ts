@@ -5,6 +5,8 @@
  */
 import { Activity } from "@ponygirls/blabber-api/blabber/api/Activity.js";
 import type { Message } from "@ponygirls/blabber-api/blabber/api/Message.js";
+import { MessageKind } from "@ponygirls/blabber-api/blabber/api/MessageKind.js";
+import { ParticipantKind } from "@ponygirls/blabber-api/blabber/api/ParticipantKind.js";
 
 export type WakeMode = "dm" | "all" | "off";
 export const WAKE_MODES: readonly WakeMode[] = ["dm", "all", "off"];
@@ -20,6 +22,61 @@ export const PULL_LIMIT = 20;
 /** A message addressed to named sessions rather than to the room. */
 export function isDirect(message: Message): boolean {
   return message.to.length > 0;
+}
+
+/**
+ * A chat message of the session's own user (Q210): written by the person of
+ * the account this session's membership was confirmed for. The server vouches
+ * for `senderKind` and `actor`; another agent session of the same account is
+ * never the user. `owner` is null while no attach has confirmed the account.
+ */
+export function isOwnUserMessage(message: Message, owner: string | null): boolean {
+  return owner !== null && owner !== "" && message.kind === MessageKind.Chat && message.senderKind === ParticipantKind.Human
+    && message.actor === owner && message.sender === `${owner}/human`;
+}
+
+/**
+ * A chat message of the own user that is addressed to this session (`self`
+ * among its recipients): only such a message restores the wake budget (Q213).
+ * The own user's room message is framed as the user's but restores nothing.
+ */
+export function isOwnUserMessageToSession(message: Message, owner: string | null, self: string): boolean {
+  return isOwnUserMessage(message, owner) && message.to.includes(self);
+}
+
+/** What the wake budget and the hold are; the hold covers an abort and a restart without proof of a clean stop. */
+export interface WakeLimits {
+  budget: number;
+  abortHold: boolean;
+}
+
+/** What a chat message of the own user does to the safety limits, as the user's next prompt does or not (Q213). */
+export interface OwnUserMessageRule {
+  /** The wake budget is full again. */
+  restoresBudget: boolean;
+  /** The hold after an abort and the hold after a restart are lifted. */
+  liftsHolds: boolean;
+}
+
+/** The three answers to Q213: (1) restore and lift, (2) restore only, (3) neither. */
+export type OwnUserMessageVariant = "restore-and-lift" | "restore-only" | "neither";
+
+export const OWN_USER_MESSAGE_RULES: Readonly<Record<OwnUserMessageVariant, OwnUserMessageRule>> = {
+  "restore-and-lift": { restoresBudget: true, liftsHolds: true },
+  "restore-only": { restoresBudget: true, liftsHolds: false },
+  neither: { restoresBudget: false, liftsHolds: false },
+};
+
+/**
+ * The owner's answer to Q213 (2026-11-27): the own user's message restores the wake budget; a session that was
+ * aborted or restarted without a clean stop still waits for a prompt in its terminal.
+ */
+export const OWN_USER_MESSAGE_VARIANT: OwnUserMessageVariant = "restore-only";
+
+/** The limits after a batch with `ownUserMessages` messages of the own user, before its delivery is decided. */
+export function afterOwnUserMessages(limits: WakeLimits, ownUserMessages: number, rule: OwnUserMessageRule): WakeLimits {
+  if (ownUserMessages === 0) return { budget: limits.budget, abortHold: limits.abortHold };
+  return { budget: rule.restoresBudget ? WAKE_BUDGET : limits.budget, abortHold: rule.liftsHolds ? false : limits.abortHold };
 }
 
 /** Whether the wake mode lets a batch with `directCount` direct messages start or continue a run. */

@@ -30,6 +30,8 @@ export interface StatusInput {
   halted: PollFailure | null;
   budget: number;
   abortHold: boolean;
+  /** The own user's chat message that last restored the wake budget; null when the user's input did since. */
+  budgetRestoredBy: number | null;
   delivered: number;
   /** What this session reports about itself, as it is sent at attach. */
   identity: SelfIdentity;
@@ -54,6 +56,7 @@ function connectionText(input: StatusInput): string {
     case "stopped":
       if (connection.failure.code === "unauthorized") return `unauthorized (${connection.failure.detail}); polling stopped`;
       if (connection.failure.code === CLIENT_CODE.versionMismatch) return `incompatible server (${connection.failure.detail}); polling stopped`;
+      if (connection.failure.code === "forbidden") return `refused (${connection.failure.detail}): this session was removed from the room, or the room was archived; polling stopped`;
       return `stopped (${failureText(connection.failure)})`;
   }
 }
@@ -80,6 +83,9 @@ export function statusText(input: StatusInput): string {
   const hold = input.abortHold ? "; held until then (a run was aborted, or this session was continued without proof of a clean stop)" : "";
   lines.push(`Wake: ${state.wake} (${WAKE_TEXT[state.wake]})`);
   if (state.enabled || input.abortHold || input.budget !== WAKE_BUDGET) lines.push(`Wake budget: ${input.budget} of ${WAKE_BUDGET} left until your next prompt${hold}`);
+  if (input.budgetRestoredBy !== null) {
+    lines.push(`Last restored by your message #${input.budgetRestoredBy} in the chat room; your next prompt in this terminal restores it as well${input.abortHold ? ", and only that lifts the hold" : ""}`);
+  }
   lines.push(`Accept: ${state.accept} (${ACCEPT_TEXT[state.accept]})`);
   lines.push(`Identifies as: ${describeAgent(input.identity.agent, true)} (self-reported to the room, not verified by the server)`);
   if (input.identity.unreported.length > 0) lines.push(`Not reported: ${unreportedText(input.identity.unreported)}`);
