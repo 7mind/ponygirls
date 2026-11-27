@@ -247,12 +247,14 @@ final class PostgresSemanticsSuite extends ChatSuite {
           _ <- world.time.advance((RetentionDays + 1).days)
           // The one request connection is taken and nothing may queue.
           holder <- requests.transaction { _ => entered.countDown(); release.await() }.start
-          _ <- IO.blocking(entered.await())
-          refused <- world.history(Root).attempt
-          _ = assertEquals(refused.left.toOption, Some(RuntimeFailure("admission-full")))
-          swept <- world.service.sweep
+          // Whatever happens next, the held transaction ends: a failure here must not block the database's close.
+          swept <- (for {
+            _ <- IO.blocking(entered.await())
+            refused <- world.history(Root).attempt
+            _ = assertEquals(refused.left.toOption, Some(RuntimeFailure("admission-full")))
+            swept <- world.service.sweep
+          } yield swept).guarantee(IO(release.countDown()) *> holder.joinWithNever)
           _ = assertEquals((swept.messages, swept.participants), (1, 0))
-          _ <- IO(release.countDown()) *> holder.joinWithNever
           kept <- world.history(Root)
           _ = assertEquals(kept, Vector.empty)
         } yield ()
