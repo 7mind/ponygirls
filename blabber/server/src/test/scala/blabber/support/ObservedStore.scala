@@ -1,0 +1,56 @@
+package blabber.support
+
+import blabber.domain.*
+import blabber.storage.*
+import cats.effect.{IO, Ref}
+import cats.syntax.all.*
+import java.time.Instant
+
+/** What a test may know about the store's use: how many transactions are open and how many have ended. */
+final case class StoreUse(open: Int, ended: Int)
+
+/** A store that counts its transactions and can run one test step right after the next transaction ends, before the
+  * caller of that transaction continues. */
+final class ObservedStore private (underlying: ChatStore, use: Ref[IO, StoreUse], next: Ref[IO, Option[IO[Unit]]]) extends ChatStore {
+  def transaction[A](work: ChatTransaction => A): IO[A] =
+    use.update(u => u.copy(open = u.open + 1)) *>
+      underlying.transaction(work).guarantee(use.update(u => StoreUse(u.open - 1, u.ended + 1))) <*
+      next.getAndSet(None).flatMap(_.sequence_)
+  def used: IO[StoreUse] = use.get
+  def afterNextTransaction(step: IO[Unit]): IO[Unit] = next.set(Some(step))
+}
+object ObservedStore {
+  def create(underlying: ChatStore): IO[ObservedStore] =
+    (Ref.of[IO, StoreUse](StoreUse(0, 0)), Ref.of[IO, Option[IO[Unit]]](None)).mapN(new ObservedStore(underlying, _, _))
+}
+
+/** Presents every room at the end of its sequence, which no test can reach by posting. */
+final class ExhaustedStore(underlying: ChatStore) extends ChatStore {
+  def transaction[A](work: ChatTransaction => A): IO[A] = underlying.transaction(transaction => work(new ForwardingTransaction(transaction) {
+    override def lockRoom(id: String): Option[Room] = super.lockRoom(id).map(_.copy(lastSeq = Int.MaxValue))
+    override def lockOrCreateRoom(id: String, retentionDays: Int, createdBy: String, createdAt: Instant): Room =
+      super.lockOrCreateRoom(id, retentionDays, createdBy, createdAt).copy(lastSeq = Int.MaxValue)
+  }))
+}
+
+class ForwardingTransaction(underlying: ChatTransaction) extends ChatTransaction {
+  def room(id: String): Option[Room] = underlying.room(id)
+  def lockRoom(id: String): Option[Room] = underlying.lockRoom(id)
+  def lockOrCreateRoom(id: String, retentionDays: Int, createdBy: String, createdAt: Instant): Room = underlying.lockOrCreateRoom(id, retentionDays, createdBy, createdAt)
+  def rooms(owner: Option[String]): Vector[Room] = underlying.rooms(owner)
+  def setTopic(room: String, topic: String): Unit = underlying.setTopic(room, topic)
+  def participants(room: String): Vector[Participant] = underlying.participants(room)
+  def participantBySession(room: String, owner: String, sessionKey: String): Option[Participant] = underlying.participantBySession(room, owner, sessionKey)
+  def insertParticipant(participant: NewParticipant): Participant = underlying.insertParticipant(participant)
+  def reattach(id: Long, nick: String, agent: AgentInfo, about: String, accept: Accept, activity: Option[Activity], seenAt: Instant): Participant =
+    underlying.reattach(id, nick, agent, about, accept, activity, seenAt)
+  def leave(id: Long, at: Instant): Unit = underlying.leave(id, at)
+  def seen(id: Long, after: Int, at: Instant, activity: Activity): Option[Participant] = underlying.seen(id, after, at, activity)
+  def message(room: String, seq: Int): Option[Message] = underlying.message(room, seq)
+  def postByRequest(senderId: Long, requestId: String): Option[StoredPost] = underlying.postByRequest(senderId, requestId)
+  def appendMessage(message: Message, requestId: Option[String], outlooks: Vector[RecipientOutlook]): Unit = underlying.appendMessage(message, requestId, outlooks)
+  def pending(participant: Participant, after: Int, limit: Int): Option[Pending] = underlying.pending(participant, after, limit)
+  def history(room: String, owner: Option[String], before: Option[Int], limit: Int): Option[Vector[Message]] = underlying.history(room, owner, before, limit)
+  def roster(room: String, owner: Option[String]): Option[(Room, Vector[Participant])] = underlying.roster(room, owner)
+  def expire(room: String, cutoff: Instant): Expired = underlying.expire(room, cutoff)
+}

@@ -1,0 +1,299 @@
+#!/usr/bin/env bash
+# The pilot's server on one host: an owned PostgreSQL cluster, a configuration and user tokens in one state directory,
+# and the JVM build of blabber-server in the foreground. Run it inside the repository's backend shell:
+#   nix develop .#backend --command blabber/scripts/pilot-server.sh init ~/blabber-pilot
+set -euo pipefail
+tool=pilot-server.sh
+repository=$(cd "$(dirname "$0")/../.." && pwd -P)
+default_listen=127.0.0.1:47333
+database=blabber
+database_user=blabber
+token_bytes=32
+token_chars=43
+
+usage() {
+  cat <<EOF
+Usage: $tool init STATE_DIR [--listen HOST:PORT]
+       $tool add-user STATE_DIR USER_ID [--admin] [--name TEXT]
+       $tool run STATE_DIR
+       $tool --help
+
+init      Creates STATE_DIR (mode 0700) with an owned PostgreSQL cluster (scram password in a 0600 file, loopback
+          TCP only, no Unix socket) and a config.json without users. HOST:PORT is where the server will listen
+          (default $default_listen); HOST is an IPv4 address or a host name.
+add-user  Mints a token into STATE_DIR/tokens/USER_ID.token (0600) and adds the user, of type agent, to config.json.
+          Prints the path of the token file, never the token. A running server reads the users at its start only.
+run       Builds the server when its jar is missing or older than its sources, starts the cluster unless it runs,
+          applies the migrations and serves in the foreground. On exit it stops the PostgreSQL process it launched
+          (its own child), and no other: a cluster that ran before, or was restarted meanwhile, keeps running.
+
+Needs nothing but the backend shell (nix develop .#backend): POSTGRES_HOME, java, the sbt launcher, python3, flock
+and setsid.
+EOF
+}
+usage_error() {
+  printf '%s: %s\n' "$tool" "$1" >&2
+  printf "Try '%s --help'.\n" "$tool" >&2
+  exit 2
+}
+fail() {
+  printf '%s: %s\n' "$tool" "$1" >&2
+  exit 1
+}
+
+for argument in "$@"; do
+  case "$argument" in
+    --help | -h) usage; exit 0 ;;
+  esac
+done
+[[ $# -ge 1 ]] || usage_error "a subcommand is required"
+command=$1
+shift
+
+need_postgres() {
+  [[ -n "${POSTGRES_HOME:-}" && -x "$POSTGRES_HOME/bin/pg_ctl" ]] || fail "POSTGRES_HOME is not set: run inside nix develop .#backend"
+}
+need_tool() {
+  command -v "$1" >/dev/null || fail "$1 not found on PATH"
+}
+# The JSON edits of config.json, by the python3 of the backend shell. Each prints the whole new configuration on
+# standard output (the caller decides where it lands) or answers by its exit status; none writes a file itself.
+#   config_json init EXAMPLE HOST PORT JDBC_URL DATABASE_USER PASSWORD_FILE
+#   config_json has-user CONFIG USER_ID                  exit 0 when the user is in CONFIG, 3 when it is not
+#   config_json add-user CONFIG USER_ID NAME ADMIN HASH_FILE
+config_json() {
+  python3 - "$@" <<'PY'
+import json, sys
+
+action, path, arguments = sys.argv[1], sys.argv[2], sys.argv[3:]
+with open(path, encoding="utf-8") as source:
+    config = json.load(source)
+if action == "init":
+    host, port, jdbc_url, user, password_file = arguments
+    config["listenHost"] = host
+    config["listenPort"] = int(port)
+    config["database"]["jdbcUrl"] = jdbc_url
+    config["database"]["user"] = user
+    config["database"]["passwordFile"] = password_file
+    config["auth"]["users"] = []
+elif action == "has-user":
+    sys.exit(0 if any(user["id"] == arguments[0] for user in config["auth"]["users"]) else 3)
+elif action == "add-user":
+    user, name, admin, hash_file = arguments
+    config["auth"]["users"].append({"id": user, "type": "agent", "displayName": name, "admin": admin == "true", "enabled": True,
+                                    "tokens": [{"id": "pilot", "hashFile": hash_file}]})
+else:
+    sys.exit("unknown action: " + action)
+json.dump(config, sys.stdout, indent=2, ensure_ascii=False)
+sys.stdout.write("\n")
+PY
+}
+# An existing state directory, as an absolute path in $state.
+existing_state() {
+  [[ -f "$1/config.json" && -d "$1/pgdata" ]] || fail "not a state directory (run init first): $1"
+  state=$(cd "$1" && pwd -P)
+}
+cluster_running() {
+  "$POSTGRES_HOME/bin/pg_ctl" -D "$state/pgdata" status >/dev/null 2>&1
+}
+start_cluster() {
+  "$POSTGRES_HOME/bin/pg_ctl" -D "$state/pgdata" -l "$state/postgres.log" -w start >/dev/null ||
+    fail "PostgreSQL did not start; see $state/postgres.log"
+}
+stop_cluster() {
+  "$POSTGRES_HOME/bin/pg_ctl" -D "$state/pgdata" -m fast -w stop >/dev/null || true
+}
+# Starts the cluster's postmaster as a child of this shell, in a session of its own, and waits until it accepts
+# connections. $launched_postmaster is that child: the process this invocation launched and no other, whatever
+# runs in the cluster directory later.
+launched_postmaster=""
+launch_postmaster() {
+  need_tool setsid
+  setsid "$POSTGRES_HOME/bin/postgres" -D "$state/pgdata" >>"$state/postgres.log" 2>&1 &
+  launched_postmaster=$!
+  local waited=0
+  # Ready: postmaster.pid is this child's and its status line says so.
+  until [[ "$(sed -n '1p' "$state/pgdata/postmaster.pid" 2>/dev/null)" == "$launched_postmaster" &&
+    "$(sed -n '8p' "$state/pgdata/postmaster.pid" 2>/dev/null | tr -d ' ')" == ready ]]; do
+    if ! kill -0 "$launched_postmaster" 2>/dev/null; then
+      wait "$launched_postmaster" 2>/dev/null || true
+      launched_postmaster=""
+      # Another postmaster took the directory first, or replaced ours at once: the cluster runs, and is not ours.
+      cluster_running || fail "PostgreSQL did not start; see $state/postgres.log"
+      return 0
+    fi
+    ((waited < 600)) || fail "PostgreSQL did not become ready within 60 s; see $state/postgres.log"
+    sleep 0.1
+    waited=$((waited + 1))
+  done
+}
+# Stops the postmaster this invocation launched, if it still runs: a signal to that child, never to whatever
+# postmaster.pid names now.
+stop_launched_postmaster() {
+  [[ -n "$launched_postmaster" ]] || return 0
+  kill -INT "$launched_postmaster" 2>/dev/null || true # INT: PostgreSQL's fast shutdown
+  wait "$launched_postmaster" 2>/dev/null || true
+  launched_postmaster=""
+}
+# URL-safe base64 without padding of N random bytes, on standard output.
+random_token() {
+  head -c "$1" /dev/urandom | base64 -w0 | tr '+/' '-_' | tr -d '='
+}
+
+init() {
+  local directory="" listen=$default_listen
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --listen) [[ $# -ge 2 ]] || usage_error "--listen needs HOST:PORT"; listen=$2; shift 2 ;;
+      -*) usage_error "unknown option for init: $1" ;;
+      *) [[ -z "$directory" ]] || usage_error "init takes one STATE_DIR"; directory=$1; shift ;;
+    esac
+  done
+  [[ -n "$directory" ]] || usage_error "init needs STATE_DIR"
+  local host=${listen%:*} port=${listen##*:}
+  [[ "$listen" == *:* && "$host" =~ ^[A-Za-z0-9.-]+$ && "$port" =~ ^[0-9]{1,5}$ ]] || usage_error "--listen must be HOST:PORT"
+  # Decimal whatever its leading zeros (the shell would read 00080 as octal), and written without them.
+  port=$((10#$port))
+  ((port >= 1 && port <= 65535)) || usage_error "--listen port must be 1 to 65535"
+  need_postgres
+  need_tool python3
+  if [[ -e "$directory" ]]; then
+    [[ -d "$directory" && -z "$(ls -A "$directory")" ]] || fail "exists and is not an empty directory: $directory"
+  fi
+  umask 077
+  mkdir -p "$directory"
+  chmod 700 "$directory"
+  state=$(cd "$directory" && pwd -P)
+  mkdir "$state/tokens"
+  random_token 32 >"$state/database-password"
+  # Loopback only. The port is chosen once and kept: the configuration names it.
+  local database_port
+  database_port=$(python3 -c 'import socket;s=socket.socket();s.bind(("127.0.0.1",0));print(s.getsockname()[1]);s.close()')
+  "$POSTGRES_HOME/bin/initdb" -D "$state/pgdata" -U "$database_user" --auth=scram-sha-256 --pwfile="$state/database-password" \
+    --no-locale --encoding=UTF8 >"$state/initdb.log"
+  cat >>"$state/pgdata/postgresql.conf" <<EOF
+
+# $tool init
+listen_addresses = '127.0.0.1'
+port = $database_port
+unix_socket_directories = ''
+EOF
+  printf '127.0.0.1:%s:*:%s:%s\n' "$database_port" "$database_user" "$(cat "$state/database-password")" >"$state/pgpass"
+  start_cluster
+  PGPASSFILE="$state/pgpass" "$POSTGRES_HOME/bin/createdb" -h 127.0.0.1 -p "$database_port" -U "$database_user" "$database" ||
+    { stop_cluster; fail "could not create the database; see $state/postgres.log"; }
+  stop_cluster
+  # The values of blabber/docs/config.example.json, with this directory's database, listener and no users.
+  # Created, never overwritten: the directory was empty.
+  set -o noclobber
+  config_json init "$repository/blabber/docs/config.example.json" "$host" "$port" "jdbc:postgresql://127.0.0.1:$database_port/$database" \
+    "$database_user" "$state/database-password" >"$state/config.json" || fail "could not write $state/config.json"
+  set +o noclobber
+  printf 'state directory: %s\n' "$state"
+  printf 'next: %s add-user %s USER_ID, then %s run %s\n' "$tool" "$state" "$tool" "$state"
+}
+
+add_user() {
+  local directory="" user="" admin=false name=""
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --admin) admin=true; shift ;;
+      --name) [[ $# -ge 2 ]] || usage_error "--name needs TEXT"; name=$2; shift 2 ;;
+      -*) usage_error "unknown option for add-user: $1" ;;
+      *)
+        if [[ -z "$directory" ]]; then directory=$1; elif [[ -z "$user" ]]; then user=$1; else usage_error "add-user takes STATE_DIR and USER_ID"; fi
+        shift
+        ;;
+    esac
+  done
+  [[ -n "$directory" && -n "$user" ]] || usage_error "add-user needs STATE_DIR and USER_ID"
+  [[ "$user" =~ ^[a-z0-9][a-z0-9._-]{0,31}$ ]] || usage_error "USER_ID must match [a-z0-9][a-z0-9._-]{0,31}"
+  [[ -n "$name" ]] || name=$user
+  [[ ${#name} -le 64 && ! "$name" =~ [[:cntrl:]] ]] || usage_error "--name must be at most 64 characters without control characters"
+  need_tool python3
+  need_tool flock
+  existing_state "$directory"
+  umask 077
+  # One add-user at a time per state directory: the check, the credential files and the configuration are one step.
+  exec 9>"$state/add-user.lock"
+  flock 9
+  local known=0
+  config_json has-user "$state/config.json" "$user" || known=$?
+  case "$known" in
+    0) fail "user exists: $user" ;;
+    3) ;;
+    *) fail "could not read $state/config.json" ;;
+  esac
+  local token_file="$state/tokens/$user.token" digest_file="$state/tokens/$user.sha256" next_config
+  [[ ! -e "$token_file" && ! -e "$digest_file" ]] || fail "token files exist for $user: remove them deliberately before adding the user again"
+  # Credential files are created, never overwritten.
+  set -o noclobber
+  random_token "$token_bytes" >"$token_file" || fail "could not create $token_file"
+  [[ $(wc -c <"$token_file") -eq $token_chars ]] || { rm -f "$token_file"; fail "could not mint a token"; }
+  # The digest of the 43 characters, without the line feed that ends the token file.
+  head -c "$token_chars" "$token_file" | sha256sum | cut -d' ' -f1 >"$digest_file" || { rm -f "$token_file"; fail "could not create $digest_file"; }
+  set +o noclobber
+  printf '\n' >>"$token_file"
+  # The new configuration is written beside the old one and replaces it in one rename.
+  next_config=$(mktemp "$state/config.json.XXXXXX")
+  config_json add-user "$state/config.json" "$user" "$name" "$admin" "$digest_file" >"$next_config" ||
+    { rm -f "$next_config" "$token_file" "$digest_file"; fail "could not update config.json"; }
+  mv "$next_config" "$state/config.json"
+  printf 'token file: %s\n' "$token_file"
+  printf 'a running server reads the users at its start: restart it to admit %s\n' "$user"
+}
+
+jar="$repository/blabber/server/target/blabber-server.jar"
+# Everything the jar is built from.
+jar_sources=(blabber/server/src/main blabber/migrations blabber/generated/scala shared/service-runtime/src/main shared/lossless-json/src/main
+  shared/baboon-runtime/src/main build.sbt project/plugins.sbt project/TestGroups.scala)
+jar_is_current() {
+  [[ -f "$jar" ]] || return 1
+  local source
+  for source in "${jar_sources[@]}"; do
+    [[ -z "$(find "$repository/$source" -newer "$jar" -print -quit)" ]] || return 1
+  done
+}
+
+run() {
+  [[ $# -eq 1 && "$1" != -* ]] || usage_error "run takes one STATE_DIR"
+  need_postgres
+  need_tool java
+  existing_state "$1"
+  if ! jar_is_current; then
+    [[ -n "${SBT_LAUNCH_JAR:-}" ]] || fail "the server jar must be built and SBT_LAUNCH_JAR is not set: run inside nix develop .#backend"
+    printf '%s: building %s\n' "$tool" "$jar" >&2
+    (cd "$repository" && bash scripts/backend-sbt.sh blabberServer/assembly) >"$state/build.log" 2>&1 || fail "the build failed; see $state/build.log"
+    [[ -f "$jar" ]] || fail "the build did not produce $jar; see $state/build.log"
+  fi
+  server=""
+  cleanup() {
+    [[ -z "$server" ]] || kill -TERM "$server" 2>/dev/null || true
+    [[ -z "$server" ]] || wait "$server" 2>/dev/null || true
+    stop_launched_postmaster
+  }
+  trap cleanup EXIT
+  if ! cluster_running; then
+    launch_postmaster
+  fi
+  java -jar "$jar" migrate "$state/config.json"
+  java -jar "$jar" serve "$state/config.json" &
+  server=$!
+  # The server ends itself on TERM and INT; this shell passes a signal on and then waits for that end.
+  trap 'kill -TERM "$server" 2>/dev/null || true' TERM INT
+  local status=0
+  wait "$server" || status=$?
+  while kill -0 "$server" 2>/dev/null; do
+    status=0
+    wait "$server" || status=$?
+  done
+  server=""
+  exit "$status"
+}
+
+case "$command" in
+  init) init "$@" ;;
+  add-user) add_user "$@" ;;
+  run) run "$@" ;;
+  *) usage_error "unknown subcommand: $command" ;;
+esac
