@@ -31,6 +31,11 @@ assert !(selected sources.web "server/src/main/scala/chronicle/Http.scala" "regu
 assert !(selected sources.haystackTests "haystack/server/src/test/scala/haystack/Example.scala" "regular");
 assert !(selected sources.manureJvmTests "manure/web/dashboard/app.js" "regular");
 assert !(selected sources.manureTargetTests "manure/docs/query.md" "regular");
+assert !(selected sources.blabberJvmTests "blabber/scripts/pilot-server.sh" "regular");
+assert !(selected sources.blabberJvmTests "blabber/generated/typescript/blabber/api/Ack.ts" "regular");
+# The lock updater and the coassembly compile every project of the root build from this source.
+assert selected sources.backendDevelopment "blabber/server/src/main/scala/blabber/Main.scala" "regular";
+assert selected sources.backendDevelopment "blabber/migrations/0001-initial.sql" "regular";
 # Inner-loop dispatchers are not inputs of the checks whose runners they call.
 assert !(selected tests "chronicle/scripts/test.sh" "regular");
 assert !(selected sources.haystackTests "haystack/scripts/test.sh" "regular");
@@ -43,6 +48,7 @@ pkgs.runCommand "backend-source-layout-test" {
   haystackTestSource = sources.haystackTests;
   manureJvmTestSource = sources.manureJvmTests;
   manureTargetTestSource = sources.manureTargetTests;
+  blabberJvmTestSource = sources.blabberJvmTests;
 } ''
   # Real source existence belongs to the builder. Pure no-build evaluation must
   # not dereference lazily realized filtered-store paths via builtins.pathExists.
@@ -64,5 +70,8 @@ pkgs.runCommand "backend-source-layout-test" {
   test -f "$manureTargetTestSource/manure/tests/target_server.py"
   test ! -e "$manureTargetTestSource/manure/docs/current-api.md"
   test ! -e "$manureTargetTestSource/manure/README.md"
+  test -f "$blabberJvmTestSource/blabber/docs/config.example.json"
+  test -f "$blabberJvmTestSource/blabber/migrations/0001-initial.sql"
+  test -f "$blabberJvmTestSource/blabber/scripts/test-postgres.sh"
   touch "$out"
 ''

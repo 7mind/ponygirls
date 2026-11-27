@@ -84,6 +84,10 @@ in {
     # The runner, and the launcher and tool pins that test_current_target_harness.py reads.
     "manure/scripts/target-suite.py" "manure/scripts/run-owned-target.sh" "manure/scripts/acceptance-tools-x86_64-linux.json"
     "manure/pyproject.toml" "shared/account-web" "shared/ui-web" ]);
+  # ConfigSuite reads the example configuration; the runner takes its database from the owned fixture only.
+  blabberJvmTests = backendSource "blabber-jvm-tests-source" (common ++ shared ++ [ "blabber/generated/scala"
+    "blabber/server/src" "blabber/migrations" "blabber/docs/config.example.json" "blabber/scripts/test-postgres.sh"
+    "scripts/junit-gate.py" ]);
   manureJvmTests = backendSource "manure-jvm-tests-source" (common ++ shared ++ manureSharedTestFixtures ++ manureServedAssets ++ [
     "manure/generated/scala" "manure/backend/src" "manure/server/src" "manure/migration/schema.sql" "manure/models/fixtures"
     # LegacyFreeCheckSuite runs the retained post-deployment check.
@@ -110,6 +114,7 @@ in {
     "manure/generated/scala" "manure/backend/src" "manure/server/src" "manure/migrations"
     "manure/migration/schema.sql" "manure/server/native-image"
     "rites/generated/scala" "rites/server/src" "rites/migrations" "rites/models" "rites/config.example.json"
+    "blabber/generated/scala" "blabber/server/src" "blabber/migrations"
   ]);
   protocol = source "chronicle-protocol-source" [ "package.json" "generated/typescript" "models" "server/src/test/fixtures" "scripts/codec-fixtures.mjs" "web/package.json" "web/package-lock.json" ];
   # The dashboard typecheck covers the browser harness components (tsconfig
