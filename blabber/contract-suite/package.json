@@ -1,0 +1,14 @@
+{
+  "name": "@ponygirls/blabber-contract-suite",
+  "version": "0.2.0",
+  "private": true,
+  "description": "The client contract of blabber.api 0.2.0: client interfaces, the suite over a world factory, an in-memory service and a loopback HTTP bridge",
+  "type": "module",
+  "engines": { "node": ">=24" },
+  "dependencies": {
+    "@ponygirls/blabber-api": "0.2.0"
+  },
+  "scripts": {
+    "test": "node --test tests/*.test.ts"
+  }
+}
