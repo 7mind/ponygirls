@@ -6,7 +6,7 @@
  */
 import { randomInt } from "node:crypto";
 import { readFileSync } from "node:fs";
-import { hostname, userInfo } from "node:os";
+import { homedir, hostname, userInfo } from "node:os";
 import { join } from "node:path";
 import { defineTool, getAgentDir, type ExtensionAPI, type ExtensionCommandContext, type ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { Accept } from "@ponygirls/blabber-api/blabber/api/Accept.js";
@@ -18,16 +18,18 @@ import type { Message } from "@ponygirls/blabber-api/blabber/api/Message.js";
 import { DetachRequest } from "@ponygirls/blabber-api/blabber/api/DetachRequest.js";
 import { Presence } from "@ponygirls/blabber-api/blabber/api/Presence.js";
 import type { PullResult } from "@ponygirls/blabber-api/blabber/api/PullResult.js";
-import { BORDER_ORDER, borderBadge } from "@ponygirls/pi-ui";
+import { BORDER_ORDER, borderBadge, CustomViewToggle, homeRelative } from "@ponygirls/pi-ui";
 import { blabberBadge, blabberBadgeCompact, type BadgeInput } from "./src/badge.ts";
 import { BlabberFailure, CLIENT_CODE, requireCoherentAttach, requireSupportedVersion, sessionKeyFor, type BlabberClient } from "./src/client.ts";
 import { COMMAND_DESCRIPTION, COMMAND_NAME, completeBlabberArguments, defaultNick, parseCommand, type Command } from "./src/commands.ts";
 import { drawMarker, frame, safeHandle, sanitizeNotice } from "./src/framing.ts";
 import { HttpBlabberClient } from "./src/http-client.ts";
+import { BlabberPane, type PaneAction, type PaneLink, type PaneModel } from "./src/pane.ts";
+import { PaneFeed } from "./src/pane-feed.ts";
 import { sameAgent, selfIdentity, type SelfIdentity } from "./src/identity.ts";
 import {
   afterOwnUserMessages, decideDelivery, isDirect, isEligible, isOwnUserMessageToSession, OWN_USER_MESSAGE_RULES, OWN_USER_MESSAGE_VARIANT, reportedActivity, splitBatches, WAKE_BUDGET,
-  type OwnUserMessageRule,
+  type OwnUserMessageRule, type WakeMode,
 } from "./src/policy.ts";
 import { describeFailure, Poller, type PollFailure } from "./src/poller.ts";
 import {
@@ -58,6 +60,8 @@ type NoticeKind = "wake-budget-spent" | "outage" | "recovered" | "stopped" | "ac
 export interface BlabberDependencies {
   /** Path of the defaults file, for messages. */
   defaultsPath: string;
+  /** The user's home directory: the status pane shows paths below it as `~/…`. */
+  home: string;
   /** Content of the defaults file; null when there is none. */
   readDefaults(): string | null;
   env: SettingsEnvironment;
@@ -124,7 +128,22 @@ interface Session {
   waitingDirect: number;
   /** The published border badge; null while none is shown. */
   badge: BadgeHandle | null;
+  /** The status pane of this runtime: at most one open, closed when the runtime ends. */
+  paneView: CustomViewToggle;
+  /** The open status pane; null while it is closed. */
+  pane: OpenPane | null;
 }
+
+/** What the extension tells the open status pane. */
+interface OpenPane {
+  /** Read the roster and the recent messages again, and redraw. */
+  refresh(): void;
+  /** Something the pane shows of the session's own state changed: redraw. */
+  changed(): void;
+}
+
+/** What `w` in the status pane switches to: each wake mode in turn. */
+const NEXT_WAKE: Readonly<Record<WakeMode, WakeMode>> = { dm: "all", all: "off", off: "dm" };
 
 /**
  * What one read of the token makes: this session's membership of one room of
@@ -256,6 +275,7 @@ export function registerBlabber(pi: ExtensionAPI, deps: BlabberDependencies): vo
   const release = (s: Session): void => {
     stopPolling(s);
     s.lifetime.abort();
+    s.paneView.dispose();
     removeBadge(s);
     if (session === s) session = null;
   };
@@ -319,6 +339,8 @@ export function registerBlabber(pi: ExtensionAPI, deps: BlabberDependencies): vo
    */
   const refreshBadge = (s: Session): void => {
     if (session !== s) return;
+    // What changes the badge (an outage, a recovery, a stop, waiting messages) the open pane shows as well.
+    if (s.pane !== null) s.pane.changed();
     const input = badgeInput(s);
     if (input === null) {
       removeBadge(s);
@@ -511,6 +533,8 @@ export function registerBlabber(pi: ExtensionAPI, deps: BlabberDependencies): vo
 
   const pokePoller = (s: Session): void => {
     s.poller?.activityChanged();
+    // The activity, the budget, the hold or the wake mode may have changed: the open pane shows them.
+    if (s.pane !== null) s.pane.changed();
   };
 
   /**
@@ -602,6 +626,7 @@ export function registerBlabber(pi: ExtensionAPI, deps: BlabberDependencies): vo
           `Blabber: the wake budget of ${WAKE_BUDGET} is spent. Further messages will wait for your next prompt; they are still added to the transcript.`, "warning");
       }
     });
+    if (s.pane !== null) s.pane.refresh();
   };
 
   /**
@@ -756,7 +781,7 @@ export function registerBlabber(pi: ExtensionAPI, deps: BlabberDependencies): vo
       tracked: hasBlabberRecord(entries, sessionId),
       delivered: deliveredCount(entries, sessionId), halted: null, reportedAgent: null, identityFailure: null, identityTimer: null,
       unsavedDisable: false, wakeUnsaved: false, lifetime: new AbortController(), queue: Promise.resolve(),
-      outage: false, waiting: 0, waitingDirect: 0, badge: null,
+      outage: false, waiting: 0, waitingDirect: 0, badge: null, paneView: new CustomViewToggle(), pane: null,
     };
     session = s;
     if (state.enabled && state.room !== null && state.nick !== null && state.endpoint !== null) resume(s, state.endpoint, state.room, entries);
@@ -1210,6 +1235,102 @@ export function registerBlabber(pi: ExtensionAPI, deps: BlabberDependencies): vo
     }
   };
 
+  /** A command in line with the session's other membership changes; what it throws is said, not rethrown. */
+  const execute = async (s: Session, ctx: ExtensionCommandContext, command: Exclude<Command, { kind: "invalid" }>): Promise<void> => {
+    try {
+      await enqueue(s, () => run(s, ctx, command));
+    } catch (error) {
+      say(ctx, `Blabber: ${reasonOf(error)}`, "error");
+    }
+  };
+
+  /** How the session's polling is doing, in the pane's terms. An outage is one the poller reported; a refused hand-over to Pi is not. */
+  const paneLink = (s: Session): PaneLink => {
+    if (s.halted !== null) return { kind: "stopped", failure: s.halted };
+    const poller = s.poller;
+    if (poller === null) return { kind: "connecting" };
+    const connection = poller.connection;
+    switch (connection.kind) {
+      case "stopped": return { kind: "stopped", failure: connection.failure };
+      case "retrying": return s.outage ? { kind: "offline", retryAt: connection.retryAt, lastContact: poller.lastContact } : { kind: "connected" };
+      case "connecting": return { kind: "connecting" };
+      case "connected": return { kind: "connected" };
+    }
+  };
+
+  /** What the pane shows: the session's own state from the runtime, the room from the feed's last read. */
+  const paneModel = (s: Session, settings: SettingsResolution, feed: PaneFeed): PaneModel => {
+    const { state } = s;
+    const defaultsPath = homeRelative(deps.defaultsPath, deps.home);
+    if (state.enabled && state.room !== null) {
+      if (s.halted !== null && s.halted.code === HALT_UNCONFIGURED) return { kind: "unconfigured", defaultsPath };
+      const handle = handleOf(s.membership);
+      const running = withHost(s, false, () => !s.ctx.isIdle());
+      return {
+        kind: "room", room: state.room, self: handle === null ? String(state.nick) : handle, selfHandle: handle, link: paneLink(s),
+        wake: state.wake, accept: state.accept, budget: s.budget, hold: s.abortHold ? s.holdCause : null, waiting: s.waiting,
+        activity: reportedActivity(running, state.wake, s.budget, s.abortHold), data: feed.data, stale: feed.stale,
+      };
+    }
+    if (settings.kind === "unconfigured") return { kind: "unconfigured", defaultsPath };
+    if (settings.kind === "error") return { kind: "invalid-settings", code: settings.code, detail: settings.detail, defaultsPath };
+    return { kind: "off" };
+  };
+
+  /** A key of the pane runs the command of the same name, on the command's path; the pane reads again afterwards. */
+  const paneAct = (s: Session, ctx: ExtensionCommandContext, action: PaneAction): void => {
+    const command: Exclude<Command, { kind: "invalid" }> = action === "wake" ? { kind: "wake", mode: NEXT_WAKE[s.state.wake] }
+      : action === "accept" ? { kind: "accept", mode: s.state.accept === "room" ? "own" : "room" }
+      : { kind: "disable" };
+    void execute(s, ctx, command).finally(() => {
+      if (s.pane !== null) s.pane.refresh();
+    });
+  };
+
+  /**
+   * The status pane, in place of the editor until it is closed. It reads
+   * through the membership's client while the session is in a room, and
+   * nothing while it is not; closing it, and the end of the runtime, abandon
+   * its read and its timer.
+   */
+  const openPane = async (s: Session, ctx: ExtensionCommandContext): Promise<void> => {
+    let settings = settingsOf();
+    await s.paneView.open(ctx.ui, (tui, theme, keys, done) => {
+      let redraw = (): void => tui.requestRender();
+      const feed: PaneFeed = new PaneFeed({
+        scheduler: deps.scheduler, timing: deps.timing,
+        source: () => (session === s && s.state.enabled && s.membership !== null ? { client: s.membership.client, room: s.membership.room } : null),
+        countdown: () => s.outage && s.poller !== null && s.poller.connection.kind === "retrying",
+        changed: () => redraw(),
+      });
+      const handle: OpenPane = {
+        refresh: () => {
+          // A key of the pane may have disabled the session: what it shows then depends on the settings.
+          if (!s.state.enabled) settings = settingsOf();
+          feed.refresh();
+          redraw();
+        },
+        changed: () => {
+          feed.reschedule();
+          redraw();
+        },
+      };
+      const pane = new BlabberPane({
+        theme, keys, model: () => paneModel(s, settings, feed), now: () => deps.scheduler.now(),
+        act: (action) => paneAct(s, ctx, action), close: done, requestRender: () => redraw(),
+      });
+      s.pane = handle;
+      feed.start();
+      return Object.assign(pane, {
+        dispose: () => {
+          feed.stop();
+          redraw = () => {};
+          if (s.pane === handle) s.pane = null;
+        },
+      });
+    });
+  };
+
   pi.registerCommand(COMMAND_NAME, {
     description: COMMAND_DESCRIPTION,
     getArgumentCompletions: (prefix) => completeBlabberArguments(prefix, session === null ? null : session.state.room),
@@ -1224,11 +1345,16 @@ export function registerBlabber(pi: ExtensionAPI, deps: BlabberDependencies): vo
         say(ctx, "Blabber: this session is not initialized; /reload and try again.", "error");
         return;
       }
-      try {
-        await enqueue(s, () => run(s, ctx, command));
-      } catch (error) {
-        say(ctx, `Blabber: ${reasonOf(error)}`, "error");
+      // The terminal interface shows the pane; every other mode keeps the plain-text report.
+      if (command.kind === "status" && ctx.mode === "tui") {
+        try {
+          await openPane(s, ctx);
+        } catch (error) {
+          say(ctx, `Blabber: ${reasonOf(error)}`, "error");
+        }
+        return;
       }
+      await execute(s, ctx, command);
     },
   });
 }
@@ -1238,6 +1364,7 @@ export default function blabberExtension(pi: ExtensionAPI): void {
   const marker = (): string => drawMarker((exclusiveMax) => randomInt(exclusiveMax));
   registerBlabber(pi, {
     defaultsPath,
+    home: homedir(),
     readDefaults: () => {
       try {
         return readFileSync(defaultsPath, "utf8");

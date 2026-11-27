@@ -111,6 +111,8 @@ function fixture(options = {}) {
     attachGate: null,
     /** A promise the answer of the next pull waits for after the server produced it, once. */
     pullGate: null,
+    /** A promise the next roster read waits for before it reaches the server, once. */
+    rosterGate: null,
     /** What the token file holds now. */
     token: TOKEN,
     /** The account the service authenticates each token as. */
@@ -164,8 +166,10 @@ function fixture(options = {}) {
       else commit(item);
     };
   }
+  /** What Pi showed through `ui.custom`, in order: the component, the options, whether it was closed, its redraws. */
+  const customs = [];
   const ctx = {
-    cwd: "/home/pavel/work/Pony Girls!", mode: "rpc", hasUI: true, isIdle: () => host.idle,
+    cwd: "/home/pavel/work/Pony Girls!", mode: options.mode === undefined ? "rpc" : options.mode, hasUI: true, isIdle: () => host.idle,
     get signal() { return host.signal; },
     get model() { return host.model; },
     get thinkingLevel() { return host.thinkingLevel; },
@@ -173,11 +177,26 @@ function fixture(options = {}) {
     ui: {
       notify: (message, level) => notifications.push({ message, level }),
       setWidget: (key, factory, options) => widgetCalls.push({ key, factory, options }),
+      // As Pi's interactive mode: the component replaces the editor until `done`, which resolves the call and disposes it.
+      custom: (factory, customOptions) => new Promise((resolve) => {
+        const shown = { component: null, options: customOptions, closed: false, renders: 0 };
+        customs.push(shown);
+        const tui = { requestRender: () => { shown.renders++; }, terminal: { rows: 40, columns: 100 } };
+        const keys = { matches: (data, action) => action === "tui.select.cancel" && data === "\x1b" };
+        const done = (value) => {
+          if (shown.closed) return;
+          shown.closed = true;
+          if (shown.component !== null && shown.component.dispose !== undefined) shown.component.dispose();
+          resolve(value);
+        };
+        Promise.resolve(factory(tui, PLAIN_THEME, keys, done)).then((component) => { shown.component = component; });
+      }),
     },
   };
   registerBlabber(pi, {
     ownUserMessage: OWN_USER_MESSAGE_RULES[options.ownUserMessage === undefined ? OWN_USER_MESSAGE_VARIANT : options.ownUserMessage],
     defaultsPath: "/agent/blabber.json",
+    home: "/home/pavel",
     readDefaults: () => host.defaults,
     env,
     readToken: (credential) => {
@@ -200,6 +219,13 @@ function fixture(options = {}) {
           host.attachGate = null;
           if (gate !== null) await gate;
           return host.attachResult(await client.attach(request, signal));
+        },
+        roster: async (request, signal) => {
+          signal.addEventListener("abort", () => host.trace.push(`withdrawn roster ${owner}`), { once: true });
+          const gate = host.rosterGate;
+          host.rosterGate = null;
+          if (gate !== null) await gate;
+          return client.roster(request, signal);
         },
         pull: async (request, signal) => {
           signal.addEventListener("abort", () => host.trace.push(`withdrawn ${owner}`), { once: true });
@@ -226,7 +252,11 @@ function fixture(options = {}) {
   const emit = (name, event) => handlers.get(name)({ type: name, ...event }, ctx);
   const ofType = (customType) => accepted.filter((item) => item.message.customType === customType);
   const f = {
-    scheduler, service, serviceAt, entries, notifications, connections, env, host, ctx, handlers, woke, renderers, widgetCalls,
+    scheduler, service, serviceAt, entries, notifications, connections, env, host, ctx, handlers, woke, renderers, widgetCalls, customs,
+    /** The open pane as it reads at `width` columns, without the kit's resets and trailing blanks. */
+    pane: (width = 100) => customs.at(-1).component.render(width).map((line) => stripTerminalSequences(line).trimEnd()),
+    /** A key in the open pane. */
+    key: async (data) => { customs.at(-1).component.handleInput(data); await settle(); },
     /** Pi drains the pending turn: the run starts or continues because of that message. */
     drain: () => {
       if (pendingTurn !== null) woke.push(pendingTurn);
@@ -1638,7 +1668,7 @@ test("a resume attach that is still under way cannot overwrite accept own: membe
   assert.equal(f.calls("attach").length, 1, "the command waits for it instead of overtaking it");
   assert.equal(f.states().at(-1).accept, "room");
   release();
-  await command;
+  await command.closed;
   await settle();
   assert.deepEqual(f.calls("attach").map((call) => call.request.accept), [Accept.Room, Accept.Room, Accept.Own], "the server sees them in the order they were decided");
   assert.equal((await f.roster()).find((participant) => participant.handle === SELF).accept, Accept.Own, "the server's policy is the one the journal and the status state");
@@ -2690,4 +2720,181 @@ test("a token file named with the token is refused: no request, no display of th
   assert.equal(f.notifications.length, 2);
   for (const notification of f.notifications) assert.equal(notification.message.includes(TOKEN), false, notification.message);
   assert.match(f.notifications[0].message, /invalid-credential: the token file's path contains the credential/);
+});
+
+// ---- the status pane ------------------------------------------------------------------------
+
+const ESC = "\x1b";
+
+/** Opens the pane with `/blabber` and lets its first read finish. `closed` settles with the command, when the pane closes. */
+async function openPane(f) {
+  const closed = f.commandStarted("");
+  await settle();
+  await settle();
+  return { closed };
+}
+
+test("/blabber in the terminal interface opens the pane: the session's state from the extension, the room from roster and history; nothing reaches the transcript, the journal or a cursor", async () => {
+  const { f, alice } = await enabled({ mode: "tui" });
+  await alice.say([], "Schema migration 0042 is merged.");
+  const before = { entries: f.entries.length, notifications: f.notifications.length, accepted: f.enqueued.length + f.noticeMessages().length, after: f.lastPull().after };
+  const command = await openPane(f);
+  assert.equal(f.customs.length, 1);
+  assert.deepEqual(f.customs[0].options, { retainEditorBorders: true }, "the badge stays on the border while the pane is open");
+  assert.deepEqual([f.calls("roster").length, f.calls("history").length], [1, 1]);
+  const history = f.calls("history")[0].request;
+  assert.deepEqual([history.room, history.before, history.after, history.limit, history.othersDirect], [ROOM, undefined, undefined, 5, false]);
+  const shown = f.pane(100);
+  assert.match(shown[0], /^── Blabber · deploy-sync ─+ connected ──$/);
+  assert.deepEqual(shown.slice(1, 3), [`  you are ${SELF} · wake: direct messages · 8 of 8 wake-ups left · accepts: room`, ""]);
+  // The peer has not pulled yet, so the server knows no activity of it.
+  assert.ok(shown.some((line) => /^ {2}● alice\/api-worker +pi +activity not reported$/.test(line)), shown.join("\n"));
+  assert.ok(shown.some((line) => /^ {2}● pavel\/ponygirls-4964 +pi +idle, wakes on direct   \(this session\)$/.test(line)), shown.join("\n"));
+  assert.ok(shown.some((line) => /^ {2}\d\d:\d\d  alice\/api-worker → room  Schema migration 0042 is merged\.$/.test(line)), shown.join("\n"));
+  assert.equal(shown.at(-1), "esc close  w wake mode  a accept mode  d disable  ↑↓ select  ⏎ details");
+  // Interface only: no entry, no notice, no message for Pi, and the pull's position is where it was.
+  await f.scheduler.advance(20_000);
+  assert.equal(f.calls("roster").length, 2, "read again one interval later");
+  assert.deepEqual({ entries: f.entries.length, notifications: f.notifications.length, accepted: f.enqueued.length + f.noticeMessages().length, after: f.lastPull().after }, before);
+  const context = [{ role: "user", content: "hi" }];
+  assert.equal(f.emit("context", { messages: context }), undefined);
+  // The long poll's timer and the pane's.
+  assert.deepEqual(f.scheduler.pending(), [5_000, 20_000]);
+  await f.key(ESC);
+  await command.closed;
+  assert.equal(f.customs[0].closed, true);
+  assert.deepEqual(f.scheduler.pending(), [5_000], "closed, the pane holds no timer");
+  await f.scheduler.advance(120_000);
+  assert.equal(f.calls("roster").length, 2, "and makes no request");
+});
+
+test("the open pane reads again after every delivered batch, shows what the delivery did to the budget, and redraws on the session's events", async () => {
+  const { f, alice } = await enabled({ mode: "tui" });
+  const command = await openPane(f);
+  const renders = f.customs[0].renders;
+  await alice.say([SELF], "Which commit should I review?");
+  await settle();
+  assert.equal(f.calls("roster").length, 2, "the delivery is followed by a read");
+  const shown = f.pane(100);
+  assert.ok(shown.includes(`  you are ${SELF} · wake: direct messages · 7 of 8 wake-ups left · accepts: room`), shown.join("\n"));
+  assert.ok(shown.some((line) => /^ {2}\d\d:\d\d  alice\/api-worker → you  Which commit should I review\?$/.test(line)), shown.join("\n"));
+  f.runStarts();
+  assert.ok(f.customs[0].renders > renders, "a run redraws the pane");
+  assert.ok(f.pane(100).some((line) => /^ {2}● pavel\/ponygirls-4964 +pi +busy   \(this session\)$/.test(line)), "this session's row says what it reports now");
+  f.runSettles();
+  await f.key(ESC);
+  await command.closed;
+});
+
+test("closing the pane abandons its read in flight; the session's end closes the pane", async () => {
+  const { f } = await enabled({ mode: "tui" });
+  let release;
+  f.host.rosterGate = new Promise((resolve) => { release = resolve; });
+  const timers = f.scheduler.pending();
+  const command = await openPane(f);
+  await f.key(ESC);
+  await command.closed;
+  assert.ok(f.host.trace.includes("withdrawn roster pavel"), "the read in flight is abandoned");
+  release();
+  await settle();
+  assert.deepEqual(f.scheduler.pending(), timers);
+
+  const second = await openPane(f);
+  assert.equal(f.customs[1].closed, false);
+  await f.shutdown();
+  await second.closed;
+  assert.equal(f.customs[1].closed, true, "the end of the runtime closes the pane");
+  assert.deepEqual(f.scheduler.pending(), []);
+});
+
+test("the pane's keys take the commands' path: w switches the wake mode, a the accept mode, d disables, and the pane then reads nothing", async () => {
+  const { f } = await enabled({ mode: "tui" });
+  const command = await openPane(f);
+  await f.key("w");
+  await settle();
+  assert.equal(f.states().at(-1).wake, "all");
+  assert.equal(text(f.notifications.at(-1)), "info: Blabber: wake all: room and direct messages may start or continue a run.");
+  assert.ok(f.pane(160).includes(`  you are ${SELF} · wake: room and direct messages · 8 of 8 wake-ups left · accepts: room`));
+  await f.key("w");
+  await f.key("w");
+  assert.deepEqual(f.states().slice(-2).map((state) => state.wake), ["off", "dm"]);
+  await f.key("a");
+  await settle();
+  assert.equal(f.states().at(-1).accept, "own");
+  assert.equal(f.calls("attach").at(-1).request.accept, Accept.Own);
+  assert.equal(text(f.notifications.at(-1)), "info: Blabber: accept own: only messages of sessions of your own account.");
+  const reads = f.calls("roster").length;
+  await f.key("d");
+  await settle();
+  assert.equal(f.calls("detach").length, 1);
+  assert.equal(f.states().at(-1).enabled, false);
+  assert.equal(text(f.notifications.at(-1)), `info: Blabber: disabled; left room ${ROOM}.`);
+  assert.deepEqual(f.pane(100), [
+    "── Blabber ────────────────────────────────────────────────────────────────────────────────── off ──",
+    "  Blabber is off in this session. /blabber enable <room> joins a room.",
+    "",
+    "esc close",
+  ]);
+  assert.deepEqual(f.scheduler.pending(), [], "disabled: no poller and no timer of the pane");
+  await f.scheduler.advance(120_000);
+  assert.equal(f.calls("roster").length, reads, "and no read");
+  await f.key(ESC);
+  await command.closed;
+});
+
+test("a session in no room, or without settings, shows the pane without a request or a timer", async () => {
+  const off = fixture({ mode: "tui" });
+  await off.start();
+  const command = await openPane(off);
+  assert.equal(off.pane(100)[1], "  Blabber is off in this session. /blabber enable <room> joins a room.");
+  assert.deepEqual([off.service.log, off.scheduler.pending()], [[], []]);
+  await off.key(ESC);
+  await command.closed;
+
+  const bare = fixture({ mode: "tui", defaults: null });
+  await bare.start();
+  const second = await openPane(bare);
+  assert.deepEqual(bare.pane(100).slice(0, 3), [
+    "── Blabber ─────────────────────────────────────────────────────────────────────── not configured ──",
+    "  Blabber is not configured. Put endpoint and tokenFile into /agent/blabber.json.",
+    "  A token is issued in the dashboard: Account → Access tokens.",
+  ]);
+  assert.deepEqual([bare.service.log, bare.scheduler.pending(), bare.notifications], [[], [], []]);
+  await bare.key(ESC);
+  await second.closed;
+});
+
+test("an outage shows in the open pane with its countdown and the last contact; a stop with the two causes", async () => {
+  const { f } = await enabled({ mode: "tui" });
+  const command = await openPane(f);
+  const failing = (code, detail, status) => (operation, owner) => (owner === "pavel" && (operation === "pull" || operation === "roster") ? new BlabberFailure(code, detail, status, null, null) : null);
+  f.service.fault = failing("network", "the request failed", null);
+  // The waiting long poll ends empty; the next one fails.
+  await f.scheduler.advance(25_000);
+  await settle();
+  let shown = f.pane(100);
+  assert.match(shown[0], / offline ──$/);
+  assert.ok(shown.some((line) => /^ {2}server unreachable · retrying in [12]s · last contact \d\d:\d\d \(just now\)$/.test(line)), shown.join("\n"));
+  await f.scheduler.advance(20_000);
+  shown = f.pane(100);
+  assert.ok(shown.some((line) => /^ {2}as of \d\d:\d\d$/.test(line)), "the roster is dated once a read failed");
+  f.service.fault = failing("forbidden", "this session is not an active participant of the room", 403);
+  await f.scheduler.advance(300_000);
+  shown = f.pane(100);
+  assert.match(shown[0], / stopped ──$/);
+  assert.ok(shown.includes(`  Polling stopped: this session was removed from ${ROOM}, or the room was archived; the server`), shown.join("\n"));
+  assert.ok(shown.some((line) => /^ {2}× pavel\/ponygirls-4964 +pi +stopped polling   \(this session\)$/.test(line)), shown.join("\n"));
+  assert.equal(shown.at(-1), "esc close  ↑↓ select");
+  await f.key(ESC);
+  await command.closed;
+});
+
+test("in the other modes /blabber prints the plain-text report and shows no pane", async () => {
+  for (const mode of ["rpc", "print", "json"]) {
+    const { f } = await enabled({ mode });
+    await f.command("");
+    assert.equal(f.customs.length, 0, mode);
+    assert.match(f.notifications.at(-1).message, new RegExp(`^Blabber: enabled · room ${ROOM} · ${SELF}\nConnection: connected\n`), mode);
+    assert.equal(f.calls("roster").length, 0, `${mode}: the report reads no roster`);
+  }
 });
