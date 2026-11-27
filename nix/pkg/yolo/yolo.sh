@@ -657,7 +657,8 @@ esac
 TOKEN_SANDBOX_VARS=()
 TOKEN_VALUES=()
 TOKEN_COPY_DIR=""
-SANDBOX_TOKENS_PATH="/run/yolo-tokens"
+# The configured (or runtime) path of each file-mode token, kept as NAME_FILE.
+TOKEN_PATHS=()
 check_registered_token_sources() {
   credential_section
   local +x i j name channel line
@@ -708,6 +709,7 @@ resolve_registered_tokens() {
         exit 3
       fi
       TOKEN_SANDBOX_VARS[i]="${TOKEN_KEYS[i]}"
+      TOKEN_PATHS[i]="$selected"
     else
       TOKEN_SANDBOX_VARS[i]="${TOKEN_NAMES[i]}"
       TOKEN_VALUES[i]="${TOKEN_VALUES[i]%$'\n'}"
@@ -1628,9 +1630,11 @@ esac
 # "env", the copies under "tokens". The handoff (CREDENTIAL_ARGS) follows
 # every other bind, so no later bind covers it; where a bind exposes the
 # staging directory's host path in the sandbox, an empty directory is bound
-# over it there (check_staged_credentials). The sandbox reads the files at
-# fixed paths below /run; a cowboy ride shares the host's filesystem, reads
-# them where they are, and can write them like any of the user's files.
+# over it there (check_staged_credentials). The sandbox reads the composed
+# file at /run/yolo-secrets.env and each copy read-only at its token's
+# configured path, which NAME_FILE keeps. A cowboy ride mounts nothing: it
+# reads the composed file where it is and NAME_FILE names the validated file
+# itself; the tool can write either like any of the user's files.
 CREDENTIAL_ARGS=()
 SANDBOX_SECRETS_PATH="/run/yolo-secrets.env"
 stage_failure() {
@@ -1669,7 +1673,7 @@ secret_line() {
 }
 compose_credentials() {
   credential_section
-  local +x line name path value i var tokens_path
+  local +x line name path value i var
   resolve_registered_tokens
   if [[ $COWBOY_RIDE -eq 0 && -n "${YOLO_SECRET_VARS:-}" ]]; then
     while IFS= read -r line; do
@@ -1693,7 +1697,7 @@ compose_credentials() {
   fi
   for i in "${!TOKEN_SANDBOX_VARS[@]}"; do
     var="${TOKEN_SANDBOX_VARS[i]}"
-    if [[ "$var" == *_FILE ]]; then
+    if [[ "$var" == *_FILE && $COWBOY_RIDE -eq 0 ]]; then
       if [[ -z "$TOKEN_COPY_DIR" ]]; then
         ensure_staging_directory "$var"
         mkdir -m 700 "$STAGING_DIR/tokens" ||
@@ -1702,9 +1706,10 @@ compose_credentials() {
       fi
       (umask 077 && printf '%s' "${TOKEN_VALUES[i]}" > "$TOKEN_COPY_DIR/${var%_FILE}") ||
         stage_failure "$var" 'the private copy cannot be written'
-      tokens_path="$SANDBOX_TOKENS_PATH"
-      [[ $COWBOY_RIDE -eq 1 ]] && tokens_path="$TOKEN_COPY_DIR"
-      secret_line "$var" "$tokens_path/${var%_FILE}"
+      secret_line "$var" "${TOKEN_PATHS[i]}"
+    elif [[ "$var" == *_FILE ]]; then
+      # A cowboy ride mounts nothing: NAME_FILE is the validated file itself.
+      secret_line "$var" "${TOKEN_PATHS[i]}"
     else
       secret_line "$var" "${TOKEN_VALUES[i]}"
     fi
@@ -1720,7 +1725,6 @@ compose_credentials() {
       CREDENTIAL_ARGS+=(--ro-bind "$SECRET_TMPFILE,$SANDBOX_SECRETS_PATH" --env "YOLO_SECRETS_FILE=$SANDBOX_SECRETS_PATH")
     fi
   fi
-  [[ -z "$TOKEN_COPY_DIR" || $COWBOY_RIDE -eq 1 ]] || CREDENTIAL_ARGS+=(--ro-bind "$TOKEN_COPY_DIR,$SANDBOX_TOKENS_PATH")
   end_credential_section
 }
 compose_credentials
@@ -1820,12 +1824,72 @@ fi
 # empty directory is bound over the projected path after every other bind, so
 # the tool can neither read nor replace the staged files through such a bind
 # (the workspace at /tmp or /, an XDG_RUNTIME_DIR inside the workspace).
+# last_bind_covering PATH: the last bind of the launch arguments whose sandbox
+# destination is PATH or one of its ancestors, as "KIND<TAB>SOURCE<TAB>DEST"
+# (KIND rw or ro); nothing when no bind covers PATH.
+last_bind_covering() {
+  local +x path="$1" arg kind source dest found=""
+  set -- "${BASE_ARGS[@]}" "${EXTRA_ARGS[@]}" "${EXTRA_PATH_ARGS[@]}" "${ADHOC_BIND_ARGS[@]}"
+  while [[ $# -gt 0 ]]; do
+    arg="$1"
+    case "$arg" in
+      --rw) kind=rw; source="$2"; dest="$2"; shift 2 ;;
+      --ro) kind=ro; source="$2"; dest="$2"; shift 2 ;;
+      --bind|--dev-bind) kind=rw; source="${2%%,*}"; dest="${2#*,}"; shift 2 ;;
+      --ro-bind) kind=ro; source="${2%%,*}"; dest="${2#*,}"; shift 2 ;;
+      --env|--confine-socket) shift 2; continue ;;
+      *) shift; continue ;;
+    esac
+    [[ -e "$source" ]] || continue
+    dest="${dest%/}"
+    if [[ -z "$dest" || "$path" == "$dest" || "$path" == "$dest"/* ]]; then
+      found="$kind"$'\t'"$source"$'\t'"$dest"
+    fi
+  done
+  [[ -z "$found" ]] || printf '%s\n' "$found"
+}
+
+# Each file-mode token's private copy is mounted read-only at the configured
+# path, after every other bind. Where a bind shows another host directory at
+# that path's place and the file is missing there, a mount point is needed: in
+# a read-write directory an empty file is created for the launch (removed on
+# exit); in a read-only one none can exist, and the launch is refused.
+mount_token_copies() {
+  local +x i var path covering kind source dest mapped
+  for i in "${!TOKEN_SANDBOX_VARS[@]}"; do
+    var="${TOKEN_SANDBOX_VARS[i]}"
+    [[ "$var" == *_FILE ]] || continue
+    path="$(realpath -ms -- "${TOKEN_PATHS[i]}")" || {
+      echo "yolo: $var: the token file path ${TOKEN_PATHS[i]} cannot be normalised" >&2
+      exit 3
+    }
+    covering="$(last_bind_covering "$path")"
+    if [[ -n "$covering" ]]; then
+      IFS=$'\t' read -r kind source dest <<< "$covering"
+      mapped="$source${path#"$dest"}"
+      if [[ ! -e "$mapped" ]]; then
+        if [[ "$kind" == ro || ! -d "${mapped%/*}" ]]; then
+          echo "yolo: $var: the token file ${TOKEN_PATHS[i]} cannot be mounted: the sandbox shows $source at $dest, which lacks it" >&2
+          exit 3
+        fi
+        : > "$mapped" || {
+          echo "yolo: $var: the mount point $mapped for the token file cannot be created" >&2
+          exit 3
+        }
+        AUTH_PLACEHOLDERS+=("$mapped")
+      fi
+    fi
+    CREDENTIAL_ARGS+=(--ro-bind "$TOKEN_COPY_DIR/${var%_FILE},${TOKEN_PATHS[i]}")
+  done
+}
+
 check_staged_credentials() {
   local +x i var arg source dest real_source staging suffix projected
   if [[ -n "$SECRET_TMPFILE" && ! -f "$SECRET_TMPFILE" ]]; then
     echo "yolo: the composed credential file is missing: $SECRET_TMPFILE" >&2
     exit 3
   fi
+  [[ $COWBOY_RIDE -eq 0 && -n "$STAGING_DIR" ]] || return 0
   for i in "${!TOKEN_SANDBOX_VARS[@]}"; do
     var="${TOKEN_SANDBOX_VARS[i]}"
     if [[ "$var" == *_FILE && ! -f "$TOKEN_COPY_DIR/${var%_FILE}" ]]; then
@@ -1833,7 +1897,7 @@ check_staged_credentials() {
       exit 3
     fi
   done
-  [[ $COWBOY_RIDE -eq 0 && -n "$STAGING_DIR" ]] || return 0
+  mount_token_copies
   staging="$(realpath -- "$STAGING_DIR")" || {
     echo "yolo: the credential staging directory $STAGING_DIR cannot be resolved" >&2
     exit 3
