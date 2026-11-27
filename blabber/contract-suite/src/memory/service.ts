@@ -120,6 +120,9 @@ export interface MemoryConfig {
   limits: ServiceLimits;
 }
 
+/** A change of an account that the accounts unit will make: its role, or its being disabled. */
+export type AccountChange = "promote" | "demote" | "disable";
+
 /** What a request presents. `both`: a bearer token and a session cookie together. */
 export type Credential =
   | { kind: "none" }
@@ -256,6 +259,8 @@ export class MemoryBlabber {
   private readonly config: MemoryConfig;
   private readonly limits: ServiceLimits;
   private readonly accounts: Map<string, MemoryAccount>;
+  /** Accounts that are disabled: none of their credentials authenticates. */
+  private readonly disabled = new Set<string>();
   private readonly rooms = new Map<string, Room>();
   private readonly tokens = new Map<string, { account: MemoryAccount; id: string }>();
   private readonly sessions = new Map<string, { account: MemoryAccount; id: string }>();
@@ -274,7 +279,8 @@ export class MemoryBlabber {
     this.scheduler = scheduler;
     this.config = config;
     this.limits = config.limits;
-    this.accounts = new Map(config.accounts.map((account) => [account.id, account]));
+    // Copies: a change of an account (`changeAccount`) stays within this service.
+    this.accounts = new Map(config.accounts.map((account) => [account.id, { ...account }]));
     this.handlers = {
       versions: () => this.versionInfo(),
       health: () => new Ack(true),
@@ -304,9 +310,10 @@ export class MemoryBlabber {
     this.armSweep();
   }
 
-  /** Stops the sweep timer. Waiting pulls stay as they are. */
+  /** Stops the sweep timer and ends every live socket, and its report with it. Waiting pulls stay as they are. */
   close(): void {
     this.scheduler.clearTimeout(this.sweepTimer);
+    this.live.shutdown();
   }
 
   /** A configured bearer token of the account; returns its secret. */
@@ -348,12 +355,14 @@ export class MemoryBlabber {
       case "none":
       case "both":
         return null;
-      case "bearer":
-        if (this.tokens.has(credential.token)) throw failure(FAILURE_CODE.forbidden, "this operation needs a browser session");
+      case "bearer": {
+        const found = this.tokens.get(credential.token);
+        if (found !== undefined && !this.disabled.has(found.account.id)) throw failure(FAILURE_CODE.forbidden, "this operation needs a browser session");
         return null;
+      }
       case "cookie": {
         const found = this.sessions.get(credential.session);
-        return found === undefined ? null : { account: found.account.id, credentialId: found.id, administrator: found.account.admin };
+        return found === undefined || this.disabled.has(found.account.id) ? null : { account: found.account.id, credentialId: found.id, administrator: found.account.admin };
       }
     }
   }
@@ -369,9 +378,23 @@ export class MemoryBlabber {
     return new Set(room.members.map((member) => member.owner));
   }
 
+  /**
+   * Test fixture, as the accounts unit will change an account: promoted to or demoted from administrator, or disabled
+   * (none of its credentials authenticates any more). Its live sockets are told at once (`MemoryLive.accountChanged`).
+   */
+  changeAccount(accountId: string, change: AccountChange): void {
+    const account = this.account(accountId);
+    switch (change) {
+      case "promote": account.admin = true; break;
+      case "demote": account.admin = false; break;
+      case "disable": this.disabled.add(accountId); break;
+    }
+    this.live.accountChanged(accountId);
+  }
+
   private standing(caller: LiveCaller): { administrator: boolean } | null {
     const session = [...this.sessions.values()].find((candidate) => candidate.id === caller.credentialId);
-    return session === undefined ? null : { administrator: session.account.admin };
+    return session === undefined || this.disabled.has(session.account.id) ? null : { administrator: session.account.admin };
   }
 
   private readableRooms(account: string, administrator: boolean): Map<string, number> {
@@ -486,13 +509,13 @@ export class MemoryBlabber {
         throw failure(FAILURE_CODE.unauthorized, "a bearer token and a session cookie together");
       case "bearer": {
         const found = this.tokens.get(credential.token);
-        if (found === undefined) throw failure(FAILURE_CODE.unauthorized, "unauthorized");
+        if (found === undefined || this.disabled.has(found.account.id)) throw failure(FAILURE_CODE.unauthorized, "unauthorized");
         if (COOKIE_ONLY.has(operation)) throw failure(FAILURE_CODE.forbidden, "this route needs a browser session");
         return { account: found.account, browser: false, credentialId: found.id };
       }
       case "cookie": {
         const found = this.sessions.get(credential.session);
-        if (found === undefined) throw failure(FAILURE_CODE.unauthorized, "unauthorized");
+        if (found === undefined || this.disabled.has(found.account.id)) throw failure(FAILURE_CODE.unauthorized, "unauthorized");
         if (operation !== "whoami") {
           if (credential.actor === undefined || !ACTOR.test(credential.actor)) throw failure(FAILURE_CODE.invalid, "X-Account-Actor is missing or malformed");
           if (credential.actor !== actorOf(found.account.id)) throw because(FAILURE_CODE.conflict, FAILURE_REASON.actorMismatch, "the actor is not the signed-in account");

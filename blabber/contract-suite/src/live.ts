@@ -64,6 +64,8 @@ export interface LiveClient {
   ping(nonce: string, clientTs: number, room: string | undefined): void;
   /** Sends one text frame as given; `final` false sends a fragment. */
   sendText(text: string, final: boolean): void;
+  /** Sends these whole text frames in one write of the transport, so that they arrive together. */
+  sendBurst(texts: readonly string[]): void;
   sendBinary(): void;
   /** Sends a continuation frame without a fragment before it. */
   sendContinuation(): void;
@@ -85,15 +87,20 @@ export interface LiveClient {
   settled(): Promise<void>;
   /** Sends a close frame (1000) and stops answering; the server's close follows as an event. */
   close(): void;
+  /** Ends the transport without a close frame, as a tab that goes away does; the closing event has no code (1006). */
+  abort(): void;
 }
 
 /** The client's outbound side of one socket, as its transport carries it. */
 export interface LiveWire {
   text(text: string, final: boolean): void;
+  burst(texts: readonly string[]): void;
   binary(): void;
   continuation(): void;
   pong(payload: Uint8Array): void;
   close(code: number): void;
+  /** Ends the transport without a close frame. */
+  end(): void;
 }
 
 /** Event-loop turns `next` and `settled` let pass, in a world that observes the service, before they fail. */
@@ -160,6 +167,10 @@ export class LiveConnection implements LiveClient {
     this.wire.text(text, final);
   }
 
+  sendBurst(texts: readonly string[]): void {
+    this.wire.burst(texts);
+  }
+
   sendBinary(): void {
     this.wire.binary();
   }
@@ -207,5 +218,10 @@ export class LiveConnection implements LiveClient {
   close(): void {
     this.answering = false;
     if (!this.ended) this.wire.close(LIVE_CLOSE.peerClosed);
+  }
+
+  abort(): void {
+    this.answering = false;
+    if (!this.ended) this.wire.end();
   }
 }

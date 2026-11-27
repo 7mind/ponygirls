@@ -19,14 +19,15 @@ import { LeaveRequest } from "@ponygirls/blabber-api/blabber/api/LeaveRequest.js
 import type { LiveFrame } from "@ponygirls/blabber-api/blabber/api/LiveFrame.js";
 import { Outlook } from "@ponygirls/blabber-api/blabber/api/Outlook.js";
 import { Presence } from "@ponygirls/blabber-api/blabber/api/Presence.js";
+import { Activity } from "@ponygirls/blabber-api/blabber/api/Activity.js";
 import { ArchiveRequest } from "@ponygirls/blabber-api/blabber/api/ArchiveRequest.js";
 import { FAILURE_CODE, FAILURE_STATUS, type FailureCode, PROTOCOL_VERSION } from "../client.ts";
 import { VERSION_HEADER } from "../http.ts";
 import { LIVE_CLOSE, LIVE_KIND, LIVE_PATH, type LiveClient, type LiveEvent, pingText } from "../live.ts";
 import { type LiveAnswer, requestLive, upgradeHeaders, websocketKey } from "../websocket.ts";
 import {
-  agent, assertTimestamp, clockOf, type ContractBrowser, type ContractWorld, find, forwards, join, MS_PER_DAY, never, type Person, type PersonAccount, post,
-  requireEntry, rosterOf, type Scenario, unique, wireOf,
+  agent, assertTimestamp, clockOf, type ContractBrowser, type ContractWorld, find, forwards, join, MS_PER_DAY, never, newest, type Person, type PersonAccount, post,
+  pullNow, requireEntry, rosterOf, type Scenario, unique, wireOf,
 } from "./world.ts";
 
 /** An origin that is not the service's. */
@@ -69,6 +70,17 @@ async function closesWith(socket: LiveClient, code: number): Promise<void> {
       assert.equal(event.code, code, `the socket closes with ${code}`);
       return;
     }
+  }
+}
+
+/** Reads forward with history from `cursor` until `next` equals the head, as a client does after a hint or a reconnect. */
+async function catchUp(reader: Person, room: string, cursor: number): Promise<{ seqs: number[]; head: number }> {
+  const seqs: number[] = [];
+  for (let after = cursor; ;) {
+    const page = await forwards(reader.client, room, after, 20);
+    seqs.push(...page.messages.map((message) => message.seq));
+    if (page.next === page.head) return { seqs, head: page.head };
+    after = page.next;
   }
 }
 
@@ -123,6 +135,11 @@ function invalidPings(): string[] {
     pingText("n".repeat(65), 1, undefined), valid.replace("\"clientTs\":1", "\"clientTs\":null"), pingText("n", 1, "Not A Room"),
     valid.replace("\"serverTs\":null", "\"serverTs\":1"), valid.replace("\"head\":null", "\"head\":1"), valid.replace("}", ",\"extra\":1}"),
     valid.replace("\"clientTs\":1", "\"clientTs\":1e400"), valid.replace("\"head\":null", "\"head\":null,\"head\":null"),
+    // A member twice whose earlier value is not a scalar, which a parse that collapses duplicates would not see.
+    valid.replace("\"head\":null", "\"head\":[1,2],\"head\":null"), valid.replace("\"head\":null", "\"head\":{\"a\":1},\"head\":null"),
+    valid.replace("\"room\":null", "\"room\":[\"x\",\"y\"],\"room\":null"), valid.replace("\"kind\":\"ping\"", "\"kind\":\"ping\",\"kind\":\"ping\""),
+    // Text after the object, a cut-off object, an unterminated string, a control character in the nonce.
+    `${valid}x`, valid.slice(0, -1), "{\"kind\":\"ping", pingText("a\u0001b", 1, undefined),
   ];
 }
 
@@ -160,6 +177,27 @@ export function liveCases(scenario: Scenario): void {
     assertRefused(await upgrade(wire, [["Origin", wire.origin], ["Origin", wire.origin], ...upgradeHeaders(websocketKey())]), FAILURE_CODE.forbidden, "two Origins");
   });
 
+  scenario("live: the bearer scheme is recognized in any case: such an upgrade is refused with forbidden", ["live", "wire"], async (world) => {
+    const wire = wireOf(world);
+    for (const scheme of ["bearer", "BEARER"]) {
+      assertRefused(await upgrade(wire, [["Authorization", `${scheme} ${wire.token("first")}`], ["Origin", wire.origin], ...upgradeHeaders(websocketKey())]),
+        FAILURE_CODE.forbidden, scheme);
+    }
+  });
+
+  scenario("live: from the service's own origin, the Authorization header decides the credential: a bearer token in any case is refused, two headers or an unknown token are no credential (4401), and a bearer token beside a session cookie is refused",
+    ["live", "wire", "browsers"], async (world) => {
+      const wire = wireOf(world);
+      const own: Array<[string, string]> = [["Origin", wire.origin], ...upgradeHeaders(websocketKey())];
+      const { cookie } = await wire.session("first");
+      assertRefused(await upgrade(wire, [["Authorization", `bearer ${wire.token("first")}`], ...own]), FAILURE_CODE.forbidden, "a lower-case scheme");
+      assertRefused(await upgrade(wire, [["Authorization", `Bearer ${wire.token("first")}`], ["Cookie", cookie], ...own]), FAILURE_CODE.forbidden, "a token beside a session");
+      const twice = await switched(await upgrade(wire, [["Authorization", `Bearer ${wire.token("first")}`], ["Authorization", `Bearer ${wire.token("second")}`], ...own]), "two Authorization headers");
+      await closesWith(twice, LIVE_CLOSE.signedOut);
+      const unknown = await switched(await upgrade(wire, [["Authorization", `Bearer ${"A".repeat(43)}`], ["Cookie", cookie], ...own]), "an unknown token beside a session");
+      await closesWith(unknown, LIVE_CLOSE.signedOut);
+    });
+
   scenario("live: from the service's own origin, an upgrade without a valid credential is switched and closed with 4401", ["live", "wire", "browsers"], async (world) => {
     const wire = wireOf(world);
     const none = await switched(await upgrade(wire, [["Origin", wire.origin], ...upgradeHeaders(websocketKey())]), "no credential");
@@ -193,11 +231,10 @@ export function liveCases(scenario: Scenario): void {
 
   // The socket: frames and close codes.
 
-  scenario("live: a ping is answered by a pong that echoes its nonce and client time exactly and adds the server's time", ["live", "browsers"], async (world) => {
+  scenario("live: a ping is answered by a pong that echoes its nonce (quotes, commas and characters beyond the BMP included) and client time exactly and adds the server's time", ["live", "browsers"], async (world) => {
     const { browser } = await browserOf(world, "first");
     const socket = await browser.live();
-    for (const clientTs of [CLIENT_TS, 12.5, 1e-10]) {
-      const nonce = unique("tab");
+    for (const [clientTs, nonce] of [[CLIENT_TS, unique("tab")], [12.5, "a\",\"b\":1,"], [1e-10, "\u{1F600}".repeat(64)]] as const) {
       socket.ping(nonce, clientTs, undefined);
       const pong = (await until(socket, (frame) => frame.kind === LIVE_KIND.pong, "a pong")).at(-1)!;
       assert.deepEqual([pong.nonce, pong.clientTs, pong.room, pong.head], [nonce, clientTs, undefined, undefined]);
@@ -205,29 +242,34 @@ export function liveCases(scenario: Scenario): void {
     }
   });
 
-  scenario("live: a commit in a room of the account reaches its socket as a room hint with the room's head, carrying nothing of the message", ["live", "browsers"], async (world, room) => {
-    const { browser, person } = await browserOf(world, "first");
-    await join(person, room, "reading");
-    const socket = await browser.live();
-    const bob = await agent(world, "second", room, "reviewer");
-    const posted = await post(bob, room, [person.handle], "a direct message to the person", undefined);
-    const hint = (await until(socket, (frame) => frame.kind === LIVE_KIND.room && frame.room === room && frame.head === posted.seq, "the hint of the post")).at(-1)!;
-    assertHint(hint, room);
-  });
+  scenario("live: a commit in a room of the account is hinted: a room hint of that room with a head and nothing of the message; reading forward then gives the message",
+    ["live", "browsers"], async (world, room) => {
+      const { browser, person } = await browserOf(world, "first");
+      const joined = await join(person, room, "reading");
+      const socket = await browser.live();
+      const bob = await agent(world, "second", room, "reviewer");
+      const posted = await post(bob, room, [person.handle], "a direct message to the person", undefined);
+      const hint = (await until(socket, (frame) => frame.kind === LIVE_KIND.room && frame.room === room, "a hint of the room")).at(-1)!;
+      assertHint(hint, room);
+      const read = await catchUp(person, room, joined.readSeq);
+      assert.ok(hint.head! <= read.head, "no head beyond the room's");
+      assert.ok(read.seqs.includes(posted.seq), "reading forward after the hint gives the message");
+    });
 
-  scenario("live: hints of a burst may be coalesced; the last carries the head after it, and a room's heads never go back", ["live", "browsers"], async (world, room) => {
-    const { browser, person } = await browserOf(world, "first");
-    await join(person, room, "reading");
-    const socket = await browser.live();
-    const bob = await agent(world, "second", room, "reviewer");
-    let last = 0;
-    for (const body of ["one", "two", "three", "four"]) last = (await post(bob, room, [], body, undefined)).seq;
-    const hints = roomHints(await until(socket, (frame) => frame.kind === LIVE_KIND.room && frame.room === room && frame.head === last, "the hint of the last post"), room);
-    for (const hint of hints) assertHint(hint, room);
-    const heads = hints.map((hint) => hint.head!);
-    assert.deepEqual(heads, [...heads].sort((a, b) => a - b), "heads never go back");
-    assert.ok(heads.every((head) => head <= last), "no head beyond the room's");
-  });
+  scenario("live: after a burst of commits, whatever hints come (coalesced or not) are of the room and carry nothing else; reading forward after any of them converges",
+    ["live", "browsers"], async (world, room) => {
+      const { browser, person } = await browserOf(world, "first");
+      const joined = await join(person, room, "reading");
+      const socket = await browser.live();
+      const bob = await agent(world, "second", room, "reviewer");
+      const posted: number[] = [];
+      for (const body of ["one", "two", "three", "four"]) posted.push((await post(bob, room, [], body, undefined)).seq);
+      const hints = roomHints(await until(socket, (frame) => frame.kind === LIVE_KIND.room && frame.room === room, "a hint of the room"), room);
+      for (const hint of hints) assertHint(hint, room);
+      const read = await catchUp(person, room, joined.readSeq);
+      assert.deepEqual(posted.filter((seq) => !read.seqs.includes(seq)), [], "every post is read after a hint, whichever head it carried");
+      assert.ok(hints.every((hint) => hint.head! <= read.head), "no head beyond the room's");
+    });
 
   scenario("live: a socket of an account that may not read a room gets nothing of its commits", ["live", "browsers", "pulls"], async (world, room) => {
     const { browser } = await browserOf(world, "third");
@@ -249,21 +291,25 @@ export function liveCases(scenario: Scenario): void {
     await until(socket, (frame) => frame.kind === LIVE_KIND.rooms, "rooms after the join");
   });
 
-  scenario("live: leaving, being removed and the room's archive keep the account a member, and its hints go on (R32)", ["live", "browsers"], async (world, room) => {
+  scenario("live: leaving, being removed and the room's archive keep the account a member, and its hints go on (R32)", ["live", "browsers", "pulls"], async (world, room) => {
     const { browser, person } = await browserOf(world, "first");
     await join(person, room, "reading");
     const socket = await browser.live();
     const bob = await agent(world, "second", room, "reviewer");
-    await person.client.leave(new LeaveRequest(room), never);
-    const afterLeave = await post(bob, room, [], "after the person left", undefined);
-    await until(socket, (frame) => frame.kind === LIVE_KIND.room && frame.room === room && frame.head === afterLeave.seq, "a hint after leaving");
-    await join(person, room, "back");
     const administrator = await browserOf(world, "administrator");
+    /** Everything owed before is taken; a hint of the room that comes after `commit` is one of that commit. */
+    const hinted = async (what: string, commit: () => Promise<unknown>): Promise<void> => {
+      await socket.settled();
+      socket.drain();
+      await commit();
+      assertHint((await until(socket, (frame) => frame.kind === LIVE_KIND.room && frame.room === room, what)).at(-1)!, room);
+    };
+    await person.client.leave(new LeaveRequest(room), never);
+    await hinted("a hint after leaving", () => post(bob, room, [], "after the person left", undefined));
+    await join(person, room, "back");
     await administrator.person.client.detach(new DetachRequest(room, undefined, person.handle), never);
-    const afterRemoval = await post(bob, room, [], "after the person was removed", undefined);
-    await until(socket, (frame) => frame.kind === LIVE_KIND.room && frame.room === room && frame.head === afterRemoval.seq, "a hint after the removal");
-    const archived = await administrator.person.client.archive(new ArchiveRequest(room, true), never);
-    await until(socket, (frame) => frame.kind === LIVE_KIND.room && frame.room === room && frame.head === archived.room.lastSeq, "a hint of the archive");
+    await hinted("a hint after the removal", () => post(bob, room, [], "after the person was removed", undefined));
+    await hinted("a hint of the archive", () => administrator.person.client.archive(new ArchiveRequest(room, true), never));
   });
 
   scenario("live: no frame is the only carrier of a fact: after a reconnect, history and rooms give what was committed while no socket was open", ["live", "browsers"], async (world, room) => {
@@ -361,6 +407,77 @@ export function liveCases(scenario: Scenario): void {
     await assertOpen(answering);
     assert.equal((await presenceIn(person, room, person.handle)).presence, Presence.Away, "the end of the socket ended its report");
   });
+
+  scenario("live: a change of the account wakes an idle socket: rooms on a promotion and on a demotion, then hints as the new role reads; 4401 when it is disabled",
+    ["live", "browsers", "pulls"], async (world, room) => {
+      const { browser, person } = await browserOf(world, "first");
+      const socket = await browser.live();
+      const bob = await agent(world, "second", room, "reviewer");
+      await socket.settled();
+      assert.deepEqual(framesOf(socket.drain()).filter((frame) => frame.kind !== LIVE_KIND.pong), [], "no member of the room, no administrator: nothing");
+      await browser.changeAccount("promote");
+      await until(socket, (frame) => frame.kind === LIVE_KIND.rooms, "rooms after the promotion, without another commit");
+      assert.equal((await person.client.whoami(never)).admin, true);
+      await post(bob, room, [], "read by an administrator", undefined);
+      assertHint((await until(socket, (frame) => frame.kind === LIVE_KIND.room && frame.room === room, "a hint of a room the administrator reads")).at(-1)!, room);
+      await socket.settled();
+      socket.drain();
+      await browser.changeAccount("demote");
+      await until(socket, (frame) => frame.kind === LIVE_KIND.rooms, "rooms after the demotion, without another commit");
+      await post(bob, room, [], "no longer read by the account", undefined);
+      await socket.settled();
+      assert.deepEqual(framesOf(socket.drain()).filter((frame) => frame.room === room), [], "no hint of a room the account may no longer read");
+      await browser.changeAccount("disable");
+      await closesWith(socket, LIVE_CLOSE.signedOut);
+    });
+
+  scenario("live: the end of the transport without a close frame ends the socket at once: its report ends while another socket's stands, and its place is free",
+    ["live", "browsers", "pulls"], async (world, room, profile) => {
+      const { browser, person } = await browserOf(world, "first");
+      await join(person, room, "reading");
+      const sockets: LiveClient[] = [];
+      for (let i = 0; i < profile.limits.live.socketsPerSession; i++) sockets.push(await browser.live());
+      const [gone, staying] = [sockets[0]!, sockets[1]!];
+      await report(gone, room);
+      await report(staying, room);
+      gone.abort();
+      await closesWith(gone, LIVE_CLOSE.abnormal);
+      await gone.settled();
+      assert.equal((await presenceIn(person, room, person.handle)).presence, Presence.Online, "the other socket's report stands");
+      await assertOpen(await browser.live());
+      staying.abort();
+      await closesWith(staying, LIVE_CLOSE.abnormal);
+      await staying.settled();
+      assert.equal((await presenceIn(person, room, person.handle)).presence, Presence.Away, "the last report ended with its transport");
+    });
+
+  scenario("a room member who is no party of a direct message learns only that its sequence passed: not the message, its kind or its parties (and, with a browser's socket, a hint of the room and its head)",
+    [], async (world, room, profile) => {
+      const alice = await agent(world, "first", room, "worker");
+      const bob = await agent(world, "second", room, "reviewer");
+      const carol = await agent(world, "third", room, "observer");
+      const live = profile.liveSocket && profile.browsers && profile.observesPulls ? await browserOf(world, "third") : undefined;
+      const socket = live === undefined ? undefined : await live.browser.live();
+      if (live !== undefined && socket !== undefined) {
+        await join(live.person, room, "reading");
+        await socket.settled();
+        socket.drain();
+      }
+      const direct = await post(bob, room, [alice.handle], "between alice and bob only", undefined);
+      const pulled = await pullNow(carol, room, carol.attached.cursor, 20, Activity.Idle);
+      assert.deepEqual([pulled.messages.map((message) => message.seq), pulled.next], [[], direct.seq], "the pull passes the sequence and delivers nothing");
+      const read = await newest(carol.client, room, 20);
+      assert.ok(!read.messages.some((message) => message.seq === direct.seq), "history does not return it");
+      assert.equal(read.head, direct.seq, "the head passes it");
+      if (live !== undefined && socket !== undefined) {
+        const hint = (await until(socket, (frame) => frame.kind === LIVE_KIND.room && frame.room === room, "a hint of the room")).at(-1)!;
+        assertHint(hint, room);
+        assert.deepEqual(Object.keys(hint.toJSON()).filter((name) => (hint.toJSON() as Record<string, unknown>)[name] !== undefined).sort(), ["head", "kind", "room"]);
+        const caught = await catchUp(live.person, room, 0);
+        assert.ok(!caught.seqs.includes(direct.seq), "the person's reads do not return it either");
+        assert.equal(caught.head, direct.seq);
+      }
+    });
 
   // A person's presence (ruling R31).
 

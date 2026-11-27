@@ -31,6 +31,10 @@ export interface LiveLimits {
   socketsPerSession: number;
   /** The largest text frame the server reads from a browser. */
   frameBytes: number;
+  /** Per socket, the control frames (pongs, the heartbeat's pings) rendered and not yet written, and their payload bytes;
+   * one more closes the socket with 1013. */
+  queuedFrames: number;
+  queuedBytes: number;
 }
 
 /** The production values of `blabber/docs/config.example.json`; the heartbeat is the server's `LiveTiming.Production`. */
@@ -48,6 +52,6 @@ export const PRODUCTION_LIMITS: ServiceLimits = Object.freeze({
   presenceWindowMs: 60_000,
   retentionDays: 30,
   sweepIntervalMs: 3_600_000,
-  live: Object.freeze({ heartbeatMs: 30_000, socketsPerAccount: 32, socketsPerSession: 8, frameBytes: 1_024 }),
+  live: Object.freeze({ heartbeatMs: 30_000, socketsPerAccount: 32, socketsPerSession: 8, frameBytes: 1_024, queuedFrames: 64, queuedBytes: 65_536 }),
 });
 

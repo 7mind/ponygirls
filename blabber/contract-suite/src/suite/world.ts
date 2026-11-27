@@ -89,7 +89,16 @@ export interface ContractBrowser {
    * whose profile declares `liveSocket` serves it.
    */
   live(): Promise<LiveClient>;
+  /**
+   * Fixture of the account system: the account signed in in this browser is promoted to administrator, demoted, or
+   * disabled (none of its credentials authenticates any more), now, as the accounts unit will change an account and tell
+   * its live sockets. Only a world whose profile declares `liveSocket` serves it.
+   */
+  changeAccount(change: AccountChange): Promise<void>;
 }
+
+/** A change of an account: its role, or its being disabled. */
+export type AccountChange = "promote" | "demote" | "disable";
 
 export interface ContractClock {
   /** Moves the service's clock forward by `ms` and lets everything that falls due run. */

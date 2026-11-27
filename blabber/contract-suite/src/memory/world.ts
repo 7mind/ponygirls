@@ -10,7 +10,7 @@ import { httpPersonClient, httpSessionClient, PLAIN_HTTP_COOKIE } from "../http.
 import { PRODUCTION_LIMITS, type ServiceLimits } from "../limits.ts";
 import { LIVE_PATH, type LiveClient } from "../live.ts";
 import { type RawLiveSocket, requestLive, upgradeHeaders, websocketKey } from "../websocket.ts";
-import type { ContractAccount, ContractWorld, PersonAccount, PullObserver, WorldProfile } from "../suite/world.ts";
+import type { AccountChange, ContractAccount, ContractWorld, PersonAccount, PullObserver, WorldProfile } from "../suite/world.ts";
 import { type HttpBridge, openHttpBridge } from "./bridge.ts";
 import { ManualScheduler, settle, TEST_EPOCH_MS } from "./clock.ts";
 import { directLive } from "./live.ts";
@@ -50,7 +50,7 @@ export const DISTINCT_LIMITS: ServiceLimits = Object.freeze({
   pullMaxWaitMs: 20_000,
   pullMaxLimit: 40,
   historyMaxLimit: 80,
-  live: Object.freeze({ heartbeatMs: 20_000, socketsPerAccount: 5, socketsPerSession: 3, frameBytes: 900 }),
+  live: Object.freeze({ heartbeatMs: 20_000, socketsPerAccount: 5, socketsPerSession: 3, frameBytes: 900, queuedFrames: 6, queuedBytes: 1_800 }),
 });
 
 export function bridgeProfile(othersDirect: OthersDirectPolicy): WorldProfile {
@@ -104,14 +104,17 @@ export async function openMemoryWorld(profile: WorldProfile): Promise<ContractWo
     token: (account) => service.sessionClient(secrets[account]),
     browser: () => {
       let cookie = "";
+      let signedIn: PersonAccount | undefined;
       return {
         signIn: async (account: PersonAccount): Promise<PersonClient> => {
+          signedIn = account;
           cookie = service.signIn(ACCOUNTS[account].id, cookie === "" ? undefined : cookie);
           const identity = await service.personClient(() => cookie, "").whoami(never);
           return service.personClient(() => cookie, identity.actor);
         },
         live: async (): Promise<LiveClient> =>
           directLive((peer) => service.openLive(service.liveCaller({ kind: "cookie", session: cookie, actor: undefined }), peer), () => service.live.idle()),
+        changeAccount: async (change: AccountChange): Promise<void> => service.changeAccount(ACCOUNTS[requireSignedIn(signedIn)].id, change),
       };
     },
     clock: { advance: (ms) => scheduler.advance(ms) },
@@ -122,11 +125,18 @@ export async function openMemoryWorld(profile: WorldProfile): Promise<ContractWo
   };
 }
 
+function requireSignedIn(account: PersonAccount | undefined): PersonAccount {
+  if (account === undefined) throw new Error("the browser has not signed in: no account to change");
+  return account;
+}
+
 /** A socket of the bridge as a page of its origin opens it, with `credentials` (the cookie, or none). */
 async function bridgeSocket(bridge: HttpBridge, service: MemoryBlabber, credentials: Array<[string, string]>): Promise<LiveClient> {
   const quiet = (raw: RawLiveSocket) => (): boolean => {
     const traffic = bridge.traffic(raw.localPort);
-    return traffic !== undefined && traffic.sent === raw.received && traffic.received === raw.sent && (!traffic.ended || raw.gone) && service.live.idle();
+    // Once either side has ended the connection, nothing is settled until the client has seen it end.
+    const ending = traffic !== undefined && (traffic.ended || raw.endedHere);
+    return traffic !== undefined && traffic.sent === raw.received && traffic.received === raw.sent && (!ending || raw.gone) && service.live.idle();
   };
   const answer = await requestLive(bridge.origin, "GET", LIVE_PATH, [["Origin", bridge.origin], ...upgradeHeaders(websocketKey()), ...credentials], quiet);
   if (answer.kind === "refused") throw new Error(`the bridge refused a browser's live socket: ${answer.status} ${answer.body}`);
@@ -149,14 +159,17 @@ export async function openBridgeWorld(profile: WorldProfile): Promise<ContractWo
     token: (account) => httpSessionClient({ origin, token: secrets[account], fetch: fetcher }),
     browser: () => {
       let session: string | undefined;
+      let current: PersonAccount | undefined;
       const cookie = (): string => (session === undefined ? "" : `${PLAIN_HTTP_COOKIE}=${session}`);
       return {
         signIn: async (account: PersonAccount): Promise<PersonClient> => {
+          current = account;
           const fresh = await signedIn(account, session);
           session = fresh.session;
           return httpPersonClient({ origin, cookie, actor: fresh.actor, fetch: fetcher });
         },
         live: () => bridgeSocket(bridge, service, session === undefined ? [] : [["Cookie", cookie()]]),
+        changeAccount: async (change: AccountChange): Promise<void> => service.changeAccount(ACCOUNTS[requireSignedIn(current)].id, change),
       };
     },
     clock: { advance: (ms) => scheduler.advance(ms) },

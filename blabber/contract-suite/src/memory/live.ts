@@ -14,7 +14,10 @@
  * room ends (`withdrawn`): the next ping names another room or none, or the socket ends for any reason.
  *
  * Time is the injected scheduler's: the heartbeat checks the session every `heartbeatMs` and sends a control ping; a
- * socket that did not answer the previous one by then is closed with 1001.
+ * socket that did not answer the previous one by then is closed with 1001. Control frames beyond `queuedFrames` or
+ * `queuedBytes` close the socket with 1013. A change of an account (`accountChanged`) wakes its sockets: the session is
+ * checked (4401 when it ended) and `rooms` is sent. A test may hold hints back on the clock (`delayHints`), as a slow
+ * writer would; they are coalesced while held.
  */
 import { randomBytes } from "node:crypto";
 import { LiveFrame, LiveFrame_JsonCodec } from "@ponygirls/blabber-api/blabber/api/LiveFrame.js";
@@ -84,7 +87,12 @@ interface Socket {
   closed: boolean;
   control: Control[];
   pending: Set<string>;
+  /** Hints held back by `delayHints`, and the timer that releases them. */
+  held: Set<string>;
+  release: unknown;
   roomsDue: boolean;
+  /** The account changed: the writer checks the session and sends `rooms`. */
+  changed: boolean;
   known: Set<string> | undefined;
   administrator: boolean;
   awaiting: Buffer | null;
@@ -98,49 +106,94 @@ interface Ping {
   room: string | undefined;
 }
 
-/** The members of a JSON object whose values are all scalars, in order and with repetitions. */
-function memberNames(text: string): string[] {
-  const names: string[] = [];
+/** A JSON scalar of a flat object: a string, a number, null, true or false. */
+type Scalar = string | number | boolean | null;
+const NUMBER = /^-?(?:0|[1-9]\d*)(?:\.\d+)?(?:[eE][+-]?\d+)?/;
+const LITERALS: ReadonlyArray<[string, Scalar]> = [["null", null], ["true", true], ["false", false]];
+
+/**
+ * The members of a JSON object whose values are scalars, in order and with repetitions; null for anything else (an
+ * array or object as a value, a syntax error, text after the object). It reads each member before anything is collapsed,
+ * is bounded by the text, and never throws.
+ */
+export function flatMembers(text: string): Array<[string, Scalar]> | null {
   let at = 0;
-  const blank = (): void => { while (/\s/.test(text[at] ?? "")) at += 1; };
-  const string = (): string => {
+  const blank = (): void => { while (at < text.length && /[ \t\n\r]/.test(text[at]!)) at += 1; };
+  const string = (): string | null => {
+    if (text[at] !== "\"") return null;
     const start = at;
     at += 1;
-    while (text[at] !== "\"") at += text[at] === "\\" ? 2 : 1;
+    while (at < text.length && text[at] !== "\"") at += text[at] === "\\" ? 2 : 1;
+    if (at >= text.length) return null;
     at += 1;
-    return JSON.parse(text.slice(start, at)) as string;
+    try {
+      return JSON.parse(text.slice(start, at)) as string;
+    } catch {
+      return null;
+    }
   };
+  const scalar = (): { value: Scalar } | null => {
+    if (text[at] === "\"") {
+      const value = string();
+      return value === null ? null : { value };
+    }
+    const number = NUMBER.exec(text.slice(at));
+    if (number !== null) {
+      at += number[0].length;
+      return { value: Number(number[0]) };
+    }
+    for (const [word, value] of LITERALS) {
+      if (text.startsWith(word, at)) {
+        at += word.length;
+        return { value };
+      }
+    }
+    return null;
+  };
+  const members: Array<[string, Scalar]> = [];
   blank();
+  if (text[at] !== "{") return null;
   at += 1;
-  for (;;) {
-    blank();
-    if (text[at] === "}") return names;
-    names.push(string());
-    blank();
-    at += 1;
-    blank();
-    if (text[at] === "\"") string();
-    else while (!/[\s,}]/.test(text[at] ?? "}")) at += 1;
-    blank();
-    if (text[at] === ",") at += 1;
+  blank();
+  if (text[at] === "}") at += 1;
+  else {
+    for (;;) {
+      blank();
+      const name = string();
+      if (name === null) return null;
+      blank();
+      if (text[at] !== ":") return null;
+      at += 1;
+      blank();
+      const value = scalar();
+      if (value === null) return null;
+      members.push([name, value.value]);
+      blank();
+      if (text[at] === ",") { at += 1; continue; }
+      if (text[at] === "}") { at += 1; break; }
+      return null;
+    }
   }
+  blank();
+  return at === text.length ? members : null;
 }
 
-/** A ping: exactly the six members of `LiveFrame`, each once; `clientTs` a finite number; `serverTs` and `head` null. */
+/**
+ * A ping, judged as the server judges it: exactly the six members of `LiveFrame`, each once, every value a scalar;
+ * `kind` "ping"; `nonce` 1 to 64 characters without control characters; `clientTs` a number finite as a 64-bit float;
+ * `serverTs` and `head` null; `room` null or a room id. Anything else is null (closed with 1007).
+ */
 export function parsePing(text: string): Ping | null {
-  let json: unknown;
-  try {
-    json = JSON.parse(text);
-  } catch {
-    return null;
-  }
-  if (typeof json !== "object" || json === null || Array.isArray(json)) return null;
-  const members = json as Record<string, unknown>;
-  if (Object.values(members).some((value) => value !== null && typeof value === "object")) return null;
-  if (JSON.stringify(memberNames(text).sort()) !== JSON.stringify(PING_MEMBERS)) return null;
-  const { kind, nonce, clientTs, serverTs, room, head } = members;
+  const members = flatMembers(text);
+  if (members === null) return null;
+  if (JSON.stringify(members.map(([name]) => name).sort()) !== JSON.stringify(PING_MEMBERS)) return null;
+  const value = new Map(members);
+  const kind = value.get("kind");
+  const nonce = value.get("nonce");
+  const clientTs = value.get("clientTs");
+  const room = value.get("room");
   if (kind !== LIVE_KIND.ping || typeof nonce !== "string" || nonce === "" || [...nonce].length > MAX_NONCE_CHARS || CONTROL.test(nonce)) return null;
-  if (typeof clientTs !== "number" || !Number.isFinite(clientTs) || serverTs !== null || head !== null) return null;
+  if (typeof clientTs !== "number" || !Number.isFinite(clientTs) || value.get("serverTs") !== null || value.get("head") !== null) return null;
   if (room !== null && (typeof room !== "string" || !ROOM_ID.test(room))) return null;
   return { nonce, clientTs, room: room === null ? undefined : room };
 }
@@ -162,6 +215,8 @@ export class MemoryLive {
   private readonly reports = new Map<Socket, string>();
   /** Sockets whose writer is due to run. */
   private readonly due = new Set<Socket>();
+  /** How long hints are held back before the writer may send them; 0: not held. */
+  private hintDelayMs = 0;
 
   constructor(scheduler: Scheduler, limits: LiveLimits, state: LiveState) {
     this.scheduler = scheduler;
@@ -175,7 +230,7 @@ export class MemoryLive {
    */
   open(caller: LiveCaller | null, peer: LivePeer): LiveEndpoint {
     const socket: Socket = {
-      caller, peer, closing: null, closed: false, control: [], pending: new Set(), roomsDue: false, known: undefined,
+      caller, peer, closing: null, closed: false, control: [], pending: new Set(), held: new Set(), release: null, roomsDue: false, changed: false, known: undefined,
       administrator: caller === null ? false : caller.administrator, awaiting: null, timer: null, scheduled: false,
     };
     if (caller === null) {
@@ -213,9 +268,20 @@ export class MemoryLive {
     const members = this.state.members(room);
     for (const socket of this.sockets) {
       if (socket.closing !== null || socket.caller === null) continue;
-      if (members.has(socket.caller.account) || socket.administrator || socket.known?.has(room) === true) {
+      if (!(members.has(socket.caller.account) || socket.administrator || socket.known?.has(room) === true)) continue;
+      if (this.hintDelayMs === 0) {
         socket.pending.add(room);
         this.wake(socket);
+      } else {
+        socket.held.add(room);
+        if (socket.release === null) {
+          socket.release = this.scheduler.setTimeout(() => {
+            socket.release = null;
+            for (const held of socket.held) socket.pending.add(held);
+            socket.held.clear();
+            this.wake(socket);
+          }, this.hintDelayMs);
+        }
       }
     }
   }
@@ -223,6 +289,25 @@ export class MemoryLive {
   /** The session ended (a logout, a login that replaced it): its sockets close with 4401 now. */
   endSession(credentialId: string): void {
     for (const socket of this.sockets) if (socket.caller?.credentialId === credentialId) this.shut(socket, LIVE_CLOSE.signedOut);
+  }
+
+  /** Something about the account changed (its role, its being enabled): its sockets check the session and send `rooms` now. */
+  accountChanged(account: string): void {
+    for (const socket of this.sockets) {
+      if (socket.caller?.account !== account || socket.closing !== null) continue;
+      socket.changed = true;
+      this.wake(socket);
+    }
+  }
+
+  /** Test fixture: room hints are held back for `ms` on the clock before the writer may send them (0: not held). */
+  delayHints(ms: number): void {
+    this.hintDelayMs = ms;
+  }
+
+  /** The service ends: every socket ends without a close frame, and its report with it. */
+  shutdown(): void {
+    for (const socket of [...this.sockets]) this.drop(socket);
   }
 
   /** Test fixture: the account's open sockets close with `code`, as if its cause had happened. */
@@ -257,7 +342,11 @@ export class MemoryLive {
     socket.closing = code;
     socket.control = [];
     socket.pending.clear();
+    socket.held.clear();
+    this.scheduler.clearTimeout(socket.release);
+    socket.release = null;
     socket.roomsDue = false;
+    socket.changed = false;
     this.wake(socket);
   }
 
@@ -266,7 +355,11 @@ export class MemoryLive {
     socket.peer.drop();
   }
 
+  /** A control frame for the writer; beyond `queuedFrames` or `queuedBytes` the socket closes with 1013 instead. */
   private enqueue(socket: Socket, frame: Control): void {
+    const queued = [...socket.control, frame];
+    const bytes = queued.reduce((sum, control) => sum + (control.kind === "text" ? Buffer.byteLength(control.text, "utf8") : control.payload.length), 0);
+    if (queued.length > this.limits.queuedFrames || bytes > this.limits.queuedBytes) return this.shut(socket, LIVE_CLOSE.tryLater);
     socket.control.push(frame);
     this.wake(socket);
   }
@@ -301,13 +394,14 @@ export class MemoryLive {
       if (socket.closed) return;
       if (socket.closing !== null) {
         const code = socket.closing;
-        this.finish(socket);
+        // As the server: the close frame is written, then the socket is released and its report ends.
         socket.peer.close(code);
+        this.finish(socket);
         return;
       }
       const caller = socket.caller;
       if (caller === null) throw new Error("a socket without a caller is closed at once");
-      if (socket.control.length === 0 && socket.pending.size === 0 && !socket.roomsDue && socket.known !== undefined) return;
+      if (socket.control.length === 0 && socket.pending.size === 0 && !socket.roomsDue && !socket.changed && socket.known !== undefined) return;
       const standing = this.state.standing(caller);
       if (standing === null) {
         this.shut(socket, LIVE_CLOSE.signedOut);
@@ -326,7 +420,8 @@ export class MemoryLive {
       socket.known = rooms;
       socket.administrator = standing.administrator;
       for (const room of rejected) socket.pending.delete(room);
-      if (socket.roomsDue || rejected.length > 0 || listChanged) {
+      if (socket.changed || socket.roomsDue || rejected.length > 0 || listChanged) {
+        socket.changed = false;
         socket.roomsDue = false;
         socket.peer.text(frameText(new LiveFrame(LIVE_KIND.rooms, undefined, undefined, undefined, undefined, undefined)));
         continue;
@@ -343,6 +438,7 @@ export class MemoryLive {
     if (socket.closed) return;
     socket.closed = true;
     this.scheduler.clearTimeout(socket.timer);
+    this.scheduler.clearTimeout(socket.release);
     if (this.sockets.delete(socket)) this.report(socket, undefined);
   }
 
@@ -384,10 +480,17 @@ export function directLive(open: (peer: LivePeer) => LiveEndpoint, idle: () => b
   };
   const wire: LiveWire = {
     text: (text, final) => toServer((to) => to.text(text, final)),
+    burst: (texts) => toServer((to) => { for (const text of texts) to.text(text, true); }),
     binary: () => toServer((to) => to.binary()),
     continuation: () => toServer((to) => to.continuation()),
     pong: (payload) => toServer((to) => to.pong(Buffer.from(payload))),
     close: () => toServer((to) => to.close()),
+    end: () => {
+      if (ended) return;
+      ended = true;
+      deliver(() => endpoint?.ended());
+      connection.closed(LIVE_CLOSE.abnormal);
+    },
   };
   const connection = new LiveConnection(wire, () => inFlight.length === 0 && idle());
   const end = (code: number): void => {
