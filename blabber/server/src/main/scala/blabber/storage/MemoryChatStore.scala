@@ -38,6 +38,7 @@ object MemoryChatStore {
     private def update(participant: Participant): Unit = {
       val others = state.participants.values.filter(p => p.room == participant.room && p.id != participant.id)
       if (participant.active && others.exists(p => p.active && p.handle == participant.handle)) refuse("active handle taken")
+      if (participant.sessionKey != participant.agent.sessionKey) refuse("session key is not the agent's")
       state = state.copy(participants = state.participants.updated(participant.id, participant))
     }
 
@@ -62,14 +63,14 @@ object MemoryChatStore {
       existingRoom(participant.room)
       if (participantBySession(participant.room, participant.owner, participant.sessionKey).nonEmpty) refuse("session key taken")
       val created = Participant(state.nextParticipant, participant.room, participant.owner, participant.nick, participant.kind,
-        participant.harness, participant.sessionKey, participant.about, ParticipantState.Active, participant.accept,
+        participant.agent, participant.sessionKey, participant.about, ParticipantState.Active, participant.accept,
         participant.ackedSeq, Some(participant.lastSeenAt), Activity.Unknown, None)
       state = state.copy(nextParticipant = state.nextParticipant + 1)
       update(created)
       created
     }
-    def reattach(id: Long, nick: String, harness: String, about: String, accept: Accept, activity: Activity, seenAt: Instant): Unit =
-      update(existingParticipant(id).copy(nick = nick, harness = harness, about = about, accept = accept, activity = activity,
+    def reattach(id: Long, nick: String, agent: AgentInfo, about: String, accept: Accept, activity: Activity, seenAt: Instant): Unit =
+      update(existingParticipant(id).copy(nick = nick, agent = agent, about = about, accept = accept, activity = activity,
         lastSeenAt = Some(seenAt), state = ParticipantState.Active, leftAt = None))
     def leave(id: Long, at: Instant): Unit = update(existingParticipant(id).copy(state = ParticipantState.Left, leftAt = Some(at)))
     def seen(id: Long, ackedSeq: Int, at: Instant, activity: Activity): Boolean = state.participants.get(id).filter(_.active) match {

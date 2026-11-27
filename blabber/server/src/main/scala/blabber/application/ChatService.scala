@@ -10,7 +10,7 @@ import java.time.temporal.ChronoUnit
 import java.util.concurrent.atomic.AtomicReference
 import scala.concurrent.duration.*
 
-final case class Attach(room: String, sessionKey: String, harness: String, nick: String, about: String, accept: Accept, topic: Option[String])
+final case class Attach(room: String, sessionKey: String, agent: AgentInfo, nick: String, about: String, accept: Accept, topic: Option[String])
 final case class Detach(room: String, sessionKey: Option[String], handle: Option[String])
 final case class Post(room: String, sessionKey: String, to: Vector[String], body: String, replyTo: Option[Int], requestId: String)
 final case class Pull(room: String, sessionKey: String, after: Int, limit: Int, waitMs: Int, activity: Activity)
@@ -59,8 +59,13 @@ final class ChatService(
 
   def attach(caller: Principal, command: Attach): IO[Attached] = IO.defer {
     check(command.room.matches(Syntax.RoomId), "invalid room id")
-    check(command.sessionKey.matches(Syntax.SessionKey), "invalid session key")
-    check(command.harness.matches(Syntax.Harness), "invalid harness")
+    check(command.agent.harness.matches(Syntax.Harness), "invalid agent harness")
+    check(command.agent.sessionId.matches(Syntax.SessionId), "invalid agent sessionId")
+    check(command.agent.username.matches(Syntax.Username), "invalid agent username")
+    check(command.agent.hostname.matches(Syntax.Hostname), "invalid agent hostname")
+    check(command.agent.model.matches(Syntax.Model), "invalid agent model")
+    check(command.agent.effort.matches(Syntax.Effort), "invalid agent effort")
+    check(command.sessionKey == command.agent.sessionKey, "sessionKey must be agent.harness, a colon and agent.sessionId")
     check(command.nick.matches(Syntax.Nick), "invalid nick")
     check(Syntax.plainText(command.about, Syntax.MaxAboutChars), s"about must be at most ${Syntax.MaxAboutChars} characters without control characters")
     check(command.topic.forall(Syntax.plainText(_, Syntax.MaxTopicChars)), s"topic must be at most ${Syntax.MaxTopicChars} characters without control characters")
@@ -79,18 +84,18 @@ final class ChatService(
         val head = if (topic.nonEmpty) found.lastSeq + 1 else found.lastSeq
         val participant = own match {
           case None =>
-            transaction.insertParticipant(NewParticipant(found.id, caller.userId, command.nick, caller.kind, command.harness, command.sessionKey,
+            transaction.insertParticipant(NewParticipant(found.id, caller.userId, command.nick, caller.kind, command.agent, command.sessionKey,
               command.about, command.accept, head, now))
           case Some(returning) =>
             val activity = if (returning.active) returning.activity else Activity.Unknown
-            transaction.reattach(returning.id, command.nick, command.harness, command.about, command.accept, activity, now)
-            returning.copy(nick = command.nick, harness = command.harness, about = command.about, accept = command.accept, activity = activity,
+            transaction.reattach(returning.id, command.nick, command.agent, command.about, command.accept, activity, now)
+            returning.copy(nick = command.nick, agent = command.agent, about = command.about, accept = command.accept, activity = activity,
               lastSeenAt = Some(now), state = ParticipantState.Active, leftAt = None)
         }
         topic.foreach { text =>
           transaction.setTopic(found.id, text)
           transaction.appendMessage(Message(found.id, head, MessageKind.System, participant.id, participant.owner, participant.handle.text,
-            Vector.empty, TopicPrefix + text, None, now), None)
+            participant.agent, Vector.empty, TopicPrefix + text, None, now), None)
         }
         val room = found.copy(topic = topic.getOrElse(found.topic), lastSeq = head)
         (Attached(room, view(now)(participant), if (own.isEmpty) head else participant.ackedSeq, rosterOf(transaction, room.id, now)), topic.nonEmpty)
@@ -157,7 +162,7 @@ final class ChatService(
               case PostLimiter.Admission.RateLimited(retryAfter) => throw Fault.rateLimited(wholeSeconds(retryAfter))
               case PostLimiter.Admission.Duplicate => throw Fault.conflict("identical message sent within the duplicate window")
             }
-            val message = Message(room.id, room.lastSeq + 1, MessageKind.Chat, sender.id, sender.owner, sender.handle.text,
+            val message = Message(room.id, room.lastSeq + 1, MessageKind.Chat, sender.id, sender.owner, sender.handle.text, sender.agent,
               recipients.map(r => Recipient(r.id, r.owner, r.handle.text)), command.body, command.replyTo, now)
             transaction.appendMessage(message, Some(command.requestId))
             (Posted(message.seq, message.createdAt, outlooks(if (message.direct) recipients else others), replayed = false), true)

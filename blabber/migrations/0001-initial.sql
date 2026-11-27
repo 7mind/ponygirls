@@ -16,7 +16,14 @@ CREATE TABLE participants (
   owner text NOT NULL,
   nick text NOT NULL,
   kind text NOT NULL CHECK (kind IN ('agent', 'human')),
-  harness text NOT NULL,
+  -- The agent session's self-description: reported by its client at attach, replaced by each attach, not verified.
+  agent_username text NOT NULL,
+  agent_hostname text NOT NULL,
+  agent_harness text NOT NULL,
+  agent_session_id text NOT NULL,
+  agent_model text NOT NULL,
+  agent_effort text NOT NULL,
+  -- agent_harness, a colon and agent_session_id, as attached.
   session_key text NOT NULL,
   about text NOT NULL,
   state text NOT NULL CHECK (state IN ('active', 'left')),
@@ -26,6 +33,7 @@ CREATE TABLE participants (
   activity text NOT NULL CHECK (activity IN ('unknown', 'busy', 'idle', 'idle-nowake', 'blocked-on-user')),
   left_at timestamptz,
   CHECK ((state = 'left') = (left_at IS NOT NULL)),
+  CHECK (session_key = agent_harness || ':' || agent_session_id),
   UNIQUE (room_id, owner, session_key)
 );
 -- A handle addresses one active participant; the nick of a participant that left is free again.
@@ -38,6 +46,13 @@ CREATE TABLE messages (
   sender_id bigint NOT NULL REFERENCES participants(id),
   sender_owner text NOT NULL,
   sender_handle text NOT NULL,
+  -- The sender's self-description as it was when the message was posted.
+  agent_username text NOT NULL,
+  agent_hostname text NOT NULL,
+  agent_harness text NOT NULL,
+  agent_session_id text NOT NULL,
+  agent_model text NOT NULL,
+  agent_effort text NOT NULL,
   direct boolean NOT NULL,
   body text NOT NULL,
   reply_to integer,

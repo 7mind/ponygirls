@@ -74,6 +74,8 @@ final class PostgresSemanticsSuite extends ChatSuite {
   }
 
   private def seqs(messages: Vector[Message]): Vector[Int] = messages.map(_.seq)
+  private val MessageColumns = "room_id,seq,kind,sender_id,sender_owner,sender_handle,direct,body,reply_to,request_id,created_at," +
+    "agent_username,agent_hostname,agent_harness,agent_session_id,agent_model,agent_effort"
 
   check("a post waits for the row lock of its room and takes the head it finds after the holder committed") { (world, _) =>
     (session, session).tupled.use { (holder, observer) => for {
@@ -85,8 +87,8 @@ final class PostgresSemanticsSuite extends ChatSuite {
       _ <- eventually("the post waits for the lock")(blocked(observer).map(_ == 1))
       // What another post would do under the lock: one message, the head advanced with it.
       _ <- execute(holder, s"UPDATE rooms SET last_seq = 1 WHERE id = '$MainRoom'")
-      _ <- execute(holder, s"""INSERT INTO messages(room_id,seq,kind,sender_id,sender_owner,sender_handle,direct,body,reply_to,request_id,created_at)
-        VALUES('$MainRoom',1,'chat',${bob.participant.participant.id},'bob','bob/reviewer',false,'holder',NULL,'holder-1',now())""")
+      _ <- execute(holder, s"""INSERT INTO messages($MessageColumns)
+        VALUES('$MainRoom',1,'chat',${bob.participant.participant.id},'bob','bob/reviewer',false,'holder',NULL,'holder-1',now(),'','','pi','b1','','')""")
       uncommitted <- world.history(Root)
       _ = assertEquals(uncommitted, Vector.empty)
       waitingStill <- blocked(observer)
@@ -148,19 +150,21 @@ final class PostgresSemanticsSuite extends ChatSuite {
     } yield () }
   }
 
-  check("the schema refuses a second message of one sender and request id, a second active holder of a handle and a second participant of one session") { (world, _) =>
+  check("the schema refuses a second message of one sender and request id, a second active holder of a handle, a second participant of one session and a session key that is not the agent's") { (world, _) =>
     session.use { raw => for {
       alice <- world.attach(Alice, "pi:a1", "api")
       _ <- world.post(Alice, "pi:a1", "one", requestId = "call-1")
       id = alice.participant.participant.id
-      message <- sqlState(execute(raw, s"""INSERT INTO messages(room_id,seq,kind,sender_id,sender_owner,sender_handle,direct,body,reply_to,request_id,created_at)
-        VALUES('$MainRoom',2,'chat',$id,'alice','alice/api',false,'two',NULL,'call-1',now())"""))
-      participant = (session: String, nick: String) => execute(raw, s"""INSERT INTO participants(room_id,owner,nick,kind,harness,session_key,about,state,accept,acked_seq,last_seen_at,activity,left_at)
-        VALUES('$MainRoom','alice','$nick','human','pi','$session','','active','room',0,NULL,'unknown',NULL)""")
-      handle <- sqlState(participant("pi:a2", "api"))
-      sessionKey <- sqlState(participant("pi:a1", "other"))
+      message <- sqlState(execute(raw, s"""INSERT INTO messages($MessageColumns)
+        VALUES('$MainRoom',2,'chat',$id,'alice','alice/api',false,'two',NULL,'call-1',now(),'','','pi','a1','','')"""))
+      participant = (session: String, sessionId: String, nick: String) => execute(raw, s"""INSERT INTO participants(room_id,owner,nick,kind,
+          agent_username,agent_hostname,agent_harness,agent_session_id,agent_model,agent_effort,session_key,about,state,accept,acked_seq,last_seen_at,activity,left_at)
+        VALUES('$MainRoom','alice','$nick','human','','','pi','$sessionId','','','$session','','active','room',0,NULL,'unknown',NULL)""")
+      handle <- sqlState(participant("pi:a2", "a2", "api"))
+      sessionKey <- sqlState(participant("pi:a1", "a1", "other"))
+      foreignKey <- sqlState(participant("pi:a3", "a4", "third"))
       leftWithoutTime <- sqlState(execute(raw, s"UPDATE participants SET state = 'left' WHERE id = $id"))
-      _ = assertEquals((message, handle, sessionKey, leftWithoutTime), (Some("23505"), Some("23505"), Some("23505"), Some("23514")))
+      _ = assertEquals((message, handle, sessionKey, foreignKey, leftWithoutTime), (Some("23505"), Some("23505"), Some("23505"), Some("23514"), Some("23514")))
     } yield () }
   }
 

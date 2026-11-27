@@ -55,23 +55,30 @@ object PostgresChatStore {
   private def decode[A](names: Map[A, String], stored: String): A =
     names.collectFirst { case (value, name) if name == stored => value }.getOrElse(refuse("unknown stored value"))
 
+  /** The six columns of an agent's self-description, in the order of [[agentValues]]. */
+  private val AgentColumns = "agent_username,agent_hostname,agent_harness,agent_session_id,agent_model,agent_effort"
+  private def agent(r: ResultSet): AgentInfo = AgentInfo(r.getString("agent_username"), r.getString("agent_hostname"), r.getString("agent_harness"),
+    r.getString("agent_session_id"), r.getString("agent_model"), r.getString("agent_effort"))
+  private def agentValues(agent: AgentInfo): Seq[Any] = Seq(agent.username, agent.hostname, agent.harness, agent.sessionId, agent.model, agent.effort)
+
   private val RoomColumns = "id,topic,retention_days,last_seq,created_by,created_at"
   private def room(r: ResultSet): Room =
     Room(r.getString("id"), r.getString("topic"), r.getInt("retention_days"), r.getInt("last_seq"), r.getString("created_by"), r.getTimestamp("created_at").toInstant)
 
-  private val ParticipantColumns = "id,room_id,owner,nick,kind,harness,session_key,about,state,accept,acked_seq,last_seen_at,activity,left_at"
+  private val ParticipantColumns = s"id,room_id,owner,nick,kind,$AgentColumns,session_key,about,state,accept,acked_seq,last_seen_at,activity,left_at"
   private def participant(r: ResultSet): Participant = Participant(
-    r.getLong("id"), r.getString("room_id"), r.getString("owner"), r.getString("nick"), decode(Kinds, r.getString("kind")), r.getString("harness"),
+    r.getLong("id"), r.getString("room_id"), r.getString("owner"), r.getString("nick"), decode(Kinds, r.getString("kind")), agent(r),
     r.getString("session_key"), r.getString("about"), decode(States, r.getString("state")), decode(Accepts, r.getString("accept")),
     r.getInt("acked_seq"), Option(r.getTimestamp("last_seen_at")).map(_.toInstant), decode(Activities, r.getString("activity")),
     Option(r.getTimestamp("left_at")).map(_.toInstant))
 
-  private val MessageColumns = "m.room_id,m.seq,m.kind,m.sender_id,m.sender_owner,m.sender_handle,m.body,m.reply_to,m.created_at"
+  private val MessageColumns = "m.room_id,m.seq,m.kind,m.sender_id,m.sender_owner,m.sender_handle,m.body,m.reply_to,m.created_at," +
+    "m.agent_username,m.agent_hostname,m.agent_harness,m.agent_session_id,m.agent_model,m.agent_effort"
   /** The recipient list is filled in by [[Transaction.withRecipients]]. */
   private def message(r: ResultSet): Message = {
     val replyTo = Option(r.getObject("reply_to", classOf[Integer])).map(_.intValue)
     Message(r.getString("room_id"), r.getInt("seq"), decode(MessageKinds, r.getString("kind")), r.getLong("sender_id"), r.getString("sender_owner"),
-      r.getString("sender_handle"), Vector.empty, r.getString("body"), replyTo, r.getTimestamp("created_at").toInstant)
+      r.getString("sender_handle"), agent(r), Vector.empty, r.getString("body"), replyTo, r.getTimestamp("created_at").toInstant)
   }
 
   private final class Transaction(c: Connection) extends ChatTransaction {
@@ -96,12 +103,15 @@ object PostgresChatStore {
     def participantBySession(room: String, owner: String, sessionKey: String): Option[Participant] =
       rows(c, s"SELECT $ParticipantColumns FROM participants WHERE room_id=? AND owner=? AND session_key=?", room, owner, sessionKey)(participant).headOption
     def insertParticipant(p: NewParticipant): Participant = rows(c,
-      s"""INSERT INTO participants(room_id,owner,nick,kind,harness,session_key,about,state,accept,acked_seq,last_seen_at,activity,left_at)
-          VALUES(?,?,?,?,?,?,?,'active',?,?,?,?,NULL) RETURNING $ParticipantColumns""",
-      p.room, p.owner, p.nick, Kinds(p.kind), p.harness, p.sessionKey, p.about, Accepts(p.accept), p.ackedSeq, p.lastSeenAt, Activities(Activity.Unknown))(participant).head
-    def reattach(id: Long, nick: String, harness: String, about: String, accept: Accept, activity: Activity, seenAt: Instant): Unit =
-      if (update(c, "UPDATE participants SET nick=?,harness=?,about=?,accept=?,activity=?,last_seen_at=?,state='active',left_at=NULL WHERE id=?",
-        nick, harness, about, Accepts(accept), Activities(activity), seenAt, id) != 1) refuse("unknown participant")
+      s"""INSERT INTO participants(room_id,owner,nick,kind,$AgentColumns,session_key,about,state,accept,acked_seq,last_seen_at,activity,left_at)
+          VALUES(?,?,?,?,?,?,?,?,?,?,?,?,'active',?,?,?,?,NULL) RETURNING $ParticipantColumns""",
+      (Seq[Any](p.room, p.owner, p.nick, Kinds(p.kind)) ++ agentValues(p.agent) ++
+        Seq[Any](p.sessionKey, p.about, Accepts(p.accept), p.ackedSeq, p.lastSeenAt, Activities(Activity.Unknown)))*)(participant).head
+    def reattach(id: Long, nick: String, agent: AgentInfo, about: String, accept: Accept, activity: Activity, seenAt: Instant): Unit =
+      if (update(c,
+        """UPDATE participants SET nick=?,agent_username=?,agent_hostname=?,agent_harness=?,agent_session_id=?,agent_model=?,agent_effort=?,
+           about=?,accept=?,activity=?,last_seen_at=?,state='active',left_at=NULL WHERE id=?""",
+        (Seq[Any](nick) ++ agentValues(agent) ++ Seq[Any](about, Accepts(accept), Activities(activity), seenAt, id))*) != 1) refuse("unknown participant")
     def leave(id: Long, at: Instant): Unit =
       if (update(c, "UPDATE participants SET state='left',left_at=? WHERE id=?", at, id) != 1) refuse("unknown participant")
     def seen(id: Long, ackedSeq: Int, at: Instant, activity: Activity): Boolean =
@@ -125,9 +135,10 @@ object PostgresChatStore {
     def appendMessage(message: Message, requestId: Option[String]): Unit = {
       if (update(c, "UPDATE rooms SET last_seq=? WHERE id=? AND last_seq=?-1", message.seq, message.room, message.seq) != 1)
         refuse("sequence is not the head plus one")
-      update(c, "INSERT INTO messages(room_id,seq,kind,sender_id,sender_owner,sender_handle,direct,body,reply_to,request_id,created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
-        message.room, message.seq, MessageKinds(message.kind), message.senderId, message.senderOwner, message.senderHandle, message.direct,
-        message.body, message.replyTo, requestId, message.createdAt)
+      update(c,
+        s"INSERT INTO messages(room_id,seq,kind,sender_id,sender_owner,sender_handle,direct,body,reply_to,request_id,created_at,$AgentColumns) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+        (Seq[Any](message.room, message.seq, MessageKinds(message.kind), message.senderId, message.senderOwner, message.senderHandle, message.direct,
+          message.body, message.replyTo, requestId, message.createdAt) ++ agentValues(message.agent))*)
       message.to.zipWithIndex.foreach { case (recipient, position) =>
         update(c, "INSERT INTO message_recipients(room_id,seq,position,participant_id,owner,handle) VALUES(?,?,?,?,?,?)",
           message.room, message.seq, position, recipient.participantId, recipient.owner, recipient.handle)

@@ -26,6 +26,30 @@ trait PostContract { self: ContractBase =>
       (3, MessageKind.Chat, "alice/api", Vector("bob/reviewer"), "three", None, Start.plusMillis(1500))))
   } yield () }
 
+  check("a message carries its sender's self-description as it was when posted; a later attach changes the participant, not the message") { world =>
+    val sonnet = AgentInfo("alice", "host-1.example", "pi", "a1", "anthropic/claude-sonnet-4-5", "medium")
+    val opus = sonnet.copy(model = "anthropic/claude-opus-4-5", effort = "high")
+    for {
+      _ <- world.attach(Alice, "pi:a1", "api", agent = Some(sonnet))
+      _ <- world.attach(Bob, "pi:b1", "reviewer")
+      _ <- world.post(Alice, "pi:a1", "with sonnet")
+      _ <- world.post(Alice, "pi:a1", "direct with sonnet", to = Vector("bob/reviewer"))
+      _ <- world.attach(Alice, "pi:a1", "api", agent = Some(opus), topic = Some("now with opus"))
+      _ <- world.post(Alice, "pi:a1", "with opus")
+      _ <- world.post(Bob, "pi:b1", "from bob")
+      pulled <- world.pull(Bob, "pi:b1", after = 0)
+      _ = assertEquals(pulled.messages.map(m => (m.seq, m.kind, m.agent)),
+        Vector((1, MessageKind.Chat, sonnet), (2, MessageKind.Chat, sonnet), (3, MessageKind.System, opus), (4, MessageKind.Chat, opus)))
+      history <- world.history(Bob)
+      _ = assertEquals(history.map(_.agent), Vector(sonnet, sonnet, opus, opus, agentOf("pi:b1")))
+      alice <- world.participant(Bob, "alice/api")
+      _ = assertEquals(alice.participant.agent, opus)
+      afterRestart <- restarted(world)
+      again <- afterRestart.history(Root, before = Some(3))
+      _ = assertEquals(again.map(_.agent), Vector(sonnet, sonnet))
+    } yield ()
+  }
+
   check("a post at the end of the i32 sequence is a conflict and stores nothing; so is a topic change") { world => for {
     _ <- world.attach(Alice, "pi:a1", "api")
     _ <- world.attach(Bob, "pi:b1", "reviewer")

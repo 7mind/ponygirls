@@ -51,13 +51,16 @@ final class Routes(val world: World, val http: Http, val lines: Ref[IO, Vector[S
   def call[A](operation: String, token: String, codec: BaboonJsonCodec[A], value: A): IO[Reply] = raw(operation, token, Wire.encode(codec, value).noSpaces)
 
   def attach(token: String, session: String, nick: String, room: String = "deploy-sync", topic: Option[String] = None, accept: api.Accept = api.Accept.Room): IO[Reply] =
-    call("attach", token, api.AttachRequest.codecJson, api.AttachRequest(room, session, "pi", nick, "", accept, topic))
+    call("attach", token, api.AttachRequest.codecJson, api.AttachRequest(room, session, Routes.agent(session), nick, "", accept, topic))
   def post(token: String, session: String, body: String, to: List[String] = Nil, requestId: String = blabber.support.Fixtures.requestId(), room: String = "deploy-sync"): IO[Reply] =
     call("post", token, api.PostRequest.codecJson, api.PostRequest(room, session, to, body, None, requestId))
   def pull(token: String, session: String, after: Int, waitMs: Int = 0, room: String = "deploy-sync"): IO[Reply] =
     call("pull", token, api.PullRequest.codecJson, api.PullRequest(room, session, after, 50, waitMs, api.Activity.Idle))
 }
 object Routes {
+  /** What the fixture's clients report for a `pi:<id>` session. */
+  def agent(session: String): api.AgentInfo = api.AgentInfo("tester", "host-1.example", "pi", session.stripPrefix("pi:"), "anthropic/claude-sonnet-4-5", "medium")
+
   def create(limits: Limits, store: ChatStore): IO[Routes] = for {
     world <- World.create(store, limits)
     lines <- Ref.of[IO, Vector[String]](Vector.empty)

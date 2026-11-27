@@ -13,12 +13,13 @@ trait AttachContract { self: ContractBase =>
     _ = assertEquals(attached.cursor, 0)
     own = attached.participant
     _ = assertEquals(own.participant.handle.text, "alice/api")
-    _ = assertEquals((own.participant.owner, own.participant.nick, own.participant.kind, own.participant.harness), ("alice", "api", ParticipantKind.Human, "pi"))
+    _ = assertEquals((own.participant.owner, own.participant.nick, own.participant.kind), ("alice", "api", ParticipantKind.Human))
+    _ = assertEquals((own.participant.sessionKey, own.participant.agent), ("pi:a1", AgentInfo("", "", "pi", "a1", "", "")))
     _ = assertEquals((own.participant.about, own.participant.accept, own.participant.ackedSeq), ("writes the API", Accept.Room, 0))
     _ = assertEquals((own.presence, own.participant.activity, own.participant.lastSeenAt), (Presence.Online, Activity.Unknown, Some(Start)))
     _ = assertEquals(attached.roster, Vector(own))
-    agent <- world.attach(Bob, "codex:b1", "reviewer", harness = "codex")
-    _ = assertEquals((agent.participant.participant.kind, agent.participant.participant.harness), (ParticipantKind.Agent, "codex"))
+    agent <- world.attach(Bob, "claude-code:b1", "reviewer")
+    _ = assertEquals((agent.participant.participant.kind, agent.participant.participant.agent.harness), (ParticipantKind.Agent, "claude-code"))
     _ = assertEquals(agent.roster.map(_.participant.handle.text), Vector("alice/api", "bob/reviewer"))
     _ = assertEquals(agent.room.createdBy, "alice")
   } yield () }
@@ -29,9 +30,8 @@ trait AttachContract { self: ContractBase =>
       world.attach(Alice, "pi:a1", "api", room = "Deploy"), world.attach(Alice, "pi:a1", "api", room = ""), world.attach(Alice, "pi:a1", "api", room = "-room"),
       world.attach(Alice, "pi:a1", "api", room = "r" * 64),
       world.attach(Alice, "pi", "api"), world.attach(Alice, "PI:a1", "api"), world.attach(Alice, "pi:a/1", "api"), world.attach(Alice, "pi:" + "s" * 129, "api"),
-      world.attach(Alice, "abcdefghijklmnopq:a1", "api"),
+      world.attach(Alice, "abcdefghijklmnopq:a1", "api"), world.attach(Alice, ":a1", "api"), world.attach(Alice, "pi:", "api"), world.attach(Alice, "pi:a:1", "api"),
       world.attach(Alice, "pi:a1", "Api"), world.attach(Alice, "pi:a1", ""), world.attach(Alice, "pi:a1", "a/b"), world.attach(Alice, "pi:a1", "n" * 33),
-      world.attach(Alice, "pi:a1", "api", harness = "Pi"), world.attach(Alice, "pi:a1", "api", harness = ""), world.attach(Alice, "pi:a1", "api", harness = "h" * 17),
       world.attach(Alice, "pi:a1", "api", about = long), world.attach(Alice, "pi:a1", "api", about = "line\nbreak"),
       world.attach(Alice, "pi:a1", "api", topic = Some(long)), world.attach(Alice, "pi:a1", "api", topic = Some("tab\there")))
     refused.traverse_(expectFault(_, FaultCode.Invalid)) *> world.service.rooms(Root).map(rooms => assertEquals(rooms, Vector.empty))
@@ -39,8 +39,10 @@ trait AttachContract { self: ContractBase =>
 
   check("attach accepts the longest identifiers and 200 characters beyond the basic plane") { world =>
     val astral = "\ud83d\udcac" * 200
-    world.attach(Alice, "abcdefghijklmnop:" + "s" * 128, "n" * 32, room = "r" * 63, about = astral, topic = Some(astral), harness = "h" * 16).map { attached =>
+    val agent = AgentInfo("u" * 64, "h" * 253, "abcdefghij-12345", "s" * 128, "m" * 200, "e" * 16)
+    world.attach(Alice, agent.sessionKey, "n" * 32, room = "r" * 63, about = astral, topic = Some(astral), agent = Some(agent)).map { attached =>
       assertEquals(attached.participant.participant.about, astral)
+      assertEquals(attached.participant.participant.agent, agent)
       assertEquals(attached.room.topic, astral)
     }
   }
@@ -58,14 +60,55 @@ trait AttachContract { self: ContractBase =>
     _ = assertEquals(back.participant.presence, Presence.Online)
   } yield () }
 
-  check("re-attach with the same session key updates nick, about, accept and harness and keeps the participant") { world => for {
-    first <- world.attach(Alice, "pi:a1", "api", about = "one")
-    _ <- world.attach(Bob, "pi:b1", "reviewer")
-    again <- world.attach(Alice, "pi:a1", "backend", about = "two", accept = Accept.Own, harness = "codex")
-    p = again.participant.participant
-    _ = assertEquals(p.id, first.participant.participant.id)
-    _ = assertEquals((p.nick, p.about, p.accept, p.harness, p.state), ("backend", "two", Accept.Own, "codex", ParticipantState.Active))
-    _ = assertEquals(again.roster.map(_.participant.handle.text), Vector("alice/backend", "bob/reviewer"))
+  check("re-attach with the same session key replaces nick, about, accept and the agent's self-description and keeps the participant") { world =>
+    val before = AgentInfo("alice", "workstation-1.example", "pi", "a1", "anthropic/claude-sonnet-4-5", "medium")
+    val after = AgentInfo("", "laptop", "pi", "a1", "openai/gpt-5.1:high@eu+1", "")
+    for {
+      first <- world.attach(Alice, "pi:a1", "api", about = "one", agent = Some(before))
+      _ = assertEquals(first.participant.participant.agent, before)
+      _ <- world.attach(Bob, "pi:b1", "reviewer")
+      again <- world.attach(Alice, "pi:a1", "backend", about = "two", accept = Accept.Own, agent = Some(after))
+      p = again.participant.participant
+      _ = assertEquals(p.id, first.participant.participant.id)
+      _ = assertEquals((p.nick, p.about, p.accept, p.agent, p.state), ("backend", "two", Accept.Own, after, ParticipantState.Active))
+      _ = assertEquals(again.roster.map(v => v.participant.handle.text -> v.participant.agent), Vector("alice/backend" -> after, "bob/reviewer" -> agentOf("pi:b1")))
+      _ <- world.detachSession(Alice, "pi:a1")
+      back <- world.attach(Alice, "pi:a1", "backend", agent = Some(before))
+      _ = assertEquals(back.participant.participant.agent, before)
+      roster <- world.service.roster(Bob, MainRoom)
+      _ = assertEquals(roster.participants.map(_.participant.agent), Vector(before, agentOf("pi:b1")))
+    } yield ()
+  }
+
+  check("an attach is invalid unless its session key is the agent's harness, a colon and its session id, and each agent value has its shape") { world =>
+    val agent = AgentInfo("alice", "host-1.example", "pi", "a1", "anthropic/claude-sonnet-4-5", "high")
+    val refused = List(
+      "pi:a2" -> agent, "codex:a1" -> agent, "pi:a1" -> agent.copy(harness = "codex"), "pi:a1" -> agent.copy(sessionId = "a2"), "pi:a1:x" -> agent.copy(sessionId = "a1:x"),
+      "Pi:a1" -> agent.copy(harness = "Pi"), ":a1" -> agent.copy(harness = ""), ("h" * 17 + ":a1") -> agent.copy(harness = "h" * 17), "pi_x:a1" -> agent.copy(harness = "pi_x"),
+      "pi:" -> agent.copy(sessionId = ""), ("pi:" + "s" * 129) -> agent.copy(sessionId = "s" * 129), "pi:a 1" -> agent.copy(sessionId = "a 1"),
+      "pi:a1" -> agent.copy(username = "u" * 65), "pi:a1" -> agent.copy(username = "al ice"), "pi:a1" -> agent.copy(username = "alice/root"),
+      "pi:a1" -> agent.copy(hostname = "h" * 254), "pi:a1" -> agent.copy(hostname = "host_1"), "pi:a1" -> agent.copy(hostname = "host name"),
+      "pi:a1" -> agent.copy(model = "m" * 201), "pi:a1" -> agent.copy(model = "model name"), "pi:a1" -> agent.copy(model = "model\nname"),
+      "pi:a1" -> agent.copy(effort = "e" * 17), "pi:a1" -> agent.copy(effort = "High"), "pi:a1" -> agent.copy(effort = "very high"))
+    for {
+      _ <- refused.traverse_((key, reported) => expectFault(world.attach(Alice, key, "api", agent = Some(reported)), FaultCode.Invalid))
+      rooms <- world.service.rooms(Root)
+      _ = assertEquals(rooms, Vector.empty)
+      accepted <- List(agent, agent.copy(username = "a.b_c@d-e"), agent.copy(hostname = ""), agent.copy(model = "a/b:c@d+e_f.g-h"), agent.copy(effort = "x-high"),
+        AgentInfo("", "", "pi", "a1", "", "")).traverse(reported => world.attach(Alice, "pi:a1", "api", agent = Some(reported)).map(_.participant.participant.agent -> reported))
+      _ = accepted.foreach((stored, reported) => assertEquals(stored, reported))
+    } yield ()
+  }
+
+  check("the agent's self-description decides nothing: a session that names another account's user and host is still its owner's") { world => for {
+    _ <- world.attach(Alice, "pi:a1", "api", accept = Accept.Own)
+    posing <- world.attach(Bob, "pi:b1", "api", agent = Some(AgentInfo("alice", "alice-host", "pi", "b1", "", "")))
+    _ = assertEquals((posing.participant.participant.owner, posing.participant.participant.handle.text), ("bob", "bob/api"))
+    posted <- world.post(Bob, "pi:b1", "from bob")
+    _ = assertEquals(posted.recipients, Vector(RecipientOutlook("alice/api", Outlook.NotAccepting)))
+    pulled <- world.pull(Alice, "pi:a1", after = 0)
+    _ = assertEquals(pulled.messages, Vector.empty)
+    _ <- expectFault(world.detachHandle(Bob, "alice/api"), FaultCode.Forbidden)
   } yield () }
 
   check("the cursor is the room head for a new participant and the acknowledged sequence for a returning one, also after a detach") { world => for {
