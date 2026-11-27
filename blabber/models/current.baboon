@@ -50,7 +50,8 @@ root data PostResult { seq: i32 createdAt: str recipients: lst[RecipientOutlook]
 // next: the cursor for the following pull; it also passes messages the caller may not see.
 root data PullRequest { room: str sessionKey: str after: i32 limit: i32 waitMs: i32 activity: Activity }
 root data PullResult { messages: lst[Message] omitted: i32 next: i32 }
-// The newest limit messages visible to the caller with a sequence below before (the room head when absent), oldest first.
+// The newest limit messages visible to the caller, oldest first: those with a sequence below before, or, when
+// before is absent, the newest ones including the room head.
 root data HistoryRequest { room: str before: opt[i32] limit: i32 }
 root data HistoryResult { messages: lst[Message] }
 root data RosterRequest { room: str }
