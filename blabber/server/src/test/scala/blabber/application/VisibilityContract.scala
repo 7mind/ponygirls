@@ -70,7 +70,7 @@ trait VisibilityContract { self: ContractBase =>
     _ <- world.attach(Alice, "pi:a2", "second")
     _ <- world.attach(Bob, "pi:b1", "reviewer")
     room <- world.post(Bob, "pi:b1", "1 bob to the room")
-    _ = assertEquals(room.recipients, Vector(RecipientOutlook("alice/api", Outlook.NotAccepting), RecipientOutlook("alice/second", Outlook.IdleNoWake)))
+    _ = assertEquals(room.recipients, Vector(RecipientOutlook("alice/api", Outlook.NotAccepting), RecipientOutlook("alice/second", Outlook.Unknown)))
     direct <- world.post(Bob, "pi:b1", "2 bob to alice/api", to = Vector("alice/api"))
     _ = assertEquals(direct.recipients, Vector(RecipientOutlook("alice/api", Outlook.NotAccepting)))
     _ <- world.attach(Bob, "pi:b1", "reviewer", topic = Some("3 is a topic of bob"))

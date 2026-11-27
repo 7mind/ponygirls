@@ -60,7 +60,7 @@ final class Http(callers: Callers, service: ChatService, connections: Connection
   private def dispatch(request: Request[IO]): (String, IO[(Response[IO], Option[Caller])]) = request match {
     case GET -> Root / "api" / "versions" => "versions" -> open(api.VersionInfo.codecJson, Wire.versions)
     case GET -> Root / "api" / "v1" / "health" => "health" -> open(api.Ack.codecJson, acknowledged)
-    case GET -> Root / "api" / "v1" / "whoami" => "whoami" -> read(request, api.Identity.codecJson)(caller => IO.pure(Wire.identity(caller)))
+    case GET -> Root / "api" / "v1" / "whoami" => "whoami" -> read(request, api.Identity.codecJson)(caller => IO.pure(Wire.identity(caller, service.limits)))
     case GET -> Root / "api" / "v1" / "rooms" =>
       "rooms" -> read(request, api.RoomsResult.codecJson)(caller => service.rooms(caller).map(rooms => api.RoomsResult(rooms.map(Wire.entry).toList)))
     case POST -> Root / "api" / "v1" / "attach" =>
@@ -132,8 +132,8 @@ object Http {
 
   /** The request header that names the contract version a client speaks. */
   val VersionHeader = "X-Blabber-Version"
-  private val Unavailable = Fault(FaultCode.Unavailable, "service unavailable", None)
-  private val VersionMismatch = Fault(FaultCode.VersionMismatch, "unsupported API version", None)
+  private val Unavailable = Fault(FaultCode.Unavailable, "service unavailable", None, None)
+  private val VersionMismatch = Fault(FaultCode.VersionMismatch, "unsupported API version", None, None)
   private val TooLarge = Fault.tooLarge("request too large")
 
   def status(code: FaultCode): Status = code match {

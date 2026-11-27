@@ -1,5 +1,6 @@
 import {type BaboonGeneratedLatest} from '../../BaboonSharedRuntime.js'
 import {BaboonCodecContext, Lazy} from '../../BaboonSharedRuntime.js'
+import {Limits, Limits_JsonCodec} from './Limits.js'
 import {VersionInfo, VersionInfo_JsonCodec} from './VersionInfo.js'
 
 export class Identity implements BaboonGeneratedLatest {
@@ -11,8 +12,9 @@ export class Identity implements BaboonGeneratedLatest {
     private readonly _actor: string;
     private readonly _admin: boolean;
     private readonly _versions: VersionInfo;
+    private readonly _limits: Limits;
 
-    constructor(userId: string, userType: string, displayName: string, tokenId: string, browser: boolean, actor: string, admin: boolean, versions: VersionInfo) {
+    constructor(userId: string, userType: string, displayName: string, tokenId: string, browser: boolean, actor: string, admin: boolean, versions: VersionInfo, limits: Limits) {
         this._userId = userId
         this._userType = userType
         this._displayName = displayName
@@ -21,6 +23,7 @@ export class Identity implements BaboonGeneratedLatest {
         this._actor = actor
         this._admin = admin
         this._versions = versions
+        this._limits = limits
     }
 
     public get userId(): string {
@@ -47,6 +50,9 @@ export class Identity implements BaboonGeneratedLatest {
     public get versions(): VersionInfo {
         return this._versions;
     }
+    public get limits(): Limits {
+        return this._limits;
+    }
 
     public toJSON(): Record<string, unknown> {
         return {
@@ -57,11 +63,12 @@ export class Identity implements BaboonGeneratedLatest {
             browser: this._browser,
             actor: this._actor,
             admin: this._admin,
-            versions: this._versions
+            versions: this._versions,
+            limits: this._limits
         };
     }
 
-    public with(overrides: {userId?: string; userType?: string; displayName?: string; tokenId?: string; browser?: boolean; actor?: string; admin?: boolean; versions?: VersionInfo}): Identity {
+    public with(overrides: {userId?: string; userType?: string; displayName?: string; tokenId?: string; browser?: boolean; actor?: string; admin?: boolean; versions?: VersionInfo; limits?: Limits}): Identity {
         return new Identity(
             'userId' in overrides ? overrides.userId! : this._userId,
             'userType' in overrides ? overrides.userType! : this._userType,
@@ -70,11 +77,12 @@ export class Identity implements BaboonGeneratedLatest {
             'browser' in overrides ? overrides.browser! : this._browser,
             'actor' in overrides ? overrides.actor! : this._actor,
             'admin' in overrides ? overrides.admin! : this._admin,
-            'versions' in overrides ? overrides.versions! : this._versions
+            'versions' in overrides ? overrides.versions! : this._versions,
+            'limits' in overrides ? overrides.limits! : this._limits
         );
     }
 
-    public static fromPlain(obj: {userId: string; userType: string; displayName: string; tokenId: string; browser: boolean; actor: string; admin: boolean; versions: VersionInfo}): Identity {
+    public static fromPlain(obj: {userId: string; userType: string; displayName: string; tokenId: string; browser: boolean; actor: string; admin: boolean; versions: VersionInfo; limits: Limits}): Identity {
         return new Identity(
             obj.userId,
             obj.userType,
@@ -83,7 +91,8 @@ export class Identity implements BaboonGeneratedLatest {
             obj.browser,
             obj.actor,
             obj.admin,
-            obj.versions
+            obj.versions,
+            obj.limits
         );
     }
 
@@ -131,6 +140,7 @@ export class Identity_JsonCodec {
             "actor": value.actor,
             "admin": value.admin,
             "versions": VersionInfo_JsonCodec.instance.encode(BaboonCodecContext.Default, value.versions),
+            "limits": Limits_JsonCodec.instance.encode(BaboonCodecContext.Default, value.limits),
         }
     }
     public decode(ctx: BaboonCodecContext, json: unknown): Identity {
@@ -148,6 +158,7 @@ export class Identity_JsonCodec {
             obj["actor"] as string,
             obj["admin"] as boolean,
             VersionInfo_JsonCodec.instance.decode(BaboonCodecContext.Default, obj["versions"]),
+            Limits_JsonCodec.instance.decode(BaboonCodecContext.Default, obj["limits"]),
         )
     }
 

@@ -5,6 +5,8 @@ export enum Activity {
     Busy = "Busy",
     Idle = "Idle",
     IdleNoWake = "IdleNoWake",
+    IdleBudgetSpent = "IdleBudgetSpent",
+    IdleHeld = "IdleHeld",
     BlockedOnUser = "BlockedOnUser"
 }
 
@@ -13,6 +15,8 @@ export const Activity_values: ReadonlyArray<Activity> = [
     Activity.Busy,
     Activity.Idle,
     Activity.IdleNoWake,
+    Activity.IdleBudgetSpent,
+    Activity.IdleHeld,
     Activity.BlockedOnUser
 ] as const;
 

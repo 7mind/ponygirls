@@ -56,7 +56,8 @@ object PostgresChatStore {
   private val States = Map(ParticipantState.Active -> "active", ParticipantState.Left -> "left")
   private val Accepts = Map(Accept.Room -> "room", Accept.Own -> "own")
   private val Activities = Map(Activity.Unknown -> "unknown", Activity.Busy -> "busy", Activity.Idle -> "idle",
-    Activity.IdleNoWake -> "idle-nowake", Activity.BlockedOnUser -> "blocked-on-user")
+    Activity.IdleNoWake -> "idle-nowake", Activity.IdleBudgetSpent -> "idle-budget-spent", Activity.IdleHeld -> "idle-held",
+    Activity.BlockedOnUser -> "blocked-on-user")
   private val MessageKinds = Map(MessageKind.Chat -> "chat", MessageKind.System -> "system")
   private val Events = Map(SystemEvent.Topic -> "topic", SystemEvent.Archived -> "archived", SystemEvent.Unarchived -> "unarchived")
   private def decode[A](names: Map[A, String], stored: String): A =
@@ -98,8 +99,9 @@ object PostgresChatStore {
   private val Visible = "(NOT m.direct OR ? OR m.sender_owner=? OR EXISTS (SELECT 1 FROM message_recipients r WHERE r.room_id=m.room_id AND r.seq=m.seq AND r.owner=?))"
   private def visible(reader: Reader): Seq[Any] = Seq(reader.othersDirect, reader.account, reader.account)
 
-  private val Outlooks = Map(Outlook.Busy -> "busy", Outlook.Idle -> "idle", Outlook.IdleNoWake -> "idle-nowake", Outlook.BlockedOnUser -> "blocked-on-user",
-    Outlook.Away -> "away", Outlook.NotAccepting -> "not-accepting", Outlook.Present -> "present")
+  private val Outlooks = Map(Outlook.Busy -> "busy", Outlook.Idle -> "idle", Outlook.IdleNoWake -> "idle-nowake", Outlook.BudgetSpent -> "budget-spent",
+    Outlook.BudgetRestored -> "budget-restored", Outlook.Held -> "held", Outlook.BlockedOnUser -> "blocked-on-user",
+    Outlook.Away -> "away", Outlook.NotAccepting -> "not-accepting", Outlook.Present -> "present", Outlook.Unknown -> "unknown")
 
   /** A message with its recipients, read by the statement that selects the message. */
   private val MessageColumns = "m.room_id,m.seq,m.kind,m.event,m.sender_owner,m.sender_id,m.sender_handle,m.sender_kind,m.body,m.reply_to,m.created_at," +

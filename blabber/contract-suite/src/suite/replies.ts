@@ -13,9 +13,9 @@ import type { Message } from "@ponygirls/blabber-api/blabber/api/Message.js";
 import { PostRequest } from "@ponygirls/blabber-api/blabber/api/PostRequest.js";
 import type { PostResult } from "@ponygirls/blabber-api/blabber/api/PostResult.js";
 import { SayRequest } from "@ponygirls/blabber-api/blabber/api/SayRequest.js";
-import { FAILURE_CODE } from "../client.ts";
+import { FAILURE_CODE, FAILURE_REASON } from "../client.ts";
 import {
-  agent, attachAgent, attachRequest, joined, never, newest, post, pullNow, refusedWith, say, type Scenario, seqs, unique,
+  agent, attachAgent, attachRequest, joined, never, newest, post, pullNow, refusedBecause, refusedWith, say, type Scenario, seqs, unique,
 } from "./world.ts";
 
 /** The text of the refusal of ruling R14. */
@@ -29,7 +29,7 @@ function replyRecipients(message: Message, replying: string): string[] {
 }
 
 async function outsideDirect(work: Promise<PostResult>): Promise<void> {
-  assert.equal((await refusedWith(FAILURE_CODE.invalid, work)).detail, REPLY_TO_DIRECT);
+  assert.equal((await refusedBecause(FAILURE_CODE.invalid, FAILURE_REASON.replyAudience, work)).detail, REPLY_TO_DIRECT);
 }
 
 export function replyCases(scenario: Scenario): void {
@@ -52,7 +52,7 @@ export function replyCases(scenario: Scenario): void {
     assert.deepEqual(seqs((await pullNow(sender, room, question.seq, 20, Activity.Idle)).messages), [reply.seq]);
     assert.ok((await newest(owner.client, room, 5)).messages.some((message) => message.seq === reply.seq));
     await bob.client.detach(new DetachRequest(room, bob.key, undefined), never);
-    await refusedWith(FAILURE_CODE.invalid, say(carol, room, recipients, "bob has left", question.seq));
+    await refusedBecause(FAILURE_CODE.invalid, FAILURE_REASON.recipientNotActive, say(carol, room, recipients, "bob has left", question.seq));
     const remaining = recipients.filter((handle) => handle !== bob.handle);
     const narrowed = await say(carol, room, remaining, "to those who remain", question.seq);
     assert.deepEqual(narrowed.recipients.map((recipient) => recipient.handle), remaining);

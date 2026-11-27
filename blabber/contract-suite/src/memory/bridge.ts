@@ -38,11 +38,11 @@ function send(response: ServerResponse, status: number, body: unknown, headers: 
 function refuse(response: ServerResponse, error: BlabberFailure): void {
   if (!isFailureCode(error.code)) throw new Error(`the service produced a code outside the contract: ${error.code}`);
   const headers: Record<string, string> = error.retryAfterMs === null ? {} : { "Retry-After": String(Math.ceil(error.retryAfterMs / MS_PER_SECOND)) };
-  send(response, FAILURE_STATUS[error.code], Failure_JsonCodec.instance.encode(CODEC_CONTEXT, new Failure(error.code, error.detail)), headers);
+  send(response, FAILURE_STATUS[error.code], Failure_JsonCodec.instance.encode(CODEC_CONTEXT, new Failure(error.code, error.detail, error.reason ?? undefined)), headers);
 }
 
 function invalid(message: string): BlabberFailure {
-  return new BlabberFailure(FAILURE_CODE.invalid, message, null, null);
+  return new BlabberFailure(FAILURE_CODE.invalid, message, null, null, null);
 }
 
 async function read(request: IncomingMessage, maxBytes: number): Promise<Buffer | null> {
@@ -108,7 +108,7 @@ async function serve<K extends Operation>(service: MemoryBlabber, operation: K, 
   const route = OPERATIONS[operation];
   const supply = (): RequestOf<K> => {
     if (route.request === null) return undefined as RequestOf<K>;
-    if (body === null) throw new BlabberFailure(FAILURE_CODE.tooLarge, "request too large", null, null);
+    if (body === null) throw new BlabberFailure(FAILURE_CODE.tooLarge, "request too large", null, null, null);
     return decode(operation, contentType, body);
   };
   return route.result.encode(CODEC_CONTEXT, await service.invoke(operation, credential, supply, signal));
@@ -128,10 +128,10 @@ export async function openHttpBridge(service: MemoryBlabber, limits: ServiceLimi
       // More than one version header is a mismatch too, whatever the values (ruling R16).
       const versions = request.headersDistinct[VERSION_HEADER.toLowerCase()];
       if (versions !== undefined && (versions.length !== 1 || versions[0] !== PROTOCOL_VERSION)) {
-        throw new BlabberFailure(FAILURE_CODE.versionMismatch, `this server speaks ${PROTOCOL_VERSION}`, null, null);
+        throw new BlabberFailure(FAILURE_CODE.versionMismatch, `this server speaks ${PROTOCOL_VERSION}`, null, null, null);
       }
       const operation = routeOf(request.method, path ?? "");
-      if (operation === undefined) throw new BlabberFailure(FAILURE_CODE.notFound, "unknown operation", null, null);
+      if (operation === undefined) throw new BlabberFailure(FAILURE_CODE.notFound, "unknown operation", null, null, null);
       if (query !== undefined) throw invalid("query parameters are not supported");
       send(response, 200, await serve(service, operation, credentialOf(request), single(request, "Content-Type"), body, gone.signal), {});
     } catch (error) {
