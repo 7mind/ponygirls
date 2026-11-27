@@ -1,8 +1,7 @@
 package blabber.http
 
 import blabber.api
-import blabber.auth.Actor
-import blabber.domain.{AccountType, Caller, CredentialKind, FaultReason, Limits, Message, Syntax}
+import blabber.domain.{FaultReason, Limits, Message, Syntax}
 import blabber.storage.{ChatStore, ChatTransaction, MemoryChatStore}
 import blabber.support.{ChatSuite, Fixtures, ForwardingTransaction}
 import cats.effect.IO
@@ -40,13 +39,13 @@ final class HttpSuite extends ChatSuite {
   check("whoami describes the account and the credential of the token; a token of an administrator's account is no administrator") { routes => for {
     alice <- routes.get("/api/v1/whoami", Some(Accounts.Alice))
     _ = assertEquals(alice.status, 200)
-    _ = assertEquals(alice.as(api.Identity.codecJson), api.Identity("alice", "human", "Alice", "alice", false, Actor.of("alice"), false,
+    _ = assertEquals(alice.as(api.Identity.codecJson), api.Identity("alice", "human", "Alice", "alice", false, ponygirls.auth.AccountJson.actor("alice"), false,
       api.VersionInfo("0.2.0", "0.2.0", List("0.2.0")), Wire.limits(Fixtures.limits)))
-    bob <- routes.get("/api/v1/whoami", Some(Accounts.Bob))
+    ci <- routes.get("/api/v1/whoami", Some(Accounts.Ci))
     root <- routes.get("/api/v1/whoami", Some(Accounts.Root))
-    _ = assertEquals((bob.as(api.Identity.codecJson).userType, root.as(api.Identity.codecJson).admin, root.as(api.Identity.codecJson).browser), ("agent", false, false))
+    _ = assertEquals((ci.as(api.Identity.codecJson).userType, root.as(api.Identity.codecJson).admin, root.as(api.Identity.codecJson).browser), ("agent", false, false))
     // The rule of the shared account code: SHA-256 of "account-actor-v1:" and the id.
-    _ = assertEquals(Actor.of("alice"), java.util.HexFormat.of().formatHex(java.security.MessageDigest.getInstance("SHA-256").digest("account-actor-v1:alice".getBytes("UTF-8"))))
+    _ = assertEquals(ponygirls.auth.AccountJson.actor("alice"), java.util.HexFormat.of().formatHex(java.security.MessageDigest.getInstance("SHA-256").digest("account-actor-v1:alice".getBytes("UTF-8"))))
   } yield () }
 
   /** Every member a distinct value, so that a member reported from another one cannot pass. */
@@ -82,7 +81,7 @@ final class HttpSuite extends ChatSuite {
       _ = replies.foreach(reply => assertEquals(assertFailure(reply, 401, "unauthorized").message, "invalid credentials"))
       twice <- routes.send(routes.request(Method.GET, "/api/v1/whoami", Some(Accounts.Alice), None).putHeaders(Header.Raw(CIString("Authorization"), "Bearer " + Accounts.Alice)))
       _ = assertEquals(twice.status, 200)
-      two <- routes.send(routes.request(Method.GET, "/api/v1/whoami", None, None).withHeaders(
+      two <- routes.send(routes.request(Method.GET, "/api/v1/whoami", None, None).withHeaders(Header.Raw(CIString("Host"), Accounts.Host),
         Header.Raw(CIString("Authorization"), "Bearer " + Accounts.Alice), Header.Raw(CIString("Authorization"), "Bearer " + Accounts.Bob)))
       _ = assertFailure(two, 401, "unauthorized")
       rooms <- routes.world.service.rooms(Fixtures.Root)
@@ -195,7 +194,9 @@ final class HttpSuite extends ChatSuite {
 
   check("a person over the wire: join, say, read-mark, rooms, roster and history; a person's read position is sent to nobody") { routes => for {
     me <- routes.browserGet("/api/v1/whoami", "alice").map(_.as(api.Identity.codecJson))
-    _ = assertEquals(me, api.Identity("alice", "human", "Alice", "session-alice", true, Actor.of("alice"), false, Wire.versions, Wire.limits(Fixtures.limits)))
+    session <- routes.session("alice")
+    _ = assert(session.credentialId.matches("session-[0-9a-f-]{36}"), session.credentialId)
+    _ = assertEquals(me, api.Identity("alice", "human", "Alice", session.credentialId, true, ponygirls.auth.AccountJson.actor("alice"), false, Wire.versions, Wire.limits(Fixtures.limits)))
     root <- routes.browserGet("/api/v1/whoami", "root").map(_.as(api.Identity.codecJson))
     _ = assertEquals((root.admin, root.browser), (true, true))
     joined <- routes.browser("join", "alice", api.JoinRequest.codecJson, api.JoinRequest("deploy-sync", "in person", None)).map(_.as(api.JoinResult.codecJson))
@@ -242,7 +243,8 @@ final class HttpSuite extends ChatSuite {
     notAdmin <- routes.browser("archive", "alice", api.ArchiveRequest.codecJson, api.ArchiveRequest("deploy-sync", true))
     _ = assertFailure(notAdmin, 403, "forbidden")
     lines <- routes.lines.get
-    _ = assert(lines.exists(line => line.contains("\"route\":\"archive\"") && line.contains("\"tokenId\":\"session-root\"")), lines.mkString("\n"))
+    root <- routes.session("root")
+    _ = assert(lines.exists(line => line.contains("\"route\":\"archive\"") && line.contains(s"\"tokenId\":\"${root.credentialId}\"")), lines.mkString("\n"))
   } yield () }
 
   check("malformed and unknown input is invalid") { routes =>
@@ -279,9 +281,11 @@ final class HttpSuite extends ChatSuite {
       _ = assertEquals(assertFailure(query, 400, "invalid").message, "query parameters are not supported")
       unknown <- List(routes.get("/api/v1/nothing", Some(Accounts.Alice)), routes.get("/api/v1/attach", Some(Accounts.Alice)), routes.raw("rooms", Accounts.Alice, "{}"),
         routes.get("/", None), routes.get("/api/v2/health", None), routes.raw("live", Accounts.Alice, "{}"),
-        routes.get("/api/v1/search", Some(Accounts.Alice)), routes.raw("capabilities", Accounts.Alice, "{}"),
-        routes.send(routes.request(Method.POST, "/api/account/v1/login", None, Some("{}"))), routes.get("/api/account/v1", None)).sequence
+        routes.get("/api/v1/search", Some(Accounts.Alice)), routes.raw("capabilities", Accounts.Alice, "{}")).sequence
       _ = unknown.foreach(reply => assertEquals(assertFailure(reply, 404, "not-found").message, "unknown operation"))
+      // The account plane answers its own paths in the account protocol's form, a path it does not know as not-found.
+      account <- routes.account(Method.GET, "/nothing", None, None)
+      _ = assertEquals((account.status, account.body), (404, """{"error":{"code":"not-found","message":"not found"}}"""))
     } yield ()
   }
 
@@ -382,20 +386,27 @@ final class HttpSuite extends ChatSuite {
     } yield ()
   }
 
-  check("search checks the caller's standing again through the Callers port before it reads the page") { routes =>
+  check("search reads the page as the caller is after its body: an administrator demoted and a session ended while the body arrived decide it") { routes =>
     val request = api.SearchRequest("kestrel", api.SearchMode.Lexical, Some("deploy-sync"), None, None, false, true, 0, 10)
+    /** The search of `session`, whose body arrives only after `meanwhile` ran: after the request was admitted. */
+    def searched(session: Session, value: api.SearchRequest, meanwhile: IO[Unit]): IO[Reply] = {
+      val bytes = Wire.encode(api.SearchRequest.codecJson, value).noSpaces.getBytes("UTF-8")
+      routes.send(routes.asBrowser(routes.request(Method.POST, "/api/v1/search", None, Some("")), session)
+        .withBodyStream(Stream.eval(meanwhile).drain ++ Stream.emits(bytes.toSeq)))
+    }
     for {
       _ <- routes.attach(Accounts.Alice, "pi:a1", "api")
       _ <- routes.post(Accounts.Alice, "pi:a1", "harbour kestrel")
       _ <- routes.browser("join", "alice", api.JoinRequest.codecJson, api.JoinRequest("deploy-sync", "", None))
-      served <- routes.browser("search", "root", api.SearchRequest.codecJson, request)
+      root <- routes.session("root")
+      alice <- routes.session("alice")
+      served <- searched(root, request, IO.unit)
       _ = assertEquals((served.status, served.as(api.SearchResult.codecJson).total), (200, 1L), served.body)
-      // The administrator demoted, and alice's session ended, after the request was admitted.
-      _ <- routes.rechecked.set(Map("session-root" -> Some(Caller("root", AccountType.Human, "Root", CredentialKind.BrowserSession, "session-root", accountAdministrator = false)),
-        "session-alice" -> None))
-      demoted <- routes.browser("search", "root", api.SearchRequest.codecJson, request)
+      demotion = routes.reload(Accounts.config(Accounts.users.map(user => if (user.id == "root") user.copy(admin = false) else user))).map(r => assert(r.isRight))
+      demoted <- searched(root, request, demotion)
       _ = assertFailure(demoted, 404, "not-found")
-      revoked <- routes.browser("search", "alice", api.SearchRequest.codecJson, request.copy(othersDirect = false))
+      signOut = routes.account(Method.POST, "/logout", Some(alice.cookie), Some(Json.obj()), Routes.ActorHeader -> alice.actor).map(reply => assertEquals(reply.status, 200))
+      revoked <- searched(alice, request.copy(othersDirect = false), signOut)
       _ = assertFailure(revoked, 401, "unauthorized")
     } yield ()
   }

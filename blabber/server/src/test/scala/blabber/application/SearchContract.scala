@@ -8,7 +8,7 @@ import blabber.support.SearchScenario.*
 import cats.effect.IO
 import cats.syntax.all.*
 import java.util.concurrent.atomic.AtomicBoolean
-import ponygirls.retrieval.{CandidatePolicy, CountScope, RetrievalMode, UnavailableReason}
+import ponygirls.retrieval.{CountScope, RetrievalMode, UnavailableReason}
 import scala.concurrent.duration.*
 
 /** Search on both stores, by words: the in-memory store has no embedding profile, as a server without an endpoint. What
@@ -197,9 +197,8 @@ trait SearchContract { self: ContractBase =>
     } yield ()
   }
 
-  test(s"the configured answer off: nothing is indexed and nobody finds a message, history shows it [${label}]") {
-    run(fresh(SearchSetup(blabber.retrieval.IndexingPreferences.configured(defaultEnabled = false), None, CandidatePolicy.candidatesPerLeg, Projection),
-      othersDirectAllowed = true) { world => for {
+  test(s"the configured answer off: nobody finds or counts a message, also after the projection at start; history shows it [${label}]") {
+    run(freshIndexing(ponygirls.auth.IndexingPolicy(defaultEnabled = false, allowOptIn = false, allowOptOut = false)) { world => for {
       _ <- world.attach(Alice, "pi:a1", "api")
       _ <- world.attach(Bob, "pi:b1", "reviewer")
       _ <- world.post(Bob, "pi:b1", "harbour room of bob")

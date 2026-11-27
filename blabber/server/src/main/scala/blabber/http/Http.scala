@@ -3,7 +3,7 @@ package blabber.http
 import baboon.runtime.shared.BaboonJsonCodec
 import blabber.api
 import blabber.application.{ChatService, SearchService}
-import blabber.domain.{Caller, CredentialKind, Fault, FaultCode, Limits}
+import blabber.domain.{Caller, Fault, FaultCode, Limits}
 import cats.effect.{Deferred, IO}
 import cats.syntax.all.*
 import fs2.Stream
@@ -12,20 +12,23 @@ import org.http4s.*
 import org.http4s.dsl.io.*
 import org.http4s.server.websocket.WebSocketBuilder2
 import org.typelevel.ci.CIString
+import ponygirls.auth.http4s.AccountPlane
 import scala.concurrent.duration.*
 
-/** Transport: the version header, credentials, bounded decoding, status codes and the access log. Every rule lives in
-  * [[ChatService]], including which credential kind an operation needs. `log` receives one line per request and one per
-  * unexpected failure; neither carries a credential, a message body or exception text. A pull ends when its client
-  * closes the connection ([[Connections]]). The live socket's frames and checks are the [[LiveHub]]'s; `sessions` is
-  * what the socket asks the account system. */
-final class Http(callers: Callers, sessions: LiveSessions, service: ChatService, search: SearchService, hub: LiveHub, connections: Connections,
-  maxRequestBytes: Int, log: String => IO[Unit]) {
+/** Transport: the version header, credentials, bounded decoding, status codes and the access log. Every rule of the
+  * chat lives in [[ChatService]]. Each route admits its caller through `callers` before its body with the kind of
+  * credential it serves ([[Admission]]), checks it again after the body and after every wait, and renews a browser
+  * session's cookie on its answer. `log` receives one line per request and one per unexpected failure; neither carries a
+  * credential, a message body or exception text. A pull ends when its client closes the connection ([[Connections]]).
+  * The live socket's frames and checks are the [[LiveHub]]'s; `sessions` is what the upgrade asks the account system.
+  * `accounts`: every request under `/api/account/` (the shared account plane), which labels a response with its caller
+  * through [[Http.labelled]]. */
+final class Http(callers: Callers, sessions: LiveSessions, accounts: PartialFunction[Request[IO], IO[Response[IO]]], service: ChatService,
+  search: SearchService, hub: LiveHub, connections: Connections, maxRequestBytes: Int, log: String => IO[Unit]) {
   import Http.*
 
   private def all(request: Request[IO], name: String): Vector[String] = request.headers.headers.filter(_.name == CIString(name)).map(_.value).toVector
-  private def json(status: Status, value: Json): Response[IO] = Response[IO](status).withEntity(value.noSpaces)
-    .putHeaders(Header.Raw(CIString("Content-Type"), "application/json"), Header.Raw(CIString("Cache-Control"), "no-store"))
+  private def json(status: Status, value: Json): Response[IO] = Http.json(status, value)
   private def ok[A](codec: BaboonJsonCodec[A], value: A): Response[IO] = json(Status.Ok, Wire.encode(codec, value))
 
   private def failure(route: String, error: Throwable): IO[Response[IO]] = {
@@ -58,7 +61,7 @@ final class Http(callers: Callers, sessions: LiveSessions, service: ChatService,
     if (all(request, "Sec-WebSocket-Version") != Vector(WebSocketVersion) || !key) throw InvalidHandshake
   }
   /** The version, then the caller, before a byte of the body is read. */
-  private def admitted(request: Request[IO]): IO[Caller] = IO(version(request)) *> callers.identify(request)
+  private def admitted(request: Request[IO], admission: Admission): IO[Admitted] = IO(version(request)) *> callers.admit(request, admission)
   /** `bound`: the largest body of the route. */
   private def body[A](request: Request[IO], codec: BaboonJsonCodec[A], bound: Int): IO[A] = IO {
     if (request.uri.query.nonEmpty) throw Fault.invalid("query parameters are not supported")
@@ -68,82 +71,99 @@ final class Http(callers: Callers, sessions: LiveSessions, service: ChatService,
     if (bytes.length > bound) throw TooLarge
     Wire.decode(codec, Wire.parse(bytes, bound))
   }
-  private def call[A, B](request: Request[IO], input: BaboonJsonCodec[A], output: BaboonJsonCodec[B])(handler: (Caller, A) => IO[B]): IO[(Response[IO], Option[Caller])] =
-    callWithin(request, input, output, maxRequestBytes)(handler)
-  private def callWithin[A, B](request: Request[IO], input: BaboonJsonCodec[A], output: BaboonJsonCodec[B], bound: Int)(handler: (Caller, A) => IO[B]): IO[(Response[IO], Option[Caller])] =
-    admitted(request).flatMap(caller => body(request, input, bound).flatMap(handler(caller, _)).map(result => (ok(output, result), Some(caller))))
-  private def read[B](request: Request[IO], output: BaboonJsonCodec[B])(handler: Caller => IO[B]): IO[(Response[IO], Option[Caller])] =
-    admitted(request).flatMap(caller => handler(caller).map(result => (ok(output, result), Some(caller))))
-  private def open[B](output: BaboonJsonCodec[B], value: B): IO[(Response[IO], Option[Caller])] = IO.pure((ok(output, value), None))
+  /** The answer of a request that succeeded: rendered for the caller checked last, whose browser session's cookie it renews. */
+  private def answered[B](output: BaboonJsonCodec[B], result: B, current: Admitted): (Response[IO], Option[Http.Label]) =
+    (callers.delivered(ok(output, result), current), Some(Http.Label(current.caller.accountId, current.caller.credentialId)))
+  private def call[A, B](request: Request[IO], admission: Admission, input: BaboonJsonCodec[A], output: BaboonJsonCodec[B])(handler: (Admitted, A) => IO[B]): IO[(Response[IO], Option[Http.Label])] =
+    callWithin(request, admission, input, output, maxRequestBytes)(handler)
+  /** Admitted before the body, checked again after it: the handler runs for the caller as it is then. */
+  private def callWithin[A, B](request: Request[IO], admission: Admission, input: BaboonJsonCodec[A], output: BaboonJsonCodec[B], bound: Int)(handler: (Admitted, A) => IO[B]): IO[(Response[IO], Option[Http.Label])] =
+    admitted(request, admission).flatMap(first => body(request, input, bound).flatMap(value => callers.recheck(request, admission, first).flatMap(current =>
+      handler(current, value).map(answered(output, _, current)))))
+  private def read[B](request: Request[IO], admission: Admission, output: BaboonJsonCodec[B])(handler: Caller => IO[B]): IO[(Response[IO], Option[Http.Label])] =
+    admitted(request, admission).flatMap(current => handler(current.caller).map(answered(output, _, current)))
+  private def open[B](output: BaboonJsonCodec[B], value: B): IO[(Response[IO], Option[Http.Label])] = IO.pure((ok(output, value), None))
   private val acknowledged = api.Ack(true)
 
   /** The live socket (design 7.2), for a browser session only: a bearer caller is refused before the upgrade. A request
     * without a valid credential is upgraded and closed with [[LiveHub.SignedOut]], so that a browser can tell "signed
     * out" from "server down". Both need exactly one `Origin`, the service's own, and a valid handshake. */
-  private def live(request: Request[IO], ws: WebSocketBuilder2[IO]): IO[(Response[IO], Option[Caller])] =
-    IO(version(request)) *> callers.identify(request).map(Option(_)).recover { case fault: Fault if fault.code == FaultCode.Unauthorized => None }.flatMap { caller =>
+  private def live(request: Request[IO], ws: WebSocketBuilder2[IO]): IO[(Response[IO], Option[Http.Label])] =
+    admitted(request, Admission.Live).map(Option(_)).recover { case fault: Fault if fault.code == FaultCode.Unauthorized => None }.flatMap { admitted =>
+      val caller = admitted.map(_.caller)
       IO {
-        if (caller.exists(_.credential != CredentialKind.BrowserSession)) throw NeedsBrowser
         val origins = all(request, "Origin")
         if (origins.size != 1 || !sessions.allowsOrigin(origins.head)) throw LiveOrigin
         handshake(request)
       } *> {
         // The socket sees every frame as it arrived: a fragment is refused when it arrives, never joined.
         val upgrade = ws.withFilterPingPongs(false).withDefragment(false).withHeaders(Headers(Header.Raw(CIString("Cache-Control"), "no-store")))
-        caller match {
+        admitted match {
           case None => upgrade.build(Stream.emit(LiveHub.closeFrame(LiveHub.SignedOut)), _.drain)
           case Some(browser) => Deferred[IO, Option[LiveSocket]].flatMap { opened =>
+            // The socket's standing is the upgrade's credential checked again: empty once it no longer authenticates the same
+            // account and session (any refusal), a failure (an outage) otherwise.
+            val standing = callers.recheck(request, Admission.Live, browser).map(now => Option(Standing(now.caller.administrator))).recover {
+              case fault: Fault if fault.code != FaultCode.Unavailable => None
+            }
             // The socket is registered for as long as its frames are sent, which ends with its close frame or the connection.
-            val send = Stream.resource(hub.register(browser)).flatMap {
+            val send = Stream.resource(hub.register(browser.caller, standing)).flatMap {
               case None => Stream.eval(opened.complete(None)).drain ++ Stream.emit(LiveHub.closeFrame(LiveHub.TryLater))
               case Some(socket) => Stream.eval(opened.complete(Some(socket))).drain ++ socket.frames.concurrently(Stream.eval(socket.heartbeat))
             }
             upgrade.withOnClose(opened.complete(None).void).build(send, _.evalMap(frame => opened.get.flatMap(_.traverse_(_.receive(frame)))))
           }
         }
-      }.map(response => (response.withAttribute(Upgrade, ()), caller))
+      }.map(response => (response.withAttribute(Upgrade, ()), caller.map(c => Http.Label(c.accountId, c.credentialId))))
     }
 
-  private def dispatch(request: Request[IO], ws: WebSocketBuilder2[IO]): (String, IO[(Response[IO], Option[Caller])]) = request match {
+  private def dispatch(request: Request[IO], ws: WebSocketBuilder2[IO]): (String, IO[(Response[IO], Option[Http.Label])]) = request match {
     case GET -> Root / "api" / "versions" => "versions" -> open(api.VersionInfo.codecJson, Wire.versions)
     case GET -> Root / "api" / "v1" / "health" => "health" -> open(api.Ack.codecJson, acknowledged)
-    case GET -> Root / "api" / "v1" / "whoami" => "whoami" -> read(request, api.Identity.codecJson)(caller => IO.pure(Wire.identity(caller, service.limits)))
+    case GET -> Root / "api" / "v1" / "whoami" => "whoami" -> read(request, Admission.Identity, api.Identity.codecJson)(caller => IO.pure(Wire.identity(caller, service.limits)))
     case GET -> Root / "api" / "v1" / "live" => "live" -> live(request, ws)
     case GET -> Root / "api" / "v1" / "rooms" =>
-      "rooms" -> read(request, api.RoomsResult.codecJson)(caller => service.rooms(caller).map(rooms => api.RoomsResult(rooms.map(Wire.entry).toList)))
+      "rooms" -> read(request, Admission.EitherRead, api.RoomsResult.codecJson)(caller => service.rooms(caller).map(rooms => api.RoomsResult(rooms.map(Wire.entry).toList)))
     case POST -> Root / "api" / "v1" / "attach" =>
-      "attach" -> call(request, api.AttachRequest.codecJson, api.AttachResult.codecJson)((caller, input) => service.attach(caller, Wire.attach(input)).map(Wire.attached))
+      "attach" -> call(request, Admission.Bearer, api.AttachRequest.codecJson, api.AttachResult.codecJson)((caller, input) => service.attach(caller.caller, Wire.attach(input)).map(Wire.attached))
     case POST -> Root / "api" / "v1" / "detach" =>
-      "detach" -> call(request, api.DetachRequest.codecJson, api.Ack.codecJson)((caller, input) => service.detach(caller, Wire.detach(input)).as(acknowledged))
+      "detach" -> call(request, Admission.Either, api.DetachRequest.codecJson, api.Ack.codecJson)((caller, input) => service.detach(caller.caller, Wire.detach(input)).as(acknowledged))
     case POST -> Root / "api" / "v1" / "post" =>
-      "post" -> call(request, api.PostRequest.codecJson, api.PostResult.codecJson)((caller, input) => service.post(caller, Wire.post(input)).map(Wire.posted))
+      "post" -> call(request, Admission.Bearer, api.PostRequest.codecJson, api.PostResult.codecJson)((caller, input) => service.post(caller.caller, Wire.post(input)).map(Wire.posted))
     case POST -> Root / "api" / "v1" / "pull" =>
-      "pull" -> call(request, api.PullRequest.codecJson, api.PullResult.codecJson)((caller, input) =>
-        // The loser is cancelled: a pull whose client is gone leaves no waiter behind.
-        IO.race(connections.closed(request), service.pull(caller, Wire.pull(input))).flatMap(_.fold(_ => IO.raiseError(ClientClosed), pulled => IO.pure(Wire.pulled(pulled)))))
+      "pull" -> admitted(request, Admission.Bearer).flatMap(first => body(request, api.PullRequest.codecJson, maxRequestBytes).flatMap { input =>
+        val standing = callers.recheck(request, Admission.Bearer, first)
+        // The loser is cancelled: a pull whose client is gone leaves no waiter behind. The credential is checked after the
+        // body, after every wake and once more before the answer is written (design 4.7).
+        standing.flatMap(current => IO.race(connections.closed(request), service.pull(current.caller, Wire.pull(input), standing.void)))
+          .flatMap(_.fold(_ => IO.raiseError(ClientClosed), pulled => standing.map(answered(api.PullResult.codecJson, Wire.pulled(pulled), _))))
+      })
     case POST -> Root / "api" / "v1" / "history" =>
-      "history" -> call(request, api.HistoryRequest.codecJson, api.HistoryResult.codecJson)((caller, input) => service.history(caller, Wire.history(input)).map(Wire.historyResult))
+      "history" -> call(request, Admission.Either, api.HistoryRequest.codecJson, api.HistoryResult.codecJson)((caller, input) => service.history(caller.caller, Wire.history(input)).map(Wire.historyResult))
     case POST -> Root / "api" / "v1" / "roster" =>
-      "roster" -> call(request, api.RosterRequest.codecJson, api.RosterResult.codecJson)((caller, input) => service.roster(caller, input.room).map(Wire.roster))
+      "roster" -> call(request, Admission.Either, api.RosterRequest.codecJson, api.RosterResult.codecJson)((caller, input) => service.roster(caller.caller, input.room).map(Wire.roster))
     case POST -> Root / "api" / "v1" / "join" =>
-      "join" -> call(request, api.JoinRequest.codecJson, api.JoinResult.codecJson)((caller, input) => service.join(caller, Wire.join(input)).map(Wire.joined))
+      "join" -> call(request, Admission.Person, api.JoinRequest.codecJson, api.JoinResult.codecJson)((caller, input) => service.join(caller.caller, Wire.join(input)).map(Wire.joined))
     case POST -> Root / "api" / "v1" / "leave" =>
-      "leave" -> call(request, api.LeaveRequest.codecJson, api.Ack.codecJson)((caller, input) => service.leave(caller, input.room).as(acknowledged))
+      "leave" -> call(request, Admission.Person, api.LeaveRequest.codecJson, api.Ack.codecJson)((caller, input) => service.leave(caller.caller, input.room).as(acknowledged))
     case POST -> Root / "api" / "v1" / "say" =>
-      "say" -> call(request, api.SayRequest.codecJson, api.PostResult.codecJson)((caller, input) => service.say(caller, Wire.say(input)).map(Wire.posted))
+      "say" -> call(request, Admission.Person, api.SayRequest.codecJson, api.PostResult.codecJson)((caller, input) => service.say(caller.caller, Wire.say(input)).map(Wire.posted))
     case POST -> Root / "api" / "v1" / "read-mark" =>
-      "read-mark" -> call(request, api.MarkReadRequest.codecJson, api.MarkReadResult.codecJson)((caller, input) =>
-        service.markRead(caller, Wire.markRead(input)).map(api.MarkReadResult(input.room, _)))
+      "read-mark" -> call(request, Admission.Person, api.MarkReadRequest.codecJson, api.MarkReadResult.codecJson)((caller, input) =>
+        service.markRead(caller.caller, Wire.markRead(input)).map(api.MarkReadResult(input.room, _)))
     case POST -> Root / "api" / "v1" / "archive" =>
-      "archive" -> call(request, api.ArchiveRequest.codecJson, api.ArchiveResult.codecJson)((caller, input) =>
-        service.archive(caller, Wire.archive(input)).map(room => api.ArchiveResult(Wire.room(room))))
+      "archive" -> call(request, Admission.Person, api.ArchiveRequest.codecJson, api.ArchiveResult.codecJson)((caller, input) =>
+        service.archive(caller.caller, Wire.archive(input)).map(room => api.ArchiveResult(Wire.room(room))))
     // Both credential kinds (owner decision Q208); the scope follows the account, for a token as for a browser session.
     case POST -> Root / "api" / "v1" / "search" =>
-      "search" -> callWithin(request, api.SearchRequest.codecJson, api.SearchResult.codecJson, SearchRequestBytes)((caller, input) =>
-        search.search(caller, Wire.search(input), callers.recheck(request, caller)).map(Wire.searchResult))
+      "search" -> callWithin(request, Admission.Either, api.SearchRequest.codecJson, api.SearchResult.codecJson, SearchRequestBytes)((caller, input) =>
+        search.search(caller.caller, Wire.search(input), callers.recheck(request, Admission.Either, caller).map(_.caller)).map(Wire.searchResult))
     case GET -> Root / "api" / "v1" / "capabilities" =>
-      "capabilities" -> read(request, api.SearchCapabilities.codecJson)(_ => IO.pure(Wire.capabilities(search.capabilities)))
-    // The account routes come with a later stage: until then they are unknown.
+      "capabilities" -> read(request, Admission.EitherRead, api.SearchCapabilities.codecJson)(_ => IO.pure(Wire.capabilities(search.capabilities)))
+    // The shared account plane answers every request under /api/account/ with the account protocol's bodies.
+    case _ if accounts.isDefinedAt(request) =>
+      AccountPlane.label(request.method, request.uri.path.renderString).getOrElse("account") ->
+        accounts(request).map(response => (response, response.attributes.lookup(Http.Labelled)))
     case _ => "unknown" -> IO.raiseError(Fault.notFound("unknown operation"))
   }
 
@@ -163,7 +183,7 @@ final class Http(callers: Callers, sessions: LiveSessions, service: ChatService,
             "route" -> Json.fromString(route),
             "status" -> Json.fromInt(status.code),
             "durationMs" -> Json.fromLong((end - start).toMillis)
-          ).deepMerge(caller.fold(Json.obj())(c => Json.obj("userId" -> Json.fromString(c.accountId), "tokenId" -> Json.fromString(c.credentialId))))
+          ).deepMerge(caller.fold(Json.obj())(c => Json.obj("userId" -> Json.fromString(c.account), "tokenId" -> Json.fromString(c.credential))))
           log(event.noSpaces).as(response)
         }
       }
@@ -172,6 +192,14 @@ final class Http(callers: Callers, sessions: LiveSessions, service: ChatService,
 }
 
 object Http {
+  /** A JSON answer: its content type and the service's caching rule. */
+  def json(status: Status, value: Json): Response[IO] = Response[IO](status).withEntity(value.noSpaces)
+    .putHeaders(Header.Raw(CIString("Content-Type"), "application/json"), Header.Raw(CIString("Cache-Control"), "no-store"))
+  /** What the request log names of a request that succeeded: its account and the id of its credential. */
+  final case class Label(account: String, credential: String)
+  private val Labelled: org.typelevel.vault.Key[Label] = org.typelevel.vault.Key.newKey[cats.effect.SyncIO, Label].unsafeRunSync()
+  /** An account-plane response labelled with the account and credential checked last before its delivery. */
+  def labelled(response: Response[IO], account: String, credential: String): Response[IO] = response.withAttribute(Labelled, Label(account, credential))
   /** How long a declared body may take to arrive. */
   val BodyReadTimeout: FiniteDuration = 30.seconds
   /** The largest request: a post. JSON may spell each byte of the message body as a six-character escape; each
@@ -199,7 +227,6 @@ object Http {
   private val TooLarge = Fault.tooLarge("request too large")
   /** Marks the response of an upgrade, whose status the listener writes. */
   private val Upgrade: org.typelevel.vault.Key[Unit] = org.typelevel.vault.Key.newKey[cats.effect.SyncIO, Unit].unsafeRunSync()
-  private val NeedsBrowser = Fault.forbidden("this operation needs a browser session")
   private val LiveOrigin = Fault.forbidden("the live socket needs the service's own origin")
   private val UpgradeRequired = Fault.invalid("websocket upgrade required")
   private val InvalidHandshake = Fault.invalid("invalid websocket handshake")

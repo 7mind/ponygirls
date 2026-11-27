@@ -18,8 +18,8 @@ enum FaultCode(val wire: String) {
 }
 
 /** The stable reasons of the wire contract (ruling R27): what a client must tell apart among refusals of one code. A
-  * reason is set only where the caller may learn the fact behind it. `actor-mismatch` belongs to browser sessions over
-  * HTTP, which the account unit builds. */
+  * reason is set only where the caller may learn the fact behind it. `actor-mismatch`: a browser session's request whose
+  * `X-Account-Actor` names another account (the callers of the account layer). */
 enum FaultReason(val wire: String) {
   case DuplicateBody extends FaultReason("duplicate-body")
   case RoomArchived extends FaultReason("room-archived")
@@ -28,6 +28,7 @@ enum FaultReason(val wire: String) {
   case SequenceExhausted extends FaultReason("sequence-exhausted")
   case ReplyAudience extends FaultReason("reply-audience")
   case RecipientNotActive extends FaultReason("recipient-not-active")
+  case ActorMismatch extends FaultReason("actor-mismatch")
 }
 
 /** A refusal the caller is told about. `message` is a fixed text, possibly with validated domain values (handles,

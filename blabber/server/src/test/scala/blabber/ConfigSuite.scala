@@ -1,12 +1,13 @@
 package blabber
 
-import blabber.auth.TokenConfig
-import blabber.domain.{AccountType, ConfigFault, Limits, LiveLimits}
+import blabber.domain.{ConfigFault, Limits, LiveLimits}
 import blabber.http.Http
 import io.circe.Json
 import io.circe.parser.parse
 import java.io.{ByteArrayOutputStream, PrintStream}
 import java.nio.file.{Files, Path}
+import ponygirls.auth.IndexingPolicy
+import ponygirls.auth.boundary.{DeclaredTokenConfig, DeclaredUserConfig, ImperativeAccountsConfig}
 import ponygirls.runtime.JdbcPoolSizing
 import scala.concurrent.duration.*
 
@@ -30,38 +31,51 @@ final class ConfigSuite extends munit.FunSuite {
     assertEquals(config.presenceWindow, 60000.millis)
     assertEquals(config.retention, RetentionConfig(defaultDays = 30, sweepInterval = 3600000.millis))
     assertEquals(config.administrators, AdministratorsConfig(othersDirect = false))
-    assertEquals(config.indexing, IndexingConfig(defaultEnabled = true))
+    assertEquals(config.indexing, IndexingPolicy(defaultEnabled = true, allowOptIn = false, allowOptOut = false))
+    assertEquals(config.authReload, 1000.millis)
     assertEquals(config.retrieval, RetrievalConfig(blabber.retrieval.ProjectionPolicy(8192), None, maxConcurrent = 2, maxQueued = 8, batchSize = 4,
       leaseSeconds = 120, pollInterval = 500.millis))
     assertEquals(config.database.limits.maxConnections, 12)
     assertEquals(config.databasePool, JdbcPoolSizing.partitioned(config.database.limits, None, None, 0).toOption.get)
     assertEquals(config.databaseStartWait, 120.seconds)
-    assertEquals(config.auth.users.map(u => (u.id, u.accountType, u.displayName, u.admin, u.enabled)), Vector(
-      ("operator", AccountType.Human, "Operator", true, true), ("alice", AccountType.Agent, "Alice's agents", false, true)))
-    assertEquals(config.auth.users.head.tokens, Vector(TokenConfig("cli", "/var/lib/blabber/credentials/operator.sha256")))
+    // Design 4.2 and 4.10: the operator, a person and an administrator with a login and no token; a service account with a token.
+    assertEquals(config.auth.users, Vector(
+      DeclaredUserConfig("operator", "human", "Operator", Vector.empty, Some("operator"), Some("/var/lib/blabber/credentials/operator.pbkdf2"), enabled = true, admin = true),
+      DeclaredUserConfig("ci", "agent", "CI service", Vector(DeclaredTokenConfig("default", "/var/lib/blabber/credentials/ci.sha256")), None, None, enabled = true,
+        admin = false)))
+    assertEquals((config.auth.reinstatedIds, config.auth.cookieSecure, config.auth.allowedHosts, config.auth.allowedOrigins, config.auth.insecureHttpOrigins),
+      (Vector.empty, true, Vector("chat.example", "localhost"), Vector("https://chat.example:8448"), Vector.empty))
+    assertEquals(config.auth.accounts, ImperativeAccountsConfig(enabled = false, None, signupEnabled = false, requireApproval = true, maxUsers = 100,
+      enrollmentEnabled = false, enrollmentTtlSeconds = 86400, None, Vector.empty))
     assertEquals(Http.maxRequestBytes(config.limits), 8192 * 6 + 16 * 68 + 8192)
   }
 
   test("every member is required: a configuration without one names it") {
     val members = List(
-      List("listenHost"), List("listenPort"), List("maxConnections"), List("database"), List("auth"), List("limits"), List("live"), List("presenceWindowMs"), List("retention"), List("administrators"), List("indexing"), List("retrieval"),
+      List("listenHost"), List("listenPort"), List("maxConnections"), List("database"), List("auth"), List("authReloadMs"), List("limits"), List("live"), List("presenceWindowMs"), List("retention"), List("administrators"), List("indexing"), List("retrieval"),
       List("database", "jdbcUrl"), List("database", "user"), List("database", "passwordFile"), List("database", "limits"),
       List("database", "limits", "maxConnections"), List("database", "limits", "maxQueued"), List("database", "limits", "queueTimeoutMs"),
       List("database", "limits", "connectTimeoutMs"), List("database", "limits", "statementTimeoutMs"), List("database", "limits", "lockTimeoutMs"),
       List("database", "limits", "idleTransactionTimeoutMs"), List("database", "limits", "socketTimeoutMs"),
-      List("auth", "users"),
+      List("auth", "users"), List("auth", "reinstatedIds"), List("auth", "cookieSecure"), List("auth", "allowedHosts"), List("auth", "allowedOrigins"),
+      List("auth", "insecureHttpOrigins"), List("auth", "accounts"), List("auth", "accounts", "enabled"), List("auth", "accounts", "keyFile"),
+      List("auth", "accounts", "signup"), List("auth", "accounts", "enrollment"), List("auth", "accounts", "issuer"), List("auth", "accounts", "reservedUsernames"),
+      List("auth", "accounts", "signup", "enabled"), List("auth", "accounts", "signup", "requireApproval"), List("auth", "accounts", "signup", "maxUsers"),
+      List("auth", "accounts", "enrollment", "enabled"), List("auth", "accounts", "enrollment", "ttlSeconds"),
       List("limits", "bodyBytes"), List("limits", "recipients"), List("limits", "participantsPerRoom"), List("limits", "postsPerMinute"),
       List("limits", "duplicateWindowMs"), List("limits", "pullMaxWaitMs"), List("limits", "pullMaxLimit"), List("limits", "historyMaxLimit"),
       List("live", "socketsPerAccount"), List("live", "socketsPerSession"), List("live", "frameBytes"), List("live", "queuedFrames"), List("live", "queuedBytes"),
       List("retention", "defaultDays"), List("retention", "sweepIntervalMs"), List("administrators", "othersDirect"), List("indexing", "defaultEnabled"),
+      List("indexing", "allowOptIn"), List("indexing", "allowOptOut"),
       List("retrieval", "maxChunkBytes"), List("retrieval", "embedding"), List("retrieval", "maxConcurrent"), List("retrieval", "maxQueued"),
       List("retrieval", "batchSize"), List("retrieval", "leaseSeconds"), List("retrieval", "pollIntervalMs"))
     members.foreach(path => assertEquals(refused(change(path, None)), "invalid configuration: " + path.mkString("."), path.toString))
     val user = exampleJson.hcursor.downField("auth").downField("users").downArray
-    List("id", "type", "displayName", "admin", "enabled", "tokens").foreach { member =>
-      assertEquals(refused(user.downField(member).delete.top.get), "invalid configuration: auth.users[0]." + member)
+    List("id", "type", "displayName", "login", "passwordHashFile", "admin", "enabled", "tokens").foreach { member =>
+      assertEquals(refused(user.downField(member).delete.top.getOrElse(fail("no member " + member))), "invalid configuration: auth.users[0]." + member)
     }
-    assertEquals(refused(user.downField("tokens").downArray.downField("hashFile").delete.top.get), "invalid configuration: auth.users[0].tokens[0].hashFile")
+    val agent = exampleJson.hcursor.downField("auth").downField("users").downN(1)
+    assertEquals(refused(agent.downField("tokens").downArray.downField("hashFile").delete.top.get), "invalid configuration: auth.users[1].tokens[0].hashFile")
   }
 
   test("unknown members, wrong types and values out of range are refused by member name, without the value") {
@@ -103,9 +117,27 @@ final class ConfigSuite extends munit.FunSuite {
     assertEquals(at("database", "limits", "startWaitMs")(Json.fromInt(999)), "invalid configuration: database.limits.startWaitMs")
     assertEquals(at("database", "limits", "requestConnections")(Json.fromInt(4)), "invalid configuration: database.limits.requestConnections")
     val user = exampleJson.hcursor.downField("auth").downField("users").downArray
-    assertEquals(refused(user.downField("type").set(Json.fromString("robot")).top.get), "invalid configuration: auth.users.type")
-    assertEquals(refused(user.downField("tokens").downArray.downField("hashFile").set(Json.fromString("relative/" + secret)).top.get),
-      "invalid configuration: auth.users[0].tokens[0].hashFile")
+    val agent = exampleJson.hcursor.downField("auth").downField("users").downN(1)
+    assertEquals(refused(agent.downField("tokens").downArray.downField("hashFile").set(Json.fromString("relative/" + secret)).top.get),
+      "invalid configuration: auth.users[1].tokens[0].hashFile")
+    assertEquals(refused(user.downField("passwordHashFile").set(Json.fromString("relative/" + secret)).top.get), "invalid configuration: auth.users[0].passwordHashFile")
+    assertEquals(refused(user.downField("login").set(Json.fromInt(1)).top.get), "invalid configuration: auth.users[0].login")
+    assertEquals(refused(user.downField("admin").set(Json.fromString("true")).top.get), "invalid configuration: auth.users[0].admin")
+    assertEquals(at("auth", "reinstatedIds")(Json.fromString(secret)), "invalid configuration: auth.reinstatedIds")
+    assertEquals(at("auth", "allowedHosts")(Json.arr(Json.fromInt(1))), "invalid configuration: auth.allowedHosts")
+    assertEquals(at("auth", "cookieSecure")(Json.Null), "invalid configuration: auth.cookieSecure")
+    assertEquals(at("auth", "extra")(Json.True), "invalid configuration: auth.(unknown member)")
+    def account(path: String*)(value: Json): String = refused(change("auth" :: "accounts" :: path.toList, Some(value)))
+    assertEquals(account("keyFile")(Json.fromString("relative/" + secret)), "invalid configuration: auth.accounts.keyFile")
+    assertEquals(account("signup", "maxUsers")(Json.fromInt(0)), "invalid configuration: auth.accounts.signup.maxUsers")
+    assertEquals(account("signup", "maxUsers")(Json.fromInt(1001)), "invalid configuration: auth.accounts.signup.maxUsers")
+    assertEquals(account("enrollment", "ttlSeconds")(Json.fromInt(299)), "invalid configuration: auth.accounts.enrollment.ttlSeconds")
+    assertEquals(account("enrollment", "ttlSeconds")(Json.fromInt(604801)), "invalid configuration: auth.accounts.enrollment.ttlSeconds")
+    assertEquals(account("issuer")(Json.fromInt(1)), "invalid configuration: auth.accounts.issuer")
+    assertEquals(account("reservedUsernames")(Json.Null), "invalid configuration: auth.accounts.reservedUsernames")
+    assertEquals(at("authReloadMs")(Json.fromInt(99)), "invalid configuration: authReloadMs")
+    assertEquals(at("authReloadMs")(Json.fromInt(60001)), "invalid configuration: authReloadMs")
+    assertEquals(Config.load(write(change(List("authReloadMs"), Some(Json.fromInt(100))))).authReload, 100.millis)
     assertEquals(intercept[ConfigFault](Config.load(Files.writeString(Files.createTempFile("blabber-config", ".json"), s"""{"listenHost": "$secret" """))).message,
       "configuration is not valid JSON")
     assertEquals(intercept[ConfigFault](Config.load(Path.of("/nonexistent/blabber.json"))).message, "unreadable configuration file")
@@ -139,8 +171,10 @@ final class ConfigSuite extends munit.FunSuite {
     assertEquals(at("retrieval", "maxConcurrent")(Json.fromInt(0)), "invalid configuration: retrieval.maxConcurrent")
     assertEquals(at("retrieval", "extra")(Json.True), "invalid configuration: retrieval.(unknown member)")
     assertEquals(at("indexing", "defaultEnabled")(Json.fromString("true")), "invalid configuration: indexing.defaultEnabled")
-    assertEquals(at("indexing", "allowOptOut")(Json.True), "invalid configuration: indexing.(unknown member)")
-    assertEquals(Config.load(write(change(List("indexing", "defaultEnabled"), Some(Json.False)))).indexing, IndexingConfig(defaultEnabled = false))
+    assertEquals(at("indexing", "allowOptOut")(Json.fromInt(1)), "invalid configuration: indexing.allowOptOut")
+    assertEquals(at("indexing", "extra")(Json.True), "invalid configuration: indexing.(unknown member)")
+    val indexing = Json.obj("defaultEnabled" -> Json.False, "allowOptIn" -> Json.True, "allowOptOut" -> Json.False)
+    assertEquals(Config.load(write(change(List("indexing"), Some(indexing)))).indexing, IndexingPolicy(defaultEnabled = false, allowOptIn = true, allowOptOut = false))
   }
 
   test("U13-06: every body the limits admit must fit the library's bound on a source's chunks; the boundary is accepted, one byte more refused") {
@@ -232,25 +266,30 @@ final class ConfigSuite extends munit.FunSuite {
     try (Main.run(arguments.toList).unsafeRunSync(), captured.toString) finally System.setErr(original)
   }
 
-  test("check-config accepts the example with readable digest files and reports a failure as one sanitized line") {
+  test("check-config accepts the example with readable credential files and reports a failure as one sanitized line") {
     val credentials = blabber.support.Credentials.create()
     val token = credentials.token()
-    val operator = credentials.tokenConfig("operator", token).hashFile
-    val alice = credentials.tokenConfig("alice", credentials.token()).hashFile
+    val password = credentials.file("operator.pbkdf2", ponygirls.auth.Password.hash("synthetic operator password".toCharArray) + "\n")
+    val digest = credentials.file("ci.sha256", credentials.digestHex(token) + "\n")
     val users = exampleJson.hcursor.downField("auth").downField("users")
-    /** The example with the digest files of its two users replaced. */
-    def configured(hashFiles: String*): Path = write(users.withFocus(_.mapArray(_.zip(hashFiles).map((user, hashFile) =>
-      user.hcursor.downField("tokens").downArray.downField("hashFile").set(Json.fromString(hashFile)).top.get))).top.get)
-    assertEquals(startFailure("check-config", configured(operator, alice).toString), (cats.effect.ExitCode.Success, ""))
+    /** The example with the operator's password-hash file and the service account's digest file replaced; `operatorTokens`
+      * the operator's tokens. */
+    def configured(passwordFile: String, digestFile: String, operatorTokens: Json = Json.arr()): Path = write(
+      users.downArray.downField("passwordHashFile").set(Json.fromString(passwordFile)).up.downField("tokens").set(operatorTokens).up.up
+        .downN(1).downField("tokens").downArray.downField("hashFile").set(Json.fromString(digestFile)).top.get)
+    assertEquals(startFailure("check-config", configured(password, digest).toString), (cats.effect.ExitCode.Success, ""))
     val leaked = credentials.file("leaked", token + "\n")
-    val (code, line) = startFailure("check-config", configured(operator, leaked).toString)
+    val (code, line) = startFailure("check-config", configured(password, leaked).toString)
     assertEquals(code, cats.effect.ExitCode.Error)
-    assertEquals(line, "blabber failure stage=config code=config error=ConfigFault message=\"malformed credential file\"\n")
-    assertEquals(startFailure("check-config", configured(operator, operator).toString),
-      (cats.effect.ExitCode.Error, "blabber failure stage=config code=config error=ConfigFault message=\"duplicate token\"\n"))
+    assertEquals(line, "blabber failure stage=config code=config error=ConfigFault message=\"invalid configuration: auth.users.tokens.hashFile (malformed credential file)\"\n")
+    assert(!line.contains(token))
+    val twice = Json.arr(Json.obj("id" -> Json.fromString("cli"), "hashFile" -> Json.fromString(digest)))
+    assertEquals(startFailure("check-config", configured(password, digest, twice).toString), (cats.effect.ExitCode.Error,
+      "blabber failure stage=config code=config error=ConfigFault message=\"invalid configuration: auth.users.tokens.hashFile (one digest for two tokens)\"\n"))
+    assertEquals(startFailure("check-config", configured(digest, digest).toString), (cats.effect.ExitCode.Error,
+      "blabber failure stage=config code=config error=ConfigFault message=\"invalid configuration: auth.users.passwordHashFile (unreadable or invalid password hash)\"\n"))
     // check-config refuses what serve would refuse: a listen host that is none.
-    val users2 = Json.arr()
-    val invalidHost = write(change(List("listenHost"), Some(Json.fromString("not a host"))).mapObject(_.add("auth", Json.obj("users" -> users2))))
+    val invalidHost = write(change(List("listenHost"), Some(Json.fromString("not a host"))))
     assertEquals(startFailure("check-config", invalidHost.toString),
       (cats.effect.ExitCode.Error, "blabber failure stage=config code=config error=ConfigFault message=\"invalid configuration: listenHost\"\n"))
     val (missingCode, missingLine) = startFailure("check-config", write(change(List("limits", "bodyBytes"), None)).toString)

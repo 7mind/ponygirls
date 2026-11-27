@@ -285,7 +285,9 @@ final class ChatService(
     write(caller, command.room, command.requestId, command.to, command.body, command.replyTo, _.person(command.room, caller.accountId), NotJoined)
   }
 
-  def pull(caller: Caller, command: Pull): IO[Pulled] = IO.defer {
+  /** `standing`: the caller's credential checked again (the `Callers` port's recheck), after every wake and at the deadline,
+    * before the store is read again: a credential that ended while the pull waited gets `unauthorized` and no message. */
+  def pull(caller: Caller, command: Pull, standing: IO[Unit]): IO[Pulled] = IO.defer {
     bearer(caller)
     check(command.room.matches(Syntax.RoomId), "invalid room id")
     check(command.sessionKey.matches(Syntax.SessionKey), "invalid session key")
@@ -315,8 +317,8 @@ final class ChatService(
             read(report).flatMap { pulled =>
               if (pulled.messages.nonEmpty) IO.pure(pulled)
               else IO.race(committed, expired.get).flatMap {
-                case Left(_) => attempt(None)
-                case Right(_) => read(None)
+                case Left(_) => standing *> attempt(None)
+                case Right(_) => standing *> read(None)
               }
             }
           }

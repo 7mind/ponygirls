@@ -69,7 +69,6 @@ class ForwardingTransaction(underlying: ChatTransaction) extends ChatTransaction
   def chatMessages(room: String, sender: Option[String], after: Int, limit: Int): Vector[Message] = underlying.chatMessages(room, sender, after, limit)
   def indexSource(source: SourceProjection): Unit = underlying.indexSource(source)
   def purgeSource(id: String): Unit = underlying.purgeSource(id)
-  def hideSource(id: String): Unit = underlying.hideSource(id)
   def chatMessagesOf(bytes: Int): Vector[Message] = underlying.chatMessagesOf(bytes)
   def searchIndex(query: RetrievalQuery, vector: Option[List[Double]]): RetrievalPage = underlying.searchIndex(query, vector)
 }
