@@ -8,6 +8,48 @@
 #   YOLO_SANDBOX_ENTRYPOINT - shared secret/hook-loading child entrypoint
 #   YOLO_SQLITE       - path to sqlite3 (only needed by --copy-sessions codex:…)
 
+# Registered runtime tokens (YOLO_VALIDATED_VARS, one KEY=fallback-file line
+# each; KEY is NAME_TOKEN or NAME_TOKEN_FILE). Shell tracing stays off for the
+# whole launch, also when it was inherited, and before anything else runs the
+# caller's NAME_TOKEN and NAME_TOKEN_FILE of every registration are captured
+# into arrays (bash never exports an array) and removed from the launcher's
+# environment, so no host-side child of the launcher sees them. Two
+# registrations of one base name are refused.
+{ [[ -z "${YOLO_VALIDATED_VARS:-}" ]] || set +x; } 2>/dev/null
+TOKEN_NAMES=()
+TOKEN_KEYS=()
+TOKEN_FALLBACKS=()
+TOKEN_LITERALS=()
+TOKEN_FILES=()
+capture_registered_tokens() {
+  local +x line key base partner i
+  while IFS= read -r line; do
+    [[ -n "$line" ]] || continue
+    key="${line%%=*}"
+    if [[ ! "$key" =~ ^[A-Z_][A-Z0-9_]*_TOKEN(_FILE)?$ ]]; then
+      echo "Error: invalid registered token variable '$key'" >&2
+      exit 3
+    fi
+    base="${key%_FILE}"
+    partner="${base}_FILE"
+    for i in "${!TOKEN_NAMES[@]}"; do
+      if [[ "${TOKEN_NAMES[i]}" == "$base" ]]; then
+        echo "Error: $base is registered twice (as ${TOKEN_KEYS[i]} and as $key)" >&2
+        exit 3
+      fi
+    done
+    TOKEN_NAMES+=("$base")
+    TOKEN_KEYS+=("$key")
+    TOKEN_FALLBACKS+=("${line#*=}")
+    TOKEN_LITERALS+=("${!base:-}")
+    TOKEN_FILES+=("${!partner:-}")
+  done <<< "${YOLO_VALIDATED_VARS:-}"
+  for base in "${TOKEN_NAMES[@]}"; do
+    unset "$base" "${base}_FILE"
+  done
+}
+capture_registered_tokens
+
 : "${YOLO_SANDBOX_EXEC:?must be set}"
 : "${YOLO_JQ:?must be set}"
 : "${YOLO_CUSTOM_PROMPT:?must be set}"
@@ -114,7 +156,9 @@ Flags (must precede the subcommand):
       --env KEY=VAL      Set an env var inside the sandbox (repeatable). A
                          registered token variable (NAME_TOKEN, NAME_TOKEN_FILE
                          of validatedSessionVariables) is refused: set it in
-                         yolo's own environment instead.
+                         yolo's own environment instead. So are the launcher's
+                         YOLO_SECRETS_FILE, YOLO_SANDBOX_HOOKS_FILE and
+                         YOLO_SANDBOX_TRACE.
       --unsafe-share-home  Allow running with $PWD == $HOME (grants all of $HOME
                          read-write; refused by default).
   -h, --help             Show this help and exit.
@@ -204,6 +248,11 @@ while [[ $# -gt 0 ]]; do
         echo "Error: $1 requires a KEY=VAL argument" >&2; exit 1
       fi
       validate_env_pair "$2"
+      case "${2%%=*}" in
+        YOLO_SECRETS_FILE|YOLO_SANDBOX_HOOKS_FILE|YOLO_SANDBOX_TRACE)
+          echo "Error: --env cannot set ${2%%=*}: the launcher hands it to the sandbox itself" >&2
+          exit 1 ;;
+      esac
       ENV_PAIRS+=("$2"); shift 2 ;;
     -h|--help) print_help; exit 0 ;;
     -*) echo "Unknown flag: $1" >&2; echo "Try 'yolo --help'." >&2; exit 1 ;;
@@ -446,47 +495,58 @@ case "$SUBCMD" in
     ;;
 esac
 
-# Registered runtime tokens (YOLO_VALIDATED_VARS, one KEY=fallback-file line
-# each; KEY is NAME_TOKEN or NAME_TOKEN_FILE) are resolved here, before the
-# launcher starts any host-side helper. The caller's NAME_TOKEN and
-# NAME_TOKEN_FILE and the configured fallback file go to the runtime-token
-# helper, the only process that needs them; both variables then leave the
-# launcher's environment. --env cannot set either: a literal there would sit in
-# process arguments, and a second source of one token is ambiguous. Results
-# wait in arrays, which bash never exports: the literal token, or for a
-# file-mode key the selected file path.
+# Registered runtime tokens captured at the start are resolved here. A
+# registered name and its _FILE partner reach the sandbox only this way: --env,
+# sessionVariables (YOLO_SESSION_VARS) and secretSessionVariables
+# (YOLO_SECRET_VARS) cannot set them. Each registration's resolver, the
+# runtime-token helper, receives only that registration's own sources. Results
+# wait in arrays: the token for a literal-mode key, the selected file path for
+# a file-mode key.
 TOKEN_SANDBOX_VARS=()
 TOKEN_VALUES=()
-if [[ -n "${YOLO_VALIDATED_VARS:-}" ]]; then
-  _token_helper="${YOLO_RUNTIME_TOKEN_HELPER:-$(dirname "${BASH_SOURCE[0]}")/../../lib/runtime-token.sh}"
-  while IFS= read -r _token_line; do
-    [[ -z "$_token_line" ]] && continue
-    _token_key="${_token_line%%=*}"
-    _token_name="${_token_key%_FILE}"
-    for _token_pair in "${ENV_PAIRS[@]}"; do
-      _token_env_name="${_token_pair%%=*}"
-      if [[ "$_token_env_name" == "$_token_name" || "$_token_env_name" == "${_token_name}_FILE" ]]; then
-        echo "Error: --env cannot set the registered token variable $_token_env_name; set $_token_name or ${_token_name}_FILE in yolo's environment instead" >&2
-        exit 1
-      fi
+resolve_registered_tokens() {
+  local +x i name pair channel line helper
+  for i in "${!TOKEN_NAMES[@]}"; do
+    for name in "${TOKEN_NAMES[i]}" "${TOKEN_NAMES[i]}_FILE"; do
+      for pair in "${!ENV_PAIRS[@]}"; do
+        if [[ "${ENV_PAIRS[pair]%%=*}" == "$name" ]]; then
+          echo "Error: --env cannot set the registered token variable $name; set ${TOKEN_NAMES[i]} or ${TOKEN_NAMES[i]}_FILE in yolo's environment instead" >&2
+          exit 1
+        fi
+      done
+      for channel in YOLO_SESSION_VARS YOLO_SECRET_VARS; do
+        while IFS= read -r line; do
+          if [[ "${line%%=*}" == "$name" ]]; then
+            echo "Error: $name is a registered token variable; $channel cannot set it" >&2
+            exit 3
+          fi
+        done <<< "${!channel:-}"
+      done
     done
-    _token_i=${#TOKEN_VALUES[@]}
-    if ! TOKEN_VALUES[_token_i]="$(bash "$_token_helper" "$_token_name" "${_token_line#*=}")"; then
+  done
+  helper="${YOLO_RUNTIME_TOKEN_HELPER:-$(dirname "${BASH_SOURCE[0]}")/../../lib/runtime-token.sh}"
+  for i in "${!TOKEN_NAMES[@]}"; do
+    if ! TOKEN_VALUES[i]="$(
+      if [[ -n "${TOKEN_LITERALS[i]}" ]]; then export "${TOKEN_NAMES[i]}=${TOKEN_LITERALS[i]}"; fi
+      if [[ -n "${TOKEN_FILES[i]}" ]]; then export "${TOKEN_NAMES[i]}_FILE=${TOKEN_FILES[i]}"; fi
+      exec bash "$helper" "${TOKEN_NAMES[i]}" "${TOKEN_FALLBACKS[i]}"
+    )"; then
       exit 3
     fi
-    if [[ "$_token_key" == *_TOKEN_FILE && -z "${!_token_name:-}" ]]; then
-      TOKEN_VALUES[_token_i]="${!_token_key:-${_token_line#*=}}"
-      if [[ "${TOKEN_VALUES[_token_i]}" != /* || "${TOKEN_VALUES[_token_i]}" == *$'\n'* ]]; then
-        echo "Error: $_token_key: runtime token file path must be absolute and single-line" >&2
+    if [[ "${TOKEN_KEYS[i]}" == *_TOKEN_FILE && -z "${TOKEN_LITERALS[i]}" ]]; then
+      TOKEN_VALUES[i]="${TOKEN_FILES[i]:-${TOKEN_FALLBACKS[i]}}"
+      if [[ "${TOKEN_VALUES[i]}" != /* || "${TOKEN_VALUES[i]}" == *$'\n'* ]]; then
+        echo "Error: ${TOKEN_KEYS[i]}: runtime token file path must be absolute and single-line" >&2
         exit 3
       fi
-      TOKEN_SANDBOX_VARS+=("$_token_key")
+      TOKEN_SANDBOX_VARS[i]="${TOKEN_KEYS[i]}"
     else
-      TOKEN_SANDBOX_VARS+=("$_token_name")
+      TOKEN_SANDBOX_VARS[i]="${TOKEN_NAMES[i]}"
     fi
-    unset "$_token_name" "${_token_name}_FILE"
-  done <<< "$YOLO_VALIDATED_VARS"
-fi
+  done
+  unset TOKEN_LITERALS TOKEN_FILES
+}
+resolve_registered_tokens
 
 profile_dir() { printf '%s/%s/%s' "${PROFILES_ROOT}" "${PROFILE}" "$1"; }
 
@@ -966,6 +1026,11 @@ run_prestart_hooks() {
 # load inside Seatbelt after those values, while SMIND_SANDBOXED and
 # CLAUDE_CODE_SANDBOXED (Claude Code skips its workspace-trust dialog when set)
 # remain non-overridable.
+token_stage_failure() {
+  echo "Error: $1: cannot stage the credential ($2)" >&2
+  exit 3
+}
+
 yolo_exec_agent() {
   local subcmd="$1"; shift
   # cmd supplies its executable through "$@"; other modes prepend fixed argv.
@@ -1017,18 +1082,25 @@ yolo_exec_agent() {
   # Registered runtime tokens, resolved after the flags: a literal-mode token
   # is a line of the composed file; a file-mode key keeps file transport with a
   # read-only grant of the selected path.
+  # Every creation, restriction and write is checked: a failure names the
+  # variable and stops the launch before any tool starts; the EXIT trap
+  # removes what exists.
   if [[ ${#TOKEN_SANDBOX_VARS[@]} -gt 0 ]]; then
-    if [[ -z "$secret_tmpfile" ]]; then
-      secret_tmpfile="$(mktemp "${TMPDIR:-/tmp}/yolo-darwin-secrets.XXXXXX")"
-      chmod 600 "$secret_tmpfile"
-      CLEANUP_FILES+=("$secret_tmpfile")
-    fi
     local token_i
+    if [[ -z "$secret_tmpfile" ]]; then
+      secret_tmpfile="$(mktemp "${TMPDIR:-/tmp}/yolo-darwin-secrets.XXXXXX")" ||
+        token_stage_failure "${TOKEN_SANDBOX_VARS[0]}" 'the composed credential file cannot be created'
+      CLEANUP_FILES+=("$secret_tmpfile")
+      chmod 600 "$secret_tmpfile" ||
+        token_stage_failure "${TOKEN_SANDBOX_VARS[0]}" 'the composed credential file cannot be restricted'
+    fi
     for token_i in "${!TOKEN_SANDBOX_VARS[@]}"; do
       [[ "${TOKEN_SANDBOX_VARS[token_i]}" == *_FILE ]] && EXTRA_RO_PATHS+=("${TOKEN_VALUES[token_i]}")
-      printf '%s=%s\n' "${TOKEN_SANDBOX_VARS[token_i]}" "${TOKEN_VALUES[token_i]}" >> "$secret_tmpfile"
+      printf '%s=%s\n' "${TOKEN_SANDBOX_VARS[token_i]}" "${TOKEN_VALUES[token_i]%$'\n'}" >> "$secret_tmpfile" ||
+        token_stage_failure "${TOKEN_SANDBOX_VARS[token_i]}" 'the composed credential file cannot be written'
     done
     [[ ${#entrypoint_env[@]} -eq 0 ]] && entrypoint_env+=("YOLO_SECRETS_FILE=$secret_tmpfile")
+    unset TOKEN_VALUES
   fi
 
   local selected_sandbox_hooks_json=""
