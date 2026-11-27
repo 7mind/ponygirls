@@ -39,14 +39,14 @@ function withOthers(client: SessionClient | PersonClient, room: string): Promise
 }
 
 export function administratorCases(scenario: Scenario): void {
-  scenario("an administrator's browser lists every room, marking those of which the account is not a member", [], async (world, room) => {
+  scenario("an administrator's browser lists every room, marking those of which the account is not a member", ["browsers"], async (world, room) => {
     await othersRoom(world, room);
     const administrator = await signIn(world, "administrator");
     const entry = await requireEntry(administrator.client, room);
     assert.deepEqual([entry.member, entry.joined, entry.readSeq, entry.unread, entry.unreadDirect], [false, false, undefined, undefined, undefined]);
   });
 
-  scenario("an administrator reads the room messages and the roster of any room, without others' direct messages unless asked", [], async (world, room) => {
+  scenario("an administrator reads the room messages and the roster of any room, without others' direct messages unless asked", ["browsers"], async (world, room) => {
     const others = await othersRoom(world, room);
     const administrator = await signIn(world, "administrator");
     const history = await newest(administrator.client, room, 20);
@@ -55,7 +55,7 @@ export function administratorCases(scenario: Scenario): void {
     assert.deepEqual([handles.includes(others.y.handle), handles.includes(others.z.handle)], [true, true]);
   });
 
-  scenario("an administrator's room list takes its time of the last visible message from no direct message between others", ["clock"], async (world, room) => {
+  scenario("an administrator's room list takes its time of the last visible message from no direct message between others", ["clock", "browsers"], async (world, room) => {
     const clock = clockOf(world);
     const y = await agent(world, "second", room, "sender");
     const z = await agent(world, "third", room, "recipient");
@@ -67,7 +67,7 @@ export function administratorCases(scenario: Scenario): void {
     assert.equal((await entryOf(administrator.client, room))?.lastVisibleAt, visible.createdAt);
   });
 
-  scenario("an administrator who is a party of a direct message reads it without othersDirect", [], async (world, room) => {
+  scenario("an administrator who is a party of a direct message reads it without othersDirect", ["browsers"], async (world, room) => {
     const others = await othersRoom(world, room);
     const administrator = await joined(world, "administrator", room);
     const toAdministrator = await post(others.y, room, [administrator.handle], "to the administrator", undefined);
@@ -75,7 +75,7 @@ export function administratorCases(scenario: Scenario): void {
     assert.deepEqual(seqs(history.messages), [others.roomSeq, toAdministrator.seq]);
   });
 
-  scenario("othersDirect: an administrator's browser reads direct messages between other accounts where the service allows it, and is forbidden where it does not", [], async (world, room, profile) => {
+  scenario("othersDirect: an administrator's browser reads direct messages between other accounts where the service allows it, and is forbidden where it does not", ["browsers"], async (world, room, profile) => {
     const others = await othersRoom(world, room);
     const administrator = await signIn(world, "administrator");
     const request = new HistoryRequest(room, undefined, undefined, 20, true);
@@ -87,7 +87,7 @@ export function administratorCases(scenario: Scenario): void {
     }
   });
 
-  scenario("othersDirect is forbidden for a reader who is not an administrator on a browser session; a room it may not read is not-found first", [], async (world, room) => {
+  scenario("othersDirect is forbidden for a reader who is not an administrator on a browser session; a room it may not read is not-found first", ["browsers"], async (world, room) => {
     const others = await othersRoom(world, room);
     const person = await joined(world, "second", room);
     await refusedWith(FAILURE_CODE.forbidden, withOthers(person.client, room));
@@ -108,7 +108,7 @@ export function administratorCases(scenario: Scenario): void {
     await refusedWith(FAILURE_CODE.notFound, token.roster(new RosterRequest(room), never));
   });
 
-  scenario("an administrator removes any participant by handle; the account's token cannot", [], async (world, room) => {
+  scenario("an administrator removes any participant by handle; the account's token cannot", ["browsers"], async (world, room) => {
     const others = await othersRoom(world, room);
     const person = await joined(world, "second", room);
     await agent(world, "administrator", room, "operator");
@@ -120,7 +120,7 @@ export function administratorCases(scenario: Scenario): void {
     assert.deepEqual([isLeft(roster, others.z.handle), isLeft(roster, person.handle), isLeft(roster, others.y.handle)], [true, true, false]);
   });
 
-  scenario("an administrator's removal ends the participant's waiting pull with forbidden", ["pulls"], async (world, room, profile) => {
+  scenario("an administrator's removal ends the participant's waiting pull with forbidden", ["pulls", "browsers"], async (world, room, profile) => {
     const pulls = pullsOf(world);
     const others = await othersRoom(world, room);
     const waiting = pullWaiting(others.z, room, others.directSeq, profile.limits.pullMaxWaitMs, Activity.Idle, never);
@@ -131,7 +131,7 @@ export function administratorCases(scenario: Scenario): void {
     await refusedWith(FAILURE_CODE.forbidden, waiting);
   });
 
-  scenario("an administrator who has joined counts no direct message between other accounts as unread", [], async (world, room) => {
+  scenario("an administrator who has joined counts no direct message between other accounts as unread", ["browsers"], async (world, room) => {
     const administrator = await signIn(world, "administrator");
     await join(administrator, room, "moderating");
     const others = await othersRoom(world, room);

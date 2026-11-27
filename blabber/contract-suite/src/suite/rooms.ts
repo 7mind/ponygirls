@@ -18,7 +18,7 @@ const UNREAD_CAP = 1_000;
 const CLOCK_STEP_MS = 1_000;
 
 export function roomListCases(scenario: Scenario): void {
-  scenario("the room list holds the rooms of which the account is a member, through an agent or the person, with exact counts, the same for a token and a browser", [], async (world, room) => {
+  scenario("the room list holds the rooms of which the account is a member, through an agent or the person, with exact counts, the same for a token and a browser", ["browsers"], async (world, room) => {
     const throughPerson = unique("room");
     const elsewhere = unique("room");
     await agent(world, "first", room, "worker");
@@ -57,7 +57,7 @@ export function roomListCases(scenario: Scenario): void {
     assert.deepEqual([back.agents, back.agentsOnline], [2, 1]);
   });
 
-  scenario("unread counts the Chat messages above the read mark that the account may see and the person did not post, its agents' included; unreadDirect those that name the person", [], async (world, room) => {
+  scenario("unread counts the Chat messages above the read mark that the account may see and the person did not post, its agents' included; unreadDirect those that name the person", ["browsers"], async (world, room) => {
     const person = await joined(world, "first", room);
     const mine = await agent(world, "first", room, "worker");
     const bob = await agent(world, "second", room, "reviewer");
@@ -77,7 +77,7 @@ export function roomListCases(scenario: Scenario): void {
     assert.deepEqual([read.readSeq, read.unread, read.unreadDirect], [head, 0, 0]);
   });
 
-  scenario("unread and unreadDirect stop counting at 1000", [], async (world, room, profile) => {
+  scenario("unread and unreadDirect stop counting at 1000", ["browsers"], async (world, room, profile) => {
     const limits = profile.limits;
     const senders = Math.ceil((UNREAD_CAP + 1) / limits.postsPerMinute);
     assert.ok(senders + 1 <= limits.participantsPerRoom, "the declared limits let enough senders into one room");

@@ -22,14 +22,14 @@ function search(client: PersonClient, query: string, mode: SearchMode, room: str
 }
 
 export function searchCases(scenario: Scenario): void {
-  scenario("capabilities list Lexical for room messages, and the modes for direct messages are among them", ["search"], async (world) => {
+  scenario("capabilities list Lexical for room messages, and the modes for direct messages are among them", ["search", "browsers"], async (world) => {
     const person = await signIn(world, "first");
     const capabilities = await person.client.capabilities(never);
     assert.ok(capabilities.modes.includes(SearchMode.Lexical), capabilities.modes.join(", "));
     assert.ok(capabilities.directModes.every((mode) => capabilities.modes.includes(mode)), capabilities.directModes.join(", "));
   });
 
-  scenario("a mode the capabilities do not list is unavailable with the fixed message", ["search"], async (world, room) => {
+  scenario("a mode the capabilities do not list is unavailable with the fixed message", ["search", "browsers"], async (world, room) => {
     const person = await joined(world, "first", room);
     const capabilities = await person.client.capabilities(never);
     for (const mode of [SearchMode.Semantic, SearchMode.Hybrid].filter((candidate) => !capabilities.modes.includes(candidate))) {
@@ -38,7 +38,7 @@ export function searchCases(scenario: Scenario): void {
     }
   });
 
-  scenario("othersDirect in a search is forbidden for a person who is not an administrator, and for an administrator where the service refuses it", ["search"], async (world, room, profile) => {
+  scenario("othersDirect in a search is forbidden for a person who is not an administrator, and for an administrator where the service refuses it", ["search", "browsers"], async (world, room, profile) => {
     const person = await joined(world, "first", room);
     await refusedWith(FAILURE_CODE.forbidden, search(person.client, "harbour", SearchMode.Lexical, room, true, 10));
     if (profile.othersDirect === "refused") {
@@ -47,7 +47,7 @@ export function searchCases(scenario: Scenario): void {
     }
   });
 
-  scenario("a search in a room the caller may not read answers not-found, as for a room that does not exist", ["search"], async (world, room) => {
+  scenario("a search in a room the caller may not read answers not-found, as for a room that does not exist", ["search", "browsers"], async (world, room) => {
     const owner = await agent(world, "second", room, "worker");
     await post(owner, room, [], "harbour notes", undefined);
     const person = await signIn(world, "first");
@@ -55,7 +55,7 @@ export function searchCases(scenario: Scenario): void {
     await refusedWith(FAILURE_CODE.notFound, search(person.client, "harbour", SearchMode.Lexical, unique("room"), false, 10));
   });
 
-  scenario("a search refuses a query longer than 2048 UTF-16 units and a page larger than 50", ["search"], async (world, room) => {
+  scenario("a search refuses a query longer than 2048 UTF-16 units and a page larger than 50", ["search", "browsers"], async (world, room) => {
     const person = await joined(world, "first", room);
     await refused(search(person.client, "a".repeat(QUERY_UNITS + 1), SearchMode.Lexical, room, false, 10));
     await refused(search(person.client, "😀".repeat(QUERY_UNITS / 2) + "a", SearchMode.Lexical, room, false, 10));
