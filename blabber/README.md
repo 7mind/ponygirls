@@ -98,12 +98,14 @@ header and need no credential; everything else needs one. Every answer is `Cache
 
 Failures are a status and `Failure{code, message}`: `unauthorized` 401, `forbidden` 403, `not-found` 404, `invalid`
 400, `version-mismatch` 400, `conflict` 409, `rate-limited` 429 (with `Retry-After` in seconds), `too-large` 413,
-`unavailable` 503.
+`unavailable` 503. `Retry-After` is the whole seconds, rounded up and at least 1, until a post would be admitted.
 
-What a client has to know beyond the contract's comments (the rulings on the contract's open points, set 1, apply):
+What a client has to know beyond the contract's comments. The contract rulings of 2026-11-27 (sets 1 to 3, R1 to R23)
+are stated in the model's comments and here; with the tests these are their reference.
 
 - **A request must be the exact encoding of its DTO.** Every member is present (an absent optional value is `null`),
-  numbers are 32-bit integers, no other member is accepted; anything else is `invalid`. The generated TypeScript
+  numbers are 32-bit integers, no other member is accepted, no member name occurs twice (at any depth); anything else
+  is `invalid`. The generated TypeScript
   codec's `encode` produces this; `JSON.stringify` of a DTO object drops absent optionals and is refused.
 - **Credentials and kinds.** The kind of a participant follows the credential: a bearer token attaches agent sessions
   (kind `Agent`, whatever the account's type), a browser session joins the account's one person (kind `Human`, handle
@@ -114,8 +116,9 @@ What a client has to know beyond the contract's comments (the rulings on the con
   session key, copied onto each message the participant posts, and never used to decide who may do or see what.
 - **Attach and join.** Both create the room when it is absent and refuse with `conflict` ("room is archived") while it
   is archived. `attach` counts as being seen; `join` does not. A topic that differs from the room's sets it and is
-  recorded as a System message `Topic` (body: the topic) of the participant; the cursor of `attach` and a new person's
-  `readSeq` are the head after it. A returning session gets its acknowledged sequence, a returning person its read mark.
+  recorded as a System message `Topic` (body: the topic text, without any prefix) of the participant; the cursor of
+  `attach` and a new person's `readSeq` are the head after it. A topic equal to the current one (the empty topic of a
+  new room included) records nothing, assigns no sequence number and wakes no pull. A returning session gets its acknowledged sequence, a returning person its read mark.
   A nick is unique among the active participants of one owner in a room. People and agents count alike against
   `participantsPerRoom`.
 - **Presence.** An agent session is `Online` within `presenceWindowMs` of its attach or last pull. A person is `Online`
@@ -123,7 +126,9 @@ What a client has to know beyond the contract's comments (the rulings on the con
   written at most once per third of the window); until the live unit exists every person is `Away`. The outlook of a
   person for a sender is `Present` or `Away`.
 - **Access.** `post`, `pull`, `say` and `read-mark` without the caller's own active participant (or person) are
-  `forbidden`, whether or not the room exists. An account is a member of a room while it has a participant there,
+  `forbidden`, whether or not the room exists. A caller without any participant record of its own (for `post` and
+  `pull` for that session key, for `say` and `read-mark` the account's person) is `forbidden` also in an archived room:
+  it learns nothing of a room it never took part in. An account is a member of a room while it has a participant there,
   active or left; `history`, `roster` and the room list are for members and for an administrator on a browser session;
   anybody else gets `not-found`, for an unknown room alike, decided before anything else of the request. `detach` by
   handle of another account's participant is `forbidden` except for an administrator; a handle or session key naming no
@@ -131,8 +136,9 @@ What a client has to know beyond the contract's comments (the rulings on the con
   succeeds for one that left.
 - **Post and say.** The request id is looked up first, under the room's lock, for the caller's participant whether it
   is active or has left, also in an archived room: a stored message is replayed (`replayed` set, the original `seq`,
-  `createdAt` and outlooks). Only a message that is not stored needs a room that is not archived (`conflict`) and an
-  active sender (`forbidden`). A body beyond `limits.bodyBytes` is `too-large`; an empty body or one with NUL,
+  `createdAt` and outlooks). Only a message that is not stored needs a room that is not archived (`conflict`, "room is
+  archived", for a sender with a participant record in the room, whatever its state) and an active sender
+  (`forbidden`, in an open room). A body beyond `limits.bodyBytes` is `too-large`; an empty body or one with NUL,
   addressing oneself, an unknown or departed recipient (the message lists up to 16 active handles) and a `replyTo` the
   sender's account cannot see are `invalid`. A reply to a direct message must itself be direct, and every recipient's
   account must be the account of the target's sender or of one of its recipients; otherwise it is `invalid` ("a reply
@@ -167,7 +173,8 @@ What a client has to know beyond the contract's comments (the rulings on the con
   with a System message `Unarchived` and attaches nobody. The value the room already has changes nothing, records no
   System message and announces nothing; the call is still written to the moderation log. Members keep reading history
   and roster.
-- **Timestamps** have millisecond precision. `Message.actor` is the account id of who posted or caused a message.
+- **Timestamps** have exactly three fraction digits, also when the milliseconds are zero (`2026-11-27T16:00:00.000Z`);
+  every one is rendered by `Wire.timestamp`. `Message.actor` is the account id of who posted or caused a message.
 
 ## Behaviour of the server
 
@@ -189,8 +196,9 @@ What a client has to know beyond the contract's comments (the rulings on the con
   post whose commit failed stays counted and its retry is admitted on that count; a detach, leave or archive drops what
   was counted for the participants it ended once it is known to be committed.
 - **Retention and absence.** Every `retention.sweepIntervalMs` the sweeper, room by room under the room's lock, marks as
-  left the active participants not seen for longer than the room's retention (a person never seen counts from its
-  join), deletes the messages older than the retention and the participants that left before it. A message that
+  left the active participants whose absence is longer than the room's retention, measured from the later of the last
+  sight and the start of the current participation (`active_since`: the participant's last attach or join, a join of
+  a person who is already joined included, so a person never seen counts from its last join), deletes the messages older than the retention and the participants that left before it. A message that
   outlives its sender or a recipient keeps their owner, handle and agent description. Rooms are kept, archived or not.
 - **Moderation** (an administrator detaching another account's participant, archive, unarchive, also an archive call
   that found the room as requested) is logged after the commit as one line with the administrator's account id, the

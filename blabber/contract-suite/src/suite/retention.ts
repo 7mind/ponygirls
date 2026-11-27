@@ -1,18 +1,20 @@
 /**
  * Retention and the absence sweep on a controlled clock (`blabber/README.md`, "Retention" and "Known limits"; design,
- * sections 5.6 and 7.6). Cases only assert what holds whatever the phase of the sweep: nothing goes while it is not
+ * sections 5.6 and 7.6; ruling R22: absence counts from the later of the last sight and the start of the current
+ * participation). Cases only assert what holds whatever the phase of the sweep: nothing goes while it is not
  * older than the retention, and it is gone once a sweep interval has passed after that. No case lets a participant's
  * record expire before a message it sent (a known limit, ruling set 2).
  */
 import assert from "node:assert/strict";
 import { Activity } from "@ponygirls/blabber-api/blabber/api/Activity.js";
 import { DetachRequest } from "@ponygirls/blabber-api/blabber/api/DetachRequest.js";
+import { LeaveRequest } from "@ponygirls/blabber-api/blabber/api/LeaveRequest.js";
 import { PostRequest } from "@ponygirls/blabber-api/blabber/api/PostRequest.js";
 import { Presence } from "@ponygirls/blabber-api/blabber/api/Presence.js";
 import { RosterRequest } from "@ponygirls/blabber-api/blabber/api/RosterRequest.js";
 import { FAILURE_CODE } from "../client.ts";
 import {
-  type Agent, agent, clockOf, type ContractClock, entryOf, MS_PER_DAY, never, newest, post, presenceOf, pullNow, refusedWith, rosterOf,
+  type Agent, agent, clockOf, type ContractClock, entryOf, join, joined, MS_PER_DAY, never, newest, post, presenceOf, pullNow, refusedWith, rosterOf,
   type Scenario, seqs, unique,
 } from "./world.ts";
 
@@ -69,6 +71,32 @@ export function retentionCases(scenario: Scenario): void {
     assert.equal(await entryOf(bob.client, room), undefined);
     await refusedWith(FAILURE_CODE.notFound, newest(bob.client, room, 10));
     await refusedWith(FAILURE_CODE.notFound, bob.client.roster(new RosterRequest(room), never));
+  });
+
+  scenario("a person never seen is marked as left one retention after it joined; one that left and joined again is measured from its return", ["clock", "browsers"], async (world, room, profile) => {
+    const clock = clockOf(world);
+    const alice = await agent(world, "first", room, "worker");
+    const retentionMs = alice.attached.room.retentionDays * MS_PER_DAY;
+    const returnMs = 10 * MS_PER_DAY;
+    assert.ok(retentionMs > returnMs + profile.limits.sweepIntervalMs, "the case needs a retention longer than ten days and a sweep interval");
+    const once = await joined(world, "second", room);
+    const back = await joined(world, "third", room);
+    const presences = async (): Promise<Presence[]> => {
+      const roster = await rosterOf(alice.client, room);
+      return [presenceOf(roster, once.handle), presenceOf(roster, back.handle)];
+    };
+    await passKeeping(clock, room, MS_PER_DAY, [alice]);
+    await back.client.leave(new LeaveRequest(room), never);
+    await passKeeping(clock, room, returnMs - MS_PER_DAY, [alice]);
+    await join(back, room, "back again");
+    await passKeeping(clock, room, retentionMs - returnMs, [alice]);
+    assert.deepEqual(await presences(), [Presence.Away, Presence.Away], "not absent for longer than the retention yet");
+    await passKeeping(clock, room, profile.limits.sweepIntervalMs, [alice]);
+    assert.deepEqual(await presences(), [Presence.Left, Presence.Away], "the person that came back is measured from its return");
+    await passKeeping(clock, room, returnMs - profile.limits.sweepIntervalMs, [alice]);
+    assert.deepEqual(await presences(), [Presence.Left, Presence.Away]);
+    await passKeeping(clock, room, profile.limits.sweepIntervalMs, [alice]);
+    assert.deepEqual(await presences(), [Presence.Left, Presence.Left]);
   });
 
   scenario("an agent session not seen for longer than its room's retention is marked as left by the sweep", ["clock"], async (world, room, profile) => {
