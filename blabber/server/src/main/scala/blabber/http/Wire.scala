@@ -13,26 +13,25 @@ object Wire {
   val Version = "0.1.0"
   val versions: api.VersionInfo = api.VersionInfo(Version, Version, List(Version))
 
-  /** A request is an object of scalars and one array of strings; a number is at most `-2147483648`. */
+  /** A request is an object of scalars and one array of strings. */
   private val MaxDepth = 2
-  private val MaxNumberChars = 11
-  private val Malformed = Fault.invalid("malformed request")
+  private val MaxNumberChars = 32
+  private val MaxExponent = 9
+  private val MalformedJson = Fault.invalid("malformed JSON")
+  private val NotCanonical = Fault.invalid("request does not match the contract: every member is required (an absent optional value is null), numbers are 32-bit integers, no other member is accepted")
 
-  /** Every number of the contract is an i32. The generated decoder would narrow a larger integer silently. */
-  private def checkNumbers(value: LosslessJson.Value): Unit = value match {
-    case number: LosslessJson.Number => if (!number.lexeme.matches("-?[0-9]+") || !BigInt(number.lexeme).isValidInt) throw Malformed
-    case array: LosslessJson.Arr => array.values.foreach(checkNumbers)
-    case obj: LosslessJson.Obj => obj.fields.foreach((_, member) => checkNumbers(member))
-    case _ => ()
-  }
   /** Strict UTF-8 JSON without duplicate keys, NUL or unpaired surrogates, of at most `maxBytes`. */
-  def parse(bytes: Array[Byte], maxBytes: Int): Json = {
-    val value = LosslessJson.parseUtf8(bytes, LosslessJson.Limits(maxBytes, MaxDepth, MaxNumberChars, 0)).getOrElse(throw Malformed)
-    checkNumbers(value)
-    io.circe.parser.parse(LosslessJson.encode(value)).getOrElse(throw Malformed)
-  }
+  def parse(bytes: Array[Byte], maxBytes: Int): Json =
+    LosslessJson.parseUtf8(bytes, LosslessJson.Limits(maxBytes, MaxDepth, MaxNumberChars, MaxExponent)).toOption
+      .flatMap(value => io.circe.parser.parse(LosslessJson.encode(value)).toOption).getOrElse(throw MalformedJson)
   def encode[A](codec: BaboonJsonCodec[A], value: A): Json = codec.encode(ctx, value)
-  def decode[A](codec: BaboonJsonCodec[A], value: Json): A = codec.decode(ctx, value).getOrElse(throw Malformed)
+  /** The generated decoder narrows an integer beyond 32 bits, reads a number from a string, trims an enum name and
+    * ignores members it does not know. A request is accepted only when it is the encoding of what it decodes to. */
+  def decode[A](codec: BaboonJsonCodec[A], value: Json): A = {
+    val decoded = codec.decode(ctx, value).getOrElse(throw NotCanonical)
+    if (codec.encode(ctx, decoded) != value) throw NotCanonical
+    decoded
+  }
 
   def failure(fault: Fault): api.Failure = api.Failure(fault.code.wire, fault.message)
   def identity(principal: Principal): api.Identity = api.Identity(principal.userId, principal.kind.wire, principal.displayName, principal.admin, versions)
