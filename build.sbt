@@ -171,7 +171,7 @@ lazy val manureServer = project.in(file("manure/backend")).dependsOn(manureContr
   assembly / mainClass := Some("manure.Main"),
   assembly / assemblyJarName := "manure-server.jar"
 ).settings(manureTestGroupingSettings(manureIsolatedSuites, manureSerialSuites))
-lazy val blabberServer = project.in(file("blabber/server")).dependsOn(blabberContracts, serviceRuntime, losslessJson).settings(serviceSettings ++ baboonAssemblySettings).settings(
+lazy val blabberServer = project.in(file("blabber/server")).dependsOn(blabberContracts, serviceRuntime, losslessJson, modelHttp, retrievalCore, retrievalPostgres).settings(serviceSettings ++ baboonAssemblySettings).settings(
   name := "blabber-server",
   Compile / unmanagedResourceDirectories += baseDirectory.value.getParentFile / "migrations",
   Compile / mainClass := Some("blabber.Main"),

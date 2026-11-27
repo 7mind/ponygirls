@@ -130,6 +130,15 @@ export interface SessionClient {
 }
 
 /**
+ * Search with a bearer token (owner decision Q208): the same routes as a browser session's, over the rooms of which
+ * the token's account is a member. A token is never an administrator's, so `othersDirect` is refused to it.
+ */
+export interface TokenSearchClient {
+  search(request: SearchRequest, signal: AbortSignal): Promise<SearchResult>;
+  capabilities(signal: AbortSignal): Promise<SearchCapabilities>;
+}
+
+/**
  * A caller with a browser session: the person of its account. Every request but `versions` and `whoami` carries the
  * actor the tab read from `whoami` (design, section 4.5). `archive` exists for every browser session and is admitted
  * for an administrator only; a person who is not one is refused.

@@ -5,7 +5,7 @@
  * server's code, status and `Retry-After`.
  */
 import { Failure_JsonCodec } from "@ponygirls/blabber-api/blabber/api/Failure.js";
-import { BlabberFailure, CLIENT_CODE, type PersonClient, PROTOCOL_VERSION, type SessionClient } from "./client.ts";
+import { BlabberFailure, CLIENT_CODE, type PersonClient, PROTOCOL_VERSION, type SessionClient, type TokenSearchClient } from "./client.ts";
 import { CODEC_CONTEXT, type Operation, OPERATIONS, type RequestOf, type ResultOf } from "./operations.ts";
 
 export const VERSION_HEADER = "X-Blabber-Version";
@@ -81,6 +81,16 @@ export function httpSessionClient(init: HttpSessionClientInit): SessionClient {
     pull: (request, signal) => transport.call("pull", bearer, request, signal),
     history: (request, signal) => transport.call("history", bearer, request, signal),
     roster: (request, signal) => transport.call("roster", bearer, request, signal),
+  };
+}
+
+/** Search with a bearer token (Q208). */
+export function httpTokenSearchClient(init: HttpSessionClientInit): TokenSearchClient {
+  const transport = new Transport(init.origin, init.fetch);
+  const bearer = { Authorization: `Bearer ${init.token}` };
+  return {
+    search: (request, signal) => transport.call("search", bearer, request, signal),
+    capabilities: (signal) => transport.call("capabilities", bearer, undefined, signal),
   };
 }
 

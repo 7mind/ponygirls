@@ -118,7 +118,7 @@ object Routes {
     }
     hub <- LiveHub.resource(reads, sessions, world.service, world.commits, live, LiveTiming(Heartbeat), world.time, log)
     ws <- Resource.eval(WebSocketBuilder2[IO])
-  } yield new Routes(world, new Http(TestCallers(Callers.bearer(Accounts.auth)), sessions, world.service, hub, connections, Http.maxRequestBytes(limits), log),
+  } yield new Routes(world, new Http(TestCallers(Callers.bearer(Accounts.auth)), sessions, world.service, world.search, hub, connections, Http.maxRequestBytes(limits), log),
     hub, sessions, lines, connections, readsFail, ws)
   def create(limits: Limits, store: ChatStore): Resource[IO, Routes] = create(limits, store, Fixtures.live)
   def create(limits: Limits): Resource[IO, Routes] = Resource.eval(IO(new MemoryChatStore)).flatMap(create(limits, _))

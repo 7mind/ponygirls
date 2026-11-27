@@ -4,6 +4,8 @@ import blabber.domain.*
 import cats.effect.IO
 import java.sql.{Connection, PreparedStatement, ResultSet, Timestamp}
 import java.time.Instant
+import ponygirls.retrieval.{RetrievalPage, RetrievalQuery, SourceProjection}
+import ponygirls.retrieval.postgres.PostgresRetrieval
 import ponygirls.runtime.JdbcDatabase
 
 /** Bound parameters only: no value is ever part of a statement's text. */
@@ -38,8 +40,10 @@ private[storage] object Sql {
   }
 }
 
-final class PostgresChatStore(database: JdbcDatabase) extends ChatStore {
-  def transaction[A](work: ChatTransaction => A): IO[A] = database.transaction(connection => work(PostgresChatStore.on(connection)))
+/** `index`: the shared retrieval library's index of the messages, whose rows are written in the transactions of this
+  * store. */
+final class PostgresChatStore(database: JdbcDatabase, index: PostgresRetrieval) extends ChatStore {
+  def transaction[A](work: ChatTransaction => A): IO[A] = database.transaction(connection => work(PostgresChatStore.on(connection, index)))
 }
 
 object PostgresChatStore {
@@ -47,7 +51,7 @@ object PostgresChatStore {
 
   /** The primitives on a connection whose transaction the caller owns (READ COMMITTED: each statement is one state
     * of the database, which is why every primitive that returns messages is one statement). */
-  def on(connection: Connection): ChatTransaction = new Transaction(connection)
+  def on(connection: Connection, index: PostgresRetrieval): ChatTransaction = new Transaction(connection, index)
 
   /** A write that did not change exactly the row it names: the caller's view of the state is wrong. */
   private def refuse(invariant: String): Nothing = throw new IllegalStateException("store invariant: " + invariant)
@@ -119,7 +123,7 @@ object PostgresChatStore {
       Option(r.getString("event")).map(decode(Events, _)), recipients, r.getString("body"), replyTo, r.getTimestamp("created_at").toInstant)
   }
 
-  private final class Transaction(c: Connection) extends ChatTransaction {
+  private final class Transaction(c: Connection, index: PostgresRetrieval) extends ChatTransaction {
     def room(id: String): Option[Room] = rows(c, s"SELECT $RoomColumns FROM rooms WHERE id=?", id)(PostgresChatStore.room).headOption
     def lockRoom(id: String): Option[Room] = rows(c, s"SELECT $RoomColumns FROM rooms WHERE id=? FOR UPDATE", id)(PostgresChatStore.room).headOption
     def lockOrCreateRoom(id: String, retentionDays: Int, createdBy: String, createdAt: Instant): Room = {
@@ -287,10 +291,22 @@ object PostgresChatStore {
       }
       found.headOption.map((read, _) => read -> found.flatMap(_._2))
     }
+    def memberRooms(account: String): Map[String, Boolean] =
+      rows(c, "SELECT room.id, room.archived_at IS NOT NULL AS archived FROM rooms room WHERE EXISTS (SELECT 1 FROM participants member WHERE member.room_id=room.id AND member.owner=?)",
+        account)(r => r.getString("id") -> r.getBoolean("archived")).toMap
+    def chatMessages(room: String, sender: Option[String], after: Int, limit: Int): Vector[Message] =
+      rows(c, s"SELECT $MessageColumns FROM messages m WHERE m.room_id=? AND m.kind='chat' AND m.seq>? AND (? OR m.sender_owner=?) ORDER BY m.seq LIMIT ?",
+        room, after, sender.isEmpty, sender.getOrElse(""), limit)(PostgresChatStore.message)
+
+    def indexSource(source: SourceProjection): Unit = index.put(c, source)
+    def purgeSource(id: String): Unit = index.purge(c, id)
+    def searchIndex(query: RetrievalQuery, vector: Option[List[Double]]): RetrievalPage = index.search(c, query, vector)
 
     def absent(room: String, seenBefore: Instant, at: Instant): Int =
       update(c, "UPDATE participants SET state='left',left_at=? WHERE room_id=? AND state='active' AND GREATEST(last_seen_at,active_since)<?", at, room, seenBefore)
     def expire(room: String, cutoff: Instant): Expired = {
+      // Under the room's lock: no message of the room is stored between this read and the delete.
+      rows(c, "SELECT seq FROM messages WHERE room_id=? AND created_at<?", room, cutoff)(_.getInt("seq")).foreach(seq => index.purge(c, SearchSource.id(room, seq)))
       val messages = update(c, "DELETE FROM messages WHERE room_id=? AND created_at<?", room, cutoff)
       val participants = update(c, "DELETE FROM participants WHERE room_id=? AND state='left' AND left_at<?", room, cutoff)
       Expired(messages, participants, 0)

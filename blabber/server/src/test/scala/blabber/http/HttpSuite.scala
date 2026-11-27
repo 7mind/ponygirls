@@ -278,7 +278,7 @@ final class HttpSuite extends ChatSuite {
       _ = assertEquals(assertFailure(query, 400, "invalid").message, "query parameters are not supported")
       unknown <- List(routes.get("/api/v1/nothing", Some(Accounts.Alice)), routes.get("/api/v1/attach", Some(Accounts.Alice)), routes.raw("rooms", Accounts.Alice, "{}"),
         routes.get("/", None), routes.get("/api/v2/health", None), routes.raw("live", Accounts.Alice, "{}"),
-        routes.raw("search", Accounts.Alice, "{}"), routes.get("/api/v1/capabilities", Some(Accounts.Alice)),
+        routes.get("/api/v1/search", Some(Accounts.Alice)), routes.raw("capabilities", Accounts.Alice, "{}"),
         routes.send(routes.request(Method.POST, "/api/account/v1/login", None, Some("{}"))), routes.get("/api/account/v1", None)).sequence
       _ = unknown.foreach(reply => assertEquals(assertFailure(reply, 404, "not-found").message, "unknown operation"))
     } yield ()
@@ -346,6 +346,40 @@ final class HttpSuite extends ChatSuite {
     timedOut <- empty.joinWithNever
     _ = assertEquals(timedOut.as(api.PullResult.codecJson), api.PullResult(Nil, 0, 1))
   } yield () }
+
+  check("search and capabilities admit a bearer token and a browser session alike; a hit carries the message as history shows it") { routes =>
+    val request = api.SearchRequest("kestrel", api.SearchMode.Lexical, None, None, None, false, false, 0, 10)
+    for {
+      _ <- routes.attach(Accounts.Alice, "pi:a1", "api")
+      _ <- routes.attach(Accounts.Bob, "pi:b1", "reviewer")
+      _ <- routes.post(Accounts.Bob, "pi:b1", "harbour kestrel", to = List("alice/api"))
+      token <- routes.call("search", Accounts.Alice, api.SearchRequest.codecJson, request)
+      browser <- routes.browser("search", "alice", api.SearchRequest.codecJson, request)
+      _ = assertEquals((token.status, browser.status), (200, 200), token.body)
+      _ = assertEquals(token.body, browser.body)
+      _ = assertEquals((token.header("Content-Type"), token.header("Cache-Control")), (Some("application/json"), Some("no-store")))
+      history <- routes.call("history", Accounts.Alice, api.HistoryRequest.codecJson, api.HistoryRequest("deploy-sync", None, None, 10, false))
+      result = token.as(api.SearchResult.codecJson)
+      _ = assertEquals(result.hits.map(hit => (hit.message, hit.chunkStart, hit.chunkEnd)), history.as(api.HistoryResult.codecJson).messages.map(m => (m, 0, m.body.length)))
+      _ = assertEquals((result.mode, result.countScope, result.total, result.rankingLimit, result.pending), (api.SearchMode.Lexical, "ExactMatches", 1L, None, 0L))
+      _ = assertEquals(token.json.hcursor.downField("rankingLimit").focus, Some(Json.Null))
+      other <- routes.call("search", Accounts.Bob, api.SearchRequest.codecJson, request.copy(room = Some("deploy-sync")))
+      _ = assertEquals(other.as(api.SearchResult.codecJson).total, 1L)
+      root <- routes.call("search", Accounts.Root, api.SearchRequest.codecJson, request.copy(room = Some("deploy-sync")))
+      _ = assertFailure(root, 404, "not-found")
+      capabilities <- List(routes.get("/api/v1/capabilities", Some(Accounts.Alice)), routes.browserGet("/api/v1/capabilities", "root")).sequence
+      _ = capabilities.foreach(reply => assertEquals((reply.status, reply.body), (200, """{"modes":["Lexical"],"directModes":["Lexical"]}""")))
+      semantic <- routes.call("search", Accounts.Alice, api.SearchRequest.codecJson, request.copy(mode = api.SearchMode.Semantic))
+      _ = assertEquals(assertFailure(semantic, 503, "unavailable").message, "semantic retrieval is not configured; lexical-only capability")
+      _ = assertEquals(semantic.header("Retry-After"), None)
+      anonymous <- routes.get("/api/v1/capabilities", None)
+      _ = assertFailure(anonymous, 401, "unauthorized")
+      lines <- routes.lines.get
+      _ = assert(lines.exists(line => line.contains("\"route\":\"search\"") && line.contains("\"status\":200")), lines.mkString("\n"))
+      _ = assert(lines.exists(line => line.contains("\"route\":\"capabilities\"") && line.contains("\"status\":200")), lines.mkString("\n"))
+      _ = assert(!lines.exists(_.contains("kestrel")), lines.mkString("\n"))
+    } yield ()
+  }
 
   /** A store whose transactions fail with a text no caller may see. */
   private final class BrokenStore(text: String) extends ChatStore {
