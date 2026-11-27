@@ -115,7 +115,7 @@ root data MarkReadResult { room: str readSeq: i32 }
 // caller may not see. The reader has caught up when next equals head. With after above the head the result is
 // empty and next is head: the cursor is not of this room.
 // othersDirect: true asks for direct messages between other accounts as well. Only an administrator on a browser
-// session may ask, and only where the service allows it; otherwise the request is forbidden. Absent or false: no
+// session may ask, and only where the service allows it; otherwise the request is forbidden. false: no
 // such message is read or returned.
 root data HistoryRequest { room: str before: opt[i32] after: opt[i32] limit: i32 othersDirect: bit }
 root data HistoryResult { messages: lst[Message] head: i32 next: i32 }
@@ -153,5 +153,5 @@ root data SearchCapabilities { modes: lst[SearchMode] directModes: lst[SearchMod
 // From the client: kind "ping" with nonce and clientTs; room, when present, names the room that a visible tab shows.
 // From the server: "pong" echoes nonce and clientTs and adds serverTs; "room" says that something was committed in
 // a room the account may read now, and gives its head; "rooms" says: read whoami and rooms again (the list, the
-// administrator role or the right to read a room changed). f64 is used only for these clock values.
+// administrator role or the right to read a room changed). The f64 members of this frame are clock values only.
 root data LiveFrame { kind: str nonce: opt[str] clientTs: opt[f64] serverTs: opt[f64] room: opt[str] head: opt[i32] }
