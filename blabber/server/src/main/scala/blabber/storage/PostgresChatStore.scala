@@ -24,6 +24,8 @@ private[storage] object Sql {
         case None => p.setObject(i + 1, null)
         case Some(inner: String) => p.setString(i + 1, inner)
         case Some(inner: Int) => p.setInt(i + 1, inner)
+        case Some(inner: Long) => p.setLong(i + 1, inner)
+        case Some(inner: Instant) => p.setTimestamp(i + 1, Timestamp.from(inner))
         case other => throw new IllegalArgumentException("unsupported SQL parameter type: " + other.getClass.getName)
       }}
       f(p)
@@ -56,35 +58,51 @@ object PostgresChatStore {
   private val Activities = Map(Activity.Unknown -> "unknown", Activity.Busy -> "busy", Activity.Idle -> "idle",
     Activity.IdleNoWake -> "idle-nowake", Activity.BlockedOnUser -> "blocked-on-user")
   private val MessageKinds = Map(MessageKind.Chat -> "chat", MessageKind.System -> "system")
+  private val Events = Map(SystemEvent.Topic -> "topic", SystemEvent.Archived -> "archived", SystemEvent.Unarchived -> "unarchived")
   private def decode[A](names: Map[A, String], stored: String): A =
     names.collectFirst { case (value, name) if name == stored => value }.getOrElse(refuse("unknown stored value"))
 
   /** The six columns of an agent's self-description, in the order of [[agentValues]]. */
   private val AgentColumns = "agent_username,agent_hostname,agent_harness,agent_session_id,agent_model,agent_effort"
-  private def agent(r: ResultSet): AgentInfo = AgentInfo(r.getString("agent_username"), r.getString("agent_hostname"), r.getString("agent_harness"),
-    r.getString("agent_session_id"), r.getString("agent_model"), r.getString("agent_effort"))
-  private def agentValues(agent: AgentInfo): Seq[Any] = Seq(agent.username, agent.hostname, agent.harness, agent.sessionId, agent.model, agent.effort)
+  /** Absent when the row holds none (a person, or a message that no agent sent). */
+  private def agent(r: ResultSet): Option[AgentInfo] = Option(r.getString("agent_harness")).map { harness =>
+    AgentInfo(r.getString("agent_username"), r.getString("agent_hostname"), harness, r.getString("agent_session_id"), r.getString("agent_model"), r.getString("agent_effort"))
+  }
+  private def agentValues(agent: Option[AgentInfo]): Seq[Any] = agent match {
+    case Some(a) => Seq(a.username, a.hostname, a.harness, a.sessionId, a.model, a.effort)
+    case None => Seq.fill(6)(None)
+  }
 
-  private val RoomColumns = "id,topic,retention_days,last_seq,created_by,created_at"
-  private def room(r: ResultSet): Room =
-    Room(r.getString("id"), r.getString("topic"), r.getInt("retention_days"), r.getInt("last_seq"), r.getString("created_by"), r.getTimestamp("created_at").toInstant)
+  private val RoomColumns = "id,topic,retention_days,last_seq,created_by,created_at,archived_at,archived_by"
+  /** The room of a row whose room columns carry `prefix`. */
+  private def room(r: ResultSet, prefix: String): Room = Room(r.getString(prefix + "id"), r.getString(prefix + "topic"), r.getInt(prefix + "retention_days"),
+    r.getInt(prefix + "last_seq"), r.getString(prefix + "created_by"), r.getTimestamp(prefix + "created_at").toInstant,
+    Option(r.getTimestamp(prefix + "archived_at")).map(at => Archive(at.toInstant, r.getString(prefix + "archived_by"))))
+  private def room(r: ResultSet): Room = room(r, "")
+  /** The room columns of `alias` renamed with the prefix `r_`, for a statement that also selects participant columns. */
+  private def prefixedRoom(alias: String): String = RoomColumns.split(',').map(column => s"$alias.$column AS r_$column").mkString(",")
 
-  private val ParticipantColumns = s"id,room_id,owner,nick,kind,$AgentColumns,session_key,about,state,accept,acked_seq,last_seen_at,activity,left_at"
+  private val ParticipantColumns = s"id,room_id,owner,nick,kind,display_name,$AgentColumns,session_key,about,state,accept,acked_seq,last_seen_at,active_since,activity,left_at"
   private def participant(r: ResultSet): Participant = Participant(
-    r.getLong("id"), r.getString("room_id"), r.getString("owner"), r.getString("nick"), decode(Kinds, r.getString("kind")), agent(r),
-    r.getString("session_key"), r.getString("about"), decode(States, r.getString("state")), decode(Accepts, r.getString("accept")),
-    r.getInt("acked_seq"), Option(r.getTimestamp("last_seen_at")).map(_.toInstant), decode(Activities, r.getString("activity")),
+    r.getLong("id"), r.getString("room_id"), r.getString("owner"), r.getString("nick"), decode(Kinds, r.getString("kind")), r.getString("display_name"),
+    agent(r), Option(r.getString("session_key")), r.getString("about"), decode(States, r.getString("state")), decode(Accepts, r.getString("accept")),
+    r.getInt("acked_seq"), Option(r.getTimestamp("last_seen_at")).map(_.toInstant), r.getTimestamp("active_since").toInstant, decode(Activities, r.getString("activity")),
     Option(r.getTimestamp("left_at")).map(_.toInstant))
 
-  /** A row `room` of `rooms` is readable: by everybody (the first parameter), or by the owner (the second) of one of
-    * its participants, active or left. */
+  /** A row `room` of `rooms` is readable: by every room's reader (the first parameter), or by the owner (the second) of
+    * one of its participants, active or left. */
   private val Readable = "(? OR EXISTS (SELECT 1 FROM participants member WHERE member.room_id=room.id AND member.owner=?))"
+  private def readableBy(reader: Reader): Seq[Any] = Seq(reader.anyRoom, reader.account)
+  /** A message `m` is [[Message.visibleTo]] a reader: a room message, others' direct messages read (the first
+    * parameter), or a direct message whose sender's (the second) or a recipient's (the third) account is the reader's. */
+  private val Visible = "(NOT m.direct OR ? OR m.sender_owner=? OR EXISTS (SELECT 1 FROM message_recipients r WHERE r.room_id=m.room_id AND r.seq=m.seq AND r.owner=?))"
+  private def visible(reader: Reader): Seq[Any] = Seq(reader.othersDirect, reader.account, reader.account)
 
   private val Outlooks = Map(Outlook.Busy -> "busy", Outlook.Idle -> "idle", Outlook.IdleNoWake -> "idle-nowake", Outlook.BlockedOnUser -> "blocked-on-user",
-    Outlook.Away -> "away", Outlook.NotAccepting -> "not-accepting")
+    Outlook.Away -> "away", Outlook.NotAccepting -> "not-accepting", Outlook.Present -> "present")
 
   /** A message with its recipients, read by the statement that selects the message. */
-  private val MessageColumns = "m.room_id,m.seq,m.kind,m.sender_id,m.sender_owner,m.sender_handle,m.body,m.reply_to,m.created_at," +
+  private val MessageColumns = "m.room_id,m.seq,m.kind,m.event,m.sender_owner,m.sender_id,m.sender_handle,m.sender_kind,m.body,m.reply_to,m.created_at," +
     "m.agent_username,m.agent_hostname,m.agent_harness,m.agent_session_id,m.agent_model,m.agent_effort," +
     Vector("participant_id" -> "recipient_ids", "owner" -> "recipient_owners", "handle" -> "recipient_handles").map { case (column, name) =>
       s"ARRAY(SELECT r.$column FROM message_recipients r WHERE r.room_id=m.room_id AND r.seq=m.seq ORDER BY r.position) AS $name"
@@ -94,8 +112,9 @@ object PostgresChatStore {
     val replyTo = Option(r.getObject("reply_to", classOf[Integer])).map(_.intValue)
     val ids = r.getArray("recipient_ids").getArray.asInstanceOf[Array[java.lang.Long]].toVector.map(_.longValue)
     val recipients = ids.lazyZip(texts(r, "recipient_owners")).lazyZip(texts(r, "recipient_handles")).map(Recipient(_, _, _))
-    Message(r.getString("room_id"), r.getInt("seq"), decode(MessageKinds, r.getString("kind")), r.getLong("sender_id"), r.getString("sender_owner"),
-      r.getString("sender_handle"), agent(r), recipients, r.getString("body"), replyTo, r.getTimestamp("created_at").toInstant)
+    val sender = Option(r.getObject("sender_id", classOf[java.lang.Long])).map(id => Sender(id.longValue, r.getString("sender_handle"), decode(Kinds, r.getString("sender_kind"))))
+    Message(r.getString("room_id"), r.getInt("seq"), decode(MessageKinds, r.getString("kind")), r.getString("sender_owner"), sender, agent(r),
+      Option(r.getString("event")).map(decode(Events, _)), recipients, r.getString("body"), replyTo, r.getTimestamp("created_at").toInstant)
   }
 
   private final class Transaction(c: Connection) extends ChatTransaction {
@@ -107,37 +126,79 @@ object PostgresChatStore {
         id, retentionDays, createdBy, createdAt)
       lockRoom(id).getOrElse(refuse("created room is absent"))
     }
-    def rooms(owner: Option[String]): Vector[Room] = owner match {
-      case None => rows(c, s"SELECT $RoomColumns FROM rooms ORDER BY id COLLATE \"C\"")(PostgresChatStore.room)
-      case Some(account) => rows(c,
-        s"SELECT $RoomColumns FROM rooms r WHERE EXISTS (SELECT 1 FROM participants p WHERE p.room_id=r.id AND p.owner=?) ORDER BY id COLLATE \"C\"", account)(PostgresChatStore.room)
+    def roomIds: Vector[String] = rows(c, "SELECT id FROM rooms ORDER BY id COLLATE \"C\"")(_.getString("id"))
+    def rooms(reader: Reader, onlineSince: Instant, unreadCap: Int): Vector[RoomSummary] = {
+      // One statement: every entry and every count of the list are one state of the database.
+      val unread = s"""(SELECT count(*) FROM (SELECT 1 FROM messages m WHERE m.room_id=room.id AND m.seq>person.acked_seq AND m.kind='chat'
+                         AND m.sender_id IS DISTINCT FROM person.id AND $Visible %s LIMIT ?) counted)"""
+      val direct = "AND EXISTS (SELECT 1 FROM message_recipients d WHERE d.room_id=m.room_id AND d.seq=m.seq AND d.participant_id=person.id)"
+      rows(c,
+        s"""SELECT ${RoomColumns.split(',').map("room." + _).mkString(",")},
+              EXISTS (SELECT 1 FROM participants member WHERE member.room_id=room.id AND member.owner=?) AS member,
+              counts.people, counts.agents, counts.people_online, counts.agents_online,
+              (SELECT m.created_at FROM messages m WHERE m.room_id=room.id AND $Visible ORDER BY m.seq DESC LIMIT 1) AS last_visible_at,
+              person.id AS person_id, person.acked_seq AS read_seq,
+              ${unread.format("")} AS unread, ${unread.format(direct)} AS unread_direct
+            FROM rooms room
+            CROSS JOIN LATERAL (SELECT count(*) FILTER (WHERE p.kind='human') AS people, count(*) FILTER (WHERE p.kind='agent') AS agents,
+                count(*) FILTER (WHERE p.kind='human' AND p.last_seen_at>=?) AS people_online,
+                count(*) FILTER (WHERE p.kind='agent' AND p.last_seen_at>=?) AS agents_online
+              FROM participants p WHERE p.room_id=room.id AND p.state='active') counts
+            LEFT JOIN LATERAL (SELECT p.id, p.acked_seq FROM participants p
+              WHERE p.room_id=room.id AND p.owner=? AND p.kind='human' AND p.state='active') person ON true
+            WHERE $Readable
+            ORDER BY room.id COLLATE "C"""",
+        (Seq[Any](reader.account) ++ visible(reader) ++ visible(reader) ++ Seq[Any](unreadCap) ++ visible(reader) ++ Seq[Any](unreadCap) ++
+          Seq[Any](onlineSince, onlineSince, reader.account) ++ readableBy(reader))*) { r =>
+        val reading = Option(r.getObject("person_id")).map(_ => Reading(r.getInt("read_seq"), r.getInt("unread"), r.getInt("unread_direct")))
+        RoomSummary(PostgresChatStore.room(r), r.getBoolean("member"), r.getInt("people"), r.getInt("agents"), r.getInt("people_online"), r.getInt("agents_online"),
+          Option(r.getTimestamp("last_visible_at")).map(_.toInstant), reading)
+      }
     }
     def setTopic(room: String, topic: String): Unit =
       if (update(c, "UPDATE rooms SET topic=? WHERE id=?", topic, room) != 1) refuse("unknown room")
+    def setArchived(room: String, archived: Option[Archive]): Unit =
+      if (update(c, "UPDATE rooms SET archived_at=?,archived_by=? WHERE id=?", archived.map(_.at), archived.map(_.by), room) != 1) refuse("unknown room")
 
     def participants(room: String): Vector[Participant] =
       rows(c, s"SELECT $ParticipantColumns FROM participants WHERE room_id=? ORDER BY id", room)(participant)
     def participantBySession(room: String, owner: String, sessionKey: String): Option[Participant] =
       rows(c, s"SELECT $ParticipantColumns FROM participants WHERE room_id=? AND owner=? AND session_key=?", room, owner, sessionKey)(participant).headOption
+    def person(room: String, owner: String): Option[Participant] =
+      rows(c, s"SELECT $ParticipantColumns FROM participants WHERE room_id=? AND owner=? AND kind='human'", room, owner)(participant).headOption
     def insertParticipant(p: NewParticipant): Participant = rows(c,
-      s"""INSERT INTO participants(room_id,owner,nick,kind,$AgentColumns,session_key,about,state,accept,acked_seq,last_seen_at,activity,left_at)
-          VALUES(?,?,?,?,?,?,?,?,?,?,?,?,'active',?,?,?,?,NULL) RETURNING $ParticipantColumns""",
-      (Seq[Any](p.room, p.owner, p.nick, Kinds(p.kind)) ++ agentValues(p.agent) ++
-        Seq[Any](p.sessionKey, p.about, Accepts(p.accept), p.ackedSeq, p.lastSeenAt, Activities(Activity.Unknown)))*)(participant).head
+      s"""INSERT INTO participants(room_id,owner,nick,kind,display_name,$AgentColumns,session_key,about,state,accept,acked_seq,last_seen_at,active_since,activity,left_at)
+          VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,'active',?,?,?,?,?,NULL) RETURNING $ParticipantColumns""",
+      (Seq[Any](p.room, p.owner, p.nick, Kinds(p.kind), p.displayName) ++ agentValues(p.agent) ++
+        Seq[Any](p.sessionKey, p.about, Accepts(p.accept), p.ackedSeq, p.lastSeenAt, p.activeSince, Activities(Activity.Unknown)))*)(participant).head
     def reattach(id: Long, nick: String, agent: AgentInfo, about: String, accept: Accept, activity: Option[Activity], seenAt: Instant): Participant =
       rows(c,
         s"""UPDATE participants SET nick=?,agent_username=?,agent_hostname=?,agent_harness=?,agent_session_id=?,agent_model=?,agent_effort=?,
-            about=?,accept=?,activity=COALESCE(?,activity),last_seen_at=?,state='active',left_at=NULL WHERE id=? RETURNING $ParticipantColumns""",
-        (Seq[Any](nick) ++ agentValues(agent) ++ Seq[Any](about, Accepts(accept), activity.map(Activities), seenAt, id))*)(participant)
+            about=?,accept=?,activity=COALESCE(?,activity),last_seen_at=?,active_since=?,state='active',left_at=NULL WHERE id=? AND kind='agent' RETURNING $ParticipantColumns""",
+        (Seq[Any](nick) ++ agentValues(Some(agent)) ++ Seq[Any](about, Accepts(accept), activity.map(Activities), seenAt, seenAt, id))*)(participant)
         .headOption.getOrElse(refuse("unknown participant"))
+    def rejoin(id: Long, displayName: String, about: String, at: Instant): Participant =
+      rows(c,
+        s"""UPDATE participants SET display_name=?,about=?,active_since=?,state='active',left_at=NULL WHERE id=? AND kind='human' RETURNING $ParticipantColumns""",
+        displayName, about, at, id)(participant).headOption.getOrElse(refuse("unknown participant"))
+    def touch(id: Long, at: Instant, unlessAfter: Instant): Option[Int] =
+      rows(c,
+        """UPDATE participants p SET last_seen_at=? WHERE p.id=? AND p.state='active' AND (p.last_seen_at IS NULL OR p.last_seen_at<=?)
+            RETURNING (SELECT r.last_seq FROM rooms r WHERE r.id=p.room_id) AS head""", at, id, unlessAfter)(_.getInt("head")).headOption
     def leave(id: Long, at: Instant): Unit =
       if (update(c, "UPDATE participants SET state='left',left_at=? WHERE id=?", at, id) != 1) refuse("unknown participant")
-    def seen(id: Long, after: Int, at: Instant, activity: Activity): Option[Participant] =
-      // The update locks the row until the transaction ends: an attach that would change it waits.
+    def seen(id: Long, after: Int, at: Instant, activity: Activity): Option[Seen] =
+      // The update locks the participant's row until the transaction ends: an attach that would change it waits. The head
+      // is read once, by this statement, without a lock on the room: the acknowledgement and the answer's head agree.
       rows(c,
-        s"""UPDATE participants p SET acked_seq=GREATEST(p.acked_seq,LEAST(?,(SELECT r.last_seq FROM rooms r WHERE r.id=p.room_id))),last_seen_at=?,activity=?
-            WHERE p.id=? AND p.state='active' RETURNING $ParticipantColumns""",
-        after, at, Activities(activity), id)(participant).headOption
+        s"""WITH room AS (SELECT r.last_seq FROM rooms r JOIN participants q ON q.room_id=r.id WHERE q.id=?)
+            UPDATE participants p SET acked_seq=GREATEST(p.acked_seq,LEAST(?,room.last_seq)),last_seen_at=?,activity=?
+            FROM room WHERE p.id=? AND p.state='active' RETURNING ${ParticipantColumns.split(',').map("p." + _).mkString(",")},room.last_seq AS head""",
+        id, after, at, Activities(activity), id)(r => Seen(participant(r), r.getInt("head"))).headOption
+    def markRead(id: Long, seq: Int): Option[Int] =
+      rows(c,
+        """UPDATE participants p SET acked_seq=GREATEST(p.acked_seq,LEAST(?,(SELECT r.last_seq FROM rooms r WHERE r.id=p.room_id)))
+            WHERE p.id=? AND p.state='active' RETURNING p.acked_seq""", seq, id)(_.getInt("acked_seq")).headOption
 
     def message(room: String, seq: Int): Option[Message] =
       rows(c, s"SELECT $MessageColumns FROM messages m WHERE m.room_id=? AND m.seq=?", room, seq)(PostgresChatStore.message).headOption
@@ -149,28 +210,29 @@ object PostgresChatStore {
       if (update(c, "UPDATE rooms SET last_seq=? WHERE id=? AND last_seq=?-1", message.seq, message.room, message.seq) != 1)
         refuse("sequence is not the head plus one")
       update(c,
-        s"""INSERT INTO messages(room_id,seq,kind,sender_id,sender_owner,sender_handle,direct,body,reply_to,request_id,outlook_handles,outlooks,created_at,$AgentColumns)
-            VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
-        (Seq[Any](message.room, message.seq, MessageKinds(message.kind), message.senderId, message.senderOwner, message.senderHandle, message.direct,
-          message.body, message.replyTo, requestId, TextArray(outlooks.map(_.handle)), TextArray(outlooks.map(o => Outlooks(o.outlook))), message.createdAt) ++
+        s"""INSERT INTO messages(room_id,seq,kind,event,sender_owner,sender_id,sender_handle,sender_kind,direct,body,reply_to,request_id,outlook_handles,outlooks,created_at,$AgentColumns)
+            VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+        (Seq[Any](message.room, message.seq, MessageKinds(message.kind), message.event.map(Events), message.actor, message.sender.map(_.participantId),
+          message.sender.map(_.handle), message.sender.map(s => Kinds(s.kind)), message.direct, message.body, message.replyTo, requestId,
+          TextArray(outlooks.map(_.handle)), TextArray(outlooks.map(o => Outlooks(o.outlook))), message.createdAt) ++
           agentValues(message.agent))*)
       message.to.zipWithIndex.foreach { case (recipient, position) =>
         update(c, "INSERT INTO message_recipients(room_id,seq,position,participant_id,owner,handle) VALUES(?,?,?,?,?,?)",
           message.room, message.seq, position, recipient.participantId, recipient.owner, recipient.handle)
       }
     }
-    def pending(participant: Participant, after: Int, limit: Int): Option[Pending] = {
-      // One statement: the head, the messages (Message.deliverableTo, evaluated by the database), their recipients and
-      // the count are one snapshot. A room without a deliverable message is one row without a message.
+    def pending(participant: Participant, after: Int, head: Int, limit: Int): Option[Pending] = {
+      // One statement: the messages up to the given head (Message.deliverableTo, evaluated by the database), their
+      // recipients and the count are one snapshot. A room without a deliverable message is one row without a message.
       val found = rows(c,
-        s"""SELECT room.last_seq AS head, v.* FROM rooms room LEFT JOIN LATERAL (
+        s"""SELECT ? AS head, v.* FROM rooms room LEFT JOIN LATERAL (
               SELECT $MessageColumns, count(*) OVER () AS visible FROM messages m
-              WHERE m.room_id=room.id AND m.seq>? AND m.seq<=room.last_seq AND m.sender_id<>?
+              WHERE m.room_id=room.id AND m.seq>? AND m.seq<=? AND m.sender_id IS DISTINCT FROM ?
                 AND (NOT m.direct OR EXISTS (SELECT 1 FROM message_recipients r WHERE r.room_id=m.room_id AND r.seq=m.seq AND r.participant_id=?))
                 AND (? OR m.sender_owner=?)
               ORDER BY m.seq DESC LIMIT ?) v ON true
             WHERE room.id=?""",
-        after, participant.id, participant.id, participant.accept == Accept.Room, participant.owner, limit, participant.room) { r =>
+        head, after, head, participant.id, participant.id, participant.accept == Accept.Room, participant.owner, limit, participant.room) { r =>
         val head = r.getInt("head")
         (head, Option.when(r.getObject("seq") != null)(PostgresChatStore.message(r) -> r.getLong("visible")))
       }
@@ -179,39 +241,50 @@ object PostgresChatStore {
         Pending(head, messages.map(_._1).reverse, Math.toIntExact(messages.headOption.fold(0L)(_._2) - messages.size))
       }
     }
-    def history(room: String, owner: Option[String], before: Option[Int], limit: Int): Option[Vector[Message]] = {
-      // One statement: whether the room is readable for the owner, and the messages (Message.visibleToAccount,
-      // evaluated by the database) with their recipients. A readable room without a message is one row without one;
-      // no row is a room that is absent or not the owner's to read. No `before`: one above the largest sequence.
+    def history(room: String, reader: Reader, page: HistoryPage, limit: Int): Option[HistoryRead] = {
+      // One statement: whether the room is readable for the reader, its head, and the messages (Message.visibleTo,
+      // evaluated by the database) with their recipients. A readable room without a message is one row without one; no
+      // row is a room that is absent or not the reader's to read. An `after` page reads one message more than it returns,
+      // to learn whether there are more.
+      val (above, below, order, fetched) = page match {
+        case HistoryPage.Newest => (0L, Int.MaxValue.toLong + 1, "DESC", limit)
+        case HistoryPage.Before(seq) => (0L, seq.toLong, "DESC", limit)
+        case HistoryPage.After(seq) => (seq.toLong, Int.MaxValue.toLong + 1, "ASC", limit + 1)
+      }
       val found = rows(c,
-        s"""SELECT v.* FROM (SELECT room.id FROM rooms room WHERE room.id=? AND $Readable) readable LEFT JOIN LATERAL (
+        s"""SELECT readable.last_seq AS head, v.* FROM (SELECT room.id, room.last_seq FROM rooms room WHERE room.id=? AND $Readable) readable LEFT JOIN LATERAL (
               SELECT $MessageColumns FROM messages m
-              WHERE m.room_id=readable.id AND m.seq<?
-                AND (? OR NOT m.direct OR m.sender_owner=?
-                  OR EXISTS (SELECT 1 FROM message_recipients r WHERE r.room_id=m.room_id AND r.seq=m.seq AND r.owner=?))
-              ORDER BY m.seq DESC LIMIT ?) v ON true""",
-        room, owner.isEmpty, owner.getOrElse(""), before.fold(Int.MaxValue.toLong + 1)(_.toLong), owner.isEmpty, owner.getOrElse(""), owner.getOrElse(""), limit)(r =>
-        Option.when(r.getObject("seq") != null)(PostgresChatStore.message(r)))
-      Option.when(found.nonEmpty)(found.flatten.reverse)
+              WHERE m.room_id=readable.id AND m.seq>? AND m.seq<? AND $Visible
+              ORDER BY m.seq $order LIMIT ?) v ON true""",
+        (Seq[Any](room) ++ readableBy(reader) ++ Seq[Any](above, below) ++ visible(reader) ++ Seq[Any](fetched))*)(r =>
+        r.getInt("head") -> Option.when(r.getObject("seq") != null)(PostgresChatStore.message(r)))
+      found.headOption.map { case (head, _) =>
+        val messages = found.flatMap(_._2).sortBy(_.seq)
+        page match {
+          case HistoryPage.After(_) => HistoryRead(head, messages.take(limit), more = messages.size > limit)
+          case _ => HistoryRead(head, messages, more = false)
+        }
+      }
     }
-    def roster(room: String, owner: Option[String]): Option[(Room, Vector[Participant])] = {
+    def readable(room: String, reader: Reader): Option[Room] =
+      rows(c, s"SELECT ${RoomColumns.split(',').map("room." + _).mkString(",")} FROM rooms room WHERE room.id=? AND $Readable", (Seq[Any](room) ++ readableBy(reader))*)(PostgresChatStore.room).headOption
+    def roster(room: String, reader: Reader): Option[(Room, Vector[Participant])] = {
       // One statement, as history: the room, whether it is readable, and its participants.
       val found = rows(c,
-        s"""SELECT room.id AS r_id,room.topic AS r_topic,room.retention_days AS r_retention_days,room.last_seq AS r_last_seq,
-                   room.created_by AS r_created_by,room.created_at AS r_created_at,p.*
+        s"""SELECT ${prefixedRoom("room")},p.*
             FROM rooms room LEFT JOIN participants p ON p.room_id=room.id WHERE room.id=? AND $Readable ORDER BY p.id""",
-        room, owner.isEmpty, owner.getOrElse("")) { r =>
-        val read = Room(r.getString("r_id"), r.getString("r_topic"), r.getInt("r_retention_days"), r.getInt("r_last_seq"), r.getString("r_created_by"),
-          r.getTimestamp("r_created_at").toInstant)
-        read -> Option.when(r.getObject("id") != null)(participant(r))
+        (Seq[Any](room) ++ readableBy(reader))*) { r =>
+        PostgresChatStore.room(r, "r_") -> Option.when(r.getObject("id") != null)(participant(r))
       }
       found.headOption.map((read, _) => read -> found.flatMap(_._2))
     }
 
+    def absent(room: String, seenBefore: Instant, at: Instant): Int =
+      update(c, "UPDATE participants SET state='left',left_at=? WHERE room_id=? AND state='active' AND GREATEST(last_seen_at,active_since)<?", at, room, seenBefore)
     def expire(room: String, cutoff: Instant): Expired = {
       val messages = update(c, "DELETE FROM messages WHERE room_id=? AND created_at<?", room, cutoff)
       val participants = update(c, "DELETE FROM participants WHERE room_id=? AND state='left' AND left_at<?", room, cutoff)
-      Expired(messages, participants)
+      Expired(messages, participants, 0)
     }
   }
 }

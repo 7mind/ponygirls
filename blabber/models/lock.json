@@ -3,8 +3,8 @@
   "locks" : {
     "blabber.api" : [
       {
-        "version" : "0.1.0",
-        "sigId" : "1c8c094bb5f69133ecffd1097921c3f8934737c8254d9e8958cf86d0eab963b9"
+        "version" : "0.2.0",
+        "sigId" : "fb647696d707189bbf95bea5222aaa1e4ae1e29e040ce50260a5716bad16fac6"
       }
     ]
   }

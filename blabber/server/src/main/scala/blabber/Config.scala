@@ -9,6 +9,9 @@ import ponygirls.runtime.{DatabaseWait, JdbcConfig, JdbcLimits, JdbcPoolSizing}
 import scala.concurrent.duration.*
 
 final case class RetentionConfig(defaultDays: Int, sweepInterval: FiniteDuration)
+/** `othersDirect`: whether an administrator on a browser session may ask to read direct messages between other
+  * accounts (`othersDirect` of a history request). */
+final case class AdministratorsConfig(othersDirect: Boolean)
 final case class Config(
   listenHost: String,
   listenPort: Int,
@@ -19,7 +22,8 @@ final case class Config(
   auth: AuthConfig,
   limits: Limits,
   presenceWindow: FiniteDuration,
-  retention: RetentionConfig
+  retention: RetentionConfig,
+  administrators: AdministratorsConfig
 )
 
 /** Every member is required and no other member is accepted; the only optional ones are those the shared database
@@ -67,7 +71,8 @@ object Config {
     if (bytes.length > MaxConfigBytes) throw ConfigFault("configuration file too large")
     val json = LosslessJson.parseUtf8(bytes, LosslessJson.StandardLimits).toOption.flatMap(value => io.circe.parser.parse(LosslessJson.encode(value)).toOption)
       .getOrElse(throw ConfigFault("configuration is not valid JSON"))
-    val root = new Section(json.hcursor, "", Set("listenHost", "listenPort", "maxConnections", "database", "auth", "limits", "presenceWindowMs", "retention"), Set.empty)
+    val root = new Section(json.hcursor, "", Set("listenHost", "listenPort", "maxConnections", "database", "auth", "limits", "presenceWindowMs", "retention",
+      "administrators"), Set.empty)
 
     val host = root.string("listenHost")
     if (com.comcast.ip4s.Host.fromString(host).isEmpty) fail("listenHost")
@@ -95,7 +100,9 @@ object Config {
       m.int("postsPerMinute", 1, 6000), m.millis("duplicateWindowMs", 1, hour), m.millis("pullMaxWaitMs", 0, MaxPullWait.toMillis.toInt),
       m.int("pullMaxLimit", 1, 1000), m.int("historyMaxLimit", 1, 1000))
     val r = root.section("retention", Set("defaultDays", "sweepIntervalMs"), Set.empty)
+    val a = root.section("administrators", Set("othersDirect"), Set.empty)
     Config(host, root.int("listenPort", 1, 65535), root.int("maxConnections", 1, 65536), database, startWait, pool, AuthConfig(users), limits,
-      root.millis("presenceWindowMs", 1000, hour), RetentionConfig(r.int("defaultDays", 1, 3650), r.millis("sweepIntervalMs", 1000, 24 * hour)))
+      root.millis("presenceWindowMs", 1000, hour), RetentionConfig(r.int("defaultDays", 1, 3650), r.millis("sweepIntervalMs", 1000, 24 * hour)),
+      AdministratorsConfig(a.boolean("othersDirect")))
   }
 }

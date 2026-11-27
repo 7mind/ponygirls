@@ -9,17 +9,17 @@ import scala.concurrent.duration.*
 trait AttachContract { self: ContractBase =>
   check("attach creates the room with the default retention, no topic and the creator, and the participant at the room head") { world => for {
     attached <- world.attach(Alice, "pi:a1", "api", about = "writes the API")
-    _ = assertEquals(attached.room, Room(MainRoom, "", RetentionDays, 0, "alice", Start))
+    _ = assertEquals(attached.room, Room(MainRoom, "", RetentionDays, 0, "alice", Start, None))
     _ = assertEquals(attached.cursor, 0)
     own = attached.participant
     _ = assertEquals(own.participant.handle.text, "alice/api")
     _ = assertEquals((own.participant.owner, own.participant.nick, own.participant.kind), ("alice", "api", ParticipantKind.Agent))
-    _ = assertEquals((own.participant.sessionKey, own.participant.agent), ("pi:a1", AgentInfo("", "", "pi", "a1", "", "")))
+    _ = assertEquals((own.participant.sessionKey, own.participant.agent, own.participant.displayName), (Some("pi:a1"), Some(AgentInfo("", "", "pi", "a1", "", "")), ""))
     _ = assertEquals((own.participant.about, own.participant.accept, own.participant.ackedSeq), ("writes the API", Accept.Room, 0))
     _ = assertEquals((own.presence, own.participant.activity, own.participant.lastSeenAt), (Presence.Online, Activity.Unknown, Some(Start)))
     _ = assertEquals(attached.roster, Vector(own))
     agent <- world.attach(Bob, "claude:b1", "reviewer")
-    _ = assertEquals((agent.participant.participant.kind, agent.participant.participant.agent.harness), (ParticipantKind.Agent, "claude"))
+    _ = assertEquals((agent.participant.participant.kind, agent.participant.participant.agent.map(_.harness)), (ParticipantKind.Agent, Some("claude")))
     _ = assertEquals(agent.roster.map(_.participant.handle.text), Vector("alice/api", "bob/reviewer"))
     _ = assertEquals(agent.room.createdBy, "alice")
   } yield () }
@@ -42,7 +42,7 @@ trait AttachContract { self: ContractBase =>
     val agent = AgentInfo("u" * 64, "h" * 253, "abcdefghijklmnop", "s" * 128, "m" * 200, "e" * 16)
     world.attach(Alice, agent.sessionKey, "n" * 32, room = "r" * 63, about = astral, topic = Some(astral), agent = Some(agent)).map { attached =>
       assertEquals(attached.participant.participant.about, astral)
-      assertEquals(attached.participant.participant.agent, agent)
+      assertEquals(attached.participant.participant.agent, Some(agent))
       assertEquals(attached.room.topic, astral)
     }
   }
@@ -65,18 +65,18 @@ trait AttachContract { self: ContractBase =>
     val after = AgentInfo("", "laptop", "pi", "a1", "openai/gpt-5.1:high@eu+1", "")
     for {
       first <- world.attach(Alice, "pi:a1", "api", about = "one", agent = Some(before))
-      _ = assertEquals(first.participant.participant.agent, before)
+      _ = assertEquals(first.participant.participant.agent, Some(before))
       _ <- world.attach(Bob, "pi:b1", "reviewer")
       again <- world.attach(Alice, "pi:a1", "backend", about = "two", accept = Accept.Own, agent = Some(after))
       p = again.participant.participant
       _ = assertEquals(p.id, first.participant.participant.id)
-      _ = assertEquals((p.nick, p.about, p.accept, p.agent, p.state), ("backend", "two", Accept.Own, after, ParticipantState.Active))
-      _ = assertEquals(again.roster.map(v => v.participant.handle.text -> v.participant.agent), Vector("alice/backend" -> after, "bob/reviewer" -> agentOf("pi:b1")))
+      _ = assertEquals((p.nick, p.about, p.accept, p.agent, p.state), ("backend", "two", Accept.Own, Some(after), ParticipantState.Active))
+      _ = assertEquals(again.roster.map(v => v.participant.handle.text -> v.participant.agent), Vector("alice/backend" -> Some(after), "bob/reviewer" -> Some(agentOf("pi:b1"))))
       _ <- world.detachSession(Alice, "pi:a1")
       back <- world.attach(Alice, "pi:a1", "backend", agent = Some(before))
-      _ = assertEquals(back.participant.participant.agent, before)
+      _ = assertEquals(back.participant.participant.agent, Some(before))
       roster <- world.service.roster(Bob, MainRoom)
-      _ = assertEquals(roster.participants.map(_.participant.agent), Vector(before, agentOf("pi:b1")))
+      _ = assertEquals(roster.participants.map(_.participant.agent), Vector(Some(before), Some(agentOf("pi:b1"))))
     } yield ()
   }
 
@@ -98,7 +98,7 @@ trait AttachContract { self: ContractBase =>
       _ = assertEquals(rooms, Vector.empty)
       accepted <- List(agent, agent.copy(username = "a.b_c@d-e"), agent.copy(hostname = ""), agent.copy(model = "a/b:c@d+e_f.g-h"), agent.copy(effort = "x-high"),
         AgentInfo("", "", "pi", "a1", "", "")).traverse(reported => world.attach(Alice, "pi:a1", "api", agent = Some(reported)).map(_.participant.participant.agent -> reported))
-      _ = accepted.foreach((stored, reported) => assertEquals(stored, reported))
+      _ = accepted.foreach((stored, reported) => assertEquals(stored, Some(reported)))
     } yield ()
   }
 
@@ -149,7 +149,7 @@ trait AttachContract { self: ContractBase =>
     _ = assertEquals(bodies(missed.messages), Vector("four", "five", "six"))
   } yield () }
 
-  check("a topic that differs is set and recorded as one System message of the caller; the same topic records nothing") { world => for {
+  check("a topic that differs is set and recorded as one System message Topic of the caller, whose body is the topic; the same topic records nothing") { world => for {
     created <- world.attach(Alice, "pi:a1", "api", topic = Some("release 12"))
     _ = assertEquals((created.room.topic, created.room.lastSeq, created.cursor), ("release 12", 1, 1))
     _ <- world.attach(Bob, "pi:b1", "reviewer", topic = Some("release 12"))
@@ -160,12 +160,13 @@ trait AttachContract { self: ContractBase =>
     cleared <- world.attach(Bob, "pi:b1", "reviewer", topic = Some(""))
     _ = assertEquals((cleared.room.topic, cleared.room.lastSeq), ("", 3))
     all <- world.history(Root)
-    _ = assertEquals(all.map(m => (m.seq, m.kind, m.senderHandle, m.body, m.to, m.createdAt)), Vector(
-      (1, MessageKind.System, "alice/api", "topic: release 12", Vector.empty, Start),
-      (2, MessageKind.System, "bob/reviewer", "topic: release 13", Vector.empty, Start),
-      (3, MessageKind.System, "bob/reviewer", "topic: ", Vector.empty, Start)))
+    _ = assertEquals(all.map(m => (m.seq, m.kind, m.event, m.actor, from(m), m.sender.map(_.kind), m.body, m.to, m.createdAt)), Vector(
+      (1, MessageKind.System, Some(SystemEvent.Topic), "alice", Some("alice/api"), Some(ParticipantKind.Agent), "release 12", Vector.empty, Start),
+      (2, MessageKind.System, Some(SystemEvent.Topic), "bob", Some("bob/reviewer"), Some(ParticipantKind.Agent), "release 13", Vector.empty, Start),
+      (3, MessageKind.System, Some(SystemEvent.Topic), "bob", Some("bob/reviewer"), Some(ParticipantKind.Agent), "", Vector.empty, Start)))
+    _ = assertEquals(all.map(_.agent), Vector(Some(agentOf("pi:a1")), Some(agentOf("pi:b1")), Some(agentOf("pi:b1"))))
     listed <- world.service.rooms(Alice)
-    _ = assertEquals(listed.map(room => (room.topic, room.lastSeq)), Vector(("", 3)))
+    _ = assertEquals(listed.map(entry => (entry.room.topic, entry.room.lastSeq)), Vector(("", 3)))
   } yield () }
 
   check("presence is Online within the presence window, Away after it, Online again after a pull, Left after a detach") { world => for {
@@ -196,13 +197,16 @@ trait AttachContract { self: ContractBase =>
     _ <- world.attach(Bob, "pi:b1", "reviewer", room = "three")
     _ <- world.detachSession(Alice, "pi:a1", room = "two")
     alice <- world.service.rooms(Alice); bob <- world.service.rooms(Bob); carol <- world.service.rooms(Carol); root <- world.service.rooms(Root)
-    _ = assertEquals(alice.map(_.id), Vector("one", "two"))
-    _ = assertEquals(bob.map(_.id), Vector("three", "two"))
-    _ = assertEquals(carol.map(_.id), Vector.empty)
-    _ = assertEquals(root.map(_.id), Vector("one", "three", "two"))
+    rootToken <- world.service.rooms(RootToken)
+    _ = assertEquals(alice.map(_.room.id), Vector("one", "two"))
+    _ = assertEquals(bob.map(_.room.id), Vector("three", "two"))
+    _ = assertEquals(carol.map(_.room.id), Vector.empty)
+    _ = assertEquals(root.map(e => e.room.id -> e.member), Vector("one" -> false, "three" -> false, "two" -> false))
+    // A token of an administrator's account is an ordinary token.
+    _ = assertEquals(rootToken, Vector.empty)
   } yield () }
 
-  check("history and roster are for member accounts and administrators; nobody else learns whether a room exists") { world => for {
+  check("history and roster are for member accounts and administrators on a browser session; nobody else learns whether a room exists") { world => for {
     _ <- world.attach(Alice, "pi:a1", "api")
     _ <- world.attach(Bob, "pi:b1", "reviewer")
     _ <- world.post(Alice, "pi:a1", "hello")
@@ -217,11 +221,13 @@ trait AttachContract { self: ContractBase =>
     absent <- expectFault(world.history(Carol, room = "nowhere"), FaultCode.NotFound)
     forAdmin <- expectFault(world.history(Root, room = "nowhere"), FaultCode.NotFound)
     _ = assertEquals(Set(existing.message, absent.message, forAdmin.message).size, 1)
+    _ <- expectFault(world.history(RootToken), FaultCode.NotFound)
+    _ <- expectFault(world.service.roster(RootToken, MainRoom), FaultCode.NotFound)
     rosterExisting <- expectFault(world.service.roster(Carol, MainRoom), FaultCode.NotFound)
     rosterAbsent <- expectFault(world.service.roster(Root, "nowhere"), FaultCode.NotFound)
     _ = assertEquals(rosterExisting.message, rosterAbsent.message)
     _ <- expectFault(world.service.roster(Alice, "No Room"), FaultCode.Invalid)
     rooms <- world.service.rooms(Root)
-    _ = assertEquals(rooms.map(_.id), Vector(MainRoom))
+    _ = assertEquals(rooms.map(_.room.id), Vector(MainRoom))
   } yield () }
 }
