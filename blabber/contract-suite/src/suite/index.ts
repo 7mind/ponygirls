@@ -11,6 +11,7 @@ import { agentCases } from "./agents.ts";
 import { archiveCases } from "./archive.ts";
 import { historyCursorCases, pullCursorCases } from "./cursors.ts";
 import { identityCases } from "./identity.ts";
+import { liveCases } from "./live.ts";
 import { outlookCases } from "./outlooks.ts";
 import { peopleCases } from "./people.ts";
 import { refusalCases } from "./refusals.ts";
@@ -22,7 +23,7 @@ import { visibilityCases } from "./visibility.ts";
 import { wireCases } from "./wire.ts";
 import { type ContractWorld, scenarios, type WorldProfile } from "./world.ts";
 
-export type { Capability, ContractAccount, ContractBrowser, ContractClock, ContractWorld, HeadSetter, PersonAccount, PullObserver, WireAccess, WorldProfile } from "./world.ts";
+export type { AccountChange, Capability, ContractAccount, ContractBrowser, ContractClock, ContractWorld, HeadSetter, PersonAccount, PullObserver, WireAccess, WorldProfile } from "./world.ts";
 
 /** Registers every case whose capabilities `profile` declares; `open` gives a fresh world consistent with it. */
 export function blabberClientContract(label: string, profile: WorldProfile, open: () => Promise<ContractWorld>): void {
@@ -42,4 +43,5 @@ export function blabberClientContract(label: string, profile: WorldProfile, open
   retentionCases(scenario);
   searchCases(scenario);
   wireCases(scenario);
+  liveCases(scenario);
 }
