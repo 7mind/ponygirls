@@ -852,18 +852,20 @@ chmod +x "$FAKE_BIN/probe-sandbox" "$FAKE_BIN/probe-helper"
 # PATH and an optional command prefix (e.g. env SHELLOPTS=xtrace) for the launcher.
 PROBE_PATH="$PATH"
 PROBE_PREFIX=()
+PROBE_XDG="$FAKE_XDG"
+PROBE_JQ="$(command -v jq)"
 run_probe_yolo() {
   rm -f "$PROBE_DIR"/argv "$PROBE_DIR"/env "$PROBE_DIR"/hook-env "$PROBE_DIR"/helper-env.* "$PROBE_DIR"/realpath-env
   OUT="$(
     cd "$PROJECT_DIR" &&
       HOME="$FAKE_HOME" \
       PATH="$PROBE_PATH" \
-      XDG_RUNTIME_DIR="$FAKE_XDG" \
+      XDG_RUNTIME_DIR="$PROBE_XDG" \
       YOLO_LLM_SANDBOX="$FAKE_BIN/probe-sandbox" \
       YOLO_RUNTIME_TOKEN_HELPER="$FAKE_BIN/probe-helper" \
       YOLO_SANDBOX_ENTRYPOINT="$(command -v true)" \
       YOLO_NIX_LD="$(command -v true)" \
-      YOLO_JQ="$(command -v jq)" \
+      YOLO_JQ="$PROBE_JQ" \
       YOLO_TASKSET="$(command -v taskset)" \
       YOLO_CUSTOM_PROMPT="$SCRIPT_DIR/custom-prompt.sh" \
       "${PROBE_PREFIX[@]}" bash "$SCRIPT" "$@" 2>&1
@@ -1089,8 +1091,8 @@ assert_contains "the staging failure names the variable" "$OUT" "HAYSTACK_TOKEN:
 assert_absent "the staging failure starts no sandbox" "$PROBE_DIR/argv"
 assert_no_leftover "staging failure"
 
-# 8. A signal to the launcher while a host hook runs after staging ends the
-# launch, removes the composed credentials and starts no sandbox.
+# 8. A signal to the launcher while a host hook runs ends the launch, leaves no
+# composed credential and starts no sandbox.
 export YOLO_VALIDATED_VARS="MANURE_TOKEN_FILE=$TOKEN_FILE"$'\n'"HAYSTACK_TOKEN=$TOKEN_FILE"
 for SIGNAL in TERM HUP INT; do
   case "$SIGNAL" in TERM) EXPECTED=143 ;; HUP) EXPECTED=129 ;; INT) EXPECTED=130 ;; esac
@@ -1099,6 +1101,120 @@ for SIGNAL in TERM HUP INT; do
   assert_absent "SIG$SIGNAL during a host hook starts no sandbox" "$PROBE_DIR/argv"
   assert_no_leftover "SIG$SIGNAL during a host hook"
 done
+unset YOLO_VALIDATED_VARS
+
+# Round 3. F10: a host pre-start hook that creates a registered token's file:
+# capture and conflict checks stay early, reading the file follows the hooks.
+HOOK_MADE_TOKEN="$WORKDIR/hook-made-token"
+rm -f "$HOOK_MADE_TOKEN"
+export YOLO_VALIDATED_VARS="HAYSTACK_TOKEN=$HOOK_MADE_TOKEN"
+OUT="$(YOLO_PREHOOKS_JSON="[{\"command\":\"cp '$TOKEN_FILE' '$HOOK_MADE_TOKEN'\",\"tags\":[]}]" run_yolo --profile foo pi)"
+assert_eq "a host hook may create the registered token file" "0" "$?"
+assert_contains "the hook-made token is delivered" "$OUT" "HAYSTACK_TOKEN=$TOKEN"
+rm -f "$HOOK_MADE_TOKEN"
+
+# F03: allexport, inherited, exports no credential-carrying scratch variable.
+export YOLO_VALIDATED_VARS="MANURE_TOKEN_FILE=$TOKEN_FILE"$'\n'"HAYSTACK_TOKEN="
+export HAYSTACK_TOKEN="$OTHER_TOKEN"
+PROBE_PREFIX=(env SHELLOPTS=allexport)
+run_probe_yolo cmd true
+PROBE_PREFIX=()
+assert_eq "allexport launch succeeds" "0" "$STATUS"
+assert_file_lacks "allexport: no literal in the sandbox wrapper's environment" "$PROBE_DIR/env" "$OTHER_TOKEN"
+assert_file_lacks "allexport: no file token in the sandbox wrapper's environment" "$PROBE_DIR/env" "$TOKEN"
+unset HAYSTACK_TOKEN
+
+# Tracing (ruling): inherited tracing keeps tracing the launcher outside the
+# statements that expand a credential.
+export YOLO_VALIDATED_VARS="MANURE_TOKEN_FILE=$TOKEN_FILE"$'\n'"HAYSTACK_TOKEN="
+export HAYSTACK_TOKEN="$OTHER_TOKEN"
+PROBE_PREFIX=(env SHELLOPTS=xtrace)
+run_probe_yolo cmd true
+assert_eq "traced launch succeeds" "0" "$STATUS"
+assert_contains "a traced launch with registered tokens still traces the launcher" "$OUT" $'\n+ SUBCMD=cmd\n'
+assert_not_contains "...and shows no literal" "$OUT" "$OTHER_TOKEN"
+assert_not_contains "...and no file token" "$OUT" "$TOKEN"
+# A cowboy ride passes its environment into the sandbox: the inherited trace
+# must not reach the entrypoint that loads the credentials.
+run_probe_yolo --cowboy-ride cmd true
+assert_eq "traced cowboy launch succeeds" "0" "$STATUS"
+TESTS_RUN=$((TESTS_RUN + 1))
+grep -q '^SHELLOPTS=.*xtrace' "$PROBE_DIR/env"
+case "$?" in
+  1) ;;
+  0) echo "FAIL: traced cowboy launch hands xtrace to the sandbox"; FAILURES=$((FAILURES + 1)) ;;
+  *) echo "FAIL: traced cowboy launch: the wrapper environment could not be read"; FAILURES=$((FAILURES + 1)) ;;
+esac
+PROBE_PREFIX=()
+unset HAYSTACK_TOKEN
+
+# F05: a generic secret value that contains a newline is refused before the
+# environment file is composed (it could add a line for a registered name).
+GENERIC_SECRET="$WORKDIR/generic-secret"
+printf 'x\nMANURE_TOKEN=%s\n' "$OTHER_TOKEN" > "$GENERIC_SECRET"
+export YOLO_VALIDATED_VARS="MANURE_TOKEN_FILE=$TOKEN_FILE"
+YOLO_SECRET_VARS="OTHER_SECRET=$GENERIC_SECRET" run_probe_yolo cmd true
+assert_eq "a multi-line generic secret is refused" "3" "$STATUS"
+assert_contains "the multi-line refusal names the variable" "$OUT" "OTHER_SECRET: a secret value cannot contain a newline"
+assert_not_contains "the multi-line refusal shows no value" "$OUT" "$OTHER_TOKEN"
+assert_absent "the multi-line refusal starts no sandbox" "$PROBE_DIR/argv"
+assert_no_leftover "multi-line generic secret"
+
+# F07: generic and registered secrets share one checked composition: the first
+# creation fails once; the launch stops, naming the variable, before any handoff.
+printf 'generic-value\n' > "$GENERIC_SECRET"
+printf '%s\n' \
+  "#!$_bash_path" \
+  "for a in \"\$@\"; do [[ \"\$a\" == */yolo-secrets.* && ! -e '$PROBE_DIR/mktemp-failed' ]] && { : > '$PROBE_DIR/mktemp-failed'; echo 'mktemp: refused once by the test' >&2; exit 1; }; done" \
+  "exec '$(command -v mktemp)' \"\$@\"" > "$SHADOW_BIN/mktemp"
+chmod +x "$SHADOW_BIN/mktemp"
+rm -f "$PROBE_DIR/mktemp-failed"
+export YOLO_VALIDATED_VARS="HAYSTACK_TOKEN=$TOKEN_FILE"
+PROBE_PATH="$SHADOW_BIN:$PATH"
+YOLO_SECRET_VARS="OTHER_SECRET=$GENERIC_SECRET" run_probe_yolo cmd true
+PROBE_PATH="$PATH"
+rm -f "$SHADOW_BIN/mktemp"
+assert_eq "a failed shared composition stops the launch" "3" "$STATUS"
+assert_contains "the failed composition names the variable" "$OUT" "OTHER_SECRET: cannot stage the credential"
+assert_absent "the failed composition starts no sandbox" "$PROBE_DIR/argv"
+assert_no_leftover "failed shared composition"
+
+# F04: a staging directory inside a directory bound writable is refused.
+PROBE_XDG="$PROJECT_DIR/xdg-inside-workspace"
+mkdir -p "$PROBE_XDG"
+export YOLO_VALIDATED_VARS="MANURE_TOKEN_FILE=$TOKEN_FILE"
+run_probe_yolo cmd true
+assert_eq "a staging directory inside the workspace is refused" "3" "$STATUS"
+assert_contains "the refusal names the writable bind" "$OUT" "lies inside $PROJECT_DIR, which the sandbox can write"
+assert_absent "the writable-staging refusal starts no sandbox" "$PROBE_DIR/argv"
+LEFTOVER="$(find "$PROBE_XDG" -mindepth 1 -print)"
+assert_eq "writable-staging refusal: leftover search runs" "0" "$?"
+assert_eq "writable-staging refusal: nothing remains" "" "$LEFTOVER"
+rm -rf "$PROBE_XDG"
+# F08: a staging path the bind specification cannot carry (a comma) is refused.
+PROBE_XDG="$WORKDIR/xdg,comma"
+mkdir -p "$PROBE_XDG"
+run_probe_yolo cmd true
+assert_eq "a staging directory with a comma is refused" "3" "$STATUS"
+assert_contains "the comma refusal says why" "$OUT" "contains a comma"
+assert_absent "the comma refusal starts no sandbox" "$PROBE_DIR/argv"
+rm -rf "$PROBE_XDG"
+PROBE_XDG="$FAKE_XDG"
+# F08: a credential bind whose source is missing stops the launch. The shadow
+# jq (run while the agent prompt is composed, after staging) removes the
+# token copies once they exist.
+printf '%s\n' \
+  "#!$_bash_path" \
+  "for d in '$FAKE_XDG'/yolo-tokens.*; do [[ -d \"\$d\" ]] && rm -rf -- \"\$d\"; done" \
+  "exec '$(command -v jq)' \"\$@\"" > "$SHADOW_BIN/jq"
+chmod +x "$SHADOW_BIN/jq"
+PROBE_JQ="$SHADOW_BIN/jq"
+YOLO_PROMPT_JSON='[{"target":"pi","tags":[],"prompt":"x"}]' run_probe_yolo --profile foo pi
+PROBE_JQ="$(command -v jq)"
+assert_eq "a missing credential bind source stops the launch" "3" "$STATUS"
+assert_contains "the missing source is named" "$OUT" "MANURE_TOKEN_FILE: the staged credential is missing"
+assert_absent "the missing source starts no sandbox" "$PROBE_DIR/argv"
+assert_no_leftover "missing credential bind source"
 unset YOLO_VALIDATED_VARS
 
 # Specified: managed home supplies named-profile assets, not auth/state.
@@ -1523,13 +1639,14 @@ mkdir -p "$TOKEN_E2E_BIN"
 chmod +x "$TOKEN_E2E_BIN/bwrap"
 TOKEN_E2E_TOOL="$WORKDIR/token-e2e-tool.sh"
 # The tool runs with the environment the stand-in builds (no PATH in cowboy
-# mode), so it names its programs by absolute path. TOKEN_ORIGINAL, when set,
+# mode), so it names its programs by absolute path. Like bwrap, the last bind
+# covering the token file's path decides what it reads. TOKEN_ORIGINAL, when set,
 # names a host file the bound token file must equal byte for byte.
 {
   printf '%s\n' 'printf "literal=%s\n" "${MANURE_TOKEN:+set}"'
   printf '%s\n' 'f="${MANURE_TOKEN_FILE-}"; best=; src='
   printf '%s\n' 'while IFS=$'"'"'\t'"'"' read -r dest source; do'
-  printf '%s\n' '  if [[ -n "$f" && ( "$dest" == / || "$f" == "$dest" || "$f" == "$dest"/* ) && ${#dest} -gt ${#best} ]]; then best="$dest"; src="$source"; fi'
+  printf '%s\n' '  if [[ -n "$f" && ( "$dest" == / || "$f" == "$dest" || "$f" == "$dest"/* ) ]]; then best="$dest"; src="$source"; fi'
   printf '%s\n' "done < '$TOKEN_E2E_BINDS'"
   printf '%s\n' 'if [[ -z "$best" ]]; then printf "bound=none\n"; exit 0; fi'
   printf '%s\n' 'host="$src${f#"$best"}"; [[ "$best" == / ]] && host="$f"'
@@ -1574,6 +1691,25 @@ for ORIGINAL in "$TOKEN_FILE" "$RAW_TOKEN_FILE"; do
   assert_eq "exact copy of $ORIGINAL launches" "0" "$?"
   assert_eq "the sandbox's copy of $ORIGINAL has its exact bytes" $'literal=\nbound='"$TOKEN"$'\nsame-bytes=0' "$OUT"
 done
+
+# F04: the private copies are bound after every other bind: an explicit bind
+# of another directory at their destination, or at an ancestor, covers nothing.
+FAKE_COPIES="$WORKDIR/fake-copies"
+mkdir -p "$FAKE_COPIES"
+printf '%s' "$OTHER_TOKEN" > "$FAKE_COPIES/MANURE_TOKEN"
+export YOLO_VALIDATED_VARS="MANURE_TOKEN_FILE=$TOKEN_FILE"
+for COVER in /run/yolo-tokens /run; do
+  if [[ "$COVER" == /run ]]; then mkdir -p "$FAKE_COPIES/yolo-tokens"; cp "$FAKE_COPIES/MANURE_TOKEN" "$FAKE_COPIES/yolo-tokens/"; fi
+  OUT="$(run_token_e2e "$WORKDIR/token-e2e.err" --bind "$FAKE_COPIES,$COVER")"
+  assert_eq "a bind at $COVER launches" "0" "$?"
+  assert_eq "a bind at $COVER does not cover the private copy" $'literal=\nbound='"$TOKEN" "$OUT"
+done
+
+# Tracing (ruling): --trace with a registered token still prints the launch trace.
+OUT="$(run_token_e2e "$WORKDIR/token-e2e.err" --trace)"
+assert_eq "traced launch with a registered token succeeds" "0" "$?"
+assert_contains "traced launch with a registered token prints the exec of bwrap" "$(e2e_trace_shape "$WORKDIR/token-e2e.err")" "+ T exec bwrap "
+assert_file_lacks "traced launch with a registered token shows no token" "$WORKDIR/token-e2e.err" "$TOKEN"
 
 # 3. --env with a literal for a file-registered token: before the fix the tool
 # got both variables and the literal was in the arguments and the trace.

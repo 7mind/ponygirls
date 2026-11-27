@@ -47,6 +47,27 @@ scratch_exports=()
 for scratch in token content file size name default_file file_name store bytes final_lf loc hex roots root; do
   scratch_exports+=("$scratch=caller-value")
 done
+# A readlink that fails as it does without /proc.
+mkdir -p "$work/noproc"
+printf '%s\n' "#!$(command -v bash)" 'exit 1' > "$work/noproc/readlink"
+chmod +x "$work/noproc/readlink"
+# exec_mode_check LABEL [ENV...]: in exec mode only NAME carries the
+# credential, and the caller's own 'token' reaches the consumer unchanged.
+exec_mode_check() {
+  local label="$1" carriers_status=0 callers_status=0 carriers callers
+  shift
+  env "$@" "${scratch_exports[@]}" "${name}_FILE=$work/lf" bash "$helper" "$name" '' env > "$work/exec-env"
+  carriers="$(grep -F -- "$token" "$work/exec-env")" || carriers_status=$?
+  [[ "$carriers_status" == 0 && "$carriers" == "$name=$token" ]] || { echo "exec mode ($label): the credential reaches the consumer other than as $name" >&2; exit 1; }
+  callers="$(grep -c -x -- 'token=caller-value' "$work/exec-env")" || callers_status=$?
+  [[ "$callers_status" == 0 && "$callers" == 1 ]] || { echo "exec mode ($label): the caller's own 'token' did not reach the consumer" >&2; exit 1; }
+}
+
+# run_cases PLATFORM: the cases for the helper's implementation on PLATFORM
+# (uname -s as the helper sees it). Linux reads by descriptor; Darwin reads by
+# path and keeps the expectations it had before descriptor reading existed.
+run_cases() {
+local platform="$1"
 for name in HAYSTACK_TOKEN MANURE_TOKEN; do
   resolved=$(bash "$helper" "$name" "$work/raw")
   [[ "$resolved" == "$token" ]]
@@ -83,10 +104,15 @@ for name in HAYSTACK_TOKEN MANURE_TOKEN; do
   # An inherited NIX_STORE_DIR adds a store to refuse; /nix/store stays refused.
   reject env NIX_STORE_DIR="$work/store" bash "$helper" "$name" "$work/real-store-link"
   expect_reason 'token file resolves into the Nix store'
-  # A path that contains a newline is refused, given directly or reached
-  # through a link; a truncated spelling must not select the sibling.
+  # A given path that contains a newline is refused.
   reject bash "$helper" "$name" "$work/nl/tok"$'\n'
   expect_reason 'token file path contains a newline'
+  # Exec mode, also with allexport inherited.
+  exec_mode_check plain
+  exec_mode_check allexport SHELLOPTS=allexport
+  [[ "$platform" == Linux ]] || continue
+  # Linux only (descriptor reading): a link whose target name ends in a newline
+  # is refused rather than resolved to the sibling the truncated name selects.
   reject bash "$helper" "$name" "$work/nl-link"
   expect_reason 'token file path contains a newline'
   # A replacement of the path after the check changes nothing: the shadow
@@ -97,15 +123,20 @@ for name in HAYSTACK_TOKEN MANURE_TOKEN; do
   swapped="$(PATH="$work/shadow:$PATH" NIX_STORE_DIR="$work/store2" bash "$helper" "$name" "$work/swap-token")"
   [[ -e "$work/swapped" ]] || { echo 'the controlled replacement did not happen' >&2; exit 1; }
   [[ "$swapped" == "$token" ]] || { echo 'a replacement after the check changed what was read' >&2; exit 1; }
-  # Exec mode: whatever the caller exported under the helper's scratch names,
-  # only the intended variable carries the credential to the consumer, and the
-  # caller's own values reach it unchanged.
-  env "${scratch_exports[@]}" "${name}_FILE=$work/lf" bash "$helper" "$name" '' env > "$work/exec-env"
-  carriers_status=0
-  carriers="$(grep -F -- "$token" "$work/exec-env")" || carriers_status=$?
-  [[ "$carriers_status" == 0 && "$carriers" == "$name=$token" ]] || { echo "exec mode: the credential reaches the consumer other than as $name" >&2; exit 1; }
-  callers_status=0
-  callers="$(grep -c -x -- 'token=caller-value' "$work/exec-env")" || callers_status=$?
-  [[ "$callers_status" == 0 && "$callers" == 1 ]] || { echo "exec mode: the caller's own 'token' did not reach the consumer" >&2; exit 1; }
+  # Without /proc the descriptor cannot be located: a clear refusal.
+  reject env PATH="$work/noproc:$PATH" bash "$helper" "$name" "$work/lf"
+  expect_reason 'reading a token file on Linux needs /proc (/proc/self/fd)'
 done
+}
+
+native="$(uname -s)"
+run_cases "$native"
+if [[ "$native" == Linux ]]; then
+  # The Darwin implementation is portable shell: run its cases here too, with
+  # a uname that reports Darwin.
+  mkdir -p "$work/darwin-uname"
+  printf '%s\n' "#!$(command -v bash)" 'echo Darwin' > "$work/darwin-uname/uname"
+  chmod +x "$work/darwin-uname/uname"
+  PATH="$work/darwin-uname:$PATH" run_cases Darwin
+fi
 echo 'runtime-token tests passed'

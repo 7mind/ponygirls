@@ -1271,6 +1271,9 @@
             bash yolo-darwin/profile-test.sh
             touch $out
           '';
+          yolo-token-registrations-eval = import ./nix/tests/yolo-token-registrations-eval.nix {
+            inherit pkgs nixpkgs;
+          };
           yolo-forge-tokens-eval = import ./nix/tests/yolo-forge-tokens-eval.nix {
             inherit pkgs nixpkgs;
             yoloHmModule = import ./nix/hm/yolo.nix { inherit inputs; };
