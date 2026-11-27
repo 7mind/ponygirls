@@ -24,19 +24,30 @@ export interface BlabberState {
   v: typeof STATE_VERSION;
   sessionId: string;
   enabled: boolean;
+  /** The service instance of the last enable (the normalized endpoint); null in a session that never enabled. */
+  endpoint: string | null;
   /** The room of the last enable; null in a session that never enabled. */
   room: string | null;
   nick: string | null;
   about: string;
   wake: WakeMode;
   accept: AcceptMode;
-  /** The cursor of `room` that the journal alone establishes at the time of the entry. */
+  /** The cursor of `room` on `endpoint` that the journal alone establishes at the time of the entry. */
   cursor: number;
+}
+
+/** What a cursor belongs to: one session's membership of one room of one service instance. */
+export interface CheckpointKey {
+  sessionId: string;
+  endpoint: string;
+  room: string;
 }
 
 export interface BatchDetails {
   v: typeof STATE_VERSION;
   sessionId: string;
+  /** The service instance the batch was pulled from; null on an entry that does not say. */
+  endpoint: string | null;
   room: string;
   firstSeq: number;
   lastSeq: number;
@@ -66,7 +77,7 @@ function sequence(value: unknown): value is number {
 }
 
 export function disabledState(sessionId: string): BlabberState {
-  return { v: STATE_VERSION, sessionId, enabled: false, room: null, nick: null, about: "", wake: DEFAULT_WAKE, accept: DEFAULT_ACCEPT, cursor: 0 };
+  return { v: STATE_VERSION, sessionId, enabled: false, endpoint: null, room: null, nick: null, about: "", wake: DEFAULT_WAKE, accept: DEFAULT_ACCEPT, cursor: 0 };
 }
 
 export function parseState(data: unknown): BlabberState | null {
@@ -74,20 +85,22 @@ export function parseState(data: unknown): BlabberState | null {
   if (value === null || value.v !== STATE_VERSION || typeof value.sessionId !== "string" || typeof value.enabled !== "boolean") return null;
   if (value.room !== null && (typeof value.room !== "string" || !ROOM_PATTERN.test(value.room))) return null;
   if (value.nick !== null && typeof value.nick !== "string") return null;
+  if (value.endpoint !== null && typeof value.endpoint !== "string") return null;
   if (typeof value.about !== "string" || !sequence(value.cursor)) return null;
   const wake = WAKE_MODES.find((mode) => mode === value.wake);
   const accept = ACCEPT_MODES.find((mode) => mode === value.accept);
   if (wake === undefined || accept === undefined) return null;
-  if (value.enabled && (value.room === null || value.nick === null)) return null;
-  return { v: STATE_VERSION, sessionId: value.sessionId, enabled: value.enabled, room: value.room, nick: value.nick, about: value.about, wake, accept, cursor: value.cursor };
+  if (value.enabled && (value.room === null || value.nick === null || value.endpoint === null)) return null;
+  return { v: STATE_VERSION, sessionId: value.sessionId, enabled: value.enabled, endpoint: value.endpoint, room: value.room, nick: value.nick, about: value.about, wake, accept, cursor: value.cursor };
 }
 
 export function parseBatchDetails(details: unknown): BatchDetails | null {
   const value = row(details);
   if (value === null || value.v !== STATE_VERSION || typeof value.sessionId !== "string" || typeof value.room !== "string") return null;
+  if (value.endpoint !== undefined && value.endpoint !== null && typeof value.endpoint !== "string") return null;
   if (!sequence(value.firstSeq) || !sequence(value.lastSeq) || !sequence(value.count) || !sequence(value.omitted) || !sequence(value.direct) || typeof value.triggered !== "boolean") return null;
-  return { v: STATE_VERSION, sessionId: value.sessionId, room: value.room, firstSeq: value.firstSeq, lastSeq: value.lastSeq, count: value.count,
-    omitted: value.omitted, direct: value.direct, triggered: value.triggered };
+  return { v: STATE_VERSION, sessionId: value.sessionId, endpoint: typeof value.endpoint === "string" ? value.endpoint : null, room: value.room,
+    firstSeq: value.firstSeq, lastSeq: value.lastSeq, count: value.count, omitted: value.omitted, direct: value.direct, triggered: value.triggered };
 }
 
 function sessionIdOf(data: unknown): string | null {
@@ -121,75 +134,106 @@ function batchesOf(entries: readonly JournalEntry[], sessionId: string): BatchDe
   return batches;
 }
 
-/** The largest `lastSeq` among this session's delivered batches of `room`, anywhere in the journal; null without one. */
-export function journalCursor(entries: readonly JournalEntry[], sessionId: string, room: string): number | null {
+/** The largest `lastSeq` among the delivered batches of this membership, anywhere in the journal; null without one. */
+export function journalCursor(entries: readonly JournalEntry[], key: CheckpointKey): number | null {
   let cursor: number | null = null;
-  for (const batch of batchesOf(entries, sessionId)) {
-    if (batch.room === room && (cursor === null || batch.lastSeq > cursor)) cursor = batch.lastSeq;
+  for (const batch of batchesOf(entries, key.sessionId)) {
+    if (batch.room === key.room && batch.endpoint === key.endpoint && (cursor === null || batch.lastSeq > cursor)) cursor = batch.lastSeq;
   }
   return cursor;
 }
 
-/** The cursor of the newest state entry of this session that names `room`; null without one. */
-export function stateCursor(entries: readonly JournalEntry[], sessionId: string, room: string): number | null {
+/** The cursor of the newest state entry of this membership; null without one. */
+export function stateCursor(entries: readonly JournalEntry[], key: CheckpointKey): number | null {
   for (let index = entries.length - 1; index >= 0; index--) {
     const entry = entries[index]!;
     if (entry.type !== "custom" || entry.customType !== STATE_TYPE) continue;
     const state = parseState(entry.data);
-    if (state !== null && state.sessionId === sessionId && state.room === room) return state.cursor;
+    if (state !== null && state.sessionId === key.sessionId && state.room === key.room && state.endpoint === key.endpoint) return state.cursor;
   }
   return null;
 }
 
-/** The cursor to resume `room` from: the larger of the delivered batches and the recorded state. */
-export function resumeCursor(entries: readonly JournalEntry[], sessionId: string, room: string): number {
-  return Math.max(journalCursor(entries, sessionId, room) ?? 0, stateCursor(entries, sessionId, room) ?? 0);
+/** The cursor to resume a membership from: the larger of its delivered batches and its recorded state. */
+export function resumeCursor(entries: readonly JournalEntry[], key: CheckpointKey): number {
+  return Math.max(journalCursor(entries, key) ?? 0, stateCursor(entries, key) ?? 0);
 }
 
 /**
- * The cursor after `/blabber enable`. A checkpoint of this session for the
- * room (a delivered batch or a recorded state) decides; only without one is
- * it the cursor `attach` returned. The server's cursor is what the session
+ * The cursor after `/blabber enable`. A checkpoint of this membership (a
+ * delivered batch or a recorded state) decides; only without one is it the
+ * cursor `attach` returned. The server's cursor is what the session
  * acknowledged, and a batch Pi accepted during a run is acknowledged before
  * the journal holds it: after a restart in that window the server is ahead
- * of what the session really has.
+ * of what the session really has. A checkpoint of a room with the same name
+ * on another service instance is not a checkpoint of this one.
  */
-export function enableCursor(entries: readonly JournalEntry[], sessionId: string, room: string, attachCursor: number): number {
-  const known = journalCursor(entries, sessionId, room) !== null || stateCursor(entries, sessionId, room) !== null;
-  return known ? resumeCursor(entries, sessionId, room) : attachCursor;
+export function enableCursor(entries: readonly JournalEntry[], key: CheckpointKey, attachCursor: number): number {
+  const known = journalCursor(entries, key) !== null || stateCursor(entries, key) !== null;
+  return known ? resumeCursor(entries, key) : attachCursor;
 }
 
 export interface WakeState {
   /** Deliveries that may still start or continue a run before the user's next input. */
   budget: number;
+  /** Nothing starts or continues a run before the user's next input. */
   abortHold: boolean;
 }
 
 export interface WakeEntry extends WakeState {
   v: typeof STATE_VERSION;
   sessionId: string;
+  /** Written at an orderly end of the runtime: the state then, with nothing left open. */
+  sealed: boolean;
 }
 
 export function parseWake(data: unknown): WakeEntry | null {
   const value = row(data);
-  if (value === null || value.v !== STATE_VERSION || typeof value.sessionId !== "string" || typeof value.abortHold !== "boolean") return null;
+  if (value === null || value.v !== STATE_VERSION || typeof value.sessionId !== "string" || typeof value.abortHold !== "boolean" || typeof value.sealed !== "boolean") return null;
   if (typeof value.budget !== "number" || !Number.isInteger(value.budget) || value.budget < 0 || value.budget > WAKE_BUDGET) return null;
-  return { v: STATE_VERSION, sessionId: value.sessionId, budget: value.budget, abortHold: value.abortHold };
+  return { v: STATE_VERSION, sessionId: value.sessionId, budget: value.budget, abortHold: value.abortHold, sealed: value.sealed };
+}
+
+/** An entry that a run, a prompt or an injected message leaves behind. */
+function isActivity(entry: JournalEntry): boolean {
+  return entry.type === "message" || entry.type === "custom_message";
+}
+
+function ownWakeIndex(entries: readonly JournalEntry[], sessionId: string): number {
+  for (let index = entries.length - 1; index >= 0; index--) {
+    const entry = entries[index]!;
+    if (entry.type === "custom" && entry.customType === WAKE_TYPE && sessionIdOf(entry.data) === sessionId) return index;
+  }
+  return -1;
+}
+
+/** Whether this session has any Blabber record of its own: only then does the extension write to its journal. */
+export function hasBlabberRecord(entries: readonly JournalEntry[], sessionId: string): boolean {
+  return entries.some((entry) => entry.type === "custom" && (entry.customType === STATE_TYPE || entry.customType === WAKE_TYPE) && sessionIdOf(entry.data) === sessionId);
 }
 
 /**
- * The newest `blabber-wake` entry stamped with this session id; a session
- * without one (a new, forked or cloned session) has the full budget. An entry
- * of this session that cannot be read grants nothing until the user's next input.
+ * What a runtime starts with. `continued`: the session existed before (a
+ * reload, a resume, a start on an existing file); otherwise it is new (a new
+ * session, a fork, a clone) and starts with the full budget.
+ *
+ * A continued session carries wake authority over only through proof that
+ * nothing was left open: its newest `blabber-wake` entry is a seal written at
+ * an orderly end, and no run, prompt or injected message follows it in the
+ * journal. Everything else fails closed, and the user's next input grants
+ * anew: an unsealed entry (the runtime did not end in order, or the seal
+ * could not be written), activity after the seal (a run whose abort could not
+ * be recorded leaves its messages), no entry at all in a session that has a
+ * history, and an entry that cannot be read.
  */
-export function reconstructWake(entries: readonly JournalEntry[], sessionId: string): WakeState {
-  for (let index = entries.length - 1; index >= 0; index--) {
-    const entry = entries[index]!;
-    if (entry.type !== "custom" || entry.customType !== WAKE_TYPE || sessionIdOf(entry.data) !== sessionId) continue;
-    const wake = parseWake(entry.data);
-    return wake === null ? { budget: 0, abortHold: true } : { budget: wake.budget, abortHold: wake.abortHold };
-  }
-  return { budget: WAKE_BUDGET, abortHold: false };
+export function reconstructWake(entries: readonly JournalEntry[], sessionId: string, continued: boolean): WakeState {
+  const full: WakeState = { budget: WAKE_BUDGET, abortHold: false };
+  const newest = ownWakeIndex(entries, sessionId);
+  if (newest < 0) return continued && (entries.some(isActivity) || hasBlabberRecord(entries, sessionId)) ? { budget: WAKE_BUDGET, abortHold: true } : full;
+  const wake = parseWake(entries[newest]!.data);
+  if (wake === null) return { budget: 0, abortHold: true };
+  if (wake.sealed && !entries.slice(newest + 1).some(isActivity)) return { budget: wake.budget, abortHold: wake.abortHold };
+  return { budget: wake.budget, abortHold: true };
 }
 
 /** Messages delivered into this session, all rooms. */
