@@ -51,28 +51,38 @@ mkdir -p "$T/home/project" "$T/fixtures"
 printf '%043d\n' 0 | tr 0 A > "$T/fixtures/a-token"     # 44 bytes, final LF
 printf '%043d' 0 | tr 0 Q > "$T/fixtures/q-token"       # 43 bytes
 chmod 600 "$T/fixtures/"*
-# A launcher you can point at a registration: copy the installed wrapper.
-cp "$(readlink -f "$(command -v yolo)")" "$T/yolo" && chmod u+w "$T/yolo"
-grep -n 'YOLO_VALIDATED_VARS\|YOLO_RUNTIME_TOKEN_HELPER\|exec ' "$T/yolo"
+# The installed wrapper; cat follows the profile's symlinks (no readlink -f).
+cat "$(command -v yolo)" > "$T/installed-wrapper"
+# A test launcher: only the wrapper's plumbing, none of its managed settings
+# (hooks, secrets, session variables, prompt fragments, shared-asset list), the
+# isolated home as managed configuration, and a registration from the
+# environment of each run.
+{
+  head -n 1 "$T/installed-wrapper"
+  grep -E '^ *export (YOLO_SANDBOX_EXEC|YOLO_JQ|YOLO_SQLITE|YOLO_CUSTOM_PROMPT|YOLO_SANDBOX_ENTRYPOINT|YOLO_CLIPBOARD_PROXY|YOLO_CLIPBOARD_SHIM_DIR|YOLO_TMUX|YOLO_ALLOW_TMUX_WINDOW_QUERY)=' "$T/installed-wrapper"
+  printf 'export YOLO_MANAGED_CONFIG_HOME=%s\n' "$T/home"
+  printf 'export YOLO_RUNTIME_TOKEN_HELPER=%s\n' "$CHECKOUT/nix/lib/runtime-token.sh"
+  printf 'export YOLO_VALIDATED_VARS="$TEST_REGISTRATION"\n'
+  grep -E '^ *exec ' "$T/installed-wrapper"
+} > "$T/yolo"
+chmod 700 "$T/yolo"
+cat "$T/yolo"      # check: plumbing exports, the four lines above, one exec line
 ```
 
-"Register `KEY=PATH`" means: in `$T/yolo`, set the line
-`export YOLO_VALIDATED_VARS=...` to `export YOLO_VALIDATED_VARS='KEY=PATH'`. If
-the wrapper has no such line (no service registers a token), add it together
-with `export YOLO_RUNTIME_TOKEN_HELPER=<store path of runtime-token>` taken from
-a wrapper that has it, or from `nix build .#yolo` on a Mac with Haystack
-configured. Run every step as
+`$CHECKOUT` is a checkout of this repository at the commit under test (its
+helper is the one that runs). "Register `KEY=PATH`" means `R='KEY=PATH'` in
+your shell. Run every step as
 
 ```bash
 cd "$T/home/project" && env -u HAYSTACK_TOKEN -u HAYSTACK_TOKEN_FILE \
   -u MANURE_TOKEN -u MANURE_TOKEN_FILE -u CHRONICLE_TOKEN -u CHRONICLE_TOKEN_FILE \
-  HOME="$T/home" "$T/yolo" --profile tokentest ...
+  HOME="$T/home" TEST_REGISTRATION="$R" "$T/yolo" --profile tokentest ...
 ```
 
-below abbreviated as `Y ...`. A verified non-secret store file, for the store
-checks: the helper itself,
-`S="$(grep -o '/nix/store/[^ ]*runtime-token' "$T/yolo" | head -n 1)"`; check
-`case "$S" in /nix/store/*) echo store ;; *) echo NOT-A-STORE-PATH ;; esac`
+below abbreviated as `Y ...`; extra variables for one step (a hook, a literal)
+go after `TEST_REGISTRATION="$R"`. A verified non-secret store file for the
+store checks: `S="$(grep -o '/nix/store/[^" ]*' "$T/installed-wrapper" | head -n 1)"`;
+check that `case "$S" in /nix/store/*) [ -f "$S" ] && echo store ;; esac`
 prints `store` before using it.
 
 ## A. Projected settings files are writable
@@ -80,15 +90,15 @@ prints `store` before using it.
 **Weakness.** A named profile has no bind mounts on macOS, so the launcher
 copies the Home Manager assets (Pi: `settings.json`, `mcp.json`, `extensions`,
 `skills`, `prompts`, `AGENTS.md`, ...; Claude: `settings.json`, `CLAUDE.md`, ...)
-into the profile directory (`sync_profile_asset`, lines 957–971, `cp -RL` at
-970; driven by `reshare_profile_assets` and `prepare_profile_assets`, lines
-973–1004). The policy grants the whole profile directory read-write (lines
-840–847: `subpath ".../.config/yolo/NAME/pi"` with `file-write*`). The agent can
+into the profile directory (`sync_profile_asset`, lines 981–995, `cp -RL` at
+994; driven by `reshare_profile_assets` and `prepare_profile_assets`, lines
+997–1028). The policy grants the whole profile directory read-write (lines
+864–871: `subpath ".../.config/yolo/NAME/pi"` with `file-write*`). The agent can
 rewrite the copies for the rest of the session: Pi's `settings.json`, an extra
 MCP server in `mcp.json`, extension code that a later `/reload` executes. The
 next launch moves the edited copy to `NAME.yolobak-N` and copies the managed
-asset again (lines 960–969). (The default profile grants `~/.pi`, `~/.claude`,
-`~/.codex` read-write by design, lines 800–811; not part of this item.)
+asset again (lines 984–993). (The default profile grants `~/.pi`, `~/.claude`,
+`~/.codex` read-write by design, lines 824–835; not part of this item.)
 
 **Reproduce.** The isolated home needs a managed asset to copy:
 `mkdir -p "$T/home/.pi/agent" && printf '{"fixture":1}\n' > "$T/home/.pi/agent/settings.json"`.
@@ -125,10 +135,10 @@ passes with the new golden policy; the manual Seatbelt checklist in
 ## B. A token file inside the workspace is writable
 
 **Weakness.** The working directory is granted read-write
-(`_render_yolo_rules`, lines 800–802, `subpath PWD` with `file-write*`). A
+(`_render_yolo_rules`, lines 824–826, `subpath PWD` with `file-write*`). A
 file-mode token whose path lies inside it gets an extra read grant
-(`EXTRA_RO_PATHS`, line 1098, rendered by `_render_one_path_grant` and
-`_render_path_grant`, lines 698–722), but an `allow file-read*` rule revokes
+(`EXTRA_RO_PATHS`, line 1099, rendered by `_render_one_path_grant` and
+`_render_path_grant`, lines 722–746), but an `allow file-read*` rule revokes
 nothing: the earlier write grant still matches writes. The agent can replace or
 delete the token file, which host-side users of the same file (other sessions,
 haystack-run, the Manure CLI on the host) then read.
@@ -170,13 +180,13 @@ absence of the original path.
 
 **Weakness.** The helper validates the token file; on macOS it does so by path
 (item D). The launcher then hands over the *path*: it grants it (logical and
-canonical spelling, resolved again at render time, lines 711–722) and sets
-`NAME_TOKEN_FILE` to it (lines 1098–1099). The client opens it later. Whoever
+canonical spelling, resolved again at render time, lines 735–746) and sets
+`NAME_TOKEN_FILE` to it (lines 1099–1100). The client opens it later. Whoever
 can write a directory on that path, or the path itself if it is a symlink in a
 writable place (the workspace), can re-point it between the check and the use:
 to a store file (defeating the store check) or to another file the base policy
 lets the agent read. If the path vanished before rendering, the grant is
-dropped silently (`[[ -e "$raw" ]] || return 0`, line 714); the client then
+dropped silently (`[[ -e "$raw" ]] || return 0`, line 738); the client then
 fails to open it, visibly but late. Linux has neither gap: it binds a private
 copy of the validated bytes.
 
@@ -201,12 +211,12 @@ writable) and the store file is read through it.
 ## D. The helper's macOS branch reads by path
 
 **Weakness.** `nix/lib/runtime-token.sh` reads a token file in one of two ways
-(selected by `uname -s`, line 120). On Linux (`read_by_descriptor`, lines
-43–72) it opens the file once, decides that it is a regular file and where it
+(selected by `uname -s`, line 126). On Linux (`read_by_descriptor`, lines
+48–78) it opens the file once, decides that it is a regular file and where it
 lies (`readlink /proc/self/fd/3`) on the opened object, refuses a location
 containing a newline, and reads the bytes once from that descriptor. macOS has
 no `/proc`, and no test here can exercise a descriptor-based equivalent, so the
-macOS branch (`read_by_path`, lines 76–93) is the earlier path-based code:
+macOS branch (`read_by_path`, lines 82–99) is the earlier path-based code:
 `realpath` the path, check it, then `wc` and `cat` reopen it. Two gaps remain
 there:
 
@@ -215,16 +225,16 @@ there:
 - Command substitution strips trailing newlines from `realpath`'s output: a
   link whose target name ends in LF resolves to the sibling without the LF,
   which is then checked and read. (A *given* path containing a newline is
-  refused on both platforms, line 119.)
+  refused on both platforms, line 125.)
 
-The store roots are shared (`in_store`, lines 27–39): `/nix/store` is always
+The store roots are shared (`in_store`, lines 32–44): `/nix/store` is always
 refused and an inherited `NIX_STORE_DIR` only adds a root.
 
 **Reproduce.**
 
 1. `mkdir "$T/nl" && cp "$T/fixtures/q-token" "$T/nl/tok"$'\n' && cp "$T/fixtures/a-token" "$T/nl/tok" && ln -s "$T/nl/tok"$'\n' "$T/nl-link"`
 2. `env -u MANURE_TOKEN -u MANURE_TOKEN_FILE bash "$H" MANURE_TOKEN "$T/nl-link" > "$T/out"; echo status=$?`
-   with `H` the helper (`$S` above), then `cmp "$T/out" "$T/fixtures/a-token"; echo cmp-status=$?`.
+   with `H="$CHECKOUT/nix/lib/runtime-token.sh"`, then `cmp "$T/out" "$T/fixtures/a-token"; echo cmp-status=$?`.
 
 Expected (secure): status 3 with `runtime-token: MANURE_TOKEN: token file path
 contains a newline`.
@@ -248,25 +258,28 @@ replacement (a `wc`/`head` shadow on `PATH` that re-points the link once, as in
 ## E. Changed on macOS, tested on Linux only: confirm
 
 The macOS launcher now captures `NAME_TOKEN`/`NAME_TOKEN_FILE` of every
-registration and removes them before it runs anything (lines 24–51); resolves
-each registration with only its own sources (lines 507–549); refuses a base name
-registered twice, and a registered name set through `--env`, `sessionVariables`
-or `secretSessionVariables`; refuses `--env` for its handoff variables; switches
-shell tracing off; and stops on a staging failure (lines 1029–1032, 1085–1104).
-`yolo-darwin-profile` covers this on Linux. To confirm on macOS, each with its
+registration and removes them before it runs anything
+(`capture_registered_tokens`); checks the sources early
+(`check_registered_token_sources`: a base name registered twice, a registered
+name set through `--env`, `sessionVariables` or `secretSessionVariables`);
+reads the token files after the host pre-start hooks, each registration with
+only its own sources (`resolve_registered_tokens`, called from
+`compose_credentials`); refuses `--env` for its handoff variables and a secret
+value with a newline; suspends tracing and allexport around these statements;
+and stops on a staging failure. `yolo-darwin-profile` covers this on Linux; the
+helper's macOS branch runs in the `runtime-token` check under a `uname` that
+reports Darwin, with GNU tools. To confirm on macOS, each with its
 status checked:
 
-1. File-backed: register `MANURE_TOKEN_FILE=$T/fixtures/a-token`; add a host
-   pre-start hook `env > $T/hook-env` (`hooks.pre-start.host`, or
-   `YOLO_PREHOOKS_JSON='[{"command":"env > '"$T"'/hook-env","tags":[]}]'` in the
-   copied wrapper); `export token=caller-value`; run `Y pi`, quit; then
+1. File-backed: register `MANURE_TOKEN_FILE=$T/fixtures/a-token`; run `Y pi`
+   with `token=caller-value` and
+   `YOLO_PREHOOKS_JSON='[{"command":"env > '"$T"'/hook-env","tags":[]}]'` added
+   (a host pre-start hook), quit; then
    `grep -c -F -f "$T/fixtures/a-token" "$T/hook-env"`: expected `0` with
    status 1 (a status of 2 means the file could not be read).
-2. Literal: register `MANURE_TOKEN_FILE=$T/fixtures/a-token`; run the long
-   form of `Y` with the literal added after the `-u` options, so it is set only
-   in the launcher's environment:
-   `cd "$T/home/project" && env -u MANURE_TOKEN -u MANURE_TOKEN_FILE HOME="$T/home" MANURE_TOKEN="$(cat "$T/fixtures/q-token")" "$T/yolo" --profile tokentest pi`;
-   then `grep -c -F -f "$T/fixtures/q-token" "$T/hook-env"`: expected `0`,
+2. Literal: register `MANURE_TOKEN_FILE=$T/fixtures/a-token`; run `Y pi` with
+   `MANURE_TOKEN="$(cat "$T/fixtures/q-token")"` and the same hook added (the
+   literal is set only in the launcher's environment); then `grep -c -F -f "$T/fixtures/q-token" "$T/hook-env"`: expected `0`,
    status 1.
 3. `Y --env MANURE_TOKEN="$(cat "$T/fixtures/q-token")" cmd true; echo status=$?`:
    expected status 1 and `Error: --env cannot set the registered token variable
@@ -274,7 +287,10 @@ status checked:
 4. Step 2's command with `SHELLOPTS=xtrace` added to the `env` assignments,
    stderr to `$T/trace`: `grep -c -F -f "$T/fixtures/q-token" "$T/trace"`
    prints `0` with status 1.
-5. Store: register `MANURE_TOKEN_FILE=$S`; `Y cmd true; echo status=$?`:
+5. Hook-made file: register `MANURE_TOKEN_FILE=$T/hook-made` (absent) and add
+   `YOLO_PREHOOKS_JSON='[{"command":"cp '"$T"'/fixtures/a-token '"$T"'/hook-made","tags":[]}]'`;
+   `Y pi`: it starts (status 0 after quitting).
+6. Store: register `MANURE_TOKEN_FILE=$S`; `Y cmd true; echo status=$?`:
    expected status 3 and `runtime-token: MANURE_TOKEN: token file resolves into
    the Nix store`; the same with `NIX_STORE_DIR=$T/fixtures` exported.
 
