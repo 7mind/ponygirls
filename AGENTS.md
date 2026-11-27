@@ -2,11 +2,11 @@
 
 ## Validation
 
-A task that changes Chronicle, Haystack, Manure or `shared/` is complete when the verify target of every
+A task that changes Chronicle, Haystack, Manure, Blabber or `shared/` is complete when the verify target of every
 service it touches builds on the final tree; changes to `shared/`, the shared Nix modules or the root sbt
 build use `all`:
 
-    scripts/verify chronicle | haystack | manure | all      # nix build .#verify-<service>
+    scripts/verify chronicle | haystack | manure | blabber | all      # nix build .#verify-<service>
 
 Each target is a set of exact-input Nix checks: the package with its fast gate, the complete backend suites on
 owned PostgreSQL clusters, protocol checks, dashboard Node tests and the complete Chromium suites, collector and
