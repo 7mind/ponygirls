@@ -93,7 +93,7 @@ export function peopleCases(scenario: Scenario): void {
     assert.deepEqual(seqs((await pullNow(opener, room, topicSeq, 20, Activity.Idle)).messages), [byPerson.seq], "delivered as a room message");
   });
 
-  scenario("an attach that carries the room's current topic records nothing and assigns no sequence number", ["browsers"], async (world, room) => {
+  scenario("an attach that carries the room's current topic records nothing and assigns no sequence number", [], async (world, room) => {
     const fresh = await attachAgent(world, "first", room, "opener", Accept.Room, "");
     assert.deepEqual([fresh.attached.room.topic, fresh.attached.room.lastSeq, fresh.attached.cursor], ["", 0, 0], "the empty topic of a new room is its current one");
     const set = await fresh.client.attach(attachRequest(room, fresh.key, "opener", Accept.Room, "release planning"), never);
