@@ -1,6 +1,6 @@
 package blabber.auth
 
-import blabber.domain.{AccountType, ConfigFault, Fault, Principal, Syntax}
+import blabber.domain.{AccountType, Caller, ConfigFault, CredentialKind, Fault, Syntax}
 import java.nio.charset.StandardCharsets
 import java.nio.file.Path
 import ponygirls.runtime.{BoundedSecretFile, RuntimeFailure}
@@ -35,18 +35,20 @@ object Tokens {
   }
 }
 
-/** The accounts of the configuration. A token of a disabled user is as unknown as any other. */
-final class Auth private (digests: Vector[(Array[Byte], Principal)]) {
-  /** The account of the one `Authorization: Bearer <token>` header. The digest is compared with every known one in
+/** The accounts of the configuration. A token of a disabled user is as unknown as any other. Every caller it yields
+  * holds a bearer credential, so none of them is an administrator ([[Caller.administrator]]), whatever its account's
+  * flag. */
+final class Auth private (digests: Vector[(Array[Byte], Caller)]) {
+  /** The caller of the one `Authorization: Bearer <token>` header. The digest is compared with every known one in
     * constant time, whether or not an earlier one matched. */
-  def authenticate(authorization: Vector[String]): Principal = {
+  def authenticate(authorization: Vector[String]): Caller = {
     val token = authorization match {
       case Vector(value) if value.regionMatches(true, 0, Auth.Scheme, 0, Auth.Scheme.length) => value.substring(Auth.Scheme.length)
       case _ => throw Fault.unauthorized
     }
     if (!Tokens.canonical(token)) throw Fault.unauthorized
     val offered = Tokens.digest(token)
-    var found = Option.empty[Principal]
+    var found = Option.empty[Caller]
     digests.foreach { case (known, principal) => if (MessageDigest.isEqual(known, offered)) found = Some(principal) }
     found.getOrElse(throw Fault.unauthorized)
   }
@@ -67,6 +69,6 @@ object Auth {
     }
     val all = config.users.flatMap(user => user.tokens.map(token => (Tokens.readDigest(token.hashFile), user, token.id)))
     unique(all.map((digest, _, _) => java.util.HexFormat.of().formatHex(digest)), "token")
-    new Auth(all.collect { case (digest, user, tokenId) if user.enabled => digest -> Principal(user.id, user.accountType, user.displayName, user.admin, tokenId) })
+    new Auth(all.collect { case (digest, user, tokenId) if user.enabled => digest -> Caller(user.id, user.accountType, user.displayName, CredentialKind.Bearer, tokenId, user.admin) })
   }
 }

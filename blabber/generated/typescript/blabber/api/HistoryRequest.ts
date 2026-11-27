@@ -4,12 +4,16 @@ import {BaboonCodecContext, Lazy} from '../../BaboonSharedRuntime.js'
 export class HistoryRequest implements BaboonGeneratedLatest {
     private readonly _room: string;
     private readonly _before: number | undefined;
+    private readonly _after: number | undefined;
     private readonly _limit: number;
+    private readonly _othersDirect: boolean;
 
-    constructor(room: string, before: number | undefined, limit: number) {
+    constructor(room: string, before: number | undefined, after: number | undefined, limit: number, othersDirect: boolean) {
         this._room = room
         this._before = before
+        this._after = after
         this._limit = limit
+        this._othersDirect = othersDirect
     }
 
     public get room(): string {
@@ -18,35 +22,47 @@ export class HistoryRequest implements BaboonGeneratedLatest {
     public get before(): number | undefined {
         return this._before;
     }
+    public get after(): number | undefined {
+        return this._after;
+    }
     public get limit(): number {
         return this._limit;
+    }
+    public get othersDirect(): boolean {
+        return this._othersDirect;
     }
 
     public toJSON(): Record<string, unknown> {
         return {
             room: this._room,
             before: this._before !== undefined ? this._before : undefined,
-            limit: this._limit
+            after: this._after !== undefined ? this._after : undefined,
+            limit: this._limit,
+            othersDirect: this._othersDirect
         };
     }
 
-    public with(overrides: {room?: string; before?: number | undefined; limit?: number}): HistoryRequest {
+    public with(overrides: {room?: string; before?: number | undefined; after?: number | undefined; limit?: number; othersDirect?: boolean}): HistoryRequest {
         return new HistoryRequest(
             'room' in overrides ? overrides.room! : this._room,
             'before' in overrides ? overrides.before! : this._before,
-            'limit' in overrides ? overrides.limit! : this._limit
+            'after' in overrides ? overrides.after! : this._after,
+            'limit' in overrides ? overrides.limit! : this._limit,
+            'othersDirect' in overrides ? overrides.othersDirect! : this._othersDirect
         );
     }
 
-    public static fromPlain(obj: {room: string; before: number | undefined; limit: number}): HistoryRequest {
+    public static fromPlain(obj: {room: string; before: number | undefined; after: number | undefined; limit: number; othersDirect: boolean}): HistoryRequest {
         return new HistoryRequest(
             obj.room,
             obj.before,
-            obj.limit
+            obj.after,
+            obj.limit,
+            obj.othersDirect
         );
     }
 
-    public static readonly BaboonDomainVersion = '0.1.0'
+    public static readonly BaboonDomainVersion = '0.2.0'
     public baboonDomainVersion() {
         return HistoryRequest.BaboonDomainVersion
     }
@@ -58,15 +74,15 @@ export class HistoryRequest implements BaboonGeneratedLatest {
     public baboonTypeIdentifier() {
         return HistoryRequest.BaboonTypeIdentifier
     }
-    public static readonly BaboonSameInVersions = ["0.1.0"]
+    public static readonly BaboonSameInVersions = ["0.2.0"]
     public baboonSameInVersions() {
         return HistoryRequest.BaboonSameInVersions
     }
-    public static readonly BaboonForwardReadable: { readonly [version: string]: string } = { "0.1.0": "identical" }
+    public static readonly BaboonForwardReadable: { readonly [version: string]: string } = { "0.2.0": "identical" }
     public baboonForwardReadable() {
         return HistoryRequest.BaboonForwardReadable
     }
-    public static readonly BaboonMinReaderVersions: { readonly [tier: string]: string } = { "json-additive": "0.1.0", "prefix-compact": "0.1.0", "prefix-any-mode": "0.1.0", "identical": "0.1.0" }
+    public static readonly BaboonMinReaderVersions: { readonly [tier: string]: string } = { "json-additive": "0.2.0", "prefix-compact": "0.2.0", "prefix-any-mode": "0.2.0", "identical": "0.2.0" }
     public baboonMinReaderVersions() {
         return HistoryRequest.BaboonMinReaderVersions
     }
@@ -84,7 +100,9 @@ export class HistoryRequest_JsonCodec {
         return {
             "room": value.room,
             "before": value.before === undefined ? null : value.before,
+            "after": value.after === undefined ? null : value.after,
             "limit": value.limit,
+            "othersDirect": value.othersDirect,
         }
     }
     public decode(ctx: BaboonCodecContext, json: unknown): HistoryRequest {
@@ -96,11 +114,13 @@ export class HistoryRequest_JsonCodec {
         return new HistoryRequest (
             obj["room"] as string,
             obj["before"] === undefined || obj["before"] === null ? undefined : obj["before"] === undefined || obj["before"] === null ? undefined : obj["before"] as number,
+            obj["after"] === undefined || obj["after"] === null ? undefined : obj["after"] === undefined || obj["after"] === null ? undefined : obj["after"] as number,
             obj["limit"] as number,
+            obj["othersDirect"] as boolean,
         )
     }
 
-    public static readonly BaboonDomainVersion = '0.1.0'
+    public static readonly BaboonDomainVersion = '0.2.0'
     public baboonDomainVersion() {
         return HistoryRequest_JsonCodec.BaboonDomainVersion
     }

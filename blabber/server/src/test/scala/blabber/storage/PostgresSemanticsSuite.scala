@@ -1,6 +1,6 @@
 package blabber.storage
 
-import blabber.application.Posted
+import blabber.application.{MarkRead, Posted}
 import blabber.domain.*
 import blabber.support.*
 import blabber.support.Fixtures.*
@@ -78,7 +78,7 @@ final class PostgresSemanticsSuite extends ChatSuite {
   }
 
   private def seqs(messages: Vector[Message]): Vector[Int] = messages.map(_.seq)
-  private val MessageColumns = "room_id,seq,kind,sender_id,sender_owner,sender_handle,direct,body,reply_to,request_id,created_at," +
+  private val MessageColumns = "room_id,seq,kind,sender_id,sender_owner,sender_handle,sender_kind,direct,body,reply_to,request_id,created_at," +
     "agent_username,agent_hostname,agent_harness,agent_session_id,agent_model,agent_effort,outlook_handles,outlooks"
 
   check("a post waits for the row lock of its room and takes the head it finds after the holder committed") { (world, _) =>
@@ -92,7 +92,7 @@ final class PostgresSemanticsSuite extends ChatSuite {
       // What another post would do under the lock: one message, the head advanced with it.
       _ <- execute(holder, s"UPDATE rooms SET last_seq = 1 WHERE id = '$MainRoom'")
       _ <- execute(holder, s"""INSERT INTO messages($MessageColumns)
-        VALUES('$MainRoom',1,'chat',${bob.participant.participant.id},'bob','bob/reviewer',false,'holder',NULL,'holder-1',now(),'','','pi','b1','','','{}','{}')""")
+        VALUES('$MainRoom',1,'chat',${bob.participant.participant.id},'bob','bob/reviewer','agent',false,'holder',NULL,'holder-1',now(),'','','pi','b1','','','{}','{}')""")
       uncommitted <- world.history(Root)
       _ = assertEquals(uncommitted, Vector.empty)
       waitingStill <- blocked(observer)
@@ -160,10 +160,10 @@ final class PostgresSemanticsSuite extends ChatSuite {
       _ <- world.post(Alice, "pi:a1", "one", requestId = "call-1")
       id = alice.participant.participant.id
       message <- sqlState(execute(raw, s"""INSERT INTO messages($MessageColumns)
-        VALUES('$MainRoom',2,'chat',$id,'alice','alice/api',false,'two',NULL,'call-1',now(),'','','pi','a1','','','{}','{}')"""))
-      participant = (session: String, sessionId: String, nick: String) => execute(raw, s"""INSERT INTO participants(room_id,owner,nick,kind,
-          agent_username,agent_hostname,agent_harness,agent_session_id,agent_model,agent_effort,session_key,about,state,accept,acked_seq,last_seen_at,activity,left_at)
-        VALUES('$MainRoom','alice','$nick','human','','','pi','$sessionId','','','$session','','active','room',0,NULL,'unknown',NULL)""")
+        VALUES('$MainRoom',2,'chat',$id,'alice','alice/api','agent',false,'two',NULL,'call-1',now(),'','','pi','a1','','','{}','{}')"""))
+      participant = (session: String, sessionId: String, nick: String) => execute(raw, s"""INSERT INTO participants(room_id,owner,nick,kind,display_name,
+          agent_username,agent_hostname,agent_harness,agent_session_id,agent_model,agent_effort,session_key,about,state,accept,acked_seq,last_seen_at,active_since,activity,left_at)
+        VALUES('$MainRoom','alice','$nick','agent','','','','pi','$sessionId','','','$session','','active','room',0,NULL,now(),'unknown',NULL)""")
       handle <- sqlState(participant("pi:a2", "a2", "api"))
       sessionKey <- sqlState(participant("pi:a1", "a1", "other"))
       foreignKey <- sqlState(participant("pi:a3", "a4", "third"))
@@ -335,6 +335,201 @@ final class PostgresSemanticsSuite extends ChatSuite {
     })
   }
 
+  check("posts, says and System messages share one order: concurrent writers of every kind get gapless sequences in their own order") { (world, _) =>
+    val agents = (1 to 4).toList.map(n => (if (n % 2 == 0) Alice else Bob) -> s"pi:s$n")
+    val people = List(AlicePerson, BobPerson)
+    val each = 20
+    val topics = 10
+    for {
+      _ <- agents.traverse_ { case (owner, key) => world.attach(owner, key, key.drop(3)) }
+      _ <- people.traverse_(world.join(_))
+      _ <- world.attach(Carol, "pi:t1", "topics")
+      written <- (agents.parTraverse { case (owner, key) => (1 to each).toList.traverse(n => world.post(owner, key, s"$key says $n").map(_.seq)) },
+        people.parTraverse(person => (1 to each).toList.traverse(n => world.say(person, s"${person.accountId} says $n").map(_.seq))),
+        (1 to topics).toList.traverse(n => world.attach(Carol, "pi:t1", "topics", topic = Some(s"topic $n")).map(_.room.lastSeq))).parTupled
+      (posted, said, topicHeads) = written
+      total = (agents.size + people.size) * each + topics
+      _ = (posted ++ said :+ topicHeads).foreach(own => assertEquals(own, own.sorted.distinct))
+      stored <- world.all(limit = 1000)
+      _ = assertEquals(seqs(stored), (1 to total).toVector)
+      _ = assertEquals((posted.flatten ++ said.flatten ++ topicHeads).sorted, (1 to total).toList)
+      _ = assertEquals(stored.count(_.kind == MessageKind.System), topics)
+    } yield ()
+  }
+
+  check("two identical says that race store one message: one is the original, the others its replay") { (world, _) => for {
+    _ <- world.join(AlicePerson)
+    _ <- world.attach(Bob, "pi:b1", "reviewer")
+    results <- (1 to 20).toList.traverse(round => List.fill(4)(world.say(AlicePerson, s"round $round", requestId = s"say-$round")).parSequence)
+    _ = results.zipWithIndex.foreach { case (round, index) =>
+      assertEquals(round.map(_.seq), List.fill(4)(index + 1))
+      assertEquals(round.count(!_.replayed), 1)
+    }
+    stored <- world.all(limit = 1000)
+    _ = assertEquals(stored.size, 20)
+  } yield () }
+
+  /** Holds the room's row lock, lets `first` and then `second` queue behind it, and releases it: they run in that order. */
+  private def queued[A, B](world: World, first: IO[A], second: IO[B]): IO[(Either[Throwable, A], Either[Throwable, B])] =
+    (session, session).tupled.use { (holder, observer) => for {
+      _ <- IO.blocking(holder.setAutoCommit(false))
+      _ <- number(holder, s"SELECT last_seq FROM rooms WHERE id = '$MainRoom' FOR UPDATE")
+      one <- first.attempt.start
+      _ <- eventually("the first waits for the lock")(blocked(observer).map(_ == 1))
+      two <- second.attempt.start
+      _ <- eventually("the second waits for the lock")(blocked(observer).map(_ == 2))
+      _ <- IO.blocking(holder.commit())
+      results <- (one.joinWithNever, two.joinWithNever).tupled
+    } yield results }
+
+  check("a post committed just before an archive is replayed after it; one ordered after the archive is conflict, and so is its retry") { (world, _) => for {
+    _ <- world.attach(Alice, "pi:a1", "api")
+    _ <- world.attach(Bob, "pi:b1", "reviewer")
+    (postFirst, archiveSecond) <- queued(world, world.post(Alice, "pi:a1", "first", requestId = "first-1"), world.archive(Root, true))
+    stored = postFirst.fold(throw _, identity)
+    _ = assertEquals((stored.seq, archiveSecond.map(_.lastSeq)), (1, Right(2)))
+    replay <- world.post(Alice, "pi:a1", "first", requestId = "first-1")
+    _ = assertEquals(replay, stored.copy(replayed = true))
+    _ <- world.archive(Root, false)
+    _ <- world.attach(Alice, "pi:a1", "api")
+    (archiveFirst, postSecond) <- queued(world, world.archive(Root, true), world.post(Alice, "pi:a1", "second", requestId = "second-1"))
+    _ = assertEquals(archiveFirst.map(_.lastSeq), Right(4))
+    _ = assertEquals(postSecond.left.toOption.collect { case fault: Fault => fault.code -> fault.message }, Some(FaultCode.Conflict -> "room is archived"))
+    _ <- expectFault(world.post(Alice, "pi:a1", "second", requestId = "second-1"), FaultCode.Conflict)
+    all <- world.all()
+    _ = assertEquals(all.map(m => (m.seq, m.event, m.body)), Vector((1, None, "first"), (2, Some(SystemEvent.Archived), ""), (3, Some(SystemEvent.Unarchived), ""),
+      (4, Some(SystemEvent.Archived), "")))
+  } yield () }
+
+  check("posts and archives that race freely: a post is stored before the archive and replayed after it, or refused with its retry; never a message after the archive") { (world, _) =>
+    val rounds = 20
+    (1 to rounds).toList.traverse { round =>
+      val room = s"race-$round"
+      for {
+        _ <- world.attach(Alice, "pi:a1", "api", room = room)
+        (posted, archived) <- (world.post(Alice, "pi:a1", "racing", requestId = s"race-$round", room = room).attempt, world.archive(Root, true, room = room)).parTupled
+        retry <- world.post(Alice, "pi:a1", "racing", requestId = s"race-$round", room = room).attempt
+        stored <- world.all(room = room)
+      } yield {
+        posted match {
+          case Right(original) =>
+            assertEquals((original.seq, archived.lastSeq), (1, 2))
+            assertEquals(retry, Right(original.copy(replayed = true)))
+            assertEquals(stored.map(_.kind), Vector(MessageKind.Chat, MessageKind.System))
+          case Left(fault: Fault) =>
+            assertEquals((fault.code, archived.lastSeq), (FaultCode.Conflict, 1))
+            assertEquals(retry.left.toOption.collect { case f: Fault => f.code }, Some(FaultCode.Conflict))
+            assertEquals(stored.map(_.kind), Vector(MessageKind.System))
+          case Left(other) => fail("unexpected failure " + other.getClass.getName)
+        }
+        posted.isRight
+      }
+    }.map(outcomes => assertEquals(outcomes.size, rounds))
+  }
+
+  check("an archive waits for a pull that has recorded itself: the pull answers the state before the archive, and the next pull is forbidden") { (world, database) =>
+    val elsewhere = World.create(new PostgresChatStore(database), limits)
+    session.use { observer => for {
+      _ <- world.attach(Alice, "pi:a1", "api")
+      _ <- world.attach(Bob, "pi:b1", "reviewer")
+      _ <- world.post(Alice, "pi:a1", "before the archive")
+      other <- elsewhere
+      archive <- cats.effect.Deferred[IO, Either[Throwable, Room]]
+      // After the pull's second statement, which records it and locks its participant: the archive starts, takes the
+      // room and waits for that participant.
+      store = new InterleavedStore(database, 2, () => {
+        other.archive(Root, true).attempt.flatMap(archive.complete).unsafeRunAndForget()
+        eventually("the archive waits for the pull")(blocked(observer).map(_ == 1)).unsafeRunSync()
+      })
+      reader <- World.create(store, limits)
+      pulled <- reader.pull(Bob, "pi:b1", after = 0)
+      _ = assertEquals((pulled.messages.map(_.body), pulled.next), (Vector("before the archive"), 1))
+      archived <- archive.get
+      _ = assertEquals(archived.map(_.lastSeq), Right(2))
+      _ <- expectFault(world.pull(Bob, "pi:b1", after = 1), FaultCode.Forbidden)
+    } yield () }
+  }
+
+  check("an archive that commits after a pull found its participant and before the pull recorded itself makes that pull forbidden") { (world, database) =>
+    val elsewhere = World.create(new PostgresChatStore(database), limits)
+    for {
+      _ <- world.attach(Alice, "pi:a1", "api")
+      _ <- world.attach(Bob, "pi:b1", "reviewer")
+      other <- elsewhere
+      store = new InterleavedStore(database, 1, () => { other.archive(Root, true).unsafeRunSync(); () })
+      reader <- World.create(store, limits)
+      _ <- expectFault(reader.pull(Bob, "pi:b1", after = 0), FaultCode.Forbidden)
+    } yield ()
+  }
+
+  check("the read mark under a post that has written and not committed: the mark stops at the committed head, and moves on, never backwards, once the post commits") { (world, database) =>
+    val elsewhere = World.create(new PostgresChatStore(database), limits)
+    session.use { observer => for {
+      _ <- world.join(AlicePerson)
+      _ <- world.attach(Bob, "pi:b1", "reviewer")
+      _ <- (1 to 3).toList.traverse_(n => world.post(Bob, "pi:b1", s"message $n"))
+      other <- elsewhere
+      marks <- Ref.of[IO, Vector[Int]](Vector.empty)
+      // The post's sixth statement inserts its message: the writer holds the room and has written, and has not committed.
+      store = new InterleavedStore(database, 6, () => {
+        val writing = number(observer, "SELECT count(*) FROM pg_locks l JOIN pg_class c ON c.oid = l.relation WHERE c.relname = 'messages' " +
+          "AND l.mode = 'RowExclusiveLock' AND l.granted AND l.pid <> pg_backend_pid()").unsafeRunSync()
+        assertEquals(writing, 1L, "the writer has not written yet")
+        other.service.markRead(AlicePerson, MarkRead(MainRoom, Int.MaxValue)).flatMap(mark => marks.update(_ :+ mark)).unsafeRunSync()
+      })
+      writer <- World.create(store, limits)
+      posted <- writer.post(Bob, "pi:b1", "message 4")
+      after <- world.service.markRead(AlicePerson, MarkRead(MainRoom, Int.MaxValue))
+      during <- marks.get
+      _ = assertEquals((during, posted.seq, after), (Vector(3), 4, 4))
+      entry <- world.entry(AlicePerson)
+      _ = assertEquals(entry.reading, Some(Reading(4, 0, 0)))
+    } yield () }
+  }
+
+  check("a pull's acknowledgement belongs to the state of its answer: a post that commits between the pull's statements moves neither") { (world, database) =>
+    val elsewhere = World.create(new PostgresChatStore(database), limits)
+    for {
+      _ <- world.attach(Alice, "pi:a1", "api")
+      _ <- world.attach(Bob, "pi:b1", "reviewer")
+      _ <- world.post(Alice, "pi:a1", "one")
+      other <- elsewhere
+      // After the pull's second statement, which records the acknowledgement: another post commits.
+      store = new InterleavedStore(database, 2, () => { other.post(Alice, "pi:a1", "two").unsafeRunSync(); () })
+      reader <- World.create(store, limits)
+      pulled <- reader.pull(Bob, "pi:b1", after = 100)
+      bob <- world.participant(Alice, "bob/reviewer")
+      _ = assertEquals((pulled.messages, pulled.next, bob.participant.ackedSeq), (Vector.empty, 1, 1))
+      back <- world.attach(Bob, "pi:b1", "reviewer")
+      missed <- world.pull(Bob, "pi:b1", after = back.cursor)
+      _ = assertEquals((back.cursor, missed.messages.map(_.body), missed.next), (1, Vector("two"), 2))
+    } yield ()
+  }
+
+  check("the schema refuses a second person of one account in a room, a person with agent columns, an agent session with the nick human, and messages whose columns do not match their kind") { (world, _) =>
+    session.use { raw => for {
+      alice <- world.join(AlicePerson)
+      bob <- world.attach(Bob, "pi:b1", "reviewer")
+      person = (owner: String, nick: String, sessionKey: String) => execute(raw, s"""INSERT INTO participants(room_id,owner,nick,kind,display_name,session_key,about,state,accept,acked_seq,last_seen_at,active_since,activity,left_at)
+        VALUES('$MainRoom','$owner','$nick','human','A',$sessionKey,'','active','room',0,NULL,now(),'unknown',NULL)""")
+      second <- sqlState(person("alice", "human", "NULL"))
+      withKey <- sqlState(person("carol", "human", "'pi:c1'"))
+      otherNick <- sqlState(person("carol", "person", "NULL"))
+      agentHuman <- sqlState(execute(raw, s"""INSERT INTO participants(room_id,owner,nick,kind,display_name,agent_username,agent_hostname,agent_harness,agent_session_id,
+          agent_model,agent_effort,session_key,about,state,accept,acked_seq,last_seen_at,active_since,activity,left_at)
+        VALUES('$MainRoom','carol','human','agent','','','','pi','c1','','','pi:c1','','active','room',0,NULL,now(),'unknown',NULL)"""))
+      archivedWithSender <- sqlState(execute(raw, s"""INSERT INTO messages(room_id,seq,kind,event,sender_owner,sender_id,sender_handle,sender_kind,direct,body,outlook_handles,outlooks,created_at)
+        VALUES('$MainRoom',1,'system','archived','alice',${alice.participant.participant.id},'alice/human','human',false,'','{}','{}',now())"""))
+      chatWithoutSender <- sqlState(execute(raw, s"""INSERT INTO messages(room_id,seq,kind,sender_owner,direct,body,outlook_handles,outlooks,created_at)
+        VALUES('$MainRoom',1,'chat','alice',false,'x','{}','{}',now())"""))
+      agentWithoutSelf <- sqlState(execute(raw, s"""INSERT INTO messages(room_id,seq,kind,sender_owner,sender_id,sender_handle,sender_kind,direct,body,outlook_handles,outlooks,created_at)
+        VALUES('$MainRoom',1,'chat','bob',${bob.participant.participant.id},'bob/reviewer','agent',false,'x','{}','{}',now())"""))
+      archivedRoomWithoutActor <- sqlState(execute(raw, s"UPDATE rooms SET archived_at = now() WHERE id = '$MainRoom'"))
+      _ = assertEquals((second, withKey, otherNick, agentHuman), (Some("23505"), Some("23514"), Some("23514"), Some("23514")))
+      _ = assertEquals((archivedWithSender, chatWithoutSender, agentWithoutSelf, archivedRoomWithoutActor), (Some("23514"), Some("23514"), Some("23514"), Some("23514")))
+    } yield () }
+  }
+
   check("the migration is recorded once and a second start changes nothing") { (world, database) =>
     session.use { raw => for {
       _ <- world.attach(Alice, "pi:a1", "api")
@@ -342,7 +537,7 @@ final class PostgresSemanticsSuite extends ChatSuite {
       _ <- Migrations.initialize(database)
       recorded <- number(raw, s"SELECT count(*) FROM ponygirls_runtime_migrations WHERE namespace = '${Migrations.Namespace}' AND name = '0001-initial'")
       rooms <- world.service.rooms(Root)
-      _ = assertEquals((recorded, rooms.map(_.id)), (1L, Vector(MainRoom)))
+      _ = assertEquals((recorded, rooms.map(_.room.id)), (1L, Vector(MainRoom)))
     } yield () }
   }
 }

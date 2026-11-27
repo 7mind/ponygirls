@@ -8,14 +8,18 @@ export class RoomInfo implements BaboonGeneratedLatest {
     private readonly _lastSeq: number;
     private readonly _createdBy: string;
     private readonly _createdAt: string;
+    private readonly _archivedAt: string | undefined;
+    private readonly _archivedBy: string | undefined;
 
-    constructor(id: string, topic: string, retentionDays: number, lastSeq: number, createdBy: string, createdAt: string) {
+    constructor(id: string, topic: string, retentionDays: number, lastSeq: number, createdBy: string, createdAt: string, archivedAt: string | undefined, archivedBy: string | undefined) {
         this._id = id
         this._topic = topic
         this._retentionDays = retentionDays
         this._lastSeq = lastSeq
         this._createdBy = createdBy
         this._createdAt = createdAt
+        this._archivedAt = archivedAt
+        this._archivedBy = archivedBy
     }
 
     public get id(): string {
@@ -36,6 +40,12 @@ export class RoomInfo implements BaboonGeneratedLatest {
     public get createdAt(): string {
         return this._createdAt;
     }
+    public get archivedAt(): string | undefined {
+        return this._archivedAt;
+    }
+    public get archivedBy(): string | undefined {
+        return this._archivedBy;
+    }
 
     public toJSON(): Record<string, unknown> {
         return {
@@ -44,33 +54,39 @@ export class RoomInfo implements BaboonGeneratedLatest {
             retentionDays: this._retentionDays,
             lastSeq: this._lastSeq,
             createdBy: this._createdBy,
-            createdAt: this._createdAt
+            createdAt: this._createdAt,
+            archivedAt: this._archivedAt !== undefined ? this._archivedAt : undefined,
+            archivedBy: this._archivedBy !== undefined ? this._archivedBy : undefined
         };
     }
 
-    public with(overrides: {id?: string; topic?: string; retentionDays?: number; lastSeq?: number; createdBy?: string; createdAt?: string}): RoomInfo {
+    public with(overrides: {id?: string; topic?: string; retentionDays?: number; lastSeq?: number; createdBy?: string; createdAt?: string; archivedAt?: string | undefined; archivedBy?: string | undefined}): RoomInfo {
         return new RoomInfo(
             'id' in overrides ? overrides.id! : this._id,
             'topic' in overrides ? overrides.topic! : this._topic,
             'retentionDays' in overrides ? overrides.retentionDays! : this._retentionDays,
             'lastSeq' in overrides ? overrides.lastSeq! : this._lastSeq,
             'createdBy' in overrides ? overrides.createdBy! : this._createdBy,
-            'createdAt' in overrides ? overrides.createdAt! : this._createdAt
+            'createdAt' in overrides ? overrides.createdAt! : this._createdAt,
+            'archivedAt' in overrides ? overrides.archivedAt! : this._archivedAt,
+            'archivedBy' in overrides ? overrides.archivedBy! : this._archivedBy
         );
     }
 
-    public static fromPlain(obj: {id: string; topic: string; retentionDays: number; lastSeq: number; createdBy: string; createdAt: string}): RoomInfo {
+    public static fromPlain(obj: {id: string; topic: string; retentionDays: number; lastSeq: number; createdBy: string; createdAt: string; archivedAt: string | undefined; archivedBy: string | undefined}): RoomInfo {
         return new RoomInfo(
             obj.id,
             obj.topic,
             obj.retentionDays,
             obj.lastSeq,
             obj.createdBy,
-            obj.createdAt
+            obj.createdAt,
+            obj.archivedAt,
+            obj.archivedBy
         );
     }
 
-    public static readonly BaboonDomainVersion = '0.1.0'
+    public static readonly BaboonDomainVersion = '0.2.0'
     public baboonDomainVersion() {
         return RoomInfo.BaboonDomainVersion
     }
@@ -82,15 +98,15 @@ export class RoomInfo implements BaboonGeneratedLatest {
     public baboonTypeIdentifier() {
         return RoomInfo.BaboonTypeIdentifier
     }
-    public static readonly BaboonSameInVersions = ["0.1.0"]
+    public static readonly BaboonSameInVersions = ["0.2.0"]
     public baboonSameInVersions() {
         return RoomInfo.BaboonSameInVersions
     }
-    public static readonly BaboonForwardReadable: { readonly [version: string]: string } = { "0.1.0": "identical" }
+    public static readonly BaboonForwardReadable: { readonly [version: string]: string } = { "0.2.0": "identical" }
     public baboonForwardReadable() {
         return RoomInfo.BaboonForwardReadable
     }
-    public static readonly BaboonMinReaderVersions: { readonly [tier: string]: string } = { "json-additive": "0.1.0", "prefix-compact": "0.1.0", "prefix-any-mode": "0.1.0", "identical": "0.1.0" }
+    public static readonly BaboonMinReaderVersions: { readonly [tier: string]: string } = { "json-additive": "0.2.0", "prefix-compact": "0.2.0", "prefix-any-mode": "0.2.0", "identical": "0.2.0" }
     public baboonMinReaderVersions() {
         return RoomInfo.BaboonMinReaderVersions
     }
@@ -112,6 +128,8 @@ export class RoomInfo_JsonCodec {
             "lastSeq": value.lastSeq,
             "createdBy": value.createdBy,
             "createdAt": value.createdAt,
+            "archivedAt": value.archivedAt === undefined ? null : value.archivedAt,
+            "archivedBy": value.archivedBy === undefined ? null : value.archivedBy,
         }
     }
     public decode(ctx: BaboonCodecContext, json: unknown): RoomInfo {
@@ -127,10 +145,12 @@ export class RoomInfo_JsonCodec {
             obj["lastSeq"] as number,
             obj["createdBy"] as string,
             obj["createdAt"] as string,
+            obj["archivedAt"] === undefined || obj["archivedAt"] === null ? undefined : obj["archivedAt"] === undefined || obj["archivedAt"] === null ? undefined : obj["archivedAt"] as string,
+            obj["archivedBy"] === undefined || obj["archivedBy"] === null ? undefined : obj["archivedBy"] === undefined || obj["archivedBy"] === null ? undefined : obj["archivedBy"] as string,
         )
     }
 
-    public static readonly BaboonDomainVersion = '0.1.0'
+    public static readonly BaboonDomainVersion = '0.2.0'
     public baboonDomainVersion() {
         return RoomInfo_JsonCodec.BaboonDomainVersion
     }

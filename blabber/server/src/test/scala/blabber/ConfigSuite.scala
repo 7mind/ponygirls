@@ -28,6 +28,7 @@ final class ConfigSuite extends munit.FunSuite {
       pullMaxWait = 25000.millis, pullMaxLimit = 50, historyMaxLimit = 100))
     assertEquals(config.presenceWindow, 60000.millis)
     assertEquals(config.retention, RetentionConfig(defaultDays = 30, sweepInterval = 3600000.millis))
+    assertEquals(config.administrators, AdministratorsConfig(othersDirect = false))
     assertEquals(config.database.limits.maxConnections, 12)
     assertEquals(config.databasePool, JdbcPoolSizing.partitioned(config.database.limits, None, None, 0).toOption.get)
     assertEquals(config.databaseStartWait, 120.seconds)
@@ -39,7 +40,7 @@ final class ConfigSuite extends munit.FunSuite {
 
   test("every member is required: a configuration without one names it") {
     val members = List(
-      List("listenHost"), List("listenPort"), List("maxConnections"), List("database"), List("auth"), List("limits"), List("presenceWindowMs"), List("retention"),
+      List("listenHost"), List("listenPort"), List("maxConnections"), List("database"), List("auth"), List("limits"), List("presenceWindowMs"), List("retention"), List("administrators"),
       List("database", "jdbcUrl"), List("database", "user"), List("database", "passwordFile"), List("database", "limits"),
       List("database", "limits", "maxConnections"), List("database", "limits", "maxQueued"), List("database", "limits", "queueTimeoutMs"),
       List("database", "limits", "connectTimeoutMs"), List("database", "limits", "statementTimeoutMs"), List("database", "limits", "lockTimeoutMs"),
@@ -47,7 +48,7 @@ final class ConfigSuite extends munit.FunSuite {
       List("auth", "users"),
       List("limits", "bodyBytes"), List("limits", "recipients"), List("limits", "participantsPerRoom"), List("limits", "postsPerMinute"),
       List("limits", "duplicateWindowMs"), List("limits", "pullMaxWaitMs"), List("limits", "pullMaxLimit"), List("limits", "historyMaxLimit"),
-      List("retention", "defaultDays"), List("retention", "sweepIntervalMs"))
+      List("retention", "defaultDays"), List("retention", "sweepIntervalMs"), List("administrators", "othersDirect"))
     members.foreach(path => assertEquals(refused(change(path, None)), "invalid configuration: " + path.mkString("."), path.toString))
     val user = exampleJson.hcursor.downField("auth").downField("users").downArray
     List("id", "type", "displayName", "admin", "enabled", "tokens").foreach { member =>
@@ -76,6 +77,9 @@ final class ConfigSuite extends munit.FunSuite {
     assertEquals(at("presenceWindowMs")(Json.fromInt(999)), "invalid configuration: presenceWindowMs")
     assertEquals(at("retention", "defaultDays")(Json.fromInt(0)), "invalid configuration: retention.defaultDays")
     assertEquals(at("retention", "sweepIntervalMs")(Json.fromInt(999)), "invalid configuration: retention.sweepIntervalMs")
+    assertEquals(at("administrators", "othersDirect")(Json.fromString("true")), "invalid configuration: administrators.othersDirect")
+    assertEquals(at("administrators", "extra")(Json.fromBoolean(true)), "invalid configuration: administrators.(unknown member)")
+    assertEquals(Config.load(write(change(List("administrators", "othersDirect"), Some(Json.True)))).administrators, AdministratorsConfig(othersDirect = true))
     assertEquals(at("database", "jdbcUrl")(Json.fromString(s"jdbc:postgresql://user:$secret@127.0.0.1/blabber")), "invalid configuration: database")
     assertEquals(at("database", "passwordFile")(Json.fromString("relative/" + secret)), "invalid configuration: database")
     assertEquals(at("database", "limits", "startWaitMs")(Json.fromInt(999)), "invalid configuration: database.limits.startWaitMs")
