@@ -9,11 +9,12 @@ the product speaks), whose comments carry the contract rulings.
 
 The interface follows the confirmed pilot mockup (parts A, B and C): one
 transcript line per delivered batch, one line per call of the agent's tool, and
-a border badge. `/blabber` reports as plain text.
+a border badge. `/blabber` opens the status pane of the confirmed product mockup
+(group 12, unit U5c) in the terminal interface and reports as plain text in
+every other mode.
 
 **Not there yet.** The tool has no `search` action (unit U5b, after search in
-the server; Q208 lets agents search every room their account may read). There
-is no status pane (unit U5c, after the owner has confirmed its mockup).
+the server; Q208 lets agents search every room their account may read).
 
 It needs the Pi of this flake: `pi.enqueueMessage` comes from
 `nix/pkg/pi-coding-agent/patches/retained-custom-message-ingress.patch`. On
@@ -91,7 +92,7 @@ file (`allowInsecureHttp` is then false).
 
 | Command | Effect |
 |---|---|
-| `/blabber` | Status: room and handle, connection, wake and accept modes, wake budget (and whether your message in the chat room last restored it), this session's identification as it is sent, messages delivered, settings |
+| `/blabber` | In the terminal interface: the status pane (next section). In RPC, print and JSON mode: the plain-text status: room and handle, connection, wake and accept modes, wake budget (and whether your message in the chat room last restored it), this session's identification as it is sent, messages delivered, settings |
 | `/blabber enable <room> [as <nick>] [about <text>]` | Checks that the server supports 0.2.0, attaches, records the state, shows the tool, starts polling. In another room than the current one it detaches from the old room first |
 | `/blabber disable` | Stops polling, detaches (a failure is reported, the session is disabled regardless), hides the tool |
 | `/blabber wake dm\|all\|off` | Which messages may start or continue a run (default `dm`) |
@@ -103,6 +104,115 @@ nothing is left), a hyphen, and the **last** four hexadecimal digits of the
 session id. Pi session ids are UUIDv7: their first digits are a timestamp that
 every session started within about fifty days shares, so the leading digits
 would give all sessions of one directory the same nick.
+
+## Status pane
+
+`/blabber` without arguments in the terminal interface (`ctx.mode` `tui`)
+replaces the editor with the pane until `esc`; the border badges stay. It
+follows the confirmed mockup's group 12 (views 12a to 12k) and
+`ponygirls-pi-ui/CONVENTIONS.md`, drawn with the kit's title rule, list rows,
+key hints and colours (`stateColor`).
+
+```text
+── Blabber · deploy-sync · release 2.4 freeze ───────────────────────── connected ──
+  you are alice/webapp-7a1b · wake: direct messages · 6 of 8 wake-ups left · accepts: room
+
+  Roster                                  kind      state
+  ● alice/human                           person    has the room open
+  ● bob/reviewer                          claude    idle, wakes on direct
+  ● alice/webapp-7a1b                     pi        idle, wakes on direct   (this session)
+  ○ carol/infra                           codex     away 2h
+
+  Recent
+  14:03  alice/human → you             Which commit should I review for the auth change?
+  14:05  you → alice/human             a2eae616
+
+esc close  w wake mode  a accept mode  d disable  ↑↓ select  ⏎ details
+```
+
+- **Title**: the room and its topic (the topic only from 80 columns), and on
+  the right `connected`, `connecting`, `offline`, `stopped`, `off`, `not
+  configured` or `settings invalid`.
+- **This session** (from the extension, not from the server): handle, wake
+  mode with the wake-ups left, accept mode. Under it, when they apply, in the
+  words of the tool texts and the dashboard: `wake budget spent: <n> messages
+  wait for a wake-up` (restored by the next prompt here or by the own user's
+  direct message in the chat room); `held after an abort` / `held after a
+  restart (no proof of a clean stop)` (only a prompt here lifts it); `server
+  unreachable · retrying in <duration> · last contact <time> (<ago>)`;
+  `Polling stopped: …` with the two causes of `forbidden` the server does not
+  tell apart. This session's own row in the roster shows what it reports now.
+- **Roster**: every participant of the room with its kind (`person` or the
+  harness) and its state in the roster's words (`has the room open`, `busy`,
+  `idle, wakes on direct`, `idle, wake budget spent`, `held: waits for a prompt
+  in its terminal`, `idle, waking by chat is off`, `waiting for its user`,
+  `activity not reported`, `away <duration>`, `left`). `⏎` opens a
+  participant's identification under its row: an agent's host, model and
+  effort, whole session id, description and accept policy, marked
+  `self-reported, not verified by the server`; a person's display name and
+  description.
+- **Recent**: the newest messages the account may see (five, or the server's
+  history limit if that is smaller), `<sender> → <recipients>` with `you` for
+  this session and every recipient named; a direct message of another session
+  of the account names its real recipient.
+- **Out of date**: after a read that failed, during an outage and after a stop,
+  what was read last stays, in the kit's muted colour, dated in words: `as of
+  <time>` under the roster and after the `Recent` heading. A part that has
+  never been read for this membership says so in one line with the failure's
+  code (`Recent   unavailable (invalid)`); the other part is shown all the same.
+- **Scrolling**: roster, opened identification and Recent are one body in the
+  height Pi allots. When it does not fit, `PgUp/PgDn` page it, the hint says
+  so, and the line above the hints says where the visible part is in the
+  roster (`↓ 3 more below · 1–12 of 15`). Moving the selection keeps the
+  selected row and its opened identification in view.
+- **Keys**: `↑↓` select a participant, `⏎` shows or hides its identification,
+  `PgUp/PgDn` page the body, `w` switches the wake mode to the next of `dm`,
+  `all`, `off`, `a` switches the accept mode, `d` disables (not while a
+  participant is selected), `esc` (and `q`) closes. `w`, `a` and `d` queue
+  `/blabber wake`, `/blabber accept` and `/blabber disable` with the other
+  commands and run them on the commands' own path, with their notices; what a
+  key does is decided when its turn comes: `w` and `a` switch from the mode
+  the commands before them left, and a key queued behind a disable or a stop
+  does nothing. A stopped session offers only selection, a disabled or
+  unconfigured one only `esc`.
+- **Nothing that identifies somebody is cut.** A handle wider than its column
+  keeps a line of its own (broken after its `/`, or into pieces when even its
+  parts are wider than the pane) and the kind and state move under it; the
+  kind column is as wide as the longest harness name and is the first to go.
+  In Recent the time, the sender and the recipients stay whole; the addressing
+  breaks between handles when it is wider than the pane, and the message text
+  follows under it. Message text is what gets shortened, with `…`.
+- **Narrow** (below 80 columns): the kind column is dropped and named
+  (`hidden at this width: kind`), each fact of the session takes its own line,
+  message text goes under its sender line, and the hints shorten.
+- **Deliberate differences from the drawings**: the key hints use the kit's
+  spacing (two spaces, no `·`), the body is indented by the kit's two-column
+  gutter, the selection is the kit's band with `▌` (not `▸`), and a message's
+  text in Recent is one line, shortened with `…`, not wrapped.
+
+What it reads: `roster` and `history` (never others' direct messages) through
+the client of the session's confirmed membership, the calls the tool makes,
+and `whoami` once per membership for the server's history limit. It reads when
+a membership is confirmed (not before: a resumed session's pane reads once its
+attach has confirmed the account), after every batch Pi took, after each of its
+keys, and 20 s after its last read (`Timing.paneRefreshMs`); an empty pull
+reads nothing. One read holds both requests until both have settled. A
+`rate-limited` answer's `Retry-After` holds back every one of these triggers.
+During an outage a clock of its own redraws the countdown every second
+(`Timing.paneClockMs`), whatever the reads do; the last contact counts from
+the attach that established the membership. These reads move no cursor and
+acknowledge nothing; what they return is shown only in the pane, never in a
+provider request, the transcript or the session journal. What the pane read
+belongs to the confirmed membership (its identity, account and handle, not
+the room's name): a disable, `d`, another room or another account aborts the
+read in flight and clears the timer, the snapshot and the selection at once,
+and a late answer of the membership before is never shown. A session in no
+room, without settings, or with the pane closed makes no request and holds no
+timer; closing the pane and the end of the session's runtime do the same.
+Everything from other participants is sanitised as in the transcript
+(controls, escape and bidirectional sequences, line breaks removed; widths in
+terminal columns); handles and self-reports are shown only as far as they
+match their patterns, otherwise as `?`.
 
 ## Identification
 
@@ -630,8 +740,10 @@ or send without `reply_to`, and do not repeat the refused call.
 | `src/tool.ts` | the tool's actions and texts |
 | `src/transcript.ts` | the transcript line of a batch, its expanded form, the tool's call lines |
 | `src/badge.ts` | the border badge |
+| `src/pane.ts`, `src/pane-feed.ts` | the status pane: its rendering and keys; its reads, bound to the confirmed membership, and its timers |
 | `src/commands.ts`, `src/status.ts` | `/blabber` syntax, completion, default nick, status text |
 | `tests/support/contract.ts` | adapters to the shared contract suite (`blabber/contract-suite`): its in-memory service as the extension's client, the extension's HTTP client as the suite's session client, and a scripted service with a request log and fault injection |
+| `tests/support/pane-scenes.ts` | the status pane's eleven states (mockup views 12a to 12k) as models with the mockup's example data |
 | `tests/client-contract.test.ts` | the shared suite with the extension's HTTP client against the suite's in-memory service behind its HTTP bridge |
 | `tests/real-server.acceptance.ts`, `tests/run-real.sh` | the shared suite with the extension's HTTP client against a real server (on demand) |
 

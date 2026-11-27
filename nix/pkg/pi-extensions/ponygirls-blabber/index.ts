@@ -6,7 +6,7 @@
  */
 import { randomInt } from "node:crypto";
 import { readFileSync } from "node:fs";
-import { hostname, userInfo } from "node:os";
+import { homedir, hostname, userInfo } from "node:os";
 import { join } from "node:path";
 import { defineTool, getAgentDir, type ExtensionAPI, type ExtensionCommandContext, type ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { Accept } from "@ponygirls/blabber-api/blabber/api/Accept.js";
@@ -18,16 +18,18 @@ import type { Message } from "@ponygirls/blabber-api/blabber/api/Message.js";
 import { DetachRequest } from "@ponygirls/blabber-api/blabber/api/DetachRequest.js";
 import { Presence } from "@ponygirls/blabber-api/blabber/api/Presence.js";
 import type { PullResult } from "@ponygirls/blabber-api/blabber/api/PullResult.js";
-import { BORDER_ORDER, borderBadge } from "@ponygirls/pi-ui";
+import { BORDER_ORDER, borderBadge, CustomViewToggle, homeRelative } from "@ponygirls/pi-ui";
 import { blabberBadge, blabberBadgeCompact, type BadgeInput } from "./src/badge.ts";
 import { BlabberFailure, CLIENT_CODE, requireCoherentAttach, requireSupportedVersion, sessionKeyFor, type BlabberClient } from "./src/client.ts";
 import { COMMAND_DESCRIPTION, COMMAND_NAME, completeBlabberArguments, defaultNick, parseCommand, type Command } from "./src/commands.ts";
 import { drawMarker, frame, safeHandle, sanitizeNotice } from "./src/framing.ts";
 import { HttpBlabberClient } from "./src/http-client.ts";
+import { BlabberPane, type PaneAction, type PaneLink, type PaneModel } from "./src/pane.ts";
+import { PaneFeed, type PaneSource } from "./src/pane-feed.ts";
 import { sameAgent, selfIdentity, type SelfIdentity } from "./src/identity.ts";
 import {
   afterOwnUserMessages, decideDelivery, isDirect, isEligible, isOwnUserMessageToSession, OWN_USER_MESSAGE_RULES, OWN_USER_MESSAGE_VARIANT, reportedActivity, splitBatches, WAKE_BUDGET,
-  type OwnUserMessageRule,
+  type OwnUserMessageRule, type WakeMode,
 } from "./src/policy.ts";
 import { describeFailure, Poller, type PollFailure } from "./src/poller.ts";
 import {
@@ -58,6 +60,8 @@ type NoticeKind = "wake-budget-spent" | "outage" | "recovered" | "stopped" | "ac
 export interface BlabberDependencies {
   /** Path of the defaults file, for messages. */
   defaultsPath: string;
+  /** The user's home directory: the status pane shows paths below it as `~/…`. */
+  home: string;
   /** Content of the defaults file; null when there is none. */
   readDefaults(): string | null;
   env: SettingsEnvironment;
@@ -124,7 +128,22 @@ interface Session {
   waitingDirect: number;
   /** The published border badge; null while none is shown. */
   badge: BadgeHandle | null;
+  /** The status pane of this runtime: at most one open, closed when the runtime ends. */
+  paneView: CustomViewToggle;
+  /** The open status pane; null while it is closed. */
+  pane: OpenPane | null;
 }
+
+/** What the extension tells the open status pane. */
+interface OpenPane {
+  /** Read the roster and the recent messages again, and redraw. */
+  refresh(): void;
+  /** Something the pane shows of the session's own state changed: redraw. */
+  changed(): void;
+}
+
+/** What `w` in the status pane switches to: each wake mode in turn. */
+const NEXT_WAKE: Readonly<Record<WakeMode, WakeMode>> = { dm: "all", all: "off", off: "dm" };
 
 /**
  * What one read of the token makes: this session's membership of one room of
@@ -256,6 +275,7 @@ export function registerBlabber(pi: ExtensionAPI, deps: BlabberDependencies): vo
   const release = (s: Session): void => {
     stopPolling(s);
     s.lifetime.abort();
+    s.paneView.dispose();
     removeBadge(s);
     if (session === s) session = null;
   };
@@ -319,6 +339,8 @@ export function registerBlabber(pi: ExtensionAPI, deps: BlabberDependencies): vo
    */
   const refreshBadge = (s: Session): void => {
     if (session !== s) return;
+    // What changes the badge (an outage, a recovery, a stop, waiting messages) the open pane shows as well.
+    if (s.pane !== null) s.pane.changed();
     const input = badgeInput(s);
     if (input === null) {
       removeBadge(s);
@@ -485,7 +507,7 @@ export function registerBlabber(pi: ExtensionAPI, deps: BlabberDependencies): vo
         discardCheckpoint(s, key, choice.cursor);
         stopPolling(s);
         s.baseCursor = choice.cursor;
-        startPoller(s, membership, false, choice.cursor, confirmed.owner);
+        startPoller(s, membership, false, choice.cursor, confirmed.owner, deps.scheduler.now());
       }
     } catch (error) {
       if (session !== s) return;
@@ -511,6 +533,8 @@ export function registerBlabber(pi: ExtensionAPI, deps: BlabberDependencies): vo
 
   const pokePoller = (s: Session): void => {
     s.poller?.activityChanged();
+    // The activity, the budget, the hold or the wake mode may have changed: the open pane shows them.
+    if (s.pane !== null) s.pane.changed();
   };
 
   /**
@@ -592,6 +616,8 @@ export function registerBlabber(pi: ExtensionAPI, deps: BlabberDependencies): vo
         throw error;
       }
       s.delivered += batch.length;
+      // Pi took this batch: the open pane reads again (its feed folds the reads of one pull into one more).
+      if (s.pane !== null) s.pane.refresh();
       if (!running && !triggerTurn) {
         s.waiting += batch.length;
         s.waitingDirect += direct;
@@ -612,10 +638,10 @@ export function registerBlabber(pi: ExtensionAPI, deps: BlabberDependencies): vo
    * names another one (the token changed), the pull starts from that
    * account's checkpoint, or without one from the cursor `attach` returned.
    */
-  const startPoller = (s: Session, membership: Membership, confirm: boolean, cursor: number, cursorOwner: string | null): void => {
+  const startPoller = (s: Session, membership: Membership, confirm: boolean, cursor: number, cursorOwner: string | null, contact: number | null): void => {
     const { endpoint, room, client } = membership;
     const poller: Poller = new Poller({
-      client, timing: deps.timing, scheduler: deps.scheduler, room, sessionKey: sessionKeyFor(s.sessionId), cursor,
+      client, timing: deps.timing, scheduler: deps.scheduler, room, sessionKey: sessionKeyFor(s.sessionId), cursor, contact,
       attach: !confirm ? null : (signal) => enqueue(s, async () => {
         const { nick } = s.state;
         // A command that ran first may have ended this poller, replaced the membership or changed what is to be sent.
@@ -625,6 +651,8 @@ export function registerBlabber(pi: ExtensionAPI, deps: BlabberDependencies): vo
         const owner = result.participant.owner;
         const handle = result.participant.handle;
         membership.confirmed = { owner, handle };
+        // The pane reads only for a confirmed membership: this one now is.
+        if (s.pane !== null) s.pane.changed();
         if (s.state.owner !== owner) {
           // The token read at the start names another account than the saved state: said once, as the state in memory follows it.
           if (s.state.owner !== null) accountNotice(s, room, handle);
@@ -700,7 +728,7 @@ export function registerBlabber(pi: ExtensionAPI, deps: BlabberDependencies): vo
     if (poller === null || membership === null || poller.connection.kind === "stopped") return;
     const cursor = poller.cursor;
     stopPolling(s);
-    startPoller(s, membership, true, cursor, membership.confirmed === null ? s.state.owner : membership.confirmed.owner);
+    startPoller(s, membership, true, cursor, membership.confirmed === null ? s.state.owner : membership.confirmed.owner, poller.lastContact);
   };
 
   const resume = (s: Session, endpoint: string, room: string, entries: readonly JournalEntry[]): void => {
@@ -739,7 +767,7 @@ export function registerBlabber(pi: ExtensionAPI, deps: BlabberDependencies): vo
     // Provisional: the attach before the first pull confirms the account, and another account has another cursor.
     s.baseCursor = resumeCursor(entries, { sessionId: s.sessionId, endpoint, owner: s.state.owner, room });
     reconcileTool(true);
-    startPoller(s, membership, true, s.baseCursor, s.state.owner);
+    startPoller(s, membership, true, s.baseCursor, s.state.owner, null);
   };
 
   pi.on("session_start", (event, ctx) => {
@@ -756,7 +784,7 @@ export function registerBlabber(pi: ExtensionAPI, deps: BlabberDependencies): vo
       tracked: hasBlabberRecord(entries, sessionId),
       delivered: deliveredCount(entries, sessionId), halted: null, reportedAgent: null, identityFailure: null, identityTimer: null,
       unsavedDisable: false, wakeUnsaved: false, lifetime: new AbortController(), queue: Promise.resolve(),
-      outage: false, waiting: 0, waitingDirect: 0, badge: null,
+      outage: false, waiting: 0, waitingDirect: 0, badge: null, paneView: new CustomViewToggle(), pane: null,
     };
     session = s;
     if (state.enabled && state.room !== null && state.nick !== null && state.endpoint !== null) resume(s, state.endpoint, state.room, entries);
@@ -904,6 +932,8 @@ export function registerBlabber(pi: ExtensionAPI, deps: BlabberDependencies): vo
     s.waiting = 0;
     s.waitingDirect = 0;
     reconcileTool(false);
+    // The pane drops what it read for the membership at once, and its read in flight.
+    if (s.pane !== null) s.pane.changed();
   };
 
   /**
@@ -950,7 +980,8 @@ export function registerBlabber(pi: ExtensionAPI, deps: BlabberDependencies): vo
     /** Nothing was given up: the old membership polls on as it did; `confirmFirst` when the room may now hold it otherwise. */
     const restore = (confirmFirst: boolean): void => {
       if (!running || old === null || !alive(s) || s.membership !== old || s.poller !== null) return;
-      startPoller(s, old, confirmFirst || (oldPoller !== null && !oldPoller.attached), handedOver, old.confirmed === null ? previous.owner : old.confirmed.owner);
+      startPoller(s, old, confirmFirst || (oldPoller !== null && !oldPoller.attached), handedOver, old.confirmed === null ? previous.owner : old.confirmed.owner,
+        oldPoller === null ? null : oldPoller.lastContact);
     };
     const read = readSettings();
     if (read.kind !== "ready") {
@@ -1062,7 +1093,8 @@ export function registerBlabber(pi: ExtensionAPI, deps: BlabberDependencies): vo
     s.halted = null;
     s.unsavedDisable = false;
     reconcileTool(true);
-    startPoller(s, membership, false, base, owner);
+    // The attach just now is the membership's first answer of the server.
+    startPoller(s, membership, false, base, owner, deps.scheduler.now());
     const others = result.roster.filter((participant) => !(participant.owner === owner && participant.nick === result.participant.nick) && participant.presence !== Presence.Left).length;
     const account = previous.owner !== null && previous.owner !== owner ? ` This session now acts as ${safeHandle(handle)}, under another account than before.` : "";
     say(ctx, `Blabber: joined room ${command.room} as ${safeHandle(handle)}; ${others === 0 ? "nobody else is here yet" : `${others} other ${others === 1 ? "participant" : "participants"}`}. `
@@ -1123,6 +1155,7 @@ export function registerBlabber(pi: ExtensionAPI, deps: BlabberDependencies): vo
     }
     // A pull that is under way is answered by the old policy: it is withdrawn and whatever it still returns is not delivered.
     const cursor = s.poller.cursor;
+    const contact = s.poller.lastContact;
     const cursorOwner = membership.confirmed === null ? s.state.owner : membership.confirmed.owner;
     stopPolling(s);
     let refused: string | null = null;
@@ -1147,6 +1180,7 @@ export function registerBlabber(pi: ExtensionAPI, deps: BlabberDependencies): vo
         else record(s, next, ctx.sessionManager.getEntries(), confirmed.base);
         if (membership.confirmed === null && cursorOwner !== null && cursorOwner !== confirmed.owner) accountNotice(s, room, confirmed.handle);
         membership.confirmed = { owner: confirmed.owner, handle: confirmed.handle };
+        if (s.pane !== null) s.pane.changed();
         s.baseCursor = confirmed.base;
       } catch (error) {
         refused = `the session journal refused the change (${reasonOf(error)})`;
@@ -1155,11 +1189,11 @@ export function registerBlabber(pi: ExtensionAPI, deps: BlabberDependencies): vo
     if (refused !== null) {
       // The room may hold either policy now: a lost answer does not say whether the change was made. The journal's
       // value stands, and the next poller attaches with it and pulls only once the room has confirmed it.
-      startPoller(s, membership, true, cursor, cursorOwner);
+      startPoller(s, membership, true, cursor, cursorOwner, contact);
       say(ctx, `Blabber: ${refused}. Accept stays ${before}; nothing is delivered until the room has confirmed that.`, "error");
       return;
     }
-    startPoller(s, membership, false, confirmed!.choice.cursor, confirmed!.owner);
+    startPoller(s, membership, false, confirmed!.choice.cursor, confirmed!.owner, deps.scheduler.now());
     say(ctx, `Blabber: accept ${mode}: ${ACCEPT_TEXT[mode]}.`, "info");
   };
 
@@ -1210,6 +1244,118 @@ export function registerBlabber(pi: ExtensionAPI, deps: BlabberDependencies): vo
     }
   };
 
+  /** A command in line with the session's other membership changes; what it throws is said, not rethrown. */
+  const execute = async (s: Session, ctx: ExtensionCommandContext, command: Exclude<Command, { kind: "invalid" }>): Promise<void> => {
+    try {
+      await enqueue(s, () => run(s, ctx, command));
+    } catch (error) {
+      say(ctx, `Blabber: ${reasonOf(error)}`, "error");
+    }
+  };
+
+  /** How the session's polling is doing, in the pane's terms. An outage is one the poller reported; a refused hand-over to Pi is not. */
+  const paneLink = (s: Session): PaneLink => {
+    if (s.halted !== null) return { kind: "stopped", failure: s.halted };
+    const poller = s.poller;
+    if (poller === null) return { kind: "connecting" };
+    const connection = poller.connection;
+    switch (connection.kind) {
+      case "stopped": return { kind: "stopped", failure: connection.failure };
+      case "retrying": return s.outage ? { kind: "offline", retryAt: connection.retryAt, lastContact: poller.lastContact } : { kind: "connected" };
+      case "connecting": return { kind: "connecting" };
+      case "connected": return { kind: "connected" };
+    }
+  };
+
+  /** What the pane shows: the session's own state from the runtime, the room from the feed's last read. */
+  const paneModel = (s: Session, settings: SettingsResolution, feed: PaneFeed): PaneModel => {
+    const { state } = s;
+    const defaultsPath = homeRelative(deps.defaultsPath, deps.home);
+    if (state.enabled && state.room !== null) {
+      if (s.halted !== null && s.halted.code === HALT_UNCONFIGURED) return { kind: "unconfigured", defaultsPath };
+      const handle = handleOf(s.membership);
+      const running = withHost(s, false, () => !s.ctx.isIdle());
+      return {
+        kind: "room", room: state.room, self: handle === null ? String(state.nick) : handle, selfHandle: handle, link: paneLink(s),
+        wake: state.wake, accept: state.accept, budget: s.budget, hold: s.abortHold ? s.holdCause : null, waiting: s.waiting,
+        activity: reportedActivity(running, state.wake, s.budget, s.abortHold), data: feed.dataFor(paneSource(s)),
+      };
+    }
+    if (settings.kind === "unconfigured") return { kind: "unconfigured", defaultsPath };
+    if (settings.kind === "error") return { kind: "invalid-settings", code: settings.code, detail: settings.detail, defaultsPath };
+    return { kind: "off" };
+  };
+
+  /** The confirmed membership the pane reads for; null while there is none (disabled, not attached yet, no settings). */
+  const paneSource = (s: Session): PaneSource | null => {
+    const membership = s.membership;
+    if (session !== s || !s.state.enabled || membership === null || membership.confirmed === null) return null;
+    return { key: membership, owner: membership.confirmed.owner, handle: membership.confirmed.handle, client: membership.client, room: membership.room };
+  };
+
+  /**
+   * A key of the pane runs the command of the same name, on the command's path
+   * and in line with the other changes of the membership. What it does is
+   * decided when its turn comes, from the state then: a key queued behind a
+   * disable or a stop does nothing, and `w` and `a` switch from the mode that
+   * the commands before them left. The pane reads again afterwards.
+   */
+  const paneAct = (s: Session, ctx: ExtensionCommandContext, action: PaneAction): void => {
+    void enqueue(s, async () => {
+      if (!alive(s) || !s.state.enabled || s.state.room === null || paneLink(s).kind === "stopped") return;
+      const command: Exclude<Command, { kind: "invalid" }> = action === "wake" ? { kind: "wake", mode: NEXT_WAKE[s.state.wake] }
+        : action === "accept" ? { kind: "accept", mode: s.state.accept === "room" ? "own" : "room" }
+        : { kind: "disable" };
+      await run(s, ctx, command);
+    }).catch((error: unknown) => say(ctx, `Blabber: ${reasonOf(error)}`, "error")).finally(() => {
+      if (s.pane !== null) s.pane.refresh();
+    });
+  };
+
+  /**
+   * The status pane, in place of the editor until it is closed. It reads
+   * through the membership's client while the session is in a room, and
+   * nothing while it is not; closing it, and the end of the runtime, abandon
+   * its read and its timer.
+   */
+  const openPane = async (s: Session, ctx: ExtensionCommandContext): Promise<void> => {
+    let settings = settingsOf();
+    await s.paneView.open(ctx.ui, (tui, theme, keys, done) => {
+      let redraw = (): void => tui.requestRender();
+      const feed: PaneFeed = new PaneFeed({
+        scheduler: deps.scheduler, timing: deps.timing,
+        source: () => paneSource(s),
+        countdown: () => s.outage && s.poller !== null && s.poller.connection.kind === "retrying",
+        changed: () => redraw(),
+      });
+      const handle: OpenPane = {
+        refresh: () => {
+          // A key of the pane may have disabled the session: what it shows then depends on the settings.
+          if (!s.state.enabled) settings = settingsOf();
+          feed.refresh();
+          redraw();
+        },
+        changed: () => {
+          feed.update();
+          redraw();
+        },
+      };
+      const pane = new BlabberPane({
+        theme, keys, model: () => paneModel(s, settings, feed), now: () => deps.scheduler.now(),
+        act: (action) => paneAct(s, ctx, action), close: done, requestRender: () => redraw(),
+      });
+      s.pane = handle;
+      feed.start();
+      return Object.assign(pane, {
+        dispose: () => {
+          feed.stop();
+          redraw = () => {};
+          if (s.pane === handle) s.pane = null;
+        },
+      });
+    });
+  };
+
   pi.registerCommand(COMMAND_NAME, {
     description: COMMAND_DESCRIPTION,
     getArgumentCompletions: (prefix) => completeBlabberArguments(prefix, session === null ? null : session.state.room),
@@ -1224,11 +1370,16 @@ export function registerBlabber(pi: ExtensionAPI, deps: BlabberDependencies): vo
         say(ctx, "Blabber: this session is not initialized; /reload and try again.", "error");
         return;
       }
-      try {
-        await enqueue(s, () => run(s, ctx, command));
-      } catch (error) {
-        say(ctx, `Blabber: ${reasonOf(error)}`, "error");
+      // The terminal interface shows the pane; every other mode keeps the plain-text report.
+      if (command.kind === "status" && ctx.mode === "tui") {
+        try {
+          await openPane(s, ctx);
+        } catch (error) {
+          say(ctx, `Blabber: ${reasonOf(error)}`, "error");
+        }
+        return;
       }
+      await execute(s, ctx, command);
     },
   });
 }
@@ -1238,6 +1389,7 @@ export default function blabberExtension(pi: ExtensionAPI): void {
   const marker = (): string => drawMarker((exclusiveMax) => randomInt(exclusiveMax));
   registerBlabber(pi, {
     defaultsPath,
+    home: homedir(),
     readDefaults: () => {
       try {
         return readFileSync(defaultsPath, "utf8");

@@ -19,6 +19,10 @@ export interface Timing {
   readonly emptyPollFloorMs: number;
   /** A change of the session's model or thinking level is reported this long after the last one. */
   readonly identityDebounceMs: number;
+  /** While the status pane is open, it reads the roster and the recent messages again this long after its last read. */
+  readonly paneRefreshMs: number;
+  /** While the status pane counts down to the next poll of an outage, it is redrawn this often. */
+  readonly paneClockMs: number;
 }
 
 export const PRODUCTION_TIMING: Timing = Object.freeze({
@@ -31,6 +35,8 @@ export const PRODUCTION_TIMING: Timing = Object.freeze({
   activityDebounceMs: 250,
   emptyPollFloorMs: 1_000,
   identityDebounceMs: 1_000,
+  paneRefreshMs: 20_000,
+  paneClockMs: 1_000,
 });
 
 export interface Scheduler {
