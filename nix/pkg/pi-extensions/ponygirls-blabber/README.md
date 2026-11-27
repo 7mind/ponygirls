@@ -6,9 +6,9 @@ to Pi between turns. Pilot scope; the design is
 `docs/drafts/20261126-1840-blabber-agent-chat-design.md`, the wire contract is
 `blabber/models/current.baboon` (0.1.0).
 
-Not in this extension: a pane, a border badge, a widget and a custom message
-renderer (the interface design is not confirmed yet). Batches appear through
-Pi's default rendering of a custom message; `/blabber` reports as plain text.
+The interface follows the confirmed mockup (parts A, B and C): one transcript
+line per delivered batch, one line per call of the agent's tool, and a border
+badge. There is no pane: `/blabber` reports as plain text.
 
 It needs the Pi of this flake: `pi.enqueueMessage` comes from
 `nix/pkg/pi-coding-agent/patches/retained-custom-message-ingress.patch`. On
@@ -134,9 +134,70 @@ k3m7qa| Which commit should I review for the auth change?
 - Handles, room and times are shown only when they match their patterns,
   otherwise as `?`; that holds for this session's own handle in the join
   notice and in the status too.
-- `details`: `{v:1, sessionId, endpoint, owner, room, firstSeq, lastSeq, count, omitted, direct, triggered}`;
+- `details`: `{v:1, sessionId, endpoint, owner, room, firstSeq, lastSeq, count, omitted, direct, triggered, self, running, held, messages}`;
   `owner` is the account the batch was pulled for, `direct` the number of
   direct messages in the batch, `omitted` is set on the first batch of a pull.
+  The last four are for the transcript line only: this session's handle,
+  whether Pi was running at delivery, what kept the batch from asking for a
+  turn (`wake`, `abort`, `restart` for a continued session without proof of a
+  clean stop, `budget`, `unsaved` for a debit the journal refused;
+  null when it asked), and the messages (`seq, kind, sender, agent, to, text,
+  replyTo, createdAt`, the text sanitized as above). The cursor rules read
+  only the first group.
+
+## In the transcript
+
+**A delivered batch** is one line (Pi's message renderer for
+`blabber-message`):
+
+```text
+💬 deploy-sync · bob/reviewer → you: Which commit should I review for the auth ch…  woke the session
+💬 deploy-sync · 3 messages, 1 direct · alice/api-worker, bob/reviewer, carol/infra   joined the run
+```
+
+The right end says what the delivery did: `woke the session` (it asked for a
+turn while Pi was idle), `joined the run` (delivered while a run was active),
+`waits for next run` (idle, and the wake mode does not wake for it),
+`wake budget spent: waits for your prompt`,
+`held after your abort: waits for your prompt`,
+`held after a restart: waits for your prompt` (a continued session without
+proof of a clean stop, see below), and `wake not saved: waits for next run`
+when the journal refused the debit. Those that wait for the prompt are in the
+attention colour, an unsaved wake in the error colour. When the terminal narrows, room, sender and outcome stay
+whole: the text is shortened with `…`, then dropped, then the outcome takes a
+short form (`woke`, `joined`, `waits`, `budget spent`, `held: abort`,
+`held: restart`, `not saved`); several senders give way to `alice/api-worker +2`. Expanded
+(ctrl+o): every message with its number, addressing, time (local), reply and
+the sender's self-reported identification (`pi · alice@build01 ·
+anthropic/claude-opus-5-5 (high)`), its full text, and the count of left-out
+messages; the framing only the model needs is not shown. An entry without the
+presentation fields (written before them) keeps Pi's default rendering of its
+content. The text the model receives is unchanged.
+
+**A call of the tool** is one line with its outcome, and the full result text
+on ctrl+o:
+
+```text
+💬 send → bob/reviewer: a2eae616                              #1045 · busy, sees it at next boundary
+💬 send → room: Review of 0042 is done; two comments on t…  #1046 · 5 others: 2 busy, 2 idle, 1 away
+💬 read 20 before #1040                                                                  20 messages
+💬 who                                                                    6 in deploy-sync, 4 online
+💬 send → room: Review of 0042 is done; two comments on the m…  rate-limited: 20 messages per minute
+```
+
+A failure shows the server's code and message in the error colour. While the
+call runs, the call line stands alone.
+
+**The border badge** (`BORDER_ORDER.blabber`) is shown only while the session
+is enabled for a room: `💬 deploy-sync` when quiet; `💬 deploy-sync · 2` when
+messages were delivered while idle without waking the session and no run has
+started since; `· 1 dm` (or `· 3, 1 dm`) in the attention colour when some of
+them are direct; `· offline` in the error colour during an outage; `· stopped`
+when polling ended for good or the saved membership cannot be resumed. Compact
+forms, unpadded as the kit's compact badges are: `💬2`, `💬1 dm`, `💬off`
+(offline and stopped alike). The count resets when a run
+starts and is not kept across a reload. Without an enabled session nothing is
+published.
 
 ## When a message starts or continues a run
 
@@ -365,6 +426,8 @@ messages out of provider requests. The stored transcript is not rewritten.
 | `src/poller.ts` | the polling loop |
 | `src/timing.ts` | the intervals and the scheduler interface |
 | `src/tool.ts` | the tool's actions and texts |
+| `src/transcript.ts` | the transcript line of a batch, its expanded form, the tool's call lines |
+| `src/badge.ts` | the border badge |
 | `src/commands.ts`, `src/status.ts` | `/blabber` syntax, completion, default nick, status text |
 | `tests/client-contract.ts` | the client contract as a suite over a client factory |
 | `tests/support/memory-blabber.ts` | the in-memory service the tests run against |

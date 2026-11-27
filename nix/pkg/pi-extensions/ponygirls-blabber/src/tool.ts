@@ -8,6 +8,7 @@ import { Type, type Static } from "typebox";
 import { HistoryRequest } from "@ponygirls/blabber-api/blabber/api/HistoryRequest.js";
 import { Outlook } from "@ponygirls/blabber-api/blabber/api/Outlook.js";
 import type { Participant } from "@ponygirls/blabber-api/blabber/api/Participant.js";
+import { Presence } from "@ponygirls/blabber-api/blabber/api/Presence.js";
 import { PostRequest } from "@ponygirls/blabber-api/blabber/api/PostRequest.js";
 import type { PostResult } from "@ponygirls/blabber-api/blabber/api/PostResult.js";
 import { RosterRequest } from "@ponygirls/blabber-api/blabber/api/RosterRequest.js";
@@ -136,7 +137,8 @@ export async function runTool(session: ToolSession, toolCallId: string, params: 
     if (malformed.length > 0) throw new Error("to takes handles of the form owner/nick, as blabber who lists them");
     const requestId = requestIdFor(toolCallId, { room: session.room, to, body: params.body, replyTo: params.reply_to });
     const result = await session.client.post(new PostRequest(session.room, session.sessionKey, to, params.body, params.reply_to, requestId), signal);
-    return { text: formatPostResult(result, to), details: { action: "send", room: session.room, seq: result.seq, to, replayed: result.replayed, requestId } };
+    const recipients = result.recipients.map((recipient) => ({ handle: recipient.handle, outlook: recipient.outlook }));
+    return { text: formatPostResult(result, to), details: { action: "send", room: session.room, seq: result.seq, to, recipients, replayed: result.replayed, requestId } };
   }
   if (params.action === "read") {
     const limit = params.limit === undefined ? READ_LIMIT_DEFAULT : params.limit;
@@ -150,7 +152,8 @@ export async function runTool(session: ToolSession, toolCallId: string, params: 
       firstSeq: first === undefined ? null : first.seq, lastSeq: last === undefined ? null : last.seq } };
   }
   const result = await session.client.roster(new RosterRequest(session.room), signal);
-  return { text: formatRoster(result, session.self), details: { action: "who", room: session.room, count: result.participants.length } };
+  const online = result.participants.filter((participant) => participant.presence === Presence.Online).length;
+  return { text: formatRoster(result, session.self), details: { action: "who", room: session.room, count: result.participants.length, online } };
 }
 
 /** What the model is told when the room cannot be reached; the cause follows in parentheses. */
