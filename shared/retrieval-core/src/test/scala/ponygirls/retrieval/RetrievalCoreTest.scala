@@ -35,6 +35,16 @@ class RetrievalCoreTest extends munit.FunSuite {
     intercept[RetrievalError](CandidateSql.annDistance(3,"embedding) OR true --"))
     intercept[RetrievalError](AttributeKey.parse("name' OR true"))
   }
+  test("BA: a query's principals are a non-empty set of non-empty labels, at most 512 rooms of three labels") {
+    assertEquals(Principals.Max,512*3)
+    val labels=(0 until Principals.Max).map(i => s"label-$i").toSet
+    assertEquals(Principals.of(labels).values,labels)
+    assertEquals(Principals.one("reader").values,Set("reader"))
+    List(Set.empty[String],labels+"one-too-many",Set("reader","")).foreach { refused =>
+      assertEquals(intercept[RetrievalError](Principals.of(refused)).code,"invalid")
+    }
+    assertEquals(intercept[RetrievalError](Principals.one("")).code,"invalid")
+  }
   test("BA: exact binary64 expiry never rounds to microsecond") {
     val x=1000.0000001
     val seconds=EpochSeconds.fromDouble(x)

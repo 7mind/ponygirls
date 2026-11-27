@@ -105,7 +105,19 @@ final case class ChunkProvenance(field: String,pointer: Option[String],start: Op
 final case class InputChunk(id: String,text: String,provenance: ChunkProvenance)
 /** `owners` are the exact account IDs of this version's contributors, for indexing policy only (not audience). */
 final case class SourceProjection(id: String,version: String,chunks: List[InputChunk],attributes: Vector[ProjectionAttribute],audience: Set[String],eligible: Boolean,archived: Boolean,expiresAt: Option[EpochSeconds],owners: Set[String] = Set.empty)
-final case class RetrievalQuery(principal: String,text: String,mode: RetrievalMode,filters: Vector[AttributeFilter],includeArchived: Boolean,offset: Int,limit: Int,now: EpochSeconds)
+/** The principals of one query: a source is visible when its audience contains at least one of them. Non-empty and
+  * bounded; there is no value meaning "every source". */
+final case class Principals private (values: Set[String])
+object Principals {
+  /** Blabber's largest query: 512 rooms, three labels each (`r:R`, `d:R:<account>`, `x:R`). */
+  val Max = 1536
+  def of(values: Set[String]): Principals = {
+    RetrievalChecks(values.nonEmpty && values.size<=Max && values.forall(_.nonEmpty),"invalid","invalid retrieval principals")
+    new Principals(values)
+  }
+  def one(value: String): Principals = of(Set(value))
+}
+final case class RetrievalQuery(principals: Principals,text: String,mode: RetrievalMode,filters: Vector[AttributeFilter],includeArchived: Boolean,offset: Int,limit: Int,now: EpochSeconds)
 final case class RetrievalHit(id: String,version: String,generation: String,profile: Option[String],embeddingSpace: Option[String],chunk: InputChunk,score: Double)
 /** `pending`: sources in the query's scope whose current head has no publication under the active profile; 0 for lexical. */
 final case class RetrievalPage(hits: List[RetrievalHit],total: Long,countScope: CountScope,rankingLimit: Option[Int],pending: Long)

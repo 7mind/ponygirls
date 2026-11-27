@@ -43,7 +43,7 @@ class PointerDomainTest extends ContractSuite {
     _=assertEquals(hit.get.chunk.provenance,ChunkProvenance("fields",Some(pointer(field)),Some(0),Some(body.length)))
     filtered<-retrieval.search("pointerdomainneedle",RetrievalMode.Lexical,Some("other-project"),false,0,20)
     _=assert(filtered.hits.isEmpty,"project filter bypassed")
-    denied<-retrieval.database.transaction(c=>retrieval.store.search(c,RetrievalQuery("not-authenticated","pointerdomainneedle",RetrievalMode.Lexical,Vector.empty,false,0,20,EpochSeconds.fromInstant(Now)),None))
+    denied<-retrieval.database.transaction(c=>retrieval.store.search(c,RetrievalQuery(Principals.one("not-authenticated"),"pointerdomainneedle",RetrievalMode.Lexical,Vector.empty,false,0,20,EpochSeconds.fromInstant(Now)),None))
     _=assert(denied.hits.isEmpty,"retrieval audience filter bypassed")
   }yield()
 
