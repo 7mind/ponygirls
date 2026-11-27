@@ -40,6 +40,11 @@ Without `controlsTime` and `observesPulls`, the long-poll case asserts only what
 the message is returned once. A world over the real server declares what it can show; the in-memory worlds declare
 everything but `liveSocket`, and `rawHttp` for the bridge only.
 
+The absence sweep (ruling R22) measures from the later of a participant's last sight and its latest attach or join,
+also one made while it was already active: a person who joins again while joined is kept for another absence period
+from that join. The retention cases take the absence period from the room's `retentionDays` (in the attach or join
+result) and the sweep's period from the declared `limits.sweepIntervalMs`.
+
 The accounts of a world (`ContractAccount`): `first`, `second`, `third` and `administrator` are people (type
 `human`) with tokens and a login; `service` is of type `agent` with tokens only.
 

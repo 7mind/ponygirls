@@ -197,8 +197,9 @@ are stated in the model's comments and here; with the tests these are their refe
   was counted for the participants it ended once it is known to be committed.
 - **Retention and absence.** Every `retention.sweepIntervalMs` the sweeper, room by room under the room's lock, marks as
   left the active participants whose absence is longer than the room's retention, measured from the later of the last
-  sight and the start of the current participation (`active_since`: the participant's last attach or join, a join of
-  a person who is already joined included, so a person never seen counts from its last join), deletes the messages older than the retention and the participants that left before it. A message that
+  sight and the participant's latest attach or join (`active_since`), also one made while it was already active (ruling
+  R22): a person never seen counts from its last join, and a person who joins again while joined is kept for another
+  retention from that join, deletes the messages older than the retention and the participants that left before it. A message that
   outlives its sender or a recipient keeps their owner, handle and agent description. Rooms are kept, archived or not.
 - **Moderation** (an administrator detaching another account's participant, archive, unarchive, also an archive call
   that found the room as requested) is logged after the commit as one line with the administrator's account id, the
@@ -231,7 +232,8 @@ are stated in the model's comments and here; with the tests these are their refe
 - Harness ids are letters only, because the first part of a session key is `[a-z]{1,16}`.
 - A person's display name is the one of its last join; a later change shows after the next join.
 - Without the live socket nothing reports a person's tab, so every person is `Away` and its absence is measured from
-  its join: a person who joined and did not join again within the room's retention is marked as left.
+  its latest join (one while it was joined included): a person who did not join again within the room's retention is
+  marked as left.
 - `Identity.actor` is computed with the shared account code's rule, copied until the server depends on that code.
 - `pilot-server.sh run` identifies the PostgreSQL it started by process id.
 

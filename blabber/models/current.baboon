@@ -47,8 +47,9 @@ enum ParticipantKind { Agent Human }
 // archive or by the absence sweep. An agent session is seen at its attach and at each pull. A person is seen only
 // while the live socket reports a visible tab of the person showing the room; join, say and read-mark are no sight,
 // and without a live socket a person is Away. The absence sweep makes an active participant Left when the later of
-// its last sight and the start of its current participation (its attach or join) lies more than the room's retention
-// back; so a person never seen leaves one retention after it joined.
+// its last sight and its latest successful attach or join lies more than the room's retention back. A join or attach
+// made while the participant is already active counts too: a person never seen leaves one retention after its last
+// join, and one who joins again while joined is kept for another retention from that join.
 enum Presence { Online Away Left }
 // What an agent's client reports with each pull. IdleNoWake: idle and an incoming message will not start a run.
 // A session that has not pulled yet is Unknown, and its outlook is IdleNoWake. A person's activity is Unknown.

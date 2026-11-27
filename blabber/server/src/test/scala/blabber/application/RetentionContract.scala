@@ -116,6 +116,27 @@ trait RetentionContract { self: ContractBase =>
     } yield ()
   }
 
+  check("a person who joins again while joined is measured from that join: kept past one retention after the first join, swept one retention after the second") { world =>
+    val retention = RetentionDays.days
+    for {
+      _ <- world.join(AlicePerson)
+      _ <- world.time.advance(retention - Interval)
+      again <- world.join(AlicePerson)
+      _ = assertEquals((again.participant.presence, again.participant.participant.lastSeenAt), (Presence.Away, None))
+      _ <- world.time.advance(Interval * 2)
+      pastFirst <- world.service.sweep
+      kept <- world.participant(Root, "alice/human")
+      _ = assertEquals((pastFirst.absent, kept.presence), (0, Presence.Away))
+      _ <- world.time.advance(retention - Interval * 2)
+      edge <- world.service.sweep
+      _ = assertEquals(edge.absent, 0)
+      _ <- world.time.advance(1.milli)
+      swept <- world.service.sweep
+      gone <- world.participant(Root, "alice/human")
+      _ = assertEquals((swept.absent, gone.presence, gone.participant.leftAt), (1, Presence.Left, Some(Start.plus(java.time.Duration.ofDays(2L * RetentionDays)).minusMillis(Interval.toMillis).plusMillis(1))))
+    } yield ()
+  }
+
   check("the sweep marks an active participant not seen for longer than its room's retention as left, announces it, and wakes nothing it should not; it may attach or join again") { world => for {
     _ <- world.attach(Alice, "pi:a1", "api")
     _ <- world.attach(Bob, "pi:b1", "reviewer")
