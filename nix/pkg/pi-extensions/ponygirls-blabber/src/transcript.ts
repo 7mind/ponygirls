@@ -97,6 +97,8 @@ export interface BatchPresentation {
   running: boolean;
   /** Why the delivery did not ask for a turn; null when it did. */
   held: Held | null;
+  /** A message of the session's own user in the batch restored the wake budget (Q213). */
+  restored: boolean;
   messages: ShownMessage[];
 }
 
@@ -148,13 +150,13 @@ export function parseBatchView(details: unknown): BatchView | null {
   const batch = parseBatchDetails(details);
   const value = row(details);
   if (batch === null || value === null) return null;
-  const { self, running, held, messages } = value;
-  if ((self !== null && !isText(self)) || typeof running !== "boolean" || !Array.isArray(messages)) return null;
+  const { self, running, held, restored, messages } = value;
+  if ((self !== null && !isText(self)) || typeof running !== "boolean" || typeof restored !== "boolean" || !Array.isArray(messages)) return null;
   if (held !== null && !HELD_VALUES.some((candidate) => candidate === held)) return null;
   if ((held === null) !== batch.triggered) return null;
   const shown = messages.map(parseShownMessage);
   if (shown.length !== batch.count || shown.length === 0 || shown.some((message) => message === null)) return null;
-  return { ...batch, self, running, held: held as Held | null, messages: shown as ShownMessage[] };
+  return { ...batch, self, running, held: held as Held | null, restored, messages: shown as ShownMessage[] };
 }
 
 // ---- outcome --------------------------------------------------------------------------------
@@ -175,8 +177,17 @@ export const OUTCOME = {
   unsaved: { long: "wake not saved: waits for next run", short: "not saved", state: "error" },
 } as const satisfies Record<string, Outcome>;
 
+/** What the outcome adds when the own user's message restored the wake budget, long and short. */
+export const RESTORED_TEXT = "wake budget restored by your message in the chat room";
+const RESTORED_SHORT = "budget restored";
+
 /** What the delivery did: a batch delivered during a run joins it; an idle one woke the session or says what held it. */
-export function outcomeOf(view: Pick<BatchView, "running" | "triggered" | "held">): Outcome {
+export function outcomeOf(view: Pick<BatchView, "running" | "triggered" | "held" | "restored">): Outcome {
+  const outcome = deliveryOutcome(view);
+  return view.restored ? { ...outcome, long: `${outcome.long} · ${RESTORED_TEXT}`, short: `${outcome.short}, ${RESTORED_SHORT}` } : outcome;
+}
+
+function deliveryOutcome(view: Pick<BatchView, "running" | "triggered" | "held">): Outcome {
   if (view.running) return OUTCOME.joined;
   if (view.triggered) return OUTCOME.woke;
   switch (view.held) {
