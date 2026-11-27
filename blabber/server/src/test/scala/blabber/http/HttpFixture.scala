@@ -71,7 +71,7 @@ final case class Reply(status: Int, body: String, headers: Headers) {
 /** The real routes over a service on the in-memory store, with the log lines they wrote, the live hub and the sessions it
   * asks. `app` serves through a WebSocket builder of its own; a listener passes its own to [[Http.app]]. */
 final class Routes(val world: World, val http: Http, val hub: LiveHub, val sessions: TestSessions, val lines: Ref[IO, Vector[String]],
-  val connections: Connections, ws: WebSocketBuilder2[IO]) {
+  val connections: Connections, val readsFail: Ref[IO, Boolean], ws: WebSocketBuilder2[IO]) {
   val app: HttpApp[IO] = http.app(ws)
   def send(request: Request[IO]): IO[Reply] =
     app.run(request).flatMap(response => response.bodyText.compile.string.map(Reply(response.status.code, _, response.headers)))
@@ -108,11 +108,18 @@ object Routes {
     lines <- Resource.eval(Ref.of[IO, Vector[String]](Vector.empty))
     connections <- Resource.eval(Connections.create)
     sessions <- Resource.eval(TestSessions.create)
+    readsFail <- Resource.eval(Ref.of[IO, Boolean](false))
     log = (line: String) => lines.update(_ :+ line)
-    hub <- LiveHub.resource(world.service, sessions, world.service, world.commits, live, LiveTiming(Heartbeat), world.time, log)
+    // The service's reads; while `readsFail` is set, what an account may read cannot be read.
+    reads = new blabber.application.LiveReads {
+      def members(rooms: Set[String]): IO[Map[String, Set[String]]] = world.service.members(rooms)
+      def readableRooms(caller: Caller): IO[Map[String, Int]] =
+        readsFail.get.ifM(IO.raiseError(new IllegalStateException("store unavailable")), world.service.readableRooms(caller))
+    }
+    hub <- LiveHub.resource(reads, sessions, world.service, world.commits, live, LiveTiming(Heartbeat), world.time, log)
     ws <- Resource.eval(WebSocketBuilder2[IO])
   } yield new Routes(world, new Http(TestCallers(Callers.bearer(Accounts.auth)), sessions, world.service, hub, connections, Http.maxRequestBytes(limits), log),
-    hub, sessions, lines, connections, ws)
+    hub, sessions, lines, connections, readsFail, ws)
   def create(limits: Limits, store: ChatStore): Resource[IO, Routes] = create(limits, store, Fixtures.live)
   def create(limits: Limits): Resource[IO, Routes] = Resource.eval(IO(new MemoryChatStore)).flatMap(create(limits, _))
 }

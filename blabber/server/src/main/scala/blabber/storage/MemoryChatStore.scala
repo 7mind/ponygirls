@@ -32,12 +32,12 @@ object MemoryChatStore {
   private def refuse(invariant: String): Nothing = throw new IllegalStateException("memory store invariant: " + invariant)
 
   /** The checks of the schema on a participant's columns. */
-  private def shaped(p: Participant): Boolean = p.kind match {
+  private def shaped(p: Participant): Boolean = (p.kind match {
     case ParticipantKind.Agent =>
       p.agent.nonEmpty && p.sessionKey == p.agent.map(_.sessionKey) && p.displayName.isEmpty && p.nick != Syntax.PersonNick
     case ParticipantKind.Human =>
       p.agent.isEmpty && p.sessionKey.isEmpty && p.nick == Syntax.PersonNick && p.accept == Accept.Room && p.activity == Activity.Unknown
-  }
+  }) && (p.kind == ParticipantKind.Human || p.reportedAt.isEmpty)
   /** The checks of the schema on a message's columns. */
   private def shaped(m: Message): Boolean = {
     val agentMatchesSender = m.agent.isDefined == m.sender.exists(_.kind == ParticipantKind.Agent)
@@ -77,8 +77,9 @@ object MemoryChatStore {
     def rooms(reader: Reader, onlineSince: Instant, unreadCap: Int): Vector[RoomSummary] = roomIds.flatMap(id => readable(id, reader)).map { found =>
       val present = participants(found.id)
       val active = present.filter(_.active)
+      // A person is online by its live tabs' report, an agent session by its last sight.
       def count(kind: ParticipantKind, online: Boolean): Int =
-        active.count(p => p.kind == kind && (!online || p.lastSeenAt.exists(!_.isBefore(onlineSince))))
+        active.count(p => p.kind == kind && (!online || (if (kind == ParticipantKind.Human) p.reportedAt else p.lastSeenAt).exists(!_.isBefore(onlineSince))))
       val visible = stored(found.id).valuesIterator.map(_.message).filter(_.visibleTo(reader)).toVector
       val reading = present.find(p => p.active && p.kind == ParticipantKind.Human && p.owner == reader.account).map { person =>
         val unread = visible.filter(m => m.seq > person.ackedSeq && m.kind == MessageKind.Chat && !m.sender.exists(_.participantId == person.id))
@@ -102,7 +103,7 @@ object MemoryChatStore {
       if (participant.sessionKey.exists(key => participantBySession(participant.room, participant.owner, key).nonEmpty)) refuse("session key taken")
       val created = Participant(state.nextParticipant, participant.room, participant.owner, participant.nick, participant.kind, participant.displayName,
         participant.agent, participant.sessionKey, participant.about, ParticipantState.Active, participant.accept,
-        participant.ackedSeq, participant.lastSeenAt, participant.activeSince, Activity.Unknown, None)
+        participant.ackedSeq, participant.lastSeenAt, participant.activeSince, Activity.Unknown, None, None)
       state = state.copy(nextParticipant = state.nextParticipant + 1)
       update(created)
       created
@@ -120,10 +121,14 @@ object MemoryChatStore {
       after
     }
     def touch(id: Long, at: Instant, unlessAfter: Instant): Option[Int] =
-      state.participants.get(id).filter(p => p.active && !p.lastSeenAt.exists(_.isAfter(unlessAfter))).map { participant =>
-        update(participant.copy(lastSeenAt = Some(at)))
+      state.participants.get(id).filter(p => p.active && p.kind == ParticipantKind.Human && !p.reportedAt.exists(_.isAfter(unlessAfter))).map { participant =>
+        update(participant.copy(lastSeenAt = Some(at), reportedAt = Some(at)))
         existingRoom(participant.room).lastSeq
       }
+    def withdraw(id: Long): Option[Int] = state.participants.get(id).filter(_.reportedAt.nonEmpty).map { participant =>
+      update(participant.copy(reportedAt = None))
+      existingRoom(participant.room).lastSeq
+    }
     def leave(id: Long, at: Instant): Unit = update(existingParticipant(id).copy(state = ParticipantState.Left, leftAt = Some(at)))
     def seen(id: Long, after: Int, at: Instant, activity: Activity): Option[Seen] = state.participants.get(id).filter(_.active).map { participant =>
       val head = existingRoom(participant.room).lastSeq

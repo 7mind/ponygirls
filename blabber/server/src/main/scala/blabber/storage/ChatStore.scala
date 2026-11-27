@@ -111,9 +111,12 @@ trait ChatTransaction {
   /** Makes the person participant active since `at` with the given display name and description; the read mark and the
     * last-seen time are kept. */
   def rejoin(id: Long, displayName: String, about: String, at: Instant): Participant
-  /** Records that the active participant was seen at `at`, unless it was seen after `unlessAfter`; the room head when it
-    * was recorded, empty otherwise. */
+  /** Records that a live tab of the active person reports the room at `at`: its report time and its last sight become
+    * `at`, unless a report after `unlessAfter` is recorded already; the room head when it was recorded, empty otherwise. */
   def touch(id: Long, at: Instant, unlessAfter: Instant): Option[Int]
+  /** Ends the person's report (no live tab shows the room any more), leaving its last sight; the room head when a report
+    * was recorded, empty otherwise. */
+  def withdraw(id: Long): Option[Int]
   def leave(id: Long, at: Instant): Unit
   /** Records a pull of an active participant: it acknowledges `after`, never backwards and never beyond the head of
     * its room, read by the same statement and returned with it. The participant as it is after that, and as it stays

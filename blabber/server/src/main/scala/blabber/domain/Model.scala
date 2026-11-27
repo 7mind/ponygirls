@@ -103,7 +103,9 @@ final case class Archive(at: Instant, by: String)
 final case class Room(id: String, topic: String, retentionDays: Int, lastSeq: Int, createdBy: String, createdAt: Instant, archived: Option[Archive])
 
 /** `agent` and `sessionKey` are present exactly for kind Agent; `displayName` is the account's display name for kind
-  * Human (as it was at the person's last join) and empty for an agent. For a person, `ackedSeq` is the read mark. */
+  * Human (as it was at the person's last join) and empty for an agent. For a person, `ackedSeq` is the read mark, and
+  * `reportedAt` the time of the latest report of a live tab that shows the room while one reports (ruling R31): empty
+  * once the last report ended, and always for an agent. `lastSeenAt` is the last sight, which a report's end leaves. */
 final case class Participant(
   id: Long,
   room: String,
@@ -120,7 +122,8 @@ final case class Participant(
   lastSeenAt: Option[Instant],
   activeSince: Instant,
   activity: Activity,
-  leftAt: Option[Instant]
+  leftAt: Option[Instant],
+  reportedAt: Option[Instant]
 ) {
   def handle: Handle = Handle(owner, nick)
   def active: Boolean = state == ParticipantState.Active

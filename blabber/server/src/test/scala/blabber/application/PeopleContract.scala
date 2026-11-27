@@ -184,6 +184,39 @@ trait PeopleContract { self: ContractBase =>
     _ = assertEquals(lines, Vector(s"moderation action=detach account=root room=$MainRoom target=alice/human", s"moderation action=detach account=root room=$MainRoom target=bob/reviewer"))
   } yield () }
 
+  check("the presence port's withdrawal (R31): the person is Away at once in the roster, the room list and the outlook; the last sight stays; a report after it counts at once") { world =>
+    for {
+      _ <- world.attach(Bob, "pi:b1", "reviewer")
+      _ <- world.join(AlicePerson)
+      _ <- expectFault(world.service.withdrawn(Alice, MainRoom), FaultCode.Forbidden)
+      _ <- expectFault(world.service.withdrawn(AlicePerson, "Bad Room"), FaultCode.Invalid)
+      before <- world.announced
+      // Nothing was reported: nothing changes and nothing is announced.
+      _ <- world.service.withdrawn(AlicePerson, MainRoom)
+      _ <- world.service.withdrawn(AlicePerson, "nowhere")
+      quiet <- world.announced
+      _ = assertEquals(quiet, before)
+      _ <- world.service.shows(AlicePerson, MainRoom)
+      shown <- (world.participant(Bob, "alice/human").map(_.presence), world.entry(Root).map(_.peopleOnline),
+        world.post(Bob, "pi:b1", "to alice, shown", to = Vector("alice/human")).map(_.recipients)).tupled
+      _ = assertEquals(shown, (Presence.Online, 1, Vector(RecipientOutlook("alice/human", Outlook.Present))))
+      _ <- world.time.advance(1.second)
+      _ <- world.service.withdrawn(AlicePerson, MainRoom)
+      away <- world.participant(Bob, "alice/human")
+      _ = assertEquals((away.presence, away.participant.lastSeenAt, away.participant.reportedAt), (Presence.Away, Some(Start), None))
+      counted <- world.entry(Root).map(_.peopleOnline)
+      _ = assertEquals(counted, 0)
+      outlook <- world.post(Bob, "pi:b1", "to alice", to = Vector("alice/human"))
+      _ = assertEquals(outlook.recipients, Vector(RecipientOutlook("alice/human", Outlook.Away)))
+      announced <- world.announced
+      _ = assertEquals(announced.drop(quiet.size).map(_.room), Vector.fill(4)(MainRoom))
+      // Within a third of the window of the report before: a report after a withdrawal is written all the same.
+      _ <- world.service.shows(AlicePerson, MainRoom)
+      again <- world.participant(Bob, "alice/human")
+      _ = assertEquals((again.presence, again.participant.lastSeenAt), (Presence.Online, Some(Start.plusSeconds(1))))
+    } yield ()
+  }
+
   check("the presence port: a report that a visible tab shows the room makes the person Online, at most once per third of the presence window; a token is forbidden; without an active person nothing changes") { world =>
     val third = PresenceWindow / ChatService.PresenceRefreshDivisor.toLong
     for {

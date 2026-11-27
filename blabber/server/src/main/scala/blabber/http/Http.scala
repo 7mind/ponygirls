@@ -85,7 +85,8 @@ final class Http(callers: Callers, sessions: LiveSessions, service: ChatService,
         if (origins.size != 1 || !sessions.allowsOrigin(origins.head)) throw LiveOrigin
         handshake(request)
       } *> {
-        val upgrade = ws.withFilterPingPongs(false).withHeaders(Headers(Header.Raw(CIString("Cache-Control"), "no-store")))
+        // The socket sees every frame as it arrived: a fragment is refused when it arrives, never joined.
+        val upgrade = ws.withFilterPingPongs(false).withDefragment(false).withHeaders(Headers(Header.Raw(CIString("Cache-Control"), "no-store")))
         caller match {
           case None => upgrade.build(Stream.emit(LiveHub.closeFrame(LiveHub.SignedOut)), _.drain)
           case Some(browser) => Deferred[IO, Option[LiveSocket]].flatMap { opened =>
