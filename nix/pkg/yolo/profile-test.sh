@@ -795,9 +795,10 @@ for KEY in HAYSTACK_TOKEN MANURE_TOKEN_FILE; do
   OUT="$(run_yolo cmd true)"
   assert_eq "$KEY fallback succeeds" "0" "$?"
   if [[ "$KEY" == *_FILE ]]; then
-    assert_contains "file fallback preserves transport" "$OUT" "MANURE_TOKEN_FILE=/run/yolo-tokens/MANURE_TOKEN"
-    assert_contains "file fallback binds the private copy read-only" "$OUT" $'--ro-bind\n'"$FAKE_XDG/yolo-secrets."
-    assert_not_contains "file fallback binds no host path by name" "$OUT" "$TOKEN_FILE"
+    assert_contains "file fallback keeps the configured path" "$OUT" "MANURE_TOKEN_FILE=$TOKEN_FILE"
+    assert_contains "file fallback mounts the private copy read-only at the configured path" "$OUT" "/tokens/MANURE_TOKEN,$TOKEN_FILE"
+    assert_not_contains "file fallback binds no host path by name (--ro)" "$OUT" $'--ro\n'"$TOKEN_FILE"
+    assert_not_contains "file fallback binds no host path by name (as a source)" "$OUT" "$TOKEN_FILE,"
   else
     assert_contains "Haystack fallback normalizes token" "$OUT" "HAYSTACK_TOKEN=$TOKEN"
   fi
@@ -1700,12 +1701,13 @@ done
 # through those binds, so a file the sandbox would not see reads as unbound.
 TOKEN_E2E_BIN="$WORKDIR/token-e2e-bin"
 TOKEN_E2E_BINDS="$WORKDIR/token-e2e.binds"
+TOKEN_E2E_KINDS="$WORKDIR/token-e2e.kinds"
 mkdir -p "$TOKEN_E2E_BIN"
 {
-  printf '%s\n' "#!$_bash_path" ": > '$TOKEN_E2E_BINDS'" 'args=("$@")'
+  printf '%s\n' "#!$_bash_path" ": > '$TOKEN_E2E_BINDS'" ": > '$TOKEN_E2E_KINDS'" 'args=("$@")'
   printf '%s\n' 'for ((i = 0; i < ${#args[@]}; i++)); do'
   printf '%s\n' '  case "${args[i]}" in'
-  printf '%s\n' "    --bind|--ro-bind|--dev-bind) printf '%s\t%s\n' \"\${args[i + 2]}\" \"\${args[i + 1]}\" >> '$TOKEN_E2E_BINDS'; i=\$((i + 2)) ;;"
+  printf '%s\n' "    --bind|--ro-bind|--dev-bind) printf '%s\t%s\n' \"\${args[i + 2]}\" \"\${args[i + 1]}\" >> '$TOKEN_E2E_BINDS'; printf '%s\t%s\t%s\n' \"\${args[i]}\" \"\${args[i + 2]}\" \"\${args[i + 1]}\" >> '$TOKEN_E2E_KINDS'; i=\$((i + 2)) ;;"
   printf '%s\n' '    --setenv|--symlink) i=$((i + 2)) ;;'
   printf '%s\n' '    --dir|--dev|--proc|--tmpfs) i=$((i + 1)) ;;'
   printf '%s\n' '  esac'
@@ -1748,7 +1750,7 @@ run_token_e2e() {
     YOLO_JQ="$(command -v jq)" \
     YOLO_TASKSET="$(command -v taskset)" \
     YOLO_CUSTOM_PROMPT="$SCRIPT_DIR/custom-prompt.sh" \
-    bash "$SCRIPT" "$@" cmd "$_bash_path" "$TOKEN_E2E_TOOL" 2> "$stderr_file"
+    bash "$SCRIPT" "$@" cmd "$_bash_path" "${TOKEN_E2E_RUN_TOOL:-$TOKEN_E2E_TOOL}" 2> "$stderr_file"
 }
 unset HAYSTACK_TOKEN HAYSTACK_TOKEN_FILE MANURE_TOKEN MANURE_TOKEN_FILE
 
@@ -1769,18 +1771,76 @@ for ORIGINAL in "$TOKEN_FILE" "$RAW_TOKEN_FILE"; do
   assert_eq "the sandbox's copy of $ORIGINAL has its exact bytes" $'literal=\nbound='"$TOKEN"$'\nsame-bytes=0' "$OUT"
 done
 
-# F04: the private copies are bound after every other bind: an explicit bind
-# of another directory at their destination, or at an ancestor, covers nothing.
+# The copy is mounted at the configured path: inside the sandbox NAME_FILE
+# keeps the configured value, reads the validated file's exact bytes and
+# cannot be written. The checking tool reports, per variable, its value, the
+# bytes behind it through the last covering bind, whether those equal the
+# configured host file, and whether that bind is writable.
+TOKEN_E2E_PATH_TOOL="$WORKDIR/token-e2e-path-tool.sh"
+{
+  printf '%s\n' 'for var in $CHECK_VARS; do'
+  printf '%s\n' '  f="${!var-}"; kind=; best=; src='
+  printf '%s\n' '  while IFS=$'"'"'\t'"'"' read -r k dest source; do'
+  printf '%s\n' '    if [[ -n "$f" && ( "$dest" == / || "$f" == "$dest" || "$f" == "$dest"/* ) ]]; then kind="$k"; best="$dest"; src="$source"; fi'
+  printf '%s\n' "  done < '$TOKEN_E2E_KINDS'"
+  printf '%s\n' '  if [[ -z "$best" ]]; then printf "%s=%s unbound\n" "$var" "$f"; continue; fi'
+  printf '%s\n' '  host="$src${f#"$best"}"; [[ "$best" == / ]] && host="$f"'
+  printf '%s\n' "  if ! content=\"\$('$(command -v cat)' -- \"\$host\")\"; then printf '%s=%s unreadable\n' \"\$var\" \"\$f\"; continue; fi"
+  printf '%s\n' "  '$(command -v cmp)' -s -- \"\$host\" \"\$f\"; same=\$?"
+  printf '%s\n' '  case "$kind" in --bind|--dev-bind) writable=yes ;; *) writable=no ;; esac'
+  printf '%s\n' '  printf "%s=%s bound=%s same-bytes=%s writable=%s\n" "$var" "$f" "$content" "$same" "$writable"'
+  printf '%s\n' 'done'
+  printf '%s\n' 'if [[ -n "${CHECK_EXISTS-}" ]]; then if [[ -e "$CHECK_EXISTS" ]]; then echo "mount-point=present"; else echo "mount-point=absent"; fi; fi'
+} > "$TOKEN_E2E_PATH_TOOL"
+OTHER_TOKEN_FILE="$WORKDIR/runtime-token-other"
+printf '%s' "$OTHER_TOKEN" > "$OTHER_TOKEN_FILE"
+WORKSPACE_TOKEN="$PROJECT_DIR/workspace-token"
+printf '%s\n' "$TOKEN" > "$WORKSPACE_TOKEN"
+TOKEN_E2E_RUN_TOOL="$TOKEN_E2E_PATH_TOOL"
+# Not otherwise visible; inside the read-write workspace; under /nix outside
+# the store (the alias /nix/../<path>); two registrations.
+for CASE in hidden workspace nix two; do
+  case "$CASE" in
+    hidden) CONFIGURED="$TOKEN_FILE"; export YOLO_VALIDATED_VARS="MANURE_TOKEN_FILE=$CONFIGURED"; VARS=MANURE_TOKEN_FILE ;;
+    workspace) CONFIGURED="$WORKSPACE_TOKEN"; export YOLO_VALIDATED_VARS="MANURE_TOKEN_FILE=$CONFIGURED"; VARS=MANURE_TOKEN_FILE ;;
+    nix) CONFIGURED="/nix/..$TOKEN_FILE"; export YOLO_VALIDATED_VARS="MANURE_TOKEN_FILE=$CONFIGURED"; VARS=MANURE_TOKEN_FILE ;;
+    two) CONFIGURED="$TOKEN_FILE"; export YOLO_VALIDATED_VARS="MANURE_TOKEN_FILE=$CONFIGURED"$'\n'"CHRONICLE_TOKEN_FILE=$OTHER_TOKEN_FILE"; VARS="MANURE_TOKEN_FILE CHRONICLE_TOKEN_FILE" ;;
+  esac
+  OUT="$(run_token_e2e "$WORKDIR/token-e2e.err" --env "CHECK_VARS=$VARS")"
+  assert_eq "configured path ($CASE): launch succeeds" "0" "$?"
+  EXPECTED="MANURE_TOKEN_FILE=$CONFIGURED bound=$TOKEN same-bytes=0 writable=no"
+  [[ "$CASE" == two ]] && EXPECTED+=$'\n'"CHRONICLE_TOKEN_FILE=$OTHER_TOKEN_FILE bound=$OTHER_TOKEN same-bytes=0 writable=no"
+  assert_eq "configured path ($CASE): the copy is mounted read-only there with the exact bytes" "$EXPECTED" "$OUT"
+done
+# F04: the copy is bound after every other bind: an explicit bind of another
+# directory at the configured file's directory, or at the file itself, covers
+# nothing.
 FAKE_COPIES="$WORKDIR/fake-copies"
 mkdir -p "$FAKE_COPIES"
-printf '%s' "$OTHER_TOKEN" > "$FAKE_COPIES/MANURE_TOKEN"
+printf '%s' "$OTHER_TOKEN" > "$FAKE_COPIES/${TOKEN_FILE##*/}"
 export YOLO_VALIDATED_VARS="MANURE_TOKEN_FILE=$TOKEN_FILE"
-for COVER in /run/yolo-tokens /run; do
-  if [[ "$COVER" == /run ]]; then mkdir -p "$FAKE_COPIES/yolo-tokens"; cp "$FAKE_COPIES/MANURE_TOKEN" "$FAKE_COPIES/yolo-tokens/"; fi
-  OUT="$(run_token_e2e "$WORKDIR/token-e2e.err" --bind "$FAKE_COPIES,$COVER")"
-  assert_eq "a bind at $COVER launches" "0" "$?"
-  assert_eq "a bind at $COVER does not cover the private copy" $'literal=\nbound='"$TOKEN" "$OUT"
+for COVER in "$FAKE_COPIES,${TOKEN_FILE%/*}" "$FAKE_COPIES/${TOKEN_FILE##*/},$TOKEN_FILE"; do
+  OUT="$(run_token_e2e "$WORKDIR/token-e2e.err" --bind "$COVER" --env CHECK_VARS=MANURE_TOKEN_FILE)"
+  assert_eq "a bind $COVER launches" "0" "$?"
+  assert_eq "a bind $COVER does not cover the private copy" "MANURE_TOKEN_FILE=$TOKEN_FILE bound=$TOKEN same-bytes=0 writable=no" "$OUT"
 done
+TOKEN_E2E_RUN_TOOL=""
+# Another directory bound at the configured file's directory, lacking the
+# file: read-write, the mount point is created there for the launch and
+# removed after it; read-only, no mount point can exist, so the launch is
+# refused with a message (on main, too, that bind made the launch fail).
+EMPTY_COVER="$WORKDIR/empty-cover"
+mkdir -p "$EMPTY_COVER"
+OUT="$(TOKEN_E2E_RUN_TOOL="$TOKEN_E2E_PATH_TOOL" run_token_e2e "$WORKDIR/token-e2e.err" --bind "$EMPTY_COVER,${TOKEN_FILE%/*}" --env CHECK_VARS=MANURE_TOKEN_FILE --env "CHECK_EXISTS=$EMPTY_COVER/${TOKEN_FILE##*/}")"
+assert_eq "a read-write directory lacking the token file at its directory: launch succeeds" "0" "$?"
+assert_eq "a read-write directory lacking the token file: the copy is served on a mount point created there" "MANURE_TOKEN_FILE=$TOKEN_FILE bound=$TOKEN same-bytes=0 writable=no"$'\n'"mount-point=present" "$OUT"
+LEFTOVER="$(find "$EMPTY_COVER" -mindepth 1 -print)"
+assert_eq "the mount point in the read-write directory: leftover search runs" "0" "$?"
+assert_eq "the mount point in the read-write directory is removed after the launch" "" "$LEFTOVER"
+OUT="$(run_token_e2e "$WORKDIR/token-e2e.err" --ro-bind "$EMPTY_COVER,${TOKEN_FILE%/*}")"
+assert_eq "a read-only directory lacking the token file at its directory is refused" "3" "$?"
+assert_eq "the unservable path runs no tool" "" "$OUT"
+assert_contains "the unservable path is named" "$(<"$WORKDIR/token-e2e.err")" "MANURE_TOKEN_FILE: the token file $TOKEN_FILE cannot be mounted"
 
 # The staging directory inside the workspace: through the real llm-sandbox,
 # bwrap receives the workspace bind, then an empty directory over the staging
