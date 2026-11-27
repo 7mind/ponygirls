@@ -45,9 +45,15 @@ trait HistoryContract { self: ContractBase =>
 
   check("others' direct messages: only an administrator on a browser session may ask, and the request is applied before paging") { world => for {
     _ <- conversation(world)
-    refused <- List(world.read(Alice, othersDirect = true), world.read(AlicePerson, othersDirect = true), world.read(RootToken, othersDirect = true),
-      world.read(Alice, othersDirect = true, room = "nowhere")).traverse(expectFault(_, FaultCode.Forbidden))
+    refused <- List(world.read(Alice, othersDirect = true), world.read(AlicePerson, othersDirect = true))
+      .traverse(expectFault(_, FaultCode.Forbidden))
     _ = assertEquals(refused.map(_.message).distinct.size, 1)
+    // Readability is decided first: a caller who may not read the room learns nothing else about it.
+    _ <- world.attach(Alice, "pi:a1", "api", room = "private")
+    unreadable <- List(world.read(Bob, othersDirect = true, room = "private"), world.read(BobPerson, othersDirect = true, room = "private"),
+      world.read(Bob, othersDirect = true, room = "nowhere"), world.read(Root, othersDirect = true, room = "nowhere"),
+      world.read(RootToken, othersDirect = true)).traverse(expectFault(_, FaultCode.NotFound))
+    _ = assertEquals(unreadable.map(_.message).distinct, List("no such room"))
     plain <- world.read(Root, limit = 2)
     asked <- world.read(Root, limit = 2, othersDirect = true)
     _ = assertEquals((page(plain), page(asked)), ((Vector(1, 3), 5, 5), (Vector(4, 5), 5, 5)))

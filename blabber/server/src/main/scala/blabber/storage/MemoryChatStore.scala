@@ -62,7 +62,7 @@ object MemoryChatStore {
       state = state.copy(participants = state.participants.updated(participant.id, participant))
     }
     private def member(room: String, account: String): Boolean = state.participants.values.exists(p => p.room == room && p.owner == account)
-    private def readable(id: String, reader: Reader): Option[Room] = room(id).filter(found => reader.anyRoom || member(found.id, reader.account))
+    def readable(id: String, reader: Reader): Option[Room] = room(id).filter(found => reader.anyRoom || member(found.id, reader.account))
 
     def room(id: String): Option[Room] = state.rooms.get(id)
     def lockRoom(id: String): Option[Room] = room(id)
@@ -101,7 +101,7 @@ object MemoryChatStore {
       if (participant.sessionKey.exists(key => participantBySession(participant.room, participant.owner, key).nonEmpty)) refuse("session key taken")
       val created = Participant(state.nextParticipant, participant.room, participant.owner, participant.nick, participant.kind, participant.displayName,
         participant.agent, participant.sessionKey, participant.about, ParticipantState.Active, participant.accept,
-        participant.ackedSeq, Some(participant.lastSeenAt), Activity.Unknown, None)
+        participant.ackedSeq, participant.lastSeenAt, participant.activeSince, Activity.Unknown, None)
       state = state.copy(nextParticipant = state.nextParticipant + 1)
       update(created)
       created
@@ -109,15 +109,20 @@ object MemoryChatStore {
     def reattach(id: Long, nick: String, agent: AgentInfo, about: String, accept: Accept, activity: Option[Activity], seenAt: Instant): Participant = {
       val before = existingParticipant(id)
       val after = before.copy(nick = nick, agent = Some(agent), about = about, accept = accept, activity = activity.getOrElse(before.activity),
-        lastSeenAt = Some(seenAt), state = ParticipantState.Active, leftAt = None)
+        lastSeenAt = Some(seenAt), activeSince = seenAt, state = ParticipantState.Active, leftAt = None)
       update(after)
       after
     }
-    def rejoin(id: Long, displayName: String, about: String, seenAt: Instant): Participant = {
-      val after = existingParticipant(id).copy(displayName = displayName, about = about, lastSeenAt = Some(seenAt), state = ParticipantState.Active, leftAt = None)
+    def rejoin(id: Long, displayName: String, about: String, at: Instant): Participant = {
+      val after = existingParticipant(id).copy(displayName = displayName, about = about, activeSince = at, state = ParticipantState.Active, leftAt = None)
       update(after)
       after
     }
+    def touch(id: Long, at: Instant, unlessAfter: Instant): Option[Int] =
+      state.participants.get(id).filter(p => p.active && !p.lastSeenAt.exists(_.isAfter(unlessAfter))).map { participant =>
+        update(participant.copy(lastSeenAt = Some(at)))
+        existingRoom(participant.room).lastSeq
+      }
     def leave(id: Long, at: Instant): Unit = update(existingParticipant(id).copy(state = ParticipantState.Left, leftAt = Some(at)))
     def seen(id: Long, after: Int, at: Instant, activity: Activity): Option[Participant] = state.participants.get(id).filter(_.active).map { participant =>
       val acknowledged = participant.ackedSeq.max(after.min(existingRoom(participant.room).lastSeq))
@@ -165,7 +170,7 @@ object MemoryChatStore {
     def roster(room: String, reader: Reader): Option[(Room, Vector[Participant])] = readable(room, reader).map(found => found -> participants(found.id))
 
     def absent(room: String, seenBefore: Instant, at: Instant): Int = {
-      val gone = participants(room).filter(p => p.active && p.lastSeenAt.exists(_.isBefore(seenBefore)))
+      val gone = participants(room).filter(p => p.active && p.lastSeenAt.fold(p.activeSince)(seen => if (seen.isAfter(p.activeSince)) seen else p.activeSince).isBefore(seenBefore))
       gone.foreach(p => leave(p.id, at))
       gone.size
     }

@@ -34,14 +34,14 @@ trait RetentionContract { self: ContractBase =>
     _ <- swept(2)
     atTheEdge <- world.all()
     _ = assertEquals(seqs(atTheEdge), Vector(1, 2, 3, 4))
-    _ <- world.time.advance(Interval)
-    // Alice's session is seen, so the sweep does not take it for absent.
+    // Alice's session is seen before the next pass starts, so that pass does not take it for absent.
     _ <- world.pull(Alice, "pi:a1", after = 0)
+    _ <- world.time.advance(Interval)
     _ <- swept(3)
     kept <- world.all()
     _ = assertEquals(kept.map(m => m.seq -> m.body), Vector(4 -> "young message"))
     roster <- world.service.roster(Root, MainRoom)
-    _ = assertEquals(roster.participants.map(v => v.participant.handle.text -> v.presence), Vector("alice/api" -> Presence.Online, "bob/reviewer" -> Presence.Left))
+    _ = assertEquals(roster.participants.map(v => v.participant.handle.text -> v.presence), Vector("alice/api" -> Presence.Away, "bob/reviewer" -> Presence.Left))
     _ = assertEquals((roster.room.lastSeq, roster.room.topic), (4, "old topic"))
     next <- world.post(Alice, "pi:a1", "after the sweep")
     _ = assertEquals(next.seq, 5)
@@ -96,7 +96,7 @@ trait RetentionContract { self: ContractBase =>
     _ = assertEquals(swept, Expired(0, 0, 3))
     roster <- world.service.roster(Root, MainRoom)
     _ = assertEquals(roster.participants.map(v => (v.participant.handle.text, v.presence, v.participant.leftAt)), Vector(
-      ("bob/human", Presence.Online, None), ("bob/reviewer", Presence.Online, None),
+      ("bob/human", Presence.Away, None), ("bob/reviewer", Presence.Online, None),
       ("alice/api", Presence.Left, Some(Start.plus(java.time.Duration.ofDays(RetentionDays.toLong)).plusMillis(1))),
       ("alice/human", Presence.Left, Some(Start.plus(java.time.Duration.ofDays(RetentionDays.toLong)).plusMillis(1)))))
     elsewhere <- world.service.roster(Root, "elsewhere")
@@ -106,6 +106,6 @@ trait RetentionContract { self: ContractBase =>
     _ <- expectFault(world.pull(Alice, "pi:a1", after = 0), FaultCode.Forbidden)
     back <- world.attach(Alice, "pi:a1", "api")
     rejoined <- world.join(AlicePerson)
-    _ = assertEquals((back.participant.presence, rejoined.participant.presence), (Presence.Online, Presence.Online))
+    _ = assertEquals((back.participant.presence, rejoined.participant.presence), (Presence.Online, Presence.Away))
   } yield () }
 }

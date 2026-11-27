@@ -118,6 +118,7 @@ final case class Participant(
   accept: Accept,
   ackedSeq: Int,
   lastSeenAt: Option[Instant],
+  activeSince: Instant,
   activity: Activity,
   leftAt: Option[Instant]
 ) {

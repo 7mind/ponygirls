@@ -49,7 +49,7 @@ final class ChatService(
   othersDirectAllowed: Boolean,
   listener: CommitListener,
   moderationLog: String => IO[Unit]
-) {
+) extends PersonPresence {
   import ChatService.*
 
   /** Stored timestamps keep milliseconds, which PostgreSQL and the wire format both hold exactly. */
@@ -122,7 +122,7 @@ final class ChatService(
         val participant = own match {
           case None =>
             transaction.insertParticipant(NewParticipant(found.id, caller.accountId, command.nick, ParticipantKind.Agent, "", Some(command.agent),
-              Some(command.sessionKey), command.about, command.accept, head, now))
+              Some(command.sessionKey), command.about, command.accept, head, Some(now), now))
           case Some(returning) =>
             // A participant that left starts without a reported activity. An active one keeps what its pulls report:
             // a pull holds no room lock, so the row may be newer than `returning`, and the result is the row.
@@ -155,8 +155,9 @@ final class ChatService(
         val head = if (topic.nonEmpty) found.lastSeq + 1 else found.lastSeq
         val person = own match {
           case None =>
+            // A join is not a sight of the person: only the live socket's report is (PersonPresence).
             transaction.insertParticipant(NewParticipant(found.id, caller.accountId, Syntax.PersonNick, ParticipantKind.Human, caller.displayName, None, None,
-              command.about, Accept.Room, head, now))
+              command.about, Accept.Room, head, None, now))
           case Some(returning) => transaction.rejoin(returning.id, caller.displayName, command.about, now)
         }
         topic.foreach { text =>
@@ -263,7 +264,9 @@ final class ChatService(
             }
             val message = Message(room.id, room.lastSeq + 1, MessageKind.Chat, own.owner, Some(Sender(own.id, own.handle.text, own.kind)), own.agent, None,
               recipients.map(r => Recipient(r.id, r.owner, r.handle.text)), body, replyTo, now)
-            val reported = (if (message.direct) recipients else others).map(r => RecipientOutlook(r.handle.text, outlook(own.owner, r, now)))
+            // A direct message reports its recipients in the order of `to`; a room message every other active participant
+            // by handle.
+            val reported = (if (message.direct) recipients else others.sortBy(_.handle.text)).map(r => RecipientOutlook(r.handle.text, outlook(own.owner, r, now)))
             transaction.appendMessage(message, Some(requestId), reported)
             worked.set(true)
             (Posted(message.seq, message.createdAt, reported, replayed = false), Some(message.seq))
@@ -347,14 +350,17 @@ final class ChatService(
     check(command.after.forall(_ >= 0), "invalid after")
     check(command.before.isEmpty || command.after.isEmpty, "at most one of before and after")
     check(command.limit >= 1 && command.limit <= limits.historyMaxLimit, s"limit must be 1 to ${limits.historyMaxLimit}")
-    // Refused before anything is read: no direct message between other accounts is read, counted or returned.
-    if (command.othersDirect && !(caller.administrator && othersDirectAllowed)) throw OthersDirectRefused
+    val refused = command.othersDirect && !(caller.administrator && othersDirectAllowed)
     val page = (command.before, command.after) match {
       case (Some(before), _) => HistoryPage.Before(before)
       case (_, Some(after)) => HistoryPage.After(after)
       case _ => HistoryPage.Newest
     }
-    store.transaction(_.history(command.room, reader(caller, command.othersDirect), page, command.limit).getOrElse(throw NoSuchRoom)).map { read =>
+    store.transaction { transaction =>
+      // Readability is decided first; a refused request for others' direct messages then reads no message at all.
+      if (refused) throw transaction.readable(command.room, reader(caller, othersDirect = false)).fold(NoSuchRoom)(_ => OthersDirectRefused)
+      transaction.history(command.room, reader(caller, command.othersDirect), page, command.limit).getOrElse(throw NoSuchRoom)
+    }.map { read =>
       // Forward: when more visible messages follow, the cursor stops at the last one returned and skips nothing visible;
       // otherwise it is the head, which also passes what the reader may not see.
       val next = if (read.more) read.messages.last.seq else read.head
@@ -374,6 +380,18 @@ final class ChatService(
     * counts never include direct messages between other accounts. */
   def rooms(caller: Caller): IO[Vector[RoomSummary]] =
     clock.flatMap(now => store.transaction(_.rooms(reader(caller, othersDirect = false), now.minusMillis(presenceWindow.toMillis), UnreadCap)))
+
+  /** A visible tab of the caller's person shows `room`: the person is seen now. Written at most once per
+    * [[PresenceRefreshDivisor]]-th of the presence window; a report for a room in which the caller has no active person
+    * changes nothing. */
+  def shows(caller: Caller, room: String): IO[Unit] = IO.defer {
+    browser(caller)
+    check(room.matches(Syntax.RoomId), "invalid room id")
+    clock.flatMap { now =>
+      val recently = now.minusMillis(presenceWindow.toMillis / PresenceRefreshDivisor)
+      store.transaction(transaction => transaction.person(room, caller.accountId).filter(_.active).flatMap(person => transaction.touch(person.id, now, recently)))
+    }.flatMap(_.traverse_(head => committed(room, head, wake = false)))
+  }
 
   /** Archives or reopens a room, as an administrator on a browser session. Archiving detaches every active participant
     * and records a System message without a sender; reopening records one and attaches nobody. A room that is already
@@ -425,6 +443,8 @@ final class ChatService(
 }
 
 object ChatService {
+  /** A person's last-seen time is written at most once per this fraction of the presence window. */
+  val PresenceRefreshDivisor = 3
   /** Where the unread counts of the room list stop counting. */
   val UnreadCap = 1000
   /** How many active handles the refusal of an unknown recipient lists. */
