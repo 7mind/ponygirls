@@ -8,6 +8,59 @@
 #   YOLO_SANDBOX_ENTRYPOINT - shared secret/hook-loading child entrypoint
 #   YOLO_SQLITE       - path to sqlite3 (only needed by --copy-sessions codex:…)
 
+# Shell tracing and allexport, set or inherited, are suspended around every
+# statement that expands a credential (capture, flag parsing with tokens
+# registered, resolution, composition) and restored afterwards, so neither a
+# trace line nor an exported scratch variable can carry one. Sections do not
+# nest.
+_yolo_saved_shell_options=""
+credential_section() { { _yolo_saved_shell_options="$-"; set +x +a; } 2>/dev/null; }
+end_credential_section() {
+  { [[ "$_yolo_saved_shell_options" != *a* ]] || set -a; [[ "$_yolo_saved_shell_options" != *x* ]] || set -x; } 2>/dev/null
+}
+
+# Registered runtime tokens (YOLO_VALIDATED_VARS, one KEY=fallback-file line
+# each; KEY is NAME_TOKEN or NAME_TOKEN_FILE). Before anything else runs, the
+# caller's NAME_TOKEN and NAME_TOKEN_FILE of every registration are captured
+# into arrays (bash never exports an array) and removed from the launcher's
+# environment, so no host-side child of the launcher sees them. Two
+# registrations of one base name are refused.
+TOKEN_NAMES=()
+TOKEN_KEYS=()
+TOKEN_FALLBACKS=()
+TOKEN_LITERALS=()
+TOKEN_FILES=()
+capture_registered_tokens() {
+  credential_section
+  local +x line key base partner i
+  while IFS= read -r line; do
+    [[ -n "$line" ]] || continue
+    key="${line%%=*}"
+    if [[ ! "$key" =~ ^[A-Z_][A-Z0-9_]*_TOKEN(_FILE)?$ ]]; then
+      echo "Error: invalid registered token variable '$key'" >&2
+      exit 3
+    fi
+    base="${key%_FILE}"
+    partner="${base}_FILE"
+    for i in "${!TOKEN_NAMES[@]}"; do
+      if [[ "${TOKEN_NAMES[i]}" == "$base" ]]; then
+        echo "Error: $base is registered twice (as ${TOKEN_KEYS[i]} and as $key)" >&2
+        exit 3
+      fi
+    done
+    TOKEN_NAMES+=("$base")
+    TOKEN_KEYS+=("$key")
+    TOKEN_FALLBACKS+=("${line#*=}")
+    TOKEN_LITERALS+=("${!base:-}")
+    TOKEN_FILES+=("${!partner:-}")
+  done <<< "${YOLO_VALIDATED_VARS:-}"
+  for base in "${TOKEN_NAMES[@]}"; do
+    unset "$base" "${base}_FILE"
+  done
+  end_credential_section
+}
+capture_registered_tokens
+
 : "${YOLO_SANDBOX_EXEC:?must be set}"
 : "${YOLO_JQ:?must be set}"
 : "${YOLO_CUSTOM_PROMPT:?must be set}"
@@ -111,7 +164,12 @@ Flags (must precede the subcommand):
                          skipped if missing).
       --rw PATH          Grant ad-hoc read-write access to PATH (repeatable;
                          skipped if missing).
-      --env KEY=VAL      Set an env var inside the sandbox (repeatable).
+      --env KEY=VAL      Set an env var inside the sandbox (repeatable). A
+                         registered token variable (NAME_TOKEN, NAME_TOKEN_FILE
+                         of validatedSessionVariables) is refused: set it in
+                         yolo's own environment instead. So are the launcher's
+                         YOLO_SECRETS_FILE, YOLO_SANDBOX_HOOKS_FILE and
+                         YOLO_SANDBOX_TRACE.
       --unsafe-share-home  Allow running with $PWD == $HOME (grants all of $HOME
                          read-write; refused by default).
   -h, --help             Show this help and exit.
@@ -163,6 +221,9 @@ if [[ -n "${YOLO_EXTRA_RW_PATHS:-}" ]]; then
   done <<< "$YOLO_EXTRA_RW_PATHS"
 fi
 
+# With tokens registered, an argument may carry one (it is refused below):
+# the flags are parsed untraced.
+[[ ${#TOKEN_NAMES[@]} -eq 0 ]] || credential_section
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --profile|-p)
@@ -201,12 +262,18 @@ while [[ $# -gt 0 ]]; do
         echo "Error: $1 requires a KEY=VAL argument" >&2; exit 1
       fi
       validate_env_pair "$2"
+      case "${2%%=*}" in
+        YOLO_SECRETS_FILE|YOLO_SANDBOX_HOOKS_FILE|YOLO_SANDBOX_TRACE)
+          echo "Error: --env cannot set ${2%%=*}: the launcher hands it to the sandbox itself" >&2
+          exit 1 ;;
+      esac
       ENV_PAIRS+=("$2"); shift 2 ;;
     -h|--help) print_help; exit 0 ;;
     -*) echo "Unknown flag: $1" >&2; echo "Try 'yolo --help'." >&2; exit 1 ;;
     *) break ;;
   esac
 done
+[[ ${#TOKEN_NAMES[@]} -eq 0 ]] || end_credential_section
 
 # Tag state helpers, mirroring the Linux wrapper: a built-in feature asks
 # `tag_active TAG on|off` with its default state, --disable=TAG always wins, and
@@ -442,6 +509,68 @@ case "$SUBCMD" in
     exit 1
     ;;
 esac
+
+# Registered runtime tokens captured at the start: their sources are checked
+# here, early; the token files are read after the host pre-start hooks (one
+# may create them), when the credentials are composed. A registered name and
+# its _FILE partner reach the sandbox only this way: --env, sessionVariables
+# (YOLO_SESSION_VARS) and secretSessionVariables (YOLO_SECRET_VARS) cannot set
+# them.
+TOKEN_SANDBOX_VARS=()
+TOKEN_VALUES=()
+check_registered_token_sources() {
+  credential_section
+  local +x i name pair channel line
+  for i in "${!TOKEN_NAMES[@]}"; do
+    for name in "${TOKEN_NAMES[i]}" "${TOKEN_NAMES[i]}_FILE"; do
+      for pair in "${!ENV_PAIRS[@]}"; do
+        if [[ "${ENV_PAIRS[pair]%%=*}" == "$name" ]]; then
+          echo "Error: --env cannot set the registered token variable $name; set ${TOKEN_NAMES[i]} or ${TOKEN_NAMES[i]}_FILE in yolo's environment instead" >&2
+          exit 1
+        fi
+      done
+      for channel in YOLO_SESSION_VARS YOLO_SECRET_VARS; do
+        while IFS= read -r line; do
+          if [[ "${line%%=*}" == "$name" ]]; then
+            echo "Error: $name is a registered token variable; $channel cannot set it" >&2
+            exit 3
+          fi
+        done <<< "${!channel:-}"
+      done
+    done
+  done
+  end_credential_section
+}
+check_registered_token_sources
+
+# Each registration's resolver, the runtime-token helper, receives only that
+# registration's own sources. Results wait in arrays: the token for a
+# literal-mode key, the selected file path for a file-mode key. Called inside
+# the composition's credential section.
+resolve_registered_tokens() {
+  local +x i helper
+  helper="${YOLO_RUNTIME_TOKEN_HELPER:-$(dirname "${BASH_SOURCE[0]}")/../../lib/runtime-token.sh}"
+  for i in "${!TOKEN_NAMES[@]}"; do
+    if ! TOKEN_VALUES[i]="$(
+      if [[ -n "${TOKEN_LITERALS[i]}" ]]; then export "${TOKEN_NAMES[i]}=${TOKEN_LITERALS[i]}"; fi
+      if [[ -n "${TOKEN_FILES[i]}" ]]; then export "${TOKEN_NAMES[i]}_FILE=${TOKEN_FILES[i]}"; fi
+      exec bash "$helper" "${TOKEN_NAMES[i]}" "${TOKEN_FALLBACKS[i]}"
+    )"; then
+      exit 3
+    fi
+    if [[ "${TOKEN_KEYS[i]}" == *_TOKEN_FILE && -z "${TOKEN_LITERALS[i]}" ]]; then
+      TOKEN_VALUES[i]="${TOKEN_FILES[i]:-${TOKEN_FALLBACKS[i]}}"
+      if [[ "${TOKEN_VALUES[i]}" != /* || "${TOKEN_VALUES[i]}" == *$'\n'* ]]; then
+        echo "Error: ${TOKEN_KEYS[i]}: runtime token file path must be absolute and single-line" >&2
+        exit 3
+      fi
+      TOKEN_SANDBOX_VARS[i]="${TOKEN_KEYS[i]}"
+    else
+      TOKEN_SANDBOX_VARS[i]="${TOKEN_NAMES[i]}"
+    fi
+  done
+  unset TOKEN_LITERALS TOKEN_FILES
+}
 
 profile_dir() { printf '%s/%s/%s' "${PROFILES_ROOT}" "${PROFILE}" "$1"; }
 
@@ -921,6 +1050,59 @@ run_prestart_hooks() {
 # load inside Seatbelt after those values, while SMIND_SANDBOXED and
 # CLAUDE_CODE_SANDBOXED (Claude Code skips its workspace-trust dialog when set)
 # remain non-overridable.
+token_stage_failure() {
+  echo "Error: $1: cannot stage the credential ($2)" >&2
+  exit 3
+}
+
+# Credentials are composed after the host pre-start hooks: secretSessionVariables
+# and the literal-mode registered tokens as lines of one private environment
+# file, file-mode keys as NAME_FILE lines plus a read-only grant of the path.
+# Every creation, restriction and write is checked before the handoff is
+# recorded; a failure names the variable and stops the launch before any tool
+# starts, and the EXIT trap removes what exists. A secret value with a newline
+# is refused.
+SECRET_TMPFILE=""
+secret_line() {
+  if [[ -z "$SECRET_TMPFILE" ]]; then
+    SECRET_TMPFILE="$(mktemp "${TMPDIR:-/tmp}/yolo-darwin-secrets.XXXXXX")" ||
+      token_stage_failure "$1" 'the composed credential file cannot be created'
+    CLEANUP_FILES+=("$SECRET_TMPFILE")
+    chmod 600 "$SECRET_TMPFILE" ||
+      token_stage_failure "$1" 'the composed credential file cannot be restricted'
+  fi
+  printf '%s=%s\n' "$1" "$2" >> "$SECRET_TMPFILE" ||
+    token_stage_failure "$1" 'the composed credential file cannot be written'
+}
+compose_credentials() {
+  credential_section
+  local +x line name path value i
+  resolve_registered_tokens
+  if [[ -n "${YOLO_SECRET_VARS:-}" ]]; then
+    while IFS= read -r line; do
+      [[ -z "$line" ]] && continue
+      name="${line%%=*}"
+      path="${line#*=}"
+      if [[ -r "$path" ]]; then
+        value="$(cat -- "$path")" || token_stage_failure "$name" 'the secret file cannot be read'
+        if [[ "$value" == *$'\n'* ]]; then
+          echo "Error: $name: a secret value cannot contain a newline" >&2
+          exit 3
+        fi
+        secret_line "$name" "$value"
+      else
+        echo "warning: secret for $name not readable at $path; skipping" >&2
+      fi
+    done <<< "$YOLO_SECRET_VARS"
+  fi
+  for i in "${!TOKEN_SANDBOX_VARS[@]}"; do
+    [[ "${TOKEN_SANDBOX_VARS[i]}" == *_FILE ]] && EXTRA_RO_PATHS+=("${TOKEN_VALUES[i]}")
+    secret_line "${TOKEN_SANDBOX_VARS[i]}" "${TOKEN_VALUES[i]%$'\n'}"
+  done
+  unset TOKEN_VALUES
+  end_credential_section
+}
+
 yolo_exec_agent() {
   local subcmd="$1"; shift
   # cmd supplies its executable through "$@"; other modes prepend fixed argv.
@@ -942,76 +1124,14 @@ yolo_exec_agent() {
     cmd)    agent_argv=() ;;
   esac
 
-  local secret_tmpfile="" sandbox_hooks_tmpfile="" have_secret=0
-  local disabled_hooks composed_hooks line name path
+  local secret_tmpfile="" sandbox_hooks_tmpfile=""
+  local disabled_hooks composed_hooks
   # shellcheck disable=SC2016
   local disabled_filter='$ARGS.positional' sandbox_hook_filter='.[] | select((.tags - $dis) == .tags) | select((.targets // ["*"]) | index("*") != null or index($target) != null) | .command + "\n"'
   local -a entrypoint_env=()
-  if [[ -n "${YOLO_SECRET_VARS:-}" ]]; then
-    secret_tmpfile="$(mktemp "${TMPDIR:-/tmp}/yolo-darwin-secrets.XXXXXX")"
-    chmod 600 "$secret_tmpfile"
-    CLEANUP_FILES+=("$secret_tmpfile")
-    while IFS= read -r line; do
-      [[ -z "$line" ]] && continue
-      name="${line%%=*}"
-      path="${line#*=}"
-      if [[ -r "$path" ]]; then
-        printf '%s=%s\n' "$name" "$(cat -- "$path")" >> "$secret_tmpfile"
-        have_secret=1
-      else
-        echo "warning: secret for $name not readable at $path; skipping" >&2
-      fi
-    done <<< "$YOLO_SECRET_VARS"
-    if [[ $have_secret -eq 1 ]]; then
-      entrypoint_env+=("YOLO_SECRETS_FILE=$secret_tmpfile")
-    else
-      rm -f -- "$secret_tmpfile"
-      secret_tmpfile=""
-    fi
-  fi
-  # Runtime token credentials, matching Linux: normalize literal-mode keys,
-  # preserve validated read-only file transport for _TOKEN_FILE keys.
-  if [[ -n "${YOLO_VALIDATED_VARS:-}" ]]; then
-    if [[ -z "$secret_tmpfile" ]]; then
-      secret_tmpfile="$(mktemp "${TMPDIR:-/tmp}/yolo-darwin-secrets.XXXXXX")"
-      chmod 600 "$secret_tmpfile"
-      CLEANUP_FILES+=("$secret_tmpfile")
-    fi
-    while IFS= read -r line; do
-      [[ -z "$line" ]] && continue
-      name="${line%%=*}"
-      path="${line#*=}"
-      token_name="$name"
-      file_transport=0
-      if [[ "$token_name" == *_TOKEN_FILE ]]; then
-        token_name="${token_name%_FILE}"
-        file_transport=1
-      fi
-      helper="${YOLO_RUNTIME_TOKEN_HELPER:-$(dirname "${BASH_SOURCE[0]}")/../../lib/runtime-token.sh}"
-      if ! token="$(bash "$helper" "$token_name" "$path")"; then
-        rm -f "$secret_tmpfile"
-        exit 3
-      fi
-      file_name="${token_name}_FILE"
-      if [[ $file_transport == 1 && -z "${!token_name:-}" ]]; then
-        selected_file="${!file_name:-$path}"
-        [[ -n "$selected_file" ]] || selected_file="$path"
-        if [[ "$selected_file" != /* || "$selected_file" == *$'\n'* ]]; then
-          echo "error: runtime token file path must be absolute and single-line" >&2
-          rm -f "$secret_tmpfile"
-          exit 3
-        fi
-        EXTRA_RO_PATHS+=("$selected_file")
-        printf '%s=%s\n' "$file_name" "$selected_file" >> "$secret_tmpfile"
-      else
-        printf '%s=%s\n' "$token_name" "$token" >> "$secret_tmpfile"
-      fi
-      have_secret=1
-    done <<< "$YOLO_VALIDATED_VARS"
-    if [[ $have_secret -eq 1 && ${#entrypoint_env[@]} -eq 0 ]]; then
-      entrypoint_env+=("YOLO_SECRETS_FILE=$secret_tmpfile")
-    fi
-  fi
+  compose_credentials
+  secret_tmpfile="$SECRET_TMPFILE"
+  [[ -z "$secret_tmpfile" ]] || entrypoint_env+=("YOLO_SECRETS_FILE=$secret_tmpfile")
 
   local selected_sandbox_hooks_json=""
   case "$subcmd" in

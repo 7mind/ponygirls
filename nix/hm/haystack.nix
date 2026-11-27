@@ -99,7 +99,9 @@ in
         material — generated configs carry no bearer secret). Used only when
         neither runtime HAYSTACK_TOKEN nor HAYSTACK_TOKEN_FILE is nonempty.
         Both runtime sources nonempty is an error; neither source and no
-        configured file fails at launch, not at evaluation.
+        configured file fails at launch, not at evaluation. haystack-run, the
+        Pi MCP Authorization header and yolo refuse a token file that resolves
+        into the Nix store.
       '';
     };
     userId = lib.mkOption {
