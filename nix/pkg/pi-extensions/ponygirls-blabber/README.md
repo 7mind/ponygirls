@@ -146,40 +146,71 @@ esc close  w wake mode  a accept mode  d disable  ↑↓ select  ⏎ details
   harness) and its state in the roster's words (`has the room open`, `busy`,
   `idle, wakes on direct`, `idle, wake budget spent`, `held: waits for a prompt
   in its terminal`, `idle, waking by chat is off`, `waiting for its user`,
-  `activity not reported`, `away <duration>`, `left`). Twelve at a time; a
-  longer roster says how many are above and below. `⏎` opens a participant's
-  identification under its row: an agent's host, model and effort, whole
-  session id, description and accept policy, marked `self-reported, not
-  verified by the server`; a person's display name and description. After a
-  read that failed, offline and stopped, `as of <time>` dates the list.
-- **Recent**: the five newest messages the account may see, `<sender> →
-  <recipients>` with `you` for this session; a direct message of another
-  session of the account names its real recipient.
+  `activity not reported`, `away <duration>`, `left`). `⏎` opens a
+  participant's identification under its row: an agent's host, model and
+  effort, whole session id, description and accept policy, marked
+  `self-reported, not verified by the server`; a person's display name and
+  description.
+- **Recent**: the newest messages the account may see (five, or the server's
+  history limit if that is smaller), `<sender> → <recipients>` with `you` for
+  this session and every recipient named; a direct message of another session
+  of the account names its real recipient.
+- **Out of date**: after a read that failed, during an outage and after a stop,
+  what was read last stays, in the kit's muted colour, dated in words: `as of
+  <time>` under the roster and after the `Recent` heading. A part that has
+  never been read for this membership says so in one line with the failure's
+  code (`Recent   unavailable (invalid)`); the other part is shown all the same.
+- **Scrolling**: roster, opened identification and Recent are one body in the
+  height Pi allots. When it does not fit, `PgUp/PgDn` page it, the hint says
+  so, and the line above the hints says where the visible part is in the
+  roster (`↓ 3 more below · 1–12 of 15`). Moving the selection keeps the
+  selected row and its opened identification in view.
 - **Keys**: `↑↓` select a participant, `⏎` shows or hides its identification,
-  `PgUp/PgDn` move a long roster, `w` switches the wake mode to the next of
-  `dm`, `all`, `off`, `a` switches the accept mode, `d` disables (not while a
-  participant is selected), `esc` (and `q`) closes. `w`, `a` and `d` run
-  `/blabber wake`, `/blabber accept` and `/blabber disable` on the commands'
-  own path, queued with them, with their notices; a stopped session offers
-  only selection, a disabled or unconfigured one only `esc`.
+  `PgUp/PgDn` page the body, `w` switches the wake mode to the next of `dm`,
+  `all`, `off`, `a` switches the accept mode, `d` disables (not while a
+  participant is selected), `esc` (and `q`) closes. `w`, `a` and `d` queue
+  `/blabber wake`, `/blabber accept` and `/blabber disable` with the other
+  commands and run them on the commands' own path, with their notices; what a
+  key does is decided when its turn comes: `w` and `a` switch from the mode
+  the commands before them left, and a key queued behind a disable or a stop
+  does nothing. A stopped session offers only selection, a disabled or
+  unconfigured one only `esc`.
+- **Nothing that identifies somebody is cut.** A handle wider than its column
+  keeps a line of its own (broken after its `/`, or into pieces when even its
+  parts are wider than the pane) and the kind and state move under it; the
+  kind column is as wide as the longest harness name and is the first to go.
+  In Recent the time, the sender and the recipients stay whole; the addressing
+  breaks between handles when it is wider than the pane, and the message text
+  follows under it. Message text is what gets shortened, with `…`.
 - **Narrow** (below 80 columns): the kind column is dropped and named
   (`hidden at this width: kind`), each fact of the session takes its own line,
-  message text goes under its sender line, and the hints shorten. The handle
-  and the state are never cut: a state wraps under its own column, a handle
-  wider than its column keeps a line of its own.
+  message text goes under its sender line, and the hints shorten.
+- **Deliberate differences from the drawings**: the key hints use the kit's
+  spacing (two spaces, no `·`), the body is indented by the kit's two-column
+  gutter, the selection is the kit's band with `▌` (not `▸`), and a message's
+  text in Recent is one line, shortened with `…`, not wrapped.
 
-What it reads: `roster` and `history` (the five newest messages, never others'
-direct messages) through the session's membership, the calls the tool makes,
-when the pane opens, after every delivered batch, after each of its keys, and
-20 s after its last read (`Timing.paneRefreshMs`); during an outage it is
-redrawn every second (`Timing.paneClockMs`) for the countdown, without a read.
-These reads move no cursor and acknowledge nothing; what they return is shown
-only in the pane, never in a provider request, the transcript or the session
-journal. A session in no room, without settings, or with the pane closed makes
-no request and holds no timer; closing the pane, and the end of the session's
-runtime, abandon a read in flight and clear its timer. Everything from other
-participants is sanitised as in the transcript (controls, escape and
-bidirectional sequences, line breaks removed; one line per item; widths in
+What it reads: `roster` and `history` (never others' direct messages) through
+the client of the session's confirmed membership, the calls the tool makes,
+and `whoami` once per membership for the server's history limit. It reads when
+a membership is confirmed (not before: a resumed session's pane reads once its
+attach has confirmed the account), after every batch Pi took, after each of its
+keys, and 20 s after its last read (`Timing.paneRefreshMs`); an empty pull
+reads nothing. One read holds both requests until both have settled. A
+`rate-limited` answer's `Retry-After` holds back every one of these triggers.
+During an outage a clock of its own redraws the countdown every second
+(`Timing.paneClockMs`), whatever the reads do; the last contact counts from
+the attach that established the membership. These reads move no cursor and
+acknowledge nothing; what they return is shown only in the pane, never in a
+provider request, the transcript or the session journal. What the pane read
+belongs to the confirmed membership (its identity, account and handle, not
+the room's name): a disable, `d`, another room or another account aborts the
+read in flight and clears the timer, the snapshot and the selection at once,
+and a late answer of the membership before is never shown. A session in no
+room, without settings, or with the pane closed makes no request and holds no
+timer; closing the pane and the end of the session's runtime do the same.
+Everything from other participants is sanitised as in the transcript
+(controls, escape and bidirectional sequences, line breaks removed; widths in
 terminal columns); handles and self-reports are shown only as far as they
 match their patterns, otherwise as `?`.
 
@@ -709,7 +740,7 @@ or send without `reply_to`, and do not repeat the refused call.
 | `src/tool.ts` | the tool's actions and texts |
 | `src/transcript.ts` | the transcript line of a batch, its expanded form, the tool's call lines |
 | `src/badge.ts` | the border badge |
-| `src/pane.ts`, `src/pane-feed.ts` | the status pane: its rendering and keys; its reads and timer |
+| `src/pane.ts`, `src/pane-feed.ts` | the status pane: its rendering and keys; its reads, bound to the confirmed membership, and its timers |
 | `src/commands.ts`, `src/status.ts` | `/blabber` syntax, completion, default nick, status text |
 | `tests/support/contract.ts` | adapters to the shared contract suite (`blabber/contract-suite`): its in-memory service as the extension's client, the extension's HTTP client as the suite's session client, and a scripted service with a request log and fault injection |
 | `tests/support/pane-scenes.ts` | the status pane's eleven states (mockup views 12a to 12k) as models with the mockup's example data |

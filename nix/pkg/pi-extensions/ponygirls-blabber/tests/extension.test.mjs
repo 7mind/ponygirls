@@ -2898,3 +2898,147 @@ test("in the other modes /blabber prints the plain-text report and shows no pane
     assert.equal(f.calls("roster").length, 0, `${mode}: the report reads no roster`);
   }
 });
+
+/** A promise and the function that settles it. */
+function gate() {
+  let open;
+  const closed = new Promise((resolve) => { open = resolve; });
+  return { closed, open };
+}
+
+test("the pane's reads belong to the confirmed membership: a disable during a read drops it at once, and nothing of it is painted", async () => {
+  const { f } = await enabled({ mode: "tui" });
+  const command = await openPane(f);
+  assert.ok(f.pane(100).some((line) => line.startsWith("  Roster")));
+  const held = gate();
+  f.host.rosterGate = held.closed;
+  await f.scheduler.advance(20_000);
+  assert.equal(f.host.trace.includes("withdrawn roster pavel"), false, "a read is under way");
+  await f.key("d");
+  await settle();
+  assert.ok(f.host.trace.includes("withdrawn roster pavel"), "the read in flight is aborted");
+  assert.equal(f.pane(100)[1], "  Blabber is off in this session. /blabber enable <room> joins a room.");
+  assert.deepEqual(f.scheduler.pending(), []);
+  held.open();
+  await settle();
+  await settle();
+  assert.equal(f.pane(100).some((line) => line.includes("Roster")), false, "the late answer is not painted");
+  await f.key(ESC);
+  await command.closed;
+});
+
+test("the pane's reads belong to the confirmed membership: another room, then another account in the same room, start from nothing", async () => {
+  const { f, alice } = await enabled({ mode: "tui" });
+  await alice.say([], "for pavel only");
+  const command = await openPane(f);
+  await f.key("\x1b[B");
+  assert.equal(f.customs[0].component.state.selected, "alice/api-worker");
+  // Another room while a read of the first one is under way.
+  const held = gate();
+  f.host.rosterGate = held.closed;
+  await f.scheduler.advance(20_000);
+  await f.command("enable other-room");
+  assert.ok(f.host.trace.includes("withdrawn roster pavel"), "the read of the room before is aborted");
+  held.open();
+  await settle();
+  await settle();
+  let shown = f.pane(100);
+  assert.match(shown[0], /^── Blabber · other-room ─/);
+  assert.equal(shown.some((line) => line.includes("alice/api-worker") || line.includes("for pavel only")), false, shown.join("\n"));
+  assert.ok(f.calls("roster").some((call) => call.request.room === "other-room"), "the new membership is read");
+  assert.equal(f.customs[0].component.state.selected, null, "the selection does not carry over");
+  // Back to the first room under carol's token: pavel's direct message is never shown under her account.
+  await f.command("disable");
+  f.host.token = CAROL_TOKEN;
+  const second = gate();
+  f.host.rosterGate = second.closed;
+  await f.command(`enable ${ROOM}`);
+  shown = f.pane(100);
+  assert.match(shown[1], /^ {2}you are carol\//);
+  assert.equal(shown.some((line) => line.includes("Roster") || line.includes("for pavel only")), false, "nothing is shown before carol's own read");
+  second.open();
+  await settle();
+  await settle();
+  shown = f.pane(100);
+  assert.ok(shown.some((line) => line.startsWith("  Roster")), shown.join("\n"));
+  const carolHistory = f.service.log.filter((call) => call.owner === "carol" && call.operation === "history");
+  assert.equal(carolHistory.length, 1, "carol's membership reads with carol's token");
+  await f.key(ESC);
+  await command.closed;
+});
+
+test("the pane's keys decide when their turn comes: two presses of a during a slow attach end where they started; a key behind a disable does nothing", async () => {
+  const { f } = await enabled({ mode: "tui" });
+  const command = await openPane(f);
+  const slow = gate();
+  f.host.attachGate = slow.closed;
+  await f.key("a");
+  await f.key("a");
+  slow.open();
+  await settle();
+  await settle();
+  await settle();
+  assert.deepEqual(f.calls("attach").slice(-2).map((call) => call.request.accept), [Accept.Own, Accept.Room]);
+  assert.equal(f.states().at(-1).accept, "room", "back where it started");
+  // a, then d, then w, before the attach of the first is answered: the wake key finds the session disabled.
+  const slower = gate();
+  f.host.attachGate = slower.closed;
+  await f.key("a");
+  await f.key("d");
+  await f.key("w");
+  const entries = f.states().length;
+  slower.open();
+  await settle();
+  await settle();
+  await settle();
+  const states = f.states();
+  assert.equal(states.at(-1).enabled, false);
+  assert.equal(states.at(-1).wake, "dm", "no wake preference was written");
+  assert.equal(states.length, entries + 2, "the accept and the disable, nothing after");
+  assert.equal(f.notifications.some((notification) => notification.message.startsWith("Blabber: wake")), false);
+  await f.key(ESC);
+  await command.closed;
+});
+
+test("the open pane reads after each batch Pi took, also when a later batch of the same pull is refused; an empty pull reads nothing", async () => {
+  const { f, alice } = await enabled({ mode: "tui" });
+  const command = await openPane(f);
+  // The long poll ends empty after 25 s: only the interval read at 20 s happened, and the next one is still due at 40 s.
+  await f.scheduler.advance(25_000);
+  assert.equal(f.calls("roster").length, 2);
+  assert.ok(f.scheduler.pending().includes(15_000), `the interval is where it was: ${f.scheduler.pending()}`);
+  // Twelve messages in one pull, two batches; Pi takes the first and refuses the second.
+  f.service.fault = (operation, owner) => (owner === "pavel" && operation === "pull" ? new BlabberFailure("unavailable", "unavailable", 503, null, null) : null);
+  await f.scheduler.advance(25_000);
+  for (let index = 1; index <= 12; index++) await alice.say([], `message ${index}`);
+  f.service.fault = () => null;
+  f.host.enqueueFault = (message) => (message.customType === "blabber-message" && message.details.firstSeq === 11 ? new Error("storage refused the entry") : null);
+  const before = f.calls("roster").length;
+  await f.scheduler.advance(1_000);
+  assert.deepEqual(f.enqueued.map((delivery) => delivery.message.details.firstSeq), [1]);
+  assert.equal(f.calls("roster").length, before + 1, "the batch Pi took is followed by a read");
+  f.host.enqueueFault = () => null;
+  await f.key(ESC);
+  await command.closed;
+});
+
+test("an outage right after enable shows the enable's attach as the last contact, and the countdown runs while the pane's read hangs", async () => {
+  const f = fixture({ mode: "tui" });
+  await f.start();
+  f.service.fault = (operation, owner) => (owner === "pavel" && operation === "pull" ? new BlabberFailure("network", "the request failed", null, null, null) : null);
+  await f.command(`enable ${ROOM}`);
+  await f.scheduler.advance(120_000);
+  const hang = gate();
+  f.host.rosterGate = hang.closed;
+  const command = await openPane(f);
+  const line = () => f.pane(100).find((text) => text.startsWith("  server unreachable"));
+  assert.match(line(), /^ {2}server unreachable · retrying in \d+s · last contact 14:00 \(2m ago\)$/);
+  const first = line();
+  const renders = f.customs[0].renders;
+  await f.scheduler.advance(3_000);
+  assert.ok(f.customs[0].renders >= renders + 3, "redrawn every second while the read hangs");
+  assert.notEqual(line(), first, "the countdown moved");
+  hang.open();
+  await f.key(ESC);
+  await command.closed;
+});

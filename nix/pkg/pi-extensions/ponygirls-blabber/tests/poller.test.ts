@@ -122,7 +122,7 @@ function harness(options: { cursor: number; attach: boolean }): Harness {
   const scheduler = new ManualScheduler(TEST_EPOCH_MS);
   const h: Harness = { client, scheduler, delivered: [], notices: [], attached: 0, activity: Activity.Idle, deliveryFault: null, model: "anthropic/claude-opus-5-5", attachCursor: null, poller: undefined as unknown as Poller };
   h.poller = new Poller({
-    client, timing: PRODUCTION_TIMING, scheduler, room: ROOM, sessionKey: KEY, cursor: options.cursor,
+    client, timing: PRODUCTION_TIMING, scheduler, room: ROOM, sessionKey: KEY, cursor: options.cursor, contact: null,
     // The owner of the poller performs the attach; here with the model the session has at that time.
     attach: options.attach ? async (signal) => {
       await client.attach(new AttachRequest(ROOM, KEY, new AgentInfo("pavel", "build01", "pi", "session-1", h.model, "high"), "p-1", "", Accept.Room, undefined), signal);
@@ -374,7 +374,7 @@ async function polledOverHttp(response: () => Response): Promise<{ notices: stri
     },
   });
   seen.poller = new Poller({
-    client, timing: PRODUCTION_TIMING, scheduler, room: ROOM, sessionKey: KEY, cursor: 0, attach: null, activity: () => Activity.Idle,
+    client, timing: PRODUCTION_TIMING, scheduler, room: ROOM, sessionKey: KEY, cursor: 0, contact: null, attach: null, activity: () => Activity.Idle,
     deliver: () => { throw new Error("nothing is delivered in these cases"); },
     reporter: {
       failing: (kind, problem) => seen.notices.push(`failing ${kind} ${problem.code}`),
@@ -446,7 +446,7 @@ test("a 401 whose body is still being read when the activity changes stops polli
     },
   });
   const poller = new Poller({
-    client, timing: PRODUCTION_TIMING, scheduler, room: ROOM, sessionKey: KEY, cursor: 0, attach: null, activity: () => activity,
+    client, timing: PRODUCTION_TIMING, scheduler, room: ROOM, sessionKey: KEY, cursor: 0, contact: null, attach: null, activity: () => activity,
     deliver: () => { throw new Error("nothing is delivered in this case"); },
     reporter: {
       failing: (kind, problem) => notices.push(`failing ${kind} ${problem.code}`),
