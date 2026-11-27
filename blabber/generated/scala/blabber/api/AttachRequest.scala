@@ -6,7 +6,7 @@ package blabber.api {
   final case class AttachRequest(
     room: String,
     sessionKey: String,
-    harness: String,
+    agent: AgentInfo,
     nick: String,
     about: String,
     accept: Accept,
@@ -42,7 +42,7 @@ package blabber.api {
       Json.obj(
         "room" -> Json.fromString(value.room),
         "sessionKey" -> Json.fromString(value.sessionKey),
-        "harness" -> Json.fromString(value.harness),
+        "agent" -> AgentInfo_JsonCodec.instance.encode(ctx, value.agent),
         "nick" -> Json.fromString(value.nick),
         "about" -> Json.fromString(value.about),
         "accept" -> Accept_JsonCodec.instance.encode(ctx, value.accept),
@@ -59,12 +59,12 @@ package blabber.api {
         case Some(jsonObject) => for {
             room <- getField(jsonObject, "room").flatMap(v => decodeString(v.hcursor))
             sessionKey <- getField(jsonObject, "sessionKey").flatMap(v => decodeString(v.hcursor))
-            harness <- getField(jsonObject, "harness").flatMap(v => decodeString(v.hcursor))
+            agent <- getField(jsonObject, "agent").flatMap(v => AgentInfo_JsonCodec.circeDecoder(v.hcursor))
             nick <- getField(jsonObject, "nick").flatMap(v => decodeString(v.hcursor))
             about <- getField(jsonObject, "about").flatMap(v => decodeString(v.hcursor))
             accept <- getField(jsonObject, "accept").flatMap(v => Accept_JsonCodec.circeDecoder(v.hcursor))
             topic <- getField(jsonObject, "topic").flatMap(v => decodeOption(decodeString)(v.hcursor))
-          } yield AttachRequest(room,sessionKey,harness,nick,about,accept,topic)
+          } yield AttachRequest(room,sessionKey,agent,nick,about,accept,topic)
         case _ => Left(new IllegalArgumentException("Cannot decode $wire to AttachRequest: object expected"))
       }
     }

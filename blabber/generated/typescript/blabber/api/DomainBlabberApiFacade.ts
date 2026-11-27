@@ -6,6 +6,7 @@ import { BaboonCodecsFacade } from '../../BaboonCodecsFacade.js';
 import { Accept, Accept_JsonCodec } from './Accept.js';
 import { Ack, Ack_JsonCodec } from './Ack.js';
 import { Activity, Activity_JsonCodec } from './Activity.js';
+import { AgentInfo, AgentInfo_JsonCodec } from './AgentInfo.js';
 import { AttachRequest, AttachRequest_JsonCodec } from './AttachRequest.js';
 import { AttachResult, AttachResult_JsonCodec } from './AttachResult.js';
 import { DetachRequest, DetachRequest_JsonCodec } from './DetachRequest.js';
@@ -36,6 +37,7 @@ class DomainBlabberApiV0_1_0JsonCodecs extends AbstractBaboonJsonCodecs {
         this.register(Accept_JsonCodec.BaboonTypeIdentifier, new Lazy<BaboonJsonCodec<unknown>>(() => Accept_JsonCodec.instance as unknown as BaboonJsonCodec<unknown>));
         this.register(Ack_JsonCodec.BaboonTypeIdentifier, new Lazy<BaboonJsonCodec<unknown>>(() => Ack_JsonCodec.instance as unknown as BaboonJsonCodec<unknown>));
         this.register(Activity_JsonCodec.BaboonTypeIdentifier, new Lazy<BaboonJsonCodec<unknown>>(() => Activity_JsonCodec.instance as unknown as BaboonJsonCodec<unknown>));
+        this.register(AgentInfo_JsonCodec.BaboonTypeIdentifier, new Lazy<BaboonJsonCodec<unknown>>(() => AgentInfo_JsonCodec.instance as unknown as BaboonJsonCodec<unknown>));
         this.register(AttachRequest_JsonCodec.BaboonTypeIdentifier, new Lazy<BaboonJsonCodec<unknown>>(() => AttachRequest_JsonCodec.instance as unknown as BaboonJsonCodec<unknown>));
         this.register(AttachResult_JsonCodec.BaboonTypeIdentifier, new Lazy<BaboonJsonCodec<unknown>>(() => AttachResult_JsonCodec.instance as unknown as BaboonJsonCodec<unknown>));
         this.register(DetachRequest_JsonCodec.BaboonTypeIdentifier, new Lazy<BaboonJsonCodec<unknown>>(() => DetachRequest_JsonCodec.instance as unknown as BaboonJsonCodec<unknown>));
@@ -79,6 +81,7 @@ class DomainBlabberApiV0_1_0Meta implements BaboonMeta {
         "blabber.api/:#Accept": ['0.1.0'],
         "blabber.api/:#Ack": ['0.1.0'],
         "blabber.api/:#Activity": ['0.1.0'],
+        "blabber.api/:#AgentInfo": ['0.1.0'],
         "blabber.api/:#AttachRequest": ['0.1.0'],
         "blabber.api/:#AttachResult": ['0.1.0'],
         "blabber.api/:#DetachRequest": ['0.1.0'],
@@ -107,6 +110,7 @@ class DomainBlabberApiV0_1_0Meta implements BaboonMeta {
         "blabber.api/:#Accept": { '0.1.0': 'identical' },
         "blabber.api/:#Ack": { '0.1.0': 'identical' },
         "blabber.api/:#Activity": { '0.1.0': 'identical' },
+        "blabber.api/:#AgentInfo": { '0.1.0': 'identical' },
         "blabber.api/:#AttachRequest": { '0.1.0': 'identical' },
         "blabber.api/:#AttachResult": { '0.1.0': 'identical' },
         "blabber.api/:#DetachRequest": { '0.1.0': 'identical' },
