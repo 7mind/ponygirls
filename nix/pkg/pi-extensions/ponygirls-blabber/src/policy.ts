@@ -58,8 +58,11 @@ export const OWN_USER_MESSAGE_RULES: Readonly<Record<OwnUserMessageVariant, OwnU
   neither: { restoresBudget: false, liftsHolds: false },
 };
 
-/** Q213 is open: until the owner answers, a chat message never resets a safety limit. */
-export const OWN_USER_MESSAGE_VARIANT: OwnUserMessageVariant = "neither";
+/**
+ * The owner's answer to Q213 (2026-11-27): the own user's message restores the wake budget; a session that was
+ * aborted or restarted without a clean stop still waits for a prompt in its terminal.
+ */
+export const OWN_USER_MESSAGE_VARIANT: OwnUserMessageVariant = "restore-only";
 
 /** The limits after a batch with `ownUserMessages` messages of the own user, before its delivery is decided. */
 export function afterOwnUserMessages(limits: WakeLimits, ownUserMessages: number, rule: OwnUserMessageRule): WakeLimits {

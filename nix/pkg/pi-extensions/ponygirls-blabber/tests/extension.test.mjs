@@ -459,7 +459,7 @@ for (const wake of ["dm", "all", "off"]) {
         assert.deepEqual(message.details, {
           v: 1, sessionId: SESSION, endpoint: ENDPOINT, owner: "pavel", room: ROOM, firstSeq: 1, lastSeq: 1, count: 1, omitted: 0, direct: kind === "direct" ? 1 : 0, triggered: triggers,
           // What the transcript line shows: the structured message, and what the delivery did.
-          self: SELF, running, held: triggers ? null : "wake",
+          self: SELF, running, held: triggers ? null : "wake", restored: false,
           messages: [{
             seq: 1, kind: "Chat", actor: "alice", sender: "alice/api-worker", senderKind: "Agent", agent: ALICE_AGENT, event: null, ownUser: false, to: kind === "direct" ? [SELF] : [],
             text: "Schema migration 0042 is merged.", replyTo: null, createdAt: "2026-11-26T14:00:00.250Z",
@@ -2434,14 +2434,14 @@ test("Q213 answer 1 end to end: the own user's message restores the budget and l
   assert.deepEqual(records.map((record) => [record.budget, record.abortHold, record.sealed]), [[8, false, false], [7, false, false]], "the grant, then the debit of the wake");
 });
 
-test("Q213 answer 2 end to end: the own user's message restores the budget; the hold stays", async () => {
+test("Q213 answer 2 end to end, the selected one: the own user's message restores the budget; the hold stays", async () => {
   const { delivery, records } = await heldThenOwnUser("restore-only");
   assert.equal(delivery.options.triggerTurn, false);
   assert.equal(delivery.message.details.held, "abort");
   assert.deepEqual(records.map((record) => [record.budget, record.abortHold, record.sealed]), [[8, true, false]]);
 });
 
-test("Q213 answer 3 end to end, the selected one: the own user's message resets no safety limit", async () => {
+test("Q213 answer 3 end to end: the own user's message resets no safety limit", async () => {
   const { f, delivery, records } = await heldThenOwnUser("neither");
   assert.equal(delivery.options.triggerTurn, false);
   assert.equal(delivery.message.details.held, "abort");
@@ -2449,7 +2449,40 @@ test("Q213 answer 3 end to end, the selected one: the own user's message resets 
   // The user's own prompt in this session still restores both.
   f.userInput();
   assert.deepEqual(f.custom("blabber-wake").at(-1), { v: 1, sessionId: SESSION, budget: 8, abortHold: false, sealed: false });
-  assert.equal(OWN_USER_MESSAGE_VARIANT, "neither");
+});
+
+test("the selected answer: a spent budget is restored by the own user's message, which then wakes; the transcript and /blabber say so", async () => {
+  const { f, alice } = await enabled();
+  for (let index = 1; index <= 8; index++) {
+    await alice.say([SELF], `direct ${index}`);
+    f.drain();
+  }
+  await alice.say([SELF], "direct 9, beyond the budget");
+  assert.equal(f.enqueued.at(-1).message.details.held, "budget");
+  const pavel = await joinedPerson(f, "pavel");
+  await pavel.say([SELF], "Carry on with the migration.");
+  const delivery = f.enqueued.at(-1);
+  assert.deepEqual([delivery.options.triggerTurn, delivery.message.details.restored], [true, true]);
+  assert.deepEqual(f.custom("blabber-wake").slice(-2).map((record) => [record.budget, record.abortHold]), [[8, false], [7, false]], "the restored budget, then this wake's debit");
+  const render = f.renderers.get("blabber-message");
+  const line = render({ content: delivery.message.content, details: delivery.message.details }, { expanded: false, outputPad: 1 }, PLAIN_THEME).render(200).map((text) => stripTerminalSequences(text))[0];
+  assert.match(line, /woke the session · wake budget restored by your message in the chat room$/);
+  // Another account's person and a sibling session restore nothing.
+  for (let index = 1; index <= 7; index++) {
+    await alice.say([SELF], `more ${index}`);
+    f.drain();
+  }
+  const alicePerson = await joinedPerson(f, "alice");
+  const sibling = await f.peer("pavel", "reviewer");
+  await alicePerson.say([SELF], "not your user");
+  await sibling.say([SELF], "not your user either");
+  assert.deepEqual(f.enqueued.slice(-2).map((item) => [item.options.triggerTurn, item.message.details.held, item.message.details.restored]), [[false, "budget", false], [false, "budget", false]]);
+  await f.command("");
+  assert.match(f.notifications.at(-1).message, /^Wake budget: 0 of 8 left until your next prompt$/m);
+  assert.match(f.notifications.at(-1).message, /^Last restored by your message #\d+ in the chat room; your next prompt in this terminal restores it as well$/m);
+  f.userInput();
+  await f.command("");
+  assert.doesNotMatch(f.notifications.at(-1).message, /restored by your message/, "a prompt in this terminal is the latest restore");
 });
 
 test("a topic set by a person arrives as a line of the room", async () => {

@@ -161,8 +161,8 @@ test("Q213 answer 3: a message of the own user resets no safety limit", () => {
   ]);
 });
 
-test("until the owner answers Q213, the selected answer is 3: a chat message never resets a safety limit", () => {
-  assert.equal(OWN_USER_MESSAGE_VARIANT, "neither");
+test("the owner answered Q213 with answer 2: a message of the own user restores the budget only", () => {
+  assert.equal(OWN_USER_MESSAGE_VARIANT, "restore-only");
   assert.deepEqual(OWN_USER_MESSAGE_RULES, {
     "restore-and-lift": { restoresBudget: true, liftsHolds: true },
     "restore-only": { restoresBudget: true, liftsHolds: false },

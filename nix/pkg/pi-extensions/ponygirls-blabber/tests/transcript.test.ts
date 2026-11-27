@@ -39,8 +39,9 @@ function system(seq: number, event: string, actor: string, sender: string | null
   return message(seq, "x/y", [], text, { kind: "System", actor, sender, senderKind: sender === null ? null : "Agent", agent: sender === null ? null : ALICE, event });
 }
 
-function view(messages: ShownMessage[], outcome: Pick<BatchView, "triggered" | "running" | "held">, omitted = 0): BatchView {
+function view(messages: ShownMessage[], outcome: Pick<BatchView, "triggered" | "running" | "held"> & Partial<Pick<BatchView, "restored">>, omitted = 0): BatchView {
   return {
+    restored: false,
     v: 1, sessionId: "s", endpoint: "https://blabber.example", owner: "pavel", room: "deploy-sync", firstSeq: messages[0]!.seq, lastSeq: messages.at(-1)!.seq,
     count: messages.length, omitted, direct: messages.filter((item) => item.to.length > 0).length, self: SELF, messages, ...outcome,
   };
@@ -348,4 +349,14 @@ test("the outcome of a send to a person says person", () => {
   assert.equal(shown(toolResultLine({ action: "send", to: ["alice/human"], body: "x" }, present, false, THEME, 80)).replace(/ +/g, " "), "💬 send → alice/human: x #9 · a person, room open");
   const room = { ...away, details: { ...away.details, to: [], recipients: [{ handle: "alice/human", outlook: "Present" }, { handle: "bob/reviewer", outlook: "Busy" }] } };
   assert.equal(shown(toolResultLine({ action: "send", body: "x" }, room, false, THEME, 80)).replace(/ +/g, " "), "💬 send → room: x #9 · 2 others: 1 busy, 1 room open");
+});
+
+test("when the own user's message restored the wake budget, the outcome says so in its long and its short form", () => {
+  const restored = view([person(1056, "pavel", [SELF], "Carry on.", true)], { triggered: true, running: false, held: null, restored: true });
+  assert.match(shown(batchLine(restored, THEME, 160)), /: Carry on\. +woke the session · wake budget restored by your message in the chat room$/);
+  assert.equal(squeezed(batchLine(restored, THEME, 100)), "💬 deploy-sync · pavel/human → you: Carry on.  woke, budget restored");
+  const held = view([person(1057, "pavel", [SELF], "Carry on.", true)], { triggered: false, running: false, held: "abort", restored: true });
+  assert.equal(shown(batchLine(held, THEME, 60)).replace(/ {2,}/g, "  "), "💬 deploy-sync · pavel/human  held: abort, budget restored");
+  assert.match(shown(batchLine(held, THEME, 160)), /held after your abort: waits for your prompt · wake budget restored by your message in the chat room$/);
+  assert.equal(parseBatchView({ ...JSON.parse(JSON.stringify(restored)), restored: "yes" }), null);
 });

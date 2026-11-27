@@ -90,6 +90,8 @@ interface Session {
   abortHold: boolean;
   /** What set the hold, for the transcript line; meaningful while `abortHold` is set. */
   holdCause: HoldCause;
+  /** The sequence of the own user's chat message that last restored the budget; null once the user's input did since. */
+  budgetRestoredBy: number | null;
   /** The session has Blabber records of its own: only then is anything written to its journal. */
   tracked: boolean;
   delivered: number;
@@ -493,7 +495,10 @@ export function registerBlabber(pi: ExtensionAPI, deps: BlabberDependencies): vo
       const omitted = index === 0 ? result.omitted : 0;
       const framed = frame({ kind: "incoming", room, self: confirmed.handle, owner, messages: batch, omitted }, deps.nextMarker);
       // Whether the own user's message counts as the next prompt is Q213's answer, applied before the delivery is decided.
-      const granted = afterOwnUserMessages({ budget: s.budget, abortHold: s.abortHold }, batch.filter((message) => isOwnUserMessage(message, owner)).length, deps.ownUserMessage);
+      const own = batch.filter((message) => isOwnUserMessage(message, owner));
+      const granted = afterOwnUserMessages({ budget: s.budget, abortHold: s.abortHold }, own.length, deps.ownUserMessage);
+      const restored = granted.budget > s.budget;
+      if (restored) s.budgetRestoredBy = own[0]!.seq;
       if (granted.budget !== s.budget || granted.abortHold !== s.abortHold) {
         s.budget = granted.budget;
         s.abortHold = granted.abortHold;
@@ -511,7 +516,7 @@ export function registerBlabber(pi: ExtensionAPI, deps: BlabberDependencies): vo
       const details: BatchView = {
         v: STATE_VERSION, sessionId: s.sessionId, endpoint, owner, room, firstSeq: batch[0]!.seq, lastSeq: batch[batch.length - 1]!.seq,
         count: batch.length, omitted, direct, triggered: triggerTurn,
-        self: confirmed.handle, running, held, messages: batch.map((message) => shownMessage(message, owner)),
+        self: confirmed.handle, running, held, restored, messages: batch.map((message) => shownMessage(message, owner)),
       };
       try {
         pi.enqueueMessage({ customType: MESSAGE_TYPE, content: framed.text, display: true, details }, { triggerTurn, deliverAs: "steer" });
@@ -684,7 +689,7 @@ export function registerBlabber(pi: ExtensionAPI, deps: BlabberDependencies): vo
     const wake = reconstructWake(entries, sessionId, event.reason !== "new" && event.reason !== "fork");
     const s: Session = {
       ctx, sessionId, state, membership: null, poller: null, baseCursor: 0, budget: wake.budget, abortHold: wake.abortHold,
-      holdCause: holdCauseAtStart(entries, sessionId),
+      holdCause: holdCauseAtStart(entries, sessionId), budgetRestoredBy: null,
       tracked: hasBlabberRecord(entries, sessionId),
       delivered: deliveredCount(entries, sessionId), halted: null, reportedAgent: null, identityFailure: null, identityTimer: null,
       unsavedDisable: false, wakeUnsaved: false, lifetime: new AbortController(), queue: Promise.resolve(),
@@ -756,6 +761,7 @@ export function registerBlabber(pi: ExtensionAPI, deps: BlabberDependencies): vo
   pi.on("input", (event, ctx) => {
     const s = current(ctx);
     if (s === null || event.source === "extension") return;
+    s.budgetRestoredBy = null;
     if (s.budget === WAKE_BUDGET && !s.abortHold) return;
     s.budget = WAKE_BUDGET;
     s.abortHold = false;
@@ -1091,7 +1097,7 @@ export function registerBlabber(pi: ExtensionAPI, deps: BlabberDependencies): vo
       const shown = shownSettings(readSettings());
       say(ctx, statusText({
         settings: shown, defaultsPath: deps.defaultsPath, state: s.state, handle: handleOf(s.membership), connection: s.poller === null ? null : s.poller.connection,
-        halted: s.halted, budget: s.budget, abortHold: s.abortHold, delivered: s.delivered,
+        halted: s.halted, budget: s.budget, abortHold: s.abortHold, budgetRestoredBy: s.budgetRestoredBy, delivered: s.delivered,
         identity: identityOf(s), identityFailure: s.identityFailure, unsavedDisable: s.unsavedDisable,
       }), shown.kind === "error" ? "error" : "info");
       return;
