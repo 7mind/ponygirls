@@ -17,6 +17,7 @@ import type { PullRequest } from "@ponygirls/blabber-api/blabber/api/PullRequest
 import { PullResult } from "@ponygirls/blabber-api/blabber/api/PullResult.js";
 import { RoomInfo } from "@ponygirls/blabber-api/blabber/api/RoomInfo.js";
 import { RosterResult } from "@ponygirls/blabber-api/blabber/api/RosterResult.js";
+import type { Identity } from "@ponygirls/blabber-api/blabber/api/Identity.js";
 import { VersionInfo } from "@ponygirls/blabber-api/blabber/api/VersionInfo.js";
 import { BlabberFailure, type BlabberClient } from "../src/client.ts";
 import { HttpBlabberClient } from "../src/http-client.ts";
@@ -35,7 +36,7 @@ interface PendingPull {
 }
 
 function failure(code: string, status: number | null, retryAfterMs: number | null): BlabberFailure {
-  return new BlabberFailure(code, `${code} detail`, status, retryAfterMs);
+  return new BlabberFailure(code, `${code} detail`, status, retryAfterMs, null);
 }
 
 const ROOM_INFO = new RoomInfo(ROOM, "", 30, 0, "alice", "2026-11-26T14:00:00.000Z", undefined, undefined);
@@ -54,6 +55,9 @@ class ScriptedClient implements BlabberClient {
   async versions(): Promise<VersionInfo> {
     this.calls.push("versions");
     return new VersionInfo("0.2.0", "0.2.0", this.supported);
+  }
+  async whoami(): Promise<Identity> {
+    throw new Error("the poller does not ask whoami");
   }
   async attach(request: AttachRequest, _signal: AbortSignal): Promise<AttachResult> {
     this.calls.push("attach");
@@ -459,7 +463,7 @@ test("a 401 whose body is still being read when the activity changes stops polli
 });
 
 test("failures are classified by code", () => {
-  const of = (code: string): string => classifyFailure({ code, detail: "", retryAfterMs: null });
+  const of = (code: string): string => classifyFailure({ code, detail: "", retryAfterMs: null, reason: null });
   assert.deepEqual(["unauthorized", "forbidden", "version-mismatch", "invalid-credential", "ambiguous-credentials"].map(of), ["stop", "stop", "stop", "stop", "stop"]);
   assert.equal(of("rate-limited"), "rate-limited");
   assert.deepEqual(["network", "unavailable", "invalid-response", "not-found", "bad-envelope", "anything-else"].map(of), ["retry", "retry", "retry", "retry", "retry", "retry"]);

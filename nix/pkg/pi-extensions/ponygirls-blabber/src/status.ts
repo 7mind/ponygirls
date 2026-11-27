@@ -41,8 +41,9 @@ export interface StatusInput {
   unsavedDisable: boolean;
 }
 
+/** `code: detail`, or `code (reason): detail` when the server gave a reason (ruling R27). */
 export function failureText(failure: PollFailure): string {
-  return `${failure.code}: ${failure.detail}`;
+  return `${failure.code}${failure.reason === null ? "" : ` (${failure.reason})`}: ${failure.detail}`;
 }
 
 function connectionText(input: StatusInput): string {
