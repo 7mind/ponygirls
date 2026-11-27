@@ -1,7 +1,7 @@
 /**
  * A hand-written in-memory Blabber service for contract 0.2.0: a second implementation of the rules of
  * `blabber/models/current.baboon`, of sections 5 and 7 of the design, of the pilot's behaviour (`blabber/README.md`)
- * where 0.2.0 keeps it, and of the contract rulings of set 1. The contract suite (`suite/`) keeps it and the server
+ * where 0.2.0 keeps it, and of the contract rulings of sets 1 to 3. The contract suite (`suite/`) keeps it and the server
  * equivalent.
  *
  * Every operation enters through `invoke`: the credential is checked first, then the request, which is copied

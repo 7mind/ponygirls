@@ -1,5 +1,5 @@
 /**
- * People in rooms (design, section 5; rulings R2 to R5, R9, R11 to R13): join, leave, say, the read mark, topics as
+ * People in rooms (design, section 5; rulings R2 to R5, R9, R11 to R13, R19, R20): join, leave, say, the read mark, topics as
  * System messages, two browsers of one person, and removal by handle.
  */
 import assert from "node:assert/strict";
@@ -91,6 +91,32 @@ export function peopleCases(scenario: Scenario): void {
     assert.deepEqual([byPerson.seq, byPerson.kind, byPerson.event, byPerson.body, byPerson.sender, byPerson.senderKind, byPerson.agent, byPerson.to, byPerson.actor],
       [topicSeq + 1, MessageKind.System, SystemEvent.Topic, "release week", person.handle, ParticipantKind.Human, undefined, [], person.identity.userId]);
     assert.deepEqual(seqs((await pullNow(opener, room, topicSeq, 20, Activity.Idle)).messages), [byPerson.seq], "delivered as a room message");
+  });
+
+  scenario("an attach that carries the room's current topic records nothing and assigns no sequence number", [], async (world, room) => {
+    const fresh = await attachAgent(world, "first", room, "opener", Accept.Room, "");
+    assert.deepEqual([fresh.attached.room.topic, fresh.attached.room.lastSeq, fresh.attached.cursor], ["", 0, 0], "the empty topic of a new room is its current one");
+    const set = await fresh.client.attach(attachRequest(room, fresh.key, "opener", Accept.Room, "release planning"), never);
+    const topicSeq = set.room.lastSeq;
+    const second = await attachAgent(world, "second", room, "reviewer", Accept.Room, "release planning");
+    assert.deepEqual([second.attached.room.topic, second.attached.room.lastSeq, second.attached.cursor], ["release planning", topicSeq, topicSeq]);
+    const again = await fresh.client.attach(attachRequest(room, fresh.key, "opener", Accept.Room, "release planning"), never);
+    assert.equal(again.room.lastSeq, topicSeq);
+    const history = await newest(second.client, room, 20);
+    assert.deepEqual([seqs(history.messages), history.head], [[topicSeq], topicSeq]);
+    assert.deepEqual((await pullNow(second, room, 0, 20, Activity.Idle)).messages.map((message) => [message.seq, message.sender]), [[topicSeq, fresh.handle]]);
+  });
+
+  scenario("a join that carries the room's current topic records nothing and assigns no sequence number", ["browsers"], async (world, room) => {
+    const opener = await attachAgent(world, "first", room, "opener", Accept.Room, "release planning");
+    const topicSeq = opener.attached.room.lastSeq;
+    const person = await signIn(world, "second");
+    const first = await person.client.join(new JoinRequest(room, "", "release planning"), never);
+    assert.deepEqual([first.room.topic, first.room.lastSeq, first.readSeq], ["release planning", topicSeq, topicSeq]);
+    const again = await person.client.join(new JoinRequest(room, "", "release planning"), never);
+    assert.deepEqual([again.room.lastSeq, again.readSeq], [topicSeq, topicSeq]);
+    const history = await newest(person.client, room, 20);
+    assert.deepEqual([seqs(history.messages), history.head], [[topicSeq], topicSeq]);
   });
 
   scenario("a topic is delivered to every active participant but the one that set it; a session that accepts own gets it only from its account", ["browsers"], async (world, room) => {

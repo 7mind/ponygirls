@@ -7,6 +7,8 @@ import blabber.auth.Actor
 import blabber.domain.*
 import blabber.storage.RoomSummary
 import io.circe.Json
+import java.time.{Instant, ZoneOffset}
+import java.time.format.DateTimeFormatter
 import ponygirls.losslessjson.LosslessJson
 
 /** The wire contract 0.2.0: bounded strict JSON in, generated Baboon DTOs both ways. */
@@ -34,6 +36,10 @@ object Wire {
     if (codec.encode(ctx, decoded) != value) throw NotCanonical
     decoded
   }
+
+  /** Every timestamp on the wire: UTC with exactly three fraction digits, also when the milliseconds are zero. */
+  private val TimestampFormat = DateTimeFormatter.ofPattern("uuuu-MM-dd'T'HH:mm:ss.SSS'Z'").withZone(ZoneOffset.UTC)
+  def timestamp(at: Instant): String = TimestampFormat.format(at)
 
   def failure(fault: Fault): api.Failure = api.Failure(fault.code.wire, fault.message)
   def identity(caller: Caller): api.Identity = api.Identity(caller.accountId, caller.accountType.wire, caller.displayName, caller.credentialId,
@@ -103,20 +109,20 @@ object Wire {
   def markRead(request: api.MarkReadRequest): MarkRead = MarkRead(request.room, request.seq)
   def archive(request: api.ArchiveRequest): ArchiveRoom = ArchiveRoom(request.room, request.archived)
 
-  def room(value: Room): api.RoomInfo = api.RoomInfo(value.id, value.topic, value.retentionDays, value.lastSeq, value.createdBy, value.createdAt.toString,
-    value.archived.map(_.at.toString), value.archived.map(_.by))
+  def room(value: Room): api.RoomInfo = api.RoomInfo(value.id, value.topic, value.retentionDays, value.lastSeq, value.createdBy, timestamp(value.createdAt),
+    value.archived.map(archive => timestamp(archive.at)), value.archived.map(_.by))
   /** A person's read position is never sent in a participant: only agent sessions carry their acknowledged sequence. */
   def participant(value: ParticipantView): api.Participant = {
     val p = value.participant
     val agentSession = p.kind == ParticipantKind.Agent
     api.Participant(p.handle.text, p.owner, p.nick, kind(p.kind), p.displayName, p.agent.map(agent), p.about, presence(value.presence), activity(p.activity),
-      accept(p.accept), p.lastSeenAt.map(_.toString), Option.when(agentSession)(p.ackedSeq))
+      accept(p.accept), p.lastSeenAt.map(timestamp), Option.when(agentSession)(p.ackedSeq))
   }
   def message(value: Message): api.Message =
     api.Message(value.room, value.seq, kind(value.kind), value.actor, value.sender.map(_.handle), value.sender.map(s => kind(s.kind)), value.agent.map(agent),
-      value.event.map(event), value.to.map(_.handle).toList, value.body, value.replyTo, value.createdAt.toString)
+      value.event.map(event), value.to.map(_.handle).toList, value.body, value.replyTo, timestamp(value.createdAt))
   def entry(s: RoomSummary): api.RoomEntry = {
-    api.RoomEntry(room(s.room), s.member, s.reading.nonEmpty, s.people, s.agents, s.peopleOnline, s.agentsOnline, s.lastVisibleAt.map(_.toString),
+    api.RoomEntry(room(s.room), s.member, s.reading.nonEmpty, s.people, s.agents, s.peopleOnline, s.agentsOnline, s.lastVisibleAt.map(timestamp),
       s.reading.map(_.readSeq), s.reading.map(_.unread), s.reading.map(_.unreadDirect))
   }
   def joined(value: Joined): api.JoinResult = api.JoinResult(room(value.room), participant(value.participant), value.readSeq, value.roster.map(participant).toList)
@@ -124,7 +130,7 @@ object Wire {
   def attached(value: Attached): api.AttachResult =
     api.AttachResult(room(value.room), participant(value.participant), value.cursor, value.roster.map(participant).toList)
   def posted(value: Posted): api.PostResult =
-    api.PostResult(value.seq, value.createdAt.toString, value.recipients.map(r => api.RecipientOutlook(r.handle, outlook(r.outlook))).toList, value.replayed)
+    api.PostResult(value.seq, timestamp(value.createdAt), value.recipients.map(r => api.RecipientOutlook(r.handle, outlook(r.outlook))).toList, value.replayed)
   def pulled(value: Pulled): api.PullResult = api.PullResult(value.messages.map(message).toList, value.omitted, value.next)
   def roster(value: Roster): api.RosterResult = api.RosterResult(room(value.room), value.participants.map(participant).toList)
 }

@@ -15,6 +15,9 @@ trait ArchiveContract { self: ContractBase =>
     _ <- world.join(AlicePerson)
     _ <- List(world.archive(Alice, true), world.archive(AlicePerson, true), world.archive(RootToken, true), world.archive(RootToken, false))
       .traverse_(expectFault(_, FaultCode.Forbidden))
+    // Decided before the room is looked at: an absent room and a malformed room id alike.
+    _ <- List(world.archive(AlicePerson, true, room = "nowhere"), world.archive(AlicePerson, true, room = "Bad Room"), world.archive(RootToken, true, room = "nowhere"))
+      .traverse_(expectFault(_, FaultCode.Forbidden))
     _ <- expectFault(world.archive(Root, true, room = "nowhere"), FaultCode.NotFound)
     _ <- expectFault(world.archive(Root, true, room = "Bad Room"), FaultCode.Invalid)
     roster <- world.service.roster(Root, MainRoom)
@@ -95,6 +98,33 @@ trait ArchiveContract { self: ContractBase =>
     _ = assertEquals(replay, posted.copy(replayed = true))
   } yield () }
 
+  check("in an archived room a caller without a participant record of its own is forbidden, as in a room that does not exist; one with a record replays first, then conflict") { world => for {
+    _ <- world.attach(Alice, "pi:a1", "api")
+    _ <- world.attach(Carol, "pi:c1", "worker")
+    _ <- world.join(AlicePerson)
+    posted <- world.post(Alice, "pi:a1", "stored", requestId = "post-1")
+    _ <- world.archive(Root, true)
+    unknownRoom <- expectFault(world.post(Bob, "pi:b1", "nowhere", room = "nowhere"), FaultCode.Forbidden)
+    unknownPerson <- expectFault(world.say(BobPerson, "nowhere", room = "nowhere"), FaultCode.Forbidden)
+    // No record for that session key or that person: another session of a member account, another account, a member
+    // account without a person.
+    posts <- List(world.post(Alice, "pi:a2", "another session"), world.post(Bob, "pi:b1", "another account"))
+      .traverse(expectFault(_, FaultCode.Forbidden))
+    pulls <- List(world.pull(Alice, "pi:a2", after = 0), world.pull(Bob, "pi:b1", after = 0)).traverse(expectFault(_, FaultCode.Forbidden))
+    says <- List(world.say(BobPerson, "another account"), world.say(CarolPerson, "no person")).traverse(expectFault(_, FaultCode.Forbidden))
+    marks <- List(world.service.markRead(BobPerson, MarkRead(MainRoom, 1)), world.service.markRead(CarolPerson, MarkRead(MainRoom, 1)))
+      .traverse(expectFault(_, FaultCode.Forbidden))
+    _ = assertEquals((posts ++ pulls).map(_.message).distinct, List(unknownRoom.message))
+    _ = assertEquals((says ++ marks).map(_.message).distinct, List(unknownPerson.message))
+    // A record of its own, ended by the archive: the replay comes first, a new message is conflict.
+    replay <- world.post(Alice, "pi:a1", "stored", requestId = "post-1")
+    _ = assertEquals(replay, posted.copy(replayed = true))
+    refused <- List(world.post(Alice, "pi:a1", "new").void, world.say(AlicePerson, "new").void).traverse(expectFault(_, FaultCode.Conflict))
+    _ = assertEquals(refused.map(_.message).distinct, List(Archived))
+    stored <- world.all()
+    _ = assertEquals(stored.map(_.seq), Vector(1, 2))
+  } yield () }
+
   check("a sender removed by an administrator after its post committed gets the stored result on retry, and nothing new") { world => for {
     _ <- world.attach(Alice, "pi:a1", "api")
     _ <- world.attach(Bob, "pi:b1", "reviewer")
@@ -138,6 +168,22 @@ trait ArchiveContract { self: ContractBase =>
     _ = assertEquals((joined.participant.presence, joined.participant.participant.state), (Presence.Away, ParticipantState.Active))
     lines <- world.moderated
     _ = assertEquals(lines, Vector(s"moderation action=archive account=root room=$MainRoom", s"moderation action=unarchive account=root room=$MainRoom"))
+  } yield () }
+
+  check("a person's read mark outlives the archive: no reading in the room list while archived, and a join after the reopening continues from it") { world => for {
+    _ <- world.attach(Alice, "pi:a1", "api")
+    _ <- world.join(BobPerson)
+    _ <- world.post(Alice, "pi:a1", "one")
+    _ <- world.post(Alice, "pi:a1", "two")
+    _ <- world.service.markRead(BobPerson, MarkRead(MainRoom, 1))
+    _ <- world.archive(Root, true)
+    archived <- world.entry(BobPerson)
+    _ = assertEquals((archived.member, archived.reading), (true, None))
+    _ <- world.archive(Root, false)
+    back <- world.join(BobPerson)
+    _ = assertEquals(back.readSeq, 1)
+    reading <- world.entry(BobPerson)
+    _ = assertEquals(reading.reading.map(r => (r.readSeq, r.unread, r.unreadDirect)), Some((1, 1, 0)))
   } yield () }
 
   check("archiving an archived room and unarchiving an open one change nothing and record no System message and no announcement; the calls are logged") { world => for {

@@ -1,7 +1,7 @@
 /**
  * Agent sessions with a bearer token: attach, post, pull, history, roster, detach. The pilot's cases, kept where
  * contract 0.2.0 kept the behaviour, the pilot's rules that 0.2.0 inherits (`blabber/README.md`), and rulings R1, R9,
- * R11 and R13.
+ * R11, R13 and R21.
  */
 import assert from "node:assert/strict";
 import { Accept } from "@ponygirls/blabber-api/blabber/api/Accept.js";
@@ -29,6 +29,7 @@ import {
 } from "./world.ts";
 
 const I32_MAX = 2 ** 31 - 1;
+const MS_PER_SECOND = 1_000;
 /** Longer than the about, topic and nick bounds of the pilot (`Syntax`). */
 const TEXT_BOUND = 200;
 const NICK_BOUND = 32;
@@ -356,6 +357,28 @@ export function agentCases(scenario: Scenario): void {
     assert.equal((await post(alice, room, [bob.handle], "are you there?", undefined)).recipients[0]?.outlook, Outlook.Away);
     await pullNow(bob, room, 0, 1, Activity.Idle);
     assert.equal(presenceOf(await rosterOf(alice.client, room), bob.handle), Presence.Online);
+  });
+
+  scenario("every timestamp has exactly three fraction digits, also at a whole second", ["clock"], async (world, room) => {
+    const clock = clockOf(world);
+    const alice = await agent(world, "first", room, "worker");
+    const created = Date.parse(alice.attached.room.createdAt);
+    await clock.advance((MS_PER_SECOND - (created % MS_PER_SECOND)) % MS_PER_SECOND);
+    const bob = await agent(world, "second", room, "reviewer");
+    const posted = await post(alice, room, [], "at a whole second", undefined);
+    const whole = posted.createdAt;
+    assert.ok(whole.endsWith(".000Z"), `a whole second keeps its three digits, got ${whole}`);
+    const atWhole = [
+      find(bob.attached.roster, bob.handle).lastSeenAt, ...(await pullNow(bob, room, bob.attached.cursor, 20, Activity.Idle)).messages.map((message) => message.createdAt),
+      ...(await newest(alice.client, room, 20)).messages.map((message) => message.createdAt), (await requireEntry(alice.client, room)).lastVisibleAt,
+    ];
+    assert.deepEqual(atWhole, [whole, whole, whole, whole]);
+    const all = [alice.attached.room.createdAt, ...(await rosterOf(alice.client, room)).map((participant) => participant.lastSeenAt)];
+    for (const stamp of all) assertTimestamp(stamp);
+    await clock.advance(10);
+    const later = await post(bob, room, [], "ten milliseconds later", undefined);
+    assert.equal(Date.parse(later.createdAt) - Date.parse(whole), 10);
+    assert.ok(later.createdAt.endsWith("0.010Z"), later.createdAt);
   });
 
   scenario("a session that accepts only its own account receives nothing from others, and they are told", [], async (world, room) => {

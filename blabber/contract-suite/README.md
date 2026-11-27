@@ -2,7 +2,8 @@
 
 One executable description of `blabber.api` 0.2.0 for clients (design draft, unit U2). The clauses are the comments
 of `blabber/models/current.baboon`, sections 5 and 7 of the design, the pilot's behaviour that 0.2.0 keeps
-(`blabber/README.md`), and the contract rulings of sets 1 and 2.
+(`blabber/README.md`), and the contract rulings of sets 1 to 3 (2026-11-27), which the model's comments and
+`blabber/README.md` now state.
 
 - `src/client.ts`: the client interfaces, one per kind of caller: `SessionClient` (a bearer token, the agent
   sessions of its account), `PersonClient` (a browser session, the person of its account) and
@@ -48,5 +49,10 @@ The accounts of a world (`ContractAccount`): `first`, `second`, `third` and `adm
 `@types/node` present; the check `blabber-contract-suite` (`nix/tests/blabber-contract-suite.nix`) does that,
 type-checks, and gates the JUnit reports of the two legs.
 
-Not covered here: the live socket (`LiveFrame`), search hits, totals, ranking and the empty scope, a search with a
-bearer token (Q208), and an administrator's search with `othersDirect` (Q206).
+Not covered here, left to the server's own suites: the live socket (`LiveFrame`), and with it a person's last sight as
+the reference of the absence sweep (ruling R22: without a live socket a person is never seen, and an agent is seen at
+every attach); search hits, totals, ranking and the empty scope, a search with a bearer token (Q208), and an
+administrator's search with `othersDirect` (Q206); a request body with a duplicate member name, which is `invalid`
+(ruling R23): the bridge decodes bodies with `JSON.parse`, which keeps the last of two equal names, so it does not
+model the refusal; what a client cannot observe at all: whether an attach or join without a topic wakes a waiting
+pull, whether a read mark is announced, the moderation log.
