@@ -854,6 +854,98 @@ for KEY in HAYSTACK_TOKEN MANURE_TOKEN_FILE; do
 done
 unset YOLO_VALIDATED_VARS
 
+# Registered tokens stay out of host-side children that do not need them and
+# out of process arguments. The probe sandbox records the environment of its
+# --write-base-profile call, a host-side child the launcher starts after the
+# credentials are resolved, apart from the composed secrets file.
+PROBE_DIR="$WORKDIR/token-probe"
+mkdir -p "$PROBE_DIR"
+printf '%s\n' \
+  "#!$_bash_path" \
+  "if [[ \"\${1:-}\" == --write-base-profile ]]; then env > '$PROBE_DIR/env'; printf '(version 1)\n'; exit 0; fi" \
+  "printf '%s\n' \"\$@\" > '$PROBE_DIR/argv'" \
+  'while [[ $# -gt 0 && "$1" != "--" ]]; do shift; done' \
+  '[[ "${1:-}" == "--" ]] && shift' \
+  'exec "$@"' > "$FAKE_BIN/probe-sandbox"
+chmod +x "$FAKE_BIN/probe-sandbox"
+run_token_probe() {
+  rm -f "$PROBE_DIR/argv" "$PROBE_DIR/env" "$PROBE_DIR/hook-env"
+  OUT="$(cd "$PROJECT_DIR" && HOME="$FAKE_HOME" PATH="$FAKE_BIN:$PATH" \
+    YOLO_SANDBOX_EXEC="$FAKE_BIN/probe-sandbox" bash "$SCRIPT" "$@" 2>&1)"
+  STATUS=$?
+}
+assert_file_lacks() {
+  local desc="$1" file="$2" needle="$3"
+  TESTS_RUN=$((TESTS_RUN + 1))
+  if [[ ! -f "$file" ]]; then
+    echo "FAIL: $desc -- $file was not written"
+    FAILURES=$((FAILURES + 1))
+  elif grep -qF -- "$needle" "$file"; then
+    echo "FAIL: $desc -- $file contains [$needle]"
+    FAILURES=$((FAILURES + 1))
+  fi
+}
+assert_absent() {
+  TESTS_RUN=$((TESTS_RUN + 1))
+  if [[ -e "$2" ]]; then
+    echo "FAIL: $1 -- $2 exists"
+    FAILURES=$((FAILURES + 1))
+  fi
+}
+OTHER_TOKEN="$(printf '%043d' 0 | tr 0 Q)"
+TOKEN_CHILD=(cmd bash -c 'printf "literal=%s\nfile=%s\n" "${MANURE_TOKEN:+set}" "${MANURE_TOKEN_FILE:-}"')
+
+# 1. An exported 'token' must not carry a file-backed token into a host child.
+export YOLO_VALIDATED_VARS="MANURE_TOKEN_FILE=$TOKEN_FILE"
+export token=caller-value
+run_token_probe "${TOKEN_CHILD[@]}"
+assert_zero "file-backed token launch with an exported 'token' succeeds" "$STATUS"
+assert_contains "file-backed token keeps file transport" "$OUT" $'literal=\nfile='"$TOKEN_FILE"
+assert_file_lacks "file-backed token stays out of a host child's environment" "$PROBE_DIR/env" "$TOKEN"
+unset token
+
+# 2. A consumed literal is not exported to host children: the policy probe and
+# a host pre-start hook.
+PROBE_HOOK="[{\"command\":\"env > '$PROBE_DIR/hook-env'\",\"tags\":[]}]"
+for KEY in HAYSTACK_TOKEN MANURE_TOKEN_FILE; do
+  BASE="${KEY%_FILE}"
+  export YOLO_VALIDATED_VARS="$KEY=$TOKEN_FILE"
+  export "$BASE=$OTHER_TOKEN"
+  YOLO_PREHOOKS_JSON="$PROBE_HOOK" run_token_probe pi
+  assert_zero "$BASE literal launch succeeds" "$STATUS"
+  assert_file_lacks "consumed $BASE is not exported to a host child" "$PROBE_DIR/env" "$OTHER_TOKEN"
+  assert_file_lacks "consumed $BASE is not exported to a host pre-start hook" "$PROBE_DIR/hook-env" "$OTHER_TOKEN"
+  unset "$BASE"
+done
+
+# 3. A registered token variable cannot be set through --env.
+for KEY in HAYSTACK_TOKEN MANURE_TOKEN_FILE; do
+  BASE="${KEY%_FILE}"
+  export YOLO_VALIDATED_VARS="$KEY=$TOKEN_FILE"
+  for ASSIGNMENT in "$BASE=$OTHER_TOKEN" "${BASE}_FILE=$TOKEN_FILE"; do
+    NAME="${ASSIGNMENT%%=*}"
+    run_token_probe --env "$ASSIGNMENT" "${TOKEN_CHILD[@]}"
+    assert_eq "--env $NAME is refused for registered $KEY" "1" "$STATUS"
+    assert_contains "--env $NAME refusal names the variable" "$OUT" "--env cannot set the registered token variable $NAME"
+    assert_not_contains "--env $NAME refusal shows no token" "$OUT" "$OTHER_TOKEN"
+    assert_absent "--env $NAME refusal starts no sandbox" "$PROBE_DIR/argv"
+  done
+done
+
+# 4. A token file that resolves into the Nix store is refused.
+FIXTURE_STORE="$WORKDIR/fixture-store"
+mkdir -p "$FIXTURE_STORE/fixture-token"
+printf '%s\n' "$TOKEN" > "$FIXTURE_STORE/fixture-token/token"
+ln -s "$FIXTURE_STORE/fixture-token/token" "$WORKDIR/store-link-token"
+for KEY in HAYSTACK_TOKEN MANURE_TOKEN_FILE; do
+  export YOLO_VALIDATED_VARS="$KEY=$WORKDIR/store-link-token"
+  NIX_STORE_DIR="$FIXTURE_STORE" run_token_probe "${TOKEN_CHILD[@]}"
+  assert_eq "$KEY file linked into the store is refused" "3" "$STATUS"
+  assert_contains "$KEY store refusal says why" "$OUT" "${KEY%_FILE}: token file resolves into the Nix store"
+  assert_absent "$KEY store refusal starts no sandbox" "$PROBE_DIR/argv"
+done
+unset YOLO_VALIDATED_VARS
+
 # ── summary ─────────────────────────────────────────────────────────────────
 # Specified: managed assets replace conflicting native assets only for named profiles.
 MANAGED_HOME="$WORKDIR/managed home"

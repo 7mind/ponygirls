@@ -828,6 +828,131 @@ assert_eq "failed composition removes private temporary file" "" "$LEFTOVER"
 unset HAYSTACK_TOKEN MANURE_TOKEN_FILE
 unset YOLO_VALIDATED_VARS
 
+# Registered tokens reach the sandbox only through the private composed files:
+# never the environment of a host-side process that does not need them, never
+# a process argument. The probe sandbox stands in for llm-sandbox, a host-side
+# child of the launcher; it records its arguments and its environment apart
+# from the composed file.
+PROBE_DIR="$WORKDIR/token-probe"
+mkdir -p "$PROBE_DIR"
+printf '%s\n' \
+  "#!$_bash_path" \
+  "printf '%s\n' \"\$@\" > '$PROBE_DIR/argv'" \
+  "env > '$PROBE_DIR/env'" \
+  > "$FAKE_BIN/probe-sandbox"
+chmod +x "$FAKE_BIN/probe-sandbox"
+run_probe_yolo() {
+  rm -f "$PROBE_DIR/argv" "$PROBE_DIR/env" "$PROBE_DIR/hook-env"
+  OUT="$(
+    cd "$PROJECT_DIR" &&
+      HOME="$FAKE_HOME" \
+      XDG_RUNTIME_DIR="$FAKE_XDG" \
+      YOLO_LLM_SANDBOX="$FAKE_BIN/probe-sandbox" \
+      YOLO_SANDBOX_ENTRYPOINT="$(command -v true)" \
+      YOLO_NIX_LD="$(command -v true)" \
+      YOLO_JQ="$(command -v jq)" \
+      YOLO_TASKSET="$(command -v taskset)" \
+      YOLO_CUSTOM_PROMPT="$SCRIPT_DIR/custom-prompt.sh" \
+      bash "$SCRIPT" "$@" 2>&1
+  )"
+  STATUS=$?
+}
+# assert_file_lacks DESC FILE NEEDLE: FILE was written and does not contain NEEDLE.
+assert_file_lacks() {
+  local desc="$1" file="$2" needle="$3"
+  TESTS_RUN=$((TESTS_RUN + 1))
+  if [[ ! -f "$file" ]]; then
+    echo "FAIL: $desc -- $file was not written"
+    FAILURES=$((FAILURES + 1))
+  elif grep -qF -- "$needle" "$file"; then
+    echo "FAIL: $desc -- $file contains [$needle]"
+    FAILURES=$((FAILURES + 1))
+  fi
+}
+# assert_absent DESC FILE: FILE was not written (the launch stopped before it).
+assert_absent() {
+  TESTS_RUN=$((TESTS_RUN + 1))
+  if [[ -e "$2" ]]; then
+    echo "FAIL: $1 -- $2 exists"
+    FAILURES=$((FAILURES + 1))
+  fi
+}
+# A second valid token, distinct from $TOKEN, so each source is identifiable.
+OTHER_TOKEN="$(printf '%043d' 0 | tr 0 Q)"
+unset HAYSTACK_TOKEN HAYSTACK_TOKEN_FILE MANURE_TOKEN MANURE_TOKEN_FILE
+
+# 1. An exported variable named like the launcher's scratch variable must not
+# carry a file-backed token into a host-side child.
+export YOLO_VALIDATED_VARS="MANURE_TOKEN_FILE=$TOKEN_FILE"
+export token=caller-value
+run_probe_yolo cmd true
+assert_eq "file-backed token launch with an exported 'token' succeeds" "0" "$STATUS"
+assert_file_lacks "file-backed token stays out of the sandbox wrapper's environment" "$PROBE_DIR/env" "$TOKEN"
+unset token
+
+# 2. A literal token consumed from the caller's environment is not exported to
+# host-side children: the sandbox wrapper and a host pre-start hook.
+PROBE_HOOK="[{\"command\":\"env > '$PROBE_DIR/hook-env'\",\"tags\":[]}]"
+for KEY in HAYSTACK_TOKEN MANURE_TOKEN_FILE; do
+  BASE="${KEY%_FILE}"
+  export YOLO_VALIDATED_VARS="$KEY=$TOKEN_FILE"
+  export "$BASE=$OTHER_TOKEN"
+  YOLO_PREHOOKS_JSON="$PROBE_HOOK" run_probe_yolo --profile foo pi
+  assert_eq "$BASE literal launch succeeds" "0" "$STATUS"
+  assert_file_lacks "consumed $BASE is not exported to the sandbox wrapper" "$PROBE_DIR/env" "$OTHER_TOKEN"
+  assert_file_lacks "consumed $BASE is not exported to a host pre-start hook" "$PROBE_DIR/hook-env" "$OTHER_TOKEN"
+  unset "$BASE"
+done
+
+# 3. A registered token variable cannot be set through --env: neither a literal
+# (process arguments, launch trace) nor a second file source.
+for KEY in HAYSTACK_TOKEN MANURE_TOKEN_FILE; do
+  BASE="${KEY%_FILE}"
+  export YOLO_VALIDATED_VARS="$KEY=$TOKEN_FILE"
+  for ASSIGNMENT in "$BASE=$OTHER_TOKEN" "${BASE}_FILE=$TOKEN_FILE"; do
+    NAME="${ASSIGNMENT%%=*}"
+    run_probe_yolo --env "$ASSIGNMENT" cmd true
+    assert_eq "--env $NAME is refused for registered $KEY" "2" "$STATUS"
+    assert_contains "--env $NAME refusal names the variable" "$OUT" "--env cannot set the registered token variable $NAME"
+    assert_not_contains "--env $NAME refusal shows no token" "$OUT" "$OTHER_TOKEN"
+    assert_absent "--env $NAME refusal starts no sandbox" "$PROBE_DIR/argv"
+  done
+done
+
+# 4. A token file is judged by where it leads: one that resolves into the Nix
+# store is refused, directly or through a symlink. NIX_STORE_DIR (Nix's own
+# store-location variable) points the check at a fixture store.
+FIXTURE_STORE="$WORKDIR/fixture-store"
+mkdir -p "$FIXTURE_STORE/fixture-token"
+printf '%s\n' "$TOKEN" > "$FIXTURE_STORE/fixture-token/token"
+ln -s "$FIXTURE_STORE/fixture-token/token" "$WORKDIR/store-link-token"
+for STORE_TOKEN in "$WORKDIR/store-link-token" "$FIXTURE_STORE/fixture-token/token"; do
+  for KEY in HAYSTACK_TOKEN MANURE_TOKEN_FILE; do
+    export YOLO_VALIDATED_VARS="$KEY=$STORE_TOKEN"
+    NIX_STORE_DIR="$FIXTURE_STORE" run_probe_yolo cmd true
+    assert_eq "$KEY file $STORE_TOKEN in the store is refused" "3" "$STATUS"
+    assert_contains "$KEY store refusal says why" "$OUT" "${KEY%_FILE}: token file resolves into the Nix store"
+    assert_not_contains "$KEY store refusal shows no token" "$OUT" "$TOKEN"
+    assert_absent "$KEY store refusal starts no sandbox" "$PROBE_DIR/argv"
+  done
+done
+# Without NIX_STORE_DIR the store is /nix/store: a link to a real store file
+# is refused for its location (before its content is read).
+REAL_STORE_FILE="$(realpath -- "$_bash_path")"
+assert_contains "fixture precondition: bash lives in /nix/store" "$REAL_STORE_FILE" "/nix/store/"
+ln -s "$REAL_STORE_FILE" "$WORKDIR/real-store-link"
+export YOLO_VALIDATED_VARS="MANURE_TOKEN_FILE=$WORKDIR/real-store-link"
+(
+  unset NIX_STORE_DIR
+  run_probe_yolo cmd true
+  printf '%s\n' "$STATUS" > "$PROBE_DIR/default-store-status"
+  printf '%s\n' "$OUT" > "$PROBE_DIR/default-store-out"
+)
+read -r DEFAULT_STORE_STATUS < "$PROBE_DIR/default-store-status"
+assert_eq "default store: link into /nix/store is refused" "3" "$DEFAULT_STORE_STATUS"
+assert_contains "default store: refusal names the store" "$(<"$PROBE_DIR/default-store-out")" "MANURE_TOKEN: token file resolves into the Nix store"
+unset YOLO_VALIDATED_VARS
+
 # Specified: managed home supplies named-profile assets, not auth/state.
 MANAGED_HOME="$WORKDIR/managed home"
 mkdir -p "$MANAGED_HOME/.claude" "$MANAGED_HOME/.codex" "$MANAGED_HOME/.pi/agent"
@@ -1228,6 +1353,78 @@ for _how in flag environment; do
   assert_eq "traced launch ($_how) ends with the final exec" \
     "+ T exec $_bash_path $E2E_TOOL" "$(tail -n 1 <<< "$E2E_TRACE")"
 done
+
+# Registered tokens end to end: the real llm-sandbox and entrypoint behind a
+# bwrap stand-in that also records its final binds (destination TAB source).
+# The tool reports which token variables it received and reads its token file
+# through those binds, so a file the sandbox would not see reads as unbound.
+TOKEN_E2E_BIN="$WORKDIR/token-e2e-bin"
+TOKEN_E2E_BINDS="$WORKDIR/token-e2e.binds"
+mkdir -p "$TOKEN_E2E_BIN"
+{
+  printf '%s\n' "#!$_bash_path" ": > '$TOKEN_E2E_BINDS'" 'args=("$@")'
+  printf '%s\n' 'for ((i = 0; i < ${#args[@]}; i++)); do'
+  printf '%s\n' '  case "${args[i]}" in'
+  printf '%s\n' "    --bind|--ro-bind|--dev-bind) printf '%s\t%s\n' \"\${args[i + 2]}\" \"\${args[i + 1]}\" >> '$TOKEN_E2E_BINDS'; i=\$((i + 2)) ;;"
+  printf '%s\n' '    --setenv|--symlink) i=$((i + 2)) ;;'
+  printf '%s\n' '    --dir|--dev|--proc|--tmpfs) i=$((i + 1)) ;;'
+  printf '%s\n' '  esac'
+  printf '%s\n' 'done'
+  printf '%s\n' "exec '$E2E_BIN/bwrap' \"\$@\""
+} > "$TOKEN_E2E_BIN/bwrap"
+chmod +x "$TOKEN_E2E_BIN/bwrap"
+TOKEN_E2E_TOOL="$WORKDIR/token-e2e-tool.sh"
+{
+  printf '%s\n' 'printf "literal=%s\n" "${MANURE_TOKEN:+set}"'
+  printf '%s\n' 'f="${MANURE_TOKEN_FILE-}"; best=; src='
+  printf '%s\n' 'while IFS=$'"'"'\t'"'"' read -r dest source; do'
+  printf '%s\n' '  if [[ -n "$f" && ( "$f" == "$dest" || "$f" == "$dest"/* ) && ${#dest} -gt ${#best} ]]; then best="$dest"; src="$source"; fi'
+  printf '%s\n' "done < '$TOKEN_E2E_BINDS'"
+  printf '%s\n' 'if [[ -n "$best" ]]; then printf "bound=%s\n" "$(cat -- "$src${f#"$best"}")"; else printf "bound=none\n"; fi'
+} > "$TOKEN_E2E_TOOL"
+# run_token_e2e STDERR_FILE [yolo flags...]
+run_token_e2e() {
+  local stderr_file="$1"
+  shift
+  cd "$PROJECT_DIR" &&
+    HOME="$FAKE_HOME" \
+    XDG_RUNTIME_DIR="$FAKE_XDG" \
+    PATH="$TOKEN_E2E_BIN:$E2E_BIN:$PATH" \
+    YOLO_LLM_SANDBOX="$E2E_BIN/llm-sandbox" \
+    YOLO_SANDBOX_ENTRYPOINT="$E2E_BIN/entrypoint" \
+    YOLO_NIX_LD="$(command -v true)" \
+    YOLO_JQ="$(command -v jq)" \
+    YOLO_TASKSET="$(command -v taskset)" \
+    YOLO_CUSTOM_PROMPT="$SCRIPT_DIR/custom-prompt.sh" \
+    bash "$SCRIPT" "$@" cmd "$_bash_path" "$TOKEN_E2E_TOOL" 2> "$stderr_file"
+}
+unset HAYSTACK_TOKEN HAYSTACK_TOKEN_FILE MANURE_TOKEN MANURE_TOKEN_FILE
+
+# A registered file token reaches the sandbox as a readable file.
+export YOLO_VALIDATED_VARS="MANURE_TOKEN_FILE=$TOKEN_FILE"
+OUT="$(run_token_e2e "$WORKDIR/token-e2e.err")"
+assert_eq "file token launch succeeds end to end" "0" "$?"
+assert_eq "file token is bound and readable in the sandbox" $'literal=\nbound='"$TOKEN" "$OUT"
+
+# 3. --env with a literal for a file-registered token: before the fix the tool
+# got both variables and the literal was in the arguments and the trace.
+OUT="$(run_token_e2e "$WORKDIR/token-e2e.err" --trace --env "MANURE_TOKEN=$OTHER_TOKEN")"
+assert_eq "--env MANURE_TOKEN is refused end to end" "2" "$?"
+assert_eq "--env MANURE_TOKEN refusal runs no tool" "" "$OUT"
+assert_file_lacks "--env MANURE_TOKEN never reaches the launch trace" "$WORKDIR/token-e2e.err" "$OTHER_TOKEN"
+
+# 5. A token file under /nix but outside the store (here the lexical alias
+# /nix/../<path>, which llm-sandbox's --ro filter treats as already bound) is
+# delivered, not silently dropped.
+NIX_ALIAS_TOKEN="/nix/..$TOKEN_FILE"
+export YOLO_VALIDATED_VARS="MANURE_TOKEN_FILE=$NIX_ALIAS_TOKEN"
+OUT="$(run_token_e2e "$WORKDIR/token-e2e.err")"
+assert_eq "token file under /nix outside the store launches" "0" "$?"
+assert_eq "token file under /nix outside the store is bound and readable" $'literal=\nbound='"$TOKEN" "$OUT"
+unset YOLO_VALIDATED_VARS
+LEFTOVER="$(find "$FAKE_XDG" -maxdepth 1 \( -name 'yolo-secrets.*' -o -name 'yolo-tokens.*' \) -print)"
+assert_eq "leftover search runs" "0" "$?"
+assert_eq "token launches leave no composed credential behind" "" "$LEFTOVER"
 
 if [[ $FAILURES -ne 0 ]]; then
   echo "$FAILURES of $TESTS_RUN tests failed"

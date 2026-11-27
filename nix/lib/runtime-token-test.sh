@@ -38,5 +38,16 @@ for name in HAYSTACK_TOKEN MANURE_TOKEN; do
     reject bash "$helper" "$name" "$work/bad"
   done
   reject env "$name=" "${name}_FILE=$work/bad" bash "$helper" "$name" "$work/raw"
+  # A token file is judged by where it leads: none inside the Nix store.
+  mkdir -p "$work/store/item"
+  cp "$work/lf" "$work/store/item/token"
+  ln -sfn "$work/store/item/token" "$work/store-link"
+  for store_file in "$work/store-link" "$work/store/item/token"; do
+    reject env NIX_STORE_DIR="$work/store" bash "$helper" "$name" "$store_file"
+    if ! grep -q "^runtime-token: $name: token file resolves into the Nix store$" "$work/err"; then
+      echo "store refusal of $store_file lacks its reason" >&2
+      exit 1
+    fi
+  done
 done
 echo 'runtime-token tests passed'
