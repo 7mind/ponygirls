@@ -38,20 +38,29 @@
 #   YOLO_TMUX                - absolute path to host tmux (broker invokes this with fixed argv)
 #   YOLO_TRACE               - 1 prints the launch trace, like --trace (caller's environment)
 
+# Shell tracing and allexport, set or inherited, are suspended around every
+# statement that expands a credential (capture, resolution, composition) and
+# restored afterwards, so neither a trace line nor an exported scratch
+# variable can carry one. Sections do not nest.
+_yolo_saved_shell_options=""
+credential_section() { { _yolo_saved_shell_options="$-"; set +x +a; } 2>/dev/null; }
+end_credential_section() {
+  { [[ "$_yolo_saved_shell_options" != *a* ]] || set -a; [[ "$_yolo_saved_shell_options" != *x* ]] || set -x; } 2>/dev/null
+}
+
 # Registered runtime tokens (YOLO_VALIDATED_VARS, one KEY=fallback-file line
-# each; KEY is NAME_TOKEN or NAME_TOKEN_FILE). Shell tracing stays off for the
-# whole launch, also when it was inherited, and before anything else runs the
+# each; KEY is NAME_TOKEN or NAME_TOKEN_FILE). Before anything else runs, the
 # caller's NAME_TOKEN and NAME_TOKEN_FILE of every registration are captured
 # into arrays (bash never exports an array) and removed from the launcher's
 # environment, so no host-side child of the launcher sees them. Two
 # registrations of one base name are refused.
-{ [[ -z "${YOLO_VALIDATED_VARS:-}" ]] || set +x; } 2>/dev/null
 TOKEN_NAMES=()
 TOKEN_KEYS=()
 TOKEN_FALLBACKS=()
 TOKEN_LITERALS=()
 TOKEN_FILES=()
 capture_registered_tokens() {
+  credential_section
   local +x line key base partner i
   while IFS= read -r line; do
     [[ -n "$line" ]] || continue
@@ -77,6 +86,7 @@ capture_registered_tokens() {
   for base in "${TOKEN_NAMES[@]}"; do
     unset "$base" "${base}_FILE"
   done
+  end_credential_section
 }
 capture_registered_tokens
 
@@ -295,6 +305,9 @@ add_adhoc_remap() {
   ADHOC_BIND_ARGS+=("$_flag" "$_src_real,$_dst")
 }
 
+# With tokens registered, an argument may carry one (it is refused below):
+# the flags are parsed untraced.
+[[ ${#TOKEN_NAMES[@]} -eq 0 ]] || credential_section
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --profile|-p)
@@ -371,6 +384,7 @@ while [[ $# -gt 0 ]]; do
     *) break ;;
   esac
 done
+[[ ${#TOKEN_NAMES[@]} -eq 0 ]] || end_credential_section
 
 # True if TAG is in the --disable set.
 is_disabled() {
@@ -634,20 +648,19 @@ case "$1" in
   *) usage_error "unknown command '$1' (expected claude, codex, pi, shell or cmd)" ;;
 esac
 
-# Registered runtime tokens captured at the start are resolved here, in every
-# mode (--cowboy-ride included). A registered name and its _FILE partner reach
-# the sandbox only this way: --env, sessionVariables (YOLO_SESSION_VARS) and
-# secretSessionVariables (YOLO_SECRET_VARS) cannot set them. Each
-# registration's resolver, the runtime-token helper, receives only that
-# registration's own sources. Results wait in arrays: the exact bytes of a
-# token file for a file-mode key (staged as a private copy below), the token
-# for a literal-mode key.
+# Registered runtime tokens captured at the start: their sources are checked
+# here, early and in every mode (--cowboy-ride included); the token files are
+# read after the host pre-start hooks (one may create them), just before the
+# credentials are composed. A registered name and its _FILE partner reach the
+# sandbox only this way: --env, sessionVariables (YOLO_SESSION_VARS) and
+# secretSessionVariables (YOLO_SECRET_VARS) cannot set them.
 TOKEN_SANDBOX_VARS=()
 TOKEN_VALUES=()
 TOKEN_COPY_DIR=""
 SANDBOX_TOKENS_PATH="/run/yolo-tokens"
-resolve_registered_tokens() {
-  local +x i j name channel line helper selected
+check_registered_token_sources() {
+  credential_section
+  local +x i j name channel line
   for i in "${!TOKEN_NAMES[@]}"; do
     for name in "${TOKEN_NAMES[i]}" "${TOKEN_NAMES[i]}_FILE"; do
       for ((j = 1; j < ${#ENV_ARGS[@]}; j += 2)); do
@@ -665,6 +678,16 @@ resolve_registered_tokens() {
       done
     done
   done
+  end_credential_section
+}
+check_registered_token_sources
+
+# Each registration's resolver, the runtime-token helper, receives only that
+# registration's own sources. Results wait in arrays: the exact bytes of a
+# token file for a file-mode key (staged as a private copy), the token for a
+# literal-mode key. Called inside the composition's credential section.
+resolve_registered_tokens() {
+  local +x i helper selected
   helper="${YOLO_RUNTIME_TOKEN_HELPER:-$(dirname "${BASH_SOURCE[0]}")/../../lib/runtime-token.sh}"
   for i in "${!TOKEN_NAMES[@]}"; do
     # The sentinel keeps a final newline of the token file.
@@ -692,7 +715,6 @@ resolve_registered_tokens() {
   done
   unset TOKEN_LITERALS TOKEN_FILES
 }
-resolve_registered_tokens
 
 # Fail-safe: refuse to run with the working directory equal to $HOME. BASE_ARGS
 # binds $PWD read-write into the sandbox, so launching from the home directory
@@ -1140,41 +1162,15 @@ fi
 #      verbatim and never re-parsed by the shell (no escaping needed),
 # so the vars reach EVERY harness's env (claude/codex/pi/shell/cmd) without ever
 # touching argv. The composed file lives in tmpfs and is removed on exit.
-# Values are single-line (API tokens); a value cannot contain a newline.
-SECRET_FILE_ARGS=()
-SECRET_TMPFILE=""
-SANDBOX_SECRETS_PATH="/run/yolo-secrets.env"
+# Values are single-line (API tokens); a value with a newline is refused.
+# The file is composed together with the registered tokens after the host
+# pre-start hooks (compose_credentials below).
 sandbox_owns_tmux_environment() {
   case "$1" in
     TMUX|TMUX_PANE|YOLO_CLIPBOARD_SOCK|SMIND_TMUX_COMMAND|SMIND_SANDBOXED) return 0 ;;
     *) return 1 ;;
   esac
 }
-if [[ -n "${YOLO_SECRET_VARS:-}" ]]; then
-  SECRET_TMPFILE="$(mktemp "${XDG_RUNTIME_DIR:-/tmp}/yolo-secrets.XXXXXX")"
-  _have_secret=0
-  while IFS= read -r _line; do
-    [[ -z "$_line" ]] && continue
-    _name="${_line%%=*}"
-    sandbox_owns_tmux_environment "$_name" && continue
-    _path="${_line#*=}"
-    if [[ -r "$_path" ]]; then
-      # cat strips the trailing newline (API tokens are single-line). No quoting:
-      # the in-sandbox prelude re-exports the value verbatim, never re-parsing it.
-      printf '%s=%s\n' "$_name" "$(cat "$_path")" >> "$SECRET_TMPFILE"
-      _have_secret=1
-    else
-      echo "warning: secret for $_name not readable at $_path; skipping" >&2
-    fi
-  done <<< "$YOLO_SECRET_VARS"
-  if [[ $_have_secret -eq 1 ]]; then
-    SECRET_FILE_ARGS+=(--ro-bind "$SECRET_TMPFILE,$SANDBOX_SECRETS_PATH")
-    SECRET_FILE_ARGS+=(--env "YOLO_SECRETS_FILE=$SANDBOX_SECRETS_PATH")
-  else
-    rm -f "$SECRET_TMPFILE"
-    SECRET_TMPFILE=""
-  fi
-fi
 # Sandbox pre-start hooks (smind.hm.dev.llm.yolo.hooks.pre-start.sandbox ->
 # YOLO_SANDBOX_HOOKS_JSON), agent subcommands only. Drop --disable'd tags on the
 # host, compose the surviving commands into one script, bind it, and point the
@@ -1356,7 +1352,6 @@ BASE_ARGS=(
   "${DEV_ARGS[@]}"
   "${AUDIO_ARGS[@]}"
   "${DISPLAY_ARGS[@]}"
-  "${SECRET_FILE_ARGS[@]}"
   "${SANDBOX_HOOK_ARGS[@]}"
   "${SSH_CONFIG_ARGS[@]}"
   --ro "${HOME}/.config/git"
@@ -1386,54 +1381,6 @@ fi
 
 fi
 
-# Registered tokens, resolved above, become private files in both modes: a
-# literal-mode token is a line of the composed file; a file-mode token is a
-# private copy of exactly the validated bytes, so the sandbox reads what was
-# checked and no host path is handed over by its name (wherever it lies, /nix
-# included). Every creation and write is checked: a failure names the
-# variable and stops the launch before any tool starts, and the EXIT trap
-# removes what exists. The sandbox reads them at fixed paths below /run; a
-# cowboy ride shares the host's filesystem and reads them where they are.
-stage_failure() {
-  echo "yolo: $1: cannot stage the credential ($2)" >&2
-  exit 3
-}
-stage_registered_tokens() {
-  local +x i var tokens_path
-  [[ ${#TOKEN_SANDBOX_VARS[@]} -gt 0 ]] || return 0
-  if [[ -z "$SECRET_TMPFILE" ]]; then
-    SECRET_TMPFILE="$(mktemp "${XDG_RUNTIME_DIR:-/tmp}/yolo-secrets.XXXXXX")" ||
-      stage_failure "${TOKEN_SANDBOX_VARS[0]}" 'the composed credential file cannot be created'
-  fi
-  for i in "${!TOKEN_SANDBOX_VARS[@]}"; do
-    var="${TOKEN_SANDBOX_VARS[i]}"
-    if [[ "$var" == *_FILE ]]; then
-      if [[ -z "$TOKEN_COPY_DIR" ]]; then
-        TOKEN_COPY_DIR="$(mktemp -d "${XDG_RUNTIME_DIR:-/tmp}/yolo-tokens.XXXXXX")" ||
-          stage_failure "$var" 'the private token directory cannot be created'
-      fi
-      (umask 077 && printf '%s' "${TOKEN_VALUES[i]}" > "$TOKEN_COPY_DIR/${var%_FILE}") ||
-        stage_failure "$var" 'the private copy cannot be written'
-      tokens_path="$SANDBOX_TOKENS_PATH"
-      [[ $COWBOY_RIDE -eq 1 ]] && tokens_path="$TOKEN_COPY_DIR"
-      printf '%s=%s\n' "$var" "$tokens_path/${var%_FILE}" >> "$SECRET_TMPFILE" ||
-        stage_failure "$var" 'the composed credential file cannot be written'
-    else
-      printf '%s=%s\n' "$var" "${TOKEN_VALUES[i]}" >> "$SECRET_TMPFILE" ||
-        stage_failure "$var" 'the composed credential file cannot be written'
-    fi
-  done
-  if [[ $COWBOY_RIDE -eq 1 ]]; then
-    BASE_ARGS+=(--env "YOLO_SECRETS_FILE=$SECRET_TMPFILE")
-  else
-    if [[ ${#SECRET_FILE_ARGS[@]} -eq 0 ]]; then
-      BASE_ARGS+=(--ro-bind "$SECRET_TMPFILE,$SANDBOX_SECRETS_PATH" --env "YOLO_SECRETS_FILE=$SANDBOX_SECRETS_PATH")
-    fi
-    [[ -z "$TOKEN_COPY_DIR" ]] || BASE_ARGS+=(--ro-bind "$TOKEN_COPY_DIR,$SANDBOX_TOKENS_PATH")
-  fi
-  unset TOKEN_VALUES
-}
-stage_registered_tokens
 
 EXTRA_ARGS=()
 EXEC_CMD=()
@@ -1545,7 +1492,7 @@ fi
 add_pi_binds() {
   # Provider + web-search API-key secrets reach pi (and every harness) via the
   # composed secrets file sourced inside the sandbox — see the YOLO_SECRET_VARS
-  # handling / SECRET_FILE_ARGS near BASE_ARGS, not a per-secret bind here.
+  # handling in compose_credentials, not a per-secret bind here.
   # pi-search-hub config is HM-managed (declarative) under
   # ~/.pi/agent/extensions/search.json, shared read-only with the rest of
   # agent/extensions below — no separate writable mount needed.
@@ -1668,6 +1615,101 @@ case "$SUBCMD" in
   claude|codex|pi) run_prestart_hooks ;;
 esac
 
+# Credentials are composed after the host pre-start hooks, in both modes:
+# secretSessionVariables (ordinary mode only) and the registered tokens as
+# lines of one private environment file, a file-mode token as a private copy
+# of exactly the validated bytes, so the sandbox reads what was checked and no
+# host path is handed over by its name (wherever it lies, /nix included).
+# Every creation and write is checked before any handoff is recorded; a
+# failure names the variable and stops the launch before any tool starts, and
+# the EXIT trap removes what exists. The handoff (CREDENTIAL_ARGS) follows
+# every other bind, so no later bind covers it. The sandbox reads the files at
+# fixed paths below /run; a cowboy ride shares the host's filesystem and reads
+# them where they are.
+CREDENTIAL_ARGS=()
+SANDBOX_SECRETS_PATH="/run/yolo-secrets.env"
+_yolo_staging_checked=0
+stage_failure() {
+  echo "yolo: $1: cannot stage the credential ($2)" >&2
+  exit 3
+}
+# check_staging_directory NAME: the staging directory can be carried by a
+# bind specification (no comma).
+check_staging_directory() {
+  local +x dir="${XDG_RUNTIME_DIR:-/tmp}"
+  [[ $_yolo_staging_checked -eq 0 ]] || return 0
+  if [[ $COWBOY_RIDE -eq 0 && "$dir" == *,* ]]; then
+    stage_failure "$1" "the staging directory '$dir' contains a comma, which a bind specification cannot carry"
+  fi
+  _yolo_staging_checked=1
+}
+# secret_line NAME VALUE: append NAME=VALUE to the composed file.
+secret_line() {
+  if [[ -z "$SECRET_TMPFILE" ]]; then
+    check_staging_directory "$1"
+    SECRET_TMPFILE="$(mktemp "${XDG_RUNTIME_DIR:-/tmp}/yolo-secrets.XXXXXX")" ||
+      stage_failure "$1" 'the composed credential file cannot be created'
+  fi
+  printf '%s=%s\n' "$1" "$2" >> "$SECRET_TMPFILE" ||
+    stage_failure "$1" 'the composed credential file cannot be written'
+}
+compose_credentials() {
+  credential_section
+  local +x line name path value i var tokens_path
+  resolve_registered_tokens
+  if [[ $COWBOY_RIDE -eq 0 && -n "${YOLO_SECRET_VARS:-}" ]]; then
+    while IFS= read -r line; do
+      [[ -z "$line" ]] && continue
+      name="${line%%=*}"
+      sandbox_owns_tmux_environment "$name" && continue
+      path="${line#*=}"
+      if [[ -r "$path" ]]; then
+        # cat strips the trailing newline (API tokens are single-line). No quoting:
+        # the in-sandbox prelude re-exports the value verbatim, never re-parsing it.
+        value="$(cat "$path")" || stage_failure "$name" 'the secret file cannot be read'
+        if [[ "$value" == *$'\n'* ]]; then
+          echo "yolo: $name: a secret value cannot contain a newline" >&2
+          exit 3
+        fi
+        secret_line "$name" "$value"
+      else
+        echo "warning: secret for $name not readable at $path; skipping" >&2
+      fi
+    done <<< "$YOLO_SECRET_VARS"
+  fi
+  for i in "${!TOKEN_SANDBOX_VARS[@]}"; do
+    var="${TOKEN_SANDBOX_VARS[i]}"
+    if [[ "$var" == *_FILE ]]; then
+      if [[ -z "$TOKEN_COPY_DIR" ]]; then
+        check_staging_directory "$var"
+        TOKEN_COPY_DIR="$(mktemp -d "${XDG_RUNTIME_DIR:-/tmp}/yolo-tokens.XXXXXX")" ||
+          stage_failure "$var" 'the private token directory cannot be created'
+      fi
+      (umask 077 && printf '%s' "${TOKEN_VALUES[i]}" > "$TOKEN_COPY_DIR/${var%_FILE}") ||
+        stage_failure "$var" 'the private copy cannot be written'
+      tokens_path="$SANDBOX_TOKENS_PATH"
+      [[ $COWBOY_RIDE -eq 1 ]] && tokens_path="$TOKEN_COPY_DIR"
+      secret_line "$var" "$tokens_path/${var%_FILE}"
+    else
+      secret_line "$var" "${TOKEN_VALUES[i]}"
+    fi
+  done
+  unset TOKEN_VALUES
+  if [[ -n "$SECRET_TMPFILE" ]]; then
+    if [[ $COWBOY_RIDE -eq 1 ]]; then
+      CREDENTIAL_ARGS+=(--env "YOLO_SECRETS_FILE=$SECRET_TMPFILE")
+      # The cowboy sandbox inherits this environment, and the entrypoint loads
+      # the credentials there: an exported SHELLOPTS must not carry tracing in.
+      export -n SHELLOPTS
+    else
+      CREDENTIAL_ARGS+=(--ro-bind "$SECRET_TMPFILE,$SANDBOX_SECRETS_PATH" --env "YOLO_SECRETS_FILE=$SANDBOX_SECRETS_PATH")
+    fi
+  fi
+  [[ -z "$TOKEN_COPY_DIR" || $COWBOY_RIDE -eq 1 ]] || CREDENTIAL_ARGS+=(--ro-bind "$TOKEN_COPY_DIR,$SANDBOX_TOKENS_PATH")
+  end_credential_section
+}
+compose_credentials
+
 case "$SUBCMD" in
   claude)
     add_all_agent_binds
@@ -1757,6 +1799,47 @@ if [[ $TRACE -eq 1 ]]; then
   ENTRYPOINT_TRACE_ARGS=(--env "YOLO_SANDBOX_TRACE=1")
 fi
 
+# Before the launch: every staged credential still exists (llm-sandbox skips a
+# bind whose source is missing), and in the ordinary mode no staged credential
+# lies inside a directory the sandbox can write, where the read-only copy
+# would have a writable alias.
+check_staged_credentials() {
+  local +x i var arg source real_source staging
+  if [[ -n "$SECRET_TMPFILE" && ! -f "$SECRET_TMPFILE" ]]; then
+    echo "yolo: the composed credential file is missing: $SECRET_TMPFILE" >&2
+    exit 3
+  fi
+  for i in "${!TOKEN_SANDBOX_VARS[@]}"; do
+    var="${TOKEN_SANDBOX_VARS[i]}"
+    if [[ "$var" == *_FILE && ! -f "$TOKEN_COPY_DIR/${var%_FILE}" ]]; then
+      echo "yolo: $var: the staged credential is missing" >&2
+      exit 3
+    fi
+  done
+  [[ $COWBOY_RIDE -eq 0 && ( -n "$SECRET_TMPFILE" || -n "$TOKEN_COPY_DIR" ) ]] || return 0
+  staging="$(realpath -- "${XDG_RUNTIME_DIR:-/tmp}")" || {
+    echo "yolo: the credential staging directory cannot be resolved" >&2
+    exit 3
+  }
+  set -- "${BASE_ARGS[@]}" "${EXTRA_ARGS[@]}" "${EXTRA_PATH_ARGS[@]}" "${ADHOC_BIND_ARGS[@]}"
+  while [[ $# -gt 0 ]]; do
+    arg="$1"
+    case "$arg" in
+      --rw) source="$2"; shift 2 ;;
+      --bind|--dev-bind) source="${2%%,*}"; shift 2 ;;
+      --ro|--ro-bind|--env|--confine-socket) shift 2; continue ;;
+      *) shift; continue ;;
+    esac
+    [[ -e "$source" ]] || continue
+    real_source="$(realpath -- "$source")" || continue
+    if [[ "$staging" == "$real_source" || "$staging" == "$real_source"/* || "$real_source" == / ]]; then
+      echo "yolo: the credential staging directory ${XDG_RUNTIME_DIR:-/tmp} lies inside $source, which the sandbox can write; set XDG_RUNTIME_DIR to a private directory outside it" >&2
+      exit 3
+    fi
+  done
+}
+check_staged_credentials
+
 # The sandbox clears inherited variables, including YOLO_* orchestration
 # settings. Stash the two paths needed for the final exec.
 _yolo_sandbox="$YOLO_LLM_SANDBOX"
@@ -1794,6 +1877,7 @@ if [[ -n "$SECRET_TMPFILE" || -n "$TOKEN_COPY_DIR" || -n "$SANDBOX_HOOKS_TMPFILE
       "${EXTRA_ARGS[@]}" \
       "${EXTRA_PATH_ARGS[@]}" \
       "${ADHOC_BIND_ARGS[@]}" \
+      "${CREDENTIAL_ARGS[@]}" \
       -- "$_yolo_entrypoint" "${EXEC_CMD[@]}" <&0 &
   else
     "$_yolo_sandbox" \
@@ -1801,6 +1885,7 @@ if [[ -n "$SECRET_TMPFILE" || -n "$TOKEN_COPY_DIR" || -n "$SANDBOX_HOOKS_TMPFILE
       "${EXTRA_ARGS[@]}" \
       "${EXTRA_PATH_ARGS[@]}" \
       "${ADHOC_BIND_ARGS[@]}" \
+      "${CREDENTIAL_ARGS[@]}" \
       -- "${EXEC_CMD[@]}" <&0 &
   fi
   _yolo_sandbox_pid=$!
@@ -1813,4 +1898,5 @@ exec "$_yolo_sandbox" \
   "${EXTRA_ARGS[@]}" \
   "${EXTRA_PATH_ARGS[@]}" \
   "${ADHOC_BIND_ARGS[@]}" \
+  "${CREDENTIAL_ARGS[@]}" \
   -- "${EXEC_CMD[@]}"

@@ -8,20 +8,30 @@
 #   YOLO_SANDBOX_ENTRYPOINT - shared secret/hook-loading child entrypoint
 #   YOLO_SQLITE       - path to sqlite3 (only needed by --copy-sessions codex:…)
 
+# Shell tracing and allexport, set or inherited, are suspended around every
+# statement that expands a credential (capture, flag parsing with tokens
+# registered, resolution, composition) and restored afterwards, so neither a
+# trace line nor an exported scratch variable can carry one. Sections do not
+# nest.
+_yolo_saved_shell_options=""
+credential_section() { { _yolo_saved_shell_options="$-"; set +x +a; } 2>/dev/null; }
+end_credential_section() {
+  { [[ "$_yolo_saved_shell_options" != *a* ]] || set -a; [[ "$_yolo_saved_shell_options" != *x* ]] || set -x; } 2>/dev/null
+}
+
 # Registered runtime tokens (YOLO_VALIDATED_VARS, one KEY=fallback-file line
-# each; KEY is NAME_TOKEN or NAME_TOKEN_FILE). Shell tracing stays off for the
-# whole launch, also when it was inherited, and before anything else runs the
+# each; KEY is NAME_TOKEN or NAME_TOKEN_FILE). Before anything else runs, the
 # caller's NAME_TOKEN and NAME_TOKEN_FILE of every registration are captured
 # into arrays (bash never exports an array) and removed from the launcher's
 # environment, so no host-side child of the launcher sees them. Two
 # registrations of one base name are refused.
-{ [[ -z "${YOLO_VALIDATED_VARS:-}" ]] || set +x; } 2>/dev/null
 TOKEN_NAMES=()
 TOKEN_KEYS=()
 TOKEN_FALLBACKS=()
 TOKEN_LITERALS=()
 TOKEN_FILES=()
 capture_registered_tokens() {
+  credential_section
   local +x line key base partner i
   while IFS= read -r line; do
     [[ -n "$line" ]] || continue
@@ -47,6 +57,7 @@ capture_registered_tokens() {
   for base in "${TOKEN_NAMES[@]}"; do
     unset "$base" "${base}_FILE"
   done
+  end_credential_section
 }
 capture_registered_tokens
 
@@ -210,6 +221,9 @@ if [[ -n "${YOLO_EXTRA_RW_PATHS:-}" ]]; then
   done <<< "$YOLO_EXTRA_RW_PATHS"
 fi
 
+# With tokens registered, an argument may carry one (it is refused below):
+# the flags are parsed untraced.
+[[ ${#TOKEN_NAMES[@]} -eq 0 ]] || credential_section
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --profile|-p)
@@ -259,6 +273,7 @@ while [[ $# -gt 0 ]]; do
     *) break ;;
   esac
 done
+[[ ${#TOKEN_NAMES[@]} -eq 0 ]] || end_credential_section
 
 # Tag state helpers, mirroring the Linux wrapper: a built-in feature asks
 # `tag_active TAG on|off` with its default state, --disable=TAG always wins, and
@@ -495,17 +510,17 @@ case "$SUBCMD" in
     ;;
 esac
 
-# Registered runtime tokens captured at the start are resolved here. A
-# registered name and its _FILE partner reach the sandbox only this way: --env,
-# sessionVariables (YOLO_SESSION_VARS) and secretSessionVariables
-# (YOLO_SECRET_VARS) cannot set them. Each registration's resolver, the
-# runtime-token helper, receives only that registration's own sources. Results
-# wait in arrays: the token for a literal-mode key, the selected file path for
-# a file-mode key.
+# Registered runtime tokens captured at the start: their sources are checked
+# here, early; the token files are read after the host pre-start hooks (one
+# may create them), when the credentials are composed. A registered name and
+# its _FILE partner reach the sandbox only this way: --env, sessionVariables
+# (YOLO_SESSION_VARS) and secretSessionVariables (YOLO_SECRET_VARS) cannot set
+# them.
 TOKEN_SANDBOX_VARS=()
 TOKEN_VALUES=()
-resolve_registered_tokens() {
-  local +x i name pair channel line helper
+check_registered_token_sources() {
+  credential_section
+  local +x i name pair channel line
   for i in "${!TOKEN_NAMES[@]}"; do
     for name in "${TOKEN_NAMES[i]}" "${TOKEN_NAMES[i]}_FILE"; do
       for pair in "${!ENV_PAIRS[@]}"; do
@@ -524,6 +539,16 @@ resolve_registered_tokens() {
       done
     done
   done
+  end_credential_section
+}
+check_registered_token_sources
+
+# Each registration's resolver, the runtime-token helper, receives only that
+# registration's own sources. Results wait in arrays: the token for a
+# literal-mode key, the selected file path for a file-mode key. Called inside
+# the composition's credential section.
+resolve_registered_tokens() {
+  local +x i helper
   helper="${YOLO_RUNTIME_TOKEN_HELPER:-$(dirname "${BASH_SOURCE[0]}")/../../lib/runtime-token.sh}"
   for i in "${!TOKEN_NAMES[@]}"; do
     if ! TOKEN_VALUES[i]="$(
@@ -546,7 +571,6 @@ resolve_registered_tokens() {
   done
   unset TOKEN_LITERALS TOKEN_FILES
 }
-resolve_registered_tokens
 
 profile_dir() { printf '%s/%s/%s' "${PROFILES_ROOT}" "${PROFILE}" "$1"; }
 
@@ -1031,6 +1055,54 @@ token_stage_failure() {
   exit 3
 }
 
+# Credentials are composed after the host pre-start hooks: secretSessionVariables
+# and the literal-mode registered tokens as lines of one private environment
+# file, file-mode keys as NAME_FILE lines plus a read-only grant of the path.
+# Every creation, restriction and write is checked before the handoff is
+# recorded; a failure names the variable and stops the launch before any tool
+# starts, and the EXIT trap removes what exists. A secret value with a newline
+# is refused.
+SECRET_TMPFILE=""
+secret_line() {
+  if [[ -z "$SECRET_TMPFILE" ]]; then
+    SECRET_TMPFILE="$(mktemp "${TMPDIR:-/tmp}/yolo-darwin-secrets.XXXXXX")" ||
+      token_stage_failure "$1" 'the composed credential file cannot be created'
+    CLEANUP_FILES+=("$SECRET_TMPFILE")
+    chmod 600 "$SECRET_TMPFILE" ||
+      token_stage_failure "$1" 'the composed credential file cannot be restricted'
+  fi
+  printf '%s=%s\n' "$1" "$2" >> "$SECRET_TMPFILE" ||
+    token_stage_failure "$1" 'the composed credential file cannot be written'
+}
+compose_credentials() {
+  credential_section
+  local +x line name path value i
+  resolve_registered_tokens
+  if [[ -n "${YOLO_SECRET_VARS:-}" ]]; then
+    while IFS= read -r line; do
+      [[ -z "$line" ]] && continue
+      name="${line%%=*}"
+      path="${line#*=}"
+      if [[ -r "$path" ]]; then
+        value="$(cat -- "$path")" || token_stage_failure "$name" 'the secret file cannot be read'
+        if [[ "$value" == *$'\n'* ]]; then
+          echo "Error: $name: a secret value cannot contain a newline" >&2
+          exit 3
+        fi
+        secret_line "$name" "$value"
+      else
+        echo "warning: secret for $name not readable at $path; skipping" >&2
+      fi
+    done <<< "$YOLO_SECRET_VARS"
+  fi
+  for i in "${!TOKEN_SANDBOX_VARS[@]}"; do
+    [[ "${TOKEN_SANDBOX_VARS[i]}" == *_FILE ]] && EXTRA_RO_PATHS+=("${TOKEN_VALUES[i]}")
+    secret_line "${TOKEN_SANDBOX_VARS[i]}" "${TOKEN_VALUES[i]%$'\n'}"
+  done
+  unset TOKEN_VALUES
+  end_credential_section
+}
+
 yolo_exec_agent() {
   local subcmd="$1"; shift
   # cmd supplies its executable through "$@"; other modes prepend fixed argv.
@@ -1052,56 +1124,14 @@ yolo_exec_agent() {
     cmd)    agent_argv=() ;;
   esac
 
-  local secret_tmpfile="" sandbox_hooks_tmpfile="" have_secret=0
-  local disabled_hooks composed_hooks line name path
+  local secret_tmpfile="" sandbox_hooks_tmpfile=""
+  local disabled_hooks composed_hooks
   # shellcheck disable=SC2016
   local disabled_filter='$ARGS.positional' sandbox_hook_filter='.[] | select((.tags - $dis) == .tags) | select((.targets // ["*"]) | index("*") != null or index($target) != null) | .command + "\n"'
   local -a entrypoint_env=()
-  if [[ -n "${YOLO_SECRET_VARS:-}" ]]; then
-    secret_tmpfile="$(mktemp "${TMPDIR:-/tmp}/yolo-darwin-secrets.XXXXXX")"
-    chmod 600 "$secret_tmpfile"
-    CLEANUP_FILES+=("$secret_tmpfile")
-    while IFS= read -r line; do
-      [[ -z "$line" ]] && continue
-      name="${line%%=*}"
-      path="${line#*=}"
-      if [[ -r "$path" ]]; then
-        printf '%s=%s\n' "$name" "$(cat -- "$path")" >> "$secret_tmpfile"
-        have_secret=1
-      else
-        echo "warning: secret for $name not readable at $path; skipping" >&2
-      fi
-    done <<< "$YOLO_SECRET_VARS"
-    if [[ $have_secret -eq 1 ]]; then
-      entrypoint_env+=("YOLO_SECRETS_FILE=$secret_tmpfile")
-    else
-      rm -f -- "$secret_tmpfile"
-      secret_tmpfile=""
-    fi
-  fi
-  # Registered runtime tokens, resolved after the flags: a literal-mode token
-  # is a line of the composed file; a file-mode key keeps file transport with a
-  # read-only grant of the selected path.
-  # Every creation, restriction and write is checked: a failure names the
-  # variable and stops the launch before any tool starts; the EXIT trap
-  # removes what exists.
-  if [[ ${#TOKEN_SANDBOX_VARS[@]} -gt 0 ]]; then
-    local token_i
-    if [[ -z "$secret_tmpfile" ]]; then
-      secret_tmpfile="$(mktemp "${TMPDIR:-/tmp}/yolo-darwin-secrets.XXXXXX")" ||
-        token_stage_failure "${TOKEN_SANDBOX_VARS[0]}" 'the composed credential file cannot be created'
-      CLEANUP_FILES+=("$secret_tmpfile")
-      chmod 600 "$secret_tmpfile" ||
-        token_stage_failure "${TOKEN_SANDBOX_VARS[0]}" 'the composed credential file cannot be restricted'
-    fi
-    for token_i in "${!TOKEN_SANDBOX_VARS[@]}"; do
-      [[ "${TOKEN_SANDBOX_VARS[token_i]}" == *_FILE ]] && EXTRA_RO_PATHS+=("${TOKEN_VALUES[token_i]}")
-      printf '%s=%s\n' "${TOKEN_SANDBOX_VARS[token_i]}" "${TOKEN_VALUES[token_i]%$'\n'}" >> "$secret_tmpfile" ||
-        token_stage_failure "${TOKEN_SANDBOX_VARS[token_i]}" 'the composed credential file cannot be written'
-    done
-    [[ ${#entrypoint_env[@]} -eq 0 ]] && entrypoint_env+=("YOLO_SECRETS_FILE=$secret_tmpfile")
-    unset TOKEN_VALUES
-  fi
+  compose_credentials
+  secret_tmpfile="$SECRET_TMPFILE"
+  [[ -z "$secret_tmpfile" ]] || entrypoint_env+=("YOLO_SECRETS_FILE=$secret_tmpfile")
 
   local selected_sandbox_hooks_json=""
   case "$subcmd" in
