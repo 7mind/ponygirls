@@ -167,7 +167,10 @@ Flags (must precede the subcommand):
                          empty mountpoint is created on the host too, and under
                          a read-only bind the launch fails.
       --ro-bind SRC,DST  Same as --bind, read-only.
-      --env KEY=VAL      Set an env var inside the sandbox (repeatable).
+      --env KEY=VAL      Set an env var inside the sandbox (repeatable). A
+                         registered token variable (NAME_TOKEN, NAME_TOKEN_FILE
+                         of validatedSessionVariables) is refused: set it in
+                         yolo's own environment instead.
       --mem-limit=SIZE   Memory limit for this launch: KiB, or with a K/M/G/T
                          (1024-based) suffix, e.g. 8G. 'none' removes the
                          limit (default: 1/8 of host RAM).
@@ -582,6 +585,50 @@ case "$1" in
     ;;
   *) usage_error "unknown command '$1' (expected claude, codex, pi, shell or cmd)" ;;
 esac
+
+# Registered runtime tokens (YOLO_VALIDATED_VARS, one KEY=fallback-file line
+# each; KEY is NAME_TOKEN or NAME_TOKEN_FILE) are resolved here, before the
+# launcher starts any host-side helper. The caller's NAME_TOKEN and
+# NAME_TOKEN_FILE and the configured fallback file go to the runtime-token
+# helper, the only process that needs them; both variables then leave the
+# launcher's environment. --env cannot set either: a literal there would sit in
+# process arguments and the launch trace, and a second source of one token is
+# ambiguous. The validated tokens wait in arrays, which bash never exports,
+# until the private files are composed below. A cowboy ride passes the
+# caller's environment through unchanged and resolves nothing.
+TOKEN_SANDBOX_VARS=()
+TOKEN_VALUES=()
+TOKEN_COPY_DIR=""
+SANDBOX_TOKENS_PATH="/run/yolo-tokens"
+if [[ $COWBOY_RIDE -eq 0 && -n "${YOLO_VALIDATED_VARS:-}" ]]; then
+  _token_helper="${YOLO_RUNTIME_TOKEN_HELPER:-$(dirname "${BASH_SOURCE[0]}")/../../lib/runtime-token.sh}"
+  while IFS= read -r _token_line; do
+    [[ -z "$_token_line" ]] && continue
+    _token_key="${_token_line%%=*}"
+    _token_name="${_token_key%_FILE}"
+    for ((_token_i = 1; _token_i < ${#ENV_ARGS[@]}; _token_i += 2)); do
+      _token_env_name="${ENV_ARGS[_token_i]%%=*}"
+      if [[ "$_token_env_name" == "$_token_name" || "$_token_env_name" == "${_token_name}_FILE" ]]; then
+        usage_error "--env cannot set the registered token variable $_token_env_name; set $_token_name or ${_token_name}_FILE in yolo's environment instead"
+      fi
+    done
+    _token_i=${#TOKEN_VALUES[@]}
+    if ! TOKEN_VALUES[_token_i]="$(bash "$_token_helper" "$_token_name" "${_token_line#*=}")"; then
+      exit 3
+    fi
+    if [[ "$_token_key" == *_TOKEN_FILE && -z "${!_token_name:-}" ]]; then
+      _token_file="${!_token_key:-${_token_line#*=}}"
+      if [[ "$_token_file" != /* || "$_token_file" == *$'\n'* ]]; then
+        echo "yolo: $_token_key: runtime token file path must be absolute and single-line" >&2
+        exit 3
+      fi
+      TOKEN_SANDBOX_VARS+=("$_token_key")
+    else
+      TOKEN_SANDBOX_VARS+=("$_token_name")
+    fi
+    unset "$_token_name" "${_token_name}_FILE"
+  done <<< "$YOLO_VALIDATED_VARS"
+fi
 
 # Fail-safe: refuse to run with the working directory equal to $HOME. BASE_ARGS
 # binds $PWD read-write into the sandbox, so launching from the home directory
@@ -1030,48 +1077,32 @@ if [[ -n "${YOLO_SECRET_VARS:-}" ]]; then
     SECRET_TMPFILE=""
   fi
 fi
-# Runtime token credentials: NAME=fallback-file, with explicit environment
-# sources taking precedence. Literal-mode keys normalize into the private
-# composed file; _TOKEN_FILE keys preserve a validated, read-only file transport.
-if [[ -n "${YOLO_VALIDATED_VARS:-}" ]]; then
-  : "${_have_secret:=0}"
+# Registered runtime tokens, resolved after the flags: a literal-mode token is
+# a line of the composed file; a file-mode token is a private copy of the
+# validated bytes, bound read-only under $SANDBOX_TOKENS_PATH. The sandbox thus
+# reads exactly what was checked, and no host path is bound by its name after
+# the check (wherever it lies, /nix included).
+if [[ ${#TOKEN_SANDBOX_VARS[@]} -gt 0 ]]; then
   [[ -z "$SECRET_TMPFILE" ]] && SECRET_TMPFILE="$(mktemp "${XDG_RUNTIME_DIR:-/tmp}/yolo-secrets.XXXXXX")"
-  while IFS= read -r _line; do
-    [[ -z "$_line" ]] && continue
-    _name="${_line%%=*}"
-    sandbox_owns_tmux_environment "$_name" && continue
-    _path="${_line#*=}"
-    token_name="$_name"
-    file_transport=0
-    if [[ "$token_name" == *_TOKEN_FILE ]]; then
-      token_name="${token_name%_FILE}"
-      file_transport=1
-    fi
-    helper="${YOLO_RUNTIME_TOKEN_HELPER:-$(dirname "${BASH_SOURCE[0]}")/../../lib/runtime-token.sh}"
-    if ! token="$(bash "$helper" "$token_name" "$_path")"; then
-      rm -f "$SECRET_TMPFILE"
-      exit 3
-    fi
-    file_name="${token_name}_FILE"
-    if [[ $file_transport == 1 && -z "${!token_name:-}" ]]; then
-      selected_file="${!file_name:-$_path}"
-      [[ -n "$selected_file" ]] || selected_file="$_path"
-      if [[ "$selected_file" != /* || "$selected_file" == *$'\n'* ]]; then
-        echo "error: runtime token file path must be absolute and single-line" >&2
+  for _token_i in "${!TOKEN_SANDBOX_VARS[@]}"; do
+    _token_var="${TOKEN_SANDBOX_VARS[_token_i]}"
+    if [[ "$_token_var" == *_FILE ]]; then
+      if [[ -z "$TOKEN_COPY_DIR" ]] && ! TOKEN_COPY_DIR="$(mktemp -d "${XDG_RUNTIME_DIR:-/tmp}/yolo-tokens.XXXXXX")"; then
+        echo "yolo: $_token_var: cannot create the private token directory" >&2
         rm -f "$SECRET_TMPFILE"
         exit 3
       fi
-      EXTRA_PATH_ARGS+=(--ro "$selected_file")
-      printf '%s=%s\n' "$file_name" "$selected_file" >> "$SECRET_TMPFILE"
+      (umask 077; printf '%s\n' "${TOKEN_VALUES[_token_i]}" > "$TOKEN_COPY_DIR/${_token_var%_FILE}")
+      printf '%s=%s\n' "$_token_var" "$SANDBOX_TOKENS_PATH/${_token_var%_FILE}" >> "$SECRET_TMPFILE"
     else
-      printf '%s=%s\n' "$token_name" "$token" >> "$SECRET_TMPFILE"
+      printf '%s=%s\n' "$_token_var" "${TOKEN_VALUES[_token_i]}" >> "$SECRET_TMPFILE"
     fi
-    _have_secret=1
-  done <<< "$YOLO_VALIDATED_VARS"
-  if [[ $_have_secret -eq 1 && ${#SECRET_FILE_ARGS[@]} -eq 0 ]]; then
+  done
+  if [[ ${#SECRET_FILE_ARGS[@]} -eq 0 ]]; then
     SECRET_FILE_ARGS+=(--ro-bind "$SECRET_TMPFILE,$SANDBOX_SECRETS_PATH")
     SECRET_FILE_ARGS+=(--env "YOLO_SECRETS_FILE=$SANDBOX_SECRETS_PATH")
   fi
+  [[ -n "$TOKEN_COPY_DIR" ]] && SECRET_FILE_ARGS+=(--ro-bind "$TOKEN_COPY_DIR,$SANDBOX_TOKENS_PATH")
 fi
 
 # Sandbox pre-start hooks (smind.hm.dev.llm.yolo.hooks.pre-start.sandbox ->
@@ -1627,6 +1658,7 @@ _yolo_entrypoint="$YOLO_SANDBOX_ENTRYPOINT"
 # ssh_config bind and clipboard broker socket are plain binds.
 _yolo_cleanup() {
   rm -f "$SECRET_TMPFILE" "$SANDBOX_HOOKS_TMPFILE" "$SSH_CONFIG_TMPFILE"
+  [[ -n "$TOKEN_COPY_DIR" ]] && rm -rf -- "$TOKEN_COPY_DIR"
   local _placeholder
   for _placeholder in "${AUTH_PLACEHOLDERS[@]}"; do
     [[ -f "$_placeholder" && ! -s "$_placeholder" ]] && rm -f "$_placeholder"
@@ -1641,7 +1673,7 @@ _yolo_cleanup() {
     CLIP_PROXY_DIR=""
   fi
 }
-if [[ -n "$SECRET_TMPFILE" || -n "$SANDBOX_HOOKS_TMPFILE" || -n "$SSH_CONFIG_TMPFILE" || -n "$CLIP_BROKER_PID" || ${#AUTH_PLACEHOLDERS[@]} -gt 0 ]]; then
+if [[ -n "$SECRET_TMPFILE" || -n "$TOKEN_COPY_DIR" || -n "$SANDBOX_HOOKS_TMPFILE" || -n "$SSH_CONFIG_TMPFILE" || -n "$CLIP_BROKER_PID" || ${#AUTH_PLACEHOLDERS[@]} -gt 0 ]]; then
   trap '_yolo_cleanup' EXIT
   # Fatal signals must also pass through cleanup (an untrapped TERM/INT/HUP
   # would skip the EXIT trap). A trapped signal only interrupts a `wait`
