@@ -790,6 +790,9 @@ unset HAYSTACK_TOKEN HAYSTACK_TOKEN_FILE MANURE_TOKEN MANURE_TOKEN_FILE BLABBER_
 TOKEN="$(printf '%043d' 0 | tr 0 A)"
 TOKEN_FILE="$WORKDIR/runtime-token"
 printf '%s\n' "$TOKEN" > "$TOKEN_FILE"
+OVERRIDE_TOKEN="$(printf '%042d' 0 | tr 0 B)A"
+OVERRIDE_FILE="$WORKDIR/override-token"
+printf '%s\n' "$OVERRIDE_TOKEN" > "$OVERRIDE_FILE"
 for KEY in HAYSTACK_TOKEN MANURE_TOKEN_FILE BLABBER_TOKEN_FILE; do
   export YOLO_VALIDATED_VARS="$KEY=$WORKDIR/missing-token"
   OUT="$(run_yolo cmd true)"
@@ -817,8 +820,17 @@ for KEY in HAYSTACK_TOKEN MANURE_TOKEN_FILE BLABBER_TOKEN_FILE; do
   assert_eq "$KEY conflicting sources fail before sandbox" "3" "$?"
   assert_not_contains "$KEY failure reveals no token" "$OUT" "$TOKEN"
   unset "$BASE"
+  export "${BASE}_FILE=$OVERRIDE_FILE"
   OUT="$(run_yolo cmd true)"
   assert_eq "$KEY runtime file override succeeds" "0" "$?"
+  if [[ "$KEY" == *_FILE ]]; then
+    assert_contains "$KEY runtime file override is assigned" "$OUT" "$KEY=$OVERRIDE_FILE"
+    assert_contains "$KEY runtime file override is bound read-only" "$OUT" $'--ro\n'"$OVERRIDE_FILE"
+  else
+    assert_contains "$KEY runtime file override is composed" "$OUT" "$BASE=$OVERRIDE_TOKEN"
+    assert_not_contains "$KEY runtime file override drops the fallback token" "$OUT" "$TOKEN"
+  fi
+  assert_not_contains "$KEY runtime file override leaves the fallback file out" "$OUT" "$TOKEN_FILE"
   unset "${BASE}_FILE"
 done
 # Rejected paths after an earlier literal must not leave composed credentials.

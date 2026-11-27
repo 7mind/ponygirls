@@ -8,6 +8,7 @@
 # (an endpoint that contains it) is checked by the extension at runtime.
 { config
 , lib
+, pkgs
 , ...
 }:
 let
@@ -18,7 +19,8 @@ let
   loopbackSuffix = ".localhost";
 
   # A DNS name whose last label starts with a letter (so the URL parser never
-  # takes it for an IPv4 number), a dotted-decimal IPv4 address, or [::1].
+  # takes it for an IPv4 number) and no label starts with xn-- (the parser
+  # refuses invalid IDNA labels), a dotted-decimal IPv4 address, or [::1].
   label = "[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?";
   lastLabel = "[A-Za-z]([A-Za-z0-9-]*[A-Za-z0-9])?";
   octet = "(25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])";
@@ -29,27 +31,55 @@ let
   scheme = lib.toLower (builtins.elemAt endpointMatch 0);
   host = lib.toLower (builtins.elemAt endpointMatch 1);
   port = builtins.elemAt endpointMatch 9;
+  idnaLabelPrefix = "xn--";
   endpointShaped = endpointMatch != null
     && builtins.stringLength cfg.url <= maxEndpointChars
-    && (port == null || lib.toInt port <= maxPort);
+    && (port == null || lib.toInt port <= maxPort)
+    && !(lib.any (lib.hasPrefix idnaLabelPrefix) (lib.splitString "." host));
   loopback = builtins.elem host loopbackHosts || lib.hasSuffix loopbackSuffix host;
 
   runtimeFile = path: lib.hasPrefix "/" path
     && path != builtins.storeDir
     && !(lib.hasPrefix "${builtins.storeDir}/" path)
     && builtins.match "[^[:cntrl:]]*" path != null;
+  normalForm = path: lib.hasPrefix "/" path
+    && lib.all (segment: segment != "" && segment != "." && segment != "..")
+      (lib.splitString "/" (lib.removePrefix "/" path));
+  nixRoot = "/nix";
+  underNixRoot = path: path == nixRoot || lib.hasPrefix "${nixRoot}/" path;
+
+  # Named profiles of the yolo launcher (Linux and Darwin) share only the Pi
+  # files listed in piSharedAssets.
+  launcherInUse = config.smind.hm.dev.llm.enable
+    && (pkgs.stdenv.hostPlatform.isLinux || pkgs.stdenv.hostPlatform.isDarwin);
+  settingsFile = "blabber.json";
 in
 {
   options.smind.hm.dev.llm.blabber = {
-    enable = lib.mkEnableOption "the Blabber connection defaults of Pi's ponygirls-blabber extension";
+    enable = lib.mkOption {
+      type = lib.types.bool;
+      default = false;
+      description = ''
+        Write the Blabber connection defaults of Pi's ponygirls-blabber
+        extension and register the token file with the yolo sandbox. Named
+        sandbox profiles take Pi's files from the default agent directory
+        only, so a nondefault programs.pi.configDir leaves them without the
+        settings file.
+      '';
+    };
     url = lib.mkOption {
       type = lib.types.str;
       example = "https://blabber.example";
       description = ''
-        Blabber endpoint, written to `blabber.json` as `endpoint`: an https:
-        origin with an optional plain path prefix; http: only to 127.0.0.1,
-        [::1], localhost or *.localhost unless allowInsecureHttp is true. No
-        credentials, query, fragment or percent sign.
+        Blabber endpoint, written to `blabber.json` as `endpoint`. It is
+        https:// (or http:// to 127.0.0.1, [::1], localhost or *.localhost,
+        or to any host with allowInsecureHttp), then a DNS name whose last
+        label starts with a letter and no label with xn--, a dotted-decimal
+        IPv4 address or [::1], an optional port, and an optional path of
+        segments made of letters, digits and . _ ~ -, at most 2048
+        characters in all. This is deliberately narrower than what the
+        extension accepts, so that the module never writes an endpoint the
+        extension refuses.
       '';
     };
     tokenFile = lib.mkOption {
@@ -90,7 +120,7 @@ in
       }
       {
         assertion = endpointShaped;
-        message = "smind.hm.dev.llm.blabber.url must be an http(s) URL of at most ${toString maxEndpointChars} characters naming a DNS host, a dotted IPv4 address or [::1], an optional port up to ${toString maxPort} and an optional path of [A-Za-z0-9._~-] segments; runtime performs full URL validation.";
+        message = "smind.hm.dev.llm.blabber.url must be an http(s) URL of at most ${toString maxEndpointChars} characters naming a DNS host without ${idnaLabelPrefix} labels, a dotted IPv4 address or [::1], an optional port up to ${toString maxPort} and an optional path of [A-Za-z0-9._~-] segments; runtime performs full URL validation.";
       }
       {
         assertion = !endpointShaped || scheme == "https" || loopback || cfg.allowInsecureHttp;
@@ -100,9 +130,25 @@ in
         assertion = runtimeFile cfg.tokenFile;
         message = "smind.hm.dev.llm.blabber.tokenFile must be an absolute runtime file path outside /nix/store without control characters, never a token value.";
       }
+      {
+        assertion = !(builtins.hasContext cfg.tokenFile);
+        message = "smind.hm.dev.llm.blabber.tokenFile carries Nix store context: it was interpolated from a path of the configuration, which copies the token into the store; give the runtime path as a plain string.";
+      }
+      {
+        assertion = !(underNixRoot cfg.tokenFile);
+        message = "smind.hm.dev.llm.blabber.tokenFile must not be under ${nixRoot}: the Linux sandbox launcher does not bind ${nixRoot} paths, and no runtime credential belongs there.";
+      }
+      {
+        assertion = normalForm cfg.tokenFile;
+        message = "smind.hm.dev.llm.blabber.tokenFile must be in normal form: no empty, . or .. segment and no trailing slash.";
+      }
+      {
+        assertion = !launcherInUse || builtins.elem settingsFile config.smind.hm.dev.llm.yolo.piSharedAssets;
+        message = "smind.hm.dev.llm.blabber requires smind.hm.dev.llm.yolo.piSharedAssets to contain ${settingsFile}: otherwise named sandbox profiles get BLABBER_TOKEN_FILE and no endpoint.";
+      }
     ];
 
-    home.file."${config.programs.pi.configDir}/blabber.json".text = builtins.toJSON {
+    home.file."${config.programs.pi.configDir}/${settingsFile}".text = builtins.toJSON {
       version = 1;
       endpoint = cfg.url;
       inherit (cfg) tokenFile allowInsecureHttp;
