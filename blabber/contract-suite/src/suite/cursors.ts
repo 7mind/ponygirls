@@ -16,8 +16,8 @@ import {
 
 /** A wait that the case ends by moving the clock. */
 const SHORT_WAIT_MS = 1_000;
-/** When, during a long wait, the case commits a message the waiting session may not see. */
-const WAKE_AFTER_MS = 20_000;
+/** When, during a long wait, the case commits a message the waiting session may not see: this part of the wait. */
+const WAKE_AFTER_PART = 2;
 
 function later(iso: string | undefined, ms: number): string {
   assert.ok(iso !== undefined);
@@ -128,12 +128,13 @@ export function pullCursorCases(scenario: Scenario): void {
     const carol = await agent(world, "third", room, "infra");
     const seenAt = bob.attached.participant.lastSeenAt;
     const waiting = pullWaiting(bob, room, bob.attached.cursor, profile.limits.pullMaxWaitMs, Activity.Busy, never);
+    const wakeAfterMs = Math.floor(profile.limits.pullMaxWaitMs / WAKE_AFTER_PART);
     await pulls.armed(1);
-    await clock.advance(WAKE_AFTER_MS);
+    await clock.advance(wakeAfterMs);
     await post(alice, room, [carol.handle], "wakes bob's pull without being for it", undefined);
     assert.equal(pulls.waiting(), 1);
-    assert.equal(find(await rosterOf(alice.client, room), bob.handle).lastSeenAt, later(seenAt, WAKE_AFTER_MS));
-    await clock.advance(profile.limits.pullMaxWaitMs - WAKE_AFTER_MS);
+    assert.equal(find(await rosterOf(alice.client, room), bob.handle).lastSeenAt, later(seenAt, wakeAfterMs));
+    await clock.advance(profile.limits.pullMaxWaitMs - wakeAfterMs);
     assert.deepEqual((await waiting).messages, []);
     const row = find(await rosterOf(alice.client, room), bob.handle);
     assert.deepEqual([row.lastSeenAt, row.activity], [later(seenAt, profile.limits.pullMaxWaitMs), Activity.Busy]);

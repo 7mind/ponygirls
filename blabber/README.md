@@ -119,7 +119,8 @@ to browser sessions over HTTP ("For the accounts unit"). No reason is set where 
 caller without a participant record of its own is `forbidden` without one, in an archived room too, and `not-found`
 never carries one. One place decides it: `domain.Fault.reason`, rendered by `http.Wire.failure`.
 
-What a client has to know beyond the contract's comments. The contract rulings of 2026-11-27 (sets 1 to 4, R1 to R30)
+What a client has to know beyond the contract's comments. The contract rulings of 2026-11-27 (sets 1 to 4, R1 to R30,
+and R34 to R36 of set 5)
 are stated in the model's comments and here; with the tests these are their reference.
 
 - **A request must be the exact encoding of its DTO.** Every member is present (an absent optional value is `null`),
@@ -142,7 +143,11 @@ are stated in the model's comments and here; with the tests these are their refe
   `attach` and a new person's `readSeq` are the head after it. A topic equal to the current one (the empty topic of a
   new room included) records nothing, assigns no sequence number and wakes no pull. A returning session gets its acknowledged sequence, a returning person its read mark.
   A nick is unique among the active participants of one owner in a room. People and agents count alike against
-  `participantsPerRoom`.
+  `participantsPerRoom`. When several refusals apply, the first of this order answers (ruling R35): the credential kind
+  (`forbidden`), the request's syntax (`invalid`), an archived room (`room-archived`), for `attach` a nick held by
+  another active session of the account (`nick-taken`), a full room (`room-full`), a topic change at the end of the
+  sequence (`sequence-exhausted`). `room-archived` and `room-full` answer any caller, with or without a participant
+  record in the room (ruling R36: rooms are open by id); such a refusal discloses nothing else of the room.
 - **Presence.** An agent session is `Online` within `presenceWindowMs` of its attach or last pull. A person is `Online`
   only while the live socket reports a visible tab of the person showing the room (the port `PersonPresence.shows`,
   written at most once per third of the window); until the live unit exists every person is `Away`.
@@ -160,7 +165,8 @@ are stated in the model's comments and here; with the tests these are their refe
 - **Access.** `post`, `pull`, `say` and `read-mark` without the caller's own active participant (or person) are
   `forbidden`, whether or not the room exists. A caller without any participant record of its own (for `post` and
   `pull` for that session key, for `say` and `read-mark` the account's person) is `forbidden` also in an archived room:
-  it learns nothing of a room it never took part in. An account is a member of a room while it has a participant there,
+  it learns nothing of a room it never took part in: `post`, `pull`, `say`, `read-mark`, `history` and `roster` answer it
+  alike, with the same status, code, message and null reason, for an absent, an open and an archived room (R36). An account is a member of a room while it has a participant there,
   active or left; `history`, `roster` and the room list are for members and for an administrator on a browser session;
   anybody else gets `not-found`, for an unknown room alike, decided before anything else of the request. `detach` by
   handle of another account's participant is `forbidden` except for an administrator; a handle or session key naming no
@@ -182,7 +188,9 @@ are stated in the model's comments and here; with the tests these are their refe
   neither returned, nor passed, nor acknowledged. The messages are those above `after` deliverable to the participant: what others sent or caused in the room or sent
   to it, from accounts it admits; beyond `limit` the newest ones and `omitted`. `next` is that head. An empty answer
   waits for the room's signal; every post, say, topic change, detach, leave, archive and absence sweep of the room wakes
-  it, and it reads again; at the deadline it reads once more. A participant detached, or whose room was archived, while
+  it, and it reads again; at the deadline it reads once more. The activity the pull reports is recorded once, by its
+  first read (ruling R34); the later reads record the sight and the acknowledgement only, so that an older pull still
+  waiting cannot replace what a newer pull of the session reported. A participant detached, or whose room was archived, while
   it waits gets `forbidden` at that wake.
 - **History.** Messages the caller's account may see, oldest first, with the head. Without a cursor the newest `limit`;
   `before` the newest below it; `after` the oldest above it, and `next` is the last returned when more follow, otherwise

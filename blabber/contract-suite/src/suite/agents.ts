@@ -24,7 +24,7 @@ import { RosterRequest } from "@ponygirls/blabber-api/blabber/api/RosterRequest.
 import { FAILURE_CODE, FAILURE_REASON } from "../client.ts";
 import {
   aborted, agent, assertTimestamp, attachAgent, attachRequest, byCodePoint, clockOf, find, HARNESS, head, headsOf, isLeft, joined, never,
-  newest, post, presenceOf, pullNow, pullsOf, pullWaiting, RATE_WINDOW_MS, reattach, refused, refusedBecause, refusedWith, reported, requireEntry, rosterOf,
+  newest, post, presenceOf, pullNow, pullsOf, pullWaiting, RATE_WINDOW_MS, reattach, refusedBecause, refusedWith, reported, requireEntry, rosterOf,
   type Scenario, seqs, sessionKey, signIn, unique,
 } from "./world.ts";
 
@@ -73,7 +73,7 @@ export function agentCases(scenario: Scenario): void {
     const plain = new AgentInfo("", "", HARNESS, id, "", "");
     const attempt = (requestKey: string, nick: string, info: AgentInfo, about: string, topic: string | undefined): Promise<AttachResult> =>
       client.attach(new AttachRequest(room, requestKey, info, nick, about, Accept.Room, topic), never);
-    await refused(attempt(key, "human", plain, "", undefined));
+    await refusedWith(FAILURE_CODE.invalid, attempt(key, "human", plain, "", undefined));
     await refusedWith(FAILURE_CODE.invalid, attempt(`${HARNESS}:${id}-other`, "worker", plain, "", undefined));
     await refusedWith(FAILURE_CODE.invalid, attempt(`claude:${id}`, "worker", plain, "", undefined));
     await refusedWith(FAILURE_CODE.invalid, attempt(key, "n".repeat(NICK_BOUND + 1), plain, "", undefined));

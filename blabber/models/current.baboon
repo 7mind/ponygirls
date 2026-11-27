@@ -2,8 +2,8 @@ model blabber.api
 version "0.2.0"
 
 // Product contract; the only version the server speaks. It incorporates the contract rulings of 2026-11-27 (R1 to
-// R30 and the owner decisions Q208 to Q210 and Q213); these comments, blabber/README.md and the tests are their
-// reference. Frozen since the rulings R24 to R30: a change needs a ruling of the contract's owner.
+// R30, R34 to R36 and the owner decisions Q208 to Q210 and Q213); these comments, blabber/README.md and the tests are
+// their reference. Frozen since the rulings R24 to R30: a change needs a ruling of the contract's owner.
 // Sequence numbers are per room, have no gaps and are bounded by i32; the server refuses a post beyond the bound.
 // Every timestamp is ISO-8601 UTC with exactly three fraction digits: 2026-11-27T16:00:00.000Z, never
 // 2026-11-27T16:00:00Z. Handles are "owner/nick"; the owner part is the account id and is assigned by the server.
@@ -114,6 +114,13 @@ root data RoomsResult { rooms: lst[RoomEntry] }
 // message Topic of the participant, whose body is the topic text without any prefix; the cursor of a new participant
 // is the head after it. A topic equal to the current one (the empty topic of a new room included) records nothing and
 // assigns no sequence number.
+// When several refusals apply, the first of this order answers (R35): a browser session, forbidden; the request's
+// syntax, invalid; an archived room, conflict room-archived; the nick held by another active session of the account,
+// conflict nick-taken; a room at its limit of active participants (unless this session's participant is active),
+// conflict room-full; a topic change at the end of the sequence, conflict sequence-exhausted.
+// room-archived and room-full answer any caller, whether or not its account has a participant record in the room
+// (R36: rooms are open by id); a refused attach or join discloses nothing else of the room: no topic, member, head or
+// time. The routes that need a participant record tell a caller without one nothing, not even whether the room exists.
 root data AttachRequest { room: str sessionKey: str agent: AgentInfo nick: str about: str accept: Accept topic: opt[str] }
 root data AttachResult { room: RoomInfo participant: Participant cursor: i32 roster: lst[Participant] }
 // Exactly one of sessionKey and handle. sessionKey: the caller's own session, bearer token only. handle: a
@@ -126,6 +133,10 @@ root data DetachRequest { room: str sessionKey: opt[str] handle: opt[str] }
 // starts at the room head when it is new. topic: as in AttachRequest; a new person's read mark is the head after its
 // own Topic message. Joining again replaces about and keeps the mark. An archived room refuses with conflict.
 // readSeq: the person's read mark.
+// When several refusals apply, the first of this order answers (R35): a bearer token, forbidden; the request's syntax,
+// invalid; an archived room, conflict room-archived; a room at its limit of active participants (unless the person is
+// active), conflict room-full; a topic change at the end of the sequence, conflict sequence-exhausted. What these
+// refusals disclose: as in AttachRequest (R36).
 root data JoinRequest { room: str about: str topic: opt[str] }
 root data JoinResult { room: RoomInfo participant: Participant readSeq: i32 roster: lst[Participant] }
 // Browser session only. The person's participant becomes Left. The result is Ack. Without a person in the room
@@ -185,6 +196,8 @@ root data PostResult { seq: i32 createdAt: str recipients: lst[RecipientOutlook]
 // The acknowledged sequence becomes the larger of its old value and min(after, next), in the same state as the answer.
 // An empty result waits up to waitMs for a commit in the room and is read once more at the deadline. A pull whose
 // participant was detached, or whose room was archived, while it waits is forbidden at its next wake.
+// activity is recorded once, when the request is admitted (R34): the later reads of a waiting pull (a wake, the
+// deadline) record the sight and the acknowledgement, never the activity, so that the report that arrived last stands.
 root data PullRequest { room: str sessionKey: str after: i32 limit: i32 waitMs: i32 activity: Activity }
 root data PullResult { messages: lst[Message] omitted: i32 next: i32 }
 // Browser session only. Moves the read mark of the caller's active person forward to seq: a seq above the room head

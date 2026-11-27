@@ -173,7 +173,6 @@ interface Waiter {
   member: Member;
   after: number;
   limit: number;
-  activity: Activity;
   settle(result: PullResult): void;
   fail(error: BlabberFailure): void;
   timer: unknown;
@@ -504,8 +503,12 @@ export class MemoryBlabber {
     if (room.lastSeq >= I32_MAX) throw because(FAILURE_CODE.conflict, FAILURE_REASON.sequenceExhausted, "room sequence is exhausted");
   }
 
-  private requireRoomFor(room: Room, member: Member | undefined): void {
+  private requireOpen(room: Room): void {
     if (room.archivedAt !== undefined) throw because(FAILURE_CODE.conflict, FAILURE_REASON.roomArchived, ROOM_ARCHIVED);
+  }
+
+  /** Room for `member` unless it is active already. */
+  private requireSpace(room: Room, member: Member | undefined): void {
     if ((member === undefined || !member.active) && room.members.filter((candidate) => candidate.active).length >= this.limits.participantsPerRoom) {
       throw because(FAILURE_CODE.conflict, FAILURE_REASON.roomFull, `room has ${this.limits.participantsPerRoom} active participants`);
     }
@@ -534,7 +537,7 @@ export class MemoryBlabber {
         waiter.fail(failure(FAILURE_CODE.forbidden, "no active participant of this account and session in the room"));
         continue;
       }
-      const answer = this.read(room, waiter.member, waiter.after, waiter.limit, waiter.activity);
+      const answer = this.read(room, waiter.member, waiter.after, waiter.limit, null);
       if (answer.messages.length > 0) {
         this.end(room, waiter);
         waiter.settle(answer);
@@ -613,10 +616,12 @@ export class MemoryBlabber {
     const now = this.scheduler.now();
     const room = this.openRoom(request.room, owner);
     const own = room.members.find((member) => member.kind === ParticipantKind.Agent && member.owner === owner && member.sessionKey === request.sessionKey);
-    this.requireRoomFor(room, own);
+    // The order of the refusals is the server's (ruling R35): archived, the nick, the capacity, then the sequence.
+    this.requireOpen(room);
     if (room.members.some((member) => member.active && member !== own && member.owner === owner && member.nick === request.nick)) {
       throw because(FAILURE_CODE.conflict, FAILURE_REASON.nickTaken, "nick is held by another active session of this account");
     }
+    this.requireSpace(room, own);
     const topic = request.topic !== undefined && request.topic !== room.topic ? request.topic : undefined;
     if (topic !== undefined) this.requireCapacity(room);
     // The cursor of a new participant is the head after its own topic message (ruling R3).
@@ -776,11 +781,15 @@ export class MemoryBlabber {
     return this.store(room, sender, to, request.body, request.replyTo, request.requestId);
   }
 
-  /** Steps 1 and 2 of the cursor rule of `pull` (design, section 7.3); every read records the participant as seen. */
-  private read(room: Room, member: Member, after: number, limit: number, activity: Activity): PullResult {
+  /**
+   * Steps 1 and 2 of the cursor rule of `pull` (design, section 7.3); every read records the participant as seen. Only
+   * the first read of a pull records the activity it reports (`report`; ruling R34): a later read of a waiting pull
+   * passes null, so that it cannot replace what a newer pull of the session reported meanwhile.
+   */
+  private read(room: Room, member: Member, after: number, limit: number, report: Activity | null): PullResult {
     const head = room.lastSeq;
     member.lastSeenAt = this.scheduler.now();
-    member.activity = activity;
+    if (report !== null) member.activity = report;
     member.mark = Math.max(member.mark, Math.min(after, head));
     const deliverable = room.messages.filter((stored) => stored.message.seq > after && this.deliverable(stored, member));
     const kept = deliverable.slice(Math.max(0, deliverable.length - limit));
@@ -805,7 +814,7 @@ export class MemoryBlabber {
         fail(failure(CLIENT_CODE.aborted, "the request was cancelled"));
       };
       const waiter: Waiter = {
-        member, after: request.after, limit: request.limit, activity: request.activity, timer: null,
+        member, after: request.after, limit: request.limit, timer: null,
         settle: (result) => { signal.removeEventListener("abort", withdraw); settle(result); },
         fail: (error) => { signal.removeEventListener("abort", withdraw); fail(error); },
       };
@@ -814,7 +823,7 @@ export class MemoryBlabber {
         if (!room.waiters.has(waiter)) return;
         this.end(room, waiter);
         if (!member.active) waiter.fail(failure(FAILURE_CODE.forbidden, "no active participant of this account and session in the room"));
-        else waiter.settle(this.read(room, member, request.after, request.limit, request.activity));
+        else waiter.settle(this.read(room, member, request.after, request.limit, null));
       }, request.waitMs);
       room.waiters.add(waiter);
       signal.addEventListener("abort", withdraw, { once: true });
@@ -860,7 +869,8 @@ export class MemoryBlabber {
     const now = this.scheduler.now();
     const room = this.openRoom(request.room, owner);
     const found = this.person(room, owner);
-    this.requireRoomFor(room, found);
+    this.requireOpen(room);
+    this.requireSpace(room, found);
     const topic = request.topic !== undefined && request.topic !== room.topic ? request.topic : undefined;
     if (topic !== undefined) this.requireCapacity(room);
     const head = room.lastSeq + (topic === undefined ? 0 : 1);

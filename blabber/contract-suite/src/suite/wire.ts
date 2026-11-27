@@ -71,10 +71,13 @@ function assertFailure(answer: Answer, code: FailureCode): void {
   assert.equal(answer.status, FAILURE_STATUS[code]);
 }
 
+/** A refusal with one of the contract's codes, not fixed here, and without a reason (ruling R27 lists none for it). */
 function assertContractFailure(answer: Answer): void {
-  const code = (answer.json as { code?: unknown }).code;
+  const failure = answer.json as { code?: unknown; reason?: unknown };
+  const code = failure.code;
   assert.ok(typeof code === "string" && isFailureCode(code), JSON.stringify(answer.json));
   assert.equal(answer.status, FAILURE_STATUS[code]);
+  assert.equal(failure.reason, null, JSON.stringify(answer.json));
 }
 
 export function wireCases(scenario: Scenario): void {
