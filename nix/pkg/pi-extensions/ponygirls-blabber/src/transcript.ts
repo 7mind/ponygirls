@@ -513,6 +513,10 @@ const SHORT_OUTLOOK: Readonly<Record<Outlook, string>> = {
   [Outlook.Away]: "away",
   [Outlook.NotAccepting]: "does not accept it",
   [Outlook.Present]: "a person, room open",
+  [Outlook.BudgetSpent]: "idle, budget spent",
+  [Outlook.BudgetRestored]: "budget restored, wakes on it",
+  [Outlook.Held]: "held",
+  [Outlook.Unknown]: "activity not reported",
 };
 const COUNTED_OUTLOOK: Readonly<Record<Outlook, string>> = {
   [Outlook.Busy]: "busy",
@@ -522,8 +526,13 @@ const COUNTED_OUTLOOK: Readonly<Record<Outlook, string>> = {
   [Outlook.Away]: "away",
   [Outlook.NotAccepting]: "not accepting",
   [Outlook.Present]: "room open",
+  [Outlook.BudgetSpent]: "budget spent",
+  [Outlook.BudgetRestored]: "budget restored",
+  [Outlook.Held]: "held",
+  [Outlook.Unknown]: "not reported",
 };
-const OUTLOOK_ORDER: readonly Outlook[] = [Outlook.Busy, Outlook.Idle, Outlook.IdleNoWake, Outlook.BlockedOnUser, Outlook.Away, Outlook.NotAccepting, Outlook.Present];
+const OUTLOOK_ORDER: readonly Outlook[] = [Outlook.Busy, Outlook.Idle, Outlook.IdleNoWake, Outlook.BlockedOnUser, Outlook.Away, Outlook.NotAccepting, Outlook.Present,
+  Outlook.BudgetSpent, Outlook.BudgetRestored, Outlook.Held, Outlook.Unknown];
 /** A person who does not have the room open. */
 const PERSON_AWAY = "a person, away";
 

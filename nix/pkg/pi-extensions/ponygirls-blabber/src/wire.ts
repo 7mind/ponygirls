@@ -41,8 +41,15 @@ const message = record({
   agent: optional(agent), event: optional(oneOf(SystemEvent_values)), to: list(text), body: text, replyTo: optional(count), createdAt: text,
 });
 
-export const isFailure = record({ code: text, message: text });
+export const isFailure = record({ code: text, message: text, reason: optional(text) });
 export const isVersionInfo = record({ current: text, minimum: text, supported: list(text) });
+const limits = record({
+  bodyBytes: count, recipients: count, postsPerMinute: count, duplicateWindowMs: count, participantsPerRoom: count, aboutChars: count, topicChars: count,
+  pullLimit: count, pullWaitMs: count, historyLimit: count,
+});
+export const isIdentity = record({
+  userId: text, userType: text, displayName: text, tokenId: text, browser: flag, actor: text, admin: flag, versions: isVersionInfo, limits,
+});
 export const isAck = record({ ok: flag });
 export const isAttachResult = record({ room, participant, cursor: count, roster: list(participant) });
 export const isPostResult = record({

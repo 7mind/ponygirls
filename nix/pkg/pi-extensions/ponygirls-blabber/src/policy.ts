@@ -97,10 +97,18 @@ export function decideDelivery(directCount: number, wake: WakeMode, budget: numb
   return { triggerTurn: isEligible(directCount, wake) && budget > 0 && !abortHold };
 }
 
-/** What senders are told about this session; `running` is true while Pi is not idle. */
+/**
+ * What senders are told about this session (ruling R24); `running` is true while Pi is not idle. The first that
+ * applies: a run (Busy); held after an abort or a restart without a clean stop (IdleHeld); waking by chat switched off
+ * (IdleNoWake); the wake budget spent (IdleBudgetSpent); otherwise a direct message would start a run now (Idle).
+ * BlockedOnUser is not reported: Pi tells an extension nothing about a run that waits for its user.
+ */
 export function reportedActivity(running: boolean, wake: WakeMode, budget: number, abortHold: boolean): Activity {
   if (running) return Activity.Busy;
-  return decideDelivery(1, wake, budget, abortHold).triggerTurn ? Activity.Idle : Activity.IdleNoWake;
+  if (abortHold) return Activity.IdleHeld;
+  if (wake === "off") return Activity.IdleNoWake;
+  if (budget <= 0) return Activity.IdleBudgetSpent;
+  return Activity.Idle;
 }
 
 /** At most 10 messages and 12 KiB of bodies per batch; a single larger body is a batch of its own. */

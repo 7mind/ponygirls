@@ -26,6 +26,8 @@ export interface PollFailure {
   code: string;
   detail: string;
   retryAfterMs: number | null;
+  /** The server's reason (`Failure.reason`, ruling R27); null when it gave none. */
+  reason: string | null;
 }
 
 const DETAIL_SHOWN_CHARS = 500;
@@ -33,9 +35,11 @@ const DETAIL_SHOWN_CHARS = 500;
 /** What a failure is called in notices and in the status: one line, whatever its origin wrote. */
 export function describeFailure(error: unknown): PollFailure {
   const line = (text: string): string => sanitizeLine(text, DETAIL_SHOWN_CHARS);
-  if (error instanceof BlabberFailure) return { code: line(error.code), detail: line(error.detail), retryAfterMs: error.retryAfterMs };
-  if (error instanceof SettingsError) return { code: error.code, detail: line(error.detail), retryAfterMs: null };
-  return { code: "error", detail: line(error instanceof Error ? error.message : String(error)), retryAfterMs: null };
+  if (error instanceof BlabberFailure) {
+    return { code: line(error.code), detail: line(error.detail), retryAfterMs: error.retryAfterMs, reason: error.reason === null ? null : line(error.reason) };
+  }
+  if (error instanceof SettingsError) return { code: error.code, detail: line(error.detail), retryAfterMs: null, reason: null };
+  return { code: "error", detail: line(error instanceof Error ? error.message : String(error)), retryAfterMs: null, reason: null };
 }
 
 /** Network errors, `unavailable`, 5xx and every code not named here are retried with back-off. */

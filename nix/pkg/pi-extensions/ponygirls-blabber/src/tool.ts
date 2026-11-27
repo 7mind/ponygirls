@@ -5,6 +5,7 @@
  */
 import { createHash } from "node:crypto";
 import { Type, type Static } from "typebox";
+import { Activity } from "@ponygirls/blabber-api/blabber/api/Activity.js";
 import { HistoryRequest } from "@ponygirls/blabber-api/blabber/api/HistoryRequest.js";
 import { Outlook } from "@ponygirls/blabber-api/blabber/api/Outlook.js";
 import type { Participant } from "@ponygirls/blabber-api/blabber/api/Participant.js";
@@ -14,7 +15,7 @@ import { PostRequest } from "@ponygirls/blabber-api/blabber/api/PostRequest.js";
 import type { PostResult } from "@ponygirls/blabber-api/blabber/api/PostResult.js";
 import { RosterRequest } from "@ponygirls/blabber-api/blabber/api/RosterRequest.js";
 import type { RosterResult } from "@ponygirls/blabber-api/blabber/api/RosterResult.js";
-import { BlabberFailure, CLIENT_CODE, requireCoherentHistory, type BlabberClient } from "./client.ts";
+import { BlabberFailure, CLIENT_CODE, FAILURE_REASON, requireCoherentHistory, type BlabberClient } from "./client.ts";
 import { frame, HANDLE_PATTERN, isPersonHandle, safeHandle, safeRoom, sanitizeLine } from "./framing.ts";
 import { rosterAgentColumns } from "./identity.ts";
 
@@ -70,23 +71,49 @@ export interface ToolOutcome {
   details: Record<string, unknown>;
 }
 
-const OUTLOOK_TEXT: Readonly<Record<Outlook, string>> = {
-  [Outlook.Busy]: "busy, will see it at its next turn boundary",
-  [Outlook.Idle]: "idle, will be woken",
-  [Outlook.IdleNoWake]: "idle, will see it at its next run",
-  [Outlook.BlockedOnUser]: "blocked on its user",
-  [Outlook.Away]: "away",
-  [Outlook.NotAccepting]: "does not accept messages from other owners",
-  [Outlook.Present]: "a person, has the room open",
-};
+/** The words of the confirmed dashboard (its outlook table) for a recipient that is an agent session. */
+const WILL_NOT_WAKE = "idle, will not wake";
+const HELD = "held: waits for a prompt in its terminal";
 /** A person's outlook is Present or Away. */
 const PERSON_AWAY = "a person, away";
-const OUTLOOK_ORDER: readonly Outlook[] = [Outlook.Busy, Outlook.Idle, Outlook.IdleNoWake, Outlook.BlockedOnUser, Outlook.Away, Outlook.NotAccepting, Outlook.Present];
+const PERSON_PRESENT = "a person, has the room open";
+/** The order of the room summary's counts. */
+const OUTLOOK_ORDER: readonly Outlook[] = [Outlook.Busy, Outlook.Idle, Outlook.BudgetRestored, Outlook.IdleNoWake, Outlook.Held, Outlook.BudgetSpent,
+  Outlook.BlockedOnUser, Outlook.Unknown, Outlook.Away, Outlook.NotAccepting, Outlook.Present];
 
-/** What a sender is told about one recipient; a person is told apart by its handle. */
-function outlookText(handle: string, outlook: Outlook): string {
-  return outlook === Outlook.Away && isPersonHandle(handle) ? PERSON_AWAY : OUTLOOK_TEXT[outlook];
+/**
+ * What a sender is told about one recipient (rulings R24 and R25), in the words of the confirmed dashboard: a person
+ * is told apart by its handle, a session of the sender's own account (`owner`) by the owner part of its handle. A
+ * held session or one with waking switched off is described as such to its own account, and as one that will not wake
+ * to another. BudgetRestored only answers a message of a person; it is named all the same.
+ */
+export function outlookText(handle: string, outlook: Outlook, owner: string | null): string {
+  const own = owner !== null && handle.startsWith(`${owner}/`);
+  switch (outlook) {
+    case Outlook.Busy: return "sees it at its next turn";
+    case Outlook.Idle: return "will be woken";
+    case Outlook.IdleNoWake: return own ? "reads it at its next run" : WILL_NOT_WAKE;
+    case Outlook.BudgetSpent: return WILL_NOT_WAKE;
+    case Outlook.BudgetRestored: return "wake budget restored, will be woken";
+    case Outlook.Held: return own ? HELD : WILL_NOT_WAKE;
+    case Outlook.BlockedOnUser: return "waiting for its user";
+    case Outlook.Away: return isPersonHandle(handle) ? PERSON_AWAY : "away";
+    case Outlook.NotAccepting: return "does not accept messages from other accounts";
+    case Outlook.Present: return PERSON_PRESENT;
+    case Outlook.Unknown: return "activity not reported";
+  }
 }
+
+/** An agent's activity in `who`, in the words of the confirmed roster (ruling R24). */
+export const ACTIVITY_TEXT: Readonly<Record<Activity, string>> = {
+  [Activity.Busy]: "busy",
+  [Activity.Idle]: "idle, wakes on a direct message",
+  [Activity.IdleBudgetSpent]: "idle, wake budget spent",
+  [Activity.IdleHeld]: HELD,
+  [Activity.IdleNoWake]: "idle, waking by chat is off",
+  [Activity.BlockedOnUser]: "waiting for its user",
+  [Activity.Unknown]: "activity not reported",
+};
 
 function digest(text: string, hexChars: number): string {
   return createHash("sha256").update(text, "utf8").digest("hex").slice(0, hexChars);
@@ -110,10 +137,10 @@ function joined(names: readonly string[]): string {
   return `${names.slice(0, -1).join(", ")} and ${names[names.length - 1]}`;
 }
 
-export function formatPostResult(result: PostResult, to: readonly string[]): string {
+export function formatPostResult(result: PostResult, to: readonly string[], owner: string | null): string {
   const replay = result.replayed ? " (replayed: this call had already been sent)" : "";
   if (to.length > 0) {
-    const lines = result.recipients.map((recipient) => `${safeHandle(recipient.handle)}: ${outlookText(recipient.handle, recipient.outlook)}`);
+    const lines = result.recipients.map((recipient) => `${safeHandle(recipient.handle)}: ${outlookText(recipient.handle, recipient.outlook, owner)}`);
     return [`sent #${result.seq} to ${joined(to.map(safeHandle))}${replay}`, ...lines].join("\n");
   }
   const others = result.recipients.length;
@@ -121,9 +148,15 @@ export function formatPostResult(result: PostResult, to: readonly string[]): str
   if (others === 0) return `${head}\nnobody else is in the room now`;
   const agents = result.recipients.filter((recipient) => !isPersonHandle(recipient.handle));
   const people = result.recipients.filter((recipient) => isPersonHandle(recipient.handle));
-  const counts = OUTLOOK_ORDER.map((outlook) => ({ outlook, count: agents.filter((recipient) => recipient.outlook === outlook).length }))
-    .filter((row) => row.count > 0)
-    .map((row) => `${row.count} ${OUTLOOK_TEXT[row.outlook]}`);
+  // Agents counted by what they are told, in the order of their outlooks: own and other sessions may share a text.
+  const byText = new Map<string, number>();
+  for (const outlook of OUTLOOK_ORDER) {
+    for (const recipient of agents.filter((agent) => agent.outlook === outlook)) {
+      const text = outlookText(recipient.handle, outlook, owner);
+      byText.set(text, (byText.get(text) ?? 0) + 1);
+    }
+  }
+  const counts = [...byText].map(([text, count]) => `${count} ${text}`);
   const present = people.filter((recipient) => recipient.outlook === Outlook.Present).length;
   if (present > 0) counts.push(`${present} ${present === 1 ? "person has" : "people have"} the room open`);
   if (people.length > present) counts.push(`${people.length - present} ${people.length - present === 1 ? "person" : "people"} away`);
@@ -147,7 +180,7 @@ function participantLine(participant: Participant, self: string | null, owner: s
   const agent = participant.agent === undefined ? ["?"] : rosterAgentColumns(participant.agent);
   return [
     `${safeHandle(participant.handle)}${you}`, ...agent,
-    `${participant.presence.toLowerCase()}, ${participant.activity.toLowerCase()}`, ...(about === "" ? [] : [about]),
+    `${participant.presence.toLowerCase()}, ${ACTIVITY_TEXT[participant.activity]}`, ...(about === "" ? [] : [about]),
   ].join(" · ");
 }
 
@@ -169,7 +202,7 @@ export async function runTool(session: ToolSession, toolCallId: string, params: 
     const requestId = requestIdFor(toolCallId, { room: session.room, to, body: params.body, replyTo: params.reply_to });
     const result = await session.client.post(new PostRequest(session.room, session.sessionKey, to, params.body, params.reply_to, requestId), signal);
     const recipients = result.recipients.map((recipient) => ({ handle: recipient.handle, outlook: recipient.outlook }));
-    return { text: formatPostResult(result, to), details: { action: "send", room: session.room, seq: result.seq, to, recipients, replayed: result.replayed, requestId } };
+    return { text: formatPostResult(result, to, session.owner), details: { action: "send", room: session.room, seq: result.seq, to, recipients, replayed: result.replayed, requestId } };
   }
   if (params.action === "read") {
     const limit = params.limit === undefined ? READ_LIMIT_DEFAULT : params.limit;
@@ -191,14 +224,19 @@ export async function runTool(session: ToolSession, toolCallId: string, params: 
 /** What the model is told when the room cannot be reached; the cause follows in parentheses. */
 export const TOOL_UNAVAILABLE = "unavailable";
 
+/** What the model is told after the server refused the same text again (reason `duplicate-body`). */
+export const DUPLICATE_BODY_GUIDANCE = "You sent the same text a moment ago, and it was delivered then. Do not send it again: change it, or send nothing.";
+
 /**
- * The error of a failed tool call, as `<code>: <message>`. A request that did
- * not get through (no connection, no response before the deadline) is
- * `unavailable`; a cancelled call and a refusal of the server keep their code.
+ * The error of a failed tool call, as `<code>: <message>`, or `<code> (<reason>): <message>` when the server gave a
+ * reason (ruling R27). A request that did not get through (no connection, no response before the deadline) is
+ * `unavailable`; a cancelled call and a refusal of the server keep their code. Nothing here reads the message text.
  */
 export function toolError(error: unknown): Error {
   if (!(error instanceof BlabberFailure)) return error instanceof Error ? error : new Error(String(error));
   const line = (text: string): string => sanitizeLine(text, 500);
   if (error.code === CLIENT_CODE.network) return new Error(`${TOOL_UNAVAILABLE}: the Blabber server cannot be reached (${line(error.detail)})`);
-  return new Error(`${line(error.code)}: ${line(error.detail)}`);
+  const reason = error.reason === null ? "" : ` (${line(error.reason)})`;
+  const guidance = error.reason === FAILURE_REASON.duplicateBody ? ` ${DUPLICATE_BODY_GUIDANCE}` : "";
+  return new Error(`${line(error.code)}${reason}: ${line(error.detail)}${guidance}`);
 }

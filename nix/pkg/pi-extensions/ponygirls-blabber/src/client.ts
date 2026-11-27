@@ -5,6 +5,7 @@
  * contract suite (`blabber/contract-suite`) as its session client.
  */
 import type { VersionInfo } from "@ponygirls/blabber-api/blabber/api/VersionInfo.js";
+import type { Identity } from "@ponygirls/blabber-api/blabber/api/Identity.js";
 import type { Ack } from "@ponygirls/blabber-api/blabber/api/Ack.js";
 import type { AttachRequest } from "@ponygirls/blabber-api/blabber/api/AttachRequest.js";
 import type { AttachResult } from "@ponygirls/blabber-api/blabber/api/AttachResult.js";
@@ -48,6 +49,22 @@ export const CLIENT_CODE = {
   cursorNotOfRoom: "cursor-not-of-room",
 } as const;
 
+/**
+ * The reasons of the contract (`Failure.reason`, ruling R27): a stable word for a refusal that a client must tell
+ * apart. The extension shows a reason with the code and branches on none but `duplicateBody`, never on a message
+ * text; a word it does not know is shown as it is.
+ */
+export const FAILURE_REASON = {
+  duplicateBody: "duplicate-body",
+  roomArchived: "room-archived",
+  roomFull: "room-full",
+  nickTaken: "nick-taken",
+  sequenceExhausted: "sequence-exhausted",
+  actorMismatch: "actor-mismatch",
+  replyAudience: "reply-audience",
+  recipientNotActive: "recipient-not-active",
+} as const;
+
 export class BlabberFailure extends Error {
   readonly code: string;
   /** The server's (or client's) message without the code. */
@@ -56,24 +73,29 @@ export class BlabberFailure extends Error {
   readonly status: number | null;
   /** `Retry-After` of the response in milliseconds, when it was given in seconds. */
   readonly retryAfterMs: number | null;
+  /** The server's `Failure.reason`; null when it gave none, and for every failure of this client. */
+  readonly reason: string | null;
 
-  constructor(code: string, detail: string, status: number | null, retryAfterMs: number | null) {
+  constructor(code: string, detail: string, status: number | null, retryAfterMs: number | null, reason: string | null) {
     super(`${code}: ${detail}`);
     this.name = "BlabberFailure";
     this.code = code;
     this.detail = detail;
     this.status = status;
     this.retryAfterMs = retryAfterMs;
+    this.reason = reason;
   }
 }
 
 export function clientFailure(code: string, detail: string): BlabberFailure {
-  return new BlabberFailure(code, detail, null, null);
+  return new BlabberFailure(code, detail, null, null, null);
 }
 
 export interface BlabberClient {
   /** `GET /api/versions`; needs no credentials. */
   versions(signal: AbortSignal): Promise<VersionInfo>;
+  /** The account and credential of the token, and the limits the server enforces (ruling R26). */
+  whoami(signal: AbortSignal): Promise<Identity>;
   attach(request: AttachRequest, signal: AbortSignal): Promise<AttachResult>;
   detach(request: DetachRequest, signal: AbortSignal): Promise<Ack>;
   post(request: PostRequest, signal: AbortSignal): Promise<PostResult>;
