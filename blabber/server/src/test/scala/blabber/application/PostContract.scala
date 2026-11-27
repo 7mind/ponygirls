@@ -55,8 +55,8 @@ trait PostContract { self: ContractBase =>
     _ <- world.attach(Bob, "pi:b1", "reviewer")
     _ <- world.post(Alice, "pi:a1", "one")
     exhausted <- World.create(new ExhaustedStore(world.store), limits)
-    _ <- expectFault(exhausted.post(Alice, "pi:a1", "beyond"), FaultCode.Conflict)
-    _ <- expectFault(exhausted.attach(Alice, "pi:a1", "api", topic = Some("beyond")), FaultCode.Conflict)
+    _ <- expectRefusal(exhausted.post(Alice, "pi:a1", "beyond"), FaultCode.Conflict, FaultReason.SequenceExhausted)
+    _ <- expectRefusal(exhausted.attach(Alice, "pi:a1", "api", topic = Some("beyond")), FaultCode.Conflict, FaultReason.SequenceExhausted)
     stored <- world.history(Root)
     _ = assertEquals(bodies(stored), Vector("one"))
     next <- world.post(Alice, "pi:a1", "two")
@@ -87,8 +87,8 @@ trait PostContract { self: ContractBase =>
     _ <- world.pull(Bob, "pi:b1", after = 0, activity = Activity.Busy)
     room <- world.post(Alice, "pi:a1", "to the room", requestId = "room-1")
     direct <- world.post(Alice, "pi:a1", "to two", to = Vector("carol/worker", "bob/reviewer"), requestId = "direct-1")
-    _ = assertEquals(room.recipients, Vector(RecipientOutlook("bob/reviewer", Outlook.Busy), RecipientOutlook("carol/worker", Outlook.IdleNoWake)))
-    _ = assertEquals(direct.recipients, Vector(RecipientOutlook("carol/worker", Outlook.IdleNoWake), RecipientOutlook("bob/reviewer", Outlook.Busy)))
+    _ = assertEquals(room.recipients, Vector(RecipientOutlook("bob/reviewer", Outlook.Busy), RecipientOutlook("carol/worker", Outlook.Unknown)))
+    _ = assertEquals(direct.recipients, Vector(RecipientOutlook("carol/worker", Outlook.Unknown), RecipientOutlook("bob/reviewer", Outlook.Busy)))
     // A recipient renames itself and stops accepting, another leaves, a third joins, and everybody goes away.
     _ <- world.attach(Bob, "pi:b1", "renamed", accept = Accept.Own)
     _ <- world.detachSession(Carol, "pi:c1")
@@ -211,7 +211,7 @@ trait PostContract { self: ContractBase =>
     _ <- world.time.advance(1.milli)
     posted <- world.post(Alice, "pi:a1", "who is there")
     expected = Map("bob/busy" -> Outlook.Busy, "bob/idle" -> Outlook.Idle, "bob/nowake" -> Outlook.IdleNoWake, "bob/blocked" -> Outlook.BlockedOnUser,
-      "bob/unknown" -> Outlook.IdleNoWake, "bob/fresh" -> Outlook.IdleNoWake, "bob/own" -> Outlook.NotAccepting, "alice/mine" -> Outlook.Busy,
+      "bob/unknown" -> Outlook.Unknown, "bob/fresh" -> Outlook.Unknown, "bob/own" -> Outlook.NotAccepting, "alice/mine" -> Outlook.Busy,
       "carol/away" -> Outlook.Away)
     _ = assertEquals(posted.recipients.map(r => r.handle -> r.outlook).toMap, expected)
     direct <- world.post(Alice, "pi:a1", "to three", to = Vector("carol/away", "bob/own", "bob/busy"))
@@ -231,7 +231,7 @@ trait PostContract { self: ContractBase =>
       refused <- List(
         world.post(Bob, "pi:b1", "to the room", replyTo = Some(direct.seq)),
         world.post(Bob, "pi:b1", "to carol", to = Vector("carol/worker"), replyTo = Some(direct.seq)),
-        world.post(Bob, "pi:b1", "to alice and carol", to = Vector("alice/api", "carol/worker"), replyTo = Some(direct.seq))).traverse(expectFault(_, FaultCode.Invalid))
+        world.post(Bob, "pi:b1", "to alice and carol", to = Vector("alice/api", "carol/worker"), replyTo = Some(direct.seq))).traverse(expectRefusal(_, FaultCode.Invalid, FaultReason.ReplyAudience))
       _ = assertEquals(refused.map(_.message).distinct, List(onlyParticipants))
       reply <- world.post(Bob, "pi:b1", "back to alice", to = Vector("alice/api"), replyTo = Some(direct.seq))
       // Other sessions of the parties' accounts are participants of the conversation too.

@@ -59,6 +59,22 @@ export function isFailureCode(code: string): code is FailureCode {
   return Object.hasOwn(FAILURE_STATUS, code);
 }
 
+/**
+ * The reasons of the contract (`Failure.reason`, ruling R27): a stable word for a refusal that a client must tell
+ * apart, absent unless the contract lists one. A client ignores a reason it does not know.
+ */
+export const FAILURE_REASON = {
+  duplicateBody: "duplicate-body",
+  roomArchived: "room-archived",
+  roomFull: "room-full",
+  nickTaken: "nick-taken",
+  sequenceExhausted: "sequence-exhausted",
+  actorMismatch: "actor-mismatch",
+  replyAudience: "reply-audience",
+  recipientNotActive: "recipient-not-active",
+} as const;
+export type FailureReason = (typeof FAILURE_REASON)[keyof typeof FAILURE_REASON];
+
 /** Codes a client produces itself; they never come from a server. */
 export const CLIENT_CODE = {
   /** The caller's signal ended the request. */
@@ -83,14 +99,17 @@ export class BlabberFailure extends Error {
   readonly status: number | null;
   /** `Retry-After` in milliseconds, when the refusal carries one. */
   readonly retryAfterMs: number | null;
+  /** `Failure.reason`, when the refusal carries one; possibly a word this client does not know. */
+  readonly reason: string | null;
 
-  constructor(code: string, detail: string, status: number | null, retryAfterMs: number | null) {
+  constructor(code: string, detail: string, status: number | null, retryAfterMs: number | null, reason: string | null) {
     super(`${code}: ${detail}`);
     this.name = "BlabberFailure";
     this.code = code;
     this.detail = detail;
     this.status = status;
     this.retryAfterMs = retryAfterMs;
+    this.reason = reason;
   }
 }
 

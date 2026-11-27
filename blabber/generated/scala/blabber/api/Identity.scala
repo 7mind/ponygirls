@@ -11,7 +11,8 @@ package blabber.api {
     browser: Boolean,
     actor: String,
     admin: Boolean,
-    versions: VersionInfo
+    versions: VersionInfo,
+    limits: Limits
   ) extends BaboonGeneratedLatest {
     override def baboonDomainVersion: String = Identity.baboonDomainVersion
     override def baboonDomainIdentifier: String = Identity.baboonDomainIdentifier
@@ -48,7 +49,8 @@ package blabber.api {
         "browser" -> Json.fromBoolean(value.browser),
         "actor" -> Json.fromString(value.actor),
         "admin" -> Json.fromBoolean(value.admin),
-        "versions" -> VersionInfo_JsonCodec.instance.encode(ctx, value.versions)
+        "versions" -> VersionInfo_JsonCodec.instance.encode(ctx, value.versions),
+        "limits" -> Limits_JsonCodec.instance.encode(ctx, value.limits)
       )
     }
     
@@ -67,7 +69,8 @@ package blabber.api {
             actor <- getField(jsonObject, "actor").flatMap(v => decodeString(v.hcursor))
             admin <- getField(jsonObject, "admin").flatMap(v => decodeBoolean(v.hcursor))
             versions <- getField(jsonObject, "versions").flatMap(v => VersionInfo_JsonCodec.circeDecoder(v.hcursor))
-          } yield Identity(userId,userType,displayName,tokenId,browser,actor,admin,versions)
+            limits <- getField(jsonObject, "limits").flatMap(v => Limits_JsonCodec.circeDecoder(v.hcursor))
+          } yield Identity(userId,userType,displayName,tokenId,browser,actor,admin,versions,limits)
         case _ => Left(new IllegalArgumentException("Cannot decode $wire to Identity: object expected"))
       }
     }

@@ -26,7 +26,7 @@ abstract class ContractBase(adapter: StoreAdapter) extends ChatSuite {
 
 abstract class ChatContract(adapter: StoreAdapter) extends ContractBase(adapter)
   with AttachContract with DetachContract with PostContract with VisibilityContract with PullContract with LimitsContract with RetentionContract
-  with PeopleContract with ArchiveContract with HistoryContract with RoomListContract
+  with PeopleContract with ArchiveContract with HistoryContract with RoomListContract with OutlookContract
 
 final class MemoryChatSuite extends ChatContract(MemoryAdapter)
 final class PostgresChatSuite extends ChatContract(PostgresAdapter)

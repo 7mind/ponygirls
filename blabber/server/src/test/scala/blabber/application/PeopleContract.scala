@@ -55,10 +55,10 @@ trait PeopleContract { self: ContractBase =>
     _ <- world.join(AlicePerson)
     _ <- world.join(BobPerson)
     unseen <- world.say(AlicePerson, "before bob's tab shows the room")
-    _ = assertEquals(unseen.recipients, Vector(RecipientOutlook("bob/human", Outlook.Away), RecipientOutlook("bob/reviewer", Outlook.IdleNoWake)))
+    _ = assertEquals(unseen.recipients, Vector(RecipientOutlook("bob/human", Outlook.Away), RecipientOutlook("bob/reviewer", Outlook.Unknown)))
     _ <- world.service.shows(BobPerson, MainRoom)
     room <- world.say(AlicePerson, "hello")
-    _ = assertEquals(room.recipients, Vector(RecipientOutlook("bob/human", Outlook.Present), RecipientOutlook("bob/reviewer", Outlook.IdleNoWake)))
+    _ = assertEquals(room.recipients, Vector(RecipientOutlook("bob/human", Outlook.Present), RecipientOutlook("bob/reviewer", Outlook.Unknown)))
     pulled <- world.pull(Bob, "pi:b1", after = 1)
     _ = assertEquals(pulled.messages.map(m => (m.seq, m.kind, m.actor, m.sender.map(s => s.handle -> s.kind), m.agent, m.event, m.body)),
       Vector((2, MessageKind.Chat, "alice", Some("alice/human" -> ParticipantKind.Human), None, None, "hello")))
@@ -84,8 +84,8 @@ trait PeopleContract { self: ContractBase =>
     _ <- expectFault(world.say(AlicePerson, "to me", to = Vector("alice/human")), FaultCode.Invalid)
     _ <- expectFault(world.say(AlicePerson, ""), FaultCode.Invalid)
     _ <- expectFault(world.say(AlicePerson, "x" * 17), FaultCode.TooLarge)
-    _ <- expectFault(world.say(AlicePerson, "once"), FaultCode.Conflict)
-    _ <- expectFault(world.say(AlicePerson, "to nobody", to = Vector("carol/human")), FaultCode.Invalid)
+    _ <- expectRefusal(world.say(AlicePerson, "once"), FaultCode.Conflict, FaultReason.DuplicateBody)
+    _ <- expectRefusal(world.say(AlicePerson, "to nobody", to = Vector("carol/human")), FaultCode.Invalid, FaultReason.RecipientNotActive)
     _ <- world.say(AlicePerson, "two")
     _ <- world.say(AlicePerson, "three")
     _ <- expectFault(world.say(AlicePerson, "four"), FaultCode.RateLimited)
@@ -116,7 +116,7 @@ trait PeopleContract { self: ContractBase =>
     _ <- world.service.leave(AlicePerson, MainRoom)
     left <- world.participant(Bob, "alice/human")
     _ = assertEquals((left.presence, left.participant.leftAt), (Presence.Left, Some(Start)))
-    refused <- expectFault(world.post(Bob, "pi:b1", "to alice", to = Vector("alice/human")), FaultCode.Invalid)
+    refused <- expectRefusal(world.post(Bob, "pi:b1", "to alice", to = Vector("alice/human")), FaultCode.Invalid, FaultReason.RecipientNotActive)
     _ = assertEquals(refused.message, "no active participant alice/human; active: bob/reviewer")
     _ <- world.post(Bob, "pi:b1", "to the room")
     read <- world.history(AlicePerson)
@@ -150,7 +150,7 @@ trait PeopleContract { self: ContractBase =>
     fromBob <- world.say(BobPerson, "from bob in person")
     _ = assertEquals(fromBob.recipients, Vector(RecipientOutlook("alice/api", Outlook.NotAccepting), RecipientOutlook("alice/human", Outlook.Away)))
     fromAlice <- world.say(AlicePerson, "from alice in person", to = Vector("alice/api"))
-    _ = assertEquals(fromAlice.recipients, Vector(RecipientOutlook("alice/api", Outlook.IdleNoWake)))
+    _ = assertEquals(fromAlice.recipients, Vector(RecipientOutlook("alice/api", Outlook.Unknown)))
     pulled <- world.pull(Alice, "pi:a1", after = 0)
     _ = assertEquals(bodies(pulled.messages), Vector("from alice in person"))
   } yield () }
@@ -158,12 +158,12 @@ trait PeopleContract { self: ContractBase =>
   checkWith("a person counts against participantsPerRoom", limits.copy(participantsPerRoom = 2)) { world => for {
     _ <- world.attach(Alice, "pi:a1", "api")
     _ <- world.join(BobPerson)
-    _ <- expectFault(world.join(CarolPerson), FaultCode.Conflict)
-    _ <- expectFault(world.attach(Carol, "pi:c1", "worker"), FaultCode.Conflict)
+    _ <- expectRefusal(world.join(CarolPerson), FaultCode.Conflict, FaultReason.RoomFull)
+    _ <- expectRefusal(world.attach(Carol, "pi:c1", "worker"), FaultCode.Conflict, FaultReason.RoomFull)
     _ <- world.join(BobPerson, about = "still in")
     _ <- world.service.leave(BobPerson, MainRoom)
     _ <- world.join(CarolPerson)
-    _ <- expectFault(world.join(BobPerson), FaultCode.Conflict)
+    _ <- expectRefusal(world.join(BobPerson), FaultCode.Conflict, FaultReason.RoomFull)
   } yield () }
 
   check("a person is removed by handle by its own account, from a token or a browser session, or by an administrator, who is logged") { world => for {
@@ -221,7 +221,7 @@ trait PeopleContract { self: ContractBase =>
     _ <- world.join(AlicePerson)
     direct <- world.post(Bob, "pi:b1", "to alice's agent", to = Vector("alice/api"))
     refused <- List(world.say(AlicePerson, "to the room", replyTo = Some(direct.seq)),
-      world.say(AlicePerson, "to carol", to = Vector("carol/worker"), replyTo = Some(direct.seq))).traverse(expectFault(_, FaultCode.Invalid))
+      world.say(AlicePerson, "to carol", to = Vector("carol/worker"), replyTo = Some(direct.seq))).traverse(expectRefusal(_, FaultCode.Invalid, FaultReason.ReplyAudience))
     _ = assertEquals(refused.map(_.message).distinct, List("a reply to a direct message can only be addressed to its participants"))
     reply <- world.say(AlicePerson, "to bob's agent", to = Vector("bob/reviewer"), replyTo = Some(direct.seq))
     carol <- world.history(Carol)

@@ -1,6 +1,6 @@
 package blabber.support
 
-import blabber.domain.{Fault, FaultCode}
+import blabber.domain.{Fault, FaultCode, FaultReason}
 import cats.effect.IO
 import scala.concurrent.duration.*
 
@@ -14,8 +14,12 @@ abstract class ChatSuite extends munit.FunSuite {
   /** A test body blocks its thread, which munit's own timeout cannot interrupt: a program that never ends fails here. */
   def run[A](program: IO[A]): A =
     program.timeoutTo(RunBound, IO.raiseError(new AssertionError(s"the test did not end within $RunBound"))).unsafeRunSync()
-  def expectFault[A](program: IO[A], code: FaultCode): IO[Fault] = program.attempt.map {
-    case Left(fault: Fault) => assertEquals(fault.code, code, fault.message); fault
+  /** A refusal with `code` and without a reason (ruling R27: a reason only where the contract lists one). */
+  def expectFault[A](program: IO[A], code: FaultCode): IO[Fault] = refusal(program, code, None)
+  /** A refusal with `code` and `reason`. */
+  def expectRefusal[A](program: IO[A], code: FaultCode, reason: FaultReason): IO[Fault] = refusal(program, code, Some(reason))
+  private def refusal[A](program: IO[A], code: FaultCode, reason: Option[FaultReason]): IO[Fault] = program.attempt.map {
+    case Left(fault: Fault) => assertEquals((fault.code, fault.reason), (code, reason), fault.message); fault
     case Left(other) => fail(s"expected ${code.wire}, got ${other.getClass.getName}")
     case Right(_) => fail(s"expected ${code.wire}, the operation succeeded")
   }
