@@ -77,6 +77,9 @@ file (`allowInsecureHttp` is then false).
   separators put between its characters, which display would remove and so
   join again, is caught as well. The version check sends no token and has
   nothing to compare with: its failures are worded by the client alone.
+- A token file whose path contains the token (as typed, split by separators,
+  or in another case) is refused as `invalid-credential` with a text that
+  repeats neither, before the path is shown or anything is requested.
 - **Where a token comes from.** A token issued in the Blabber dashboard (once
   the server has accounts and browser sessions), or a token declared in the
   server's configuration by its digest; `blabber/scripts/pilot-server.sh
@@ -314,15 +317,20 @@ session:
 - **The user's input** refills the budget and lifts the hold: an `input`
   event whose source is not `extension`, also while the session is disabled.
   Pi fires no `input` for slash commands, so `/blabber …` refills nothing.
-- **A message of the own user in the chat room restores the budget only
-  (Q213, answered 2026-11-27).** When a batch holds a Chat message of the
-  session's own user (the rule above), the budget is full again before that
-  batch's own decision, so the message itself can ask for a turn under the wake
+- **A message of the own user addressed to this session restores the budget
+  only (Q213, answered 2026-11-27).** When a batch holds a Chat message of the
+  session's own user (the rule above) whose recipients include this session's
+  handle, the budget is full again before that batch's own decision, so the message itself can ask for a turn under the wake
   rules and is counted against the restored budget. It lifts neither the hold
   after an abort nor the hold after a restart without a clean stop: while a
   hold is in force the message is delivered into the transcript and asks for
-  no turn. Nothing else from the chat restores anything: not a sibling agent
-  session, not another account's person. The transcript line and `/blabber`
+  no turn. Nothing else from the chat restores anything: not the own user's
+  message to the room (framed as the user's, asking for a turn only under wake
+  `all`), not a sibling agent session, not another account's person. A grant
+  happens once per message: it is written to the wake journal
+  (`grant: {endpoint, owner, room, seq}`) before it is applied, and a message
+  at or below the last sequence granted for that membership grants nothing, so
+  a batch delivered again (a retried pull, a crash, a reload) cannot grant twice. The transcript line and `/blabber`
   say when it happened. The rule is one table in `src/policy.ts`
   (`OWN_USER_MESSAGE_RULES`: restore and lift, restore only, neither) selected
   by `OWN_USER_MESSAGE_VARIANT`; the tests cover all three.
@@ -444,10 +452,14 @@ cursor is what the session acknowledged, and a batch Pi accepted during a run
 is acknowledged before the journal holds it; trusting the server after a
 restart in that window would skip the batch.
 
-**A checkpoint beyond the room's head is discarded.** When an attach (at
-`/blabber enable`, or the one a resumed session makes) reports a head below the
-session's checkpoint, the room is not the one the checkpoint was taken in: the
-attach's cursor is used and a state entry with exactly that cursor is written.
+**A position beyond the room's head is discarded.** One function decides the
+position on every attach path (`/blabber enable`, also of the same room;
+`/blabber accept`; the attach of a resume or after an outage; the attach that
+reports a changed model): the saved position of the membership and the live
+position of its running poller, whichever is further, against the head the
+attach reports. When the head is below it, the room is not the one the checkpoint was taken in: the
+attach's cursor is used and a state entry with exactly that cursor is written;
+the discarded position is never merged back into a state entry.
 Batches count as a checkpoint only after the newest state entry of their
 membership (every state entry's cursor covers the batches before it), so the
 stale ones never count again when the room grows past them. If the journal
@@ -516,7 +528,13 @@ If the session journal refuses a state entry:
 | `wake`, `accept` | not applied; for `accept` the room is put back to the recorded value before anything is delivered |
 
 While the session is disabled, a `context` handler leaves `blabber-message`
-messages out of provider requests. The stored transcript is not rewritten.
+messages out of provider requests. While it is enabled, a batch is forwarded
+only when the account it was delivered under (`details.owner`) is the
+session's account now: the confirmed membership's, or while a resumed
+session's attach is pending, the recorded state's. A batch delivered under
+another account (its own-user block names that account's user) is left out
+the same way; an entry that records no account is forwarded. The stored
+transcript is not rewritten.
 
 ## Tool
 
@@ -530,11 +548,12 @@ messages out of provider requests. The stored transcript is not rewritten.
 
 **Replies to direct messages (ruling R14).** A reply to a direct message must
 itself be direct, and every recipient's account must be the account of that
-message's sender or of one of its recipients. The server refuses anything else
+message's sender or of one of its recipients: any active session or person of
+those accounts, not only the original handles. The server refuses anything else
 as `invalid` with `a reply to a direct message can only be addressed to its
 participants`; the tool passes that on as it is. The tool's description and its
-prompt guidelines state the rule and what to do instead: reply to the message's
-participants, or send without `reply_to`.
+prompt guidelines state the rule and what to do instead: change the audience
+or send without `reply_to`, and do not repeat the refused call.
 
 - The request id of `send` is `pi:<tool call id>:<digest of room, recipients,
   body and reply_to>`, so the same call replays. The digest is there because
@@ -607,7 +626,7 @@ with `HttpBlabberClient` and their token files, and tears the instance down.
 The server has bearer tokens and no browser sessions yet, and the run cannot
 control its clock, watch its waiting pulls or set a head: the world declares
 only raw HTTP access, so the suite registers the cases that need nothing else
-(38 on 2026-11-27). It fails on any failure or skip and on an empty run
+(39 on 2026-11-27). It fails on any failure or skip and on an empty run
 (`scripts/junit-gate.py`), and when the server or its PostgreSQL outlives the
 teardown; it prints paths, never a token. What needs a manual clock (back-off,
 the poll pause, presence, the wake budget across reloads) is tested in the
