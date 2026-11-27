@@ -38,6 +38,7 @@ object Accounts {
   /** A password-hash file of `password`, hashed once per run. */
   def passwordFile(id: String, password: String): String =
     hashes.getOrElseUpdate(id + "\u0000" + password, credentials.file(s"$id-${hashes.size}.pbkdf2", ponygirls.auth.Password.hash(password.toCharArray) + "\n"))
+  def file(name: String, content: String): String = credentials.file(name, content)
   def tokenFile(name: String, token: String): String = credentials.file(name + ".sha256", credentials.digestHex(token) + "\n")
   def person(id: String, name: String, token: String, admin: Boolean, enabled: Boolean = true): DeclaredUserConfig =
     DeclaredUserConfig(id, "human", name, Vector(DeclaredTokenConfig(id, tokenFile(id, token))), Some(id), Some(passwordFile(id, password(id))), enabled, admin)

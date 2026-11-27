@@ -101,11 +101,7 @@ final class Http(callers: Callers, sessions: LiveSessions, accounts: PartialFunc
         admitted match {
           case None => upgrade.build(Stream.emit(LiveHub.closeFrame(LiveHub.SignedOut)), _.drain)
           case Some(browser) => Deferred[IO, Option[LiveSocket]].flatMap { opened =>
-            // The socket's standing is the upgrade's credential checked again: empty once it no longer authenticates the same
-            // account and session (any refusal), a failure (an outage) otherwise.
-            val standing = callers.recheck(request, Admission.Live, browser).map(now => Option(Standing(now.caller.administrator))).recover {
-              case fault: Fault if fault.code != FaultCode.Unavailable => None
-            }
+            val standing = Http.standing(callers, request, browser)
             // The socket is registered for as long as its frames are sent, which ends with its close frame or the connection.
             val send = Stream.resource(hub.register(browser.caller, standing)).flatMap {
               case None => Stream.eval(opened.complete(None)).drain ++ Stream.emit(LiveHub.closeFrame(LiveHub.TryLater))
@@ -192,6 +188,13 @@ final class Http(callers: Callers, sessions: LiveSessions, accounts: PartialFunc
 }
 
 object Http {
+  /** A live socket's standing: the upgrade's credential checked again through `callers` ([[Callers.recheck]]), with the
+    * administrator role read now; empty once it no longer authenticates the same account and session (any refusal), a
+    * failure (an outage) otherwise. */
+  def standing(callers: Callers, upgrade: Request[IO], admitted: Admitted): IO[Option[Standing]] =
+    callers.recheck(upgrade, Admission.Live, admitted).map(now => Option(Standing(now.caller.administrator))).recover {
+      case fault: Fault if fault.code != FaultCode.Unavailable => None
+    }
   /** A JSON answer: its content type and the service's caching rule. */
   def json(status: Status, value: Json): Response[IO] = Response[IO](status).withEntity(value.noSpaces)
     .putHeaders(Header.Raw(CIString("Content-Type"), "application/json"), Header.Raw(CIString("Cache-Control"), "no-store"))
