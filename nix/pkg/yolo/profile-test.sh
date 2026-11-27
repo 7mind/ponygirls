@@ -1252,15 +1252,30 @@ assert_eq "a staging directory inside the workspace: the launch proceeds" "0" "$
 assert_masked "a staging directory inside the workspace is masked" --rw "$PROJECT_DIR" ""
 rm -rf "$PROBE_XDG"
 PROBE_XDG="$FAKE_XDG"
-# F08: a staging path the bind specification cannot carry (a comma) is refused.
-PROBE_XDG="$WORKDIR/xdg,comma"
-mkdir -p "$PROBE_XDG"
-run_probe_yolo cmd true
-assert_eq "a staging directory with a comma is refused" "3" "$STATUS"
-assert_contains "the comma refusal says why" "$OUT" "contains a comma"
-assert_absent "the comma refusal starts no sandbox" "$PROBE_DIR/argv"
-rm -rf "$PROBE_XDG"
+# An XDG_RUNTIME_DIR that cannot hold the staging directory (missing, as
+# after su; not writable; with a comma, which a bind specification cannot
+# carry) is set aside with a warning, as the XDG specification asks, and the
+# credentials are staged in /tmp; the launch proceeds.
+UNWRITABLE_XDG="$WORKDIR/xdg-unwritable"
+mkdir -p "$UNWRITABLE_XDG"
+chmod 500 "$UNWRITABLE_XDG"
+for PROBE_XDG in "$WORKDIR/xdg-missing" "$UNWRITABLE_XDG" "$WORKDIR/xdg,comma"; do
+  [[ "$PROBE_XDG" == *,* ]] && mkdir -p "$PROBE_XDG"
+  run_probe_yolo cmd true
+  assert_eq "XDG_RUNTIME_DIR $PROBE_XDG: the launch proceeds" "0" "$STATUS"
+  assert_contains "XDG_RUNTIME_DIR $PROBE_XDG: a warning names it" "$OUT" "warning: XDG_RUNTIME_DIR '$PROBE_XDG' cannot hold the credential staging directory"
+  TESTS_RUN=$((TESTS_RUN + 1))
+  if ! STAGED_IN="$(staging_of_argv)" || [[ "$STAGED_IN" != /tmp/yolo-secrets.* ]]; then
+    echo "FAIL: XDG_RUNTIME_DIR $PROBE_XDG: the credentials are staged in /tmp -- [${STAGED_IN-}]"
+    FAILURES=$((FAILURES + 1))
+  fi
+done
+chmod 700 "$UNWRITABLE_XDG"
+rm -rf "$UNWRITABLE_XDG" "$WORKDIR/xdg,comma"
+# TMPDIR plays no part in the staging (as on main).
 PROBE_XDG="$FAKE_XDG"
+TMPDIR="$PROJECT_DIR/tmpdir-inside" run_probe_yolo cmd true
+assert_eq "TMPDIR inside the workspace: the launch proceeds" "0" "$STATUS"
 # F08: a credential bind whose source is missing stops the launch. The shadow
 # jq (run while the agent prompt is composed, after staging) removes the
 # token copies once they exist.
