@@ -1,0 +1,235 @@
+package blabber.http
+
+import blabber.api
+import blabber.domain.{LiveLimits, Presence}
+import blabber.support.*
+import cats.effect.{IO, Resource}
+import cats.syntax.all.*
+import com.comcast.ip4s.{Host, Port}
+import fs2.io.net.Network
+import java.net.Socket
+import java.nio.charset.StandardCharsets
+import org.http4s.{Header, Method}
+import org.http4s.ember.server.EmberServerBuilder
+import org.typelevel.ci.CIString
+import scala.concurrent.duration.*
+
+/** The live socket behind the production listener (http4s Ember with the watched connections, as `Main` builds it),
+  * driven by a WebSocket client that does only what the test tells it. Browser sessions come from the test stand-in
+  * of the account layer ([[TestCallers]], [[TestSessions]]). */
+final class LiveSuite extends ChatSuite {
+  private final class Listening(val routes: Routes, val port: Int) {
+    /** An upgrade request of the browser session of `account` (none: without a credential) from the service's origin. */
+    def open(account: Option[String], headers: Vector[(String, String)] = Vector.empty): IO[Either[Refusal, RawWebSocket]] = {
+      val key = RawWebSocket.key()
+      RawWebSocket.open(port, "/api/v1/live", key, RawWebSocket.upgrade(key) ++ Vector("Origin" -> TestSessions.Origin) ++
+        account.map(TestCallers.SessionHeader -> _).toVector ++ headers)
+    }
+    /** A socket of `account`'s browser session, opened once every commit so far was offered to the sockets before it. */
+    def socket(account: String): IO[RawWebSocket] =
+      eventually("every commit was offered")(routes.world.commits.settled) *> open(Some(account)).map(_.fold(refusal => fail("refused: " + refusal), identity))
+  }
+  private def listening(live: LiveLimits): Resource[IO, Listening] = for {
+    routes <- Routes.create(Fixtures.limits, new blabber.storage.MemoryChatStore, live)
+    server <- EmberServerBuilder.default[IO](using IO.asyncForIO, routes.connections.network(Network[IO])).withHost(Host.fromString("127.0.0.1").get)
+      .withPort(Port.fromInt(0).get).withShutdownTimeout(1.second).withMaxConnections(64).withHttpWebSocketApp(routes.http.app).build
+  } yield new Listening(routes, server.addressIp4s.port.value)
+  private def check(name: String, live: LiveLimits = Fixtures.live)(body: Listening => IO[Unit]): Unit = test(name) { run(listening(live).use(body)) }
+
+  private def ping(nonce: String, clientTs: String, room: String): String =
+    s"""{"kind":"ping","nonce":"$nonce","clientTs":$clientTs,"serverTs":null,"room":$room,"head":null}"""
+  private def frame(text: String): api.LiveFrame = Wire.decode(api.LiveFrame.codecJson, io.circe.parser.parse(text).fold(throw _, identity))
+  /** The next frame, which must be a close frame with `code`. */
+  private def closesWith(socket: RawWebSocket, code: Int): IO[Unit] = socket.frame.map { received =>
+    assertEquals((received.opcode, received.closeCode), (RawFrame.Close, code), received.text)
+  }
+  private def textOf(socket: RawWebSocket): IO[String] = socket.frame.map { received =>
+    assertEquals(received.opcode, RawFrame.Text, received.text)
+    received.text
+  }
+
+  test("the production heartbeat is 30 s") {
+    assertEquals(LiveTiming.Production, LiveTiming(30.seconds))
+  }
+
+  check("a socket is upgraded through the watched listener while a pull on another connection still notices that its client went away") { server =>
+    val world = server.routes.world
+    for {
+      _ <- server.routes.browser("join", "alice", api.JoinRequest.codecJson, api.JoinRequest("deploy-sync", "", None))
+      _ <- server.routes.attach(Accounts.Bob, "pi:b1", "reviewer")
+      socket <- server.socket("alice")
+      _ <- eventually("the socket is registered")(server.routes.hub.open.map(_ == 1))
+      // The upgraded connection is one the listener watches.
+      watched <- server.routes.connections.count
+      _ = assertEquals(watched, 1)
+      pulling <- IO.blocking(new Socket("127.0.0.1", server.port))
+      body = """{"room":"deploy-sync","sessionKey":"pi:b1","after":0,"limit":50,"waitMs":25000,"activity":"Idle"}""".getBytes(StandardCharsets.UTF_8)
+      _ <- IO.blocking {
+        pulling.getOutputStream.write((s"POST /api/v1/pull HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer ${Accounts.Bob}\r\nContent-Type: application/json\r\n" +
+          s"Content-Length: ${body.length}\r\n\r\n").getBytes(StandardCharsets.US_ASCII) ++ body)
+        pulling.getOutputStream.flush()
+      }
+      _ <- eventually("the pull waits")(world.signals.subscribers("deploy-sync").map(_ == 1))
+      _ <- IO.blocking(pulling.close())
+      _ <- eventually("the pull's waiter is gone")(world.signals.rooms.map(_ == 0))
+      _ <- eventually("the pull is logged as closed by its client")(server.routes.lines.get.map(_.exists(line => line.contains("\"route\":\"pull\"") && line.contains("\"status\":499"))))
+      // The socket still serves, and a commit reaches it.
+      _ <- socket.text(ping("n1", "1", "null"))
+      pong <- textOf(socket)
+      _ = assertEquals(frame(pong).kind, "pong")
+      _ <- server.routes.post(Accounts.Bob, "pi:b1", "after the pull")
+      hint <- textOf(socket)
+      _ = assertEquals(hint, """{"kind":"room","nonce":null,"clientTs":null,"serverTs":null,"room":"deploy-sync","head":1}""")
+      _ <- socket.close
+      _ <- eventually("the socket is forgotten")((server.routes.hub.open, server.routes.connections.count).mapN((open, connections) => open == 0 && connections == 0))
+    } yield ()
+  }
+
+  check("without a credential the upgrade is switched and closed with 4401; a bearer caller, another origin and an invalid handshake are refused before it") { server =>
+    val routes = server.routes
+    for {
+      signedOut <- server.open(None).map(_.fold(refusal => fail("refused: " + refusal), identity))
+      _ <- closesWith(signedOut, LiveHub.SignedOut)
+      unknown <- server.open(Some("nobody")).map(_.fold(refusal => fail("refused: " + refusal), identity))
+      _ <- closesWith(unknown, LiveHub.SignedOut)
+      bearer <- server.open(None, Vector("Authorization" -> s"Bearer ${Accounts.Alice}"))
+      _ = assertEquals(bearer, Left(Refusal(403, """{"code":"forbidden","message":"this operation needs a browser session"}""")))
+      tokenOnly <- routes.send(routes.request(Method.GET, "/api/v1/live", Some(Accounts.Root), None))
+      _ = assertEquals((tokenOnly.status, tokenOnly.failure.code), (403, "forbidden"))
+      foreignOrigin = """{"code":"forbidden","message":"the live socket needs the service's own origin"}"""
+      key = RawWebSocket.key()
+      withoutOrigin <- RawWebSocket.open(server.port, "/api/v1/live", key, RawWebSocket.upgrade(key) :+ (TestCallers.SessionHeader -> "alice"))
+      foreign <- RawWebSocket.open(server.port, "/api/v1/live", key, RawWebSocket.upgrade(key) ++ Vector("Origin" -> "http://other.test", TestCallers.SessionHeader -> "alice"))
+      twice <- server.open(Some("alice"), Vector("Origin" -> TestSessions.Origin))
+      signedOutForeign <- RawWebSocket.open(server.port, "/api/v1/live", key, RawWebSocket.upgrade(key) :+ ("Origin" -> "http://other.test"))
+      _ = List(withoutOrigin, foreign, twice, signedOutForeign).foreach(reply => assertEquals(reply, Left(Refusal(403, foreignOrigin))))
+      browser = (request: org.http4s.Request[IO]) => request.putHeaders(Header.Raw(CIString(TestCallers.SessionHeader), "alice"), Header.Raw(CIString("Origin"), TestSessions.Origin))
+      plain <- routes.send(browser(routes.request(Method.GET, "/api/v1/live", None, None)))
+      _ = assertEquals((plain.status, plain.body), (400, """{"code":"invalid","message":"websocket upgrade required"}"""))
+      upgrade = (key: String, version: String) => browser(routes.request(Method.GET, "/api/v1/live", None, None)).putHeaders(
+        Header.Raw(CIString("Upgrade"), "websocket"), Header.Raw(CIString("Connection"), "keep-alive, Upgrade"), Header.Raw(CIString("Sec-WebSocket-Key"), key),
+        Header.Raw(CIString("Sec-WebSocket-Version"), version))
+      badKey <- routes.send(upgrade("not-a-key", "13"))
+      badVersion <- routes.send(upgrade(RawWebSocket.key(), "8"))
+      _ = List(badKey, badVersion).foreach(reply => assertEquals((reply.status, reply.body), (400, """{"code":"invalid","message":"invalid websocket handshake"}""")))
+      mismatch <- routes.send(upgrade(RawWebSocket.key(), "13").putHeaders(Header.Raw(CIString(Http.VersionHeader), "0.1.0")))
+      _ = assertEquals((mismatch.status, mismatch.failure.code), (400, "version-mismatch"))
+      posted <- routes.send(browser(routes.request(Method.POST, "/api/v1/live", None, Some("{}"))))
+      _ = assertEquals((posted.status, posted.failure.code), (404, "not-found"))
+      opened <- routes.hub.open
+      _ = assertEquals(opened, 0)
+      logged <- routes.lines.get.map(_.filter(_.contains("\"route\":\"live\"")).map(io.circe.parser.parse(_).fold(throw _, identity)))
+      _ = assertEquals(logged.flatMap(_.hcursor.get[Int]("status").toOption).take(3), Vector(101, 101, 403))
+      _ = assert(logged.forall(_.hcursor.downField("tokenId").focus.isEmpty), logged)
+    } yield ()
+  }
+
+  check("a ping is answered with a pong that echoes its nonce and client time and adds the server's; a ping naming a room is a sight of the person") { server =>
+    val routes = server.routes
+    for {
+      _ <- routes.browser("join", "alice", api.JoinRequest.codecJson, api.JoinRequest("deploy-sync", "", None))
+      socket <- server.socket("alice")
+      before <- routes.world.participant(Fixtures.AlicePerson, "alice/human")
+      _ = assertEquals(before.presence, Presence.Away)
+      _ <- socket.text(ping("tab-1", "1764183600000", "\"deploy-sync\""))
+      pong <- textOf(socket)
+      _ = assertEquals(frame(pong), api.LiveFrame("pong", Some("tab-1"), Some(1764183600000.0), Some(Fixtures.Start.toEpochMilli.toDouble), None, None))
+      after <- routes.world.participant(Fixtures.AlicePerson, "alice/human")
+      _ = assertEquals(after.presence, Presence.Online)
+      // The sight is a change of the roster: a hint to the room's members, the person's own sockets included.
+      seen <- textOf(socket)
+      _ = assertEquals(seen, """{"kind":"room","nonce":null,"clientTs":null,"serverTs":null,"room":"deploy-sync","head":0}""")
+      _ <- socket.text(ping("tab-2", "12.5", "null"))
+      fractional <- textOf(socket)
+      _ = assertEquals(frame(fractional).clientTs, Some(12.5))
+      // A control ping is answered by one pong with its data.
+      _ <- socket.send(RawFrame.Ping, Array[Byte](1, 2, 3), fin = true)
+      control <- socket.frame
+      _ = assertEquals((control.opcode, control.payload.toVector), (RawFrame.Pong, Vector[Byte](1, 2, 3)))
+      _ <- socket.text(ping("tab-3", "1", "null"))
+      next <- textOf(socket)
+      _ = assertEquals(frame(next).nonce, Some("tab-3"))
+    } yield ()
+  }
+
+  check("anything but a valid ping closes the socket: 1003 unsupported, 1007 invalid, 1009 too large; a close from the client ends it") { server =>
+    def closing(send: RawWebSocket => IO[Unit], code: Int): IO[Unit] = server.socket("alice").flatMap(socket => send(socket) *> closesWith(socket, code) *> socket.close) *>
+      eventually("the socket is forgotten")(server.routes.hub.open.map(_ == 0))
+    for {
+      _ <- closing(_.send(RawFrame.Binary, Array[Byte](1), fin = true), LiveHub.Unsupported)
+      _ <- closing(_.text("x" * (Fixtures.live.frameBytes + 1)), LiveHub.TooLarge)
+      _ <- List("{", "[]", """{"kind":"ping","nonce":"n","clientTs":1}""", ping("n", "1", "null").replace("ping", "pong"), ping("", "1", "null"),
+        ping("n" * (LiveSocket.MaxNonceChars + 1), "1", "null"), ping("n", "null", "null"), ping("n", "1", "\"Not A Room\""),
+        ping("n", "1", "null").replace("\"serverTs\":null", "\"serverTs\":1"), ping("n", "1", "null").replace("\"head\":null", "\"head\":1"),
+        ping("n", "1", "null").replace("}", ",\"extra\":1}")).traverse_(text => closing(_.text(text), LiveHub.Invalid))
+      socket <- server.socket("alice")
+      _ <- eventually("the sockets before are forgotten")(server.routes.hub.open.map(_ == 1))
+      // The listener joins a fragmented text message before the socket sees it.
+      (head, tail) = ping("parts", "1", "null").getBytes(StandardCharsets.UTF_8).splitAt(10)
+      _ <- socket.send(RawFrame.Text, head, fin = false) *> socket.send(RawFrame.Continuation, tail, fin = true)
+      joined <- textOf(socket)
+      _ = assertEquals(frame(joined).nonce, Some("parts"))
+      _ <- socket.send(RawFrame.Close, Array[Byte](3, -24), fin = true)
+      reply <- socket.frame
+      _ = assertEquals(reply.opcode, RawFrame.Close)
+      _ <- eventually("the socket is forgotten")(server.routes.hub.open.map(_ == 0))
+    } yield ()
+  }
+
+  check("the server pings every heartbeat and closes with 1001 when the previous ping is unanswered; only a matching pong answers it") { server =>
+    val time = server.routes.world.time
+    for {
+      socket <- server.socket("bob")
+      start <- time.now
+      _ <- eventually("the heartbeat waits")(time.sleepers.map(_.contains(start.plusMillis(Routes.Heartbeat.toMillis))))
+      _ <- time.advance(Routes.Heartbeat)
+      first <- socket.frame
+      _ = assertEquals((first.opcode, first.payload.length), (RawFrame.Ping, 8))
+      _ <- socket.send(RawFrame.Pong, first.payload, fin = true)
+      _ <- eventually("the next heartbeat waits")(time.sleepers.map(_.contains(start.plusMillis(2 * Routes.Heartbeat.toMillis))))
+      // The pong is taken before the next beat: a ping that it answers is not unanswered.
+      _ <- socket.text(ping("barrier", "1", "null"))
+      _ <- textOf(socket)
+      _ <- time.advance(Routes.Heartbeat)
+      second <- socket.frame
+      _ = assert(second.opcode == RawFrame.Ping && !second.payload.sameElements(first.payload))
+      _ <- socket.send(RawFrame.Pong, first.payload, fin = true)
+      _ <- socket.text(ping("barrier", "1", "null"))
+      _ <- textOf(socket)
+      _ <- eventually("the third heartbeat waits")(time.sleepers.map(_.contains(start.plusMillis(3 * Routes.Heartbeat.toMillis))))
+      _ <- time.advance(Routes.Heartbeat)
+      _ <- closesWith(socket, LiveHub.HeartbeatMissed)
+    } yield ()
+  }
+
+  check("an ended session's sockets close with 4401 at once; a session that no longer authenticates is closed at its next frame or heartbeat") { server =>
+    val routes = server.routes
+    for {
+      alice <- server.socket("alice")
+      bob <- server.socket("bob")
+      root <- server.socket("root")
+      _ <- eventually("the sockets are registered")(routes.hub.open.map(_ == 3))
+      _ <- routes.hub.endSession("session-alice")
+      _ <- closesWith(alice, LiveHub.SignedOut)
+      _ <- routes.sessions.set("session-bob", None)
+      _ <- bob.text(ping("n", "1", "null"))
+      _ <- closesWith(bob, LiveHub.SignedOut)
+      _ <- routes.sessions.set("session-root", None)
+      start <- routes.world.time.now
+      _ <- eventually("the heartbeat waits")(routes.world.time.sleepers.map(_.contains(start.plusMillis(Routes.Heartbeat.toMillis))))
+      _ <- routes.world.time.advance(Routes.Heartbeat)
+      _ <- closesWith(root, LiveHub.SignedOut)
+      _ <- eventually("the sockets are forgotten")(routes.hub.open.map(_ == 0))
+    } yield ()
+  }
+
+  check("a socket beyond the session's limit is switched and closed with 1013", live = Fixtures.live.copy(socketsPerSession = 1)) { server => for {
+    first <- server.socket("alice")
+    _ <- eventually("the first socket is registered")(server.routes.hub.open.map(_ == 1))
+    second <- server.socket("alice")
+    _ <- closesWith(second, LiveHub.TryLater)
+    _ <- first.text(ping("n", "1", "null"))
+    pong <- textOf(first)
+    _ = assertEquals(frame(pong).nonce, Some("n"))
+  } yield () }
+}

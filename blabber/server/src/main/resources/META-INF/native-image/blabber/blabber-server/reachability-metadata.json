@@ -1,6 +1,7 @@
 {
   "reflection": [
     {"type": {"proxy": ["fs2.io.net.Network"]}},
-    {"type": {"proxy": ["fs2.io.net.ServerSocket"]}}
+    {"type": {"proxy": ["fs2.io.net.ServerSocket"]}},
+    {"type": "org.http4s.websocket.WebSocketFrame[]"}
   ]
 }

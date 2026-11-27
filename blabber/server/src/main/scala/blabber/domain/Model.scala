@@ -177,6 +177,11 @@ final case class Limits(
   historyMaxLimit: Int
 )
 
+/** The limits of the live socket (`live`). Per account and per browser session: how many sockets may be open at once.
+  * Per socket: the largest text frame the browser may send, and how many frames and bytes may wait to be written
+  * (the server's pongs and control pings; hints are not queued but taken from the socket's pending set when sent). */
+final case class LiveLimits(socketsPerAccount: Int, socketsPerSession: Int, frameBytes: Int, queuedFrames: Int, queuedBytes: Int)
+
 /** The shapes of identifiers and free text. Each pattern matches a whole string. */
 object Syntax {
   /** User ids are the owner part of handles. */

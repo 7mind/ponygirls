@@ -63,6 +63,7 @@ object MemoryChatStore {
     }
     private def member(room: String, account: String): Boolean = state.participants.values.exists(p => p.room == room && p.owner == account)
     def readable(id: String, reader: Reader): Option[Room] = room(id).filter(found => reader.anyRoom || member(found.id, reader.account))
+    def readableRooms(reader: Reader): Map[String, Int] = roomIds.flatMap(id => readable(id, reader)).map(found => found.id -> found.lastSeq).toMap
 
     def room(id: String): Option[Room] = state.rooms.get(id)
     def lockRoom(id: String): Option[Room] = room(id)

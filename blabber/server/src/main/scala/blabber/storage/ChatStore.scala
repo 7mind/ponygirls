@@ -139,6 +139,8 @@ trait ChatTransaction {
   def history(room: String, reader: Reader, page: HistoryPage, limit: Int): Option[HistoryRead]
   /** The room when the reader may read it, under the same condition as [[history]]. */
   def readable(room: String, reader: Reader): Option[Room]
+  /** Every room the reader may read, under the same condition as [[history]], with its head; one state of the store. */
+  def readableRooms(reader: Reader): Map[String, Int]
   /** The room and its participants in creation order, under the same condition and as one state of the store. */
   def roster(room: String, reader: Reader): Option[(Room, Vector[Participant])]
 

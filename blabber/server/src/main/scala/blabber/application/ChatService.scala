@@ -49,7 +49,7 @@ final class ChatService(
   othersDirectAllowed: Boolean,
   listener: CommitListener,
   moderationLog: String => IO[Unit]
-) extends PersonPresence {
+) extends PersonPresence with LiveReads {
   import ChatService.*
 
   /** Stored timestamps keep milliseconds, which PostgreSQL and the wire format both hold exactly. */
@@ -386,6 +386,10 @@ final class ChatService(
     * counts never include direct messages between other accounts. */
   def rooms(caller: Caller): IO[Vector[RoomSummary]] =
     clock.flatMap(now => store.transaction(_.rooms(reader(caller, othersDirect = false), now.minusMillis(presenceWindow.toMillis), UnreadCap)))
+
+  def members(rooms: Set[String]): IO[Map[String, Set[String]]] =
+    store.transaction(transaction => rooms.iterator.map(room => room -> transaction.participants(room).map(_.owner).toSet).toMap)
+  def readableRooms(caller: Caller): IO[Map[String, Int]] = store.transaction(_.readableRooms(reader(caller, othersDirect = false)))
 
   /** A visible tab of the caller's person shows `room`: the person is seen now. Written at most once per
     * [[PresenceRefreshDivisor]]-th of the presence window; a report for a room in which the caller has no active person
