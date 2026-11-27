@@ -4,6 +4,7 @@ import { Accept } from "@ponygirls/blabber-api/blabber/api/Accept.js";
 import { Activity } from "@ponygirls/blabber-api/blabber/api/Activity.js";
 import { AgentInfo } from "@ponygirls/blabber-api/blabber/api/AgentInfo.js";
 import { AttachRequest } from "@ponygirls/blabber-api/blabber/api/AttachRequest.js";
+import { AttachResult } from "@ponygirls/blabber-api/blabber/api/AttachResult.js";
 import { PostRequest } from "@ponygirls/blabber-api/blabber/api/PostRequest.js";
 import { registerBlabber } from "../index.ts";
 import { BlabberFailure } from "../src/client.ts";
@@ -28,8 +29,18 @@ function reported(agent) {
 
 /**
  * A scripted Pi host around the real extension: the session journal, the tool
- * registry, notifications and `enqueueMessage` are recorded; the Blabber
+ * registry, notifications and the retained ingress are recorded; the Blabber
  * service is the in-memory implementation on a manual clock.
+ *
+ * `enqueueMessage` follows the pinned Pi patch
+ * (`retained-custom-message-ingress.patch`, `_enqueueCustomMessage`) in the
+ * three things the extension depends on:
+ *  - acceptance: a call that returns has handed the message over; a call that throws has not;
+ *  - commit: an idle session writes the message to the journal at once; a
+ *    running one retains it and writes it at the next turn boundary or when the run settles;
+ *  - wake intents: a committed message with `triggerTurn` starts a run (idle)
+ *    or continues it (running); `abort()` cancels the intents of retained
+ *    messages and keeps the messages; a process that ends drops what was retained.
  */
 function fixture(options = {}) {
   const scheduler = new ManualScheduler(TEST_EPOCH_MS);
@@ -38,20 +49,40 @@ function fixture(options = {}) {
   const handlers = new Map();
   const commands = new Map();
   const notifications = [];
-  const enqueued = [];
+  /** Every message Pi accepted, in order: `{ message, options }`. */
+  const accepted = [];
+  /** Accepted during a run and not yet in the journal. */
+  let retained = [];
+  /** Messages whose wake intent Pi honoured: a run started or continued because of them. */
+  const woke = [];
   const connections = [];
   const env = {};
   const host = {
     sessionId: SESSION, idle: true, signal: undefined, defaults: options.defaults === undefined ? DEFAULTS : options.defaults,
-    enqueueFault: null,
+    /** `(message) => Error | null`: what `enqueueMessage` throws instead of accepting. */
+    enqueueFault: () => null,
+    /** `(customType) => Error | null`: what `appendEntry` throws instead of writing. */
+    appendFault: () => null,
     /** What the host can tell about itself and what Pi reports as the session's model and thinking level. */
     username: "pavel", hostname: "devbox", model: { provider: "anthropic", id: "claude-opus-5-5" }, thinkingLevel: "high",
-    /** A real Pi holds a message accepted during a run out of the journal until the turn boundary. */
-    journalOnEnqueue: true,
+    /** `(result) => result`: rewrites what the server answers to an attach. */
+    attachResult: (result) => result,
+    /** A promise the next attach of this session waits for before it reaches the server, once. */
+    attachGate: null,
   };
   let tool;
   let active = ["bash"];
   let markerCount = 0;
+  let controller = null;
+  const commit = (item) => {
+    entries.push({ type: "custom_message", customType: item.message.customType, content: item.message.content, display: item.message.display, details: item.message.details });
+    if (item.triggerTurn) woke.push(item.message);
+  };
+  const flush = () => {
+    const pending = retained;
+    retained = [];
+    for (const item of pending) commit(item);
+  };
   const pi = {
     on: (name, fn) => handlers.set(name, fn),
     registerTool: (value) => {
@@ -60,14 +91,24 @@ function fixture(options = {}) {
     },
     getActiveTools: () => active,
     setActiveTools: (value) => { active = value; },
-    appendEntry: (customType, data) => entries.push({ type: "custom", customType, data: structuredClone(data) }),
+    appendEntry: (customType, data) => {
+      const fault = host.appendFault(customType);
+      if (fault !== null) throw fault;
+      entries.push({ type: "custom", customType, data: structuredClone(data) });
+    },
     registerCommand: (name, value) => commands.set(name, value),
   };
   if (options.stockSdk !== true) {
     pi.enqueueMessage = (message, deliveryOptions) => {
-      if (host.enqueueFault !== null) throw host.enqueueFault;
-      enqueued.push({ message, options: deliveryOptions });
-      if (host.journalOnEnqueue) entries.push({ type: "custom_message", customType: message.customType, content: message.content, display: message.display, details: message.details });
+      if (!deliveryOptions || typeof deliveryOptions.triggerTurn !== "boolean" || (deliveryOptions.deliverAs !== "steer" && deliveryOptions.deliverAs !== "followUp")) {
+        throw new Error("Invalid retained message options: explicit triggerTurn and steer/followUp are required");
+      }
+      const fault = host.enqueueFault(message);
+      if (fault !== null) throw fault;
+      accepted.push({ message, options: deliveryOptions });
+      const item = { message, triggerTurn: deliveryOptions.triggerTurn };
+      if (!host.idle || retained.length > 0) retained.push(item);
+      else commit(item);
     };
   }
   const ctx = {
@@ -82,7 +123,19 @@ function fixture(options = {}) {
     defaultsPath: "/agent/blabber.json",
     readDefaults: () => host.defaults,
     env,
-    connect: (connection) => { connections.push(connection); return service.client("pavel"); },
+    connect: (connection) => {
+      connections.push(connection);
+      const client = service.client("pavel");
+      return {
+        ...client,
+        attach: async (request, signal) => {
+          const gate = host.attachGate;
+          host.attachGate = null;
+          if (gate !== null) await gate;
+          return host.attachResult(await client.attach(request, signal));
+        },
+      };
+    },
     timing: PRODUCTION_TIMING,
     scheduler,
     host: { username: () => host.username, hostname: () => host.hostname },
@@ -94,18 +147,39 @@ function fixture(options = {}) {
     },
   });
   const emit = (name, event) => handlers.get(name)({ type: name, ...event }, ctx);
+  const ofType = (customType) => accepted.filter((item) => item.message.customType === customType);
   const f = {
-    scheduler, service, entries, notifications, enqueued, connections, env, host, ctx, handlers,
+    scheduler, service, entries, notifications, connections, env, host, ctx, handlers, woke,
+    /** The batches Pi accepted. */
+    get enqueued() { return ofType("blabber-message"); },
+    /** The transcript notices Pi accepted, as `kind: text`. */
+    notices: () => ofType("blabber-notice").map((item) => `${item.message.details.kind}: ${item.message.content}`),
+    noticeMessages: () => ofType("blabber-notice"),
+    /** The custom messages the journal holds, by type. */
+    journal: (customType) => entries.filter((entry) => entry.type === "custom_message" && entry.customType === customType),
+    retained: () => retained.length,
     tool: () => tool,
     active: () => active,
     toolShown: () => tool.exposure === "direct" && active.includes("blabber"),
     emit,
     start: async (reason = "startup") => { emit("session_start", { reason }); await settle(); },
     shutdown: async (reason = "quit") => { emit("session_shutdown", { reason }); await settle(); },
+    /** The process ends: the runtime shuts down and what Pi retained without writing is gone. */
+    exit: async () => {
+      emit("session_shutdown", { reason: "quit" });
+      await settle();
+      retained = [];
+      host.idle = true;
+      host.signal = undefined;
+      controller = null;
+    },
     command: async (text) => { await commands.get("blabber").handler(text, ctx); await settle(); },
+    /** A command that is left running, for cases that interleave it with other work. */
+    commandStarted: (text) => commands.get("blabber").handler(text, ctx),
     completions: (prefix) => commands.get("blabber").getArgumentCompletions(prefix),
     description: () => commands.get("blabber").description,
-    states: () => entries.filter((entry) => entry.type === "custom" && entry.customType === "blabber-state").map((entry) => entry.data),
+    custom: (customType) => entries.filter((entry) => entry.type === "custom" && entry.customType === customType).map((entry) => entry.data),
+    states: () => f.custom("blabber-state"),
     calls: (operation) => service.log.filter((call) => call.owner === "pavel" && (operation === undefined || call.operation === operation)),
     operations: () => service.log.filter((call) => call.owner === "pavel").map((call) => call.operation),
     lastPull: () => service.log.filter((call) => call.owner === "pavel" && call.operation === "pull").at(-1).request,
@@ -138,19 +212,29 @@ function fixture(options = {}) {
       emit("thinking_level_select", { level, previousLevel });
     },
     roster: async (room = ROOM) => (await service.client("pavel").roster({ room }, never)).participants,
-    /** A run begins: Pi is busy and its abort signal exists. */
-    runStarts: () => {
-      const controller = new AbortController();
+    /** A run begins: Pi is busy and its abort signal exists. `signal: false` models a run whose signal the extension did not get. */
+    runStarts: (withSignal = true) => {
+      controller = new AbortController();
       host.idle = false;
-      host.signal = controller.signal;
+      host.signal = withSignal ? controller.signal : undefined;
       emit("agent_start", {});
-      return controller;
     },
-    runSettles: (aborted = false) => {
+    /** The current turn's tool results are in: Pi writes what it retained and honours the wake intents. */
+    turnBoundary: () => flush(),
+    /** The run ends on its own. `reportAborted` is what `agent_settled` says. */
+    runSettles: (reportAborted = false) => {
+      flush();
       host.idle = true;
       host.signal = undefined;
+      controller = null;
       emit("agent_end", { messages: [] });
-      emit("agent_settled", { aborted });
+      emit("agent_settled", { aborted: reportAborted });
+    },
+    /** The user aborts the run: wake intents of retained messages are cancelled, the messages are kept and written. */
+    abortRun: (reportAborted = true) => {
+      for (const item of retained) item.triggerTurn = false;
+      controller.abort();
+      f.runSettles(reportAborted);
     },
   };
   return f;
@@ -318,10 +402,11 @@ test("a backlog arrives as its newest twenty in batches of ten, with the count l
   assert.doesNotMatch(f.enqueued[1].message.content, /left out/);
   assert.notEqual(f.enqueued[1].message.content.slice(9, 15), "aaaaaa", "each batch has a marker of its own");
   assert.equal(f.lastPull().after, 23);
-  assert.deepEqual(f.notifications.slice(1).map(text), [
-    `warning: Blabber: room ${ROOM} is unreachable (unavailable: unavailable). Retrying; messages sent meanwhile arrive once it is back.`,
-    `info: Blabber: room ${ROOM} is reachable again.`,
+  assert.deepEqual(f.notices(), [
+    `outage: Blabber: room ${ROOM} cannot be polled (unavailable: unavailable). Retrying; messages sent meanwhile arrive once it works again.`,
+    `recovered: Blabber: room ${ROOM} is polled again.`,
   ]);
+  assert.equal(f.notifications.length, 1, "only the answer to /blabber enable went through the interface");
 });
 
 test("the wake budget is eight deliveries; then messages wait, and the user's next input restores it", async () => {
@@ -331,17 +416,18 @@ test("the wake budget is eight deliveries; then messages wait, and the user's ne
   for (let index = 1; index <= 8; index++) {
     await alice.say([], `room message ${index}`);
     assert.equal(f.enqueued[index - 1].options.triggerTurn, true, `delivery ${index} is within the budget`);
-    assert.deepEqual(f.notifications.length, index === 8 ? 1 : 0, "the notice comes when the budget reaches zero, once");
+    assert.deepEqual(f.notices().length, index === 8 ? 1 : 0, "the notice comes when the budget reaches zero, once");
   }
-  assert.deepEqual(f.notifications.map(text), [
-    "warning: Blabber: the wake budget of 8 is spent. Further messages will wait for your next prompt; they are still added to the transcript.",
+  assert.deepEqual(f.notices(), [
+    "wake-budget-spent: Blabber: the wake budget of 8 is spent. Further messages will wait for your next prompt; they are still added to the transcript.",
   ]);
+  assert.deepEqual(f.noticeMessages()[0].options, { triggerTurn: false, deliverAs: "steer" }, "the notice itself asks for no turn");
   assert.equal(f.lastPull().activity, Activity.IdleNoWake, "senders are told that this session will not be woken");
   await alice.say([SELF], "a ninth, direct");
   await alice.say([], "a tenth");
   assert.deepEqual(f.enqueued.slice(8).map((delivery) => [delivery.options.triggerTurn, delivery.options.deliverAs, delivery.message.details.triggered]),
     [[false, "steer", false], [false, "steer", false]], "still delivered, without a turn");
-  assert.equal(f.notifications.length, 1, "no second notice");
+  assert.equal(f.notices().length, 1, "no second notice");
   // Input of an extension is not the user's.
   f.userInput("extension");
   await alice.say([SELF], "after an extension's input");
@@ -371,11 +457,10 @@ test("continuations of an active run consume the budget like wake-ups", async ()
 
 test("after the user aborts a run nothing triggers a turn until the user's next input", async () => {
   const { f, alice } = await enabled();
-  const run = f.runStarts();
+  f.runStarts();
   await alice.say([SELF], "during the run");
   assert.equal(f.enqueued[0].options.triggerTurn, true);
-  run.abort();
-  f.runSettles(true);
+  f.abortRun();
   await f.scheduler.advance(250);
   assert.equal(f.lastPull().activity, Activity.IdleNoWake);
   await alice.say([SELF], "after the abort");
@@ -392,15 +477,13 @@ test("after the user aborts a run nothing triggers a turn until the user's next 
 
 test("an abort is seen through the run's signal even when the settled event does not report it", async () => {
   const { f, alice } = await enabled();
-  const run = f.runStarts();
-  run.abort();
-  f.runSettles(false);
+  f.runStarts();
+  f.abortRun(false);
   await alice.say([SELF], "after the abort");
   assert.equal(f.enqueued[0].options.triggerTurn, false);
   // And through the settled event alone, when no signal was available at the start of the run.
   const { f: other, alice: sender } = await enabled();
-  other.host.idle = false;
-  other.emit("agent_start", {});
+  other.runStarts(false);
   other.runSettles(true);
   await sender.say([SELF], "after the abort");
   assert.equal(other.enqueued[0].options.triggerTurn, false);
@@ -487,22 +570,108 @@ test("a reload re-attaches and resumes after the last delivered message, without
   assert.match(f.notifications[0].message, /^Delivered: 3 messages in this session$/m);
 });
 
-test("a batch Pi accepted but had not journaled when the session ended is delivered again, never skipped", async () => {
+test("a batch Pi accepted but had not journaled when the process ended is delivered again, never skipped", async () => {
   const { f, alice } = await enabled();
   f.runStarts();
-  f.host.journalOnEnqueue = false;
   await alice.say([SELF], "accepted during the run");
-  assert.equal(f.lastPull().after, 1, "in memory the cursor moved");
+  assert.equal(f.enqueued.length, 1, "Pi accepted the batch");
+  assert.equal(f.retained(), 1, "and holds it until the turn boundary");
+  assert.deepEqual(f.journal("blabber-message"), [], "the journal does not have it yet");
+  assert.equal(f.lastPull().after, 1, "in memory the cursor moved, and the server was told");
   // A state change in this window must not record the cursor of a batch the journal does not hold.
   await f.command("wake all");
   assert.equal(f.states().at(-1).cursor, 0);
-  await f.shutdown("quit");
+  await f.exit();
   const before = f.calls("pull").length;
-  f.host.journalOnEnqueue = true;
-  f.host.idle = true;
   await f.start("resume");
   assert.deepEqual(f.calls("pull").slice(before).map((call) => call.request.after), [0, 1], "the resumed session pulls from what the journal holds");
   assert.deepEqual(f.enqueued.map((delivery) => delivery.message.details.lastSeq), [1, 1]);
+  assert.deepEqual(f.journal("blabber-message").map((entry) => entry.details.lastSeq), [1], "this time it reached the journal");
+});
+
+test("an acknowledged first batch that never reached the journal is delivered after disable, restart and enable", async () => {
+  const { f, alice } = await enabled();
+  f.runStarts();
+  await alice.say([SELF], "the first message of this session");
+  assert.equal(f.retained(), 1);
+  assert.equal(f.lastPull().after, 1, "the next poll acknowledged it to the server");
+  await f.command("disable");
+  assert.deepEqual([f.states().at(-1).enabled, f.states().at(-1).cursor], [false, 0], "the checkpoint is what the journal holds");
+  // The process ends before the turn boundary: Pi never wrote the batch.
+  await f.exit();
+  assert.deepEqual(f.journal("blabber-message"), []);
+  await f.start("resume");
+  assert.equal(f.toolShown(), false);
+  await f.command(`enable ${ROOM}`);
+  const attached = (await f.roster()).find((participant) => participant.handle === SELF);
+  assert.equal(attached.ackedSeq, 1, "the server's cursor for the returning participant is past the batch");
+  assert.deepEqual(f.calls("pull").at(-2).request.after, 0, "the session resumes from its own checkpoint, not from the server's");
+  assert.deepEqual(f.journal("blabber-message").map((entry) => [entry.details.firstSeq, entry.details.lastSeq]), [[1, 1]], "the batch is not skipped");
+  assert.equal(f.lastPull().after, 1);
+});
+
+test("when Pi accepts the first batch of a pull and refuses the second, the cursor stays and nothing is lost", async () => {
+  const { f, alice } = await enabled();
+  // Twelve messages pile up while the room cannot be polled, then arrive as two batches.
+  f.service.fault = (operation, owner) => (owner === "pavel" && operation === "pull" ? new BlabberFailure("unavailable", "unavailable", 503, null) : null);
+  f.runStarts();
+  await f.scheduler.advance(250);
+  f.runSettles();
+  for (let index = 1; index <= 12; index++) await alice.say([], `message ${index}`);
+  f.service.fault = () => null;
+  let refusals = 0;
+  f.host.enqueueFault = (message) => (message.customType === "blabber-message" && message.details.firstSeq === 11 && refusals++ === 0 ? new Error("storage refused the entry") : null);
+  await f.scheduler.advance(1_000);
+  assert.deepEqual(f.enqueued.map((delivery) => [delivery.message.details.firstSeq, delivery.message.details.lastSeq]), [[1, 10]], "the first batch was accepted");
+  assert.deepEqual(f.journal("blabber-message").map((entry) => entry.details.lastSeq), [10]);
+  assert.equal(f.lastPull().after, 0, "nothing of the pull was acknowledged");
+  assert.deepEqual(f.scheduler.pending(), [2_000], "the pull is repeated after the back-off");
+  assert.deepEqual(f.notifications.at(-1), { level: "warning", message: `Blabber: messages of room ${ROOM} could not be handed to Pi (error: storage refused the entry). Retrying.` });
+  await f.scheduler.advance(2_000);
+  assert.deepEqual(f.enqueued.map((delivery) => [delivery.message.details.firstSeq, delivery.message.details.lastSeq]), [[1, 10], [1, 10], [11, 12]],
+    "the repeated pull delivers the first batch again (at least once) and the second for the first time");
+  assert.equal(f.lastPull().after, 12);
+  // A restart between the two attempts would have resumed after the batch the journal holds, not after the pull.
+  const { f: g, alice: sender } = await enabled();
+  g.service.fault = (operation, owner) => (owner === "pavel" && operation === "pull" ? new BlabberFailure("unavailable", "unavailable", 503, null) : null);
+  g.runStarts();
+  await g.scheduler.advance(250);
+  g.runSettles();
+  for (let index = 1; index <= 12; index++) await sender.say([], `message ${index}`);
+  g.service.fault = () => null;
+  g.host.enqueueFault = (message) => (message.customType === "blabber-message" && message.details.firstSeq === 11 ? new Error("storage refused the entry") : null);
+  await g.scheduler.advance(1_000);
+  await g.exit();
+  g.host.enqueueFault = () => null;
+  const before = g.calls("pull").length;
+  await g.start("resume");
+  assert.equal(g.calls("pull")[before].request.after, 10);
+  assert.deepEqual(g.journal("blabber-message").map((entry) => [entry.details.firstSeq, entry.details.lastSeq]), [[1, 10], [11, 12]]);
+});
+
+test("an abort cancels the wake intent of a batch Pi still holds; the batch stays, and the hold is set", async () => {
+  const { f, alice } = await enabled();
+  f.runStarts();
+  await alice.say([SELF], "asks for a continuation");
+  assert.equal(f.enqueued[0].options.triggerTurn, true);
+  assert.deepEqual(f.woke, [], "the intent waits for the turn boundary");
+  f.abortRun();
+  assert.deepEqual(f.woke, [], "the aborted run was not continued");
+  assert.deepEqual(f.journal("blabber-message").map((entry) => entry.details.lastSeq), [1], "the accepted batch is kept");
+  await alice.say([SELF], "after the abort");
+  assert.equal(f.enqueued[1].options.triggerTurn, false, "and the extension itself asks for nothing until the user's input");
+  assert.deepEqual(f.woke, []);
+  // Without an abort the same batch continues the run at the boundary.
+  const { f: g, alice: sender } = await enabled();
+  g.runStarts();
+  await sender.say([SELF], "asks for a continuation");
+  g.turnBoundary();
+  assert.deepEqual(g.woke.map((message) => message.details.lastSeq), [1]);
+  // And an idle session is woken at once.
+  const { f: h, alice: third } = await enabled();
+  await third.say([SELF], "wakes the idle session");
+  assert.deepEqual(h.woke.map((message) => message.details.lastSeq), [1]);
+  assert.equal(h.retained(), 0);
 });
 
 test("a fork starts disabled: nothing is polled and the inherited batches are left out of its requests", async () => {
@@ -533,7 +702,7 @@ test("a fork starts disabled: nothing is polled and the inherited batches are le
 test("when enqueueMessage throws, the cursor stays and the pull is repeated after the back-off", async () => {
   const { f, alice } = await enabled();
   f.notifications.length = 0;
-  f.host.enqueueFault = new Error("Session writes disabled; repair storage and reopen the session");
+  f.host.enqueueFault = () => new Error("Session writes disabled; repair storage and reopen the session");
   await alice.say([SELF], "must not be lost");
   assert.deepEqual(f.enqueued, []);
   assert.equal(f.calls("pull").length, 1, "no new poll yet");
@@ -543,7 +712,7 @@ test("when enqueueMessage throws, the cursor stays and the pull is repeated afte
   ]);
   await f.scheduler.advance(999);
   assert.equal(f.calls("pull").length, 1);
-  f.host.enqueueFault = null;
+  f.host.enqueueFault = () => null;
   await f.scheduler.advance(1);
   assert.equal(f.calls("pull").at(-2).request.after, 0, "the repeated pull acknowledges nothing new");
   assert.deepEqual(f.enqueued.map((delivery) => delivery.message.details.lastSeq), [1]);
@@ -560,12 +729,13 @@ test("unauthorized stops polling with one notice until the user enables again", 
   f.service.fault = (operation, owner) => (owner === "pavel" && operation === "pull" ? new BlabberFailure("unauthorized", "unauthorized", 401, null) : null);
   f.runStarts();
   await f.scheduler.advance(250);
-  assert.deepEqual(f.notifications.map(text), [`error: Blabber: polling of room ${ROOM} stopped (unauthorized: unauthorized). Run /blabber enable ${ROOM} again once this is resolved.`]);
+  assert.deepEqual(f.notices(), [`stopped: Blabber: polling of room ${ROOM} stopped (unauthorized: unauthorized). Run /blabber enable ${ROOM} again once this is resolved.`]);
   assert.deepEqual(f.scheduler.pending(), []);
   f.runSettles();
   await f.scheduler.advance(600_000);
   assert.equal(f.calls("pull").length, 2);
-  assert.equal(f.notifications.length, 1);
+  assert.equal(f.notices().length, 1);
+  assert.deepEqual(f.notifications, []);
   await f.command("");
   assert.match(f.notifications.at(-1).message, /^Connection: unauthorized \(unauthorized\); polling stopped$/m);
   f.service.fault = () => null;
@@ -591,7 +761,7 @@ test("an incompatible server refuses enable and stops a resumed session", async 
   f.service.supported = ["0.2.0"];
   f.notifications.length = 0;
   await f.start("resume");
-  assert.match(f.notifications[0].message, /^Blabber: polling of room deploy-sync stopped \(version-mismatch: /);
+  assert.match(f.notices()[0], /^stopped: Blabber: polling of room deploy-sync stopped \(version-mismatch: /);
   assert.deepEqual(f.scheduler.pending(), []);
   await f.command("");
   assert.match(f.notifications.at(-1).message, /^Connection: incompatible server \(the server does not support contract 0\.1\.0 \(it supports 0\.2\.0\)\); polling stopped$/m);
@@ -604,15 +774,40 @@ test("an outage is reported once, shown in the status with its start, and its en
   f.runStarts();
   await f.scheduler.advance(250);
   await f.scheduler.advance(1_000 + 2_000 + 4_000);
-  assert.deepEqual(f.notifications.map(text), [
-    `warning: Blabber: room ${ROOM} is unreachable (network: the request failed). Retrying; messages sent meanwhile arrive once it is back.`,
-  ]);
+  assert.equal(f.calls("pull").length, 5, "four attempts failed");
+  assert.deepEqual(f.notices(), [
+    `outage: Blabber: room ${ROOM} cannot be polled (network: the request failed). Retrying; messages sent meanwhile arrive once it works again.`,
+  ], "one notice for the outage, however many attempts fail");
   await f.command("");
   assert.match(f.notifications.at(-1).message, /^Connection: retrying since 2026-11-26T14:00:00Z \(network: the request failed\)$/m);
   f.service.fault = () => null;
   await f.scheduler.advance(8_000);
-  assert.equal(f.notifications.at(-1).message, `Blabber: room ${ROOM} is reachable again.`);
-  assert.equal(f.notifications.length, 3);
+  assert.deepEqual(f.notices().slice(1), [`recovered: Blabber: room ${ROOM} is polled again.`]);
+  assert.equal(f.notifications.length, 1, "only the status went through the interface");
+  // The notices are in the session journal as soon as the turn boundary writes them, and stay there.
+  assert.deepEqual(f.journal("blabber-notice"), []);
+  f.runSettles();
+  assert.deepEqual(f.journal("blabber-notice").map((entry) => [entry.display, entry.details]), [
+    [true, { v: 1, sessionId: SESSION, room: ROOM, kind: "outage" }], [true, { v: 1, sessionId: SESSION, room: ROOM, kind: "recovered" }],
+  ]);
+  assert.deepEqual(f.woke, [], "a notice starts or continues no run");
+  await f.shutdown("reload");
+  await f.start("reload");
+  assert.equal(f.journal("blabber-notice").length, 2, "a reload neither loses nor repeats them");
+  assert.equal(f.notices().length, 2);
+});
+
+test("transcript notices never reach a provider, enabled or not", async () => {
+  const { f, alice } = await enabled();
+  await f.command("wake all");
+  for (let index = 1; index <= 8; index++) await alice.say([], `room message ${index}`);
+  const notice = { role: "custom", ...f.noticeMessages()[0].message };
+  const batch = { role: "custom", ...f.enqueued[0].message };
+  assert.equal(typeof notice.content, "string", "plain text, shown by Pi's default rendering");
+  const messages = [{ role: "user", content: "hi" }, batch, notice, { role: "assistant", content: [] }];
+  assert.deepEqual(f.emit("context", { messages }), { messages: [messages[0], batch, messages[3]] });
+  await f.command("disable");
+  assert.deepEqual(f.emit("context", { messages }), { messages: [messages[0], messages[3]] });
 });
 
 test("enabling another room detaches from the old one first and keeps a cursor per room", async () => {
@@ -918,19 +1113,19 @@ test("a change during an outage adds no notice and is reported once the room is 
   f.service.fault = (operation, owner) => (owner === "pavel" && (operation === "pull" || operation === "attach") ? new BlabberFailure("network", "the request failed", null, null) : null);
   f.runStarts();
   await f.scheduler.advance(250);
-  assert.equal(f.notifications.length, 1, "the outage notice");
+  assert.equal(f.notices().length, 1, "the outage notice");
   f.selectModel("openai", "gpt-6");
   await f.scheduler.advance(1_000);
   assert.equal(f.calls("attach").length, 2, "the attempt was made");
-  assert.equal(f.notifications.length, 1, "and failed without a notice of its own");
+  assert.deepEqual([f.notices().length, f.notifications.length], [1, 0], "and failed without a notice of its own");
   f.service.fault = () => null;
   await f.scheduler.advance(2_000);
-  assert.equal(f.notifications.at(-1).message, `Blabber: room ${ROOM} is reachable again.`);
+  assert.equal(f.notices().at(-1), `recovered: Blabber: room ${ROOM} is polled again.`);
   assert.equal(f.calls("attach").length, 2);
   await f.scheduler.advance(1_000);
   assert.equal(f.calls("attach").length, 3);
   assert.deepEqual(reported(f.calls("attach")[2].request.agent), ["pavel", "devbox", "pi", SESSION, "openai/gpt-6", "high"]);
-  assert.equal(f.notifications.length, 2);
+  assert.deepEqual([f.notices().length, f.notifications.length], [2, 0]);
 });
 
 test("disabling or ending the session cancels a pending report of a change", async () => {
@@ -947,4 +1142,268 @@ test("disabling or ending the session cancels a pending report of a change", asy
   assert.deepEqual(f.scheduler.pending(), []);
   await f.scheduler.advance(5_000);
   assert.equal(f.calls("attach").length, 2);
+});
+
+/** Runs the session through every transition that is not the user's input and checks after each that a direct message triggers no turn. */
+async function throughTransitions(f, alice, expectStatus) {
+  const carol = await f.peer("carol", "infra", "perf-hunt");
+  const refused = async (label, sender = alice) => {
+    await sender.say([SELF], `direct after ${label}`);
+    assert.deepEqual([f.enqueued.at(-1).options.triggerTurn, f.enqueued.at(-1).message.details.triggered], [false, false], label);
+    f.notifications.length = 0;
+    await f.command("");
+    assert.match(f.notifications[0].message, expectStatus, label);
+  };
+  await refused("nothing");
+  await f.command(`enable ${ROOM}`);
+  await refused("enabling the same room again");
+  await f.command(`enable ${ROOM} as other-nick about changed`);
+  await alice.say(["pavel/other-nick"], "direct after a change of nick");
+  assert.equal(f.enqueued.at(-1).options.triggerTurn, false, "a change of nick");
+  await f.command(`enable ${ROOM} as ponygirls-4964`);
+  await f.command("enable perf-hunt");
+  await refused("a room change", carol);
+  await f.command(`enable ${ROOM}`);
+  await refused("the change back");
+  await f.command("disable");
+  await f.command(`enable ${ROOM}`);
+  await refused("disable and enable");
+  await f.command("wake dm");
+  await f.command("accept room");
+  await refused("the other commands");
+  await f.shutdown("reload");
+  await f.start("reload");
+  await refused("a reload");
+  await f.exit();
+  await f.start("resume");
+  await refused("a resume in a new process");
+  f.userInput("extension");
+  await refused("input of an extension");
+  assert.deepEqual(f.woke.filter((message) => message.customType === "blabber-message" && message.details.lastSeq > 8), [], "Pi was asked for no turn on the way");
+}
+
+test("an exhausted wake budget survives re-enable, a room change, reload and resume; only the user's input refills it", async () => {
+  const { f, alice } = await enabled();
+  await f.command("wake all");
+  for (let index = 1; index <= 8; index++) await alice.say([], `room message ${index}`);
+  assert.equal(f.enqueued.at(-1).options.triggerTurn, true);
+  assert.deepEqual(f.custom("blabber-wake").map((entry) => entry.budget), [7, 6, 5, 4, 3, 2, 1, 0], "each triggering delivery is recorded");
+  assert.equal(f.notices().length, 1);
+  await throughTransitions(f, alice, /^Wake budget: 0 of 8 left until your next prompt$/m);
+  assert.equal(f.notices().filter((notice) => notice.startsWith("wake-budget-spent")).length, 1, "the notice is not repeated either");
+  assert.equal(f.custom("blabber-wake").length, 8, "nothing was written on the way");
+  f.userInput();
+  assert.deepEqual(f.custom("blabber-wake").at(-1), { v: 1, sessionId: SESSION, budget: 8, abortHold: false });
+  await alice.say([SELF], "after the user's prompt");
+  assert.equal(f.enqueued.at(-1).options.triggerTurn, true);
+  assert.deepEqual(f.custom("blabber-wake").at(-1), { v: 1, sessionId: SESSION, budget: 7, abortHold: false });
+});
+
+test("an abort hold survives re-enable, a room change, reload and resume; only the user's input lifts it", async () => {
+  const { f, alice } = await enabled();
+  f.runStarts();
+  f.abortRun();
+  assert.deepEqual(f.custom("blabber-wake"), [{ v: 1, sessionId: SESSION, budget: 8, abortHold: true }]);
+  await throughTransitions(f, alice, /^Wake budget: 8 of 8 left until your next prompt; held after your abort until your next prompt$/m);
+  assert.equal(f.custom("blabber-wake").length, 1);
+  f.userInput("rpc");
+  assert.deepEqual(f.custom("blabber-wake").at(-1), { v: 1, sessionId: SESSION, budget: 8, abortHold: false });
+  await alice.say([SELF], "after the user's prompt");
+  assert.equal(f.enqueued.at(-1).options.triggerTurn, true);
+});
+
+test("the user's input while the session is disabled refills the budget; a session with a full one writes nothing", async () => {
+  const { f, alice } = await enabled();
+  for (let index = 1; index <= 8; index++) await alice.say([SELF], `direct ${index}`);
+  await f.command("disable");
+  f.userInput();
+  assert.deepEqual(f.custom("blabber-wake").at(-1), { v: 1, sessionId: SESSION, budget: 8, abortHold: false });
+  const written = f.entries.length;
+  f.userInput();
+  f.userInput("rpc");
+  assert.equal(f.entries.length, written, "input that changes nothing leaves no entry");
+  await f.command(`enable ${ROOM}`);
+  await alice.say([SELF], "after the prompt");
+  assert.equal(f.enqueued.at(-1).options.triggerTurn, true);
+});
+
+test("a fork of an exhausted and held session is a new session with a full budget", async () => {
+  const { f, alice } = await enabled();
+  for (let index = 1; index <= 8; index++) await alice.say([SELF], `direct ${index}`);
+  f.runStarts();
+  f.abortRun();
+  assert.deepEqual(f.custom("blabber-wake").at(-1), { v: 1, sessionId: SESSION, budget: 0, abortHold: true });
+  await f.shutdown("fork");
+  f.host.sessionId = FORK;
+  await f.start("fork");
+  await f.command(`enable ${ROOM}`);
+  await f.command("");
+  assert.match(f.notifications.at(-1).message, /^Wake budget: 8 of 8 left until your next prompt$/m);
+  await alice.say(["pavel/ponygirls-eef1"], "to the fork");
+  assert.equal(f.enqueued.at(-1).options.triggerTurn, true);
+  assert.deepEqual(f.custom("blabber-wake").at(-1), { v: 1, sessionId: FORK, budget: 7, abortHold: false });
+});
+
+const REFUSED = "Session writes disabled; repair storage and reopen the session";
+const refuseType = (type) => (customType) => (customType === type ? new Error(REFUSED) : null);
+
+test("a disable the session journal refuses still disables the runtime, hides the tool, detaches, and says that it is not durable", async () => {
+  const { f, alice } = await enabled();
+  f.host.appendFault = refuseType("blabber-state");
+  f.notifications.length = 0;
+  await f.command("disable");
+  assert.equal(f.toolShown(), false);
+  assert.equal(f.active().includes("blabber"), false);
+  assert.equal(f.service.waiting(), 0);
+  assert.deepEqual(f.scheduler.pending(), []);
+  assert.equal(f.calls("detach").length, 1, "the room is told");
+  assert.deepEqual(f.notifications.map(text), [
+    `error: Blabber: disabled; left room ${ROOM}. The session journal refused the change (error: ${REFUSED}): the saved session still says enabled and will attach again when it is reopened. Run /blabber disable again once the session can be written.`,
+  ]);
+  assert.equal(f.states().at(-1).enabled, true, "the journal still holds the enabled state");
+  await assert.rejects(f.tool().execute("call_1", { action: "who" }, undefined, undefined, f.ctx), /Blabber is not enabled in this session/);
+  await alice.say([], "after the disable");
+  await f.scheduler.advance(600_000);
+  assert.equal(f.enqueued.length, 0, "nothing is polled in this run of the session");
+  const messages = [{ role: "user", content: "hi" }, { role: "custom", customType: "blabber-message", content: "x", details: {} }];
+  assert.deepEqual(f.emit("context", { messages }), { messages: [messages[0]] }, "the runtime treats the session as disabled");
+  await f.command("");
+  assert.match(f.notifications.at(-1).message, /^Blabber: disabled in this session\..*\nNot saved: the session journal still says enabled and the session will attach again when it is reopened; run \/blabber disable again\.$/m);
+  // A second attempt while the journal still refuses says so again; one that succeeds makes it durable.
+  await f.command("disable");
+  assert.match(f.notifications.at(-1).message, /^Blabber: disabled for this run of the session only\. The session journal refused the change/);
+  f.host.appendFault = () => null;
+  await f.command("disable");
+  assert.equal(f.notifications.at(-1).message, "Blabber: disabled; the change is saved now.");
+  assert.equal(f.states().at(-1).enabled, false);
+  assert.equal(f.calls("detach").length, 1, "the room is not told twice");
+  await f.command("");
+  assert.doesNotMatch(f.notifications.at(-1).message, /Not saved/);
+});
+
+test("an enable the session journal refuses leaves the room again and no half-enabled runtime", async () => {
+  const f = fixture();
+  await f.start();
+  f.host.appendFault = refuseType("blabber-state");
+  await f.command(`enable ${ROOM}`);
+  assert.deepEqual(f.operations(), ["versions", "attach", "detach"]);
+  assert.equal(f.toolShown(), false);
+  assert.equal(f.service.waiting(), 0);
+  assert.deepEqual(f.scheduler.pending(), []);
+  assert.deepEqual(f.states(), []);
+  assert.deepEqual(f.notifications.map(text), [
+    `error: Blabber: could not enable: the session journal refused the state (error: ${REFUSED}). Left room ${ROOM} again; this session is disabled.`,
+  ]);
+  await assert.rejects(f.tool().execute("call_1", { action: "who" }, undefined, undefined, f.ctx), /Blabber is not enabled in this session/);
+  await f.command("");
+  assert.match(f.notifications.at(-1).message, /^Blabber: disabled in this session\./);
+  f.selectModel("openai", "gpt-6");
+  await f.scheduler.advance(600_000);
+  assert.deepEqual(f.operations(), ["versions", "attach", "detach"], "nothing follows");
+  // The same refusal while changing rooms: the old room is left, the new one too, and the saved state is named.
+  const { f: g } = await enabled();
+  g.host.appendFault = refuseType("blabber-state");
+  await g.command("enable perf-hunt");
+  assert.deepEqual(g.operations().slice(-4), ["versions", "detach", "attach", "detach"]);
+  assert.equal(g.toolShown(), false);
+  assert.equal(g.service.waiting(), 0);
+  assert.match(g.notifications.at(-1).message, /^Blabber: could not enable: the session journal refused the state .* Left room perf-hunt again; this session is disabled\. The session journal refused the change .*the saved session still says enabled/);
+  // A change within the same room keeps the running session as it was.
+  const { f: h, alice } = await enabled();
+  h.host.appendFault = refuseType("blabber-state");
+  await h.command(`enable ${ROOM} about changed`);
+  assert.match(h.notifications.at(-1).message, /^Blabber: the session journal refused the change .* The session keeps polling room deploy-sync as before/);
+  assert.equal(h.toolShown(), true);
+  await alice.say([SELF], "still delivered");
+  assert.equal(h.enqueued.length, 1);
+});
+
+test("wake and accept changes the session journal refuses are not applied, and the room is put back", async () => {
+  const { f, alice } = await enabled();
+  f.host.appendFault = refuseType("blabber-state");
+  f.notifications.length = 0;
+  await f.command("wake all");
+  assert.deepEqual(f.notifications.map(text), [`error: Blabber: wake stays dm: the session journal refused the change (error: ${REFUSED}).`]);
+  await alice.say([], "a room message");
+  assert.equal(f.enqueued.at(-1).options.triggerTurn, false, "wake dm still applies");
+  await f.command("accept own");
+  assert.deepEqual(f.calls("attach").map((call) => call.request.accept), [Accept.Room, Accept.Own, Accept.Room], "the room is told, then put back");
+  assert.equal((await f.roster()).find((participant) => participant.handle === SELF).accept, Accept.Room);
+  assert.equal(f.notifications.at(-1).message, `Blabber: accept stays room: the session journal refused the change (error: ${REFUSED}).`);
+  assert.equal(f.states().length, 1);
+  await f.command("");
+  assert.match(f.notifications.at(-1).message, /^Accept: room /m);
+});
+
+test("a wake budget the session journal refuses is said once and still counts in this run", async () => {
+  const { f, alice } = await enabled();
+  f.host.appendFault = refuseType("blabber-wake");
+  f.notifications.length = 0;
+  await alice.say([SELF], "one");
+  await alice.say([SELF], "two");
+  assert.deepEqual(f.notifications.map(text), [
+    `error: Blabber: the wake budget could not be written to the session (error: ${REFUSED}); it holds for this run of the session only.`,
+  ]);
+  assert.deepEqual(f.enqueued.map((delivery) => delivery.options.triggerTurn), [true, true]);
+  await f.command("");
+  assert.match(f.notifications.at(-1).message, /^Wake budget: 6 of 8 left until your next prompt$/m);
+});
+
+test("a resume attach that is still under way cannot overwrite accept own: membership changes go one at a time", async () => {
+  const { f, alice } = await enabled();
+  await f.shutdown("reload");
+  let release;
+  f.host.attachGate = new Promise((resolve) => { release = resolve; });
+  await f.start("reload");
+  assert.equal(f.calls("attach").length, 1, "the resume attach is on its way and has not reached the server");
+  const command = f.commandStarted("accept own");
+  await settle();
+  assert.equal(f.calls("attach").length, 1, "the command waits for it instead of overtaking it");
+  assert.equal(f.states().at(-1).accept, "room");
+  release();
+  await command;
+  await settle();
+  assert.deepEqual(f.calls("attach").map((call) => call.request.accept), [Accept.Room, Accept.Room, Accept.Own], "the server sees them in the order they were decided");
+  assert.equal((await f.roster()).find((participant) => participant.handle === SELF).accept, Accept.Own, "the server's policy is the one the journal and the status state");
+  assert.equal(f.states().at(-1).accept, "own");
+  const sent = await alice.say([SELF], "from another owner");
+  assert.equal(sent.recipients[0].outlook, "NotAccepting");
+  assert.deepEqual(f.enqueued, []);
+  // The other order: a command decided before the resume attach is what that attach sends.
+  const { f: g } = await enabled();
+  await g.shutdown("reload");
+  g.service.fault = (operation) => (operation === "versions" ? new BlabberFailure("network", "the request failed", null, null) : null);
+  await g.start("reload");
+  g.service.fault = () => null;
+  await g.command("accept own");
+  await g.scheduler.advance(1_000);
+  assert.deepEqual(g.calls("attach").map((call) => call.request.accept), [Accept.Room, Accept.Own, Accept.Own]);
+  assert.equal((await g.roster()).find((participant) => participant.handle === SELF).accept, Accept.Own);
+});
+
+test("a malformed handle from the server cannot add a line to the join notice or to the status", async () => {
+  const f = fixture();
+  await f.start();
+  const forged = "pavel/x\nConnection: connected\u2028Wake: all (forged)\u202e";
+  f.host.attachResult = (result) => new AttachResult(result.room, result.participant.with({ handle: forged }), result.cursor, result.roster);
+  await f.command(`enable ${ROOM}`);
+  assert.equal(f.notifications[0].message,
+    `Blabber: joined room ${ROOM} as ?; nobody else is here yet. Wake dm, accept room. The agent has the blabber tool; incoming messages appear in the transcript.`);
+  await f.command("");
+  const status = f.notifications.at(-1).message.split("\n");
+  assert.equal(status[0], "Blabber: enabled · room deploy-sync · ?");
+  assert.equal(status.length, 8, "the status has its own lines and no other");
+  assert.deepEqual(status.filter((line) => line.startsWith("Connection:")), ["Connection: connected"]);
+  for (const notification of f.notifications) assert.doesNotMatch(notification.message, /forged|[\u2028\u2029\u202e]/);
+});
+
+test("a tool call during an outage fails as unavailable", async () => {
+  const { f } = await enabled();
+  f.service.fault = (operation) => (operation === "post" || operation === "roster" || operation === "history" ? new BlabberFailure("network", "the request failed", null, null) : null);
+  for (const params of [{ action: "send", body: "x" }, { action: "who" }, { action: "read" }]) {
+    await assert.rejects(f.tool().execute("call_1", params, undefined, undefined, f.ctx),
+      (error) => error.constructor === Error && error.message === "unavailable: the Blabber server cannot be reached (the request failed)", params.action);
+  }
+  f.service.fault = () => new BlabberFailure("unavailable", "unavailable", 503, null);
+  await assert.rejects(f.tool().execute("call_2", { action: "who" }, undefined, undefined, f.ctx), /^Error: unavailable: unavailable$/);
 });

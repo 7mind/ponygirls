@@ -126,21 +126,21 @@ test("the version check is a GET without credentials", async () => {
   assert.equal(f.tokenReads, 0);
 });
 
-test("the token is read once per request series and again after any failure", async () => {
+test("the token is read for each request and nothing of it is kept", async () => {
   const f = fixture([json(200, EMPTY_PULL), json(200, EMPTY_PULL), json(401, { code: "unauthorized", message: "unauthorized" }), json(200, EMPTY_PULL), new TypeError("fetch failed"), json(200, EMPTY_PULL)]);
   await f.client.pull(PULL, never);
   await f.client.pull(PULL, never);
-  assert.equal(f.tokenReads, 1, "a series of successes shares one read");
+  assert.equal(f.tokenReads, 2);
   const rejected = await failureOf(f.client.pull(PULL, never));
   assert.equal(rejected.code, "unauthorized");
-  assert.doesNotMatch(`${rejected.message} ${rejected.detail}`, new RegExp(TOKEN));
   f.token = "zzCdEfGhIjKlMnOpQrStUvWxYz0123456789-_AbCzz";
   await f.client.pull(PULL, never);
-  assert.equal(f.tokenReads, 2, "a failure drops the token");
-  assert.equal(f.seen[3]!.headers.Authorization, "Bearer zzCdEfGhIjKlMnOpQrStUvWxYz0123456789-_AbCzz", "the rotated token is used");
+  assert.equal(f.seen[3]!.headers.Authorization, "Bearer zzCdEfGhIjKlMnOpQrStUvWxYz0123456789-_AbCzz", "a rotated token is used by the next request");
   assert.equal((await failureOf(f.client.pull(PULL, never))).code, "network");
   await f.client.pull(PULL, never);
-  assert.equal(f.tokenReads, 3);
+  assert.equal(f.tokenReads, 6, "one read per request");
+  // The client object holds the token in no field between requests.
+  assert.doesNotMatch(JSON.stringify(f.client, (_key, value: unknown) => (typeof value === "function" ? undefined : value)), /AbCdEfGh|zzCdEfGh/);
 });
 
 test("an unusable token fails the call before anything is sent", async () => {
@@ -159,10 +159,9 @@ test("a failure response carries the server's code and message, its status and R
     json(429, { code: "rate-limited", message: "20 messages per minute" }, { "Retry-After": "7" }),
     json(404, { code: "not-found", message: "unknown recipient; the room has alice/a" }),
     new Response("<html>Bad Gateway</html>", { status: 502, headers: { "Content-Type": "text/html", "Retry-After": "5" } }),
-    new Response("", { status: 401 }),
-    new Response("", { status: 403 }),
     new Response("", { status: 429 }),
     json(418, { unexpected: true }),
+    json(409, { code: "conflict", message: "the nick is taken\nConnection: connected\u2028Wake: all\u202e" }),
   ]);
   const limited = await failureOf(f.client.pull(PULL, never));
   assert.deepEqual([limited.code, limited.detail, limited.status, limited.retryAfterMs], ["rate-limited", "20 messages per minute", 429, 7_000]);
@@ -171,10 +170,92 @@ test("a failure response carries the server's code and message, its status and R
   assert.deepEqual([missing.code, missing.detail, missing.status, missing.retryAfterMs], ["not-found", "unknown recipient; the room has alice/a", 404, null]);
   const gateway = await failureOf(f.client.pull(PULL, never));
   assert.deepEqual([gateway.code, gateway.status, gateway.retryAfterMs], ["unavailable", 502, 5_000]);
-  assert.equal((await failureOf(f.client.pull(PULL, never))).code, "unauthorized");
-  assert.equal((await failureOf(f.client.pull(PULL, never))).code, "forbidden");
   assert.equal((await failureOf(f.client.pull(PULL, never))).code, "rate-limited");
   assert.equal((await failureOf(f.client.pull(PULL, never))).code, "invalid-response");
+  const multiline = await failureOf(f.client.pull(PULL, never));
+  assert.deepEqual([multiline.code, multiline.detail], ["conflict", "the nick is taken Connection: connected Wake: all"], "a message is one line whatever the server wrote");
+});
+
+test("authentication is decided by the status: 401 and 403 are unauthorized and forbidden whatever the body says", async () => {
+  const cutOff = (status: number): Response => new Response(new ReadableStream<Uint8Array>({
+    start(controller) {
+      controller.enqueue(new TextEncoder().encode('{"code":"rate-lim'));
+      controller.error(new Error("connection reset"));
+    },
+  }), { status });
+  const f = fixture([
+    json(401, { code: "invalid-token", message: "the token is not known" }),
+    json(401, { code: "rate-limited", message: "slow down" }, { "Retry-After": "1" }),
+    new Response("", { status: 401 }),
+    new Response("x".repeat(2 * 1024 * 1024 + 1), { status: 401 }),
+    cutOff(401),
+    json(403, { code: "forbidden", message: "this session is not a participant of the room" }),
+    json(403, { code: "pending-approval", message: "the account awaits approval" }),
+    new Response("", { status: 403 }),
+    cutOff(403),
+  ]);
+  for (let index = 0; index < 5; index++) {
+    const failed = await failureOf(f.client.pull(PULL, never));
+    assert.deepEqual([failed.code, failed.detail, failed.status], ["unauthorized", "the server rejected the token (HTTP 401)", 401], `401 reply ${index}`);
+  }
+  const details: string[] = [];
+  for (let index = 0; index < 4; index++) {
+    const failed = await failureOf(f.client.pull(PULL, never));
+    assert.deepEqual([failed.code, failed.status], ["forbidden", 403], `403 reply ${index}`);
+    details.push(failed.detail);
+  }
+  assert.deepEqual(details, [
+    "this session is not a participant of the room", "pending-approval: the account awaits approval",
+    "the server refused the request (HTTP 403)", "the server refused the request (HTTP 403)",
+  ]);
+  assert.deepEqual(f.scheduler.pending(), [], "no deadline timer is left behind");
+});
+
+test("a server cannot return a code that only this client produces", async () => {
+  const f = fixture([
+    json(503, { code: "aborted", message: "x" }), json(500, { code: "network", message: "x" }), json(400, { code: "invalid-credential", message: "x" }),
+    json(400, { code: "Not A Code", message: "x" }), json(400, { code: "", message: "x" }),
+  ]);
+  const codes: string[] = [];
+  for (let index = 0; index < 5; index++) codes.push((await failureOf(f.client.pull(PULL, never))).code);
+  assert.deepEqual(codes, ["unavailable", "unavailable", "invalid-response", "invalid-response", "invalid-response"]);
+});
+
+test("a response that repeats the bearer token is discarded whole: no error, result or message carries it", async () => {
+  const escaped = [...TOKEN].map((char) => `\\u${char.charCodeAt(0).toString(16).padStart(4, "0")}`).join("");
+  const raw = (status: number, body: string): Response => new Response(body, { status, headers: { "Content-Type": "application/json" } });
+  const message = (body: string): unknown => ({ room: "deploy-sync", seq: 42, kind: "Chat", sender: "alice/a", agent: AGENT, to: [], body, replyTo: null, createdAt: "2026-11-26T14:00:00Z" });
+  const f = fixture([
+    json(500, { code: TOKEN, message: "internal" }),
+    json(400, { code: "bad-envelope", message: `rejected Authorization: Bearer ${TOKEN}` }),
+    json(401, { code: "unauthorized", message: `unknown token ${TOKEN}` }),
+    json(403, { code: "forbidden", message: `token ${TOKEN} may not post here` }),
+    raw(400, `{"code":"bad-envelope","message":"header was ${escaped}"}`),
+    json(429, { code: "rate-limited", message: TOKEN }, { "Retry-After": "3" }),
+    json(200, { messages: [message(`your token is ${TOKEN}`)], omitted: 0, next: 42 }),
+    raw(200, `{"messages":[${JSON.stringify(message("x")).replace('"x"', `"${escaped}"`)}],"omitted":0,"next":42}`),
+    json(200, { messages: [], omitted: 0, next: 41, [TOKEN]: true }),
+    json(200, { messages: [{ ...(message("clean") as object), agent: { ...AGENT, model: TOKEN } }], omitted: 0, next: 42 }),
+  ]);
+  const failures: BlabberFailure[] = [];
+  for (let index = 0; index < 10; index++) failures.push(await failureOf(f.client.pull(PULL, never)));
+  assert.deepEqual(failures.map((failure) => failure.code), [
+    "unavailable", "invalid-response", "unauthorized", "forbidden", "invalid-response", "rate-limited",
+    "invalid-response", "invalid-response", "invalid-response", "invalid-response",
+  ]);
+  assert.equal(failures[5]!.retryAfterMs, 3_000, "the status and the header still say what kind of failure it is");
+  for (const [index, failure] of failures.entries()) {
+    const shown = `${failure.message}|${failure.detail}|${failure.code}|${String(failure.stack)}|${JSON.stringify(failure)}`;
+    assert.equal(shown.includes(TOKEN), false, `failure ${index} does not carry the token`);
+    assert.equal(shown.includes(TOKEN.slice(0, 12)), false, `failure ${index} does not carry a part of it`);
+  }
+  assert.equal(failures[6]!.detail, "the response repeated the credential and was discarded");
+  assert.equal(failures[0]!.detail, "HTTP 500; the failure response repeated the credential and was discarded");
+});
+
+test("a request without credentials has nothing to be reflected", async () => {
+  const f = fixture([json(200, { current: "0.1.0", minimum: "0.1.0", supported: ["0.1.0", TOKEN] })]);
+  assert.equal((await f.client.versions(never)).supported.length, 2, "the version check sends no token, so no response can repeat it");
 });
 
 test("Retry-After is read in whole seconds only", () => {

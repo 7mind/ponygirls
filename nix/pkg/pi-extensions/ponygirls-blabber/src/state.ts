@@ -6,10 +6,14 @@
  * it finds no state of its own and starts disabled.
  */
 import { ROOM_PATTERN } from "./framing.ts";
-import { DEFAULT_WAKE, WAKE_MODES, type WakeMode } from "./policy.ts";
+import { DEFAULT_WAKE, WAKE_BUDGET, WAKE_MODES, type WakeMode } from "./policy.ts";
 
 export const STATE_TYPE = "blabber-state";
+/** What is left of the wake budget and whether the abort hold is set, stamped with the session id. */
+export const WAKE_TYPE = "blabber-wake";
 export const MESSAGE_TYPE = "blabber-message";
+/** A transcript line for the user about the connection or the wake budget; never part of a provider request. */
+export const NOTICE_TYPE = "blabber-notice";
 export const STATE_VERSION = 1;
 
 export type AcceptMode = "room" | "own";
@@ -143,11 +147,49 @@ export function resumeCursor(entries: readonly JournalEntry[], sessionId: string
 }
 
 /**
- * The cursor after `/blabber enable`: without a delivered batch of this
- * session for the room it is the one `attach` returned, otherwise the journal's.
+ * The cursor after `/blabber enable`. A checkpoint of this session for the
+ * room (a delivered batch or a recorded state) decides; only without one is
+ * it the cursor `attach` returned. The server's cursor is what the session
+ * acknowledged, and a batch Pi accepted during a run is acknowledged before
+ * the journal holds it: after a restart in that window the server is ahead
+ * of what the session really has.
  */
 export function enableCursor(entries: readonly JournalEntry[], sessionId: string, room: string, attachCursor: number): number {
-  return journalCursor(entries, sessionId, room) === null ? attachCursor : resumeCursor(entries, sessionId, room);
+  const known = journalCursor(entries, sessionId, room) !== null || stateCursor(entries, sessionId, room) !== null;
+  return known ? resumeCursor(entries, sessionId, room) : attachCursor;
+}
+
+export interface WakeState {
+  /** Deliveries that may still start or continue a run before the user's next input. */
+  budget: number;
+  abortHold: boolean;
+}
+
+export interface WakeEntry extends WakeState {
+  v: typeof STATE_VERSION;
+  sessionId: string;
+}
+
+export function parseWake(data: unknown): WakeEntry | null {
+  const value = row(data);
+  if (value === null || value.v !== STATE_VERSION || typeof value.sessionId !== "string" || typeof value.abortHold !== "boolean") return null;
+  if (typeof value.budget !== "number" || !Number.isInteger(value.budget) || value.budget < 0 || value.budget > WAKE_BUDGET) return null;
+  return { v: STATE_VERSION, sessionId: value.sessionId, budget: value.budget, abortHold: value.abortHold };
+}
+
+/**
+ * The newest `blabber-wake` entry stamped with this session id; a session
+ * without one (a new, forked or cloned session) has the full budget. An entry
+ * of this session that cannot be read grants nothing until the user's next input.
+ */
+export function reconstructWake(entries: readonly JournalEntry[], sessionId: string): WakeState {
+  for (let index = entries.length - 1; index >= 0; index--) {
+    const entry = entries[index]!;
+    if (entry.type !== "custom" || entry.customType !== WAKE_TYPE || sessionIdOf(entry.data) !== sessionId) continue;
+    const wake = parseWake(entry.data);
+    return wake === null ? { budget: 0, abortHold: true } : { budget: wake.budget, abortHold: wake.abortHold };
+  }
+  return { budget: WAKE_BUDGET, abortHold: false };
 }
 
 /** Messages delivered into this session, all rooms. */

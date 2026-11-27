@@ -34,16 +34,26 @@ export function drawMarker(randomInt: (exclusiveMax: number) => number): string 
 }
 
 /**
- * Removes what could redraw the transcript or reorder the text: C0 controls
- * other than LF and TAB (so CR LF becomes LF), DEL, C1 controls, and the
- * bidirectional embedding, override and isolate controls. The Unicode line
- * and paragraph separators become LF so that what renders as a new line also
- * gets the body prefix. Lone surrogates become U+FFFD.
+ * What could redraw the transcript or reorder the text: C0 controls other
+ * than LF and TAB, DEL, C1 controls, and every Unicode bidirectional control:
+ * the marks U+061C, U+200E and U+200F, the embeddings and overrides
+ * U+202A–U+202E, and the isolates U+2066–U+2069.
+ */
+const CONTROLS = /[\x00-\x08\x0b-\x1f\x7f-\x9f\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]/g;
+const LINE_SEPARATORS = /[\u2028\u2029]/g;
+
+/**
+ * Removes the controls (so CR LF becomes LF). The Unicode line and paragraph
+ * separators become LF so that what renders as a new line also gets the body
+ * prefix. Lone surrogates become U+FFFD.
  */
 export function sanitizeBody(body: string): string {
-  return body.toWellFormed()
-    .replace(/[\u2028\u2029]/g, "\n")
-    .replace(/[\x00-\x08\x0b-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069]/g, "");
+  return body.toWellFormed().replace(LINE_SEPARATORS, "\n").replace(CONTROLS, "");
+}
+
+/** Text the extension composed itself, for a notice: its own line breaks stay, nothing else can add one. */
+export function sanitizeNotice(text: string): string {
+  return text.toWellFormed().replace(LINE_SEPARATORS, "").replace(CONTROLS, "");
 }
 
 /** One line of text from a field other agents control (a nick's `about`, a topic). */

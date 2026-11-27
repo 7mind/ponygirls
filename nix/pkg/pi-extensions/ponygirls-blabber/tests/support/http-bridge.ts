@@ -62,8 +62,8 @@ async function read(request: IncomingMessage): Promise<string> {
   return Buffer.concat(chunks).toString("utf8");
 }
 
-/** `accounts`: bearer token to account name. */
-export async function openHttpBridge(service: MemoryBlabber, accounts: ReadonlyMap<string, string>): Promise<HttpBridge> {
+/** `accounts`: bearer token to account name. `port`: 0 lets the system choose. */
+export async function openHttpBridge(service: MemoryBlabber, accounts: ReadonlyMap<string, string>, port: number): Promise<HttpBridge> {
   const requests: RecordedRequest[] = [];
   const handle = async (request: IncomingMessage, response: ServerResponse): Promise<void> => {
     const path = request.url === undefined ? "" : request.url;
@@ -112,10 +112,9 @@ export async function openHttpBridge(service: MemoryBlabber, accounts: ReadonlyM
     }
   };
   const server: Server = createServer((request, response) => { void handle(request, response); });
-  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
-  const { port } = server.address() as AddressInfo;
+  await new Promise<void>((resolve) => server.listen(port, "127.0.0.1", resolve));
   return {
-    origin: `http://127.0.0.1:${port}`,
+    origin: `http://127.0.0.1:${(server.address() as AddressInfo).port}`,
     requests,
     close: () => new Promise<void>((resolve, reject) => {
       server.closeAllConnections();
