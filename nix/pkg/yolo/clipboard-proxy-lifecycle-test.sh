@@ -18,14 +18,159 @@ SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" >/dev/null 2>&1 && pwd)"
 FAILURES=0
 TESTS_RUN=0
 WORKDIR="$(mktemp -d "${TMPDIR:-/tmp}/cq-clip-life.XXXXXX")"
-PIDS_TO_REAP=()
+_bash_path="$(command -v bash)"
+_python_path="$(command -v python3)"
+
+# Background helpers (launchers, yolo runs, a dummy socket) run under holders,
+# as in clipboard-proxy-test.sh. A holder is a coprocess started with job
+# control, so it leads a new process group; it starts its helper in that group
+# and lives until the helper is ended, so the group is never empty and its id
+# cannot pass to another process meanwhile. It reads its coprocess input, whose
+# writing end bash gives only to this shell (close-on-exec, closed in subshells
+# other than command substitutions). A line names a signal the holder sends to
+# its helper while the helper is its unreaped child (through a pidfd); the
+# holder reports the helper's exit as "exited STATUS" on its output. At end of
+# file -- end_helper, cleanup, or this shell dying in any way -- the holder ends
+# its own group: TERM, a bounded wait for the helper, then KILL. The suite
+# signals no recorded process or group id and selects no process by name.
+HELPER_TERM_GRACE_SECONDS=2
+declare -A HELPER_IN_FD=()
+declare -A HELPER_OUT_FD=()
+declare -A HELPER_HOLDER_PID=()
+
+# Several holders run at once; bash keeps several coprocesses from 5.3 on.
+if (( BASH_VERSINFO[0] < 5 || (BASH_VERSINFO[0] == 5 && BASH_VERSINFO[1] < 3) )); then
+  echo "FAIL: this suite needs bash >= 5.3, running $BASH_VERSION" >&2
+  exit 1
+fi
+
+# The holder: argv = grace seconds, CMD...; fd 0/1 = coprocess input/output,
+# fd 3/4 = the caller's stdin/stdout, which CMD gets.
+HOLDER_PY="$(cat <<'PY'
+import os
+import select
+import signal
+import subprocess
+import sys
+
+grace, cmd = float(sys.argv[1]), sys.argv[2:]
+if os.getpgrp() != os.getpid():
+    sys.exit("holder: not the leader of its process group")
+signals = {"TERM": signal.SIGTERM, "KILL": signal.SIGKILL}
+# CMD starts as an asynchronous bash command would: SIGINT and SIGQUIT
+# ignored, SIGPIPE as inherited from the suite, everything else default.
+signal.signal(signal.SIGINT, signal.SIG_IGN)
+signal.signal(signal.SIGQUIT, signal.SIG_IGN)
+signal.signal(signal.SIGXFSZ, signal.SIG_DFL)
+signal.signal(signal.SIGTERM, lambda signum, frame: None)
+helper = subprocess.Popen(cmd, stdin=3, stdout=4, close_fds=True, restore_signals=False)
+pidfd = os.pidfd_open(helper.pid)
+exited = False
+pending = b""
+
+
+def report(line):
+    try:
+        os.write(1, line.encode())
+    except OSError:
+        pass
+
+
+while True:
+    ready, _, _ = select.select([0] if exited else [0, pidfd], [], [])
+    if not exited and pidfd in ready:
+        status = helper.wait()
+        exited = True
+        report(f"exited {128 - status if status < 0 else status}\n")
+    if 0 in ready:
+        data = os.read(0, 4096)
+        if not data:
+            break
+        pending += data
+        while b"\n" in pending:
+            line, pending = pending.split(b"\n", 1)
+            if line.decode() not in signals:
+                sys.exit(f"holder: unknown request {line!r}")
+            if not exited:
+                signal.pidfd_send_signal(pidfd, signals[line.decode()])
+os.kill(0, signal.SIGTERM)
+if not exited:
+    select.select([pidfd], [], [], grace)
+os.kill(0, signal.SIGKILL)
+PY
+)"
+
+# start_helper NAME CMD...: run CMD in the background under a holder.
+start_helper() {
+  local name="$1"
+  shift
+  set -m
+  { coproc HOLDER { exec "$_python_path" -c "$HOLDER_PY" "$HELPER_TERM_GRACE_SECONDS" "$@"; }; } 3<&0 4>&1
+  set +m
+  HELPER_IN_FD[$name]=${HOLDER[1]}
+  HELPER_OUT_FD[$name]=${HOLDER[0]}
+  HELPER_HOLDER_PID[$name]=$HOLDER_PID
+}
+
+# signal_helper NAME SIGNAL: the holder sends SIGNAL (TERM or KILL) to its helper.
+signal_helper() {
+  printf '%s\n' "$2" >&"${HELPER_IN_FD[$1]}"
+}
+
+# await_helper NAME: wait until the helper has exited and been reaped; its exit
+# status (128+N for signal N) is set in HELPER_STATUS.
+await_helper() {
+  local line
+  if ! read -r line <&"${HELPER_OUT_FD[$1]}" || [[ "$line" != "exited "* ]]; then
+    echo "FAIL: the holder of $1 ended without reporting its helper's exit" >&2
+    exit 1
+  fi
+  HELPER_STATUS="${line#exited }"
+}
+
+# end_helper NAME: close the holder's input and reap the holder, which has ended
+# its group by then.
+end_helper() {
+  local name="$1" fd="${HELPER_IN_FD[$1]}"
+  exec {fd}>&-
+  wait "${HELPER_HOLDER_PID[$name]}" 2>/dev/null
+  unset "HELPER_IN_FD[$name]" "HELPER_OUT_FD[$name]" "HELPER_HOLDER_PID[$name]"
+}
+
+# cleanup is not interrupted by a further INT or TERM.
 cleanup() {
-  for pid in "${PIDS_TO_REAP[@]:-}"; do
-    [[ -n "$pid" ]] && kill "$pid" 2>/dev/null || true
+  local status=$? name
+  trap '' INT TERM
+  for name in "${!HELPER_IN_FD[@]}"; do
+    end_helper "$name"
   done
   rm -rf "$WORKDIR"
+  exit "$status"
 }
 trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+# The broker reports its own process id before it becomes the broker: test
+# cases whose subject is the broker's process read it from BROKER_PID_FILE.
+BROKER_PID_FILE="$WORKDIR/broker.pid"
+REPORTING_PROXY="$WORKDIR/reporting-proxy"
+cat > "$REPORTING_PROXY" <<EOF
+#!$_bash_path
+if [[ "\${1:-}" == broker ]]; then
+  echo \$\$ > "$BROKER_PID_FILE"
+fi
+exec "$PROXY" "\$@"
+EOF
+chmod +x "$REPORTING_PROXY"
+
+# read_broker_pid: BROKER_PID from the broker's own report.
+read_broker_pid() {
+  if ! BROKER_PID="$(cat "$BROKER_PID_FILE")" || [[ -z "$BROKER_PID" ]]; then
+    echo "FAIL: the broker reported no process id" >&2
+    exit 1
+  fi
+}
 
 fail() {
   echo "FAIL: $*" >&2
@@ -69,7 +214,6 @@ assert_no_process() {
   TESTS_RUN=$((TESTS_RUN + 1))
   if kill -0 "$pid" 2>/dev/null; then
     fail "$desc (pid $pid still alive)"
-    kill -KILL "$pid" 2>/dev/null || true
   fi
 }
 
@@ -85,21 +229,18 @@ wait_gone() {
 
 # --- Deterministic stage kills ----------------------------------------------
 # The mini-launcher spawns the broker with the sync FIFOs armed, then waits.
-# The test holds the fifo ends, reads the stage byte, SIGKILLs the launcher at
-# exactly that stage, then releases the remaining gates.
+# The test holds the fifo ends, reads the stage byte, has the launcher's holder
+# SIGKILL it at exactly that stage, then releases the remaining gates.
 run_stage_case() {
   local stage="$1"
   local dir="$WORKDIR/case-$stage"
   mkdir -p "$dir"
   mkfifo "$dir/stage" "$dir/gate"
-  (
-    YOLO_CLIPBOARD_SYNC_STAGE="$dir/stage" YOLO_CLIPBOARD_SYNC_GATE="$dir/gate" \
-      "$PROXY" broker --listen "$dir/launch/sock" --tmux-socket /tmp/x --tmux /bin/true &
-    echo $! > "$dir/broker.pid"
-    wait
-  ) &
-  local launcher_pid=$!
-  PIDS_TO_REAP+=("$launcher_pid")
+  rm -f "$BROKER_PID_FILE"
+  start_helper "launcher-$stage" "$_bash_path" -c '
+    YOLO_CLIPBOARD_SYNC_STAGE="$1/stage" YOLO_CLIPBOARD_SYNC_GATE="$1/gate" \
+      "$2" broker --listen "$1/launch/sock" --tmux-socket /tmp/x --tmux /bin/true &
+    wait' launcher "$dir" "$REPORTING_PROXY"
   # Open the stage reader first: the broker's first stage write unblocks.
   exec {STAGE_FD}<"$dir/stage"
   # Open the gate writer: the broker's first gate read unblocks.
@@ -114,21 +255,21 @@ run_stage_case() {
       printf 'x' >&"$GATE_FD"
     fi
   done
-  kill -KILL "$launcher_pid" 2>/dev/null
-  wait "$launcher_pid" 2>/dev/null
-  PIDS_TO_REAP=("${PIDS_TO_REAP[@]/$launcher_pid/}")
+  signal_helper "launcher-$stage" KILL
+  await_helper "launcher-$stage"
   # Release the target stage's gate and any later ones (the broker holds its
   # gate read end open across stages, so extra bytes simply buffer).
   printf 'x' >&"$GATE_FD"
   printf 'x' >&"$GATE_FD"
-  local broker_pid
-  broker_pid="$(< "$dir/broker.pid")"
-  wait_gone "$broker_pid" || true
-  assert_no_process "stage $stage: no broker survives a pre/post-registration parent SIGKILL" "$broker_pid"
+  read_broker_pid
+  wait_gone "$BROKER_PID" || true
+  assert_no_process "stage $stage: no broker survives a pre/post-registration parent SIGKILL" "$BROKER_PID"
   assert_absent "stage $stage: no socket survives" "$dir/launch/sock"
   assert_absent "stage $stage: no private launch directory survives" "$dir/launch"
   exec {STAGE_FD}<&-
   exec {GATE_FD}>&-
+  # A surviving broker stays in the launcher's group and ends with it.
+  end_helper "launcher-$stage"
 }
 
 # A: SIGKILL before registration — the post-registration recheck must turn the
@@ -144,8 +285,6 @@ run_stage_case C
 # foreground launch open), fake jq, a live dummy inherited tmux socket.
 BIN="$WORKDIR/bin"
 mkdir -p "$BIN"
-_bash_path="$(command -v bash)"
-_python_path="$(command -v python3)"
 
 cat > "$BIN/bwrap-record" <<EOF
 #!$_bash_path
@@ -169,7 +308,7 @@ chmod +x "$BIN/jq"
 
 # A live dummy socket for the inherited TMUX coordinate.
 DUMMY_SOCK="$WORKDIR/dummy-tmux.sock"
-"$_python_path" - "$DUMMY_SOCK" <<'PY' &
+start_helper dummy "$_python_path" - "$DUMMY_SOCK" <<'PY'
 import socket
 import sys
 import time
@@ -179,8 +318,6 @@ sock.bind(sys.argv[1])
 sock.listen()
 time.sleep(600)
 PY
-DUMMY_PID=$!
-PIDS_TO_REAP+=("$DUMMY_PID")
 for _ in $(seq 1 50); do [[ -S "$DUMMY_SOCK" ]] && break; sleep 0.02; done
 
 SANDBOX_SCRIPT="$WORKDIR/llm-sandbox"
@@ -189,16 +326,20 @@ SANDBOX_SCRIPT="$WORKDIR/llm-sandbox"
 sed "1s|^#!/usr/bin/env bash|#!$_bash_path|" "$SCRIPT_DIR/llm-sandbox.sh" > "$SANDBOX_SCRIPT"
 chmod +x "$SANDBOX_SCRIPT"
 
-run_yolo() { # $1 = bwrap flavor (bwrap-record|bwrap-sleep); rest = yolo args
+# start_yolo FLAVOR ARGS...: start the production launcher under the holder
+# "yolo". The holder's helper execs yolo.sh directly, so the helper IS the
+# yolo.sh process and the TERM/KILL its holder sends reach yolo.sh's traps.
+# FLAVOR = bwrap-record|bwrap-sleep; the rest are yolo args. The holder, and
+# whatever the run leaves in its group, stays until `end_helper yolo`.
+start_yolo() {
   local flavor="$1"
   shift
-  rm -f "$WORKDIR/recorder/argv.txt"
+  rm -f "$WORKDIR/recorder/argv.txt" "$BROKER_PID_FILE"
   mkdir -p "$WORKDIR/recorder" "$WORKDIR/home/rt"
   cp "$BIN/$flavor" "$BIN/bwrap"
   chmod +x "$BIN/bwrap"
-  (
-    cd "$WORKDIR" || exit 1
-    exec env -i \
+  start_helper yolo "$_bash_path" -c 'cd "$1" && shift && exec "$@"' in-workdir "$WORKDIR" \
+    env -i \
       PATH="$BIN:$PATH" \
       HOME="$WORKDIR/home" \
       RECORDER_DIR="$WORKDIR/recorder" \
@@ -209,11 +350,17 @@ run_yolo() { # $1 = bwrap flavor (bwrap-record|bwrap-sleep); rest = yolo args
       YOLO_JQ="$BIN/jq" \
       YOLO_TASKSET="$(command -v taskset)" \
       YOLO_CUSTOM_PROMPT="$SCRIPT_DIR/custom-prompt.sh" \
-      YOLO_CLIPBOARD_PROXY="${YOLO_PROXY_UNDER_TEST:-$PROXY}" \
+      YOLO_CLIPBOARD_PROXY="${YOLO_PROXY_UNDER_TEST:-$REPORTING_PROXY}" \
       YOLO_TMUX="$(command -v true)" \
       TMUX="$DUMMY_SOCK,0,0" \
       bash "$SCRIPT_DIR/yolo.sh" "$@"
-  )
+}
+
+# run_yolo FLAVOR ARGS...: run the launcher to its end; returns its exit status.
+run_yolo() {
+  start_yolo "$@"
+  await_helper yolo
+  return "$HELPER_STATUS"
 }
 
 # Fake proxies for readiness states.
@@ -257,11 +404,13 @@ fi
 # The foreground run is over: the broker and its private dir must be gone.
 assert_absent "normal launcher exit removed the private launch directory" \
   "$(find "$WORKDIR/home/rt" -maxdepth 1 -name 'yolo-clip.*' -print -quit 2>/dev/null || echo /nonexistent)"
-if pgrep -f "yolo-clipboard-proxy broker.*$WORKDIR" >/dev/null 2>&1; then
+read_broker_pid
+if kill -0 "$BROKER_PID" 2>/dev/null; then
   TESTS_RUN=$((TESTS_RUN + 1))
   fail "normal launcher exit left a broker alive"
-  pkill -f "yolo-clipboard-proxy broker.*$WORKDIR" || true
 fi
+# A surviving broker stays in the run's group and ends with it.
+end_helper yolo
 
 # Exited child: the broker dies before readiness; yolo fails closed (blank
 # TMUX, no broker, no dir) but still launches.
@@ -277,6 +426,7 @@ if ! awk '/^TMUX$/{getline; if ($0 == "") found=1} END{exit !found}' "$WORKDIR/r
 fi
 assert_absent "exited-child leaves no private launch directory" \
   "$(find "$WORKDIR/home/rt" -maxdepth 1 -name 'yolo-clip.*' -print -quit 2>/dev/null || echo /nonexistent)"
+end_helper yolo
 
 # Stale socket: a socket file exists but nothing accepts; readiness times out
 # with the stale-socket diagnostic and the wedged child is terminated+reaped.
@@ -291,89 +441,60 @@ if [[ -s "$WORKDIR/stale.pid" ]]; then
 fi
 assert_absent "stale-socket timeout leaves no private launch directory" \
   "$(find "$WORKDIR/home/rt" -maxdepth 1 -name 'yolo-clip.*' -print -quit 2>/dev/null || echo /nonexistent)"
-
-# Background form: the function body execs yolo directly, so `$!` IS the
-# yolo.sh process and TERM/KILL reach its traps (an extra subshell layer
-# would eat the signal and defer cleanup past the assertions).
-run_yolo_bg() {
-  local flavor="$1"
-  shift
-  rm -f "$WORKDIR/recorder/argv.txt"
-  mkdir -p "$WORKDIR/recorder" "$WORKDIR/home/rt"
-  cp "$BIN/$flavor" "$BIN/bwrap"
-  chmod +x "$BIN/bwrap"
-  cd "$WORKDIR" || exit 1
-  exec env -i \
-    PATH="$BIN:$PATH" \
-    HOME="$WORKDIR/home" \
-    RECORDER_DIR="$WORKDIR/recorder" \
-    XDG_RUNTIME_DIR="$WORKDIR/home/rt" \
-    YOLO_LLM_SANDBOX="$SANDBOX_SCRIPT" \
-    YOLO_SANDBOX_ENTRYPOINT="$(command -v true)" \
-    YOLO_NIX_LD="$(command -v true)" \
-    YOLO_JQ="$BIN/jq" \
-    YOLO_TASKSET="$(command -v taskset)" \
-    YOLO_CUSTOM_PROMPT="$SCRIPT_DIR/custom-prompt.sh" \
-    YOLO_CLIPBOARD_PROXY="${YOLO_PROXY_UNDER_TEST:-$PROXY}" \
-    YOLO_TMUX="$(command -v true)" \
-    TMUX="$DUMMY_SOCK,0,0" \
-    bash "$SCRIPT_DIR/yolo.sh" "$@"
-}
+end_helper yolo
 
 # Repeated signaled launcher exits (TERM): production traps route through
 # cleanup; nothing broker- or filesystem-side survives, across rounds.
 for round in 1 2 3; do
-  run_yolo_bg bwrap-sleep cmd true &
-  yolo_pid=$!
+  start_yolo bwrap-sleep cmd true
   for _ in $(seq 1 150); do
     [[ -s "$WORKDIR/recorder/argv.txt" ]] && break
     sleep 0.02
   done
-  kill -TERM "$yolo_pid"
-  wait "$yolo_pid"
-  yolo_status=$?
-  pkill -f 'sleep 300' 2>/dev/null || true
+  signal_helper yolo TERM
+  await_helper yolo
+  yolo_status=$HELPER_STATUS
   TESTS_RUN=$((TESTS_RUN + 1))
   if [[ $yolo_status -ne 143 ]]; then
     fail "round $round: signaled launcher did not exit 143 (got $yolo_status)"
   fi
   assert_absent "round $round: signaled launcher removed the private launch directory" \
     "$(find "$WORKDIR/home/rt" -maxdepth 1 -name 'yolo-clip.*' -print -quit 2>/dev/null || echo /nonexistent)"
-  if pgrep -f "yolo-clipboard-proxy broker.*$WORKDIR" >/dev/null 2>&1; then
+  read_broker_pid
+  if kill -0 "$BROKER_PID" 2>/dev/null; then
     TESTS_RUN=$((TESTS_RUN + 1))
     fail "round $round: signaled launcher left a broker alive"
-    pkill -f "yolo-clipboard-proxy broker.*$WORKDIR" || true
   fi
+  # Ends the fake sandbox's sleep and anything else the run left in its group.
+  end_helper yolo
 done
 
 # Non-clean parent death (SIGKILL) of the production launcher after readiness:
 # the broker's own pdeathsig + handler must clean socket and directory.
-run_yolo_bg bwrap-sleep cmd true &
-yolo_pid=$!
+start_yolo bwrap-sleep cmd true
 for _ in $(seq 1 150); do
   [[ -s "$WORKDIR/recorder/argv.txt" ]] && break
   sleep 0.02
 done
-kill -KILL "$yolo_pid"
-wait "$yolo_pid" 2>/dev/null
-pkill -f 'sleep 300' 2>/dev/null || true
-for _ in $(seq 1 150); do
-  pgrep -f "yolo-clipboard-proxy broker.*$WORKDIR" >/dev/null 2>&1 || break
-  sleep 0.02
-done
+signal_helper yolo KILL
+await_helper yolo
+read_broker_pid
+wait_gone "$BROKER_PID" || true
 TESTS_RUN=$((TESTS_RUN + 1))
-if pgrep -f "yolo-clipboard-proxy broker.*$WORKDIR" >/dev/null 2>&1; then
+if kill -0 "$BROKER_PID" 2>/dev/null; then
   fail "SIGKILLed launcher left a broker alive (pdeathsig did not fire)"
-  pkill -f "yolo-clipboard-proxy broker.*$WORKDIR" || true
 fi
 assert_absent "SIGKILLed launcher: broker removed its private launch directory" \
   "$(find "$WORKDIR/home/rt" -maxdepth 1 -name 'yolo-clip.*' -print -quit 2>/dev/null || echo /nonexistent)"
+# Ends the fake sandbox's sleep and anything else the run left in its group.
+end_helper yolo
 
 # Canary: nothing outside the private launch directory is touched.
 mkdir -p "$WORKDIR/home/rt/canary-dir"
 printf 'canary' > "$WORKDIR/home/rt/canary-dir/marker"
 YOLO_PROXY_UNDER_TEST="$BIN/fake-proxy-exited" run_yolo bwrap-record cmd true >/dev/null 2>&1
 assert_present "cleanup removes only the private launch directory" "$WORKDIR/home/rt/canary-dir/marker"
+end_helper yolo
 
 if [[ $FAILURES -ne 0 ]]; then
   echo "$FAILURES of $TESTS_RUN clipboard-proxy lifecycle tests failed" >&2
