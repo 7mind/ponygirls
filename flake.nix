@@ -1162,6 +1162,7 @@
             node --test tests/*.test.ts tests/*.test.mjs
             touch $out
           '';
+          blabber-contract-suite = import ./nix/tests/blabber-contract-suite.nix { inherit pkgs; piExtensions = self.packages.${system}.ponygirls-pi-extensions; piSdk = self.packages.${system}.pi-coding-agent; };
           ponygirls-tokemon = pkgs.runCommand "ponygirls-tokemon-test" {
             nativeBuildInputs = [ pkgs.nodejs pkgs.typescript pkgs.python3 ];
             PI_SDK_ROOT = "${self.packages.${system}.pi-coding-agent}/lib/node_modules/pi-monorepo";
