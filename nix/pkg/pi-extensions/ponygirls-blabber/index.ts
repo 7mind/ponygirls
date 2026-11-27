@@ -17,8 +17,8 @@ import type { AttachResult } from "@ponygirls/blabber-api/blabber/api/AttachResu
 import { DetachRequest } from "@ponygirls/blabber-api/blabber/api/DetachRequest.js";
 import { Presence } from "@ponygirls/blabber-api/blabber/api/Presence.js";
 import type { PullResult } from "@ponygirls/blabber-api/blabber/api/PullResult.js";
-import { BORDER_ORDER, borderBadge, borderBadgeCompact } from "@ponygirls/pi-ui";
-import { blabberBadge, type BadgeInput } from "./src/badge.ts";
+import { BORDER_ORDER, borderBadge } from "@ponygirls/pi-ui";
+import { blabberBadge, blabberBadgeCompact, type BadgeInput } from "./src/badge.ts";
 import { BlabberFailure, CLIENT_CODE, requireCoherentAttach, requireSupportedVersion, sessionKeyFor, type BlabberClient } from "./src/client.ts";
 import { COMMAND_DESCRIPTION, COMMAND_NAME, completeBlabberArguments, defaultNick, parseCommand, type Command } from "./src/commands.ts";
 import { drawMarker, frame, safeHandle, sanitizeNotice } from "./src/framing.ts";
@@ -39,6 +39,8 @@ import { parseBatchView, renderBatch, shownMessage, toolRenderers, type BatchVie
 const UNSUPPORTED_SDK = "UNSUPPORTED_SDK: Blabber needs the Pi of this flake, whose retained-ingress patch provides pi.enqueueMessage; this Pi cannot deliver messages between turns.";
 const STALE_CONTEXT = "This extension ctx is stale";
 const NOT_ENABLED = "Blabber is not enabled in this session; the user enables it with /blabber enable <room>";
+/** Why an enabled session has no poller: there are no connection settings at all. */
+const HALT_UNCONFIGURED = "unconfigured";
 /** Widget key of the border badge; its place on the border is BORDER_ORDER.blabber. */
 const BADGE_KEY = "ponygirls-blabber";
 
@@ -225,7 +227,8 @@ export function registerBlabber(pi: ExtensionAPI, deps: BlabberDependencies): vo
   /** What the badge shows now; null while the session is in no room. */
   const badgeInput = (s: Session): BadgeInput | null => {
     const { enabled, room } = s.state;
-    if (!enabled || room === null) return null;
+    // Without connection settings the extension shows nothing beyond its diagnostic.
+    if (!enabled || room === null || (s.halted !== null && s.halted.code === HALT_UNCONFIGURED)) return null;
     const stopped = s.halted !== null || (s.poller !== null && s.poller.connection.kind === "stopped");
     return { room, link: stopped ? "stopped" : s.outage ? "offline" : "ok", waiting: s.waiting, waitingDirect: s.waitingDirect };
   };
@@ -260,7 +263,7 @@ export function registerBlabber(pi: ExtensionAPI, deps: BlabberDependencies): vo
         handle.requestRender = () => tui.requestRender();
         return {
           render: (width: number) => [borderBadge(theme, look(), width)],
-          renderCompact: (width: number) => borderBadgeCompact(theme, look(), width),
+          renderCompact: (width: number) => blabberBadgeCompact(theme, look(), width),
           invalidate: () => {},
           dispose: () => {
             handle.requestRender = null;
@@ -540,7 +543,7 @@ export function registerBlabber(pi: ExtensionAPI, deps: BlabberDependencies): vo
     if (settings.kind !== "ready") {
       const failure: PollFailure = settings.kind === "error"
         ? { code: settings.code, detail: settings.detail, retryAfterMs: null }
-        : { code: "unconfigured", detail: "no connection settings", retryAfterMs: null };
+        : { code: HALT_UNCONFIGURED, detail: "no connection settings", retryAfterMs: null };
       halt(failure, `Blabber: this session is enabled for room ${room}, but the connection settings are unusable (${failureText(failure)}). Nothing is polled; run /blabber for details.`);
       return;
     }

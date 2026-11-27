@@ -17,7 +17,7 @@ import type { Message } from "@ponygirls/blabber-api/blabber/api/Message.js";
 import { MessageKind } from "@ponygirls/blabber-api/blabber/api/MessageKind.js";
 import { Outlook, Outlook_values } from "@ponygirls/blabber-api/blabber/api/Outlook.js";
 import { safeHandle, safeRoom, sanitizeBody, sanitizeLine, UNKNOWN } from "./framing.ts";
-import { agentSummary } from "./identity.ts";
+import { agentSummaryParts } from "./identity.ts";
 import { parseBatchDetails, type BatchDetails } from "./state.ts";
 
 export const GLYPH = "💬";
@@ -176,31 +176,43 @@ interface Piece {
   styled: string;
 }
 
-interface LineParts {
-  /** Shown whole. */
-  identity: Piece;
-  /** Shortened or dropped: the styled text for at most `columns` columns, separator included, or null. */
-  detail: ((columns: number) => string | null) | null;
-  /** The right end, in the order it is tried: the long form first. */
-  ends: readonly Piece[];
+/**
+ * One way to lay a line out: whole fields on the left, then a detail that is
+ * shortened or dropped to fit, then the right end. Callers list the layouts
+ * from the fullest to the barest; the first one that fits is used, so no
+ * field is ever cut in the middle.
+ */
+interface Layout {
+  left: Piece;
+  /** The styled detail for at most `columns` columns, separator included, or null when none fits. */
+  detail?: (columns: number) => string | null;
+  /** The layout counts only when its detail shows. */
+  detailRequired?: boolean;
+  /** Whole, or the widest form that fits the columns left (null when none does); null for a line without one. */
+  end: Piece | ((columns: number) => Piece | null) | null;
 }
 
-function composeLine(parts: LineParts, width: number): string {
-  const identityWidth = visibleWidth(parts.identity.plain);
-  if (parts.ends.length === 0) {
-    const detail = parts.detail === null || identityWidth > width ? null : parts.detail(width - identityWidth);
-    return truncateToWidth(detail === null ? parts.identity.styled : `${parts.identity.styled}${detail}`, width, "…");
-  }
-  for (const end of parts.ends) {
-    const endWidth = visibleWidth(end.plain);
-    const fixed = identityWidth + GAP + endWidth;
+function layoutLine(layouts: readonly Layout[], width: number): string {
+  for (const layout of layouts) {
+    const leftWidth = visibleWidth(layout.left.plain);
+    let end: Piece | null;
+    if (typeof layout.end === "function") {
+      end = leftWidth + GAP < width ? layout.end(width - leftWidth - GAP) : null;
+      if (end === null) continue;
+    } else {
+      end = layout.end;
+    }
+    const endWidth = end === null ? 0 : visibleWidth(end.plain);
+    const fixed = leftWidth + (end === null ? 0 : GAP + endWidth);
     if (fixed > width) continue;
-    const detail = parts.detail === null ? null : parts.detail(width - fixed);
-    const left = detail === null ? parts.identity.styled : `${parts.identity.styled}${detail}`;
+    const detail = layout.detail === undefined ? null : layout.detail(width - fixed);
+    if (detail === null && layout.detailRequired === true) continue;
+    const left = detail === null ? layout.left.styled : `${layout.left.styled}${detail}`;
+    if (end === null) return left;
     return `${left}${" ".repeat(Math.max(GAP, width - visibleWidth(left) - endWidth))}${end.styled}`;
   }
-  const last = parts.ends[parts.ends.length - 1];
-  return truncateToWidth(last === undefined ? parts.identity.styled : `${parts.identity.styled}${" ".repeat(GAP)}${last.styled}`, width, "…");
+  // Narrower than the glyph alone.
+  return "";
 }
 
 /** `separator` and then `text`, shortened with `…` to fit `columns`, or null when too little of it would show. */
@@ -245,24 +257,18 @@ function target(message: ShownMessage, self: string | null): string {
   return others.length === 1 ? others[0]! : `${others[0]} +${others.length - 1}`;
 }
 
-/** `bob/reviewer → you`, or `blabber/system (system)` for a message of the room itself. */
-function senderPiece(theme: TranscriptTheme, message: ShownMessage, self: string | null): Piece {
-  const sender = piece(theme, "text", safeHandle(message.sender));
-  if (message.kind === MessageKind.System) return concat(sender, piece(theme, "muted", " (system)"));
-  return concat(sender, piece(theme, "muted", ` → ${target(message, self)}`));
+function glyphPiece(theme: TranscriptTheme): Piece {
+  return piece(theme, "text", GLYPH);
 }
 
-function batchIdentity(theme: TranscriptTheme, view: BatchView): Piece {
-  const head = piece(theme, "text", `${GLYPH} ${safeRoom(view.room)}`);
-  if (view.messages.length === 1) return joinPieces(theme, [head, senderPiece(theme, view.messages[0]!, view.self)], SEPARATOR);
-  const direct = view.messages.filter((message) => message.to.length > 0).length;
-  const count = `${plural(view.messages.length, "message", "messages")}${direct === 0 ? "" : `, ${direct} direct`}`;
-  return joinPieces(theme, [head, piece(theme, "text", count)], SEPARATOR);
-}
-
-function outcomeEnds(theme: TranscriptTheme, outcome: Outcome): Piece[] {
+function outcomePieces(theme: TranscriptTheme, outcome: Outcome): { long: Piece; short: Piece } {
   const color = stateColor(outcome.state);
-  return [piece(theme, color, outcome.long), piece(theme, color, outcome.short)];
+  return { long: piece(theme, color, outcome.long), short: piece(theme, color, outcome.short) };
+}
+
+/** The addressing after the sender: ` → you`, or ` (system)` for a message of the room itself. */
+function addressingPiece(theme: TranscriptTheme, message: ShownMessage, self: string | null): Piece {
+  return piece(theme, "muted", message.kind === MessageKind.System ? " (system)" : ` → ${target(message, self)}`);
 }
 
 /** Several messages: the senders in order of their first message, as many whole names as fit and a count of the rest. */
@@ -278,14 +284,54 @@ function sendersDetail(theme: TranscriptTheme, view: BatchView): (columns: numbe
   };
 }
 
+/**
+ * The layouts of a batch's first line, fullest first. Room, sender (or the
+ * count) and the outcome are given up last: the message text goes first,
+ * then the long outcome, then the addressing; only then do whole fields
+ * drop out, the room before the sender and the outcome.
+ */
+function batchLayouts(view: BatchView, theme: TranscriptTheme, withDetail: boolean): Layout[] {
+  const glyph = glyphPiece(theme);
+  const room = piece(theme, "text", `${GLYPH} ${safeRoom(view.room)}`);
+  const { long, short } = outcomePieces(theme, outcomeOf(view));
+  if (view.messages.length === 1) {
+    const message = view.messages[0]!;
+    const sender = piece(theme, "text", safeHandle(message.sender));
+    const core = joinPieces(theme, [room, sender], SEPARATOR);
+    const addressed = concat(core, addressingPiece(theme, message, view.self));
+    const preview = firstLine(message.text);
+    const text = withDetail ? (columns: number) => shortened(theme, ": ", preview, columns) : undefined;
+    return [
+      { left: addressed, detail: text, end: long },
+      { left: addressed, detail: text, end: short },
+      { left: core, end: short },
+      { left: concat(glyph, piece(theme, "text", " "), sender), end: short },
+      { left: glyph, end: short },
+      { left: glyph, end: null },
+    ];
+  }
+  const direct = view.messages.filter((message) => message.to.length > 0).length;
+  const count = piece(theme, "text", plural(view.messages.length, "message", "messages"));
+  const counted = direct === 0 ? count : concat(count, piece(theme, "text", `, ${direct} direct`));
+  const core = joinPieces(theme, [room, counted], SEPARATOR);
+  const senders = withDetail ? sendersDetail(theme, view) : undefined;
+  const layouts: Layout[] = [];
+  if (senders !== undefined) {
+    layouts.push({ left: core, detail: senders, detailRequired: true, end: long }, { left: core, detail: senders, detailRequired: true, end: short });
+  }
+  layouts.push(
+    { left: core, end: long },
+    { left: core, end: short },
+    { left: concat(glyph, piece(theme, "text", " "), counted), end: short },
+    { left: concat(glyph, piece(theme, "text", " "), count), end: short },
+    { left: glyph, end: short },
+    { left: glyph, end: null },
+  );
+  return layouts;
+}
+
 export function batchLine(view: BatchView, theme: TranscriptTheme, width: number): string {
-  const single = view.messages.length === 1;
-  const preview = single ? firstLine(view.messages[0]!.text) : "";
-  return composeLine({
-    identity: batchIdentity(theme, view),
-    detail: single ? (columns) => shortened(theme, ": ", preview, columns) : sendersDetail(theme, view),
-    ends: outcomeEnds(theme, outcomeOf(view)),
-  }, width);
+  return layoutLine(batchLayouts(view, theme, true), width);
 }
 
 /** `14:02` in local time, or `?` for a time that does not match the contract's form. */
@@ -296,36 +342,65 @@ function clock(createdAt: string): string {
   return `${String(time.getHours()).padStart(2, "0")}:${String(time.getMinutes()).padStart(2, "0")}`;
 }
 
-function messageHeader(theme: TranscriptTheme, message: ShownMessage, self: string | null, width: number): string {
+/** Before each continuation line of a header: the header's indent and a dot that ties it to the line above. */
+const CONTINUATION = `${" ".repeat(HEADER_INDENT)}· `;
+
+/**
+ * The header of a message, and the sender's self-report (harness, user and
+ * host, model and effort) on the same line when it fits, otherwise on muted
+ * continuation lines directly below, its parts whole. Time and reply give
+ * way only when the number and the addressing alone fill the line.
+ */
+function messageHeader(theme: TranscriptTheme, message: ShownMessage, self: string | null, width: number): string[] {
   const seq = piece(theme, "muted", `#${message.seq}`);
   const direct = message.to.length > 0 && message.kind !== MessageKind.System ? " (direct)" : "";
-  const facts = [concat(seq, piece(theme, "muted", " "), senderPiece(theme, message, self), piece(theme, "muted", direct)), piece(theme, "muted", clock(message.createdAt))];
+  const sender = concat(piece(theme, "text", safeHandle(message.sender)), addressingPiece(theme, message, self));
+  const facts = [concat(seq, piece(theme, "muted", " "), sender, piece(theme, "muted", direct)), piece(theme, "muted", clock(message.createdAt))];
   if (message.replyTo !== null) facts.push(piece(theme, "muted", `reply to #${message.replyTo}`));
-  const agent = agentSummary(new AgentInfo(message.agent.username, message.agent.hostname, message.agent.harness, message.agent.sessionId, message.agent.model, message.agent.effort));
-  facts.push(piece(theme, "muted", agent));
   const indent = " ".repeat(HEADER_INDENT);
-  // Facts are dropped whole from the end (the self-report first), never cut; only the first one can meet the edge.
+  let header = joinPieces(theme, facts.slice(0, 1), SEPARATOR);
   for (let shown = facts.length; shown >= 1; shown--) {
-    const header = joinPieces(theme, facts.slice(0, shown), SEPARATOR);
-    if (HEADER_INDENT + visibleWidth(header.plain) <= width || shown === 1) return truncateToWidth(`${indent}${header.styled}`, width, "…");
+    header = joinPieces(theme, facts.slice(0, shown), SEPARATOR);
+    if (HEADER_INDENT + visibleWidth(header.plain) <= width) break;
   }
-  return indent;
+  const agent = agentSummaryParts(new AgentInfo(message.agent.username, message.agent.hostname, message.agent.harness, message.agent.sessionId, message.agent.model, message.agent.effort));
+  const together = `${header.plain}${SEPARATOR}${agent.join(SEPARATOR)}`;
+  if (HEADER_INDENT + visibleWidth(together) <= width) {
+    return [`${indent}${header.styled}${theme.fg("dim", SEPARATOR)}${theme.fg("muted", agent.join(SEPARATOR))}`];
+  }
+  const lines = [truncateToWidth(`${indent}${header.styled}`, width, "…")];
+  let current: string[] = [];
+  const flush = (): void => {
+    if (current.length > 0) lines.push(truncateToWidth(`${theme.fg("dim", CONTINUATION)}${theme.fg("muted", current.join(SEPARATOR))}`, width, "…"));
+    current = [];
+  };
+  for (const part of agent) {
+    if (current.length > 0 && visibleWidth(CONTINUATION) + visibleWidth([...current, part].join(SEPARATOR)) > width) flush();
+    current.push(part);
+  }
+  flush();
+  return lines;
 }
 
-function bodyLines(text: string, width: number): string[] {
+/** Appends the lines of a body one by one: a body can have far more lines than a call can take arguments. */
+function appendBody(lines: string[], text: string, width: number): void {
   const indent = " ".repeat(BODY_INDENT);
   const columns = Math.max(1, width - BODY_INDENT);
-  return sanitizeBody(text).split("\n").flatMap((line) => {
+  for (const line of sanitizeBody(text).split("\n")) {
     const expanded = line.replace(/\t/g, TAB);
-    return expanded === "" ? [""] : wrapTextWithAnsi(expanded, columns).map((part) => `${indent}${part}`);
-  });
+    if (expanded === "") {
+      lines.push("");
+      continue;
+    }
+    for (const part of wrapTextWithAnsi(expanded, columns)) lines.push(`${indent}${part}`);
+  }
 }
 
 export function batchExpanded(view: BatchView, theme: TranscriptTheme, width: number): string[] {
-  const lines = [composeLine({ identity: batchIdentity(theme, view), detail: null, ends: outcomeEnds(theme, outcomeOf(view)) }, width)];
+  const lines = [layoutLine(batchLayouts(view, theme, false), width)];
   for (const message of view.messages) {
-    lines.push(messageHeader(theme, message, view.self, width));
-    lines.push(...bodyLines(message.text, width));
+    for (const line of messageHeader(theme, message, view.self, width)) lines.push(line);
+    appendBody(lines, message.text, width);
   }
   if (view.omitted > 0) {
     const omitted = `${plural(view.omitted, "older message was", "older messages were")} left out; the agent can page them with the read action.`;
@@ -393,33 +468,51 @@ function countArg(args: LooseArgs, name: string): number | null {
   return isCount(value) ? value : null;
 }
 
-/** The left part of a tool line: `💬 send → bob/reviewer` and the first line of the body, `💬 read 20 before #1040`, `💬 who`. */
-function callParts(args: LooseArgs, theme: TranscriptTheme): Pick<LineParts, "identity" | "detail"> {
+/** The left part of a tool line: `💬 send` with ` → bob/reviewer` and the first line of the body, `💬 read` with ` 20 before #1040`, `💬 who`. */
+interface CallParts {
+  title: Piece;
+  /** The arguments after the action; given up before the action. */
+  args: Piece;
+  /** The body preview of a send; shortened, then dropped first. */
+  detail?: (columns: number) => string | null;
+}
+
+function callParts(args: LooseArgs, theme: TranscriptTheme): CallParts {
   const title = (action: string): Piece => concat(piece(theme, "toolTitle", GLYPH), piece(theme, "toolTitle", ` ${action}`));
+  const none = piece(theme, "muted", "");
   switch (args.action) {
     case "send": {
       const to = Array.isArray(args.to) ? args.to.filter(isText).map(safeHandle) : [];
       const body = firstLine(textArg(args, "body") ?? "");
-      return {
-        identity: concat(title("send"), piece(theme, "muted", ` → ${to.length === 0 ? "room" : to.join(", ")}`)),
-        detail: (columns) => shortened(theme, ": ", body, columns),
-      };
+      return { title: title("send"), args: piece(theme, "muted", ` → ${to.length === 0 ? "room" : to.join(", ")}`), detail: (columns) => shortened(theme, ": ", body, columns) };
     }
     case "read": {
       const limit = countArg(args, "limit");
       const before = countArg(args, "before");
-      return { identity: concat(title("read"), piece(theme, "muted", ` ${limit === null ? 20 : limit}${before === null ? "" : ` before #${before}`}`)), detail: null };
+      return { title: title("read"), args: piece(theme, "muted", ` ${limit === null ? 20 : limit}${before === null ? "" : ` before #${before}`}`) };
     }
     case "who":
-      return { identity: title("who"), detail: null };
+      return { title: title("who"), args: none };
     default:
-      return { identity: title("blabber"), detail: null };
+      return { title: title("blabber"), args: none };
   }
 }
 
+/** Fullest first: the body preview goes, then the long end, then the arguments, then the action. */
+function toolLayouts(parts: CallParts, theme: TranscriptTheme, long: Layout["end"], short: Layout["end"]): Layout[] {
+  const full = concat(parts.title, parts.args);
+  const glyph = piece(theme, "toolTitle", GLYPH);
+  return [
+    { left: full, detail: parts.detail, end: long },
+    { left: full, detail: parts.detail, end: short },
+    { left: parts.title, end: short },
+    { left: glyph, end: short },
+    { left: glyph, end: null },
+  ];
+}
+
 export function toolCallLine(args: LooseArgs, theme: TranscriptTheme, width: number): string {
-  const parts = callParts(args, theme);
-  return composeLine({ ...parts, ends: [] }, width);
+  return layoutLine(toolLayouts(callParts(args, theme), theme, null, null), width);
 }
 
 interface ResultContent {
@@ -470,19 +563,31 @@ function successEnds(details: unknown): string[] | null {
   return null;
 }
 
-/** The call and its outcome on one line; a failure shows the server's code and message in the error colour. */
+/** The widest form of a failure that fits: `code: message`, the message shortened with `…`, or the code alone. */
+function failureEnd(theme: TranscriptTheme, failure: string): (columns: number) => Piece | null {
+  const coded = /^([a-z][a-z0-9-]{0,63}): (.*)$/.exec(failure);
+  const code = coded === null ? null : coded[1]!;
+  return (columns) => {
+    if (visibleWidth(failure) <= columns) return piece(theme, "error", failure);
+    if (code === null) return null;
+    const message = coded![2]!;
+    const room = columns - visibleWidth(code) - 2;
+    if (room >= Math.min(MIN_TEXT_COLUMNS, visibleWidth(message))) return piece(theme, "error", `${code}: ${truncateToWidth(message, room, "…")}`);
+    return visibleWidth(code) <= columns ? piece(theme, "error", code) : null;
+  };
+}
+
+/** The call and its outcome on one line; a failure keeps its code and as much of the server's message as fits, in the error colour. */
 export function toolResultLine(args: LooseArgs, result: ToolResultView, isError: boolean, theme: TranscriptTheme, width: number): string {
   const parts = callParts(args, theme);
-  let ends: Piece[];
   if (isError) {
-    const failure = firstLine(resultText(result.content));
-    const code = /^([a-z][a-z0-9-]{0,63}):/.exec(failure);
-    ends = [piece(theme, "error", failure === "" ? "failed" : failure), piece(theme, "error", code === null ? "failed" : code[1]!)];
-  } else {
-    const shown = successEnds(result.details);
-    ends = (shown === null ? [firstLine(resultText(result.content))] : shown).map((text) => piece(theme, "muted", text));
+    const failure = firstLine(resultText(result.content)) || "failed";
+    // Whole while the body preview gives way; then shortened, keeping its code.
+    return layoutLine(toolLayouts(parts, theme, piece(theme, "error", failure), failureEnd(theme, failure)), width);
   }
-  return composeLine({ ...parts, ends }, width);
+  const shown = successEnds(result.details);
+  const ends = (shown === null ? [firstLine(resultText(result.content))] : shown).map((text) => piece(theme, "muted", text));
+  return layoutLine(toolLayouts(parts, theme, ends[0]!, ends[ends.length - 1]!), width);
 }
 
 /** Expanded: the full text the model received, in the tool output colour. */

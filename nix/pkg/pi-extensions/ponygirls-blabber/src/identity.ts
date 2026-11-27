@@ -120,12 +120,17 @@ export function describeAgent(agent: AgentInfo, fullSession: boolean): string {
  * session id is left to `who`.
  */
 export function agentSummary(agent: AgentInfo): string {
+  return agentSummaryParts(agent).join(" · ");
+}
+
+/** The parts of `agentSummary`, each shown whole. */
+export function agentSummaryParts(agent: AgentInfo): string[] {
   const parts = agentParts(agent);
   const sections = [parts.harness];
   if (parts.location !== null) sections.push(parts.location);
   if (parts.model !== null) sections.push(`${parts.model}${parts.effort === null ? "" : ` (${parts.effort})`}`);
   else if (parts.effort !== null) sections.push(`(${parts.effort})`);
-  return sections.join(" · ");
+  return sections;
 }
 
 /** The roster columns between handle and presence: harness, `username@hostname`, `model (effort)`, `session <8>`. */

@@ -80,6 +80,57 @@ test("narrowing shortens the text, then drops it, then shortens the outcome; roo
   }
 });
 
+/** A line of `width` columns: `left`, then spaces, then `right`. */
+function spread(left: string, right: string, width: number): string {
+  return `${left}${" ".repeat(width - visibleWidth(left) - visibleWidth(right))}${right}`;
+}
+
+/** Owner and nick at 32 characters, the length the nick pattern allows. */
+const LONG_HANDLE = "abcdefghijklmnopqrstuvwxyz-owner/reviewer-of-the-auth-change-0042";
+
+test("priorities: room, sender and outcome stay whole; the text goes first, then the long outcome, then the addressing, then the room", () => {
+  assert.deepEqual(LONG_HANDLE.split("/").map((part) => part.length), [32, 32]);
+  const long = view([message(1050, LONG_HANDLE, [SELF], "Is the auth change ready for review?")], { triggered: true, running: false, held: null });
+  const at = (width: number): string => shown(batchLine(long, THEME, width));
+  const head = `💬 deploy-sync · ${LONG_HANDLE}`;
+  assert.equal(at(160), spread(`${head} → you: Is the auth change ready for review?`, "woke the session", 160));
+  assert.equal(at(120), spread(`${head} → you: Is the auth…`, "woke the session", 120));
+  assert.equal(at(100), spread(`${head} → you`, "woke", 100), "the short outcome before the addressing");
+  assert.equal(at(94), spread(`${head} → you`, "woke", 94));
+  assert.equal(at(93), spread(head, "woke", 93), "the addressing before the room or the sender");
+  assert.equal(at(87), spread(`💬 ${LONG_HANDLE}`, "woke", 87), "then the room, as a whole field");
+  assert.equal(at(73), spread("💬", "woke", 73), "then the sender; the outcome stays");
+  assert.equal(at(3), "💬");
+  for (let width = 1; width <= 200; width++) {
+    const line = at(width);
+    assert.ok(visibleWidth(line) <= width, `${width}: ${line}`);
+    assert.ok(line.includes(LONG_HANDLE) || !line.includes(LONG_HANDLE.slice(0, 8)), `${width}: the sender is whole or absent: ${line}`);
+    assert.ok(line.includes("deploy-sync") || !line.includes("deploy"), `${width}: the room is whole or absent`);
+    assert.ok(/woke the session$|woke$|^💬$|^$/.test(line), `${width}: the outcome is whole: ${line}`);
+  }
+});
+
+test("priorities with several messages: the short outcome is tried before all senders are dropped", () => {
+  const at = (width: number): string => shown(batchLine(JOINED, THEME, width));
+  const core = "💬 deploy-sync · 3 messages, 1 direct";
+  assert.equal(at(75), spread(`${core} · alice/api-worker +2`, "joined the run", 75), "the boundary: long outcome and one sender");
+  assert.equal(at(74), spread(`${core} · alice/api-worker +2`, "joined", 74));
+  assert.equal(at(67), spread(`${core} · alice/api-worker +2`, "joined", 67));
+  assert.equal(at(66), spread(core, "joined the run", 66));
+  assert.equal(at(45), spread(core, "joined", 45));
+  assert.equal(at(31), spread("💬 3 messages, 1 direct", "joined", 31));
+  assert.equal(at(30), spread("💬 3 messages", "joined", 30));
+  assert.equal(at(21), spread("💬 3 messages", "joined", 21));
+  assert.equal(at(20), spread("💬", "joined", 20));
+  const many = view([MERGED, message(1046, LONG_HANDLE, [SELF], "a"), FROZEN], { triggered: false, running: false, held: "budget" });
+  for (let width = 1; width <= 200; width++) {
+    const line = shown(batchLine(many, THEME, width));
+    assert.ok(visibleWidth(line) <= width, `${width}: ${line}`);
+    assert.ok(line.includes(LONG_HANDLE) || !line.includes(LONG_HANDLE.slice(0, 8)), `${width}: ${line}`);
+    assert.doesNotMatch(line, /…/, `${width}: nothing is cut: ${line}`);
+  }
+});
+
 test("several messages: count, direct ones and senders; whole sender names give way to a count of the rest", () => {
   const at = (width: number): string => shown(batchLine(JOINED, THEME, width));
   assert.equal(at(100), "💬 deploy-sync · 3 messages, 1 direct · alice/api-worker, bob/reviewer, carol/infra   joined the run");
@@ -113,21 +164,48 @@ test("expanded: every message with number, addressing, time, reply and the sende
     "        the second line, indented by a tab",
     "   14 older messages were left out; the agent can page them with the read action.",
   ]);
-  // Narrow: the self-report, then the reply, then the time are dropped whole; long text wraps under its indent.
+  // Narrow: the self-report moves to a continuation line below the header; the reply and the time give way only after it.
   assert.deepEqual(batchExpanded(WOKE, THEME, 60).map(shown), [
     "💬 deploy-sync · bob/reviewer → you         woke the session",
     "   #1043 bob/reviewer → you (direct) · 14:23",
+    "   · claude · bob@review-box",
     "     Which commit should I review for the auth change?",
   ]);
   assert.deepEqual(batchExpanded(WOKE, THEME, 42).map(shown), [
     "💬 deploy-sync · bob/reviewer → you   woke",
     "   #1043 bob/reviewer → you (direct)",
+    "   · claude · bob@review-box",
     "     Which commit should I review for the",
     "     auth change?",
   ]);
   assert.deepEqual(batchExpanded(WOKE, THEME, 160).map(shown)[1], "   #1043 bob/reviewer → you (direct) · 14:23 · reply to #1040 · claude · bob@review-box");
   // The framing that only the model needs is not shown.
   assert.doesNotMatch(batchExpanded(JOINED, THEME, 160).join("\n"), /\[blabber|not from your user|\| /);
+});
+
+test("expanded: a self-report that does not fit beside a reply marker goes on a muted continuation line, its parts whole", () => {
+  const agent = { username: "pavel", hostname: "devbox-12", harness: "pi", sessionId: "0193e8d5-6f5c", model: "fabric/deepseek-ai/DeepSeek-V4.1-Flash-1017", effort: "high" };
+  const reply = view([message(1046, "carol/infra", [SELF], "Merged; the deploy can go.", { agent, replyTo: 1045 })], { triggered: true, running: false, held: null });
+  assert.deepEqual(batchExpanded(reply, THEME, 100).map(shown).slice(1), [
+    "   #1046 carol/infra → you (direct) · 14:26 · reply to #1045",
+    "   · pi · pavel@devbox-12 · fabric/deepseek-ai/DeepSeek-V4.1-Flash-1017 (high)",
+    "     Merged; the deploy can go.",
+  ]);
+  assert.equal(shown(batchExpanded(reply, THEME, 160)[1]!),
+    "   #1046 carol/infra → you (direct) · 14:26 · reply to #1045 · pi · pavel@devbox-12 · fabric/deepseek-ai/DeepSeek-V4.1-Flash-1017 (high)");
+  assert.deepEqual(batchExpanded(reply, THEME, 60).map(shown).slice(1, 4), [
+    "   #1046 carol/infra → you (direct) · 14:26 · reply to #1045",
+    "   · pi · pavel@devbox-12",
+    "   · fabric/deepseek-ai/DeepSeek-V4.1-Flash-1017 (high)",
+  ]);
+  assert.match(batchExpanded(reply, TAGGED, 100)[2]!, /^<dim> {3}· <\/><muted>pi · pavel@devbox-12 · fabric/, "muted, after a dim tie to the header");
+});
+
+test("expanded: a body of 200,000 lines is laid out line by line", () => {
+  const long = view([message(1, "alice/api-worker", [], "x\n".repeat(200_000))], { triggered: false, running: false, held: "wake" });
+  const lines = batchExpanded(long, THEME, 100);
+  assert.equal(lines.length, 1 + 1 + 200_001);
+  assert.equal(lines.at(-2), "     x");
 });
 
 test("what is shown is checked again: forged handles and controls in the stored entry cannot draw", () => {
@@ -177,9 +255,14 @@ test("tool calls: one line with the call and its outcome, as in the mockup", () 
   assert.equal(at(SEND_ROOM, SENT_ROOM, 60), "💬 send → room      #1046 · 5 others: 2 busy, 2 idle, 1 away");
   assert.equal(at(SEND_DIRECT, SENT_DIRECT, 60), `💬 send → bob/reviewer: a2eae616${" ".repeat(23)}#1045`);
   assert.equal(at(SEND_ROOM, FAILED, 60, true), "💬 send → room          rate-limited: 20 messages per minute");
-  assert.equal(at(SEND_ROOM, FAILED, 40, true), "💬 send → room: Review of…  rate-limited");
+  // The body preview goes first; then the server's message is shortened, its code kept.
+  assert.equal(at(SEND_ROOM, FAILED, 52, true), "💬 send → room  rate-limited: 20 messages per minute");
+  assert.equal(at(SEND_ROOM, FAILED, 40, true), "💬 send → room  rate-limited: 20 messag…");
+  assert.equal(at(SEND_ROOM, FAILED, 28, true), "💬 send → room  rate-limited");
+  assert.equal(at(SEND_ROOM, FAILED, 25, true), spread("💬 send", "rate-limited", 25));
+  assert.equal(at(SEND_DIRECT, FAILED, 50, true), "💬 send → bob/reviewer  rate-limited: 20 messages…");
   // Narrower than the call and the short outcome together: only then does the edge cut.
-  assert.equal(at(WHO, WHO_RESULT, 20), "💬 who  6 in deploy…");
+  assert.equal(at(WHO, WHO_RESULT, 20), "💬  6 in deploy-sync", "the action gives way before the outcome is cut");
   for (let width = 40; width <= 200; width++) {
     for (const [args, result, isError] of [[SEND_DIRECT, SENT_DIRECT, false], [SEND_ROOM, SENT_ROOM, false], [READ, READ_RESULT, false], [WHO, WHO_RESULT, false], [SEND_ROOM, FAILED, true]] as const) {
       assert.ok(visibleWidth(toolResultLine(args, result, isError, THEME, width)) <= width, `${width}`);
