@@ -656,10 +656,14 @@ in
         `secretSessionVariables`: set them in yolo's environment instead. A
         fallback path with a newline fails evaluation. A failure to stage a
         credential stops the launch before any tool starts; the staged files
-        are removed on every exit, signals included. On Linux the staging
-        directory (XDG_RUNTIME_DIR, else /tmp) must not contain a comma nor lie
-        inside a directory the sandbox can write, and the staged files are
-        bound after every other bind.
+        are removed on every exit, signals included. On Linux the credentials
+        are staged in a private directory (mode 0700) in XDG_RUNTIME_DIR, or in
+        /tmp when that is unset or unusable (with a warning); they are bound
+        read-only after every other bind, and where a bind would expose the
+        staging directory in the sandbox (the workspace at /tmp, say) an empty
+        directory masks it there. With --cowboy-ride nothing is masked: the
+        tool shares the host filesystem and can read and write the staged
+        files like any other file of the user.
 
         Keys ending in _TOKEN normalize to a literal token in the private
         composed environment file. Keys ending in _TOKEN_FILE preserve file
