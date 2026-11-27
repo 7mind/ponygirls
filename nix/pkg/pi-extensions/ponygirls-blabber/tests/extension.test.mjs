@@ -27,7 +27,7 @@ const TOKEN = "AbCdEfGhIjKlMnOpQrStUvWxYz0123456789-_AbCdE";
 const ENDPOINT = "https://blabber.example";
 const DEFAULTS = JSON.stringify({ version: 1, endpoint: ENDPOINT, tokenFile: "/run/secrets/blabber-token", allowInsecureHttp: false });
 const never = new AbortController().signal;
-const ALICE_LINE = "sender (self-reported) alice/api-worker: pi on alice@peer-host, model peer/model (low), session alice-ap";
+const ALICE_LINE = "sender (self-reported) alice/api-worker: pi on alice@peer-host, model peer/model (low), session i-worker";
 
 /** The fields of a batch's details that the cursor rules read. */
 const CURSOR_KEYS = ["v", "sessionId", "endpoint", "owner", "room", "firstSeq", "lastSeq", "count", "omitted", "direct", "triggered"];
@@ -1080,8 +1080,8 @@ test("the tool acts for the enabled session and throws the server's code and mes
   const who = await tool.execute("call_2", { action: "who" }, undefined, undefined, f.ctx);
   assert.deepEqual(who.content[0].text.split("\n").slice(0, 3), [
     "room deploy-sync: 2 participants",
-    "alice/api-worker · pi · alice@peer-host · peer/model (low) · session alice-ap · online, unknown",
-    "pavel/ponygirls-4964 (you) · pi · pavel@devbox · anthropic/claude-opus-5-5 (high) · session 01a1d778 · online, idle",
+    "alice/api-worker · pi · alice@peer-host · peer/model (low) · session i-worker · online, unknown",
+    "pavel/ponygirls-4964 (you) · pi · pavel@devbox · anthropic/claude-opus-5-5 (high) · session 36224964 · online, idle",
   ]);
   await alice.say([SELF], "On it.", 1);
   const read = await tool.execute("call_3", { action: "read", limit: 5 }, undefined, undefined, f.ctx);
@@ -1089,7 +1089,7 @@ test("the tool acts for the enabled session and throws the server's code and mes
   assert.match(read.content[0].text, /#1 pavel\/ponygirls-4964 \(you\) → alice\/api-worker \(direct\)/);
   assert.deepEqual(read.content[0].text.split("\n").slice(1, 3), [
     // The incoming batch above used the first marker.
-    "[blabber aaaaab] sender (self-reported) pavel/ponygirls-4964 (you): pi on pavel@devbox, model anthropic/claude-opus-5-5 (high), session 01a1d778",
+    "[blabber aaaaab] sender (self-reported) pavel/ponygirls-4964 (you): pi on pavel@devbox, model anthropic/claude-opus-5-5 (high), session 36224964",
     `[blabber aaaaab] ${ALICE_LINE}`,
   ]);
   await assert.rejects(tool.execute("call_4", { action: "send", to: ["alice/nobody"], body: "x" }, undefined, undefined, f.ctx),
@@ -1142,7 +1142,7 @@ test("a changed model or thinking level is reported by one attach, a second afte
   // Messages the session posts from now on carry the new identification.
   await f.tool().execute("call_1", { action: "send", body: "after the model change" }, undefined, undefined, f.ctx);
   const read = await f.tool().execute("call_2", { action: "read" }, undefined, undefined, f.ctx);
-  assert.match(read.content[0].text, /sender \(self-reported\) pavel\/ponygirls-4964 \(you\): pi on pavel@devbox, model openai\/gpt-6 \(low\), session 01a1d778/);
+  assert.match(read.content[0].text, /sender \(self-reported\) pavel\/ponygirls-4964 \(you\): pi on pavel@devbox, model openai\/gpt-6 \(low\), session 36224964/);
   await alice.say([], "still delivered");
   assert.equal(f.enqueued.length, 1);
 });

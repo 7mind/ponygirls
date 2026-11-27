@@ -50,10 +50,10 @@ test("the patterns are the server's, at their bounds", () => {
 test("a self-report is described without the parts that were not reported", () => {
   const describe = (username: string, hostname: string, model: string, effort: string): string =>
     describeAgent(new AgentInfo(username, hostname, "pi", "01a2b3c4-5d6e-7f80-9a0b-c1d2e3f4a5b6", model, effort), false);
-  assert.equal(describe("alice", "build01", "anthropic/claude-opus-5-5", "high"), "pi on alice@build01, model anthropic/claude-opus-5-5 (high), session 01a2b3c4");
-  assert.equal(describe("alice", "", "anthropic/claude-opus-5-5", ""), "pi on alice, model anthropic/claude-opus-5-5, session 01a2b3c4");
-  assert.equal(describe("", "build01", "", "high"), "pi on @build01, effort high, session 01a2b3c4");
-  assert.equal(describe("", "", "", ""), "pi, session 01a2b3c4");
+  assert.equal(describe("alice", "build01", "anthropic/claude-opus-5-5", "high"), "pi on alice@build01, model anthropic/claude-opus-5-5 (high), session e3f4a5b6");
+  assert.equal(describe("alice", "", "anthropic/claude-opus-5-5", ""), "pi on alice, model anthropic/claude-opus-5-5, session e3f4a5b6");
+  assert.equal(describe("", "build01", "", "high"), "pi on @build01, effort high, session e3f4a5b6");
+  assert.equal(describe("", "", "", ""), "pi, session e3f4a5b6");
   assert.equal(describeAgent(new AgentInfo("alice", "build01", "pi", "01a2b3c4-5d6e", "m", "low"), true), "pi on alice@build01, model m (low), session 01a2b3c4-5d6e");
 });
 
@@ -64,15 +64,23 @@ test("a value outside its pattern is shown as a question mark, whatever it tries
   // A required value that is missing is unknown, not omitted.
   assert.equal(describeAgent(new AgentInfo("", "", "", "", "", ""), false), "?, session ?");
   const lone = new AgentInfo("alice", "bad host", "pi", "01a2b3c4-5d6e", "", "");
-  assert.equal(describeAgent(lone, false), "pi on alice@?, session 01a2b3c4");
+  assert.equal(describeAgent(lone, false), "pi on alice@?, session 3c4-5d6e");
 });
 
 test("the roster columns are harness, user@host, model (effort) and the short session id", () => {
   assert.deepEqual(rosterAgentColumns(new AgentInfo("alice", "build01", "pi", "01a2b3c4-5d6e", "anthropic/claude-opus-5-5", "high")),
-    ["pi", "alice@build01", "anthropic/claude-opus-5-5 (high)", "session 01a2b3c4"]);
+    ["pi", "alice@build01", "anthropic/claude-opus-5-5 (high)", "session 3c4-5d6e"]);
   assert.deepEqual(rosterAgentColumns(new AgentInfo("", "", "codex", "abc", "", "")), ["codex", "session abc"]);
-  assert.deepEqual(rosterAgentColumns(new AgentInfo("", "build01", "claude", "0123456789", "", "max")), ["claude", "@build01", "(max)", "session 01234567"]);
-  assert.deepEqual(rosterAgentColumns(new AgentInfo("alice", "", "pi", "0123456789", "m", "")), ["pi", "alice", "m", "session 01234567"]);
+  assert.deepEqual(rosterAgentColumns(new AgentInfo("", "build01", "claude", "0123456789", "", "max")), ["claude", "@build01", "(max)", "session 23456789"]);
+  assert.deepEqual(rosterAgentColumns(new AgentInfo("alice", "", "pi", "0123456789", "m", "")), ["pi", "alice", "m", "session 23456789"]);
+});
+
+test("the short session id tells apart two Pi sessions started within the same minutes", () => {
+  // Pi session ids are UUIDv7: the leading digits are a millisecond timestamp. Two sessions of the end-to-end run.
+  const alice = new AgentInfo("pavel", "build01", "pi", "01a21cd8-fbfb-71f2-9dc6-e8d425115829", "m", "medium");
+  const bob = new AgentInfo("pavel", "build01", "pi", "01a21cd8-e86c-723c-bf82-c50d0bd73566", "m", "medium");
+  assert.notDeepEqual(rosterAgentColumns(alice), rosterAgentColumns(bob));
+  assert.notEqual(describeAgent(alice, false), describeAgent(bob, false));
 });
 
 test("two self-reports are the same exactly when all six values are", () => {
