@@ -1,8 +1,11 @@
-# yolo-darwin: token and settings weaknesses to reproduce and fix on macOS
+# yolo: token and settings weaknesses on macOS, and further recorded weaknesses
 
-Status: draft for a person with a macOS machine. Nothing here was run on macOS.
-Every "observed" result below is a **prediction from reading the code** at the
-commit that last changed this file; replace it with what you see.
+Status: draft. Items A to E concern the macOS launcher and are for a person
+with a macOS machine; the section "Further weaknesses, recorded and not
+changed" covers both platforms (R-A and R-B on Linux, R-C to R-E on macOS).
+Nothing here was run on macOS. Every "observed" result is a **prediction from
+reading the code** at the commit that last changed this file, unless it says
+it was run; replace predictions with what you see.
 
 ## Context
 
@@ -295,3 +298,210 @@ status checked:
    the Nix store`; the same with `NIX_STORE_DIR=$T/fixtures` exported.
 
 Finally `rm -rf "$T"`.
+
+## Further weaknesses, recorded and not changed
+
+The owner decided to record these five and change nothing. They were found
+while the token weaknesses above were being fixed and lie outside them. They
+are labelled R-A to R-E to keep them apart from items A to E above. Line
+numbers refer to the commit that last changed this file.
+
+The Linux reproductions use invented values in an isolated home, like the
+common setup above:
+
+```bash
+T="$(mktemp -d /tmp/yolo-token-test.XXXXXX)"
+mkdir -p "$T/home/project" "$T/fixtures"
+printf '%043d\n' 0 | tr 0 A > "$T/fixtures/a-token"
+chmod 600 "$T/fixtures/a-token"
+cd "$CHECKOUT" && nix build --out-link "$T/yolo-pkg" .#yolo   # no registrations of its own
+```
+
+`$CHECKOUT` is a checkout of this repository at the commit under test.
+
+### R-A. Traced sandbox hooks show credentials (Linux)
+
+**Weakness.** `nix/pkg/yolo/sandbox-entrypoint.sh` loads the composed
+credentials into its environment (lines 24–28) and then, when the launch is
+traced (`yolo --trace` sets `YOLO_SANDBOX_TRACE=1`, `nix/pkg/yolo/yolo.sh`
+lines 1815–1819), switches on xtrace (lines 34–37) before it sources the
+sandbox pre-start hooks (lines 39–42). Every hook statement is printed with its
+variables expanded, so a hook as simple as `test -n "$HAYSTACK_TOKEN"` prints
+the token to the launch terminal. The secrets loop itself runs traced when the
+entrypoint's bash starts with xtrace from `SHELLOPTS`. For an *inherited*
+`SHELLOPTS` in `--cowboy-ride`, the launcher removes the export before the
+launch (`yolo.sh` line 1723); by reading the code, `yolo --env SHELLOPTS=xtrace`
+(in either mode) still sets it for the entrypoint.
+
+**Reproduce** (needs unprivileged user namespaces for bubblewrap):
+
+1. Hook trace:
+   `cd "$T/home/project" && env -i PATH="$PATH" HOME="$T/home" YOLO_VALIDATED_VARS="HAYSTACK_TOKEN=$T/fixtures/a-token" YOLO_RUNTIME_TOKEN_HELPER="$CHECKOUT/nix/lib/runtime-token.sh" YOLO_CMD_HOOKS_JSON='[{"command":"test -n \"$HAYSTACK_TOKEN\"","tags":[]}]' "$T/yolo-pkg/bin/yolo" --trace cmd true 2> "$T/trace-hook"; echo status=$?`,
+   then `grep -c -F -f "$T/fixtures/a-token" "$T/trace-hook"; echo grep-status=$?`.
+2. Secrets loop: the same command without `--trace` and `YOLO_CMD_HOOKS_JSON`,
+   with `--env SHELLOPTS=xtrace` before `cmd`, stderr to `$T/trace-load`, then
+   the same `grep` on `$T/trace-load`.
+
+Expected (secure): `status=0`, and each `grep` prints `0` with `grep-status=1`.
+Observed (predicted): each `grep` prints `1` with `grep-status=0`.
+
+**Fix.** In the entrypoint, switch xtrace off unconditionally before the
+secrets loop (`{ set +x; } 2>/dev/null`), and do not trace hook statements
+expanded once credentials are loaded: trace each hook's text (for example
+`printf '+ %s\n'` of the unexpanded command) instead of `set -x`. Optionally
+refuse `SHELLOPTS` and `BASH_ENV` through `--env` and the session variables.
+
+**Verify.** Both `grep`s print `0` with status 1; `yolo --trace` still prints
+the `exec bwrap` line, the hook commands (unexpanded) and the final exec; a
+case in `nix/pkg/yolo/sandbox-entrypoint-test.sh` with a hook that tests a
+loaded variable.
+
+### R-B. The Home Manager module accepts what the launcher refuses (Linux)
+
+**Weakness.** `nix/hm/yolo.nix` declares `sessionVariables` (line 587),
+`secretSessionVariables` (line 604) and `validatedSessionVariables` (line 629)
+independently; its assertions (lines 804 onwards) check only forge tokens
+against registered names (lines 847–850). A configuration that registers one
+token twice (`HAYSTACK_TOKEN` and `HAYSTACK_TOKEN_FILE`) or sets a registered
+name or its `_FILE` partner through `sessionVariables` or
+`secretSessionVariables` evaluates and activates, and every launch then fails
+at start (`yolo.sh` lines 76 and 675; `yolo-darwin.sh` line 47 and its
+`check_registered_token_sources`).
+
+**Reproduce** (evaluation only; this one was run, on Linux). Write
+`$T/eval.nix`:
+
+```nix
+{ checkout, case }:
+let
+  flake = builtins.getFlake "path:${checkout}";
+  inherit (flake.inputs) nixpkgs;
+  lib = nixpkgs.lib;
+  yoloModule = import "${checkout}/nix/hm/yolo.nix" { inputs = flake.inputs; };
+  # The stub of nix/tests/yolo-forge-tokens-eval.nix.
+  stub = { lib, ... }: {
+    options.assertions = lib.mkOption { type = lib.types.listOf lib.types.attrs; default = [ ]; };
+    options.smind.hm.dev.llm.enable = lib.mkOption { type = lib.types.bool; default = false; };
+    options.smind.hm.dev.llm.assetBundles = lib.mkOption { type = lib.types.listOf lib.types.anything; default = [ ]; };
+    options.smind.hm.dev.llm.memorySections = lib.mkOption { type = lib.types.listOf lib.types.str; default = [ ]; };
+    options.home.packages = lib.mkOption { type = lib.types.listOf lib.types.package; default = [ ]; };
+    options.home.sessionVariables = lib.mkOption { type = lib.types.attrsOf lib.types.str; default = { }; };
+    options.home.username = lib.mkOption { type = lib.types.str; default = "alice"; };
+    options.home.homeDirectory = lib.mkOption { type = lib.types.str; default = "/home/alice"; };
+    options.xdg.stateHome = lib.mkOption { type = lib.types.str; default = "/home/alice/.local/state"; };
+    options.xdg.configHome = lib.mkOption { type = lib.types.str; default = "/home/alice/.config"; };
+  };
+  cases = {
+    twice = { validatedSessionVariables = { HAYSTACK_TOKEN = "/run/invented/a"; HAYSTACK_TOKEN_FILE = "/run/invented/b"; }; };
+    session = { validatedSessionVariables.HAYSTACK_TOKEN = "/run/invented/a"; sessionVariables.HAYSTACK_TOKEN_FILE = "/run/invented/b"; };
+  };
+  evaluated = lib.evalModules {
+    specialArgs = { pkgs = import nixpkgs { system = builtins.currentSystem; }; };
+    modules = [ yoloModule stub { config.smind.hm.dev.llm.yolo = { codegraph = null; } // cases.${case}; } ];
+  };
+in map (a: a.message) (builtins.filter (a: !a.assertion) evaluated.config.assertions)
+```
+
+then, for `case` in `twice` and `session`:
+`nix eval --impure --json --expr "import $T/eval.nix { checkout = \"$CHECKOUT\"; case = \"twice\"; }"`.
+
+Expected (secure): a list with one message naming `HAYSTACK_TOKEN`.
+Observed (run): `[]` for both cases.
+
+**Fix.** Assertions in `nix/hm/yolo.nix`: no two keys of
+`validatedSessionVariables` share a base name (the key without `_FILE`); no key
+of `sessionVariables` or `secretSessionVariables` equals a registered base
+name or its `_FILE` partner. Messages name the variable, never a value.
+
+**Verify.** The two evaluations above each return one message; a negative case
+per rule in `nix/tests/yolo-forge-tokens-eval.nix`, whose happy configuration
+(Haystack registered, an unrelated secret) still evaluates with `[]`.
+
+### R-C. The macOS launcher runs the token helper with the first `bash` on `PATH`
+
+**Weakness.** `nix/pkg/yolo-darwin/yolo-darwin.sh` line 557 runs the helper as
+`bash "$helper"`. The wrapper starts the launcher itself with its own bash
+because a non-interactive SSH session can put macOS's `/bin/bash` 3.2 first
+(`nix/pkg/yolo-darwin/default.nix` lines 119–121), but the helper is not
+started that way. Whether the helper's syntax works under 3.2 was not tested.
+
+**Reproduce** (macOS, common setup above):
+
+1. A probe helper that records its interpreter:
+   `printf '%s\n' '#!/bin/sh' 'printf "%s\n" "$BASH_VERSION" > "$PROBE_OUT"' 'exec bash "$REAL_HELPER" "$@"' > "$T/probe-helper"; chmod +x "$T/probe-helper"`.
+2. In `$T/yolo`, set `export YOLO_RUNTIME_TOKEN_HELPER="$T/probe-helper"` (with
+   `$T` written out) and add `export REAL_HELPER=$CHECKOUT/nix/lib/runtime-token.sh PROBE_OUT=$T/bash-version`.
+3. Register `HAYSTACK_TOKEN=$T/fixtures/a-token`; run
+   `Y cmd /usr/bin/true; echo status=$?` with `PATH=/usr/bin:/bin` among the
+   `env` assignments.
+4. `cat "$T/bash-version"`.
+
+Expected (secure): the launcher's own bash version (5.x).
+Observed (predicted): `3.2.57(1)-release`; `status` then depends on whether the
+helper runs under 3.2 (unknown).
+
+**Fix.** Run the helper with the launcher's interpreter, `"$BASH" "$helper"`,
+on both launchers, or have the packages export an absolute bash for it.
+
+**Verify.** Step 4 prints the launcher's version with `PATH=/usr/bin:/bin`;
+`yolo-darwin-profile` and `yolo-profile` pass.
+
+### R-D. The macOS README misstates where `--env` values appear
+
+**Weakness.** `nix/pkg/yolo-darwin/README.md` line 248 says `--env` values are
+not visible in the command-line arguments of the spawned process. The launcher
+passes every pair as an argument of `env -i` (`yolo-darwin.sh` lines
+1209–1223), which then executes `sandbox-exec`: until then, the values are in
+that process's arguments, readable by processes of the same user.
+
+**Reproduce** (macOS): a recording `env` first on `PATH`:
+`mkdir "$T/shadow"; printf '%s\n' '#!/bin/sh' 'printf "%s\n" "$@" >> "$ENV_ARGV_OUT"' 'exec /usr/bin/env "$@"' > "$T/shadow/env"; chmod +x "$T/shadow/env"`
+(appending: every `env` the launcher runs is recorded);
+then `Y --env DEMO_VALUE=invented-marker cmd /usr/bin/true` with
+`PATH="$T/shadow:$PATH" ENV_ARGV_OUT="$T/env-argv"` among the `env`
+assignments; `grep -c invented-marker "$T/env-argv"; echo grep-status=$?`.
+
+Expected (as the README states): `0`, status 1.
+Observed (predicted): `1`, status 0.
+
+**Fix.** Either correct the README (the values pass briefly through the
+arguments of an intermediate `env -i`), or start the sandbox from a subshell
+that clears the environment and sets each pair with the `export` builtin
+before `exec sandbox-exec`, so no pair is ever an argument.
+
+**Verify.** After a README change: the text matches the observation. After a
+code change: `$T/env-argv` is not written (no `env` runs) or contains no
+marker, the agent still sees `DEMO_VALUE`, and `yolo-darwin-profile` passes.
+
+### R-E. The macOS helper reads the token file again after checking it
+
+**Weakness.** This is the first gap of item D above: the macOS branch of
+`nix/lib/runtime-token.sh` (`read_by_path`, lines 82–99) resolves and checks a
+path, then `wc` and `cat` open it again, so a replacement in between changes
+what is read. Item D describes the code, the second gap (a target name ending
+in a newline) with its reproduction, the fix and its verification; this item
+adds only the reproduction of the replacement.
+
+**Reproduce** (macOS): a 44-byte replacement (a size change would be caught by
+the byte count), a `wc` on `PATH` that re-points the token path once, and the
+helper:
+
+1. `printf '%043d\n' 0 | tr 0 Q > "$T/fixtures/q-token-lf"; cp "$T/fixtures/a-token" "$T/swap-token"; mkdir -p "$T/shadow-wc"`
+2. `printf '%s\n' '#!/bin/sh' "if [ ! -e $T/swapped ]; then : > $T/swapped; ln -sfn $T/fixtures/q-token-lf $T/swap-token; fi" 'exec /usr/bin/wc "$@"' > "$T/shadow-wc/wc"; chmod +x "$T/shadow-wc/wc"`
+3. `env -u MANURE_TOKEN -u MANURE_TOKEN_FILE PATH="$T/shadow-wc:$PATH" bash "$CHECKOUT/nix/lib/runtime-token.sh" MANURE_TOKEN "$T/swap-token" > "$T/out"; echo status=$?; cmp "$T/out" "$T/fixtures/a-token"; echo cmp-status=$?`
+
+Expected (secure): `cmp-status=0` (the bytes that were checked).
+Observed (predicted): `status=0`, `cmp-status=1`: the replacement's Q-token was
+read.
+
+**Fix and verify.** As in item D.
+
+### Looked at and declined (for information)
+
+- A token typed on the command line under inherited tracing: it is already in
+  the caller's own trace and in the installed wrapper's arguments before any
+  code of the launcher runs; the launcher refuses it without printing it.
+- A token path replaced by a FIFO between the regular-file check and the open
+  (`nix/lib/runtime-token.sh`, Linux branch): the launch blocks, but only for
+  someone who can already replace the user's token file; no credential is
+  exposed.
