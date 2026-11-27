@@ -3,7 +3,6 @@ package blabber.http
 import baboon.runtime.shared.{BaboonCodecContext, BaboonJsonCodec}
 import blabber.api
 import blabber.application.*
-import blabber.auth.Actor
 import blabber.domain.*
 import blabber.storage.RoomSummary
 import io.circe.Json
@@ -47,7 +46,7 @@ object Wire {
   def limits(value: Limits): api.Limits = api.Limits(value.bodyBytes, value.recipients, value.postsPerMinute, value.duplicateWindow.toMillis.toInt,
     value.participantsPerRoom, Syntax.MaxAboutChars, Syntax.MaxTopicChars, value.pullMaxLimit, value.pullMaxWait.toMillis.toInt, value.historyMaxLimit)
   def identity(caller: Caller, enforced: Limits): api.Identity = api.Identity(caller.accountId, caller.accountType.wire, caller.displayName, caller.credentialId,
-    caller.credential == CredentialKind.BrowserSession, Actor.of(caller.accountId), caller.administrator, versions, limits(enforced))
+    caller.credential == CredentialKind.BrowserSession, ponygirls.auth.AccountJson.actor(caller.accountId), caller.administrator, versions, limits(enforced))
 
   private def accept(value: api.Accept): Accept = value match {
     case api.Accept.Room => Accept.Room

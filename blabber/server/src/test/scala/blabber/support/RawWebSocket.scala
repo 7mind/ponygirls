@@ -77,11 +77,11 @@ object RawWebSocket {
   def upgrade(key: String): Vector[(String, String)] =
     Vector("Upgrade" -> "websocket", "Connection" -> "Upgrade", "Sec-WebSocket-Key" -> key, "Sec-WebSocket-Version" -> "13")
 
-  /** `GET path` on a connection of its own with `headers` (and `Host`): the socket once the server switched protocols
-    * with the accept value of `key`, or the answer it gave instead. */
-  def open(port: Int, path: String, key: String, headers: Vector[(String, String)]): IO[Either[Refusal, RawWebSocket]] = IO.blocking {
+  /** `GET path` on a connection of its own to the loopback port with `headers` and `Host: host`: the socket once the server
+    * switched protocols with the accept value of `key`, or the answer it gave instead. */
+  def open(port: Int, host: String, path: String, key: String, headers: Vector[(String, String)]): IO[Either[Refusal, RawWebSocket]] = IO.blocking {
     val socket = new Socket("127.0.0.1", port)
-    val request = (s"GET $path HTTP/1.1" +: s"Host: 127.0.0.1:$port" +: headers.map((name, value) => s"$name: $value")).mkString("", "\r\n", "\r\n\r\n")
+    val request = (s"GET $path HTTP/1.1" +: s"Host: $host" +: headers.map((name, value) => s"$name: $value")).mkString("", "\r\n", "\r\n\r\n")
     socket.getOutputStream.write(request.getBytes(StandardCharsets.US_ASCII))
     socket.getOutputStream.flush()
     val in = new DataInputStream(socket.getInputStream)

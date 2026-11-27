@@ -8,13 +8,15 @@ import scala.collection.immutable.SortedMap
 
 /** The hand-written in-memory store: one transaction at a time over an immutable state that a failing transaction
   * leaves untouched. It refuses the writes the PostgreSQL schema refuses. Tests and local experiments only: nothing
-  * survives the process. */
-final class MemoryChatStore extends ChatStore {
+  * survives the process. `indexed`: whether an account's messages are found now, the in-memory form of the shared
+  * library's account-controlled policy (a source is found while it has owners and each of them is indexed), read by
+  * every query. */
+final class MemoryChatStore(indexed: String => Boolean) extends ChatStore {
   import MemoryChatStore.*
   private var state = State(Map.empty, SortedMap.empty, Map.empty, 1L, Map.empty)
 
   def transaction[A](work: ChatTransaction => A): IO[A] = IO.blocking(synchronized {
-    val transaction = new Transaction(state)
+    val transaction = new Transaction(state, indexed)
     val result = work(transaction)
     state = transaction.state
     result
@@ -52,7 +54,7 @@ object MemoryChatStore {
     agentMatchesSender && byKind
   }
 
-  private final class Transaction(var state: State) extends ChatTransaction {
+  private final class Transaction(var state: State, indexed: String => Boolean) extends ChatTransaction {
     private def existingRoom(id: String): Room = state.rooms.getOrElse(id, refuse("unknown room"))
     private def existingParticipant(id: Long): Participant = state.participants.getOrElse(id, refuse("unknown participant"))
     private def stored(room: String): SortedMap[Int, Stored] = state.messages.getOrElse(room, SortedMap.empty)
@@ -186,10 +188,9 @@ object MemoryChatStore {
 
     def indexSource(source: SourceProjection): Unit = state = state.copy(index = state.index.updated(source.id, source))
     def purgeSource(id: String): Unit = state = state.copy(index = state.index - id)
-    def hideSource(id: String): Unit = state = state.copy(index = state.index.updatedWith(id)(_.map(_.copy(eligible = false))))
     def chatMessagesOf(bytes: Int): Vector[Message] = state.messages.valuesIterator.flatMap(_.valuesIterator).map(_.message)
       .filter(m => m.kind == MessageKind.Chat && m.body.getBytes(java.nio.charset.StandardCharsets.UTF_8).length >= bytes).toVector
-    def searchIndex(query: RetrievalQuery, vector: Option[List[Double]]): RetrievalPage = MemorySearchIndex.search(state.index.values, query, vector)
+    def searchIndex(query: RetrievalQuery, vector: Option[List[Double]]): RetrievalPage = MemorySearchIndex.search(state.index.values.filter(source => source.owners.nonEmpty && source.owners.forall(indexed)), query, vector)
 
     def absent(room: String, seenBefore: Instant, at: Instant): Int = {
       val gone = participants(room).filter(p => p.active && p.lastSeenAt.fold(p.activeSince)(seen => if (seen.isAfter(p.activeSince)) seen else p.activeSince).isBefore(seenBefore))

@@ -197,8 +197,6 @@ trait ChatTransaction {
   def indexSource(source: SourceProjection): Unit
   /** Removes every row the search index holds for the source; nothing for a source it does not hold. */
   def purgeSource(id: String): Unit
-  /** Makes a source the index holds neither found nor embedded (the library's `remove`); nothing for one it does not hold. */
-  def hideSource(id: String): Unit
   /** The Chat messages whose body has at least `bytes` UTF-8 bytes, in no particular order. */
   def chatMessagesOf(bytes: Int): Vector[Message]
   /** One page of the search index for the query: hits, total and pending of one state of the store. */

@@ -1,112 +1,91 @@
 package blabber.auth
 
-import blabber.domain.{AccountType, Caller, ConfigFault, CredentialKind, Fault, FaultCode}
+import blabber.domain.ConfigFault
+import blabber.http.Accounts
 import blabber.support.Credentials
-import java.util.HexFormat
+import java.nio.file.{Files, Path}
+import ponygirls.auth.boundary.{DeclaredTokenConfig, DeclaredUserConfig}
 
+/** The accounts of the configuration (design 4.2) as `BlabberAuth.load` takes them: the shared loaders with Blabber's
+  * choices (its id rule, digests read once from regular files, the strict origin policy), each refusal naming the member
+  * and never a value. */
 final class AuthSuite extends munit.FunSuite {
   private val credentials = Credentials.create()
-  private val aliceToken = credentials.token()
-  private val secondToken = credentials.token()
-  private val disabledToken = credentials.token()
-  private val rootToken = credentials.token()
-  private def user(id: String, tokens: Vector[TokenConfig], enabled: Boolean = true, admin: Boolean = false, accountType: AccountType = AccountType.Agent, name: String = "A user"): UserConfig =
-    UserConfig(id, accountType, name, admin, enabled, tokens)
-  private lazy val auth = Auth.load(AuthConfig(Vector(
-    user("alice", Vector(credentials.tokenConfig("laptop", aliceToken), credentials.tokenConfig("desktop", secondToken)), accountType = AccountType.Human, name = "Alice"),
-    user("mallory", Vector(credentials.tokenConfig("old", disabledToken)), enabled = false),
-    user("root", Vector(credentials.tokenConfig("cli", rootToken)), admin = true))))
-
-  private def unauthorized(headers: String*): Unit = {
-    val fault = intercept[Fault](auth.authenticate(headers.toVector))
-    assertEquals((fault.code, fault.message), (FaultCode.Unauthorized, "invalid credentials"))
+  private def refused(member: String)(config: => AuthConfig): Unit = {
+    val fault = intercept[ConfigFault](BlabberAuth.load(config))
+    assert(fault.message.startsWith("invalid configuration: " + member), fault.message)
+    Accounts.secrets.foreach(secret => assert(!fault.message.contains(secret), "a refusal shows a secret"))
   }
-  private def refused(message: String)(config: => AuthConfig): Unit = assertEquals(intercept[ConfigFault](Auth.load(config)).message, message)
+  private def users(change: DeclaredUserConfig => DeclaredUserConfig): Vector[DeclaredUserConfig] =
+    Accounts.users.map(user => if (user.id == "alice") change(user) else user)
 
-  test("a token is the canonical unpadded base64url form of 32 bytes") {
-    assert(Tokens.canonical(aliceToken))
-    assert(Tokens.canonical("A" * 43))
-    assert(Tokens.canonical("_" * 42 + "8"))
-    // The last character carries four bits; two set low bits decode to the same bytes as another spelling.
-    assert(!Tokens.canonical("A" * 42 + "B"))
-    assert(!Tokens.canonical("A" * 42))
-    assert(!Tokens.canonical("A" * 44))
-    assert(!Tokens.canonical("A" * 42 + "="))
-    assert(!Tokens.canonical("+" * 43))
-    assert(!Tokens.canonical("A" * 43 + "\n"))
+  test("the fixture's configuration loads: people with a login, an administrator, a service account, a disabled account") {
+    val auth = BlabberAuth.load(Accounts.config(Accounts.users))
+    assertEquals(auth.users.map(user => (user.id, user.userType, user.login, user.enabled)), Vector(("alice", "human", Some("alice"), true),
+      ("bob", "human", Some("bob"), true), ("root", "human", Some("root"), true), ("ci", "agent", None, true), ("mallory", "agent", None, false)))
+    assertEquals((auth.declared.admins, auth.imperative, auth.reinstated), (Set("root"), None, Set.empty[String]))
+    assertEquals(auth.configured.authenticate(Accounts.Alice).map(t => (t.userId, t.tokenId)), Some(("alice", "alice")))
+    // A disabled account's token authenticates nobody.
+    assertEquals(auth.configured.authenticate(Accounts.Mallory), None)
   }
 
-  test("the digest is the SHA-256 of the 43 ASCII characters, as sha256sum prints it") {
-    assertEquals(HexFormat.of().formatHex(Tokens.digest("A" * 43)), "0f007385b6f9d4b7eeb2748605afe1a984a0a3bfa3f014d09e2a784ce9e5cd1a")
+  test("a declared id follows Blabber's rule, the owner part of a handle: [a-z0-9][a-z0-9._-]{0,31}") {
+    refused("auth.users (invalid id or type)")(Accounts.config(users(_.copy(id = "Alice"))))
+    refused("auth.users (invalid id or type)")(Accounts.config(users(_.copy(id = "a" * 33))))
+    refused("auth.users (invalid id or type)")(Accounts.config(users(_.copy(id = "al:ce"))))
+    refused("auth.users (invalid id or type)")(Accounts.config(Accounts.users.map(user => if (user.id == "ci") user.copy(userType = "robot") else user)))
+    BlabberAuth.load(Accounts.config(users(_.copy(id = "a" * 32))))
   }
 
-  test("a bearer token of an enabled user authenticates as that user, with the id of the token and the credential kind bearer") {
-    assertEquals(auth.authenticate(Vector("Bearer " + aliceToken)), Caller("alice", AccountType.Human, "Alice", CredentialKind.Bearer, "laptop", accountAdministrator = false))
-    assertEquals(auth.authenticate(Vector("bearer " + secondToken)).credentialId, "desktop")
+  test("the members of a user: at least one user, unique ids and logins, login with password, a credential, a display name") {
+    refused("auth.users (at least one user required)")(Accounts.config(Vector.empty))
+    refused("auth.users.id")(Accounts.config(Accounts.users :+ Accounts.users.head))
+    refused("auth.users.login")(Accounts.config(users(_.copy(login = Some("bob")))))
+    refused("auth.users.login")(Accounts.config(users(_.copy(passwordHashFile = None))))
+    refused("auth.users.login")(Accounts.config(Accounts.users.map(user => if (user.id == "ci") user.copy(login = Some("ci"), passwordHashFile = Accounts.users.head.passwordHashFile) else user)))
+    refused("auth.users (a user without a token or a login)")(Accounts.config(users(_.copy(tokens = Vector.empty, login = None, passwordHashFile = None))))
+    refused("auth.users.displayName")(Accounts.config(users(_.copy(displayName = ""))))
+    refused("auth.users.displayName")(Accounts.config(users(_.copy(displayName = "a\u0007"))))
+    refused("auth.users.displayName")(Accounts.config(users(_.copy(displayName = "a" * 65))))
+    refused("auth.users.admin")(Accounts.config(Accounts.users.map(user => if (user.id == "ci") user.copy(admin = true) else user)))
   }
 
-  test("a token of an administrator's account carries the account's flag and no administrator power") {
-    val root = auth.authenticate(Vector("Bearer " + rootToken))
-    assertEquals((root.accountId, root.credential, root.accountAdministrator, root.administrator), ("root", CredentialKind.Bearer, true, false))
-    assertEquals(root.copy(credential = CredentialKind.BrowserSession).administrator, true)
+  test("credential files: a password hash that is no PBKDF2 hash, a digest file that is malformed, absent or not a regular file, one digest for two tokens") {
+    refused("auth.users.passwordHashFile")(Accounts.config(users(_.copy(passwordHashFile = Some(credentials.file("not-a-hash", "plain text\n"))))))
+    refused("auth.users.tokens.hashFile")(Accounts.config(users(_.copy(tokens = Vector(DeclaredTokenConfig("alice", credentials.file("short.sha256", "abc\n")))))))
+    refused("auth.users.tokens.hashFile")(Accounts.config(users(_.copy(tokens = Vector(DeclaredTokenConfig("alice", "/nonexistent/blabber-test.sha256"))))))
+    val fifo = Path.of(credentials.directory.toString, "digest.fifo")
+    val made = new ProcessBuilder("mkfifo", fifo.toString).inheritIO().start().waitFor()
+    assertEquals(made, 0)
+    // A FIFO is refused without being opened: a load that opened it would block here.
+    refused("auth.users.tokens.hashFile")(Accounts.config(users(_.copy(tokens = Vector(DeclaredTokenConfig("alice", fifo.toString))))))
+    val shared = Accounts.users.find(_.id == "bob").get.tokens.head.hashFile
+    refused("auth.users.tokens.hashFile (one digest for two tokens)")(Accounts.config(users(_.copy(tokens = Vector(DeclaredTokenConfig("alice", shared))))))
+    refused("auth.users.tokens.id")(Accounts.config(users(user => user.copy(tokens = user.tokens ++ user.tokens.map(_.copy(hashFile = Accounts.tokenFile("again", credentials.token())))))))
   }
 
-  test("an unknown token, a disabled user's token and every malformed credential are unauthorized alike") {
-    unauthorized()
-    unauthorized("Bearer " + credentials.token())
-    unauthorized("Bearer " + disabledToken)
-    unauthorized("Bearer " + aliceToken, "Bearer " + aliceToken)
-    unauthorized("Basic " + aliceToken)
-    unauthorized(aliceToken)
-    unauthorized("Bearer  " + aliceToken)
-    unauthorized("Bearer " + aliceToken + " ")
-    unauthorized("Bearer " + aliceToken.dropRight(1))
-    unauthorized("Bearer " + credentials.digestHex(aliceToken))
-    unauthorized("Bearer ")
+  test("reinstatedIds are unique account ids; origins are canonical and an insecure origin has an allowed authority of its own") {
+    refused("auth.reinstatedIds")(Accounts.config(Accounts.users, Vector("gone", "gone")))
+    refused("auth.reinstatedIds")(Accounts.config(Accounts.users, Vector("Gone")))
+    assertEquals(BlabberAuth.load(Accounts.config(Accounts.users, Vector("gone"))).reinstated, Set("gone"))
+    refused("auth.allowedOrigins")(Accounts.config(Accounts.users).copy(allowedOrigins = Vector("https://chat.example/")))
+    refused("auth.allowedOrigins")(Accounts.config(Accounts.users).copy(allowedOrigins = Vector("https://chat.example:443")))
+    refused("auth.insecureHttpOrigins")(Accounts.config(Accounts.users).copy(insecureHttpOrigins = Vector("http://elsewhere.test")))
   }
 
-  test("a digest file is 64 lowercase hex characters and at most one line feed; a refusal never shows its content") {
-    val digest = credentials.digestHex(aliceToken)
-    def withFile(name: String, content: String) = AuthConfig(Vector(user("alice", Vector(TokenConfig("t", credentials.file(name, content))))))
-    Auth.load(withFile("bare", digest))
-    Auth.load(withFile("newline", digest + "\n"))
-    refused("malformed credential file")(withFile("upper", digest.toUpperCase))
-    refused("malformed credential file")(withFile("short", digest.dropRight(1)))
-    refused("malformed credential file")(withFile("crlf", digest + "\r\n"))
-    refused("malformed credential file")(withFile("two-lines", digest + "\n\n"))
-    refused("malformed credential file")(withFile("token", aliceToken + "\n"))
-    refused("malformed credential file")(withFile("empty", ""))
-    refused("unreadable credential file")(AuthConfig(Vector(user("alice", Vector(TokenConfig("t", credentials.directory.resolve("absent").toString))))))
-  }
-
-  test("a digest file is a regular file: a FIFO, a directory and an oversized file are refused without being read, a symbolic link to a digest is followed") {
-    val digest = credentials.digestHex(aliceToken)
-    def configured(path: String) = AuthConfig(Vector(user("alice", Vector(TokenConfig("t", path)))))
-    val fifo = credentials.directory.resolve("fifo")
-    assertEquals(new ProcessBuilder("mkfifo", fifo.toString).inheritIO().start().waitFor(), 0)
-    // Opening a FIFO that nobody writes to blocks: the refusal has to come before the open. Should it not, the reader
-    // is released by the writer opened below and the case fails on the missing refusal.
-    val outcome = scala.concurrent.Future(scala.util.Try(Auth.load(configured(fifo.toString))))(scala.concurrent.ExecutionContext.global)
-    val refusal = try scala.concurrent.Await.result(outcome, scala.concurrent.duration.Duration(10, "s")) finally new java.io.RandomAccessFile(fifo.toFile, "rw").close()
-    assertEquals(refusal.failed.toOption.collect { case fault: ConfigFault => fault.message }, Some("unreadable credential file"))
-    refused("unreadable credential file")(configured(credentials.directory.toString))
-    refused("unreadable credential file")(configured(credentials.file("oversized", digest + "\n" + " " * Tokens.MaxDigestFileBytes)))
-    refused("unreadable credential file")(configured("relative/path.sha256"))
-    val target = credentials.file("linked-target", digest + "\n")
-    val link = java.nio.file.Files.createSymbolicLink(credentials.directory.resolve("link.sha256"), java.nio.file.Path.of(target))
-    assertEquals(Auth.load(configured(link.toString)).authenticate(Vector("Bearer " + aliceToken)).accountId, "alice")
-  }
-
-  test("user ids are owner parts of handles; ids, token ids and tokens are unique") {
-    val token = credentials.tokenConfig("shared", credentials.token())
-    List("Alice", "", "a/b", "-a", "a" * 33, "a b").foreach(id => refused("invalid user id")(AuthConfig(Vector(user(id, Vector.empty)))))
-    Auth.load(AuthConfig(Vector(user("a" * 32, Vector.empty), user("0.a_b-c", Vector.empty))))
-    refused("duplicate user id")(AuthConfig(Vector(user("alice", Vector.empty), user("alice", Vector.empty))))
-    refused("duplicate token id")(AuthConfig(Vector(user("alice", Vector(token, token)))))
-    refused("duplicate token")(AuthConfig(Vector(user("alice", Vector(token)), user("bob", Vector(token.copy(id = "other"))))))
-    refused("duplicate token")(AuthConfig(Vector(user("alice", Vector(token)), user("bob", Vector(token), enabled = false))))
-    refused("invalid token id")(AuthConfig(Vector(user("alice", Vector(token.copy(id = "Bad Id"))))))
-    refused("invalid displayName")(AuthConfig(Vector(user("alice", Vector.empty, name = ""))))
-    refused("invalid displayName")(AuthConfig(Vector(user("alice", Vector.empty, name = "line\nbreak"))))
+  test("imperative accounts: flags only with the switch; with it a key file outside the Nix store, an issuer and an enabled declared administrator") {
+    val off = Accounts.NoImperative
+    refused("auth.accounts (signup and enrollment require enabled)")(Accounts.config(Accounts.users).copy(accounts = off.copy(signupEnabled = true)))
+    val key = credentials.file("totp.key", ponygirls.auth.Secrets.generate() + "\n")
+    val on = off.copy(enabled = true, keyFile = Some(key), issuer = Some("Blabber"))
+    assert(BlabberAuth.load(Accounts.config(Accounts.users).copy(accounts = on)).imperative.nonEmpty)
+    refused("auth.accounts.keyFile")(Accounts.config(Accounts.users).copy(accounts = on.copy(keyFile = None)))
+    refused("auth.accounts.keyFile")(Accounts.config(Accounts.users).copy(accounts = on.copy(keyFile = Some("/etc/../nix/store/x-key"))))
+    refused("auth.accounts.issuer")(Accounts.config(Accounts.users).copy(accounts = on.copy(issuer = None)))
+    refused("auth.accounts (requires an enabled declared administrator)")(
+      Accounts.config(Accounts.users.map(user => if (user.id == "root") user.copy(enabled = false) else user)).copy(accounts = on))
+    refused("auth.accounts (invalid imperative account settings or key file)")(
+      Accounts.config(Accounts.users).copy(accounts = on.copy(keyFile = Some(credentials.file("bad.key", "not a key\n")))))
+    assert(Files.exists(Path.of(key)))
   }
 }

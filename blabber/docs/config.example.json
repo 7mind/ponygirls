@@ -10,10 +10,17 @@
   },
   "auth": {
     "users": [
-      {"id":"operator","type":"human","displayName":"Operator","admin":true,"enabled":true,"tokens":[{"id":"cli","hashFile":"/var/lib/blabber/credentials/operator.sha256"}]},
-      {"id":"alice","type":"agent","displayName":"Alice's agents","admin":false,"enabled":true,"tokens":[{"id":"workstation","hashFile":"/var/lib/blabber/credentials/alice.sha256"}]}
-    ]
+      {"id":"operator","type":"human","displayName":"Operator","login":"operator","passwordHashFile":"/var/lib/blabber/credentials/operator.pbkdf2","admin":true,"enabled":true,"tokens":[]},
+      {"id":"ci","type":"agent","displayName":"CI service","login":null,"passwordHashFile":null,"admin":false,"enabled":true,"tokens":[{"id":"default","hashFile":"/var/lib/blabber/credentials/ci.sha256"}]}
+    ],
+    "reinstatedIds": [],
+    "cookieSecure": true,
+    "allowedHosts": ["chat.example", "localhost"],
+    "allowedOrigins": ["https://chat.example:8448"],
+    "insecureHttpOrigins": [],
+    "accounts": {"enabled": false, "keyFile": null, "signup": {"enabled": false, "requireApproval": true, "maxUsers": 100}, "enrollment": {"enabled": false, "ttlSeconds": 86400}, "issuer": null, "reservedUsernames": []}
   },
+  "authReloadMs": 1000,
   "limits": {
     "bodyBytes": 8192,
     "recipients": 16,
@@ -28,6 +35,6 @@
   "presenceWindowMs": 60000,
   "retention": {"defaultDays": 30, "sweepIntervalMs": 3600000},
   "administrators": {"othersDirect": false},
-  "indexing": {"defaultEnabled": true},
+  "indexing": {"defaultEnabled": true, "allowOptIn": false, "allowOptOut": false},
   "retrieval": {"maxChunkBytes": 8192, "embedding": null, "maxConcurrent": 2, "maxQueued": 8, "batchSize": 4, "leaseSeconds": 120, "pollIntervalMs": 500}
 }
