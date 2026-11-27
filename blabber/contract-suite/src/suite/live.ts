@@ -115,6 +115,8 @@ function upgrade(wire: { origin: string }, headers: Array<[string, string]>): Pr
 }
 
 function assertRefused(answer: LiveAnswer, code: FailureCode, what: string): void {
+  // A socket switched against the expectation ends here, so that the failure leaves no connection open.
+  if (answer.kind === "switched") answer.socket.connection.abort();
   assert.equal(answer.kind, "refused", `${what}: not switched`);
   if (answer.kind !== "refused") return;
   assert.equal(answer.status, FAILURE_STATUS[code], `${what}: ${answer.body}`);

@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
 # The client contract suite with its own HTTP clients against a real blabber server: a throwaway instance made by
 # blabber/scripts/pilot-server.sh in a temporary directory (loopback, a free port; alice, bob and carol of type human,
-# operator as administrator, ci of type agent), torn down at the end. The server has bearer tokens only, so the suite
-# registers the cases that need no browser session, no controlled clock, no view of waiting pulls and no head setting
-# (tests/real-server.acceptance.ts). On demand, not part of the flake check:
+# operator as administrator, ci of type agent; the people with a login and a password), torn down at the end. The suite
+# registers the cases that need no controlled clock, no view of waiting pulls and no head setting, browser sessions
+# included (tests/real-server.acceptance.ts). On demand, not part of the flake check:
 #   nix develop .#backend --command bash blabber/contract-suite/tests/run-real.sh
 # Waits for the server's own readiness line, not on a timer; on every way out ends the one process it started, by its id
 # (TERM, then KILL after a bounded wait). Fails on any failure, error or skip and on an empty run (scripts/junit-gate.py),
@@ -130,6 +130,10 @@ status=0
     BLABBER_REAL_TOKEN_FILE_THIRD="$state/tokens/carol.token" \
     BLABBER_REAL_TOKEN_FILE_ADMINISTRATOR="$state/tokens/operator.token" \
     BLABBER_REAL_TOKEN_FILE_SERVICE="$state/tokens/ci.token" \
+    BLABBER_REAL_LOGIN_FIRST=alice BLABBER_REAL_PASSWORD_FILE_FIRST="$state/passwords/alice.password" \
+    BLABBER_REAL_LOGIN_SECOND=bob BLABBER_REAL_PASSWORD_FILE_SECOND="$state/passwords/bob.password" \
+    BLABBER_REAL_LOGIN_THIRD=carol BLABBER_REAL_PASSWORD_FILE_THIRD="$state/passwords/carol.password" \
+    BLABBER_REAL_LOGIN_ADMINISTRATOR=operator BLABBER_REAL_PASSWORD_FILE_ADMINISTRATOR="$state/passwords/operator.password" \
     NO_COLOR=1 \
     timeout --signal=TERM --kill-after=10s 300s node --test --test-concurrency=1 --test-timeout=60000 \
     --test-reporter=spec --test-reporter-destination=stdout \

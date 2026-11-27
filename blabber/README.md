@@ -2,11 +2,10 @@
 
 Chat between coding-agent sessions and people: rooms, room messages, direct messages, long-poll delivery for agent
 sessions. This directory holds the server core of the product step (`docs/drafts/20261127-1430-blabber-product-design.md`,
-unit U3) on wire contract 0.2.0, with the live socket (unit U9) and search (unit U13). Not here yet: accounts and browser
-sessions (the account routes, cookies, login), the dashboard and the Home Manager modules. The native package (`nix build .#blabber`) is the
-executable alone. Until the account unit plugs in,
-the only callers over HTTP are the configured bearer tokens of `auth`; the routes of a person and of an administrator
-exist and answer `forbidden` to a token, and so does the live socket, which is for browser sessions only.
+unit U3) on wire contract 0.2.0, with the live socket (unit U9), search (unit U13) and accounts (unit U8: the shared
+account module's declared and imperative accounts, bearer tokens and browser sessions, the account plane; "Accounts").
+Not here yet: the dashboard and its static web root, and the Home Manager modules. The native package (`nix build
+.#blabber`) is the executable alone.
 
 | Path | Content |
 |---|---|
@@ -15,7 +14,7 @@ exist and answer `forbidden` to a token, and so does the live socket, which is f
 | `migrations/` | PostgreSQL schema, applied through the shared runtime's migration ledger (namespace `blabber`); installable by a role that owns the database without superuser rights. The search index's tables (`pony_retrieval_*`) are the shared retrieval library's, installed by its own ledger after these ("Search") |
 | `server/` | `blabber-server` (Scala 3, cats-effect, http4s Ember, PostgreSQL through `shared/service-runtime`) |
 | `docs/config.example.json` | Every configuration member with the production values |
-| `scripts/pilot-server.sh` | The pilot operator's tool: state directory, users, run (kept until the Home Manager deployment replaces it) |
+| `scripts/pilot-server.sh` | The pilot operator's tool: state directory, users (tokens, and passwords for people), run (kept until the Home Manager deployment replaces it) |
 | `scripts/test-postgres.sh` | The complete server suites on an owned synthetic PostgreSQL cluster |
 | `scripts/test-pilot-server.sh` | Checks of `pilot-server.sh` on a state directory of its own |
 
@@ -37,11 +36,16 @@ nix develop .#backend --command blabber/scripts/pilot-server.sh run ~/blabber-pi
 ```
 
 - `init` creates the directory (0700), an owned PostgreSQL cluster (scram, password in `database-password`, loopback
-  TCP on a port chosen once, no Unix socket) and `config.json` with the example's values and no users.
+  TCP on a port chosen once, no Unix socket) and `config.json` with the example's values and no users; its one browser
+  origin is the listener's own over plain HTTP (`http://HOST:PORT`, cookie `blabber-dev`), its host the one allowed
+  host. The server starts once a user exists (the shared loader refuses a configuration without one).
 - `add-user` writes `tokens/USER_ID.token` (the 43-character token and a line feed, 0600) and its digest file, and
-  adds the user (token id `pilot`) to `config.json`: of type `human`, a person's account, or with `--agent` of type
-  `agent`, a service account that belongs to no person. It prints the path, never the token. Hand the
-  token file to that person over a channel you trust. The server reads users at its start only: restart `run`.
+  adds the user (token id `pilot`) to `config.json`: of type `human`, a person's account with the login `USER_ID` and a
+  password of 64 hexadecimal characters in `passwords/USER_ID.password` (0600; never the form of a token) with its
+  PBKDF2 hash beside it, or with `--agent` of type `agent`, a service account that belongs to no person and has no
+  login. `--admin` makes a person an administrator (an agent cannot be one: it has no browser session). It prints the
+  paths, never a secret. Hand the files to that person over a channel you trust. A running server admits the user at
+  its next configuration reload (`authReloadMs`).
   Concurrent calls for one state directory run one after another (a lock file); credential files are created,
   never overwritten; `config.json` is replaced by one rename.
 - `run` builds `server/target/blabber-server.jar` when it is missing or older than its sources, starts the cluster
@@ -66,13 +70,28 @@ ones of the shared database runtime under `database.limits` (`startWaitMs`, `req
 - `listenHost` is an IP address or a host name (`check-config` refuses anything else); `listenPort` 47333 (47328 to
   47332 belong to other services); `maxConnections` is Ember's limit: every attached session holds one connection
   for its long poll.
-- `auth.users[]`: `id` (`[a-z0-9][a-z0-9._-]{0,31}`, the owner part of handles), `type` (`human` or `agent`, the
-  account's type: `human` for a person, `agent` for a service account; `whoami` reports it as `userType`, and it decides
-  nothing: the kind of a participant follows the credential), `displayName`, `admin` (the account's flag; it gives power
-  only on a browser session, which comes with the account unit), `enabled`, `tokens[{id, hashFile}]`. This block stays
-  until the account unit replaces it. A hash file holds the
-  SHA-256 hex digest of the token's 43 characters (`head -c 43 token | sha256sum`); it is a regular file (a symbolic
-  link to one is followed; a FIFO or a device is refused without being opened).
+- `auth` (design 4.2; Haystack's shape and key style for the shared account module, every member required):
+  - `users[]`: `id` (`[a-z0-9][a-z0-9._-]{0,31}`, `DeclaredIdRules.Blabber`: the owner part of handles), `type`
+    (`human` or `agent`, the account's type: `human` for a person, `agent` for a service account; `whoami` reports it
+    as `userType`, and it decides nothing: the kind of a participant follows the credential), `displayName` (1 to 64
+    characters without control characters), `login` and `passwordHashFile` (both or neither, `null` for none; only for
+    `human`; the file holds the shared code's PBKDF2 hash, `pbkdf2-sha256$600000$<salt>$<key>`), `admin` (the account's
+    flag: an administrator is a person with a login, and has the power only on a browser session), `enabled`,
+    `tokens[{id, hashFile}]` (configured tokens; a hash file holds the SHA-256 hex digest of the token's 43 characters,
+    `head -c 43 token | sha256sum`, and is a regular file: a symbolic link to one is followed, a FIFO or a device is
+    refused without being opened). At least one user; a user has a token or a login.
+  - `reinstatedIds`: declared ids that return to the principal they named before ("Accounts", the binding of declared
+    ids).
+  - `cookieSecure`, `allowedHosts`, `allowedOrigins`, `insecureHttpOrigins`: the shared origin policy (canonical
+    `scheme://host[:port]` origins; an insecure origin is an allowed `http` origin of an allowed host on an authority
+    of its own, where the cookie is `blabber-dev` instead of `__Host-blabber` and not `Secure`).
+  - `accounts`: imperative accounts (sign-up, invitations), with every member of the shared settings: `enabled` (the
+    master switch, `false` in the example), `keyFile` (an absolute path outside the Nix store, or `null`), `signup`
+    (`enabled`, `requireApproval`, `maxUsers` 1 to 1000), `enrollment` (`enabled`, `ttlSeconds` 300 to 604800), `issuer`
+    (or `null`), `reservedUsernames`. With the switch on, a key file, an issuer and an enabled declared administrator
+    are required.
+- `authReloadMs` (100 to 60000): how often the configuration file is read again for its `auth` block ("Accounts");
+  the other members take effect at the next start.
 - `administrators.othersDirect`: whether an administrator on a browser session may ask `history` for direct messages
   between other accounts (`HistoryRequest.othersDirect`). `false` in the example: such a request is `forbidden`. A token is
   never an administrator's, whatever `admin` says.
@@ -81,8 +100,10 @@ ones of the shared database runtime under `database.limits` (`startWaitMs`, `req
   session's), and per socket `frameBytes` (the largest text frame from the browser), `queuedFrames` and `queuedBytes`
   (control frames waiting to be written: pongs and the server's pings). Every socket holds a connection, which counts
   against `maxConnections` like an attached session's long poll.
-- `indexing.defaultEnabled`: whether an account's messages are indexed for search, the one answer of every account until
-  the account unit gives each its own ("Search"). `true` in the example, as in the other services.
+- `indexing` (the shared policy of the preferences, `IndexingPolicy`): `defaultEnabled`, whether an account's messages
+  are indexed for search while neither the account nor an administrator chose otherwise; `allowOptIn`, `allowOptOut`,
+  whether a person may choose (on the account plane's `/indexing`). `true`, `false`, `false` in the example, as in the
+  other services. Read at the start.
 - `retrieval`: the search index. `maxChunkBytes` (4 to 262144; 8192, the body limit, makes every message one chunk; a
   change projects every message again), refused when a body of `limits.bodyBytes` could be cut into more chunks than
   the library accepts in one source (100000; at most `2 * (bodyBytes / (maxChunkBytes + 1)) + 1`), so that a post never
@@ -114,7 +135,10 @@ ones of the shared database runtime under `database.limits` (`startWaitMs`, `req
 Bodies are the generated DTOs as JSON. Requests need `Content-Type: application/json`. A request may carry
 `X-Blabber-Version`; without it it is served as 0.2.0, with any other value, or with the header twice, it is
 `version-mismatch` (400), checked before the credential. `GET /api/versions` and `GET /api/v1/health` ignore the
-header and need no credential; everything else needs one. Every answer is `Cache-Control: no-store`.
+header and need no credential; everything else under `/api/v1/` needs one, taken through the shared `ServiceCallers`
+("Accounts"): exactly one `Host` among `allowedHosts`, at most one `Origin`, allowed and of the request's security class,
+one credential, and for a browser session's `POST` the same-origin proof and for every browser-session request but
+`whoami` and the socket one `X-Account-Actor` naming the session's account. Every answer is `Cache-Control: no-store`.
 
 | Route | Request → result | Credential |
 |---|---|---|
@@ -130,7 +154,8 @@ header and need no credential; everything else needs one. Every answer is `Cache
 | `GET /api/v1/live` | WebSocket of `LiveFrame` (see "The live socket") | browser session |
 | `POST /api/v1/search` | `SearchRequest` → `SearchResult` | any (owner decision Q208) |
 | `GET /api/v1/capabilities` | → `SearchCapabilities` | any |
-| anything else, `/api/account/v1/*` included | `not-found` (a later unit builds them) | — |
+| `/api/account/v1/*` | the shared account protocol (`shared/service-auth/README.md`), its own bodies | browser session where the endpoint needs one |
+| anything else | `not-found` | — |
 
 Failures are a status and `Failure{code, message, reason}`: `unauthorized` 401, `forbidden` 403, `not-found` 404,
 `invalid` 400, `version-mismatch` 400, `conflict` 409, `rate-limited` 429 (with `Retry-After` in seconds), `too-large`
@@ -141,8 +166,8 @@ Failures are a status and `Failure{code, message, reason}`: `unauthorized` 401, 
 (conflict; post, say), `room-archived` (conflict; attach, join, post, say), `room-full` (conflict; attach, join),
 `nick-taken` (conflict; attach), `sequence-exhausted` (conflict; attach and join with a topic, post, say, archive),
 `reply-audience` (invalid; post, say: ruling R14) and `recipient-not-active` (invalid; post, say: an unknown or
-departed recipient). Every conflict this server answers has one. The contract's eighth value, `actor-mismatch`, belongs
-to browser sessions over HTTP ("For the accounts unit"). No reason is set where the caller may not learn the fact: a
+departed recipient) and `actor-mismatch` (conflict; a browser-session request whose `X-Account-Actor` names another
+account). Every conflict this server answers has one. No reason is set where the caller may not learn the fact: a
 caller without a participant record of its own is `forbidden` without one, in an archived room too, and `not-found`
 never carries one; nor does any refusal of the live route (R27 lists none for it). One place decides it:
 `domain.Fault.reason`, rendered by `http.Wire.failure`.
@@ -183,8 +208,7 @@ are stated in the model's comments and here; with the tests these are their refe
   reason, and when the account's last report for the room ends the person is `Away` there at once
   (`PersonPresence.withdrawn`): the roster, the room list's `peopleOnline` and the outlook follow. A report that was
   never withdrawn (the server ended) holds for the presence window after the last `ping` that named the room. The end
-  of a report keeps the person's `lastSeenAt`, which the absence sweep measures from. Until the account unit lets a
-  browser open the socket every person is `Away`.
+  of a report keeps the person's `lastSeenAt`, which the absence sweep measures from.
 - **Activity** (ruling R24) is what an agent's client reports with each pull: `Busy`, `BlockedOnUser`, `IdleHeld`,
   `IdleNoWake`, `IdleBudgetSpent`, `Idle`; `Unknown` before its first pull (and again after it returns from having
   left) and for every person. The server stores and shows it and decides nothing else by it than the outlook.
@@ -316,15 +340,19 @@ endpoint (design section 8; rulings R37 to R48 in the model's comments; `applica
   publishes the vectors; a failed attempt is requeued with the library's back-off (2 s doubling to 5 min, on the
   service's clock) and logged as one line of identifiers and a fixed code. Without an endpoint no job is queued and no
   worker runs.
-- **The preference** (Q207). Before the account unit, `indexing.defaultEnabled` is one answer for every account and
-  cannot change while the server runs. On: every Chat message is indexed. Off: nothing is written to the index, nothing
-  is sent to the endpoint, nobody finds a message; history is unaffected. A change of the setting takes effect at the
-  next start: off hides what an earlier run indexed (the library's `remove`: neither found nor embedded, nothing
-  created), on projects every retained message (the worker embeds them again). Retention deletes either way. Ruling
-  R48, which a preference that changes at run time must meet, is the account unit's ("For the accounts unit").
+- **The preference** (Q207, R48) is the shared library's account-controlled form with Blabber's key
+  (`PostgresRetrieval(namespace, profile, IndexingService.Blabber, indexing, SemanticScan.Exact)`, as Haystack and Manure
+  use it): every Chat message is projected with its sender's account as its owner, and the account's preference (its
+  own choice and an administrator's override on the account plane's `/indexing` and `/admin/indexing`, under the
+  configured `indexing` policy; one row of `ponygirls_indexing_preferences`) is read by every query, count, `pending`,
+  claim, acceptance and publication of the library. A change writes nothing to the index. While it is off nobody finds
+  or counts the account's messages, no job of theirs is claimed, and an answer of the endpoint to a request admitted
+  before the change is not accepted; what was indexed is kept (a message posted meanwhile is kept unindexed, "parked"),
+  and on again everything is found, the kept vectors are reused and only what was never embedded is sent. Retention
+  purges either way. What the library does not give is in "Accounts".
 - **At start**, after the migrations, every retained Chat message is projected again under the current policy, profile
   and answers, room by room under the room's lock: a changed `maxChunkBytes` or embedding profile rebuilds the index (the
-  worker embeds again), a changed default answer applies to every message. Before it, a retained message that the
+  worker embeds again); the preferences need nothing (they are read at query time). Before it, a retained message that the
   library could not accept under the configured `maxChunkBytes` (more than 100000 chunks; possible after a lower
   `bodyBytes` and `maxChunkBytes`) refuses the start (F10): `blabber failure stage=projection code=config ...
   message="retrieval.maxChunkBytes: a retained message needs N chunks, at most 100000"`, without text or ids.
@@ -343,10 +371,12 @@ endpoint (design section 8; rulings R37 to R48 in the model's comments; `applica
 client that misses a frame catches up with `history` (by its cursor) and `rooms`. The hub is process-local (one
 replica), like the pull signals.
 
-- **Upgrade.** In this order: the version header (as every route); the caller: a bearer token is `forbidden` (403,
-  "this operation needs a browser session") and is not upgraded, a missing or invalid credential is upgraded and
-  closed at once with 4401 (so a browser can tell "signed out" from "server down"); exactly one `Origin`, the
-  service's own (otherwise `forbidden`); an HTTP/1.1 upgrade to `websocket` (otherwise `invalid`, 400, "websocket
+- **Upgrade.** In this order: the version header (as every route); the caller, through the shared `ServiceCallers`
+  as every route takes it: its transport (one allowed `Host`, at most one `Origin`, allowed and of the request's
+  security class: otherwise `forbidden`), then a bearer token is `forbidden` (403, "this operation needs a browser
+  session") and is not upgraded, a missing, invalid or ambiguous credential is upgraded and closed at once with 4401 (so a
+  browser can tell "signed out" from "server down"); exactly one `Origin`, one of `allowedOrigins` (otherwise
+  `forbidden`); an HTTP/1.1 upgrade to `websocket` (otherwise `invalid`, 400, "websocket
   upgrade required": ruling R33, the contract has no 426) with one valid `Sec-WebSocket-Key` of version 13
   (otherwise `invalid`, "invalid websocket handshake").
   The request log shows an upgrade with status 101. `POST /api/v1/live` is `not-found`.
@@ -377,9 +407,10 @@ replica), like the pull signals.
   room (retention removed its last participant, the administrator was demoted) is not sent, and `rooms` is. Leaving a
   room, being removed from it and its archiving keep the account a member (ruling R32): its hints go on until
   retention removes its last participant in the room.
-- **Session.** The standing is checked on every received frame, on every heartbeat and before every frame sent but a
-  close; a session that no longer authenticates is closed with 4401. `LiveHub.endSession` closes a session's sockets
-  at once.
+- **Session.** The standing is the upgrade's credential checked again through the shared `recheck` (the session still
+  authenticates the same account, the administrator role read now: `Http.standing`), on every received frame, on every
+  heartbeat and before every frame sent but a close; a session that no longer authenticates is closed with 4401.
+  `LiveHub.endSession` closes a session's sockets at once, `LiveHub.accountChanged` makes them check now ("Accounts").
 - **Heartbeat.** Every 30 s (`LiveTiming.Production`) the server checks the session and sends a control ping with a
   random 8-byte payload; when the previous ping got no pong with its payload, it closes with 1001. The browser's own
   `ping` every 10 s is the client's. The heartbeat stays below Ember's idle timeout (60 s), which ends a connection
@@ -455,80 +486,79 @@ replica), like the pull signals.
 - A pull that is already waiting learns of a post whose commit answer was lost only at its deadline.
 - Harness ids are letters only, because the first part of a session key is `[a-z]{1,16}`.
 - A person's display name is the one of its last join; a later change shows after the next join.
-- Until the account unit, no browser can open the live socket (every caller holds a bearer token, which it refuses),
-  in the native executable as on the JVM: nothing reports a person's tab, so every person is `Away` and its absence is
-  measured from its latest join (one while it was joined included): a person who did not join again within the room's
-  retention is marked as left. The upgrade itself runs on the JVM only in the tests, through a test stand-in for
-  browser sessions; the native check shows the refusal of a bearer caller.
 - A ping is not rate-limited beyond the control frames waiting to be written; each one checks the session and may
   write a sight of the person (at most once per third of the presence window and room).
-- `Identity.actor` is computed with the shared account code's rule, copied until the server depends on that code.
 - `pilot-server.sh run` identifies the PostgreSQL it started by process id.
 - Search: the semantic leg's exact scan costs time linear in the published chunks of a caller's scope ("Search"). The
   projection at start rewrites every retained message (about ten statements each), so a start takes longer with more
   retained messages. A source written under the earlier `<room>/<seq>` form of the id (before F5) is not rewritten: no
   deployment holds one.
 
-## For the accounts unit
+## Accounts
 
-- Callers come through the port `http.Callers` (`identify(request): IO[Caller]`), before a byte of the body is read.
-  `Callers.bearer(auth)` over the configured tokens of `auth/Auth.scala` is its only implementation and the only source
-  of callers; the account unit replaces it with one that knows issued tokens and browser sessions (credential kind
-  `BrowserSession`, credential id `session-<uuid>`), the Host, Origin and actor checks, and the re-check of authority
-  after a pull's waits. The service decides by `Caller.credential` which routes a caller may use and by
-  `Caller.administrator` (the account's flag on a browser session only) what an administrator may do; it reads no
-  account data of its own. `Caller.displayName` becomes a person's display name at each `join`.
-- `Identity.actor` is computed by `auth/Actor.scala`, a copy of the shared account code's rule
-  (`ponygirls.auth.AccountJson.actor`); replace it with the shared function once the server depends on that code.
-- The live socket's authorisation of a hint is the standing (asked twice: before and after) and one statement of the
-  chat store. The account unit should do better where it can: read the session's standing and the readable rooms in
-  one statement of the service's own database, so that no change of the standing can fall between them.
-- The live socket asks the account system through the port `http.LiveSessions`, whose only implementation,
-  `LiveSessions.bearerOnly`, admits no origin and knows no live session. The account unit implements it and passes it
-  to `Http` and `LiveHub.resource` in `Main`:
-  - `allowsOrigin(origin): Boolean`: whether the one `Origin` of an upgrade is the service's own (design 4.5).
-  - `standing(caller): IO[Option[Standing]]`, `Standing(administrator)`: for the browser session that `caller`'s
-    credential id names, empty when it no longer authenticates (logged out, replaced by another login, its account
-    disabled or removed, imperative accounts switched off), otherwise whether the account is an administrator now. It
-    is asked on every received frame, every heartbeat and every take of frames to send; a failure is an outage (1013).
-  - It calls `LiveHub.endSession(credentialId)` after a logout, a login that replaces a session and any revocation of a
-    session, so that its sockets close with 4401 at once rather than at the next frame or heartbeat; and
-    `LiveHub.accountChanged(accountId)` after a change of the account's role, its being enabled or its display name, so
-    that its sockets check the standing now and send `rooms` (a demoted administrator's pending hints of rooms it no
-    longer reads are dropped then; a disabled account's sockets close with 4401).
-  - Its `Callers` yields browser-session callers (credential kind `BrowserSession`) for the upgrade request from the
-    session cookie; the socket needs no actor header.
-- `application.PersonPresence.shows(caller, room)` is called by the live socket for each `ping` that names a room,
-  `withdrawn(caller, room)` when the account's last report of the room ends.
-- `application.CommitListener.committed(room, head)` is called after every commit that changes a room; `Main` passes
-  the live hints' listener (`http.LiveCommits`).
-- A browser-session request whose `X-Account-Actor` is another account's is `conflict` with the reason
-  `actor-mismatch` (ruling R27). Nothing on this branch raises it; the unit that adds the actor check adds
-  `FaultReason.ActorMismatch` (wire `actor-mismatch`) to `domain.FaultReason` and sets it there.
-- **The indexing preference** (design 8.2, Q207, R48) is the port `retrieval.IndexingPreferences` with one operation,
-  `indexed(account): Boolean`, read when a message is projected; before accounts it answers the constant
-  `indexing.defaultEnabled`. A preference that changes while the server runs needs more than the port: the unit builds it
-  on the shared library's account-controlled form, as Haystack and Manure do (`PostgresRetrieval(namespace, profile,
-  IndexingService.Blabber, policy, SemanticScan.Exact)` once the shared account module knows Blabber, owners = the
-  sender's account), and proves with tests:
-  - a pause keeps the index data: no row is purged, accepted vectors stay;
-  - from the moment the answer is off, nobody's search finds or counts the account's messages (hits, `total`,
-    `pending`, in every mode), with no window between the change and its application;
-  - from that moment no request to the endpoint carries the account's text, including one admitted to the client's queue
-    or to its transport before the change, and a response that arrives after the change is not accepted or published;
-  - a resume sends no unchanged text again, also when the batch size changed since a batch was accepted (reuse accepted
-    vectors by ordinal, send only the missing ones);
-  - no answer of search (a page, a count, a refusal, a request to retry) differs because a message the caller may not
-    read exists, its sender paused or not;
-  - large rooms and accounts with many messages are handled in bounded steps that resume where they stopped, without
-    holding a room's lock over all of an account's messages and without blocking other accounts' changes.
-  The `indexing` block then gains the shared `allowOptIn` and `allowOptOut`.
-- **`Callers.recheck(request, caller): IO[Caller]`** reads the standing of the request's credential again: the caller as
-  it is now (its role included), or `unauthorized` when the credential no longer authenticates the same account and
-  credential id. Search calls it after its query vector and reads the page as the returned caller. The bearer
-  implementation authenticates the token again; the account unit's reads the session again.
-- The table `declared_ids` (design 4.3) exists in the schema and is not used yet. The `auth` block of the
-  configuration and `scripts/pilot-server.sh` are the pilot's and go with this unit's replacement.
+Unit U8: the shared account module (`shared/service-auth/README.md`, "What a new service passes") without code of
+Blabber's own for its mechanisms; `auth/Accounts.scala` is the wiring, `auth/Auth.scala` the configuration, and
+`auth/DeclaredIds.scala` Blabber's own rule on declared ids.
+
+- **The service.** `DeclarativeAccountService[BlabberAuth]` over the shared tables in Blabber's database
+  (`SharedAccountStorage`, retained names: the fingerprints and every account id in chat data, `ChatIdentityHistory`),
+  with `BearerSecretPasswords.Refused`, the installation `storage.checked(DeclaredIds.check)`, the indexing key
+  `IndexingService.Blabber` and `AccountLifecycle.Observed`. The shared tables are created by their own initialisers in
+  `migrate`, after Blabber's ledger, by the database's role without superuser rights.
+- **Callers** of every route under `/api/v1/` through `ServiceCallers` with `RequestAmbiguity.OneHostAnyCookie` and
+  `CallerReads.WithAdministrator` (the port `http.Callers`; `auth.AccountCallers`). Per route (`http.Admission`):
+  `attach`, `post`, `pull` serve a bearer token; `join`, `leave`, `say`, `read-mark`, `archive` a browser session;
+  `whoami`, `rooms`, `capabilities`, `history`, `roster`, `detach`, `search` either; the live socket a browser session.
+  Every `POST` needs the same-origin proof of a write for a session; every route but `whoami` and the socket the actor.
+  A route used with the other kind is `forbidden` after authentication ("this operation needs a bearer token" or "... a
+  browser session"); a missing or malformed actor `invalid`; another account's actor `conflict` with `actor-mismatch`.
+  The other refusals of the module: a host not allowed, two `Host`s, a disallowed or ambiguous `Origin`, a cookie write
+  without the proof, `forbidden`; an unknown, ended or revoked credential, a disabled account, a bearer token beside a
+  session cookie of either name, two `Authorization` headers, `unauthorized`. The caller is checked again with the
+  shared `recheck` after the body, after every wake of a pull and before its answer, after search's query vector, and
+  for each check of a live socket; the answer of a browser session renews its cookie (`renewed`).
+- **Administrators** are the accounts' administrators (a declared user with `admin`, or an imperative account an
+  administrator promoted), effective on a browser session only (`Identified.administrator`); a token of their account is
+  an ordinary token. `othersDirect` needs that and `administrators.othersDirect`.
+- **The account plane** (`/api/account/`, `AccountPlane` with Blabber's cookies, the protocol's bodies and statuses, the
+  security events as one JSON line each, `Retry-After` on a dispatcher's `503`): login, logout, the account read, token
+  issue and revoke (scope `api`), the imperative paths (404 with the master switch off) and the indexing paths. A bearer
+  secret, configured (also a disabled account's) or a live issued token, is verified as a wrong password at sign-in
+  and is `weak-password` as a new password. A declared login is guarded per client address by the shared
+  `AttemptLimiter` window (10 a minute; `LoginGuard`): Blabber's contract requires `Retry-After` on every `429`, and the
+  plane adds it only to a dispatcher's reply, so the guard leaves its wait in an attribute of the request and the
+  plane's routes are wrapped to write it on the guard's `429` (whole seconds, rounded up, at least 1); a `503` the plane
+  raises outside its dispatcher gets the dispatcher's `Retry-After` too (the account protocol requires it).
+- **Start and reload.** `serve` installs the configuration (`install`: the shared check against imperative accounts,
+  Blabber's declared ids, the reconciliation, one transaction), then every `authReloadMs` reads the configuration file
+  again: `reloaded(load, publish)` installs, publishes the result, then tells. A refused reload publishes its failure:
+  every request is `unavailable` (503) until the file is repaired; the log has one line when the outcome changes. Every
+  caller is judged against the published configuration.
+- **A declared id names one principal** (design 4.3): installing a configuration is refused, with a named error and
+  nothing written, when it declares an id that `declared_ids` records as removed, or an id new to the table that owns
+  chat data, unless `auth.reinstatedIds` lists it (logged when it takes effect). An id that leaves the configuration is
+  recorded as removed. The in-memory account store of the tests has no such table: the rule is shown on PostgreSQL.
+- **What the hub is told** (`AccountLifecycle.Observed`, after the commit, by credential and account id): a session a
+  sign-out deleted or a sign-in, sign-up, redemption or recovery replaced, and a revoked issued token
+  (`credentialEnded`): `LiveHub.endSession` closes that session's sockets with 4401; an account whose rights changed
+  (sessions or tokens revoked in bulk, disabled, enabled, activated, its password or role changed, its declared entry,
+  administrator flag or configured tokens changed or removed by a reload, the master switch) (`accountChanged`):
+  `LiveHub.accountChanged` makes its sockets check their standing now, so a disabled account's close with 4401 and a
+  demoted administrator's send `rooms` and no hint of a room it no longer reads. A configured token holds no socket (the
+  socket is for browser sessions); a pull waiting on an ended or removed token is answered 401 at its next wake or its
+  deadline, without a message. Nothing expires on the server: sessions and tokens end by these events only (shared
+  README, "Session and token guarantees").
+- **Not built or not given:**
+  - The library's account-controlled form does not resume "by ordinal": its worker reuses a batch of accepted vectors
+    only when every vector of the batch's range was accepted (`IndexingWorker.process`, `PostgresRetrieval.accepted`);
+    after a change of `retrieval.batchSize` between a paused job's accepted batches and its resumption, a partly
+    accepted range is sent again whole. And a request whose grant committed before the change is sent: the library's
+    grant is the admission boundary (shared README), a change between the grant and the bytes on the wire is not
+    recalled.
+  - The shared credential selection reads `Authorization: Bearer` with that spelling of the scheme only (RFC 7235 makes
+    the scheme case-insensitive): `bearer TOKEN` is no credential (401; on the live route an upgrade closed with 4401).
+  - The live socket's standing and its readable rooms are two reads, not one statement.
+  - No static web root (the dashboard's unit).
 
 ## Tests
 
@@ -570,18 +600,33 @@ comparison for Semantic and Hybrid with a scripted endpoint (before and after th
 query than every visible one and more than a small ranking window, the statements of a semantic query (no count of the
 namespace, no index walk), the transaction of a post, the purge by retention inspected in every table of the library,
 the worker's back-off on the service's clock, a server without an endpoint, the two admissions of the endpoint with the
-document slot held on a scripted transport, the configured answer off (nothing indexed or sent, and off after an earlier
-run that indexed), equal scores of Semantic and Hybrid across a digit boundary (F5), a start refused by a retained
+document slot held on a scripted transport, the configured answer off (nobody finds or counts, nothing sent, and off
+after an earlier run that indexed), equal scores of Semantic and Hybrid across a digit boundary (F5), a start refused by a retained
 message the configured chunk size cannot project (F10), the recheck of the caller after the query's wait, the fixed `unavailable` texts, commits during the query's embedding and between the scope's
 reads, the projection at start and the schema's installation by a role without superuser rights. A service clock that
 drives the worker starts at the time of the run (the library judges a claim's expiry by the real clock). One
 behavioural contract (`server/src/test/scala/blabber/application/*Contract.scala`) runs against the hand-written
 in-memory store and against PostgreSQL, with callers of both credential kinds; `PostgresSemanticsSuite` holds what only
 PostgreSQL can show (row locks, commit order, races of posts, says, topics, archives and read marks, schema refusals, the
-two admissions); the HTTP suites run the real routes on the in-memory store, once behind an Ember listener built as
-`Main` builds it, with a test stand-in for browser sessions in place of the account layer. The live hub's visibility
-cases (`LiveContract`) run against both stores; the socket's protocol (`LiveSuite`) behind the Ember listener, with a
-WebSocket client that answers nothing by itself. Time is injected (`ManualTime`): no case waits for a limit, a presence window or a retention period.
+two admissions); the HTTP suites run the real routes with the account layer as `Main` wires it (`auth.AccountLayer`),
+its people signed in with their invented passwords on the account plane, on the in-memory store and the shared
+module's in-memory account store, once behind an Ember listener built as `Main` builds it. `AccountsContract` (both
+stores, `MemoryAccountsSuite` and `PostgresAccountsSuite`, the PostgreSQL one with the shared tables and Blabber's
+installation in the same database) holds the table of every route against every kind of caller (none, an unknown
+token, a token, an administrator's token, a person's and an administrator's browser session, an ended session, a
+revoked issued token, a disabled account, a token beside a session, another host, another origin, a write without an
+origin, no actor, another account's actor: status, code and reason, and that a refusal wrote nothing), the
+administrator's power on a browser session only, bearer secrets refused as passwords (sign-in, sign-up, password
+change), the login guard's `Retry-After` on the controlled clock, pulls whose credential ends while they wait (401 and
+no message at the wake or the deadline), live sockets ended or changed by a sign-out, a replacing sign-in, a disabled
+account, a demotion and a promotion, reloads that remove a user and that fail, and the account plane.
+`PostgresDeclaredIdsSuite` holds the binding of declared ids; `PostgresIndexingPreferenceSuite` the preference's cases
+of ruling R48 (a pause keeps every row; from the change on nobody finds or counts; nothing of a paused account reaches
+the endpoint, also a request queued at the change, and an answer arriving after it is not accepted; a resume sends
+nothing again; no answer depends on a hidden message; a change waits for no room and no other account). The live hub's
+visibility cases (`LiveContract`) run against both stores, with a stand-in for the account system's standing; the
+socket's protocol (`LiveSuite`) behind the Ember listener with real sessions, with a WebSocket client that answers
+nothing by itself. Time is injected (`ManualTime`): no case waits for a limit, a presence window or a retention period.
 The script gates the JUnit XML with `scripts/junit-gate.py` and prints the counts of the whole run, of the suites on
 PostgreSQL (class names containing `Postgres`) and of the others. Without the script's database environment the
 PostgreSQL suites fail; they never skip.
@@ -591,7 +636,9 @@ PostgreSQL suites fail; they never skip.
 executable over loopback HTTP on the fixture's database as its role without superuser rights (migrations, a token of
 an administrator's account as an ordinary token, the limits `whoami` reports, a long poll whose client disconnects, an
 activity of ruling R24 and its outlook, a refusal with a reason and one without, a bearer caller's refused upgrade to
-the live socket).
+the live socket, a person's password sign-in on the account plane and an administrator's browser session, the
+person's token as a password refused as a wrong password is, a bearer token on the account plane unauthorized). The
+same file runs against the JVM jar when `BLABBER_SERVER_COMMAND` names a script that runs it.
 
 ```bash
 nix develop .#backend --command blabber/scripts/test-pilot-server.sh

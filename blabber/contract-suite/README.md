@@ -48,8 +48,11 @@ are registered only for a profile that has it; they are not skipped, they do not
 Without `controlsTime` and `observesPulls`, the long-poll case asserts only what holds in either order of arrival:
 the message is returned once. A world over the real server declares what it can show; the in-memory worlds declare
 everything, and `rawHttp` for the bridge only. The real server's world (`tests/real-server.acceptance.ts`) declares
-`rawHttp`, `searchBuilt` and `liveSocket`: the live cases over the wire before a socket exists run there today; those of
-a person's socket need browser sessions, which come with the accounts unit, and run in memory and through the bridge.
+`rawHttp`, `searchBuilt`, `liveSocket` and `browsers`: its people sign in with their passwords on the account plane
+(`POST /api/account/v1/login`), as a browser does, each world from a client address of its own (`X-Forwarded-For` from
+the loopback, which the server trusts as its reverse proxy, so that the per-address limit of sign-ins counts each world
+apart); it closes the sockets its browsers opened. It cannot change an account (`changeAccount`): the cases that do need
+`observesPulls`, which it does not declare.
 
 Refusals (ruling R27): `refusedWith(code, work)` requires the code and no reason; `refusedBecause(code, reason, work)`
 the code and that reason. Every refusal the suite provokes uses one of the two, so a reason where the contract lists
@@ -100,8 +103,8 @@ type-checks, and gates the JUnit reports of the two legs.
 
 Against a real server, on demand (not part of a flake check): `nix develop .#backend --command bash
 blabber/contract-suite/tests/run-real.sh` creates a throwaway instance with `blabber/scripts/pilot-server.sh` in a
-temporary directory (loopback, a free port; alice, bob and carol of type human, operator as administrator, ci of type
-agent), waits for the server's own readiness line (`blabber: ready`, read from its output through a FIFO, with a deadline
+temporary directory (loopback, a free port; alice, bob and carol of type human with passwords, operator as
+administrator, ci of type agent), waits for the server's own readiness line (`blabber: ready`, read from its output through a FIFO, with a deadline
 and no polling), runs `tests/real-server.acceptance.ts` with the suite's own HTTP clients, gates the JUnit report and on
 every way out ends only the process it started, by its process id, with a bounded wait; a PostgreSQL that outlives the
 run is reported, left running and its state directory kept. The extension's runner (`nix/pkg/pi-extensions/ponygirls-blabber/tests/run-real.sh`) runs the same suite
