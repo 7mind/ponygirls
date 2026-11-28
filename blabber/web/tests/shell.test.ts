@@ -202,3 +202,23 @@ test("AUTH-04: the first definitive identification after the load is announced o
     for (const page of [opened, other, third]) page.shell.dispose();
   } finally { await world.close(); }
 });
+
+test("at load: an identity answer of the wrong shape is the server's error, not an unreachable server; it is read again", async () => {
+  const world = await openWorld();
+  try {
+    const alice = world.signIn("alice");
+    let askew = true;
+    const api = new RecordingApi(async (input, init) => {
+      const response = await browserFetch(alice.cookie, world.bridge.origin)(input, init);
+      return askew ? new Response(JSON.stringify({ userId: 7 }), { status: 200, headers: { "Content-Type": "application/json" } }) : response;
+    }, world.bridge.origin);
+    const shell = new Shell({ api, clock: world.page, live: null, identity: SHELL_TIMING, identified: () => undefined, timing: WORKSPACE_TIMING, signedOut: () => undefined, reconnected: () => undefined });
+    shell.identify();
+    await until(shell, () => shell.snapshot().kind !== "booting", "an answer");
+    assert.equal(shell.snapshot().kind, "server-error", "the server answered, with something that is not the contract's");
+    askew = false;
+    await world.page.advance(SHELL_TIMING.firstRetryMs);
+    await until(shell, () => shell.snapshot().kind === "signed-in", "read again after the back-off");
+    shell.dispose();
+  } finally { await world.close(); }
+});

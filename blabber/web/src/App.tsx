@@ -128,9 +128,9 @@ export function App({ environment }: { environment: Environment }) {
 function SignedOut({ state, retry }: { state: Exclude<ShellState, { kind: "signed-in" }>; retry(): void }) {
   useBody("on-canvas");
   useEffect(() => { document.title = "Blabber"; }, []);
-  if (state.kind === "unreachable" || state.kind === "refused") return <><SignedOutMasthead /><main className="page page-narrow" id="main">
+  if (state.kind === "unreachable" || state.kind === "server-error" || state.kind === "refused") return <><SignedOutMasthead /><main className="page page-narrow" id="main">
     <div className="notice notice-danger" role="alert"><UiIcon name="alert" /><div className="grow">
-      <div className="notice-title">{state.kind === "unreachable" ? "Blabber cannot reach its server" : "The server refused this page"}</div>{state.message}
+      <div className="notice-title">{state.kind === "unreachable" ? "Blabber cannot reach its server" : state.kind === "server-error" ? "The server answered with an error" : "The server refused this page"}</div>{state.message}
       <div className="notice-actions"><button type="button" className="btn btn-sm" onClick={retry}><UiIcon name="refresh" />Retry</button></div></div></div>
   </main></>;
   if (state.kind === "booting") return <><SignedOutMasthead /><main className="page page-narrow" id="main" aria-busy="true" /></>;
