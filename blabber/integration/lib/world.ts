@@ -10,10 +10,14 @@ import { Browsers, type Tab } from "./browser.ts";
 import { Sql } from "./database.ts";
 import type { Capture } from "./capture.ts";
 import { DECLARED, type Environment } from "./environment.ts";
+import { within } from "./deadline.ts";
 import { Device, nextAddress, sessionClient } from "./http.ts";
 import type { Journal } from "./journal.ts";
 import type { Secrets } from "./secrets.ts";
 import type { SessionClient } from "../../contract-suite/src/client.ts";
+
+/** How long a failure's description waits for a page to answer (a page whose main thread is busy never does). */
+const DESCRIBE_BOUND_MS = 5_000;
 
 export class World {
   private tabs: Tab[] = [];
@@ -83,7 +87,7 @@ export class World {
     for (const [index, tab] of this.tabs.entries()) {
       for (const page of tab.context.pages()) {
         const path = URL.canParse(page.url()) ? new URL(page.url()).pathname : "(no address)";
-        const fields = await page.evaluate(() => ({
+        const fields = await within(page.evaluate(() => ({
           account: document.querySelector('button[aria-label^="Account: "]')?.getAttribute("aria-label")?.slice("Account: ".length) ?? null,
           indicator: document.querySelector("button.conn")?.getAttribute("data-state") ?? null,
           loginCards: document.querySelectorAll("form[data-account-login]").length,
@@ -91,7 +95,7 @@ export class World {
           hits: document.querySelectorAll("li[data-hit]").length,
           dialogs: document.querySelectorAll("[role=dialog]").length,
           alerts: document.querySelectorAll("[role=alert]").length,
-        })).catch(() => null);
+        })), DESCRIBE_BOUND_MS, "not readable").catch(() => null);
         journal.failure(`profile ${index} ${path}: ${fields === null ? "(not readable)" : JSON.stringify(fields)}`);
       }
     }

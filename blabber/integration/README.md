@@ -73,7 +73,11 @@ The fixture's cluster lives in the namespace's private `/tmp` and is removed wit
   PostgreSQL refuses to run as root.
 - **Processes.** Each process the driver starts is its child; the long-running ones (the server, the proxy) are
   recorded by id in `pids/` and ended by that id (TERM, then KILL after 15 s), the proxy first; the fixture stops its
-  cluster after the driver; `namespace.sh` ends tcpdump by its id. Nothing is found by name or pattern.
+  cluster after the driver; `namespace.sh` ends tcpdump by its id. Nothing is found by name or pattern. To end a run
+  that hangs, send KILL to `run.sh`'s process (its id ends the run directory's name; `run.sh` became `unshare`): its
+  `--kill-child` then ends the namespaces and everything in them. TERM or INT to it ends nothing (observed: `unshare
+  --fork` does not pass them on, and the namespace's first process ignores them); `timeout -s KILL` works, `timeout`
+  does not.
 - **Environment.** Every shell first unsets each inherited variable whose name holds `TOKEN`, `API_KEY`, `SECRET` or
   `PASSWORD`. `run.sh` creates the run directory with its `home/`, `runtime/` and `tmp/` before anything else; the Nix
   client that builds the tools runs under `env -i` with the run's `HOME`, XDG and `TMPDIR` directories,
