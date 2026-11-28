@@ -252,6 +252,11 @@ export function requireCoherentSearch(request: SearchRequest, result: SearchResu
   }
 }
 
+/** Capabilities must list Lexical for room messages: the contract serves it always. */
+export function requireCoherentCapabilities(capabilities: SearchCapabilities): void {
+  if (!capabilities.modes.includes(SearchMode.Lexical)) throw clientFailure(CLIENT_CODE.invalidResponse, "the capabilities do not list lexical search, which the contract serves always");
+}
+
 const VERSION_PATTERN = /^[0-9A-Za-z.+-]{1,32}$/;
 
 /** Fails with `version-mismatch` unless the server lists this client's contract version. */

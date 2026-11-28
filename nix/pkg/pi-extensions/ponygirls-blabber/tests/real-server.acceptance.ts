@@ -6,7 +6,8 @@
  * The world signs nobody in, and it cannot move the server's clock, watch its waiting pulls or set a room's head: the
  * profile declares raw HTTP access and search (U13, with the configuration's `indexing` and `retrieval` blocks that
  * `blabber/scripts/pilot-server.sh` writes, lexical only), so the suite registers the cases that need nothing else. The
- * case after the suite runs the tool's search action with the extension's HTTP client.
+ * case after the suite runs the tool's search action with the extension's HTTP client (`src/search.ts`, which, unlike the
+ * tool's registration, needs nothing of Pi: the packaged tree the run links has no Pi).
  */
 import assert from "node:assert/strict";
 import { randomBytes } from "node:crypto";
@@ -20,9 +21,8 @@ import { type ContractAccount, type ContractWorld, type WorldProfile, blabberCli
 import { httpSessionClient } from "../../../../../blabber/contract-suite/src/http.ts";
 import { PRODUCTION_LIMITS } from "../../../../../blabber/contract-suite/src/limits.ts";
 import { HttpBlabberClient } from "../src/http-client.ts";
-import { SearchMemory } from "../src/search.ts";
+import { runSearch, SearchMemory, SearchRefusal, type SearchSession } from "../src/search.ts";
 import { readTokenFile } from "../src/settings.ts";
-import { runTool, toolError, type ToolSession } from "../src/tool.ts";
 import { PRODUCTION_TIMING, systemScheduler } from "../src/timing.ts";
 import { suiteSessionClient } from "./support/contract.ts";
 
@@ -79,7 +79,7 @@ blabberClientContract("the extension's HTTP client against the real server", pro
 const never = new AbortController().signal;
 
 /** An agent session of the account in the room, as the extension attaches one, with what its tool calls need. */
-async function session(account: ContractAccount, room: string, nick: string): Promise<{ tool: ToolSession; post: (to: string[], body: string) => Promise<void> }> {
+async function session(account: ContractAccount, room: string, nick: string): Promise<{ tool: SearchSession & { self: string }; post: (to: string[], body: string) => Promise<void> }> {
   const client = extensionClient(account);
   const id = `real-${randomBytes(6).toString("hex")}`;
   const key = `pi:${id}`;
@@ -87,7 +87,7 @@ async function session(account: ContractAccount, room: string, nick: string): Pr
   let posts = 0;
   return {
     tool: {
-      client, room, sessionKey: key, self: attached.participant.handle, owner: attached.participant.owner, nextMarker: () => "mmmmmm",
+      client, room, self: attached.participant.handle, owner: attached.participant.owner, nextMarker: () => "mmmmmm",
       search: { memory: new SearchMemory(), scheduler: systemScheduler, timing: PRODUCTION_TIMING },
     },
     post: async (to, body) => {
@@ -104,11 +104,10 @@ test("the tool's search action against the real server: lexical by default, hits
   const second = await session("second", room, "peer");
   const lonely = await session("second", elsewhere, "alone");
   const self = first.tool.self;
-  assert.ok(self !== null);
   await second.post([], `${term} to the room`);
   await second.post([self], `${term} to first`);
   await lonely.post([], `${term} where first never was`);
-  const found = await runTool(first.tool, "c1", { action: "search", query: term }, never);
+  const found = await runSearch(first.tool, { query: term }, never);
   assert.deepEqual([found.details.mode, found.details.defaulted, found.details.count, found.details.total, found.details.countScope], ["lexical", true, 2, "2", "ExactMatches"]);
   const lines = found.text.split("\n");
   assert.ok(lines.includes("[blabber mmmmmm] Lexical search: this server does not serve hybrid search, which also searches by meaning."), found.text);
@@ -117,11 +116,14 @@ test("the tool's search action against the real server: lexical by default, hits
   assert.ok(lines.includes(`mmmmmm| ${term} to first`) && lines.includes(`mmmmmm| ${term} to the room`), found.text);
   assert.ok(!found.text.includes("where first never was"), found.text);
   assert.equal(lines.at(-1), "[blabber mmmmmm] No more hits.");
-  await assert.rejects(runTool(first.tool, "c2", { action: "search", query: term, mode: "hybrid" }, never),
+  await assert.rejects(runSearch(first.tool, { query: term, mode: "hybrid" }, never),
     /^Error: blabber search: this server does not serve hybrid search; it serves lexical\. Nothing was sent/);
-  const refusal = await runTool(first.tool, "c3", { action: "search", query: term, room: elsewhere }, never)
-    .then(() => assert.fail("a room of no membership was searched"), (error: unknown) => toolError(error).message);
-  assert.ok(refusal.startsWith("not-found: ") && refusal.includes(`Room ${elsewhere} does not exist or your account is not a member of it; the server does not say which.`), refusal);
+  await assert.rejects(runSearch(first.tool, { query: term, room: elsewhere }, never), (error: unknown) => {
+    assert.ok(error instanceof SearchRefusal, String(error));
+    assert.equal(error.failure.code, "not-found");
+    assert.ok(error.advice.startsWith(`Room ${elsewhere} does not exist or your account is not a member of it; the server does not say which.`), error.advice);
+    return true;
+  });
   const capabilities = await first.tool.client.capabilities(never);
   assert.deepEqual([capabilities.modes, capabilities.directModes], [[SearchMode.Lexical], [SearchMode.Lexical]]);
 });

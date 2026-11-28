@@ -80,11 +80,11 @@ export class ContractService {
   readonly service: MemoryBlabber;
   private readonly tokens = new Map<string, string>();
 
-  /** `modes`: the search modes the service serves, for room and direct messages alike. */
-  constructor(scheduler: Scheduler, accounts: readonly string[], modes: readonly SearchMode[]) {
+  /** `modes`, `directModes`: the search modes the service serves for room and for direct messages. */
+  constructor(scheduler: Scheduler, accounts: readonly string[], modes: readonly SearchMode[], directModes: readonly SearchMode[]) {
     const configured: MemoryAccount[] = accounts.map((id) => ({ id, type: "human", displayName: displayName(id), admin: false }));
     this.service = new MemoryBlabber(scheduler, {
-      accounts: configured, othersDirect: "refused", modes, directModes: modes, limits: PRODUCTION_LIMITS,
+      accounts: configured, othersDirect: "refused", modes, directModes, limits: PRODUCTION_LIMITS,
     });
     for (const id of accounts) this.tokens.set(id, this.service.issueToken(id));
   }
@@ -139,8 +139,9 @@ export class ScriptedService {
   /** The versions `GET /api/versions` lists; null: what the service lists. */
   supported: string[] | null = null;
 
-  constructor(scheduler: Scheduler, accounts: readonly string[]) {
-    this.contract = new ContractService(scheduler, accounts, [SearchMode.Lexical]);
+  /** `modes`: the search modes the service serves, for room and direct messages alike. */
+  constructor(scheduler: Scheduler, accounts: readonly string[], modes: readonly SearchMode[]) {
+    this.contract = new ContractService(scheduler, accounts, modes, modes);
     // The extension's cases assert which timers the extension arms on the clock they share with the service; retention
     // and the absence sweep are not their subject, so the sweep timer is stopped. Long polls keep their timers.
     this.contract.service.close();
