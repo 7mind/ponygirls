@@ -30,6 +30,8 @@ import { type SearchRequest, SearchRequest_JsonCodec } from "@ponygirls/blabber-
 import { type SearchResult, SearchResult_JsonCodec } from "@ponygirls/blabber-api/blabber/api/SearchResult.js";
 import { type VersionInfo, VersionInfo_JsonCodec } from "@ponygirls/blabber-api/blabber/api/VersionInfo.js";
 
+import { type Shape, SHAPES } from "../../api-shapes/shapes.ts";
+
 export const CODEC_CONTEXT = BaboonCodecContext.Default;
 
 export interface Codec<T> {
@@ -90,6 +92,14 @@ export const OPERATIONS: { readonly [K in Operation]: Route<K> } = {
 };
 
 export const OPERATION_NAMES = Object.keys(OPERATIONS) as Operation[];
+
+/** The exact shape of the result of every operation (`blabber/api-shapes`), read before the generated decoder. */
+export const RESULT_SHAPES: Readonly<Record<Operation, Shape>> = {
+  versions: SHAPES.VersionInfo, health: SHAPES.Ack, whoami: SHAPES.Identity, rooms: SHAPES.RoomsResult, capabilities: SHAPES.SearchCapabilities,
+  attach: SHAPES.AttachResult, detach: SHAPES.Ack, post: SHAPES.PostResult, pull: SHAPES.PullResult, join: SHAPES.JoinResult, leave: SHAPES.Ack,
+  say: SHAPES.PostResult, readMark: SHAPES.MarkReadResult, history: SHAPES.HistoryResult, roster: SHAPES.RosterResult, archive: SHAPES.ArchiveResult,
+  search: SHAPES.SearchResult,
+};
 
 /** A value that shares nothing with `value`: its wire encoding decoded again. */
 export function detached<T>(codec: Codec<T>, value: T): T {

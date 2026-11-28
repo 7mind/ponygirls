@@ -1,6 +1,15 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { BlabberFailure, CLIENT_CODE } from "../src/client.ts";
+import { Accept_values } from "@ponygirls/blabber-api/blabber/api/Accept.js";
+import { Activity_values } from "@ponygirls/blabber-api/blabber/api/Activity.js";
+import { MessageKind_values } from "@ponygirls/blabber-api/blabber/api/MessageKind.js";
+import { Outlook_values } from "@ponygirls/blabber-api/blabber/api/Outlook.js";
+import { ParticipantKind_values } from "@ponygirls/blabber-api/blabber/api/ParticipantKind.js";
+import { Presence_values } from "@ponygirls/blabber-api/blabber/api/Presence.js";
+import { SearchMode_values } from "@ponygirls/blabber-api/blabber/api/SearchMode.js";
+import { SystemEvent_values } from "@ponygirls/blabber-api/blabber/api/SystemEvent.js";
+import { ENUM_VALUES, FAILURE_CODES } from "../../api-shapes/shapes.ts";
+import { BlabberFailure, CLIENT_CODE, FAILURE_CODE } from "../src/client.ts";
 import { httpSessionClient } from "../src/http.ts";
 import { bridgeProfile, openBridgeWorld } from "../src/memory/world.ts";
 import { blabberClientContract } from "../src/suite/index.ts";
@@ -60,4 +69,12 @@ test("a success body that is not exactly its route's result is invalid-response"
     assert.deepEqual([failure.code, failure.status], [CLIENT_CODE.invalidResponse, 200], label);
   }
   assert.deepEqual((await stubbed(200, versions).versions(never)).supported, ["0.2.0"]);
+});
+
+test("the shared shapes' enum values and failure codes are the model's, as generated and as this suite names them", () => {
+  assert.deepEqual(ENUM_VALUES, {
+    ParticipantKind: ParticipantKind_values, Presence: Presence_values, Activity: Activity_values, Accept: Accept_values, MessageKind: MessageKind_values,
+    SystemEvent: SystemEvent_values, Outlook: Outlook_values, SearchMode: SearchMode_values,
+  });
+  assert.deepEqual([...FAILURE_CODES].sort(), Object.values(FAILURE_CODE).sort());
 });

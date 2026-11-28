@@ -14,8 +14,8 @@ search (U18) are not here.
 | File | Holds |
 |---|---|
 | `src/wire.ts` | The routes a browser session uses, with the generated DTOs and codecs (`@ponygirls/blabber-api/…` is `blabber/generated/typescript`) |
-| `src/api.ts` | The HTTP client: the version header, the actor on every route but `versions` and `whoami`, refusals by `Failure.code` and `Failure.reason` |
-| `src/live.ts` | The one live socket: pings with the shown room, the pong deadline, the back-off and offline, 4401 |
+| `src/api.ts` | The HTTP client: the version header, the actor on every route but `versions` and `whoami`, refusals by `Failure.code` and `Failure.reason`; every answer read through its exact shape (`blabber/api-shapes`) first, one that is neither the route's result nor a `Failure` an `InvalidResponse` (`invalid-response`, treated as no answer) |
+| `src/live.ts` | The one live socket: pings with the shown room, the pong deadline, the back-off and offline, 4401; a frame that is not exactly a `LiveFrame` of a known kind is read as a `rooms` hint (the contract is silent on it) |
 | `src/workspace.ts` | The data layer of one credential (account and `Identity.tokenId`): room list, opened rooms, hints, timers, loss of access, the authority epoch, the server's `Retry-After` |
 | `src/shell.ts` | Who is signed in: the one place that reads the identity, and the workspace of that credential |
 | `src/notices.ts` | The notice between tabs that the identity may have changed (a `BroadcastChannel` of the dashboard's own) |
@@ -123,9 +123,11 @@ context's clock is paused (Playwright's clock is the context's, shared by its ta
 and every context's in one-second steps
 and after each waits until every live connection is quiet: each control ping of the service has the browser's pong,
 confirmed received by the service through a control ping of the harness that the bridge answers in order, and each ping
-of a page that reached the harness has its pong delivered. A ping of a page that has not reached the harness when a
-step ends is waited for at a later step, before its five-second deadline; that it arrives within those steps is not
-proven by the harness. Messages are found by their sequence; no failure prints a message's text, an input, a cookie or
+of a page that reached the harness has its pong delivered, and nothing is in transit between a page and the harness:
+every text frame a page's socket sent (Playwright's record of the page's socket) has reached the harness's connection
+for it, every frame the harness passed has been received by the page's socket, and a connection that ended has ended in
+the page. A heartbeat is asserted on one tab's current socket (`probe`: a pong to the ping of the step under test) and
+then as the page itself observed it (its connection popover: answered 0 s ago). Messages are found by their sequence; no failure prints a message's text, an input, a cookie or
 a secret.
 
 What this test double does not exercise: the real server and its account transport (the account plane answers

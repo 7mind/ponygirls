@@ -119,3 +119,16 @@ export async function goOffline(world: World, page: Page, account: string): Prom
   await page.getByRole("region", { name: "Connection details" }).getByRole("button", { name: "Reconnect" }).waitFor();
   await page.keyboard.press("Escape");
 }
+
+/**
+ * The page itself has observed a fresh heartbeat: connected, and its connection popover says the last pong was answered
+ * 0 s ago on its clock, which stands (the pong of the ping sent at this time). The popover is closed again.
+ */
+export async function freshHeartbeat(page: Page): Promise<void> {
+  if (await indicator(page).getAttribute("aria-expanded") !== "true") await indicator(page).click();
+  const popover = page.getByRole("region", { name: "Connection details" });
+  await shows(popover, "answered 0 s ago", "a heartbeat the page observed now");
+  assert.equal(await indicator(page).getAttribute("data-state"), "connected", "connected");
+  await page.keyboard.press("Escape");
+  await popover.waitFor({ state: "detached" });
+}
