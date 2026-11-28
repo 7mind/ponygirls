@@ -247,5 +247,134 @@ async function piSessions(world: World, journal: Journal): Promise<void> {
 
 // ---------------------------------------------------------------------------------------------------------------------
 
+async function archiveWhileSessionsPoll(world: World, journal: Journal): Promise<void> {
+  const room = world.unique("archive");
+  const [alice, bob, operator] = await joined(world, room, "alice", "bob", "operator");
+  const sessions = [await agent(world, alice!, room, "keeper"), await agent(world, bob!, room, "watcher")];
+
+  journal.step("bob's post is stored, its answer lost: Not confirmed in bob's tab");
+  const tab = await world.signedInTab(bob!, `#/room/${room}`);
+  for (const session of sessions) await rosterRow(tab.page, session.handle).waitFor();
+  await composer(tab.page).waitFor();
+  await tab.page.route("**/api/v1/say", async (route: Route) => { await route.fetch(); await route.abort("connectionreset"); });
+  await redacted(() => textArea(tab.page).fill(world.body("stored just before the archive")), "type bob's message");
+  await redacted(() => textArea(tab.page).press("Enter"), "send bob's message");
+  const uncertain = timeline(tab.page).locator('article[data-state="uncertain"]');
+  await uncertain.waitFor();
+  await tab.page.unroute("**/api/v1/say");
+  const [[stored]] = await world.sql.rows("SELECT max(seq) FROM messages WHERE room_id = :'room' AND kind = 'chat' AND sender_owner = 'bob'", { room }) as [[string]];
+  journal.check(`the database holds bob's message as #${stored}`);
+
+  journal.step("the operator archives the room while both sessions poll");
+  const from = sessions.map((session) => session.session.records.length);
+  const archivedAt = Date.now();
+  await operator!.person().archive(new ArchiveRequest(room, true), never);
+  for (const [index, session] of sessions.entries()) {
+    const text = await notice(session.session, "stopped", ONE_POLL_MS + BOUND_MS, from[index]);
+    assert.match(text, /archived/, `${session.handle}'s stop notice names the archive as a cause`);
+  }
+  // A refused request's line names no caller: the 403 pulls after the archive.
+  const refused = world.env.requests.filter((event) => event.route === "pull" && event.status === 403 && event.at >= archivedAt);
+  assert.ok(refused.length >= sessions.length, `server log: a pull refused with 403 per session after the archive (${refused.length})`);
+  journal.check(`both sessions stopped with the notice that names the archive; server log: ${refused.length} pulls 403 after it`);
+
+  journal.step("bob's Retry after the archive: the server replays the stored post");
+  const answered = tab.page.waitForResponse((response) => new URL(response.url()).pathname === "/api/v1/say");
+  await uncertain.getByRole("button", { name: "Retry" }).click();
+  const response = await answered;
+  assert.equal(response.status(), 200, `the retry was answered with ${response.status()}`);
+  const replay = await response.json() as { seq: number; replayed: boolean };
+  assert.equal(replay.replayed, true, "the answer is the replay of the stored post");
+  assert.equal(String(replay.seq), stored, "with the stored message's number");
+  await timeline(tab.page).locator(`[data-seq="${replay.seq}"]`).getByText(/^Sent as #/).waitFor();
+  assert.equal(await timeline(tab.page).locator(`[data-seq="${replay.seq}"]`).count(), 1, "the message is shown once");
+  assert.equal(await uncertain.count(), 0, "nothing is left Not confirmed");
+  journal.check(`the retry's answer: 200, replayed, #${replay.seq}; the timeline shows it once, confirmed`);
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+
+async function restartWithSessions(world: World, journal: Journal): Promise<void> {
+  const room = world.unique("restart-sessions");
+  const [alice, bob] = await joined(world, room, "alice", "bob");
+  const sessions = [await agent(world, alice!, room, "survivor"), await agent(world, bob!, room, "endurer")];
+
+  journal.step("the server is stopped (TERM to its recorded process); each session reports the outage");
+  const from = sessions.map((session) => session.session.records.length);
+  await world.env.stopServer();
+  for (const [index, session] of sessions.entries()) await notice(session.session, "outage", BOUND_MS, from[index]);
+  journal.check("both sessions: the outage notice");
+
+  journal.step("the server is started again with the unit's commands; each session is polled again by itself");
+  await world.env.startServer();
+  for (const [index, session] of sessions.entries()) await notice(session.session, "recovered", RECOVERY_BOUND_MS, from[index]);
+  journal.check("both sessions: the notice that the room is polled again");
+
+  journal.step("a direct message after the restart wakes each session");
+  const counts = sessions.map((session) => world.provider.requests(session.session.model).length);
+  const after = await say(world, alice!, room, sessions.map((session) => session.handle), "after the restart");
+  for (const [index, session] of sessions.entries()) {
+    const request = await world.provider.request(session.session.model, counts[index]!, BOUND_MS, `${session.handle}'s wake after the restart`);
+    assert.ok(holds(request, after.body), `${session.handle} received the message posted after the restart`);
+  }
+  journal.check(`provider: each session's model received #${after.seq}, posted after the restart`);
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+
+async function ownAccept(world: World, journal: Journal): Promise<void> {
+  const room = world.unique("own");
+  const [alice, bob] = await joined(world, room, "alice", "bob");
+  const own = await agent(world, alice!, room, "private");
+
+  journal.step("/blabber accept own");
+  const from = own.session.records.length;
+  await own.session.prompt("/blabber accept own", "/blabber accept own");
+  await own.session.record((record) => record.type === "extension_ui_request" && record.method === "notify" && /own/.test(String(record.message)), BOUND_MS, "the accept notice", from);
+  const roster = await bob!.person().roster(new RosterRequest(room), never);
+  assert.equal(String(roster.participants.find((participant) => participant.handle === own.handle)?.accept), "Own", "the roster reports accept own");
+
+  journal.step("bob's direct message, then alice's");
+  const fromBob = await say(world, bob!, room, [own.handle], "bob to alice's private session");
+  assert.equal(fromBob.outlooks.get(own.handle), Outlook.NotAccepting, "bob is told the session does not accept other accounts");
+  const fromAlice = await say(world, alice!, room, [own.handle], "alice to her private session");
+  const request = await world.provider.request(own.session.model, 0, BOUND_MS, "the wake by alice's direct message");
+  assert.ok(holds(request, fromAlice.body), "the provider's request holds alice's message");
+  assert.ok(world.provider.requests(own.session.model).every((entry) => !holds(entry, fromBob.body)), "no request holds bob's message");
+  const seqs = delivered(own.session).map((entry) => entry.seq);
+  assert.ok(seqs.includes(fromAlice.seq) && !seqs.includes(fromBob.seq), "the session was handed alice's message and not bob's");
+  journal.check(`bob's #${fromBob.seq}: outlook NotAccepting, in no batch and no request; alice's #${fromAlice.seq}: in the batch, provider request 1 holds it`);
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+
+async function statusPane(world: World, journal: Journal): Promise<void> {
+  const room = world.unique("pane");
+  const [alice] = await joined(world, room, "alice");
+  journal.step("alice's tab is open in the room; a Pi session of alice's in its terminal interface (tmux of the run)");
+  await world.signedInTab(alice!, `#/room/${room}`);
+  const token = await alice!.issueToken("pane session");
+  const terminal = await world.sessions.terminal("pane", token.secret);
+  await terminal.until((screen) => screen.includes(terminal.model), BOUND_MS, "Pi's interface with its model");
+  await terminal.type(`/blabber enable ${room} as pane`, true);
+  await world.env.request((event) => event.route === "attach" && event.tokenId === token.id && event.status === 200, BOUND_MS, "the terminal session's attach");
+  journal.step("/blabber opens the status pane");
+  await terminal.type("/blabber", true);
+  const screen = await terminal.until((text) => /Roster/.test(text) && /alice\/human\s+person\s+has the room open/.test(text), BOUND_MS, "the roster with alice/human, a person");
+  const row = screen.split("\n").find((line) => line.includes("alice/human"))!;
+  journal.check(`the pane's roster row: ${row.trim()}`);
+  await terminal.key("Escape");
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+
 export const piSessionsScenario: Scenario = { name: "pi-sessions", part: "B", run: piSessions,
   criterion: "A token issued in the dashboard is used by a session; a person's direct message wakes a session and its answer appears in the browser; a token revoked in the dashboard stops its session within one poll; the raw token is refused as a password; three sessions in a room; the rate limit." };
+export const archiveScenario: Scenario = { name: "archive-while-sessions-poll", part: "B", run: archiveWhileSessionsPoll,
+  criterion: "Archive while sessions poll (each stops with the notice that names the archive; their last pulls 403), and a retry of a post that was stored just before it (the dashboard's Retry is answered with the stored post, replayed; shown once)." };
+export const restartScenario: Scenario = { name: "server-restart-with-sessions", part: "B", run: restartWithSessions,
+  criterion: "A server restart with sessions connected: each reports the outage, is polled again by itself after the unit's commands start the server, and is woken by a message posted after (the tabs' part is server-restart-with-tabs)." };
+export const ownAcceptScenario: Scenario = { name: "own-accept-owner-direct-message", part: "B", run: ownAccept,
+  criterion: "A session that accepts own receives its owner's direct message and not another account's." };
+export const statusPaneScenario: Scenario = { name: "status-pane-shows-person", part: "B", run: statusPane,
+  criterion: "The status pane shows a person (the pane of the interface in a terminal, read from the rendered screen: alice/human, person, has the room open)." };
