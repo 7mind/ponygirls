@@ -1163,7 +1163,8 @@
             export HOME=$TMPDIR
             mkdir -p nix/pkg/pi-extensions blabber
             cp -r ${./blabber/contract-suite} blabber/contract-suite
-            chmod -R u+w blabber/contract-suite
+            cp -r ${./blabber/api-shapes} blabber/api-shapes
+            chmod -R u+w blabber/contract-suite blabber/api-shapes
             mkdir -p blabber/contract-suite/node_modules/@ponygirls
             ln -s ${self.packages.${system}.ponygirls-pi-extensions}/node_modules/@ponygirls/blabber-api blabber/contract-suite/node_modules/@ponygirls/blabber-api
             ln -s "$PI_BLABBER_SDK_ROOT/node_modules/@types" blabber/contract-suite/node_modules/@types
