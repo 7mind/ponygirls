@@ -23,8 +23,13 @@ mkfifo -m 0600 /tmp/capture.fifo
 "$(field tcpdump)" -i lo -U -n -s 0 -w /tmp/capture.fifo tcp 2>"$run/logs/tcpdump.log" &
 capture=$!
 
-status=0
-"$util/unshare" --user --map-user="$uid" --map-group="$gid" -- /usr/bin/env -i \
+# The fixture and the driver in a session of their own (no terminal's INT reaches the fixture, which would end every
+# process below it at once), in the background, so that this shell (the PID namespace's first process, which receives
+# only signals it handles) can pass TERM on (run.sh sends TERM for INT too): to the driver's recorded id once it wrote
+# it (the driver ends the environment in order and exits non-zero; the fixture then stops its cluster), before that to
+# the fixture.
+rm -f "$run/pids/driver"
+"$util/setsid" -w "$util/unshare" --user --map-user="$uid" --map-group="$gid" -- /usr/bin/env -i \
   HOME="$run/home" XDG_CONFIG_HOME="$run/home/.config" XDG_CACHE_HOME="$run/home/.cache" XDG_STATE_HOME="$run/home/.local/state" \
   XDG_DATA_HOME="$run/home/.local/share" XDG_RUNTIME_DIR="$run/runtime" TMPDIR=/tmp \
   NIX_REMOTE=daemon NIX_USER_CONF_FILES="$run/home/nix-user.conf" \
@@ -33,9 +38,22 @@ status=0
   PG_PROVIDER="$(field postgres PG_PROVIDER)" PG_CONFIGURATION="$(field postgres PG_CONFIGURATION)" \
   PLAYWRIGHT_BROWSERS_PATH="$(field browsers)" FONTCONFIG_FILE="$(field fonts)" NO_COLOR=1 \
   BLABBER_INTEGRATION_RUN="$run" BLABBER_INTEGRATION_ROOT="$root" \
-  BLABBER_INTEGRATION_NIX="$nix" BLABBER_INTEGRATION_CAPTURE=/tmp/capture.fifo \
+  BLABBER_INTEGRATION_NIX="$nix" BLABBER_INTEGRATION_CAPTURE=/tmp/capture.fifo BLABBER_INTEGRATION_TOOLS="$tools" \
   "$python" "$(field withOwnedPostgres)" \
-  "$(field node)" --experimental-transform-types --no-warnings --import "$here/lib/resolve.mjs" "$here/driver.ts" "$@" || status=$?
+  "$(field node)" --experimental-transform-types --no-warnings --import "$here/lib/resolve.mjs" "$here/driver.ts" "$@" &
+workload=$!
+pass_on() {
+  local driver=""
+  [[ -s "$run/pids/driver" ]] && read -r driver < "$run/pids/driver"
+  kill "-$1" "${driver:-$workload}" 2>/dev/null || true
+}
+trap 'pass_on TERM' TERM
+status=0
+while :; do
+  wait "$workload" && status=0 || status=$?
+  # A trapped signal interrupts wait (status above 128) while the workload still runs.
+  kill -0 "$workload" 2>/dev/null || break
+done
 
 kill -TERM "$capture" 2>/dev/null || true
 wait "$capture" 2>/dev/null || true

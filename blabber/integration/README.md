@@ -73,11 +73,20 @@ The fixture's cluster lives in the namespace's private `/tmp` and is removed wit
   PostgreSQL refuses to run as root.
 - **Processes.** Each process the driver starts is its child; the long-running ones (the server, the proxy) are
   recorded by id in `pids/` and ended by that id (TERM, then KILL after 15 s), the proxy first; the fixture stops its
-  cluster after the driver; `namespace.sh` ends tcpdump by its id. Nothing is found by name or pattern. To end a run
-  that hangs, send KILL to `run.sh`'s process (its id ends the run directory's name; `run.sh` became `unshare`): its
-  `--kill-child` then ends the namespaces and everything in them. TERM or INT to it ends nothing (observed: `unshare
-  --fork` does not pass them on, and the namespace's first process ignores them); `timeout -s KILL` works, `timeout`
-  does not.
+  cluster after the driver; `namespace.sh` ends tcpdump by its id. Nothing is found by name or pattern.
+- **Ending a run.** TERM or INT to `run.sh`'s process (its id ends the run directory's name; Ctrl-C in its terminal)
+  ends the run in order: `run.sh` passes it on as TERM to the namespace's first process (`namespace.sh`, the only
+  child of `unshare`, by the id `/proc/<unshare>/task/<unshare>/children` lists; `unshare --fork` passes no signal on
+  itself, and a background command of a script starts with INT ignored, so INT becomes TERM), which passes it on to the
+  driver's recorded id (`pids/driver`; before the driver wrote it, to the fixture, which then stops its cluster). The
+  driver prints `terminated by SIGTERM: ending the environment`, abandons the scenario in progress, ends the browsers,
+  the Pi sessions, the scripted provider, the proxy and the server in that order (nothing is started after that),
+  prints `environment ended …` and exits 143; the fixture then finds nothing left, stops its cluster and exits with
+  the driver's status, and so do `namespace.sh` and `run.sh`. The fixture and the driver run in a session of their own
+  (`setsid`), so a terminal's INT reaches neither directly (the fixture would end every process below it at once).
+  Observed on 2026-11-28 with `live-socket-heartbeat` in progress: TERM, and INT, to `run.sh` ended the environment
+  0.7 to 1.3 s later, exit 143, `pids/` empty and no process of the run left. KILL to `unshare` (the child of `run.sh`)
+  remains the way to end everything at once (`--kill-child` ends the namespaces).
 - **Environment.** Every shell first unsets each inherited variable whose name holds `TOKEN`, `API_KEY`, `SECRET` or
   `PASSWORD`. `run.sh` creates the run directory with its `home/`, `runtime/` and `tmp/` before anything else; the Nix
   client that builds the tools runs under `env -i` with the run's `HOME`, XDG and `TMPDIR` directories,
