@@ -421,3 +421,28 @@ test("a read that fails on the network is an error the views show as offline; th
     opened.workspace.dispose();
   } finally { await world.close(); }
 });
+
+test("the administrator's switch is taken back by a demotion announced on the socket (rooms), in a room that stays readable", async () => {
+  const world = await openWorld();
+  try {
+    const operator = world.signIn("operator");
+    const alice = world.signIn("alice");
+    await world.join(operator, "shared");
+    await world.join(alice, "shared");
+    await world.join(world.signIn("bob"), "shared");
+    await world.say(alice, "shared", "room words");
+    await world.say(alice, "shared", "alice to bob only", ["bob/human"]);
+    const opened = await open(world, operator);
+    await live(opened);
+    opened.workspace.openRoom("shared", null);
+    opened.workspace.setOthersDirect(true);
+    await until(() => bodies(opened.workspace.snapshot()).includes("alice to bob only"), "with the switch");
+    world.service.changeAccount("operator", "demote");
+    await settleAll(world);
+    await until(() => !opened.workspace.snapshot().othersDirect, "the switch off after the rooms frame");
+    assert.ok(!bodies(opened.workspace.snapshot()).includes("alice to bob only"), "discarded");
+    assert.ok(bodies(opened.workspace.snapshot()).includes("room words"), "the room stays readable: the operator is a member");
+    assert.equal(opened.workspace.snapshot().room!.access, "readable");
+    opened.workspace.dispose();
+  } finally { await world.close(); }
+});
