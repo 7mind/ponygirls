@@ -15,6 +15,7 @@ export async function scene(world: World, account: string | null, hash: string, 
   // Every case starts with the page's origin passing the socket through, whatever an earlier case left.
   world.liveDown = false;
   world.dropPongs = false;
+  world.dropRooms = false;
   world.releaseLive();
   world.releaseAccounts();
   world.fullAccounts = false;

@@ -205,12 +205,11 @@ function SignedIn({ workspace, previous, route, replace, now }: { workspace: Wor
   // An administrator's "All rooms" (1k): one state of the page, never stored.
   const [allRooms, setAllRooms] = useState(false);
   // The dialog of one moderation act, frozen at its opening (room, participant). It belongs to the room it was opened in
-  // and to the actor (this workspace); it ends when the page shows another room, when the room leaves the page (its acts
-  // end, P1), and, for an act that needs the administrator's role, when the identity says the role is gone.
+  // and to the actor (this workspace); it ends when the page shows another room and when the room leaves the page (its
+  // acts end, P1). Whether the actor may act is the server's to decide when the act is sent: a refusal stays shown in it.
   const [moderating, setModerating] = useState<{ act: ModerationAct; instance: number; losses: number } | null>(null);
   const openAct = (act: ModerationAct) => setModerating({ act, instance: ++instances.current, losses: snapshot.participation.losses.get(act.room) ?? 0 });
-  const actEnded = moderating !== null && (moderating.act.room !== room || (snapshot.participation.losses.get(moderating.act.room) ?? 0) !== moderating.losses
-    || (moderating.act.admin && !identity.admin));
+  const actEnded = moderating !== null && (moderating.act.room !== room || (snapshot.participation.losses.get(moderating.act.room) ?? 0) !== moderating.losses);
   useEffect(() => { if (actEnded) setModerating(null); }, [actEnded]);
   const runAct = (act: ModerationAct) => act.kind === "remove" ? workspace.detach(act.room, act.handle) : workspace.archive(act.room, act.kind === "archive");
   // Whether the account is a member of a room, as the last list that named it said: an administrator's page waits for
@@ -241,7 +240,7 @@ function SignedIn({ workspace, previous, route, replace, now }: { workspace: Wor
         : { kind: "sent", outlook: outlookLine(outgoing.state.result, outgoing.send.to.length > 0, identity.userId) },
     }));
     const outlooks = new Map(part.outgoing.flatMap((outgoing) => outgoing.state.kind === "sent" ? [[outgoing.state.result.seq, outlookLine(outgoing.state.result, outgoing.send.to.length > 0, identity.userId)] as const] : []));
-    const unarchive = identity.admin ? () => openAct({ kind: "unarchive", room: id, admin: true }) : null;
+    const unarchive = identity.admin ? () => openAct({ kind: "unarchive", room: id }) : null;
     const composer = view.access !== "readable" || entry === null ? null
       : archived ? <ComposerReplaced kind="archived" join={() => openJoin(id)} unarchive={unarchive} />
       : !joined ? <ComposerReplaced kind="join" join={() => openJoin(id)} unarchive={null} />
@@ -252,12 +251,12 @@ function SignedIn({ workspace, previous, route, replace, now }: { workspace: Wor
           }} />;
     // The roster offers Remove for the account's own participants, and for any participant to an administrator (9.7).
     const remove = (participant: Participant) => participant.owner === identity.userId || identity.admin
-      ? () => openAct({ kind: "remove", room: id, handle: participant.handle, agent: participant.kind === ParticipantKind.Agent, admin: participant.owner !== identity.userId })
+      ? () => openAct({ kind: "remove", room: id, handle: participant.handle, agent: participant.kind === ParticipantKind.Agent })
       : null;
     const admin: AdminView | null = identity.admin ? {
       member: member === true, switchOn: snapshot.othersDirect, toggle: () => workspace.setOthersDirect(!snapshot.othersDirect),
       refused: snapshot.switchRefused, dismissRefused: () => workspace.dismissSwitchRefusal(),
-      archive: () => openAct({ kind: "archive", room: id, admin: true }), unarchive: () => openAct({ kind: "unarchive", room: id, admin: true }),
+      archive: () => openAct({ kind: "archive", room: id }), unarchive: () => openAct({ kind: "unarchive", room: id }),
     } : null;
     page = <main className="bb-room-main" id="main" tabIndex={-1}>
       <RoomPage view={view} entry={entry} rooms={snapshot.rooms.value} account={identity.userId} bar={bar} stale={offline} now={now}
@@ -286,10 +285,11 @@ function SignedIn({ workspace, previous, route, replace, now }: { workspace: Wor
     {page}
     {joining !== null && !dialogLost && <JoinDialog key={joining.instance} room={joining.room} limits={identity.limits} join={join} now={now}
       close={() => { const instance = joining.instance; setJoining((current) => current !== null && current.instance === instance ? null : current); }} />}
-    {moderating !== null && !actEnded && <ModerationDialog key={moderating.instance} act={moderating.act} run={runAct} now={now}
+    {moderating !== null && !actEnded && <ModerationDialog key={`act:${moderating.instance}`} act={moderating.act} run={runAct} now={now}
       close={() => { const instance = moderating.instance; setModerating((current) => current !== null && current.instance === instance ? null : current); }} />}
     {/* A new node at every reduction of authority: the shared module has no unmount of its own; it ends the area of an
         outlet that left the document (its reads aborted, nothing it rendered kept) and mounts a new one afresh. */}
-    <div key={snapshot.authority} data-account-outlet="" data-account-user-id={identity.userId} hidden />
+    {/* Keys of one list: the outlet's never equals a dialog's. */}
+    <div key={`account-outlet:${snapshot.authority}`} data-account-outlet="" data-account-user-id={identity.userId} hidden />
   </>;
 }

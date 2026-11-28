@@ -14,11 +14,10 @@ import { noAnswerWords, refusalMessage } from "./words.ts";
 export const OTHERS_SWITCH = "Show direct messages of others";
 
 /** One moderation act, as the person chose it: who and where are fixed when the dialog opens. `agent`: the participant
- * is an agent session (else a person). `admin`: the act needs the administrator's role (archive, unarchive, removing
- * another account's participant); an act on the account's own participants does not. */
+ * is an agent session (else a person). Whether the actor may is the server's to decide when the act is sent. */
 export type ModerationAct =
-  | { readonly kind: "remove"; readonly room: string; readonly handle: string; readonly agent: boolean; readonly admin: boolean }
-  | { readonly kind: "archive" | "unarchive"; readonly room: string; readonly admin: true };
+  | { readonly kind: "remove"; readonly room: string; readonly handle: string; readonly agent: boolean }
+  | { readonly kind: "archive" | "unarchive"; readonly room: string };
 
 /** The switch of a banner: a checkbox with the switch's look (shared `.switch`). */
 function OthersSwitch({ on, toggle }: { on: boolean; toggle(): void }) {

@@ -32,6 +32,7 @@ import { openHttpBridge, type HttpBridge } from "../../contract-suite/src/memory
 import { ManualScheduler, TEST_EPOCH_MS } from "../../contract-suite/src/memory/clock.ts";
 import { actorOf, type MemoryBlabber } from "../../contract-suite/src/memory/service.ts";
 import { contractService, memoryProfile } from "../../contract-suite/src/memory/world.ts";
+import type { OthersDirectPolicy } from "../../contract-suite/src/client.ts";
 import { encodeFrame, FrameReader, OPCODE, type WireFrame } from "../../contract-suite/src/websocket.ts";
 
 /** The page's policy and headers, as `blabber.http.WebRoot` sends them (asserted against the server in its own suite). */
@@ -93,6 +94,9 @@ export interface World {
   pings: Ping[];
   /** While set, the server's pongs to the pages' pings are dropped on the way (a pong that does not come). */
   dropPongs: boolean;
+  /** While set, the server's `rooms` frames are dropped on the way: a change of role that reaches the page only by an
+   * answer (a refusal, an identity read), not by the socket. */
+  dropRooms: boolean;
   /**
    * A probe of `page`'s heartbeat on its socket open now: `answered(at)` resolves with the first ping the page sent on
    * that socket after the probe was taken, at `at` on its clock or later (the ping of the step under test), once the
@@ -297,7 +301,7 @@ class Connection {
   }
 
   /** A frame of the server; `false`: not passed to the page. */
-  fromServer(frame: WireFrame, frames: Frame[], dropPongs: boolean): boolean {
+  fromServer(frame: WireFrame, frames: Frame[], dropPongs: boolean, dropRooms: boolean): boolean {
     let pass = true;
     if (frame.opcode === OPCODE.ping) this.serverPings++;
     if (frame.opcode === OPCODE.pong) {
@@ -308,6 +312,7 @@ class Connection {
     if (frame.opcode === OPCODE.text) {
       const text = JSON.parse(frame.payload.toString("utf8")) as { kind: string; room: string | null; nonce: string | null; clientTs: number | null };
       if (text.kind === "pong" && text.nonce !== null) { this.unanswered.delete(text.nonce); pass = !dropPongs; }
+      if (text.kind === "rooms") pass = !dropRooms;
       frames.push({ kind: text.kind, room: text.room, nonce: text.nonce, clientTs: text.clientTs, dropped: !pass });
       if (pass) this.toBrowserTexts.push(frame.payload.toString("utf8"));
     }
@@ -347,7 +352,7 @@ class Connection {
  * through a `Connection`. `host`: the `Host` the bridge is to see (the page's origin may use another name for the
  * loopback). */
 function forwardUpgrade(bridge: HttpBridge, request: IncomingMessage, socket: Duplex, head: Buffer, host: string,
-  world: { frames: Frame[]; pings: Ping[]; dropPongs: boolean; notify(): void }, connections: Set<Connection>, ended: Set<Connection>): void {
+  world: { frames: Frame[]; pings: Ping[]; dropPongs: boolean; dropRooms: boolean; notify(): void }, connections: Set<Connection>, ended: Set<Connection>): void {
   const target = new URL(bridge.origin);
   const fromServer = new FrameReader(Number.MAX_SAFE_INTEGER);
   const fromBrowser = new FrameReader(Number.MAX_SAFE_INTEGER);
@@ -361,7 +366,7 @@ function forwardUpgrade(bridge: HttpBridge, request: IncomingMessage, socket: Du
     upstream.write(lines.join("\r\n") + "\r\n\r\n");
     const toServer = (chunk: Buffer) => { for (const read of fromBrowser.push(chunk)) if (read.kind === "frame") connection.fromBrowser(read.frame, world.pings); };
     const toBrowser = (chunk: Buffer) => {
-      for (const read of fromServer.push(chunk)) if (read.kind === "frame" && connection.fromServer(read.frame, world.frames, world.dropPongs)) socket.write(encodeFrame(read.frame, false));
+      for (const read of fromServer.push(chunk)) if (read.kind === "frame" && connection.fromServer(read.frame, world.frames, world.dropPongs, world.dropRooms)) socket.write(encodeFrame(read.frame, false));
     };
     upstream.on("data", (chunk: Buffer) => {
       if (switched) { toBrowser(chunk); return; }
@@ -386,7 +391,10 @@ function forwardUpgrade(bridge: HttpBridge, request: IncomingMessage, socket: Du
 /** A plain-HTTP name for the loopback that is no loopback name: a page served there is not a secure context. */
 export const INSECURE_HOST = "blabber.test";
 
-export async function openWorld(): Promise<World> {
+export function openWorld(): Promise<World> { return openWorldWith("allowed"); }
+
+/** A world whose service allows an administrator's `othersDirect` or refuses it (`administrators.othersDirect`, P10). */
+export async function openWorldWith(othersDirect: OthersDirectPolicy): Promise<World> {
   const dist = process.env.BLABBER_WEB_DIST;
   if (dist === undefined || !dist.startsWith("/")) throw new Error("BLABBER_WEB_DIST must name the built page (an absolute path)");
   if (process.env.PLAYWRIGHT_BROWSERS_PATH === undefined) throw new Error("provisioned browsers required (PLAYWRIGHT_BROWSERS_PATH); no downloads");
@@ -395,7 +403,7 @@ export async function openWorld(): Promise<World> {
   /** The browser sessions the account plane knows, by secret: their account. */
   const sessions = new Map<string, string>();
   const limits = PRODUCTION_LIMITS;
-  const service = contractService(scheduler, { ...memoryProfile("allowed"), limits });
+  const service = contractService(scheduler, { ...memoryProfile(othersDirect), limits });
   let bridge: HttpBridge | null = null;
   const requests: string[] = [];
   const state = { liveDown: false, liveHeld: false };
@@ -410,7 +418,7 @@ export async function openWorld(): Promise<World> {
     });
   };
   const heard = new Set<() => void>();
-  const traffic = { frames: [] as Frame[], pings: [] as Ping[], dropPongs: false, notify: () => { for (const listener of [...heard]) listener(); } };
+  const traffic = { frames: [] as Frame[], pings: [] as Ping[], dropPongs: false, dropRooms: false, notify: () => { for (const listener of [...heard]) listener(); } };
   const connections = new Set<Connection>();
   /** Connections that ended, kept so that a page's socket can still be matched to its end. */
   const ended = new Set<Connection>();
@@ -522,6 +530,8 @@ export async function openWorld(): Promise<World> {
     },
     get dropPongs() { return traffic.dropPongs; },
     set dropPongs(value: boolean) { traffic.dropPongs = value; },
+    get dropRooms() { return traffic.dropRooms; },
+    set dropRooms(value: boolean) { traffic.dropRooms = value; },
     get fullAccounts() { return accountHolds.full; },
     set fullAccounts(value: boolean) { accountHolds.full = value; },
     holdAccount(path) { accountHolds.holding.add(path); },
