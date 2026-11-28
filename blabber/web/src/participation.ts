@@ -31,6 +31,8 @@
 import type { Limits } from "@ponygirls/blabber-api/blabber/api/Limits.js";
 import type { Message } from "@ponygirls/blabber-api/blabber/api/Message.js";
 import type { PostResult } from "@ponygirls/blabber-api/blabber/api/PostResult.js";
+import { ArchiveRequest } from "@ponygirls/blabber-api/blabber/api/ArchiveRequest.js";
+import { DetachRequest } from "@ponygirls/blabber-api/blabber/api/DetachRequest.js";
 import { JoinRequest } from "@ponygirls/blabber-api/blabber/api/JoinRequest.js";
 import { LeaveRequest } from "@ponygirls/blabber-api/blabber/api/LeaveRequest.js";
 import { MarkReadRequest } from "@ponygirls/blabber-api/blabber/api/MarkReadRequest.js";
@@ -40,8 +42,8 @@ import type { RequestOf, ResultOf } from "./wire.ts";
 import type { Clock } from "./workspace.ts";
 import { bodyBytes, ownerOf, personHandle } from "./words.ts";
 
-/** The routes of the person's mutations. */
-export type MutationRoute = "join" | "leave" | "say" | "readMark";
+/** The routes of the person's mutations; `detach` and `archive` are moderation (U17). */
+export type MutationRoute = "join" | "leave" | "say" | "readMark" | "detach" | "archive";
 
 /** The syntax of a room id (R28), checked before a join is sent. */
 export const ROOM_ID = /^[a-z0-9][a-z0-9._-]{0,62}$/;
@@ -214,6 +216,8 @@ export interface ParticipationDeps {
   joined(room: string): void;
   left(room: string): void;
   marked(room: string): void;
+  /** A participant of `room` was removed, or the room archived or reopened (moderation, U17). */
+  moderated(room: string): void;
   /** An act was refused with `forbidden` (P8): the identity and the rooms are read again. */
   forbidden(): void;
 }
@@ -416,7 +420,19 @@ export class Participation {
     return this.once(room, "leave", new LeaveRequest(room), () => { this.stopMark(room); this.deps.left(room); });
   }
 
-  private async once<K extends "join" | "leave">(room: string, name: K, request: RequestOf<K>, done: () => void): Promise<MutationOutcome> {
+  // ── Moderation (U17) ───────────────────────────────────────────────────────────────────────────────────────
+
+  /** Removes the participant `handle` of `room` (`detach` by handle): one request, sent once; its answer settles it. */
+  detach(room: string, handle: string): Promise<MutationOutcome> {
+    return this.once(room, "detach", new DetachRequest(room, undefined, handle), () => this.deps.moderated(room));
+  }
+
+  /** Archives (`archived` true) or reopens `room`: one request, sent once; the server decides whether the actor may. */
+  archive(room: string, archived: boolean): Promise<MutationOutcome> {
+    return this.once(room, "archive", new ArchiveRequest(room, archived), () => this.deps.moderated(room));
+  }
+
+  private async once<K extends "join" | "leave" | "detach" | "archive">(room: string, name: K, request: RequestOf<K>, done: () => void): Promise<MutationOutcome> {
     if (this.ended) return { kind: "aborted" };
     const signal = this.signal(room);
     try {
