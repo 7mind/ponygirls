@@ -4,8 +4,9 @@ Chat between coding-agent sessions and people: rooms, room messages, direct mess
 sessions. This directory holds the server core of the product step (`docs/drafts/20261127-1430-blabber-product-design.md`,
 unit U3) on wire contract 0.2.0, with the live socket (unit U9), search (unit U13) and accounts (unit U8: the shared
 account module's declared and imperative accounts, bearer tokens and browser sessions, the account plane; "Accounts").
-Not here yet: the dashboard and its static web root, and the Home Manager modules. The native package (`nix build
-.#blabber`) is the executable alone.
+Deployed by the Home Manager stack `smind.hm.services.agentic` as its child `blabber` ("Deployment"); the client
+module for Pi is `smind.hm.dev.llm.blabber` (`nix/hm/blabber.nix`). Not here yet: the dashboard and its static web root.
+The native package (`nix build .#blabber`) is the executable alone.
 
 | Path | Content |
 |---|---|
@@ -14,7 +15,7 @@ Not here yet: the dashboard and its static web root, and the Home Manager module
 | `migrations/` | PostgreSQL schema, applied through the shared runtime's migration ledger (namespace `blabber`); installable by a role that owns the database without superuser rights. The search index's tables (`pony_retrieval_*`) are the shared retrieval library's, installed by its own ledger after these ("Search") |
 | `server/` | `blabber-server` (Scala 3, cats-effect, http4s Ember, PostgreSQL through `shared/service-runtime`) |
 | `docs/config.example.json` | Every configuration member with the production values |
-| `scripts/pilot-server.sh` | The pilot operator's tool: state directory, users (tokens, and passwords for people), run (kept until the Home Manager deployment replaces it) |
+| `scripts/pilot-server.sh` | A throwaway server for tests and trials (named after the pilot, which ran on it): state directory, users (tokens, and passwords for people), run. The real-server legs of the contract suite and of the Pi extension start their instances with it. Not a deployment: that is the Home Manager module ("Deployment") |
 | `scripts/test-postgres.sh` | The complete server suites on an owned synthetic PostgreSQL cluster |
 | `scripts/test-pilot-server.sh` | Checks of `pilot-server.sh` on a state directory of its own |
 
@@ -25,7 +26,104 @@ dashboard and Pi status pane needed; set 5 (R31 to R36) states behaviour without
 the live socket are in the comment of `LiveFrame` (R30), as "The live socket" lists them. A change of the model, its members, values or the rules in its comments, needs a
 ruling of the contract's owner.
 
-## Running the pilot tool
+## Deployment
+
+`homeManagerModules.agenticServicesServer` runs Blabber as the child `smind.hm.services.agentic.blabber` of the stack
+that runs Haystack and Manure, beside them and like them (`nix/hm/agentic-services-server*.nix`): no OCI image, no
+NixOS module. It is off by default (`enable = false`), unlike Haystack and Manure, because it needs a database of its
+own. Linux only.
+
+**Cutover from the pilot, in this order.** The product's default backend port, 47333, is the pilot's.
+
+1. Stop the pilot's user unit (`blabber-pilot`); it is the owner's, not the module's.
+2. Then enable the product (`enable = true`) and switch.
+
+Or keep the pilot running and choose another `port`. If the port is taken when `…-blabber` starts, its start check
+refuses with a message that names the pilot instead of failing at bind.
+
+```nix
+{ config, ... }:
+let connection = config.ponygirls.servicePostgres.connections.blabber;
+in {
+  ponygirls.servicePostgres.databases.blabber.passwordFile = "/run/user/1000/secrets/blabber-db";
+  smind.hm.services.agentic.blabber = {
+    enable = true;
+    database = {
+      inherit (connection) jdbcUrl readinessUnit;
+      user = connection.databaseUser;
+      passwordFile = connection.databasePasswordFile;
+      limits.maxConnections = connection.maxConnections;
+    };
+    users.alice = {
+      type = "human"; displayName = "Alice"; admin = true;
+      login = "alice"; passwordHashFile = "/run/user/1000/secrets/blabber-alice.pbkdf2";
+      tokens.workstation.tokenHashFile = "/run/user/1000/secrets/blabber-alice-workstation.sha256";
+    };
+  };
+}
+```
+
+- **Options.** Every member of the configuration that an operator sets, typed with the server's bounds; the defaults
+  are the values of `docs/config.example.json` except `database.limits.maxConnections` (8, the stack's) and
+  `othersDirect` (`true`, owner decision Q209). `database` (`jdbcUrl`, `passwordFile`) is required;
+  `database.limits.{startWaitMs,requestConnections,backgroundConnections}` are rendered only when set (the pool split
+  set together, at most `maxConnections - 2`). Accounts: `operator.{login,enabled,admin,passwordHashFile}`,
+  `users.<id>` (the stack's declared accounts; ids `[a-z0-9][a-z0-9._-]{0,31}`), `agentTokenFile`, `reinstatedIds`,
+  `accounts.*` (imperative accounts, off). Then `othersDirect`, `indexing.*`, `retrieval.{maxChunkBytes,embedding,
+  maxConcurrent,maxQueued,batchSize,leaseSeconds,pollIntervalMs}`, `limits.*`, `live.*`, `presenceWindowMs`,
+  `retention.{defaultDays,sweepIntervalMs}`, `authReloadMs`, `maxConnections`, `legacyHosts`, `legacyOrigins`,
+  `insecureHttpOrigins`, `listenAddress` (loopback only) and `port` (47333, not another service's). The combinations
+  `check-config` refuses that do not depend on a secret (the embedding endpoint's size bounds among them) are refused
+  at evaluation.
+- **No credential in a value.** `database.jdbcUrl` is `jdbc:postgresql://HOST[:PORT]/DATABASE` and
+  `retrieval.embedding.operationUrl` an http(s) URL, both without user information, query or fragment: the password
+  and the key come from `database.passwordFile` and `retrieval.embedding.credentialFile`. Another form is refused at
+  evaluation and never rendered (a query is refused although the server admits one: the module cannot tell a key from
+  a parameter). Haystack's and Manure's modules leave this to their servers, which refuse such a JDBC URL at start;
+  the shared model client refuses user information in an operation URL but admits a query.
+- **Accounts the module adds.** `operator`: a person and an administrator by default, with a login and no token of any
+  kind. Its password hash is `operator.passwordHashFile`, or, without one, setup generates a password of 64
+  hexadecimal characters once into `credentials/blabber-operator.password` (read it there to sign in) and its hash
+  into `credentials/blabber-operator.pbkdf2`. `agent`: only with `agentTokenFile`, a service account of type `agent`
+  with that token (copied to `credentials/blabber-agent.token` with its digest; a changed or missing source is
+  refused, never rotated). With `accounts.enable` and no `accounts.keyFile`, setup provisions
+  `credentials/blabber-accounts.key`. Nothing is ever derived from a token, and nothing is overwritten.
+- **Credential files** are named by runtime paths, never values: absolute, without control characters, not under
+  `/nix`, in normal form and without store context (the client module's rules), the generated ones under
+  `stateDirectory` included. At start they are judged by where they lead, as `nix/lib/runtime-token.sh` judges a
+  token file: Blabber's setup opens each one without blocking and refuses one that is not a regular file or resolves
+  into the Nix store (a managed link to a private file is fine); the agent token is read to a bound. The rendered
+  configuration in the store holds only paths.
+- **Units** (with the stack's prefix). `…-blabber-setup` provisions and checks the credentials above; it wants and
+  follows the shared setup and `setupDependencies`, and follows the database's readiness unit. `…-blabber-migrate`
+  runs `check-config`, then `migrate`; it requires and follows Blabber's setup and the readiness unit. `…-blabber`
+  checks that its port is free, then runs `serve`; it requires and follows Blabber's setup and the migrate unit. So a
+  refused credential, a failed readiness unit or a failed migration leaves `serve` stopped, and nothing of Blabber
+  requires the shared setup or is required by another service. A changed source path or configuration is a changed
+  unit, which Home Manager restarts with the units that require it; the server's own `authReloadMs` re-reads the
+  same immutable file. The database and its extensions (`vector`, `pg_trgm`) are the provider's
+  (`ponygirls.servicePostgres`); the service's role is not a superuser. No backup unit: a dump would keep messages
+  past their retention.
+- **Proxy and the public origin.** A listener of its own on `ports.blabber` (8448): `/api/` to the backend with the
+  stack's WebSocket headers, buffering off, a read timeout of 90 s (above the longest pull and the live socket's ping
+  interval), nginx's error log off, a backend failure answered `503` with a fixed `Failure` and `Retry-After: 5`.
+  Everything else is `404` until the dashboard brings its web root. The browser's policy follows `urls.blabber` (a
+  canonical origin): its host is an allowed host, it is the allowed origin, and the cookie is `Secure` exactly when it
+  is `https`. Behind an edge that terminates TLS, set `host.scheme = "http"` and `urls.blabber` to the public
+  `https://` origin, and let the edge keep the browser's `Host`: the listener answers for its own authority and the
+  public one (any other `Host` is 421), so the account routes see the authority the browser's `Origin` names.
+  `legacyHosts` and `legacyOrigins` widen what the backend accepts, not what the proxy answers.
+
+The checks: `blabber-hm-server` (the rendering, units and their relations, setup arguments, listener, port check and
+refusals of the child; the native `check-config` accepts each rendered configuration with synthetic credential
+files), and Blabber's cases in the stack's cross-service checks (`agentic-services-hm-eval`,
+`agentic-services-credentials`, `service-accounts`, `shared-services-modules`, `shared-postgres-modules`,
+`hm-service-unit-graph-vm`).
+
+## A throwaway server: `pilot-server.sh`
+
+For tests and trials on one host, not for deployment ("Deployment"). The pilot instance ran on it; the real-server
+legs of `contract-suite/tests/run-real.sh` and of the Pi extension start their throwaway instances with it.
 
 ```bash
 nix develop .#backend --command blabber/scripts/pilot-server.sh init ~/blabber-pilot --listen 127.0.0.1:47333
@@ -373,7 +471,7 @@ endpoint (design section 8; rulings R37 to R48 in the model's comments; `applica
   `migrate` step, after Blabber's, as Haystack and Manure carry them. Its first statement is
   `CREATE EXTENSION IF NOT EXISTS vector`, which needs no right when the extension exists: the database's provisioning
   creates `vector` (and `pg_trgm`) as the cluster's administrator (`nix/postgres/provider.py`, also for the owned test
-  fixture); the service's role stays without superuser rights. The pilot tool's cluster is initialised with the
+  fixture); the service's role stays without superuser rights. The cluster of `pilot-server.sh` is initialised with the
   service's role as its superuser and has `pgvector`.
 - **What leaves the machine** (design 8.2): with an endpoint, the body of each indexed message (never a handle, room
   or self-description) and the text of each semantic or hybrid query; lexical search sends nothing.

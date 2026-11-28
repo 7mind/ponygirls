@@ -1359,6 +1359,7 @@
           haystack-native = import ./nix/tests/haystack-native.nix { inherit pkgs; haystackPackage = self.packages.${system}.haystack; };
           blabber = self.packages.${system}.blabber;
           blabber-native = import ./nix/tests/blabber-native.nix { inherit pkgs; blabberPackage = self.packages.${system}.blabber; };
+          blabber-hm-server = import ./nix/tests/blabber-hm-server.nix { inherit pkgs; blabberPackage = self.packages.${system}.blabber; };
           chronicle-operations-example = import ./nix/tests/chronicle-operations-example.nix { inherit pkgs nixpkgs inputs; ponygirls = self; };
           readme-hm-server = import ./nix/tests/readme-hm-server.nix { inherit pkgs inputs; ponygirls = self; };
           shared-services-modules = import ./nix/tests/shared-services-modules.nix { inherit pkgs nixpkgs inputs; };
@@ -1485,8 +1486,8 @@
                 manure-posix-acceptance manure-nixos-eval manure-hm-eval shared-jvm account-web-browser;
             };
             blabber = {
-              inherit (checks) blabber blabber-jvm blabber-native blabber-contract-suite blabber-hm-eval ponygirls-blabber shared-jvm
-                account-web-browser;
+              inherit (checks) blabber blabber-jvm blabber-native blabber-contract-suite blabber-hm-eval blabber-hm-server ponygirls-blabber
+                shared-jvm account-web-browser;
             };
             crossService = {
               inherit (checks) shared-services-modules service-accounts service-cli-hm shared-postgres shared-postgres-modules
