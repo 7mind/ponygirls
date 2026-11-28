@@ -118,7 +118,7 @@ async function disabledAccount(world: World, journal: Journal): Promise<void> {
   assert.equal((await failureOf(hana.device.person().whoami(never))).status, 401, "the browser session is refused");
   assert.equal((await failureOf(session.client.pull(new PullRequest(room, session.key, 0, 10, 0, Activity.Idle), never))).status, 401, "the token's pull is refused");
   await signInThroughPage(tab.page, "hana", hana.password);
-  await loginCard(tab.page).getByRole("alert").waitFor();
+  await loginCard(tab.page).getByRole("alert").filter({ hasText: "Invalid username or password." }).waitFor();
   assert.equal(await userButton(tab.page, "hana").count(), 0, "the sign-in is refused");
   journal.check("session 401, token 401, sign-in refused");
 
@@ -171,6 +171,8 @@ async function restart(world: World, journal: Journal): Promise<void> {
   await indicator(page).and(page.locator('[data-state="connected"]')).waitFor();
   const before = await bob.person().say(new SayRequest(room, [], world.body("before the restart"), undefined, requestId()), never);
   await message(page, before.seq).waitFor();
+  // A mark of this document: a reload would lose it.
+  await page.evaluate(() => { document.documentElement.dataset.integrationMark = "before the restart"; });
 
   journal.step("the server is stopped (TERM to its recorded process)");
   const code = await world.env.stopServer();
@@ -186,6 +188,7 @@ async function restart(world: World, journal: Journal): Promise<void> {
   await world.env.startServer();
   await indicator(page).and(page.locator('[data-state="connected"]')).waitFor({ timeout: RECONNECT_BOUND_MS });
   assert.equal(await loginCard(page).count(), 0, "the tab is still signed in");
+  assert.equal(await page.evaluate(() => document.documentElement.dataset.integrationMark ?? null), "before the restart", "the same document: no reload");
   const after = await bob.person().say(new SayRequest(room, [], world.body("after the restart"), undefined, requestId()), never);
   await message(page, after.seq).waitFor();
   await message(page, before.seq).waitFor();
