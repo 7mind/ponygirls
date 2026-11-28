@@ -28,6 +28,9 @@ let
   # Web assets the JVM HTTP suites serve from MANURE_SOURCE_ROOT.
   # The shared in-memory imperative-account store, reused by Manure's test dummy (sbt test->test dependency).
   manureSharedTestFixtures = [ "shared/service-auth/src/test/scala/ponygirls/auth/MemoryImperativeUsers.scala" ];
+  # The shared in-memory account store, which Blabber's HTTP suites run the account layer on (sbt test->test dependency).
+  blabberSharedTestFixtures = [ "shared/service-auth/src/test/scala/ponygirls/auth/MemoryImperativeUsers.scala"
+    "shared/service-auth/src/test/scala/ponygirls/auth/MemoryAccountStorage.scala" ];
   manureServedAssets = [ "manure/web/dashboard/index.html" "manure/web/dashboard/favicon.svg" "manure/web/dashboard/current"
     "manure/web/unlock" "manure/web/viewer/index.html" "manure/web/viewer/styles.css" ];
   runtime = common ++ shared ++ [ "chronicle/generated/scala" "chronicle/server/src/main" "chronicle/migrations" ];
@@ -85,7 +88,7 @@ in {
     "manure/scripts/target-suite.py" "manure/scripts/run-owned-target.sh" "manure/scripts/acceptance-tools-x86_64-linux.json"
     "manure/pyproject.toml" "shared/account-web" "shared/ui-web" ]);
   # ConfigSuite reads the example configuration; the runner takes its database from the owned fixture only.
-  blabberJvmTests = backendSource "blabber-jvm-tests-source" (common ++ shared ++ [ "blabber/generated/scala"
+  blabberJvmTests = backendSource "blabber-jvm-tests-source" (common ++ shared ++ blabberSharedTestFixtures ++ [ "blabber/generated/scala"
     "blabber/server/src" "blabber/migrations" "blabber/docs/config.example.json" "blabber/scripts/test-postgres.sh"
     "scripts/junit-gate.py" ]);
   # The native executable: the server's main sources, its generated contract code and the migrations it embeds.

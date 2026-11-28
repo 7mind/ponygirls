@@ -3,7 +3,7 @@ package blabber.http
 import blabber.api
 import blabber.application.{CommitListener, LiveReads, PersonPresence, TimeSource}
 import cats.effect.std.Mutex
-import blabber.domain.{Caller, LiveLimits, Syntax}
+import blabber.domain.{Caller, Fault, FaultCode, LiveLimits, Syntax}
 import cats.effect.{Deferred, IO, Ref, Resource}
 import cats.syntax.all.*
 import fs2.Stream
@@ -32,16 +32,21 @@ final class LiveCommits private (state: Ref[IO, LiveCommits.State]) extends Comm
   /** Waits for announced rooms and takes all of them. */
   private[http] def take: IO[Map[String, Int]] = Deferred[IO, Unit].flatMap { wake =>
     state.modify { s =>
-      if (s.rooms.nonEmpty) (State(Map.empty, None, taken = true), IO.pure(s.rooms))
-      else (s.copy(waiting = Some(wake), taken = false), wake.get *> take)
+      if (s.rooms.nonEmpty) (State(Map.empty, None, taken = true, s.settling), IO.pure(s.rooms))
+      else (s.copy(waiting = Some(wake), taken = false, settling = Nil), s.settling.traverse_(_.complete(())) *> wake.get *> take)
     }.flatten
   }
-  /** Nothing waits to be offered to the sockets, and what was taken last has been offered. */
-  def settled: IO[Boolean] = state.get.map(s => s.rooms.isEmpty && !s.taken)
+  /** Completes once nothing waits to be offered to the sockets and what was taken last has been offered: at once, or
+    * when the hub next finds nothing to take. */
+  def whenSettled: IO[Unit] = Deferred[IO, Unit].flatMap { done =>
+    state.modify(s => if (s.settled) (s, IO.unit) else (s.copy(settling = done :: s.settling), done.get)).flatten
+  }
 }
 object LiveCommits {
-  private final case class State(rooms: Map[String, Int], waiting: Option[Deferred[IO, Unit]], taken: Boolean)
-  def create: IO[LiveCommits] = Ref.of[IO, State](State(Map.empty, None, taken = false)).map(new LiveCommits(_))
+  private final case class State(rooms: Map[String, Int], waiting: Option[Deferred[IO, Unit]], taken: Boolean, settling: List[Deferred[IO, Unit]]) {
+    def settled: Boolean = rooms.isEmpty && !taken
+  }
+  def create: IO[LiveCommits] = Ref.of[IO, State](State(Map.empty, None, taken = false, settling = Nil)).map(new LiveCommits(_))
 }
 
 /** The live sockets of this process (design 7.2; one replica). A commit is offered to the sockets that may be concerned
@@ -52,7 +57,6 @@ object LiveCommits {
   * Correctness never depends on the hub: a client that misses a frame catches up with `history` and `rooms`. */
 final class LiveHub private (
   reads: LiveReads,
-  sessions: LiveSessions,
   presence: PersonPresence,
   commits: LiveCommits,
   limits: LiveLimits,
@@ -67,11 +71,12 @@ final class LiveHub private (
   import LiveHub.*
 
   /** A socket of `caller`'s browser session, open while the resource is; empty when the account or the session already
-    * holds as many sockets as the limits allow. However the socket ends, its report ends with it: closed by the client
+    * holds as many sockets as the limits allow. `standing`: the session's standing now, as the account system reads it
+    * again for the credential the socket was opened with; empty once it no longer authenticates, a failure an outage. However the socket ends, its report ends with it: closed by the client
     * or by the server (with any close code: signed out, heartbeat missed, an invalid, unsupported or too large frame,
     * try again later), its session ended, its request cancelled; the hub's own end withdraws what is left. */
-  def register(caller: Caller): Resource[IO, Option[LiveSocket]] = Resource.make(
-    ids.getAndUpdate(_ + 1).flatMap(id => LiveSocket.create(id, caller, reads, sessions, report, limits, timing, time, log)).flatMap { socket =>
+  def register(caller: Caller, standing: IO[Option[Standing]]): Resource[IO, Option[LiveSocket]] = Resource.make(
+    ids.getAndUpdate(_ + 1).flatMap(id => LiveSocket.create(id, caller, reads, standing, report, limits, timing, time, log)).flatMap { socket =>
       sockets.modify { open =>
         val account = open.values.filter(_.caller.accountId == caller.accountId)
         if (account.size >= limits.socketsPerAccount || account.count(_.caller.credentialId == caller.credentialId) >= limits.socketsPerSession) (open, None)
@@ -136,13 +141,13 @@ object LiveHub {
   def closeFrame(code: Int): WebSocketFrame = WebSocketFrame.Close(code, Reasons(code)).fold(throw _, identity)
 
   /** The hub and its dispatcher, which runs while the resource is open; at its end the reports still standing end. */
-  def resource(reads: LiveReads, sessions: LiveSessions, presence: PersonPresence, commits: LiveCommits, limits: LiveLimits, timing: LiveTiming,
+  def resource(reads: LiveReads, presence: PersonPresence, commits: LiveCommits, limits: LiveLimits, timing: LiveTiming,
     time: TimeSource, log: String => IO[Unit]): Resource[IO, LiveHub] = for {
     sockets <- Resource.eval(Ref.of[IO, Map[Long, LiveSocket]](Map.empty))
     ids <- Resource.eval(Ref.of[IO, Long](0L))
     reports <- Resource.eval(Ref.of[IO, Map[Long, Report]](Map.empty))
     reporting <- Resource.eval(Mutex[IO])
-    hub <- Resource.make(IO(new LiveHub(reads, sessions, presence, commits, limits, timing, time, log, sockets, ids, reports, reporting)))(_.withdrawAll)
+    hub <- Resource.make(IO(new LiveHub(reads, presence, commits, limits, timing, time, log, sockets, ids, reports, reporting)))(_.withdrawAll)
     // A failed batch is logged and dropped: the clients catch up by their cursors.
     _ <- hub.dispatch.handleErrorWith(error => log(s"blabber live dispatch failure error=${error.getClass.getSimpleName}")).foreverM.background
   } yield hub
@@ -160,7 +165,7 @@ final class LiveSocket private (
   val id: Long,
   val caller: Caller,
   reads: LiveReads,
-  sessions: LiveSessions,
+  standing: IO[Option[Standing]],
   report: (LiveSocket, Option[String]) => IO[Unit],
   limits: LiveLimits,
   timing: LiveTiming,
@@ -188,9 +193,13 @@ final class LiveSocket private (
     }
   }
   private[http] def recheck: IO[Unit] = update(s => if (ending(s)) s else s.copy(changed = true))
-  /** The first close wins and discards everything else the socket owes. */
-  def close(code: Int): IO[Unit] = update(s => if (ending(s)) s else s.copy(closing = Some(code), control = Vector.empty, pending = Map.empty, changed = false,
-    roomsDue = false))
+  /** The first close wins and discards everything else the socket owes; but an ended session's close ([[SignedOut]])
+    * replaces any other close not yet written, and no other close replaces it. */
+  def close(code: Int): IO[Unit] = update { s =>
+    val replaces = s.closing.isEmpty || (code == SignedOut && !s.closing.contains(SignedOut))
+    if (s.closed || !replaces) s
+    else s.copy(closing = Some(code), control = Vector.empty, pending = Map.empty, changed = false, roomsDue = false)
+  }
   /** A control frame for the writer. Beyond the bounds, counted with the frame being written, the socket closes with
     * [[TryLater]]. */
   private def enqueue(frame: WebSocketFrame): IO[Unit] = update { s =>
@@ -221,7 +230,7 @@ final class LiveSocket private (
   }.flatMap {
     case Taken.Idle => IO.pure(None)
     case Taken.Frame(frame) => IO.pure(Some(frame))
-    case Taken.Checked(frame) => sessions.standing(caller).flatMap {
+    case Taken.Checked(frame) => standing.flatMap {
       case Some(_) => IO.pure(Some(frame))
       case None => close(SignedOut) *> take
     }.handleErrorWith(error => failed("send", error) *> take)
@@ -229,29 +238,33 @@ final class LiveSocket private (
   }
 
   /** One authorised `rooms` or room, or nothing when the read only learned what the account may read. */
-  private def authorise: IO[Option[WebSocketFrame]] = sessions.standing(caller).flatMap {
+  private def authorise: IO[Option[WebSocketFrame]] = standing.flatMap {
     case None => close(SignedOut) *> take
-    case Some(standing) => reads.readableRooms(caller.copy(accountAdministrator = standing.administrator)).flatMap { readable =>
-      sessions.standing(caller).flatMap { after =>
-        // A standing that changed during the read makes the read useless: nothing of it is sent, and the take starts again.
-        if (!after.contains(standing)) take
-        else state.modify { s =>
-          if (ending(s)) (s, None)
-          else {
-            val rejected = s.pending.keySet -- readable.keySet
-            val listChanged = s.known.exists(known => known != readable.keySet || s.administrator != standing.administrator)
-            val read = s.copy(known = Some(readable.keySet), administrator = standing.administrator, pending = s.pending -- rejected)
-            if (s.changed || s.roomsDue || rejected.nonEmpty || listChanged)
-              (read.copy(changed = false, roomsDue = false, writing = Some(RoomsFrame)), Some(Some(RoomsFrame)))
-            else read.pending.keys.minOption match {
-              case Some(room) =>
-                val frame = roomFrame(room, readable(room))
-                (read.copy(pending = read.pending - room, writing = Some(frame)), Some(Some(frame)))
-              case None => (read, Some(None))
+    // The read judges the session again in its own transaction: a session that ended since the check is signed out.
+    case Some(checked) => reads.readableRooms(caller.copy(accountAdministrator = checked.administrator)).attempt.flatMap {
+      case Left(fault: Fault) if fault.code == FaultCode.Unauthorized => close(SignedOut) *> take
+      case Left(error) => IO.raiseError(error)
+      case Right(readable) =>
+        standing.flatMap { after =>
+          // A standing that changed during the read makes the read useless: nothing of it is sent, and the take starts again.
+          if (!after.contains(checked)) take
+          else state.modify { s =>
+            if (ending(s)) (s, None)
+            else {
+              val rejected = s.pending.keySet -- readable.keySet
+              val listChanged = s.known.exists(known => known != readable.keySet || s.administrator != checked.administrator)
+              val read = s.copy(known = Some(readable.keySet), administrator = checked.administrator, pending = s.pending -- rejected)
+              if (s.changed || s.roomsDue || rejected.nonEmpty || listChanged)
+                (read.copy(changed = false, roomsDue = false, writing = Some(RoomsFrame)), Some(Some(RoomsFrame)))
+              else read.pending.keys.minOption match {
+                case Some(room) =>
+                  val frame = roomFrame(room, readable(room))
+                  (read.copy(pending = read.pending - room, writing = Some(frame)), Some(Some(frame)))
+                case None => (read, Some(None))
+              }
             }
-          }
-        }.flatMap(_.fold(take)(IO.pure))
-      }
+          }.flatMap(_.fold(take)(IO.pure))
+        }
     }
   }
 
@@ -296,7 +309,7 @@ final class LiveSocket private (
 
   /** `work` when the session still authenticates; otherwise the socket closes with [[SignedOut]]. */
   private def checked(what: String)(work: => IO[Unit]): IO[Unit] =
-    sessions.standing(caller).flatMap(_.fold(close(SignedOut))(_ => work)).handleErrorWith(failed(what, _))
+    standing.flatMap(_.fold(close(SignedOut))(_ => work)).handleErrorWith(failed(what, _))
 }
 
 object LiveSocket {
@@ -356,8 +369,8 @@ object LiveSocket {
   private def roomFrame(room: String, head: Int): WebSocketFrame = textFrame(api.LiveFrame(Room, None, None, None, Some(room), Some(head)))
   private val RoomsFrame: WebSocketFrame = textFrame(api.LiveFrame(Rooms, None, None, None, None, None))
 
-  private[http] def create(id: Long, caller: Caller, reads: LiveReads, sessions: LiveSessions, report: (LiveSocket, Option[String]) => IO[Unit],
+  private[http] def create(id: Long, caller: Caller, reads: LiveReads, standing: IO[Option[Standing]], report: (LiveSocket, Option[String]) => IO[Unit],
     limits: LiveLimits, timing: LiveTiming, time: TimeSource, log: String => IO[Unit]): IO[LiveSocket] =
     Ref.of[IO, State](State(Vector.empty, None, Map.empty, changed = false, roomsDue = false, None, caller.administrator, None, None, closed = false, None))
-      .map(new LiveSocket(id, caller, reads, sessions, report, limits, timing, time, log, _))
+      .map(new LiveSocket(id, caller, reads, standing, report, limits, timing, time, log, _))
 }

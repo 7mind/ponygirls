@@ -23,11 +23,17 @@ object RawFrame {
 }
 
 /** What the server answered an upgrade request with when it did not switch protocols. */
-final case class Refusal(status: Int, body: String)
+final case class Refusal(status: Int, body: String) {
+  override def toString: String = s"Refusal($status)"
+  /** The failure's code and reason, for comparisons that print nothing else. */
+  def code: Option[(String, Option[String])] = io.circe.parser.parse(body).toOption.map(json =>
+    (json.hcursor.get[String]("code").getOrElse("?"), json.hcursor.get[Option[String]]("reason").toOption.flatten))
+}
 
 /** A WebSocket client (RFC 6455) over a plain socket that does only what a test tells it: it answers no ping by itself,
   * and it sends frames a browser would not. Its frames are masked, as a client's must be. */
-final class RawWebSocket private (socket: Socket, in: DataInputStream) {
+/** `renewed`: the server's 101 answer set a session cookie with a value (nothing of it is kept). */
+final class RawWebSocket private (socket: Socket, in: DataInputStream, val renewed: Boolean) {
   private val random = new SecureRandom()
 
   def send(opcode: Int, payload: Array[Byte], fin: Boolean): IO[Unit] = declaring(opcode, payload.length.toLong, payload, fin)
@@ -77,11 +83,11 @@ object RawWebSocket {
   def upgrade(key: String): Vector[(String, String)] =
     Vector("Upgrade" -> "websocket", "Connection" -> "Upgrade", "Sec-WebSocket-Key" -> key, "Sec-WebSocket-Version" -> "13")
 
-  /** `GET path` on a connection of its own with `headers` (and `Host`): the socket once the server switched protocols
-    * with the accept value of `key`, or the answer it gave instead. */
-  def open(port: Int, path: String, key: String, headers: Vector[(String, String)]): IO[Either[Refusal, RawWebSocket]] = IO.blocking {
+  /** `GET path` on a connection of its own to the loopback port with `headers` and `Host: host`: the socket once the server
+    * switched protocols with the accept value of `key`, or the answer it gave instead. */
+  def open(port: Int, host: String, path: String, key: String, headers: Vector[(String, String)]): IO[Either[Refusal, RawWebSocket]] = IO.blocking {
     val socket = new Socket("127.0.0.1", port)
-    val request = (s"GET $path HTTP/1.1" +: s"Host: 127.0.0.1:$port" +: headers.map((name, value) => s"$name: $value")).mkString("", "\r\n", "\r\n\r\n")
+    val request = (s"GET $path HTTP/1.1" +: s"Host: $host" +: headers.map((name, value) => s"$name: $value")).mkString("", "\r\n", "\r\n\r\n")
     socket.getOutputStream.write(request.getBytes(StandardCharsets.US_ASCII))
     socket.getOutputStream.flush()
     val in = new DataInputStream(socket.getInputStream)
@@ -91,10 +97,14 @@ object RawWebSocket {
     def header(name: String): Option[String] = lines.tail.collectFirst { case line if line.toLowerCase.startsWith(name.toLowerCase + ":") => line.drop(name.length + 1).trim }
     if (status == 101) {
       val expected = Base64.getEncoder.encodeToString(MessageDigest.getInstance("SHA-1").digest((key + Guid).getBytes(StandardCharsets.US_ASCII)))
-      if (!header("Sec-WebSocket-Accept").contains(expected)) throw new AssertionError("no valid Sec-WebSocket-Accept: " + head)
-      Right(new RawWebSocket(socket, in))
+      if (!header("Sec-WebSocket-Accept").contains(expected)) throw new AssertionError("no valid Sec-WebSocket-Accept")
+      val renewed = lines.tail.exists { line =>
+        val lower = line.toLowerCase
+        lower.startsWith("set-cookie:") && { val value = line.drop("set-cookie:".length).trim; value.startsWith("blabber-dev=") && !value.startsWith("blabber-dev=;") }
+      }
+      Right(new RawWebSocket(socket, in, renewed))
     } else {
-      val length = header("Content-Length").map(_.toInt).getOrElse(throw new AssertionError("no Content-Length: " + head))
+      val length = header("Content-Length").map(_.toInt).getOrElse(throw new AssertionError("no Content-Length"))
       val body = new String(in.readNBytes(length), StandardCharsets.UTF_8)
       socket.close()
       Left(Refusal(status, body))
@@ -104,7 +114,7 @@ object RawWebSocket {
     val head = new StringBuilder
     while (!head.endsWith("\r\n\r\n")) {
       val next = in.read()
-      if (next < 0) throw new AssertionError("the connection ended inside a response head: " + head)
+      if (next < 0) throw new AssertionError("the connection ended inside a response head")
       head.append(next.toChar)
     }
     head.toString

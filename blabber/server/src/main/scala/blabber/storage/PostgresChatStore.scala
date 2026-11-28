@@ -4,7 +4,7 @@ import blabber.domain.*
 import cats.effect.IO
 import java.sql.{Connection, PreparedStatement, ResultSet, Timestamp}
 import java.time.Instant
-import ponygirls.retrieval.{RetrievalPage, RetrievalQuery, SourceProjection}
+import ponygirls.retrieval.{RetrievalHit, RetrievalPage, RetrievalQuery, SourceProjection}
 import ponygirls.retrieval.postgres.PostgresRetrieval
 import ponygirls.runtime.JdbcDatabase
 
@@ -124,8 +124,12 @@ object PostgresChatStore {
   }
 
   private final class Transaction(c: Connection, index: PostgresRetrieval) extends ChatTransaction {
+    def connection: Option[Connection] = Some(c)
     def room(id: String): Option[Room] = rows(c, s"SELECT $RoomColumns FROM rooms WHERE id=?", id)(PostgresChatStore.room).headOption
     def lockRoom(id: String): Option[Room] = rows(c, s"SELECT $RoomColumns FROM rooms WHERE id=? FOR UPDATE", id)(PostgresChatStore.room).headOption
+    def lockParticipants(ids: Vector[Long]): Unit = ids.distinct.sorted.foreach { id =>
+      rows(c, "SELECT id FROM participants WHERE id=? FOR NO KEY UPDATE", id)(_ => ())
+    }
     def lockOrCreateRoom(id: String, retentionDays: Int, createdBy: String, createdAt: Instant): Room = {
       // A concurrent creator's uncommitted row makes this insert wait for it; then it inserts nothing.
       update(c, "INSERT INTO rooms(id,topic,retention_days,last_seq,created_by,created_at) VALUES(?,'',?,0,?,?) ON CONFLICT (id) DO NOTHING",
@@ -303,10 +307,10 @@ object PostgresChatStore {
 
     def indexSource(source: SourceProjection): Unit = index.put(c, source)
     def purgeSource(id: String): Unit = index.purge(c, id)
-    def hideSource(id: String): Unit = index.remove(c, id)
     def chatMessagesOf(bytes: Int): Vector[Message] =
       rows(c, s"SELECT $MessageColumns FROM messages m WHERE m.kind='chat' AND octet_length(m.body)>=?", bytes)(PostgresChatStore.message)
     def searchIndex(query: RetrievalQuery, vector: Option[List[Double]]): RetrievalPage = index.search(c, query, vector)
+    def deliverable(query: RetrievalQuery, hit: RetrievalHit): Boolean = index.visible(c, query, hit)
 
     def absent(room: String, seenBefore: Instant, at: Instant): Int =
       update(c, "UPDATE participants SET state='left',left_at=? WHERE room_id=? AND state='active' AND GREATEST(last_seen_at,active_since)<?", at, room, seenBefore)

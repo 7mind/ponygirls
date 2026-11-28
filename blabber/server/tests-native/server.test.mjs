@@ -4,13 +4,13 @@
 import assert from 'node:assert/strict';
 import { after, before, describe, it } from 'node:test';
 import { execFile, spawn } from 'node:child_process';
-import { createHash, randomBytes } from 'node:crypto';
+import { createHash, pbkdf2Sync, randomBytes } from 'node:crypto';
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import http from 'node:http';
 import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
-import { promisify } from 'node:util';
+import { isDeepStrictEqual, promisify } from 'node:util';
 
 const command = process.env.BLABBER_SERVER_COMMAND;
 const database = JSON.parse(process.env.BLABBER_NATIVE_DATABASE);
@@ -37,6 +37,15 @@ const target = new URL(database.jdbcUrl.slice('jdbc:'.length));
 let work, config, port, server, exited, password;
 const lines = [];
 const tokens = { alice: randomBytes(32).toString('base64url'), bob: randomBytes(32).toString('base64url') };
+// Alice's password (invented, 64 hexadecimal characters as the pilot tool mints them) and the server's one browser
+// origin, its own over plain HTTP (cookie blabber-dev).
+const alicePassword = randomBytes(32).toString('hex');
+const origin = () => `http://127.0.0.1:${port}`;
+/** The shared account code's password hash: pbkdf2-sha256$600000$<16-byte salt>$<32-byte key>, standard base64. */
+function passwordHash(text) {
+  const salt = randomBytes(16);
+  return `pbkdf2-sha256$600000$${salt.toString('base64')}$${pbkdf2Sync(text, salt, 600000, 32, 'sha256').toString('base64')}`;
+}
 
 // psql reaches only the endpoint the runner validated: every connection value is in the connection string, and its
 // environment is explicit, so no inherited libpq setting (PGHOSTADDR, PGSERVICE, a password or service file) applies.
@@ -70,7 +79,7 @@ async function call(route, user, body) {
 }
 async function ok(route, user, body) {
   const response = await call(route, user, body);
-  assert.equal(response.status, 200, `${route}: ${JSON.stringify(response.body)}`);
+  assert.equal(response.status, 200, `${route}: status ${response.status}, code ${response.body?.code ?? null}`);
   return response.body;
 }
 const agent = session => ({ username: '', hostname: '', harness: 'pi', sessionId: session, model: '', effort: '' });
@@ -93,8 +102,11 @@ before(async () => {
   password = (await readFile(database.passwordFile, 'utf8')).replace(/\n$/, '');
   port = await freePort();
   const users = [];
-  // alice: a person's account with the administrator flag, whose token is still an ordinary agent credential.
-  const accounts = { alice: { type: 'human', admin: true }, bob: { type: 'agent', admin: false } };
+  // alice: a person's account with a login and the administrator flag, whose token is still an ordinary agent credential;
+  // bob: a service account.
+  const passwordHashFile = path.join(work, 'alice.pbkdf2');
+  await writeFile(passwordHashFile, passwordHash(alicePassword) + '\n', { mode: 0o600 });
+  const accounts = { alice: { type: 'human', admin: true, login: 'alice', passwordHashFile }, bob: { type: 'agent', admin: false, login: null, passwordHashFile: null } };
   for (const [id, token] of Object.entries(tokens)) {
     const hashFile = path.join(work, `${id}.sha256`);
     await writeFile(hashFile, createHash('sha256').update(token, 'ascii').digest('hex') + '\n', { mode: 0o600 });
@@ -104,14 +116,17 @@ before(async () => {
   await writeFile(config, JSON.stringify({
     listenHost: '127.0.0.1', listenPort: port, maxConnections: 64,
     database: { jdbcUrl: database.jdbcUrl, user: database.user, passwordFile: database.passwordFile, limits: database.limits },
-    auth: { users },
+    auth: { users, reinstatedIds: [], cookieSecure: true, allowedHosts: ['127.0.0.1'], allowedOrigins: [origin()], insecureHttpOrigins: [origin()],
+      accounts: { enabled: false, keyFile: null, signup: { enabled: false, requireApproval: true, maxUsers: 100 }, enrollment: { enabled: false, ttlSeconds: 86400 },
+        issuer: null, reservedUsernames: [] } },
+    authReloadMs: 1000,
     limits: { bodyBytes: 8192, recipients: 16, participantsPerRoom: 64, postsPerMinute: 20, duplicateWindowMs: 60000,
       pullMaxWaitMs: PullWaitMs, pullMaxLimit: 50, historyMaxLimit: 100 },
     live: { socketsPerAccount: 32, socketsPerSession: 8, frameBytes: 1024, queuedFrames: 64, queuedBytes: 65536 },
     presenceWindowMs: 60000,
     retention: { defaultDays: 30, sweepIntervalMs: 3600000 },
     administrators: { othersDirect: false },
-    indexing: { defaultEnabled: true },
+    indexing: { defaultEnabled: true, allowOptIn: false, allowOptOut: false },
     retrieval: { maxChunkBytes: 8192, embedding: null, maxConcurrent: 2, maxQueued: 8, batchSize: 4, leaseSeconds: 120, pollIntervalMs: 500 },
   }), { mode: 0o600 });
 });
@@ -152,25 +167,25 @@ describe('the native server', () => {
       if (server.exitCode !== null || server.signalCode !== null) throw new Error(`the server exited (${server.exitCode ?? server.signalCode}): ${errors}`);
       return lines.includes('blabber: ready') ? true : undefined;
     });
-    assert.deepEqual(await call('v1/health'), { status: 200, body: { ok: true } });
+    const health = await call('v1/health');
+    assert.deepEqual([health.status, isDeepStrictEqual(health.body, { ok: true })], [200, true]);
     assert.equal((await call('v1/whoami')).status, 401);
     tokens.mallory = randomBytes(32).toString('base64url');
     assert.equal((await call('v1/whoami', 'mallory')).status, 401);
     const identity = await ok('v1/whoami', 'alice');
     assert.deepEqual([identity.userId, identity.userType, identity.tokenId, identity.browser, identity.admin], ['alice', 'human', 'native', false, false]);
     // The limits it enforces (ruling R26): the configured ones, and the fixed rules of about and topic.
-    assert.deepEqual(identity.limits, { bodyBytes: 8192, recipients: 16, postsPerMinute: 20, duplicateWindowMs: 60000, participantsPerRoom: 64,
-      aboutChars: 200, topicChars: 200, pullLimit: 50, pullWaitMs: PullWaitMs, historyLimit: 100 });
+    assert.ok(isDeepStrictEqual(identity.limits, { bodyBytes: 8192, recipients: 16, postsPerMinute: 20, duplicateWindowMs: 60000, participantsPerRoom: 64,
+      aboutChars: 200, topicChars: 200, pullLimit: 50, pullWaitMs: PullWaitMs, historyLimit: 100 }), 'the configured limits');
     const whoami = await logged('the three whoami requests are logged', 'whoami', 3);
     assert.deepEqual(whoami.map(event => [event.status, event.userId ?? null, event.tokenId ?? null]), [[401, null, null], [401, null, null], [200, 'alice', 'native']]);
   });
 
-  // Until the account unit, every caller holds a bearer token: the live socket refuses it before the upgrade. A browser
-  // session's upgrade cannot be made against the native executable yet; the JVM suites drive it (LiveSuite).
+  // The live socket is for browser sessions: a bearer caller is refused before the upgrade.
   it('refuses the live socket to a bearer caller before the upgrade', async () => {
     const answer = await new Promise((resolve, reject) => {
       const request = http.request({ host: '127.0.0.1', port, path: '/api/v1/live', headers: {
-        'x-blabber-version': Version, authorization: `Bearer ${tokens.alice}`, origin: 'http://blabber.test',
+        'x-blabber-version': Version, authorization: `Bearer ${tokens.alice}`, origin: origin(),
         connection: 'Upgrade', upgrade: 'websocket', 'sec-websocket-key': randomBytes(16).toString('base64'), 'sec-websocket-version': '13' } });
       request.once('upgrade', (_, socket) => { socket.destroy(); reject(new Error('the server switched protocols')); });
       request.once('response', response => {
@@ -180,9 +195,33 @@ describe('the native server', () => {
       request.once('error', reject);
       request.end();
     });
-    assert.deepEqual(answer, { status: 403, body: { code: 'forbidden', message: 'this operation needs a browser session', reason: null } });
+    assert.deepEqual([answer.status, answer.body.code, answer.body.reason, answer.body.message === 'this operation needs a browser session'], [403, 'forbidden', null, true]);
     const [event] = await logged('the refused upgrade is logged', 'live', 1);
     assert.deepEqual([event.status, event.userId ?? null], [403, null]);
+  });
+
+  // Design 4.10's acceptance, on the account plane: a person signs in with the password (PBKDF2 under native image) and
+  // the session is the administrator's; the person's token offered as the password is refused as a wrong password is;
+  // a bearer token on the account plane is unauthorized.
+  it('signs a person in with a password; the token as a password is refused like a wrong one; a bearer token is no account credential', async () => {
+    const login = async passwordText => {
+      const response = await fetch(`${origin()}/api/account/v1/login`, { method: 'POST',
+        headers: { 'content-type': 'application/json', origin: origin() }, body: JSON.stringify({ login: 'alice', password: passwordText }) });
+      return { status: response.status, body: await response.text(), cookie: response.headers.getSetCookie().map(line => line.split(';')[0]).find(pair => pair.startsWith('blabber-dev=')) };
+    };
+    const signed = await login(alicePassword);
+    assert.equal(signed.status, 200);
+    assert.ok(signed.cookie !== undefined && signed.cookie !== 'blabber-dev=', 'a session cookie');
+    const who = await fetch(url('v1/whoami'), { headers: { 'x-blabber-version': Version, cookie: signed.cookie, origin: origin() } });
+    const identity = await who.json();
+    assert.deepEqual([who.status, identity.userId, identity.browser, identity.admin, identity.tokenId.startsWith('session-')], [200, 'alice', true, true, true]);
+    const asToken = await login(tokens.alice);
+    const wrong = await login(randomBytes(32).toString('hex'));
+    // Compared without printing them: the bodies are equal, and the token as a password sets no cookie.
+    assert.deepEqual([asToken.status, asToken.body === wrong.body, asToken.cookie === undefined], [wrong.status, true, true]);
+    assert.equal(wrong.status, 401);
+    const bearer = await fetch(`${origin()}/api/account/v1`, { headers: { authorization: `Bearer ${tokens.alice}`, origin: origin() } });
+    assert.equal(bearer.status, 401);
   });
 
   // What this case shows under native image: the client's disconnect reaches the pull's handler through the proxied
@@ -227,7 +266,7 @@ describe('the native server', () => {
     assert.deepEqual(events().filter(event => event.route === 'pull').map(event => event.status), [499]);
     // The control: a pull that does read changes what the roster shows, and is logged.
     const pulled = await ok('v1/pull', 'bob', pull('b1', attached.cursor, 0));
-    assert.deepEqual(pulled.messages.map(message => message.body), ['wake']);
+    assert.deepEqual([pulled.messages.length, pulled.messages[0]?.body === 'wake'], [1, true]);
     assert.notEqual((await participant(handle)).lastSeenAt, read.lastSeenAt);
     const pulls = await logged('the control pull is logged', 'pull', 2);
     assert.deepEqual(pulls.map(event => [event.status, event.userId ?? null]), [[499, null], [200, 'bob']]);
@@ -246,13 +285,14 @@ describe('the native server', () => {
 
   // Search under native image: the shared retrieval library's projection in the post's transaction and its lexical query.
   it('finds a posted message by a word of it, with a bearer token, and offers lexical search only without an embedding endpoint', async () => {
-    assert.deepEqual(await ok('v1/capabilities', 'bob'), { modes: ['Lexical'], directModes: ['Lexical'] });
+    assert.ok(isDeepStrictEqual(await ok('v1/capabilities', 'bob'), { modes: ['Lexical'], directModes: ['Lexical'] }), 'lexical capabilities only');
     const request = { query: 'wake', mode: 'Lexical', room: null, direct: null, sender: null, includeArchived: false, othersDirect: false, offset: 0, limit: 10 };
     const found = await ok('v1/search', 'bob', request);
-    assert.deepEqual(found.hits.map(hit => [hit.message.body, hit.chunkStart, hit.chunkEnd]), [['wake', 0, 4]]);
+    assert.deepEqual(found.hits.map(hit => [hit.message.body === 'wake', hit.chunkStart, hit.chunkEnd]), [[true, 0, 4]]);
     assert.deepEqual([String(found.total), String(found.pending), found.countScope, found.rankingLimit], ['1', '0', 'ExactMatches', null]);
     const semantic = await call('v1/search', 'bob', { ...request, mode: 'Semantic' });
-    assert.deepEqual(semantic, { status: 503, body: { code: 'unavailable', message: 'semantic retrieval is not configured; lexical-only capability', reason: null } });
+    assert.deepEqual([semantic.status, semantic.body.code, semantic.body.reason, semantic.body.message === 'semantic retrieval is not configured; lexical-only capability'],
+      [503, 'unavailable', null, true]);
     const [event] = await logged('the search is logged', 'search', 1);
     assert.deepEqual([event.status, event.userId], [200, 'bob']);
     assert.ok(!lines.some(line => line.includes('wake') && line.startsWith('{')), 'no request-log line holds a message body');

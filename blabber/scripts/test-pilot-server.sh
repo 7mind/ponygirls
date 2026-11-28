@@ -78,6 +78,16 @@ check "the state directory is private" equals "$(stat -c %a "$state")" 700
 check "init wrote the example's values with this directory's listener, database and no users" equals \
   "$(config "$state/config.json" '[c["listenHost"], c["listenPort"], c["database"]["user"], c["database"]["passwordFile"], c["auth"]["users"], c["limits"]["bodyBytes"], c["retention"]["defaultDays"]]')" \
   "[\"127.0.0.1\",$port,\"blabber\",\"$state/database-password\",[],8192,30]"
+check "init's one browser origin is the listener's own, over plain HTTP, and its host the one allowed host" equals \
+  "$(config "$state/config.json" '[c["auth"]["allowedHosts"], c["auth"]["allowedOrigins"], c["auth"]["insecureHttpOrigins"]]')" \
+  "[[\"127.0.0.1\"],[\"http://127.0.0.1:$port\"],[\"http://127.0.0.1:$port\"]]"
+# A host name in any case is the same name: the allowed host and the origin are written in lower case, which the
+# shared origin policy requires of an origin.
+"$tool" init "$work/mixed" --listen Blabber.Example:8080 >/dev/null
+check "a mixed-case host name gives a lower-case allowed host and origin" equals \
+  "$(config "$work/mixed/config.json" '[c["listenHost"], c["auth"]["allowedHosts"], c["auth"]["allowedOrigins"], c["auth"]["insecureHttpOrigins"]]')" \
+  '["blabber.example",["blabber.example"],["http://blabber.example:8080"],["http://blabber.example:8080"]]'
+check "on port 80 the origin names no port" equals "$(config "$work/padded/config.json" 'c["auth"]["allowedOrigins"]')" '["http://127.0.0.1"]'
 check "init refuses a directory that is not empty and leaves its configuration alone" equals "$(status_of "$tool" init "$state")" 1
 
 # Eight concurrent add-user calls for one id: one adds the user, seven are refused, nothing is overwritten.
@@ -91,12 +101,24 @@ check "an account is of type human by default" equals "$(config "$state/config.j
 check "its digest is the digest of its token" equals "$(head -c 43 "$state/tokens/same.token" | sha256sum | cut -d' ' -f1)" "$(cat "$state/tokens/same.sha256")"
 check "add-user prints the path of the token file and not the token" equals "$("$tool" add-user "$state" printed --admin --name 'Printed "user" ü' | head -1)" "token file: $state/tokens/printed.token"
 check "the added user is as given" equals "$(config "$state/config.json" '[u for u in c["auth"]["users"] if u["id"] == "printed"]')" \
-  "[{\"id\":\"printed\",\"type\":\"human\",\"displayName\":\"Printed \\\"user\\\" \\u00fc\",\"admin\":true,\"enabled\":true,\"tokens\":[{\"id\":\"pilot\",\"hashFile\":\"$state/tokens/printed.sha256\"}]}]"
+  "[{\"id\":\"printed\",\"type\":\"human\",\"displayName\":\"Printed \\\"user\\\" \\u00fc\",\"login\":\"printed\",\"passwordHashFile\":\"$state/passwords/printed.pbkdf2\",\"admin\":true,\"enabled\":true,\"tokens\":[{\"id\":\"pilot\",\"hashFile\":\"$state/tokens/printed.sha256\"}]}]"
+check "a person's password is 64 hexadecimal characters and a line feed, never a token's form" equals "$(grep -cxE '[0-9a-f]{64}' "$state/passwords/printed.password")" 1
+check "the password-hash file is the PBKDF2 hash of the password, as the shared account code reads it" equals "$(python3 - "$state/passwords/printed.password" "$state/passwords/printed.pbkdf2" <<'PY'
+import base64, hashlib, sys
+password = open(sys.argv[1]).read().strip("\n")
+scheme, rounds, salt, derived = open(sys.argv[2]).read().strip("\n").split("$")
+print(scheme == "pbkdf2-sha256" and rounds == "600000" and
+      hashlib.pbkdf2_hmac("sha256", password.encode(), base64.b64decode(salt), int(rounds), 32) == base64.b64decode(derived))
+PY
+)" True
 check "adding it again is refused" equals "$(status_of "$tool" add-user "$state" printed)" 1
 "$tool" add-user "$state" robot --agent >/dev/null
-check "--agent adds a service account of type agent" equals "$(config "$state/config.json" '[(u["type"], u["displayName"], u["admin"]) for u in c["auth"]["users"] if u["id"] == "robot"]')" '[["agent","robot",false]]'
-"$tool" add-user "$state" service --name "Build service" --agent --admin >/dev/null
-check "--agent goes with --admin and --name" equals "$(config "$state/config.json" '[(u["type"], u["displayName"], u["admin"]) for u in c["auth"]["users"] if u["id"] == "service"]')" '[["agent","Build service",true]]'
+check "--agent adds a service account of type agent without a login or a password" equals \
+  "$(config "$state/config.json" '[(u["type"], u["displayName"], u["admin"], u["login"], u["passwordHashFile"]) for u in c["auth"]["users"] if u["id"] == "robot"]')" '[["agent","robot",false,null,null]]'
+check "an agent has no password file" equals "$(find "$state/passwords" -name 'robot.*' | wc -l)" 0
+check "--agent does not go with --admin: an administrator signs in with a password" equals "$(status_of "$tool" add-user "$state" service --agent --admin)" 2
+"$tool" add-user "$state" service --name "Build service" --agent >/dev/null
+check "--agent goes with --name" equals "$(config "$state/config.json" '[(u["type"], u["displayName"], u["admin"]) for u in c["auth"]["users"] if u["id"] == "service"]')" '[["agent","Build service",false]]'
 before_unknown=$(sha256sum <"$state/config.json")
 check "an unknown option of add-user is a usage error" equals "$("$tool" add-user "$state" unknown --agnet 2>&1 >/dev/null; printf 'status %s' "$?")" "pilot-server.sh: unknown option for add-user: --agnet
 Try 'pilot-server.sh --help'.
@@ -118,7 +140,7 @@ for n in 1 2 3 4 5 6 7 8; do
 done
 check "no temporary configuration is left" equals "$(find "$state" -maxdepth 1 -name 'config.json.*' | wc -l)" 0
 check "the configuration is private" equals "$(stat -c %a "$state/config.json")" 600
-check "credential files are private" equals "$(stat -c %a "$state"/tokens/* | sort -u)" 600
+check "credential files are private" equals "$(stat -c %a "$state"/tokens/* "$state"/passwords/* | sort -u)" 600
 
 # A cluster that this run starts is stopped by it.
 start_run

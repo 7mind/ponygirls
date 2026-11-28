@@ -14,7 +14,7 @@ import scala.jdk.CollectionConverters.*
   * its own, by which a test names it. */
 object SearchScenario {
   import Fixtures.*
-  private def token(id: String): Caller = Caller(id, AccountType.Agent, id.capitalize, CredentialKind.Bearer, "t1", accountAdministrator = false)
+  private def token(id: String): Caller = Caller(id, AccountType.Agent, id.capitalize, CredentialKind.Bearer, "t1", accountAdministrator = false, CallerCheck.Admitted)
   /** Joins after every message of the room was posted. */
   val Dave: Caller = token("dave")
   /** Every participant of the account left the room. */

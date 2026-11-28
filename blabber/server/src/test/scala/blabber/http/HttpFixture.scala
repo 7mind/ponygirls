@@ -2,102 +2,191 @@ package blabber.http
 
 import baboon.runtime.shared.BaboonJsonCodec
 import blabber.api
-import blabber.auth.{Auth, AuthConfig, UserConfig}
-import blabber.domain.{AccountType, Caller, CredentialKind, Limits, LiveLimits}
+import blabber.auth.{AccountLayer, AuthConfig, BlabberAuth, TransactionStanding}
+import blabber.domain.{Caller, Limits, LiveLimits}
 import blabber.storage.{ChatStore, MemoryChatStore}
 import blabber.support.{Credentials, Fixtures, World}
 import cats.effect.{IO, Ref, Resource}
 import io.circe.Json
+import java.time.{Clock, Instant, ZoneId}
+import java.util.concurrent.atomic.AtomicReference
 import org.http4s.{Header, Headers, HttpApp, Method, Request, Uri}
 import org.http4s.server.websocket.WebSocketBuilder2
 import org.typelevel.ci.CIString
+import ponygirls.auth.{AccountStorage, AttemptLimiter, DeclarativeAccountService, DeclaredInstallation, ImperativeRuntime, IndexingPolicy, MemoryAccountStorage,
+  PasswordHasher}
+import ponygirls.auth.boundary.{DeclaredTokenConfig, DeclaredUserConfig, ImperativeAccountsConfig}
 import scala.concurrent.duration.*
 
-/** Four accounts with synthetic tokens: two users, an administrator's account and a disabled user. Every request of the
-  * fixture is a bearer request: none of them is an administrator's. */
+/** The synthetic accounts of the HTTP suites, declared in the configuration as an operator declares them: Alice and Bob,
+  * people with a login and a token; Root, a person and an administrator with a login and a token; CI, a service account
+  * of type `agent` with a token; Mallory, a disabled service account with a token. Passwords and tokens are invented. */
 object Accounts {
   private val credentials = Credentials.create()
   val Alice: String = credentials.token()
   val Bob: String = credentials.token()
   val Root: String = credentials.token()
+  val Ci: String = credentials.token()
   val Mallory: String = credentials.token()
   val Unknown: String = credentials.token()
-  private def user(id: String, accountType: AccountType, name: String, token: String, admin: Boolean, enabled: Boolean): UserConfig =
-    UserConfig(id, accountType, name, admin, enabled, Vector(credentials.tokenConfig(id, token)))
-  val auth: Auth = Auth.load(AuthConfig(Vector(
-    user("alice", AccountType.Human, "Alice", Alice, admin = false, enabled = true),
-    user("bob", AccountType.Agent, "Bob's agents", Bob, admin = false, enabled = true),
-    user("root", AccountType.Human, "Root", Root, admin = true, enabled = true),
-    user("mallory", AccountType.Agent, "Mallory", Mallory, admin = false, enabled = false))))
+  /** The service's host and its one browser origin, a plain-HTTP origin of its own authority (cookie `blabber-dev`); the
+    * loopback address is an allowed host for bearer requests over a socket. */
+  val Host = "blabber.test"
+  val Origin = "http://blabber.test"
+  val Hosts: Vector[String] = Vector(Host, "127.0.0.1")
+  def password(id: String): String = s"synthetic password of $id, not a secret"
+  private val hashes = scala.collection.concurrent.TrieMap.empty[String, String]
+  /** A password-hash file of `password`, hashed once per run. */
+  def passwordFile(id: String, password: String): String =
+    hashes.getOrElseUpdate(id + "\u0000" + password, credentials.file(s"$id-${hashes.size}.pbkdf2", ponygirls.auth.Password.hash(password.toCharArray) + "\n"))
+  def file(name: String, content: String): String = credentials.file(name, content)
+  def tokenFile(name: String, token: String): String = credentials.file(name + ".sha256", credentials.digestHex(token) + "\n")
+  def person(id: String, name: String, token: String, admin: Boolean, enabled: Boolean = true): DeclaredUserConfig =
+    DeclaredUserConfig(id, "human", name, Vector(DeclaredTokenConfig(id, tokenFile(id, token))), Some(id), Some(passwordFile(id, password(id))), enabled, admin)
+  def agent(id: String, name: String, token: String, enabled: Boolean): DeclaredUserConfig =
+    DeclaredUserConfig(id, "agent", name, Vector(DeclaredTokenConfig(id, tokenFile(id, token))), None, None, enabled, admin = false)
+  lazy val users: Vector[DeclaredUserConfig] = Vector(
+    person("alice", "Alice", Alice, admin = false),
+    person("bob", "Bob", Bob, admin = false),
+    person("root", "Root", Root, admin = true),
+    agent("ci", "CI service", Ci, enabled = true),
+    agent("mallory", "Mallory", Mallory, enabled = false))
+  /** Imperative accounts off, as the example configuration. */
+  val NoImperative: ImperativeAccountsConfig = ImperativeAccountsConfig(enabled = false, None, signupEnabled = false, requireApproval = true, maxUsers = 100,
+    enrollmentEnabled = false, enrollmentTtlSeconds = 86400, None, Vector.empty)
+  def config(users: Vector[DeclaredUserConfig], reinstated: Vector[String] = Vector.empty): AuthConfig =
+    AuthConfig(users, reinstated, cookieSecure = true, Hosts, Vector(Origin), Vector(Origin), NoImperative)
+  lazy val auth: BlabberAuth = BlabberAuth.load(config(users))
   /** Everything a log line or a failure must never show. */
-  val secrets: Vector[String] = Vector(Alice, Bob, Root, Mallory, Unknown).flatMap(token => Vector(token, credentials.digestHex(token)))
+  def secrets: Vector[String] = Vector(Alice, Bob, Root, Ci, Mallory, Unknown).flatMap(token => Vector(token, credentials.digestHex(token))) ++
+    users.map(user => password(user.id))
 }
 
-/** The bearer tokens of [[Accounts]], and in place of the account layer's browser sessions a test header that names the
-  * account whose browser session a request carries: the routes' view of a person, until the account unit builds it. */
-object TestCallers {
-  val SessionHeader = "X-Test-Browser-Session"
-  private val people = Map(
-    "alice" -> Caller("alice", AccountType.Human, "Alice", CredentialKind.BrowserSession, "session-alice", accountAdministrator = false),
-    "bob" -> Caller("bob", AccountType.Human, "Bob", CredentialKind.BrowserSession, "session-bob", accountAdministrator = false),
-    "root" -> Caller("root", AccountType.Human, "Root", CredentialKind.BrowserSession, "session-root", accountAdministrator = true))
-  /** `rechecked`: the scripted standing of a browser session at a recheck, by credential id (absent: unchanged; None:
-    * it no longer authenticates). */
-  def apply(bearer: Callers, rechecked: Ref[IO, Map[String, Option[Caller]]]): Callers = new Callers {
-    def identify(request: org.http4s.Request[IO]): IO[Caller] = request.headers.get(CIString(SessionHeader)).map(_.head.value) match {
-      case Some(account) => IO(people.getOrElse(account, throw blabber.domain.Fault.unauthorized))
-      case None => bearer.identify(request)
-    }
-    def recheck(request: org.http4s.Request[IO], caller: Caller): IO[Caller] =
-      if (caller.credential == CredentialKind.Bearer) bearer.recheck(request, caller)
-      else rechecked.get.map(_.get(caller.credentialId) match {
-        case None => caller
-        case Some(Some(now)) => now
-        case Some(None) => throw blabber.domain.Fault.unauthorized
-      })
-  }
+/** A clock that moves only when a test moves it, for the shared module's clock-driven limits (`java.time.Clock`). */
+final class TestClock(start: Instant) extends Clock {
+  private val now = new AtomicReference(start)
+  def getZone: ZoneId = java.time.ZoneOffset.UTC
+  override def withZone(zone: ZoneId): Clock = this
+  override def instant(): Instant = now.get
+  def advance(duration: FiniteDuration): Unit = now.updateAndGet(_.plusNanos(duration.toNanos))
 }
 
-/** In place of the account layer for the live socket: the one origin the tests' pages come from, and the standing of
-  * each browser session, which is its account's flag until a test changes it. */
-final class TestSessions private (changed: Ref[IO, Map[String, Option[Standing]]]) extends LiveSessions {
-  def allowsOrigin(origin: String): Boolean = origin == TestSessions.Origin
+/** In place of the account system for a test of the hub alone: the standing of each browser session, which is its
+  * account's flag until a test changes it. */
+final class TestSessions private (changed: Ref[IO, Map[String, Option[Standing]]]) {
   def standing(caller: Caller): IO[Option[Standing]] = changed.get.map(_.getOrElse(caller.credentialId, Some(Standing(caller.accountAdministrator))))
   /** The standing of the session `credentialId` from now on; empty: it no longer authenticates. */
   def set(credentialId: String, standing: Option[Standing]): IO[Unit] = changed.update(_.updated(credentialId, standing))
 }
 object TestSessions {
-  val Origin = "http://blabber.test"
   def create: IO[TestSessions] = Ref.of[IO, Map[String, Option[Standing]]](Map.empty).map(new TestSessions(_))
 }
 
+/** An answer. Its `toString` shows the status only: a failing assertion never prints a body, a cookie or a credential. */
 final case class Reply(status: Int, body: String, headers: Headers) {
+  override def toString: String = s"Reply($status)"
+  /** The failure code of a refusal (Blabber's `Failure` or the account protocol's error), for diagnostics. */
+  def code: Option[String] = io.circe.parser.parse(body).toOption.flatMap(json =>
+    json.hcursor.get[String]("code").toOption.orElse(json.hcursor.downField("error").get[String]("code").toOption))
   def json: Json = io.circe.parser.parse(body).fold(throw _, identity)
   def as[A](codec: BaboonJsonCodec[A]): A = codec.decode(Wire.ctx, json).fold(throw _, identity)
   def failure: api.Failure = as(api.Failure.codecJson)
   def header(name: String): Option[String] = headers.get(CIString(name)).map(_.head.value)
+  def all(name: String): List[String] = headers.headers.filter(_.name == CIString(name)).map(_.value)
 }
 
-/** The real routes over a service on the in-memory store, with the log lines they wrote, the live hub and the sessions it
-  * asks. `app` serves through a WebSocket builder of its own; a listener passes its own to [[Http.app]]. */
-final class Routes(val world: World, val http: Http, val hub: LiveHub, val sessions: TestSessions, val lines: Ref[IO, Vector[String]],
-  val connections: Connections, val readsFail: Ref[IO, Boolean], val rechecked: Ref[IO, Map[String, Option[Caller]]], ws: WebSocketBuilder2[IO]) {
+/** A browser session as the browser holds it: the cookie, the actor `whoami` gave the tab, and the session's credential
+  * id (`session-<uuid>`). */
+final case class Session(cookie: String, actor: String, credentialId: String)
+
+/** Where the account layer keeps its rows: the shared module's in-memory store, or the shared tables of a database; and
+  * how a caller is read inside a chat transaction (`standing`). */
+final case class AccountBackend(storage: AccountStorage, installation: DeclaredInstallation[BlabberAuth],
+  standing: (DeclarativeAccountService[BlabberAuth], () => BlabberAuth) => TransactionStanding)
+object AccountBackend {
+  /** The in-memory chat store has no connection: its transactions run one at a time, and the caller is read through the
+    * shared service's own `standing`, run to its end inside the chat transaction (tests only). */
+  def memory(clock: Clock): AccountBackend = AccountBackend(new MemoryAccountStorage(clock), DeclaredInstallation.Reconciled, (service, _) => new MemoryStanding(service))
+}
+
+/** [[TransactionStanding]] for the in-memory stores: the shared service's `standing`, run inside the chat transaction. */
+final class MemoryStanding(service: DeclarativeAccountService[BlabberAuth]) extends TransactionStanding {
+  def standing(connection: Option[java.sql.Connection], captured: ponygirls.auth.Captured): Option[ponygirls.auth.Identified] = {
+    import cats.effect.unsafe.implicits.global
+    service.standing(captured).unsafeRunSync()
+  }
+}
+
+/** The real routes over a service on a store, with the real account layer as `Main` wires it (on the account backend
+  * given), the log lines they wrote, the live hub, and the published configuration a test reloads. `told`: whether the
+  * account layer tells the hub of ended credentials and changed accounts (as in production); without it a socket learns
+  * of them only by its own checks. `app` serves through a WebSocket builder of its own; a listener passes its own to
+  * [[Http.app]]. */
+final class Routes(val world: World, val http: Http, val hub: LiveHub, val accounts: AccountLayer, val clock: TestClock, val lines: Ref[IO, Vector[String]],
+  val connections: Connections, val readsFail: Ref[IO, Boolean], sessions: Ref[IO, Map[String, Session]], ws: WebSocketBuilder2[IO]) {
   val app: HttpApp[IO] = http.app(ws)
   def send(request: Request[IO]): IO[Reply] =
     app.run(request).flatMap(response => response.bodyText.compile.string.map(Reply(response.status.code, _, response.headers)))
+  /** An upgrade of the live route: `Right` when the route switched protocols (what the 101 carries is the listener's to
+    * write: `LiveSuite` reads it over a socket), `Left` the refusal. */
+  def upgrade(request: Request[IO]): IO[Either[Reply, Unit]] = app.run(request).flatMap { response =>
+    if (Http.upgraded(response)) IO.pure(Right(()))
+    else response.bodyText.compile.string.map(body => Left(Reply(response.status.code, body, response.headers)))
+  }
+  /** A valid upgrade request of the live route, from the service's own origin, without a credential. */
+  def liveRequest: Request[IO] = request(Method.GET, "/api/v1/live", None, None).putHeaders(Header.Raw(CIString("Origin"), Accounts.Origin),
+    Header.Raw(CIString("Upgrade"), "websocket"), Header.Raw(CIString("Connection"), "Upgrade"),
+    Header.Raw(CIString("Sec-WebSocket-Key"), java.util.Base64.getEncoder.encodeToString(Array.fill[Byte](16)(7))), Header.Raw(CIString("Sec-WebSocket-Version"), "13"))
+  /** A request to the service's host with the version header, and with `token` as a bearer credential. */
   def request(method: Method, path: String, token: Option[String], body: Option[String]): Request[IO] = {
-    val base = Request[IO](method, Uri.unsafeFromString(path)).putHeaders(Header.Raw(CIString(Http.VersionHeader), Wire.Version))
+    val base = Request[IO](method, Uri.unsafeFromString(path)).putHeaders(Header.Raw(CIString("Host"), Accounts.Host), Header.Raw(CIString(Http.VersionHeader), Wire.Version))
     val entity = body.fold(base)(text => base.withEntity(text).putHeaders(Header.Raw(CIString("Content-Type"), "application/json")))
     token.fold(entity)(value => entity.putHeaders(Header.Raw(CIString("Authorization"), "Bearer " + value)))
   }
   def get(path: String, token: Option[String]): IO[Reply] = send(request(Method.GET, path, token, None))
   def raw(operation: String, token: String, body: String): IO[Reply] = send(request(Method.POST, "/api/v1/" + operation, Some(token), Some(body)))
   def call[A](operation: String, token: String, codec: BaboonJsonCodec[A], value: A): IO[Reply] = raw(operation, token, Wire.encode(codec, value).noSpaces)
-  /** A request of the browser session of `account` (see [[TestCallers]]). */
-  def browser[A](operation: String, account: String, codec: BaboonJsonCodec[A], value: A): IO[Reply] =
-    send(request(Method.POST, "/api/v1/" + operation, None, Some(Wire.encode(codec, value).noSpaces)).putHeaders(Header.Raw(CIString(TestCallers.SessionHeader), account)))
-  def browserGet(path: String, account: String): IO[Reply] =
-    send(request(Method.GET, path, None, None).putHeaders(Header.Raw(CIString(TestCallers.SessionHeader), account)))
+
+  /** A request of the account plane from the service's origin, with `cookie` when given. */
+  def account(method: Method, path: String, cookie: Option[String], body: Option[Json], headers: (String, String)*): IO[Reply] = {
+    val base = Request[IO](method, Uri.unsafeFromString("/api/account/v1" + path)).putHeaders(Header.Raw(CIString("Host"), Accounts.Host),
+      Header.Raw(CIString("Origin"), Accounts.Origin))
+    val entity = body.fold(base)(json => base.withEntity(json.noSpaces).putHeaders(Header.Raw(CIString("Content-Type"), "application/json")))
+    send(cookie.fold(entity)(value => entity.putHeaders(Header.Raw(CIString("Cookie"), value))).putHeaders(headers.map((n, v) => Header.Raw(CIString(n), v))*))
+  }
+  /** A password login of `login`; the cookie it set, when it set one. `previous`: the cookie the browser held. */
+  def login(login: String, password: String, previous: Option[String] = None): IO[(Reply, Option[String])] =
+    account(Method.POST, "/login", previous, Some(Json.obj("login" -> Json.fromString(login), "password" -> Json.fromString(password)))).map { reply =>
+      (reply, reply.all("Set-Cookie").find(_.startsWith(Routes.Cookie + "=")).map(_.takeWhile(_ != ';')).filter(_ != Routes.Cookie + "="))
+    }
+  /** A fresh browser session of `account`, signed in with its password, with the actor and credential id `whoami` gives. */
+  def signIn(account: String): IO[Session] = login(account, Accounts.password(account)).flatMap {
+    case (_, Some(cookie)) => send(request(Method.GET, "/api/v1/whoami", None, None).putHeaders(Header.Raw(CIString("Cookie"), cookie),
+        Header.Raw(CIString("Origin"), Accounts.Origin))).map { reply =>
+      val identity = reply.as(api.Identity.codecJson)
+      Session(cookie, identity.actor, identity.tokenId)
+    }
+    case (reply, None) => IO.raiseError(new AssertionError(s"the sign-in of $account set no cookie: ${reply.status}"))
+  }
+  /** The browser session of `account` this fixture signed in first, kept for the routes' later requests. */
+  def session(account: String): IO[Session] = sessions.get.map(_.get(account)).flatMap {
+    case Some(found) => IO.pure(found)
+    case None => signIn(account).flatTap(fresh => sessions.update(_.updated(account, fresh)))
+  }
+  /** `request` as a browser tab of `session` sends it: the cookie, the service's origin and the tab's actor. */
+  def asBrowser(request: Request[IO], session: Session): Request[IO] = request.putHeaders(Header.Raw(CIString("Cookie"), session.cookie),
+    Header.Raw(CIString("Origin"), Accounts.Origin), Header.Raw(CIString(Routes.ActorHeader), session.actor))
+  /** A request of the browser session of `account`. */
+  def browser[A](operation: String, account: String, codec: BaboonJsonCodec[A], value: A): IO[Reply] = session(account).flatMap(found =>
+    send(asBrowser(request(Method.POST, "/api/v1/" + operation, None, Some(Wire.encode(codec, value).noSpaces)), found)))
+  def browserGet(path: String, account: String): IO[Reply] = session(account).flatMap(found => send(asBrowser(request(Method.GET, path, None, None), found)))
+  /** The browser session of `account` is forgotten: the next request of the account signs in afresh. */
+  def forget(account: String): IO[Unit] = sessions.update(_ - account)
+  /** A sign-out of `session` on the account plane. */
+  def signOut(session: Session): IO[Reply] = account(Method.POST, "/logout", Some(session.cookie), Some(Json.obj()), Routes.ActorHeader -> session.actor)
+
+  /** Installs and publishes `config` as a reload does, and tells what it changed. */
+  def reload(config: AuthConfig): IO[Either[Throwable, BlabberAuth]] = accounts.reload(IO(BlabberAuth.load(config)))
 
   def attach(token: String, session: String, nick: String, room: String = "deploy-sync", topic: Option[String] = None, accept: api.Accept = api.Accept.Room): IO[Reply] =
     call("attach", token, api.AttachRequest.codecJson, api.AttachRequest(room, session, Routes.agent(session), nick, "", accept, topic))
@@ -107,30 +196,45 @@ final class Routes(val world: World, val http: Http, val hub: LiveHub, val sessi
     call("pull", token, api.PullRequest.codecJson, api.PullRequest(room, session, after, 50, waitMs, api.Activity.Idle))
 }
 object Routes {
+  /** The session cookie of the fixture's plain-HTTP origin. */
+  val Cookie = "blabber-dev"
+  val ActorHeader = "X-Account-Actor"
   /** What the fixture's clients report for a `pi:<id>` session. */
   def agent(session: String): api.AgentInfo = api.AgentInfo("tester", "host-1.example", "pi", session.stripPrefix("pi:"), "anthropic/claude-sonnet-4-5", "medium")
 
   /** The interval a test of the live socket injects; the production heartbeat is asserted on its own. */
   val Heartbeat: FiniteDuration = 7.seconds
 
-  def create(limits: Limits, store: ChatStore, live: LiveLimits): Resource[IO, Routes] = for {
-    world <- Resource.eval(World.create(store, limits))
+  def create(limits: Limits, store: ChatStore, live: LiveLimits, backend: TestClock => AccountBackend, told: Boolean): Resource[IO, Routes] =
+    create(limits, store, live, backend, told, blabber.support.SearchSetup.lexical)
+  /** `search`: how the world searches (an embedding client for the modes that need one). */
+  def create(limits: Limits, store: ChatStore, live: LiveLimits, backend: TestClock => AccountBackend, told: Boolean,
+    search: blabber.support.SearchSetup): Resource[IO, Routes] = for {
+    world <- Resource.eval(World.create(store, store, limits, blabber.application.PostLimiter.Capacity, othersDirectAllowed = true, search))
     lines <- Resource.eval(Ref.of[IO, Vector[String]](Vector.empty))
     connections <- Resource.eval(Connections.create)
-    sessions <- Resource.eval(TestSessions.create)
     readsFail <- Resource.eval(Ref.of[IO, Boolean](false))
-    rechecked <- Resource.eval(Ref.of[IO, Map[String, Option[Caller]]](Map.empty))
+    sessions <- Resource.eval(Ref.of[IO, Map[String, Session]](Map.empty))
     log = (line: String) => lines.update(_ :+ line)
+    clock = new TestClock(Fixtures.Start)
+    accounts <- ImperativeRuntime.resource(clock, PasswordHasher.Pbkdf2).evalMap { runtime =>
+      val chosen = backend(clock)
+      AccountLayer.create(chosen.storage, chosen.installation, Accounts.auth, runtime, IndexingPolicy.defaults, new AttemptLimiter(AttemptLimiter.Capacity, clock),
+        Http.json, Http.labelled, Http.BodyReadTimeout, chosen.standing, log)
+    }
+    _ <- Resource.eval(accounts.install(Accounts.auth))
     // The service's reads; while `readsFail` is set, what an account may read cannot be read.
     reads = new blabber.application.LiveReads {
       def members(rooms: Set[String]): IO[Map[String, Set[String]]] = world.service.members(rooms)
       def readableRooms(caller: Caller): IO[Map[String, Int]] =
         readsFail.get.ifM(IO.raiseError(new IllegalStateException("store unavailable")), world.service.readableRooms(caller))
     }
-    hub <- LiveHub.resource(reads, sessions, world.service, world.commits, live, LiveTiming(Heartbeat), world.time, log)
+    hub <- LiveHub.resource(reads, world.service, world.commits, live, LiveTiming(Heartbeat), world.time, log)
+    _ <- Resource.eval(IO.whenA(told)(accounts.attach(hub)))
     ws <- Resource.eval(WebSocketBuilder2[IO])
-  } yield new Routes(world, new Http(TestCallers(Callers.bearer(Accounts.auth), rechecked), sessions, world.service, world.search, hub, connections,
-    Http.maxRequestBytes(limits), log), hub, sessions, lines, connections, readsFail, rechecked, ws)
+  } yield new Routes(world, new Http(accounts.callers, accounts.origins, accounts.accounts, world.service, world.search, hub, connections,
+    Http.maxRequestBytes(limits), log), hub, accounts, clock, lines, connections, readsFail, sessions, ws)
+  def create(limits: Limits, store: ChatStore, live: LiveLimits): Resource[IO, Routes] = create(limits, store, live, AccountBackend.memory, told = true)
   def create(limits: Limits, store: ChatStore): Resource[IO, Routes] = create(limits, store, Fixtures.live)
-  def create(limits: Limits): Resource[IO, Routes] = Resource.eval(IO(new MemoryChatStore)).flatMap(create(limits, _))
+  def create(limits: Limits): Resource[IO, Routes] = Resource.eval(IO(new MemoryChatStore(_ => true))).flatMap(create(limits, _))
 }

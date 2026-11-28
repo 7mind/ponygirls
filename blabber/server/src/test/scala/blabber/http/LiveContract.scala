@@ -11,7 +11,7 @@ import org.http4s.websocket.WebSocketFrame
 import scala.concurrent.duration.*
 
 /** The live hub and its sockets on the service, without a listener: the test is the socket's writer, taking one frame
-  * at a time ([[LiveSocket.take]]) once every commit was offered ([[LiveCommits.settled]]); a writer that does not take
+  * at a time ([[LiveSocket.take]]) once every commit was offered ([[LiveCommits.whenSettled]]); a writer that does not take
   * is a stalled one. A hint is sent for a room exactly when the socket's account may read the room when that hint is
   * taken; `rooms` when a pending room was refused, or what the account may read, or its administrator role, changed.
   * Run against every [[StoreAdapter]]. */
@@ -21,16 +21,16 @@ abstract class LiveContract(adapter: StoreAdapter) extends ChatSuite {
   private final class Live(val world: World, val hub: LiveHub, val sessions: TestSessions, val lines: Ref[IO, Vector[String]], val gate: Ref[IO, Option[Gate]]) {
     /** A socket of `caller`'s session, opened once every commit so far was offered, whose first take (which only learns
       * what the account may read) has happened. */
-    def socket(caller: Caller): Resource[IO, LiveSocket] = Resource.eval(eventually("every commit was offered")(world.commits.settled)) *> registered(caller).evalTap { socket =>
+    def socket(caller: Caller): Resource[IO, LiveSocket] = Resource.eval(world.commits.whenSettled) *> registered(caller).evalTap { socket =>
       socket.take.map(first => assertEquals(first, None))
     }
     /** A socket of `caller`'s session that has taken nothing yet. */
     def registered(caller: Caller): Resource[IO, LiveSocket] =
-      hub.register(caller).evalMap(_.fold(IO.raiseError[LiveSocket](new AssertionError("the socket was refused")))(IO.pure))
+      hub.register(caller, sessions.standing(caller)).evalMap(_.fold(IO.raiseError[LiveSocket](new AssertionError("the socket was refused")))(IO.pure))
     /** What a writer that keeps taking sends, once every commit so far was offered. */
-    def sent(socket: LiveSocket): IO[Vector[WebSocketFrame]] = eventually("every commit was offered")(world.commits.settled) *> drain(socket)
+    def sent(socket: LiveSocket): IO[Vector[WebSocketFrame]] = world.commits.whenSettled *> drain(socket)
     def drain(socket: LiveSocket): IO[Vector[WebSocketFrame]] = socket.take.flatMap(_.fold(IO.pure(Vector.empty[WebSocketFrame]))(frame => drain(socket).map(frame +: _)))
-    def offered: IO[Unit] = eventually("every commit was offered")(world.commits.settled)
+    def offered: IO[Unit] = world.commits.whenSettled
     def presence(handle: String, room: String = MainRoom): IO[Presence] = world.participant(Root, handle, room).map(_.presence)
   }
   private def check(name: String, limits: LiveLimits = Fixtures.live, reads: (World, Ref[IO, Option[Gate]]) => LiveReads = gated)(body: Live => IO[Unit]): Unit =
@@ -41,7 +41,7 @@ abstract class LiveContract(adapter: StoreAdapter) extends ChatSuite {
           sessions <- Resource.eval(TestSessions.create)
           lines <- Resource.eval(Ref.of[IO, Vector[String]](Vector.empty))
           gate <- Resource.eval(Ref.of[IO, Option[Gate]](None))
-          hub <- LiveHub.resource(reads(world, gate), sessions, world.service, world.commits, limits, LiveTiming(Routes.Heartbeat), world.time, line => lines.update(_ :+ line))
+          hub <- LiveHub.resource(reads(world, gate), world.service, world.commits, limits, LiveTiming(Routes.Heartbeat), world.time, line => lines.update(_ :+ line))
         } yield new Live(world, hub, sessions, lines, gate)).use(body)
       })
     }
@@ -312,12 +312,12 @@ abstract class LiveContract(adapter: StoreAdapter) extends ChatSuite {
   check("sockets per session and per account are limited; a closed socket frees its place", limits = Fixtures.live.copy(socketsPerAccount = 3, socketsPerSession = 2)) { live =>
     import live.*
     val second = AlicePerson.copy(credentialId = "session-a2")
-    hub.register(AlicePerson).use { a1 =>
-      hub.register(AlicePerson).use { a2 =>
-        hub.register(AlicePerson).use { refused =>
-          hub.register(second).use { b1 =>
-            hub.register(second).use { refusedByAccount =>
-              hub.register(BobPerson).use { other => for {
+    hub.register(AlicePerson, sessions.standing(AlicePerson)).use { a1 =>
+      hub.register(AlicePerson, sessions.standing(AlicePerson)).use { a2 =>
+        hub.register(AlicePerson, sessions.standing(AlicePerson)).use { refused =>
+          hub.register(second, sessions.standing(second)).use { b1 =>
+            hub.register(second, sessions.standing(second)).use { refusedByAccount =>
+              hub.register(BobPerson, sessions.standing(BobPerson)).use { other => for {
                 _ <- IO(assertEquals(List(a1, a2, b1, other).map(_.nonEmpty), List(true, true, true, true)))
                 _ <- IO(assertEquals((refused, refusedByAccount), (None, None)))
                 open <- hub.open
@@ -327,7 +327,7 @@ abstract class LiveContract(adapter: StoreAdapter) extends ChatSuite {
           }
         }
       }
-    } *> hub.open.map(open => assertEquals(open, 0)) *> hub.register(AlicePerson).use(again => IO(assert(again.nonEmpty)))
+    } *> hub.open.map(open => assertEquals(open, 0)) *> hub.register(AlicePerson, sessions.standing(AlicePerson)).use(again => IO(assert(again.nonEmpty)))
   }
 
   check("control frames beyond the bound of frames or of bytes close the socket with 1013", limits = Fixtures.live.copy(queuedFrames = 2, queuedBytes = 300)) { live =>
@@ -455,8 +455,8 @@ abstract class LiveContract(adapter: StoreAdapter) extends ChatSuite {
     _ <- presence("alice/human").map(assertEquals(_, Presence.Away))
     // A hub of its own, ended while its socket still reports.
     otherCommits <- LiveCommits.create
-    _ <- LiveHub.resource(world.service, sessions, world.service, otherCommits, Fixtures.live, LiveTiming(Routes.Heartbeat), world.time, _ => IO.unit).use { other =>
-      other.register(AlicePerson).allocated.flatMap { (socket, _) => socket.get.receive(ping(Some(MainRoom))) }
+    _ <- LiveHub.resource(world.service, world.service, otherCommits, Fixtures.live, LiveTiming(Routes.Heartbeat), world.time, _ => IO.unit).use { other =>
+      other.register(AlicePerson, sessions.standing(AlicePerson)).allocated.flatMap { (socket, _) => socket.get.receive(ping(Some(MainRoom))) }
     }
     _ <- presence("alice/human").map(assertEquals(_, Presence.Away))
   } yield () }
@@ -521,6 +521,38 @@ abstract class LiveContract(adapter: StoreAdapter) extends ChatSuite {
     _ <- world.time.advance(1.milli)
     outside <- presence("alice/human")
     _ = assertEquals(outside, Presence.Away)
+  } yield () }
+
+  check("a session that ends between the socket's check and its read of the rooms closes the socket as signed out (4401), not as an outage") { live => import live.*; for {
+    _ <- world.join(AlicePerson)
+    ended = new java.util.concurrent.atomic.AtomicBoolean(false)
+    // The caller as the store's transaction reads it: unauthorized once the session has ended.
+    caller = AlicePerson.copy(check = (admitted, _) => if (ended.get) throw Fault.unauthorized else admitted)
+    socket <- registered(caller).allocated.map(_._1)
+    entered <- Deferred[IO, Unit]
+    release <- Deferred[IO, Unit]
+    _ <- gate.set(Some(new Gate(entered, release)))
+    taking <- socket.take.start
+    _ <- entered.get
+    _ = ended.set(true)
+    _ <- release.complete(())
+    first <- taking.joinWithNever
+    _ = assertEquals(closed(first.toVector), Vector(LiveHub.SignedOut))
+  } yield () }
+
+  check("an ended session's close wins over a close for another reason that is not yet written") { live => import live.*; for {
+    _ <- world.join(AlicePerson)
+    earlier <- socket(AlicePerson).allocated.map(_._1)
+    _ <- earlier.close(LiveHub.TryLater)
+    _ <- hub.endSession(AlicePerson.credentialId)
+    frames <- drain(earlier)
+    _ = assertEquals(closed(frames), Vector(LiveHub.SignedOut))
+    // And once decided, no later close replaces it.
+    other <- socket(AlicePerson).allocated.map(_._1)
+    _ <- hub.endSession(AlicePerson.credentialId)
+    _ <- other.close(LiveHub.TryLater)
+    otherFrames <- drain(other)
+    _ = assertEquals(closed(otherFrames), Vector(LiveHub.SignedOut))
   } yield () }
 }
 
