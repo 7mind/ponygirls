@@ -1,12 +1,11 @@
 /**
  * An authenticator of the run (RFC 6238 codes from `shared/account-web/tests/e2e/flow.mjs`). The server accepts a code
  * of the steps {T-1, T, T+1} and each step once per account; codes are taken in ascending steps from that window, as
- * the shared flow takes them. Only when the window holds no unused step does it wait for the next step boundary: the
- * TOTP step is the protocol's 30 s, which the run does not control; every such wait is journaled.
+ * the shared flow takes them. The run never waits for a step: a scenario that needs more codes of one account than the
+ * window holds fails (each account of the run takes at most two: its key's proof and one sign-in).
  */
 import { randomBytes } from "node:crypto";
 import { totpCode } from "../../../shared/account-web/tests/e2e/flow.mjs";
-import type { Journal } from "./journal.ts";
 import type { Secrets } from "./secrets.ts";
 
 const STEP_SECONDS = 30;
@@ -50,13 +49,11 @@ export class Authenticator {
     return this.secrets.add(totpCode(this.key, step) as string);
   }
 
-  async nextCode(journal: Journal, purpose: string): Promise<string> {
-    for (;;) {
-      const step = this.usable();
-      if (step !== null) { this.last = step; return this.secrets.add(totpCode(this.key, step) as string); }
-      const ms = Math.ceil((STEP_SECONDS - ((Date.now() / 1000) % STEP_SECONDS)) * 1000) + 250;
-      journal.observation(`waited ${ms} ms for the next TOTP step (${purpose})`);
-      await new Promise((resolve) => setTimeout(resolve, ms));
-    }
+  /** The next unused step's code; a failure (a fixed message) when the window holds none. */
+  nextCode(purpose: string): string {
+    const step = this.usable();
+    if (step === null) throw new Error(`no unused authenticator step in the accepted window (${purpose})`);
+    this.last = step;
+    return this.secrets.add(totpCode(this.key, step) as string);
   }
 }

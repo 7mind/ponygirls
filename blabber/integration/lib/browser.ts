@@ -8,6 +8,9 @@ import { chromium, type Browser, type BrowserContext, type Page } from "playwrig
 import { PLAIN_HTTP_COOKIE } from "../../contract-suite/src/http.ts";
 import type { Device } from "./http.ts";
 import { HOSTNAME } from "./environment.ts";
+import { redacted } from "../../web/tests-browser/scenes.ts";
+
+export { redacted };
 
 /** How long one step of the page may take before the scenario fails (a bound, never a wait for an outcome). */
 export const UI_BOUND_MS = 30_000;
@@ -60,16 +63,17 @@ export const loginCard = (page: Page) => page.locator("form[data-account-login]"
 export const userButton = (page: Page, id: string) => page.getByRole("button", { name: `Account: ${id}` });
 
 /** Signs in through the shared module's login card (password, then the code when the account requires one). */
-export async function signInThroughPage(page: Page, login: string, password: string, code?: () => Promise<string>): Promise<void> {
+export async function signInThroughPage(page: Page, login: string, password: string, code?: () => string): Promise<void> {
   const card = loginCard(page);
   await card.waitFor();
   await card.getByLabel("Username", { exact: true }).fill(login);
-  await card.getByLabel("Password", { exact: true }).fill(password);
+  await redacted(() => card.getByLabel("Password", { exact: true }).fill(password), `type ${login}'s password into the login card`);
   await card.getByRole("button", { name: "Sign in", exact: true }).click();
   if (code !== undefined) {
     const second = page.locator("form[data-account-login-totp]");
     await second.getByRole("heading", { name: "Enter your authenticator code" }).waitFor();
-    await second.getByLabel("6-digit code", { exact: true }).fill(await code());
+    const value = code();
+    await redacted(() => second.getByLabel("6-digit code", { exact: true }).fill(value), `type ${login}'s authenticator code`);
     await second.getByRole("button", { name: "Verify and sign in", exact: true }).click();
   }
 }

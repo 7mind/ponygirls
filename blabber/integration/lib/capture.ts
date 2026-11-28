@@ -33,12 +33,20 @@ export interface ControlFrame {
   length: number;
 }
 
+/** A TCP segment toward a watched port: its time, ports, whether it opens a connection, its payload's length; nothing of
+ * its content. */
+export interface Segment { at: number; sourcePort: number; destinationPort: number; syn: boolean; length: number }
+
+/** The segments toward one port while the watch lasts (`Capture.watch`). */
+export interface Watch { segments(): Segment[]; stop(): void }
+
 type Mode = "head" | "frames" | "discard";
 interface Stream { next: number; buffer: Buffer; mode: Mode }
 
 export class Capture {
   private readonly frameList: ControlFrame[] = [];
   private readonly streams = new Map<string, Stream>();
+  private readonly watches = new Map<number, Segment[]>();
   private pending: Buffer = Buffer.alloc(0);
   private headerRead = false;
   /** Streams the capture lost bytes of (a sequence gap): their frames end there. */
@@ -71,6 +79,14 @@ export class Capture {
 
   frames(): ControlFrame[] { return [...this.frameList]; }
 
+  /** From now on, every segment toward `port` (its metadata only: a connection opened, a payload's length), until stopped. */
+  watch(port: number): Watch {
+    if (this.watches.has(port)) throw new Error(`port ${port} is watched already`);
+    const segments: Segment[] = [];
+    this.watches.set(port, segments);
+    return { segments: () => [...segments], stop: () => { this.watches.delete(port); } };
+  }
+
   private feed(chunk: Buffer): void {
     this.pending = this.pending.length === 0 ? chunk : Buffer.concat([this.pending, chunk]);
     if (!this.headerRead) {
@@ -94,6 +110,8 @@ export class Capture {
     if (ip[9] !== 6) return;
     const tcp = ip.subarray((ip[0]! & 0x0f) * 4, Math.min(ip.readUInt16BE(2), ip.length));
     const sourcePort = tcp.readUInt16BE(0), destinationPort = tcp.readUInt16BE(2), seq = tcp.readUInt32BE(4), flags = tcp[13]!;
+    const watched = this.watches.get(destinationPort);
+    if (watched !== undefined) watched.push({ at, sourcePort, destinationPort, syn: (flags & SYN) !== 0, length: tcp.length - ((tcp[12]! >> 4) & 0x0f) * 4 });
     const key = `${sourcePort}>${destinationPort}`;
     if (flags & SYN) { this.streams.set(key, { next: (seq + 1) >>> 0, buffer: Buffer.alloc(0), mode: "head" }); return; }
     const stream = this.streams.get(key);

@@ -5,11 +5,14 @@
  * account module in the browser against the native executable, behind the proxy.
  *
  * Readings (README "Readings of the block"): both sign-up (erin, approved by the operator) and an invitation (frank) are
- * run; "enrollment with a second factor" is the invitation's redemption with an authenticator set up, and frank then
- * requires a code at every sign-in, so that "sign-in with the second factor" is a sign-in through the login card's
- * second step. The password change passes when the change succeeds and the new password signs in (a fresh profile);
- * whether the tab stays signed in afterwards is journaled as an observation, not judged (the owner's open decision).
- * "Found" is a search by another member of the room (alice, lexical, through the API) for a word of frank's message.
+ * run; "enrollment with a second factor" is the invitation's redemption with an authenticator set up and a code
+ * required at every sign-in (chosen in the enrollment form), so that "sign-in with the second factor" is frank's sign-in
+ * through the login card's second step. The password change is erin's, an account without a second factor: no account
+ * needs more than two steps of the authenticator's accepted window, and the run never waits for a step. It passes when
+ * the change succeeds and the new password signs in (a fresh profile); whether the tab stays signed in afterwards is
+ * journaled as an observation, not judged (the owner's open decision). The indexing preference and the tokens are
+ * erin's. "Found" is a search by another member of the room (alice, lexical, through the API) for a word of erin's
+ * message.
  * A token is used through the HTTP API (`whoami` with the bearer token); after revocation it is refused (401).
  */
 import assert from "node:assert/strict";
@@ -19,7 +22,7 @@ import { SearchRequest } from "@ponygirls/blabber-api/blabber/api/SearchRequest.
 import { SearchMode } from "@ponygirls/blabber-api/blabber/api/SearchMode.js";
 import type { Locator, Page } from "playwright-core";
 import { BlabberFailure } from "../../contract-suite/src/client.ts";
-import { accountMenu, loginCard, signInThroughPage, signOutThroughPage, userButton } from "../lib/browser.ts";
+import { accountMenu, loginCard, redacted, signInThroughPage, signOutThroughPage, userButton } from "../lib/browser.ts";
 import { requestId, type Device } from "../lib/http.ts";
 import type { Journal } from "../lib/journal.ts";
 import { Authenticator } from "../lib/totp.ts";
@@ -55,7 +58,7 @@ async function found(searcher: Device, room: string, word: string): Promise<numb
 
 async function run(world: World, journal: Journal): Promise<void> {
   const fresh = () => world.secrets.add(randomBytes(18).toString("base64url"));
-  const passwords = { erin: fresh(), frank: fresh(), frankChanged: fresh() };
+  const passwords = { erin: fresh(), erinChanged: fresh(), frank: fresh() };
 
   journal.step("the operator signs in through the page");
   const admin = await world.tab();
@@ -72,8 +75,9 @@ async function run(world: World, journal: Journal): Promise<void> {
   const erinKey = await readKey(world, signup);
   await signup.getByLabel("Username", { exact: true }).fill(ERIN);
   await signup.getByLabel("E-mail", { exact: true }).fill(`${ERIN}@example.test`);
-  await signup.getByLabel("Password", { exact: true }).fill(passwords.erin);
-  await signup.getByLabel("Enter the 6-digit code the app shows", { exact: true }).fill(erinKey.setupCode());
+  await redacted(() => signup.getByLabel("Password", { exact: true }).fill(passwords.erin), "type erin's password into the sign-up form");
+  const erinSetup = erinKey.setupCode();
+  await redacted(() => signup.getByLabel("Enter the 6-digit code the app shows", { exact: true }).fill(erinSetup), "type erin's setup code");
   await button(signup, "Create account").click();
   await erin.page.locator('[data-view="signup-pending"]').getByRole("heading", { name: "Account created — waiting for approval" }).waitFor();
 
@@ -105,16 +109,19 @@ async function run(world: World, journal: Journal): Promise<void> {
 
   journal.step("enrollment: frank redeems the link with an authenticator and is signed in");
   const frank = await world.tab();
-  await frank.page.goto(link);
+  await redacted(() => frank.page.goto(link), "open frank's invitation link");
   const form = frank.page.locator('form[data-view="enrollment"]');
   await form.getByRole("heading", { name: "Finish setting up your account" }).waitFor();
   const frankKey = await readKey(world, form);
   await form.getByLabel("E-mail", { exact: true }).fill(`${FRANK}@example.test`);
-  await form.getByLabel("Password", { exact: true }).fill(passwords.frank);
-  await form.getByLabel("Enter the 6-digit code the app shows", { exact: true }).fill(frankKey.setupCode());
+  await redacted(() => form.getByLabel("Password", { exact: true }).fill(passwords.frank), "type frank's password into the enrollment form");
+  const frankSetup = frankKey.setupCode();
+  await redacted(() => form.getByLabel("Enter the 6-digit code the app shows", { exact: true }).fill(frankSetup), "type frank's setup code");
+  // The requirement is set at enrollment: frank's key then proves itself once and signs in once, two steps of the window.
+  await form.getByRole("checkbox", { name: /^Also require a code at every sign-in/ }).check();
   await button(form, "Create account and sign in").click();
   await userButton(frank.page, FRANK).waitFor({ timeout: SIGNED_IN_BOUND_MS });
-  journal.check("frank: enrolled by invitation with an authenticator, signed in");
+  journal.check("frank: enrolled by invitation with an authenticator, a code required at every sign-in, signed in");
 
   journal.step("the profile: frank changes the e-mail; it persists");
   await accountMenu(frank.page, FRANK, "Account");
@@ -128,55 +135,49 @@ async function run(world: World, journal: Journal): Promise<void> {
   await section(frank.page, "profile").waitFor();
   assert.equal(await section(frank.page, "profile").getByLabel("E-mail", { exact: true }).inputValue(), changedEmail, "the e-mail persists");
 
-  journal.step("frank requires a code at every sign-in, signs out, and signs in with the second factor");
-  await accountNav(frank.page, "Two-factor", "two-factor");
-  await section(frank.page, "two-factor").getByRole("checkbox", { name: /^Require a code at every sign-in/ }).click();
-  const confirm = dialog(frank.page, "Require a code at every sign-in?");
-  await confirm.getByLabel("Authenticator code", { exact: true }).fill(await frankKey.nextCode(journal, "require a code"));
-  await button(confirm, "Require codes").click();
-  await toast(frank.page, "Codes are now required at sign-in");
+  journal.step("frank signs out and signs in with the second factor");
   await signOutThroughPage(frank.page, FRANK);
-  await signInThroughPage(frank.page, FRANK, passwords.frank, () => frankKey.nextCode(journal, "sign-in second step"));
+  await signInThroughPage(frank.page, FRANK, passwords.frank, () => frankKey.nextCode("sign-in second step"));
   await userButton(frank.page, FRANK).waitFor();
   journal.check("frank: signed in with password and code");
 
-  journal.step("password change through the module");
-  await world.open(frank.page, "#account/password");
-  const passwordSection = section(frank.page, "password");
+  journal.step("password change through the module (erin, an account without a second factor)");
+  await world.open(erin.page, "#account/password");
+  const passwordSection = section(erin.page, "password");
   await passwordSection.waitFor();
-  await passwordSection.getByLabel("Current password", { exact: true }).fill(passwords.frank);
-  await passwordSection.getByLabel("New password", { exact: true }).fill(passwords.frankChanged);
-  const changed = frank.page.waitForResponse((response) => new URL(response.url()).pathname === "/api/account/v1/profile/password");
+  await redacted(() => passwordSection.getByLabel("Current password", { exact: true }).fill(passwords.erin), "type erin's current password");
+  await redacted(() => passwordSection.getByLabel("New password", { exact: true }).fill(passwords.erinChanged), "type erin's new password");
+  const changed = erin.page.waitForResponse((response) => new URL(response.url()).pathname === "/api/account/v1/profile/password");
   await button(passwordSection, "Change password").click();
   const answer = await changed;
   assert.equal(answer.status(), 200, `the password change succeeded (${answer.status()})`);
-  // Observation only (not judged): what the tab shows first, and whether it is signed in as frank within the bound.
+  // Observation only (not judged): what the tab shows first, and whether it is signed in as erin within the bound.
   const first = await Promise.race([
-    loginCard(frank.page).waitFor().then(() => "the login card", () => "neither the login card nor the notice"),
-    frank.page.getByText("Password changed.", { exact: false }).waitFor().then(() => "the notice \"Password changed.\"", () => "neither the login card nor the notice"),
+    loginCard(erin.page).waitFor().then(() => "the login card", () => "neither the login card nor the notice"),
+    erin.page.getByText("Password changed.", { exact: false }).waitFor().then(() => "the notice \"Password changed.\"", () => "neither the login card nor the notice"),
   ]);
-  const settled = await userButton(frank.page, FRANK).waitFor({ timeout: OBSERVATION_BOUND_MS }).then(() => "signed in as frank", () => `not signed in within ${OBSERVATION_BOUND_MS / 1000} s`);
-  const cookieWorks = (await frank.context.request.get(`${world.origin}/api/v1/whoami`, { headers: { "X-Blabber-Version": "0.2.0" } })).status();
-  journal.observation(`after the password change the tab first showed ${first}; then ${settled}, showing ${await loginCard(frank.page).count() > 0 ? "the login card" : "no login card"}; the profile's cookie answers whoami with ${cookieWorks}`);
+  const settled = await userButton(erin.page, ERIN).waitFor({ timeout: OBSERVATION_BOUND_MS }).then(() => "signed in as erin", () => `not signed in within ${OBSERVATION_BOUND_MS / 1000} s`);
+  const cookieWorks = (await erin.context.request.get(`${world.origin}/api/v1/whoami`, { headers: { "X-Blabber-Version": "0.2.0" } })).status();
+  journal.observation(`after the password change the tab first showed ${first}; then ${settled}, showing ${await loginCard(erin.page).count() > 0 ? "the login card" : "no login card"}; the profile's cookie answers whoami with ${cookieWorks}`);
 
-  journal.step("the new password signs in (a fresh profile, with the code)");
+  journal.step("the new password signs in (a fresh profile)");
   const later = await world.tab();
   await world.open(later.page, "");
-  await signInThroughPage(later.page, FRANK, passwords.frankChanged, () => frankKey.nextCode(journal, "sign-in with the new password"));
-  await userButton(later.page, FRANK).waitFor();
+  await signInThroughPage(later.page, ERIN, passwords.erinChanged);
+  await userButton(later.page, ERIN).waitFor();
   journal.check("the new password signs in");
 
-  journal.step("indexing: frank's message is found, then not after turning indexing off, then found again after turning it on");
+  journal.step("indexing: erin's message is found, then not after turning indexing off, then found again after turning it on");
   const room = world.unique("indexing");
   const word = `quartz${randomBytes(4).toString("hex")}`;
   world.secrets.add(word);
-  const frankDevice = await world.deviceOf(later);
+  const erinDevice = await world.deviceOf(later);
   const alice = await world.signedIn("alice");
-  await frankDevice.person().join(new JoinRequest(room, "", undefined), never);
+  await erinDevice.person().join(new JoinRequest(room, "", undefined), never);
   await alice.person().join(new JoinRequest(room, "", undefined), never);
-  const posted = await frankDevice.person().say(new SayRequest(room, [], world.body(`notes about ${word}`), undefined, requestId()), never);
+  const posted = await erinDevice.person().say(new SayRequest(room, [], world.body(`notes about ${word}`), undefined, requestId()), never);
   assert.deepEqual(await found(alice, room, word), [posted.seq], "found while indexing is on");
-  await accountMenu(later.page, FRANK, "Account");
+  await accountMenu(later.page, ERIN, "Account");
   const indexingCard = section(later.page, "profile").getByRole("region", { name: "Indexing", exact: true });
   const toggle = indexingCard.getByRole("checkbox", { name: "Index my data", exact: true });
   await indexingCard.getByText("On", { exact: true }).waitFor();
@@ -205,13 +206,13 @@ async function run(world: World, journal: Journal): Promise<void> {
   await button(dialog(later.page, "Hide the secret for good?"), "Yes, I have saved it").click();
   await secretPanel.waitFor({ state: "detached" });
   const identity = await world.session(token).whoami(never);
-  assert.equal(identity.userId, FRANK, "the issued token is frank's");
+  assert.equal(identity.userId, ERIN, "the issued token is erin's");
   await button(later.page, `Revoke ${tokenName}`).click();
   await button(dialog(later.page, `Revoke “${tokenName}”?`), "Revoke token").click();
   await later.page.getByText("Revoked", { exact: false }).first().waitFor();
   const refused = await world.session(token).whoami(never).then(() => null, (error: unknown) => error);
   assert.ok(refused instanceof BlabberFailure && refused.status === 401, `the revoked token is refused (${refused instanceof BlabberFailure ? refused.status : "no failure"})`);
-  journal.check("the token answered whoami as frank, and 401 after its revocation");
+  journal.check("the token answered whoami as erin, and 401 after its revocation");
 }
 
 export const accountTransport: Scenario = {

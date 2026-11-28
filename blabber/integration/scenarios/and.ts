@@ -19,7 +19,7 @@ import type { Page, Route, WebSocket } from "playwright-core";
 import { BlabberFailure, type SessionClient } from "../../contract-suite/src/client.ts";
 import { audit } from "../../web/tests-browser/scenes.ts";
 import { closeCode, OPCODE } from "../lib/capture.ts";
-import { loginCard, pageHolds, signInThroughPage, userButton } from "../lib/browser.ts";
+import { loginCard, pageHolds, redacted, signInThroughPage, storageHolds, UI_BOUND_MS, userButton } from "../lib/browser.ts";
 import { header, raw, requestId, type Device } from "../lib/http.ts";
 import type { Journal } from "../lib/journal.ts";
 import { invite, setEnabled } from "../lib/people.ts";
@@ -167,12 +167,16 @@ async function restart(world: World, journal: Journal): Promise<void> {
   const room = world.unique("restart");
   const alice = await world.signedIn("alice"), bob = await world.signedIn("bob");
   for (const device of [alice, bob]) await device.person().join(new JoinRequest(room, "", undefined), never);
-  const { page } = await world.signedInTab(alice, `#/room/${room}`);
-  await indicator(page).and(page.locator('[data-state="connected"]')).waitFor();
+  journal.step("alice's and bob's tabs (two profiles) are connected in the room");
+  const pages: Array<{ account: string; page: Page }> = [];
+  for (const [account, device] of [["alice", alice], ["bob", bob]] as const) pages.push({ account, page: (await world.signedInTab(device, `#/room/${room}`)).page });
+  for (const { page } of pages) await indicator(page).and(page.locator('[data-state="connected"]')).waitFor();
   const before = await bob.person().say(new SayRequest(room, [], world.body("before the restart"), undefined, requestId()), never);
-  await message(page, before.seq).waitFor();
-  // A mark of this document: a reload would lose it.
-  await page.evaluate(() => { document.documentElement.dataset.integrationMark = "before the restart"; });
+  for (const { account, page } of pages) {
+    await message(page, before.seq).waitFor();
+    // A mark of this document: a reload would lose it.
+    await page.evaluate((mark) => { document.documentElement.dataset.integrationMark = mark; }, `${account} before the restart`);
+  }
 
   journal.step("the server is stopped (TERM to its recorded process)");
   const code = await world.env.stopServer();
@@ -181,61 +185,118 @@ async function restart(world: World, journal: Journal): Promise<void> {
   assert.equal(down.status, 503, "the proxy answers 503 while the backend is down");
   assert.deepEqual(JSON.parse(down.body), { code: "unavailable", message: "service unavailable", reason: null }, "the fixed Failure");
   assert.deepEqual(header(down, "Retry-After"), ["5"], "with Retry-After");
-  await indicator(page).and(page.locator(':not([data-state="connected"])')).waitFor();
-  journal.observation(`the tab's indicator while the server is down: ${await indicator(page).getAttribute("data-state")}`);
+  for (const { account, page } of pages) {
+    await indicator(page).and(page.locator(':not([data-state="connected"])')).waitFor();
+    journal.observation(`${account}'s indicator while the server is down: ${await indicator(page).getAttribute("data-state")}`);
+  }
 
-  journal.step("the server is started again with the unit's commands; the tab reconnects by itself");
+  journal.step("the server is started again with the unit's commands; each tab reconnects by itself");
   await world.env.startServer();
-  await indicator(page).and(page.locator('[data-state="connected"]')).waitFor({ timeout: RECONNECT_BOUND_MS });
-  assert.equal(await loginCard(page).count(), 0, "the tab is still signed in");
-  assert.equal(await page.evaluate(() => document.documentElement.dataset.integrationMark ?? null), "before the restart", "the same document: no reload");
-  const after = await bob.person().say(new SayRequest(room, [], world.body("after the restart"), undefined, requestId()), never);
-  await message(page, after.seq).waitFor();
-  await message(page, before.seq).waitFor();
-  journal.check("reconnected without a reload, signed in, the new message shown");
+  for (const { account, page } of pages) {
+    await indicator(page).and(page.locator('[data-state="connected"]')).waitFor({ timeout: RECONNECT_BOUND_MS });
+    assert.equal(await loginCard(page).count(), 0, `${account}'s tab is still signed in`);
+    assert.equal(await userButton(page, account).count(), 1, `${account}'s tab shows ${account}'s account`);
+    assert.equal(await page.evaluate(() => document.documentElement.dataset.integrationMark ?? null), `${account} before the restart`, `${account}'s tab is the same document: no reload`);
+  }
+  const after = await alice.person().say(new SayRequest(room, [], world.body("after the restart"), undefined, requestId()), never);
+  for (const { page } of pages) {
+    await message(page, after.seq).waitFor();
+    await message(page, before.seq).waitFor();
+  }
+  journal.check("both tabs reconnected without a reload, signed in, and show the message posted after the restart");
 }
 
 // ---------------------------------------------------------------------------------------------------------------------
 
+/** Nothing of alice's at the change of identity, before the driver navigates: neither the room only alice may read (its
+ * id) nor its message, the unconfirmed message or the draft, on the page or in browser storage. Names counts only. */
+async function nothingOfAlice(page: Page, which: string, aliceOnly: { room: string; body: string }, texts: string[]): Promise<void> {
+  assert.equal(await pageHolds(page, aliceOnly.room), false, `the room only alice may read is not on ${which}`);
+  for (const [index, text] of [aliceOnly.body, ...texts].entries()) {
+    assert.equal(await pageHolds(page, text), false, `text ${index + 1} of alice's is not on ${which}`);
+    assert.equal((await storageHolds(page, text)).inStorage, false, `text ${index + 1} of alice's is not in browser storage of ${which}`);
+  }
+  await audit(page, `on ${which} at the change of identity`);
+}
+
 async function secondAccount(world: World, journal: Journal): Promise<void> {
   const room = world.unique("second");
+  const own = world.unique("alice-only");
   const alice = await world.signedIn("alice"), bob = await world.signedIn("bob");
   for (const device of [alice, bob]) await device.person().join(new JoinRequest(room, "", undefined), never);
+  await alice.person().join(new JoinRequest(own, "", undefined), never);
+  const ownBody = world.body("in alice's own room");
+  const ownMessage = await alice.person().say(new SayRequest(own, [], ownBody, undefined, requestId()), never);
+
+  journal.step("alice's tab reads a room only alice may read, then the shared room");
+  const tab = await world.signedInTab(alice, `#/room/${own}`);
+  const { page, context } = tab;
+  await message(page, ownMessage.seq).waitFor();
+  await page.evaluate((id) => { location.hash = `#/room/${id}`; }, room);
 
   journal.step("alice's message is Not confirmed: the server stores it, the answer is lost");
-  const tab = await world.signedInTab(alice, `#/room/${room}`);
-  const { page, context } = tab;
   await composer(page).waitFor();
   await page.route("**/api/v1/say", async (route: Route) => { await route.fetch(); await route.abort("connectionreset"); });
   const unconfirmed = world.body("alice's unconfirmed words");
-  await textArea(page).fill(unconfirmed);
-  await textArea(page).press("Enter");
+  await redacted(() => textArea(page).fill(unconfirmed), "type alice's message");
+  await redacted(() => textArea(page).press("Enter"), "send alice's message");
   const uncertain = timeline(page).locator('article[data-state="uncertain"]');
   await uncertain.waitFor();
   await page.unroute("**/api/v1/say");
   const draft = world.body("alice's draft");
-  await textArea(page).fill(draft);
+  await redacted(() => textArea(page).fill(draft), "type alice's draft");
 
-  journal.step("bob signs in in another tab of the same browser (the account plane's sign-in from that tab)");
+  journal.step("another tab of the same browser shows alice's rooms, the room only alice may read among them");
   const other = await world.browsers.tab(context, tab.errors);
   await world.open(other, "");
   await userButton(other, "alice").waitFor();
-  const status = await other.evaluate(async ({ login, password }) => (await fetch("/api/account/v1/login", { method: "POST", credentials: "same-origin",
+  await other.waitForFunction((id) => document.documentElement.outerHTML.includes(id), own);
+
+  journal.step("bob signs in in that tab (the account plane's sign-in from it)");
+  const sent: string[] = [];
+  page.on("request", (request) => { if (new URL(request.url()).pathname === "/api/v1/say") sent.push(request.method()); });
+  let status = 0;
+  await redacted(async () => { status = await other.evaluate(async ({ login, password }) => (await fetch("/api/account/v1/login", { method: "POST", credentials: "same-origin",
     headers: { Accept: "application/json", "Content-Type": "application/json", "X-Account-Request": "1" }, body: JSON.stringify({ login, password }) })).status,
-    { login: "bob", password: world.password("bob") });
+    { login: "bob", password: world.password("bob") }); }, "sign bob in from the other tab");
   assert.equal(status, 200, "bob's sign-in in the other tab");
-  await other.reload();
+
+  journal.step("alice's tab leaves alice's workspace by itself (view 3e); a Retry, if still offered, is refused");
+  const notice = page.getByText("You are now signed in as bob. What was shown for alice has been cleared, with alice's drafts and unconfirmed messages.");
+  const retry = uncertain.getByRole("button", { name: "Retry" });
+  // The other tab's page announces the new identity (rule 9.13.10); without that notice, the Retry meets actor-mismatch.
+  const first = await Promise.race([notice.waitFor().then(() => "notice", () => "none"), retry.waitFor().then(() => "retry", () => "none")]);
+  if (first === "retry" && await notice.count() === 0) {
+    const retried = sent.length;
+    const answered = page.waitForResponse((response) => new URL(response.url()).pathname === "/api/v1/say", { timeout: UI_BOUND_MS });
+    const clicked = await retry.click({ timeout: UI_BOUND_MS }).then(() => true, () => false);
+    if (!clicked) {
+      // Only the product's removal of Retry (view 3e replacing the card) excuses a click that did not happen.
+      assert.ok(await notice.count() > 0, "the Retry click failed while the page did not show view 3e");
+      answered.catch(() => undefined);
+      journal.observation("Retry was offered, then removed by view 3e before the click");
+    } else if (sent.length > retried) {
+      const answer = await answered;
+      const failure = await answer.json().then((json: { code?: string; reason?: string | null }) => json, () => ({ code: undefined, reason: undefined }));
+      assert.ok(answer.status() === 401 || (answer.status() === 409 && failure.reason === "actor-mismatch"),
+        `the Retry was refused (status ${answer.status()}, ${failure.code ?? "no code"}, ${failure.reason ?? "no reason"})`);
+      journal.check(`alice's tab offered Retry after bob's sign-in; it was sent and refused (status ${answer.status()}, ${failure.reason ?? "no reason"})`);
+    } else {
+      answered.catch(() => undefined);
+      journal.observation("alice's tab offered Retry after bob's sign-in; the click sent no request");
+    }
+  } else journal.observation("alice's tab showed view 3e by itself after bob's sign-in in the other tab (no Retry offered)");
+  await notice.waitFor();
+  await userButton(page, "bob").waitFor();
+  assert.equal(await userButton(page, "alice").count(), 0, "alice's tab no longer shows alice's account");
   await userButton(other, "bob").waitFor();
 
-  journal.step("alice's tab: Retry is refused; the page shows bob's account with alice's drafts and unconfirmed messages cleared");
-  const notice = page.getByText("You are now signed in as bob. What was shown for alice has been cleared, with alice's drafts and unconfirmed messages.");
-  // The other tab's page announces the new identity (rule 9.13.10); without that notice, the Retry meets actor-mismatch.
-  const first = await Promise.race([notice.waitFor().then(() => "notice", () => "none"), uncertain.getByRole("button", { name: "Retry" }).waitFor().then(() => "retry", () => "none")]);
-  if (first === "retry" && await notice.count() === 0) {
-    journal.observation("alice's tab still offered Retry after bob's sign-in in the other tab; Retry clicked");
-    await uncertain.getByRole("button", { name: "Retry" }).click().catch(() => undefined);
-  } else journal.observation("alice's tab showed view 3e by itself after bob's sign-in in the other tab (no Retry needed)");
-  await notice.waitFor();
+  journal.step("at the change of identity, before any navigation: nothing of alice's in either tab");
+  await nothingOfAlice(page, "alice's tab", { room: own, body: ownBody }, [unconfirmed, draft]);
+  await nothingOfAlice(other, "the other tab", { room: own, body: ownBody }, [unconfirmed, draft]);
+  journal.check("both tabs show bob, and neither holds alice's room, its message, the unconfirmed message or the draft");
+
+  journal.step("alice's tab opens the shared room as bob");
   await page.evaluate((id) => { location.hash = `#/room/${id}`; }, room);
   await composer(page).waitFor();
   assert.equal(await textArea(page).inputValue(), "", "bob's composer holds nothing of alice's");
@@ -264,8 +325,8 @@ async function ownDirectSearch(world: World, journal: Journal): Promise<void> {
   const { page } = await world.signedInTab(alice, `#/room/${room}`);
   await message(page, sent.seq).waitFor();
   const field = page.getByRole("searchbox", { name: "Search messages in all your rooms" });
-  await field.fill(word);
-  await field.press("Enter");
+  await redacted(() => field.fill(word), "type alice's query");
+  await redacted(() => field.press("Enter"), "submit alice's query");
   await page.locator(`li[data-hit="${room}#${sent.seq}"]`).waitFor();
   journal.check("alice, its sender, finds it in the browser");
 
@@ -354,9 +415,9 @@ export const disabledAccountScenario: Scenario = { name: "disabled-account", par
 export const removalScenario: Scenario = { name: "removal-by-administrator", part: "A",
   criterion: "Removal by an administrator: the operator removes another account's agent session (attached through the HTTP API with a token issued in the run) and another account's person from the roster behind the dialog; both leave the active roster on the operator's page and on the removed person's open page; the session's pull and the person's post are refused (forbidden); the person still reads the room.", run: removal };
 export const restartScenario: Scenario = { name: "server-restart-with-tabs", part: "A",
-  criterion: "A server restart with tabs connected: while the server is down the proxy answers the fixed 503; after the unit's commands start it again the open tab reconnects by itself, still signed in, and shows a message posted after the restart.", run: restart };
+  criterion: "A server restart with tabs connected: while the server is down the proxy answers the fixed 503; after the unit's commands start it again each open tab (two profiles, alice's and bob's) reconnects by itself in its original document, still signed in, and shows a message posted after the restart.", run: restart };
 export const secondAccountScenario: Scenario = { name: "second-account-while-not-confirmed", part: "A",
-  criterion: "A second account signing in in another tab while a message is Not confirmed: the tab shows view 3e (alice's drafts and unconfirmed messages cleared), nothing of alice's is offered to bob or kept in storage, the server holds alice's message once and nothing under bob.", run: secondAccount };
+  criterion: "A second account signing in in another tab while a message is Not confirmed: the tab shows view 3e (alice's drafts and unconfirmed messages cleared); at the change of identity, before the driver navigates, neither tab shows or stores anything of alice's (a room only alice may read, its message, the draft, the unconfirmed message); nothing of alice's is offered to bob; the server holds alice's message once and nothing under bob.", run: secondAccount };
 export const ownDirectSearchScenario: Scenario = { name: "own-direct-message-search", part: "A",
   criterion: "A party searches for its own direct message: found (Q207). The sender in the dashboard's search, the recipient through the API; a member that is no party does not find it.", run: ownDirectSearch };
 export const retentionScenario: Scenario = { name: "retention-leaves-no-index-row", part: "A",

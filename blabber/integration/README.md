@@ -14,7 +14,10 @@ blabber/integration/run.sh page-through-proxy retention-leaves-no-index-row   # 
 `run.sh` refuses to start while the first number of `/proc/loadavg` is 60 or more. It prints one line per scenario,
 `passed  NAME  (seconds)` or `failed  NAME  REASON  (seconds)`, then a summary, and exits 1 when a scenario failed or
 none ran (2 for a usage error or a refusal). A reason never holds a secret, a cookie, a token or a message's text: every
-such value the run invents or receives is redacted from every line printed and journaled (`lib/secrets.ts`). A run takes
+such value the run invents or receives is redacted from every line printed and journaled (`lib/secrets.ts`); a failure's
+diagnostics are fixed fields (the step, a selector, a count, a status; each open profile's path, account, indicator and
+counts), never the page's text, and an action that types a secret fails with a fixed message. After the summary the
+driver prints how long after its teardown it exited (nothing it started is left to keep it alive). A run takes
 about three minutes, of which the heartbeat scenario takes 95 s of real time (the server's 30 s heartbeat is its subject).
 
 ## What it starts
@@ -55,7 +58,7 @@ Everything of a run is under `runs/<UTC time>-<pid>/` (ignored by Git, never com
 | `settings.json`, `rendering.json` | The run's settings and what the module rendered |
 | `state/` | The stack's state directory (credentials, nginx's temporary directories) |
 | `accounts/` | The declared people's password hashes |
-| `home/`, `runtime/` | The run's `HOME` (and XDG directories) and `XDG_RUNTIME_DIR` |
+| `home/`, `runtime/`, `tmp/` | The run's `HOME` (XDG directories, the empty Nix user configuration `nix-user.conf`), `XDG_RUNTIME_DIR`, and the `TMPDIR` of the build of the tools |
 | `pids/` | The recorded process id of each long-running child while it runs |
 
 The fixture's cluster lives in the namespace's private `/tmp` and is removed with it.
@@ -72,8 +75,11 @@ The fixture's cluster lives in the namespace's private `/tmp` and is removed wit
   recorded by id in `pids/` and ended by that id (TERM, then KILL after 15 s), the proxy first; the fixture stops its
   cluster after the driver; `namespace.sh` ends tcpdump by its id. Nothing is found by name or pattern.
 - **Environment.** Every shell first unsets each inherited variable whose name holds `TOKEN`, `API_KEY`, `SECRET` or
-  `PASSWORD`; the driver runs under `env -i` with only the variables `namespace.sh` names (a temporary `HOME` and XDG
-  directories under the run directory). The owner's files (`~/.local/state/blabber-pilot`, `~/.pi/agent/blabber.json`,
+  `PASSWORD`. `run.sh` creates the run directory with its `home/`, `runtime/` and `tmp/` before anything else; the Nix
+  client that builds the tools runs under `env -i` with the run's `HOME`, XDG and `TMPDIR` directories,
+  `NIX_USER_CONF_FILES` an empty file of the run's (no user configuration is read) and `NIX_REMOTE=daemon` (the
+  host's daemon, below); the driver runs under `env -i` with only the variables `namespace.sh` names (the same
+  directories, `TMPDIR` the private `/tmp`, the same Nix settings for the rendering). The owner's files (`~/.local/state/blabber-pilot`, `~/.pi/agent/blabber.json`,
   `blabber.token`) are never read; nothing under `~/.config`, `~/.local` or `/etc` is written.
 - **Accounts and secrets.** Every password, token, authenticator key and code, enrollment link and cookie is invented by
   the run or issued to it by its own server, and void when the run ends.
@@ -84,9 +90,13 @@ The fixture's cluster lives in the namespace's private `/tmp` and is removed wit
   Of the live sockets it keeps the control frames (close codes, ping nonces) and the length of each text frame (the
   live socket's text frames are hints and the page's own pings and pongs, never a message), in `logs/frames.log`. Each
   frame is seen twice: between Chromium and the listener, and between the proxy and the backend (the proxy relays a
-  socket's bytes unchanged). A stream whose capture has a gap is dropped from that point (counted, never guessed).
-- **What is not isolated.** The Nix daemon builds and fetches for the run (outside the namespaces, as for any build);
-  the flake's evaluation cache is the run's `HOME`'s.
+  socket's bytes unchanged). A stream whose capture has a gap is dropped from that point (counted, never guessed). Of a
+  port the driver watches (the backend's, while the proxy scenario's foreign requests are answered) it keeps each
+  segment's time, ports, whether it opens a connection, and its payload's length; nothing of its content.
+- **What is not isolated: the one exception.** Builds go through the host's Nix daemon (`NIX_REMOTE=daemon`): it
+  builds and fetches for the run outside the namespaces, with the system's Nix configuration (`/etc/nix`), and its
+  results are in the host's store, as for any build. The client's own state (the evaluation and fetcher caches) is the
+  run's `HOME`'s.
 
 ## Accounts of a run
 
@@ -113,7 +123,8 @@ and the profile takes its session cookie (`World.signedInTab`), as the browser w
 | `lib/browser.ts` | Chromium, profiles, sign-in through the login card, what a page or its storage holds |
 | `lib/world.ts` | What scenarios share (`World`) and the `Scenario` type |
 | `lib/people.ts` | Invitations, administrator flags, enablement, a seeded room with direct messages |
-| `lib/capture.ts`, `lib/database.ts`, `lib/totp.ts`, `lib/journal.ts`, `lib/secrets.ts` | The capture's frames; `psql` as the service's role; authenticator codes; journals; redaction |
+| `lib/capture.ts`, `lib/database.ts`, `lib/totp.ts`, `lib/journal.ts`, `lib/secrets.ts` | The capture's frames and the segments toward a watched port; `psql` as the service's role; authenticator codes; journals; redaction |
+| `lib/deadline.ts`, `lib/held.ts` | A deadline on an awaited event (its timer cleared when either side wins); answers held back from the page |
 | `scenarios/index.ts` | Every scenario of U19 in `full`'s order; parts B and C listed without a `run` |
 | `scenarios/*.ts` | Part A's scenarios |
 | `tsconfig.json` | The type check: `node_modules/.bin/tsc -p blabber/integration/tsconfig.json` after a run linked `node_modules` (Node on `PATH`) |
@@ -145,28 +156,47 @@ Where the block leaves a criterion open, the driver takes the reading closest to
 - **page-through-proxy.** "Every file of the page": every file Chromium loads for the page, signed out (with sign-up)
   and signed in (the room list, the account sections, Connect an agent), and in addition every file of the packaged
   web root and a missing file, requested through the proxy; for each, the four headers through the proxy are exactly
-  the backend's for the same request, once each, with the page's values. "Reaches no backend": no request line in the
-  server's log for any 421 request (a sentinel request after them is the only line).
+  the backend's for the same request, once each, with the page's values; every response Chromium received is checked,
+  not the last one per path. "Reaches no backend": in the capture of the backend's port, no connection opened and no
+  byte sent while the 421 requests are answered, and a known-good request after them (the positive control) opens
+  exactly one connection there (the rendered proxy keeps none open to the backend); the server's log has no request
+  line for them either (the control's is the only line).
 - **live-socket-heartbeat.** "With the session's cookie": the upgrade's request line names alice and the credential the
   page's `whoami` reported. "The browser answering": in the capture, each of the first two server pings reached the
   browser and its masked pong with the same payload reached the server, and the server sent a third ping (it sends one
-  only when the previous is answered). "Closes it with 4401": the server's close frame, as it reaches the browser.
-- **account-transport.** Both sign-up and an invitation; enrollment = the invitation's redemption with an authenticator;
-  then the account requires a code at sign-in. The profile = the e-mail change persisting. The password change passes
-  when it succeeds (200) and the new password signs in; what the tab shows afterwards is an observation. "Not found,
+  only when the previous is answered). "Survives the 30 s heartbeats": the two intervals between the first three pings,
+  from the capture's timestamps, are each in [29.999, 35] s (the server sleeps 30 s, checks the session, then pings).
+  "Closes it with 4401": the browser's own `CloseEvent` of that socket reports 4401 (a wrapper of `WebSocket`, installed
+  before the page's scripts, records it), and the server's close frame carries 4401.
+- **account-transport.** Both sign-up and an invitation; enrollment = the invitation's redemption with an authenticator
+  and the requirement of a code at every sign-in chosen in its form (frank); then frank signs in with the code. The
+  profile = the e-mail change persisting. The password change is erin's (the signed-up account, no second factor): no
+  account needs more than two steps of the authenticator's window, and the run never waits for a step. It passes when
+  it succeeds (200) and the new password signs in; what the tab shows afterwards is an observation. "Not found,
   then found again" = another member's lexical search in the room.
 - **taking-back-administrator-view.** The administrator is an invited account (a demotion is the operator's act on the
   account plane); for a search, the query the administrator typed is not "something read" and may stay in its field.
+  The switch going off is checked in a member room and in a room of others. A held (late) answer must be a success
+  holding the seeded rows or hit before the authority is taken back, else the scenario fails as "the held answer was
+  not what the scenario needs"; its arrival has a deadline of the scenario's. Not built against the real server: a
+  demotion the page learns only from a refusal or from `whoami` with the `rooms` frame suppressed (the real server
+  always sends the frame; the dashboard's in-memory cases cover it), and a search hit after the switch goes off (a
+  search never depends on the switch).
 - **disabled-account** (the block names it only): disabling in Users ends the open tab (the server's 4401), refuses the
   browser session, the account's token and its sign-in; enabling it lets it sign in.
 - **removal-by-administrator** (named only): the operator removes another account's agent session and person behind the
   dialog; both move to the roster's section of those who left on both pages; the session's pull and the person's say are
   `forbidden`; the person still reads history.
 - **server-restart-with-tabs** (named only; the sessions' part is B's): the fixed 503 while down; after the unit's
-  commands start the server again the tab reconnects by itself, signed in, and shows a message posted after.
+  commands start the server again each of two tabs (alice's and bob's profiles) reconnects by itself in its original
+  document, signed in, and shows a message posted after. The page's back-off runs on real time (no controlled clock):
+  the scenario waits for the reconnection as an event, with a deadline.
 - **second-account-while-not-confirmed**: as the dashboard's case 3e: bob signs in in another tab of the same browser
   (the account plane's login from that tab: the login card is not offered while alice is signed in); alice's tab shows
-  view 3e, nothing of alice's is offered to bob or stored in the browser, the server holds alice's message once.
+  view 3e and bob's account by itself; at that change, before the driver navigates either tab, neither tab shows or
+  stores anything of alice's (a room only alice may read, read in the tab before, its message, the draft, the
+  unconfirmed message); then nothing of alice's is offered to bob, and the server holds alice's message once. If Retry
+  is still offered, its click must happen or be excused by view 3e, and a request it sends must be refused.
 - **own-direct-message-search** (Q207): the sender finds it in the dashboard's search, the recipient through the API; a
   member that is no party does not (a control).
 - **retention-leaves-no-index-row** (Q206): the message's creation time is moved back past its room's retention in the

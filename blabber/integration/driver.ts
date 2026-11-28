@@ -95,6 +95,9 @@ async function main(): Promise<number> {
     capture?.close();
   }
   say(`${ran} ran, ${failed} failed, ${((Date.now() - started) / 1000).toFixed(1)} s`);
+  // The process exits when nothing it started is left (no process, socket or timer): how long after the teardown.
+  const tornDown = Date.now();
+  process.once("exit", () => say(`driver exited ${Date.now() - tornDown} ms after its teardown`));
   return failed > 0 || ran === 0 ? 1 : 0;
 }
 

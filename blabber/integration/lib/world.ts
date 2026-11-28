@@ -77,13 +77,22 @@ export class World {
   /** Page errors of every profile of the current scenario (none expected). */
   errors(): string[] { return this.tabs.flatMap((tab) => tab.errors); }
 
-  /** For a failure: each open profile's address (its fragment cut) and visible text, into the journal (redacted). */
+  /** For a failure: each open profile's state from fixed fields only (its path, the account its menu names, the live
+   * indicator's state, counts of the login card, messages, hits, dialogs and alerts), never the page's text. */
   async describe(journal: Journal): Promise<void> {
     for (const [index, tab] of this.tabs.entries()) {
       for (const page of tab.context.pages()) {
-        const url = page.url().replace(/#.*$/, "#…");
-        const text = await page.evaluate(() => document.body?.innerText ?? "").catch(() => "(no text)");
-        journal.failure(`profile ${index} ${url}: ${text.replace(/\s+/g, " ").slice(0, 1500)}`);
+        const path = URL.canParse(page.url()) ? new URL(page.url()).pathname : "(no address)";
+        const fields = await page.evaluate(() => ({
+          account: document.querySelector('button[aria-label^="Account: "]')?.getAttribute("aria-label")?.slice("Account: ".length) ?? null,
+          indicator: document.querySelector("button.conn")?.getAttribute("data-state") ?? null,
+          loginCards: document.querySelectorAll("form[data-account-login]").length,
+          messages: document.querySelectorAll("[role=log] [data-seq]").length,
+          hits: document.querySelectorAll("li[data-hit]").length,
+          dialogs: document.querySelectorAll("[role=dialog]").length,
+          alerts: document.querySelectorAll("[role=alert]").length,
+        })).catch(() => null);
+        journal.failure(`profile ${index} ${path}: ${fields === null ? "(not readable)" : JSON.stringify(fields)}`);
       }
     }
   }

@@ -21,15 +21,24 @@ if ! awk -v current="$load" -v limit="$LOAD_LIMIT" 'BEGIN { exit !(current < lim
 fi
 printf 'load at start: %s\n' "$load"
 
-nix=$(command -v nix)
-tools=$("$nix" build --impure --no-link --print-out-paths --file "$here/environment.nix" --argstr root "$root")
-field() { python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))[sys.argv[2]])' "$tools" "$1"; }
-ln -sfn "$(field nodeModules)" "$here/node_modules"
-
+# The run's private directories exist before anything else runs: the Nix client that builds the tools uses them as its
+# HOME, XDG and temporary directories, so that it reads no configuration and fills no cache of the invoking user's.
 run="$here/runs/$(date -u +%Y%m%dT%H%M%SZ)-$$"
 mkdir -p "$run"
 chmod 0700 "$run"
+mkdir -m 0700 "$run/home" "$run/runtime" "$run/tmp"
+: > "$run/home/nix-user.conf"
 printf 'run directory: %s\n' "${run#"$root"/}"
+
+# The Nix client, with an explicit environment: the run's HOME, XDG and TMP directories, no user configuration file (an
+# empty one of the run's), and the host's Nix daemon as the store (README "Isolation": the one exception).
+nix=$(command -v nix)
+nix_client=(/usr/bin/env -i HOME="$run/home" XDG_CONFIG_HOME="$run/home/.config" XDG_CACHE_HOME="$run/home/.cache"
+  XDG_STATE_HOME="$run/home/.local/state" XDG_DATA_HOME="$run/home/.local/share" XDG_RUNTIME_DIR="$run/runtime"
+  TMPDIR="$run/tmp" NIX_REMOTE=daemon NIX_USER_CONF_FILES="$run/home/nix-user.conf" PATH="$(dirname "$nix"):/usr/bin:/bin" "$nix")
+tools=$("${nix_client[@]}" build --impure --no-link --print-out-paths --file "$here/environment.nix" --argstr root "$root")
+field() { python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))[sys.argv[2]])' "$tools" "$1"; }
+ln -sfn "$(field nodeModules)" "$here/node_modules"
 
 # Outer namespace: root of a new user namespace (for the loopback and the capture), new network, mount and PID
 # namespaces; every process of the run is in that PID namespace and ends with it.
