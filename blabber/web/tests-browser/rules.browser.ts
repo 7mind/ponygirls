@@ -7,6 +7,7 @@ import assert from "node:assert/strict";
 import { after, before, test } from "node:test";
 import type { Page } from "playwright-core";
 import { Activity } from "@ponygirls/blabber-api/blabber/api/Activity.js";
+import { actorOf } from "../../contract-suite/src/memory/service.ts";
 import { openWorld, type World } from "./harness.ts";
 import { composer, fillIn, operations, pendingIn, puller, says, send, textArea } from "./participants.ts";
 import { main, message, same, scene, shows, timeline, until } from "./scenes.ts";
@@ -38,9 +39,13 @@ test("P6, U16-10: a tall card of the person's below a new direct message: the me
       return !(rect.bottom > box.top && rect.top < box.bottom);
     }), "its row is indeed out of the viewport");
     same(operations(world, "alice", "readMark"), marks, "no read mark for it");
+    // U16-12: the proof is the service's record of the mark at the direct message, after its row entered the viewport.
+    const marked = page.waitForResponse((response) => response.url().endsWith("/api/v1/read-mark") && Number(JSON.parse(response.request().postData() ?? "{}").seq) >= direct);
     await message(page, direct).scrollIntoViewIfNeeded();
-    await until(page, (seq) => Number(document.querySelector('[role="log"]')?.getAttribute("data-displayed-through")) >= seq, "displayed once in the viewport", direct);
-    await until(page, () => document.title === "tall-room · Blabber", "the read mark moved past it: the direct count gone");
+    await marked;
+    assert.ok(world.service.log.some((call) => call.operation === "readMark" && call.account === "alice" && (call.request as { seq: number }).seq >= direct), "the service recorded the mark at the direct message");
+    assert.ok(((await world.service.personClient(() => world.service.signIn("alice", undefined), actorOf("alice")).rooms(new AbortController().signal)).rooms
+      .find((entry) => entry.room.id === "tall-room")!.readSeq ?? 0) >= direct, "the person's mark in the service's own room list");
   }, { height: 700 });
 });
 
@@ -137,5 +142,56 @@ test("U16-11: a join's completion acts only on its own dialog and form view: a l
     await until(page, () => [...document.querySelectorAll(".rail-room .rail-name")].some((name) => name.textContent === "formed-room"), "the join completed (the rail lists the room)");
     same(await page.evaluate(() => location.hash), "#/room/elsewhere-room", "the later navigation stays");
     await page.unroute("**/api/v1/join");
+  });
+});
+
+test("U16-07: a room's Join dialog ends with the room's acts when the room is confirmed lost", async () => {
+  await world.agent("alice", "worker", "lost-room");
+  await world.join("alice", "kept-room");
+  await scene(world, "alice", "#/rooms", async ({ page }) => {
+    const row = main(page).locator(".rl-row").filter({ has: page.locator(".cell-title", { hasText: /^#lost-room$/ }) });
+    await row.getByRole("button", { name: "Join lost-room…" }).click();
+    const dialog = page.getByRole("dialog", { name: "Join lost-room?" });
+    await dialog.waitFor();
+    // The room leaves this account's list (as retention would remove its last record): a fresh, authoritative list.
+    await page.route("**/api/v1/rooms", async (route) => {
+      const answer = await route.fetch();
+      const body = await answer.json() as { rooms: Array<{ room: { id: string } }> };
+      await route.fulfill({ response: answer, json: { rooms: body.rooms.filter((entry) => entry.room.id !== "lost-room") } });
+    });
+    await world.say("alice", "kept-room", "a commit that makes the page read its list again");
+    await dialog.waitFor({ state: "detached" });
+    await page.unroute("**/api/v1/rooms");
+  });
+});
+
+test("P9, U16-05: a second tab opened with the same credential leaves the first tab's data, draft and unconfirmed send untouched and causes no read there", async () => {
+  await world.join("alice", "two-tabs");
+  await scene(world, "alice", "#/room/two-tabs", async ({ page, context, errors }) => {
+    await composer(page).waitFor();
+    await page.route(SAY, async (route) => { await route.fetch(); await route.abort("connectionreset"); });
+    await fillIn(textArea(page), "unconfirmed");
+    await textArea(page).press("Enter");
+    await pendingIn(page, "uncertain").waitFor();
+    await page.unroute(SAY);
+    await fillIn(textArea(page), "a draft in the first tab");
+    const firstTabReads: string[] = [];
+    page.on("request", (request) => { if (new URL(request.url()).pathname.startsWith("/api/v1/whoami")) firstTabReads.push(request.url()); });
+    // A listener of the test's own on the channel, created after the page's: a message reaches the page's object first.
+    const received = page.evaluate(() => new Promise<unknown>((resolve) => {
+      const channel = new BroadcastChannel("blabber.identity");
+      channel.onmessage = (event) => { channel.close(); resolve(event.data); };
+    }));
+    const second = await world.tab(context, errors, 0);
+    await second.goto(`${world.origin}/#/room/two-tabs`);
+    await composer(second).waitFor();
+    const notice = await received as { kind: string; userId?: string; tokenId?: string };
+    same([notice.kind, notice.userId, typeof notice.tokenId, Object.keys(notice).sort()], ["identity", "alice", "string", ["kind", "tokenId", "userId"]], "P9.2: the ids only");
+    // One render of the page after the notice was handled (React schedules through a MessageChannel, not the clock).
+    await page.evaluate(() => new Promise((resolve) => { const channel = new MessageChannel(); channel.port1.onmessage = () => resolve(null); channel.port2.postMessage(null); }));
+    same(firstTabReads.length, 0, "no identity read in the first tab");
+    await pendingIn(page, "uncertain").waitFor();
+    same(await textArea(page).inputValue(), "a draft in the first tab", "the draft untouched");
+    assert.ok((await page.getByRole("log").locator("article").count()) > 0, "the data untouched");
   });
 });

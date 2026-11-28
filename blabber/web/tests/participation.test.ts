@@ -502,5 +502,5 @@ test("the words: outlook lines of 6a to 6f, the composer's lines of Q210 and Q21
   same(classify(new ApiFailure(400, "invalid", "m", "room-archived", null), 0).kind, "generic", "a reason under another code is no reason");
   same(classify(new ApiFailure(429, "rate-limited", "m", null, 3000), 10), { kind: "rate-limited", retryAt: 3010 }, "the wait of Retry-After");
   const message = { seq: 9, to: ["alice/human", "bob/x"], sender: "alice/human", actor: "alice", body: "line one\nline two" } as unknown as Message;
-  same(replyDraft(message, "alice", null, "kept"), { text: "kept", direct: true, to: ["bob/x"], reply: { seq: 9, sender: "alice/human", firstLine: "line one", parties: ["alice", "bob"] }, note: null }, "a reply to the person's own direct message");
+  same(replyDraft(message, "alice", null, "kept", 3), { text: "kept", direct: true, to: ["bob/x"], reply: { seq: 9, sender: "alice/human", firstLine: "line one", parties: ["alice", "bob"] }, note: null, revision: 3 }, "a reply to the person's own direct message");
 });

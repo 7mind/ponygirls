@@ -5,7 +5,7 @@ import type { MessageActions, PendingActions, PendingView } from "../src/Timelin
 export const READING: { actions: MessageActions; pending: readonly PendingView[]; pendingActions: PendingActions; readFrom: number | null; displayed(seq: number): void } = {
   actions: { reply: null, outlooks: new Map() },
   pending: [],
-  pendingActions: { retry: () => undefined, dismiss: () => undefined, retryAt: null, now: () => 0 },
+  pendingActions: { retry: () => undefined, dismiss: () => undefined, takeBack: null, retryAt: null, now: () => 0 },
   readFrom: null,
   displayed: () => undefined,
 };

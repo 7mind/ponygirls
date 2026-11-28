@@ -258,6 +258,10 @@ export class Workspace {
   /** Rooms the person left in this page, with the count of list reads started before (P7). */
   private readonly departed = new Map<string, number>();
   private listReads = 0;
+  /** The rooms this actor had access to (a list entry or data under any read epoch), with the count of list reads
+   * started when it became known (U16-01). */
+  private readonly known = new Map<string, number>();
+  private know(room: string): void { if (!this.known.has(room)) this.known.set(room, this.listReads); }
 
   constructor(identity: Identity, deps: WorkspaceDeps) {
     this.identity = identity;
@@ -274,13 +278,20 @@ export class Workspace {
       account: () => this.identity.userId,
       changed: () => this.changed(),
       sent: (room) => this.refresh(room),
-      joined: (room) => { this.departed.delete(room); this.refresh(room); },
+      // A Join's answer does not lift the fence of a Leave: only a room list read started after the leave does (U16-06).
+      joined: (room) => this.refresh(room),
       left: (room) => { this.departed.set(room, this.listReads); this.refresh(room); },
       marked: () => this.readRooms(),
     });
     this.updateRequired = !identity.versions.supported.includes(PROTOCOL_VERSION);
     this.readRooms();
     this.scheduleCatchUp();
+    this.startLive();
+  }
+
+  /** The live socket of this workspace's credential (a new one when the credential is replaced, P9). */
+  private startLive(): void {
+    const deps = this.deps;
     if (deps.live !== null) {
       this.live = new LiveConnection({
         state: (state) => { this.liveState = state; this.changed(); },
@@ -331,6 +342,34 @@ export class Workspace {
     else if (!before.admin && identity.admin) this.revise(false);
     // The role is confirmed: privileged reads start again (with the switch, every timeline anew).
     else if (confirming) this.revise(this.switchOn);
+    this.changed();
+  }
+
+  /**
+   * A new credential of the same account (P9, P1 as amended): the actor stays, so the person's acts stay; what was read
+   * under the old credential is discarded and read again under the new one, with a socket of its own.
+   */
+  replaceCredential(identity: Identity): void {
+    if (this.ended) return;
+    if (identity.userId !== this.identity.userId) throw new Error("a credential of another account");
+    this.identity = identity;
+    this.switchOn = false;
+    this.updateRequired = this.updateRequired || !identity.versions.supported.includes(PROTOCOL_VERSION);
+    this.live?.stop();
+    this.live = null;
+    this.liveState = { kind: "connecting" };
+    this.opens = 0;
+    this.revise(true);
+    this.startLive();
+    this.changed();
+  }
+
+  /** The credential may have been replaced by the same account (another tab's notice, P9): what was read goes and is
+   * read again after the shell's identity read; the acts stay. */
+  reduceReads(): void {
+    if (this.ended) return;
+    this.switchOn = false;
+    this.revise(true);
     this.changed();
   }
 
@@ -423,6 +462,7 @@ export class Workspace {
   removeRecipient(room: string, handle: string): void { this.participation.removeRecipient(room, handle); }
   unlinkReply(room: string): void { this.participation.unlink(room); }
   chooseRoom(room: string): void { this.participation.chooseRoom(room); }
+  takeBack(room: string, requestId: string): void { this.participation.takeBack(room, requestId); }
   cancelReply(room: string): void { this.participation.cancelReply(room); }
 
   /** Starts a reply to the message `seq` of the opened room: a message read under this epoch and not one that only the
@@ -673,11 +713,15 @@ export class Workspace {
         // While the role awaits its confirmation, only member rooms are shown.
         const entries = result.rooms.filter((entry) => { const lost = this.lostAt.get(entry.room.id); return (lost === undefined || lost <= mark) && (!this.confirming || entry.member); });
         this.rooms = { value: entries, loading: false, error: null, readAt: this.deps.clock.now() };
-        for (const entry of entries) epoch.seen.add(entry.room.id);
+        for (const entry of entries) { epoch.seen.add(entry.room.id); this.know(entry.room.id); }
+        // A room this actor had access to under any read epoch that this fresh list no longer holds: its acts end, so
+        // that no old Retry posts into a later room of the same id (U16-01). Not a room first known after this read began.
+        for (const [room, since] of [...this.known.entries()]) if (since < serial && !listed.has(room)) { this.known.delete(room); this.participation.forget(room); }
         for (const data of [...this.data.values()]) {
           // Loss of access (9.5) of a room not read under this epoch: it loses what was cached for it; an opened one is
           // read again, which tells whether it is still readable.
           if (data.access === "readable" && !listed.has(data.id)) {
+            this.known.delete(data.id);
             this.participation.forget(data.id);
             this.markLost(data.id);
             this.reset(data.id);
@@ -713,6 +757,7 @@ export class Workspace {
       const result = await this.call(epoch, "history", new HistoryRequest(data.id, before, after, limit, epoch.othersDirect));
       if (!this.applies(epoch, data)) return null;
       epoch.seen.add(data.id);
+      this.know(data.id);
       return result;
     } catch (error) {
       if (error instanceof Aborted || !this.applies(epoch, data)) return null;
@@ -739,7 +784,7 @@ export class Workspace {
    * have taken more than this room), its requests are aborted, the identity is read again, then everything else. */
   private reduceForLoss(lost: readonly string[]): void {
     // The rooms lost leave the page, and their acts with them (P1); the acts of other rooms stay.
-    for (const room of lost) this.participation.forget(room);
+    for (const room of lost) { this.known.delete(room); this.participation.forget(room); }
     this.revise(true);
     this.deps.identify();
     this.changed();
@@ -749,7 +794,8 @@ export class Workspace {
    * was cached for it, its entry in the list as well, at once. */
   private lose(room: string): void {
     if (this.epoch.seen.has(room)) { this.reduceForLoss([room]); return; }
-    this.participation.forget(room);
+    // Only a room this actor had access to leaves the page with its acts; a Join of a room never listed is not one.
+    if (this.known.delete(room)) this.participation.forget(room);
     this.markLost(room);
     if (this.data.has(room)) this.data.set(room, { id: room, generation: ++this.generations, access: "not-found", timeline: freshTimeline(), roster: empty() });
     if (this.rooms.value !== null) this.rooms = { ...this.rooms, value: this.rooms.value.filter((entry) => entry.room.id !== room) };
@@ -887,6 +933,7 @@ export class Workspace {
         const result = await this.call(epoch, "roster", new RosterRequest(room));
         if (!this.applies(epoch, current)) return;
         epoch.seen.add(room);
+        this.know(room);
         current.roster = { value: { room: result.room, participants: result.participants }, loading: false, error: null, readAt: this.deps.clock.now() };
       } catch (error) {
         if (error instanceof Aborted || !this.applies(epoch, current)) return;

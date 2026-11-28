@@ -210,7 +210,7 @@ test("U16-03, R54, P3: after an uncertain attempt a refusal that does not establ
   }
 });
 
-test("P3: after an uncertain attempt that was not stored, a refusal evaluated after the lookup (room-archived) settles it as not stored", async () => {
+test("P3 as amended: after an uncertain attempt, a refusal evaluated after the lookup (room-archived) shows Not sent with Retry; nothing returns to the composer by itself", async () => {
   const world = await openWorld();
   try {
     const alice = world.signIn("alice");
@@ -222,12 +222,20 @@ test("P3: after an uncertain attempt that was not stored, a refusal evaluated af
     opened.workspace.send("settled");
     await until(opened.changes, () => states(opened, "settled")[0] === "uncertain", "not confirmed (unavailable)");
     world.service.fault = () => null;
+    // U16-10: during the 503's Retry-After neither a Send of a non-empty draft nor Retry reaches the service.
+    const requests = says(world, "alice").length;
+    opened.workspace.setDraft("settled", "another message");
     assert.equal(opened.workspace.send("settled"), false, "the 503's Retry-After paces the route (P3, P5)");
+    opened.workspace.retrySend("settled", outgoing(opened, "settled")[0]!.send.requestId);
+    same([says(world, "alice").length, states(opened, "settled")], [requests, ["uncertain"]], "neither Send nor Retry during the pause");
+    opened.workspace.setDraft("settled", "");
     await archive(world, "settled", true);
     await world.page.advance(1_000);
     opened.workspace.retrySend("settled", outgoing(opened, "settled")[0]!.send.requestId);
-    await until(opened.changes, () => part(opened, "settled")!.refusal !== null, "settled as not stored");
-    same([part(opened, "settled")!.refusal!.refusal.kind, part(opened, "settled")!.draft.text, outgoing(opened, "settled").length], ["room-archived", "not stored", 0], "back in the composer");
+    await until(opened.changes, () => states(opened, "settled")[0] === "refused", "settled as not stored by this attempt");
+    // P3 as amended: an act that had an uncertain attempt shows "Not sent" with the reason; nothing returns by itself.
+    const state = outgoing(opened, "settled")[0]!.state;
+    same([state.kind === "refused" && state.refusal.kind, state.kind === "refused" && state.retryable, part(opened, "settled")!.draft.text], ["room-archived", true, ""], "Not sent, Retry kept, the composer untouched");
     opened.workspace.dispose();
   } finally { world.service.fault = () => null; await world.close(); }
 });

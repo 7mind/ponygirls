@@ -91,8 +91,9 @@ export function App({ environment }: { environment: Environment }) {
       api: environment.api, clock: environment.clock, identity: SHELL_TIMING, live: environment.live, timing: WORKSPACE_TIMING,
       // Every operation of the account module that changes the session either reloads the page (sign-in, sign-up,
       // recovery, an enrollment or reset redeemed) or fires `account:changed` (sign-out): a page announces its first
-      // definitive identification after its load, and the module's event.
-      identified: () => environment.notices.announce(),
+      // definitive identification after its load, and the identification the module's event caused (P9: with the user
+      // and credential ids it established, or signed out).
+      identified: (notice) => environment.notices.announce(notice),
       signedOut: () => { echo.dispatching = true; try { signedOutEvent(); } finally { echo.dispatching = false; } },
       reconnected: () => document.dispatchEvent(new CustomEvent("account:invalidate")),
     });
@@ -102,16 +103,19 @@ export function App({ environment }: { environment: Environment }) {
   const { route, replace } = useRoute();
   useEffect(() => {
     shell.identify();
-    // The account module's notice (a sign-out completed here, another account found): this tab ends what it showed and
-    // reads the identity; the other tabs are told. Another tab's notice: the same, never announced again.
-    const changed = () => { if (echo.dispatching) return; environment.notices.announce(); shell.noticed(); };
+    // The account module's own event (a sign-out completed here, a session of this page changed): this tab reads the
+    // identity and tells the other tabs what it established (P9). Another tab's notice: compared with this tab's identity.
+    const changed = () => { if (echo.dispatching) return; shell.moduleChanged(); };
     const online = () => shell.online();
-    const stopNotices = environment.notices.listen(() => shell.noticed());
+    const stopNotices = environment.notices.listen((notice) => shell.noticed(notice));
     document.addEventListener("account:changed", changed);
+    // P9 names this event of the module as well; the module of this repository does not fire it yet.
+    document.addEventListener("account:session", changed);
     window.addEventListener("online", online);
     return () => {
       stopNotices();
       document.removeEventListener("account:changed", changed);
+      document.removeEventListener("account:session", changed);
       window.removeEventListener("online", online);
       shell.dispose();
     };
@@ -171,7 +175,7 @@ function SignedIn({ workspace, previous, route, replace, now }: { workspace: Wor
   }, [workspace]);
   // One Join dialog at a time; each opening is an instance of its own, and only it closes itself (U16-11). It belongs to
   // the actor, so it lasts as long as this workspace (P1).
-  const [joining, setJoining] = useState<{ room: string; instance: number } | null>(null);
+  const [joining, setJoining] = useState<{ room: string; instance: number; losses: number } | null>(null);
   const instances = useRef(0);
   const [focusKey, setFocusKey] = useState(0);
   useBody(shown.name === "room" ? "split-shell bb-room" : "on-canvas");
@@ -190,7 +194,10 @@ function SignedIn({ workspace, previous, route, replace, now }: { workspace: Wor
   // 3c on every route: the room page has it in its connection bar, the other pages as their first notice.
   const update = snapshot.updateRequired ? <UpdateNotice /> : null;
 
-  const openJoin = (id: string) => setJoining({ room: id, instance: ++instances.current });
+  const openJoin = (id: string) => setJoining({ room: id, instance: ++instances.current, losses: snapshot.participation.losses.get(id) ?? 0 });
+  // A room's Join dialog ends with the room's acts on a confirmed loss of the room (U16-07).
+  const dialogLost = joining !== null && (snapshot.participation.losses.get(joining.room) ?? 0) !== joining.losses;
+  useEffect(() => { if (dialogLost) setJoining(null); }, [dialogLost]);
   const join = (id: string, about: string, topic: string | null) => workspace.join(id, about, topic);
   let page;
   if (shown.name === "room" && snapshot.room !== null && snapshot.room.id === shown.room) {
@@ -211,7 +218,7 @@ function SignedIn({ workspace, previous, route, replace, now }: { workspace: Wor
       state: outgoing.state.kind === "sending" ? { kind: "sending" }
         : outgoing.state.kind === "uncertain" ? { kind: "uncertain", answered: outgoing.state.why !== "no-answer",
           refused: outgoing.state.refusal === null ? null : sendRefusalWords(outgoing.state.refusal, outgoing.send.body, identity.limits, left(outgoing.send.to), now()) }
-        : outgoing.state.kind === "refused" ? { kind: "refused", words: sendRefusalWords(outgoing.state.refusal, outgoing.send.body, identity.limits, left(outgoing.send.to), now()) }
+        : outgoing.state.kind === "refused" ? { kind: "refused", words: sendRefusalWords(outgoing.state.refusal, outgoing.send.body, identity.limits, left(outgoing.send.to), now()), retryable: outgoing.state.retryable }
         : { kind: "sent", outlook: outlookLine(outgoing.state.result, outgoing.send.to.length > 0, identity.userId) },
     }));
     const outlooks = new Map(part.outgoing.flatMap((outgoing) => outgoing.state.kind === "sent" ? [[outgoing.state.result.seq, outlookLine(outgoing.state.result, outgoing.send.to.length > 0, identity.userId)] as const] : []));
@@ -230,7 +237,8 @@ function SignedIn({ workspace, previous, route, replace, now }: { workspace: Wor
         dismissTarget={() => { workspace.dismissTarget(id); replace(roomHash(id)); }} composer={composer}
         join={() => openJoin(id)} leave={joined ? () => workspace.leave(id) : null}
         actions={{ reply: canPost ? (seq) => { workspace.reply(id, seq); setFocusKey((key) => key + 1); } : null, outlooks }}
-        pending={pending} pendingActions={{ retry: (requestId) => workspace.retrySend(id, requestId), dismiss: (requestId) => workspace.dismissSend(id, requestId), retryAt: paced, now }}
+        pending={pending} pendingActions={{ retry: (requestId) => workspace.retrySend(id, requestId), dismiss: (requestId) => workspace.dismissSend(id, requestId), retryAt: paced, now,
+          takeBack: canPost && part.draft.text === "" ? (requestId) => workspace.takeBack(id, requestId) : null }}
         readFrom={entry !== null && joined && entry.readSeq !== undefined ? entry.readSeq : null} displayed={(seq) => workspace.displayed(id, seq)} message={canPost ? (handle) => workspace.addRecipient(id, handle) : null} />
     </main>;
   } else if (shown.name === "connect") page = <Connect account={identity.userId} origin={location.origin} notice={update} />;
@@ -245,7 +253,7 @@ function SignedIn({ workspace, previous, route, replace, now }: { workspace: Wor
     <a className="skip-link" href="#/" onClick={(event) => { event.preventDefault(); document.getElementById("main")?.focus(); }}>Skip to content</a>
     <Masthead identity={identity} rooms={snapshot.rooms.value} current={room} connection={connection} now={now} />
     {page}
-    {joining !== null && <JoinDialog key={joining.instance} room={joining.room} limits={identity.limits} join={join} now={now}
+    {joining !== null && !dialogLost && <JoinDialog key={joining.instance} room={joining.room} limits={identity.limits} join={join} now={now}
       close={() => { const instance = joining.instance; setJoining((current) => current !== null && current.instance === instance ? null : current); }} />}
     {/* A new node at every reduction of authority: the shared module has no unmount of its own; it ends the area of an
         outlet that left the document (its reads aborted, nothing it rendered kept) and mounts a new one afresh. */}
