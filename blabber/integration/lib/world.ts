@@ -13,6 +13,8 @@ import { DECLARED, type Environment } from "./environment.ts";
 import { within } from "./deadline.ts";
 import { Device, nextAddress, sessionClient } from "./http.ts";
 import type { Journal } from "./journal.ts";
+import type { Sessions } from "./pi.ts";
+import type { ScriptedProvider } from "./provider.ts";
 import type { Secrets } from "./secrets.ts";
 import type { SessionClient } from "../../contract-suite/src/client.ts";
 
@@ -23,7 +25,9 @@ export class World {
   private tabs: Tab[] = [];
   private counter = 0;
 
-  constructor(readonly env: Environment, readonly browsers: Browsers, readonly secrets: Secrets, readonly sql: Sql, readonly capture: Capture, private readonly tag: string) {}
+  constructor(readonly env: Environment, readonly browsers: Browsers, readonly secrets: Secrets, readonly sql: Sql, readonly capture: Capture, private readonly tag: string,
+    /** Part B: the scripted model provider and the run's Pi sessions (ended when the scenario ends). */
+    readonly provider: ScriptedProvider, readonly sessions: Sessions) {}
 
   get origin(): string { return this.env.origin; }
 
@@ -101,8 +105,9 @@ export class World {
     }
   }
 
-  /** Closes every profile the scenario opened. */
+  /** Ends every Pi session and closes every profile the scenario opened. */
   async endScenario(): Promise<void> {
+    await this.sessions.endAll();
     for (const tab of this.tabs.splice(0)) await tab.context.close().catch(() => undefined);
   }
 }

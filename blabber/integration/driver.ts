@@ -4,13 +4,15 @@
  * per scenario (`passed`/`failed`, and for a failure a short reason without secrets), ends what it started, and exits 1
  * when a scenario failed or none ran (2 for a usage error).
  */
-import { appendFileSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { appendFileSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { Browsers } from "./lib/browser.ts";
 import { Capture } from "./lib/capture.ts";
 import { Sql } from "./lib/database.ts";
 import { Environment } from "./lib/environment.ts";
 import { Journal } from "./lib/journal.ts";
+import { Sessions, type ClientSlot } from "./lib/pi.ts";
+import { ScriptedProvider } from "./lib/provider.ts";
 import { Secrets } from "./lib/secrets.ts";
 import { World, type Scenario } from "./lib/world.ts";
 import { SCENARIOS } from "./scenarios/index.ts";
@@ -30,8 +32,9 @@ function selected(args: string[]): Scenario[] | string {
   const out: Scenario[] = [];
   for (const arg of args) {
     const chosen = arg === "full" ? SCENARIOS : arg === "browser" ? SCENARIOS.filter((scenario) => scenario.part === "A")
+      : arg === "sessions" ? SCENARIOS.filter((scenario) => scenario.part === "B")
       : SCENARIOS.filter((scenario) => scenario.name === arg);
-    if (chosen.length === 0) return `unknown scenario ${arg}; known: browser, full, ${SCENARIOS.map((scenario) => scenario.name).join(", ")}`;
+    if (chosen.length === 0) return `unknown scenario ${arg}; known: browser, sessions, full, ${SCENARIOS.map((scenario) => scenario.name).join(", ")}`;
     for (const scenario of chosen) if (!out.includes(scenario)) out.push(scenario);
   }
   return out;
@@ -59,12 +62,16 @@ async function main(): Promise<number> {
   let environment: Environment | null = null;
   let browsers: Browsers | null = null;
   let capture: Capture | null = null;
-  // The environment ends in its order, once, whether the scenarios ran out or a signal arrived: the browsers, the proxy
-  // and the server, the capture.
+  let provider: ScriptedProvider | null = null;
+  let sessions: Sessions | null = null;
+  // The environment ends in its order, once, whether the scenarios ran out or a signal arrived: the browsers, the Pi
+  // sessions, the scripted provider, the proxy and the server, the capture.
   let teardown: Promise<void> | null = null;
   let current: string | null = null;
   const tearDown = (): Promise<void> => teardown ??= (async () => {
     if (browsers !== null) await browsers.close().catch(() => undefined);
+    if (sessions !== null) await sessions.close();
+    if (provider !== null) await provider.close();
     if (environment !== null) await environment.stop();
     capture?.close();
   })();
@@ -90,7 +97,14 @@ async function main(): Promise<number> {
     environment = await Environment.start(runDir, database, secrets, required("BLABBER_INTEGRATION_ROOT"), required("BLABBER_INTEGRATION_NIX"));
     say(`environment ready in ${((Date.now() - started) / 1000).toFixed(1)} s: proxy ${environment.origin}, backend 127.0.0.1:${environment.ports.backend}, database port ${database.port}`);
     browsers = await Browsers.launch(environment.origin);
-    const world = new World(environment, browsers, secrets, new Sql(database, join(required("PG_BIN"), "psql")), capture, String(process.pid));
+    provider = await ScriptedProvider.start();
+    const tools = JSON.parse(readFileSync(required("BLABBER_INTEGRATION_TOOLS"), "utf8")) as { pi: string; piExtensions: string; tmux: string };
+    const slots: ClientSlot[] = environment.rendering.clients.map((client) => {
+      const home = join(client.agentDir, "..", "..");
+      return { ...client, home, work: join(home, "..", "work") };
+    });
+    sessions = new Sessions(runDir, { pi: tools.pi, extension: join(tools.piExtensions, "ponygirls-blabber"), tmux: tools.tmux }, slots, provider, secrets);
+    const world = new World(environment, browsers, secrets, new Sql(database, join(required("PG_BIN"), "psql")), capture, String(process.pid), provider, sessions);
     for (const scenario of toRun) {
       const journal = new Journal(join(runDir, "journals", `${scenario.name}.log`), secrets);
       journal.step(`criterion: ${scenario.criterion}`);
