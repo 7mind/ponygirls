@@ -20,7 +20,7 @@ final class HttpSuite extends ChatSuite {
   private def assertRefusal(reply: Reply, status: Int, code: String, reason: FaultReason): api.Failure = refusal(reply, status, code, Some(reason.wire))
   private def refusal(reply: Reply, status: Int, code: String, reason: Option[String]): api.Failure = {
     assertEquals((reply.status, reply.failure.code, reply.failure.reason), (status, code, reason))
-    assertEquals(reply.header("Content-Type"), Some("application/json"))
+    assert(reply.header("Content-Type").contains("application/json"), "Content-Type")
     assertEquals(reply.json.asObject.map(_.keys.toSet), Some(Set("code", "message", "reason")))
     assertEquals(reply.json.hcursor.downField("reason").focus, Some(reason.fold(Json.Null)(Json.fromString)))
     reply.failure
@@ -28,10 +28,10 @@ final class HttpSuite extends ChatSuite {
 
   check("versions and health answer without credentials") { routes => for {
     versions <- routes.get("/api/versions", None)
-    _ = assertEquals((versions.status, versions.body), (200, """{"current":"0.2.0","minimum":"0.2.0","supported":["0.2.0"]}"""))
-    _ = assertEquals((versions.header("Content-Type"), versions.header("Cache-Control")), (Some("application/json"), Some("no-store")))
+    _ = assertEquals((versions.status, versions.body == """{"current":"0.2.0","minimum":"0.2.0","supported":["0.2.0"]}"""), (200, true))
+    _ = assert(versions.header("Content-Type").contains("application/json") && versions.header("Cache-Control").contains("no-store"), "Content-Type and Cache-Control")
     health <- routes.get("/api/v1/health", None)
-    _ = assertEquals((health.status, health.body), (200, """{"ok":true}"""))
+    _ = assertEquals((health.status, health.body == """{"ok":true}"""), (200, true))
     withBadToken <- routes.get("/api/v1/health", Some(Accounts.Unknown))
     _ = assertEquals(withBadToken.status, 200)
   } yield () }
@@ -110,10 +110,11 @@ final class HttpSuite extends ChatSuite {
     history <- routes.call("history", Accounts.Bob, api.HistoryRequest.codecJson, api.HistoryRequest("deploy-sync", None, None, 100, false)).map(_.as(api.HistoryResult.codecJson))
     _ = assertEquals((history.head, history.next), (3, 3))
     _ = assertEquals(history.messages.map(_.agent), List(Some(Routes.agent("pi:a1")), Some(Routes.agent("pi:a1")), Some(Routes.agent("pi:b1"))))
-    _ = assertEquals(history.messages.map(m => (m.seq, m.kind, m.event, m.actor, m.sender, m.to, m.body)), List(
-      (1, api.MessageKind.System, Some(api.SystemEvent.Topic), "alice", Some("alice/api"), Nil, "release 12"),
-      (2, api.MessageKind.Chat, None, "alice", Some("alice/api"), List("bob/reviewer"), "Review a2eae616."),
-      (3, api.MessageKind.Chat, None, "bob", Some("bob/reviewer"), List("alice/api"), "On it.")))
+    // The texts are compared by their hashes: a failure shows no message text.
+    _ = assertEquals(history.messages.map(m => (m.seq, m.kind, m.event, m.actor, m.sender, m.to, m.body.hashCode)), List(
+      (1, api.MessageKind.System, Some(api.SystemEvent.Topic), "alice", Some("alice/api"), Nil, "release 12".hashCode),
+      (2, api.MessageKind.Chat, None, "alice", Some("alice/api"), List("bob/reviewer"), "Review a2eae616.".hashCode),
+      (3, api.MessageKind.Chat, None, "bob", Some("bob/reviewer"), List("alice/api"), "On it.".hashCode)))
     forward <- routes.call("history", Accounts.Bob, api.HistoryRequest.codecJson, api.HistoryRequest("deploy-sync", None, Some(1), 1, false)).map(_.as(api.HistoryResult.codecJson))
     _ = assertEquals((forward.messages.map(_.seq), forward.head, forward.next), (List(2), 3, 2))
     page <- routes.call("history", Accounts.Bob, api.HistoryRequest.codecJson, api.HistoryRequest("deploy-sync", Some(3), None, 1, false)).map(_.as(api.HistoryResult.codecJson))
@@ -125,7 +126,7 @@ final class HttpSuite extends ChatSuite {
     refused <- routes.call("detach", Accounts.Root, api.DetachRequest.codecJson, api.DetachRequest("deploy-sync", None, Some("bob/reviewer")))
     _ = assertEquals(refused.status, 403)
     detached <- routes.call("detach", Accounts.Bob, api.DetachRequest.codecJson, api.DetachRequest("deploy-sync", None, Some("bob/reviewer")))
-    _ = assertEquals((detached.status, detached.body), (200, """{"ok":true}"""))
+    _ = assertEquals((detached.status, detached.body == """{"ok":true}"""), (200, true))
     roster <- routes.call("roster", Accounts.Alice, api.RosterRequest.codecJson, api.RosterRequest("deploy-sync")).map(_.as(api.RosterResult.codecJson))
     _ = assertEquals(roster.participants.map(p => (p.handle, p.presence, p.ackedSeq)), List(("alice/api", api.Presence.Online, Some(1)), ("bob/reviewer", api.Presence.Left, Some(1))))
     _ = assertEquals(roster.room.lastSeq, 3)
@@ -221,7 +222,7 @@ final class HttpSuite extends ChatSuite {
     _ = assertEquals(pulled.messages.map(m => (m.seq, m.actor, m.sender, m.senderKind, m.agent, m.replyTo)),
       List((2, "alice", Some("alice/human"), Some(api.ParticipantKind.Human), None, Some(1))))
     left <- routes.browser("leave", "alice", api.LeaveRequest.codecJson, api.LeaveRequest("deploy-sync"))
-    _ = assertEquals((left.status, left.body), (200, """{"ok":true}"""))
+    _ = assertEquals((left.status, left.body == """{"ok":true}"""), (200, true))
   } yield () }
 
   check("an administrator over the wire: archive and unarchive, others' direct messages on request; a request against an archived room is conflict") { routes => for {
@@ -285,7 +286,7 @@ final class HttpSuite extends ChatSuite {
       _ = unknown.foreach(reply => assertEquals(assertFailure(reply, 404, "not-found").message, "unknown operation"))
       // The account plane answers its own paths in the account protocol's form, a path it does not know as not-found.
       account <- routes.account(Method.GET, "/nothing", None, None)
-      _ = assertEquals((account.status, account.body), (404, """{"error":{"code":"not-found","message":"not found"}}"""))
+      _ = assertEquals((account.status, account.body == """{"error":{"code":"not-found","message":"not found"}}"""), (404, true))
     } yield ()
   }
 
@@ -307,8 +308,8 @@ final class HttpSuite extends ChatSuite {
     _ <- routes.world.time.advance(12500.millis)
     limited <- routes.post(Accounts.Alice, "pi:a1", "two")
     _ = assertEquals(assertFailure(limited, 429, "rate-limited").message, "too many posts")
-    _ = assertEquals(limited.header("Retry-After"), Some("48"))
-    _ = assertEquals(first.header("Retry-After"), None)
+    _ = assert(limited.header("Retry-After").contains("48"), "Retry-After of 48 s")
+    _ = assert(first.header("Retry-After").isEmpty, "no Retry-After")
     tooLong <- routes.post(Accounts.Bob, "pi:b1", "x" * 8193)
     _ = assertEquals(assertFailure(tooLong, 413, "too-large").message, "body exceeds 8192 bytes")
   } yield () }
@@ -342,7 +343,7 @@ final class HttpSuite extends ChatSuite {
     _ <- eventually("the pull waits")(routes.world.signals.subscribers("deploy-sync").map(_ == 1))
     _ <- routes.post(Accounts.Alice, "pi:a1", "wake up")
     reply <- waiting.joinWithNever
-    _ = assertEquals(reply.as(api.PullResult.codecJson).messages.map(m => (m.seq, m.sender, m.body)), List((1, Some("alice/api"), "wake up")))
+    _ = assertEquals(reply.as(api.PullResult.codecJson).messages.map(m => (m.seq, m.sender, m.body.hashCode)), List((1, Some("alice/api"), "wake up".hashCode)))
     tooLong <- routes.pull(Accounts.Bob, "pi:b1", after = 1, waitMs = 25001)
     _ = assertEquals(assertFailure(tooLong, 400, "invalid").message, "waitMs must be 0 to 25000")
     empty <- routes.pull(Accounts.Bob, "pi:b1", after = 1, waitMs = 25000).start
@@ -362,7 +363,7 @@ final class HttpSuite extends ChatSuite {
       browser <- routes.browser("search", "alice", api.SearchRequest.codecJson, request)
       _ = assertEquals((token.status, browser.status), (200, 200))
       _ = assert(token.body == browser.body, "a token and a browser session get the same answer")
-      _ = assertEquals((token.header("Content-Type"), token.header("Cache-Control")), (Some("application/json"), Some("no-store")))
+      _ = assert(token.header("Content-Type").contains("application/json") && token.header("Cache-Control").contains("no-store"), "Content-Type and Cache-Control")
       history <- routes.call("history", Accounts.Alice, api.HistoryRequest.codecJson, api.HistoryRequest("deploy-sync", None, None, 10, false))
       result = token.as(api.SearchResult.codecJson)
       _ = assertEquals(result.hits.map(hit => (hit.message, hit.chunkStart, hit.chunkEnd)), history.as(api.HistoryResult.codecJson).messages.map(m => (m, 0, m.body.length)))
@@ -373,11 +374,11 @@ final class HttpSuite extends ChatSuite {
       root <- routes.call("search", Accounts.Root, api.SearchRequest.codecJson, request.copy(room = Some("deploy-sync")))
       _ = assertFailure(root, 404, "not-found")
       capabilities <- List(routes.get("/api/v1/capabilities", Some(Accounts.Alice)), routes.browserGet("/api/v1/capabilities", "root")).sequence
-      _ = capabilities.foreach(reply => assertEquals((reply.status, reply.body), (200, """{"modes":["Lexical"],"directModes":["Lexical"]}""")))
+      _ = capabilities.foreach(reply => assertEquals((reply.status, reply.body == """{"modes":["Lexical"],"directModes":["Lexical"]}"""), (200, true)))
       semantic <- routes.call("search", Accounts.Alice, api.SearchRequest.codecJson, request.copy(mode = api.SearchMode.Semantic))
       _ = assertEquals(assertFailure(semantic, 503, "unavailable").message, "semantic retrieval is not configured; lexical-only capability")
       // R51: every 503 carries Retry-After, the account protocol's wait for an outage.
-      _ = assertEquals(semantic.header("Retry-After"), Some(Http.UnavailableRetryAfterSeconds.toString))
+      _ = assert(semantic.header("Retry-After").contains(Http.UnavailableRetryAfterSeconds.toString), "Retry-After of an unavailable mode")
       anonymous <- routes.get("/api/v1/capabilities", None)
       _ = assertFailure(anonymous, 401, "unauthorized")
       lines <- routes.lines.get
