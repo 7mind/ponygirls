@@ -176,7 +176,10 @@ Where the block leaves a criterion open, the driver takes the reading closest to
   and the requirement of a code at every sign-in chosen in its form (frank); then frank signs in with the code. The
   profile = the e-mail change persisting. The password change is erin's (the signed-up account, no second factor): no
   account needs more than two steps of the authenticator's window, and the run never waits for a step. It passes when
-  it succeeds (200) and the new password signs in; what the tab shows afterwards is an observation. "Not found,
+  it succeeds (200), the tab and a second tab of erin's profile (opened before the change) each end showing erin's account
+  and no login card in the same document (a mark set before the change survives: the driver reloads neither), the
+  profile's cookie is a new one that answers `whoami` while the one before the change is refused (401), and the new
+  password signs in in a fresh profile. "Not found,
   then found again" = another member's lexical search in the room.
 - **taking-back-administrator-view.** The administrator is an invited account (a demotion is the operator's act on the
   account plane); for a search, the query the administrator typed is not "something read" and may stay in its field.

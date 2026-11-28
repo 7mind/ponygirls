@@ -9,8 +9,9 @@
  * required at every sign-in (chosen in the enrollment form), so that "sign-in with the second factor" is frank's sign-in
  * through the login card's second step. The password change is erin's, an account without a second factor: no account
  * needs more than two steps of the authenticator's accepted window, and the run never waits for a step. It passes when
- * the change succeeds and the new password signs in (a fresh profile); whether the tab stays signed in afterwards is
- * journaled as an observation, not judged (the owner's open decision). The indexing preference and the tokens are
+ * the change succeeds; the tab and a second tab of erin's profile (open before the change) then show erin signed in, in
+ * their documents (no reload by the driver), on a new session (the profile's cookie changed, it answers whoami, the old
+ * one is refused); and the new password signs in (a fresh profile). The indexing preference and the tokens are
  * erin's. "Found" is a search by another member of the room (alice, lexical, through the API) for a word of erin's
  * message.
  * A token is used through the HTTP API (`whoami` with the bearer token); after revocation it is refused (401).
@@ -20,10 +21,11 @@ import { JoinRequest } from "@ponygirls/blabber-api/blabber/api/JoinRequest.js";
 import { SayRequest } from "@ponygirls/blabber-api/blabber/api/SayRequest.js";
 import { SearchRequest } from "@ponygirls/blabber-api/blabber/api/SearchRequest.js";
 import { SearchMode } from "@ponygirls/blabber-api/blabber/api/SearchMode.js";
-import type { Locator, Page } from "playwright-core";
+import type { BrowserContext, Locator, Page } from "playwright-core";
+import { PLAIN_HTTP_COOKIE } from "../../contract-suite/src/http.ts";
 import { BlabberFailure } from "../../contract-suite/src/client.ts";
 import { accountMenu, loginCard, redacted, signInThroughPage, signOutThroughPage, userButton } from "../lib/browser.ts";
-import { requestId, type Device } from "../lib/http.ts";
+import { raw, requestId, type Device } from "../lib/http.ts";
 import type { Journal } from "../lib/journal.ts";
 import { Authenticator } from "../lib/totp.ts";
 import type { Scenario, World } from "../lib/world.ts";
@@ -33,8 +35,6 @@ const never = new AbortController().signal;
 const ERIN = "erin";
 const FRANK = "frank";
 const SIGNED_IN_BOUND_MS = 30_000;
-/** How long the password change's observation waits for the tab to be signed in again (it is not judged). */
-const OBSERVATION_BOUND_MS = 10_000;
 
 const button = (page: Page | Locator, name: string) => page.getByRole("button", { name, exact: true });
 const dialog = (page: Page, name: string) => page.getByRole("dialog", { name, exact: true });
@@ -44,6 +44,12 @@ const userRow = (page: Page, id: string) => section(page, "users").locator(`tr[d
 async function accountNav(page: Page, label: string, view: string): Promise<void> {
   await page.getByRole("navigation", { name: "Account sections" }).getByRole("link", { name: label }).click();
   await section(page, view).waitFor();
+}
+/** The profile's session cookie (a secret of the run). */
+async function sessionCookie(world: World, context: BrowserContext): Promise<string> {
+  const cookie = (await context.cookies()).find((entry) => entry.name === PLAIN_HTTP_COOKIE);
+  if (cookie === undefined) throw new assert.AssertionError({ message: "the profile holds no session cookie" });
+  return world.secrets.add(cookie.value);
 }
 async function readKey(world: World, form: ReturnType<Page["locator"]>): Promise<Authenticator> {
   const key = (await form.locator("[data-account-totp-key]").innerText()).replace(/\s+/g, "");
@@ -141,7 +147,13 @@ async function run(world: World, journal: Journal): Promise<void> {
   await userButton(frank.page, FRANK).waitFor();
   journal.check("frank: signed in with password and code");
 
-  journal.step("password change through the module (erin, an account without a second factor)");
+  journal.step("password change through the module (erin, an account without a second factor), with a second tab of erin's profile open");
+  const second = await world.browsers.tab(erin.context, erin.errors);
+  await world.open(second, "");
+  await userButton(second, ERIN).waitFor();
+  const before = await sessionCookie(world, erin.context);
+  // A mark of each document: a reload would lose it (the driver reloads neither).
+  for (const page of [erin.page, second]) await page.evaluate(() => { document.documentElement.dataset.integrationMark = "before the password change"; });
   await world.open(erin.page, "#account/password");
   const passwordSection = section(erin.page, "password");
   await passwordSection.waitFor();
@@ -151,14 +163,19 @@ async function run(world: World, journal: Journal): Promise<void> {
   await button(passwordSection, "Change password").click();
   const answer = await changed;
   assert.equal(answer.status(), 200, `the password change succeeded (${answer.status()})`);
-  // Observation only (not judged): what the tab shows first, and whether it is signed in as erin within the bound.
-  const first = await Promise.race([
-    loginCard(erin.page).waitFor().then(() => "the login card", () => "neither the login card nor the notice"),
-    erin.page.getByText("Password changed.", { exact: false }).waitFor().then(() => "the notice \"Password changed.\"", () => "neither the login card nor the notice"),
-  ]);
-  const settled = await userButton(erin.page, ERIN).waitFor({ timeout: OBSERVATION_BOUND_MS }).then(() => "signed in as erin", () => `not signed in within ${OBSERVATION_BOUND_MS / 1000} s`);
-  const cookieWorks = (await erin.context.request.get(`${world.origin}/api/v1/whoami`, { headers: { "X-Blabber-Version": "0.2.0" } })).status();
-  journal.observation(`after the password change the tab first showed ${first}; then ${settled}, showing ${await loginCard(erin.page).count() > 0 ? "the login card" : "no login card"}; the profile's cookie answers whoami with ${cookieWorks}`);
+  const after = await sessionCookie(world, erin.context);
+  assert.notEqual(after, before, "the profile holds a new session cookie");
+  for (const [name, page] of [["the tab", erin.page], ["the second tab", second]] as const) {
+    // Signed in: erin's account button and no login card at once, in the same document (no reload).
+    await page.waitForFunction((id) => document.querySelector(`button[aria-label="Account: ${id}"]`) !== null && document.querySelector("form[data-account-login]") === null,
+      ERIN, { timeout: SIGNED_IN_BOUND_MS }).catch(() => { throw new assert.AssertionError({ message: `${name} is not signed in as erin within ${SIGNED_IN_BOUND_MS / 1000} s of the change` }); });
+    assert.equal(await page.evaluate(() => document.documentElement.dataset.integrationMark ?? null), "before the password change", `${name} is the same document`);
+  }
+  const whoami = (cookie: string) => raw(world.env.ports.listener, "GET", "/api/v1/whoami", { Host: new URL(world.origin).host, "X-Blabber-Version": "0.2.0", Cookie: `${PLAIN_HTTP_COOKIE}=${cookie}` }, null);
+  assert.equal((await whoami(after)).status, 200, "the new session answers whoami");
+  assert.equal((await whoami(before)).status, 401, "the session before the change is ended");
+  assert.equal(await sessionCookie(world, erin.context), after, "both tabs are on the new session (one profile, one cookie)");
+  journal.check("after the change both tabs show erin, signed in, in their documents; the profile's cookie is a new session (whoami 200), the old one is refused (401)");
 
   journal.step("the new password signs in (a fresh profile)");
   const later = await world.tab();
@@ -218,6 +235,6 @@ async function run(world: World, journal: Journal): Promise<void> {
 export const accountTransport: Scenario = {
   name: "account-transport",
   part: "A",
-  criterion: "Sign-up or an invitation, enrollment with a second factor, sign-in with the second factor, the profile, a password change (after C3, the tab stays signed in: recorded as an observation, not judged), the indexing preference turned off and on (the account's messages are then not found, then found again), token issue and revocation: each through the shared account module in the browser against the native executable.",
+  criterion: "Sign-up or an invitation, enrollment with a second factor, sign-in with the second factor, the profile, a password change (after C3, the tab stays signed in: it and a second tab of the profile end signed in on the new session, without a reload by the driver), the indexing preference turned off and on (the account's messages are then not found, then found again), token issue and revocation: each through the shared account module in the browser against the native executable.",
   run,
 };
