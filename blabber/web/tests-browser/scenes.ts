@@ -147,9 +147,13 @@ export async function storage(page: Page) {
 /** The only key the brief allows: the theme's choice (shared/ui-web/theme-init.js). A failure names keys, never values. */
 export async function audit(page: Page, when: string): Promise<void> {
   const stored = await storage(page);
-  assert.ok(stored.local.every((key) => key === "blabber.theme.preference"), `localStorage holds only the theme's choice ${when}: ${stored.local.join(", ")}`);
+  // A failure names the store and a count, never a key, a name or a value (U16-13).
+  const others = stored.local.filter((key) => key !== "blabber.theme.preference").length;
+  assert.ok(others === 0, `localStorage holds only the theme's choice ${when}: ${others} other keys`);
   assert.ok(stored.theme, `the theme's value is one of its three ${when}`);
-  assert.deepEqual([stored.session, stored.databases, stored.caches], [[], [], []], `sessionStorage, IndexedDB and Cache Storage empty ${when}`);
+  for (const [store, entries] of [["sessionStorage", stored.session], ["IndexedDB", stored.databases], ["Cache Storage", stored.caches]] as const) {
+    assert.ok(entries.length === 0, `${store} empty ${when}: ${entries.length} entries`);
+  }
 }
 
 /**

@@ -13,6 +13,7 @@ import { Timeline } from "../src/Timeline.tsx";
 import type { ReadError, RoomView, TimelineView } from "../src/workspace.ts";
 
 const NOW = 1_000_000;
+function same(actual: unknown, expected: unknown, what: string): void { assert.ok(JSON.stringify(actual) === JSON.stringify(expected), what); }
 // The room page asks the window whether the layout is narrow; on the server it is not.
 Object.assign(globalThis, { window: { matchMedia: () => ({ matches: false }) } });
 /** A room message: all the filter of "Direct only" looks at. */
@@ -57,4 +58,13 @@ test("U16-08: the person's pending messages and their controls are rendered what
       loadOlder: () => undefined, ...READING, pending }));
     assert.ok(markup.includes('data-state="uncertain"') && markup.includes("Not confirmed") && /<button[^>]*>[\s\S]*?Retry<\/button>/.test(markup) && markup.includes("Copy text"), `the card with Retry and Copy text (${what})`);
   }
+});
+
+test("U16-09 (declined, confirmed): a pending body goes through the same safe renderer as a stored one: no raw HTML, links only http and https", () => {
+  const body = "<img src=x onerror=1> <script>1</script> [x](javascript:alert(1)) [y](data:text/html,1) https://example.org/safe";
+  const view: TimelineView = { generation: 1, messages: [], others: new Set(), loading: false, startReached: true, olderLoading: false, error: null, olderError: null, head: 0, target: null };
+  const markup = renderToStaticMarkup(createElement(Timeline, { room: "deploy-sync", view, names: { account: "alice", displayName: () => null }, directOnly: false, retentionDays: 30,
+    loadOlder: () => undefined, ...READING, pending: [{ requestId: "r1", to: [], body, replyTo: null, state: { kind: "sending" as const } }] }));
+  assert.ok(!/<img|<script/.test(markup), "no element from the body");
+  same([...markup.matchAll(/href="([^"]*)"/g)].map((match) => match[1]), ["https://example.org/safe"], "only the https address is a link");
 });

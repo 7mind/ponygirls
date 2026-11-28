@@ -54,9 +54,10 @@ export function JoinDialog({ room, limits, join, close, now }: { room: string; l
     setPending(true);
     setError(null);
     const outcome = await join(room, about, null);
-    if (outcome.kind === "aborted" || !mounted.current) return;
+    if (!mounted.current) return;
     setPending(false);
-    if (outcome.kind === "done") close();
+    // Aborted with its room or its actor: the dialog never stays pending; it closes (U16-07).
+    if (outcome.kind === "done" || outcome.kind === "aborted") close();
     else setError(outcomeWords(room, outcome, now, limits));
   };
   return <dialog className="dialog" ref={dialog} aria-labelledby={titleId} onCancel={(event) => { event.preventDefault(); close(); }}>

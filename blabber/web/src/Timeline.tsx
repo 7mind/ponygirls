@@ -85,12 +85,15 @@ export interface PendingView {
   body: string;
   replyTo: number | null;
   /** `uncertain.refused`: a refusal of a retry that does not establish the first attempt's fate (R54), in words. */
-  state: { kind: "sending" } | { kind: "uncertain"; answered: boolean; refused: string | null } | { kind: "refused"; words: string } | { kind: "sent"; outlook: string };
+  /** `refused.retryable`: an earlier attempt was uncertain and may still be stored (P3): Retry stays. */
+  state: { kind: "sending" } | { kind: "uncertain"; answered: boolean; refused: string | null } | { kind: "refused"; words: string; retryable: boolean } | { kind: "sent"; outlook: string };
 }
 
 export interface PendingActions {
   retry(requestId: string): void;
   dismiss(requestId: string): void;
+  /** The person's explicit action: the card's text into the (empty) composer; `null` while the composer holds a draft. */
+  takeBack: ((requestId: string) => void) | null;
   /** The server's `Retry-After` deadline of `say`: Retry waits for it. */
   retryAt: number | null;
   now: () => number;
@@ -124,7 +127,11 @@ function PendingMessage({ pending, room, names, actions }: { pending: PendingVie
       {state.refused !== null && <p className="msg-refused-retry">The last retry was refused: {state.refused}</p>}
       <div className="notice-actions"><RetryButton retryAt={actions.retryAt} now={actions.now} onClick={() => actions.retry(pending.requestId)} /><CopyText text={pending.body} /></div></div></div>}
     {state.kind === "refused" && <div className="notice notice-danger msg-uncertain" role="alert"><UiIcon name="alert" /><div className="grow"><div className="notice-title">Not sent</div>{state.words}
-      <div className="notice-actions"><CopyText text={pending.body} /><button type="button" className="btn btn-sm btn-ghost" onClick={() => actions.dismiss(pending.requestId)}>Dismiss</button></div></div></div>}
+      {state.retryable && <p className="msg-refused-retry">An earlier attempt may still have been stored: Retry sends the same message again and cannot post it twice.</p>}
+      <div className="notice-actions">{state.retryable && <RetryButton retryAt={actions.retryAt} now={actions.now} onClick={() => actions.retry(pending.requestId)} />}
+        <CopyText text={pending.body} />
+        {actions.takeBack !== null && <button type="button" className="btn btn-sm btn-ghost" onClick={() => actions.takeBack!(pending.requestId)}>Put back into the composer</button>}
+        <button type="button" className="btn btn-sm btn-ghost" onClick={() => actions.dismiss(pending.requestId)}>Dismiss</button></div></div></div>}
     {state.kind === "sent" && <p className="msg-outlook"><UiIcon name="check" small />{state.outlook}</p>}
   </article>;
 }

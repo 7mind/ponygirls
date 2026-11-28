@@ -5,12 +5,13 @@
  */
 import assert from "node:assert/strict";
 import { test } from "node:test";
+import type { IdentityNotice } from "../src/notices.ts";
 import { Shell, SHELL_TIMING, type ShellState } from "../src/shell.ts";
 import { WORKSPACE_TIMING } from "../src/workspace.ts";
 import { BlabberFailure } from "../../contract-suite/src/client.ts";
 import { browserFetch, Gate, openWorld, RecordingApi, until, type Changes, type Person, type World } from "./support.ts";
 
-interface Opened { shell: Shell; gate: Gate; api: RecordingApi; signedOut: number[]; identified: number[]; changes: Changes; failing: { network: boolean } }
+interface Opened { shell: Shell; gate: Gate; api: RecordingApi; signedOut: number[]; identified: IdentityNotice[]; changes: Changes; failing: { network: boolean } }
 
 /** A shell over the person's browser, its requests passing a gate; the workspace's own changes count as the shell's. */
 function open(world: World, person: Person, live: boolean): Opened {
@@ -22,8 +23,8 @@ function open(world: World, person: Person, live: boolean): Opened {
     await gate.before(body, path);
   }), world.bridge.origin);
   const signedOut: number[] = [];
-  const identified: number[] = [];
-  const shell = new Shell({ api, clock: world.page, live: live ? world.live(person) : null, identity: SHELL_TIMING, identified: () => identified.push(world.page.now()), timing: WORKSPACE_TIMING,
+  const identified: IdentityNotice[] = [];
+  const shell = new Shell({ api, clock: world.page, live: live ? world.live(person) : null, identity: SHELL_TIMING, identified: (notice) => identified.push(notice), timing: WORKSPACE_TIMING,
     signedOut: () => signedOut.push(world.page.now()), reconnected: () => undefined });
   const changes: Changes = {
     subscribe(listener) {
@@ -146,7 +147,7 @@ test("AUTH-05: an identification after a notice that gets no definitive answer i
       if (failure === "network, then online") opened.failing.network = true;
       if (failure === "no answer within the deadline") opened.gate.hold("/api/v1/whoami");
       const before = whoamis(opened);
-      opened.shell.noticed();
+      opened.shell.noticed({ kind: "signed-out" });
       if (failure === "no answer within the deadline") {
         await opened.gate.arrived("/api/v1/whoami");
         await world.page.advance(SHELL_TIMING.deadlineMs);
@@ -179,14 +180,16 @@ test("AUTH-04: the first definitive identification after the load is announced o
     opened.shell.identify();
     await until(opened.changes, () => account(opened) === "alice", "alice");
     assert.equal(opened.identified.length, 1, "announced after the first identification");
-    opened.shell.noticed();
+    const identity = (opened.shell.snapshot() as { workspace: { snapshot(): { identity: { tokenId: string } } } }).workspace.snapshot().identity;
+    assert.deepEqual(opened.identified[0], { kind: "identity", userId: "alice", tokenId: identity.tokenId }, "P9: the user id and the credential's id, nothing else (no secret, no name, no role)");
+    opened.shell.noticed({ kind: "signed-out" });
     await until(opened.changes, () => account(opened) === "alice", "alice again");
     opened.shell.identify();
     await opened.api.calls.at(-1)!.settled;
     assert.equal(opened.identified.length, 1, "not again");
     // A page whose first identification a notice caused announces nothing.
     const other = open(world, alice, false);
-    other.shell.noticed();
+    other.shell.noticed({ kind: "signed-out" });
     await until(other.changes, () => account(other) === "alice", "the other page");
     assert.equal(other.identified.length, 0, "a notice's identification is never announced");
     // A first read without an answer is not definitive; the retry that answers is announced.

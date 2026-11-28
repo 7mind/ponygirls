@@ -36,8 +36,9 @@ interface Scene {
   shell: Shell;
   changes: Changes;
   signedOut: number[];
-  /** The operator's workspace of the scene's start. */
+  /** The operator's workspace of the scene's start, and its credential's id. */
   first: Workspace;
+  firstTokenId: string;
 }
 
 /** The operator, alice and bob in `shared`: three room messages, then more direct messages between alice and bob than one
@@ -95,7 +96,7 @@ async function open(live: boolean, heedless: boolean): Promise<Scene> {
     const snapshot = first.snapshot();
     return privileged(snapshot) === WORKSPACE_TIMING.pageSize && snapshot.room?.timeline.loading === false && snapshot.room.roster.value !== null && listsAdminOnly(snapshot);
   }, "the room read with the switch, its roster, the list with admin-only");
-  return { ...partial, first };
+  return { ...partial, first, firstTokenId: first.snapshot().identity.tokenId };
 }
 
 /** Answers of the old epoch held at the gate (computed by the server now, handed over later), each read started now. */
@@ -159,15 +160,17 @@ const TRIGGERS: readonly Trigger[] = [
   { name: "a request answered actor-mismatch (another account signed in)", live: false, held: [ROOMS, HISTORY], gone: EVERYTHING,
     fire: (scene) => { replaceCookie(scene, "carol"); scene.first.retryRoster("shared"); },
     effect: (scene) => workspaceOf(scene, "carol"), after: { account: "carol", previous: "operator", adminOnly: false, moduleTold: false } },
-  { name: "the account module's sign-out notice", live: false, held: ALL, gone: EVERYTHING,
-    fire: (scene) => { scene.world.service.signOut(scene.operator.cookie.value); scene.shell.noticed(); },
-    effect: (scene) => scene.shell.snapshot().kind !== "signed-in", after: { account: null, previous: null, adminOnly: false, moduleTold: false } },
+  { name: "the account module's sign-out event", live: false, held: ALL, gone: EVERYTHING,
+    fire: (scene) => { scene.world.service.signOut(scene.operator.cookie.value); scene.shell.moduleChanged(); },
+    effect: (scene) => scene.shell.snapshot().kind !== "signed-in" || (scene.shell.snapshot() as { workspace: Workspace }).workspace.snapshot().rooms.value === null,
+    after: { account: null, previous: null, adminOnly: false, moduleTold: true } },
   { name: "another tab's sign-in notice (another account)", live: false, held: ALL, gone: EVERYTHING,
-    fire: (scene) => { replaceCookie(scene, "carol"); scene.shell.noticed(); },
+    fire: (scene) => { replaceCookie(scene, "carol"); scene.shell.noticed({ kind: "identity", userId: "carol", tokenId: "session-of-another-tab" }); },
     effect: (scene) => scene.shell.snapshot().kind !== "signed-in" || workspaceOf(scene, "carol"), after: { account: "carol", previous: "operator", adminOnly: false, moduleTold: false } },
   { name: "an identity of the same account with another tokenId (its session replaced)", live: false, held: ALL, gone: EVERYTHING,
+    // P1 as amended, P9: the same actor keeps its workspace (its acts); what was read under the old credential goes.
     fire: (scene) => { replaceCookie(scene, "operator"); scene.shell.identify(); },
-    effect: (scene) => workspaceOf(scene, "operator"), after: { account: "operator", previous: null, adminOnly: true, moduleTold: false } },
+    effect: (scene) => shown(scene)?.identity.userId === "operator" && shown(scene)?.identity.tokenId !== scene.firstTokenId, after: { account: "operator", previous: null, adminOnly: true, moduleTold: false } },
   { name: "an identity of another account", live: false, held: ALL, gone: EVERYTHING,
     fire: (scene) => { replaceCookie(scene, "carol"); scene.shell.identify(); },
     effect: (scene) => workspaceOf(scene, "carol"), after: { account: "carol", previous: "operator", adminOnly: false, moduleTold: false } },
