@@ -29,8 +29,8 @@ final class WebRootSuite extends ChatSuite {
     Files.createDirectories(file.getParent)
     Files.writeString(file, text, StandardCharsets.UTF_8)
   }
-  /** A web root with an index, a hashed bundle, the shared module's entry points, a link to a file inside it; beside it a
-    * directory outside it with a file and a subdirectory. */
+  /** A web root with an index, a hashed bundle, the shared module's entry points; beside it a directory outside it with a
+    * file and a subdirectory. */
   private def site: Resource[IO, (Path, Path)] = Resource.make(IO.blocking {
     val outside = Files.createTempDirectory("blabber-outside")
     val root = Files.createTempDirectory("blabber-web")
@@ -38,7 +38,6 @@ final class WebRootSuite extends ChatSuite {
     write(root, Hashed, "export const bundle = 1;")
     write(root, "account.js", "export const account = 1;")
     write(root, "ui/tokens.css", ":root {}")
-    Files.createSymbolicLink(root.resolve("alias.js"), root.resolve("account.js"))
     write(outside, "secret.txt", Canary)
     write(outside, "ui/tokens.css", Canary)
     (root, outside)
@@ -50,7 +49,8 @@ final class WebRootSuite extends ChatSuite {
     run(site.flatMap { case (root, outside) => routes(Some(root)).map((_, outside)) }.use(body.tupled))
   }
   /** The start with `root` as the web root is refused; the refusal's message. */
-  private def refusedStart(root: Path): IO[String] = routes(Some(root)).use(_ => IO.unit).attempt.map {
+  private def refusedStart(root: Path): IO[String] = refusal(routes(Some(root)).use(_ => IO.unit))
+  private def refusal(start: IO[Unit]): IO[String] = start.attempt.map {
     case Left(fault: ConfigFault) => fault.message
     case Left(other) => fail(s"expected a configuration refusal, got ${other.getClass.getName}")
     case Right(_) => fail("the start with this web root was not refused")
@@ -92,6 +92,11 @@ final class WebRootSuite extends ChatSuite {
     _ = assertEquals((unchanged.status, unchanged.body, unchanged.all("ETag")), (304, "", bundle.all("ETag")))
     _ = assertPageHeaders(unchanged)
     _ = assertEquals(unchanged.all("Cache-Control"), List("public, max-age=31536000, immutable"))
+    // If-None-Match compares weakly: a compressing proxy hands the browser a weak form of the tag.
+    weak <- routes.send(fromService("/" + Hashed).putHeaders(Header.Raw(CIString("If-None-Match"), "W/" + bundle.header("ETag").get)))
+    listed <- routes.send(fromService("/" + Hashed).putHeaders(Header.Raw(CIString("If-None-Match"), "\"another\", W/" + bundle.header("ETag").get)))
+    _ = assertEquals((weak.status, weak.body, listed.status), (304, "", 304))
+    _ = assertPageHeaders(weak)
     other <- routes.send(fromService("/" + Hashed).putHeaders(Header.Raw(CIString("If-None-Match"), "\"another\"")))
     _ = assertEquals((other.status, other.body), (200, "export const bundle = 1;"))
     entries <- List("/account.js", "/ui/tokens.css").traverse(path => routes.send(fromService(path)))
@@ -107,8 +112,12 @@ final class WebRootSuite extends ChatSuite {
     replies <- List("/missing.js", "/ui", "/ui/", "/../secret.txt", "/room/deploy-sync", "/assets/../../secret.txt").traverse(path => routes.send(fromService(path)))
     _ = replies.foreach(assertNotFound(_, "no such file"))
     _ = replies.foreach(reply => assert(!reply.body.contains(Canary), "a file outside the root is never sent"))
-    alias <- routes.send(fromService("/alias.js"))
-    _ = assertEquals((alias.status, alias.body), (200, "export const account = 1;"))
+    // A refusal of the page route carries the page's headers as a file does, after the Failure's own.
+    _ = replies.foreach { reply =>
+      assertPageHeaders(reply)
+      assertEquals(reply.headers.headers.map(_.name.toString), List("Content-Length", "Content-Type", "Cache-Control") ++ PageHeaderNames.init)
+      assertEquals((reply.all("Content-Type"), reply.all("Cache-Control")), (List("application/json"), List("no-store")))
+    }
     post <- routes.send(Request[IO](Method.POST, Uri.unsafeFromString("/")).putHeaders(Header.Raw(CIString("Host"), Accounts.Host)))
     _ = assertNotFound(post, "unknown operation")
     api <- routes.send(fromService("/api/nothing"))
@@ -125,17 +134,17 @@ final class WebRootSuite extends ChatSuite {
 
   test("the snapshot is read at the start: a file replaced, added or redirected afterwards is not served, the snapshot's content is") {
     run(site.flatMap { case (root, outside) => routes(Some(root)).map((_, root, outside)) }.use { (routes, root, outside) => for {
-      before <- List("/", "/ui/tokens.css", "/alias.js").traverse(path => routes.send(fromService(path)))
+      before <- List("/", "/ui/tokens.css", "/account.js").traverse(path => routes.send(fromService(path)))
       _ <- IO.blocking {
         write(root, "index.html", Canary)
         write(root, "added.js", Canary)
-        // The checked directory replaced by a link out of the root, and a link swapped to a file outside it.
+        // A directory and a file replaced by links out of the root.
         remove(root.resolve("ui"))
         Files.createSymbolicLink(root.resolve("ui"), outside.resolve("ui"))
-        Files.delete(root.resolve("alias.js"))
-        Files.createSymbolicLink(root.resolve("alias.js"), outside.resolve("secret.txt"))
+        Files.delete(root.resolve("account.js"))
+        Files.createSymbolicLink(root.resolve("account.js"), outside.resolve("secret.txt"))
       }
-      after <- List("/", "/ui/tokens.css", "/alias.js").traverse(path => routes.send(fromService(path)))
+      after <- List("/", "/ui/tokens.css", "/account.js").traverse(path => routes.send(fromService(path)))
       _ = assertEquals(after.map(reply => (reply.status, reply.body)), before.map(reply => (reply.status, reply.body)))
       _ = assertEquals(after.map(_.body), List("<!doctype html><title>Blabber</title>", ":root {}", "export const account = 1;"))
       added <- routes.send(fromService("/added.js"))
@@ -143,22 +152,65 @@ final class WebRootSuite extends ChatSuite {
     } yield () })
   }
 
-  test("an entry that leaves the root, or is not a regular file, refuses the start and is named relative to the root") {
-    def refusal(change: (Path, Path) => Unit): IO[String] = site.use { case (root, outside) => IO.blocking(change(root, outside)) *> refusedStart(root) }
+  test("a symbolic link inside the root, or an entry that is neither a regular file nor a directory, refuses the start, named relative to it") {
+    def refused(change: (Path, Path) => Unit): IO[String] = site.use { case (root, outside) => IO.blocking(change(root, outside)) *> refusedStart(root) }
     val messages = run(List[(Path, Path) => Unit](
       (root, outside) => Files.createSymbolicLink(root.resolve("linked.txt"), outside.resolve("secret.txt")),
       (root, outside) => Files.createSymbolicLink(root.resolve("ui/linked"), outside.resolve("ui")),
+      (root, _) => Files.createSymbolicLink(root.resolve("ui/alias.css"), root.resolve("ui/tokens.css")),
       (root, _) => Files.createSymbolicLink(root.resolve("ui/dangling.css"), root.resolve("missing.css")),
       (root, _) => Files.createSymbolicLink(root.resolve("ui/self"), root.resolve("ui")),
       (root, _) => ServerSocketChannel.open(StandardProtocolFamily.UNIX).bind(UnixDomainSocketAddress.of(root.resolve("assets/socket"))).close()
-    ).traverse(refusal))
+    ).traverse(refused))
     assertEquals(messages, List(
-      "invalid configuration: webRoot: linked.txt leads outside the root",
-      "invalid configuration: webRoot: ui/linked leads outside the root",
-      "invalid configuration: webRoot: ui/dangling.css is not a regular file",
-      "invalid configuration: webRoot: ui/self is not a regular file",
-      "invalid configuration: webRoot: assets/socket is not a regular file"))
+      "invalid configuration: webRoot: linked.txt is a symbolic link",
+      "invalid configuration: webRoot: ui/linked is a symbolic link",
+      "invalid configuration: webRoot: ui/alias.css is a symbolic link",
+      "invalid configuration: webRoot: ui/dangling.css is a symbolic link",
+      "invalid configuration: webRoot: ui/self is a symbolic link",
+      "invalid configuration: webRoot: assets/socket is neither a regular file nor a directory"))
     messages.foreach(message => assert(!message.contains(Canary) && !message.contains("/tmp"), "neither content nor an absolute path in a refusal"))
+  }
+
+  test("the configured root itself may be a link (the package's root is one): it is resolved once, then served") {
+    val served = run(site.use { case (root, outside) =>
+      IO.blocking(Files.createSymbolicLink(outside.resolve("web"), root)).flatMap(link =>
+        routes(Some(link)).use(routes => routes.send(fromService("/ui/tokens.css")).map(reply => (reply.status, reply.body))))
+    })
+    assertEquals(served, (200, ":root {}"))
+  }
+
+  /** The load of `root` with `change` run after the directory `at` (relative, empty for the root) was enumerated. */
+  private def loadChanged(root: Path, at: String)(change: => Unit): IO[Option[WebRoot.Snapshot]] =
+    new WebRoot.Loader(Some(listed => if (listed == at) change)).load(Some(root))
+
+  test("a file whose length changes between its enumeration and its read refuses the start, named relative to the root") {
+    val messages = run(List[(String, Path => Unit)](
+      "ui" -> (root => Files.writeString(root.resolve("ui/tokens.css"), " .more {}", java.nio.file.StandardOpenOption.APPEND)),
+      "" -> (root => Files.writeString(root.resolve("index.html"), "<!doctype html>")),
+      "" -> (root => Files.delete(root.resolve("account.js")))
+    ).traverse((at, change) => site.use { case (root, _) => refusal(loadChanged(root, at)(change(root)).void) }))
+    assertEquals(messages, List(
+      "invalid configuration: webRoot: ui/tokens.css changed while it was read",
+      "invalid configuration: webRoot: index.html changed while it was read",
+      "invalid configuration: webRoot: account.js disappeared while it was read"))
+    // The same seam with no change: the load is the production one.
+    val unchanged = run(site.use { case (root, _) => loadChanged(root, "ui")(()).map(_.flatMap(_.find(Uri.Path.unsafeFromString("/ui/tokens.css"))).isDefined) })
+    assert(unchanged, "an unchanged root loads")
+  }
+
+  test("an entry that cannot be read refuses the start, named relative to the root, without the exception's text") {
+    def refused(entry: String): IO[String] = site.use { case (root, _) =>
+      val path = root.resolve(entry)
+      IO.blocking(Files.setPosixFilePermissions(path, java.util.Set.of()))
+        .flatMap(_ => IO.blocking(assert(!Files.isReadable(path), s"the fixture cannot make $entry unreadable (a superuser runs the tests)")))
+        .flatMap(_ => refusedStart(root))
+        .guarantee(IO.blocking(Files.setPosixFilePermissions(path, java.nio.file.attribute.PosixFilePermissions.fromString("rwx------"))).void)
+    }
+    assertEquals(run(List("account.js", "ui", Hashed).traverse(refused)), List(
+      "invalid configuration: webRoot: account.js is not readable",
+      "invalid configuration: webRoot: ui is not readable",
+      s"invalid configuration: webRoot: $Hashed is not readable"))
   }
 
   /** A web root of `files` files of `size` bytes each and one more of `rest` bytes. */
@@ -170,22 +222,30 @@ final class WebRootSuite extends ChatSuite {
     root
   })(root => IO.blocking(remove(root)))
 
-  test("the snapshot is bounded: at most 1024 files and 16 MiB; one file or one byte more refuses the start") {
+  test("the snapshot is bounded while enumerating: at most 1024 entries and 16 MiB; one entry or one byte more refuses the start before a body is read") {
     val MiB = 1024 * 1024
-    val accepted = run(List(sized(1023, 1, 0), sized(0, 0, 16 * MiB), sized(1023, 1024, 16 * MiB - 1023 * 1024)).traverse(_.use(root =>
+    // `sized(n, …)` holds n + 2 entries: its files, the directory `large` and the file in it.
+    val accepted = run(List(sized(1022, 1, 0), sized(0, 0, 16 * MiB), sized(1022, 1024, 16 * MiB - 1022 * 1024)).traverse(_.use(root =>
       routes(Some(root)).use(routes => routes.send(fromService("/large/rest.bin")).map(reply => (reply.status, reply.body.length))))))
-    assertEquals(accepted, List((200, 0), (200, 16 * MiB), (200, 16 * MiB - 1023 * 1024)))
-    val refused = run(List(sized(1024, 1, 0), sized(0, 0, 16 * MiB + 1), sized(1023, 1024, 16 * MiB - 1023 * 1024 + 1)).traverse(_.use(refusedStart)))
+    assertEquals(accepted, List((200, 0), (200, 16 * MiB), (200, 16 * MiB - 1022 * 1024)))
+    // An unreadable file of the root: the bound refuses before any body is read.
+    def bounded(root: Path): IO[String] =
+      IO.blocking(Files.setPosixFilePermissions(root.resolve("large/rest.bin"), java.util.Set.of())) *> refusedStart(root)
+    val refused = run(List(sized(1023, 1, 0), sized(0, 0, 16 * MiB + 1), sized(1022, 1024, 16 * MiB - 1022 * 1024 + 1)).traverse(_.use(root =>
+      bounded(root).guarantee(IO.blocking(Files.setPosixFilePermissions(root.resolve("large/rest.bin"),
+        java.nio.file.attribute.PosixFilePermissions.fromString("rw-------"))).void))))
     assertEquals(refused, List(
-      "invalid configuration: webRoot holds 1025 files, above the limit of 1024 files",
-      s"invalid configuration: webRoot holds ${16 * MiB + 1} bytes, above the limit of ${16 * MiB} bytes",
-      s"invalid configuration: webRoot holds ${16 * MiB + 1} bytes, above the limit of ${16 * MiB} bytes"))
+      "invalid configuration: webRoot holds more than 1024 entries (files and directories): 1025 found before the load stopped",
+      s"invalid configuration: webRoot holds more than ${16 * MiB} bytes: ${16 * MiB + 1} found before the load stopped",
+      s"invalid configuration: webRoot holds more than ${16 * MiB} bytes: ${16 * MiB + 1} found before the load stopped"))
   }
 
   test("without a web root the server serves no page: every path outside /api/ is unknown") {
     run(routes(None).use(routes => for {
       replies <- List("/", "/index.html", "/assets/index-CU165U6v.js").traverse(path => routes.send(fromService(path)))
       _ = replies.foreach(assertNotFound(_, "unknown operation"))
+      // As any unknown path: without the page's headers.
+      _ = replies.foreach(reply => assertEquals(reply.all("Content-Security-Policy"), Nil))
     } yield ()))
   }
 
@@ -195,8 +255,10 @@ final class WebRootSuite extends ChatSuite {
     noHost <- routes.send(page("/"))
     foreignOrigin <- routes.send(page("/", "Host" -> Accounts.Host, "Origin" -> "http://elsewhere.test"))
     twoOrigins <- routes.send(page("/", "Host" -> Accounts.Host, "Origin" -> Accounts.Origin, "Origin" -> Accounts.Origin))
-    _ = List(foreign, twoHosts, noHost, foreignOrigin, twoOrigins).foreach(reply =>
-      assertEquals((reply.status, reply.failure.code, reply.failure.message), (403, "forbidden", "disallowed host or origin")))
+    _ = List(foreign, twoHosts, noHost, foreignOrigin, twoOrigins).foreach { reply =>
+      assertEquals((reply.status, reply.failure.code, reply.failure.message), (403, "forbidden", "disallowed host or origin"))
+      assertPageHeaders(reply)
+    }
     own <- routes.send(page("/", "Host" -> Accounts.Host, "Origin" -> Accounts.Origin))
     withJunk <- routes.send(page("/", "Host" -> Accounts.Host, "Cookie" -> "blabber-dev=not-a-session", "Authorization" -> "Bearer not-a-token"))
     _ = assertEquals((own.status, withJunk.status), (200, 200))
