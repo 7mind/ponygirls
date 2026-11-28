@@ -60,7 +60,7 @@ async function join(contract: ContractService, owner: string, nick: string, abou
 
 async function world(): Promise<World> {
   const scheduler = new ManualScheduler(TEST_EPOCH_MS);
-  const contract = new ContractService(scheduler, ACCOUNTS, [SearchMode.Lexical]);
+  const contract = new ContractService(scheduler, ACCOUNTS, [SearchMode.Lexical], [SearchMode.Lexical]);
   const self = await join(contract, "pavel", "ponygirls-7a1b", "the extension", Accept.Room, ["pavel", "devbox", "openai/gpt-6", "xhigh"]);
   const peers = {
     bob: await join(contract, "bob", "reviewer", "reviews auth changes", Accept.Room, ["bob", "review-box", "anthropic/claude-sonnet-5", "medium"]),
@@ -72,7 +72,7 @@ async function world(): Promise<World> {
   await report(peers.carol, Activity.Idle);
   await report(peers.dave, Activity.Idle);
   const markers = ["qqqqqq", "rrrrrr", "ssssss"];
-  return { scheduler, contract, service: contract.service, peers, session: { client: self.client, room: ROOM, sessionKey: self.key, self: self.handle, owner: "pavel", nextMarker: () => markers.shift()!,
+  return { scheduler, contract, service: contract.service, peers, session: { endpoint: "https://blabber.example", client: self.client, room: ROOM, sessionKey: self.key, self: self.handle, owner: "pavel", nextMarker: () => markers.shift()!,
     search: { memory: new SearchMemory(), scheduler, timing: PRODUCTION_TIMING } } };
 }
 
@@ -306,7 +306,7 @@ test("a tool call that cannot reach the server fails as unavailable; a cancelled
       ? Promise.reject(new TypeError("fetch failed: ECONNREFUSED"))
       : new Promise((_resolve, reject) => init!.signal!.addEventListener("abort", () => reject(new DOMException("aborted", "AbortError")), { once: true })),
   });
-  const session: ToolSession = { client, room: ROOM, sessionKey: "pi:s", self: null, owner: null, nextMarker: () => "tttttt",
+  const session: ToolSession = { endpoint: "https://blabber.example", client, room: ROOM, sessionKey: "pi:s", self: null, owner: null, nextMarker: () => "tttttt",
     search: { memory: new SearchMemory(), scheduler, timing: PRODUCTION_TIMING } };
   const failed = async (work: Promise<unknown>): Promise<Error> => {
     try {

@@ -718,11 +718,10 @@ or send without `reply_to`, and do not repeat the refused call.
 
 ### Search
 
-`search` (`query`; `mode` `lexical`, `semantic` or `hybrid`; `room`; `direct`;
-`sender`; `include_archived`; `offset`; `limit` 1..50, default 10) calls
-`POST /api/v1/search` with the membership's token (`src/search.ts`; the
-comments of `SearchRequest`, `SearchResult` and `SearchCapabilities`, rulings
-R37 to R48).
+`search` (`query`; `mode`; `room`; `direct`; `sender`; `include_archived`;
+`offset`; `limit` 1..50, default 10) calls `POST /api/v1/search` with the
+membership's token (`src/search.ts`; the comments of `SearchRequest`,
+`SearchResult` and `SearchCapabilities`, rulings R37 to R48).
 
 - **Scope.** Without `room`: every room of which the account is a member
   (a participant record, active or left, of any of its sessions or its person),
@@ -731,61 +730,105 @@ R37 to R48).
   messages the account sent or received there; `othersDirect` is always false
   (a token is never an administrator's), so never direct messages between other
   accounts. Archived rooms only with `include_archived`.
-- **Checked before anything is sent**, against the contract's fixed bounds
-  (`Identity.limits` holds none for search): a query of 1 to 2048 UTF-16 units
-  that is not blank as JavaScript's `trim` judges it (R37) and has no NUL;
-  `limit` 1 to 50; `offset` 0 or more; `room` a room id; `sender` an account id
-  (the part of a handle before the slash).
-- **Modes.** The capabilities (`GET /api/v1/capabilities`) are read at the
-  first search of a membership and again after an `unavailable`. A mode the
-  server does not list for the kind asked for (`directModes` with `direct:
-  true`, `modes` otherwise) is refused with the modes it serves, and no search
-  is sent. Without `mode`: hybrid where it is served, otherwise lexical with a
-  notice (design 8.5). An explicit mode is never replaced.
-- **Ranking window** (R43). The window a Semantic or Hybrid answer reports
-  (`rankingLimit`) is remembered per mode; an `offset` at or beyond it is then
-  refused without a request. Paging offers the next offset only below `total`
-  and below the window.
+- **Checked before anything is sent**, as the server would refuse it as
+  `invalid` (`Identity.limits` holds no bound of search; the contract's are
+  fixed): a query of 1 to 2048 UTF-16 units that is not blank as JavaScript's
+  `trim` judges it (R37) and has no NUL; `limit` 1 to 50; `offset` 0 to
+  2147483647 (`i32`); `room` a room id; `sender` an account id
+  `[a-z0-9][a-z0-9._-]{0,31}` (the contract's comments name no grammar;
+  `blabber/README.md` declares this one for `users[].id`, the owner part of
+  handles, and the contract suite's service checks it); a mode the tool does
+  not have.
+- **Modes.** The capabilities (`GET /api/v1/capabilities`) belong to the
+  membership: read at its first search, again after an `unavailable`, and again
+  once they are older than 5 minutes (`Timing.capabilitiesMaxAgeMs`, on the
+  extension's scheduler); another membership reads its own. The tool's `mode`
+  parameter offers only the modes they list (room or direct), `lexical` alone
+  until they are read (the contract serves it always); the tool is registered
+  again when that list changes. A mode the server does not list for the kind
+  asked for (`directModes` with `direct: true`, `modes` otherwise) is refused
+  with the modes it serves, and no search is sent. Without `mode`: hybrid where
+  it is served, otherwise lexical with a notice (design 8.5). An explicit mode
+  is never replaced.
+- **Ranking window** (R43). The candidate window a Semantic or Hybrid answer
+  reports (`rankingLimit`) is remembered per mode; an `offset` at or beyond it
+  is then refused without a request. Paging offers the next offset only below
+  `total` and below the window, and names the mode: `More: the search action
+  with mode hybrid, offset 20 and the same query and filters`.
 - **The answer** is framed like `read`: a marker per answer, every body line
   prefixed, the own user's messages (Q210, the same rule) in a block of their own
-  first, then everything else, each block in the search's order. A hit's header
-  names its rank, its room (`(this session's room)` for the session's own; this
-  session is `you` only there), number, sender, addressing, time and reply, and
-  `· excerpt` when the text shown, the chunk that ranked best
+  first, then everything else, each block ordered by rank, and the answer says
+  so. A hit's header names its rank, its room (`(this session's room)` for the
+  session's own; this session is `you` only there), number, sender, addressing,
+  time and reply, and `· excerpt` when the text shown, the chunk that ranked best
   (`chunkStart`..`chunkEnd`), is less than the body. After the hits: `N messages
-  match in all: an exact count …` for `ExactMatches`, `N candidates in the
-  ranking window of at most W …` for `CandidateWindow`; the messages not yet
-  indexed for search by meaning (`pending`); that ranks and scores say nothing
-  across searches (R47; scores are in the details only); then `More: … offset
-  N`, `End of the ranking window`, `No more hits` or `No hits at offset N`. A
-  search that finds nothing says what it covered and what it never finds
-  (archived rooms without the flag, System lines, senders who turned indexing
-  off). Details: `{action, mode, defaulted, retried, room, offset, limit, count,
-  total, countScope, rankingLimit, pending, hits: [{room, seq, score}]}`, the
-  64-bit counts as decimal strings.
+  match in all: an exact count …` for `ExactMatches`; for `CandidateWindow`, `N
+  candidates in the candidate window of hybrid search, whose size is W: this
+  mode ranks a bounded set of candidates …`; the messages not yet embedded for
+  semantic search (`pending`); that ranks and scores order this search only
+  (R47; scores are in the details only); then the next page, `End of the
+  candidate window`, `No more hits` or `No hits at offset N`. A search that
+  finds nothing says what it covered and what it never finds.
+- **A bound of its own.** The whole text is at most 24000 UTF-16 units
+  (`SEARCH_TEXT_MAX_CHARS`, stated in the tool's description), every header,
+  sender line and body prefix counted. The hits shown are the first ones of the
+  page, as many as fit with their headers; the rest are named with the offset
+  that shows them. The room left is shared among the excerpts, the shorter ones
+  whole; a longer one is cut at the end of what fits, followed by `↑ shortened
+  … N of the M characters of this hit's text shown; the read action shows the
+  whole message (before S, limit 1)`, or for a message of another room, that
+  only the read action of a session attached there shows it.
+- **Details**: `{action, mode, defaulted, retried, filterRoom, offset, limit,
+  count, shown, total, countScope, rankingLimit, pending, hits: [{room, seq,
+  score}], v, endpoint, owner, room}`, the 64-bit counts as decimal strings.
 - **A result is checked against its request** like history: the requested
   mode with its count scope (a window exactly for Semantic and Hybrid), at most
   `limit` hits, each a Chat message the contract can produce, of the named room,
   once, with its chunk inside its body, and a total that holds the page;
-  otherwise `invalid-response` and nothing is shown.
-- **Refusals**, classified by `Failure.code` alone (no search refusal has a
-  reason; a reason would be shown as for every refusal), worded
-  `<code>: <message>` and then what to do: `not-found` (a named room: absent
-  or not the account's, the server does not say which; leave `room` out),
-  `invalid` (the bounds, and the 512-room scope that needs a `room`),
-  `forbidden` (do not repeat), `unavailable` (the wait, and mode `lexical`
-  where another mode failed), `rate-limited` (the wait). Other codes as every
-  refusal.
-- **Retry-After** of an `unavailable` or a `rate-limited` answer is kept for the
-  membership: no search request is sent before it ends. A search called within
-  it waits the rest, on the extension's scheduler, when that is at most 10 s
-  (`Timing.searchWaitMaxMs`), and otherwise is refused with the seconds left.
-  An `unavailable` whose wait is at most that is sent once more after the wait
-  (R44: a client retries after the stated time); a hybrid the tool chose goes
-  as lexical then, with a notice. A second refusal ends the call. The search
-  route's `unavailable` answers (a mode not served, a query that could not be
-  embedded, R44) cannot be told apart without the message, so they are not:
-  the capabilities are read again at the next search.
+  capabilities must list lexical. Otherwise `invalid-response`, and nothing is
+  shown.
+- **Every failure on the way** (the capabilities request, the search, the
+  check of the answer, a wait) reaches the agent as `<code>: <message>` (or
+  `<code> (<reason>): <message>`) and then what to do, chosen by the code alone:
+  `not-found` (a named room: absent or not the account's, the server does not
+  say which; on the capabilities route: the server has no search), `invalid`
+  (the bounds), `forbidden` (do not repeat), `unauthorized` (the credential
+  ended: tell the user, `/blabber enable` reads the token again),
+  `version-mismatch`, `unavailable` and `rate-limited` (the wait the tool keeps,
+  below), `network` (as `unavailable: the Blabber server cannot be reached`;
+  later), `aborted`, `invalid-response`, `redirect-refused`,
+  `invalid-credential`, and a code the tool does not know (do not repeat
+  unchanged). No search refusal has a reason in the contract.
+- **Waits.** Every answer that asks to wait (`unavailable`, `rate-limited`),
+  on either route, follows one rule: a missing, zero or unparseable
+  `Retry-After` is 1 s (`Timing.retryAfterMinMs`), one beyond 1 h
+  (`Timing.retryAfterMaxMs`) is 1 h, and the text says the wait the tool keeps
+  (`searches wait 3600 s (the server asked for 7200 s; 3600 s is the tool's
+  cap)`). The instant is kept for the membership and only ever moves later, so
+  a parallel answer cannot shorten it. Immediately before every request the
+  action looks at it: a wait of at most 10 s (`Timing.searchWaitMaxMs`) is sat
+  out on the scheduler and looked at again on waking; a longer one is refused
+  with the seconds left, nothing sent. An `unavailable` whose wait is at most
+  10 s is sent once more after it (R44), judged against capabilities read
+  again: an explicit mode only as it was; a mode the tool chose goes as
+  lexical on a first page only. A later page continues the ranking it started
+  in: it is retried in its mode, and when that mode is gone or refused again,
+  the agent is told that paging in another mode starts from the beginning, at
+  offset 0. A second refusal ends the call. The search route's `unavailable`
+  answers (a mode not served, a query that could not be embedded, R44) cannot
+  be told apart without the message, so they are not.
+- **Bound to the membership.** A search's details record the membership it
+  was made under (`v`, `endpoint`, `owner`, `room`, as a delivered batch's
+  do). The `context` handler gives the provider a search result whose
+  membership is not the session's now (another account, room or endpoint), or
+  any while the session is disabled, with its text replaced by a line that says
+  it is withheld; the result itself stays, so its tool call keeps its answer. A
+  search whose membership changed while it ran fails and returns nothing.
+  **What the extension cannot take back:** Pi keeps the original result in the
+  session journal and the transcript (ctrl+o shows it); a compaction summary,
+  or the model's own later messages written while the result was current, may
+  repeat what it found, and the handler sees only the results themselves.
+  Results of `read` and `who` are not withheld.
 - **A search wakes nobody**: it delivers nothing, moves no cursor, writes no
   journal entry and changes neither the wake budget nor a hold.
 

@@ -42,8 +42,8 @@ import {
 } from "./src/state.ts";
 import { ACCEPT_TEXT, failureText, statusText, WAKE_TEXT } from "./src/status.ts";
 import { PRODUCTION_TIMING, systemScheduler, type Scheduler, type Timing } from "./src/timing.ts";
-import { SearchMemory } from "./src/search.ts";
-import { runTool, TOOL_DESCRIPTION, TOOL_GUIDELINES, TOOL_NAME, TOOL_PARAMETERS, TOOL_UNAVAILABLE, toolError } from "./src/tool.ts";
+import { offeredModes, SearchMemory, type ToolSearchMode } from "./src/search.ts";
+import { parseSearchMark, runTool, SEARCH_DROPPED, SEARCH_WITHHELD, toolParametersFor, type SearchMark, TOOL_DESCRIPTION, TOOL_GUIDELINES, TOOL_NAME, TOOL_UNAVAILABLE, toolError } from "./src/tool.ts";
 import { parseBatchView, renderBatch, shownMessage, toolRenderers, type BatchView, type Held } from "./src/transcript.ts";
 
 const UNSUPPORTED_SDK = "UNSUPPORTED_SDK: Blabber needs the Pi of this flake, whose retained-ingress patch provides pi.enqueueMessage; this Pi cannot deliver messages between turns.";
@@ -214,6 +214,8 @@ function stopNotice(room: string, failure: PollFailure): string {
 export function registerBlabber(pi: ExtensionAPI, deps: BlabberDependencies): void {
   let session: Session | null = null;
   let toolVisible = false;
+  /** The search modes the registered tool offers. */
+  let offered: readonly ToolSearchMode[] = ["lexical"];
 
   /** The connection settings without the token. */
   const settingsOf = (): SettingsResolution => {
@@ -241,11 +243,19 @@ export function registerBlabber(pi: ExtensionAPI, deps: BlabberDependencies): vo
   /** What `/blabber` shows: the settings without the token. */
   const shownSettings = (read: ReadSettings): SettingsResolution => (read.kind === "ready" ? { kind: "ready", connection: read.connection } : read);
 
-  /** The Decisions pattern: a hidden tool cannot be reached; the active set follows the exposure. */
+  /** The search modes the current membership's capabilities list; Lexical, which the contract serves always, until they are read. */
+  const modesNow = (): ToolSearchMode[] => (session === null || session.membership === null ? ["lexical"] : offeredModes(session.membership.search.capabilities));
+
+  /**
+   * The Decisions pattern: a hidden tool cannot be reached; the active set follows the exposure. The tool is registered
+   * again when its exposure changes and when the modes it offers do.
+   */
   const reconcileTool = (enabled: boolean): void => {
-    if (toolVisible !== enabled) {
-      pi.registerTool({ ...tool, exposure: enabled ? "direct" : "hidden" });
+    const modes = modesNow();
+    if (toolVisible !== enabled || modes.join() !== offered.join()) {
+      pi.registerTool({ ...tool, parameters: toolParametersFor(modes), exposure: enabled ? "direct" : "hidden" });
       toolVisible = enabled;
+      offered = modes;
     }
     const active = pi.getActiveTools();
     if (active.includes(TOOL_NAME) === enabled) return;
@@ -875,10 +885,25 @@ export function registerBlabber(pi: ExtensionAPI, deps: BlabberDependencies): vo
       const batch = parseBatchDetails(details);
       return batch === null || batch.owner === null || batch.owner === account;
     };
+    // A search's result is knowledge of the membership it was made under (endpoint, account, room); under another, or
+    // with the session disabled, its text is withheld. The result itself stays, so that its call keeps its answer.
+    const membership = s === null ? null : s.membership !== null && s.membership.confirmed !== null
+      ? { endpoint: s.membership.endpoint, owner: s.membership.confirmed.owner, room: s.membership.room }
+      : { endpoint: s.state.endpoint, owner: s.state.owner, room: s.state.room };
+    const ofMembership = (mark: SearchMark): boolean => batches && membership !== null && mark.endpoint === membership.endpoint && mark.owner === membership.owner
+      && mark.room === membership.room;
+    let withheld = 0;
+    const shown = event.messages.map((message) => {
+      if (message.role !== "toolResult" || message.toolName !== TOOL_NAME) return message;
+      const mark = parseSearchMark(message.details);
+      if (mark === null || ofMembership(mark)) return message;
+      withheld++;
+      return { ...message, content: [{ type: "text" as const, text: SEARCH_WITHHELD }] };
+    });
     // Notices are for the user and never reach a provider; batches do while the session is enabled, under their account.
-    const kept = event.messages.filter((message) => message.role !== "custom" || (message.customType !== NOTICE_TYPE
+    const kept = shown.filter((message) => message.role !== "custom" || (message.customType !== NOTICE_TYPE
       && (message.customType !== MESSAGE_TYPE || (batches && ofAccount(message.details)))));
-    return kept.length === event.messages.length ? undefined : { messages: kept };
+    return kept.length === event.messages.length && withheld === 0 ? undefined : { messages: kept };
   });
 
   const tool = defineTool({
@@ -887,7 +912,7 @@ export function registerBlabber(pi: ExtensionAPI, deps: BlabberDependencies): vo
     description: TOOL_DESCRIPTION,
     promptGuidelines: [...TOOL_GUIDELINES],
     annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: true },
-    parameters: TOOL_PARAMETERS,
+    parameters: toolParametersFor(["lexical"]),
     renderCall: (args, theme, context) => toolRenderers.renderCall(args, theme, context),
     renderResult: (result, options, theme, context) => toolRenderers.renderResult(result, options, theme, context),
     async execute(toolCallId, params, signal, _onUpdate, ctx) {
@@ -899,15 +924,23 @@ export function registerBlabber(pi: ExtensionAPI, deps: BlabberDependencies): vo
         throw new Error(`${TOOL_UNAVAILABLE}: this session is not attached to room ${membership.room} yet, so nothing was sent; it attaches on its own when the room can be reached, and /blabber shows why it has not`);
       }
       const combined = signal === undefined ? s.lifetime.signal : AbortSignal.any([signal, s.lifetime.signal]);
+      const confirmed = membership.confirmed;
       try {
         const outcome = await runTool({
-          client: membership.client, room: membership.room, sessionKey: sessionKeyFor(s.sessionId), self: membership.confirmed.handle, owner: membership.confirmed.owner,
+          endpoint: membership.endpoint, client: membership.client, room: membership.room, sessionKey: sessionKeyFor(s.sessionId), self: membership.confirmed.handle, owner: membership.confirmed.owner,
           nextMarker: deps.nextMarker, search: { memory: membership.search, scheduler: deps.scheduler, timing: deps.timing },
         },
           toolCallId, params, combined);
+        // What a search returned belongs to the membership it was made under: after a change meanwhile it is dropped.
+        const now = s.membership;
+        if (params.action === "search" && (session !== s || !s.state.enabled || now === null || now.confirmed === null || now.endpoint !== membership.endpoint
+          || now.room !== membership.room || now.confirmed.owner !== confirmed.owner)) throw new Error(SEARCH_DROPPED);
         return { content: [{ type: "text", text: outcome.text }], details: outcome.details };
       } catch (error) {
         throw toolError(error);
+      } finally {
+        // A search may have read the capabilities: the tool offers the modes they list.
+        if (params.action === "search" && session === s) reconcileTool(toolVisible);
       }
     },
   });
