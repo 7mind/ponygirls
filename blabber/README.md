@@ -175,12 +175,17 @@ ones of the shared database runtime under `database.limits` (`startWaitMs`, `req
   47332 belong to other services); `maxConnections` is Ember's limit: every attached session holds one connection
   for its long poll.
 - `webRoot`: the directory of the dashboard's files (the package's `share/blabber/web`), an absolute path of a
-  directory, or `null`: then the server serves no page ("The web root"). **Upgrade of an existing configuration:**
-  the member is required since the dashboard's unit (U15), so a configuration written before it (by `pilot-server.sh
-  init` or by hand) is refused at start (`invalid configuration: webRoot`) until the member is added: `"webRoot": null`
-  keeps the server headless, the package's `share/blabber/web` serves the dashboard. A state directory initialised
+  directory, or `null`: then the server serves no page ("The web root"). `serve` and `check-config` read it once, at
+  the start, into memory (at most 1024 files and 16 MiB), and refuse the start when it does not fit or holds an entry
+  that leads outside it or is not a regular file; a changed web root takes effect at the next start.
+  **Upgrade of an existing configuration:** the member is required since the dashboard's unit (U15), so a
+  configuration written before it (by `pilot-server.sh init` or by hand) is refused at start (`invalid configuration:
+  webRoot`) until the member is added: `"webRoot": null` keeps the server headless, the package's `share/blabber/web`
+  serves the dashboard. A state directory initialised
   afterwards gets `null` from the example; the Home Manager module renders it from its option `webRoot` (the packaged
-  dashboard by default), so a deployment through the module needs no edit.
+  dashboard by default), so a deployment through the module needs no edit. Since the web root is read at the start,
+  changing the files of a running server's web root changes nothing it serves until it is restarted (the module
+  restarts it when the package changes).
 - `auth` (design 4.2; Haystack's shape and key style for the shared account module, every member required):
   - `users[]`: `id` (`[a-z0-9][a-z0-9._-]{0,31}`, `DeclaredIdRules.Blabber`: the owner part of handles), `type`
     (`human` or `agent`, the account's type: `human` for a person, `agent` for a service account; `whoami` reports it
@@ -396,21 +401,30 @@ are stated in the model's comments and here; with the tests these are their refe
 
 ## The web root
 
-The dashboard's files (design 7.1), as Haystack serves its own (`http/WebRoot.scala`): every `GET` outside `/api/` names
-a regular file under `webRoot` whose real path stays inside it, `index.html` for `/`; anything else is `not-found` ("no
-such file"), with no fallback to the index for unknown paths. Without a `webRoot` such a path is `not-found` ("unknown
-operation") as before. No credential is read. The transport rule of design 4.5 holds as for every route but versions and
-health (R52): exactly one `Host`, one of `allowedHosts`, and at most one `Origin`, allowed and of the request's security
-class (`OriginPolicy.validateTransport` of the shared module), otherwise `forbidden` ("disallowed host or origin").
+The dashboard's files (design 7.1, `http/WebRoot.scala`) are a snapshot: `serve` (and `check-config`, which refuses what
+`serve` would refuse) reads `webRoot` once, at the start, into memory, and no request touches the file system, so a
+file changed, added or replaced by a link afterwards is not served until the next start. At the start every entry
+under the root's real path must be a regular file whose real path stays inside it (a link to a file inside the root
+is followed; a link that leads outside it, a dangling link, a link to a directory, a socket or a device is refused),
+and the snapshot holds at most 1024 files (`WebRoot.MaxFiles`) and 16 MiB (`WebRoot.MaxBytes`); otherwise the start
+is refused (`stage=web-root code=config`) with a message that names the entry relative to the root, or the limit and
+the size found, never a file's content. A `GET` outside `/api/` names a file of the snapshot exactly by its decoded
+segments, `index.html` for `/`; an empty segment, a dot segment, an encoded separator or a trailing slash names
+nothing, and anything else is `not-found` ("no such file"), with no fallback to the index for unknown paths. Without
+a `webRoot` such a path is `not-found` ("unknown operation") as before. No credential is read. The transport rule of
+design 4.5 holds as for every route but versions and health (R52): exactly one `Host`, one of `allowedHosts`, and at
+most one `Origin`, allowed and of the request's security class (`OriginPolicy.validateTransport` of the shared
+module), otherwise `forbidden` ("disallowed host or origin").
 
 Every file carries the page's headers: `Content-Security-Policy` (`default-src 'self'; script-src 'self'; style-src
 'self'; connect-src 'self'; img-src 'self'; font-src 'self'; object-src 'none'; base-uri 'none'; form-action 'self';
 frame-ancestors 'none'`: the `<meta>` of `index.html` without `frame-ancestors`, which a `<meta>` cannot carry),
 `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`, `Referrer-Policy: no-referrer`. A file name with a content
-hash of the build (`index-<hash>.js`) is `public, max-age=31536000, immutable`; every other file (the index, the shared
-account module, `/ui/`) is `no-store` without `ETag` or `Last-Modified`, because the Nix store normalises modification
-times. The request log names the route `static` and no caller. In the Home Manager deployment the proxy serves these
-files itself (design 11.3, unit U10, not built); its headers must be the same.
+hash of the build (`index-<hash>.js`) is `public, max-age=31536000, immutable` with an `ETag` of its content (a
+matching `If-None-Match` is `304`); every other file (the index, the shared account module, `/ui/`) is `no-store`
+without `ETag`. No file carries `Last-Modified`: the Nix store normalises modification times. The type is the one
+http4s gives the file name's extension, none without one. The request log names the route `static` and no caller. In
+the Home Manager deployment the listener passes these answers from the backend.
 
 ## Search
 
