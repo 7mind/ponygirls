@@ -1,6 +1,6 @@
 # Account HTTP code: one shared implementation for Haystack, Manure and Chronicle
 
-Status: stages 1 and 2 on `main`; stage 3 done, reviewed, two review rounds done; stages 4 and 5 and three fixes follow. This file records the work for a reader
+Status: stages 1 to 3 on `main`; stage 4 shrunk by the owner (Q235) and done on its branch, not reviewed; stage 5 and three fixes follow. This file records the work for a reader
 who has not seen the plan it condenses (`account-glue-dedup.md`, a survey kept outside the repository).
 
 ## What the work is and why
@@ -434,6 +434,87 @@ rule.
 
 **Verification (inner loop).** Shared: 27 suites, 285 cases, PostgreSQL cases executed, no skip. Haystack JVM: 43
 suites, 766 cases. `manureServer` and `chronicleServer` `Test/compile`. Not run: `scripts/verify`, native, browser, VM.
+
+## What stage 4 did
+
+**The owner's decision (Q235)**, verbatim: "Shrink stage 4: land the pinning tests, the configured-token reader and the
+reply writer where they are exact; leave Manure's account operations and routes where they are, with the reasons
+recorded; judge stage 5 the same way".
+
+**Characterisation first.** `manure/backend/src/test/scala/manure/AccountHttpCharacterisationSuite.scala`, 16 cases over
+the owned PostgreSQL fixture, committed before anything moved; Manure's suites pass on that commit with `main`'s code
+(25 suites, 319 cases). It pins the exact `Set-Cookie` strings (loopback, HTTPS with `Secure` before `Max-Age`, plain
+HTTP) and the security headers; sixteen refusals with status and failure body, without `Retry-After` or cookie; the login
+limit as one bucket per socket peer whatever `X-Forwarded-For` says, counted before the body, and the mutation limit per
+user (two peers, two users); the `MANURE_ACCOUNT_EVENT` line, captured without echo and observed as not written before
+its transaction commits; a `503` outside the dispatcher without `Retry-After`; password hashes read again in every
+account transaction, also when a hash rotates while a request waits at the metadata lock (a gate at the transaction
+entry, no clock) and between an indexing request's cookie lookup and its transaction; digest files read on every check,
+also when one is replaced between the checks before and after one request's body; a secret both configured and issued
+refused as `ambiguous-credentials`; the metadata transactions and the SQL statements (a recording JDBC driver, as
+Haystack's `HttpAccountReadsTest`) of each account route; the rows of a session's grants deleted by sign-out and by a
+replacing sign-in.
+
+**Moved**, each under the whole suite:
+
+- Manure's configured tokens through `ConfiguredTokens.perCheck(users, reader)` (new; `DeclaredUsers.load` uses it for
+  `DigestRead.PerCheck`) with `DigestReader.Bounded`: authentication, grant liveness and the listing. Manure keeps its
+  start-up validation and reads, whose failures are its start-failure lines. All 16 cases pass, the replaced digest and
+  the statement counts included.
+- Manure's dispatcher replies through `AccountReplies.write` (new, package `ponygirls.auth.http4s`): status and body
+  through the service's responder, `Retry-After`, the security events, then the cookie effect; the session-ending effect
+  is taken by name and built only for a new session. Manure passes its own cookie serialiser and event line and ends
+  nothing. All 16 cases pass. `AccountPlane` is unchanged; it keeps its private writer with the same steps, so the shared
+  module holds the writer twice until a later change makes the plane use it (`AccountRepliesSuite` pins both: the
+  writer, and that the plane does not call `endSession` for a reply that keeps the cookie).
+
+**Stays in Manure, and why (measured).** A move of Manure's account operations onto a shared `AccountOperations` (with
+two new choices, `ConfiguredPrecedence` and `PresentedSessions`), and of its imperative and indexing dispatch onto
+`DeclarativeAccountService`, was built on `refactor/account-http-stage4` (head `a4541d8b`, kept as the record of the
+attempt). On that head three cases of the suite fail, each passing on `main`:
+
+- *Password-hash files read before the metadata lock.* The shared operations read the configuration before their
+  transaction; Manure's supplier reads the hash files, so they were read before waiting for the lock. An account read
+  with the old session, waiting while the hash rotated, answered `200` (`main`: `401`); a configured bearer's request,
+  waiting while the hash rotated and a sign-in with the new password committed, reconciled the old fingerprint and
+  deleted that new session (its next read `401`; `main`: `200`).
+- *The indexing transaction.* The shared indexing core uses the configuration read before dispatch; a password rotated
+  between the cookie lookup and the transaction answered `403` (`main`: `401`), without effect in either.
+- *Extra reads.* Statements per request: account read 7 → 8, token issue 17 → 18, revoke 20 → 21, sign-out 20 → 23,
+  account read with imperative accounts on 7 → 8.
+
+Manure's five routes stay because HttpSuite's "the account read authenticates its session cookie in its own
+transaction" pins one transaction for `GET /api/account/v1` and the shared `AccountPlane` takes three (resolve, read,
+revalidation before renewal); its boundary, statuses per refusal and login admission after the body differ from Manure's
+too. Manure's session-cookie serialisation and selection, which `SessionCookie` reproduces with
+`SecureAttribute.BeforeMaxAge` and `CookieValue.Exact`, were not part of the decision and stay.
+
+**Yield.** Manure main: 28 lines removed, 18 added (`Auth.scala` 19/12, `Http.scala` 9/6). Shared main: 31 added, 1
+removed. No public signature of the shared module changed and no settings type gained a member.
+
+**Verification (inner loop).** Shared: 29 suites, 288 cases (before 27, 285). Manure: 25 suites, 319 cases (before 24,
+303). Haystack JVM: 43 suites, 766 cases (unchanged). `chronicleServer` `Test/compile`. PostgreSQL cases executed, no
+skip. Each part's suites ran on its commit. Not run: `scripts/verify`, native, browser, VM. The message of the third
+characterisation commit says that three cases fail "on this branch's head": it was written on the attempted branch.
+
+## Stage 5 (Chronicle), to be judged the same way
+
+Characterise first, against `main`, then move only what passes the whole characterisation unchanged. From
+`chronicle/server/src/main/scala/chronicle/Http.scala`:
+
+- *Candidate: the reply writer.* `accountReply` writes status and body, `Retry-After`, then the cookie, after
+  `accountOperation` logged the reply's events: the steps of `AccountReplies.write`. Its cookie is an http4s
+  `ResponseCookie` named `chronicle_session` (`addCookie`), so the exact `Set-Cookie` string must be pinned first; its
+  events go to logstage (`account security ...`), whose line and position relative to the commit must be pinned too.
+- *Not a candidate as the module stands: the request pipeline* the survey expected. `accountOperation` (its own boundary,
+  a body rule per route with the strict read for indexing, the session lookup in Chronicle's store, the dispatch, the
+  `503` with `Retry-After` also outside the dispatcher) has no shared counterpart outside `AccountPlane`, whose pipeline
+  is private and bound to `OriginPolicy` and `DeclarativeAccountService`. Extracting one would be new shared code with
+  per-service choices; before that, pin per dispatched route: statuses and bodies of the boundary's refusals (Chronicle
+  answers `403` for ambiguous credentials), the cookie selection (`r.cookies`, duplicates refused on account routes only),
+  the body rules, `Retry-After` on each `503`, and the transactions and statements per request.
+- *Not candidates*: its store over `ch_*`, typed scopes, static tokens and their raw-token files, the legacy routes and
+  the cookie name (fix 3 changes it on its own).
 
 ## Recorded, not fixed
 
