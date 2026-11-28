@@ -3,16 +3,17 @@
 # blabber/scripts/pilot-server.sh in a temporary directory (loopback, a free port; alice, bob and carol of type human,
 # operator as administrator, ci of type agent; the people with a login and a password), torn down at the end. The suite
 # registers the cases that need no controlled clock, no view of waiting pulls and no head setting, browser sessions
-# included (tests/real-server.acceptance.ts). The instance's configuration names the scripted embedding endpoint that
-# the cases' process serves (src/embedding/endpoint.ts). The JVM build on a cluster of the instance's own, on demand:
+# included (tests/real-server.acceptance.ts). The cases' process starts first and binds the scripted embedding endpoint
+# (src/embedding/endpoint.ts) to port zero; the instance's configuration names the port it reports. The JVM build on a
+# cluster of the instance's own, on demand:
 #   nix develop .#backend --command bash blabber/contract-suite/tests/run-real.sh
 # Options: --server EXECUTABLE runs that blabber-server (the packaged native one) instead of the JVM build;
 # --owned-database takes the database blabber of the owned PostgreSQL fixture this runs under
 # (nix/tests/with-owned-postgres.py: PONYGIRLS_TEST_DATABASE_BLABBER, checked against the fixture's record, else refused
 # with exit 2 before anything starts) instead of a cluster of the instance's own; --report DIR writes the report there (an
 # absent or empty directory) instead of a new temporary one. The flake check blabber-contract-native uses all three.
-# Waits for the server's own readiness line, not on a timer; on every way out ends the one process it started, by its id
-# (TERM, then KILL after a bounded wait). Fails on any failure, error or skip and on an empty run (scripts/junit-gate.py);
+# Waits for the server's own readiness line, not on a timer; on every way out ends the two processes it started (the
+# cases' run and the server's), each by its id (TERM, then KILL after a bounded wait). Fails on any failure, error or skip and on an empty run (scripts/junit-gate.py);
 # when the run ends by itself after the server was ready, or does not exit 0 after TERM (a shutdown that was not clean);
 # and when a child the run recorded (pilot-server.sh run: children/server, children/postmaster) outlives it, which is then
 # ended by its recorded process id and start time. Nothing else is ever signalled. Prints paths, never a token.
@@ -104,6 +105,9 @@ if [[ -n "$report" ]]; then
 fi
 # Seconds for the first start, which may build the server jar.
 start_deadline_s=900
+# Seconds the cases' process may take to report the endpoint's port; seconds its cases may take once the server is ready.
+tests_start_deadline_s=120
+run_deadline_s=300
 
 # The suite imports the compiled generated codecs through its node_modules: a directory that has them is used as it is,
 # otherwise the package build is linked there (git-ignored).
@@ -126,6 +130,7 @@ grace_s=30
 # Seconds a child the run left behind has to end after its signal before it is killed.
 leftover_grace_s=10
 runner=""
+tests=""
 ready=false
 # The server's output goes through `announce`, which logs it and writes one line to this FIFO when the server says it is
 # ready (or `ended` when its output ends first), and `closed` when its output ends. The FIFO is open both ways here, so a
@@ -187,6 +192,18 @@ recorded_runs() {
 }
 teardown() {
   local status=$? run_status=0
+  if [[ -n "$tests" ]]; then
+    # The cases' run, by its id, when this script ends before it did (the server was never ready, or a signal).
+    if running_job "$tests"; then
+      kill -TERM "$tests" 2>/dev/null || true
+    fi
+    if ! ended_within "$tests" "$grace_s"; then
+      printf 'run-real.sh: the cases did not end within %s s of TERM (pid %s); killing them\n' "$grace_s" "$tests" >&2
+      kill -KILL "$tests" 2>/dev/null || true
+      status=1
+    fi
+    wait "$tests" 2>/dev/null || true
+  fi
   if [[ -n "$runner" ]]; then
     # Only the process this script started, by its id. Once the server was ready, the run must still be running here
     # (an end of its own is a crash), end on TERM and exit 0 (a clean shutdown); else the run fails.
@@ -265,6 +282,42 @@ trap teardown EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
 
+# The cases' process (tests/real-server.acceptance.ts) starts before anything else binds a port: it binds the scripted
+# embedding endpoint to port zero and keeps it bound, writes the port to $port_fifo and waits for the line on
+# $ready_fifo that names the server's origin once it is ready. Both FIFOs are open both ways here before it starts
+# (fds 4 and 5), so no open waits and a read here has a deadline; it does not inherit them. Its deadline covers the
+# server's start and its cases.
+port_fifo="$work/embedding-port"
+ready_fifo="$work/server-ready"
+mkfifo "$port_fifo" "$ready_fifo"
+exec 4<>"$port_fifo" 5<>"$ready_fifo"
+(
+  exec 3>&- 4>&- 5>&-
+  cd "$suite"
+  BLABBER_REAL_PORT_FIFO="$port_fifo" BLABBER_REAL_READY_FIFO="$ready_fifo" \
+    BLABBER_REAL_TOKEN_FILE_FIRST="$state/tokens/alice.token" \
+    BLABBER_REAL_TOKEN_FILE_SECOND="$state/tokens/bob.token" \
+    BLABBER_REAL_TOKEN_FILE_THIRD="$state/tokens/carol.token" \
+    BLABBER_REAL_TOKEN_FILE_ADMINISTRATOR="$state/tokens/operator.token" \
+    BLABBER_REAL_TOKEN_FILE_SERVICE="$state/tokens/ci.token" \
+    BLABBER_REAL_LOGIN_FIRST=alice BLABBER_REAL_PASSWORD_FILE_FIRST="$state/passwords/alice.password" \
+    BLABBER_REAL_LOGIN_SECOND=bob BLABBER_REAL_PASSWORD_FILE_SECOND="$state/passwords/bob.password" \
+    BLABBER_REAL_LOGIN_THIRD=carol BLABBER_REAL_PASSWORD_FILE_THIRD="$state/passwords/carol.password" \
+    BLABBER_REAL_LOGIN_ADMINISTRATOR=operator BLABBER_REAL_PASSWORD_FILE_ADMINISTRATOR="$state/passwords/operator.password" \
+    NO_COLOR=1 \
+    exec timeout --signal=TERM --kill-after=10s "$((tests_start_deadline_s + start_deadline_s + run_deadline_s))s" \
+    node --test --test-concurrency=1 --test-timeout=60000 \
+    --test-reporter=spec --test-reporter-destination=stdout \
+    --test-reporter=junit --test-reporter-destination="$report/real-server.xml" tests/real-server.acceptance.ts
+) &
+tests=$!
+embedding_port=""
+read -r -t "$tests_start_deadline_s" -u 4 embedding_port || true
+if [[ ! $embedding_port =~ ^[0-9]+$ ]]; then
+  printf 'run-real.sh: the cases did not report the embedding endpoint'"'"'s port within %s s\n' "$tests_start_deadline_s" >&2
+  exit 1
+fi
+
 port=$(python3 -c 'import socket;s=socket.socket();s.bind(("127.0.0.1",0));print(s.getsockname()[1]);s.close()')
 "$pilot" init "$state" --listen "127.0.0.1:$port" "${pilot_init[@]}" >"$work/init.log"
 "$pilot" add-user "$state" alice --name "Alice" >>"$work/init.log"
@@ -273,10 +326,7 @@ port=$(python3 -c 'import socket;s=socket.socket();s.bind(("127.0.0.1",0));print
 "$pilot" add-user "$state" operator --admin --name "Operator" >>"$work/init.log"
 "$pilot" add-user "$state" ci --agent --name "CI service" >>"$work/init.log"
 
-# Semantic and Hybrid search through the scripted embedding endpoint (src/embedding/endpoint.ts), which the cases' own
-# process serves on this port, which it reads from the environment, once it runs: nothing calls it before, as no
-# message exists.
-embedding_port=$(python3 -c 'import socket;s=socket.socket();s.bind(("127.0.0.1",0));print(s.getsockname()[1]);s.close()')
+# Semantic and Hybrid search through the scripted embedding endpoint, on the port the cases' process reported.
 install -m 600 /dev/null "$state/embedding-credential"
 embedding_block=$(cd "$suite" && node tests/embedding-config.ts "$embedding_port" "$state/embedding-credential")
 next_config=$(mktemp "$state/config.json.XXXXXX")
@@ -311,23 +361,9 @@ case "$signal" in
 esac
 
 status=0
-(
-  cd "$suite"
-  BLABBER_REAL_URL="http://127.0.0.1:$port" \
-    BLABBER_REAL_TOKEN_FILE_FIRST="$state/tokens/alice.token" \
-    BLABBER_REAL_TOKEN_FILE_SECOND="$state/tokens/bob.token" \
-    BLABBER_REAL_TOKEN_FILE_THIRD="$state/tokens/carol.token" \
-    BLABBER_REAL_TOKEN_FILE_ADMINISTRATOR="$state/tokens/operator.token" \
-    BLABBER_REAL_TOKEN_FILE_SERVICE="$state/tokens/ci.token" \
-    BLABBER_REAL_LOGIN_FIRST=alice BLABBER_REAL_PASSWORD_FILE_FIRST="$state/passwords/alice.password" \
-    BLABBER_REAL_LOGIN_SECOND=bob BLABBER_REAL_PASSWORD_FILE_SECOND="$state/passwords/bob.password" \
-    BLABBER_REAL_LOGIN_THIRD=carol BLABBER_REAL_PASSWORD_FILE_THIRD="$state/passwords/carol.password" \
-    BLABBER_REAL_LOGIN_ADMINISTRATOR=operator BLABBER_REAL_PASSWORD_FILE_ADMINISTRATOR="$state/passwords/operator.password" \
-    BLABBER_REAL_EMBEDDING_PORT="$embedding_port" \
-    NO_COLOR=1 \
-    timeout --signal=TERM --kill-after=10s 300s node --test --test-concurrency=1 --test-timeout=60000 \
-    --test-reporter=spec --test-reporter-destination=stdout \
-    --test-reporter=junit --test-reporter-destination="$report/real-server.xml" tests/real-server.acceptance.ts
-) || status=$?
+printf 'http://127.0.0.1:%s\n' "$port" >&5
+exec 5>&-
+wait "$tests" || status=$?
+tests=""
 python3 "$repository/scripts/junit-gate.py" --counts "$report/counts.json" "$report" || status=1
 exit "$status"
