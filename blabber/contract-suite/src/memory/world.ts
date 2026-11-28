@@ -29,8 +29,8 @@ const ARMING_TURNS = 10_000;
 
 export function memoryProfile(othersDirect: OthersDirectPolicy): WorldProfile {
   return {
-    controlsTime: true, observesPulls: true, othersDirect, searchBuilt: true, scriptedEmbedding: true, liveSocket: true, rawHttp: false, setsHeads: true,
-    browsers: true, limits: PRODUCTION_LIMITS,
+    controlsTime: true, observesPulls: true, othersDirect, searchBuilt: true, liveSocket: true, rawHttp: false, setsHeads: true, browsers: true,
+    limits: PRODUCTION_LIMITS,
   };
 }
 
@@ -53,9 +53,8 @@ export const DISTINCT_LIMITS: ServiceLimits = Object.freeze({
   live: Object.freeze({ heartbeatMs: 20_000, socketsPerAccount: 5, socketsPerSession: 3, frameBytes: 900, queuedFrames: 6, queuedBytes: 1_800 }),
 });
 
-/** The bridge serves lexical search only, so that the refusal of a mode the capabilities do not list has a world. */
 export function bridgeProfile(othersDirect: OthersDirectPolicy): WorldProfile {
-  return { ...memoryProfile(othersDirect), scriptedEmbedding: false, rawHttp: true, limits: DISTINCT_LIMITS };
+  return { ...memoryProfile(othersDirect), rawHttp: true, limits: DISTINCT_LIMITS };
 }
 
 /**
