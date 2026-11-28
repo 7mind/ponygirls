@@ -15,6 +15,7 @@
 import assert from "node:assert/strict";
 import type { Response as PageResponse } from "playwright-core";
 import { header, raw } from "../lib/http.ts";
+import { OPCODE } from "../lib/capture.ts";
 import { loginCard, userButton } from "../lib/browser.ts";
 import type { Scenario, World } from "../lib/world.ts";
 import type { Journal } from "../lib/journal.ts";
@@ -107,7 +108,18 @@ async function run(world: World, journal: Journal): Promise<void> {
   journal.check(`${all.length} files of the web root and a missing one carry the four headers as the backend sends them`);
 
   journal.step("foreign Host values: 421 from the proxy, nothing reaches the backend (its port's capture, its log)");
+  // The signed-in page's live socket, relayed by the proxy to the backend, carries the page's own pings: closed first, so
+  // that a byte toward the backend's port in the window can only be the foreign requests' (a run failed when the page's
+  // ping fell into the window: its text frame toward the backend's port, logs/frames.log).
   const backend = world.env.ports.backend;
+  const closedFrom = Date.now();
+  await signedIn.page.close();
+  // Its close frame, relayed to the backend's port, ends what the page sends there.
+  const closeDeadline = Date.now() + CAPTURE_BOUND_MS;
+  while (!world.capture.frames().some((frame) => frame.at >= closedFrom && frame.opcode === OPCODE.close && frame.destinationPort === backend)) {
+    if (Date.now() > closeDeadline) throw new assert.AssertionError({ message: "the signed-in page's live socket was not seen closing toward the backend's port" });
+    await new Promise((resolve) => setTimeout(resolve, 50));
+  }
   const before = world.env.requests.length;
   const watch = world.capture.watch(backend);
   try {
