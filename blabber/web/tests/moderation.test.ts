@@ -18,6 +18,7 @@ import type { DetachRequest } from "@ponygirls/blabber-api/blabber/api/DetachReq
 import { Presence } from "@ponygirls/blabber-api/blabber/api/Presence.js";
 import { SystemEvent } from "@ponygirls/blabber-api/blabber/api/SystemEvent.js";
 import { FAILURE_CODE } from "../src/api.ts";
+import { BlabberFailure } from "../../contract-suite/src/client.ts";
 import { RoomPage } from "../src/RoomPage.tsx";
 import { SWITCH_REFUSED } from "../src/Moderation.tsx";
 import { Shell, SHELL_TIMING, type ShellState } from "../src/shell.ts";
@@ -33,6 +34,7 @@ const MINUTE_MS = 60_000;
 const POSTS_PER_MINUTE = 20;
 
 const DETACH = "/api/v1/detach", HISTORY = "/api/v1/history", WHOAMI = "/api/v1/whoami";
+const RETRY_MS = 30_000;
 
 /** What the service received of `operation` from `account`: the room and the handle, or the room and the value. */
 function detaches(world: World, account: string): Array<[string, string | null]> {
@@ -151,6 +153,30 @@ test("P1: a moderation act settles across a change of read authority (the switch
     same(await ending, { kind: "aborted" }, "its actor ended: the answer delivered despite the abort settles nothing");
     same(detaches(world, "operator"), [["acts", first.handle], ["acts", second.handle]], "each act sent once, never again");
   } finally { await world.close(); }
+});
+
+test("P5: a moderation act answered rate-limited or unavailable with Retry-After pauses its route for every trigger until the deadline", async () => {
+  const world = await openWorld();
+  try {
+    const operator = world.signIn("operator");
+    await world.join(operator, "paced-acts");
+    const first = await puller(world, "bob", "first", "paced-acts");
+    const opened = await open(world, operator);
+    await enter(opened, "paced-acts");
+    for (const [code, status] of [["rate-limited", 429], ["unavailable", 503]] as const) {
+      world.service.fault = (operation) => operation === "detach" ? new BlabberFailure(code, "wait", status, RETRY_MS, null) : null;
+      const refused = await opened.workspace.detach("paced-acts", first.handle);
+      world.service.fault = () => null;
+      const sent = detaches(world, "operator").length;
+      assert.ok(refused.kind === "refused", `${code}: a refusal`);
+      const paced = await opened.workspace.detach("paced-acts", first.handle);
+      assert.ok(paced.kind === "refused" && paced.refusal.kind === "rate-limited", `${code}: refused by the page before the deadline`);
+      same(detaches(world, "operator").length, sent, `${code}: nothing sent before the deadline`);
+      await world.page.advance(RETRY_MS);
+      same(await opened.workspace.detach("paced-acts", first.handle), { kind: "done" }, `${code}: sent after the deadline`);
+    }
+    opened.workspace.dispose();
+  } finally { world.service.fault = () => null; await world.close(); }
 });
 
 /** `open` with the shell's part: the identity reads it asks for are made and handed to `authorize`. */
