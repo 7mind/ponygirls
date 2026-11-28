@@ -227,10 +227,12 @@ final class PostgresSemanticsSuite extends ChatSuite {
         assert(Set(whole, Vector.empty).contains(pulled.messages.map(m => m.body -> m.to.map(_.handle))), pulled.toString)
         assertEquals((pulled.omitted, pulled.next), (0, 2))
       }
-      // Retention ran inside every statement boundary there is: a history read is one statement, a pull three, and
-      // the pull saw both outcomes.
-      _ = assertEquals((histories.map(_._2), pulls.map(_._2)), (List(true, false, false, false, false), List(true, true, true, false, false)))
-      _ = assertEquals((histories.map(_._1.size).toSet, pulls.map(_._1.messages.size)), (Set(2), List(0, 0, 2, 2, 2)))
+      // Retention ran inside every statement boundary there is: a history read is two statements (the room's readability,
+      // then the read, which decides membership again with what it returns), a pull four (its participant, the lock of its
+      // row, the acknowledgement, the read), and each saw both outcomes.
+      _ = assertEquals((histories.map(_._2), pulls.map(_._2)), (List(true, true, false, false, false), List(true, true, true, true, false)))
+      // The history read after its readability statement sees the room after retention: both outcomes, each whole.
+      _ = assertEquals((histories.map(_._1.size), pulls.map(_._1.messages.size)), (List(0, 2, 2, 2, 2), List(0, 0, 0, 2, 2)))
     } yield ()
   }
 
@@ -247,7 +249,7 @@ final class PostgresSemanticsSuite extends ChatSuite {
       })
       reader <- World.create(store, limits)
       pulled <- reader.pull(Bob, "pi:b1", after = 0)
-      _ = assertEquals((pulled.messages, pulled.omitted, pulled.next, store.executed.get), (Vector.empty, 0, 1, 3))
+      _ = assertEquals((pulled.messages, pulled.omitted, pulled.next, store.executed.get), (Vector.empty, 0, 1, 4))
       bob <- world.participant(Alice, "bob/reviewer")
       _ = assertEquals(bob.participant.accept, Accept.Own)
     } yield ()
@@ -299,7 +301,8 @@ final class PostgresSemanticsSuite extends ChatSuite {
       _ = rosters.foreach { case (result, _) =>
         assert(notFound(result) || result.map(r => (r.room.lastSeq, r.participants.map(_.participant.handle.text))) == Right((1, Vector("alice/api", "bob/reviewer"))), result.toString)
       }
-      _ = assertEquals((histories.map(_._2), rosters.map(_._2)), (List(true, false, false), List(true, false, false)))
+      // A history read is two statements (readability, then the read that decides membership again), a roster one.
+      _ = assertEquals((histories.map(_._2), rosters.map(_._2)), (List(true, true, false), List(true, false, false)))
       // Afterwards Bob's account is no member: both reads are refused as for a room that does not exist.
       refused <- List(world.history(Bob, room = "history-1").attempt, world.service.roster(Bob, "roster-1").attempt).sequence
       _ = assert(refused.forall(notFound), refused.toString)
@@ -436,9 +439,9 @@ final class PostgresSemanticsSuite extends ChatSuite {
       _ <- world.post(Alice, "pi:a1", "before the archive")
       other <- elsewhere
       archive <- cats.effect.Deferred[IO, Either[Throwable, Room]]
-      // After the pull's second statement, which records it and locks its participant: the archive starts, takes the
-      // room and waits for that participant.
-      store = new InterleavedStore(database, 2, () => {
+      // After the pull's third statement, which records it (its second locked its participant): the archive starts, takes
+      // the room and waits for that participant.
+      store = new InterleavedStore(database, 3, () => {
         other.archive(Root, true).attempt.flatMap(archive.complete).unsafeRunAndForget()
         eventually("the archive waits for the pull")(blocked(observer).map(_ == 1)).unsafeRunSync()
       })
@@ -495,8 +498,9 @@ final class PostgresSemanticsSuite extends ChatSuite {
       _ <- world.attach(Bob, "pi:b1", "reviewer")
       _ <- world.post(Alice, "pi:a1", "one")
       other <- elsewhere
-      // After the pull's second statement, which records the acknowledgement: another post commits.
-      store = new InterleavedStore(database, 2, () => { other.post(Alice, "pi:a1", "two").unsafeRunSync(); () })
+      // After the pull's third statement, which records the acknowledgement (after its participant and the lock of its
+      // row): another post commits.
+      store = new InterleavedStore(database, 3, () => { other.post(Alice, "pi:a1", "two").unsafeRunSync(); () })
       reader <- World.create(store, limits)
       pulled <- reader.pull(Bob, "pi:b1", after = 100)
       bob <- world.participant(Alice, "bob/reviewer")

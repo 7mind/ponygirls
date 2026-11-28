@@ -19,11 +19,15 @@ Usage: $tool init STATE_DIR [--listen HOST:PORT]
        $tool --help
 
 init      Creates STATE_DIR (mode 0700) with an owned PostgreSQL cluster (scram password in a 0600 file, loopback
-          TCP only, no Unix socket) and a config.json without users. HOST:PORT is where the server will listen
-          (default $default_listen); HOST is an IPv4 address or a host name.
+          TCP only, no Unix socket) and a config.json without users, whose one browser origin is http://HOST:PORT
+          (a plain-HTTP origin: cookie blabber-dev). HOST:PORT is where the server will listen (default
+          $default_listen); HOST is an IPv4 address or a host name. The server starts once a user exists.
 add-user  Mints a token into STATE_DIR/tokens/USER_ID.token (0600) and adds the user to config.json: of type human,
-          a person's account, or with --agent of type agent, a service account that belongs to no person.
-          Prints the path of the token file, never the token. A running server reads the users at its start only.
+          a person's account with the login USER_ID and a password of 64 hexadecimal characters minted into
+          STATE_DIR/passwords/USER_ID.password (0600, never a token's form; its PBKDF2 hash beside it), or with
+          --agent of type agent, a service account that belongs to no person and has no login. --admin makes a
+          person an administrator. Prints the paths of the credential files, never a secret. A running server reads
+          the users at its next configuration reload (authReloadMs).
 run       Builds the server when its jar is missing or older than its sources, starts the cluster unless it runs,
           applies the migrations and serves in the foreground. On exit it stops the PostgreSQL process it launched
           (its own child), and no other: a cluster that ran before, or was restarted meanwhile, keeps running.
@@ -61,28 +65,45 @@ need_tool() {
 # standard output (the caller decides where it lands) or answers by its exit status; none writes a file itself.
 #   config_json init EXAMPLE HOST PORT JDBC_URL DATABASE_USER PASSWORD_FILE
 #   config_json has-user CONFIG USER_ID                  exit 0 when the user is in CONFIG, 3 when it is not
-#   config_json add-user CONFIG USER_ID TYPE NAME ADMIN HASH_FILE
+#   config_json add-user CONFIG USER_ID TYPE NAME ADMIN HASH_FILE PASSWORD_HASH_FILE (empty: no login)
+#   pbkdf2 PASSWORD_FILE                                  the password's PBKDF2 hash, as the shared account code reads it
 config_json() {
   python3 - "$@" <<'PY'
-import json, sys
+import base64, hashlib, json, os, sys
 
 action, path, arguments = sys.argv[1], sys.argv[2], sys.argv[3:]
+if action == "pbkdf2":
+    # ponygirls.auth.Password: pbkdf2-sha256$600000$<16-byte salt>$<32-byte key>, standard base64 with padding.
+    with open(path, encoding="ascii") as source:
+        password = source.read().strip("\n")
+    salt = os.urandom(16)
+    derived = hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), salt, 600000, 32)
+    sys.stdout.write("pbkdf2-sha256$600000$%s$%s\n" % (base64.b64encode(salt).decode("ascii"), base64.b64encode(derived).decode("ascii")))
+    sys.exit(0)
 with open(path, encoding="utf-8") as source:
     config = json.load(source)
 if action == "init":
     host, port, jdbc_url, user, password_file = arguments
+    # A host name in any case is one name; the shared origin policy accepts an origin in lower case only.
+    host = host.lower()
     config["listenHost"] = host
     config["listenPort"] = int(port)
     config["database"]["jdbcUrl"] = jdbc_url
     config["database"]["user"] = user
     config["database"]["passwordFile"] = password_file
     config["auth"]["users"] = []
+    # The one browser origin is the listener's own, over plain HTTP; its host is the only allowed host.
+    origin = "http://%s" % host if int(port) == 80 else "http://%s:%s" % (host, port)
+    config["auth"]["allowedHosts"] = [host]
+    config["auth"]["allowedOrigins"] = [origin]
+    config["auth"]["insecureHttpOrigins"] = [origin]
 elif action == "has-user":
     sys.exit(0 if any(user["id"] == arguments[0] for user in config["auth"]["users"]) else 3)
 elif action == "add-user":
-    user, account_type, name, admin, hash_file = arguments
-    config["auth"]["users"].append({"id": user, "type": account_type, "displayName": name, "admin": admin == "true", "enabled": True,
-                                    "tokens": [{"id": "pilot", "hashFile": hash_file}]})
+    user, account_type, name, admin, hash_file, password_hash_file = arguments
+    config["auth"]["users"].append({"id": user, "type": account_type, "displayName": name,
+                                    "login": user if password_hash_file else None, "passwordHashFile": password_hash_file or None,
+                                    "admin": admin == "true", "enabled": True, "tokens": [{"id": "pilot", "hashFile": hash_file}]})
 else:
     sys.exit("unknown action: " + action)
 json.dump(config, sys.stdout, indent=2, ensure_ascii=False)
@@ -165,7 +186,7 @@ init() {
   mkdir -p "$directory"
   chmod 700 "$directory"
   state=$(cd "$directory" && pwd -P)
-  mkdir "$state/tokens"
+  mkdir "$state/tokens" "$state/passwords"
   random_token 32 >"$state/database-password"
   # Loopback only. The port is chosen once and kept: the configuration names it.
   local database_port
@@ -209,6 +230,7 @@ add_user() {
     esac
   done
   [[ -n "$directory" && -n "$user" ]] || usage_error "add-user needs STATE_DIR and USER_ID"
+  [[ $admin == false || $account_type == human ]] || usage_error "--admin is for a person: an administrator signs in with a password, which an agent has none of"
   [[ "$user" =~ ^[a-z0-9][a-z0-9._-]{0,31}$ ]] || usage_error "USER_ID must match [a-z0-9][a-z0-9._-]{0,31}"
   [[ -n "$name" ]] || name=$user
   [[ ${#name} -le 64 && ! "$name" =~ [[:cntrl:]] ]] || usage_error "--name must be at most 64 characters without control characters"
@@ -227,28 +249,43 @@ add_user() {
     *) fail "could not read $state/config.json" ;;
   esac
   local token_file="$state/tokens/$user.token" digest_file="$state/tokens/$user.sha256" next_config
+  local password_file="" password_hash_file=""
+  if [[ $account_type == human ]]; then
+    password_file="$state/passwords/$user.password"
+    password_hash_file="$state/passwords/$user.pbkdf2"
+  fi
   [[ ! -e "$token_file" && ! -e "$digest_file" ]] || fail "token files exist for $user: remove them deliberately before adding the user again"
+  [[ -z "$password_file" || (! -e "$password_file" && ! -e "$password_hash_file") ]] ||
+    fail "password files exist for $user: remove them deliberately before adding the user again"
   # Credential files are created, never overwritten.
   set -o noclobber
   random_token "$token_bytes" >"$token_file" || fail "could not create $token_file"
   [[ $(wc -c <"$token_file") -eq $token_chars ]] || { rm -f "$token_file"; fail "could not mint a token"; }
   # The digest of the 43 characters, without the line feed that ends the token file.
   head -c "$token_chars" "$token_file" | sha256sum | cut -d' ' -f1 >"$digest_file" || { rm -f "$token_file"; fail "could not create $digest_file"; }
+  if [[ -n "$password_file" ]]; then
+    # 64 hexadecimal characters: never the 43-character form of a token.
+    head -c 32 /dev/urandom | od -An -vtx1 | tr -d ' \n' >"$password_file" || { rm -f "$token_file" "$digest_file"; fail "could not create $password_file"; }
+    printf '\n' >>"$password_file"
+    config_json pbkdf2 "$password_file" >"$password_hash_file" || { rm -f "$token_file" "$digest_file" "$password_file"; fail "could not create $password_hash_file"; }
+  fi
   set +o noclobber
   printf '\n' >>"$token_file"
   # The new configuration is written beside the old one and replaces it in one rename.
   next_config=$(mktemp "$state/config.json.XXXXXX")
-  config_json add-user "$state/config.json" "$user" "$account_type" "$name" "$admin" "$digest_file" >"$next_config" ||
-    { rm -f "$next_config" "$token_file" "$digest_file"; fail "could not update config.json"; }
+  config_json add-user "$state/config.json" "$user" "$account_type" "$name" "$admin" "$digest_file" "$password_hash_file" >"$next_config" ||
+    { rm -f "$next_config" "$token_file" "$digest_file" "$password_file" "$password_hash_file"; fail "could not update config.json"; }
   mv "$next_config" "$state/config.json"
   printf 'token file: %s\n' "$token_file"
-  printf 'a running server reads the users at its start: restart it to admit %s\n' "$user"
+  [[ -z "$password_file" ]] || printf 'password file: %s (login %s)\n' "$password_file" "$user"
+  printf 'a running server admits %s at its next configuration reload\n' "$user"
 }
 
 jar="$repository/blabber/server/target/blabber-server.jar"
 # Everything the jar is built from.
 jar_sources=(blabber/server/src/main blabber/migrations blabber/generated/scala shared/service-runtime/src/main shared/lossless-json/src/main
-  shared/baboon-runtime/src/main build.sbt project/plugins.sbt project/TestGroups.scala)
+  shared/baboon-runtime/src/main shared/service-auth/src/main shared/model-http/src/main shared/retrieval-core/src/main
+  shared/retrieval-postgres/src/main build.sbt project/plugins.sbt project/TestGroups.scala)
 jar_is_current() {
   [[ -f "$jar" ]] || return 1
   local source

@@ -43,8 +43,14 @@ export type ContractAccount = PersonAccount | "service";
 export interface WorldProfile {
   /** The service's clock is the world's (`ContractWorld.clock`). Without it time is real and no case waits for it. */
   controlsTime: boolean;
-  /** The world can tell how many long polls wait at the service (`ContractWorld.pulls`). */
+  /** The world can tell how many long polls wait at the service (`ContractWorld.pulls`), and when a live socket has
+   * settled (`LiveClient.settled`). */
   observesPulls: boolean;
+  /**
+   * The world can tell when a live socket has settled (`LiveClient.settled`) without observing the service's waiting pulls:
+   * a world over a real server, through barriers of its own. Absent: only as `observesPulls` says.
+   */
+  settlesLive?: boolean;
   /** Whether the service lets an administrator on a browser session read direct messages between other accounts. */
   othersDirect: OthersDirectPolicy;
   /** The search unit is built in the service. */
@@ -62,12 +68,13 @@ export interface WorldProfile {
 }
 
 /** What a case may require of a profile. */
-export type Capability = "clock" | "pulls" | "search" | "wire" | "heads" | "browsers" | "live";
+export type Capability = "clock" | "pulls" | "settles" | "search" | "wire" | "heads" | "browsers" | "live";
 
 function provides(profile: WorldProfile, capability: Capability): boolean {
   switch (capability) {
     case "clock": return profile.controlsTime;
     case "pulls": return profile.observesPulls;
+    case "settles": return profile.observesPulls || profile.settlesLive === true;
     case "search": return profile.searchBuilt;
     case "wire": return profile.rawHttp;
     case "heads": return profile.setsHeads;

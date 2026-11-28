@@ -134,6 +134,8 @@ export class RawLiveSocket implements LiveWire {
   private readonly tcp: Socket;
   private ended = false;
   private ending = false;
+  /** Resolves when the TCP connection has closed, from both sides. */
+  readonly finished: Promise<void>;
 
   constructor(tcp: Socket, rest: Buffer, quiet: ((socket: RawLiveSocket) => () => boolean) | null) {
     this.tcp = tcp;
@@ -154,9 +156,12 @@ export class RawLiveSocket implements LiveWire {
       }
     };
     tcp.on("data", take);
+    let finish: () => void = () => undefined;
+    this.finished = new Promise<void>((resolve) => { finish = resolve; });
     tcp.on("close", () => {
       this.ended = true;
       this.connection.closed(LIVE_CLOSE.abnormal);
+      finish();
     });
     tcp.on("error", () => undefined);
     if (rest.length > 0) take(rest);

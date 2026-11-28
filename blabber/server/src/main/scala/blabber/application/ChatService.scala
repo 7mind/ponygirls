@@ -96,9 +96,13 @@ final class ChatService(
     IO.uncancelable(_ => clock.flatMap { now =>
       store.transaction { transaction =>
         val found = transaction.lockOrCreateRoom(command.room, defaultRetentionDays, caller.accountId, now)
-        if (found.archived.nonEmpty) throw RoomArchived
         val present = transaction.participants(found.id)
         val own = present.find(p => p.owner == caller.accountId && p.sessionKey.contains(command.sessionKey))
+        // After every lock the attach waits for (the room's, then its participant's row): the credential still
+        // authenticates the account, before anything is written.
+        transaction.lockParticipants(own.map(_.id).toVector)
+        caller.current(transaction.connection)
+        if (found.archived.nonEmpty) throw RoomArchived
         val active = present.filter(_.active)
         if (active.exists(p => p.owner == caller.accountId && p.nick == command.nick && !own.exists(_.id == p.id)))
           throw Fault.conflict("nick is held by another active session of this account", FaultReason.NickTaken)
@@ -133,26 +137,30 @@ final class ChatService(
     IO.uncancelable(_ => clock.flatMap { now =>
       store.transaction { transaction =>
         val found = transaction.lockOrCreateRoom(command.room, defaultRetentionDays, caller.accountId, now)
-        if (found.archived.nonEmpty) throw RoomArchived
         val present = transaction.participants(found.id)
         val own = present.find(p => p.kind == ParticipantKind.Human && p.owner == caller.accountId)
+        // After the room's lock and the person's row: the session still authenticates the account; its display name is
+        // the one now.
+        transaction.lockParticipants(own.map(_.id).toVector)
+        val person = caller.current(transaction.connection)
+        if (found.archived.nonEmpty) throw RoomArchived
         if (!own.exists(_.active) && present.count(_.active) >= limits.participantsPerRoom) throw roomFull(limits.participantsPerRoom)
         val topic = command.topic.filter(_ != found.topic)
         if (topic.nonEmpty && found.lastSeq == Int.MaxValue) throw SequenceExhausted
         val head = if (topic.nonEmpty) found.lastSeq + 1 else found.lastSeq
-        val person = own match {
+        val joined = own match {
           case None =>
             // A join is not a sight of the person: only the live socket's report is (PersonPresence).
-            transaction.insertParticipant(NewParticipant(found.id, caller.accountId, Syntax.PersonNick, ParticipantKind.Human, caller.displayName, None, None,
+            transaction.insertParticipant(NewParticipant(found.id, caller.accountId, Syntax.PersonNick, ParticipantKind.Human, person.displayName, None, None,
               command.about, Accept.Room, head, None, now))
-          case Some(returning) => transaction.rejoin(returning.id, caller.displayName, command.about, now)
+          case Some(returning) => transaction.rejoin(returning.id, person.displayName, command.about, now)
         }
         topic.foreach { text =>
           transaction.setTopic(found.id, text)
-          transaction.appendMessage(topicMessage(found.id, head, person, text, now), None, Vector.empty)
+          transaction.appendMessage(topicMessage(found.id, head, joined, text, now), None, Vector.empty)
         }
         val room = found.copy(topic = topic.getOrElse(found.topic), lastSeq = head)
-        (Joined(room, view(now)(person), person.ackedSeq, rosterOf(transaction, room.id, now)), topic.nonEmpty)
+        (Joined(room, view(now)(joined), joined.ackedSeq, rosterOf(transaction, room.id, now)), topic.nonEmpty)
       }
     }.flatTap { case (joined, posted) => committed(command.room, joined.room.lastSeq, wake = posted) }.map(_._1))
   }
@@ -179,15 +187,21 @@ final class ChatService(
       case (None, Some(text)) =>
         val handle = Handle.parse(text).getOrElse(throw Fault.invalid("invalid handle"))
         val own = handle.owner == caller.accountId
-        if (!own && !caller.administrator) throw Fault.forbidden("handle of another account")
+        if (!own && !caller.administrator) throw OtherAccountsHandle
         // A handle addresses its active holder; one that left under it is addressed only when nobody holds it now.
         ((p: Participant) => p.handle == handle, Option.unless(own)(handle))
       case _ => throw Fault.invalid("exactly one of sessionKey and handle is required")
     }
     IO.uncancelable(_ => clock.flatMap { now =>
       store.transaction { transaction =>
-        val room = transaction.lockRoom(command.room).getOrElse(throw NoSuchParticipant)
-        val matching = transaction.participants(room.id).filter(target)
+        val locked = transaction.lockRoom(command.room)
+        val matching = locked.toVector.flatMap(room => transaction.participants(room.id).filter(target))
+        // After the room's lock and the row it ends: the credential still authenticates, and a moderation still has the
+        // role now, judged before the room's existence is (one that lost the role learns nothing of the room).
+        transaction.lockParticipants(matching.filter(_.active).map(_.id))
+        val checked = caller.current(transaction.connection)
+        if (moderated.nonEmpty && !checked.administrator) throw OtherAccountsHandle
+        val room = locked.getOrElse(throw NoSuchParticipant)
         if (matching.isEmpty) throw NoSuchParticipant
         (room, matching.find(_.active).flatMap(end(transaction, _, now)).toVector)
       }
@@ -202,9 +216,13 @@ final class ChatService(
     check(room.matches(Syntax.RoomId), "invalid room id")
     IO.uncancelable(_ => clock.flatMap { now =>
       store.transaction { transaction =>
-        val found = transaction.lockRoom(room).getOrElse(throw NoSuchParticipant)
-        val person = transaction.person(found.id, caller.accountId).getOrElse(throw NoSuchParticipant)
-        (found, end(transaction, person, now).toVector)
+        val locked = transaction.lockRoom(room)
+        val person = locked.flatMap(found => transaction.person(found.id, caller.accountId))
+        // After the room's lock and the person's row.
+        transaction.lockParticipants(person.map(_.id).toVector)
+        caller.current(transaction.connection)
+        val found = locked.getOrElse(throw NoSuchParticipant)
+        (found, end(transaction, person.getOrElse(throw NoSuchParticipant), now).toVector)
       }
     }.flatMap((found, held) => ended(found, held)))
   }
@@ -228,6 +246,9 @@ final class ChatService(
     IO.uncancelable(_ => clock.flatMap { now =>
       store.transaction { transaction =>
         val room = transaction.lockRoom(roomId).getOrElse(throw notParticipating)
+        // After the room's lock, the last wait of a post: it writes no row another transaction can hold (the room's row
+        // is locked, the message's rows are new; no participant's row is written).
+        caller.current(transaction.connection)
         val own = sender(transaction).filter(_.room == room.id).getOrElse(throw notParticipating)
         transaction.postByRequest(own.id, requestId) match {
           case Some(original) => (Posted(original.message.seq, original.message.createdAt, original.outlooks, replayed = true), None)
@@ -285,6 +306,8 @@ final class ChatService(
     write(caller, command.room, command.requestId, command.to, command.body, command.replyTo, _.person(command.room, caller.accountId), NotJoined)
   }
 
+  /** `standing`: the caller's credential checked again (the `Callers` port's recheck), after every wake and at the deadline,
+    * before the store is read again: a credential that ended while the pull waited gets `unauthorized` and no message. */
   def pull(caller: Caller, command: Pull): IO[Pulled] = IO.defer {
     bearer(caller)
     check(command.room.matches(Syntax.RoomId), "invalid room id")
@@ -297,7 +320,12 @@ final class ChatService(
     // replace what a newer pull of the session reported meanwhile.
     def read(report: Option[Activity]): IO[Pulled] = clock.flatMap { now =>
       store.transaction { transaction =>
-        val found = transaction.participantBySession(command.room, caller.accountId, command.sessionKey).filter(_.active).getOrElse(throw NotParticipating)
+        // Every read, after every wake and at the deadline, and after the participant's row is locked (a read mark or an
+        // attach may hold it): the credential still authenticates, before anything is written.
+        val session = transaction.participantBySession(command.room, caller.accountId, command.sessionKey)
+        transaction.lockParticipants(session.map(_.id).toVector)
+        caller.current(transaction.connection)
+        val found = session.filter(_.active).getOrElse(throw NotParticipating)
         // The participant as recorded, which nothing changes before this transaction ends: what it accepts now. The head
         // its acknowledgement was clamped to is the answer's head: a commit after it is neither returned nor passed.
         val seen = transaction.seen(found.id, command.after, now, report).getOrElse(throw NotParticipating)
@@ -332,7 +360,11 @@ final class ChatService(
     check(command.room.matches(Syntax.RoomId), "invalid room id")
     check(command.seq >= 0, "invalid seq")
     store.transaction { transaction =>
-      val person = transaction.person(command.room, caller.accountId).filter(_.active).getOrElse(throw NotJoined)
+      val found = transaction.person(command.room, caller.accountId)
+      // After the person's row is locked.
+      transaction.lockParticipants(found.map(_.id).toVector)
+      caller.current(transaction.connection)
+      val person = found.filter(_.active).getOrElse(throw NotJoined)
       transaction.markRead(person.id, command.seq).getOrElse(throw NotJoined)
     }
   }
@@ -342,22 +374,25 @@ final class ChatService(
     * protects, as one state of the store. */
   private def reader(caller: Caller, othersDirect: Boolean): Reader = Reader(caller.accountId, caller.administrator, othersDirect)
 
+  /** After the room id's syntax, the room's readability is judged first (an absent and an unreadable room alike
+    * `not-found`), then the page's members and `othersDirect`, in the transaction that reads the page. */
   def history(caller: Caller, command: History): IO[HistoryResult] = IO.defer {
     check(command.room.matches(Syntax.RoomId), "invalid room id")
-    check(command.before.forall(_ >= 1), "invalid before")
-    check(command.after.forall(_ >= 0), "invalid after")
-    check(command.before.isEmpty || command.after.isEmpty, "at most one of before and after")
-    check(command.limit >= 1 && command.limit <= limits.historyMaxLimit, s"limit must be 1 to ${limits.historyMaxLimit}")
-    val refused = command.othersDirect && !(caller.administrator && othersDirectAllowed)
     val page = (command.before, command.after) match {
       case (Some(before), _) => HistoryPage.Before(before)
       case (_, Some(after)) => HistoryPage.After(after)
       case _ => HistoryPage.Newest
     }
     store.transaction { transaction =>
-      // Readability is decided first; a refused request for others' direct messages then reads no message at all.
-      if (refused) throw transaction.readable(command.room, reader(caller, othersDirect = false)).fold(NoSuchRoom)(_ => OthersDirectRefused)
-      transaction.history(command.room, reader(caller, command.othersDirect), page, command.limit).getOrElse(throw NoSuchRoom)
+      val checked = caller.current(transaction.connection)
+      if (transaction.readable(command.room, reader(checked, othersDirect = false)).isEmpty) throw NoSuchRoom
+      check(command.before.forall(_ >= 1), "invalid before")
+      check(command.after.forall(_ >= 0), "invalid after")
+      check(command.before.isEmpty || command.after.isEmpty, "at most one of before and after")
+      check(command.limit >= 1 && command.limit <= limits.historyMaxLimit, s"limit must be 1 to ${limits.historyMaxLimit}")
+      // A refused request for others' direct messages reads no message at all.
+      if (command.othersDirect && !(checked.administrator && othersDirectAllowed)) throw OthersDirectRefused
+      transaction.history(command.room, reader(checked, command.othersDirect), page, command.limit).getOrElse(throw NoSuchRoom)
     }.map { read =>
       // Forward: when more visible messages follow, the cursor stops at the last one returned and skips nothing visible;
       // otherwise it is the head, which also passes what the reader may not see.
@@ -369,7 +404,7 @@ final class ChatService(
   def roster(caller: Caller, room: String): IO[Roster] = IO.defer {
     check(room.matches(Syntax.RoomId), "invalid room id")
     clock.flatMap(now => store.transaction { transaction =>
-      val (found, participants) = transaction.roster(room, reader(caller, othersDirect = false)).getOrElse(throw NoSuchRoom)
+      val (found, participants) = transaction.roster(room, reader(caller.current(transaction.connection), othersDirect = false)).getOrElse(throw NoSuchRoom)
       Roster(found, ordered(participants).map(view(now)))
     })
   }
@@ -377,12 +412,16 @@ final class ChatService(
   /** The rooms of which the caller's account is a member; every room for an administrator on a browser session. Its
     * counts never include direct messages between other accounts. */
   def rooms(caller: Caller): IO[Vector[RoomSummary]] =
-    clock.flatMap(now => store.transaction(_.rooms(reader(caller, othersDirect = false), now.minusMillis(presenceWindow.toMillis), UnreadCap)))
+    clock.flatMap(now => store.transaction(transaction =>
+      transaction.rooms(reader(caller.current(transaction.connection), othersDirect = false), now.minusMillis(presenceWindow.toMillis), UnreadCap)))
 
   // The live hints' reads go through the admission for work no request waits for.
   def members(rooms: Set[String]): IO[Map[String, Set[String]]] =
     background.transaction(transaction => rooms.iterator.map(room => room -> transaction.participants(room).map(_.owner).toSet).toMap)
-  def readableRooms(caller: Caller): IO[Map[String, Int]] = background.transaction(_.readableRooms(reader(caller, othersDirect = false)))
+  /** What the account may read now, with its standing read in the same transaction (the live socket's authorisation of
+    * a hint): its role is the one that read gives, whatever the caller was admitted with. */
+  def readableRooms(caller: Caller): IO[Map[String, Int]] =
+    background.transaction(transaction => transaction.readableRooms(reader(caller.current(transaction.connection), othersDirect = false)))
 
   /** A visible tab of the caller's person shows `room`: the person's report stands and it is seen now. Written at most
     * once per [[PresenceRefreshDivisor]]-th of the presence window while a report stands, at once after a withdrawal; a
@@ -392,7 +431,13 @@ final class ChatService(
     check(room.matches(Syntax.RoomId), "invalid room id")
     clock.flatMap { now =>
       val recently = now.minusMillis(presenceWindow.toMillis / PresenceRefreshDivisor)
-      store.transaction(transaction => transaction.person(room, caller.accountId).filter(_.active).flatMap(person => transaction.touch(person.id, now, recently)))
+      store.transaction { transaction =>
+        val found = transaction.person(room, caller.accountId)
+        // After the person's row is locked.
+        transaction.lockParticipants(found.map(_.id).toVector)
+        caller.current(transaction.connection)
+        found.filter(_.active).flatMap(person => transaction.touch(person.id, now, recently))
+      }
     }.flatMap(_.traverse_(head => committed(room, head, wake = false)))
   }
 
@@ -401,6 +446,7 @@ final class ChatService(
   def withdrawn(caller: Caller, room: String): IO[Unit] = IO.defer {
     browser(caller)
     check(room.matches(Syntax.RoomId), "invalid room id")
+    // The end of a report is written whatever the session's standing: a socket whose session ended withdraws it too.
     store.transaction(transaction => transaction.person(room, caller.accountId).flatMap(person => transaction.withdraw(person.id)))
       .flatMap(_.traverse_(head => committed(room, head, wake = false)))
   }
@@ -413,7 +459,12 @@ final class ChatService(
     check(command.room.matches(Syntax.RoomId), "invalid room id")
     IO.uncancelable(_ => clock.flatMap { now =>
       store.transaction { transaction =>
-        val found = transaction.lockRoom(command.room).getOrElse(throw NoSuchRoom)
+        val locked = transaction.lockRoom(command.room)
+        // After the room's lock and the rows an archive ends: still an administrator on a live session, judged before
+        // the room's existence is (one that lost the role learns nothing of the room).
+        transaction.lockParticipants(locked.toVector.flatMap(room => transaction.participants(room.id).filter(_.active).map(_.id)))
+        if (!caller.current(transaction.connection).administrator) throw NeedsAdministrator
+        val found = locked.getOrElse(throw NoSuchRoom)
         if (found.archived.nonEmpty == command.archived) (found, None)
         else {
           if (found.lastSeq == Int.MaxValue) throw SequenceExhausted
@@ -468,6 +519,7 @@ object ChatService {
   private val NeedsBrowser = Fault.forbidden("this operation needs a browser session")
   private val NeedsAdministrator = Fault.forbidden("this operation needs an administrator on a browser session")
   private val OthersDirectRefused = Fault.forbidden("direct messages between other accounts are not available to this caller")
+  private val OtherAccountsHandle = Fault.forbidden("handle of another account")
   private val RoomArchived = Fault.conflict("room is archived", FaultReason.RoomArchived)
   private val ReplyBeyondParties = Fault.invalid("a reply to a direct message can only be addressed to its participants", FaultReason.ReplyAudience)
   private val SequenceExhausted = Fault.conflict("room sequence is exhausted", FaultReason.SequenceExhausted)

@@ -25,6 +25,9 @@ abstract class ContractBase(adapter: StoreAdapter) extends ChatSuite {
   def fresh[A](body: World => IO[A]): IO[A] = fresh(SearchSetup.lexical, othersDirectAllowed = true)(body)
   def fresh[A](setup: SearchSetup, othersDirectAllowed: Boolean)(body: World => IO[A]): IO[A] =
     adapter.store.use(store => World.create(store, store, Fixtures.limits, PostLimiter.Capacity, othersDirectAllowed, setup).flatMap(body))
+  /** A world on a store of its own whose index follows `indexing`. */
+  def freshIndexing[A](indexing: ponygirls.auth.IndexingPolicy)(body: World => IO[A]): IO[A] =
+    adapter.store(indexing).use(store => World.create(store, Fixtures.limits).flatMap(body))
   /** The service's time and limits over the same store, for what a second process or a restart sees. */
   def restarted(world: World): IO[World] = World.create(world.store, Fixtures.limits)
 

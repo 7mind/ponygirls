@@ -18,8 +18,9 @@ final class ManualTime private (state: Ref[IO, ManualTime.State]) extends TimeSo
       IO.uncancelable { poll =>
         state.modify { s =>
           val sleeper = Sleeper(s.nextId, s.now.plusNanos(duration.toNanos), wake)
-          (s.copy(nextId = s.nextId + 1, sleepers = s.sleepers :+ sleeper), sleeper.id)
-        }.flatMap(id => poll(wake.get).onCancel(state.update(s => s.copy(sleepers = s.sleepers.filterNot(_.id == id)))))
+          val (met, waiting) = s.watchers.partition(_.wanted(sleeper.at))
+          (s.copy(nextId = s.nextId + 1, sleepers = s.sleepers :+ sleeper, watchers = waiting), (sleeper.id, met))
+        }.flatMap((id, met) => met.traverse_(_.met.complete(())) *> poll(wake.get).onCancel(state.update(s => s.copy(sleepers = s.sleepers.filterNot(_.id == id)))))
       }
     }
   def advance(duration: FiniteDuration): IO[Unit] = state.modify { s =>
@@ -29,9 +30,18 @@ final class ManualTime private (state: Ref[IO, ManualTime.State]) extends TimeSo
   }.flatMap(_.traverse_(_.wake.complete(())))
   /** The wake times of the sleepers that are still waiting. */
   def sleepers: IO[Vector[Instant]] = state.get.map(_.sleepers.map(_.at))
+  /** Completes once a sleeper whose wake time satisfies `wanted` waits (one already waiting included): a barrier, not a
+    * poll. */
+  def sleeping(wanted: Instant => Boolean): IO[Unit] = Deferred[IO, Unit].flatMap { met =>
+    state.modify { s =>
+      if (s.sleepers.exists(sleeper => wanted(sleeper.at))) (s, IO.unit)
+      else (s.copy(watchers = s.watchers :+ Watcher(wanted, met)), met.get)
+    }.flatten
+  }
 }
 object ManualTime {
   private final case class Sleeper(id: Long, at: Instant, wake: Deferred[IO, Unit])
-  private final case class State(now: Instant, nextId: Long, sleepers: Vector[Sleeper])
-  def create(start: Instant): IO[ManualTime] = Ref.of[IO, State](State(start, 0L, Vector.empty)).map(new ManualTime(_))
+  private final case class Watcher(wanted: Instant => Boolean, met: Deferred[IO, Unit])
+  private final case class State(now: Instant, nextId: Long, sleepers: Vector[Sleeper], watchers: Vector[Watcher])
+  def create(start: Instant): IO[ManualTime] = Ref.of[IO, State](State(start, 0L, Vector.empty, Vector.empty)).map(new ManualTime(_))
 }

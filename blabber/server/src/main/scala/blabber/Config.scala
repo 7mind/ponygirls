@@ -1,11 +1,13 @@
 package blabber
 
-import blabber.auth.{AuthConfig, TokenConfig, UserConfig}
-import blabber.domain.{AccountType, ConfigFault, Limits, LiveLimits}
+import blabber.auth.AuthConfig
+import blabber.domain.{ConfigFault, Limits, LiveLimits}
 import blabber.application.SearchService
 import blabber.retrieval.{MessageProjection, ProjectionPolicy}
 import io.circe.{Decoder, HCursor, Json}
-import java.nio.file.{Files, Path}
+import java.nio.file.{Files, LinkOption, Path, StandardOpenOption}
+import ponygirls.auth.{ImperativePolicy, IndexingPolicy}
+import ponygirls.auth.boundary.{DeclaredTokenConfig, DeclaredUserConfig, ImperativeAccountsConfig}
 import ponygirls.losslessjson.LosslessJson
 import ponygirls.retrieval.{EmbeddingCodec, EmbeddingEndpoint, RetrievalError}
 import ponygirls.runtime.{DatabaseWait, JdbcConfig, JdbcLimits, JdbcPoolSizing}
@@ -15,9 +17,6 @@ final case class RetentionConfig(defaultDays: Int, sweepInterval: FiniteDuration
 /** `othersDirect`: whether an administrator on a browser session may ask to read direct messages between other
   * accounts (`othersDirect` of a history request). */
 final case class AdministratorsConfig(othersDirect: Boolean)
-/** `defaultEnabled`: whether an account's messages are indexed, the one answer of every account until the account unit
-  * gives each account its own (`retrieval.IndexingPreferences`). */
-final case class IndexingConfig(defaultEnabled: Boolean)
 /** The search index and its embedding worker. `embedding`: the endpoint, or none (lexical search only, nothing leaves the
   * machine). `maxConcurrent`, `maxQueued`: the endpoint client's admission; `batchSize`: chunks per request of the worker;
   * `leaseSeconds`, `pollInterval`: the worker's claim lease and its wait when idle or after a failure. */
@@ -31,12 +30,13 @@ final case class Config(
   databaseStartWait: FiniteDuration,
   databasePool: JdbcPoolSizing,
   auth: AuthConfig,
+  authReload: FiniteDuration,
   limits: Limits,
   live: LiveLimits,
   presenceWindow: FiniteDuration,
   retention: RetentionConfig,
   administrators: AdministratorsConfig,
-  indexing: IndexingConfig,
+  indexing: IndexingPolicy,
   retrieval: RetrievalConfig
 )
 
@@ -61,6 +61,12 @@ object Config {
   val MaxBatchSize = 1024
   val MinLeaseSeconds = 3
   val MaxLeaseSeconds = 86400
+  /** The bounds of `authReloadMs`, those of Haystack's configuration. */
+  val MinAuthReloadMs = 100
+  val MaxAuthReloadMs = 60000
+  /** The bounds of `auth.accounts.enrollment.ttlSeconds`, the shared imperative core's. */
+  private val MinEnrollmentTtlSeconds = ImperativePolicy.MinimumEnrollmentTtl.getSeconds.toInt
+  private val MaxEnrollmentTtlSeconds = ImperativePolicy.MaximumEnrollmentTtl.getSeconds.toInt
 
   private def fail(member: String): Nothing = throw ConfigFault("invalid configuration: " + member)
   /** One object of the configuration; `path` names it in failures. */
@@ -72,6 +78,9 @@ object Config {
     private def get[A: Decoder](key: String): A = cursor.get[A](key).getOrElse(fail(path + key))
     def string(key: String): String = get[String](key)
     def boolean(key: String): Boolean = get[Boolean](key)
+    /** A member that is a string or null. */
+    def optionalString(key: String): Option[String] = get[Option[String]](key)
+    def strings(key: String): Vector[String] = get[Vector[String]](key)
     /** Whether the member is null; a member that is neither null nor an object is refused by its name. */
     def nullable(key: String): Boolean = cursor.downField(key).focus match {
       case Some(value) if value.isNull => true
@@ -81,6 +90,12 @@ object Config {
     def absolutePath(key: String): String = {
       val value = string(key)
       if (!value.startsWith("/")) fail(path + key)
+      value
+    }
+    /** An absolute path, or null. */
+    def optionalAbsolutePath(key: String): Option[String] = {
+      val value = optionalString(key)
+      if (value.exists(!_.startsWith("/"))) fail(path + key)
       value
     }
     def int(key: String, min: Int, max: Int): Int = {
@@ -127,16 +142,21 @@ object Config {
     }
   }
 
+  /** Read at start and again by every reload: the file after its symbolic links (an operator's managed link is followed
+    * at each read) must be a regular file, opened without following a link and read to a bound, so that a FIFO or a
+    * device put in its place is refused without being opened and cannot hold the reload. */
   def load(path: Path): Config = {
     val bytes = try {
-      val stream = Files.newInputStream(path)
+      val resolved = path.toAbsolutePath.toRealPath()
+      if (!Files.isRegularFile(resolved, LinkOption.NOFOLLOW_LINKS)) throw ConfigFault("configuration file is not a regular file")
+      val stream = Files.newInputStream(resolved, StandardOpenOption.READ, LinkOption.NOFOLLOW_LINKS)
       try stream.readNBytes(MaxConfigBytes + 1) finally stream.close()
     } catch { case _: java.io.IOException => throw ConfigFault("unreadable configuration file") }
     if (bytes.length > MaxConfigBytes) throw ConfigFault("configuration file too large")
     val json = LosslessJson.parseUtf8(bytes, LosslessJson.StandardLimits).toOption.flatMap(value => io.circe.parser.parse(LosslessJson.encode(value)).toOption)
       .getOrElse(throw ConfigFault("configuration is not valid JSON"))
-    val root = new Section(json.hcursor, "", Set("listenHost", "listenPort", "maxConnections", "database", "auth", "limits", "live", "presenceWindowMs",
-      "retention", "administrators", "indexing", "retrieval"), Set.empty)
+    val root = new Section(json.hcursor, "", Set("listenHost", "listenPort", "maxConnections", "database", "auth", "authReloadMs", "limits", "live",
+      "presenceWindowMs", "retention", "administrators", "indexing", "retrieval"), Set.empty)
 
     val host = root.string("listenHost")
     if (com.comcast.ip4s.Host.fromString(host).isEmpty) fail("listenHost")
@@ -152,11 +172,21 @@ object Config {
     val pool = JdbcPoolSizing.partitioned(database.limits, l.optionalInt("requestConnections", 1, 1024), l.optionalInt("backgroundConnections", 0, 1024), 0)
       .getOrElse(fail("database.limits.requestConnections"))
 
-    val users = root.section("auth", Set("users"), Set.empty).sections("users", Set("id", "type", "displayName", "admin", "enabled", "tokens")).map { u =>
-      val accountType = AccountType.values.find(_.wire == u.string("type")).getOrElse(fail("auth.users.type"))
-      UserConfig(u.string("id"), accountType, u.string("displayName"), u.boolean("admin"), u.boolean("enabled"),
-        u.sections("tokens", Set("id", "hashFile")).map(t => TokenConfig(t.string("id"), t.absolutePath("hashFile"))))
+    // Design 4.2: Haystack's shape and key style, with Blabber's `reinstatedIds`; every member required (null where a value may be absent).
+    val au = root.section("auth", Set("users", "reinstatedIds", "cookieSecure", "allowedHosts", "allowedOrigins", "insecureHttpOrigins", "accounts"), Set.empty)
+    val users = au.sections("users", Set("id", "type", "displayName", "login", "passwordHashFile", "admin", "enabled", "tokens")).map { u =>
+      DeclaredUserConfig(u.string("id"), u.string("type"), u.string("displayName"), u.sections("tokens", Set("id", "hashFile"))
+        .map(t => DeclaredTokenConfig(t.string("id"), t.absolutePath("hashFile"))), u.optionalString("login"), u.optionalAbsolutePath("passwordHashFile"),
+        u.boolean("enabled"), u.boolean("admin"))
     }
+    val ac = au.section("accounts", Set("enabled", "keyFile", "signup", "enrollment", "issuer", "reservedUsernames"), Set.empty)
+    val su = ac.section("signup", Set("enabled", "requireApproval", "maxUsers"), Set.empty)
+    val en = ac.section("enrollment", Set("enabled", "ttlSeconds"), Set.empty)
+    val accounts = ImperativeAccountsConfig(ac.boolean("enabled"), ac.optionalAbsolutePath("keyFile"), su.boolean("enabled"), su.boolean("requireApproval"),
+      su.int("maxUsers", 1, ImperativePolicy.HardUserCeiling), en.boolean("enabled"), en.int("ttlSeconds", MinEnrollmentTtlSeconds, MaxEnrollmentTtlSeconds).toLong,
+      ac.optionalString("issuer"), ac.strings("reservedUsernames"))
+    val auth = AuthConfig(users, au.strings("reinstatedIds"), au.boolean("cookieSecure"), au.strings("allowedHosts"), au.strings("allowedOrigins"),
+      au.strings("insecureHttpOrigins"), accounts)
 
     val m = root.section("limits", Set("bodyBytes", "recipients", "participantsPerRoom", "postsPerMinute", "duplicateWindowMs", "pullMaxWaitMs",
       "pullMaxLimit", "historyMaxLimit"), Set.empty)
@@ -170,7 +200,8 @@ object Config {
       v.int("queuedFrames", 1, MaxLiveQueuedFrames), v.int("queuedBytes", MinLiveQueuedBytes, MaxLiveQueuedBytes))
     val r = root.section("retention", Set("defaultDays", "sweepIntervalMs"), Set.empty)
     val a = root.section("administrators", Set("othersDirect"), Set.empty)
-    val indexing = IndexingConfig(root.section("indexing", Set("defaultEnabled"), Set.empty).boolean("defaultEnabled"))
+    val ix = root.section("indexing", Set("defaultEnabled", "allowOptIn", "allowOptOut"), Set.empty)
+    val indexing = IndexingPolicy(ix.boolean("defaultEnabled"), ix.boolean("allowOptIn"), ix.boolean("allowOptOut"))
     val q = root.section("retrieval", Set("maxChunkBytes", "embedding", "maxConcurrent", "maxQueued", "batchSize", "leaseSeconds", "pollIntervalMs"), Set.empty)
     val policy = ProjectionPolicy(q.int("maxChunkBytes", ProjectionPolicy.MinChunkBytes, ProjectionPolicy.MaxChunkBytes))
     // Every body the limits admit is cut into chunks the library accepts in one source: a post never fails for indexing.
@@ -197,7 +228,8 @@ object Config {
     }
     val retrieval = RetrievalConfig(policy, embedding, q.int("maxConcurrent", 1, MaxEmbeddingConcurrent), q.int("maxQueued", 0, MaxEmbeddingQueued), batchSize,
       q.int("leaseSeconds", MinLeaseSeconds, MaxLeaseSeconds), q.millis("pollIntervalMs", 1, hour))
-    Config(host, root.int("listenPort", 1, 65535), root.int("maxConnections", 1, 65536), database, startWait, pool, AuthConfig(users), limits, live,
+    Config(host, root.int("listenPort", 1, 65535), root.int("maxConnections", 1, 65536), database, startWait, pool, auth,
+      root.millis("authReloadMs", MinAuthReloadMs, MaxAuthReloadMs), limits, live,
       root.millis("presenceWindowMs", 1000, hour), RetentionConfig(r.int("defaultDays", 1, 3650), r.millis("sweepIntervalMs", 1000, 24 * hour)),
       AdministratorsConfig(a.boolean("othersDirect")), indexing, retrieval)
   }

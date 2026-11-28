@@ -15,27 +15,35 @@ import org.typelevel.ci.CIString
 import scala.concurrent.duration.*
 
 /** The live socket behind the production listener (http4s Ember with the watched connections, as `Main` builds it),
-  * driven by a WebSocket client that does only what the test tells it. Browser sessions come from the test stand-in
-  * of the account layer ([[TestCallers]], [[TestSessions]]). */
+  * driven by a WebSocket client that does only what the test tells it. Browser sessions are the account layer's, signed in
+  * with a password on the account plane. */
 final class LiveSuite extends ChatSuite {
   private final class Listening(val routes: Routes, val port: Int) {
-    /** An upgrade request of the browser session of `account` (none: without a credential) from the service's origin. */
-    def open(account: Option[String], headers: Vector[(String, String)] = Vector.empty): IO[Either[Refusal, RawWebSocket]] = {
+    /** An upgrade request to the service's host with `cookie` (none: without a credential) from the service's origin. */
+    def upgrade(cookie: Option[String], headers: Vector[(String, String)] = Vector.empty): IO[Either[Refusal, RawWebSocket]] = {
       val key = RawWebSocket.key()
-      RawWebSocket.open(port, "/api/v1/live", key, RawWebSocket.upgrade(key) ++ Vector("Origin" -> TestSessions.Origin) ++
-        account.map(TestCallers.SessionHeader -> _).toVector ++ headers)
+      RawWebSocket.open(port, Accounts.Host, "/api/v1/live", key, RawWebSocket.upgrade(key) ++ Vector("Origin" -> Accounts.Origin) ++
+        cookie.map("Cookie" -> _).toVector ++ headers)
     }
+    /** An upgrade request of the browser session of `account` (none: without a credential) from the service's origin. */
+    def open(account: Option[String], headers: Vector[(String, String)] = Vector.empty): IO[Either[Refusal, RawWebSocket]] =
+      account.traverse(routes.session).flatMap(session => upgrade(session.map(_.cookie), headers))
     /** A socket of `account`'s browser session, opened once every commit so far was offered to the sockets before it. */
     def socket(account: String): IO[RawWebSocket] =
-      eventually("every commit was offered")(routes.world.commits.settled) *> open(Some(account)).map(_.fold(refusal => fail("refused: " + refusal), identity))
+      routes.world.commits.whenSettled *> open(Some(account)).map(_.fold(refusal => fail("refused: " + refusal), identity))
+    /** A socket of `account`'s browser session, registered: a ping was answered (a barrier, no poll). */
+    def registered(account: String): IO[RawWebSocket] = open(Some(account)).map(_.fold(refusal => fail("refused: " + refusal), identity)).flatTap { socket =>
+      socket.text(ping("registered", "1", "null")) *> textOf(socket).map(pong => assertEquals(frame(pong).nonce, Some("registered")))
+    }
   }
-  private def listening(live: LiveLimits): Resource[IO, Listening] = for {
-    routes <- Routes.create(Fixtures.limits, new blabber.storage.MemoryChatStore, live)
+  private def listening(live: LiveLimits, told: Boolean): Resource[IO, Listening] = for {
+    routes <- Routes.create(Fixtures.limits, new blabber.storage.MemoryChatStore(_ => true), live, AccountBackend.memory, told)
     server <- EmberServerBuilder.default[IO](using IO.asyncForIO, routes.connections.network(Network[IO])).withHost(Host.fromString("127.0.0.1").get)
       .withPort(Port.fromInt(0).get).withShutdownTimeout(1.second).withMaxConnections(64).withMaxWebSocketMessageSize(live.frameBytes)
       .withHttpWebSocketApp(routes.http.app).build
   } yield new Listening(routes, server.addressIp4s.port.value)
-  private def check(name: String, live: LiveLimits = Fixtures.live)(body: Listening => IO[Unit]): Unit = test(name) { run(listening(live).use(body)) }
+  private def check(name: String, live: LiveLimits = Fixtures.live, told: Boolean = true)(body: Listening => IO[Unit]): Unit =
+    test(name) { run(listening(live, told).use(body)) }
 
   private def ping(nonce: String, clientTs: String, room: String): String =
     s"""{"kind":"ping","nonce":"$nonce","clientTs":$clientTs,"serverTs":null,"room":$room,"head":null}"""
@@ -92,28 +100,46 @@ final class LiveSuite extends ChatSuite {
     for {
       signedOut <- server.open(None).map(_.fold(refusal => fail("refused: " + refusal), identity))
       _ <- closesWith(signedOut, LiveHub.SignedOut)
-      unknown <- server.open(Some("nobody")).map(_.fold(refusal => fail("refused: " + refusal), identity))
+      unknown <- server.upgrade(Some(s"${Routes.Cookie}=${Accounts.Unknown}")).map(_.fold(refusal => fail("refused: " + refusal), identity))
       _ <- closesWith(unknown, LiveHub.SignedOut)
+      // A signed-out upgrade sets no cookie; an authenticated one renews its session's cookie on the 101 answer.
+      _ = assertEquals((signedOut.renewed, unknown.renewed), (false, false))
+      authenticated <- server.open(Some("bob")).map(_.fold(refusal => fail("refused: " + refusal), identity))
+      _ = assert(authenticated.renewed, "the 101 answer of an authenticated upgrade renews the session's cookie")
+      _ <- authenticated.close
       bearer <- server.open(None, Vector("Authorization" -> s"Bearer ${Accounts.Alice}"))
-      _ = assertEquals(bearer, Left(Refusal(403, """{"code":"forbidden","message":"this operation needs a browser session","reason":null}""")))
+      _ = assertEquals(bearer.left.map(r => (r.status, r.code)), Left((403, Some(("forbidden", None)))))
+      // R49: the scheme in any case is a bearer token, refused alike; R50: a token beside a session is no credential (4401).
+      lower <- server.open(None, Vector("Authorization" -> s"bEARER ${Accounts.Alice}"))
+      _ = assertEquals(lower.left.map(r => (r.status, r.code)), Left((403, Some(("forbidden", None)))))
+      bobSession <- routes.session("bob")
+      both <- server.open(None, Vector("Authorization" -> s"Bearer ${Accounts.Alice}", "Cookie" -> bobSession.cookie)).map(_.fold(r => fail(s"refused: $r"), identity))
+      _ <- closesWith(both, LiveHub.SignedOut)
+      _ = assertEquals(both.renewed, false)
       tokenOnly <- routes.send(routes.request(Method.GET, "/api/v1/live", Some(Accounts.Root), None))
       _ = assertEquals((tokenOnly.status, tokenOnly.failure.code), (403, "forbidden"))
       foreignOrigin = """{"code":"forbidden","message":"the live socket needs the service's own origin","reason":null}"""
+      disallowedOrigin = """{"code":"forbidden","message":"disallowed origin","reason":null}"""
+      alice <- routes.session("alice")
       key = RawWebSocket.key()
-      withoutOrigin <- RawWebSocket.open(server.port, "/api/v1/live", key, RawWebSocket.upgrade(key) :+ (TestCallers.SessionHeader -> "alice"))
-      foreign <- RawWebSocket.open(server.port, "/api/v1/live", key, RawWebSocket.upgrade(key) ++ Vector("Origin" -> "http://other.test", TestCallers.SessionHeader -> "alice"))
-      twice <- server.open(Some("alice"), Vector("Origin" -> TestSessions.Origin))
-      signedOutForeign <- RawWebSocket.open(server.port, "/api/v1/live", key, RawWebSocket.upgrade(key) :+ ("Origin" -> "http://other.test"))
-      _ = List(withoutOrigin, foreign, twice, signedOutForeign).foreach(reply => assertEquals(reply, Left(Refusal(403, foreignOrigin))))
-      browser = (request: org.http4s.Request[IO]) => request.putHeaders(Header.Raw(CIString(TestCallers.SessionHeader), "alice"), Header.Raw(CIString("Origin"), TestSessions.Origin))
+      withoutOrigin <- RawWebSocket.open(server.port, Accounts.Host, "/api/v1/live", key, RawWebSocket.upgrade(key) :+ ("Cookie" -> alice.cookie))
+      _ = assertEquals(withoutOrigin.left.map(_.body == foreignOrigin), Left(true))
+      // Another origin, or two, are refused by the transport rule before the credential is looked up, with its message.
+      foreign <- RawWebSocket.open(server.port, Accounts.Host, "/api/v1/live", key, RawWebSocket.upgrade(key) ++ Vector("Origin" -> "http://other.test", "Cookie" -> alice.cookie))
+      twice <- server.open(Some("alice"), Vector("Origin" -> Accounts.Origin))
+      signedOutForeign <- RawWebSocket.open(server.port, Accounts.Host, "/api/v1/live", key, RawWebSocket.upgrade(key) :+ ("Origin" -> "http://other.test"))
+      _ = List(foreign, twice, signedOutForeign).foreach(reply => assertEquals(reply.left.map(r => (r.status, r.body == disallowedOrigin)), Left((403, true))))
+      browser = (request: org.http4s.Request[IO]) => routes.asBrowser(request, alice)
       plain <- routes.send(browser(routes.request(Method.GET, "/api/v1/live", None, None)))
-      _ = assertEquals((plain.status, plain.body), (400, """{"code":"invalid","message":"websocket upgrade required","reason":null}"""))
+      _ = assert(plain.status == 400 && plain.body == """{"code":"invalid","message":"websocket upgrade required","reason":null}""", "no upgrade: invalid")
+      _ = assert(plain.all("Set-Cookie").isEmpty, "a refused upgrade sets no cookie")
       upgrade = (key: String, version: String) => browser(routes.request(Method.GET, "/api/v1/live", None, None)).putHeaders(
         Header.Raw(CIString("Upgrade"), "websocket"), Header.Raw(CIString("Connection"), "keep-alive, Upgrade"), Header.Raw(CIString("Sec-WebSocket-Key"), key),
         Header.Raw(CIString("Sec-WebSocket-Version"), version))
       badKey <- routes.send(upgrade("not-a-key", "13"))
       badVersion <- routes.send(upgrade(RawWebSocket.key(), "8"))
-      _ = List(badKey, badVersion).foreach(reply => assertEquals((reply.status, reply.body), (400, """{"code":"invalid","message":"invalid websocket handshake","reason":null}""")))
+      _ = List(badKey, badVersion).foreach(reply => assert(reply.status == 400 && reply.body == """{"code":"invalid","message":"invalid websocket handshake","reason":null}""",
+        "an invalid handshake: invalid"))
       mismatch <- routes.send(upgrade(RawWebSocket.key(), "13").putHeaders(Header.Raw(CIString(Http.VersionHeader), "0.1.0")))
       _ = assertEquals((mismatch.status, mismatch.failure.code), (400, "version-mismatch"))
       posted <- routes.send(browser(routes.request(Method.POST, "/api/v1/live", None, Some("{}"))))
@@ -121,8 +147,9 @@ final class LiveSuite extends ChatSuite {
       opened <- routes.hub.open
       _ = assertEquals(opened, 0)
       logged <- routes.lines.get.map(_.filter(_.contains("\"route\":\"live\"")).map(io.circe.parser.parse(_).fold(throw _, identity)))
-      _ = assertEquals(logged.flatMap(_.hcursor.get[Int]("status").toOption).take(3), Vector(101, 101, 403))
-      _ = assert(logged.forall(_.hcursor.downField("tokenId").focus.isEmpty), logged)
+      _ = assertEquals(logged.flatMap(_.hcursor.get[Int]("status").toOption).take(7), Vector(101, 101, 101, 403, 403, 101, 403))
+      // Only the authenticated upgrade names its account.
+      _ = assertEquals(logged.flatMap(_.hcursor.get[String]("userId").toOption), Vector("bob"))
     } yield ()
   }
 
@@ -211,24 +238,37 @@ final class LiveSuite extends ChatSuite {
     } yield ()
   }
 
-  check("an ended session's sockets close with 4401 at once; a session that no longer authenticates is closed at its next frame or heartbeat") { server =>
+  check("an ended session's sockets close with 4401 at once: a sign-out, a sign-in that replaces the session, a disabled account") { server =>
     val routes = server.routes
     for {
-      alice <- server.socket("alice")
-      bob <- server.socket("bob")
-      root <- server.socket("root")
-      _ <- eventually("the sockets are registered")(routes.hub.open.map(_ == 3))
-      _ <- routes.hub.endSession("session-alice")
+      alice <- server.registered("alice")
+      bob <- server.registered("bob")
+      root <- server.registered("root")
+      _ <- routes.session("alice").flatMap(routes.signOut)
       _ <- closesWith(alice, LiveHub.SignedOut)
-      _ <- routes.sessions.set("session-bob", None)
+      held <- routes.session("bob")
+      replaced <- routes.login("bob", Accounts.password("bob"), Some(held.cookie))
+      _ = assertEquals(replaced._1.status, 200)
+      _ <- closesWith(bob, LiveHub.SignedOut)
+      disabled <- routes.reload(Accounts.config(Accounts.users.map(user => if (user.id == "root") user.copy(enabled = false) else user)))
+      _ = assert(disabled.isRight)
+      _ <- closesWith(root, LiveHub.SignedOut)
+    } yield ()
+  }
+
+  check("without being told, a session that no longer authenticates is closed at its next frame or heartbeat", told = false) { server =>
+    val routes = server.routes
+    for {
+      bob <- server.registered("bob")
+      root <- server.registered("root")
+      _ <- routes.session("bob").flatMap(routes.signOut)
       _ <- bob.text(ping("n", "1", "null"))
       _ <- closesWith(bob, LiveHub.SignedOut)
-      _ <- routes.sessions.set("session-root", None)
+      _ <- routes.session("root").flatMap(routes.signOut)
       start <- routes.world.time.now
-      _ <- eventually("the heartbeat waits")(routes.world.time.sleepers.map(_.contains(start.plusMillis(Routes.Heartbeat.toMillis))))
+      _ <- routes.world.time.sleeping(_ == start.plusMillis(Routes.Heartbeat.toMillis))
       _ <- routes.world.time.advance(Routes.Heartbeat)
       _ <- closesWith(root, LiveHub.SignedOut)
-      _ <- eventually("the sockets are forgotten")(routes.hub.open.map(_ == 0))
     } yield ()
   }
 
@@ -278,9 +318,10 @@ final class LiveSuite extends ChatSuite {
       _ <- ending("1003")(_.send(RawFrame.Binary, Array[Byte](1), fin = true))
       _ <- ending("1007")(_.text("{"))
       _ <- ending("1009")(_.send(RawFrame.Text, Array[Byte](123), fin = false))
-      _ <- ending("4401, the session ended")(_ => routes.hub.endSession("session-alice"))
-      _ <- ending("4401, the session no longer authenticates")(socket => routes.sessions.set("session-alice", None) *> socket.text(ping("n", "1", "null")))
-      _ <- routes.sessions.set("session-alice", Some(Standing(administrator = false)))
+      _ <- ending("4401, the session ended")(_ => routes.session("alice").flatMap(routes.signOut).void *> routes.forget("alice"))
+      _ <- ending("4401, the account disabled")(_ => routes.reload(Accounts.config(Accounts.users.map(user => if (user.id == "alice") user.copy(enabled = false) else user)))
+        .flatMap(result => IO(assert(result.isRight))))
+      _ <- routes.reload(Accounts.config(Accounts.users)).flatMap(result => IO(assert(result.isRight))) *> routes.forget("alice")
       _ <- ending("1013, an outage")(_ => routes.readsFail.set(true) *> routes.post(Accounts.Bob, "pi:b1", "a hint that cannot be authorised").void)
       _ <- routes.readsFail.set(false)
       _ <- ending("1001, the heartbeat missed") { _ =>

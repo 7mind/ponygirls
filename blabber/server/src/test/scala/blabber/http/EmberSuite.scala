@@ -38,21 +38,21 @@ final class EmberSuite extends ChatSuite {
 
   check("a long poll over a socket returns when a post commits") { server => for {
     health <- server.get("/api/v1/health")
-    _ = assertEquals((health.statusCode, health.body), (200, """{"ok":true}"""))
+    _ = assertEquals((health.statusCode, health.body == """{"ok":true}"""), (200, true))
     _ <- server.post("attach", Accounts.Alice, attach("pi:a1", "api"))
     _ <- server.post("attach", Accounts.Bob, attach("pi:b1", "reviewer"))
     waiting <- server.post("pull", Accounts.Bob, pull(25000)).start
     _ <- eventually("the pull waits")(server.routes.world.signals.subscribers("deploy-sync").map(_ == 1))
     posted <- server.post("post", Accounts.Alice, """{"room":"deploy-sync","sessionKey":"pi:a1","to":[],"body":"over the wire","replyTo":null,"requestId":"r1"}""")
-    _ = assertEquals(posted.statusCode, 200, posted.body)
+    _ = assertEquals(posted.statusCode, 200)
     reply <- waiting.joinWithNever
     result = api.PullResult.codecJson.decode(Wire.ctx, io.circe.parser.parse(reply.body).fold(throw _, identity)).fold(throw _, identity)
-    _ = assertEquals((reply.statusCode, result.messages.map(_.body), result.next), (200, List("over the wire"), 1))
+    _ = assertEquals((reply.statusCode, result.messages.map(_.body.hashCode), result.next), (200, List("over the wire".hashCode), 1))
   } yield () }
 
   check("a request larger than the bound is refused over a socket") { server => for {
     reply <- server.post("post", Accounts.Alice, "{\"body\":\"" + "x" * Http.maxRequestBytes(Fixtures.limits) + "\"}")
-    _ = assertEquals((reply.statusCode, reply.body), (413, """{"code":"too-large","message":"request too large","reason":null}"""))
+    _ = assertEquals((reply.statusCode, reply.body == """{"code":"too-large","message":"request too large","reason":null}"""), (413, true))
   } yield () }
 
   private def request(operation: String, token: String, body: String): Array[Byte] = {
@@ -65,11 +65,11 @@ final class EmberSuite extends ChatSuite {
     val head = new StringBuilder
     while (!head.endsWith("\r\n\r\n")) {
       val next = input.read()
-      if (next < 0) fail("the connection ended inside a response head: " + head)
+      if (next < 0) fail("the connection ended inside a response head")
       head.append(next.toChar)
     }
     val lines = head.toString.linesIterator.toVector
-    val length = lines.collectFirst { case line if line.toLowerCase.startsWith("content-length:") => line.drop(15).trim.toInt }.getOrElse(fail("no Content-Length: " + head))
+    val length = lines.collectFirst { case line if line.toLowerCase.startsWith("content-length:") => line.drop(15).trim.toInt }.getOrElse(fail("no Content-Length"))
     (lines.head, new String(input.readNBytes(length), StandardCharsets.UTF_8))
   }
   private def connect(server: Listening): IO[Socket] = IO.blocking(new Socket("127.0.0.1", server.address.getPort))

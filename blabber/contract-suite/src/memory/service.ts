@@ -215,8 +215,11 @@ const COOKIE_ONLY: ReadonlySet<Operation> = new Set(["join", "leave", "say", "re
 const BEARER_ONLY: ReadonlySet<Operation> = new Set(["attach", "post", "pull"]);
 const PUBLIC: ReadonlySet<Operation> = new Set(["versions", "health"]);
 
+/** The wait an outage's or an unserved mode's `unavailable` names (R51: every 503 carries Retry-After), as the server's. */
+export const UNAVAILABLE_RETRY_AFTER_MS = 5_000;
+
 function failure(code: string, message: string): BlabberFailure {
-  return new BlabberFailure(code, message, null, null, null);
+  return new BlabberFailure(code, message, null, code === FAILURE_CODE.unavailable ? UNAVAILABLE_RETRY_AFTER_MS : null, null);
 }
 
 /** A refusal that a client must tell apart (ruling R27). */
@@ -516,11 +519,12 @@ export class MemoryBlabber {
       case "cookie": {
         const found = this.sessions.get(credential.session);
         if (found === undefined || this.disabled.has(found.account.id)) throw failure(FAILURE_CODE.unauthorized, "unauthorized");
+        // The kind of credential the route serves, then the actor (the shared module's order of admission).
+        if (BEARER_ONLY.has(operation)) throw failure(FAILURE_CODE.forbidden, "this route needs a bearer token");
         if (operation !== "whoami") {
           if (credential.actor === undefined || !ACTOR.test(credential.actor)) throw failure(FAILURE_CODE.invalid, "X-Account-Actor is missing or malformed");
           if (credential.actor !== actorOf(found.account.id)) throw because(FAILURE_CODE.conflict, FAILURE_REASON.actorMismatch, "the actor is not the signed-in account");
         }
-        if (BEARER_ONLY.has(operation)) throw failure(FAILURE_CODE.forbidden, "this route needs a bearer token");
         return { account: found.account, browser: true, credentialId: found.id };
       }
     }
@@ -953,13 +957,15 @@ export class MemoryBlabber {
     });
   }
 
+  /** After the room id's syntax, the room's readability first (an absent and an unreadable room alike not-found), then the
+   * page's members and othersDirect. */
   private history(caller: Caller, request: HistoryRequest): HistoryResult {
     check(ROOM_ID.test(request.room), "invalid room id");
+    const room = this.readable(caller, request.room);
     check(request.before === undefined || integerIn(request.before, 1, I32_MAX), "invalid before");
     check(request.after === undefined || integerIn(request.after, 0, I32_MAX), "invalid after");
     check(request.before === undefined || request.after === undefined, "at most one of before and after");
     check(integerIn(request.limit, 1, this.limits.historyMaxLimit), `limit must be 1 to ${this.limits.historyMaxLimit}`);
-    const room = this.readable(caller, request.room);
     const othersDirect = this.othersDirect(caller, request.othersDirect);
     const head = room.lastSeq;
     const visible = room.messages.filter((stored) => this.visible(stored, caller.account.id, othersDirect)).map((stored) => stored.message);

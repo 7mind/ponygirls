@@ -2,7 +2,7 @@ package blabber.storage
 
 import blabber.application.{Found, PostLimiter, SearchPage}
 import blabber.domain.*
-import blabber.retrieval.{EmbeddingClients, IndexingPreferences, MessageProjection, ProjectionPolicy, SearchIndex}
+import blabber.retrieval.{EmbeddingClients, MessageProjection, ProjectionPolicy, SearchIndex}
 import blabber.support.*
 import blabber.support.Fixtures.*
 import blabber.support.SearchScenario.*
@@ -14,6 +14,7 @@ import java.sql.Connection
 import java.util.Base64
 import java.util.concurrent.ConcurrentLinkedQueue
 import java.util.concurrent.atomic.{AtomicBoolean, AtomicInteger, AtomicReference}
+import ponygirls.auth.IndexingPolicy
 import ponygirls.retrieval.*
 import java.time.Instant
 import java.time.temporal.ChronoUnit
@@ -28,7 +29,10 @@ import scala.util.chaining.*
   * its worker, the transactions of a post, a sweep and a search, and what the tables hold. */
 final class PostgresSearchSuite extends ChatSuite {
   /** The index with the scripted endpoint's profile and the production ranking window. */
-  private val embeddedIndex: PostgresRetrieval = SearchIndex.create(Projection, Some(ScriptedEmbedding.space), CandidatePolicy.candidatesPerLeg)
+  private val embeddedIndex: PostgresRetrieval = SearchIndex.create(Projection, Some(ScriptedEmbedding.space), IndexingPolicy.defaults)
+  /** The configuration's answer off: no account's messages are found or embedded while none has chosen otherwise. */
+  private val Off = IndexingPolicy(defaultEnabled = false, allowOptIn = false, allowOptOut = false)
+  private val embeddedOff: PostgresRetrieval = SearchIndex.create(Projection, Some(ScriptedEmbedding.space), Off)
   private val BatchSize = 4
   private val LeaseSeconds = 120
   private val PollInterval = 500.millis
@@ -43,30 +47,33 @@ final class PostgresSearchSuite extends ChatSuite {
     def drain: IO[Int] = worker.once.flatMap(worked => if (worked) drain.map(_ + 1) else IO.pure(0))
   }
   /** `queries`, `documents`: the clients of the two admissions; the direct scripted client for both when absent. */
-  private def withEmbedded[A](database: JdbcDatabase, store: ChatStore, background: ChatStore, index: PostgresRetrieval, preferences: IndexingPreferences,
+  private def withEmbedded[A](database: JdbcDatabase, store: ChatStore, background: ChatStore, index: PostgresRetrieval,
     othersDirectAllowed: Boolean, clients: Option[blabber.retrieval.EmbeddingClients], candidatesPerLeg: Int)(body: Embedded => IO[A]): IO[A] =
-    start.flatMap(at => withEmbeddedAt(database, store, background, index, preferences, othersDirectAllowed, clients, candidatesPerLeg, at)(body))
+    start.flatMap(at => withEmbeddedAt(database, store, background, index, othersDirectAllowed, clients, candidatesPerLeg, at)(body))
   /** `at`: the start of the service's clock. */
-  private def withEmbeddedAt[A](database: JdbcDatabase, store: ChatStore, background: ChatStore, index: PostgresRetrieval, preferences: IndexingPreferences,
+  private def withEmbeddedAt[A](database: JdbcDatabase, store: ChatStore, background: ChatStore, index: PostgresRetrieval,
     othersDirectAllowed: Boolean, clients: Option[blabber.retrieval.EmbeddingClients], candidatesPerLeg: Int, at: Instant)(body: Embedded => IO[A]): IO[A] = {
     val embedding = new ScriptedEmbedding
     val queries = clients.fold(embedding.client)(_.queries)
     val documents = clients.fold(embedding.client)(_.documents)
     World.create(store, background, limits, PostLimiter.Capacity, othersDirectAllowed,
-      SearchSetup(preferences, Some(queries), candidatesPerLeg, Projection), at).flatMap { world =>
+      SearchSetup(Some(queries), candidatesPerLeg, Projection), at).flatMap { world =>
       val events = new ConcurrentLinkedQueue[IndexingEvent]
       val worker = SearchIndex.worker(index, database, documents, BatchSize, LeaseSeconds, PollInterval, world.time.now, event => IO(events.add(event)).void)
       body(new Embedded(world, database, embedding, worker, events))
     }
   }
-  private def withEmbedded[A](database: JdbcDatabase, store: ChatStore, preferences: IndexingPreferences, othersDirectAllowed: Boolean)(body: Embedded => IO[A]): IO[A] =
-    withEmbedded(database, store, store, embeddedIndex, preferences, othersDirectAllowed, None, CandidatePolicy.candidatesPerLeg)(body)
+  private def withEmbedded[A](database: JdbcDatabase, store: ChatStore, othersDirectAllowed: Boolean)(body: Embedded => IO[A]): IO[A] =
+    withEmbedded(database, store, store, embeddedIndex, othersDirectAllowed, None, CandidatePolicy.candidatesPerLeg)(body)
   private def embeddedDatabase[A](body: JdbcDatabase => IO[A]): IO[A] =
     PostgresAdapter.database(PostgresAdapter.config).evalTap(SearchIndex.initialize(_, embeddedIndex)).use(body)
-  private def fresh[A](preferences: IndexingPreferences, othersDirectAllowed: Boolean)(body: Embedded => IO[A]): IO[A] =
-    embeddedDatabase(database => withEmbedded(database, new PostgresChatStore(database, embeddedIndex), preferences, othersDirectAllowed)(body))
-  private def embedded(name: String, preferences: IndexingPreferences = IndexingPreferences.configured(defaultEnabled = true))(body: Embedded => IO[Unit]): Unit =
-    test(name)(run(fresh(preferences, othersDirectAllowed = true)(body)))
+  /** A world on a database of its own over `index`, whose worker works on `index`. */
+  private def fresh[A](index: PostgresRetrieval, othersDirectAllowed: Boolean)(body: Embedded => IO[A]): IO[A] =
+    embeddedDatabase { database =>
+      val store = new PostgresChatStore(database, index)
+      withEmbedded(database, store, store, index, othersDirectAllowed, None, CandidatePolicy.candidatesPerLeg)(body)
+    }
+  private def embedded(name: String)(body: Embedded => IO[Unit]): Unit = test(name)(run(fresh(embeddedIndex, othersDirectAllowed = true)(body)))
 
   /** Rows of the namespace in every table of the library that has a namespace column, but its registered profiles. */
   private def held(database: JdbcDatabase): IO[Map[String, Long]] = database.transaction { c =>
@@ -92,7 +99,7 @@ final class PostgresSearchSuite extends ChatSuite {
 
   for (mode <- semantic; othersDirectAllowed <- Vector(true, false)) {
     test(s"$mode, othersDirect ${if (othersDirectAllowed) "allowed" else "refused"} by the service: before the worker every caller finds nothing and pending counts only what it may see; after it, what history shows it") {
-      run(fresh(IndexingPreferences.configured(defaultEnabled = true), othersDirectAllowed)(e => for {
+      run(fresh(embeddedIndex, othersDirectAllowed)(e => for {
       _ <- SearchScenario.build(e.world, hidden = true)
       rows = SearchScenario.table(othersDirectAllowed).collect { case row @ Row(_, _, _, _, _, _, _, Right(words)) => row -> words }
       before <- rows.traverse((row, _) => SearchScenario.ask(e.world, row, Common, mode))
@@ -135,7 +142,7 @@ final class PostgresSearchSuite extends ChatSuite {
     def both(hidden: Boolean, at: Instant): IO[(Vector[Either[(FaultCode, String), SearchPage]], Vector[Either[(FaultCode, String), SearchPage]])] =
       embeddedDatabase { database =>
         val store = new PostgresChatStore(database, embeddedIndex)
-        withEmbeddedAt(database, store, store, embeddedIndex, IndexingPreferences.configured(defaultEnabled = true), othersDirectAllowed = true, None,
+        withEmbeddedAt(database, store, store, embeddedIndex, othersDirectAllowed = true, None,
           CandidatePolicy.candidatesPerLeg, at) { e => SearchScenario.build(e.world, hidden) *> (observed(e), e.drain *> observed(e)).tupled }
       }
     run(for {
@@ -169,7 +176,7 @@ final class PostgresSearchSuite extends ChatSuite {
           if (failing.get) throw new IllegalStateException("synthetic commit failure, rolled back") else result
         }
       }
-      withEmbedded(database, store, IndexingPreferences.configured(defaultEnabled = true), othersDirectAllowed = true) { e => for {
+      withEmbedded(database, store, othersDirectAllowed = true) { e => for {
         _ <- e.world.attach(Alice, "pi:a1", "api")
         _ = failing.set(true)
         lost <- e.world.post(Alice, "pi:a1", "harbour lost").attempt
@@ -307,7 +314,7 @@ final class PostgresSearchSuite extends ChatSuite {
           }
         }))
       }
-      withEmbedded(database, store, IndexingPreferences.configured(defaultEnabled = true), othersDirectAllowed = true) { e => for {
+      withEmbedded(database, store, othersDirectAllowed = true) { e => for {
         _ <- e.world.attach(Erin, "pi:e1", "scout")
         _ <- e.world.attach(Bob, "pi:b1", "reviewer")
         _ <- e.world.detachSession(Erin, "pi:e1")
@@ -331,24 +338,23 @@ final class PostgresSearchSuite extends ChatSuite {
       } yield () }
     })
   }
-  test("the projection at start applies the current answers and the current profile to every retained message") {
+  test("the projection at start applies the current policy and profile to every retained message: what a first run under the answer off kept is found and embedded under it on") {
     run(embeddedDatabase { database =>
-      val off = IndexingPreferences.configured(defaultEnabled = false)
+      val offLexical = SearchIndex.create(Projection, None, Off)
       for {
-        // A first run whose every answer is off and which has no endpoint: nothing is indexed.
+        // A first run whose answer is off and which has no endpoint: the messages are projected, nobody finds them.
         at <- start
-        first <- World.create(new PostgresChatStore(database, PostgresAdapter.index), database.background.pipe(PostgresAdapter.chatStore), limits, PostLimiter.Capacity,
-          othersDirectAllowed = true, SearchSetup(off, None, CandidatePolicy.candidatesPerLeg, Projection), at)
+        first <- World.create(new PostgresChatStore(database, offLexical), new PostgresChatStore(database.background, offLexical), limits, PostLimiter.Capacity,
+          othersDirectAllowed = true, SearchSetup(None, CandidatePolicy.candidatesPerLeg, Projection), at)
         _ <- first.attach(Alice, "pi:a1", "api")
         _ <- first.attach(Bob, "pi:b1", "reviewer")
         _ <- first.post(Alice, "pi:a1", "harbour first run")
         _ <- first.post(Bob, "pi:b1", "harbour first run for alice", to = Vector("alice/api"))
         _ <- first.attach(Bob, "pi:b1", "reviewer", topic = Some("harbour topic"))
-        // Projected, none eligible: nobody finds them.
         before <- first.find(Alice, "harbour")
         _ = assertEquals(before.total, 0L)
-        // The next start: every answer on, and an endpoint, whose profile the start registered.
-        _ <- withEmbedded(database, new PostgresChatStore(database, embeddedIndex), IndexingPreferences.configured(defaultEnabled = true), othersDirectAllowed = true) { e => for {
+        // The next start: the answer on, and an endpoint, whose profile the start registered.
+        _ <- withEmbedded(database, new PostgresChatStore(database, embeddedIndex), othersDirectAllowed = true) { e => for {
           _ <- e.world.search.reproject
           lexical <- e.world.find(Alice, "harbour")
           _ = assertEquals(lexical.total, 2L)
@@ -376,38 +382,39 @@ final class PostgresSearchSuite extends ChatSuite {
     }))
   }
 
-  test("the configured answer off: nothing is indexed, the endpoint receives nothing, nobody finds a message; retention still deletes it") {
-    run(fresh(IndexingPreferences.configured(defaultEnabled = false), othersDirectAllowed = true) { e => for {
+  test("the configured answer off: the endpoint receives nothing, nobody finds or counts a message in any mode; retention still deletes every row of it") {
+    run(fresh(embeddedOff, othersDirectAllowed = true) { e => for {
       _ <- e.world.attach(Alice, "pi:a1", "api")
       _ <- e.world.attach(Bob, "pi:b1", "reviewer")
       _ <- e.world.post(Bob, "pi:b1", "harbour of bob")
       _ <- e.world.post(Alice, "pi:a1", "harbour for bob", to = Vector("bob/reviewer"))
       _ <- e.world.search.reproject
       worked <- e.drain
-      rows <- held(e.database)
-      _ = assertEquals((worked, e.embedding.sent, rows.filter(_._2 > 0)), (0, Vector.empty, Map.empty[String, Long]))
+      _ = assertEquals((worked, e.embedding.sent), (0, Vector.empty))
       pages <- Vector(RetrievalMode.Lexical, RetrievalMode.Semantic, RetrievalMode.Hybrid).flatTraverse(mode =>
         Vector(e.world.find(Alice, "harbour", mode), e.world.find(Root, "harbour", mode, room = Some(MainRoom), othersDirect = true)).sequence)
       _ = assertEquals(pages.map(page => (page.total, page.pending)).distinct, Vector((0L, 0L)))
       _ <- e.world.time.advance(RetentionDays.days + 1.milli)
       swept <- e.world.service.sweep
       _ = assertEquals(swept.messages, 2)
+      after <- held(e.database)
+      _ = assertEquals(after.filter(_._2 > 0), Map.empty[String, Long])
     } yield () })
   }
 
-  test("the configured answer turned off between two starts hides what was indexed: nobody finds it, nothing more is embedded; retention purges it") {
+  test("the configured answer turned off between two starts hides what was indexed: nobody finds or counts it, nothing more is embedded; retention purges it") {
     run(embeddedDatabase { database =>
       val store = new PostgresChatStore(database, embeddedIndex)
       for {
         at <- start
-        _ <- withEmbeddedAt(database, store, store, embeddedIndex, IndexingPreferences.configured(defaultEnabled = true), othersDirectAllowed = true, None,
+        _ <- withEmbeddedAt(database, store, store, embeddedIndex, othersDirectAllowed = true, None,
           CandidatePolicy.candidatesPerLeg, at) { e => for {
           _ <- e.world.attach(Alice, "pi:a1", "api")
           _ <- e.world.post(Alice, "pi:a1", "harbour embedded")
           _ <- e.drain
           _ <- e.world.post(Alice, "pi:a1", "harbour not yet embedded")
         } yield () }
-        _ <- withEmbeddedAt(database, store, store, embeddedIndex, IndexingPreferences.configured(defaultEnabled = false), othersDirectAllowed = true, None,
+        _ <- withEmbeddedAt(database, new PostgresChatStore(database, embeddedOff), new PostgresChatStore(database, embeddedOff), embeddedOff, othersDirectAllowed = true, None,
           CandidatePolicy.candidatesPerLeg, at) { e => for {
           _ <- e.world.search.reproject
           worked <- e.drain
@@ -427,7 +434,7 @@ final class PostgresSearchSuite extends ChatSuite {
     test(s"F5, $mode: equal scores are ordered by numeric sequence across a digit boundary, whether or not a hidden message precedes them") {
       def ordered(hidden: Boolean, at: Instant): IO[Vector[(Int, String, Double)]] = embeddedDatabase { database =>
         val store = new PostgresChatStore(database, embeddedIndex)
-        withEmbeddedAt(database, store, store, embeddedIndex, IndexingPreferences.configured(defaultEnabled = true), othersDirectAllowed = true, None,
+        withEmbeddedAt(database, store, store, embeddedIndex, othersDirectAllowed = true, None,
           CandidatePolicy.candidatesPerLeg, at) { e => for {
           _ <- e.world.attach(Alice, "pi:a1", "api")
           _ <- e.world.attach(Bob, "pi:b1", "reviewer")
@@ -466,7 +473,7 @@ final class PostgresSearchSuite extends ChatSuite {
         _ <- first.attach(Alice, "pi:a1", "api")
         _ <- first.post(Alice, "pi:a1", body)
         smaller <- World.create(store, store, roomy, PostLimiter.Capacity, othersDirectAllowed = true,
-          SearchSetup(IndexingPreferences.configured(defaultEnabled = true), None, CandidatePolicy.candidatesPerLeg, ProjectionPolicy(4)), at)
+          SearchSetup(None, CandidatePolicy.candidatesPerLeg, ProjectionPolicy(4)), at)
         refused <- smaller.search.reproject.attempt
         _ = assertEquals(refused.left.toOption.collect { case fault: ConfigFault => fault.message },
           Some(s"retrieval.maxChunkBytes: a retained message needs ${MessageProjection.MaxSourceChunks + 1} chunks, at most ${MessageProjection.MaxSourceChunks}"))
@@ -476,10 +483,11 @@ final class PostgresSearchSuite extends ChatSuite {
 
   test("U13-01, U13-07: sources hidden from the caller and nearer to the query than every visible one, more than the ranking window, change no hit, score, total or pending") {
     val Window = 4
-    val small = SearchIndex.create(Projection, Some(ScriptedEmbedding.space), Window)
+    val small = ponygirls.retrieval.postgres.WindowedIndex(SearchIndex.Namespace, Some(RetrievalProfile(ScriptedEmbedding.space, Projection.id)),
+      ponygirls.auth.IndexingService.Blabber, IndexingPolicy.defaults, Window)
     run(PostgresAdapter.database(PostgresAdapter.config).evalTap(SearchIndex.initialize(_, small)).use { database =>
       val store = new PostgresChatStore(database, small)
-      withEmbedded(database, store, store, small, IndexingPreferences.configured(defaultEnabled = true), othersDirectAllowed = true, None, Window) { e =>
+      withEmbedded(database, store, store, small, othersDirectAllowed = true, None, Window) { e =>
         val observe: IO[Vector[SearchPage]] = (for {
           mode <- semantic
           room <- Vector(None, Some(MainRoom))
@@ -519,7 +527,7 @@ final class PostgresSearchSuite extends ChatSuite {
       queries <- transport.embeddingClient(1, 0, EmbeddingTelemetry.noop)
       documents <- transport.embeddingClient(1, 0, EmbeddingTelemetry.noop)
       plain = new PostgresChatStore(database, embeddedIndex)
-      _ <- withEmbedded(database, plain, plain, embeddedIndex, IndexingPreferences.configured(defaultEnabled = true), othersDirectAllowed = true,
+      _ <- withEmbedded(database, plain, plain, embeddedIndex, othersDirectAllowed = true,
         Some(EmbeddingClients(queries, documents)), CandidatePolicy.candidatesPerLeg) { e => for {
         _ <- e.world.attach(Alice, "pi:a1", "api")
         _ <- e.world.post(Alice, "pi:a1", "harbour kestrel")
@@ -534,7 +542,7 @@ final class PostgresSearchSuite extends ChatSuite {
         // The control: one admission for both kinds of work, where the held document request takes the only slot.
         at <- e.world.time.now
         shared <- World.create(plain, plain, limits, PostLimiter.Capacity, othersDirectAllowed = true,
-          SearchSetup(IndexingPreferences.configured(defaultEnabled = true), Some(documents), CandidatePolicy.candidatesPerLeg, Projection), at)
+          SearchSetup(Some(documents), CandidatePolicy.candidatesPerLeg, Projection), at)
         refused <- expectFault(shared.find(Alice, "kestrel", RetrievalMode.Semantic), FaultCode.Unavailable)
         _ = assertEquals(refused.message, "query embedding failed")
         _ <- transport.release(gate)
@@ -546,11 +554,11 @@ final class PostgresSearchSuite extends ChatSuite {
     } yield () })
   }
 
-  embedded("U13-04: after the wait for the query vector the caller is checked again; a revoked credential is unauthorized, a demoted administrator reads no others' direct messages") { e =>
+  embedded("U13-04: after the wait for the query vector the caller is checked again in the transaction that reads the page; a revoked credential is unauthorized, a demoted administrator reads no others' direct messages") { e =>
     val revoked = new AtomicBoolean(false)
     val demoted = new AtomicBoolean(false)
-    val alice: IO[Caller] = IO(if (revoked.get) throw Fault.unauthorized else Alice)
-    val root: IO[Caller] = IO(if (demoted.get) Root.copy(accountAdministrator = false) else Root)
+    val alice: Caller = Alice.copy(check = (caller, _) => if (revoked.get) throw Fault.unauthorized else caller)
+    val root: Caller = Root.copy(check = (caller, _) => if (demoted.get) caller.copy(accountAdministrator = false) else caller)
     for {
       _ <- e.world.attach(Alice, "pi:a1", "api")
       _ <- e.world.attach(Bob, "pi:b1", "reviewer")
@@ -558,16 +566,16 @@ final class PostgresSearchSuite extends ChatSuite {
       _ <- e.world.post(Bob, "pi:b1", "harbour between bob and carol", to = Vector("carol/worker"))
       _ <- e.world.post(Alice, "pi:a1", "harbour of alice")
       _ <- e.drain
-      before <- e.world.find(Root, "harbour", RetrievalMode.Semantic, room = Some(MainRoom), othersDirect = true, standing = Some(root))
+      before <- e.world.find(root, "harbour", RetrievalMode.Semantic, room = Some(MainRoom), othersDirect = true)
       _ = assertEquals(before.total, 2L)
       _ = e.embedding.beforeQuery.set(IO(demoted.set(true)))
-      _ <- expectFault(e.world.find(Root, "harbour", RetrievalMode.Semantic, room = Some(MainRoom), othersDirect = true, standing = Some(root)), FaultCode.NotFound)
+      _ <- expectFault(e.world.find(root, "harbour", RetrievalMode.Semantic, room = Some(MainRoom), othersDirect = true), FaultCode.NotFound)
       _ = demoted.set(false)
       // A member that loses the role: its own rooms, without others' direct messages.
       _ <- e.world.attach(RootToken, "pi:r1", "watcher")
-      _ <- expectFault(e.world.find(Root, "harbour", RetrievalMode.Semantic, othersDirect = true, standing = Some(root)), FaultCode.Forbidden)
+      _ <- expectFault(e.world.find(root, "harbour", RetrievalMode.Semantic, othersDirect = true), FaultCode.Forbidden)
       _ = e.embedding.beforeQuery.set(IO(revoked.set(true)))
-      _ <- expectFault(e.world.find(Alice, "harbour", RetrievalMode.Hybrid, standing = Some(alice)), FaultCode.Unauthorized)
+      _ <- expectFault(e.world.find(alice, "harbour", RetrievalMode.Hybrid), FaultCode.Unauthorized)
       _ = e.embedding.beforeQuery.set(IO.unit)
     } yield ()
   }
@@ -592,7 +600,7 @@ final class PostgresSearchSuite extends ChatSuite {
       val store: ChatStore = new ChatStore {
         def transaction[A](work: ChatTransaction => A): IO[A] = database.transaction(connection => work(PostgresChatStore.on(recording(connection), embeddedIndex)))
       }
-      withEmbedded(database, store, store, embeddedIndex, IndexingPreferences.configured(defaultEnabled = true), othersDirectAllowed = true, None,
+      withEmbedded(database, store, store, embeddedIndex, othersDirectAllowed = true, None,
         CandidatePolicy.candidatesPerLeg) { e => for {
         _ <- e.world.attach(Alice, "pi:a1", "api")
         _ <- e.world.post(Alice, "pi:a1", "harbour kestrel")
