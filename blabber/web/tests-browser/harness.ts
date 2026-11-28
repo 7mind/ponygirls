@@ -147,6 +147,9 @@ async function body(request: IncomingMessage): Promise<string> {
 /** The invented reset link of `RESET_FOR` that the full account plane redeems (an administrator issued it). */
 export const RESET_CODE = "synthetic-reset-code";
 const RESET_FOR = "bob";
+/** The invented invitation link of `INVITE_FOR`. */
+export const INVITE_CODE = "synthetic-invite-code";
+const INVITE_FOR = "carol";
 const POLICY = {
   signup: false, approval: false, enrollment: true, reset: true, issuer: "Blabber", username: { pattern: "^[a-z]{1,32}$" },
   password: { minLength: 12, maxLength: 128 }, totp: { algorithm: "SHA1", digits: 6, period: 30, secretBytes: 20 },
@@ -161,30 +164,38 @@ async function account(service: MemoryBlabber, sessions: Map<string, string>, re
   const user = (id: string) => ({ id, login: id, displayName: DISPLAY[id] ?? id, actor: actorOf(id) });
   const session = cookieOf(request);
   const owner = session === undefined ? undefined : sessions.get(session);
-  const signIn = async (login: string) => {
+  const signIn = async (login: string, answer: object) => {
     const fresh = service.signIn(login, session !== undefined && sessions.has(session) ? session : undefined);
     sessions.set(fresh, login);
     // As the server: the session it replaced has ended before this answer delivers the new cookie.
     await held(path);
-    json(response, 200, { user: user(login) }, { "Set-Cookie": `${COOKIE}=${fresh}; Path=/; HttpOnly; SameSite=Strict` });
+    json(response, 200, answer, { "Set-Cookie": `${COOKIE}=${fresh}; Path=/; HttpOnly; SameSite=Strict` });
   };
   if (request.method === "POST" && path === "/login") {
     const { login, password } = JSON.parse(await body(request)) as { login: string; password: string };
     if (!(login in DISPLAY) || password !== PASSWORD) { json(response, 401, { error: { code: "unauthorized", message: "invalid credentials" } }); return; }
-    await signIn(login);
+    await signIn(login, { user: user(login) });
     return;
   }
   if (full && request.method === "GET" && path === "/policy") { json(response, 200, POLICY); return; }
   if (full && request.method === "POST" && path === "/enrollments/inspect") {
     const { code } = JSON.parse(await body(request)) as { code: string };
-    if (code !== RESET_CODE) { notFound(); return; }
-    json(response, 200, { username: RESET_FOR, kind: "reset", expiresAt: new Date(TEST_EPOCH_MS + 86_400_000).toISOString() });
+    if (code !== RESET_CODE && code !== INVITE_CODE) { notFound(); return; }
+    json(response, 200, { username: code === RESET_CODE ? RESET_FOR : INVITE_FOR, kind: code === RESET_CODE ? "reset" : "invite", expiresAt: new Date(TEST_EPOCH_MS + 86_400_000).toISOString() });
     return;
   }
   if (full && request.method === "POST" && path === "/enrollments/redeem") {
     const { code } = JSON.parse(await body(request)) as { code: string };
-    if (code !== RESET_CODE) { notFound(); return; }
-    await signIn(RESET_FOR);
+    if (code !== RESET_CODE && code !== INVITE_CODE) { notFound(); return; }
+    const redeemed = code === RESET_CODE ? RESET_FOR : INVITE_FOR;
+    await signIn(redeemed, { user: user(redeemed) });
+    return;
+  }
+  if (full && request.method === "POST" && path === "/profile/password") {
+    // As the server: every session of the account ends, and the answer carries a fresh one for the caller.
+    if (owner === undefined) { json(response, 401, { error: { code: "unauthorized", message: "sign in" } }); return; }
+    await body(request);
+    await signIn(owner, { ok: true });
     return;
   }
   const standing = session === undefined ? null : service.liveCaller({ kind: "cookie", session, actor: undefined });
@@ -192,7 +203,7 @@ async function account(service: MemoryBlabber, sessions: Map<string, string>, re
     if (owner === undefined || standing === null) { json(response, 401, { error: { code: "unauthorized", message: "sign in" } }); return; }
     if (path === "/profile") {
       json(response, 200, { user: user(owner), source: "imperative", admin: standing.administrator, email: null, totp: { required: false, state: "none" },
-        manage: { email: false, password: false, totp: false, users: standing.administrator, enrollment: false, reset: false } });
+        manage: { email: false, password: true, totp: false, users: standing.administrator, enrollment: false, reset: false } });
       return;
     }
     // The service answers the administrator's reads as it is asked; the case may hold the answer.
