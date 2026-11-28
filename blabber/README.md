@@ -151,7 +151,11 @@ nix develop .#backend --command blabber/scripts/pilot-server.sh run ~/blabber-pi
 - `init` creates the directory (0700), an owned PostgreSQL cluster (scram, password in `database-password`, loopback
   TCP on a port chosen once, no Unix socket) and `config.json` with the example's values and no users; its one browser
   origin is the listener's own over plain HTTP (`http://HOST:PORT`, cookie `blabber-dev`), its host the one allowed
-  host. The server starts once a user exists (the shared loader refuses a configuration without one).
+  host. The server starts once a user exists (the shared loader refuses a configuration without one). With
+  `--database-url JDBC_URL --database-user USER --database-password-file PATH` (all three or none) there is no
+  cluster: `config.json` names that existing database, which `run` neither starts nor stops (the marker
+  `external-database` takes the place of `pgdata`), and no `POSTGRES_HOME` is needed. The check
+  `blabber-contract-native` gives it the owned test fixture's database.
 - `add-user` writes `tokens/USER_ID.token` (the 43-character token and a line feed, 0600) and its digest file, and
   adds the user (token id `pilot`) to `config.json`: of type `human`, a person's account with the login `USER_ID` and a
   password of 64 hexadecimal characters in `passwords/USER_ID.password` (0600; never the form of a token) with its
@@ -161,10 +165,15 @@ nix develop .#backend --command blabber/scripts/pilot-server.sh run ~/blabber-pi
   its next configuration reload (`authReloadMs`).
   Concurrent calls for one state directory run one after another (a lock file); credential files are created,
   never overwritten; `config.json` is replaced by one rename.
-- `run` builds `server/target/blabber-server.jar` when it is missing or older than its sources, starts the cluster
-  unless it runs, runs `migrate`, then `serve` in the foreground. `TERM` or `INT` ends the server (exit 0) and stops
-  the PostgreSQL process this `run` launched, its own child: a cluster that ran before, or was restarted at any
-  time after the launch, keeps running. Standard output carries `blabber: ready` and one JSON line per request (route,
+- `run` builds `server/target/blabber-server.jar` when it is missing or older than its sources (with `--server
+  EXECUTABLE` it runs that `blabber-server` instead, such as the package's native one, and needs no Java), starts the
+  cluster unless it runs, runs `check-config`, `migrate`, then `serve` in the foreground, as the deployment's units do. Each of the three runs as a child of the script, from its launch on: `TERM` or
+  `INT` is passed on to whichever runs (a migration as much as `serve`), which has 10 s to end before it is killed;
+  then the PostgreSQL process this `run` launched, its own child, is stopped (15 s, then killed). A cluster that ran
+  before, or was restarted at any time after the launch, keeps running. `run` exits 0 only when `serve` ended cleanly on
+  such a request; a `serve` that ends by itself is reported (`serve ended by itself`) and fails it. From each child's
+  launch until it is reaped, `children/server` and `children/postmaster` in the state directory hold its process id and
+  start time, so that a caller that had to kill the script can end exactly those processes. Standard output carries `blabber: ready` and one JSON line per request (route,
   status, duration, and the user id and token id of a request that succeeded; a refused request, 499 included, is
   logged without them; never a credential or a message body).
 - The server speaks plain HTTP. For anyone not on the same host, put TLS in front of it.
@@ -765,7 +774,7 @@ result that counts is the verify target:
 
 ```bash
 scripts/verify blabber        # nix build .#verify-blabber: blabber (the package, with the dashboard's type check and Node cases),
-                              # blabber-jvm, blabber-native, blabber-browser, blabber-contract-suite, blabber-hm-eval,
+                              # blabber-jvm, blabber-native, blabber-contract-native, blabber-browser, blabber-contract-suite, blabber-hm-eval,
                               # blabber-hm-server, blabber-proxy, ponygirls-blabber, shared-jvm, account-web-browser
 nix build .#checks.x86_64-linux.blabber-jvm
 ```
@@ -848,11 +857,22 @@ person's token as a password refused as a wrong password is, a bearer token on t
 second server with a web root serving its index page, a hashed asset and a missing file with the page's headers). The
 same file runs against the JVM jar when `BLABBER_SERVER_COMMAND` names a script that runs it.
 
+`nix build .#checks.x86_64-linux.blabber-contract-native` runs the contract suite's real-server world
+(`contract-suite/tests/real-server.acceptance.ts`, every case it registers: 134) against the package's native executable
+on the same fixture's database: `contract-suite/tests/run-real.sh --server EXECUTABLE --owned-database` makes the
+instance with `pilot-server.sh` on that database and starts it with `check-config`, `migrate` and `serve`. Its header
+comment says what it establishes and what not; the cases the real-server world does not register are listed in
+`contract-suite/README.md` ("Not run against the real server"). The same cases run against the JVM jar on demand
+(`contract-suite/README.md`, "Running").
+
 ```bash
 nix develop .#backend --command blabber/scripts/test-pilot-server.sh
 ```
 
-checks `pilot-server.sh`: usage errors, a zero-padded port, the account type of `add-user` (`human`, `agent` with
-`--agent`), eight concurrent `add-user` calls for one id and for
+checks `pilot-server.sh`: usage errors, a zero-padded port, a database given at `init` (the options together, its
+refusals, no cluster, the configuration naming it), `run --server` refusing what is not an executable, the account type
+of `add-user` (`human`, `agent` with `--agent`), eight concurrent `add-user` calls for one id and for
 different ids, and that a `run` stops the PostgreSQL process it launched and neither one that ran before nor one
-that replaced it, while the run served or while it still waited for its own.
+that replaced it, while the run served or while it still waited for its own; with stub servers, that a server ignoring
+`TERM` is killed after its grace and the run fails, that `TERM` during `migrate` ends the migration and starts no
+`serve`, and that a `serve` ending by itself fails the run, each leaving no child and the cluster stopped.
