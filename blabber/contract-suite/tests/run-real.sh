@@ -4,7 +4,7 @@
 # operator as administrator, ci of type agent; the people with a login and a password), torn down at the end. The suite
 # registers the cases that need no controlled clock, no view of waiting pulls and no head setting, browser sessions
 # included (tests/real-server.acceptance.ts). The instance's configuration names the scripted embedding endpoint that
-# the cases' process serves (src/embedding/endpoint.ts) and raises the post limit. The JVM build on a cluster of the instance's own, on demand:
+# the cases' process serves (src/embedding/endpoint.ts). The JVM build on a cluster of the instance's own, on demand:
 #   nix develop .#backend --command bash blabber/contract-suite/tests/run-real.sh
 # Options: --server EXECUTABLE runs that blabber-server (the packaged native one) instead of the JVM build;
 # --owned-database takes the database blabber of the owned PostgreSQL fixture this runs under
@@ -274,19 +274,17 @@ port=$(python3 -c 'import socket;s=socket.socket();s.bind(("127.0.0.1",0));print
 "$pilot" add-user "$state" ci --agent --name "CI service" >>"$work/init.log"
 
 # Semantic and Hybrid search through the scripted embedding endpoint (src/embedding/endpoint.ts), which the cases' own
-# process serves on this port once it runs: nothing calls it before, as no message exists. The post limit is raised for
-# the case of the ranking window; the cases read both values from the environment.
+# process serves on this port, which it reads from the environment, once it runs: nothing calls it before, as no
+# message exists.
 embedding_port=$(python3 -c 'import socket;s=socket.socket();s.bind(("127.0.0.1",0));print(s.getsockname()[1]);s.close()')
-posts_per_minute=3000
 install -m 600 /dev/null "$state/embedding-credential"
 embedding_block=$(cd "$suite" && node tests/embedding-config.ts "$embedding_port" "$state/embedding-credential")
 next_config=$(mktemp "$state/config.json.XXXXXX")
-python3 - "$state/config.json" "$embedding_block" "$posts_per_minute" >"$next_config" <<'PY'
+python3 - "$state/config.json" "$embedding_block" >"$next_config" <<'PY'
 import json, sys
 with open(sys.argv[1], encoding="utf-8") as source:
     config = json.load(source)
 config["retrieval"]["embedding"] = json.loads(sys.argv[2])
-config["limits"]["postsPerMinute"] = int(sys.argv[3])
 json.dump(config, sys.stdout, indent=2, ensure_ascii=False)
 PY
 mv "$next_config" "$state/config.json"
@@ -325,7 +323,7 @@ status=0
     BLABBER_REAL_LOGIN_SECOND=bob BLABBER_REAL_PASSWORD_FILE_SECOND="$state/passwords/bob.password" \
     BLABBER_REAL_LOGIN_THIRD=carol BLABBER_REAL_PASSWORD_FILE_THIRD="$state/passwords/carol.password" \
     BLABBER_REAL_LOGIN_ADMINISTRATOR=operator BLABBER_REAL_PASSWORD_FILE_ADMINISTRATOR="$state/passwords/operator.password" \
-    BLABBER_REAL_EMBEDDING_PORT="$embedding_port" BLABBER_REAL_POSTS_PER_MINUTE="$posts_per_minute" \
+    BLABBER_REAL_EMBEDDING_PORT="$embedding_port" \
     NO_COLOR=1 \
     timeout --signal=TERM --kill-after=10s 300s node --test --test-concurrency=1 --test-timeout=60000 \
     --test-reporter=spec --test-reporter-destination=stdout \
