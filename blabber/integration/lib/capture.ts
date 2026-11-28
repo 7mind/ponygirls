@@ -10,7 +10,8 @@
  * A server's frame is unmasked, a browser's masked. Each frame is read twice: between the browser and the proxy's
  * listener, and between the proxy and the backend (the proxy relays a socket's bytes unchanged).
  */
-import { appendFileSync, createReadStream, readFileSync } from "node:fs";
+import { appendFileSync, openSync, readFileSync } from "node:fs";
+import { Socket } from "node:net";
 
 const PCAP_HEADER = 24;
 const RECORD_HEADER = 16;
@@ -52,7 +53,7 @@ export class Capture {
   /** Streams the capture lost bytes of (a sequence gap): their frames end there. */
   gaps = 0;
 
-  private stream: ReturnType<typeof createReadStream> | null = null;
+  private stream: Socket | null = null;
 
   private constructor(private readonly framesLog: string) {}
 
@@ -62,7 +63,10 @@ export class Capture {
   /** Opens tcpdump's FIFO (which lets tcpdump start writing) and resolves once tcpdump listens. */
   static async open(fifo: string, tcpdumpLog: string, framesLog: string): Promise<Capture> {
     const capture = new Capture(framesLog);
-    const stream = createReadStream(fifo);
+    // Read as a pipe of the event loop, never by a blocking read of the thread pool: a read that waits for tcpdump (no
+    // segment yet, at start-up) would keep the process from exiting. Opened for reading and writing, so that it never
+    // blocks and reads no end before tcpdump opened its side.
+    const stream = new Socket({ fd: openSync(fifo, "r+"), readable: true, writable: false });
     capture.stream = stream;
     stream.on("data", (chunk) => capture.feed(chunk as Buffer));
     stream.on("error", (error) => appendFileSync(framesLog, `capture stream error: ${error.message}\n`));

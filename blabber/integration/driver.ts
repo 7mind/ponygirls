@@ -93,8 +93,10 @@ async function main(): Promise<number> {
     const during = teardown !== null ? "during the teardown" : current !== null ? `during ${current}` : ending !== null ? `while ${ending} ended` : "outside a scenario";
     say(`terminated by ${signal} ${during}: ending the environment`);
     const begun = Date.now();
+    const abandoned = current;
+    const finished = ran - (abandoned === null ? 0 : 1);
     void tearDown().finally(() => {
-      say(`environment ended ${((Date.now() - begun) / 1000).toFixed(1)} s after ${signal}; ${current === null ? "no scenario was running" : `${current} abandoned`}; ${ran - (current === null ? 0 : 1)} ran to their end, ${failed} failed`);
+      say(`environment ended ${((Date.now() - begun) / 1000).toFixed(1)} s after ${signal}; ${abandoned === null ? "no scenario was running" : `${abandoned} abandoned`}; ${finished} ran to their end before it`);
       process.exit(signal === "SIGINT" ? EXIT_INTERRUPTED : EXIT_TERMINATED);
     });
   };

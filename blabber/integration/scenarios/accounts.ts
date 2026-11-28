@@ -190,7 +190,7 @@ async function run(world: World, journal: Journal): Promise<void> {
   const replacement = (JSON.parse(current.body) as { tokenId: string }).tokenId;
   assert.equal((await whoami(before)).status, 401, "the session before the change is ended");
   for (const [index, [name, page]] of ([["the tab", erin.page], ["the second tab", second]] as const).entries()) {
-    const response = await own[index]!.request.catch(() => { throw new assert.AssertionError({ message: `${name} made no authenticated request after the change within ${SIGNED_IN_BOUND_MS / 1000} s` }); });
+    const response = await own[index]!.request.catch((error: unknown) => { throw error instanceof Error && error.name === "TimeoutError" ? new assert.AssertionError({ message: `${name} made no authenticated request after the change within ${SIGNED_IN_BOUND_MS / 1000} s` }) : error; });
     assert.ok(((await response.request().headerValue("cookie")) ?? "").includes(`${PLAIN_HTTP_COOKIE}=${after}`), `${name}'s own request after the change carries the replacement session`);
     await within(own[index]!.socket, SIGNED_IN_BOUND_MS, `${name} opened no live socket after the change within ${SIGNED_IN_BOUND_MS / 1000} s`);
     // Signed in: erin's account button and no login card at once, in the same document (no reload).
