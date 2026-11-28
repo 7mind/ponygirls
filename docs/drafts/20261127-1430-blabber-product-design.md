@@ -3064,7 +3064,13 @@ and an exit status.
 | U14 Search evaluation baseline | not started | Gates an embedding endpoint in a deployment, not the landing (section 13.3). |
 | U16, C3, U17, U18, the integration unit (U19), the final verification (U20) | not started | Section 13.3. |
 
-Open: verification of record of ec3a7f92 (scripts/verify all and onDemand.manure-vm), running at the time of writing.
+**[run]** Verification of record of `ec3a7f92` by the orchestrator on 28 November 2026: `scripts/verify all` exit 0 at
+14:28 UTC (18 members built, 35 reused; built among them `blabber-jvm` with 664 cases, `blabber-native` with 8 cases
+including the case that starts the native executable with a web root, `blabber-browser` with 49 cases, the web
+build's 65 Node cases, `ponygirls-blabber` with 488 cases, `blabber-hm-server` and `hm-service-unit-graph-vm`;
+reused, built before on identical inputs by the unit's builder: `blabber-proxy`, `blabber-contract-suite`,
+`blabber-hm-eval`), and `onDemand.manure-vm` exit 0 at 14:40 UTC. `onDemand.backend-coassembly` and
+`onDemand.manure-portable-root` were last run on `83434bc5` (section 11.8) and belong to the final verification.
 
 ### 13.3 The units that remain
 
