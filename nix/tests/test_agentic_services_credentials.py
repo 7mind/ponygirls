@@ -184,7 +184,7 @@ class CredentialsTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as root:
             directory = Path(root) / "credentials"
             with self.assertRaises(FileNotFoundError):
-                credentials.provision(directory, Path(root) / "missing", None, None, None, None)
+                credentials.provision(directory, Path(root) / "missing", None, None, None)
             self.assertFalse(directory.exists())
 
     def test_existing_fifo_is_rejected_without_reading_it(self):
@@ -193,7 +193,7 @@ class CredentialsTest(unittest.TestCase):
             directory.mkdir()
             os.mkfifo(directory / "redis-password")
             with self.assertRaisesRegex(RuntimeError, "invalid credential file"):
-                credentials.provision(directory, None, None, None, None, None)
+                credentials.provision(directory, None, None, None, None)
 
     def provision(self, directory):
         haystack = directory.parent / "haystack-source"
@@ -201,7 +201,7 @@ class CredentialsTest(unittest.TestCase):
         for path, token in ((haystack, "H" * 43), (manure, "M" * 43)):
             if not path.exists():
                 path.write_text(token + "\n")
-        credentials.provision(directory, haystack, manure, None, None, None)
+        credentials.provision(directory, haystack, manure, None, None)
 
     def test_agent_tokens_come_from_provisioned_sources(self):
         with tempfile.TemporaryDirectory() as root:
@@ -281,7 +281,7 @@ class CredentialsTest(unittest.TestCase):
                 source = Path(root) / "enabled-source"
                 source.write_text("A" * 43 + "\n")
                 credentials.provision(directory, source if enabled == "haystack" else None,
-                                      source if enabled == "manure" else None, None, None, None)
+                                      source if enabled == "manure" else None, None, None)
                 disabled = "manure" if enabled == "haystack" else "haystack"
                 self.assertTrue((directory / f"{enabled}-agent.token").exists())
                 self.assertFalse(any(path.name.startswith(disabled) for path in directory.iterdir()))
@@ -296,7 +296,7 @@ class CredentialsTest(unittest.TestCase):
             legacy.chmod(0o640)
             paths = [path for path in directory.iterdir() if path.name.startswith(("haystack-", "manure-"))]
             before = {path.name: (path.read_bytes(), path.stat().st_mode, path.stat().st_ino) for path in paths}
-            credentials.provision(directory, None, None, None, None, None)
+            credentials.provision(directory, None, None, None, None)
             after = {path.name: (path.read_bytes(), path.stat().st_mode, path.stat().st_ino) for path in paths}
             self.assertEqual(before, after)
             self.assertTrue((directory / "redis-password").exists())
@@ -305,7 +305,7 @@ class CredentialsTest(unittest.TestCase):
     def test_both_disabled_only_provisions_remaining_stack_credentials(self):
         with tempfile.TemporaryDirectory() as root:
             directory = Path(root) / "credentials"
-            credentials.provision(directory, None, None, None, None, None)
+            credentials.provision(directory, None, None, None, None)
             self.assertEqual(sorted(path.name for path in directory.iterdir()), ["redis-password", "searx-secret"])
 
     def test_accounts_key_is_created_once_privately_and_retained(self):
@@ -366,125 +366,6 @@ class CredentialsTest(unittest.TestCase):
                 credentials.provision_accounts_key(directory, "manure")
             self.assertEqual([p.name for p in directory.iterdir()], ["manure-accounts.key"])
             self.assertEqual((directory / "manure-accounts.key").read_text(), winner)
-
-    # Blabber (design 4.10): the operator is a person without a token; its password is generated, never derived.
-    def blabber(self, directory, agent_file, operator_hash_file):
-        credentials.provision(directory, None, None, None, None,
-                              credentials.BlabberSources(agent_file, operator_hash_file))
-
-    def test_blabber_operator_password_is_generated_once_and_hashed(self):
-        with tempfile.TemporaryDirectory() as root:
-            directory = Path(root) / "credentials"
-            self.blabber(directory, None, None)
-            self.assertEqual(sorted(p.name for p in directory.iterdir()),
-                             ["blabber-operator.password", "blabber-operator.pbkdf2", "redis-password", "searx-secret"])
-            password = (directory / "blabber-operator.password").read_text().removesuffix("\n")
-            self.assertRegex(password, r"\A[0-9a-f]{64}\Z")
-            rounds, salt, key = credentials.password_hash_parts(
-                (directory / "blabber-operator.pbkdf2").read_text().removesuffix("\n"))
-            self.assertEqual(hashlib.pbkdf2_hmac("sha256", password.encode(), salt, rounds, dklen=32), key)
-            before = {p.name: (p.read_bytes(), p.stat().st_mode, p.stat().st_ino) for p in directory.iterdir()}
-            self.assertTrue(all(mode & 0o777 == 0o600 for _, mode, _ in before.values()))
-            self.blabber(directory, None, None)
-            self.assertEqual(before, {p.name: (p.read_bytes(), p.stat().st_mode, p.stat().st_ino) for p in directory.iterdir()})
-
-    def test_blabber_operator_password_hash_mismatch_refuses_rotation(self):
-        with tempfile.TemporaryDirectory() as root:
-            directory = Path(root) / "credentials"
-            self.blabber(directory, None, None)
-            (directory / "blabber-operator.password").write_text("0" * 64 + "\n")
-            before = {p.name: p.read_bytes() for p in directory.iterdir()}
-            with self.assertRaisesRegex(RuntimeError, "operator password hash mismatch: blabber; refusing rotation"):
-                self.blabber(directory, None, None)
-            self.assertEqual(before, {p.name: p.read_bytes() for p in directory.iterdir()})
-
-    def test_blabber_operator_password_of_token_form_is_rejected(self):
-        with tempfile.TemporaryDirectory() as root:
-            directory = Path(root) / "credentials"
-            directory.mkdir(mode=0o700)
-            (directory / "blabber-operator.password").write_text("A" * 43 + "\n")
-            with self.assertRaisesRegex(RuntimeError, "invalid credential encoding: blabber-operator.password"):
-                self.blabber(directory, None, None)
-            self.assertFalse((directory / "blabber-operator.pbkdf2").exists())
-
-    def test_blabber_explicit_operator_hash_is_validated_and_nothing_is_generated(self):
-        with tempfile.TemporaryDirectory() as root:
-            root = Path(root)
-            directory = root / "credentials"
-            explicit = root / "operator.pbkdf2"
-            explicit.write_text(self.password_hash("explicit operator password") + "\n")
-            self.blabber(directory, None, explicit)
-            self.assertEqual(sorted(p.name for p in directory.iterdir()), ["redis-password", "searx-secret"])
-            explicit.write_text("plaintext-password-CANARY\n")
-            result = subprocess.run([sys.executable, str(MODULE_PATH), str(root / "fresh"), "--blabber",
-                                     "--blabber-operator-password-hash-file", str(explicit)],
-                                    capture_output=True, text=True, timeout=5)
-            self.assertNotEqual(result.returncode, 0)
-            self.assertIn("invalid operator password hash source", result.stderr)
-            self.assertNotIn("plaintext-password-CANARY", result.stdout + result.stderr)
-            self.assertFalse((root / "fresh").exists())
-
-    def test_blabber_agent_token_is_copied_with_its_digest_and_never_rotated(self):
-        with tempfile.TemporaryDirectory() as root:
-            root = Path(root)
-            directory = root / "credentials"
-            source = root / "blabber-agent-source"
-            source.write_text("B" * 43 + "\n")
-            self.blabber(directory, source, None)
-            self.assertEqual((directory / "blabber-agent.token").read_text(), "B" * 43 + "\n")
-            self.assertEqual((directory / "blabber-agent.sha256").read_text(),
-                             hashlib.sha256(("B" * 43).encode()).hexdigest() + "\n")
-            self.assertFalse(any(p.name.startswith("blabber-operator.token") for p in directory.iterdir()))
-            before = {p.name: (p.read_bytes(), p.stat().st_ino) for p in directory.iterdir()}
-            source.write_text("C" * 43 + "\n")
-            with self.assertRaisesRegex(RuntimeError, "agent token source mismatch: blabber; refusing rotation"):
-                self.blabber(directory, source, None)
-            self.assertEqual(before, {p.name: (p.read_bytes(), p.stat().st_ino) for p in directory.iterdir()})
-
-    def test_blabber_invalid_agent_source_is_rejected_before_creating_state(self):
-        with tempfile.TemporaryDirectory() as root:
-            root = Path(root)
-            source = root / "blabber-agent-source"
-            source.write_text("not a token\n")
-            with self.assertRaisesRegex(RuntimeError, "invalid agent token source"):
-                self.blabber(root / "credentials", source, None)
-            self.assertFalse((root / "credentials").exists())
-
-    def test_blabber_disabled_creates_and_reads_nothing_of_it(self):
-        with tempfile.TemporaryDirectory() as root:
-            directory = Path(root) / "credentials"
-            self.provision(directory)
-            self.assertFalse(any(p.name.startswith("blabber") for p in directory.iterdir()))
-
-    def test_blabber_options_require_blabber(self):
-        with tempfile.TemporaryDirectory() as root:
-            root = Path(root)
-            for option in (["--blabber-agent-file", str(root / "missing")],
-                           ["--blabber-operator-password-hash-file", str(root / "missing")],
-                           ["--blabber-accounts-key"]):
-                with self.subTest(option=option[0]):
-                    result = subprocess.run([sys.executable, str(MODULE_PATH), str(root / "credentials"), *option],
-                                            capture_output=True, text=True, timeout=5)
-                    self.assertEqual(result.returncode, 2)
-                    self.assertIn("require --blabber", result.stderr)
-                    self.assertFalse((root / "credentials").exists())
-
-    def test_blabber_cli_provisions_operator_agent_and_accounts_key(self):
-        with tempfile.TemporaryDirectory() as root:
-            root = Path(root)
-            directory = root / "credentials"
-            source = root / "blabber-agent-source"
-            source.write_text("D" * 43 + "\n")
-            command = [sys.executable, str(MODULE_PATH), str(directory), "--blabber",
-                       "--blabber-agent-file", str(source), "--blabber-accounts-key"]
-            result = subprocess.run(command, capture_output=True, text=True, timeout=30)
-            self.assertEqual(result.returncode, 0, result.stderr)
-            self.assertEqual(sorted(p.name for p in directory.iterdir() if p.name.startswith("blabber")),
-                             ["blabber-accounts.key", "blabber-agent.sha256", "blabber-agent.token",
-                              "blabber-operator.password", "blabber-operator.pbkdf2"])
-            self.assertRegex((directory / "blabber-accounts.key").read_text(), credentials.ACCOUNTS_KEY_PATTERN + "\n")
-            password = (directory / "blabber-operator.password").read_text()
-            self.assertNotIn(password.strip(), result.stdout + result.stderr)
 
     def test_directory_symlink_is_rejected(self):
         with tempfile.TemporaryDirectory() as root:

@@ -139,6 +139,7 @@ let
   blabberDatabase = { jdbcUrl = "jdbc:postgresql://127.0.0.1:15434/blabber"; passwordFile = "/run/secrets/blabber-database"; readinessUnit = "ponygirls-database-blabber.service"; };
   hmBlabber = settings: hm { smind.hm.services.agentic.blabber = lib.recursiveUpdate { enable = true; package = pkgs.hello; database = blabberDatabase; } settings; };
   blabberAuth = config: config.lib.ponygirls.agenticServices.blabberConfig.value.auth;
+  blabberSetup = config: config.systemd.user.services.ivm-blabber-setup.Service.ExecStart.text;
   hmBlabberExtra = hmBlabber { users = { inherit (users) alice password-only; }; agentTokenFile = "/run/secrets/blabber-agent"; };
   hmBlabberOn = hmBlabber { accounts = { enable = true; signup.enable = true; }; };
   hmSetup = config: config.systemd.user.services.ivm-services-setup.Service.ExecStart.text;
@@ -271,7 +272,7 @@ let
       in operator.tokens == [ ] && operator.login == "operator" && operator.admin
         && operator.passwordHashFile == "/home/alice/.local/state/ivm-services/credentials/blabber-operator.pbkdf2";
     hm-blabber-explicit-operator = (user "operator" (blabberAuth (hmBlabber { operator.passwordHashFile = "/run/secrets/common-operator-pbkdf2"; })).users).passwordHashFile == "/run/secrets/common-operator-pbkdf2"
-      && lib.hasInfix "--blabber-operator-password-hash-file /run/secrets/common-operator-pbkdf2" (hmSetup (hmBlabber { operator.passwordHashFile = "/run/secrets/common-operator-pbkdf2"; }));
+      && lib.hasInfix "--operator-password-hash-file /run/secrets/common-operator-pbkdf2" (blabberSetup (hmBlabber { operator.passwordHashFile = "/run/secrets/common-operator-pbkdf2"; }));
     hm-blabber-agent-only-with-token = !(lib.any (u: u.id == "agent") (blabberAuth (hmBlabber { })).users)
       && (user "agent" (blabberAuth hmBlabberExtra).users) == { id = "agent"; type = "agent"; displayName = "agent"; login = null; passwordHashFile = null; admin = false; enabled = true;
         tokens = [ { id = "default"; hashFile = "/home/alice/.local/state/ivm-services/credentials/blabber-agent.sha256"; } ]; };
@@ -282,10 +283,10 @@ let
       && !valid (hmBlabber { operator.passwordHashFile = "/nix/store/hash"; })
       && !valid (hmBlabber { users.alice = users.alice // { tokens.configured.tokenHashFile = "/nix/store/digest"; }; });
     hm-blabber-accounts-off = let accountsBlock = (blabberAuth (hmBlabber { })).accounts;
-      in accountsBlock.enabled == false && accountsBlock.keyFile == null && !(lib.hasInfix "--blabber-accounts-key" (hmSetup (hmBlabber { })));
+      in accountsBlock.enabled == false && accountsBlock.keyFile == null && !(lib.hasInfix "--accounts-key" (blabberSetup (hmBlabber { })));
     hm-blabber-accounts-provisioned-key = valid hmBlabberOn
       && (blabberAuth hmBlabberOn).accounts.keyFile == "/home/alice/.local/state/ivm-services/credentials/blabber-accounts.key"
-      && lib.hasInfix "--blabber-accounts-key" (hmSetup hmBlabberOn);
+      && lib.hasInfix "--accounts-key" (blabberSetup hmBlabberOn);
     hm-blabber-accounts-rules = !valid (hmBlabber { operator.admin = false; accounts.enable = true; })
       && !valid (hmBlabber { accounts.enrollment.enable = true; })
       && !valid (hmBlabber { accounts = { enable = true; keyFile = "/nix/store/key"; }; });

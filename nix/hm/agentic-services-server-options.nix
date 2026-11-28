@@ -243,7 +243,7 @@ in
         inherit lib;
         name = "blabber";
         # A post wakes every waiting pull of its room and each reads once: the queue holds a full room's waiters.
-        limits.maxQueued = 256;
+        limits = { maxQueued = 256; runtimeSizing = true; };
       };
       maxConnections = bounded 1 65536 1024 "The listener's connection limit. Every attached agent session holds one connection for its long poll and every open dashboard tab one for its live socket.";
       authReloadMs = bounded 100 60000 1000 "How often the server reads its configuration file again for the auth block.";

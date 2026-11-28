@@ -1,7 +1,7 @@
 # Blabber's server child of the Home Manager stack (smind.hm.services.agentic.blabber): the exact configuration it
-# renders, its units, setup arguments and proxy listener, its refusals; then the native server's check-config accepts
-# every rendered configuration with synthetic credential files in place of the runtime ones. Placeholder hosts and
-# paths, invented values, no live service.
+# renders, its units and their relations, its setup and port check, its proxy listener, its refusals; then the native
+# server's check-config accepts every rendered configuration with synthetic credential files in place of the runtime
+# ones, and the port check refuses an occupied port. Placeholder hosts and paths, invented values, no live service.
 { pkgs, blabberPackage }:
 let
   inherit (pkgs) lib;
@@ -25,6 +25,10 @@ let
   rendered = config: config.lib.ponygirls.agenticServices.blabberConfig.value;
   units = config: config.systemd.user.services;
   setup = config: (units config).ivm-services-setup.Service.ExecStart.text;
+  blabberSetup = config: (units config).ivm-blabber-setup.Service.ExecStart.text;
+  withStack = stack: settings: evaluate (lib.recursiveUpdate stack {
+    blabber = lib.recursiveUpdate { enable = true; package = pkgs.hello; inherit database; } settings;
+  });
   proxy = config: config.lib.ponygirls.agenticServices.proxyConfig.text;
   failures = config: map (a: a.message) (lib.filter (a: !a.assertion) config.assertions);
   refused = needle: config: lib.any (lib.hasInfix needle) (failures config);
@@ -70,12 +74,29 @@ let
     insecureHttpOrigins = [ "http://chat.example:8080" ];
   };
   explicitKey = withBlabber { accounts = { enable = true; keyFile = "/run/secrets/blabber-accounts.key"; }; };
-  http = (lib.evalModules {
-    specialArgs = { inherit pkgs; };
-    modules = [ agenticServicesModule ./user-services-stub.nix ./agentic-services-legacy-config.nix {
-      smind.hm.services.agentic = { host.scheme = lib.mkForce "http"; blabber = { enable = true; package = pkgs.hello; inherit database; }; };
-    } ];
-  }).config;
+  http = withStack { host.scheme = lib.mkForce "http"; } { };
+  # A plain listener behind an edge that terminates TLS for the public origin.
+  edge = withStack { host.scheme = lib.mkForce "http"; urls.blabber = "https://chat.example"; } { };
+  # Plain HTTP on the host itself.
+  local = withStack { host = { hostname = lib.mkForce "localhost"; address = lib.mkForce "127.0.0.1"; scheme = lib.mkForce "http"; loopbackAlias = lib.mkForce false; }; } { };
+  # The pool split and start wait of the shared database runtime.
+  pooled = withBlabber { database.limits = { maxConnections = 12; requestConnections = 6; backgroundConnections = 4; startWaitMs = 30000; }; };
+  # URLs that would carry a credential (synthetic values).
+  credentialUrls = {
+    jdbcPassword = { database.jdbcUrl = "jdbc:postgresql://127.0.0.1:15434/blabber?password=synthetic-secret"; };
+    jdbcUserInfo = { database.jdbcUrl = "jdbc:postgresql://blabber:synthetic-secret@127.0.0.1:15434/blabber"; };
+    jdbcFragment = { database.jdbcUrl = "jdbc:postgresql://127.0.0.1:15434/blabber#synthetic-secret"; };
+    jdbcNoDatabase = { database.jdbcUrl = "jdbc:postgresql://127.0.0.1:15434/"; };
+    embeddingUserInfo = { retrieval.embedding = embedding // { operationUrl = "https://key:synthetic-secret@embeddings.example/v1/embeddings"; }; };
+    embeddingQuery = { retrieval.embedding = embedding // { operationUrl = "https://embeddings.example/v1/embeddings?api_key=synthetic-secret"; }; };
+    embeddingFragment = { retrieval.embedding = embedding // { operationUrl = "https://embeddings.example/v1/embeddings#synthetic-secret"; }; };
+  };
+  credentialUrlRefused = name: settings:
+    let config = withBlabber settings;
+    in lib.any (lib.hasInfix "never from the URL") (failures config)
+      # Nothing renders it: the configuration cannot be evaluated, so it cannot enter the store.
+      && typeRefused (rendered config)
+      && !(lib.any (lib.hasInfix "synthetic-secret") (failures config));
   # Blabber off: nothing of Blabber is rendered and its package default is never resolved.
   off = evaluate { };
   user = id: config: lib.findFirst (u: u.id == id) (throw "missing account ${id}") (rendered config).auth.users;
@@ -127,6 +148,9 @@ let
     full = rendered full;
     explicitKey = rendered explicitKey;
     http = rendered http;
+    edge = rendered edge;
+    local = rendered local;
+    pooled = rendered pooled;
   });
 in
 # The default rendering: the example's production values, the stack's listener and origin, the operator alone.
@@ -170,23 +194,39 @@ assert rendered main == {
 assert builtins.removeAttrs (rendered main) [ "auth" "database" "administrators" ] == builtins.removeAttrs example [ "auth" "database" "administrators" ];
 assert (rendered main).database.limits == example.database.limits // { maxConnections = 8; };
 # Units: check-config, then migrate after the database's readiness unit; serve requires migrate.
-assert (units main).ivm-blabber-migrate.Unit.Requires == [ "ponygirls-database-blabber.service" ];
-assert (units main).ivm-blabber-migrate.Unit.After == [ "ivm-services-setup.service" "ponygirls-database-blabber.service" ];
+# Blabber's own setup: wanted shared setup and external secret units (as the other services), ordered after them and
+# after the database's readiness unit (which may create the password file).
+assert (units main).ivm-blabber-setup.Unit.After == [ "ivm-services-setup.service" "agenix.service" "ponygirls-database-blabber.service" ];
+assert (units main).ivm-blabber-setup.Unit.Wants == [ "ivm-services-setup.service" "agenix.service" ];
+assert !((units main).ivm-blabber-setup.Unit ? Requires);
+assert (units main).ivm-blabber-setup.Service.Type == "oneshot" && (units main).ivm-blabber-setup.Service.RemainAfterExit;
+# A failed setup or readiness unit stops migrate; a failed migrate or setup stops serve (Requires with After).
+assert (units main).ivm-blabber-migrate.Unit.Requires == [ "ivm-blabber-setup.service" "ponygirls-database-blabber.service" ];
+assert (units main).ivm-blabber-migrate.Unit.After == [ "ivm-services-setup.service" "ivm-blabber-setup.service" "ponygirls-database-blabber.service" ];
 assert (units main).ivm-blabber-migrate.Unit.Wants == [ "ivm-services-setup.service" ];
 assert (units main).ivm-blabber-migrate.Service.Type == "oneshot";
 assert (units main).ivm-blabber-migrate.Service.ExecStartPre == "${pkgs.hello}/bin/blabber-server check-config ${main.lib.ponygirls.agenticServices.blabberConfig}";
 assert (units main).ivm-blabber-migrate.Service.ExecStart == "${pkgs.hello}/bin/blabber-server migrate ${main.lib.ponygirls.agenticServices.blabberConfig}";
-assert (units main).ivm-blabber.Unit.Requires == [ "ivm-blabber-migrate.service" ];
-assert (units main).ivm-blabber.Unit.After == [ "ivm-services-setup.service" "ivm-blabber-migrate.service" ];
+assert (units main).ivm-blabber.Unit.Requires == [ "ivm-blabber-setup.service" "ivm-blabber-migrate.service" ];
+assert (units main).ivm-blabber.Unit.After == [ "ivm-services-setup.service" "ivm-blabber-setup.service" "ivm-blabber-migrate.service" ];
+assert lib.hasSuffix "-agentic-services-blabber-port-free.py 127.0.0.1 47333" (units main).ivm-blabber.Service.ExecStartPre;
+# No other unit requires Blabber's setup: nothing of it reaches the other services.
+assert lib.all (name: name == "ivm-blabber" || name == "ivm-blabber-migrate" || !(builtins.elem "ivm-blabber-setup.service" ((units main).${name}.Unit.Requires or [ ])))
+  (builtins.attrNames (units main));
 assert (units main).ivm-blabber.Service.ExecStart == "${pkgs.hello}/bin/blabber-server serve ${main.lib.ponygirls.agenticServices.blabberConfig}";
 assert (units main).ivm-blabber.Service.NoNewPrivileges && (units main).ivm-blabber.Service.UMask == "0077" && (units main).ivm-blabber.Service.Restart == "on-failure";
 assert !((units main).ivm-blabber.Service ? SuccessExitStatus);
 assert !((units main) ? ivm-blabber-backup) && !(main.systemd.user.timers ? ivm-blabber-backup);
 # Setup: the operator's password is generated (no hash file named), no agent token, no accounts key.
-assert lib.hasInfix " --blabber\n" (setup main);
-assert lib.all (option: !(lib.hasInfix option (setup main))) [ "--blabber-agent-file" "--blabber-operator-password-hash-file" "--blabber-accounts-key" ];
-assert lib.hasInfix " --blabber --blabber-agent-file /run/secrets/blabber-agent-token --blabber-operator-password-hash-file /run/secrets/blabber-operator.pbkdf2 --blabber-accounts-key\n" (setup full);
-assert !(lib.hasInfix "--blabber-accounts-key" (setup explicitKey));
+# The shared setup is the same with and without Blabber; Blabber's setup generates the operator's password (no hash
+# file named), checks the database password file, and names the agent token, hash and accounts key only when given.
+assert setup main == setup off && setup full == setup off;
+assert lib.hasInfix "/credentials --check database.passwordFile /run/secrets/blabber-database\n" (blabberSetup main);
+assert lib.all (option: !(lib.hasInfix option (blabberSetup main))) [ "--agent-file" "--operator-password-hash-file" "--accounts-key" ];
+assert lib.hasInfix "/credentials --agent-file /run/secrets/blabber-agent-token --operator-password-hash-file /run/secrets/blabber-operator.pbkdf2 --accounts-key --check database.passwordFile /run/secrets/blabber-database --check retrieval.embedding.credentialFile /run/secrets/blabber-embedding --check users.alice.passwordHashFile /run/secrets/blabber-alice.pbkdf2 --check users.alice.tokens.workstation.tokenHashFile /run/secrets/blabber-alice-workstation.sha256 --check users.ci.tokens.default.tokenHashFile /run/secrets/blabber-ci.sha256\n" (blabberSetup full);
+assert !(lib.hasInfix "--accounts-key" (blabberSetup explicitKey)) && lib.hasInfix "--check accounts.keyFile /run/secrets/blabber-accounts.key" (blabberSetup explicitKey);
+# A changed source path is a new setup unit, which Home Manager restarts with migrate and serve (they require it).
+assert (units (withBlabber { agentTokenFile = "/run/secrets/other-agent-token"; })).ivm-blabber-setup != (units (withBlabber { agentTokenFile = "/run/secrets/blabber-agent-token"; })).ivm-blabber-setup;
 # The proxy listener: its own port and host rule, /api/ to the loopback backend, no error log, a fixed 503.
 assert lib.hasInfix "listen 100.64.0.2:8448 ssl;" (proxy main);
 assert lib.hasInfix ''if ($http_host !~* "^services\.example\.test(:8448)?$") { return 421; }'' (proxy main);
@@ -197,7 +237,7 @@ assert lib.hasInfix ''add_header Retry-After 5 always; return 503 '{"code":"unav
 # Blabber off: no unit, no listener, no setup argument, no configuration; the package default stays unresolved.
 assert failures off == [ ];
 assert !(lib.any (lib.hasInfix "blabber") (builtins.attrNames (units off)));
-assert !(lib.hasInfix ":8448" (proxy off)) && !(lib.hasInfix "--blabber" (setup off));
+assert !(lib.hasInfix ":8448" (proxy off)) && !(lib.hasInfix "blabber" (setup off));
 assert !(off.lib.ponygirls.agenticServices ? blabberConfig);
 assert builtins.deepSeq (map (unit: builtins.toJSON unit) (builtins.attrValues (units off))) true;
 # Everything configured.
@@ -226,6 +266,46 @@ assert (rendered http).auth.cookieSecure == false;
 assert (rendered http).auth.allowedOrigins == [ "http://services.example.test:8448" ];
 assert (rendered http).auth.insecureHttpOrigins == [ "http://services.example.test:8448" ];
 assert !(lib.hasInfix ":8448 ssl;" (proxy http));
+# Behind an edge that terminates TLS: the public HTTPS origin, its host, a Secure cookie, no insecure origin; the
+# listener also admits the public authority, so that an edge keeping the browser's Host reaches the backend.
+assert failures edge == [ ];
+assert (rendered edge).auth.cookieSecure == true;
+assert (rendered edge).auth.allowedOrigins == [ "https://chat.example" ];
+assert (rendered edge).auth.insecureHttpOrigins == [ ];
+assert (rendered edge).auth.allowedHosts == [ "services.example.test" "chat.example" "localhost" "127.0.0.1" ];
+assert lib.hasInfix "listen 100.64.0.2:8448;" (proxy edge);
+assert lib.hasInfix "server_name services.example.test chat.example;" (proxy edge);
+assert lib.hasInfix ''if ($http_host !~* "^(services\.example\.test(:8448)?|chat\.example(:443)?)$") { return 421; }'' (proxy edge);
+# Plain HTTP on the host: the local origin is the insecure one.
+assert failures local == [ ];
+assert (rendered local).auth.cookieSecure == false;
+assert (rendered local).auth.allowedOrigins == [ "http://localhost:8448" ];
+assert (rendered local).auth.insecureHttpOrigins == [ "http://localhost:8448" ];
+assert (rendered local).auth.allowedHosts == [ "localhost" "127.0.0.1" ];
+assert lib.hasInfix ''if ($http_host !~* "^localhost(:8448)?$") { return 421; }'' (proxy local);
+assert lib.all (url: refused "urls.blabber must be a canonical origin" (withStack { urls.blabber = url; } { }))
+  [ "https://chat.example/" "https://Chat.example" "https://chat.example:443" "http://chat.example:80" "https://chat.example/chat" "https://user@chat.example" ];
+# B1: a URL that could carry a credential is refused and never rendered.
+assert lib.all (name: credentialUrlRefused name credentialUrls.${name}) (builtins.attrNames credentialUrls);
+# B4: the pool split and start wait are rendered when set, omitted otherwise; refused combinations.
+assert failures pooled == [ ];
+assert (rendered pooled).database.limits == example.database.limits // { maxConnections = 12; requestConnections = 6; backgroundConnections = 4; startWaitMs = 30000; };
+assert refused "requestConnections and backgroundConnections must be set together" (withBlabber { database.limits.requestConnections = 3; });
+assert refused "requestConnections + backgroundConnections must be at most maxConnections - 2" (withBlabber { database.limits = { requestConnections = 4; backgroundConnections = 3; }; });
+assert failures (withBlabber { database.limits = { requestConnections = 6; backgroundConnections = 0; }; }) == [ ];
+assert refused "queueTimeoutMs must be at most 600000" (withBlabber { database.limits.queueTimeoutMs = 600001; });
+assert typeRefused (withBlabber { database.limits.startWaitMs = 999; }).smind.hm.services.agentic.blabber.database.limits.startWaitMs;
+assert refused "maxRequestBytes must hold the largest document request" (withBlabber { retrieval.embedding = embedding // { maxRequestBytes = 1; }; });
+assert refused "maxRequestBytes must hold the largest query request" (withBlabber { retrieval = { batchSize = 1; maxChunkBytes = 1024; embedding = embedding // { maxRequestBytes = 12000; }; }; });
+assert refused "maxInputBytes must hold the largest query" (withBlabber { retrieval = { maxChunkBytes = 4096; embedding = embedding // { maxInputBytes = 6000; }; }; });
+assert refused "maxResponseBytes must hold the smallest answer" (withBlabber { retrieval.embedding = embedding // { maxResponseBytes = 3000; }; });
+assert refused "maxBatch must be at most 1024" (withBlabber { retrieval.embedding = embedding // { maxBatch = 1025; }; });
+assert refused "model and revision must not be empty" (withBlabber { retrieval.embedding = embedding // { revision = ""; }; });
+# The pilot's port and the other listeners: a duplicate is refused at evaluation.
+assert refused "ports.blabber must differ from the proxy port of every other enabled listener" (withStack { ports.blabber = 8445; } { });
+assert refused "blabber.port must differ from the backend port of every other enabled service" (withBlabber { port = 47328; });
+# Generated credential paths are judged as well: a stateDirectory with a trailing slash is refused.
+assert refused "blabber.stateDirectory (its credentials/blabber-operator.pbkdf2) must be in normal form" (withStack { stateDirectory = lib.mkForce "/srv/agentic/"; } { });
 # Refusals.
 assert lib.all credentialRefused credentialCases;
 assert refused "blabber.users must not replace the reserved agent/operator" (withBlabber { users.agent = { type = "agent"; tokens.default.tokenHashFile = "/run/secrets/x.sha256"; }; });
@@ -259,6 +339,22 @@ assert lib.all typeRefused [
 # A required value is required: without a database the child does not evaluate.
 assert typeRefused (rendered (evaluate { blabber = { enable = true; package = pkgs.hello; }; }));
 pkgs.runCommandLocal "blabber-hm-server" { nativeBuildInputs = [ pkgs.python3 ]; } ''
+  # The port check before serve: an occupied port is refused with a message that names the pilot; a free one passes.
+  python3 - ${lib.escapeShellArg (units main).ivm-blabber.Service.ExecStartPre} <<'PY'
+  import shlex, socket, subprocess, sys
+  command = shlex.split(sys.argv[1])[:-2]
+  holder = socket.socket()
+  holder.bind(("127.0.0.1", 0))
+  holder.listen()
+  port = holder.getsockname()[1]
+  occupied = subprocess.run(command + ["127.0.0.1", str(port)], capture_output=True, text=True, timeout=30)
+  if occupied.returncode != 1 or "blabber-pilot" not in occupied.stderr or f"127.0.0.1:{port} is already in use" not in occupied.stderr:
+      sys.exit(f"the port check passed an occupied port: {occupied.returncode} {occupied.stderr}")
+  holder.close()
+  free = subprocess.run(command + ["127.0.0.1", str(port)], capture_output=True, text=True, timeout=30)
+  if free.returncode != 0:
+      sys.exit(f"the port check refused a free port: {free.returncode} {free.stderr}")
+  PY
   python3 - ${blabberPackage}/bin/blabber-server ${checked} <<'PY'
   import base64, hashlib, json, os, pathlib, subprocess, sys
 
