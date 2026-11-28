@@ -355,43 +355,55 @@ the JSON of the account routes. It does not own HTTP, cookies, the Host and Orig
 configuration parsing or transactions **[repo]** (`shared/service-auth/README.md:3-13`). Haystack writes that
 part itself: `auth/Auth.scala` (236 lines), `auth/AccountService.scala` (172) and the account half of
 `http/Http.scala` (about 160 of 469) **[repo]**. Blabber needs the same part. By Q204 it comes from the shared
-module, which the account refactor builds (section 4.9). Everything below describes behaviour.
+module, which the account refactor's stages 1 to 3 built (section 4.9).
+
+Built in U8 and merged into `product/blabber` (01:35 UTC, 2026-11-28) without code of Blabber's own for the
+mechanisms: a `DeclarativeAccountService` over the shared tables in Blabber's database, with bearer secrets refused
+as passwords (`BearerSecretPasswords.Refused`), the installation checked by Blabber's rule on declared ids, the
+indexing key `IndexingService.Blabber`, and the account events observed for the live hub
+(`AccountLifecycle.Observed`); callers of `/api/v1/` through the shared `ServiceCallers` **[repo]**
+(`product:blabber/README.md`, "Accounts"). The sections below describe behaviour as built unless they say
+otherwise.
 
 ### 4.2 Configuration
 
 The `auth` block has Haystack's shape and key style **[repo]**
 (`haystack/server/src/main/scala/haystack/auth/Auth.scala:11-24`), without Haystack's `activityProjectId` and
-`rateLimit`, with one member of Blabber's own (`reinstatedIds`), and with the block `administrators` that U3
-built:
+`rateLimit`, with one member of Blabber's own (`reinstatedIds`). Every member is required, `null` where absent,
+and no other member is accepted (recorded with the rulings of set 7: "every configuration member is required").
+The example file's block, as built **[repo]** (`product:blabber/docs/config.example.json`):
 
 ```json
 {
   "auth": {
     "users": [
-      {"id": "alice", "type": "human", "displayName": "Alice", "login": "alice",
-       "passwordHashFile": "/run/secrets/blabber-alice.pbkdf2", "admin": true, "enabled": true,
-       "tokens": [{"id": "workstation", "hashFile": "/run/secrets/blabber-alice-workstation.sha256"}]},
-      {"id": "ci", "type": "agent", "displayName": "CI service", "enabled": true,
-       "tokens": [{"id": "default", "hashFile": "/run/secrets/blabber-ci.sha256"}]}
+      {"id":"operator","type":"human","displayName":"Operator","login":"operator","passwordHashFile":"/var/lib/blabber/credentials/operator.pbkdf2","admin":true,"enabled":true,"tokens":[]},
+      {"id":"ci","type":"agent","displayName":"CI service","login":null,"passwordHashFile":null,"admin":false,"enabled":true,"tokens":[{"id":"default","hashFile":"/var/lib/blabber/credentials/ci.sha256"}]}
     ],
     "reinstatedIds": [],
     "cookieSecure": true,
     "allowedHosts": ["chat.example", "localhost"],
     "allowedOrigins": ["https://chat.example:8448"],
     "insecureHttpOrigins": [],
-    "accounts": {"enabled": false}
+    "accounts": {"enabled": false, "keyFile": null, "signup": {"enabled": false, "requireApproval": true, "maxUsers": 100}, "enrollment": {"enabled": false, "ttlSeconds": 86400}, "issuer": null, "reservedUsernames": []}
   },
-  "administrators": {"othersDirect": true},
   "authReloadMs": 1000,
+  "administrators": {"othersDirect": false},
   "indexing": {"defaultEnabled": true, "allowOptIn": false, "allowOptOut": false}
 }
 ```
 
-As built today the server reads the pilot's `auth.users` block, with configured tokens only, and
-`administrators.othersDirect`, which decides whether an administrator on a browser session may ask for others'
-direct messages; the example file sets it to `false` and the suites test both values **[repo]**
-(`product:blabber/README.md`, "Configuration"). The product's deployment sets it to `true` (Q209, ruling set 3).
-The block above is the target of U8.
+The members that concern accounts **[repo]** (`product:blabber/README.md`, "Configuration"):
+
+| Member | Meaning |
+|---|---|
+| `auth.users[]` | `id` (Blabber's pattern, below), `type` (`human` or `agent`; it decides nothing: the kind of a participant follows the credential), `displayName` (1 to 64 characters), `login` and `passwordHashFile` (both or neither; only for `human`; the shared PBKDF2 form), `admin`, `enabled`, `tokens[{id, hashFile}]` (a hash file holds the SHA-256 hex digest of the token's 43 characters and must be a regular file). At least one user; a user has a token or a login. |
+| `auth.reinstatedIds` | Declared ids that return to the principal they named before (section 4.3). |
+| `auth.cookieSecure`, `allowedHosts`, `allowedOrigins`, `insecureHttpOrigins` | The shared origin policy; on an insecure origin the cookie is `blabber-dev` instead of `__Host-blabber`. |
+| `auth.accounts` | Imperative accounts with every member of the shared settings; with the master switch on, a key file, an issuer and an enabled declared administrator are required. |
+| `authReloadMs` | 100 to 60000: how often the file is read again for its `auth` block; the other members take effect at the next start. |
+| `administrators.othersDirect` | Whether an administrator on a browser session may ask for direct messages between other accounts. `false` in the example; the Home Manager module renders `true` (Q209; section 11.3). |
+| `indexing` | The shared policy of the preferences, read at the start (section 8.2). |
 
 Rules that are Blabber's own:
 
@@ -422,7 +434,10 @@ As Haystack **[repo]** (`haystack/server/src/main/scala/haystack/Main.scala:72-8
    existing imperative account stops the start.
 3. Every `authReloadMs` the configuration and its credential files are read again. A reload that fails is
    published as a failure: every request is refused until the configuration is repaired. This is Haystack's
-   behaviour and I follow it. Manure reads its digest and password-hash files again at each check and reconciles
+   behaviour and Blabber follows it. As built, the refusal is `unavailable` (503) on every route, the log has one
+   line when the outcome changes, and the file is read only when, after its symbolic links, it is a regular file,
+   opened without following a link and read to a bound, so that a FIFO or a device in its place cannot hold the
+   reload **[repo]** (`product:blabber/README.md`, "Accounts", "Start and reload"). Manure reads its digest and password-hash files again at each check and reconciles
    its declared directory in every account transaction; only a change of its list of users needs a restart
    **[survey]** (the account-code survey, which corrected the first version's "Manure and Chronicle need a
    restart"). Chronicle's behaviour was not checked again.
@@ -450,6 +465,9 @@ messages. Blabber closes this with a rule and a check.
   disappears from the configuration.
 - What it cannot detect: an operator who replaces the credentials of a present id with another person's in
   one edit. No mechanism can tell that from a rotation; the rule covers it.
+- Built in U8: the refusal names the error and writes nothing; a reinstatement is logged when it takes effect.
+  The in-memory account store of the tests has no such table, so the rule is shown on PostgreSQL only
+  (`PostgresDeclaredIdsSuite`) **[repo]** (`product:blabber/README.md`, "Accounts", "Tests").
 
 The shared check for imperative creation stays as it is, with Blabber's data columns behind it (section 4.7).
 
@@ -459,31 +477,48 @@ The shared check for imperative creation stays as it is, with Blabber's data col
   time; then the issued tokens (`AccountSql.bearer`) against the merged directory **[repo]**
   (`haystack/server/src/main/scala/haystack/auth/AccountService.scala:54-60`). An issued token works only for
   an enabled account of type `human` **[repo]** (`shared/service-auth/.../Accounts.scala:47,162-166`).
+- **R49. The scheme of the `Authorization` header is case-insensitive** (`bearer`, `Bearer`, `BEARER`), as HTTP
+  defines it and as the server accepted before accounts. The shared module accepts only `Bearer `; Blabber
+  respells the scheme at its own edge (`AccountCallers.schemed`) and leaves authentication to the shared module.
 - **Cookie.** `__Host-blabber` on HTTPS; `blabber-dev` on an origin that the configuration lists as plain
   HTTP. `Path=/; HttpOnly; SameSite=Strict`, 400 days, refreshed on use, as Haystack **[repo]**
   (`haystack/server/src/main/scala/haystack/auth/Auth.scala:159-165`). There is no server-side expiry; logout,
   removal, disabling and a password change end a session **[repo]** (`shared/service-auth/README.md:28-30`).
-- A request with both a bearer token and a session cookie is refused **[repo]** (same file, line 225).
+- **R50. A request that carries two credentials** (a bearer token beside a session cookie of either name, or two
+  `Authorization` headers) **is refused as `unauthorized` (401) without either being evaluated**; it makes no
+  difference whether one of them would have been valid. On the live route the socket is opened and closed with
+  4401. As built, such a request passes the Host and Origin rule first, judged without either credential, and a
+  transport refusal (`forbidden`) is its answer on every route, the live route included (U8's review, finding F02)
+  **[repo]** (`product:blabber/README.md`, "Accounts", "Callers").
 - **A bearer secret is never a password.** `POST /login` refuses, with the same `401` as a wrong password, a
   password that has the form of a token and whose digest is a configured token digest or a live issued token.
   The shared code already keeps the two kinds of secret apart in storage **[repo]**
   (`shared/service-auth/README.md:31-32`); this rule keeps them apart when a deployment has made them equal
   (section 4.10).
 
-Which credential each route accepts is a fixed rule of this design, because it decides the participant kind:
+Which credential each route accepts is a fixed rule of this design, because it decides the participant kind. As
+built in U8 (`http.Admission`) **[repo]** (`product:blabber/README.md`, "API", "Accounts"):
 
-| Routes | Bearer | Cookie |
-|---|---|---|
-| `attach`, `detach` by session key, `post`, `pull` (an agent session acts) | yes | no |
-| `join`, `leave`, `say`, `read-mark`, `archive` (a person acts) | no | yes |
-| `whoami`, `rooms`, `history`, `roster`, `detach` by handle | yes | yes |
-| `search`, `capabilities` | yes (Q208) | yes |
-| `/api/account/v1/*` | no | yes, where the endpoint needs a session (section 4.6) |
-| `GET /api/v1/live` (WebSocket) | no | yes |
+| Route kind | Bearer token | Browser session | `X-Account-Actor` on a browser session | Same-origin proof |
+|---|---|---|---|---|
+| `GET /api/versions`, `GET /api/v1/health` | no credential; Host, Origin and the version header are not judged (R52) | | | |
+| `attach`, `post`, `pull` (an agent session acts) | yes | no | | |
+| `join`, `leave`, `say`, `read-mark` (a person acts) | no | yes | required | every `POST` |
+| `archive` | no | yes, an administrator's | required | yes |
+| `whoami` | yes | yes | not needed | |
+| `rooms`, `capabilities`, `history`, `roster`, `search` | yes (Q208 for search) | yes | required | every `POST` |
+| `detach` | by session key: bearer; by handle: either | by handle | required | yes |
+| `GET /api/v1/live` (WebSocket) | no: `forbidden`, not upgraded | yes | not needed (a browser cannot set it) | exactly one allowed `Origin` |
+| `/api/account/v1/*` | no: `401` | yes, where the endpoint needs a session (section 4.6) | per endpoint (section 4.6) | per endpoint |
 
-A route used with the other kind of credential answers `forbidden`: the caller is authenticated (ruling R9;
-built in U3). A token can therefore never post as a person, and a browser session can never attach an agent
-session. This
+A route used with the other kind of credential answers `forbidden` after authentication ("this operation needs a
+bearer token" or "... a browser session"; ruling R9). A missing or malformed actor is `invalid`; another account's
+actor is `conflict` with the reason `actor-mismatch`. The other refusals come from the shared module: a host that is
+not allowed, two `Host` headers, a disallowed or ambiguous `Origin`, a browser-session write without the proof are
+`forbidden`; an unknown, ended or revoked credential, a disabled account and two credentials (R50) are
+`unauthorized`. The table of every route against every kind of caller (17 kinds of caller, 26 routes, with what a
+refusal wrote) is a case of `AccountsContract` on both stores **[run]** (U8's builder, on `90750027`). A token can
+therefore never post as a person, and a browser session can never attach an agent session. This
 is how "a session is always a participant of kind `agent`" (Q197) holds with shared accounts: the kind follows
 the credential, not the account's type. The accounts survey still lists "kind equals account type" as a
 conflict; that was true of the commit it read and was corrected in commit `7cc2ef84` **[repo]**
@@ -497,6 +532,10 @@ CSRF (cross-site request forgery) is another site making the browser send a requ
   `allowedHosts` **[repo]** (`haystack/server/src/main/scala/haystack/http/Http.scala:54-58`,
   `auth/Auth.scala:178-187`). Consequence for clients: the endpoint that the Pi extension is given must use a
   listed host name.
+- **R52. The routes that need no credential**, `GET /api/versions` and `GET /api/v1/health`, are treated as
+  Haystack treats its own health and discovery routes: served first, without a credential, without the version
+  check and without the Host and Origin rule. As built, every other route needs one allowed `Host` **[repo]**
+  (`product:blabber/README.md`, "API").
 - **Origin.** At most one `Origin`, and it must be in `allowedOrigins`.
 - **Cookie requests that are not `GET`.** They need an allowed `Origin`, or no `Origin` and
   `Sec-Fetch-Site: same-origin` **[repo]** (`auth/Auth.scala:188-191`). In Haystack the caller passes a flag
@@ -510,9 +549,8 @@ CSRF (cross-site request forgery) is another site making the browser send a requ
   So every cookie-authenticated request to `/api/v1/` except `whoami` carries exactly one `X-Account-Actor`,
   with the value that `whoami` returned (`Identity.actor`). The server compares it with the owner of the
   presented session before any effect and before any data is returned. Another owner is `409 conflict` with the
-  reason `actor-mismatch` (ruling R27); a missing or malformed header is `400 invalid`. Nothing on the branch
-  raises `actor-mismatch` yet: the actor check comes with U8 **[repo]** (`product:blabber/README.md`, "For the
-  accounts unit"). On a `GET` the custom header is also what makes the request
+  reason `actor-mismatch` (ruling R27); a missing or malformed header is `400 invalid`. Built in U8 **[repo]**
+  (`product:blabber/README.md`, "Accounts", "Callers"). On a `GET` the custom header is also what makes the request
   impossible for a foreign page: it needs a CORS grant, and the server gives none. Bearer requests do not
   carry the header.
 - **The socket.** Exactly one allowed `Origin` and a browser session; a URL never carries a credential. A
@@ -562,6 +600,21 @@ endpoint does not exist it answers `404` **[repo]** (`shared/service-auth/README
 inside the transaction that makes the change; a missing or malformed one is `400`, another owner `409`
 **[repo]** (`shared/service-auth/README.md:110-112`).
 
+**R51. The account routes under `/api/account` speak the shared account protocol, including its error body**
+(`{error:{code,message}}`); Blabber's `Failure` applies to `/api/v1`. **Every 429 and every 503 of either carries
+`Retry-After`.** As built **[repo]** (`product:blabber/README.md`, "API", "Accounts"):
+
+- **429 on the account plane.** A declared login is guarded per client address by the shared `AttemptLimiter`
+  window (10 a minute; `LoginGuard`). The shared plane adds `Retry-After` only to a reply of its dispatcher, so the
+  guard leaves its wait in an attribute of the request and Blabber wraps the plane's routes to write it on the
+  guard's 429 (whole seconds, rounded up, at least 1). The case runs on a controlled clock in `AccountsContract`.
+- **503 on the account plane.** A 503 that the plane raises outside its dispatcher gets the dispatcher's
+  `Retry-After` too, which the account protocol requires.
+- **429 and 503 on `/api/v1`.** `rate-limited` carries the seconds until a post would be admitted; an outage's or an
+  unserved search mode's 503 names the account protocol's wait, 5 s; search's R44 answer names 1 s (section 8.8).
+- **A bearer secret as a password.** A configured token (also a disabled account's) or a live issued token is
+  verified as a wrong password at sign-in, and is `weak-password` as a new password.
+
 Blabber offers the one scope `api`: an issued token has the whole authority of its account on the bearer
 routes, as in Haystack and Manure **[repo]** (`shared/service-auth/README.md:40`). The dashboard embeds the
 shared account pages (`shared/account-web`): login, sign-up, profile with the indexing preference, password,
@@ -581,9 +634,32 @@ Authority is checked again after every wait, before anything is delivered. The s
   `http/Http.scala:418-450`): the session is checked on every received frame, on every heartbeat (30 s) and
   before every frame that is sent. Logout and a login that replaces the cookie close that session's sockets at
   once (`endSession`). A session that is no longer valid is closed with code 4401. Beyond Haystack: before a
-  room hint is sent, the account's right to read that room is checked again (section 7.2). The live socket is
-  built (U9) and asks the account system through the port `http.LiveSessions`, whose only implementation knows
-  no browser session; U8 implements it **[repo]** (`product:blabber/README.md`, "For the accounts unit").
+  room hint is sent, the account's right to read that room is checked again (section 7.2).
+- **Authority is judged inside the transaction, after its last wait** (U8's review, finding F01; as built). Every
+  protected effect or read of the chat store reads the credential's standing and the account's role on the
+  connection of the transaction that performs it (`Caller.current`, `SqlStanding`), after the last lock the
+  transaction can wait for and before its first write: the rows an operation writes are locked first, then the
+  standing is read. Attach and join lock the caller's own participant; leave the person; detach and archive the
+  participants they end; a pull its session's participant; a read mark and a sight the person; post and say write
+  no row another transaction can hold, so the room's lock is their last wait. A caller revoked or demoted while it
+  waited leaves nothing: no acknowledgement, activity, sight, read mark, leave, archive or moderation. A role is
+  judged before the room's existence: an archive or a removal by an administrator who lost the role is `forbidden`
+  whether or not the room exists **[repo]** (`product:blabber/README.md`, "Accounts", "Callers"). Races of this kind
+  are cases of `PostgresAccountRacesSuite`, behind barriers of the store **[run]** (U8's builder, on `90750027`).
+
+**How an account event reaches the live hub** (as built; `AccountLifecycle.Observed`, after the commit, by
+credential and account id) **[repo]** (`product:blabber/README.md`, "Accounts", "What the hub is told"):
+
+- A session that a sign-out deleted, or that a sign-in, sign-up, redemption or recovery replaced, and a revoked
+  issued token are `credentialEnded`: `LiveHub.endSession` closes that session's sockets with 4401 at once.
+- An account whose rights changed (sessions or tokens revoked in bulk; disabled, enabled or activated; its password
+  or role changed; its declared entry, administrator flag or configured tokens changed or removed by a reload; the
+  master switch) is `accountChanged`: `LiveHub.accountChanged` makes its sockets check their standing now, so a
+  disabled account's sockets close with 4401 and a demoted administrator's sockets send `rooms` and no hint of a
+  room it no longer reads.
+- A configured token holds no socket (the socket is for browser sessions); a pull waiting on an ended or removed
+  token is answered 401 at its next wake or its deadline, without a message. Nothing expires on the server:
+  sessions and tokens end by these events only.
 
 | Event | Agent sessions of the account | Browser tabs of the account | Participants |
 |---|---|---|---|
@@ -625,17 +701,20 @@ section 5.6), which the dashboard sends only while an explicit switch is on (sec
   (`product:blabber/README.md`, "API").
 - The flag is read for the request, in the transaction that uses it. It is never cached in the session.
 
-The shared code computes the effective administrator flag only inside its own account operations; there is
-no public function for it **[repo]** (`shared/service-auth/.../ImperativeAccounts.scala:25,313-324`). Blabber needs
-one with the same rule; it is on the list of the refactor's stage 3 (section 4.9).
+The shared code computed the effective administrator flag only inside its own account operations; revision 2 found
+no public function for it **[repo]** (`shared/service-auth/.../ImperativeAccounts.scala:25,313-324` on `feab9a9b`).
+Stage 3 of the refactor added the reads Blabber uses: callers are taken with `CallerReads.WithAdministrator`, and
+inside a chat transaction the role is read on that transaction's connection from the module's connection-level
+reads (`ImperativeAccountSql.directory` and `administrator`), because the module takes that decision only in a
+transaction of its own **[repo]** (`product:blabber/README.md`, "Accounts", "Callers").
 
 What an administrator may then read and do is section 5.6.
 
 ### 4.9 Where the HTTP part comes from (Q204)
 
 Decided: a shared module, with the duplication across Haystack, Manure and Chronicle removed (Q204). The record of
-the work is `refactor:docs/drafts/20261127-1800-account-http-deduplication.md` **[repo]**; this section summarises
-it.
+the work is `docs/drafts/20261127-1800-account-http-deduplication.md` (on `main` since stage 1) **[repo]**; this
+section summarises it.
 
 **What was found.** `shared/service-auth` already held about half of the account plane: the HTTP-neutral
 dispatcher of every account route except five (login with imperative accounts off, logout, the account read,
@@ -652,23 +731,23 @@ Chronicle keeps its own tables **[repo]** (the record, "The three questions").
 verified and reviewed (Q216); the product branch gets them through `main`.
 
 1. Haystack's transport rules, configured tokens, declared-user validation and imperative settings move into
-   `ponygirls.auth.boundary`. Built and reviewed. `scripts/verify all` passed on the landing tree `17988993`
-   (rebased onto `main` at `69c11d37`): 8 members built, 36 reused **[run]** (the orchestrator's verification of
-   record). Its landing waits for Q220, because an earlier run of the same stage, the builder's on `f9b001db`
-   (then on `main` at `5de29990`), failed in a timing-sensitive test of Manure under heavy load; the landing tree's
-   run built that same derivation and passed (section 14).
-2. Haystack's account service and the five account routes move into the shared module. Built, reviewed and fixed
-   (`refactor:` `58c40b55`; Haystack's JVM suites 765 cases and `serviceAuth` 205, none skipped **[run]** (the
-   builder's inner loop on `58c40b55`)). `scripts/verify all` passed on the landing tree `40ef1386` (`main` with
-   stages 1 and 2): 14 members built, 30 reused **[run]** (the orchestrator's verification of record). Its
-   landing is held with stage 1's for Q220.
-3. The parameters Blabber needs. Started at 19:02 by the log; nothing of it is on a branch yet. The list it starts
-   from: a cookie-only credential kind; an actor helper for domain routes; refusing a token secret as a password;
-   an install hook for retained declared ids (section 4.3); Blabber's indexing service key; the read of the
-   administrator flag (section 4.8); a shared form of Haystack's credential pipeline for domain routes **[repo]**
-   (the record, "What stages 3 to 5 still need").
-4. Manure adopts the shared code.
-5. Chronicle adopts the pipeline only; its store, typed scopes and static tokens stay.
+   `ponygirls.auth.boundary`. `scripts/verify all` passed on the landing tree `17988993` (8 members built, 36
+   reused) **[run]** (the orchestrator's verification of record); an earlier run of the same stage, the builder's
+   on `f9b001db`, had failed in a timing-sensitive test of Manure under heavy load (section 14). Landed on `main`
+   at 19:33 UTC on 2026-11-27, after Q220 was answered.
+2. Haystack's account service and the five account routes move into the shared module. `scripts/verify all`
+   passed on the landing tree `40ef1386` (14 members built, 30 reused) **[run]** (the orchestrator's verification
+   of record). Landed with stage 1.
+3. The parameters Blabber needs: a cookie-only credential kind; an actor helper for domain routes; refusing a
+   token secret as a password; an install hook for declared ids (section 4.3); Blabber's indexing service key; the
+   reads of the administrator flag (section 4.8); a shared form of Haystack's credential pipeline for domain routes
+   (`ServiceCallers`). Landed on `main` as `3a73d7c5` at 22:16 UTC on 2026-11-27, after `scripts/verify all` on that
+   tree (4 members built, 40 reused) **[run]** (the orchestrator's landing run), and merged into `product/blabber`
+   with `f9029dd4`.
+4. Manure adopts the shared code. Started at 14:05 UTC on 2026-11-28 on `refactor/account-http-stage4`; it lists
+   every public signature of the shared module it changes, because Blabber constructs those types and must be
+   adapted at the next merge of `main` into the product branch.
+5. Chronicle adopts the pipeline only; its store, typed scopes and static tokens stay. Not started.
 
 Stages 4 and 5 are not on Blabber's path. **Stop rule, every stage:** the stage stops and nothing of it lands if
 an existing test file needs any edit beyond an import line, if the expected counts of Haystack's
@@ -679,10 +758,12 @@ changes **[repo]** (the record).
 password-login attempts in all three services; Haystack's strict reader for token-digest files; the `__Host-`
 prefix for Chronicle's session cookie, which logs every Chronicle user out once. Not started. Stage 2 made the
 login admission an explicit parameter, where the first fix plugs in **[repo]** (the record, "Review round of
-stage 2"). Blabber uses the strict variant of each from the start, and refuses a request that carries both a
-bearer token and a cookie.
+stage 2"). Revision 2 required Blabber to use the strict variant of each from the start. As built: a login guard
+per client address (section 4.6), the `__Host-` cookie on HTTPS, and the refusal of a request that carries two
+credentials (R50). Open: whether Blabber's reader of token-digest files is strict in the sense of the second fix
+(the README states only that a hash file must be a regular file) was not checked for this revision.
 
-**Blabber's part** is stage 3 and unit U8 (section 13). The first version's unit U6 is stages 1 to 3 of this
+**Blabber's part** was stage 3 and unit U8 (section 13). The first version's unit U6 is stages 1 to 3 of this
 refactor.
 
 ### 4.10 How an agent session gets its token, and the operator's credentials
@@ -720,24 +801,49 @@ For Blabber:
   from a token. The operator's agent sessions, if wanted, use tokens issued in the dashboard, like anybody's.
 - **`agent`** exists only when `agentTokenFile` is set. It is then a service account of type `agent` (Q197: "a
   service account that belongs to no person") with that one configured token and no login. Without the option
-  no such account is rendered, and the helper provisions the operator's files all the same; today it provisions
-  them only for a service that has an agent token **[repo]** (`agentic-services-credentials.py:106-108`).
+  no such account is rendered, and Blabber's own setup helper provisions the operator's files all the same
+  (section 11.3). Built in U10 as described here **[repo]** (`product:blabber/README.md`, "Deployment",
+  "Accounts the module adds").
 - **The login rule of section 4.4** holds for every account, so a deployment that has made a password equal to
   a token by hand still cannot log in with it.
-- **Acceptance** (in the check `blabber-native`, section 11.6): for an account that has a configured token and
-  a password, `POST /login` with the raw token as the password is `401`; a request to an account route with
-  the token in `Authorization` is `401`; the same holds for an issued token.
+- **Acceptance.** In `blabber-native`: a person's password sign-in on the account plane, the person's configured
+  token as a password refused as a wrong password is, and a bearer token on the account plane `unauthorized`; the
+  check passed with 7 cases in the orchestrator's verification of record on `25b2e889` **[run]** (the rerun of 07:36
+  UTC on 2026-11-28). A live issued token refused as a password (at sign-in, sign-up and a password change) is a
+  case of the JVM suites (`AccountsContract`) only **[repo]** (`product:blabber/README.md`, "Tests").
 
 People use their own accounts: a shared `agent` account would give every user's sessions the same owner, and
 attribution would be lost.
+
+### 4.11 What Blabber inherits from the shared module, and the limits it states
+
+As built in U8 **[repo]** (`product:blabber/README.md`, "Accounts"; `u8-final-1.md` to `-3.md` in the
+orchestrator's records):
+
+| Inherited behaviour | What Blabber does with it |
+|---|---|
+| The account plane's error body is the shared protocol's `{error:{code,message}}`, not `Failure` | Kept (R51); a client tells the two planes apart by path. |
+| With imperative accounts on, the shared protocol tells that an account exists in two ways its README documents ("Enumeration posture"): a locked account answers sign-in and recovery `429` until its lock lapses where an unknown name answers `401`, and sign-up answers a taken name `username-unavailable` (409) | Inherited and documented, not changed (U8's review, finding F06). Imperative accounts are off by default. |
+| The module accepts only the scheme spelling `Bearer ` | Blabber respells the scheme at its edge (R49). |
+| The module refuses a token beside a cookie before it validates `Host` and `Origin` | Blabber judges such a request again without either credential, so a transport refusal is its answer (R50; finding F02). |
+| The plane adds `Retry-After` only to its dispatcher's replies | Blabber writes it on the login guard's 429 and on the plane's other 503s (R51; section 4.6). |
+| The module takes the caller's decision only in a transaction of its own | Blabber composes the same decision from the module's connection-level reads inside each chat transaction (section 4.7). |
+
+**The two stated limits of the per-account indexing switch** in the shared retrieval library, which Blabber does
+not work around (recorded with the rulings of set 7, "Shared-library follow-ups"; section 8.8):
+
+1. A request to the embedding endpoint whose grant committed before an account opted out can still be sent after
+   the opt-out. The library's grant is its admission boundary; the endpoint's answer is then not accepted.
+2. A `retrieval.batchSize` changed while a job is paused makes its resume send a partly accepted batch again
+   whole: the worker reuses accepted vectors only for a batch range that was accepted entirely.
 
 ## 5. People in rooms
 
 ### 5.1 The participant of kind `human`
 
-The server side of this section is built (U3, with presence from U9); browser sessions come with U8, so over HTTP
-only the server's own suites, with a test stand-in for browser sessions, exercise it today **[repo]**
-(`product:blabber/README.md`, "Tests").
+The server side of this section is built (U3, with presence from U9 and browser sessions from U8); the HTTP suites
+run its routes with people signed in on the account plane **[repo]** (`product:blabber/README.md`, "Tests"). No page
+of the dashboard joins, posts or leaves yet: that is U16.
 
 - **One per account and room.** A person has at most one participant of kind `human` in a room. Its handle is
   `owner/human`: the nick `human` is fixed and reserved, and `attach` refuses it. Every tab and every device of
@@ -916,7 +1022,7 @@ returned to an administrator, so a switch in the dashboard that is off cannot be
 The readability of the room is decided first: a caller who may not read the room gets `not-found`, whatever it
 asks. A caller who may read it but is not an administrator on a browser session, or a service whose setting
 `administrators.othersDirect` is false, gets `forbidden` for `true` (ruling R8). Built for `history` in U3
-**[repo]** (`product:blabber/README.md`, "History"); search comes with U13.
+**[repo]** (`product:blabber/README.md`, "History"); for search in U13 (section 8.3).
 
 Further rules of an administrator:
 
@@ -944,7 +1050,10 @@ non-party's side.
 
 ### 6.1 The version as built
 
-Appendix A holds the complete model text of `blabber.api` 0.2.0 as it is on `product/blabber` at `2c444ad4`.
+Appendix A holds the complete model text of `blabber.api` 0.2.0 as it is on `product/blabber` at `83434bc5`. Since
+`2c444ad4` only comments changed: the rulings R37 to R53 were written into them by U13 and U8; no type, member or
+value changed (`git diff 2c444ad4 83434bc5 -- blabber/models/current.baboon`: 70 lines added, 4 removed, all of
+them comments).
 Bodies stay the generated DTOs as JSON; a request must be the exact encoding of its DTO: every member present, no
 other member, no member name twice (ruling R23) **[repo]** (`product:blabber/models/current.baboon`, header
 comment). U1 compiled the first version's appendix unchanged with Baboon 0.0.200 (43 types) **[run]** (U1's builder, on
@@ -1001,9 +1110,11 @@ of `LiveFrame`, which reached `product/blabber` at `2c444ad4`.
 Since then a change of the model, of its members and values or of the rules in its comments needs a ruling of the
 contract's owner **[repo]** (`product:blabber/README.md`, "Contract status").
 
-**The rulings.** R1 to R36 were issued on 2026-11-27 in five sets (`contract-rulings-1.md` to `-5.md` in the
-orchestrator's working directory). They bind the server, the in-memory service of the client suite, the suite and
-the clients. Where each now lives:
+**The rulings.** R1 to R36 were issued on 2026-11-27 in five sets, R37 to R48 (search) in set 6 at 20:10 UTC
+the same day with an amendment at 21:34 UTC, and R49 to R53 (accounts and the live socket) in set 7 at 00:10 UTC on
+2026-11-28 (`contract-rulings-1.md` to `-7.md` in the orchestrator's working directory; where a file and the model's
+comments differ, the comments are the reference). They bind the server, the in-memory service of the client suite,
+the suite and the clients; none of sets 5 to 7 changed a type. Where each now lives:
 
 | Rulings | Subject | Where |
 |---|---|---|
@@ -1012,7 +1123,7 @@ the clients. Where each now lives:
 | R3, R19, R20 | a topic set by attach or join | `AttachRequest`, `JoinRequest`, `SystemEvent` |
 | R5, R22, R31 | presence and the absence sweep | `Presence` |
 | R6 | the roster lists those that left | `RosterRequest` |
-| R7 | the details of search: left to the search unit (U13) | not yet ruled |
+| R7 | the details of search: left to the search unit (U13) | settled by R37 to R48 |
 | R8, R9, R15, R18, R36 | precedence of refusals and the failure codes | `Failure`, `PostRequest`, `AttachRequest` |
 | R10, R16, R21, R23 | the version header, timestamps, exact encoding | the model's header comment |
 | R11 | an archive with the room's own value; a token detaching its account's person | `ArchiveRequest`, `DetachRequest`. Its third point, the outlook `IdleNoWake` before a session's first pull, was replaced by R25 (`Unknown`). |
@@ -1021,6 +1132,10 @@ the clients. Where each now lives:
 | R24 to R30 | the freeze: activity, outlook, limits, reasons, syntax, `rate-limited`, close codes | `Activity`, `Outlook`, `Limits`, `Failure`, the header comment, `LiveFrame` |
 | R32, R33 | leaving, removal and archiving do not end reading; a request to the live route that is not an upgrade is `invalid` | `RoomEntry`; `product:blabber/README.md`, "The live socket" |
 | R35 | the order of the refusals of attach and join | `AttachRequest`, `JoinRequest` |
+| R37 to R48 | search: blank query, order of refusals, empty scope, archived rooms, the room limit, count scope, paging, the retry answer, retention, sender, scores, the indexing preference | `SearchRequest`, `SearchHit`, `SearchResult`, `Failure`; section 8.8 |
+| R49, R50, R52 | the scheme's case; two credentials; the routes without a credential | the model's header comment; sections 4.4, 4.5 |
+| R51 | the account plane's error body; `Retry-After` on every 429 and 503 | the header comment, `Failure`; section 4.6 |
+| R53 | the live socket's behaviour as built and reviewed, where the comments were silent | `LiveFrame`; section 7.2 |
 
 ### 6.3 One version: 0.2.0
 
@@ -1089,10 +1204,8 @@ A Pi session that was saved as enabled against the pilot needs `/blabber enable`
 Every cookie-authenticated request to `/api/v1/` except `whoami` and the socket carries the actor header
 (section 4.5).
 
-**As built on `product/blabber`** **[repo]** (`product:blabber/README.md`, "API"): every route of the table
-except `search`, `capabilities`, `/api/account/v1/*` and the web root, which answer `not-found` until U13, U8 and
-U15 build them. Until U8 the only callers over HTTP are the configured bearer tokens; the routes of a person and
-of an administrator answer `forbidden` to them, and so does the live socket.
+**As built on `product/blabber`** **[repo]** (`product:blabber/README.md`, "API"): every route of the table except
+the web root, which comes with U15 (`u15p:`). Section 4.4 has the credentials per route as built.
 
 Failures are a status with `Failure{code, message, reason}`: the pilot's codes **[repo]**
 (`pilot:blabber/README.md`, "API"), `version-mismatch` (400), and the reasons of ruling R27. `rate-limited` may
@@ -1101,20 +1214,39 @@ answer any route, always with `Retry-After`; this server limits only `post` and 
 credential id of a request that succeeded. A credential id is now also `issued-<uuid>` or `session-<uuid>`; the pilot's pattern
 for token ids must not be applied to it **[survey]**.
 
-**The static web root.** The server serves the dashboard from a configured `webRoot`, as Haystack does: a
-regular file whose real path stays inside the root, `index.html` for `/`, no fallback for unknown paths
-**[repo]** (`haystack/server/src/main/scala/haystack/http/Http.scala:343-355`). In the Home Manager deployment
-the proxy serves these files itself and passes only `/api/` to the server **[repo]**
-(`nix/hm/agentic-services-server.nix:245-248`). The security headers of the page (content security policy,
-`nosniff`, no framing, no referrer) are therefore set in both places, and U15's exit check must assert them
-through the proxy. The
-dashboard survey looked only at the server's static route.
+**The static web root.** Built on `product/blabber-u15p`, not merged **[repo]** (`u15p:blabber/README.md`, "Web
+root"). The server serves the dashboard from the required member `webRoot` (an absolute directory, or `null` for a
+server without a page) out of a snapshot that `serve` and `check-config` load once at start into memory; no request
+touches the file system (rule 9.18 has the loading rules, the limits and the residual of Q233). A `GET` outside
+`/api/` names a snapshot file exactly by its decoded segments, `/` names `index.html`; an empty or dot segment, an
+encoded separator or a trailing slash names nothing; anything else is `not-found`, with no fallback to the index.
+The Host and Origin rule of section 4.5 applies to page files (unlike Haystack, which serves its page without a
+Host check; a ruling of the orchestrator for U15). Every file and every refusal of the page route carries the
+page's headers: a content security policy (`default-src 'self'` and `frame-ancestors 'none'` among its
+directives), `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`, `Referrer-Policy: no-referrer`. Hashed
+build files are cached for a year as immutable with a content `ETag` (a weak `If-None-Match` gives 304); every other
+file is `no-store`.
+
+Revision 2 said that the module's proxy serves these files itself and passes only `/api/` to the server, as for
+Haystack. As built, the module's listener passes `/` to the server too (section 11.3), so the server alone sets the
+page's headers; the check `blabber-proxy` asserts that the listener passes them unchanged. This is a difference from
+the precedent, which the orchestrator will tell the owner (`RESUME.md`, 14:05 UTC).
 
 ### 7.2 The live protocol
 
-Built in U9 and merged into `product/blabber` at `2c444ad4` **[repo]** (`product:blabber/README.md`, "The live
-socket"). Until U8 no browser can open it: every caller holds a bearer token, which it refuses. The bullets say
-what the socket does; the README has the details.
+Built in U9, merged into `product/blabber` at `2c444ad4`, and joined to browser sessions by U8 **[repo]**
+(`product:blabber/README.md`, "The live socket"). The bullets say what the socket does; the model's comment of
+`LiveFrame` and the README have the details.
+
+**R53. Where the contract's comments were silent about the live socket and the server made a choice, the server's
+behaviour as built and reviewed is the rule**, unless it contradicts R49 to R52. U8 wrote each such choice into the
+model's comment of `LiveFrame` (appendix A): nothing is sent on connecting; a socket owes a close, then control
+frames, then `rooms`, then pending rooms by room id; a room hint carries the head when it is written, one hint per
+room per send, without a deadline; a written sight of a person and a withdrawal are commits of the room; an
+administrator's sockets are offered every room's commits and get `rooms` whenever the set of readable rooms changes
+(any new room); an account change sends `rooms` or closes with 4401; the client's close is answered with 1000; a
+text frame beyond the frame limit ends the connection without a close frame; the heartbeat's first ping comes one
+heartbeat after the open with an 8-byte payload.
 
 - **Hints only.** A frame says that something changed, never what. The browser then reads through the ordinary
   authorised routes. Correctness does not depend on a frame arriving.
@@ -1163,19 +1295,22 @@ what the socket does; the README has the details.
   peer closed; 1001 the server's heartbeat was not answered; 1003 a frame that is not text; 1007 a text frame that
   is not a valid ping; 1009 a fragmented message; 1013 too many sockets, too many frames waiting, or an outage:
   retry later.
-- **The seam for accounts.** The socket asks the account system through the port `http.LiveSessions`: whether
-  the `Origin` of an upgrade is the service's own, and the standing of a browser session (live or not, an
-  administrator or not). Its only implementation today admits no origin and knows no session. U8 implements it,
-  and calls `LiveHub.endSession` after a logout, a replacing login or a revocation, and `LiveHub.accountChanged`
-  after a change of an account's role, enabled state or display name **[repo]** (`product:blabber/README.md`,
-  "For the accounts unit").
+- **Accounts.** The upgrade takes its caller through the shared `ServiceCallers` like every route (section 4.4);
+  the standing is checked again through the shared `recheck` on every received frame, on every heartbeat and
+  before every frame sent but a close; the account events reach the hub as section 4.7 says. The read of the rooms
+  judges the session in its own transaction: a session that ended since the socket's check closes it with 4401,
+  and an ended session's close replaces any other close not yet written (U8's review, finding F05). An
+  authenticated upgrade's 101 renews the session's cookie; a refused or signed-out one sets none **[repo]**
+  (`product:blabber/README.md`, "The live socket", "Accounts").
 - **One replica.** The hub is process-local, like the pilot's room signals. A second replica would need a
   shared signal; that is not in this step.
-- **Tests.** The server's suites on the merged tree: 545 cases, 163 of them on PostgreSQL, run by the merging
-  agent in its inner loop **[run]** (a builder's run on `2c444ad4`; the log, 19:05). As Nix checks on this tree, `blabber-jvm` and
-  `blabber-native` have not run yet; the verification of record is queued (section 13). The upgrade runs on the
-  JVM in tests, through a test stand-in for browser sessions; on the native executable only the refusal of a
-  bearer caller is shown **[repo]** (`product:blabber/README.md`, "Disconnects").
+- **Tests.** The hub's visibility cases (`LiveContract`) run against both stores, the socket's protocol
+  (`LiveSuite`) behind the Ember listener with real sessions; `blabber-jvm` passed with 651 cases (231 on
+  PostgreSQL) in the orchestrator's verification of record on `25b2e889` and is reused on identical inputs since
+  **[run]**. The live cases of the client contract suite run in memory, behind the bridge and against a throwaway
+  JVM server (U9b, U8). On the native executable only the refusal of a bearer caller's upgrade is shown
+  **[repo]** (`product:blabber/README.md`, "Disconnects", "Tests"); an upgrade with a browser session on the native
+  executable is not covered by any check yet (section 14, item 1).
 
 ```mermaid
 sequenceDiagram
@@ -1201,7 +1336,7 @@ sequenceDiagram
 | Order | `post` locks the room row and takes `last_seq + 1` in the storing transaction **[repo]** (`pilot:blabber/README.md`, "Order") | `say`, and the System messages of topic, archive and unarchive, use the same path. |
 | Idempotent post | the same sender and `requestId` replay the stored result **[repo]** (`pilot:.../ChatService.scala:158-159`), but only for a sender that is still active (line 155) | The lookup comes first and covers a sender that has left or whose room is archived (section 5.5). `say` the same, keyed by the person's participant. |
 | Visibility | one statement decides membership and reads the messages **[repo]** (`pilot:.../PostgresChatStore.scala:182-195`) | The matrix of section 5.6, evaluated the same way for `history` in both directions, the unread counts, the hits of search and the hint check. |
-| Long poll | arm, read, wait; read once more at the deadline **[repo]** (`pilot:.../ChatService.scala:203-221`) | Unchanged. The acknowledgement belongs to the state that produced the answer (ruling R17); the activity a pull reports is recorded once, when the server admits it (R34). The authority checks of section 4.7 come with U8. People do not long-poll. |
+| Long poll | arm, read, wait; read once more at the deadline **[repo]** (`pilot:.../ChatService.scala:203-221`) | Unchanged. The acknowledgement belongs to the state that produced the answer (ruling R17); the activity a pull reports is recorded once, when the server admits it (R34). The authority checks of section 4.7 are built (U8). People do not long-poll. |
 | At least once | the session owns its cursor in its journal | Unchanged. The browser's cursor is in memory; a reload starts from the newest page. |
 | Signals are an optimisation | a client catches up from the store by its cursor | The same sentence holds for live frames. |
 
@@ -1258,7 +1393,7 @@ Changes to Blabber's own tables, as built **[repo]** (`product:blabber/migration
   the topic with its id, handle and kind; absent exactly for `Archived` and `Unarchived`, which no participant of
   the room causes. `sender_owner` is never null: it is the account that posted or caused the message. The agent
   columns are present exactly when `sender_kind` is `agent`.
-- `declared_ids` (section 4.3); it exists and nothing uses it yet.
+- `declared_ids` (section 4.3), used by U8's installation of the declared directory.
 
 **System messages.** Their invariants, in storage and on the wire:
 
@@ -1300,12 +1435,13 @@ nothing else; so is an archive call that found the room as requested and changed
   sweeper, measured as section 5.1 says (ruling R22). A session that comes back attaches again, as after a
   detach.
 - New, built: the live socket's limits (section 7.2).
-- New: search page limit 50; query text at most 2,048 UTF-16 units, the adapter's own bound **[repo]**
-  (`shared/retrieval-postgres/.../PostgresRetrieval.scala:293`); at most 512 rooms in the scope of one search.
+- New, built (U13): search page limit 50; query text at most 2,048 UTF-16 units, the adapter's own bound **[repo]**
+  (`shared/retrieval-postgres/.../PostgresRetrieval.scala:293`); at most 512 rooms in the scope of one search; an
+  offset below the mode's ranking window (section 8.8).
 - New, built: the unread counts of the room list stop counting at 1,000.
-- Attempt limits of login, signup and recovery are the shared ones, in memory, with the per-client limit on
-  password logins that the fix of Q214 adds **[repo]**
-  (`shared/service-auth/README.md:148-161`). The proxy passes the client address in `X-Forwarded-For`
+- Attempt limits of login, signup and recovery are the shared ones, in memory **[repo]**
+  (`shared/service-auth/README.md:148-161`); a declared login is guarded per client address by the shared
+  `AttemptLimiter`, 10 a minute (section 4.6). The proxy passes the client address in `X-Forwarded-For`
   **[repo]** (`nix/hm/agentic-services-server.nix:208`); the server trusts that header from a loopback peer
   only, as Haystack does **[repo]** (`haystack/.../http/Http.scala:160-161`).
 
