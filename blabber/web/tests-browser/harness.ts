@@ -17,6 +17,7 @@ import { chromium, type Browser, type BrowserContext, type Page } from "playwrig
 import { AgentInfo } from "@ponygirls/blabber-api/blabber/api/AgentInfo.js";
 import { Accept } from "@ponygirls/blabber-api/blabber/api/Accept.js";
 import type { Activity } from "@ponygirls/blabber-api/blabber/api/Activity.js";
+import { ArchiveRequest } from "@ponygirls/blabber-api/blabber/api/ArchiveRequest.js";
 import { AttachRequest } from "@ponygirls/blabber-api/blabber/api/AttachRequest.js";
 import { DetachRequest } from "@ponygirls/blabber-api/blabber/api/DetachRequest.js";
 import { JoinRequest } from "@ponygirls/blabber-api/blabber/api/JoinRequest.js";
@@ -28,6 +29,7 @@ import { openHttpBridge, type HttpBridge } from "../../contract-suite/src/memory
 import { ManualScheduler, TEST_EPOCH_MS } from "../../contract-suite/src/memory/clock.ts";
 import { actorOf, type MemoryBlabber } from "../../contract-suite/src/memory/service.ts";
 import { contractService, memoryProfile } from "../../contract-suite/src/memory/world.ts";
+import { FrameReader, OPCODE } from "../../contract-suite/src/websocket.ts";
 
 /** The page's policy and headers, as `blabber.http.WebRoot` sends them (asserted against the server in its own suite). */
 export const PAGE_POLICY = "default-src 'self'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src 'self'; font-src 'self'; " +
@@ -40,6 +42,8 @@ const TYPES: Readonly<Record<string, string>> = {
 };
 const COOKIE = "blabber-dev";
 const MINUTE_MS = 60_000;
+/** Event-loop turns a heartbeat's answer may take to cross the loopback before a case fails. */
+const TURN_LIMIT = 100_000;
 /** The invented password of every person of the world. */
 export const PASSWORD = "synthetic password, not a secret";
 export const EPOCH = TEST_EPOCH_MS;
@@ -67,8 +71,11 @@ export interface World {
   context(options?: { width?: number; height?: number; colorScheme?: "light" | "dark" }): Promise<{ context: BrowserContext; page: Page; errors: string[] }>;
   /** Signs `account` in the context as the account plane would: its cookie is the new session. */
   signIn(context: BrowserContext, account: string): Promise<string>;
-  join(account: string, room: string, session?: string): Promise<void>;
-  say(account: string, room: string, body: string, to?: string[]): Promise<number>;
+  /** The person of `account` joins (`topic` sets the room's topic, `about` is shown in the roster). */
+  join(account: string, room: string, options?: { topic?: string; about?: string }): Promise<void>;
+  say(account: string, room: string, body: string, to?: string[], replyTo?: number): Promise<number>;
+  /** The administrator archives or reopens the room. */
+  archive(room: string, archived: boolean): Promise<void>;
   agent(account: string, nick: string, room: string, options?: { accept?: Accept; about?: string; harness?: string }): Promise<Agent>;
   /** Moves the service's clock and the page's together, in steps no longer than the server's heartbeat. */
   advance(page: Page, ms: number): Promise<void>;
@@ -144,18 +151,35 @@ function forward(bridge: HttpBridge, request: IncomingMessage, response: ServerR
   request.pipe(outgoing);
 }
 
-/** The socket's upgrade, passed byte for byte to the bridge (Host and Origin as the browser sent them). */
-function forwardUpgrade(bridge: HttpBridge, request: IncomingMessage, socket: Duplex, head: Buffer): void {
+/** The server's control pings on one socket and the browser's pongs to them, counted as they pass the page's origin. */
+interface Heartbeats { pings: number; pongs: number; ended: boolean }
+
+/** The socket's upgrade, passed byte for byte to the bridge (Host and Origin as the browser sent them); the control
+ * frames are counted on the way, so that a case can let every heartbeat be answered before the service's clock moves on. */
+function forwardUpgrade(bridge: HttpBridge, request: IncomingMessage, socket: Duplex, head: Buffer, beats: Heartbeats): void {
   const target = new URL(bridge.origin);
+  const fromServer = new FrameReader(Number.MAX_SAFE_INTEGER), fromBrowser = new FrameReader(Number.MAX_SAFE_INTEGER);
+  let response = Buffer.alloc(0), switched = false;
   const upstream: Socket = connect(Number(target.port), target.hostname, () => {
     const lines = [`${request.method} ${request.url} HTTP/1.1`];
     for (let index = 0; index < request.rawHeaders.length; index += 2) lines.push(`${request.rawHeaders[index]}: ${request.rawHeaders[index + 1]}`);
     upstream.write(lines.join("\r\n") + "\r\n\r\n");
-    if (head.length > 0) upstream.write(head);
-    upstream.pipe(socket);
-    socket.pipe(upstream);
+    if (head.length > 0) { fromBrowser.push(head).forEach(count); upstream.write(head); }
+    upstream.on("data", (chunk: Buffer) => {
+      socket.write(chunk);
+      if (switched) { fromServer.push(chunk).forEach(count); return; }
+      response = Buffer.concat([response, chunk]);
+      const end = response.indexOf("\r\n\r\n");
+      if (end >= 0) { switched = true; fromServer.push(response.subarray(end + 4)).forEach(count); }
+    });
+    socket.on("data", (chunk: Buffer) => { fromBrowser.push(chunk).forEach(count); upstream.write(chunk); });
   });
-  const end = () => { upstream.destroy(); socket.destroy(); };
+  function count(read: ReturnType<FrameReader["push"]>[number]): void {
+    if (read.kind !== "frame") return;
+    if (read.frame.opcode === OPCODE.ping) beats.pings++;
+    if (read.frame.opcode === OPCODE.pong) beats.pongs++;
+  }
+  const end = () => { beats.ended = true; upstream.destroy(); socket.destroy(); };
   upstream.on("error", end); upstream.on("close", end);
   socket.on("error", end); socket.on("close", end);
 }
@@ -172,6 +196,7 @@ export async function openWorld(): Promise<World> {
   let bridge: HttpBridge | null = null;
   const requests: string[] = [];
   const state = { liveDown: false };
+  const beats: Heartbeats[] = [];
   const server: Server = createServer((request, response) => {
     const path = (request.url ?? "/").split("?")[0]!;
     if (path.startsWith("/api/account/v1")) { account(service, sessions, request, response, path.slice("/api/account/v1".length)).catch(() => response.destroy()); return; }
@@ -182,7 +207,9 @@ export async function openWorld(): Promise<World> {
   server.on("upgrade", (request, socket, head) => {
     if (state.liveDown) { socket.destroy(); return; }
     requests.push((request.url ?? "").split("?")[0]!);
-    forwardUpgrade(bridge!, request, socket, head);
+    const counted: Heartbeats = { pings: 0, pongs: 0, ended: false };
+    beats.push(counted);
+    forwardUpgrade(bridge!, request, socket, head, counted);
   });
   await new Promise<void>((done) => server.listen(0, "127.0.0.1", done));
   const origin = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
@@ -194,6 +221,18 @@ export async function openWorld(): Promise<World> {
   const person = (accountId: string) => { if (!people.has(accountId)) { const session = service.signIn(accountId, undefined); sessions.set(session, accountId); people.set(accountId, session); } return people.get(accountId)!; };
   let requestIds = 0;
   const signal = () => new AbortController().signal;
+  /** Moves the service's clock in steps of half its heartbeat; after each, every open socket answers the pings it got
+   * before the clock moves on (the browser answers them itself; this waits for the bytes, never for time). */
+  const serviceAdvance = async (ms: number): Promise<void> => {
+    const step = PRODUCTION_LIMITS.live.heartbeatMs / 2;
+    for (let left = ms; left > 0; left -= step) {
+      await scheduler.advance(Math.min(step, left));
+      for (let turn = 0; beats.some((socket) => !socket.ended && socket.pongs < socket.pings); turn++) {
+        if (turn > TURN_LIMIT) throw new Error("a heartbeat of the server was not answered");
+        await new Promise((resolve) => setImmediate(resolve));
+      }
+    }
+  };
   const world: World = {
     scheduler, service, bridge, origin, requests, browser,
     get liveDown() { return state.liveDown; },
@@ -217,13 +256,17 @@ export async function openWorld(): Promise<World> {
       await context.addCookies([{ name: COOKIE, value: session, domain: "127.0.0.1", path: "/", httpOnly: true, sameSite: "Strict" }]);
       return session;
     },
-    async join(accountId, room, session) {
-      const cookie = session ?? person(accountId);
-      await service.personClient(() => cookie, actorOf(accountId)).join(new JoinRequest(room, "", undefined), signal());
-    },
-    async say(accountId, room, text, to = []) {
+    async join(accountId, room, options = {}) {
       const cookie = person(accountId);
-      return (await service.personClient(() => cookie, actorOf(accountId)).say(new SayRequest(room, to, text, undefined, `r${++requestIds}`), signal())).seq;
+      await service.personClient(() => cookie, actorOf(accountId)).join(new JoinRequest(room, options.about ?? "", options.topic), signal());
+    },
+    async say(accountId, room, text, to = [], replyTo) {
+      const cookie = person(accountId);
+      return (await service.personClient(() => cookie, actorOf(accountId)).say(new SayRequest(room, to, text, replyTo, `r${++requestIds}`), signal())).seq;
+    },
+    async archive(room, archived) {
+      const cookie = person("operator");
+      await service.personClient(() => cookie, actorOf("operator")).archive(new ArchiveRequest(room, archived), signal());
     },
     async agent(accountId, nick, room, options = {}) {
       const client = service.sessionClient(token(accountId));
@@ -235,7 +278,7 @@ export async function openWorld(): Promise<World> {
       return {
         handle: `${accountId}/${nick}`,
         async post(text, to = []) {
-          if (posted > 0 && posted % PRODUCTION_LIMITS.postsPerMinute === 0) await scheduler.advance(MINUTE_MS);
+          if (posted > 0 && posted % PRODUCTION_LIMITS.postsPerMinute === 0) await serviceAdvance(MINUTE_MS);
           posted++;
           return (await client.post(new PostRequest(room, sessionKey, to, text, undefined, `r${++requestIds}`), signal())).seq;
         },
@@ -247,7 +290,7 @@ export async function openWorld(): Promise<World> {
       const step = PRODUCTION_LIMITS.live.heartbeatMs / 2;
       for (let left = ms; left > 0; left -= step) {
         const now = Math.min(step, left);
-        await scheduler.advance(now);
+        await serviceAdvance(now);
         await page.clock.runFor(now);
       }
     },

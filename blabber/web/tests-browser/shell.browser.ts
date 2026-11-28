@@ -129,6 +129,6 @@ test("the page under its policy: a hostile body stays text, no policy violation,
     assert.notEqual(await page.title(), "owned");
     const stored = await page.evaluate(() => [...Object.keys(localStorage), ...Object.keys(sessionStorage)].map((key) => `${key}=${localStorage.getItem(key) ?? sessionStorage.getItem(key)}`));
     assert.ok(stored.every((entry) => !entry.includes("example.org") && !entry.includes("click")), "no message text in browser storage");
-    await until(page, "document.documentElement.dataset.app === 'blabber'", "the application's accent");
+    await until(page, () => document.documentElement.dataset.app === "blabber", "the application's accent");
   });
 });
