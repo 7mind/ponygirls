@@ -167,13 +167,17 @@ export async function redacted(action: () => Promise<unknown>, what: string): Pr
   try { await action(); } catch { throw new assert.AssertionError({ message: `could not ${what}` }); }
 }
 
+/** Chromium's record of a request the page aborted. */
+const ABORTED = "net::ERR_ABORTED";
+
 /**
  * Hands a request of the page that a case held on (`act`: its fulfilment or continuation). A failure is accepted only for
- * a request the page aborted meanwhile, as the browser recorded it (the request's failure); anything else is thrown.
+ * a request the page aborted meanwhile, as the browser recorded it (the request's failure is the abort); anything else,
+ * no recorded failure or another one, is thrown.
  */
 export async function handOver(route: Route, act: () => Promise<void>): Promise<void> {
   try { await act(); } catch (error) {
-    if (route.request().failure() === null) throw error;
+    if (route.request().failure()?.errorText !== ABORTED) throw error;
   }
 }
 
