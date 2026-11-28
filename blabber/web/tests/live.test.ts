@@ -23,9 +23,10 @@ class ScriptedSocket implements SocketLike {
   }
   close(code: number): void { this.closed.push(code); this.readyState = 3; }
   open(): void { this.readyState = 1; this.onopen?.(); }
-  pong(): void {
-    const last = this.sent.at(-1)!;
-    this.onmessage?.({ data: JSON.stringify({ kind: "pong", nonce: last.nonce, clientTs: last.clientTs, serverTs: 1, room: null, head: null }) });
+  /** The server's pong to the ping sent `index`-th (the last one by default). */
+  pong(index = this.sent.length - 1): void {
+    const ping = this.sent[index]!;
+    this.onmessage?.({ data: JSON.stringify({ kind: "pong", nonce: ping.nonce, clientTs: ping.clientTs, serverTs: 1, room: null, head: null }) });
   }
   frame(json: unknown): void { this.onmessage?.({ data: typeof json === "string" ? json : JSON.stringify(json) }); }
   end(code: number): void { this.readyState = 3; this.onclose?.({ code }); }
@@ -124,4 +125,44 @@ test("U15-05: a nonce that cannot be made ends the socket with a deadline for th
   assert.equal(kind(), "reconnecting", "the attempt failed instead of staying open without a deadline");
   const state = live.state;
   assert.ok(state.kind === "reconnecting" && state.nextAttemptAt !== null, "the next attempt is scheduled");
+});
+
+test("R07: a ping sent early for a change of room keeps the earlier ping's pong valid; each ping has its own deadline", async () => {
+  // The earlier ping is answered late but in time, after the room changed; the newer one is answered within its own time.
+  const first = connection();
+  first.last().open(); first.last().pong();
+  await first.clock.advance(LIVE_TIMING.pingMs);
+  const sent = first.last().sent.length;
+  await first.clock.advance(LIVE_TIMING.pongMs - 1_000);
+  first.live.show("deploy-sync");
+  assert.equal(first.last().sent.length, sent + 1, "the change of room is reported at once");
+  first.last().pong(sent - 1);
+  assert.equal(first.kind(), "live", "the earlier ping's pong is accepted");
+  await first.clock.advance(1_000);
+  assert.equal(first.kind(), "live", "the earlier ping's deadline is gone with its pong");
+  await first.clock.advance(LIVE_TIMING.pongMs - 2_000);
+  first.last().pong(sent);
+  await first.clock.advance(LIVE_TIMING.pongMs);
+  assert.equal(first.kind(), "live", "the newer ping answered within its own time");
+  // Only the newer ping is answered: it answers the earlier one as well.
+  const second = connection();
+  second.last().open(); second.last().pong();
+  await second.clock.advance(LIVE_TIMING.pingMs);
+  await second.clock.advance(LIVE_TIMING.pongMs - 1_000);
+  second.live.show("deploy-sync");
+  second.last().pong();
+  await second.clock.advance(LIVE_TIMING.pongMs);
+  assert.equal(second.kind(), "live", "the newer pong answers the earlier ping too");
+  // The newer ping is not answered: its own deadline ends the socket, not before.
+  const third = connection();
+  third.last().open(); third.last().pong();
+  await third.clock.advance(LIVE_TIMING.pingMs);
+  const before = third.last().sent.length;
+  await third.clock.advance(LIVE_TIMING.pongMs - 1_000);
+  third.live.show("deploy-sync");
+  third.last().pong(before - 1);
+  await third.clock.advance(LIVE_TIMING.pongMs - 1);
+  assert.equal(third.kind(), "live", "the newer ping's deadline has not passed");
+  await third.clock.advance(1);
+  assert.equal(third.kind(), "reconnecting", "the unanswered newer ping ends the socket at its own deadline");
 });
