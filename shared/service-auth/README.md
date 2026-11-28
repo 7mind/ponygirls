@@ -68,7 +68,7 @@ generic 503. Refusals and failures never carry a presented secret.
 | `CredentialSelection.resolve` | `SessionCookies` (secure and plain names, value reading), `CredentialAccept` per route, `mutate` |
 | `DeclaredUsers.load` | parsed users (`DeclaredUserConfig`), `DeclaredIdRules` (`Haystack`, `Manure`, `Blabber`), `DigestRead` (`Snapshot` or `PerCheck`), `DigestReader` (`Stream` or `Bounded`) |
 | `ConfiguredTokens` | — (lookup by secret; liveness of a persisted grant by user id, token id and digest; listing with `source: "configured"` and scope `api`; `configures`: whether a secret is any configured token's, enabled owner or not) |
-| `ConfiguredTokens.perCheck` | the users and a `DigestReader`, for a service that validates its users and reads their files at its own start-up: nothing is read at construction, every check reads the enabled users' digest files |
+| `ConfiguredTokens.perCheck` | the users and a `DigestReader`, for a service that validates its users and reads their files at its own start-up. Construction reads no file; `authenticate` of a canonical secret and `live` read the enabled users' digest files, each once; `configures` of a canonical secret reads every declared user's; `authenticate` and `configures` of a non-canonical value, `listed` and `sameFor` read none |
 | `ImperativeConfig.settings` | service name, parsed `accounts` settings, the declared directory, `KeyFilePolicy` (`LiteralStorePrefix` or `NormalizedPath`) |
 
 `OriginPolicy` is the origin model of Haystack: host names admitted on any port,

@@ -76,9 +76,11 @@ trait ConfiguredTokens {
 object ConfiguredTokens {
   val Source = "configured"
   val Scopes: Vector[String] = ponygirls.auth.AccountScopes.Api
-  /** The configured tokens of `users` as `DigestRead.PerCheck` reads them, without a load: nothing is read now, and every
-    * check reads the enabled users' digest files with `reader`. For a service that validates its users and reads their
-    * files at its own start-up. */
+  /** The configured tokens of `users` as `DigestRead.PerCheck` reads them, without a load, for a service that validates its
+    * users and reads their files at its own start-up. Construction reads no file. With `reader`, `authenticate` of a
+    * canonical secret and `live` read the enabled users' digest files, each once, in configuration order; `configures`
+    * of a canonical secret reads every declared user's digest files, enabled or not; `authenticate` and `configures` of a
+    * non-canonical value, `listed` and `sameFor` read none. */
   def perCheck(users: Vector[DeclaredUserConfig], reader: DigestReader): ConfiguredTokens =
     new PerCheckTokens(users, users.filter(_.enabled).flatMap(user => user.tokens.map(token => token -> ConfiguredToken(user.id, user.userType, token.id))), reader)
 }
