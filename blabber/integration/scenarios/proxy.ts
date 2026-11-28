@@ -81,7 +81,7 @@ async function run(world: World, journal: Journal): Promise<void> {
   await world.open(signedIn.page, "#/connect");
   await signedIn.page.waitForLoadState("load");
   await Promise.all(recording);
-  await world.endScenario();
+  await world.endScenario(journal);
 
   assert.ok(files.length > 0, "Chromium loaded files of the page");
   journal.check(`${files.length} responses of files Chromium loaded: ${[...new Set(files.map((file) => file.path))].sort().join(", ")}`);

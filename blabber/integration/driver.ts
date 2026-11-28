@@ -59,27 +59,39 @@ async function main(): Promise<number> {
   if (toRun.length === 0) { say("no scenario ran"); return 1; }
 
   const started = Date.now();
+  // Each resource is held from the moment its acquisition begins (as the promise of it), so that the teardown ends what
+  // was acquired, also what is still being acquired: it awaits the acquisition and then ends it.
+  let capture: Promise<Capture> | null = null;
   let environment: Environment | null = null;
-  let browsers: Browsers | null = null;
-  let capture: Capture | null = null;
-  let provider: ScriptedProvider | null = null;
+  let browsers: Promise<Browsers> | null = null;
+  let provider: Promise<ScriptedProvider> | null = null;
   let sessions: Sessions | null = null;
+  const release = async <T>(acquired: Promise<T> | null, end: (resource: T) => Promise<void> | void): Promise<void> => {
+    if (acquired === null) return;
+    const resource = await acquired.then((value) => value, () => null);
+    if (resource !== null) await end(resource);
+  };
   // The environment ends in its order, once, whether the scenarios ran out or a signal arrived: the browsers, the Pi
-  // sessions, the scripted provider, the proxy and the server, the capture.
+  // sessions, the scripted provider, the proxy and the server, the capture. Nothing is started after it began.
   let teardown: Promise<void> | null = null;
   let current: string | null = null;
+  let ending: string | null = null;
   const tearDown = (): Promise<void> => teardown ??= (async () => {
-    if (browsers !== null) await browsers.close().catch(() => undefined);
+    await release(browsers, (resource) => resource.close().catch(() => undefined));
     if (sessions !== null) await sessions.close();
-    if (provider !== null) await provider.close();
+    await release(provider, (resource) => resource.close());
     if (environment !== null) await environment.stop();
-    capture?.close();
+    await release(capture, (resource) => resource.close());
   })();
-  // TERM or INT (namespace.sh passes either on as TERM, README "Isolation"): the scenario in progress is abandoned, the
-  // environment is ended in order, and the driver exits non-zero.
+  // TERM or INT (namespace.sh passes either on as TERM, README "Isolation"), whenever it arrives, also during the normal
+  // teardown: recorded, the scenario in progress is abandoned, the environment is ended in order (the teardown in
+  // progress is awaited, not repeated), and the driver exits non-zero.
+  let interrupted: NodeJS.Signals | null = null;
   const signalled = (signal: NodeJS.Signals) => {
-    if (teardown !== null) return;
-    say(`terminated by ${signal}: ending the environment`);
+    if (interrupted !== null) return;
+    interrupted = signal;
+    const during = teardown !== null ? "during the teardown" : current !== null ? `during ${current}` : ending !== null ? `while ${ending} ended` : "outside a scenario";
+    say(`terminated by ${signal} ${during}: ending the environment`);
     const begun = Date.now();
     void tearDown().finally(() => {
       say(`environment ended ${((Date.now() - begun) / 1000).toFixed(1)} s after ${signal}; ${current === null ? "no scenario was running" : `${current} abandoned`}; ${ran - (current === null ? 0 : 1)} ran to their end, ${failed} failed`);
@@ -92,20 +104,30 @@ async function main(): Promise<number> {
   mkdirSync(join(runDir, "pids"), { recursive: true, mode: 0o700 });
   writeFileSync(join(runDir, "pids", "driver"), `${process.pid}\n`);
   process.once("exit", () => rmSync(join(runDir, "pids", "driver"), { force: true }));
+  /** Throws once a signal arrived: nothing new is acquired or started after it. */
+  const proceed = <T>(work: () => T): T => {
+    if (interrupted !== null) throw new Error(`interrupted by ${interrupted}`);
+    return work();
+  };
   try {
-    capture = await Capture.open(required("BLABBER_INTEGRATION_CAPTURE"), join(runDir, "logs", "tcpdump.log"), join(runDir, "logs", "frames.log"));
-    environment = await Environment.start(runDir, database, secrets, required("BLABBER_INTEGRATION_ROOT"), required("BLABBER_INTEGRATION_NIX"));
-    say(`environment ready in ${((Date.now() - started) / 1000).toFixed(1)} s: proxy ${environment.origin}, backend 127.0.0.1:${environment.ports.backend}, database port ${database.port}`);
-    browsers = await Browsers.launch(environment.origin);
-    provider = await ScriptedProvider.start();
+    const opened = capture = proceed(() => Capture.open(required("BLABBER_INTEGRATION_CAPTURE"), join(runDir, "logs", "tcpdump.log"), join(runDir, "logs", "frames.log")));
+    await opened;
+    const stack = environment = await proceed(() => Environment.create(runDir, database, secrets, required("BLABBER_INTEGRATION_ROOT"), required("BLABBER_INTEGRATION_NIX")));
+    await proceed(() => stack.start());
+    say(`environment ready in ${((Date.now() - started) / 1000).toFixed(1)} s: proxy ${stack.origin}, backend 127.0.0.1:${stack.ports.backend}, database port ${database.port}`);
+    const launched = browsers = proceed(() => Browsers.launch(stack.origin));
+    const chromium = await launched;
+    const starting = provider = proceed(() => ScriptedProvider.start());
+    const model = await starting;
     const tools = JSON.parse(readFileSync(required("BLABBER_INTEGRATION_TOOLS"), "utf8")) as { pi: string; piExtensions: string; tmux: string };
-    const slots: ClientSlot[] = environment.rendering.clients.map((client) => {
+    const slots: ClientSlot[] = stack.rendering.clients.map((client) => {
       const home = join(client.agentDir, "..", "..");
       return { ...client, home, work: join(home, "..", "work") };
     });
-    sessions = new Sessions(runDir, { pi: tools.pi, extension: join(tools.piExtensions, "ponygirls-blabber"), tmux: tools.tmux }, slots, provider, secrets);
-    const world = new World(environment, browsers, secrets, new Sql(database, join(required("PG_BIN"), "psql")), capture, String(process.pid), provider, sessions);
+    const agents = sessions = proceed(() => new Sessions(runDir, { pi: tools.pi, extension: join(tools.piExtensions, "ponygirls-blabber"), tmux: tools.tmux }, slots, model, secrets));
+    const world = new World(stack, chromium, secrets, new Sql(database, join(required("PG_BIN"), "psql")), await opened, String(process.pid), model, agents);
     for (const scenario of toRun) {
+      if (interrupted !== null) break;
       const journal = new Journal(join(runDir, "journals", `${scenario.name}.log`), secrets);
       journal.step(`criterion: ${scenario.criterion}`);
       const begun = Date.now();
@@ -114,19 +136,24 @@ async function main(): Promise<number> {
       try {
         await scenario.run!(world, journal);
         const errors = world.errors();
-        if (errors.length > 0) { for (const error of errors) journal.failure(error); throw new Error(`${errors.length} page errors (journal)`); }
+        if (errors.length > 0) { for (const error of errors) journal.failure(error); throw new Error(`${errors.length} page errors or provider failures (journal): ${errors[0]!.startsWith("the scripted provider") ? errors[0] : "a page error"}`); }
         journal.step("passed");
         say(`passed  ${scenario.name}  (${((Date.now() - begun) / 1000).toFixed(1)} s)`);
       } catch (error) {
         failed += 1;
         const text = error instanceof Error ? (error.stack ?? error.message) : String(error);
         journal.failure(text);
+        // A failure of the scripted provider is the scenario's reason, whatever the scenario's own wait reported.
+        const provided = world.provider.takeFailures();
+        for (const failure of provided) journal.failure(failure);
         await world.describe(journal);
-        const reason = secrets.redact((error instanceof Error ? error.message : String(error)).split("\n")[0]!).slice(0, REASON_CHARS);
+        const reason = provided[0] ?? secrets.redact((error instanceof Error ? error.message : String(error)).split("\n")[0]!).slice(0, REASON_CHARS);
         say(`failed  ${scenario.name}  ${reason}  (${((Date.now() - begun) / 1000).toFixed(1)} s)`);
       } finally {
         current = null;
-        await world.endScenario();
+        ending = scenario.name;
+        await world.endScenario(journal);
+        ending = null;
       }
     }
   } catch (error) {
@@ -135,12 +162,14 @@ async function main(): Promise<number> {
     writeFileSync(join(runDir, "logs", "driver-failure.log"), secrets.redact(text) + "\n");
     say(`failed  environment  ${secrets.redact((error instanceof Error ? error.message : String(error)).split("\n")[0]!).slice(0, REASON_CHARS)}`);
   } finally {
+    if (interrupted === null) say("ending the environment");
     await tearDown();
   }
   say(`${ran} ran, ${failed} failed, ${((Date.now() - started) / 1000).toFixed(1)} s`);
   // The process exits when nothing it started is left (no process, socket or timer): how long after the teardown.
   const tornDown = Date.now();
   process.once("exit", () => say(`driver exited ${Date.now() - tornDown} ms after its teardown`));
+  if (interrupted !== null) return interrupted === "SIGINT" ? EXIT_INTERRUPTED : EXIT_TERMINATED;
   return failed > 0 || ran === 0 ? 1 : 0;
 }
 

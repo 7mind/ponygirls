@@ -5,6 +5,9 @@
  * session), and answers each by the scenario's script: a text, a call of a tool, or an answer held open until the
  * scenario releases it or the client goes away (an abort). No request leaves the namespace; no credential exists.
  * What it records holds message texts: it is kept in memory and never printed or journaled (only counts are).
+ * Every arrival is recorded before anything of it is checked (`arrivals`: its time, method, route and outcome, never its
+ * bytes); a request it cannot answer by script (a broken or closed body, another route, a failing script) is a failure
+ * with a fixed message (`failures`), which fails every waiting `request` and the scenario (`World.errors`).
  */
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import { within } from "./deadline.ts";
@@ -24,6 +27,8 @@ export type Reply =
   /** The answer's headers are sent and the stream stays open until `release` settles or the client closes it. */
   | { kind: "hold"; release: Promise<void> };
 export type Script = (request: ProviderRequest, index: number) => Reply | Promise<Reply>;
+/** One arrival at the provider, recorded before it is read or checked: no byte of it. */
+export interface Arrival { at: number; method: string; route: string; outcome: "pending" | "answered" | "refused" }
 
 const DEFAULT_REPLY: Reply = { kind: "text", text: "Noted." };
 
@@ -39,12 +44,16 @@ export class ScriptedProvider {
   private waiters: Array<() => void> = [];
   private readonly open = new Set<ServerResponse>();
   private calls = 0;
+  /** Every request that reached the provider, in order, whatever became of it. */
+  readonly arrivals: Arrival[] = [];
+  /** What went wrong with an arrival, fixed messages only; cleared by `takeFailures`. */
+  private failures: string[] = [];
 
   private constructor(private readonly server: Server, readonly port: number) {}
 
   static async start(): Promise<ScriptedProvider> {
     let provider: ScriptedProvider | null = null;
-    const server = createServer((request, response) => { void provider!.handle(request, response); });
+    const server = createServer((request, response) => { provider!.arrive(request, response); });
     const port = await new Promise<number>((resolve, reject) => {
       server.once("error", reject);
       server.listen(0, "127.0.0.1", () => {
@@ -67,20 +76,53 @@ export class ScriptedProvider {
   async request(model: string, index: number, ms: number, what: string): Promise<ProviderRequest> {
     const arrived = (): ProviderRequest | undefined => this.requests(model)[index];
     if (arrived() !== undefined) return arrived()!;
+    if (this.failures.length > 0) throw new Error(this.failures[0]!);
     let wake: (() => void) | null = null;
-    const done = new Promise<ProviderRequest>((resolve) => {
-      wake = () => { const found = arrived(); if (found !== undefined) resolve(found); };
+    const done = new Promise<ProviderRequest>((resolve, reject) => {
+      wake = () => {
+        if (this.failures.length > 0) { reject(new Error(this.failures[0]!)); return; }
+        const found = arrived();
+        if (found !== undefined) resolve(found);
+      };
       this.waiters.push(wake);
     });
     try { return await within(done, ms, `no request reached the provider: ${what}`); } finally { this.waiters = this.waiters.filter((waiter) => waiter !== wake); }
   }
 
-  private async handle(request: IncomingMessage, response: ServerResponse): Promise<void> {
+  /** The failures since the last call (fixed messages), for the scenario that is ending or failing. */
+  takeFailures(): string[] { return this.failures.splice(0); }
+
+  private fail(message: string, arrival: Arrival, response: ServerResponse): void {
+    arrival.outcome = "refused";
+    this.failures.push(`the scripted provider: ${message}`);
+    if (!response.headersSent && !response.destroyed) response.writeHead(500, { "Content-Type": "application/json" }).end('{"error":{"message":"the scripted provider failed"}}');
+    else response.destroy();
+    for (const wake of [...this.waiters]) wake();
+  }
+
+  /** Records the arrival, then answers it; whatever fails on the way is a failure of the scenario, never of the process. */
+  private arrive(request: IncomingMessage, response: ServerResponse): void {
+    const arrival: Arrival = { at: Date.now(), method: request.method ?? "", route: (request.url ?? "").split("?")[0]!, outcome: "pending" };
+    this.arrivals.push(arrival);
+    let step = "its body could not be read";
+    this.handle(request, response, arrival, (next) => { step = next; }).catch(() => this.fail(step, arrival, response));
+  }
+
+  private async handle(request: IncomingMessage, response: ServerResponse, arrival: Arrival, step: (next: string) => void): Promise<void> {
     const chunks: Buffer[] = [];
     let size = 0;
-    for await (const chunk of request) { size += (chunk as Buffer).length; if (size > BODY_LIMIT_BYTES) { response.writeHead(413).end(); return; } chunks.push(chunk as Buffer); }
-    if (request.method !== "POST" || request.url !== ROUTE) { response.writeHead(404, { "Content-Type": "application/json" }).end('{"error":{"message":"not found"}}'); return; }
-    const body = JSON.parse(Buffer.concat(chunks).toString("utf8")) as { model: string; messages: Array<{ role: string; content: unknown; tool_calls?: Array<{ function: { name: string } }> }>; tools?: Array<{ function: { name: string } }> };
+    for await (const chunk of request) {
+      size += (chunk as Buffer).length;
+      if (size > BODY_LIMIT_BYTES) { this.fail("a request body beyond its limit", arrival, response); return; }
+      chunks.push(chunk as Buffer);
+    }
+    if (!request.complete) { this.fail("a request whose connection closed before its body ended", arrival, response); return; }
+    if (request.method !== "POST" || request.url !== ROUTE) { this.fail("a request to another route than chat completions", arrival, response); return; }
+    step("a request body that is not JSON");
+    const parsed = JSON.parse(Buffer.concat(chunks).toString("utf8")) as unknown;
+    step("a request body that is not a chat completion request");
+    const body = parsed as { model: string; messages: Array<{ role: string; content: unknown; tool_calls?: Array<{ function: { name: string } }> }>; tools?: Array<{ function: { name: string } }> };
+    if (typeof body.model !== "string" || !Array.isArray(body.messages)) throw new Error("shape");
     const recorded: ProviderRequest = {
       model: body.model, at: Date.now(),
       messages: body.messages.map((message) => ({ role: message.role, text: flatten(message.content), toolCallNames: (message.tool_calls ?? []).map((call) => call.function.name) })),
@@ -91,7 +133,10 @@ export class ScriptedProvider {
     this.recorded.set(body.model, list);
     for (const wake of [...this.waiters]) wake();
     const script = this.scripts.get(body.model);
+    step(`the script of ${body.model} failed`);
     const reply = script === undefined ? DEFAULT_REPLY : await script(recorded, list.length - 1);
+    arrival.outcome = "answered";
+    step("its answer could not be written");
     this.calls += 1;
     const id = `scripted-${this.calls}`;
     response.writeHead(200, { "Content-Type": "text/event-stream", "Cache-Control": "no-cache", Connection: "keep-alive" });

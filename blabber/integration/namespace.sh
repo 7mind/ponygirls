@@ -17,6 +17,29 @@ util=$(dirname "$(field unshare)")
 "$util/mount" -t tmpfs -o mode=1777 tmpfs /tmp
 mkdir -p "$run/logs" "$run/journals"
 
+# The file system the workload sees (README "Isolation"): an empty file system over the owner's home (with Pi's
+# configuration and the pilot's state) and over the users' runtime directories (their sockets); bound back only this
+# worktree (writable: the run directory is in it) and, read-only, the repository's Git directory (the rendering
+# evaluates the worktree as a flake). The Nix daemon's socket (/nix/var/nix/daemon-socket) stays: the one exception.
+owner_home=$("$python" -c 'import pwd,sys; print(pwd.getpwuid(int(sys.argv[1])).pw_dir)' "$uid")
+git_dir=$(git -C "$root" rev-parse --path-format=absolute --git-common-dir)
+mkdir /tmp/.keep-root /tmp/.keep-git
+"$util/mount" --bind "$root" /tmp/.keep-root
+"$util/mount" --bind "$git_dir" /tmp/.keep-git
+"$util/mount" -t tmpfs -o mode=0755 tmpfs "$owner_home"
+"$util/mount" -t tmpfs -o mode=0755 tmpfs /run/user
+mkdir -p "$root" "$git_dir"
+"$util/mount" --move /tmp/.keep-root "$root"
+"$util/mount" --move /tmp/.keep-git "$git_dir"
+"$util/mount" -o remount,bind,ro "$git_dir"
+rmdir /tmp/.keep-root /tmp/.keep-git
+cd "$root"
+for hidden in "$owner_home/.pi" "$owner_home/.local/state/blabber-pilot"; do
+  [[ ! -e "$hidden" ]] || { printf 'namespace.sh: %s is visible inside the namespace\n' "$hidden" >&2; exit 2; }
+done
+[[ -z "$(ls -A /run/user)" ]] || { printf 'namespace.sh: /run/user is not empty inside the namespace\n' >&2; exit 2; }
+printf 'namespace: %s/.pi and %s/.local/state/blabber-pilot absent, /run/user empty\n' "$owner_home" "$owner_home"
+
 # Every TCP segment on the namespace's loopback, into a FIFO the driver reads (lib/capture.ts): the driver keeps only the
 # live sockets' frames and discards every other stream unread. tcpdump starts writing once the driver opens the FIFO.
 mkfifo -m 0600 /tmp/capture.fifo

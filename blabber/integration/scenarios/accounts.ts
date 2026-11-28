@@ -21,10 +21,11 @@ import { JoinRequest } from "@ponygirls/blabber-api/blabber/api/JoinRequest.js";
 import { SayRequest } from "@ponygirls/blabber-api/blabber/api/SayRequest.js";
 import { SearchRequest } from "@ponygirls/blabber-api/blabber/api/SearchRequest.js";
 import { SearchMode } from "@ponygirls/blabber-api/blabber/api/SearchMode.js";
-import type { BrowserContext, Locator, Page } from "playwright-core";
+import type { BrowserContext, Locator, Page, WebSocket } from "playwright-core";
 import { PLAIN_HTTP_COOKIE } from "../../contract-suite/src/http.ts";
 import { BlabberFailure } from "../../contract-suite/src/client.ts";
 import { accountMenu, loginCard, redacted, signInThroughPage, signOutThroughPage, userButton } from "../lib/browser.ts";
+import { within } from "../lib/deadline.ts";
 import { raw, requestId, type Device } from "../lib/http.ts";
 import type { Journal } from "../lib/journal.ts";
 import { Authenticator } from "../lib/totp.ts";
@@ -160,22 +161,50 @@ async function run(world: World, journal: Journal): Promise<void> {
   await redacted(() => passwordSection.getByLabel("Current password", { exact: true }).fill(passwords.erin), "type erin's current password");
   await redacted(() => passwordSection.getByLabel("New password", { exact: true }).fill(passwords.erinChanged), "type erin's new password");
   const changed = erin.page.waitForResponse((response) => new URL(response.url()).pathname === "/api/account/v1/profile/password");
+  // Armed before the change, for each original page by itself: an authenticated request of the page answered 200 with
+  // another cookie than the one before the change, and a live socket the page opens after it.
+  const changeLines = world.env.requests.length;
+  const own = [erin.page, second].map((page) => {
+    const socket = new Promise<void>((resolve) => {
+      const listener = (socket: WebSocket) => {
+        if (new URL(socket.url()).pathname !== "/api/v1/live") return;
+        page.off("websocket", listener);
+        resolve();
+      };
+      page.on("websocket", listener);
+    });
+    const request = page.waitForResponse(async (response) => new URL(response.url()).pathname.startsWith("/api/v1/") && response.status() === 200
+      && !(((await response.request().headerValue("cookie")) ?? "").includes(`${PLAIN_HTTP_COOKIE}=${before}`)), { timeout: SIGNED_IN_BOUND_MS });
+    // Awaited below in order; a rejection before its turn (the scenario failed meanwhile) is not left unhandled.
+    request.catch(() => undefined);
+    return { socket, request };
+  });
   await button(passwordSection, "Change password").click();
   const answer = await changed;
   assert.equal(answer.status(), 200, `the password change succeeded (${answer.status()})`);
   const after = await sessionCookie(world, erin.context);
   assert.notEqual(after, before, "the profile holds a new session cookie");
-  for (const [name, page] of [["the tab", erin.page], ["the second tab", second]] as const) {
+  const whoami = (cookie: string) => raw(world.env.ports.listener, "GET", "/api/v1/whoami", { Host: new URL(world.origin).host, "X-Blabber-Version": "0.2.0", Cookie: `${PLAIN_HTTP_COOKIE}=${cookie}` }, null);
+  const current = await whoami(after);
+  assert.equal(current.status, 200, "the new session answers whoami");
+  const replacement = (JSON.parse(current.body) as { tokenId: string }).tokenId;
+  assert.equal((await whoami(before)).status, 401, "the session before the change is ended");
+  for (const [index, [name, page]] of ([["the tab", erin.page], ["the second tab", second]] as const).entries()) {
+    const response = await own[index]!.request.catch(() => { throw new assert.AssertionError({ message: `${name} made no authenticated request after the change within ${SIGNED_IN_BOUND_MS / 1000} s` }); });
+    assert.ok(((await response.request().headerValue("cookie")) ?? "").includes(`${PLAIN_HTTP_COOKIE}=${after}`), `${name}'s own request after the change carries the replacement session`);
+    await within(own[index]!.socket, SIGNED_IN_BOUND_MS, `${name} opened no live socket after the change within ${SIGNED_IN_BOUND_MS / 1000} s`);
     // Signed in: erin's account button and no login card at once, in the same document (no reload).
     await page.waitForFunction((id) => document.querySelector(`button[aria-label="Account: ${id}"]`) !== null && document.querySelector("form[data-account-login]") === null,
       ERIN, { timeout: SIGNED_IN_BOUND_MS }).catch(() => { throw new assert.AssertionError({ message: `${name} is not signed in as erin within ${SIGNED_IN_BOUND_MS / 1000} s of the change` }); });
     assert.equal(await page.evaluate(() => document.documentElement.dataset.integrationMark ?? null), "before the password change", `${name} is the same document`);
   }
-  const whoami = (cookie: string) => raw(world.env.ports.listener, "GET", "/api/v1/whoami", { Host: new URL(world.origin).host, "X-Blabber-Version": "0.2.0", Cookie: `${PLAIN_HTTP_COOKIE}=${cookie}` }, null);
-  assert.equal((await whoami(after)).status, 200, "the new session answers whoami");
-  assert.equal((await whoami(before)).status, 401, "the session before the change is ended");
+  // The pages' live sockets after the change, each on the replacement session (the server's upgrade lines name it).
+  const upgradesAfter = () => world.env.requests.slice(changeLines).filter((line) => line.route === "live" && line.status === 101);
+  await world.env.request(() => upgradesAfter().filter((line) => line.tokenId === replacement).length >= 2, SIGNED_IN_BOUND_MS, "two live upgrades on the replacement session", changeLines);
+  const upgrades = upgradesAfter();
+  assert.ok(upgrades.every((line) => line.tokenId === replacement), "every live upgrade after the change is on the replacement session");
   assert.equal(await sessionCookie(world, erin.context), after, "both tabs are on the new session (one profile, one cookie)");
-  journal.check("after the change both tabs show erin, signed in, in their documents; the profile's cookie is a new session (whoami 200), the old one is refused (401)");
+  journal.check(`after the change each original page, by itself in its document: a request answered 200 with the replacement cookie and a new live socket; the server's upgrades after the change: ${upgrades.length}, each on the replacement session; the old session is refused (401); both pages show erin, signed in`);
 
   journal.step("the new password signs in (a fresh profile)");
   const later = await world.tab();
