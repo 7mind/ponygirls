@@ -91,8 +91,9 @@ export function archiveCases(scenario: Scenario): void {
     await administrator.client.detach(new DetachRequest(room, undefined, removed.handle), never);
     await refusedWith(FAILURE_CODE.forbidden, post(alice, room, [], "left in an open room", undefined));
     await archive(administrator.client, room, true);
-    for (const work of [post(alice, room, [], "left before", undefined), post(removed, room, [], "removed before", undefined), say(person, room, [], "detached by the archive", undefined)]) {
-      assert.equal((await refusedBecause(FAILURE_CODE.conflict, FAILURE_REASON.roomArchived, work)).detail, ROOM_ARCHIVED);
+    // One request at a time: each is made only after the refusal of the one before was observed.
+    for (const work of [() => post(alice, room, [], "left before", undefined), () => post(removed, room, [], "removed before", undefined), () => say(person, room, [], "detached by the archive", undefined)]) {
+      assert.equal((await refusedBecause(FAILURE_CODE.conflict, FAILURE_REASON.roomArchived, work())).detail, ROOM_ARCHIVED);
     }
   });
 
@@ -126,8 +127,8 @@ export function archiveCases(scenario: Scenario): void {
     // A record of its own, ended by the archive: the stored post is replayed, a new message is conflict.
     const again = await alice.client.post(new PostRequest(room, alice.key, [], "stored before", undefined, requestId), never);
     assert.deepEqual(again.toJSON(), posted.with({ replayed: true }).toJSON());
-    for (const work of [post(alice, room, [], "after the archive", undefined), say(person, room, [], "after the archive too", undefined)]) {
-      assert.equal((await refusedBecause(FAILURE_CODE.conflict, FAILURE_REASON.roomArchived, work)).detail, ROOM_ARCHIVED);
+    for (const work of [() => post(alice, room, [], "after the archive", undefined), () => say(person, room, [], "after the archive too", undefined)]) {
+      assert.equal((await refusedBecause(FAILURE_CODE.conflict, FAILURE_REASON.roomArchived, work())).detail, ROOM_ARCHIVED);
     }
   });
 
