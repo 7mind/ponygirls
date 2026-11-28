@@ -135,6 +135,8 @@ export class Environment {
   private readyWaiters: Array<() => void> = [];
   private requestWaiters: Array<() => void> = [];
   private closed = false;
+  /** Set while the work of a scenario that passed its limit is abandoned: every command and start refuses (`abandon`). */
+  private abandonedBy: string | null = null;
 
   private constructor(runDir: string, ports: { listener: number; backend: number },
     private readonly database: Database, private readonly secrets: Secrets, private readonly repository: string, private readonly nix: string,
@@ -228,9 +230,18 @@ export class Environment {
     return outcome.stdout;
   }
 
+  /** From now on every command, start, stop and switch refuses, until `resume`: the driver abandons the work of a
+   * scenario that passed its limit, so that what is still running of it cannot act on the environment any more. */
+  abandon(scenario: string): void { this.abandonedBy = scenario; }
+  resume(): void { this.abandonedBy = null; }
+  private refuseAbandoned(what: string): void {
+    if (this.abandonedBy !== null) throw new Error(`${what}: refused, the work of ${this.abandonedBy} is abandoned (it passed its limit)`);
+  }
+
   /** Runs a command to its end, recorded while it runs; its output goes to the log `name`. Returns how it ended. */
   async attempt(command: string[], name: string): Promise<Outcome> {
     if (this.closed) throw new Error(`the environment is ending: ${name} is not started`);
+    this.refuseAbandoned(name);
     const log = join(this.logs, `${name}.log`);
     appendFileSync(log, `$ ${command.map((word) => word.length > 120 ? word.slice(0, 120) + "…" : word).join(" ")}\n`);
     const child = spawn(command[0]!, command.slice(1), { stdio: ["ignore", "pipe", "pipe"] });
@@ -250,6 +261,7 @@ export class Environment {
    * `stop`; the environment's stop ends it too. Resolves once it listens (its own line after the bind). */
   async holdPort(port: number): Promise<Owned> {
     if (this.closed) throw new Error("the environment is ending: no port is held");
+    this.refuseAbandoned("the port holder");
     const program = `require("node:net").createServer().listen(${port}, "127.0.0.1", () => process.stdout.write("listening\\n"))`;
     const child = spawn(process.execPath, ["-e", program], { stdio: ["ignore", "pipe", "pipe"] });
     const owned = new Owned("port-holder", child, this.pidDir);
@@ -322,6 +334,7 @@ export class Environment {
 
   private async serve(unit: ServerUnit): Promise<void> {
     if (this.closed) throw new Error("the environment is ending: the server is not started again");
+    this.refuseAbandoned("serve");
     if (this.server !== null && !this.server.done) throw new Error("the server runs already");
     const check = await this.attempt(words(unit.units.blabber.pre), "server-start-check");
     if (check.code !== 0) throw new Error(`the port check of ${unit.label} refused the start (exit ${check.code}; logs/server-start-check.log)`);
@@ -364,6 +377,7 @@ export class Environment {
   /** Stops `serve` as the unit's stop would (TERM to its process), and waits for its exit. */
   async stopServer(): Promise<number | null> {
     if (this.server === null) throw new Error("no server");
+    this.refuseAbandoned("the stop of serve");
     const owned = this.server;
     await owned.stop();
     appendFileSync(join(this.logs, "server.log"), `--- serve ended ${new Date().toISOString()}\n`);

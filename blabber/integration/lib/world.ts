@@ -56,7 +56,16 @@ export class World {
   }
 
   /** A new driver device (its own loopback address), signed out. */
-  device(): Device { return new Device(this.origin, this.env.ports.listener, nextAddress(), this.secrets); }
+  device(): Device { this.refuseAbandoned("a new device"); return new Device(this.origin, this.env.ports.listener, nextAddress(), this.secrets); }
+
+  private abandonedBy: string | null = null;
+  /** The driver abandons the work of a scenario that passed its limit: new devices, profiles and session clients, and
+   * every command or start of the environment, refuse until `resume`. */
+  abandon(scenario: string): void { this.abandonedBy = scenario; this.env.abandon(scenario); }
+  resume(): void { this.abandonedBy = null; this.env.resume(); }
+  private refuseAbandoned(what: string): void {
+    if (this.abandonedBy !== null) throw new Error(`${what}: refused, the work of ${this.abandonedBy} is abandoned (it passed its limit)`);
+  }
 
   /** A driver device signed in as a declared account (`alice`, `bob`) or the operator, through the account plane. */
   async signedIn(account: (typeof DECLARED)[number] | "operator"): Promise<Device> {
@@ -77,6 +86,7 @@ export class World {
 
   /** A browser profile for the current scenario, closed when the scenario ends. */
   async tab(): Promise<Tab> {
+    this.refuseAbandoned("a new profile");
     const tab = await this.browsers.device();
     this.tabs.push(tab);
     return tab;
@@ -92,7 +102,7 @@ export class World {
 
   async open(page: Page, hash: string): Promise<void> { await this.browsers.open(page, hash); }
 
-  session(token: string): SessionClient { return sessionClient(this.origin, this.env.ports.listener, token); }
+  session(token: string): SessionClient { this.refuseAbandoned("a session client"); return sessionClient(this.origin, this.env.ports.listener, token); }
 
   /** Page errors of every profile of the current scenario and the scripted provider's failures (none expected). */
   errors(): string[] { return [...this.provider.takeFailures(), ...this.tabs.flatMap((tab) => tab.errors)]; }
