@@ -29,6 +29,8 @@ export const HOSTNAME = "localhost";
 
 export interface Rendering {
   proxyConfig: string; blabberConfig: string; package: string; webRoot: string;
+  /** Part B: the client module's `blabber.json` of each client slot (a Pi session's agent directory and token file). */
+  clients: Array<{ agentDir: string; tokenFile: string; settingsPath: string; settingsText: string }>;
   units: {
     servicesSetup: { start: string }; blabberSetup: { start: string };
     blabberMigrate: { pre: string; start: string }; blabber: { pre: string; start: string }; servicesProxy: { start: string };
@@ -108,6 +110,8 @@ export class Environment {
   private proxy: Owned | null = null;
   private readonly pidDir: string;
   private readyWaiters: Array<() => void> = [];
+  private requestWaiters: Array<() => void> = [];
+  private closed = false;
 
   private constructor(runDir: string, ports: { listener: number; backend: number },
     private readonly database: Database, private readonly secrets: Secrets, private readonly repository: string, private readonly nix: string) {
@@ -162,6 +166,14 @@ export class Environment {
         retention: { sweepIntervalMs: RETENTION_SWEEP_MS },
       },
     };
+    // Part B's client slots: one Pi session each, its HOME, agent directory and token file under `sessions/NN/`.
+    Object.assign(settings, {
+      clientEndpoint: this.origin,
+      clientSlots: Array.from({ length: CLIENT_SLOTS }, (_, index) => {
+        const dir = join(this.runDir, "sessions", String(index + 1).padStart(2, "0"));
+        return { agentDir: join(dir, "home", ".pi", "agent"), tokenFile: join(dir, "token") };
+      }),
+    });
     const settingsFile = join(this.runDir, "settings.json");
     writeFileSync(settingsFile, JSON.stringify(settings, null, 2) + "\n");
     const expression = `import ${this.repository}/blabber/integration/render.nix { root = ${this.repository}; settingsFile = ${settingsFile}; }`;
@@ -198,6 +210,7 @@ export class Environment {
 
   /** The unit `…-blabber`: its port check, then `serve`, until the server's own ready line. */
   async startServer(): Promise<void> {
+    if (this.closed) throw new Error("the environment is ending: the server is not started again");
     if (this.server !== null && !this.server.done) throw new Error("the server runs already");
     const units = this.rendering.units;
     await this.capture(words(units.blabber.pre), "server-start-check");
@@ -217,7 +230,7 @@ export class Environment {
         if (!line.startsWith("{")) continue;
         try {
           const event = JSON.parse(line) as RequestEvent;
-          if (typeof event.route === "string") this.requests.push({ ...event, at: Date.now() });
+          if (typeof event.route === "string") { this.requests.push({ ...event, at: Date.now() }); for (const wake of [...this.requestWaiters]) wake(); }
         } catch { /* a line that is not a request line stays in the log only */ }
       }
     });
@@ -243,6 +256,18 @@ export class Environment {
     return owned.exited;
   }
 
+  /** Resolves with the first request line from index `from` on that satisfies `test`; fails at the deadline. */
+  async request(test: (event: RequestEvent) => boolean, ms: number, what: string, from = 0): Promise<RequestEvent> {
+    const find = () => this.requests.slice(from).find(test);
+    if (find() !== undefined) return find()!;
+    let wake: (() => void) | null = null;
+    const found = new Promise<RequestEvent>((resolve) => {
+      wake = () => { const event = find(); if (event !== undefined) resolve(event); };
+      this.requestWaiters.push(wake);
+    });
+    try { return await within(found, ms, `no request line of the server within ${ms / 1000} s: ${what}`); } finally { this.requestWaiters = this.requestWaiters.filter((waiter) => waiter !== wake); }
+  }
+
   get serverRunning(): boolean { return this.server !== null && !this.server.done; }
 
   private async startProxy(): Promise<void> {
@@ -257,8 +282,9 @@ export class Environment {
     await listening(this.ports.listener, () => !owned.done, "the proxy");
   }
 
-  /** Ends the proxy and the server, in that order, by their recorded ids. */
+  /** Ends the proxy and the server, in that order, by their recorded ids; nothing is started after it. */
   async stop(): Promise<void> {
+    this.closed = true;
     if (this.proxy !== null) await this.proxy.stop();
     if (this.server !== null) await this.server.stop();
   }
@@ -276,6 +302,9 @@ export class Environment {
     return out;
   }
 }
+
+/** How many Pi sessions a run can start (each needs its own rendered `blabber.json`). */
+export const CLIENT_SLOTS = 40;
 
 /** The retention sweep's interval in this run (`retention.sweepIntervalMs`). */
 export const RETENTION_SWEEP_MS = 2000;

@@ -23,6 +23,10 @@ let
   postgres = import ../../nix/tests/owned-postgres-environment.nix { inherit pkgs; };
 in pkgs.writeText "blabber-integration-tools.json" (builtins.toJSON {
   blabber = "${flake.packages.${system}.blabber}";
+  # Part B: the flake's Pi and its packaged extensions (ponygirls-blabber among them); tmux for the interface in a terminal.
+  pi = "${flake.packages.${system}.pi-coding-agent}/bin/pi";
+  piExtensions = "${flake.packages.${system}.ponygirls-pi-extensions}";
+  tmux = "${pkgs.tmux}/bin/tmux";
   nodeModules = "${nodeModules}/node_modules";
   node = "${pkgs.nodejs_24}/bin/node";
   python = "${pkgs.python3}/bin/python3";
