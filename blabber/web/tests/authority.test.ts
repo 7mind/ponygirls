@@ -14,6 +14,7 @@
  * Time stands on both clocks; a case waits for change notices, a gate's arrivals and calls' settlement.
  */
 import assert from "node:assert/strict";
+import { READING } from "./view-props.ts";
 import { test } from "node:test";
 import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
@@ -223,7 +224,7 @@ for (const trigger of TRIGGERS) {
       const room = shown(scene)?.room ?? null;
       if (room !== null) {
         const markup = renderToStaticMarkup(createElement(Timeline, { room: room.id, view: room.timeline, names: { account: after.account ?? "", displayName: () => null },
-          directOnly: false, retentionDays: 30, loadOlder: () => undefined }));
+          directOnly: false, retentionDays: 30, loadOlder: () => undefined, ...READING }));
         assert.equal(markup.split('data-others="true"').length - 1, 0, "the rendered timeline marks nothing as read through the switch");
       }
       stop();

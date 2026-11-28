@@ -6,6 +6,7 @@
  * of event-loop turns.
  */
 import assert from "node:assert/strict";
+import { READING } from "./view-props.ts";
 import { isDeepStrictEqual } from "node:util";
 import { test } from "node:test";
 import type { Identity } from "@ponygirls/blabber-api/blabber/api/Identity.js";
@@ -406,7 +407,7 @@ async function adminRoom(world: World): Promise<{ operator: Person; rooms: strin
 function rendered(opened: Opened): string {
   const room = opened.workspace.snapshot().room!;
   return renderToStaticMarkup(createElement(Timeline, { room: room.id, view: room.timeline, names: { account: "operator", displayName: () => null },
-    directOnly: false, retentionDays: 30, loadOlder: () => undefined }));
+    directOnly: false, retentionDays: 30, loadOlder: () => undefined, ...READING }));
 }
 const markedOthers = (markup: string): number => markup.split('data-others="true"').length - 1;
 const privileged = (opened: Opened) => bodies(opened.workspace.snapshot()).filter((body) => body.startsWith("alice to bob")).length;

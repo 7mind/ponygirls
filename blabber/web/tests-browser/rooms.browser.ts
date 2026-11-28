@@ -39,7 +39,7 @@ test("1b, 1c, 1d: joined, not joined and archived rooms; the two counts with 999
     same(await text(row(page, "deploy-sync").locator(".rl-counts")), "3 1 direct", "unread and, apart, unread direct");
     same(await text(row(page, "deploy-sync").locator(".rl-online")), "0 people · 1 agents online", "who is online");
     same(await text(row(page, "agents-only").locator(".rl-marks")), "not joined", "the account's agent is there, the person is not");
-    same(await text(row(page, "agents-only").locator(".rl-counts")), "", "no counts for a room not joined");
+    same(await text(row(page, "agents-only").locator(".rl-counts")), "Join…", "no counts for a room not joined; Join… on its row (N12)");
     same(await text(row(page, "incident-review").locator(".rl-counts")), "999+ 999+ direct", "both counts stop at 1000");
     const archived = main(page).locator("details.rl-group");
     same(await text(archived.locator("summary")), "Archived rooms · 1", "the archived group");

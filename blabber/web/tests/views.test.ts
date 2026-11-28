@@ -3,6 +3,7 @@
  * not be read (R11), and Retry while the server's `Retry-After` runs (R09).
  */
 import assert from "node:assert/strict";
+import { READING, READING_ROOM } from "./view-props.ts";
 import { test } from "node:test";
 import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
@@ -24,7 +25,7 @@ function timeline(olderError: ReadError, messages: readonly Message[]): Timeline
 function page(view: TimelineView): string {
   const room: RoomView = { id: "deploy-sync", access: "readable", timeline: view, roster: { value: null, loading: false, error: null, readAt: null } };
   return renderToStaticMarkup(createElement(RoomPage, { view: room, entry: null, rooms: null, account: "alice", bar: null, stale: false, now: () => NOW,
-    loadOlder: () => undefined, retryTimeline: () => undefined, retryOlder: () => undefined, retryRoster: () => undefined, dismissTarget: () => undefined, composer: null }));
+    loadOlder: () => undefined, retryTimeline: () => undefined, retryOlder: () => undefined, retryRoster: () => undefined, dismissTarget: () => undefined, ...READING_ROOM }));
 }
 
 test("R11: an older page that failed on the network or was refused says so with its own Retry; under Direct only no endless loading", () => {
@@ -33,7 +34,7 @@ test("R11: an older page that failed on the network or was refused says so with 
     assert.ok(markup.includes("data-older-error") && markup.includes("Older messages could not be read"), `the notice (${error.network ? "network" : "refusal"})`);
     assert.ok(/data-older-error[\s\S]*?<button type="button" class="btn btn-sm"[^>]*>[\s\S]*?Retry<\/button>/.test(markup), "its own Retry");
     const filtered = renderToStaticMarkup(createElement(Timeline, { room: "deploy-sync", view: timeline(error, [roomMessage]), names: { account: "alice", displayName: () => null },
-      directOnly: true, retentionDays: 30, loadOlder: () => undefined }));
+      directOnly: true, retentionDays: 30, loadOlder: () => undefined, ...READING }));
     assert.ok(!filtered.includes("Loading older messages"), "the filtered, empty view does not say it is loading");
   }
 });
