@@ -99,7 +99,8 @@ let
     assert builtins.elem "ivm-blabber" names == flags.blabber;
     assert builtins.elem "ivm-blabber-migrate" names == flags.blabber;
     assert lib.hasInfix ":8448" proxy == flags.blabber;
-    assert lib.hasInfix "--blabber" setup == flags.blabber;
+    assert builtins.elem "ivm-blabber-setup" names == flags.blabber;
+    assert !(lib.hasInfix "blabber" setup);
     assert (c.lib.ponygirls.agenticServices ? blabberConfig) == flags.blabber;
     assert lib.hasInfix "backups" setup == flags.haystack;
     assert lib.hasInfix "redis-password"

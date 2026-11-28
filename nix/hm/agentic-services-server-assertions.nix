@@ -5,6 +5,7 @@
   serviceUsers,
   accountsKeyFile,
   blabberOrigins,
+  blabberRules,
 }:
 let
   accounts = import ../lib/service-account-options.nix { inherit lib; };
@@ -50,11 +51,40 @@ let
     ++ lib.concatLists (lib.mapAttrsToList (id: user:
       lib.optional (user.passwordHashFile != null) { name = "users.${id}.passwordHashFile"; path = user.passwordHashFile; }
       ++ lib.mapAttrsToList (tokenId: token: { name = "users.${id}.tokens.${tokenId}.tokenHashFile"; path = token.tokenHashFile; }) user.tokens
-    ) blabber.users);
+    ) blabber.users)
+    # The files setup provisions, under stateDirectory.
+    ++ lib.optional (blabber.operator.passwordHashFile == null) { name = "stateDirectory (its credentials/blabber-operator.pbkdf2)"; path = serviceUsers.blabber.operator.passwordHashFile; }
+    ++ lib.optional (blabber.agentTokenFile != null) { name = "stateDirectory (its credentials/blabber-agent.sha256)"; path = serviceUsers.blabber.agent.tokens.default.tokenHashFile; }
+    ++ lib.optional (blabber.accounts.enable && blabber.accounts.keyFile == null) { name = "stateDirectory (its credentials/blabber-accounts.key)"; path = accountsKeyFile "blabber"; };
   # The server's bound: a body of limits.bodyBytes is cut into at most this many chunks, which one source must hold.
   maxSourceChunks = 100000;
   bodyChunks = 2 * (blabber.limits.bodyBytes / (blabber.retrieval.maxChunkBytes + 1)) + 1;
   embedding = blabber.retrieval.embedding;
+  # The sizes the server's check-config computes (blabber.Config.EmbeddingSizes), counted the same way: a JSON string's
+  # serialised bytes, six bytes per escaped control character, three UTF-8 bytes per UTF-16 unit of a query.
+  escapedByteBytes = 6;
+  utf8BytesPerUnit = 3;
+  maxQueryUnits = 2048;
+  maxEmbeddingBatch = 1024;
+  jsonBytes = text: builtins.stringLength (builtins.toJSON text);
+  envelopeBytes = builtins.stringLength (builtins.toJSON ({ model = embedding.model; input = [ ]; encoding_format = "float"; }
+    // lib.optionalAttrs embedding.sendDimensions { inherit (embedding) dimensions; }));
+  requestBytes = inputs: inputBytes: envelopeBytes + inputBytes + lib.max (inputs - 1) 0;
+  batchSize = blabber.retrieval.batchSize;
+  worstDocumentRequest = requestBytes batchSize (batchSize * (jsonBytes embedding.documentPrefix + escapedByteBytes * blabber.retrieval.maxChunkBytes));
+  worstQueryRequest = requestBytes 1 (jsonBytes embedding.queryPrefix + escapedByteBytes * maxQueryUnits);
+  worstQueryInput = builtins.stringLength embedding.queryPrefix + utf8BytesPerUnit * maxQueryUnits;
+  # {"data":[...]} of one {"index":i,"embedding":[1,0,...]} per input.
+  smallestAnswer = builtins.stringLength ''{"data":[]}'' + lib.max (batchSize - 1) 0
+    + lib.foldl' (sum: index: sum + builtins.stringLength ''{"index":${toString index},"embedding":[]}'' + 2 * embedding.dimensions - 1) 0 (lib.range 0 (batchSize - 1));
+  pool = blabber.database.limits;
+  # The shared database runtime keeps this many of maxConnections out of the pool (JdbcPoolSizing.headroom).
+  poolHeadroom = 2;
+  maxQueueTimeoutMs = 600000;
+  otherProxyPorts = [ cfg.ports.searxng cfg.ports.crawl4ai ] ++ lib.optional cfg.haystack.enable cfg.ports.haystack
+    ++ lib.optional cfg.manure.enable cfg.ports.manure ++ lib.optional cfg.static.enable cfg.ports.static;
+  otherBackendPorts = [ cfg.searxng.port cfg.crawl4ai.port cfg.crawl4ai.redisPort ] ++ lib.optional cfg.haystack.enable cfg.haystack.port
+    ++ lib.optional cfg.manure.enable cfg.manure.port;
   blabberAssertions = accounts.assertions "smind.hm.services.agentic.blabber" serviceUsers.blabber
     ++ accounts.accountsAssertions {
       context = "smind.hm.services.agentic.blabber";
@@ -76,6 +106,21 @@ let
       (assertThat (bodyChunks <= maxSourceChunks) "blabber.retrieval.maxChunkBytes is too small for limits.bodyBytes: a body would need more than ${toString maxSourceChunks} chunks.")
       (assertThat (embedding == null || blabber.retrieval.batchSize <= embedding.maxBatch) "blabber.retrieval.batchSize must not exceed retrieval.embedding.maxBatch.")
       (assertThat (embedding == null || blabber.retrieval.maxChunkBytes + builtins.stringLength embedding.documentPrefix <= embedding.maxInputBytes) "blabber.retrieval.maxChunkBytes with the document prefix must fit retrieval.embedding.maxInputBytes.")
+      (assertThat (embedding == null || embedding.maxBatch <= maxEmbeddingBatch) "blabber.retrieval.embedding.maxBatch must be at most ${toString maxEmbeddingBatch}.")
+      (assertThat (embedding == null || (embedding.model != "" && embedding.revision != "")) "blabber.retrieval.embedding.model and revision must not be empty.")
+      (assertThat (embedding == null || worstDocumentRequest <= embedding.maxRequestBytes) "blabber.retrieval.embedding.maxRequestBytes must hold the largest document request (batchSize chunks of maxChunkBytes escaped characters after the document prefix).")
+      (assertThat (embedding == null || worstQueryInput <= embedding.maxInputBytes) "blabber.retrieval.embedding.maxInputBytes must hold the largest query (${toString maxQueryUnits} UTF-16 units of three bytes after the query prefix).")
+      (assertThat (embedding == null || worstQueryRequest <= embedding.maxRequestBytes) "blabber.retrieval.embedding.maxRequestBytes must hold the largest query request (every unit escaped).")
+      (assertThat (embedding == null || smallestAnswer <= embedding.maxResponseBytes) "blabber.retrieval.embedding.maxResponseBytes must hold the smallest answer to a full batch.")
+      (assertThat (embedding == null || blabberRules.operationUrl.admits embedding.operationUrl) blabberRules.operationUrl.message)
+      (assertThat (blabberRules.jdbcUrl.admits blabber.database.jdbcUrl) blabberRules.jdbcUrl.message)
+      (assertThat (blabberRules.origin.admits cfg.urls.blabber) blabberRules.origin.message)
+      (assertThat ((pool.requestConnections == null) == (pool.backgroundConnections == null)) "blabber.database.limits.requestConnections and backgroundConnections must be set together.")
+      (assertThat (pool.requestConnections == null || pool.backgroundConnections == null
+        || pool.requestConnections + pool.backgroundConnections <= pool.maxConnections - poolHeadroom) "blabber.database.limits.requestConnections + backgroundConnections must be at most maxConnections - ${toString poolHeadroom}.")
+      (assertThat (pool.queueTimeoutMs <= maxQueueTimeoutMs) "blabber.database.limits.queueTimeoutMs must be at most ${toString maxQueueTimeoutMs}.")
+      (assertThat (!(builtins.elem cfg.ports.blabber otherProxyPorts)) "ports.blabber must differ from the proxy port of every other enabled listener.")
+      (assertThat (!(builtins.elem blabber.port otherBackendPorts)) "blabber.port must differ from the backend port of every other enabled service.")
     ];
 in
 [

@@ -33,6 +33,14 @@ that runs Haystack and Manure, beside them and like them (`nix/hm/agentic-servic
 NixOS module. It is off by default (`enable = false`), unlike Haystack and Manure, because it needs a database of its
 own. Linux only.
 
+**Cutover from the pilot, in this order.** The product's default backend port, 47333, is the pilot's.
+
+1. Stop the pilot's user unit (`blabber-pilot`); it is the owner's, not the module's.
+2. Then enable the product (`enable = true`) and switch.
+
+Or keep the pilot running and choose another `port`. If the port is taken when `…-blabber` starts, its start check
+refuses with a message that names the pilot instead of failing at bind.
+
 ```nix
 { config, ... }:
 let connection = config.ponygirls.servicePostgres.connections.blabber;
@@ -57,40 +65,60 @@ in {
 
 - **Options.** Every member of the configuration that an operator sets, typed with the server's bounds; the defaults
   are the values of `docs/config.example.json` except `database.limits.maxConnections` (8, the stack's) and
-  `othersDirect` (`true`, owner decision Q209). `database` (`jdbcUrl`, `passwordFile`) is required. Accounts:
-  `operator.{login,enabled,admin,passwordHashFile}`, `users.<id>` (the stack's declared accounts; ids
-  `[a-z0-9][a-z0-9._-]{0,31}`), `agentTokenFile`, `reinstatedIds`, `accounts.*` (imperative accounts, off). Then
-  `othersDirect`, `indexing.*`, `retrieval.{maxChunkBytes,embedding,maxConcurrent,maxQueued,batchSize,leaseSeconds,
-  pollIntervalMs}`, `limits.*`, `live.*`, `presenceWindowMs`, `retention.{defaultDays,sweepIntervalMs}`,
-  `authReloadMs`, `maxConnections`, `legacyHosts`, `legacyOrigins`, `insecureHttpOrigins`, `listenAddress` (loopback
-  only) and `port` (47333). The module derives the rest: `cookieSecure` and the origins from `host` and
-  `urls.blabber`, the paths of the files setup provisions.
+  `othersDirect` (`true`, owner decision Q209). `database` (`jdbcUrl`, `passwordFile`) is required;
+  `database.limits.{startWaitMs,requestConnections,backgroundConnections}` are rendered only when set (the pool split
+  set together, at most `maxConnections - 2`). Accounts: `operator.{login,enabled,admin,passwordHashFile}`,
+  `users.<id>` (the stack's declared accounts; ids `[a-z0-9][a-z0-9._-]{0,31}`), `agentTokenFile`, `reinstatedIds`,
+  `accounts.*` (imperative accounts, off). Then `othersDirect`, `indexing.*`, `retrieval.{maxChunkBytes,embedding,
+  maxConcurrent,maxQueued,batchSize,leaseSeconds,pollIntervalMs}`, `limits.*`, `live.*`, `presenceWindowMs`,
+  `retention.{defaultDays,sweepIntervalMs}`, `authReloadMs`, `maxConnections`, `legacyHosts`, `legacyOrigins`,
+  `insecureHttpOrigins`, `listenAddress` (loopback only) and `port` (47333, not another service's). The combinations
+  `check-config` refuses that do not depend on a secret (the embedding endpoint's size bounds among them) are refused
+  at evaluation.
+- **No credential in a value.** `database.jdbcUrl` is `jdbc:postgresql://HOST[:PORT]/DATABASE` and
+  `retrieval.embedding.operationUrl` an http(s) URL, both without user information, query or fragment: the password
+  and the key come from `database.passwordFile` and `retrieval.embedding.credentialFile`. Another form is refused at
+  evaluation and never rendered (a query is refused although the server admits one: the module cannot tell a key from
+  a parameter). Haystack's and Manure's modules leave this to their servers, which refuse such a JDBC URL at start;
+  the shared model client refuses user information in an operation URL but admits a query.
 - **Accounts the module adds.** `operator`: a person and an administrator by default, with a login and no token of any
   kind. Its password hash is `operator.passwordHashFile`, or, without one, setup generates a password of 64
   hexadecimal characters once into `credentials/blabber-operator.password` (read it there to sign in) and its hash
   into `credentials/blabber-operator.pbkdf2`. `agent`: only with `agentTokenFile`, a service account of type `agent`
-  with that token (copied to `credentials/blabber-agent.token` with its digest; a changed source is refused, never
-  rotated). With `accounts.enable` and no `accounts.keyFile`, setup provisions `credentials/blabber-accounts.key`.
-  Nothing is ever derived from a token, and nothing is overwritten.
+  with that token (copied to `credentials/blabber-agent.token` with its digest; a changed or missing source is
+  refused, never rotated). With `accounts.enable` and no `accounts.keyFile`, setup provisions
+  `credentials/blabber-accounts.key`. Nothing is ever derived from a token, and nothing is overwritten.
 - **Credential files** are named by runtime paths, never values: absolute, without control characters, not under
-  `/nix`, in normal form and without store context (the client module's rules). The rendered configuration in the
-  store holds only paths.
-- **Units** (with the stack's prefix): `…-blabber-migrate` runs `check-config`, then `migrate`, after the database's
-  readiness unit, which it requires, and after setup, which it wants; `…-blabber` runs `serve` and requires the
-  migrate unit. The database and its extensions (`vector`, `pg_trgm`) are the provider's
-  (`ponygirls.servicePostgres`); the service's role is not a superuser. A changed configuration is a new file and a
-  new unit, which Home Manager restarts, as for Haystack and Manure: the server's own `authReloadMs` re-reads the same
-  immutable file. No backup unit: a dump would keep messages past their retention.
-- **Proxy.** A listener of its own on `ports.blabber` (8448) for `host.hostname` only (any other `Host` is 421):
-  `/api/` to the backend with the stack's WebSocket headers, buffering off, a read timeout of 90 s (above the longest
-  pull and the live socket's ping interval), nginx's error log off, a backend failure answered `503` with a fixed
-  `Failure` and `Retry-After: 5`. Everything else is `404` until the dashboard brings its web root.
+  `/nix`, in normal form and without store context (the client module's rules), the generated ones under
+  `stateDirectory` included. At start they are judged by where they lead, as `nix/lib/runtime-token.sh` judges a
+  token file: Blabber's setup opens each one without blocking and refuses one that is not a regular file or resolves
+  into the Nix store (a managed link to a private file is fine); the agent token is read to a bound. The rendered
+  configuration in the store holds only paths.
+- **Units** (with the stack's prefix). `…-blabber-setup` provisions and checks the credentials above; it wants and
+  follows the shared setup and `setupDependencies`, and follows the database's readiness unit. `…-blabber-migrate`
+  runs `check-config`, then `migrate`; it requires and follows Blabber's setup and the readiness unit. `…-blabber`
+  checks that its port is free, then runs `serve`; it requires and follows Blabber's setup and the migrate unit. So a
+  refused credential, a failed readiness unit or a failed migration leaves `serve` stopped, and nothing of Blabber
+  requires the shared setup or is required by another service. A changed source path or configuration is a changed
+  unit, which Home Manager restarts with the units that require it; the server's own `authReloadMs` re-reads the
+  same immutable file. The database and its extensions (`vector`, `pg_trgm`) are the provider's
+  (`ponygirls.servicePostgres`); the service's role is not a superuser. No backup unit: a dump would keep messages
+  past their retention.
+- **Proxy and the public origin.** A listener of its own on `ports.blabber` (8448): `/api/` to the backend with the
+  stack's WebSocket headers, buffering off, a read timeout of 90 s (above the longest pull and the live socket's ping
+  interval), nginx's error log off, a backend failure answered `503` with a fixed `Failure` and `Retry-After: 5`.
+  Everything else is `404` until the dashboard brings its web root. The browser's policy follows `urls.blabber` (a
+  canonical origin): its host is an allowed host, it is the allowed origin, and the cookie is `Secure` exactly when it
+  is `https`. Behind an edge that terminates TLS, set `host.scheme = "http"` and `urls.blabber` to the public
+  `https://` origin, and let the edge keep the browser's `Host`: the listener answers for its own authority and the
+  public one (any other `Host` is 421), so the account routes see the authority the browser's `Origin` names.
   `legacyHosts` and `legacyOrigins` widen what the backend accepts, not what the proxy answers.
 
-The checks: `blabber-hm-server` (the rendering, units, setup arguments, listener and refusals of the child; the native
-`check-config` accepts each rendered configuration with synthetic credential files), and Blabber's cases in the
-stack's cross-service checks (`agentic-services-hm-eval`, `agentic-services-credentials`, `service-accounts`,
-`shared-services-modules`, `shared-postgres-modules`, `hm-service-unit-graph-vm`).
+The checks: `blabber-hm-server` (the rendering, units and their relations, setup arguments, listener, port check and
+refusals of the child; the native `check-config` accepts each rendered configuration with synthetic credential
+files), and Blabber's cases in the stack's cross-service checks (`agentic-services-hm-eval`,
+`agentic-services-credentials`, `service-accounts`, `shared-services-modules`, `shared-postgres-modules`,
+`hm-service-unit-graph-vm`).
 
 ## A throwaway server: `pilot-server.sh`
 
