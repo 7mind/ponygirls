@@ -157,7 +157,9 @@ test("U16-07: a room's Join dialog ends with the room's acts when the room is co
     await page.route("**/api/v1/rooms", async (route) => {
       const answer = await route.fetch();
       const body = await answer.json() as { rooms: Array<{ room: { id: string } }> };
-      await route.fulfill({ response: answer, json: { rooms: body.rooms.filter((entry) => entry.room.id !== "lost-room") } });
+      // A read the page aborted meanwhile (a newer epoch reads the list again) can no longer be fulfilled: Playwright
+      // rejects with "Route is already handled", which is not the subject of this case.
+      await route.fulfill({ response: answer, json: { rooms: body.rooms.filter((entry) => entry.room.id !== "lost-room") } }).catch(() => undefined);
     });
     await world.say("alice", "kept-room", "a commit that makes the page read its list again");
     await dialog.waitFor({ state: "detached" });
