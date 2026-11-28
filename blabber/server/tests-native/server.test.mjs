@@ -114,7 +114,7 @@ before(async () => {
   }
   config = path.join(work, 'config.json');
   await writeFile(config, JSON.stringify({
-    listenHost: '127.0.0.1', listenPort: port, maxConnections: 64,
+    listenHost: '127.0.0.1', listenPort: port, maxConnections: 64, webRoot: null,
     database: { jdbcUrl: database.jdbcUrl, user: database.user, passwordFile: database.passwordFile, limits: database.limits },
     auth: { users, reinstatedIds: [], cookieSecure: true, allowedHosts: ['127.0.0.1'], allowedOrigins: [origin()], insecureHttpOrigins: [origin()],
       accounts: { enabled: false, keyFile: null, signup: { enabled: false, requireApproval: true, maxUsers: 100 }, enrollment: { enabled: false, ttlSeconds: 86400 },
