@@ -29,12 +29,15 @@ object Main extends IOApp {
   def run(args: List[String]): IO[ExitCode] = unobserved.around(args match {
     case List(command, path) if Commands.contains(command) =>
       stage("config", IO.blocking { val config = Config.load(Path.of(path)); (config, BlabberAuth.load(config.auth), Option.when(command == "serve")(listener(config))) }).flatMap { (config, auth, address) =>
+        // The page's files are read once, here: check-config refuses what serve would refuse; migrate serves no page.
+        (if (command == "migrate") IO.pure(None) else stage("web-root", WebRoot.load(config.webRoot))).flatMap { pages =>
         if (command == "check-config") IO.unit
         else stage("database-wait", IO.interruptibleMany(DatabaseWait.await(config.database, config.databaseStartWait, line => System.err.println(s"$Service $line")))) *>
           JdbcDatabase.service(config.database, poolSizing(config, address.nonEmpty)).adaptError(staged("database")).use { database =>
             val index = SearchIndex.create(config.retrieval.policy, config.retrieval.embedding.map(_.space), config.indexing)
-            stage("migrate", Migrations.initialize(database) *> SearchIndex.initialize(database, index)) *> address.fold(IO.unit)(serve(config, Path.of(path), auth, database, index, _))
+            stage("migrate", Migrations.initialize(database) *> SearchIndex.initialize(database, index)) *> address.fold(IO.unit)(serve(config, Path.of(path), auth, pages, database, index, _))
           }
+        }
       }.as(ExitCode.Success)
     case _ => IO.println("usage: blabber-server serve CONFIG.json | migrate CONFIG.json | check-config CONFIG.json").as(ExitCode.Error)
   })(failure)
@@ -62,9 +65,10 @@ object Main extends IOApp {
   private def listener(config: Config): (Host, Port) =
     (Host.fromString(config.listenHost).getOrElse(throw ConfigFault("invalid configuration: listenHost")), Port.fromInt(config.listenPort).getOrElse(throw ConfigFault("invalid configuration: listenPort")))
 
-  private def serve(config: Config, file: Path, auth: BlabberAuth, database: JdbcDatabase, index: PostgresRetrieval, address: (Host, Port)): IO[Unit] =
+  private def serve(config: Config, file: Path, auth: BlabberAuth, pages: Option[WebRoot.Snapshot], database: JdbcDatabase, index: PostgresRetrieval,
+    address: (Host, Port)): IO[Unit] =
     GracefulShutdown.resource.use(stop => (embeddingClient(config), ImperativeRuntime.resource(Clock.systemUTC(), PasswordHasher.Pbkdf2)).tupled
-      .use((embedding, runtime) => serveOwned(config, file, auth, database, index, embedding, runtime, address)).race(stop).void)
+      .use((embedding, runtime) => serveOwned(config, file, auth, pages, database, index, embedding, runtime, address)).race(stop).void)
   /** The configured endpoint's clients, or none: then nothing is embedded and only lexical search is served. */
   private def embeddingClient(config: Config): Resource[IO, Option[EmbeddingClients]] = config.retrieval.embedding match {
     case None => Resource.pure(None)
@@ -86,7 +90,7 @@ object Main extends IOApp {
       }
     loop(None)
   }
-  private def serveOwned(config: Config, file: Path, auth: BlabberAuth, database: JdbcDatabase, index: PostgresRetrieval, embedding: Option[EmbeddingClients],
+  private def serveOwned(config: Config, file: Path, auth: BlabberAuth, pages: Option[WebRoot.Snapshot], database: JdbcDatabase, index: PostgresRetrieval, embedding: Option[EmbeddingClients],
     runtime: ImperativeRuntime, address: (Host, Port)): IO[Unit] =
     (RoomSignals.create, Connections.create, LiveCommits.create).flatMapN { (signals, connections, commits) =>
     val time = TimeSource.system
@@ -122,7 +126,7 @@ object Main extends IOApp {
         make[SearchService].fromValue(search)
         make[LiveHub].fromValue(hub)
         make[Http].from((service: ChatService, search: SearchService, hub: LiveHub) =>
-          new Http(accounts.callers, accounts.origins, accounts.accounts, service, search, hub, connections, new WebRoot(config.webRoot, accounts.origins),
+          new Http(accounts.callers, accounts.origins, accounts.accounts, service, search, hub, connections, new WebRoot(pages, accounts.origins),
             Http.maxRequestBytes(config.limits), IO.println(_)))
         make[Sweeper].from((service: ChatService) => new Sweeper(service, time, config.retention.sweepInterval, notice))
         make[Services]

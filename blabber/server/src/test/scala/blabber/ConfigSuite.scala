@@ -314,4 +314,21 @@ final class ConfigSuite extends munit.FunSuite {
     val (missingCode, missingLine) = startFailure("check-config", write(change(List("limits", "bodyBytes"), None)).toString)
     assertEquals((missingCode, missingLine), (cats.effect.ExitCode.Error, "blabber failure stage=config code=config error=ConfigFault message=\"invalid configuration: limits.bodyBytes\"\n"))
   }
+
+  test("check-config reads the web root as serve does: a symbolic link inside it is refused, named relative to it") {
+    val credentials = blabber.support.Credentials.create()
+    val password = credentials.file("operator.pbkdf2", ponygirls.auth.Password.hash("synthetic operator password".toCharArray) + "\n")
+    val digest = credentials.file("ci.sha256", credentials.digestHex(credentials.token()) + "\n")
+    val outside = Files.writeString(Files.createTempFile("blabber-outside", ".txt"), "outside-content-canary")
+    val root = Files.createTempDirectory("blabber-web")
+    Files.writeString(root.resolve("index.html"), "<!doctype html>")
+    val users = exampleJson.hcursor.downField("auth").downField("users")
+    val configured = write(users.downArray.downField("passwordHashFile").set(Json.fromString(password)).up.up
+      .downN(1).downField("tokens").downArray.downField("hashFile").set(Json.fromString(digest)).top.get
+      .mapObject(_.add("webRoot", Json.fromString(root.toString))))
+    assertEquals(startFailure("check-config", configured.toString), (cats.effect.ExitCode.Success, ""))
+    Files.createSymbolicLink(root.resolve("linked.txt"), outside)
+    assertEquals(startFailure("check-config", configured.toString), (cats.effect.ExitCode.Error,
+      "blabber failure stage=web-root code=config error=ConfigFault message=\"invalid configuration: webRoot: linked.txt is a symbolic link\"\n"))
+  }
 }

@@ -2,11 +2,13 @@
  * The HTTP clients of the contract: generated DTOs through the generated JSON codecs (`operations.ts`). A session
  * client sends its bearer token; a person client sends the browser's cookie, `Origin`, and the actor of its tab
  * (design, sections 4.4 and 4.5). Neither follows redirects. A failure response becomes a `BlabberFailure` with the
- * server's code, status and `Retry-After`.
+ * server's code, status and `Retry-After`. A body that is not exactly the route's result, or a refusal's `Failure`,
+ * is `invalid-response`.
  */
 import { Failure_JsonCodec } from "@ponygirls/blabber-api/blabber/api/Failure.js";
 import { BlabberFailure, CLIENT_CODE, type PersonClient, PROTOCOL_VERSION, type SessionClient, type TokenSearchClient } from "./client.ts";
 import { CODEC_CONTEXT, type Operation, OPERATIONS, type RequestOf, type ResultOf } from "./operations.ts";
+import { conforms, FAILURE_SHAPE, RESULT_SHAPES } from "./shapes.ts";
 
 export const VERSION_HEADER = "X-Blabber-Version";
 export const ACTOR_HEADER = "X-Account-Actor";
@@ -42,19 +44,23 @@ class Transport {
       if (signal.aborted) throw new BlabberFailure(CLIENT_CODE.aborted, "the request was cancelled", null, null, null);
       throw new BlabberFailure(CLIENT_CODE.network, error instanceof Error ? error.message : String(error), null, null, null);
     }
-    if (response.status === 200) {
-      try {
-        return route.result.decode(CODEC_CONTEXT, JSON.parse(text));
-      } catch (error) {
-        throw new BlabberFailure(CLIENT_CODE.invalidResponse, `the response of ${route.path} is not its DTO: ${String(error)}`, response.status, null, null);
-      }
-    }
-    let failure;
+    // The generated decoders cast and do not validate: a body is read through its exact shape first (`shapes.ts`).
+    let json: unknown;
     try {
-      failure = Failure_JsonCodec.instance.decode(CODEC_CONTEXT, JSON.parse(text));
+      json = JSON.parse(text);
     } catch {
+      throw new BlabberFailure(CLIENT_CODE.invalidResponse, `status ${response.status} without a JSON body`, response.status, null, null);
+    }
+    if (response.status === 200) {
+      if (!conforms(RESULT_SHAPES[operation], json)) {
+        throw new BlabberFailure(CLIENT_CODE.invalidResponse, `the response of ${route.path} is not its DTO`, response.status, null, null);
+      }
+      return route.result.decode(CODEC_CONTEXT, json);
+    }
+    if (!conforms(FAILURE_SHAPE, json)) {
       throw new BlabberFailure(CLIENT_CODE.invalidResponse, `status ${response.status} without a Failure body`, response.status, null, null);
     }
+    const failure = Failure_JsonCodec.instance.decode(CODEC_CONTEXT, json);
     const retryAfter = response.headers.get("Retry-After");
     const retryAfterMs = retryAfter !== null && RETRY_AFTER_SECONDS.test(retryAfter) ? Number(retryAfter) * MS_PER_SECOND : null;
     throw new BlabberFailure(failure.code, failure.message, response.status, retryAfterMs, failure.reason ?? null);

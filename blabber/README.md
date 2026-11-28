@@ -110,7 +110,8 @@ in {
   past their retention.
 - **Proxy and the public origin.** A listener of its own on `ports.blabber` (8448): `/api/` to the backend with the
   stack's WebSocket headers, buffering off, a read timeout of 90 s (above the longest pull and the live socket's ping
-  interval), nginx's error log off, a backend failure answered `503` with a fixed `Failure` and `Retry-After: 5`.
+  interval), nginx's error log off, a backend failure answered `503` with a fixed `Failure` (`application/json` whatever
+  the path's extension) and `Retry-After: 5`.
   Every other path goes to the backend too, which serves the dashboard from `webRoot` (the packaged dashboard by
   default; "The web root": the page's headers and the host rule are the server's); with `webRoot = null` the server is
   headless and the listener answers `404` outside `/api/`. The browser's policy follows `urls.blabber` (a
@@ -122,7 +123,15 @@ in {
 
 The checks: `blabber-hm-server` (the rendering, units and their relations, setup arguments, listener, port check and
 refusals of the child; the native `check-config` accepts each rendered configuration with synthetic credential
-files), and Blabber's cases in the stack's cross-service checks (`agentic-services-hm-eval`,
+files), `blabber-proxy` (the rendered listener run by nginx in front of a recording stub backend that answers as the
+server does, with the packaged web root, headless and behind an edge, each case's mode declared and checked against
+the rendered `webRoot` first: the page's headers arrive as the backend sent them, none dropped or doubled, a missing
+file's included; a foreign `Host` is 421 and never forwarded; the live socket's upgrade reaches the backend in
+HTTP/1.1 with one `Sec-WebSocket-Version: 13`, and frames pass; a long poll's first bytes arrive while the backend
+still holds the answer; `/` is the backend's page, or 404 at the listener when headless; an absent backend is the
+fixed 503, decoded with the generated `Failure` codec (an obsolete envelope is refused); nothing of a request reaches
+nginx's log; the active read timeout of `/api/`, comments ignored, is the module's 90 s),
+and Blabber's cases in the stack's cross-service checks (`agentic-services-hm-eval`,
 `agentic-services-credentials`, `service-accounts`, `shared-services-modules`, `shared-postgres-modules`,
 `hm-service-unit-graph-vm`).
 
@@ -175,12 +184,18 @@ ones of the shared database runtime under `database.limits` (`startWaitMs`, `req
   47332 belong to other services); `maxConnections` is Ember's limit: every attached session holds one connection
   for its long poll.
 - `webRoot`: the directory of the dashboard's files (the package's `share/blabber/web`), an absolute path of a
-  directory, or `null`: then the server serves no page ("The web root"). **Upgrade of an existing configuration:**
-  the member is required since the dashboard's unit (U15), so a configuration written before it (by `pilot-server.sh
-  init` or by hand) is refused at start (`invalid configuration: webRoot`) until the member is added: `"webRoot": null`
-  keeps the server headless, the package's `share/blabber/web` serves the dashboard. A state directory initialised
+  directory, or `null`: then the server serves no page ("The web root"). `serve` and `check-config` read it once, at
+  the start, into memory (at most 1024 entries and 16 MiB), and refuse the start when it does not fit or holds an entry
+  that is neither a regular file nor a directory, a symbolic link included; a changed web root takes effect at the next
+  start. A custom root and its parent directories must be writable by the operator only ("The web root").
+  **Upgrade of an existing configuration:** the member is required since the dashboard's unit (U15), so a
+  configuration written before it (by `pilot-server.sh init` or by hand) is refused at start (`invalid configuration:
+  webRoot`) until the member is added: `"webRoot": null` keeps the server headless, the package's `share/blabber/web`
+  serves the dashboard. A state directory initialised
   afterwards gets `null` from the example; the Home Manager module renders it from its option `webRoot` (the packaged
-  dashboard by default), so a deployment through the module needs no edit.
+  dashboard by default), so a deployment through the module needs no edit. Since the web root is read at the start,
+  changing the files of a running server's web root changes nothing it serves until it is restarted (the module
+  restarts it when the package changes).
 - `auth` (design 4.2; Haystack's shape and key style for the shared account module, every member required):
   - `users[]`: `id` (`[a-z0-9][a-z0-9._-]{0,31}`, `DeclaredIdRules.Blabber`: the owner part of handles), `type`
     (`human` or `agent`, the account's type: `human` for a person, `agent` for a service account; `whoami` reports it
@@ -396,21 +411,42 @@ are stated in the model's comments and here; with the tests these are their refe
 
 ## The web root
 
-The dashboard's files (design 7.1), as Haystack serves its own (`http/WebRoot.scala`): every `GET` outside `/api/` names
-a regular file under `webRoot` whose real path stays inside it, `index.html` for `/`; anything else is `not-found` ("no
-such file"), with no fallback to the index for unknown paths. Without a `webRoot` such a path is `not-found` ("unknown
-operation") as before. No credential is read. The transport rule of design 4.5 holds as for every route but versions and
-health (R52): exactly one `Host`, one of `allowedHosts`, and at most one `Origin`, allowed and of the request's security
-class (`OriginPolicy.validateTransport` of the shared module), otherwise `forbidden` ("disallowed host or origin").
+The dashboard's files (design 7.1, `http/WebRoot.scala`) are a snapshot: `serve` (and `check-config`, which refuses what
+`serve` would refuse) reads `webRoot` once, at the start, into memory, and no request touches the file system, so a
+file changed, added or replaced by a link afterwards is not served until the next start. The configured root is
+resolved once (the package's `share/blabber/web` is a link to the web build's directory, which holds no links); below
+it nothing is followed: every entry, read without following links, must be a regular file or a directory (a symbolic
+link, a socket, a pipe or a device is refused), every file is opened without following a link and must have exactly
+the length seen when it was enumerated. The snapshot holds at most 1024 entries, files and directories
+(`WebRoot.MaxEntries`), and 16 MiB (`WebRoot.MaxBytes`), counted while enumerating and before a body is read. Any of
+these, or an entry that cannot be read or disappears, refuses the start (`stage=web-root code=config`) with a message
+that names the entry relative to the root, or the limit and what was found, never content or an exception's text.
+
+What remains is a window during the load at start, because the root is read by paths: somebody who can write into the
+web root or into one of its parent directories could make the server read a file from outside the root (a directory
+replaced by a link between the check and the open), and that file would then be served. The same access already lets
+them replace the page itself. The packaged root lies in the Nix store and cannot be changed; a custom root and its
+parent directories must be writable by the operator only. Such a writer can also delay or prevent the start (a file
+replaced by a pipe). Closing the window needs file access relative to an open directory, which the native executable
+does not have without a bridge such as Manure's (`manure.storage.PosixNative`).
+ A `GET` outside `/api/` names a file of the snapshot exactly by its decoded
+segments, `index.html` for `/`; an empty segment, a dot segment, an encoded separator or a trailing slash names
+nothing, and anything else is `not-found` ("no such file"), with no fallback to the index for unknown paths. Without
+a `webRoot` such a path is `not-found` ("unknown operation") as before. No credential is read. The transport rule of
+design 4.5 holds as for every route but versions and health (R52): exactly one `Host`, one of `allowedHosts`, and at
+most one `Origin`, allowed and of the request's security class (`OriginPolicy.validateTransport` of the shared
+module), otherwise `forbidden` ("disallowed host or origin").
 
 Every file carries the page's headers: `Content-Security-Policy` (`default-src 'self'; script-src 'self'; style-src
 'self'; connect-src 'self'; img-src 'self'; font-src 'self'; object-src 'none'; base-uri 'none'; form-action 'self';
 frame-ancestors 'none'`: the `<meta>` of `index.html` without `frame-ancestors`, which a `<meta>` cannot carry),
-`X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`, `Referrer-Policy: no-referrer`. A file name with a content
-hash of the build (`index-<hash>.js`) is `public, max-age=31536000, immutable`; every other file (the index, the shared
-account module, `/ui/`) is `no-store` without `ETag` or `Last-Modified`, because the Nix store normalises modification
-times. The request log names the route `static` and no caller. In the Home Manager deployment the proxy serves these
-files itself (design 11.3, unit U10, not built); its headers must be the same.
+`X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`, `Referrer-Policy: no-referrer`; so does every refusal of the
+route with a web root (`not-found`, `forbidden`), after the `Failure`'s own headers. A file name with a content hash of
+the build (`index-<hash>.js`) is `public, max-age=31536000, immutable` with an `ETag` of its content (an
+`If-None-Match` that matches it, compared weakly, is `304`); every other file (the index, the shared account module, `/ui/`) is `no-store`
+without `ETag`. No file carries `Last-Modified`: the Nix store normalises modification times. The type is the one
+http4s gives the file name's extension, none without one. The request log names the route `static` and no caller. In
+the Home Manager deployment the listener passes these answers from the backend unchanged (check `blabber-proxy`).
 
 ## Search
 
@@ -730,7 +766,7 @@ result that counts is the verify target:
 ```bash
 scripts/verify blabber        # nix build .#verify-blabber: blabber (the package, with the dashboard's type check and Node cases),
                               # blabber-jvm, blabber-native, blabber-browser, blabber-contract-suite, blabber-hm-eval,
-                              # ponygirls-blabber, shared-jvm, account-web-browser
+                              # blabber-hm-server, blabber-proxy, ponygirls-blabber, shared-jvm, account-web-browser
 nix build .#checks.x86_64-linux.blabber-jvm
 ```
 
@@ -808,7 +844,8 @@ executable over loopback HTTP on the fixture's database as its role without supe
 an administrator's account as an ordinary token, the limits `whoami` reports, a long poll whose client disconnects, an
 activity of ruling R24 and its outlook, a refusal with a reason and one without, a bearer caller's refused upgrade to
 the live socket, a person's password sign-in on the account plane and an administrator's browser session, the
-person's token as a password refused as a wrong password is, a bearer token on the account plane unauthorized). The
+person's token as a password refused as a wrong password is, a bearer token on the account plane unauthorized, and a
+second server with a web root serving its index page, a hashed asset and a missing file with the page's headers). The
 same file runs against the JVM jar when `BLABBER_SERVER_COMMAND` names a script that runs it.
 
 ```bash
