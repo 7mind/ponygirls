@@ -24,12 +24,13 @@
  *
  * Semantic and Hybrid search. The throwaway server's configuration names the scripted embedding endpoint
  * (`src/embedding/endpoint.ts`) on the port `BLABBER_REAL_EMBEDDING_PORT`, which this process serves; nothing calls it
- * before this process runs, as no message exists before. `index.settled` posts a marker in a room of its own whose id
- * sorts after every room a case names, as the `service` account, and waits until the endpoint has received that
- * message's document: the server's one indexing worker claims its jobs in the order of their source ids (room, then
- * sequence) and publishes each before it claims the next, so every message posted before the marker is embedded by then.
- * `index.hold` is the endpoint's hold. The configuration also raises the post limit (`POSTS_PER_MINUTE`), which the case
- * of the ranking window needs.
+ * before this process runs, as no message exists before. The server's one indexing worker claims its due jobs in the
+ * order of their source ids (room id, then sequence) and publishes each before it claims the next. A case searches by
+ * meaning in a room whose id sorts before every other room's (`meaningRoom`), so its messages are claimed before the
+ * backlog of every other case's; `index.settled(room)` posts a marker, as the `service` account, in the room
+ * `<room>.index`, whose id sorts right after the case's room and before any other, and waits until the endpoint has
+ * received that marker's document: every message posted in the case's room before the marker is embedded by then.
+ * `index.hold` is the endpoint's hold.
  *
  * The server limits password sign-ins per client address (ten a minute). The loopback client stands where the
  * deployment's reverse proxy stands, which the server trusts for `X-Forwarded-For`: each world signs in as a client
@@ -80,34 +81,35 @@ const LOGIN: Readonly<Record<PersonAccount, { login: string; password: string }>
 const fetcher: typeof fetch = (input, init) => fetch(input, init);
 const never = new AbortController().signal;
 
-/** `limits.postsPerMinute` of the throwaway configuration (`tests/run-real.sh`). */
-const POSTS_PER_MINUTE = Number(required("BLABBER_REAL_POSTS_PER_MINUTE"));
-
 /**
- * The configuration `blabber/scripts/pilot-server.sh` writes, with what `tests/run-real.sh` changes in it: the example's
- * limits but the post limit, no `othersDirect`, the scripted embedding endpoint.
+ * The configuration `blabber/scripts/pilot-server.sh` writes, with the scripted embedding endpoint that
+ * `tests/run-real.sh` adds: the example's limits, no `othersDirect`.
  */
 const profile: WorldProfile = {
   controlsTime: false, observesPulls: false, settlesLive: true, othersDirect: "refused", searchBuilt: true, scriptedEmbedding: true, liveSocket: true,
-  rawHttp: true, setsHeads: false, browsers: true, limits: Object.freeze({ ...PRODUCTION_LIMITS, postsPerMinute: POSTS_PER_MINUTE }),
+  rawHttp: true, setsHeads: false, browsers: true, limits: PRODUCTION_LIMITS,
 };
 
 const embedding = await startScriptedEmbedding(Number(required("BLABBER_REAL_EMBEDDING_PORT")));
 after(() => embedding.close());
-/** The room of the index's barrier markers: its id sorts after every room a case names and every socket barrier room. */
-const INDEX_ROOM = `zzzzz-${unique("index")}`;
-let indexSession: Promise<{ client: ReturnType<typeof httpSessionClient>; key: string }> | undefined;
+/** The session of the `service` account in each case room's index barrier room. */
+const indexSessions = new Map<string, Promise<{ client: ReturnType<typeof httpSessionClient>; key: string }>>();
 const index: IndexControl = {
-  settled: async () => {
-    indexSession ??= (async () => {
-      const client = httpSessionClient({ origin, token: TOKEN.service, fetch: fetcher });
-      const key = `pi:${unique("index")}`;
-      await client.attach(attachRequest(INDEX_ROOM, key, "index", Accept.Room, undefined), never);
-      return { client, key };
-    })();
-    const { client, key } = await indexSession;
+  settled: async (room) => {
+    const barrier = `${room}.index`;
+    let session = indexSessions.get(barrier);
+    if (session === undefined) {
+      session = (async () => {
+        const client = httpSessionClient({ origin, token: TOKEN.service, fetch: fetcher });
+        const key = `pi:${unique("index")}`;
+        await client.attach(attachRequest(barrier, key, "index", Accept.Room, undefined), never);
+        return { client, key };
+      })();
+      indexSessions.set(barrier, session);
+    }
+    const { client, key } = await session;
     const marker = `m${randomBytes(8).toString("hex")}`;
-    await client.post(new PostRequest(INDEX_ROOM, key, [], marker, undefined, unique("request")), never);
+    await client.post(new PostRequest(barrier, key, [], marker, undefined, unique("request")), never);
     await embedding.seen(marker);
   },
   hold: (marker) => embedding.hold(marker),

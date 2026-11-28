@@ -149,8 +149,11 @@ export interface IndexHold {
 
 /** The world's view of the service's indexing for semantic search, over the scripted vectors. */
 export interface IndexControl {
-  /** Resolves once every message posted before the call and not held is embedded. */
-  settled(): Promise<void>;
+  /**
+   * Resolves once every message posted in `room` before the call and not held is embedded. `room` is a room of
+   * `meaningRoom()`, whose id sorts before every other room's.
+   */
+  settled(room: string): Promise<void>;
   /** Keeps every message posted from now on whose body contains `marker` unembedded until the hold is released. */
   hold(marker: string): IndexHold;
 }

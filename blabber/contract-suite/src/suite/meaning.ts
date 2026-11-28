@@ -11,7 +11,8 @@
  * its words: no case asserts more of an order than that the nearest message has the highest score of an answer (R47).
  *
  * Every search names the case's room, so that nothing outside the case is in its scope; a case asserts sequence
- * numbers and counts, never message text.
+ * numbers and counts, never message text. The room is of `meaningRoom`, not the one the case is given: a real server
+ * embeds in the order of room ids, and that room's id sorts before every other case's.
  */
 import assert from "node:assert/strict";
 import { randomBytes } from "node:crypto";
@@ -20,7 +21,7 @@ import { SearchRequest } from "@ponygirls/blabber-api/blabber/api/SearchRequest.
 import type { SearchResult } from "@ponygirls/blabber-api/blabber/api/SearchResult.js";
 import { FAILURE_CODE, type PersonClient } from "../client.ts";
 import { CONCEPT } from "../embedding/scripted.ts";
-import { type Agent, type ContractWorld, agent, indexOf, joined, never, post, RATE_WINDOW_MS, refusedWith, type Scenario, signIn, type WorldProfile } from "./world.ts";
+import { type Agent, type ContractWorld, agent, indexOf, joined, never, post, refusedWith, type Scenario, signIn, type WorldProfile } from "./world.ts";
 
 /** The library's ranking window of one leg (`CandidatePolicy.candidatesPerLeg`): Semantic's `rankingLimit`. */
 const SEMANTIC_WINDOW = 1_000;
@@ -32,6 +33,11 @@ const LEXICAL_ONLY = 5;
 /** The query of every case: a word of the harbour concept. */
 const QUERY = CONCEPT.harbour[0];
 const MEANING_MODES = [SearchMode.Semantic, SearchMode.Hybrid] as const;
+
+/** A room whose id sorts before every room of the suite's other cases ("room-", "zzzz-"): see `IndexControl.settled`. */
+function meaningRoom(): string {
+  return `00-${randomBytes(6).toString("hex")}`;
+}
 
 /** A word of no concept that no other message uses. */
 function word(): string {
@@ -90,25 +96,29 @@ async function posted(sender: Agent, room: string, body: string): Promise<number
 }
 
 /**
- * Posts every body in order; in a world with a clock it lets the post limit's minute pass after each full minute's
- * worth, otherwise the world's limit must admit them all.
+ * Posts every body in order, as agent sessions of `first` that each post at most the world's limit of a minute (the
+ * post limit is a participant's), so that no world needs a raised limit or a clock.
  */
-async function postAll(world: ContractWorld, profile: WorldProfile, sender: Agent, room: string, bodies: readonly string[]): Promise<number[]> {
+async function postAll(world: ContractWorld, profile: WorldProfile, room: string, bodies: readonly string[]): Promise<number[]> {
   const perMinute = profile.limits.postsPerMinute;
-  if (world.clock === undefined) assert.ok(perMinute >= bodies.length, `the world's post limit (${perMinute} a minute) admits ${bodies.length} posts`);
+  const writers: Agent[] = [];
+  for (let n = 0; n * perMinute < bodies.length; n++) writers.push(await agent(world, "first", room, `writer${n}`));
+  assert.ok(writers.length <= profile.limits.participantsPerRoom, `${writers.length} writers fit the room`);
   const seqs: number[] = [];
   for (const [index, body] of bodies.entries()) {
-    if (world.clock !== undefined && index > 0 && index % perMinute === 0) await world.clock.advance(RATE_WINDOW_MS);
-    seqs.push(await posted(sender, room, body));
+    const writer = writers[Math.floor(index / perMinute)];
+    if (writer === undefined) throw new Error("a body without its writer");
+    seqs.push(await posted(writer, room, body));
   }
   return seqs;
 }
 
 export function meaningCases(scenario: Scenario): void {
-  scenario("R42: countScope and rankingLimit per mode: Lexical counts exact matches without a limit, Semantic and Hybrid their candidate window", ["embedding", "browsers"], async (world, room) => {
+  scenario("R42: countScope and rankingLimit per mode: Lexical counts exact matches without a limit, Semantic and Hybrid their candidate window", ["embedding", "browsers"], async (world) => {
+    const room = meaningRoom();
     const writer = await agent(world, "first", room, "writer");
     await posted(writer, room, near());
-    await indexOf(world).settled();
+    await indexOf(world).settled(room);
     const person = await signIn(world, "first");
     const answers = [];
     for (const mode of [SearchMode.Lexical, ...MEANING_MODES]) {
@@ -122,12 +132,13 @@ export function meaningCases(scenario: Scenario): void {
     ]);
   });
 
-  scenario("Semantic finds the nearest message, which shares no word with the query, with the highest score of the answer; Lexical does not find it", ["embedding", "browsers"], async (world, room) => {
+  scenario("Semantic finds the nearest message, which shares no word with the query, with the highest score of the answer; Lexical does not find it", ["embedding", "browsers"], async (world) => {
+    const room = meaningRoom();
     const writer = await agent(world, "first", room, "writer");
     const nearest = await posted(writer, room, near());
     await posted(writer, room, plain());
     await posted(writer, room, far());
-    await indexOf(world).settled();
+    await indexOf(world).settled(room);
     const person = await signIn(world, "first");
     const semantic = await search(person.client, SearchMode.Semantic, room, 0, PAGE_LIMIT);
     const scores = new Map(semantic.hits.map((hit) => [hit.message.seq, hit.score]));
@@ -138,11 +149,12 @@ export function meaningCases(scenario: Scenario): void {
     assert.deepEqual([seqsOf(lexical), lexical.total], [[], 0n], "Lexical finds no message without the query's word");
   });
 
-  scenario("R42, R43: Semantic and Hybrid count every message of their candidate window, paging reaches exactly them, the total stays within rankingLimit, and an offset at the window is invalid", ["embedding", "browsers"], async (world, room) => {
+  scenario("R42, R43: Semantic and Hybrid count every message of their candidate window, paging reaches exactly them, the total stays within rankingLimit, and an offset at the window is invalid", ["embedding", "browsers"], async (world) => {
+    const room = meaningRoom();
     const writer = await agent(world, "first", room, "writer");
     const all = [];
     for (const body of [near(), farMatch(), plain(), far()]) all.push(await posted(writer, room, body));
-    await indexOf(world).settled();
+    await indexOf(world).settled(room);
     const person = await signIn(world, "first");
     for (const mode of MEANING_MODES) {
       const { first, seqs } = await everything(person.client, mode, room, 1);
@@ -154,12 +166,13 @@ export function meaningCases(scenario: Scenario): void {
     }
   });
 
-  scenario("total never counts a message the caller may not see: a direct message between others, the nearest to the query, is neither counted nor returned, for a member and for an administrator without othersDirect", ["embedding", "browsers"], async (world, room) => {
+  scenario("total never counts a message the caller may not see: a direct message between others, the nearest to the query, is neither counted nor returned, for a member and for an administrator without othersDirect", ["embedding", "browsers"], async (world) => {
+    const room = meaningRoom();
     const sender = await agent(world, "first", room, "sender");
     const recipient = await agent(world, "second", room, "recipient");
     const visible = [await posted(sender, room, plain()), await posted(recipient, room, far())];
     const direct = (await post(sender, room, [recipient.handle], near(), undefined)).seq;
-    await indexOf(world).settled();
+    await indexOf(world).settled(room);
     const party = await signIn(world, "first");
     const member = await joined(world, "third", room);
     const administrator = await signIn(world, "administrator");
@@ -173,11 +186,12 @@ export function meaningCases(scenario: Scenario): void {
     }
   });
 
-  scenario("pending counts a message in scope that is not embedded yet, which total does not count and no page returns; once embedded it moves to total", ["embedding", "browsers"], async (world, room) => {
+  scenario("pending counts a message in scope that is not embedded yet, which total does not count and no page returns; once embedded it moves to total", ["embedding", "browsers"], async (world) => {
+    const room = meaningRoom();
     const writer = await agent(world, "first", room, "writer");
     const embedded = await posted(writer, room, plain());
     const index = indexOf(world);
-    await index.settled();
+    await index.settled(room);
     const person = await signIn(world, "first");
     const marker = word();
     const hold = index.hold(marker);
@@ -195,19 +209,19 @@ export function meaningCases(scenario: Scenario): void {
         hold.release();
       }
     })();
-    await index.settled();
+    await index.settled(room);
     for (const mode of MEANING_MODES) {
       const result = await search(person.client, mode, room, 0, PAGE_LIMIT);
       assert.deepEqual([sorted(seqsOf(result)), result.total, result.pending], [sorted([embedded, held]), 2n, 0n], `${mode}: once it is embedded`);
     }
   });
 
-  scenario("the candidate window: with more embedded messages in scope than one leg holds, Semantic counts and pages its window only, and Hybrid the distinct union with the lexical leg", ["embedding", "browsers"], async (world, room, profile) => {
-    const writer = await agent(world, "first", room, "writer");
-    const seqs = await postAll(world, profile, writer, room, [...Array.from({ length: SEMANTIC_WINDOW }, near), ...Array.from({ length: LEXICAL_ONLY }, farMatch)]);
+  scenario("the candidate window: with more embedded messages in scope than one leg holds, Semantic counts and pages its window only, and Hybrid the distinct union with the lexical leg", ["embedding", "browsers"], async (world, _room, profile) => {
+    const room = meaningRoom();
+    const seqs = await postAll(world, profile, room, [...Array.from({ length: SEMANTIC_WINDOW }, near), ...Array.from({ length: LEXICAL_ONLY }, farMatch)]);
     const nearest = seqs.slice(0, SEMANTIC_WINDOW);
     const matching = seqs.slice(SEMANTIC_WINDOW);
-    await indexOf(world).settled();
+    await indexOf(world).settled(room);
     const person = await signIn(world, "first");
     const semantic = await everything(person.client, SearchMode.Semantic, room, PAGE_LIMIT);
     assert.equal(semantic.first.total, BigInt(SEMANTIC_WINDOW), "Semantic: total is the window");
