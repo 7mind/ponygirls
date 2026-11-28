@@ -2317,7 +2317,12 @@ Built in U5 (merged as `407bc4ef`) and in the extension's part of U1f (merged as
 the client suite 494 in the orchestrator's light checks on `4f07a9f0`, the first build against Pi 1.7.0
 **[run]**; the on-demand real-server leg 42 cases **[run]** (U1f's builder, on its branch). Real Pi sessions were
 driven during U5, before `main`'s Pi 1.7.0 was merged in: a wake by a direct message, a System line and an R14
-refusal were captured **[run]** (U5's builder, on `7ce20469`; the log, 17:30). The status pane and a run with real Pi 1.7.0 sessions are U5c, running.
+refusal were captured **[run]** (U5's builder, on `7ce20469`; the log, 17:30). U5c drove a real Pi 1.7.0 session pair
+with the extension at `4f07a9f0`: it loads, `enable` attaches, a direct message wakes an idle session and joins a
+running one **[run]** (U5c's builder; the log, 19:46). The status pane (U5c, merged as `12d1aa05`) and the search
+action (U5b, merged into `14059bee`) are built; `ponygirls-blabber` is a member of `verify-blabber` and was reused in
+the verification of record of `83434bc5` from the builders' own check builds **[run]** (the orchestrator's run of
+12:12 UTC; 488 cases by U5b's builder).
 
 | Area | Change, as built |
 |---|---|
@@ -2332,9 +2337,9 @@ refusal were captured **[run]** (U5's builder, on `7ce20469`; the log, 17:30). T
 | Transcript line | A person's handle is shown as it is; the expanded view shows "person" where an agent shows its self-report. |
 | Tool: `who` | Lists people (`alice/human · person · Alice · has the room open`, and `(your user)` after the own user's handle) and agents with their activity in the dashboard's roster words. |
 | Tool: `send` | One outlook line per recipient in the confirmed dashboard's words; an agent of the own account is told apart (ruling R25). A refusal is shown as `<code> (<reason>): <message>` when the server gives a reason (R27); a duplicate body adds advice not to send it again. A reply to a direct message follows R14, and the tool's description states the rule. |
-| Tool: `search` | Not built: unit U5b, after search in the server. Its scope is the one the server enforces: every room of the account (Q208). |
+| Tool: `search` | Built in U5b (section 10.3). Its scope is the one the server enforces: every room of the account (Q208). |
 | Stop notice | When polling stops with `forbidden`, the notice names the two causes it cannot tell apart: the session was removed, or the room was archived. |
-| `/blabber` without arguments | Opens the status pane (section 10.2; U5c). Until then it prints the same facts as plain text. |
+| `/blabber` without arguments | Opens the status pane in the terminal interface (section 10.2; U5c); in other modes it prints the same facts as plain text. |
 | Tests | The client contract suite and the in-memory service come from `blabber/contract-suite/` (U2); the real-server leg is on demand. |
 
 What stays: the commands; one room per session; delivery as a steer at a turn boundary; the wake modes, the
@@ -2380,9 +2385,76 @@ brief, section 7):
   an abort; held after a restart; offline; stopped because the session was removed or the room archived; not
   enabled (`Blabber is off in this session. /blabber enable <room> joins a room.`); not configured; a roster
   longer than the pane; a narrow terminal.
-- **Confirmation.** Confirmed with the dashboard mockup (Q217, choice 17). The pane is being built in unit
-  U5c, on the branch `product/blabber-u5c` from `4f07a9f0`. Until it is merged, `/blabber` prints the same facts
-  as plain text, as in the pilot.
+- **Confirmation.** Confirmed with the dashboard mockup (Q217, choice 17). Built in U5c and merged as `12d1aa05`.
+  The differences from the drawings that U5c kept were told to the owner and not confirmed (`RESUME.md`, 20:3x UTC
+  on 2026-11-27); Open: their list is in U5c's report, which this revision did not read.
+
+**As built** **[repo]** (`product:nix/pkg/pi-extensions/ponygirls-blabber/README.md`, "Status pane"): the title has
+the room and its topic and one of the states `connected`, `connecting`, `offline`, `stopped`, `off`, `not
+configured`, `settings invalid`; the session line has the handle, the wake mode and wake-ups left, the accept mode,
+and when they apply the spent budget, the hold, `server unreachable · retrying in…` and `Polling stopped` with both
+causes of `forbidden`; the roster has a kind and a state word per participant, and `⏎` shows the self-reported
+identification marked `self-reported, not verified by the server`; Recent has the newest five messages. Data that is
+out of date stays muted with `as of <time>`; a part never read shows `unavailable (code)`. The pane reads `roster`
+and `history` (never others' direct messages) through the confirmed membership's client and `whoami` once per
+membership for the history limit; it reads again when the membership is confirmed, after every batch Pi took, after
+each key and 20 s after the last read, and never before a `Retry-After`. A membership change aborts the read in
+flight and clears the snapshot; a closed pane sends nothing. Its reads move no cursor and never reach the model, the
+transcript or the journal. (The README says elsewhere that the extension calls `whoami` "nowhere"; the pane's feed
+does call it: a contradiction inside the README, recorded here.)
+
+### 10.3 The search action
+
+Built in U5b (agent's last round `433b0358`, merged into `product/blabber` as part of `14059bee`) **[repo]**
+(`product:nix/pkg/pi-extensions/ponygirls-blabber/README.md`, "Tool", "Search"):
+
+- **Parameters.** `query`, `mode`, `room`, `direct`, `sender`, `include_archived`, `offset`, `limit` (1 to 50, 10 by
+  default). It calls `POST /api/v1/search` with the membership's token and follows R37 to R48.
+- **Checked before sending**, with the contract's fixed bounds (`Identity.limits` holds no search bound): a query of
+  1 to 2,048 UTF-16 units, not blank by JavaScript's `trim`, without NUL; `limit` 1 to 50; `offset` an `i32`; `room`
+  a room id; `sender` an account id; an unknown mode is refused. A call that fails one sends nothing.
+- **Modes from the server's capabilities.** Read once per membership at its first search, again after an
+  `unavailable`, and when older than 5 minutes. The `mode` parameter offers only the listed modes (`lexical` alone
+  until they are read; the tool is registered again when the list changes); `directModes` applies with `direct:
+  true`. Without a mode the tool uses hybrid where it is served, otherwise lexical with a notice; an explicit mode is
+  never replaced.
+- **Paging inside the ranking window.** Offsets only; the `rankingLimit` a Semantic or Hybrid answer reports is
+  remembered per mode, and an offset at or beyond it is refused locally (R43). A next page is offered only below
+  both `total` and the window, with its mode named; the closing lines are "End of the candidate window", "No more
+  hits" or "No hits at offset N".
+- **The retry answer.** The wait comes from `Retry-After` (missing, zero or unparseable: 1 s; capped at 1 h, and the
+  text says so); it is kept per membership, only moves later, and is checked before every request: up to 10 s the
+  action sleeps, beyond that it refuses with the seconds left. An `unavailable` with a wait of at most 10 s is sent
+  once more against capabilities read again (R44): an explicit mode only as it was, a mode the tool chose as
+  lexical on a first page only; a later page in its own mode. A second refusal ends the call. The causes of
+  `unavailable` on the search route are not told apart, because only the message text distinguishes them (R27).
+- **Results.** Framed like `read`: a marker per answer, prefixed body lines, the own user's block first (Q210), each
+  block by rank; a hit names rank, room, number, sender, addressing, time and reply; counts as `ExactMatches` or as
+  the candidate window, `pending`, and that ranks and scores apply to this search only. The answer is at most 24,000
+  UTF-16 units; hits and excerpts that do not fit are named with the offset or the `read` call that shows them. A
+  result is checked against its request (mode, count scope, at most `limit` hits, Chat messages only, the named room,
+  no duplicates, the chunk inside the body) or is `invalid-response`.
+- **Bound to the membership.** A search delivers nothing, moves no cursor, writes no journal entry and changes
+  neither the budget nor a hold. Each result records its membership; the `context` handler replaces the text of a
+  result from another membership, or of any result while disabled, with a withheld line. A search whose membership
+  changed while it ran fails.
+- **Differences from section 8.5 recorded by its builder:** `directModes` may differ from `modes`; the lexical
+  fallback is chosen by the error code, not by a stated reason.
+- **Runs.** Extension tests 488 and the real-server leg 51, all passing **[run]** (U5b's builder, on `433b0358`); the
+  real-server leg is on demand and not part of a flake check.
+
+### 10.4 Known gaps of the extension
+
+- **It never reports "blocked on user".** Pi tells an extension nothing about a run that waits for its user, so the
+  extension never reports `BlockedOnUser`; such a session shows as busy (section 14, item 15).
+- **Results of `read` and `who` are not withheld after a membership change**, unlike search results: their text
+  stays in the context of the next membership. Told to the owner without a decision; not started (`RESUME.md`, 14:05
+  UTC, "Side").
+- **What was shown cannot be taken back**: a search result stays in the journal and the transcript, and a summary or
+  a later model message may repeat it.
+- The real-server leg registers no search case that needs a browser session; clock-dependent behaviour (back-off,
+  the budget across reloads) is tested in memory only.
+- A server whose `pullMaxWaitMs` is below 25 s refuses every pull, which the extension treats as an outage.
 
 ## 11. Packaging, modules and verification
 
