@@ -90,6 +90,27 @@ check "a mixed-case host name gives a lower-case allowed host and origin" equals
 check "on port 80 the origin names no port" equals "$(config "$work/padded/config.json" 'c["auth"]["allowedOrigins"]')" '["http://127.0.0.1"]'
 check "init refuses a directory that is not empty and leaves its configuration alone" equals "$(status_of "$tool" init "$state")" 1
 
+# A database given at init: no cluster, the configuration names it, and run starts none.
+check "the --database-* options go together" equals "$(status_of "$tool" init "$work/partial" --database-url jdbc:postgresql://127.0.0.1:5/blabber)" 2
+check "--database-url is a JDBC URL of PostgreSQL without user information or query" equals \
+  "$(status_of "$tool" init "$work/badurl" --database-url 'jdbc:postgresql://u:p@127.0.0.1:5/blabber?x=1' --database-user blabber --database-password-file /secret)" 2
+check "--database-password-file is an absolute path" equals \
+  "$(status_of "$tool" init "$work/relative" --database-url jdbc:postgresql://127.0.0.1:5/blabber --database-user blabber --database-password-file secret)" 2
+check "a refused init with a database creates nothing" equals "$(find "$work" -maxdepth 1 \( -name partial -o -name badurl -o -name relative \) | wc -l)" 0
+env -u POSTGRES_HOME "$tool" init "$work/external" --listen "127.0.0.1:$port" --database-url jdbc:postgresql://127.0.0.1:5/given \
+  --database-user given --database-password-file /run/given-password >/dev/null
+check "init with a database needs no POSTGRES_HOME and makes no cluster" test ! -e "$work/external/pgdata" -a -f "$work/external/external-database"
+check "init with a database names it in the configuration" equals \
+  "$(config "$work/external/config.json" '[c["database"]["jdbcUrl"], c["database"]["user"], c["database"]["passwordFile"], c["auth"]["users"], c["listenPort"]]')" \
+  "[\"jdbc:postgresql://127.0.0.1:5/given\",\"given\",\"/run/given-password\",[],$port]"
+"$tool" add-user "$work/external" given-user >/dev/null
+check "add-user works on a state directory with a given database" equals "$(config "$work/external/config.json" '[u["id"] for u in c["auth"]["users"]]')" '["given-user"]'
+check "an unknown option of run is a usage error" equals "$(status_of "$tool" run "$work/external" --serve /bin/true)" 2
+check "run --server refuses what is not an executable file by an absolute path" equals \
+  "$(env -u POSTGRES_HOME "$tool" run "$work/external" --server relative/blabber-server 2>&1 >/dev/null; printf 'status %s' "$?")" \
+  "pilot-server.sh: --server names no executable file by an absolute path: relative/blabber-server
+status 1"
+
 # Eight concurrent add-user calls for one id: one adds the user, seven are refused, nothing is overwritten.
 for n in 1 2 3 4 5 6 7 8; do
   (status_of "$tool" add-user "$state" same >"$work/same.$n.status") &

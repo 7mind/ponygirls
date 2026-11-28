@@ -1359,6 +1359,12 @@
           haystack-native = import ./nix/tests/haystack-native.nix { inherit pkgs; haystackPackage = self.packages.${system}.haystack; };
           blabber = self.packages.${system}.blabber;
           blabber-native = import ./nix/tests/blabber-native.nix { inherit pkgs; blabberPackage = self.packages.${system}.blabber; };
+          # The contract suite's real-server world against the packaged native executable on the owned fixture (U12).
+          blabber-contract-native = import ./nix/tests/blabber-contract-native.nix {
+            inherit pkgs;
+            blabberPackage = self.packages.${system}.blabber;
+            piExtensions = self.packages.${system}.ponygirls-pi-extensions;
+          };
           # The dashboard in Chromium against the contract suite's in-memory service (U15); the package's build holds the
           # dashboard's type check and Node cases.
           blabber-browser = pkgs.callPackage ./nix/tests/blabber-browser.nix { blabberWeb = self.packages.${system}.blabber.web; };
@@ -1491,7 +1497,7 @@
                 manure-posix-acceptance manure-nixos-eval manure-hm-eval shared-jvm account-web-browser;
             };
             blabber = {
-              inherit (checks) blabber blabber-jvm blabber-native blabber-browser blabber-contract-suite blabber-hm-eval blabber-hm-server blabber-proxy
+              inherit (checks) blabber blabber-jvm blabber-native blabber-contract-native blabber-browser blabber-contract-suite blabber-hm-eval blabber-hm-server blabber-proxy
                 ponygirls-blabber shared-jvm account-web-browser;
             };
             crossService = {
