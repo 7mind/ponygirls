@@ -1,6 +1,8 @@
 import {it,before,after} from 'node:test';
 import assert from 'node:assert/strict';
-import {writeFile,readFile} from 'node:fs/promises';
+import {writeFile,rename} from 'node:fs/promises';
+import path from 'node:path';
+import {randomBytes,createHash} from 'node:crypto';
 import {once} from 'node:events';
 import WebSocket from 'ws';
 import {fixture,api,encode,decode,passwordHash,sleep} from './fixture.mjs';
@@ -15,9 +17,17 @@ const fault=async(response,status,code)=>{
  assert.equal(response.status,status);assert.equal(response.headers.get('cache-control'),'no-store');
  assert.deepEqual(await response.json(),{error:{code,message:code.replaceAll('-',' ')}});
 };
+// Atomic replacement of a file the configuration names; a fresh file is written exclusively, never over another.
+const replace=async(file,content)=>{await writeFile(file+'.tmp',content,{mode:0o600});await rename(file+'.tmp',file);};
+const fresh=async(file,content)=>{await writeFile(file,content,{mode:0o600,flag:'wx'});return file;};
+const digest=secret=>createHash('sha256').update(secret,'ascii').digest('hex')+'\n';
+// A configured token whose digest file alone is rewritten: it shows that a reload loaded the files after a rewrite.
+let witnessFile;
 // One server and database for the file; every case owns distinct password users.
 let f;
-before(async()=>{f=await fixture({},async config=>{config.auth.users.push({id:'bob',type:'human',displayName:'Bob',login:'bob',passwordHashFile:config.auth.users.find(user=>user.id==='owner').passwordHashFile,enabled:true,tokens:[]});},{humans:['session','issuer','owner','boundary','disabled','removed','replaced','crossproc']});});
+before(async()=>{f=await fixture({},async(config,{dir})=>{config.auth.users.push({id:'bob',type:'human',displayName:'Bob',login:'bob',passwordHashFile:config.auth.users.find(user=>user.id==='owner').passwordHashFile,enabled:true,tokens:[]});
+ witnessFile=path.join(dir,'reload-witness.sha');await writeFile(witnessFile,digest(randomBytes(32).toString('base64url')),{mode:0o600});
+ config.auth.users.push({id:'reload-witness',type:'agent',displayName:'Reload witness',enabled:true,tokens:[{id:'witness',hashFile:witnessFile}]});},{humans:['session','issuer','owner','boundary','disabled','removed','replaced','fileonly','crossproc']});});
 after(async()=>{await f?.stop();});
 
 it('password browser sessions survive process restart, remain independent, and copied logout cookies fail',async()=>{
@@ -89,16 +99,36 @@ it('disabled and removed account credentials are durably invalidated rather than
 });
 
 it('password replacement invalidates existing sessions and unavailable config is not reported as bad credentials',async()=>{
- const cookie=pair(await f.login({},'replaced'));const file=f.config.auth.users.find(user=>user.id==='replaced').passwordHashFile;const original=await readFile(file);
- // A hash file is read by the reload that loads the configuration written after it: each save waits for that reload.
- await writeFile(file,'invalid-synthetic-hash');await f.saveRefused();
+ const cookie=pair(await f.login({},'replaced'));const original=f.config.auth.users.find(user=>user.id==='replaced').passwordHashFile;
+ // Each new hash is staged at a fresh path, named only by the configuration write that the fixture marks.
+ const hashFile=user=>auth=>{auth.users.find(entry=>entry.id==='replaced').passwordHashFile=user;};
+ const invalid=await fresh(path.join(f.dir,'replaced-invalid.password'),'invalid-synthetic-hash');await f.reloadRefused(hashFile(invalid));
  const unavailable=await account(f,cookie);await fault(unavailable,503,'unavailable');assert.equal(unavailable.headers.get('set-cookie'),null);
- await writeFile(file,original);await f.save();assert.equal((await account(f,cookie)).status,200);
- const replacement='synthetic-new-password';await writeFile(file,await passwordHash(replacement)+'\n');await f.save();
+ await f.reload(hashFile(original));assert.equal((await account(f,cookie)).status,200);
+ const replacement='synthetic-new-password';
+ await f.reload(hashFile(await fresh(path.join(f.dir,'replaced-replacement.password'),await passwordHash(replacement)+'\n')));
  assert.equal((await who(f,{headers:{Cookie:cookie}})).status,401);
  await fault(await f.call('/api/account/v1/login',{login:'replaced',password:f.passwords.replaced},{headers:{Origin:f.base}}),401,'unauthorized');
  const next=await f.call('/api/account/v1/login',{login:'replaced',password:replacement},{headers:{Origin:f.base}});assert.equal(next.status,200);assert.equal((await account(f,pair(next))).status,200);
- await writeFile(file,original);await f.save();await f.restart();assert.equal((await who(f,{headers:{Cookie:cookie}})).status,401,'restoring an old hash must not revive deleted sessions');
+ await f.reload(hashFile(original));await f.restart();assert.equal((await who(f,{headers:{Cookie:cookie}})).status,401,'restoring an old hash must not revive deleted sessions');
+});
+
+it('a password hash file replaced alone, without a configuration rewrite, invalidates existing sessions',async()=>{
+ const cookie=pair(await f.login({},'fileonly'));assert.equal((await account(f,cookie)).status,200);
+ const replacement='synthetic-file-only-password';
+ await replace(f.config.auth.users.find(user=>user.id==='fileonly').passwordHashFile,await passwordHash(replacement)+'\n');
+ // The reload loop is one fiber: a cycle loads the configuration and every file it names (hash and digest files are
+ // read at load, not per request), publishes, and only then does the next cycle begin. Witness one is written after
+ // the hash; its token authenticating shows that a cycle which read it has published. Witness two is written after
+ // that publication, so the cycle that publishes it is a later one, which began after the first had read witness one,
+ // hence after the hash was replaced: it read the new hash, and its configuration is in force.
+ for(const witness of ['one','two']){
+  const secret=randomBytes(32).toString('base64url');await replace(witnessFile,digest(secret));
+  await f.untilAuthenticates(secret,`reload witness ${witness}`);
+ }
+ assert.equal((await who(f,{headers:{Cookie:cookie}})).status,401);
+ await fault(await f.call('/api/account/v1/login',{login:'fileonly',password:f.passwords.fileonly},{headers:{Origin:f.base}}),401,'unauthorized');
+ assert.equal((await f.call('/api/account/v1/login',{login:'fileonly',password:replacement},{headers:{Origin:f.base}})).status,200);
 });
 
 it('cross-process logout is revalidated at live delivery and closes before any private changed frame',async()=>{
