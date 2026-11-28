@@ -124,7 +124,10 @@ Unarchive behind their dialogs). Search (U18) is not here.
   row is still displayed, also after the tab was hidden meanwhile.
 - **The read mark (P6, P7)** moves to the highest sequence below which every message the server returned above the mark
   had its row in the viewport of a visible tab of a joined room (the log's `data-displayed-through`); a message hidden by
-  "Direct only" was not displayed, so the mark stops before it. One request per room at a time, forward only; a refused
+  "Direct only" was not displayed, so the mark stops before it. A row only the administrator's switch shows (marked "not
+  addressed to you") is neither needed nor a target: the mark is what it would be without the switch for the rows
+  displayed. The mark never passes a region the page has not read: it moves only once the loaded rows reach back to it
+  (a row at or below it) or the start of the history is reached. One request per room at a time, forward only; a refused
   mark is not asked again for what it covered; the page reads the room list after it (other tabs learn it from theirs).
   After Leave succeeded the page sends no message and no read mark there until a room list read started after the leave
   says otherwise (never a Join's answer); frozen sends stay replayable.
