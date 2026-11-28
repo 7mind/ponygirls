@@ -441,32 +441,61 @@ suites, 766 cases. `manureServer` and `chronicleServer` `Test/compile`. Not run:
 reply writer where they are exact; leave Manure's account operations and routes where they are, with the reasons
 recorded; judge stage 5 the same way".
 
-**Characterisation first.** `manure/backend/src/test/scala/manure/AccountHttpCharacterisationSuite.scala`, 16 cases over
-the owned PostgreSQL fixture, committed before anything moved; Manure's suites pass on that commit with `main`'s code
-(25 suites, 319 cases). It pins the exact `Set-Cookie` strings (loopback, HTTPS with `Secure` before `Max-Age`, plain
-HTTP) and the security headers; sixteen refusals with status and failure body, without `Retry-After` or cookie; the login
-limit as one bucket per socket peer whatever `X-Forwarded-For` says, counted before the body, and the mutation limit per
-user (two peers, two users); the `MANURE_ACCOUNT_EVENT` line, captured without echo and observed as not written before
-its transaction commits; a `503` outside the dispatcher without `Retry-After`; password hashes read again in every
-account transaction, also when a hash rotates while a request waits at the metadata lock (a gate at the transaction
-entry, no clock) and between an indexing request's cookie lookup and its transaction; digest files read on every check,
-also when one is replaced between the checks before and after one request's body; a secret both configured and issued
-refused as `ambiguous-credentials`; the metadata transactions and the SQL statements (a recording JDBC driver, as
-Haystack's `HttpAccountReadsTest`) of each account route; the rows of a session's grants deleted by sign-out and by a
-replacing sign-in.
+**Characterisation first.** `manure/backend/src/test/scala/manure/AccountHttpCharacterisationSuite.scala`, over the owned
+PostgreSQL fixture, committed before anything moved; Manure's suites pass on that commit with `main`'s code. After the
+review of the shrunk stage it has 17 cases, every one passing on `main`'s production code (the suite file against an
+archive of `main`'s sources) and on this branch. Expected refusals are literal bodies (status, code, message); headers are
+compared with their multiplicities; no assertion prints a header value, a listing or a body that could carry a
+credential. It pins:
+
+- the exact `Set-Cookie` strings (loopback, HTTPS with `Secure` before `Max-Age`, plain HTTP) and the headers of account
+  responses; sixteen refusals with status and failure body, without `Retry-After` or cookie; a dispatched imperative
+  sign-in refused by the shared attempt window: `429` with `Retry-After: 60`;
+- the login limit as one bucket per socket peer whatever `X-Forwarded-For` says, counted before the body, and the
+  mutation limit per user (two peers, two users);
+- the `MANURE_ACCOUNT_EVENT` line, captured without echo: none is written when the JDBC commit of the sign-up's
+  transaction has returned, one is written afterwards (the probe is a recording driver's `commit`; it shows that the
+  line follows the commit, not how long after);
+- a `503` outside the dispatcher without `Retry-After`;
+- password hashes read again in every account transaction: between requests; when a hash rotates while an account read
+  waits at the acquisition of the metadata lock (a gate on the lock statement in a recording JDBC driver, no clock);
+  when it rotates between an indexing request's cookie lookup and its transaction (the same gate on the second
+  acquisition); and a configured bearer's request waiting at its transaction's entry while the hash rotates and a sign-in
+  with the new password commits, which leaves that new session valid. That last gate sits at the entry, not at the lock,
+  because every metadata transaction runs inside the root lease, an in-process monitor taken before the lock: while one
+  transaction waits at the lock no other can commit. The request fibers are scoped: a failure releases the gate and then
+  cancels them;
+- digest files read on every check, also when one is replaced between the checks before and after one request's body;
+  a secret both configured and issued refused as `ambiguous-credentials`;
+- the metadata transactions of the account routes, and the SQL statements, counted after each response body was drained,
+  of these requests: with imperative accounts off a declared sign-in, the account read, a token issued and revoked,
+  `Whoami` with the configured bearer and with the session cookie, the indexing read and the indexing choice, the
+  sign-out; with them on a declared sign-in through the dispatch, the profile, the account read. Other routes' statements
+  are not counted;
+- the rows of a session's grants deleted by sign-out and by a replacing sign-in, in the same committed transaction as the
+  deletion of the session (the recording driver's statements between its commits).
 
 **Moved**, each under the whole suite:
 
 - Manure's configured tokens through `ConfiguredTokens.perCheck(users, reader)` (new; `DeclaredUsers.load` uses it for
   `DigestRead.PerCheck`) with `DigestReader.Bounded`: authentication, grant liveness and the listing. Manure keeps its
-  start-up validation and reads, whose failures are its start-failure lines. All 16 cases pass, the replaced digest and
-  the statement counts included.
+  start-up validation and reads, whose failures are its start-failure lines. All cases pass, the replaced digest and
+  the statement counts included. Reads: construction reads no file; authentication of a canonical secret and `live`
+  read the enabled users' digest files, each once; `configures` of a canonical secret reads every declared user's;
+  authentication and `configures` of a non-canonical value, the listing and `sameFor` read none. The one known
+  inexactness: the shared reader takes the path as a string, so Manure converts its `Path` to `String` and back. A
+  `UserConfig`'s token paths come in production only from the configuration decoder, `Path.of(String)` in
+  `Config.load` (the distage plugin passes `config.users` on), so for every path a configuration can express the result
+  is the same `Path`; it would differ only for a `Path` holding bytes that no string produces, which the decoder cannot
+  create.
 - Manure's dispatcher replies through `AccountReplies.write` (new, package `ponygirls.auth.http4s`): status and body
   through the service's responder, `Retry-After`, the security events, then the cookie effect; the session-ending effect
   is taken by name and built only for a new session. Manure passes its own cookie serialiser and event line and ends
-  nothing. All 16 cases pass. `AccountPlane`'s dispatcher replies delegate to it too (its private writer had the same
+  nothing. All cases pass. `AccountPlane`'s dispatcher replies delegate to it too (its private writer had the same
   steps; its sign-in and sign-out paths still call `endSession` themselves): one writer in the shared module.
-  `AccountRepliesSuite` pins the writer and that the plane does not call `endSession` for a reply that keeps the cookie;
+  `AccountRepliesSuite` pins the writer (a kept cookie neither builds nor runs the session-ending effect, a new one builds
+  and runs it once; a reply's wait as `Retry-After`) and that the plane does not call `endSession` for a reply that keeps
+  the cookie;
   with the effect taken strictly instead of by name, both its cases failed (run once, then reverted). Haystack's
   `HttpAuthenticationCountTest` and `HttpAccountReadsTest` pass unchanged.
 
@@ -494,8 +523,8 @@ too. Manure's session-cookie serialisation and selection, which `SessionCookie` 
 **Yield.** Manure main: 28 lines removed, 18 added (`Auth.scala` 19/12, `Http.scala` 9/6). Shared main: 34 added, 10
 removed (`AccountPlane`'s writer replaced by a call). No public signature of the shared module changed and no settings type gained a member.
 
-**Verification (inner loop).** Shared: 29 suites, 288 cases (before 27, 285). Manure: 25 suites, 319 cases (before 24,
-303). Haystack JVM: 43 suites, 766 cases (unchanged). `chronicleServer` `Test/compile`. PostgreSQL cases executed, no
+**Verification (inner loop).** Shared: 29 suites, 289 cases (before 27, 285). Manure: 25 suites, 320 cases (before 24,
+303); the characterisation suite's 17 cases also on `main`'s production code. Haystack JVM: 43 suites, 766 cases (unchanged). `chronicleServer` `Test/compile`. PostgreSQL cases executed, no
 skip. Each part's suites ran on its commit. Not run: `scripts/verify`, native, browser, VM. The message of the third
 characterisation commit says that three cases fail "on this branch's head": it was written on the attempted branch.
 
