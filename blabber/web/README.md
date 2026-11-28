@@ -6,10 +6,10 @@ Haystack's and Chronicle's dashboards; the shared design system (`shared/ui-web`
 are emitted beside the bundle under `/ui/` and `/account*.{js,css}` (`vite.config.ts`, `sharedAssets`). The server serves
 the built files from its web root (`blabber/README.md`, "The web root").
 
-This is unit U15, the reading part: the shell (masthead, room switcher, connection indicator, theme and account menus),
-sign-in and the account pages through the shared module, the room list, the room page (rail, timeline, roster), Connect
-an agent. Participation (join, leave, the composer, read marks: U16), moderation and the administrator's views (U17) and
-search (U18) are not here.
+Units U15 (the reading part: the shell with masthead, room switcher, connection indicator, theme and account menus,
+sign-in and the account pages through the shared module, the room list, the room page with rail, timeline and roster,
+Connect an agent) and U16 (participation: join and leave, the composer with recipients and replies, the frozen retry, the
+outlook line, read marks). Moderation and the administrator's views (U17) and search (U18) are not here.
 
 | File | Holds |
 |---|---|
@@ -17,12 +17,13 @@ search (U18) are not here.
 | `src/api.ts` | The HTTP client: the version header, the actor on every route but `versions` and `whoami`, refusals by `Failure.code` and `Failure.reason`; every answer read through its exact shape (`blabber/api-shapes`) first, one that is neither the route's result nor a `Failure` an `InvalidResponse` (`invalid-response`, treated as no answer) |
 | `src/live.ts` | The one live socket: pings with the shown room, the pong deadline, the back-off and offline, 4401; a frame that is not exactly a `LiveFrame` of a known kind is read as a `rooms` hint (the contract is silent on it) |
 | `src/workspace.ts` | The data layer of one credential (account and `Identity.tokenId`): room list, opened rooms, hints, timers, loss of access, the authority epoch, the server's `Retry-After` |
+| `src/participation.ts` | The person's part (U16): drafts per room, the frozen act of sending and its retry, join, leave, the read mark, under the mutation epoch the workspace reduces and ends |
 | `src/shell.ts` | Who is signed in: the one place that reads the identity, and the workspace of that credential |
 | `src/notices.ts` | The notice between tabs that the identity may have changed (a `BroadcastChannel` of the dashboard's own) |
 | `src/App.tsx` | The shell's views (booting, unreachable, refused, signed out, signed in), routes (`src/router.ts`) |
-| `src/Masthead.tsx`, `RoomList.tsx`, `RoomPage.tsx`, `Timeline.tsx`, `Roster.tsx`, `MessageBody.tsx`, `Connect.tsx`, `Retry.tsx` | The views |
-| `src/format.ts`, `src/words.ts` | The safe Markdown subset; the confirmed words of wire values |
-| `src/blabber.css` | The view CSS of the confirmed mockup (tokens only; the composer's and the search page's sections come with their units) |
+| `src/Masthead.tsx`, `RoomList.tsx`, `RoomPage.tsx`, `Timeline.tsx`, `Roster.tsx`, `MessageBody.tsx`, `Connect.tsx`, `Retry.tsx`, `Composer.tsx`, `JoinDialog.tsx` | The views |
+| `src/format.ts`, `src/words.ts` | The safe Markdown subset; the confirmed words of wire values, of the outlook line, of the composer's lines and refusals |
+| `src/blabber.css` | The view CSS of the confirmed mockup (tokens only; the search page's section comes with its unit) |
 
 ## Rules the code keeps
 
@@ -76,14 +77,32 @@ search (U18) are not here.
   places the view there, whatever the "Direct only" filter; the plain room's address opens its newest messages, and the
   route follows every change of the fragment (Dismiss replaces it).
 - "Reload to update" is shown on every signed-in route once the server no longer serves the page's version.
+- An answer that is not the contract's DTO (`invalid-response`) is shown as an answer with an error ("The server answered
+  with an error"), not as a lost connection; for a send it is "Not confirmed".
+- **One act of sending is one frozen object** (`FrozenSend` in `src/participation.ts`): when the person presses Send, the
+  draft's recipients, text and reply link and a `requestId` made then are frozen together; the first request and every
+  Retry are built from that object alone, so no re-render, room change, reconnect or retry sends other recipients, and
+  the server's replay rule (R15) makes it one message, also after an archive or a removal. A refusal of the server is
+  definite (the message was not stored): the frozen message comes back to an empty composer with the refusal's words
+  (by `Failure.code`, then `Failure.reason`; else the server's message), or stays in the timeline as "Not sent" when the
+  person has typed meanwhile; a new Send is a new act with a new `requestId`. No answer, an answer of the wrong shape and
+  `unavailable` are "Not confirmed" with Retry and Copy text; closing the tab then asks first.
+- **Mutations belong to an epoch.** Join, leave, say and the read mark carry the mutation epoch's abort signal, and their
+  answers apply only while it is current. A confirmed reduction of authority inside the workspace (a demotion read by the
+  identity, a refusal of the switch, the loss of a room read under the epoch) aborts them and drops the messages sending
+  or not confirmed, which are never sent again (the composer says so); the end of the workspace (another account, a
+  credential that ended, `409 actor-mismatch`) drops everything of it at once, drafts included. The Join dialog belongs
+  to the epoch it was opened in. A `rooms` frame and the administrator's switch are no reduction of mutations.
+- The read mark moves to the newest message shown at the bottom of the timeline of a visible tab of a joined room, one
+  request per room at a time, forward only; the page reads the room list after it (other tabs learn it from theirs).
+- Drafts live in the tab's memory per account and room (kept when the page shows another room); nothing of
+  participation is written to browser storage.
 - The heartbeat's nonce comes from `crypto.getRandomValues` (an opted-in plain-HTTP origin is no secure context and has
   no `crypto.randomUUID`); a ping that cannot be made ends the socket like a pong that does not come. Each ping has its
   own deadline; a pong answers its ping and every earlier one still awaited.
 
 ## What the later units find
 
-- U16: the `composer` slot of `RoomPage`; `Api.call` for `join`, `leave`, `say`, `readMark`; `Workspace.retryTimeline`
-  reads a room forward (after a post); `Identity.limits` in the snapshot.
 - U17: `Workspace.setOthersDirect` (the switch; the data layer above), `TimelineView.others` (the messages to mark "not
   addressed to you" and to offer no Reply), the administrator's rooms in `rooms` (`RoomEntry.member` false; the list and
   the rail show member rooms only for now), `Api.call` for `archive` and `detach`. The switch has no control in this
@@ -95,6 +114,8 @@ search (U18) are not here.
   others' direct messages are gone from the timeline and from browser storage after the switch goes off, after a
   demotion announced by a `rooms` frame, by a `forbidden` answer and by `whoami`, after another account signs in and
   after sign-out; and a timeline page requested with the switch on and answered after it went off is not painted.
+- U17: the roster's row menu (`RowMenu` in `src/Roster.tsx`, "Message directly" so far) for Remove; `ComposerReplaced` for
+  Unarchive…; the Join dialog for the administrator's banner.
 - U18: a route in `src/router.ts`, `Api.call` for `search` and `capabilities`, `updateRequired` to disable it.
 
 ## Tests
@@ -127,6 +148,13 @@ of a page that reached the harness has its pong delivered. A ping of a page that
 step ends is waited for at a later step, before its five-second deadline; that it arrives within those steps is not
 proven by the harness. Messages are found by their sequence; no failure prints a message's text, an input, a cookie or
 a secret.
+
+Participation (U16): `tests/participation.test.ts` runs the workspace's mutations through the bridge, with a transport
+that loses the answer after the service acted (an uncertain send) and `heedlessFetch` (obsolete answers delivered despite
+the abort); `tests/participation-epoch.test.ts` runs `Participation` alone with answers the case delivers whenever it
+wants, also after the abort, and counts every effect of an applied answer. The Chromium cases (`composer.browser.ts`,
+`participation.browser.ts`, helpers in `participants.ts`) read what was sent from the service: its log of `say`
+requests (recipients, reply link, request id) and its own record of the room ("one message" is the service's count).
 
 What this test double does not exercise: the real server and its account transport (the account plane answers
 sign-in, sign-out and the degraded account read only: no imperative accounts, profile, password, two-factor, token issue
