@@ -2,11 +2,14 @@
 # loopback origin with the server's page headers, against the contract suite's in-memory service behind its HTTP bridge
 # (the live socket included) and a small account plane over its sessions; the service on its manual clock, the page on
 # Playwright's. One JUnit report, gated on failures, skips and empty runs.
+# The in-memory service keeps its production heartbeat; the harness moves both clocks in one-second steps and waits for
+# the heartbeat's frames to be answered after each (blabber/web/README.md, "Tests").
 # What the test double does not exercise (blabber/web/README.md, "Tests"): the real server and its account transport (the
-# account plane here answers sign-in, sign-out and the degraded account read only: no imperative accounts, profile,
-# password, two-factor, token issue or revocation, users, indexing, and no transport rule of the shared module), the
-# proxy of the Home Manager server module (its headers, the 421 for a foreign host), and the server's heartbeat (set
-# beyond the scenes' span). An end-to-end browser run against the real server belongs to the integration unit.
+# account plane here answers sign-in, sign-out, the account read and, where a case asks for it, the policy, the profile,
+# the administrator's users and one reset link: no password, two-factor, token issue or revocation, indexing, and no
+# transport rule of the shared module), the proxy of the Home Manager server module (its headers, the 421 for a foreign
+# host; the check blabber-proxy), and the real server's heartbeat. An end-to-end browser run against the real server
+# belongs to the integration unit.
 { lib, callPackage, buildNpmPackage, nodejs_24, python3, playwright-driver, makeFontsConf, dejavu_fonts, blabberWeb }:
 buildNpmPackage {
   pname = "blabber-browser";

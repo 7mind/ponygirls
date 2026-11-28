@@ -18,7 +18,7 @@ search (U18) are not here.
 | `src/live.ts` | The one live socket: pings with the shown room, the pong deadline, the back-off and offline, 4401 |
 | `src/workspace.ts` | The data layer of one credential (account and `Identity.tokenId`): room list, opened rooms, hints, timers, loss of access, the authority epoch, the server's `Retry-After` |
 | `src/shell.ts` | Who is signed in: the one place that reads the identity, and the workspace of that credential |
-| `src/notices.ts` | The notice between tabs that a sign-in or sign-out completed (a `BroadcastChannel` of the dashboard's own) |
+| `src/notices.ts` | The notice between tabs that the identity may have changed (a `BroadcastChannel` of the dashboard's own) |
 | `src/App.tsx` | The shell's views (booting, unreachable, refused, signed out, signed in), routes (`src/router.ts`) |
 | `src/Masthead.tsx`, `RoomList.tsx`, `RoomPage.tsx`, `Timeline.tsx`, `Roster.tsx`, `MessageBody.tsx`, `Connect.tsx`, `Retry.tsx` | The views |
 | `src/format.ts`, `src/words.ts` | The safe Markdown subset; the confirmed words of wire values |
@@ -48,11 +48,25 @@ search (U18) are not here.
   request made before that loss does not bring it back. The views key their own state (position, the count of new
   messages) by the generation of the room's data. A `forbidden` to an ordinary read concerns the page's origin or
   session: the workspace ends and the page says that the server refused it (with the server's message and Retry).
-- **Other tabs.** After a sign-out completed in a tab (the module's `account:changed`) and when a tab reloads after a
-  sign-in form was submitted, the tab announces on the channel `blabber.identity` that the identity may have changed
-  (no credential, no account data); the others end their workspace and read who is signed in. A sign-in that replaces
-  a session closes the other tabs' sockets before its answer has delivered the new cookie: their first identity read
-  says signed out, the notice then signs them in as the new session.
+- **Privileged data and loss of access.** Privileged is what the page shows only by the administrator's role: what was
+  read with the switch, and any room of which the account is no member. A `rooms` frame purges it at once (a new
+  epoch) when the workspace holds any; nothing privileged is read until an identity read confirmed the role, and nothing
+  privileged is shown while that read fails or waits; a workspace without privileged data keeps its view. A room that
+  had data or a list entry under the epoch and is lost (`not-found`, or no longer listed) reduces the whole epoch and
+  reads the identity again. Every reduction of authority mounts the account outlet anew (the shared module has no
+  unmount of its own; it ends the area of an outlet that left the document).
+- **Identity reads without an answer.** Signed in and signed out follow only a definitive answer (an identity, 401,
+  403). A read without one (no answer, another refusal, none within 15 s) is read again after a back-off of 1 s doubling
+  to 30 s, not before the server's `Retry-After`, and at once on the browser's `online` event; meanwhile nothing old is
+  revived.
+- **Other tabs.** A page announces on the channel `blabber.identity` (no credential, no account data) once, when its
+  first identification after the load reached a definitive answer, and on the module's `account:changed`; an
+  identification a notice caused is never announced. Every session-changing operation of the module either reloads the
+  page (sign-in, sign-up, recovery, an enrollment or reset redeemed, also in the signed-in outlet) or fires
+  `account:changed` (sign-out); the exception is a password change, which replaces the session with a fresh cookie in
+  its answer and does neither. The others end their workspace and read who is signed in: a sign-in that replaced a
+  session closes their sockets before its answer delivered the new cookie, so their first read says signed out and the
+  notice signs them in as the new session.
 - What is read with `othersDirect` (`TimelineView.others` marks what only the switch shows) is never written to
   browser storage: the page writes nothing there but the theme's choice (`localStorage["blabber.theme.preference"]`).
 - `rate-limited` with `Retry-After`: no request of that route is sent before the server's deadline, whatever asks for
@@ -103,9 +117,10 @@ which ends a case that would hang instead of waiting for an outcome. The browser
 loopback origin (and from a plain-HTTP name that is no loopback name, mapped in Chromium, for the non-secure context)
 with the server's page headers and its content security policy, pass `/api/` to the bridge (the live socket frame by
 frame both ways, its frames counted on the way) and answer `/api/account/v1/` with a small account plane over the
-service's sessions (its sign-in answer can be held after the service replaced a session, as the server's comes after
-the replaced session's end). The service keeps its production heartbeat (30 s), which the browser answers itself. Every
-page's clock is paused, a second tab's too; `advance` moves the service's clock and every page's in one-second steps
+service's sessions (its answers can be held after the service acted, as a sign-in's comes after the replaced session's
+end; where a case asks for it, it also answers the policy, the profile, the administrator's users and one reset link). The service keeps its production heartbeat (30 s), which the browser answers itself. Every
+context's clock is paused (Playwright's clock is the context's, shared by its tabs); `advance` moves the service's clock
+and every context's in one-second steps
 and after each waits until every live connection is quiet: each control ping of the service has the browser's pong,
 confirmed received by the service through a control ping of the harness that the bridge answers in order, and each ping
 of a page that reached the harness has its pong delivered. A ping of a page that has not reached the harness when a
