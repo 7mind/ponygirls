@@ -8,6 +8,7 @@ import { MessageKind_values } from "@ponygirls/blabber-api/blabber/api/MessageKi
 import { Outlook_values } from "@ponygirls/blabber-api/blabber/api/Outlook.js";
 import { ParticipantKind_values } from "@ponygirls/blabber-api/blabber/api/ParticipantKind.js";
 import { Presence_values } from "@ponygirls/blabber-api/blabber/api/Presence.js";
+import { SearchMode_values } from "@ponygirls/blabber-api/blabber/api/SearchMode.js";
 import { SystemEvent_values } from "@ponygirls/blabber-api/blabber/api/SystemEvent.js";
 
 export type Check = (value: unknown) => boolean;
@@ -18,6 +19,9 @@ const I32_MAX = 2 ** 31 - 1;
 const text: Check = (value) => typeof value === "string";
 const flag: Check = (value) => typeof value === "boolean";
 const count: Check = (value) => typeof value === "number" && Number.isInteger(value) && value >= 0 && value <= I32_MAX;
+/** An `i64` counter, never negative: a decimal string (the generated encoding) or a safe integer. */
+const count64: Check = (value) => (typeof value === "string" && /^\d{1,19}$/.test(value) && BigInt(value) <= 2n ** 63n - 1n)
+  || (typeof value === "number" && Number.isSafeInteger(value) && value >= 0);
 const optional = (check: Check): Check => (value) => value === undefined || value === null || check(value);
 const list = (check: Check): Check => (value) => Array.isArray(value) && value.every(check);
 const oneOf = (values: readonly string[]): Check => (value) => typeof value === "string" && values.includes(value);
@@ -58,3 +62,9 @@ export const isPostResult = record({
 export const isPullResult = record({ messages: list(message), omitted: count, next: count });
 export const isHistoryResult = record({ messages: list(message), head: count, next: count });
 export const isRosterResult = record({ room, participants: list(participant) });
+const searchMode = oneOf(SearchMode_values);
+export const isSearchResult = record({
+  hits: list(record({ message, chunkStart: count, chunkEnd: count, score: (value) => typeof value === "number" && Number.isFinite(value) })),
+  mode: searchMode, countScope: text, total: count64, rankingLimit: optional(count), pending: count64,
+});
+export const isSearchCapabilities = record({ modes: list(searchMode), directModes: list(searchMode) });

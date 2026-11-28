@@ -18,7 +18,11 @@ import type { HistoryRequest } from "@ponygirls/blabber-api/blabber/api/HistoryR
 import type { HistoryResult } from "@ponygirls/blabber-api/blabber/api/HistoryResult.js";
 import type { RosterRequest } from "@ponygirls/blabber-api/blabber/api/RosterRequest.js";
 import type { RosterResult } from "@ponygirls/blabber-api/blabber/api/RosterResult.js";
+import type { SearchCapabilities } from "@ponygirls/blabber-api/blabber/api/SearchCapabilities.js";
+import type { SearchRequest } from "@ponygirls/blabber-api/blabber/api/SearchRequest.js";
+import type { SearchResult } from "@ponygirls/blabber-api/blabber/api/SearchResult.js";
 import type { Message } from "@ponygirls/blabber-api/blabber/api/Message.js";
+import { SearchMode } from "@ponygirls/blabber-api/blabber/api/SearchMode.js";
 import { MessageKind } from "@ponygirls/blabber-api/blabber/api/MessageKind.js";
 import { ParticipantKind } from "@ponygirls/blabber-api/blabber/api/ParticipantKind.js";
 
@@ -103,6 +107,10 @@ export interface BlabberClient {
   pull(request: PullRequest, signal: AbortSignal): Promise<PullResult>;
   history(request: HistoryRequest, signal: AbortSignal): Promise<HistoryResult>;
   roster(request: RosterRequest, signal: AbortSignal): Promise<RosterResult>;
+  /** Over the rooms of which the token's account is a member, or the room it names (owner decision Q208). */
+  search(request: SearchRequest, signal: AbortSignal): Promise<SearchResult>;
+  /** The search modes the server serves for room and for direct messages. */
+  capabilities(signal: AbortSignal): Promise<SearchCapabilities>;
 }
 
 /**
@@ -210,6 +218,43 @@ export function requireCoherentHistory(request: HistoryRequest, result: HistoryR
   if (result.next !== result.head) refuse("has a cursor other than its head");
   const ceiling = request.before === undefined ? result.head : Math.min(result.head, request.before - 1);
   requireCoherentMessages(result.messages, request.room, 0, ceiling, refuse);
+}
+
+/** `countScope` of a search result (ruling R42): Lexical counts every match, Semantic and Hybrid their candidate window. */
+export const COUNT_SCOPE = { exactMatches: "ExactMatches", candidateWindow: "CandidateWindow" } as const;
+
+/**
+ * A search result must answer its request before anything of it is shown: the requested mode with its count scope (a
+ * ranking window exactly for Semantic and Hybrid), at most `limit` hits, each a Chat message the contract can produce,
+ * of the named room when one was named, once, with a chunk inside its body, and a total that holds the page.
+ */
+export function requireCoherentSearch(request: SearchRequest, result: SearchResult): void {
+  const refuse = (detail: string): never => {
+    throw clientFailure(CLIENT_CODE.invalidResponse, `the search result ${detail}`);
+  };
+  if (result.mode !== request.mode) refuse("is of another mode");
+  const lexical = request.mode === SearchMode.Lexical;
+  if (result.countScope !== (lexical ? COUNT_SCOPE.exactMatches : COUNT_SCOPE.candidateWindow)) refuse("has a count scope its mode does not have");
+  if (lexical !== (result.rankingLimit === undefined)) refuse("has a ranking window its mode does not have");
+  if (result.hits.length > request.limit) refuse("holds more hits than were asked for");
+  if (result.hits.length > 0 && result.total < BigInt(request.offset + result.hits.length)) refuse("counts fewer messages than it holds");
+  const seen = new Set<string>();
+  for (const hit of result.hits) {
+    const message = hit.message;
+    if (message.kind !== MessageKind.Chat) refuse("holds a message that is not a chat message");
+    if (request.room !== undefined && message.room !== request.room) refuse("holds a message of another room");
+    const fault = messageFault(message);
+    if (fault !== null) refuse(fault);
+    const key = `${message.room}\n${message.seq}`;
+    if (seen.has(key)) refuse("holds a message twice");
+    seen.add(key);
+    if (hit.chunkStart > hit.chunkEnd || hit.chunkEnd > message.body.length) refuse("names a chunk outside its message");
+  }
+}
+
+/** Capabilities must list Lexical for room messages: the contract serves it always. */
+export function requireCoherentCapabilities(capabilities: SearchCapabilities): void {
+  if (!capabilities.modes.includes(SearchMode.Lexical)) throw clientFailure(CLIENT_CODE.invalidResponse, "the capabilities do not list lexical search, which the contract serves always");
 }
 
 const VERSION_PATTERN = /^[0-9A-Za-z.+-]{1,32}$/;

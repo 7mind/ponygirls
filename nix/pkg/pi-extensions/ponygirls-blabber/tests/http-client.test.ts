@@ -9,6 +9,8 @@ import { HistoryRequest } from "@ponygirls/blabber-api/blabber/api/HistoryReques
 import { PostRequest } from "@ponygirls/blabber-api/blabber/api/PostRequest.js";
 import { PullRequest } from "@ponygirls/blabber-api/blabber/api/PullRequest.js";
 import { RosterRequest } from "@ponygirls/blabber-api/blabber/api/RosterRequest.js";
+import { SearchMode } from "@ponygirls/blabber-api/blabber/api/SearchMode.js";
+import { SearchRequest } from "@ponygirls/blabber-api/blabber/api/SearchRequest.js";
 import { BlabberFailure } from "../src/client.ts";
 import { sanitizeBody, sanitizeLine, sanitizeNotice } from "../src/framing.ts";
 import { HttpBlabberClient, retryAfterMs } from "../src/http-client.ts";
@@ -511,4 +513,25 @@ test("the members of 0.2.0 are read: a person's message, a System message, the o
   const posted = await f.client.post(new PostRequest("deploy-sync", "pi:s", ["alice/human"], "x", undefined, "r"), never);
   assert.equal(posted.recipients[0]!.outlook, "Present");
   assert.equal((await failureOf(f.client.history(new HistoryRequest("deploy-sync", undefined, undefined, 20, false), never))).code, "invalid-response", "a history result without its head");
+});
+
+test("search is a POST of the generated request and capabilities a GET, both with the token; the 64-bit counts are read as the codec writes them", async () => {
+  const message = { room: "deploy-sync", seq: 7, kind: "Chat", actor: "alice", sender: "alice/api-worker", senderKind: "Agent", agent: AGENT, event: null, to: [], body: "harbour", replyTo: null, createdAt: "2026-11-27T14:00:00.000Z" };
+  const f = fixture([
+    json(200, { modes: ["Lexical", "Hybrid"], directModes: ["Lexical"] }),
+    json(200, { hits: [{ message, chunkStart: 0, chunkEnd: 7, score: 0.031 }], mode: "Hybrid", countScope: "CandidateWindow", total: "12", rankingLimit: 2000, pending: 3 }),
+    json(200, { hits: [], mode: "Lexical", countScope: "ExactMatches", total: "x", rankingLimit: null, pending: "0" }),
+    json(503, { code: "unavailable", message: "what this search may see is changing; retry" }, { "Retry-After": "1" }),
+  ]);
+  const capabilities = await f.client.capabilities(never);
+  assert.deepEqual([capabilities.modes, capabilities.directModes], [[SearchMode.Lexical, SearchMode.Hybrid], [SearchMode.Lexical]]);
+  assert.deepEqual([f.seen[0]!.method, f.seen[0]!.url, f.seen[0]!.headers.Authorization, f.seen[0]!.body], ["GET", `${ENDPOINT}/api/v1/capabilities`, `Bearer ${TOKEN}`, undefined]);
+  const request = new SearchRequest("harbour", SearchMode.Hybrid, undefined, true, "alice", false, false, 10, 5);
+  const result = await f.client.search(request, never);
+  assert.deepEqual([f.seen[1]!.method, f.seen[1]!.url, f.seen[1]!.headers.Authorization], ["POST", `${ENDPOINT}/api/v1/search`, `Bearer ${TOKEN}`]);
+  assert.deepEqual(JSON.parse(f.seen[1]!.body!), { query: "harbour", mode: "Hybrid", room: null, direct: true, sender: "alice", includeArchived: false, othersDirect: false, offset: 10, limit: 5 });
+  assert.deepEqual([result.total, result.pending, result.rankingLimit, result.countScope, result.hits[0]!.score, result.hits[0]!.message.seq], [12n, 3n, 2000, "CandidateWindow", 0.031, 7]);
+  assert.equal((await failureOf(f.client.search(request, never))).code, "invalid-response", "a count that is not a number");
+  const unavailable = await failureOf(f.client.search(request, never));
+  assert.deepEqual([unavailable.code, unavailable.status, unavailable.retryAfterMs, unavailable.reason], ["unavailable", 503, 1_000, null]);
 });

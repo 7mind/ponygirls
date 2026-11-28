@@ -485,7 +485,7 @@ function gatedClient(requests: Request[], options: { roster?: RosterResult; hist
     requests.push(entry);
   });
   return {
-    versions: unused, attach: unused, detach: unused, post: unused, pull: unused,
+    versions: unused, attach: unused, detach: unused, post: unused, pull: unused, search: unused, capabilities: unused,
     whoami: (signal) => gated("whoami", undefined, signal, identity(options.historyLimit ?? 50)),
     roster: (request, signal) => gated("roster", request, signal, options.roster ?? ROSTER_RESULT),
     history: (request, signal) => gated("history", request, signal, new HistoryResult([], 0, 0)),
