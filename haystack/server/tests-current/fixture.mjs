@@ -30,8 +30,12 @@ export const ReadinessMs=15000;
 const ReloadMarker='reload-marker';
 const ReloadDeadlineMs=10000;
 const ReloadPollMs=20;
-// What a configuration write is expected to become once in force.
-const Publication=Object.freeze({Accepted:'accepted',Refused:'refused'});
+// Waits for a configuration write probe this route only, so that request-log assertions can leave their rows out.
+export const ReloadProbeRoute='capabilities';
+const ReloadProbePath='/api/v1/capabilities';
+// A Host no configuration allows: an accepted configuration refuses it (403) before any credential or database work; a
+// published refusal of the configuration answers every request 503.
+const RefusalProbeHost='reload-refusal-probe.invalid';
 export function ownedDescriptor(provisioned,databaseName){
   if(!provisioned||typeof provisioned!=='object'||Array.isArray(provisioned)||Object.keys(provisioned).sort().join(',')!=='jdbcUrl,passwordFile,user')throw new Error('invalid fixture database descriptor');
   for(const key of ['jdbcUrl','passwordFile','user'])if(typeof provisioned[key]!=='string'||!provisioned[key].length)throw new Error('invalid fixture database descriptor');
@@ -95,14 +99,12 @@ export async function fixture(overrides={},configure=async()=>{},{humans=['alice
   const mark=async()=>{
     markerGeneration+=1;markerSecret=randomBytes(32).toString('base64url');
     const hashFile=path.join(dir,`${ReloadMarker}-${markerGeneration}.sha`);
-    await writeFile(hashFile,createHash('sha256').update(markerSecret,'ascii').digest('hex')+'\n',{mode:0o600});
+    await writeFile(hashFile,createHash('sha256').update(markerSecret,'ascii').digest('hex')+'\n',{mode:0o600,flag:'wx'});
     config.auth.users=[...config.auth.users.filter(user=>user.id!==ReloadMarker),{id:ReloadMarker,type:'agent',displayName:'Reload marker',enabled:true,tokens:[{id:'marker-'+markerGeneration,hashFile}]}];
   };
   const save=async()=>{await mark();await writeFile(configPath+'.tmp',JSON.stringify(config),{mode:0o600});await rename(configPath+'.tmp',configPath);};
   try{await save();}catch(error){await dropDatabase();throw error;}let processHandle;let output='';let errors='';
-  // A refused configuration is published too: every request then answers 503. While an accepted one is in force the
-  // marker of a later write answers 401 until that write is published, then 200 (accepted) or 503 (refused); after a
-  // refused one, 503 is the earlier state, so only acceptance can be observed.
+  // Whether the last write was refused: a refusal answers every request alike, so a further one cannot be observed.
   let refusedPublished=false;
   const start=async readinessMs=>{
     // A free-port observation is not a reservation. Never ask another process
@@ -130,23 +132,50 @@ export async function fixture(overrides={},configure=async()=>{},{humans=['alice
     const response=await call('/api/account/v1/login',{login:name,password:passwords[name]},{headers:{Origin:base,...headers}});
     assert.equal(response.status,200);return response;
   };
-  const inForce=async expected=>{
-    if(expected===Publication.Refused&&refusedPublished)throw new Error('a refused configuration is already in force: a further refusal cannot be observed');
-    const deadline=Date.now()+ReloadDeadlineMs;
+  // One probe under a wait's deadline: the request and its body are aborted at the deadline, and an answer completed
+  // after it does not count (undefined).
+  const probe=async(headers,deadline)=>{
+    const remaining=deadline-performance.now();
+    if(remaining<=0)return undefined;
+    const signal=AbortSignal.timeout(Math.ceil(remaining));
+    let status;
+    try{
+      status=await new Promise((resolve,reject)=>{
+        const request=http.request({host:'127.0.0.1',port,path:ReloadProbePath,method:'GET',headers:{'X-Haystack-Version':'1.0.0',...headers},signal},response=>{
+          response.on('data',()=>{});response.on('end',()=>resolve(response.statusCode));response.on('error',reject);
+        });
+        request.on('error',reject);request.end();
+      });
+    }catch(error){if(signal.aborted)return undefined;throw error;}
+    return performance.now()<deadline?status:undefined;
+  };
+  const awaitProbe=async(headers,expected,what)=>{
+    const deadline=performance.now()+ReloadDeadlineMs;let last='none';
     for(;;){
-      const response=await call('/api/v1/whoami',undefined,{method:'GET',token:markerSecret});await response.arrayBuffer();
-      if(response.status===200){
-        if(expected!==Publication.Accepted)throw new Error('configuration write expected to be refused was accepted');
-        refusedPublished=false;return;
-      }
-      if(response.status===503&&!refusedPublished){
-        if(expected!==Publication.Refused)throw new Error('configuration write refused by the server: every request answers 503');
-        refusedPublished=true;return;
-      }
-      if(Date.now()>=deadline)throw new Error(`configuration write not in force within ${ReloadDeadlineMs} ms: its reload marker still answers ${response.status}`);
+      const status=await probe(headers,deadline);
+      if(status===undefined)break;
+      if(status===expected)return;
+      last=status;
+      if(performance.now()+ReloadPollMs>=deadline)break;
       await sleep(ReloadPollMs);
     }
+    throw new Error(`${what} not observed within ${ReloadDeadlineMs} ms (last probe answer: ${last})`);
+  };
+  /** Until `secret`, a configured token, authenticates: the published configuration is one loaded after its digest. */
+  const untilAuthenticates=(secret,what)=>awaitProbe({Authorization:'Bearer '+secret},200,what);
+  const accepted=async()=>{await untilAuthenticates(markerSecret,'acceptance of the configuration write (its reload marker)');refusedPublished=false;};
+  // The product names no configuration in a refusal: every request is answered 503 "unavailable", like a database
+  // failure. The write is checked to be refused by its content with the server's own check-config (the loading step a
+  // reload runs before any database work; every file it names is immutable once written), and a refusal is observed by a
+  // probe that needs no database. Not excluded: a reload cycle that began before the write publishing a failure of its
+  // database step after it.
+  const refused=async()=>{
+    if(refusedPublished)throw new Error('a refused configuration is already in force: a further refusal cannot be observed');
+    const checked=await new Promise(resolve=>execFile('/bin/sh',['-c','exec '+serverCommand+' check-config "$1"','haystack-check',configPath],{timeout:ReloadDeadlineMs,killSignal:'SIGKILL'},(error,stdout,stderr)=>resolve({error,stderr:String(stderr)})));
+    if(!checked.error||!checked.stderr.includes('stage=config'))throw new Error('configuration write expected to be refused is not refused by check-config');
+    await awaitProbe({Host:RefusalProbeHost},503,'refusal of the configuration write');
+    refusedPublished=true;
   };
   const put=(key,doc=document(),expected=0,id=rid(),token=tokens.bot)=>call('/api/v1/put',encode(api.PutRequest,new api.PutRequest(key,new api.DocumentPayload(doc),expected,id)),{token});
-  return {dir,port,base,tokens,passwords,login,config,configPath,call,put,async stop(){const result=await stop();await dropDatabase();return result;},async restart(readinessMs=ReadinessMs){await stop();await start(readinessMs);},async reload(change){change(config.auth);await save();await inForce(Publication.Accepted);},async save(){await save();await inForce(Publication.Accepted);},async reloadRefused(change){change(config.auth);await save();await inForce(Publication.Refused);},async saveRefused(){await save();await inForce(Publication.Refused);},logs:()=>output.split('\n').flatMap(line=>{try{return [JSON.parse(line)];}catch{return [];}}),output:()=>output+'\n'+errors};
+  return {dir,port,base,tokens,passwords,login,config,configPath,call,put,async stop(){const result=await stop();await dropDatabase();return result;},async restart(readinessMs=ReadinessMs){await stop();await start(readinessMs);},async reload(change){change(config.auth);await save();await accepted();},async save(){await save();await accepted();},async reloadRefused(change){change(config.auth);await save();await refused();},untilAuthenticates,logs:()=>output.split('\n').flatMap(line=>{try{return [JSON.parse(line)];}catch{return [];}}),output:()=>output+'\n'+errors};
 }
