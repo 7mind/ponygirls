@@ -11,7 +11,7 @@ import org.http4s.websocket.WebSocketFrame
 import scala.concurrent.duration.*
 
 /** The live hub and its sockets on the service, without a listener: the test is the socket's writer, taking one frame
-  * at a time ([[LiveSocket.take]]) once every commit was offered ([[LiveCommits.settled]]); a writer that does not take
+  * at a time ([[LiveSocket.take]]) once every commit was offered ([[LiveCommits.whenSettled]]); a writer that does not take
   * is a stalled one. A hint is sent for a room exactly when the socket's account may read the room when that hint is
   * taken; `rooms` when a pending room was refused, or what the account may read, or its administrator role, changed.
   * Run against every [[StoreAdapter]]. */
@@ -21,16 +21,16 @@ abstract class LiveContract(adapter: StoreAdapter) extends ChatSuite {
   private final class Live(val world: World, val hub: LiveHub, val sessions: TestSessions, val lines: Ref[IO, Vector[String]], val gate: Ref[IO, Option[Gate]]) {
     /** A socket of `caller`'s session, opened once every commit so far was offered, whose first take (which only learns
       * what the account may read) has happened. */
-    def socket(caller: Caller): Resource[IO, LiveSocket] = Resource.eval(eventually("every commit was offered")(world.commits.settled)) *> registered(caller).evalTap { socket =>
+    def socket(caller: Caller): Resource[IO, LiveSocket] = Resource.eval(world.commits.whenSettled) *> registered(caller).evalTap { socket =>
       socket.take.map(first => assertEquals(first, None))
     }
     /** A socket of `caller`'s session that has taken nothing yet. */
     def registered(caller: Caller): Resource[IO, LiveSocket] =
       hub.register(caller, sessions.standing(caller)).evalMap(_.fold(IO.raiseError[LiveSocket](new AssertionError("the socket was refused")))(IO.pure))
     /** What a writer that keeps taking sends, once every commit so far was offered. */
-    def sent(socket: LiveSocket): IO[Vector[WebSocketFrame]] = eventually("every commit was offered")(world.commits.settled) *> drain(socket)
+    def sent(socket: LiveSocket): IO[Vector[WebSocketFrame]] = world.commits.whenSettled *> drain(socket)
     def drain(socket: LiveSocket): IO[Vector[WebSocketFrame]] = socket.take.flatMap(_.fold(IO.pure(Vector.empty[WebSocketFrame]))(frame => drain(socket).map(frame +: _)))
-    def offered: IO[Unit] = eventually("every commit was offered")(world.commits.settled)
+    def offered: IO[Unit] = world.commits.whenSettled
     def presence(handle: String, room: String = MainRoom): IO[Presence] = world.participant(Root, handle, room).map(_.presence)
   }
   private def check(name: String, limits: LiveLimits = Fixtures.live, reads: (World, Ref[IO, Option[Gate]]) => LiveReads = gated)(body: Live => IO[Unit]): Unit =

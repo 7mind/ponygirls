@@ -30,7 +30,7 @@ final class LiveSuite extends ChatSuite {
       account.traverse(routes.session).flatMap(session => upgrade(session.map(_.cookie), headers))
     /** A socket of `account`'s browser session, opened once every commit so far was offered to the sockets before it. */
     def socket(account: String): IO[RawWebSocket] =
-      eventually("every commit was offered")(routes.world.commits.settled) *> open(Some(account)).map(_.fold(refusal => fail("refused: " + refusal), identity))
+      routes.world.commits.whenSettled *> open(Some(account)).map(_.fold(refusal => fail("refused: " + refusal), identity))
     /** A socket of `account`'s browser session, registered: a ping was answered (a barrier, no poll). */
     def registered(account: String): IO[RawWebSocket] = open(Some(account)).map(_.fold(refusal => fail("refused: " + refusal), identity)).flatTap { socket =>
       socket.text(ping("registered", "1", "null")) *> textOf(socket).map(pong => assertEquals(frame(pong).nonce, Some("registered")))
