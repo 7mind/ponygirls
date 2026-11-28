@@ -1,6 +1,6 @@
 # shared/ui-web — dashboard design system
 
-One design system for the Chronicle, Haystack and Manure dashboards (redesign spec
+One design system for the Chronicle, Haystack, Manure and Blabber dashboards (redesign spec
 `docs/drafts/20261117-2130-dashboard-redesign-spec.md`, §1, §2, §7.1). No framework, no build step.
 
 | File | Role |
@@ -14,12 +14,12 @@ One design system for the Chronicle, Haystack and Manure dashboards (redesign sp
 
 ## Rules (spec §1, §2)
 
-- One vertical scroller per view: the document (model A); only the Chronicle session page splits into panes (model B). No `max-height` lists, no `overflow` wrappers around tables, no inner horizontal scrollers.
+- One vertical scroller per view: the document (model A); only the Chronicle session page and the Blabber room page (rail, timeline with its composer, roster; drawers at 720 px and below) split into panes (model B). No `max-height` lists, no `overflow` wrappers around tables, no inner horizontal scrollers.
 - One list idiom: cursor-driven infinite loading with a counter and an explicit end marker; no numbered pages, no "Load more".
 - Every colour, font size, spacing, radius and shadow comes from `tokens.css`. Nothing below `--text-xs` (12 px). Controls are `--control-h` (32 px); in-row actions at least `--control-h-sm` (28 px).
 - Status is a dot + label or a chip, never colour alone. Errors are persistent inline notices; success is a toast; destructive actions use the in-app dialog — never `window.confirm`/`alert`.
 - No inline `style=""` attributes or `<style>` elements (Manure CSP `style-src 'self'`): dynamic geometry goes through the CSSOM (`element.style.setProperty`).
-- `<html data-app="chronicle|haystack|manure">` selects the accent ramp; nothing else is app-specific in this package.
+- `<html data-app="chronicle|haystack|manure|blabber">` selects the accent ramp; nothing else is app-specific in this package.
 
 What may **not** be added: colour literals outside `tokens.css`; font sizes, spacing, radii or shadows outside the token scale; sizes below 12 px; app-specific rules (they belong in the app's own view CSS); mockup helpers; new tokens without a light **and** dark value (the census enforces this).
 
@@ -37,7 +37,7 @@ Haystack `.field-name` inside a card head (14 → 13 px) and Manure `.detail-pro
 
 Order in every host: `tokens.css`, `components.css`, app view CSS, `account.css`.
 
-- **Chronicle, Haystack**: the `sharedAssets` Vite plugin (`*/web/vite.config.ts`) serves the files in
+- **Chronicle, Haystack, Blabber**: the `sharedAssets` Vite plugin (`*/web/vite.config.ts`) serves the files in
   development and emits them in the build under `/ui/` (`/ui/tokens.css`, `/ui/components.css`,
   `/ui/theme-init.js`, `/ui/icons.svg` — generated from `iconSprite()` —, `/ui/fonts/InterVariable.woff2`,
   `/ui/fonts/LICENSE.txt`). Nix passes this directory as `UI_WEB_ROOT` (`nix/pkg/ui-web.nix`).
@@ -50,8 +50,8 @@ Order in every host: `tokens.css`, `components.css`, app view CSS, `account.css`
 
 ### Activation state
 
-The hosts link `tokens.css` and `components.css` as ordinary stylesheets; the shells and views of all three
-apps are built on them. All three hosts run `/ui/theme-init.js`.
+The hosts link `tokens.css` and `components.css` as ordinary stylesheets; the shells and views of all four
+apps are built on them. All four hosts run `/ui/theme-init.js`.
 In Chronicle it is the only writer of the theme attributes: `src/theme.ts` keeps the existing control
 and storage key (`chronicle.theme.preference`), changes the choice through the `ui:theme-choice` event
 and fails fast if the attributes disagree with its state; `public/theme-init.js` only adds Chronicle's

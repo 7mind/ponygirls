@@ -39,7 +39,7 @@ const OPERATE_JOBS = 'OperateJobs';
 const REQUIRES_READ = ['Raw', OPERATE_JOBS];
 const OPERATE_JOBS_EXPLANATION = 'List your indexing jobs, retry one, and run Retry failed, which can start many model calls. Nothing else (no purge, sharing or token changes). Needs Read.';
 const SCOPE_MEANINGS = { Ingest: 'upload sessions (collectors)', Read: 'search and read indexed sessions', Raw: 'original source records; includes Read', [OPERATE_JOBS]: 'operate your indexing jobs' };
-const APP_NAMES = { chronicle: 'Chronicle', haystack: 'Haystack', manure: 'Manure' };
+const APP_NAMES = { chronicle: 'Chronicle', haystack: 'Haystack', manure: 'Manure', blabber: 'Blabber' };
 // Column headers of the two list tables; a narrow screen repeats them as labels of the stacked cells (data-label).
 const TOKEN_COLUMNS = { name: 'Name', scopes: 'Permissions', source: 'Source', created: 'Created', id: 'Token ID' };
 const USER_COLUMNS = { user: 'User', status: 'Status', source: 'Source', twoFactor: 'Two-factor', created: 'Created' };
@@ -50,6 +50,9 @@ const INDEXING_OVERRIDES = [['inherit', 'No override'], ['enabled', 'Force on'],
 const indexingOnOff = enabled => enabled ? 'on' : 'off';
 const INDEXING_IMPACT = 'This controls content search. Uploads, direct access and sharing don’t change.';
 const INDEXING_RETAINED = 'Turning indexing off hides existing content results without deleting the stored index.';
+// Per-application wording of the indexing preference (ruling for Blabber); other applications keep the two sentences above.
+const INDEXING_APP_TEXT = { blabber: 'Your messages are indexed for search. With indexing off, your messages are not embedded and are not found by search, by anybody. Delivery, the timeline and history are not affected.' };
+const indexingAppText = () => INDEXING_APP_TEXT[document.documentElement.dataset.app] ?? null;
 const SVG_NS = 'http://www.w3.org/2000/svg';
 const CIRCLE_9 = 'M3 12a9 9 0 1 0 18 0a9 9 0 1 0-18 0';
 const ICONS = {
@@ -1215,7 +1218,7 @@ export function installAccountUI(environment) {
           }
           contents = h('div', { class: 'card-body stack-sm' },
             h('div', { class: 'row row-between row-top' }, setting, h('span', { class: current.enabled ? 'chip chip-accent' : 'chip' }, current.enabled ? 'On' : 'Off')),
-            h('p', { class: 'small muted' }, INDEXING_IMPACT, ' ', INDEXING_RETAINED),
+            h('p', { class: 'small muted' }, ...(indexingAppText() === null ? [INDEXING_IMPACT, ' ', INDEXING_RETAINED] : [indexingAppText()])),
             reset ? h('div', {}, entry(h('button', { class: 'btn btn-sm', type: 'button', onclick: () => confirmChoice('inherit') }, 'Use server default…'), false)) : null);
         }
         slot.replaceChildren(h('section', { class: 'card', 'aria-labelledby': titleId }, header, contents));
@@ -1224,8 +1227,8 @@ export function installAccountUI(environment) {
         const reset = choice === 'inherit';
         const toggle = `Turn indexing ${indexingOnOff(choice === 'enabled')}`;
         dialog({ write: true, title: reset ? 'Use the server default?' : `${toggle}?`, confirm: reset ? 'Use server default' : toggle, danger: false,
-          cancel: 'Cancel', fields: [], extra: [], body: [h('p', {}, reset ? 'Your saved preference will be removed. Indexing will follow the server default.' : INDEXING_IMPACT,
-            choice === 'disabled' ? ` ${INDEXING_RETAINED}` : '')],
+          cancel: 'Cancel', fields: [], extra: [], body: [h('p', {}, reset ? 'Your saved preference will be removed. Indexing will follow the server default.' : (indexingAppText() ?? INDEXING_IMPACT),
+            choice === 'disabled' && indexingAppText() === null ? ` ${INDEXING_RETAINED}` : '')],
           run: () => saveIndexing('set-indexing', null, { choice }, () => {
             const updated = indexingData();
             if (updated === null) return false;

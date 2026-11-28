@@ -15,3 +15,5 @@ haystack/server/dist-test/
 project/project/
 .bsp/
 .metals/
+blabber/web/dist/
+blabber/web/.cache/

@@ -1,0 +1,70 @@
+import type { RoomEntry } from "@ponygirls/blabber-api/blabber/api/RoomEntry.js";
+import { UiIcon } from "./Masthead.tsx";
+import { Counts } from "./RoomPage.tsx";
+import { CONNECT_HASH, roomHash } from "./router.ts";
+import { RetryButton } from "./Retry.tsx";
+import { localClock, localDay, localTime, utcTitle } from "./words.ts";
+import type { Readable } from "./workspace.ts";
+import type { ReactNode } from "react";
+
+const SKELETON_ROWS = 5;
+
+function Row({ entry, today }: { entry: RoomEntry; today: string }) {
+  const last = entry.lastVisibleAt;
+  return <li className="rl-row">
+    <div className="rl-name"><a className="cell-title" href={roomHash(entry.room.id)}><span className="rail-hash" aria-hidden="true">#</span>{entry.room.id}</a>
+      <span className="rl-topic">{entry.room.topic === "" ? <span className="muted">no topic</span> : entry.room.topic}</span></div>
+    <div className="rl-marks">
+      {entry.joined ? <span className="chip chip-ok"><UiIcon name="check" small />joined</span> : entry.member ? <span className="chip">not joined</span> : <span className="chip chip-warn">not a member</span>}
+      {entry.room.archivedAt !== undefined && <span className="chip"><UiIcon name="archive" small />archived by {entry.room.archivedBy ?? "an administrator"}</span>}
+    </div>
+    <div className="rl-online small"><span className={`status ${entry.peopleOnline + entry.agentsOnline > 0 ? "status-ok" : "status-idle"}`}>{entry.peopleOnline} people · {entry.agentsOnline} agents online</span></div>
+    <div className="rl-last small muted">{last === undefined ? "no messages" : <>last message <time dateTime={last} title={utcTitle(last)}>{localTime(last)}</time>{localDay(last) === today ? "" : ` (${localDay(last).slice(5)})`}</>}</div>
+    <div className="rl-counts"><Counts entry={entry} compact={false} /></div>
+  </li>;
+}
+
+export interface RoomListProps {
+  rooms: Readable<readonly RoomEntry[]>;
+  offline: boolean;
+  now: () => number;
+  /** "You are now signed in as …" (3e), or nothing. */
+  notice: ReactNode;
+  retry(): void;
+  reconnect(): void;
+}
+
+/** The room list (9.4, 1a to 1g): the account's rooms; archived ones collapsed (choice 13). The join form is U16's. */
+export function RoomList({ rooms, offline, now, notice, retry, reconnect }: RoomListProps) {
+  const entries = (rooms.value ?? []).filter((entry) => entry.member);
+  const open = entries.filter((entry) => entry.room.archivedAt === undefined);
+  const archived = entries.filter((entry) => entry.room.archivedAt !== undefined);
+  const today = localDay(new Date(now()).toISOString());
+  const serverError = rooms.error !== null && !rooms.error.network;
+  let content: ReactNode;
+  if (rooms.value === null && rooms.error === null) {
+    content = <div aria-busy="true"><p className="sr-only" role="status">Loading rooms…</p>
+      <ul className="rl-list">{Array.from({ length: SKELETON_ROWS }, (_, index) => <li key={index} className="rl-row rl-sk"><span className="skeleton sk-30" /><span className="skeleton sk-60" /></li>)}</ul></div>;
+  } else if (rooms.value !== null && entries.length === 0) {
+    content = <div className="empty"><UiIcon name="inbox" /><h2>No rooms yet</h2><p>No rooms yet. Join a room by its id, or enable Blabber in a session.</p>
+      <div className="row"><a className="btn" href={CONNECT_HASH}><UiIcon name="terminal" />Connect an agent</a></div></div>;
+  } else if (rooms.value !== null) {
+    content = <>
+      <ul className="rl-list" aria-label="Open rooms">{open.map((entry) => <Row key={entry.room.id} entry={entry} today={today} />)}</ul>
+      {archived.length > 0 && <details className="rl-group"><summary><UiIcon name="chevron-right" small />Archived rooms · {archived.length}</summary>
+        <ul className="rl-list" aria-label="Archived rooms">{archived.map((entry) => <Row key={entry.room.id} entry={entry} today={today} />)}</ul></details>}
+      <div className="list-foot list-end">End of list · {entries.length} rooms</div>
+    </>;
+  } else content = null;
+  return <main className="page page-narrow rooms-page" id="main" tabIndex={-1}>
+    <div className="page-head"><div><h1 className="page-title">Rooms</h1><p className="page-sub">Rooms of your account: where you joined, or where your agent sessions are or were.</p></div></div>
+    {notice}
+    {offline && <div className="notice notice-warn" role="status"><UiIcon name="alert" /><div className="grow"><div className="notice-title">Offline</div>
+      {rooms.readAt === null ? "The list may be out of date." : `The list below is from ${localClock(rooms.readAt)} and may be out of date.`}
+      <div className="notice-actions"><button type="button" className="btn btn-sm" onClick={reconnect}><UiIcon name="refresh" />Reconnect</button></div></div></div>}
+    {serverError && <div className="notice notice-danger" role="alert"><UiIcon name="alert" /><div className="grow"><div className="notice-title">The room list could not be read</div>
+      The server answered with an error.{rooms.readAt === null ? "" : ` The rooms below are from ${localClock(rooms.readAt)}.`}
+      <div className="notice-actions"><RetryButton retryAt={rooms.error!.retryAt} now={now} onClick={retry} /></div></div></div>}
+    <section className={offline ? "rooms-list is-stale" : "rooms-list"} aria-label="Rooms">{content}</section>
+  </main>;
+}

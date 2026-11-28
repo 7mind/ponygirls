@@ -8,6 +8,7 @@ const dashboards = [
   { name: 'manure', root: 'manure/web/dashboard/', csp: "default-src 'self'; script-src 'self'; style-src 'self'; connect-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'" },
   { name: 'chronicle', root: 'chronicle/web/dist/', csp: "default-src 'self'; connect-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; object-src 'none'; base-uri 'none'; frame-ancestors 'none'" },
   { name: 'haystack', root: 'haystack/web/dist/', csp: null },
+  { name: 'blabber', root: 'blabber/web/dist/', csp: "default-src 'self'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src 'self'; font-src 'self'; object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'" },
 ];
 if (!process.env.PLAYWRIGHT_BROWSERS_PATH) throw new Error('Use the pinned Chronicle development shell');
 const browser = await chromium.launch({ headless: true });

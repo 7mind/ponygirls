@@ -143,8 +143,11 @@ let
   credentialRefused = case: refused "blabber.${case.name} ${expectedReason.${case.kind}}" case.config;
 
   # Rendered configurations handed to the native check-config, with every credential path replaced by a fixture file.
+  # Served at no path outside /api/: the server headless.
+  headless = withBlabber { webRoot = null; };
   checked = pkgs.writeText "blabber-rendered.json" (builtins.toJSON {
     main = rendered main;
+    headless = rendered headless;
     full = rendered full;
     explicitKey = rendered explicitKey;
     http = rendered http;
@@ -158,6 +161,8 @@ assert failures main == [ ];
 assert rendered main == {
   listenHost = "127.0.0.1";
   listenPort = 47333;
+  # The packaged dashboard by default.
+  webRoot = "${pkgs.hello}/share/blabber/web";
   maxConnections = 1024;
   database = {
     inherit (database) jdbcUrl passwordFile;
@@ -191,7 +196,11 @@ assert rendered main == {
   retrieval = example.retrieval;
 };
 # Every operator-set member outside auth, database and administrators defaults to the example's value.
-assert builtins.removeAttrs (rendered main) [ "auth" "database" "administrators" ] == builtins.removeAttrs example [ "auth" "database" "administrators" ];
+assert builtins.removeAttrs (rendered main) [ "auth" "database" "administrators" "webRoot" ] == builtins.removeAttrs example [ "auth" "database" "administrators" "webRoot" ];
+# The web root: the package's by default, null serves no page (as the example); a relative path is no option value.
+assert (rendered headless).webRoot == null && example.webRoot == null;
+assert (rendered (withBlabber { webRoot = "/srv/blabber-web"; })).webRoot == "/srv/blabber-web";
+assert typeRefused (rendered (withBlabber { webRoot = "share/blabber/web"; }));
 assert (rendered main).database.limits == example.database.limits // { maxConnections = 8; };
 # Units: check-config, then migrate after the database's readiness unit; serve requires migrate.
 # Blabber's own setup: wanted shared setup and external secret units (as the other services), ordered after them and
@@ -234,6 +243,9 @@ assert lib.hasInfix "location /api/ { proxy_pass http://127.0.0.1:47333;" (proxy
 assert lib.hasInfix "proxy_read_timeout 90s;" (proxy main);
 assert lib.hasInfix "error_log /dev/null;\nclient_max_body_size 8m;" (proxy main);
 assert lib.hasInfix ''add_header Retry-After 5 always; return 503 '{"code":"unavailable","message":"service unavailable","reason":null}';'' (proxy main);
+# The dashboard's files come from the backend (with its page headers and host rule); headless, nothing outside /api/.
+assert lib.hasInfix "location / { proxy_pass http://127.0.0.1:47333;" (proxy main) && !(lib.hasInfix "location / { return 404; }" (proxy main));
+assert lib.hasInfix "location / { return 404; }" (proxy headless) && !(lib.hasInfix "location / { proxy_pass http://127.0.0.1:47333;" (proxy headless));
 # Blabber off: no unit, no listener, no setup argument, no configuration; the package default stays unresolved.
 assert failures off == [ ];
 assert !(lib.any (lib.hasInfix "blabber") (builtins.attrNames (units off)));
@@ -386,7 +398,13 @@ pkgs.runCommandLocal "blabber-hm-server" { nativeBuildInputs = [ pkgs.python3 ];
       if isinstance(value, dict):
           result = {}
           for key, item in value.items():
-              if key in ("passwordFile", "passwordHashFile", "hashFile", "keyFile", "credentialFile") and item is not None:
+              if key == "webRoot" and item is not None:
+                  # The package's web root is a directory the server only checks for being one: a fixture directory.
+                  assert isinstance(item, str) and item.startswith("/"), (name, key)
+                  root = fixture / f"{name}-web"
+                  root.mkdir(exist_ok=True)
+                  result[key] = str(root)
+              elif key in ("passwordFile", "passwordHashFile", "hashFile", "keyFile", "credentialFile") and item is not None:
                   assert isinstance(item, str) and item.startswith("/"), (name, key)
                   path = fixture / f"{name}-{len(replaced)}"
                   path.write_text(content(key, len(replaced)))
@@ -416,7 +434,7 @@ pkgs.runCommandLocal "blabber-hm-server" { nativeBuildInputs = [ pkgs.python3 ];
       if key not in replaced:
           sys.exit(f"no rendered configuration names a {key}")
   extra = relocate(rendered["main"], "extra")
-  extra["webRoot"] = "/nonexistent"
+  extra["notAMember"] = "/nonexistent"
   result = check("extra", extra)
   if result.returncode != 1 or "invalid configuration: (unknown member)" not in result.stderr:
       sys.exit(f"check-config accepted an unknown member: {result.returncode} {result.stdout}{result.stderr}")

@@ -225,6 +225,12 @@ in
         description = "Run native Blabber (chat between coding-agent sessions and people), its migrations and its proxy listener. Off by default, unlike Haystack and Manure: it needs a database of its own. Disabling leaves all persistent files untouched.";
       };
       package = package (pkgs.callPackage ../pkg/blabber/package.nix { squishLib = inputs.squish.lib; });
+      webRoot = mkOption {
+        type = types.nullOr (types.strMatching "/.*");
+        default = "${cfg.blabber.package}/share/blabber/web";
+        defaultText = lib.literalExpression ''"''${config.smind.hm.services.agentic.blabber.package}/share/blabber/web"'';
+        description = "The dashboard's files, which the server serves at every path outside /api/ (blabber/README.md, \"The web root\"): the packaged dashboard by default, an absolute path of a directory. Null: the server serves no page and the proxy answers 404 outside /api/.";
+      };
       operator = {
         login = str "operator" "Browser login of the operator account, a person (type human) without any token.";
         enabled = mkOption { type = types.bool; default = true; description = "Whether the operator account may authenticate."; };
