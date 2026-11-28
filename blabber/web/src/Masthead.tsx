@@ -2,7 +2,7 @@ import { useEffect, useRef, useState, useSyncExternalStore } from "react";
 import type { Identity } from "@ponygirls/blabber-api/blabber/api/Identity.js";
 import type { RoomEntry } from "@ponygirls/blabber-api/blabber/api/RoomEntry.js";
 import { focusMenu, menuKeys, useOverlay } from "./overlay.ts";
-import { CONNECT_HASH, ROOMS_HASH, roomHash } from "./router.ts";
+import { CONNECT_HASH, ROOMS_HASH, roomHash, SEARCH_HASH } from "./router.ts";
 import { countText, localClock } from "./words.ts";
 import type { LiveState } from "./live.ts";
 
@@ -134,13 +134,29 @@ function ConnectionIndicator({ view, now }: { view: ConnectionView; now: () => n
   </div>;
 }
 
-export function Masthead({ identity, rooms, current, connection, now }: {
-  identity: Identity; rooms: readonly RoomEntry[] | null; current: string | null; connection: ConnectionView; now: () => number;
+/** The masthead's search field (9.8, choice 10): Enter searches every room of which the account is a member; never while
+ * typing. Offline (9m) and once the page's version is no longer served (N14) it searches nothing. Narrow, an icon opens the
+ * search page instead (N13). */
+function MastSearch({ offline, updateRequired, search }: { offline: boolean; updateRequired: boolean; search(query: string): void }) {
+  const [query, setQuery] = useState("");
+  return <form className="mast-search hide-sm" role="search" aria-label="Search all your rooms"
+    onSubmit={(event) => { event.preventDefault(); if (!offline && !updateRequired) search(query); }}>
+    <div className="querybar"><UiIcon name="search" /><input type="search" aria-label="Search messages in all your rooms" placeholder="Search messages" value={query}
+      disabled={offline || updateRequired} title={offline ? "Offline: search needs the server" : undefined} onChange={(event) => setQuery(event.target.value)} /></div>
+  </form>;
+}
+
+export interface MastheadSearch { offline: boolean; updateRequired: boolean; search(query: string): void }
+
+export function Masthead({ identity, rooms, current, connection, now, search }: {
+  identity: Identity; rooms: readonly RoomEntry[] | null; current: string | null; connection: ConnectionView; now: () => number; search: MastheadSearch;
 }) {
   return <header className="masthead bb-masthead">
     <Brand />
     <RoomSwitcher rooms={rooms} current={current} />
+    <MastSearch offline={search.offline} updateRequired={search.updateRequired} search={search.search} />
     <div className="masthead-end">
+      <a className="btn btn-ghost btn-icon show-sm" href={SEARCH_HASH} aria-label="Search"><UiIcon name="search" /></a>
       <ConnectionIndicator view={connection} now={now} />
       <ThemeMenu />
       <UserMenu identity={identity} />
