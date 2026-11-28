@@ -1,5 +1,5 @@
 # The dashboard's sources (blabber/web) with what its build and its tests read: the contract's generated TypeScript, the
-# contract suite (its in-memory service is what the Node and browser cases run against), the shared design system and
+# exact response shapes it reads every answer through (blabber/api-shapes), the contract suite (its in-memory service is what the Node and browser cases run against), the shared design system and
 # account module, the Pi client's settings contract (view 0k) and the JUnit gate. Nothing else of the repository is an input.
 { lib }:
 lib.fileset.toSource {
@@ -8,7 +8,7 @@ lib.fileset.toSource {
     ../../../blabber/web/package.json ../../../blabber/web/package-lock.json ../../../blabber/web/index.html
     ../../../blabber/web/tsconfig.json ../../../blabber/web/vite.config.ts ../../../blabber/web/public
     ../../../blabber/web/src ../../../blabber/web/tests ../../../blabber/web/tests-browser
-    ../../../blabber/generated/typescript ../../../blabber/contract-suite/src
+    ../../../blabber/generated/typescript ../../../blabber/api-shapes ../../../blabber/contract-suite/src
     ../../../shared/ui-web/tokens.css ../../../shared/ui-web/components.css ../../../shared/ui-web/theme-init.js ../../../shared/ui-web/icons.js
     ../../../shared/ui-web/fonts ../../../shared/ui-web/tests/census.mjs
     ../../../shared/account-web/account.js ../../../shared/account-web/account-client.js ../../../shared/account-web/account.css

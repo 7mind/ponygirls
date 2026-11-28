@@ -68,14 +68,21 @@ test("connecting, then live on the first pong; a ping every 10 s names the room 
   assert.equal(kind(), "stopped");
 });
 
-test("hints are passed on as which reads to make; an invalid frame ends the socket", async () => {
-  const { last, events, kind } = connection();
+test("hints are passed on as which reads to make; a frame the page cannot understand is read as rooms, the socket stays", async () => {
+  const { last, events, kind, sockets } = connection();
   last().open(); last().pong();
   last().frame({ kind: "room", nonce: null, clientTs: null, serverTs: null, room: "a", head: 7 });
   last().frame({ kind: "rooms", nonce: null, clientTs: null, serverTs: null, room: null, head: null });
   assert.deepEqual(events.filter((event) => event.startsWith("room")), ["room:a", "rooms"]);
-  last().frame({ kind: "room", room: "a", head: 7 });
-  assert.equal(kind(), "reconnecting", "a frame without the six members is no frame of the contract");
+  // Not exactly a LiveFrame: six members without their types (a room that is no string), five members, no JSON; and a
+  // kind the page does not know, a room hint without its room. The contract says nothing of such a frame: each is the
+  // widest hint, read whoami and rooms again, and nothing of it is used.
+  const unreadable: unknown[] = [{ kind: "room", nonce: null, clientTs: null, serverTs: null, room: 5, head: 7 }, { kind: "room", room: "a", head: 7 }, "not json",
+    { kind: "hello", nonce: null, clientTs: null, serverTs: null, room: null, head: null }, { kind: "room", nonce: null, clientTs: null, serverTs: null, room: null, head: 7 }];
+  for (const frame of unreadable) last().frame(frame);
+  assert.deepEqual(events.filter((event) => event.startsWith("room")), ["room:a", "rooms", "rooms", "rooms", "rooms", "rooms", "rooms"]);
+  assert.equal(kind(), "live", "the socket stays");
+  assert.equal(sockets.length, 1);
   assert.equal(readFrame("not json"), null);
   assert.equal(readFrame(JSON.stringify({ kind: "pong", nonce: "x", clientTs: 1, serverTs: 1, room: null, head: null, extra: 1 })), null);
   assert.equal(JSON.parse(pingText("n", 5, null)).room, null);

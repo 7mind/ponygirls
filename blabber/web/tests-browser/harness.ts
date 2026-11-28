@@ -93,8 +93,13 @@ export interface World {
   pings: Ping[];
   /** While set, the server's pongs to the pages' pings are dropped on the way (a pong that does not come). */
   dropPongs: boolean;
-  /** Resolves with the first ping a page sent at `since` (its clock) or later once its pong was delivered to the page. */
-  answered(since: number): Promise<Ping>;
+  /**
+   * A probe of `page`'s heartbeat on its socket open now: `answered(at)` resolves with the first ping the page sent on
+   * that socket after the probe was taken, at `at` on its clock or later (the ping of the step under test), once the
+   * page's socket received its pong (the page's own record of its frames); it fails when that socket ends first.
+   * Another tab, another socket or an earlier ping never satisfies it.
+   */
+  probe(page: Page): { answered(at: number): Promise<Ping> };
   browser: Browser;
   /** A browser context (one browser profile) with a page whose clock is installed and paused at `EPOCH`. */
   context(options?: { width?: number; height?: number; colorScheme?: "light" | "dark" }): Promise<{ context: BrowserContext; page: Page; errors: string[] }>;
@@ -142,6 +147,9 @@ async function body(request: IncomingMessage): Promise<string> {
 /** The invented reset link of `RESET_FOR` that the full account plane redeems (an administrator issued it). */
 export const RESET_CODE = "synthetic-reset-code";
 const RESET_FOR = "bob";
+/** The invented invitation link of `INVITE_FOR`. */
+export const INVITE_CODE = "synthetic-invite-code";
+const INVITE_FOR = "carol";
 const POLICY = {
   signup: false, approval: false, enrollment: true, reset: true, issuer: "Blabber", username: { pattern: "^[a-z]{1,32}$" },
   password: { minLength: 12, maxLength: 128 }, totp: { algorithm: "SHA1", digits: 6, period: 30, secretBytes: 20 },
@@ -156,30 +164,38 @@ async function account(service: MemoryBlabber, sessions: Map<string, string>, re
   const user = (id: string) => ({ id, login: id, displayName: DISPLAY[id] ?? id, actor: actorOf(id) });
   const session = cookieOf(request);
   const owner = session === undefined ? undefined : sessions.get(session);
-  const signIn = async (login: string) => {
+  const signIn = async (login: string, answer: object) => {
     const fresh = service.signIn(login, session !== undefined && sessions.has(session) ? session : undefined);
     sessions.set(fresh, login);
     // As the server: the session it replaced has ended before this answer delivers the new cookie.
     await held(path);
-    json(response, 200, { user: user(login) }, { "Set-Cookie": `${COOKIE}=${fresh}; Path=/; HttpOnly; SameSite=Strict` });
+    json(response, 200, answer, { "Set-Cookie": `${COOKIE}=${fresh}; Path=/; HttpOnly; SameSite=Strict` });
   };
   if (request.method === "POST" && path === "/login") {
     const { login, password } = JSON.parse(await body(request)) as { login: string; password: string };
     if (!(login in DISPLAY) || password !== PASSWORD) { json(response, 401, { error: { code: "unauthorized", message: "invalid credentials" } }); return; }
-    await signIn(login);
+    await signIn(login, { user: user(login) });
     return;
   }
   if (full && request.method === "GET" && path === "/policy") { json(response, 200, POLICY); return; }
   if (full && request.method === "POST" && path === "/enrollments/inspect") {
     const { code } = JSON.parse(await body(request)) as { code: string };
-    if (code !== RESET_CODE) { notFound(); return; }
-    json(response, 200, { username: RESET_FOR, kind: "reset", expiresAt: new Date(TEST_EPOCH_MS + 86_400_000).toISOString() });
+    if (code !== RESET_CODE && code !== INVITE_CODE) { notFound(); return; }
+    json(response, 200, { username: code === RESET_CODE ? RESET_FOR : INVITE_FOR, kind: code === RESET_CODE ? "reset" : "invite", expiresAt: new Date(TEST_EPOCH_MS + 86_400_000).toISOString() });
     return;
   }
   if (full && request.method === "POST" && path === "/enrollments/redeem") {
     const { code } = JSON.parse(await body(request)) as { code: string };
-    if (code !== RESET_CODE) { notFound(); return; }
-    await signIn(RESET_FOR);
+    if (code !== RESET_CODE && code !== INVITE_CODE) { notFound(); return; }
+    const redeemed = code === RESET_CODE ? RESET_FOR : INVITE_FOR;
+    await signIn(redeemed, { user: user(redeemed) });
+    return;
+  }
+  if (full && request.method === "POST" && path === "/profile/password") {
+    // As the server: every session of the account ends, and the answer carries a fresh one for the caller.
+    if (owner === undefined) { json(response, 401, { error: { code: "unauthorized", message: "sign in" } }); return; }
+    await body(request);
+    await signIn(owner, { ok: true });
     return;
   }
   const standing = session === undefined ? null : service.liveCaller({ kind: "cookie", session, actor: undefined });
@@ -187,7 +203,7 @@ async function account(service: MemoryBlabber, sessions: Map<string, string>, re
     if (owner === undefined || standing === null) { json(response, 401, { error: { code: "unauthorized", message: "sign in" } }); return; }
     if (path === "/profile") {
       json(response, 200, { user: user(owner), source: "imperative", admin: standing.administrator, email: null, totp: { required: false, state: "none" },
-        manage: { email: false, password: false, totp: false, users: standing.administrator, enrollment: false, reset: false } });
+        manage: { email: false, password: true, totp: false, users: standing.administrator, enrollment: false, reset: false } });
       return;
     }
     // The service answers the administrator's reads as it is asked; the case may hold the answer.
@@ -241,6 +257,8 @@ function forward(bridge: HttpBridge, request: IncomingMessage, response: ServerR
 export interface Frame { kind: string; room: string | null; nonce: string | null; clientTs: number | null; dropped: boolean }
 /** A ping a page sent: its nonce, clientTs and room. */
 export interface Ping { nonce: string; clientTs: number; room: string | null }
+/** A page's own record of one of its sockets (Playwright's view of the page's WebSocket). */
+interface PageSocket { sent: string[]; received: string[]; closed: boolean }
 
 /**
  * One live connection through the page's origin, frame by frame both ways. It counts what awaits an answer: the
@@ -254,6 +272,9 @@ class Connection {
   private serverPings = 0;
   private browserPongs = 0;
   private readonly unanswered = new Set<string>();
+  /** The text frames that passed, each way, in order (the page's own record of its socket is matched against them). */
+  readonly fromBrowserTexts: string[] = [];
+  readonly toBrowserTexts: string[] = [];
   private flushes = 0;
   private readonly flushing = new Map<string, () => void>();
   private readonly listeners = new Set<() => void>();
@@ -267,6 +288,7 @@ class Connection {
   fromBrowser(frame: WireFrame, pings: Ping[]): void {
     if (frame.opcode === OPCODE.pong) this.browserPongs++;
     if (frame.opcode === OPCODE.text) {
+      this.fromBrowserTexts.push(frame.payload.toString("utf8"));
       const ping = JSON.parse(frame.payload.toString("utf8")) as Ping & { kind: string };
       if (ping.kind === "ping") { pings.push({ nonce: ping.nonce, clientTs: ping.clientTs, room: ping.room }); this.unanswered.add(ping.nonce); }
     }
@@ -287,6 +309,7 @@ class Connection {
       const text = JSON.parse(frame.payload.toString("utf8")) as { kind: string; room: string | null; nonce: string | null; clientTs: number | null };
       if (text.kind === "pong" && text.nonce !== null) { this.unanswered.delete(text.nonce); pass = !dropPongs; }
       frames.push({ kind: text.kind, room: text.room, nonce: text.nonce, clientTs: text.clientTs, dropped: !pass });
+      if (pass) this.toBrowserTexts.push(frame.payload.toString("utf8"));
     }
     this.changed();
     return pass;
@@ -324,7 +347,7 @@ class Connection {
  * through a `Connection`. `host`: the `Host` the bridge is to see (the page's origin may use another name for the
  * loopback). */
 function forwardUpgrade(bridge: HttpBridge, request: IncomingMessage, socket: Duplex, head: Buffer, host: string,
-  world: { frames: Frame[]; pings: Ping[]; dropPongs: boolean; notify(): void }, connections: Set<Connection>): void {
+  world: { frames: Frame[]; pings: Ping[]; dropPongs: boolean; notify(): void }, connections: Set<Connection>, ended: Set<Connection>): void {
   const target = new URL(bridge.origin);
   const fromServer = new FrameReader(Number.MAX_SAFE_INTEGER);
   const fromBrowser = new FrameReader(Number.MAX_SAFE_INTEGER);
@@ -355,7 +378,7 @@ function forwardUpgrade(bridge: HttpBridge, request: IncomingMessage, socket: Du
     socket.on("data", toServer);
   });
   const connection = new Connection(upstream, world.notify);
-  const end = () => { connection.end(); connections.delete(connection); upstream.destroy(); socket.destroy(); };
+  const end = () => { connection.end(); if (connections.delete(connection)) ended.add(connection); upstream.destroy(); socket.destroy(); };
   upstream.on("error", end); upstream.on("close", end);
   socket.on("error", end); socket.on("close", end);
 }
@@ -389,9 +412,12 @@ export async function openWorld(): Promise<World> {
   const heard = new Set<() => void>();
   const traffic = { frames: [] as Frame[], pings: [] as Ping[], dropPongs: false, notify: () => { for (const listener of [...heard]) listener(); } };
   const connections = new Set<Connection>();
+  /** Connections that ended, kept so that a page's socket can still be matched to its end. */
+  const ended = new Set<Connection>();
   /** The open pages, whose clocks `advance` moves, and the contexts whose clock is installed. */
   const pages = new Set<Page>();
   const clocked = new WeakSet<BrowserContext>();
+  const pageSockets = new Map<Page, PageSocket[]>();
   const server: Server = createServer((request, response) => {
     const path = (request.url ?? "/").split("?")[0]!;
     if (path.startsWith("/api/account/v1")) { account(service, sessions, request, response, path.slice("/api/account/v1".length), holdingAccount, accountHolds.full).catch(() => response.destroy()); return; }
@@ -403,7 +429,7 @@ export async function openWorld(): Promise<World> {
     if (state.liveDown) { socket.destroy(); return; }
     if (state.liveHeld) { held.push(() => server.emit("upgrade", request, socket, head)); return; }
     requests.push((request.url ?? "").split("?")[0]!);
-    forwardUpgrade(bridge!, request, socket, head, "127.0.0.1", traffic, connections);
+    forwardUpgrade(bridge!, request, socket, head, "127.0.0.1", traffic, connections, ended);
   });
   await new Promise<void>((done) => server.listen(0, "127.0.0.1", done));
   const port = (server.address() as AddressInfo).port;
@@ -417,10 +443,29 @@ export async function openWorld(): Promise<World> {
   const person = (accountId: string) => { if (!people.has(accountId)) { const session = service.signIn(accountId, undefined); sessions.set(session, accountId); people.set(accountId, session); } return people.get(accountId)!; };
   let requestIds = 0;
   const signal = () => new AbortController().signal;
+  /**
+   * Nothing in transit between a page's socket and the harness: every text frame an open page socket sent has reached
+   * the harness's connection for it (matched by its first frame), every text frame the harness passed has been received
+   * by the page's socket, and a socket whose connection ended has ended in the page too.
+   */
+  const delivered = (): boolean => [...pages].every((page) => (pageSockets.get(page) ?? []).every((socket) => {
+    if (socket.closed || socket.sent.length === 0) return true;
+    const connection = [...connections, ...ended].find((candidate) => candidate.fromBrowserTexts[0] === socket.sent[0]);
+    if (connection === undefined) return false;
+    if (connection.ended) return false;
+    return connection.fromBrowserTexts.length === socket.sent.length && socket.received.length === connection.toBrowserTexts.length;
+  }));
   const quiet = async (): Promise<void> => {
     let bound: ReturnType<typeof setTimeout> | undefined;
     const failure = new Promise<never>((_, reject) => { bound = setTimeout(() => reject(new Error("the live connections did not become quiet")), FAILURE_BOUND_MS); });
-    try { await Promise.race([Promise.all([...connections].map((connection) => connection.settle())), failure]); } finally { clearTimeout(bound); }
+    const settle = async (): Promise<void> => {
+      for (;;) {
+        await Promise.all([...connections].map((connection) => connection.settle()));
+        if (delivered()) return;
+        await new Promise<void>((resolve) => { const once = () => { if (!delivered()) return; heard.delete(once); resolve(); }; heard.add(once); });
+      }
+    };
+    try { await Promise.race([settle(), failure]); } finally { clearTimeout(bound); }
   };
   const stepped = async (ms: number, clocks: () => readonly Page[]): Promise<void> => {
     for (let done = 0; done < ms;) {
@@ -434,6 +479,14 @@ export async function openWorld(): Promise<World> {
   };
   const watch = (page: Page, errors: string[]) => {
     pages.add(page);
+    // The page's own record of its sockets: the text frames it sent and received, and whether the socket ended.
+    page.on("websocket", (socket) => {
+      const entry: PageSocket = { sent: [], received: [], closed: false };
+      pageSockets.set(page, [...(pageSockets.get(page) ?? []), entry]);
+      socket.on("framesent", (frame) => { entry.sent.push(String(frame.payload)); traffic.notify(); });
+      socket.on("framereceived", (frame) => { entry.received.push(String(frame.payload)); traffic.notify(); });
+      socket.on("close", () => { entry.closed = true; traffic.notify(); });
+    });
     page.on("close", () => pages.delete(page));
     page.on("pageerror", (error) => errors.push(error.message));
     // The browser's own lines for an answer that is not 2xx (the account module's 404s, a 401) and for a socket that
@@ -445,14 +498,27 @@ export async function openWorld(): Promise<World> {
   };
   const world: World = {
     scheduler, service, bridge, origin, insecureOrigin, requests, frames: traffic.frames, pings: traffic.pings, browser,
-    answered(since) {
-      const find = () => traffic.pings.find((ping) => ping.clientTs >= since && traffic.frames.some((frame) => frame.kind === "pong" && frame.nonce === ping.nonce && !frame.dropped));
-      return new Promise<Ping>((resolve, reject) => {
-        const check = () => { const ping = find(); if (ping !== undefined) { heard.delete(check); clearTimeout(bound); resolve(ping); } };
-        const bound = setTimeout(() => { heard.delete(check); reject(new Error("expected a ping answered")); }, FAILURE_BOUND_MS);
-        heard.add(check);
-        check();
-      });
+    probe(page) {
+      const socket = (pageSockets.get(page) ?? []).filter((entry) => !entry.closed).at(-1);
+      if (socket === undefined) throw new Error("the page has no open socket to probe");
+      const from = socket.sent.length;
+      return {
+        answered: (at) => new Promise<Ping>((resolve, reject) => {
+          const find = (): Ping | undefined => {
+            const pongs = new Set(socket.received.map((text) => JSON.parse(text) as { kind: string; nonce: string | null }).filter((frame) => frame.kind === "pong").map((frame) => frame.nonce));
+            return socket.sent.slice(from).map((text) => JSON.parse(text) as Ping & { kind: string }).find((ping) => ping.kind === "ping" && ping.clientTs >= at && pongs.has(ping.nonce));
+          };
+          const stop = (error: Error | null, ping: Ping | null) => { heard.delete(check); clearTimeout(bound); if (error !== null) reject(error); else resolve(ping!); };
+          const check = () => {
+            const ping = find();
+            if (ping !== undefined) stop(null, { nonce: ping.nonce, clientTs: ping.clientTs, room: ping.room });
+            else if (socket.closed) stop(new Error("the probed socket ended before a later ping was answered"), null);
+          };
+          const bound = setTimeout(() => stop(new Error("expected a later ping answered on the probed socket"), null), FAILURE_BOUND_MS);
+          heard.add(check);
+          check();
+        }),
+      };
     },
     get dropPongs() { return traffic.dropPongs; },
     set dropPongs(value: boolean) { traffic.dropPongs = value; },
