@@ -7,7 +7,7 @@ import { Composer, ComposerReplaced } from "./Composer.tsx";
 import { JoinDialog, JoinForm } from "./JoinDialog.tsx";
 import { EMPTY_ROOM } from "./participation.ts";
 import type { PendingView } from "./Timeline.tsx";
-import { RoomPage, UpdateNotice, type AdminView, type ConnectionBar } from "./RoomPage.tsx";
+import { RoomPage, roomArchived, UpdateNotice, type AdminView, type ConnectionBar } from "./RoomPage.tsx";
 import { ModerationDialog, type ModerationAct } from "./Moderation.tsx";
 import type { Participant } from "@ponygirls/blabber-api/blabber/api/Participant.js";
 import { ParticipantKind } from "@ponygirls/blabber-api/blabber/api/ParticipantKind.js";
@@ -224,7 +224,7 @@ function SignedIn({ workspace, previous, route, replace, now }: { workspace: Wor
     const id = view.id;
     const part = snapshot.participation.rooms.get(id) ?? EMPTY_ROOM;
     const participants = view.roster.value?.participants ?? [];
-    const archived = (entry?.room.archivedAt ?? view.roster.value?.room.archivedAt) !== undefined;
+    const archived = roomArchived(view, entry);
     // P7: after Leave succeeded the person is not joined, whatever a list read started before still says.
     const joined = entry !== null && entry.joined && !snapshot.departed.has(id);
     const canPost = view.access === "readable" && joined && !archived;

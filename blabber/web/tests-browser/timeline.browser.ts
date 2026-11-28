@@ -6,7 +6,7 @@ import assert from "node:assert/strict";
 import { after, before, test } from "node:test";
 import type { Page } from "playwright-core";
 import { openWorld, type World } from "./harness.ts";
-import { bar, lacks, main, message, same, scene, shows, text, timeline, until } from "./scenes.ts";
+import { bar, holding, lacks, main, message, same, scene, shows, text, timeline, until } from "./scenes.ts";
 
 let world: World;
 before(async () => { world = await openWorld(); });
@@ -371,6 +371,29 @@ test("a refused older page is read again only by its Retry: a further scroll eve
     await alert.getByRole("button", { name: "Retry", exact: true }).click();
     await message(page, seqs[0]!).waitFor({ state: "attached" });
     same(olderReads, 2, "the older page read again by Retry, once");
+  });
+});
+
+test("an older page held across a link to an earlier message of the same room: the new timeline's older page is read and settles", async () => {
+  await world.join("alice", "older-gen");
+  const agent = await world.agent("bob", "older-gen-bot", "older-gen");
+  const seqs: number[] = [];
+  for (let index = 0; index < 120; index++) seqs.push(await agent.post(`numbered ${index}`));
+  await scene(world, "alice", "#/room/older-gen", async ({ page }) => {
+    await message(page, seqs.at(-1)!).waitFor();
+    const oldestShown = seqs[seqs.length - 50]!;
+    const held = await holding(page, "/api/v1/history", false, (body) => (JSON.parse(body) as { before: number | null }).before === oldestShown);
+    await timeline(page).evaluate((element) => { element.scrollTop = 0; element.dispatchEvent(new Event("scroll")); });
+    await held.arrived;
+    // The link replaces the room's data (a new generation); the held older read is the old one's.
+    await page.evaluate((hash) => { location.hash = hash; }, `#/room/older-gen/m/${seqs[99]!}`);
+    await message(page, seqs[99]!).waitFor();
+    await message(page, seqs.at(-1)!).waitFor({ state: "attached" });
+    assert.equal(await message(page, seqs[49]!).count(), 0, "the new timeline starts after the link's page");
+    await timeline(page).evaluate((element) => { element.scrollTop = 0; element.dispatchEvent(new Event("scroll")); });
+    await message(page, seqs[49]!).waitFor({ state: "attached" });
+    await until(page, () => !(document.querySelector('[role="log"]')?.textContent ?? "").includes("Loading older messages…"), "the new timeline's older page settled");
+    await held.release();
   });
 });
 

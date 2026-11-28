@@ -342,3 +342,22 @@ test("U17-07: Escape and Cancel of a dialog opened from a row's menu return the 
     same(detaches("operator").filter(([room]) => room === "focus-return"), [], "nothing removed");
   });
 });
+
+test("an Unarchive dialog closes when the room is reopened elsewhere and the page's fresh roster says so while its list read is held", async () => {
+  await world.join("operator", "reopened-roster");
+  await world.archive("reopened-roster", true);
+  await scene(world, "operator", "#/room/reopened-roster", async ({ page }) => {
+    await page.getByRole("region", { name: "Composer" }).getByRole("button", { name: "Unarchive…" }).waitFor();
+    await menuEntry(page, "Unarchive room…");
+    const lists = await holding(page, "/api/v1/rooms", false, () => true);
+    const logged = world.service.log.length;
+    await world.archive("reopened-roster", false);
+    await lists.arrived;
+    await dialog(page).waitFor({ state: "detached" });
+    same(world.service.log.slice(logged).filter((call) => call.operation === "archive").length, 1, "only the reopening elsewhere: nothing sent by the page");
+    await roomMenuButton(page).click();
+    await roomMenu(page).getByRole("menuitem", { name: "Archive room…" }).waitFor();
+    await page.keyboard.press("Escape");
+    await lists.release();
+  });
+});

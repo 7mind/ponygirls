@@ -470,3 +470,25 @@ test("a cold direct link of an administrator whose room list cannot be read: the
     await page.unroute("**/api/v1/rooms");
   }, { prepare });
 });
+
+test("after the purge of an open room of others, the identity read held, nothing read about that room is in the document", async () => {
+  await world.join("alice", "purged-room", { topic: "a topic read from the server" });
+  await world.join("bob", "purged-room");
+  const agent = await world.agent("bob", "purged-agent", "purged-room");
+  const seq = await world.say("alice", "purged-room", "words read from the server");
+  await scene(world, "operator", "#/room/purged-room", async ({ page }) => {
+    await message(page, seq).waitFor();
+    await roster(page).locator(".h-handle", { hasText: agent.handle }).waitFor();
+    const identity = await holding(page, "/api/v1/whoami", false, () => true);
+    // R53: a room created anywhere sends an administrator `rooms`.
+    await world.join("carol", "created-for-purged-room");
+    await identity.arrived;
+    await message(page, seq).waitFor({ state: "detached" });
+    const html = await page.evaluate(() => document.documentElement.outerHTML);
+    for (const [what, value] of [["the topic", "a topic read from the server"], ["the message", "words read from the server"], ["alice's handle", "alice/human"],
+      ["bob's handle", "bob/human"], ["the agent's handle", agent.handle]] as const) assert.ok(!html.includes(value), `${what} not in the document`);
+    same(await text(page.getByRole("button", { name: "Roster", exact: true })), "0", "no count read about the room");
+    await identity.release();
+    await message(page, seq).waitFor();
+  });
+});
