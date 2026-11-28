@@ -56,8 +56,14 @@ export function proxyFetch(port: number, localAddress: string): typeof fetch {
 }
 
 let addresses = 1;
+/** The loopback addresses a run can give its devices (127.0.0.2 to 127.255.255.254; 127.0.0.1 is Chromium's). */
+const LAST_ADDRESS = 0xfffffe;
 /** A loopback address no device of the run used before. */
-export function nextAddress(): string { addresses += 1; return `127.0.0.${addresses}`; }
+export function nextAddress(): string {
+  addresses += 1;
+  if (addresses > LAST_ADDRESS) throw new Error("the run used every loopback address");
+  return `127.${(addresses >> 16) & 0xff}.${(addresses >> 8) & 0xff}.${addresses & 0xff}`;
+}
 
 export class AccountFailure extends Error {
   constructor(readonly status: number, readonly code: string | null, what: string) { super(`${what}: status ${status}${code === null ? "" : `, ${code}`}`); }

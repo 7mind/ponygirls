@@ -19,7 +19,9 @@ let
   # Without flake inputs, as the module's checks evaluate it: every package used is given, a default that would be
   # resolved fails.
   agenticServicesModule = import ../../nix/hm/agentic-services-server.nix { inputs = { }; };
-  config = (lib.evalModules {
+  # The stack with Blabber's options `blabber`; rendered twice: as the run's settings say, and (part C, search by meaning)
+  # with the run's scripted embedding endpoint as `retrieval.embedding`.
+  stack = blabber: (lib.evalModules {
     specialArgs = { inherit pkgs; };
     modules = [ agenticServicesModule ../../nix/tests/user-services-stub.nix {
       home.homeDirectory = run.home;
@@ -35,11 +37,14 @@ let
         searxng.port = run.unusedBackendPorts.searxng;
         # The stack's crawler is not started by the driver; the module requires its token path all the same.
         crawl4ai = { port = run.unusedBackendPorts.crawl4ai; redisPort = run.unusedBackendPorts.redis; tokenFile = "${run.stateDirectory}/crawl4ai-not-started.token"; };
-        blabber = run.blabber // { enable = true; package = flake.packages.${system}.blabber; };
+        blabber = blabber // { enable = true; package = flake.packages.${system}.blabber; };
       };
     } ];
   }).config;
-  failed = map (assertion: assertion.message) (lib.filter (assertion: !assertion.assertion) (config.assertions ++ lib.concatMap (client: client.assertions) clients));
+  config = stack run.blabber;
+  semanticConfig = stack (lib.recursiveUpdate run.blabber { retrieval = run.semanticRetrieval; });
+  failed = map (assertion: assertion.message) (lib.filter (assertion: !assertion.assertion)
+    (config.assertions ++ semanticConfig.assertions ++ lib.concatMap (client: client.assertions) clients));
   clientStub = { lib, ... }: {
     options.assertions = lib.mkOption { type = lib.types.listOf lib.types.attrs; default = [ ]; };
     options.home.file = lib.mkOption { type = lib.types.attrsOf lib.types.anything; default = { }; };
@@ -55,9 +60,14 @@ let
       smind.hm.dev.llm.blabber = { enable = true; url = run.clientEndpoint; tokenFile = slot.tokenFile; };
     } ];
   }).config) run.clientSlots;
-  units = config.systemd.user.services;
-  unit = name: units."${run.unitPrefix}-${name}".Service;
+  unitOf = rendering: name: rendering.systemd.user.services."${run.unitPrefix}-${name}".Service;
+  unit = unitOf config;
   rendered = config.lib.ponygirls.agenticServices;
+  blabberUnits = rendering: let of = unitOf rendering; in {
+    blabberSetup = { start = "${(of "blabber-setup").ExecStart}"; };
+    blabberMigrate = { pre = (of "blabber-migrate").ExecStartPre; start = (of "blabber-migrate").ExecStart; };
+    blabber = { pre = (of "blabber").ExecStartPre; start = (of "blabber").ExecStart; };
+  };
 in
   if failed != [ ] then throw "the module refuses the run's settings: ${lib.concatStringsSep "; " failed}" else
   pkgs.writeText "blabber-integration-rendering.json" (builtins.toJSON {
@@ -66,11 +76,9 @@ in
     package = "${flake.packages.${system}.blabber}";
     webRoot = rendered.blabberConfig.value.webRoot;
     clients = lib.zipListsWith (slot: client: { inherit (slot) agentDir tokenFile; settingsPath = "${slot.agentDir}/blabber.json"; settingsText = client.home.file."${slot.agentDir}/blabber.json".text; }) run.clientSlots clients;
-    units = {
+    units = blabberUnits config // {
       servicesSetup = { start = "${(unit "services-setup").ExecStart}"; };
-      blabberSetup = { start = "${(unit "blabber-setup").ExecStart}"; };
-      blabberMigrate = { pre = (unit "blabber-migrate").ExecStartPre; start = (unit "blabber-migrate").ExecStart; };
-      blabber = { pre = (unit "blabber").ExecStartPre; start = (unit "blabber").ExecStart; };
       servicesProxy = { start = (unit "services-proxy").ExecStart; };
     };
+    semantic = { blabberConfig = "${semanticConfig.lib.ponygirls.agenticServices.blabberConfig}"; units = blabberUnits semanticConfig; };
   })

@@ -15,19 +15,31 @@ import { Device, nextAddress, sessionClient } from "./http.ts";
 import type { Journal } from "./journal.ts";
 import type { Sessions } from "./pi.ts";
 import type { ScriptedProvider } from "./provider.ts";
+import type { RecordedEmbedding } from "./embedding.ts";
 import type { Secrets } from "./secrets.ts";
 import type { SessionClient } from "../../contract-suite/src/client.ts";
 
 /** How long a failure's description waits for a page to answer (a page whose main thread is busy never does). */
 const DESCRIBE_BOUND_MS = 5_000;
 
+/** Part C's measurement: the native artifact of the packaged executable and the one built with another CPU baseline
+ * (`environment.nix`). */
+export interface Baselines { packaged: { march: string; artifact: string }; measured: { march: string; artifact: string } }
+
 export class World {
   private tabs: Tab[] = [];
   private counter = 0;
+  private reports: string[] = [];
 
   constructor(readonly env: Environment, readonly browsers: Browsers, readonly secrets: Secrets, readonly sql: Sql, readonly capture: Capture, private readonly tag: string,
     /** Part B: the scripted model provider and the run's Pi sessions (ended when the scenario ends). */
-    readonly provider: ScriptedProvider, readonly sessions: Sessions) {}
+    readonly provider: ScriptedProvider, readonly sessions: Sessions,
+    /** Part C: the scripted embedding endpoint the second rendering names; the two builds of the measurement. */
+    readonly embedding: RecordedEmbedding, readonly baselines: Baselines) {}
+
+  /** A line the driver prints under the scenario's own (a measurement's numbers: never a secret or a message text). */
+  report(line: string): void { this.reports.push(line); }
+  takeReports(): string[] { return this.reports.splice(0); }
 
   get origin(): string { return this.env.origin; }
 
@@ -115,9 +127,23 @@ export class World {
 
 export interface Scenario {
   name: string;
-  /** Part A: this driver's; B and C are added by the units that follow (README "Adding a scenario"). */
+  /** Part A: browsers and the server; B: real Pi sessions; C: the cutover, search by meaning, the measurement. */
   part: "A" | "B" | "C";
   /** The pass criterion, in the words of the design's U19 block. */
   criterion: string;
-  run?: (world: World, journal: Journal) => Promise<void>;
+  run: (world: World, journal: Journal) => Promise<void>;
 }
+
+/** A scenario the block makes conditional on the run (the one: a real embedding endpoint, "run only if one is configured
+ * for the run"). The driver has no way to configure one (the namespace has no outside network), so it is listed and
+ * reported as not run with `notRun`, neither passed nor failed. */
+export interface Conditional {
+  name: string;
+  part: "C";
+  criterion: string;
+  notRun: string;
+}
+
+/** An entry of `full`: a scenario with its stated limit (after which it fails and the next one runs), or a conditional
+ * one. */
+export type Listed = { kind: "scenario"; scenario: Scenario; limitMs: number } | { kind: "conditional"; scenario: Conditional };
