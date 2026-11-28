@@ -1,6 +1,6 @@
 # The dashboard's sources (blabber/web) with what its build and its tests read: the contract's generated TypeScript, the
 # contract suite (its in-memory service is what the Node and browser cases run against), the shared design system and
-# account module, and the JUnit gate. Nothing else of the repository is an input.
+# account module, the Pi client's settings contract (view 0k) and the JUnit gate. Nothing else of the repository is an input.
 { lib }:
 lib.fileset.toSource {
   root = ../../..;
@@ -13,5 +13,7 @@ lib.fileset.toSource {
     ../../../shared/ui-web/fonts ../../../shared/ui-web/tests/census.mjs
     ../../../shared/account-web/account.js ../../../shared/account-web/account-client.js ../../../shared/account-web/account.css
     ../../../scripts/junit-gate.py
+    # The Pi client's settings contract, which view 0k's example is checked against.
+    ../../../nix/pkg/pi-extensions/ponygirls-blabber/src/settings.ts
   ];
 }

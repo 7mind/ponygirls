@@ -7,7 +7,7 @@ import { after, before, test } from "node:test";
 import { Accept } from "@ponygirls/blabber-api/blabber/api/Accept.js";
 import { Activity } from "@ponygirls/blabber-api/blabber/api/Activity.js";
 import { openWorld, type World } from "./harness.ts";
-import { roster, same, scene, shows, text } from "./scenes.ts";
+import { roster, same, scene, shows, text, until } from "./scenes.ts";
 
 let world: World;
 before(async () => { world = await openWorld(); });
@@ -108,7 +108,7 @@ test("presence ages without a commit: the roster is read again on the page's tim
     await row(page, "bob/fading").waitFor();
     same(await text(row(page, "bob/fading").locator(".r-line2")), "online activity not reported", "online at first");
     await world.advance(page, 80_000);
-    await page.waitForFunction(() => /^away since \d\d:\d\d/.test([...document.querySelectorAll(".roster-row")].find((element) => element.querySelector(".h-handle")?.textContent === "bob/fading")
-      ?.querySelector(".r-line2")?.textContent ?? ""), undefined, { polling: 50 });
+    await until(page, () => /^away since \d\d:\d\d/.test([...document.querySelectorAll(".roster-row")].find((element) => element.querySelector(".h-handle")?.textContent === "bob/fading")
+      ?.querySelector(".r-line2")?.textContent ?? ""), "bob/fading away");
   });
 });

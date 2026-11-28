@@ -151,7 +151,7 @@ export class LiveConnection {
       if (this.socket !== socket) return;
       this.clear("open");
       this.ping();
-      this.listener.opened();
+      if (this.socket === socket) this.listener.opened();
     };
     socket.onmessage = (event) => {
       if (this.socket !== socket) return;
@@ -181,19 +181,23 @@ export class LiveConnection {
     else if (frame.kind === "rooms") this.listener.rooms();
   }
 
-  /** Sends a ping now and schedules the next; a pong must answer it within `pongMs`. */
+  /** Sends a ping now and schedules the next; a pong must answer it within `pongMs`. The deadline is armed first: a
+   * ping that cannot be made or sent ends the socket like a pong that does not come, never leaves it without one. */
   private ping(): void {
     const socket = this.socket;
     if (socket === null) return;
     this.clear("ping");
-    const sent = this.runtime.now();
-    const nonce = this.runtime.nonce();
-    if (this.pending === null) {
-      this.pongTimer = this.runtime.setTimeout(() => { this.pongTimer = null; this.lost(socket); }, this.timing.pongMs);
+    if (this.pongTimer === null) this.pongTimer = this.runtime.setTimeout(() => { this.pongTimer = null; this.lost(socket); }, this.timing.pongMs);
+    try {
+      const sent = this.runtime.now();
+      const nonce = this.runtime.nonce();
+      // A newer ping replaces the one awaited: its pong proves the socket as well; the deadline of the first stands.
+      this.pending = { nonce, sent };
+      socket.send(pingText(nonce, sent, this.shown));
+    } catch {
+      this.lost(socket);
+      return;
     }
-    // A newer ping replaces the one awaited: its pong proves the socket as well; the deadline of the first stands.
-    this.pending = { nonce, sent };
-    socket.send(pingText(nonce, sent, this.shown));
     this.pingTimer = this.runtime.setTimeout(() => { this.pingTimer = null; this.ping(); }, this.timing.pingMs);
   }
 

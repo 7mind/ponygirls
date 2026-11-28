@@ -30,6 +30,8 @@ test("1b, 1c, 1d: joined, not joined and archived rooms; the two counts with 999
   for (let index = 0; index < 1001; index++) await flood.post(`page ${index}`, ["alice/human"]);
   // Attached now: online within the presence window (the flood took the service's clock through many minutes).
   await world.agent("carol", "fresh", "deploy-sync");
+  // 1d: a direct message between two other accounts, later than everything alice may see: no count, no time of it.
+  await world.say("bob", "deploy-sync", "bob to carol only", ["carol/human"]);
   await scene(world, "alice", "#/rooms", async ({ page }) => {
     await row(page, "deploy-sync").waitFor();
     same(await text(row(page, "deploy-sync").locator(".rl-marks")), "joined", "a joined room");
@@ -46,11 +48,7 @@ test("1b, 1c, 1d: joined, not joined and archived rooms; the two counts with 999
     same(await text(row(page, "old-plans").locator(".rl-marks")), "not joined archived by operator", "who archived it; the person was detached");
     same(await text(main(page).locator(".list-end")), "End of list · 4 rooms", "the end marker");
     assert.equal(await page.title(), "(999+) Blabber", "choice 14: the direct messages to the person over all rooms");
-    const last = await text(row(page, "deploy-sync").locator(".rl-last"));
-    await world.say("bob", "deploy-sync", "bob to carol only", ["carol/human"]);
-    await world.advance(page, 60_000);
-    same(await text(row(page, "deploy-sync").locator(".rl-counts")), "3 1 direct", "1d: no count for a message the account may not see");
-    same(await text(row(page, "deploy-sync").locator(".rl-last")), last, "1d: nor its time");
+    same(await text(row(page, "deploy-sync").locator(".rl-last")), "last message 14:00", "1d: the time of the last message alice may see");
     await page.getByRole("button", { name: /^Rooms/ }).click();
     const switcher = page.getByRole("menu", { name: "Switch room" });
     same(await switcher.getByRole("menuitem").allInnerTexts().then((items) => items.map((item) => item.replace(/\s+/g, " ").trim())),

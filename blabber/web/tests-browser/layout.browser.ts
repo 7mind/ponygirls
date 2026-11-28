@@ -7,7 +7,7 @@ import assert from "node:assert/strict";
 import { after, before, test } from "node:test";
 import type { Page } from "playwright-core";
 import { openWorld, type World } from "./harness.ts";
-import { main, roster, same, scene, timeline } from "./scenes.ts";
+import { main, roster, same, scene, timeline, until } from "./scenes.ts";
 
 let world: World;
 const MIN_TEXT_PX = 12, MIN_CONTRAST = 4.5;
@@ -120,11 +120,21 @@ test("wide: the roster can be collapsed; menus by the keyboard; the timeline is 
     await page.keyboard.press("ArrowDown");
     await page.keyboard.press("ArrowDown");
     await page.keyboard.press("Enter");
-    await page.waitForFunction(() => document.documentElement.dataset.theme === "dark", undefined, { polling: 50 });
+    await until(page, () => document.documentElement.dataset.theme === "dark", "the dark theme");
     assert.equal(await theme.evaluate((element) => element === document.activeElement), true, "focus returns to the menu's button");
     await theme.click();
     await menu.waitFor();
     await page.keyboard.press("Escape");
     await menu.waitFor({ state: "detached" });
   });
+});
+
+test("A3: narrow, the account button keeps its accessible name and opens its menu by the keyboard", async () => {
+  await scene(world, "alice", "#/rooms", async ({ page }) => {
+    const account = page.getByRole("button", { name: "Account: alice", exact: true });
+    await account.waitFor();
+    await account.focus();
+    await page.keyboard.press("Enter");
+    await page.getByRole("menu", { name: "Account" }).waitFor();
+  }, { width: 390, height: 844 });
 });

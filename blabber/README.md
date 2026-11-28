@@ -73,7 +73,11 @@ ones of the shared database runtime under `database.limits` (`startWaitMs`, `req
   47332 belong to other services); `maxConnections` is Ember's limit: every attached session holds one connection
   for its long poll.
 - `webRoot`: the directory of the dashboard's files (the package's `share/blabber/web`), an absolute path of a
-  directory, or `null`: then the server serves no page ("The web root").
+  directory, or `null`: then the server serves no page ("The web root"). **Upgrade of an existing configuration:**
+  the member is required since the dashboard's unit (U15), so a configuration written before it (by `pilot-server.sh
+  init` or by hand) is refused at start (`invalid configuration: webRoot`) until the member is added: `"webRoot": null`
+  keeps the server headless, the package's `share/blabber/web` serves the dashboard. A state directory initialised
+  afterwards gets `null` from the example; the Home Manager module renders it from its option.
 - `auth` (design 4.2; Haystack's shape and key style for the shared account module, every member required):
   - `users[]`: `id` (`[a-z0-9][a-z0-9._-]{0,31}`, `DeclaredIdRules.Blabber`: the owner part of handles), `type`
     (`human` or `agent`, the account's type: `human` for a person, `agent` for a service account; `whoami` reports it

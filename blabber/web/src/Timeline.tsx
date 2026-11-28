@@ -43,7 +43,6 @@ function ChatMessage({ message, room, names, others, target }: { message: Messag
   const you = personHandle(names.account);
   const person = message.senderKind === ParticipantKind.Human;
   const displayName = person ? names.displayName(sender) : null;
-  const link = new URL(roomHash(room, message.seq), location.href).href;
   return <article className="msg" data-seq={message.seq} data-direct={direct} data-mine={sender === you} data-to-you={message.to.includes(you)}
     data-others={others ? "true" : undefined} data-target={target ? "true" : undefined} aria-current={target ? "location" : undefined}
     aria-label={`${sender}${direct ? ", direct" : ""}`}>
@@ -57,7 +56,7 @@ function ChatMessage({ message, room, names, others, target }: { message: Messag
       {message.replyTo !== undefined && <a className="msg-reply" href={roomHash(room, message.replyTo)}><UiIcon name="arrow-up" small />reply to #{message.replyTo}</a>}
       {others && <span className="chip chip-warn">not addressed to you</span>}
       <span className="msg-meta"><Time iso={message.createdAt} /> · <a className="msg-seq" href={roomHash(room, message.seq)} aria-label={`Link to message ${message.seq}`}>#{message.seq}</a></span>
-      <span className="msg-actions"><CopyButton text={link} label={`Copy link to message ${message.seq}`} done="Link copied" icon="link" /></span>
+      <span className="msg-actions"><CopyButton text={() => new URL(roomHash(room, message.seq), location.href).href} label={`Copy link to message ${message.seq}`} done="Link copied" icon="link" /></span>
     </header>
     <div className="msg-body"><MessageBody text={message.body} /></div>
   </article>;
@@ -87,7 +86,9 @@ export function Timeline({ room, view, names, directOnly, retentionDays, loadOld
   const following = useRef(true);
   const [fresh, setFresh] = useState(0);
   const [scrolledUp, setScrolledUp] = useState(false);
-  const shown = directOnly ? view.messages.filter((message) => message.to.length > 0) : view.messages;
+  const target = view.target !== null && view.target.found ? view.target.seq : null;
+  // A linked message is shown whatever the filter: the link was followed to see it.
+  const shown = directOnly ? view.messages.filter((message) => message.to.length > 0 || message.seq === target) : view.messages;
   const first = shown[0]?.seq ?? null, last = shown.at(-1)?.seq ?? null;
   const before = useRef<{ first: number | null; last: number | null; height: number; top: number; positioned: boolean }>({ first: null, last: null, height: 0, top: 0, positioned: false });
 
@@ -95,11 +96,11 @@ export function Timeline({ room, view, names, directOnly, retentionDays, loadOld
     const element = scroller.current;
     if (element === null) return;
     const previous = before.current;
-    const target = view.target !== null && view.target.found ? element.querySelector<HTMLElement>(`[data-seq="${view.target.seq}"]`) : null;
+    const linked = target === null ? null : element.querySelector<HTMLElement>(`[data-seq="${target}"]`);
     if (!previous.positioned && shown.length > 0) {
       // Until the first read is complete (the page around a target, then forward to the head), the view is placed again
       // after every page: messages added below would otherwise push a target out of view.
-      if (target !== null) { target.scrollIntoView({ block: "center" }); following.current = false; }
+      if (linked !== null) { linked.scrollIntoView({ block: "center" }); following.current = false; }
       else element.scrollTop = element.scrollHeight;
       previous.positioned = !view.loading;
     } else if (previous.first !== null && first !== null && first < previous.first) {
@@ -110,6 +111,9 @@ export function Timeline({ room, view, names, directOnly, retentionDays, loadOld
       else setFresh((count) => count + shown.filter((message) => message.seq > previous.last!).length);
     }
     before.current = { first, last, height: element.scrollHeight, top: element.scrollTop, positioned: previous.positioned };
+    // Older pages are read until the view is filled or the start is reached: a view that cannot be scrolled (a short
+    // page, or a filter that hides what was read) gets no scroll event to ask for them.
+    if (!view.loading && !view.startReached && !view.olderLoading && view.olderError === null && element.scrollHeight <= element.clientHeight) loadOlder();
   });
 
   const onScroll = () => {
@@ -135,8 +139,11 @@ export function Timeline({ room, view, names, directOnly, retentionDays, loadOld
   if (view.loading && view.messages.length === 0) {
     content = <div className="tl-sk" aria-busy="true"><p className="sr-only" role="status">Loading messages…</p>
       {[1, 2, 3, 4, 5].map((index) => <div key={index} className="msg msg-sk"><span className="skeleton sk-30" /><span className="skeleton" /><span className="skeleton sk-60" /></div>)}</div>;
+  } else if (shown.length === 0 && !view.startReached) {
+    // Nothing shown yet, but older pages may hold something: they are being read.
+    content = <div className="list-foot" role="status"><span className="spinner" aria-hidden="true" />Loading older messages…</div>;
   } else if (shown.length === 0) {
-    content = <div className="empty timeline-empty"><UiIcon name="inbox" /><p>No messages yet.</p></div>;
+    content = <div className="empty timeline-empty"><UiIcon name="inbox" /><p>{view.messages.length === 0 ? "No messages yet." : "No direct messages in this room."}</p></div>;
   } else {
     const items: ReactNode[] = [];
     if (view.olderLoading) items.push(<div key="older" className="list-foot" role="status"><span className="spinner" aria-hidden="true" />Loading older messages…</div>);
@@ -145,7 +152,7 @@ export function Timeline({ room, view, names, directOnly, retentionDays, loadOld
     for (const message of shown) {
       const today = localDay(message.createdAt);
       if (today !== day) { items.push(<div key={`day-${message.seq}`} className="day-sep" role="separator">{dayLabel(message.createdAt)}</div>); day = today; }
-      items.push(<Item key={message.seq} message={message} room={room} names={names} others={view.others.has(message.seq)} target={view.target !== null && view.target.found && view.target.seq === message.seq} />);
+      items.push(<Item key={message.seq} message={message} room={room} names={names} others={view.others.has(message.seq)} target={target === message.seq} />);
     }
     content = items;
   }

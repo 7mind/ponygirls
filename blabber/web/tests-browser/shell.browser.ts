@@ -132,3 +132,55 @@ test("the page under its policy: a hostile body stays text, no policy violation,
     await until(page, () => document.documentElement.dataset.app === "blabber", "the application's accent");
   });
 });
+
+test("U15-01: the credential ends (4401) while whoami waits or fails: the sign-in state at once, nothing of the account on screen", async () => {
+  for (const variant of ["held", "unavailable"] as const) {
+    await world.join("alice", `ended-${variant}`);
+    await world.say("alice", `ended-${variant}`, `shown until the credential ends ${variant}`);
+    await scene(world, "alice", `#/room/ended-${variant}`, async ({ page, session }) => {
+      await message(page, 1).waitFor();
+      let release: () => void = () => undefined;
+      const held = new Promise<void>((resolve) => { release = resolve; });
+      await page.route("**/api/v1/whoami", async (route) => {
+        if (variant === "held") { await held; await route.continue(); return; }
+        await route.fulfill({ status: 503, contentType: "application/json", headers: { "Retry-After": "5" }, body: JSON.stringify({ code: "unavailable", message: "service unavailable", reason: null }) });
+      });
+      world.service.signOut(session!);
+      await page.locator("form[data-account-login]").waitFor();
+      await lacks(page.locator("body"), `shown until the credential ends ${variant}`, "message text");
+      await lacks(page.locator("body"), `ended-${variant}`, "the room");
+      assert.equal(await page.locator("button.conn").count(), 0, "no connection indicator, never Connected");
+      release();
+    });
+  }
+});
+
+test("U15-02: identity answers out of order: an earlier read is aborted by a newer one; neither its late 401 nor its late success applies", async () => {
+  await world.join("alice", "ordered");
+  for (const late of ["401", "success after a sign-out"] as const) {
+    await scene(world, "alice", "#/room/ordered", async ({ page, session }) => {
+      await page.getByRole("heading", { name: "ordered" }).waitFor();
+      let calls = 0, arrived: (route: import("playwright-core").Route) => void = () => undefined;
+      const first = new Promise<import("playwright-core").Route>((resolve) => { arrived = resolve; });
+      await page.route("**/api/v1/whoami", async (route) => { if (++calls === 1) arrived(route); else await route.continue(); });
+      await page.evaluate(() => document.dispatchEvent(new Event("account:changed")));
+      const held = await first;
+      const aborted = page.waitForEvent("requestfailed", (request) => request === held.request());
+      const answer = late === "401" ? null : await held.fetch();
+      if (late !== "401") world.service.signOut(session!);
+      const newer = page.waitForResponse("**/api/v1/whoami");
+      await page.evaluate(() => document.dispatchEvent(new Event("account:changed")));
+      await newer;
+      if (late === "401") await page.getByRole("heading", { name: "ordered" }).waitFor();
+      else await page.locator("form[data-account-login]").waitFor();
+      // The earlier read was aborted when the newer one started: the page itself gave it up.
+      await aborted;
+      // Delivering its answer now changes nothing (an aborted request cannot be fulfilled; that is no failure here).
+      await (answer === null
+        ? held.fulfill({ status: 401, contentType: "application/json", body: JSON.stringify({ code: "unauthorized", message: "sign in", reason: null }) })
+        : held.fulfill({ response: answer })).catch(() => undefined);
+      if (late === "401") assert.equal(await page.locator("form[data-account-login]").count(), 0, "still signed in");
+      else assert.equal(await page.getByRole("heading", { name: "Rooms", level: 1 }).count(), 0, "no workspace after the sign-out");
+    });
+  }
+});

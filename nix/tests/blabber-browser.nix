@@ -2,7 +2,11 @@
 # loopback origin with the server's page headers, against the contract suite's in-memory service behind its HTTP bridge
 # (the live socket included) and a small account plane over its sessions; the service on its manual clock, the page on
 # Playwright's. One JUnit report, gated on failures, skips and empty runs.
-# Not here: the proxy configuration of the Home Manager server module (unit U10, not built), the real server.
+# What the test double does not exercise (blabber/web/README.md, "Tests"): the real server and its account transport (the
+# account plane here answers sign-in, sign-out and the degraded account read only: no imperative accounts, profile,
+# password, two-factor, token issue or revocation, users, indexing, and no transport rule of the shared module), the
+# proxy of the Home Manager server module (its headers, the 421 for a foreign host), and the server's heartbeat (set
+# beyond the scenes' span). An end-to-end browser run against the real server belongs to the integration unit.
 { lib, callPackage, buildNpmPackage, nodejs_24, python3, playwright-driver, makeFontsConf, dejavu_fonts, blabberWeb }:
 buildNpmPackage {
   pname = "blabber-browser";
@@ -22,7 +26,7 @@ buildNpmPackage {
     export HOME="$TMPDIR"
     mkdir -p "$out/browser"
     status=0
-    (cd blabber/web && node --experimental-transform-types --import ./tests/resolve-generated.mjs --test --test-concurrency=2 \
+    (cd blabber/web && node --experimental-transform-types --import ./tests/resolve-generated.mjs --test --test-timeout=120000 --test-concurrency=2 \
       --test-reporter=spec --test-reporter-destination=stdout \
       --test-reporter=junit --test-reporter-destination="$out/browser/blabber-browser.xml" tests-browser/*.browser.ts) || status=$?
     python3 scripts/junit-gate.py --counts "$out/counts.json" "$out/browser"

@@ -31,7 +31,7 @@ in buildNpmPackage {
   checkPhase = ''
     runHook preCheck
     mkdir -p "$TMPDIR/node-tests"
-    (cd blabber/web && node --experimental-transform-types --import ./tests/resolve-generated.mjs --test \
+    (cd blabber/web && node --experimental-transform-types --import ./tests/resolve-generated.mjs --test --test-timeout=120000 \
       --test-reporter=spec --test-reporter-destination=stdout \
       --test-reporter=junit --test-reporter-destination="$TMPDIR/node-tests/blabber-web.xml" tests/*.test.ts)
     python3 scripts/junit-gate.py --counts "$TMPDIR/node-tests/counts.json" "$TMPDIR/node-tests"

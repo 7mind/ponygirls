@@ -12,11 +12,13 @@ import { PostRequest } from "@ponygirls/blabber-api/blabber/api/PostRequest.js";
 import { SayRequest } from "@ponygirls/blabber-api/blabber/api/SayRequest.js";
 import { PRODUCTION_LIMITS } from "../../contract-suite/src/limits.ts";
 import { openHttpBridge, type HttpBridge } from "../../contract-suite/src/memory/bridge.ts";
-import { ManualScheduler, settle, TEST_EPOCH_MS } from "../../contract-suite/src/memory/clock.ts";
+import { ManualScheduler, TEST_EPOCH_MS } from "../../contract-suite/src/memory/clock.ts";
 import type { LivePeer } from "../../contract-suite/src/memory/live.ts";
 import { actorOf, type MemoryBlabber } from "../../contract-suite/src/memory/service.ts";
 import { contractService, memoryProfile } from "../../contract-suite/src/memory/world.ts";
 import { Api } from "../src/api.ts";
+import type { RequestOf, ResultOf, RouteName } from "../src/wire.ts";
+import { HistoryRequest } from "@ponygirls/blabber-api/blabber/api/HistoryRequest.js";
 import type { LiveRuntime, SocketLike } from "../src/live.ts";
 import type { Clock } from "../src/workspace.ts";
 
@@ -29,35 +31,64 @@ export class PageClock implements Clock {
   now = (): number => this.time;
   setTimeout = (fn: () => void, ms: number): number => { const id = this.next++; this.timers.set(id, { at: this.time + ms, fn }); return id; };
   clearTimeout = (id: number): void => { this.timers.delete(id); };
-  /** Moves the page's time forward, firing what falls due in order and letting its consequences run. */
+  /** Moves the page's time forward, firing what falls due in order. What a timer starts runs on its own afterwards; a case
+   * waits for its outcome by `until`. */
   async advance(ms: number): Promise<void> {
     const end = this.time + ms;
-    await turns();
     for (;;) {
       const due = [...this.timers.entries()].filter(([, timer]) => timer.at <= end).sort((a, b) => a[1].at - b[1].at || a[0] - b[0])[0];
       if (due === undefined) break;
       this.timers.delete(due[0]);
       this.time = due[1].at;
       due[1].fn();
-      await turns();
     }
     this.time = end;
   }
   pending(): number { return this.timers.size; }
 }
 
-/** Enough event-loop turns for a chain of loopback HTTP requests to finish (each request is several turns). */
-export async function turns(count = 50): Promise<void> {
-  for (let index = 0; index < count; index++) await settle();
+/** A gate a case holds requests at: `hold(path)` makes the next requests of `path` wait until `release`. */
+export class Gate {
+  private held = new Map<string, Array<() => void>>();
+  private holding = new Set<string>();
+  private waiting = new Set<() => void>();
+  hold(path: string): void { this.holding.add(path); }
+  /** Lets the held requests of `path` go on (and the later ones pass). */
+  release(path: string): void {
+    this.holding.delete(path);
+    for (const go of this.held.get(path) ?? []) go();
+    this.held.delete(path);
+  }
+  /** How many requests of `path` wait now. */
+  count(path: string): number { return (this.held.get(path) ?? []).length; }
+  /** Resolves once a request of `path` waits at the gate. */
+  arrived(path: string): Promise<void> {
+    if (this.count(path) > 0) return Promise.resolve();
+    return new Promise((resolve) => { const check = () => { if (this.count(path) > 0) { this.waiting.delete(check); resolve(); } }; this.waiting.add(check); });
+  }
+  /** For `browserFetch`'s `before`. */
+  readonly before = async (_body: string, path: string): Promise<void> => {
+    if (!this.holding.has(path)) return;
+    await new Promise<void>((resolve) => {
+      this.held.set(path, [...(this.held.get(path) ?? []), resolve]);
+      for (const check of [...this.waiting]) check();
+    });
+  };
 }
 
-/** Waits for `holds`, one event-loop turn at a time; fails after `limit` turns. No timer is involved. */
-export async function until(holds: () => boolean, what: string, limit = 20_000): Promise<void> {
-  for (let turn = 0; turn < limit; turn++) {
-    if (holds()) return;
-    await new Promise<void>((resolve) => setImmediate(resolve));
-  }
-  throw new Error(`expected ${what}`);
+/** What announces a change: the workspace's `subscribe`. */
+export interface Changes { subscribe(listener: () => void): () => void }
+
+/** A bound on a wait that never comes: the case fails instead of hanging (never a wait for an outcome). */
+const FAILURE_BOUND_MS = 15_000;
+
+/** Resolves once `holds` is true, checked now and at every change `source` announces; fails after the bound. */
+export function until(source: Changes, holds: () => boolean, what: string): Promise<void> {
+  if (holds()) return Promise.resolve();
+  return new Promise<void>((resolve, reject) => {
+    const bound = setTimeout(() => { stop(); reject(new Error(`expected ${what}`)); }, FAILURE_BOUND_MS);
+    const stop = source.subscribe(() => { if (holds()) { clearTimeout(bound); stop(); resolve(); } });
+  });
 }
 
 export interface Person {
@@ -74,6 +105,9 @@ export type Network = "up" | "down" | "silent";
 export interface World {
   /** For the sockets opened from now on. */
   network: Network;
+  /** The page's sockets that opened so far, announced through `sockets`. */
+  readonly opened: number;
+  sockets: Changes;
   scheduler: ManualScheduler;
   service: MemoryBlabber;
   bridge: HttpBridge;
@@ -96,9 +130,9 @@ const requestId = (): string => `request-${++requestIds}`;
 
 /** A fetch of the person's browser: its cookie and the page's origin on every request. `before` runs first and may
  * hold the request or fail it as the network would. */
-export function browserFetch(cookie: { value: string }, origin: string, before: (body: string) => Promise<void> = async () => undefined): typeof fetch {
+export function browserFetch(cookie: { value: string }, origin: string, before: (body: string, path: string) => Promise<void> = async () => undefined): typeof fetch {
   return async (input, init) => {
-    await before(typeof init?.body === "string" ? init.body : "");
+    await before(typeof init?.body === "string" ? init.body : "", new URL(String(input)).pathname);
     const headers = new Headers(init?.headers);
     headers.set("Cookie", `blabber-dev=${cookie.value}`);
     headers.set("Origin", origin);
@@ -119,8 +153,13 @@ export async function openWorld(): Promise<World> {
     tokens.set(account, issued);
     return issued;
   };
+  let opened = 0;
+  const socketListeners = new Set<() => void>();
+  const announceOpen = () => { opened++; for (const listener of [...socketListeners]) listener(); };
   const world: World = {
     network: "up", scheduler, service, bridge, page,
+    get opened() { return opened; },
+    sockets: { subscribe(listener) { socketListeners.add(listener); return () => socketListeners.delete(listener); } },
     signIn(account) {
       const cookie = { value: service.signIn(account, undefined) };
       return { account, session: cookie.value, cookie, api: new Api(browserFetch(cookie, bridge.origin), bridge.origin) };
@@ -142,7 +181,7 @@ export async function openWorld(): Promise<World> {
           }
           if (world.network === "silent") {
             socket.close = () => { ended = true; };
-            setImmediate(() => { if (ended) return; (socket as { readyState: number }).readyState = 1; socket.onopen?.(); });
+            setImmediate(() => { if (ended) return; (socket as { readyState: number }).readyState = 1; socket.onopen?.(); announceOpen(); });
             return socket;
           }
           const finish = (code: number) => {
@@ -161,7 +200,7 @@ export async function openWorld(): Promise<World> {
           const endpoint = service.openLive(service.liveCaller({ kind: "cookie", session: person.cookie.value, actor: undefined }), peer);
           socket.send = (text) => setImmediate(() => { if (!ended) endpoint.text(text, true); });
           socket.close = () => { if (ended) return; ended = true; (socket as { readyState: number }).readyState = 3; endpoint.close(); setImmediate(() => endpoint.ended()); };
-          setImmediate(() => { if (ended) return; (socket as { readyState: number }).readyState = 1; socket.onopen?.(); });
+          setImmediate(() => { if (ended) return; (socket as { readyState: number }).readyState = 1; socket.onopen?.(); announceOpen(); });
           return socket;
         },
       };
@@ -194,3 +233,13 @@ export async function openWorld(): Promise<World> {
 
 /** The contract's public actor value of the person's account. */
 function actor(person: Person): string { return actorOf(person.account); }
+
+/** The page's client, recording every call and when it settled: a case waits for an answer to be handed over. */
+export class RecordingApi extends Api {
+  readonly calls: Array<{ name: RouteName; othersDirect: boolean; settled: Promise<void> }> = [];
+  override call<K extends RouteName>(name: K, actor: string | null, request: RequestOf<K>, signal: AbortSignal): Promise<ResultOf<K>> {
+    const result = super.call(name, actor, request, signal);
+    this.calls.push({ name, othersDirect: request instanceof HistoryRequest && request.othersDirect, settled: result.then(() => undefined, () => undefined) });
+    return result;
+  }
+}
