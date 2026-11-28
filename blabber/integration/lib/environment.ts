@@ -11,6 +11,8 @@ import { appendFileSync, mkdirSync, readFileSync, writeFileSync, rmSync, readdir
 import { connect, createServer } from "node:net";
 import { join } from "node:path";
 import { within } from "./deadline.ts";
+import { raw } from "./http.ts";
+import { scriptedEmbeddingConfig } from "../../contract-suite/src/embedding/endpoint.ts";
 import { type Secrets } from "./secrets.ts";
 
 /** How long a start may take before the run fails (a deadline, never a wait). */
@@ -27,8 +29,18 @@ export type Declared = (typeof DECLARED)[number];
 export const UNIT_PREFIX = "u19";
 export const HOSTNAME = "localhost";
 
+/** The commands of Blabber's units for one configuration (`render.nix`): setup, migrate (`check-config`, `migrate`), and
+ * the `…-blabber` unit's port check and `serve`. */
+export interface BlabberUnits {
+  blabberSetup: { start: string }; blabberMigrate: { pre: string; start: string }; blabber: { pre: string; start: string };
+}
+/** Which `serve` runs: the rendered unit as rendered, or another configuration or executable of the run (part C). */
+export interface ServerUnit { label: string; units: BlabberUnits; executable: string | null }
+
 export interface Rendering {
   proxyConfig: string; blabberConfig: string; package: string; webRoot: string;
+  /** Part C: the module rendered again with the run's scripted embedding endpoint as `retrieval.embedding`. */
+  semantic: { blabberConfig: string; units: BlabberUnits };
   /** Part B: the client module's `blabber.json` of each client slot (a Pi session's agent directory and token file). */
   clients: Array<{ agentDir: string; tokenFile: string; settingsPath: string; settingsText: string }>;
   units: {
@@ -61,6 +73,9 @@ export async function freePort(): Promise<number> {
   });
 }
 
+/** What a command printed and how it ended (`Environment.attempt`). */
+export interface Outcome { code: number | null; stdout: string; stderr: string }
+
 /** Resolves once a TCP connection to the port succeeds; fails at the deadline or when `alive` says the process ended. */
 async function listening(port: number, alive: () => boolean, what: string): Promise<void> {
   const deadline = Date.now() + START_DEADLINE_MS;
@@ -77,7 +92,7 @@ async function listening(port: number, alive: () => boolean, what: string): Prom
   }
 }
 
-class Owned {
+export class Owned {
   readonly child: ChildProcess;
   exited: Promise<number | null>;
   done = false;
@@ -110,6 +125,8 @@ export class Environment {
   /** Every request line of the server, across restarts, in order. */
   readonly requests: RequestEvent[] = [];
   private server: Owned | null = null;
+  /** The unit `serve` runs as now (null before the first start). */
+  private serving: ServerUnit | null = null;
   private proxy: Owned | null = null;
   /** The commands `capture` runs to their end, while they run. */
   private readonly running = new Set<Owned>();
@@ -120,7 +137,8 @@ export class Environment {
   private closed = false;
 
   private constructor(runDir: string, ports: { listener: number; backend: number },
-    private readonly database: Database, private readonly secrets: Secrets, private readonly repository: string, private readonly nix: string) {
+    private readonly database: Database, private readonly secrets: Secrets, private readonly repository: string, private readonly nix: string,
+    private readonly embeddingPort: number) {
     this.runDir = runDir;
     this.logs = join(runDir, "logs");
     this.pidDir = join(runDir, "pids");
@@ -135,10 +153,17 @@ export class Environment {
 
   /** The environment of this run, not started yet: the driver holds it before anything of it runs (its `stop` ends what
    * `start` started so far and forbids every later start). */
-  static async create(runDir: string, database: Database, secrets: Secrets, repository: string, nix: string): Promise<Environment> {
+  static async create(runDir: string, database: Database, secrets: Secrets, repository: string, nix: string, embeddingPort: number): Promise<Environment> {
     const ports = { listener: await freePort(), backend: await freePort() };
-    return new Environment(runDir, ports, database, secrets, repository, nix);
+    return new Environment(runDir, ports, database, secrets, repository, nix, embeddingPort);
   }
+
+  /** The rendered `…-blabber` unit as the module renders it: what every scenario finds running when it begins. */
+  get rendered(): ServerUnit { return { label: "the rendered unit", units: this.rendering.units, executable: null }; }
+  /** The module rendered with the run's scripted embedding endpoint (part C, search by meaning). */
+  get semantic(): ServerUnit { return { label: "the rendering with the scripted embedding endpoint", units: this.rendering.semantic.units, executable: null }; }
+  /** The rendered unit with another `blabber-server` executable (part C, the measurement). */
+  withExecutable(label: string, executable: string): ServerUnit { return { label, units: this.rendering.units, executable }; }
 
   /** Renders the module for this run and starts the stack. */
   async start(): Promise<void> {
@@ -159,6 +184,8 @@ export class Environment {
       writeFileSync(file, `pbkdf2-sha256$${PBKDF2_ROUNDS}$${salt.toString("base64")}$${key.toString("base64")}\n`, { mode: 0o600 });
       users[id] = { type: "human", displayName: id === "alice" ? "Alice" : "Bob", login: id, passwordHashFile: file, admin: false };
     }
+    const credential = join(this.runDir, "accounts", "embedding-none.credential");
+    writeFileSync(credential, "", { mode: 0o600 });
     const unused = { searxng: await freePort(), crawl4ai: await freePort(), redis: await freePort() };
     const settings = {
       home: process.env.HOME, unitPrefix: UNIT_PREFIX, stateDirectory: this.stateDirectory, hostname: HOSTNAME,
@@ -175,6 +202,8 @@ export class Environment {
         // The retention sweep's interval, the run's short value (Q206's scenario waits for one sweep).
         retention: { sweepIntervalMs: RETENTION_SWEEP_MS },
       },
+      // Part C: what the second rendering adds, the run's scripted embedding endpoint (no credential: an empty file).
+      semanticRetrieval: { embedding: scriptedEmbeddingConfig(this.embeddingPort, credential) },
     };
     // Part B's client slots: one Pi session each, its HOME, agent directory and token file under `sessions/NN/`.
     Object.assign(settings, {
@@ -194,6 +223,13 @@ export class Environment {
 
   /** Runs a command to its end; its output goes to the log `name`. Fails on a non-zero exit. Returns its stdout. */
   async capture(command: string[], name: string): Promise<string> {
+    const outcome = await this.attempt(command, name);
+    if (outcome.code !== 0) throw new Error(`${name}: ${command[0]!.split("/").pop()} exited ${outcome.code} (logs/${name}.log)`);
+    return outcome.stdout;
+  }
+
+  /** Runs a command to its end, recorded while it runs; its output goes to the log `name`. Returns how it ended. */
+  async attempt(command: string[], name: string): Promise<Outcome> {
     if (this.closed) throw new Error(`the environment is ending: ${name} is not started`);
     const log = join(this.logs, `${name}.log`);
     appendFileSync(log, `$ ${command.map((word) => word.length > 120 ? word.slice(0, 120) + "…" : word).join(" ")}\n`);
@@ -201,40 +237,100 @@ export class Environment {
     // Recorded while it runs, so that the environment's stop ends it too.
     const owned = new Owned(`run-${name}`, child, this.pidDir);
     this.running.add(owned);
-    let stdout = "";
+    let stdout = "", stderr = "";
     child.stdout.on("data", (chunk: Buffer) => { stdout += chunk.toString("utf8"); appendFileSync(log, chunk); });
-    child.stderr.on("data", (chunk: Buffer) => appendFileSync(log, chunk));
+    child.stderr.on("data", (chunk: Buffer) => { stderr += chunk.toString("utf8"); appendFileSync(log, chunk); });
     const code = await new Promise<number | null>((resolve) => child.once("close", (status) => resolve(status)));
     this.running.delete(owned);
     await owned.stop();
-    if (code !== 0) throw new Error(`${name}: ${command[0]!.split("/").pop()} exited ${code} (logs/${name}.log)`);
-    return stdout;
+    return { code, stdout, stderr };
+  }
+
+  /** A process of the run that holds `port` on the loopback (as the pilot holds 47333), recorded by its id, until its
+   * `stop`; the environment's stop ends it too. Resolves once it listens (its own line after the bind). */
+  async holdPort(port: number): Promise<Owned> {
+    if (this.closed) throw new Error("the environment is ending: no port is held");
+    const program = `require("node:net").createServer().listen(${port}, "127.0.0.1", () => process.stdout.write("listening\\n"))`;
+    const child = spawn(process.execPath, ["-e", program], { stdio: ["ignore", "pipe", "pipe"] });
+    const owned = new Owned("port-holder", child, this.pidDir);
+    this.running.add(owned);
+    const log = join(this.logs, "port-holder.log");
+    child.stderr!.on("data", (chunk: Buffer) => appendFileSync(log, chunk));
+    const listened = new Promise<void>((resolve) => child.stdout!.on("data", (chunk: Buffer) => { if (chunk.toString("utf8").includes("listening")) resolve(); }));
+    try {
+      await within(Promise.race([listened, owned.exited.then((code) => { throw new Error(`the port holder ended before it listened (exit ${code}; logs/port-holder.log)`); })]), START_DEADLINE_MS, "the port holder did not listen within its deadline");
+    } catch (error) {
+      await owned.stop();
+      this.running.delete(owned);
+      throw error;
+    }
+    void owned.exited.then(() => this.running.delete(owned));
+    return owned;
   }
 
   private async boot(): Promise<void> {
-    const units = this.rendering.units;
-    await this.capture(words(units.servicesSetup.start), "setup");
-    await this.capture(words(units.blabberSetup.start), "setup");
+    await this.capture(words(this.rendering.units.servicesSetup.start), "setup");
+    await this.prepare(this.rendered);
     const operator = readFileSync(join(this.credentials, "blabber-operator.password"), "utf8").trim();
     this.secrets.add(operator);
     this.passwords.set("operator", operator);
-    await this.capture(words(units.blabberMigrate.pre), "migrate");
-    await this.capture(words(units.blabberMigrate.start), "migrate");
     await this.startServer();
     await this.startProxy();
   }
 
-  /** The unit `…-blabber`: its port check, then `serve`, until the server's own ready line. */
-  async startServer(): Promise<void> {
+  /** Blabber's setup and migrate units of `unit`'s configuration, in their order (setup, `check-config`, `migrate`). */
+  private async prepare(unit: ServerUnit): Promise<void> {
+    await this.capture(words(unit.units.blabberSetup.start), "setup");
+    await this.capture(words(unit.units.blabberMigrate.pre), "migrate");
+    await this.capture(words(unit.units.blabberMigrate.start), "migrate");
+  }
+
+  /** The unit `…-blabber` as rendered: its port check, then `serve`, until the server's own ready line. */
+  async startServer(): Promise<void> { await this.serve(this.rendered); }
+
+  /** Stops `serve` if it runs, then starts `unit` with the units a changed configuration restarts (setup, migrate, then
+   * the port check and `serve`), as Home Manager would after a switch. */
+  async switchServer(unit: ServerUnit): Promise<void> {
+    if (this.serverRunning) await this.stopServer();
+    await this.prepare(unit);
+    await this.serve(unit);
+  }
+
+  /** The unit `serve` runs as, or null while it does not run. */
+  get runningUnit(): ServerUnit | null { return this.serverRunning ? this.serving : null; }
+
+  /**
+   * The environment every scenario is promised when it begins (README "Between scenarios"): the proxy running and
+   * `serve` running as the rendered unit, answering through the proxy. Whatever a scenario left otherwise (the server
+   * stopped, another configuration or executable, the proxy ended) is put back with the units' commands; the result is
+   * checked with a request through the proxy that only the server answers 200. Fails when that cannot be done.
+   */
+  async restore(): Promise<string[]> {
+    const done: string[] = [];
+    const unit = this.runningUnit;
+    if (unit !== null && (unit.units !== this.rendering.units || unit.executable !== null)) {
+      await this.stopServer();
+      await this.prepare(this.rendered);
+      done.push(`stopped serve as ${unit.label}`);
+    }
+    if (!this.serverRunning) { await this.startServer(); done.push("started serve as the rendered unit"); }
+    if (this.proxy === null || this.proxy.done) { await this.startProxy(); done.push("started the proxy"); }
+    const answer = await raw(this.ports.listener, "GET", "/index.html", { Host: new URL(this.origin).host }, null);
+    if (answer.status !== 200) throw new Error(`the page through the proxy answered ${answer.status} after the restoration`);
+    return done;
+  }
+
+  private async serve(unit: ServerUnit): Promise<void> {
     if (this.closed) throw new Error("the environment is ending: the server is not started again");
     if (this.server !== null && !this.server.done) throw new Error("the server runs already");
-    const units = this.rendering.units;
-    await this.capture(words(units.blabber.pre), "server-start-check");
+    const check = await this.attempt(words(unit.units.blabber.pre), "server-start-check");
+    if (check.code !== 0) throw new Error(`the port check of ${unit.label} refused the start (exit ${check.code}; logs/server-start-check.log)`);
     if (this.closed) throw new Error("the environment is ending: the server is not started again");
-    const command = words(units.blabber.start);
+    const rendered = words(unit.units.blabber.start);
+    const command = unit.executable === null ? rendered : [unit.executable, ...rendered.slice(1)];
     const child = spawn(command[0]!, command.slice(1), { stdio: ["ignore", "pipe", "pipe"] });
     const log = join(this.logs, "server.log");
-    appendFileSync(log, `--- serve started ${new Date().toISOString()}\n`);
+    appendFileSync(log, `--- serve started ${new Date().toISOString()} as ${unit.label}\n`);
     let pending = "";
     let ready = false;
     child.stdout!.on("data", (chunk: Buffer) => {
@@ -253,6 +349,7 @@ export class Environment {
     });
     child.stderr!.on("data", (chunk: Buffer) => appendFileSync(log, chunk));
     this.server = new Owned("server", child, this.pidDir);
+    this.serving = unit;
     const owned = this.server;
     let wake: (() => void) | null = null;
     const readied = new Promise<void>((resolve) => { if (ready) resolve(); else { wake = resolve; this.readyWaiters.push(resolve); } });

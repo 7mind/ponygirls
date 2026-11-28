@@ -1,26 +1,36 @@
 /**
  * The integration driver (README). Runs inside the run's namespaces under the owned PostgreSQL fixture
- * (`namespace.sh`): renders the module, starts the stack, runs the named scenarios one after another, prints one line
- * per scenario (`passed`/`failed`, and for a failure a short reason without secrets), ends what it started, and exits 1
- * when a scenario failed or none ran (2 for a usage error).
+ * (`namespace.sh`): renders the module, starts the stack, runs the named scenarios one after another, each within its
+ * stated limit, restores the environment after each, prints one line per scenario (`passed`/`failed`, and for a
+ * failure a short reason without secrets; `not run` with its reason for the conditional scenario and for those after an
+ * environment that could not be restored), ends what it started, and exits 1 when a scenario failed, could not run or
+ * none ran (2 for a usage error).
  */
 import { appendFileSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { Browsers } from "./lib/browser.ts";
 import { Capture } from "./lib/capture.ts";
+import { within } from "./lib/deadline.ts";
+import { RecordedEmbedding } from "./lib/embedding.ts";
 import { Sql } from "./lib/database.ts";
 import { Environment } from "./lib/environment.ts";
 import { Journal } from "./lib/journal.ts";
 import { Sessions, type ClientSlot } from "./lib/pi.ts";
 import { ScriptedProvider } from "./lib/provider.ts";
 import { Secrets } from "./lib/secrets.ts";
-import { World, type Scenario } from "./lib/world.ts";
+import { World, type Baselines, type Listed } from "./lib/world.ts";
 import { SCENARIOS } from "./scenarios/index.ts";
 
 const REASON_CHARS = 240;
 /** The driver's exit status after INT or TERM (128 + the signal's number, as a shell reports it). */
 const EXIT_INTERRUPTED = 130;
 const EXIT_TERMINATED = 143;
+/** How long a scenario that passed its limit has, once its sessions and profiles ended, to settle before the driver
+ * restores the environment without it (its work is abandoned; README "Between scenarios"). */
+const ABANDON_BOUND_MS = 30_000;
+const NOT_RESTORED = "the environment could not be restored";
+
+function loadAverage(): string { return readFileSync("/proc/loadavg", "utf8").split(" ")[0]!; }
 
 function required(name: string): string {
   const value = process.env[name];
@@ -28,13 +38,14 @@ function required(name: string): string {
   return value;
 }
 
-function selected(args: string[]): Scenario[] | string {
-  const out: Scenario[] = [];
+function selected(args: string[]): Listed[] | string {
+  const out: Listed[] = [];
   for (const arg of args) {
-    const chosen = arg === "full" ? SCENARIOS : arg === "browser" ? SCENARIOS.filter((scenario) => scenario.part === "A")
-      : arg === "sessions" ? SCENARIOS.filter((scenario) => scenario.part === "B")
-      : SCENARIOS.filter((scenario) => scenario.name === arg);
-    if (chosen.length === 0) return `unknown scenario ${arg}; known: browser, sessions, full, ${SCENARIOS.map((scenario) => scenario.name).join(", ")}`;
+    const chosen = arg === "full" ? SCENARIOS : arg === "browser" ? SCENARIOS.filter((entry) => entry.scenario.part === "A")
+      : arg === "sessions" ? SCENARIOS.filter((entry) => entry.scenario.part === "B")
+      : arg === "part-c" ? SCENARIOS.filter((entry) => entry.scenario.part === "C")
+      : SCENARIOS.filter((entry) => entry.scenario.name === arg);
+    if (chosen.length === 0) return `unknown scenario ${arg}; known: browser, sessions, part-c, full, ${SCENARIOS.map((entry) => entry.scenario.name).join(", ")}`;
     for (const scenario of chosen) if (!out.includes(scenario)) out.push(scenario);
   }
   return out;
@@ -50,13 +61,13 @@ async function main(): Promise<number> {
   const results = join(runDir, "results.txt");
   const say = (line: string) => { const clean = secrets.redact(line); console.log(clean); appendFileSync(results, clean + "\n"); };
 
-  const toRun = chosen.filter((scenario) => scenario.run !== undefined);
-  let failed = 0, ran = 0;
-  for (const scenario of chosen) if (scenario.run === undefined) {
-    say(`failed  ${scenario.name}  not built yet (part ${scenario.part})`);
-    failed += 1;
-  }
-  if (toRun.length === 0) { say("no scenario ran"); return 1; }
+  let failed = 0, ran = 0, unrestored = 0;
+  const notRun: string[] = [];
+  const conditional = (entry: Listed & { kind: "conditional" }) => {
+    say(`not run  ${entry.scenario.name}  ${entry.scenario.notRun}`);
+    notRun.push(`${entry.scenario.name} (conditional: ${entry.scenario.notRun})`);
+  };
+  if (!chosen.some((entry) => entry.kind === "scenario")) { for (const entry of chosen) if (entry.kind === "conditional") conditional(entry); say("no scenario ran"); return 1; }
 
   const started = Date.now();
   // Each resource is held from the moment its acquisition begins (as the promise of it), so that the teardown ends what
@@ -65,6 +76,7 @@ async function main(): Promise<number> {
   let environment: Environment | null = null;
   let browsers: Promise<Browsers> | null = null;
   let provider: Promise<ScriptedProvider> | null = null;
+  let embedding: Promise<RecordedEmbedding> | null = null;
   let sessions: Sessions | null = null;
   const release = async <T>(acquired: Promise<T> | null, end: (resource: T) => Promise<void> | void): Promise<void> => {
     if (acquired === null) return;
@@ -72,7 +84,8 @@ async function main(): Promise<number> {
     if (resource !== null) await end(resource);
   };
   // The environment ends in its order, once, whether the scenarios ran out or a signal arrived: the browsers, the Pi
-  // sessions, the scripted provider, the proxy and the server, the capture. Nothing is started after it began.
+  // sessions, the scripted provider, the proxy and the server, the embedding endpoint, the capture. Nothing is started
+  // after it began.
   let teardown: Promise<void> | null = null;
   let current: string | null = null;
   let ending: string | null = null;
@@ -81,6 +94,7 @@ async function main(): Promise<number> {
     if (sessions !== null) await sessions.close();
     await release(provider, (resource) => resource.close());
     if (environment !== null) await environment.stop();
+    await release(embedding, (resource) => resource.close());
     await release(capture, (resource) => resource.close());
   })();
   // TERM or INT (namespace.sh passes either on as TERM, README "Isolation"), whenever it arrives, also during the normal
@@ -114,33 +128,48 @@ async function main(): Promise<number> {
   try {
     const opened = capture = proceed(() => Capture.open(required("BLABBER_INTEGRATION_CAPTURE"), join(runDir, "logs", "tcpdump.log"), join(runDir, "logs", "frames.log")));
     await opened;
-    const stack = environment = await proceed(() => Environment.create(runDir, database, secrets, required("BLABBER_INTEGRATION_ROOT"), required("BLABBER_INTEGRATION_NIX")));
+    // The scripted embedding endpoint first: the second rendering names its port (part C, search by meaning).
+    const recorded = embedding = proceed(() => RecordedEmbedding.start());
+    const endpoint = await recorded;
+    const stack = environment = await proceed(() => Environment.create(runDir, database, secrets, required("BLABBER_INTEGRATION_ROOT"), required("BLABBER_INTEGRATION_NIX"), endpoint.port));
     await proceed(() => stack.start());
     say(`environment ready in ${((Date.now() - started) / 1000).toFixed(1)} s: proxy ${stack.origin}, backend 127.0.0.1:${stack.ports.backend}, database port ${database.port}`);
     const launched = browsers = proceed(() => Browsers.launch(stack.origin));
     const chromium = await launched;
     const starting = provider = proceed(() => ScriptedProvider.start());
     const model = await starting;
-    const tools = JSON.parse(readFileSync(required("BLABBER_INTEGRATION_TOOLS"), "utf8")) as { pi: string; piExtensions: string; tmux: string };
+    const tools = JSON.parse(readFileSync(required("BLABBER_INTEGRATION_TOOLS"), "utf8")) as { pi: string; piExtensions: string; tmux: string; baseline: Baselines };
     const slots: ClientSlot[] = stack.rendering.clients.map((client) => {
       const home = join(client.agentDir, "..", "..");
       return { ...client, home, work: join(home, "..", "work") };
     });
     const agents = sessions = proceed(() => new Sessions(runDir, { pi: tools.pi, extension: join(tools.piExtensions, "ponygirls-blabber"), tmux: tools.tmux }, slots, model, secrets));
-    const world = new World(stack, chromium, secrets, new Sql(database, join(required("PG_BIN"), "psql")), await opened, String(process.pid), model, agents);
-    for (const scenario of toRun) {
+    const world = new World(stack, chromium, secrets, new Sql(database, join(required("PG_BIN"), "psql")), await opened, String(process.pid), model, agents,
+      endpoint, tools.baseline);
+    for (const [position, entry] of chosen.entries()) {
       if (interrupted !== null) break;
+      if (entry.kind === "conditional") { conditional(entry); continue; }
+      const { scenario, limitMs } = entry;
       const journal = new Journal(join(runDir, "journals", `${scenario.name}.log`), secrets);
       journal.step(`criterion: ${scenario.criterion}`);
+      const load = loadAverage();
+      journal.step(`limit: ${limitMs / 1000} s; load at its start: ${load}`);
       const begun = Date.now();
       ran += 1;
       current = scenario.name;
+      // The scenario's own work, abandoned (not awaited further) when its limit passes first.
+      const work = scenario.run(world, journal);
+      let overran = false;
       try {
-        await scenario.run!(world, journal);
+        await within(work, limitMs, `the scenario passed its limit of ${limitMs / 1000} s`).catch((error: unknown) => {
+          overran = error instanceof Error && error.message.startsWith("the scenario passed its limit");
+          throw error;
+        });
         const errors = world.errors();
         if (errors.length > 0) { for (const error of errors) journal.failure(error); throw new Error(`${errors.length} page errors or provider failures (journal): ${errors[0]!.startsWith("the scripted provider") ? errors[0] : "a page error"}`); }
         journal.step("passed");
-        say(`passed  ${scenario.name}  (${((Date.now() - begun) / 1000).toFixed(1)} s)`);
+        say(`passed  ${scenario.name}  (${((Date.now() - begun) / 1000).toFixed(1)} s, load ${load} at its start)`);
+        for (const line of world.takeReports()) say(`        ${scenario.name}: ${line}`);
       } catch (error) {
         failed += 1;
         const text = error instanceof Error ? (error.stack ?? error.message) : String(error);
@@ -150,12 +179,36 @@ async function main(): Promise<number> {
         for (const failure of provided) journal.failure(failure);
         await world.describe(journal);
         const reason = provided[0] ?? secrets.redact((error instanceof Error ? error.message : String(error)).split("\n")[0]!).slice(0, REASON_CHARS);
-        say(`failed  ${scenario.name}  ${reason}  (${((Date.now() - begun) / 1000).toFixed(1)} s)`);
+        say(`failed  ${scenario.name}  ${reason}  (${((Date.now() - begun) / 1000).toFixed(1)} s, load ${load} at its start)`);
+        for (const line of world.takeReports()) say(`        ${scenario.name}: ${line}`);
       } finally {
         current = null;
         ending = scenario.name;
         await world.endScenario(journal);
+        if (overran) {
+          // Its sessions and profiles ended, which ends most of what it awaited; it gets a bounded time to settle.
+          const settled = await within(work.then(() => true, () => true), ABANDON_BOUND_MS, "unsettled").catch(() => false);
+          journal.failure(settled ? "after its limit, the scenario's work settled once its sessions and profiles ended"
+            : `after its limit, the scenario's work did not settle within ${ABANDON_BOUND_MS / 1000} s of the end of its sessions and profiles: abandoned`);
+        }
         ending = null;
+      }
+      // The environment the next scenario is promised: restored, or the rest is not run.
+      if (interrupted !== null || !chosen.slice(position + 1).some((next) => next.kind === "scenario")) continue;
+      try {
+        const done = await stack.restore();
+        if (done.length > 0) journal.step(`environment restored after the scenario: ${done.join("; ")}`);
+      } catch (error) {
+        journal.failure(`the environment could not be restored: ${error instanceof Error ? (error.stack ?? error.message) : String(error)}`);
+        say(`failed  environment  ${NOT_RESTORED} after ${scenario.name}: ${secrets.redact((error instanceof Error ? error.message : String(error)).split("\n")[0]!).slice(0, REASON_CHARS)}`);
+        failed += 1;
+        for (const rest of chosen.slice(position + 1)) {
+          if (rest.kind === "conditional") { conditional(rest); continue; }
+          say(`not run  ${rest.scenario.name}  ${NOT_RESTORED}`);
+          notRun.push(`${rest.scenario.name} (${NOT_RESTORED})`);
+          unrestored += 1;
+        }
+        break;
       }
     }
   } catch (error) {
@@ -167,12 +220,13 @@ async function main(): Promise<number> {
     if (interrupted === null) say("ending the environment");
     await tearDown();
   }
-  say(`${ran} ran, ${failed} failed, ${((Date.now() - started) / 1000).toFixed(1)} s`);
+  say(`${ran} ran, ${failed} failed, ${notRun.length} not run, ${((Date.now() - started) / 1000).toFixed(1)} s`);
+  for (const entry of notRun) say(`not run: ${entry}`);
   // The process exits when nothing it started is left (no process, socket or timer): how long after the teardown.
   const tornDown = Date.now();
   process.once("exit", () => say(`driver exited ${Date.now() - tornDown} ms after its teardown`));
   if (interrupted !== null) return interrupted === "SIGINT" ? EXIT_INTERRUPTED : EXIT_TERMINATED;
-  return failed > 0 || ran === 0 ? 1 : 0;
+  return failed > 0 || unrestored > 0 || ran === 0 ? 1 : 0;
 }
 
 process.exitCode = await main();

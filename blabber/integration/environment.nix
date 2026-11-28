@@ -21,8 +21,23 @@ let
     dontFixup = true;
   };
   postgres = import ../../nix/tests/owned-postgres-environment.nix { inherit pkgs; };
+  # The measurement of the native password sign-in (design section 14, item 25): the packaged executable's native artifact
+  # built again from the same sources with only the CPU baseline changed, from the packaged `-march=compatibility` to
+  # `-march=native` (every feature of the CPU of this machine, which builds and runs it: no remote builder is configured).
+  # The replacement must change exactly one flag, else the evaluation fails.
+  packagedBaseline = "-march=compatibility";
+  measuredBaseline = "native";
+  baselineArtifact = flake.packages.${system}.blabber.nativeArtifact.overrideAttrs (old:
+    let replaced = builtins.replaceStrings [ packagedBaseline ] [ "-march=${measuredBaseline}" ] old.buildPhase;
+    in assert lib.length (lib.splitString packagedBaseline old.buildPhase) == 2;
+    { pname = "blabber-native-artifact-march-${measuredBaseline}"; buildPhase = replaced; });
 in pkgs.writeText "blabber-integration-tools.json" (builtins.toJSON {
   blabber = "${flake.packages.${system}.blabber}";
+  # Part C's measurement: the packaged executable's artifact and the one with another CPU baseline.
+  baseline = {
+    packaged = { march = "compatibility"; artifact = "${flake.packages.${system}.blabber.nativeArtifact}"; };
+    measured = { march = measuredBaseline; artifact = "${baselineArtifact}"; };
+  };
   # Part B: the flake's Pi and its packaged extensions (ponygirls-blabber among them); tmux for the interface in a terminal.
   pi = "${flake.packages.${system}.pi-coding-agent}/bin/pi";
   piExtensions = "${flake.packages.${system}.ponygirls-pi-extensions}";
