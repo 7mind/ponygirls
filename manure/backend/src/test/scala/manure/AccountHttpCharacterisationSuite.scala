@@ -105,9 +105,11 @@ final class AccountHttpCharacterisationSuite extends FunSuite:
           assert(setCookies(response) == List(cookie + Renewed),s"response $index sets exactly the renewed session cookie")
         }
         assertEquals(indexing.status.code,200)
-        assertEquals(setCookies(indexing),Nil)
-        assertEquals((refused.status.code,setCookies(refused)),(401,Nil))
-        assertEquals((logout.status.code,setCookies(logout)),(200,List("manure-dev=" + Cleared)))
+        assert(setCookies(indexing).isEmpty,"the indexing read sets no cookie")
+        assertEquals(refused.status.code,401)
+        assert(setCookies(refused).isEmpty,"a refused account read sets no cookie")
+        assertEquals(logout.status.code,200)
+        assert(setCookies(logout) == List("manure-dev=" + Cleared),"sign-out clears exactly the session cookie")
         Vector(signIn,read,issue,revoke,indexing,refused,logout).foreach(response => assertEquals(securityHeaders(response),AccountHeaders))
       }
     yield ()
@@ -131,7 +133,7 @@ final class AccountHttpCharacterisationSuite extends FunSuite:
         assertEquals((secureIn.status.code,secureOut.status.code,plainIn.status.code),(200,200,200))
         assert(secureCookie.startsWith("__Host-manure=") && setCookies(secureIn) == List(secureCookie + "; Path=/; HttpOnly; SameSite=Strict; Secure; Max-Age=34560000"),
           "an HTTPS sign-in sets __Host-manure with Secure before Max-Age")
-        assertEquals(setCookies(secureOut),List("__Host-manure=; Path=/; HttpOnly; SameSite=Strict; Secure; Max-Age=0"))
+        assert(setCookies(secureOut) == List("__Host-manure=; Path=/; HttpOnly; SameSite=Strict; Secure; Max-Age=0"),"an HTTPS sign-out clears __Host-manure")
         assert(plainCookie.startsWith("manure-http=") && setCookies(plainIn) == List(plainCookie + Renewed),"a plain-HTTP sign-in sets manure-http without Secure")
       }
     yield ()
@@ -166,7 +168,7 @@ final class AccountHttpCharacterisationSuite extends FunSuite:
       _ <- cases.traverse_ { (name,service,req,status,code) => answer(service,req).map { (actual,body,response) =>
         assert(actual == status && body == failure(code),s"$name: status $actual")
         assertEquals(headerValues(response,"Retry-After"),Nil,clue(name))
-        assertEquals(setCookies(response),Nil,clue(name))
+        assert(setCookies(response).isEmpty,s"$name: a cookie was set")
       }}
       fetchSite <- h.app.run(adding(adding(withCookie(request(Method.GET,Root),cookie),"Sec-Fetch-Site","same-origin"),"Sec-Fetch-Site","cross-site"))
       _ <- IO(assertEquals(fetchSite.status.code,200))
@@ -195,7 +197,7 @@ final class AccountHttpCharacterisationSuite extends FunSuite:
         Vector(third,throttled,logout,imperativeSecond).foreach { (status,body,response) =>
           assert(status == 429 && body == failure("rate-limited"),s"throttled: status $status")
           assertEquals(headerValues(response,"Retry-After"),Nil)
-          assertEquals(setCookies(response),Nil)
+          assert(setCookies(response).isEmpty,"a throttled request set a cookie")
         }
         assertEquals(issued,Vector(200,200))
         assertEquals(read.status.code,200)
