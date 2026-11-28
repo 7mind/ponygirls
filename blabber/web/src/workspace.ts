@@ -44,7 +44,7 @@ import type { Participant } from "@ponygirls/blabber-api/blabber/api/Participant
 import type { RoomEntry } from "@ponygirls/blabber-api/blabber/api/RoomEntry.js";
 import type { RoomInfo } from "@ponygirls/blabber-api/blabber/api/RoomInfo.js";
 import { RosterRequest } from "@ponygirls/blabber-api/blabber/api/RosterRequest.js";
-import { Aborted, ApiFailure, FAILURE_CODE, FAILURE_REASON, NetworkFailure, STATUS_TOO_MANY_REQUESTS, type Api } from "./api.ts";
+import { Aborted, ApiFailure, FAILURE_CODE, FAILURE_REASON, InvalidResponse, NetworkFailure, STATUS_TOO_MANY_REQUESTS, type Api } from "./api.ts";
 import { LIVE_TIMING, LiveConnection, type LiveRuntime, type LiveState } from "./live.ts";
 import { PROTOCOL_VERSION, type RequestOf, type ResultOf, type RouteName } from "./wire.ts";
 
@@ -525,6 +525,8 @@ export class Workspace {
       const retryAt = error.code === FAILURE_CODE.rateLimited && error.retryAfterMs !== null ? this.deps.clock.now() + error.retryAfterMs : null;
       return { network: false, message: error.message, retryAt };
     }
+    // The server answered, but not with the contract's DTO: an answer with an error, not a lost connection.
+    if (error instanceof InvalidResponse) return { network: false, message: error.message, retryAt: null };
     if (error instanceof NetworkFailure) return { network: true, message: error.message, retryAt: null };
     throw error;
   }
