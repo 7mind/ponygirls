@@ -74,7 +74,25 @@ class CredentialsTest(unittest.TestCase):
             with mock.patch.object(credentials.os, "link", side_effect=concurrent_winner):
                 with self.assertRaisesRegex(RuntimeError, "operator password hash mismatch: haystack; refusing rotation"):
                     self.provision(directory)
-            self.assertEqual((directory / "haystack-operator.pbkdf2").read_text(), foreign + "\n")
+            self.assertTrue((directory / "haystack-operator.pbkdf2").read_text() == foreign + "\n",
+                            "the concurrently published operator hash must be kept")
+
+    def test_published_operator_hash_with_another_line_ending_is_checked(self):
+        derive = hashlib.pbkdf2_hmac
+        link = os.link
+        for ending in (b"\r\n", b""):
+            with self.subTest(ending=ending), tempfile.TemporaryDirectory() as root:
+                def concurrent_writer(source, destination):
+                    # Another writer's copy of the very hash this run made, differing only in its line ending.
+                    if str(destination).endswith("haystack-operator.pbkdf2"):
+                        Path(destination).write_bytes(Path(source).read_bytes().removesuffix(b"\n") + ending)
+                    link(source, destination)
+
+                directory = Path(root) / "credentials"
+                with mock.patch.object(credentials.os, "link", side_effect=concurrent_writer), \
+                        mock.patch.object(credentials.hashlib, "pbkdf2_hmac", wraps=derive) as derivations:
+                    self.provision(directory)
+                self.assertEqual(derivations.call_count, 3)
 
     def test_explicit_operator_hash_is_validated_without_rotating_legacy_credentials(self):
         with tempfile.TemporaryDirectory() as root:
