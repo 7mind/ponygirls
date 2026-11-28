@@ -4,7 +4,7 @@
  * per scenario (`passed`/`failed`, and for a failure a short reason without secrets), ends what it started, and exits 1
  * when a scenario failed or none ran (2 for a usage error).
  */
-import { appendFileSync, writeFileSync } from "node:fs";
+import { appendFileSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { Browsers } from "./lib/browser.ts";
 import { Capture } from "./lib/capture.ts";
@@ -16,6 +16,9 @@ import { World, type Scenario } from "./lib/world.ts";
 import { SCENARIOS } from "./scenarios/index.ts";
 
 const REASON_CHARS = 240;
+/** The driver's exit status after INT or TERM (128 + the signal's number, as a shell reports it). */
+const EXIT_INTERRUPTED = 130;
+const EXIT_TERMINATED = 143;
 
 function required(name: string): string {
   const value = process.env[name];
@@ -56,6 +59,32 @@ async function main(): Promise<number> {
   let environment: Environment | null = null;
   let browsers: Browsers | null = null;
   let capture: Capture | null = null;
+  // The environment ends in its order, once, whether the scenarios ran out or a signal arrived: the browsers, the proxy
+  // and the server, the capture.
+  let teardown: Promise<void> | null = null;
+  let current: string | null = null;
+  const tearDown = (): Promise<void> => teardown ??= (async () => {
+    if (browsers !== null) await browsers.close().catch(() => undefined);
+    if (environment !== null) await environment.stop();
+    capture?.close();
+  })();
+  // TERM or INT (namespace.sh passes either on as TERM, README "Isolation"): the scenario in progress is abandoned, the
+  // environment is ended in order, and the driver exits non-zero.
+  const signalled = (signal: NodeJS.Signals) => {
+    if (teardown !== null) return;
+    say(`terminated by ${signal}: ending the environment`);
+    const begun = Date.now();
+    void tearDown().finally(() => {
+      say(`environment ended ${((Date.now() - begun) / 1000).toFixed(1)} s after ${signal}; ${current === null ? "no scenario was running" : `${current} abandoned`}; ${ran - (current === null ? 0 : 1)} ran to their end, ${failed} failed`);
+      process.exit(signal === "SIGINT" ? EXIT_INTERRUPTED : EXIT_TERMINATED);
+    });
+  };
+  process.on("SIGTERM", signalled);
+  process.on("SIGINT", signalled);
+  // namespace.sh passes a signal on to this recorded id (README "Isolation").
+  mkdirSync(join(runDir, "pids"), { recursive: true, mode: 0o700 });
+  writeFileSync(join(runDir, "pids", "driver"), `${process.pid}\n`);
+  process.once("exit", () => rmSync(join(runDir, "pids", "driver"), { force: true }));
   try {
     capture = await Capture.open(required("BLABBER_INTEGRATION_CAPTURE"), join(runDir, "logs", "tcpdump.log"), join(runDir, "logs", "frames.log"));
     environment = await Environment.start(runDir, database, secrets, required("BLABBER_INTEGRATION_ROOT"), required("BLABBER_INTEGRATION_NIX"));
@@ -67,6 +96,7 @@ async function main(): Promise<number> {
       journal.step(`criterion: ${scenario.criterion}`);
       const begun = Date.now();
       ran += 1;
+      current = scenario.name;
       try {
         await scenario.run!(world, journal);
         const errors = world.errors();
@@ -81,6 +111,7 @@ async function main(): Promise<number> {
         const reason = secrets.redact((error instanceof Error ? error.message : String(error)).split("\n")[0]!).slice(0, REASON_CHARS);
         say(`failed  ${scenario.name}  ${reason}  (${((Date.now() - begun) / 1000).toFixed(1)} s)`);
       } finally {
+        current = null;
         await world.endScenario();
       }
     }
@@ -90,9 +121,7 @@ async function main(): Promise<number> {
     writeFileSync(join(runDir, "logs", "driver-failure.log"), secrets.redact(text) + "\n");
     say(`failed  environment  ${secrets.redact((error instanceof Error ? error.message : String(error)).split("\n")[0]!).slice(0, REASON_CHARS)}`);
   } finally {
-    if (browsers !== null) await browsers.close().catch(() => undefined);
-    if (environment !== null) await environment.stop();
-    capture?.close();
+    await tearDown();
   }
   say(`${ran} ran, ${failed} failed, ${((Date.now() - started) / 1000).toFixed(1)} s`);
   // The process exits when nothing it started is left (no process, socket or timer): how long after the teardown.

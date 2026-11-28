@@ -41,6 +41,22 @@ field() { python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))[sys.ar
 ln -sfn "$(field nodeModules)" "$here/node_modules"
 
 # Outer namespace: root of a new user namespace (for the loopback and the capture), new network, mount and PID
-# namespaces; every process of the run is in that PID namespace and ends with it.
-exec "$(field unshare)" --user --map-root-user --net --mount --pid --fork --mount-proc --kill-child -- \
-  /usr/bin/env bash "$here/namespace.sh" "$tools" "$run" "$root" "$nix" "$(id -u)" "$(id -g)" "$@"
+# namespaces; every process of the run is in that PID namespace and ends with it. `unshare` passes no signal on to its
+# child, so this script stays: TERM or INT to it goes, as TERM, to the namespace's first process (namespace.sh, `unshare`'s only
+# child, by the id the kernel lists for it), which passes it on to the driver; KILL to `unshare` ends everything at once.
+"$(field unshare)" --user --map-root-user --net --mount --pid --fork --mount-proc --kill-child -- \
+  /usr/bin/env bash "$here/namespace.sh" "$tools" "$run" "$root" "$nix" "$(id -u)" "$(id -g)" "$@" &
+namespace=$!
+pass_on() {
+  local child=""
+  read -r child _ < "/proc/$namespace/task/$namespace/children" 2>/dev/null || true
+  [[ -n "$child" ]] && kill "-$1" "$child" 2>/dev/null || true
+}
+# INT as TERM: an asynchronous command of a script starts with INT ignored, so namespace.sh could not trap INT.
+trap 'pass_on TERM' TERM INT
+status=0
+while :; do
+  wait "$namespace" && status=0 || status=$?
+  kill -0 "$namespace" 2>/dev/null || break
+done
+exit "$status"
