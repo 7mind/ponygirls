@@ -36,7 +36,8 @@
  *   it (a hint, a timer, Retry); the read's error carries the deadline.
  * - Search (U18, `search.ts`): one search at a time, under the current epoch like every read, paced like every route;
  *   an administrator's search in a room of others is privileged and goes with the epoch (purged on a `rooms` frame,
- *   read again after a reduction, gone with the workspace).
+ *   read again after a reduction, gone with the workspace), before any read of the new epoch starts and before any
+ *   subscriber is told. A search's `not-found` of a named room is a loss of the room (`lose`).
  * - Nothing of a workspace is written to browser storage.
  * - Two authorities (P1). The person's acts (join, leave, say, the read mark, drafts: `Participation`) belong to the
  *   actor and end only with the workspace, or with their room when the room leaves the page (its access lost); no change
@@ -314,6 +315,7 @@ export class Workspace {
       account: () => this.identity.userId,
       refused: (error) => this.refusedPage(error),
       retryAt: (error) => this.retryAt(error),
+      lost: (room) => this.lose(room),
       changed: () => this.changed(),
     });
     this.updateRequired = !identity.versions.supported.includes(PROTOCOL_VERSION);
@@ -635,12 +637,13 @@ export class Workspace {
       for (const data of this.data.values()) { data.timeline.olderLoading = false; data.roster = { ...data.roster, loading: false }; }
     }
     this.cached = null;
+    // The search's old payload goes before any read of the new epoch starts and before anybody is told.
+    this.search.revised(reduce);
     this.readRooms();
     if (this.current !== null) {
       if (!this.data.has(this.current)) this.reset(this.current);
       this.loadRoom(this.current);
     }
-    this.search.revised(reduce);
   }
 
   /** A room of which the list says the account is a member. */
@@ -682,10 +685,11 @@ export class Workspace {
       } else { data.timeline.olderLoading = false; data.roster = { ...data.roster, loading: false }; }
     }
     this.cached = null;
+    // A privileged search's hits, excerpts, counts and `pending` go now, before any read starts and before anybody is
+    // told; it is read again once the role is confirmed.
+    this.search.purged();
     this.readRooms();
     if (this.current !== null) this.loadRoom(this.current);
-    // A privileged search's hits, excerpts, counts and `pending` go now; it is read again once the role is confirmed.
-    this.search.purged();
   }
 
   private view(data: RoomData): RoomView {
