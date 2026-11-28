@@ -98,17 +98,22 @@ def ensure(directory: Path, name: str, pattern: str, generate: Callable[[], str]
 
 def ensure_password_hash(directory: Path, name: str, password: str, service: str) -> None:
     """The PBKDF2 hash of `password` kept in `name`: derived once when absent, else checked against `password`."""
-    generated: list[str] = []
+    published: list[bytes] = []
 
     def generate() -> str:
-        generated.append(password_hash(password))
-        return generated[0]
+        encoded = password_hash(password)
+        published.append((encoded + "\n").encode("ascii"))
+        return encoded
 
     encoded = ensure(directory, name, PBKDF2_PATTERN, generate)
     # The hash this run derived from `password` and published matches it by construction; deriving it again would
-    # only repeat the deliberately expensive work. Any other hash (existing, or published concurrently) is checked.
-    if generated == [encoded]:
-        return
+    # only repeat the deliberately expensive work. Any other file content, byte for byte (an existing hash, one
+    # published concurrently, or ours with another line ending), is checked.
+    if published:
+        with (directory / name).open("rb") as source:
+            stored = source.read(MAX_CREDENTIAL_FILE_BYTES + 1)
+        if secrets.compare_digest(stored, published[0]):
+            return
     try:
         rounds, salt, key = password_hash_parts(encoded)
     except ValueError:
