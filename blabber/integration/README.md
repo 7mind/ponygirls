@@ -3,25 +3,31 @@
 The parts of Blabber together as the Home Manager module deploys them, for what no earlier check covers (design
 `docs/drafts/20261127-1430-blabber-product-design.md`, section 13.3, block "U19."): Chromium and (part B) real Pi
 sessions against the packaged native executable behind the listener the module renders, on an owned database, never
-the owner's instance. Not a flake check and not a member of `scripts/verify`: it is run by hand.
+the owner's instance; and (part C) the module's cutover check, search by meaning with a scripted embedding endpoint,
+and a measurement of the native password sign-in on two CPU baselines. Not a flake check and not a member of `scripts/verify`: it is run by hand.
 
 ```bash
 blabber/integration/run.sh browser                      # every scenario of part A (Chromium and the server)
 blabber/integration/run.sh sessions                     # every scenario of part B (real Pi sessions)
-blabber/integration/run.sh full                         # every scenario of the unit; part C's fail as "not built yet"
+blabber/integration/run.sh part-c                       # every scenario of part C (cutover, search by meaning, the measurement)
+blabber/integration/run.sh full                         # every scenario of the unit
 blabber/integration/run.sh page-through-proxy retention-leaves-no-index-row   # named scenarios
 ```
 
 `run.sh` refuses to start while the first number of `/proc/loadavg` is 60 or more. It prints one line per scenario,
-`passed  NAME  (seconds)` or `failed  NAME  REASON  (seconds)`, then a summary, and exits 1 when a scenario failed or
-none ran (2 for a usage error or a refusal). A reason never holds a secret, a cookie, a token or a message's text: every
+`passed  NAME  (seconds, load L at its start)` or `failed  NAME  REASON  (seconds, load L at its start)`, a scenario's
+reported lines under it (the measurement's numbers), `not run  NAME  REASON` for the conditional scenario (a real
+embedding endpoint: none is configured for a run) and for every scenario after an environment that could not be
+restored, then a summary (`N ran, M failed, K not run`, and each not run with its reason), and exits 1 when a scenario
+failed, an environment could not be restored or none ran (2 for a usage error or a refusal); the conditional scenario
+alone does not make it fail. A reason never holds a secret, a cookie, a token or a message's text: every
 such value the run invents or receives is redacted from every line printed and journaled (`lib/secrets.ts`); a failure's
 diagnostics are fixed fields (the step, a selector, a count, a status; each open profile's path, account, indicator and
 counts), never the page's text, and an action that types a secret fails with a fixed message. After the summary the
 driver prints how long after its teardown it exited (nothing it started is left to keep it alive). A run takes
 about three minutes for `browser`, of which the heartbeat scenario takes 95 s of real time (the server's 30 s heartbeat
 is its subject), and about 70 s for `sessions`, of which pi-sessions waits about 25 s for the revoked session's long
-poll (the extension's 25 s `waitMs` is its subject).
+poll (the extension's 25 s `waitMs` is its subject), and about a minute for `part-c` (two thirds of it the measurement).
 
 ## What it starts
 
@@ -44,7 +50,10 @@ poll (the extension's 25 s `waitMs` is its subject).
    agent directory `sessions/NN/home/.pi/agent` and token file `sessions/NN/token`) with the proxy's origin as `url`: the
    `blabber.json` it writes. The options the module reads from the rest of a Home Manager configuration (Pi's agent
    directory, `dev.llm.enable`, the yolo launcher's shared Pi files) come from a stub with the values of a configuration
-   that enables it; the client module's own assertions must pass.
+   that enables it; the client module's own assertions must pass. For part C it renders Blabber a second time with
+   `retrieval.embedding` naming the run's scripted embedding endpoint (below; `credentialFile` an empty file of the run,
+   no `Authorization`): `semantic` in the result, its own setup, migrate and `…-blabber` commands; both renderings'
+   assertions must pass.
 4. The units' commands, run by the driver itself in their order, each a child of the driver: the shared setup
    (`u19-services-setup`), Blabber's setup (`u19-blabber-setup`), `check-config` and `migrate` (`u19-blabber-migrate`),
    the port check and `serve` (`u19-blabber`, ready at the server's line `blabber: ready`), and the proxy
@@ -53,6 +62,37 @@ poll (the extension's 25 s `waitMs` is its subject).
 5. Chromium, headless, one profile (browser context) per device of a scenario.
 6. Part B (`lib/provider.ts`, `lib/pi.ts`): the scripted model provider, an OpenAI-compatible chat-completions endpoint
    of the driver on the namespace's loopback, and the scenarios' Pi sessions (below, "Agent sessions").
+7. Part C (`lib/embedding.ts`), before the rendering: the contract suite's scripted embedding endpoint
+   (`contract-suite/src/embedding/endpoint.ts`, the vectors of `scripted.ts`, as `contract-suite/tests/run-real.sh`
+   starts it) on the namespace's loopback, behind a recorder of the driver's whose port the second rendering names. The
+   recorder passes each request on and its answer back unchanged, and keeps every input string in memory (never printed)
+   so that a scenario can ask whether a message's text reached the endpoint. `serve` runs with that rendering only during
+   search-by-meaning (with an endpoint, the dashboard's automatic mode is Hybrid, which sees a message only once it is
+   embedded: the other scenarios keep the rendering without one). `environment.nix` also builds, for the measurement,
+   the packaged executable's native artifact again from the same sources with only `-march=compatibility` replaced by
+   `-march=native` (an `overrideAttrs` of `blabber.nativeArtifact`; the evaluation fails unless exactly one flag is
+   replaced); `nix/pkg/services/native.nix` is unchanged. The first build of it takes about six minutes.
+
+## Between scenarios
+
+- **A limit per scenario.** Every scenario has a stated limit (`scenarios/index.ts`: about four times its observed
+  duration, at least 120 s). Once it passes, the scenario fails (`the scenario passed its limit of N s`) and its work
+  is abandoned: from then on every new device, profile and session client of the `World` and every command, start,
+  stop and switch of the environment refuses, and its Pi sessions and profiles end. Its work then has 80 s to settle
+  (above a device's longest request, 60 s, and a stop's 15 s); if it does not, the environment is not restored and the
+  rest is not run.
+- **The environment each scenario is promised:** the proxy running and `serve` running as the rendered unit (the
+  rendered configuration and the packaged executable), answering the page through the proxy (`Environment.restore`).
+  After each scenario, passed or failed, the driver puts back what it left otherwise with the units' commands (a stopped
+  server started, another configuration or executable stopped and the rendered unit's setup, migrate and `serve` run, a
+  stopped proxy started; journaled as `environment restored after the scenario: …`) and checks the page through the
+  proxy (200). If that fails, it prints `failed  environment  the environment could not be restored after NAME: …`,
+  every later scenario `not run  NAME  the environment could not be restored`, and exits 1. Observed on 2026-11-28: a
+  cutover check that failed with `serve` stopped was followed by `serve` started again and the next scenario passing;
+  search by meaning failing with the second rendering running was followed by `stopped serve as the rendering with the
+  scripted embedding endpoint; started serve as the rendered unit`; a port holder deliberately left running made the
+  restoration fail and the next scenario `not run`; a 3 s limit on the measurement failed it, its work settled 0.4 s
+  after its abandonment.
 
 ## Agent sessions (part B)
 
@@ -198,36 +238,37 @@ and the profile takes its session cookie (`World.signedInTab`), as the browser w
 |---|---|
 | `run.sh` | The entry: the load gate, the tools, the run directory, the namespaces |
 | `namespace.sh` | Inside the namespaces: loopback, private `/tmp`, the capture, the fixture, the driver |
-| `environment.nix`, `render.nix` | The tools; the module rendered with the run's settings |
-| `driver.ts` | Selection of scenarios, the environment's start and end, one line per scenario |
-| `lib/environment.ts` | The rendering and the units' commands: start, stop, restart of `serve`; the server's request lines |
+| `environment.nix`, `render.nix` | The tools (and the measurement's `-march=native` artifact); the module rendered with the run's settings, and again with the scripted embedding endpoint |
+| `driver.ts` | Selection of scenarios, the environment's start and end, one line per scenario, the limits, the restoration between scenarios |
+| `lib/environment.ts` | The rendering and the units' commands: start, stop, restart and switch of `serve`, the port holder, the restoration; the server's request lines |
+| `lib/embedding.ts` | Part C: the contract suite's scripted embedding endpoint behind the driver's recorder |
 | `lib/http.ts` | Raw requests with an exact `Host`, a `fetch` for the contract suite's clients, the account plane (`Device`) |
 | `lib/browser.ts` | Chromium, profiles, sign-in through the login card, what a page or its storage holds |
-| `lib/world.ts` | What scenarios share (`World`) and the `Scenario` type |
+| `lib/world.ts` | What scenarios share (`World`), the `Scenario` and `Conditional` types, the abandonment of a scenario's work |
 | `lib/people.ts` | Invitations, administrator flags, enablement, a seeded room with direct messages |
 | `lib/capture.ts`, `lib/database.ts`, `lib/totp.ts`, `lib/journal.ts`, `lib/secrets.ts` | The capture's frames and the segments toward a watched port; `psql` as the service's role; authenticator codes; journals; redaction |
 | `lib/deadline.ts`, `lib/held.ts` | A deadline on an awaited event (its timer cleared when either side wins); answers held back from the page |
 | `lib/provider.ts`, `lib/pi.ts` | Part B: the scripted model provider; Pi sessions (RPC, terminal in tmux), their slots and ends |
-| `scenarios/index.ts` | Every scenario of U19 in `full`'s order; part C listed without a `run` |
-| `scenarios/*.ts` | Part A's scenarios; `sessions.ts` part B's |
+| `scenarios/index.ts` | Every scenario of U19 in `full`'s order, each with its limit; the conditional one |
+| `scenarios/*.ts` | Part A's scenarios; `sessions.ts` part B's; `cutover.ts`, `meaning.ts`, `measurement.ts` part C's |
 | `tsconfig.json` | The type check: `node_modules/.bin/tsc -p blabber/integration/tsconfig.json` after a run linked `node_modules` (Node on `PATH`) |
 
-## Adding a scenario (parts B and C)
+## Adding a scenario
 
 1. Write `scenarios/<topic>.ts` exporting a `Scenario`: `name` (as listed in `scenarios/index.ts`), `part`, `criterion`
    (the block's words; where the block leaves a criterion open, the reading, also listed below), and `run(world,
    journal)`, which throws (an `assert`) on failure with a message that names what differs, never a value of the run.
-2. In `scenarios/index.ts`, replace the entry `partB(…)` or `partC(…)` of that name by the import. `full` then runs it;
-   `browser` runs part A only. A scenario that is not built makes `full` fail.
+2. In `scenarios/index.ts`, add it with its limit (`limited(scenario, seconds)`). `full` runs it; `browser`,
+   `sessions` and `part-c` run their part only.
 3. Use what `World` gives: `unique()` for rooms and names, `body()` for message texts (registered as secrets),
    `signedIn()`/`device()` for driver devices, `tab()`/`signedInTab()` for profiles (closed after the scenario),
    `session(token)` for an agent session's client, `env` for the ports, the request lines, `stopServer`/`startServer`,
-   `sql` for statements as the service's role. A secret the scenario learns otherwise goes through
-   `world.secrets.add`.
+   `switchServer` (to `env.semantic`, `env.withExecutable(…)` and back to `env.rendered`), `holdPort`, `attempt` (a
+   command's exit and output), `sql` for statements as the service's role, `embedding` for the scripted embedding
+   endpoint, `report` for a line the driver prints under the scenario's. A secret the scenario learns otherwise goes
+   through `world.secrets.add`.
 4. Part B: `world.sessions.rpc(name, token)` and `.terminal(name, token)` start a Pi session in the next client slot;
    `world.provider.script(model, …)` sets what the model answers, `.request(model, index, …)` waits for a request.
-   Part C's cutover check runs the rendered `u19-blabber` unit's commands (`units.blabber.pre`
-   and `.start` in `rendering.json`) with a process of the driver holding the backend port.
 5. No skipped or filtered scenario; no retries, lengthened bounds or relaxed criteria to obtain a pass. Wait for events
    (the page's state, the server's log, the capture, the database); real time only where a production timing value the
    run does not control is the subject.
@@ -358,3 +399,42 @@ server labels only answered requests), so a refusal is attributed by its route, 
   of which the token's account is not a party": a direct message between bob and the operator is seeded in each of the
   two rooms (bob's to the operator in the session's room, the operator's to bob in the other); neither is a hit and no
   request the provider received holds its marker; nor does a message of a room alice is not in.
+
+Part C (`scenarios/cutover.ts`, `meaning.ts`, `measurement.ts`):
+
+- **cutover-port-check.** The port is the run's backend port inside the namespace (the rendered check must name
+  `127.0.0.1` and it; never 47333). "A process holding the backend port": a child of the driver (Node) listening there,
+  recorded in `pids/port-holder`, started after `serve` was stopped by its recorded id. "The unit" is its rendered
+  commands as systemd runs them: `ExecStartPre` (the port check), and `ExecStart` only when it succeeded. "Refuses to
+  start": the check exits non-zero with `blabber-pilot` in its standard error, `serve` is not run and the holder still
+  runs. "Starts once the port is free": after TERM to the holder's id, the same commands run, `serve` reaches its ready
+  line and the page answers 200 through the proxy. The proxy is not asked while the port is held: it forwards to
+  whatever holds the port (a first build asked it for the fixed 503, and the request waited for the holder, which
+  accepts and never answers, until the driver's 60 s deadline).
+- **search-by-meaning** (the brief's addition; the block's "run only if one is configured" is the next entry). "The
+  run's configuration": the module's second rendering of the run, with the scripted endpoint as `retrieval.embedding`,
+  to which the scenario switches `serve` (setup, migrate, port check, `serve`, as for a changed configuration) and from
+  which it switches back. The corpus, in a room whose id sorts before every other (`00-meaning-…`), and the query
+  `harbour`: bob's room message `anchorage …`, bob's direct message to the operator `anchorage …`, the operator's
+  `pasture …`. Through alice's tab (the room's search, Semantic chosen): bob's room message is a hit, and in Lexical there
+  is no hit; the summary reads `Mode Semantic (chosen) · N messages in the candidate window of 1,000 · in ROOM` with N
+  the number of hits; the direct message is neither a hit nor counted (her hits are exactly the two room messages and N
+  is 2), the control being bob's own search through the API, which counts and returns it. Bob turns indexing off in his
+  tab (the account page's Indexing card), posts `anchorage …` again, and once a barrier message posted after it (in
+  `<room>.index`) reached the endpoint, the recorder holds no input with that message's text, and alice's Semantic
+  search shows only the operator's message, counted 1. Bob turns it on again: that message reaches the endpoint (its
+  `seen` event, with a 60 s deadline) and alice's search shows all three. Each wait for indexing is the endpoint's own
+  event followed by a search with `pending` 0, as the suite's `index.settled` does. Observed and recorded, not judged:
+  how many inputs held bob's first message (1 in every run so far: R48's "without sending unchanged text again").
+- **embedding-endpoint.** Conditional: no means to configure a real endpoint exists in a run and the namespace has no
+  outside network, so it is listed and reported `not run  embedding-endpoint  no embedding endpoint is configured for
+  this run`, neither passed nor failed, and `full` does not fail because of it.
+- **password-sign-in-measurement.** "Another CPU baseline": `-march=native` (every feature of this machine's CPU, which
+  builds and runs it; no remote builder is configured); the other build differs from the packaged artifact's derivation
+  only in that flag (and its name). Both run as the rendered unit with the same configuration, database and port. The
+  builds alternate, two rounds each, each round one uncounted sign-in after the start and ten timed ones: alice and bob
+  alternately (their 600,000-round hashes), one at a time, each from a loopback address of its own, timed on the driver
+  from the request's start to the answer's end through the proxy, each session signed out after it (untimed). The
+  server writes no request line for a sign-in, so no server-side duration exists. Reported per build: median,
+  quartiles, range and count; per round also the load at its start and end. It passes when every sign-in of both builds
+  was answered 200.
