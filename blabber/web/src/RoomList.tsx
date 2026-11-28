@@ -4,7 +4,7 @@ import { Counts } from "./RoomPage.tsx";
 import { CONNECT_HASH, roomHash } from "./router.ts";
 import { RetryButton } from "./Retry.tsx";
 import { localClock, localDay, localTime, utcTitle } from "./words.ts";
-import type { Readable } from "./workspace.ts";
+import type { ReadError, Readable } from "./workspace.ts";
 import type { ReactNode } from "react";
 
 const SKELETON_ROWS = 5;
@@ -23,6 +23,14 @@ function Row({ entry, today, offline, openJoin }: { entry: RoomEntry; today: str
     <div className="rl-counts"><Counts entry={entry} compact={false} />
       {!entry.joined && entry.member && entry.room.archivedAt === undefined && <button type="button" className="btn btn-sm" disabled={offline} aria-label={`Join ${entry.room.id}…`} onClick={() => openJoin(entry.room.id)}>Join…</button>}</div>
   </li>;
+}
+
+/** The room list could not be read: the server's error or no answer; `rowsFrom`: when the rows still shown below were
+ * read; Retry waits for the server's `Retry-After`. */
+export function RoomsFailure({ error, rowsFrom, now, retry }: { error: ReadError; rowsFrom: number | null; now: () => number; retry(): void }) {
+  return <div className="notice notice-danger" role="alert"><UiIcon name="alert" /><div className="grow"><div className="notice-title">The room list could not be read</div>
+    {error.network ? "There was no answer from the server." : "The server answered with an error."}{rowsFrom === null ? "" : ` The rooms below are from ${localClock(rowsFrom)}.`}
+    <div className="notice-actions"><RetryButton retryAt={error.retryAt} now={now} onClick={retry} /></div></div></div>;
 }
 
 export interface RoomListProps {
@@ -78,9 +86,7 @@ export function RoomList({ rooms, offline, now, notice, retry, reconnect, join, 
       {rooms.readAt === null ? "The list may be out of date." : `The list below is from ${localClock(rooms.readAt)} and may be out of date.`}
       <div className="notice-actions"><button type="button" className="btn btn-sm" onClick={reconnect}><UiIcon name="refresh" />Reconnect</button></div></div></div>}
     {join}
-    {serverError && <div className="notice notice-danger" role="alert"><UiIcon name="alert" /><div className="grow"><div className="notice-title">The room list could not be read</div>
-      The server answered with an error.{rooms.readAt === null ? "" : ` The rooms below are from ${localClock(rooms.readAt)}.`}
-      <div className="notice-actions"><RetryButton retryAt={rooms.error!.retryAt} now={now} onClick={retry} /></div></div></div>}
+    {serverError && <RoomsFailure error={rooms.error!} rowsFrom={rooms.readAt} now={now} retry={retry} />}
     <section className={offline ? "rooms-list is-stale" : "rooms-list"} aria-label="Rooms">{content}</section>
   </main>;
 }

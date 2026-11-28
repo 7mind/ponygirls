@@ -15,8 +15,8 @@ import { RosterRequest } from "@ponygirls/blabber-api/blabber/api/RosterRequest.
 import { SystemEvent } from "@ponygirls/blabber-api/blabber/api/SystemEvent.js";
 import { actorOf } from "../../contract-suite/src/memory/service.ts";
 import { openWorld, type World } from "./harness.ts";
-import { stored } from "./participants.ts";
-import { main, roster, same, scene, shows, text, timeline, until } from "./scenes.ts";
+import { puller, stored } from "./participants.ts";
+import { holding, main, roster, same, scene, shows, text, timeline, until } from "./scenes.ts";
 
 let world: World;
 before(async () => { world = await openWorld(); });
@@ -117,7 +117,18 @@ test("an administrator removes another account's agent and person; the person's 
   });
 });
 
-test("8a, 8b, 8c: archive from the menu and unarchive from the replaced composer, with their dialogs and System lines; the repeat of a value the room has is done once (R11)", async () => {
+/** The log's entries and the System lines of `room` from now on: what a confirmation that follows sent and recorded. */
+async function since(room: string): Promise<() => Promise<{ archives: Array<[string, boolean]>; lines: Array<SystemEvent | undefined> }>> {
+  const logged = world.service.log.length;
+  const lines = (await systemLines(room)).length;
+  return async () => ({
+    archives: world.service.log.slice(logged).filter((call) => call.operation === "archive" && call.account === "operator")
+      .map((call) => { const request = call.request as { room: string; archived: boolean }; return [request.room, request.archived] as [string, boolean]; }),
+    lines: (await systemLines(room)).slice(lines),
+  });
+}
+
+test("8a, 8b, 8c: archive from the menu and unarchive from the replaced composer, each confirmed in its dialog: one act each, its System line", async () => {
   await world.join("operator", "archivable");
   await world.join("alice", "archivable");
   await scene(world, "operator", "#/room/archivable", async ({ page }) => {
@@ -126,27 +137,46 @@ test("8a, 8b, 8c: archive from the menu and unarchive from the replaced composer
     same(await text(dialog(page).getByRole("heading")), "Archive archivable?", "8a");
     await shows(dialog(page), "Every session and person in the room is detached at once. Nothing is deleted: members keep reading the history and the roster.", "8a's words");
     await shows(dialog(page), "While it is archived, nobody can join, attach or post. You can unarchive it later; nobody is attached again by that.", "8a's second line");
+    const archiving = await since("archivable");
     await dialog(page).getByRole("button", { name: "Archive room" }).click();
     await dialog(page).waitFor({ state: "detached" });
     await shows(timeline(page).locator(".sys-line"), "archived by operator", "8b: the System line");
     const replaced = page.getByRole("region", { name: "Composer" });
     await shows(replaced, "This room is archived. Its history stays readable; nobody can post or join.", "8b: the composer replaced");
-    same(archives("operator"), [["archivable", true]], "the service received archive of that room");
-    // The repeat: archived meanwhile elsewhere is the room as it is; then unarchive.
+    same(await archiving(), { archives: [["archivable", true]], lines: [SystemEvent.Archived] }, "the service received one archive of that room and recorded its System line");
     await replaced.getByRole("button", { name: "Unarchive…" }).click();
     await dialog(page).waitFor();
     same(await text(dialog(page).getByRole("heading")), "Unarchive archivable?", "8c");
     await shows(dialog(page), "The room admits joins, attaches and new posts again. A system line records it.", "8c's words");
     await shows(dialog(page), "Nobody is attached again: sessions enable Blabber and people join again themselves.", "8c's second line");
-    await world.archive("archivable", false);
+    const unarchiving = await since("archivable");
     await dialog(page).getByRole("button", { name: "Unarchive room" }).click();
     await dialog(page).waitFor({ state: "detached" });
-    same(await systemLines("archivable"), [SystemEvent.Archived, SystemEvent.Unarchived], "one System line each: the repeat recorded nothing");
-    same(archives("operator").at(-1), ["archivable", false], "the service received unarchive of that room");
+    await shows(timeline(page).locator(".sys-line"), "unarchived by operator", "the System line read again");
+    same(await unarchiving(), { archives: [["archivable", false]], lines: [SystemEvent.Unarchived] }, "the service received one unarchive of that room and recorded its System line");
     await shows(page.getByRole("region", { name: "Composer" }), "Join to post.", "nobody attached again: the person joins again");
     await roomMenuButton(page).click();
     await roomMenu(page).getByRole("menuitem", { name: "Archive room…" }).waitFor();
     await page.keyboard.press("Escape");
+  });
+});
+
+test("R11: an unarchive confirmed in its dialog after the room was reopened elsewhere, before the page read it, is sent once and records nothing", async () => {
+  await world.join("operator", "reopened-elsewhere");
+  await world.archive("reopened-elsewhere", true);
+  await scene(world, "operator", "#/room/reopened-elsewhere", async ({ page }) => {
+    const replaced = page.getByRole("region", { name: "Composer" });
+    await replaced.getByRole("button", { name: "Unarchive…" }).click();
+    await dialog(page).waitFor();
+    // The page reads nothing of the room until the act's answer: the dialog still shows a room it believes archived.
+    const reads = await Promise.all(["/api/v1/rooms", "/api/v1/roster", "/api/v1/history"].map((path) => holding(page, path, false, () => true)));
+    await world.archive("reopened-elsewhere", false);
+    const repeating = await since("reopened-elsewhere");
+    await dialog(page).getByRole("button", { name: "Unarchive room" }).click();
+    await dialog(page).waitFor({ state: "detached" });
+    same(await repeating(), { archives: [["reopened-elsewhere", false]], lines: [] }, "one unarchive received; the room as it was: no System line");
+    for (const read of reads) await read.release();
+    await shows(replaced, "Join to post.", "the room open");
   });
 });
 
@@ -165,12 +195,14 @@ test("the service's refusals: removing another account's participant, archive an
         world.service.changeAccount("operator", "demote");
         // The account outlet is a new node at every reduction of authority: the demotion's, once the page learned it.
         await page.locator("[data-account-outlet]").evaluate((element) => element.setAttribute("data-before-demotion", ""));
+        // The reads the refusal causes (P8: the identity and the list) wait until the refusal was read in the dialog.
+        const reads = [await holding(page, "/api/v1/whoami", false, () => true), await holding(page, "/api/v1/rooms", false, () => true)];
         await dialog(page).getByRole("button", { name: act === "remove" ? "Remove" : act === "archive" ? "Archive room" : "Unarchive room", exact: true }).click();
         await dialog(page).getByRole("alert").waitFor();
         assert.ok((await text(dialog(page).getByRole("alert"))).length > 0, `${act}: the server's message`);
-        await dialog(page).getByRole("button", { name: "Cancel" }).click();
+        for (const read of reads) { await read.arrived; await read.release(); }
+        // The refusal made the page read its identity: the role is gone, and with it the control that opened the dialog.
         await dialog(page).waitFor({ state: "detached" });
-        // The refusal made the page read its identity: the administrator's controls are gone.
         await until(page, () => document.querySelector("[data-account-outlet][data-before-demotion]") === null, "the demotion applied");
         await roomMenuButton(page).click();
         await roomMenu(page).waitFor();
@@ -217,5 +249,96 @@ test("a dialog acts only on the room and participant it was opened for: across a
     same(archives("operator").filter(([room]) => room.startsWith("target-")), [], "nothing archived");
     same(await presence("target-b", other.handle), Presence.Online, "the same handle in the other room untouched");
     await shows(main(page), "target-a", "back in the first room");
+  });
+});
+
+test("a Remove dialog closes when its handle changes hands (the session left, another session of the account took the nick, the roster read again); nothing is removed", async () => {
+  await world.join("operator", "changing-hands");
+  const first = await puller(world, "bob", "first", "changing-hands");
+  await scene(world, "operator", "#/room/changing-hands", async ({ page }) => {
+    await row(page, first.handle).waitFor();
+    await openRemove(page, first.handle);
+    // Both changes before the page reads the roster again: its reads wait until both happened.
+    const rosters = await holding(page, "/api/v1/roster", false, () => true);
+    await first.detach();
+    await rosters.arrived;
+    const second = await puller(world, "bob", "first", "changing-hands");
+    same(second.handle, first.handle, "the same handle");
+    await puller(world, "bob", "marker", "changing-hands");
+    await rosters.release();
+    await row(page, "bob/marker").waitFor();
+    same(await dialog(page).count(), 0, "the dialog closed: its participant is no longer the one on that row");
+    same(detaches("operator").filter(([room]) => room === "changing-hands"), [], "nothing removed");
+    same(await presence("changing-hands", second.handle), Presence.Online, "the new session untouched");
+  });
+});
+
+test("a Remove dialog in a room of others closes at a rooms frame while the identity read waits; the participant's handle is nowhere in the document; it does not come back", async () => {
+  await world.join("alice", "others-dialog");
+  const theirs = await puller(world, "bob", "unlisted", "others-dialog");
+  await scene(world, "operator", "#/room/others-dialog", async ({ page }) => {
+    await row(page, theirs.handle).waitFor();
+    await openRemove(page, theirs.handle);
+    const identity = await holding(page, "/api/v1/whoami", false, () => true);
+    // R53: a room created anywhere sends an administrator `rooms`.
+    await world.join("carol", "created-for-others-dialog");
+    await identity.arrived;
+    await dialog(page).waitFor({ state: "detached" });
+    assert.ok(!(await page.evaluate(() => document.documentElement.outerHTML)).includes(theirs.handle), "the participant's handle nowhere in the document");
+    await identity.release();
+    await row(page, theirs.handle).waitFor();
+    same(await dialog(page).count(), 0, "the dialog did not come back");
+    same(detaches("operator").filter(([room]) => room === "others-dialog"), [], "nothing removed");
+  });
+});
+
+test("an act sent and held whose opener disappears: the dialog closes, the request completes, the service records it once", async () => {
+  await world.join("operator", "held-act");
+  const theirs = await puller(world, "bob", "held", "held-act");
+  await scene(world, "operator", "#/room/held-act", async ({ page }) => {
+    await row(page, theirs.handle).waitFor();
+    await openRemove(page, theirs.handle);
+    const acts = await holding(page, "/api/v1/detach", true, () => true);
+    await dialog(page).getByRole("button", { name: "Remove", exact: true }).click();
+    await acts.arrived;
+    // The service removed it; the page's next roster read shows the participant left: no row offers Remove any more.
+    await dialog(page).waitFor({ state: "detached" });
+    const answered = page.waitForEvent("requestfinished", (request) => request.url().endsWith("/api/v1/detach"));
+    await acts.release();
+    const request = await answered;
+    same([request.failure(), (await request.response())?.status() ?? null], [null, 200], "the request completed, not aborted");
+    same(detaches("operator").filter(([room]) => room === "held-act"), [["held-act", theirs.handle]], "the service recorded it once");
+  });
+});
+
+test("an Archive dialog closes when another administrator archives the room meanwhile; nothing is sent", async () => {
+  await world.join("operator", "archived-elsewhere");
+  try {
+    world.service.changeAccount("carol", "promote");
+    await scene(world, "operator", "#/room/archived-elsewhere", async ({ page }) => {
+      await page.locator("form[data-composer]").waitFor();
+      await menuEntry(page, "Archive room…");
+      await world.archiveAs("carol", "archived-elsewhere", true);
+      await dialog(page).waitFor({ state: "detached" });
+      await shows(page.getByRole("region", { name: "Composer" }), "This room is archived.", "the page read the archive");
+      same(archives("operator").filter(([room]) => room === "archived-elsewhere"), [], "nothing sent");
+    });
+  } finally { world.service.changeAccount("carol", "demote"); }
+});
+
+test("U17-07: Escape and Cancel of a dialog opened from a row's menu return the focus to that row's action trigger", async () => {
+  await world.join("operator", "focus-return");
+  const theirs = await puller(world, "bob", "focused", "focus-return");
+  await scene(world, "operator", "#/room/focus-return", async ({ page }) => {
+    await row(page, theirs.handle).waitFor();
+    const trigger = row(page, theirs.handle).getByRole("button", { name: `Actions for ${theirs.handle}` });
+    for (const how of ["Escape", "Cancel"] as const) {
+      await openRemove(page, theirs.handle);
+      if (how === "Escape") await page.keyboard.press("Escape");
+      else await dialog(page).getByRole("button", { name: "Cancel" }).click();
+      await dialog(page).waitFor({ state: "detached" });
+      assert.ok(await trigger.evaluate((element) => element === document.activeElement), `${how}: the focus on the row's action trigger`);
+    }
+    same(detaches("operator").filter(([room]) => room === "focus-return"), [], "nothing removed");
   });
 });
