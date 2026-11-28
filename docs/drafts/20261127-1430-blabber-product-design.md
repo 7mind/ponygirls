@@ -3193,27 +3193,40 @@ The first version's risks, with what happened to them:
    5 ms **[run]** (U4's builder, on `5c1d497c`). A WebSocket upgrade passes through the wrapper on the JVM, where a pull on another
    connection still notices that its client went away (`LiveSuite`), and the JVM's tracing agent found one more
    type to register for native image **[repo]** (`product:blabber/README.md`, "Disconnects"). *Still open:* an
-   upgrade on the native executable. It needs a browser session (U8) and is a case of U12.
+   upgrade with a browser session on the native executable; `blabber-native` shows only the refusal of a bearer
+   caller's upgrade. It is a case of U12 or of the integration unit (section 13.3).
 2. **Credential code and reviews.** The pilot's review gates did not converge on exactly this kind of code
    **[run]** (draft section 14.1). The plan answers with reuse (Q204: the shared module of section 4.9), closed
-   fix lists, and tests taken from Haystack. The risk remains highest in U8.
+   fix lists, and tests taken from Haystack. U8 needed three rounds; its last review found that an effect could
+   survive a refusal (F01), that two credentials were judged after the transport (F02), that an opt-out during a
+   search was not seen at delivery (F03), and three more such defects; all were fixed with cases that failed before
+   (`u8-final-3.md`). The same kind of risk now sits in the dashboard's authority handling (rule 9.13), where U15's
+   second review found two identity-read mechanisms that could cross and a demotion that left administrator-only
+   rooms on screen (`review-u15-round2.md`, R01 to R05).
 3. **A regression in Haystack, Manure or Chronicle** from the account refactor or U7. Guard: `scripts/verify all`
    on each tree that lands, and the refactor's stop rule. U7 passed on the orchestrator's rerun on `f770b727`;
-   stages 1 and 2 passed the orchestrator's verifications of record on `17988993` and `40ef1386` **[run]**; the
-   builders report that no stop rule was triggered.
+   stages 1 to 3 passed the orchestrator's landing runs **[run]**; the builders report that no stop rule was
+   triggered. U8 changed `build.sbt` and the source selections, which made the other services' suites run again on
+   `25b2e889`: two of their tests failed and were found to be test defects (item 13).
 4. **Visibility in search.** The one place where a new mechanism decides who sees a direct message, and by
-   Q207 direct messages are indexed. Guard: the cases of U13 and the discard of a page whose scope changed.
+   Q207 direct messages are indexed. Guard, as built: labels matched inside the ranking statement, the exact scan,
+   the library's delivery check, the discard of a page whose scope changed, and the visibility table on both stores
+   with the non-party comparison (section 8.8). U13's review found that the first build's choice between an exact
+   scan and the HNSW index depended on hidden rows; that was replaced by the exact scan.
 5. **The suites under a role without superuser rights.** *Answered:* `blabber-jvm` passed inside the owned
    fixture as such a role on `689a6c5c`, 258 cases **[run]** (the orchestrator's check).
 6. **The size of the dashboard.** It is of the order of Haystack's, and it has a kind of page that no
    dashboard here has: a live transcript with a composer. Guard: the confirmed mockup and its build brief; U15
-   as a reading-only cut that is useful by itself.
+   as a reading-only cut that is useful by itself. U15 took a first pass, a fix round and a last round on two
+   branches; its builder's context ran out after the fix round (951,788 of 1,000,000 tokens), and two fresh agents
+   took the last round.
 7. **Browser checks under load.** The Chromium suites fail intermittently under heavy host load (`AGENTS.md`).
    A fifth browser suite adds to that. Such failures are reported, not retried. See risk 13.
 8. **The lists.** A fourth service has to be added to about thirty lists, and two of them must not get it
    (the lists that also drive NixOS). Section 11.2 is checked only as far as its column says.
 9. **One replica.** Signals and live frames are process-local. Nothing in this step changes that.
-10. **Search quality for short messages** is unknown. U14 measures a baseline; nothing is tuned.
+10. **Search quality for short messages** is unknown. U14 would measure a baseline (open, section 13.3); nothing is
+    tuned.
 11. **English word search only.** The shared index uses PostgreSQL's English configuration **[repo]**
     (`shared/retrieval-postgres/.../PostgresRetrieval.scala:147`). Identifiers, hashes and handles match only
     as whole tokens **[survey]**.
@@ -3227,13 +3240,18 @@ Observed during the build:
     the orchestrator's rerun at a load of 51 to 67, the suite in 10.9 s. Manure's `CheckConfigSuite` waited 2 s for
     a fresh child JVM and failed at a load of 128 to 155, in the refactor builder's run on `f9b001db`; the same
     derivation passed in the orchestrator's verification of record of `17988993` at a load of 71 to 77 **[run]**
-    (the log, 17:25 to 18:40). The cause is not proven;
-    the failures go with the load. The answer so far is one full verification at a time behind a load gate
-    (section 13.6); whether a failed run may be repeated once is Q220.
-14. **The extension has not run in a real Pi 1.7.0 session yet.** `main`'s Pi 1.7.0, with the rebased patch
-    that provides `enqueueMessage`, was merged into the product branch at `4f07a9f0`; the extension's type check
-    and suites pass against it **[run]** (the orchestrator's light checks on `4f07a9f0`). Real Pi sessions were driven only on the earlier Pi, during U5. U5c
-    makes the first real run.
+    (the log, 17:25 to 18:40). The cause is not proven; the failures go with the load. The answer is one full
+    verification at a time behind a load gate and the rerun rule of Q220 (section 11.9). On `25b2e889` (accounts
+    merged) two further tests of other services failed at a load of 3 to 36, which is not overload: Haystack's
+    native transport test "disabled and removed account credentials are durably invalidated rather than resurrected
+    on re-enable" and Chronicle's `BrowserWebSocketTest` flood bound (expected 2, obtained 3). The investigation
+    (Q230) found test defects: Haystack's test slept a fixed 250 ms after a configuration write that the server
+    applies by polling; Chronicle's test counted checks per credential while the code bounds workers per socket, and
+    one reply delivery takes a third check. Neither accepts a disabled account's credential. Both tests were corrected
+    (Q231) and landed as `f9de7316`. `manure-portable-root` failed once on `83434bc5` with a PostgreSQL abort inside
+    the emulated VM and passed on the rerun; that cause is not established.
+14. *Answered:* **the extension in a real Pi 1.7.0 session.** U5c drove a real session pair on Pi 1.7.0 with the
+    extension at `4f07a9f0` **[run]** (U5c's builder; section 10.1).
 15. **A Pi session never reports "waiting for its user".** Pi gives an extension no signal for a run that waits
     for its user, so the extension never reports `BlockedOnUser` **[repo]** (extension README, "When a message
     starts or continues a run"). The contract, the roster's word and the outlook have the value; for a Pi session
@@ -3243,31 +3261,77 @@ Observed during the build:
     emulated. `onDemand.manure-vm` (for Q215) did not reach its shell within 326 s at a load of about 122 in the
     builder's run on `85a968e1`, and no test command ran. In the orchestrator's verification of record on the
     rebased tree `4a8485bc` it booted and passed: exit 0 at 19:04, the test script in 858.70 s, at a load of 42 to
-    60 when it started **[run]** (the log, 18:08 and 19:05). U10's exit includes the VM check
-    `hm-service-unit-graph-vm`.
-17. **The dashboard needs live-socket modelling in the contract suite's in-memory service.** Its capability
-    `liveSocket` registers nothing yet **[repo]** (`product:blabber/contract-suite/README.md`), and the in-memory
-    service still treats a person as present while seen within the presence window, not by the live report of
-    R31 (the log, 19:05). The dashboard's tests against it need both. Unit U9b provides them and is a
-    prerequisite of U15 (section 13.3).
+    60 when it started **[run]** (the log, 18:08 and 19:05). `hm-service-unit-graph-vm`, edited by U10, failed on
+    `14059bee` at its bootstrap limit for a real cause (the double PBKDF2 derivation, fixed by U10b) and passed on
+    `83434bc5` **[run]** (section 11.3).
+17. *Answered:* **live-socket modelling in the contract suite's in-memory service.** U9b built it, with R31's
+    presence (section 13.2).
+18. **The web root's window at start (Q233, open).** Section 9.18: the loader reads by path; a writer of the root or
+    of a parent directory could have a file outside the root served, or block the start. The precondition is
+    documented; enforcing it or bringing Manure's bridge into a shared module are the other options. The
+    orchestrator's first ruling (a directory-relative loader) would have made the native executable refuse every
+    start with a web root, the module's default; it was withdrawn before it was built.
+19. **The web-root case has not run on the native executable.** It passed against the JVM jar only; the
+    verification after U15's merge runs it (section 9.18).
+20. **31 shared contract cases do not run against the real server** (U8's builder, `u8-final-3.md`): 20 need a
+    clock the case can move (the post limit, the presence window, whole-second timestamps, retention and the absence
+    sweep, the heartbeat and 1001); 14 need to observe the server's waiting long polls, 6 of them also the clock,
+    among them the live account-change case (the real server changes accounts only by a configuration reload, and
+    disabling a shared account would break later cases); 3 need a room's head to be set (sequence exhaustion). They run
+    in memory and behind the bridge; the server's own suites cover the behaviour on both stores with an injected
+    clock.
+21. **The generated TypeScript decoders do not validate** (rule 9.17). The contract suite and the extension check
+    every body; the dashboard does not yet (carried finding C1, U16's first task).
+22. **Haystack's two observations** (pre-existing, not changed, recorded by U15-B; to be told to the owner,
+    `RESUME.md`, 14:05 UTC): Haystack's server checks the real path of a page file and then opens the original path
+    (`haystack/server/src/main/scala/haystack/http/Http.scala`, lines 223 to 225 against 231), the same
+    check-then-open sequence that U15-B replaced in Blabber; it matters only where Haystack's own server serves a
+    mutable web root, because the Home Manager deployment serves Haystack's page from the store through nginx. And
+    Haystack's `@unavailable` in the module has the content-type pattern that sent Blabber's fixed 503 as `text/html`.
+    Also told to the owner without a decision: a reload signal for Haystack (the test correction of Q231 waits for a
+    marker because the server has none).
+23. **What the module cannot express**, by U10's builder: the members listed in section 11.3; and its embedding size
+    arithmetic is tested at points well past the limits, not at the exact boundary against the native `check-config`.
+24. **The model's comment of R48 is out of date in one clause**: it says the preference is one constant of the
+    server's configuration "until accounts exist". Accounts exist since U8; correcting the comment needs a ruling of
+    the contract's owner (section 6.2). Appendix A reproduces the model as it is.
 
 Not determined:
 
 - *Answered:* the server suites run outside a flake check with the runner under the fixture's tool
   `with-service-postgres` **[repo]** (`product:blabber/README.md`, "Tests").
-- Whether the retrieval initialiser's `CREATE EXTENSION` statement is accepted for a role without superuser
-  rights when the provider has installed the extension already. Haystack runs that code in deployment under
-  the same provider, which suggests so; I did not read the statement's handling. U13 meets it.
+- *Answered:* the retrieval initialiser's `CREATE EXTENSION IF NOT EXISTS vector` needs no right when the extension
+  exists, and the provisioning creates `vector` and `pg_trgm` as the cluster's administrator, also for the owned
+  test fixture **[repo]** (`product:blabber/README.md`, "Search", "The schema").
 - What the dashboard survey says about the inner workings of Haystack's and Chronicle's web code. I read the
   server sides and the shared assets only.
 - The Darwin launcher's handling of token files: the survey names the lines, and I read the Linux launcher
   only. The server is Linux only; the client module and the extension are not.
-- Which sbt artifacts the dependencies of U8 and U13 add to the lock. The updater decides.
+- Which sbt artifacts the dependencies of U8 and U13 added to the lock was not checked for this revision;
+  `chronicle-sbt-lock` and `backend-source` passed in U8's builder's run after its merge of `main` changed the lock
+  files (`u8-final-2.md`), and the verifications of record passed since.
 - How long `scripts/verify all` takes with a fourth service. No timing exists.
 
 ## 15. Sources
 
-For this revision. On `product/blabber` at `2c444ad4`: `blabber/models/current.baboon`, `blabber/README.md`,
+For revision 3. On `product/blabber` at `83434bc5`: `blabber/models/current.baboon` and its difference from
+`2c444ad4`, `blabber/README.md` (read completely), `blabber/docs/config.example.json`, the parts of
+`blabber/contract-suite/README.md` on running and on the dashboard, the headings and the cited sections of the
+extension's README, `nix/hm/agentic-services-server*.nix`, `agentic-services-blabber-*`, `nix/hm/blabber.nix`,
+`nix/tests/blabber-*.nix`, `scripts/verify` and the aggregate `verify-blabber` of `flake.nix` (the last three through a
+reader agent's fact sheet with file and line), and `git diff --stat main...product/blabber`. On
+`product/blabber-u15` at `9f53bf47`: `blabber/web/README.md`, the cited parts of `src/shell.ts`, `src/workspace.ts`,
+the tests, and `git show --stat` of its head (through a reader agent, checked where quoted). On
+`product/blabber-u15p` at `7d5ba4c2`: `blabber/README.md` ("Web root"), `nix/tests/blabber-proxy.nix`, the module's
+`webRoot` (through a reader agent). In the orchestrator's working directory: `owner-decisions.md`,
+`contract-rulings-5.md` to `-7.md`, `units/` (the final reports of U8, U10, U5b, U15, U15-A, U15-B, the reviews of U10,
+U15 and its second round, and `u15-carried-findings.md`; the reports of U5b through a reader agent), the blocks
+"STATE AT" of `RESUME.md` from 12:06 to 14:05 UTC on 2026-11-28 and one block of 20:3x UTC on 2026-11-27, the entries
+of `STATE.md` from 19:36 UTC on 2026-11-27 to 14:05 UTC on 2026-11-28 found by searching it, and
+`land-verified.sh`. Not read for revision 3: the server's sources beyond the README, the reviews of U8, U13 and U5b
+in full, U5c's report, the build brief again.
+
+For revision 2. On `product/blabber` at `2c444ad4`: `blabber/models/current.baboon`, `blabber/README.md`,
 `blabber/contract-suite/README.md`, `nix/pkg/pi-extensions/ponygirls-blabber/README.md`, `nix/hm/blabber.nix` (its
 head and options), `blabber/docs/config.example.json`, the table definitions of
 `blabber/migrations/0001-initial.sql`, the aggregate `blabber` of `flake.nix`, and `git diff --stat
