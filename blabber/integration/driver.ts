@@ -25,9 +25,11 @@ const REASON_CHARS = 240;
 /** The driver's exit status after INT or TERM (128 + the signal's number, as a shell reports it). */
 const EXIT_INTERRUPTED = 130;
 const EXIT_TERMINATED = 143;
-/** How long a scenario that passed its limit has, once its sessions and profiles ended, to settle before the driver
- * restores the environment without it (its work is abandoned; README "Between scenarios"). */
-const ABANDON_BOUND_MS = 30_000;
+/** How long the work of a scenario that passed its limit has to settle once it is abandoned (its sessions and profiles
+ * ended, every new device, profile, command and start refused): above the longest single request of a device (60 s)
+ * and a stop's 15 s, not a start's 120 s. Work that does not settle in it leaves the environment unpromised: the rest is
+ * not run (README "Between scenarios"). */
+const ABANDON_BOUND_MS = 80_000;
 const NOT_RESTORED = "the environment could not be restored";
 
 function loadAverage(): string { return readFileSync("/proc/loadavg", "utf8").split(" ")[0]!; }
@@ -61,7 +63,7 @@ async function main(): Promise<number> {
   const results = join(runDir, "results.txt");
   const say = (line: string) => { const clean = secrets.redact(line); console.log(clean); appendFileSync(results, clean + "\n"); };
 
-  let failed = 0, ran = 0, unrestored = 0;
+  let failed = 0, ran = 0, unrestored = 0, abandonedUnsettled = false;
   const notRun: string[] = [];
   const conditional = (entry: Listed & { kind: "conditional" }) => {
     say(`not run  ${entry.scenario.name}  ${entry.scenario.notRun}`);
@@ -184,18 +186,21 @@ async function main(): Promise<number> {
       } finally {
         current = null;
         ending = scenario.name;
+        if (overran) world.abandon(scenario.name);
         await world.endScenario(journal);
         if (overran) {
-          // Its sessions and profiles ended, which ends most of what it awaited; it gets a bounded time to settle.
-          const settled = await within(work.then(() => true, () => true), ABANDON_BOUND_MS, "unsettled").catch(() => false);
-          journal.failure(settled ? "after its limit, the scenario's work settled once its sessions and profiles ended"
-            : `after its limit, the scenario's work did not settle within ${ABANDON_BOUND_MS / 1000} s of the end of its sessions and profiles: abandoned`);
+          // Abandoned: its sessions and profiles ended and nothing new of it is admitted; it gets a bounded time to settle.
+          abandonedUnsettled = !await within(work.then(() => true, () => true), ABANDON_BOUND_MS, "unsettled").catch(() => false);
+          journal.failure(abandonedUnsettled ? `after its limit, the scenario's work did not settle within ${ABANDON_BOUND_MS / 1000} s of its abandonment`
+            : "after its limit, the scenario's work settled once it was abandoned");
+          if (!abandonedUnsettled) world.resume();
         }
         ending = null;
       }
       // The environment the next scenario is promised: restored, or the rest is not run.
       if (interrupted !== null || !chosen.slice(position + 1).some((next) => next.kind === "scenario")) continue;
       try {
+        if (abandonedUnsettled) throw new Error(`the work of ${scenario.name} did not settle after its limit`);
         const done = await stack.restore();
         if (done.length > 0) journal.step(`environment restored after the scenario: ${done.join("; ")}`);
       } catch (error) {
