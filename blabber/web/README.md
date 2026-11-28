@@ -79,39 +79,51 @@ outlook line, read marks). Moderation and the administrator's views (U17) and se
 - "Reload to update" is shown on every signed-in route once the server no longer serves the page's version.
 - An answer that is not the contract's DTO (`invalid-response`) is shown as an answer with an error ("The server answered
   with an error"), not as a lost connection; for the identity read at load too; for a send it is "Not confirmed".
-- **Two authorities (P1).** What the page shows belongs to the read authority (credential, role, switch, a room's
-  access). The person's acts (join, leave, say, the read mark, drafts, frozen sends, the Join dialog) belong to the actor:
-  they end, synchronously and for good, only when the workspace ends (another account, sign-out, a credential that ended,
-  `409 actor-mismatch`), and with their room when the room leaves the page (its access lost: `not-found`, or no longer
-  listed). A `rooms` frame, a demotion, the switch and the loss of another room end none of them. An act's answer only
+- **Two authorities (P1 as amended).** What the page shows belongs to the read authority (credential, role, switch, a
+  room's access). The person's acts (join, leave, say, the read mark, drafts, frozen sends, the Join dialog) belong to the
+  actor, the account: they end, synchronously and for good, when the page is confirmed signed out or another account is
+  confirmed or announced (`401`, `409 actor-mismatch`, another user's notice); a new credential of the same account keeps
+  them (`Workspace.replaceCredential`: what was read goes and is read again). They also end with their room when the room
+  leaves the page: the workspace remembers every room this actor had access to (a list entry or data, under any read
+  epoch), and a fresh room list without it, a `not-found` or a loss under the epoch takes the room's acts and its Join
+  dialog with it, so that no old Retry posts into a later room of the same id; a Join for a room never listed is not
+  affected. A `rooms` frame, a demotion, the switch and the loss of another room end none of them. An act's answer only
   settles the act; what it changes in the page is read again under the read authority of that moment, and only for the
-  room the page shows.
+  room the page shows. A socket's `4401` still ends the workspace (and its acts) as in U15.
+- **The notice between tabs (P9).** A tab announces on `blabber.identity` what an identification of its own established
+  (`{kind:"identity", userId, tokenId}` or `{kind:"signed-out"}`; no secret, no name, no role) after its first definitive
+  identification since the load and after one the account module's `account:changed` caused, never after one a notice
+  caused. A receiving tab with a confirmed identity ignores a notice of its own user and credential (nothing cleared or
+  read), keeps its acts and reads again for its own user with another credential, and discards everything at once for
+  another user, "signed out" or a notice it cannot read; a tab without a confirmed identity identifies.
 - **One act of sending is one frozen object** (`FrozenSend` in `src/participation.ts`): when the person presses Send, the
   draft's recipients, text and reply link and a `requestId` made then are frozen together; every attempt (the first and
   each Retry) is built from that object alone, so no re-render, room change, reconnect or retry sends other recipients,
   and the server's replay rule (R15) makes it one message, also after an archive or a removal.
 - **Settling it (P3, R54).** Each attempt has a deadline of 15 s on the page's clock (`WORKSPACE_TIMING.attemptMs`),
   after which the act is "Not confirmed" with the same frozen request. A success of any attempt settles it as stored. A
-  refusal settles it as not stored only when it answers the latest attempt and, after an uncertain attempt, only when the
-  server judges it after looking the `requestId` up: a reason the contract defines for `say` (`duplicate-body`,
-  `room-archived`, `sequence-exhausted`, `recipient-not-active`, `reply-audience`; the order is the server's, R54 in the
-  model's comment of `PostRequest`). Any other refusal of a retry (`rate-limited`, `forbidden`, `invalid` without a
-  reason, `version-mismatch`) leaves it "Not confirmed" and names the refusal. No answer, an answer of the wrong shape and
-  `unavailable` are "Not confirmed" with Retry and Copy text; closing the tab then asks first. A refusal that settles the
-  act puts the message back into the composer only if the composer is unchanged since that send cleared it (text,
-  recipients, reply link); otherwise it stays in the timeline as "Not sent" and the new draft is untouched.
+  refusal of the first attempt is definite: it puts the message back into the composer only if the composer's revision is
+  still the one that send left (every edit and every send makes a new one), otherwise the card stays as "Not sent". An
+  act that ever had an uncertain attempt is never put back automatically (P3 as amended): a refusal of its latest attempt
+  that the server judges after looking the `requestId` up (a reason the contract defines for `say`: `duplicate-body`,
+  `room-archived`, `sequence-exhausted`, `recipient-not-active`, `reply-audience`; R54 in the model's comment of
+  `PostRequest`) shows the card as "Not sent" with the reason and keeps Retry with the same `requestId`; any other
+  refusal of a retry leaves it "Not confirmed" and names the refusal; a late success of any attempt settles the card as
+  sent; "Put back into the composer" (into an empty composer) and Dismiss are the person's explicit actions. No answer,
+  an answer of the wrong shape and `unavailable` are "Not confirmed" with Retry and Copy text; closing the tab then asks.
 - **A direct draft is never a room draft by subtraction (P2).** Removing the last recipient, or clearing a direct reply
   with nobody preset, leaves a direct draft without a recipient; Send waits until the person picks an active recipient or
   presses "Choose the room".
 - **Pacing (P5).** One `Retry-After` deadline per route, the latest outstanding one; `rate-limited` on every route and
   `unavailable` on the person's acts (join, leave, say, read mark). Nothing of that route is sent before it, Retry
-  included (it shows the wait); a read mark that became due during the pause is sent when it ends.
+  included (it shows the wait); a read mark paced by `429` or `503` stays wanted and is sent when the pause ends and its
+  row is still displayed, also after the tab was hidden meanwhile.
 - **The read mark (P6, P7)** moves to the highest sequence below which every message the server returned above the mark
   had its row in the viewport of a visible tab of a joined room (the log's `data-displayed-through`); a message hidden by
   "Direct only" was not displayed, so the mark stops before it. One request per room at a time, forward only; a refused
   mark is not asked again for what it covered; the page reads the room list after it (other tabs learn it from theirs).
   After Leave succeeded the page sends no message and no read mark there until a room list read started after the leave
-  says otherwise; frozen sends stay replayable.
+  says otherwise (never a Join's answer); frozen sends stay replayable.
 - A `forbidden` to an ordinary act is a refusal of that act, shown with the server's message, and makes the page read its
   identity and rooms again (P8).
 - Drafts live in the tab's memory per account and room (kept when the page shows another room); nothing of
