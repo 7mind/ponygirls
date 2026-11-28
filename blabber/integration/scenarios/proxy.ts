@@ -6,8 +6,11 @@
  * "Every file of the page" is read as: every file Chromium loads for the page, signed out and signed in (the shell, the
  * account module and its pages, the design system), and in addition every file of the packaged web root requested
  * through the proxy; for each, the four headers through the proxy are exactly those the backend sends for the same
- * request (compared with a request straight to the backend), and they are the page's values. "Reaches no backend": the
- * server's request log has no line for a 421 request (a sentinel request after them is logged, and is the only line).
+ * request (compared with a request straight to the backend), and they are the page's values; every response Chromium
+ * received is checked, not one per path. "Reaches no backend": on the backend's side, the capture of its port shows no
+ * connection opened and no byte sent to it while the foreign requests are answered, and a known-good request after them
+ * (the positive control) opens exactly one connection there (the rendered proxy keeps no upstream connection open); the
+ * server's request log has no line for a 421 request (the control is the only line).
  */
 import assert from "node:assert/strict";
 import type { Response as PageResponse } from "playwright-core";
@@ -22,6 +25,8 @@ const POLICY = "default-src 'self'; script-src 'self'; style-src 'self'; connect
 const PAGE_HEADERS: ReadonlyArray<[string, string]> = [["Content-Security-Policy", POLICY], ["X-Content-Type-Options", "nosniff"],
   ["X-Frame-Options", "DENY"], ["Referrer-Policy", "no-referrer"]];
 const LOG_BOUND_MS = 10_000;
+/** How long the control request's connection may take to appear in the capture of the backend's port. */
+const CAPTURE_BOUND_MS = 10_000;
 
 /** The proxy's answer for `path` against the backend's own: each page header once, as the backend sent it. */
 async function sameAsBackend(world: World, path: string, proxied: Array<[string, string]>, status: number): Promise<void> {
@@ -45,12 +50,12 @@ async function loggedAfter(world: World, before: number, route: string): Promise
 }
 
 async function run(world: World, journal: Journal): Promise<void> {
-  const files = new Map<string, { status: number; headers: Array<[string, string]> }>();
+  const files: Array<{ path: string; status: number; headers: Array<[string, string]> }> = [];
   const recording: Array<Promise<void>> = [];
   const record = async (response: PageResponse) => {
     const url = new URL(response.url());
     if (url.origin !== world.origin || url.pathname.startsWith("/api/")) return;
-    files.set(url.pathname, { status: response.status(), headers: (await response.headersArray()).map(({ name, value }) => [name, value]) });
+    files.push({ path: url.pathname, status: response.status(), headers: (await response.headersArray()).map(({ name, value }) => [name, value]) });
   };
 
   journal.step("the page signed out, in Chromium, through the proxy");
@@ -78,12 +83,12 @@ async function run(world: World, journal: Journal): Promise<void> {
   await Promise.all(recording);
   await world.endScenario();
 
-  assert.ok(files.size > 0, "Chromium loaded files of the page");
-  journal.check(`files Chromium loaded: ${[...files.keys()].sort().join(", ")}`);
-  for (const [path, { status, headers }] of files) {
+  assert.ok(files.length > 0, "Chromium loaded files of the page");
+  journal.check(`${files.length} responses of files Chromium loaded: ${[...new Set(files.map((file) => file.path))].sort().join(", ")}`);
+  for (const [index, { path, status, headers }] of files.entries()) {
     assert.ok(status === 200 || status === 304, `${path}: loaded (${status})`);
     for (const [name, value] of PAGE_HEADERS) {
-      assert.deepEqual(headers.filter(([key]) => key.toLowerCase() === name.toLowerCase()).map(([, v]) => v), [value], `${path}: ${name} in Chromium`);
+      assert.deepEqual(headers.filter(([key]) => key.toLowerCase() === name.toLowerCase()).map(([, v]) => v), [value], `${path} (response ${index + 1}): ${name} in Chromium`);
     }
     await sameAsBackend(world, path, headers, 200);
   }
@@ -101,24 +106,46 @@ async function run(world: World, journal: Journal): Promise<void> {
   await sameAsBackend(world, "/no-such-file.js", missing.headers, 404);
   journal.check(`${all.length} files of the web root and a missing one carry the four headers as the backend sends them`);
 
-  journal.step("foreign Host values: 421 from the proxy, nothing reaches the backend");
-  const foreign = ["elsewhere.example", `127.0.0.1:${world.env.ports.listener}`, `localhost:${world.env.ports.listener + 1}`,
-    `sub.localhost:${world.env.ports.listener}`, `localhost.example:${world.env.ports.listener}`, "localhost:80"];
+  journal.step("foreign Host values: 421 from the proxy, nothing reaches the backend (its port's capture, its log)");
+  const backend = world.env.ports.backend;
   const before = world.env.requests.length;
-  for (const value of foreign) {
-    for (const path of ["/", "/index.html", "/api/versions", "/api/account/v1/policy"]) {
-      const answer = await raw(world.env.ports.listener, "GET", path, { Host: value }, null);
-      assert.equal(answer.status, 421, `Host ${value} ${path}: 421`);
+  const watch = world.capture.watch(backend);
+  try {
+    const foreignFrom = Date.now();
+    const foreign = ["elsewhere.example", `127.0.0.1:${world.env.ports.listener}`, `localhost:${world.env.ports.listener + 1}`,
+      `sub.localhost:${world.env.ports.listener}`, `localhost.example:${world.env.ports.listener}`, "localhost:80"];
+    for (const value of foreign) {
+      for (const path of ["/", "/index.html", "/api/versions", "/api/account/v1/policy"]) {
+        const answer = await raw(world.env.ports.listener, "GET", path, { Host: value }, null);
+        assert.equal(answer.status, 421, `Host ${value} ${path}: 421`);
+      }
     }
-  }
-  const page = (await world.tab()).page;
-  const response = await page.goto(`http://127.0.0.1:${world.env.ports.listener}/`);
-  assert.equal(response?.status(), 421, "Chromium at the listener's address as Host: 421");
-  const sentinel = await raw(world.env.ports.listener, "GET", "/api/versions", { Host: host }, null);
-  assert.equal(sentinel.status, 200, "the sentinel request is admitted");
+    const page = (await world.tab()).page;
+    const response = await page.goto(`http://127.0.0.1:${world.env.ports.listener}/`);
+    assert.equal(response?.status(), 421, "Chromium at the listener's address as Host: 421");
+    const controlFrom = Date.now();
+    const sentinel = await raw(world.env.ports.listener, "GET", "/api/versions", { Host: host }, null);
+    assert.equal(sentinel.status, 200, "the control request is admitted");
+    const deadline = Date.now() + CAPTURE_BOUND_MS;
+    while (!watch.segments().some((segment) => segment.at >= controlFrom && segment.syn)) {
+      if (Date.now() > deadline) throw new assert.AssertionError({ message: "the control request's connection to the backend's port was not captured" });
+      await new Promise((resolve) => setTimeout(resolve, 50));
+    }
+    // A connection opened or a byte sent; a pure acknowledgement or close of an earlier connection (the driver's own
+    // keep-alive connections of the comparisons above) is neither.
+    const segments = watch.segments().filter((segment) => segment.syn || segment.length > 0);
+    const during = segments.filter((segment) => segment.at >= foreignFrom && segment.at < controlFrom);
+    assert.equal(during.length, 0, `no segment toward the backend's port while the foreign requests were answered (${during.filter((segment) => segment.syn).length} connections, ${during.length} segments)`);
+    const control = segments.filter((segment) => segment.at >= controlFrom);
+    const opened = new Set(control.filter((segment) => segment.syn).map((segment) => segment.sourcePort));
+    assert.equal(opened.size, 1, `the control opened one connection to the backend's port (${opened.size})`);
+    assert.ok(control.every((segment) => opened.has(segment.sourcePort)), "every segment toward the backend's port after the control is on its connection");
+    assert.ok(control.some((segment) => segment.length > 0), "the control's request reached the backend's port");
+    journal.check(`${foreign.length * 4 + 1} requests with a foreign Host: 421, no connection to the backend's port and no byte sent there; the control: one connection there`);
+  } finally { watch.stop(); }
   const lines = await loggedAfter(world, before, "versions");
-  assert.equal(lines, 1, `the server logged only the sentinel after the foreign requests (${lines} lines)`);
-  journal.check(`${foreign.length * 4 + 1} requests with a foreign Host: 421, none in the server's log`);
+  assert.equal(lines, 1, `the server logged only the control after the foreign requests (${lines} lines)`);
+  journal.check("none of them in the server's log; the control is its only line");
 }
 
 export const pageThroughProxy: Scenario = {

@@ -10,6 +10,7 @@ import { pbkdf2Sync, randomBytes } from "node:crypto";
 import { appendFileSync, mkdirSync, readFileSync, writeFileSync, rmSync, readdirSync, statSync } from "node:fs";
 import { connect, createServer } from "node:net";
 import { join } from "node:path";
+import { within } from "./deadline.ts";
 import { type Secrets } from "./secrets.ts";
 
 /** How long a start may take before the run fails (a deadline, never a wait). */
@@ -87,7 +88,7 @@ class Owned {
   async stop(): Promise<void> {
     if (!this.done) {
       process.kill(this.child.pid!, "SIGTERM");
-      const ended = await Promise.race([this.exited.then(() => true), new Promise<boolean>((resolve) => setTimeout(() => resolve(false), STOP_DEADLINE_MS))]);
+      const ended = await within(this.exited, STOP_DEADLINE_MS, "TERM").then(() => true, () => false);
       if (!ended) { process.kill(this.child.pid!, "SIGKILL"); await this.exited; }
     }
     rmSync(join(this.pidDir, this.name), { force: true });
@@ -223,9 +224,14 @@ export class Environment {
     child.stderr!.on("data", (chunk: Buffer) => appendFileSync(log, chunk));
     this.server = new Owned("server", child, this.pidDir);
     const owned = this.server;
-    const deadline = new Promise<never>((_, reject) => setTimeout(() => reject(new Error("serve: no ready line within its deadline (logs/server.log)")), START_DEADLINE_MS));
+    let wake: (() => void) | null = null;
+    const readied = new Promise<void>((resolve) => { if (ready) resolve(); else { wake = resolve; this.readyWaiters.push(resolve); } });
     const ended = owned.exited.then((code) => { if (!ready) throw new Error(`serve ended before it was ready (exit ${code}; logs/server.log)`); });
-    await Promise.race([new Promise<void>((resolve) => { if (ready) resolve(); else this.readyWaiters.push(resolve); }), deadline, ended.then(() => new Promise<never>(() => undefined))]);
+    try {
+      await within(Promise.race([readied, ended.then(() => new Promise<never>(() => undefined))]), START_DEADLINE_MS, "serve: no ready line within its deadline (logs/server.log)");
+    } finally {
+      this.readyWaiters = this.readyWaiters.filter((waiter) => waiter !== wake);
+    }
   }
 
   /** Stops `serve` as the unit's stop would (TERM to its process), and waits for its exit. */

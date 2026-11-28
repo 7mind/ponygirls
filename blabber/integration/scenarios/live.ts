@@ -9,13 +9,16 @@
  * the backend's port and reaches the browser through the proxy, the browser's pong (masked) carries the ping's payload
  * and reaches the server, and the server's third ping proves the
  * second pong was taken (the server sends a ping only when the previous one is answered,
- * and closes the socket with 1001 otherwise: `LiveHub.heartbeat`). Real time: the server's 30 s heartbeat is the subject,
- * which the run does not control. The sign-out is the page's menu; the close is the server's close frame with 4401 on
- * that connection, and Chromium's socket closes.
+ * and closes the socket with 1001 otherwise: `LiveHub.heartbeat`). The cadence: the two intervals between the first
+ * three pings, from the capture's timestamps, each between `CADENCE_LOWER_MS` and `CADENCE_UPPER_MS` around the
+ * server's 30 s (it sleeps its heartbeat, checks the session, then pings). Real time: the server's 30 s heartbeat is the
+ * subject, which the run does not control. The sign-out is the page's menu; the close is the browser's own `CloseEvent`
+ * of that socket (recorded by the page, a wrapper of `WebSocket` installed before the page's scripts) with code 4401,
+ * and the server's close frame with 4401 on that connection.
  */
 import assert from "node:assert/strict";
 import { JoinRequest } from "@ponygirls/blabber-api/blabber/api/JoinRequest.js";
-import type { WebSocket } from "playwright-core";
+import type { Page, WebSocket } from "playwright-core";
 import { closeCode, OPCODE, type ControlFrame } from "../lib/capture.ts";
 import { loginCard, signInThroughPage, signOutThroughPage, userButton } from "../lib/browser.ts";
 import type { Journal } from "../lib/journal.ts";
@@ -25,11 +28,32 @@ import type { Scenario, World } from "../lib/world.ts";
 const HEARTBEAT_MS = 30_000;
 /** Pings to observe: the third shows that the second was answered. */
 const PINGS = 3;
-/** Beyond the third ping's due time, what a scheduling delay may add before the scenario fails. */
-const HEARTBEAT_SLACK_MS = 15_000;
+/** The interval between two pings the scenario accepts: the server's sleep is the lower end (less a millisecond's
+ * rounding of the capture's clock), its session check and scheduling under load the upper. */
+const CADENCE_LOWER_MS = HEARTBEAT_MS - 1;
+const CADENCE_UPPER_MS = HEARTBEAT_MS + 5_000;
+/** Beyond the third ping's latest due time, what the capture's delivery may add before the scenario fails. */
+const HEARTBEAT_SLACK_MS = 5_000;
 const CLOSE_BOUND_MS = 15_000;
 const POLL_MS = 500;
 const never = new AbortController().signal;
+
+/** Installed before the page's scripts: every `WebSocket` the page opens records its `CloseEvent` (code, cleanliness)
+ * in `window.integrationCloses`, by the order the sockets were opened. */
+function recordCloses(): void {
+  const Native = window.WebSocket;
+  const closes: Array<{ socket: number; code: number; clean: boolean }> = [];
+  let opened = 0;
+  Object.assign(window, { integrationCloses: closes });
+  window.WebSocket = class extends Native {
+    constructor(url: string | URL, protocols?: string | string[]) {
+      super(url, protocols);
+      const socket = opened++;
+      this.addEventListener("close", (event) => closes.push({ socket, code: event.code, clean: event.wasClean }));
+    }
+  };
+}
+const closesOf = (page: Page) => page.evaluate(() => (window as unknown as { integrationCloses: Array<{ socket: number; code: number; clean: boolean }> }).integrationCloses);
 
 /** The browser connections to the proxy's listener that received a server ping after `since`, by the browser's port:
  * every control frame on each (the server's unmasked, passed on by the proxy; the browser's masked). */
@@ -55,7 +79,8 @@ async function run(world: World, journal: Journal): Promise<void> {
   await helper.person().join(new JoinRequest(room, "", undefined), never);
 
   journal.step("alice signs in through the page and opens a room");
-  const { page } = await world.tab();
+  const { page, context } = await world.tab();
+  await context.addInitScript(recordCloses);
   let tokenId: string | null = null;
   page.on("response", (response) => {
     if (new URL(response.url()).pathname === "/api/v1/whoami" && response.status() === 200) {
@@ -87,7 +112,7 @@ async function run(world: World, journal: Journal): Promise<void> {
 
   journal.step(`waiting for ${PINGS} heartbeats of the server (real time, ${HEARTBEAT_MS / 1000} s each)`);
   const listener = world.env.ports.listener;
-  const deadline = opened + PINGS * HEARTBEAT_MS + HEARTBEAT_SLACK_MS;
+  const deadline = opened + PINGS * CADENCE_UPPER_MS + HEARTBEAT_SLACK_MS;
   let connection: number | null = null;
   let frames: ControlFrame[] = [];
   const pingsOf = (list: ControlFrame[]) => list.filter((frame) => frame.sourcePort === listener && !frame.masked && frame.opcode === OPCODE.ping);
@@ -115,8 +140,12 @@ async function run(world: World, journal: Journal): Promise<void> {
   }
   assert.equal(frames.filter((frame) => frame.opcode === OPCODE.close).length, 0, "no close on the connection");
   assert.equal(closed.length, 0, "the page's socket is still open after the heartbeats");
-  const gaps = pings.slice(1).map((ping, index) => ((ping.at - pings[index]!.at) / 1000).toFixed(1));
-  journal.check(`${pings.length} server pings ${gaps.join(" s, ")} s apart reached the browser; it answered the first ${PINGS - 1}, each pong reached the server, which then pinged again; socket open ${((Date.now() - opened) / 1000).toFixed(0)} s`);
+  const gaps = pings.slice(1, PINGS).map((ping, index) => ping.at - pings[index]!.at);
+  for (const [index, gap] of gaps.entries()) {
+    assert.ok(gap >= CADENCE_LOWER_MS && gap <= CADENCE_UPPER_MS,
+      `interval ${index + 1} between the server's pings is ${(gap / 1000).toFixed(3)} s, outside [${CADENCE_LOWER_MS / 1000}, ${CADENCE_UPPER_MS / 1000}] s`);
+  }
+  journal.check(`${pings.length} server pings ${gaps.map((gap) => (gap / 1000).toFixed(3)).join(" s, ")} s apart (each within [${CADENCE_LOWER_MS / 1000}, ${CADENCE_UPPER_MS / 1000}] s) reached the browser; it answered the first ${PINGS - 1}, each pong reached the server, which then pinged again; socket open ${((Date.now() - opened) / 1000).toFixed(0)} s`);
 
   journal.step("sign-out through the page's menu");
   const signOut = Date.now();
@@ -128,14 +157,17 @@ async function run(world: World, journal: Journal): Promise<void> {
   for (;;) {
     after = world.capture.frames().filter((frame) => frame.at >= signOut && (frame.sourcePort === connection || frame.destinationPort === connection));
     close = after.find((frame) => frame.sourcePort === listener && !frame.masked && frame.opcode === OPCODE.close);
-    if (close !== undefined && closedCount() === 1) break;
-    if (Date.now() > closeDeadline) throw new assert.AssertionError({ message: `expected the server's close frame and the page's socket closed after the sign-out (close frame ${close !== undefined}, closed ${closedCount()})` });
+    const pageClosed = (await closesOf(page)).some((entry) => entry.socket === 0);
+    if (close !== undefined && closedCount() === 1 && pageClosed) break;
+    if (Date.now() > closeDeadline) throw new assert.AssertionError({ message: `expected the server's close frame and the page's socket closed after the sign-out (close frame ${close !== undefined}, closed ${closedCount()}, CloseEvent ${pageClosed})` });
     await new Promise((resolve) => setTimeout(resolve, POLL_MS));
   }
   const fromBrowser = after.find((frame) => frame.destinationPort === listener && frame.masked && frame.opcode === OPCODE.close);
   journal.observation(`the first close frame on the connection came from ${fromBrowser !== undefined && fromBrowser.at < close.at ? "the browser" : "the server"}${fromBrowser === undefined ? "" : `; the browser's close code ${closeCode(fromBrowser)}`}`);
+  const event = (await closesOf(page)).find((entry) => entry.socket === 0)!;
+  assert.equal(event.code, 4401, `the browser's CloseEvent of the page's socket reports 4401 (${event.code})`);
   assert.equal(closeCode(close), 4401, `the server closed the socket with 4401 (${closeCode(close)})`);
-  journal.check("the server's close frame 4401 reached the page; the page's socket closed; the page shows sign-in");
+  journal.check(`the server's close frame 4401 reached the page; the page's socket's CloseEvent reports 4401 (clean ${event.clean}); the page shows sign-in`);
 }
 
 export const liveSocket: Scenario = {

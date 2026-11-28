@@ -15,8 +15,7 @@ util=$(dirname "$(field unshare)")
 
 "$(field ip)" link set lo up
 "$util/mount" -t tmpfs -o mode=1777 tmpfs /tmp
-mkdir -p "$run/logs" "$run/home" "$run/runtime" "$run/journals"
-chmod 0700 "$run/home" "$run/runtime"
+mkdir -p "$run/logs" "$run/journals"
 
 # Every TCP segment on the namespace's loopback, into a FIFO the driver reads (lib/capture.ts): the driver keeps only the
 # live sockets' frames and discards every other stream unread. tcpdump starts writing once the driver opens the FIFO.
@@ -28,6 +27,7 @@ status=0
 "$util/unshare" --user --map-user="$uid" --map-group="$gid" -- /usr/bin/env -i \
   HOME="$run/home" XDG_CONFIG_HOME="$run/home/.config" XDG_CACHE_HOME="$run/home/.cache" XDG_STATE_HOME="$run/home/.local/state" \
   XDG_DATA_HOME="$run/home/.local/share" XDG_RUNTIME_DIR="$run/runtime" TMPDIR=/tmp \
+  NIX_REMOTE=daemon NIX_USER_CONF_FILES="$run/home/nix-user.conf" \
   PATH="$(dirname "$(field node)"):$(dirname "$python"):$(dirname "$nix"):/usr/bin:/bin" \
   PG_BIN="$(field postgres PG_BIN)" PG_HBA="$(field postgres PG_HBA)" PG_POLICY="$(field postgres PG_POLICY)" \
   PG_PROVIDER="$(field postgres PG_PROVIDER)" PG_CONFIGURATION="$(field postgres PG_CONFIGURATION)" \
