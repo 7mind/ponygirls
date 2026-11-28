@@ -1278,7 +1278,8 @@ heartbeat after the open with an 8-byte payload.
 - **Loss of access in the browser.** On `rooms` the page reads `whoami` and `rooms` again. A room that is no
   longer in the list is dropped from the page with everything cached for it: timeline, roster, drafts shown
   for it. The same happens when a read of an open room answers `not-found` or `403`. On 4401 or a `401`
-  everything is dropped.
+  everything is dropped. The dashboard's rule 9.13 refines this: a `rooms` frame purges privileged data only, and an
+  ordinary `403` ends the workspace.
 - **Resynchronisation by cursor.** The browser keeps, per open room, the highest sequence it has applied. On a
   `room` hint with a higher head, on reconnect, on return to a hidden tab, and on a timer, it calls `history`
   with `after` and repeats until `next` equals `head` (section 7.3). Messages are keyed by room and sequence,
@@ -1711,7 +1712,7 @@ not that results are good. The plan follows that line.
 | No private indexed content to external models without authorisation | The corpus is synthetic. Live-provider runs send only it. No message of the pilot or of the owner's instance is used for evaluation unless the owner authorises that explicitly. |
 | Reproduce a failure before changing ranking | This step changes no ranking. It ships the shared ranking as it is. |
 | Ground truth separate from the task; same corpus, configuration and metrics for baseline and candidate; held-out cases | U14 declares the metrics (recall at 10, mean reciprocal rank) and keeps a held-out part of the corpus. Its output is a baseline of lexical against hybrid, not a tuning. |
-| Scripted runs establish workflow only | The verify target contains the scripted-provider cases (projection, worker, visibility, the fallback notice). The baseline with a live provider is an on-demand run, reported separately and never as part of verify. It runs once before the final landing (U20 names its report). |
+| Scripted runs establish workflow only | The verify target contains the scripted-provider cases (projection, worker, visibility, the fallback notice). The baseline with a live provider is an on-demand run, reported separately and never as part of verify. Revision 2 had it run once before the final landing, with U20 naming its report; whether that stands is open (U14, section 13.3). |
 | No test whose subject is test tooling; no skipped case; the timing rule | Worker lease and poll interval are constructor parameters; a separate case asserts the production values. |
 
 No claim about the quality of Blabber's search is made by this step.
@@ -1978,7 +1979,7 @@ account that is signed in now, with a notice "You are now signed in as bob".
 
 - The page holds one socket. Frames are hints (section 7.2): on a `room` hint for the open room the page reads
   forward from its cursor; for another room it reads the room list again; on `rooms` it reads its identity and
-  the list again.
+  the list again, and purges privileged data first (rule 9.13.7).
 - A connection that passed its heartbeat proves that the socket works, not that the timeline is current. After
   every reconnect, after the tab was hidden, and every 60 s, the page reads forward from its cursor and reads
   the roster again. Presence ages without any message being posted, so the roster is also read every 20 s
