@@ -556,6 +556,17 @@ class BrowserWebSocketTest extends munit.FunSuite {
   }
 
   private final case class CaptureCounts(active: Int,byCredential: Map[String,Int],maximum: Int,maximumForCredential: Int)
+  // A socket checks its caller on each control worker and on its one outgoing stream, which delivers a Start's reply by
+  // reading the run (a fresh caller check) under a process-wide permit while the workers take further Starts.
+  private val ReplyDeliveriesPerSocket=1
+  private val SocketCallerChecks=BrowserControlAdmission.socketWorkers+ReplyDeliveriesPerSocket
+  private final case class HeldChecks(active: Int,maximum: Int,entered: Int)
+  private def receiveUntil(socket: Socket,fence: UUID): IO[Vector[ServerEnvelope]] =
+    socket.receive.flatMap(reply => if(reply.requestId==fence) IO.pure(Vector.empty) else receiveUntil(socket,fence).map(reply +: _))
+  private def queueFull(reply: ServerEnvelope): Boolean = reply.result match {
+    case Result.Error(failure) => failure.code=="unavailable" && failure.message=="socket operation queue is full"
+    case _ => false
+  }
 
   test("BG GoodCommunication: control flooding is bounded by two workers per socket and four permits process-wide") {
     (for {
@@ -584,7 +595,7 @@ class BrowserWebSocketTest extends munit.FunSuite {
               List.fill(16)(UUID.randomUUID()).traverse_(run => socket.send(Operation.StartMcpTest(catalog.instanceId,run,"bounded flooded start"),UUID.randomUUID()))
             }
             saturated <- McpTestFixtures.await(counts.get)(_.active==BrowserControlAdmission.maximumConcurrent)
-            _ <- IO { assertEquals(saturated.maximum,4); assertEquals(saturated.maximumForCredential,2) }
+            _ <- IO { assertEquals(saturated.maximum,4); assertEquals(saturated.maximumForCredential,BrowserControlAdmission.socketWorkers) }
             rejection <- sockets.head.receive
             _ <- IO(assertEquals(rejection.result.asInstanceOf[Result.Error].failure.code,"unavailable"))
             before <- model.requests.get
@@ -592,8 +603,60 @@ class BrowserWebSocketTest extends munit.FunSuite {
             _ <- release.complete(())
             _ <- McpTestFixtures.await(model.requests.get)(_.size==1)
             after <- counts.get
-            _ <- IO { assertEquals(after.maximum,4); assertEquals(after.maximumForCredential,2) }
+            // Once released, a socket's two workers take further Starts while its reply delivery checks the caller too.
+            _ <- IO { assertEquals(after.maximum,4); assert(after.maximumForCredential<=SocketCallerChecks,s"a socket overlapped ${after.maximumForCredential} caller checks, more than its workers plus one reply delivery") }
           } yield ()).guarantee(release.complete(()).void)
+        }
+      }}
+    } yield ()).unsafeRunSync()
+  }
+
+  test("BG GoodCommunication: one socket overlaps exactly its workers plus one reply delivery in caller checks") {
+    // Caller checks are held by entry: the first Start's passes and the run is admitted; the second Start's is held; the
+    // third check is that run's reply delivery, held; the freed worker takes the third Start, held; the fourth Start
+    // waits in the socket's control queue. Both workers and the outgoing stream are then held, so no other check can
+    // start. The queue proves it: of socketQueueCapacity further Starts all but one fit, which a further worker taking
+    // the fourth Start would change. A Ping, answered in order after them, shows they were all received.
+    val workers=BrowserControlAdmission.socketWorkers
+    (for {
+      first <- Deferred[IO,Unit]; delivery <- Deferred[IO,Unit]; rest <- Deferred[IO,Unit]
+      block <- Ref.of[IO,Boolean](false)
+      held <- Ref.of[IO,HeldChecks](HeldChecks(0,0,0))
+      tools <- McpTestFixtures.ordinaryTools
+      model <- McpTestFixtures.model(_ => IO.never)
+      wrap=(delegate: RunAuthorization) => new RunAuthorization {
+        def verify(authority: RunAuthority): IO[Identity] = delegate.verify(authority)
+        def capture(identity: Identity): IO[RunAuthority] = block.get.flatMap { blocked =>
+          if(!blocked) delegate.capture(identity)
+          else Resource.make(held.modify { h => val next=h.copy(active=h.active+1,maximum=h.maximum.max(h.active+1),entered=h.entered+1); next -> next.entered })(_ => held.update(h => h.copy(active=h.active-1)))
+            .use(entry => (if(entry==1) first.get else if(entry==workers+ReplyDeliveriesPerSocket) delivery.get else rest.get) *> delegate.capture(identity))
+        }
+      }
+      _ <- fixture(immediateEmbedder,model,tools,wrap).use { f => server(f).use { url =>
+        Resource.eval(IO.blocking(f.auth.login(LoginRequest("a","synthetic"))._2)).flatMap(secret => socket(url,f.config,secret)).use { socket =>
+          (for {
+            _ <- socket.request(Operation.Hello(List("1.9.0")))
+            catalog <- socket.request(Operation.McpTestTools()).map(_.asInstanceOf[Result.McpTestTools].result)
+            start=IO.defer(socket.send(Operation.StartMcpTest(catalog.instanceId,UUID.randomUUID(),"held start"),UUID.randomUUID()))
+            _ <- block.set(true)
+            _ <- start *> start
+            _ <- McpTestFixtures.await(held.get)(_.entered==workers)
+            _ <- first.complete(())
+            _ <- McpTestFixtures.await(held.get)(_.entered==workers+ReplyDeliveriesPerSocket)
+            _ <- start *> start
+            at <- McpTestFixtures.await(held.get)(_.entered==workers+ReplyDeliveriesPerSocket+1)
+            _ <- IO { assertEquals(at.active,SocketCallerChecks); assertEquals(at.maximum,SocketCallerChecks) }
+            _ <- List.fill(BrowserControlAdmission.socketQueueCapacity)(start).sequence_
+            fence <- IO(UUID.randomUUID())
+            _ <- socket.send(Operation.Ping("queue-fence"),fence)
+            _ <- delivery.complete(())
+            beforeFence <- receiveUntil(socket,fence)
+            _ <- IO(assertEquals(beforeFence.count(queueFull),1))
+            _ <- rest.complete(())
+            _ <- socket.receive.replicateA_(4+BrowserControlAdmission.socketQueueCapacity-beforeFence.size)
+            last <- held.get
+            _ <- IO(assertEquals(last.maximum,SocketCallerChecks))
+          } yield ()).guarantee(first.complete(()).void *> delivery.complete(()).void *> rest.complete(()).void)
         }
       }}
     } yield ()).unsafeRunSync()

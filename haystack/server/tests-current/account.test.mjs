@@ -90,14 +90,15 @@ it('disabled and removed account credentials are durably invalidated rather than
 
 it('password replacement invalidates existing sessions and unavailable config is not reported as bad credentials',async()=>{
  const cookie=pair(await f.login({},'replaced'));const file=f.config.auth.users.find(user=>user.id==='replaced').passwordHashFile;const original=await readFile(file);
- await writeFile(file,'invalid-synthetic-hash');await sleep(250);
+ // A hash file is read by the reload that loads the configuration written after it: each save waits for that reload.
+ await writeFile(file,'invalid-synthetic-hash');await f.saveRefused();
  const unavailable=await account(f,cookie);await fault(unavailable,503,'unavailable');assert.equal(unavailable.headers.get('set-cookie'),null);
- await writeFile(file,original);await sleep(250);assert.equal((await account(f,cookie)).status,200);
- const replacement='synthetic-new-password';await writeFile(file,await passwordHash(replacement)+'\n');await sleep(250);
+ await writeFile(file,original);await f.save();assert.equal((await account(f,cookie)).status,200);
+ const replacement='synthetic-new-password';await writeFile(file,await passwordHash(replacement)+'\n');await f.save();
  assert.equal((await who(f,{headers:{Cookie:cookie}})).status,401);
  await fault(await f.call('/api/account/v1/login',{login:'replaced',password:f.passwords.replaced},{headers:{Origin:f.base}}),401,'unauthorized');
  const next=await f.call('/api/account/v1/login',{login:'replaced',password:replacement},{headers:{Origin:f.base}});assert.equal(next.status,200);assert.equal((await account(f,pair(next))).status,200);
- await writeFile(file,original);await sleep(250);await f.restart();assert.equal((await who(f,{headers:{Cookie:cookie}})).status,401,'restoring an old hash must not revive deleted sessions');
+ await writeFile(file,original);await f.save();await f.restart();assert.equal((await who(f,{headers:{Cookie:cookie}})).status,401,'restoring an old hash must not revive deleted sessions');
 });
 
 it('cross-process logout is revalidated at live delivery and closes before any private changed frame',async()=>{

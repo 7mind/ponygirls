@@ -26,6 +26,12 @@ export async function passwordHash(value){const salt=randomBytes(16);const round
 const fixturePassword=randomBytes(24).toString('base64url');
 const fixturePasswordHash=passwordHash(fixturePassword);
 export const ReadinessMs=15000;
+// The agent whose configured token marks each configuration write; the deadline and polling interval of waiting for it.
+const ReloadMarker='reload-marker';
+const ReloadDeadlineMs=10000;
+const ReloadPollMs=20;
+// What a configuration write is expected to become once in force.
+const Publication=Object.freeze({Accepted:'accepted',Refused:'refused'});
 export function ownedDescriptor(provisioned,databaseName){
   if(!provisioned||typeof provisioned!=='object'||Array.isArray(provisioned)||Object.keys(provisioned).sort().join(',')!=='jdbcUrl,passwordFile,user')throw new Error('invalid fixture database descriptor');
   for(const key of ['jdbcUrl','passwordFile','user'])if(typeof provisioned[key]!=='string'||!provisioned[key].length)throw new Error('invalid fixture database descriptor');
@@ -81,13 +87,28 @@ export async function fixture(overrides={},configure=async()=>{},{humans=['alice
   Object.assign(config.retrieval,{approvedFieldPrefixes:['']});
   try{await configure(config,{dir,port,base});}catch(error){await dropDatabase();throw error;}
   const configPath=path.join(dir,'config.json');
-  const save=async()=>{await writeFile(configPath+'.tmp',JSON.stringify(config),{mode:0o600});await rename(configPath+'.tmp',configPath);};
+  // The server applies a configuration write when its reload loop (authReloadMs) next loads it, which no fixed sleep
+  // bounds. Every write carries a fresh configured token of a marker agent, written before the configuration: one
+  // reload loads the configuration with the files it names and publishes it whole, so the write (and every file
+  // written before it) is in force once that reload is published, which the marker token observes.
+  let markerGeneration=0;let markerSecret;
+  const mark=async()=>{
+    markerGeneration+=1;markerSecret=randomBytes(32).toString('base64url');
+    const hashFile=path.join(dir,`${ReloadMarker}-${markerGeneration}.sha`);
+    await writeFile(hashFile,createHash('sha256').update(markerSecret,'ascii').digest('hex')+'\n',{mode:0o600});
+    config.auth.users=[...config.auth.users.filter(user=>user.id!==ReloadMarker),{id:ReloadMarker,type:'agent',displayName:'Reload marker',enabled:true,tokens:[{id:'marker-'+markerGeneration,hashFile}]}];
+  };
+  const save=async()=>{await mark();await writeFile(configPath+'.tmp',JSON.stringify(config),{mode:0o600});await rename(configPath+'.tmp',configPath);};
   try{await save();}catch(error){await dropDatabase();throw error;}let processHandle;let output='';let errors='';
+  // A refused configuration is published too: every request then answers 503. While an accepted one is in force the
+  // marker of a later write answers 401 until that write is published, then 200 (accepted) or 503 (refused); after a
+  // refused one, 503 is the earlier state, so only acceptance can be observed.
+  let refusedPublished=false;
   const start=async readinessMs=>{
     // A free-port observation is not a reservation. Never ask another process
     // for health or send it synthetic credentials if the bind was lost.
     await new Promise((resolve,reject)=>{const check=net.createServer();check.once('error',()=>reject(new Error('fixture listen port unavailable; refusing probes')));check.listen(port,'127.0.0.1',()=>check.close(error=>error?reject(error):resolve()));});
-    let currentOutput='';let ownReady=false;
+    let currentOutput='';let ownReady=false;refusedPublished=false;
     processHandle=spawn('/bin/sh',['-c','exec '+serverCommand+' serve "$1"','haystack-test',configPath],{cwd:root,stdio:['ignore','pipe','pipe']});
     processHandle.stdout.on('data',bytes=>{output+=bytes;currentOutput=(currentOutput+bytes.toString()).slice(-16384);ownReady ||= currentOutput.split(/\r?\n/u).includes('haystack: ready');});processHandle.stderr.on('data',bytes=>{errors+=bytes;});
     const deadline=Date.now()+readinessMs;let ready=false;
@@ -109,6 +130,23 @@ export async function fixture(overrides={},configure=async()=>{},{humans=['alice
     const response=await call('/api/account/v1/login',{login:name,password:passwords[name]},{headers:{Origin:base,...headers}});
     assert.equal(response.status,200);return response;
   };
+  const inForce=async expected=>{
+    if(expected===Publication.Refused&&refusedPublished)throw new Error('a refused configuration is already in force: a further refusal cannot be observed');
+    const deadline=Date.now()+ReloadDeadlineMs;
+    for(;;){
+      const response=await call('/api/v1/whoami',undefined,{method:'GET',token:markerSecret});await response.arrayBuffer();
+      if(response.status===200){
+        if(expected!==Publication.Accepted)throw new Error('configuration write expected to be refused was accepted');
+        refusedPublished=false;return;
+      }
+      if(response.status===503&&!refusedPublished){
+        if(expected!==Publication.Refused)throw new Error('configuration write refused by the server: every request answers 503');
+        refusedPublished=true;return;
+      }
+      if(Date.now()>=deadline)throw new Error(`configuration write not in force within ${ReloadDeadlineMs} ms: its reload marker still answers ${response.status}`);
+      await sleep(ReloadPollMs);
+    }
+  };
   const put=(key,doc=document(),expected=0,id=rid(),token=tokens.bot)=>call('/api/v1/put',encode(api.PutRequest,new api.PutRequest(key,new api.DocumentPayload(doc),expected,id)),{token});
-  return {dir,port,base,tokens,passwords,login,config,configPath,call,put,async stop(){const result=await stop();await dropDatabase();return result;},async restart(readinessMs=ReadinessMs){await stop();await start(readinessMs);},async reload(change){change(config.auth);await save();await sleep(250);},async save(){await save();await sleep(250);},logs:()=>output.split('\n').flatMap(line=>{try{return [JSON.parse(line)];}catch{return [];}}),output:()=>output+'\n'+errors};
+  return {dir,port,base,tokens,passwords,login,config,configPath,call,put,async stop(){const result=await stop();await dropDatabase();return result;},async restart(readinessMs=ReadinessMs){await stop();await start(readinessMs);},async reload(change){change(config.auth);await save();await inForce(Publication.Accepted);},async save(){await save();await inForce(Publication.Accepted);},async reloadRefused(change){change(config.auth);await save();await inForce(Publication.Refused);},async saveRefused(){await save();await inForce(Publication.Refused);},logs:()=>output.split('\n').flatMap(line=>{try{return [JSON.parse(line)];}catch{return [];}}),output:()=>output+'\n'+errors};
 }
