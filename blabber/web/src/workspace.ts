@@ -35,17 +35,24 @@
  * - `rate-limited` with `Retry-After`: no request of that route is sent before the server's deadline, whatever asks for
  *   it (a hint, a timer, Retry); the read's error carries the deadline.
  * - Nothing of a workspace is written to browser storage.
+ * - The person's mutations (join, leave, say, the read mark) and drafts are `Participation`'s, under the mutation epoch
+ *   this workspace reduces on a confirmed reduction of authority (a demotion, a refusal of the switch, the loss of a room
+ *   read under the epoch) and ends with the workspace. An answer that is not the contract's (`invalid-response`) is shown
+ *   as an answer with an error, not as a lost connection.
  */
 import type { HistoryResult } from "@ponygirls/blabber-api/blabber/api/HistoryResult.js";
 import { HistoryRequest } from "@ponygirls/blabber-api/blabber/api/HistoryRequest.js";
 import type { Identity } from "@ponygirls/blabber-api/blabber/api/Identity.js";
 import type { Message } from "@ponygirls/blabber-api/blabber/api/Message.js";
+import { MessageKind } from "@ponygirls/blabber-api/blabber/api/MessageKind.js";
 import type { Participant } from "@ponygirls/blabber-api/blabber/api/Participant.js";
 import type { RoomEntry } from "@ponygirls/blabber-api/blabber/api/RoomEntry.js";
 import type { RoomInfo } from "@ponygirls/blabber-api/blabber/api/RoomInfo.js";
 import { RosterRequest } from "@ponygirls/blabber-api/blabber/api/RosterRequest.js";
 import { Aborted, ApiFailure, FAILURE_CODE, FAILURE_REASON, InvalidResponse, NetworkFailure, STATUS_TOO_MANY_REQUESTS, type Api } from "./api.ts";
 import { LIVE_TIMING, LiveConnection, type LiveRuntime, type LiveState } from "./live.ts";
+import { Participation, type MutationOutcome, type MutationRoute, type ParticipationSnapshot } from "./participation.ts";
+import { Presence } from "@ponygirls/blabber-api/blabber/api/Presence.js";
 import { PROTOCOL_VERSION, type RequestOf, type ResultOf, type RouteName } from "./wire.ts";
 
 /** The page's own timers (design 9.5): the roster of an open room every 20 s, everything every 60 s. */
@@ -127,6 +134,10 @@ export interface WorkspaceSnapshot {
   othersDirect: boolean;
   /** Changes at every reduction of authority (whatever was discarded for it): the account pages are mounted anew. */
   authority: number;
+  /** The person's drafts and messages per room, and the mutation epoch. */
+  participation: ParticipationSnapshot;
+  /** Per route, the server's `Retry-After` deadline before which it is not sent. */
+  paced: ReadonlyMap<RouteName, number>;
 }
 
 export interface WorkspaceDeps {
@@ -234,11 +245,24 @@ export class Workspace {
   private catchUpTimer: number | null = null;
   private listeners = new Set<() => void>();
   private cached: WorkspaceSnapshot | null = null;
+  private readonly participation: Participation;
 
   constructor(identity: Identity, deps: WorkspaceDeps) {
     this.identity = identity;
     this.deps = deps;
     this.epoch = new Epoch(false);
+    this.participation = new Participation({
+      mutate: (name, request, signal) => this.mutate(name, request, signal),
+      pacedUntil: (name) => this.pacedUntil(name),
+      now: () => this.deps.clock.now(),
+      limits: () => this.identity.limits,
+      account: () => this.identity.userId,
+      changed: () => this.changed(),
+      sent: (room) => this.refresh(room),
+      joined: (room) => this.refresh(room),
+      left: (room) => this.refresh(room),
+      marked: () => this.readRooms(),
+    });
     this.updateRequired = !identity.versions.supported.includes(PROTOCOL_VERSION);
     this.readRooms();
     this.scheduleCatchUp();
@@ -268,6 +292,7 @@ export class Workspace {
       this.cached = {
         identity: this.identity, live: this.liveState, lastHeartbeat: this.heartbeat, lastUpdate: this.lastUpdate, updateRequired: this.updateRequired,
         rooms: this.rooms, room: room === undefined ? null : this.view(room), othersDirect: this.switchOn, authority: this.authority,
+        participation: this.participation.snapshot(), paced: new Map([...this.paced.entries()].map(([name, { at }]) => [name, at])),
       };
     }
     return this.cached;
@@ -287,7 +312,7 @@ export class Workspace {
     this.confirming = false;
     // Once this page's version is no longer served, it stays so until the page is reloaded.
     this.updateRequired = this.updateRequired || !identity.versions.supported.includes(PROTOCOL_VERSION);
-    if (before.admin && !identity.admin) { this.switchOn = false; this.revise(true); }
+    if (before.admin && !identity.admin) { this.switchOn = false; this.participation.reduce(); this.revise(true); }
     else if (!before.admin && identity.admin) this.revise(false);
     // The role is confirmed: privileged reads start again (with the switch, every timeline anew).
     else if (confirming) this.revise(this.switchOn);
@@ -376,12 +401,50 @@ export class Workspace {
     this.changed();
   }
 
+  // ── The person's part (U16): drafts, sending, join, leave, the read mark ─────────────────────────────────────
+
+  setDraft(room: string, text: string): void { this.participation.setText(room, text); }
+  addRecipient(room: string, handle: string): void { this.participation.addRecipient(room, handle); }
+  removeRecipient(room: string, handle: string): void { this.participation.removeRecipient(room, handle); }
+  unlinkReply(room: string): void { this.participation.unlink(room); }
+  cancelReply(room: string): void { this.participation.cancelReply(room); }
+
+  /** Starts a reply to the message `seq` of the opened room: a message read under this epoch and not one that only the
+   * administrator's switch shows (the server looks a reply's target up without it). */
+  reply(room: string, seq: number): void {
+    const data = this.data.get(room);
+    if (this.ended || data === undefined || data.access !== "readable") return;
+    const message = data.timeline.messages.get(seq);
+    if (message === undefined || message.kind !== MessageKind.Chat || (this.epoch.othersDirect && othersDirect(message, this.identity.userId))) return;
+    const roster = data.roster.value;
+    const active = roster === null ? null : new Set(roster.participants.filter((participant) => participant.presence !== Presence.Left).map((participant) => participant.handle));
+    this.participation.reply(room, message, active);
+  }
+
+  /** Sends the draft of `room` as one frozen act of sending; `false` when it cannot be sent now. */
+  send(room: string): boolean { return !this.ended && this.participation.send(room); }
+  retrySend(room: string, requestId: string): void { this.participation.retry(room, requestId); }
+  dismissSend(room: string, requestId: string): void { this.participation.dismiss(room, requestId); }
+  join(room: string, about: string, topic: string | null): Promise<MutationOutcome> { return this.participation.join(room, about, topic); }
+  leave(room: string): Promise<MutationOutcome> { return this.participation.leave(room); }
+  /** A message is sending or not confirmed: closing the tab asks first. */
+  unconfirmed(): boolean { return this.participation.unconfirmed(); }
+
+  /** The opened room's timeline shows `seq` at its bottom: in a visible tab of a joined room the read mark moves to it. */
+  displayed(room: string, seq: number): void {
+    if (this.ended || !this.visible || room !== this.current) return;
+    const entry = (this.rooms.value ?? []).find((candidate) => candidate.room.id === room);
+    if (entry === undefined || !entry.joined || entry.readSeq === undefined) return;
+    this.participation.displayed(room, seq, entry.readSeq);
+  }
+
   /** Ends the workspace: every request is aborted and no answer applies, the socket closes, timers stop, nothing it read
    * is kept. */
   dispose(): void {
     if (this.ended) return;
     this.ended = true;
     this.epoch.aborts.abort();
+    this.participation.dispose();
     this.live?.stop();
     this.clearRoster();
     if (this.catchUpTimer !== null) this.deps.clock.clearTimeout(this.catchUpTimer);
@@ -395,6 +458,21 @@ export class Workspace {
   }
 
   // ── Internals ────────────────────────────────────────────────────────────────────────────────────────────────
+
+  /** After a mutation of `room`: the list, and the room if it is open or read (a room that was not readable, opened
+   * again: the person may read it now). */
+  private refresh(room: string): void {
+    if (this.ended) return;
+    this.readRooms();
+    const data = this.data.get(room);
+    if (data === undefined) return;
+    if (data.access === "not-found") {
+      if (room === this.current) { this.reset(room); this.loadRoom(room); }
+      return;
+    }
+    this.readForward(room);
+    if (room === this.current) this.readRoster(room);
+  }
 
   private changed(): void {
     if (this.ended) return;
@@ -485,23 +563,37 @@ export class Workspace {
 
   /** One request of `epoch`: the account's actor, the epoch's abort signal, the server's pacing, the outcomes that end
    * the workspace. An answer of an epoch that is no longer current is `Aborted`. */
-  private async call<K extends RouteName>(epoch: Epoch, name: K, request: RequestOf<K>): Promise<ResultOf<K>> {
-    if (!this.holds(epoch)) throw new Aborted();
+  private call<K extends RouteName>(epoch: Epoch, name: K, request: RequestOf<K>): Promise<ResultOf<K>> {
+    return this.request(name, request, epoch.aborts.signal, () => this.holds(epoch));
+  }
+
+  /** One mutation of the person (`Participation`): under its own epoch's signal, which a reduction aborts. */
+  private mutate<K extends MutationRoute>(name: K, request: RequestOf<K>, signal: AbortSignal): Promise<ResultOf<K>> {
+    return this.request(name, request, signal, () => !this.ended && !signal.aborted);
+  }
+
+  private pacedUntil(name: RouteName): number | null { return this.paced.get(name)?.at ?? null; }
+
+  /** One request: `current` says whether its answer may still be applied (else `Aborted`, whatever the transport
+   * delivered); the server's pacing; a 401 or `actor-mismatch` ends the workspace. */
+  private async request<K extends RouteName>(name: K, request: RequestOf<K>, signal: AbortSignal, current: () => boolean): Promise<ResultOf<K>> {
+    if (!current()) throw new Aborted();
     const paced = this.paced.get(name);
     const now = this.deps.clock.now();
     if (paced !== undefined && now < paced.at) throw new ApiFailure(STATUS_TOO_MANY_REQUESTS, FAILURE_CODE.rateLimited, paced.message, null, paced.at - now);
     const actor = name === "versions" ? null : this.identity.actor;
     try {
-      const result = await this.deps.api.call(name, actor, request, epoch.aborts.signal);
-      if (!this.holds(epoch)) throw new Aborted();
+      const result = await this.deps.api.call(name, actor, request, signal);
+      if (!current()) throw new Aborted();
       this.lastUpdate = this.deps.clock.now();
       return result;
     } catch (error) {
-      if (!this.holds(epoch)) throw new Aborted();
+      if (!current()) throw new Aborted();
       if (error instanceof ApiFailure && error.code === FAILURE_CODE.unauthorized) { this.end({ kind: "signed-out" }); throw new Aborted(); }
       if (error instanceof ApiFailure && error.is(FAILURE_CODE.conflict, FAILURE_REASON.actorMismatch)) { this.end({ kind: "credential-replaced" }); throw new Aborted(); }
       if (error instanceof ApiFailure && error.code === FAILURE_CODE.rateLimited && error.retryAfterMs !== null) {
         this.paced.set(name, { at: this.deps.clock.now() + error.retryAfterMs, message: error.message });
+        this.changed();
       }
       throw error;
     }
@@ -592,6 +684,7 @@ export class Workspace {
       if (error instanceof ApiFailure && error.code === FAILURE_CODE.forbidden && epoch.othersDirect) {
         // The switch is no longer granted (a demotion, the service's setting): everything read with it goes.
         this.switchOn = false;
+        this.participation.reduce();
         this.revise(true);
         this.deps.identify();
         this.changed();
@@ -610,6 +703,7 @@ export class Workspace {
   /** A room read or listed under this epoch is lost: everything read under the epoch goes (a demotion or retention may
    * have taken more than this room), its requests are aborted, the identity is read again, then everything else. */
   private reduceForLoss(): void {
+    this.participation.reduce();
     this.revise(true);
     this.deps.identify();
     this.changed();
