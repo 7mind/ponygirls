@@ -11,6 +11,8 @@ export const ACTOR_HEADER = "X-Account-Actor";
 const RETRY_AFTER_SECONDS = /^\d{1,9}$/;
 const MS_PER_SECOND = 1000;
 const STATUS_OK = 200;
+/** The status of `rate-limited`; the page refuses a paced request itself with it (the route's `Retry-After` not passed). */
+export const STATUS_TOO_MANY_REQUESTS = 429;
 
 /** `Failure.code` (the model's comment of `Failure`). */
 export const FAILURE_CODE = {

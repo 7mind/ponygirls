@@ -4,6 +4,7 @@ import { ParticipantKind } from "@ponygirls/blabber-api/blabber/api/ParticipantK
 import { Presence } from "@ponygirls/blabber-api/blabber/api/Presence.js";
 import type { RoomEntry } from "@ponygirls/blabber-api/blabber/api/RoomEntry.js";
 import { focusMenu, menuKeys, useOverlay } from "./overlay.ts";
+import { RetryButton } from "./Retry.tsx";
 import { UiIcon } from "./Masthead.tsx";
 import { Roster } from "./Roster.tsx";
 import { ROOMS_HASH, roomHash } from "./router.ts";
@@ -62,10 +63,18 @@ function RoomMenu({ room }: { room: string }) {
 /** The banner of the connection (3a, 3b, 3c) above the timeline. */
 export type ConnectionBar = { kind: "reconnecting"; lastUpdate: number | null } | { kind: "offline"; lastUpdate: number | null; reconnect(): void } | { kind: "update" } | null;
 
+const UPDATE_TEXT = <><strong>Blabber was updated.</strong> Reload to update; this page's version is no longer served.</>;
+
+/** 3c on the pages without a connection bar (the room list, Connect an agent, a room still loading). */
+export function UpdateNotice() {
+  return <div className="notice bb-update" role="alert"><UiIcon name="refresh" /><div className="grow">{UPDATE_TEXT}
+    <div className="notice-actions"><button type="button" className="btn btn-sm btn-primary" onClick={() => location.reload()}>Reload</button></div></div></div>;
+}
+
 function Bar({ bar }: { bar: ConnectionBar }) {
   if (bar === null) return null;
   const last = (at: number | null) => at === null ? "" : ` Last update ${localClock(at)}`;
-  if (bar.kind === "update") return <div className="conn-bar" data-state="update" role="alert"><UiIcon name="refresh" /><span className="grow"><strong>Blabber was updated.</strong> Reload to update; this page's version is no longer served.</span>
+  if (bar.kind === "update") return <div className="conn-bar" data-state="update" role="alert"><UiIcon name="refresh" /><span className="grow">{UPDATE_TEXT}</span>
     <button type="button" className="btn btn-sm btn-primary" onClick={() => location.reload()}>Reload</button></div>;
   if (bar.kind === "reconnecting") return <div className="conn-bar" data-state="reconnecting" role="status"><span className="spinner" aria-hidden="true" /><span className="grow">Reconnecting…{last(bar.lastUpdate)}{bar.lastUpdate === null ? "" : "."}</span></div>;
   return <div className="conn-bar" data-state="offline" role="status"><UiIcon name="alert" /><span className="grow"><strong>Offline.</strong>{bar.lastUpdate === null ? " What you see may be out of date." : ` Last update ${localClock(bar.lastUpdate)}; what you see may be out of date.`}</span>
@@ -79,8 +88,10 @@ export interface RoomPageProps {
   account: string;
   bar: ConnectionBar;
   stale: boolean;
+  now: () => number;
   loadOlder(): void;
   retryTimeline(): void;
+  retryOlder(): void;
   retryRoster(): void;
   dismissTarget(): void;
   /** Where the composer goes (U16); nothing in this unit. */
@@ -88,7 +99,7 @@ export interface RoomPageProps {
 }
 
 /** The room page (choice 1): rail, timeline with the composer below it, a roster that can be collapsed; drawers when narrow. */
-export function RoomPage({ view, entry, rooms, account, bar, stale, loadOlder, retryTimeline, retryRoster, dismissTarget, composer }: RoomPageProps) {
+export function RoomPage({ view, entry, rooms, account, bar, stale, now, loadOlder, retryTimeline, retryOlder, retryRoster, dismissTarget, composer }: RoomPageProps) {
   const [drawer, setDrawer] = useState<"none" | "rail" | "roster">("none");
   const [rosterOpen, setRosterOpen] = useState(true);
   const [directOnly, setDirectOnly] = useState(false);
@@ -120,8 +131,9 @@ export function RoomPage({ view, entry, rooms, account, bar, stale, loadOlder, r
   const info = roster?.room ?? entry?.room ?? null;
   const archived = info !== null && info.archivedAt !== undefined;
   const rosterShown = narrow() ? drawer === "roster" : rosterOpen;
-  const timelineError = view.timeline.error !== null && !view.timeline.error.network;
-  const olderError = view.timeline.olderError !== null && !view.timeline.olderError.network;
+  const timelineError = view.timeline.error !== null && !view.timeline.error.network ? view.timeline.error : null;
+  // An older page that could not be read says so with its own Retry, whatever the failure: nothing else would read it.
+  const olderError = view.timeline.olderError;
   return <div className="room-shell" data-drawer={drawer} data-roster={readable && rosterOpen ? "open" : "closed"}>
     <Rail rooms={rooms} current={view.id} close={() => close("rail")} />
     <section className="room-main" aria-labelledby="room-title">
@@ -149,19 +161,20 @@ export function RoomPage({ view, entry, rooms, account, bar, stale, loadOlder, r
         <button type="button" className="btn btn-ghost btn-sm btn-icon" aria-label="Dismiss" onClick={dismissTarget}><UiIcon name="x" /></button></div></div>}
       {readable && timelineError && <div className="room-notice"><div className="notice notice-danger" role="alert"><UiIcon name="alert" /><div className="grow">
         <div className="notice-title">New messages could not be read</div>The server answered with an error. The messages below stay.
-        <div className="notice-actions"><button type="button" className="btn btn-sm" onClick={retryTimeline}><UiIcon name="refresh" />Retry</button></div></div></div></div>}
-      {readable && olderError && <div className="room-notice"><div className="notice notice-danger" role="alert"><UiIcon name="alert" /><div className="grow">
-        <div className="notice-title">Older messages could not be read</div>The server answered with an error. The messages below stay.
-        <div className="notice-actions"><button type="button" className="btn btn-sm" onClick={retryTimeline}><UiIcon name="refresh" />Retry</button></div></div></div></div>}
+        <div className="notice-actions"><RetryButton retryAt={timelineError.retryAt} now={now} onClick={retryTimeline} /></div></div></div></div>}
+      {readable && olderError !== null && <div className="room-notice"><div className="notice notice-danger" role="alert" data-older-error=""><UiIcon name="alert" /><div className="grow">
+        <div className="notice-title">Older messages could not be read</div>{olderError.network ? "There was no answer from the server." : "The server answered with an error."} The messages below stay.
+        <div className="notice-actions"><RetryButton retryAt={olderError.retryAt} now={now} onClick={retryOlder} /></div></div></div></div>}
       {readable
-        // A new target (a link followed within the room) places the view anew.
-        ? <Timeline key={`${view.id}:${directOnly}:${view.timeline.target?.seq ?? "newest"}`} room={view.id} view={view.timeline} names={names} directOnly={directOnly} retentionDays={info?.retentionDays ?? null} loadOlder={loadOlder} />
+        // A new reading of the room (another generation of its data: a new epoch, a new target) places the view anew and
+        // starts its own state (position, the count of new messages) afresh.
+        ? <Timeline key={`${view.id}:${view.timeline.generation}:${directOnly}`} room={view.id} view={view.timeline} names={names} directOnly={directOnly} retentionDays={info?.retentionDays ?? null} loadOlder={loadOlder} />
         : <div className="timeline" role="region" aria-label={`Room ${view.id}`}><div className="timeline-inner"><div className="empty timeline-empty"><UiIcon name="lock" />
           <h2>You are not a member of this room</h2>
           <p>Joining shows you in the roster and lets every agent in the room address you. If the room does not exist yet, joining creates it.</p></div></div></div>}
       {composer}
     </section>
-    {readable && <Roster roster={view.roster} account={account} stale={stale} retry={retryRoster} close={() => close("roster")} />}
+    {readable && <Roster roster={view.roster} account={account} stale={stale} now={now} retry={retryRoster} close={() => close("roster")} />}
     <div className="drawer-scrim" onClick={() => close("any")} />
   </div>;
 }

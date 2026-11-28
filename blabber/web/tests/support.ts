@@ -47,32 +47,56 @@ export class PageClock implements Clock {
   pending(): number { return this.timers.size; }
 }
 
-/** A gate a case holds requests at: `hold(path)` makes the next requests of `path` wait until `release`. */
+/**
+ * A gate a case holds requests at. `hold(path)` makes the next requests of `path` wait before they are sent until
+ * `release` (`holdWhere`: only those whose body satisfies a predicate); `holdAnswers(path)` lets them be answered by
+ * the server and holds the answers until `releaseAnswers` (an answer of the state before a change, delivered after it).
+ */
 export class Gate {
   private held = new Map<string, Array<() => void>>();
-  private holding = new Set<string>();
+  private holding = new Map<string, (body: string) => boolean>();
+  private answers = new Map<string, Array<() => void>>();
+  private holdingAnswers = new Set<string>();
   private waiting = new Set<() => void>();
-  hold(path: string): void { this.holding.add(path); }
+  hold(path: string): void { this.holding.set(path, () => true); }
+  holdWhere(path: string, where: (body: string) => boolean): void { this.holding.set(path, where); }
   /** Lets the held requests of `path` go on (and the later ones pass). */
   release(path: string): void {
     this.holding.delete(path);
     for (const go of this.held.get(path) ?? []) go();
     this.held.delete(path);
   }
-  /** How many requests of `path` wait now. */
-  count(path: string): number { return (this.held.get(path) ?? []).length; }
+  holdAnswers(path: string): void { this.holdingAnswers.add(path); }
+  /** Answers of `path` pass from now on; those held stay held until `releaseAnswers`. */
+  passAnswers(path: string): void { this.holdingAnswers.delete(path); }
+  releaseAnswers(path: string): void {
+    this.holdingAnswers.delete(path);
+    for (const go of this.answers.get(path) ?? []) go();
+    this.answers.delete(path);
+  }
+  /** How many requests of `path` wait now (before sending, or answered). */
+  count(path: string): number { return (this.held.get(path) ?? []).length + (this.answers.get(path) ?? []).length; }
   /** Resolves once a request of `path` waits at the gate. */
   arrived(path: string): Promise<void> {
     if (this.count(path) > 0) return Promise.resolve();
     return new Promise((resolve) => { const check = () => { if (this.count(path) > 0) { this.waiting.delete(check); resolve(); } }; this.waiting.add(check); });
   }
-  /** For `browserFetch`'s `before`. */
-  readonly before = async (_body: string, path: string): Promise<void> => {
-    if (!this.holding.has(path)) return;
-    await new Promise<void>((resolve) => {
-      this.held.set(path, [...(this.held.get(path) ?? []), resolve]);
+  private wait(into: Map<string, Array<() => void>>, path: string): Promise<void> {
+    return new Promise<void>((resolve) => {
+      into.set(path, [...(into.get(path) ?? []), resolve]);
       for (const check of [...this.waiting]) check();
     });
+  }
+  /** For `browserFetch`'s `before`. */
+  readonly before = async (body: string, path: string): Promise<void> => {
+    const where = this.holding.get(path);
+    if (where === undefined || !where(body)) return;
+    await this.wait(this.held, path);
+  };
+  /** For `browserFetch`'s `after`. */
+  readonly after = async (path: string): Promise<void> => {
+    if (!this.holdingAnswers.has(path)) return;
+    await this.wait(this.answers, path);
   };
 }
 
@@ -129,14 +153,21 @@ const MINUTE_MS = 60_000;
 const requestId = (): string => `request-${++requestIds}`;
 
 /** A fetch of the person's browser: its cookie and the page's origin on every request. `before` runs first and may
- * hold the request or fail it as the network would. */
-export function browserFetch(cookie: { value: string }, origin: string, before: (body: string, path: string) => Promise<void> = async () => undefined): typeof fetch {
+ * hold the request or fail it as the network would; `after` may hold the answer (read whole) before it is handed over. */
+export function browserFetch(cookie: { value: string }, origin: string, before: (body: string, path: string) => Promise<void> = async () => undefined,
+  after: (path: string) => Promise<void> = async () => undefined): typeof fetch {
   return async (input, init) => {
-    await before(typeof init?.body === "string" ? init.body : "", new URL(String(input)).pathname);
+    const path = new URL(String(input)).pathname;
+    await before(typeof init?.body === "string" ? init.body : "", path);
     const headers = new Headers(init?.headers);
     headers.set("Cookie", `blabber-dev=${cookie.value}`);
     headers.set("Origin", origin);
-    return fetch(input, { ...init, headers });
+    const response = await fetch(input, { ...init, headers });
+    const body = await response.arrayBuffer();
+    await after(path);
+    // As a browser's: an answer whose request was aborted meanwhile is not handed over.
+    if (init?.signal?.aborted === true) throw new DOMException("the request was aborted", "AbortError");
+    return new Response(body, { status: response.status, statusText: response.statusText, headers: response.headers });
   };
 }
 
@@ -234,10 +265,13 @@ export async function openWorld(): Promise<World> {
 /** The contract's public actor value of the person's account. */
 function actor(person: Person): string { return actorOf(person.account); }
 
-/** The page's client, recording every call and when it settled: a case waits for an answer to be handed over. */
+/** The page's client, recording every call and when it settled: a case waits for an answer to be handed over.
+ * `starting` runs as a call starts, before anything is sent (a case looks at the state a new read starts from). */
 export class RecordingApi extends Api {
   readonly calls: Array<{ name: RouteName; othersDirect: boolean; settled: Promise<void> }> = [];
+  starting: (name: RouteName) => void = () => undefined;
   override call<K extends RouteName>(name: K, actor: string | null, request: RequestOf<K>, signal: AbortSignal): Promise<ResultOf<K>> {
+    this.starting(name);
     const result = super.call(name, actor, request, signal);
     this.calls.push({ name, othersDirect: request instanceof HistoryRequest && request.othersDirect, settled: result.then(() => undefined, () => undefined) });
     return result;

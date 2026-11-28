@@ -9,6 +9,7 @@ import { CopyButton } from "./MessageBody.tsx";
 import { ACTIVITY_WORDS, localClock, personHandle, presenceWords } from "./words.ts";
 import type { Readable } from "./workspace.ts";
 import type { RoomInfo } from "@ponygirls/blabber-api/blabber/api/RoomInfo.js";
+import { RetryButton } from "./Retry.tsx";
 
 /** The session id is shown by its last characters; their leading characters are shared between sessions (Q196). */
 const SESSION_TAIL = 8;
@@ -98,12 +99,13 @@ export interface RosterProps {
   account: string;
   /** The page is offline: the list is marked possibly out of date. */
   stale: boolean;
+  now: () => number;
   retry(): void;
   close(): void;
 }
 
 /** The roster (9.7): people, agents, then those who left (collapsed), with the states of 7e to 7h. */
-export function Roster({ roster, account, stale, retry, close }: RosterProps) {
+export function Roster({ roster, account, stale, now, retry, close }: RosterProps) {
   const [open, setOpen] = useState<string | null>(null);
   const participants = roster.value?.participants ?? [];
   const active = participants.filter((participant) => participant.presence !== Presence.Left);
@@ -120,7 +122,7 @@ export function Roster({ roster, account, stale, retry, close }: RosterProps) {
     body = <>
       {roster.error !== null && <div className="notice notice-danger roster-notice" role="alert"><UiIcon name="alert" /><div className="grow">
         <div className="notice-title">The roster could not be read</div>{roster.readAt !== null && <>The list below is from {localClock(roster.readAt)}.</>}
-        <div className="notice-actions"><button type="button" className="btn btn-sm" onClick={retry}><UiIcon name="refresh" />Retry</button></div></div></div>}
+        <div className="notice-actions"><RetryButton retryAt={roster.error.retryAt} now={now} onClick={retry} /></div></div></div>}
       {stale && roster.error === null && roster.readAt !== null && <p className="stale-mark" role="status"><UiIcon name="clock" small />Possibly out of date: last read {localClock(roster.readAt)}</p>}
       {roster.value !== null && (active.length === 0
         // 7e: nobody active (an administrator reading a room whose participants have all left).

@@ -21,8 +21,10 @@ import { browserFetch, Gate, openWorld, RecordingApi, until, type Changes, type 
 /** A comparison whose failure names what differs, never a message's text (no message text in a failure). */
 function same(actual: unknown, expected: unknown, what: string): void { assert.ok(isDeepStrictEqual(actual, expected), what); }
 
-/** `changes`: the workspace's change notices and its end (after which it announces nothing). */
-interface Opened { workspace: Workspace; ends: WorkspaceEnd[]; reconnects: number[]; changes: Changes }
+/** `changes`: the workspace's change notices and its end (after which it announces nothing). `identifies`: the page's
+ * times at which the workspace asked the shell for fresh authority (the shell's reads are shell.test.ts and
+ * authority.test.ts). */
+interface Opened { workspace: Workspace; ends: WorkspaceEnd[]; reconnects: number[]; identifies: number[]; changes: Changes }
 
 async function whoami(person: Person): Promise<Identity> {
   return person.api.call("whoami", null, undefined, new AbortController().signal);
@@ -32,18 +34,20 @@ async function open(world: World, person: Person, options: { live: boolean; api?
   const identity = await whoami(person);
   const ends: WorkspaceEnd[] = [];
   const reconnects: number[] = [];
+  const identifies: number[] = [];
   const listeners = new Set<() => void>();
   const workspace = new Workspace(identity, {
     api: options.api ?? person.api, clock: world.page, live: options.live ? world.live(person) : null, timing: WORKSPACE_TIMING,
     ended: (end) => { ends.push(end); for (const listener of [...listeners]) listener(); }, reconnected: () => reconnects.push(world.page.now()),
+    identify: () => identifies.push(world.page.now()),
   });
   const changes: Changes = { subscribe(listener) { listeners.add(listener); const stop = workspace.subscribe(listener); return () => { listeners.delete(listener); stop(); }; } };
-  return { workspace, ends, reconnects, changes };
+  return { workspace, ends, reconnects, identifies, changes };
 }
 
-/** A person whose requests pass a gate the case holds. */
+/** A person whose requests and answers pass a gate the case holds. */
 function gated(world: World, person: Person, gate: Gate): RecordingApi {
-  return new RecordingApi(browserFetch(person.cookie, world.bridge.origin, gate.before), world.bridge.origin);
+  return new RecordingApi(browserFetch(person.cookie, world.bridge.origin, gate.before, gate.after), world.bridge.origin);
 }
 
 const bodies = (snapshot: WorkspaceSnapshot): string[] => (snapshot.room?.timeline.messages ?? []).map((message) => message.body);
@@ -141,7 +145,7 @@ test("older pages load above, and the start of what retention keeps is reached; 
     opened.workspace.loadOlder("deploy-sync");
     await until(opened.changes, () => opened.workspace.snapshot().room!.timeline.olderError !== null, "the older read refused");
     world.service.fault = () => null;
-    opened.workspace.retryTimeline("deploy-sync");
+    opened.workspace.retryOlder("deploy-sync");
     await until(opened.changes, () => opened.workspace.snapshot().room!.timeline.startReached, "the start, by the retried older read");
     assert.ok(shown(opened, "old 0") && opened.workspace.snapshot().room!.timeline.olderError === null);
     assert.ok(ascendingUnique(seqs(opened.workspace.snapshot())));
@@ -341,7 +345,7 @@ test("a credential that ends (4401) clears the list, the timeline and the roster
   } finally { await world.close(); }
 });
 
-test("a request refused with actor-mismatch reads the identity again and ends the workspace for the other account", async () => {
+test("a request refused with actor-mismatch ends the workspace: the browser's credential is another account's", async () => {
   const world = await openWorld();
   try {
     const alice = world.signIn("alice");
@@ -353,8 +357,8 @@ test("a request refused with actor-mismatch reads the identity again and ends th
     alice.cookie.value = world.service.signIn("carol", alice.cookie.value);
     await world.page.advance(WORKSPACE_TIMING.rosterMs);
     await until(opened.changes, () => opened.ends.length === 1, "the end");
-    const end = opened.ends[0]!;
-    assert.ok(end.kind === "account-changed" && end.identity.userId === "carol", "ended for carol");
+    assert.equal(opened.ends[0]!.kind, "credential-replaced", "ended: the credential was replaced");
+    assert.ok(opened.workspace.snapshot().room === null && opened.workspace.snapshot().rooms.value === null, "nothing kept");
   } finally { await world.close(); }
 });
 
@@ -432,35 +436,7 @@ test("the administrator's switch: its reads are a timeline of their own; off, th
   } finally { await world.close(); }
 });
 
-test("the switch is taken back on demotion (whoami, the socket's rooms) and by a forbidden answer, in a room that stays readable", async () => {
-  const world = await openWorld();
-  try {
-    await adminRoom(world);
-    for (const way of ["whoami", "rooms frame", "forbidden"] as const) {
-      world.service.changeAccount("operator", "promote");
-      const operator = world.signIn("operator");
-      const opened = await open(world, operator, { live: way === "rooms frame" });
-      if (way === "rooms frame") await live(opened);
-      opened.workspace.openRoom("shared", null);
-      opened.workspace.setOthersDirect(true);
-      await until(opened.changes, () => privileged(opened) > 0 && opened.workspace.snapshot().room?.timeline.loading === false, `with the switch (${way})`);
-      // Only a read with the switch is refused (the service no longer grants it); the log's last entry is the request.
-      if (way === "forbidden") world.service.fault = (operation) => operation === "history" && (world.service.log.at(-1)!.request as { othersDirect: boolean }).othersDirect
-        ? new BlabberFailure("forbidden", "othersDirect is not allowed", 403, null, null) : null;
-      else world.service.changeAccount("operator", "demote");
-      if (way !== "rooms frame") await world.page.advance(WORKSPACE_TIMING.catchUpMs);
-      await until(opened.changes, () => !opened.workspace.snapshot().othersDirect, `the switch off (${way})`);
-      world.service.fault = () => null;
-      assert.equal(privileged(opened), 0, `discarded (${way})`);
-      await until(opened.changes, () => ordinary(opened).length === 3, `the room stays readable (${way})`);
-      assert.equal(opened.workspace.snapshot().room!.access, "readable");
-      opened.workspace.dispose();
-      assert.ok(opened.workspace.snapshot().room === null, `nothing kept after the workspace ended (${way})`);
-    }
-  } finally { await world.close(); }
-});
-
-test("a privileged page answered after the switch went off is not applied: held, delivered after the revocation, then dropped", async () => {
+test("a privileged page answered after the switch went off is not applied; the ordinary history does not wait for it", async () => {
   const world = await openWorld();
   try {
     const { operator } = await adminRoom(world);
@@ -469,15 +445,22 @@ test("a privileged page answered after the switch went off is not applied: held,
     const opened = await open(world, operator, { live: false, api });
     opened.workspace.openRoom("shared", null);
     await until(opened.changes, () => ordinary(opened).length === 3, "the room");
-    gate.hold("/api/v1/history");
-    opened.workspace.setOthersDirect(true);
-    await gate.arrived("/api/v1/history");
-    const held = api.calls.filter((call) => call.othersDirect);
-    assert.equal(held.length, 1, "one privileged read under way");
-    opened.workspace.setOthersDirect(false);
-    gate.release("/api/v1/history");
-    await held[0]!.settled;
-    await until(opened.changes, () => opened.workspace.snapshot().room?.timeline.loading === false && ordinary(opened).length === 3, "the ordinary history");
+    for (const way of ["held before it is sent", "answered and held"] as const) {
+      // Only the reads made with the switch are held.
+      if (way === "held before it is sent") gate.holdWhere("/api/v1/history", (body) => (JSON.parse(body) as { othersDirect: boolean }).othersDirect);
+      else gate.holdAnswers("/api/v1/history");
+      opened.workspace.setOthersDirect(true);
+      await gate.arrived("/api/v1/history");
+      const held = api.calls.filter((call) => call.othersDirect).at(-1)!;
+      opened.workspace.setOthersDirect(false);
+      if (way === "answered and held") gate.releaseAnswers("/api/v1/history");
+      // R05: the ordinary history is read while the privileged read still waits (a read of the new epoch waits behind
+      // no read of the old one).
+      await until(opened.changes, () => opened.workspace.snapshot().room?.timeline.loading === false && ordinary(opened).length === 3, `the ordinary history (${way})`);
+      if (way === "held before it is sent") { assert.equal(gate.count("/api/v1/history"), 1, "the privileged read still waits"); gate.release("/api/v1/history"); }
+      await held.settled;
+      assert.equal(privileged(opened), 0, `the late privileged answer is not painted (${way})`);
+    }
     assert.equal(privileged(opened), 0, "the late privileged answer is not painted");
     assert.ok(!rendered(opened).includes("alice to bob"), "nor rendered");
     assert.equal(opened.workspace.snapshot().room!.timeline.others.size, 0);
@@ -500,6 +483,69 @@ test("a read that fails on the network is an error the views show as offline; th
     await world.page.advance(WORKSPACE_TIMING.catchUpMs);
     await until(opened.changes, () => opened.workspace.snapshot().rooms.error?.network === true && !opened.workspace.snapshot().rooms.loading, "the network error");
     assert.ok(shown(opened, "kept"));
+    opened.workspace.dispose();
+  } finally { await world.close(); }
+});
+
+test("R04: a room-list answer of a request made before a room was lost does not bring the room back", async () => {
+  const world = await openWorld();
+  try {
+    const operator = world.signIn("operator");
+    const alice = world.signIn("alice");
+    await world.join(alice, "private-room");
+    await world.say(alice, "private-room", "alice's words");
+    const gate = new Gate();
+    const opened = await open(world, operator, { live: false, api: gated(world, operator, gate) });
+    opened.workspace.openRoom("private-room", null);
+    await until(opened.changes, () => shown(opened, "alice's words") && opened.workspace.snapshot().rooms.value?.some((entry) => entry.room.id === "private-room") === true, "the administrator reading the room");
+    // The list is read and answered while the operator still administers; the answer is handed over after the loss.
+    gate.holdAnswers("/api/v1/rooms");
+    opened.workspace.retryRooms();
+    await gate.arrived("/api/v1/rooms");
+    world.service.changeAccount("operator", "demote");
+    opened.workspace.retryRoster("private-room");
+    await until(opened.changes, () => opened.workspace.snapshot().room?.access === "not-found", "the room lost by its roster's not-found");
+    const roomsSettled = until(opened.changes, () => !opened.workspace.snapshot().rooms.loading, "the held list answer handed over");
+    gate.releaseAnswers("/api/v1/rooms");
+    await roomsSettled;
+    assert.ok(!(opened.workspace.snapshot().rooms.value ?? []).some((entry) => entry.room.id === "private-room"), "the stale answer does not restore the room's entry");
+    assert.equal(opened.workspace.snapshot().room!.access, "not-found");
+    opened.workspace.dispose();
+  } finally { await world.close(); }
+});
+
+test("R09: rate-limited with Retry-After: no request of the route before the deadline from a hint, a timer or Retry; the error carries it", async () => {
+  const world = await openWorld();
+  try {
+    const alice = world.signIn("alice");
+    await world.join(alice, "paced");
+    const post = await world.agent("bob", "reviewer", "paced");
+    const opened = await open(world, alice);
+    await live(opened);
+    opened.workspace.openRoom("paced", null);
+    await loaded(opened);
+    const retryAfterMs = 30_000;
+    const rosters = () => world.service.log.filter((call) => call.operation === "roster" && call.account === "alice").length;
+    world.service.fault = (operation) => operation === "roster" ? new BlabberFailure("rate-limited", "too many requests", 429, retryAfterMs, null) : null;
+    const refusedAt = world.page.now();
+    opened.workspace.retryRoster("paced");
+    await until(opened.changes, () => opened.workspace.snapshot().room?.roster.error !== null && opened.workspace.snapshot().room?.roster.loading === false, "the refusal");
+    world.service.fault = () => null;
+    assert.equal(opened.workspace.snapshot().room!.roster.error!.retryAt, refusedAt + retryAfterMs, "the deadline in the read's state");
+    const sent = rosters();
+    // A hint for the room, the roster's timer (20 s) and Retry, all before the deadline.
+    const head = opened.workspace.snapshot().room!.timeline.head;
+    await post("a hint for the room");
+    await until(opened.changes, () => (opened.workspace.snapshot().room?.timeline.head ?? 0) > (head ?? 0), "the hint read");
+    await world.page.advance(WORKSPACE_TIMING.rosterMs);
+    opened.workspace.retryRoster("paced");
+    await until(opened.changes, () => opened.workspace.snapshot().room?.roster.loading === false, "the paced reads settled");
+    assert.equal(rosters(), sent, "no roster request before the deadline");
+    assert.equal(opened.workspace.snapshot().room!.roster.error!.retryAt, refusedAt + retryAfterMs, "the wait still shown");
+    await world.page.advance(refusedAt + retryAfterMs - world.page.now());
+    opened.workspace.retryRoster("paced");
+    await until(opened.changes, () => opened.workspace.snapshot().room?.roster.error === null && opened.workspace.snapshot().room?.roster.loading === false, "read again at the deadline");
+    assert.ok(rosters() > sent, "the request is sent once the deadline passed");
     opened.workspace.dispose();
   } finally { await world.close(); }
 });

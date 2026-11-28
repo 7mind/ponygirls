@@ -139,6 +139,9 @@ export function Timeline({ room, view, names, directOnly, retentionDays, loadOld
   if (view.loading && view.messages.length === 0) {
     content = <div className="tl-sk" aria-busy="true"><p className="sr-only" role="status">Loading messages…</p>
       {[1, 2, 3, 4, 5].map((index) => <div key={index} className="msg msg-sk"><span className="skeleton sk-30" /><span className="skeleton" /><span className="skeleton sk-60" /></div>)}</div>;
+  } else if (shown.length === 0 && !view.startReached && view.olderError !== null && !view.olderLoading) {
+    // Older pages may hold something, but reading them failed: the notice above the timeline says so, with its Retry.
+    content = <div className="empty timeline-empty"><UiIcon name="alert" /><p>Nothing to show until older messages can be read.</p></div>;
   } else if (shown.length === 0 && !view.startReached) {
     // Nothing shown yet, but older pages may hold something: they are being read.
     content = <div className="list-foot" role="status"><span className="spinner" aria-hidden="true" />Loading older messages…</div>;
