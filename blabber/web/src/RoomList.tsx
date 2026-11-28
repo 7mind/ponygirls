@@ -37,11 +37,16 @@ export interface RoomListProps {
   join: ReactNode;
   /** Opens the Join dialog for a room of the account the person has not joined. */
   openJoin(room: string): void;
+  /** An administrator's "My rooms | All rooms" (N25, view 1k; one state of the page, never stored); `null` for an
+   * account that is none. */
+  all: { shown: boolean; show(all: boolean): void } | null;
 }
 
-/** The room list (9.4, 1a to 1j): the account's rooms; archived ones collapsed (choice 13); the join form. */
-export function RoomList({ rooms, offline, now, notice, retry, reconnect, join, openJoin }: RoomListProps) {
-  const entries = (rooms.value ?? []).filter((entry) => entry.member);
+/** The room list (9.4, 1a to 1k): the account's rooms, and for an administrator every room (1k); archived ones collapsed
+ * (choice 13); the join form. */
+export function RoomList({ rooms, offline, now, notice, retry, reconnect, join, openJoin, all }: RoomListProps) {
+  const everyRoom = all !== null && all.shown;
+  const entries = (rooms.value ?? []).filter((entry) => everyRoom || entry.member);
   const open = entries.filter((entry) => entry.room.archivedAt === undefined);
   const archived = entries.filter((entry) => entry.room.archivedAt !== undefined);
   const today = localDay(new Date(now()).toISOString());
@@ -62,7 +67,12 @@ export function RoomList({ rooms, offline, now, notice, retry, reconnect, join, 
     </>;
   } else content = null;
   return <main className="page page-narrow rooms-page" id="main" tabIndex={-1}>
-    <div className="page-head"><div><h1 className="page-title">Rooms</h1><p className="page-sub">Rooms of your account: where you joined, or where your agent sessions are or were.</p></div></div>
+    <div className="page-head"><div><h1 className="page-title">Rooms</h1><p className="page-sub">{everyRoom
+      ? "Every room on this server. Rooms marked \"not a member\" are read as administrator."
+      : "Rooms of your account: where you joined, or where your agent sessions are or were."}</p></div>
+      {all !== null && <div className="segmented" role="group" aria-label="Which rooms">
+        <button type="button" aria-pressed={!all.shown} onClick={() => all.show(false)}>My rooms</button>
+        <button type="button" aria-pressed={all.shown} onClick={() => all.show(true)}>All rooms</button></div>}</div>
     {notice}
     {offline && <div className="notice notice-warn" role="status"><UiIcon name="alert" /><div className="grow"><div className="notice-title">Offline</div>
       {rooms.readAt === null ? "The list may be out of date." : `The list below is from ${localClock(rooms.readAt)} and may be out of date.`}

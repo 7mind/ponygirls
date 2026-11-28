@@ -212,9 +212,10 @@ export function Composer({ room, account, limits, part, participants, paced, off
 }
 
 /** The composer replaced (choice 2, views 5n and 5o): "Join to post" with Join…, or the archived room. */
-export function ComposerReplaced({ kind, join }: { kind: "join" | "archived"; join(): void }) {
+export function ComposerReplaced({ kind, join, unarchive }: { kind: "join" | "archived"; join(): void; unarchive: (() => void) | null }) {
   if (kind === "archived") return <div className="composer composer-replaced" role="region" aria-label="Composer"><UiIcon name="archive" />
-    <span className="grow">This room is archived. Its history stays readable; nobody can post or join.</span></div>;
+    <span className="grow">This room is archived. Its history stays readable; nobody can post or join.</span>
+    {unarchive !== null && <button type="button" className="btn" onClick={unarchive}>Unarchive…</button>}</div>;
   return <div className="composer composer-replaced" role="region" aria-label="Composer"><UiIcon name="info" />
     <span className="grow">Join to post. Joining makes you visible in the roster and addressable by every agent in this room.</span>
     <button type="button" className="btn btn-primary" onClick={join}>Join…</button></div>;

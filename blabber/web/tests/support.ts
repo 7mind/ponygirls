@@ -16,6 +16,7 @@ import { ManualScheduler, TEST_EPOCH_MS } from "../../contract-suite/src/memory/
 import type { LivePeer } from "../../contract-suite/src/memory/live.ts";
 import { actorOf, type MemoryBlabber } from "../../contract-suite/src/memory/service.ts";
 import { contractService, memoryProfile } from "../../contract-suite/src/memory/world.ts";
+import type { OthersDirectPolicy } from "../../contract-suite/src/client.ts";
 import { Api } from "../src/api.ts";
 import type { RequestOf, ResultOf, RouteName } from "../src/wire.ts";
 import { HistoryRequest } from "@ponygirls/blabber-api/blabber/api/HistoryRequest.js";
@@ -199,9 +200,12 @@ export function heedlessFetch(cookie: { value: string }, origin: string, gate: G
   };
 }
 
-export async function openWorld(): Promise<World> {
+export function openWorld(): Promise<World> { return openWorldWith("allowed"); }
+
+/** A world whose service allows an administrator's `othersDirect` or refuses it (`administrators.othersDirect`, P10). */
+export async function openWorldWith(othersDirect: OthersDirectPolicy): Promise<World> {
   const scheduler = new ManualScheduler(TEST_EPOCH_MS);
-  const service = contractService(scheduler, memoryProfile("allowed"));
+  const service = contractService(scheduler, memoryProfile(othersDirect));
   const bridge = await openHttpBridge(service, PRODUCTION_LIMITS, 0, []);
   const page = new PageClock(TEST_EPOCH_MS);
   const tokens = new Map<string, string>();
