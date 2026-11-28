@@ -7,7 +7,7 @@ import { focusMenu, menuKeys, useOverlay } from "./overlay.ts";
 import { RetryButton } from "./Retry.tsx";
 import { UiIcon } from "./Masthead.tsx";
 import { Roster } from "./Roster.tsx";
-import { ROOMS_HASH, roomHash } from "./router.ts";
+import { ROOMS_HASH, roomHash, SEARCH_HASH } from "./router.ts";
 import { Timeline, type MessageActions, type Names, type PendingActions, type PendingView } from "./Timeline.tsx";
 import { countText, localClock, noAnswerWords, refusalMessage } from "./words.ts";
 import type { RoomView } from "./workspace.ts";
@@ -57,10 +57,10 @@ export interface AdminView {
   unarchive(): void;
 }
 
-/** The room's menu (N10): Copy link to room, Leave room while the person is joined; for an administrator the section
+/** The room's menu (N10): Copy link to room, Search this room (choice 10), Leave room while the person is joined; for an administrator the section
  * "Administrator" (4e, 4h): the switch in a member room, as a `menuitemcheckbox` drawn as the switch (N36), then Archive
  * room… or Unarchive room…. Choosing an entry closes the menu. */
-function RoomMenu({ room, leave, admin, archived }: { room: string; leave: (() => void) | null; admin: AdminView | null; archived: boolean }) {
+function RoomMenu({ room, leave, admin, archived, search }: { room: string; leave: (() => void) | null; admin: AdminView | null; archived: boolean; search: (() => void) | null }) {
   const overlay = useOverlay();
   const menu = useRef<HTMLDivElement>(null);
   const [status, setStatus] = useState("");
@@ -75,6 +75,7 @@ function RoomMenu({ room, leave, admin, archived }: { room: string; leave: (() =
     <span className="sr-only" role="status">{status}</span>
     {overlay.open && <div className="menu" role="menu" aria-label="Room" ref={menu} onKeyDown={menuKeys}>
       <button type="button" className="menu-item" role="menuitem" tabIndex={-1} onClick={() => void copy()}><UiIcon name="link" />Copy link to room</button>
+      {search !== null && <button type="button" className="menu-item" role="menuitem" tabIndex={-1} onClick={() => { overlay.close(false); search(); }}><UiIcon name="search" />Search this room</button>}
       {leave !== null && <button type="button" className="menu-item" role="menuitem" tabIndex={-1} onClick={() => { overlay.close(true); leave(); }}><UiIcon name="arrow-left" />Leave room</button>}
       {admin !== null && <>
         <div className="menu-sep" role="separator" /><div className="menu-label">Administrator</div>
@@ -140,6 +141,10 @@ export interface RoomPageProps {
   remove(participant: Participant): (() => void) | null;
   /** The administrator's part; `null` for an account that is no administrator. */
   admin: AdminView | null;
+  /** "Search this room" (choice 10); `null` where the room cannot be searched. */
+  search: (() => void) | null;
+  /** The person opened a search hit here (9g, N16): a target that is gone says so, with "Back to results". */
+  fromSearch: boolean;
 }
 
 /** Whether the room is archived as the page shows it: the roster's room first, then the list's. The room menu, the
@@ -149,9 +154,18 @@ export function roomArchived(view: RoomView, entry: RoomEntry | null): boolean {
   return info !== null && info.archivedAt !== undefined;
 }
 
+/** Input types that take no typed text: "/" there is no character typed into a field. */
+const NOT_TYPED = new Set(["button", "checkbox", "color", "file", "hidden", "image", "radio", "range", "reset", "submit"]);
+/** Whether a key pressed in `target` types into an editable control (a text field, the composer, a select, editable content). */
+function editable(target: EventTarget | null): boolean {
+  if (!(target instanceof HTMLElement)) return false;
+  if (target.isContentEditable || target instanceof HTMLTextAreaElement || target instanceof HTMLSelectElement) return true;
+  return target instanceof HTMLInputElement && !NOT_TYPED.has(target.type);
+}
+
 /** The room page (choice 1): rail, timeline with the composer below it, a roster that can be collapsed; drawers when narrow. */
 export function RoomPage({ view, entry, rooms, account, bar, stale, now, loadOlder, retryTimeline, retryOlder, retryRoster, dismissTarget, composer, join, leave, actions, pending,
-  pendingActions, readFrom, displayed, message, remove, admin }: RoomPageProps) {
+  pendingActions, readFrom, displayed, message, remove, admin, search, fromSearch }: RoomPageProps) {
   const [drawer, setDrawer] = useState<"none" | "rail" | "roster">("none");
   const [leaveError, setLeaveError] = useState<string | null>(null);
   const leaveRoom = leave === null ? null : () => {
@@ -181,6 +195,21 @@ export function RoomPage({ view, entry, rooms, account, bar, stale, now, loadOld
   useEffect(() => { setDrawer("none"); setLeaveError(null); }, [view.id]);
 
   const readable = view.access === "readable";
+  // View 9b: "/" pressed outside an editable control (and outside a dialog) searches this room, as its menu's "Search
+  // this room" does; in the composer and every other editable control it types a slash.
+  const searchHere = useRef(search);
+  searchHere.current = readable ? search : null;
+  useEffect(() => {
+    const key = (event: KeyboardEvent) => {
+      const start = searchHere.current;
+      if (start === null || event.key !== "/" || event.ctrlKey || event.metaKey || event.altKey || event.isComposing || event.defaultPrevented || editable(event.target)
+        || (event.target instanceof Element && event.target.closest('[role="dialog"], [role="alertdialog"]') !== null)) return;
+      event.preventDefault();
+      start();
+    };
+    document.addEventListener("keydown", key);
+    return () => document.removeEventListener("keydown", key);
+  }, []);
   const roster = view.roster.value;
   const participants: readonly Participant[] = roster?.participants ?? [];
   const names: Names = {
@@ -212,7 +241,7 @@ export function RoomPage({ view, entry, rooms, account, bar, stale, now, loadOld
             <UiIcon name="mail" small /><span className="hide-sm">Direct only</span><span className="show-sm">Direct</span></button>}
           {readable && <button type="button" className="btn btn-ghost roster-toggle" aria-controls="room-roster" aria-expanded={rosterShown} aria-label="Roster" onClick={() => toggle("roster")}>
             <UiIcon name="users" /><span className="hide-sm">{active}</span></button>}
-          <RoomMenu room={view.id} leave={leaveRoom} admin={readable ? admin : null} archived={archived} />
+          <RoomMenu room={view.id} leave={leaveRoom} admin={readable ? admin : null} archived={archived} search={readable ? search : null} />
         </div>
       </header>
       {readable && admin !== null && <AdminBanner member={admin.member} on={admin.switchOn} toggle={admin.toggle} join={admin.member ? null : join} />}
@@ -221,9 +250,13 @@ export function RoomPage({ view, entry, rooms, account, bar, stale, now, loadOld
       {leaveError !== null && <div className="room-notice"><div className="notice notice-danger" role="alert"><UiIcon name="alert" /><div className="grow">
         <div className="notice-title">The room could not be left</div>{leaveError}</div>
         <button type="button" className="btn btn-ghost btn-sm btn-icon" aria-label="Dismiss" onClick={() => setLeaveError(null)}><UiIcon name="x" /></button></div></div>}
-      {readable && view.timeline.target !== null && !view.timeline.target.found && !view.timeline.loading && <div className="room-notice"><div className="notice notice-warn" role="status"><UiIcon name="alert" />
-        <div className="grow">This message is no longer available. The room is open at its newest messages.</div>
-        <button type="button" className="btn btn-ghost btn-sm btn-icon" aria-label="Dismiss" onClick={dismissTarget}><UiIcon name="x" /></button></div></div>}
+      {readable && view.timeline.target !== null && !view.timeline.target.found && !view.timeline.loading && (fromSearch
+        ? <div className="room-notice"><div className="notice notice-warn" role="status" data-gone-hit=""><UiIcon name="alert" />
+          <div className="grow">This message is no longer available: retention removed it after your search. The room is open at its newest messages.
+            <div className="notice-actions"><a className="btn btn-sm" href={SEARCH_HASH}><UiIcon name="arrow-left" small />Back to results</a></div></div></div></div>
+        : <div className="room-notice"><div className="notice notice-warn" role="status"><UiIcon name="alert" />
+          <div className="grow">This message is no longer available. The room is open at its newest messages.</div>
+          <button type="button" className="btn btn-ghost btn-sm btn-icon" aria-label="Dismiss" onClick={dismissTarget}><UiIcon name="x" /></button></div></div>)}
       {readable && timelineError && <div className="room-notice"><div className="notice notice-danger" role="alert"><UiIcon name="alert" /><div className="grow">
         <div className="notice-title">New messages could not be read</div>The server answered with an error. The messages below stay.
         <div className="notice-actions"><RetryButton retryAt={timelineError.retryAt} now={now} onClick={retryTimeline} /></div></div></div></div>}

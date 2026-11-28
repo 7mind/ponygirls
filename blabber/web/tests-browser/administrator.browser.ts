@@ -95,7 +95,7 @@ test("4e, 4f, 4j: the entry in the menu's section Administrator above Archive ro
     assert.equal(await banner(page).count(), 0, "4e: no banner while off");
     await roomMenuButton(page).click();
     same(await roomMenu(page).locator('[role="menuitem"], [role="menuitemcheckbox"]').allInnerTexts().then((items) => items.map((item) => item.trim())),
-      ["Copy link to room", "Leave room", SWITCH, "Archive room…"], "the menu's entries, the switch above Archive room…");
+      ["Copy link to room", "Search this room", "Leave room", SWITCH, "Archive room…"], "the menu's entries (4e), the switch above Archive room…");
     same(await text(roomMenu(page).locator(".menu-label")), "Administrator", "the section Administrator");
     assert.equal(await switchEntry(page).getAttribute("aria-checked"), "false", "the entry off");
     await switchEntry(page).click();
@@ -174,7 +174,7 @@ test("1k, 4b, 4c: the administrator's list with all rooms; a room of others with
     assert.equal(await page.getByRole("navigation", { name: "Rooms" }).getByRole("link", { name: /list-theirs/ }).count(), 0, "the rail holds member rooms only");
     await roomMenuButton(page).click();
     same(await roomMenu(page).locator('[role="menuitem"], [role="menuitemcheckbox"]').allInnerTexts().then((items) => items.map((item) => item.trim())),
-      ["Copy link to room", "Archive room…"], "a room of others: no switch in the menu (the banner holds it), Archive room…");
+      ["Copy link to room", "Search this room", "Archive room…"], "a room of others: no switch in the menu (the banner holds it), Archive room…");
     await page.keyboard.press("Escape");
     await bannerSwitch(page).click();
     await othersShown(page, theirs);
@@ -192,7 +192,7 @@ test("4g: a member who is no administrator has no section Administrator and no s
     await message(page, seeded.room).waitFor();
     await roomMenuButton(page).click();
     same(await roomMenu(page).locator('[role="menuitem"], [role="menuitemcheckbox"]').allInnerTexts().then((items) => items.map((item) => item.trim())),
-      ["Copy link to room", "Leave room"], "the menu of a member");
+      ["Copy link to room", "Search this room", "Leave room"], "the menu of a member (4g)");
     assert.equal(await roomMenu(page).locator(".menu-label").count(), 0, "no section Administrator");
     await page.keyboard.press("Escape");
     assert.equal(await banner(page).count(), 0, "no banner");

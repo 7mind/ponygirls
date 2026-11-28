@@ -18,6 +18,7 @@ import { actorOf, type MemoryBlabber } from "../../contract-suite/src/memory/ser
 import { contractService, memoryProfile } from "../../contract-suite/src/memory/world.ts";
 import type { OthersDirectPolicy } from "../../contract-suite/src/client.ts";
 import { Api } from "../src/api.ts";
+import { serviceServing, type SearchModes } from "./search-world.ts";
 import type { RequestOf, ResultOf, RouteName } from "../src/wire.ts";
 import { HistoryRequest } from "@ponygirls/blabber-api/blabber/api/HistoryRequest.js";
 import type { LiveRuntime, SocketLike } from "../src/live.ts";
@@ -203,9 +204,18 @@ export function heedlessFetch(cookie: { value: string }, origin: string, gate: G
 export function openWorld(): Promise<World> { return openWorldWith("allowed"); }
 
 /** A world whose service allows an administrator's `othersDirect` or refuses it (`administrators.othersDirect`, P10). */
-export async function openWorldWith(othersDirect: OthersDirectPolicy): Promise<World> {
+export function openWorldWith(othersDirect: OthersDirectPolicy): Promise<World> {
+  return openWorldOf((scheduler) => contractService(scheduler, memoryProfile(othersDirect)));
+}
+
+/** A world whose service lists the search modes `served` (which a case may change while it runs). */
+export function openWorldServing(served: SearchModes): Promise<World> {
+  return openWorldOf((scheduler) => serviceServing(scheduler, PRODUCTION_LIMITS, "allowed", served));
+}
+
+async function openWorldOf(make: (scheduler: ManualScheduler) => MemoryBlabber): Promise<World> {
   const scheduler = new ManualScheduler(TEST_EPOCH_MS);
-  const service = contractService(scheduler, memoryProfile(othersDirect));
+  const service = make(scheduler);
   const bridge = await openHttpBridge(service, PRODUCTION_LIMITS, 0, []);
   const page = new PageClock(TEST_EPOCH_MS);
   const tokens = new Map<string, string>();

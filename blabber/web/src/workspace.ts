@@ -34,6 +34,13 @@
  *   the page's origin or session, and the workspace ends (`refused`).
  * - `rate-limited` with `Retry-After`: no request of that route is sent before the server's deadline, whatever asks for
  *   it (a hint, a timer, Retry); the read's error carries the deadline.
+ * - Search (U18, `search.ts`): one search at a time, under the current epoch like every read, paced like every route;
+ *   an administrator's search in a room of others is privileged and goes with the epoch (purged on a `rooms` frame,
+ *   read again after a reduction, gone with the workspace), before any read of the new epoch starts and before any
+ *   subscriber is told. A search's `not-found` of a named room is a loss of the room (`lose`); its accepted answer is a
+ *   read of the room under its epoch.
+ * - An authority transition (a purge, a reduction, a loss, a replaced credential, a confirmed role) is told to the
+ *   subscribers once, when its synchronous part is complete (`transition`): never a state between.
  * - Nothing of a workspace is written to browser storage.
  * - Two authorities (P1). The person's acts (join, leave, say, the read mark, drafts: `Participation`) belong to the
  *   actor and end only with the workspace, or with their room when the room leaves the page (its access lost); no change
@@ -55,6 +62,7 @@ import { Aborted, ApiFailure, FAILURE_CODE, FAILURE_REASON, InvalidResponse, Net
 import { LIVE_TIMING, LiveConnection, type LiveRuntime, type LiveState } from "./live.ts";
 import { Participation, type MutationOutcome, type MutationRoute, type ParticipationSnapshot } from "./participation.ts";
 import { Presence } from "@ponygirls/blabber-api/blabber/api/Presence.js";
+import { Search, type SearchSnapshot, type SearchSpec } from "./search.ts";
 import { PROTOCOL_VERSION, type RequestOf, type ResultOf, type RouteName } from "./wire.ts";
 
 /** The page's own timers (design 9.5): the roster of an open room every 20 s, everything every 60 s; `attemptMs`: the
@@ -150,6 +158,8 @@ export interface WorkspaceSnapshot {
   departed: ReadonlySet<string>;
   /** Per route, the server's `Retry-After` deadline before which it is not sent. */
   paced: ReadonlyMap<RouteName, number>;
+  /** The page's search (U18): read under this authority, privileged in a room of others (rule 9.13.7). */
+  search: SearchSnapshot;
 }
 
 export interface WorkspaceDeps {
@@ -264,6 +274,9 @@ export class Workspace {
   private rosterTimer: number | null = null;
   private catchUpTimer: number | null = null;
   private listeners = new Set<() => void>();
+  /** The depth of authority transitions under way (`transition`), and whether a change waits to be told at their end. */
+  private transitions = 0;
+  private untold = false;
   private cached: WorkspaceSnapshot | null = null;
   private readonly participation: Participation;
   /** Rooms the person left in this page, with the count of list reads started before (P7). */
@@ -273,6 +286,7 @@ export class Workspace {
    * started when it became known (U16-01). */
   private readonly known = new Map<string, number>();
   private know(room: string): void { if (!this.known.has(room)) this.known.set(room, this.listReads); }
+  private readonly search: Search;
 
   constructor(identity: Identity, deps: WorkspaceDeps) {
     this.identity = identity;
@@ -295,6 +309,22 @@ export class Workspace {
       marked: () => this.readRooms(),
       // Moderation: what it changed (the roster, a System line, the list's archived mark) is read again (P1).
       moderated: (room) => this.refresh(room),
+    });
+    this.search = new Search({
+      now: () => this.deps.clock.now(),
+      authority: () => { const epoch = this.epoch; return { signal: epoch.aborts.signal, current: () => this.holds(epoch), seen: (room) => { epoch.seen.add(room); } }; },
+      request: (name, request, signal, current) => this.request(name, request, signal, current),
+      pause: (route, signal) => this.pauseOf(route, signal),
+      // An administrator's search in a room the list does not show as a member room (or before a list told it).
+      privileged: (room) => this.identity.admin && room !== null && !this.member(room),
+      confirming: () => this.confirming,
+      scopeRooms: (includeArchived) => this.rooms.value === null ? null
+        : this.rooms.value.filter((entry) => entry.member && (includeArchived || entry.room.archivedAt === undefined)).length,
+      account: () => this.identity.userId,
+      refused: (error) => this.refusedPage(error),
+      retryAt: (error) => this.retryAt(error),
+      lost: (room) => this.lose(room),
+      changed: () => this.changed(),
     });
     this.updateRequired = !identity.versions.supported.includes(PROTOCOL_VERSION);
     this.readRooms();
@@ -332,6 +362,7 @@ export class Workspace {
         identity: this.identity, live: this.liveState, lastHeartbeat: this.heartbeat, lastUpdate: this.lastUpdate, updateRequired: this.updateRequired,
         rooms: this.rooms, room: room === undefined ? null : this.view(room), othersDirect: this.switchOn, switchRefused: this.switchRefusal === "refused", authority: this.authority,
         participation: this.participation.snapshot(), departed: new Set(this.departed.keys()), paced: new Map([...this.paced.entries()].map(([name, { at }]) => [name, at])),
+        search: this.search.snapshot(),
       };
     }
     return this.cached;
@@ -345,20 +376,22 @@ export class Workspace {
   authorize(identity: Identity): void {
     if (this.ended) return;
     if (identity.userId !== this.identity.userId || identity.tokenId !== this.identity.tokenId) throw new Error("authority of another credential");
-    const before = this.identity;
-    const confirming = this.confirming;
-    this.identity = identity;
-    this.confirming = false;
-    // P10: the role stayed after a refusal of the switch: this server does not allow it; after a demotion nothing is said.
-    if (this.switchRefusal === "awaiting") this.switchRefusal = identity.admin ? "refused" : null;
-    if (!identity.admin) this.switchRefusal = null;
-    // Once this page's version is no longer served, it stays so until the page is reloaded.
-    this.updateRequired = this.updateRequired || !identity.versions.supported.includes(PROTOCOL_VERSION);
-    if (before.admin && !identity.admin) { this.switchOn = false; this.revise(true); }
-    else if (!before.admin && identity.admin) this.revise(false);
-    // The role is confirmed: privileged reads start again (with the switch, every timeline anew).
-    else if (confirming) this.revise(this.switchOn);
-    this.changed();
+    this.transition(() => {
+      const before = this.identity;
+      const confirming = this.confirming;
+      this.identity = identity;
+      this.confirming = false;
+      // P10: the role stayed after a refusal of the switch: this server does not allow it; after a demotion nothing is said.
+      if (this.switchRefusal === "awaiting") this.switchRefusal = identity.admin ? "refused" : null;
+      if (!identity.admin) this.switchRefusal = null;
+      // Once this page's version is no longer served, it stays so until the page is reloaded.
+      this.updateRequired = this.updateRequired || !identity.versions.supported.includes(PROTOCOL_VERSION);
+      if (before.admin && !identity.admin) { this.switchOn = false; this.revise(true); }
+      else if (!before.admin && identity.admin) this.revise(false);
+      // The role is confirmed: privileged reads start again (with the switch, every timeline anew).
+      else if (confirming) this.revise(this.switchOn);
+      this.changed();
+    });
   }
 
   /**
@@ -368,27 +401,31 @@ export class Workspace {
   replaceCredential(identity: Identity): void {
     if (this.ended) return;
     if (identity.userId !== this.identity.userId) throw new Error("a credential of another account");
-    this.identity = identity;
-    this.switchOn = false;
-    this.switchRefusal = null;
-    this.updateRequired = this.updateRequired || !identity.versions.supported.includes(PROTOCOL_VERSION);
-    this.live?.stop();
-    this.live = null;
-    this.liveState = { kind: "connecting" };
-    this.opens = 0;
-    this.revise(true);
-    this.startLive();
-    this.changed();
+    this.transition(() => {
+      this.identity = identity;
+      this.switchOn = false;
+      this.switchRefusal = null;
+      this.updateRequired = this.updateRequired || !identity.versions.supported.includes(PROTOCOL_VERSION);
+      this.live?.stop();
+      this.live = null;
+      this.liveState = { kind: "connecting" };
+      this.opens = 0;
+      this.revise(true);
+      this.startLive();
+      this.changed();
+    });
   }
 
   /** The credential may have been replaced by the same account (another tab's notice, P9): what was read goes and is
    * read again after the shell's identity read; the acts stay. */
   reduceReads(): void {
     if (this.ended) return;
-    this.switchOn = false;
-    this.switchRefusal = null;
-    this.revise(true);
-    this.changed();
+    this.transition(() => {
+      this.switchOn = false;
+      this.switchRefusal = null;
+      this.revise(true);
+      this.changed();
+    });
   }
 
   /** The page shows `room` (opened at `target`, a sequence, or at its newest messages). */
@@ -470,10 +507,12 @@ export class Workspace {
   setOthersDirect(on: boolean): void {
     if (on && !this.identity.admin) throw new Error("the switch for others' direct messages needs an administrator");
     if (on === this.switchOn || this.ended) return;
-    this.switchOn = on;
-    if (on) this.switchRefusal = null;
-    this.revise(true);
-    this.changed();
+    this.transition(() => {
+      this.switchOn = on;
+      if (on) this.switchRefusal = null;
+      this.revise(true);
+      this.changed();
+    });
   }
 
   /** The person dismissed the line of P10. */
@@ -482,6 +521,24 @@ export class Workspace {
     this.switchRefusal = null;
     this.changed();
   }
+
+  // ── Search (U18): one search at a time, read under the current authority; never `othersDirect` (N40) ───────────
+
+  /** The person pressed Enter in a search field, or changed a setting of a submitted search: its first page. */
+  submitSearch(spec: SearchSpec): void { if (!this.ended) this.search.submit(spec); }
+  /** Another page of the search shown, in the mode it started in. */
+  searchPage(offset: number): void { if (!this.ended) this.search.goTo(offset); }
+  retrySearch(): void { if (!this.ended) this.search.retry(); }
+  /** A search afresh from `origin` (choice 10): from a room's menu with the scope "This room" (`scoped`), from the
+   * masthead with every room of which the account is a member. */
+  beginSearch(origin: string | null, scoped: boolean): void { if (!this.ended) this.search.begin(origin, scoped); }
+  /** A search afresh from the masthead's field with its first page: what an earlier search showed goes only once `spec`
+   * passed every check (a refused one changes nothing but the refusal). */
+  submitSearchAfresh(origin: string | null, spec: SearchSpec): void { if (!this.ended) this.search.submitAfresh(origin, spec); }
+  /** The search page is shown: the modes it offers come from the capabilities. */
+  wantSearchModes(): void { if (!this.ended) this.search.wantCapabilities(); }
+  /** The person opened the hit `seq` of `room` (9g). */
+  openHit(room: string, seq: number): void { if (!this.ended) this.search.open(room, seq); }
 
   // ── Moderation (U17): the person's acts (P1); the server decides whether the actor may ──────────────────────────
 
@@ -542,6 +599,7 @@ export class Workspace {
     if (this.ended) return;
     this.ended = true;
     this.epoch.aborts.abort();
+    this.search.dispose();
     this.participation.dispose();
     this.live?.stop();
     this.clearRoster();
@@ -577,7 +635,17 @@ export class Workspace {
   private changed(): void {
     if (this.ended) return;
     this.cached = null;
+    if (this.transitions > 0) { this.untold = true; return; }
     for (const listener of [...this.listeners]) listener();
+  }
+
+  /** The synchronous part of an authority transition (a purge, a reduction, a loss, a replaced credential): its
+   * subscribers are told once, when it is complete, never of a state between (the old search's answer with the new
+   * authority). */
+  private transition(body: () => void): void {
+    this.transitions++;
+    try { body(); } finally { this.transitions--; }
+    if (this.transitions === 0 && this.untold) { this.untold = false; this.changed(); }
   }
 
   /**
@@ -585,7 +653,9 @@ export class Workspace {
    * `reduce`: what the page may show can have shrunk, and everything read under the old epoch is discarded first. Then
    * the list and the opened room are read again.
    */
-  private revise(reduce: boolean): void {
+  private revise(reduce: boolean): void { this.transition(() => this.reviseNow(reduce)); }
+
+  private reviseNow(reduce: boolean): void {
     this.epoch.aborts.abort();
     this.epoch = new Epoch(this.switchOn && !this.confirming);
     this.lostAt.clear();
@@ -598,6 +668,8 @@ export class Workspace {
       for (const data of this.data.values()) { data.timeline.olderLoading = false; data.roster = { ...data.roster, loading: false }; }
     }
     this.cached = null;
+    // The search's old payload goes before any read of the new epoch starts and before anybody is told.
+    this.search.revised(reduce);
     this.readRooms();
     if (this.current !== null) {
       if (!this.data.has(this.current)) this.reset(this.current);
@@ -616,7 +688,7 @@ export class Workspace {
   private holdsPrivileged(): boolean {
     if (this.epoch.othersDirect) return true;
     if (!this.identity.admin) return false;
-    return (this.rooms.value ?? []).some((entry) => !entry.member) || [...this.data.keys()].some((room) => !this.member(room));
+    return (this.rooms.value ?? []).some((entry) => !entry.member) || [...this.data.keys()].some((room) => !this.member(room)) || this.search.holdsPrivileged();
   }
 
   /**
@@ -625,7 +697,9 @@ export class Workspace {
    * entries and rosters; their timelines read with the switch wait in their loading state until the identity confirms
    * the role (P11), the others stay.
    */
-  private purgePrivileged(): void {
+  private purgePrivileged(): void { this.transition(() => this.purgeNow()); }
+
+  private purgeNow(): void {
     const withSwitch = this.epoch.othersDirect;
     this.confirming = true;
     this.epoch.aborts.abort();
@@ -644,6 +718,9 @@ export class Workspace {
       } else { data.timeline.olderLoading = false; data.roster = { ...data.roster, loading: false }; }
     }
     this.cached = null;
+    // A privileged search's hits, excerpts, counts and `pending` go now, before any read starts and before anybody is
+    // told; it is read again once the role is confirmed.
+    this.search.purged();
     this.readRooms();
     if (this.current !== null) this.loadRoom(this.current);
   }
@@ -836,11 +913,13 @@ export class Workspace {
       if (error instanceof ApiFailure && error.code === FAILURE_CODE.forbidden && epoch.othersDirect) {
         // The switch is no longer granted (a demotion, the service's setting): everything read with it goes; the identity
         // read that follows tells which (P10).
-        this.switchOn = false;
-        this.switchRefusal = "awaiting";
-        this.revise(true);
-        this.deps.identify();
-        this.changed();
+        this.transition(() => {
+          this.switchOn = false;
+          this.switchRefusal = "awaiting";
+          this.revise(true);
+          this.deps.identify();
+          this.changed();
+        });
         return null;
       }
       if (this.refusedPage(error)) return null;
@@ -856,23 +935,27 @@ export class Workspace {
   /** A room read or listed under this epoch is lost: everything read under the epoch goes (a demotion or retention may
    * have taken more than this room), its requests are aborted, the identity is read again, then everything else. */
   private reduceForLoss(lost: readonly string[]): void {
-    // The rooms lost leave the page, and their acts with them (P1); the acts of other rooms stay.
-    for (const room of lost) { this.known.delete(room); this.participation.forget(room); }
-    this.revise(true);
-    this.deps.identify();
-    this.changed();
+    this.transition(() => {
+      // The rooms lost leave the page, and their acts with them (P1); the acts of other rooms stay.
+      for (const room of lost) { this.known.delete(room); this.participation.forget(room); }
+      this.revise(true);
+      this.deps.identify();
+      this.changed();
+    });
   }
 
   /** The account may not read `room`: a room read or listed under this epoch reduces the epoch; any other loses what
    * was cached for it, its entry in the list as well, at once. */
   private lose(room: string): void {
     if (this.epoch.seen.has(room)) { this.reduceForLoss([room]); return; }
-    // Only a room this actor had access to leaves the page with its acts; a Join of a room never listed is not one.
-    if (this.known.delete(room)) this.participation.forget(room);
-    this.markLost(room);
-    if (this.data.has(room)) this.data.set(room, { id: room, generation: ++this.generations, access: "not-found", timeline: freshTimeline(), roster: empty() });
-    if (this.rooms.value !== null) this.rooms = { ...this.rooms, value: this.rooms.value.filter((entry) => entry.room.id !== room) };
-    this.changed();
+    this.transition(() => {
+      // Only a room this actor had access to leaves the page with its acts; a Join of a room never listed is not one.
+      if (this.known.delete(room)) this.participation.forget(room);
+      this.markLost(room);
+      if (this.data.has(room)) this.data.set(room, { id: room, generation: ++this.generations, access: "not-found", timeline: freshTimeline(), roster: empty() });
+      if (this.rooms.value !== null) this.rooms = { ...this.rooms, value: this.rooms.value.filter((entry) => entry.room.id !== room) };
+      this.changed();
+    });
   }
 
   private absorb(t: TimelineData, messages: readonly Message[]): void {
@@ -1031,9 +1114,11 @@ export class Workspace {
   /** `rooms`: the list, the role or the right to read a room changed. Privileged data is purged until the identity
    * confirms the role; without any, a new epoch keeps what is shown. The shell reads the identity again. */
   private roomsHint(): void {
-    if (this.holdsPrivileged()) this.purgePrivileged(); else this.revise(false);
-    this.deps.identify();
-    this.changed();
+    this.transition(() => {
+      if (this.holdsPrivileged()) this.purgePrivileged(); else this.revise(false);
+      this.deps.identify();
+      this.changed();
+    });
   }
 
   private opened(): void {
