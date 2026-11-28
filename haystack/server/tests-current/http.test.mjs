@@ -2,7 +2,7 @@ import {describe,it,before,after} from 'node:test';
 import assert from 'node:assert/strict';
 import http from 'node:http';
 import {randomUUID} from 'node:crypto';
-import {fixture,api,encode,decode,document,rid,sleep} from './fixture.mjs';
+import {fixture,api,encode,decode,document,rid,sleep,ReloadProbeRoute} from './fixture.mjs';
 
 describe('current Scala HTTP/auth/domain',()=>{
  let f;before(async()=>{f=await fixture();});after(async()=>{await f?.stop();});
@@ -147,8 +147,8 @@ describe('current Scala HTTP/auth/domain',()=>{
  it('reload revocation and fail-closed invalid replacement, without session secret logging',async()=>{
   const canary='SECRET-QUERY-CANARY';await f.call('/api/v1/search',encode(api.SearchRequest,new api.SearchRequest(canary,undefined,20,undefined,new api.SearchSort('key','asc'))),{token:f.tokens.bot});
   await f.reload(auth=>{auth.users=auth.users.filter(x=>x.id!=='bot');});await fault(await f.call('/api/v1/whoami',undefined,{method:'GET',token:f.tokens.bot}),401,'unauthorized');
-  await f.reload(auth=>{auth.users[0].passwordHashFile='/missing-synthetic-password';});await fault(await f.call('/api/v1/whoami',undefined,{method:'GET',token:f.tokens.alice}),503,'unavailable');
+  await f.reloadRefused(auth=>{auth.users[0].passwordHashFile='/missing-synthetic-password';});await fault(await f.call('/api/v1/whoami',undefined,{method:'GET',token:f.tokens.alice}),503,'unavailable');
   assert.ok(!f.output().includes(f.tokens.alice));assert.ok(!f.output().includes(f.tokens.bot));assert.ok(!f.output().includes(canary));
-  const allowed=new Set(['requestId','route','status','result','userId','tokenId','revision','durationMs']);assert.ok(f.logs().length>10);for(const row of f.logs()){for(const key of Object.keys(row))assert.ok(allowed.has(key));for(const key of ['requestId','route','status','result'])assert.ok(key in row);}
+  const allowed=new Set(['requestId','route','status','result','userId','tokenId','revision','durationMs']);assert.ok(f.logs().filter(row=>row.route!==ReloadProbeRoute).length>10);for(const row of f.logs()){for(const key of Object.keys(row))assert.ok(allowed.has(key));for(const key of ['requestId','route','status','result'])assert.ok(key in row);}
  });
 });
