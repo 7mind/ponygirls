@@ -62,7 +62,7 @@ import { PROTOCOL_VERSION, type RequestOf, type ResultOf, type RouteName } from 
 export interface WorkspaceTiming { rosterMs: number; catchUpMs: number; pageSize: number; attemptMs: number }
 export const WORKSPACE_TIMING: WorkspaceTiming = Object.freeze({ rosterMs: 20_000, catchUpMs: 60_000, pageSize: 50, attemptMs: 15_000 });
 
-/** The person's mutations (moderation included): their `unavailable` is paced by its `Retry-After` (P3, P5). */
+/** The person's mutations (moderation included). */
 const MUTATIONS: ReadonlySet<RouteName> = new Set<RouteName>(["join", "leave", "say", "readMark", "detach", "archive"]);
 const isMutation = (name: RouteName): name is MutationRoute => MUTATIONS.has(name);
 
@@ -88,7 +88,7 @@ export type WorkspaceEnd =
   | { kind: "refused"; message: string };
 
 /** A read that failed: a refusal of the server, or no answer. `retryAt`: the server's `Retry-After` deadline of a
- * `rate-limited` refusal, before which the route is not asked again. */
+ * `rate-limited` or `unavailable` refusal, before which the route is not asked again (P5). */
 export interface ReadError { network: boolean; message: string; retryAt: number | null }
 
 export interface Readable<T> {
@@ -188,14 +188,17 @@ interface RoomData {
   roster: Readable<{ room: RoomInfo; participants: readonly Participant[] }>;
 }
 
-/** One read at a time per key; a request while one runs makes it run once more afterwards. */
+/** One read at a time per key; a request while one runs makes it run once more afterwards. `ready`: `null` when the read
+ * may start now, else what it waits for first (its route's pause, P5); a request while it waits is served by that run. */
 class Flights {
   private readonly running = new Map<string, boolean>();
-  run(key: string, work: () => Promise<void>): void {
+  run(key: string, ready: () => Promise<void> | null, work: () => Promise<void>): void {
     if (this.running.has(key)) { this.running.set(key, true); return; }
     this.running.set(key, false);
     void (async () => {
       for (;;) {
+        const pause = ready();
+        if (pause !== null) { await pause; this.running.set(key, false); }
         // A defect (anything but the outcomes a read handles) fails loudly, outside the read.
         try { await work(); } catch (error) { queueMicrotask(() => { throw error; }); }
         if (this.running.get(key) !== true) break;
@@ -204,6 +207,8 @@ class Flights {
       this.running.delete(key);
     })();
   }
+  /** A read of `key` runs or waits for its route. */
+  busy(key: string): boolean { return this.running.has(key); }
 }
 
 /** One authority epoch: the abort signal and the flights of its requests, and whether they read with the switch. A new
@@ -243,7 +248,7 @@ export class Workspace {
   /** Losses of access to a room, counted; `lostAt`: the count at a room's last loss in this epoch. */
   private accessChanges = 0;
   private readonly lostAt = new Map<string, number>();
-  /** Per route, the server's `Retry-After` deadline of a `rate-limited` refusal, with its message. */
+  /** Per route, the server's `Retry-After` deadline of a `rate-limited` or `unavailable` refusal, with its message (P5). */
   private readonly paced = new Map<RouteName, { at: number; message: string }>();
   private current: string | null = null;
   private target: number | null = null;
@@ -423,7 +428,7 @@ export class Workspace {
     t.olderLoading = true;
     t.olderError = null;
     const epoch = this.epoch;
-    epoch.flights.run(`older:${room}`, () => this.older(epoch, data));
+    epoch.flights.run(`older:${room}`, this.ready(epoch, "history"), () => this.older(epoch, data));
     this.changed();
   }
 
@@ -680,7 +685,12 @@ export class Workspace {
     if (!current()) throw new Aborted();
     const paced = this.paced.get(name);
     const now = this.deps.clock.now();
-    if (paced !== undefined && now < paced.at) throw new ApiFailure(STATUS_TOO_MANY_REQUESTS, FAILURE_CODE.rateLimited, paced.message, null, paced.at - now);
+    if (paced !== undefined && now < paced.at) {
+      // P5: an act is refused by the page until the deadline; a read due meanwhile is sent at it.
+      if (isMutation(name)) throw new ApiFailure(STATUS_TOO_MANY_REQUESTS, FAILURE_CODE.rateLimited, paced.message, null, paced.at - now);
+      await this.pauseOf(name, signal);
+      if (!current()) throw new Aborted();
+    }
     const actor = name === "versions" ? null : this.identity.actor;
     try {
       const result = await this.deps.api.call(name, actor, request, signal);
@@ -691,13 +701,11 @@ export class Workspace {
       if (!current()) throw new Aborted();
       if (error instanceof ApiFailure && error.code === FAILURE_CODE.unauthorized) { this.end({ kind: "signed-out" }); throw new Aborted(); }
       if (error instanceof ApiFailure && error.is(FAILURE_CODE.conflict, FAILURE_REASON.actorMismatch)) { this.end({ kind: "credential-replaced" }); throw new Aborted(); }
-      // P5: one deadline per route, the latest outstanding; P3: a mutation's `unavailable` is honoured as well.
-      const pacing = error instanceof ApiFailure && error.retryAfterMs !== null
-        && (error.code === FAILURE_CODE.rateLimited || (error.code === FAILURE_CODE.unavailable && isMutation(name)));
-      if (pacing) {
-        const at = this.deps.clock.now() + error.retryAfterMs!;
+      // P5: one deadline per route, the latest outstanding, for reads and acts alike.
+      const at = this.retryAt(error);
+      if (at !== null) {
         if (at > (this.paced.get(name)?.at ?? 0)) {
-          this.paced.set(name, { at, message: error.message });
+          this.paced.set(name, { at, message: (error as ApiFailure).message });
           if (isMutation(name)) this.participation.paced(name, at);
         }
         this.changed();
@@ -719,11 +727,36 @@ export class Workspace {
     return true;
   }
 
-  private failed(error: unknown): ReadError {
-    if (error instanceof ApiFailure) {
-      const retryAt = error.code === FAILURE_CODE.rateLimited && error.retryAfterMs !== null ? this.deps.clock.now() + error.retryAfterMs : null;
-      return { network: false, message: error.message, retryAt };
+  /** P5: the deadline a refusal sets for its route: `rate-limited` or `unavailable` with `Retry-After`. */
+  private retryAt(error: unknown): number | null {
+    if (!(error instanceof ApiFailure) || error.retryAfterMs === null) return null;
+    return error.code === FAILURE_CODE.rateLimited || error.code === FAILURE_CODE.unavailable ? this.deps.clock.now() + error.retryAfterMs : null;
+  }
+
+  /** P5: whether `route` is paused now (and the requests of `signal` still wanted). */
+  private pausedNow(route: RouteName, signal: AbortSignal): boolean {
+    const at = this.pacedUntil(route);
+    return at !== null && this.deps.clock.now() < at && !signal.aborted && !this.ended;
+  }
+
+  /** Resolves when the pause of `route` has ended (the latest deadline, also one set meanwhile) or `signal` aborted. */
+  private async pauseOf(route: RouteName, signal: AbortSignal): Promise<void> {
+    while (this.pausedNow(route, signal)) {
+      await new Promise<void>((resolve) => {
+        const done = () => { this.deps.clock.clearTimeout(timer); signal.removeEventListener("abort", done); resolve(); };
+        const timer = this.deps.clock.setTimeout(done, this.pacedUntil(route)! - this.deps.clock.now());
+        signal.addEventListener("abort", done);
+      });
     }
+  }
+
+  /** What a read of `epoch` on `route` waits for before it starts: `null` now, or the route's pause (P5). */
+  private ready(epoch: Epoch, route: RouteName): () => Promise<void> | null {
+    return () => this.pausedNow(route, epoch.aborts.signal) ? this.pauseOf(route, epoch.aborts.signal) : null;
+  }
+
+  private failed(error: unknown): ReadError {
+    if (error instanceof ApiFailure) return { network: false, message: error.message, retryAt: this.retryAt(error) };
     // The server answered, but not with the contract's DTO: an answer with an error, not a lost connection.
     if (error instanceof InvalidResponse) return { network: false, message: error.message, retryAt: null };
     if (error instanceof NetworkFailure) return { network: true, message: error.message, retryAt: null };
@@ -733,7 +766,7 @@ export class Workspace {
   private readRooms(): void {
     const epoch = this.epoch;
     this.rooms = { ...this.rooms, loading: true };
-    epoch.flights.run("rooms", async () => {
+    epoch.flights.run("rooms", this.ready(epoch, "rooms"), async () => {
       if (!this.holds(epoch)) return;
       const mark = this.accessChanges;
       const serial = ++this.listReads;
@@ -778,7 +811,7 @@ export class Workspace {
 
   private readVersions(): void {
     const epoch = this.epoch;
-    epoch.flights.run("versions", async () => {
+    epoch.flights.run("versions", this.ready(epoch, "versions"), async () => {
       try {
         const versions = await this.call(epoch, "versions", undefined);
         this.updateRequired = this.updateRequired || !versions.supported.includes(PROTOCOL_VERSION);
@@ -871,7 +904,7 @@ export class Workspace {
   /** The one read of a room's timeline at a time: the first page if it has none, then forward until caught up. */
   private syncTimeline(room: string): void {
     const epoch = this.epoch;
-    epoch.flights.run(`timeline:${room}`, async () => {
+    epoch.flights.run(`timeline:${room}`, this.ready(epoch, "history"), async () => {
       const data = this.data.get(room);
       if (data === undefined || data.access !== "readable" || !this.holds(epoch) || !this.mayReadTimeline(room)) return;
       const t = data.timeline;
@@ -964,7 +997,7 @@ export class Workspace {
     if (data === undefined || data.access !== "readable") return;
     data.roster = { ...data.roster, loading: true };
     const epoch = this.epoch;
-    epoch.flights.run(`roster:${room}`, async () => {
+    epoch.flights.run(`roster:${room}`, this.ready(epoch, "roster"), async () => {
       const current = this.data.get(room);
       if (current === undefined || current.access !== "readable" || !this.holds(epoch) || !this.mayRead(room)) return;
       try {

@@ -93,7 +93,8 @@ test("2c, 7f: loading; 2j: an error with Retry keeps what was read", async () =>
     await page.unroute("**/api/v1/history");
     await page.unroute("**/api/v1/roster");
     let failing = true;
-    await page.route("**/api/v1/history", (route) => failing ? route.fulfill({ status: 503, contentType: "application/json", headers: { "Retry-After": "5" }, body: FAILURE }) : route.continue());
+    // No Retry-After: the subject is the notice and its Retry, not the pause (P5's own cases).
+    await page.route("**/api/v1/history", (route) => failing ? route.fulfill({ status: 503, contentType: "application/json", body: FAILURE }) : route.continue());
     const later = await world.say("alice", "slow", "after the error");
     const alert = page.getByRole("alert").filter({ hasText: "New messages could not be read" });
     await alert.waitFor();
@@ -324,7 +325,7 @@ test("U15-06: a refused older page is retried as such", async () => {
     await message(page, seqs.at(-1)!).waitFor();
     let refusing = true;
     await page.route("**/api/v1/history", (route) => refusing && (route.request().postData() ?? "").includes("\"before\":")
-      ? route.fulfill({ status: 503, contentType: "application/json", headers: { "Retry-After": "5" }, body: FAILURE }) : route.continue());
+      ? route.fulfill({ status: 503, contentType: "application/json", body: FAILURE }) : route.continue());
     await timeline(page).evaluate((element) => { element.scrollTop = 0; element.dispatchEvent(new Event("scroll")); });
     const alert = page.getByRole("alert").filter({ hasText: "Older messages could not be read" });
     await alert.waitFor();
@@ -332,6 +333,44 @@ test("U15-06: a refused older page is retried as such", async () => {
     await alert.getByRole("button", { name: "Retry" }).click();
     await message(page, seqs[0]!).waitFor({ state: "attached" });
     assert.equal(await alert.count(), 0);
+  });
+});
+
+test("a refused older page is read again only by its Retry: a further scroll event at the top sends no history request and the alert stays", async () => {
+  await world.join("alice", "older-once");
+  const agent = await world.agent("bob", "older-once-bot", "older-once");
+  const seqs: number[] = [];
+  for (let index = 0; index < 70; index++) seqs.push(await agent.post(`line ${index}\nsecond line\nthird line`));
+  await scene(world, "alice", "#/room/older-once", async ({ page }) => {
+    await message(page, seqs.at(-1)!).waitFor();
+    let refusing = true, olderReads = 0;
+    await page.route("**/api/v1/history", (route) => {
+      if (typeof (JSON.parse(route.request().postData() ?? "{}") as { before: number | null }).before !== "number") return route.continue();
+      olderReads++;
+      return refusing ? route.fulfill({ status: 503, contentType: "application/json", headers: { "Retry-After": "5" }, body: FAILURE }) : route.continue();
+    });
+    await timeline(page).evaluate((element) => { element.scrollTop = 0; element.dispatchEvent(new Event("scroll")); });
+    const alert = page.getByRole("alert").filter({ hasText: "Older messages could not be read" });
+    await alert.waitFor();
+    // Another scroll event at the top, as the browser's own for that scroll; a discrete click after it is rendered with
+    // everything the scroll changed (React flushes the pending updates first).
+    await page.evaluate(() => {
+      const notice = [...document.querySelectorAll('[role="alert"]')].find((element) => element.textContent?.includes("Older messages could not be read"))!;
+      const state = window as unknown as { alertLost: boolean };
+      state.alertLost = false;
+      new MutationObserver(() => { if (!notice.isConnected) state.alertLost = true; }).observe(document.body, { childList: true, subtree: true });
+      document.querySelector('[role="log"]')!.dispatchEvent(new Event("scroll"));
+    });
+    await page.getByRole("button", { name: "Direct only" }).click();
+    await until(page, () => document.querySelector(".room-direct-filter")?.getAttribute("aria-pressed") === "true", "the filter on");
+    same(await page.evaluate(() => (window as unknown as { alertLost: boolean }).alertLost), false, "the alert stayed");
+    same(olderReads, 1, "no further older read");
+    await page.getByRole("button", { name: "Direct only" }).click();
+    refusing = false;
+    await world.advance(5_000);
+    await alert.getByRole("button", { name: "Retry", exact: true }).click();
+    await message(page, seqs[0]!).waitFor({ state: "attached" });
+    same(olderReads, 2, "the older page read again by Retry, once");
   });
 });
 

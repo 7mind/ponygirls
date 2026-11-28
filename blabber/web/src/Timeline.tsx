@@ -235,7 +235,8 @@ export function Timeline({ room, view, names, directOnly, retentionDays, loadOld
     if (atBottom) setFresh(0);
     observe();
     before.current = { ...before.current, height: element.scrollHeight, top: element.scrollTop };
-    if (element.scrollTop <= OLDER_TRIGGER_PX && !view.startReached && !view.olderLoading) loadOlder();
+    // A failed older page is read again only by its Retry.
+    if (element.scrollTop <= OLDER_TRIGGER_PX && !view.startReached && !view.olderLoading && view.olderError === null) loadOlder();
   };
   const jump = () => {
     const element = scroller.current;
