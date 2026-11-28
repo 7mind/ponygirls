@@ -73,10 +73,11 @@ Unarchive behind their dialogs). Search (U18) is not here.
   notice signs them in as the new session.
 - What is read with `othersDirect` (`TimelineView.others` marks what only the switch shows) is never written to
   browser storage: the page writes nothing there but the theme's choice (`localStorage["blabber.theme.preference"]`).
-- `rate-limited` with `Retry-After`: no request of that route is sent before the server's deadline, whatever asks for
-  it (a hint, a timer, Retry); the read's error carries the deadline and Retry shows the wait.
+- `rate-limited` or `unavailable` with `Retry-After`: no request of that route is sent before the server's deadline,
+  whatever asks for it (a hint, a timer, Retry, the switch, a scroll, a navigation); a read that became due meanwhile is
+  sent once at the deadline; the read's error carries the deadline and Retry shows the wait.
 - Older history is read until the view is filled or the start is reached, without a scroll; a failed older read says
-  so with its own Retry, also when the "Direct only" filter leaves nothing to show. A link to a message of the open room
+  so with its own Retry, and only that Retry reads it again (no scroll does), also when the "Direct only" filter leaves nothing to show. A link to a message of the open room
   places the view there, whatever the "Direct only" filter; the plain room's address opens its newest messages, and the
   route follows every change of the fragment (Dismiss replaces it).
 - "Reload to update" is shown on every signed-in route once the server no longer serves the page's version.
@@ -117,9 +118,9 @@ Unarchive behind their dialogs). Search (U18) is not here.
 - **A direct draft is never a room draft by subtraction (P2).** Removing the last recipient, or clearing a direct reply
   with nobody preset, leaves a direct draft without a recipient; Send waits until the person picks an active recipient or
   presses "Choose the room".
-- **Pacing (P5).** One `Retry-After` deadline per route, the latest outstanding one; `rate-limited` on every route and
-  `unavailable` on the person's acts (join, leave, say, read mark). Nothing of that route is sent before it, Retry
-  included (it shows the wait); a read mark paced by `429` or `503` stays wanted and is sent when the pause ends and its
+- **Pacing (P5).** One `Retry-After` deadline per route, the latest outstanding one, set by `rate-limited` and
+  `unavailable` alike on every route, reads and acts. Nothing of that route is sent before it, Retry included (it shows
+  the wait); an act asked for meanwhile is refused by the page, a read is sent once at the deadline; a read mark paced by `429` or `503` stays wanted and is sent when the pause ends and its
   row is still displayed, also after the tab was hidden meanwhile.
 - **The read mark (P6, P7)** moves to the highest sequence below which every message the server returned above the mark
   had its row in the viewport of a visible tab of a joined room (the log's `data-displayed-through`); a message hidden by

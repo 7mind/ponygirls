@@ -70,7 +70,8 @@ test("1e: loading; 1f: an error with Retry keeps the rows read before", async ()
     await row(page, "listed").waitFor();
     await page.unroute("**/api/v1/rooms");
     let failing = true;
-    await page.route("**/api/v1/rooms", (route) => failing ? route.fulfill({ status: 503, contentType: "application/json", headers: { "Retry-After": "5" }, body: FAILURE }) : route.continue());
+    // No Retry-After: the subject is the notice and its Retry, not the pause (P5's own cases).
+    await page.route("**/api/v1/rooms", (route) => failing ? route.fulfill({ status: 503, contentType: "application/json", body: FAILURE }) : route.continue());
     await world.advance(60_000);
     const alert = page.getByRole("alert").filter({ hasText: "The room list could not be read" });
     await alert.waitFor();

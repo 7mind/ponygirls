@@ -11,6 +11,8 @@ import { isDeepStrictEqual } from "node:util";
 import { test } from "node:test";
 import type { Identity } from "@ponygirls/blabber-api/blabber/api/Identity.js";
 import { Api } from "../src/api.ts";
+import type { HistoryRequest } from "@ponygirls/blabber-api/blabber/api/HistoryRequest.js";
+import type { RequestOf, ResultOf, RouteName } from "../src/wire.ts";
 import { LIVE_TIMING } from "../src/live.ts";
 import { Workspace, WORKSPACE_TIMING, type WorkspaceEnd, type WorkspaceSnapshot } from "../src/workspace.ts";
 import { BlabberFailure } from "../../contract-suite/src/client.ts";
@@ -146,6 +148,8 @@ test("older pages load above, and the start of what retention keeps is reached; 
     opened.workspace.loadOlder("deploy-sync");
     await until(opened.changes, () => opened.workspace.snapshot().room!.timeline.olderError !== null, "the older read refused");
     world.service.fault = () => null;
+    // P5: the route waits for the server's Retry-After.
+    await world.page.advance(5_000);
     opened.workspace.retryOlder("deploy-sync");
     await until(opened.changes, () => opened.workspace.snapshot().room!.timeline.startReached, "the start, by the retried older read");
     assert.ok(shown(opened, "old 0") && opened.workspace.snapshot().room!.timeline.olderError === null);
@@ -515,7 +519,7 @@ test("R04: a room-list answer of a request made before a room was lost does not 
   } finally { await world.close(); }
 });
 
-test("R09: rate-limited with Retry-After: no request of the route before the deadline from a hint, a timer or Retry; the error carries it", async () => {
+test("R09: rate-limited with Retry-After: no request of the route before the deadline from a hint, a timer or Retry; the error carries it; the read due meanwhile is sent once at it", async () => {
   const world = await openWorld();
   try {
     const alice = world.signIn("alice");
@@ -540,13 +544,71 @@ test("R09: rate-limited with Retry-After: no request of the route before the dea
     await until(opened.changes, () => (opened.workspace.snapshot().room?.timeline.head ?? 0) > (head ?? 0), "the hint read");
     await world.page.advance(WORKSPACE_TIMING.rosterMs);
     opened.workspace.retryRoster("paced");
-    await until(opened.changes, () => opened.workspace.snapshot().room?.roster.loading === false, "the paced reads settled");
     assert.equal(rosters(), sent, "no roster request before the deadline");
     assert.equal(opened.workspace.snapshot().room!.roster.error!.retryAt, refusedAt + retryAfterMs, "the wait still shown");
     await world.page.advance(refusedAt + retryAfterMs - world.page.now());
-    opened.workspace.retryRoster("paced");
     await until(opened.changes, () => opened.workspace.snapshot().room?.roster.error === null && opened.workspace.snapshot().room?.roster.loading === false, "read again at the deadline");
-    assert.ok(rosters() > sent, "the request is sent once the deadline passed");
+    assert.equal(rosters(), sent + 1, "the read due meanwhile is sent once at the deadline");
     opened.workspace.dispose();
   } finally { await world.close(); }
+});
+
+/** A person's requests, each with the page's time at which it started (P5: nothing of a paused route before its deadline). */
+class TimedApi extends Api {
+  readonly started: Array<{ at: number; request: unknown; name: RouteName }> = [];
+  private readonly clock: { now(): number };
+  constructor(fetcher: typeof fetch, origin: string, clock: { now(): number }) { super(fetcher, origin); this.clock = clock; }
+  override call<K extends RouteName>(name: K, actor: string | null, request: RequestOf<K>, signal: AbortSignal): Promise<ResultOf<K>> {
+    this.started.push({ at: this.clock.now(), request, name });
+    return super.call(name, actor, request, signal);
+  }
+}
+
+test("P5 on reads: history answered rate-limited or unavailable with Retry-After pauses the route: Retry, a scroll, a hint, a navigation and the switch send nothing before the deadline; the read due meanwhile is sent once at it", async () => {
+  const retryAfterMs = 30_000;
+  for (const [code, status] of [["rate-limited", 429], ["unavailable", 503]] as const) {
+    const world = await openWorld();
+    try {
+      const operator = world.signIn("operator");
+      await world.join(operator, "paced-reads");
+      await world.join(operator, "elsewhere");
+      const post = await world.agent("bob", "reviewer", "paced-reads");
+      for (let index = 0; index < WORKSPACE_TIMING.pageSize + 5; index++) await post(`line ${index}`);
+      const api = new TimedApi(browserFetch(operator.cookie, world.bridge.origin), world.bridge.origin, world.page);
+      const opened = await open(world, operator, { live: true, api });
+      await live(opened);
+      opened.workspace.openRoom("paced-reads", null);
+      await loaded(opened);
+      const histories = (room: string) => api.started.filter((call) => call.name === "history" && (call.request as HistoryRequest).room === room);
+      world.service.fault = (operation) => operation === "history" ? new BlabberFailure(code, "wait", status, retryAfterMs, null) : null;
+      const deadline = world.page.now() + retryAfterMs;
+      opened.workspace.retryTimeline("paced-reads");
+      await until(opened.changes, () => opened.workspace.snapshot().room!.timeline.error !== null, `${code}: the refusal`);
+      world.service.fault = () => null;
+      same(opened.workspace.snapshot().room!.timeline.error!.retryAt, deadline, `${code}: the deadline in the read's state (Retry shows the wait)`);
+      const refused = api.started.length;
+      // Retry, a scroll to the top, a hint (its list read is the barrier), a navigation away and back, the switch.
+      opened.workspace.retryTimeline("paced-reads");
+      opened.workspace.loadOlder("paced-reads");
+      const list = opened.workspace.snapshot().rooms.value;
+      await post("a hint for the room");
+      await until(opened.changes, () => opened.workspace.snapshot().rooms.value !== list && !opened.workspace.snapshot().rooms.loading, `${code}: the hint's list read`);
+      opened.workspace.openRoom("elsewhere", null);
+      opened.workspace.openRoom("paced-reads", null);
+      opened.workspace.setOthersDirect(true);
+      await until(opened.changes, () => opened.workspace.snapshot().rooms.value !== null && !opened.workspace.snapshot().rooms.loading, `${code}: the switch's list read`);
+      same(api.started.slice(refused).filter((call) => call.name === "history").length, 0, `${code}: no history request before the deadline`);
+      await world.page.advance(retryAfterMs);
+      await until(opened.changes, () => {
+        const room = opened.workspace.snapshot().room!;
+        return !room.timeline.loading && room.timeline.error === null && room.timeline.messages.length > 0;
+      }, `${code}: read with the switch at the deadline`);
+      const after = api.started.slice(refused).filter((call) => call.name === "history");
+      assert.ok(after.every((call) => call.at >= deadline), `${code}: every history request at the deadline or later`);
+      const firstPages = (room: string) => histories(room).filter((call) => api.started.indexOf(call) >= refused).filter((call) => { const request = call.request as HistoryRequest; return request.before === undefined && request.after === undefined; });
+      same(firstPages("paced-reads").length, 1, `${code}: the room's read due meanwhile sent once`);
+      same((firstPages("paced-reads")[0]!.request as HistoryRequest).othersDirect, true, `${code}: with the switch`);
+      opened.workspace.dispose();
+    } finally { world.service.fault = () => null; await world.close(); }
+  }
 });
