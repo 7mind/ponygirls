@@ -16,7 +16,8 @@ export async function scene(world: World, account: string | null, hash: string, 
   world.liveDown = false;
   world.dropPongs = false;
   world.releaseLive();
-  world.releaseLogin();
+  world.releaseAccounts();
+  world.fullAccounts = false;
   world.liveHeld = options.holdLive === true;
   const { context, page, errors } = await world.context(options);
   try {
@@ -62,20 +63,14 @@ export async function until<A>(page: Page, holds: (arg: A) => boolean, what: str
 }
 
 /**
- * The text of the element `locator` names contains `text`, now or once it changes; the failure names only `what`. The
- * element is resolved again at each observation: when the page replaces it, the observation follows the new one (an
- * element that left the document shows nothing).
+ * An element `locator` names shows `text` (its visible text, white space as rendered), now or once the page changes;
+ * the failure names only `what`. The locator is evaluated again at every observation (Playwright's own waiting): a
+ * replacement that shows the text satisfies it, an element that stopped matching or is hidden does not.
  */
 export async function shows(locator: Locator, text: string, what: string): Promise<void> {
-  const started = Date.now();
-  for (;;) {
-    const remaining = FAILURE_BOUND_MS - (Date.now() - started);
-    if (remaining <= 0) throw new assert.AssertionError({ message: `expected ${what}` });
-    const element = await locator.elementHandle({ timeout: remaining });
-    // Resolves once the element shows the text or has left the document (then the locator is resolved anew).
-    await until(locator.page(), (pair: readonly [unknown, string]) => { const node = pair[0] as HTMLElement; return !node.isConnected || node.innerText.includes(pair[1]); }, what, [element, text] as const);
-    if (await element.evaluate((node, wanted) => node.isConnected && (node as HTMLElement).innerText.includes(wanted), text)) return;
-  }
+  const escaped = text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  try { await locator.filter({ hasText: new RegExp(escaped) }).first().waitFor({ state: "visible", timeout: FAILURE_BOUND_MS }); }
+  catch { throw new assert.AssertionError({ message: `expected ${what}` }); }
 }
 export async function lacks(locator: Locator, text: string, what: string): Promise<void> {
   assert.ok(!(await locator.innerText()).includes(text), `expected no ${what}`);

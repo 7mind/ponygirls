@@ -218,6 +218,32 @@ test("R12: the route follows the fragment: Dismiss, the same link followed again
   });
 });
 
+test("TEST-06: Direct only with nothing to show and an older page that fails: the room page says so, and its Retry reads the older page", async () => {
+  await world.join("alice", "no-direct");
+  const agent = await world.agent("bob", "chatter", "no-direct");
+  for (let index = 0; index < 60; index++) await agent.post(`room only ${index}`);
+  await scene(world, "alice", "#/room/no-direct", async ({ page }) => {
+    await timeline(page).locator("article.msg").first().waitFor();
+    let failing = true;
+    const older = (body: string | null) => (JSON.parse(body ?? "{}") as { before?: number | null }).before != null;
+    await page.route("**/api/v1/history", (route) => failing && older(route.request().postData())
+      ? route.fulfill({ status: 503, contentType: "application/json", body: JSON.stringify({ code: "unavailable", message: "service unavailable", reason: null }) })
+      : route.continue());
+    // Direct only: nothing of the newest page is shown, so the older page is read, and fails.
+    await page.getByRole("button", { name: "Direct only" }).click();
+    const notice = page.locator("[data-older-error]");
+    await notice.waitFor();
+    await shows(notice, "Older messages could not be read", "the notice");
+    assert.equal(await timeline(page).getByText("Loading older messages…").count(), 0, "no endless loading");
+    failing = false;
+    const retried = page.waitForRequest((request) => request.url().endsWith("/api/v1/history") && older(request.postData()));
+    await notice.getByRole("button", { name: "Retry" }).click();
+    await retried;
+    await notice.waitFor({ state: "detached" });
+    await timeline(page).getByText("No direct messages in this room.").waitFor();
+  });
+});
+
 test("live: an agent's messages arrive by the socket's hints, late or coalesced, each once and in order", async () => {
   await world.join("alice", "hinted");
   const agent = await world.agent("bob", "hinter", "hinted");

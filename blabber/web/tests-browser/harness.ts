@@ -74,11 +74,14 @@ export interface World {
   insecureOrigin: string;
   /** While set, the live socket's upgrades are refused at the page's origin (the connection fails). */
   liveDown: boolean;
-  /** While set, the answer of a sign-in waits after the service signed in (a session it replaced has ended);
-   * `releaseLogin` lets the waiting ones through; `loginWaiting` resolves once one waits. */
-  holdLogin: boolean;
-  releaseLogin(): void;
-  loginWaiting(): Promise<void>;
+  /** While set, the account plane answers the full protocol a Users view and a reset link need (see `account`). */
+  fullAccounts: boolean;
+  /** Requests of the account plane's `path` (`/login`, `/enrollments/redeem`, `/admin/users`, …) wait after the service
+   * acted until `releaseAccount`; `accountWaiting` resolves once one waits; `releaseAccounts` lets every one through. */
+  holdAccount(path: string): void;
+  releaseAccount(path: string): void;
+  releaseAccounts(): void;
+  accountWaiting(path: string): Promise<void>;
   /** While set, the live socket's upgrades wait at the page's origin; `releaseLive` lets the waiting ones through. */
   liveHeld: boolean;
   releaseLive(): void;
@@ -95,7 +98,8 @@ export interface World {
   browser: Browser;
   /** A browser context (one browser profile) with a page whose clock is installed and paused at `EPOCH`. */
   context(options?: { width?: number; height?: number; colorScheme?: "light" | "dark" }): Promise<{ context: BrowserContext; page: Page; errors: string[] }>;
-  /** Another tab of `context`, its clock installed and paused at `time`; `errors` collects its page errors. */
+  /** Another tab of `context`; the context's clock is installed and paused at `time` with its first tab and shared by
+   * the later ones (Playwright's clock is the context's); `errors` collects its page errors. */
   tab(context: BrowserContext, errors: string[], time: number): Promise<Page>;
   /** Signs `account` in the context as the account plane would: its cookie is the new session. */
   signIn(context: BrowserContext, account: string): Promise<string>;
@@ -135,21 +139,67 @@ async function body(request: IncomingMessage): Promise<string> {
 }
 
 /** The account plane of the shared protocol, as far as the shared module's degraded mode uses it. */
+/** The invented reset link of `RESET_FOR` that the full account plane redeems (an administrator issued it). */
+export const RESET_CODE = "synthetic-reset-code";
+const RESET_FOR = "bob";
+const POLICY = {
+  signup: false, approval: false, enrollment: true, reset: true, issuer: "Blabber", username: { pattern: "^[a-z]{1,32}$" },
+  password: { minLength: 12, maxLength: 128 }, totp: { algorithm: "SHA1", digits: 6, period: 30, secretBytes: 20 },
+};
+
+/** `full`: besides sign-in, sign-out and the account read, the policy, the profile, the administrator's users and
+ * enrollments, and the redemption of `RESET_CODE`; otherwise those answer 404 (the module's degraded mode). `held`: a
+ * request of `path` waits there (after the service acted, before the answer) while the case holds it. */
 async function account(service: MemoryBlabber, sessions: Map<string, string>, request: IncomingMessage, response: ServerResponse, path: string,
-  held: () => Promise<void>): Promise<void> {
+  held: (path: string) => Promise<void>, full: boolean): Promise<void> {
   const notFound = () => json(response, 404, { error: { code: "not-found", message: "not found" } });
   const user = (id: string) => ({ id, login: id, displayName: DISPLAY[id] ?? id, actor: actorOf(id) });
   const session = cookieOf(request);
   const owner = session === undefined ? undefined : sessions.get(session);
-  if (request.method === "POST" && path === "/login") {
-    const { login, password } = JSON.parse(await body(request)) as { login: string; password: string };
-    if (!(login in DISPLAY) || password !== PASSWORD) { json(response, 401, { error: { code: "unauthorized", message: "invalid credentials" } }); return; }
+  const signIn = async (login: string) => {
     const fresh = service.signIn(login, session !== undefined && sessions.has(session) ? session : undefined);
     sessions.set(fresh, login);
     // As the server: the session it replaced has ended before this answer delivers the new cookie.
-    await held();
+    await held(path);
     json(response, 200, { user: user(login) }, { "Set-Cookie": `${COOKIE}=${fresh}; Path=/; HttpOnly; SameSite=Strict` });
+  };
+  if (request.method === "POST" && path === "/login") {
+    const { login, password } = JSON.parse(await body(request)) as { login: string; password: string };
+    if (!(login in DISPLAY) || password !== PASSWORD) { json(response, 401, { error: { code: "unauthorized", message: "invalid credentials" } }); return; }
+    await signIn(login);
     return;
+  }
+  if (full && request.method === "GET" && path === "/policy") { json(response, 200, POLICY); return; }
+  if (full && request.method === "POST" && path === "/enrollments/inspect") {
+    const { code } = JSON.parse(await body(request)) as { code: string };
+    if (code !== RESET_CODE) { notFound(); return; }
+    json(response, 200, { username: RESET_FOR, kind: "reset", expiresAt: new Date(TEST_EPOCH_MS + 86_400_000).toISOString() });
+    return;
+  }
+  if (full && request.method === "POST" && path === "/enrollments/redeem") {
+    const { code } = JSON.parse(await body(request)) as { code: string };
+    if (code !== RESET_CODE) { notFound(); return; }
+    await signIn(RESET_FOR);
+    return;
+  }
+  const standing = session === undefined ? null : service.liveCaller({ kind: "cookie", session, actor: undefined });
+  if (full && request.method === "GET" && (path === "/profile" || path.startsWith("/admin/"))) {
+    if (owner === undefined || standing === null) { json(response, 401, { error: { code: "unauthorized", message: "sign in" } }); return; }
+    if (path === "/profile") {
+      json(response, 200, { user: user(owner), source: "imperative", admin: standing.administrator, email: null, totp: { required: false, state: "none" },
+        manage: { email: false, password: false, totp: false, users: standing.administrator, enrollment: false, reset: false } });
+      return;
+    }
+    // The service answers the administrator's reads as it is asked; the case may hold the answer.
+    const administrator = standing.administrator;
+    await held(path);
+    if (!administrator) { json(response, 403, { error: { code: "forbidden", message: "administrators only" } }); return; }
+    if (path === "/admin/users") {
+      json(response, 200, { users: Object.keys(DISPLAY).map((id) => ({ id, login: id, displayName: DISPLAY[id], type: "human", source: "imperative", status: "active", admin: id === "operator",
+        email: null, createdAt: null, createdVia: null, createdBy: null, approvedBy: null, totpRequired: null, totpState: "none", locked: false, pendingEnrollment: null })) });
+      return;
+    }
+    if (path === "/admin/enrollments") { json(response, 200, { enrollments: [] }); return; }
   }
   if (request.method === "GET" && path === "") {
     if (owner === undefined || !isLive(service, session!)) { json(response, 401, { error: { code: "unauthorized", message: "sign in" } }); return; }
@@ -327,19 +377,24 @@ export async function openWorld(): Promise<World> {
   const requests: string[] = [];
   const state = { liveDown: false, liveHeld: false };
   const held: Array<() => void> = [];
-  const login = { held: false, waiting: [] as Array<() => void>, arrived: new Set<() => void>() };
-  const holdingLogin = async (): Promise<void> => {
-    if (!login.held) return;
-    await new Promise<void>((resolve) => { login.waiting.push(resolve); for (const arrived of [...login.arrived]) arrived(); });
+  /** The account plane's held paths, the requests waiting at each, and who waits for an arrival. */
+  const accountHolds = { holding: new Set<string>(), waiting: new Map<string, Array<() => void>>(), arrived: new Set<() => void>(), full: false };
+  const holdingAccount = async (path: string): Promise<void> => {
+    if (!accountHolds.holding.has(path)) return;
+    await new Promise<void>((resolve) => {
+      accountHolds.waiting.set(path, [...(accountHolds.waiting.get(path) ?? []), resolve]);
+      for (const arrived of [...accountHolds.arrived]) arrived();
+    });
   };
   const heard = new Set<() => void>();
   const traffic = { frames: [] as Frame[], pings: [] as Ping[], dropPongs: false, notify: () => { for (const listener of [...heard]) listener(); } };
   const connections = new Set<Connection>();
-  /** The open pages, whose clocks `advance` moves. */
+  /** The open pages, whose clocks `advance` moves, and the contexts whose clock is installed. */
   const pages = new Set<Page>();
+  const clocked = new WeakSet<BrowserContext>();
   const server: Server = createServer((request, response) => {
     const path = (request.url ?? "/").split("?")[0]!;
-    if (path.startsWith("/api/account/v1")) { account(service, sessions, request, response, path.slice("/api/account/v1".length), holdingLogin).catch(() => response.destroy()); return; }
+    if (path.startsWith("/api/account/v1")) { account(service, sessions, request, response, path.slice("/api/account/v1".length), holdingAccount, accountHolds.full).catch(() => response.destroy()); return; }
     if (path.startsWith("/api/")) { requests.push(path); forward(bridge!, request, response); return; }
     if (request.method !== "GET") { json(response, 404, { code: "not-found", message: "unknown operation", reason: null }); return; }
     file(root, response, path).catch(() => response.destroy());
@@ -371,7 +426,8 @@ export async function openWorld(): Promise<World> {
     for (let done = 0; done < ms;) {
       const step = Math.min(STEP_MS, ms - done);
       await scheduler.advance(step);
-      for (const page of clocks()) await page.clock.runFor(step);
+      // Playwright's clock belongs to the browser context: every tab of a context moves with it, once.
+      for (const context of new Set(clocks().map((page) => page.context()))) await context.clock.runFor(step);
       await quiet();
       done += step;
     }
@@ -400,12 +456,14 @@ export async function openWorld(): Promise<World> {
     },
     get dropPongs() { return traffic.dropPongs; },
     set dropPongs(value: boolean) { traffic.dropPongs = value; },
-    get holdLogin() { return login.held; },
-    set holdLogin(value: boolean) { login.held = value; },
-    releaseLogin() { login.held = false; for (const go of login.waiting.splice(0)) go(); },
-    loginWaiting() {
-      if (login.waiting.length > 0) return Promise.resolve();
-      return new Promise<void>((resolve) => { const once = () => { login.arrived.delete(once); resolve(); }; login.arrived.add(once); });
+    get fullAccounts() { return accountHolds.full; },
+    set fullAccounts(value: boolean) { accountHolds.full = value; },
+    holdAccount(path) { accountHolds.holding.add(path); },
+    releaseAccount(path) { accountHolds.holding.delete(path); for (const go of accountHolds.waiting.get(path) ?? []) go(); accountHolds.waiting.delete(path); },
+    releaseAccounts() { for (const path of [...accountHolds.holding, ...accountHolds.waiting.keys()]) world.releaseAccount(path); },
+    accountWaiting(path) {
+      if ((accountHolds.waiting.get(path) ?? []).length > 0) return Promise.resolve();
+      return new Promise<void>((resolve) => { const once = () => { if ((accountHolds.waiting.get(path) ?? []).length === 0) return; accountHolds.arrived.delete(once); resolve(); }; accountHolds.arrived.add(once); });
     },
     get liveDown() { return state.liveDown; },
     set liveDown(value: boolean) { state.liveDown = value; },
@@ -422,8 +480,12 @@ export async function openWorld(): Promise<World> {
     async tab(context, errors, time) {
       const page = await context.newPage();
       watch(page, errors);
-      await page.clock.install({ time });
-      await page.clock.pauseAt(time);
+      // The clock is the context's: installed and paused once, for the first tab; a later tab shares it.
+      if (!clocked.has(context)) {
+        clocked.add(context);
+        await page.clock.install({ time });
+        await page.clock.pauseAt(time);
+      }
       page.setDefaultTimeout(FAILURE_BOUND_MS);
       return page;
     },
