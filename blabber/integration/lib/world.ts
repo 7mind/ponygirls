@@ -24,7 +24,9 @@ const DESCRIBE_BOUND_MS = 5_000;
 
 /** Part C's measurement: the native artifact of the packaged executable and the one built with another CPU baseline
  * (`environment.nix`). */
-export interface Baselines { packaged: { march: string; artifact: string }; measured: { march: string; artifact: string } }
+export interface Baselines { packaged: { march: string; artifact: string }; measured: { march: string; artifact: string };
+  /** The output of the toolchain's `native-image -march=list`: each baseline and its CPU features. */
+  marchList: string }
 
 export class World {
   private tabs: Tab[] = [];
@@ -59,10 +61,12 @@ export class World {
   device(): Device { this.refuseAbandoned("a new device"); return new Device(this.origin, this.env.ports.listener, nextAddress(), this.secrets); }
 
   private abandonedBy: string | null = null;
-  /** The driver abandons the work of a scenario that passed its limit: new devices, profiles and session clients, and
-   * every command or start of the environment, refuse until `resume`. */
-  abandon(scenario: string): void { this.abandonedBy = scenario; this.env.abandon(scenario); }
-  resume(): void { this.abandonedBy = null; this.env.resume(); }
+  /** Counts abandonments: an acquisition begun before one and finished after it is disposed of (`tab`). */
+  private abandonments = 0;
+  /** The driver abandons the work of a scenario that passed its limit, as soon as the limit passes: new devices,
+   * profiles, session clients and Pi sessions, and every command or start of the environment, refuse until `resume`. */
+  abandon(scenario: string): void { this.abandonedBy = scenario; this.abandonments += 1; this.env.abandon(scenario); this.sessions.abandon(scenario); }
+  resume(): void { this.abandonedBy = null; this.env.resume(); this.sessions.resume(); }
   private refuseAbandoned(what: string): void {
     if (this.abandonedBy !== null) throw new Error(`${what}: refused, the work of ${this.abandonedBy} is abandoned (it passed its limit)`);
   }
@@ -87,7 +91,12 @@ export class World {
   /** A browser profile for the current scenario, closed when the scenario ends. */
   async tab(): Promise<Tab> {
     this.refuseAbandoned("a new profile");
+    const abandonments = this.abandonments;
     const tab = await this.browsers.device();
+    if (this.abandonments !== abandonments) {
+      await tab.context.close().catch(() => undefined);
+      throw new Error("a new profile: acquired after its scenario was abandoned (it passed its limit), closed at once");
+    }
     this.tabs.push(tab);
     return tab;
   }
@@ -125,6 +134,13 @@ export class World {
         journal.failure(`profile ${index} ${path}: ${fields === null ? "(not readable)" : JSON.stringify(fields)}`);
       }
     }
+  }
+
+  /** What is left of a scenario after its end (none expected): open browser profiles, Pi sessions, commands of the
+   * environment in progress. Counts only. */
+  leftovers(): string[] {
+    const left = { "browser profiles": this.browsers.browser.contexts().length + this.tabs.length, "Pi sessions": this.sessions.running, "commands of the environment": this.env.commandsRunning };
+    return Object.entries(left).filter(([, count]) => count > 0).map(([what, count]) => `${count} ${what}`);
   }
 
   /** Ends every Pi session and closes every profile the scenario opened. */

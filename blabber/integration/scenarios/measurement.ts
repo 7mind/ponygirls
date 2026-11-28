@@ -4,7 +4,9 @@
  * reported; it passes when both are measured.
  *
  * The other build (`environment.nix`) is the packaged executable's native artifact built from the same sources with only
- * `-march=compatibility` replaced by `-march=native`. Each build runs as the rendered `…-blabber` unit (same
+ * `-march=compatibility` replaced by a named baseline, `-march=x86-64-v3` (the same artifact wherever it is built). The
+ * journal records this machine's CPU model and the baseline's features (from the toolchain's `native-image
+ * -march=list`), and the scenario fails unless this machine's CPU has each of them. Each build runs as the rendered `…-blabber` unit (same
  * configuration, database and port; for the other build only `serve`'s executable differs), started with the units'
  * commands. The builds alternate, two rounds each (packaged, other, packaged, other), so that a drift of the machine's
  * load falls on both; after each start one sign-in is not counted (the first after a start), then `SIGN_INS` are timed.
@@ -29,6 +31,21 @@ const ACCOUNTS = ["alice", "bob"] as const;
 const MS_PER_NS = 1e-6;
 
 const loadAverage = (): string => readFileSync("/proc/loadavg", "utf8").split(" ")[0]!;
+
+/** The CPU features of `baseline` in the output of `native-image -march=list`, its "all of 'other'" resolved. */
+function featuresOf(list: string, baseline: string): string[] {
+  const lines = list.split("\n");
+  const at = lines.indexOf(`'${baseline}'`);
+  const line = lines[at + 1]?.trim() ?? "";
+  if (at < 0 || !line.startsWith("CPU features: ")) throw new Error(`native-image -march=list names no baseline ${baseline}`);
+  return line.slice("CPU features: ".length).split(" + ").flatMap((term) => {
+    const inherited = /^all of '(.+)'$/.exec(term);
+    return inherited === null ? [term] : featuresOf(list, inherited[1]!);
+  });
+}
+
+/** The name of a feature of GraalVM's list among the flags of `/proc/cpuinfo` (where the two differ). */
+const CPUINFO_FLAG: Readonly<Record<string, string>> = { SSE3: "pni", LZCNT: "abm", CLMUL: "pclmulqdq" };
 
 /** The `q`-quantile of sorted values (linear between neighbours). */
 function quantile(sorted: number[], q: number): number {
@@ -58,6 +75,14 @@ async function run(world: World, journal: Journal): Promise<void> {
   const env = world.env;
   const packagedExecutable = `${world.baselines.packaged.artifact}/libexec/blabber-server`;
   assert.equal(realpathSync(words(env.rendering.units.blabber.start)[0]!), packagedExecutable, "the rendered unit runs the packaged artifact this measurement names");
+  const cpuinfo = readFileSync("/proc/cpuinfo", "utf8");
+  const model = /^model name\s*:\s*(.+)$/m.exec(cpuinfo)?.[1] ?? "(no model name)";
+  const flags = new Set((/^flags\s*:\s*(.+)$/m.exec(cpuinfo)?.[1] ?? "").split(/\s+/));
+  const features = featuresOf(readFileSync(world.baselines.marchList, "utf8"), world.baselines.measured.march);
+  journal.observation(`this machine's CPU: ${model}; -march=${world.baselines.measured.march}: ${features.join(" + ")}`);
+  const missing = features.filter((feature) => !flags.has(CPUINFO_FLAG[feature] ?? feature.toLowerCase()));
+  assert.deepEqual(missing, [], `this machine's CPU has every feature of -march=${world.baselines.measured.march}`);
+  world.report(`other baseline -march=${world.baselines.measured.march} (${features.length} features, each among this CPU's flags); CPU ${model}`);
   const builds: Array<{ label: string; unit: ServerUnit; times: number[]; rounds: string[] }> = [
     { label: `packaged (-march=${world.baselines.packaged.march})`, unit: env.rendered, times: [], rounds: [] },
     { label: `other baseline (-march=${world.baselines.measured.march})`, unit: env.withExecutable(`the rendered unit with the -march=${world.baselines.measured.march} executable`, `${world.baselines.measured.artifact}/libexec/blabber-server`), times: [], rounds: [] },
