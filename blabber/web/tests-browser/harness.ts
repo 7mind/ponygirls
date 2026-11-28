@@ -34,6 +34,7 @@ import { actorOf, type MemoryBlabber } from "../../contract-suite/src/memory/ser
 import { contractService, memoryProfile } from "../../contract-suite/src/memory/world.ts";
 import type { OthersDirectPolicy } from "../../contract-suite/src/client.ts";
 import { encodeFrame, FrameReader, OPCODE, type WireFrame } from "../../contract-suite/src/websocket.ts";
+import { serviceServing, type SearchModes } from "../tests/search-world.ts";
 
 /** The page's policy and headers, as `blabber.http.WebRoot` sends them (asserted against the server in its own suite). */
 export const PAGE_POLICY = "default-src 'self'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src 'self'; font-src 'self'; " +
@@ -396,7 +397,16 @@ export const INSECURE_HOST = "blabber.test";
 export function openWorld(): Promise<World> { return openWorldWith("allowed"); }
 
 /** A world whose service allows an administrator's `othersDirect` or refuses it (`administrators.othersDirect`, P10). */
-export async function openWorldWith(othersDirect: OthersDirectPolicy): Promise<World> {
+export function openWorldWith(othersDirect: OthersDirectPolicy): Promise<World> {
+  return openWorldOf((scheduler) => contractService(scheduler, { ...memoryProfile(othersDirect), limits: PRODUCTION_LIMITS }));
+}
+
+/** A world whose service lists the search modes `served` (which a case may change while it runs). */
+export function openWorldServing(served: SearchModes): Promise<World> {
+  return openWorldOf((scheduler) => serviceServing(scheduler, PRODUCTION_LIMITS, "allowed", served));
+}
+
+async function openWorldOf(make: (scheduler: ManualScheduler) => MemoryBlabber): Promise<World> {
   const dist = process.env.BLABBER_WEB_DIST;
   if (dist === undefined || !dist.startsWith("/")) throw new Error("BLABBER_WEB_DIST must name the built page (an absolute path)");
   if (process.env.PLAYWRIGHT_BROWSERS_PATH === undefined) throw new Error("provisioned browsers required (PLAYWRIGHT_BROWSERS_PATH); no downloads");
@@ -405,7 +415,7 @@ export async function openWorldWith(othersDirect: OthersDirectPolicy): Promise<W
   /** The browser sessions the account plane knows, by secret: their account. */
   const sessions = new Map<string, string>();
   const limits = PRODUCTION_LIMITS;
-  const service = contractService(scheduler, { ...memoryProfile(othersDirect), limits });
+  const service = make(scheduler);
   let bridge: HttpBridge | null = null;
   const requests: string[] = [];
   const state = { liveDown: false, liveHeld: false };
