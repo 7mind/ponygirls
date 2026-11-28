@@ -19,9 +19,11 @@
  * The person's own session change (C3): a password change, or a reset or invitation link redeemed in the signed-in
  * outlet, ends the old session on the server before the answer that carries the new cookie arrives, and the account
  * module aborts the request of an outlet that left the document. While such an operation is in flight (`OwnOperation`),
- * the credential's end (the socket's 4401, a 401 to a workspace read or to the identity read) ends the workspace but
- * holds (`held`): the outlet stays, nothing is concluded or read, and a notice or the module's event waits. Every
- * operation that settled is followed by one identification, which is announced (P9), whether or not a hold was entered.
+ * the credential's end (the socket's 4401, a 401 to a workspace read or to the identity read) and a notice that ends the
+ * actor end the workspace but hold (`held`): the outlet stays, nothing is concluded or read, and the identification a
+ * notice or the module's event asks for waits; a socket that opened again re-verifies the module only at the settlement.
+ * Every operation that settled is followed by one identification, which is announced (P9), whether or not a hold was
+ * entered.
  */
 import type { Identity } from "@ponygirls/blabber-api/blabber/api/Identity.js";
 import { Aborted, ApiFailure, FAILURE_CODE, InvalidResponse, NetworkFailure, type Api } from "./api.ts";
@@ -77,11 +79,13 @@ export interface ShellDeps {
   timing: WorkspaceTiming;
   /** The page signed out by itself: the account module tears its area down (`account:invalidate`, `signed-out`). */
   signedOut(): void;
-  /** A workspace's socket opened again: the account module re-reads its authority. */
+  /** A workspace's socket opened again: the account module re-reads its authority (after an own operation's settlement,
+   * when one is in flight). */
   reconnected(): void;
-  /** An identification to tell the other tabs (P9): the first definitive one since the load that no notice caused (a page
-   * loaded after a sign-in, an enrollment or a recovery is how those complete), and one the account module's event or
-   * the settlement of an own operation caused; with what it established (user and credential ids, or signed out). */
+  /** An identification to tell the other tabs (P9): the first definitive one since the load (a page loaded after a
+   * sign-in, an enrollment or a recovery is how those complete), and one the account module's event or the settlement
+   * of an own operation caused, also when a notice's read superseded it; with what it established (user and credential
+   * ids, or signed out). */
   identified(notice: IdentityNotice): void;
   own: OwnOperation;
 }
@@ -106,8 +110,10 @@ export class Shell {
   private stopWatching: (() => void) | null = null;
   /** What waited for an own operation to settle (a notice, the module's event): the read after it answers it. */
   private deferred: Cause | null = null;
-  /** An identification the module's event or an own operation asked for is announced, also when a later trigger
-   * superseded its read. */
+  /** A socket opened again while an own operation was in flight: the account module re-reads at the settlement. */
+  private reverify = false;
+  /** An identification the first read since the load, the module's event or an own operation asked for is announced,
+   * also when a later trigger superseded its read. */
   private owed = false;
   /** No identity read before this time (the server's `Retry-After` of a `rate-limited` or `unavailable`). */
   private pausedUntil: number | null = null;
@@ -128,11 +134,18 @@ export class Shell {
    * changed here (ignored: nothing cleared, nothing read); the same user with another credential, the same actor with a
    * new session (its acts stay; what was read goes and is read again after this tab's identity read); another user, or
    * signed out, or a notice that cannot be read: the actor ended (everything discarded at once, then identified). A tab
-   * without a confirmed identity identifies. An identification a notice caused is never announced.
+   * without a confirmed identity identifies. An identification a notice caused is never announced. While an own operation
+   * is in flight the identification waits for its settlement; a notice that ends the actor holds at once.
    */
   noticed(notice: IdentityNotice | null): void {
-    if (this.operatingNow()) { this.defer("notice"); return; }
     const current = this.state;
+    if (this.operatingNow()) {
+      // A notice that ends the actor clears the workspace at once (the hold); only the identification waits.
+      const sameAccount = current.kind === "signed-in" && notice !== null && notice.kind === "identity" && notice.userId === current.workspace.snapshot().identity.userId;
+      if (!sameAccount) this.hold();
+      this.defer("notice");
+      return;
+    }
     if (current.kind === "signed-in" && notice !== null && notice.kind === "identity") {
       const own = current.workspace.snapshot().identity;
       if (notice.userId === own.userId && notice.tokenId === own.tokenId) return;
@@ -179,10 +192,12 @@ export class Shell {
     this.operating = false;
     const deferred = this.deferred;
     this.deferred = null;
+    const reverify = this.reverify;
+    this.reverify = false;
     const current = this.state;
     // The hold is over: the ordinary identifying state, with its ordinary failure handling.
     if (current.kind === "held") { this.set({ kind: "booting" }); this.read("module"); return; }
-    if (current.kind === "signed-in") { this.read("module"); return; }
+    if (current.kind === "signed-in") { if (reverify) this.deps.reconnected(); this.read("module"); return; }
     if (deferred !== null) this.read(deferred);
   }
 
@@ -195,7 +210,7 @@ export class Shell {
   }
 
   private read(cause: Cause): void {
-    if (cause === "module") this.owed = true;
+    if (cause === "module" || (cause === "own" && !this.identifiedOnce)) this.owed = true;
     if (this.stopWatching === null) this.stopWatching = this.deps.own.watch(() => this.ownChanged());
     const now = this.deps.clock.now();
     if (this.pausedUntil !== null && now < this.pausedUntil) { this.later(cause, this.pausedUntil - now); return; }
@@ -208,7 +223,7 @@ export class Shell {
       this.failed(new NetworkFailure("the identity read got no answer in time"), cause);
     }, this.deps.identity.deadlineMs);
     this.deps.api.call("whoami", null, undefined, controller.signal).then(
-      (identity) => { if (generation === this.reads) { this.settle(); this.authorized(identity); this.definitive(cause, { kind: "identity", userId: identity.userId, tokenId: identity.tokenId }); } },
+      (identity) => { if (generation === this.reads) { this.settle(); this.authorized(identity); this.definitive({ kind: "identity", userId: identity.userId, tokenId: identity.tokenId }); } },
       (error: unknown) => { if (generation === this.reads) { this.settle(); this.failed(error, cause); } },
     );
   }
@@ -220,15 +235,15 @@ export class Shell {
     this.deadline = null;
   }
 
-  /** A definitive answer: announced (P9) when it is the first since the load and no notice caused it, or when the
-   * account module's own event caused it; never when a notice did. `null`: nothing to announce (a refused page). */
-  private definitive(cause: Cause, notice: IdentityNotice | null): void {
+  /** A definitive answer: announced (P9) when an identification that is owed one asked for it (the first since the load,
+   * the account module's own event, an own operation's settlement), also when a later trigger superseded its read; never
+   * for a notice alone. `null`: nothing to announce (a refused page). */
+  private definitive(notice: IdentityNotice | null): void {
     this.failures = 0;
-    const first = !this.identifiedOnce;
     this.identifiedOnce = true;
     const owed = this.owed;
     this.owed = false;
-    if (notice !== null && (owed || (first && cause === "own"))) this.deps.identified(notice);
+    if (notice !== null && owed) this.deps.identified(notice);
   }
 
   /** One read after `wait`, for every trigger until then. */
@@ -283,10 +298,10 @@ export class Shell {
     if (error instanceof ApiFailure && error.code === FAILURE_CODE.unauthorized) {
       if (this.hold()) return;
       this.signOut();
-      this.definitive(cause, { kind: "signed-out" });
+      this.definitive({ kind: "signed-out" });
       return;
     }
-    if (error instanceof ApiFailure && error.code === FAILURE_CODE.forbidden) { this.discard({ kind: "refused", message: error.message }); this.definitive(cause, null); return; }
+    if (error instanceof ApiFailure && error.code === FAILURE_CODE.forbidden) { this.discard({ kind: "refused", message: error.message }); this.definitive(null); return; }
     if (!(error instanceof ApiFailure || error instanceof NetworkFailure)) throw error;
     // Without a definitive answer a workspace goes on and a signed-out page stays signed out; with nothing to show (at
     // load, after a credential that may have been replaced) the page says that the server cannot be reached. The read
@@ -315,7 +330,7 @@ export class Shell {
       api: this.deps.api, clock: this.deps.clock, live: this.deps.live, timing: this.deps.timing,
       ended: (end) => this.workspaceEnded(workspace, end),
       identify: () => { if (this.state.kind === "signed-in" && this.state.workspace === workspace) this.identify(); },
-      reconnected: this.deps.reconnected,
+      reconnected: () => { if (this.operatingNow()) this.reverify = true; else this.deps.reconnected(); },
     });
     this.ended = null;
     this.set({ kind: "signed-in", workspace, serial, previous });
@@ -324,7 +339,8 @@ export class Shell {
   private workspaceEnded(workspace: Workspace, end: WorkspaceEnd): void {
     if (this.state.kind !== "signed-in" || this.state.workspace !== workspace) return;
     switch (end.kind) {
-      case "signed-out": if (this.hold()) return; this.signOut(); return;
+      // A 401 to a workspace read, as the socket's 4401: only an identity read's answer concludes "signed out".
+      case "signed-out":
       case "credential-ended":
         if (this.hold()) return;
         // Nothing of the account stays on screen; who is signed in now (nobody, it again, another) is read afterwards.

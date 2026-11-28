@@ -311,12 +311,14 @@ function actor(person: Person): string { return actorOf(person.account); }
 /** The page's client, recording every call and when it settled: a case waits for an answer to be handed over.
  * `starting` runs as a call starts, before anything is sent (a case looks at the state a new read starts from). */
 export class RecordingApi extends Api {
-  readonly calls: Array<{ name: RouteName; othersDirect: boolean; signal: AbortSignal; settled: Promise<void> }> = [];
+  /** `failure`: what the call failed with (`null`: it succeeded). */
+  readonly calls: Array<{ name: RouteName; othersDirect: boolean; signal: AbortSignal; settled: Promise<void>; failure: Promise<unknown> }> = [];
   starting: (name: RouteName, othersDirect: boolean) => void = () => undefined;
   override call<K extends RouteName>(name: K, actor: string | null, request: RequestOf<K>, signal: AbortSignal): Promise<ResultOf<K>> {
     this.starting(name, request instanceof HistoryRequest && request.othersDirect);
     const result = super.call(name, actor, request, signal);
-    this.calls.push({ name, othersDirect: request instanceof HistoryRequest && request.othersDirect, signal, settled: result.then(() => undefined, () => undefined) });
+    this.calls.push({ name, othersDirect: request instanceof HistoryRequest && request.othersDirect, signal, settled: result.then(() => undefined, () => undefined),
+      failure: result.then(() => null, (error: unknown) => error) });
     return result;
   }
 }
