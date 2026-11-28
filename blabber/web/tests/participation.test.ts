@@ -329,6 +329,15 @@ test("every refusal of say by its code and reason: the message comes back to the
     same([current.refusal?.refusal.kind, current.draft.to], ["recipient-not-active", [leaving.handle]], "the frozen recipients come back");
     await until(opened.changes, () => opened.workspace.snapshot().room!.roster.value!.participants.some((participant) => participant.handle === leaving.handle && participant.presence === "Left"), "the roster read again");
     same(words(current, [leaving.handle]), `${leaving.handle} has left the room. Remove it from the recipients to send.`, "5l");
+    // The person corrects the restored draft and sends it: a new act of sending with the recipients shown now.
+    const refusedId = says(world, "alice").at(-1)!.requestId;
+    opened.workspace.removeRecipient("refusals", leaving.handle);
+    opened.workspace.addRecipient("refusals", "carol/human");
+    await world.join(world.signIn("carol"), "refusals");
+    opened.workspace.retryRoster("refusals");
+    current = await attempt("to one who left");
+    same([sent(says(world, "alice").at(-1)!).to, current.refusal], [["carol/human"], null], "sent to the recipient shown, confirmed");
+    assert.notEqual(says(world, "alice").at(-1)!.requestId, refusedId, "a refused request id is not used for the corrected message");
     clear();
     // Injected where the page itself prevents the cause: too-large (413), reply-audience, a reason the page does not know.
     const injected: Array<[BlabberFailure, string, string]> = [

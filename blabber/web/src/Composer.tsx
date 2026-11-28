@@ -138,7 +138,9 @@ export function Composer({ room, account, limits, part, participants, paced, off
   const error = blocked?.kind === "paced" ? rateLimitWords(limits, blocked.until, now())
     : blocked?.kind === "too-large" ? tooLargeWords(blocked.bytes, limits)
     : blocked?.kind === "too-many" ? `At most ${limits.recipients} recipients.`
-    : part.refusal !== null ? sendRefusalWords(part.refusal.refusal, part.refusal.send.body, limits, left, now()) : null;
+    // A rate limit's words last as long as its wait.
+    : part.refusal !== null && !(part.refusal.refusal.kind === "rate-limited" && now() >= part.refusal.refusal.retryAt)
+      ? sendRefusalWords(part.refusal.refusal, part.refusal.send.body, limits, left, now()) : null;
   const own = ownAgentsLines(draft.to, !restricted, participants, account);
   const note = noteText(draft);
   const parties = reply?.parties ?? [];
