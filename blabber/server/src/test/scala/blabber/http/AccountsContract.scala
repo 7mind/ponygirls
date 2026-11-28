@@ -274,6 +274,27 @@ abstract class AccountsContract(world: AccountsWorld) extends ChatSuite {
     } yield ()
   }
 
+  check("two credentials pass the transport rule first: to another host or from another origin they are forbidden, on the live route as on any other; otherwise signed out") { f =>
+    val routes = f.routes
+    for {
+      alice <- routes.session("alice")
+      two = (request: Request[IO]) => request.putHeaders(Header.Raw(CIString("Authorization"), "Bearer " + Accounts.Alice), Header.Raw(CIString("Cookie"), alice.cookie),
+        Header.Raw(CIString(Routes.ActorHeader), alice.actor), Header.Raw(CIString("Origin"), Accounts.Origin))
+      whoami = routes.request(Method.GET, "/api/v1/whoami", None, None)
+      elsewhere = header("Host", "other.test")
+      foreign = header("Origin", "http://evil.test")
+      liveElsewhere <- routes.upgrade(elsewhere(two(routes.liveRequest)))
+      liveForeign <- routes.upgrade(foreign(two(routes.liveRequest)))
+      whoamiElsewhere <- routes.send(elsewhere(two(whoami)))
+      whoamiForeign <- routes.send(foreign(two(whoami)))
+      liveHere <- routes.upgrade(two(routes.liveRequest))
+      whoamiHere <- routes.send(two(whoami))
+      shown = (answer: Either[Reply, Unit]) => answer.fold(reply => (reply.status, reply.code), _ => (101, None))
+      _ = assertEquals(Vector(shown(liveElsewhere), shown(liveForeign), shown(Left(whoamiElsewhere)), shown(Left(whoamiForeign))), Vector.fill(4)((403, Some("forbidden"))))
+      _ = assertEquals((shown(liveHere), shown(Left(whoamiHere))), ((101, None), (401, Some("unauthorized"))))
+    } yield ()
+  }
+
   check("the administrator's power exists on a browser session only: the same account's bearer token reads and moderates as any member") { f =>
     val routes = f.routes
     for {

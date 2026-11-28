@@ -522,6 +522,38 @@ abstract class LiveContract(adapter: StoreAdapter) extends ChatSuite {
     outside <- presence("alice/human")
     _ = assertEquals(outside, Presence.Away)
   } yield () }
+
+  check("a session that ends between the socket's check and its read of the rooms closes the socket as signed out (4401), not as an outage") { live => import live.*; for {
+    _ <- world.join(AlicePerson)
+    ended = new java.util.concurrent.atomic.AtomicBoolean(false)
+    // The caller as the store's transaction reads it: unauthorized once the session has ended.
+    caller = AlicePerson.copy(check = (admitted, _) => if (ended.get) throw Fault.unauthorized else admitted)
+    socket <- registered(caller).allocated.map(_._1)
+    entered <- Deferred[IO, Unit]
+    release <- Deferred[IO, Unit]
+    _ <- gate.set(Some(new Gate(entered, release)))
+    taking <- socket.take.start
+    _ <- entered.get
+    _ = ended.set(true)
+    _ <- release.complete(())
+    first <- taking.joinWithNever
+    _ = assertEquals(closed(first.toVector), Vector(LiveHub.SignedOut))
+  } yield () }
+
+  check("an ended session's close wins over a close for another reason that is not yet written") { live => import live.*; for {
+    _ <- world.join(AlicePerson)
+    earlier <- socket(AlicePerson).allocated.map(_._1)
+    _ <- earlier.close(LiveHub.TryLater)
+    _ <- hub.endSession(AlicePerson.credentialId)
+    frames <- drain(earlier)
+    _ = assertEquals(closed(frames), Vector(LiveHub.SignedOut))
+    // And once decided, no later close replaces it.
+    other <- socket(AlicePerson).allocated.map(_._1)
+    _ <- hub.endSession(AlicePerson.credentialId)
+    _ <- other.close(LiveHub.TryLater)
+    otherFrames <- drain(other)
+    _ = assertEquals(closed(otherFrames), Vector(LiveHub.SignedOut))
+  } yield () }
 }
 
 final class MemoryLiveSuite extends LiveContract(MemoryAdapter)

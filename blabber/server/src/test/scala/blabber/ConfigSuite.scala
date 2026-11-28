@@ -143,6 +143,18 @@ final class ConfigSuite extends munit.FunSuite {
     assertEquals(intercept[ConfigFault](Config.load(Path.of("/nonexistent/blabber.json"))).message, "unreadable configuration file")
   }
 
+  test("the configuration file is read only when it is a regular file after its links (the reload reads it again): a FIFO is refused without being opened, a directory too; a link to a file is followed") {
+    import cats.effect.IO
+    import cats.effect.unsafe.implicits.global
+    val directory = Files.createTempDirectory("blabber-config")
+    val fifo = blabber.support.Fifo.make(directory.resolve("config.fifo"))
+    val outcome = blabber.support.Fifo.probe(fifo)(IO.blocking(Config.load(fifo)).attempt).unsafeRunSync()
+    assertEquals(outcome.map(_.left.toOption.collect { case fault: ConfigFault => fault.message }), Right(Some("configuration file is not a regular file")))
+    assertEquals(intercept[ConfigFault](Config.load(directory)).message, "configuration file is not a regular file")
+    val link = Files.createSymbolicLink(directory.resolve("config.json"), write(exampleJson).toAbsolutePath)
+    assertEquals(Config.load(link).listenHost, Config.load(example).listenHost)
+  }
+
   /** An embedding endpoint of the shape of Haystack's, with this test's own values. */
   private def endpoint(credentialFile: String): Json = parse(s"""{"operationUrl":"http://127.0.0.1:9/v1/embeddings","model":"embedder","revision":"r1",
     "dimensions":8,"sendDimensions":false,"documentPrefix":"passage: ","queryPrefix":"query: ","normalization":"cosine","credentialFile":"$credentialFile",

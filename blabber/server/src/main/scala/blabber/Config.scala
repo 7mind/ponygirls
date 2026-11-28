@@ -5,7 +5,7 @@ import blabber.domain.{ConfigFault, Limits, LiveLimits}
 import blabber.application.SearchService
 import blabber.retrieval.{MessageProjection, ProjectionPolicy}
 import io.circe.{Decoder, HCursor, Json}
-import java.nio.file.{Files, Path}
+import java.nio.file.{Files, LinkOption, Path, StandardOpenOption}
 import ponygirls.auth.{ImperativePolicy, IndexingPolicy}
 import ponygirls.auth.boundary.{DeclaredTokenConfig, DeclaredUserConfig, ImperativeAccountsConfig}
 import ponygirls.losslessjson.LosslessJson
@@ -142,9 +142,14 @@ object Config {
     }
   }
 
+  /** Read at start and again by every reload: the file after its symbolic links (an operator's managed link is followed
+    * at each read) must be a regular file, opened without following a link and read to a bound, so that a FIFO or a
+    * device put in its place is refused without being opened and cannot hold the reload. */
   def load(path: Path): Config = {
     val bytes = try {
-      val stream = Files.newInputStream(path)
+      val resolved = path.toAbsolutePath.toRealPath()
+      if (!Files.isRegularFile(resolved, LinkOption.NOFOLLOW_LINKS)) throw ConfigFault("configuration file is not a regular file")
+      val stream = Files.newInputStream(resolved, StandardOpenOption.READ, LinkOption.NOFOLLOW_LINKS)
       try stream.readNBytes(MaxConfigBytes + 1) finally stream.close()
     } catch { case _: java.io.IOException => throw ConfigFault("unreadable configuration file") }
     if (bytes.length > MaxConfigBytes) throw ConfigFault("configuration file too large")

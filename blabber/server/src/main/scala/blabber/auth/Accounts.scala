@@ -119,7 +119,19 @@ final class AccountCallers(callers: ServiceCallers[BlabberAuth, Identified], sta
   private def admitted(identified: Identified): Admitted = Admitted(Accounts.caller(identified, check(identified.captured)), identified.captured)
   private def faults(admission: Admission)(work: IO[Identified]): IO[Admitted] =
     work.adaptError { case error => Accounts.fault(error, admission.served) }.map(admitted)
-  def admit(request: Request[IO], admission: Admission): IO[Admitted] = faults(admission)(callers.admit(AccountCallers.schemed(request), route(admission)))
+  /** R50 after the transport rule: the shared module refuses a bearer token beside a session cookie before it validates
+    * `Host` and `Origin`, so such a request is judged again without either credential, which validates the transport and
+    * evaluates no credential. Its transport refusal is the answer (`forbidden`, as for any other request); otherwise the
+    * two credentials are (`unauthorized`). */
+  def admit(request: Request[IO], admission: Admission): IO[Admitted] = faults(admission) {
+    val schemed = AccountCallers.schemed(request)
+    callers.admit(schemed, route(admission)).recoverWith { case ambiguous @ BoundaryRefused(Refusal.AmbiguousCredentials) =>
+      callers.admit(AccountCallers.uncredentialed(schemed), route(admission)).attempt.flatMap {
+        case Left(transport @ BoundaryRefused(refusal)) if refusal != Refusal.InvalidCredentials => IO.raiseError(transport)
+        case _ => IO.raiseError(ambiguous)
+      }
+    }
+  }
   def recheck(request: Request[IO], admission: Admission, admitted: Admitted): IO[Admitted] =
     faults(admission)(callers.recheck(AccountCallers.schemed(request), route(admission), admitted.credential))
   def delivered(response: Response[IO], admitted: Admitted): Response[IO] = callers.renewed(response, admitted.credential)
@@ -127,9 +139,12 @@ final class AccountCallers(callers: ServiceCallers[BlabberAuth, Identified], sta
 
 object AccountCallers {
   private val AuthorizationName = CIString("Authorization")
+  private val CookieName = CIString("Cookie")
   private val Scheme = "Bearer "
   /** R49: the scheme of `Authorization` is case-insensitive (HTTP); the shared module reads `Bearer ` only, so the scheme
     * of each such header is spelled `Bearer` here, at Blabber's edge, and nothing else of the request changes. */
+  /** The request without its credentials: no `Authorization`, no `Cookie`. */
+  def uncredentialed(request: Request[IO]): Request[IO] = request.removeHeader(AuthorizationName).removeHeader(CookieName)
   def schemed(request: Request[IO]): Request[IO] =
     if (!request.headers.headers.exists(h => h.name == AuthorizationName && h.value.regionMatches(true, 0, Scheme, 0, Scheme.length) && !h.value.startsWith(Scheme))) request
     else request.withHeaders(org.http4s.Headers(request.headers.headers.map { h =>

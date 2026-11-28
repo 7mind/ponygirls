@@ -96,11 +96,13 @@ final class ChatService(
     IO.uncancelable(_ => clock.flatMap { now =>
       store.transaction { transaction =>
         val found = transaction.lockOrCreateRoom(command.room, defaultRetentionDays, caller.accountId, now)
-        // After the room's lock: the credential still authenticates the account.
-        caller.current(transaction.connection)
-        if (found.archived.nonEmpty) throw RoomArchived
         val present = transaction.participants(found.id)
         val own = present.find(p => p.owner == caller.accountId && p.sessionKey.contains(command.sessionKey))
+        // After every lock the attach waits for (the room's, then its participant's row): the credential still
+        // authenticates the account, before anything is written.
+        transaction.lockParticipants(own.map(_.id).toVector)
+        caller.current(transaction.connection)
+        if (found.archived.nonEmpty) throw RoomArchived
         val active = present.filter(_.active)
         if (active.exists(p => p.owner == caller.accountId && p.nick == command.nick && !own.exists(_.id == p.id)))
           throw Fault.conflict("nick is held by another active session of this account", FaultReason.NickTaken)
@@ -135,11 +137,13 @@ final class ChatService(
     IO.uncancelable(_ => clock.flatMap { now =>
       store.transaction { transaction =>
         val found = transaction.lockOrCreateRoom(command.room, defaultRetentionDays, caller.accountId, now)
-        // After the room's lock: the session still authenticates the account; its display name is the one now.
-        val person = caller.current(transaction.connection)
-        if (found.archived.nonEmpty) throw RoomArchived
         val present = transaction.participants(found.id)
         val own = present.find(p => p.kind == ParticipantKind.Human && p.owner == caller.accountId)
+        // After the room's lock and the person's row: the session still authenticates the account; its display name is
+        // the one now.
+        transaction.lockParticipants(own.map(_.id).toVector)
+        val person = caller.current(transaction.connection)
+        if (found.archived.nonEmpty) throw RoomArchived
         if (!own.exists(_.active) && present.count(_.active) >= limits.participantsPerRoom) throw roomFull(limits.participantsPerRoom)
         val topic = command.topic.filter(_ != found.topic)
         if (topic.nonEmpty && found.lastSeq == Int.MaxValue) throw SequenceExhausted
@@ -190,11 +194,14 @@ final class ChatService(
     }
     IO.uncancelable(_ => clock.flatMap { now =>
       store.transaction { transaction =>
-        val room = transaction.lockRoom(command.room).getOrElse(throw NoSuchParticipant)
-        // After the room's lock: the credential still authenticates, and a moderation still has the role now.
+        val locked = transaction.lockRoom(command.room)
+        val matching = locked.toVector.flatMap(room => transaction.participants(room.id).filter(target))
+        // After the room's lock and the row it ends: the credential still authenticates, and a moderation still has the
+        // role now, judged before the room's existence is (one that lost the role learns nothing of the room).
+        transaction.lockParticipants(matching.filter(_.active).map(_.id))
         val checked = caller.current(transaction.connection)
         if (moderated.nonEmpty && !checked.administrator) throw OtherAccountsHandle
-        val matching = transaction.participants(room.id).filter(target)
+        val room = locked.getOrElse(throw NoSuchParticipant)
         if (matching.isEmpty) throw NoSuchParticipant
         (room, matching.find(_.active).flatMap(end(transaction, _, now)).toVector)
       }
@@ -209,10 +216,13 @@ final class ChatService(
     check(room.matches(Syntax.RoomId), "invalid room id")
     IO.uncancelable(_ => clock.flatMap { now =>
       store.transaction { transaction =>
-        val found = transaction.lockRoom(room).getOrElse(throw NoSuchParticipant)
+        val locked = transaction.lockRoom(room)
+        val person = locked.flatMap(found => transaction.person(found.id, caller.accountId))
+        // After the room's lock and the person's row.
+        transaction.lockParticipants(person.map(_.id).toVector)
         caller.current(transaction.connection)
-        val person = transaction.person(found.id, caller.accountId).getOrElse(throw NoSuchParticipant)
-        (found, end(transaction, person, now).toVector)
+        val found = locked.getOrElse(throw NoSuchParticipant)
+        (found, end(transaction, person.getOrElse(throw NoSuchParticipant), now).toVector)
       }
     }.flatMap((found, held) => ended(found, held)))
   }
@@ -236,6 +246,8 @@ final class ChatService(
     IO.uncancelable(_ => clock.flatMap { now =>
       store.transaction { transaction =>
         val room = transaction.lockRoom(roomId).getOrElse(throw notParticipating)
+        // After the room's lock, the last wait of a post: it writes no row another transaction can hold (the room's row
+        // is locked, the message's rows are new; no participant's row is written).
         caller.current(transaction.connection)
         val own = sender(transaction).filter(_.room == room.id).getOrElse(throw notParticipating)
         transaction.postByRequest(own.id, requestId) match {
@@ -308,9 +320,12 @@ final class ChatService(
     // replace what a newer pull of the session reported meanwhile.
     def read(report: Option[Activity]): IO[Pulled] = clock.flatMap { now =>
       store.transaction { transaction =>
-        // Every read, after every wake and at the deadline: the credential still authenticates, before anything is written.
+        // Every read, after every wake and at the deadline, and after the participant's row is locked (a read mark or an
+        // attach may hold it): the credential still authenticates, before anything is written.
+        val session = transaction.participantBySession(command.room, caller.accountId, command.sessionKey)
+        transaction.lockParticipants(session.map(_.id).toVector)
         caller.current(transaction.connection)
-        val found = transaction.participantBySession(command.room, caller.accountId, command.sessionKey).filter(_.active).getOrElse(throw NotParticipating)
+        val found = session.filter(_.active).getOrElse(throw NotParticipating)
         // The participant as recorded, which nothing changes before this transaction ends: what it accepts now. The head
         // its acknowledgement was clamped to is the answer's head: a commit after it is neither returned nor passed.
         val seen = transaction.seen(found.id, command.after, now, report).getOrElse(throw NotParticipating)
@@ -345,8 +360,11 @@ final class ChatService(
     check(command.room.matches(Syntax.RoomId), "invalid room id")
     check(command.seq >= 0, "invalid seq")
     store.transaction { transaction =>
+      val found = transaction.person(command.room, caller.accountId)
+      // After the person's row is locked.
+      transaction.lockParticipants(found.map(_.id).toVector)
       caller.current(transaction.connection)
-      val person = transaction.person(command.room, caller.accountId).filter(_.active).getOrElse(throw NotJoined)
+      val person = found.filter(_.active).getOrElse(throw NotJoined)
       transaction.markRead(person.id, command.seq).getOrElse(throw NotJoined)
     }
   }
@@ -414,8 +432,11 @@ final class ChatService(
     clock.flatMap { now =>
       val recently = now.minusMillis(presenceWindow.toMillis / PresenceRefreshDivisor)
       store.transaction { transaction =>
+        val found = transaction.person(room, caller.accountId)
+        // After the person's row is locked.
+        transaction.lockParticipants(found.map(_.id).toVector)
         caller.current(transaction.connection)
-        transaction.person(room, caller.accountId).filter(_.active).flatMap(person => transaction.touch(person.id, now, recently))
+        found.filter(_.active).flatMap(person => transaction.touch(person.id, now, recently))
       }
     }.flatMap(_.traverse_(head => committed(room, head, wake = false)))
   }
@@ -438,9 +459,12 @@ final class ChatService(
     check(command.room.matches(Syntax.RoomId), "invalid room id")
     IO.uncancelable(_ => clock.flatMap { now =>
       store.transaction { transaction =>
-        val found = transaction.lockRoom(command.room).getOrElse(throw NoSuchRoom)
-        // After the room's lock: still an administrator on a live session.
+        val locked = transaction.lockRoom(command.room)
+        // After the room's lock and the rows an archive ends: still an administrator on a live session, judged before
+        // the room's existence is (one that lost the role learns nothing of the room).
+        transaction.lockParticipants(locked.toVector.flatMap(room => transaction.participants(room.id).filter(_.active).map(_.id)))
         if (!caller.current(transaction.connection).administrator) throw NeedsAdministrator
+        val found = locked.getOrElse(throw NoSuchRoom)
         if (found.archived.nonEmpty == command.archived) (found, None)
         else {
           if (found.lastSeq == Int.MaxValue) throw SequenceExhausted

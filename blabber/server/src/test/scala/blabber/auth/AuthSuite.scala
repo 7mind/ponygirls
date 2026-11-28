@@ -2,7 +2,9 @@ package blabber.auth
 
 import blabber.domain.ConfigFault
 import blabber.http.Accounts
-import blabber.support.Credentials
+import blabber.support.{Credentials, Fifo}
+import cats.effect.IO
+import cats.effect.unsafe.implicits.global
 import java.nio.file.{Files, Path}
 import ponygirls.auth.boundary.{DeclaredTokenConfig, DeclaredUserConfig}
 
@@ -54,11 +56,11 @@ final class AuthSuite extends munit.FunSuite {
     refused("auth.users.passwordHashFile")(Accounts.config(users(_.copy(passwordHashFile = Some(credentials.file("not-a-hash", "plain text\n"))))))
     refused("auth.users.tokens.hashFile")(Accounts.config(users(_.copy(tokens = Vector(DeclaredTokenConfig("alice", credentials.file("short.sha256", "abc\n")))))))
     refused("auth.users.tokens.hashFile")(Accounts.config(users(_.copy(tokens = Vector(DeclaredTokenConfig("alice", "/nonexistent/blabber-test.sha256"))))))
-    val fifo = Path.of(credentials.directory.toString, "digest.fifo")
-    val made = new ProcessBuilder("mkfifo", fifo.toString).inheritIO().start().waitFor()
-    assertEquals(made, 0)
-    // A FIFO is refused without being opened: a load that opened it would block here.
-    refused("auth.users.tokens.hashFile")(Accounts.config(users(_.copy(tokens = Vector(DeclaredTokenConfig("alice", fifo.toString))))))
+    val fifo = Fifo.make(Path.of(credentials.directory.toString, "digest.fifo"))
+    // A FIFO is refused without being opened. A load that opened it is released by the probe's writer and the case fails.
+    val outcome = Fifo.probe(fifo)(IO(BlabberAuth.load(Accounts.config(users(_.copy(tokens = Vector(DeclaredTokenConfig("alice", fifo.toString))))))).attempt)
+      .unsafeRunSync()
+    assertEquals(outcome.map(_.left.toOption.collect { case fault: ConfigFault => fault.message.startsWith("invalid configuration: auth.users.tokens.hashFile") }), Right(Some(true)))
     val shared = Accounts.users.find(_.id == "bob").get.tokens.head.hashFile
     refused("auth.users.tokens.hashFile (one digest for two tokens)")(Accounts.config(users(_.copy(tokens = Vector(DeclaredTokenConfig("alice", shared))))))
     refused("auth.users.tokens.id")(Accounts.config(users(user => user.copy(tokens = user.tokens ++ user.tokens.map(_.copy(hashFile = Accounts.tokenFile("again", credentials.token())))))))

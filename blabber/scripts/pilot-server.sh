@@ -84,6 +84,8 @@ with open(path, encoding="utf-8") as source:
     config = json.load(source)
 if action == "init":
     host, port, jdbc_url, user, password_file = arguments
+    # A host name in any case is one name; the shared origin policy accepts an origin in lower case only.
+    host = host.lower()
     config["listenHost"] = host
     config["listenPort"] = int(port)
     config["database"]["jdbcUrl"] = jdbc_url
