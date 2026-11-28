@@ -622,7 +622,7 @@ in
         through the sandbox process's argv: yolo composes one mode-0600 file,
         sources it through the shared in-sandbox entrypoint before exec, and
         removes it on exit. Unreadable files are skipped with a warning. Values
-        are single-line API tokens; use
+        are single-line API tokens (a value with a newline stops the launch); use
         {option}`smind.hm.dev.llm.llmSshKeyPath` for multi-line key files.
       '';
     };
@@ -638,14 +638,46 @@ in
         (empty path requires a runtime credential). Nonempty NAME and NAME_FILE
         conflict; otherwise either runtime source overrides the fallback file.
         Values must be canonical unpadded base64url for 32 bytes; files may have
-        one final LF. Invalid or absent credentials fail the launch.
+        one final LF. A token file is judged by the file actually opened: it
+        must be a regular file outside the Nix store (/nix/store, and also
+        NIX_STORE_DIR when set), its path must not contain a newline, and on
+        Linux its bytes are read once from that opened file. Invalid or absent
+        credentials fail the launch. The same runtime-token helper and checks
+        serve haystack-run, Pi's Haystack MCP Authorization header and
+        chronicle-run.
+
+        yolo (also with --cowboy-ride) captures NAME and NAME_FILE of every
+        registration and removes them from its own environment before it
+        runs anything else, so they reach no host-side child; the token files
+        are read after the host pre-start hooks, so a hook may create them.
+        Shell tracing and allexport, set or inherited, are suspended around the
+        statements that expand a credential. A base name registered twice (as
+        NAME and NAME_FILE) is refused, and so is setting a registered NAME or
+        NAME_FILE through `yolo --env`, `sessionVariables` or
+        `secretSessionVariables`: set them in yolo's environment instead. A
+        fallback path with a newline fails evaluation. A failure to stage a
+        credential stops the launch before any tool starts; the staged files
+        are removed on every exit, signals included. On Linux the credentials
+        are staged in a private directory (mode 0700) in XDG_RUNTIME_DIR, or in
+        /tmp when that is unset or unusable (with a warning); they are bound
+        read-only after every other bind, and where a bind would expose the
+        staging directory in the sandbox (the workspace at /tmp, say) an empty
+        directory masks it there. With --cowboy-ride nothing is masked or
+        mounted: the tool shares the host filesystem and can read and write
+        the staged files like any other file of the user.
 
         Keys ending in _TOKEN normalize to a literal token in the private
         composed environment file. Keys ending in _TOKEN_FILE preserve file
-        transport when no literal token is supplied, validating on the host
-        and binding the selected absolute file path read-only. Literal mode
-        never exports the companion file variable. Existing unrelated secrets
-        keep their generic transport semantics.
+        transport when no literal token is supplied, validating on the host:
+        NAME_FILE keeps the selected absolute path. On Linux a private copy
+        with exactly the validated bytes is mounted read-only at that path,
+        after every other bind (a read-only bind that shows another directory
+        lacking the file there makes the launch fail with a message); with
+        --cowboy-ride nothing can be mounted, so NAME_FILE is the validated
+        file itself, which the tool could read and write anyway. On macOS the
+        selected path is granted read-only. Literal mode never exports the companion
+        file variable. Existing unrelated secrets keep their generic transport
+        semantics.
       '';
     };
 
