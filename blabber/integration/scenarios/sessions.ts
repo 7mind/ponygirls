@@ -30,6 +30,8 @@ const RECOVERY_BOUND_MS = 90_000;
 /** The extension's custom message types (README of the extension, "What the model receives", "Notices"). */
 const MESSAGE = "blabber-message";
 const NOTICE = "blabber-notice";
+/** How often the held scenario reads the roster while it records what the server reports after the abort. */
+const ROSTER_SAMPLE_MS = 250;
 /** The wake budget of a session (extension README, "When a message starts or continues a run"). */
 const WAKE_BUDGET = 8;
 /** The server's posts per minute of one participant (the rendered `limits.postsPerMinute`). */
@@ -463,6 +465,17 @@ async function heldNotWoken(world: World, journal: Journal): Promise<void> {
   release();
   const aborted = await settled(worker.session, abortFrom);
   journal.observation(`the run settled with aborted=${String(aborted.aborted)}`);
+  // What the server's roster reports for the session from the abort on (the activity its pulls carry), sampled until
+  // IdleHeld: recorded, not judged here (the extension reissues its poll 250 ms after a change, README of the extension).
+  const sampledFrom = Date.now();
+  const reported: string[] = [];
+  for (;;) {
+    const activity = String((await alice!.person().roster(new RosterRequest(room), never)).participants.find((participant) => participant.handle === worker.handle)?.activity);
+    if (reported.at(-1)?.split(" ")[0] !== activity) reported.push(`${activity} at ${((Date.now() - sampledFrom) / 1000).toFixed(1)} s`);
+    if (activity === "IdleHeld" || Date.now() - sampledFrom > BOUND_MS) break;
+    await new Promise((resolve) => setTimeout(resolve, ROSTER_SAMPLE_MS));
+  }
+  journal.observation(`the server's roster after the abort: ${reported.join(", ")}`);
 
   journal.step("alice's composer says before sending that the session is held and is not woken");
   const abortedAt = Date.now();
