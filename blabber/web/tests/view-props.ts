@@ -9,4 +9,4 @@ export const READING: { actions: MessageActions; pending: readonly PendingView[]
   readFrom: null,
   displayed: () => undefined,
 };
-export const READING_ROOM = { ...READING, composer: null, join: () => undefined, leave: null, message: null, remove: () => null, admin: null };
+export const READING_ROOM = { ...READING, composer: null, join: () => undefined, leave: null, message: null, remove: () => null, admin: null, search: null, fromSearch: false };

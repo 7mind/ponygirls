@@ -11,7 +11,8 @@ import { RoomPage, roomArchived, UpdateNotice, type AdminView, type ConnectionBa
 import { ModerationDialog, type ModerationAct } from "./Moderation.tsx";
 import type { Participant } from "@ponygirls/blabber-api/blabber/api/Participant.js";
 import { ParticipantKind } from "@ponygirls/blabber-api/blabber/api/ParticipantKind.js";
-import { isAccountHash, parseRoute, ROOMS_HASH, roomHash, type Route } from "./router.ts";
+import { isAccountHash, parseRoute, ROOMS_HASH, roomHash, SEARCH_HASH, type Route } from "./router.ts";
+import { SearchPage, type SearchActions } from "./SearchPage.tsx";
 import type { LiveRuntime, SocketLike } from "./live.ts";
 import { broadcastNotices, type IdentityNotices } from "./notices.ts";
 import { LIVE_PATH } from "./wire.ts";
@@ -196,6 +197,20 @@ function SignedIn({ workspace, previous, route, replace, now }: { workspace: Wor
   const entry = room === null ? null : (snapshot.rooms.value ?? []).find((candidate) => candidate.room.id === room) ?? null;
   // 3c on every route: the room page has it in its connection bar, the other pages as their first notice.
   const update = snapshot.updateRequired ? <UpdateNotice /> : null;
+  // Search (U18): from the masthead every room of which the account is a member, from a room's menu that room (choice 10).
+  const searchOrigin = room ?? (shown.name === "search" ? snapshot.search.origin : null);
+  const mastSearch = {
+    offline, updateRequired: snapshot.updateRequired,
+    search: (query: string) => {
+      workspace.beginSearch(searchOrigin, false);
+      workspace.submitSearch({ query, mode: "automatic", kind: "all", sender: "", includeArchived: false, room: null });
+      location.hash = SEARCH_HASH;
+    },
+  };
+  const searchActions: SearchActions = useMemo(() => ({
+    submit: (spec) => workspace.submitSearch(spec), page: (offset) => workspace.searchPage(offset), retry: () => workspace.retrySearch(),
+    open: (id, seq) => workspace.openHit(id, seq), wantModes: () => workspace.wantSearchModes(),
+  }), [workspace]);
 
   const openJoin = (id: string) => setJoining({ room: id, instance: ++instances.current, losses: snapshot.participation.losses.get(id) ?? 0 });
   // A room's Join dialog ends with the room's acts on a confirmed loss of the room (U16-07).
@@ -278,9 +293,14 @@ function SignedIn({ workspace, previous, route, replace, now }: { workspace: Wor
         pending={pending} pendingActions={{ retry: (requestId) => workspace.retrySend(id, requestId), dismiss: (requestId) => workspace.dismissSend(id, requestId), retryAt: paced, now,
           takeBack: canPost && part.draft.text === "" ? (requestId) => workspace.takeBack(id, requestId) : null }}
         readFrom={entry !== null && joined && entry.readSeq !== undefined ? entry.readSeq : null} displayed={(seq) => workspace.displayed(id, seq)} message={canPost ? (handle) => workspace.addRecipient(id, handle) : null}
-        remove={remove} admin={admin} />
+        remove={remove} admin={admin} search={() => { workspace.beginSearch(id, true); location.hash = SEARCH_HASH; }}
+        fromSearch={snapshot.search.opened !== null && snapshot.search.opened.room === id && snapshot.search.opened.seq === target} />
     </main>;
   } else if (shown.name === "connect") page = <Connect account={identity.userId} origin={location.origin} notice={update} />;
+  // An administrator's search in a room the last list did not show as a member room is the search of 9i.
+  else if (shown.name === "search") page = <SearchPage key={snapshot.search.generation} search={snapshot.search} account={identity.userId} rooms={snapshot.rooms.value}
+    privileged={(id) => identity.admin && membership.current.get(id) !== true} pacedUntil={snapshot.paced.get("search") ?? null} offline={offline}
+    updateRequired={snapshot.updateRequired} notice={update} now={now} actions={searchActions} />;
   // An administrator's room whose membership no list has told yet: the list's failure, with its Retry, while it fails.
   else if (shown.name === "room" && identity.admin && member === null && snapshot.rooms.error !== null) page = <main className="bb-room-main" id="main" tabIndex={-1}>
     <div className="room-notice">{update}<RoomsFailure error={snapshot.rooms.error} rowsFrom={null} now={now} retry={() => workspace.retryRooms()} /></div></main>;
@@ -296,7 +316,7 @@ function SignedIn({ workspace, previous, route, replace, now }: { workspace: Wor
   useEffect(() => { if (moderating !== null && !actOpen) setModerating(null); }, [moderating, actOpen]);
   return <>
     <a className="skip-link" href="#/" onClick={(event) => { event.preventDefault(); document.getElementById("main")?.focus(); }}>Skip to content</a>
-    <Masthead identity={identity} rooms={snapshot.rooms.value} current={room} connection={connection} now={now} />
+    <Masthead identity={identity} rooms={snapshot.rooms.value} current={room} connection={connection} now={now} search={mastSearch} />
     {page}
     {joining !== null && !dialogLost && <JoinDialog key={joining.instance} room={joining.room} limits={identity.limits} join={join} now={now}
       close={() => { const instance = joining.instance; setJoining((current) => current !== null && current.instance === instance ? null : current); }} />}

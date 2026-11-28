@@ -1,6 +1,6 @@
 /* blabber.css — the dashboard's own view styles, from the confirmed mockup's view CSS (build brief, section 1). Tokens
  * only: every colour, size, space and radius comes from ui/tokens.css. The room page has three panes on wide screens and
- * drawers at 720 px and below (choice 1). The composer's and the search page's sections come with their units. */
+ * drawers at 720 px and below (choice 1). The composer's and the search page's sections are their units'. */
 .show-sm, .show-drawer { display: none !important; }
 @media (max-width: 720px) { .show-sm, .show-drawer { display: inline-flex !important; } }
 
@@ -258,6 +258,32 @@ details[open] > summary > .icon:first-child { transform: rotate(90deg); }
   .rl-row { grid-template-areas: "name counts" "marks marks" "online online" "last last"; }
   .rl-last { text-align: left; }
 }
+
+/* ── Search page ────────────────────────────────────────────────────────── */
+.search-page .querybar input { font-family: var(--font-sans); }
+.search-sender { width: 180px; height: var(--control-h-sm); }
+.search-filters .segmented { height: var(--control-h-sm); }
+.search-summary { padding: 0 var(--gutter) var(--space-3); color: var(--text-muted); font-size: var(--text-sm); }
+.search-summary strong { color: var(--text); }
+.search-notices { display: flex; flex-direction: column; gap: var(--space-2); padding: 0 var(--gutter) var(--space-3); }
+.search-offline, .search-check, .search-wait { display: flex; align-items: center; gap: var(--space-1); padding: 0 var(--gutter) var(--space-2); font-size: var(--text-sm); }
+.search-offline { color: var(--warn-fg); font-weight: var(--weight-medium); }
+.search-check { color: var(--danger-fg); }
+.search-wait { color: var(--text-muted); padding: 0 0 var(--space-3); }
+.search-failure-message { margin: var(--space-1) 0 0; overflow-wrap: anywhere; }
+.search-results { padding: 0 var(--gutter) var(--space-7); }
+.search-results > .search-check { padding: 0; }
+.hits { border: 1px solid var(--border); border-radius: var(--radius-md); background: var(--bg-surface); list-style: none; margin: 0; padding: 0; }
+.hit + .hit { border-top: 1px solid var(--border); }
+.hit-link { display: flex; flex-direction: column; gap: var(--space-1); padding: var(--space-3) var(--space-4); color: var(--text); }
+.hit-link:hover { background: var(--bg-hover); text-decoration: none; }
+.hit-head { display: flex; align-items: center; flex-wrap: wrap; gap: var(--space-1) var(--space-2); color: var(--text-muted); font-size: var(--text-xs); }
+.hit-meta { margin-left: auto; font-variant-numeric: tabular-nums; }
+.hit-excerpt { max-width: var(--measure); line-height: var(--leading-prose); overflow-wrap: anywhere; }
+.hit-note { color: var(--text-muted); font-size: var(--text-xs); }
+.hit-sk { display: flex; flex-direction: column; gap: var(--space-2); padding: var(--space-4); }
+.hit-sk .skeleton + .skeleton { margin-top: 0; }
+@media (max-width: 720px) { .search-sender { flex: 1 1 160px; } .search-filters .filter-divider { display: none; } }
 
 /* ── Connect an agent ───────────────────────────────────────────────────── */
 .steps { counter-reset: step; display: flex; flex-direction: column; gap: var(--space-3); max-width: 760px; }

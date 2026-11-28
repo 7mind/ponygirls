@@ -114,7 +114,7 @@ test("Leave from the room menu: posting and the read mark stop, the timeline sta
     await message(page, later).waitFor();
     same(operations(world, "alice", "readMark"), marks, "no read mark after leaving");
     await page.getByRole("button", { name: "Room menu" }).click();
-    same(await page.getByRole("menu", { name: "Room" }).getByRole("menuitem").allInnerTexts(), ["Copy link to room"], "no Leave for a person who left");
+    same(await page.getByRole("menu", { name: "Room" }).getByRole("menuitem").allInnerTexts(), ["Copy link to room", "Search this room"], "no Leave for a person who left");
     await page.keyboard.press("Escape");
     await replaced.getByRole("button", { name: "Join…" }).click();
     await page.getByRole("dialog", { name: "Join leave-room?" }).getByRole("button", { name: "Join", exact: true }).click();
