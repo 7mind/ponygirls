@@ -13,9 +13,12 @@ in pkgs.runCommand "blabber-contract-suite" {
   NO_COLOR = "1";
 } ''
   export HOME=$TMPDIR
-  cp -r ${../../blabber/contract-suite} suite
-  chmod -R u+w suite
-  cd suite
+  # In their places in the repository: the suite imports the shared response shapes by their path.
+  mkdir blabber
+  cp -r ${../../blabber/contract-suite} blabber/contract-suite
+  cp -r ${../../blabber/api-shapes} blabber/api-shapes
+  chmod -R u+w blabber
+  cd blabber/contract-suite
   mkdir -p node_modules/@ponygirls
   ln -s ${piExtensions}/node_modules/@ponygirls/blabber-api node_modules/@ponygirls/blabber-api
   ln -s ${sdkModules}/@types node_modules/@types

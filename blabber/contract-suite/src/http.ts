@@ -7,8 +7,8 @@
  */
 import { Failure_JsonCodec } from "@ponygirls/blabber-api/blabber/api/Failure.js";
 import { BlabberFailure, CLIENT_CODE, type PersonClient, PROTOCOL_VERSION, type SessionClient, type TokenSearchClient } from "./client.ts";
-import { CODEC_CONTEXT, type Operation, OPERATIONS, type RequestOf, type ResultOf } from "./operations.ts";
-import { conforms, FAILURE_SHAPE, RESULT_SHAPES } from "./shapes.ts";
+import { conforms, SHAPES } from "../../api-shapes/shapes.ts";
+import { CODEC_CONTEXT, type Operation, OPERATIONS, RESULT_SHAPES, type RequestOf, type ResultOf } from "./operations.ts";
 
 export const VERSION_HEADER = "X-Blabber-Version";
 export const ACTOR_HEADER = "X-Account-Actor";
@@ -44,7 +44,7 @@ class Transport {
       if (signal.aborted) throw new BlabberFailure(CLIENT_CODE.aborted, "the request was cancelled", null, null, null);
       throw new BlabberFailure(CLIENT_CODE.network, error instanceof Error ? error.message : String(error), null, null, null);
     }
-    // The generated decoders cast and do not validate: a body is read through its exact shape first (`shapes.ts`).
+    // The generated decoders cast and do not validate: a body is read through its exact shape first (`blabber/api-shapes`).
     let json: unknown;
     try {
       json = JSON.parse(text);
@@ -57,7 +57,7 @@ class Transport {
       }
       return route.result.decode(CODEC_CONTEXT, json);
     }
-    if (!conforms(FAILURE_SHAPE, json)) {
+    if (!conforms(SHAPES.Failure, json)) {
       throw new BlabberFailure(CLIENT_CODE.invalidResponse, `status ${response.status} without a Failure body`, response.status, null, null);
     }
     const failure = Failure_JsonCodec.instance.decode(CODEC_CONTEXT, json);

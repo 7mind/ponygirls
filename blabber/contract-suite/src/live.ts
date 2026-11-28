@@ -7,6 +7,7 @@
  */
 import { LiveFrame, LiveFrame_JsonCodec } from "@ponygirls/blabber-api/blabber/api/LiveFrame.js";
 import { BlabberFailure, CLIENT_CODE } from "./client.ts";
+import { conforms, SHAPES } from "../../api-shapes/shapes.ts";
 import { CODEC_CONTEXT } from "./operations.ts";
 
 export const LIVE_PATH = "/api/v1/live";
@@ -44,17 +45,11 @@ export function pingText(nonce: string, clientTs: number, room: string | undefin
   return JSON.stringify(LiveFrame_JsonCodec.instance.encode(CODEC_CONTEXT, new LiveFrame(LIVE_KIND.ping, nonce, clientTs, undefined, room, undefined)));
 }
 
-const FRAME_MEMBERS = ["clientTs", "head", "kind", "nonce", "room", "serverTs"];
-
-/** A server's text frame, read strictly: exactly the six members of `LiveFrame`, each of its type or null. */
+/** A server's text frame, read strictly: exactly the six members of `LiveFrame`, each of its type or null
+ * (`blabber/api-shapes`). */
 export function readServerFrame(text: string): LiveFrame {
   const json: unknown = JSON.parse(text);
-  if (typeof json !== "object" || json === null || Array.isArray(json)) throw new Error(`a live frame is an object, got ${text}`);
-  const members = json as Record<string, unknown>;
-  if (JSON.stringify(Object.keys(members).sort()) !== JSON.stringify(FRAME_MEMBERS)) throw new Error(`a live frame has exactly the members of LiveFrame, got ${text}`);
-  const typed = (name: string, type: "string" | "number"): boolean => members[name] === null || typeof members[name] === type;
-  if (typeof members.kind !== "string" || !typed("nonce", "string") || !typed("clientTs", "number") || !typed("serverTs", "number")
-    || !typed("room", "string") || !(members.head === null || Number.isInteger(members.head))) throw new Error(`a live frame's members have their types, got ${text}`);
+  if (!conforms(SHAPES.LiveFrame, json)) throw new Error(`a live frame has exactly the members of LiveFrame, each of its type, got ${text}`);
   return LiveFrame_JsonCodec.instance.decode(CODEC_CONTEXT, json);
 }
 
