@@ -7,7 +7,10 @@ import { Composer, ComposerReplaced } from "./Composer.tsx";
 import { JoinDialog, JoinForm } from "./JoinDialog.tsx";
 import { EMPTY_ROOM } from "./participation.ts";
 import type { PendingView } from "./Timeline.tsx";
-import { RoomPage, UpdateNotice, type ConnectionBar } from "./RoomPage.tsx";
+import { RoomPage, UpdateNotice, type AdminView, type ConnectionBar } from "./RoomPage.tsx";
+import { ModerationDialog, type ModerationAct } from "./Moderation.tsx";
+import type { Participant } from "@ponygirls/blabber-api/blabber/api/Participant.js";
+import { ParticipantKind } from "@ponygirls/blabber-api/blabber/api/ParticipantKind.js";
 import { isAccountHash, parseRoute, ROOMS_HASH, roomHash, type Route } from "./router.ts";
 import type { LiveRuntime, SocketLike } from "./live.ts";
 import { broadcastNotices, type IdentityNotices } from "./notices.ts";
@@ -199,8 +202,24 @@ function SignedIn({ workspace, previous, route, replace, now }: { workspace: Wor
   const dialogLost = joining !== null && (snapshot.participation.losses.get(joining.room) ?? 0) !== joining.losses;
   useEffect(() => { if (dialogLost) setJoining(null); }, [dialogLost]);
   const join = (id: string, about: string, topic: string | null) => workspace.join(id, about, topic);
+  // An administrator's "All rooms" (1k): one state of the page, never stored.
+  const [allRooms, setAllRooms] = useState(false);
+  // The dialog of one moderation act, frozen at its opening (room, participant). It belongs to the room it was opened in
+  // and to the actor (this workspace); it ends when the page shows another room, when the room leaves the page (its acts
+  // end, P1), and, for an act that needs the administrator's role, when the identity says the role is gone.
+  const [moderating, setModerating] = useState<{ act: ModerationAct; instance: number; losses: number } | null>(null);
+  const openAct = (act: ModerationAct) => setModerating({ act, instance: ++instances.current, losses: snapshot.participation.losses.get(act.room) ?? 0 });
+  const actEnded = moderating !== null && (moderating.act.room !== room || (snapshot.participation.losses.get(moderating.act.room) ?? 0) !== moderating.losses
+    || (moderating.act.admin && !identity.admin));
+  useEffect(() => { if (actEnded) setModerating(null); }, [actEnded]);
+  const runAct = (act: ModerationAct) => act.kind === "remove" ? workspace.detach(act.room, act.handle) : workspace.archive(act.room, act.kind === "archive");
+  // Whether the account is a member of a room, as the last list that named it said: an administrator's page waits for
+  // it before it shows a room, so that a room of others is never shown without its banner (rule 9.22.4).
+  const membership = useRef(new Map<string, boolean>());
+  for (const known of snapshot.rooms.value ?? []) membership.current.set(known.room.id, known.member);
   let page;
-  if (shown.name === "room" && snapshot.room !== null && snapshot.room.id === shown.room) {
+  const member = room === null ? null : membership.current.get(room) ?? null;
+  if (shown.name === "room" && snapshot.room !== null && snapshot.room.id === shown.room && !(identity.admin && member === null && snapshot.room.access === "readable")) {
     const view = snapshot.room;
     const id = view.id;
     const part = snapshot.participation.rooms.get(id) ?? EMPTY_ROOM;
@@ -222,14 +241,24 @@ function SignedIn({ workspace, previous, route, replace, now }: { workspace: Wor
         : { kind: "sent", outlook: outlookLine(outgoing.state.result, outgoing.send.to.length > 0, identity.userId) },
     }));
     const outlooks = new Map(part.outgoing.flatMap((outgoing) => outgoing.state.kind === "sent" ? [[outgoing.state.result.seq, outlookLine(outgoing.state.result, outgoing.send.to.length > 0, identity.userId)] as const] : []));
+    const unarchive = identity.admin ? () => openAct({ kind: "unarchive", room: id, admin: true }) : null;
     const composer = view.access !== "readable" || entry === null ? null
-      : archived ? <ComposerReplaced kind="archived" join={() => openJoin(id)} />
-      : !joined ? <ComposerReplaced kind="join" join={() => openJoin(id)} />
+      : archived ? <ComposerReplaced kind="archived" join={() => openJoin(id)} unarchive={unarchive} />
+      : !joined ? <ComposerReplaced kind="join" join={() => openJoin(id)} unarchive={null} />
       : <Composer key={id} room={id} account={identity.userId} limits={identity.limits} part={part} participants={participants} paced={paced}
           offline={offline} updateRequired={snapshot.updateRequired} now={now} focusKey={focusKey} actions={{
             setText: (text) => workspace.setDraft(id, text), add: (handle) => workspace.addRecipient(id, handle), remove: (handle) => workspace.removeRecipient(id, handle),
             unlink: () => workspace.unlinkReply(id), cancelReply: () => workspace.cancelReply(id), chooseRoom: () => workspace.chooseRoom(id), send: () => workspace.send(id),
           }} />;
+    // The roster offers Remove for the account's own participants, and for any participant to an administrator (9.7).
+    const remove = (participant: Participant) => participant.owner === identity.userId || identity.admin
+      ? () => openAct({ kind: "remove", room: id, handle: participant.handle, agent: participant.kind === ParticipantKind.Agent, admin: participant.owner !== identity.userId })
+      : null;
+    const admin: AdminView | null = identity.admin ? {
+      member: member === true, switchOn: snapshot.othersDirect, toggle: () => workspace.setOthersDirect(!snapshot.othersDirect),
+      refused: snapshot.switchRefused, dismissRefused: () => workspace.dismissSwitchRefusal(),
+      archive: () => openAct({ kind: "archive", room: id, admin: true }), unarchive: () => openAct({ kind: "unarchive", room: id, admin: true }),
+    } : null;
     page = <main className="bb-room-main" id="main" tabIndex={-1}>
       <RoomPage view={view} entry={entry} rooms={snapshot.rooms.value} account={identity.userId} bar={bar} stale={offline} now={now}
         loadOlder={() => workspace.loadOlder(id)} retryTimeline={() => workspace.retryTimeline(id)} retryOlder={() => workspace.retryOlder(id)}
@@ -239,7 +268,8 @@ function SignedIn({ workspace, previous, route, replace, now }: { workspace: Wor
         actions={{ reply: canPost ? (seq) => { workspace.reply(id, seq); setFocusKey((key) => key + 1); } : null, outlooks }}
         pending={pending} pendingActions={{ retry: (requestId) => workspace.retrySend(id, requestId), dismiss: (requestId) => workspace.dismissSend(id, requestId), retryAt: paced, now,
           takeBack: canPost && part.draft.text === "" ? (requestId) => workspace.takeBack(id, requestId) : null }}
-        readFrom={entry !== null && joined && entry.readSeq !== undefined ? entry.readSeq : null} displayed={(seq) => workspace.displayed(id, seq)} message={canPost ? (handle) => workspace.addRecipient(id, handle) : null} />
+        readFrom={entry !== null && joined && entry.readSeq !== undefined ? entry.readSeq : null} displayed={(seq) => workspace.displayed(id, seq)} message={canPost ? (handle) => workspace.addRecipient(id, handle) : null}
+        remove={remove} admin={admin} />
     </main>;
   } else if (shown.name === "connect") page = <Connect account={identity.userId} origin={location.origin} notice={update} />;
   else if (shown.name === "room") page = <main className="bb-room-main" id="main" aria-busy="true">{update}</main>;
@@ -247,7 +277,8 @@ function SignedIn({ workspace, previous, route, replace, now }: { workspace: Wor
     const notice = previous === null ? null : <div className="notice" role="status"><UiIcon name="info" /><div className="grow">
       You are now signed in as {identity.userId}. What was shown for {previous} has been cleared, with {previous}'s drafts and unconfirmed messages.</div></div>;
     page = <RoomList rooms={snapshot.rooms} offline={offline} now={now} notice={<>{update}{notice}</>} retry={() => workspace.retryRooms()} reconnect={connection.reconnect}
-      join={<JoinForm limits={identity.limits} offline={offline} join={join} opened={(id) => { location.hash = roomHash(id); }} now={now} />} openJoin={openJoin} />;
+      join={<JoinForm limits={identity.limits} offline={offline} join={join} opened={(id) => { location.hash = roomHash(id); }} now={now} />} openJoin={openJoin}
+      all={identity.admin ? { shown: allRooms, show: setAllRooms } : null} />;
   }
   return <>
     <a className="skip-link" href="#/" onClick={(event) => { event.preventDefault(); document.getElementById("main")?.focus(); }}>Skip to content</a>
@@ -255,6 +286,8 @@ function SignedIn({ workspace, previous, route, replace, now }: { workspace: Wor
     {page}
     {joining !== null && !dialogLost && <JoinDialog key={joining.instance} room={joining.room} limits={identity.limits} join={join} now={now}
       close={() => { const instance = joining.instance; setJoining((current) => current !== null && current.instance === instance ? null : current); }} />}
+    {moderating !== null && !actEnded && <ModerationDialog key={moderating.instance} act={moderating.act} run={runAct} now={now}
+      close={() => { const instance = moderating.instance; setModerating((current) => current !== null && current.instance === instance ? null : current); }} />}
     {/* A new node at every reduction of authority: the shared module has no unmount of its own; it ends the area of an
         outlet that left the document (its reads aborted, nothing it rendered kept) and mounts a new one afresh. */}
     <div key={snapshot.authority} data-account-outlet="" data-account-user-id={identity.userId} hidden />
