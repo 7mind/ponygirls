@@ -3,7 +3,7 @@ package blabber.storage
 import blabber.domain.*
 import cats.effect.IO
 import java.time.Instant
-import ponygirls.retrieval.{RetrievalPage, RetrievalQuery, SourceProjection}
+import ponygirls.retrieval.{RetrievalHit, RetrievalPage, RetrievalQuery, SourceProjection}
 
 /** The durable state of the service. One `transaction` is atomic and isolated from the effects of unfinished ones;
   * `work` is synchronous, runs once, and its failure leaves the state unchanged. */
@@ -125,6 +125,10 @@ trait ChatTransaction {
   def room(id: String): Option[Room]
   /** The room, locked against every other `lockRoom` and `lockOrCreateRoom` of it until the transaction ends. */
   def lockRoom(id: String): Option[Room]
+  /** Locks the rows of the participants `ids` (in the order of their ids) against every other write of them until the
+    * transaction ends: what an operation writes of a participant is locked before the caller's standing is judged, so
+    * that no wait for a participant's row comes after the judgement. */
+  def lockParticipants(ids: Vector[Long]): Unit
   /** As [[lockRoom]], creating the room (no topic, head 0, not archived) when it is absent. */
   def lockOrCreateRoom(id: String, retentionDays: Int, createdBy: String, createdAt: Instant): Room
   /** Every room id, in order. */
@@ -204,6 +208,9 @@ trait ChatTransaction {
   def chatMessagesOf(bytes: Int): Vector[Message]
   /** One page of the search index for the query: hits, total and pending of one state of the store. */
   def searchIndex(query: RetrievalQuery, vector: Option[List[Double]]): RetrievalPage
+  /** The shared library's check of a hit at delivery, on a fresh snapshot (`PostgresRetrieval.visible`): whether the hit,
+    * as the index holds it, is still visible to the query's principals, its source's owners still indexed. */
+  def deliverable(query: RetrievalQuery, hit: RetrievalHit): Boolean
 
   /** Marks as left at `at` the room's active participants whose last sight (the later of the last-seen time and the time
     * they became active) is before `seenBefore`; how many. */

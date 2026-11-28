@@ -3,7 +3,7 @@ package blabber.http
 import blabber.api
 import blabber.application.{CommitListener, LiveReads, PersonPresence, TimeSource}
 import cats.effect.std.Mutex
-import blabber.domain.{Caller, LiveLimits, Syntax}
+import blabber.domain.{Caller, Fault, FaultCode, LiveLimits, Syntax}
 import cats.effect.{Deferred, IO, Ref, Resource}
 import cats.syntax.all.*
 import fs2.Stream
@@ -193,9 +193,13 @@ final class LiveSocket private (
     }
   }
   private[http] def recheck: IO[Unit] = update(s => if (ending(s)) s else s.copy(changed = true))
-  /** The first close wins and discards everything else the socket owes. */
-  def close(code: Int): IO[Unit] = update(s => if (ending(s)) s else s.copy(closing = Some(code), control = Vector.empty, pending = Map.empty, changed = false,
-    roomsDue = false))
+  /** The first close wins and discards everything else the socket owes; but an ended session's close ([[SignedOut]])
+    * replaces any other close not yet written, and no other close replaces it. */
+  def close(code: Int): IO[Unit] = update { s =>
+    val replaces = s.closing.isEmpty || (code == SignedOut && !s.closing.contains(SignedOut))
+    if (s.closed || !replaces) s
+    else s.copy(closing = Some(code), control = Vector.empty, pending = Map.empty, changed = false, roomsDue = false)
+  }
   /** A control frame for the writer. Beyond the bounds, counted with the frame being written, the socket closes with
     * [[TryLater]]. */
   private def enqueue(frame: WebSocketFrame): IO[Unit] = update { s =>
@@ -236,27 +240,31 @@ final class LiveSocket private (
   /** One authorised `rooms` or room, or nothing when the read only learned what the account may read. */
   private def authorise: IO[Option[WebSocketFrame]] = standing.flatMap {
     case None => close(SignedOut) *> take
-    case Some(checked) => reads.readableRooms(caller.copy(accountAdministrator = checked.administrator)).flatMap { readable =>
-      standing.flatMap { after =>
-        // A standing that changed during the read makes the read useless: nothing of it is sent, and the take starts again.
-        if (!after.contains(checked)) take
-        else state.modify { s =>
-          if (ending(s)) (s, None)
-          else {
-            val rejected = s.pending.keySet -- readable.keySet
-            val listChanged = s.known.exists(known => known != readable.keySet || s.administrator != checked.administrator)
-            val read = s.copy(known = Some(readable.keySet), administrator = checked.administrator, pending = s.pending -- rejected)
-            if (s.changed || s.roomsDue || rejected.nonEmpty || listChanged)
-              (read.copy(changed = false, roomsDue = false, writing = Some(RoomsFrame)), Some(Some(RoomsFrame)))
-            else read.pending.keys.minOption match {
-              case Some(room) =>
-                val frame = roomFrame(room, readable(room))
-                (read.copy(pending = read.pending - room, writing = Some(frame)), Some(Some(frame)))
-              case None => (read, Some(None))
+    // The read judges the session again in its own transaction: a session that ended since the check is signed out.
+    case Some(checked) => reads.readableRooms(caller.copy(accountAdministrator = checked.administrator)).attempt.flatMap {
+      case Left(fault: Fault) if fault.code == FaultCode.Unauthorized => close(SignedOut) *> take
+      case Left(error) => IO.raiseError(error)
+      case Right(readable) =>
+        standing.flatMap { after =>
+          // A standing that changed during the read makes the read useless: nothing of it is sent, and the take starts again.
+          if (!after.contains(checked)) take
+          else state.modify { s =>
+            if (ending(s)) (s, None)
+            else {
+              val rejected = s.pending.keySet -- readable.keySet
+              val listChanged = s.known.exists(known => known != readable.keySet || s.administrator != checked.administrator)
+              val read = s.copy(known = Some(readable.keySet), administrator = checked.administrator, pending = s.pending -- rejected)
+              if (s.changed || s.roomsDue || rejected.nonEmpty || listChanged)
+                (read.copy(changed = false, roomsDue = false, writing = Some(RoomsFrame)), Some(Some(RoomsFrame)))
+              else read.pending.keys.minOption match {
+                case Some(room) =>
+                  val frame = roomFrame(room, readable(room))
+                  (read.copy(pending = read.pending - room, writing = Some(frame)), Some(Some(frame)))
+                case None => (read, Some(None))
+              }
             }
-          }
-        }.flatMap(_.fold(take)(IO.pure))
-      }
+          }.flatMap(_.fold(take)(IO.pure))
+        }
     }
   }
 

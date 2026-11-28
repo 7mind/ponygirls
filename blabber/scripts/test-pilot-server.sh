@@ -81,6 +81,12 @@ check "init wrote the example's values with this directory's listener, database 
 check "init's one browser origin is the listener's own, over plain HTTP, and its host the one allowed host" equals \
   "$(config "$state/config.json" '[c["auth"]["allowedHosts"], c["auth"]["allowedOrigins"], c["auth"]["insecureHttpOrigins"]]')" \
   "[[\"127.0.0.1\"],[\"http://127.0.0.1:$port\"],[\"http://127.0.0.1:$port\"]]"
+# A host name in any case is the same name: the allowed host and the origin are written in lower case, which the
+# shared origin policy requires of an origin.
+"$tool" init "$work/mixed" --listen Blabber.Example:8080 >/dev/null
+check "a mixed-case host name gives a lower-case allowed host and origin" equals \
+  "$(config "$work/mixed/config.json" '[c["listenHost"], c["auth"]["allowedHosts"], c["auth"]["allowedOrigins"], c["auth"]["insecureHttpOrigins"]]')" \
+  '["blabber.example",["blabber.example"],["http://blabber.example:8080"],["http://blabber.example:8080"]]'
 check "on port 80 the origin names no port" equals "$(config "$work/padded/config.json" 'c["auth"]["allowedOrigins"]')" '["http://127.0.0.1"]'
 check "init refuses a directory that is not empty and leaves its configuration alone" equals "$(status_of "$tool" init "$state")" 1
 

@@ -80,7 +80,8 @@ final class SearchService(store: ChatStore, background: ChatStore, indexer: Mess
 
   private def empty(mode: RetrievalMode): SearchPage = SearchPage(Vector.empty, mode, countScope(mode), 0L, rankingLimit(mode), 0L)
 
-  /** One read of the page, or None when the scope changed while it was read or a hit is gone or no longer readable. */
+  /** One read of the page, or None when the scope changed while it was read or a hit is gone, no longer readable or no
+    * longer deliverable. */
   private def attempt(admitted: Caller, command: Search, vector: Option[List[Double]]): IO[Option[SearchPage]] = time.now.flatMap { now =>
     store.transaction { transaction =>
       // In the transaction that reads the page, after every wait: the credential, and the role this read is decided by.
@@ -95,8 +96,12 @@ final class SearchService(store: ChatStore, background: ChatStore, indexer: Mess
         val page = transaction.searchIndex(query, vector)
         val reader = Reader(caller.accountId, caller.administrator, othersDirect = command.othersDirect)
         val found = page.hits.map(hit => hit -> (SearchSource.parse(hit.id) match { case (room, seq) => transaction.visibleMessage(room, seq, reader) }))
+        // The shared library's own check of each hit at delivery, on a fresh snapshot, as Haystack's search makes it: a
+        // hit whose owner opted out (or that is otherwise no longer visible to the query) since the page was read makes
+        // the page, its counts included, read again.
+        val deliverable = page.hits.forall(hit => transaction.deliverable(query, hit))
         val after = readable(transaction, caller, command)
-        Option.when(after == before && found.forall(_._2.nonEmpty)) {
+        Option.when(after == before && deliverable && found.forall(_._2.nonEmpty)) {
           SearchPage(found.map { case (hit, message) =>
             val shown = message.get
             if (shown.kind != MessageKind.Chat || !rooms.contains(shown.room)) throw new IllegalStateException("search invariant: a hit outside the query's scope")

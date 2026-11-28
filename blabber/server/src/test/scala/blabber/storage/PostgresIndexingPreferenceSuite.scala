@@ -11,7 +11,7 @@ import java.nio.charset.StandardCharsets
 import java.sql.Connection
 import java.time.temporal.ChronoUnit
 import java.util.Base64
-import java.util.concurrent.{ConcurrentLinkedQueue, CountDownLatch}
+import java.util.concurrent.ConcurrentLinkedQueue
 import java.util.concurrent.atomic.AtomicInteger
 import ponygirls.auth.{IndexingChoice, IndexingPolicy, IndexingPreferenceSql, IndexingService}
 import ponygirls.retrieval.*
@@ -34,7 +34,7 @@ final class PostgresIndexingPreferenceSuite extends ChatSuite {
   private val Modes = Vector(RetrievalMode.Lexical, RetrievalMode.Semantic, RetrievalMode.Hybrid)
 
   private final class Embedded(val world: World, val database: JdbcDatabase, val embedding: ScriptedEmbedding, val worker: IndexingWorker,
-    val events: ConcurrentLinkedQueue[IndexingEvent]) {
+    val events: ConcurrentLinkedQueue[IndexingEvent], val hooks: HookedStore) {
     def drain: IO[Int] = worker.once.flatMap(worked => if (worked) drain.map(_ + 1) else IO.pure(0))
     /** The account plane's change of `owner`'s own choice, in a transaction of its own. */
     def choose(owner: String, choice: IndexingChoice): IO[Unit] =
@@ -45,13 +45,13 @@ final class PostgresIndexingPreferenceSuite extends ChatSuite {
     PostgresAdapter.database(PostgresAdapter.config).evalTap(SearchIndex.initialize(_, index)).use { database =>
       IO.realTimeInstant.map(_.truncatedTo(ChronoUnit.MILLIS)).flatMap { at =>
         val embedding = new ScriptedEmbedding
-        val store = new PostgresChatStore(database, index)
+        val store = new HookedStore(new PostgresChatStore(database, index))
         World.create(store, store, limits, PostLimiter.Capacity, othersDirectAllowed = true,
           SearchSetup(Some(documents.fold(embedding.client)(_.queries)), CandidatePolicy.candidatesPerLeg, Projection), at).flatMap { world =>
           val events = new ConcurrentLinkedQueue[IndexingEvent]
           val worker = SearchIndex.worker(index, database, documents.fold(embedding.client)(_.documents), BatchSize, 120, 500.millis, world.time.now,
             event => IO(events.add(event)).void)
-          body(new Embedded(world, database, embedding, worker, events))
+          body(new Embedded(world, database, embedding, worker, events, store))
         }
       }
     }
@@ -251,35 +251,33 @@ final class PostgresIndexingPreferenceSuite extends ChatSuite {
     } yield ())
   }
 
+  check("an opt-out that commits after the index was read and before the page is delivered: the page is read again, and nobody gets the account's hits or counts") { e =>
+    for {
+      _ <- scene(e)
+      _ <- e.drain
+      before <- answers(e.world, Alice, "kestrel")
+      _ = assertEquals(before.map(_._1), Vector.fill(3)(Set(1, 2, 4)))
+      raced <- Modes.traverse { mode =>
+        // Bob opts out right after this mode's index read, inside the transaction that reads the page; on again after.
+        e.hooks.afterSearchIndex(e.choose("bob", IndexingChoice.Disable)) *>
+          e.world.find(Alice, "kestrel", mode).map(page => (page.hits.map(_.message.seq).toSet, page.total, page.pending)) <* e.choose("bob", IndexingChoice.Enable)
+      }
+      _ = assertEquals(raced, Vector.fill(3)((Set(4), 1L, 0L)))
+    } yield ()
+  }
+
   test("a change of the preference is one row: it waits neither for a room's lock nor for another account's change, however many messages the account has") {
     run(embedded(None) { e =>
-      val holding = new CountDownLatch(1)
-      val held = new CountDownLatch(1)
-      /** A transaction that takes `lock` and keeps it until the test lets it go. */
-      def holder(lock: Connection => Unit): IO[cats.effect.FiberIO[Unit]] =
-        e.database.transaction { c => lock(c); held.countDown(); holding.await() }.start <* IO.blocking(held.await())
       for {
         _ <- e.world.attach(Bob, "pi:b1", "reviewer")
         _ <- (1 to 40).toVector.traverse_(i => e.world.post(Bob, "pi:b1", s"kestrel $i", requestId = s"bulk-$i").void *> IO.whenA(i % 15 == 0)(e.world.time.advance(1.minute)))
-        roomLock <- holder(c => Using.resource(c.prepareStatement("SELECT id FROM rooms WHERE id=? FOR UPDATE")) { s => s.setString(1, MainRoom); s.executeQuery().close() })
-        _ <- e.choose("bob", IndexingChoice.Disable)
-        _ = holding.countDown()
-        _ <- roomLock.joinWithNever
+        // The room's lock, held while the change runs; released on every way out.
+        _ <- HeldLock.resource(e.database)(HeldLock.row("rooms", "id", MainRoom)).surround(e.choose("bob", IndexingChoice.Disable))
       } yield ()
     } *> embedded(None) { e =>
-      val holding = new CountDownLatch(1)
-      val held = new CountDownLatch(1)
-      for {
-        // Bob's change, open; Carol's completes meanwhile.
-        bob <- e.database.transaction { c =>
-          IndexingPreferenceSql.store(c, IndexingService.Blabber, Policy).setChoice("bob", IndexingChoice.Disable)
-          held.countDown(); holding.await()
-        }.start
-        _ <- IO.blocking(held.await())
-        _ <- e.choose("carol", IndexingChoice.Disable)
-        _ = holding.countDown()
-        _ <- bob.joinWithNever
-      } yield ()
+      // Bob's change, open; Carol's completes meanwhile.
+      HeldLock.resource(e.database) { c => IndexingPreferenceSql.store(c, IndexingService.Blabber, Policy).setChoice("bob", IndexingChoice.Disable); () }
+        .surround(e.choose("carol", IndexingChoice.Disable))
     })
   }
 }

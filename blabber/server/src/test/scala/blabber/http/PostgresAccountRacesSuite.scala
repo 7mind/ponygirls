@@ -4,14 +4,13 @@ import blabber.api
 import blabber.auth.{ChatIdentityHistory, DeclaredIds, SqlStanding}
 import blabber.retrieval.SearchIndex
 import blabber.storage.PostgresChatStore
-import blabber.support.{ChatSuite, Fixtures, HookedStore, PostgresAdapter, ScriptedEmbedding, SearchSetup}
+import blabber.domain.{Caller, Participant}
+import blabber.support.{ChatSuite, Fixtures, HeldLock, HookedStore, PostgresAdapter, ScriptedEmbedding, SearchSetup}
 import cats.effect.{IO, Resource}
 import cats.syntax.all.*
-import java.util.concurrent.CountDownLatch
 import ponygirls.auth.{ConnectionTransactions, IndexingPolicy, SharedAccountStorage}
 import ponygirls.retrieval.CandidatePolicy
 import ponygirls.runtime.JdbcDatabase
-import scala.util.Using
 
 /** The caller's standing and role are read in the transaction that performs the protected effect or read, after its
   * waits (design 4.8, 8.3): with the real account wiring on the owned database, an administrator demoted or signed out
@@ -38,27 +37,38 @@ final class PostgresAccountRacesSuite extends ChatSuite {
     routes.session("root").flatMap(routes.signOut).map(reply => assert(reply.status == 200, "signed out")) *> routes.forget("root")
   private def archived(r: Raced, room: String): IO[Boolean] = r.routes.world.store.transaction(_.room(room).exists(_.archived.nonEmpty))
 
-  /** An archive of `room` by Root's browser session that waits for the room's lock, which another transaction holds,
-    * while `meanwhile` runs; then the lock is released. The archive's answer. */
-  private def archiveAtTheLock(r: Raced, room: String, meanwhile: IO[Unit]): IO[Reply] = {
-    val held = new CountDownLatch(1)
-    val release = new CountDownLatch(1)
-    for {
-      holder <- r.database.transaction { c =>
-        Using.resource(c.prepareStatement("SELECT id FROM rooms WHERE id = ? FOR UPDATE")) { s => s.setString(1, room); s.executeQuery().close() }
-        held.countDown()
-        release.await()
-      }.start
-      _ <- IO.blocking(held.await())
-      atTheLock <- r.hooks.beforeLock
-      archiving <- r.routes.browser("archive", "root", api.ArchiveRequest.codecJson, api.ArchiveRequest(room, true)).start
-      _ <- atTheLock
-      _ <- meanwhile
-      _ = release.countDown()
-      _ <- holder.joinWithNever
-      reply <- archiving.joinWithNever
-    } yield reply
-  }
+  /** `operation` started while another transaction holds `lock`, `meanwhile` run once the operation is about to wait for
+    * it (`reached`, armed before the operation starts), then the lock released; the operation's outcome. An operation
+    * that ends without reaching the lock fails the case; the holder is released on every way out. */
+  private def whileHeld[A](r: Raced, lock: java.sql.Connection => Unit, reached: IO[IO[Unit]], meanwhile: IO[Unit])(operation: IO[A]): IO[A] =
+    reached.flatMap { atTheLock =>
+      HeldLock.resource(r.database)(lock).use(_ => operation.start.flatTap { running =>
+        IO.race(atTheLock, running.join).flatMap {
+          case Left(_) => meanwhile
+          case Right(_) => IO.raiseError(new AssertionError("the operation ended before it waited for the held lock"))
+        }.onError { case _ => running.cancel }
+      }).flatMap(_.joinWithNever)
+    }
+  /** An archive of `room` by Root's browser session that waits for the room's lock while `meanwhile` runs. */
+  private def archiveAtTheLock(r: Raced, room: String, meanwhile: IO[Unit]): IO[Reply] =
+    whileHeld(r, HeldLock.row("rooms", "id", room), r.hooks.beforeLock, meanwhile)(
+      r.routes.browser("archive", "root", api.ArchiveRequest.codecJson, api.ArchiveRequest(room, true)))
+  /** `operation` while the row of participant `id` is held: it reaches the row after the room's lock (when it takes one). */
+  private def atTheRow[A](r: Raced, id: Long, meanwhile: IO[Unit])(operation: IO[A]): IO[A] =
+    whileHeld(r, HeldLock.row("participants", "id", id), r.hooks.beforeParticipantLock, meanwhile)(operation)
+  private def participants(r: Raced, room: String): IO[Vector[Participant]] = r.routes.world.store.transaction(_.participants(room))
+  private def participant(r: Raced, room: String, handle: String): IO[Participant] =
+    participants(r, room).map(_.find(_.handle.text == handle).getOrElse(fail(s"no participant $handle")))
+  /** Every column a refused operation could have written: state, acknowledgement or read mark, last sight, activity, report. */
+  private def written(p: Participant): String = s"${p.state} ${p.ackedSeq} ${p.lastSeenAt} ${p.activity} ${p.reportedAt} ${p.leftAt}"
+  /** Alice's configured token removed by a reload: her token no longer authenticates. */
+  private def tokenRemoved(routes: Routes): IO[Unit] =
+    routes.reload(Accounts.config(Accounts.users.map(user => if (user.id == "alice") user.copy(tokens = Vector.empty) else user))).map(r => assert(r.isRight, "removed"))
+  private def signedOutOf(routes: Routes, account: String): IO[Unit] =
+    routes.session(account).flatMap(routes.signOut).map(reply => assert(reply.status == 200, "signed out")) *> routes.forget(account)
+  /** The caller of `account`'s browser session as the live route admits it (for the socket's own effects). */
+  private def browserCaller(routes: Routes, account: String): IO[Caller] =
+    routes.session(account).flatMap(session => routes.accounts.callers.admit(routes.asBrowser(routes.liveRequest, session), Admission.Live)).map(_.caller)
 
   check("an administrator demoted while its archive waits for the room's lock is refused when it holds the lock; the room is not archived") { r =>
     for {
@@ -118,6 +128,84 @@ final class PostgresAccountRacesSuite extends ChatSuite {
       _ = r.embedding.beforeQuery.set(IO.unit)
       _ = assertEquals(Vector(duringDemotion, duringSignOut, betweenDemotion, betweenSignOut).map(reply => (reply.status, reply.code)),
         Vector((404, Some("not-found")), (401, Some("unauthorized")), (404, Some("not-found")), (401, Some("unauthorized"))))
+    } yield ()
+  }
+
+  // No protected effect after a refusal: the participant's row is locked before the standing is judged, so a revocation
+  // or demotion while the operation waited for that row leaves nothing behind.
+
+  check("a pull waiting for its participant's row when its token is removed is unauthorized and writes no acknowledgement, activity or sight") { r =>
+    val routes = r.routes
+    for {
+      _ <- routes.attach(Accounts.Alice, "pi:a1", "api", room = "held").map(reply => assert(reply.status == 200, "attach"))
+      _ <- routes.attach(Accounts.Bob, "pi:b1", "reviewer", room = "held").map(reply => assert(reply.status == 200, "attach"))
+      _ <- routes.post(Accounts.Bob, "pi:b1", "for the room", room = "held").map(reply => assert(reply.status == 200, "post"))
+      _ <- routes.world.time.advance(scala.concurrent.duration.FiniteDuration(1, "minute"))
+      before <- participant(r, "held", "alice/api")
+      reply <- atTheRow(r, before.id, tokenRemoved(routes))(routes.call("pull", Accounts.Alice, api.PullRequest.codecJson, api.PullRequest("held", "pi:a1", 1, 10, 0, api.Activity.Busy)))
+      _ = assertEquals((reply.status, reply.code), (401, Some("unauthorized")))
+      after <- participant(r, "held", "alice/api")
+      _ = assert(written(after) == written(before), "the refused pull wrote its participant's row")
+    } yield ()
+  }
+
+  check("a read mark, a sight and a leave waiting for the person's row when the session signs out are refused and write nothing") { r =>
+    val routes = r.routes
+    for {
+      _ <- routes.attach(Accounts.Bob, "pi:b1", "reviewer", room = "held").map(reply => assert(reply.status == 200, "attach"))
+      _ <- routes.browser("join", "alice", api.JoinRequest.codecJson, api.JoinRequest("held", "", None)).map(reply => assert(reply.status == 200, "join"))
+      _ <- routes.post(Accounts.Bob, "pi:b1", "for the room", room = "held").map(reply => assert(reply.status == 200, "post"))
+      _ <- routes.world.time.advance(scala.concurrent.duration.FiniteDuration(1, "minute"))
+      person <- participant(r, "held", "alice/human")
+      marked <- atTheRow(r, person.id, signedOutOf(routes, "alice"))(routes.browser("read-mark", "alice", api.MarkReadRequest.codecJson, api.MarkReadRequest("held", 1)))
+      _ = assertEquals((marked.status, marked.code), (401, Some("unauthorized")))
+      afterMark <- participant(r, "held", "alice/human")
+      _ = assert(written(afterMark) == written(person), "the refused read mark wrote the person's row")
+      caller <- browserCaller(routes, "alice")
+      shown <- atTheRow(r, person.id, signedOutOf(routes, "alice"))(routes.world.service.shows(caller, "held").attempt)
+      _ = assertEquals(shown.left.toOption.collect { case fault: blabber.domain.Fault => fault.code }, Some(blabber.domain.FaultCode.Unauthorized))
+      afterSight <- participant(r, "held", "alice/human")
+      _ = assert(written(afterSight) == written(person), "the refused sight wrote the person's row")
+      left <- atTheRow(r, person.id, signedOutOf(routes, "alice"))(routes.browser("leave", "alice", api.LeaveRequest.codecJson, api.LeaveRequest("held")))
+      _ = assertEquals((left.status, left.code), (401, Some("unauthorized")))
+      afterLeave <- participant(r, "held", "alice/human")
+      _ = assert(written(afterLeave) == written(person), "the refused leave wrote the person's row")
+    } yield ()
+  }
+
+  check("an archive and a moderation waiting for a participant's row when the administrator is demoted are forbidden and leave nothing") { r =>
+    val routes = r.routes
+    for {
+      _ <- routes.attach(Accounts.Alice, "pi:a1", "api", room = "held").map(reply => assert(reply.status == 200, "attach"))
+      _ <- routes.attach(Accounts.Bob, "pi:b1", "reviewer", room = "held").map(reply => assert(reply.status == 200, "attach"))
+      _ <- routes.session("root")
+      before <- participants(r, "held")
+      bob = before.find(_.handle.text == "bob/reviewer").get
+      archive <- atTheRow(r, bob.id, demoted(routes))(routes.browser("archive", "root", api.ArchiveRequest.codecJson, api.ArchiveRequest("held", true)))
+      _ = assertEquals((archive.status, archive.code), (403, Some("forbidden")))
+      still <- archived(r, "held")
+      _ = assertEquals(still, false)
+      _ <- restored(routes)
+      detach <- atTheRow(r, bob.id, demoted(routes))(routes.browser("detach", "root", api.DetachRequest.codecJson, api.DetachRequest("held", None, Some("bob/reviewer"))))
+      _ = assertEquals((detach.status, detach.code), (403, Some("forbidden")))
+      after <- participants(r, "held")
+      _ = assert(after.map(written) == before.map(written), "the refused moderation wrote a participant's row")
+    } yield ()
+  }
+
+  check("privilege before lookup after a wait: an archive or a moderation whose administrator is demoted before its transaction is forbidden for an absent room as for an existing one") { r =>
+    val routes = r.routes
+    for {
+      _ <- routes.attach(Accounts.Bob, "pi:b1", "reviewer", room = "present").map(reply => assert(reply.status == 200, "attach"))
+      _ <- routes.session("root")
+      answers <- Vector("present", "absent").flatTraverse { room =>
+        Vector(
+          r.hooks.beforeTransaction(demoted(routes)) *> routes.browser("archive", "root", api.ArchiveRequest.codecJson, api.ArchiveRequest(room, true)) <* restored(routes),
+          r.hooks.beforeTransaction(demoted(routes)) *> routes.browser("detach", "root", api.DetachRequest.codecJson, api.DetachRequest(room, None, Some("bob/reviewer"))) <*
+            restored(routes)
+        ).sequence.map(_.map(reply => (room, reply.status, reply.code)))
+      }
+      _ = assertEquals(answers.map((_, status, code) => (status, code)), Vector.fill(4)((403, Some("forbidden"))))
     } yield ()
   }
 }
