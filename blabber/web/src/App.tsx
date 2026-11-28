@@ -1,11 +1,12 @@
-import { useEffect, useMemo, useState, useSyncExternalStore } from "react";
+import { useCallback, useEffect, useMemo, useState, useSyncExternalStore } from "react";
 import { Api } from "./api.ts";
 import { Connect } from "./Connect.tsx";
 import { connectionTone, Masthead, SignedOutMasthead, UiIcon, type ConnectionView } from "./Masthead.tsx";
 import { RoomList } from "./RoomList.tsx";
-import { RoomPage, type ConnectionBar } from "./RoomPage.tsx";
+import { RoomPage, UpdateNotice, type ConnectionBar } from "./RoomPage.tsx";
 import { isAccountHash, parseRoute, ROOMS_HASH, roomHash, type Route } from "./router.ts";
 import type { LiveRuntime, SocketLike } from "./live.ts";
+import { broadcastNotices, type IdentityNotices } from "./notices.ts";
 import { LIVE_PATH } from "./wire.ts";
 import { pageTitle } from "./words.ts";
 import { Shell, type ShellState } from "./shell.ts";
@@ -16,6 +17,7 @@ export interface Environment {
   api: Api;
   clock: Clock;
   live: LiveRuntime;
+  notices: IdentityNotices;
 }
 
 /** A browser `WebSocket` seen through the connection's narrower interface. */
@@ -47,13 +49,19 @@ export function browserEnvironment(): Environment {
     api: new Api((input, init) => fetch(input, init), ""),
     clock,
     live: { ...clock, random: () => Math.random(), nonce, open: () => socket(url) },
+    notices: broadcastNotices(),
   };
 }
 
-/** The route shown now; fragments of the account module (`#account…`) leave it as it is. */
-function useRoute(): Route {
+/** The route shown now; fragments of the account module (`#account…`) leave it as it is. `replace` replaces the fragment
+ * without a history entry, and the route follows it (a replacement fires no `hashchange`). */
+function useRoute(): { route: Route; replace(hash: string): void } {
   const read = (): Route => parseRoute(location.hash) ?? { name: "home" };
   const [route, setRoute] = useState<Route>(read);
+  const replace = useCallback((hash: string) => {
+    history.replaceState(history.state, "", hash);
+    setRoute(parseRoute(hash) ?? { name: "rooms" });
+  }, []);
   useEffect(() => {
     const changed = () => {
       if (isAccountHash(location.hash)) return;
@@ -65,29 +73,54 @@ function useRoute(): Route {
     window.addEventListener("hashchange", changed);
     return () => window.removeEventListener("hashchange", changed);
   }, []);
-  return route;
+  return { route, replace };
 }
 
 const signedOutEvent = () => document.dispatchEvent(new CustomEvent("account:invalidate", { detail: { reason: "signed-out" } }));
 
+/** A form of the account module's signed-out views: a sign-in, its second step, sign-up, recovery, enrollment. */
+function signInForm(target: EventTarget | null): boolean {
+  return target instanceof HTMLFormElement && (target.matches("[data-account-login]") || target.closest("[data-account-auth]") !== null);
+}
+
 export function App({ environment }: { environment: Environment }) {
-  const shell = useMemo(() => new Shell({
-    api: environment.api, clock: environment.clock, live: environment.live, timing: WORKSPACE_TIMING,
-    signedOut: signedOutEvent,
-    reconnected: () => document.dispatchEvent(new CustomEvent("account:invalidate")),
-  }), [environment]);
+  const { shell, echo } = useMemo(() => {
+    // The module answers the page's own sign-out with `account:changed` while it is dispatched: that is no notice.
+    const echo = { dispatching: false };
+    const shell = new Shell({
+      api: environment.api, clock: environment.clock, live: environment.live, timing: WORKSPACE_TIMING,
+      signedOut: () => { echo.dispatching = true; try { signedOutEvent(); } finally { echo.dispatching = false; } },
+      reconnected: () => document.dispatchEvent(new CustomEvent("account:invalidate")),
+    });
+    return { shell, echo };
+  }, [environment]);
   const state = useSyncExternalStore(shell.subscribe, shell.snapshot);
-  const route = useRoute();
+  const { route, replace } = useRoute();
   useEffect(() => {
     shell.identify();
-    const changed = () => shell.identify();
+    // The account module's notice (a sign-out completed here, another account found): this tab ends what it showed and
+    // reads the identity; the other tabs are told. A sign-in completes with a reload of this tab: the others are told
+    // as it goes, once the answer that set the cookie has arrived.
+    let signingIn = false;
+    const changed = () => { if (echo.dispatching) return; environment.notices.announce(); shell.noticed(); };
+    const submitted = (event: Event) => { if (signInForm(event.target)) signingIn = true; };
+    const leaving = () => { if (signingIn) environment.notices.announce(); };
+    const stopNotices = environment.notices.listen(() => shell.noticed());
     document.addEventListener("account:changed", changed);
-    return () => { document.removeEventListener("account:changed", changed); shell.dispose(); };
-  }, [shell]);
+    document.addEventListener("submit", submitted, true);
+    window.addEventListener("pagehide", leaving);
+    return () => {
+      stopNotices();
+      document.removeEventListener("account:changed", changed);
+      document.removeEventListener("submit", submitted, true);
+      window.removeEventListener("pagehide", leaving);
+      shell.dispose();
+    };
+  }, [shell, echo, environment]);
   // Another account's workspace starts on the room list (view 3e).
   useEffect(() => { if (state.kind === "signed-in" && state.previous !== null) location.hash = ROOMS_HASH; }, [state]);
 
-  if (state.kind === "signed-in") return <SignedIn key={state.workspace.snapshot().identity.userId} workspace={state.workspace} previous={state.previous} route={route} now={environment.clock.now} />;
+  if (state.kind === "signed-in") return <SignedIn key={state.serial} workspace={state.workspace} previous={state.previous} route={route} replace={replace} now={environment.clock.now} />;
   return <SignedOut state={state} retry={() => shell.identify()} />;
 }
 
@@ -110,7 +143,7 @@ function useBody(className: string): void {
   useEffect(() => { document.body.className = className; }, [className]);
 }
 
-function SignedIn({ workspace, previous, route, now }: { workspace: Workspace; previous: string | null; route: Route; now: () => number }) {
+function SignedIn({ workspace, previous, route, replace, now }: { workspace: Workspace; previous: string | null; route: Route; replace(hash: string): void; now: () => number }) {
   const snapshot = useSyncExternalStore(workspace.subscribe, workspace.snapshot);
   const identity = snapshot.identity;
   const [lastRoom, setLastRoom] = useState<string | null>(null);
@@ -144,21 +177,24 @@ function SignedIn({ workspace, previous, route, now }: { workspace: Workspace; p
     : offline ? { kind: "offline", lastUpdate: snapshot.lastUpdate, reconnect: connection.reconnect }
     : tone === "reconnecting" ? { kind: "reconnecting", lastUpdate: snapshot.lastUpdate } : null;
   const entry = room === null ? null : (snapshot.rooms.value ?? []).find((candidate) => candidate.room.id === room) ?? null;
+  // 3c on every route: the room page has it in its connection bar, the other pages as their first notice.
+  const update = snapshot.updateRequired ? <UpdateNotice /> : null;
 
   let page;
   if (shown.name === "room" && snapshot.room !== null && snapshot.room.id === shown.room) {
     const view = snapshot.room;
     page = <main className="bb-room-main" id="main" tabIndex={-1}>
-      <RoomPage view={view} entry={entry} rooms={snapshot.rooms.value} account={identity.userId} bar={bar} stale={offline}
-        loadOlder={() => workspace.loadOlder(view.id)} retryTimeline={() => workspace.retryTimeline(view.id)} retryRoster={() => workspace.retryRoster(view.id)}
-        dismissTarget={() => { workspace.dismissTarget(view.id); history.replaceState(history.state, "", roomHash(view.id)); }} composer={null} />
+      <RoomPage view={view} entry={entry} rooms={snapshot.rooms.value} account={identity.userId} bar={bar} stale={offline} now={now}
+        loadOlder={() => workspace.loadOlder(view.id)} retryTimeline={() => workspace.retryTimeline(view.id)} retryOlder={() => workspace.retryOlder(view.id)}
+        retryRoster={() => workspace.retryRoster(view.id)}
+        dismissTarget={() => { workspace.dismissTarget(view.id); replace(roomHash(view.id)); }} composer={null} />
     </main>;
-  } else if (shown.name === "connect") page = <Connect account={identity.userId} origin={location.origin} />;
-  else if (shown.name === "room") page = <main className="bb-room-main" id="main" aria-busy="true" />;
+  } else if (shown.name === "connect") page = <Connect account={identity.userId} origin={location.origin} notice={update} />;
+  else if (shown.name === "room") page = <main className="bb-room-main" id="main" aria-busy="true">{update}</main>;
   else {
     const notice = previous === null ? null : <div className="notice" role="status"><UiIcon name="info" /><div className="grow">
       You are now signed in as {identity.userId}. What was shown for {previous} has been cleared, with {previous}'s drafts and unconfirmed messages.</div></div>;
-    page = <RoomList rooms={snapshot.rooms} offline={offline} now={now()} notice={notice} retry={() => workspace.retryRooms()} reconnect={connection.reconnect} />;
+    page = <RoomList rooms={snapshot.rooms} offline={offline} now={now} notice={<>{update}{notice}</>} retry={() => workspace.retryRooms()} reconnect={connection.reconnect} />;
   }
   return <>
     <a className="skip-link" href="#/" onClick={(event) => { event.preventDefault(); document.getElementById("main")?.focus(); }}>Skip to content</a>

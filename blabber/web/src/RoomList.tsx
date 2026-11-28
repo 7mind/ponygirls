@@ -2,6 +2,7 @@ import type { RoomEntry } from "@ponygirls/blabber-api/blabber/api/RoomEntry.js"
 import { UiIcon } from "./Masthead.tsx";
 import { Counts } from "./RoomPage.tsx";
 import { CONNECT_HASH, roomHash } from "./router.ts";
+import { RetryButton } from "./Retry.tsx";
 import { localClock, localDay, localTime, utcTitle } from "./words.ts";
 import type { Readable } from "./workspace.ts";
 import type { ReactNode } from "react";
@@ -26,7 +27,7 @@ function Row({ entry, today }: { entry: RoomEntry; today: string }) {
 export interface RoomListProps {
   rooms: Readable<readonly RoomEntry[]>;
   offline: boolean;
-  now: number;
+  now: () => number;
   /** "You are now signed in as …" (3e), or nothing. */
   notice: ReactNode;
   retry(): void;
@@ -38,7 +39,7 @@ export function RoomList({ rooms, offline, now, notice, retry, reconnect }: Room
   const entries = (rooms.value ?? []).filter((entry) => entry.member);
   const open = entries.filter((entry) => entry.room.archivedAt === undefined);
   const archived = entries.filter((entry) => entry.room.archivedAt !== undefined);
-  const today = localDay(new Date(now).toISOString());
+  const today = localDay(new Date(now()).toISOString());
   const serverError = rooms.error !== null && !rooms.error.network;
   let content: ReactNode;
   if (rooms.value === null && rooms.error === null) {
@@ -63,7 +64,7 @@ export function RoomList({ rooms, offline, now, notice, retry, reconnect }: Room
       <div className="notice-actions"><button type="button" className="btn btn-sm" onClick={reconnect}><UiIcon name="refresh" />Reconnect</button></div></div></div>}
     {serverError && <div className="notice notice-danger" role="alert"><UiIcon name="alert" /><div className="grow"><div className="notice-title">The room list could not be read</div>
       The server answered with an error.{rooms.readAt === null ? "" : ` The rooms below are from ${localClock(rooms.readAt)}.`}
-      <div className="notice-actions"><button type="button" className="btn btn-sm" onClick={retry}><UiIcon name="refresh" />Retry</button></div></div></div>}
+      <div className="notice-actions"><RetryButton retryAt={rooms.error!.retryAt} now={now} onClick={retry} /></div></div></div>}
     <section className={offline ? "rooms-list is-stale" : "rooms-list"} aria-label="Rooms">{content}</section>
   </main>;
 }

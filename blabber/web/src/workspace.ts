@@ -1,25 +1,33 @@
 /**
- * The data layer of one signed-in account (design 9.5): the room list, the rooms the page has opened (timeline and
- * roster), and the live socket's hints, as one snapshot the views render. A workspace belongs to one credential of one
- * account: when the credential ends, another account signs in in this browser or the server refuses the page, it ends
- * (`WorkspaceEnd`) with everything it held, and the shell decides what comes next; nothing of it is carried over.
+ * The data layer of one credential of one account (design 9.5): the room list, the rooms the page has opened (timeline
+ * and roster), and the live socket's hints, as one snapshot the views render. When the credential ends or may have been
+ * replaced, or the server refuses the page, the workspace ends (`WorkspaceEnd`) with everything it held, and the shell
+ * decides what comes next; nothing of it is carried over. Identity is read by the shell alone (`deps.identify`); the
+ * shell hands fresh authority of the same credential to `authorize`.
  *
- * Rules it keeps:
+ * The authority epoch. Everything a workspace reads belongs to its current `Epoch`: every request carries the epoch's
+ * abort signal, runs in the epoch's own flights, and its answer is applied only while that epoch is current and, for the
+ * data of a room, while that room's data is the one the request was made for (`RoomData.generation`; access to a room
+ * that is lost replaces it). The epoch changes when the role changes (a fresh identity, the socket's `rooms` frame, a
+ * `forbidden` answer to a read with the administrator's switch) and when the switch changes. A change that can reduce
+ * what the page may show (a demotion, the switch going off, a refusal of the switch) discards everything read under the
+ * old epoch at once (room list, timelines, rosters, cursors, the switch's pages) before anything is read again; one that
+ * cannot (a promotion, a `rooms` frame, the switch going on, which reads every timeline anew) keeps what is shown. In both
+ * cases every request of the old epoch is aborted and the page reads again.
+ *
+ * Rules it keeps besides:
  * - Frames are hints. On a `room` hint it reads the room list again and, for an opened room, reads forward from its
- *   cursor until `next` equals `head` and reads the roster; on `rooms` it reads whoami and the list. After every open of
- *   the socket, on the return of a hidden tab and on its own timer it reads all of it, because nothing is sent on
- *   connecting and nothing missed is sent again; the roster is also read on a timer, because presence ages without
- *   commits. It never waits for a hint with a particular head and assumes neither one hint per commit nor an order.
- * - A read answers into the state it was started for: an answer of a workspace that ended, of a room whose data was
- *   dropped since, of a timeline that is no longer the one shown, or of a request made with the administrator's switch
- *   whose generation changed, is not applied.
+ *   cursor until `next` equals `head` and reads the roster; on `rooms` the shell reads the identity and the workspace the
+ *   list. After every open of the socket, on the return of a hidden tab and on its own timer it reads all of it, because
+ *   nothing is sent on connecting and nothing missed is sent again; the roster is also read on a timer, because presence
+ *   ages without commits. It never waits for a hint with a particular head.
  * - Loss of access: a room whose reads answer `not-found`, or that leaves the list, loses what was cached for it, its
- *   entry in the list included. A `forbidden` to an ordinary read is no matter of the room (the contract refuses rooms
- *   with `not-found`): it concerns the page's origin or session, and the workspace ends (`refused`).
- * - What is read with `othersDirect` is a timeline of its own (its pages, cursor, start and target), never shared with
- *   the ordinary one and never written to browser storage (nothing of a workspace is); it is discarded as a whole when
- *   the switch goes off, when the account is no administrator any more (whoami, a `forbidden` answer to such a read) and
- *   with the workspace, and the ordinary history is read again.
+ *   entry in the list included, and a room-list answer of a request started before that loss does not bring it back. A
+ *   `forbidden` to an ordinary read is no matter of the room (the contract refuses rooms with `not-found`): it concerns
+ *   the page's origin or session, and the workspace ends (`refused`).
+ * - `rate-limited` with `Retry-After`: no request of that route is sent before the server's deadline, whatever asks for
+ *   it (a hint, a timer, Retry); the read's error carries the deadline.
+ * - Nothing of a workspace is written to browser storage.
  */
 import type { HistoryResult } from "@ponygirls/blabber-api/blabber/api/HistoryResult.js";
 import { HistoryRequest } from "@ponygirls/blabber-api/blabber/api/HistoryRequest.js";
@@ -29,7 +37,7 @@ import type { Participant } from "@ponygirls/blabber-api/blabber/api/Participant
 import type { RoomEntry } from "@ponygirls/blabber-api/blabber/api/RoomEntry.js";
 import type { RoomInfo } from "@ponygirls/blabber-api/blabber/api/RoomInfo.js";
 import { RosterRequest } from "@ponygirls/blabber-api/blabber/api/RosterRequest.js";
-import { Aborted, ApiFailure, FAILURE_CODE, FAILURE_REASON, NetworkFailure, type Api } from "./api.ts";
+import { Aborted, ApiFailure, FAILURE_CODE, FAILURE_REASON, NetworkFailure, STATUS_TOO_MANY_REQUESTS, type Api } from "./api.ts";
 import { LIVE_TIMING, LiveConnection, type LiveRuntime, type LiveState } from "./live.ts";
 import { PROTOCOL_VERSION, type RequestOf, type ResultOf, type RouteName } from "./wire.ts";
 
@@ -48,18 +56,19 @@ export interface Clock {
 
 /**
  * Why a workspace ended. `signed-out`: a request answered 401. `credential-ended`: the socket was closed with 4401 (the
- * session ended or was replaced); whoever is signed in now is for the shell to find out. `account-changed`: another
- * account is signed in in this browser. `refused`: the server refused the page (`forbidden` to an ordinary read: its
- * origin or host is not, or no longer, the service's).
+ * session ended or was replaced). `credential-replaced`: a request answered `actor-mismatch` (another account's
+ * credential is the browser's now). `refused`: the server refused the page (`forbidden` to an ordinary read: its origin
+ * or host is not, or no longer, the service's).
  */
 export type WorkspaceEnd =
   | { kind: "signed-out" }
   | { kind: "credential-ended" }
-  | { kind: "account-changed"; identity: Identity }
+  | { kind: "credential-replaced" }
   | { kind: "refused"; message: string };
 
-/** A read that failed: a refusal of the server, or no answer. */
-export interface ReadError { network: boolean; message: string }
+/** A read that failed: a refusal of the server, or no answer. `retryAt`: the server's `Retry-After` deadline of a
+ * `rate-limited` refusal, before which the route is not asked again. */
+export interface ReadError { network: boolean; message: string; retryAt: number | null }
 
 export interface Readable<T> {
   value: T | null;
@@ -70,6 +79,9 @@ export interface Readable<T> {
 }
 
 export interface TimelineView {
+  /** Changes whenever the room's data is replaced (a new epoch that discarded it, a loss of access, a new opening): the
+   * views' own state for the timeline (position, the count of new messages) belongs to one generation. */
+  generation: number;
   /** Oldest first. */
   messages: readonly Message[];
   /** The sequences of `messages` that only the administrator's switch shows (direct messages between others). */
@@ -80,7 +92,7 @@ export interface TimelineView {
   olderLoading: boolean;
   /** Reading forward failed. */
   error: ReadError | null;
-  /** Reading the older page failed; Retry reads it again. */
+  /** Reading the older page failed; its own Retry reads it again. */
   olderError: ReadError | null;
   head: number | null;
   /** Opened at a message: whether the page around it holds it. */
@@ -101,7 +113,7 @@ export interface WorkspaceSnapshot {
   lastHeartbeat: number | null;
   /** When the server last answered a read. */
   lastUpdate: number | null;
-  /** `GET /api/versions` no longer lists this page's version. */
+  /** `GET /api/versions` or the identity no longer lists this page's version (until the page is reloaded). */
   updateRequired: boolean;
   rooms: Readable<readonly RoomEntry[]>;
   room: RoomView | null;
@@ -115,13 +127,14 @@ export interface WorkspaceDeps {
   live: LiveRuntime | null;
   timing: WorkspaceTiming;
   ended(end: WorkspaceEnd): void;
+  /** Who is signed in now: the shell's one identity read (a newer request supersedes an older one). */
+  identify(): void;
   /** A socket opened again after the first: the account module re-reads its authority (`account:invalidate`). */
   reconnected(): void;
 }
 
-/** One timeline of a room: the ordinary one, or the one read with the administrator's switch (`privileged`). */
+/** One timeline of a room, read under one epoch (with the switch as that epoch has it). */
 interface TimelineData {
-  privileged: boolean;
   messages: Map<number, Message>;
   cursor: number | null;
   oldest: number | null;
@@ -136,12 +149,10 @@ interface TimelineData {
 
 interface RoomData {
   id: string;
-  /** Changes whenever the room's data is dropped: answers started before are not applied. */
-  epoch: number;
+  /** Unique per instance: an answer for a room applies only to the data it was requested for. */
+  generation: number;
   access: "readable" | "not-found";
-  ordinary: TimelineData;
-  /** While the switch is on: the timeline read with it. */
-  privileged: TimelineData | null;
+  timeline: TimelineData;
   roster: Readable<{ room: RoomInfo; participants: readonly Participant[] }>;
 }
 
@@ -163,9 +174,18 @@ class Flights {
   }
 }
 
+/** One authority epoch: the abort signal and the flights of its requests, and whether they read with the switch. A new
+ * epoch has flights of its own, so that no read of it waits behind a read of an earlier one. */
+class Epoch {
+  readonly aborts = new AbortController();
+  readonly flights = new Flights();
+  readonly othersDirect: boolean;
+  constructor(othersDirect: boolean) { this.othersDirect = othersDirect; }
+}
+
 const empty = <T>(): Readable<T> => ({ value: null, loading: false, error: null, readAt: null });
-const freshTimeline = (privileged: boolean): TimelineData => ({
-  privileged, messages: new Map(), cursor: null, oldest: null, head: null, loading: false, startReached: false, olderLoading: false, error: null, olderError: null, target: null,
+const freshTimeline = (): TimelineData => ({
+  messages: new Map(), cursor: null, oldest: null, head: null, loading: false, startReached: false, olderLoading: false, error: null, olderError: null, target: null,
 });
 
 /** A direct message between other accounts: neither its sender's account nor any recipient's is `account`. */
@@ -176,6 +196,7 @@ export function othersDirect(message: Message, account: string): boolean {
 export class Workspace {
   private readonly deps: WorkspaceDeps;
   private identity: Identity;
+  private epoch: Epoch;
   private live: LiveConnection | null = null;
   private liveState: LiveState = { kind: "connecting" };
   private opens = 0;
@@ -184,15 +205,17 @@ export class Workspace {
   private updateRequired = false;
   private rooms: Readable<readonly RoomEntry[]> = { ...empty(), loading: true };
   private readonly data = new Map<string, RoomData>();
+  private generations = 0;
+  /** Losses of access to a room, counted; `lostAt`: the count at a room's last loss in this epoch. */
+  private accessChanges = 0;
+  private readonly lostAt = new Map<string, number>();
+  /** Per route, the server's `Retry-After` deadline of a `rate-limited` refusal, with its message. */
+  private readonly paced = new Map<RouteName, { at: number; message: string }>();
   private current: string | null = null;
+  private target: number | null = null;
   private visible = true;
   private switchOn = false;
-  /** Generation of the administrator's switch: an answer of a request made under another one is not applied. */
-  private switchGeneration = 0;
-  private epochs = 0;
   private ended = false;
-  private readonly flights = new Flights();
-  private readonly aborts = new AbortController();
   private rosterTimer: number | null = null;
   private catchUpTimer: number | null = null;
   private listeners = new Set<() => void>();
@@ -201,6 +224,7 @@ export class Workspace {
   constructor(identity: Identity, deps: WorkspaceDeps) {
     this.identity = identity;
     this.deps = deps;
+    this.epoch = new Epoch(false);
     this.updateRequired = !identity.versions.supported.includes(PROTOCOL_VERSION);
     this.readRooms();
     this.scheduleCatchUp();
@@ -217,7 +241,7 @@ export class Workspace {
     }
   }
 
-  // ── What the views use ───────────────────────────────────────────────────────────────────────────────────────
+  // ── What the views and the shell use ─────────────────────────────────────────────────────────────────────────
 
   subscribe = (listener: () => void): (() => void) => {
     this.listeners.add(listener);
@@ -235,15 +259,34 @@ export class Workspace {
     return this.cached;
   };
 
+  /**
+   * Fresh authority of this workspace's credential (the same account and `tokenId`; the shell ends the workspace for
+   * any other). A demotion is a reduction: the switch goes off and everything read is discarded before it is read
+   * again. A promotion is a new epoch that keeps what is shown.
+   */
+  authorize(identity: Identity): void {
+    if (this.ended) return;
+    if (identity.userId !== this.identity.userId || identity.tokenId !== this.identity.tokenId) throw new Error("authority of another credential");
+    const before = this.identity;
+    this.identity = identity;
+    // Once this page's version is no longer served, it stays so until the page is reloaded.
+    this.updateRequired = this.updateRequired || !identity.versions.supported.includes(PROTOCOL_VERSION);
+    if (before.admin && !identity.admin) { this.switchOn = false; this.revise(true); }
+    else if (!before.admin && identity.admin) this.revise(false);
+    this.changed();
+  }
+
   /** The page shows `room` (opened at `target`, a sequence, or at its newest messages). */
   openRoom(room: string, target: number | null): void {
     if (this.ended) return;
     const known = this.data.get(room);
     this.current = room;
+    this.target = target;
     this.live?.show(this.visible ? room : null);
-    if (known === undefined || target !== null || known.access === "not-found") {
+    // A target, or the newest messages after a view opened at a target, is a new opening of the room.
+    if (known === undefined || target !== null || known.access === "not-found" || known.timeline.target !== null) {
       this.reset(room);
-      this.loadRoom(room, target);
+      this.loadRoom(room);
     } else {
       this.readForward(room);
       this.readRoster(room);
@@ -256,6 +299,7 @@ export class Workspace {
   leaveRoom(): void {
     if (this.ended) return;
     this.current = null;
+    this.target = null;
     this.live?.show(null);
     this.clearRoster();
     this.changed();
@@ -263,29 +307,27 @@ export class Workspace {
 
   loadOlder(room: string): void {
     const data = this.data.get(room);
-    if (data === undefined || data.access !== "readable") return;
-    const timeline = this.shown(data);
-    if (timeline.startReached || timeline.olderLoading || timeline.loading) return;
-    timeline.olderLoading = true;
-    timeline.olderError = null;
+    if (this.ended || data === undefined || data.access !== "readable") return;
+    const t = data.timeline;
+    if (t.startReached || t.olderLoading || t.loading) return;
+    t.olderLoading = true;
+    t.olderError = null;
+    const epoch = this.epoch;
+    epoch.flights.run(`older:${room}`, () => this.older(epoch, data));
     this.changed();
-    this.flights.run(`older:${room}`, () => this.older(room));
   }
 
-  retryRooms(): void { this.readRooms(); }
-  /** Reads again what failed: the older page when that failed, otherwise forward from the cursor. */
-  retryTimeline(room: string): void {
-    const data = this.data.get(room);
-    if (data === undefined) return;
-    if (this.shown(data).olderError !== null) this.loadOlder(room);
-    else this.syncTimeline(room);
-  }
-  retryRoster(room: string): void { this.readRoster(room); }
+  retryRooms(): void { if (!this.ended) this.readRooms(); }
+  /** Reads forward from the cursor again (or the first page, if it failed). */
+  retryTimeline(room: string): void { if (!this.ended) this.syncTimeline(room); }
+  /** Reads the older page again. */
+  retryOlder(room: string): void { this.loadOlder(room); }
+  retryRoster(room: string): void { if (!this.ended) this.readRoster(room); }
   dismissTarget(room: string): void {
     const data = this.data.get(room);
     if (data === undefined) return;
-    const timeline = this.shown(data);
-    if (timeline.target !== null) { timeline.target = null; this.changed(); }
+    if (room === this.current) this.target = null;
+    if (data.timeline.target !== null) { data.timeline.target = null; this.changed(); }
   }
 
   /** The person asked to reconnect now, or the browser's network came back: the socket, and every read again. */
@@ -304,34 +346,31 @@ export class Workspace {
   }
 
   /**
-   * The administrator's switch for direct messages between other accounts (U17 builds its control). On: the opened
-   * room is read anew with it, in a timeline of its own. Off: that timeline is discarded at once in every room, no
-   * answer of a request made while it was on is applied afterwards, and the ordinary history is read again.
+   * The administrator's switch for direct messages between other accounts (U17 builds its control). Each change is a
+   * new epoch that discards everything read: on, every timeline is read anew with the switch; off, nothing read with it
+   * stays and no answer of a request made while it was on is applied afterwards.
    */
   setOthersDirect(on: boolean): void {
     if (on && !this.identity.admin) throw new Error("the switch for others' direct messages needs an administrator");
     if (on === this.switchOn || this.ended) return;
-    if (on) {
-      this.switchOn = true;
-      this.switchGeneration++;
-      for (const data of this.data.values()) data.privileged = freshTimeline(true);
-      if (this.current !== null) this.loadRoom(this.current, null);
-    } else this.revokeSwitch();
+    this.switchOn = on;
+    this.revise(true);
     this.changed();
   }
 
-  /** Ends the workspace: no read applies afterwards, the socket closes, timers stop, nothing it read is kept. */
+  /** Ends the workspace: every request is aborted and no answer applies, the socket closes, timers stop, nothing it read
+   * is kept. */
   dispose(): void {
     if (this.ended) return;
     this.ended = true;
-    this.aborts.abort();
+    this.epoch.aborts.abort();
     this.live?.stop();
     this.clearRoster();
     if (this.catchUpTimer !== null) this.deps.clock.clearTimeout(this.catchUpTimer);
     this.data.clear();
+    this.lostAt.clear();
     this.rooms = empty();
     this.switchOn = false;
-    this.switchGeneration++;
     this.current = null;
     this.cached = null;
     this.listeners.clear();
@@ -345,48 +384,69 @@ export class Workspace {
     for (const listener of [...this.listeners]) listener();
   }
 
-  /** The timeline the page shows for a room: the one read with the switch while it is on, the ordinary one otherwise. */
-  private shown(data: RoomData): TimelineData {
-    if (!this.switchOn) return data.ordinary;
-    if (data.privileged === null) data.privileged = freshTimeline(true);
-    return data.privileged;
+  /**
+   * A new authority epoch: every request of the current one is aborted, and none of its answers applies afterwards.
+   * `reduce`: what the page may show can have shrunk, and everything read under the old epoch is discarded first. Then
+   * the list and the opened room are read again.
+   */
+  private revise(reduce: boolean): void {
+    this.epoch.aborts.abort();
+    this.epoch = new Epoch(this.switchOn);
+    this.lostAt.clear();
+    if (reduce) {
+      this.data.clear();
+      this.rooms = { value: null, loading: true, error: null, readAt: null };
+    } else {
+      // The aborted reads of the kept data are read again below or when their room is opened again.
+      for (const data of this.data.values()) { data.timeline.olderLoading = false; data.roster = { ...data.roster, loading: false }; }
+    }
+    this.cached = null;
+    this.readRooms();
+    if (this.current !== null) {
+      if (!this.data.has(this.current)) this.reset(this.current);
+      this.loadRoom(this.current);
+    }
   }
 
   private view(data: RoomData): RoomView {
-    const t = this.shown(data);
+    const t = data.timeline;
     const messages = [...t.messages.values()].sort((a, b) => a.seq - b.seq);
-    const others = t.privileged ? new Set(messages.filter((message) => othersDirect(message, this.identity.userId)).map((message) => message.seq)) : new Set<number>();
+    const others = this.epoch.othersDirect ? new Set(messages.filter((message) => othersDirect(message, this.identity.userId)).map((message) => message.seq)) : new Set<number>();
     return {
       id: data.id, access: data.access, roster: data.roster,
-      timeline: { messages, others, loading: t.loading, startReached: t.startReached, olderLoading: t.olderLoading, error: t.error, olderError: t.olderError, head: t.head, target: t.target },
+      timeline: { generation: data.generation, messages, others, loading: t.loading, startReached: t.startReached, olderLoading: t.olderLoading, error: t.error, olderError: t.olderError, head: t.head, target: t.target },
     };
   }
 
   private reset(room: string): void {
-    this.data.set(room, { id: room, epoch: ++this.epochs, access: "readable", ordinary: freshTimeline(false), privileged: this.switchOn ? freshTimeline(true) : null, roster: { ...empty(), loading: true } });
+    this.data.set(room, { id: room, generation: ++this.generations, access: "readable", timeline: freshTimeline(), roster: { ...empty(), loading: true } });
   }
 
-  /** The switch is off: every timeline read with it goes, and the ordinary history of the opened room is read again. */
-  private revokeSwitch(): void {
-    this.switchOn = false;
-    this.switchGeneration++;
-    for (const data of this.data.values()) { data.privileged = null; data.ordinary = freshTimeline(false); }
-    if (this.current !== null && this.data.get(this.current)?.access === "readable") this.loadRoom(this.current, null);
-  }
+  /** The epoch is still the workspace's current one. */
+  private holds(epoch: Epoch): boolean { return !this.ended && epoch === this.epoch; }
+  /** An answer for `data` read under `epoch` may be applied. */
+  private applies(epoch: Epoch, data: RoomData): boolean { return this.holds(epoch) && this.data.get(data.id) === data; }
 
-  /** One request for this workspace: the account's actor, the workspace's abort signal, the outcomes that end it. */
-  private async call<K extends RouteName>(name: K, request: RequestOf<K>): Promise<ResultOf<K>> {
-    if (this.ended) throw new Aborted();
-    const actor = name === "whoami" || name === "versions" ? null : this.identity.actor;
+  /** One request of `epoch`: the account's actor, the epoch's abort signal, the server's pacing, the outcomes that end
+   * the workspace. An answer of an epoch that is no longer current is `Aborted`. */
+  private async call<K extends RouteName>(epoch: Epoch, name: K, request: RequestOf<K>): Promise<ResultOf<K>> {
+    if (!this.holds(epoch)) throw new Aborted();
+    const paced = this.paced.get(name);
+    const now = this.deps.clock.now();
+    if (paced !== undefined && now < paced.at) throw new ApiFailure(STATUS_TOO_MANY_REQUESTS, FAILURE_CODE.rateLimited, paced.message, null, paced.at - now);
+    const actor = name === "versions" ? null : this.identity.actor;
     try {
-      const result = await this.deps.api.call(name, actor, request, this.aborts.signal);
-      if (this.ended) throw new Aborted();
+      const result = await this.deps.api.call(name, actor, request, epoch.aborts.signal);
+      if (!this.holds(epoch)) throw new Aborted();
       this.lastUpdate = this.deps.clock.now();
       return result;
     } catch (error) {
-      if (this.ended) throw new Aborted();
-      if (error instanceof ApiFailure && error.code === FAILURE_CODE.unauthorized) this.end({ kind: "signed-out" });
-      else if (error instanceof ApiFailure && error.is(FAILURE_CODE.conflict, FAILURE_REASON.actorMismatch)) this.identify();
+      if (!this.holds(epoch)) throw new Aborted();
+      if (error instanceof ApiFailure && error.code === FAILURE_CODE.unauthorized) { this.end({ kind: "signed-out" }); throw new Aborted(); }
+      if (error instanceof ApiFailure && error.is(FAILURE_CODE.conflict, FAILURE_REASON.actorMismatch)) { this.end({ kind: "credential-replaced" }); throw new Aborted(); }
+      if (error instanceof ApiFailure && error.code === FAILURE_CODE.rateLimited && error.retryAfterMs !== null) {
+        this.paced.set(name, { at: this.deps.clock.now() + error.retryAfterMs, message: error.message });
+      }
       throw error;
     }
   }
@@ -404,44 +464,34 @@ export class Workspace {
     return true;
   }
 
-  /** Who is signed in now: the same account goes on (its role read again), another one ends this workspace. */
-  private identify(): void {
-    this.flights.run("whoami", async () => {
-      let identity: Identity;
-      try { identity = await this.call("whoami", undefined); }
-      catch (error) {
-        if (error instanceof Aborted || this.refusedPage(error)) return;
-        // A refusal that ends the workspace was handled by `call`; any other failure leaves the identity as it was read.
-        if (error instanceof ApiFailure || error instanceof NetworkFailure) return;
-        throw error;
-      }
-      if (identity.userId !== this.identity.userId) { this.end({ kind: "account-changed", identity }); return; }
-      const demoted = this.identity.admin && !identity.admin;
-      this.identity = identity;
-      if (demoted && this.switchOn) this.revokeSwitch();
-      this.changed();
-    });
-  }
-
   private failed(error: unknown): ReadError {
-    if (error instanceof ApiFailure) return { network: false, message: error.message };
-    if (error instanceof NetworkFailure) return { network: true, message: error.message };
+    if (error instanceof ApiFailure) {
+      const retryAt = error.code === FAILURE_CODE.rateLimited && error.retryAfterMs !== null ? this.deps.clock.now() + error.retryAfterMs : null;
+      return { network: false, message: error.message, retryAt };
+    }
+    if (error instanceof NetworkFailure) return { network: true, message: error.message, retryAt: null };
     throw error;
   }
 
   private readRooms(): void {
+    const epoch = this.epoch;
     this.rooms = { ...this.rooms, loading: true };
-    this.flights.run("rooms", async () => {
+    epoch.flights.run("rooms", async () => {
+      if (!this.holds(epoch)) return;
+      const mark = this.accessChanges;
       try {
-        const result = await this.call("rooms", undefined);
-        this.rooms = { value: result.rooms, loading: false, error: null, readAt: this.deps.clock.now() };
+        const result = await this.call(epoch, "rooms", undefined);
+        // A room whose access was lost after this request started is not brought back by its answer.
+        const entries = result.rooms.filter((entry) => { const lost = this.lostAt.get(entry.room.id); return lost === undefined || lost <= mark; });
+        this.rooms = { value: entries, loading: false, error: null, readAt: this.deps.clock.now() };
         const listed = new Set(result.rooms.map((entry) => entry.room.id));
         for (const data of [...this.data.values()]) {
           // Loss of access (9.5): a room that left the list loses what was cached for it; an opened one is read again,
           // which tells whether it is still readable.
           if (data.access === "readable" && !listed.has(data.id)) {
+            this.markLost(data.id);
             this.reset(data.id);
-            if (data.id === this.current) this.loadRoom(data.id, null); else this.data.delete(data.id);
+            if (data.id === this.current) this.loadRoom(data.id); else this.data.delete(data.id);
           }
         }
       } catch (error) {
@@ -454,34 +504,29 @@ export class Workspace {
   }
 
   private readVersions(): void {
-    this.flights.run("versions", async () => {
+    const epoch = this.epoch;
+    epoch.flights.run("versions", async () => {
       try {
-        const versions = await this.call("versions", undefined);
-        this.updateRequired = !versions.supported.includes(PROTOCOL_VERSION);
+        const versions = await this.call(epoch, "versions", undefined);
+        this.updateRequired = this.updateRequired || !versions.supported.includes(PROTOCOL_VERSION);
         this.changed();
       } catch (error) { if (!(error instanceof Aborted || error instanceof ApiFailure || error instanceof NetworkFailure)) throw error; }
     });
   }
 
-  /** The timeline `t` of `room` is still the one shown, in the room's data as it was: an answer for it may be applied. */
-  private stillShown(room: string, data: RoomData, t: TimelineData): boolean {
-    return !this.ended && this.data.get(room) === data && this.shown(data) === t;
-  }
-
-  /** A history read for the timeline `t` of `room`; `null` when its answer may not be applied any more. */
-  private async history(room: string, data: RoomData, t: TimelineData, before: number | undefined, after: number | undefined, limit: number): Promise<HistoryResult | null> {
-    const generation = this.switchGeneration;
-    const applies = () => this.stillShown(room, data, t) && generation === this.switchGeneration;
+  /** A history read of `epoch` for `data`; `null` when its answer may not be applied. */
+  private async history(epoch: Epoch, data: RoomData, before: number | undefined, after: number | undefined, limit: number): Promise<HistoryResult | null> {
     try {
-      const result = await this.call("history", new HistoryRequest(room, before, after, limit, t.privileged));
-      return applies() ? result : null;
+      const result = await this.call(epoch, "history", new HistoryRequest(data.id, before, after, limit, epoch.othersDirect));
+      return this.applies(epoch, data) ? result : null;
     } catch (error) {
-      if (error instanceof Aborted || !applies()) return null;
-      if (error instanceof ApiFailure && error.code === FAILURE_CODE.notFound) { this.lose(room); return null; }
-      if (error instanceof ApiFailure && error.code === FAILURE_CODE.forbidden && t.privileged) {
+      if (error instanceof Aborted || !this.applies(epoch, data)) return null;
+      if (error instanceof ApiFailure && error.code === FAILURE_CODE.notFound) { this.lose(data.id); return null; }
+      if (error instanceof ApiFailure && error.code === FAILURE_CODE.forbidden && epoch.othersDirect) {
         // The switch is no longer granted (a demotion, the service's setting): everything read with it goes.
-        this.revokeSwitch();
-        this.identify();
+        this.switchOn = false;
+        this.revise(true);
+        this.deps.identify();
         this.changed();
         return null;
       }
@@ -490,10 +535,15 @@ export class Workspace {
     }
   }
 
+  private markLost(room: string): void {
+    this.accessChanges++;
+    this.lostAt.set(room, this.accessChanges);
+  }
+
   /** The account may not read `room`: everything cached for it goes, its entry in the list as well, at once. */
   private lose(room: string): void {
-    if (!this.data.has(room)) return;
-    this.data.set(room, { id: room, epoch: ++this.epochs, access: "not-found", ordinary: freshTimeline(false), privileged: null, roster: empty() });
+    this.markLost(room);
+    if (this.data.has(room)) this.data.set(room, { id: room, generation: ++this.generations, access: "not-found", timeline: freshTimeline(), roster: empty() });
     if (this.rooms.value !== null) this.rooms = { ...this.rooms, value: this.rooms.value.filter((entry) => entry.room.id !== room) };
     this.changed();
   }
@@ -506,14 +556,14 @@ export class Workspace {
 
   private pageSize(): number { return Math.min(this.deps.timing.pageSize, this.identity.limits.historyLimit); }
 
-  /** Opens the room's shown timeline at `target` (or its newest messages) when it has none yet, then reads forward. */
-  private loadRoom(room: string, target: number | null): void {
+  /** Reads the opened room's timeline (from the route's target when it has none yet) and its roster. */
+  private loadRoom(room: string): void {
     const data = this.data.get(room);
     if (data === undefined) return;
-    const t = this.shown(data);
+    const t = data.timeline;
     t.loading = t.cursor === null;
     t.error = null;
-    if (t.cursor === null) t.target = target === null ? null : { seq: target, found: false };
+    if (t.cursor === null) t.target = this.target === null || room !== this.current ? null : { seq: this.target, found: false };
     this.syncTimeline(room);
     this.readRoster(room);
   }
@@ -525,51 +575,53 @@ export class Workspace {
     this.syncTimeline(room);
   }
 
-  /** The one read of a room's shown timeline at a time: the first page if it has none, then forward until caught up. */
+  /** The one read of a room's timeline at a time: the first page if it has none, then forward until caught up. */
   private syncTimeline(room: string): void {
-    this.flights.run(`timeline:${room}`, async () => {
+    const epoch = this.epoch;
+    epoch.flights.run(`timeline:${room}`, async () => {
       const data = this.data.get(room);
-      if (data === undefined || data.access !== "readable" || this.ended) return;
-      const t = this.shown(data);
+      if (data === undefined || data.access !== "readable" || !this.holds(epoch)) return;
+      const t = data.timeline;
       try {
-        if (t.cursor === null && !(await this.first(room, data, t))) return;
-        await this.forward(room, data, t);
-        t.error = null;
+        if (t.cursor === null && !(await this.first(epoch, data))) return;
+        await this.forward(epoch, data);
+        if (this.applies(epoch, data)) t.error = null;
       } catch (error) {
-        if (error instanceof Aborted) return;
+        if (error instanceof Aborted || !this.applies(epoch, data)) return;
         t.error = this.failed(error);
       } finally {
-        t.loading = false;
-        this.changed();
+        if (this.applies(epoch, data)) { t.loading = false; this.changed(); }
       }
     });
     this.changed();
   }
 
   /** The first page: the newest messages, or those up to the target. `false` when the answer was not applied. */
-  private async first(room: string, data: RoomData, t: TimelineData): Promise<boolean> {
+  private async first(epoch: Epoch, data: RoomData): Promise<boolean> {
+    const t = data.timeline;
     const limit = this.pageSize();
     const target = t.target === null ? null : t.target.seq;
     t.loading = true;
     // A target at the largest sequence can only be in the newest page; `before` may not pass the bound.
     const before = target === null || target >= I32_MAX ? undefined : target + 1;
-    const page = await this.history(room, data, t, before, undefined, limit);
+    const page = await this.history(epoch, data, before, undefined, limit);
     if (page === null) return false;
     if (target !== null && !page.messages.some((message) => message.seq === target)) {
       // "This message is no longer available": the room opens at its newest messages instead.
       t.target = { seq: target, found: false };
-      const newest = before === undefined ? page : await this.history(room, data, t, undefined, undefined, limit);
+      const newest = before === undefined ? page : await this.history(epoch, data, undefined, undefined, limit);
       if (newest === null) return false;
-      this.page(data, t, newest, limit, newest.next);
+      this.page(data, newest, limit, newest.next);
       return true;
     }
     if (target !== null) t.target = { seq: target, found: true };
     const last = page.messages.at(-1);
-    this.page(data, t, page, limit, target === null || last === undefined || before === undefined ? page.next : last.seq);
+    this.page(data, page, limit, target === null || last === undefined || before === undefined ? page.next : last.seq);
     return true;
   }
 
-  private page(data: RoomData, t: TimelineData, page: HistoryResult, limit: number, cursor: number): void {
+  private page(data: RoomData, page: HistoryResult, limit: number, cursor: number): void {
+    const t = data.timeline;
     this.absorb(t, page.messages);
     t.head = page.head;
     t.cursor = cursor;
@@ -579,11 +631,12 @@ export class Workspace {
   }
 
   /** Reads forward from the cursor until caught up (`next` equals `head`). */
-  private async forward(room: string, data: RoomData, t: TimelineData): Promise<void> {
+  private async forward(epoch: Epoch, data: RoomData): Promise<void> {
+    const t = data.timeline;
     for (;;) {
       const cursor = t.cursor;
       if (cursor === null) return;
-      const page = await this.history(room, data, t, undefined, cursor, this.identity.limits.historyLimit);
+      const page = await this.history(epoch, data, undefined, cursor, this.identity.limits.historyLimit);
       if (page === null) return;
       this.absorb(t, page.messages);
       t.head = page.head;
@@ -593,25 +646,23 @@ export class Workspace {
     }
   }
 
-  private async older(room: string): Promise<void> {
-    const data = this.data.get(room);
-    if (data === undefined) return;
-    const t = this.shown(data);
+  private async older(epoch: Epoch, data: RoomData): Promise<void> {
+    if (!this.applies(epoch, data)) return;
+    const t = data.timeline;
     try {
       const oldest = t.oldest;
       if (oldest === null || oldest <= 1) { t.startReached = true; return; }
       const limit = this.pageSize();
-      const page = await this.history(room, data, t, oldest, undefined, limit);
+      const page = await this.history(epoch, data, oldest, undefined, limit);
       if (page === null) return;
       this.absorb(t, page.messages);
       if (page.messages.length < limit) t.startReached = true;
       t.olderError = null;
     } catch (error) {
-      if (error instanceof Aborted) return;
+      if (error instanceof Aborted || !this.applies(epoch, data)) return;
       t.olderError = this.failed(error);
     } finally {
-      t.olderLoading = false;
-      this.changed();
+      if (this.applies(epoch, data)) { t.olderLoading = false; this.changed(); }
     }
   }
 
@@ -619,21 +670,19 @@ export class Workspace {
     const data = this.data.get(room);
     if (data === undefined || data.access !== "readable") return;
     data.roster = { ...data.roster, loading: true };
-    this.flights.run(`roster:${room}`, async () => {
+    const epoch = this.epoch;
+    epoch.flights.run(`roster:${room}`, async () => {
       const current = this.data.get(room);
-      if (current === undefined || current.access !== "readable") return;
-      const epoch = current.epoch;
+      if (current === undefined || current.access !== "readable" || !this.holds(epoch)) return;
       try {
-        const result = await this.call("roster", new RosterRequest(room));
-        const now = this.data.get(room);
-        if (now === undefined || now.epoch !== epoch) return;
-        now.roster = { value: { room: result.room, participants: result.participants }, loading: false, error: null, readAt: this.deps.clock.now() };
+        const result = await this.call(epoch, "roster", new RosterRequest(room));
+        if (!this.applies(epoch, current)) return;
+        current.roster = { value: { room: result.room, participants: result.participants }, loading: false, error: null, readAt: this.deps.clock.now() };
       } catch (error) {
-        const now = this.data.get(room);
-        if (error instanceof Aborted || now === undefined || now.epoch !== epoch) return;
+        if (error instanceof Aborted || !this.applies(epoch, current)) return;
         if (error instanceof ApiFailure && error.code === FAILURE_CODE.notFound) { this.lose(room); return; }
         if (this.refusedPage(error)) return;
-        now.roster = { ...now.roster, loading: false, error: this.failed(error) };
+        current.roster = { ...current.roster, loading: false, error: this.failed(error) };
       }
       this.changed();
     });
@@ -648,9 +697,12 @@ export class Workspace {
     }
   }
 
+  /** `rooms`: the role or the right to read a room may have changed. A new epoch (nothing of a request under way
+   * applies), the identity read again by the shell (a demotion it finds discards), the list and the room read again. */
   private roomsHint(): void {
-    this.identify();
-    this.readRooms();
+    this.revise(false);
+    this.deps.identify();
+    this.changed();
   }
 
   private opened(): void {
@@ -664,7 +716,7 @@ export class Workspace {
 
   /** Everything again: identity, list, the opened room. */
   private resync(): void {
-    this.identify();
+    this.deps.identify();
     this.readRooms();
     if (this.current !== null) {
       this.readForward(this.current);

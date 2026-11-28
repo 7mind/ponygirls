@@ -224,3 +224,4 @@ details[open] > summary > .icon:first-child { transform: rotate(90deg); }
 .conn-bar > .grow { flex: 1 1 calc(100% - var(--space-6)); }
 @media (min-width: 1200px) { .conn-bar > .grow { flex-basis: 0; } }
 .copy-action { display: inline-flex; align-items: center; }
+.bb-update { margin-bottom: var(--space-4); }
