@@ -174,7 +174,10 @@ export function Timeline({ room, view, names, directOnly, retentionDays, loadOld
   const seen = useRef(new Set<number>());
 
   /** P6: the rows in the viewport now count as displayed; the read mark may move to the highest sequence below which
-   * every message the server returned above the mark was displayed. A message the filter hides was not. */
+   * every message the server returned above the mark was displayed. A message the filter hides was not. A row that only
+   * the administrator's switch shows is neither needed nor a target: the mark is what it would be without the switch. The
+   * mark never passes a region the page has not read: it moves only once the loaded rows reach back to it (a row at or
+   * below it) or the start of the history. */
   const observe = () => {
     const element = scroller.current;
     if (element === null || readFrom === null || document.visibilityState !== "visible") return;
@@ -184,8 +187,10 @@ export function Timeline({ room, view, names, directOnly, retentionDays, loadOld
       if (rect.bottom > box.top && rect.top < box.bottom && rect.height > 0) seen.current.add(Number(row.dataset.seq));
     }
     let upTo: number | null = null;
-    for (const message of view.messages) {
-      if (message.seq <= readFrom) continue;
+    const oldest = view.messages[0];
+    const reachesMark = view.startReached || (oldest !== undefined && oldest.seq <= readFrom);
+    for (const message of reachesMark ? view.messages : []) {
+      if (message.seq <= readFrom || view.others.has(message.seq)) continue;
       if (!seen.current.has(message.seq)) break;
       upTo = message.seq;
     }
