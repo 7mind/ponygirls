@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 # A throwaway Blabber server on one host, for tests and trials (named after the pilot, which ran on it; deployment is
-# the Home Manager module, blabber/README.md "Deployment"): an owned PostgreSQL cluster, a configuration and user
-# tokens in one state directory, and the JVM build of blabber-server in the foreground. The real-server legs of the
-# contract suite and of the Pi extension start their instances with it. Run it inside the repository's backend shell:
+# the Home Manager module, blabber/README.md "Deployment"): an owned PostgreSQL cluster (or a database given at init),
+# a configuration and user tokens in one state directory, and blabber-server in the foreground: the JVM build, or an
+# executable given at run (the packaged native one). The real-server legs of the contract suite and of the Pi extension
+# start their instances with it. Run it inside the repository's backend shell:
 #   nix develop .#backend --command blabber/scripts/pilot-server.sh init ~/blabber-pilot
 set -euo pipefail
 tool=pilot-server.sh
@@ -16,26 +17,32 @@ token_chars=43
 usage() {
   cat <<EOF
 Usage: $tool init STATE_DIR [--listen HOST:PORT]
+                [--database-url JDBC_URL --database-user USER --database-password-file PATH]
        $tool add-user STATE_DIR USER_ID [--admin] [--agent] [--name TEXT]
-       $tool run STATE_DIR
+       $tool run STATE_DIR [--server EXECUTABLE]
        $tool --help
 
 init      Creates STATE_DIR (mode 0700) with an owned PostgreSQL cluster (scram password in a 0600 file, loopback
           TCP only, no Unix socket) and a config.json without users, whose one browser origin is http://HOST:PORT
           (a plain-HTTP origin: cookie blabber-dev). HOST:PORT is where the server will listen (default
           $default_listen); HOST is an IPv4 address or a host name. The server starts once a user exists.
+          With the three --database-* options (all or none) there is no cluster: config.json names that existing
+          database (JDBC_URL jdbc:postgresql://HOST:PORT/DATABASE, its role, an absolute password file), which the
+          server migrates; it is not this tool's, and run neither starts nor stops it.
 add-user  Mints a token into STATE_DIR/tokens/USER_ID.token (0600) and adds the user to config.json: of type human,
           a person's account with the login USER_ID and a password of 64 hexadecimal characters minted into
           STATE_DIR/passwords/USER_ID.password (0600, never a token's form; its PBKDF2 hash beside it), or with
           --agent of type agent, a service account that belongs to no person and has no login. --admin makes a
           person an administrator. Prints the paths of the credential files, never a secret. A running server reads
           the users at its next configuration reload (authReloadMs).
-run       Builds the server when its jar is missing or older than its sources, starts the cluster unless it runs,
-          applies the migrations and serves in the foreground. On exit it stops the PostgreSQL process it launched
-          (its own child), and no other: a cluster that ran before, or was restarted meanwhile, keeps running.
+run       Builds the server when its jar is missing or older than its sources (or, with --server, runs that
+          executable of blabber-server instead of the jar), starts the cluster unless it runs, checks the
+          configuration (check-config), applies the migrations and serves in the foreground. On exit it stops the
+          PostgreSQL process it launched (its own child), and no other: a cluster that ran before, or was restarted
+          meanwhile, keeps running.
 
 Needs nothing but the backend shell (nix develop .#backend): POSTGRES_HOME, java, the sbt launcher, python3, flock
-and setsid.
+and setsid. With --database-* no POSTGRES_HOME, with --server no java and no sbt.
 EOF
 }
 usage_error() {
@@ -112,9 +119,10 @@ json.dump(config, sys.stdout, indent=2, ensure_ascii=False)
 sys.stdout.write("\n")
 PY
 }
-# An existing state directory, as an absolute path in $state.
+# An existing state directory, as an absolute path in $state: a cluster of its own (pgdata) or a database given at init
+# (the marker external-database).
 existing_state() {
-  [[ -f "$1/config.json" && -d "$1/pgdata" ]] || fail "not a state directory (run init first): $1"
+  [[ -f "$1/config.json" && (-d "$1/pgdata" || -f "$1/external-database") ]] || fail "not a state directory (run init first): $1"
   state=$(cd "$1" && pwd -P)
 }
 cluster_running() {
@@ -127,6 +135,61 @@ start_cluster() {
 stop_cluster() {
   "$POSTGRES_HOME/bin/pg_ctl" -D "$state/pgdata" -m fast -w stop >/dev/null || true
 }
+# The children `run` launches (the server's commands, the postmaster) are this shell's jobs, known by the process id
+# recorded at the launch; nothing is ever found by name. Each is also recorded in STATE_DIR/children/ROLE as "PID
+# START" (START: field 22 of /proc/PID/stat) from its launch until it is reaped, so that a caller that had to kill this
+# shell can end exactly those processes (contract-suite/tests/run-real.sh does).
+# Seconds a child has to end after its signal before it is killed: the server after TERM, the postmaster after INT.
+server_grace_s=10
+postmaster_grace_s=15
+# Whether the job $1 of this shell still runs (its status not yet collected by the shell).
+running_job() {
+  local listing job
+  listing=$(jobs -rp) || fail "could not list the jobs of this shell"
+  for job in $listing; do
+    [[ $job != "$1" ]] || return 0
+  done
+  return 1
+}
+# The start time of process $1, or "gone".
+start_time() {
+  local stat
+  stat=$(cat "/proc/$1/stat" 2>/dev/null) || { printf 'gone\n'; return 0; }
+  local -a fields
+  read -r -a fields <<<"${stat##*) }"
+  printf '%s\n' "${fields[19]}"
+}
+record_child() {
+  mkdir -p "$state/children"
+  printf '%s %s\n' "$2" "$(start_time "$2")" >"$state/children/$1.next"
+  mv "$state/children/$1.next" "$state/children/$1"
+}
+# Sends signal $3 to the child $2 (role $1) if it still runs, waits at most $4 seconds for its end, then kills it; reaps
+# it either way and forgets its record. Its status is in $child_status.
+child_status=0
+stop_child() {
+  local role=$1 pid=$2 signal=$3 grace=$4 tenths
+  if running_job "$pid"; then
+    kill -"$signal" "$pid" 2>/dev/null || true
+  fi
+  tenths=$((grace * 10))
+  while running_job "$pid" && ((tenths > 0)); do
+    sleep 0.1
+    tenths=$((tenths - 1))
+  done
+  if running_job "$pid"; then
+    printf '%s: the %s (pid %s) did not end within %s s of %s; killing it\n' "$tool" "$role" "$pid" "$grace" "$signal" >&2
+    kill -KILL "$pid" 2>/dev/null || true
+  fi
+  # A signal that interrupts this wait leaves the status to the next one.
+  while :; do
+    signal_ran=false
+    child_status=0
+    wait "$pid" 2>/dev/null || child_status=$?
+    [[ $signal_ran == true ]] || break
+  done
+  rm -f "$state/children/$role"
+}
 # Starts the cluster's postmaster as a child of this shell, in a session of its own, and waits until it accepts
 # connections. $launched_postmaster is that child: the process this invocation launched and no other, whatever
 # runs in the cluster directory later.
@@ -135,17 +198,20 @@ launch_postmaster() {
   need_tool setsid
   setsid "$POSTGRES_HOME/bin/postgres" -D "$state/pgdata" >>"$state/postgres.log" 2>&1 &
   launched_postmaster=$!
+  record_child postmaster "$launched_postmaster"
   local waited=0
   # Ready: postmaster.pid is this child's and its status line says so.
   until [[ "$(sed -n '1p' "$state/pgdata/postmaster.pid" 2>/dev/null)" == "$launched_postmaster" &&
     "$(sed -n '8p' "$state/pgdata/postmaster.pid" 2>/dev/null | tr -d ' ')" == ready ]]; do
-    if ! kill -0 "$launched_postmaster" 2>/dev/null; then
+    if ! running_job "$launched_postmaster"; then
       wait "$launched_postmaster" 2>/dev/null || true
+      rm -f "$state/children/postmaster"
       launched_postmaster=""
       # Another postmaster took the directory first, or replaced ours at once: the cluster runs, and is not ours.
       cluster_running || fail "PostgreSQL did not start; see $state/postgres.log"
       return 0
     fi
+    [[ -z "$stop_signal" ]] || exit $((128 + stop_signal))
     ((waited < 600)) || fail "PostgreSQL did not become ready within 60 s; see $state/postgres.log"
     sleep 0.1
     waited=$((waited + 1))
@@ -155,20 +221,25 @@ launch_postmaster() {
 # postmaster.pid names now.
 stop_launched_postmaster() {
   [[ -n "$launched_postmaster" ]] || return 0
-  kill -INT "$launched_postmaster" 2>/dev/null || true # INT: PostgreSQL's fast shutdown
-  wait "$launched_postmaster" 2>/dev/null || true
+  stop_child postmaster "$launched_postmaster" INT "$postmaster_grace_s" # INT: PostgreSQL's fast shutdown
   launched_postmaster=""
 }
+# The signal number of a stop that TERM or INT requested of `run`, or empty; whether such a trap ran during a wait.
+stop_signal=""
+signal_ran=false
 # URL-safe base64 without padding of N random bytes, on standard output.
 random_token() {
   head -c "$1" /dev/urandom | base64 -w0 | tr '+/' '-_' | tr -d '='
 }
 
 init() {
-  local directory="" listen=$default_listen
+  local directory="" listen=$default_listen database_url="" given_database_user="" database_password_file=""
   while [[ $# -gt 0 ]]; do
     case "$1" in
       --listen) [[ $# -ge 2 ]] || usage_error "--listen needs HOST:PORT"; listen=$2; shift 2 ;;
+      --database-url) [[ $# -ge 2 ]] || usage_error "--database-url needs JDBC_URL"; database_url=$2; shift 2 ;;
+      --database-user) [[ $# -ge 2 ]] || usage_error "--database-user needs USER"; given_database_user=$2; shift 2 ;;
+      --database-password-file) [[ $# -ge 2 ]] || usage_error "--database-password-file needs PATH"; database_password_file=$2; shift 2 ;;
       -*) usage_error "unknown option for init: $1" ;;
       *) [[ -z "$directory" ]] || usage_error "init takes one STATE_DIR"; directory=$1; shift ;;
     esac
@@ -179,7 +250,17 @@ init() {
   # Decimal whatever its leading zeros (the shell would read 00080 as octal), and written without them.
   port=$((10#$port))
   ((port >= 1 && port <= 65535)) || usage_error "--listen port must be 1 to 65535"
-  need_postgres
+  local external=false
+  if [[ -n "$database_url$given_database_user$database_password_file" ]]; then
+    [[ -n "$database_url" && -n "$given_database_user" && -n "$database_password_file" ]] ||
+      usage_error "--database-url, --database-user and --database-password-file go together"
+    [[ "$database_url" =~ ^jdbc:postgresql://[A-Za-z0-9.-]+(:[0-9]{1,5})?/[A-Za-z0-9_]+$ ]] ||
+      usage_error "--database-url must be jdbc:postgresql://HOST[:PORT]/DATABASE"
+    [[ "$database_password_file" == /* ]] || usage_error "--database-password-file must be an absolute path"
+    external=true
+  else
+    need_postgres
+  fi
   need_tool python3
   if [[ -e "$directory" ]]; then
     [[ -d "$directory" && -z "$(ls -A "$directory")" ]] || fail "exists and is not an empty directory: $directory"
@@ -189,6 +270,16 @@ init() {
   chmod 700 "$directory"
   state=$(cd "$directory" && pwd -P)
   mkdir "$state/tokens" "$state/passwords"
+  if [[ $external == true ]]; then
+    printf 'The database is %s, given at init: run neither starts nor stops it.\n' "$database_url" >"$state/external-database"
+    set -o noclobber
+    config_json init "$repository/blabber/docs/config.example.json" "$host" "$port" "$database_url" "$given_database_user" \
+      "$database_password_file" >"$state/config.json" || fail "could not write $state/config.json"
+    set +o noclobber
+    printf 'state directory: %s\n' "$state"
+    printf 'next: %s add-user %s USER_ID, then %s run %s\n' "$tool" "$state" "$tool" "$state"
+    return 0
+  fi
   random_token 32 >"$state/database-password"
   # Loopback only. The port is chosen once and kept: the configuration names it.
   local database_port
@@ -297,39 +388,89 @@ jar_is_current() {
 }
 
 run() {
-  [[ $# -eq 1 && "$1" != -* ]] || usage_error "run takes one STATE_DIR"
-  need_postgres
-  need_tool java
-  existing_state "$1"
-  if ! jar_is_current; then
-    [[ -n "${SBT_LAUNCH_JAR:-}" ]] || fail "the server jar must be built and SBT_LAUNCH_JAR is not set: run inside nix develop .#backend"
-    printf '%s: building %s\n' "$tool" "$jar" >&2
-    (cd "$repository" && bash scripts/backend-sbt.sh blabberServer/assembly) >"$state/build.log" 2>&1 || fail "the build failed; see $state/build.log"
-    [[ -f "$jar" ]] || fail "the build did not produce $jar; see $state/build.log"
+  local directory="" executable=""
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --server) [[ $# -ge 2 ]] || usage_error "--server needs EXECUTABLE"; executable=$2; shift 2 ;;
+      -*) usage_error "unknown option for run: $1" ;;
+      *) [[ -z "$directory" ]] || usage_error "run takes one STATE_DIR"; directory=$1; shift ;;
+    esac
+  done
+  [[ -n "$directory" ]] || usage_error "run takes one STATE_DIR"
+  existing_state "$directory"
+  local own_cluster=false
+  [[ ! -d "$state/pgdata" ]] || own_cluster=true
+  [[ $own_cluster == false ]] || need_postgres
+  local -a server_command
+  if [[ -n "$executable" ]]; then
+    [[ "$executable" == /* && -f "$executable" && -x "$executable" ]] || fail "--server names no executable file by an absolute path: $executable"
+    server_command=("$executable")
+  else
+    need_tool java
+    if ! jar_is_current; then
+      [[ -n "${SBT_LAUNCH_JAR:-}" ]] || fail "the server jar must be built and SBT_LAUNCH_JAR is not set: run inside nix develop .#backend"
+      printf '%s: building %s\n' "$tool" "$jar" >&2
+      (cd "$repository" && bash scripts/backend-sbt.sh blabberServer/assembly) >"$state/build.log" 2>&1 || fail "the build failed; see $state/build.log"
+      [[ -f "$jar" ]] || fail "the build did not produce $jar; see $state/build.log"
+    fi
+    server_command=(java -jar "$jar")
   fi
+  # The child of the server's command that runs now (check-config, migrate or serve), from its launch.
   server=""
+  # On every way out: the server's child, then the postmaster this run launched, each within its grace.
   cleanup() {
-    [[ -z "$server" ]] || kill -TERM "$server" 2>/dev/null || true
-    [[ -z "$server" ]] || wait "$server" 2>/dev/null || true
+    local status=$?
+    if [[ -n "$server" ]]; then
+      stop_child server "$server" TERM "$server_grace_s"
+      server=""
+    fi
     stop_launched_postmaster
+    exit "$status"
   }
   trap cleanup EXIT
-  if ! cluster_running; then
+  # The server ends itself on TERM and INT; this shell passes TERM on to the child that runs, whichever it is.
+  requested() {
+    [[ -n "$stop_signal" ]] || stop_signal=$1
+    signal_ran=true
+    if [[ -n "$server" ]] && running_job "$server"; then
+      kill -TERM "$server" 2>/dev/null || true
+    fi
+  }
+  trap 'requested 15' TERM
+  trap 'requested 2' INT
+  if [[ $own_cluster == true ]] && ! cluster_running; then
     launch_postmaster
   fi
-  java -jar "$jar" migrate "$state/config.json"
-  java -jar "$jar" serve "$state/config.json" &
-  server=$!
-  # The server ends itself on TERM and INT; this shell passes a signal on and then waits for that end.
-  trap 'kill -TERM "$server" 2>/dev/null || true' TERM INT
-  local status=0
-  wait "$server" || status=$?
-  while kill -0 "$server" 2>/dev/null; do
+  # As the deployment starts it: the configuration checked, the migrations applied, then serve. Each command runs as a
+  # child of this shell, waited for with `wait`, which a signal interrupts: after a requested stop the child has
+  # server_grace_s, then it is killed.
+  local status=0 step
+  for step in check-config migrate serve; do
+    [[ -z "$stop_signal" ]] || exit $((128 + stop_signal))
+    "${server_command[@]}" "$step" "$state/config.json" &
+    server=$!
+    record_child server "$server"
+    # A stop requested between the check above and the launch.
+    [[ -z "$stop_signal" ]] || kill -TERM "$server" 2>/dev/null || true
+    signal_ran=false
     status=0
     wait "$server" || status=$?
+    if [[ $signal_ran == true ]]; then
+      # Interrupted by a requested stop: the child's own status is collected by the next wait.
+      stop_child server "$server" TERM "$server_grace_s"
+      status=$child_status
+    fi
+    rm -f "$state/children/server"
+    server=""
+    if [[ $step == serve && -z "$stop_signal" ]]; then
+      # serve runs until it is asked to stop: an end of its own is a crash, whatever its status.
+      printf '%s: serve ended by itself (exit %s)\n' "$tool" "$status" >&2
+      ((status != 0)) || status=1
+    fi
+    ((status == 0)) || exit "$status"
   done
-  server=""
-  exit "$status"
+  # serve ended with status 0 on a requested stop: a clean shutdown.
+  exit 0
 }
 
 case "$command" in
