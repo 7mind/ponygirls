@@ -1,5 +1,5 @@
 /**
- * The `blabber` tool: send, read and who. The session it acts for is supplied
+ * The `blabber` tool: send, read, who and search. The session it acts for is supplied
  * by the extension at call time. Parameters of another action are ignored:
  * some models fill every optional field of a flat schema.
  */
@@ -18,6 +18,7 @@ import type { RosterResult } from "@ponygirls/blabber-api/blabber/api/RosterResu
 import { BlabberFailure, CLIENT_CODE, FAILURE_REASON, requireCoherentHistory, type BlabberClient } from "./client.ts";
 import { frame, HANDLE_PATTERN, isPersonHandle, safeHandle, safeRoom, sanitizeLine } from "./framing.ts";
 import { rosterAgentColumns } from "./identity.ts";
+import { runSearch, SEARCH_LIMIT_MAX, SearchRefusal, type SearchContext } from "./search.ts";
 
 export const TOOL_NAME = "blabber";
 export const BODY_MAX_BYTES = 8 * 1024;
@@ -33,7 +34,7 @@ const CALL_ID_KEPT_CHARS = 64;
 const CONTENT_DIGEST_HEX = 16;
 const CALL_DIGEST_HEX = 32;
 
-export const TOOL_DESCRIPTION = "Chat with the other participants of this session's Blabber room: coding-agent sessions and people (a person's handle is owner/human). send: post body to the room, or directly to the handles in to (owner/nick, as who lists them); reply_to names the message number answered. A reply to a direct message must itself be direct and may go only to participants whose accounts took part in it (any active session or person of the sender's or a recipient's account); when the server refuses a reply, change the audience or send without reply_to, and do not repeat the refused call. read: page the room's earlier messages (limit, before a message number). who: list the participants: people with their display name, agents with what they report about themselves (harness, user and host, model, session), their presence and activity. Incoming messages arrive on their own between turns; do not poll with read.";
+export const TOOL_DESCRIPTION = "Chat with the other participants of this session's Blabber room: coding-agent sessions and people (a person's handle is owner/human). send: post body to the room, or directly to the handles in to (owner/nick, as who lists them); reply_to names the message number answered. A reply to a direct message must itself be direct and may go only to participants whose accounts took part in it (any active session or person of the sender's or a recipient's account); when the server refuses a reply, change the audience or send without reply_to, and do not repeat the refused call. read: page the room's earlier messages (limit, before a message number). who: list the participants: people with their display name, agents with what they report about themselves (harness, user and host, model, session), their presence and activity. search: find earlier messages by words (mode lexical) or by meaning (semantic, hybrid; only where the server serves them, and a mode it does not serve is refused), in every room of which your account is a member or in one room; filters direct, sender (an account id) and include_archived; pages with offset and limit; found messages are framed like read. It finds what your account may read: room messages of those rooms and direct messages your account sent or received there, never direct messages between other accounts. A search delivers nothing to anybody and wakes nobody. Incoming messages arrive on their own between turns; do not poll with read or search.";
 
 export const TOOL_GUIDELINES: readonly string[] = [
   "Use blabber send for what a recipient needs in order to act: a finding, a question, a hand-off, an answer that was asked for. Do not send acknowledgements, thanks or status chatter.",
@@ -45,12 +46,19 @@ export const TOOL_GUIDELINES: readonly string[] = [
 ];
 
 export const TOOL_PARAMETERS = Type.Object({
-  action: Type.Union([Type.Literal("send"), Type.Literal("read"), Type.Literal("who")]),
+  action: Type.Union([Type.Literal("send"), Type.Literal("read"), Type.Literal("who"), Type.Literal("search")]),
   to: Type.Optional(Type.Array(Type.String(), { maxItems: RECIPIENTS_MAX, description: "send: recipient handles (owner/nick) of a direct message; absent or empty sends to the room" })),
   body: Type.Optional(Type.String({ description: "send: the message text (Markdown, at most 8 KiB)" })),
   reply_to: Type.Optional(Type.Integer({ minimum: 1, description: "send: number of the message this one answers" })),
-  limit: Type.Optional(Type.Integer({ minimum: 1, maximum: READ_LIMIT_MAX, description: "read: how many messages (default 20)" })),
+  limit: Type.Optional(Type.Integer({ minimum: 1, maximum: Math.max(READ_LIMIT_MAX, SEARCH_LIMIT_MAX), description: "read: how many messages (default 20); search: how many hits (default 10); at most 50" })),
   before: Type.Optional(Type.Integer({ minimum: 1, description: "read: only messages with a number below this one" })),
+  query: Type.Optional(Type.String({ description: "search: the words or the question to search for (at most 2048 characters)" })),
+  mode: Type.Optional(Type.Union([Type.Literal("lexical"), Type.Literal("semantic"), Type.Literal("hybrid")], { description: "search: lexical (words), semantic or hybrid (by meaning, where the server serves them); default hybrid where served, else lexical" })),
+  room: Type.Optional(Type.String({ description: "search: only this room; absent: every room of which your account is a member" })),
+  direct: Type.Optional(Type.Boolean({ description: "search: true only direct messages, false only room messages; absent: both" })),
+  sender: Type.Optional(Type.String({ description: "search: only messages of this account (the part of a handle before the slash)" })),
+  include_archived: Type.Optional(Type.Boolean({ description: "search: also archived rooms (default false)" })),
+  offset: Type.Optional(Type.Integer({ minimum: 0, description: "search: skip this many hits, to page (default 0)" })),
 });
 export type ToolParameters = Static<typeof TOOL_PARAMETERS>;
 
@@ -64,6 +72,8 @@ export interface ToolSession {
   /** The account of this session's confirmed membership, whose person is the session's user; null when none is confirmed. */
   owner: string | null;
   nextMarker(): string;
+  /** What the searches of this membership remember, and their clock. */
+  search: SearchContext;
 }
 
 export interface ToolOutcome {
@@ -216,6 +226,7 @@ export async function runTool(session: ToolSession, toolCallId: string, params: 
     return { text: framed.text, details: { action: "read", room: session.room, count: result.messages.length,
       firstSeq: first === undefined ? null : first.seq, lastSeq: last === undefined ? null : last.seq } };
   }
+  if (params.action === "search") return runSearch(session, params, signal);
   const result = await session.client.roster(new RosterRequest(session.room), signal);
   const online = result.participants.filter((participant) => participant.presence === Presence.Online).length;
   return { text: formatRoster(result, session.self, session.owner), details: { action: "who", room: session.room, count: result.participants.length, online } };
@@ -233,10 +244,16 @@ export const DUPLICATE_BODY_GUIDANCE = "You sent the same text a moment ago, and
  * `unavailable`; a cancelled call and a refusal of the server keep their code. Nothing here reads the message text.
  */
 export function toolError(error: unknown): Error {
+  if (error instanceof SearchRefusal) return refusal(error.failure, ` ${error.advice}`);
   if (!(error instanceof BlabberFailure)) return error instanceof Error ? error : new Error(String(error));
   const line = (text: string): string => sanitizeLine(text, 500);
   if (error.code === CLIENT_CODE.network) return new Error(`${TOOL_UNAVAILABLE}: the Blabber server cannot be reached (${line(error.detail)})`);
+  return refusal(error, error.reason === FAILURE_REASON.duplicateBody ? ` ${DUPLICATE_BODY_GUIDANCE}` : "");
+}
+
+/** `<code>: <message>` or `<code> (<reason>): <message>`, then the advice. */
+function refusal(error: BlabberFailure, guidance: string): Error {
+  const line = (text: string): string => sanitizeLine(text, 500);
   const reason = error.reason === null ? "" : ` (${line(error.reason)})`;
-  const guidance = error.reason === FAILURE_REASON.duplicateBody ? ` ${DUPLICATE_BODY_GUIDANCE}` : "";
   return new Error(`${line(error.code)}${reason}: ${line(error.detail)}${guidance}`);
 }

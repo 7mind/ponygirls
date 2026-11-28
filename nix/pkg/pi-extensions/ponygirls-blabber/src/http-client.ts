@@ -22,12 +22,15 @@ import { PullRequest, PullRequest_JsonCodec } from "@ponygirls/blabber-api/blabb
 import { PullResult, PullResult_JsonCodec } from "@ponygirls/blabber-api/blabber/api/PullResult.js";
 import { RosterRequest, RosterRequest_JsonCodec } from "@ponygirls/blabber-api/blabber/api/RosterRequest.js";
 import { RosterResult, RosterResult_JsonCodec } from "@ponygirls/blabber-api/blabber/api/RosterResult.js";
+import { SearchCapabilities, SearchCapabilities_JsonCodec } from "@ponygirls/blabber-api/blabber/api/SearchCapabilities.js";
+import { SearchRequest, SearchRequest_JsonCodec } from "@ponygirls/blabber-api/blabber/api/SearchRequest.js";
+import { SearchResult, SearchResult_JsonCodec } from "@ponygirls/blabber-api/blabber/api/SearchResult.js";
 import { VersionInfo, VersionInfo_JsonCodec } from "@ponygirls/blabber-api/blabber/api/VersionInfo.js";
 import { BlabberFailure, CLIENT_CODE, PROTOCOL_VERSION, clientFailure, type BlabberClient } from "./client.ts";
 import { sanitizeLine } from "./framing.ts";
 import { ENDPOINT_CARRIES_CREDENTIAL, endpointCarriesToken, SettingsError } from "./settings.ts";
 import type { Scheduler, Timing } from "./timing.ts";
-import { isAck, isAttachResult, isFailure, isHistoryResult, isIdentity, isPostResult, isPullResult, isRosterResult, isVersionInfo, type Check } from "./wire.ts";
+import { isAck, isAttachResult, isFailure, isHistoryResult, isIdentity, isPostResult, isPullResult, isRosterResult, isSearchCapabilities, isSearchResult, isVersionInfo, type Check } from "./wire.ts";
 
 export const VERSION_HEADER = "X-Blabber-Version";
 /** A pull of 50 bodies of 8 KiB is under half of this. */
@@ -50,6 +53,8 @@ export const ROUTES = {
   pull: "/api/v1/pull",
   history: "/api/v1/history",
   roster: "/api/v1/roster",
+  search: "/api/v1/search",
+  capabilities: "/api/v1/capabilities",
 } as const;
 
 interface Codec<T> {
@@ -120,6 +125,14 @@ export class HttpBlabberClient implements BlabberClient {
 
   roster(request: RosterRequest, signal: AbortSignal): Promise<RosterResult> {
     return this.call(ROUTES.roster, RosterRequest_JsonCodec.instance, request, this.init.timing.requestDeadlineMs, signal, isRosterResult, RosterResult_JsonCodec.instance);
+  }
+
+  search(request: SearchRequest, signal: AbortSignal): Promise<SearchResult> {
+    return this.call(ROUTES.search, SearchRequest_JsonCodec.instance, request, this.init.timing.requestDeadlineMs, signal, isSearchResult, SearchResult_JsonCodec.instance);
+  }
+
+  capabilities(signal: AbortSignal): Promise<SearchCapabilities> {
+    return this.request("GET", ROUTES.capabilities, undefined, true, this.init.timing.requestDeadlineMs, signal, isSearchCapabilities, SearchCapabilities_JsonCodec.instance);
   }
 
   private call<Q, R>(path: string, requestCodec: Codec<Q>, request: Q, deadlineMs: number, signal: AbortSignal, check: Check, responseCodec: Codec<R>): Promise<R> {
