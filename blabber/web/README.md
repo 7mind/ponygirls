@@ -164,8 +164,15 @@ Unarchive behind their dialogs). Search (U18) is not here.
   like the other acts; their answer settles the act and makes the page read the list and the shown room again. The
   server decides whether the actor may; a refusal is shown in the dialog (classified by `Failure.code` and
   `Failure.reason`, the server's message shown) and makes the page read its identity and rooms again (P8). A dialog
-  holds its act (room, handle) from its opening: it ends when the page shows another room or the room leaves the page,
-  and a re-render or a list refresh never retargets it. Its remove words for a person are U17's (the mockup words only
+  holds its act (room, participant) from its opening and is open only while the control that opened it would be offered
+  now, for the same thing, by what the page renders now: Remove while the roster the page shows for that room has an
+  active participant of the same handle, kind and, for an agent session, `agent.sessionId`, on a row that offers it to
+  this identity; Archive and Unarchive while the page shows that room to an administrator and its archived state is the
+  one the act changes. When that stops being true the dialog closes, whatever it shows, and never comes back by itself;
+  an act already sent is not cancelled (its request completes; the next roster or list read shows its result). After
+  Escape or Cancel the focus returns to the control that opened it (a row's action trigger for the row menu). Recorded
+  limit: `detach` names a handle, so between the page's last roster read and the server's execution the handle can
+  change hands; the contract's types are frozen. Its remove words for a person are U17's (the mockup words only
   an agent session's removal).
 
 ## What the later units find
@@ -213,9 +220,11 @@ with the identity read held and an obsolete privileged page delivered despite th
 `administrator.browser.ts` (views 1k, 4b, 4c, 4e to 4j, N39, one state per page, and the taking back in a member room
 and in a room of others after the switch goes off, a demotion by a `rooms` frame, a `forbidden` answer and `whoami`,
 another account's sign-in, sign-out, a late page; P11), `moderation.browser.ts` (7d, 8a to 8c, R11's repeat, the
-service's refusals, a dialog that cannot be retargeted) and `refused-switch.browser.ts` (P10, a world whose service
+service's refusals, a dialog that cannot be retargeted and closes with its opener, the focus after it) and `refused-switch.browser.ts` (P10, a world whose service
 refuses `othersDirect`). The harness can withhold `rooms` frames (`dropRooms`: a role change the page learns only from
-an answer); a case holds a page's request with Playwright's routing.
+an answer); a case holds a page's request with Playwright's routing
+(`holding` in `scenes.ts`; `handOver` accepts a failed hand-over only of a request the page aborted, as the browser
+recorded it).
 
 Participation (U16): `tests/participation.test.ts` runs the workspace's mutations through the bridge, with a transport
 that loses the answer after the service acted (an uncertain send) and `heedlessFetch` (obsolete answers delivered despite

@@ -260,7 +260,7 @@ function roomPage(snapshot: WorkspaceSnapshot, member: boolean, toggle: () => vo
 
 const signedIn = (state: ShellState): Workspace | null => state.kind === "signed-in" ? state.workspace : null;
 
-test("P11: after a rooms frame with the switch on and the identity read held, the switch keeps its choice, the timeline loads and nothing privileged is rendered, also when an obsolete privileged page arrives despite the abort; confirmed, the switch reads again", async () => {
+test("P11: after a rooms frame with the switch on and the identity read held, the switch keeps its choice, the timeline loads and nothing privileged is shown at any change until the workspace is handed the confirmation, also when an obsolete privileged page arrives despite the abort; confirmed, the switch reads again", async () => {
   const world = await openWorld();
   try {
     const operator = world.signIn("operator");
@@ -299,6 +299,10 @@ test("P11: after a rooms frame with the switch on and the identity read held, th
     const violations: string[] = [];
     let guarded = false;
     const stop = changes.subscribe(() => { if (guarded && othersShown(shown()!) > 0) violations.push("others' direct messages shown before the role was confirmed"); });
+    // The guard holds until the shell hands the workspace the identity that confirms the role: whatever the obsolete work
+    // does after its answer, it does before that (a barrier the workspace observes, not a number of turns).
+    const authorize = workspace.authorize.bind(workspace);
+    workspace.authorize = (identity) => { guarded = false; authorize(identity); };
     // R53: a room created anywhere sends an administrator `rooms`.
     await world.join(alice, "created-meanwhile");
     // The identity read starts after the frame's purge: from here on nothing privileged may be shown.
@@ -313,11 +317,39 @@ test("P11: after a rooms frame with the switch on and the identity read held, th
     const markup = renderToStaticMarkup(createElement(RoomPage, roomPage(waiting, true, () => undefined)));
     assert.ok(markup.includes("Direct messages of others are shown"), "the banner keeps the person's choice");
     assert.ok(!markup.includes('data-others="true"'), "nothing marked as read through the switch is rendered");
-    guarded = false;
     gate.release(WHOAMI);
     await until(changes, () => othersShown(shown()!) === WORKSPACE_TIMING.pageSize && !shown()!.room!.timeline.loading, "confirmed: read with the switch again");
     stop();
     same(violations, [], "nothing privileged at any change before the confirmation");
     shell.dispose();
+  } finally { await world.close(); }
+});
+
+test("P11: navigating to a room of others listed before, while the role awaits its confirmation, shows the timeline's loading state; confirmed, it is read", async () => {
+  const world = await openWorld();
+  try {
+    const operator = world.signIn("operator");
+    const alice = world.signIn("alice");
+    await world.join(operator, "own-room");
+    await world.join(alice, "theirs");
+    await world.say(alice, "theirs", "a room message", []);
+    const opened = await open(world, operator, operator.api, true);
+    const identify = authorizing(opened);
+    await until(opened.changes, () => opened.workspace.snapshot().live.kind === "live"
+      && (opened.workspace.snapshot().rooms.value ?? []).some((entry) => entry.room.id === "theirs" && !entry.member), "live, the room of others listed");
+    await enter(opened, "own-room");
+    const authority = opened.workspace.snapshot().authority;
+    // R53: a room created anywhere sends an administrator `rooms`; the identity read it asks for waits (the case makes it).
+    await world.join(alice, "created-meanwhile");
+    await until(opened.changes, () => opened.workspace.snapshot().authority > authority, "the privileged data purged at the frame");
+    opened.workspace.openRoom("theirs", null);
+    const waiting = opened.workspace.snapshot().room!;
+    same([waiting.id, waiting.timeline.loading, waiting.timeline.messages.length], ["theirs", true, 0], "the timeline in its loading state, empty");
+    await identify();
+    await until(opened.changes, () => {
+      const room = opened.workspace.snapshot().room!;
+      return room.id === "theirs" && !room.timeline.loading && room.timeline.messages.length > 0;
+    }, "confirmed: the room of others read");
+    opened.workspace.dispose();
   } finally { await world.close(); }
 });

@@ -15,7 +15,8 @@ import assert from "node:assert/strict";
 import { after, before, test } from "node:test";
 import type { Page } from "playwright-core";
 import { openWorld, type World } from "./harness.ts";
-import { audit, lacks, main, message, roster, same, scene, shows, text, timeline } from "./scenes.ts";
+import { actorOf } from "../../contract-suite/src/memory/service.ts";
+import { audit, displayEveryRow, holding, lacks, main, message, roster, same, scene, shows, text, timeline } from "./scenes.ts";
 
 let world: World;
 before(async () => { world = await openWorld(); });
@@ -269,32 +270,6 @@ test("taking back after a demotion announced by a forbidden answer to a read wit
   } finally { promoteAgain(); }
 });
 
-/** Holds the page's requests of `path` (those whose body satisfies `where`) until `release`; `answered`: the service
- * answers each at once and the answer is held (an answer of the state before a change, handed over after it). One the
- * page aborted meanwhile is dropped by the browser. */
-async function holding(page: Page, path: string, answered: boolean, where: (body: string) => boolean): Promise<{ arrived: Promise<void>; release(): Promise<void> }> {
-  const held: Array<() => Promise<void>> = [];
-  let arrive: () => void = () => undefined;
-  const arrived = new Promise<void>((resolve) => { arrive = resolve; });
-  let releasing = false;
-  await page.route(`**${path}`, async (route) => {
-    if (releasing || !where(route.request().postData() ?? "")) { await route.continue().catch(() => undefined); return; }
-    if (answered) {
-      const response = await route.fetch();
-      held.push(() => route.fulfill({ response }));
-    } else held.push(() => route.continue());
-    arrive();
-  });
-  return {
-    arrived,
-    async release() {
-      releasing = true;
-      for (const handOver of held.splice(0)) await handOver().catch(() => undefined);
-      await page.unroute(`**${path}`);
-    },
-  };
-}
-
 test("taking back after a demotion read by whoami: a member room keeps its room messages; a room of others leaves the page", async () => {
   const member = await seed("whoami-member", true);
   const theirs = await seed("whoami-theirs", false);
@@ -409,4 +384,89 @@ test("the roster of a room of others for an administrator offers Remove on every
       await page.keyboard.press("Escape");
     }
   });
+});
+
+/** The operator's read mark of `room` in the service's own room list. */
+async function readSeq(room: string): Promise<number> {
+  const rooms = await world.service.personClient(() => world.service.signIn("operator", undefined), actorOf("operator")).rooms(new AbortController().signal);
+  return rooms.rooms.find((entry) => entry.room.id === room)!.readSeq ?? 0;
+}
+/** The operator's read marks of `room` the service received, in order. */
+const marksIn = (room: string): number[] => world.service.log
+  .filter((call) => call.operation === "readMark" && call.account === "operator" && (call.request as { room: string }).room === room)
+  .map((call) => (call.request as { seq: number }).seq);
+const PAGE_SIZE = 50;
+type HistoryBody = { othersDirect: boolean; before: number | null };
+
+test("P6 with the switch: a switched page of others' direct messages only, an older unread room message not loaded and the older page held: no mark; once that message was displayed, the mark is it", async () => {
+  await world.join("operator", "mark-hidden");
+  await world.join("alice", "mark-hidden");
+  const unread = await world.say("alice", "mark-hidden", "an unread room message");
+  const writer = await world.agent("bob", "writer", "mark-hidden");
+  const others: number[] = [];
+  for (let index = 0; index < PAGE_SIZE + 5; index++) others.push(await writer.post(`between others ${index}`, ["alice/human"]));
+  const before = await readSeq("mark-hidden");
+  assert.ok(before < unread, "the room message is unread");
+  await scene(world, "operator", "#/rooms", async ({ page }) => {
+    // Nothing of the room is read without the switch (that page is held, then aborted); the older switched page is held.
+    const held = await holding(page, "/api/v1/history", false, (body) => { const request = JSON.parse(body) as HistoryBody; return !request.othersDirect || typeof request.before === "number"; });
+    await page.evaluate(() => { location.hash = "#/room/mark-hidden"; });
+    await switchByMenu(page);
+    await message(page, others.at(-1)!).waitFor();
+    assert.equal(await message(page, unread).count(), 0, "the room message is not loaded");
+    same(await displayEveryRow(page), before, "every loaded row displayed: nothing counts as displayed past the mark");
+    same(marksIn("mark-hidden"), [], "no read mark");
+    const marked = page.waitForResponse((response) => response.url().endsWith("/api/v1/read-mark"));
+    await held.release();
+    await message(page, unread).waitFor();
+    same(await displayEveryRow(page), unread, "once the room message was displayed, the mark is it, not a row marked \"not addressed to you\"");
+    same(JSON.parse((await marked).request().postData() ?? "{}").seq, unread, "the mark sent");
+    same(marksIn("mark-hidden"), [unread], "the service recorded that one mark");
+  });
+});
+
+test("P6 with the switch: rows of both kinds displayed: the mark is the highest row that is not marked \"not addressed to you\"", async () => {
+  await world.join("operator", "mark-mixed");
+  await world.join("alice", "mark-mixed");
+  await world.join("bob", "mark-mixed");
+  const first = await world.say("alice", "mark-mixed", "a room message");
+  await world.say("alice", "mark-mixed", "between others", ["bob/human"]);
+  const second = await world.say("bob", "mark-mixed", "another room message");
+  const top = await world.say("bob", "mark-mixed", "between others again", ["alice/human"]);
+  assert.ok(await readSeq("mark-mixed") < first, "all unread");
+  await scene(world, "operator", "#/rooms", async ({ page }) => {
+    const unswitched = await holding(page, "/api/v1/history", false, (body) => !(JSON.parse(body) as HistoryBody).othersDirect);
+    await page.evaluate(() => { location.hash = "#/room/mark-mixed"; });
+    const marked = page.waitForResponse((response) => response.url().endsWith("/api/v1/read-mark"));
+    await switchByMenu(page);
+    await message(page, top).waitFor();
+    same(await timeline(page).getAttribute("data-displayed-through"), String(second), "displayed through the highest unmarked row");
+    same(JSON.parse((await marked).request().postData() ?? "{}").seq, second, "the mark sent");
+    same(marksIn("mark-mixed"), [second], "the service recorded the mark at the highest unmarked row");
+    await unswitched.release();
+  });
+});
+
+test("a cold direct link of an administrator whose room list cannot be read: the list's failure with a paced Retry in the main area, nothing of the room", async () => {
+  await world.join("alice", "cold-link");
+  const seq = await world.say("alice", "cold-link", "a room message");
+  let failing = true;
+  const prepare = async (page: Page): Promise<void> => {
+    await page.route("**/api/v1/rooms", (route) => failing
+      ? route.fulfill({ status: 503, contentType: "application/json", headers: { "Retry-After": "5" }, body: JSON.stringify({ code: "unavailable", message: "service unavailable", reason: null }) })
+      : route.continue());
+  };
+  await scene(world, "operator", "#/room/cold-link", async ({ page }) => {
+    const alert = main(page).getByRole("alert").filter({ hasText: "The room list could not be read" });
+    await alert.waitFor();
+    await alert.getByRole("button", { name: "Retry in 5 s" }).waitFor();
+    same([await timeline(page).count(), await roster(page).count(), await banner(page).count()], [0, 0, 0], "nothing of the room");
+    // The socket's opening read the list again during the pause: that read, due meanwhile, is sent at the deadline.
+    failing = false;
+    await world.advance(5_000);
+    await message(page, seq).waitFor();
+    assert.equal(await alert.count(), 0, "the failure gone");
+    same(await bannerReads(page), [OTHERS_OFF, false, true], "the room of others with its banner");
+    await page.unroute("**/api/v1/rooms");
+  }, { prepare });
 });

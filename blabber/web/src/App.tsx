@@ -2,7 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore
 import { Api } from "./api.ts";
 import { Connect } from "./Connect.tsx";
 import { connectionTone, Masthead, SignedOutMasthead, UiIcon, type ConnectionView } from "./Masthead.tsx";
-import { RoomList } from "./RoomList.tsx";
+import { RoomList, RoomsFailure } from "./RoomList.tsx";
 import { Composer, ComposerReplaced } from "./Composer.tsx";
 import { JoinDialog, JoinForm } from "./JoinDialog.tsx";
 import { EMPTY_ROOM } from "./participation.ts";
@@ -15,7 +15,7 @@ import { isAccountHash, parseRoute, ROOMS_HASH, roomHash, type Route } from "./r
 import type { LiveRuntime, SocketLike } from "./live.ts";
 import { broadcastNotices, type IdentityNotices } from "./notices.ts";
 import { LIVE_PATH } from "./wire.ts";
-import { outlookLine, pageTitle, sendRefusalWords } from "./words.ts";
+import { outlookLine, pageTitle, personHandle, sendRefusalWords } from "./words.ts";
 import { Presence } from "@ponygirls/blabber-api/blabber/api/Presence.js";
 import { Shell, SHELL_TIMING, type ShellState } from "./shell.ts";
 import { WORKSPACE_TIMING, type Clock, type Workspace } from "./workspace.ts";
@@ -204,13 +204,14 @@ function SignedIn({ workspace, previous, route, replace, now }: { workspace: Wor
   const join = (id: string, about: string, topic: string | null) => workspace.join(id, about, topic);
   // An administrator's "All rooms" (1k): one state of the page, never stored.
   const [allRooms, setAllRooms] = useState(false);
-  // The dialog of one moderation act, frozen at its opening (room, participant). It belongs to the room it was opened in
-  // and to the actor (this workspace); it ends when the page shows another room and when the room leaves the page (its
-  // acts end, P1). Whether the actor may act is the server's to decide when the act is sent: a refusal stays shown in it.
-  const [moderating, setModerating] = useState<{ act: ModerationAct; instance: number; losses: number } | null>(null);
-  const openAct = (act: ModerationAct) => setModerating({ act, instance: ++instances.current, losses: snapshot.participation.losses.get(act.room) ?? 0 });
-  const actEnded = moderating !== null && (moderating.act.room !== room || (snapshot.participation.losses.get(moderating.act.room) ?? 0) !== moderating.losses);
-  useEffect(() => { if (actEnded) setModerating(null); }, [actEnded]);
+  // The dialog of one moderation act, frozen at its opening (room, participant). It is open only while the control that
+  // opened it would be offered now, for the same thing, by what the page renders now (`offers`, from the data that renders
+  // the opener); once closed it never comes back by itself. An act already sent is not cancelled by that (P1): its request
+  // completes, and the next roster or list read shows its result. Whether the actor may act is the server's to decide
+  // when the act is sent: a refusal stays shown in it.
+  const [moderating, setModerating] = useState<{ act: ModerationAct; instance: number } | null>(null);
+  const openAct = (act: ModerationAct) => setModerating({ act, instance: ++instances.current });
+  let offers: (act: ModerationAct) => boolean = () => false;
   const runAct = (act: ModerationAct) => act.kind === "remove" ? workspace.detach(act.room, act.handle) : workspace.archive(act.room, act.kind === "archive");
   // Whether the account is a member of a room, as the last list that named it said: an administrator's page waits for
   // it before it shows a room, so that a room of others is never shown without its banner (rule 9.22.4).
@@ -249,10 +250,19 @@ function SignedIn({ workspace, previous, route, replace, now }: { workspace: Wor
             setText: (text) => workspace.setDraft(id, text), add: (handle) => workspace.addRecipient(id, handle), remove: (handle) => workspace.removeRecipient(id, handle),
             unlink: () => workspace.unlinkReply(id), cancelReply: () => workspace.cancelReply(id), chooseRoom: () => workspace.chooseRoom(id), send: () => workspace.send(id),
           }} />;
-    // The roster offers Remove for the account's own participants, and for any participant to an administrator (9.7).
-    const remove = (participant: Participant) => participant.owner === identity.userId || identity.admin
-      ? () => openAct({ kind: "remove", room: id, handle: participant.handle, agent: participant.kind === ParticipantKind.Agent })
+    // The roster offers Remove on an active participant: the account's own, and any to an administrator (9.7); never the
+    // person, who leaves by "Leave room".
+    const removable = (participant: Participant) => participant.presence !== Presence.Left && participant.handle !== personHandle(identity.userId)
+      && (participant.owner === identity.userId || identity.admin);
+    const remove = (participant: Participant) => removable(participant)
+      ? () => openAct({ kind: "remove", room: id, handle: participant.handle, agent: participant.kind === ParticipantKind.Agent, session: participant.agent?.sessionId ?? null })
       : null;
+    // Remove: the same participant (handle, kind, an agent's session) active on a row that offers it; Archive and
+    // Unarchive: an administrator's page of a room whose archived state is the one the act changes.
+    offers = (act) => act.room === id && view.access === "readable" && (act.kind === "remove"
+      ? participants.some((participant) => removable(participant) && participant.handle === act.handle
+        && (participant.kind === ParticipantKind.Agent) === act.agent && (participant.agent?.sessionId ?? null) === act.session)
+      : identity.admin && archived === (act.kind === "unarchive"));
     const admin: AdminView | null = identity.admin ? {
       member: member === true, switchOn: snapshot.othersDirect, toggle: () => workspace.setOthersDirect(!snapshot.othersDirect),
       refused: snapshot.switchRefused, dismissRefused: () => workspace.dismissSwitchRefusal(),
@@ -271,6 +281,9 @@ function SignedIn({ workspace, previous, route, replace, now }: { workspace: Wor
         remove={remove} admin={admin} />
     </main>;
   } else if (shown.name === "connect") page = <Connect account={identity.userId} origin={location.origin} notice={update} />;
+  // An administrator's room whose membership no list has told yet: the list's failure, with its Retry, while it fails.
+  else if (shown.name === "room" && identity.admin && member === null && snapshot.rooms.error !== null) page = <main className="bb-room-main" id="main" tabIndex={-1}>
+    <div className="room-notice">{update}<RoomsFailure error={snapshot.rooms.error} rowsFrom={null} now={now} retry={() => workspace.retryRooms()} /></div></main>;
   else if (shown.name === "room") page = <main className="bb-room-main" id="main" aria-busy="true">{update}</main>;
   else {
     const notice = previous === null ? null : <div className="notice" role="status"><UiIcon name="info" /><div className="grow">
@@ -279,13 +292,15 @@ function SignedIn({ workspace, previous, route, replace, now }: { workspace: Wor
       join={<JoinForm limits={identity.limits} offline={offline} join={join} opened={(id) => { location.hash = roomHash(id); }} now={now} />} openJoin={openJoin}
       all={identity.admin ? { shown: allRooms, show: setAllRooms } : null} />;
   }
+  const actOpen = moderating !== null && offers(moderating.act);
+  useEffect(() => { if (moderating !== null && !actOpen) setModerating(null); }, [moderating, actOpen]);
   return <>
     <a className="skip-link" href="#/" onClick={(event) => { event.preventDefault(); document.getElementById("main")?.focus(); }}>Skip to content</a>
     <Masthead identity={identity} rooms={snapshot.rooms.value} current={room} connection={connection} now={now} />
     {page}
     {joining !== null && !dialogLost && <JoinDialog key={joining.instance} room={joining.room} limits={identity.limits} join={join} now={now}
       close={() => { const instance = joining.instance; setJoining((current) => current !== null && current.instance === instance ? null : current); }} />}
-    {moderating !== null && !actEnded && <ModerationDialog key={`act:${moderating.instance}`} act={moderating.act} run={runAct} now={now}
+    {moderating !== null && actOpen && <ModerationDialog key={`act:${moderating.instance}`} act={moderating.act} run={runAct} now={now}
       close={() => { const instance = moderating.instance; setModerating((current) => current !== null && current.instance === instance ? null : current); }} />}
     {/* A new node at every reduction of authority: the shared module has no unmount of its own; it ends the area of an
         outlet that left the document (its reads aborted, nothing it rendered kept) and mounts a new one afresh. */}

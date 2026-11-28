@@ -76,7 +76,7 @@ function RowMenu({ handle, message, remove }: { handle: string; message: (() => 
     <button type="button" ref={overlay.trigger} className="btn btn-ghost btn-sm btn-icon" aria-label={`Actions for ${handle}`} aria-haspopup="menu" aria-expanded={overlay.open} onClick={overlay.toggle}><UiIcon name="more" /></button>
     {overlay.open && <div className="menu" role="menu" aria-label={`Actions for ${handle}`} ref={menu} onKeyDown={menuKeys}>
       {message !== null && <button type="button" className="menu-item" role="menuitem" tabIndex={-1} onClick={() => { overlay.close(false); message(); }}><UiIcon name="mail" />Message directly</button>}
-      {remove !== null && <button type="button" className="menu-item is-danger" role="menuitem" tabIndex={-1} onClick={() => { overlay.close(false); remove(); }}><UiIcon name="trash" />Remove…</button>}
+      {remove !== null && <button type="button" className="menu-item is-danger" role="menuitem" tabIndex={-1} onClick={() => { overlay.close(true); remove(); }}><UiIcon name="trash" />Remove…</button>}
     </div>}
   </div>;
 }
@@ -90,8 +90,6 @@ function Row({ participant, account, open, toggle, message, remove }: { particip
   const status = participant.presence === Presence.Online ? "status-ok" : left ? "status-idle status-left" : "status-idle";
   const held = participant.activity === Activity.IdleHeld;
   const direct = message === null || left || you ? null : () => message(participant.handle);
-  // The person's own handle leaves by "Leave room"; a participant that left is not offered for removal.
-  const removing = left || you ? null : remove;
   return <li className={open ? "roster-row is-open" : "roster-row"}>
     <div className="r-main">
       <div className="r-line1">
@@ -108,13 +106,13 @@ function Row({ participant, account, open, toggle, message, remove }: { particip
       </div>
       {participant.about !== "" && <div className="r-about">{participant.about}</div>}
     </div>
-    {(agent || direct !== null || removing !== null) && <div className="r-actions">{agent && <div className="anchor">
+    {(agent || direct !== null || remove !== null) && <div className="r-actions">{agent && <div className="anchor">
       <button type="button" ref={trigger} className="btn btn-ghost btn-sm" aria-haspopup="dialog" aria-expanded={open} onClick={() => toggle(trigger.current)}>
         <UiIcon name="info" small /><span className="sr-only">Identification of {participant.handle}</span>
       </button>
-      {open && trigger.current !== null && <Identification participant={participant} anchor={trigger.current} close={() => { toggle(null); trigger.current?.focus(); }} message={direct} remove={removing} />}
+      {open && trigger.current !== null && <Identification participant={participant} anchor={trigger.current} close={() => { toggle(null); trigger.current?.focus(); }} message={direct} remove={remove} />}
     </div>}
-    {(direct !== null || removing !== null) && <RowMenu handle={participant.handle} message={direct} remove={removing} />}</div>}
+    {(direct !== null || remove !== null) && <RowMenu handle={participant.handle} message={direct} remove={remove} />}</div>}
   </li>;
 }
 
@@ -128,7 +126,8 @@ export interface RosterProps {
   close(): void;
   /** "Message directly": adds the handle to the composer's recipients; `null` while the person may not post. */
   message: ((handle: string) => void) | null;
-  /** "Remove…" of a participant (7d): what opens its dialog, or `null` where the person is offered none. */
+  /** "Remove…" of a participant (7d): what opens its dialog, or `null` where the person is offered none (one that left,
+   * the person, another account's participant to an account that is no administrator). */
   remove(participant: Participant): (() => void) | null;
 }
 

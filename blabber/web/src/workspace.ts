@@ -799,7 +799,8 @@ export class Workspace {
         }
         // An opened member room that waited for the list (while the role awaits its confirmation) is read now.
         const opened = this.current === null ? undefined : this.data.get(this.current);
-        if (opened !== undefined && opened.access === "readable" && opened.timeline.cursor === null && !opened.timeline.loading && this.mayReadTimeline(opened.id)) this.loadRoom(opened.id);
+        if (opened !== undefined && opened.access === "readable" && opened.timeline.cursor === null && !epoch.flights.busy(`timeline:${opened.id}`)
+          && this.mayReadTimeline(opened.id)) this.loadRoom(opened.id);
       } catch (error) {
         if (error instanceof Aborted || this.refusedPage(error)) return;
         this.rooms = { ...this.rooms, loading: false, error: this.failed(error) };
@@ -886,10 +887,11 @@ export class Workspace {
     const data = this.data.get(room);
     if (data === undefined) return;
     const t = data.timeline;
-    if (!this.mayRead(room)) return;
     t.loading = t.cursor === null;
     t.error = null;
     if (t.cursor === null) t.target = this.target === null || room !== this.current ? null : { seq: this.target, found: false };
+    // A room that may be privileged while the role awaits its confirmation waits in its loading state (P11).
+    if (!this.mayRead(room)) return;
     if (this.mayReadTimeline(room)) this.syncTimeline(room);
     this.readRoster(room);
   }

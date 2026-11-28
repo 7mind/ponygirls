@@ -117,6 +117,8 @@ export interface World {
   say(account: string, room: string, body: string, to?: string[], replyTo?: number): Promise<number>;
   /** The administrator archives or reopens the room. */
   archive(room: string, archived: boolean): Promise<void>;
+  /** `account` (an administrator, or refused as the service decides) archives or reopens the room. */
+  archiveAs(account: string, room: string, archived: boolean): Promise<void>;
   agent(account: string, nick: string, room: string, options?: { accept?: Accept; about?: string; harness?: string }): Promise<Agent>;
   /** Moves the service's clock and the clock of every open page by `ms`, in steps, each followed by `quiet`. */
   advance(ms: number): Promise<void>;
@@ -579,9 +581,10 @@ export async function openWorldWith(othersDirect: OthersDirectPolicy): Promise<W
       const cookie = person(accountId);
       return (await service.personClient(() => cookie, actorOf(accountId)).say(new SayRequest(room, to, text, replyTo, `r${++requestIds}`), signal())).seq;
     },
-    async archive(room, archived) {
-      const cookie = person("operator");
-      await service.personClient(() => cookie, actorOf("operator")).archive(new ArchiveRequest(room, archived), signal());
+    async archive(room, archived) { await world.archiveAs("operator", room, archived); },
+    async archiveAs(accountId, room, archived) {
+      const cookie = person(accountId);
+      await service.personClient(() => cookie, actorOf(accountId)).archive(new ArchiveRequest(room, archived), signal());
     },
     async agent(accountId, nick, room, options = {}) {
       const client = service.sessionClient(token(accountId));
