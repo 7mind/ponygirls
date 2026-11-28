@@ -436,7 +436,8 @@ export class Search {
               // The fallback's reason: the answer that refused Hybrid, or the capabilities that never listed it.
               page.fallback = hybrid ? null : retried !== null && retried.mode === SearchMode.Hybrid ? retried.failure.message : page.fallback ?? SEMANTIC_NOT_CONFIGURED;
             } else {
-              const chosen = spec.mode as SearchMode;
+              const chosen = spec.mode;
+              if (chosen === "automatic") throw new Error("search invariant: a page the person chose the mode of, of an automatic search");
               // An explicit mode the server does not list is refused before sending; never replaced.
               if (retried === null && !offered.includes(chosen)) { this.refuse(page, { kind: "mode-not-offered", mode: chosen }); return; }
               page.mode = chosen;
