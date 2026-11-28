@@ -1,6 +1,6 @@
 package manure
 
-import cats.effect.{Deferred,IO}
+import cats.effect.{IO,Resource}
 import cats.effect.std.Semaphore
 import cats.effect.unsafe.implicits.global
 import cats.syntax.all.*
@@ -14,7 +14,7 @@ import java.util.UUID
 import java.lang.reflect.{InvocationHandler,InvocationTargetException,Method as JavaMethod,Proxy}
 import java.sql.{Connection,Driver,DriverManager,Statement}
 import java.util.Properties
-import java.util.concurrent.ConcurrentLinkedQueue
+import java.util.concurrent.{CompletableFuture,ConcurrentLinkedQueue,CountDownLatch}
 import java.util.concurrent.atomic.{AtomicInteger,AtomicReference}
 import munit.FunSuite
 import scala.concurrent.duration.*
@@ -74,15 +74,23 @@ final class AccountHttpCharacterisationSuite extends FunSuite:
     assertEquals(r.status.code,200)
     value(setCookies(r).head)
   }
-  private def failure(code: String): String = AccountJson.failure(code).noSpaces
-  /** Status and body; the body of a refusal never carries a secret, so it may be printed. */
+  /** Manure's failure bodies as the protocol writes them, literally. */
+  private val Refusals: Map[String,String] = Map(
+    "invalid" -> """{"error":{"code":"invalid","message":"invalid"}}""",
+    "unauthorized" -> """{"error":{"code":"unauthorized","message":"unauthorized"}}""",
+    "forbidden" -> """{"error":{"code":"forbidden","message":"forbidden"}}""",
+    "not-found" -> """{"error":{"code":"not-found","message":"not found"}}""",
+    "rate-limited" -> """{"error":{"code":"rate-limited","message":"rate limited"}}""",
+    "unavailable" -> """{"error":{"code":"unavailable","message":"unavailable"}}""")
+  private def failure(code: String): String = Refusals(code)
+  /** Status, body and response; assertions on them report fixed messages, never the body or a header value. */
   private def answer(h: Http,r: Request[IO]): IO[(Int,String,Response[IO])] = h.app.run(r).flatMap(res => res.as[String].map(body => (res.status.code,body,res)))
-  /** The security headers of every account response, without the entity's length and the cookie. */
-  private def securityHeaders(r: Response[IO]): Set[(String,String)] =
-    r.headers.headers.filterNot(h => Set("Content-Length","Set-Cookie").contains(h.name.toString)).map(h => h.name.toString -> h.value).toSet
-  private val AccountHeaders: Set[(String,String)] = Set("Content-Type" -> "application/json","Origin-Agent-Cluster" -> "?1",
+  /** The headers of an account response other than the entity's length and the cookie, each occurrence counted. */
+  private def securityHeaders(r: Response[IO]): Vector[(String,String)] =
+    r.headers.headers.filterNot(h => Set("Content-Length","Set-Cookie").contains(h.name.toString)).map(h => h.name.toString -> h.value).toVector.sorted
+  private val AccountHeaders: Vector[(String,String)] = Vector("Content-Type" -> "application/json","Origin-Agent-Cluster" -> "?1",
     "Cross-Origin-Opener-Policy" -> "same-origin","Cross-Origin-Resource-Policy" -> "same-origin","X-Content-Type-Options" -> "nosniff",
-    "Cache-Control" -> "no-store","Referrer-Policy" -> "no-referrer")
+    "Cache-Control" -> "no-store","Referrer-Policy" -> "no-referrer").sorted
   private def ownerFile(f: BackendFixture): Path = f.config.users.find(_.id == f.identity.userId).get.passwordHashFile.get
   private def digestFile(f: BackendFixture,user: String): Path = f.config.users.find(_.id == user).get.tokens.head.hashFile
   private def imperative(f: BackendFixture): Config => Config =
@@ -91,51 +99,92 @@ final class AccountHttpCharacterisationSuite extends FunSuite:
     c => c.copy(users=c.users.map(u => if u.id == "loginonly" then u.copy(admin=true) else u),
       accounts=Some(AccountsConfig(true,Some(key),AccountSignupConfig(true,false,100),AccountsConfig.defaultEnrollment,"Manure (127.0.0.1)",Vector.empty)))
 
-  /** Metadata whose `nth` transaction after `arm` waits at its entry — before its connection and the metadata lock — until
-    * released; no clock is involved. */
-  private final class Gate(f: BackendFixture):
-    private val armed = new AtomicReference[Option[(Int,Deferred[IO,Unit],Deferred[IO,Unit])]](None)
+  /** Metadata whose `nth` transaction after `arm` waits at its entry, before its connection, the root lease and the
+    * metadata lock, until released. Every metadata transaction runs inside the root lease, an in-process monitor, so this
+    * is the only point at which another transaction can commit while one waits; no clock is involved. */
+  private final class EntryGate(f: BackendFixture):
+    private val armed = new AtomicReference[Option[(Int,CompletableFuture[Unit],CountDownLatch)]](None)
     private val seen = new AtomicInteger
-    /** Arrival and release of the `nth` transaction from now. */
-    def arm(nth: Int): IO[(Deferred[IO,Unit],Deferred[IO,Unit])] = for
-      arrived <- Deferred[IO,Unit]
-      release <- Deferred[IO,Unit]
-      _ <- IO { seen.set(0); armed.set(Some((nth,arrived,release))) }
-    yield (arrived,release)
+    def arm(nth: Int): (CompletableFuture[Unit],CountDownLatch) =
+      val arrived = new CompletableFuture[Unit]
+      val release = new CountDownLatch(1)
+      seen.set(0)
+      armed.set(Some((nth,arrived,release)))
+      (arrived,release)
     val metadata: Metadata = new Metadata:
-      def transaction[A](body: MetadataTxn => A): IO[A] = IO {
+      def transaction[A](body: MetadataTxn => A): IO[A] = IO.blocking {
         armed.get match
-          case Some((nth,arrived,release)) if seen.incrementAndGet() == nth => armed.set(None); Some((arrived,release))
-          case _ => None
-      }.flatMap {
-        case Some((arrived,release)) => arrived.complete(()) *> release.get
-        case None => IO.unit
+          case Some((nth,arrived,release)) if seen.incrementAndGet() == nth =>
+            armed.set(None)
+            arrived.complete(())
+            release.await()
+          case _ => ()
       } *> f.metadata.transaction(body)
-  private def gated(f: BackendFixture,adjust: Config => Config = c => c): IO[(Gate,Http)] = Semaphore[IO](1L).map { exclusion =>
-    val gate = new Gate(f)
-    (gate,http(f,gate.metadata,new Artifacts(gate.metadata,f.payloads,f.config.limits,f.clock,f.auth,f.lease,exclusion,f.faults),adjust))
+  private def entryGated(f: BackendFixture): IO[(EntryGate,Http)] = Semaphore[IO](1L).map { exclusion =>
+    val gate = new EntryGate(f)
+    (gate,http(f,gate.metadata,new Artifacts(gate.metadata,f.payloads,f.config.limits,f.clock,f.auth,f.lease,exclusion,f.faults),c => c))
   }
+  /** `r` running while `body` runs; when `body` ends, also by failure, the lock gate is released and then the request is
+    * cancelled, so that nothing is left waiting. */
+  private def whileRunning[A](h: Http,r: Request[IO],release: CountDownLatch)(body: IO[Response[IO]] => IO[A]): IO[A] =
+    (for
+      outcome <- h.app.run(r).background
+      _ <- Resource.onFinalize(IO(release.countDown()))
+    yield outcome).use(outcome => body(outcome.flatMap(_.embedNever)))
   /** A deadline on a case that waits for a gate; it bounds a defect, never a step that passes. */
   private val Deadline = 30.seconds
 
+  /** What a recorded PostgreSQL connection did, in order. */
+  private enum Recorded:
+    case Sql(text: String)
+    case Committed
   /** Records the SQL text of every statement the PostgreSQL connections it opens prepare or execute (Haystack's
-    * `HttpAccountReadsTest` does the same). */
+    * `HttpAccountReadsTest` does the same) and each commit that succeeded, after which it runs `committed`. An armed lock
+    * gate holds the `nth` acquisition of Manure's metadata lock, on the connection's thread before the lock statement is
+    * prepared, until released; no clock is involved. */
   private final class StatementRecorder extends Driver:
     private val postgres = new org.postgresql.Driver
     val statements = new ConcurrentLinkedQueue[String]
+    val events = new ConcurrentLinkedQueue[Recorded]
+    @volatile var committed: () => Unit = () => ()
+    private val lockArmed = new AtomicReference[Option[(Int,CompletableFuture[Unit],CountDownLatch)]](None)
+    private val acquisitions = new AtomicInteger
+    /** Arrival and release of the `nth` acquisition of the metadata lock from now. */
+    def armLock(nth: Int): (CompletableFuture[Unit],CountDownLatch) =
+      val arrived = new CompletableFuture[Unit]
+      val release = new CountDownLatch(1)
+      acquisitions.set(0)
+      lockArmed.set(Some((nth,arrived,release)))
+      (arrived,release)
+    private def sql(text: String): Unit =
+      statements.add(text)
+      events.add(Recorded.Sql(text))
+    private def acquiring(text: String): Unit = if text.contains(MetadataLock) then lockArmed.get match
+      case Some((nth,arrived,release)) if acquisitions.incrementAndGet() == nth =>
+        lockArmed.set(None)
+        arrived.complete(())
+        release.await()
+      case _ => ()
     private def forwarded(target: AnyRef,method: JavaMethod,args: Array[AnyRef]): AnyRef =
       try method.invoke(target,(if args == null then Array.empty[AnyRef] else args)*) catch case failure: InvocationTargetException => throw failure.getCause
     private def proxy[A](kind: Class[A],handler: InvocationHandler): A = kind.cast(Proxy.newProxyInstance(getClass.getClassLoader,Array[Class[?]](kind),handler))
     private def recorded(statement: Statement): Statement = proxy(classOf[Statement],(_,method,args) => {
       if Set("execute","executeQuery","executeUpdate","executeLargeUpdate","addBatch")(method.getName) && args != null && args.nonEmpty then
         args(0) match
-          case sql: String => statements.add(sql)
+          case text: String => sql(text)
           case _ => ()
       forwarded(statement,method,args)
     })
     private def recorded(connection: Connection): Connection = proxy(classOf[Connection],(_,method,args) => {
-      if Set("prepareStatement","prepareCall")(method.getName) then statements.add(args(0).asInstanceOf[String])
-      forwarded(connection,method,args) match
+      if Set("prepareStatement","prepareCall")(method.getName) then
+        val text = args(0).asInstanceOf[String]
+        sql(text)
+        acquiring(text)
+      val result = forwarded(connection,method,args)
+      if method.getName == "commit" then
+        events.add(Recorded.Committed)
+        committed()
+      result match
         case statement: Statement if method.getName == "createStatement" => recorded(statement)
         case other => other
     })
@@ -146,6 +195,8 @@ final class AccountHttpCharacterisationSuite extends FunSuite:
     def getMinorVersion: Int = postgres.getMinorVersion
     def jdbcCompliant: Boolean = postgres.jdbcCompliant
     def getParentLogger: java.util.logging.Logger = postgres.getParentLogger
+  /** Manure's metadata lock, taken by every metadata transaction. */
+  private val MetadataLock = "pg_advisory_xact_lock(714159263)"
   /** The recorder ahead of the registered PostgreSQL driver for `body`, then unregistered. */
   private def recording[A](body: StatementRecorder => A): A =
     val recorder = new StatementRecorder
@@ -154,6 +205,7 @@ final class AccountHttpCharacterisationSuite extends FunSuite:
     DriverManager.registerDriver(recorder)
     registered.foreach(DriverManager.registerDriver)
     try body(recorder) finally DriverManager.deregisterDriver(recorder)
+  private def recorded(body: (BackendFixture,StatementRecorder) => IO[Unit]): Unit = recording(recorder => run(f => body(f,recorder)))
 
   test("session cookies are set, renewed and cleared with exact strings; account responses carry the security headers") { run { f =>
     val h = app(f)
@@ -180,7 +232,9 @@ final class AccountHttpCharacterisationSuite extends FunSuite:
         assert(setCookies(refused).isEmpty,"a refused account read sets no cookie")
         assertEquals(logout.status.code,200)
         assert(setCookies(logout) == List("manure-dev=" + Cleared),"sign-out clears exactly the session cookie")
-        Vector(signIn,read,issue,revoke,indexing,refused,logout).foreach(response => assertEquals(securityHeaders(response),AccountHeaders))
+        Vector(signIn,read,issue,revoke,indexing,refused,logout).zipWithIndex.foreach { (response,index) =>
+          assert(securityHeaders(response) == AccountHeaders,s"response $index: the headers differ in name, value or number")
+        }
       }
     yield ()
   }}
@@ -237,7 +291,7 @@ final class AccountHttpCharacterisationSuite extends FunSuite:
         ("indexing on GET with a body",h,withCookie(json(request(Method.GET,Root + "/indexing"),"{}"),cookie),400,"invalid"))
       _ <- cases.traverse_ { (name,service,req,status,code) => answer(service,req).map { (actual,body,response) =>
         assert(actual == status && body == failure(code),s"$name: status $actual")
-        assertEquals(headerValues(response,"Retry-After"),Nil,clue(name))
+        assert(headerValues(response,"Retry-After").isEmpty,s"$name: Retry-After was set")
         assert(setCookies(response).isEmpty,s"$name: a cookie was set")
       }}
       fetchSite <- h.app.run(adding(adding(withCookie(request(Method.GET,Root),cookie),"Sec-Fetch-Site","same-origin"),"Sec-Fetch-Site","cross-site"))
@@ -266,7 +320,7 @@ final class AccountHttpCharacterisationSuite extends FunSuite:
         assertEquals(second.status.code,200)
         Vector(third,throttled,logout,imperativeSecond).foreach { (status,body,response) =>
           assert(status == 429 && body == failure("rate-limited"),s"throttled: status $status")
-          assertEquals(headerValues(response,"Retry-After"),Nil)
+          assert(headerValues(response,"Retry-After").isEmpty,"Retry-After was set")
           assert(setCookies(response).isEmpty,"a throttled request set a cookie")
         }
         assertEquals(issued,Vector(200,200))
@@ -301,7 +355,7 @@ final class AccountHttpCharacterisationSuite extends FunSuite:
     yield ()
   }}
 
-  test("account events are written after commit as one MANURE_ACCOUNT_EVENT line each; a wrong password writes none") { run { f =>
+  test("account events are written after their transaction's commit as one MANURE_ACCOUNT_EVENT line each; a wrong password writes none") { recorded { (f,recorder) =>
     val secret = "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ"
     val code = Totp.code(Totp.decodeSecret(secret).get,Totp.stepAt(java.time.Instant.ofEpochSecond(f.clock.now.toLong)))
     val signup = json(request(Method.POST,Root + "/signup",None,Some(Origin)),
@@ -309,13 +363,13 @@ final class AccountHttpCharacterisationSuite extends FunSuite:
     val captured = new java.io.ByteArrayOutputStream()
     val capture = new java.io.PrintStream(captured,true,"UTF-8")
     def lines: Vector[String] = captured.synchronized(captured.toString("UTF-8")).linesIterator.filter(_.startsWith("MANURE_ACCOUNT_EVENT ")).toVector
-    // The event lines written when a transaction's work has finished, before it commits; one entry per transaction.
-    val atCommit = new java.util.concurrent.ConcurrentLinkedQueue[Int]
-    val probed = new Metadata:
-      def transaction[A](body: MetadataTxn => A): IO[A] = f.metadata.transaction { tx => val result = body(tx); atCommit.add(lines.size); result }
-    val h = http(f,probed,f.artifacts,imperative(f))
+    // The event lines written when each JDBC commit has returned.
+    val atCommit = new ConcurrentLinkedQueue[Int]
+    val h = app(f,imperative(f))
     val original = System.out
-    def capturing[A](work: IO[A]): IO[A] = IO(System.setOut(capture)).bracket(_ => work)(_ => IO(System.setOut(original)))
+    def capturing[A](work: IO[A]): IO[A] =
+      IO { recorder.committed = () => { atCommit.add(lines.size); () }; System.setOut(capture) }
+        .bracket(_ => work)(_ => IO { System.setOut(original); recorder.committed = () => () })
     val expected = Vector("""MANURE_ACCOUNT_EVENT {"event":"account.signup","target":"charlie","outcome":"active","clientAddress":"unknown"}""")
     for
       response <- capturing(h.app.run(signup).flatTap(_.body.compile.drain))
@@ -325,9 +379,9 @@ final class AccountHttpCharacterisationSuite extends FunSuite:
       wrong <- capturing(login(h,"charlie","not the password").flatTap(_.body.compile.drain))
       _ <- IO {
         assertEquals((response.status.code,wrong.status.code),(200,401))
-        assert(signupCommits.nonEmpty && signupCommits.forall(_ == 0),"an event line was written before the sign-up committed")
-        assert(atCommit.asScala.forall(_ == 1),"an event line was written during the wrong password's transaction")
+        assert(signupCommits.nonEmpty && signupCommits.forall(_ == 0),"an event line was written before the sign-up's commit returned")
         assert(afterSignup == expected,"the sign-up did not write exactly its one event line")
+        assert(atCommit.asScala.forall(_ == 1),"an event line was written during the wrong password's transaction")
         assert(lines == expected,"a wrong password wrote an event line")
       }
     yield ()
@@ -348,7 +402,7 @@ final class AccountHttpCharacterisationSuite extends FunSuite:
       _ <- IO {
         answers.foreach { (status,body,response) =>
           assert(status == 503 && body == failure("unavailable"),s"unavailable: status $status")
-          assertEquals(headerValues(response,"Retry-After"),Nil)
+          assert(headerValues(response,"Retry-After").isEmpty,"Retry-After was set")
         }
         assertEquals(restored.status.code,200)
       }
@@ -402,8 +456,8 @@ final class AccountHttpCharacterisationSuite extends FunSuite:
       distinct <- whoami(f.token)
       _ <- IO {
         assertEquals((initially,removed,malformed,restored,shared,distinct),(200,401,401,200,401,200))
-        assertEquals(listing.hcursor.downField("tokens").downArray.get[String]("id").toOption,Some("primary"))
-        assertEquals(listing.hcursor.downField("tokens").downArray.get[String]("source").toOption,Some("configured"))
+        assert(listing.hcursor.downField("tokens").downArray.get[String]("id").toOption.contains("primary") &&
+          listing.hcursor.downField("tokens").downArray.get[String]("source").toOption.contains("configured"),"the listing differs")
       }
     yield ()
   }}
@@ -427,7 +481,7 @@ final class AccountHttpCharacterisationSuite extends FunSuite:
 
   test("the metadata transactions each account request takes") { run { f =>
     def count(service: Http,counter: AtomicInteger,r: Request[IO]): IO[(Int,Int)] =
-      IO(counter.set(0)) *> service.app.run(r).flatMap(res => res.body.compile.drain.as((res.status.code,counter.get())))
+      IO(counter.set(0)) *> service.app.run(r).flatMap(res => res.body.compile.drain *> IO((res.status.code,counter.get())))
     val owner = f.identity.userId
     for
       (h,transactions) <- counted(f)
@@ -456,7 +510,7 @@ final class AccountHttpCharacterisationSuite extends FunSuite:
     yield ()
   }}
 
-  test("account-plane sign-out and a replacing sign-in delete the session's content grants in their transaction") { run { f =>
+  test("account-plane sign-out and a replacing sign-in delete the session's content grants in the transaction that ends the session") { recorded { (f,recorder) =>
     val h = app(f)
     def granted(cookie: String): IO[(String,String,String)] = for
       identity <- new Accounts(f.metadata,f.auth).browser(cookie.stripPrefix("manure-dev=")).map(_.get)
@@ -471,50 +525,59 @@ final class AccountHttpCharacterisationSuite extends FunSuite:
     /** Whether the pending one-time grant's row and the redeemed content grant's row exist. */
     def rows(pending: String,grant: String): IO[(Boolean,Boolean)] = f.metadata.transaction(tx =>
       (tx.oneTime(SecretCodec.sha256(pending)).nonEmpty,tx.content(SecretCodec.sha256(grant)).nonEmpty))
+    /** Whether one committed transaction of `work` deleted a session and both kinds of grant rows. */
+    def together[A](work: IO[A]): IO[(A,Boolean)] = IO(recorder.events.clear()) *> work.flatMap { result => IO {
+      val transactions = recorder.events.asScala.toVector.foldLeft(Vector(Vector.empty[String])) {
+        case (done,Recorded.Committed) => done :+ Vector.empty
+        case (done,Recorded.Sql(text)) => done.init :+ (done.last :+ text)
+      }.init
+      (result,transactions.exists(statements => Vector("DELETE FROM ponygirls_account_sessions","DELETE FROM manure.one_time_grants",
+        "DELETE FROM manure.content_grants").forall(deletion => statements.exists(_.startsWith(deletion)))))
+    }}
     for
       first <- signedIn(h)
       (firstId,firstPending,firstGrant) <- granted(first)
       beforeReplacement <- rows(firstPending,firstGrant)
-      replacing <- login(h,cookie=Some(first))
+      (replacing,replacedTogether) <- together(login(h,cookie=Some(first)).flatTap(_.body.compile.drain))
       second = value(setCookies(replacing).head)
       (secondId,secondPending,secondGrant) <- granted(second)
       afterReplacement <- (usable(firstId,firstGrant),usable(secondId,secondGrant)).tupled
       firstRows <- rows(firstPending,firstGrant)
-      logout <- h.app.run(actor(withCookie(json(request(Method.POST,Root + "/logout",None,Some(Origin)),"{}"),second),f.identity.userId))
+      (logout,logoutTogether) <- together(h.app.run(actor(withCookie(json(request(Method.POST,Root + "/logout",None,Some(Origin)),"{}"),second),
+        f.identity.userId)).flatTap(_.body.compile.drain))
       afterLogout <- usable(secondId,secondGrant)
       secondRows <- rows(secondPending,secondGrant)
       _ <- IO {
         assertEquals(beforeReplacement,(true,true))
-        assertEquals(afterReplacement,(false,true))
-        assertEquals(firstRows,(false,false))
-        assertEquals((logout.status.code,afterLogout,secondRows),(200,false,(false,false)))
+        assertEquals((afterReplacement,firstRows,replacedTogether),((false,true),(false,false),true))
+        assertEquals((logout.status.code,afterLogout,secondRows,logoutTogether),(200,false,(false,false),true))
       }
     yield ()
   }}
 
-  test("a password hash rotated while a request waits at the metadata lock decides that request; a waiting request does not undo a later rotation") { run { f =>
+  test("a password hash rotated while a request waits at the metadata lock decides it; one waiting to start does not undo a later rotation") { recorded { (f,recorder) =>
     val file = ownerFile(f)
     def rotate(password: String): IO[Unit] = IO.blocking(Files.writeString(file,Password.hash(password.toCharArray) + "\n")).void
     (for
-      (gate,h) <- gated(f)
+      (gate,h) <- entryGated(f)
       original <- IO.blocking(Files.readString(file))
       before <- signedIn(h)
-      // An account read with the old session waits; the hash is rotated; nothing else runs before it continues.
-      (arrived,release) <- gate.arm(1)
-      stale <- h.app.run(withCookie(request(Method.GET,Root),before)).start
-      _ <- arrived.get
-      _ <- rotate("second password")
-      _ <- release.complete(())
-      staleRead <- stale.joinWithNever
-      // A configured bearer's request waits; the hash is rotated again and a sign-in with the new password commits first.
-      (bearerArrived,bearerRelease) <- gate.arm(1)
-      waiting <- h.app.run(command(wire.Command.Whoami(),Some(f.token))).start
-      _ <- bearerArrived.get
-      _ <- rotate("third password")
-      fresh <- login(h,"owner","third password")
+      // An account read with the old session waits at the acquisition of the metadata lock; the hash is rotated.
+      (arrived,release) <- IO(recorder.armLock(1))
+      staleRead <- whileRunning(h,withCookie(request(Method.GET,Root),before),release) { response =>
+        IO.fromCompletableFuture(IO(arrived)) *> rotate("second password") *> IO(release.countDown()) *> response
+      }
+      // A configured bearer's request waits at its transaction's entry (inside it, the root lease would hold every other
+      // transaction); the hash is rotated again and a sign-in with the new password commits first.
+      (bearerArrived,bearerRelease) <- IO(gate.arm(1))
+      (whoami,fresh) <- whileRunning(h,command(wire.Command.Whoami(),Some(f.token)),bearerRelease) { response => for
+        _ <- IO.fromCompletableFuture(IO(bearerArrived))
+        _ <- rotate("third password")
+        fresh <- login(h,"owner","third password")
+        _ <- IO(bearerRelease.countDown())
+        whoami <- response
+      yield (whoami,fresh) }
       freshCookie = value(setCookies(fresh).head)
-      _ <- bearerRelease.complete(())
-      whoami <- waiting.joinWithNever
       afterWaiting <- h.app.run(withCookie(request(Method.GET,Root),freshCookie))
       replay <- h.app.run(withCookie(request(Method.GET,Root),before))
       _ <- IO.blocking(Files.writeString(file,original))
@@ -525,18 +588,19 @@ final class AccountHttpCharacterisationSuite extends FunSuite:
     yield ()).timeout(Deadline)
   }}
 
-  test("a declared password rotated between an indexing request's cookie lookup and its transaction refuses it without effect") { run { f =>
+  test("a declared password rotated between an indexing request's cookie lookup and its transaction refuses it without effect") { recorded { (f,recorder) =>
+    val h = app(f)
     val file = ownerFile(f)
     (for
-      (gate,h) <- gated(f)
       original <- IO.blocking(Files.readString(file))
       cookie <- signedIn(h)
-      (arrived,release) <- gate.arm(2)
-      running <- h.app.run(actor(withCookie(json(request(Method.POST,Root + "/indexing",None,Some(Origin)),"""{"choice":"disabled"}"""),cookie),f.identity.userId)).start
-      _ <- arrived.get
-      _ <- IO.blocking(Files.writeString(file,Password.hash("replacement password".toCharArray) + "\n"))
-      _ <- release.complete(())
-      response <- running.joinWithNever
+      // The lookup's transaction takes the metadata lock first; the indexing transaction waits at its acquisition.
+      (arrived,release) <- IO(recorder.armLock(2))
+      response <- whileRunning(h,actor(withCookie(json(request(Method.POST,Root + "/indexing",None,Some(Origin)),"""{"choice":"disabled"}"""),cookie),
+          f.identity.userId),release) { response =>
+        IO.fromCompletableFuture(IO(arrived)) *> IO.blocking(Files.writeString(file,Password.hash("replacement password".toCharArray) + "\n")) *>
+          IO(release.countDown()) *> response
+      }
       (status,body) <- response.as[String].map(text => (response.status.code,text))
       _ <- IO.blocking(Files.writeString(file,original))
       preference <- f.metadata.transaction(_.accounts.indexingPreferences(f.config.indexingPolicy).get(f.identity.userId))
@@ -567,13 +631,17 @@ final class AccountHttpCharacterisationSuite extends FunSuite:
     yield ()
   }}
 
-  test("the statements each account request sends to the database") {
+  /** Counted, after each response body was drained, with imperative accounts off: a declared sign-in, the account read, a
+    * token issued and revoked, `Whoami` with the configured bearer and with the session cookie, the indexing read and
+    * choice, the sign-out; with imperative accounts on: a declared sign-in through the dispatch, the profile, the account
+    * read. Other routes are not counted here. */
+  test("the statements these account requests send to the database: sign-in, account read, token issue and revoke, Whoami, indexing read and choice, sign-out, profile") {
     recording { recorder => run { f =>
-      val off = app(f)
+      val off = app(f,_.copy(indexingPolicy=IndexingPolicy(true,true,true)))
       val on = app(f,imperative(f))
       val owner = f.identity.userId
       def count(service: Http,r: Request[IO]): IO[(Int,Int)] =
-        IO(recorder.statements.clear()) *> service.app.run(r).flatMap(res => res.body.compile.drain.as((res.status.code,recorder.statements.size)))
+        IO(recorder.statements.clear()) *> service.app.run(r).flatMap(res => res.body.compile.drain *> IO((res.status.code,recorder.statements.size)))
       val signIn = json(request(Method.POST,Root + "/login",None,Some(Origin)),"""{"login":"owner","password":"fixture-password"}""")
       for
         _ <- signedIn(off)
@@ -587,15 +655,31 @@ final class AccountHttpCharacterisationSuite extends FunSuite:
         whoamiBearer <- count(off,command(wire.Command.Whoami(),Some(f.token)))
         whoamiCookie <- count(off,withCookie(command(wire.Command.Whoami(),None),cookie))
         indexing <- count(off,withCookie(request(Method.GET,Root + "/indexing"),cookie))
+        indexingSet <- count(off,actor(withCookie(json(request(Method.POST,Root + "/indexing",None,Some(Origin)),"""{"choice":"disabled"}"""),cookie),owner))
         logout <- count(off,actor(withCookie(json(request(Method.POST,Root + "/logout",None,Some(Origin)),"{}"),cookie),owner))
         onDeclaredLogin <- count(on,signIn)
         onCookie <- signedIn(on)
         profile <- count(on,withCookie(request(Method.GET,Root + "/profile"),onCookie))
         onRead <- count(on,withCookie(request(Method.GET,Root),onCookie))
         _ <- IO {
-          assertEquals((Vector(declaredLogin,read,issue,revoke,whoamiBearer,whoamiCookie,indexing,logout),Vector(onDeclaredLogin,profile,onRead)),
-            (Vector((200,7),(200,7),(200,17),(200,20),(200,10),(200,12),(200,13),(200,20)),Vector((200,7),(200,12),(200,7))))
+          assertEquals((Vector(declaredLogin,read,issue,revoke,whoamiBearer,whoamiCookie,indexing,indexingSet,logout),Vector(onDeclaredLogin,profile,onRead)),
+            (Vector((200,7),(200,7),(200,17),(200,20),(200,10),(200,12),(200,13),(200,17),(200,20)),Vector((200,7),(200,12),(200,7))))
         }
       yield ()
     }}
   }
+
+  test("a dispatched imperative sign-in refused by the shared attempt window answers 429 with its Retry-After") { run { f =>
+    val h = app(f,c => imperative(f)(c).copy(loginRatePerMinutePerIp=100))
+    val attempt = json(request(Method.POST,Root + "/login",None,Some(Origin)),"""{"login":"nobody","password":"not the password"}""")
+    for
+      answers <- (1 to 11).toVector.traverse(_ => answer(h,attempt))
+      _ <- IO {
+        assertEquals(answers.map(_._1),Vector.fill(10)(401) :+ 429)
+        val (_,body,response) = answers.last
+        assert(body == failure("rate-limited"),"the refused sign-in's body differs")
+        assert(headerValues(response,"Retry-After") == List("60"),"the refused sign-in's Retry-After differs")
+        assert(setCookies(response).isEmpty,"the refused sign-in set a cookie")
+      }
+    yield ()
+  }}

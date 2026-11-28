@@ -21,7 +21,7 @@ final class PerCheckTokensSuite extends munit.FunSuite {
     DeclaredUserConfig("alice", "human", "Alice", Vector(DeclaredTokenConfig("laptop", dir.resolve("alice.sha").toString)), None, None, true, false),
     DeclaredUserConfig("bob", "agent", "Bob", Vector(DeclaredTokenConfig("worker", dir.resolve("bob.sha").toString)), None, None, false, false))
 
-  directory.test("nothing is read at construction; every check reads the enabled users' files as they are then") { dir =>
+  directory.test("construction succeeds while the digest files do not exist yet; each later check sees the enabled users' files as they are then") { dir =>
     val tokens = ConfiguredTokens.perCheck(users(dir), DigestReader.Bounded)
     assertEquals(tokens.authenticate(Alice), None)
     write(dir, "alice.sha", Secrets.digest(Alice) + "\n")
