@@ -55,7 +55,9 @@ account plane (`POST /api/account/v1/login`), as a browser does, each world from
 sign-ins counts each world apart); it closes the sockets its browsers opened. A socket of it settles through a barrier:
 before the world's first socket opens, every person account gets barrier rooms of its own (ids that sort after every
 case's room, an agent session of the account attached in each), and a probe socket sees the hint of a room created
-after it opened, so every one of those attaches has been offered; each settle commits in an unused barrier room of the
+after it was registered, so every one of those attaches has been offered (each socket of the world is used only once the
+server registered it, which a ping answered shows: the switch comes first, and a commit offered before the registration
+never reaches the socket); each settle commits in an unused barrier room of the
 socket's account and waits for that room's hint, which only the offer of that commit can give, and which comes after
 every hint owed before it (the server offers commits in their order and sends pending rooms by room id, after control
 frames and `rooms`). The barrier rooms' frames never reach the case. A closed socket settles when the server has closed

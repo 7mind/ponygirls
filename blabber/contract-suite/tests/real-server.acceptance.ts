@@ -10,7 +10,10 @@
  *
  * Settled sockets. Before the first socket of a world opens, every person account gets barrier rooms of its own (an
  * agent session of the account attached in each; ids that sort after every room a case names), and one probe socket
- * proves that the server has offered those attaches: it sees the hint of a room created after it opened. Each `settled`
+ * proves that the server has offered those attaches: it sees the hint of a room created after it was registered. A
+ * socket is registered after the server switched protocols, and a commit offered before that never reaches it, so every
+ * socket of the world, the probe included, is registered before it is used: a ping naming no room is answered (its pong
+ * is the world's). Each `settled`
  * then commits in an unused barrier room of the socket's account (an attach with a new topic, a System message) and
  * waits for that room's hint. Nothing else is ever committed in that room after the case's sockets opened, so its hint
  * can only come from the offer of this commit; the server offers commits in their order and sends what a socket owes as
@@ -29,7 +32,7 @@ import type { Identity } from "@ponygirls/blabber-api/blabber/api/Identity.js";
 import type { PersonClient } from "../src/client.ts";
 import { httpPersonClient, httpSessionClient, PLAIN_HTTP_COOKIE } from "../src/http.ts";
 import { PRODUCTION_LIMITS } from "../src/limits.ts";
-import { LIVE_PATH, type LiveClient } from "../src/live.ts";
+import { LIVE_KIND, LIVE_PATH, type LiveClient } from "../src/live.ts";
 import { blabberClientContract, type ContractAccount, type ContractBrowser, type ContractWorld, type PersonAccount, type WorldProfile } from "../src/suite/index.ts";
 import { requestLive, upgradeHeaders, websocketKey, type RawLiveSocket } from "../src/websocket.ts";
 import { Accept } from "@ponygirls/blabber-api/blabber/api/Accept.js";
@@ -130,6 +133,22 @@ class BarrierSocket implements LiveClient {
     return taken;
   }
 
+  /**
+   * Until the server has registered the socket: the switch answers before the socket is registered, and a commit
+   * offered before that never reaches it. A ping (naming no room, so no report) is answered only by a registered socket;
+   * its pong is the world's, what else arrives meanwhile is the case's.
+   */
+  async registered(): Promise<void> {
+    const nonce = unique("registered");
+    this.inner.ping(nonce, Date.now(), undefined);
+    for (;;) {
+      const event = await this.inner.next();
+      if (event.kind === "frame" && event.frame.kind === LIVE_KIND.pong && event.frame.nonce === nonce) return;
+      this.held.push(event);
+      if (event.kind === "closed") return;
+    }
+  }
+
   async settled(): Promise<void> {
     if (this.closed || this.raw.gone || this.held.some((event) => event.kind === "closed")) {
       await this.raw.finished;
@@ -206,6 +225,14 @@ async function open(): Promise<ContractWorld> {
     if (answer.kind === "refused") throw new Error(`the server refused the probe socket: ${answer.status}`);
     const probe = answer.socket;
     try {
+      // Registered first (a ping answered): what is committed before the socket is registered never reaches it.
+      const nonce = unique("probe");
+      probe.connection.ping(nonce, Date.now(), undefined);
+      for (;;) {
+        const event = await probe.connection.next();
+        if (event.kind === "closed") throw new Error(`the probe socket closed with ${event.code}`);
+        if (event.frame.kind === LIVE_KIND.pong && event.frame.nonce === nonce) break;
+      }
       const probed = `${prefix}-probe`;
       await httpSessionClient({ origin, token: TOKEN[account], fetch: fetcher }).attach(attachRequest(probed, `pi:${unique("probe")}`, "probe", Accept.Room, undefined), never);
       for (;;) {
@@ -239,7 +266,10 @@ async function open(): Promise<ContractWorld> {
           const answer = await requestLive(origin, "GET", LIVE_PATH, [["Origin", origin], ...upgradeHeaders(websocketKey()), ...credentials], null);
           if (answer.kind === "refused") throw new Error(`the server refused a browser's live socket: ${answer.status}`);
           sockets.push(answer.socket.connection);
-          return barriers === undefined ? answer.socket.connection : new BarrierSocket(answer.socket, barriers, prefix);
+          if (barriers === undefined) return answer.socket.connection;
+          const socket = new BarrierSocket(answer.socket, barriers, prefix);
+          await socket.registered();
+          return socket;
         },
         changeAccount: async (): Promise<void> => {
           throw new Error("the real server's accounts change through its configuration; no case of this profile asks for it");
