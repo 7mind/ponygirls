@@ -3,19 +3,96 @@
 # blabber/scripts/pilot-server.sh in a temporary directory (loopback, a free port; alice, bob and carol of type human,
 # operator as administrator, ci of type agent; the people with a login and a password), torn down at the end. The suite
 # registers the cases that need no controlled clock, no view of waiting pulls and no head setting, browser sessions
-# included (tests/real-server.acceptance.ts). On demand, not part of the flake check:
+# included (tests/real-server.acceptance.ts). The JVM build on a cluster of the instance's own, on demand:
 #   nix develop .#backend --command bash blabber/contract-suite/tests/run-real.sh
+# Options: --server EXECUTABLE runs that blabber-server (the packaged native one) instead of the JVM build;
+# --owned-database takes the database blabber of the owned PostgreSQL fixture this runs under
+# (nix/tests/with-owned-postgres.py: PONYGIRLS_TEST_DATABASE_BLABBER, checked against the fixture's record, else refused
+# with exit 2 before anything starts) instead of a cluster of the instance's own; --report DIR writes the report there (an
+# absent or empty directory) instead of a new temporary one. The flake check blabber-contract-native uses all three.
 # Waits for the server's own readiness line, not on a timer; on every way out ends the one process it started, by its id
 # (TERM, then KILL after a bounded wait). Fails on any failure, error or skip and on an empty run (scripts/junit-gate.py),
 # and when a process of the instance outlives the teardown (reported, never signalled). Prints paths, never a token.
 set -euo pipefail
 suite=$(cd "$(dirname "$0")/.." && pwd -P)
 repository=$(cd "$suite/../.." && pwd -P)
-: "${POSTGRES_HOME:?run inside nix develop .#backend}"
-for tool in java node python3 nix setsid; do
+refuse() { printf 'run-real.sh: refused: %s\n' "$1" >&2; exit 2; }
+server_executable="" owned_database=false report=""
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --server) [[ $# -ge 2 ]] || refuse "--server needs EXECUTABLE"; server_executable=$2; shift 2 ;;
+    --owned-database) owned_database=true; shift ;;
+    --report) [[ $# -ge 2 ]] || refuse "--report needs DIR"; report=$2; shift 2 ;;
+    *) refuse "unknown argument: $1" ;;
+  esac
+done
+tools=(node python3 setsid)
+[[ -n "$server_executable" ]] || tools+=(java)
+for tool in "${tools[@]}"; do
   command -v "$tool" >/dev/null || { printf 'run-real.sh: %s not found on PATH; run inside nix develop .#backend\n' "$tool" >&2; exit 1; }
 done
+[[ $owned_database == true ]] || : "${POSTGRES_HOME:?run inside nix develop .#backend}"
 pilot="$repository/blabber/scripts/pilot-server.sh"
+pilot_init=()
+if [[ $owned_database == true ]]; then
+  # The binding of blabber/scripts/test-native.sh: the descriptor must name the fixture's own database blabber as the
+  # fixture recorded it, with its password file inside the fixture root, and the fixture's cluster must run. The server
+  # migrates the database it is given, so nothing else is accepted. Prints the URL, the role and the password file.
+  binding_status=0
+  binding=$(python3 - <<'PY'
+import json, os, sys
+from pathlib import Path
+def refuse(reason):
+    print(reason)
+    sys.exit(3)
+value = os.environ.get('PONYGIRLS_OWNED_FIXTURE_ROOT', '')
+root = Path(value)
+try:
+    marker = (root / '.owned-test-only').read_bytes() if value and root.is_absolute() else None
+except OSError:
+    marker = None
+if marker != b'ponygirls-owned-test-v1\n' or root.resolve() != root or not root.name.startswith('ponygirls-owned-pg-'):
+    refuse('not inside the owned PostgreSQL fixture (nix/tests/with-owned-postgres.py)')
+provider = json.loads((root / 'provider.json').read_text())
+if provider['stateDirectory'] != str(root / 'cluster') or 'blabber' not in provider['databases']:
+    refuse('the fixture records no cluster of its own with a database blabber')
+recorded = provider['databases']['blabber']
+port = provider['port']
+expected = {'jdbcUrl': f'jdbc:postgresql://127.0.0.1:{port}/{recorded["name"]}', 'user': recorded['user'],
+            'passwordFile': recorded['passwordFile']}
+descriptor = os.environ.get('PONYGIRLS_TEST_DATABASE_BLABBER', '')
+if not descriptor:
+    refuse('the owned fixture provides no database blabber')
+named = json.loads(descriptor)
+if any(named.get(key) != expected[key] for key in expected):
+    refuse("PONYGIRLS_TEST_DATABASE_BLABBER does not name the fixture's own database blabber")
+if not Path(expected['passwordFile']).resolve(strict=True).is_relative_to(root):
+    refuse('the password file lies outside the fixture root')
+try:
+    pid_file = (root / 'cluster' / 'data' / 'postmaster.pid').read_text().splitlines()
+    os.kill(int(pid_file[0]), 0)
+    live = int(pid_file[3]) == port
+except (OSError, IndexError, ValueError):
+    live = False
+if not live:
+    refuse("the fixture's cluster is not running on its recorded port")
+print(expected['jdbcUrl'])
+print(expected['user'])
+print(expected['passwordFile'])
+PY
+  ) || binding_status=$?
+  if (( binding_status == 3 )); then refuse "$binding"; fi
+  if (( binding_status != 0 )); then refuse "the fixture binding could not be read (exit $binding_status)"; fi
+  mapfile -t database <<<"$binding"
+  pilot_init=(--database-url "${database[0]}" --database-user "${database[1]}" --database-password-file "${database[2]}")
+fi
+pilot_run=()
+[[ -z "$server_executable" ]] || pilot_run=(--server "$server_executable")
+if [[ -n "$report" ]]; then
+  [[ ! -e "$report" || (-d "$report" && -z "$(ls -A "$report")") ]] || refuse "the report directory is not empty: $report"
+  mkdir -p "$report"
+  report=$(cd "$report" && pwd -P)
+fi
 # Seconds for the first start, which may build the server jar.
 start_deadline_s=900
 
@@ -26,11 +103,12 @@ if [[ ! -e "$suite/node_modules/@ponygirls/blabber-api/package.json" ]]; then
     printf 'run-real.sh: %s has no @ponygirls/blabber-api and is not a link to a package build\n' "$suite/node_modules" >&2
     exit 1
   fi
+  command -v nix >/dev/null || { printf 'run-real.sh: nix not found on PATH, and %s has no @ponygirls/blabber-api\n' "$suite/node_modules" >&2; exit 1; }
   package=$(nix build "$repository#ponygirls-pi-extensions" --no-link --print-out-paths)
   ln -sfn "$package/node_modules" "$suite/node_modules"
 fi
 
-report=$(mktemp -d "${TMPDIR:-/tmp}/blabber-suite-real-report.XXXXXX")
+[[ -n "$report" ]] || report=$(mktemp -d "${TMPDIR:-/tmp}/blabber-suite-real-report.XXXXXX")
 work=$(mktemp -d "${TMPDIR:-/tmp}/blabber-suite-real.XXXXXX")
 state="$work/state"
 # Seconds the run may take to end after TERM before it is killed.
@@ -92,7 +170,7 @@ trap 'exit 130' INT
 trap 'exit 143' TERM
 
 port=$(python3 -c 'import socket;s=socket.socket();s.bind(("127.0.0.1",0));print(s.getsockname()[1]);s.close()')
-"$pilot" init "$state" --listen "127.0.0.1:$port" >"$work/init.log"
+"$pilot" init "$state" --listen "127.0.0.1:$port" "${pilot_init[@]}" >"$work/init.log"
 "$pilot" add-user "$state" alice --name "Alice" >>"$work/init.log"
 "$pilot" add-user "$state" bob --name "Bob" >>"$work/init.log"
 "$pilot" add-user "$state" carol --name "Carol" >>"$work/init.log"
@@ -101,7 +179,7 @@ port=$(python3 -c 'import socket;s=socket.socket();s.bind(("127.0.0.1",0));print
 
 # A session of its own, so that the run and its PostgreSQL never get the caller's terminal signals. Without job control
 # the background command is no group leader, so setsid replaces itself with the run: $! is the run's process id.
-setsid "$pilot" run "$state" > >(announce) 2>&1 &
+setsid "$pilot" run "$state" "${pilot_run[@]}" > >(announce) 2>&1 &
 runner=$!
 signal=""
 read -r -t "$start_deadline_s" -u 3 signal || true
@@ -119,7 +197,8 @@ case "$signal" in
     exit 1
     ;;
 esac
-postmaster=$(sed -n '1p' "$state/pgdata/postmaster.pid")
+# A cluster of the instance's own; the owned fixture's is the fixture's to stop.
+[[ $owned_database == true ]] || postmaster=$(sed -n '1p' "$state/pgdata/postmaster.pid")
 
 status=0
 (

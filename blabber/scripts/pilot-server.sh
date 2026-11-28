@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 # A throwaway Blabber server on one host, for tests and trials (named after the pilot, which ran on it; deployment is
-# the Home Manager module, blabber/README.md "Deployment"): an owned PostgreSQL cluster, a configuration and user
-# tokens in one state directory, and the JVM build of blabber-server in the foreground. The real-server legs of the
-# contract suite and of the Pi extension start their instances with it. Run it inside the repository's backend shell:
+# the Home Manager module, blabber/README.md "Deployment"): an owned PostgreSQL cluster (or a database given at init),
+# a configuration and user tokens in one state directory, and blabber-server in the foreground: the JVM build, or an
+# executable given at run (the packaged native one). The real-server legs of the contract suite and of the Pi extension
+# start their instances with it. Run it inside the repository's backend shell:
 #   nix develop .#backend --command blabber/scripts/pilot-server.sh init ~/blabber-pilot
 set -euo pipefail
 tool=pilot-server.sh
@@ -16,26 +17,32 @@ token_chars=43
 usage() {
   cat <<EOF
 Usage: $tool init STATE_DIR [--listen HOST:PORT]
+                [--database-url JDBC_URL --database-user USER --database-password-file PATH]
        $tool add-user STATE_DIR USER_ID [--admin] [--agent] [--name TEXT]
-       $tool run STATE_DIR
+       $tool run STATE_DIR [--server EXECUTABLE]
        $tool --help
 
 init      Creates STATE_DIR (mode 0700) with an owned PostgreSQL cluster (scram password in a 0600 file, loopback
           TCP only, no Unix socket) and a config.json without users, whose one browser origin is http://HOST:PORT
           (a plain-HTTP origin: cookie blabber-dev). HOST:PORT is where the server will listen (default
           $default_listen); HOST is an IPv4 address or a host name. The server starts once a user exists.
+          With the three --database-* options (all or none) there is no cluster: config.json names that existing
+          database (JDBC_URL jdbc:postgresql://HOST:PORT/DATABASE, its role, an absolute password file), which the
+          server migrates; it is not this tool's, and run neither starts nor stops it.
 add-user  Mints a token into STATE_DIR/tokens/USER_ID.token (0600) and adds the user to config.json: of type human,
           a person's account with the login USER_ID and a password of 64 hexadecimal characters minted into
           STATE_DIR/passwords/USER_ID.password (0600, never a token's form; its PBKDF2 hash beside it), or with
           --agent of type agent, a service account that belongs to no person and has no login. --admin makes a
           person an administrator. Prints the paths of the credential files, never a secret. A running server reads
           the users at its next configuration reload (authReloadMs).
-run       Builds the server when its jar is missing or older than its sources, starts the cluster unless it runs,
-          applies the migrations and serves in the foreground. On exit it stops the PostgreSQL process it launched
-          (its own child), and no other: a cluster that ran before, or was restarted meanwhile, keeps running.
+run       Builds the server when its jar is missing or older than its sources (or, with --server, runs that
+          executable of blabber-server instead of the jar), starts the cluster unless it runs, checks the
+          configuration (check-config), applies the migrations and serves in the foreground. On exit it stops the
+          PostgreSQL process it launched (its own child), and no other: a cluster that ran before, or was restarted
+          meanwhile, keeps running.
 
 Needs nothing but the backend shell (nix develop .#backend): POSTGRES_HOME, java, the sbt launcher, python3, flock
-and setsid.
+and setsid. With --database-* no POSTGRES_HOME, with --server no java and no sbt.
 EOF
 }
 usage_error() {
@@ -112,9 +119,10 @@ json.dump(config, sys.stdout, indent=2, ensure_ascii=False)
 sys.stdout.write("\n")
 PY
 }
-# An existing state directory, as an absolute path in $state.
+# An existing state directory, as an absolute path in $state: a cluster of its own (pgdata) or a database given at init
+# (the marker external-database).
 existing_state() {
-  [[ -f "$1/config.json" && -d "$1/pgdata" ]] || fail "not a state directory (run init first): $1"
+  [[ -f "$1/config.json" && (-d "$1/pgdata" || -f "$1/external-database") ]] || fail "not a state directory (run init first): $1"
   state=$(cd "$1" && pwd -P)
 }
 cluster_running() {
@@ -165,10 +173,13 @@ random_token() {
 }
 
 init() {
-  local directory="" listen=$default_listen
+  local directory="" listen=$default_listen database_url="" given_database_user="" database_password_file=""
   while [[ $# -gt 0 ]]; do
     case "$1" in
       --listen) [[ $# -ge 2 ]] || usage_error "--listen needs HOST:PORT"; listen=$2; shift 2 ;;
+      --database-url) [[ $# -ge 2 ]] || usage_error "--database-url needs JDBC_URL"; database_url=$2; shift 2 ;;
+      --database-user) [[ $# -ge 2 ]] || usage_error "--database-user needs USER"; given_database_user=$2; shift 2 ;;
+      --database-password-file) [[ $# -ge 2 ]] || usage_error "--database-password-file needs PATH"; database_password_file=$2; shift 2 ;;
       -*) usage_error "unknown option for init: $1" ;;
       *) [[ -z "$directory" ]] || usage_error "init takes one STATE_DIR"; directory=$1; shift ;;
     esac
@@ -179,7 +190,17 @@ init() {
   # Decimal whatever its leading zeros (the shell would read 00080 as octal), and written without them.
   port=$((10#$port))
   ((port >= 1 && port <= 65535)) || usage_error "--listen port must be 1 to 65535"
-  need_postgres
+  local external=false
+  if [[ -n "$database_url$given_database_user$database_password_file" ]]; then
+    [[ -n "$database_url" && -n "$given_database_user" && -n "$database_password_file" ]] ||
+      usage_error "--database-url, --database-user and --database-password-file go together"
+    [[ "$database_url" =~ ^jdbc:postgresql://[A-Za-z0-9.-]+(:[0-9]{1,5})?/[A-Za-z0-9_]+$ ]] ||
+      usage_error "--database-url must be jdbc:postgresql://HOST[:PORT]/DATABASE"
+    [[ "$database_password_file" == /* ]] || usage_error "--database-password-file must be an absolute path"
+    external=true
+  else
+    need_postgres
+  fi
   need_tool python3
   if [[ -e "$directory" ]]; then
     [[ -d "$directory" && -z "$(ls -A "$directory")" ]] || fail "exists and is not an empty directory: $directory"
@@ -189,6 +210,16 @@ init() {
   chmod 700 "$directory"
   state=$(cd "$directory" && pwd -P)
   mkdir "$state/tokens" "$state/passwords"
+  if [[ $external == true ]]; then
+    printf 'The database is %s, given at init: run neither starts nor stops it.\n' "$database_url" >"$state/external-database"
+    set -o noclobber
+    config_json init "$repository/blabber/docs/config.example.json" "$host" "$port" "$database_url" "$given_database_user" \
+      "$database_password_file" >"$state/config.json" || fail "could not write $state/config.json"
+    set +o noclobber
+    printf 'state directory: %s\n' "$state"
+    printf 'next: %s add-user %s USER_ID, then %s run %s\n' "$tool" "$state" "$tool" "$state"
+    return 0
+  fi
   random_token 32 >"$state/database-password"
   # Loopback only. The port is chosen once and kept: the configuration names it.
   local database_port
@@ -297,15 +328,32 @@ jar_is_current() {
 }
 
 run() {
-  [[ $# -eq 1 && "$1" != -* ]] || usage_error "run takes one STATE_DIR"
-  need_postgres
-  need_tool java
-  existing_state "$1"
-  if ! jar_is_current; then
-    [[ -n "${SBT_LAUNCH_JAR:-}" ]] || fail "the server jar must be built and SBT_LAUNCH_JAR is not set: run inside nix develop .#backend"
-    printf '%s: building %s\n' "$tool" "$jar" >&2
-    (cd "$repository" && bash scripts/backend-sbt.sh blabberServer/assembly) >"$state/build.log" 2>&1 || fail "the build failed; see $state/build.log"
-    [[ -f "$jar" ]] || fail "the build did not produce $jar; see $state/build.log"
+  local directory="" executable=""
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --server) [[ $# -ge 2 ]] || usage_error "--server needs EXECUTABLE"; executable=$2; shift 2 ;;
+      -*) usage_error "unknown option for run: $1" ;;
+      *) [[ -z "$directory" ]] || usage_error "run takes one STATE_DIR"; directory=$1; shift ;;
+    esac
+  done
+  [[ -n "$directory" ]] || usage_error "run takes one STATE_DIR"
+  existing_state "$directory"
+  local own_cluster=false
+  [[ ! -d "$state/pgdata" ]] || own_cluster=true
+  [[ $own_cluster == false ]] || need_postgres
+  local -a server_command
+  if [[ -n "$executable" ]]; then
+    [[ "$executable" == /* && -f "$executable" && -x "$executable" ]] || fail "--server names no executable file by an absolute path: $executable"
+    server_command=("$executable")
+  else
+    need_tool java
+    if ! jar_is_current; then
+      [[ -n "${SBT_LAUNCH_JAR:-}" ]] || fail "the server jar must be built and SBT_LAUNCH_JAR is not set: run inside nix develop .#backend"
+      printf '%s: building %s\n' "$tool" "$jar" >&2
+      (cd "$repository" && bash scripts/backend-sbt.sh blabberServer/assembly) >"$state/build.log" 2>&1 || fail "the build failed; see $state/build.log"
+      [[ -f "$jar" ]] || fail "the build did not produce $jar; see $state/build.log"
+    fi
+    server_command=(java -jar "$jar")
   fi
   server=""
   cleanup() {
@@ -314,11 +362,13 @@ run() {
     stop_launched_postmaster
   }
   trap cleanup EXIT
-  if ! cluster_running; then
+  if [[ $own_cluster == true ]] && ! cluster_running; then
     launch_postmaster
   fi
-  java -jar "$jar" migrate "$state/config.json"
-  java -jar "$jar" serve "$state/config.json" &
+  # As the deployment starts it: the configuration checked, the migrations applied, then serve.
+  "${server_command[@]}" check-config "$state/config.json"
+  "${server_command[@]}" migrate "$state/config.json"
+  "${server_command[@]}" serve "$state/config.json" &
   server=$!
   # The server ends itself on TERM and INT; this shell passes a signal on and then waits for that end.
   trap 'kill -TERM "$server" 2>/dev/null || true' TERM INT
