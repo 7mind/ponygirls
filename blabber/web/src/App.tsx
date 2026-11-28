@@ -148,7 +148,7 @@ function SignedIn({ workspace, previous, route, now }: { workspace: Workspace; p
   }, [workspace, room, target]);
   useEffect(() => {
     const visibility = () => workspace.setVisible(document.visibilityState === "visible");
-    const online = () => workspace.online();
+    const online = () => workspace.reconnect();
     document.addEventListener("visibilitychange", visibility);
     window.addEventListener("online", online);
     visibility();
@@ -160,7 +160,7 @@ function SignedIn({ workspace, previous, route, now }: { workspace: Workspace; p
   const networkFailed = (snapshot.rooms.error?.network ?? false) || (snapshot.room?.timeline.error?.network ?? false) || (snapshot.room?.roster.error?.network ?? false);
   const tone = connectionTone(snapshot.live, networkFailed);
   const connection: ConnectionView = useMemo(() => ({
-    tone, live: snapshot.live, lastUpdate: snapshot.lastUpdate, lastHeartbeat: snapshot.lastHeartbeat, reconnect: () => { workspace.reconnect(); workspace.retryRooms(); },
+    tone, live: snapshot.live, lastUpdate: snapshot.lastUpdate, lastHeartbeat: snapshot.lastHeartbeat, reconnect: () => workspace.reconnect(),
   }), [tone, snapshot.live, snapshot.lastUpdate, snapshot.lastHeartbeat, workspace]);
   const offline = tone === "offline";
   const bar: ConnectionBar = snapshot.updateRequired ? { kind: "update" }

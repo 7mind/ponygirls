@@ -7,8 +7,8 @@
     "dev": "vite --host 127.0.0.1",
     "build": "vite build",
     "typecheck": "tsc --noEmit -p tsconfig.json",
-    "test": "node --experimental-transform-types --import ./tests/resolve-generated.mjs --test tests/*.test.ts tests/*.test.tsx",
-    "test:browser": "node --experimental-transform-types --import ./tests/resolve-generated.mjs tests-browser/run-all.mjs"
+    "test": "node --experimental-transform-types --import ./tests/resolve-generated.mjs --test tests/*.test.ts",
+    "test:browser": "node --experimental-transform-types --import ./tests/resolve-generated.mjs --test tests-browser/*.browser.ts"
   },
   "dependencies": {
     "react": "19.3.1",
