@@ -3,7 +3,9 @@
  * field and its filters: the scope ("This room" / "All my rooms", or an administrator's one room of others as a chip,
  * 9i), the mode (Automatic or one the server lists), the kind (Q207: All / Room messages / Direct messages), the sender
  * account (N17, a free-text field) and archived rooms. A search runs when the person presses Enter (or presses Search, or
- * changes a filter of a search already made), never while they type. Handles, room ids, the server's messages and
+ * changes a filter control of a search already made, which submits the form as it stands, exactly as Enter does), never
+ * while they type. What the results say (summary, scope, query, the not-found room) is the page's own search, never the
+ * form's draft. Handles, room ids, the server's messages and
  * excerpts are plain text; an excerpt is a chunk of a Markdown body, cut anywhere, so it is shown as text with the words of
  * the query marked, never formatted (`excerptOf`).
  */
@@ -128,7 +130,7 @@ function Hit({ hit, query, mode, account, now, open }: { hit: SearchHit; query: 
 interface Form { query: string; mode: ModeChoice; kind: SearchKind; sender: string; includeArchived: boolean; room: string | null }
 
 function initialForm(search: SearchSnapshot): Form {
-  if (search.spec !== null) return { ...search.spec };
+  if (search.page !== null) return { ...search.page.spec };
   return { query: "", mode: "automatic", kind: "all", sender: "", includeArchived: false, room: search.scoped ? search.origin : null };
 }
 
@@ -142,16 +144,16 @@ export function SearchPage({ search, account, rooms, privileged, pacedUntil, off
   const disabled = offline || updateRequired;
   const spec: SearchSpec = { query: form.query, mode: form.mode, kind: form.kind, sender: form.sender, includeArchived: form.includeArchived, room: form.room };
   const submit = (event: FormEvent) => { event.preventDefault(); if (!disabled) actions.submit(spec); };
-  /** A filter changed: a search already made runs again with it (a click, not typing). */
+  /** A filter control changed: a search already made (or refused) runs again with the form as it stands, as Enter does. */
   const change = (next: Partial<Form>) => {
     const changed = { ...form, ...next };
     setForm(changed);
-    if (search.spec !== null && !disabled) actions.submit({ query: changed.query, mode: changed.mode, kind: changed.kind, sender: changed.sender, includeArchived: changed.includeArchived, room: changed.room });
+    if ((search.page !== null || search.check !== null) && !disabled) actions.submit({ query: changed.query, mode: changed.mode, kind: changed.kind, sender: changed.sender, includeArchived: changed.includeArchived, room: changed.room });
   };
   const offered = search.capabilities === null ? [SearchMode.Lexical] : offeredModes(search.capabilities, form.kind);
   const origin = search.origin;
   const administrator = form.room !== null && privileged(form.room);
-  const shownSpec = search.spec;
+  const shownSpec = page === null ? null : page.spec;
 
   const scope = administrator
     ? <span className="chip chip-warn"><UiIcon name="shield" small />Room {form.room} (as administrator)</span>
@@ -201,16 +203,16 @@ export function SearchPage({ search, account, rooms, privileged, pacedUntil, off
     {done !== null && <p className="search-summary" data-search-summary="">Mode <strong>{MODE_WORDS[done.page.mode!]}</strong>{` ${done.page.automatic ? "(automatic)" : "(chosen)"} · ${countWords(done)} · ${scopeWords(done.spec)}`}</p>}
     {notices.length > 0 && <div className="search-notices">{notices}</div>}
     <section className={`search-results${offline ? " is-stale" : ""}`} aria-label="Search results">
-      <Results search={search} page={page} account={account} now={now} waitUntil={waitUntil} actions={actions} change={change} />
+      <Results page={page} account={account} now={now} waitUntil={waitUntil} actions={actions} change={change} />
     </section>
   </main>;
 }
 
-function Results({ search, page, account, now, waitUntil, actions, change }: {
-  search: SearchSnapshot; page: Page | null; account: string; now: () => number; waitUntil: number | null; actions: SearchActions; change(next: Partial<Form>): void;
+function Results({ page, account, now, waitUntil, actions, change }: {
+  page: Page | null; account: string; now: () => number; waitUntil: number | null; actions: SearchActions; change(next: Partial<Form>): void;
 }) {
-  const spec = search.spec;
-  if (page === null || spec === null) return <div className="empty"><UiIcon name="search" /><h2>{SEARCH_WORDS.idleTitle}</h2><p>{SEARCH_WORDS.idle}</p></div>;
+  if (page === null) return <div className="empty"><UiIcon name="search" /><h2>{SEARCH_WORDS.idleTitle}</h2><p>{SEARCH_WORDS.idle}</p></div>;
+  const spec = page.spec;
   if (page.status === "loading") {
     const wait = waitUntil === null ? null : secondsUntil(waitUntil, now());
     return <>
@@ -242,7 +244,8 @@ function Results({ search, page, account, now, waitUntil, actions, change }: {
   const next = nextOffset({ offset: page.offset, result });
   const previous = page.offset > 0 ? Math.max(0, page.offset - SEARCH_PAGE_LIMIT) : null;
   const first = page.offset + 1, last = page.offset + result.hits.length;
-  const windowEnd = next === null && result.rankingLimit !== undefined && page.offset + SEARCH_PAGE_LIMIT >= result.rankingLimit && BigInt(page.offset + SEARCH_PAGE_LIMIT) < result.total;
+  // The end of a ranking mode's candidate window (R42, R43): the page reached the window's boundary, whatever `total` says.
+  const windowEnd = next === null && result.countScope === COUNT_SCOPE.window && result.rankingLimit !== undefined && page.offset + SEARCH_PAGE_LIMIT >= result.rankingLimit;
   const where = result.hits.length === 0 ? SEARCH_WORDS.emptyPage
     : next !== null ? `${formatInt(first)}–${formatInt(last)} of ${formatInt(Number(result.total))}`
     : windowEnd ? `${SEARCH_WORDS.windowEnd} · ${formatInt(first)}–${formatInt(last)}` : `End of list · ${messages(result.total)}`;

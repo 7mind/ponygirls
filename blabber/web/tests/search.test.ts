@@ -22,7 +22,7 @@ import { ParticipantKind } from "@ponygirls/blabber-api/blabber/api/ParticipantK
 import { BlabberFailure } from "../../contract-suite/src/client.ts";
 import { Api } from "../src/api.ts";
 import type { RequestOf, ResultOf, RouteName } from "../src/wire.ts";
-import { excerptOf, nextOffset, SEARCH_PAGE_LIMIT, SEMANTIC_NOT_CONFIGURED, type SearchPage as Page, type SearchSnapshot, type SearchSpec } from "../src/search.ts";
+import { excerptOf, nextOffset, Search, SEARCH_PAGE_LIMIT, SEMANTIC_NOT_CONFIGURED, type SearchDeps, type SearchPage as Page, type SearchSnapshot, type SearchSpec } from "../src/search.ts";
 import { SearchPage, type SearchActions } from "../src/SearchPage.tsx";
 import { archive, open, type Opened } from "./participating.ts";
 import { browserFetch, Gate, heedlessFetch, openWorld, openWorldServing, until, type Person, type World } from "./support.ts";
@@ -37,6 +37,8 @@ const MINUTE_MS = 60_000;
 const ALL = (): SearchModes => ({ modes: [SearchMode.Lexical, SearchMode.Semantic, SearchMode.Hybrid], directModes: [SearchMode.Lexical, SearchMode.Semantic, SearchMode.Hybrid] });
 /** An invented message of R44 (the server's own text is not the page's to parse). */
 const CHANGING = "invented: what you may see changed while searching";
+/** The fixed text of a failed query embedding (design 8.5). */
+const EMBEDDING_FAILED = "query embedding failed";
 
 /** The page's client, recording each call as it starts with the page's time: a request before a deadline has an earlier
  * time, whenever its answer comes (the page's clock moves only when a case moves it). */
@@ -186,7 +188,7 @@ test("modes from capabilities: automatic asks for Hybrid when listed; an explici
   } finally { world.service.fault = () => null; await world.close(); }
 });
 
-test("one retry rule on an automatic first page: an unavailable waits its Retry-After, the capabilities are read again; Hybrid still listed is asked again, else Lexical with the notice carrying the server's message", async () => {
+test("one retry rule on an automatic first page (8.5, 10.3): an unavailable waits its Retry-After, the capabilities are read again, and the one retry is Lexical with the notice carrying the server's message, though Hybrid is still listed; an explicit Hybrid keeps its mode", async () => {
   const served = ALL();
   const world = await openWorldServing(served);
   try {
@@ -195,24 +197,39 @@ test("one retry rule on an automatic first page: an unavailable waits its Retry-
     await world.say(alice, "retried", "retried words");
     const api = timed(world, alice);
     const opened = await open(world, alice, api);
-    failSearches(world, "alice", 1, unavailable(CHANGING));
+    // The endpoint keeps advertising Hybrid and every query embedding fails (the fixed text of 8.5).
+    world.service.fault = (operation, caller) => operation === "search" && caller === "alice"
+      && (world.service.log.at(-1)!.request as SearchRequest).mode === SearchMode.Hybrid ? unavailable(EMBEDDING_FAILED)() : null;
     opened.workspace.submitSearch(spec("retried"));
-    await until(opened.changes, () => pageOf(opened)?.waiting === CHANGING, "waiting with the server's message");
+    await until(opened.changes, () => pageOf(opened)?.waiting === EMBEDDING_FAILED, "waiting with the server's message");
     const refused = api.started.length, deadline = world.page.now() + RETRY_AFTER_MS;
     await world.page.advance(RETRY_AFTER_MS);
     const page = await settled(opened, "retried");
     same(since(api, refused, deadline), [["capabilities", true], ["search", true]], "at the deadline: the capabilities read again, then the one retry");
-    same([page.status, page.mode, page.fallback, page.waiting], ["done", SearchMode.Hybrid, null, null], "Hybrid again, still listed");
-    same([searches(world, "alice").map((request) => request.mode), capabilityReads(world, "alice")], [[SearchMode.Hybrid, SearchMode.Hybrid], 2], "two searches; the capabilities read again");
+    same(opened.workspace.snapshot().search.capabilities?.modes.includes(SearchMode.Hybrid), true, "Hybrid is still listed");
+    same([page.status, page.mode, page.automatic, page.fallback, page.waiting], ["done", SearchMode.Lexical, true, EMBEDDING_FAILED, null], "Lexical, with the server's message in the notice");
+    same(searches(world, "alice").map(sent), [want({ mode: SearchMode.Hybrid }), want({})], "Hybrid, then the one retry as Lexical");
+    // An explicit Hybrid is retried once as it was, never replaced.
+    const before = searches(world, "alice").length;
+    await world.page.advance(RETRY_AFTER_MS);
+    opened.workspace.submitSearch(spec("retried", { mode: SearchMode.Hybrid }));
+    await until(opened.changes, () => pageOf(opened)?.waiting === EMBEDDING_FAILED, "the explicit search waits");
+    await world.page.advance(RETRY_AFTER_MS);
+    const explicit = await settled(opened, "the explicit search's retry answered");
+    same([explicit.status, explicit.mode, explicit.fallback], ["failed", SearchMode.Hybrid, null], "the explicit mode kept: failed");
+    same(searches(world, "alice").slice(before).map(sent), [want({ mode: SearchMode.Hybrid }), want({ mode: SearchMode.Hybrid })], "retried once in Hybrid");
     // The endpoint goes after the refusal: the retry of the first page falls back, with the server's message.
+    await world.page.advance(RETRY_AFTER_MS);
+    world.service.fault = () => null;
     failSearches(world, "alice", 1, unavailable(SEMANTIC_NOT_CONFIGURED));
+    const gone = searches(world, "alice").length;
     opened.workspace.submitSearch(spec("retried"));
     await until(opened.changes, () => pageOf(opened)?.waiting === SEMANTIC_NOT_CONFIGURED, "waiting");
     served.modes.splice(1);
     await world.page.advance(RETRY_AFTER_MS);
     const fallen = await settled(opened, "fallen back");
     same([fallen.status, fallen.mode, fallen.automatic, fallen.fallback], ["done", SearchMode.Lexical, true, SEMANTIC_NOT_CONFIGURED], "Lexical with the notice");
-    same(searches(world, "alice").slice(2).map((request) => request.mode), [SearchMode.Hybrid, SearchMode.Lexical], "the fallback happened on the retry");
+    same(searches(world, "alice").slice(gone).map((request) => request.mode), [SearchMode.Hybrid, SearchMode.Lexical], "the fallback happened on the retry");
     opened.workspace.dispose();
   } finally { world.service.fault = () => null; await world.close(); }
 });
@@ -380,12 +397,12 @@ test("held apart: an administrator's search in a room of others is privileged; a
     same(seqs(again).length, room.length, "hits shown");
     again.workspace.dispose();
     const gone = again.workspace.snapshot().search;
-    same([gone.spec, gone.page], [null, null], "nothing of the search after the workspace ended (sign-out, another account)");
+    same([gone.page, gone.check, gone.opened], [null, null, null], "nothing of the search after the workspace ended (sign-out, another account)");
     opened.workspace.dispose();
   } finally { await world.close(); }
 });
 
-test("an obsolete answer delivered despite the abort is never applied: a privileged search answered after the rooms frame; a search answered after a newer one", async () => {
+test("an answer delivered despite the abort reaches no page on screen, through the workspace: a privileged search answered after the rooms frame; a search answered after a newer one", async () => {
   const world = await openWorld();
   try {
     const { operator, room } = await billing(world);
@@ -499,16 +516,17 @@ function hitOf(seq: number, body: string, to: string[] = []): SearchHit {
     replyTo: undefined, createdAt: "2026-11-27T10:58:00.000Z" } as unknown as Message;
   return new SearchHit(message, 0, body.length, 1);
 }
-function pageWith(result: SearchResult, over: Partial<Page> = {}): Page {
-  return { offset: 0, mode: result.mode, automatic: true, fallback: null, privileged: false, status: "done", waiting: null, result, error: null, check: null, notFound: false, ...over };
+/** A page of `result`, for the search the snapshot names. */
+function pageWith(result: SearchResult, over: Partial<Page> = {}): (asked: SearchSpec) => Page {
+  return (asked) => ({ spec: asked, offset: 0, mode: result.mode, automatic: true, fallback: null, privileged: false, status: "done", waiting: null, result, error: null, check: null, notFound: false, ...over });
 }
 const NO_ACTIONS: SearchActions = { submit: () => undefined, page: () => undefined, retry: () => undefined, open: () => undefined, wantModes: () => undefined };
 function render(search: SearchSnapshot, privileged = false, offline = false): string {
   return renderToStaticMarkup(createElement(SearchPage, { search, account: "alice", rooms: null, privileged: () => privileged, pacedUntil: null, offline, updateRequired: false,
     notice: null, now: () => NOW, actions: NO_ACTIONS }));
 }
-function snapshot(page: Page | null, asked: SearchSpec, capabilities: SearchCapabilities): SearchSnapshot {
-  return { generation: 1, scoped: asked.room !== null, spec: asked, origin: asked.room, check: null, page, capabilities, opened: null };
+function snapshot(page: (asked: SearchSpec) => Page, asked: SearchSpec, capabilities: SearchCapabilities): SearchSnapshot {
+  return { generation: 1, scoped: asked.room !== null, origin: asked.room, check: null, page: page(asked), capabilities, opened: null };
 }
 
 test("the view's words: counts by countScope, pending, the fallback notice, 9j, 9i, 9d, 9l with the server's message, 9m offline; excerpts and failure texts are text", () => {
@@ -539,6 +557,241 @@ test("the view's words: counts by countScope, pending, the fallback notice, 9j, 
   const stale = render(snapshot(pageWith(new SearchResult(hits, SearchMode.Lexical, "ExactMatches", 1n, undefined, 0n)), spec("migration"), lexical), false, true);
   assert.ok(stale.includes("Offline: search needs the server. The results below are from your last search.") && /<input type="search"[^>]*disabled=""/.test(stale)
     && /<button class="btn btn-primary" type="submit" disabled="">Search<\/button>/.test(stale) && stale.includes('class="search-results is-stale"') && stale.includes("data-hit="), "9m: offline, submit disabled, the last results kept");
-  const idle = render({ generation: 1, scoped: false, spec: null, origin: null, check: null, page: null, capabilities: null, opened: null });
+  const idle = render({ generation: 1, scoped: false, origin: null, check: null, page: null, capabilities: null, opened: null });
   assert.ok(idle.includes("Search runs when you press Enter, never while you type."), "9a");
+});
+
+/** The summary line of a rendered search page (mode, count, scope), or `null` without one. */
+const summaryOf = (html: string): string | null => /data-search-summary="">(.*?)<\/p>/.exec(html)?.[1] ?? null;
+const lastSent = (world: World, account: string, query: string) => { const request = searches(world, account).at(-1)!; return { ...sent(request), sameQuery: request.query === query }; };
+
+test("a page belongs to the search that made it (U18-04): a refused submission changes nothing but the refusal shown; Next, Retry and a restart after an epoch change send the page's own search", async () => {
+  const world = await openWorld();
+  try {
+    const alice = world.signIn("alice");
+    await world.join(alice, "north");
+    await world.join(alice, "south");
+    await fill(world, "north", "ledger", SEARCH_PAGE_LIMIT + 5);
+    const opened = await open(world, alice);
+    opened.workspace.submitSearch(spec("ledger", { room: "north" }));
+    await settled(opened, "the first page");
+    const shown = summaryOf(render(opened.workspace.snapshot().search));
+    const hitsShown = seqs(opened);
+    same(shown?.endsWith(" · in north") ?? false, true, "the page's scope in its summary");
+    const refuse = () => {
+      opened.workspace.submitSearch(spec(" ", { room: "south", kind: "direct", mode: SearchMode.Lexical }));
+      same(opened.workspace.snapshot().search.check?.kind ?? null, "blank", "refused before sending");
+    };
+    refuse();
+    same([summaryOf(render(opened.workspace.snapshot().search)), seqs(opened)], [shown, hitsShown], "the page keeps its labels and hits");
+    const count = searches(world, "alice").length;
+    opened.workspace.searchPage(SEARCH_PAGE_LIMIT);
+    same((await settled(opened, "the next page")).status, "done", "the next page answered");
+    same([searches(world, "alice").length - count, lastSent(world, "alice", "ledger")], [1, { ...want({ room: "north", offset: SEARCH_PAGE_LIMIT }), sameQuery: true }], "Next: the page's own search");
+    // A refusal of the service without a wait fails the page; a refused submission; Retry sends the page's own search.
+    failSearches(world, "alice", 1, () => new BlabberFailure("unavailable", "invented: no wait", 503, null, null));
+    opened.workspace.searchPage(0);
+    same((await settled(opened, "the refused page")).status, "failed", "failed");
+    refuse();
+    opened.workspace.retrySearch();
+    same((await settled(opened, "the retry")).status, "done", "the retry answered");
+    same(lastSent(world, "alice", "ledger"), { ...want({ room: "north" }), sameQuery: true }, "Retry: the page's own search");
+    // A refused submission, then a new epoch: the page is read again as it was asked.
+    refuse();
+    const before = searches(world, "alice").length;
+    opened.workspace.reduceReads();
+    same((await settled(opened, "read again in the new epoch")).status, "done", "read again");
+    same([searches(world, "alice").length - before, lastSent(world, "alice", "ledger")], [1, { ...want({ room: "north" }), sameQuery: true }], "the restart: the page's own search");
+    same(summaryOf(render(opened.workspace.snapshot().search)), shown, "and its own labels");
+    opened.workspace.dispose();
+  } finally { world.service.fault = () => null; await world.close(); }
+});
+
+test("a page belongs to the search that made it (U18-04): an answer in flight when a submission is refused still applies to its page, with that page's labels", async () => {
+  const world = await openWorld();
+  try {
+    const alice = world.signIn("alice");
+    await world.join(alice, "north");
+    await world.join(alice, "south");
+    const posted = await fill(world, "north", "ledger", 3);
+    const gate = new Gate();
+    const opened = await open(world, alice, new Api(browserFetch(alice.cookie, world.bridge.origin, gate.before, gate.after), world.bridge.origin));
+    gate.holdAnswers(SEARCH);
+    opened.workspace.submitSearch(spec("ledger", { room: "north" }));
+    await gate.arrived(SEARCH);
+    opened.workspace.submitSearch(spec("", { room: "south" }));
+    same(opened.workspace.snapshot().search.check?.kind ?? null, "blank", "refused before sending");
+    gate.releaseAnswers(SEARCH);
+    const page = await settled(opened, "the answer in flight");
+    same([page.status, seqs(opened)], ["done", [...posted].reverse()], "applied to its page");
+    same(summaryOf(render(opened.workspace.snapshot().search)), "Mode <strong>Lexical</strong> (automatic) · 3 messages · in north", "with that page's labels");
+    same(searches(world, "alice").map(sent), [want({ room: "north" })], "one search");
+    opened.workspace.dispose();
+  } finally { await world.close(); }
+});
+
+test("the order at an authority change (U18-02): the first notification of a purged or reduced authority already holds no hit, count or pending of the old search", async () => {
+  const world = await openWorld();
+  try {
+    const { operator } = await billing(world);
+    await world.say(operator, "own-room", "backfill of my own");
+    const opened = await open(world, operator, operator.api, true);
+    await until(opened.changes, () => opened.workspace.snapshot().live.kind === "live"
+      && (opened.workspace.snapshot().rooms.value ?? []).some((entry) => entry.room.id === "billing" && !entry.member), "live, billing listed as a room of others");
+    const watch = () => {
+      const authority = opened.workspace.snapshot().authority;
+      const seen: string[] = [];
+      const stop = opened.changes.subscribe(() => {
+        const snapshot = opened.workspace.snapshot();
+        if (snapshot.authority !== authority) seen.push(snapshot.search.page?.result === null ? "nothing of the old search" : "the old search's answer");
+      });
+      return () => { stop(); return seen; };
+    };
+    // A reduction: the switch goes off with a search of the account's own rooms on screen.
+    opened.workspace.setOthersDirect(true);
+    opened.workspace.submitSearch(spec("backfill"));
+    same((await settled(opened, "the search of own rooms")).result?.total, 1n, "shown");
+    const reduction = watch();
+    opened.workspace.setOthersDirect(false);
+    const reduced = reduction();
+    same([reduced.length > 0, reduced.filter((entry) => entry !== "nothing of the old search")], [true, []], "the reduced authority's notifications: nothing of the old search");
+    await settled(opened, "read again");
+    // A purge: an administrator's search in a room of others on screen, then a rooms frame.
+    opened.workspace.submitSearch(spec("backfill", { room: "billing" }));
+    same((await settled(opened, "the administrator's search")).privileged, true, "privileged");
+    const purge = watch();
+    const identifies = opened.identifies.length;
+    world.service.changeAccount("operator", "demote");
+    await until(opened.changes, () => opened.identifies.length > identifies, "the frame asked for the identity");
+    const purged = purge();
+    same([purged.length > 0, purged.filter((entry) => entry !== "nothing of the old search")], [true, []], "the suspended authority's notifications: nothing of the old search");
+    opened.workspace.dispose();
+  } finally { await world.close(); }
+});
+
+test("a named room's not-found is a loss (rule 9.13.8, U18-03): a room that was listed reduces the epoch and asks for the identity; the refusal stays and nothing is asked again; a room never seen under the epoch does not reduce", async () => {
+  const world = await openWorld();
+  try {
+    const { operator } = await billing(world);
+    // No socket: the demotion is not announced; the search's not-found is the first read to learn it.
+    const opened = await open(world, operator);
+    await until(opened.changes, () => (opened.workspace.snapshot().rooms.value ?? []).some((entry) => entry.room.id === "billing" && !entry.member), "billing listed as a room of others");
+    opened.workspace.submitSearch(spec("backfill", { room: "billing" }));
+    same((await settled(opened, "the administrator's search")).status, "done", "readable");
+    world.service.changeAccount("operator", "demote");
+    const identifies = opened.identifies.length, authority = opened.workspace.snapshot().authority, count = searches(world, "operator").length;
+    opened.workspace.submitSearch(spec("backfill", { room: "billing" }));
+    const page = await settled(opened, "the search's not-found");
+    same([page.notFound, opened.identifies.length > identifies, opened.workspace.snapshot().authority > authority], [true, true, true], "not-found: the epoch reduced, the identity asked for");
+    await until(opened.changes, () => opened.workspace.snapshot().rooms.value !== null && !opened.workspace.snapshot().rooms.loading, "the list read again");
+    same((opened.workspace.snapshot().rooms.value ?? []).some((entry) => entry.room.id === "billing"), false, "billing is no longer listed");
+    same([pageOf(opened)?.notFound, searches(world, "operator").length - count, opened.ends], [true, 1, []], "the refusal stays, nothing asked again, the workspace stays");
+    // A room the page never read under this epoch: no reduction.
+    const asked = opened.identifies.length, now = opened.workspace.snapshot().authority;
+    opened.workspace.submitSearch(spec("backfill", { room: "nowhere" }));
+    same((await settled(opened, "a room never seen")).notFound, true, "not-found");
+    same([opened.identifies.length, opened.workspace.snapshot().authority, opened.ends], [asked, now, []], "no reduction, no identity read");
+    opened.workspace.dispose();
+  } finally { await world.close(); }
+});
+
+test("stale capabilities are read again before a page request (U18-06), and the ranking keeps its mode", async () => {
+  const served: SearchModes = { modes: [SearchMode.Lexical], directModes: [SearchMode.Lexical] };
+  const world = await openWorldServing(served);
+  try {
+    const alice = world.signIn("alice");
+    await world.join(alice, "stale");
+    await fill(world, "stale", "paged", SEARCH_PAGE_LIMIT + 5);
+    const api = timed(world, alice);
+    const opened = await open(world, alice, api);
+    opened.workspace.submitSearch(spec("paged"));
+    same([(await settled(opened, "the first page")).mode, pageOf(opened)!.fallback], [SearchMode.Lexical, SEMANTIC_NOT_CONFIGURED], "automatic: Lexical, Hybrid not listed");
+    served.modes.push(SearchMode.Semantic, SearchMode.Hybrid);
+    await world.page.advance(5 * MINUTE_MS + 1);
+    const from = api.started.length;
+    opened.workspace.searchPage(SEARCH_PAGE_LIMIT);
+    const page = await settled(opened, "the next page");
+    same(since(api, from, world.page.now()), [["capabilities", true], ["search", true]], "the stale capabilities read again before the page's request");
+    same(opened.workspace.snapshot().search.capabilities?.modes, [SearchMode.Lexical, SearchMode.Semantic, SearchMode.Hybrid], "the modes offered now");
+    same([page.status, page.mode, sent(searches(world, "alice").at(-1)!)], ["done", SearchMode.Lexical, want({ offset: SEARCH_PAGE_LIMIT })], "the page in its ranking's mode");
+    opened.workspace.dispose();
+  } finally { await world.close(); }
+});
+
+test("the marker of an opened hit belongs to the search (U18-01): cleared at a reduction, at a purge and with the workspace", async () => {
+  const world = await openWorld();
+  try {
+    const { operator, room } = await billing(world);
+    const own = await world.say(operator, "own-room", "backfill of my own");
+    const opened = await open(world, operator, operator.api, true);
+    await until(opened.changes, () => opened.workspace.snapshot().live.kind === "live"
+      && (opened.workspace.snapshot().rooms.value ?? []).some((entry) => entry.room.id === "billing" && !entry.member), "live, billing listed as a room of others");
+    opened.workspace.setOthersDirect(true);
+    opened.workspace.submitSearch(spec("backfill"));
+    await settled(opened, "the search of own rooms");
+    opened.workspace.openHit("own-room", own);
+    same(opened.workspace.snapshot().search.opened, { room: "own-room", seq: own }, "opened");
+    opened.workspace.setOthersDirect(false);
+    same(opened.workspace.snapshot().search.opened, null, "cleared at the reduction");
+    opened.workspace.submitSearch(spec("backfill", { room: "billing" }));
+    await settled(opened, "the administrator's search");
+    opened.workspace.openHit("billing", room[0]!);
+    const identifies = opened.identifies.length;
+    world.service.changeAccount("operator", "demote");
+    await until(opened.changes, () => opened.identifies.length > identifies, "the frame purged");
+    same(opened.workspace.snapshot().search.opened, null, "cleared at the purge");
+    opened.workspace.dispose();
+    same(opened.workspace.snapshot().search.opened, null, "none after the workspace ended");
+  } finally { await world.close(); }
+});
+
+test("the foot of a candidate window (U18-08): an answer shaped as the contract says (total equal to rankingLimit) ends with the candidate window; a window not filled ends the list", () => {
+  const all = new SearchCapabilities([SearchMode.Lexical, SearchMode.Semantic, SearchMode.Hybrid], [SearchMode.Lexical, SearchMode.Semantic, SearchMode.Hybrid]);
+  const hits = Array.from({ length: SEARCH_PAGE_LIMIT }, (_, index) => hitOf(2_000 - index, "windowed words"));
+  const full = render(snapshot(pageWith(new SearchResult(hits, SearchMode.Semantic, "CandidateWindow", 1_000n, 1_000, 0n), { offset: 1_000 - SEARCH_PAGE_LIMIT, automatic: false }),
+    spec("windowed", { mode: SearchMode.Semantic }), all));
+  same([summaryOf(full), /data-search-where="">(.*?)<\/span>/.exec(full)?.[1]], ["Mode <strong>Semantic</strong> (chosen) · 1,000 messages in the candidate window of 1,000 · in your rooms",
+    "End of the candidate window · 981–1,000"], "the window's end at its boundary");
+  assert.ok(!full.includes("Next page"), "no page beyond the window");
+  const partial = render(snapshot(pageWith(new SearchResult(hits.slice(0, 5), SearchMode.Hybrid, "CandidateWindow", 25n, 2_000, 0n), { offset: SEARCH_PAGE_LIMIT }), spec("windowed"), all));
+  same(/data-search-where="">(.*?)<\/span>/.exec(partial)?.[1], "End of list · 25 messages", "a window not filled: the end of the list");
+});
+
+test("an answer is written only into the page it was asked for, never into the page on screen: Search alone, its answers delivered when the case wants, whatever is current", async () => {
+  const lexical = new SearchCapabilities([SearchMode.Lexical], [SearchMode.Lexical]);
+  const asked: Array<{ query: string; answer(result: SearchResult): void }> = [];
+  const arrivals = new Set<() => void>();
+  const notices = new Set<() => void>();
+  const deps: SearchDeps = {
+    now: () => NOW,
+    authority: () => ({ signal: new AbortController().signal, current: () => true }),
+    // Heedless: an answer is delivered also after its page was replaced (the workspace's `request` would make it `Aborted`).
+    request: (name, request) => name === "capabilities" ? Promise.resolve(lexical) as never : new Promise((resolve) => {
+      asked.push({ query: (request as SearchRequest).query, answer: resolve as (result: SearchResult) => void });
+      for (const arrival of [...arrivals]) arrival();
+    }),
+    pause: async () => undefined, privileged: () => false, confirming: () => false, account: () => "alice",
+    refused: () => false, retryAt: () => null, lost: () => undefined,
+    changed: () => { for (const notice of [...notices]) notice(); },
+  };
+  const search = new Search(deps);
+  const changes = { subscribe(listener: () => void) { notices.add(listener); return () => { notices.delete(listener); }; } };
+  const arrived = (count: number) => asked.length >= count ? Promise.resolve() : new Promise<void>((resolve) => {
+    const check = () => { if (asked.length >= count) { arrivals.delete(check); resolve(); } };
+    arrivals.add(check);
+  });
+  const shown = () => (search.snapshot().page?.result?.hits ?? []).map((hit) => hit.message.seq);
+  const violations: string[] = [];
+  const stop = changes.subscribe(() => { if (shown().includes(1)) violations.push("the first search's answer on screen"); });
+  search.submit(spec("first"));
+  await arrived(1);
+  search.submit(spec("second"));
+  await arrived(2);
+  const result = (seq: number) => new SearchResult([hitOf(seq, "first second")], SearchMode.Lexical, "ExactMatches", 1n, undefined, 0n);
+  asked[0]!.answer(result(1));
+  asked[1]!.answer(result(2));
+  await until(changes, () => search.snapshot().page?.status === "done", "the second search answered");
+  stop();
+  same([asked.map((entry) => entry.query), shown(), violations], [["first", "second"], [2], []], "the page on screen shows its own answer only");
+  same(search.snapshot().page?.spec.query, "second", "the page on screen is the second search's");
 });

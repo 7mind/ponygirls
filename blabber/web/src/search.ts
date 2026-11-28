@@ -5,19 +5,24 @@
  * - Checks before sending, with the contract's fixed bounds (`Identity.limits` holds none for search): a query of 1 to
  *   2,048 UTF-16 units, not blank by JavaScript's `trim` (R37), without NUL; `limit` 1 to 50; `offset` from 0 and below
  *   the mode's remembered ranking window (R43); a sender that is an account id (R46). A refused search sends nothing.
- * - Modes come from `capabilities`, read at the first search, again after an `unavailable` and when older than five
- *   minutes. Automatic asks for Hybrid when listed for the kind of message, else Lexical with the fallback notice; an
- *   explicit mode is never replaced.
- * - One retry rule (8.5), by `Failure.code` and `Retry-After`, never by the text: an `unavailable` waits the stated time
- *   (the route's pause of the workspace, P5) and is retried once with the capabilities read again; an automatic first
- *   page chooses its mode again then, a later page stays in the mode its search started in.
+ * - Modes come from `capabilities`, read at the first search, again after an `unavailable` and, when older than five
+ *   minutes, before any search request (a page's too, whose ranking keeps its mode). Automatic asks for Hybrid when
+ *   listed for the kind of message, else Lexical with the fallback notice; an explicit mode is never replaced.
+ * - One retry rule (8.5, 10.3), by `Failure.code` and `Retry-After`, never by the text: an `unavailable` waits the
+ *   stated time (the route's pause of the workspace, P5) and is retried once with the capabilities read again; an
+ *   automatic first page asked in another mode is retried as Lexical when Lexical is offered (the notice shows the
+ *   answer's message); an explicit mode and a later page keep their mode.
+ * - Each page is bound to the checked, immutable description of the search that made it (`SearchPage.spec`): a
+ *   submission the checks refuse changes nothing but the refusal shown; Next, Retry and a restart in a new epoch use the
+ *   page's own description. An execution writes only into the page it was started for, never into the page on screen.
  * - N40 (rule 9.22.8): every request carries `othersDirect: false`, whatever the administrator's switch says.
  * - An answer is checked against its request (mode, count scope, at most `limit` hits, Chat messages only, the named
  *   room, the kind and the sender asked for, no message between other accounts, no duplicate, the chunk inside the body);
  *   one that does not match is an `invalid-response`.
  * - What an administrator's search in a named room of which the account is no member read is privileged (rules 9.13.7,
  *   9.16): it belongs to the read authority it was read under and goes with it; the workspace asks (`holdsPrivileged`,
- *   `revised`, `purged`). An answer of an authority or of a search that is no longer current is never applied.
+ *   `revised`, `purged`), before it starts any read of the new authority or tells anybody. A named room's `not-found`
+ *   is a loss of the room (rule 9.13.8), told to the workspace (`lost`).
  * - Nothing of a search is written to browser storage; the query is not put into the address either.
  */
 import type { Message } from "@ponygirls/blabber-api/blabber/api/Message.js";
@@ -75,8 +80,10 @@ export type SearchCheck =
 
 export interface SearchError { network: boolean; message: string; retryAt: number | null }
 
-/** One page of a search: the mode it runs in, its state and what it read. */
+/** One page of a search: the search it belongs to, the mode it runs in, its state and what it read. */
 export interface SearchPage {
+  /** The search that made the page, as it passed the checks. */
+  readonly spec: SearchSpec;
   readonly offset: number;
   /** The mode it is sent in; `null` until an automatic search chose it. */
   mode: SearchMode | null;
@@ -103,15 +110,14 @@ export interface SearchSnapshot {
   generation: number;
   /** A fresh search page from a room's menu has the scope "This room". */
   scoped: boolean;
-  /** The last search submitted, refused or not; `null` before the first. */
-  spec: SearchSpec | null;
   /** The room the search was started from or the page shows: "This room: <room>" (choice 10). */
   origin: string | null;
-  /** The page's checks refused `spec`: nothing was sent. */
+  /** The page's checks refused the last submission (or page): nothing was sent, and the page shown stays as it was. */
   check: SearchCheck | null;
   page: SearchPage | null;
   capabilities: SearchCapabilities | null;
-  /** The hit the person opened last: its room page says when the message is gone (9g). */
+  /** The hit the person opened last: its room page says when the message is gone (9g). It belongs to the search's
+   * state: it goes at a purge, a reduction and with the workspace. */
   opened: { room: string; seq: number } | null;
 }
 
@@ -136,6 +142,8 @@ export interface SearchDeps {
   refused(error: unknown): boolean;
   /** The deadline of a `rate-limited` or `unavailable` refusal (P5), else `null`. */
   retryAt(error: unknown): number | null;
+  /** A named room answered `not-found`: the workspace's handling of a lost room (rule 9.13.8). */
+  lost(room: string): void;
   changed(): void;
 }
 
@@ -249,7 +257,6 @@ export function excerptOf(body: string, chunkStart: number, chunkEnd: number, qu
 /** The state of the page's search, owned by the workspace (one credential). */
 export class Search {
   private readonly deps: SearchDeps;
-  private spec: SearchSpec | null = null;
   private origin: string | null = null;
   private generation = 0;
   private scoped = false;
@@ -268,7 +275,7 @@ export class Search {
 
   snapshot(): SearchSnapshot {
     if (this.cached === null) {
-      this.cached = { generation: this.generation, scoped: this.scoped, spec: this.spec, origin: this.origin, check: this.check, page: this.page === null ? null : { ...this.page }, capabilities: this.capabilities, opened: this.opened };
+      this.cached = { generation: this.generation, scoped: this.scoped, origin: this.origin, check: this.check, page: this.page === null ? null : { ...this.page }, capabilities: this.capabilities, opened: this.opened };
     }
     return this.cached;
   }
@@ -281,39 +288,35 @@ export class Search {
     this.generation++;
     this.origin = origin;
     this.scoped = scoped && origin !== null;
-    this.spec = null;
     this.page = null;
     this.check = null;
     this.update();
   }
 
-  /** The person pressed Enter (or changed a setting of a submitted search): the first page of `spec`. */
+  /** The person pressed Enter (or changed a setting of a submitted search): the first page of `spec`. A submission the
+   * checks refuse sends nothing and changes nothing but the refusal shown: the page on screen and an answer in flight
+   * for it stay its own. */
   submit(spec: SearchSpec): void {
-    this.spec = spec;
     this.check = checkSpec(spec);
-    if (this.check !== null) {
-      // Nothing is sent; what was shown of an earlier search stays until a search is sent.
-      this.update();
-      return;
-    }
-    this.start(spec, 0, null);
+    if (this.check !== null) { this.update(); return; }
+    this.start({ ...spec }, 0, null);
   }
 
   /** Another page of the search shown, in the mode it started in (also while a page waits: "Previous page"). */
   goTo(offset: number): void {
     const page = this.page;
-    if (this.spec === null || page === null || page.mode === null) return;
+    if (page === null || page.mode === null) return;
     const window = this.windows.get(page.mode);
     if (!offsetAllowed(offset, window)) { this.check = { kind: "offset" }; this.update(); return; }
     this.check = null;
-    this.start(this.spec, offset, { mode: page.mode, automatic: page.automatic, fallback: page.fallback });
+    this.start(page.spec, offset, { mode: page.mode, automatic: page.automatic, fallback: page.fallback });
   }
 
-  /** Retry of a failed search: the same page again. */
+  /** Retry of a failed search: the same page of the same search again. */
   retry(): void {
     const page = this.page;
-    if (this.spec === null || page === null || page.status !== "failed") return;
-    this.start(this.spec, page.offset, page.offset === 0 ? null : { mode: page.mode!, automatic: page.automatic, fallback: page.fallback });
+    if (page === null || page.status !== "failed") return;
+    this.start(page.spec, page.offset, page.offset === 0 ? null : { mode: page.mode!, automatic: page.automatic, fallback: page.fallback });
   }
 
   /** The person opened a hit (its room page tells when the message is gone, 9g). */
@@ -333,36 +336,46 @@ export class Search {
   /** Whether the search holds or reads something privileged (rule 9.13.7). */
   holdsPrivileged(): boolean {
     const page = this.page;
-    return page !== null && (page.privileged || (this.spec !== null && this.deps.privileged(this.spec.room)));
+    return page !== null && (page.privileged || this.deps.privileged(page.spec.room));
   }
 
   /**
-   * A new read authority (rule 9.13). `reduce`: what may be shown can have shrunk: what the search read goes, and it is
-   * read again under the new authority. Otherwise an answer it shows stays and one it awaited is asked for again. A
-   * privileged search is read only once the role is confirmed (`confirming`).
+   * A new read authority (rule 9.13); the workspace calls it before it starts any read of the new authority or tells
+   * anybody. `reduce`: what may be shown can have shrunk: what the search read goes, with the opened hit's marker, and
+   * it is read again under the new authority. Otherwise an answer it shows stays and one it awaited is asked for again.
+   * A privileged search is read only once the role is confirmed (`confirming`).
    */
   revised(reduce: boolean): void {
-    const page = this.page;
-    if (this.spec === null || page === null) return;
-    this.controller?.abort();
-    if (page.status === "failed" && page.result === null) return;
-    if (page.status === "done" && !reduce && !page.privileged) return;
-    this.start(this.spec, page.offset, page.mode === null ? null : { mode: page.mode, automatic: page.automatic, fallback: page.fallback });
+    if (reduce) this.opened = null;
+    this.restart(reduce);
   }
 
-  /** A `rooms` frame purged privileged data: a privileged search's hits, excerpts and counts go at once; it is read again
-   * once the role is confirmed. A search of member rooms is kept (or asked again, if it was under way). */
-  purged(): void { this.revised(false); }
+  /** A `rooms` frame purged privileged data: a privileged search's hits, excerpts and counts go at once, with the opened
+   * hit's marker; it is read again once the role is confirmed. A search of member rooms is kept (or asked again, if it
+   * was under way). */
+  purged(): void {
+    this.opened = null;
+    this.restart(false);
+  }
 
   /** The workspace ended: nothing of the search stays. */
   dispose(): void {
     this.controller?.abort();
     this.controller = null;
-    this.spec = null;
     this.page = null;
     this.check = null;
     this.opened = null;
     this.cached = null;
+  }
+
+  private restart(reduce: boolean): void {
+    const page = this.page;
+    this.cached = null;
+    if (page === null) return;
+    this.controller?.abort();
+    if (page.status === "failed" && page.result === null) return;
+    if (page.status === "done" && !reduce && !page.privileged) return;
+    this.start(page.spec, page.offset, page.mode === null ? null : { mode: page.mode, automatic: page.automatic, fallback: page.fallback });
   }
 
   private update(): void {
@@ -403,7 +416,7 @@ export class Search {
     const controller = new AbortController();
     this.controller = controller;
     const page: SearchPage = {
-      offset, mode: carried?.mode ?? null, automatic: carried?.automatic ?? spec.mode === "automatic", fallback: carried?.fallback ?? null,
+      spec, offset, mode: carried?.mode ?? null, automatic: carried?.automatic ?? spec.mode === "automatic", fallback: carried?.fallback ?? null,
       privileged: this.deps.privileged(spec.room), status: "loading", waiting: null, result: null, error: null, check: null, notFound: false,
     };
     this.page = page;
@@ -414,42 +427,48 @@ export class Search {
     const abort = () => controller.abort();
     authority.signal.addEventListener("abort", abort, { once: true });
     if (authority.signal.aborted) controller.abort();
-    void this.execute(spec, page, controller.signal, authority).catch((defect: unknown) => queueMicrotask(() => { throw defect; }))
+    void this.execute(page, controller.signal, authority).catch((defect: unknown) => queueMicrotask(() => { throw defect; }))
       .finally(() => authority.signal.removeEventListener("abort", abort));
   }
 
-  private async execute(spec: SearchSpec, page: SearchPage, signal: AbortSignal, authority: ReadAuthority): Promise<void> {
+  /** Runs `page` to its answer. It writes only into `page`: an answer whose page is no longer on screen changes nothing
+   * shown. `request` answers only while `current` holds (else `Aborted`). */
+  private async execute(page: SearchPage, signal: AbortSignal, authority: ReadAuthority): Promise<void> {
+    const spec = page.spec;
     const current = () => authority.current() && this.page === page && !signal.aborted;
     /** The `unavailable` that is being retried, and the mode it answered. */
     let retried: { failure: ApiFailure; mode: SearchMode } | null = null;
     try {
       for (;;) {
-        if (page.mode === null || retried !== null) {
-          const capabilities = retried !== null || !this.fresh() ? await this.readCapabilities(signal, current) : this.capabilities!;
-          if (!current()) return;
-          const offered = offeredModes(capabilities, spec.kind);
-          if (page.mode === null || (page.automatic && page.offset === 0)) {
-            if (page.automatic) {
-              const hybrid = offered.includes(SearchMode.Hybrid);
-              if (!hybrid && !offered.includes(SearchMode.Lexical)) { this.refuse(page, { kind: "kind-not-indexed" }); return; }
-              page.mode = hybrid ? SearchMode.Hybrid : SearchMode.Lexical;
-              // The fallback's reason: the answer that refused Hybrid, or the capabilities that never listed it.
-              page.fallback = hybrid ? null : retried !== null && retried.mode === SearchMode.Hybrid ? retried.failure.message : page.fallback ?? SEMANTIC_NOT_CONFIGURED;
-            } else {
-              const chosen = spec.mode;
-              if (chosen === "automatic") throw new Error("search invariant: a page the person chose the mode of, of an automatic search");
-              // An explicit mode the server does not list is refused before sending; never replaced.
-              if (retried === null && !offered.includes(chosen)) { this.refuse(page, { kind: "mode-not-offered", mode: chosen }); return; }
-              page.mode = chosen;
-            }
+        // Before any search request: capabilities older than their bound are read again (a page's request too); the
+        // retry of an `unavailable` reads them again whatever their age.
+        const capabilities = retried !== null || !this.fresh() ? await this.readCapabilities(signal, current) : this.capabilities!;
+        if (!current()) return;
+        const offered = offeredModes(capabilities, spec.kind);
+        if (page.mode === null) {
+          if (page.automatic) {
+            const hybrid = offered.includes(SearchMode.Hybrid);
+            if (!hybrid && !offered.includes(SearchMode.Lexical)) { this.refuse(page, { kind: "kind-not-indexed" }); return; }
+            page.mode = hybrid ? SearchMode.Hybrid : SearchMode.Lexical;
+            page.fallback = hybrid ? null : SEMANTIC_NOT_CONFIGURED;
+          } else {
+            const chosen = spec.mode;
+            if (chosen === "automatic") throw new Error("search invariant: a page the person chose the mode of, of an automatic search");
+            // An explicit mode the server does not list is refused before sending; never replaced.
+            if (!offered.includes(chosen)) { this.refuse(page, { kind: "mode-not-offered", mode: chosen }); return; }
+            page.mode = chosen;
           }
+        } else if (retried !== null && page.automatic && page.offset === 0 && retried.mode !== SearchMode.Lexical && offered.includes(SearchMode.Lexical)) {
+          // The one retry of an automatic first page is Lexical (8.5, 10.3); the notice shows the answer's message.
+          page.mode = SearchMode.Lexical;
+          page.fallback = retried.failure.message;
         }
-        const mode = page.mode!;
+        // Otherwise the mode stays: an explicit mode and a later page are retried as they were asked.
+        const mode = page.mode;
         if (!offsetAllowed(page.offset, this.windows.get(mode))) { this.refuse(page, { kind: "offset" }); return; }
         const request = searchRequest(spec, mode, page.offset);
         try {
           const result = await this.deps.request("search", request, signal, current);
-          if (!current()) return;
           if (!answers(request, result, this.deps.account())) throw new InvalidResponse(200, "the search answer does not match its request");
           if (result.rankingLimit !== undefined) this.windows.set(mode, result.rankingLimit);
           page.result = result;
@@ -458,7 +477,7 @@ export class Search {
           this.update();
           return;
         } catch (error) {
-          if (error instanceof Aborted || !current()) return;
+          if (error instanceof Aborted) return;
           // One retry of an `unavailable`, after its stated wait (the route's pause), with the capabilities read again.
           if (retried === null && error instanceof ApiFailure && error.code === FAILURE_CODE.unavailable && this.deps.retryAt(error) !== null) {
             retried = { failure: error, mode };
@@ -472,10 +491,19 @@ export class Search {
         }
       }
     } catch (error) {
+      // What follows reaches beyond the page (the workspace's loss of a room, its end): only for the current page.
       if (error instanceof Aborted || !current()) return;
-      if (error instanceof ApiFailure && error.code === FAILURE_CODE.notFound && spec.room !== null) page.notFound = true;
-      else if (this.deps.refused(error)) return;
-      else if (error instanceof ApiFailure) page.error = { network: false, message: error.message, retryAt: this.deps.retryAt(error) };
+      if (error instanceof ApiFailure && error.code === FAILURE_CODE.notFound && spec.room !== null) {
+        page.notFound = true;
+        page.waiting = null;
+        page.status = "failed";
+        // A loss of the room (rule 9.13.8); the refusal stays and is not asked again by itself.
+        this.deps.lost(spec.room);
+        this.update();
+        return;
+      }
+      if (this.deps.refused(error)) return;
+      if (error instanceof ApiFailure) page.error = { network: false, message: error.message, retryAt: this.deps.retryAt(error) };
       else if (error instanceof InvalidResponse) page.error = { network: false, message: error.message, retryAt: null };
       else if (error instanceof NetworkFailure) page.error = { network: true, message: error.message, retryAt: null };
       else throw error;
