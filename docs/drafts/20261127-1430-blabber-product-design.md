@@ -1,15 +1,19 @@
 # Blabber: the product step (design, staged plan, decisions)
 
-Status of this revision (revision 2, 2026-11-27): the document brought in line with what was decided and built
-since the first version. The owner answered Q204 to Q217. The contract 0.2.0 was built and compiled, its open
-points were settled by the rulings R1 to R36 of the contract's owner (the orchestrating session), and it was frozen
-with R24 to R30. Units U0, U1, U2, U3, U4, U5, U7, U9, U11 and U1f are built and merged on the branch
-`product/blabber`. The owner confirmed the dashboard's mockup and the Pi status pane
-(Q217); its build brief is committed beside this file as
-`docs/drafts/20261127-1900-blabber-dashboard-build-brief.md`. This revision describes `product/blabber` at commit
-`2c444ad4` and the orchestrator's log up to its entry of 19:18 UTC. Text about work that is not built is the
-specification of that work and carries no tag. Nothing of the product is on `main`: by Q211 it lands in one merge
-at the end.
+Status of this revision (revision 3, 2026-11-28): the document brought in line with what was built and decided
+since revision 2. Since then accounts (U8), search (U13), the live socket in the contract suite (U9b), the status
+pane (U5c), the extension's search action (U5b) and the Home Manager server module (U10, with the fix U10b) were
+built, reviewed and merged on `product/blabber`; the account refactor's stages 1 to 3 landed on `main`; the
+contract's owner (the orchestrating session) issued the rulings R37 to R53 and the rules of the dashboard; the owner
+answered Q219 to Q231, and Q233 is open. The dashboard's first part (U15) is built on two branches that are in their
+last review round and not merged. This revision describes `product/blabber` at commit `83434bc5`, the two U15
+branches as read at 13:55 UTC on 2026-11-28 (`product/blabber-u15` at `9f53bf47` with three uncommitted files of its
+last round in its worktree; `product/blabber-u15p` at `7d5ba4c2`), and the orchestrator's records up to its block
+"STATE AT 14:05 UTC". Text about work that is not built is the specification of that work and carries no tag.
+Nothing of the product is on `main`: by Q211 it lands in one merge at the end.
+
+Revision 2 (2026-11-27) described `product/blabber` at `2c444ad4`, with the rulings R1 to R36 and the owner's
+answers Q204 to Q217. Its text was replaced where this revision says so ("Changes in revision 3").
 
 First version: a draft for the owner's review, written 2026-11-27 from sources and revised once the same day after
 an independent review. Nothing was built or run for it. It follows the design draft
@@ -22,17 +26,29 @@ branch at commit `13226cf1`; four surveys of this
 repository's precedents (accounts, indexing, dashboard, packaging) written the same day by four agents. The
 surveys read the pilot one commit earlier (`c2a7833e`) and nobody had verified them.
 
-What was read for this revision: the branch `product/blabber` at `2c444ad4` (the model, `blabber/README.md`,
+What was read for revision 2: the branch `product/blabber` at `2c444ad4` (the model, `blabber/README.md`,
 `blabber/contract-suite/README.md`, the extension's README, `nix/hm/blabber.nix`, the migration, `flake.nix`); the
 branch `refactor/account-http` at `58c40b55` (the record of the account HTTP deduplication); the owner's answers,
 the contract rulings and the orchestrator's log, kept in the orchestrator's working directory
 (`.local/blabber-product/` of the main checkout, not tracked); the build brief of the confirmed mockup.
 
+What was read for revision 3: on `product/blabber` at `83434bc5` the model, `blabber/README.md`,
+`blabber/contract-suite/README.md`, the extension's README, the Home Manager modules `nix/hm/agentic-services-*.nix`
+and `nix/hm/blabber.nix` with their checks, `scripts/verify` and the aggregate `verify-blabber` of `flake.nix`; on
+`product/blabber-u15` the README of `blabber/web` and the parts of its sources it names; on `product/blabber-u15p`
+`blabber/README.md` ("Web root") and `nix/tests/blabber-proxy.nix`; in the orchestrator's working directory
+`owner-decisions.md`, `contract-rulings-5.md` to `-7.md`, the builders' reports and the reviews under `units/`, the
+blocks "STATE AT" of `RESUME.md` from 12:06 to 14:05 UTC and the entries of `STATE.md` they cite. Three readers (agents
+of this revision) extracted the facts of the module, the extension and the dashboard with file and line; the
+statements built on them were checked against the files named here where this revision quotes them.
+
 Evidence tags:
 
 - **[repo]** read in this repository, with the path. A path that starts with `pilot:` is on the pilot branch at
-  `13226cf1`; `product:` on `product/blabber` at `2c444ad4`; `refactor:` on `refactor/account-http` at
-  `58c40b55`. Every other path is on `main`; line numbers of such paths are those of `feab9a9b`.
+  `13226cf1`; `product:` on `product/blabber` at `83434bc5` (revision 2 read it at `2c444ad4`); `u15:` on
+  `product/blabber-u15` at `9f53bf47`; `u15p:` on `product/blabber-u15p` at `7d5ba4c2`; `refactor:` on
+  `refactor/account-http` at `58c40b55` (the branch is gone since stage 3 landed; its record is on `main`). Every
+  other path is on `main`; line numbers of such paths are those of `feab9a9b`.
 - **[run]** observed: in the pilot's suites or in its run with real Pi sessions, as recorded in section 14 of the
   draft; or, for this revision, in a named run that the orchestrator's log or a README records, with its commit
   and whose run it was: a unit's **builder** (its own run, often the inner loop) or the **orchestrator** (a check
@@ -73,11 +89,50 @@ One independent review returned 15 blockers and 5 advisories. All were applied; 
 | advice-04 | Aliases are usable only where the proxy listens; the proxy listener gets the same sanitised error logging as Haystack's and is what the browser check drives | 11.3 |
 | advice-05 | The design is one commit | — |
 
+## Changes in revision 3
+
+What changed against revision 2, for a reader of revision 2:
+
+- **Decisions.** Q220 (the rerun rule), Q230 and Q231 (the two intermittent tests of other services) and the open
+  Q233 (the web root's window at start) are added, verbatim. Decisions about side work are one line each under
+  "Related work on `main`". The open table of revision 2 (Q219 to Q221) is gone: all three are answered.
+- **Rulings R37 to R53** are stated where they bind: search (R37 to R48) in section 8, accounts and the live
+  socket (R49 to R53) in sections 4, 6 and 7. R48 is marked as a ruling of the contract's owner told to the owner
+  and not confirmed by the owner.
+- **Section 4 describes the accounts as built (U8):** the credentials per route as a table, how an account event
+  reaches the live hub, the 429 and 503 answers, the configuration members, what Blabber inherits from the shared
+  module, and the two limits of the shared library for the indexing preference (new 4.11). Statements of revision 2
+  that U8 was still to build are removed.
+- **Section 8 describes search as built (U13):** labels and principals, the exact scan, the two admissions of the
+  endpoint, the preference in the library's account-controlled form, the checks of limits at start, R44 as amended
+  and R48 with its two exceptions (new 8.8). "Not built yet" and "pinned by the search unit (R7)" are removed.
+- **Section 9 states the dashboard's rules as numbered rules (new 9.13 to 9.20):** the single authority epoch,
+  frames as hints, limits and refusals, the administrator's view held apart, no body trusted before its shape is
+  checked (carried finding C1), the web root as a snapshot loaded at start with its residual (Q233), the test rules,
+  and the accepted differences from the confirmed mockup. The sentence "nothing of the dashboard is built yet" is
+  replaced by the state of U15.
+- **Section 7.1:** the web root is served by the server from a snapshot, and the module's listener passes `/` to
+  it; revision 2 said that the proxy serves the files itself.
+- **Section 10** describes the search action and the status pane as built, and the two known gaps (no "blocked on
+  user"; results of `read` and `who` not withheld after a membership change).
+- **Section 11** describes the Home Manager server module as built (options, units, credentials, the operator's
+  hash derived once, the listener, `webRoot`, the cutover), lists the checks that exist with their membership in
+  `scripts/verify blabber`, the three on-demand checks, the rerun rule and the landing script.
+- **Section 13** gives the state of every unit with its commit, and for each unit not done its goal, what it owns,
+  what it depends on and an exit check that follows what was decided: U15's three deviations from revision 2's exit
+  check, C1 as U16's first task, the Chromium cases of taking back the administrator's view in U17's exit check, U18
+  against R37 to R48, the integration unit and the final verification. The diagram is redrawn.
+- **Sections 12 and 14** state as properties what the reviews of U8, U10, U13 and U15 found and had fixed, the
+  stated residuals, and the open points (Q233; Haystack's two observations; the 31 shared contract cases that do
+  not run against the real server).
+- **Appendix A** is the model as it is on `product/blabber` at `83434bc5`.
+
 ## Decisions of the owner
 
 The answers as given in the decision inbox, verbatim, spelling as written (the orchestrator's file
 `owner-decisions.md`). Each answer applies only to its question. Q212, Q214 and Q215 concern the checks and the
-account code of the other services; they are listed because they were decided during this step.
+account code of the other services; they are listed because they were decided during this step. Decisions after
+Q217 that concern only side work are one line each under "Related work on `main`" below.
 
 | Id | Question | Answer (verbatim) | What follows |
 |---|---|---|---|
@@ -91,9 +146,9 @@ account code of the other services; they are listed because they were decided du
 | Q211 | Land the server in `main` early (switched off by default), or everything in one merge at the end? | One merge at the end; `main` is merged into the product branch regularly meanwhile | No first landing (section 13.5). |
 | Q212 | About 20 "must not" assertions in the Nix checks of Haystack, Manure and Chronicle cannot fail. Fix them now, as a change of its own? | Fix them now on a branch of its own, run `scripts/verify all`, report what turns red, and merge only if everything passes | Done: 22 assertions in 8 files corrected, `scripts/verify all` passed, merged into `main` as `64b64d07` **[run]** (the orchestrator's verification of record on `64b64d07`). |
 | Q213 | Does a message you write in the dashboard count as "your next prompt" for a session's safety limits? | For the budget only: it restores the wake budget, but a session you aborted or that restarted uncleanly still waits for a prompt in its terminal, and the dashboard tells you so | Sections 5.2 and 10.1; the contract carries the states (rulings R24, R25). |
-| Q214 | The comparison of Haystack, Manure and Chronicle found behaviour that looks like defects. Which of them should be fixed, after the move to shared code? | Fix the three security-relevant ones (1 to 3), each as its own change with a failing test first; record the minor ones | Three fixes after the refactor's stages (section 4.9); not started. The minor ones are recorded in `refactor:docs/drafts/20261127-1800-account-http-deduplication.md`. |
-| Q215 | Four more assertions cannot fail, for a different reason than the ones just fixed. Fix them the same way? | Fix all four now, as before: a branch of its own, `scripts/verify all` and the on-demand VM check, report what turns red, merge only if everything passes | Built; `scripts/verify all` passed; the on-demand VM check did not boot in the builder's run on `85a968e1` under load, then passed in the orchestrator's verification of record on the rebased tree `4a8485bc` **[run]** (section 14). Not landed: held for Q220. |
-| Q216 | Account-code deduplication and its three fixes: land each stage on `main` when it is verified, or hold all of it until Blabber's final merge? | Land each stage and each fix on `main` when it is verified and reviewed; I am told at each landing | The refactor reaches the product branch through `main` (section 13.5). Stages 1 and 2 are verified; their landings wait for Q220. |
+| Q214 | The comparison of Haystack, Manure and Chronicle found behaviour that looks like defects. Which of them should be fixed, after the move to shared code? | Fix the three security-relevant ones (1 to 3), each as its own change with a failing test first; record the minor ones | Three fixes after the refactor's stages (section 4.9); not started at 14:05 UTC on 2026-11-28. The minor ones are recorded in `docs/drafts/20261127-1800-account-http-deduplication.md`. |
+| Q215 | Four more assertions cannot fail, for a different reason than the ones just fixed. Fix them the same way? | Fix all four now, as before: a branch of its own, `scripts/verify all` and the on-demand VM check, report what turns red, merge only if everything passes | Built; the on-demand VM check did not boot in the builder's run on `85a968e1` under load, then passed in the orchestrator's verification of record on the rebased tree `4a8485bc` **[run]** (section 14). Landed on `main` at 20:54 UTC on 2026-11-27 (`738318ca`) by the orchestrator's landing script. |
+| Q216 | Account-code deduplication and its three fixes: land each stage on `main` when it is verified, or hold all of it until Blabber's final merge? | Land each stage and each fix on `main` when it is verified and reviewed; I am told at each landing | The refactor reaches the product branch through `main` (section 13.5). Stages 1 and 2 landed at 19:33 UTC on 2026-11-27 (`17988993`, `40ef1386`), stage 3 at 22:16 UTC (`3a73d7c5`), each after `scripts/verify all` on the landed tree **[run]** (the orchestrator's landing runs). Stage 4 (Manure) was started at 14:05 UTC on 2026-11-28. |
 | Q217 | Do you confirm the dashboard mockup and the Pi status pane as shown? | Confirmed as shown, with the recommended variant of each choice | The recommended variant of each of the 17 choices is the product; the contract was frozen after it (rulings R24 to R30; sections 6.2, 9). |
 
 How two answers were applied where their wording left room, as stated to the owner at the time:
@@ -105,14 +160,40 @@ How two answers were applied where their wording left room, as stated to the own
   budget; a message to the whole room restores nothing; no chat message lifts a hold. The owner confirmed the
   mockup that draws this (Q217).
 
-Open at the time of this revision (questions and options verbatim from `owner-decisions.md`, "Open questions,
-verbatim"; unanswered at 19:20 UTC):
+Decided after revision 2 and binding on the product or its verification (answers verbatim, from
+`owner-decisions.md`, "Answers of 2026-11-27, 19:30 to 19:33 UTC (verbatim)"):
+
+| Id | Question | Answer (verbatim) | What it means here |
+|---|---|---|---|
+| Q220 | "Verification on an overloaded machine: tests that measure real time have failed twice. May I run once more on a quieter machine and land if that passes, as a standing rule?" | Yes, as a standing rule: one new run when the machine is quieter, both runs reported, land if it passes; if the same test fails again, stop and investigate | The rerun rule of section 11.9: a failed verification of record gets at most one rerun behind a stricter load gate; both runs are reported; a second failure of the same test stops the work for an investigation. |
+| Q230 | (the product verification failed in two tests of other services) | Both: rerun once now, and investigate the two tests in parallel (reproduce each in a loop, find the cause, report; no code change without asking) | `product/blabber` at `25b2e889` (accounts merged) failed `scripts/verify all` in a test of Haystack and one of Chronicle; the one rerun passed **[run]** (the orchestrator's runs, 01:50 and 07:36 UTC on 2026-11-28); both failures were found to be defects of the tests (section 14, item 13). |
+| Q231 | (the two intermittent tests) | Fix both tests: Haystack waits for the reload through a marker; Chronicle asserts at most workers + 1 checks per socket | Corrected in the tests only, landed on `main` as `f9de7316` at 10:38 UTC on 2026-11-28 after `scripts/verify all` **[run]** (the orchestrator's landing run); merged into `product/blabber` with `38485c81`. |
+
+Open at the time of this revision (filed 13:35 UTC on 2026-11-28, unanswered at 14:05 UTC; question and options
+verbatim from `owner-decisions.md`, "Open question, verbatim"):
 
 | Id | Question (verbatim) | Options as filed | Bearing on this step |
 |---|---|---|---|
-| Q219 | "Repository checks: thirteen more assertions, outside the four files, can pass when the command they test fails. Fix them too?" | fix the five where a failing command is ignored and leave the eight; fix all thirteen; fix none | None: not about Blabber. |
-| Q220 | "Verification on an overloaded machine: tests that measure real time have failed twice. May I run once more on a quieter machine and land if that passes, as a standing rule?" | yes, as a standing rule (one new run when the machine is quieter, both runs reported, land if it passes; if the same test fails again, stop and investigate); no (a failed verification blocks that landing until the owner has looked at it); yes, and also make those two tests independent of machine load, as work of its own | Until it is answered, nothing lands on `main` from a tree with a failed run, and the orchestrator holds the three landings that queued behind that rule: the refactor's stages 1 and 2 and the Q215 fix. That holds the path to accounts in Blabber (section 13.5). |
-| Q221 | "Sandbox launcher (`yolo`): a review found six weaknesses in how it passes service tokens into the sandbox. They exist today for Haystack's and Manure's tokens. Fix them?" | fix 1 to 5 now on a branch of its own, each reproduced first, and write up 6 for a macOS machine; reproduce all six and report, change nothing yet; record them as a GitHub issue; leave it to the owner | Not about Blabber's own code; Blabber's client module registers its token file with that launcher (section 11.4). |
+| Q233 | "Blabber's server reads its dashboard files at start with a small window in which someone who can write into that directory could make it read a file from outside it. Accept this with a documented precondition, enforce the precondition, or bring Manure's file-access bridge to Blabber?" | accept (README precondition; the packaged root is immutable); enforce at start (ownership and mode of every directory from / down, sshd-style); close it properly (Manure's bridge into a shared module, linked into Blabber's native executable). Meanwhile option 1 is being built; options 2 and 3 can be added later. | Option 1 is built on `product/blabber-u15p` (rule 9.18). Not blocking: options 2 and 3 can be added later. |
+
+Told to the owner by the orchestrator and not confirmed by the owner (from `RESUME.md`, 20:3x UTC on 2026-11-27):
+that "indexing off" pauses and keeps index data. This is ruling R48 of the contract's owner (section 8.8); this
+document calls it a ruling of the contract's owner (the orchestrator), not a decision of the owner.
+
+**Related work on `main`** (decided during this step, not part of Blabber; one line each):
+
+- Q212: 22 assertions that could not fail, corrected; landed as `64b64d07`.
+- Q215: four more such assertions; landed as `738318ca` (20:54 UTC, 2026-11-27).
+- Q219 ("Fix all thirteen"): thirteen further assertions; landed as `a0973b81` (21:44 UTC, 2026-11-27).
+- Q221 ("Fix 1 to 5 now on a branch of its own, each reproduced first; write up 6 for a macOS machine"): the
+  sandbox launcher's token channels; landed as `f4388971` (23:40 UTC, 2026-11-27).
+- Q224 and Q226: the clipboard proxy tests end only the helpers they started, by process id; landed as `b428c21c`
+  and `408246cd`.
+- Q227 ("Leave both as they are"): a partial token in one transcript; nothing redacted or rotated; closed.
+- Q228 ("Add all five to the write-up; change nothing"): `docs/drafts/20261127-1954-yolo-darwin-token-findings.md`,
+  landed as `0abfde7f`.
+- Q216, the account deduplication's stages: 1 and 2 landed at 19:33 UTC, stage 3 at 22:16 UTC on 2026-11-27; stage
+  4 (Manure) started at 14:05 UTC on 2026-11-28; stage 5 (Chronicle) and the three fixes of Q214 not started.
 
 ## 1. Summary
 
@@ -139,21 +220,23 @@ connector for Claude Code and Codex; multiple server replicas; attachments.
 
 **What it changes outside Blabber.** Small additions to shared code (a fourth service name in a handful of
 lists). The account HTTP code of Haystack, Manure and Chronicle moves into `shared/service-auth` in five stages,
-with three fixes after them (Q204, Q214); stages 1 to 3 are on Blabber's path. The shared retrieval code gained a
-set of principals per query and a purge of deleted sources (Q206; built as U7).
+with three fixes after them (Q204, Q214); stages 1 to 3, which Blabber needs, are on `main`. The shared retrieval
+code gained a set of principals per query and a purge of deleted sources (Q206; built as U7), and a parameter that
+selects an exact semantic scan (U13). The Home Manager stack's credential helper derives a new operator's password
+hash once instead of twice, for Haystack and Manure too (U10b).
 
 **Decisions.** Every decision that the first version asked for is answered; the section "Decisions of the owner"
-above lists them with what follows from each. Three questions are open; none of them changes this design, and
-Q220 holds a landing on the path to accounts (section 13.5). The product speaks contract version 0.2.0 only
-(section 6.3).
+above lists them with what follows from each. One question is open, Q233; it does not block any unit. The product
+speaks contract version 0.2.0 only (section 6.3).
 
-**State and order of work.** Built and merged on `product/blabber`: the bootstrap, the contract and its client
-suite, the server core, the native package, the extension on the new contract, the shared retrieval changes, the
-live socket, the Home Manager client module and the contract freeze. Running: the status pane, search in the
-server, and stage 3 of the account refactor. Next on the critical path: the refactor's stages land on `main`, `main` is merged into the
-product branch, then accounts in Blabber's server. After them: the server module, the native acceptance, search
-and the dashboard, then one integration run with real browsers and real Pi sessions, the final verification and
-the one merge. Section 13 has the details.
+**State and order of work.** Built, merged and verified on `product/blabber` at `83434bc5` (`scripts/verify all` and
+the three on-demand checks, the orchestrator's runs of 12:12 to 12:46 UTC on 2026-11-28): the bootstrap, the contract
+and its client suite with the live socket, the server core with the live socket, search and accounts, the native
+package, the extension with the status pane and the search action, the shared retrieval changes, and the Home
+Manager client and server modules. In its last review round, not merged: the dashboard's first part (U15). Next:
+participation (U16), moderation and the administrator's views (U17) and the search view (U18), then one integration
+unit with real browsers and real Pi sessions against the packaged executable behind the module's proxy, the final
+verification and the one merge. Section 13 has the details.
 
 ## 2. Scope and non-goals
 
@@ -210,8 +293,8 @@ Additions beyond the list, each small and each needed by something in it:
   in U3 **[repo]** (`product:blabber/README.md`, "Retention and absence").
 - Enforcing the version header that the extension sends and the pilot server ignored. Built in U3 (rulings R10,
   R16) **[repo]** (`product:blabber/README.md`, "API").
-- A table that binds every declared account id to one principal (section 4.3). The table exists in the schema
-  and is not used yet **[repo]** (`product:blabber/migrations/0001-initial.sql`, `declared_ids`).
+- A table that binds every declared account id to one principal (section 4.3). Built in U8 **[repo]**
+  (`product:blabber/README.md`, "Accounts", "A declared id names one principal").
 
 ## 3. What changes relative to the pilot
 
@@ -223,18 +306,18 @@ tests (`wc -l` on `13226cf1`).
 | Contract `blabber/models/current.baboon` (0.1.0) | replace | Became 0.2.0 (appendix A); the 0.1.0 file is removed; the server registers one version (section 6.3). Done in U1, frozen in U1f **[repo]** (`product:blabber/models/current.baboon`). |
 | Generated code `blabber/generated/` | change | Regenerated by `blabber/scripts/generate.sh`; never edited by hand. |
 | Chat semantics: order, idempotent post, visibility, long poll, limits, retention (`application/`, `storage/`, `domain/`) | keep | Extended for people, archive, forward history, read marks (U3). The contract suites on the in-memory store and on PostgreSQL stay the method: `blabber-jvm` passed as a Nix check on `689a6c5c` with 258 cases, 120 of them on PostgreSQL **[run]** (the orchestrator's check). |
-| `auth/Auth.scala` (72 lines: declared users, bearer only, read once at start) | replace | The shared account model (section 4), through the shared module (Q204). Until U8 the pilot's configured tokens are the server's only callers **[repo]** (`product:blabber/README.md`, "Configuration"). |
-| `Principal` with `admin` and `displayName` from the configuration **[repo]** (`pilot:blabber/server/src/main/scala/blabber/domain/Model.scala:52`) | replace | Done in U3: a `Caller` per request (account id and type, display name, credential kind, credential id, the account's administrator flag) from the port `http.Callers`; a caller acts as an administrator only on a browser session **[repo]** (`product:blabber/README.md`, "For the accounts unit"). |
-| `Config.scala` (every member required, no unknown member) | change | Gained `administrators.othersDirect` (U3) and the block `live` (U9) **[repo]** (`product:blabber/docs/config.example.json`). Still to come: the `auth` members of Haystack, `authReloadMs` and `webRoot` (U8), `indexing` and `retrieval` (U13). Stays strict about unknown members. |
-| `http/Http.scala` (128 lines, bearer JSON routes) | change | Gained the routes of people and of the archive (U3) and the live socket (U9). Still to come: cookie authentication and the account routes (U8), search (U13), the static web root (U15). |
+| `auth/Auth.scala` (72 lines: declared users, bearer only, read once at start) | replace | Done in U8: the shared account model (section 4) through the shared module (Q204); `auth/Accounts.scala` is the wiring, `auth/Auth.scala` the configuration, `auth/DeclaredIds.scala` Blabber's rule on declared ids **[repo]** (`product:blabber/README.md`, "Accounts"). |
+| `Principal` with `admin` and `displayName` from the configuration **[repo]** (`pilot:blabber/server/src/main/scala/blabber/domain/Model.scala:52`) | replace | Done in U3: a `Caller` per request (account id and type, display name, credential kind, credential id, the account's administrator flag) from the port `http.Callers`; a caller acts as an administrator only on a browser session **[repo]** (`product:blabber/README.md`, "Accounts", "Administrators"). |
+| `Config.scala` (every member required, no unknown member) | change | Gained `administrators.othersDirect` (U3), the block `live` (U9), `indexing` and `retrieval` (U13), and the `auth` members of Haystack with `reinstatedIds` and `authReloadMs` (U8) **[repo]** (`product:blabber/README.md`, "Configuration"). The required member `webRoot` comes with U15 **[repo]** (`u15p:blabber/README.md`). Stays strict about unknown members. |
+| `http/Http.scala` (128 lines, bearer JSON routes) | change | Gained the routes of people and of the archive (U3), the live socket (U9), search (U13), cookie authentication and the account routes (U8) **[repo]** (`product:blabber/README.md`, "API"). The static web root comes with U15 (`u15p:`). |
 | `http/Connections.scala` (notices a closed long poll through a `java.lang.reflect.Proxy` around the listener's sockets) | keep | Works under native image once its two proxies are registered **[run]** (U4's builder: on `71d0d657` with the pilot's server, again on `5c1d497c`), and a WebSocket upgrade passes through it on the JVM (U9) **[repo]** (`product:blabber/README.md`, "Disconnects"). What is still open is in section 14. |
 | `migrations/0001-initial.sql` | replace | Edited in place into the product schema and kept as the only migration: no product database exists that holds the pilot's schema. Installable by a role that owns the database without superuser rights **[repo]** (`product:blabber/README.md`). The product starts on an empty database (Q205). |
-| `scripts/pilot-server.sh` (301 lines) and `scripts/test-pilot-server.sh` (170) | remove | The product is deployed by Home Manager: a provided PostgreSQL, a rendered configuration, setup, migrate and serve units. Still on the branch: the extension's on-demand real-server leg starts its throwaway instance with it **[repo]** (`product:nix/pkg/pi-extensions/ponygirls-blabber/README.md`, "Tests"). Removed in U10. |
+| `scripts/pilot-server.sh` (301 lines) and `scripts/test-pilot-server.sh` (170) | keep, as a test tool | The product is deployed by Home Manager (section 11.3). By a ruling of the orchestrator for U10 the script stays as the throwaway server for tests and trials, under its name, because the real-server legs of the contract suite and of the extension start their instances with it; its header says so **[repo]** (`product:blabber/README.md`, "A throwaway server: `pilot-server.sh`"). |
 | `scripts/test-postgres.sh` | change | Done in U0: the runner binds itself to the owned PostgreSQL fixture, runs as a role without superuser rights, and refuses any other database **[repo]** (`product:blabber/README.md`, "Tests"; section 11.6). |
-| Pi extension `nix/pkg/pi-extensions/ponygirls-blabber` | change | Section 10. Done in U5 and U1f; delivery rules, wake journal, cursor rules and token binding stayed. The status pane is U5c (running). |
+| Pi extension `nix/pkg/pi-extensions/ponygirls-blabber` | change | Section 10. Done in U5 and U1f, the status pane in U5c and the search action in U5b; delivery rules, wake journal, cursor rules and token binding stayed. |
 | Extension tests against the in-memory service | change | Done in U2: the client contract suite and the in-memory service are in `blabber/contract-suite/`, and the extension runs them from there **[repo]** (`product:blabber/contract-suite/README.md`). |
-| `tests/run-real.sh` (starts the pilot script) | keep, on demand | The extension's real-server leg: the shared suite with the extension's client against a throwaway instance, not part of the flake check **[repo]** (extension README, "Tests"). The suite against the packaged executable is the check `blabber-native` in U12. |
-| No dashboard, live socket, account routes, search, package, modules, verify target | add | The native package, the verify target, the client module and the live socket exist; the rest is in sections 4 to 11. |
+| `tests/run-real.sh` (starts the pilot script) | keep, on demand | The extension's real-server leg: the shared suite with the extension's client against a throwaway instance, not part of the flake check **[repo]** (extension README, "Tests"). The contract suite against the packaged executable is the open unit U12 (section 13.3). |
+| No dashboard, live socket, account routes, search, package, modules, verify target | add | All exist on `product/blabber` except the dashboard, whose first part is in its last review round (U15). |
 
 **The running pilot instance.** It keeps running from the pilot branch, as the transient service the owner
 starts by hand (Q198), until the owner has deployed the product through Home Manager. Then it is stopped, and its
