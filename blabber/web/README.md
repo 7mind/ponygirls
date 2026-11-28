@@ -144,9 +144,11 @@ context's clock is paused (Playwright's clock is the context's, shared by its ta
 and every context's in one-second steps
 and after each waits until every live connection is quiet: each control ping of the service has the browser's pong,
 confirmed received by the service through a control ping of the harness that the bridge answers in order, and each ping
-of a page that reached the harness has its pong delivered. A ping of a page that has not reached the harness when a
-step ends is waited for at a later step, before its five-second deadline; that it arrives within those steps is not
-proven by the harness. Messages are found by their sequence; no failure prints a message's text, an input, a cookie or
+of a page that reached the harness has its pong delivered, and nothing is in transit between a page and the harness:
+every text frame a page's socket sent (Playwright's record of the page's socket) has reached the harness's connection
+for it, every frame the harness passed has been received by the page's socket, and a connection that ended has ended in
+the page. A heartbeat is asserted on one tab's current socket (`probe`: a pong to the ping of the step under test) and
+then as the page itself observed it (its connection popover: answered 0 s ago). Messages are found by their sequence; no failure prints a message's text, an input, a cookie or
 a secret.
 
 Participation (U16): `tests/participation.test.ts` runs the workspace's mutations through the bridge, with a transport
