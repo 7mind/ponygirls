@@ -2463,25 +2463,28 @@ other rows come from the packaging survey.
 
 ### 11.1 Files to add
 
-The column "State" says whether the path exists on `product/blabber` at `2c444ad4` **[repo]** (`git ls-tree`).
+The column "State" says whether the path exists on `product/blabber` at `83434bc5` (revision 2 checked `2c444ad4`),
+or on one of the two U15 branches **[repo]** (`ls` in the worktrees, 13:55 UTC on 2026-11-28).
 
 | Path | Content | Precedent | State |
 |---|---|---|---|
-| `blabber/contract-suite/` | The client contract as a TypeScript suite over a client factory, the in-memory service, the loopback HTTP bridge | `pilot:nix/pkg/pi-extensions/ponygirls-blabber/tests/client-contract.ts` and `tests/support/` (845 lines) | exists (U2) |
-| `blabber/server/src/main/scala/blabber/auth/` | Account configuration, service and routes over the shared module (Q204) | `haystack/server/src/main/scala/haystack/auth/` | U8 |
+| `blabber/contract-suite/` | The client contract as a TypeScript suite over a client factory, the in-memory service with the live socket, the loopback HTTP bridge | `pilot:nix/pkg/pi-extensions/ponygirls-blabber/tests/client-contract.ts` and `tests/support/` (845 lines) | exists (U2, U9b, U8); the shape checks `src/shapes.ts` on `u15p:` |
+| `blabber/server/src/main/scala/blabber/auth/` | Account configuration, wiring over the shared module, Blabber's rule on declared ids (Q204) | `haystack/server/src/main/scala/haystack/auth/` | exists (U8) |
 | `blabber/server/src/main/scala/blabber/http/LiveHub.scala` | The hub of section 7.2 | `haystack/.../http/LiveHub.scala` (53 lines) | exists (U9) |
-| `blabber/server/src/main/scala/blabber/retrieval/BlabberRetrieval.scala` | Projection, search, worker | `haystack/.../retrieval/HaystackRetrieval.scala` (88 lines) | U13 |
-| `blabber/server/src/test/scala/blabber/…` | Account, authority-lifetime, live, static-asset, search-visibility and archive suites | Haystack's suites for the same subjects | the live and archive suites exist; the others come with U8, U13, U15 |
-| `blabber/web/` | The dashboard: sources, `package.json` with its lock, Vite and TypeScript configuration, Node tests, browser tests | `haystack/web` | U15 to U18 |
-| `blabber/scripts/test.sh`, `test-native.sh`, `test-browser.sh` | The inner-loop dispatcher that `AGENTS.md` describes, and the runners of the native and browser checks | `haystack/scripts/test-browser.sh`, `haystack/scripts/test-current.sh` **[survey]** | `test-native.sh` exists (U4); no dispatcher yet |
-| `blabber/search-eval/` | The synthetic corpus with its version, the runner, the declared metrics | none in Haystack or Manure; `AGENTS.md`, "Search-quality experiments" | U14 |
-| `blabber/integration/` | The driver of the runs with real Pi sessions (U12a, U19) | none; the pilot's drivers were not committed **[run]** | U12a |
-| `blabber/docs/config.example.json` (rewritten), `blabber/docs/auth.md` | Every configuration member; the account contract | `haystack/docs/auth.md` | the example is rewritten for U3 and U9; `auth.md` with U8 |
-| `nix/pkg/blabber/package.nix`, `web.nix`, `test-dependencies.nix` | The executable joined with the web root; the locked web build; the locked test dependencies | `nix/pkg/haystack/` (14, 35 and 19 lines), checked | `package.nix` exists (the executable alone, U4); the others with U15 |
+| `blabber/server/src/main/scala/blabber/retrieval/` | Projection, indexer, the search index (`MessageProjection.scala`, `MessageIndexer.scala`, `SearchIndex.scala`) | `haystack/.../retrieval/HaystackRetrieval.scala` (88 lines) | exists (U13) |
+| `blabber/server/src/test/scala/blabber/…` | Account, authority-lifetime, live, static-asset, search-visibility and archive suites | Haystack's suites for the same subjects | exist (U3, U9, U13, U8); the web root's suite on `u15p:` |
+| `blabber/web/` | The dashboard: sources, `package.json` with its lock, Vite and TypeScript configuration, Node tests, browser tests | `haystack/web` | on `u15:` (U15); U16 to U18 add to it |
+| `blabber/scripts/test.sh`, `test-native.sh`, `test-browser.sh` | The inner-loop dispatcher that `AGENTS.md` describes, and the runners of the native and browser checks | `haystack/scripts/test-browser.sh`, `haystack/scripts/test-current.sh` **[survey]** | `test-native.sh` exists (U4); no dispatcher `test.sh` on any of the three branches |
+| `blabber/search-eval/` | The synthetic corpus with its version, the runner, the declared metrics | none in Haystack or Manure; `AGENTS.md`, "Search-quality experiments" | absent (U14, not started) |
+| `blabber/integration/` | The driver of the runs with real Pi sessions and real browsers (the integration unit) | none; the pilot's drivers were not committed **[run]** | absent |
+| `blabber/docs/config.example.json` (rewritten), `blabber/docs/auth.md` | Every configuration member; the account contract | `haystack/docs/auth.md` | the example exists; no `auth.md`: the account contract is stated in `blabber/README.md`, "Accounts" |
+| `nix/pkg/blabber/package.nix`, `web.nix`, `web-dependencies.nix`, `source.nix` | The executable joined with the web root; the locked web build | `nix/pkg/haystack/` (14, 35 and 19 lines), checked | `package.nix` exists (the executable alone); the others, and the joined package, on `u15:` |
 | `nix/hm/blabber.nix` | The client module (section 11.4) | `nix/hm/manure.nix:147-152`, `nix/hm/pi.nix:508-539,1040-1045`, checked | exists (U11) |
-| `nix/tests/blabber-native.nix`, `blabber-browser.nix`, `blabber-hm-eval.nix`, `blabber-contract-suite.nix` | The checks of section 11.6 | `nix/tests/haystack-native.nix` (26 lines), `haystack-browser.nix` (30) | all but `blabber-browser.nix` exist |
-| `ponygirls.auth.boundary`, `ponygirls.auth.http4s` in `shared/service-auth` | The shared account HTTP code (section 4.9) | — | on `refactor/account-http`, not yet on `main` |
-| The pane module of the extension | Section 10.2 | `pilot:.../ponygirls-blabber/src/transcript.ts` for the rendering conventions | U5c, running |
+| `nix/hm/agentic-services-blabber-credentials.py`, `agentic-services-blabber-rules.nix` | Blabber's setup helper and the rules shared by the module's options and assertions (section 11.3) | `nix/lib/runtime-token.sh` | exist (U10, U10b) |
+| `nix/tests/blabber-native.nix`, `blabber-hm-eval.nix`, `blabber-hm-server.nix`, `blabber-contract-suite.nix`, `test_blabber_credentials.py` | The checks of section 11.6 | `nix/tests/haystack-native.nix` (26 lines), `haystack-browser.nix` (30) | exist |
+| `nix/tests/blabber-browser.nix`, `blabber-proxy.nix`, `blabber-proxy-test.py` | The browser check and the proxy check | `haystack-browser.nix`, `haystack-proxy` | on `u15:` (`blabber-browser`) and `u15p:` (`blabber-proxy`) |
+| `ponygirls.auth.boundary`, `ponygirls.auth.http4s` in `shared/service-auth` | The shared account HTTP code (section 4.9) | — | on `main` since stages 1 to 3 |
+| The pane module of the extension (`src/pane.ts`, `src/pane-feed.ts`) | Section 10.2 | `pilot:.../ponygirls-blabber/src/transcript.ts` for the rendering conventions | exists (U5c) |
 
 ### 11.2 Files to change
 
@@ -2493,8 +2496,15 @@ byte-identical, 640 artifacts **[run]** (U0's builder)), `scripts/verify`, the s
 (U4), `nix/pkg/pi-extensions/blabber-api.nix`,
 `package.nix` and `ponygirls-pi-ui/src/border.ts` (the pilot and U1), `nix/hm/dev-llm.nix`, `pi.nix`, `yolo.nix`,
 `nix/lib/runtime-token-test.sh` and the two launchers with their profile tests (the pilot and U11), and
-`shared/retrieval-core`, `shared/retrieval-postgres` with their call sites (U7). Every other row is still to do.
-Which parts of a row a unit did is not checked here line by line.
+`shared/retrieval-core`, `shared/retrieval-postgres` with their call sites (U7). Since then, by `git diff --stat
+main...product/blabber` at `83434bc5` **[repo]**: the four `nix/hm/agentic-services-*` files and two new ones,
+`nix/lib/jdbc-limits-options.nix` and `service-database-options.nix` (U10), `agentic-services-credentials.py` (U10b),
+the cross-service tests `agentic-services-credentials.nix`, `agentic-services-hm-eval.nix`, `service-accounts.nix`,
+`shared-services-modules.nix`, `shared-postgres-modules.nix`, `hm-service-unit-graph-vm.*` and its adapter (U10), the
+call sites of `SemanticScan` in Haystack and Manure (U13). The shared web lists (`theme-init.js`, `tokens.css`,
+`account.js`, the account flow's service list) are changed on `u15:` only. The changes of `shared/service-auth`
+reached the branch through `main` (stages 1 to 3), so they do not appear in that diff. Which parts of a row a unit
+did is not checked here line by line.
 
 | Path | Change | Checked |
 |---|---|---|
@@ -2534,79 +2544,109 @@ Not changed, on purpose: everything under `nix/pkg/oci` and `nix/tests/oci-image
 
 ### 11.3 Home Manager: the server
 
-Not built: unit U10. Blabber becomes a child of the existing stack `smind.hm.services.agentic`, beside Haystack
-and Manure. That stack already has the proxy, the credential helper and the account options. A module of its own,
-as Chronicle has, would repeat the credential provisioning.
+Built in U10 (merged at 11:35 UTC on 2026-11-28) with the fix U10b (merged as part of `83434bc5`); verified with
+`scripts/verify all` on `83434bc5`, where the VM check `hm-service-unit-graph-vm` booted with Blabber as the fourth
+consumer and passed 7 of 7 cases **[run]** (the orchestrator's verification of record, 12:12 UTC). Blabber is the
+child `smind.hm.services.agentic.blabber` of the stack that runs Haystack and Manure, beside them and like them; no OCI
+image, no NixOS module; Linux only **[repo]** (`product:blabber/README.md`, "Deployment";
+`product:nix/hm/agentic-services-server*.nix`). The option `webRoot` and the listener's `/` come with U15
+(`u15p:`, `u15:`).
 
-| Option under `smind.hm.services.agentic.blabber` | Type | Default | Note |
-|---|---|---|---|
-| `enable` | bool | `false` | Haystack and Manure default to `true` **[repo]** (`nix/hm/agentic-services-server-options.nix:153-157,178-182`). Blabber does not: a child that is on by default would demand a database from every existing deployment. |
-| `listenAddress` | string | loopback | Asserted to stay loopback, as for the others. |
-| `port` | port | 47333 | The backend port; 47328 to 47332 belong to other services **[repo]** (`pilot:blabber/README.md`). |
-| `package` | package | built from `nix/pkg/blabber/package.nix` with the flake's sbt lock tool, as Haystack's default **[repo]** (`agentic-services-server-options.nix:158`) | Linux only, like the stack. |
-| `database` | the shared database option | — | From `ponygirls.servicePostgres.connections.blabber`. |
-| `operator.login`, `.enabled`, `.admin` | the shared options | as the others | The operator account. |
-| `operator.passwordHashFile` | null or runtime path | `null` | Null: the helper generates a password of its own for the operator (below). Never derived from a token (section 4.10). |
-| `users.<id>` | the shared option | `{}` | Declared accounts: type, display name, login, password-hash file, administrator flag, tokens by digest file. The id must match Blabber's rule (an assertion). |
-| `reinstatedIds` | list of ids | `[]` | Section 4.3. |
-| `othersDirect` | bool | `true` | Rendered as `administrators.othersDirect` (Q209: administrators may read others' direct messages, only on request). |
-| `accounts.*` | the shared options | off | Imperative accounts: master switch, signup with approval, enrollment, issuer, key file. |
-| `agentTokenFile` | null or runtime path | `null` | When set, a service account `agent` with that token exists. Required for Haystack and Manure **[repo]** (`agentic-services-server-assertions.nix:39-44`); optional here. |
-| `indexing.*` | the shared options | shared defaults | On for everybody; no opt-out unless `allowOptOut` is set (section 8.2). |
-| `retrieval.embedding` | the shared embedding option | `null` | Null means lexical search only, and Blabber sends no text anywhere. |
-| `retrieval.maxChunkBytes`, `maxConcurrent`, `maxQueued`, `batchSize`, `leaseSeconds`, `pollIntervalMs` | integers | 8192, 2, 8, 4, 120, 500 | |
-| `retentionDays` | positive integer | 30 | The retention of rooms created from now on. |
-| `maxConnections` | positive integer | 1024 | |
-| `legacyHosts`, `legacyOrigins`, `insecureHttpOrigins` | lists of strings | `[]` | As Haystack; see "aliases" below. |
+**Options** (defaults are the values of `blabber/docs/config.example.json` except where the table says otherwise;
+bounds are the server's):
 
-Beside these: `ports.blabber` (8448, the next free proxy port after `static` at 8447 **[repo]**,
-`agentic-services-server-options.nix:124-130`) and `urls.blabber`.
-
-**Credentials that setup provisions**, once, never overwritten, in the stack's credentials directory:
-
-| File | When | Content |
+| Option | Default | Note |
 |---|---|---|
-| `blabber-operator.password`, `blabber-operator.pbkdf2` | no `operator.passwordHashFile` | A random password of 64 hexadecimal characters, and its PBKDF2 hash. The owner reads the password from the file to sign in. |
-| `blabber-agent.token`, `blabber-agent.sha256` | `agentTokenFile` set | The agent token copied from the owner's file, and its digest; a changed source is refused, as for the other services **[repo]** (`agentic-services-credentials.py:126-128`). |
-| `blabber-accounts.key` | imperative accounts on, no key file named | The key for two-factor secrets. |
+| `enable` | `false` | Haystack and Manure default to `true`; Blabber needs a database of its own. |
+| `listenAddress`, `port` | `127.0.0.1`, 47333 | Loopback only (asserted); 47333 is the pilot's port (cutover below). Duplicate ports of the stack are refused. |
+| `package` | `nix/pkg/blabber/package.nix` | |
+| `database.{jdbcUrl, user, passwordFile, readinessUnit, limits}` | `jdbcUrl` and `passwordFile` required; `limits.maxConnections` 8, `maxQueued` 256 | From `ponygirls.servicePostgres.connections.blabber`. `startWaitMs` and the pool split (`requestConnections`, `backgroundConnections`) are rendered only when set, the split together and at most `maxConnections - 2`; `maxQueued` must hold a full room's waiting pulls. |
+| `operator.{login, enabled, admin}` | `operator`, `true`, `true` | The operator account (section 4.10). |
+| `operator.passwordHashFile` | `null` | Null: setup generates the operator's password (below). Never derived from a token. |
+| `users.<id>` | `{}` | Declared accounts: type, display name, login, password-hash file, administrator flag, tokens by digest file; ids `[a-z0-9][a-z0-9._-]{0,31}`; `agent` and `operator` reserved. |
+| `agentTokenFile` | `null` | With it, the service account `agent` with that token exists; optional, unlike Haystack and Manure. |
+| `reinstatedIds` | `[]` | Section 4.3; no repeats. |
+| `accounts.*` | off | Imperative accounts; with `accounts.enable` and no `keyFile`, setup provisions `credentials/blabber-accounts.key`. |
+| `othersDirect` | `true` | Rendered as `administrators.othersDirect` (Q209); the example file has `false`. |
+| `indexing.*` | the shared defaults | Section 8.2. |
+| `retrieval.{maxChunkBytes, embedding, maxConcurrent, maxQueued, batchSize, leaseSeconds, pollIntervalMs}` | 8192, `null`, 2, 8, 4, 120, 500 | `embedding` null: lexical only, no text leaves the machine. The size combinations of section 8.8 are refused at evaluation. |
+| `limits.*`, `live.*`, `presenceWindowMs`, `retention.{defaultDays, sweepIntervalMs}` | the example's values | Revision 2 kept the limits out of the options; U10 exposed every member an operator sets, by the orchestrator's brief. |
+| `maxConnections`, `authReloadMs` | 1024, 1000 | |
+| `legacyHosts`, `legacyOrigins`, `insecureHttpOrigins` | `[]` | They widen what the backend accepts, not what the listener answers. |
+| `webRoot` (`u15p:`) | `${package}/share/blabber/web` | An absolute path or `null` (no page); rendered into the server's configuration. |
 
-No `blabber-operator.token` exists. The helper's cases, with and without an agent token and with and without
-an explicit hash file, are in its test file (U10).
+On the stack: `ports.blabber` (8448) and `urls.blabber` (default `scheme://hostname:8448`, a canonical origin). What
+the module cannot express, by U10's builder's report: `database.limits.maxConnections` above 256 and `maxQueued`
+above 1024 (the shared option bounds), a database user outside `[a-z_][a-z0-9_]*`, embedding `dimensions` above
+4000 and `deadlineMs` above one hour, an `operationUrl` with a query (refused on purpose), a non-loopback listener.
 
-**What the module renders and runs:**
+**No credential in a value.** `database.jdbcUrl` must be `jdbc:postgresql://HOST[:PORT]/DATABASE` and
+`retrieval.embedding.operationUrl` an http(s) URL, both without user information, query or fragment; another form
+fails the evaluation and is never rendered into the store (U10's review, finding B1). The rendered configuration in
+the store holds only paths.
 
-- The configuration as JSON in the store, holding paths to runtime files and never a secret. The pilot's
-  limits are rendered with their pilot values and are not options.
-- Units, with the stack's unit prefix: `…-blabber-migrate` (runs `check-config`, then `migrate`; requires and
-  follows the database's readiness unit; wants setup) and `…-blabber` (`serve`; requires the migrate unit),
-  shaped as Haystack's **[repo]** (`nix/hm/agentic-services-server.nix:374-381`). The provider installs the
-  `vector` and `pg_trgm` extensions before its readiness unit succeeds, and the application's role is not a
-  superuser **[repo]** (`nix/postgres/README.md:40-44`); `migrate` therefore never creates an extension that
-  is missing, and the server suites run under the same conditions (section 11.6).
-- A proxy listener of its own:
-  - the web root served from the package, with the page's security headers (section 7.1);
-  - `/api/` passed to the backend with the headers the stack already sets for WebSocket upgrades, and with
-    buffering and caching off **[repo]** (`:205-214`);
-  - a read timeout for `/api/` that is pinned above the longest pull (25 s); nginx's default is 60 s;
-  - **error logging off at this listener**, as at Haystack's **[repo]** (`:242-244`): nginx's own error lines
-    contain the request line. The proxy's access log is off for the whole stack already;
-  - a failure of the backend answered as `503` with a fixed JSON body, as Haystack's listener does
-    **[repo]** (`:247-249`).
-- **Aliases.** The proxy answers for one host name and one port per service and refuses any other `Host` with
-  421 **[repo]** (`:221-236`). `legacyHosts` and `legacyOrigins` only widen what the *backend* accepts. An
-  alias is therefore usable only for requests that reach the backend by another way that the owner provides
-  (a server block of their own in `proxy.extraServerConfig`, or an outer edge that keeps the proxy's host
-  name); listing an alias does not make the stack's proxy answer for it.
-- No backup unit in this step. Haystack has a daily dump **[repo]** (`:382-401`). For Blabber a full dump would
-  keep deleted messages past their retention. A dump of the account tables alone is a small later addition.
+**Units** (with the stack's prefix):
 
-The check `blabber-browser` (U15, not built) must drive Chromium through the proxy configuration that this
-module renders, not through the server's own listener, and must assert there: cookies, the socket upgrade, a long
-poll held to its limit, the headers of the page, and the 421 for a foreign host name.
+| Unit | What it runs | What it requires |
+|---|---|---|
+| `…-blabber-setup` | Blabber's setup helper (`agentic-services-blabber-credentials.py`): checks every credential file and provisions the generated ones | Wants and follows the shared setup and `setupDependencies`; follows the database's readiness unit. No unit of another service requires it. |
+| `…-blabber-migrate` | `check-config`, then `migrate` | Requires and follows Blabber's setup and the readiness unit. |
+| `…-blabber` | a check that the port is free (it names the unit `blabber-pilot` when the port is taken), then `serve` | Requires and follows Blabber's setup and the migrate unit; restarts on failure. |
 
-Plain HTTP on a trusted private network is the stack's explicit opt-in (`host.scheme = "http"`), which renders
-the origin as an insecure one and the cookie as `blabber-dev`, as it does for Haystack **[repo]** (`:69-84`).
-The account flow on such an origin, with the `GET` fallback of section 4.6, must be a case of the browser check.
+So a refused credential, a failed readiness unit or a failed migration leaves `serve` stopped (finding B3). A changed
+source path or configuration is a changed unit, which Home Manager restarts with the units that require it; the
+server's own `authReloadMs` re-reads the same immutable file. No backup unit: a dump would keep messages past their
+retention.
+
+**Credentials by path, judged by where they lead.** Every credential file is named by a runtime path: absolute,
+without control characters, not under `/nix`, in normal form and without store context (the client module's rules),
+the generated paths under `stateDirectory` included. At run time Blabber's setup opens each file without blocking and
+refuses one that is not a regular file or that resolves into the Nix store (a managed link to a private file is
+accepted), as `nix/lib/runtime-token.sh` judges a token file; it checks every input before it writes anything, and
+reads the agent token to a bound (finding B2). The agent token is copied to `credentials/blabber-agent.token` with its
+digest; a changed or missing source is refused, never rotated.
+
+**The operator's password hash, derived once.** Without `operator.passwordHashFile`, setup generates a password of
+64 hexadecimal characters once into `credentials/blabber-operator.password` and its PBKDF2-SHA256 hash (600,000
+rounds) into `credentials/blabber-operator.pbkdf2`; nothing is overwritten. At the first provisioning the hash used to
+be derived twice (made, then checked), about 17 s each in the emulated VM, which made the VM check's bootstrap exceed
+its 120 s limit with Blabber as the fourth consumer (the orchestrator's failed verification of `14059bee`, 11:50 UTC).
+U10b skips the second derivation only when the stored file's raw bytes are exactly those this run published; later
+setup runs check the stored hash against the stored password as before. The helper is the one Haystack and Manure use:
+they too derive once less at their first provisioning, and the shared setup unit restarts once at the next switch
+(told to the owner at 12:00 UTC). In the passing VM run Blabber's credential step took 15.8 s (it was 34 s) **[run]**
+(the orchestrator's verification of record of `83434bc5`).
+
+**The listener.** A server block of its own on `ports.blabber` **[repo]** (`product:nix/hm/agentic-services-server.nix`;
+`u15p:` for `/`):
+
+- `/api/` is passed to the backend with the stack's WebSocket headers, buffering off and a read timeout of 90 s
+  (above the longest pull and the live socket's ping interval); nginx's error log is off.
+- `/` is passed to the backend too, which serves the page from its snapshot (section 7.1); with `webRoot = null` the
+  listener answers `/` with 404 (`u15p:`). On `product/blabber` without U15, everything outside `/api/` is 404.
+- **The fixed 503.** A backend that is unreachable or times out (502, 504) is answered `503` with the body
+  `{"code":"unavailable","message":"service unavailable","reason":null}`, `Cache-Control: no-store` and `Retry-After:
+  5`, always as `application/json`: `blabber-proxy` found that nginx sent it as `text/html` for a path with an
+  extension, and U15-B fixed it with an empty `types { }` in the module (`u15p:`).
+- **The 421.** The listener answers only for its own authority and the public one of `urls.blabber`; any other `Host`
+  is 421 and is not forwarded.
+- **Behind an edge.** The browser's policy follows `urls.blabber`: its host is an allowed host, it is the allowed
+  origin, and the cookie is `Secure` exactly when it is `https`. Behind an edge that terminates TLS, set
+  `host.scheme = "http"` and `urls.blabber` to the public `https://` origin, and let the edge keep the browser's
+  `Host` (finding B5).
+
+**Cutover from the pilot, in this order** **[repo]** (`product:blabber/README.md`, "Deployment"): the product's default
+backend port, 47333, is the pilot's.
+
+1. Stop the pilot's user unit `blabber-pilot`; it is the owner's, not the module's.
+2. Then enable the product (`enable = true`) and switch.
+
+Or keep the pilot running and choose another `port`. If the port is taken when `…-blabber` starts, its start check
+refuses with a message that names the pilot instead of failing at bind. The pilot's state directory is not deleted by
+anybody without the owner's word (Q205).
+
+Plain HTTP on a trusted private network is the stack's explicit opt-in (`host.scheme = "http"`), which renders the
+origin as an insecure one and the cookie as `blabber-dev`, as it does for Haystack.
 
 ### 11.4 Home Manager: the client
 
@@ -2643,8 +2683,10 @@ therefore comes after the token file exists.
 An evaluation of the module cannot show that path at run time. The launcher's own profile test covered the two
 existing token names **[repo]** (`nix/pkg/yolo/profile-test.sh:789-809`); U11 gave it the same cases for
 `BLABBER_TOKEN_FILE`, and the check `yolo-profile` runs it. Six weaknesses of how the launcher passes service
-tokens in general were found during U11's review and are an open question of the owner (Q221); U11 did not
-change them.
+tokens in general were found during U11's review; by Q221 the first five were fixed on `main` (`f4388971`) and the
+sixth written up for macOS, with five further ones (Q228) in
+`docs/drafts/20261127-1954-yolo-darwin-token-findings.md`. `main` with that change was merged into the product
+branch as `fbee064d` (00:03 UTC on 2026-11-28).
 
 No MCP entry, no CLI wrapper, no hooks: none of them ships in this step. A session still opts in with
 `/blabber enable <room>`.
@@ -2698,6 +2740,7 @@ Prerequisites the owner checks:
 - **Four secret files**: the database password, the password hash, the token and its digest
   (`head -c 43 token | sha256sum`, as today **[repo]**, `pilot:blabber/README.md`, "Configuration"). The
   password must not be the token: a login with a bearer secret is refused (section 4.4).
+- **The pilot is stopped first**, or the product gets another `port` (the cutover of section 11.3).
 - **Order at activation.** Setup provisions the credentials; the provider's readiness unit for the database
   succeeds; `migrate` runs; `serve` starts. The units carry these dependencies.
 
@@ -2705,74 +2748,103 @@ The alternative to a declared token is to sign in to the dashboard, issue a toke
 store it in the file the client module names. Without `users`, the stack's `operator` account exists; its
 password is in `credentials/blabber-operator.password`, and its handles start with `operator/`.
 
-### 11.6 The verify target
+### 11.6 The verify target and the checks
 
-`scripts/verify blabber` builds `verify-blabber`. Its members on `product/blabber` at `2c444ad4` are
-`account-web-browser`, `blabber`, `blabber-contract-suite`, `blabber-hm-eval`, `blabber-jvm`, `blabber-native`,
-`ponygirls-blabber` and `shared-jvm` **[repo]** (`product:flake.nix`, the aggregate `blabber`); `verify-all`
-contains them. `blabber-browser` joins with U15.
+`scripts/verify blabber` builds `.#verify-blabber`; `verify-all` is the union of the four services' aggregates and
+the cross-service checks. `scripts/verify` accepts `chronicle`, `haystack`, `manure`, `blabber` and `all`, refuses
+(exit 2) while untracked files exist under the source roots, and reports each member as built or reused with the
+counts from `counts.json` **[repo]** (`product:scripts/verify`; `product:flake.nix`, the aggregate `blabber`).
+`blabber/README.md` lists only four members of the target; `flake.nix` composes nine on `product/blabber`, and the
+README is stale on that point.
 
-| Member | What it establishes | From; state |
-|---|---|---|
-| `blabber-jvm` | The complete server suites: the behavioural contract on the in-memory store and on PostgreSQL; the live and archive suites; later the account, authority-lifetime and search suites. No case skips. | U0; grew with U3, U1f and U9; grows with U8, U13. Last passed as a Nix check with 258 cases on `689a6c5c` **[run]** (the orchestrator's check); not yet run as a check on `2c444ad4`. |
-| `ponygirls-blabber` | The extension: type check and its suites on a manual clock, gated through JUnit on skips and empty runs | U0 (the pilot's check); 392 cases on `4f07a9f0` **[run]** (the orchestrator's light checks) |
-| `shared-jvm`, `account-web-browser` | The shared suites, as in the other targets **[repo]** (`flake.nix:1398-1404`) | U0 |
-| `blabber-contract-suite` | The client contract against the in-memory service, directly and behind the HTTP bridge | U2; 494 cases on `4f07a9f0` **[run]** (the orchestrator's light checks) |
-| `blabber` | The package. Now: the native executable alone. Final: joined with the web root, whose build includes its type check and Node tests | U4; the web root with U15 |
-| `blabber-hm-eval` | The client module: the exact JSON, the sandbox projection, refusals of bad values; later the server child's rendering | U11; the server child with U10 |
-| `blabber-native` | Now: the executable is static; it migrates and serves on the owned database as a role without superuser rights; a closed long poll is logged as 499; the limits `whoami` reports, an activity and its outlook, a refusal with and without a reason, the refusal of a bearer caller at the live route **[repo]** (`product:blabber/README.md`, "Tests"). Later: the client contract suite against it with tokens and with a browser session obtained through the account routes; the acceptance of section 4.10; a socket upgraded and closed with the right codes; the embedding worker against a scripted provider | U4 (3 cases at `5c1d497c` **[run]**, U4's builder); U12; the worker case with U13 |
-| `blabber-browser` | The installed web root and the executable behind the proxy configuration that the Home Manager module renders, driven by Chromium | U15; grows with U16 to U18 |
+| Check | What it runs | In `scripts/verify blabber` | Last result of record |
+|---|---|---|---|
+| `blabber` | The package: on `product/blabber` the native executable alone; on `u15:` joined with the web root, whose build runs its type check and Node tests | yes | built in the verifications of record |
+| `blabber-jvm` | The runner's refusals, then `blabber/scripts/test-postgres.sh` under `nix/tests/with-owned-postgres.py`: every server suite on both stores, PostgreSQL as a role without superuser rights | yes | 651 cases (231 on PostgreSQL), the orchestrator's verification of record on `25b2e889`, reused since on identical inputs **[run]** |
+| `blabber-native` | A static-ELF check, the refusals, then `blabber/scripts/test-native.sh` against the packaged executable on the owned fixture | yes | 7 cases, the orchestrator's rerun on `25b2e889` **[run]**; the web-root case of `u15p:` (8 cases) has run against the JVM jar only |
+| `blabber-contract-suite` | Type check; the client contract in memory and behind the HTTP bridge; JUnit gate | yes | 622 cases in the orchestrator's run on `14059bee` **[run]**; 292 and 332 with the shape checks by U15-B's builder on `7d5ba4c2` |
+| `blabber-hm-eval` | The client module: the exact JSON, the sandbox projection, the extension's `resolveConnection` on accepted and refused renderings | yes | reused |
+| `blabber-hm-server` | The server child: rendering, units and their relations, setup arguments, the listener, the port check, refusals; the native `check-config` on every rendered configuration with synthetic credential files | yes | built by U10's and U10b's builders, reused in the verification of record of `83434bc5` |
+| `ponygirls-blabber` | The extension: type check and its suites on a manual clock, JUnit gate | yes | 488 cases by U5b's builder on `433b0358`, reused in the verification of record of `83434bc5` |
+| `shared-jvm`, `account-web-browser` | The shared suites, as in the other targets | yes | reused |
+| `blabber-browser` (`u15:`) | Chromium against the page served from a test origin, with the contract suite's in-memory service behind its bridge and a small account plane | yes, from U15 on | 46 cases by U15-A's builder on `f1cac5a5`; not yet run by the orchestrator |
+| `blabber-proxy` (`u15p:`) | The module's rendered nginx configuration in front of a recording stub backend, in three modes (page, headless, behind an edge): headers passed unchanged, 421 for a foreign `Host`, the upgrade as HTTP/1.1 with one `Sec-WebSocket-Version: 13`, a long poll streamed, `/` from the backend or 404, the fixed 503 decoded with the generated `Failure` codec, nothing in nginx's log, the 90 s read timeout | yes, from U15 on | 34 cases by U15-B's builder on `c89140a8`; not yet run by the orchestrator |
+| `agentic-services-credentials` | Both credential helpers' tests, Blabber's (`test_blabber_credentials.py`) included | no (`verify-all`) | in the verification of record of `83434bc5` |
+| `agentic-services-hm-eval`, `service-accounts`, `shared-services-modules`, `shared-postgres`, `shared-postgres-modules` | The stack's cross-service evaluations, with Blabber's cases; the recorded rendering of a deployment without Blabber unchanged | no (`verify-all`) | idem |
+| `hm-service-unit-graph-vm` | A VM with a user manager and PostgreSQL: the Home Manager unit graph with Blabber as fourth consumer | no (`verify-all`) | 7 of 7 cases, built in the orchestrator's verification of record of `83434bc5` **[run]** |
+| `backend-source`, `chronicle-sbt-lock`, `chronicle-sbt-lock-helper`, `yolo-profile`, `runtime-token` | The source selections and the lock; the launcher's profile; the token helper | no aggregate (revision 2's reading of `flake.nix`, not checked again) | built by name by the unit that edits what they guard |
 
-`scripts/verify all` adds the cross-service checks, which this step edits (section 11.2). It has not run on
-`2c444ad4`; that run is queued (section 13.6).
+The contract suite against a throwaway real server (`blabber/contract-suite/tests/run-real.sh`) and the extension's
+real-server leg are on demand and not flake checks: 134 cases registered and passing on the JVM server by U8's builder
+on `90750027`, 51 on the extension's leg by U5b's builder **[run]**.
 
-**Checks that no aggregate contains.** `backend-source`, `chronicle-sbt-lock` and `chronicle-sbt-lock-helper`
-guard the source selections and the lock, and `yolo-profile` the launcher; they are flake checks but not
-members of `verify-all` **[repo]** (`flake.nix:1200,1294-1304,1388-1415`). A unit that edits what they guard
-builds them by name (section 13). `nix build .#onDemand.backend-coassembly` is on demand by `AGENTS.md`.
+**The database of the server suites.** Built in U0 **[repo]** (`product:blabber/README.md`, "Tests"):
 
-**The database of the server suites.** The pilot's runner started a cluster with trust authentication and ran
-as its superuser, and took any database from an environment variable (section 3). In deployment the role is
-not a superuser and the extensions come from the provider. Built in U0 **[repo]** (`product:blabber/README.md`,
-"Tests"):
-
-- `blabber-jvm` and `blabber-native` (and later `blabber-browser`) run under `nix/tests/with-owned-postgres.py`,
-  which starts a disposable cluster through the provider's own code, takes no connection argument, and hands
-  each database to the workload as `PONYGIRLS_TEST_DATABASE_<NAME>` **[repo]**
-  (`nix/tests/with-owned-postgres.py:1-8,194-200`). The fixture's policy has a database `blabber`.
+- `blabber-jvm` and `blabber-native` run under `nix/tests/with-owned-postgres.py`, which starts a disposable cluster
+  through the provider's own code, takes no connection argument, and hands each database to the workload as
+  `PONYGIRLS_TEST_DATABASE_<NAME>` **[repo]** (`nix/tests/with-owned-postgres.py:1-8,194-200`). The fixture's policy
+  has a database `blabber`.
 - `blabber/scripts/test-postgres.sh` binds itself to that fixture. It refuses (exit 2, before sbt starts) a run
   outside a marked fixture root, a descriptor that does not name the fixture's own `blabber` database, a password
   file outside the fixture root, a cluster that is not running on the recorded port, and any database named
-  through `BLABBER_TEST_JDBC`, `BLABBER_TEST_DB_USER` or `BLABBER_TEST_DB_PASSWORD_FILE`. The suites still read
-  `BLABBER_TEST_JDBC`; the runner fills it from the fixture. The check asserts the refusals first, which
-  `AGENTS.md` allows for a fixture's safety interlock.
-- The inner loop on the host runs the same runner under the fixture's tool `with-service-postgres` (the
-  README's command). An inner-loop dispatcher `blabber/scripts/test.sh` does not exist yet, and the inner-loop
-  line of `AGENTS.md` does not name Blabber.
-- `nix/tests/shared-postgres-modules.nix` keeps its own list of three databases; it belongs to the module unit
-  (U10).
-- Node test runs set `NO_COLOR`, because the JUnit gate cannot parse coloured output, and Blabber's checks
-  assert absence in a form that fails, not a bare `! cmd` (the log, 16:15 and 17:05).
-- Haystack's own JVM runner has the same shape as the pilot's **[repo]**
-  (`haystack/scripts/test-postgres-scala.sh:21-23`). This step does not change it.
+  through `BLABBER_TEST_JDBC`, `BLABBER_TEST_DB_USER` or `BLABBER_TEST_DB_PASSWORD_FILE`. The check asserts the
+  refusals first, which `AGENTS.md` allows for a fixture's safety interlock.
+- The inner loop on the host runs the same runner under the fixture's tool `with-service-postgres`. An inner-loop
+  dispatcher `blabber/scripts/test.sh` does not exist, and the inner-loop line of `AGENTS.md` does not name Blabber.
+- Node test runs set `NO_COLOR`, because the JUnit gate cannot parse coloured output.
 
 ### 11.7 Before the landing on `main`
 
 The landing is one merge into `main`, at the end (Q211). Meanwhile `main` is merged into the product branch
-regularly; the first such merge is `4f07a9f0` (Pi 1.7.0 and other updates, no conflicts) **[repo]**. For the
-landing:
+regularly (last: `f9de7316` into `38485c81`). For the landing:
 
-1. `scripts/verify all` exits 0 on the tree that is merged, with every new file staged first. The report
-   names the commit, whether the tree was dirty, which members were built and which reused, and the counts of
-   the built ones, as `AGENTS.md` requires. A member that is reused was verified on exactly these inputs
-   before; that counts.
-2. `nix build .#onDemand.backend-coassembly` and
-   `nix build .#checks.x86_64-linux.backend-source .#checks.x86_64-linux.chronicle-sbt-lock .#checks.x86_64-linux.chronicle-sbt-lock-helper .#checks.x86_64-linux.yolo-profile`
-   exit 0.
-3. The integration run U19 has passed.
-4. A check that fails or cannot run is reported with its script and log (`nix log`). It is not retried until
-   it passes. The Chromium suites are known to fail intermittently under host load; such a failure is
-   reported the same way. Whether one repeat on a quieter machine may count is Q220 (section 13.6).
+1. The final verification of section 13.3: `scripts/verify all` exits 0 on the tree that lands, with every new
+   file staged first, and the three on-demand checks of section 11.8 exit 0 on it. The report names the commit,
+   whether the tree was dirty, which members were built and which reused, and the counts of the built ones, as
+   `AGENTS.md` requires. A member that is reused was verified on exactly these inputs before; that counts.
+2. The checks that no aggregate contains are built by name when the landing changes what they guard (the table of
+   section 11.6).
+3. The integration unit has passed (section 13.3).
+4. The merge goes through the landing script of section 11.9: it verifies the exact tree it fast-forwards `main` to.
+5. A check that fails or cannot run is reported with its script and log (`nix log`); it is rerun only under the
+   rule of Q220 (section 11.9).
+
+### 11.8 The three on-demand checks
+
+`AGENTS.md` asks for an on-demand check whenever a change touches what it guards. Three apply to the product branch,
+because it adds a fourth contract to the coassembly and changes the shared Home Manager server modules and the
+credential helper; none of them is specific to Blabber, and none is part of `scripts/verify`:
+
+| Check | What it guards | When it must run for this step | Last result of record on `product/blabber` |
+|---|---|---|---|
+| `nix build .#onDemand.backend-coassembly` | The Baboon runtime and the contract build settings: every current contract coassembled, Blabber's among them | every merge or unit that changes a Baboon model or the contract build settings; the final verification | passed on `83434bc5` at 12:17 UTC ("Coassembled all seven current domains") **[run]** |
+| `nix build .#onDemand.manure-vm` | Manure's NixOS and Home Manager modules, the nginx/TLS edge, the client wiring, through the shared server modules | every merge or unit that changes `nix/hm` (U15 does: `webRoot` and the 503's content type); the final verification | passed on `83434bc5` at 12:29 UTC **[run]** |
+| `nix build .#onDemand.manure-portable-root` | The root authority and its binding; its inputs differ through `build.sbt` | the final verification | failed on `83434bc5` at 12:33 UTC (PostgreSQL aborted with SIGABRT during the provider's initialisation inside the emulated VM, at a load rising to 89), passed on the one rerun at 12:41 UTC on identical inputs **[run]**; the cause of the abort is not established |
+
+The orchestrator found at 12:16 UTC that none of the three had run on the product branch before (a gap of its own)
+and ran them; since then every unit that changes `nix/hm`, a Baboon model or the contract build settings gets the
+matching check in its verification (`STATE.md`, 12:16 UTC).
+
+### 11.9 How verifications of record run: the lock, the load gate, the rerun rule and the landing script
+
+- **One verification at a time.** The orchestrator runs `scripts/verify all` and the named on-demand checks through a
+  script of its own (`run-verify-locked.sh`, in its working directory): a lock shared with other sessions, so one
+  full verification runs at a time; a load gate that waits up to three hours for the machine's load to fall below
+  a threshold and otherwise does not run; an optional rebase onto `main` right before the run.
+- **The rerun rule (Q220).** A verification of record that fails gets at most one rerun, when the machine is quieter
+  (behind a stricter load gate); both runs are reported; the tree lands or is merged if the rerun passes; if the same
+  test fails again, the work stops for an investigation. A failure that is an assertion of the change under test is
+  not a rerun case: it is attributed and fixed (the VM check that failed on `14059bee` was fixed by U10b, not
+  rerun). Applied so far: `25b2e889` (Q230; both failing tests were then found to be test defects and corrected,
+  Q231) and `manure-portable-root` on `83434bc5`.
+- **No merge into `product/blabber` while a verification of record of it is queued or running** (the orchestrator's
+  rule of 19:25 UTC on 2026-11-27).
+- **Landings on `main` go through `land-verified.sh`.** It takes the shared lock, rebases the branch onto the current
+  `main`, runs the gated verification of the rebased tree, refuses when the worktree is dirty after the run, and
+  fast-forwards `main` only to the exact commit it verified; when `main` moved during the run it verifies again (at
+  most three times); it refuses when the main checkout is not on `main` or has uncommitted changes. The orchestrator
+  wrote it at 19:58 UTC on 2026-11-27, after `main` had moved under a verified tree; the landings of this step since
+  then (from the Q215 fix on) went through it. Stages 1 and 2 landed earlier, by a fast-forward to their verified tree.
 
 ## 12. Security
 
