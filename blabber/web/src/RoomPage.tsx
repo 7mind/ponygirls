@@ -142,6 +142,13 @@ export interface RoomPageProps {
   admin: AdminView | null;
 }
 
+/** Whether the room is archived as the page shows it: the roster's room first, then the list's. The room menu, the
+ * replaced composer and the validity of a moderation dialog all read it here. */
+export function roomArchived(view: RoomView, entry: RoomEntry | null): boolean {
+  const info = view.roster.value?.room ?? entry?.room ?? null;
+  return info !== null && info.archivedAt !== undefined;
+}
+
 /** The room page (choice 1): rail, timeline with the composer below it, a roster that can be collapsed; drawers when narrow. */
 export function RoomPage({ view, entry, rooms, account, bar, stale, now, loadOlder, retryTimeline, retryOlder, retryRoster, dismissTarget, composer, join, leave, actions, pending,
   pendingActions, readFrom, displayed, message, remove, admin }: RoomPageProps) {
@@ -182,7 +189,7 @@ export function RoomPage({ view, entry, rooms, account, bar, stale, now, loadOld
   };
   const active = participants.filter((participant) => participant.presence !== Presence.Left).length;
   const info = roster?.room ?? entry?.room ?? null;
-  const archived = info !== null && info.archivedAt !== undefined;
+  const archived = roomArchived(view, entry);
   const rosterShown = narrow() ? drawer === "roster" : rosterOpen;
   const timelineError = view.timeline.error !== null && !view.timeline.error.network ? view.timeline.error : null;
   // An older page that could not be read says so with its own Retry, whatever the failure: nothing else would read it.

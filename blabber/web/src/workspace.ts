@@ -428,7 +428,8 @@ export class Workspace {
     t.olderLoading = true;
     t.olderError = null;
     const epoch = this.epoch;
-    epoch.flights.run(`older:${room}`, this.ready(epoch, "history"), () => this.older(epoch, data));
+    // The flight belongs to this generation of the room's data: a new one (a link, a loss) reads its own older page.
+    epoch.flights.run(`older:${room}:${data.generation}`, this.ready(epoch, "history"), () => this.older(epoch, data));
     this.changed();
   }
 

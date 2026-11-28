@@ -612,3 +612,37 @@ test("P5 on reads: history answered rate-limited or unavailable with Retry-After
     } finally { world.service.fault = () => null; await world.close(); }
   }
 });
+
+test("R6: an older page waiting for a pause and lost to a new epoch that keeps the member timeline leaves it idle; after the deadline the next older read reads it", async () => {
+  const world = await openWorld();
+  try {
+    const operator = world.signIn("operator");
+    const alice = world.signIn("alice");
+    await world.join(operator, "kept-older");
+    await world.join(alice, "theirs-older");
+    const post = await world.agent("bob", "reviewer", "kept-older");
+    for (let index = 0; index < WORKSPACE_TIMING.pageSize + 5; index++) await post(`line ${index}`);
+    const opened = await open(world, operator);
+    await live(opened);
+    await until(opened.changes, () => (opened.workspace.snapshot().rooms.value ?? []).some((entry) => entry.room.id === "theirs-older" && !entry.member), "a room of others listed");
+    opened.workspace.openRoom("kept-older", null);
+    await loaded(opened);
+    const retryAfterMs = 30_000;
+    world.service.fault = (operation) => operation === "history" ? new BlabberFailure("unavailable", "wait", 503, retryAfterMs, null) : null;
+    opened.workspace.retryTimeline("kept-older");
+    await until(opened.changes, () => opened.workspace.snapshot().room!.timeline.error !== null, "the history route paused");
+    world.service.fault = () => null;
+    opened.workspace.loadOlder("kept-older");
+    same(opened.workspace.snapshot().room!.timeline.olderLoading, true, "the older read waits for the pause");
+    const authority = opened.workspace.snapshot().authority;
+    // R53: a room created anywhere sends an administrator `rooms`; the list names a room of others, so it is purged.
+    await world.join(alice, "created-meanwhile-older");
+    await until(opened.changes, () => opened.workspace.snapshot().authority > authority, "the purge at the frame");
+    const kept = opened.workspace.snapshot().room!.timeline;
+    same([kept.olderLoading, kept.olderError, kept.messages.length > 0, kept.startReached], [false, null, true, false], "the kept member timeline idle, not loading");
+    await world.page.advance(retryAfterMs);
+    opened.workspace.loadOlder("kept-older");
+    await until(opened.changes, () => opened.workspace.snapshot().room!.timeline.startReached && !opened.workspace.snapshot().room!.timeline.olderLoading, "the older page read");
+    opened.workspace.dispose();
+  } finally { world.service.fault = () => null; await world.close(); }
+});
