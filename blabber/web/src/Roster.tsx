@@ -7,6 +7,7 @@ import { Presence } from "@ponygirls/blabber-api/blabber/api/Presence.js";
 import { UiIcon } from "./Masthead.tsx";
 import { CopyButton } from "./MessageBody.tsx";
 import { ACTIVITY_WORDS, localClock, personHandle, presenceWords } from "./words.ts";
+import { focusMenu, menuKeys, useOverlay } from "./overlay.ts";
 import type { Readable } from "./workspace.ts";
 import type { RoomInfo } from "@ponygirls/blabber-api/blabber/api/RoomInfo.js";
 import { RetryButton } from "./Retry.tsx";
@@ -27,7 +28,7 @@ function Reported({ value }: { value: string }) {
 }
 
 /** The identification popover (9.7, 7b, 7i): what the session reports, marked as not verified. */
-function Identification({ participant, anchor, close }: { participant: Participant; anchor: HTMLElement; close(): void }) {
+function Identification({ participant, anchor, close, message }: { participant: Participant; anchor: HTMLElement; close(): void; message: (() => void) | null }) {
   const popover = useRef<HTMLElement>(null);
   const agent = participant.agent;
   useLayoutEffect(() => {
@@ -59,16 +60,31 @@ function Identification({ participant, anchor, close }: { participant: Participa
       <dt>Accepts</dt><dd>{participant.accept === Accept.Own ? "messages of its own account only" : "messages of every room member"}</dd>
     </dl>
     <p className="ident-note"><UiIcon name="info" small />Reported by the session; not verified by the server.</p>
+    {message !== null && <div className="row"><button type="button" className="btn btn-sm" onClick={() => { message(); close(); }}><UiIcon name="mail" small />Message directly</button></div>}
   </section>;
 }
 
-function Row({ participant, account, open, toggle }: { participant: Participant; account: string; open: boolean; toggle(anchor: HTMLElement | null): void }) {
+/** A participant's actions (the mockup's row menu): "Message directly" fills the composer's recipients (9.7). */
+function RowMenu({ handle, message }: { handle: string; message(): void }) {
+  const overlay = useOverlay();
+  const menu = useRef<HTMLDivElement>(null);
+  useEffect(() => { if (overlay.open) focusMenu(menu.current); }, [overlay.open]);
+  return <div className="anchor" ref={overlay.anchor}>
+    <button type="button" ref={overlay.trigger} className="btn btn-ghost btn-sm btn-icon" aria-label={`Actions for ${handle}`} aria-haspopup="menu" aria-expanded={overlay.open} onClick={overlay.toggle}><UiIcon name="more" /></button>
+    {overlay.open && <div className="menu" role="menu" aria-label={`Actions for ${handle}`} ref={menu} onKeyDown={menuKeys}>
+      <button type="button" className="menu-item" role="menuitem" tabIndex={-1} onClick={() => { overlay.close(false); message(); }}><UiIcon name="mail" />Message directly</button>
+    </div>}
+  </div>;
+}
+
+function Row({ participant, account, open, toggle, message }: { participant: Participant; account: string; open: boolean; toggle(anchor: HTMLElement | null): void; message: ((handle: string) => void) | null }) {
   const trigger = useRef<HTMLButtonElement>(null);
   const you = participant.handle === personHandle(account);
   const agent = participant.kind === ParticipantKind.Agent;
   const left = participant.presence === Presence.Left;
   const status = participant.presence === Presence.Online ? "status-ok" : left ? "status-idle status-left" : "status-idle";
   const held = participant.activity === Activity.IdleHeld;
+  const direct = message === null || left || you ? null : () => message(participant.handle);
   return <li className={open ? "roster-row is-open" : "roster-row"}>
     <div className="r-main">
       <div className="r-line1">
@@ -85,12 +101,13 @@ function Row({ participant, account, open, toggle }: { participant: Participant;
       </div>
       {participant.about !== "" && <div className="r-about">{participant.about}</div>}
     </div>
-    {agent && <div className="r-actions"><div className="anchor">
+    {(agent || direct !== null) && <div className="r-actions">{agent && <div className="anchor">
       <button type="button" ref={trigger} className="btn btn-ghost btn-sm" aria-haspopup="dialog" aria-expanded={open} onClick={() => toggle(trigger.current)}>
         <UiIcon name="info" small /><span className="sr-only">Identification of {participant.handle}</span>
       </button>
-      {open && trigger.current !== null && <Identification participant={participant} anchor={trigger.current} close={() => { toggle(null); trigger.current?.focus(); }} />}
-    </div></div>}
+      {open && trigger.current !== null && <Identification participant={participant} anchor={trigger.current} close={() => { toggle(null); trigger.current?.focus(); }} message={direct} />}
+    </div>}
+    {direct !== null && <RowMenu handle={participant.handle} message={direct} />}</div>}
   </li>;
 }
 
@@ -102,10 +119,12 @@ export interface RosterProps {
   now: () => number;
   retry(): void;
   close(): void;
+  /** "Message directly": adds the handle to the composer's recipients; `null` while the person may not post. */
+  message: ((handle: string) => void) | null;
 }
 
 /** The roster (9.7): people, agents, then those who left (collapsed), with the states of 7e to 7h. */
-export function Roster({ roster, account, stale, now, retry, close }: RosterProps) {
+export function Roster({ roster, account, stale, now, retry, close, message }: RosterProps) {
   const [open, setOpen] = useState<string | null>(null);
   const participants = roster.value?.participants ?? [];
   const active = participants.filter((participant) => participant.presence !== Presence.Left);
@@ -113,7 +132,7 @@ export function Roster({ roster, account, stale, now, retry, close }: RosterProp
   const agents = active.filter((participant) => participant.kind === ParticipantKind.Agent);
   const left = participants.filter((participant) => participant.presence === Presence.Left);
   const row = (participant: Participant) => <Row key={participant.handle} participant={participant} account={account} open={open === participant.handle}
-    toggle={(anchor) => setOpen(anchor === null || open === participant.handle ? null : participant.handle)} />;
+    toggle={(anchor) => setOpen(anchor === null || open === participant.handle ? null : participant.handle)} message={message} />;
   let body;
   if (roster.value === null && roster.error === null) {
     body = <div className="roster-sk" aria-busy="true"><span className="sr-only">Loading the roster…</span>
