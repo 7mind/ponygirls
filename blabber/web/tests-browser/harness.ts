@@ -5,8 +5,11 @@
  * browser sessions (sign-in, sign-out, the account read; everything else of the protocol is absent, which the shared
  * module answers with its degraded mode: sign-in and Access tokens). Pinned Chromium (`PLAYWRIGHT_BROWSERS_PATH`).
  *
- * Time: the service runs on its manual clock (`world.scheduler`), the page on Playwright's clock (`page.clock`), paused
- * at install; a case moves them, never waits on real time. Credentials and passwords are invented.
+ * Time: the service runs on its manual clock (`world.scheduler`), every page on Playwright's clock (`page.clock`), paused
+ * at install; a case moves them, never waits on real time. The service's heartbeat is the production one: a case moves
+ * time by `advance`, in steps of a second, and after each step waits until every live connection is quiet (`quiet`): each
+ * control ping of the server has the browser's pong, received by the service, and each ping of a page that reached the
+ * harness has its pong delivered. Credentials and passwords are invented.
  */
 import { createServer, request as httpRequest, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import { connect, type AddressInfo, type Socket } from "node:net";
@@ -29,7 +32,7 @@ import { openHttpBridge, type HttpBridge } from "../../contract-suite/src/memory
 import { ManualScheduler, TEST_EPOCH_MS } from "../../contract-suite/src/memory/clock.ts";
 import { actorOf, type MemoryBlabber } from "../../contract-suite/src/memory/service.ts";
 import { contractService, memoryProfile } from "../../contract-suite/src/memory/world.ts";
-import { FrameReader, OPCODE } from "../../contract-suite/src/websocket.ts";
+import { encodeFrame, FrameReader, OPCODE, type WireFrame } from "../../contract-suite/src/websocket.ts";
 
 /** The page's policy and headers, as `blabber.http.WebRoot` sends them (asserted against the server in its own suite). */
 export const PAGE_POLICY = "default-src 'self'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src 'self'; font-src 'self'; " +
@@ -42,10 +45,13 @@ const TYPES: Readonly<Record<string, string>> = {
 };
 const COOKIE = "blabber-dev";
 const MINUTE_MS = 60_000;
-/** The service's heartbeat in these cases: beyond the service time any scene spans, so that no control ping is in
- * flight while a case moves the service's clock (the browser answers them itself; the heartbeat and its 1001 are the
- * contract suite's cases). */
-const SCENE_HEARTBEAT_MS = 6 * 3_600_000;
+/** The step in which `advance` moves time: no longer than the pong time-out of a page nor the service's heartbeat, so
+ * that no deadline passes before the harness has waited for the answer it is about. */
+const STEP_MS = 1_000;
+/** A bound on a wait that never comes: the case fails instead of hanging (never a wait for an outcome). */
+const FAILURE_BOUND_MS = 15_000;
+/** The payload of the harness's own control pings, which the bridge answers after every frame sent before them. */
+const FLUSH = "harness-flush:";
 /** The invented password of every person of the world. */
 export const PASSWORD = "synthetic password, not a secret";
 export const EPOCH = TEST_EPOCH_MS;
@@ -68,16 +74,29 @@ export interface World {
   insecureOrigin: string;
   /** While set, the live socket's upgrades are refused at the page's origin (the connection fails). */
   liveDown: boolean;
+  /** While set, the answer of a sign-in waits after the service signed in (a session it replaced has ended);
+   * `releaseLogin` lets the waiting ones through; `loginWaiting` resolves once one waits. */
+  holdLogin: boolean;
+  releaseLogin(): void;
+  loginWaiting(): Promise<void>;
   /** While set, the live socket's upgrades wait at the page's origin; `releaseLive` lets the waiting ones through. */
   liveHeld: boolean;
   releaseLive(): void;
   /** Every request the page sent to `/api/`, by path, in order. */
   requests: string[];
-  /** Every text frame the server sent to a page, in order. */
+  /** Every text frame the server sent to a page, in order (dropped pongs included). */
   frames: Frame[];
+  /** Every ping a page sent, in order. */
+  pings: Ping[];
+  /** While set, the server's pongs to the pages' pings are dropped on the way (a pong that does not come). */
+  dropPongs: boolean;
+  /** Resolves with the first ping a page sent at `since` (its clock) or later once its pong was delivered to the page. */
+  answered(since: number): Promise<Ping>;
   browser: Browser;
-  /** A browser context (one browser profile) with the page clock installed and paused at `EPOCH`. */
+  /** A browser context (one browser profile) with a page whose clock is installed and paused at `EPOCH`. */
   context(options?: { width?: number; height?: number; colorScheme?: "light" | "dark" }): Promise<{ context: BrowserContext; page: Page; errors: string[] }>;
+  /** Another tab of `context`, its clock installed and paused at `time`; `errors` collects its page errors. */
+  tab(context: BrowserContext, errors: string[], time: number): Promise<Page>;
   /** Signs `account` in the context as the account plane would: its cookie is the new session. */
   signIn(context: BrowserContext, account: string): Promise<string>;
   /** The person of `account` joins (`topic` sets the room's topic, `about` is shown in the roster). */
@@ -86,8 +105,12 @@ export interface World {
   /** The administrator archives or reopens the room. */
   archive(room: string, archived: boolean): Promise<void>;
   agent(account: string, nick: string, room: string, options?: { accept?: Accept; about?: string; harness?: string }): Promise<Agent>;
-  /** Moves the service's clock, then the page's, by `ms`. */
-  advance(page: Page, ms: number): Promise<void>;
+  /** Moves the service's clock and the clock of every open page by `ms`, in steps, each followed by `quiet`. */
+  advance(ms: number): Promise<void>;
+  /** Moves the service's clock alone by `ms`, in steps, each followed by `quiet`. */
+  advanceService(ms: number): Promise<void>;
+  /** Every live connection is quiet: nothing awaits an answer that the harness has seen asked. */
+  quiet(): Promise<void>;
   close(): Promise<void>;
 }
 
@@ -112,7 +135,8 @@ async function body(request: IncomingMessage): Promise<string> {
 }
 
 /** The account plane of the shared protocol, as far as the shared module's degraded mode uses it. */
-async function account(service: MemoryBlabber, sessions: Map<string, string>, request: IncomingMessage, response: ServerResponse, path: string): Promise<void> {
+async function account(service: MemoryBlabber, sessions: Map<string, string>, request: IncomingMessage, response: ServerResponse, path: string,
+  held: () => Promise<void>): Promise<void> {
   const notFound = () => json(response, 404, { error: { code: "not-found", message: "not found" } });
   const user = (id: string) => ({ id, login: id, displayName: DISPLAY[id] ?? id, actor: actorOf(id) });
   const session = cookieOf(request);
@@ -122,6 +146,8 @@ async function account(service: MemoryBlabber, sessions: Map<string, string>, re
     if (!(login in DISPLAY) || password !== PASSWORD) { json(response, 401, { error: { code: "unauthorized", message: "invalid credentials" } }); return; }
     const fresh = service.signIn(login, session !== undefined && sessions.has(session) ? session : undefined);
     sessions.set(fresh, login);
+    // As the server: the session it replaced has ended before this answer delivers the new cookie.
+    await held();
     json(response, 200, { user: user(login) }, { "Set-Cookie": `${COOKIE}=${fresh}; Path=/; HttpOnly; SameSite=Strict` });
     return;
   }
@@ -161,18 +187,98 @@ function forward(bridge: HttpBridge, request: IncomingMessage, response: ServerR
   request.pipe(outgoing);
 }
 
-/** The socket's upgrade, passed byte for byte to the bridge; the server's text frames (the hints) are recorded on the way.
- * `host`: the `Host` the bridge is to see (the page's origin may use another name for the loopback). */
-function forwardUpgrade(bridge: HttpBridge, request: IncomingMessage, socket: Duplex, head: Buffer, host: string, frames: Frame[]): void {
+/** A text frame the server sent to a page: its kind and room (a hint carries nothing else); a pong's nonce and clientTs. */
+export interface Frame { kind: string; room: string | null; nonce: string | null; clientTs: number | null; dropped: boolean }
+/** A ping a page sent: its nonce, clientTs and room. */
+export interface Ping { nonce: string; clientTs: number; room: string | null }
+
+/**
+ * One live connection through the page's origin, frame by frame both ways. It counts what awaits an answer: the
+ * server's control pings (the browser answers them itself) and the pages' pings that reached it. `flush` sends a control
+ * ping of the harness's own to the bridge, which answers it after it has read every frame sent before; its pong is not
+ * passed to the page. Once it is back, the bridge has processed every frame of the browser that passed before it, and
+ * the harness has seen every frame the bridge wrote before.
+ */
+class Connection {
+  ended = false;
+  private serverPings = 0;
+  private browserPongs = 0;
+  private readonly unanswered = new Set<string>();
+  private flushes = 0;
+  private readonly flushing = new Map<string, () => void>();
+  private readonly listeners = new Set<() => void>();
+  private readonly upstream: Socket;
+  private readonly notify: () => void;
+
+  /** `notify`: told of every frame and of the end. */
+  constructor(upstream: Socket, notify: () => void) { this.upstream = upstream; this.notify = notify; }
+
+  /** A frame of the browser, on its way to the server. */
+  fromBrowser(frame: WireFrame, pings: Ping[]): void {
+    if (frame.opcode === OPCODE.pong) this.browserPongs++;
+    if (frame.opcode === OPCODE.text) {
+      const ping = JSON.parse(frame.payload.toString("utf8")) as Ping & { kind: string };
+      if (ping.kind === "ping") { pings.push({ nonce: ping.nonce, clientTs: ping.clientTs, room: ping.room }); this.unanswered.add(ping.nonce); }
+    }
+    this.upstream.write(encodeFrame(frame, true));
+    this.changed();
+  }
+
+  /** A frame of the server; `false`: not passed to the page. */
+  fromServer(frame: WireFrame, frames: Frame[], dropPongs: boolean): boolean {
+    let pass = true;
+    if (frame.opcode === OPCODE.ping) this.serverPings++;
+    if (frame.opcode === OPCODE.pong) {
+      const payload = frame.payload.toString("utf8");
+      const done = this.flushing.get(payload);
+      if (done !== undefined) { this.flushing.delete(payload); done(); pass = false; }
+    }
+    if (frame.opcode === OPCODE.text) {
+      const text = JSON.parse(frame.payload.toString("utf8")) as { kind: string; room: string | null; nonce: string | null; clientTs: number | null };
+      if (text.kind === "pong" && text.nonce !== null) { this.unanswered.delete(text.nonce); pass = !dropPongs; }
+      frames.push({ kind: text.kind, room: text.room, nonce: text.nonce, clientTs: text.clientTs, dropped: !pass });
+    }
+    this.changed();
+    return pass;
+  }
+
+  end(): void {
+    this.ended = true;
+    for (const done of this.flushing.values()) done();
+    this.flushing.clear();
+    this.changed();
+  }
+
+  /** Waits until nothing awaits an answer, confirmed by a flush after the last answer. */
+  async settle(): Promise<void> {
+    for (;;) {
+      if (this.ended) return;
+      await this.flush();
+      if (this.ended || (this.serverPings === this.browserPongs && this.unanswered.size === 0)) return;
+      await new Promise<void>((resolve) => { const once = () => { this.listeners.delete(once); resolve(); }; this.listeners.add(once); });
+    }
+  }
+
+  private flush(): Promise<void> {
+    const payload = `${FLUSH}${++this.flushes}`;
+    return new Promise<void>((resolve) => {
+      this.flushing.set(payload, resolve);
+      this.upstream.write(encodeFrame({ final: true, opcode: OPCODE.ping, payload: Buffer.from(payload, "utf8") }, true));
+    });
+  }
+
+  private changed(): void { for (const listener of [...this.listeners]) listener(); this.notify(); }
+}
+
+/** The socket's upgrade, passed to the bridge: the request and the bridge's answer byte for byte, then frame by frame
+ * through a `Connection`. `host`: the `Host` the bridge is to see (the page's origin may use another name for the
+ * loopback). */
+function forwardUpgrade(bridge: HttpBridge, request: IncomingMessage, socket: Duplex, head: Buffer, host: string,
+  world: { frames: Frame[]; pings: Ping[]; dropPongs: boolean; notify(): void }, connections: Set<Connection>): void {
   const target = new URL(bridge.origin);
   const fromServer = new FrameReader(Number.MAX_SAFE_INTEGER);
+  const fromBrowser = new FrameReader(Number.MAX_SAFE_INTEGER);
   let response = Buffer.alloc(0), switched = false;
-  const record = (reads: ReturnType<FrameReader["push"]>) => {
-    for (const read of reads) if (read.kind === "frame" && read.frame.opcode === OPCODE.text) {
-      const frame = JSON.parse(read.frame.payload.toString("utf8")) as { kind: string; room: string | null };
-      frames.push({ kind: frame.kind, room: frame.room });
-    }
-  };
   const upstream: Socket = connect(Number(target.port), target.hostname, () => {
     const lines = [`${request.method} ${request.url} HTTP/1.1`];
     for (let index = 0; index < request.rawHeaders.length; index += 2) {
@@ -180,23 +286,29 @@ function forwardUpgrade(bridge: HttpBridge, request: IncomingMessage, socket: Du
       lines.push(`${name}: ${name.toLowerCase() === "host" ? host : request.rawHeaders[index + 1]}`);
     }
     upstream.write(lines.join("\r\n") + "\r\n\r\n");
-    if (head.length > 0) upstream.write(head);
+    const toServer = (chunk: Buffer) => { for (const read of fromBrowser.push(chunk)) if (read.kind === "frame") connection.fromBrowser(read.frame, world.pings); };
+    const toBrowser = (chunk: Buffer) => {
+      for (const read of fromServer.push(chunk)) if (read.kind === "frame" && connection.fromServer(read.frame, world.frames, world.dropPongs)) socket.write(encodeFrame(read.frame, false));
+    };
     upstream.on("data", (chunk: Buffer) => {
-      socket.write(chunk);
-      if (switched) { record(fromServer.push(chunk)); return; }
+      if (switched) { toBrowser(chunk); return; }
       response = Buffer.concat([response, chunk]);
       const end = response.indexOf("\r\n\r\n");
-      if (end >= 0) { switched = true; record(fromServer.push(response.subarray(end + 4))); }
+      if (end < 0) return;
+      switched = true;
+      if (!response.subarray(0, end).toString("latin1").startsWith("HTTP/1.1 101")) { socket.end(response); return; }
+      socket.write(response.subarray(0, end + 4));
+      connections.add(connection);
+      toBrowser(response.subarray(end + 4));
     });
-    socket.pipe(upstream);
+    if (head.length > 0) toServer(head);
+    socket.on("data", toServer);
   });
-  const end = () => { upstream.destroy(); socket.destroy(); };
+  const connection = new Connection(upstream, world.notify);
+  const end = () => { connection.end(); connections.delete(connection); upstream.destroy(); socket.destroy(); };
   upstream.on("error", end); upstream.on("close", end);
   socket.on("error", end); socket.on("close", end);
 }
-
-/** A text frame the server sent to a page: its kind and room (a hint carries nothing else). */
-export interface Frame { kind: string; room: string | null }
 
 /** A plain-HTTP name for the loopback that is no loopback name: a page served there is not a secure context. */
 export const INSECURE_HOST = "blabber.test";
@@ -209,16 +321,25 @@ export async function openWorld(): Promise<World> {
   const scheduler = new ManualScheduler(TEST_EPOCH_MS);
   /** The browser sessions the account plane knows, by secret: their account. */
   const sessions = new Map<string, string>();
-  const limits = { ...PRODUCTION_LIMITS, live: { ...PRODUCTION_LIMITS.live, heartbeatMs: SCENE_HEARTBEAT_MS } };
+  const limits = PRODUCTION_LIMITS;
   const service = contractService(scheduler, { ...memoryProfile("allowed"), limits });
   let bridge: HttpBridge | null = null;
   const requests: string[] = [];
   const state = { liveDown: false, liveHeld: false };
   const held: Array<() => void> = [];
-  const frames: Frame[] = [];
+  const login = { held: false, waiting: [] as Array<() => void>, arrived: new Set<() => void>() };
+  const holdingLogin = async (): Promise<void> => {
+    if (!login.held) return;
+    await new Promise<void>((resolve) => { login.waiting.push(resolve); for (const arrived of [...login.arrived]) arrived(); });
+  };
+  const heard = new Set<() => void>();
+  const traffic = { frames: [] as Frame[], pings: [] as Ping[], dropPongs: false, notify: () => { for (const listener of [...heard]) listener(); } };
+  const connections = new Set<Connection>();
+  /** The open pages, whose clocks `advance` moves. */
+  const pages = new Set<Page>();
   const server: Server = createServer((request, response) => {
     const path = (request.url ?? "/").split("?")[0]!;
-    if (path.startsWith("/api/account/v1")) { account(service, sessions, request, response, path.slice("/api/account/v1".length)).catch(() => response.destroy()); return; }
+    if (path.startsWith("/api/account/v1")) { account(service, sessions, request, response, path.slice("/api/account/v1".length), holdingLogin).catch(() => response.destroy()); return; }
     if (path.startsWith("/api/")) { requests.push(path); forward(bridge!, request, response); return; }
     if (request.method !== "GET") { json(response, 404, { code: "not-found", message: "unknown operation", reason: null }); return; }
     file(root, response, path).catch(() => response.destroy());
@@ -227,7 +348,7 @@ export async function openWorld(): Promise<World> {
     if (state.liveDown) { socket.destroy(); return; }
     if (state.liveHeld) { held.push(() => server.emit("upgrade", request, socket, head)); return; }
     requests.push((request.url ?? "").split("?")[0]!);
-    forwardUpgrade(bridge!, request, socket, head, "127.0.0.1", frames);
+    forwardUpgrade(bridge!, request, socket, head, "127.0.0.1", traffic, connections);
   });
   await new Promise<void>((done) => server.listen(0, "127.0.0.1", done));
   const port = (server.address() as AddressInfo).port;
@@ -241,8 +362,51 @@ export async function openWorld(): Promise<World> {
   const person = (accountId: string) => { if (!people.has(accountId)) { const session = service.signIn(accountId, undefined); sessions.set(session, accountId); people.set(accountId, session); } return people.get(accountId)!; };
   let requestIds = 0;
   const signal = () => new AbortController().signal;
+  const quiet = async (): Promise<void> => {
+    let bound: ReturnType<typeof setTimeout> | undefined;
+    const failure = new Promise<never>((_, reject) => { bound = setTimeout(() => reject(new Error("the live connections did not become quiet")), FAILURE_BOUND_MS); });
+    try { await Promise.race([Promise.all([...connections].map((connection) => connection.settle())), failure]); } finally { clearTimeout(bound); }
+  };
+  const stepped = async (ms: number, clocks: () => readonly Page[]): Promise<void> => {
+    for (let done = 0; done < ms;) {
+      const step = Math.min(STEP_MS, ms - done);
+      await scheduler.advance(step);
+      for (const page of clocks()) await page.clock.runFor(step);
+      await quiet();
+      done += step;
+    }
+  };
+  const watch = (page: Page, errors: string[]) => {
+    pages.add(page);
+    page.on("close", () => pages.delete(page));
+    page.on("pageerror", (error) => errors.push(error.message));
+    // The browser's own lines for an answer that is not 2xx (the account module's 404s, a 401) and for a socket that
+    // could not connect are no page error.
+    page.on("console", (message) => {
+      const line = message.text();
+      if (message.type() === "error" && !line.startsWith("Failed to load resource:") && !/^WebSocket connection to '.*' failed/.test(line)) errors.push(line);
+    });
+  };
   const world: World = {
-    scheduler, service, bridge, origin, insecureOrigin, requests, frames, browser,
+    scheduler, service, bridge, origin, insecureOrigin, requests, frames: traffic.frames, pings: traffic.pings, browser,
+    answered(since) {
+      const find = () => traffic.pings.find((ping) => ping.clientTs >= since && traffic.frames.some((frame) => frame.kind === "pong" && frame.nonce === ping.nonce && !frame.dropped));
+      return new Promise<Ping>((resolve, reject) => {
+        const check = () => { const ping = find(); if (ping !== undefined) { heard.delete(check); clearTimeout(bound); resolve(ping); } };
+        const bound = setTimeout(() => { heard.delete(check); reject(new Error("expected a ping answered")); }, FAILURE_BOUND_MS);
+        heard.add(check);
+        check();
+      });
+    },
+    get dropPongs() { return traffic.dropPongs; },
+    set dropPongs(value: boolean) { traffic.dropPongs = value; },
+    get holdLogin() { return login.held; },
+    set holdLogin(value: boolean) { login.held = value; },
+    releaseLogin() { login.held = false; for (const go of login.waiting.splice(0)) go(); },
+    loginWaiting() {
+      if (login.waiting.length > 0) return Promise.resolve();
+      return new Promise<void>((resolve) => { const once = () => { login.arrived.delete(once); resolve(); }; login.arrived.add(once); });
+    },
     get liveDown() { return state.liveDown; },
     set liveDown(value: boolean) { state.liveDown = value; },
     get liveHeld() { return state.liveHeld; },
@@ -251,19 +415,17 @@ export async function openWorld(): Promise<World> {
     async context(options = {}) {
       const context = await browser.newContext({ viewport: { width: options.width ?? 1440, height: options.height ?? 900 }, locale: "en-GB", timezoneId: "UTC",
         colorScheme: options.colorScheme ?? "light", serviceWorkers: "block" });
-      const page = await context.newPage();
       const errors: string[] = [];
-      page.on("pageerror", (error) => errors.push(error.message));
-      // The browser's own lines for an answer that is not 2xx (the account module's 404s, a 401) and for a socket that
-      // could not connect are no page error.
-      page.on("console", (message) => {
-        const line = message.text();
-        if (message.type() === "error" && !line.startsWith("Failed to load resource:") && !/^WebSocket connection to '.*' failed/.test(line)) errors.push(line);
-      });
-      await page.clock.install({ time: TEST_EPOCH_MS });
-      await page.clock.pauseAt(TEST_EPOCH_MS);
-      page.setDefaultTimeout(15_000);
+      const page = await world.tab(context, errors, TEST_EPOCH_MS);
       return { context, page, errors };
+    },
+    async tab(context, errors, time) {
+      const page = await context.newPage();
+      watch(page, errors);
+      await page.clock.install({ time });
+      await page.clock.pauseAt(time);
+      page.setDefaultTimeout(FAILURE_BOUND_MS);
+      return page;
     },
     async signIn(context, accountId) {
       const session = service.signIn(accountId, undefined);
@@ -293,7 +455,7 @@ export async function openWorld(): Promise<World> {
       return {
         handle: `${accountId}/${nick}`,
         async post(text, to = []) {
-          if (posted > 0 && posted % PRODUCTION_LIMITS.postsPerMinute === 0) await scheduler.advance(MINUTE_MS);
+          if (posted > 0 && posted % PRODUCTION_LIMITS.postsPerMinute === 0) await world.advanceService(MINUTE_MS);
           posted++;
           return (await client.post(new PostRequest(room, sessionKey, to, text, undefined, `r${++requestIds}`), signal())).seq;
         },
@@ -301,10 +463,9 @@ export async function openWorld(): Promise<World> {
         async detach() { await client.detach(new DetachRequest(room, sessionKey, undefined), signal()); },
       };
     },
-    async advance(page, ms) {
-      await scheduler.advance(ms);
-      await page.clock.runFor(ms);
-    },
+    advance: (ms) => stepped(ms, () => [...pages]),
+    advanceService: (ms) => stepped(ms, () => []),
+    quiet,
     async close() {
       await browser.close();
       service.close();

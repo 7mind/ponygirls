@@ -5,8 +5,8 @@
  */
 import assert from "node:assert/strict";
 import { after, before, test } from "node:test";
-import { openWorld, PASSWORD, type World } from "./harness.ts";
-import { lacks, main, message, same, scene, shows, until } from "./scenes.ts";
+import { EPOCH, openWorld, PASSWORD, type World } from "./harness.ts";
+import { lacks, main, message, roster, same, scene, shows, until } from "./scenes.ts";
 
 let world: World;
 before(async () => { world = await openWorld(); });
@@ -88,31 +88,81 @@ test("3d: a request answered 401 ends the workspace as well", async () => {
   await scene(world, "alice", "#/rooms", async ({ page }) => {
     await page.getByRole("heading", { name: "Rooms", level: 1 }).waitFor();
     await page.route("**/api/v1/rooms", (route) => route.fulfill({ status: 401, contentType: "application/json", body: JSON.stringify({ code: "unauthorized", message: "sign in", reason: null }) }));
-    await world.advance(page, 60_000);
+    await world.advance(60_000);
     await page.locator("form[data-account-login]").waitFor();
   });
 });
 
-test("3e: another account signs in in another tab: this tab shows that account's workspace and says what was cleared", async () => {
+test("3e, R03: a sign-in in another tab replaces this tab's session: signed out at once, then signed in as the new session with the notice", async () => {
   await world.join("alice", "alice-room");
   await world.say("alice", "alice-room", "alice's own words");
   await world.join("bob", "bob-room");
-  await scene(world, "alice", "#/room/alice-room", async ({ context, page }) => {
-    await message(page, 1).waitFor();
-    const other = await context.newPage();
-    await other.clock.install({ time: Date.UTC(2026, 10, 26, 14) });
+  // The other tab shows the sign-in card (it was opened before alice signed in); this tab shows alice's room.
+  const { context, page: other, errors } = await world.context();
+  try {
     await other.goto(`${world.origin}/#/rooms`);
+    await other.locator("form[data-account-login]").waitFor();
+    await world.signIn(context, "alice");
+    const page = await world.tab(context, errors, EPOCH);
+    await page.goto(`${world.origin}/#/room/alice-room`);
+    await message(page, 1).waitFor();
+    await page.locator('button.conn[data-state="connected"]').waitFor();
+    // Bob signs in in the other tab: the server replaces alice's session (this tab's socket closes with 4401) and its
+    // answer, with bob's cookie, waits; this tab reads who is signed in with alice's ended cookie.
+    world.holdLogin = true;
+    const refused = page.waitForResponse((response) => response.url().endsWith("/api/v1/whoami") && response.status() === 401);
+    await other.getByLabel("Username", { exact: true }).fill("bob");
+    await other.getByLabel("Password", { exact: true }).fill(PASSWORD);
+    await other.getByRole("button", { name: "Sign in", exact: true }).click();
+    await world.loginWaiting();
+    await page.locator("form[data-account-login]").waitFor();
+    await refused;
+    await lacks(page.locator("body"), "alice's own words", "the previous account's messages while signed out");
+    // The answer arrives; the other tab completes its sign-in (it reloads) and tells this one.
+    world.releaseLogin();
     await other.getByRole("heading", { name: "Rooms", level: 1 }).waitFor();
-    const status = await other.evaluate(async (password) => (await fetch("/api/account/v1/login", { method: "POST", headers: { "Content-Type": "application/json", "X-Account-Request": "1" },
-      body: JSON.stringify({ login: "bob", password }) })).status, PASSWORD);
-    assert.equal(status, 200);
-    await page.getByRole("button", { name: "bob" }).waitFor();
+    await page.getByRole("button", { name: "Account: bob" }).waitFor();
     await shows(main(page), "You are now signed in as bob. What was shown for alice has been cleared, with alice's drafts and unconfirmed messages.", "the notice of 3e");
     assert.equal(await page.evaluate(() => location.hash), "#/rooms");
     await lacks(page.locator("body"), "alice's own words", "the previous account's messages");
     await lacks(page.locator("body"), "alice-room", "the previous account's rooms");
     await shows(main(page), "bob-room", "the rooms of bob");
-    await other.close();
+    assert.equal(errors.length, 0, `no page error or policy violation (${errors.length})`);
+  } finally { await context.close(); }
+});
+
+test("R08: after the scenes, browser storage holds the theme's choice and nothing else: no message, handle or room", async () => {
+  await world.join("alice", "stored-nothing", { topic: "a topic that is no storage" });
+  const agent = await world.agent("bob", "storer", "stored-nothing");
+  const seq = await agent.post("a message that is no storage");
+  const direct = await agent.post("a direct message that is no storage", ["alice/human"]);
+  await scene(world, "alice", "#/room/stored-nothing", async ({ page }) => {
+    await message(page, direct).waitFor();
+    await message(page, seq).waitFor();
+    await roster(page).locator(".h-handle").filter({ hasText: "bob/storer" }).waitFor();
+    await page.getByRole("button", { name: "Direct only" }).click();
+    await page.getByRole("button", { name: "Theme" }).click();
+    await page.getByRole("menu", { name: "Theme" }).getByRole("menuitemradio", { name: "Dark" }).click();
+    await until(page, () => document.documentElement.dataset.theme === "dark", "the dark theme");
+    await page.evaluate(() => { location.hash = "#/rooms"; });
+    await main(page).getByRole("link", { name: /stored-nothing/ }).waitFor();
+    await page.evaluate(() => { location.hash = "#/connect"; });
+    await page.getByRole("heading", { name: "Connect an agent", level: 1 }).waitFor();
+    await page.getByRole("button", { name: "Open Access tokens" }).click();
+    await page.getByRole("heading", { name: "Access tokens", level: 1 }).waitFor();
+    await page.goBack();
+    await page.getByRole("button", { name: "Account: alice" }).click();
+    await page.getByRole("menu", { name: "Account" }).getByRole("menuitem", { name: "Sign out" }).click();
+    await page.locator("form[data-account-login]").waitFor();
+    const stored = await page.evaluate(async () => ({
+      local: Object.keys(localStorage).sort().map((key) => [key, localStorage.getItem(key)]),
+      session: Object.keys(sessionStorage).length,
+      databases: (await indexedDB.databases()).length,
+      caches: (await caches.keys()).length,
+    }));
+    // The only key the brief allows: the theme's choice (shared/ui-web/theme-init.js), one of its three values.
+    same(stored.local, [["blabber.theme.preference", "dark"]], "localStorage: the theme's choice alone");
+    same([stored.session, stored.databases, stored.caches], [0, 0, 0], "sessionStorage, IndexedDB and Cache Storage empty");
   });
 });
 

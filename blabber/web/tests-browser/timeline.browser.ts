@@ -192,6 +192,32 @@ test("2h: opened at a message, the Linked message is marked; 2i: one no longer a
   });
 });
 
+test("R12: the route follows the fragment: Dismiss, the same link followed again, and from a linked message to the plain room", async () => {
+  await world.join("alice", "routed");
+  const agent = await world.agent("bob", "router", "routed");
+  const seqs: number[] = [];
+  for (let index = 0; index < 120; index++) seqs.push(await agent.post(`routed ${index}`));
+  await scene(world, "alice", "#/room/routed/m/99999", async ({ page }) => {
+    const notice = page.getByRole("status").filter({ hasText: "This message is no longer available." });
+    await notice.waitFor();
+    await notice.getByRole("button", { name: "Dismiss" }).click();
+    await notice.waitFor({ state: "detached" });
+    assert.equal(await page.evaluate(() => location.hash), "#/room/routed");
+    // The same link again: the room is opened at it again, and says so again.
+    await page.evaluate(() => { location.hash = "#/room/routed/m/99999"; });
+    await notice.waitFor();
+    // A linked message, then the plain room: the view opens at the newest messages, the link's mark gone.
+    const target = seqs[10]!;
+    await page.evaluate((seq) => { location.hash = `#/room/routed/m/${seq}`; }, target);
+    await shows(message(page, target), "Linked message", "the linked message");
+    await page.evaluate(() => { location.hash = "#/room/routed"; });
+    await timeline(page).locator('[data-target="true"]').waitFor({ state: "detached" });
+    await message(page, seqs.at(-1)!).waitFor();
+    const newest = await message(page, seqs.at(-1)!).evaluate((element) => { const box = element.getBoundingClientRect(), log = element.closest("[role=log]")!.getBoundingClientRect(); return box.bottom <= log.bottom + 1 && box.top >= log.top; });
+    assert.ok(newest, "the newest message is in view");
+  });
+});
+
 test("live: an agent's messages arrive by the socket's hints, late or coalesced, each once and in order", async () => {
   await world.join("alice", "hinted");
   const agent = await world.agent("bob", "hinter", "hinted");
@@ -206,7 +232,7 @@ test("live: an agent's messages arrive by the socket's hints, late or coalesced,
     assert.ok(!world.frames.slice(frames).some((frame) => frame.kind === "room" && frame.room === "hinted"), "no hint of the room before the delay");
     assert.ok(!world.requests.slice(requests).includes("/api/v1/history"), "no read before the late hint");
     assert.equal(await message(page, burst[0]!).count(), 0, "nothing before the late hint");
-    await world.advance(page, 5_000);
+    await world.advance(5_000);
     await message(page, burst[2]!).waitFor();
     same(await timeline(page).locator("article.msg").evaluateAll((items) => items.map((item) => Number(item.getAttribute("data-seq")))), [first, ...burst], "each once, in order");
   });

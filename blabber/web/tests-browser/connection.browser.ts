@@ -5,7 +5,7 @@
  */
 import assert from "node:assert/strict";
 import { after, before, test } from "node:test";
-import { openWorld, PASSWORD, type World } from "./harness.ts";
+import { EPOCH, openWorld, PASSWORD, type World } from "./harness.ts";
 import { bar, goOffline, indicator, message, nextAttempt, roster, same, scene, shows, text, timeline, toNextAttempt, until } from "./scenes.ts";
 
 let world: World;
@@ -114,8 +114,55 @@ test("U15-05: an opted-in plain-HTTP origin that is no loopback (not a secure co
     await page.getByRole("button", { name: "Sign in", exact: true }).click();
     await page.getByRole("heading", { name: "insecure" }).waitFor();
     await page.locator('button.conn[data-state="connected"]').waitFor();
-    await page.clock.runFor(10_000);
-    await page.locator('button.conn[data-state="connected"]').waitFor();
+    const upgrades = world.requests.filter((path) => path === "/api/v1/live").length;
+    // Past the service's own heartbeat (30 s, answered by the browser) and three of the page's pings.
+    await world.advance(30_000);
+    const ping = await world.answered(EPOCH + 30_000);
+    assert.ok(ping.clientTs >= EPOCH + 30_000, "a ping of the page after the advance has its pong");
+    assert.equal(await indicator(page).getAttribute("data-state"), "connected", "connected on that socket");
+    assert.equal(world.requests.filter((path) => path === "/api/v1/live").length, upgrades, "no new socket: the heartbeat kept the first");
     assert.equal(errors.length, 0, "no page error");
   } finally { await context.close(); }
+});
+
+test("R14: a pong that does not come ends the socket at its deadline, not before; the page reconnects and its pings are answered again", async () => {
+  await world.join("alice", "unanswered");
+  await scene(world, "alice", "#/room/unanswered", async ({ page }) => {
+    await page.locator('button.conn[data-state="connected"]').waitFor();
+    const upgrades = world.requests.filter((path) => path === "/api/v1/live").length;
+    world.dropPongs = true;
+    // The next ping goes out 10 s after the first; its pong is due 5 s later.
+    await world.advance(10_000 + 4_000);
+    assert.equal(await indicator(page).getAttribute("data-state"), "connected", "before the deadline: still connected");
+    await world.advance(1_000);
+    await page.locator('button.conn[data-state="reconnecting"]').waitFor();
+    world.dropPongs = false;
+    await indicator(page).click();
+    await toNextAttempt(page);
+    await page.locator('button.conn[data-state="connected"]').waitFor();
+    assert.equal(world.requests.filter((path) => path === "/api/v1/live").length, upgrades + 1, "a new socket");
+    const since = await page.evaluate(() => Date.now());
+    await world.advance(10_000);
+    await world.answered(since);
+    assert.equal(await indicator(page).getAttribute("data-state"), "connected", "its pings are answered");
+  });
+});
+
+test("R13: update required is said on the room list and on Connect an agent too, with Reload", async () => {
+  await scene(world, "alice", "#/rooms", async ({ page }) => {
+    await page.locator('button.conn[data-state="connected"]').waitFor();
+    await page.route("**/api/versions", (route) => route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify({ current: "0.3.0", minimum: "0.3.0", supported: ["0.3.0"] }) }));
+    world.service.live.closeSockets("alice", 1013);
+    await page.locator('button.conn[data-state="reconnecting"]').waitFor();
+    await indicator(page).click();
+    await toNextAttempt(page);
+    await page.keyboard.press("Escape");
+    for (const hash of ["#/rooms", "#/connect"]) {
+      await page.evaluate((target) => { location.hash = target; }, hash);
+      const update = page.locator("main#main").getByRole("alert").filter({ hasText: "Blabber was updated." });
+      await update.waitFor();
+      same(await text(update), "Blabber was updated. Reload to update; this page's version is no longer served. Reload", `the notice (${hash})`);
+      assert.equal(await update.getByRole("button", { name: "Reload" }).count(), 1);
+    }
+  });
 });

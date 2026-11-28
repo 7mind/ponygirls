@@ -14,7 +14,9 @@ export async function scene(world: World, account: string | null, hash: string, 
   options: { width?: number; height?: number; colorScheme?: "light" | "dark"; holdLive?: boolean } = {}): Promise<void> {
   // Every case starts with the page's origin passing the socket through, whatever an earlier case left.
   world.liveDown = false;
+  world.dropPongs = false;
   world.releaseLive();
+  world.releaseLogin();
   world.liveHeld = options.holdLive === true;
   const { context, page, errors } = await world.context(options);
   try {
@@ -59,10 +61,21 @@ export async function until<A>(page: Page, holds: (arg: A) => boolean, what: str
   try { await Promise.race([waiting, failure]); } finally { clearTimeout(bound); }
 }
 
-/** The text of an element contains `text`, now or once it changes; the failure names only `what`. */
+/**
+ * The text of the element `locator` names contains `text`, now or once it changes; the failure names only `what`. The
+ * element is resolved again at each observation: when the page replaces it, the observation follows the new one (an
+ * element that left the document shows nothing).
+ */
 export async function shows(locator: Locator, text: string, what: string): Promise<void> {
-  const element = await locator.elementHandle();
-  await until(locator.page(), (pair: readonly [unknown, string]) => (pair[0] as HTMLElement).innerText.includes(pair[1]), what, [element, text] as const);
+  const started = Date.now();
+  for (;;) {
+    const remaining = FAILURE_BOUND_MS - (Date.now() - started);
+    if (remaining <= 0) throw new assert.AssertionError({ message: `expected ${what}` });
+    const element = await locator.elementHandle({ timeout: remaining });
+    // Resolves once the element shows the text or has left the document (then the locator is resolved anew).
+    await until(locator.page(), (pair: readonly [unknown, string]) => { const node = pair[0] as HTMLElement; return !node.isConnected || node.innerText.includes(pair[1]); }, what, [element, text] as const);
+    if (await element.evaluate((node, wanted) => node.isConnected && (node as HTMLElement).innerText.includes(wanted), text)) return;
+  }
 }
 export async function lacks(locator: Locator, text: string, what: string): Promise<void> {
   assert.ok(!(await locator.innerText()).includes(text), `expected no ${what}`);
