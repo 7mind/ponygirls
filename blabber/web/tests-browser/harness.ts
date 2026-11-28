@@ -42,8 +42,10 @@ const TYPES: Readonly<Record<string, string>> = {
 };
 const COOKIE = "blabber-dev";
 const MINUTE_MS = 60_000;
-/** Event-loop turns a heartbeat's answer may take to cross the loopback before a case fails. */
-const TURN_LIMIT = 100_000;
+/** The service's heartbeat in these cases: beyond the service time any scene spans, so that no control ping is in
+ * flight while a case moves the service's clock (the browser answers them itself; the heartbeat and its 1001 are the
+ * contract suite's cases). */
+const SCENE_HEARTBEAT_MS = 6 * 3_600_000;
 /** The invented password of every person of the world. */
 export const PASSWORD = "synthetic password, not a secret";
 export const EPOCH = TEST_EPOCH_MS;
@@ -62,13 +64,17 @@ export interface World {
   service: MemoryBlabber;
   bridge: HttpBridge;
   origin: string;
+  /** The same page at a plain-HTTP name that is no loopback name (`INSECURE_HOST`): not a secure context. */
+  insecureOrigin: string;
   /** While set, the live socket's upgrades are refused at the page's origin (the connection fails). */
   liveDown: boolean;
   /** While set, the live socket's upgrades wait at the page's origin; `releaseLive` lets the waiting ones through. */
   liveHeld: boolean;
   releaseLive(): void;
-  /** Every request the page sent to `/api/`, by path. */
+  /** Every request the page sent to `/api/`, by path, in order. */
   requests: string[];
+  /** Every text frame the server sent to a page, in order. */
+  frames: Frame[];
   browser: Browser;
   /** A browser context (one browser profile) with the page clock installed and paused at `EPOCH`. */
   context(options?: { width?: number; height?: number; colorScheme?: "light" | "dark" }): Promise<{ context: BrowserContext; page: Page; errors: string[] }>;
@@ -80,7 +86,7 @@ export interface World {
   /** The administrator archives or reopens the room. */
   archive(room: string, archived: boolean): Promise<void>;
   agent(account: string, nick: string, room: string, options?: { accept?: Accept; about?: string; harness?: string }): Promise<Agent>;
-  /** Moves the service's clock and the page's together, in steps no longer than the server's heartbeat. */
+  /** Moves the service's clock, then the page's, by `ms`. */
   advance(page: Page, ms: number): Promise<void>;
   close(): Promise<void>;
 }
@@ -144,9 +150,10 @@ async function file(root: string, response: ServerResponse, path: string): Promi
   response.writeHead(200, { ...PAGE_HEADERS, "Content-Type": TYPES[extname(target)] ?? "application/octet-stream" }).end(await readFile(target));
 }
 
+/** An API request, passed to the bridge under its own host name (the page's origin may use another name for it). */
 function forward(bridge: HttpBridge, request: IncomingMessage, response: ServerResponse): void {
   const target = new URL(bridge.origin);
-  const outgoing = httpRequest({ host: target.hostname, port: target.port, method: request.method, path: request.url, headers: request.headers }, (answer) => {
+  const outgoing = httpRequest({ host: target.hostname, port: target.port, method: request.method, path: request.url, headers: { ...request.headers, host: "127.0.0.1" } }, (answer) => {
     response.writeHead(answer.statusCode ?? 502, answer.headers);
     answer.pipe(response);
   });
@@ -154,38 +161,45 @@ function forward(bridge: HttpBridge, request: IncomingMessage, response: ServerR
   request.pipe(outgoing);
 }
 
-/** The server's control pings on one socket and the browser's pongs to them, counted as they pass the page's origin. */
-interface Heartbeats { pings: number; pongs: number; ended: boolean }
-
-/** The socket's upgrade, passed byte for byte to the bridge (Host and Origin as the browser sent them); the control
- * frames are counted on the way, so that a case can let every heartbeat be answered before the service's clock moves on. */
-function forwardUpgrade(bridge: HttpBridge, request: IncomingMessage, socket: Duplex, head: Buffer, beats: Heartbeats): void {
+/** The socket's upgrade, passed byte for byte to the bridge; the server's text frames (the hints) are recorded on the way.
+ * `host`: the `Host` the bridge is to see (the page's origin may use another name for the loopback). */
+function forwardUpgrade(bridge: HttpBridge, request: IncomingMessage, socket: Duplex, head: Buffer, host: string, frames: Frame[]): void {
   const target = new URL(bridge.origin);
-  const fromServer = new FrameReader(Number.MAX_SAFE_INTEGER), fromBrowser = new FrameReader(Number.MAX_SAFE_INTEGER);
+  const fromServer = new FrameReader(Number.MAX_SAFE_INTEGER);
   let response = Buffer.alloc(0), switched = false;
+  const record = (reads: ReturnType<FrameReader["push"]>) => {
+    for (const read of reads) if (read.kind === "frame" && read.frame.opcode === OPCODE.text) {
+      const frame = JSON.parse(read.frame.payload.toString("utf8")) as { kind: string; room: string | null };
+      frames.push({ kind: frame.kind, room: frame.room });
+    }
+  };
   const upstream: Socket = connect(Number(target.port), target.hostname, () => {
     const lines = [`${request.method} ${request.url} HTTP/1.1`];
-    for (let index = 0; index < request.rawHeaders.length; index += 2) lines.push(`${request.rawHeaders[index]}: ${request.rawHeaders[index + 1]}`);
+    for (let index = 0; index < request.rawHeaders.length; index += 2) {
+      const name = request.rawHeaders[index]!;
+      lines.push(`${name}: ${name.toLowerCase() === "host" ? host : request.rawHeaders[index + 1]}`);
+    }
     upstream.write(lines.join("\r\n") + "\r\n\r\n");
-    if (head.length > 0) { fromBrowser.push(head).forEach(count); upstream.write(head); }
+    if (head.length > 0) upstream.write(head);
     upstream.on("data", (chunk: Buffer) => {
       socket.write(chunk);
-      if (switched) { fromServer.push(chunk).forEach(count); return; }
+      if (switched) { record(fromServer.push(chunk)); return; }
       response = Buffer.concat([response, chunk]);
       const end = response.indexOf("\r\n\r\n");
-      if (end >= 0) { switched = true; fromServer.push(response.subarray(end + 4)).forEach(count); }
+      if (end >= 0) { switched = true; record(fromServer.push(response.subarray(end + 4))); }
     });
-    socket.on("data", (chunk: Buffer) => { fromBrowser.push(chunk).forEach(count); upstream.write(chunk); });
+    socket.pipe(upstream);
   });
-  function count(read: ReturnType<FrameReader["push"]>[number]): void {
-    if (read.kind !== "frame") return;
-    if (read.frame.opcode === OPCODE.ping) beats.pings++;
-    if (read.frame.opcode === OPCODE.pong) beats.pongs++;
-  }
-  const end = () => { beats.ended = true; upstream.destroy(); socket.destroy(); };
+  const end = () => { upstream.destroy(); socket.destroy(); };
   upstream.on("error", end); upstream.on("close", end);
   socket.on("error", end); socket.on("close", end);
 }
+
+/** A text frame the server sent to a page: its kind and room (a hint carries nothing else). */
+export interface Frame { kind: string; room: string | null }
+
+/** A plain-HTTP name for the loopback that is no loopback name: a page served there is not a secure context. */
+export const INSECURE_HOST = "blabber.test";
 
 export async function openWorld(): Promise<World> {
   const dist = process.env.BLABBER_WEB_DIST;
@@ -195,12 +209,13 @@ export async function openWorld(): Promise<World> {
   const scheduler = new ManualScheduler(TEST_EPOCH_MS);
   /** The browser sessions the account plane knows, by secret: their account. */
   const sessions = new Map<string, string>();
-  const service = contractService(scheduler, memoryProfile("allowed"));
+  const limits = { ...PRODUCTION_LIMITS, live: { ...PRODUCTION_LIMITS.live, heartbeatMs: SCENE_HEARTBEAT_MS } };
+  const service = contractService(scheduler, { ...memoryProfile("allowed"), limits });
   let bridge: HttpBridge | null = null;
   const requests: string[] = [];
   const state = { liveDown: false, liveHeld: false };
   const held: Array<() => void> = [];
-  const beats: Heartbeats[] = [];
+  const frames: Frame[] = [];
   const server: Server = createServer((request, response) => {
     const path = (request.url ?? "/").split("?")[0]!;
     if (path.startsWith("/api/account/v1")) { account(service, sessions, request, response, path.slice("/api/account/v1".length)).catch(() => response.destroy()); return; }
@@ -212,34 +227,22 @@ export async function openWorld(): Promise<World> {
     if (state.liveDown) { socket.destroy(); return; }
     if (state.liveHeld) { held.push(() => server.emit("upgrade", request, socket, head)); return; }
     requests.push((request.url ?? "").split("?")[0]!);
-    const counted: Heartbeats = { pings: 0, pongs: 0, ended: false };
-    beats.push(counted);
-    forwardUpgrade(bridge!, request, socket, head, counted);
+    forwardUpgrade(bridge!, request, socket, head, "127.0.0.1", frames);
   });
   await new Promise<void>((done) => server.listen(0, "127.0.0.1", done));
-  const origin = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
-  bridge = await openHttpBridge(service, PRODUCTION_LIMITS, 0, [origin]);
-  const browser = await chromium.launch({ headless: true });
+  const port = (server.address() as AddressInfo).port;
+  const origin = `http://127.0.0.1:${port}`, insecureOrigin = `http://${INSECURE_HOST}:${port}`;
+  bridge = await openHttpBridge(service, limits, 0, [origin, insecureOrigin]);
+  // The insecure name resolves to the loopback in this browser only.
+  const browser = await chromium.launch({ headless: true, args: [`--host-resolver-rules=MAP ${INSECURE_HOST} 127.0.0.1`] });
   const tokens = new Map<string, string>();
   const token = (accountId: string) => { if (!tokens.has(accountId)) tokens.set(accountId, service.issueToken(accountId)); return tokens.get(accountId)!; };
   const people = new Map<string, string>();
   const person = (accountId: string) => { if (!people.has(accountId)) { const session = service.signIn(accountId, undefined); sessions.set(session, accountId); people.set(accountId, session); } return people.get(accountId)!; };
   let requestIds = 0;
   const signal = () => new AbortController().signal;
-  /** Moves the service's clock in steps of half its heartbeat; after each, every open socket answers the pings it got
-   * before the clock moves on (the browser answers them itself; this waits for the bytes, never for time). */
-  const serviceAdvance = async (ms: number): Promise<void> => {
-    const step = PRODUCTION_LIMITS.live.heartbeatMs / 2;
-    for (let left = ms; left > 0; left -= step) {
-      await scheduler.advance(Math.min(step, left));
-      for (let turn = 0; beats.some((socket) => !socket.ended && socket.pongs < socket.pings); turn++) {
-        if (turn > TURN_LIMIT) throw new Error("a heartbeat of the server was not answered");
-        await new Promise((resolve) => setImmediate(resolve));
-      }
-    }
-  };
   const world: World = {
-    scheduler, service, bridge, origin, requests, browser,
+    scheduler, service, bridge, origin, insecureOrigin, requests, frames, browser,
     get liveDown() { return state.liveDown; },
     set liveDown(value: boolean) { state.liveDown = value; },
     get liveHeld() { return state.liveHeld; },
@@ -290,7 +293,7 @@ export async function openWorld(): Promise<World> {
       return {
         handle: `${accountId}/${nick}`,
         async post(text, to = []) {
-          if (posted > 0 && posted % PRODUCTION_LIMITS.postsPerMinute === 0) await serviceAdvance(MINUTE_MS);
+          if (posted > 0 && posted % PRODUCTION_LIMITS.postsPerMinute === 0) await scheduler.advance(MINUTE_MS);
           posted++;
           return (await client.post(new PostRequest(room, sessionKey, to, text, undefined, `r${++requestIds}`), signal())).seq;
         },
@@ -299,12 +302,8 @@ export async function openWorld(): Promise<World> {
       };
     },
     async advance(page, ms) {
-      const step = PRODUCTION_LIMITS.live.heartbeatMs / 2;
-      for (let left = ms; left > 0; left -= step) {
-        const now = Math.min(step, left);
-        await serviceAdvance(now);
-        await page.clock.runFor(now);
-      }
+      await scheduler.advance(ms);
+      await page.clock.runFor(ms);
     },
     async close() {
       await browser.close();

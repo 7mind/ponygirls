@@ -54,7 +54,7 @@ function UserMenu({ identity }: { identity: Identity }) {
   // The shared account module handles [data-account-settings] and [data-account-logout] (a document listener).
   const item = { className: "menu-item", role: "menuitem", tabIndex: -1, onClick: () => overlay.close(false) } as const;
   return <div className="anchor" ref={overlay.anchor}>
-    <button type="button" ref={overlay.trigger} className="user-button" aria-haspopup="menu" aria-expanded={overlay.open} onClick={overlay.toggle}>
+    <button type="button" ref={overlay.trigger} className="user-button" aria-label={`Account: ${identity.userId}`} aria-haspopup="menu" aria-expanded={overlay.open} onClick={overlay.toggle}>
       <span className="avatar" aria-hidden="true">{identity.userId.slice(0, 1)}</span><span className="user-name hide-sm">{identity.userId}</span><UiIcon name="chevron-down" small />
     </button>
     {overlay.open && <div className="menu" role="menu" aria-label="Account" ref={menu} onKeyDown={menuKeys}>
@@ -94,7 +94,8 @@ function RoomSwitcher({ rooms, current }: { rooms: readonly RoomEntry[] | null; 
 /** The indicator's state: the socket, or a read that failed on the network (design 9.4, "Offline"). */
 export type ConnectionTone = "connecting" | "connected" | "reconnecting" | "offline";
 export function connectionTone(live: LiveState, networkFailed: boolean): ConnectionTone {
-  if (live.kind === "offline") return "offline";
+  // Only a socket a pong answered is "Connected"; one that ended for good (4401, stopped) is not.
+  if (live.kind === "offline" || live.kind === "signed-out" || live.kind === "stopped") return "offline";
   if (live.kind === "reconnecting") return "reconnecting";
   if (live.kind === "connecting") return "connecting";
   return networkFailed ? "offline" : "connected";

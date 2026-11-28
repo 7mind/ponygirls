@@ -32,20 +32,40 @@ export const message = (page: Page, seq: number): Locator => timeline(page).loca
 export const indicator = (page: Page): Locator => page.locator("button.conn");
 export const bar = (page: Page): Locator => page.locator(".conn-bar");
 
-/** The page's text of a region contains (or lacks) `text`; the failure names only `what`. */
+/** A bound on a wait that never comes: the case fails instead of hanging (never a wait for an outcome). */
+const FAILURE_BOUND_MS = 15_000;
+
+/**
+ * A page function that resolves once `holds(arg)` is true: checked at once and at every change of the document (a
+ * MutationObserver: no polling, and the page's paused clock does not matter). It is composed here because the page's
+ * policy forbids evaluating strings in the page; Playwright sends a function by its source.
+ */
+function observing<A>(holds: (arg: A) => boolean): (arg: A) => Promise<boolean> {
+  return new Function(`return (arg) => new Promise((resolve) => {
+    const holds = ${holds.toString()};
+    const check = () => { try { return holds(arg) === true; } catch { return false; } };
+    if (check()) { resolve(true); return; }
+    const observer = new MutationObserver(() => { if (check()) { observer.disconnect(); resolve(true); } });
+    observer.observe(document, { subtree: true, childList: true, attributes: true, characterData: true });
+  });`)() as (arg: A) => Promise<boolean>;
+}
+
+/** Waits until `holds(arg)` is true in the page (see `observing`); the failure names only `what`. */
+export async function until<A>(page: Page, holds: (arg: A) => boolean, what: string, arg?: A): Promise<void> {
+  let bound: ReturnType<typeof setTimeout> | undefined;
+  const failure = new Promise<never>((_, reject) => { bound = setTimeout(() => reject(new assert.AssertionError({ message: `expected ${what}` })), FAILURE_BOUND_MS); });
+  const waiting = page.evaluate(observing(holds) as (arg: unknown) => Promise<boolean>, arg as unknown);
+  waiting.catch(() => undefined);
+  try { await Promise.race([waiting, failure]); } finally { clearTimeout(bound); }
+}
+
+/** The text of an element contains `text`, now or once it changes; the failure names only `what`. */
 export async function shows(locator: Locator, text: string, what: string): Promise<void> {
-  await locator.page().waitForFunction(([element, wanted]) => (element as HTMLElement).innerText.includes(wanted as string), [await locator.elementHandle(), text] as const, { polling: 50 })
-    .catch(() => { throw new assert.AssertionError({ message: `expected ${what}` }); });
+  const element = await locator.elementHandle();
+  await until(locator.page(), (pair: readonly [unknown, string]) => (pair[0] as HTMLElement).innerText.includes(pair[1]), what, [element, text] as const);
 }
 export async function lacks(locator: Locator, text: string, what: string): Promise<void> {
   assert.ok(!(await locator.innerText()).includes(text), `expected no ${what}`);
-}
-/** Waits until `holds` (a function run in the page; the page's policy forbids evaluating strings) is true;
- * the failure names only `what`. */
-export async function until(page: Page, holds: () => boolean, what: string): Promise<void> {
-  await page.waitForFunction(holds, undefined, { polling: 50 }).catch((error: unknown) => {
-    throw new assert.AssertionError({ message: `expected ${what} (${error instanceof Error ? error.message.split("\n")[0] : "failure"})` });
-  });
 }
 /** The text of an element as read: white space collapsed (flex items have no separators in `innerText`). */
 export async function text(locator: Locator): Promise<string> {
@@ -53,11 +73,6 @@ export async function text(locator: Locator): Promise<string> {
 }
 export function same(actual: unknown, expected: unknown, what: string): void {
   assert.ok(JSON.stringify(actual) === JSON.stringify(expected), what);
-}
-/** Lets the page's socket and reads settle: the service owes it nothing and the page has rendered. */
-export async function settle(world: World, page: Page): Promise<void> {
-  for (let turn = 0; turn < 10_000 && !world.service.live.idle(); turn++) await new Promise((resolve) => setImmediate(resolve));
-  await page.evaluate(() => new Promise((resolve) => queueMicrotask(() => resolve(null))));
 }
 
 const SECOND_MS = 1000;

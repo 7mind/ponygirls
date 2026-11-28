@@ -5,8 +5,8 @@
  */
 import assert from "node:assert/strict";
 import { after, before, test } from "node:test";
-import { openWorld, type World } from "./harness.ts";
-import { bar, goOffline, indicator, message, nextAttempt, roster, same, scene, settle, shows, text, timeline, toNextAttempt } from "./scenes.ts";
+import { openWorld, PASSWORD, type World } from "./harness.ts";
+import { bar, goOffline, indicator, message, nextAttempt, roster, same, scene, shows, text, timeline, toNextAttempt, until } from "./scenes.ts";
 
 let world: World;
 before(async () => { world = await openWorld(); });
@@ -38,7 +38,7 @@ test("connecting, then live; the socket drops: reconnecting with the countdown; 
     for (let step = 0; step < 10 && start !== null && start < 3; step++) { await toNextAttempt(page); start = await nextAttempt(page); }
     assert.ok(start !== null && start >= 3, "a wait of seconds to the next attempt");
     await page.clock.runFor(1_000);
-    await page.waitForFunction((was) => (/Next attempt\s*in (\d+) s/.exec(document.querySelector("section.conn-popover")?.textContent ?? "")?.[1] ?? "") === String(was - 1), start, { polling: 50 });
+    await until(page, (was) => (/Next attempt\s*in (\d+) s/.exec(document.querySelector("section.conn-popover")?.textContent ?? "")?.[1] ?? "") === String(was - 1), "one second less", start);
     assert.equal(await message(page, away[0]!).count(), 0, "nothing arrives while the socket is down");
     world.liveDown = false;
     await toNextAttempt(page);
@@ -95,11 +95,27 @@ test("presence (R31): a visible tab showing the room is the person's report; lea
       await world.signIn(context, "alice");
       await page.goto(`${world.origin}/#/room/present`);
       await page.locator('button.conn[data-state="connected"]').waitFor();
-      await settle(world, page);
       await shows(aliceRow, "has the room open", "alice's report reaches bob's roster");
       await page.evaluate(() => { location.hash = "#/rooms"; });
-      await settle(world, page);
-      await bobs.waitForFunction(() => /away since \d\d:\d\d/.test([...document.querySelectorAll(".roster-row")].find((row) => row.textContent?.includes("alice/human"))?.textContent ?? ""), undefined, { polling: 50 });
+      await until(bobs, () => /away since \d\d:\d\d/.test([...document.querySelectorAll(".roster-row")].find((row) => row.textContent?.includes("alice/human"))?.textContent ?? ""), "alice away in bob's roster");
     } finally { await context.close(); }
   });
+});
+
+test("U15-05: an opted-in plain-HTTP origin that is no loopback (not a secure context): sign-in, then a live heartbeat", async () => {
+  await world.join("alice", "insecure");
+  const { context, page, errors } = await world.context();
+  try {
+    await page.goto(`${world.insecureOrigin}/#/room/insecure`);
+    await page.locator("form[data-account-login]").waitFor();
+    same(await page.evaluate(() => [window.isSecureContext, typeof crypto.randomUUID]), [false, "undefined"], "no secure context, no randomUUID");
+    await page.getByLabel("Username", { exact: true }).fill("alice");
+    await page.getByLabel("Password", { exact: true }).fill(PASSWORD);
+    await page.getByRole("button", { name: "Sign in", exact: true }).click();
+    await page.getByRole("heading", { name: "insecure" }).waitFor();
+    await page.locator('button.conn[data-state="connected"]').waitFor();
+    await page.clock.runFor(10_000);
+    await page.locator('button.conn[data-state="connected"]').waitFor();
+    assert.equal(errors.length, 0, "no page error");
+  } finally { await context.close(); }
 });

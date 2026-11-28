@@ -5,7 +5,8 @@ import { UiIcon } from "./Masthead.tsx";
 const COPIED_FEEDBACK_MS = 2000;
 
 /** Copies `text` to the clipboard, with a status for screen readers; adapted from Chronicle's transcript. */
-export function CopyButton({ text, label, done, icon }: { text: string; label: string; done: string; icon: "copy" | "link" }) {
+/** `text`: what is copied, or a function that makes it when the button is pressed (an address of the page). */
+export function CopyButton({ text, label, done, icon }: { text: string | (() => string); label: string; done: string; icon: "copy" | "link" }) {
   const [copied, setCopied] = useState(false), [error, setError] = useState<string | null>(null);
   useEffect(() => {
     if (!copied) return;
@@ -14,7 +15,7 @@ export function CopyButton({ text, label, done, icon }: { text: string; label: s
   }, [copied]);
   async function copy() {
     setCopied(false);
-    try { await navigator.clipboard.writeText(text); setCopied(true); setError(null); }
+    try { await navigator.clipboard.writeText(typeof text === "string" ? text : text()); setCopied(true); setError(null); }
     catch { setError("Clipboard unavailable. Select and copy the text manually."); }
   }
   return <span className="copy-action">

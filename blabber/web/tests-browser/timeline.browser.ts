@@ -4,8 +4,9 @@
  */
 import assert from "node:assert/strict";
 import { after, before, test } from "node:test";
+import type { Page } from "playwright-core";
 import { openWorld, type World } from "./harness.ts";
-import { lacks, message, same, scene, settle, shows, text, timeline, until } from "./scenes.ts";
+import { lacks, message, same, scene, shows, text, timeline, until } from "./scenes.ts";
 
 let world: World;
 before(async () => { world = await openWorld(); });
@@ -90,7 +91,6 @@ test("2c, 7f: loading; 2j: an error with Retry keeps what was read", async () =>
     let failing = true;
     await page.route("**/api/v1/history", (route) => failing ? route.fulfill({ status: 503, contentType: "application/json", headers: { "Retry-After": "5" }, body: FAILURE }) : route.continue());
     const later = await world.say("alice", "slow", "after the error");
-    await settle(world, page);
     const alert = page.getByRole("alert").filter({ hasText: "New messages could not be read" });
     await alert.waitFor();
     await shows(alert, "The server answered with an error. The messages below stay.", "the error's text");
@@ -138,7 +138,6 @@ test("2f: reading older messages while new ones arrive: the view stays, the pill
     const before = await timeline(page).evaluate((element) => element.scrollTop);
     assert.equal(await timeline(page).getAttribute("aria-live"), "off", "not announced while scrolled up");
     const fresh = [await agent.post("new 1"), await agent.post("new 2"), await agent.post("new 3")];
-    await settle(world, page);
     await message(page, fresh[2]!).waitFor({ state: "attached" });
     const pill = page.getByRole("button", { name: "3 new messages" });
     await pill.waitFor();
@@ -201,11 +200,86 @@ test("live: an agent's messages arrive by the socket's hints, late or coalesced,
     const first = await agent.post("one");
     await message(page, first).waitFor();
     world.service.live.delayHints(5_000);
+    const requests = world.requests.length, frames = world.frames.length;
     const burst = [await agent.post("two"), await agent.post("three"), await agent.post("four")];
-    await settle(world, page);
+    // The service holds its hints and the page's clock stands: no hint went out and no read was made.
+    assert.ok(!world.frames.slice(frames).some((frame) => frame.kind === "room" && frame.room === "hinted"), "no hint of the room before the delay");
+    assert.ok(!world.requests.slice(requests).includes("/api/v1/history"), "no read before the late hint");
     assert.equal(await message(page, burst[0]!).count(), 0, "nothing before the late hint");
     await world.advance(page, 5_000);
     await message(page, burst[2]!).waitFor();
     same(await timeline(page).locator("article.msg").evaluateAll((items) => items.map((item) => Number(item.getAttribute("data-seq")))), [first, ...burst], "each once, in order");
+  });
+});
+
+test("U15-06: older pages load until the view is filled or the start is reached, without a scroll; Direct only finds an earlier direct message", async () => {
+  await world.join("alice", "tall");
+  const agent = await world.agent("bob", "tall-bot", "tall");
+  const seqs: number[] = [];
+  for (let index = 0; index < 80; index++) seqs.push(await agent.post(`short ${index}`));
+  await scene(world, "alice", "#/room/tall", async ({ page }) => {
+    await message(page, seqs[0]!).waitFor();
+    await timeline(page).getByText("Start of the history kept by retention: this room keeps messages for 30 days").waitFor();
+    assert.equal(await timeline(page).locator("article.msg").count(), 80, "every message, though nothing could be scrolled");
+  }, { height: 6_000 });
+  await world.join("alice", "early-direct");
+  const early = await world.agent("bob", "early-bot", "early-direct");
+  const direct = await early.post("the only direct one", ["alice/human"]);
+  for (let index = 0; index < 60; index++) await early.post(`room ${index}`);
+  await scene(world, "alice", "#/room/early-direct", async ({ page }) => {
+    await message(page, direct + 60).waitFor();
+    assert.equal(await message(page, direct).count(), 0, "the direct message is not in the newest page");
+    await page.getByRole("button", { name: "Direct only" }).click();
+    await message(page, direct).waitFor();
+    assert.equal(await timeline(page).getByText("No messages yet.").count(), 0, "not empty while earlier messages exist");
+  });
+});
+
+test("U15-06: a refused older page is retried as such", async () => {
+  await world.join("alice", "older-refused");
+  const agent = await world.agent("bob", "older-bot", "older-refused");
+  const seqs: number[] = [];
+  for (let index = 0; index < 70; index++) seqs.push(await agent.post(`line ${index}\nsecond line\nthird line`));
+  await scene(world, "alice", "#/room/older-refused", async ({ page }) => {
+    await message(page, seqs.at(-1)!).waitFor();
+    let refusing = true;
+    await page.route("**/api/v1/history", (route) => refusing && (route.request().postData() ?? "").includes("\"before\":")
+      ? route.fulfill({ status: 503, contentType: "application/json", headers: { "Retry-After": "5" }, body: FAILURE }) : route.continue());
+    await timeline(page).evaluate((element) => { element.scrollTop = 0; element.dispatchEvent(new Event("scroll")); });
+    const alert = page.getByRole("alert").filter({ hasText: "Older messages could not be read" });
+    await alert.waitFor();
+    refusing = false;
+    await alert.getByRole("button", { name: "Retry" }).click();
+    await message(page, seqs[0]!).waitFor({ state: "attached" });
+    assert.equal(await alert.count(), 0);
+  });
+});
+
+test("U15-07: a link to an earlier message of the open room goes there, also through the Direct only filter", async () => {
+  await world.join("alice", "replies");
+  await world.join("bob", "replies");
+  const agent = await world.agent("bob", "replier", "replies");
+  const seqs: number[] = [];
+  for (let index = 0; index < 120; index++) seqs.push(await agent.post(`numbered ${index}`));
+  const reply = await world.say("alice", "replies", "back to the fifth", [], seqs[4]!);
+  const directReply = await world.say("bob", "replies", "direct, back to the tenth", ["alice/human"], seqs[9]!);
+  const inView = (seq: number) => (page: Page) => page.evaluate((target: number) => {
+    const element = document.querySelector(`[role=log] [data-seq="${target}"]`);
+    if (element === null) return false;
+    const box = element.getBoundingClientRect(), log = element.closest("[role=log]")!.getBoundingClientRect();
+    return box.top >= log.top && box.bottom <= log.bottom;
+  }, seq);
+  await scene(world, "alice", "#/room/replies", async ({ page }) => {
+    await message(page, directReply).waitFor();
+    await message(page, reply).locator(".msg-reply").click();
+    await message(page, seqs[4]!).waitFor();
+    await until(page, (target: number) => document.querySelector(`[data-seq="${target}"]`)?.getAttribute("aria-current") === "location", "the target marked", seqs[4]!);
+    assert.ok(await inView(seqs[4]!)(page), "the earlier message is in view");
+    await page.evaluate(() => { location.hash = "#/room/replies"; });
+    await message(page, directReply).waitFor();
+    await page.getByRole("button", { name: "Direct only" }).click();
+    await message(page, directReply).locator(".msg-reply").click();
+    await message(page, seqs[9]!).waitFor();
+    assert.ok(await inView(seqs[9]!)(page), "the linked room message is shown and in view despite the filter");
   });
 });

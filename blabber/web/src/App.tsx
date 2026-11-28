@@ -1,6 +1,5 @@
-import { useCallback, useEffect, useMemo, useState, useSyncExternalStore } from "react";
-import type { Identity } from "@ponygirls/blabber-api/blabber/api/Identity.js";
-import { Aborted, Api, ApiFailure, FAILURE_CODE, NetworkFailure } from "./api.ts";
+import { useEffect, useMemo, useState, useSyncExternalStore } from "react";
+import { Api } from "./api.ts";
 import { Connect } from "./Connect.tsx";
 import { connectionTone, Masthead, SignedOutMasthead, UiIcon, type ConnectionView } from "./Masthead.tsx";
 import { RoomList } from "./RoomList.tsx";
@@ -9,7 +8,8 @@ import { isAccountHash, parseRoute, ROOMS_HASH, roomHash, type Route } from "./r
 import type { LiveRuntime, SocketLike } from "./live.ts";
 import { LIVE_PATH } from "./wire.ts";
 import { pageTitle } from "./words.ts";
-import { Workspace, WORKSPACE_TIMING, type Clock, type WorkspaceEnd } from "./workspace.ts";
+import { Shell, type ShellState } from "./shell.ts";
+import { WORKSPACE_TIMING, type Clock, type Workspace } from "./workspace.ts";
 
 /** The browser's side of the page: its clock, its sockets, its fetch. Tests of the logic give their own. */
 export interface Environment {
@@ -33,21 +33,22 @@ function socket(url: string): SocketLike {
   return adapter;
 }
 
+const NONCE_BYTES = 16;
+/** An unguessable heartbeat nonce from `crypto.getRandomValues`, which every context has; `crypto.randomUUID` exists only
+ * in a secure context, and an opted-in plain-HTTP origin is none. */
+function nonce(): string {
+  return [...crypto.getRandomValues(new Uint8Array(NONCE_BYTES))].map((byte) => byte.toString(16).padStart(2, "0")).join("");
+}
+
 export function browserEnvironment(): Environment {
   const clock: Clock = { now: () => Date.now(), setTimeout: (fn, ms) => window.setTimeout(fn, ms), clearTimeout: (id) => window.clearTimeout(id) };
   const url = `${location.protocol === "https:" ? "wss:" : "ws:"}//${location.host}${LIVE_PATH}`;
   return {
     api: new Api((input, init) => fetch(input, init), ""),
     clock,
-    live: { ...clock, random: () => Math.random(), nonce: () => crypto.randomUUID(), open: () => socket(url) },
+    live: { ...clock, random: () => Math.random(), nonce, open: () => socket(url) },
   };
 }
-
-type Shell =
-  | { kind: "booting" }
-  | { kind: "signed-out" }
-  | { kind: "unreachable"; message: string }
-  | { kind: "signed-in"; workspace: Workspace; previous: string | null };
 
 /** The route shown now; fragments of the account module (`#account…`) leave it as it is. */
 function useRoute(): Route {
@@ -70,61 +71,37 @@ function useRoute(): Route {
 const signedOutEvent = () => document.dispatchEvent(new CustomEvent("account:invalidate", { detail: { reason: "signed-out" } }));
 
 export function App({ environment }: { environment: Environment }) {
-  const [shell, setShell] = useState<Shell>({ kind: "booting" });
+  const shell = useMemo(() => new Shell({
+    api: environment.api, clock: environment.clock, live: environment.live, timing: WORKSPACE_TIMING,
+    signedOut: signedOutEvent,
+    reconnected: () => document.dispatchEvent(new CustomEvent("account:invalidate")),
+  }), [environment]);
+  const state = useSyncExternalStore(shell.subscribe, shell.snapshot);
   const route = useRoute();
-
-  const start = useCallback((identity: Identity, previous: string | null) => {
-    const workspace: Workspace = new Workspace(identity, {
-      api: environment.api, clock: environment.clock, live: environment.live, timing: WORKSPACE_TIMING,
-      ended: (end: WorkspaceEnd) => {
-        if (end.kind === "signed-out") { signedOutEvent(); setShell({ kind: "signed-out" }); }
-        else { location.hash = ROOMS_HASH; start(end.identity, identity.userId); }
-      },
-      reconnected: () => document.dispatchEvent(new CustomEvent("account:invalidate")),
-    });
-    setShell({ kind: "signed-in", workspace, previous });
-  }, [environment]);
-
-  /** Who is signed in: at boot, and when the account module says it changed. */
-  const identify = useCallback(async (current: Shell) => {
-    try {
-      const identity = await environment.api.call("whoami", null, undefined, new AbortController().signal);
-      if (current.kind === "signed-in") {
-        const previous = current.workspace.snapshot().identity.userId;
-        if (previous === identity.userId) return;
-        current.workspace.dispose();
-        location.hash = ROOMS_HASH;
-        start(identity, previous);
-      } else start(identity, null);
-    } catch (error) {
-      if (current.kind === "signed-in") current.workspace.dispose();
-      if (error instanceof ApiFailure && error.code === FAILURE_CODE.unauthorized) setShell({ kind: "signed-out" });
-      else if (error instanceof ApiFailure || error instanceof NetworkFailure) setShell({ kind: "unreachable", message: error.message });
-      else if (!(error instanceof Aborted)) throw error;
-    }
-  }, [environment, start]);
-
-  useEffect(() => { void identify({ kind: "booting" }); }, [identify]);
   useEffect(() => {
-    const changed = () => { void identify(shell); };
+    shell.identify();
+    const changed = () => shell.identify();
     document.addEventListener("account:changed", changed);
-    return () => document.removeEventListener("account:changed", changed);
-  }, [identify, shell]);
-  useEffect(() => () => { if (shell.kind === "signed-in") shell.workspace.dispose(); }, [shell]);
+    return () => { document.removeEventListener("account:changed", changed); shell.dispose(); };
+  }, [shell]);
+  // Another account's workspace starts on the room list (view 3e).
+  useEffect(() => { if (state.kind === "signed-in" && state.previous !== null) location.hash = ROOMS_HASH; }, [state]);
 
-  if (shell.kind === "signed-in") return <SignedIn key={shell.workspace.snapshot().identity.userId} workspace={shell.workspace} previous={shell.previous} route={route} now={environment.clock.now} />;
-  return <SignedOut shell={shell} retry={() => { setShell({ kind: "booting" }); void identify({ kind: "booting" }); }} />;
+  if (state.kind === "signed-in") return <SignedIn key={state.workspace.snapshot().identity.userId} workspace={state.workspace} previous={state.previous} route={route} now={environment.clock.now} />;
+  return <SignedOut state={state} retry={() => shell.identify()} />;
 }
 
-/** No workspace: booting, the server unreachable, or signed out (the shared module's sign-in renders into the mount). */
-function SignedOut({ shell, retry }: { shell: Exclude<Shell, { kind: "signed-in" }>; retry(): void }) {
+/** No workspace: booting, the server unreachable or refusing the page, or signed out (the shared module's sign-in
+ * renders into the mount). */
+function SignedOut({ state, retry }: { state: Exclude<ShellState, { kind: "signed-in" }>; retry(): void }) {
   useBody("on-canvas");
   useEffect(() => { document.title = "Blabber"; }, []);
-  if (shell.kind === "unreachable") return <><SignedOutMasthead /><main className="page page-narrow" id="main">
-    <div className="notice notice-danger" role="alert"><UiIcon name="alert" /><div className="grow"><div className="notice-title">Blabber cannot reach its server</div>{shell.message}
+  if (state.kind === "unreachable" || state.kind === "refused") return <><SignedOutMasthead /><main className="page page-narrow" id="main">
+    <div className="notice notice-danger" role="alert"><UiIcon name="alert" /><div className="grow">
+      <div className="notice-title">{state.kind === "unreachable" ? "Blabber cannot reach its server" : "The server refused this page"}</div>{state.message}
       <div className="notice-actions"><button type="button" className="btn btn-sm" onClick={retry}><UiIcon name="refresh" />Retry</button></div></div></div>
   </main></>;
-  if (shell.kind === "booting") return <><SignedOutMasthead /><main className="page page-narrow" id="main" aria-busy="true" /></>;
+  if (state.kind === "booting") return <><SignedOutMasthead /><main className="page page-narrow" id="main" aria-busy="true" /></>;
   // A new element (its own key): the module notices the mount by the insertion, not by an attribute of an element reused.
   return <><SignedOutMasthead /><main key="account-auth" id="main" data-account-auth="" /></>;
 }

@@ -121,6 +121,7 @@ export function RoomPage({ view, entry, rooms, account, bar, stale, loadOlder, r
   const archived = info !== null && info.archivedAt !== undefined;
   const rosterShown = narrow() ? drawer === "roster" : rosterOpen;
   const timelineError = view.timeline.error !== null && !view.timeline.error.network;
+  const olderError = view.timeline.olderError !== null && !view.timeline.olderError.network;
   return <div className="room-shell" data-drawer={drawer} data-roster={readable && rosterOpen ? "open" : "closed"}>
     <Rail rooms={rooms} current={view.id} close={() => close("rail")} />
     <section className="room-main" aria-labelledby="room-title">
@@ -149,8 +150,12 @@ export function RoomPage({ view, entry, rooms, account, bar, stale, loadOlder, r
       {readable && timelineError && <div className="room-notice"><div className="notice notice-danger" role="alert"><UiIcon name="alert" /><div className="grow">
         <div className="notice-title">New messages could not be read</div>The server answered with an error. The messages below stay.
         <div className="notice-actions"><button type="button" className="btn btn-sm" onClick={retryTimeline}><UiIcon name="refresh" />Retry</button></div></div></div></div>}
+      {readable && olderError && <div className="room-notice"><div className="notice notice-danger" role="alert"><UiIcon name="alert" /><div className="grow">
+        <div className="notice-title">Older messages could not be read</div>The server answered with an error. The messages below stay.
+        <div className="notice-actions"><button type="button" className="btn btn-sm" onClick={retryTimeline}><UiIcon name="refresh" />Retry</button></div></div></div></div>}
       {readable
-        ? <Timeline key={`${view.id}:${directOnly}`} room={view.id} view={view.timeline} names={names} directOnly={directOnly} retentionDays={info?.retentionDays ?? null} loadOlder={loadOlder} />
+        // A new target (a link followed within the room) places the view anew.
+        ? <Timeline key={`${view.id}:${directOnly}:${view.timeline.target?.seq ?? "newest"}`} room={view.id} view={view.timeline} names={names} directOnly={directOnly} retentionDays={info?.retentionDays ?? null} loadOlder={loadOlder} />
         : <div className="timeline" role="region" aria-label={`Room ${view.id}`}><div className="timeline-inner"><div className="empty timeline-empty"><UiIcon name="lock" />
           <h2>You are not a member of this room</h2>
           <p>Joining shows you in the roster and lets every agent in the room address you. If the room does not exist yet, joining creates it.</p></div></div></div>}

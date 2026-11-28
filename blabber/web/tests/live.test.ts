@@ -31,7 +31,7 @@ class ScriptedSocket implements SocketLike {
   end(code: number): void { this.readyState = 3; this.onclose?.({ code }); }
 }
 
-function connection() {
+function connection(nonce?: () => string) {
   const clock = new PageClock(1_000_000);
   const sockets: ScriptedSocket[] = [];
   const states: LiveState[] = [];
@@ -40,7 +40,7 @@ function connection() {
   const live = new LiveConnection({
     state: (state) => states.push(state), room: (room) => events.push(`room:${room}`), rooms: () => events.push("rooms"),
     opened: () => events.push("opened"), signedOut: () => events.push("signed-out"), heartbeat: () => events.push("heartbeat"),
-  }, { now: clock.now, setTimeout: clock.setTimeout, clearTimeout: clock.clearTimeout, random: () => 0, nonce: () => `n${++nonces}`,
+  }, { now: clock.now, setTimeout: clock.setTimeout, clearTimeout: clock.clearTimeout, random: () => 0, nonce: nonce ?? (() => `n${++nonces}`),
     open: () => { const socket = new ScriptedSocket(); sockets.push(socket); return socket; } }, LIVE_TIMING);
   return { clock, sockets, states, events, live, last: () => sockets.at(-1)!, kind: (): LiveState["kind"] => live.state.kind };
 }
@@ -116,4 +116,12 @@ test("4401 ends the socket for good and says so; nothing reconnects", async () =
   assert.equal(sockets.length, 1);
   live.reconnect();
   assert.equal(sockets.length, 1, "a signed-out connection is not reopened");
+});
+
+test("U15-05: a nonce that cannot be made ends the socket with a deadline for the next attempt, never a socket without one", () => {
+  const { live, last, kind } = connection(() => { throw new Error("no source of nonces"); });
+  last().open();
+  assert.equal(kind(), "reconnecting", "the attempt failed instead of staying open without a deadline");
+  const state = live.state;
+  assert.ok(state.kind === "reconnecting" && state.nextAttemptAt !== null, "the next attempt is scheduled");
 });
