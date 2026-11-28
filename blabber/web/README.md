@@ -183,17 +183,25 @@ hit's room at its message, or "Back to results" when retention removed it).
   change hands; the contract's types are frozen. Its remove words for a person are U17's (the mockup words only
   an agent session's removal).
 
-- **Search (U18; design 8.5, 8.8, 9.8; R37 to R48).** A search runs when the person presses Enter (or Search, or changes
-  a filter of a search already made), never while they type; from the masthead it covers every room of which the
-  account is a member, from a room's menu ("Search this room") that room (choice 10). Checks before sending use the
+- **Search (U18; design 8.5, 8.8, 9.8; R37 to R48).** A search runs when the person presses Enter (or Search), never while
+  they type. A change of a filter control (mode, scope, kind, archived rooms) of a search already made submits the form as
+  it stands, exactly as Enter does: what the form shows is what was searched. From the masthead it covers every room of
+  which the account is a member, from a room's menu ("Search this room") or "/" on a room page that room (choice 10,
+  view 9b; "/" in the composer or any other editable control, or inside a dialog, types or does what it does there); a
+  search afresh focuses its query field. Checks before sending use the
   contract's fixed bounds (a query of 1 to 2,048 UTF-16 units, not blank by `trim`, without NUL; `limit` 20 of at most
   50; an offset below the mode's remembered `rankingLimit`; a sender that is an account id); a refused search sends
-  nothing. The modes come from `capabilities` (read when the page is shown, at a search when older than five minutes,
-  and again for the retry of an `unavailable`); Automatic asks for Hybrid when it is listed for the kind asked for
+  nothing and changes nothing but the refusal shown. **A page belongs to the search that made it:** each page holds the
+  checked, immutable description of its search (query, scope, kind, sender, mode, archived rooms); its labels, an answer
+  in flight for it, Next, Retry and its restart in a new epoch use that description, never the form's draft, and an
+  answer is written only into the page it was asked for. The modes come from `capabilities` (read when the page is
+  shown, before any search request when older than five minutes, a page's request included, whose ranking keeps its
+  mode, and again for the retry of an `unavailable`); Automatic asks for Hybrid when it is listed for the kind asked for
   (`directModes` for "Direct messages", `modes` otherwise), else Lexical with the fallback notice; an explicit mode is
   never replaced. One retry rule, by `Failure.code` and `Retry-After`: an `unavailable` waits the route's pause (P5, the
-  workspace's one code path) and is retried once with the capabilities read again; an automatic first page chooses its
-  mode again then (the fallback notice carries the answer's message), a later page stays in its mode. The two fixed
+  workspace's one code path) and is retried once with the capabilities read again; an automatic first page asked in
+  another mode is retried as Lexical when Lexical is offered, with the fallback notice carrying the answer's message (as
+  the extension does, design 10.3); an explicit mode and a later page keep their mode. The two fixed
   texts and R44's are shown, never parsed. Every request carries `othersDirect: false` (N40's reach), whatever the
   switch. An answer is checked against its request (mode, count scope, at most `limit` hits, Chat only, the named room,
   the kind and sender asked for, no message between other accounts, no duplicate, the chunk inside the body) or is an
@@ -201,12 +209,17 @@ hit's room at its message, or "Back to results" when retention removed it).
   units around the first word of the query, cut on character boundaries, the query's words marked. **Held apart:** an
   administrator's search in a room the list does not show as a member room is privileged (rule 9.13.7): a `rooms` frame
   purges its hits, counts and `pending` at once and it is read again only once the identity confirmed the role; every
-  reduction discards what the search read and reads it again (after a demotion the room answers `not-found`); it ends
-  with the workspace (sign-out, another account). An answer of an epoch or of a search that is no longer current is
-  never applied. The query and the results live in the tab's memory: not in the address (`#/search` alone), not in
+  reduction discards what the search read and reads it again (after a demotion the room answers `not-found`); both
+  happen before any read of the new authority starts and before anybody is told; it ends with the workspace (sign-out,
+  another account). An answer of an epoch or of a search that is no longer current is never applied. A named room's
+  `not-found` is a loss of the room (rule 9.13.8): the workspace's handling of a lost room, which reduces the epoch for
+  a room listed or read under it; the search page keeps its refusal and does not ask again by itself. The list's foot
+  follows `countScope`: a ranking mode's page that reaches `rankingLimit` ends with "End of the candidate window". The query and the results live in the tab's memory: not in the address (`#/search` alone), not in
   browser storage. A hit opens `#/room/<room>/m/<seq>`; when the message is gone there, the room page says that retention
-  removed it, with "Back to results" (9g, N16). Recorded limits: a search's `not-found` is shown on the search page and
-  does not reduce the epoch (the room's own reads do); reloading the page forgets the search.
+  removed it, with "Back to results" (9g, N16). The marker of the opened hit belongs to the search's state and goes with
+  it at a purge, a reduction and the end of the workspace; the address the person opened stays (the browser's history
+  keeps it anyway), and nothing read from the server is shown for it once the authority is gone (the room page's rule).
+  Recorded limit: reloading the page forgets the search.
 
 ## Tests
 
@@ -246,11 +259,16 @@ Search (U18): `tests/search.test.ts` runs the workspace's search through the bri
 service received for every search, the checks before sending, the modes, the retry rule on a first and a later page,
 the pause for every trigger (the page's requests timed on its clock), paging to the window, R39 and R40, the privileged
 search across a `rooms` frame and a demotion with an obsolete answer delivered despite the abort, answers checked
-against their requests, the excerpt and the view's words. The Chromium cases `search.browser.ts` hold the exit check of
-U18 (a search with results, the kind filter, the fallback notice without an endpoint, paging to the window, an
-`unavailable` on a later page retried in its mode, a jump to a message and to one that is gone, N40 from the room and the
-masthead with the switch on, the taking back after a demotion and sign-out with the storage audit, an answer after the
-demotion not painted).
+against their requests, the excerpt and the view's words; a page bound to its search across a refused submission (hits
+on screen, an answer in flight, Next, Retry, a new epoch), the order of the purge and the reduction (the first notice of
+the new authority), a search's `not-found` as a loss, the Lexical retry of an automatic first page, stale capabilities
+before a page request, the opened hit's marker, the foot of a full candidate window, and `Search` alone with answers
+delivered whenever the case wants (an answer is written only into its own page). The Chromium cases `search.browser.ts` hold the exit check of
+U18 (a search with results, the kind filter, the fallback notice without an endpoint, paging to the window of a
+contract-shaped answer, an `unavailable` on a later page retried in its mode, a jump to a message and to one that is gone,
+N40 from the room and the masthead with the switch on, the taking back after a demotion and sign-out with the storage
+audit, an answer after the demotion not painted, "/" on a room page); every search and retry there compares the whole
+request the service received (all but the query) and the exact number since just before the person's act.
 
 Moderation and the administrator's views (U17): `tests/moderation.test.ts` (the acts through the bridge with what the
 service received, P1 across read epochs and the actor's end with an answer delivered despite the abort, P5, P10, P11
