@@ -10,7 +10,7 @@ import { httpPersonClient, httpSessionClient, PLAIN_HTTP_COOKIE } from "../http.
 import { PRODUCTION_LIMITS, type ServiceLimits } from "../limits.ts";
 import { LIVE_PATH, type LiveClient } from "../live.ts";
 import { type RawLiveSocket, requestLive, upgradeHeaders, websocketKey } from "../websocket.ts";
-import type { AccountChange, ContractAccount, ContractWorld, PersonAccount, PullObserver, WorldProfile } from "../suite/world.ts";
+import type { AccountChange, ContractAccount, ContractWorld, IndexControl, PersonAccount, PullObserver, WorldProfile } from "../suite/world.ts";
 import { type HttpBridge, openHttpBridge } from "./bridge.ts";
 import { ManualScheduler, settle, TEST_EPOCH_MS } from "./clock.ts";
 import { directLive } from "./live.ts";
@@ -57,13 +57,17 @@ export function bridgeProfile(othersDirect: OthersDirectPolicy): WorldProfile {
   return { ...memoryProfile(othersDirect), rawHttp: true, limits: DISTINCT_LIMITS };
 }
 
-/** The service of a contract world: five accounts, no embedding endpoint, direct messages indexed by words. */
+/**
+ * The service of a contract world: five accounts; with `scriptedEmbedding` every mode for room and direct messages
+ * (the scripted vectors), otherwise lexical search only, as without an embedding endpoint.
+ */
 export function contractService(scheduler: ManualScheduler, profile: WorldProfile): MemoryBlabber {
+  const modes = profile.scriptedEmbedding === true ? [SearchMode.Lexical, SearchMode.Semantic, SearchMode.Hybrid] : [SearchMode.Lexical];
   return new MemoryBlabber(scheduler, {
     accounts: CONTRACT_ACCOUNTS.map((account) => ACCOUNTS[account]),
     othersDirect: profile.othersDirect,
-    modes: [SearchMode.Lexical],
-    directModes: [SearchMode.Lexical],
+    modes,
+    directModes: modes,
     limits: profile.limits,
   });
 }
@@ -121,7 +125,16 @@ export async function openMemoryWorld(profile: WorldProfile): Promise<ContractWo
     pulls: observer(service),
     wire: undefined,
     heads: { setHead: (room, head) => service.setHead(room, head) },
+    index: profile.scriptedEmbedding === true ? memoryIndex(service) : undefined,
     close: async () => service.close(),
+  };
+}
+
+/** The service embeds a message when it is posted, unless a hold keeps it: nothing is ever left to settle. */
+function memoryIndex(service: MemoryBlabber): IndexControl {
+  return {
+    settled: async () => {},
+    hold: (marker) => service.holdEmbedding(marker),
   };
 }
 

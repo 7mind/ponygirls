@@ -55,6 +55,11 @@ export interface WorldProfile {
   othersDirect: OthersDirectPolicy;
   /** The search unit is built in the service. */
   searchBuilt: boolean;
+  /**
+   * The service serves Semantic and Hybrid search (for room and direct messages) through an embedding endpoint with the
+   * scripted vectors of `embedding/scripted.ts`, which the world controls (`ContractWorld.index`). Absent: false.
+   */
+  scriptedEmbedding?: boolean;
   /** The service has the live socket: over `wire` its route, with `browsers` a browser's socket (`ContractBrowser.live`). */
   liveSocket: boolean;
   /** Raw HTTP access to the service (`ContractWorld.wire`). */
@@ -68,7 +73,7 @@ export interface WorldProfile {
 }
 
 /** What a case may require of a profile. */
-export type Capability = "clock" | "pulls" | "settles" | "search" | "wire" | "heads" | "browsers" | "live";
+export type Capability = "clock" | "pulls" | "settles" | "search" | "embedding" | "wire" | "heads" | "browsers" | "live";
 
 function provides(profile: WorldProfile, capability: Capability): boolean {
   switch (capability) {
@@ -76,6 +81,7 @@ function provides(profile: WorldProfile, capability: Capability): boolean {
     case "pulls": return profile.observesPulls;
     case "settles": return profile.observesPulls || profile.settlesLive === true;
     case "search": return profile.searchBuilt;
+    case "embedding": return profile.searchBuilt && profile.scriptedEmbedding === true;
     case "wire": return profile.rawHttp;
     case "heads": return profile.setsHeads;
     case "browsers": return profile.browsers;
@@ -135,6 +141,27 @@ export interface HeadSetter {
   setHead(room: string, head: number): void;
 }
 
+/** A hold of the embedding of every message whose body contains its marker. */
+export interface IndexHold {
+  /** Resolves once a held message has reached the indexer, which now waits for the release to embed it. */
+  arrived(): Promise<void>;
+  /** The held messages are embedded from now on, as any other. */
+  release(): void;
+}
+
+/** The world's view of the service's indexing for semantic search, over the scripted vectors. */
+export interface IndexControl {
+  /**
+   * Resolves once every message posted in `room` before the call and not held is embedded. `room` is a room of
+   * `meaningRoom` (`suite/meaning.ts`), whose id sorts before every other case's room; `reader`, an account of a session
+   * in it, for which nothing of the room may be pending then: a world that cannot tell otherwise fails here, naming the
+   * cause.
+   */
+  settled(room: string, reader: ContractAccount): Promise<void>;
+  /** Keeps every message whose body contains `marker` and that is not embedded yet unembedded until the hold is released. */
+  hold(marker: string): IndexHold;
+}
+
 export interface ContractWorld {
   token(account: ContractAccount): SessionClient;
   /** A browser with no session. */
@@ -147,17 +174,20 @@ export interface ContractWorld {
   readonly wire: WireAccess | undefined;
   /** Present exactly when the profile sets heads. */
   readonly heads: HeadSetter | undefined;
+  /** Present exactly when the profile declares `scriptedEmbedding`. */
+  readonly index?: IndexControl;
   close(): Promise<void>;
 }
 
 /** A case: its world, a room of its own, and the profile it was registered for. */
 export type Case = (world: ContractWorld, room: string, profile: WorldProfile) => Promise<void>;
-export type Scenario = (name: string, requires: readonly Capability[], body: Case) => void;
+/** `timeoutMs`: a limit of the case's own instead of the run's limit per case, for a case whose cost is stated with it. */
+export type Scenario = (name: string, requires: readonly Capability[], body: Case, timeoutMs?: number) => void;
 
 export function scenarios(label: string, profile: WorldProfile, open: () => Promise<ContractWorld>): Scenario {
-  return (name, requires, body) => {
+  return (name, requires, body, timeoutMs) => {
     if (!requires.every((capability) => provides(profile, capability))) return;
-    void test(`${label}: ${name}`, async () => {
+    void test(`${label}: ${name}`, timeoutMs === undefined ? {} : { timeout: timeoutMs }, async () => {
       const world = await open();
       try {
         await body(world, unique("room"), profile);
@@ -187,6 +217,10 @@ export function wireOf(world: ContractWorld): WireAccess {
 
 export function headsOf(world: ContractWorld): HeadSetter {
   return present(world.heads, "head setting");
+}
+
+export function indexOf(world: ContractWorld): IndexControl {
+  return present(world.index, "scripted embedding");
 }
 
 /** A signal that never aborts. */

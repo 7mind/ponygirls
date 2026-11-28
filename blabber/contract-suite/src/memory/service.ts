@@ -10,8 +10,14 @@
  * absence sweep and the live socket's heartbeat. The live socket is `memory/live.ts`; every commit that changes a room
  * (a message, the roster, a person's presence report, the topic, an archive, the sweep) is announced to it. A person is
  * seen only by its live sockets' reports (ruling R31): `Online` while one of them names the room, `Away` at once when the
- * last of them ends. There is no index: `search` matches words by substring and ranks newest first, which the suite does
- * not assert (the server matches stemmed words and ranks by its index).
+ * last of them ends. There is no index: Lexical search matches words by substring and ranks newest first, which the
+ * suite does not assert (the server matches stemmed words and ranks by its index). Semantic and Hybrid search count as
+ * the shared retrieval library does, over the scripted vectors of `embedding/scripted.ts`: Semantic the nearest embedded
+ * messages the caller may see in scope, up to the window of a leg; Hybrid the distinct union of that window with the
+ * lexical leg (the substring matches among the embedded messages, up to a window); `pending` the messages in scope not
+ * embedded. A Chat message is embedded when it is posted, unless a hold (`holdEmbedding`) keeps it until released. The
+ * ranking within the window follows the library's scores (1 minus the distance; reciprocal ranks for Hybrid), not its
+ * exact order of ties.
  */
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { Accept } from "@ponygirls/blabber-api/blabber/api/Accept.js";
@@ -51,7 +57,7 @@ import { RosterResult } from "@ponygirls/blabber-api/blabber/api/RosterResult.js
 import type { SayRequest } from "@ponygirls/blabber-api/blabber/api/SayRequest.js";
 import { SearchCapabilities } from "@ponygirls/blabber-api/blabber/api/SearchCapabilities.js";
 import { SearchHit } from "@ponygirls/blabber-api/blabber/api/SearchHit.js";
-import type { SearchMode } from "@ponygirls/blabber-api/blabber/api/SearchMode.js";
+import { SearchMode } from "@ponygirls/blabber-api/blabber/api/SearchMode.js";
 import type { SearchRequest } from "@ponygirls/blabber-api/blabber/api/SearchRequest.js";
 import { SearchResult } from "@ponygirls/blabber-api/blabber/api/SearchResult.js";
 import { SystemEvent } from "@ponygirls/blabber-api/blabber/api/SystemEvent.js";
@@ -60,6 +66,7 @@ import { BlabberFailure, CLIENT_CODE, FAILURE_CODE, FAILURE_REASON, type Failure
 import { detached, type Operation, OPERATIONS, type RequestOf, type ResultOf } from "../operations.ts";
 import type { ServiceLimits } from "../limits.ts";
 import type { Scheduler } from "./clock.ts";
+import { cosineDistance, scriptedVector } from "../embedding/scripted.ts";
 import { type LiveCaller, type LiveEndpoint, type LivePeer, MemoryLive } from "./live.ts";
 
 /** The fixed text of a mode that cannot be served without an embedding endpoint (design, section 8.5). */
@@ -96,7 +103,11 @@ const SEARCH_ROOMS = 512;
 /** The shared library's count scopes and the ranking window of each mode that ranks by meaning. */
 const EXACT_MATCHES = "ExactMatches";
 const CANDIDATE_WINDOW = "CandidateWindow";
-const RANKING_LIMIT: Readonly<Record<SearchMode, number | undefined>> = { Lexical: undefined, Semantic: 1_000, Hybrid: 2_000 };
+/** The ranking window of one leg (the library's `CandidatePolicy.candidatesPerLeg`). */
+const CANDIDATES_PER_LEG = 1_000;
+const RANKING_LIMIT: Readonly<Record<SearchMode, number | undefined>> = { Lexical: undefined, Semantic: CANDIDATES_PER_LEG, Hybrid: 2 * CANDIDATES_PER_LEG };
+/** The library's reciprocal rank fusion constant of Hybrid (`CandidatePolicy.reciprocalRankConstant`). */
+const RECIPROCAL_RANK_CONSTANT = 60;
 const TOKEN_BYTES = 32;
 /** A person's sight is written at most once per this fraction of the presence window while a report stands (the
  * server's `ChatService.PresenceRefreshDivisor`). */
@@ -177,6 +188,20 @@ interface Stored {
   recipients: Member[];
   requestId: string | undefined;
   outcome: PostResult | undefined;
+  /** A Chat message embedded for semantic search; false until then, and always for any other kind. */
+  embedded: boolean;
+}
+
+/** A hold of `holdEmbedding`: its marker, and what tells that a message it holds was posted. */
+interface EmbeddingHold {
+  marker: string;
+  arrive(): void;
+}
+
+/** A candidate of a search by meaning: the message and its distance to the query. */
+interface Candidate {
+  stored: Stored;
+  distance: number;
 }
 
 interface Counted {
@@ -247,6 +272,14 @@ function byCodePoint(a: string, b: string): number {
   return a < b ? -1 : a > b ? 1 : 0;
 }
 
+/**
+ * The order of the server's search sources (`SearchSource.id`): ascending room id (its characters in byte order, a
+ * shorter id before a longer one it starts), then ascending sequence.
+ */
+function bySource(a: Stored, b: Stored): number {
+  return byCodePoint(a.message.room, b.message.room) || a.message.seq - b.message.seq;
+}
+
 function validHandle(text: string): boolean {
   const parts = text.split("/");
   return parts.length === 2 && USER_ID.test(parts[0]!) && NICK.test(parts[1]!);
@@ -271,6 +304,8 @@ export class MemoryBlabber {
   private readonly handlers: { readonly [K in Operation]: Handler<K> };
   private nextMember = 1;
   private sweepTimer: unknown;
+  /** The holds of `holdEmbedding`. */
+  private readonly embeddingHolds: EmbeddingHold[] = [];
   /** Consulted before every operation; a returned failure is thrown instead of running it. */
   fault: (operation: Operation, account: string) => BlabberFailure | null = () => null;
   /** Every operation that reached the service, in order. */
@@ -434,6 +469,33 @@ export class MemoryBlabber {
     let count = 0;
     for (const room of this.rooms.values()) count += room.waiters.size;
     return count;
+  }
+
+  /**
+   * Test fixture: every Chat message posted from now on whose body contains `marker` stays unembedded (counted by
+   * `pending`, not found by meaning) until the hold is released and no other hold matches it. `arrived` resolves once
+   * such a message is posted (and so held).
+   */
+  holdEmbedding(marker: string): { arrived(): Promise<void>; release(): void } {
+    let arrive = (): void => {};
+    const arrival = new Promise<void>((resolve) => { arrive = resolve; });
+    const hold: EmbeddingHold = { marker, arrive };
+    this.embeddingHolds.push(hold);
+    let released = false;
+    return {
+      arrived: () => arrival,
+      release: () => {
+        if (released) return;
+        released = true;
+        this.embeddingHolds.splice(this.embeddingHolds.indexOf(hold), 1);
+        for (const room of this.rooms.values()) {
+          for (const stored of room.messages) {
+            const body = stored.message.body;
+            if (stored.message.kind === MessageKind.Chat && !stored.embedded && !this.embeddingHolds.some((held) => body.includes(held.marker))) stored.embedded = true;
+          }
+        }
+      },
+    };
   }
 
   /** Test fixture: sets the head of an existing room, as if that many messages had been posted. */
@@ -647,8 +709,11 @@ export class MemoryBlabber {
     // The sender's identification as it is now; a later attach does not change messages already posted.
     const message = new Message(room.id, room.lastSeq, kind, owner, causedBy === undefined ? undefined : handleOf(causedBy), causedBy?.kind,
       causedBy?.agent, event, recipients.map(handleOf), body, replyTo, this.iso(at));
-    const stored: Stored = { message, at, causedBy, owner, recipients, requestId: undefined, outcome: undefined };
+    const holding = kind === MessageKind.Chat ? this.embeddingHolds.filter((hold) => body.includes(hold.marker)) : [];
+    const embedded = kind === MessageKind.Chat && holding.length === 0;
+    const stored: Stored = { message, at, causedBy, owner, recipients, requestId: undefined, outcome: undefined, embedded };
     room.messages.push(stored);
+    for (const hold of holding) hold.arrive();
     this.wake(room);
     this.live.committed(room.id);
     return stored;
@@ -1084,15 +1149,51 @@ export class MemoryBlabber {
     // A message is not found from the end of its room's retention, before the sweep deletes it.
     const now = this.scheduler.now();
     const terms = request.query.toLowerCase().split(/\s+/).filter((term) => term !== "");
-    const matches = scope.flatMap((room) => room.messages.filter((stored) => stored.at + room.retentionDays * MS_PER_DAY > now))
+    const matching = (stored: Stored): boolean => terms.every((term) => stored.message.body.toLowerCase().includes(term));
+    // Newest first: the order of Lexical, and of ties by meaning.
+    const inScope = scope.flatMap((room) => room.messages.filter((stored) => stored.at + room.retentionDays * MS_PER_DAY > now))
       .filter((stored) => stored.message.kind === MessageKind.Chat && this.visible(stored, account, othersDirect))
       .filter((stored) => request.direct === undefined || request.direct === (stored.recipients.length > 0))
       .filter((stored) => request.sender === undefined || stored.owner === request.sender)
-      .filter((stored) => terms.every((term) => stored.message.body.toLowerCase().includes(term)))
       .reverse();
-    const hits = matches.slice(request.offset, request.offset + request.limit)
-      .map((stored) => new SearchHit(stored.message, 0, stored.message.body.length, 1));
-    return new SearchResult(hits, request.mode, rankingLimit === undefined ? EXACT_MATCHES : CANDIDATE_WINDOW, BigInt(matches.length), rankingLimit, 0n);
+    const page = (ranked: Array<{ stored: Stored; score: number }>): SearchHit[] => ranked.slice(request.offset, request.offset + request.limit)
+      .map(({ stored, score }) => new SearchHit(stored.message, 0, stored.message.body.length, score));
+    if (rankingLimit === undefined) {
+      const matches = inScope.filter(matching).map((stored) => ({ stored, score: 1 }));
+      return new SearchResult(page(matches), request.mode, EXACT_MATCHES, BigInt(matches.length), rankingLimit, 0n);
+    }
+    const embedded = inScope.filter((stored) => stored.embedded);
+    const ranked = this.byMeaning(request.mode, request.query, embedded, matching);
+    return new SearchResult(page(ranked), request.mode, CANDIDATE_WINDOW, BigInt(ranked.length), rankingLimit, BigInt(inScope.length - embedded.length));
+  }
+
+  /**
+   * The candidate window of the library, ranked: the semantic leg (the nearest embedded messages, at most a leg's
+   * window), and for Hybrid the distinct union with the lexical leg (the embedded matches, at most a leg's window),
+   * scored by reciprocal ranks. Equal distances are ordered as the server orders its sources (`bySource`) before the
+   * window is taken; `embedded` is newest first, which orders the lexical leg.
+   */
+  private byMeaning(mode: SearchMode, query: string, embedded: Stored[], matching: (stored: Stored) => boolean): Array<{ stored: Stored; score: number }> {
+    const target = scriptedVector(query);
+    const nearest: Candidate[] = embedded.map((stored) => ({ stored, distance: cosineDistance(scriptedVector(stored.message.body), target) }))
+      .sort((a, b) => a.distance - b.distance || bySource(a.stored, b.stored))
+      .slice(0, CANDIDATES_PER_LEG);
+    if (mode === SearchMode.Semantic) return nearest.map(({ stored, distance }) => ({ stored, score: 1 - distance }));
+    const lexicalLeg = new Set(embedded.filter(matching).slice(0, CANDIDATES_PER_LEG));
+    const candidates: Candidate[] = [...nearest];
+    const inWindow = new Set(nearest.map(({ stored }) => stored));
+    for (const stored of lexicalLeg) {
+      if (!inWindow.has(stored)) candidates.push({ stored, distance: cosineDistance(scriptedVector(stored.message.body), target) });
+    }
+    const lexicalRank = new Map([...lexicalLeg].map((stored, index) => [stored, index + 1]));
+    const vectorRank = new Map([...candidates].sort((a, b) => a.distance - b.distance).map((candidate, index) => [candidate.stored, index + 1]));
+    const reciprocal = (rank: number): number => 1 / (RECIPROCAL_RANK_CONSTANT + rank);
+    return candidates.map((candidate) => {
+      const lexical = lexicalRank.get(candidate.stored);
+      const vector = vectorRank.get(candidate.stored);
+      if (vector === undefined) throw new Error("search invariant: a candidate without a vector rank");
+      return { stored: candidate.stored, score: (lexical === undefined ? 0 : reciprocal(lexical)) + reciprocal(vector) };
+    }).sort((a, b) => b.score - a.score);
   }
 
   private armSweep(): void {
