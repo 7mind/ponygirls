@@ -5,7 +5,7 @@ import assert from 'node:assert/strict';
 import { after, before, describe, it } from 'node:test';
 import { execFile, spawn } from 'node:child_process';
 import { createHash, pbkdf2Sync, randomBytes } from 'node:crypto';
-import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import http from 'node:http';
 import net from 'node:net';
 import os from 'node:os';
@@ -296,5 +296,51 @@ describe('the native server', () => {
     const [event] = await logged('the search is logged', 'search', 1);
     assert.deepEqual([event.status, event.userId], [200, 'bob']);
     assert.ok(!lines.some(line => line.includes('wake') && line.startsWith('{')), 'no request-log line holds a message body');
+  });
+
+  // The web root under native image: read once at the start (by paths, without following links), then served from memory
+  // with the page's headers. A second server on the same database, after the first one's cases, with a web root.
+  it('under native image, a server with a web root serves its index page and a hashed asset with the page\'s headers', async () => {
+    const root = path.join(work, 'web');
+    const index = '<!doctype html><title>Blabber</title>';
+    const asset = 'export const bundle = 1;';
+    await mkdir(path.join(root, 'assets'), { recursive: true });
+    await writeFile(path.join(root, 'index.html'), index);
+    await writeFile(path.join(root, 'assets', 'index-CU165U6v.js'), asset);
+    const pagePort = await freePort();
+    const pageConfig = path.join(work, 'config-web.json');
+    const configured = JSON.parse(await readFile(config, 'utf8'));
+    await writeFile(pageConfig, JSON.stringify({ ...configured, listenPort: pagePort, webRoot: root,
+      auth: { ...configured.auth, allowedOrigins: [`http://127.0.0.1:${pagePort}`], insecureHttpOrigins: [`http://127.0.0.1:${pagePort}`] } }), { mode: 0o600 });
+    const pageServer = spawn(command, ['serve', pageConfig], { stdio: ['ignore', 'pipe', 'pipe'] });
+    const pageExited = new Promise(resolve => pageServer.once('exit', resolve));
+    try {
+      let output = '', errors = '';
+      pageServer.stdout.setEncoding('utf8').on('data', chunk => { output += chunk; });
+      pageServer.stderr.setEncoding('utf8').on('data', chunk => { errors += chunk; });
+      await until('blabber: ready (web root)', performance.now() + ReadyMs, () => {
+        if (pageServer.exitCode !== null || pageServer.signalCode !== null) throw new Error(`the server exited (${pageServer.exitCode ?? pageServer.signalCode}): ${errors}`);
+        return output.split('\n').includes('blabber: ready') ? true : undefined;
+      });
+      const csp = "default-src 'self'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src 'self'; font-src 'self'; "
+        + "object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'";
+      const pageHeaders = headers => [headers.get('content-security-policy'), headers.get('x-content-type-options'), headers.get('x-frame-options'),
+        headers.get('referrer-policy')];
+      const page = await fetch(`http://127.0.0.1:${pagePort}/`);
+      assert.deepEqual([page.status, await page.text(), page.headers.get('content-type'), page.headers.get('cache-control'), page.headers.get('etag')],
+        [200, index, 'text/html', 'no-store', null]);
+      assert.deepEqual(pageHeaders(page.headers), [csp, 'nosniff', 'DENY', 'no-referrer']);
+      const bundle = await fetch(`http://127.0.0.1:${pagePort}/assets/index-CU165U6v.js`);
+      const tag = `"${createHash('sha256').update(asset).digest('hex')}"`;
+      assert.deepEqual([bundle.status, await bundle.text(), bundle.headers.get('content-type'), bundle.headers.get('cache-control'), bundle.headers.get('etag')],
+        [200, asset, 'application/javascript', 'public, max-age=31536000, immutable', tag]);
+      assert.deepEqual(pageHeaders(bundle.headers), [csp, 'nosniff', 'DENY', 'no-referrer']);
+      const missing = await fetch(`http://127.0.0.1:${pagePort}/missing.js`);
+      assert.deepEqual([missing.status, (await missing.json()).message], [404, 'no such file']);
+      assert.deepEqual(pageHeaders(missing.headers), [csp, 'nosniff', 'DENY', 'no-referrer']);
+    } finally {
+      if (pageServer.exitCode === null && pageServer.signalCode === null) pageServer.kill('SIGTERM');
+      await pageExited;
+    }
   });
 });

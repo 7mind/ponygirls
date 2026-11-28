@@ -213,6 +213,7 @@ object Routes {
   /** `webRoot`: the directory of the page's files, or none. */
   def create(limits: Limits, store: ChatStore, live: LiveLimits, backend: TestClock => AccountBackend, told: Boolean,
     search: blabber.support.SearchSetup, webRoot: Option[java.nio.file.Path]): Resource[IO, Routes] = for {
+    pages <- Resource.eval(WebRoot.load(webRoot))
     world <- Resource.eval(World.create(store, store, limits, blabber.application.PostLimiter.Capacity, othersDirectAllowed = true, search))
     lines <- Resource.eval(Ref.of[IO, Vector[String]](Vector.empty))
     connections <- Resource.eval(Connections.create)
@@ -236,7 +237,7 @@ object Routes {
     _ <- Resource.eval(IO.whenA(told)(accounts.attach(hub)))
     ws <- Resource.eval(WebSocketBuilder2[IO])
   } yield new Routes(world, new Http(accounts.callers, accounts.origins, accounts.accounts, world.service, world.search, hub, connections,
-    new WebRoot(webRoot, accounts.origins), Http.maxRequestBytes(limits), log), hub, accounts, clock, lines, connections, readsFail, sessions, ws)
+    new WebRoot(pages, accounts.origins), Http.maxRequestBytes(limits), log), hub, accounts, clock, lines, connections, readsFail, sessions, ws)
   def create(limits: Limits, store: ChatStore, live: LiveLimits): Resource[IO, Routes] = create(limits, store, live, AccountBackend.memory, told = true)
   def create(limits: Limits, store: ChatStore): Resource[IO, Routes] = create(limits, store, Fixtures.live)
   def create(limits: Limits): Resource[IO, Routes] = Resource.eval(IO(new MemoryChatStore(_ => true))).flatMap(create(limits, _))

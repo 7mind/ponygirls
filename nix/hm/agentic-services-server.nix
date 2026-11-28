@@ -394,7 +394,8 @@ let
     # root"); without a web root nothing is served outside /api/.
     ${if blabber.webRoot == null then "location / { return 404; }"
       else "location / { proxy_pass http://${blabber.listenAddress}:${toString blabber.port}; ${proxyHeaders} proxy_intercept_errors on; error_page 502 504 =503 @unavailable; }"}
-    location @unavailable { default_type application/json; add_header Cache-Control no-store always; add_header Retry-After ${toString blabberUnavailableRetrySeconds} always; return 503 '${blabberUnavailable}'; }
+    # No types: the fixed Failure is JSON whatever the extension of the path that failed (/index.html would be text/html).
+    location @unavailable { types { } default_type application/json; add_header Cache-Control no-store always; add_header Retry-After ${toString blabberUnavailableRetrySeconds} always; return 503 '${blabberUnavailable}'; }
   '';
   manureLocations = ''
     # Suppress native request-line errors, which can contain capability URLs.

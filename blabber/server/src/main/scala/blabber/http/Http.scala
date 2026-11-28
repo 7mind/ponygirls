@@ -166,7 +166,8 @@ final class Http(callers: Callers, sessions: LiveSessions, accounts: PartialFunc
       AccountPlane.label(request.method, request.uri.path.renderString).getOrElse("account") ->
         accounts(request).map(response => (response, response.attributes.lookup(Http.Labelled)))
     // The dashboard (design 7.1): no credential, the transport rule, the page's headers.
-    case GET -> _ if !request.uri.path.renderString.startsWith("/api/") => "static" -> page.serve(request).map((_, None))
+    case GET -> _ if !request.uri.path.renderString.startsWith("/api/") =>
+      "static" -> page.serve(request).handleErrorWith(error => failure("static", error).map(page.refused)).map((_, None))
     case _ => "unknown" -> IO.raiseError(Fault.notFound("unknown operation"))
   }
 
