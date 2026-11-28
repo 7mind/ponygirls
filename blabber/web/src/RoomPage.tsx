@@ -8,9 +8,10 @@ import { RetryButton } from "./Retry.tsx";
 import { UiIcon } from "./Masthead.tsx";
 import { Roster } from "./Roster.tsx";
 import { ROOMS_HASH, roomHash } from "./router.ts";
-import { Timeline, type Names } from "./Timeline.tsx";
-import { countText, localClock } from "./words.ts";
+import { Timeline, type MessageActions, type Names, type PendingActions, type PendingView } from "./Timeline.tsx";
+import { countText, localClock, noAnswerWords, refusalMessage } from "./words.ts";
 import type { RoomView } from "./workspace.ts";
+import type { MutationOutcome } from "./participation.ts";
 
 const NARROW = "(max-width: 720px)";
 
@@ -41,7 +42,8 @@ function Rail({ rooms, current, close }: { rooms: readonly RoomEntry[] | null; c
   </nav>;
 }
 
-function RoomMenu({ room }: { room: string }) {
+/** The room's menu (N10): Copy link to room, and Leave room while the person is joined. */
+function RoomMenu({ room, leave }: { room: string; leave: (() => void) | null }) {
   const overlay = useOverlay();
   const menu = useRef<HTMLDivElement>(null);
   const [status, setStatus] = useState("");
@@ -56,6 +58,7 @@ function RoomMenu({ room }: { room: string }) {
     <span className="sr-only" role="status">{status}</span>
     {overlay.open && <div className="menu" role="menu" aria-label="Room" ref={menu} onKeyDown={menuKeys}>
       <button type="button" className="menu-item" role="menuitem" tabIndex={-1} onClick={() => void copy()}><UiIcon name="link" />Copy link to room</button>
+      {leave !== null && <button type="button" className="menu-item" role="menuitem" tabIndex={-1} onClick={() => { overlay.close(true); leave(); }}><UiIcon name="arrow-left" />Leave room</button>}
     </div>}
   </div>;
 }
@@ -94,13 +97,32 @@ export interface RoomPageProps {
   retryOlder(): void;
   retryRoster(): void;
   dismissTarget(): void;
-  /** Where the composer goes (U16); nothing in this unit. */
+  /** The composer, or what replaces it (choice 2); nothing where the person cannot take part. */
   composer: ReactNode;
+  /** Opens the Join dialog (4a: a room that is no member room). */
+  join(): void;
+  /** Leave room, while the person is joined (`null` otherwise). */
+  leave: (() => Promise<MutationOutcome>) | null;
+  actions: MessageActions;
+  pending: readonly PendingView[];
+  pendingActions: PendingActions;
+  displayed(seq: number): void;
+  /** "Message directly" in the roster; `null` while the person may not post. */
+  message: ((handle: string) => void) | null;
 }
 
 /** The room page (choice 1): rail, timeline with the composer below it, a roster that can be collapsed; drawers when narrow. */
-export function RoomPage({ view, entry, rooms, account, bar, stale, now, loadOlder, retryTimeline, retryOlder, retryRoster, dismissTarget, composer }: RoomPageProps) {
+export function RoomPage({ view, entry, rooms, account, bar, stale, now, loadOlder, retryTimeline, retryOlder, retryRoster, dismissTarget, composer, join, leave, actions, pending,
+  pendingActions, displayed, message }: RoomPageProps) {
   const [drawer, setDrawer] = useState<"none" | "rail" | "roster">("none");
+  const [leaveError, setLeaveError] = useState<string | null>(null);
+  const leaveRoom = leave === null ? null : () => {
+    setLeaveError(null);
+    void leave().then((outcome) => {
+      if (outcome.kind === "refused") setLeaveError(refusalMessage(outcome.refusal, now()));
+      else if (outcome.kind === "failed") setLeaveError(noAnswerWords(outcome.invalid));
+    });
+  };
   const [rosterOpen, setRosterOpen] = useState(true);
   const [directOnly, setDirectOnly] = useState(false);
   const narrow = () => window.matchMedia(NARROW).matches;
@@ -118,7 +140,7 @@ export function RoomPage({ view, entry, rooms, account, bar, stale, now, loadOld
     document.addEventListener("keydown", key);
     return () => document.removeEventListener("keydown", key);
   }, [drawer]);
-  useEffect(() => { setDrawer("none"); }, [view.id]);
+  useEffect(() => { setDrawer("none"); setLeaveError(null); }, [view.id]);
 
   const readable = view.access === "readable";
   const roster = view.roster.value;
@@ -152,10 +174,13 @@ export function RoomPage({ view, entry, rooms, account, bar, stale, now, loadOld
             <UiIcon name="mail" small /><span className="hide-sm">Direct only</span><span className="show-sm">Direct</span></button>}
           {readable && <button type="button" className="btn btn-ghost roster-toggle" aria-controls="room-roster" aria-expanded={rosterShown} aria-label="Roster" onClick={() => toggle("roster")}>
             <UiIcon name="users" /><span className="hide-sm">{active}</span></button>}
-          <RoomMenu room={view.id} />
+          <RoomMenu room={view.id} leave={leaveRoom} />
         </div>
       </header>
       <Bar bar={bar} />
+      {leaveError !== null && <div className="room-notice"><div className="notice notice-danger" role="alert"><UiIcon name="alert" /><div className="grow">
+        <div className="notice-title">The room could not be left</div>{leaveError}</div>
+        <button type="button" className="btn btn-ghost btn-sm btn-icon" aria-label="Dismiss" onClick={() => setLeaveError(null)}><UiIcon name="x" /></button></div></div>}
       {readable && view.timeline.target !== null && !view.timeline.target.found && !view.timeline.loading && <div className="room-notice"><div className="notice notice-warn" role="status"><UiIcon name="alert" />
         <div className="grow">This message is no longer available. The room is open at its newest messages.</div>
         <button type="button" className="btn btn-ghost btn-sm btn-icon" aria-label="Dismiss" onClick={dismissTarget}><UiIcon name="x" /></button></div></div>}
@@ -168,13 +193,15 @@ export function RoomPage({ view, entry, rooms, account, bar, stale, now, loadOld
       {readable
         // A new reading of the room (another generation of its data: a new epoch, a new target) places the view anew and
         // starts its own state (position, the count of new messages) afresh.
-        ? <Timeline key={`${view.id}:${view.timeline.generation}:${directOnly}`} room={view.id} view={view.timeline} names={names} directOnly={directOnly} retentionDays={info?.retentionDays ?? null} loadOlder={loadOlder} />
+        ? <Timeline key={`${view.id}:${view.timeline.generation}:${directOnly}`} room={view.id} view={view.timeline} names={names} directOnly={directOnly} retentionDays={info?.retentionDays ?? null} loadOlder={loadOlder}
+          actions={actions} pending={pending} pendingActions={pendingActions} displayed={displayed} />
         : <div className="timeline" role="region" aria-label={`Room ${view.id}`}><div className="timeline-inner"><div className="empty timeline-empty"><UiIcon name="lock" />
           <h2>You are not a member of this room</h2>
-          <p>Joining shows you in the roster and lets every agent in the room address you. If the room does not exist yet, joining creates it.</p></div></div></div>}
+          <p>Joining shows you in the roster and lets every agent in the room address you. If the room does not exist yet, joining creates it.</p>
+          <div className="row"><button type="button" className="btn btn-primary" onClick={join}>Join…</button></div></div></div></div>}
       {composer}
     </section>
-    {readable && <Roster roster={view.roster} account={account} stale={stale} now={now} retry={retryRoster} close={() => close("roster")} />}
+    {readable && <Roster roster={view.roster} account={account} stale={stale} now={now} retry={retryRoster} close={() => close("roster")} message={message} />}
     <div className="drawer-scrim" onClick={() => close("any")} />
   </div>;
 }

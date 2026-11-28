@@ -9,7 +9,7 @@ import type { ReactNode } from "react";
 
 const SKELETON_ROWS = 5;
 
-function Row({ entry, today }: { entry: RoomEntry; today: string }) {
+function Row({ entry, today, offline, openJoin }: { entry: RoomEntry; today: string; offline: boolean; openJoin(room: string): void }) {
   const last = entry.lastVisibleAt;
   return <li className="rl-row">
     <div className="rl-name"><a className="cell-title" href={roomHash(entry.room.id)}><span className="rail-hash" aria-hidden="true">#</span>{entry.room.id}</a>
@@ -20,7 +20,8 @@ function Row({ entry, today }: { entry: RoomEntry; today: string }) {
     </div>
     <div className="rl-online small"><span className={`status ${entry.peopleOnline + entry.agentsOnline > 0 ? "status-ok" : "status-idle"}`}>{entry.peopleOnline} people · {entry.agentsOnline} agents online</span></div>
     <div className="rl-last small muted">{last === undefined ? "no messages" : <>last message <time dateTime={last} title={utcTitle(last)}>{localTime(last)}</time>{localDay(last) === today ? "" : ` (${localDay(last).slice(5)})`}</>}</div>
-    <div className="rl-counts"><Counts entry={entry} compact={false} /></div>
+    <div className="rl-counts"><Counts entry={entry} compact={false} />
+      {!entry.joined && entry.member && entry.room.archivedAt === undefined && <button type="button" className="btn btn-sm" disabled={offline} aria-label={`Join ${entry.room.id}…`} onClick={() => openJoin(entry.room.id)}>Join…</button>}</div>
   </li>;
 }
 
@@ -32,10 +33,14 @@ export interface RoomListProps {
   notice: ReactNode;
   retry(): void;
   reconnect(): void;
+  /** The join form (N12, N34). */
+  join: ReactNode;
+  /** Opens the Join dialog for a room of the account the person has not joined. */
+  openJoin(room: string): void;
 }
 
-/** The room list (9.4, 1a to 1g): the account's rooms; archived ones collapsed (choice 13). The join form is U16's. */
-export function RoomList({ rooms, offline, now, notice, retry, reconnect }: RoomListProps) {
+/** The room list (9.4, 1a to 1j): the account's rooms; archived ones collapsed (choice 13); the join form. */
+export function RoomList({ rooms, offline, now, notice, retry, reconnect, join, openJoin }: RoomListProps) {
   const entries = (rooms.value ?? []).filter((entry) => entry.member);
   const open = entries.filter((entry) => entry.room.archivedAt === undefined);
   const archived = entries.filter((entry) => entry.room.archivedAt !== undefined);
@@ -50,9 +55,9 @@ export function RoomList({ rooms, offline, now, notice, retry, reconnect }: Room
       <div className="row"><a className="btn" href={CONNECT_HASH}><UiIcon name="terminal" />Connect an agent</a></div></div>;
   } else if (rooms.value !== null) {
     content = <>
-      <ul className="rl-list" aria-label="Open rooms">{open.map((entry) => <Row key={entry.room.id} entry={entry} today={today} />)}</ul>
+      <ul className="rl-list" aria-label="Open rooms">{open.map((entry) => <Row key={entry.room.id} entry={entry} today={today} offline={offline} openJoin={openJoin} />)}</ul>
       {archived.length > 0 && <details className="rl-group"><summary><UiIcon name="chevron-right" small />Archived rooms · {archived.length}</summary>
-        <ul className="rl-list" aria-label="Archived rooms">{archived.map((entry) => <Row key={entry.room.id} entry={entry} today={today} />)}</ul></details>}
+        <ul className="rl-list" aria-label="Archived rooms">{archived.map((entry) => <Row key={entry.room.id} entry={entry} today={today} offline={offline} openJoin={openJoin} />)}</ul></details>}
       <div className="list-foot list-end">End of list · {entries.length} rooms</div>
     </>;
   } else content = null;
@@ -62,6 +67,7 @@ export function RoomList({ rooms, offline, now, notice, retry, reconnect }: Room
     {offline && <div className="notice notice-warn" role="status"><UiIcon name="alert" /><div className="grow"><div className="notice-title">Offline</div>
       {rooms.readAt === null ? "The list may be out of date." : `The list below is from ${localClock(rooms.readAt)} and may be out of date.`}
       <div className="notice-actions"><button type="button" className="btn btn-sm" onClick={reconnect}><UiIcon name="refresh" />Reconnect</button></div></div></div>}
+    {join}
     {serverError && <div className="notice notice-danger" role="alert"><UiIcon name="alert" /><div className="grow"><div className="notice-title">The room list could not be read</div>
       The server answered with an error.{rooms.readAt === null ? "" : ` The rooms below are from ${localClock(rooms.readAt)}.`}
       <div className="notice-actions"><RetryButton retryAt={rooms.error!.retryAt} now={now} onClick={retry} /></div></div></div>}

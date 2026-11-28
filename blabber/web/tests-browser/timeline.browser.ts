@@ -6,7 +6,7 @@ import assert from "node:assert/strict";
 import { after, before, test } from "node:test";
 import type { Page } from "playwright-core";
 import { openWorld, type World } from "./harness.ts";
-import { bar, lacks, message, same, scene, shows, text, timeline, until } from "./scenes.ts";
+import { bar, lacks, main, message, same, scene, shows, text, timeline, until } from "./scenes.ts";
 
 let world: World;
 before(async () => { world = await openWorld(); });
@@ -25,7 +25,10 @@ test("2b: a busy room: harness and person chips, direct messages, a reply, the t
   const reply = await world.say("alice", "busy", "Thanks, merging now.", [], first);
   const direct = await codex.post("Only for you.", ["alice/human"]);
   const mine = await world.say("alice", "busy", "- one\n- two");
-  await scene(world, "alice", "#/room/busy", async ({ page }) => {
+  await scene(world, "alice", "#/rooms", async ({ page }) => {
+    await main(page).getByRole("link", { name: /busy/ }).waitFor();
+    assert.equal(await page.title(), "(1) Blabber", "choice 14: the unread direct message in the title");
+    await page.evaluate(() => { location.hash = "#/room/busy"; });
     await message(page, mine).waitFor();
     same(await timeline(page).locator(".sys-line .sys-text").allInnerTexts(), ["operator/human set the topic: release 2.4"], "the topic line");
     same(await message(page, first).locator(".chip-harness").innerText(), "pi", "the pi chip");
@@ -45,7 +48,8 @@ test("2b: a busy room: harness and person chips, direct messages, a reply, the t
     same(await message(page, first).locator("time").getAttribute("title"), "2026-11-26 14:00:00 UTC", "the UTC time on hover");
     same(await timeline(page).locator(".day-sep").allInnerTexts(), ["Thursday, 26 November 2026"], "one day separator");
     same(await message(page, first).locator(".msg-seq").getAttribute("href"), `#/room/busy/m/${first}`, "the link of a message");
-    assert.equal(await page.title(), "(1) busy · Blabber", "choice 14: the unread direct message in the title");
+    // Choice 4: displayed at the bottom of this visible tab, the read mark moves, and the count of choice 14 with it.
+    await until(page, () => document.title === "busy · Blabber", "the read mark moved past the direct message (choice 14's count gone)");
   });
   await world.archive("busy", true);
   await world.archive("busy", false);
