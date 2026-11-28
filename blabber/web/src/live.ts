@@ -5,7 +5,9 @@
  * because nothing is sent on connecting and nothing missed is sent again.
  *
  * The page's heartbeat is its own `ping` every `pingMs`, naming the room a visible tab shows (the person's presence,
- * R31); a pong that does not come within `pongMs` ends the socket. A socket that ends is opened again after a back-off
+ * R31); each ping has its own deadline: a pong that does not come within `pongMs` of its ping ends the socket. A pong
+ * answers its ping and every earlier one still awaited (the socket worked after they were sent); a ping sent early (a
+ * change of the room shown) does not invalidate the one before it. A socket that ends is opened again after a back-off
  * that doubles from `firstRetryMs`; after `attempts` failures in a row the page gives up and is offline until the person
  * reconnects (or the browser reports that the network is back). 4401 ends the socket for good: the listener decides
  * whether the session ended or another account signed in.
@@ -95,9 +97,9 @@ export class LiveConnection {
   private current: LiveState = { kind: "connecting" };
   private failures = 0;
   private shown: string | null = null;
-  private pending: { nonce: string; sent: number } | null = null;
+  /** The pings awaiting their pong, oldest first, each with its deadline's timer. */
+  private awaited: Array<{ nonce: string; sent: number; deadline: number }> = [];
   private pingTimer: number | null = null;
-  private pongTimer: number | null = null;
   private openTimer: number | null = null;
   private retryTimer: number | null = null;
 
@@ -135,10 +137,10 @@ export class LiveConnection {
     this.listener.state(state);
   }
 
-  private clear(timer: "ping" | "pong" | "open" | "retry"): void {
-    const id = timer === "ping" ? this.pingTimer : timer === "pong" ? this.pongTimer : timer === "open" ? this.openTimer : this.retryTimer;
+  private clear(timer: "ping" | "open" | "retry"): void {
+    const id = timer === "ping" ? this.pingTimer : timer === "open" ? this.openTimer : this.retryTimer;
     if (id !== null) this.runtime.clearTimeout(id);
-    if (timer === "ping") this.pingTimer = null; else if (timer === "pong") this.pongTimer = null; else if (timer === "open") this.openTimer = null; else this.retryTimer = null;
+    if (timer === "ping") this.pingTimer = null; else if (timer === "open") this.openTimer = null; else this.retryTimer = null;
   }
 
   private connect(): void {
@@ -170,9 +172,9 @@ export class LiveConnection {
 
   private frame(frame: LiveFrame): void {
     if (frame.kind === "pong") {
-      if (this.pending === null || frame.nonce !== this.pending.nonce || frame.clientTs !== this.pending.sent) return;
-      this.pending = null;
-      this.clear("pong");
+      const index = this.awaited.findIndex((ping) => ping.nonce === frame.nonce && ping.sent === frame.clientTs);
+      if (index < 0) return;
+      for (const answered of this.awaited.splice(0, index + 1)) this.runtime.clearTimeout(answered.deadline);
       const now = this.runtime.now();
       this.failures = 0;
       if (this.current.kind !== "live") this.set({ kind: "live", since: now });
@@ -187,14 +189,14 @@ export class LiveConnection {
     const socket = this.socket;
     if (socket === null) return;
     this.clear("ping");
-    if (this.pongTimer === null) this.pongTimer = this.runtime.setTimeout(() => { this.pongTimer = null; this.lost(socket); }, this.timing.pongMs);
+    const deadline = this.runtime.setTimeout(() => this.lost(socket), this.timing.pongMs);
     try {
       const sent = this.runtime.now();
       const nonce = this.runtime.nonce();
-      // A newer ping replaces the one awaited: its pong proves the socket as well; the deadline of the first stands.
-      this.pending = { nonce, sent };
+      this.awaited.push({ nonce, sent, deadline });
       socket.send(pingText(nonce, sent, this.shown));
     } catch {
+      this.runtime.clearTimeout(deadline);
       this.lost(socket);
       return;
     }
@@ -216,8 +218,8 @@ export class LiveConnection {
   private drop(): void {
     const socket = this.socket;
     this.socket = null;
-    this.pending = null;
-    this.clear("ping"); this.clear("pong"); this.clear("open"); this.clear("retry");
+    for (const ping of this.awaited.splice(0)) this.runtime.clearTimeout(ping.deadline);
+    this.clear("ping"); this.clear("open"); this.clear("retry");
     if (socket !== null) {
       socket.onopen = null; socket.onmessage = null; socket.onclose = null;
       try { socket.close(CLOSE_NORMAL); } catch { /* a socket that never opened may refuse; it is dropped either way */ }
