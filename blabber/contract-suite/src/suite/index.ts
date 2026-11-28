@@ -15,6 +15,7 @@ import { liveCases } from "./live.ts";
 import { outlookCases } from "./outlooks.ts";
 import { peopleCases } from "./people.ts";
 import { refusalCases } from "./refusals.ts";
+import { meaningCases } from "./meaning.ts";
 import { replyCases } from "./replies.ts";
 import { retentionCases } from "./retention.ts";
 import { roomListCases } from "./rooms.ts";
@@ -42,6 +43,7 @@ export function blabberClientContract(label: string, profile: WorldProfile, open
   refusalCases(scenario);
   retentionCases(scenario);
   searchCases(scenario);
+  meaningCases(scenario);
   wireCases(scenario);
   liveCases(scenario);
 }
