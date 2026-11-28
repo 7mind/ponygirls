@@ -1,4 +1,4 @@
-import { useEffect, useId, useRef, useState, type FormEvent } from "react";
+import { useId, useLayoutEffect, useRef, useState, type FormEvent } from "react";
 import type { Limits } from "@ponygirls/blabber-api/blabber/api/Limits.js";
 import { UiIcon } from "./Masthead.tsx";
 import { plainText, ROOM_ID, type MutationOutcome } from "./participation.ts";
@@ -30,11 +30,13 @@ export function JoinDialog({ room, limits, join, close, now }: { room: string; l
   const [about, setAbout] = useState("");
   const [pending, setPending] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  useEffect(() => {
+  useLayoutEffect(() => {
     const element = dialog.current;
     if (element === null) return;
+    const opener = document.activeElement;
     element.showModal();
-    return () => element.close();
+    // Before the element leaves the document: closed, and the focus back on the control that opened it.
+    return () => { element.close(); if (opener instanceof HTMLElement && opener.isConnected) opener.focus(); };
   }, []);
   const submit = async (event: FormEvent) => {
     event.preventDefault();
