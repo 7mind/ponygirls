@@ -315,7 +315,7 @@ final class ConfigSuite extends munit.FunSuite {
     assertEquals((missingCode, missingLine), (cats.effect.ExitCode.Error, "blabber failure stage=config code=config error=ConfigFault message=\"invalid configuration: limits.bodyBytes\"\n"))
   }
 
-  test("check-config reads the web root as serve does: an entry that leads outside it is refused, named relative to it") {
+  test("check-config reads the web root as serve does: a symbolic link inside it is refused, named relative to it") {
     val credentials = blabber.support.Credentials.create()
     val password = credentials.file("operator.pbkdf2", ponygirls.auth.Password.hash("synthetic operator password".toCharArray) + "\n")
     val digest = credentials.file("ci.sha256", credentials.digestHex(credentials.token()) + "\n")
@@ -329,6 +329,6 @@ final class ConfigSuite extends munit.FunSuite {
     assertEquals(startFailure("check-config", configured.toString), (cats.effect.ExitCode.Success, ""))
     Files.createSymbolicLink(root.resolve("linked.txt"), outside)
     assertEquals(startFailure("check-config", configured.toString), (cats.effect.ExitCode.Error,
-      "blabber failure stage=web-root code=config error=ConfigFault message=\"invalid configuration: webRoot: linked.txt leads outside the root\"\n"))
+      "blabber failure stage=web-root code=config error=ConfigFault message=\"invalid configuration: webRoot: linked.txt is a symbolic link\"\n"))
   }
 }
