@@ -1468,13 +1468,14 @@ straight to a place in the timeline. Short messages may rank poorly by meaning; 
 (section 8.7), not a reason to start with windows.
 
 Which messages are indexed is decided (Q207): room messages and direct messages, in one index, each under its
-sender's indexing preference. Nothing of this section is built yet (U13).
+sender's indexing preference. Built in U13 and completed for the account-controlled preference by U8; section 8.8
+summarises it as built **[repo]** (`product:blabber/README.md`, "Search").
 
 The projection of an indexed message:
 
 | Part | Value |
 |---|---|
-| Source id | `<room>/<seq>`. Room ids are never reused and sequences never repeat. |
+| Source id | The room and the sequence in a fixed-width alphabet whose base64url form the library compares, so that sources of equal score are ordered by room and numeric sequence and a hidden message moves no visible one past another (U13's review, finding F5). Room ids are never reused and sequences never repeat. Revision 2 proposed `<room>/<seq>`; no deployment holds a source of that form. |
 | Version | The projection policy id: a fixed name and `maxChunkBytes`. A message never changes, but its chunks depend on that setting, and the adapter refuses to store a source again under the same version with other chunks **[repo]** (`shared/retrieval-postgres/.../PostgresRetrieval.scala:132`). So a changed setting is a new version (section 8.4). |
 | Chunks | The body, split at `maxChunkBytes` on code-point boundaries. With the default of 8,192 a message is one chunk. Nothing else: no handle, no room, no identification, no text of the message it replies to. |
 | Attributes (exact-match filters) | `room`, `direct`, `senderOwner`, `senderKind`. Not the self-reported identification: it is not trustworthy as a filter. |
@@ -1483,15 +1484,17 @@ The projection of an indexed message:
 | Expiry | Creation time plus the room's retention. The adapter hides an expired source at query time, before any sweep **[repo]** (`PostgresRetrieval.scala:284`). |
 
 System messages are not indexed. The write is in the transaction that stores the message, as the adapter
-requires **[survey]** (`shared/retrieval-postgres/README.md:6`). The in-memory store has no index; search is
-tested on PostgreSQL only, as in Haystack **[survey]**.
+requires **[survey]** (`shared/retrieval-postgres/README.md:6`); a post or say that rolls back leaves nothing. The
+in-memory store has a lexical index of its own (`storage.MemorySearchIndex`), a second implementation of the
+library's guarantees without an embedding profile, so the search contract runs on both stores; semantic and hybrid
+search are tested on PostgreSQL with a scripted endpoint **[repo]** (`product:blabber/README.md`, "Tests").
 
 ### 8.2 The preference, and what leaves the machine
 
-`IndexingService` gets a fourth case, `Blabber` **[repo]**
-(`shared/service-auth/.../IndexingPreferences.scala:7-11`). Blabber constructs the adapter in its
-account-controlled form, like Haystack **[repo]** (`haystack/server/src/main/scala/haystack/Main.scala:80`).
-The server flags `defaultEnabled`, `allowOptIn`, `allowOptOut` are the shared ones.
+`IndexingService` has a fourth case, `Blabber`, since stage 3. Blabber constructs the adapter in its
+account-controlled form, like Haystack and Manure: `PostgresRetrieval(namespace, profile, IndexingService.Blabber,
+indexing, SemanticScan.Exact)` **[repo]** (`product:blabber/README.md`, "Search", "The preference"). The server flags
+`defaultEnabled`, `allowOptIn`, `allowOptOut` are the shared ones. What "off" does is ruling R48 (section 8.8).
 
 **The defaults, and what they mean here.** As in the other services, indexing is on for every account, and a
 person can neither opt in nor opt out unless the operator sets the flag that allows it **[repo]**
@@ -1533,8 +1536,7 @@ the endpoint from the configuration stops further sending and recalls nothing th
 
 The rule to enforce is the matrix of section 5.6: a caller finds a room message when their account is a
 member of the room now; a direct message when their account is a party and a member; an administrator as
-Q209 says; nothing from an archived room unless asked. Search in Blabber's server is not built yet (U13); the
-shared part is.
+Q209 says; nothing from an archived room unless asked. Built in U13 on the shared part that U7 built.
 
 Before this step the adapter matched **one** principal per query against the audience of each source, inside the
 SQL of every candidate leg and count **[repo]** (`shared/retrieval-postgres/.../PostgresRetrieval.scala:279-285`
@@ -1574,8 +1576,8 @@ breaks its rule.
   query text is not sent to the endpoint. More than 512 rooms is `invalid`, with the advice to name a room. The
   library bounds labels, not rooms, so Blabber enforces its limit of rooms itself.
 - Membership changes, archiving and a demotion need no index writes. They change the set.
-- What an empty scope answers, which check comes first and an archived room named without `includeArchived` are
-  pinned by the search unit together with the server's search (ruling R7).
+- What an empty scope answers (R39), which check comes first (R38), an archived room named without
+  `includeArchived` (R40) and how the 512 rooms are counted (R41) are settled by the rulings of section 8.8.
 
 **When things are evaluated.** The adapter's own second check, `visible`, takes the same
 principals and the same time as the query it is given **[repo]** (`PostgresRetrieval.scala:360-378`). Checking
@@ -1591,21 +1593,33 @@ that expired meanwhile. So the page is built as follows.
    from Blabber's own table under the timeline's rule, with expiry judged at `now`.
 4. If the two scope reads differ, or a hit's message is gone or hidden, the whole page is discarded: hits,
    total and pending. Step 3 runs again, at most twice more; after that the answer is `unavailable` with
-   `Retry-After`. A page is never returned with hits removed and its old counts.
+   `Retry-After` (R44). A page is never returned with hits removed and its old counts.
 5. The answer carries each message as it was read in step 3, not text from the index.
+
+As built **[repo]** (`product:blabber/README.md`, "Search", "One state"): after the query vector the caller's
+standing is read again (`Callers.recheck`), and that caller reads the page and its re-reads; the scope is read in
+the transaction that asks the index and again after it, with every hit's message read under the reader's own
+predicates (membership and party, as `history` reads); and every hit is checked by the shared library at delivery
+(`PostgresRetrieval.visible`, on a fresh snapshot, as Haystack checks its hits): its owners still indexed, its
+version and generation still the ones read. A sweep, a removal, an archive or an owner's opt-out committed in between
+discards the page (U8's review, finding F03). After three reads the answer is `unavailable` with `Retry-After: 1` and
+the message "what this search may see is changing; retry". A hit outside the query's scope is a violated invariant
+(503, logged by class name), never an answer.
 
 The transaction runs at the default isolation; the shared runtime does not let a service change it **[repo]**
 (`shared/service-runtime/.../GuardedConnection.scala:71`), which is why the scope is read twice rather than
 pinned by a snapshot.
 
-**Tests** (U13), on PostgreSQL: a room message is found by a member and by an account that joined later, not
-by a non-member; a direct message only by its parties; a total never counts what the caller may not see; an
-account with no rooms gets the empty answer and the scripted endpoint sees no request; `includeArchived`
-false and true; a membership change, an archive and an expiry placed between the embedding call and the
-transaction change the page, never only its hits; an administrator with a browser session, with `othersDirect`
-off and on, and with a bearer token; a bearer token whose account has only left participant records finds the
-messages of those rooms, and of an archived one among them only with `includeArchived`; a sender who opted out is
-not found.
+**Tests**, as built **[repo]** (`product:blabber/README.md`, "Tests"): `application.SearchContract` on both stores
+(by words) holds the visibility table (every kind of caller against every kind of message, direct messages in an
+archived room included, with the service's `othersDirect` on and off, `total` and `pending` included), the comparison
+of every answer a non-party gets with and without a direct message between others, the order of the refusals (R38),
+the scope limit, paging, expiry and retention, and a rolled-back post; `storage.PostgresSearchSuite` holds the same
+table and comparison for Semantic and Hybrid with a scripted endpoint, hidden sources nearer to the query than every
+visible one, the statements of a semantic query (no count of the namespace, no index walk), the purge by retention in
+every table of the library, the two admissions of the endpoint, commits during the query's embedding and between the
+scope's reads; `PostgresAccountRacesSuite` the caller's standing during the embedding wait;
+`PostgresIndexingPreferenceSuite` the cases of R48.
 
 ### 8.4 Retention, deletion and rebuilding
 
@@ -1619,11 +1633,15 @@ not found.
 - **A changed policy rebuilds the index.** The version of every source is the policy id (section 8.1), and
   the adapter's profile is the embedding space with that id. Changing `maxChunkBytes`, the embedding model, its
   revision or its dimensions therefore changes the target of every source. At the next start the server
-  projects every retained message again, in batches on the background admission, as Haystack reprojects its
-  items at start **[repo]** (`haystack/server/src/main/scala/haystack/Main.scala:83`). Word search covers a
-  message as soon as it is projected again; semantic search when the worker has embedded it, and the pending
-  count shows the difference until then. The same pass applies a change of which messages are eligible (a
-  source that should no longer be indexed is taken out of the index).
+  projects every retained message again, as Haystack reprojects its items at start **[repo]**
+  (`haystack/server/src/main/scala/haystack/Main.scala:83`). As built, the pass runs after the migrations, room by
+  room under the room's lock, under the current policy and profile; the preferences need nothing, because they are
+  read at query time. Before it, a retained message that the library could not accept under the configured
+  `maxChunkBytes` (more than 100,000 chunks) refuses the start with one line that names the member and carries no
+  text or id (U13's review, finding F10) **[repo]** (`product:blabber/README.md`, "Search", "At start"). Word search
+  covers a message as soon as it is projected again; semantic search when the worker has embedded it, and the
+  pending count shows the difference until then. A start takes longer with more retained messages (about ten
+  statements each; `product:blabber/README.md`, "Known limits").
 - A rebuild sends every retained, eligible message to the endpoint again. It does not recall what an earlier
   profile sent.
 
@@ -1660,13 +1678,11 @@ dashboard shows the pending count for that reason.
 In the dashboard: section 9.8. For agents, Q208 decided: `search` and `capabilities` admit a bearer token, and
 the scope of a token's search is every room of which its account is a member, the same as for a browser session
 of the account that is not an administrator's **[repo]** (`product:blabber/models/current.baboon`, comment of
-`SearchRequest`). A token is never an administrator's, so `othersDirect` is `forbidden` for it. Until U13 both
-routes answer `not-found` on the server, and the in-memory service of the client suite registers its search cases
-only for a world that declares search built (ruling set 3).
+`SearchRequest`). A token is never an administrator's, so `othersDirect` is `forbidden` for it. Both routes are
+built (U13), and the client suite's search cases run in memory, behind the bridge and against a throwaway server.
 
-The extension's tool gets an action `search` (unit U5b) that calls the same route with the session's token; its
-result reaches the model framed like `read`. The admission of
-the two routes and the scope are part of the server's search unit (U13) and of the client contract suite.
+The extension's tool has an action `search` (U5b) that calls the same route with the session's token; its result
+reaches the model framed like `read` (section 10.3).
 
 Configuration: the top-level `indexing` block, and a block `retrieval`:
 
@@ -1699,6 +1715,100 @@ not that results are good. The plan follows that line.
 | No test whose subject is test tooling; no skipped case; the timing rule | Worker lease and poll interval are constructor parameters; a separate case asserts the production values. |
 
 No claim about the quality of Blabber's search is made by this step.
+
+### 8.8 Search as built, and the rulings R37 to R48
+
+Built in U13 (merged as `814844d5`, 21:56 UTC on 2026-11-27), completed by U8 for the account-controlled preference
+**[repo]** (`product:blabber/README.md`, "Search"; the model's comments of `SearchRequest`, `SearchHit`,
+`SearchResult`).
+
+**Labels and principals.** A room message of room R carries the audience `r:R`; a direct message carries
+`d:R:<account>` for each party (its sender's account and each recipient's) and `x:R`. A query carries, for each room
+of its scope, `r:R` and `d:R:<caller's account>`, and `x:R` only when the caller asked for `othersDirect` and may
+(an administrator on a browser session where `administrators.othersDirect` allows it). The library matches the set
+inside the one statement that ranks, counts, pages and computes `pending`, so neither a hit, `total` nor `pending`
+counts what the caller may not see. Joining, leaving, a removal and an archive write nothing to the index; they
+change the scope.
+
+**The exact scan, and the size it is meant for.** Semantic and Hybrid rank by an exact scan over the published
+chunks the caller may see (`SemanticScan.Exact`, a parameter U13 added to `shared/retrieval-postgres`; Haystack and
+Manure name their present value `SemanticScan.Adaptive` explicitly). No row hidden from the caller chooses the path
+or takes part in an index walk, so hidden rows change no hit, score, `total` or `pending` (U13's review: the first
+build chose between an exact scan and the HNSW index by counts that included hidden rows). The cost is a cosine
+distance for every published chunk in the caller's scope per semantic query, linear in that scope, without the HNSW
+index. It is meant to hold to about the library's own exact-scan bound, 20,000 published chunks in one caller's
+scope, at interactive latency; beyond it a search slows in proportion. No timing was measured for Blabber.
+
+**Two admissions of the endpoint.** Queries and documents have a client each (`retrieval.EmbeddingClients`), each
+with `maxConcurrent` running and `maxQueued` waiting requests and connections of its own, so the indexing worker
+cannot fill the queue a query waits in. The endpoint therefore sees up to twice `maxConcurrent` requests at once.
+The worker is the library's `IndexingWorker`, started as Haystack starts it, on the background admission beside
+retention; a failed attempt is requeued with the library's back-off (2 s doubling to 5 min, on the service's clock).
+Without an endpoint no job is queued and no worker runs.
+
+**Limits checked at start.** `check-config` and `serve` refuse a `retrieval` block that cannot work, without any
+secret: a `maxChunkBytes` under which a body of `limits.bodyBytes` could need more than the library's 100,000 chunks
+per source; with an endpoint, a chunk with the document prefix beyond `maxInputBytes`, a `batchSize` beyond
+`maxBatch`, a largest document request or largest query (counted with every character escaped as the shared client
+serialises it) beyond `maxRequestBytes` or `maxInputBytes`, and a `maxResponseBytes` below the smallest answer the
+shared client decodes for a full batch. Every size is counted with bounded integer arithmetic, never built (U13's
+review, findings F8 and F9). The Home Manager module refuses the same combinations at evaluation (section 11.3).
+The search route has a request-size bound of its own that holds the largest legal search request whatever the
+posting limits (F11).
+
+**The rulings** (set 6; each is in the model's comments):
+
+- **R37.** A blank `query` is `invalid` (only white space and line terminators as JavaScript's `trim` removes them).
+- **R38. Order of refusals** of `POST /api/v1/search`: an undecodable body or a malformed room id is `invalid`; then
+  a named room that is absent or that the caller may not read is `not-found`, with the same code and message in both
+  cases, before any other member is judged; then the remaining members (`query`, `limit`, `offset`, `sender`) are
+  `invalid`; then `othersDirect` without the right to it is `forbidden`; then a mode the server does not serve is
+  `unavailable`; then a scope of more than 512 rooms is `invalid`; then an empty scope gives an empty result; then
+  a failed query embedding is `unavailable`.
+- **R39.** An empty scope answers with the requested mode, its `countScope` and `rankingLimit`, `total` 0 and
+  `pending` 0, and does not call the embedding endpoint.
+- **R40.** A named archived room without `includeArchived` gives an empty result; the flag filters, it is no error.
+- **R41.** The limit of 512 rooms is counted after archived rooms are dropped; a named room counts as one.
+- **R42.** `countScope` is `ExactMatches` (Lexical: `total` counts every match, no `rankingLimit`, `pending` 0) or
+  `CandidateWindow` (Semantic and Hybrid: `total` counts the candidate window, `rankingLimit` 1,000 or 2,000), as the
+  shared library reports it.
+- **R43.** An `offset` at or beyond the mode's ranking window (`rankingLimit`) is `invalid`; a client pages within
+  `rankingLimit`.
+- **R44 (as amended at 21:34 UTC).** While what the caller may see is changing under a search (the scope changed on
+  each of the server's bounded re-reads), the answer is `unavailable` with HTTP 503 and `Retry-After`, with a message
+  of its own and no new reason value. A client retries after the stated time and classifies by the code, never by
+  the text (R27). An answer that asks to retry must never depend on the existence of a message the caller may not
+  read. (The amendment removed a second clause, a window while a change of an indexing preference was applied, and
+  added the last sentence.)
+- **R45.** Search never returns a message past its retention time, also before the sweep removed it; `history` may
+  still show it until the sweep, which purges it from the index.
+- **R46.** A malformed `sender` is `invalid`; a well-formed handle with no visible message gives an empty result,
+  the same for one that does not exist.
+- **R47.** Scores are comparable within one answer only; their scale differs per mode.
+- **R48** (a ruling of the contract's owner, the orchestrator, told to the owner and not confirmed by the owner).
+  The sender's indexing preference (Q207, "as in the other tools"): while it is off, no search by anybody finds or
+  counts that account's messages and no call to the embedding endpoint carries their text; what was indexed before
+  is kept, not purged; turning it on again resumes without sending unchanged text again; retention purges
+  regardless. (U13's first build purged on "off"; that was withdrawn.)
+
+**The preference as built** (U8; the library's account-controlled form with Blabber's key): every Chat message is
+projected with its sender's account as its owner, and the account's preference (its own choice and an
+administrator's override on the account plane's `/indexing` and `/admin/indexing`, under the configured policy; one
+row of the shared preferences table) is read by every query, count, `pending`, claim, acceptance and publication of
+the library. A change writes nothing to the index and waits for no room and no other account. While it is off,
+nobody finds or counts the account's messages, no job of theirs is claimed, and an answer of the endpoint to a
+request admitted before the change is not accepted; a message posted meanwhile is kept unindexed ("parked"); on
+again everything is found, the kept vectors are reused and only what was never embedded is sent. **R48 holds with
+two stated exceptions**, the limits of the shared library in section 4.11: a request whose grant committed before an
+opt-out can still be sent after it, and a batch size changed while a job is paused resends a partly accepted batch.
+The model's comment of R48 still says that the preference is "one constant of the server's configuration" until
+accounts exist; accounts exist since U8, and the comment's last clause ("a preference that changes while the server
+runs must meet R48") is what applies.
+
+**What a client must do with an answer**: modes come from `capabilities` (`modes` Lexical, with an endpoint also
+Semantic and Hybrid; `directModes` the same list); pages stay inside `rankingLimit` (R43); an `unavailable` with
+`Retry-After` is retried after the stated time, and the two fixed texts of section 8.5 and R44's own text are shown,
+not parsed. The extension does this as section 10.3 says; the dashboard's search view is U18.
 
 ## 9. Dashboard
 
