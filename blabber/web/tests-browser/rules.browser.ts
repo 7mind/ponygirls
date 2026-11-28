@@ -10,7 +10,7 @@ import { Activity } from "@ponygirls/blabber-api/blabber/api/Activity.js";
 import { actorOf } from "../../contract-suite/src/memory/service.ts";
 import { openWorld, type World } from "./harness.ts";
 import { composer, fillIn, operations, pendingIn, puller, says, send, textArea } from "./participants.ts";
-import { main, message, same, scene, shows, timeline, until } from "./scenes.ts";
+import { displayEveryRow, handOver, holding, main, message, same, scene, shows, timeline, until } from "./scenes.ts";
 
 let world: World;
 before(async () => { world = await openWorld(); });
@@ -72,6 +72,42 @@ test("P6: under Direct only the mark stops before the first hidden unread messag
     await message(page, roomLine).waitFor();
     await until(page, (seq) => Number(document.querySelector('[role="log"]')?.getAttribute("data-displayed-through")) >= seq, "both displayed unfiltered", direct);
     await until(page, () => document.title === "filtered-room · Blabber", "the mark moved past both");
+  });
+});
+
+/** The person's read mark of `room` in the service's own room list. */
+async function readSeq(account: string, room: string): Promise<number> {
+  const rooms = await world.service.personClient(() => world.service.signIn(account, undefined), actorOf(account)).rooms(new AbortController().signal);
+  return rooms.rooms.find((entry) => entry.room.id === room)!.readSeq ?? 0;
+}
+/** The read marks of `account` in `room` the service received, in order. */
+const marksIn = (account: string, room: string): number[] => world.service.log
+  .filter((call) => call.operation === "readMark" && call.account === account && (call.request as { room: string }).room === room)
+  .map((call) => (call.request as { seq: number }).seq);
+const PAGE_SIZE = 50;
+
+test("P6: more than a page of unread messages, the older page held: no mark until the older rows arrived and were displayed", async () => {
+  await world.join("alice", "long-unread");
+  const agent = await world.agent("bob", "chatty", "long-unread");
+  const seqs: number[] = [];
+  for (let index = 0; index < PAGE_SIZE + 10; index++) seqs.push(await agent.post(`unread ${index}`));
+  const before = await readSeq("alice", "long-unread");
+  await scene(world, "alice", "#/rooms", async ({ page }) => {
+    const older = await holding(page, "/api/v1/history", false, (body) => typeof (JSON.parse(body) as { before: number | null }).before === "number");
+    await page.evaluate(() => { location.hash = "#/room/long-unread"; });
+    await message(page, seqs.at(-1)!).waitFor();
+    assert.equal(await message(page, seqs[0]!).count(), 0, "the oldest unread messages are not loaded");
+    same(await displayEveryRow(page), before, "every loaded row displayed, the older page held: nothing counts as displayed past the mark");
+    await older.arrived;
+    same(marksIn("alice", "long-unread"), [], "no read mark while the region below the loaded rows is unread");
+    const marked = page.waitForResponse((response) => response.url().endsWith("/api/v1/read-mark")
+      && JSON.parse(response.request().postData() ?? "{}").seq === seqs.at(-1));
+    await older.release();
+    await message(page, seqs[0]!).waitFor();
+    // The rows are displayed one after the other from the oldest: the mark follows them, one request at a time.
+    same(await displayEveryRow(page), seqs.at(-1), "once the older rows were displayed, everything is");
+    await marked;
+    same(marksIn("alice", "long-unread").at(-1), seqs.at(-1), "the service recorded the mark at the newest message");
   });
 });
 
@@ -157,7 +193,8 @@ test("U16-07: a room's Join dialog ends with the room's acts when the room is co
     await page.route("**/api/v1/rooms", async (route) => {
       const answer = await route.fetch();
       const body = await answer.json() as { rooms: Array<{ room: { id: string } }> };
-      await route.fulfill({ response: answer, json: { rooms: body.rooms.filter((entry) => entry.room.id !== "lost-room") } });
+      // A read the page aborted meanwhile (a newer epoch reads the list again) cannot be fulfilled; nothing else may fail.
+      await handOver(route, () => route.fulfill({ response: answer, json: { rooms: body.rooms.filter((entry) => entry.room.id !== "lost-room") } }));
     });
     await world.say("alice", "kept-room", "a commit that makes the page read its list again");
     await dialog.waitFor({ state: "detached" });

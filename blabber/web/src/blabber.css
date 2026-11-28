@@ -80,6 +80,12 @@ details[open] > summary > .icon:first-child { transform: rotate(90deg); }
 .conn-bar[data-state="update"] { background: var(--info-bg); border-bottom-color: var(--info-bd); }
 .conn-bar[data-state="update"] > .icon { color: var(--info-fg); }
 .room-notice { flex: none; padding: var(--space-2) var(--gutter); }
+/* Q234: the administrator's switch as a room-menu entry, drawn as the shared .switch control (no check mark). */
+.menu-switch-item[aria-checked]::after { content: none; }
+.menu-switch { position: relative; flex: none; width: 36px; height: 20px; margin-left: var(--space-3); border-radius: var(--radius-full); background: var(--border-strong); }
+.menu-switch::after { content: ""; position: absolute; top: 2px; left: 2px; width: 16px; height: 16px; border-radius: 50%; background: var(--text-on-solid); }
+.menu-switch-item[aria-checked="true"] .menu-switch { background: var(--accent-solid); }
+.menu-switch-item[aria-checked="true"] .menu-switch::after { transform: translateX(16px); }
 @media (max-width: 720px) {
   .room-head { gap: var(--space-1); padding: var(--space-2) var(--space-2); }
   .room-meta { white-space: normal; flex-wrap: wrap; }
@@ -264,7 +270,7 @@ details[open] > summary > .icon:first-child { transform: rotate(90deg); }
 #root { display: contents; }
 .bb-room-main { flex: 1; min-height: 0; display: flex; flex-direction: column; }
 .bb-room-main > .room-shell { flex: 1; min-height: 0; }
-.conn-bar > .grow { flex: 1 1 calc(100% - var(--space-6)); }
-@media (min-width: 1200px) { .conn-bar > .grow { flex-basis: 0; } }
+.admin-banner > .grow, .conn-bar > .grow { flex: 1 1 calc(100% - var(--space-6)); }
+@media (min-width: 1200px) { .admin-banner > .grow, .conn-bar > .grow { flex-basis: 0; } }
 .copy-action { display: inline-flex; align-items: center; }
 .bb-update { margin-bottom: var(--space-4); }

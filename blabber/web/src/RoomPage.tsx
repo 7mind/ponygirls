@@ -12,6 +12,7 @@ import { Timeline, type MessageActions, type Names, type PendingActions, type Pe
 import { countText, localClock, noAnswerWords, refusalMessage } from "./words.ts";
 import type { RoomView } from "./workspace.ts";
 import type { MutationOutcome } from "./participation.ts";
+import { AdminBanner, OTHERS_SWITCH, SwitchRefused } from "./Moderation.tsx";
 
 const NARROW = "(max-width: 720px)";
 
@@ -42,8 +43,24 @@ function Rail({ rooms, current, close }: { rooms: readonly RoomEntry[] | null; c
   </nav>;
 }
 
-/** The room's menu (N10): Copy link to room, and Leave room while the person is joined. */
-function RoomMenu({ room, leave }: { room: string; leave: (() => void) | null }) {
+/** The administrator's part of a room page (rule 9.22; 8a, 8c). */
+export interface AdminView {
+  /** The account is a member of the room (`RoomEntry.member`): the switch is a menu entry, the banner shows only while it
+   * is on; otherwise the banner of 4b and 4c holds it. */
+  member: boolean;
+  switchOn: boolean;
+  toggle(): void;
+  /** P10's line. */
+  refused: boolean;
+  dismissRefused(): void;
+  archive(): void;
+  unarchive(): void;
+}
+
+/** The room's menu (N10): Copy link to room, Leave room while the person is joined; for an administrator the section
+ * "Administrator" (4e, 4h): the switch in a member room, as a `menuitemcheckbox` drawn as the switch (N36), then Archive
+ * room… or Unarchive room…. Choosing an entry closes the menu. */
+function RoomMenu({ room, leave, admin, archived }: { room: string; leave: (() => void) | null; admin: AdminView | null; archived: boolean }) {
   const overlay = useOverlay();
   const menu = useRef<HTMLDivElement>(null);
   const [status, setStatus] = useState("");
@@ -59,6 +76,14 @@ function RoomMenu({ room, leave }: { room: string; leave: (() => void) | null })
     {overlay.open && <div className="menu" role="menu" aria-label="Room" ref={menu} onKeyDown={menuKeys}>
       <button type="button" className="menu-item" role="menuitem" tabIndex={-1} onClick={() => void copy()}><UiIcon name="link" />Copy link to room</button>
       {leave !== null && <button type="button" className="menu-item" role="menuitem" tabIndex={-1} onClick={() => { overlay.close(true); leave(); }}><UiIcon name="arrow-left" />Leave room</button>}
+      {admin !== null && <>
+        <div className="menu-sep" role="separator" /><div className="menu-label">Administrator</div>
+        {admin.member && <button type="button" className="menu-item menu-switch-item" role="menuitemcheckbox" aria-checked={admin.switchOn} tabIndex={-1}
+          onClick={() => { overlay.close(true); admin.toggle(); }}><UiIcon name="shield" /><span className="grow">{OTHERS_SWITCH}</span><span className="menu-switch" aria-hidden="true" /></button>}
+        {archived
+          ? <button type="button" className="menu-item" role="menuitem" tabIndex={-1} onClick={() => { overlay.close(true); admin.unarchive(); }}><UiIcon name="archive" />Unarchive room…</button>
+          : <button type="button" className="menu-item is-danger" role="menuitem" tabIndex={-1} onClick={() => { overlay.close(true); admin.archive(); }}><UiIcon name="archive" />Archive room…</button>}
+      </>}
     </div>}
   </div>;
 }
@@ -111,11 +136,22 @@ export interface RoomPageProps {
   displayed(seq: number): void;
   /** "Message directly" in the roster; `null` while the person may not post. */
   message: ((handle: string) => void) | null;
+  /** "Remove…" of a roster row (7d): what opens its dialog, or `null`. */
+  remove(participant: Participant): (() => void) | null;
+  /** The administrator's part; `null` for an account that is no administrator. */
+  admin: AdminView | null;
+}
+
+/** Whether the room is archived as the page shows it: the roster's room first, then the list's. The room menu, the
+ * replaced composer and the validity of a moderation dialog all read it here. */
+export function roomArchived(view: RoomView, entry: RoomEntry | null): boolean {
+  const info = view.roster.value?.room ?? entry?.room ?? null;
+  return info !== null && info.archivedAt !== undefined;
 }
 
 /** The room page (choice 1): rail, timeline with the composer below it, a roster that can be collapsed; drawers when narrow. */
 export function RoomPage({ view, entry, rooms, account, bar, stale, now, loadOlder, retryTimeline, retryOlder, retryRoster, dismissTarget, composer, join, leave, actions, pending,
-  pendingActions, readFrom, displayed, message }: RoomPageProps) {
+  pendingActions, readFrom, displayed, message, remove, admin }: RoomPageProps) {
   const [drawer, setDrawer] = useState<"none" | "rail" | "roster">("none");
   const [leaveError, setLeaveError] = useState<string | null>(null);
   const leaveRoom = leave === null ? null : () => {
@@ -153,7 +189,7 @@ export function RoomPage({ view, entry, rooms, account, bar, stale, now, loadOld
   };
   const active = participants.filter((participant) => participant.presence !== Presence.Left).length;
   const info = roster?.room ?? entry?.room ?? null;
-  const archived = info !== null && info.archivedAt !== undefined;
+  const archived = roomArchived(view, entry);
   const rosterShown = narrow() ? drawer === "roster" : rosterOpen;
   const timelineError = view.timeline.error !== null && !view.timeline.error.network ? view.timeline.error : null;
   // An older page that could not be read says so with its own Retry, whatever the failure: nothing else would read it.
@@ -176,10 +212,12 @@ export function RoomPage({ view, entry, rooms, account, bar, stale, now, loadOld
             <UiIcon name="mail" small /><span className="hide-sm">Direct only</span><span className="show-sm">Direct</span></button>}
           {readable && <button type="button" className="btn btn-ghost roster-toggle" aria-controls="room-roster" aria-expanded={rosterShown} aria-label="Roster" onClick={() => toggle("roster")}>
             <UiIcon name="users" /><span className="hide-sm">{active}</span></button>}
-          <RoomMenu room={view.id} leave={leaveRoom} />
+          <RoomMenu room={view.id} leave={leaveRoom} admin={readable ? admin : null} archived={archived} />
         </div>
       </header>
+      {readable && admin !== null && <AdminBanner member={admin.member} on={admin.switchOn} toggle={admin.toggle} join={admin.member ? null : join} />}
       <Bar bar={bar} />
+      {readable && admin !== null && admin.refused && <SwitchRefused dismiss={admin.dismissRefused} />}
       {leaveError !== null && <div className="room-notice"><div className="notice notice-danger" role="alert"><UiIcon name="alert" /><div className="grow">
         <div className="notice-title">The room could not be left</div>{leaveError}</div>
         <button type="button" className="btn btn-ghost btn-sm btn-icon" aria-label="Dismiss" onClick={() => setLeaveError(null)}><UiIcon name="x" /></button></div></div>}
@@ -203,7 +241,7 @@ export function RoomPage({ view, entry, rooms, account, bar, stale, now, loadOld
           <div className="row"><button type="button" className="btn btn-primary" onClick={join}>Join…</button></div></div></div></div>}
       {composer}
     </section>
-    {readable && <Roster roster={view.roster} account={account} stale={stale} now={now} retry={retryRoster} close={() => close("roster")} message={message} />}
+    {readable && <Roster roster={view.roster} account={account} stale={stale} now={now} retry={retryRoster} close={() => close("roster")} message={message} remove={remove} />}
     <div className="drawer-scrim" onClick={() => close("any")} />
   </div>;
 }

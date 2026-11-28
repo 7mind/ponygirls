@@ -3,7 +3,7 @@ import { UiIcon } from "./Masthead.tsx";
 
 const SECOND_MS = 1000;
 
-/** Retry of a failed read. While the server's `Retry-After` of a `rate-limited` refusal runs, it is disabled and shows
+/** Retry of a failed read. While the server's `Retry-After` of a `rate-limited` or `unavailable` refusal runs, it is disabled and shows
  * the wait; the workspace does not send the route before then either. */
 export function RetryButton({ retryAt, now, onClick }: { retryAt: number | null; now: () => number; onClick(): void }) {
   const [, tick] = useState(0);

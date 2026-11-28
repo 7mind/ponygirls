@@ -4,7 +4,7 @@ import { Counts } from "./RoomPage.tsx";
 import { CONNECT_HASH, roomHash } from "./router.ts";
 import { RetryButton } from "./Retry.tsx";
 import { localClock, localDay, localTime, utcTitle } from "./words.ts";
-import type { Readable } from "./workspace.ts";
+import type { ReadError, Readable } from "./workspace.ts";
 import type { ReactNode } from "react";
 
 const SKELETON_ROWS = 5;
@@ -25,6 +25,14 @@ function Row({ entry, today, offline, openJoin }: { entry: RoomEntry; today: str
   </li>;
 }
 
+/** The room list could not be read: the server's error or no answer; `rowsFrom`: when the rows still shown below were
+ * read; Retry waits for the server's `Retry-After`. */
+export function RoomsFailure({ error, rowsFrom, now, retry }: { error: ReadError; rowsFrom: number | null; now: () => number; retry(): void }) {
+  return <div className="notice notice-danger" role="alert"><UiIcon name="alert" /><div className="grow"><div className="notice-title">The room list could not be read</div>
+    {error.network ? "There was no answer from the server." : "The server answered with an error."}{rowsFrom === null ? "" : ` The rooms below are from ${localClock(rowsFrom)}.`}
+    <div className="notice-actions"><RetryButton retryAt={error.retryAt} now={now} onClick={retry} /></div></div></div>;
+}
+
 export interface RoomListProps {
   rooms: Readable<readonly RoomEntry[]>;
   offline: boolean;
@@ -37,11 +45,16 @@ export interface RoomListProps {
   join: ReactNode;
   /** Opens the Join dialog for a room of the account the person has not joined. */
   openJoin(room: string): void;
+  /** An administrator's "My rooms | All rooms" (N25, view 1k; one state of the page, never stored); `null` for an
+   * account that is none. */
+  all: { shown: boolean; show(all: boolean): void } | null;
 }
 
-/** The room list (9.4, 1a to 1j): the account's rooms; archived ones collapsed (choice 13); the join form. */
-export function RoomList({ rooms, offline, now, notice, retry, reconnect, join, openJoin }: RoomListProps) {
-  const entries = (rooms.value ?? []).filter((entry) => entry.member);
+/** The room list (9.4, 1a to 1k): the account's rooms, and for an administrator every room (1k); archived ones collapsed
+ * (choice 13); the join form. */
+export function RoomList({ rooms, offline, now, notice, retry, reconnect, join, openJoin, all }: RoomListProps) {
+  const everyRoom = all !== null && all.shown;
+  const entries = (rooms.value ?? []).filter((entry) => everyRoom || entry.member);
   const open = entries.filter((entry) => entry.room.archivedAt === undefined);
   const archived = entries.filter((entry) => entry.room.archivedAt !== undefined);
   const today = localDay(new Date(now()).toISOString());
@@ -62,15 +75,18 @@ export function RoomList({ rooms, offline, now, notice, retry, reconnect, join, 
     </>;
   } else content = null;
   return <main className="page page-narrow rooms-page" id="main" tabIndex={-1}>
-    <div className="page-head"><div><h1 className="page-title">Rooms</h1><p className="page-sub">Rooms of your account: where you joined, or where your agent sessions are or were.</p></div></div>
+    <div className="page-head"><div><h1 className="page-title">Rooms</h1><p className="page-sub">{everyRoom
+      ? "Every room on this server. Rooms marked \"not a member\" are read as administrator."
+      : "Rooms of your account: where you joined, or where your agent sessions are or were."}</p></div>
+      {all !== null && <div className="segmented" role="group" aria-label="Which rooms">
+        <button type="button" aria-pressed={!all.shown} onClick={() => all.show(false)}>My rooms</button>
+        <button type="button" aria-pressed={all.shown} onClick={() => all.show(true)}>All rooms</button></div>}</div>
     {notice}
     {offline && <div className="notice notice-warn" role="status"><UiIcon name="alert" /><div className="grow"><div className="notice-title">Offline</div>
       {rooms.readAt === null ? "The list may be out of date." : `The list below is from ${localClock(rooms.readAt)} and may be out of date.`}
       <div className="notice-actions"><button type="button" className="btn btn-sm" onClick={reconnect}><UiIcon name="refresh" />Reconnect</button></div></div></div>}
     {join}
-    {serverError && <div className="notice notice-danger" role="alert"><UiIcon name="alert" /><div className="grow"><div className="notice-title">The room list could not be read</div>
-      The server answered with an error.{rooms.readAt === null ? "" : ` The rooms below are from ${localClock(rooms.readAt)}.`}
-      <div className="notice-actions"><RetryButton retryAt={rooms.error!.retryAt} now={now} onClick={retry} /></div></div></div>}
+    {serverError && <RoomsFailure error={rooms.error!} rowsFrom={rooms.readAt} now={now} retry={retry} />}
     <section className={offline ? "rooms-list is-stale" : "rooms-list"} aria-label="Rooms">{content}</section>
   </main>;
 }
