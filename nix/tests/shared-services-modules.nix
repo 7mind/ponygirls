@@ -9,6 +9,9 @@ let
     passwordFile = "/run/secrets/${name}-database";
     schemas = if name=="manure" then [ "public" "manure" ] else [ "public" ];
   });
+  # Home Manager only: Blabber is a child of the agentic stack and has no NixOS module, so `names` (which also drives
+  # the NixOS half) stays three.
+  hmDatabases = databases // { blabber = { passwordFile = "/run/secrets/blabber-database"; schemas = [ "public" ]; }; };
   connections = service: { jdbcUrl = "jdbc:postgresql://127.0.0.1:15434/${service}"; user=service; passwordFile="/run/secrets/${service}-database"; readinessUnit="ponygirls-database-${service}.service"; };
   hm = extra: (lib.evalModules {
     specialArgs={ inherit pkgs; };
@@ -16,9 +19,10 @@ let
       (import ../hm/agentic-services-server.nix { inherit inputs; })
       (import ../hm/chronicle-server.nix { mkChroniclePackage=factory; })
       {
-        ponygirls.servicePostgres={ enable=true; inherit databases; };
+        ponygirls.servicePostgres={ enable=true; databases=hmDatabases; };
         smind.hm.services.agentic.haystack.database=connections "haystack";
         smind.hm.services.agentic.manure.database=connections "manure";
+        smind.hm.services.agentic.blabber={ enable=true; package=pkgs.hello; database=connections "blabber"; };
         smind.hm.services.chronicle={ enable=true; package=pkgs.hello;
           database={ passwordFile="/run/secrets/chronicle-database"; port=15434; readinessUnit="ponygirls-database-chronicle.service"; };
           serverDependencies=[ "embedding.service" ];
@@ -28,7 +32,7 @@ let
       } extra ];
   }).config;
   base=hm {};
-  disabled=hm { smind.hm.services.agentic.haystack.enable=lib.mkForce false; smind.hm.services.agentic.manure.enable=lib.mkForce false; smind.hm.services.chronicle.enable=lib.mkForce false; };
+  disabled=hm { smind.hm.services.agentic.haystack.enable=lib.mkForce false; smind.hm.services.agentic.manure.enable=lib.mkForce false; smind.hm.services.agentic.blabber.enable=lib.mkForce false; smind.hm.services.chronicle.enable=lib.mkForce false; };
   changed=hm { smind.hm.services.agentic.haystack.package=lib.mkForce pkgs.coreutils; };
   serviceUnits=base.systemd.user.services;
   sameUnit = unit: serviceUnits.${unit}==changed.systemd.user.services.${unit};
@@ -70,7 +74,11 @@ let
   };
   hmJson = c: name: if name == "chronicle" then c.lib.ponygirls.chronicleServer.serverConfig.value
     else c.lib.ponygirls.agenticServices."${name}Config".value;
+  # Every member of Blabber's configuration is required: its indexing block is rendered whole, defaults included.
+  hmBlabberIndexing = hm { smind.hm.services.agentic.blabber.indexing.allowOptOut = true; };
 in
+assert (hmJson base "blabber").indexing == indexingDefaults;
+assert (hmJson hmBlabberIndexing "blabber").indexing == indexingDefaults // { allowOptOut = true; };
 assert lib.all (name: !(hmJson base name ? indexing)) names;
 assert lib.all (name: base.smind.hm.services.agentic.${name}.indexing == indexingDefaults) [ "haystack" "manure" ];
 assert (hmJson hmIndexing "haystack").indexing == { allowOptIn = true; };
@@ -83,10 +91,15 @@ assert lib.all (a: a.assertion) base.assertions;
 assert lib.filter (name: lib.hasSuffix "-postgres" name) (builtins.attrNames serviceUnits)==["ponygirls-postgres"];
 assert !(serviceUnits?ivm-postgres) && !(serviceUnits?chronicle-postgres);
 assert sameUnit "ponygirls-postgres" && sameUnit "ponygirls-database-manure" && sameUnit "ivm-manure" && sameUnit "chronicle";
+assert sameUnit "ponygirls-database-blabber" && sameUnit "ivm-blabber-setup" && sameUnit "ivm-blabber" && sameUnit "ivm-blabber-migrate";
 assert serviceUnits.ponygirls-postgres==disabled.systemd.user.services.ponygirls-postgres;
-assert lib.all (name: serviceUnits."ponygirls-database-${name}"==disabled.systemd.user.services."ponygirls-database-${name}") ["haystack" "manure" "chronicle"];
+assert lib.all (name: serviceUnits."ponygirls-database-${name}"==disabled.systemd.user.services."ponygirls-database-${name}") ["haystack" "manure" "chronicle" "blabber"];
+assert !(disabled.systemd.user.services?ivm-blabber) && !(disabled.systemd.user.services?ivm-blabber-migrate) && !(disabled.systemd.user.services?ivm-blabber-setup);
 assert serviceUnits.ivm-haystack.Unit.Requires==["ivm-haystack-migrate.service"];
 assert serviceUnits.ivm-manure.Unit.Requires==["ivm-manure-migrate.service"];
+assert serviceUnits.ivm-blabber-migrate.Unit.Requires==["ivm-blabber-setup.service" "ponygirls-database-blabber.service"];
+assert serviceUnits.ivm-blabber.Unit.Requires==["ivm-blabber-setup.service" "ivm-blabber-migrate.service"];
+assert !(serviceUnits.ivm-blabber.Service?SuccessExitStatus) && !(serviceUnits.ivm-blabber-migrate.Service?SuccessExitStatus);
 assert serviceUnits.chronicle-migrate.Unit.Requires==["ponygirls-database-chronicle.service"];
 assert !(builtins.elem "embedding.service" serviceUnits.chronicle-migrate.Unit.After);
 assert !(serviceUnits.ponygirls-postgres.Unit?PartOf);
@@ -127,5 +140,5 @@ pkgs.runCommand "shared-three-service-provider-module-composition" { nativeBuild
   jq -e '.indexing == {defaultEnabled:false,allowOptIn:true,allowOptOut:true}' "$(manureTemplate ${systemCommand systemIndexing "manure"})"
   jq -e '.indexing == {defaultEnabled:false,allowOptIn:true,allowOptOut:true,annotationSessions:2,embeddingRequests:8,embeddingBatchSize:16,annotationContinuations:true}' ${systemCommand systemIndexing "chronicle"}
   mkdir "$out"
-  printf '%s\n' 'Actual HM+NixOS three-service modules: one provider, independent database/migration units, model-independent migrations, app-disable/provider retention and unrelated-package restart identity.' > "$out/scope"
+  printf '%s\n' 'Actual HM+NixOS three-service modules (and Blabber on Home Manager): one provider, independent database/migration units, model-independent migrations, app-disable/provider retention and unrelated-package restart identity.' > "$out/scope"
 ''

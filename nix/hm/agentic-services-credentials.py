@@ -96,6 +96,33 @@ def ensure(directory: Path, name: str, pattern: str, generate: Callable[[], str]
     return value
 
 
+def ensure_password_hash(directory: Path, name: str, password: str, service: str) -> None:
+    """The PBKDF2 hash of `password` kept in `name`: derived once when absent, else checked against `password`."""
+    published: list[bytes] = []
+
+    def generate() -> str:
+        encoded = password_hash(password)
+        published.append((encoded + "\n").encode("ascii"))
+        return encoded
+
+    encoded = ensure(directory, name, PBKDF2_PATTERN, generate)
+    # The hash this run derived from `password` and published matches it by construction; deriving it again would
+    # only repeat the deliberately expensive work. Any other file content, byte for byte (an existing hash, one
+    # published concurrently, or ours with another line ending), is checked.
+    if published:
+        with (directory / name).open("rb") as source:
+            stored = source.read(MAX_CREDENTIAL_FILE_BYTES + 1)
+        if secrets.compare_digest(stored, published[0]):
+            return
+    try:
+        rounds, salt, key = password_hash_parts(encoded)
+    except ValueError:
+        raise RuntimeError(f"invalid credential encoding: {name}") from None
+    derived = hashlib.pbkdf2_hmac("sha256", password.encode(), salt, rounds, dklen=PBKDF2_KEY_BYTES)
+    if not secrets.compare_digest(derived, key):
+        raise RuntimeError(f"operator password hash mismatch: {service}; refusing rotation")
+
+
 def provision_accounts_key(directory: Path, service: str) -> None:
     ensure(directory, f"{service}-accounts.key", ACCOUNTS_KEY_PATTERN, lambda: random_urlsafe(ACCOUNTS_KEY_BYTES))
 
@@ -131,14 +158,7 @@ def provision(directory: Path, haystack_agent_file: Path | None, manure_agent_fi
             if stored != digest:
                 raise RuntimeError(f"credential digest mismatch: {name}")
             if identity == "operator" and derive_operator_password:
-                encoded = ensure(directory, name + ".pbkdf2", PBKDF2_PATTERN, lambda: password_hash(token))
-                try:
-                    rounds, salt, key = password_hash_parts(encoded)
-                except ValueError:
-                    raise RuntimeError(f"invalid credential encoding: {name}.pbkdf2") from None
-                derived = hashlib.pbkdf2_hmac("sha256", token.encode(), salt, rounds, dklen=PBKDF2_KEY_BYTES)
-                if not secrets.compare_digest(derived, key):
-                    raise RuntimeError(f"operator password hash mismatch: {service}; refusing rotation")
+                ensure_password_hash(directory, name + ".pbkdf2", token, service)
     for name in ("redis-password", "searx-secret"):
         ensure(directory, name, r"[0-9a-f]{64}", lambda: secrets.token_hex(32))
 

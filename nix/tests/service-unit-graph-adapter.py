@@ -5,7 +5,7 @@ No HTTP/model endpoint is synthesized. Native app semantics have separate gates.
 """
 import hashlib,json,os,pathlib,signal,subprocess,sys,time,urllib.parse
 # Exactly the real server commands the actual NixOS/HM modules invoke (see each server's usage line).
-COMMANDS={'chronicle':('migrate','serve'),'haystack':('check-config','migrate','serve'),'manure':('check-config','migrate','--config')}
+COMMANDS={'chronicle':('migrate','serve'),'haystack':('check-config','migrate','serve'),'manure':('check-config','migrate','--config'),'blabber':('check-config','migrate','serve')}
 service,tag,mode,filename=sys.argv[1:]
 assert service in COMMANDS and mode in COMMANDS[service]
 raw=pathlib.Path(filename).read_bytes();config=json.loads(raw)

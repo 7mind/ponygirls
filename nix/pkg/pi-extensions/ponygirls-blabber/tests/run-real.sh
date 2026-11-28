@@ -2,8 +2,10 @@
 # The shared client contract suite (blabber/contract-suite) with the extension's HTTP client as the session client,
 # against a real blabber server: a throwaway instance made by blabber/scripts/pilot-server.sh in a temporary directory
 # (loopback, a free port; alice, bob and carol of type human, operator as administrator, ci of type agent), torn down
-# at the end. The server has bearer tokens only, so the suite registers the cases that need no browser session, no
-# controlled clock, no view of waiting pulls and no head setting. On demand, not part of the flake check:
+# at the end. The run signs nobody in, so the suite registers the cases that need no browser session, no controlled
+# clock, no view of waiting pulls and no head setting, search included (the configuration pilot-server.sh writes has the
+# indexing and retrieval blocks, lexical only); one case of the extension runs the tool's search action. On demand, not
+# part of the flake check:
 #   nix develop .#backend --command bash nix/pkg/pi-extensions/ponygirls-blabber/tests/run-real.sh
 # Fails on any failure, error or skip and on an empty run (scripts/junit-gate.py), and when a process of the
 # instance outlives the teardown. Prints paths, never a token.

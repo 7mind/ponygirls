@@ -59,6 +59,10 @@ let
       true
       false
     ];
+    blabber = [
+      true
+      false
+    ];
   };
   testCombo =
     flags:
@@ -71,6 +75,11 @@ let
         manure = {
           enable = lib.mkForce flags.manure;
           agentTokenFile = lib.mkForce (if flags.manure then "/run/secrets/manure" else null);
+        };
+        blabber = {
+          enable = flags.blabber;
+          package = pkgs.hello;
+          database = { jdbcUrl = "jdbc:postgresql://127.0.0.1:15434/blabber"; passwordFile = "/run/secrets/blabber-database"; readinessUnit = "ponygirls-database-blabber.service"; };
         };
       };
       names = builtins.attrNames c.systemd.user.services;
@@ -87,6 +96,12 @@ let
     assert lib.hasInfix ":8446" proxy == flags.manure;
     assert lib.hasInfix "--haystack-agent-file" setup == flags.haystack;
     assert lib.hasInfix "--manure-agent-file" setup == flags.manure;
+    assert builtins.elem "ivm-blabber" names == flags.blabber;
+    assert builtins.elem "ivm-blabber-migrate" names == flags.blabber;
+    assert lib.hasInfix ":8448" proxy == flags.blabber;
+    assert builtins.elem "ivm-blabber-setup" names == flags.blabber;
+    assert !(lib.hasInfix "blabber" setup);
+    assert (c.lib.ponygirls.agenticServices ? blabberConfig) == flags.blabber;
     assert lib.hasInfix "backups" setup == flags.haystack;
     assert lib.hasInfix "redis-password"
       c.systemd.user.services.ivm-crawl4ai-redis.Service.ExecStart.text;
