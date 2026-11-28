@@ -8,14 +8,16 @@
  * of its own (`settlesLive`, below). The profile declares raw HTTP access, search, the live socket, browsers and settled
  * sockets, so the suite registers every case that needs nothing else.
  *
- * Settled sockets. Each world has a barrier room of its own whose id sorts after every room a case names, and the account
- * of each socket a browser opens has an agent session there, attached before the socket opens. A socket that is open has
- * settled once the hint of a commit in the barrier room (an attach of that session with a new topic, a System message)
- * has arrived: the server sends what a socket owes in the order close, control frames, rooms, then pending rooms by room
- * id, and offers commits in their order, so a hint owed for any commit before the barrier comes before the barrier's
- * hint. The barrier's frames are the world's: the socket the case sees never returns them. A socket that has closed has
- * settled once the server has closed its TCP connection, which it does after releasing the socket (its report withdrawn,
- * its place freed).
+ * Settled sockets. Before the first socket of a world opens, every person account gets barrier rooms of its own (an
+ * agent session of the account attached in each; ids that sort after every room a case names), and one probe socket
+ * proves that the server has offered those attaches: it sees the hint of a room created after it opened. Each `settled`
+ * then commits in an unused barrier room of the socket's account (an attach with a new topic, a System message) and
+ * waits for that room's hint. Nothing else is ever committed in that room after the case's sockets opened, so its hint
+ * can only come from the offer of this commit; the server offers commits in their order and sends what a socket owes as
+ * close, control frames, rooms, then pending rooms by room id, so every hint owed for a commit before the barrier comes
+ * first. The barrier rooms' frames are the world's: the socket the case sees never returns them. A socket that has
+ * closed has settled once the server has closed its TCP connection, which it does after releasing the socket (its
+ * report withdrawn, its place freed).
  *
  * The server limits password sign-ins per client address (ten a minute). The loopback client stands where the
  * deployment's reverse proxy stands, which the server trusts for `X-Forwarded-For`: each world signs in as a client
@@ -69,30 +71,34 @@ const profile: WorldProfile = {
   browsers: true, limits: PRODUCTION_LIMITS,
 };
 
-/** The barrier room of a world and an account's agent session in it. */
-interface Barrier {
-  room: string;
-  /** Commits in the barrier room as the account's session (an attach with a new topic); the head after the commit. */
-  commit(): Promise<number>;
+/** An account's unused barrier rooms in a world, each used once. */
+interface Barriers {
+  /** Commits in the next unused barrier room as the account's session (an attach with a new topic): that room. */
+  commit(): Promise<string>;
 }
+/** How many times a socket of one account may settle in one world. */
+const BARRIER_ROOMS = 12;
 
 /** A browser's socket as the case sees it, with the world's barrier frames taken out (see "Settled sockets" above). */
 class BarrierSocket implements LiveClient {
   private readonly raw: RawLiveSocket;
   private readonly inner: LiveClient;
-  private readonly barrier: Barrier;
+  private readonly barriers: Barriers;
+  /** The prefix of the world's barrier rooms. */
+  private readonly prefix: string;
   /** Events that arrived while the world waited for a barrier, in order, for the case. */
   private readonly held: LiveEvent[] = [];
   private closed = false;
 
-  constructor(raw: RawLiveSocket, barrier: Barrier) {
+  constructor(raw: RawLiveSocket, barriers: Barriers, prefix: string) {
     this.raw = raw;
     this.inner = raw.connection;
-    this.barrier = barrier;
+    this.barriers = barriers;
+    this.prefix = prefix;
   }
 
   private ours(event: LiveEvent): boolean {
-    return event.kind === "frame" && event.frame.room === this.barrier.room;
+    return event.kind === "frame" && event.frame.room !== undefined && event.frame.room.startsWith(this.prefix);
   }
   private note(event: LiveEvent): LiveEvent {
     if (event.kind === "closed") this.closed = true;
@@ -129,7 +135,7 @@ class BarrierSocket implements LiveClient {
       await this.raw.finished;
       return;
     }
-    const head = await this.barrier.commit();
+    const room = await this.barriers.commit();
     for (;;) {
       const event = await this.inner.next();
       if (event.kind === "closed") {
@@ -139,7 +145,7 @@ class BarrierSocket implements LiveClient {
         return;
       }
       if (this.ours(event)) {
-        if (event.kind === "frame" && (event.frame.head ?? -1) >= head) return;
+        if (event.kind === "frame" && event.frame.room === room) return;
         continue;
       }
       this.held.push(event);
@@ -174,21 +180,44 @@ async function open(): Promise<ContractWorld> {
   const address = clientAddress();
   /** The sockets the world's browsers opened: its end ends them, as the server they belong to outlives the world. */
   const sockets: LiveClient[] = [];
-  const barrierRoom = `zzzz-${unique("barrier")}`;
-  /** Each account's barrier session, attached once, before the first socket of the account opens. */
-  const barriers = new Map<PersonAccount, Barrier>();
-  const barrierOf = async (account: PersonAccount): Promise<Barrier> => {
-    const known = barriers.get(account);
-    if (known !== undefined) return known;
-    const client = httpSessionClient({ origin, token: TOKEN[account], fetch: fetcher });
-    const key = `pi:${unique("barrier")}`;
-    await client.attach(attachRequest(barrierRoom, key, "barrier", Accept.Room, undefined), never);
-    const barrier: Barrier = {
-      room: barrierRoom,
-      commit: async () => (await client.attach(attachRequest(barrierRoom, key, "barrier", Accept.Room, unique("barrier")), never)).room.lastSeq,
-    };
-    barriers.set(account, barrier);
-    return barrier;
+  const prefix = `zzzz-${unique("barrier")}`;
+  /** Every person account's barrier rooms, prepared once, before the world's first socket opens (see "Settled sockets"). */
+  let prepared: Promise<ReadonlyMap<PersonAccount, Barriers>> | undefined;
+  const prepare = async (cookie: string, account: PersonAccount): Promise<ReadonlyMap<PersonAccount, Barriers>> => {
+    const accounts: PersonAccount[] = ["first", "second", "third", "administrator"];
+    const pools = new Map<PersonAccount, Barriers>();
+    for (const [index, each] of accounts.entries()) {
+      const client = httpSessionClient({ origin, token: TOKEN[each], fetch: fetcher });
+      const key = `pi:${unique("barrier")}`;
+      const rooms = Array.from({ length: BARRIER_ROOMS }, (_, n) => `${prefix}-${index}-${String(n).padStart(2, "0")}`);
+      for (const room of rooms) await client.attach(attachRequest(room, key, "barrier", Accept.Room, undefined), never);
+      let used = 0;
+      pools.set(each, {
+        commit: async () => {
+          const room = rooms[used++];
+          if (room === undefined) throw new Error(`more than ${BARRIER_ROOMS} settled sockets of one account in one world`);
+          await client.attach(attachRequest(room, key, "barrier", Accept.Room, unique("barrier")), never);
+          return room;
+        },
+      });
+    }
+    // The probe: a room created after it opened has its hint once every commit before that room was offered.
+    const answer = await requestLive(origin, "GET", LIVE_PATH, [["Origin", origin], ...upgradeHeaders(websocketKey()), ["Cookie", cookie]], null);
+    if (answer.kind === "refused") throw new Error(`the server refused the probe socket: ${answer.status}`);
+    const probe = answer.socket;
+    try {
+      const probed = `${prefix}-probe`;
+      await httpSessionClient({ origin, token: TOKEN[account], fetch: fetcher }).attach(attachRequest(probed, `pi:${unique("probe")}`, "probe", Accept.Room, undefined), never);
+      for (;;) {
+        const event = await probe.connection.next();
+        if (event.kind === "closed") throw new Error(`the probe socket closed with ${event.code}`);
+        if (event.frame.room === probed) break;
+      }
+    } finally {
+      probe.connection.close();
+      await probe.finished;
+    }
+    return pools;
   };
   return {
     token: (account) => httpSessionClient({ origin, token: TOKEN[account], fetch: fetcher }),
@@ -204,11 +233,13 @@ async function open(): Promise<ContractWorld> {
         },
         live: async (): Promise<LiveClient> => {
           const credentials: Array<[string, string]> = cookie === undefined ? [] : [["Cookie", cookie]];
-          const barrier = current === undefined ? undefined : await barrierOf(current);
+          if (cookie !== undefined && current !== undefined) prepared ??= prepare(cookie, current);
+          const pools = prepared === undefined ? undefined : await prepared;
+          const barriers = current === undefined ? undefined : pools?.get(current);
           const answer = await requestLive(origin, "GET", LIVE_PATH, [["Origin", origin], ...upgradeHeaders(websocketKey()), ...credentials], null);
           if (answer.kind === "refused") throw new Error(`the server refused a browser's live socket: ${answer.status}`);
           sockets.push(answer.socket.connection);
-          return barrier === undefined ? answer.socket.connection : new BarrierSocket(answer.socket, barrier);
+          return barriers === undefined ? answer.socket.connection : new BarrierSocket(answer.socket, barriers, prefix);
         },
         changeAccount: async (): Promise<void> => {
           throw new Error("the real server's accounts change through its configuration; no case of this profile asks for it");

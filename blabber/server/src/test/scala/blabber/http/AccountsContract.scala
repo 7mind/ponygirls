@@ -4,7 +4,10 @@ import blabber.api
 import blabber.auth.{ChatIdentityHistory, DeclaredIds, SqlStanding}
 import blabber.domain.{Caller, LiveLimits}
 import blabber.storage.{ChatStore, MemoryChatStore}
-import blabber.support.{ChatSuite, Fixtures, HookedStore, PostgresAdapter}
+import blabber.support.{ChatSuite, Fixtures, HookedStore, PostgresAdapter, RawFrame, RawWebSocket}
+import com.comcast.ip4s.{Host, Port}
+import fs2.io.net.Network
+import org.http4s.ember.server.EmberServerBuilder
 import cats.effect.{IO, Resource}
 import cats.syntax.all.*
 import io.circe.Json
@@ -47,7 +50,8 @@ object PostgresAccountsWorld extends AccountsWorld {
   val label = "postgres"
   /** Every row of the shared account tables, as text. */
   private def rows(database: JdbcDatabase): IO[String] = database.transaction { c =>
-    Vector("ponygirls_account_users", "ponygirls_account_sessions", "ponygirls_account_tokens", "ponygirls_indexing_preferences", "ponygirls_imperative_users")
+    Vector("ponygirls_account_users", "ponygirls_account_sessions", "ponygirls_account_tokens", "ponygirls_indexing_preferences", "ponygirls_imperative_users",
+      "ponygirls_imperative_enrollments")
       .map(table => Using.resource(c.prepareStatement(s"SELECT coalesce(string_agg(t::text, '|' ORDER BY t::text), '') FROM $table t")) { statement =>
         Using.resource(statement.executeQuery())(result => { result.next(); table + ":" + result.getString(1) })
       }).mkString("\n")
@@ -95,8 +99,16 @@ abstract class AccountsContract(world: AccountsWorld) extends ChatSuite {
   private final case class Route(name: String, method: Method, path: String, body: Option[String], served: Served, plane: Boolean = false)
   private def post[A](name: String, codec: baboon.runtime.shared.BaboonJsonCodec[A], value: A, served: Served): Route =
     Route(name, Method.POST, "/api/v1/" + name.takeWhile(_ != ' '), Some(Wire.encode(codec, value).noSpaces), served)
+  private def plane(name: String, method: Method, path: String, body: Option[String]): Route =
+    Route(name, method, "/api/account/v1" + path, body, Served.BrowserSession, plane = true)
   private val Main = "r-main"
   private val Live = "live upgrade"
+  private val Override = "account indexing override"
+  private val AdminIndexing = "account indexing users"
+  private val TokenRevoke = "account token revoke"
+  private val Logout = "account logout"
+  /** The imperative routes, with the master switch off as configured: present in the protocol, `not-found` here. */
+  private val Imperative = Set("account imperative profile", "account imperative users", "account imperative invitation")
   /** In the order they are sent to each caller: a person joins before it says, marks and leaves. */
   private def table(tag: String): Vector[Route] = Vector(
     Route("whoami", Method.GET, "/api/v1/whoami", None, Served.Either),
@@ -116,18 +128,30 @@ abstract class AccountsContract(world: AccountsWorld) extends ChatSuite {
     post("read-mark", api.MarkReadRequest.codecJson, api.MarkReadRequest(Main, 1), Served.BrowserSession),
     post("leave", api.LeaveRequest.codecJson, api.LeaveRequest(Main), Served.BrowserSession),
     post("archive", api.ArchiveRequest.codecJson, api.ArchiveRequest("r-archive", false), Served.BrowserSession),
-    Route("account read", Method.GET, "/api/account/v1", None, Served.BrowserSession, plane = true),
-    Route("account indexing read", Method.GET, "/api/account/v1/indexing", None, Served.BrowserSession, plane = true),
-    Route("account token issue", Method.POST, "/api/account/v1/tokens", Some("""{"name":"table","scopes":["api"]}"""), Served.BrowserSession, plane = true),
-    Route("account indexing choice", Method.POST, "/api/account/v1/indexing", Some("""{"choice":"disabled"}"""), Served.BrowserSession, plane = true))
+    plane("account read", Method.GET, "", None),
+    plane("account indexing read", Method.GET, "/indexing", None),
+    plane("account token issue", Method.POST, "/tokens", Some("""{"name":"table","scopes":["api"]}""")),
+    plane("account indexing choice", Method.POST, "/indexing", Some("""{"choice":"disabled"}""")),
+    plane(AdminIndexing, Method.GET, "/admin/indexing", None),
+    plane(Override, Method.POST, "/admin/indexing", Some(Json.obj("userId" -> Json.fromString("bob"), "override" -> Json.fromString("disabled"),
+      "currentPassword" -> Json.fromString(Accounts.password("root"))).noSpaces)),
+    plane("account imperative profile", Method.GET, "/profile", None),
+    plane("account imperative users", Method.GET, "/admin/users", None),
+    plane("account imperative invitation", Method.POST, "/admin/enrollments", Some("{}")))
+  /** The routes that end or change the caller's own credentials, sent to each kind of caller with sessions of its own:
+    * the revocation of a token of Alice's (`token`), then the sign-out. */
+  private def lifetime(token: String): Vector[Route] = Vector(
+    plane(TokenRevoke, Method.POST, s"/tokens/$token/revoke", Some("{}")),
+    plane(Logout, Method.POST, "/logout", Some("{}")))
 
-  /** What a route answers a caller: a refusal (its status, code and reason), a request served, or a live socket opened
-    * (for a browser session; without a credential it is closed with 4401 at once, which `LiveSuite` reads over a socket,
-    * with the cookie the 101 renews). */
+  /** What a route answers a caller: a refusal (its status, code and reason), a request served, a live socket opened
+    * (for a browser session: it answers a ping and closes with 1000 after the client's close; its 101 renews the
+    * cookie), or a live socket of a request without a valid credential (switched, closed at once with 4401, no cookie). */
   private enum Expect {
     case Refused(status: Int, code: String, reason: Option[String])
     case Answered
     case Opened
+    case SignedOut
   }
   import Expect.*
   private val Unauthorized = Refused(401, "unauthorized", None)
@@ -136,8 +160,9 @@ abstract class AccountsContract(world: AccountsWorld) extends ChatSuite {
   private val Invalid = Refused(400, "invalid", None)
   private val Mismatch = Refused(409, "conflict", Some("actor-mismatch"))
 
-  /** A kind of caller: how it presents itself, and what each route answers it. */
-  private final case class Kind(label: String, present: Request[IO] => Request[IO], answer: Route => Expect)
+  /** A kind of caller: how it presents itself, and what each route answers it. `browserTransport`: it carries the
+    * service's `Origin` to the service's `Host` (the account plane's envelope, which the plane checks first). */
+  private final case class Kind(label: String, present: Request[IO] => Request[IO], answer: Route => Expect, browserTransport: Boolean)
   private def header(name: String, value: String): Request[IO] => Request[IO] = _.putHeaders(Header.Raw(CIString(name), value))
   private def bearer(token: String): Request[IO] => Request[IO] = header("Authorization", "Bearer " + token)
   /** A browser's request: its cookie, its `Origin` (none: the request carries none) and its tab's actor. */
@@ -147,10 +172,13 @@ abstract class AccountsContract(world: AccountsWorld) extends ChatSuite {
   /** A caller without a browser's `Origin` on the account plane: the plane wants the same-origin proof before it looks at
     * any credential (`OriginPolicy.accountTransport`), so it refuses with `forbidden`. */
   private def planeWithoutOrigin(route: Route)(otherwise: Expect): Expect = if (route.plane) Forbidden else otherwise
+  /** The imperative routes with the switch off: after the plane's envelope, `not-found` whoever asks. */
+  private def imperativeOff(browserTransport: Boolean)(otherwise: Route => Expect)(route: Route): Expect =
+    if (Imperative(route.name)) { if (browserTransport) NotFound else Forbidden } else otherwise(route)
   /** Without a valid credential: the live route opens and closes with 4401, every other route refuses; `origin`: the
     * request carries the browser's Origin (else the account plane refuses it first). */
   private def nobody(origin: Boolean)(route: Route): Expect =
-    if (route.name == Live) Opened else if (origin) Unauthorized else planeWithoutOrigin(route)(Unauthorized)
+    if (route.name == Live) SignedOut else if (origin) Unauthorized else planeWithoutOrigin(route)(Unauthorized)
   /** A bearer token of an enabled account (without an Origin, as an agent's client sends it). The live route is a browser's. */
   private def asToken(route: Route): Expect =
     planeWithoutOrigin(route)(if (route.served == Served.BrowserSession) Forbidden else Answered)
@@ -161,20 +189,23 @@ abstract class AccountsContract(world: AccountsWorld) extends ChatSuite {
     case "detach by session key" | "history" | "roster" | "search" => NotFound
     case _ => asToken(route)
   }
-  /** A person's browser session; an administrator's. Under the example's policy a person cannot choose its indexing. */
+  /** A person's browser session; an administrator's. Under the example's policy a person cannot choose its indexing, and
+    * the administrators' indexing routes are an administrator's. A person revokes its own token; an administrator's
+    * session finds no token of that id among its own. */
   private def asPerson(route: Route): Expect = route.name match {
     case Live => Opened
-    case "account indexing choice" | "archive" | "detach by session key" => Forbidden
+    case "account indexing choice" | "archive" | "detach by session key" | AdminIndexing | Override => Forbidden
     case _ => if (route.served == Served.Bearer) Forbidden else Answered
   }
   private def asAdministrator(route: Route): Expect = route.name match {
-    case "archive" => Answered
+    case "archive" | AdminIndexing | Override => Answered
+    case TokenRevoke => NotFound
     case _ => asPerson(route)
   }
   /** The actor rule follows the kind of credential: a bearer route refuses the browser first; `whoami`, the socket and
     * the plane's reads need no actor. */
   private def actorRule(route: Route, refusal: Expect): Expect = route.name match {
-    case "whoami" | Live | "account read" | "account indexing read" => asPerson(route)
+    case "whoami" | Live | "account read" | "account indexing read" | AdminIndexing => asPerson(route)
     case _ if route.served == Served.Bearer => Forbidden
     // The account protocol's refusal of another owner's actor is its conflict, which carries no reason.
     case _ if route.plane => refusal match {
@@ -190,6 +221,43 @@ abstract class AccountsContract(world: AccountsWorld) extends ChatSuite {
   private def withoutOrigin(route: Route): Expect =
     if (route.method == Method.POST || route.plane || route.name == Live) Forbidden else asPerson(route)
 
+  /** The credentials the kinds of caller present: Alice's, Root's and Bob's sessions, an ended session of Alice's and a
+    * revoked token of hers. */
+  private final case class Presented(alice: Session, root: Session, bob: Session, ended: Session, revokedSecret: String)
+  private def presented(routes: Routes): IO[Presented] = for {
+    alice <- routes.signIn("alice")
+    root <- routes.signIn("root")
+    bob <- routes.signIn("bob")
+    ended <- routes.signIn("alice")
+    _ <- routes.signOut(ended).map(ok("sign-out"))
+    (revokedId, revokedSecret) <- issue(routes, alice)
+    _ <- revoke(routes, alice, revokedId)
+  } yield Presented(alice, root, bob, ended, revokedSecret)
+  private def kinds(p: Presented): Vector[Kind] = {
+    val lower = (token: String) => header("Authorization", "bearer " + token)
+    def kind(label: String, present: Request[IO] => Request[IO], answer: Route => Expect, browserTransport: Boolean): Kind =
+      Kind(label, present, imperativeOff(browserTransport)(answer), browserTransport)
+    Vector(
+      kind("no credential", identity, nobody(origin = false), false),
+      kind("an unknown token", bearer(Accounts.Unknown), nobody(origin = false), false),
+      kind("a bearer token", bearer(Accounts.Alice), asToken, false),
+      kind("a bearer token, the scheme in lower case (R49)", lower(Accounts.Alice), asToken, false),
+      kind("an administrator's bearer token", bearer(Accounts.Root), asAdministratorToken, false),
+      kind("a person's browser session", browser(p.alice, Some(Accounts.Origin), Some(p.alice.actor)), asPerson, true),
+      kind("an administrator's browser session", browser(p.root, Some(Accounts.Origin), Some(p.root.actor)), asAdministrator, true),
+      kind("an ended browser session", browser(p.ended, Some(Accounts.Origin), Some(p.ended.actor)), nobody(origin = true), true),
+      kind("a revoked token", bearer(p.revokedSecret), nobody(origin = false), false),
+      kind("a disabled account's token", bearer(Accounts.Mallory), nobody(origin = false), false),
+      // The plane refuses two credentials before it looks its route up: the imperative routes too are `unauthorized`.
+      Kind("a token and a session at once (R50)", bearer(Accounts.Alice) andThen browser(p.alice, Some(Accounts.Origin), Some(p.alice.actor)), nobody(origin = true), true),
+      kind("a token to another host", bearer(Accounts.Alice) andThen header("Host", "other.test"), transport, false),
+      kind("a session to another host", browser(p.alice, Some(Accounts.Origin), Some(p.alice.actor)) andThen header("Host", "other.test"), transport, false),
+      kind("a session from another origin", browser(p.alice, Some("http://evil.test"), Some(p.alice.actor)), transport, false),
+      kind("a session's request without an origin", browser(p.alice, None, Some(p.alice.actor)), withoutOrigin, false),
+      kind("a session without its actor", browser(p.alice, Some(Accounts.Origin), None), actorRule(_, Invalid), true),
+      kind("a session with another account's actor", browser(p.alice, Some(Accounts.Origin), Some(p.bob.actor)), actorRule(_, Mismatch), true))
+  }
+
   /** A reader of every message of every room. */
   private val Everything = blabber.domain.Reader("root", anyRoom = true, othersDirect = true)
   /** Everything a request could change: every room with its every participant as stored (state, activity, acknowledgement
@@ -200,78 +268,102 @@ abstract class AccountsContract(world: AccountsWorld) extends ChatSuite {
         .mkString("\n")
     }.flatMap(chat => f.accountRows.map(chat + "\n" + _))
 
-  check("every route, the live upgrade and the account plane against every kind of caller: the status, code and reason; a refusal writes nothing") { f =>
+  /** One cell: `route` sent as `kind` presents it, with the state before and after (a live socket driven to its end
+    * first); the expectation, what was got, and whether the state is unchanged. */
+  private final case class Cell(kind: String, route: String, expected: Expect, got: Either[String, Expect], reply: Option[Reply], unchanged: Boolean)
+  private def cell(f: AccountsFixture, port: Int, kind: Kind, route: Route): IO[Cell] = {
     val routes = f.routes
+    val request = route.name match {
+      case Live => kind.present(routes.liveRequest)
+      case _ if route.plane =>
+        val base = org.http4s.Request[IO](route.method, org.http4s.Uri.unsafeFromString(route.path)).putHeaders(Header.Raw(CIString("Host"), Accounts.Host))
+        kind.present(route.body.fold(base)(text => base.withEntity(text).putHeaders(Header.Raw(CIString("Content-Type"), "application/json"))))
+      case _ => kind.present(routes.request(route.method, route.path, None, route.body))
+    }
+    def refusal(reply: Reply): Expect =
+      if (reply.status == 200) Answered
+      else Refused(reply.status, reply.code.getOrElse("(no code)"),
+        io.circe.parser.parse(reply.body).toOption.flatMap(_.hcursor.get[Option[String]]("reason").toOption.flatten))
+    for {
+      // Nothing committed earlier is still to be offered to a socket this cell opens.
+      _ <- routes.world.commits.whenSettled
+      before <- snapshot(f)
+      got <- if (route.name == Live) live(port, request) else routes.send(request).map(reply => (Right(refusal(reply)), Some(reply)))
+      after <- snapshot(f)
+    } yield Cell(kind.label, route.name, kind.answer(route), got._1, got._2, before == after)
+  }
+  /** The live route over the listener, as a browser drives a socket: a ping, and once the server sent its first frame
+    * the client's close unless that frame was a close; then the server's end of the connection (the socket released).
+    * The frames the server sent, each as its kind (a text frame's `kind`) or its close code, and whether the 101 set the
+    * cookie. */
+  private def live(port: Int, request: Request[IO]): IO[(Either[String, Expect], Option[Reply])] = {
+    val host = request.headers.get(CIString("Host")).map(_.head.value).getOrElse(Accounts.Host)
+    val headers = request.headers.headers.filter(_.name != CIString("Host")).map(h => h.name.toString -> h.value).toVector
+    val key = request.headers.get(CIString("Sec-WebSocket-Key")).map(_.head.value).getOrElse(fail("no Sec-WebSocket-Key"))
+    def shown(frame: RawFrame): String =
+      if (frame.opcode == RawFrame.Close) frame.closeCode.toString
+      else if (frame.opcode == RawFrame.Text) io.circe.parser.parse(frame.text).toOption.flatMap(_.hcursor.get[String]("kind").toOption).getOrElse("text")
+      else s"opcode ${frame.opcode}"
+    val closing = Array[Byte](0x03, 0xe8.toByte)
+    RawWebSocket.open(port, host, "/api/v1/live", key, headers).flatMap {
+      case Left(refused) => IO.pure((Right(refused.code.fold[Expect](Refused(refused.status, "(no code)", None))((code, reason) => Refused(refused.status, code, reason))), None))
+      case Right(socket) =>
+        val exchange = for {
+          _ <- socket.text("""{"kind":"ping","nonce":"n","clientTs":1,"serverTs":null,"room":null,"head":null}""")
+          first <- socket.frame
+          second <- if (first.opcode == RawFrame.Close) IO.pure(Vector.empty) else socket.send(RawFrame.Close, closing, fin = true) *> socket.frame.map(Vector(_))
+          // The client answers a close it did not start; then the server ends the connection.
+          _ <- IO.whenA(first.opcode == RawFrame.Close)(socket.send(RawFrame.Close, first.payload.take(2), fin = true))
+          ended <- socket.ended
+        } yield ((first +: second).map(shown), ended)
+        exchange.guarantee(socket.close).map { case (frames, ended) =>
+          val got = (frames, socket.renewed, ended) match {
+            case (Vector("pong", "1000"), true, true) => Right(Opened)
+            case (Vector("4401"), false, true) => Right(SignedOut)
+            case (other, renewed, end) => Left(s"switched: ${other.mkString(",")}${if (renewed) ", renewed" else ""}${if (end) "" else ", not ended"}")
+          }
+          (got, None)
+        }
+    }
+  }
+  /** Every cell that is not as expected, or a refusal or a socket that wrote; only labels, statuses, codes and kinds. */
+  private def wrong(cells: Vector[Cell]): Vector[String] = cells.collect {
+    case Cell(kind, route, expected, got, _, unchanged) if got != Right(expected) || (expected != Answered && !unchanged) =>
+      s"$kind, $route: expected $expected, got ${got.fold(identity, _.toString)}${if (!unchanged) " (and it wrote)" else ""}"
+  }
+
+  check("every route, the live upgrade and the account plane against every kind of caller: the status, code and reason, the socket's close code and cookie; a refusal and a socket write nothing") { f =>
+    val routes = f.routes
+    EmberServerBuilder.default[IO](using IO.asyncForIO, routes.connections.network(Network[IO])).withHost(Host.fromString("127.0.0.1").get)
+      .withPort(Port.fromInt(0).get).withShutdownTimeout(1.second).withHttpWebSocketApp(routes.http.app).build.use { server =>
+    val port = server.addressIp4s.port.value
     for {
       // The rooms the table's requests address, with what each served request needs.
       _ <- List(routes.attach(Accounts.Alice, "pi:a1", "api", room = Main), routes.attach(Accounts.Alice, "pi:a2", "spare", room = Main),
         routes.attach(Accounts.Alice, "pi:a3", "three", room = "r-detach"), routes.attach(Accounts.Alice, "pi:a4", "four", room = "r-archive"),
         routes.post(Accounts.Alice, "pi:a1", "kestrel notes", room = Main)).traverse_(_.map(ok("setup")))
-      alice <- routes.session("alice")
-      root <- routes.session("root")
-      ended <- routes.signIn("alice")
-      _ <- routes.signOut(ended).map(ok("sign-out"))
-      (revokedId, revokedSecret) <- issue(routes, alice)
-      _ <- revoke(routes, alice, revokedId)
-      bob <- routes.session("bob")
+      p <- presented(routes)
       _ = routes.clock.advance(1.minute)
-      lower = (token: String) => header("Authorization", "bearer " + token)
-      kinds = Vector(
-        Kind("no credential", identity, nobody(origin = false)),
-        Kind("an unknown token", bearer(Accounts.Unknown), nobody(origin = false)),
-        Kind("a bearer token", bearer(Accounts.Alice), asToken),
-        Kind("a bearer token, the scheme in lower case (R49)", lower(Accounts.Alice), asToken),
-        Kind("an administrator's bearer token", bearer(Accounts.Root), asAdministratorToken),
-        Kind("a person's browser session", browser(alice, Some(Accounts.Origin), Some(alice.actor)), asPerson),
-        Kind("an administrator's browser session", browser(root, Some(Accounts.Origin), Some(root.actor)), asAdministrator),
-        Kind("an ended browser session", browser(ended, Some(Accounts.Origin), Some(ended.actor)), nobody(origin = true)),
-        Kind("a revoked token", bearer(revokedSecret), nobody(origin = false)),
-        Kind("a disabled account's token", bearer(Accounts.Mallory), nobody(origin = false)),
-        Kind("a token and a session at once (R50)", bearer(Accounts.Alice) andThen browser(alice, Some(Accounts.Origin), Some(alice.actor)), nobody(origin = true)),
-        Kind("a token to another host", bearer(Accounts.Alice) andThen header("Host", "other.test"), transport),
-        Kind("a session to another host", browser(alice, Some(Accounts.Origin), Some(alice.actor)) andThen header("Host", "other.test"), transport),
-        Kind("a session from another origin", browser(alice, Some("http://evil.test"), Some(alice.actor)), transport),
-        Kind("a session's request without an origin", browser(alice, None, Some(alice.actor)), withoutOrigin),
-        Kind("a session without its actor", browser(alice, Some(Accounts.Origin), None), actorRule(_, Invalid)),
-        Kind("a session with another account's actor", browser(alice, Some(Accounts.Origin), Some(bob.actor)), actorRule(_, Mismatch)))
-      rows <- kinds.flatTraverse { kind =>
-        table(kind.label.filter(_.isLetter).take(24)).traverse { route =>
-          val request = route.name match {
-            case Live => kind.present(routes.liveRequest)
-            case _ if route.plane =>
-              val base = org.http4s.Request[IO](route.method, org.http4s.Uri.unsafeFromString(route.path)).putHeaders(Header.Raw(CIString("Host"), Accounts.Host))
-              kind.present(route.body.fold(base)(text => base.withEntity(text).putHeaders(Header.Raw(CIString("Content-Type"), "application/json"))))
-            case _ => kind.present(routes.request(route.method, route.path, None, route.body))
-          }
-          for {
-            before <- snapshot(f)
-            answer <- if (route.name == Live) routes.upgrade(request) else routes.send(request).map(Left(_))
-            after <- snapshot(f)
-          } yield (kind.label, route.name, kind.answer(route), answer, before == after)
+      cells <- kinds(p).flatTraverse(kind => table(kind.label.filter(_.isLetter).take(24)).traverse(cell(f, port, kind, _)))
+      _ = assertEquals(cells.size, 17 * 26)
+      // The routes that end credentials, to each kind with credentials of its own, presented afresh (the sign-in guard's
+      // window passes first): a token of Alice's to revoke, then the sign-out.
+      ended <- kinds(p).indices.toVector.flatTraverse { i =>
+        IO(routes.clock.advance(1.minute)) *> presented(routes).flatMap { fresh =>
+          issue(routes, fresh.alice).flatMap { (token, _) => lifetime(token).traverse(cell(f, port, kinds(fresh)(i), _)) }
         }
       }
-      _ = assertEquals(rows.size, 17 * 21)
-      failures = rows.collect { case (kind, route, expected, answer, unchanged) if {
-          val got = answer match {
-            case Right(()) => Opened
-            case Left(reply) if reply.status == 200 => Answered
-            case Left(reply) =>
-              val reason = io.circe.parser.parse(reply.body).toOption.flatMap(_.hcursor.get[Option[String]]("reason").toOption.flatten)
-              Refused(reply.status, reply.code.getOrElse("(no code)"), reason)
-          }
-          got != expected || (expected.isInstanceOf[Refused] && !unchanged)
-        } =>
-        val got = answer.fold(reply => s"${reply.status} ${reply.code}", _ => "opened")
-        s"$kind, $route: expected $expected, got $got${if (!unchanged) " (and it wrote)" else ""}"
-      }
-      _ = assert(failures.isEmpty, failures.mkString("\n"))
+      _ = assertEquals(ended.size, 17 * 2)
+      all = cells ++ ended
+      _ = assert(wrong(all).isEmpty, wrong(all).mkString("\n"))
       // A refusal of /api/v1 is Blabber's Failure (with a reason only for another account's actor), of the plane the
-      // shared protocol's error; every 429 and 503 carries Retry-After (R51).
-      _ = rows.collect { case (kind, route, Refused(_, _, _), Left(reply), _) => (kind, route, reply) }.foreach { (kind, route, reply) =>
+      // shared protocol's error.
+      _ = all.collect { case Cell(kind, route, Refused(_, _, _), _, Some(reply), _) => (kind, route, reply) }.foreach { (kind, route, reply) =>
         val members = reply.json.asObject.map(_.keys.toSet)
         assert(members == Some(if (route.startsWith("account")) Set("error") else Set("code", "message", "reason")), s"$kind, $route: the body's members")
       }
     } yield ()
+    }
   }
 
   check("two credentials pass the transport rule first: to another host or from another origin they are forbidden, on the live route as on any other; otherwise signed out") { f =>
@@ -408,7 +500,7 @@ abstract class AccountsContract(world: AccountsWorld) extends ChatSuite {
       _ = assertEquals(tried.distinct, Vector(401))
       _ = routes.clock.advance(20.seconds)
       limited <- routes.login("alice", Accounts.password("alice")).map(_._1)
-      _ = assertEquals((limited.status, limited.header("Retry-After"), limited.code), (429, Some("40"), Some("rate-limited")))
+      _ = assertEquals((limited.status, limited.header("Retry-After").contains("40"), limited.code), (429, true, Some("rate-limited")))
       _ = routes.clock.advance(40.seconds)
       (admitted, cookie) <- routes.login("alice", Accounts.password("alice"))
       _ = assertEquals((admitted.status, cookie.nonEmpty), (200, true))

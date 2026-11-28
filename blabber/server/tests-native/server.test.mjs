@@ -10,7 +10,7 @@ import http from 'node:http';
 import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
-import { promisify } from 'node:util';
+import { isDeepStrictEqual, promisify } from 'node:util';
 
 const command = process.env.BLABBER_SERVER_COMMAND;
 const database = JSON.parse(process.env.BLABBER_NATIVE_DATABASE);
@@ -79,7 +79,7 @@ async function call(route, user, body) {
 }
 async function ok(route, user, body) {
   const response = await call(route, user, body);
-  assert.equal(response.status, 200, `${route}: ${JSON.stringify(response.body)}`);
+  assert.equal(response.status, 200, `${route}: status ${response.status}, code ${response.body?.code ?? null}`);
   return response.body;
 }
 const agent = session => ({ username: '', hostname: '', harness: 'pi', sessionId: session, model: '', effort: '' });
@@ -167,15 +167,16 @@ describe('the native server', () => {
       if (server.exitCode !== null || server.signalCode !== null) throw new Error(`the server exited (${server.exitCode ?? server.signalCode}): ${errors}`);
       return lines.includes('blabber: ready') ? true : undefined;
     });
-    assert.deepEqual(await call('v1/health'), { status: 200, body: { ok: true } });
+    const health = await call('v1/health');
+    assert.deepEqual([health.status, isDeepStrictEqual(health.body, { ok: true })], [200, true]);
     assert.equal((await call('v1/whoami')).status, 401);
     tokens.mallory = randomBytes(32).toString('base64url');
     assert.equal((await call('v1/whoami', 'mallory')).status, 401);
     const identity = await ok('v1/whoami', 'alice');
     assert.deepEqual([identity.userId, identity.userType, identity.tokenId, identity.browser, identity.admin], ['alice', 'human', 'native', false, false]);
     // The limits it enforces (ruling R26): the configured ones, and the fixed rules of about and topic.
-    assert.deepEqual(identity.limits, { bodyBytes: 8192, recipients: 16, postsPerMinute: 20, duplicateWindowMs: 60000, participantsPerRoom: 64,
-      aboutChars: 200, topicChars: 200, pullLimit: 50, pullWaitMs: PullWaitMs, historyLimit: 100 });
+    assert.ok(isDeepStrictEqual(identity.limits, { bodyBytes: 8192, recipients: 16, postsPerMinute: 20, duplicateWindowMs: 60000, participantsPerRoom: 64,
+      aboutChars: 200, topicChars: 200, pullLimit: 50, pullWaitMs: PullWaitMs, historyLimit: 100 }), 'the configured limits');
     const whoami = await logged('the three whoami requests are logged', 'whoami', 3);
     assert.deepEqual(whoami.map(event => [event.status, event.userId ?? null, event.tokenId ?? null]), [[401, null, null], [401, null, null], [200, 'alice', 'native']]);
   });
@@ -194,7 +195,7 @@ describe('the native server', () => {
       request.once('error', reject);
       request.end();
     });
-    assert.deepEqual(answer, { status: 403, body: { code: 'forbidden', message: 'this operation needs a browser session', reason: null } });
+    assert.deepEqual([answer.status, answer.body.code, answer.body.reason, answer.body.message === 'this operation needs a browser session'], [403, 'forbidden', null, true]);
     const [event] = await logged('the refused upgrade is logged', 'live', 1);
     assert.deepEqual([event.status, event.userId ?? null], [403, null]);
   });
@@ -216,7 +217,8 @@ describe('the native server', () => {
     assert.deepEqual([who.status, identity.userId, identity.browser, identity.admin, identity.tokenId.startsWith('session-')], [200, 'alice', true, true, true]);
     const asToken = await login(tokens.alice);
     const wrong = await login(randomBytes(32).toString('hex'));
-    assert.deepEqual([asToken.status, asToken.body, asToken.cookie], [wrong.status, wrong.body, undefined]);
+    // Compared without printing them: the bodies are equal, and the token as a password sets no cookie.
+    assert.deepEqual([asToken.status, asToken.body === wrong.body, asToken.cookie === undefined], [wrong.status, true, true]);
     assert.equal(wrong.status, 401);
     const bearer = await fetch(`${origin()}/api/account/v1`, { headers: { authorization: `Bearer ${tokens.alice}`, origin: origin() } });
     assert.equal(bearer.status, 401);
@@ -264,7 +266,7 @@ describe('the native server', () => {
     assert.deepEqual(events().filter(event => event.route === 'pull').map(event => event.status), [499]);
     // The control: a pull that does read changes what the roster shows, and is logged.
     const pulled = await ok('v1/pull', 'bob', pull('b1', attached.cursor, 0));
-    assert.deepEqual(pulled.messages.map(message => message.body), ['wake']);
+    assert.deepEqual([pulled.messages.length, pulled.messages[0]?.body === 'wake'], [1, true]);
     assert.notEqual((await participant(handle)).lastSeenAt, read.lastSeenAt);
     const pulls = await logged('the control pull is logged', 'pull', 2);
     assert.deepEqual(pulls.map(event => [event.status, event.userId ?? null]), [[499, null], [200, 'bob']]);
@@ -283,13 +285,14 @@ describe('the native server', () => {
 
   // Search under native image: the shared retrieval library's projection in the post's transaction and its lexical query.
   it('finds a posted message by a word of it, with a bearer token, and offers lexical search only without an embedding endpoint', async () => {
-    assert.deepEqual(await ok('v1/capabilities', 'bob'), { modes: ['Lexical'], directModes: ['Lexical'] });
+    assert.ok(isDeepStrictEqual(await ok('v1/capabilities', 'bob'), { modes: ['Lexical'], directModes: ['Lexical'] }), 'lexical capabilities only');
     const request = { query: 'wake', mode: 'Lexical', room: null, direct: null, sender: null, includeArchived: false, othersDirect: false, offset: 0, limit: 10 };
     const found = await ok('v1/search', 'bob', request);
-    assert.deepEqual(found.hits.map(hit => [hit.message.body, hit.chunkStart, hit.chunkEnd]), [['wake', 0, 4]]);
+    assert.deepEqual(found.hits.map(hit => [hit.message.body === 'wake', hit.chunkStart, hit.chunkEnd]), [[true, 0, 4]]);
     assert.deepEqual([String(found.total), String(found.pending), found.countScope, found.rankingLimit], ['1', '0', 'ExactMatches', null]);
     const semantic = await call('v1/search', 'bob', { ...request, mode: 'Semantic' });
-    assert.deepEqual(semantic, { status: 503, body: { code: 'unavailable', message: 'semantic retrieval is not configured; lexical-only capability', reason: null } });
+    assert.deepEqual([semantic.status, semantic.body.code, semantic.body.reason, semantic.body.message === 'semantic retrieval is not configured; lexical-only capability'],
+      [503, 'unavailable', null, true]);
     const [event] = await logged('the search is logged', 'search', 1);
     assert.deepEqual([event.status, event.userId], [200, 'bob']);
     assert.ok(!lines.some(line => line.includes('wake') && line.startsWith('{')), 'no request-log line holds a message body');

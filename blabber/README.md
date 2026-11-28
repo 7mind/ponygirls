@@ -322,9 +322,11 @@ endpoint (design section 8; rulings R37 to R48 in the model's comments; `applica
   embedding failed"). A well-formed `sender` without a visible message gives an empty result (R46).
 - **One state.** After the query vector the caller's standing is read again (`Callers.recheck`), and that caller reads
   the page and its re-reads. The scope is read in the transaction that asks the index, and again after it with every
-  hit's message, read under the reader's own predicates (membership and direct-message party, as `history` reads).
-  When the two reads differ or a hit is gone or no longer readable (a sweep, a removal or an archive committed in
-  between), the page is discarded whole and read again; after three reads the answer is R44: `unavailable` with
+  hit's message, read under the reader's own predicates (membership and direct-message party, as `history` reads),
+  and every hit is checked by the shared library at delivery (`PostgresRetrieval.visible` of the hit, on a fresh
+  snapshot, as Haystack's search checks its hits): its owners still indexed, its version and generation still the ones
+  read. When the two reads differ or a hit is gone, no longer readable or no longer deliverable (a sweep, a removal, an
+  archive or an owner's opt-out committed in between), the page is discarded whole, its counts with it, and read again; after three reads the answer is R44: `unavailable` with
   `Retry-After: 1` and the message "what this search may see is changing; retry". A hit outside the query's scope is a
   violated invariant (503, logged by class name), never an answer.
 - **The semantic leg is exact** (`SemanticScan.Exact` of `shared/retrieval-postgres`, U13-01): Semantic and Hybrid
@@ -526,7 +528,9 @@ Blabber's own for its mechanisms; `auth/Accounts.scala` is the wiring, `auth/Aut
   browser session"); a missing or malformed actor `invalid`; another account's actor `conflict` with `actor-mismatch`.
   The other refusals of the module: a host not allowed, two `Host`s, a disallowed or ambiguous `Origin`, a cookie write
   without the proof, `forbidden`; an unknown, ended or revoked credential, a disabled account, a bearer token beside a
-  session cookie of either name, two `Authorization` headers, `unauthorized` (R50). The scheme of `Authorization` is
+  session cookie of either name, two `Authorization` headers, `unauthorized` (R50), judged after the transport rule: the shared module refuses a token beside a cookie before it
+  validates `Host` and `Origin`, so Blabber judges such a request again without either credential (nothing evaluated),
+  and a transport refusal is its answer (`forbidden`, on the live route as elsewhere). The scheme of `Authorization` is
   spelled `Bearer` at Blabber's edge (`AccountCallers.schemed`, R49) before the module reads it. The caller is checked
   again with the shared `recheck` after the body, before a pull's answer and for each check of a live socket; and inside
   the chat store's transaction that performs every protected effect or read, after its waits (the room's lock, every
@@ -534,8 +538,17 @@ Blabber's own for its mechanisms; `auth/Accounts.scala` is the wiring, `auth/Aut
   credential's standing and the account's role on that transaction's connection (`SqlStanding`: the decision of the
   module's `identify`, composed from its connection-level reads `AccountSql.browser`/`bearer`,
   `ImperativeAccountSql.directory`/`administrator`, because the module takes that decision only in a transaction of its
-  own). An administrator demoted or signed out while its archive waits for the room's lock is refused when it holds it.
-  The answer of a browser session renews its cookie (`renewed`), the live upgrade's 101 too.
+  own). The judgement comes after the last lock the transaction can wait for and before its first write: the rows an
+  operation writes are locked first (`lockParticipants`, after the room's lock where it takes one), then the standing is
+  read. Per operation: attach and join lock the caller's own participant; leave the person; detach and archive the
+  participants they end; a pull its session's participant; a read mark and a sight (`shows`) the person; post and say
+  write no row another transaction can hold (the room is locked, the message rows are new), so the room's lock is their
+  last wait. A caller revoked or demoted while it waited leaves nothing (no acknowledgement, activity, sight, read mark,
+  leave, archive or moderation). A role is judged before the room's existence: an archive or a moderation whose
+  administrator lost the role is `forbidden` whether or not the room exists. The answer of a browser session renews
+  its cookie (`renewed`), the live upgrade's 101 too. On the live socket the read of the rooms judges the session in its
+  own transaction: a session that ended since the socket's check closes it with 4401, and an ended session's close
+  replaces any other close not yet written (and is replaced by none).
 - **Administrators** are the accounts' administrators (a declared user with `admin`, or an imperative account an
   administrator promoted), effective on a browser session only (`Identified.administrator`); a token of their account is
   an ordinary token. `othersDirect` needs that and `administrators.othersDirect`.
@@ -548,9 +561,13 @@ Blabber's own for its mechanisms; `auth/Accounts.scala` is the wiring, `auth/Aut
   plane adds it only to a dispatcher's reply, so the guard leaves its wait in an attribute of the request and the
   plane's routes are wrapped to write it on the guard's `429` (whole seconds, rounded up, at least 1); a `503` the plane
   raises outside its dispatcher gets the dispatcher's `Retry-After` too (the account protocol requires it).
+  Inherited, not changed in Blabber: with imperative accounts on, the shared protocol tells that an account exists in
+  two ways its README documents ("Enumeration posture"): a locked account answers sign-in and recovery `429` until its
+  lock lapses where an unknown name answers `401`, and sign-up answers a taken name `username-unavailable` (409).
 - **Start and reload.** `serve` installs the configuration (`install`: the shared check against imperative accounts,
   Blabber's declared ids, the reconciliation, one transaction), then every `authReloadMs` reads the configuration file
-  again: `reloaded(load, publish)` installs, publishes the result, then tells. A refused reload publishes its failure:
+  again (after its symbolic links it must be a regular file, opened without following a link and read to a bound: a
+  FIFO or a device in its place is refused without being opened, so it cannot hold the reload): `reloaded(load, publish)` installs, publishes the result, then tells. A refused reload publishes its failure:
   every request is `unavailable` (503) until the file is repaired; the log has one line when the outcome changes. Every
   caller is judged against the published configuration.
 - **A declared id names one principal** (design 4.3): installing a configuration is refused, with a named error and

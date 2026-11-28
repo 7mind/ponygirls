@@ -97,14 +97,14 @@ object RawWebSocket {
     def header(name: String): Option[String] = lines.tail.collectFirst { case line if line.toLowerCase.startsWith(name.toLowerCase + ":") => line.drop(name.length + 1).trim }
     if (status == 101) {
       val expected = Base64.getEncoder.encodeToString(MessageDigest.getInstance("SHA-1").digest((key + Guid).getBytes(StandardCharsets.US_ASCII)))
-      if (!header("Sec-WebSocket-Accept").contains(expected)) throw new AssertionError("no valid Sec-WebSocket-Accept: " + head)
+      if (!header("Sec-WebSocket-Accept").contains(expected)) throw new AssertionError("no valid Sec-WebSocket-Accept")
       val renewed = lines.tail.exists { line =>
         val lower = line.toLowerCase
         lower.startsWith("set-cookie:") && { val value = line.drop("set-cookie:".length).trim; value.startsWith("blabber-dev=") && !value.startsWith("blabber-dev=;") }
       }
       Right(new RawWebSocket(socket, in, renewed))
     } else {
-      val length = header("Content-Length").map(_.toInt).getOrElse(throw new AssertionError("no Content-Length: " + head))
+      val length = header("Content-Length").map(_.toInt).getOrElse(throw new AssertionError("no Content-Length"))
       val body = new String(in.readNBytes(length), StandardCharsets.UTF_8)
       socket.close()
       Left(Refusal(status, body))
@@ -114,7 +114,7 @@ object RawWebSocket {
     val head = new StringBuilder
     while (!head.endsWith("\r\n\r\n")) {
       val next = in.read()
-      if (next < 0) throw new AssertionError("the connection ended inside a response head: " + head)
+      if (next < 0) throw new AssertionError("the connection ended inside a response head")
       head.append(next.toChar)
     }
     head.toString

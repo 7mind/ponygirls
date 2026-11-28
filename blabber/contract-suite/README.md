@@ -53,10 +53,13 @@ everything, and `rawHttp` for the bridge only. The real server's world (`tests/r
 account plane (`POST /api/account/v1/login`), as a browser does, each world from a client address of its own
 (`X-Forwarded-For` from the loopback, which the server trusts as its reverse proxy, so that the per-address limit of
 sign-ins counts each world apart); it closes the sockets its browsers opened. A socket of it settles through a barrier:
-a commit in a room of the world's own whose id sorts after every case's room, by an agent session of the socket's
-account attached before the socket opened, whose hint comes after every hint owed before it (the server sends pending
-rooms by room id, after control frames and `rooms`, and offers commits in their order); the barrier's frames never
-reach the case. A closed socket settles when the server has closed its TCP connection, after releasing the socket.
+before the world's first socket opens, every person account gets barrier rooms of its own (ids that sort after every
+case's room, an agent session of the account attached in each), and a probe socket sees the hint of a room created
+after it opened, so every one of those attaches has been offered; each settle commits in an unused barrier room of the
+socket's account and waits for that room's hint, which only the offer of that commit can give, and which comes after
+every hint owed before it (the server offers commits in their order and sends pending rooms by room id, after control
+frames and `rooms`). The barrier rooms' frames never reach the case. A closed socket settles when the server has closed
+its TCP connection, after releasing the socket.
 
 Not run against the real server, and why:
 
