@@ -9,6 +9,7 @@ import { connect, type Socket } from "node:net";
 import { Failure, Failure_JsonCodec } from "@ponygirls/blabber-api/blabber/api/Failure.js";
 import { LIVE_CLOSE, LiveConnection, type LiveWire } from "./live.ts";
 import { CODEC_CONTEXT } from "./operations.ts";
+import { conforms, FAILURE_SHAPE } from "./shapes.ts";
 
 export const OPCODE = { continuation: 0x0, text: 0x1, binary: 0x2, close: 0x8, ping: 0x9, pong: 0xa } as const;
 const GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
@@ -266,12 +267,14 @@ export function requestLive(origin: string, method: "GET" | "POST", path: string
       }
       const body = head.headers.get("transfer-encoding")?.[0]?.toLowerCase() === "chunked" ? dechunk(head.rest) : head.rest;
       const text = body.toString("utf8");
-      let failure: Failure | null = null;
+      // Exactly a Failure of the contract (`shapes.ts`), or none: the generated decoder alone accepts any object.
+      let json: unknown = null;
       try {
-        failure = Failure_JsonCodec.instance.decode(CODEC_CONTEXT, JSON.parse(text));
+        json = JSON.parse(text);
       } catch {
-        failure = null;
+        json = null;
       }
+      const failure: Failure | null = conforms(FAILURE_SHAPE, json) ? Failure_JsonCodec.instance.decode(CODEC_CONTEXT, json) : null;
       resolve({ kind: "refused", status: head.status, failure, body: text });
     };
     const onData = (chunk: Buffer): void => {
