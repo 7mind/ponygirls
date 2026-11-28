@@ -42,6 +42,7 @@ import {
 } from "./src/state.ts";
 import { ACCEPT_TEXT, failureText, statusText, WAKE_TEXT } from "./src/status.ts";
 import { PRODUCTION_TIMING, systemScheduler, type Scheduler, type Timing } from "./src/timing.ts";
+import { SearchMemory } from "./src/search.ts";
 import { runTool, TOOL_DESCRIPTION, TOOL_GUIDELINES, TOOL_NAME, TOOL_PARAMETERS, TOOL_UNAVAILABLE, toolError } from "./src/tool.ts";
 import { parseBatchView, renderBatch, shownMessage, toolRenderers, type BatchView, type Held } from "./src/transcript.ts";
 
@@ -163,6 +164,8 @@ interface Membership {
    * the membership then.
    */
   confirmed: { owner: string; handle: string } | null;
+  /** What the tool's searches under this token remember: capabilities, the last Retry-After, ranking windows. */
+  search: SearchMemory;
 }
 
 /** This session's handle in the room, as the server reported it; shown only through `safeHandle`. */
@@ -762,7 +765,7 @@ export function registerBlabber(pi: ExtensionAPI, deps: BlabberDependencies): vo
         `Blabber: this session is enabled for room ${room} on ${endpoint}, but the connection settings now name ${settings.connection.endpoint}. Nothing is polled; run /blabber enable ${room} to join there, or /blabber disable.`);
       return;
     }
-    const membership: Membership = { endpoint, room, client: deps.connect(settings.connection, settings.token), confirmed: null };
+    const membership: Membership = { endpoint, room, client: deps.connect(settings.connection, settings.token), confirmed: null, search: new SearchMemory() };
     s.membership = membership;
     // Provisional: the attach before the first pull confirms the account, and another account has another cursor.
     s.baseCursor = resumeCursor(entries, { sessionId: s.sessionId, endpoint, owner: s.state.owner, room });
@@ -899,7 +902,7 @@ export function registerBlabber(pi: ExtensionAPI, deps: BlabberDependencies): vo
       try {
         const outcome = await runTool({
           client: membership.client, room: membership.room, sessionKey: sessionKeyFor(s.sessionId), self: membership.confirmed.handle, owner: membership.confirmed.owner,
-          nextMarker: deps.nextMarker,
+          nextMarker: deps.nextMarker, search: { memory: membership.search, scheduler: deps.scheduler, timing: deps.timing },
         },
           toolCallId, params, combined);
         return { content: [{ type: "text", text: outcome.text }], details: outcome.details };
@@ -1082,7 +1085,7 @@ export function registerBlabber(pi: ExtensionAPI, deps: BlabberDependencies): vo
       say(ctx, `Blabber: could not enable: the session journal refused the state (${reason}). Left room ${command.room} again; this session is not enabled.${unsaved === null ? "" : unsavedNote(unsaved)}`, "error");
       return;
     }
-    const membership: Membership = { endpoint, room: command.room, client, confirmed: { owner, handle } };
+    const membership: Membership = { endpoint, room: command.room, client, confirmed: { owner, handle }, search: new SearchMemory() };
     stopPolling(s);
     if (!sameRoom) {
       s.waiting = 0;

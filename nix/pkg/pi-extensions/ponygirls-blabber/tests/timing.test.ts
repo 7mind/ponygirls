@@ -17,6 +17,7 @@ test("the production intervals are the specified ones", () => {
     identityDebounceMs: 1_000,
     paneRefreshMs: 20_000,
     paneClockMs: 1_000,
+    searchWaitMaxMs: 10_000,
   });
   assert.ok(Object.isFrozen(PRODUCTION_TIMING));
 });

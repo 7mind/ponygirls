@@ -1128,7 +1128,7 @@ test("the tool acts for the enabled session and throws the server's code and mes
   const { f, alice } = await enabled();
   const tool = f.tool();
   assert.equal(tool.name, "blabber");
-  assert.deepEqual(Object.keys(tool.parameters.properties), ["action", "to", "body", "reply_to", "limit", "before"]);
+  assert.deepEqual(Object.keys(tool.parameters.properties), ["action", "to", "body", "reply_to", "limit", "before", "query", "mode", "room", "direct", "sender", "include_archived", "offset"]);
   assert.deepEqual(tool.parameters.required, ["action"]);
   assert.equal(tool.promptGuidelines.length, 6);
   const sent = await tool.execute("call_1", { action: "send", to: ["alice/api-worker"], body: "Review a2eae616." }, undefined, undefined, f.ctx);
@@ -1156,6 +1156,19 @@ test("the tool acts for the enabled session and throws the server's code and mes
   const aborted = new AbortController();
   aborted.abort();
   await assert.rejects(tool.execute("call_5", { action: "who" }, aborted.signal, undefined, f.ctx), /^Error: aborted: /);
+});
+
+test("a search through the tool answers only the call: nothing is delivered, nobody is woken, nothing is recorded, the poll goes on", async () => {
+  const { f, alice } = await enabled();
+  await alice.say([SELF], "harbour keys for you");
+  f.drain();
+  const before = { enqueued: f.enqueued.length, woke: f.woke.length, entries: f.entries.length, pulls: f.calls("pull").length, timers: f.scheduler.pending() };
+  const found = await f.tool().execute("call_1", { action: "search", query: "harbour" }, undefined, undefined, f.ctx);
+  assert.match(found.content[0].text, /rank 1 · room deploy-sync \(this session's room\) · #1 alice\/api-worker → you \(direct\)/);
+  assert.deepEqual(found.details.hits, [{ room: ROOM, seq: 1, score: 1 }]);
+  await settle();
+  assert.deepEqual({ enqueued: f.enqueued.length, woke: f.woke.length, entries: f.entries.length, pulls: f.calls("pull").length, timers: f.scheduler.pending() }, before);
+  assert.deepEqual(f.operations().slice(-2), ["capabilities", "search"]);
 });
 
 test("the command describes itself in at most 60 characters and completes its syntax", async () => {

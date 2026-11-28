@@ -9,9 +9,10 @@ import type { HistoryRequest } from "@ponygirls/blabber-api/blabber/api/HistoryR
 import type { PostRequest } from "@ponygirls/blabber-api/blabber/api/PostRequest.js";
 import type { PullRequest } from "@ponygirls/blabber-api/blabber/api/PullRequest.js";
 import type { RosterRequest } from "@ponygirls/blabber-api/blabber/api/RosterRequest.js";
+import type { SearchRequest } from "@ponygirls/blabber-api/blabber/api/SearchRequest.js";
 import { SearchMode } from "@ponygirls/blabber-api/blabber/api/SearchMode.js";
 import { VersionInfo } from "@ponygirls/blabber-api/blabber/api/VersionInfo.js";
-import { BlabberFailure as SuiteFailure, type PersonClient, type SessionClient } from "../../../../../../blabber/contract-suite/src/client.ts";
+import { BlabberFailure as SuiteFailure, type PersonClient, type SessionClient, type TokenSearchClient } from "../../../../../../blabber/contract-suite/src/client.ts";
 import { PRODUCTION_LIMITS } from "../../../../../../blabber/contract-suite/src/limits.ts";
 import { type MemoryAccount, MemoryBlabber } from "../../../../../../blabber/contract-suite/src/memory/service.ts";
 import { BlabberFailure, type BlabberClient } from "../../src/client.ts";
@@ -35,8 +36,8 @@ function carried<A extends unknown[], R>(call: (...args: A) => Promise<R>, trans
   };
 }
 
-/** A session client of the in-memory service as the extension's client: the routes the extension calls. */
-export function extensionClient(client: SessionClient): BlabberClient {
+/** A session client of the in-memory service, with its token's search, as the extension's client: the routes the extension calls. */
+export function extensionClient(client: SessionClient, search: TokenSearchClient): BlabberClient {
   return {
     versions: carried((signal) => client.versions(signal), toExtension),
     whoami: carried((signal) => client.whoami(signal), toExtension),
@@ -46,6 +47,8 @@ export function extensionClient(client: SessionClient): BlabberClient {
     pull: carried((request, signal) => client.pull(request, signal), toExtension),
     history: carried((request, signal) => client.history(request, signal), toExtension),
     roster: carried((request, signal) => client.roster(request, signal), toExtension),
+    search: carried((request, signal) => search.search(request, signal), toExtension),
+    capabilities: carried((signal) => search.capabilities(signal), toExtension),
   };
 }
 
@@ -77,10 +80,11 @@ export class ContractService {
   readonly service: MemoryBlabber;
   private readonly tokens = new Map<string, string>();
 
-  constructor(scheduler: Scheduler, accounts: readonly string[]) {
+  /** `modes`: the search modes the service serves, for room and direct messages alike. */
+  constructor(scheduler: Scheduler, accounts: readonly string[], modes: readonly SearchMode[]) {
     const configured: MemoryAccount[] = accounts.map((id) => ({ id, type: "human", displayName: displayName(id), admin: false }));
     this.service = new MemoryBlabber(scheduler, {
-      accounts: configured, othersDirect: "refused", modes: [SearchMode.Lexical], directModes: [SearchMode.Lexical], limits: PRODUCTION_LIMITS,
+      accounts: configured, othersDirect: "refused", modes, directModes: modes, limits: PRODUCTION_LIMITS,
     });
     for (const id of accounts) this.tokens.set(id, this.service.issueToken(id));
   }
@@ -94,7 +98,14 @@ export class ContractService {
 
   /** The extension's client for a bearer token of the account. */
   client(account: string): BlabberClient {
-    return extensionClient(this.service.sessionClient(this.token(account)));
+    const token = this.token(account);
+    const credential = { kind: "bearer", token } as const;
+    // The suite's session client predates search; a token's search goes to the service directly (Q208).
+    const search: TokenSearchClient = {
+      search: (request: SearchRequest, signal: AbortSignal) => this.service.invoke("search", credential, () => request, signal),
+      capabilities: (signal: AbortSignal) => this.service.invoke("capabilities", credential, () => undefined, signal),
+    };
+    return extensionClient(this.service.sessionClient(token), search);
   }
 
   /** A tab of the account's person in a browser of its own: signed in, with the actor it read from whoami. */
@@ -105,7 +116,7 @@ export class ContractService {
   }
 }
 
-export type Operation = "versions" | "whoami" | "attach" | "detach" | "post" | "pull" | "history" | "roster";
+export type Operation = "versions" | "whoami" | "attach" | "detach" | "post" | "pull" | "history" | "roster" | "search" | "capabilities";
 
 export interface LoggedCall {
   operation: Operation;
@@ -129,7 +140,7 @@ export class ScriptedService {
   supported: string[] | null = null;
 
   constructor(scheduler: Scheduler, accounts: readonly string[]) {
-    this.contract = new ContractService(scheduler, accounts);
+    this.contract = new ContractService(scheduler, accounts, [SearchMode.Lexical]);
     // The extension's cases assert which timers the extension arms on the clock they share with the service; retention
     // and the absence sweep are not their subject, so the sweep timer is stopped. Long polls keep their timers.
     this.contract.service.close();
@@ -164,6 +175,8 @@ export class ScriptedService {
       pull: enter("pull", (request: PullRequest, signal) => client.pull(request, signal)),
       history: enter("history", (request: HistoryRequest, signal) => client.history(request, signal)),
       roster: enter("roster", (request: RosterRequest, signal) => client.roster(request, signal)),
+      search: enter("search", (request: SearchRequest, signal) => client.search(request, signal)),
+      capabilities: (signal) => enter("capabilities", (_request: undefined, inner: AbortSignal) => client.capabilities(inner))(undefined, signal),
     };
   }
 }
