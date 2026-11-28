@@ -10,7 +10,7 @@ import { httpPersonClient, httpSessionClient, PLAIN_HTTP_COOKIE } from "../http.
 import { PRODUCTION_LIMITS, type ServiceLimits } from "../limits.ts";
 import { LIVE_PATH, type LiveClient } from "../live.ts";
 import { type RawLiveSocket, requestLive, upgradeHeaders, websocketKey } from "../websocket.ts";
-import type { AccountChange, ContractAccount, ContractWorld, PersonAccount, PullObserver, WorldProfile } from "../suite/world.ts";
+import type { AccountChange, ContractAccount, ContractWorld, IndexControl, PersonAccount, PullObserver, WorldProfile } from "../suite/world.ts";
 import { type HttpBridge, openHttpBridge } from "./bridge.ts";
 import { ManualScheduler, settle, TEST_EPOCH_MS } from "./clock.ts";
 import { directLive } from "./live.ts";
@@ -29,8 +29,8 @@ const ARMING_TURNS = 10_000;
 
 export function memoryProfile(othersDirect: OthersDirectPolicy): WorldProfile {
   return {
-    controlsTime: true, observesPulls: true, othersDirect, searchBuilt: true, liveSocket: true, rawHttp: false, setsHeads: true, browsers: true,
-    limits: PRODUCTION_LIMITS,
+    controlsTime: true, observesPulls: true, othersDirect, searchBuilt: true, scriptedEmbedding: true, liveSocket: true, rawHttp: false, setsHeads: true,
+    browsers: true, limits: PRODUCTION_LIMITS,
   };
 }
 
@@ -53,17 +53,22 @@ export const DISTINCT_LIMITS: ServiceLimits = Object.freeze({
   live: Object.freeze({ heartbeatMs: 20_000, socketsPerAccount: 5, socketsPerSession: 3, frameBytes: 900, queuedFrames: 6, queuedBytes: 1_800 }),
 });
 
+/** The bridge serves lexical search only, so that the refusal of a mode the capabilities do not list has a world. */
 export function bridgeProfile(othersDirect: OthersDirectPolicy): WorldProfile {
-  return { ...memoryProfile(othersDirect), rawHttp: true, limits: DISTINCT_LIMITS };
+  return { ...memoryProfile(othersDirect), scriptedEmbedding: false, rawHttp: true, limits: DISTINCT_LIMITS };
 }
 
-/** The service of a contract world: five accounts, no embedding endpoint, direct messages indexed by words. */
+/**
+ * The service of a contract world: five accounts; with `scriptedEmbedding` every mode for room and direct messages
+ * (the scripted vectors), otherwise lexical search only, as without an embedding endpoint.
+ */
 export function contractService(scheduler: ManualScheduler, profile: WorldProfile): MemoryBlabber {
+  const modes = profile.scriptedEmbedding === true ? [SearchMode.Lexical, SearchMode.Semantic, SearchMode.Hybrid] : [SearchMode.Lexical];
   return new MemoryBlabber(scheduler, {
     accounts: CONTRACT_ACCOUNTS.map((account) => ACCOUNTS[account]),
     othersDirect: profile.othersDirect,
-    modes: [SearchMode.Lexical],
-    directModes: [SearchMode.Lexical],
+    modes,
+    directModes: modes,
     limits: profile.limits,
   });
 }
@@ -121,7 +126,18 @@ export async function openMemoryWorld(profile: WorldProfile): Promise<ContractWo
     pulls: observer(service),
     wire: undefined,
     heads: { setHead: (room, head) => service.setHead(room, head) },
+    index: profile.scriptedEmbedding === true ? memoryIndex(service) : undefined,
     close: async () => service.close(),
+  };
+}
+
+/** The service embeds a message when it is posted; it cannot hold one yet. */
+function memoryIndex(_service: MemoryBlabber): IndexControl {
+  return {
+    settled: async () => {},
+    hold: () => {
+      throw new Error("the in-memory service cannot hold the embedding of a message");
+    },
   };
 }
 

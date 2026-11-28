@@ -22,18 +22,30 @@
  * closed has settled once the server has closed its TCP connection, which it does after releasing the socket (its
  * report withdrawn, its place freed).
  *
+ * Semantic and Hybrid search. The throwaway server's configuration names the scripted embedding endpoint
+ * (`src/embedding/endpoint.ts`) on the port `BLABBER_REAL_EMBEDDING_PORT`, which this process serves; nothing calls it
+ * before this process runs, as no message exists before. `index.settled` posts a marker in a room of its own whose id
+ * sorts after every room a case names, as the `service` account, and waits until the endpoint has received that
+ * message's document: the server's one indexing worker claims its jobs in the order of their source ids (room, then
+ * sequence) and publishes each before it claims the next, so every message posted before the marker is embedded by then.
+ * `index.hold` is the endpoint's hold. The configuration also raises the post limit (`POSTS_PER_MINUTE`), which the case
+ * of the ranking window needs.
+ *
  * The server limits password sign-ins per client address (ten a minute). The loopback client stands where the
  * deployment's reverse proxy stands, which the server trusts for `X-Forwarded-For`: each world signs in as a client
  * address of its own (from 198.18.0.0/15, the benchmarking range), so that the suite's many worlds are as many clients.
  */
 import { randomBytes } from "node:crypto";
 import { readFileSync } from "node:fs";
+import { after } from "node:test";
+import { PostRequest } from "@ponygirls/blabber-api/blabber/api/PostRequest.js";
+import { startScriptedEmbedding } from "../src/embedding/endpoint.ts";
 import type { Identity } from "@ponygirls/blabber-api/blabber/api/Identity.js";
 import type { PersonClient } from "../src/client.ts";
 import { httpPersonClient, httpSessionClient, PLAIN_HTTP_COOKIE } from "../src/http.ts";
 import { PRODUCTION_LIMITS } from "../src/limits.ts";
 import { LIVE_KIND, LIVE_PATH, type LiveClient } from "../src/live.ts";
-import { blabberClientContract, type ContractAccount, type ContractBrowser, type ContractWorld, type PersonAccount, type WorldProfile } from "../src/suite/index.ts";
+import { blabberClientContract, type ContractAccount, type ContractBrowser, type ContractWorld, type IndexControl, type PersonAccount, type WorldProfile } from "../src/suite/index.ts";
 import { requestLive, upgradeHeaders, websocketKey, type RawLiveSocket } from "../src/websocket.ts";
 import { Accept } from "@ponygirls/blabber-api/blabber/api/Accept.js";
 import type { LiveEvent } from "../src/live.ts";
@@ -68,10 +80,37 @@ const LOGIN: Readonly<Record<PersonAccount, { login: string; password: string }>
 const fetcher: typeof fetch = (input, init) => fetch(input, init);
 const never = new AbortController().signal;
 
-/** The configuration `blabber/scripts/pilot-server.sh` writes: the example's limits, no `othersDirect`, lexical search. */
+/** `limits.postsPerMinute` of the throwaway configuration (`tests/run-real.sh`). */
+const POSTS_PER_MINUTE = Number(required("BLABBER_REAL_POSTS_PER_MINUTE"));
+
+/**
+ * The configuration `blabber/scripts/pilot-server.sh` writes, with what `tests/run-real.sh` changes in it: the example's
+ * limits but the post limit, no `othersDirect`, the scripted embedding endpoint.
+ */
 const profile: WorldProfile = {
-  controlsTime: false, observesPulls: false, settlesLive: true, othersDirect: "refused", searchBuilt: true, liveSocket: true, rawHttp: true, setsHeads: false,
-  browsers: true, limits: PRODUCTION_LIMITS,
+  controlsTime: false, observesPulls: false, settlesLive: true, othersDirect: "refused", searchBuilt: true, scriptedEmbedding: true, liveSocket: true,
+  rawHttp: true, setsHeads: false, browsers: true, limits: Object.freeze({ ...PRODUCTION_LIMITS, postsPerMinute: POSTS_PER_MINUTE }),
+};
+
+const embedding = await startScriptedEmbedding(Number(required("BLABBER_REAL_EMBEDDING_PORT")));
+after(() => embedding.close());
+/** The room of the index's barrier markers: its id sorts after every room a case names and every socket barrier room. */
+const INDEX_ROOM = `zzzzz-${unique("index")}`;
+let indexSession: Promise<{ client: ReturnType<typeof httpSessionClient>; key: string }> | undefined;
+const index: IndexControl = {
+  settled: async () => {
+    indexSession ??= (async () => {
+      const client = httpSessionClient({ origin, token: TOKEN.service, fetch: fetcher });
+      const key = `pi:${unique("index")}`;
+      await client.attach(attachRequest(INDEX_ROOM, key, "index", Accept.Room, undefined), never);
+      return { client, key };
+    })();
+    const { client, key } = await indexSession;
+    const marker = `m${randomBytes(8).toString("hex")}`;
+    await client.post(new PostRequest(INDEX_ROOM, key, [], marker, undefined, unique("request")), never);
+    await embedding.seen(marker);
+  },
+  hold: (marker) => embedding.hold(marker),
 };
 
 /** An account's unused barrier rooms in a world, each used once. */
@@ -287,6 +326,7 @@ async function open(): Promise<ContractWorld> {
       },
     },
     heads: undefined,
+    index,
     close: async () => {
       for (const socket of sockets) socket.abort();
     },
