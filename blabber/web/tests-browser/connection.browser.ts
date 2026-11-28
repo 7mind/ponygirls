@@ -33,7 +33,6 @@ test("connecting, then live; the socket drops: reconnecting with the countdown; 
     await indicator(page).click();
     const popover = page.getByRole("region", { name: "Connection details" });
     await shows(popover, "Next attempt", "the countdown");
-    const countdown = async () => Number(/Next attempt\s*in (\d+) s/.exec(await text(popover))?.[1] ?? NaN);
     // The back-off doubles: run attempts until a wait of a few seconds, then watch it count down second by second.
     let start = await nextAttempt(page);
     for (let step = 0; step < 10 && start !== null && start < 3; step++) { await toNextAttempt(page); start = await nextAttempt(page); }
