@@ -186,7 +186,7 @@ export function SearchPage({ search, account, rooms, privileged, pacedUntil, off
     {notice}
     <form className="viewbar" role="search" aria-label="Search messages" id="search-form" onSubmit={submit}>
       <div className="querybar"><UiIcon name="search" /><input type="search" aria-label="Search text" placeholder="Search messages by words or meaning" value={form.query}
-        disabled={offline} aria-describedby={offline ? "search-off" : undefined} onChange={(event) => setForm({ ...form, query: event.target.value })} />
+        autoFocus={page === null} disabled={offline} aria-describedby={offline ? "search-off" : undefined} onChange={(event) => setForm({ ...form, query: event.target.value })} />
         <button className="btn btn-primary" type="submit" disabled={disabled}>Search</button></div>
     </form>
     {offline && <p className="search-offline" id="search-off"><UiIcon name="alert" small />{SEARCH_WORDS.offline}</p>}

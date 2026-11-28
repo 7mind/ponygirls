@@ -15,6 +15,7 @@ import { SearchMode } from "@ponygirls/blabber-api/blabber/api/SearchMode.js";
 import { BlabberFailure } from "../../contract-suite/src/client.ts";
 import { openWorld, openWorldServing, type World } from "./harness.ts";
 import { audit, holding, main, message, redacted, same, scene, shows, text, until } from "./scenes.ts";
+import { composer } from "./participants.ts";
 
 let world: World;
 /** A world whose service has an embedding endpoint: Lexical, Semantic and Hybrid for both kinds. */
@@ -46,14 +47,19 @@ const roomMenuButton = (page: Page) => page.getByRole("button", { name: "Room me
 const roomMenu = (page: Page) => page.getByRole("menu", { name: "Room" });
 const SWITCH = "Show direct messages of others";
 
-/** Every search the service received from `account`, as compared here (never the query). */
-function received(on: World, account: string): Array<{ mode: SearchMode; room: string | null; direct: boolean | null; sender: string | null; othersDirect: boolean; offset: number; limit: number }> {
+/** Every search the service received from `account`: the whole request but the query, which is never compared here. */
+function received(on: World, account: string): Array<{ mode: SearchMode; room: string | null; direct: boolean | null; sender: string | null; includeArchived: boolean; othersDirect: boolean; offset: number; limit: number }> {
   return on.service.log.filter((call) => call.operation === "search" && call.account === account).map((call) => {
     const request = call.request as SearchRequest;
-    return { mode: request.mode, room: request.room ?? null, direct: request.direct ?? null, sender: request.sender ?? null, othersDirect: request.othersDirect, offset: request.offset, limit: request.limit };
+    return { mode: request.mode, room: request.room ?? null, direct: request.direct ?? null, sender: request.sender ?? null, includeArchived: request.includeArchived,
+      othersDirect: request.othersDirect, offset: request.offset, limit: request.limit };
   });
 }
-const asked = (over: Partial<ReturnType<typeof received>[number]>) => ({ mode: SearchMode.Lexical, room: null, direct: null, sender: null, othersDirect: false, offset: 0, limit: PAGE_LIMIT, ...over });
+const asked = (over: Partial<ReturnType<typeof received>[number]>) => ({ mode: SearchMode.Lexical, room: null, direct: null, sender: null, includeArchived: false, othersDirect: false, offset: 0, limit: PAGE_LIMIT, ...over });
+/** The searches the service received from `account` since `from` (a count taken just before the person's act): exactly `expected`. */
+function sentSince(on: World, account: string, from: number, expected: ReadonlyArray<ReturnType<typeof asked>>, what: string): void {
+  same(received(on, account).slice(from), expected, what);
+}
 
 /** The sequences of the hits shown, in the answer's order. */
 async function shownHits(page: Page): Promise<string[]> {
@@ -84,6 +90,7 @@ test("9a, 9c, 9k, the kind filter: from the masthead, Enter searches every room 
     same(received(world, "alice").length, start, "typing sent nothing");
     await redacted(() => mastField(page).press("Enter"), "press Enter");
     await answered(page);
+    sentSince(world, "alice", start, [asked({})], "the first search: every room of the account, automatic as Lexical, othersDirect false");
     same(await page.evaluate(() => location.hash), "#/search", "the search page");
     same(await shownHits(page), [`api-schema#${other}`, `deploy-sync#${direct}`, `deploy-sync#${plain}`], "9c: hits across the rooms, in the answer's order");
     const head = hit(page, "deploy-sync", direct).locator(".hit-head");
@@ -98,10 +105,9 @@ test("9a, 9c, 9k, the kind filter: from the masthead, Enter searches every room 
       const count = received(world, "alice").length;
       await kindButton(page, kind).click();
       await until(page, (want) => JSON.stringify([...document.querySelectorAll("li[data-hit]")].map((item) => item.getAttribute("data-hit"))) === want, `the hits of ${kind}`, JSON.stringify(shownSeqs));
-      same(received(world, "alice").slice(count), [asked({ direct: expected })], `${kind}: one search, direct ${String(expected)}`);
+      sentSince(world, "alice", count, [asked({ direct: expected })], `${kind}: one search, direct ${String(expected)}`);
       same(await kindButton(page, kind).getAttribute("aria-pressed"), "true", `${kind} pressed`);
     }
-    same(received(world, "alice")[start], asked({}), "the first search: every room of the account, automatic as Lexical, othersDirect false");
     await audit(page, "with results on screen");
   });
 });
@@ -122,19 +128,22 @@ test("9b, 9d, choice 10: Search this room from the room's menu scopes the search
     await answered(page);
     same(await shownHits(page), [`scoped#${here}`], "the room's hit only");
     same(await text(page.locator("[data-search-summary]")), "Mode Lexical (automatic) · 1 message · in scoped", "in the room");
-    same(received(world, "alice").slice(start), [asked({ room: "scoped" })], "the room only");
+    sentSince(world, "alice", start, [asked({ room: "scoped" })], "the room only");
+    const scoped = received(world, "alice").length;
     await scopeButton(page, "All my rooms").click();
     await until(page, () => document.querySelectorAll("li[data-hit]").length === 2, "every room searched again");
-    same(received(world, "alice").slice(start).map((request) => request.room), ["scoped", null], "the room, then every room");
+    sentSince(world, "alice", scoped, [asked({})], "then every room");
     same(await shownHits(page), [`elsewhere#${there}`, `scoped#${here}`], "both hits");
+    const absent = received(world, "alice").length;
     await search(page, field(page), "absent-word");
     await page.locator("[data-search-empty]").waitFor();
+    sentSince(world, "alice", absent, [asked({})], "one search of every room");
     await shows(main(page), "No messages match.", "9d");
     await shows(main(page), "Messages of archived rooms are not searched.", "9d's sentence");
+    const archived = received(world, "alice").length;
     await page.locator("[data-search-empty]").getByRole("button", { name: "Include archived rooms" }).click();
     await until(page, () => document.querySelector("[data-search-empty]")?.textContent?.includes("Messages of archived rooms are not searched.") === false, "searched again with archived rooms");
-    same(received(world, "alice").at(-1)!.room, null, "every room");
-    assert.ok((world.service.log.filter((call) => call.operation === "search" && call.account === "alice").at(-1)!.request as SearchRequest).includeArchived, "with includeArchived");
+    sentSince(world, "alice", archived, [asked({ includeArchived: true })], "every room, with includeArchived");
   });
 });
 
@@ -145,6 +154,7 @@ test("9e, 9j: against a service without an embedding endpoint, automatic falls b
     const start = received(world, "alice").length;
     await search(page, field(page), "fallback");
     await answered(page);
+    sentSince(world, "alice", start, [asked({})], "automatic: Lexical");
     same(await text(notice(page, "fallback")), FALLBACK, "9e: the fallback notice");
     same(await notice(page, "no-semantic").count(), 0, "one notice");
     for (const mode of ["Semantic", "Hybrid"]) same([await modeButton(page, mode).getAttribute("aria-disabled"), await modeButton(page, mode).getAttribute("title")], ["true", "Not offered by this server"], `${mode} not offered`);
@@ -154,17 +164,19 @@ test("9e, 9j: against a service without an embedding endpoint, automatic falls b
     same([received(world, "alice").length, await modeButton(page, "Hybrid").getAttribute("aria-pressed")], [count, "false"], "a mode not offered cannot be chosen");
     await modeButton(page, "Lexical").click();
     await notice(page, "no-semantic").waitFor();
+    sentSince(world, "alice", count, [asked({})], "Lexical chosen: one search");
     same(await text(notice(page, "no-semantic")), NO_SEMANTIC, "9j");
     same(await notice(page, "fallback").count(), 0, "no fallback: the mode was chosen");
     assert.ok((await text(page.locator("[data-search-summary]"))).startsWith("Mode Lexical (chosen) · 1 message · in "), "chosen");
-    same(received(world, "alice").slice(start).map((request) => request.mode), [SearchMode.Lexical, SearchMode.Lexical], "both searches Lexical");
+    sentSince(world, "alice", start, [asked({}), asked({})], "both searches Lexical, nothing else");
   });
 });
 
-test("paging up to the ranking window: Semantic pages of 20 in their mode until the end of the candidate window of 1,000", async () => {
+test("paging up to the ranking window: Semantic pages of 20 in their mode until the end of the candidate window of 1,000, an answer shaped as the contract says (total equal to rankingLimit)", async () => {
   await semantic.join("alice", "windowed");
   const agent = await semantic.agent("bob", "filler", "windowed");
-  for (let index = 0; index < 1_000 + 10; index++) await agent.post(`windowed line ${index}`);
+  // Exactly the window: the in-memory service counts every match as its total, which the contract bounds by rankingLimit.
+  for (let index = 0; index < 1_000; index++) await agent.post(`windowed line ${index}`);
   await scene(semantic, "alice", "#/search", async ({ page }) => {
     const start = received(semantic, "alice").length;
     await modeButton(page, "Semantic").waitFor();
@@ -172,10 +184,13 @@ test("paging up to the ranking window: Semantic pages of 20 in their mode until 
     await modeButton(page, "Semantic").click();
     await search(page, field(page), "windowed");
     await answered(page);
-    same(await text(page.locator("[data-search-summary]")), "Mode Semantic (chosen) · 1,010 messages in the candidate window of 1,000 · in 1 room", "the count by its scope (R42)");
+    sentSince(semantic, "alice", start, [asked({ mode: SearchMode.Semantic })], "the first page");
+    same(await text(page.locator("[data-search-summary]")), "Mode Semantic (chosen) · 1,000 messages in the candidate window of 1,000 · in 1 room", "the count by its scope (R42)");
     for (let offset = PAGE_LIMIT; offset < 1_000; offset += PAGE_LIMIT) {
+      const before = received(semantic, "alice").length;
       await page.getByRole("navigation", { name: "Pages of results" }).getByRole("button", { name: "Next page" }).click();
       await until(page, (first) => document.querySelector("ol.hits")?.getAttribute("start") === first && document.querySelector(".hit-sk") === null, `the page at ${offset}`, String(offset + 1));
+      sentSince(semantic, "alice", before, [asked({ mode: SearchMode.Semantic, offset })], `the page at ${offset}`);
     }
     same(await text(where(page)), "End of the candidate window · 981–1,000", "the end of the window");
     same(await page.getByRole("button", { name: "Next page" }).count(), 0, "no page beyond the window");
@@ -203,8 +218,10 @@ test("an unavailable with its wait on a later page is retried in the same mode; 
       page.on("request", (request) => { if (request.url().endsWith("/api/v1/search")) issued.push(request.method()); });
       await search(page, field(page), "retried");
       await answered(page);
+      sentSince(semantic, "alice", start, [asked({ mode: SearchMode.Hybrid })], "automatic: Hybrid");
       same(await text(page.locator("[data-search-summary]")), "Mode Hybrid (automatic) · 25 messages in the candidate window of 2,000 · in 2 rooms", "automatic: Hybrid");
       refuse(1);
+      const next = received(semantic, "alice").length;
       await page.getByRole("button", { name: "Next page" }).click();
       const waiting = page.locator("[data-search-wait]");
       await shows(waiting, "invented: what you may see is changing. Searching again in 5 s.", "the server's message and the wait");
@@ -213,14 +230,18 @@ test("an unavailable with its wait on a later page is retried in the same mode; 
       same(issued.length, count, "nothing before the deadline");
       await semantic.advance(1_000);
       await until(page, () => document.querySelector("ol.hits")?.getAttribute("start") === "21", "the later page, retried");
-      same(received(semantic, "alice").slice(start + 1).map((request) => [request.mode, request.offset]), [[SearchMode.Hybrid, PAGE_LIMIT], [SearchMode.Hybrid, PAGE_LIMIT]], "retried once, in Hybrid");
+      sentSince(semantic, "alice", next, [asked({ mode: SearchMode.Hybrid, offset: PAGE_LIMIT }), asked({ mode: SearchMode.Hybrid, offset: PAGE_LIMIT })], "refused, then retried once, in Hybrid");
       same(await text(where(page)), "End of list · 25 messages", "the last page");
+      const previous = received(semantic, "alice").length;
       await page.getByRole("button", { name: "Previous page" }).click();
       await until(page, () => document.querySelector("ol.hits")?.getAttribute("start") === "1", "the first page again");
+      sentSince(semantic, "alice", previous, [asked({ mode: SearchMode.Hybrid })], "the first page, in Hybrid");
       // The pause again; every trigger meanwhile waits for its deadline.
       refuse(1);
+      const paused = received(semantic, "alice").length;
       await page.getByRole("button", { name: "Next page" }).click();
       await waiting.waitFor();
+      sentSince(semantic, "alice", paused, [asked({ mode: SearchMode.Hybrid, offset: PAGE_LIMIT })], "the refused later page");
       const before = issued.length;
       const log = received(semantic, "alice").length;
       await page.getByRole("button", { name: "Previous page" }).click();
@@ -231,7 +252,7 @@ test("an unavailable with its wait on a later page is retried in the same mode; 
       await semantic.advance(1_000);
       await until(page, () => document.querySelector("[data-search-summary]")?.textContent?.includes("(chosen)") === true && document.querySelector(".hit-sk") === null, "the newest search answered");
       same(issued.length, before + 1, "one request at the deadline");
-      same(received(semantic, "alice").slice(log), [asked({ mode: SearchMode.Lexical })], "the newest: Lexical, the first page");
+      sentSince(semantic, "alice", log, [asked({ mode: SearchMode.Lexical })], "the newest: Lexical, the first page");
       await audit(page, "after the retries");
     });
   } finally { semantic.service.fault = () => null; }
@@ -241,8 +262,10 @@ test("9g, N16: a hit opens the room at the message; one that retention removed s
   await world.join("alice", "incident-review");
   const kept = await world.say("alice", "incident-review", "root cause: the queue migration");
   await scene(world, "alice", "#/search", async ({ page }) => {
+    const start = received(world, "alice").length;
     await search(page, field(page), "queue");
     await answered(page);
+    sentSince(world, "alice", start, [asked({})], "one search");
     await hit(page, "incident-review", kept).locator("a").click();
     await until(page, (seq) => location.hash === `#/room/incident-review/m/${seq}`, "the room at the message", kept);
     await shows(message(page, kept), "Linked message", "the message, linked");
@@ -259,6 +282,7 @@ test("9g, N16: a hit opens the room at the message; one that retention removed s
     await gone.getByRole("link", { name: "Back to results" }).click();
     await hit(page, "incident-review", kept).waitFor();
     same(await page.evaluate(() => location.hash), "#/search", "back on the results");
+    sentSince(world, "alice", start, [asked({})], "the jumps and the way back sent no search");
   });
 });
 
@@ -283,9 +307,12 @@ test("N40: with the page-wide switch on, a search from the room and one from the
     await roomMenu(page).getByRole("menuitem", { name: "Search this room" }).click();
     await search(page, field(page), "ledger");
     await answered(page);
+    sentSince(world, "operator", start, [asked({ room: "n40-member" })], "from the room");
     same(await shownHits(page), [`n40-member#${own}`, `n40-member#${plain}`], "from the room: no message between other accounts");
+    const mast = received(world, "operator").length;
     await search(page, mastField(page), "ledger");
     await until(page, () => document.querySelector("[data-search-summary]")?.textContent?.includes("in 1 room") === true, "from the masthead: every member room");
+    sentSince(world, "operator", mast, [asked({})], "from the masthead");
     same(await shownHits(page), [`n40-member#${own}`, `n40-member#${plain}`], "from the masthead: none either");
     await page.evaluate(() => { location.hash = "#/room/n40-theirs"; });
     await message(page, theirsPlain).waitFor();
@@ -295,8 +322,10 @@ test("N40: with the page-wide switch on, a search from the room and one from the
     await roomMenu(page).getByRole("menuitem", { name: "Search this room" }).click();
     same(await text(notice(page, "administrator")), ADMINISTRATOR, "9i: the administrator's notice");
     await shows(main(page), "Room n40-theirs (as administrator)", "9i: the scope");
+    const theirs = received(world, "operator").length;
     await search(page, field(page), "ledger");
     await answered(page);
+    sentSince(world, "operator", theirs, [asked({ room: "n40-theirs" })], "in the room of others");
     same(await shownHits(page), [`n40-theirs#${theirsPlain}`], "in the room of others: no message between other accounts");
     same(received(world, "operator").slice(start), [asked({ room: "n40-member" }), asked({}), asked({ room: "n40-theirs" })], "every search with othersDirect false");
   });
@@ -314,8 +343,10 @@ test("taking back for search: an administrator's hits and excerpts in a room of 
     await page.locator("[data-admin-banner]").waitFor();
     await roomMenuButton(page).click();
     await roomMenu(page).getByRole("menuitem", { name: "Search this room" }).click();
+    const before = received(world, "operator").length;
     await search(page, field(page), "backfill");
     await answered(page);
+    sentSince(world, "operator", before, [asked({ room: "billing" })], "the administrator's search");
     same(await shownHits(page), [`billing#${reviewed}`, `billing#${started}`], "the administrator's hits");
     await audit(page, "while an administrator's hits are on screen");
   };
@@ -324,13 +355,16 @@ test("taking back for search: an administrator's hits and excerpts in a room of 
       await privileged(page);
       // The identity read the frame asks for waits: the hits go at the frame itself (purged), not with the confirmation.
       const whoami = await holding(page, "/api/v1/whoami", false, () => true);
+      const demoted = received(world, "operator").length;
       world.service.changeAccount("operator", "demote");
       await whoami.arrived;
       await hits(page).first().waitFor({ state: "detached" });
       same([await page.locator("[data-search-summary]").count(), await page.locator(".hit-sk").count() > 0], [0, true], "purged at the frame: no count; loading until the role is confirmed");
       await audit(page, "after the frame, the role unconfirmed");
+      sentSince(world, "operator", demoted, [], "nothing read while the role awaits its confirmation");
       await whoami.release();
       await page.locator('[data-search-failed="not-found"]').waitFor();
+      sentSince(world, "operator", demoted, [asked({ room: "billing" })], "read again once, as an ordinary account's");
       same(await hits(page).count(), 0, "no hit after the demotion");
       assert.ok(!(await main(page).innerText()).includes("backfill"), "no excerpt after the demotion");
       same(await page.locator("[data-search-summary]").count(), 0, "no count after the demotion");
@@ -355,15 +389,47 @@ test("taking back for search: an administrator's hits and excerpts in a room of 
         new MutationObserver(() => { if (document.querySelector("li[data-hit]") !== null) document.documentElement.dataset.painted = "true"; })
           .observe(document, { subtree: true, childList: true });
       });
-      const held = await holding(page, "/api/v1/search", true, () => true);
+      // Only the administrator's search is held: a request that reached the hold while it was released would be sent to
+      // the service a second time (the route's own fetch, then the browser's after the route is gone).
+      let first = true;
+      const held = await holding(page, "/api/v1/search", true, () => { const hold = first; first = false; return hold; });
+      const late = received(world, "operator").length;
       await search(page, field(page), "backfill");
       await held.arrived;
       world.service.changeAccount("operator", "demote");
       await until(page, () => !(document.querySelector("main#main")?.textContent ?? "").includes("(as administrator)"), "the demotion confirmed: no administrator's scope");
       await held.release();
       await page.locator('[data-search-failed="not-found"]').waitFor();
+      sentSince(world, "operator", late, [asked({ room: "billing" }), asked({ room: "billing" })], "the held search, then once again after the demotion");
       same(await page.evaluate(() => document.documentElement.dataset.painted ?? "no"), "no", "the search answered after the demotion was never painted");
       await audit(page, "after the late answer");
     });
   } finally { promoteAgain(); }
+});
+
+test("9b: on a room page, \"/\" outside an editable control opens search for that room with the query field focused; nothing is sent", async () => {
+  await world.join("alice", "slashed");
+  const posted = await world.say("alice", "slashed", "slash words");
+  await scene(world, "alice", "#/room/slashed", async ({ page }) => {
+    const start = received(world, "alice").length;
+    await message(page, posted).waitFor();
+    await page.evaluate(() => { (document.activeElement as HTMLElement | null)?.blur(); });
+    await page.keyboard.press("/");
+    await until(page, () => location.hash === "#/search" && document.activeElement?.getAttribute("aria-label") === "Search text", "the search page, its query field focused");
+    same([await scopeButton(page, "This room: slashed").getAttribute("aria-pressed"), await field(page).inputValue()], ["true", ""], "scoped to the room; no slash typed");
+    sentSince(world, "alice", start, [], "nothing sent before Enter");
+  });
+});
+
+test("9b: \"/\" in the composer and in the masthead's search field types a slash; the room page stays", async () => {
+  await world.join("alice", "typed-slash");
+  const posted = await world.say("alice", "typed-slash", "slash words");
+  await scene(world, "alice", "#/room/typed-slash", async ({ page }) => {
+    await message(page, posted).waitFor();
+    const box = composer(page).getByRole("textbox", { name: "Message" });
+    await redacted(() => box.press("/"), "press / in the composer");
+    same([await box.inputValue(), await page.evaluate(() => location.hash)], ["/", "#/room/typed-slash"], "the composer: a slash typed, the room stays");
+    await redacted(() => mastField(page).press("/"), "press / in the masthead's field");
+    same([await mastField(page).inputValue(), await page.evaluate(() => location.hash)], ["/", "#/room/typed-slash"], "the masthead's field: a slash typed, the room stays");
+  });
 });
