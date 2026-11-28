@@ -16,13 +16,14 @@
  * browser reports that the network is back (`online`).
  */
 import type { Identity } from "@ponygirls/blabber-api/blabber/api/Identity.js";
-import { Aborted, ApiFailure, FAILURE_CODE, NetworkFailure, type Api } from "./api.ts";
+import { Aborted, ApiFailure, FAILURE_CODE, InvalidResponse, NetworkFailure, type Api } from "./api.ts";
 import type { LiveRuntime } from "./live.ts";
 import { Workspace, type Clock, type WorkspaceEnd, type WorkspaceTiming } from "./workspace.ts";
 
 /**
  * `booting`: the identity is being read and nothing is shown (at load, and after a credential that may have been
- * replaced). `unreachable`: an identity read without a workspace got no answer or an error. `refused`: the server refuses
+ * replaced). `unreachable`: an identity read without a workspace got no answer or an error. `server-error`: it got an
+ * answer that is not the contract's (`invalid-response`): the server answered, with an error. `refused`: the server refuses
  * the page (`forbidden`: its origin or host is not the service's). `signed-in`: `serial` names the workspace (each is a
  * view of its own); `previous` names the account whose workspace this one replaced in this browser (view 3e), if another.
  */
@@ -30,6 +31,7 @@ export type ShellState =
   | { kind: "booting" }
   | { kind: "signed-out" }
   | { kind: "unreachable"; message: string }
+  | { kind: "server-error"; message: string }
   | { kind: "refused"; message: string }
   | { kind: "signed-in"; workspace: Workspace; serial: number; previous: string | null };
 
@@ -173,7 +175,9 @@ export class Shell {
     // Without a definitive answer a workspace goes on and a signed-out page stays signed out; with nothing to show (at
     // load, after a credential that may have been replaced) the page says that the server cannot be reached. The read
     // is made again after the back-off, and not before the server's Retry-After.
-    if (this.state.kind === "booting") this.set({ kind: "unreachable", message: error.message });
+    if (this.state.kind === "booting" || this.state.kind === "unreachable" || this.state.kind === "server-error") {
+      this.set(error instanceof InvalidResponse ? { kind: "server-error", message: error.message } : { kind: "unreachable", message: error.message });
+    }
     this.failures++;
     const backOff = Math.min(this.deps.identity.maxRetryMs, this.deps.identity.firstRetryMs * 2 ** (this.failures - 1));
     const wait = Math.max(backOff, error instanceof ApiFailure && error.retryAfterMs !== null ? error.retryAfterMs : 0);
