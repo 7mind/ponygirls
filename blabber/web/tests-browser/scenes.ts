@@ -40,10 +40,10 @@ export async function shows(locator: Locator, text: string, what: string): Promi
 export async function lacks(locator: Locator, text: string, what: string): Promise<void> {
   assert.ok(!(await locator.innerText()).includes(text), `expected no ${what}`);
 }
-/** Waits until `holds` (a function run in the page with `arg`; the page's policy forbids evaluating strings) is true;
+/** Waits until `holds` (a function run in the page; the page's policy forbids evaluating strings) is true;
  * the failure names only `what`. */
-export async function until<A>(page: Page, holds: (arg: A) => boolean, what: string, arg?: A): Promise<void> {
-  await page.waitForFunction(holds, arg as A, { polling: 50 }).catch((error: unknown) => {
+export async function until(page: Page, holds: () => boolean, what: string): Promise<void> {
+  await page.waitForFunction(holds, undefined, { polling: 50 }).catch((error: unknown) => {
     throw new assert.AssertionError({ message: `expected ${what} (${error instanceof Error ? error.message.split("\n")[0] : "failure"})` });
   });
 }

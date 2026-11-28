@@ -256,11 +256,11 @@ export class Workspace {
     if (data !== undefined && data.timeline.target !== null) { data.timeline.target = null; this.changed(); }
   }
 
-  /** The person asked to reconnect now. */
-  reconnect(): void { this.live?.reconnect(); }
-
-  /** The browser's network came back. */
-  online(): void { this.live?.reconnect(); }
+  /** The person asked to reconnect now, or the browser's network came back: the socket, and every read again. */
+  reconnect(): void {
+    this.live?.reconnect();
+    this.resync();
+  }
 
   /** The tab became visible or hidden: a hidden tab reports no room, a returning one reads everything again. */
   setVisible(visible: boolean): void {
