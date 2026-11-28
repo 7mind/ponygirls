@@ -151,10 +151,10 @@ export interface IndexHold {
 export interface IndexControl {
   /**
    * Resolves once every message posted in `room` before the call and not held is embedded. `room` is a room of
-   * `meaningRoom()`, whose id sorts before every other room's.
+   * `meaningRoom` (`suite/meaning.ts`), whose id sorts before every other case's room.
    */
   settled(room: string): Promise<void>;
-  /** Keeps every message posted from now on whose body contains `marker` unembedded until the hold is released. */
+  /** Keeps every message whose body contains `marker` and that is not embedded yet unembedded until the hold is released. */
   hold(marker: string): IndexHold;
 }
 
