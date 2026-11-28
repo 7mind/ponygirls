@@ -154,6 +154,15 @@ export function roomArchived(view: RoomView, entry: RoomEntry | null): boolean {
   return info !== null && info.archivedAt !== undefined;
 }
 
+/** Input types that take no typed text: "/" there is no character typed into a field. */
+const NOT_TYPED = new Set(["button", "checkbox", "color", "file", "hidden", "image", "radio", "range", "reset", "submit"]);
+/** Whether a key pressed in `target` types into an editable control (a text field, the composer, a select, editable content). */
+function editable(target: EventTarget | null): boolean {
+  if (!(target instanceof HTMLElement)) return false;
+  if (target.isContentEditable || target instanceof HTMLTextAreaElement || target instanceof HTMLSelectElement) return true;
+  return target instanceof HTMLInputElement && !NOT_TYPED.has(target.type);
+}
+
 /** The room page (choice 1): rail, timeline with the composer below it, a roster that can be collapsed; drawers when narrow. */
 export function RoomPage({ view, entry, rooms, account, bar, stale, now, loadOlder, retryTimeline, retryOlder, retryRoster, dismissTarget, composer, join, leave, actions, pending,
   pendingActions, readFrom, displayed, message, remove, admin, search, fromSearch }: RoomPageProps) {
@@ -186,6 +195,21 @@ export function RoomPage({ view, entry, rooms, account, bar, stale, now, loadOld
   useEffect(() => { setDrawer("none"); setLeaveError(null); }, [view.id]);
 
   const readable = view.access === "readable";
+  // View 9b: "/" pressed outside an editable control (and outside a dialog) searches this room, as its menu's "Search
+  // this room" does; in the composer and every other editable control it types a slash.
+  const searchHere = useRef(search);
+  searchHere.current = readable ? search : null;
+  useEffect(() => {
+    const key = (event: KeyboardEvent) => {
+      const start = searchHere.current;
+      if (start === null || event.key !== "/" || event.ctrlKey || event.metaKey || event.altKey || event.isComposing || event.defaultPrevented || editable(event.target)
+        || (event.target instanceof Element && event.target.closest('[role="dialog"], [role="alertdialog"]') !== null)) return;
+      event.preventDefault();
+      start();
+    };
+    document.addEventListener("keydown", key);
+    return () => document.removeEventListener("keydown", key);
+  }, []);
   const roster = view.roster.value;
   const participants: readonly Participant[] = roster?.participants ?? [];
   const names: Names = {
