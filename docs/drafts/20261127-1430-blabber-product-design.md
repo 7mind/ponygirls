@@ -3324,8 +3324,8 @@ reader agent's fact sheet with file and line), and `git diff --stat main...produ
 the tests, and `git show --stat` of its head (through a reader agent, checked where quoted). On
 `product/blabber-u15p` at `7d5ba4c2`: `blabber/README.md` ("Web root"), `nix/tests/blabber-proxy.nix`, the module's
 `webRoot` (through a reader agent). In the orchestrator's working directory: `owner-decisions.md`,
-`contract-rulings-5.md` to `-7.md`, `units/` (the final reports of U8, U10, U5b, U15, U15-A, U15-B, the reviews of U10,
-U15 and its second round, and `u15-carried-findings.md`; the reports of U5b through a reader agent), the blocks
+`contract-rulings-5.md` to `-7.md`, `units/` (the final reports of U8, U10, U5b, U15, U15-A, U15-B, the review of U10 and,
+through a reader agent, the reviews of U15, and `u15-carried-findings.md`; the reports of U5b through a reader agent), the blocks
 "STATE AT" of `RESUME.md` from 12:06 to 14:05 UTC on 2026-11-28 and one block of 20:3x UTC on 2026-11-27, the entries
 of `STATE.md` from 19:36 UTC on 2026-11-27 to 14:05 UTC on 2026-11-28 found by searching it, and
 `land-verified.sh`. Not read for revision 3: the server's sources beyond the README, the reviews of U8, U13 and U5b
@@ -3383,14 +3383,14 @@ Not read: Manure's and Chronicle's HTTP code beyond their size; the web sources 
 Darwin launcher of the sandbox; the cross-service test drivers beyond the lines cited.
 
 
-## Appendix A. The model `blabber.api` 0.2.0 (`product/blabber` at `2c444ad4`)
+## Appendix A. The model `blabber.api` 0.2.0 (`product/blabber` at `83434bc5`)
 
 ```baboon
 model blabber.api
 version "0.2.0"
 
 // Product contract; the only version the server speaks. It incorporates the contract rulings of 2026-11-27 (R1 to
-// R30, R34 to R36 and the owner decisions Q208 to Q210 and Q213); these comments, blabber/README.md and the tests are
+// R30, R34 to R48 and the owner decisions Q208 to Q210 and Q213); these comments, blabber/README.md and the tests are
 // their reference. Frozen since the rulings R24 to R30: a change needs a ruling of the contract's owner.
 // Sequence numbers are per room, have no gaps and are bounded by i32; the server refuses a post beyond the bound.
 // Every timestamp is ISO-8601 UTC with exactly three fraction digits: 2026-11-27T16:00:00.000Z, never
@@ -3401,6 +3401,14 @@ version "0.2.0"
 // it is served as the current version; a version that GET /api/versions does not list, or the header more than once
 // (also with equal values), is version-mismatch (400). A request authenticated by a browser session carries the header
 // X-Account-Actor with Identity.actor (not whoami, not the socket); another account's actor is conflict.
+// Credentials (R49, R50): Authorization: Bearer <token>, the scheme in any case (bearer, Bearer, BEARER), or the session
+// cookie of a browser session. A request with two credentials (a bearer token beside a session cookie, or two
+// Authorization headers) is unauthorized without either being evaluated, whether or not one would be valid; on the live
+// route it is opened and closed with 4401. Every request but GET /api/versions and GET /api/v1/health names in Host one
+// of the service's hosts and carries at most one Origin, one of its origins (otherwise forbidden). Those two need no
+// credential and ignore Host, Origin and X-Blabber-Version (R52, as Haystack treats its health and discovery routes).
+// The routes under /api/account speak the shared account protocol, its error body ({error:{code,message}}) included;
+// Failure is the error body of /api/v1 (R51).
 // Syntax (R28), which a client may check before sending; a violation is invalid: room id [a-z0-9][a-z0-9._-]{0,62};
 // nick [a-z0-9][a-z0-9._-]{0,31}, and not "human", the nick of every person; about and topic at most Limits.aboutChars
 // and Limits.topicChars characters (code points), without control characters; session key <harness>:<session id> with
@@ -3408,8 +3416,9 @@ version "0.2.0"
 data VersionInfo { current: str minimum: str supported: lst[str] }
 // code and status: unauthorized 401, forbidden 403, not-found 404, invalid 400, version-mismatch 400, conflict 409,
 // rate-limited 429 (with Retry-After: the whole seconds, at least 1, until the request would be admitted), too-large 413,
-// unavailable 503. Where each applies:
-// unauthorized: a missing, unknown, disabled or revoked credential.
+// unavailable 503 (with Retry-After, R51: every 429 and every 503 of /api/v1 and of /api/account carries it). Where each
+// applies:
+// unauthorized: a missing, unknown, disabled or revoked credential; two credentials at once (R50).
 // forbidden: a route used with the other kind of credential (the caller is authenticated); archive by a caller that is
 // not an administrator on a browser session, before the room is looked at; post and pull without the caller's own
 // participant for that session key, say and read-mark without the caller's person, and pull and read-mark without an
@@ -3428,6 +3437,8 @@ data VersionInfo { current: str minimum: str supported: lst[str] }
 // participants; a nick held by another active session of the account; an exhausted room sequence; attach and join
 // in an archived room, and a new post or say there by a caller that has a participant record in it, with the message
 // "room is archived".
+// unavailable: a search mode the server does not serve, or a query that could not be embedded (SearchCapabilities);
+// a search while what the caller may see is changing (R44: SearchRequest), with Retry-After.
 // reason (R27): a stable word for a refusal that a client must tell apart, absent unless listed here; a client ignores
 // a word it does not know and never compares message texts. duplicate-body (conflict; post, say); room-archived
 // (conflict; attach, join, post, say); room-full (conflict; attach, join); nick-taken (conflict; attach);
@@ -3628,12 +3639,36 @@ enum SearchMode { Lexical Semantic Hybrid }
 // direct: only direct messages (true) or only room messages (false). sender: only messages of this account.
 // includeArchived: also messages of archived rooms. othersDirect: as in HistoryRequest.
 // An account without any room in scope gets an empty result.
+// query: 1 to 2048 UTF-16 units, without NUL; a blank query (only white space and line terminators as JavaScript's trim
+// removes them) is invalid (R37). limit: 1 to 50. offset: below the mode's
+// rankingLimit, else invalid; a client pages within rankingLimit (R43). sender: an account id; a malformed one is
+// invalid, a well-formed one without a visible message (or without an account) gives an empty result (R46).
+// Order of refusals (R38): an undecodable body or a malformed room id, invalid; then a named room that is absent or
+// that the caller may not read, not-found, with the same code and message in both cases, before any other member is
+// judged; then the remaining members (query, limit, offset, sender), invalid; then othersDirect without the right to
+// it, forbidden; then a mode the server does not serve, unavailable; then a scope of more than 512 rooms, invalid
+// (counted after archived rooms are dropped; a named room counts as one, R41); then an empty scope gives an empty
+// result; then a failed query embedding, unavailable.
+// An empty scope answers with the requested mode, its countScope and rankingLimit, total 0 and pending 0, and does not
+// call the embedding endpoint (R39). A named archived room without includeArchived is an empty scope (R40).
+// R44: while what the caller may see is changing under the search (the scope changed on each of the server's bounded
+// re-reads), the answer is unavailable (503) with Retry-After and a message of its own, without a reason; a client
+// retries after the stated time and classifies by the code, never by the text. An answer that asks to retry must never
+// depend on the existence of a message the caller may not read.
+// Search never returns a message past its retention time, also before the sweep removed it; history may show it until
+// the sweep, which purges it from the index (R45).
+// R48: while a sender's indexing preference (Q207, as in the other tools) is off, no search by anybody finds or counts
+// its messages and no call to the embedding endpoint carries their text; what was indexed before is kept; turning it on
+// again resumes without sending unchanged text again; retention purges regardless. Until accounts exist the preference
+// is one constant of the server's configuration; a preference that changes while the server runs must meet R48.
 root data SearchRequest { query: str mode: SearchMode room: opt[str] direct: opt[bit] sender: opt[str] includeArchived: bit othersDirect: bit offset: i32 limit: i32 }
 // message: the message as it is now, read under the rules of history. chunkStart, chunkEnd: the UTF-16 offsets,
 // in its body, of the chunk that ranked best. They name a chunk, not a match: a semantic hit need not contain a word
-// of the query.
+// of the query. score: comparable within one answer only; its scale differs per mode (R47).
 data SearchHit { message: Message chunkStart: i32 chunkEnd: i32 score: f64 }
 // hits, total and pending describe one state. total never counts a message the caller may not see.
+// countScope: ExactMatches (Lexical: total counts every match, rankingLimit absent) or CandidateWindow (Semantic and
+// Hybrid: total counts the candidate window, rankingLimit its size), as the shared retrieval library reports it (R42).
 // pending: messages in the query's scope that are not yet embedded for semantic search; 0 for Lexical.
 root data SearchResult { hits: lst[SearchHit] mode: SearchMode countScope: str total: i64 rankingLimit: opt[i32] pending: i64 }
 // GET with a browser session or a bearer token (Q208). modes: the modes for room messages: Lexical always; Semantic
@@ -3653,12 +3688,44 @@ root data SearchCapabilities { modes: lst[SearchMode] directModes: lst[SearchMod
 // ended; 1000 the peer closed; 1001 the server's heartbeat was not answered; 1003 a frame that is not text; 1007 a
 // text frame that is not a valid ping; 1009 a fragmented message; 1013 too many sockets, too many frames waiting, or
 // an outage: retry later.
+// The upgrade (R53, R33, R49, R50), the first that applies: the version header (version-mismatch); the Host and Origin
+// rule and the caller: a bearer token, in any case of the scheme, forbidden and not upgraded; then exactly one Origin, one
+// of the service's (forbidden); then a valid HTTP/1.1 WebSocket handshake (invalid); then without a credential that
+// authenticates (none, an unknown, malformed or disabled token, two credentials) opened and closed with 4401; beyond the
+// socket limits opened and closed with 1013. GET only: POST /api/v1/live is not-found.
+// The rest of the socket's behaviour (R53), as the server does it:
+// - Nothing is sent on connecting. A socket owes frames in this order: a close (which discards everything else), control
+//   frames (pongs, the server's heartbeat pings), rooms, then pending rooms by room id.
+// - A room hint carries the room's head when the frame is written. Commits not yet sent are kept per room, one hint per
+//   room per send; a commit gets a hint eventually, without a deadline and without one hint per commit.
+// - A written sight of a person (a report's start and its refreshes, at most once per third of the presence window
+//   while a report stands) and a withdrawal are commits of the room: members get its hint. A silent open socket keeps
+//   the person Online for at most the presence window after the last written sight. A ping naming a room in which the
+//   account has no active person is accepted and changes nothing; the report time is kept through leave, removal and
+//   rejoin. An agent's sight and its ageing are no commit.
+// - An administrator's sockets are offered every room's commits; rooms is sent when the set of rooms it may read
+//   changes (any new room). A direct message between others is the same room hint, to a member who is no party too.
+// - A hint pending for a room the account may no longer read is dropped and rooms is sent instead; a change of the
+//   account (its role, its being enabled) sends rooms even when the list did not change, or closes with 4401 when the
+//   session no longer authenticates. A join of a new room sends rooms, then the room's hint.
+// - The client's close is answered with 1000 whatever its code. A text frame longer than the service's frame limit ends
+//   the connection without a close frame (the client sees 1006). A ping is the six members of this frame, each once:
+//   nonce 1 to 64 code points without control characters, clientTs a JSON number finite as a 64-bit float (echoed as
+//   that float), serverTs and head null, room null or a room id; anything else is 1007. A pong's serverTs is the
+//   service's clock in epoch milliseconds.
+// - 1013 for the frames waiting to be written counts the rendered control frames not yet written, the one being
+//   written included, against the service's bounds. The heartbeat's first ping is one heartbeat after the open, with an
+//   8-byte payload; the socket closes with 1001 at the next heartbeat when that ping got no pong with its payload.
+// - An ended session's sockets close with 4401 at once; one that stops authenticating without that is closed at its
+//   next received frame, heartbeat or frame to send. When a socket ends, by a close frame or the end of the transport,
+//   its report is withdrawn; the service's end withdraws every report and ends its connections without a close frame.
 root data LiveFrame { kind: str nonce: opt[str] clientTs: opt[f64] serverTs: opt[f64] room: opt[str] head: opt[i32] }
 ```
 
-This is the text of `blabber/models/current.baboon` on `product/blabber` at `2c444ad4`, byte for byte. Its first
+This is the text of `blabber/models/current.baboon` on `product/blabber` at `83434bc5`, byte for byte (33105 bytes). Its first
 form, the appendix of the first version, was compiled unchanged with Baboon 0.0.200 in U1 **[run]** (U1's builder); the rulings
-since then changed comments, members and enum values.
+since then changed comments, members and enum values; since `2c444ad4` (revision 2's appendix) only comments changed
+(R37 to R53).
 
 ## Appendix B. The open questions of the four surveys
 
