@@ -31,15 +31,30 @@ final class AccountRepliesSuite extends munit.FunSuite {
   private def respond(status: Status, body: Json): Response[IO] = Response[IO](status).withEntity(body.noSpaces)
   private def reply(cookie: CookieEffect): AccountReply = AccountReply(200, Json.obj(), cookie, None, Vector.empty)
 
-  test("a reply that keeps the cookie does not build the session-ending effect; one that sets a cookie runs it once") {
+  test("a reply that keeps the cookie neither builds nor runs the session-ending effect; one that sets a cookie builds and runs it once") {
     val built = new AtomicInteger
-    def replaced: IO[Unit] = { built.incrementAndGet(); IO.unit }
+    val ran = new AtomicInteger
+    def replaced: IO[Unit] = { built.incrementAndGet(); IO(ran.incrementAndGet()).void }
     val kept = AccountReplies.write(reply(CookieEffect.Keep), respond, _ => IO.unit, secret => Header.Raw(CIString("Set-Cookie"), secret), replaced)
       .unsafeRunSync()
-    assertEquals((kept.status, built.get), (Status.Ok, 0))
-    val set = AccountReplies.write(reply(CookieEffect.Set("new")), respond, _ => IO.unit, secret => Header.Raw(CIString("Set-Cookie"), secret), replaced)
+    assertEquals((kept.status, built.get, ran.get), (Status.Ok, 0, 0))
+    val set = AccountReplies.write(reply(CookieEffect.Set("synthetic-cookie-value")), respond, _ => IO.unit,
+      secret => Header.Raw(CIString("Set-Cookie"), secret), replaced).unsafeRunSync()
+    assert(set.headers.get(CIString("Set-Cookie")).map(_.toList.map(_.value)).contains(List("synthetic-cookie-value")), "the new session's cookie differs")
+    assertEquals((built.get, ran.get), (1, 1))
+  }
+
+  test("a reply with a wait carries it as Retry-After, after its status and body; one without carries none") {
+    val events = new java.util.concurrent.ConcurrentLinkedQueue[AccountEvent]
+    val limited = AccountReply(429, Json.obj("error" -> Json.obj("code" -> Json.fromString("rate-limited"))), CookieEffect.Keep, Some(7L),
+      Vector(AccountEvent(AccountEventKind.Signup, None, Some("synthetic"), None, "client-a")))
+    val response = AccountReplies.write(limited, respond, event => IO(events.add(event)).void, secret => Header.Raw(CIString("Set-Cookie"), secret),
+      IO.unit).unsafeRunSync()
+    assertEquals((response.status, response.headers.get(CIString("Retry-After")).map(_.toList.map(_.value)), events.size),
+      (Status.TooManyRequests, Some(List("7")), 1))
+    val plain = AccountReplies.write(reply(CookieEffect.Keep), respond, _ => IO.unit, secret => Header.Raw(CIString("Set-Cookie"), secret), IO.unit)
       .unsafeRunSync()
-    assertEquals((set.headers.get(CIString("Set-Cookie")).map(_.head.value), built.get), (Some("new"), 1))
+    assertEquals(plain.headers.get(CIString("Retry-After")), None)
   }
 
   test("the account plane does not call endSession for a dispatched reply that keeps the presented cookie") {
