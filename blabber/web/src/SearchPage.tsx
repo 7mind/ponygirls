@@ -4,13 +4,12 @@
  * 9i), the mode (Automatic or one the server lists), the kind (Q207: All / Room messages / Direct messages), the sender
  * account (N17, a free-text field) and archived rooms. A search runs when the person presses Enter (or presses Search, or
  * changes a filter control of a search already made, which submits the form as it stands, exactly as Enter does), never
- * while they type. What the results say (summary, scope, query, the not-found room) is the page's own search, never the
- * form's draft. Handles, room ids, the server's messages and
+ * while they type. What the results say (summary, scope, query, the not-found room, the administrator's notice) is the
+ * page's own search, never the form's draft, whose scope has its own indicator (the chip of 9i). Handles, room ids, the server's messages and
  * excerpts are plain text; an excerpt is a chunk of a Markdown body, cut anywhere, so it is shown as text with the words of
  * the query marked, never formatted (`excerptOf`).
  */
 import { useEffect, useState, type FormEvent, type ReactNode } from "react";
-import type { RoomEntry } from "@ponygirls/blabber-api/blabber/api/RoomEntry.js";
 import { SearchMode } from "@ponygirls/blabber-api/blabber/api/SearchMode.js";
 import type { SearchHit } from "@ponygirls/blabber-api/blabber/api/SearchHit.js";
 import { ParticipantKind } from "@ponygirls/blabber-api/blabber/api/ParticipantKind.js";
@@ -86,7 +85,6 @@ export interface SearchActions {
 export interface SearchPageProps {
   search: SearchSnapshot;
   account: string;
-  rooms: readonly RoomEntry[] | null;
   /** An administrator's room of which the account is no member (9i). */
   privileged(room: string): boolean;
   /** The route's `Retry-After` deadline (P5), if any. */
@@ -134,7 +132,7 @@ function initialForm(search: SearchSnapshot): Form {
   return { query: "", mode: "automatic", kind: "all", sender: "", includeArchived: false, room: search.scoped ? search.origin : null };
 }
 
-export function SearchPage({ search, account, rooms, privileged, pacedUntil, offline, updateRequired, notice, now, actions }: SearchPageProps) {
+export function SearchPage({ search, account, privileged, pacedUntil, offline, updateRequired, notice, now, actions }: SearchPageProps) {
   const [form, setForm] = useState<Form>(() => initialForm(search));
   // The modes offered come from the capabilities, read once the page is shown (and by a search when stale).
   useEffect(() => { actions.wantModes(); }, []);
@@ -170,9 +168,8 @@ export function SearchPage({ search, account, rooms, privileged, pacedUntil, off
   const kinds = <div className="segmented" role="group" aria-label="Kind of message">
     {KINDS.map((entry) => <button key={entry.kind} type="button" aria-pressed={form.kind === entry.kind} onClick={() => change({ kind: entry.kind })}>{entry.label}</button>)}</div>;
 
-  // Which rooms a search of every member room covers (the summary's "in <n> rooms"), from the room list.
-  const scopeWords = (asked: SearchSpec) => asked.room !== null ? `in ${asked.room}`
-    : rooms === null ? "in your rooms" : roomCount(rooms.filter((entry) => entry.member && (asked.includeArchived || entry.room.archivedAt === undefined)).length);
+  // Which rooms the page's search covers (the summary's "in <n> rooms"): the count of the room list when it was made.
+  const scopeWords = (shown: Page) => shown.spec.room !== null ? `in ${shown.spec.room}` : shown.scopeRooms === null ? "in your rooms" : roomCount(shown.scopeRooms);
   const done = page !== null && page.status === "done" && page.result !== null && shownSpec !== null ? { page, result: page.result, spec: shownSpec } : null;
 
   const notices: ReactNode[] = [];
@@ -180,7 +177,8 @@ export function SearchPage({ search, account, rooms, privileged, pacedUntil, off
   if (done !== null && done.result.pending > 0n) notices.push(<div key="pending" className="notice" role="status" data-search-notice="pending"><UiIcon name="info" /><div className="grow">{pendingWords(done.result.pending)}</div></div>);
   if (done !== null && done.page.fallback === null && search.capabilities !== null && !offeredModes(search.capabilities, done.spec.kind).some((mode) => mode !== SearchMode.Lexical))
     notices.push(<div key="lexical" className="notice notice-neutral" role="status" data-search-notice="no-semantic"><UiIcon name="info" /><div className="grow">{SEARCH_WORDS.noSemantic}</div></div>);
-  if (administrator) notices.push(<div key="administrator" className="notice notice-warn" role="status" data-search-notice="administrator"><UiIcon name="shield" /><div className="grow"><strong>{SEARCH_WORDS.administrator}</strong>{SEARCH_WORDS.administratorRest}</div></div>);
+  // The notice of 9i belongs to the result page and follows its scope; the draft's scope has the chip.
+  if (shownSpec !== null && shownSpec.room !== null && privileged(shownSpec.room)) notices.push(<div key="administrator" className="notice notice-warn" role="status" data-search-notice="administrator"><UiIcon name="shield" /><div className="grow"><strong>{SEARCH_WORDS.administrator}</strong>{SEARCH_WORDS.administratorRest}</div></div>);
 
   return <main className="search-page" id="main" tabIndex={-1}>
     {notice}
@@ -200,7 +198,7 @@ export function SearchPage({ search, account, rooms, privileged, pacedUntil, off
       <label className="check"><input type="checkbox" checked={form.includeArchived} disabled={offline} onChange={(event) => change({ includeArchived: event.target.checked })} />Include archived rooms</label>
     </div>
     {search.check !== null && <p className="search-check" role="alert" data-search-check={search.check.kind}>{checkWords(search.check)}</p>}
-    {done !== null && <p className="search-summary" data-search-summary="">Mode <strong>{MODE_WORDS[done.page.mode!]}</strong>{` ${done.page.automatic ? "(automatic)" : "(chosen)"} · ${countWords(done)} · ${scopeWords(done.spec)}`}</p>}
+    {done !== null && <p className="search-summary" data-search-summary="">Mode <strong>{MODE_WORDS[done.page.mode!]}</strong>{` ${done.page.automatic ? "(automatic)" : "(chosen)"} · ${countWords(done)} · ${scopeWords(done.page)}`}</p>}
     {notices.length > 0 && <div className="search-notices">{notices}</div>}
     <section className={`search-results${offline ? " is-stale" : ""}`} aria-label="Search results">
       <Results page={page} account={account} now={now} waitUntil={waitUntil} actions={actions} change={change} />
@@ -244,8 +242,9 @@ function Results({ page, account, now, waitUntil, actions, change }: {
   const next = nextOffset({ offset: page.offset, result });
   const previous = page.offset > 0 ? Math.max(0, page.offset - SEARCH_PAGE_LIMIT) : null;
   const first = page.offset + 1, last = page.offset + result.hits.length;
-  // The end of a ranking mode's candidate window (R42, R43): the page reached the window's boundary, whatever `total` says.
-  const windowEnd = next === null && result.countScope === COUNT_SCOPE.window && result.rankingLimit !== undefined && page.offset + SEARCH_PAGE_LIMIT >= result.rankingLimit;
+  // The end of a ranking mode's candidate window (R42, R43): the result itself reached the window's boundary, whatever
+  // `total` says; a result that ended before it ends the list, though the requested range reaches the boundary.
+  const windowEnd = next === null && result.countScope === COUNT_SCOPE.window && result.rankingLimit !== undefined && last >= result.rankingLimit;
   const where = result.hits.length === 0 ? SEARCH_WORDS.emptyPage
     : next !== null ? `${formatInt(first)}–${formatInt(last)} of ${formatInt(Number(result.total))}`
     : windowEnd ? `${SEARCH_WORDS.windowEnd} · ${formatInt(first)}–${formatInt(last)}` : `End of list · ${messages(result.total)}`;

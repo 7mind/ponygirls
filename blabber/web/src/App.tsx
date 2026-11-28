@@ -202,8 +202,7 @@ function SignedIn({ workspace, previous, route, replace, now }: { workspace: Wor
   const mastSearch = {
     offline, updateRequired: snapshot.updateRequired,
     search: (query: string) => {
-      workspace.beginSearch(searchOrigin, false);
-      workspace.submitSearch({ query, mode: "automatic", kind: "all", sender: "", includeArchived: false, room: null });
+      workspace.submitSearchAfresh(searchOrigin, { query, mode: "automatic", kind: "all", sender: "", includeArchived: false, room: null });
       location.hash = SEARCH_HASH;
     },
   };
@@ -298,7 +297,7 @@ function SignedIn({ workspace, previous, route, replace, now }: { workspace: Wor
     </main>;
   } else if (shown.name === "connect") page = <Connect account={identity.userId} origin={location.origin} notice={update} />;
   // An administrator's search in a room the last list did not show as a member room is the search of 9i.
-  else if (shown.name === "search") page = <SearchPage key={snapshot.search.generation} search={snapshot.search} account={identity.userId} rooms={snapshot.rooms.value}
+  else if (shown.name === "search") page = <SearchPage key={snapshot.search.generation} search={snapshot.search} account={identity.userId}
     privileged={(id) => identity.admin && membership.current.get(id) !== true} pacedUntil={snapshot.paced.get("search") ?? null} offline={offline}
     updateRequired={snapshot.updateRequired} notice={update} now={now} actions={searchActions} />;
   // An administrator's room whose membership no list has told yet: the list's failure, with its Retry, while it fails.

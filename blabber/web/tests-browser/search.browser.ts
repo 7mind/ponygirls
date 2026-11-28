@@ -320,11 +320,11 @@ test("N40: with the page-wide switch on, a search from the room and one from the
     await message(page, theirsBetween).waitFor();
     await roomMenuButton(page).click();
     await roomMenu(page).getByRole("menuitem", { name: "Search this room" }).click();
-    same(await text(notice(page, "administrator")), ADMINISTRATOR, "9i: the administrator's notice");
     await shows(main(page), "Room n40-theirs (as administrator)", "9i: the scope");
     const theirs = received(world, "operator").length;
     await search(page, field(page), "ledger");
     await answered(page);
+    same(await text(notice(page, "administrator")), ADMINISTRATOR, "9i: the administrator's notice");
     sentSince(world, "operator", theirs, [asked({ room: "n40-theirs" })], "in the room of others");
     same(await shownHits(page), [`n40-theirs#${theirsPlain}`], "in the room of others: no message between other accounts");
     same(received(world, "operator").slice(start), [asked({ room: "n40-member" }), asked({}), asked({ room: "n40-theirs" })], "every search with othersDirect false");
@@ -431,5 +431,61 @@ test("9b: \"/\" in the composer and in the masthead's search field types a slash
     same([await box.inputValue(), await page.evaluate(() => location.hash)], ["/", "#/room/typed-slash"], "the composer: a slash typed, the room stays");
     await redacted(() => mastField(page).press("/"), "press / in the masthead's field");
     same([await mastField(page).inputValue(), await page.evaluate(() => location.hash)], ["/", "#/room/typed-slash"], "the masthead's field: a slash typed, the room stays");
+  });
+});
+
+test("a refused submission from the masthead changes nothing but the refusal (U18-REFUSED-SUBMISSION): a blank query with results on screen", async () => {
+  await world.join("alice", "mast-kept");
+  const posted = await world.say("alice", "mast-kept", "mastkept words");
+  await scene(world, "alice", "#/search", async ({ page }) => {
+    await search(page, mastField(page), "mastkept");
+    await answered(page);
+    same(await shownHits(page), [`mast-kept#${posted}`], "the hits");
+    const summary = await text(page.locator("[data-search-summary]"));
+    const start = received(world, "alice").length;
+    await search(page, mastField(page), "   ");
+    await page.locator('[data-search-check="blank"]').waitFor();
+    same(await shownHits(page), [`mast-kept#${posted}`], "the hits on screen stay");
+    same([await text(page.locator("[data-search-summary]")), await field(page).inputValue()], [summary, "mastkept"], "with their labels and their query");
+    sentSince(world, "alice", start, [], "nothing sent");
+  });
+});
+
+test("labels belong to the page shown (U18-RESULT-LABELS): the number of rooms of an all-my-rooms result stays when the room list changes", async () => {
+  await world.join("alice", "count-a");
+  await world.join("alice", "count-b");
+  const posted = await world.say("alice", "count-a", "countedword here");
+  await scene(world, "alice", "#/search", async ({ page }) => {
+    await search(page, mastField(page), "countedword");
+    await answered(page);
+    // The world is shared: the account is a member of the rooms of earlier cases too.
+    const summary = await text(page.locator("[data-search-summary]"));
+    assert.ok(/^Mode Lexical \(automatic\) · 1 message · in \d+ rooms$/.test(summary), "the rooms at the time of the search");
+    await world.join("alice", "count-c");
+    await page.evaluate(() => { location.hash = "#/rooms"; });
+    await page.locator('a[href="#/room/count-c"]').waitFor();
+    await page.evaluate(() => { location.hash = "#/search"; });
+    await answered(page);
+    same([await shownHits(page), await text(page.locator("[data-search-summary]"))], [[`count-a#${posted}`], summary], "the result's label: the rooms at the time of the search");
+  });
+});
+
+test("labels belong to the page shown (U18-RESULT-LABELS): the administrator's notice follows the result page's scope; a refused draft of a room of others has only its own indicator", async () => {
+  await world.join("operator", "labels-own");
+  await world.join("alice", "labels-theirs");
+  const own = await world.say("operator", "labels-own", "labelsword of my own");
+  await world.say("alice", "labels-theirs", "labelsword of others");
+  await scene(world, "operator", "#/room/labels-theirs", async ({ page }) => {
+    await page.locator("[data-admin-banner]").waitFor();
+    await search(page, mastField(page), "labelsword");
+    await answered(page);
+    same([await shownHits(page), await notice(page, "administrator").count()], [[`labels-own#${own}`], 0], "every member room: no administrator's notice");
+    const start = received(world, "operator").length;
+    await redacted(() => field(page).fill(""), "empty the query");
+    await scopeButton(page, "This room: labels-theirs").click();
+    await page.locator('[data-search-check="blank"]').waitFor();
+    await shows(main(page), "Room labels-theirs (as administrator)", "the draft's scope: its own indicator");
+    same([await shownHits(page), await notice(page, "administrator").count()], [[`labels-own#${own}`], 0], "the result of every member room stays, without the administrator's notice");
+    sentSince(world, "operator", start, [], "nothing sent");
   });
 });
