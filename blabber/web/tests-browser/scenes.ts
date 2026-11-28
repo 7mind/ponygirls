@@ -4,17 +4,18 @@
  * secret (the repository's rule for test output). Messages are found by their sequence (`data-seq`).
  */
 import assert from "node:assert/strict";
-import type { BrowserContext, Locator, Page } from "playwright-core";
+import type { BrowserContext, Locator, Page, Route } from "playwright-core";
 import type { World } from "./harness.ts";
 
 export interface Scene { context: BrowserContext; page: Page; errors: string[]; session: string | null }
 
 /** One case: a fresh profile (signed in as `account`, or signed out), its page at `hash`, no page error at the end. */
 export async function scene(world: World, account: string | null, hash: string, body: (scene: Scene) => Promise<void>,
-  options: { width?: number; height?: number; colorScheme?: "light" | "dark"; holdLive?: boolean } = {}): Promise<void> {
+  options: { width?: number; height?: number; colorScheme?: "light" | "dark"; holdLive?: boolean; prepare?: (page: Page) => Promise<void> } = {}): Promise<void> {
   // Every case starts with the page's origin passing the socket through, whatever an earlier case left.
   world.liveDown = false;
   world.dropPongs = false;
+  world.dropRooms = false;
   world.releaseLive();
   world.releaseAccounts();
   world.fullAccounts = false;
@@ -22,6 +23,8 @@ export async function scene(world: World, account: string | null, hash: string, 
   const { context, page, errors } = await world.context(options);
   try {
     const session = account === null ? null : await world.signIn(context, account);
+    // What the page meets from its first request on (a route of the case), before it loads.
+    if (options.prepare !== undefined) await options.prepare(page);
     await page.goto(`${world.origin}/${hash}`);
     await body({ context, page, errors, session });
     assert.equal(errors.length, 0, `no page error or policy violation (${errors.length})`);
@@ -162,4 +165,52 @@ export async function audit(page: Page, when: string): Promise<void> {
  */
 export async function redacted(action: () => Promise<unknown>, what: string): Promise<void> {
   try { await action(); } catch { throw new assert.AssertionError({ message: `could not ${what}` }); }
+}
+
+/** Chromium's record of a request the page aborted. */
+const ABORTED = "net::ERR_ABORTED";
+
+/**
+ * Hands a request of the page that a case held on (`act`: its fulfilment or continuation). A failure is accepted only for
+ * a request the page aborted meanwhile, as the browser recorded it (the request's failure is the abort); anything else,
+ * no recorded failure or another one, is thrown.
+ */
+export async function handOver(route: Route, act: () => Promise<void>): Promise<void> {
+  try { await act(); } catch (error) {
+    if (route.request().failure()?.errorText !== ABORTED) throw error;
+  }
+}
+
+/** Holds the page's requests of `path` (those whose body satisfies `where`) until `release`; `answered`: the service
+ * answers each at once and the answer is held (an answer of the state before a change, handed over after it). */
+export async function holding(page: Page, path: string, answered: boolean, where: (body: string) => boolean): Promise<{ arrived: Promise<void>; release(): Promise<void> }> {
+  const held: Array<() => Promise<void>> = [];
+  let arrive: () => void = () => undefined;
+  const arrived = new Promise<void>((resolve) => { arrive = resolve; });
+  let releasing = false;
+  await page.route(`**${path}`, async (route) => {
+    if (releasing || !where(route.request().postData() ?? "")) { await handOver(route, () => route.continue()); return; }
+    if (answered) {
+      const response = await route.fetch();
+      held.push(() => handOver(route, () => route.fulfill({ response })));
+    } else held.push(() => handOver(route, () => route.continue()));
+    arrive();
+  });
+  return {
+    arrived,
+    async release() {
+      releasing = true;
+      for (const handing of held.splice(0)) await handing();
+      await page.unroute(`**${path}`);
+    },
+  };
+}
+
+/** Brings every row of the timeline into its viewport in turn, from the top, each followed by the log's scroll event (the
+ * page counts what is in the viewport at a scroll, P6); the log's `data-displayed-through` after the last. */
+export async function displayEveryRow(page: Page): Promise<number> {
+  return timeline(page).evaluate((log) => {
+    for (const row of log.querySelectorAll<HTMLElement>("[data-seq]")) { row.scrollIntoView({ block: "nearest" }); log.dispatchEvent(new Event("scroll")); }
+    return Number(log.getAttribute("data-displayed-through"));
+  });
 }

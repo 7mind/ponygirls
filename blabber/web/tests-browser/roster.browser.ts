@@ -88,7 +88,8 @@ test("7g: the roster could not be read: the list read before stays, with its tim
   await scene(world, "alice", "#/room/flaky-roster", async ({ page }) => {
     await row(page, "alice/human").waitFor();
     let failing = true;
-    await page.route("**/api/v1/roster", (route) => failing ? route.fulfill({ status: 503, contentType: "application/json", headers: { "Retry-After": "5" },
+    // No Retry-After: the subject is the notice and its Retry, not the pause (P5's own cases).
+    await page.route("**/api/v1/roster", (route) => failing ? route.fulfill({ status: 503, contentType: "application/json",
       body: JSON.stringify({ code: "unavailable", message: "service unavailable", reason: null }) }) : route.continue());
     await world.advance(20_000);
     const alert = roster(page).getByRole("alert");

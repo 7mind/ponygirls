@@ -9,7 +9,9 @@ the built files from its web root (`blabber/README.md`, "The web root").
 Units U15 (the reading part: the shell with masthead, room switcher, connection indicator, theme and account menus,
 sign-in and the account pages through the shared module, the room list, the room page with rail, timeline and roster,
 Connect an agent) and U16 (participation: join and leave, the composer with recipients and replies, the frozen retry, the
-outlook line, read marks). Moderation and the administrator's views (U17) and search (U18) are not here.
+outlook line, read marks) and U17 (moderation and the administrator's views: the switch "Show direct messages of others" in
+the banner of a room of others and in the menu of a member room, the administrator's room list, Remove, Archive and
+Unarchive behind their dialogs). Search (U18) is not here.
 
 | File | Holds |
 |---|---|
@@ -22,6 +24,7 @@ outlook line, read marks). Moderation and the administrator's views (U17) and se
 | `src/notices.ts` | The notice between tabs that the identity may have changed (a `BroadcastChannel` of the dashboard's own) |
 | `src/App.tsx` | The shell's views (booting, unreachable, refused, signed out, signed in), routes (`src/router.ts`) |
 | `src/Masthead.tsx`, `RoomList.tsx`, `RoomPage.tsx`, `Timeline.tsx`, `Roster.tsx`, `MessageBody.tsx`, `Connect.tsx`, `Retry.tsx`, `Composer.tsx`, `JoinDialog.tsx` | The views |
+| `src/Moderation.tsx` | The administrator's banner and its switch, the line of P10, the dialogs of the moderation acts (U17) |
 | `src/format.ts`, `src/words.ts` | The safe Markdown subset; the confirmed words of wire values, of the outlook line, of the composer's lines and refusals |
 | `src/blabber.css` | The view CSS of the confirmed mockup (tokens only; the search page's section comes with its unit) |
 
@@ -70,10 +73,11 @@ outlook line, read marks). Moderation and the administrator's views (U17) and se
   notice signs them in as the new session.
 - What is read with `othersDirect` (`TimelineView.others` marks what only the switch shows) is never written to
   browser storage: the page writes nothing there but the theme's choice (`localStorage["blabber.theme.preference"]`).
-- `rate-limited` with `Retry-After`: no request of that route is sent before the server's deadline, whatever asks for
-  it (a hint, a timer, Retry); the read's error carries the deadline and Retry shows the wait.
+- `rate-limited` or `unavailable` with `Retry-After`: no request of that route is sent before the server's deadline,
+  whatever asks for it (a hint, a timer, Retry, the switch, a scroll, a navigation); a read that became due meanwhile is
+  sent once at the deadline; the read's error carries the deadline and Retry shows the wait.
 - Older history is read until the view is filled or the start is reached, without a scroll; a failed older read says
-  so with its own Retry, also when the "Direct only" filter leaves nothing to show. A link to a message of the open room
+  so with its own Retry, and only that Retry reads it again (no scroll does), also when the "Direct only" filter leaves nothing to show. A link to a message of the open room
   places the view there, whatever the "Direct only" filter; the plain room's address opens its newest messages, and the
   route follows every change of the fragment (Dismiss replaces it).
 - "Reload to update" is shown on every signed-in route once the server no longer serves the page's version.
@@ -114,13 +118,20 @@ outlook line, read marks). Moderation and the administrator's views (U17) and se
 - **A direct draft is never a room draft by subtraction (P2).** Removing the last recipient, or clearing a direct reply
   with nobody preset, leaves a direct draft without a recipient; Send waits until the person picks an active recipient or
   presses "Choose the room".
-- **Pacing (P5).** One `Retry-After` deadline per route, the latest outstanding one; `rate-limited` on every route and
-  `unavailable` on the person's acts (join, leave, say, read mark). Nothing of that route is sent before it, Retry
-  included (it shows the wait); a read mark paced by `429` or `503` stays wanted and is sent when the pause ends and its
-  row is still displayed, also after the tab was hidden meanwhile.
+- **Pacing (P5).** One `Retry-After` deadline per route, the latest outstanding one, set by `rate-limited` and
+  `unavailable` alike on every route, reads and acts. Nothing of that route is sent before it, Retry included (it
+  shows the wait); an act asked for meanwhile is refused by the page, a read is sent once at the deadline; a read mark
+  paced by `429` or `503` stays wanted and is sent when the pause ends and its row is still displayed, also after the
+  tab was hidden meanwhile. Recorded limits: a read that is already running when another read of the same route sets
+  the pause waits inside its request; a trigger during that wait can give one more read of it after the deadline. The
+  identity read (`whoami`, the shell's) is not paced by `Retry-After` when Retry, the browser's `online` event or a
+  `rooms` frame asks for it; that comes with the next change of `src/shell.ts`.
 - **The read mark (P6, P7)** moves to the highest sequence below which every message the server returned above the mark
   had its row in the viewport of a visible tab of a joined room (the log's `data-displayed-through`); a message hidden by
-  "Direct only" was not displayed, so the mark stops before it. One request per room at a time, forward only; a refused
+  "Direct only" was not displayed, so the mark stops before it. A row only the administrator's switch shows (marked "not
+  addressed to you") is neither needed nor a target: the mark is what it would be without the switch for the rows
+  displayed. The mark never passes a region the page has not read: it moves only once the loaded rows reach back to it
+  (a row at or below it) or the start of the history is reached. One request per room at a time, forward only; a refused
   mark is not asked again for what it covered; the page reads the room list after it (other tabs learn it from theirs).
   After Leave succeeded the page sends no message and no read mark there until a room list read started after the leave
   says otherwise (never a Join's answer); frozen sends stay replayable.
@@ -138,21 +149,40 @@ outlook line, read marks). Moderation and the administrator's views (U17) and se
   no `crypto.randomUUID`); a ping that cannot be made ends the socket like a pong that does not come. Each ping has its
   own deadline; a pong answers its ping and every earlier one still awaited.
 
+- **The administrator's switch (rule 9.22).** Offered to an administrator (`Identity.admin`) in the banner "Reading as
+  administrator" of a room of which the account is no member (4b, 4c, always shown there, with Join…) and, in a member
+  room, as the entry of the room menu's section "Administrator" above "Archive room…" (a `menuitemcheckbox` drawn as the
+  switch; choosing it closes the menu); in a member room the banner shows only while it is on (4f, 4j). One value of the
+  workspace (`setOthersDirect`), never stored, off at every load and in every new workspace. An administrator's page
+  shows a room only once a room list told whether the account is a member of it, so that a room of others never shows
+  without its banner. **P10:** a `forbidden` to a read with the switch turns it off at once; if the identity read that
+  follows still says administrator, one line says "This server does not allow reading direct messages between other
+  accounts; the switch is off." (U17's words), until the switch is asked for again or the line dismissed; after a
+  demotion nothing is said. **P11:** after a `rooms` frame with the switch on, the switch keeps the person's choice and
+  no timeline is read until the identity confirms the role (the timeline shows its loading state; read without the
+  switch it would contradict the banner); the list and the rosters of member rooms are read.
+- **Moderation (P1).** Remove (`detach` by handle; the roster's row menu and the identification popover, for the
+  account's own participants and, for an administrator, any active participant but the person), Archive and Unarchive
+  (`archive`; the room menu's section "Administrator", Unarchive… also in the archived room's composer) are the
+  person's acts (`Participation.detach`, `archive`): sent once per confirmation, ended with the actor or the room, paced
+  like the other acts; their answer settles the act and makes the page read the list and the shown room again. The
+  server decides whether the actor may; a refusal is shown in the dialog (classified by `Failure.code` and
+  `Failure.reason`, the server's message shown) and makes the page read its identity and rooms again (P8). A dialog
+  holds its act (room, participant) from its opening and is open only while the control that opened it would be offered
+  now, for the same thing, by what the page renders now: Remove while the roster the page shows for that room has an
+  active participant of the same handle, kind and, for an agent session, `agent.sessionId`, on a row that offers it to
+  this identity; Archive and Unarchive while the page shows that room to an administrator and its archived state is the
+  one the act changes. When that stops being true the dialog closes, whatever it shows, and never comes back by itself;
+  an act already sent is not cancelled (its request completes; the next roster or list read shows its result). After
+  Escape or Cancel the focus returns to the control that opened it (a row's action trigger for the row menu). Recorded
+  limit: `detach` names a handle, so between the page's last roster read and the server's execution the handle can
+  change hands; the contract's types are frozen. Its remove words for a person are U17's (the mockup words only
+  an agent session's removal).
+
 ## What the later units find
 
-- U17: `Workspace.setOthersDirect` (the switch; the data layer above), `TimelineView.others` (the messages to mark "not
-  addressed to you" and to offer no Reply), the administrator's rooms in `rooms` (`RoomEntry.member` false; the list and
-  the rail show member rooms only for now), `Api.call` for `archive` and `detach`. The switch has no control in this
-  unit: its taking back is proven here by Node cases (`tests/authority.test.ts`: the switch going off, a demotion by a
-  `rooms` frame, by a `forbidden` answer and by an identity read, another account signing in, sign-out; and
-  `tests/workspace.test.ts`: a page requested with the switch on and answered after it went off is not painted). **The
-  Chromium cases of taking back the administrator's view that the design's U15 exit check lists (section 13.3) are the
-  exit criterion of the unit that builds the switch's control**: in a room of which the administrator stays a member,
-  others' direct messages are gone from the timeline and from browser storage after the switch goes off, after a
-  demotion announced by a `rooms` frame, by a `forbidden` answer and by `whoami`, after another account signs in and
-  after sign-out; and a timeline page requested with the switch on and answered after it went off is not painted.
-- U17: the roster's row menu (`RowMenu` in `src/Roster.tsx`, "Message directly" so far) for Remove; `ComposerReplaced` for
-  Unarchive…; the Join dialog for the administrator's banner.
+- U18: "Search this room" in the room menu (above the section "Administrator"); the dashboard never sends
+  `SearchRequest.othersDirect: true` (N40's reach), whatever the switch's state.
 - U18: a route in `src/router.ts`, `Api.call` for `search` and `capabilities`, `updateRequired` to disable it.
 
 ## Tests
@@ -187,6 +217,18 @@ for it, every frame the harness passed has been received by the page's socket, a
 the page. A heartbeat is asserted on one tab's current socket (`probe`: a pong to the ping of the step under test) and
 then as the page itself observed it (its connection popover: answered 0 s ago). Messages are found by their sequence; no failure prints a message's text, an input, a cookie or
 a secret.
+
+Moderation and the administrator's views (U17): `tests/moderation.test.ts` (the acts through the bridge with what the
+service received, P1 across read epochs and the actor's end with an answer delivered despite the abort, P5, P10, P11
+with the identity read held and an obsolete privileged page delivered despite the abort); the Chromium cases
+`administrator.browser.ts` (views 1k, 4b, 4c, 4e to 4j, N39, one state per page, and the taking back in a member room
+and in a room of others after the switch goes off, a demotion by a `rooms` frame, a `forbidden` answer and `whoami`,
+another account's sign-in, sign-out, a late page; P11), `moderation.browser.ts` (7d, 8a to 8c, R11's repeat, the
+service's refusals, a dialog that cannot be retargeted and closes with its opener, the focus after it) and `refused-switch.browser.ts` (P10, a world whose service
+refuses `othersDirect`). The harness can withhold `rooms` frames (`dropRooms`: a role change the page learns only from
+an answer); a case holds a page's request with Playwright's routing
+(`holding` in `scenes.ts`; `handOver` accepts a failed hand-over only of a request the page aborted, as the browser
+recorded it).
 
 Participation (U16): `tests/participation.test.ts` runs the workspace's mutations through the bridge, with a transport
 that loses the answer after the service acted (an uncertain send) and `heedlessFetch` (obsolete answers delivered despite

@@ -301,6 +301,7 @@ for (const way of ["the role confirmed (a room created)", "a demotion", "the ide
       scene.gate.hold(WHOAMI);
       for (const path of ALL) scene.gate.holdAnswers(path);
       const before = whoamiCalls(scene).length;
+      const fromFrame = scene.api.calls.length;
       guarded = true;
       if (way === "a demotion") scene.world.service.changeAccount("operator", "demote");
       else await scene.world.join(scene.world.signIn("alice"), "created-meanwhile");
@@ -312,9 +313,19 @@ for (const way of ["the role confirmed (a room created)", "a demotion", "the ide
       assert.equal(listsAdminOnly(now), false, "no room of which the operator is no member is listed while it waits");
       assert.ok((now?.rooms.value ?? []).some((entry) => entry.room.id === "shared"), "member rooms stay listed");
       assert.ok(scene.api.calls.every((call) => !call.othersDirect || call.signal.aborted), "every read with the switch was aborted");
-      // The data answers (read without the switch) arrive; then the identity's.
+      // The data answers arrive; then the identity's.
       for (const path of ALL) scene.gate.releaseAnswers(path);
-      await until(scene.changes, () => ordinary(shown(scene)) === 3 && shown(scene)!.room!.timeline.loading === false, "the member room read again without the switch");
+      await until(scene.changes, () => {
+        const snapshot = shown(scene);
+        return snapshot !== null && snapshot.rooms.value !== null && !snapshot.rooms.loading && snapshot.room !== null && snapshot.room.roster.value !== null && !snapshot.room.roster.loading;
+      }, "the list and the member room's roster read again");
+      // P11: the switch keeps the person's choice and the timeline waits in its loading state; it is not read without the
+      // switch meanwhile (that would contradict the switch's banner).
+      const waiting = shown(scene)!;
+      assert.equal(waiting.othersDirect, true, "the switch keeps the person's choice while the role awaits its confirmation");
+      assert.equal(waiting.room!.timeline.loading, true, "the timeline shows its loading state");
+      assert.equal(waiting.room!.timeline.messages.length, 0, "the timeline shows no message");
+      assert.ok(scene.api.calls.slice(fromFrame).every((call) => call.name !== "history"), "no timeline read while the role awaits its confirmation");
       const identity = whoamiCalls(scene).at(-1)!;
       if (way === "the role confirmed (a room created)") guarded = false;
       scene.gate.release(WHOAMI);

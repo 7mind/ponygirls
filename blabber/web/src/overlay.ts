@@ -47,7 +47,7 @@ export function useOverlay(): Overlay {
   return { open, anchor, trigger, toggle: () => setOpen((value) => !value), show, close };
 }
 
-const MENU_ITEMS = '[role="menuitem"], [role="menuitemradio"]';
+const MENU_ITEMS = '[role="menuitem"], [role="menuitemradio"], [role="menuitemcheckbox"]';
 
 /** Moves focus between the items of an open `role="menu"` with the arrow, Home and End keys. */
 export function menuKeys(event: KeyboardEvent<HTMLElement>): void {
@@ -60,9 +60,9 @@ export function menuKeys(event: KeyboardEvent<HTMLElement>): void {
   items[next]!.focus();
 }
 
-/** Focuses the checked item of a menu that just opened, else its first item. */
+/** Focuses the checked item of a radio menu that just opened, else its first item. */
 export function focusMenu(menu: HTMLElement | null): void {
   if (menu === null) return;
-  const target = menu.querySelector<HTMLElement>('[aria-checked="true"]') ?? menu.querySelector<HTMLElement>(MENU_ITEMS);
+  const target = menu.querySelector<HTMLElement>('[role="menuitemradio"][aria-checked="true"]') ?? menu.querySelector<HTMLElement>(MENU_ITEMS);
   if (target !== null) target.focus();
 }

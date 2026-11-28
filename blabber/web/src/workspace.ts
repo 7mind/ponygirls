@@ -62,8 +62,8 @@ import { PROTOCOL_VERSION, type RequestOf, type ResultOf, type RouteName } from 
 export interface WorkspaceTiming { rosterMs: number; catchUpMs: number; pageSize: number; attemptMs: number }
 export const WORKSPACE_TIMING: WorkspaceTiming = Object.freeze({ rosterMs: 20_000, catchUpMs: 60_000, pageSize: 50, attemptMs: 15_000 });
 
-/** The person's mutations: their `unavailable` is paced by its `Retry-After` (P3). */
-const MUTATIONS: ReadonlySet<RouteName> = new Set<RouteName>(["join", "leave", "say", "readMark"]);
+/** The person's mutations (moderation included). */
+const MUTATIONS: ReadonlySet<RouteName> = new Set<RouteName>(["join", "leave", "say", "readMark", "detach", "archive"]);
 const isMutation = (name: RouteName): name is MutationRoute => MUTATIONS.has(name);
 
 /** The largest sequence (i32): a page up to a target at it is the newest page, never a `before` beyond the bound. */
@@ -88,7 +88,7 @@ export type WorkspaceEnd =
   | { kind: "refused"; message: string };
 
 /** A read that failed: a refusal of the server, or no answer. `retryAt`: the server's `Retry-After` deadline of a
- * `rate-limited` refusal, before which the route is not asked again. */
+ * `rate-limited` or `unavailable` refusal, before which the route is not asked again (P5). */
 export interface ReadError { network: boolean; message: string; retryAt: number | null }
 
 export interface Readable<T> {
@@ -139,6 +139,9 @@ export interface WorkspaceSnapshot {
   rooms: Readable<readonly RoomEntry[]>;
   room: RoomView | null;
   othersDirect: boolean;
+  /** P10: a read with the switch was refused while the identity still says administrator: this server does not allow
+   * reading direct messages between other accounts (until the person turns the switch on again or dismisses it). */
+  switchRefused: boolean;
   /** Changes at every reduction of authority (whatever was discarded for it): the account pages are mounted anew. */
   authority: number;
   /** The person's drafts and messages per room. */
@@ -185,14 +188,17 @@ interface RoomData {
   roster: Readable<{ room: RoomInfo; participants: readonly Participant[] }>;
 }
 
-/** One read at a time per key; a request while one runs makes it run once more afterwards. */
+/** One read at a time per key; a request while one runs makes it run once more afterwards. `ready`: `null` when the read
+ * may start now, else what it waits for first (its route's pause, P5); a request while it waits is served by that run. */
 class Flights {
   private readonly running = new Map<string, boolean>();
-  run(key: string, work: () => Promise<void>): void {
+  run(key: string, ready: () => Promise<void> | null, work: () => Promise<void>): void {
     if (this.running.has(key)) { this.running.set(key, true); return; }
     this.running.set(key, false);
     void (async () => {
       for (;;) {
+        const pause = ready();
+        if (pause !== null) { await pause; this.running.set(key, false); }
         // A defect (anything but the outcomes a read handles) fails loudly, outside the read.
         try { await work(); } catch (error) { queueMicrotask(() => { throw error; }); }
         if (this.running.get(key) !== true) break;
@@ -201,6 +207,8 @@ class Flights {
       this.running.delete(key);
     })();
   }
+  /** A read of `key` runs or waits for its route. */
+  busy(key: string): boolean { return this.running.has(key); }
 }
 
 /** One authority epoch: the abort signal and the flights of its requests, and whether they read with the switch. A new
@@ -240,12 +248,15 @@ export class Workspace {
   /** Losses of access to a room, counted; `lostAt`: the count at a room's last loss in this epoch. */
   private accessChanges = 0;
   private readonly lostAt = new Map<string, number>();
-  /** Per route, the server's `Retry-After` deadline of a `rate-limited` refusal, with its message. */
+  /** Per route, the server's `Retry-After` deadline of a `rate-limited` or `unavailable` refusal, with its message (P5). */
   private readonly paced = new Map<RouteName, { at: number; message: string }>();
   private current: string | null = null;
   private target: number | null = null;
   private visible = true;
   private switchOn = false;
+  /** P10: `awaiting` after a `forbidden` to a read with the switch, until the identity read that follows tells whether the
+   * role stays (`refused`: the service does not allow the switch) or went (a demotion: nothing to say). */
+  private switchRefusal: "awaiting" | "refused" | null = null;
   /** After a `rooms` frame that purged privileged data: nothing privileged is read until the identity confirms the role. */
   private confirming = false;
   private authority = 0;
@@ -282,6 +293,8 @@ export class Workspace {
       joined: (room) => this.refresh(room),
       left: (room) => { this.departed.set(room, this.listReads); this.refresh(room); },
       marked: () => this.readRooms(),
+      // Moderation: what it changed (the roster, a System line, the list's archived mark) is read again (P1).
+      moderated: (room) => this.refresh(room),
     });
     this.updateRequired = !identity.versions.supported.includes(PROTOCOL_VERSION);
     this.readRooms();
@@ -317,7 +330,7 @@ export class Workspace {
       const room = this.current === null ? undefined : this.data.get(this.current);
       this.cached = {
         identity: this.identity, live: this.liveState, lastHeartbeat: this.heartbeat, lastUpdate: this.lastUpdate, updateRequired: this.updateRequired,
-        rooms: this.rooms, room: room === undefined ? null : this.view(room), othersDirect: this.switchOn, authority: this.authority,
+        rooms: this.rooms, room: room === undefined ? null : this.view(room), othersDirect: this.switchOn, switchRefused: this.switchRefusal === "refused", authority: this.authority,
         participation: this.participation.snapshot(), departed: new Set(this.departed.keys()), paced: new Map([...this.paced.entries()].map(([name, { at }]) => [name, at])),
       };
     }
@@ -336,6 +349,9 @@ export class Workspace {
     const confirming = this.confirming;
     this.identity = identity;
     this.confirming = false;
+    // P10: the role stayed after a refusal of the switch: this server does not allow it; after a demotion nothing is said.
+    if (this.switchRefusal === "awaiting") this.switchRefusal = identity.admin ? "refused" : null;
+    if (!identity.admin) this.switchRefusal = null;
     // Once this page's version is no longer served, it stays so until the page is reloaded.
     this.updateRequired = this.updateRequired || !identity.versions.supported.includes(PROTOCOL_VERSION);
     if (before.admin && !identity.admin) { this.switchOn = false; this.revise(true); }
@@ -354,6 +370,7 @@ export class Workspace {
     if (identity.userId !== this.identity.userId) throw new Error("a credential of another account");
     this.identity = identity;
     this.switchOn = false;
+    this.switchRefusal = null;
     this.updateRequired = this.updateRequired || !identity.versions.supported.includes(PROTOCOL_VERSION);
     this.live?.stop();
     this.live = null;
@@ -369,6 +386,7 @@ export class Workspace {
   reduceReads(): void {
     if (this.ended) return;
     this.switchOn = false;
+    this.switchRefusal = null;
     this.revise(true);
     this.changed();
   }
@@ -406,11 +424,12 @@ export class Workspace {
     const data = this.data.get(room);
     if (this.ended || data === undefined || data.access !== "readable") return;
     const t = data.timeline;
-    if (t.startReached || t.olderLoading || t.loading || !this.mayRead(room)) return;
+    if (t.startReached || t.olderLoading || t.loading || !this.mayReadTimeline(room)) return;
     t.olderLoading = true;
     t.olderError = null;
     const epoch = this.epoch;
-    epoch.flights.run(`older:${room}`, () => this.older(epoch, data));
+    // The flight belongs to this generation of the room's data: a new one (a link, a loss) reads its own older page.
+    epoch.flights.run(`older:${room}:${data.generation}`, this.ready(epoch, "history"), () => this.older(epoch, data));
     this.changed();
   }
 
@@ -443,17 +462,33 @@ export class Workspace {
   }
 
   /**
-   * The administrator's switch for direct messages between other accounts (U17 builds its control). Each change is a
-   * new epoch that discards everything read: on, every timeline is read anew with the switch; off, nothing read with it
-   * stays and no answer of a request made while it was on is applied afterwards.
+   * The administrator's switch for direct messages between other accounts (its controls: the banner of a room of others
+   * and the menu of a member room, rule 9.22). Each change is a new epoch that discards everything read: on, every
+   * timeline is read anew with the switch; off, nothing read with it stays and no answer of a request made while it was
+   * on is applied afterwards. Turning it on again after a refusal (P10) asks the server again.
    */
   setOthersDirect(on: boolean): void {
     if (on && !this.identity.admin) throw new Error("the switch for others' direct messages needs an administrator");
     if (on === this.switchOn || this.ended) return;
     this.switchOn = on;
+    if (on) this.switchRefusal = null;
     this.revise(true);
     this.changed();
   }
+
+  /** The person dismissed the line of P10. */
+  dismissSwitchRefusal(): void {
+    if (this.ended || this.switchRefusal !== "refused") return;
+    this.switchRefusal = null;
+    this.changed();
+  }
+
+  // ── Moderation (U17): the person's acts (P1); the server decides whether the actor may ──────────────────────────
+
+  /** Removes the participant `handle` from `room` (`detach` by handle). */
+  detach(room: string, handle: string): Promise<MutationOutcome> { return this.participation.detach(room, handle); }
+  /** Archives (`archived` true) or reopens `room`. */
+  archive(room: string, archived: boolean): Promise<MutationOutcome> { return this.participation.archive(room, archived); }
 
   // ── The person's part (U16): drafts, sending, join, leave, the read mark ─────────────────────────────────────
 
@@ -515,6 +550,7 @@ export class Workspace {
     this.lostAt.clear();
     this.rooms = empty();
     this.switchOn = false;
+    this.switchRefusal = null;
     this.current = null;
     this.cached = null;
     this.listeners.clear();
@@ -573,6 +609,9 @@ export class Workspace {
   private member(room: string): boolean { return (this.rooms.value ?? []).some((entry) => entry.room.id === room && entry.member); }
   /** Whether `room` may be read now: not a room that may be privileged while the role awaits its confirmation. */
   private mayRead(room: string): boolean { return !this.confirming || this.member(room); }
+  /** Whether the timeline of `room` may be read now. P11: while the role awaits its confirmation with the switch on, no
+   * timeline is read (it shows its loading state); read without the switch it would contradict the switch's banner. */
+  private mayReadTimeline(room: string): boolean { return this.mayRead(room) && !(this.confirming && this.switchOn); }
   /** The workspace shows something privileged: read with the switch, or a room that is no member room. */
   private holdsPrivileged(): boolean {
     if (this.epoch.othersDirect) return true;
@@ -583,7 +622,8 @@ export class Workspace {
   /**
    * A `rooms` frame while something privileged is shown: a new epoch without it. What was read with the switch (every
    * timeline then), the rooms that are no member rooms and their list entries go at once; member rooms keep their list
-   * entries and rosters and are read again without the switch until the identity confirms the role.
+   * entries and rosters; their timelines read with the switch wait in their loading state until the identity confirms
+   * the role (P11), the others stay.
    */
   private purgePrivileged(): void {
     const withSwitch = this.epoch.othersDirect;
@@ -596,9 +636,11 @@ export class Workspace {
     if (this.rooms.value !== null) this.rooms = { ...this.rooms, value: kept };
     for (const [room, data] of [...this.data.entries()]) {
       if (!this.member(room)) {
-        if (room === this.current) this.reset(room); else this.data.delete(room);
+        // The opened room of others waits for the confirmation in its loading state (P11).
+        if (room === this.current) { this.reset(room); this.data.get(room)!.timeline.loading = true; } else this.data.delete(room);
       } else if (withSwitch) {
-        this.data.set(room, { ...data, generation: ++this.generations, timeline: freshTimeline(), roster: { ...data.roster, loading: false } });
+        // P11: the timeline waits for the confirmation in its loading state.
+        this.data.set(room, { ...data, generation: ++this.generations, timeline: { ...freshTimeline(), loading: this.switchOn }, roster: { ...data.roster, loading: false } });
       } else { data.timeline.olderLoading = false; data.roster = { ...data.roster, loading: false }; }
     }
     this.cached = null;
@@ -644,7 +686,12 @@ export class Workspace {
     if (!current()) throw new Aborted();
     const paced = this.paced.get(name);
     const now = this.deps.clock.now();
-    if (paced !== undefined && now < paced.at) throw new ApiFailure(STATUS_TOO_MANY_REQUESTS, FAILURE_CODE.rateLimited, paced.message, null, paced.at - now);
+    if (paced !== undefined && now < paced.at) {
+      // P5: an act is refused by the page until the deadline; a read due meanwhile is sent at it.
+      if (isMutation(name)) throw new ApiFailure(STATUS_TOO_MANY_REQUESTS, FAILURE_CODE.rateLimited, paced.message, null, paced.at - now);
+      await this.pauseOf(name, signal);
+      if (!current()) throw new Aborted();
+    }
     const actor = name === "versions" ? null : this.identity.actor;
     try {
       const result = await this.deps.api.call(name, actor, request, signal);
@@ -655,13 +702,11 @@ export class Workspace {
       if (!current()) throw new Aborted();
       if (error instanceof ApiFailure && error.code === FAILURE_CODE.unauthorized) { this.end({ kind: "signed-out" }); throw new Aborted(); }
       if (error instanceof ApiFailure && error.is(FAILURE_CODE.conflict, FAILURE_REASON.actorMismatch)) { this.end({ kind: "credential-replaced" }); throw new Aborted(); }
-      // P5: one deadline per route, the latest outstanding; P3: a mutation's `unavailable` is honoured as well.
-      const pacing = error instanceof ApiFailure && error.retryAfterMs !== null
-        && (error.code === FAILURE_CODE.rateLimited || (error.code === FAILURE_CODE.unavailable && isMutation(name)));
-      if (pacing) {
-        const at = this.deps.clock.now() + error.retryAfterMs!;
+      // P5: one deadline per route, the latest outstanding, for reads and acts alike.
+      const at = this.retryAt(error);
+      if (at !== null) {
         if (at > (this.paced.get(name)?.at ?? 0)) {
-          this.paced.set(name, { at, message: error.message });
+          this.paced.set(name, { at, message: (error as ApiFailure).message });
           if (isMutation(name)) this.participation.paced(name, at);
         }
         this.changed();
@@ -683,11 +728,36 @@ export class Workspace {
     return true;
   }
 
-  private failed(error: unknown): ReadError {
-    if (error instanceof ApiFailure) {
-      const retryAt = error.code === FAILURE_CODE.rateLimited && error.retryAfterMs !== null ? this.deps.clock.now() + error.retryAfterMs : null;
-      return { network: false, message: error.message, retryAt };
+  /** P5: the deadline a refusal sets for its route: `rate-limited` or `unavailable` with `Retry-After`. */
+  private retryAt(error: unknown): number | null {
+    if (!(error instanceof ApiFailure) || error.retryAfterMs === null) return null;
+    return error.code === FAILURE_CODE.rateLimited || error.code === FAILURE_CODE.unavailable ? this.deps.clock.now() + error.retryAfterMs : null;
+  }
+
+  /** P5: whether `route` is paused now (and the requests of `signal` still wanted). */
+  private pausedNow(route: RouteName, signal: AbortSignal): boolean {
+    const at = this.pacedUntil(route);
+    return at !== null && this.deps.clock.now() < at && !signal.aborted && !this.ended;
+  }
+
+  /** Resolves when the pause of `route` has ended (the latest deadline, also one set meanwhile) or `signal` aborted. */
+  private async pauseOf(route: RouteName, signal: AbortSignal): Promise<void> {
+    while (this.pausedNow(route, signal)) {
+      await new Promise<void>((resolve) => {
+        const done = () => { this.deps.clock.clearTimeout(timer); signal.removeEventListener("abort", done); resolve(); };
+        const timer = this.deps.clock.setTimeout(done, this.pacedUntil(route)! - this.deps.clock.now());
+        signal.addEventListener("abort", done);
+      });
     }
+  }
+
+  /** What a read of `epoch` on `route` waits for before it starts: `null` now, or the route's pause (P5). */
+  private ready(epoch: Epoch, route: RouteName): () => Promise<void> | null {
+    return () => this.pausedNow(route, epoch.aborts.signal) ? this.pauseOf(route, epoch.aborts.signal) : null;
+  }
+
+  private failed(error: unknown): ReadError {
+    if (error instanceof ApiFailure) return { network: false, message: error.message, retryAt: this.retryAt(error) };
     // The server answered, but not with the contract's DTO: an answer with an error, not a lost connection.
     if (error instanceof InvalidResponse) return { network: false, message: error.message, retryAt: null };
     if (error instanceof NetworkFailure) return { network: true, message: error.message, retryAt: null };
@@ -697,7 +767,7 @@ export class Workspace {
   private readRooms(): void {
     const epoch = this.epoch;
     this.rooms = { ...this.rooms, loading: true };
-    epoch.flights.run("rooms", async () => {
+    epoch.flights.run("rooms", this.ready(epoch, "rooms"), async () => {
       if (!this.holds(epoch)) return;
       const mark = this.accessChanges;
       const serial = ++this.listReads;
@@ -730,7 +800,8 @@ export class Workspace {
         }
         // An opened member room that waited for the list (while the role awaits its confirmation) is read now.
         const opened = this.current === null ? undefined : this.data.get(this.current);
-        if (opened !== undefined && opened.access === "readable" && opened.timeline.cursor === null && !opened.timeline.loading && this.mayRead(opened.id)) this.loadRoom(opened.id);
+        if (opened !== undefined && opened.access === "readable" && opened.timeline.cursor === null && !epoch.flights.busy(`timeline:${opened.id}`)
+          && this.mayReadTimeline(opened.id)) this.loadRoom(opened.id);
       } catch (error) {
         if (error instanceof Aborted || this.refusedPage(error)) return;
         this.rooms = { ...this.rooms, loading: false, error: this.failed(error) };
@@ -742,7 +813,7 @@ export class Workspace {
 
   private readVersions(): void {
     const epoch = this.epoch;
-    epoch.flights.run("versions", async () => {
+    epoch.flights.run("versions", this.ready(epoch, "versions"), async () => {
       try {
         const versions = await this.call(epoch, "versions", undefined);
         this.updateRequired = this.updateRequired || !versions.supported.includes(PROTOCOL_VERSION);
@@ -763,8 +834,10 @@ export class Workspace {
       if (error instanceof Aborted || !this.applies(epoch, data)) return null;
       if (error instanceof ApiFailure && error.code === FAILURE_CODE.notFound) { this.lose(data.id); return null; }
       if (error instanceof ApiFailure && error.code === FAILURE_CODE.forbidden && epoch.othersDirect) {
-        // The switch is no longer granted (a demotion, the service's setting): everything read with it goes.
+        // The switch is no longer granted (a demotion, the service's setting): everything read with it goes; the identity
+        // read that follows tells which (P10).
         this.switchOn = false;
+        this.switchRefusal = "awaiting";
         this.revise(true);
         this.deps.identify();
         this.changed();
@@ -815,11 +888,12 @@ export class Workspace {
     const data = this.data.get(room);
     if (data === undefined) return;
     const t = data.timeline;
-    if (!this.mayRead(room)) return;
     t.loading = t.cursor === null;
     t.error = null;
     if (t.cursor === null) t.target = this.target === null || room !== this.current ? null : { seq: this.target, found: false };
-    this.syncTimeline(room);
+    // A room that may be privileged while the role awaits its confirmation waits in its loading state (P11).
+    if (!this.mayRead(room)) return;
+    if (this.mayReadTimeline(room)) this.syncTimeline(room);
     this.readRoster(room);
   }
 
@@ -833,9 +907,9 @@ export class Workspace {
   /** The one read of a room's timeline at a time: the first page if it has none, then forward until caught up. */
   private syncTimeline(room: string): void {
     const epoch = this.epoch;
-    epoch.flights.run(`timeline:${room}`, async () => {
+    epoch.flights.run(`timeline:${room}`, this.ready(epoch, "history"), async () => {
       const data = this.data.get(room);
-      if (data === undefined || data.access !== "readable" || !this.holds(epoch) || !this.mayRead(room)) return;
+      if (data === undefined || data.access !== "readable" || !this.holds(epoch) || !this.mayReadTimeline(room)) return;
       const t = data.timeline;
       try {
         if (t.cursor === null && !(await this.first(epoch, data))) return;
@@ -926,7 +1000,7 @@ export class Workspace {
     if (data === undefined || data.access !== "readable") return;
     data.roster = { ...data.roster, loading: true };
     const epoch = this.epoch;
-    epoch.flights.run(`roster:${room}`, async () => {
+    epoch.flights.run(`roster:${room}`, this.ready(epoch, "roster"), async () => {
       const current = this.data.get(room);
       if (current === undefined || current.access !== "readable" || !this.holds(epoch) || !this.mayRead(room)) return;
       try {
