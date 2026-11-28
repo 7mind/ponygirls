@@ -110,7 +110,8 @@ in {
   past their retention.
 - **Proxy and the public origin.** A listener of its own on `ports.blabber` (8448): `/api/` to the backend with the
   stack's WebSocket headers, buffering off, a read timeout of 90 s (above the longest pull and the live socket's ping
-  interval), nginx's error log off, a backend failure answered `503` with a fixed `Failure` and `Retry-After: 5`.
+  interval), nginx's error log off, a backend failure answered `503` with a fixed `Failure` (`application/json` whatever
+  the path's extension) and `Retry-After: 5`.
   Every other path goes to the backend too, which serves the dashboard from `webRoot` (the packaged dashboard by
   default; "The web root": the page's headers and the host rule are the server's); with `webRoot = null` the server is
   headless and the listener answers `404` outside `/api/`. The browser's policy follows `urls.blabber` (a
@@ -122,7 +123,12 @@ in {
 
 The checks: `blabber-hm-server` (the rendering, units and their relations, setup arguments, listener, port check and
 refusals of the child; the native `check-config` accepts each rendered configuration with synthetic credential
-files), and Blabber's cases in the stack's cross-service checks (`agentic-services-hm-eval`,
+files), `blabber-proxy` (the rendered listener run by nginx in front of a recording stub backend, with the packaged
+web root, headless and behind an edge: the page's headers arrive as the backend sent them, none dropped or doubled; a
+foreign `Host` is 421 and never forwarded; the live socket's upgrade and frames pass; a long poll's first bytes arrive
+while the backend still holds the answer; `/` is the backend's page, or 404 at the listener when headless; an absent
+backend is the fixed 503; nothing of a request reaches nginx's log; the read timeout of `/api/` is the module's 90 s),
+and Blabber's cases in the stack's cross-service checks (`agentic-services-hm-eval`,
 `agentic-services-credentials`, `service-accounts`, `shared-services-modules`, `shared-postgres-modules`,
 `hm-service-unit-graph-vm`).
 
@@ -424,7 +430,7 @@ hash of the build (`index-<hash>.js`) is `public, max-age=31536000, immutable` w
 matching `If-None-Match` is `304`); every other file (the index, the shared account module, `/ui/`) is `no-store`
 without `ETag`. No file carries `Last-Modified`: the Nix store normalises modification times. The type is the one
 http4s gives the file name's extension, none without one. The request log names the route `static` and no caller. In
-the Home Manager deployment the listener passes these answers from the backend.
+the Home Manager deployment the listener passes these answers from the backend unchanged (check `blabber-proxy`).
 
 ## Search
 
@@ -744,7 +750,7 @@ result that counts is the verify target:
 ```bash
 scripts/verify blabber        # nix build .#verify-blabber: blabber (the package, with the dashboard's type check and Node cases),
                               # blabber-jvm, blabber-native, blabber-browser, blabber-contract-suite, blabber-hm-eval,
-                              # ponygirls-blabber, shared-jvm, account-web-browser
+                              # blabber-hm-server, blabber-proxy, ponygirls-blabber, shared-jvm, account-web-browser
 nix build .#checks.x86_64-linux.blabber-jvm
 ```
 
