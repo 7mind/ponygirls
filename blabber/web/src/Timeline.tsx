@@ -97,9 +97,11 @@ export function Timeline({ room, view, names, directOnly, retentionDays, loadOld
     const previous = before.current;
     const target = view.target !== null && view.target.found ? element.querySelector<HTMLElement>(`[data-seq="${view.target.seq}"]`) : null;
     if (!previous.positioned && shown.length > 0) {
+      // Until the first read is complete (the page around a target, then forward to the head), the view is placed again
+      // after every page: messages added below would otherwise push a target out of view.
       if (target !== null) { target.scrollIntoView({ block: "center" }); following.current = false; }
       else element.scrollTop = element.scrollHeight;
-      previous.positioned = true;
+      previous.positioned = !view.loading;
     } else if (previous.first !== null && first !== null && first < previous.first) {
       // Older messages arrived above: the first visible message stays where it was.
       element.scrollTop = previous.top + (element.scrollHeight - previous.height);

@@ -116,19 +116,20 @@ export function Roster({ roster, account, stale, retry, close }: RosterProps) {
   if (roster.value === null && roster.error === null) {
     body = <div className="roster-sk" aria-busy="true"><span className="sr-only">Loading the roster…</span>
       {[1, 2, 3, 4, 5].map((index) => <div key={index} className="roster-sk-row"><span className="skeleton sk-60" /><span className="skeleton sk-30" /></div>)}</div>;
-  } else if (roster.value !== null && participants.length === 0 && roster.error === null) {
-    body = <div className="empty roster-empty"><UiIcon name="users" /><p>Nobody here yet.</p></div>;
   } else {
     body = <>
       {roster.error !== null && <div className="notice notice-danger roster-notice" role="alert"><UiIcon name="alert" /><div className="grow">
         <div className="notice-title">The roster could not be read</div>{roster.readAt !== null && <>The list below is from {localClock(roster.readAt)}.</>}
         <div className="notice-actions"><button type="button" className="btn btn-sm" onClick={retry}><UiIcon name="refresh" />Retry</button></div></div></div>}
       {stale && roster.error === null && roster.readAt !== null && <p className="stale-mark" role="status"><UiIcon name="clock" small />Possibly out of date: last read {localClock(roster.readAt)}</p>}
-      {roster.value !== null && <>
-        <section aria-labelledby="r-people"><h3 className="eyebrow roster-group" id="r-people">People · {people.length}</h3><ul className="roster-list">{people.map(row)}</ul></section>
-        <section aria-labelledby="r-agents"><h3 className="eyebrow roster-group" id="r-agents">Agents · {agents.length}</h3><ul className="roster-list">{agents.map(row)}</ul></section>
-        {left.length > 0 && <details className="roster-left"><summary className="eyebrow roster-group"><UiIcon name="chevron-right" small />Left · {left.length}</summary><ul className="roster-list">{left.map(row)}</ul></details>}
-      </>}
+      {roster.value !== null && (active.length === 0
+        // 7e: nobody active (an administrator reading a room whose participants have all left).
+        ? <div className="empty roster-empty"><UiIcon name="users" /><p>Nobody here yet.</p></div>
+        : <>
+          <section aria-labelledby="r-people"><h3 className="eyebrow roster-group" id="r-people">People · {people.length}</h3><ul className="roster-list">{people.map(row)}</ul></section>
+          <section aria-labelledby="r-agents"><h3 className="eyebrow roster-group" id="r-agents">Agents · {agents.length}</h3><ul className="roster-list">{agents.map(row)}</ul></section>
+        </>)}
+      {roster.value !== null && left.length > 0 && <details className="roster-left"><summary className="eyebrow roster-group"><UiIcon name="chevron-right" small />Left · {left.length}</summary><ul className="roster-list">{left.map(row)}</ul></details>}
     </>;
   }
   return <aside className="room-roster" id="room-roster" aria-label="Roster">
