@@ -10,15 +10,16 @@
  * change of the room shown) does not invalidate the one before it. A socket that ends is opened again after a back-off
  * that doubles from `firstRetryMs`; after `attempts` failures in a row the page gives up and is offline until the person
  * reconnects (or the browser reports that the network is back). 4401 ends the socket for good: the listener decides
- * whether the session ended or another account signed in.
+ * whether the session ended or another account signed in. A frame the page cannot understand (not exactly a
+ * `LiveFrame`, or a kind it does not know) is taken as a `rooms` hint.
  */
 import { LiveFrame, LiveFrame_JsonCodec } from "@ponygirls/blabber-api/blabber/api/LiveFrame.js";
+import { conforms, SHAPES } from "../../api-shapes/shapes.ts";
 import { CODEC_CONTEXT } from "./wire.ts";
 
 export const CLOSE_SIGNED_OUT = 4401;
 const CLOSE_NORMAL = 1000;
 const SOCKET_OPEN = 1;
-const FRAME_MEMBERS = ["clientTs", "head", "kind", "nonce", "room", "serverTs"];
 
 /** What the connection is doing; `nextAttemptAt` is when a reconnect starts (`null` while one is opening). */
 export type LiveState =
@@ -76,13 +77,12 @@ export interface LiveListener {
   heartbeat(at: number): void;
 }
 
-/** A frame of the server, read strictly: exactly the six members of `LiveFrame`. `null` for anything else. */
+/** A frame of the server, read strictly: exactly the six members of `LiveFrame`, each of its type (`blabber/api-shapes`).
+ * `null` for anything else. */
 export function readFrame(text: string): LiveFrame | null {
   let json: unknown;
   try { json = JSON.parse(text); } catch { return null; }
-  if (typeof json !== "object" || json === null || Array.isArray(json)) return null;
-  if (JSON.stringify(Object.keys(json).sort()) !== JSON.stringify(FRAME_MEMBERS)) return null;
-  try { return LiveFrame_JsonCodec.instance.decode(CODEC_CONTEXT, json); } catch { return null; }
+  return conforms(SHAPES.LiveFrame, json) ? LiveFrame_JsonCodec.instance.decode(CODEC_CONTEXT, json) : null;
 }
 
 export function pingText(nonce: string, clientTs: number, room: string | null): string {
@@ -158,8 +158,9 @@ export class LiveConnection {
     socket.onmessage = (event) => {
       if (this.socket !== socket) return;
       const frame = typeof event.data === "string" ? readFrame(event.data) : null;
-      if (frame === null) { this.lost(socket); return; }
-      this.frame(frame);
+      // A frame the page cannot understand: the contract's comment on LiveFrame says nothing of one. Frames are hints, so
+      // it is taken as the widest hint, read whoami and rooms again; the socket stays.
+      if (frame === null || !this.frame(frame)) this.listener.rooms();
     };
     socket.onclose = (event) => {
       if (this.socket !== socket) return;
@@ -170,17 +171,21 @@ export class LiveConnection {
     };
   }
 
-  private frame(frame: LiveFrame): void {
-    if (frame.kind === "pong") {
+  /** A frame of a kind the page knows, with the members its kind needs; `false` for any other. */
+  private frame(frame: LiveFrame): boolean {
+    if (frame.kind === "pong" && frame.nonce !== undefined && frame.clientTs !== undefined) {
       const index = this.awaited.findIndex((ping) => ping.nonce === frame.nonce && ping.sent === frame.clientTs);
-      if (index < 0) return;
+      if (index < 0) return true;
       for (const answered of this.awaited.splice(0, index + 1)) this.runtime.clearTimeout(answered.deadline);
       const now = this.runtime.now();
       this.failures = 0;
       if (this.current.kind !== "live") this.set({ kind: "live", since: now });
       this.listener.heartbeat(now);
-    } else if (frame.kind === "room" && frame.room !== undefined) this.listener.room(frame.room);
-    else if (frame.kind === "rooms") this.listener.rooms();
+      return true;
+    }
+    if (frame.kind === "room" && frame.room !== undefined) { this.listener.room(frame.room); return true; }
+    if (frame.kind === "rooms") { this.listener.rooms(); return true; }
+    return false;
   }
 
   /** Sends a ping now and schedules the next; a pong must answer it within `pongMs`. The deadline is armed first: a

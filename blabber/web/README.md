@@ -14,8 +14,8 @@ search (U18) are not here.
 | File | Holds |
 |---|---|
 | `src/wire.ts` | The routes a browser session uses, with the generated DTOs and codecs (`@ponygirls/blabber-api/…` is `blabber/generated/typescript`) |
-| `src/api.ts` | The HTTP client: the version header, the actor on every route but `versions` and `whoami`, refusals by `Failure.code` and `Failure.reason` |
-| `src/live.ts` | The one live socket: pings with the shown room, the pong deadline, the back-off and offline, 4401 |
+| `src/api.ts` | The HTTP client: the version header, the actor on every route but `versions` and `whoami`, refusals by `Failure.code` and `Failure.reason`; every answer read through its exact shape (`blabber/api-shapes`) first, one that is neither the route's result nor a `Failure` an `InvalidResponse` (`invalid-response`, treated as no answer) |
+| `src/live.ts` | The one live socket: pings with the shown room, the pong deadline, the back-off and offline, 4401; a frame that is not exactly a `LiveFrame` of a known kind is read as a `rooms` hint (the contract is silent on it) |
 | `src/workspace.ts` | The data layer of one credential (account and `Identity.tokenId`): room list, opened rooms, hints, timers, loss of access, the authority epoch, the server's `Retry-After` |
 | `src/shell.ts` | Who is signed in: the one place that reads the identity, and the workspace of that credential |
 | `src/notices.ts` | The notice between tabs that the identity may have changed (a `BroadcastChannel` of the dashboard's own) |

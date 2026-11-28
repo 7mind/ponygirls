@@ -113,7 +113,8 @@ export function Timeline({ room, view, names, directOnly, retentionDays, loadOld
     before.current = { first, last, height: element.scrollHeight, top: element.scrollTop, positioned: previous.positioned };
     // Older pages are read until the view is filled or the start is reached: a view that cannot be scrolled (a short
     // page, or a filter that hides what was read) gets no scroll event to ask for them.
-    if (!view.loading && !view.startReached && !view.olderLoading && view.olderError === null && element.scrollHeight <= element.clientHeight) loadOlder();
+    // Only after a first page: a room whose first read failed has no start to reach yet (head is null).
+    if (!view.loading && view.head !== null && !view.startReached && !view.olderLoading && view.olderError === null && element.scrollHeight <= element.clientHeight) loadOlder();
   });
 
   const onScroll = () => {
@@ -139,6 +140,10 @@ export function Timeline({ room, view, names, directOnly, retentionDays, loadOld
   if (view.loading && view.messages.length === 0) {
     content = <div className="tl-sk" aria-busy="true"><p className="sr-only" role="status">Loading messages…</p>
       {[1, 2, 3, 4, 5].map((index) => <div key={index} className="msg msg-sk"><span className="skeleton sk-30" /><span className="skeleton" /><span className="skeleton sk-60" /></div>)}</div>;
+  } else if (view.head === null) {
+    // The first read failed: nothing was read, so nothing is shown; the failure says so above the timeline (its notice,
+    // or the connection bar).
+    content = null;
   } else if (shown.length === 0 && !view.startReached && view.olderError !== null && !view.olderLoading) {
     // Older pages may hold something, but reading them failed: the notice above the timeline says so, with its Retry.
     content = <div className="empty timeline-empty"><UiIcon name="alert" /><p>Nothing to show until older messages can be read.</p></div>;
