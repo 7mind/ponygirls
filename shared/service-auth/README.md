@@ -97,7 +97,7 @@ service's retained identities as `IdentityHistory`; owner keys are the user ids.
 `AccountReplies.write` (package `ponygirls.auth.http4s`) writes a dispatcher reply after its transaction committed, for a
 service that keeps its own account boundary: status and body through the service's responder, `Retry-After`, the
 security events, then the cookie effect; what ends with a replaced session is built only for a new session. Users today:
-Manure. (`AccountPlane` has its own writer with the same steps.)
+`AccountPlane` (its dispatcher replies) and Manure.
 
 `AccountPlane[S]` (package `ponygirls.auth.http4s`) serves every request under
 `/api/account/`: the five endpoints, the imperative paths (404 with the master switch

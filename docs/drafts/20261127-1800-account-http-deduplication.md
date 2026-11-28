@@ -464,9 +464,11 @@ replacing sign-in.
 - Manure's dispatcher replies through `AccountReplies.write` (new, package `ponygirls.auth.http4s`): status and body
   through the service's responder, `Retry-After`, the security events, then the cookie effect; the session-ending effect
   is taken by name and built only for a new session. Manure passes its own cookie serialiser and event line and ends
-  nothing. All 16 cases pass. `AccountPlane` is unchanged; it keeps its private writer with the same steps, so the shared
-  module holds the writer twice until a later change makes the plane use it (`AccountRepliesSuite` pins both: the
-  writer, and that the plane does not call `endSession` for a reply that keeps the cookie).
+  nothing. All 16 cases pass. `AccountPlane`'s dispatcher replies delegate to it too (its private writer had the same
+  steps; its sign-in and sign-out paths still call `endSession` themselves): one writer in the shared module.
+  `AccountRepliesSuite` pins the writer and that the plane does not call `endSession` for a reply that keeps the cookie;
+  with the effect taken strictly instead of by name, both its cases failed (run once, then reverted). Haystack's
+  `HttpAuthenticationCountTest` and `HttpAccountReadsTest` pass unchanged.
 
 **Stays in Manure, and why (measured).** A move of Manure's account operations onto a shared `AccountOperations` (with
 two new choices, `ConfiguredPrecedence` and `PresentedSessions`), and of its imperative and indexing dispatch onto
@@ -489,8 +491,8 @@ revalidation before renewal); its boundary, statuses per refusal and login admis
 too. Manure's session-cookie serialisation and selection, which `SessionCookie` reproduces with
 `SecureAttribute.BeforeMaxAge` and `CookieValue.Exact`, were not part of the decision and stay.
 
-**Yield.** Manure main: 28 lines removed, 18 added (`Auth.scala` 19/12, `Http.scala` 9/6). Shared main: 31 added, 1
-removed. No public signature of the shared module changed and no settings type gained a member.
+**Yield.** Manure main: 28 lines removed, 18 added (`Auth.scala` 19/12, `Http.scala` 9/6). Shared main: 34 added, 10
+removed (`AccountPlane`'s writer replaced by a call). No public signature of the shared module changed and no settings type gained a member.
 
 **Verification (inner loop).** Shared: 29 suites, 288 cases (before 27, 285). Manure: 25 suites, 319 cases (before 24,
 303). Haystack JVM: 43 suites, 766 cases (unchanged). `chronicleServer` `Test/compile`. PostgreSQL cases executed, no
