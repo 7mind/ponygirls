@@ -76,6 +76,13 @@ trait ConfiguredTokens {
 object ConfiguredTokens {
   val Source = "configured"
   val Scopes: Vector[String] = ponygirls.auth.AccountScopes.Api
+  /** The configured tokens of `users` as `DigestRead.PerCheck` reads them, without a load, for a service that validates its
+    * users and reads their files at its own start-up. Construction reads no file. With `reader`, `authenticate` of a
+    * canonical secret and `live` read the enabled users' digest files, each once, in configuration order; `configures`
+    * of a canonical secret reads every declared user's digest files, enabled or not; `authenticate` and `configures` of a
+    * non-canonical value, `listed` and `sameFor` read none. */
+  def perCheck(users: Vector[DeclaredUserConfig], reader: DigestReader): ConfiguredTokens =
+    new PerCheckTokens(users, users.filter(_.enabled).flatMap(user => user.tokens.map(token => token -> ConfiguredToken(user.id, user.userType, token.id))), reader)
 }
 
 /** Lookup by digest over the enabled users' configured tokens; listing over every declared user. */
@@ -223,7 +230,7 @@ object DeclaredUsers {
     val enabled = entries.filter { (_, _, token) => accountUsers.exists(u => u.id == token.userId && u.enabled) }
     val tokens = read match {
       case DigestRead.Snapshot => new SnapshotTokens(users, enabled.map((digest, _, token) => digest.getBytes(StandardCharsets.US_ASCII) -> token), entries)
-      case DigestRead.PerCheck => new PerCheckTokens(users, enabled.map((_, config, token) => config -> token), reader)
+      case DigestRead.PerCheck => ConfiguredTokens.perCheck(users, reader)
     }
     Declared(accountUsers, directory, tokens)
   }

@@ -6,7 +6,7 @@ import io.circe.Json
 import org.http4s.{Header, MediaType, Method, Request, Response, Status}
 import org.http4s.dsl.io.*
 import org.typelevel.ci.CIString
-import ponygirls.auth.{AccountEvent, AccountJson, AccountRefusal, AccountRefused, AccountReply, AccountScopes, AccountSnapshot, Captured, CookieEffect,
+import ponygirls.auth.{AccountEvent, AccountJson, AccountRefusal, AccountRefused, AccountReply, AccountScopes, AccountSnapshot, Captured,
   DeclarativeAccountService, ImperativeAccountApi, IndexingAccountEndpoint}
 import ponygirls.auth.boundary.{BoundaryRefused, CredentialAccept, CredentialSelection, OriginPolicy, PresentedHeaders, Refusal,
   SecureAttribute, SessionCookie, SessionCookies}
@@ -129,14 +129,8 @@ final class AccountPlane[S <: AccountSnapshot[S]](service: DeclarativeAccountSer
     (secure, SessionCookie.select(h.cookie, settings.cookies.name(secure), settings.cookies.value))
   }
   /** Writes a dispatcher reply after its transaction committed, then its security events. */
-  private def reply(reply: AccountReply, secure: Boolean, previous: Option[String]): IO[Response[IO]] = {
-    val response = respond(Status.fromInt(reply.status).fold(throw _, identity), reply.body)
-      .putHeaders(reply.retryAfterSeconds.toList.map(seconds => Header.Raw(CIString("Retry-After"), seconds.toString))*)
-    reply.events.traverse_(settings.audit) *> (reply.cookie match {
-      case CookieEffect.Keep => IO.pure(response)
-      case CookieEffect.Set(secret) => previous.traverse_(settings.endSession).as(response.putHeaders(cookie(Some(secret), secure)))
-    })
-  }
+  private def reply(reply: AccountReply, secure: Boolean, previous: Option[String]): IO[Response[IO]] =
+    AccountReplies.write(reply, respond, settings.audit, secret => cookie(Some(secret), secure), previous.traverse_(settings.endSession))
   private def relative(r: Request[IO]): String = r.uri.path.renderString.stripPrefix(AccountRoot)
   /** Account paths added for imperative accounts, behind the same boundary as the five existing endpoints. The
     * configuration is taken again after the body was read: availability, cookie selection and dispatch never use

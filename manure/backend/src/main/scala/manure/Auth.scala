@@ -5,6 +5,7 @@ import ponygirls.runtime.BoundedSecretFile
 import java.security.{MessageDigest, SecureRandom}
 import java.sql.Connection
 import cats.effect.IO
+import ponygirls.auth.boundary.{ConfiguredTokens,DeclaredTokenConfig,DeclaredUserConfig,DigestReader}
 import ponygirls.auth.{AccountCredential,AccountIssued,AccountJson,AccountLogin,AccountOrigin,AccountReply,AccountRequest,AccountSession,AccountSql,AccountToken,AccountUser,AttemptLimiter,CredentialGate,DeclarativeLogin,DeclaredDirectory,IdentityHistory,IndexingAccountTransactions,IndexingPolicy,IndexingPreferenceSql,IndexingPreferences,IndexingService,ImperativeAccountApi,ImperativeAccountSql,ImperativeAccounts,ImperativeSettings,ImperativeTransactions,Password,PasswordHasher,Secrets,SharedAccountSessions,SignedIn,TotpVault}
 
 object SecretCodec:
@@ -44,9 +45,12 @@ object UserConfig:
         (!user.admin || user.login.nonEmpty && !user.id.contains('\u0000')) &&
         user.tokens.map(_.id).distinct.size == user.tokens.size && user.tokens.forall(t => t.id.nonEmpty && t.hashFile.toString.nonEmpty), "bad-envelope")
     }
-final case class Credential(identity: Identity, hashFile: Path)
+object UserConfigs:
+  /** The users as the shared module's declared-user configuration. */
+  def declared(users: Vector[UserConfig]): Vector[DeclaredUserConfig] = users.map(u => DeclaredUserConfig(u.id,u.userType,u.displayName,
+    u.tokens.map(t => DeclaredTokenConfig(t.id,t.hashFile.toString)),u.login,u.passwordHashFile.map(_.toString),u.enabled,u.admin))
 
-/** Reads provisioned hashes for each authentication and grant authorization.
+/** Reads provisioned hashes for each authentication and grant authorization (the shared per-check configured tokens).
   * Runtime file revocation/rotation therefore cannot leave cached grants live.
   * Plain tokens never enter object identity, logs, exception messages or storage.
   */
@@ -65,20 +69,11 @@ final class Auth(users: Vector[UserConfig], accounts: Option[AccountsConfig]):
   // Startup validation includes duplicate digest ambiguity.
   private val initial = users.flatMap(u => u.tokens.map(t => SecretCodec.readHash(t.hashFile)))
   Require(initial.distinct.size == initial.size, "bad-envelope")
-  private def provisioned: Vector[Credential] = users.filter(_.enabled).flatMap { user => user.tokens.flatMap { ref =>
-    try Some(Credential(Identity(user.id, user.userType, ref.id, SecretCodec.readHash(ref.hashFile)), ref.hashFile))
-    catch case _: Exception => None // Removed/malformed credentials fail closed.
-  }}
+  /** Removed, unreadable or malformed digest files fail closed for their token alone; a digest that several tokens share
+    * after start-up matches none of them. */
+  val configured: ConfiguredTokens = ConfiguredTokens.perCheck(UserConfigs.declared(users),DigestReader.Bounded)
   def authenticate(token: String): Option[Identity] =
-    if !SecretCodec.canonical(token) then None
-    else
-      val digest = SecretCodec.sha256(token)
-      val matches = provisioned.filter(c => SecretCodec.equal(c.identity.tokenDigest, digest))
-      if matches.size == 1 then Some(matches.head.identity) else None
-  private def configuredLive(user: String, token: String, digest: String): Boolean =
-    val all = provisioned
-    all.count(c => SecretCodec.equal(c.identity.tokenDigest, digest)) == 1 &&
-      all.exists(c => c.identity.userId == user && c.identity.tokenId == token && SecretCodec.equal(c.identity.tokenDigest, digest))
+    configured.authenticate(token).map(t => Identity(t.userId,t.userType,t.tokenId,SecretCodec.sha256(token)))
   def accountUsers: Vector[AccountUser] = users.map { u =>
     val hash = u.passwordHashFile.map { path =>
       try Password.readHash(path)
@@ -110,13 +105,11 @@ final class Auth(users: Vector[UserConfig], accounts: Option[AccountsConfig]):
   def browser(tx: AuthTxn,secret: String): Option[Identity] = tx.browser(current(tx),secret).map(identity)
   def credentialLive(tx: AuthTxn,user: String,token: String,digest: String): Boolean =
     val snapshot = current(tx)
-    configuredLive(user,token,digest) || tx.live(snapshot,user,token,digest)
+    configured.live(user,token,digest) || tx.live(snapshot,user,token,digest)
   def live(tx: MetadataTxn,identity: Identity): Boolean = live(tx.accounts,identity)
   def live(tx: AuthTxn,identity: Identity): Boolean = credentialLive(tx,identity.userId,identity.tokenId,identity.tokenDigest)
   def human(identity: Identity): Unit = Require(identity.userType == "human", "forbidden")
-  def configuredTokens(owner: String): Vector[AccountToken] = users.find(_.id == owner).toVector.flatMap(_.tokens).map { token =>
-    AccountToken(token.id,token.id,"configured",None,false,Vector("api"))
-  }
+  def configuredTokens(owner: String): Vector[AccountToken] = configured.listed(owner)
 
 object Auth:
   /** Service name bound into the associated data of encrypted TOTP secrets. */
