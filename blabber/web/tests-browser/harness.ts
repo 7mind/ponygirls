@@ -84,6 +84,10 @@ export interface World {
   releaseAccount(path: string): void;
   releaseAccounts(): void;
   accountWaiting(path: string): Promise<void>;
+  /** While set, an answer of the account plane that replaces the caller's session (a sign-in, a redeemed link, a password
+   * change) leaves that session alive: the case ends it afterwards (`service.signOut`), and the page learns the answer
+   * before the session's end. */
+  answerFirst: boolean;
   /** While set, the live socket's upgrades wait at the page's origin; `releaseLive` lets the waiting ones through. */
   liveHeld: boolean;
   releaseLive(): void;
@@ -166,13 +170,13 @@ const POLICY = {
  * enrollments, and the redemption of `RESET_CODE`; otherwise those answer 404 (the module's degraded mode). `held`: a
  * request of `path` waits there (after the service acted, before the answer) while the case holds it. */
 async function account(service: MemoryBlabber, sessions: Map<string, string>, request: IncomingMessage, response: ServerResponse, path: string,
-  held: (path: string) => Promise<void>, full: boolean): Promise<void> {
+  held: (path: string) => Promise<void>, full: boolean, answerFirst: boolean): Promise<void> {
   const notFound = () => json(response, 404, { error: { code: "not-found", message: "not found" } });
   const user = (id: string) => ({ id, login: id, displayName: DISPLAY[id] ?? id, actor: actorOf(id) });
   const session = cookieOf(request);
   const owner = session === undefined ? undefined : sessions.get(session);
   const signIn = async (login: string, answer: object) => {
-    const fresh = service.signIn(login, session !== undefined && sessions.has(session) ? session : undefined);
+    const fresh = service.signIn(login, session !== undefined && sessions.has(session) && !answerFirst ? session : undefined);
     sessions.set(fresh, login);
     // As the server: the session it replaced has ended before this answer delivers the new cookie.
     await held(path);
@@ -201,7 +205,9 @@ async function account(service: MemoryBlabber, sessions: Map<string, string>, re
   if (full && request.method === "POST" && path === "/profile/password") {
     // As the server: every session of the account ends, and the answer carries a fresh one for the caller.
     if (owner === undefined) { json(response, 401, { error: { code: "unauthorized", message: "sign in" } }); return; }
-    await body(request);
+    // A wrong current password is refused and changes nothing.
+    const { currentPassword } = JSON.parse(await body(request)) as { currentPassword: string };
+    if (currentPassword !== PASSWORD) { json(response, 403, { error: { code: "proof-rejected", message: "the current password was not accepted" } }); return; }
     await signIn(owner, { ok: true });
     return;
   }
@@ -421,7 +427,7 @@ async function openWorldOf(make: (scheduler: ManualScheduler) => MemoryBlabber):
   const state = { liveDown: false, liveHeld: false };
   const held: Array<() => void> = [];
   /** The account plane's held paths, the requests waiting at each, and who waits for an arrival. */
-  const accountHolds = { holding: new Set<string>(), waiting: new Map<string, Array<() => void>>(), arrived: new Set<() => void>(), full: false };
+  const accountHolds = { holding: new Set<string>(), waiting: new Map<string, Array<() => void>>(), arrived: new Set<() => void>(), full: false, answerFirst: false };
   const holdingAccount = async (path: string): Promise<void> => {
     if (!accountHolds.holding.has(path)) return;
     await new Promise<void>((resolve) => {
@@ -440,7 +446,7 @@ async function openWorldOf(make: (scheduler: ManualScheduler) => MemoryBlabber):
   const pageSockets = new Map<Page, PageSocket[]>();
   const server: Server = createServer((request, response) => {
     const path = (request.url ?? "/").split("?")[0]!;
-    if (path.startsWith("/api/account/v1")) { account(service, sessions, request, response, path.slice("/api/account/v1".length), holdingAccount, accountHolds.full).catch(() => response.destroy()); return; }
+    if (path.startsWith("/api/account/v1")) { account(service, sessions, request, response, path.slice("/api/account/v1".length), holdingAccount, accountHolds.full, accountHolds.answerFirst).catch(() => response.destroy()); return; }
     if (path.startsWith("/api/")) { requests.push(path); forward(bridge!, request, response); return; }
     if (request.method !== "GET") { json(response, 404, { code: "not-found", message: "unknown operation", reason: null }); return; }
     file(root, response, path).catch(() => response.destroy());
@@ -546,6 +552,8 @@ async function openWorldOf(make: (scheduler: ManualScheduler) => MemoryBlabber):
     set dropRooms(value: boolean) { traffic.dropRooms = value; },
     get fullAccounts() { return accountHolds.full; },
     set fullAccounts(value: boolean) { accountHolds.full = value; },
+    get answerFirst() { return accountHolds.answerFirst; },
+    set answerFirst(value: boolean) { accountHolds.answerFirst = value; },
     holdAccount(path) { accountHolds.holding.add(path); },
     releaseAccount(path) { accountHolds.holding.delete(path); for (const go of accountHolds.waiting.get(path) ?? []) go(); accountHolds.waiting.delete(path); },
     releaseAccounts() { for (const path of [...accountHolds.holding, ...accountHolds.waiting.keys()]) world.releaseAccount(path); },
