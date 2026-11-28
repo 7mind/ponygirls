@@ -10,7 +10,8 @@ import java.net.{URI, URLDecoder, URLEncoder}
 import java.nio.file.{Files, Path}
 import java.util.UUID
 import scala.concurrent.duration.*
-import ponygirls.auth.{AccountCredential,AccountEvent,AccountFailure,AccountJson,AccountReply,AccountRequest,ClientAddress,CookieEffect,IndexingAccountEndpoint,PersistentCookie}
+import ponygirls.auth.{AccountCredential,AccountEvent,AccountFailure,AccountJson,AccountReply,AccountRequest,ClientAddress,IndexingAccountEndpoint,PersistentCookie}
+import ponygirls.auth.http4s.AccountReplies
 
 final class Throttle(capacity: Int, clock: DomainClock):
   private val entries = scala.collection.mutable.Map.empty[String,(Double,Int)]
@@ -184,16 +185,12 @@ final class Http(config: Config, artifacts: Artifacts, catalogue: Catalogue, aut
   private val accountPrefix = "/api/account/v1"
   private def accountRequest(req: Request[IO],body: Option[io.circe.Json],session: Option[AccountCredential],secret: Option[String]): AccountRequest =
     AccountRequest(req.method.name,req.uri.path.renderString.stripPrefix(accountPrefix),body,accountActors(req),session,secret,clientAddress(req))
-  /** Security events after commit, one JSON line each, with the allowlisted fields only. */
-  private def audit(events: Vector[AccountEvent]): IO[Unit] = events.traverse_ { event =>
+  /** A security event after commit, one JSON line, with the allowlisted fields only. */
+  private def audit(event: AccountEvent): IO[Unit] =
     IO.println("MANURE_ACCOUNT_EVENT " + io.circe.Json.fromFields(event.fields.map((k,v) => k -> io.circe.Json.fromString(v))).noSpaces)
-  }
+  /** Manure keeps nothing open for a session, so a replaced session ends nothing here. */
   private def accountReply(ctx: Context,reply: AccountReply): IO[Response[IO]] =
-    val response = json(reply.body,reply.status)
-    val cookie = reply.cookie match
-      case CookieEffect.Set(secret) => response.putHeaders(raw("Set-Cookie",sessionCookie(ctx,secret,false)))
-      case CookieEffect.Keep => response
-    audit(reply.events).as(reply.retryAfterSeconds.fold(cookie)(seconds => cookie.putHeaders(raw("Retry-After",seconds.toString))))
+    AccountReplies.write(reply,(status,body) => json(body,status.code),audit,secret => raw("Set-Cookie",sessionCookie(ctx,secret,false)),IO.unit)
   /** The five endpoints that exist with the master switch off. */
   private def declarativeAccountPath(method: Method,path: String): Boolean =
     method == Method.GET && path == accountPrefix || method == Method.POST && (path == accountPrefix + "/logout" ||

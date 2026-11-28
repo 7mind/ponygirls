@@ -68,6 +68,7 @@ generic 503. Refusals and failures never carry a presented secret.
 | `CredentialSelection.resolve` | `SessionCookies` (secure and plain names, value reading), `CredentialAccept` per route, `mutate` |
 | `DeclaredUsers.load` | parsed users (`DeclaredUserConfig`), `DeclaredIdRules` (`Haystack`, `Manure`, `Blabber`), `DigestRead` (`Snapshot` or `PerCheck`), `DigestReader` (`Stream` or `Bounded`) |
 | `ConfiguredTokens` | — (lookup by secret; liveness of a persisted grant by user id, token id and digest; listing with `source: "configured"` and scope `api`; `configures`: whether a secret is any configured token's, enabled owner or not) |
+| `ConfiguredTokens.perCheck` | the users and a `DigestReader`, for a service that validates its users and reads their files at its own start-up. Construction reads no file; `authenticate` of a canonical secret and `live` read the enabled users' digest files, each once; `configures` of a canonical secret reads every declared user's; `authenticate` and `configures` of a non-canonical value, `listed` and `sameFor` read none |
 | `ImperativeConfig.settings` | service name, parsed `accounts` settings, the declared directory, `KeyFilePolicy` (`LiteralStorePrefix` or `NormalizedPath`) |
 
 `OriginPolicy` is the origin model of Haystack: host names admitted on any port,
@@ -76,7 +77,8 @@ an Origin of the request's own security class, a cookie write proven by an allow
 the exact authority, where an opted-in plain-HTTP origin's GET may prove same origin
 with `X-Account-Request: 1` instead. Services with another origin model keep it and
 use the other mechanisms. Configuration parsing (key names, file layout) stays in the
-service; the loaders take parsed values. Users today: Haystack.
+service; the loaders take parsed values. Users today: Haystack; Manure uses `ConfiguredTokens.perCheck` with
+`DigestReader.Bounded` and keeps its own Host, TLS and Origin rules, cookies and start-up validation.
 
 ## Account service and account plane
 
@@ -91,6 +93,11 @@ decision has one, so a reload published meanwhile decides it. Refusals are
 `AccountRefused(AccountRefusal)`; the service maps them. `SharedAccountStorage` is the
 store over the shared tables in the service's `ConnectionTransactions`, with the
 service's retained identities as `IdentityHistory`; owner keys are the user ids.
+
+`AccountReplies.write` (package `ponygirls.auth.http4s`) writes a dispatcher reply after its transaction committed, for a
+service that keeps its own account boundary: status and body through the service's responder, `Retry-After`, the
+security events, then the cookie effect; what ends with a replaced session is built only for a new session. Users today:
+`AccountPlane` (its dispatcher replies) and Manure.
 
 `AccountPlane[S]` (package `ponygirls.auth.http4s`) serves every request under
 `/api/account/`: the five endpoints, the imperative paths (404 with the master switch
