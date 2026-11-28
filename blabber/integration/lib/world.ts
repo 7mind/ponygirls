@@ -82,8 +82,8 @@ export class World {
 
   session(token: string): SessionClient { return sessionClient(this.origin, this.env.ports.listener, token); }
 
-  /** Page errors of every profile of the current scenario (none expected). */
-  errors(): string[] { return this.tabs.flatMap((tab) => tab.errors); }
+  /** Page errors of every profile of the current scenario and the scripted provider's failures (none expected). */
+  errors(): string[] { return [...this.provider.takeFailures(), ...this.tabs.flatMap((tab) => tab.errors)]; }
 
   /** For a failure: each open profile's state from fixed fields only (its path, the account its menu names, the live
    * indicator's state, counts of the login card, messages, hits, dialogs and alerts), never the page's text. */
@@ -106,8 +106,9 @@ export class World {
   }
 
   /** Ends every Pi session and closes every profile the scenario opened. */
-  async endScenario(): Promise<void> {
+  async endScenario(journal: Journal): Promise<void> {
     await this.sessions.endAll();
+    for (const failure of this.provider.takeFailures()) journal.failure(`after the scenario's end: ${failure}`);
     for (const tab of this.tabs.splice(0)) await tab.context.close().catch(() => undefined);
   }
 }

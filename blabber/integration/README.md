@@ -71,7 +71,12 @@ poll (the extension's 25 s `waitMs` is its subject).
   provider records every request (its messages, flattened to text, and the tool names) in memory and answers each by
   the scenario's script: a text, a call of the `blabber` tool (`send`, `search`), or an answer held open until the
   client goes away (an abort). What it records holds message texts and is never printed; journals name counts,
-  numbers and positions.
+  numbers and positions. Every arrival is recorded before it is read or checked (`arrivals`: time, method, route,
+  outcome; no byte of it), and a negative wake check counts arrivals, not answered requests. An arrival it cannot answer
+  by script (a body that is not JSON or not a chat completion, a connection closed before the body ended, another route,
+  a script that throws) is answered 500 and recorded as a failure with a fixed message; that fails every waiting
+  `request` at once, and the driver reports it as the scenario's reason (`failed  NAME  the scripted provider: …`);
+  the teardown runs as for any failure.
 - **How a session is driven and read.** In RPC mode (`--mode rpc`): `/blabber …` commands and prompts are `prompt`
   records, an abort is `abort`; the driver reads every record Pi writes (`logs/pi-<name>.log`, redacted): the
   extension's interface notices (`extension_ui_request` `notify`: the answer of `/blabber enable`, `accept`), the
@@ -80,7 +85,9 @@ poll (the extension's 25 s `waitMs` is its subject).
   `kind`: `outage`, `recovered`, `stopped`), and `agent_settled`. A wake is a request reaching the provider. The
   interface in a terminal (the status pane) runs in a private tmux server of the run (`tmux -D` as a child of the
   driver, its socket in the namespace's private `/tmp`, 120×40), with `pi` as its pane's command under `env -i`; the
-  driver types into the pane and reads the rendered screen (`capture-pane -p`).
+  driver waits once for the server's socket (an event of the directory: the file appears at the server's `bind`, it
+  listens in the next statement), issues one `new-session` (its failure is the scenario's), types into the pane and
+  reads the rendered screen (`capture-pane -p`).
 - **Ending.** At the end of each scenario every session ends: an RPC session by closing its standard input, then TERM
   and KILL to its recorded id after 15 s each; a terminal session by the tmux server's `kill-server`, then TERM and KILL
   to the server's recorded id, then to the pane's process by the id tmux reported should it have outlived its
@@ -114,7 +121,14 @@ The fixture's cluster lives in the namespace's private `/tmp` and is removed wit
   --mount-proc --kill-child`: a new network namespace (only its own loopback, brought up there: no address of the host,
   so no other instance on the machine, the owner's pilot included, can be reached or collide with a port), a mount
   namespace with a private `/tmp` (tmpfs), and a PID namespace whose first process is `namespace.sh`: every process of
-  the run dies with it. The driver then runs as the invoking user's id (a nested user namespace mapping it), because
+  the run dies with it. In the mount namespace an empty file system (tmpfs) covers the owner's home (from the password
+  database: with `~/.pi` and the pilot's state `~/.local/state/blabber-pilot`) and `/run/user` (the users' runtime
+  directories and their sockets); bound back are only this worktree (writable: the run directory is in it) and,
+  read-only, the repository's Git directory (the rendering evaluates the worktree as a flake). `namespace.sh` refuses
+  to go on unless `~/.pi` and the pilot's state are absent and `/run/user` is empty, and prints that line. The rest of
+  the host's file system (the store, `/etc`, `/run/current-system`) stays visible read as before; the Nix daemon's
+  socket (`/nix/var/nix/daemon-socket`) is the one host socket the run uses. `run.sh` passes the Nix client by its
+  store path (a profile's link is in the hidden home). The driver then runs as the invoking user's id (a nested user namespace mapping it), because
   PostgreSQL refuses to run as root.
 - **Processes.** Each process the driver starts is its child; the long-running ones (the server, the proxy) are
   recorded by id in `pids/` and ended by that id (TERM, then KILL after 15 s), the proxy first; the fixture stops its
@@ -124,9 +138,15 @@ The fixture's cluster lives in the namespace's private `/tmp` and is removed wit
   child of `unshare`, by the id `/proc/<unshare>/task/<unshare>/children` lists; `unshare --fork` passes no signal on
   itself, and a background command of a script starts with INT ignored, so INT becomes TERM), which passes it on to the
   driver's recorded id (`pids/driver`; before the driver wrote it, to the fixture, which then stops its cluster). The
-  driver prints `terminated by SIGTERM: ending the environment`, abandons the scenario in progress, ends the browsers,
-  the Pi sessions, the scripted provider, the proxy and the server in that order (nothing is started after that),
-  prints `environment ended …` and exits 143; the fixture then finds nothing left, stops its cluster and exits with
+  driver prints `terminated by SIGTERM during …: ending the environment` (during a scenario, while a scenario's
+  sessions and profiles end, during the teardown, or outside a scenario: start-up), abandons the scenario in progress,
+  ends the browsers, the Pi sessions, the scripted provider, the command of a unit in progress, the proxy and the server
+  in that order, prints `environment ended …` and exits 143. A signal is recorded whenever it arrives, also during the
+  normal teardown (which the driver announces as `ending the environment`): that teardown is awaited, not repeated, and
+  the exit status is still 143. Each resource is the driver's from the moment its acquisition begins (the environment
+  before its first command; Chromium, the provider and the capture as the promise of them), so a signal during start-up
+  ends what started so far; a stop in progress (a session's, the server's) is shared, never repeated or skipped, and
+  nothing is started once the ending began; the fixture then finds nothing left, stops its cluster and exits with
   the driver's status, and so do `namespace.sh` and `run.sh`. The fixture and the driver run in a session of their own
   (`setsid`), so a terminal's INT reaches neither directly (the fixture would end every process below it at once).
   Observed on 2026-11-28 with `live-socket-heartbeat` in progress: TERM, and INT, to `run.sh` ended the environment
@@ -231,10 +251,12 @@ Where the block leaves a criterion open, the driver takes the reading closest to
   and the requirement of a code at every sign-in chosen in its form (frank); then frank signs in with the code. The
   profile = the e-mail change persisting. The password change is erin's (the signed-up account, no second factor): no
   account needs more than two steps of the authenticator's window, and the run never waits for a step. It passes when
-  it succeeds (200), the tab and a second tab of erin's profile (opened before the change) each end showing erin's account
-  and no login card in the same document (a mark set before the change survives: the driver reloads neither), the
-  profile's cookie is a new one that answers `whoami` while the one before the change is refused (401), and the new
-  password signs in in a fresh profile. "Not found,
+  it succeeds (200); each original page (the tab and a second tab of erin's profile, opened before the change) by
+  itself, in its document (a mark set before the change survives: the driver reloads neither), makes a request answered
+  200 whose cookie is the replacement session's and opens a new live socket, and the server's live upgrades after the
+  change are at least two, each on the replacement session (the credential its `whoami` names); both pages end showing
+  erin's account and no login card; the one before the change is refused (401); and the new password signs in in a
+  fresh profile. "Not found,
   then found again" = another member's lexical search in the room.
 - **taking-back-administrator-view.** The administrator is an invited account (a demotion is the operator's act on the
   account plane); for a search, the query the administrator typed is not "something read" and may stay in its field.
@@ -273,28 +295,39 @@ server labels only answered requests), so a refusal is attributed by its route, 
   session": the server's `attach` line names alice and that token's id, and the session is woken (below). "A person's
   direct message wakes a session and its answer appears in the browser": bob writes to the session in the dashboard's
   composer; the provider's first request of the session holds it; the script calls `blabber send` to `bob/human`; the
-  server's `post` line names the token; bob's timeline shows the answer. "Revoked in the dashboard stops its session
-  within one poll": after Revoke in the same section, the session's `stopped` notice arrives within the extension's
-  long poll (25 s, a production value) plus 5 s, the server's last pull line after the revocation is 401 and at most
-  one pull after it was answered otherwise; alice's other session (another token) is not stopped. "The raw token is
+  server's `post` line names the token; bob's timeline row of the number the tool's result names holds the answer
+  (compared as a boolean: no failure text holds it). "Revoked in the dashboard stops its session within one poll": the
+  clock starts when the dashboard's revocation (Revoke in the same section) is answered 200 on the page; the revoked
+  session's own `stopped` notice, naming the refusal, arrives within the extension's long poll (25 s, a production
+  value) plus 2 s (the pull in flight is refused when its wait ends, then reaches Pi through the proxy); then alice's
+  other session (another token), woken by bob's direct message, posts (its `post` line 200 with its token) and is not
+  stopped; from the revocation to that post the server answered one pull 401 (the other sessions' tokens are valid,
+  so it is the revoked one's), at most one pull of the revoked token otherwise, and the revoked session stopped once. "The raw token is
   refused as a password": the account plane's sign-in through the proxy with alice's login and the token answers 401.
   "Three sessions in a room": alice's, bob's and a second of alice's are in bob's roster and each is woken by one
   direct message to the three. "The rate limit": a session asked to post posts until refused: its tool results 1 to 20
   are `sent #…`, the 21st names `rate-limited`, the server's lines are the session's 20 posts 200 and then one post 429.
 - **archive-while-sessions-poll.** Two sessions of two accounts poll; bob's post in the dashboard is stored and its
-  answer lost (the page shows it Not confirmed); the operator archives the room (API); each session stops with the
-  notice that names the archive (`forbidden`), and the server answered pulls 403; bob's Retry is answered 200 with the
-  stored post (`replayed`, the number the database holds), shown once and confirmed.
-- **server-restart-with-sessions.** Two sessions; `serve` stopped by its recorded id and started with the unit's
-  commands; each session's `outage` and `recovered` notices; a direct message posted after the restart reaches each
-  model.
+  answer lost (the page shows it Not confirmed); each session is handed it (and polls again at once); the operator
+  archives the room (API); each session stops with the notice that names the archive (`forbidden`); the server
+  answered exactly two pulls 403 after the archive, each begun before it (its line's time less its duration) and
+  shorter than the pull's own 25 s wait: released by the archive; bob's Retry is answered 200 with the stored post
+  (`replayed`, the number the database holds), shown once and confirmed, and the database then holds one chat message
+  of bob's in the room.
+- **server-restart-with-sessions.** Two sessions and two signed-in tabs (alice's and bob's profiles) in the room;
+  `serve` stopped by its recorded id and started with the unit's commands; each session's `outage` and `recovered`
+  notices; each tab loses and regains its connection by itself, signed in, in its document (a mark survives); a direct
+  message posted after the restart reaches each model and each tab.
 - **own-accept-owner-direct-message.** `/blabber accept own`; bob's direct message is answered with the outlook
   `NotAccepting` and is in no batch and no provider request; alice's later direct message is handed and wakes it.
 - **status-pane-shows-person.** A session in its terminal interface; alice's tab has the room open; `/blabber` opens
   the pane; the rendered screen has the roster row `alice/human  person  has the room open`.
 - **dm-mode-not-woken-by-room-post.** "Not woken": bob's room message is handed to the idle session (wake mode `dm`)
-  with `held: "wake"` and no request reaches the provider; the control: bob's direct message after it produces the
-  first request, which holds both.
+  with `held: "wake"`; Pi's own lifecycle records hold no `agent_start` from that batch's record to a barrier (Pi's
+  answer to `get_state`, sent after the batch's record: a run a delivery asks for is started by Pi on a zero-delay
+  timer after the batch, so before that answer) nor to the control's batch, and nothing (no arrival at all) reached the
+  provider; the control: bob's direct message after it is handed, Pi starts a run only then, and the provider's first
+  arrival holds the direct message's own text (and the room message before it).
 - **owner-message-in-user-block.** Alice writes `Stop and summarise …` to her session in the dashboard (the composer
   says it is her own agent); the provider's request holds it after `Written by your user (account alice) in the chat
   room, addressed to this session` and the sender line `your user, account alice`; bob's room message handed before is
@@ -303,13 +336,21 @@ server labels only answered requests), so a refusal is attributed by its route, 
   next); bob's ninth is handed with `held: "budget"` and no request; alice's tab shows the roster's `idle, wake budget
   spent`; her composer says `… has spent its wake budget; your message restores it and wakes it.` before sending; the
   outlook after sending is `wake budget restored, will be woken`; the provider's ninth request holds her message and
-  its batch says the budget was restored.
-- **held-session-not-woken.** A prompt starts a run whose answer the provider holds; RPC `abort` ends it; alice's
-  roster shows `held: waits for a prompt in its terminal`, her composer says `… is held: … a message from here does
-  not wake it.`, the outlook after sending says `held: waits for a prompt in its terminal`; her message is handed with
-  `held: "abort"` and no request reaches the provider; the control: a prompt lifts the hold and the next request holds
-  her message.
-- **agent-search-scope.** "Every room of its account": the agent's `search` (lexical, without a room) returns alice's
-  message in the session's room and bob's in another room of alice's, and bob's direct message to alice; "never a
-  direct message between accounts of which the token's account is not a party": bob's direct message to the operator
-  in the session's room is in no request the provider received; a message in a room alice is not in is not returned.
+  its batch says the budget was restored; the extension's status (`/blabber` in RPC) says `0 of 8` left before her
+  message and `7 of 8` after its run settled (section 10: refilled before the batch's decision, then that wake debited).
+- **held-session-not-woken.** Alice's tab is open in the room; a prompt starts a run whose answer the provider holds;
+  RPC `abort` ends it; alice's roster shows `held: waits for a prompt in its terminal` within 250 ms + 20 s + 2 s of the
+  abort (the wait armed before it): the session reports the hold with the pull it reissues 250 ms after the change, and
+  the server sends the page no hint for a changed activity, so the page shows it at its next roster read, at the latest
+  its periodic one every 20 s (observed: 20.4 s after the abort when the page's last read preceded the reissue), her
+  composer says `… is held: … a message from here does not wake it.`, the outlook after sending says `held: waits for a
+  prompt in its terminal`; her message is handed with `held: "abort"`, and to the barrier (as in dm-mode) Pi started no
+  run and nothing reached the provider; the control: a prompt of unique text lifts the hold and the one arrival after
+  it holds that prompt and her message.
+- **agent-search-scope.** Every message seeded carries the query word and a marker of its own. "Every room of its
+  account": the agent's `search` (lexical, without a room) has exactly three hits (their rooms and numbers, from the
+  tool's result details in the session's records): alice's message in the session's room, bob's in another room of
+  alice's, bob's direct message to alice; the tool's text holds their markers. "Never a direct message between accounts
+  of which the token's account is not a party": a direct message between bob and the operator is seeded in each of the
+  two rooms (bob's to the operator in the session's room, the operator's to bob in the other); neither is a hit and no
+  request the provider received holds its marker; nor does a message of a room alice is not in.

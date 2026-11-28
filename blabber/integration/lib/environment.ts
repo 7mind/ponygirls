@@ -39,7 +39,7 @@ export interface Rendering {
 export interface Database { jdbcUrl: string; user: string; passwordFile: string; port: number }
 
 /** A request line of the server's log (`blabber/http/Http.scala`): never a credential or a body. */
-export interface RequestEvent { route: string; status: number; userId?: string; tokenId?: string; at: number }
+export interface RequestEvent { route: string; status: number; userId?: string; tokenId?: string; durationMs: number; at: number }
 
 /** A command line of a unit (systemd's quoting as these units use it: words, single or double quoted). */
 export function words(command: string): string[] {
@@ -86,14 +86,17 @@ class Owned {
     writeFileSync(join(pidDir, name), `${child.pid}\n`);
     this.exited = new Promise((resolve) => child.once("exit", (code, signal) => { this.done = true; resolve(code ?? (signal === null ? null : -1)); }));
   }
-  /** TERM to the recorded id, then KILL after the deadline. */
-  async stop(): Promise<void> {
-    if (!this.done) {
-      process.kill(this.child.pid!, "SIGTERM");
-      const ended = await within(this.exited, STOP_DEADLINE_MS, "TERM").then(() => true, () => false);
-      if (!ended) { process.kill(this.child.pid!, "SIGKILL"); await this.exited; }
-    }
-    rmSync(join(this.pidDir, this.name), { force: true });
+  private stopping: Promise<void> | null = null;
+  /** TERM to the recorded id, then KILL after the deadline; a stop in progress is awaited, never repeated. */
+  stop(): Promise<void> {
+    return this.stopping ??= (async () => {
+      if (!this.done) {
+        process.kill(this.child.pid!, "SIGTERM");
+        const ended = await within(this.exited, STOP_DEADLINE_MS, "TERM").then(() => true, () => false);
+        if (!ended) { process.kill(this.child.pid!, "SIGKILL"); await this.exited; }
+      }
+      rmSync(join(this.pidDir, this.name), { force: true });
+    })();
   }
 }
 
@@ -108,6 +111,9 @@ export class Environment {
   readonly requests: RequestEvent[] = [];
   private server: Owned | null = null;
   private proxy: Owned | null = null;
+  /** The commands `capture` runs to their end, while they run. */
+  private readonly running = new Set<Owned>();
+  private stopping: Promise<void> | null = null;
   private readonly pidDir: string;
   private readyWaiters: Array<() => void> = [];
   private requestWaiters: Array<() => void> = [];
@@ -127,14 +133,18 @@ export class Environment {
   get databaseInfo(): Database { return this.database; }
   get webRoot(): string { return this.rendering.webRoot; }
 
-  /** Renders the module for this run and starts the stack. */
-  static async start(runDir: string, database: Database, secrets: Secrets, repository: string, nix: string): Promise<Environment> {
+  /** The environment of this run, not started yet: the driver holds it before anything of it runs (its `stop` ends what
+   * `start` started so far and forbids every later start). */
+  static async create(runDir: string, database: Database, secrets: Secrets, repository: string, nix: string): Promise<Environment> {
     const ports = { listener: await freePort(), backend: await freePort() };
-    const environment = new Environment(runDir, ports, database, secrets, repository, nix);
-    for (const dir of ["logs", "pids", "state", "accounts"]) mkdirSync(join(runDir, dir), { recursive: true, mode: 0o700 });
-    await environment.render();
-    await environment.boot();
-    return environment;
+    return new Environment(runDir, ports, database, secrets, repository, nix);
+  }
+
+  /** Renders the module for this run and starts the stack. */
+  async start(): Promise<void> {
+    for (const dir of ["logs", "pids", "state", "accounts"]) mkdirSync(join(this.runDir, dir), { recursive: true, mode: 0o700 });
+    await this.render();
+    await this.boot();
   }
 
   private async render(): Promise<void> {
@@ -184,13 +194,19 @@ export class Environment {
 
   /** Runs a command to its end; its output goes to the log `name`. Fails on a non-zero exit. Returns its stdout. */
   async capture(command: string[], name: string): Promise<string> {
+    if (this.closed) throw new Error(`the environment is ending: ${name} is not started`);
     const log = join(this.logs, `${name}.log`);
     appendFileSync(log, `$ ${command.map((word) => word.length > 120 ? word.slice(0, 120) + "…" : word).join(" ")}\n`);
     const child = spawn(command[0]!, command.slice(1), { stdio: ["ignore", "pipe", "pipe"] });
+    // Recorded while it runs, so that the environment's stop ends it too.
+    const owned = new Owned(`run-${name}`, child, this.pidDir);
+    this.running.add(owned);
     let stdout = "";
     child.stdout.on("data", (chunk: Buffer) => { stdout += chunk.toString("utf8"); appendFileSync(log, chunk); });
     child.stderr.on("data", (chunk: Buffer) => appendFileSync(log, chunk));
     const code = await new Promise<number | null>((resolve) => child.once("close", (status) => resolve(status)));
+    this.running.delete(owned);
+    await owned.stop();
     if (code !== 0) throw new Error(`${name}: ${command[0]!.split("/").pop()} exited ${code} (logs/${name}.log)`);
     return stdout;
   }
@@ -214,6 +230,7 @@ export class Environment {
     if (this.server !== null && !this.server.done) throw new Error("the server runs already");
     const units = this.rendering.units;
     await this.capture(words(units.blabber.pre), "server-start-check");
+    if (this.closed) throw new Error("the environment is ending: the server is not started again");
     const command = words(units.blabber.start);
     const child = spawn(command[0]!, command.slice(1), { stdio: ["ignore", "pipe", "pipe"] });
     const log = join(this.logs, "server.log");
@@ -271,6 +288,7 @@ export class Environment {
   get serverRunning(): boolean { return this.server !== null && !this.server.done; }
 
   private async startProxy(): Promise<void> {
+    if (this.closed) throw new Error("the environment is ending: the proxy is not started");
     mkdirSync(join(this.stateDirectory, "nginx"), { recursive: true });
     const command = words(this.rendering.units.servicesProxy.start);
     const child = spawn(command[0]!, command.slice(1), { stdio: ["ignore", "pipe", "pipe"] });
@@ -282,11 +300,15 @@ export class Environment {
     await listening(this.ports.listener, () => !owned.done, "the proxy");
   }
 
-  /** Ends the proxy and the server, in that order, by their recorded ids; nothing is started after it. */
-  async stop(): Promise<void> {
+  /** Ends a command in progress, the proxy and the server, in that order, by their recorded ids; nothing is started after
+   * it. A stop in progress is awaited, never repeated. */
+  stop(): Promise<void> {
     this.closed = true;
-    if (this.proxy !== null) await this.proxy.stop();
-    if (this.server !== null) await this.server.stop();
+    return this.stopping ??= (async () => {
+      for (const owned of [...this.running]) await owned.stop();
+      if (this.proxy !== null) await this.proxy.stop();
+      if (this.server !== null) await this.server.stop();
+    })();
   }
 
   /** Every file of the packaged web root, as paths of the page (`/index.html`, `/assets/…`). */

@@ -8,8 +8,8 @@
  * `pids/` and ended by that id.
  */
 import { spawn, type ChildProcess } from "node:child_process";
-import { appendFileSync, mkdirSync, readFileSync, writeFileSync, rmSync } from "node:fs";
-import { join } from "node:path";
+import { appendFileSync, existsSync, mkdirSync, readFileSync, writeFileSync, rmSync, watch } from "node:fs";
+import { dirname, join } from "node:path";
 import { within } from "./deadline.ts";
 import { PROVIDER_NAME, type ScriptedProvider } from "./provider.ts";
 import type { Secrets } from "./secrets.ts";
@@ -22,6 +22,16 @@ const RESPONSE_DEADLINE_MS = 30_000;
 export const TERMINAL = { columns: 120, rows: 40 } as const;
 /** How often the rendered screen is read while a scenario waits for something on it (the screen gives no event). */
 const SCREEN_READ_MS = 200;
+
+/** Resolves once `path` exists: armed on its directory's events before whatever creates it starts. */
+function created(path: string, ms: number, message: string): Promise<void> {
+  const watcher = watch(dirname(path));
+  const appeared = new Promise<void>((resolve, reject) => {
+    watcher.on("change", () => { if (existsSync(path)) resolve(); });
+    watcher.on("error", reject);
+  });
+  return within(appeared, ms, message).finally(() => watcher.close());
+}
 
 /** A session's directory of the run: rendered by `render.nix` (the client module's `blabber.json`). */
 export interface ClientSlot { home: string; agentDir: string; tokenFile: string; work: string; settingsPath: string; settingsText: string }
@@ -37,28 +47,37 @@ class Process {
     writeFileSync(pidFile, `${child.pid}\n`);
     this.exited = new Promise((resolve) => child.once("exit", (code, signal) => { this.done = true; resolve(code ?? (signal === null ? null : -1)); }));
   }
-  async stop(gentle: () => void): Promise<void> {
-    if (!this.done) {
-      gentle();
-      const ended = await within(this.exited, STOP_DEADLINE_MS, "stop").then(() => true, () => false);
-      if (!ended) {
-        process.kill(this.child.pid!, "SIGTERM");
-        const terminated = await within(this.exited, STOP_DEADLINE_MS, "TERM").then(() => true, () => false);
-        if (!terminated) { process.kill(this.child.pid!, "SIGKILL"); await this.exited; }
+  private stopping: Promise<void> | null = null;
+  /** A stop in progress is awaited, never repeated. */
+  stop(gentle: () => void): Promise<void> {
+    return this.stopping ??= (async () => {
+      if (!this.done) {
+        gentle();
+        const ended = await within(this.exited, STOP_DEADLINE_MS, "stop").then(() => true, () => false);
+        if (!ended) {
+          process.kill(this.child.pid!, "SIGTERM");
+          const terminated = await within(this.exited, STOP_DEADLINE_MS, "TERM").then(() => true, () => false);
+          if (!terminated) { process.kill(this.child.pid!, "SIGKILL"); await this.exited; }
+        }
       }
-    }
-    rmSync(this.pidFile, { force: true });
+      rmSync(this.pidFile, { force: true });
+    })();
   }
 }
 
 export abstract class PiSession {
+  private stopping: Promise<void> | null = null;
   constructor(readonly name: string, readonly model: string, readonly slot: ClientSlot) {}
-  abstract stop(): Promise<void>;
+  /** Ends the session; a stop in progress is awaited, never repeated. */
+  stop(): Promise<void> { return this.stopping ??= this.end(); }
+  protected abstract end(): Promise<void>;
 }
 
 /** A Pi session in RPC mode: commands as JSON records on its standard input, its records read from its output. */
 export class RpcSession extends PiSession {
   readonly records: RpcRecord[] = [];
+  /** When the driver read each record (`Date.now()`), by the record's index. */
+  readonly times: number[] = [];
   private waiters: Array<() => void> = [];
   private counter = 0;
   private process!: Process;
@@ -78,7 +97,7 @@ export class RpcSession extends PiSession {
         index = pending.indexOf("\n");
         if (line === "") continue;
         appendFileSync(this.log, this.secrets.redact(line) + "\n");
-        try { this.records.push(JSON.parse(line) as RpcRecord); } catch { continue; }
+        try { this.records.push(JSON.parse(line) as RpcRecord); this.times.push(Date.now()); } catch { continue; }
         for (const wake of [...this.waiters]) wake();
       }
     });
@@ -138,7 +157,7 @@ export class RpcSession extends PiSession {
     return out;
   }
 
-  async stop(): Promise<void> { await this.process.stop(() => this.process.child.stdin!.end()); }
+  protected async end(): Promise<void> { await this.process.stop(() => this.process.child.stdin!.end()); }
 }
 
 /** A Pi session in its terminal interface, in a private tmux server of the run (inside the namespaces). */
@@ -184,7 +203,7 @@ export class TerminalSession extends PiSession {
 
   /** Ends the tmux server (its `kill-server` hangs Pi's terminal up; then TERM and KILL to the server's recorded id),
    * then Pi by the id tmux reported, should it have outlived its terminal. */
-  async stop(): Promise<void> {
+  protected async end(): Promise<void> {
     await this.server.stop(() => { void this.tmuxCommand(["kill-server"]).catch(() => undefined); });
     if (this.pane === null) return;
     // A process that ended but is not reaped yet (its parent, the tmux server, is gone) counts as ended.
@@ -263,33 +282,30 @@ export class Sessions {
     const config = join(slot.home, "tmux.conf");
     writeFileSync(config, "set -g status off\nset -g history-limit 2000\n");
     const session = new TerminalSession(name, model, slot, this.tools.tmux, socket, this.secrets);
+    const socketCreated = created(socket, STOP_DEADLINE_MS, `tmux ${name}: no socket within ${STOP_DEADLINE_MS / 1000} s`);
     // The server in the foreground (-D), a child of the driver; its environment is the session's.
     const server = spawn(this.tools.tmux, ["-D", "-S", socket, "-f", config], { env: { ...this.environment(slot), TERM: "xterm-256color" }, stdio: ["ignore", "ignore", "pipe"] });
     session.attachServer(new Process(server, join(this.runDir, "pids", `tmux-${name}`)));
     this.live.push(session);
     const command = ["/usr/bin/env", "-i", ...Object.entries({ ...this.environment(slot), TERM: "xterm-256color", COLORTERM: "truecolor" }).map(([key, value]) => `${key}=${value}`),
       this.tools.pi, ...this.arguments(model)];
-    // The server listens once its socket exists; the client's first attempt can precede it.
-    const deadline = Date.now() + STOP_DEADLINE_MS;
-    for (;;) {
-      try {
-        await session.tmuxCommand(["new-session", "-d", "-s", "pi", "-x", String(TERMINAL.columns), "-y", String(TERMINAL.rows), "-c", slot.work, "--", ...command]);
-        break;
-      } catch (error) {
-        if (Date.now() > deadline) throw error;
-        await new Promise((resolve) => setTimeout(resolve, SCREEN_READ_MS));
-      }
-    }
+    // The server is ready once its socket exists (the file appears at its bind; it listens in the statement after):
+    // waited for once, as an event of the directory, then one new-session, whose failure is the session's.
+    await socketCreated;
+    if (this.closed) throw new Error("the run is ending: no new session");
+    await session.tmuxCommand(["new-session", "-d", "-s", "pi", "-x", String(TERMINAL.columns), "-y", String(TERMINAL.rows), "-c", slot.work, "--", ...command]);
     session.pane = Number((await session.tmuxCommand(["display-message", "-p", "-t", "pi", "#{pane_pid}"])).trim());
     writeFileSync(join(this.runDir, "pids", `pi-${name}`), `${session.pane}\n`);
     return session;
   }
 
-  /** Ends every session of the scenario (each by its recorded process). */
+  /** Ends every session of the scenario (each by its recorded process), one after another; a session leaves the list
+   * only once it ended, so that a second caller (the teardown after a signal) awaits the same stops. */
   async endAll(): Promise<void> {
-    for (const session of this.live.splice(0)) {
+    for (const session of [...this.live]) {
       await session.stop().catch(() => undefined);
       rmSync(join(this.runDir, "pids", `pi-${session.name}`), { force: true });
+      this.live = this.live.filter((entry) => entry !== session);
     }
   }
 

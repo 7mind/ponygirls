@@ -32,7 +32,8 @@ printf 'run directory: %s\n' "${run#"$root"/}"
 
 # The Nix client, with an explicit environment: the run's HOME, XDG and TMP directories, no user configuration file (an
 # empty one of the run's), and the host's Nix daemon as the store (README "Isolation": the one exception).
-nix=$(command -v nix)
+# The store path of the client: the owner's home (where a profile's link may be) is hidden inside the namespaces.
+nix=$(readlink -f "$(command -v nix)")
 nix_client=(/usr/bin/env -i HOME="$run/home" XDG_CONFIG_HOME="$run/home/.config" XDG_CACHE_HOME="$run/home/.cache"
   XDG_STATE_HOME="$run/home/.local/state" XDG_DATA_HOME="$run/home/.local/share" XDG_RUNTIME_DIR="$run/runtime"
   TMPDIR="$run/tmp" NIX_REMOTE=daemon NIX_USER_CONF_FILES="$run/home/nix-user.conf" PATH="$(dirname "$nix"):/usr/bin:/bin" "$nix")
