@@ -12,7 +12,7 @@ import { Api } from "../src/api.ts";
 import { Shell, SHELL_TIMING } from "../src/shell.ts";
 import { WORKSPACE_TIMING, type Workspace } from "../src/workspace.ts";
 import { BlabberFailure } from "../../contract-suite/src/client.ts";
-import { browserFetch, Gate, openWorld, RecordingApi, until, type Changes, type Person, type World } from "./support.ts";
+import { browserFetch, Gate, NO_OWN_OPERATION, openWorld, RecordingApi, until, type Changes, type Person, type World } from "./support.ts";
 import { enter, JOIN, open, outgoing, part, puller, SAY, says, states, stored } from "./participating.ts";
 
 function same(actual: unknown, expected: unknown, what: string): void { assert.ok(isDeepStrictEqual(actual, expected), what); }
@@ -124,7 +124,7 @@ test("U16-03: a refused first send returns only into the composer revision it le
 /** A shell of `person`'s tab whose notices the case delivers. */
 function shellOf(world: World, person: Person) {
   const api = new RecordingApi(browserFetch(person.cookie, world.bridge.origin), world.bridge.origin);
-  const shell = new Shell({ api, clock: world.page, live: null, identity: SHELL_TIMING, identified: () => undefined, timing: WORKSPACE_TIMING, signedOut: () => undefined, reconnected: () => undefined });
+  const shell = new Shell({ api, clock: world.page, live: null, identity: SHELL_TIMING, identified: () => undefined, timing: WORKSPACE_TIMING, signedOut: () => undefined, reconnected: () => undefined, own: NO_OWN_OPERATION });
   const changes: Changes = {
     subscribe(listener) {
       let inner: (() => void) | null = null;
