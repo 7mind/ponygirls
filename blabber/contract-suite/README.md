@@ -133,8 +133,10 @@ type human with passwords, operator as administrator, ci of type agent; a cluste
 `--owned-database` the fixture's database, which it accepts only as the fixture recorded it), starts it with
 `check-config`, `migrate` and `serve`, waits for the server's own readiness line (`blabber: ready`, read from its output through a FIFO, with a deadline
 and no polling), runs `tests/real-server.acceptance.ts` with the suite's own HTTP clients, gates the JUnit report and on
-every way out ends only the process it started, by its process id, with a bounded wait; a PostgreSQL that outlives the
-run is reported, left running and its state directory kept. The extension's runner (`nix/pkg/pi-extensions/ponygirls-blabber/tests/run-real.sh`) runs the same suite
+every way out ends only the process it started, by its process id, with a bounded wait. It fails when that run ends by
+itself after the server was ready, or does not exit 0 after its TERM (a shutdown that was not clean), and when a child
+the run recorded (the server's command, the PostgreSQL it launched) outlives it: that child is ended by its recorded
+process id and start time, and nothing else is signalled. The extension's runner (`nix/pkg/pi-extensions/ponygirls-blabber/tests/run-real.sh`) runs the same suite
 with the extension's HTTP client and a profile of its own, without the live socket.
 
 The session clients (`SessionClient`) predate search and have no search route: a world's token searches through

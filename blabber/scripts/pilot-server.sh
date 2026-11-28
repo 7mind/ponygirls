@@ -135,6 +135,61 @@ start_cluster() {
 stop_cluster() {
   "$POSTGRES_HOME/bin/pg_ctl" -D "$state/pgdata" -m fast -w stop >/dev/null || true
 }
+# The children `run` launches (the server's commands, the postmaster) are this shell's jobs, known by the process id
+# recorded at the launch; nothing is ever found by name. Each is also recorded in STATE_DIR/children/ROLE as "PID
+# START" (START: field 22 of /proc/PID/stat) from its launch until it is reaped, so that a caller that had to kill this
+# shell can end exactly those processes (contract-suite/tests/run-real.sh does).
+# Seconds a child has to end after its signal before it is killed: the server after TERM, the postmaster after INT.
+server_grace_s=10
+postmaster_grace_s=15
+# Whether the job $1 of this shell still runs (its status not yet collected by the shell).
+running_job() {
+  local listing job
+  listing=$(jobs -rp) || fail "could not list the jobs of this shell"
+  for job in $listing; do
+    [[ $job != "$1" ]] || return 0
+  done
+  return 1
+}
+# The start time of process $1, or "gone".
+start_time() {
+  local stat
+  stat=$(cat "/proc/$1/stat" 2>/dev/null) || { printf 'gone\n'; return 0; }
+  local -a fields
+  read -r -a fields <<<"${stat##*) }"
+  printf '%s\n' "${fields[19]}"
+}
+record_child() {
+  mkdir -p "$state/children"
+  printf '%s %s\n' "$2" "$(start_time "$2")" >"$state/children/$1.next"
+  mv "$state/children/$1.next" "$state/children/$1"
+}
+# Sends signal $3 to the child $2 (role $1) if it still runs, waits at most $4 seconds for its end, then kills it; reaps
+# it either way and forgets its record. Its status is in $child_status.
+child_status=0
+stop_child() {
+  local role=$1 pid=$2 signal=$3 grace=$4 tenths
+  if running_job "$pid"; then
+    kill -"$signal" "$pid" 2>/dev/null || true
+  fi
+  tenths=$((grace * 10))
+  while running_job "$pid" && ((tenths > 0)); do
+    sleep 0.1
+    tenths=$((tenths - 1))
+  done
+  if running_job "$pid"; then
+    printf '%s: the %s (pid %s) did not end within %s s of %s; killing it\n' "$tool" "$role" "$pid" "$grace" "$signal" >&2
+    kill -KILL "$pid" 2>/dev/null || true
+  fi
+  # A signal that interrupts this wait leaves the status to the next one.
+  while :; do
+    signal_ran=false
+    child_status=0
+    wait "$pid" 2>/dev/null || child_status=$?
+    [[ $signal_ran == true ]] || break
+  done
+  rm -f "$state/children/$role"
+}
 # Starts the cluster's postmaster as a child of this shell, in a session of its own, and waits until it accepts
 # connections. $launched_postmaster is that child: the process this invocation launched and no other, whatever
 # runs in the cluster directory later.
@@ -143,17 +198,20 @@ launch_postmaster() {
   need_tool setsid
   setsid "$POSTGRES_HOME/bin/postgres" -D "$state/pgdata" >>"$state/postgres.log" 2>&1 &
   launched_postmaster=$!
+  record_child postmaster "$launched_postmaster"
   local waited=0
   # Ready: postmaster.pid is this child's and its status line says so.
   until [[ "$(sed -n '1p' "$state/pgdata/postmaster.pid" 2>/dev/null)" == "$launched_postmaster" &&
     "$(sed -n '8p' "$state/pgdata/postmaster.pid" 2>/dev/null | tr -d ' ')" == ready ]]; do
-    if ! kill -0 "$launched_postmaster" 2>/dev/null; then
+    if ! running_job "$launched_postmaster"; then
       wait "$launched_postmaster" 2>/dev/null || true
+      rm -f "$state/children/postmaster"
       launched_postmaster=""
       # Another postmaster took the directory first, or replaced ours at once: the cluster runs, and is not ours.
       cluster_running || fail "PostgreSQL did not start; see $state/postgres.log"
       return 0
     fi
+    [[ -z "$stop_signal" ]] || exit $((128 + stop_signal))
     ((waited < 600)) || fail "PostgreSQL did not become ready within 60 s; see $state/postgres.log"
     sleep 0.1
     waited=$((waited + 1))
@@ -163,10 +221,12 @@ launch_postmaster() {
 # postmaster.pid names now.
 stop_launched_postmaster() {
   [[ -n "$launched_postmaster" ]] || return 0
-  kill -INT "$launched_postmaster" 2>/dev/null || true # INT: PostgreSQL's fast shutdown
-  wait "$launched_postmaster" 2>/dev/null || true
+  stop_child postmaster "$launched_postmaster" INT "$postmaster_grace_s" # INT: PostgreSQL's fast shutdown
   launched_postmaster=""
 }
+# The signal number of a stop that TERM or INT requested of `run`, or empty; whether such a trap ran during a wait.
+stop_signal=""
+signal_ran=false
 # URL-safe base64 without padding of N random bytes, on standard output.
 random_token() {
   head -c "$1" /dev/urandom | base64 -w0 | tr '+/' '-_' | tr -d '='
@@ -355,31 +415,62 @@ run() {
     fi
     server_command=(java -jar "$jar")
   fi
+  # The child of the server's command that runs now (check-config, migrate or serve), from its launch.
   server=""
+  # On every way out: the server's child, then the postmaster this run launched, each within its grace.
   cleanup() {
-    [[ -z "$server" ]] || kill -TERM "$server" 2>/dev/null || true
-    [[ -z "$server" ]] || wait "$server" 2>/dev/null || true
+    local status=$?
+    if [[ -n "$server" ]]; then
+      stop_child server "$server" TERM "$server_grace_s"
+      server=""
+    fi
     stop_launched_postmaster
+    exit "$status"
   }
   trap cleanup EXIT
+  # The server ends itself on TERM and INT; this shell passes TERM on to the child that runs, whichever it is.
+  requested() {
+    [[ -n "$stop_signal" ]] || stop_signal=$1
+    signal_ran=true
+    if [[ -n "$server" ]] && running_job "$server"; then
+      kill -TERM "$server" 2>/dev/null || true
+    fi
+  }
+  trap 'requested 15' TERM
+  trap 'requested 2' INT
   if [[ $own_cluster == true ]] && ! cluster_running; then
     launch_postmaster
   fi
-  # As the deployment starts it: the configuration checked, the migrations applied, then serve.
-  "${server_command[@]}" check-config "$state/config.json"
-  "${server_command[@]}" migrate "$state/config.json"
-  "${server_command[@]}" serve "$state/config.json" &
-  server=$!
-  # The server ends itself on TERM and INT; this shell passes a signal on and then waits for that end.
-  trap 'kill -TERM "$server" 2>/dev/null || true' TERM INT
-  local status=0
-  wait "$server" || status=$?
-  while kill -0 "$server" 2>/dev/null; do
+  # As the deployment starts it: the configuration checked, the migrations applied, then serve. Each command runs as a
+  # child of this shell, waited for with `wait`, which a signal interrupts: after a requested stop the child has
+  # server_grace_s, then it is killed.
+  local status=0 step
+  for step in check-config migrate serve; do
+    [[ -z "$stop_signal" ]] || exit $((128 + stop_signal))
+    "${server_command[@]}" "$step" "$state/config.json" &
+    server=$!
+    record_child server "$server"
+    # A stop requested between the check above and the launch.
+    [[ -z "$stop_signal" ]] || kill -TERM "$server" 2>/dev/null || true
+    signal_ran=false
     status=0
     wait "$server" || status=$?
+    if [[ $signal_ran == true ]]; then
+      # Interrupted by a requested stop: the child's own status is collected by the next wait.
+      stop_child server "$server" TERM "$server_grace_s"
+      status=$child_status
+    fi
+    rm -f "$state/children/server"
+    server=""
+    if [[ $step == serve && -z "$stop_signal" ]]; then
+      # serve runs until it is asked to stop: an end of its own is a crash, whatever its status.
+      printf '%s: serve ended by itself (exit %s)\n' "$tool" "$status" >&2
+      ((status != 0)) || status=1
+    fi
+    ((status == 0)) || exit "$status"
   done
-  server=""
-  exit "$status"
+  # serve ended with status 0 on a requested stop: a clean shutdown.
+  exit 0
 }
 
 case "$command" in

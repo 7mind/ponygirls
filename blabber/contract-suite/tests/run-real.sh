@@ -11,8 +11,10 @@
 # with exit 2 before anything starts) instead of a cluster of the instance's own; --report DIR writes the report there (an
 # absent or empty directory) instead of a new temporary one. The flake check blabber-contract-native uses all three.
 # Waits for the server's own readiness line, not on a timer; on every way out ends the one process it started, by its id
-# (TERM, then KILL after a bounded wait). Fails on any failure, error or skip and on an empty run (scripts/junit-gate.py),
-# and when a process of the instance outlives the teardown (reported, never signalled). Prints paths, never a token.
+# (TERM, then KILL after a bounded wait). Fails on any failure, error or skip and on an empty run (scripts/junit-gate.py);
+# when the run ends by itself after the server was ready, or does not exit 0 after TERM (a shutdown that was not clean);
+# and when a child the run recorded (pilot-server.sh run: children/server, children/postmaster) outlives it, which is then
+# ended by its recorded process id and start time. Nothing else is ever signalled. Prints paths, never a token.
 set -euo pipefail
 suite=$(cd "$(dirname "$0")/.." && pwd -P)
 repository=$(cd "$suite/../.." && pwd -P)
@@ -89,7 +91,13 @@ fi
 pilot_run=()
 [[ -z "$server_executable" ]] || pilot_run=(--server "$server_executable")
 if [[ -n "$report" ]]; then
-  [[ ! -e "$report" || (-d "$report" && -z "$(ls -A "$report")") ]] || refuse "the report directory is not empty: $report"
+  if [[ -e "$report" ]]; then
+    [[ -d "$report" ]] || refuse "the report directory is not a directory: $report"
+    listing_status=0
+    listing=$(ls -A -- "$report") || listing_status=$?
+    ((listing_status == 0)) || refuse "the report directory cannot be listed: $report"
+    [[ -z "$listing" ]] || refuse "the report directory is not empty: $report"
+  fi
   mkdir -p "$report"
   report=$(cd "$report" && pwd -P)
 fi
@@ -111,10 +119,13 @@ fi
 [[ -n "$report" ]] || report=$(mktemp -d "${TMPDIR:-/tmp}/blabber-suite-real-report.XXXXXX")
 work=$(mktemp -d "${TMPDIR:-/tmp}/blabber-suite-real.XXXXXX")
 state="$work/state"
-# Seconds the run may take to end after TERM before it is killed.
+# Seconds the run may take to end after TERM before it is killed: above what pilot-server.sh run itself allows its
+# children after a stop (server_grace_s and postmaster_grace_s, 25 s together).
 grace_s=30
+# Seconds a child the run left behind has to end after its signal before it is killed.
+leftover_grace_s=10
 runner=""
-postmaster=""
+ready=false
 # The server's output goes through `announce`, which logs it and writes one line to this FIFO when the server says it is
 # ready (or `ended` when its output ends first), and `closed` when its output ends. The FIFO is open both ways here, so a
 # write never blocks and a read waits for a line, with a deadline: no polling.
@@ -141,23 +152,107 @@ await_signal() {
   done
   return 1
 }
+# Whether the job $1 of this shell still runs (its status not yet collected).
+running_job() {
+  local listing job
+  listing=$(jobs -rp) || { printf 'run-real.sh: could not list the jobs of this shell\n' >&2; exit 1; }
+  for job in $listing; do
+    [[ $job != "$1" ]] || return 0
+  done
+  return 1
+}
+# Whether the job $1 ended within $2 seconds.
+ended_within() {
+  local tenths=$(($2 * 10))
+  while running_job "$1"; do
+    ((tenths > 0)) || return 1
+    sleep 0.1
+    tenths=$((tenths - 1))
+  done
+}
+# "START STATE" of process $1 (fields 22 and 3 of /proc/PID/stat), or "gone".
+identity() {
+  local stat
+  stat=$(cat "/proc/$1/stat" 2>/dev/null) || { printf 'gone\n'; return 0; }
+  local -a fields
+  read -r -a fields <<<"${stat##*) }"
+  printf '%s %s\n' "${fields[19]}" "${fields[0]}"
+}
+# Whether the process recorded as PID $1 with start time $2 still runs (a zombie has ended).
+recorded_runs() {
+  local now
+  now=$(identity "$1")
+  [[ $now != gone && ${now% *} == "$2" && ${now#* } != Z ]]
+}
 teardown() {
-  local status=$?
+  local status=$? run_status=0
   if [[ -n "$runner" ]]; then
-    # Only the process this script started, by its id: TERM, a bounded wait for its output to end, then KILL.
-    kill -TERM "$runner" 2>/dev/null || true
-    if ! await_signal "$grace_s" closed; then
+    # Only the process this script started, by its id. Once the server was ready, the run must still be running here
+    # (an end of its own is a crash), end on TERM and exit 0 (a clean shutdown); else the run fails.
+    local requested=false killed=false
+    if running_job "$runner"; then
+      kill -TERM "$runner" 2>/dev/null || true
+      requested=true
+    fi
+    if ! ended_within "$runner" "$grace_s"; then
       printf 'run-real.sh: the server run did not end within %s s of TERM (pid %s); killing it\n' "$grace_s" "$runner" >&2
       kill -KILL "$runner" 2>/dev/null || true
+      killed=true
       status=1
     fi
-    wait "$runner" 2>/dev/null || true
+    wait "$runner" 2>/dev/null || run_status=$?
+    if [[ $requested == false && $ready == true ]]; then
+      printf 'run-real.sh: the server run ended by itself after the server was ready (exit %s)\n' "$run_status" >&2
+      status=1
+    elif [[ $requested == true && $killed == false && $run_status -ne 0 ]]; then
+      # Its own account says which: a serve that ended by itself before the TERM, or a shutdown that was not clean.
+      printf 'run-real.sh: the server run did not end with a clean shutdown on TERM (exit %s)\n' "$run_status" >&2
+      status=1
+    fi
   fi
-  [[ -f "$work/server.log" ]] && cp "$work/server.log" "$report/server.log"
-  # pilot-server.sh run stops the PostgreSQL it launched. One that outlives the run is not this script's to signal: it is
-  # reported, and its state directory kept.
-  if [[ -n "$postmaster" ]] && kill -0 "$postmaster" 2>/dev/null; then
-    printf 'run-real.sh: the PostgreSQL of the instance outlived its run (pid %s); state kept in %s\n' "$postmaster" "$work" >&2
+  # pilot-server.sh run records each child it launched (server, postmaster) in children/ until it has reaped it. A
+  # record left behind is a run that was killed or failed to reap: the process it names, if it is still that process,
+  # gets its stop signal, then KILL, and the run fails. Nothing else is ever signalled.
+  local left=false record pid start signal tenths
+  for record in "$state"/children/server "$state"/children/postmaster; do
+    [[ -f "$record" ]] || continue
+    read -r pid start <"$record"
+    recorded_runs "$pid" "$start" || continue
+    left=true
+    signal=TERM
+    [[ $record != */postmaster ]] || signal=INT
+    printf 'run-real.sh: the %s of the run (pid %s) outlived it; ending it\n' "${record##*/}" "$pid" >&2
+    kill -"$signal" "$pid" 2>/dev/null || true
+    tenths=$((leftover_grace_s * 10))
+    while recorded_runs "$pid" "$start" && ((tenths > 0)); do
+      sleep 0.1
+      tenths=$((tenths - 1))
+    done
+    if recorded_runs "$pid" "$start"; then
+      kill -KILL "$pid" 2>/dev/null || true
+    fi
+  done
+  if [[ $left == true ]]; then
+    status=1
+  fi
+  if [[ -n "$runner" ]] && ! await_signal "$grace_s" closed; then
+    printf 'run-real.sh: the server output did not end within %s s\n' "$grace_s" >&2
+    status=1
+  fi
+  if [[ -n "$runner" && $run_status -ne 0 && -f "$work/server.log" ]]; then
+    grep -E '^pilot-server\.sh: ' "$work/server.log" >&2 || true
+  fi
+  [[ ! -f "$work/server.log" ]] || cp "$work/server.log" "$report/server.log"
+  local survivor=false
+  for record in "$state"/children/server "$state"/children/postmaster; do
+    [[ -f "$record" ]] || continue
+    read -r pid start <"$record"
+    if recorded_runs "$pid" "$start"; then
+      printf 'run-real.sh: the %s of the run (pid %s) survived KILL; state kept in %s\n' "${record##*/}" "$pid" "$work" >&2
+      survivor=true
+    fi
+  done
+  if [[ $survivor == true ]]; then
     status=1
   else
     rm -rf "$work"
@@ -184,7 +279,7 @@ runner=$!
 signal=""
 read -r -t "$start_deadline_s" -u 3 signal || true
 case "$signal" in
-  ready) ;;
+  ready) ready=true ;;
   ended)
     wait "$runner" 2>/dev/null || true
     runner=""
@@ -197,8 +292,6 @@ case "$signal" in
     exit 1
     ;;
 esac
-# A cluster of the instance's own; the owned fixture's is the fixture's to stop.
-[[ $owned_database == true ]] || postmaster=$(sed -n '1p' "$state/pgdata/postmaster.pid")
 
 status=0
 (

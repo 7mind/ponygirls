@@ -167,9 +167,13 @@ nix develop .#backend --command blabber/scripts/pilot-server.sh run ~/blabber-pi
   never overwritten; `config.json` is replaced by one rename.
 - `run` builds `server/target/blabber-server.jar` when it is missing or older than its sources (with `--server
   EXECUTABLE` it runs that `blabber-server` instead, such as the package's native one, and needs no Java), starts the
-  cluster unless it runs, runs `check-config`, `migrate`, then `serve` in the foreground, as the deployment's units do. `TERM` or `INT` ends the server (exit 0) and stops
-  the PostgreSQL process this `run` launched, its own child: a cluster that ran before, or was restarted at any
-  time after the launch, keeps running. Standard output carries `blabber: ready` and one JSON line per request (route,
+  cluster unless it runs, runs `check-config`, `migrate`, then `serve` in the foreground, as the deployment's units do. Each of the three runs as a child of the script, from its launch on: `TERM` or
+  `INT` is passed on to whichever runs (a migration as much as `serve`), which has 10 s to end before it is killed;
+  then the PostgreSQL process this `run` launched, its own child, is stopped (15 s, then killed). A cluster that ran
+  before, or was restarted at any time after the launch, keeps running. `run` exits 0 only when `serve` ended cleanly on
+  such a request; a `serve` that ends by itself is reported (`serve ended by itself`) and fails it. From each child's
+  launch until it is reaped, `children/server` and `children/postmaster` in the state directory hold its process id and
+  start time, so that a caller that had to kill the script can end exactly those processes. Standard output carries `blabber: ready` and one JSON line per request (route,
   status, duration, and the user id and token id of a request that succeeded; a refused request, 499 included, is
   logged without them; never a credential or a message body).
 - The server speaks plain HTTP. For anyone not on the same host, put TLS in front of it.
@@ -869,4 +873,6 @@ checks `pilot-server.sh`: usage errors, a zero-padded port, a database given at 
 refusals, no cluster, the configuration naming it), `run --server` refusing what is not an executable, the account type
 of `add-user` (`human`, `agent` with `--agent`), eight concurrent `add-user` calls for one id and for
 different ids, and that a `run` stops the PostgreSQL process it launched and neither one that ran before nor one
-that replaced it, while the run served or while it still waited for its own.
+that replaced it, while the run served or while it still waited for its own; with stub servers, that a server ignoring
+`TERM` is killed after its grace and the run fails, that `TERM` during `migrate` ends the migration and starts no
+`serve`, and that a `serve` ending by itself fails the run, each leaving no child and the cluster stopped.
