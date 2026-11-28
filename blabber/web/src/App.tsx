@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore, type ReactNode } from "react";
 import { Api } from "./api.ts";
 import { Connect } from "./Connect.tsx";
 import { connectionTone, Masthead, SignedOutMasthead, UiIcon, type ConnectionView } from "./Masthead.tsx";
@@ -18,7 +18,7 @@ import { broadcastNotices, type IdentityNotices } from "./notices.ts";
 import { LIVE_PATH } from "./wire.ts";
 import { outlookLine, pageTitle, personHandle, sendRefusalWords } from "./words.ts";
 import { Presence } from "@ponygirls/blabber-api/blabber/api/Presence.js";
-import { Shell, SHELL_TIMING, type ShellState } from "./shell.ts";
+import { Shell, SHELL_TIMING, type OwnOperation, type ShellState } from "./shell.ts";
 import { WORKSPACE_TIMING, type Clock, type Workspace } from "./workspace.ts";
 
 /** The browser's side of the page: its clock, its sockets, its fetch. Tests of the logic give their own. */
@@ -85,6 +85,20 @@ function useRoute(): { route: Route; replace(hash: string): void } {
   return { route, replace };
 }
 
+/** A form of the account module's own session change while it submits: the password section's, or the form of a link
+ * redeemed in the signed-in outlet. The module marks a submitting form `aria-busy`, from its preparatory reads on, and
+ * leaves a redeemed link's form so while it reloads the page; neither attribute is part of its host contract (the
+ * session cases pin them). */
+const OWN_OPERATION = '[data-account-outlet] [data-view="password"] form[aria-busy="true"], [data-account-outlet] form[data-view="enrollment"][aria-busy="true"]';
+const ownOperation: OwnOperation = {
+  inFlight: () => document.querySelector(OWN_OPERATION) !== null,
+  watch: (changed) => {
+    const observer = new MutationObserver(changed);
+    observer.observe(document.body, { subtree: true, childList: true, attributes: true, attributeFilter: ["aria-busy"] });
+    return () => observer.disconnect();
+  },
+};
+
 const signedOutEvent = () => document.dispatchEvent(new CustomEvent("account:invalidate", { detail: { reason: "signed-out" } }));
 
 export function App({ environment }: { environment: Environment }) {
@@ -93,11 +107,13 @@ export function App({ environment }: { environment: Environment }) {
     const echo = { dispatching: false };
     const shell = new Shell({
       api: environment.api, clock: environment.clock, identity: SHELL_TIMING, live: environment.live, timing: WORKSPACE_TIMING,
-      // Every operation of the account module that changes the session either reloads the page (sign-in, sign-up,
-      // recovery, an enrollment or reset redeemed) or fires `account:changed` (sign-out): a page announces its first
-      // definitive identification after its load, and the identification the module's event caused (P9: with the user
-      // and credential ids it established, or signed out).
+      // Every operation of the account module that changes the session reloads the page (sign-in, sign-up, recovery, an
+      // enrollment or reset redeemed), fires `account:changed` (sign-out) or settles its own form (a password change; a
+      // link redeemed in the outlet that failed): a page announces its first definitive identification after its load,
+      // and the identification the module's event or an own operation's settlement caused (P9: with the user and
+      // credential ids it established, or signed out).
       identified: (notice) => environment.notices.announce(notice),
+      own: ownOperation,
       signedOut: () => { echo.dispatching = true; try { signedOutEvent(); } finally { echo.dispatching = false; } },
       reconnected: () => document.dispatchEvent(new CustomEvent("account:invalidate")),
     });
@@ -107,19 +123,16 @@ export function App({ environment }: { environment: Environment }) {
   const { route, replace } = useRoute();
   useEffect(() => {
     shell.identify();
-    // The account module's own event (a sign-out completed here, a session of this page changed): this tab reads the
-    // identity and tells the other tabs what it established (P9). Another tab's notice: compared with this tab's identity.
+    // The account module's own event (a sign-out completed here, its area torn down): this tab reads the identity and
+    // tells the other tabs what it established (P9). Another tab's notice: compared with this tab's identity.
     const changed = () => { if (echo.dispatching) return; shell.moduleChanged(); };
     const online = () => shell.online();
     const stopNotices = environment.notices.listen((notice) => shell.noticed(notice));
     document.addEventListener("account:changed", changed);
-    // P9 names this event of the module as well; the module of this repository does not fire it yet.
-    document.addEventListener("account:session", changed);
     window.addEventListener("online", online);
     return () => {
       stopNotices();
       document.removeEventListener("account:changed", changed);
-      document.removeEventListener("account:session", changed);
       window.removeEventListener("online", online);
       shell.dispose();
     };
@@ -127,13 +140,34 @@ export function App({ environment }: { environment: Environment }) {
   // Another account's workspace starts on the room list (view 3e).
   useEffect(() => { if (state.kind === "signed-in" && state.previous !== null) location.hash = ROOMS_HASH; }, [state]);
 
-  if (state.kind === "signed-in") return <SignedIn key={state.serial} workspace={state.workspace} previous={state.previous} route={route} replace={replace} now={environment.clock.now} />;
+  // One element for the workspace and its hold: the account outlet stays the same node when the hold begins.
+  if (state.kind === "signed-in" || state.kind === "held") return <Session key={state.serial} workspace={state.workspace}>
+    {state.kind === "held" ? <Held /> : <SignedIn workspace={state.workspace} previous={state.previous} route={route} replace={replace} now={environment.clock.now} />}
+  </Session>;
   return <SignedOut state={state} retry={() => shell.identify()} />;
+}
+
+/** A workspace's views and its account outlet, the outlet after them (a sibling of their `<main>`). */
+function Session({ workspace, children }: { workspace: Workspace; children: ReactNode }) {
+  const snapshot = useSyncExternalStore(workspace.subscribe, workspace.snapshot);
+  return <>
+    {children}
+    {/* A new node at every reduction of authority: the shared module has no unmount of its own; it ends the area of an
+        outlet that left the document (its reads aborted, nothing it rendered kept) and mounts a new one afresh. */}
+    <div key={`account-outlet:${snapshot.authority}`} data-account-outlet="" data-account-user-id={snapshot.identity.userId} hidden />
+  </>;
+}
+
+/** The hold (`held`): nothing of the ended workspace, only the masthead without an account and the account outlet. */
+function Held() {
+  useBody("on-canvas");
+  useEffect(() => { document.title = "Blabber"; }, []);
+  return <SignedOutMasthead />;
 }
 
 /** No workspace: booting, the server unreachable or refusing the page, or signed out (the shared module's sign-in
  * renders into the mount). */
-function SignedOut({ state, retry }: { state: Exclude<ShellState, { kind: "signed-in" }>; retry(): void }) {
+function SignedOut({ state, retry }: { state: Exclude<ShellState, { kind: "signed-in" | "held" }>; retry(): void }) {
   useBody("on-canvas");
   useEffect(() => { document.title = "Blabber"; }, []);
   if (state.kind === "unreachable" || state.kind === "server-error" || state.kind === "refused") return <><SignedOutMasthead /><main className="page page-narrow" id="main">
@@ -321,9 +355,5 @@ function SignedIn({ workspace, previous, route, replace, now }: { workspace: Wor
       close={() => { const instance = joining.instance; setJoining((current) => current !== null && current.instance === instance ? null : current); }} />}
     {moderating !== null && actOpen && <ModerationDialog key={`act:${moderating.instance}`} act={moderating.act} run={runAct} now={now}
       close={() => { const instance = moderating.instance; setModerating((current) => current !== null && current.instance === instance ? null : current); }} />}
-    {/* A new node at every reduction of authority: the shared module has no unmount of its own; it ends the area of an
-        outlet that left the document (its reads aborted, nothing it rendered kept) and mounts a new one afresh. */}
-    {/* Keys of one list: the outlet's never equals a dialog's. */}
-    <div key={`account-outlet:${snapshot.authority}`} data-account-outlet="" data-account-user-id={identity.userId} hidden />
   </>;
 }
