@@ -1817,8 +1817,19 @@ choice (Q217): 111 views in thirteen groups, twelve of the dashboard (groups 0 t
 (group 12), published as the artifact `6f3c4f46995d44b8bd793829d60eeb4d`. The
 build brief of the dashboard and the pane is `docs/drafts/20261127-1900-blabber-dashboard-build-brief.md`: it
 names the confirmed behaviour, the decided wording and the view of each state. Where this section and the build
-brief differ, the build brief holds, because it records what the owner confirmed. Nothing of the dashboard is
-built yet.
+brief differ, the build brief holds, because it records what the owner confirmed, except where rule 9.20 lists an
+accepted difference.
+
+**State.** The dashboard's first part (U15: the shell, sign-in and the account pages through the shared module, the
+room list, the room page with the live timeline and the roster, Connect an agent, and the server's web root) is
+built on two branches, in its last review round, not merged: `product/blabber-u15` (the browser code `blabber/web`;
+head `9f53bf47` at 13:55 UTC on 2026-11-28, with the rest of its last closed round uncommitted in its worktree) and
+`product/blabber-u15p` (the server's web root, the check `blabber-proxy`, the contract suite's shape checks; head
+`7d5ba4c2`, complete). Views covered, by its builder's report: 0a, 0c, 0h, 0j, 0k; 1a to 1g; 2a to 2j; 3a to 3e; 4a
+without its Join button; 7a to 7c, 7e to 7i; 10a to 10c; 11a, 11b (0b, 0d to 0g and 0i are the shared module's own
+states). Not covered: 1h to 1j and the join form (U16); 1k, 4b to 4d and 7d (U17); group 9 (U18). Until U17 an
+administrator sees member rooms only, with no banner. Sections 9.13 to 9.20 state the rules the dashboard follows;
+U16 to U18 keep them, and their numbers are stable.
 
 ### 9.1 Stack and what is reused
 
@@ -1975,8 +1986,8 @@ account that is signed in now, with a notice "You are now signed in as bob".
 - New messages are appended. When the reader is at the bottom, the view follows. When the reader has scrolled
   up, the view does not move, and a pill "3 new messages" offers the jump.
 - Loading older messages keeps the first visible message where it is.
-- A reply to an obsolete request is ignored: every read carries the room, the identity and the generation of
-  the view it was started for.
+- A reply to an obsolete request is ignored: every read belongs to an authority epoch and, for a room, to the
+  room's data generation, and is applied only under both (rule 9.13).
 - **Loss of access.** A room that is no longer in the list, or whose reads answer `not-found` or `403`, is
   removed from the page with everything cached for it: timeline, roster, the draft shown for it. An
   administrator who lost the role loses the rooms they are not a member of in the same way. Leaving a room,
@@ -2157,6 +2168,145 @@ touch the contract; the contract already carried the recommended variants, and t
 | 15 | Times | local time with the UTC time on hover; UTC | local, with UTC on hover |
 | 16 | The person in the roster and in handles | `alice/human` with the display name beside it; the display name only | handle and display name |
 | 17 | The Pi status pane | the layout of section 10.2; the same facts as plain text (today's `/blabber`) | the pane |
+
+### 9.13 Rule: the single authority epoch
+
+Set by the orchestrator for U15's last round after the review of its fix round (13:05 UTC, 2026-11-28; the rulings
+AUTH-01 to AUTH-05 at 13:55 UTC). Built on `product/blabber-u15`: 9.13.1 to 9.13.6 at `f1cac5a5`, 9.13.7 to 9.13.11
+at `9f53bf47` **[repo]** (`u15:blabber/web/README.md`, `src/shell.ts`, `src/workspace.ts`); in its last round, not
+merged. Every dashboard unit keeps these rules.
+
+1. **One place reads the identity.** The shell issues every identity read (`whoami`); a newer read aborts an older
+   one, and only the newest read's answer is applied. No other part of the page reads the identity.
+2. **A workspace is one credential**: the account and `Identity.tokenId`. An identity of another account or another
+   `tokenId` disposes of the old workspace before the new one reads anything; for another account the page shows the
+   notice of view 3e.
+3. **The workspace ends at once when the credential may have changed**: the socket's 4401 (the signed-out state is
+   shown, then the identity is read), a `401`, a `409` with `actor-mismatch`, the shared account module's change
+   event, and a notice from another tab (nothing is shown while the identity is read).
+4. **Inside a workspace the epoch changes** when the role may have changed (a fresh identity that says so, the
+   socket's `rooms` frame, a `forbidden` answer to a read made with the switch on) and when the administrator's
+   switch changes. Each epoch has its own abort signal, its own requests and its own value of the switch.
+5. **A reduction discards synchronously.** A change that can reduce what may be shown (a demotion, the switch
+   turned off, a refusal of the switch, the loss of a readable room) aborts the epoch's requests and discards the
+   room list, every timeline, roster and cursor read under it, and only then reads again. A change that cannot
+   reduce (a promotion, the switch turned on) keeps what is shown, and still aborts and reads again.
+6. **An answer applies only under the epoch it was requested in**, and for a room only while the room's data
+   generation is the one it was requested for. A list answer to a request made before a room was lost does not
+   bring the room back.
+7. **"Privileged" data** is what was read with the switch on, and any room of which the account is not a member. A
+   `rooms` frame is a possible reduction for privileged data only: that data is purged synchronously before any
+   read, and privileged reads resume only after the identity read has confirmed the role. Ordinary data is kept,
+   because an administrator receives `rooms` whenever the set of readable rooms changes, for example when any room
+   is created (R53).
+8. **Losing a room that was readable under the epoch** (`not-found`, or dropped from the list) is a reduction of the
+   whole epoch and reads the identity again; it is rare (retention or a demotion).
+9. **The account outlet** (the shared module's mount) is a new node at every reduction.
+10. **The notice between tabs.** The shared module has no cross-tab notice, so the dashboard has a
+    `BroadcastChannel` named `blabber.identity` that carries only "the identity may have changed": no credential and
+    no account data. A tab announces once after its first definitive identification since it loaded and on the
+    shared module's change event; never from forms or on `pagehide`; an identification that a notice caused is not
+    announced.
+11. **Signed in and signed out are decided only on a definitive answer.** An identity read without one (no answer,
+    a 5xx, `rate-limited`, the deadline) is read again after a back-off (1 to 30 s), at once on `online`, never
+    before `Retry-After`; nothing old is revived meanwhile.
+
+### 9.14 Rule: frames are hints
+
+A `room` frame makes the page read the room list again and, for the open room, read forward to the frame's head
+and read the roster; everything is read again on every socket open, when a hidden tab returns and every 60 s, the
+roster every 20 s. The page never waits for a particular head and stays correct with any delay and any coalescing
+of hints (the in-memory service holds them back with `live.delayHints`) **[repo]** (`u15:blabber/web/README.md`;
+`product:blabber/contract-suite/README.md`, "For the dashboard"). A `rooms` frame is rule 9.13.7.
+
+### 9.15 Rule: limits and refusals
+
+- Thresholds come from `Identity.limits` (R26); refusals are told apart by `Failure.code` and `Failure.reason`
+  (R27); `Failure.message` is only shown. No constant of the page's own replaces a limit.
+- After a `Retry-After`, no request on that route is sent before the deadline, whatever asks for it, and Retry
+  shows the wait. The shell's identity reads honour it too.
+- A `not-found` for a room removes the room and its list entry at once; an ordinary `forbidden` ends the workspace,
+  and the page shows "The server refused this page" with Retry.
+
+### 9.16 Rule: the administrator's view is held apart
+
+The orchestrator's rule of 19:25 UTC on 2026-11-27 (section 9.5) stands. As built in U15: what is read with
+`othersDirect: true` is held in the timeline's own part for others' direct messages, is never written to browser
+storage (the only key the dashboard stores is `localStorage["blabber.theme.preference"]`), and a `forbidden` to a
+read made with the switch turns the switch off and reduces the epoch (rule 9.13.5). The switch has no control before
+U17; the Node cases prove the taking back for every trigger, and the Chromium cases are U17's exit check (section
+13.3). No "Reply" is offered for a message seen only through the switch (section 5.4).
+
+### 9.17 Rule: no body is trusted before its shape is checked (carried finding C1)
+
+The generated TypeScript decoders (Baboon 0.0.200) do not validate: a missing or wrongly typed `str`, `i32`, `bit`
+or `opt` member passes, an unknown member is dropped, an unknown `code` passes, and another envelope such as
+`{error:{code,message}}` decodes to `{}`; only enumeration values and `i64` are checked, and the generator has no
+validating option (established by U15-B's builder; `u15b-final-3.md`). The contract suite now reads every response
+through exact shapes before the generated decoder (`u15p:blabber/contract-suite/src/shapes.ts`, `7d5ba4c2`). The
+dashboard's client does not yet (`u15:blabber/web/src/api.ts`, about lines 84 to 93). Rule: the dashboard reads every
+response, success and refusal, through exact shapes before the generated decoder; a body that is not the contract's
+DTO becomes a client-side `invalid-response` failure with its own state in the page. The shapes are one module shared
+by the contract suite and the dashboard, in a neutral place both import. This is U16's first task (section 13.3).
+
+### 9.18 Rule: the web root is a snapshot loaded at start (Q233)
+
+Built on `product/blabber-u15p` **[repo]** (`u15p:blabber/README.md`, "Web root"; `WebRoot.scala`), not merged:
+
+- `serve` and `check-config` read `webRoot` once, in a stage `web-root` before the database, into memory; requests
+  never touch the file system. A change takes effect at the next start; the module restarts the server when the
+  package changes.
+- The root is resolved once. Below it every entry is read without following links and must be a regular file or a
+  directory: a link, socket, pipe or device refuses the start. A file is opened without following links and must
+  have exactly the length seen at enumeration.
+- Limits: 1,024 entries, directories included, and 16 MiB, counted while enumerating (the build is 13 files, about
+  1 MB). A refusal is `stage=web-root code=config` and names the entry or the limit, never content or exception
+  text.
+- **Residual (Q233).** The loader reads by path. Someone who can write the root or one of its parent directories
+  could swap a directory for a link between the check and the open, and have a file outside the root served, or
+  block the start with a pipe. Precondition, stated in the README: the packaged root lies in the Nix store and
+  cannot be changed; a custom root and its parent directories must be writable by the operator only. Closing the
+  window needs file access relative to an open directory, which the static native executable lacks; Manure solved
+  it with its own bridge (`PosixNative`). The orchestrator first ruled for a directory-relative loader and withdrew
+  it for the native executable (13:36 UTC). Q233 is open; option 1 is what is built.
+- The native test file has a case that starts the executable with a web root and fetches the index page and a
+  hashed asset with the page's headers. It passed against the JVM jar (8 of 8) **[run]** (U15-B's builder, on
+  `c89140a8`); on the native executable it has not run yet: the orchestrator's verification after the merge runs it.
+
+### 9.19 Rule: how the dashboard is tested
+
+Set in the reviews of U15 and its rulings; stated in `u15:blabber/web/README.md`:
+
+- **Two clocks.** The service runs on the contract suite's manual clock; the page on a test clock in Node and on
+  Playwright's paused clock in the browser. Both are advanced together, in steps no longer than the heartbeat.
+- **No polling on real time.** Nothing waits on real time and nothing counts event-loop turns: browser waits are a
+  `MutationObserver` in the page, Node waits are change notices, request gates and settled calls; every wait has a
+  failure bound of 15 s.
+- **The production heartbeat.** The in-memory service runs with the production heartbeat of 30 s, answered by the
+  browser (U15's fix round set 6 h; the review rejected it, finding R14). Not shown: that a page's ping arrives
+  before its 5 s deadline.
+- **A fake transport that delivers obsolete answers despite an abort** (`heedlessFetch`), so that rule 9.13.6 is
+  shown by the page's own checks and not by the transport dropping aborted answers as a browser does (TEST-01,
+  built at `9f53bf47`).
+- **Storage audited while data is shown**, not only after sign-out (TEST-04, required by the orchestrator's ruling
+  of 13:55 UTC). At the time of reading the audit ran only after sign-out in the committed tree; the change was in
+  the uncommitted part of the last round. Whatever the round leaves of TEST-02, TEST-03, TEST-05 and TEST-06 goes to
+  U16 (`u15-carried-findings.md`, C2, not yet filled in).
+- No failure prints message text, an input, a cookie or a secret.
+
+### 9.20 Accepted differences from the confirmed mockup
+
+Ruled by the orchestrator for U15 (12:05 UTC, 2026-11-28) as additions beyond the confirmed mockup, to be told to
+the owner (`u15-final-1.md`, `u15-final-2.md`):
+
+| View | Mockup | Product |
+|---|---|---|
+| 3e (another account in this browser) | "... with her drafts and unconfirmed messages" | "alice's drafts" (the previous account's name): the page cannot know pronouns. |
+| Connection indicator | no countdown, no "Connecting..." | "Connecting..." as the indicator's label; "Next attempt in N s" in the connection popover. |
+| Server unreachable at load | no state | "Blabber cannot reach its server" with Retry. |
+| 7e (empty roster) | "Nobody here yet." | The same, with the group "Left" kept below it. |
+| 0k (Connect an agent) | storage commands, `~` in the token path, a fixed endpoint, `deploy-sync` | The instructions must work (the product wins over the mockup's text): the directory is created privately and an existing token file is never overwritten; the command reads the token without echo; an absolute token-file placeholder, because the client does not expand `~`; the endpoint is the page's own address, and `allowInsecureHttp` follows its scheme; `<room>` instead of `deploy-sync`. |
+| Where the mockup has no wording | — | "The server refused this page", "Older messages could not be read", "No direct messages in this room." |
 
 ## 10. The Pi extension in the product
 
