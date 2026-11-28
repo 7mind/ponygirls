@@ -45,3 +45,16 @@ test("R09: Retry waits for the server's Retry-After and shows the wait", () => {
   const due = page(timeline({ network: false, message: "too many requests", retryAt: NOW }, []));
   assert.ok(!due.includes("Retry in") && !/data-older-error[\s\S]*disabled=""/.test(due), "enabled once the deadline is reached");
 });
+
+test("U16-08: the person's pending messages and their controls are rendered whatever the state of the history read", () => {
+  const pending = [{ requestId: "r1", to: [], body: "x", replyTo: null, state: { kind: "uncertain" as const, answered: false, refused: null } }];
+  const states: Array<[string, TimelineView]> = [
+    ["the first read failed", { generation: 1, messages: [], others: new Set(), loading: false, startReached: false, olderLoading: false, error: { network: true, message: "down", retryAt: null }, olderError: null, head: null, target: null }],
+    ["the first read loading", { generation: 1, messages: [], others: new Set(), loading: true, startReached: false, olderLoading: false, error: null, olderError: null, head: null, target: null }],
+  ];
+  for (const [what, view] of states) {
+    const markup = renderToStaticMarkup(createElement(Timeline, { room: "deploy-sync", view, names: { account: "alice", displayName: () => null }, directOnly: false, retentionDays: 30,
+      loadOlder: () => undefined, ...READING, pending }));
+    assert.ok(markup.includes('data-state="uncertain"') && markup.includes("Not confirmed") && /<button[^>]*>[\s\S]*?Retry<\/button>/.test(markup) && markup.includes("Copy text"), `the card with Retry and Copy text (${what})`);
+  }
+});

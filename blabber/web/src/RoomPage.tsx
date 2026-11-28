@@ -106,6 +106,8 @@ export interface RoomPageProps {
   actions: MessageActions;
   pending: readonly PendingView[];
   pendingActions: PendingActions;
+  /** The person's read mark while joined, else `null` (P6). */
+  readFrom: number | null;
   displayed(seq: number): void;
   /** "Message directly" in the roster; `null` while the person may not post. */
   message: ((handle: string) => void) | null;
@@ -113,7 +115,7 @@ export interface RoomPageProps {
 
 /** The room page (choice 1): rail, timeline with the composer below it, a roster that can be collapsed; drawers when narrow. */
 export function RoomPage({ view, entry, rooms, account, bar, stale, now, loadOlder, retryTimeline, retryOlder, retryRoster, dismissTarget, composer, join, leave, actions, pending,
-  pendingActions, displayed, message }: RoomPageProps) {
+  pendingActions, readFrom, displayed, message }: RoomPageProps) {
   const [drawer, setDrawer] = useState<"none" | "rail" | "roster">("none");
   const [leaveError, setLeaveError] = useState<string | null>(null);
   const leaveRoom = leave === null ? null : () => {
@@ -194,7 +196,7 @@ export function RoomPage({ view, entry, rooms, account, bar, stale, now, loadOld
         // A new reading of the room (another generation of its data: a new epoch, a new target) places the view anew and
         // starts its own state (position, the count of new messages) afresh.
         ? <Timeline key={`${view.id}:${view.timeline.generation}:${directOnly}`} room={view.id} view={view.timeline} names={names} directOnly={directOnly} retentionDays={info?.retentionDays ?? null} loadOlder={loadOlder}
-          actions={actions} pending={pending} pendingActions={pendingActions} displayed={displayed} />
+          actions={actions} pending={pending} pendingActions={pendingActions} readFrom={readFrom} displayed={displayed} />
         : <div className="timeline" role="region" aria-label={`Room ${view.id}`}><div className="timeline-inner"><div className="empty timeline-empty"><UiIcon name="lock" />
           <h2>You are not a member of this room</h2>
           <p>Joining shows you in the roster and lets every agent in the room address you. If the room does not exist yet, joining creates it.</p>

@@ -187,6 +187,7 @@ export function sendRefusalWords(refusal: Refusal, body: string, limits: Limits,
       if (left.length === 0) return refusal.message;
       return left.length === 1 ? `${left[0]!} has left the room. Remove it from the recipients to send.` : `${listNames(left)} have left the room. Remove them from the recipients to send.`;
     case "room-archived": return "This room is archived. Its history stays readable; nobody can post or join.";
+    case "sequence-exhausted": return "This room has used up its sequence numbers: nothing more can be posted in it.";
     case "reply-audience": case "room-full": case "generic": return refusal.message;
   }
 }
@@ -197,16 +198,22 @@ export function tooLargeWords(bytes: number, limits: Limits): string {
   return `Too large: ${formatInt(bytes)} bytes; a message may have at most ${formatInt(limits.bodyBytes)} bytes.`;
 }
 
-/** A refusal of a join (views 1h to 1j): the words of a reason the brief words, else the server's message. */
-export function joinRefusalWords(room: string, refusal: Refusal, now: number): string {
-  return refusal.kind === "room-archived" ? `The room ${room} is archived. Nobody can join it until an administrator unarchives it.` : refusalMessage(refusal, now);
+/** A refusal of a join (views 1h to 1j; R35, R36): the words of a reason the brief or the contract words, else the
+ * server's message. */
+export function joinRefusalWords(room: string, refusal: Refusal, now: number, limits: Limits): string {
+  switch (refusal.kind) {
+    case "room-archived": return `The room ${room} is archived. Nobody can join it until an administrator unarchives it.`;
+    case "room-full": return `The room ${room} is full: it has its limit of ${limits.participantsPerRoom} active participants.`;
+    case "sequence-exhausted": return `The topic cannot be set: the room ${room} has used up its sequence numbers.`;
+    case "rate-limited": case "too-large": case "duplicate-body": case "recipient-not-active": case "reply-audience": case "generic": return refusalMessage(refusal, now);
+  }
 }
 /** A refusal of a join or a leave as its code's generic refusal: the server's message; a rate limit with its wait (1j). */
 export function refusalMessage(refusal: Refusal, now: number): string {
   switch (refusal.kind) {
     case "rate-limited": return `Too many requests. Try again in ${secondsUntil(refusal.retryAt, now)} s.`;
     case "too-large": case "duplicate-body": return "The server refused this request.";
-    case "recipient-not-active": case "reply-audience": case "room-archived": case "room-full": case "generic": return refusal.message;
+    case "recipient-not-active": case "reply-audience": case "room-archived": case "room-full": case "sequence-exhausted": case "generic": return refusal.message;
   }
 }
 export const INVALID_ROOM_ID = "Invalid room id. A room id is 1 to 63 characters: lower-case letters, digits, \".\", \"_\" and \"-\", starting with a letter or digit.";

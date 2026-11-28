@@ -4,7 +4,6 @@
  * that pulls, browser storage by keys only, and the composer's locators. Nothing here prints a message's text, a cookie
  * or a secret.
  */
-import assert from "node:assert/strict";
 import type { Locator, Page } from "playwright-core";
 import { Accept } from "@ponygirls/blabber-api/blabber/api/Accept.js";
 import { Activity } from "@ponygirls/blabber-api/blabber/api/Activity.js";
@@ -19,6 +18,7 @@ import type { SayRequest } from "@ponygirls/blabber-api/blabber/api/SayRequest.j
 import { PRODUCTION_LIMITS } from "../../contract-suite/src/limits.ts";
 import { actorOf } from "../../contract-suite/src/memory/service.ts";
 import type { World } from "./harness.ts";
+import { redacted } from "./scenes.ts";
 
 const signal = () => new AbortController().signal;
 
@@ -72,18 +72,5 @@ export const composerError = (page: Page): Locator => composer(page).locator(".c
 export const chips = async (page: Page): Promise<string[]> => composer(page).locator(".to-chip").evaluateAll((elements) => elements.map((element) => element.getAttribute("data-recipient") ?? ""));
 export const pendingIn = (page: Page, state: "pending" | "uncertain" | "refused"): Locator => page.getByRole("log").locator(`article[data-state="${state}"]`);
 
-/** What the four stores of browser storage hold, as keys and names only (as shell.browser.ts's audit). */
-async function storage(page: Page) {
-  return page.evaluate(async () => ({
-    local: Object.keys(localStorage).sort(),
-    session: Object.keys(sessionStorage).sort(),
-    databases: (await indexedDB.databases()).map((database) => database.name ?? "").sort(),
-    caches: (await caches.keys()).sort(),
-  }));
-}
-/** The only key the brief allows: the theme's choice. A failure names keys, never values. */
-export async function audit(page: Page, when: string): Promise<void> {
-  const stored_ = await storage(page);
-  assert.ok(stored_.local.every((key) => key === "blabber.theme.preference"), `localStorage holds only the theme's choice ${when}: ${stored_.local.join(", ")}`);
-  assert.deepEqual([stored_.session, stored_.databases, stored_.caches], [[], [], []], `sessionStorage, IndexedDB and Cache Storage empty ${when}`);
-}
+/** Fills a field with text (a message, an input) without Playwright's call log naming it in a failure. */
+export async function fillIn(locator: Locator, value: string): Promise<void> { await redacted(() => locator.fill(value), "type into the field"); }

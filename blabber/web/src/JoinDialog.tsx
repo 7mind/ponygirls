@@ -1,4 +1,4 @@
-import { useId, useLayoutEffect, useRef, useState, type FormEvent } from "react";
+import { useEffect, useId, useLayoutEffect, useRef, useState, type FormEvent } from "react";
 import type { Limits } from "@ponygirls/blabber-api/blabber/api/Limits.js";
 import { UiIcon } from "./Masthead.tsx";
 import { plainText, ROOM_ID, type MutationOutcome } from "./participation.ts";
@@ -6,11 +6,19 @@ import { INVALID_ROOM_ID, joinRefusalWords, noAnswerWords } from "./words.ts";
 
 export type Join = (room: string, about: string, topic: string | null) => Promise<MutationOutcome>;
 
+/** Whether the component that started a join is still the one shown: a completion acts only on its own dialog or form
+ * view (U16-11); a completed join of one that went away only refreshes the data (the workspace does that). */
+function useMounted(): { readonly current: boolean } {
+  const mounted = useRef(false);
+  useEffect(() => { mounted.current = true; return () => { mounted.current = false; }; }, []);
+  return mounted;
+}
+
 /** The words of an outcome that is not a join, or `null` (done or aborted: nothing of an aborted answer is shown). */
-function outcomeWords(room: string, outcome: MutationOutcome, now: () => number): string | null {
+function outcomeWords(room: string, outcome: MutationOutcome, now: () => number, limits: Limits): string | null {
   switch (outcome.kind) {
     case "done": case "aborted": return null;
-    case "refused": return joinRefusalWords(room, outcome.refusal, now());
+    case "refused": return joinRefusalWords(room, outcome.refusal, now(), limits);
     case "failed": return noAnswerWords(outcome.invalid);
   }
 }
@@ -30,6 +38,7 @@ export function JoinDialog({ room, limits, join, close, now }: { room: string; l
   const [about, setAbout] = useState("");
   const [pending, setPending] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const mounted = useMounted();
   useLayoutEffect(() => {
     const element = dialog.current;
     if (element === null) return;
@@ -45,10 +54,10 @@ export function JoinDialog({ room, limits, join, close, now }: { room: string; l
     setPending(true);
     setError(null);
     const outcome = await join(room, about, null);
-    if (outcome.kind === "aborted") return;
+    if (outcome.kind === "aborted" || !mounted.current) return;
     setPending(false);
     if (outcome.kind === "done") close();
-    else setError(outcomeWords(room, outcome, now));
+    else setError(outcomeWords(room, outcome, now, limits));
   };
   return <dialog className="dialog" ref={dialog} aria-labelledby={titleId} onCancel={(event) => { event.preventDefault(); close(); }}>
     <form method="dialog" onSubmit={(event) => void submit(event)}>
@@ -71,6 +80,7 @@ export function JoinForm({ limits, offline, join, opened, now }: { limits: Limit
   const [room, setRoom] = useState(""), [topic, setTopic] = useState(""), [about, setAbout] = useState("");
   const [pending, setPending] = useState(false);
   const [error, setError] = useState<{ text: string; field: "room" | "other" } | null>(null);
+  const mounted = useMounted();
   const submit = async (event: FormEvent) => {
     event.preventDefault();
     if (!ROOM_ID.test(room)) { setError({ text: INVALID_ROOM_ID, field: "room" }); return; }
@@ -78,11 +88,13 @@ export function JoinForm({ limits, offline, join, opened, now }: { limits: Limit
     if (invalid !== null) { setError({ text: invalid, field: "other" }); return; }
     setPending(true);
     setError(null);
+    const from = location.hash;
     const outcome = await join(room, about, topic === "" ? null : topic);
-    if (outcome.kind === "aborted") return;
+    if (outcome.kind === "aborted" || !mounted.current) return;
     setPending(false);
-    if (outcome.kind === "done") opened(room);
-    else setError({ text: outcomeWords(room, outcome, now)!, field: "other" });
+    // The room opens only if the person is still where the join was asked from (no later navigation is overridden).
+    if (outcome.kind === "done") { if (location.hash === from) opened(room); }
+    else setError({ text: outcomeWords(room, outcome, now, limits)!, field: "other" });
   };
   return <form className="card join-card" aria-label="Join or create a room" onSubmit={(event) => void submit(event)}>
     <div className="card-body join-form">

@@ -22,6 +22,8 @@ export interface ComposerActions {
   remove(handle: string): void;
   unlink(): void;
   cancelReply(): void;
+  /** The person chooses the room for a direct draft without recipients (P2). */
+  chooseRoom(): void;
   /** `false` when the draft could not be sent. */
   send(): boolean;
 }
@@ -65,13 +67,12 @@ function Name({ handle, participants, account }: { handle: string; participants:
   return <><span className="h-handle">{handle}</span>{display !== null && <> <span className="h-dname">{display}</span></>}{handle === personHandle(account) && <> <span className="h-you">(you)</span></>}</>;
 }
 
-/** The notes about the recipients of a reply (views 5e, 5f, 5t) and about messages a reduction of authority dropped. */
+/** The notes about the recipients of a reply (views 5e, 5f, 5t). */
 function noteText(draft: Draft): string | null {
   const note = draft.note;
   if (note === null) return null;
   switch (note.kind) {
     case "unlinked": return `The reply link to #${note.seq} was removed: this is a new message, and any participant or the room can be addressed.`;
-    case "dropped": return "Your access changed while a message was sending or not confirmed: it was not sent again. Check the timeline before you send it again.";
     case "left":
       if (!note.nobody) return note.left.length === 1
         ? `${note.left[0]!} took part but has left the room; it was taken out of the recipients.`
@@ -133,7 +134,8 @@ export function Composer({ room, account, limits, part, participants, paced, off
   const bytes = bodyBytes(draft.text);
   const blocked = unsendable(draft, limits, paced, now());
   const disabled = offline || updateRequired || blocked !== null;
-  const why = offline ? "Offline: your draft is kept" : updateRequired ? "Reload to update" : blocked?.kind === "choose-recipient" ? "Choose a recipient" : null;
+  const why = offline ? "Offline: your draft is kept" : updateRequired ? "Reload to update"
+    : blocked?.kind === "choose-recipient" ? (restricted ? "Choose a recipient" : "Choose a recipient, or the room") : null;
   const left = draft.to.filter((handle) => !participants.some((participant) => participant.handle === handle && participant.presence !== Presence.Left));
   const error = blocked?.kind === "paced" ? rateLimitWords(limits, blocked.until, now())
     : blocked?.kind === "too-large" ? tooLargeWords(blocked.bytes, limits)
@@ -152,9 +154,12 @@ export function Composer({ room, account, limits, part, participants, paced, off
     else if (event.key === "Escape" && reply !== null) { event.preventDefault(); actions.cancelReply(); }
   };
 
+  // P2: a direct draft without recipients is not the room; the room is chosen explicitly.
   const roomChip = restricted
     ? <span className="chip to-room is-unavailable" aria-disabled="true" title={`Not available: ${R14_REASON}`}><UiIcon name="hash" small />Room: not available for a reply to a direct message</span>
-    : <span className="chip chip-accent to-room"><UiIcon name="hash" small />Room: everyone in {room}</span>;
+    : draft.direct
+      ? <button type="button" className="chip to-room to-room-choose" onClick={actions.chooseRoom}><UiIcon name="hash" small />Choose the room: everyone in {room}</button>
+      : <span className="chip chip-accent to-room"><UiIcon name="hash" small />Room: everyone in {room}</span>;
   const placeholder = full ? `At most ${limits.recipients} recipients` : restricted ? `Add a participant of ${listNames(parties)}` : draft.to.length > 0 ? "Add another recipient" : "Add a recipient to send directly";
   const option = (candidate: Candidate): ReactNode => {
     const participant = candidate.participant;
@@ -194,7 +199,7 @@ export function Composer({ room, account, limits, part, participants, paced, off
     {note !== null && <p className="composer-note" data-note={draft.note!.kind}><UiIcon name="info" small /><span>{note}</span></p>}
     {own.line !== null && <p className="composer-own" role="note"><UiIcon name="alert" small /><span>{own.line}</span></p>}
     {own.states.map((state) => <p key={state.text} className={state.attention ? "composer-own composer-held" : "composer-note"} role="note"><UiIcon name={state.attention ? "alert" : "info"} small /><span>{state.text}</span></p>)}
-    <textarea ref={text} className="textarea composer-text" rows={2} aria-label="Message" placeholder={draft.to.length > 0 ? "Direct message" : `Message ${room}`}
+    <textarea ref={text} className="textarea composer-text" rows={2} aria-label="Message" placeholder={draft.direct ? "Direct message" : `Message ${room}`}
       value={draft.text} onChange={(event) => actions.setText(event.target.value)} onKeyDown={textKeys} />
     {error !== null && <div className="field-error composer-error" role="alert"><UiIcon name="alert" small />{error}</div>}
     <div className="composer-foot">

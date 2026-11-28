@@ -7,7 +7,7 @@ import assert from "node:assert/strict";
 import { after, before, test } from "node:test";
 import type { Page } from "playwright-core";
 import { EPOCH, openWorld, PASSWORD, RESET_CODE, type World } from "./harness.ts";
-import { lacks, main, message, roster, same, scene, shows, until } from "./scenes.ts";
+import { audit, lacks, main, message, roster, same, scene, shows, storage, until } from "./scenes.ts";
 
 let world: World;
 before(async () => { world = await openWorld(); });
@@ -119,25 +119,6 @@ test("3e: another tab signs out and signs in as bob: this tab is signed out, the
     await shows(main(page), "bob-room", "the rooms of bob");
   });
 });
-
-/** What the four stores of browser storage hold, as keys and names only (no stored value leaves the page but whether
- * the theme's value is one of its three). */
-async function storage(page: Page) {
-  return page.evaluate(async () => ({
-    local: Object.keys(localStorage).sort(),
-    theme: ["system", "light", "dark"].includes(localStorage.getItem("blabber.theme.preference") ?? "system"),
-    session: Object.keys(sessionStorage).sort(),
-    databases: (await indexedDB.databases()).map((database) => database.name ?? "").sort(),
-    caches: (await caches.keys()).sort(),
-  }));
-}
-/** The only key the brief allows: the theme's choice (shared/ui-web/theme-init.js). A failure names keys, never values. */
-async function audit(page: Page, when: string): Promise<void> {
-  const stored = await storage(page);
-  assert.ok(stored.local.every((key) => key === "blabber.theme.preference"), `localStorage holds only the theme's choice ${when}: ${stored.local.join(", ")}`);
-  assert.ok(stored.theme, `the theme's value is one of its three ${when}`);
-  assert.deepEqual([stored.session, stored.databases, stored.caches], [[], [], []], `sessionStorage, IndexedDB and Cache Storage empty ${when}`);
-}
 
 test("R08, TEST-04: browser storage holds the theme's choice and nothing else, while the room is shown and after sign-out", async () => {
   await world.join("alice", "stored-nothing", { topic: "a topic that is no storage" });

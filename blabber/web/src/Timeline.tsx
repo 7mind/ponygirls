@@ -84,7 +84,8 @@ export interface PendingView {
   to: readonly string[];
   body: string;
   replyTo: number | null;
-  state: { kind: "sending" } | { kind: "uncertain"; answered: boolean } | { kind: "refused"; words: string } | { kind: "sent"; outlook: string };
+  /** `uncertain.refused`: a refusal of a retry that does not establish the first attempt's fate (R54), in words. */
+  state: { kind: "sending" } | { kind: "uncertain"; answered: boolean; refused: string | null } | { kind: "refused"; words: string } | { kind: "sent"; outlook: string };
 }
 
 export interface PendingActions {
@@ -120,6 +121,7 @@ function PendingMessage({ pending, room, names, actions }: { pending: PendingVie
     {state.kind === "sending" && <p className="msg-state" role="status"><span className="spinner" aria-hidden="true" />Sending…</p>}
     {state.kind === "uncertain" && <div className="notice notice-warn msg-uncertain" role="alert"><UiIcon name="alert" /><div className="grow"><div className="notice-title">Not confirmed</div>
       {state.answered ? "The server's answer did not confirm the message; the server may have stored it." : "The connection failed after the message was sent; the server may have stored it."} Retry sends the same message again and cannot post it twice.
+      {state.refused !== null && <p className="msg-refused-retry">The last retry was refused: {state.refused}</p>}
       <div className="notice-actions"><RetryButton retryAt={actions.retryAt} now={actions.now} onClick={() => actions.retry(pending.requestId)} /><CopyText text={pending.body} /></div></div></div>}
     {state.kind === "refused" && <div className="notice notice-danger msg-uncertain" role="alert"><UiIcon name="alert" /><div className="grow"><div className="notice-title">Not sent</div>{state.words}
       <div className="notice-actions"><CopyText text={pending.body} /><button type="button" className="btn btn-sm btn-ghost" onClick={() => actions.dismiss(pending.requestId)}>Dismiss</button></div></div></div>}
@@ -139,7 +141,9 @@ export interface TimelineProps {
   /** The person's messages that the timeline does not hold, oldest first. */
   pending: readonly PendingView[];
   pendingActions: PendingActions;
-  /** The newest message shown is at the bottom of the view (choice 4: the read mark may move to it). */
+  /** The person's read mark (`RoomEntry.readSeq`) while joined; `null` otherwise (no read mark moves). */
+  readFrom: number | null;
+  /** Every message above the read mark up to `seq` had its row in the viewport (P6): the read mark may move to it. */
   displayed(seq: number): void;
 }
 
@@ -148,7 +152,7 @@ export interface TimelineProps {
  * while the reader has scrolled up (and offers the pill, choice 5), and keeps the first visible message in place when
  * older messages arrive above it. A log region that is announced only while the reader follows.
  */
-export function Timeline({ room, view, names, directOnly, retentionDays, loadOlder, actions, pending, pendingActions, displayed }: TimelineProps) {
+export function Timeline({ room, view, names, directOnly, retentionDays, loadOlder, actions, pending, pendingActions, readFrom, displayed }: TimelineProps) {
   const scroller = useRef<HTMLDivElement>(null);
   const following = useRef(true);
   const [fresh, setFresh] = useState(0);
@@ -159,6 +163,29 @@ export function Timeline({ room, view, names, directOnly, retentionDays, loadOld
   const pendingShown = directOnly ? pending.filter((entry) => entry.to.length > 0) : pending;
   const first = shown[0]?.seq ?? null, last = shown.at(-1)?.seq ?? null;
   const before = useRef<{ first: number | null; last: number | null; height: number; top: number; positioned: boolean; pending: number }>({ first: null, last: null, height: 0, top: 0, positioned: false, pending: 0 });
+  /** The sequences whose rows have been in the viewport of a visible tab (this generation of the room's data). */
+  const seen = useRef(new Set<number>());
+
+  /** P6: the rows in the viewport now count as displayed; the read mark may move to the highest sequence below which
+   * every message the server returned above the mark was displayed. A message the filter hides was not. */
+  const observe = () => {
+    const element = scroller.current;
+    if (element === null || readFrom === null || document.visibilityState !== "visible") return;
+    const box = element.getBoundingClientRect();
+    for (const row of element.querySelectorAll<HTMLElement>("[data-seq]")) {
+      const rect = row.getBoundingClientRect();
+      if (rect.bottom > box.top && rect.top < box.bottom && rect.height > 0) seen.current.add(Number(row.dataset.seq));
+    }
+    let upTo: number | null = null;
+    for (const message of view.messages) {
+      if (message.seq <= readFrom) continue;
+      if (!seen.current.has(message.seq)) break;
+      upTo = message.seq;
+    }
+    // What the page counts as displayed (P6), on the log element itself: the browser cases read it.
+    element.dataset.displayedThrough = String(upTo ?? readFrom);
+    if (upTo !== null) displayed(upTo);
+  };
 
   useLayoutEffect(() => {
     const element = scroller.current;
@@ -185,7 +212,7 @@ export function Timeline({ room, view, names, directOnly, retentionDays, loadOld
       else setFresh((count) => count + shown.filter((message) => message.seq > previous.last!).length);
     }
     before.current = { first, last, height: element.scrollHeight, top: element.scrollTop, positioned: previous.positioned, pending: pendingShown.length };
-    if (following.current && last !== null && previous.positioned) displayed(last);
+    observe();
     // Older pages are read until the view is filled or the start is reached: a view that cannot be scrolled (a short
     // page, or a filter that hides what was read) gets no scroll event to ask for them.
     // Only after a first page: a room whose first read failed has no start to reach yet (head is null).
@@ -199,7 +226,7 @@ export function Timeline({ room, view, names, directOnly, retentionDays, loadOld
     following.current = atBottom;
     setScrolledUp(!atBottom);
     if (atBottom) setFresh(0);
-    if (atBottom && last !== null) displayed(last);
+    observe();
     before.current = { ...before.current, height: element.scrollHeight, top: element.scrollTop };
     if (element.scrollTop <= OLDER_TRIGGER_PX && !view.startReached && !view.olderLoading) loadOlder();
   };
@@ -210,7 +237,6 @@ export function Timeline({ room, view, names, directOnly, retentionDays, loadOld
     following.current = true;
     setScrolledUp(false);
     setFresh(0);
-    if (last !== null) displayed(last);
   };
 
   let content: ReactNode;
@@ -218,8 +244,8 @@ export function Timeline({ room, view, names, directOnly, retentionDays, loadOld
     content = <div className="tl-sk" aria-busy="true"><p className="sr-only" role="status">Loading messages…</p>
       {[1, 2, 3, 4, 5].map((index) => <div key={index} className="msg msg-sk"><span className="skeleton sk-30" /><span className="skeleton" /><span className="skeleton sk-60" /></div>)}</div>;
   } else if (view.head === null) {
-    // The first read failed: nothing was read, so nothing is shown; the failure says so above the timeline (its notice,
-    // or the connection bar).
+    // The first read failed: nothing was read, so nothing of the history is shown; the failure says so above the
+    // timeline (its notice, or the connection bar). The person's own messages are shown below all the same.
     content = null;
   } else if (shown.length === 0 && !view.startReached && view.olderError !== null && !view.olderLoading) {
     // Older pages may hold something, but reading them failed: the notice above the timeline says so, with its Retry.
@@ -239,11 +265,12 @@ export function Timeline({ room, view, names, directOnly, retentionDays, loadOld
       if (today !== day) { items.push(<div key={`day-${message.seq}`} className="day-sep" role="separator">{dayLabel(message.createdAt)}</div>); day = today; }
       items.push(<Item key={message.seq} message={message} room={room} names={names} others={view.others.has(message.seq)} target={target === message.seq} actions={actions} />);
     }
-    for (const entry of pendingShown) items.push(<PendingMessage key={entry.requestId} pending={entry} room={room} names={names} actions={pendingActions} />);
     content = items;
   }
+  // U16-08: the person's messages and their controls whatever the state of the history read.
+  const own = pendingShown.map((entry) => <PendingMessage key={entry.requestId} pending={entry} room={room} names={names} actions={pendingActions} />);
   return <div className="timeline" role="log" aria-label={`Messages in ${room}`} aria-live={scrolledUp ? "off" : "polite"} tabIndex={0} ref={scroller} onScroll={onScroll}>
-    <div className="timeline-inner">{content}</div>
+    <div className="timeline-inner">{content}{own}</div>
     {fresh > 0 && <div className="pill-sticky"><button type="button" className="pill-btn" onClick={jump}><UiIcon name="arrow-down" small />{fresh} new {fresh === 1 ? "message" : "messages"}</button></div>}
   </div>;
 }

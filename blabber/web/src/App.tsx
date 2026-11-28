@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState, useSyncExternalStore } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { Api } from "./api.ts";
 import { Connect } from "./Connect.tsx";
 import { connectionTone, Masthead, SignedOutMasthead, UiIcon, type ConnectionView } from "./Masthead.tsx";
@@ -169,8 +169,10 @@ function SignedIn({ workspace, previous, route, replace, now }: { workspace: Wor
     window.addEventListener("beforeunload", leaving);
     return () => window.removeEventListener("beforeunload", leaving);
   }, [workspace]);
-  // The Join dialog belongs to the mutation epoch it was opened in: a new epoch discards it.
-  const [joining, setJoining] = useState<{ room: string; epoch: number } | null>(null);
+  // One Join dialog at a time; each opening is an instance of its own, and only it closes itself (U16-11). It belongs to
+  // the actor, so it lasts as long as this workspace (P1).
+  const [joining, setJoining] = useState<{ room: string; instance: number } | null>(null);
+  const instances = useRef(0);
   const [focusKey, setFocusKey] = useState(0);
   useBody(shown.name === "room" ? "split-shell bb-room" : "on-canvas");
   useEffect(() => { document.title = pageTitle(snapshot.rooms.value, room); }, [snapshot.rooms.value, room]);
@@ -188,8 +190,7 @@ function SignedIn({ workspace, previous, route, replace, now }: { workspace: Wor
   // 3c on every route: the room page has it in its connection bar, the other pages as their first notice.
   const update = snapshot.updateRequired ? <UpdateNotice /> : null;
 
-  const epoch = snapshot.participation.epoch;
-  const openJoin = (id: string) => setJoining({ room: id, epoch });
+  const openJoin = (id: string) => setJoining({ room: id, instance: ++instances.current });
   const join = (id: string, about: string, topic: string | null) => workspace.join(id, about, topic);
   let page;
   if (shown.name === "room" && snapshot.room !== null && snapshot.room.id === shown.room) {
@@ -198,7 +199,9 @@ function SignedIn({ workspace, previous, route, replace, now }: { workspace: Wor
     const part = snapshot.participation.rooms.get(id) ?? EMPTY_ROOM;
     const participants = view.roster.value?.participants ?? [];
     const archived = (entry?.room.archivedAt ?? view.roster.value?.room.archivedAt) !== undefined;
-    const canPost = view.access === "readable" && entry !== null && entry.joined && !archived;
+    // P7: after Leave succeeded the person is not joined, whatever a list read started before still says.
+    const joined = entry !== null && entry.joined && !snapshot.departed.has(id);
+    const canPost = view.access === "readable" && joined && !archived;
     const paced = snapshot.paced.get("say") ?? null;
     const held = new Set(view.timeline.messages.map((message) => message.seq));
     const left = (to: readonly string[]) => to.filter((handle) => !participants.some((participant) => participant.handle === handle && participant.presence !== Presence.Left));
@@ -206,28 +209,29 @@ function SignedIn({ workspace, previous, route, replace, now }: { workspace: Wor
     const pending: PendingView[] = part.outgoing.filter((outgoing) => !(outgoing.state.kind === "sent" && held.has(outgoing.state.result.seq))).map((outgoing) => ({
       requestId: outgoing.send.requestId, to: outgoing.send.to, body: outgoing.send.body, replyTo: outgoing.send.reply === null ? null : outgoing.send.reply.seq,
       state: outgoing.state.kind === "sending" ? { kind: "sending" }
-        : outgoing.state.kind === "uncertain" ? { kind: "uncertain", answered: outgoing.state.why === "unclear-answer" }
+        : outgoing.state.kind === "uncertain" ? { kind: "uncertain", answered: outgoing.state.why !== "no-answer",
+          refused: outgoing.state.refusal === null ? null : sendRefusalWords(outgoing.state.refusal, outgoing.send.body, identity.limits, left(outgoing.send.to), now()) }
         : outgoing.state.kind === "refused" ? { kind: "refused", words: sendRefusalWords(outgoing.state.refusal, outgoing.send.body, identity.limits, left(outgoing.send.to), now()) }
         : { kind: "sent", outlook: outlookLine(outgoing.state.result, outgoing.send.to.length > 0, identity.userId) },
     }));
     const outlooks = new Map(part.outgoing.flatMap((outgoing) => outgoing.state.kind === "sent" ? [[outgoing.state.result.seq, outlookLine(outgoing.state.result, outgoing.send.to.length > 0, identity.userId)] as const] : []));
     const composer = view.access !== "readable" || entry === null ? null
       : archived ? <ComposerReplaced kind="archived" join={() => openJoin(id)} />
-      : !entry.joined ? <ComposerReplaced kind="join" join={() => openJoin(id)} />
-      : <Composer key={`${id}:${epoch}`} room={id} account={identity.userId} limits={identity.limits} part={part} participants={participants} paced={paced}
+      : !joined ? <ComposerReplaced kind="join" join={() => openJoin(id)} />
+      : <Composer key={id} room={id} account={identity.userId} limits={identity.limits} part={part} participants={participants} paced={paced}
           offline={offline} updateRequired={snapshot.updateRequired} now={now} focusKey={focusKey} actions={{
             setText: (text) => workspace.setDraft(id, text), add: (handle) => workspace.addRecipient(id, handle), remove: (handle) => workspace.removeRecipient(id, handle),
-            unlink: () => workspace.unlinkReply(id), cancelReply: () => workspace.cancelReply(id), send: () => workspace.send(id),
+            unlink: () => workspace.unlinkReply(id), cancelReply: () => workspace.cancelReply(id), chooseRoom: () => workspace.chooseRoom(id), send: () => workspace.send(id),
           }} />;
     page = <main className="bb-room-main" id="main" tabIndex={-1}>
       <RoomPage view={view} entry={entry} rooms={snapshot.rooms.value} account={identity.userId} bar={bar} stale={offline} now={now}
         loadOlder={() => workspace.loadOlder(id)} retryTimeline={() => workspace.retryTimeline(id)} retryOlder={() => workspace.retryOlder(id)}
         retryRoster={() => workspace.retryRoster(id)}
         dismissTarget={() => { workspace.dismissTarget(id); replace(roomHash(id)); }} composer={composer}
-        join={() => openJoin(id)} leave={entry !== null && entry.joined ? () => workspace.leave(id) : null}
+        join={() => openJoin(id)} leave={joined ? () => workspace.leave(id) : null}
         actions={{ reply: canPost ? (seq) => { workspace.reply(id, seq); setFocusKey((key) => key + 1); } : null, outlooks }}
         pending={pending} pendingActions={{ retry: (requestId) => workspace.retrySend(id, requestId), dismiss: (requestId) => workspace.dismissSend(id, requestId), retryAt: paced, now }}
-        displayed={(seq) => workspace.displayed(id, seq)} message={canPost ? (handle) => workspace.addRecipient(id, handle) : null} />
+        readFrom={entry !== null && joined && entry.readSeq !== undefined ? entry.readSeq : null} displayed={(seq) => workspace.displayed(id, seq)} message={canPost ? (handle) => workspace.addRecipient(id, handle) : null} />
     </main>;
   } else if (shown.name === "connect") page = <Connect account={identity.userId} origin={location.origin} notice={update} />;
   else if (shown.name === "room") page = <main className="bb-room-main" id="main" aria-busy="true">{update}</main>;
@@ -235,13 +239,14 @@ function SignedIn({ workspace, previous, route, replace, now }: { workspace: Wor
     const notice = previous === null ? null : <div className="notice" role="status"><UiIcon name="info" /><div className="grow">
       You are now signed in as {identity.userId}. What was shown for {previous} has been cleared, with {previous}'s drafts and unconfirmed messages.</div></div>;
     page = <RoomList rooms={snapshot.rooms} offline={offline} now={now} notice={<>{update}{notice}</>} retry={() => workspace.retryRooms()} reconnect={connection.reconnect}
-      join={<JoinForm key={epoch} limits={identity.limits} offline={offline} join={join} opened={(id) => { location.hash = roomHash(id); }} now={now} />} openJoin={openJoin} />;
+      join={<JoinForm limits={identity.limits} offline={offline} join={join} opened={(id) => { location.hash = roomHash(id); }} now={now} />} openJoin={openJoin} />;
   }
   return <>
     <a className="skip-link" href="#/" onClick={(event) => { event.preventDefault(); document.getElementById("main")?.focus(); }}>Skip to content</a>
     <Masthead identity={identity} rooms={snapshot.rooms.value} current={room} connection={connection} now={now} />
     {page}
-    {joining !== null && joining.epoch === epoch && <JoinDialog key={`${joining.room}:${epoch}`} room={joining.room} limits={identity.limits} join={join} now={now} close={() => setJoining(null)} />}
+    {joining !== null && <JoinDialog key={joining.instance} room={joining.room} limits={identity.limits} join={join} now={now}
+      close={() => { const instance = joining.instance; setJoining((current) => current !== null && current.instance === instance ? null : current); }} />}
     {/* A new node at every reduction of authority: the shared module has no unmount of its own; it ends the area of an
         outlet that left the document (its reads aborted, nothing it rendered kept) and mounts a new one afresh. */}
     <div key={snapshot.authority} data-account-outlet="" data-account-user-id={identity.userId} hidden />

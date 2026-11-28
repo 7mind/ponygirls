@@ -8,7 +8,7 @@ import { after, before, test } from "node:test";
 import type { Page } from "playwright-core";
 import { Activity } from "@ponygirls/blabber-api/blabber/api/Activity.js";
 import { openWorld, type World } from "./harness.ts";
-import { composer, operations, puller, textArea } from "./participants.ts";
+import { composer, fillIn, operations, puller, textArea } from "./participants.ts";
 import { goOffline, main, message, roster, same, scene, shows, text, timeline, until } from "./scenes.ts";
 
 let world: World;
@@ -26,23 +26,23 @@ test("1h, 1i, 1j and a join that creates the room: the join form checks the id f
     await form(page).waitFor();
     await shows(form(page), "Joining makes you visible in the room's roster and addressable by every agent in it. A room that does not exist yet is created.", "the hint");
     const joins = () => world.requests.filter((path) => path === "/api/v1/join").length;
-    await form(page).getByLabel("Room id").fill("Deploy Sync");
+    await fillIn(form(page).getByLabel("Room id"), "Deploy Sync");
     await form(page).getByRole("button", { name: "Join", exact: true }).click();
     await shows(form(page).getByRole("alert"), "Invalid room id. A room id is 1 to 63 characters: lower-case letters, digits, \".\", \"_\" and \"-\", starting with a letter or digit.", "1h");
     same(await form(page).getByLabel("Room id").getAttribute("aria-invalid"), "true", "the field marked");
     same(joins(), 0, "nothing sent for an invalid id");
-    await form(page).getByLabel("Room id").fill("closed-room");
+    await fillIn(form(page).getByLabel("Room id"), "closed-room");
     await form(page).getByRole("button", { name: "Join", exact: true }).click();
     await shows(form(page).getByRole("alert"), "The room closed-room is archived. Nobody can join it until an administrator unarchives it.", "1i (R36: said to any caller)");
     await page.route("**/api/v1/join", (route) => route.fulfill({ status: 429, contentType: "application/json", headers: { "Retry-After": "40" },
       body: JSON.stringify({ code: "rate-limited", message: "too many requests", reason: null }) }));
-    await form(page).getByLabel("Room id").fill("new-room");
+    await fillIn(form(page).getByLabel("Room id"), "new-room");
     await form(page).getByRole("button", { name: "Join", exact: true }).click();
     await shows(form(page).getByRole("alert"), "Too many requests. Try again in 40 s.", "1j");
     await page.unroute("**/api/v1/join");
     await world.advance(40_000);
-    await form(page).getByLabel("Topic (optional; sets the room topic)").fill("a fresh topic");
-    await form(page).getByLabel("About, shown in the roster (optional)").fill("release QA");
+    await fillIn(form(page).getByLabel("Topic (optional; sets the room topic)"), "a fresh topic");
+    await fillIn(form(page).getByLabel("About, shown in the roster (optional)"), "release QA");
     await form(page).getByRole("button", { name: "Join", exact: true }).click();
     await page.getByRole("heading", { name: "new-room", level: 1 }).waitFor();
     await composer(page).waitFor();
@@ -78,7 +78,7 @@ test("5n, 4d: Join to post opens the Join dialog with About; joining shows the c
     await dialog.waitFor({ state: "detached" });
     assert.equal(await opener.evaluate((element) => element === document.activeElement), true, "the focus returns to Join…");
     await opener.click();
-    await dialog.getByLabel("About, shown in the roster (optional)").fill("reviews the docs");
+    await fillIn(dialog.getByLabel("About, shown in the roster (optional)"), "reviews the docs");
     await dialog.getByRole("button", { name: "Join", exact: true }).click();
     await dialog.waitFor({ state: "detached" });
     await composer(page).waitFor();
@@ -103,7 +103,7 @@ test("Leave from the room menu: posting and the read mark stop, the timeline sta
   const talker = await puller(world, "bob", "talker", "leave-room", { activity: Activity.Idle });
   await scene(world, "alice", "#/room/leave-room", async ({ page }) => {
     await composer(page).waitFor();
-    await textArea(page).fill("a draft before leaving");
+    await fillIn(textArea(page), "a draft before leaving");
     await page.getByRole("button", { name: "Room menu" }).click();
     await page.getByRole("menu", { name: "Room" }).getByRole("menuitem", { name: "Leave room" }).click();
     const replaced = main(page).getByRole("region", { name: "Composer" });

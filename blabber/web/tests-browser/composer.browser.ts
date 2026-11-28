@@ -10,8 +10,8 @@ import type { Page, Route } from "playwright-core";
 import { Accept } from "@ponygirls/blabber-api/blabber/api/Accept.js";
 import { Activity } from "@ponygirls/blabber-api/blabber/api/Activity.js";
 import { openWorld, type World } from "./harness.ts";
-import { audit, chips, composer, composerError, pendingIn, picker, puller, says, send, storedBy, textArea } from "./participants.ts";
-import { goOffline, main, message, same, scene, shows, text, timeline, until } from "./scenes.ts";
+import { chips, composer, composerError, fillIn, pendingIn, picker, puller, says, send, storedBy, textArea } from "./participants.ts";
+import { audit, goOffline, main, message, redacted, same, scene, shows, text, timeline, until } from "./scenes.ts";
 
 let world: World;
 before(async () => { world = await openWorld(); });
@@ -32,17 +32,21 @@ async function loseAnswers(page: Page): Promise<void> {
   await page.route(SAY, async (route: Route) => { await route.fetch(); await route.abort("connectionreset"); });
 }
 async function write(page: Page, body: string): Promise<void> {
-  await textArea(page).fill(body);
+  await fillIn(textArea(page), body);
   await textArea(page).press("Enter");
 }
-/** Adds `handle` through the picker by the keyboard: typed, the active option announced, Enter. */
+/** Adds `handle` through the picker by the keyboard: typed, then ArrowDown at most once per option until the option is
+ * the active one (the selection asserted, the active option announced), then Enter. */
 async function pick(page: Page, typed: string, handle: string): Promise<void> {
-  await picker(page).fill(typed);
+  await fillIn(picker(page), typed);
   const option = page.getByRole("option", { name: new RegExp(`^${handle.replace("/", "\\/")}`) });
   await option.waitFor();
-  while (await option.getAttribute("aria-selected") !== "true") await picker(page).press("ArrowDown");
+  const options = await page.getByRole("option").count();
+  for (let presses = 0; presses < options && await option.getAttribute("aria-selected") !== "true"; presses++) await picker(page).press("ArrowDown");
+  same(await option.getAttribute("aria-selected"), "true", "the option chosen is the active one");
   same(await picker(page).getAttribute("aria-activedescendant"), await option.getAttribute("id"), "the active option is announced");
   await picker(page).press("Enter");
+  same((await chips(page)).includes(handle), true, "the chosen recipient is a chip");
 }
 const outlookOf = (page: Page, seq: number) => message(page, seq).locator(".msg-outlook");
 
@@ -89,9 +93,9 @@ test("5b, 5c, 6b: direct to two recipients through the picker; the outlook per r
     await pick(page, "carol", "carol/human");
     same(await chips(page), [reviewer.handle, "carol/human"], "5b: two chips");
     same(await textArea(page).getAttribute("placeholder"), "Direct message", "the placeholder of a direct message");
-    await textArea(page).fill("line one");
+    await fillIn(textArea(page), "line one");
     await textArea(page).press("Shift+Enter");
-    await textArea(page).pressSequentially("line two");
+    await redacted(() => textArea(page).pressSequentially("line two"), "type into the field");
     same(says(world, "alice", "d-room").length, 0, "Shift+Enter did not send");
     await textArea(page).press("Enter");
     await until(page, () => document.querySelector(".msg-outlook") !== null, "the outlook line");
@@ -202,7 +206,7 @@ test("5d, 5e, 5s, 5t, 5f: replies: the participants without the person and witho
     await message(page, lonely).getByRole("button", { name: `Reply to message ${lonely}` }).click();
     await shows(composer(page), `${flaky.handle}, the only other participant, has left the room, so nobody is preset. Choose an active session or person of bob or alice, or send without the reply link.`, "5f's note");
     same(await text(composer(page).locator(".to-chips")), "Room: not available for a reply to a direct message", "the room chip unavailable");
-    await textArea(page).fill("anyone?");
+    await fillIn(textArea(page), "anyone?");
     await shows(composer(page).locator(".composer-why"), "Choose a recipient", "Send waits for a recipient");
     assert.equal(await send(page).isDisabled(), true, "Send disabled");
   });
@@ -225,7 +229,7 @@ test("5h: Not confirmed: the connection failed after the request left; Retry sen
     same((await storedBy(world, "alice", "h-room", "alice/human")).length, 1, "the server stored it");
     // The composer moves on; the frozen message does not follow it.
     await composer(page).getByRole("button", { name: `Remove ${reader.handle} from recipients` }).click();
-    await textArea(page).fill("a new draft");
+    await fillIn(textArea(page), "a new draft");
     await world.archive("h-room", true);
     await page.unroute(SAY);
     await uncertain.getByRole("button", { name: "Retry" }).click();
@@ -249,9 +253,9 @@ test("5j, 5k, 5l, 5i, 413, reply-audience, an unknown reason: refusals in place,
   await scene(world, "alice", "#/room/x-room", async ({ page }) => {
     await composer(page).waitFor();
     // 5j: the byte counter from 7/8 of the limit; beyond it, Send is disabled with the words; nothing is sent.
-    await textArea(page).fill("a".repeat(7_167));
+    await fillIn(textArea(page), "a".repeat(7_167));
     assert.equal(await composer(page).locator(".byte-count").count(), 0, "no counter below 7,168 bytes");
-    await textArea(page).fill("a".repeat(9_412));
+    await fillIn(textArea(page), "a".repeat(9_412));
     same(await text(composer(page).locator(".byte-count")), "9,412 / 8,192 bytes", "N4: the counter");
     same(await composer(page).locator(".byte-count").getAttribute("class"), "byte-count is-over", "over the limit");
     same(await text(composerError(page)), "Too large: 9,412 bytes; a message may have at most 8,192 bytes.", "5j");
@@ -264,7 +268,7 @@ test("5j, 5k, 5l, 5i, 413, reply-audience, an unknown reason: refusals in place,
     same(await text(composerError(page)), "You sent the same text less than a minute ago. Change it, or wait.", "5k");
     same(await textArea(page).inputValue(), "the same words", "the text came back");
     // 5l: a recipient that left.
-    await textArea(page).fill("");
+    await fillIn(textArea(page), "");
     await pick(page, "leaving", leaving.handle);
     await leaving.detach();
     await write(page, "to one who left");
@@ -272,6 +276,14 @@ test("5j, 5k, 5l, 5i, 413, reply-audience, an unknown reason: refusals in place,
     same(await chips(page), [leaving.handle], "the frozen recipients came back");
     await composer(page).getByRole("button", { name: `Remove ${leaving.handle} from recipients` }).click();
     assert.equal(await composerError(page).count(), 0, "a change of the draft clears the refusal");
+    // P2: removing the last recipient leaves a direct draft without a recipient, never a room message.
+    await shows(composer(page).locator(".composer-why"), "Choose a recipient, or the room", "Send waits for a choice");
+    assert.equal(await send(page).isDisabled(), true, "Send disabled");
+    const before5l = says(world, "alice", "x-room").length;
+    await textArea(page).press("Enter");
+    same(says(world, "alice", "x-room").length, before5l, "Enter sends nothing");
+    await composer(page).getByRole("button", { name: "Choose the room: everyone in x-room" }).click();
+    same(await text(composer(page).locator(".to-chips")), "Room: everyone in x-room", "the room, chosen explicitly");
     // Refusals the page itself prevents, answered by the server: by code first, then reason; else the server's message.
     const answered: Array<[number, string, Record<string, string>, string]> = [
       [413, failure("too-large", "body too large", null), {}, "Too large: 5 bytes; a message may have at most 8,192 bytes."],
@@ -286,7 +298,7 @@ test("5j, 5k, 5l, 5i, 413, reply-audience, an unknown reason: refusals in place,
       await shows(composerError(page), words, `the words of ${status}`);
       same(await textArea(page).inputValue(), "small", "the text came back");
       await page.unroute(SAY);
-      if (status !== 429) await textArea(page).fill("");
+      if (status !== 429) await fillIn(textArea(page), "");
     }
     // 5i: Send waits for Retry-After, whatever asks; the wait runs on the page's clock.
     assert.equal(await send(page).isDisabled(), true, "Send disabled during the wait");
@@ -329,7 +341,7 @@ test("5m: offline: Send disabled with the reason, the draft kept; 5o: an archive
   await world.archive("o-room", true);
   await scene(world, "alice", "#/room/m-room", async ({ page }) => {
     await composer(page).waitFor();
-    await textArea(page).fill("a draft while offline");
+    await fillIn(textArea(page), "a draft while offline");
     await goOffline(world, page, "alice");
     await shows(composer(page).locator(".composer-why"), "Offline: your draft is kept", "5m");
     assert.equal(await send(page).isDisabled(), true, "Send disabled");
@@ -350,7 +362,7 @@ test("3e with a message not confirmed: another account signs in in this browser;
     await write(page, "alice's unconfirmed words");
     await pendingIn(page, "uncertain").waitFor();
     await page.unroute(SAY);
-    await textArea(page).fill("alice's draft");
+    await fillIn(textArea(page), "alice's draft");
     await audit(page, "while a draft and a message not confirmed are shown");
     await world.signIn(context, "bob");
     await pendingIn(page, "uncertain").getByRole("button", { name: "Retry" }).click();
@@ -393,7 +405,7 @@ test("invalid-response: a say answered with a body that is not its result, or a 
     await page.route("**/api/v1/join", (route) => route.fulfill({ status: 200, contentType: "application/json", body: "{}" }));
     await page.evaluate(() => { location.hash = "#/rooms"; });
     const form = page.getByRole("form", { name: "Join or create a room" });
-    await form.getByLabel("Room id").fill("askew-join");
+    await fillIn(form.getByLabel("Room id"), "askew-join");
     await form.getByRole("button", { name: "Join", exact: true }).click();
     await shows(form.getByRole("alert"), "The server's answer could not be read. Try again.", "the join's words");
     await page.unroute("**/api/v1/join");
@@ -414,7 +426,7 @@ test("closing the tab with a message not confirmed asks first (9.6)", async () =
     const other = await world.tab(context, errors, 0);
     await other.goto(`${world.origin}/#/room/closing-room`);
     await composer(other).waitFor();
-    await textArea(other).fill("only a draft");
+    await fillIn(textArea(other), "only a draft");
     let dialogs = 0;
     other.on("dialog", (dialog) => { dialogs++; void dialog.dismiss(); });
     await other.close({ runBeforeUnload: true });
