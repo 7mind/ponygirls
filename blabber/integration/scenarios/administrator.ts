@@ -58,11 +58,16 @@ function judgeHeld(answer: HeldAnswer, keys: (body: unknown) => string[], wanted
 const historyKeys = (body: unknown): string[] => (body as { messages: Array<{ room: string; seq: number }> }).messages.map((entry) => `${entry.room}#${entry.seq}`);
 const searchKeys = (body: unknown): string[] => (body as { hits: Array<{ message: { room: string; seq: number } }> }).hits.map((hit) => `${hit.message.room}#${hit.message.seq}`);
 
-/** From now on the page itself records whether an element `selector` names was ever in its document (painted). */
+/** From now on the page itself records whether an element `selector` names was ever in its document (painted). The
+ * observer stops at the first match: its own mark is a mutation it would otherwise answer forever. */
 async function recordPainted(page: Page, selector: string): Promise<void> {
   await page.evaluate((wanted) => {
-    new MutationObserver(() => { if (document.querySelector(wanted) !== null) document.documentElement.dataset.painted = "true"; })
-      .observe(document, { subtree: true, childList: true, attributes: true });
+    const observer = new MutationObserver(() => {
+      if (document.querySelector(wanted) === null) return;
+      observer.disconnect();
+      document.documentElement.dataset.painted = "true";
+    });
+    observer.observe(document, { subtree: true, childList: true, attributes: true });
   }, selector);
 }
 const painted = (page: Page) => page.evaluate(() => document.documentElement.dataset.painted ?? "no");
