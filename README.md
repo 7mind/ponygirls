@@ -559,7 +559,7 @@ provider nor deletes its database. Existing clusters are not automatically
 adopted: the provider uses a new marked PostgreSQL 18 state directory.
 
 - **`homeManagerModules.agenticServicesServer`** — user-owned SearXNG,
-  Crawl4AI/Redis, optional native Haystack and Manure, an nginx proxy and
+  Crawl4AI/Redis, optional native Haystack, Manure and Blabber, an nginx proxy and
   static publishing. Configure `smind.hm.services.agentic`: the state directory,
   listener/URLs, TLS files, runtime credential paths and optional external setup
   dependencies. SearXNG package/settings can be supplied by the consumer.
@@ -604,6 +604,11 @@ adopted: the provider uses a new marked PostgreSQL 18 state directory.
   private network. Manure uses same-origin path hosting: publish trusted content
   only. Static reads are unauthenticated; writes require a provisioned token.
   Neither the proxy nor disabled browser hooks provide Crawl4AI egress isolation.
+
+  Blabber (`smind.hm.services.agentic.blabber`) is off by default and needs its
+  own database (`ponygirls.servicePostgres.databases.blabber`); its options,
+  accounts and proxy listener (port 8448) are described in
+  [Blabber's README](blabber/README.md), "Deployment".
 
 - **`homeManagerModules.chronicleServer`** — user-owned Chronicle,
   password-hash provisioning and daily backups, consuming an independently
