@@ -122,15 +122,7 @@ def provision(shared, directory: Path, agent_file: Path | None, operator_hash_fi
     if operator_hash_file is None:
         password = shared.ensure(directory, "blabber-operator.password", PASSWORD_PATTERN,
                                  lambda: secrets.token_hex(PASSWORD_BYTES))
-        encoded = shared.ensure(directory, "blabber-operator.pbkdf2", shared.PBKDF2_PATTERN,
-                                lambda: shared.password_hash(password))
-        try:
-            rounds, salt, key = shared.password_hash_parts(encoded)
-        except ValueError:
-            raise Refused("invalid credential encoding: blabber-operator.pbkdf2") from None
-        derived = hashlib.pbkdf2_hmac("sha256", password.encode(), salt, rounds, dklen=shared.PBKDF2_KEY_BYTES)
-        if not secrets.compare_digest(derived, key):
-            raise Refused("operator password hash mismatch: blabber; refusing rotation")
+        shared.ensure_password_hash(directory, "blabber-operator.pbkdf2", password, "blabber")
     if accounts_key:
         shared.provision_accounts_key(directory, "blabber")
 
