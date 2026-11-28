@@ -48,7 +48,7 @@ function harness() {
     pacedUntil: () => null, clock, attemptMs: WORKSPACE_TIMING.attemptMs, limits: () => LIMITS, account: () => "alice",
     changed: () => { changes++; }, mayMark: () => true, forbidden: () => effects.push("forbidden"),
     sent: (room) => effects.push(`sent ${room}`), joined: (room) => effects.push(`joined ${room}`),
-    left: (room) => effects.push(`left ${room}`), marked: (room) => effects.push(`marked ${room}`),
+    left: (room) => effects.push(`left ${room}`), marked: (room) => effects.push(`marked ${room}`), moderated: (room) => effects.push(`moderated ${room}`),
   });
   return { participation, held, effects, changes: () => changes };
 }

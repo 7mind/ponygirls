@@ -62,8 +62,8 @@ import { PROTOCOL_VERSION, type RequestOf, type ResultOf, type RouteName } from 
 export interface WorkspaceTiming { rosterMs: number; catchUpMs: number; pageSize: number; attemptMs: number }
 export const WORKSPACE_TIMING: WorkspaceTiming = Object.freeze({ rosterMs: 20_000, catchUpMs: 60_000, pageSize: 50, attemptMs: 15_000 });
 
-/** The person's mutations: their `unavailable` is paced by its `Retry-After` (P3). */
-const MUTATIONS: ReadonlySet<RouteName> = new Set<RouteName>(["join", "leave", "say", "readMark"]);
+/** The person's mutations (moderation included): their `unavailable` is paced by its `Retry-After` (P3, P5). */
+const MUTATIONS: ReadonlySet<RouteName> = new Set<RouteName>(["join", "leave", "say", "readMark", "detach", "archive"]);
 const isMutation = (name: RouteName): name is MutationRoute => MUTATIONS.has(name);
 
 /** The largest sequence (i32): a page up to a target at it is the newest page, never a `before` beyond the bound. */
@@ -139,6 +139,9 @@ export interface WorkspaceSnapshot {
   rooms: Readable<readonly RoomEntry[]>;
   room: RoomView | null;
   othersDirect: boolean;
+  /** P10: a read with the switch was refused while the identity still says administrator: this server does not allow
+   * reading direct messages between other accounts (until the person turns the switch on again or dismisses it). */
+  switchRefused: boolean;
   /** Changes at every reduction of authority (whatever was discarded for it): the account pages are mounted anew. */
   authority: number;
   /** The person's drafts and messages per room. */
@@ -246,6 +249,9 @@ export class Workspace {
   private target: number | null = null;
   private visible = true;
   private switchOn = false;
+  /** P10: `awaiting` after a `forbidden` to a read with the switch, until the identity read that follows tells whether the
+   * role stays (`refused`: the service does not allow the switch) or went (a demotion: nothing to say). */
+  private switchRefusal: "awaiting" | "refused" | null = null;
   /** After a `rooms` frame that purged privileged data: nothing privileged is read until the identity confirms the role. */
   private confirming = false;
   private authority = 0;
@@ -282,6 +288,8 @@ export class Workspace {
       joined: (room) => this.refresh(room),
       left: (room) => { this.departed.set(room, this.listReads); this.refresh(room); },
       marked: () => this.readRooms(),
+      // Moderation: what it changed (the roster, a System line, the list's archived mark) is read again (P1).
+      moderated: (room) => this.refresh(room),
     });
     this.updateRequired = !identity.versions.supported.includes(PROTOCOL_VERSION);
     this.readRooms();
@@ -317,7 +325,7 @@ export class Workspace {
       const room = this.current === null ? undefined : this.data.get(this.current);
       this.cached = {
         identity: this.identity, live: this.liveState, lastHeartbeat: this.heartbeat, lastUpdate: this.lastUpdate, updateRequired: this.updateRequired,
-        rooms: this.rooms, room: room === undefined ? null : this.view(room), othersDirect: this.switchOn, authority: this.authority,
+        rooms: this.rooms, room: room === undefined ? null : this.view(room), othersDirect: this.switchOn, switchRefused: this.switchRefusal === "refused", authority: this.authority,
         participation: this.participation.snapshot(), departed: new Set(this.departed.keys()), paced: new Map([...this.paced.entries()].map(([name, { at }]) => [name, at])),
       };
     }
@@ -336,6 +344,9 @@ export class Workspace {
     const confirming = this.confirming;
     this.identity = identity;
     this.confirming = false;
+    // P10: the role stayed after a refusal of the switch: this server does not allow it; after a demotion nothing is said.
+    if (this.switchRefusal === "awaiting") this.switchRefusal = identity.admin ? "refused" : null;
+    if (!identity.admin) this.switchRefusal = null;
     // Once this page's version is no longer served, it stays so until the page is reloaded.
     this.updateRequired = this.updateRequired || !identity.versions.supported.includes(PROTOCOL_VERSION);
     if (before.admin && !identity.admin) { this.switchOn = false; this.revise(true); }
@@ -354,6 +365,7 @@ export class Workspace {
     if (identity.userId !== this.identity.userId) throw new Error("a credential of another account");
     this.identity = identity;
     this.switchOn = false;
+    this.switchRefusal = null;
     this.updateRequired = this.updateRequired || !identity.versions.supported.includes(PROTOCOL_VERSION);
     this.live?.stop();
     this.live = null;
@@ -369,6 +381,7 @@ export class Workspace {
   reduceReads(): void {
     if (this.ended) return;
     this.switchOn = false;
+    this.switchRefusal = null;
     this.revise(true);
     this.changed();
   }
@@ -406,7 +419,7 @@ export class Workspace {
     const data = this.data.get(room);
     if (this.ended || data === undefined || data.access !== "readable") return;
     const t = data.timeline;
-    if (t.startReached || t.olderLoading || t.loading || !this.mayRead(room)) return;
+    if (t.startReached || t.olderLoading || t.loading || !this.mayReadTimeline(room)) return;
     t.olderLoading = true;
     t.olderError = null;
     const epoch = this.epoch;
@@ -443,17 +456,33 @@ export class Workspace {
   }
 
   /**
-   * The administrator's switch for direct messages between other accounts (U17 builds its control). Each change is a
-   * new epoch that discards everything read: on, every timeline is read anew with the switch; off, nothing read with it
-   * stays and no answer of a request made while it was on is applied afterwards.
+   * The administrator's switch for direct messages between other accounts (its controls: the banner of a room of others
+   * and the menu of a member room, rule 9.22). Each change is a new epoch that discards everything read: on, every
+   * timeline is read anew with the switch; off, nothing read with it stays and no answer of a request made while it was
+   * on is applied afterwards. Turning it on again after a refusal (P10) asks the server again.
    */
   setOthersDirect(on: boolean): void {
     if (on && !this.identity.admin) throw new Error("the switch for others' direct messages needs an administrator");
     if (on === this.switchOn || this.ended) return;
     this.switchOn = on;
+    if (on) this.switchRefusal = null;
     this.revise(true);
     this.changed();
   }
+
+  /** The person dismissed the line of P10. */
+  dismissSwitchRefusal(): void {
+    if (this.ended || this.switchRefusal !== "refused") return;
+    this.switchRefusal = null;
+    this.changed();
+  }
+
+  // ── Moderation (U17): the person's acts (P1); the server decides whether the actor may ──────────────────────────
+
+  /** Removes the participant `handle` from `room` (`detach` by handle). */
+  detach(room: string, handle: string): Promise<MutationOutcome> { return this.participation.detach(room, handle); }
+  /** Archives (`archived` true) or reopens `room`. */
+  archive(room: string, archived: boolean): Promise<MutationOutcome> { return this.participation.archive(room, archived); }
 
   // ── The person's part (U16): drafts, sending, join, leave, the read mark ─────────────────────────────────────
 
@@ -515,6 +544,7 @@ export class Workspace {
     this.lostAt.clear();
     this.rooms = empty();
     this.switchOn = false;
+    this.switchRefusal = null;
     this.current = null;
     this.cached = null;
     this.listeners.clear();
@@ -573,6 +603,9 @@ export class Workspace {
   private member(room: string): boolean { return (this.rooms.value ?? []).some((entry) => entry.room.id === room && entry.member); }
   /** Whether `room` may be read now: not a room that may be privileged while the role awaits its confirmation. */
   private mayRead(room: string): boolean { return !this.confirming || this.member(room); }
+  /** Whether the timeline of `room` may be read now. P11: while the role awaits its confirmation with the switch on, no
+   * timeline is read (it shows its loading state); read without the switch it would contradict the switch's banner. */
+  private mayReadTimeline(room: string): boolean { return this.mayRead(room) && !(this.confirming && this.switchOn); }
   /** The workspace shows something privileged: read with the switch, or a room that is no member room. */
   private holdsPrivileged(): boolean {
     if (this.epoch.othersDirect) return true;
@@ -596,9 +629,11 @@ export class Workspace {
     if (this.rooms.value !== null) this.rooms = { ...this.rooms, value: kept };
     for (const [room, data] of [...this.data.entries()]) {
       if (!this.member(room)) {
-        if (room === this.current) this.reset(room); else this.data.delete(room);
+        // The opened room of others waits for the confirmation in its loading state (P11).
+        if (room === this.current) { this.reset(room); this.data.get(room)!.timeline.loading = true; } else this.data.delete(room);
       } else if (withSwitch) {
-        this.data.set(room, { ...data, generation: ++this.generations, timeline: freshTimeline(), roster: { ...data.roster, loading: false } });
+        // P11: the timeline waits for the confirmation in its loading state.
+        this.data.set(room, { ...data, generation: ++this.generations, timeline: { ...freshTimeline(), loading: this.switchOn }, roster: { ...data.roster, loading: false } });
       } else { data.timeline.olderLoading = false; data.roster = { ...data.roster, loading: false }; }
     }
     this.cached = null;
@@ -730,7 +765,7 @@ export class Workspace {
         }
         // An opened member room that waited for the list (while the role awaits its confirmation) is read now.
         const opened = this.current === null ? undefined : this.data.get(this.current);
-        if (opened !== undefined && opened.access === "readable" && opened.timeline.cursor === null && !opened.timeline.loading && this.mayRead(opened.id)) this.loadRoom(opened.id);
+        if (opened !== undefined && opened.access === "readable" && opened.timeline.cursor === null && !opened.timeline.loading && this.mayReadTimeline(opened.id)) this.loadRoom(opened.id);
       } catch (error) {
         if (error instanceof Aborted || this.refusedPage(error)) return;
         this.rooms = { ...this.rooms, loading: false, error: this.failed(error) };
@@ -763,8 +798,10 @@ export class Workspace {
       if (error instanceof Aborted || !this.applies(epoch, data)) return null;
       if (error instanceof ApiFailure && error.code === FAILURE_CODE.notFound) { this.lose(data.id); return null; }
       if (error instanceof ApiFailure && error.code === FAILURE_CODE.forbidden && epoch.othersDirect) {
-        // The switch is no longer granted (a demotion, the service's setting): everything read with it goes.
+        // The switch is no longer granted (a demotion, the service's setting): everything read with it goes; the identity
+        // read that follows tells which (P10).
         this.switchOn = false;
+        this.switchRefusal = "awaiting";
         this.revise(true);
         this.deps.identify();
         this.changed();
@@ -819,7 +856,7 @@ export class Workspace {
     t.loading = t.cursor === null;
     t.error = null;
     if (t.cursor === null) t.target = this.target === null || room !== this.current ? null : { seq: this.target, found: false };
-    this.syncTimeline(room);
+    if (this.mayReadTimeline(room)) this.syncTimeline(room);
     this.readRoster(room);
   }
 
@@ -835,7 +872,7 @@ export class Workspace {
     const epoch = this.epoch;
     epoch.flights.run(`timeline:${room}`, async () => {
       const data = this.data.get(room);
-      if (data === undefined || data.access !== "readable" || !this.holds(epoch) || !this.mayRead(room)) return;
+      if (data === undefined || data.access !== "readable" || !this.holds(epoch) || !this.mayReadTimeline(room)) return;
       const t = data.timeline;
       try {
         if (t.cursor === null && !(await this.first(epoch, data))) return;
