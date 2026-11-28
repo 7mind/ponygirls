@@ -20,11 +20,12 @@ from pathlib import Path
 
 cases = json.loads(Path(sys.argv[1]).read_text())
 output = Path(sys.argv[2])
+bodies = Path(sys.argv[3])
 passed = []
 # How long one step may take before the check fails; a deadline, never a wait.
 DEADLINE = 10
 PING_INTERVAL = 30  # LiveTiming.Production: the server pings an open live socket every 30 s
-UNAVAILABLE = {'code': 'unavailable', 'message': 'service unavailable', 'reason': None}
+unavailable = []
 CSP = ("default-src 'self'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src 'self'; font-src 'self'; "
        "object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'")
 PAGE_HEADERS = [('Content-Security-Policy', CSP), ('X-Content-Type-Options', 'nosniff'), ('X-Frame-Options', 'DENY'),
@@ -157,7 +158,16 @@ class Backend:
                 self.answer(connection, path, '200 OK', [('Content-Length', str(len(body))), ('Content-Type', 'application/javascript'),
                             ('ETag', tag)] + PAGE_HEADERS + [('Cache-Control', 'public, max-age=31536000, immutable')], body)
             elif path == '/api/v1/live':
-                key = values(headers, 'Sec-WebSocket-Key')[0]
+                # As the server's handshake: HTTP/1.1, an upgrade to websocket, one key, exactly one version 13.
+                keys = values(headers, 'Sec-WebSocket-Key')
+                if (line.split(' ')[2] != 'HTTP/1.1' or values(headers, 'Sec-WebSocket-Version') != ['13'] or len(keys) != 1
+                        or [v.lower() for v in values(headers, 'Upgrade')] != ['websocket']
+                        or 'upgrade' not in [part.strip().lower() for v in values(headers, 'Connection') for part in v.split(',')]):
+                    body = b'{"code":"invalid","message":"invalid websocket handshake","reason":null}'
+                    self.answer(connection, path, '400 Bad Request', [('Content-Length', str(len(body))), ('Content-Type', 'application/json'),
+                                ('Cache-Control', 'no-store')], body)
+                    return
+                key = keys[0]
                 accept = base64.b64encode(hashlib.sha1((key + WEBSOCKET_GUID).encode()).digest()).decode()
                 self.answer(connection, path, '101 Switching Protocols',
                             [('Upgrade', 'websocket'), ('Connection', 'Upgrade'), ('Sec-WebSocket-Accept', accept)], b'')
@@ -175,9 +185,10 @@ class Backend:
                 self.answer(connection, path, '200 OK', [('Content-Length', str(len(body))), ('Content-Type', 'application/json'),
                             ('Cache-Control', 'no-store')], body)
             else:
+                # As the server answers a missing file (WebRootSuite asserts the same list): the Failure's headers, then the page's.
                 body = b'{"code":"not-found","message":"no such file","reason":null}'
-                self.answer(connection, path, '404 Not Found', [('Content-Length', str(len(body))), ('Content-Type', 'application/json')]
-                            + PAGE_HEADERS + [('Cache-Control', 'no-store')], body)
+                self.answer(connection, path, '404 Not Found', [('Content-Length', str(len(body))), ('Content-Type', 'application/json'),
+                            ('Cache-Control', 'no-store')] + PAGE_HEADERS, body)
 
 
 def request(port, method, target, headers, body=b''):
@@ -192,24 +203,57 @@ def request(port, method, target, headers, body=b''):
         return int(line.split(' ')[1]), received, data
 
 
-def section(config, port):
-    """The text of the server block that listens on `port`."""
-    for match in re.finditer(r'\n\s*server \{', config):
-        depth, end = 0, match.end() - 1
-        for index in range(end, len(config)):
-            depth += {'{': 1, '}': -1}.get(config[index], 0)
-            if depth == 0:
-                block = config[match.end():index]
-                if re.search(r'listen 127\.0\.0\.1:%d[; ]' % port, block):
-                    return block
-                break
-    raise AssertionError('no server block listens on %d' % port)
+def parse(text):
+    """nginx's configuration as a tree of (name, arguments, block or None); comments are not directives."""
+    tokens, index = [], 0
+    while index < len(text):
+        char = text[index]
+        if char.isspace():
+            index += 1
+        elif char == '#':
+            end = text.find('\n', index)
+            index = len(text) if end < 0 else end
+        elif char in '{};':
+            tokens.append(char)
+            index += 1
+        elif char in '"\'':
+            end = index + 1
+            while text[end] != char:
+                end += 2 if text[end] == '\\' else 1
+            tokens.append(text[index + 1:end])
+            index = end + 1
+        else:
+            end = index
+            while end < len(text) and not text[end].isspace() and text[end] not in '{};"\'':
+                end += 1
+            tokens.append(text[index:end])
+            index = end
+
+    def block(position):
+        items, words = [], []
+        while position < len(tokens):
+            token = tokens[position]
+            if token == ';':
+                items.append((words[0], words[1:], None))
+                words, position = [], position + 1
+            elif token == '{':
+                inner, position = block(position + 1)
+                items.append((words[0], words[1:], inner))
+                words = []
+            elif token == '}':
+                assert not words, words
+                return items, position + 1
+            else:
+                words.append(token)
+                position += 1
+        assert not words, words
+        return items, position
+    tree, _ = block(0)
+    return tree
 
 
-def location(block, prefix):
-    found = re.findall(r'location %s \{([^{}]*)\}' % re.escape(prefix), block)
-    assert len(found) == 1, (prefix, found)
-    return found[0]
+def named(items, name):
+    return [item for item in items if item[0] == name]
 
 
 def run(case):
@@ -232,19 +276,23 @@ def run(case):
             assert count > 0, old
         public, backend_port = ports[case['listenerPort']], ports[case['backendPort']]
         (root / 'nginx.conf').write_text(config)
-        block = section(config, public)
+        # The mode the case declares, against what the module rendered: a wrong default cannot turn a page case headless.
+        assert (case['renderedWebRoot'] is not None) == case['expectPage'], (case['expectPage'], case['renderedWebRoot'])
 
-        # The rendered timeouts of the live socket and the long poll: the backend's own setting, read in the location that
-        # proxies them, not shortened in the server block, the http block or by a buffering directive.
-        api = location(block, '/api/')
-        timeouts = re.findall(r'proxy_read_timeout (\d+)s;', api)
-        assert len(timeouts) == 1 and int(timeouts[0]) == case['readTimeoutSeconds'], timeouts
+        # The active timeouts of the live socket and the long poll (comments are no directives): the backend's own setting in
+        # the location that proxies them, and none in the server or http block that a location would inherit.
+        [http] = named(parse(config), 'http')
+        [server] = [item for item in named(http[2], 'server') if ['127.0.0.1:%d' % public] in [d[1] for d in named(item[2], 'listen')]]
+        [api] = [item for item in named(server[2], 'location') if item[1] == ['/api/']]
+        assert [d[1] for d in named(api[2], 'proxy_read_timeout')] == [['%ds' % case['readTimeoutSeconds']]], api
         assert case['readTimeoutSeconds'] > max(case['pullMaxWaitMs'] // 1000, case['pullMaxWaitMsBound'] // 1000, PING_INTERVAL)
-        outside = re.sub(r'location [^{]*\{[^{}]*\}', '', block) + config[:config.index('server {')]
-        for directive in ('proxy_read_timeout', 'proxy_send_timeout', 'send_timeout', 'proxy_buffering on'):
-            assert directive not in outside, directive
-        assert 'proxy_buffering off;' in api
-        passed.append(name + '-rendered-read-timeout-above-pull-and-ping')
+        for directive in ('proxy_read_timeout', 'proxy_send_timeout', 'send_timeout', 'proxy_buffering'):
+            assert named(server[2], directive) == [] and named(http[2], directive) == [], directive
+        assert [d[1] for d in named(api[2], 'proxy_buffering')] == [['off']], api
+        pages = [item for item in named(server[2], 'location') if item[1] == ['/']]
+        assert len(pages) == 1 and (named(pages[0][2], 'proxy_pass') != []) == case['expectPage'], pages
+        passed.append(name + '-declared-mode-is-rendered')
+        passed.append(name + '-active-read-timeout-above-pull-and-ping')
 
         log_path = root / 'nginx.log'
         log = log_path.open('wb')
@@ -292,7 +340,7 @@ def run(case):
             assert values(sent, 'Connection') == ['close'] and values(sent, 'Upgrade') == [], sent
             passed.append(name + '-forwarded-headers')
 
-            if case['webRoot']:
+            if case['expectPage']:
                 # The page: every header as the backend sent it, none dropped or doubled; nginx adds only its own.
                 for path in ['/', '/index.html', '/assets/index-CU165U6v.js', '/missing.js']:
                     status, received, body = request(public, 'GET', path, [('Host', own)])
@@ -355,13 +403,14 @@ def run(case):
             backend.stop()
             canary = secrets.token_hex(24)
             routes = [('POST', '/api/v1/post?private=' + canary), ('GET', '/api/v1/live?private=' + canary)]
-            if case['webRoot']:
+            if case['expectPage']:
                 routes.append(('GET', '/index.html?private=' + canary))
             for method, target in routes:
                 status, received, body = request(public, method, target, [('Host', own), ('Authorization', 'Bearer ' + canary),
                                                                           ('Content-Type', 'application/json')], b'{}' if method == 'POST' else b'')
                 assert status == 503, (target, status)
-                assert json.loads(body) == UNAVAILABLE, body
+                # Decoded with Blabber's generated Failure codec after this script (blabber-proxy.nix).
+                unavailable.append({'case': name, 'target': target.split('?')[0], 'body': json.loads(body)})
                 assert values(received, 'Retry-After') == ['5'] and values(received, 'Cache-Control') == ['no-store'], received
                 assert values(received, 'Content-Type') == ['application/json'], received
             passed.append(name + '-absent-backend-fixed-503-retry-after')
@@ -383,4 +432,5 @@ def run(case):
 
 for case in cases:
     run(case)
+bodies.write_text(json.dumps(unavailable, indent=2) + '\n')
 output.write_text(json.dumps({'tests': passed, 'cases': len(passed), 'failures': 0, 'errors': 0, 'skips': 0}, indent=2) + '\n')
