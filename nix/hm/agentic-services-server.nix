@@ -32,7 +32,30 @@ let
     then "${credentials}/${service}-accounts.key"
     else cfg.${service}.accounts.keyFile;
   provisionAccountsKey = service: stores.${service}.enable && cfg.${service}.accounts.enable && cfg.${service}.accounts.keyFile == null;
-  serviceUsers = lib.genAttrs [ "haystack" "manure" ] (service: {
+  blabber = cfg.blabber;
+  # Blabber's operator is a person without a token (design 4.10); agent exists only with an agent token file.
+  blabberUsers = {
+    operator = {
+      type = "human";
+      displayName = "";
+      inherit (blabber.operator) login enabled admin;
+      passwordHashFile = if blabber.operator.passwordHashFile == null
+        then "${credentials}/blabber-operator.pbkdf2"
+        else blabber.operator.passwordHashFile;
+      tokens = { };
+    };
+  } // lib.optionalAttrs (blabber.agentTokenFile != null) {
+    agent = {
+      type = "agent";
+      displayName = "";
+      enabled = true;
+      login = null;
+      passwordHashFile = null;
+      admin = false;
+      tokens.default.tokenHashFile = "${credentials}/blabber-agent.sha256";
+    };
+  } // blabber.users;
+  serviceUsers = { blabber = blabberUsers; } // lib.genAttrs [ "haystack" "manure" ] (service: {
     agent = {
       type = "agent";
       displayName = "";
@@ -118,6 +141,50 @@ let
     root_binding.mode = cfg.manure.rootBindingMode;
   } // indexingPolicy.render cfg.manure.indexing
     // accounts.renderAccounts accounts.accountsJsonKeys.snake cfg.manure.accounts (accountsKeyFile "manure"));
+  # Every member is required (null where absent) and no other is accepted.
+  blabberConfig = json.generate "agentic-services-blabber.json" {
+    listenHost = blabber.listenAddress;
+    listenPort = blabber.port;
+    inherit (blabber) maxConnections authReloadMs limits live presenceWindowMs retention retrieval;
+    database = builtins.removeAttrs blabber.database [ "readinessUnit" ];
+    auth = {
+      users = lib.mapAttrsToList (userId: user: {
+        id = userId;
+        inherit (user) type login passwordHashFile admin enabled;
+        displayName = if user.displayName == "" then userId else user.displayName;
+        tokens = lib.mapAttrsToList (tokenId: token: {
+          id = tokenId;
+          hashFile = token.tokenHashFile;
+        }) user.tokens;
+      }) blabberUsers;
+      inherit (blabber) reinstatedIds;
+      cookieSecure = !privateHttp;
+      allowedHosts = [ endpoints.hostname ] ++ blabber.legacyHosts ++ [ "localhost" "127.0.0.1" ];
+      allowedOrigins = blabberOrigins;
+      insecureHttpOrigins = lib.optional privateHttp endpoints.urls.blabber ++ blabber.insecureHttpOrigins;
+      accounts = {
+        enabled = blabber.accounts.enable;
+        keyFile = if blabber.accounts.enable then accountsKeyFile "blabber" else null;
+        signup = {
+          enabled = blabber.accounts.signup.enable;
+          inherit (blabber.accounts.signup) requireApproval maxUsers;
+        };
+        enrollment = {
+          enabled = blabber.accounts.enrollment.enable;
+          inherit (blabber.accounts.enrollment) ttlSeconds;
+        };
+        inherit (blabber.accounts) issuer reservedUsernames;
+      };
+    };
+    administrators.othersDirect = blabber.othersDirect;
+    indexing = lib.getAttrs (builtins.attrNames indexingPolicy.options) blabber.indexing;
+  };
+  blabberOrigins = [ endpoints.urls.blabber ] ++ blabber.legacyOrigins;
+  # Appended to the helper's arguments only while Blabber is enabled, so that a deployment without it renders as before.
+  blabberSetupArguments = lib.optionalString stores.blabber.enable (lib.concatMapStrings (argument: " " + argument) ([ "--blabber" ]
+    ++ lib.optional (blabber.agentTokenFile != null) "--blabber-agent-file ${lib.escapeShellArg blabber.agentTokenFile}"
+    ++ lib.optional (blabber.operator.passwordHashFile != null) "--blabber-operator-password-hash-file ${lib.escapeShellArg blabber.operator.passwordHashFile}"
+    ++ lib.optional (provisionAccountsKey "blabber") "--blabber-accounts-key"));
   setup = pkgs.writeShellScript "agentic-services-setup" ''
     set -euo pipefail
     umask 077
@@ -139,7 +206,7 @@ let
       ${lib.optionalString stores.manure.enable "--manure-agent-file ${lib.escapeShellArg cfg.manure.agentTokenFile}"} \
       ${lib.optionalString (stores.manure.enable && cfg.manure.operator.passwordHashFile != null) "--manure-operator-password-hash-file ${lib.escapeShellArg cfg.manure.operator.passwordHashFile}"} \
       ${lib.optionalString (provisionAccountsKey "haystack") "--haystack-accounts-key"} \
-      ${lib.optionalString (provisionAccountsKey "manure") "--manure-accounts-key"}
+      ${lib.optionalString (provisionAccountsKey "manure") "--manure-accounts-key"}${blabberSetupArguments}
     ${lib.optionalString hasPublishToken ''
       # Generate the nginx basic-auth file for static publishing from the runtime token.
       if [ -r ${lib.escapeShellArg cfg.static.publishTokenFile} ]; then
@@ -248,6 +315,23 @@ let
     location /mcp { proxy_pass http://${cfg.haystack.listenAddress}:${toString cfg.haystack.port}; ${proxyHeaders} proxy_read_timeout 300s; proxy_intercept_errors on; error_page 502 504 =503 @unavailable; }
     location @unavailable { default_type application/json; add_header Cache-Control no-store always; return 503 '${proxyFailure}'; }
   '';
+  # The server, not the proxy, answers too-large: its largest request (six escaped bytes per body byte, the
+  # recipients, the envelope) stays below this bound for every limit the options admit.
+  blabberMaxRequestBody = "8m";
+  # Above the longest pull (limits.pullMaxWaitMs, at most 50 s) and the live socket's 30 s ping interval.
+  blabberApiReadTimeoutSeconds = 90;
+  # blabber.api Failure; every 503 carries Retry-After (ruling R51).
+  blabberUnavailable = builtins.toJSON { code = "unavailable"; message = "service unavailable"; reason = null; };
+  blabberUnavailableRetrySeconds = 5;
+  blabberLocations = ''
+    # nginx's own error lines carry the request line; the backend logs sanitized lines only.
+    error_log /dev/null;
+    client_max_body_size ${blabberMaxRequestBody};
+    location /api/ { proxy_pass http://${blabber.listenAddress}:${toString blabber.port}; ${proxyHeaders} proxy_read_timeout ${toString blabberApiReadTimeoutSeconds}s; proxy_intercept_errors on; error_page 502 504 =503 @unavailable; }
+    # No web root yet: the dashboard joins this listener with its package.
+    location / { return 404; }
+    location @unavailable { default_type application/json; add_header Cache-Control no-store always; add_header Retry-After ${toString blabberUnavailableRetrySeconds} always; return 503 '${blabberUnavailable}'; }
+  '';
   manureLocations = ''
     # Suppress native request-line errors, which can contain capability URLs.
     error_log /dev/null;
@@ -270,7 +354,7 @@ let
       ${server "searxng" "location / { proxy_pass http://${cfg.searxng.listenAddress}:${toString cfg.searxng.port}; ${proxyHeaders} }"}
       ${server "crawl4ai" crawl4aiLocations}
       ${lib.optionalString stores.haystack.enable (server "haystack" haystackLocations)}
-      ${lib.optionalString stores.manure.enable (server "manure" manureLocations)}
+      ${lib.optionalString stores.manure.enable (server "manure" manureLocations)}${lib.optionalString stores.blabber.enable (server "blabber" blabberLocations)}
       ${cfg.proxy.extraServerConfig}
       ${lib.optionalString cfg.static.enable (
         server "static" ''
@@ -325,12 +409,12 @@ in
   imports = [
     ./service-postgres.nix (import ./agentic-services-server-options.nix { inherit inputs; }) ];
   config = lib.mkIf cfg.enable {
-    assertions = import ./agentic-services-server-assertions.nix { inherit cfg lib pkgs serviceUsers accountsKeyFile; };
+    assertions = import ./agentic-services-server-assertions.nix { inherit cfg lib pkgs serviceUsers accountsKeyFile blabberOrigins; };
     # Retain the actual renderer records for no-build configuration checks.
     lib.ponygirls.agenticServices = {
       proxyConfig = nginxConfig;
       inherit manureConfig haystackAuth haystackConfig searxSettings;
-    };
+    } // lib.optionalAttrs stores.blabber.enable { inherit blabberConfig; };
     fonts.fontconfig.enable = true;
     home.packages = [ pkgs.dejavu_fonts ];
     # Stable deployed unit IDs: external root helpers reload the proxy by name.
@@ -413,6 +497,19 @@ in
           Unit = { Description = "Agentic services native Manure (low-security path hosting)"; After = setupDeps ++ [ "${cfg.unitPrefix}-manure-migrate.service" ]; Requires = [ "${cfg.unitPrefix}-manure-migrate.service" ]; Wants = setupDeps; };
           # Preserve every base serve field; migration must still reject 143.
           Service = base.Service // { SuccessExitStatus = [ 143 ]; };
+        };
+    }
+    // lib.optionalAttrs stores.blabber.enable {
+      "${cfg.unitPrefix}-blabber-migrate" = {
+        Unit = { Description = "Blabber database-scoped migrations"; After = setupDeps ++ lib.optional (blabber.database.readinessUnit != null) blabber.database.readinessUnit; Requires = lib.optional (blabber.database.readinessUnit != null) blabber.database.readinessUnit; Wants = setupDeps; };
+        Service = { Type = "oneshot"; ExecStartPre = "${blabber.package}/bin/blabber-server check-config ${blabberConfig}"; ExecStart = "${blabber.package}/bin/blabber-server migrate ${blabberConfig}"; RemainAfterExit = true; UMask = "0077"; TimeoutStartSec = 180; };
+        Install.WantedBy = [ "default.target" ];
+      };
+      "${cfg.unitPrefix}-blabber" =
+        let base = unit "Agentic services native Blabber" (setupDeps ++ [ "${cfg.unitPrefix}-blabber-migrate.service" ])
+          "${blabber.package}/bin/blabber-server serve ${blabberConfig}";
+        in base // {
+          Unit = base.Unit // { Requires = [ "${cfg.unitPrefix}-blabber-migrate.service" ]; };
         };
     };
     systemd.user.timers = lib.optionalAttrs stores.haystack.enable {

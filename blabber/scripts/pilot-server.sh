@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
-# The pilot's server on one host: an owned PostgreSQL cluster, a configuration and user tokens in one state directory,
-# and the JVM build of blabber-server in the foreground. Run it inside the repository's backend shell:
+# A throwaway Blabber server on one host, for tests and trials (named after the pilot, which ran on it; deployment is
+# the Home Manager module, blabber/README.md "Deployment"): an owned PostgreSQL cluster, a configuration and user
+# tokens in one state directory, and the JVM build of blabber-server in the foreground. The real-server legs of the
+# contract suite and of the Pi extension start their instances with it. Run it inside the repository's backend shell:
 #   nix develop .#backend --command blabber/scripts/pilot-server.sh init ~/blabber-pilot
 set -euo pipefail
 tool=pilot-server.sh
