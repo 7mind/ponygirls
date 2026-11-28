@@ -32,16 +32,21 @@ final class LiveCommits private (state: Ref[IO, LiveCommits.State]) extends Comm
   /** Waits for announced rooms and takes all of them. */
   private[http] def take: IO[Map[String, Int]] = Deferred[IO, Unit].flatMap { wake =>
     state.modify { s =>
-      if (s.rooms.nonEmpty) (State(Map.empty, None, taken = true), IO.pure(s.rooms))
-      else (s.copy(waiting = Some(wake), taken = false), wake.get *> take)
+      if (s.rooms.nonEmpty) (State(Map.empty, None, taken = true, s.settling), IO.pure(s.rooms))
+      else (s.copy(waiting = Some(wake), taken = false, settling = Nil), s.settling.traverse_(_.complete(())) *> wake.get *> take)
     }.flatten
   }
-  /** Nothing waits to be offered to the sockets, and what was taken last has been offered. */
-  def settled: IO[Boolean] = state.get.map(s => s.rooms.isEmpty && !s.taken)
+  /** Completes once nothing waits to be offered to the sockets and what was taken last has been offered: at once, or
+    * when the hub next finds nothing to take. */
+  def whenSettled: IO[Unit] = Deferred[IO, Unit].flatMap { done =>
+    state.modify(s => if (s.settled) (s, IO.unit) else (s.copy(settling = done :: s.settling), done.get)).flatten
+  }
 }
 object LiveCommits {
-  private final case class State(rooms: Map[String, Int], waiting: Option[Deferred[IO, Unit]], taken: Boolean)
-  def create: IO[LiveCommits] = Ref.of[IO, State](State(Map.empty, None, taken = false)).map(new LiveCommits(_))
+  private final case class State(rooms: Map[String, Int], waiting: Option[Deferred[IO, Unit]], taken: Boolean, settling: List[Deferred[IO, Unit]]) {
+    def settled: Boolean = rooms.isEmpty && !taken
+  }
+  def create: IO[LiveCommits] = Ref.of[IO, State](State(Map.empty, None, taken = false, settling = Nil)).map(new LiveCommits(_))
 }
 
 /** The live sockets of this process (design 7.2; one replica). A commit is offered to the sockets that may be concerned
