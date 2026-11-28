@@ -53,8 +53,9 @@ are registered only for a profile that has it; they are not skipped, they do not
 
 Without `controlsTime` and `observesPulls`, the long-poll case asserts only what holds in either order of arrival:
 the message is returned once. A world over the real server declares what it can show; the in-memory worlds declare
-everything, and `rawHttp` for the bridge only. The bridge declares no `scriptedEmbedding` (it serves Lexical only, so that the refusal of a mode
-the capabilities do not list has a world). The real server's world (`tests/real-server.acceptance.ts`) declares
+everything, and `rawHttp` for the bridge only. `memoryProfile` declares no `scriptedEmbedding`, so that the service the dashboard's cases
+open with it serves Lexical only, as without an embedding endpoint; the in-memory leg (`tests/memory.test.ts`) adds it,
+the bridge does not (the refusal of a mode the capabilities do not list keeps a world). The real server's world (`tests/real-server.acceptance.ts`) declares
 `rawHttp`, `searchBuilt`, `scriptedEmbedding`, `liveSocket`, `browsers` and `settlesLive`: its people sign in with their passwords on the
 account plane (`POST /api/account/v1/login`), as a browser does, each world from a client address of its own
 (`X-Forwarded-For` from the loopback, which the server trusts as its reverse proxy, so that the per-address limit of
