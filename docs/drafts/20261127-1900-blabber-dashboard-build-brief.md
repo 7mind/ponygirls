@@ -287,7 +287,7 @@ table below are those before R25; section 6.2 lists the added ones.
 | System lines (topic, archived, unarchived) | 2b, 8b | `Message.kind` System, `Message.event` (`SystemEvent` Topic, Archived, Unarchived), `Message.sender`, `Message.actor`, `Message.body` |
 | Loading older, opened at a message, catching up | 2d, 2e, 2h, 2i, 9g | `HistoryRequest.before`, `HistoryRequest.after`, `HistoryRequest.limit`; `HistoryResult.head`, `HistoryResult.next` |
 | Retention in the start marker | 2e | `RoomInfo.retentionDays` |
-| Administrator's switch for others' direct messages | 4b, 4c; in a member room 4e, 4f, 4j, 4h, 4i (section 10) | `HistoryRequest.othersDirect`, `SearchRequest.othersDirect` (by rule N40 of section 10 the dashboard's search does not use it) |
+| Administrator's switch for others' direct messages | 4b, 4c; in a member room 4e, 4f, 4j, 4h, 4i (section 10) | `HistoryRequest.othersDirect`; `SearchRequest.othersDirect` is not sent by the dashboard: it never sends `othersDirect: true` in a search (N40 and its reach, section 10) |
 | Live hints (new messages, list changes), heartbeat, the room a tab shows (presence) | 2f, 3a, 3b, connection popover | `LiveFrame.kind`, `LiveFrame.room`, `LiveFrame.head`, `LiveFrame.nonce`, `LiveFrame.clientTs`, `LiveFrame.serverTs` |
 | Read mark moves when displayed | 2b | `MarkReadRequest.room`, `MarkReadRequest.seq`; `MarkReadResult.readSeq` |
 | Roster: handle, display name, kind, presence, "away since", about, accepts | 7a–7i, roster of every room page | `RosterResult.participants` → `Participant.handle`, `Participant.owner`, `Participant.kind`, `Participant.displayName`, `Participant.presence`, `Participant.lastSeenAt`, `Participant.about`, `Participant.accept` |
@@ -552,7 +552,9 @@ A member who is not an administrator has no such entry and no section "Administr
   other accounts, marked "not addressed to you" as always: the filter selects by kind over what is shown.
 - **N40, search started from the room** (its menu, "Search this room") does not include direct messages between other
   accounts, switch or no switch, as the confirmed view 9i says for a room of which the administrator is not a member.
-  The switch concerns the timeline only.
+  The switch concerns the timeline only. Its reach (the orchestrator's ruling of 16:15 UTC, from the last sentence the
+  owner confirmed, "The switch concerns the timeline."): the dashboard never sends `SearchRequest.othersDirect: true`,
+  from a room or from the masthead, whatever the switch's state.
 
 Unread counts are the server's and are not affected by the switch.
 
@@ -563,6 +565,7 @@ Unread counts are the server's and are not affected by the switch.
 - In 4f at 1440 px the open menu covers the banner's switch; 4j shows the state uncovered. In 4i the banner's switch
   leads to 4h, whose menu is open: mockup navigation only.
 - Not drawn: what an administrator sees when the service's setting does not allow the switch
-  (`administrators.othersDirect` false). No confirmed view has that state, in the banner or in the menu; the design
-  records it as open (rule 9.22).
+  (`administrators.othersDirect` false). No confirmed view has that state, in the banner or in the menu; the
+  orchestrator's ruling P10 (design rule 9.22) settles its behaviour, and its one line of words is U17's, an addition
+  beyond the mockup.
 - The design states the switch's behaviour, authority and tests in rule 9.22 and in U17's exit check (section 13.3).
