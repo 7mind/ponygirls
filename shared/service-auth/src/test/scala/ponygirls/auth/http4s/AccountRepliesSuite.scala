@@ -1,0 +1,72 @@
+package ponygirls.auth.http4s
+
+import cats.effect.IO
+import cats.effect.unsafe.IORuntime
+import io.circe.Json
+import java.nio.charset.StandardCharsets
+import java.nio.file.Files
+import java.util.concurrent.atomic.AtomicInteger
+import org.http4s.{Header, Headers, Method, Request, Response, Status, Uri}
+import org.typelevel.ci.CIString
+import ponygirls.auth.*
+import ponygirls.auth.boundary.*
+import scala.concurrent.duration.*
+import scala.jdk.CollectionConverters.*
+
+/** BA: the reply writer, and the account plane's own, end what a service keeps open for a session only when the reply
+  * replaced that session — the consumer's `endSession` is not even called to build its effect for a reply that keeps the
+  * cookie. In-memory store,
+  * synthetic credentials, a fixed clock and timers that never fire. */
+final class AccountRepliesSuite extends munit.FunSuite {
+  private given IORuntime = FrozenTime.runtime
+  private val Host = "svc.test:8443"
+  private val Origin = "https://svc.test:8443"
+  private val Password = "synthetic-replies-password-not-a-secret"
+  private val Cookies = SessionCookies("__Host-svc", "svc-dev", CookieValue.Trimmed)
+  private val directory = Files.createTempDirectory("account-replies-")
+  override def afterAll(): Unit = {
+    val paths = Files.walk(directory)
+    try paths.iterator.asScala.toVector.sortBy(_.getNameCount).reverse.foreach(Files.deleteIfExists(_)) finally paths.close()
+  }
+  private def respond(status: Status, body: Json): Response[IO] = Response[IO](status).withEntity(body.noSpaces)
+  private def reply(cookie: CookieEffect): AccountReply = AccountReply(200, Json.obj(), cookie, None, Vector.empty)
+
+  test("a reply that keeps the cookie does not build the session-ending effect; one that sets a cookie runs it once") {
+    val built = new AtomicInteger
+    def replaced: IO[Unit] = { built.incrementAndGet(); IO.unit }
+    val kept = AccountReplies.write(reply(CookieEffect.Keep), respond, _ => IO.unit, secret => Header.Raw(CIString("Set-Cookie"), secret), replaced)
+      .unsafeRunSync()
+    assertEquals((kept.status, built.get), (Status.Ok, 0))
+    val set = AccountReplies.write(reply(CookieEffect.Set("new")), respond, _ => IO.unit, secret => Header.Raw(CIString("Set-Cookie"), secret), replaced)
+      .unsafeRunSync()
+    assertEquals((set.headers.get(CIString("Set-Cookie")).map(_.head.value), built.get), (Some("new"), 1))
+  }
+
+  test("the account plane does not call endSession for a dispatched reply that keeps the presented cookie") {
+    val passwordFile = directory.resolve("password")
+    Files.writeString(passwordFile, ponygirls.auth.Password.hash(Password.toCharArray), StandardCharsets.UTF_8)
+    val declared = DeclaredUsers.load(Vector(DeclaredUserConfig("alice", "human", "Alice", Vector.empty, Some("alice"), Some(passwordFile.toString), true, false)),
+      DeclaredIdRules.Haystack, DigestRead.Snapshot, DigestReader.Stream).fold(r => fail(s"refused: $r"), identity)
+    val snapshot = PlaneSnapshot(declared.users, declared.directory, None, declared.tokens)
+    val policy = OriginPolicy.load(Vector("svc.test"), Vector(Origin), Vector.empty, cookieSecure = true).fold(r => fail(s"refused: $r"), identity)
+    val (runtime, release) = ImperativeRuntime.resource(FrozenTime.clock, PasswordHasher.Pbkdf2).allocated.unsafeRunSync()
+    try {
+      val service = new DeclarativeAccountService[PlaneSnapshot](new MemoryAccountStorage(FrozenTime.clock), () => snapshot, runtime, IndexingService.Haystack,
+        IndexingPolicy(defaultEnabled = true, allowOptIn = true, allowOptOut = true), BearerSecretPasswords.Accepted, DeclaredInstallation.Reconciled,
+        AccountLifecycle.Unobserved)
+      val called = new AtomicInteger
+      val plane = new AccountPlane[PlaneSnapshot](service, AccountPlaneSettings[PlaneSnapshot](
+        current = () => snapshot, origins = _ => policy, cookies = Cookies, cookieOrder = SecureAttribute.Last, respond = respond,
+        failureCode = _ => "unavailable", status = _ => Status.ServiceUnavailable, audit = _ => IO.unit,
+        endSession = _ => { called.incrementAndGet(); throw new IllegalStateException("endSession called for a kept session") },
+        clientAddress = _ => "client-a", admitted = _ => (), delivered = (response, _) => response, bodyTimeout = 30.seconds,
+        retryAfterOn503 = true, loginAdmission = LoginAdmission.Unguarded))
+      service.install(snapshot).unsafeRunSync()
+      val secret = service.login("alice", Password, None).unsafeRunSync().session.secret
+      val request = Request[IO](Method.GET, Uri.unsafeFromString("/api/account/v1/indexing"))
+        .withHeaders(Headers(Header.Raw(CIString("Host"), Host), Header.Raw(CIString("Origin"), Origin), Header.Raw(CIString("Cookie"), "__Host-svc=" + secret)))
+      val response = plane.routes.lift(request).getOrElse(fail("not an account route")).unsafeRunSync()
+      assertEquals((response.status, called.get), (Status.Ok, 0))
+    } finally release.unsafeRunSync()
+  }
+}
