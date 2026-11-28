@@ -68,9 +68,12 @@ final class PostgresIndexingPreferenceSuite extends ChatSuite {
     values.zipWithIndex.foreach((value, i) => statement.setString(i + 1, value))
     Using.resource(statement.executeQuery()) { result => val out = Vector.newBuilder[A]; while (result.next()) out += read(result); out.result() }
   }
-  /** What `caller` gets for the query in every mode: the bodies found, the total and the pending count. */
-  private def answers(world: World, caller: Caller, query: String, room: Option[String] = None, othersDirect: Boolean = false): IO[Vector[(Set[String], Long, Long)]] =
-    Modes.traverse(mode => world.find(caller, query, mode, room = room, othersDirect = othersDirect).map(page => (page.hits.map(_.message.body).toSet, page.total, page.pending)))
+  /** What `caller` gets for the query in every mode: the sequences found, the total and the pending count (no assertion
+    * shows a message's text). */
+  private def answers(world: World, caller: Caller, query: String, room: Option[String] = None, othersDirect: Boolean = false): IO[Vector[(Set[Int], Long, Long)]] =
+    Modes.traverse(mode => world.find(caller, query, mode, room = room, othersDirect = othersDirect).map(page => (page.hits.map(_.message.seq).toSet, page.total, page.pending)))
+  /** The texts the endpoint received, compared without printing them. */
+  private def sentExactly(e: Embedded, expected: Set[String], what: String): Unit = assert(e.embedding.sent.toSet == expected, what)
 
   /** Alice and Carol in the room; Bob posts two room messages and one to Carol; Carol one room message. */
   private def scene(e: Embedded): IO[Unit] = for {
@@ -93,12 +96,14 @@ final class PostgresIndexingPreferenceSuite extends ChatSuite {
       _ <- e.choose("bob", IndexingChoice.Disable)
       paused <- held(e.database)
       _ = assertEquals(paused, before)
-      _ = assert(before("pony_retrieval_accepted") > 0 && before("pony_retrieval_chunks") > 0, before)
+      _ = assert(before("pony_retrieval_accepted") > 0 && before("pony_retrieval_chunks") > 0, "accepted vectors and chunks exist")
       _ <- e.choose("bob", IndexingChoice.Enable)
       again <- e.drain
-      _ = assertEquals((again, e.embedding.sent), (0, sent))
+      _ = assertEquals(again, 0)
+      _ = assert(e.embedding.sent == sent, "nothing sent again")
       found <- answers(e.world, Alice, "kestrel")
-      _ = assertEquals(found.map(_._1), Vector.fill(3)(Set("kestrel harbour plan", "kestrel survey notes", "kestrel from carol")))
+      // Bob's two room messages (1, 2) and Carol's (4); Bob's direct message to Carol (3) is not Alice's.
+      _ = assertEquals(found.map(_._1), Vector.fill(3)(Set(1, 2, 4)))
     } yield ()
   }
 
@@ -112,13 +117,13 @@ final class PostgresIndexingPreferenceSuite extends ChatSuite {
       _ = assertEquals(before.map(a => (a._2, a._3)), Vector((4L, 0L), (3L, 1L), (3L, 1L)))
       _ <- e.choose("bob", IndexingChoice.Disable)
       alice <- answers(e.world, Alice, "kestrel")
-      _ = assertEquals(alice, Vector((Set("kestrel from carol"), 1L, 0L), (Set("kestrel from carol"), 1L, 0L), (Set("kestrel from carol"), 1L, 0L)))
+      _ = assertEquals(alice, Vector.fill(3)((Set(4), 1L, 0L)))
       carol <- answers(e.world, CarolPerson, "kestrel")
-      _ = assertEquals(carol.map(a => (a._1, a._2, a._3)).distinct, Vector((Set("kestrel from carol"), 1L, 0L)))
+      _ = assertEquals(carol.distinct, Vector((Set(4), 1L, 0L)))
       root <- answers(e.world, Root, "kestrel", room = Some(MainRoom), othersDirect = true)
-      _ = assertEquals(root.map(a => (a._1, a._2, a._3)).distinct, Vector((Set("kestrel from carol"), 1L, 0L)))
+      _ = assertEquals(root.distinct, Vector((Set(4), 1L, 0L)))
       bySender <- e.world.find(Root, "kestrel", room = Some(MainRoom), sender = Some("bob"), othersDirect = true)
-      _ = assertEquals((bySender.hits, bySender.total), (Vector.empty, 0L))
+      _ = assertEquals((bySender.hits.size, bySender.total), (0, 0L))
       shown <- e.world.history(Alice)
       _ = assertEquals(shown.count(_.actor == "bob"), 3)
       // A message the paused account posts now is not found either, and becomes findable with the resume.
@@ -136,15 +141,17 @@ final class PostgresIndexingPreferenceSuite extends ChatSuite {
       _ <- scene(e)
       _ <- e.choose("bob", IndexingChoice.Disable)
       worked <- e.drain
-      _ = assertEquals(e.embedding.sent.toSet, Set("kestrel from carol"))
+      _ = sentExactly(e, Set("kestrel from carol"), "only Carol's message was sent")
       _ = assertEquals(worked, 1)
       _ <- e.world.post(Bob, "pi:b1", "kestrel posted while paused")
       none <- e.drain
-      _ = assertEquals((none, e.embedding.sent.toSet), (0, Set("kestrel from carol")))
+      _ = assertEquals(none, 0)
+      _ = sentExactly(e, Set("kestrel from carol"), "nothing of a paused account was sent")
       _ <- e.choose("bob", IndexingChoice.Enable)
       resumed <- e.drain
       _ = assertEquals(resumed, 4)
-      _ = assertEquals(e.embedding.sent.toSet, Set("kestrel from carol", "kestrel harbour plan", "kestrel survey notes", "kestrel for carol only", "kestrel posted while paused"))
+      _ = sentExactly(e, Set("kestrel from carol", "kestrel harbour plan", "kestrel survey notes", "kestrel for carol only", "kestrel posted while paused"),
+        "after the resume Bob's messages were sent, each once")
     } yield ()
   }
 
@@ -169,7 +176,7 @@ final class PostgresIndexingPreferenceSuite extends ChatSuite {
         gate <- transport.hold
         first <- e.worker.once.start
         arrived <- transport.arrival
-        _ = assertEquals(arrived, List(ScriptedTransport.DocumentPrefix + "kestrel from carol"))
+        _ = assert(arrived == List(ScriptedTransport.DocumentPrefix + "kestrel from carol"), "Carol's request reached the transport")
         secondWorker = SearchIndex.worker(index, e.database, documents, BatchSize, 120, 500.millis, e.world.time.now, _ => IO.unit)
         waiting <- secondWorker.once.attempt.start
         _ <- second.get
@@ -177,7 +184,7 @@ final class PostgresIndexingPreferenceSuite extends ChatSuite {
         _ <- transport.release(gate)
         _ <- first.joinWithNever
         _ <- waiting.joinWithNever
-        _ = assertEquals(transport.received.asScala.toVector, Vector(ScriptedTransport.DocumentPrefix + "kestrel from carol"))
+        _ = assert(transport.received.asScala.toVector == Vector(ScriptedTransport.DocumentPrefix + "kestrel from carol"), "Bob's queued request was not sent")
         // Bob resumes: his message is sent now, once.
         _ <- e.choose("bob", IndexingChoice.Enable)
         _ <- e.drain
@@ -236,8 +243,9 @@ final class PostgresIndexingPreferenceSuite extends ChatSuite {
       present <- world(hidden = true, paused = false)
       paused <- world(hidden = true, paused = true)
       // Sequences differ by one where the hidden message took a number; the comparison is of what Alice can tell apart.
+      // What Alice can tell apart, compared without printing a text: the texts' hashes in order, the total, the pending count.
       strip = (answers: Vector[Either[(FaultCode, String), (Vector[(Int, String)], Long, Long)]]) =>
-        answers.map(_.map((hits, total, pending) => (hits.map(_._2), total, pending)))
+        answers.map(_.map((hits, total, pending) => (hits.map(_._2.hashCode), total, pending)))
       _ = assertEquals(strip(present), strip(without))
       _ = assertEquals(strip(paused), strip(without))
     } yield ())

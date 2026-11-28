@@ -20,15 +20,15 @@ object Fixtures {
   val Start: Instant = Instant.parse("2026-11-26T18:40:00Z")
   /** Bearer callers: the agent sessions of four accounts. `RootToken` belongs to an administrator's account and is no
     * administrator. */
-  val Alice: Caller = Caller("alice", AccountType.Human, "Alice", CredentialKind.Bearer, "laptop", accountAdministrator = false)
-  val Bob: Caller = Caller("bob", AccountType.Agent, "Bob", CredentialKind.Bearer, "t1", accountAdministrator = false)
-  val Carol: Caller = Caller("carol", AccountType.Agent, "Carol", CredentialKind.Bearer, "t1", accountAdministrator = false)
-  val RootToken: Caller = Caller("root", AccountType.Human, "Root", CredentialKind.Bearer, "t1", accountAdministrator = true)
+  val Alice: Caller = Caller("alice", AccountType.Human, "Alice", CredentialKind.Bearer, "laptop", accountAdministrator = false, CallerCheck.Admitted)
+  val Bob: Caller = Caller("bob", AccountType.Agent, "Bob", CredentialKind.Bearer, "t1", accountAdministrator = false, CallerCheck.Admitted)
+  val Carol: Caller = Caller("carol", AccountType.Agent, "Carol", CredentialKind.Bearer, "t1", accountAdministrator = false, CallerCheck.Admitted)
+  val RootToken: Caller = Caller("root", AccountType.Human, "Root", CredentialKind.Bearer, "t1", accountAdministrator = true, CallerCheck.Admitted)
   /** Browser-session callers: the people of those accounts. `Root` is an administrator. */
-  val AlicePerson: Caller = Caller("alice", AccountType.Human, "Alice Liddell", CredentialKind.BrowserSession, "session-a", accountAdministrator = false)
-  val BobPerson: Caller = Caller("bob", AccountType.Human, "Bob", CredentialKind.BrowserSession, "session-b", accountAdministrator = false)
-  val CarolPerson: Caller = Caller("carol", AccountType.Human, "Carol", CredentialKind.BrowserSession, "session-c", accountAdministrator = false)
-  val Root: Caller = Caller("root", AccountType.Human, "Root", CredentialKind.BrowserSession, "session-r", accountAdministrator = true)
+  val AlicePerson: Caller = Caller("alice", AccountType.Human, "Alice Liddell", CredentialKind.BrowserSession, "session-a", accountAdministrator = false, CallerCheck.Admitted)
+  val BobPerson: Caller = Caller("bob", AccountType.Human, "Bob", CredentialKind.BrowserSession, "session-b", accountAdministrator = false, CallerCheck.Admitted)
+  val CarolPerson: Caller = Caller("carol", AccountType.Human, "Carol", CredentialKind.BrowserSession, "session-c", accountAdministrator = false, CallerCheck.Admitted)
+  val Root: Caller = Caller("root", AccountType.Human, "Root", CredentialKind.BrowserSession, "session-r", accountAdministrator = true, CallerCheck.Admitted)
   /** The values of `blabber/docs/config.example.json`; a test of one limit lowers that limit. */
   val limits: Limits = Limits(8192, 16, 64, 20, 60.seconds, 25.seconds, 50, 100)
   /** The values of `live` in `blabber/docs/config.example.json`. */
@@ -70,7 +70,7 @@ final class World(val store: ObservedStore, val time: ManualTime, val signals: R
     service.post(caller, Post(room, session, to, body, replyTo, requestId))
   def pull(caller: Caller, session: String, after: Int, limit: Int = limits.pullMaxLimit, waitMs: Int = 0, activity: Activity = Activity.Idle,
     room: String = MainRoom): IO[Pulled] =
-    service.pull(caller, Pull(room, session, after, limit, waitMs, activity), IO.unit)
+    service.pull(caller, Pull(room, session, after, limit, waitMs, activity))
   def read(caller: Caller, before: Option[Int] = None, after: Option[Int] = None, limit: Int = limits.historyMaxLimit, room: String = MainRoom,
     othersDirect: Boolean = false): IO[HistoryResult] =
     service.history(caller, History(room, before, after, limit, othersDirect))
@@ -90,8 +90,8 @@ final class World(val store: ObservedStore, val time: ManualTime, val signals: R
   def detachHandle(caller: Caller, handle: String, room: String = MainRoom): IO[Unit] = service.detach(caller, Detach(room, None, Some(handle)))
   def find(caller: Caller, query: String, mode: RetrievalMode = RetrievalMode.Lexical, room: Option[String] = None, direct: Option[Boolean] = None,
     sender: Option[String] = None, includeArchived: Boolean = false, othersDirect: Boolean = false, offset: Int = 0,
-    limit: Int = SearchService.MaxLimit, standing: Option[IO[Caller]] = None): IO[SearchPage] =
-    search.search(caller, Search(query, mode, room, direct, sender, includeArchived, othersDirect, offset, limit), standing.getOrElse(IO.pure(caller)))
+    limit: Int = SearchService.MaxLimit): IO[SearchPage] =
+    search.search(caller, Search(query, mode, room, direct, sender, includeArchived, othersDirect, offset, limit))
   def participant(caller: Caller, handle: String, room: String = MainRoom): IO[ParticipantView] =
     service.roster(caller, room).map(_.participants.find(_.participant.handle.text == handle).getOrElse(throw new AssertionError("no participant " + handle)))
 }

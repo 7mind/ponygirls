@@ -119,6 +119,9 @@ object SearchSource {
   * sequence other than the room head plus one, a second message of one sender and request id, a message whose columns
   * do not match its kind) by throwing. */
 trait ChatTransaction {
+  /** The transaction's connection, through which the account system's tables are read in this transaction (the caller's
+    * check, [[blabber.domain.CallerCheck]]); none for a store without one (the in-memory store). */
+  def connection: Option[java.sql.Connection]
   def room(id: String): Option[Room]
   /** The room, locked against every other `lockRoom` and `lockOrCreateRoom` of it until the transaction ends. */
   def lockRoom(id: String): Option[Room]

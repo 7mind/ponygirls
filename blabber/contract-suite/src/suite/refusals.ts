@@ -33,6 +33,27 @@ async function fill(world: ContractWorld, room: string, limit: number): Promise<
 }
 
 export function refusalCases(scenario: Scenario): void {
+  scenario("history judges the room first: an absent and an unreadable room with the same invalid page fields are the same not-found; a readable one answers the fields", [], async (world, room) => {
+    await world.token("first").attach(attachRequest(room, sessionKey(), "worker", Accept.Room, undefined), never);
+    const own = unique("room");
+    await world.token("second").attach(attachRequest(own, sessionKey(), "reviewer", Accept.Room, undefined), never);
+    const reader = world.token("second");
+    const pages: Array<[number, number | undefined, number | undefined, boolean]> = [[0, undefined, undefined, false], [100_000, undefined, undefined, false],
+      [10, 1, 1, false], [10, 0, undefined, false], [10, undefined, undefined, true]];
+    const answers = async (id: string): Promise<unknown[][]> => {
+      const answered = [];
+      for (const [limit, before, after, othersDirect] of pages) {
+        const failure = await refused(reader.history(new HistoryRequest(id, before, after, limit, othersDirect), never));
+        answered.push([failure.code, failure.status, failure.reason, failure.detail]);
+      }
+      return answered;
+    };
+    const absent = await answers(unique("room"));
+    assert.deepEqual(await answers(room), absent, "an unreadable room answers as an absent one");
+    assert.deepEqual(absent.map((answer) => answer[0]), Array<string>(pages.length).fill(FAILURE_CODE.notFound));
+    assert.deepEqual((await answers(own)).map((answer) => answer[0]), [...Array<string>(4).fill(FAILURE_CODE.invalid), FAILURE_CODE.forbidden]);
+  });
+
   scenario("attach: a nick held by another session of the account is refused before a full room (R35)", [], async (world, room, profile) => {
     await fill(world, room, profile.limits.participantsPerRoom);
     const first = world.token("first");

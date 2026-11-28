@@ -187,13 +187,14 @@ export function liveCases(scenario: Scenario): void {
     }
   });
 
-  scenario("live: from the service's own origin, the Authorization header decides the credential: a bearer token in any case is refused, two headers or an unknown token are no credential (4401), and a bearer token beside a session cookie is refused",
+  scenario("live: from the service's own origin, the Authorization header decides the credential: a bearer token in any case is refused (R49); two headers, an unknown token and a bearer token beside a session cookie are no credential (4401, R50)",
     ["live", "wire", "browsers"], async (world) => {
       const wire = wireOf(world);
       const own: Array<[string, string]> = [["Origin", wire.origin], ...upgradeHeaders(websocketKey())];
       const { cookie } = await wire.session("first");
       assertRefused(await upgrade(wire, [["Authorization", `bearer ${wire.token("first")}`], ...own]), FAILURE_CODE.forbidden, "a lower-case scheme");
-      assertRefused(await upgrade(wire, [["Authorization", `Bearer ${wire.token("first")}`], ["Cookie", cookie], ...own]), FAILURE_CODE.forbidden, "a token beside a session");
+      const beside = await switched(await upgrade(wire, [["Authorization", `Bearer ${wire.token("first")}`], ["Cookie", cookie], ...own]), "a valid token beside a session");
+      await closesWith(beside, LIVE_CLOSE.signedOut);
       const twice = await switched(await upgrade(wire, [["Authorization", `Bearer ${wire.token("first")}`], ["Authorization", `Bearer ${wire.token("second")}`], ...own]), "two Authorization headers");
       await closesWith(twice, LIVE_CLOSE.signedOut);
       const unknown = await switched(await upgrade(wire, [["Authorization", `Bearer ${"A".repeat(43)}`], ["Cookie", cookie], ...own]), "an unknown token beside a session");
@@ -273,7 +274,7 @@ export function liveCases(scenario: Scenario): void {
       assert.ok(hints.every((hint) => hint.head! <= read.head), "no head beyond the room's");
     });
 
-  scenario("live: a socket of an account that may not read a room gets nothing of its commits", ["live", "browsers", "pulls"], async (world, room) => {
+  scenario("live: a socket of an account that may not read a room gets nothing of its commits", ["live", "browsers", "settles"], async (world, room) => {
     const { browser } = await browserOf(world, "third");
     const socket = await browser.live();
     const alice = await agent(world, "first", room, "worker");
@@ -293,7 +294,7 @@ export function liveCases(scenario: Scenario): void {
     await until(socket, (frame) => frame.kind === LIVE_KIND.rooms, "rooms after the join");
   });
 
-  scenario("live: leaving, being removed and the room's archive keep the account a member, and its hints go on (R32)", ["live", "browsers", "pulls"], async (world, room) => {
+  scenario("live: leaving, being removed and the room's archive keep the account a member, and its hints go on (R32)", ["live", "browsers", "settles"], async (world, room) => {
     const { browser, person } = await browserOf(world, "first");
     await join(person, room, "reading");
     const socket = await browser.live();
@@ -434,7 +435,7 @@ export function liveCases(scenario: Scenario): void {
     });
 
   scenario("live: the end of the transport without a close frame ends the socket at once: its report ends while another socket's stands, and its place is free",
-    ["live", "browsers", "pulls"], async (world, room, profile) => {
+    ["live", "browsers", "settles"], async (world, room, profile) => {
       const { browser, person } = await browserOf(world, "first");
       await join(person, room, "reading");
       const sockets: LiveClient[] = [];
@@ -458,7 +459,7 @@ export function liveCases(scenario: Scenario): void {
       const alice = await agent(world, "first", room, "worker");
       const bob = await agent(world, "second", room, "reviewer");
       const carol = await agent(world, "third", room, "observer");
-      const live = profile.liveSocket && profile.browsers && profile.observesPulls ? await browserOf(world, "third") : undefined;
+      const live = profile.liveSocket && profile.browsers && (profile.observesPulls || profile.settlesLive === true) ? await browserOf(world, "third") : undefined;
       const socket = live === undefined ? undefined : await live.browser.live();
       if (live !== undefined && socket !== undefined) {
         await join(live.person, room, "reading");
@@ -534,7 +535,7 @@ export function liveCases(scenario: Scenario): void {
   });
 
   scenario("live: the end of a socket ends its report, however it ends: the client's close, an invalid frame, a fragment, a frame that is not text, the end of the session",
-    ["live", "browsers", "pulls"], async (world, room) => {
+    ["live", "browsers", "settles"], async (world, room) => {
       const viewer = await browserOf(world, "first");
       await join(viewer.person, room, "reading");
       const ending = async (what: string, end: (socket: LiveClient, browser: ContractBrowser) => Promise<void>, code: number): Promise<void> => {

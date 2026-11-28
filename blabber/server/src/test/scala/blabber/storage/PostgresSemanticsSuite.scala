@@ -227,10 +227,11 @@ final class PostgresSemanticsSuite extends ChatSuite {
         assert(Set(whole, Vector.empty).contains(pulled.messages.map(m => m.body -> m.to.map(_.handle))), pulled.toString)
         assertEquals((pulled.omitted, pulled.next), (0, 2))
       }
-      // Retention ran inside every statement boundary there is: a history read is one statement, a pull three, and
-      // the pull saw both outcomes.
-      _ = assertEquals((histories.map(_._2), pulls.map(_._2)), (List(true, false, false, false, false), List(true, true, true, false, false)))
-      _ = assertEquals((histories.map(_._1.size).toSet, pulls.map(_._1.messages.size)), (Set(2), List(0, 0, 2, 2, 2)))
+      // Retention ran inside every statement boundary there is: a history read is two statements (the room's readability,
+      // then the read, which decides membership again with what it returns), a pull three, and each saw both outcomes.
+      _ = assertEquals((histories.map(_._2), pulls.map(_._2)), (List(true, true, false, false, false), List(true, true, true, false, false)))
+      // The history read after its readability statement sees the room after retention: both outcomes, each whole.
+      _ = assertEquals((histories.map(_._1.size), pulls.map(_._1.messages.size)), (List(0, 2, 2, 2, 2), List(0, 0, 2, 2, 2)))
     } yield ()
   }
 
@@ -299,7 +300,8 @@ final class PostgresSemanticsSuite extends ChatSuite {
       _ = rosters.foreach { case (result, _) =>
         assert(notFound(result) || result.map(r => (r.room.lastSeq, r.participants.map(_.participant.handle.text))) == Right((1, Vector("alice/api", "bob/reviewer"))), result.toString)
       }
-      _ = assertEquals((histories.map(_._2), rosters.map(_._2)), (List(true, false, false), List(true, false, false)))
+      // A history read is two statements (readability, then the read that decides membership again), a roster one.
+      _ = assertEquals((histories.map(_._2), rosters.map(_._2)), (List(true, true, false), List(true, false, false)))
       // Afterwards Bob's account is no member: both reads are refused as for a room that does not exist.
       refused <- List(world.history(Bob, room = "history-1").attempt, world.service.roster(Bob, "roster-1").attempt).sequence
       _ = assert(refused.forall(notFound), refused.toString)

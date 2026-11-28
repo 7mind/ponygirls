@@ -2,7 +2,7 @@ package blabber.http
 
 import baboon.runtime.shared.BaboonJsonCodec
 import blabber.api
-import blabber.auth.{AccountLayer, AuthConfig, BlabberAuth}
+import blabber.auth.{AccountLayer, AuthConfig, BlabberAuth, TransactionStanding}
 import blabber.domain.{Caller, Limits, LiveLimits}
 import blabber.storage.{ChatStore, MemoryChatStore}
 import blabber.support.{Credentials, Fixtures, World}
@@ -13,7 +13,8 @@ import java.util.concurrent.atomic.AtomicReference
 import org.http4s.{Header, Headers, HttpApp, Method, Request, Uri}
 import org.http4s.server.websocket.WebSocketBuilder2
 import org.typelevel.ci.CIString
-import ponygirls.auth.{AccountStorage, AttemptLimiter, DeclaredInstallation, ImperativeRuntime, IndexingPolicy, MemoryAccountStorage, PasswordHasher}
+import ponygirls.auth.{AccountStorage, AttemptLimiter, DeclarativeAccountService, DeclaredInstallation, ImperativeRuntime, IndexingPolicy, MemoryAccountStorage,
+  PasswordHasher}
 import ponygirls.auth.boundary.{DeclaredTokenConfig, DeclaredUserConfig, ImperativeAccountsConfig}
 import scala.concurrent.duration.*
 
@@ -81,7 +82,12 @@ object TestSessions {
   def create: IO[TestSessions] = Ref.of[IO, Map[String, Option[Standing]]](Map.empty).map(new TestSessions(_))
 }
 
+/** An answer. Its `toString` shows the status only: a failing assertion never prints a body, a cookie or a credential. */
 final case class Reply(status: Int, body: String, headers: Headers) {
+  override def toString: String = s"Reply($status)"
+  /** The failure code of a refusal (Blabber's `Failure` or the account protocol's error), for diagnostics. */
+  def code: Option[String] = io.circe.parser.parse(body).toOption.flatMap(json =>
+    json.hcursor.get[String]("code").toOption.orElse(json.hcursor.downField("error").get[String]("code").toOption))
   def json: Json = io.circe.parser.parse(body).fold(throw _, identity)
   def as[A](codec: BaboonJsonCodec[A]): A = codec.decode(Wire.ctx, json).fold(throw _, identity)
   def failure: api.Failure = as(api.Failure.codecJson)
@@ -93,10 +99,22 @@ final case class Reply(status: Int, body: String, headers: Headers) {
   * id (`session-<uuid>`). */
 final case class Session(cookie: String, actor: String, credentialId: String)
 
-/** Where the account layer keeps its rows: the shared module's in-memory store, or the shared tables of a database. */
-final case class AccountBackend(storage: AccountStorage, installation: DeclaredInstallation[BlabberAuth])
+/** Where the account layer keeps its rows: the shared module's in-memory store, or the shared tables of a database; and
+  * how a caller is read inside a chat transaction (`standing`). */
+final case class AccountBackend(storage: AccountStorage, installation: DeclaredInstallation[BlabberAuth],
+  standing: (DeclarativeAccountService[BlabberAuth], () => BlabberAuth) => TransactionStanding)
 object AccountBackend {
-  def memory(clock: Clock): AccountBackend = AccountBackend(new MemoryAccountStorage(clock), DeclaredInstallation.Reconciled)
+  /** The in-memory chat store has no connection: its transactions run one at a time, and the caller is read through the
+    * shared service's own `standing`, run to its end inside the chat transaction (tests only). */
+  def memory(clock: Clock): AccountBackend = AccountBackend(new MemoryAccountStorage(clock), DeclaredInstallation.Reconciled, (service, _) => new MemoryStanding(service))
+}
+
+/** [[TransactionStanding]] for the in-memory stores: the shared service's `standing`, run inside the chat transaction. */
+final class MemoryStanding(service: DeclarativeAccountService[BlabberAuth]) extends TransactionStanding {
+  def standing(connection: Option[java.sql.Connection], captured: ponygirls.auth.Captured): Option[ponygirls.auth.Identified] = {
+    import cats.effect.unsafe.implicits.global
+    service.standing(captured).unsafeRunSync()
+  }
 }
 
 /** The real routes over a service on a store, with the real account layer as `Main` wires it (on the account backend
@@ -109,6 +127,16 @@ final class Routes(val world: World, val http: Http, val hub: LiveHub, val accou
   val app: HttpApp[IO] = http.app(ws)
   def send(request: Request[IO]): IO[Reply] =
     app.run(request).flatMap(response => response.bodyText.compile.string.map(Reply(response.status.code, _, response.headers)))
+  /** An upgrade of the live route: `Right` when the route switched protocols (what the 101 carries is the listener's to
+    * write: `LiveSuite` reads it over a socket), `Left` the refusal. */
+  def upgrade(request: Request[IO]): IO[Either[Reply, Unit]] = app.run(request).flatMap { response =>
+    if (Http.upgraded(response)) IO.pure(Right(()))
+    else response.bodyText.compile.string.map(body => Left(Reply(response.status.code, body, response.headers)))
+  }
+  /** A valid upgrade request of the live route, from the service's own origin, without a credential. */
+  def liveRequest: Request[IO] = request(Method.GET, "/api/v1/live", None, None).putHeaders(Header.Raw(CIString("Origin"), Accounts.Origin),
+    Header.Raw(CIString("Upgrade"), "websocket"), Header.Raw(CIString("Connection"), "Upgrade"),
+    Header.Raw(CIString("Sec-WebSocket-Key"), java.util.Base64.getEncoder.encodeToString(Array.fill[Byte](16)(7))), Header.Raw(CIString("Sec-WebSocket-Version"), "13"))
   /** A request to the service's host with the version header, and with `token` as a bearer credential. */
   def request(method: Method, path: String, token: Option[String], body: Option[String]): Request[IO] = {
     val base = Request[IO](method, Uri.unsafeFromString(path)).putHeaders(Header.Raw(CIString("Host"), Accounts.Host), Header.Raw(CIString(Http.VersionHeader), Wire.Version))
@@ -177,8 +205,12 @@ object Routes {
   /** The interval a test of the live socket injects; the production heartbeat is asserted on its own. */
   val Heartbeat: FiniteDuration = 7.seconds
 
-  def create(limits: Limits, store: ChatStore, live: LiveLimits, backend: TestClock => AccountBackend, told: Boolean): Resource[IO, Routes] = for {
-    world <- Resource.eval(World.create(store, limits))
+  def create(limits: Limits, store: ChatStore, live: LiveLimits, backend: TestClock => AccountBackend, told: Boolean): Resource[IO, Routes] =
+    create(limits, store, live, backend, told, blabber.support.SearchSetup.lexical)
+  /** `search`: how the world searches (an embedding client for the modes that need one). */
+  def create(limits: Limits, store: ChatStore, live: LiveLimits, backend: TestClock => AccountBackend, told: Boolean,
+    search: blabber.support.SearchSetup): Resource[IO, Routes] = for {
+    world <- Resource.eval(World.create(store, store, limits, blabber.application.PostLimiter.Capacity, othersDirectAllowed = true, search))
     lines <- Resource.eval(Ref.of[IO, Vector[String]](Vector.empty))
     connections <- Resource.eval(Connections.create)
     readsFail <- Resource.eval(Ref.of[IO, Boolean](false))
@@ -188,7 +220,7 @@ object Routes {
     accounts <- ImperativeRuntime.resource(clock, PasswordHasher.Pbkdf2).evalMap { runtime =>
       val chosen = backend(clock)
       AccountLayer.create(chosen.storage, chosen.installation, Accounts.auth, runtime, IndexingPolicy.defaults, new AttemptLimiter(AttemptLimiter.Capacity, clock),
-        Http.json, Http.labelled, Http.BodyReadTimeout, log)
+        Http.json, Http.labelled, Http.BodyReadTimeout, chosen.standing, log)
     }
     _ <- Resource.eval(accounts.install(Accounts.auth))
     // The service's reads; while `readsFail` is set, what an account may read cannot be read.
