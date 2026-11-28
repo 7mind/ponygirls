@@ -13,6 +13,7 @@ import { JoinRequest } from "@ponygirls/blabber-api/blabber/api/JoinRequest.js";
 import { PostRequest } from "@ponygirls/blabber-api/blabber/api/PostRequest.js";
 import { SayRequest } from "@ponygirls/blabber-api/blabber/api/SayRequest.js";
 import { RosterRequest } from "@ponygirls/blabber-api/blabber/api/RosterRequest.js";
+import { SearchMode } from "@ponygirls/blabber-api/blabber/api/SearchMode.js";
 import { stripTerminalSequences } from "@earendil-works/pi-tui";
 import { BORDER_ORDER, PLAIN_THEME } from "@ponygirls/pi-ui";
 import { registerBlabber } from "../index.ts";
@@ -20,6 +21,7 @@ import { BlabberFailure } from "../src/client.ts";
 import { MARKER_ALPHABET } from "../src/framing.ts";
 import { OWN_USER_MESSAGE_RULES, OWN_USER_MESSAGE_VARIANT } from "../src/policy.ts";
 import { PRODUCTION_TIMING } from "../src/timing.ts";
+import * as toolModule from "../src/tool.ts";
 import { ManualScheduler, settle, TEST_EPOCH_MS } from "./support/manual-scheduler.ts";
 import { ScriptedService } from "./support/contract.ts";
 
@@ -75,7 +77,7 @@ function fixture(options = {}) {
   /** One service instance per endpoint; the default endpoint's is `f.service`. */
   const services = new Map();
   const serviceAt = (endpoint) => {
-    if (!services.has(endpoint)) services.set(endpoint, new ScriptedService(scheduler, ACCOUNTS));
+    if (!services.has(endpoint)) services.set(endpoint, new ScriptedService(scheduler, ACCOUNTS, options.searchModes === undefined ? [SearchMode.Lexical] : options.searchModes));
     return services.get(endpoint);
   };
   const service = serviceAt(ENDPOINT);
@@ -113,6 +115,8 @@ function fixture(options = {}) {
     pullGate: null,
     /** A promise the next roster read waits for before it reaches the server, once. */
     rosterGate: null,
+    /** A promise the answer of the next search waits for after the server produced it, once. */
+    searchGate: null,
     /** What the token file holds now. */
     token: TOKEN,
     /** The account the service authenticates each token as. */
@@ -226,6 +230,13 @@ function fixture(options = {}) {
           host.rosterGate = null;
           if (gate !== null) await gate;
           return client.roster(request, signal);
+        },
+        search: async (request, signal) => {
+          const result = await client.search(request, signal);
+          const gate = host.searchGate;
+          host.searchGate = null;
+          if (gate !== null) await gate;
+          return result;
         },
         pull: async (request, signal) => {
           signal.addEventListener("abort", () => host.trace.push(`withdrawn ${owner}`), { once: true });
@@ -1128,7 +1139,7 @@ test("the tool acts for the enabled session and throws the server's code and mes
   const { f, alice } = await enabled();
   const tool = f.tool();
   assert.equal(tool.name, "blabber");
-  assert.deepEqual(Object.keys(tool.parameters.properties), ["action", "to", "body", "reply_to", "limit", "before"]);
+  assert.deepEqual(Object.keys(tool.parameters.properties), ["action", "to", "body", "reply_to", "limit", "before", "query", "mode", "room", "direct", "sender", "include_archived", "offset"]);
   assert.deepEqual(tool.parameters.required, ["action"]);
   assert.equal(tool.promptGuidelines.length, 6);
   const sent = await tool.execute("call_1", { action: "send", to: ["alice/api-worker"], body: "Review a2eae616." }, undefined, undefined, f.ctx);
@@ -1156,6 +1167,75 @@ test("the tool acts for the enabled session and throws the server's code and mes
   const aborted = new AbortController();
   aborted.abort();
   await assert.rejects(tool.execute("call_5", { action: "who" }, aborted.signal, undefined, f.ctx), /^Error: aborted: /);
+});
+
+test("a search through the tool answers only the call: nothing is delivered, nobody is woken, nothing is recorded, the poll goes on", async () => {
+  const { f, alice } = await enabled();
+  await alice.say([SELF], "harbour keys for you");
+  f.drain();
+  const before = { enqueued: f.enqueued.length, woke: f.woke.length, entries: f.entries.length, pulls: f.calls("pull").length, timers: f.scheduler.pending() };
+  const found = await f.tool().execute("call_1", { action: "search", query: "harbour" }, undefined, undefined, f.ctx);
+  assert.match(found.content[0].text, /rank 1 · room deploy-sync \(this session's room\) · #1 alice\/api-worker → you \(direct\)/);
+  assert.deepEqual(found.details.hits, [{ room: ROOM, seq: 1, score: 1 }]);
+  await settle();
+  assert.deepEqual({ enqueued: f.enqueued.length, woke: f.woke.length, entries: f.entries.length, pulls: f.calls("pull").length, timers: f.scheduler.pending() }, before);
+  assert.deepEqual(f.operations().slice(-2), ["capabilities", "search"]);
+});
+
+test("a search's result is knowledge of its membership: under another room or account, or with Blabber disabled, its text is withheld from provider requests and its call keeps its answer", async () => {
+  const { f, alice } = await enabled();
+  await alice.say([], "harbour notes");
+  const found = await f.tool().execute("call_s", { action: "search", query: "harbour" }, undefined, undefined, f.ctx);
+  const call = { role: "assistant", content: [{ type: "toolCall", id: "call_s", name: "blabber", arguments: { action: "search", query: "harbour" } }] };
+  const result = { role: "toolResult", toolCallId: "call_s", toolName: "blabber", content: found.content, details: found.details, isError: false, timestamp: 1 };
+  const read = { role: "toolResult", toolCallId: "call_r", toolName: "blabber", content: [{ type: "text", text: "a read" }], details: { action: "read", room: ROOM, count: 0 }, isError: false, timestamp: 2 };
+  const messages = [{ role: "user", content: "find it" }, call, result, read];
+  assert.equal(f.emit("context", { messages }), undefined, "under the membership it was made under, the result is sent as it is");
+  const withheld = (label) => {
+    const rewritten = f.emit("context", { messages });
+    assert.notEqual(rewritten, undefined, `${label}: the search's text is withheld`);
+    assert.deepEqual(rewritten.messages.map((message) => message.role), ["user", "assistant", "toolResult", "toolResult"], `${label}: the call keeps its answer`);
+    assert.deepEqual(rewritten.messages[2], { ...result, content: [{ type: "text", text: toolModule.SEARCH_WITHHELD }] }, label);
+    assert.deepEqual(rewritten.messages[3], read, `${label}: only a search's result`);
+  };
+  await f.command("enable perf-hunt");
+  withheld("another room");
+  await f.command(`enable ${ROOM}`);
+  assert.equal(f.emit("context", { messages }), undefined, "the same membership again");
+  await f.command("disable");
+  withheld("disabled");
+  f.host.token = CAROL_TOKEN;
+  await f.command(`enable ${ROOM}`);
+  withheld("another account");
+});
+
+test("a search whose membership changed while it ran fails and returns nothing of what it found", async () => {
+  const { f, alice } = await enabled();
+  await alice.say([], "harbour notes");
+  let release;
+  f.host.searchGate = new Promise((resolve) => { release = resolve; });
+  const running = f.tool().execute("call_s", { action: "search", query: "harbour" }, undefined, undefined, f.ctx);
+  await settle();
+  f.host.token = CAROL_TOKEN;
+  await f.command(`enable ${ROOM}`);
+  release();
+  await assert.rejects(running, (error) => error.constructor === Error && error.message === toolModule.SEARCH_DROPPED);
+});
+
+test("the tool offers only the search modes the membership's server serves, from the capabilities it read, and Lexical until then", async () => {
+  const { f } = await enabled({ searchModes: [SearchMode.Lexical, SearchMode.Hybrid] });
+  const modes = () => f.tool().parameters.properties.mode.anyOf.map((option) => option.const);
+  assert.deepEqual(modes(), ["lexical"], "the contract serves Lexical always; nothing else before the capabilities are read");
+  await f.tool().execute("call_1", { action: "search", query: "harbour" }, undefined, undefined, f.ctx);
+  assert.deepEqual(modes(), ["lexical", "hybrid"]);
+  assert.match(f.tool().parameters.properties.mode.description, /^search: lexical \(words\), hybrid \(words and meaning\): the modes this server serves/);
+  assert.equal(f.toolShown(), true);
+  // Another membership has capabilities of its own, read again.
+  await f.command("enable perf-hunt");
+  assert.deepEqual(modes(), ["lexical"]);
+  await f.tool().execute("call_2", { action: "search", query: "harbour" }, undefined, undefined, f.ctx);
+  assert.deepEqual(f.operations().filter((operation) => operation === "capabilities").length, 2);
+  assert.deepEqual(modes(), ["lexical", "hybrid"]);
 });
 
 test("the command describes itself in at most 60 characters and completes its syntax", async () => {

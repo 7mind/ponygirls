@@ -17,6 +17,8 @@ import type { PullRequest } from "@ponygirls/blabber-api/blabber/api/PullRequest
 import { PullResult } from "@ponygirls/blabber-api/blabber/api/PullResult.js";
 import { RoomInfo } from "@ponygirls/blabber-api/blabber/api/RoomInfo.js";
 import { RosterResult } from "@ponygirls/blabber-api/blabber/api/RosterResult.js";
+import type { SearchCapabilities } from "@ponygirls/blabber-api/blabber/api/SearchCapabilities.js";
+import type { SearchResult } from "@ponygirls/blabber-api/blabber/api/SearchResult.js";
 import type { Identity } from "@ponygirls/blabber-api/blabber/api/Identity.js";
 import { VersionInfo } from "@ponygirls/blabber-api/blabber/api/VersionInfo.js";
 import { BlabberFailure, type BlabberClient } from "../src/client.ts";
@@ -77,6 +79,8 @@ class ScriptedClient implements BlabberClient {
   async post(): Promise<PostResult> { throw new Error("not scripted"); }
   async history(): Promise<HistoryResult> { throw new Error("not scripted"); }
   async roster(): Promise<RosterResult> { throw new Error("not scripted"); }
+  async search(): Promise<SearchResult> { throw new Error("not scripted"); }
+  async capabilities(): Promise<SearchCapabilities> { throw new Error("not scripted"); }
 
   /** The single pull that is in flight. */
   get open(): PendingPull {

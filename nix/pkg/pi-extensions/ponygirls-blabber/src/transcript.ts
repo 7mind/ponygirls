@@ -19,7 +19,9 @@ import { Outlook, Outlook_values } from "@ponygirls/blabber-api/blabber/api/Outl
 import { ParticipantKind, ParticipantKind_values } from "@ponygirls/blabber-api/blabber/api/ParticipantKind.js";
 import { SystemEvent, SystemEvent_values } from "@ponygirls/blabber-api/blabber/api/SystemEvent.js";
 import { isPersonHandle, safeAccount, safeHandle, safeRoom, sanitizeBody, sanitizeLine, UNKNOWN } from "./framing.ts";
+import { COUNT_SCOPE } from "./client.ts";
 import { agentSummaryParts } from "./identity.ts";
+import { SEARCH_MODES } from "./search.ts";
 import { isOwnUserMessage } from "./policy.ts";
 import { parseBatchDetails, type BatchDetails } from "./state.ts";
 
@@ -536,6 +538,8 @@ const OUTLOOK_ORDER: readonly Outlook[] = [Outlook.Busy, Outlook.Idle, Outlook.I
 /** A person who does not have the room open. */
 const PERSON_AWAY = "a person, away";
 
+const SEARCH_MODE_WORDS: readonly string[] = SEARCH_MODES;
+
 function textArg(args: LooseArgs, name: string): string | null {
   const value = args[name];
   return typeof value === "string" ? value : null;
@@ -571,6 +575,15 @@ function callParts(args: LooseArgs, theme: TranscriptTheme): CallParts {
     }
     case "who":
       return { title: title("who"), args: none };
+    case "search": {
+      const room = textArg(args, "room");
+      const mode = textArg(args, "mode");
+      const offset = countArg(args, "offset");
+      const scope = [room === null ? "" : ` in ${safeRoom(room)}`, mode === null || !SEARCH_MODE_WORDS.includes(mode) ? "" : ` ${mode}`,
+        offset === null || offset === 0 ? "" : ` from ${offset + 1}`].join("");
+      const query = firstLine(textArg(args, "query") ?? "");
+      return { title: title("search"), args: piece(theme, "muted", scope), detail: (columns) => shortened(theme, ": ", query, columns) };
+    }
     default:
       return { title: title("blabber"), args: none };
   }
@@ -635,6 +648,11 @@ function successEnds(details: unknown): string[] | null {
     return [`${seq} · ${facts}${replayed}`, `${seq}${replayed}`];
   }
   if (value.action === "read" && isCount(value.count)) return [value.count === 0 ? "no messages" : plural(value.count, "message", "messages")];
+  if (value.action === "search" && isCount(value.count) && isText(value.total) && isText(value.countScope)) {
+    if (value.count === 0) return [value.total === "0" ? "nothing found" : `no hits of ${value.total}`];
+    const counted = value.countScope === COUNT_SCOPE.exactMatches ? "matches" : "candidates";
+    return [`${plural(value.count, "hit", "hits")} of ${value.total} ${counted}`, plural(value.count, "hit", "hits")];
+  }
   if (value.action === "who" && isCount(value.count) && isText(value.room)) {
     const room = safeRoom(value.room);
     const online = isCount(value.online) ? `, ${value.online} online` : "";
