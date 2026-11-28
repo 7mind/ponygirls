@@ -12,8 +12,16 @@
  *
  * Signed in and signed out follow only a definitive answer (an identity, 401, 403). A read without one (no answer,
  * another refusal, no answer within `deadlineMs`) leaves what is shown as it is (nothing at all when there was nothing)
- * and is read again after a back-off on the page's clock, not before the server's `Retry-After`, or at once when the
- * browser reports that the network is back (`online`).
+ * and is read again after a back-off on the page's clock, or at once when the browser reports that the network is back
+ * (`online`). After `rate-limited` or `unavailable` with `Retry-After` no identity read is sent before that deadline,
+ * whatever asks for it; what asked meanwhile is one read at the deadline.
+ *
+ * The person's own session change (C3): a password change, or a reset or invitation link redeemed in the signed-in
+ * outlet, ends the old session on the server before the answer that carries the new cookie arrives, and the account
+ * module aborts the request of an outlet that left the document. While such an operation is in flight (`OwnOperation`),
+ * the credential's end (the socket's 4401, a 401 to a workspace read or to the identity read) ends the workspace but
+ * holds (`held`): the outlet stays, nothing is concluded or read, and a notice or the module's event waits. Every
+ * operation that settled is followed by one identification, which is announced (P9), whether or not a hold was entered.
  */
 import type { Identity } from "@ponygirls/blabber-api/blabber/api/Identity.js";
 import { Aborted, ApiFailure, FAILURE_CODE, InvalidResponse, NetworkFailure, type Api } from "./api.ts";
@@ -21,8 +29,12 @@ import type { LiveRuntime } from "./live.ts";
 import type { IdentityNotice } from "./notices.ts";
 import { Workspace, type Clock, type WorkspaceEnd, type WorkspaceTiming } from "./workspace.ts";
 
-/** What caused an identity read: the page itself, another tab's notice, or the account module's own event (P9). */
+/** What caused an identity read: the page itself, another tab's notice, or the account module's own event or the person's
+ * own operation (P9). */
 type Cause = "own" | "notice" | "module";
+/** Of two triggers waiting for one read, the one whose identification is announced. */
+const RANK: Readonly<Record<Cause, number>> = { notice: 0, own: 1, module: 2 };
+const stronger = (a: Cause, b: Cause): Cause => (RANK[a] >= RANK[b] ? a : b);
 
 /**
  * `booting`: the identity is being read and nothing is shown (at load, and after a credential that may have been
@@ -30,6 +42,8 @@ type Cause = "own" | "notice" | "module";
  * answer that is not the contract's (`invalid-response`): the server answered, with an error. `refused`: the server refuses
  * the page (`forbidden`: its origin or host is not the service's). `signed-in`: `serial` names the workspace (each is a
  * view of its own); `previous` names the account whose workspace this one replaced in this browser (view 3e), if another.
+ * `held`: the credential ended while an own operation was in flight; the workspace has ended, and the view keeps only
+ * the account outlet of `workspace` (`serial`) in the document until the operation has settled.
  */
 export type ShellState =
   | { kind: "booting" }
@@ -37,11 +51,22 @@ export type ShellState =
   | { kind: "unreachable"; message: string }
   | { kind: "server-error"; message: string }
   | { kind: "refused"; message: string }
-  | { kind: "signed-in"; workspace: Workspace; serial: number; previous: string | null };
+  | { kind: "signed-in"; workspace: Workspace; serial: number; previous: string | null }
+  | { kind: "held"; workspace: Workspace; serial: number };
 
 /** The identity read's deadline and the back-off of a read without a definitive answer. */
 export interface ShellTiming { deadlineMs: number; firstRetryMs: number; maxRetryMs: number }
 export const SHELL_TIMING: ShellTiming = Object.freeze({ deadlineMs: 15_000, firstRetryMs: 1_000, maxRetryMs: 30_000 });
+
+/**
+ * The account module's operation that changes this page's own session (a password change; a reset or invitation link
+ * redeemed in the signed-in outlet), as the page sees it: whether one is in flight now, and a watch told of every
+ * change of the document that can start or settle one (it returns the function that stops it).
+ */
+export interface OwnOperation {
+  inFlight(): boolean;
+  watch(changed: () => void): () => void;
+}
 
 export interface ShellDeps {
   api: Api;
@@ -55,9 +80,10 @@ export interface ShellDeps {
   /** A workspace's socket opened again: the account module re-reads its authority. */
   reconnected(): void;
   /** An identification to tell the other tabs (P9): the first definitive one since the load that no notice caused (a page
-   * loaded after a sign-in, an enrollment or a recovery is how those complete), and one the account module's event
-   * caused; with what it established (user and credential ids, or signed out). */
+   * loaded after a sign-in, an enrollment or a recovery is how those complete), and one the account module's event or
+   * the settlement of an own operation caused; with what it established (user and credential ids, or signed out). */
   identified(notice: IdentityNotice): void;
+  own: OwnOperation;
 }
 
 export class Shell {
@@ -75,6 +101,16 @@ export class Shell {
   /** The account of the last workspace that ended for its credential: told apart from the one signed in after it. */
   private ended: string | null = null;
   private readonly listeners = new Set<() => void>();
+  /** Whether an own operation was in flight when last seen; its settlement is handled once, when the watch tells it. */
+  private operating = false;
+  private stopWatching: (() => void) | null = null;
+  /** What waited for an own operation to settle (a notice, the module's event): the read after it answers it. */
+  private deferred: Cause | null = null;
+  /** An identification the module's event or an own operation asked for is announced, also when a later trigger
+   * superseded its read. */
+  private owed = false;
+  /** No identity read before this time (the server's `Retry-After` of a `rate-limited` or `unavailable`). */
+  private pausedUntil: number | null = null;
 
   constructor(deps: ShellDeps) { this.deps = deps; }
 
@@ -95,6 +131,7 @@ export class Shell {
    * without a confirmed identity identifies. An identification a notice caused is never announced.
    */
   noticed(notice: IdentityNotice | null): void {
+    if (this.operatingNow()) { this.defer("notice"); return; }
     const current = this.state;
     if (current.kind === "signed-in" && notice !== null && notice.kind === "identity") {
       const own = current.workspace.snapshot().identity;
@@ -109,6 +146,7 @@ export class Shell {
    * now is read, and that identification is announced (P9). The person's acts stay until a definitive answer says the
    * actor changed (P1 as amended); what was read goes. */
   moduleChanged(): void {
+    if (this.operatingNow()) { this.defer("module"); return; }
     if (this.state.kind === "signed-in") this.state.workspace.reduceReads();
     this.read("module");
   }
@@ -122,10 +160,45 @@ export class Shell {
   /** The page goes away: no read under way applies, the workspace ends. */
   dispose(): void {
     this.supersede();
+    this.stopWatching?.();
+    this.stopWatching = null;
     if (this.state.kind === "signed-in") this.state.workspace.dispose();
   }
 
+  /** Whether an own operation is in flight, or settled without the watch having told it yet. */
+  private operatingNow(): boolean {
+    if (this.deps.own.inFlight()) this.operating = true;
+    return this.operating;
+  }
+
+  private defer(cause: Cause): void { this.deferred = this.deferred === null ? cause : stronger(this.deferred, cause); }
+
+  private ownChanged(): void {
+    if (this.deps.own.inFlight()) { this.operating = true; return; }
+    if (!this.operating) return;
+    this.operating = false;
+    const deferred = this.deferred;
+    this.deferred = null;
+    const current = this.state;
+    // The hold is over: the ordinary identifying state, with its ordinary failure handling.
+    if (current.kind === "held") { this.set({ kind: "booting" }); this.read("module"); return; }
+    if (current.kind === "signed-in") { this.read("module"); return; }
+    if (deferred !== null) this.read(deferred);
+  }
+
+  /** The credential ended while an own operation is in flight: the workspace ends, its outlet stays (`held`). */
+  private hold(): boolean {
+    const current = this.state;
+    if (current.kind !== "signed-in" || !this.operatingNow()) return false;
+    this.discard({ kind: "held", workspace: current.workspace, serial: current.serial });
+    return true;
+  }
+
   private read(cause: Cause): void {
+    if (cause === "module") this.owed = true;
+    if (this.stopWatching === null) this.stopWatching = this.deps.own.watch(() => this.ownChanged());
+    const now = this.deps.clock.now();
+    if (this.pausedUntil !== null && now < this.pausedUntil) { this.later(cause, this.pausedUntil - now); return; }
     const generation = this.supersede();
     const controller = new AbortController();
     this.reading = controller;
@@ -153,7 +226,17 @@ export class Shell {
     this.failures = 0;
     const first = !this.identifiedOnce;
     this.identifiedOnce = true;
-    if (notice !== null && (cause === "module" || (first && cause === "own"))) this.deps.identified(notice);
+    const owed = this.owed;
+    this.owed = false;
+    if (notice !== null && (owed || (first && cause === "own"))) this.deps.identified(notice);
+  }
+
+  /** One read after `wait`, for every trigger until then. */
+  private later(cause: Cause, wait: number): void {
+    const merged = this.retry === null ? cause : stronger(this.retry.cause, cause);
+    if (this.retry !== null) this.deps.clock.clearTimeout(this.retry.timer);
+    const timer = this.deps.clock.setTimeout(() => { this.retry = null; this.read(merged); }, wait);
+    this.retry = { timer, cause: merged };
   }
 
   /** A newer transition: the identity read under way is aborted and its answer will not be applied; no read waits. */
@@ -197,7 +280,12 @@ export class Shell {
 
   private failed(error: unknown, cause: Cause): void {
     if (error instanceof Aborted) return;
-    if (error instanceof ApiFailure && error.code === FAILURE_CODE.unauthorized) { this.signOut(); this.definitive(cause, { kind: "signed-out" }); return; }
+    if (error instanceof ApiFailure && error.code === FAILURE_CODE.unauthorized) {
+      if (this.hold()) return;
+      this.signOut();
+      this.definitive(cause, { kind: "signed-out" });
+      return;
+    }
     if (error instanceof ApiFailure && error.code === FAILURE_CODE.forbidden) { this.discard({ kind: "refused", message: error.message }); this.definitive(cause, null); return; }
     if (!(error instanceof ApiFailure || error instanceof NetworkFailure)) throw error;
     // Without a definitive answer a workspace goes on and a signed-out page stays signed out; with nothing to show (at
@@ -209,8 +297,10 @@ export class Shell {
     this.failures++;
     const backOff = Math.min(this.deps.identity.maxRetryMs, this.deps.identity.firstRetryMs * 2 ** (this.failures - 1));
     const wait = Math.max(backOff, error instanceof ApiFailure && error.retryAfterMs !== null ? error.retryAfterMs : 0);
-    const timer = this.deps.clock.setTimeout(() => { this.retry = null; this.read(cause); }, wait);
-    this.retry = { timer, cause };
+    if (error instanceof ApiFailure && error.retryAfterMs !== null && (error.code === FAILURE_CODE.rateLimited || error.code === FAILURE_CODE.unavailable)) {
+      this.pausedUntil = this.deps.clock.now() + error.retryAfterMs;
+    }
+    this.later(cause, wait);
   }
 
   private signOut(): void {
@@ -234,8 +324,9 @@ export class Shell {
   private workspaceEnded(workspace: Workspace, end: WorkspaceEnd): void {
     if (this.state.kind !== "signed-in" || this.state.workspace !== workspace) return;
     switch (end.kind) {
-      case "signed-out": this.signOut(); return;
+      case "signed-out": if (this.hold()) return; this.signOut(); return;
       case "credential-ended":
+        if (this.hold()) return;
         // Nothing of the account stays on screen; who is signed in now (nobody, it again, another) is read afterwards.
         this.signOut();
         this.identify();

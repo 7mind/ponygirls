@@ -7,11 +7,11 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import type { IdentityNotice } from "../src/notices.ts";
 import { Shell, SHELL_TIMING, type ShellState } from "../src/shell.ts";
-import { WORKSPACE_TIMING } from "../src/workspace.ts";
+import { WORKSPACE_TIMING, type Workspace } from "../src/workspace.ts";
 import { BlabberFailure } from "../../contract-suite/src/client.ts";
-import { browserFetch, Gate, openWorld, RecordingApi, until, type Changes, type Person, type World } from "./support.ts";
+import { browserFetch, Gate, NO_OWN_OPERATION, openWorld, OwnSwitch, RecordingApi, until, type Changes, type Person, type World } from "./support.ts";
 
-interface Opened { shell: Shell; gate: Gate; api: RecordingApi; signedOut: number[]; identified: IdentityNotice[]; changes: Changes; failing: { network: boolean } }
+interface Opened { shell: Shell; gate: Gate; api: RecordingApi; signedOut: number[]; identified: IdentityNotice[]; changes: Changes; failing: { network: boolean }; own: OwnSwitch }
 
 /** A shell over the person's browser, its requests passing a gate; the workspace's own changes count as the shell's. */
 function open(world: World, person: Person, live: boolean): Opened {
@@ -21,11 +21,12 @@ function open(world: World, person: Person, live: boolean): Opened {
   const api = new RecordingApi(browserFetch(person.cookie, world.bridge.origin, async (body, path) => {
     if (failing.network) throw new TypeError("network down");
     await gate.before(body, path);
-  }), world.bridge.origin);
+  }, gate.after), world.bridge.origin);
   const signedOut: number[] = [];
   const identified: IdentityNotice[] = [];
+  const own = new OwnSwitch();
   const shell = new Shell({ api, clock: world.page, live: live ? world.live(person) : null, identity: SHELL_TIMING, identified: (notice) => identified.push(notice), timing: WORKSPACE_TIMING,
-    signedOut: () => signedOut.push(world.page.now()), reconnected: () => undefined });
+    signedOut: () => signedOut.push(world.page.now()), reconnected: () => undefined, own });
   const changes: Changes = {
     subscribe(listener) {
       let inner: (() => void) | null = null;
@@ -35,7 +36,7 @@ function open(world: World, person: Person, live: boolean): Opened {
       return () => { outer(); inner?.(); };
     },
   };
-  return { shell, gate, api, signedOut, identified, changes, failing };
+  return { shell, gate, api, signedOut, identified, changes, failing, own };
 }
 
 const kind = (opened: Opened): ShellState["kind"] => opened.shell.snapshot().kind;
@@ -119,7 +120,7 @@ test("at load: unreachable without an answer, refused on forbidden, signed out o
     await until(refused.changes, () => account(refused) === "alice", "Retry signs in");
     refused.shell.dispose();
     const failing = new Shell({ api: new RecordingApi(() => Promise.reject(new TypeError("connection refused")), world.bridge.origin), clock: world.page, live: null,
-      identity: SHELL_TIMING, identified: () => undefined, timing: WORKSPACE_TIMING, signedOut: () => undefined, reconnected: () => undefined });
+      identity: SHELL_TIMING, identified: () => undefined, timing: WORKSPACE_TIMING, signedOut: () => undefined, reconnected: () => undefined, own: NO_OWN_OPERATION });
     failing.identify();
     await until(failing, () => failing.snapshot().kind === "unreachable", "unreachable");
     world.service.signOut(alice.cookie.value);
@@ -215,7 +216,7 @@ test("at load: an identity answer of the wrong shape is the server's error, not 
       const response = await browserFetch(alice.cookie, world.bridge.origin)(input, init);
       return askew ? new Response(JSON.stringify({ userId: 7 }), { status: 200, headers: { "Content-Type": "application/json" } }) : response;
     }, world.bridge.origin);
-    const shell = new Shell({ api, clock: world.page, live: null, identity: SHELL_TIMING, identified: () => undefined, timing: WORKSPACE_TIMING, signedOut: () => undefined, reconnected: () => undefined });
+    const shell = new Shell({ api, clock: world.page, live: null, identity: SHELL_TIMING, identified: () => undefined, timing: WORKSPACE_TIMING, signedOut: () => undefined, reconnected: () => undefined, own: NO_OWN_OPERATION });
     shell.identify();
     await until(shell, () => shell.snapshot().kind !== "booting", "an answer");
     assert.equal(shell.snapshot().kind, "server-error", "the server answered, with something that is not the contract's");
@@ -225,3 +226,168 @@ test("at load: an identity answer of the wrong shape is the server's error, not 
     shell.dispose();
   } finally { await world.close(); }
 });
+
+// ── C3: the person's own session change (a password change, a link redeemed in the signed-in outlet) ─────────────
+
+const workspaceOf = (opened: Opened): Workspace | null => {
+  const state = opened.shell.snapshot();
+  return state.kind === "signed-in" || state.kind === "held" ? state.workspace : null;
+};
+
+/** alice's page, its room list read and, with `live`, its socket live. */
+async function signedInAlice(world: World, live: boolean): Promise<{ alice: Person; opened: Opened; first: Workspace }> {
+  const alice = world.signIn("alice");
+  await world.join(alice, "room-of-alice");
+  const opened = open(world, alice, live);
+  opened.shell.identify();
+  await until(opened.changes, () => account(opened) === "alice" && workspaceOf(opened)!.snapshot().rooms.value !== null
+    && (!live || workspaceOf(opened)!.snapshot().live.kind === "live"), "alice's workspace");
+  return { alice, opened, first: workspaceOf(opened)! };
+}
+
+const tokenOf = (opened: Opened): string => workspaceOf(opened)!.snapshot().identity.tokenId;
+
+for (const trigger of ["the socket's 4401", "a 401 to a workspace read", "a 401 to the identity read"] as const) {
+  test(`C3: the credential ends (${trigger}) while an own operation is in flight: held, its data cleared, nothing concluded, read or applied; once it settled, one identification, announced`, async () => {
+    const world = await openWorld();
+    try {
+      const { alice, opened, first } = await signedInAlice(world, trigger === "the socket's 4401");
+      await opened.own.start();
+      // The server ended the old session; the answer with the new cookie has not arrived.
+      const fresh = world.service.signIn("alice", alice.cookie.value);
+      if (trigger === "a 401 to a workspace read") first.retryRooms();
+      if (trigger === "a 401 to the identity read") opened.shell.identify();
+      await until(opened.changes, () => kind(opened) !== "signed-in", "the workspace's end");
+      assert.equal(kind(opened), "held", "held: the account outlet stays, nothing is concluded");
+      assert.equal(workspaceOf(opened), first, "the outlet of the ended workspace");
+      assert.equal(first.snapshot().rooms.value, null, "nothing of the ended workspace is kept");
+      assert.equal(opened.signedOut.length, 0, "the account module is not told of a sign-out");
+      const calls = opened.api.calls.length;
+      opened.shell.noticed({ kind: "signed-out" });
+      opened.shell.moduleChanged();
+      opened.shell.online();
+      first.retryRooms();
+      assert.equal(kind(opened), "held", "a notice and the module's event wait");
+      assert.equal(opened.api.calls.length, calls, "nothing is read while held");
+      alice.cookie.value = fresh;
+      await opened.own.settle();
+      await until(opened.changes, () => account(opened) === "alice", "alice's workspace of the new credential");
+      assert.notEqual(workspaceOf(opened), first, "a new workspace");
+      assert.equal(opened.api.calls.slice(calls).filter((call) => call.name === "whoami").length, 1, "one identification after the settlement");
+      assert.deepEqual(opened.identified.at(-1), { kind: "identity", userId: "alice", tokenId: tokenOf(opened) }, "announced to the other tabs");
+      assert.equal(opened.signedOut.length, 0, "never signed out");
+      opened.shell.dispose();
+    } finally { await world.close(); }
+  });
+}
+
+test("C3: an own operation that settled before any sign of the session's end is followed by one identification, announced; a refused one too", async () => {
+  const world = await openWorld();
+  try {
+    const { alice, opened, first } = await signedInAlice(world, true);
+    const before = whoamis(opened);
+    const announced = opened.identified.length;
+    const token = tokenOf(opened);
+    // Refused: nothing changed on the server.
+    await opened.own.start();
+    await opened.own.settle();
+    await until(opened.changes, () => whoamis(opened) === before + 1, "the identification after the refused operation");
+    await opened.api.calls.at(-1)!.settled;
+    assert.equal(workspaceOf(opened), first, "the same workspace");
+    assert.deepEqual(opened.identified.slice(announced), [{ kind: "identity", userId: "alice", tokenId: token }], "announced: the same credential");
+    // Done, the answer first: the browser holds the new cookie, the old session has not ended yet.
+    await opened.own.start();
+    alice.cookie.value = world.service.signIn("alice", undefined);
+    await opened.own.settle();
+    await until(opened.changes, () => account(opened) === "alice" && tokenOf(opened) !== token, "the new credential");
+    assert.equal(whoamis(opened), before + 2, "one identification after each operation");
+    assert.deepEqual(opened.identified.at(-1), { kind: "identity", userId: "alice", tokenId: tokenOf(opened) }, "announced: the new credential");
+    assert.equal(opened.signedOut.length, 0, "never signed out");
+    opened.shell.dispose();
+  } finally { await world.close(); }
+});
+
+test("C3: notices wait while an own operation is in flight; after it settled, a notice during the identification reads again and the newest read decides", async () => {
+  const world = await openWorld();
+  try {
+    const { alice, opened, first } = await signedInAlice(world, true);
+    await opened.own.start();
+    const calls = opened.api.calls.length;
+    const reads = whoamis(opened);
+    opened.shell.noticed({ kind: "signed-out" });
+    opened.shell.noticed({ kind: "identity", userId: "alice", tokenId: "a credential of another tab" });
+    assert.equal(kind(opened), "signed-in", "nothing concluded");
+    assert.ok(first.snapshot().rooms.value !== null, "nothing cleared");
+    assert.equal(opened.api.calls.length, calls, "nothing read");
+    // The session ends before the answer, which never comes: the module's own deadline settles the operation.
+    world.service.signOut(alice.cookie.value);
+    await until(opened.changes, () => kind(opened) === "held", "held");
+    opened.gate.holdAnswers("/api/v1/whoami");
+    await opened.own.settle();
+    await opened.gate.arrived("/api/v1/whoami");
+    assert.equal(kind(opened), "booting", "the ordinary identifying state");
+    assert.equal(whoamis(opened), reads + 1, "one read for the settlement and the notices that waited");
+    // Its answer (401) is on its way when another tab signs in and tells it.
+    const stale = opened.api.calls.at(-1)!;
+    alice.cookie.value = world.service.signIn("alice", undefined);
+    opened.gate.passAnswers("/api/v1/whoami");
+    opened.shell.noticed({ kind: "identity", userId: "alice", tokenId: "the other tab's credential" });
+    await until(opened.changes, () => account(opened) === "alice", "alice, by the newer read");
+    opened.gate.releaseAnswers("/api/v1/whoami");
+    await stale.settled;
+    assert.equal(account(opened), "alice", "the stale 401 applies nothing");
+    assert.equal(opened.signedOut.length, 0, "never signed out");
+    assert.deepEqual(opened.identified.at(-1), { kind: "identity", userId: "alice", tokenId: tokenOf(opened) }, "the settlement's identification is announced");
+    opened.shell.dispose();
+  } finally { await world.close(); }
+});
+
+// ── C5: the identity read honours the server's Retry-After ───────────────────────────────────────────────────
+
+type Trigger = "Retry" | "online" | "a rooms frame" | "a notice";
+const TRIGGERS: readonly Trigger[] = ["Retry", "online", "a rooms frame", "a notice"];
+
+/** Asks for the identity read as `trigger` does; resolves once what it caused besides has been applied. */
+async function ask(world: World, alice: Person, opened: Opened, trigger: Trigger): Promise<void> {
+  switch (trigger) {
+    case "Retry": opened.shell.identify(); return;
+    case "online": opened.shell.online(); return;
+    case "a rooms frame": {
+      const room = `joined-in-the-pause-${opened.api.calls.length}`;
+      await world.join(alice, room);
+      await until(opened.changes, () => (workspaceOf(opened)?.snapshot().rooms.value ?? []).some((entry) => entry.room.id === room), "the rooms frame's list");
+      return;
+    }
+    case "a notice": opened.shell.noticed({ kind: "identity", userId: "alice", tokenId: "a credential of another tab" }); return;
+  }
+}
+
+for (const code of ["rate-limited", "unavailable"] as const) {
+  for (const triggers of [...TRIGGERS.map((trigger) => [trigger]), TRIGGERS]) {
+    test(`C5: after ${code} with Retry-After no identity read before the deadline (${triggers.join(", ")}); one read at the deadline`, async () => {
+      const world = await openWorld();
+      try {
+        const { alice, opened } = await signedInAlice(world, true);
+        // Shorter than the heartbeat's interval: moving the page's clock to the deadline sends no ping that awaits a pong.
+        const retryAfterMs = 2_000;
+        world.service.fault = (operation) => operation === "whoami" ? new BlabberFailure(code, "wait", code === "rate-limited" ? 429 : 503, retryAfterMs, null) : null;
+        opened.shell.identify();
+        await opened.api.calls.at(-1)!.settled;
+        world.service.fault = () => null;
+        const before = whoamis(opened);
+        for (const trigger of triggers) {
+          await ask(world, alice, opened, trigger);
+          assert.equal(whoamis(opened), before, `${trigger}: no read before the deadline`);
+        }
+        await world.page.advance(retryAfterMs - 1);
+        assert.equal(whoamis(opened), before, "not a millisecond before the deadline");
+        await world.page.advance(1);
+        assert.equal(whoamis(opened), before + 1, "one read at the deadline");
+        await opened.api.calls.filter((call) => call.name === "whoami").at(-1)!.settled;
+        await until(opened.changes, () => account(opened) === "alice", "alice");
+        assert.equal(whoamis(opened), before + 1, "only one");
+        opened.shell.dispose();
+      } finally { world.service.fault = () => null; await world.close(); }
+    });
+  }
+}
