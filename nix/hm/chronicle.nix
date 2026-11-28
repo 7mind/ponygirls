@@ -56,7 +56,7 @@ in
     tokenFile = lib.mkOption {
       type = lib.types.nullOr lib.types.path;
       default = null;
-      description = "Runtime MCP/CLI agent bearer token file (Read scope), never token contents. CLI fallback yields to explicit --token-file or runtime CHRONICLE_TOKEN/CHRONICLE_TOKEN_FILE. Also the compatibility default for collector.tokenFile.";
+      description = "Runtime MCP/CLI agent bearer token file (Read scope), never token contents. CLI fallback yields to explicit --token-file or runtime CHRONICLE_TOKEN/CHRONICLE_TOKEN_FILE. chronicle-run and yolo refuse a token file that resolves into the Nix store. Also the compatibility default for collector.tokenFile.";
     };
     collector = {
       enable = lib.mkEnableOption "the Chronicle user collector; opt in only after reviewing roots, exclusions and model destinations";
