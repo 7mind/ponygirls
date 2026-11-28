@@ -17,11 +17,11 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
-import { Shell, type ShellState } from "../src/shell.ts";
+import { Shell, SHELL_TIMING, type ShellState } from "../src/shell.ts";
 import { Timeline } from "../src/Timeline.tsx";
 import { WORKSPACE_TIMING, type Workspace, type WorkspaceSnapshot } from "../src/workspace.ts";
 import { BlabberFailure } from "../../contract-suite/src/client.ts";
-import { browserFetch, Gate, openWorld, RecordingApi, until, type Changes, type Person, type World } from "./support.ts";
+import { browserFetch, Gate, heedlessFetch, openWorld, RecordingApi, until, type Changes, type Person, type World } from "./support.ts";
 
 const ROOMS = "/api/v1/rooms", ROSTER = "/api/v1/roster", HISTORY = "/api/v1/history";
 const MINUTE_MS = 60_000;
@@ -60,15 +60,10 @@ const privileged = (snapshot: WorkspaceSnapshot | null): number => (snapshot?.ro
 const ordinary = (snapshot: WorkspaceSnapshot | null): number => (snapshot?.room?.timeline.messages ?? []).filter((message) => message.body.startsWith("room words")).length;
 const listsAdminOnly = (snapshot: WorkspaceSnapshot | null): boolean => (snapshot?.rooms.value ?? []).some((entry) => entry.room.id === "admin-only");
 
-async function open(live: boolean): Promise<Scene> {
-  const world = await openWorld();
-  const operator = await rooms(world);
-  const gate = new Gate();
-  const api = new RecordingApi(browserFetch(operator.cookie, world.bridge.origin, gate.before, gate.after), world.bridge.origin);
-  const signedOut: number[] = [];
-  const shell = new Shell({ api, clock: world.page, live: live ? world.live(operator) : null, timing: WORKSPACE_TIMING,
-    signedOut: () => signedOut.push(world.page.now()), reconnected: () => undefined });
-  const changes: Changes = {
+/** `heedless`: the page's transport ignores aborts (`heedlessFetch`). */
+/** The shell's change notices and those of whichever workspace it holds. */
+function follows(shell: Shell): Changes {
+  return {
     subscribe(listener) {
       let inner: (() => void) | null = null;
       const follow = () => { inner?.(); inner = signedIn(shell.snapshot())?.subscribe(listener) ?? null; };
@@ -77,6 +72,18 @@ async function open(live: boolean): Promise<Scene> {
       return () => { outer(); inner?.(); };
     },
   };
+}
+
+async function open(live: boolean, heedless: boolean): Promise<Scene> {
+  const world = await openWorld();
+  const operator = await rooms(world);
+  const gate = new Gate();
+  const transport = heedless ? heedlessFetch(operator.cookie, world.bridge.origin, gate) : browserFetch(operator.cookie, world.bridge.origin, gate.before, gate.after);
+  const api = new RecordingApi(transport, world.bridge.origin);
+  const signedOut: number[] = [];
+  const shell = new Shell({ api, clock: world.page, live: live ? world.live(operator) : null, identity: SHELL_TIMING, identified: () => undefined, timing: WORKSPACE_TIMING,
+    signedOut: () => signedOut.push(world.page.now()), reconnected: () => undefined });
+  const changes = follows(shell);
   shell.identify();
   const partial = { world, operator, gate, api, shell, changes, signedOut };
   await until(changes, () => shown(partial as Scene)?.identity.userId === "operator" && (!live || shown(partial as Scene)?.live.kind === "live"), "the operator's workspace");
@@ -167,7 +174,7 @@ const TRIGGERS: readonly Trigger[] = [
 
 for (const trigger of TRIGGERS) {
   test(`the authority epoch: ${trigger.name}`, async () => {
-    const scene = await open(trigger.live);
+    const scene = await open(trigger.live, false);
     try {
       const old = await holdOldAnswers(scene, trigger.held);
       const violations: string[] = [];
@@ -230,7 +237,7 @@ for (const trigger of TRIGGERS) {
 }
 
 test("the authority epoch: identity reads go through one place; an older answer is never applied after a newer read started", async () => {
-  const scene = await open(false);
+  const scene = await open(false, false);
   try {
     // The workspace asks for fresh authority (the 60 s catch-up); its read is held, then a newer one is started.
     scene.gate.holdAnswers("/api/v1/whoami");
@@ -254,7 +261,7 @@ test("the authority epoch: identity reads go through one place; an older answer 
 });
 
 test("the authority epoch: a new reading of a room is a new generation of its timeline (the views' own state starts afresh)", async () => {
-  const scene = await open(false);
+  const scene = await open(false, false);
   try {
     const before = scene.first.snapshot().room!.timeline.generation;
     scene.first.setOthersDirect(false);
@@ -263,6 +270,171 @@ test("the authority epoch: a new reading of a room is a new generation of its ti
     await until(scene.changes, () => ordinary(shown(scene)) === 3 && shown(scene)!.room!.timeline.loading === false, "the ordinary history");
     assert.equal(shown(scene)!.room!.timeline.generation, after, "reading forward keeps the generation");
   } finally {
+    scene.shell.dispose();
+    await scene.world.close();
+  }
+});
+
+const WHOAMI = "/api/v1/whoami";
+const whoamiCalls = (scene: Scene) => scene.api.calls.filter((call) => call.name === "whoami");
+
+for (const way of ["the role confirmed (a room created)", "a demotion", "the identity read failing"] as const) {
+  test(`AUTH-01: a rooms frame purges privileged data before any read; nothing privileged until the identity confirms the role (${way})`, async () => {
+    const scene = await open(true, false);
+    try {
+      const violations: string[] = [];
+      // From the frame until the role is confirmed: nothing privileged rendered, no read with the switch started.
+      let guarded = false;
+      const look = (when: string) => {
+        if (!guarded) return;
+        const snapshot = shown(scene);
+        if (privileged(snapshot) > 0) violations.push(`read with the switch shown (${when})`);
+        if (listsAdminOnly(snapshot)) violations.push(`the administrator's room listed (${when})`);
+      };
+      scene.api.starting = (_name, othersDirect) => { look("a read starting"); if (guarded && othersDirect) violations.push("a read with the switch started"); };
+      const stop = scene.changes.subscribe(() => look("a change"));
+      // The identity read after the frame and the data reads are held: what is rendered meanwhile is checked.
+      scene.gate.hold(WHOAMI);
+      for (const path of ALL) scene.gate.holdAnswers(path);
+      const before = whoamiCalls(scene).length;
+      guarded = true;
+      if (way === "a demotion") scene.world.service.changeAccount("operator", "demote");
+      else await scene.world.join(scene.world.signIn("alice"), "created-meanwhile");
+      if (way === "the identity read failing") scene.world.service.fault = (operation) => operation === "whoami" ? new BlabberFailure("unavailable", "service unavailable", 503, null, null) : null;
+      await scene.gate.arrived(WHOAMI);
+      assert.ok(whoamiCalls(scene).length > before, "the identity is read after the frame");
+      const now = shown(scene);
+      assert.equal(privileged(now), 0, "nothing read with the switch is rendered while the identity read waits");
+      assert.equal(listsAdminOnly(now), false, "no room of which the operator is no member is listed while it waits");
+      assert.ok((now?.rooms.value ?? []).some((entry) => entry.room.id === "shared"), "member rooms stay listed");
+      assert.ok(scene.api.calls.every((call) => !call.othersDirect || call.signal.aborted), "every read with the switch was aborted");
+      // The data answers (read without the switch) arrive; then the identity's.
+      for (const path of ALL) scene.gate.releaseAnswers(path);
+      await until(scene.changes, () => ordinary(shown(scene)) === 3 && shown(scene)!.room!.timeline.loading === false, "the member room read again without the switch");
+      const identity = whoamiCalls(scene).at(-1)!;
+      if (way === "the role confirmed (a room created)") guarded = false;
+      scene.gate.release(WHOAMI);
+      await identity.settled;
+      if (way === "the identity read failing") {
+        assert.equal(privileged(shown(scene)), 0, "a failed identity read restores nothing privileged");
+        assert.equal(listsAdminOnly(shown(scene)), false);
+        scene.world.service.fault = () => null;
+        // The shell reads the identity again after its back-off; that read confirms the role.
+        guarded = false;
+        await scene.world.page.advance(SHELL_TIMING.firstRetryMs);
+      }
+      if (way === "a demotion") {
+        await until(scene.changes, () => shown(scene)?.identity.admin === false && ordinary(shown(scene)) === 3 && shown(scene)!.rooms.value !== null, "demoted");
+        assert.equal(shown(scene)!.othersDirect, false);
+      } else await until(scene.changes, () => privileged(shown(scene)) === WORKSPACE_TIMING.pageSize && listsAdminOnly(shown(scene)), "the privileged reads again once the role is confirmed");
+      stop();
+      assert.deepEqual(violations, [], "nothing privileged rendered or read before the role was confirmed");
+    } finally {
+      scene.world.service.fault = () => null;
+      scene.shell.dispose();
+      await scene.world.close();
+    }
+  });
+}
+
+test("AUTH-01: a workspace without privileged data keeps its view on a rooms frame and reads the list and the identity again", async () => {
+  const world = await openWorld();
+  try {
+    await rooms(world);
+    const alice = world.signIn("alice");
+    const gate = new Gate();
+    const api = new RecordingApi(browserFetch(alice.cookie, world.bridge.origin, gate.before, gate.after), world.bridge.origin);
+    const shell = new Shell({ api, clock: world.page, live: world.live(alice), identity: SHELL_TIMING, identified: () => undefined, timing: WORKSPACE_TIMING,
+      signedOut: () => undefined, reconnected: () => undefined });
+    shell.identify();
+    const scene = { shell } as Scene;
+    const changes = follows(shell);
+    await until(changes, () => shown(scene)?.live.kind === "live", "alice live");
+    const workspace = signedIn(shell.snapshot())!;
+    workspace.openRoom("shared", null);
+    await until(workspace, () => workspace.snapshot().room?.timeline.loading === false && workspace.snapshot().room!.roster.value !== null, "alice's room");
+    const read = workspace.snapshot().room!.timeline.messages.length;
+    assert.ok(read > 0);
+    gate.hold(WHOAMI);
+    await world.join(alice, "joined-meanwhile");
+    await gate.arrived(WHOAMI);
+    assert.equal(workspace.snapshot().room!.timeline.messages.length, read, "the timeline stays");
+    assert.ok(workspace.snapshot().room!.roster.value !== null && workspace.snapshot().rooms.value !== null, "the roster and the list stay");
+    gate.release(WHOAMI);
+    await until(workspace, () => (workspace.snapshot().rooms.value ?? []).some((entry) => entry.room.id === "joined-meanwhile"), "the list read again");
+    shell.dispose();
+  } finally { await world.close(); }
+});
+
+test("AUTH-02: losing a room read under the epoch reduces it: nothing of another room's cached privileged timeline renders", async () => {
+  const scene = await open(false, false);
+  try {
+    // A second room, read as administrator; then the demotion, unannounced (no socket).
+    scene.first.openRoom("admin-only", null);
+    await until(scene.changes, () => shown(scene)?.room?.id === "admin-only" && shown(scene)!.room!.roster.value !== null && !shown(scene)!.room!.timeline.loading, "the administrator's room read");
+    scene.world.service.changeAccount("operator", "demote");
+    for (const path of [ROOMS, HISTORY]) scene.gate.holdAnswers(path);
+    scene.first.retryRoster("admin-only");
+    await until(scene.changes, () => shown(scene)?.rooms.value === null, "the epoch reduced by the room's not-found");
+    // Back to the member room: its fresh read waits.
+    scene.first.openRoom("shared", null);
+    assert.equal(privileged(shown(scene)), 0, "nothing of the cached privileged timeline");
+    assert.equal(shown(scene)!.room!.timeline.messages.length, 0, "nothing cached for the member room");
+    assert.ok(whoamiCalls(scene).length > 0 && scene.api.calls.at(-1) !== undefined, "the identity is read again");
+    for (const path of [ROOMS, HISTORY]) scene.gate.releaseAnswers(path);
+    await until(scene.changes, () => shown(scene)?.identity.admin === false && ordinary(shown(scene)) === 3 && !shown(scene)!.room!.timeline.loading, "the member room under the new authority");
+    assert.equal(privileged(shown(scene)), 0);
+    assert.equal(shown(scene)!.othersDirect, false);
+  } finally {
+    scene.shell.dispose();
+    await scene.world.close();
+  }
+});
+
+test("TEST-01: obsolete answers delivered despite the abort apply nothing: an identity success and a refusal, a privileged page", async () => {
+  const scene = await open(false, true);
+  try {
+    // An identity refusal and then a success of another account, both answered after newer reads started.
+    for (const obsolete of ["401", "another account"] as const) {
+      const held = whoamiCalls(scene).length;
+      scene.gate.holdAnswers(WHOAMI);
+      if (obsolete === "401") scene.world.service.fault = (operation) => operation === "whoami" ? new BlabberFailure("unauthorized", "sign in", 401, null, null) : null;
+      else scene.operator.cookie.value = scene.world.service.signIn("carol", scene.operator.cookie.value);
+      scene.shell.identify();
+      await scene.gate.arrived(WHOAMI);
+      const older = whoamiCalls(scene)[held]!;
+      scene.world.service.fault = () => null;
+      if (obsolete === "another account") scene.operator.cookie.value = scene.world.service.signIn("operator", scene.operator.cookie.value);
+      scene.shell.identify();
+      await scene.gate.arrivedAll(WHOAMI, 2);
+      assert.equal(older.signal.aborted, true, "the older read was aborted at the newer one");
+      const workspace = signedIn(scene.shell.snapshot());
+      // Only the older answer is handed over: the newer is still held.
+      scene.gate.releaseOne(WHOAMI);
+      await older.settled;
+      assert.ok(workspace !== null && signedIn(scene.shell.snapshot()) === workspace && shown(scene)!.identity.userId === "operator", `the obsolete ${obsolete} is not applied`);
+      assert.equal(scene.signedOut.length, 0, "nothing signed out");
+      scene.gate.releaseAnswers(WHOAMI);
+      await whoamiCalls(scene).at(-1)!.settled;
+    }
+    // A privileged page answered despite the abort, while the ordinary read of the new epoch waits.
+    await until(scene.changes, () => shown(scene)?.identity.userId === "operator" && shown(scene)!.othersDirect === false || privileged(shown(scene)) === WORKSPACE_TIMING.pageSize, "settled");
+    const current = signedIn(scene.shell.snapshot())!;
+    if (!current.snapshot().othersDirect) { current.openRoom("shared", null); current.setOthersDirect(true); }
+    await until(scene.changes, () => privileged(current.snapshot()) === WORKSPACE_TIMING.pageSize && !current.snapshot().room!.timeline.loading, "the switch's page");
+    scene.gate.holdAnswers(HISTORY);
+    current.loadOlder("shared");
+    await scene.gate.arrived(HISTORY);
+    const page = scene.api.calls.filter((call) => call.othersDirect).at(-1)!;
+    current.setOthersDirect(false);
+    assert.equal(page.signal.aborted, true, "the privileged read was aborted at the switch going off");
+    await scene.gate.arrivedAll(HISTORY, 2);
+    scene.gate.releaseOne(HISTORY);
+    await page.settled;
+    assert.equal(privileged(current.snapshot()), 0, "the obsolete privileged page is not applied");
+    scene.gate.releaseAnswers(HISTORY);
+  } finally {
+    scene.world.service.fault = () => null;
     scene.shell.dispose();
     await scene.world.close();
   }

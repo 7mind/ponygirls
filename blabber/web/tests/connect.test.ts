@@ -22,6 +22,7 @@ import { readTokenFile, resolveConnection } from "../../../nix/pkg/pi-extensions
 const TOKEN = "Zk3vQ9hT2mXa7LrN5pWcB8sDyE1uG4jH6oKtVfIqRzM";
 const OTHER = "AAAAQ9hT2mXa7LrN5pWcB8sDyE1uG4jH6oKtVfIqRzM";
 const ENTITIES: Readonly<Record<string, string>> = { "&amp;": "&", "&lt;": "<", "&gt;": ">", "&quot;": "\"", "&#x27;": "'", "&#39;": "'" };
+function same(actual: unknown, expected: unknown, what: string): void { assert.ok(JSON.stringify(actual) === JSON.stringify(expected), what); }
 /** The shells the command is typed into; it names bash for itself. */
 const SHELLS = ["sh", "bash"] as const;
 const CTRL_C = "\u0003";
@@ -40,10 +41,12 @@ function piped(shell: string, home: string, input: string) {
 
 /**
  * The command run by `shell` in `home` on a pseudo-terminal: `answer` is typed once the prompt was shown (the failure
- * bound of the helper ends a run that hangs). Returns its exit status, whether it asked, and whether `secret` appeared
- * in what the terminal showed (never the text itself).
+ * bound of the helper ends a run that hangs). Returns its exit status, whether it asked, whether `secret` appeared in
+ * what the terminal showed (never the text itself), and, as the prompt was shown and before anything was typed, whether
+ * the token file existed, empty, in a directory and with a mode only the user can use (`private`; nothing of it read).
  */
-function terminal(shell: string, home: string, answer: string, secret: string): { status: number; asked: boolean; shown: boolean } {
+interface TerminalRun { status: number; asked: boolean; shown: boolean; atPrompt: { exists: boolean; empty: boolean; private: boolean } | null }
+function terminal(shell: string, home: string, answer: string, secret: string): TerminalRun {
   const work = mkdtempSync(join(tmpdir(), "blabber-pty-"));
   writeFileSync(join(work, "command"), command());
   writeFileSync(join(work, "answer"), answer);
@@ -56,7 +59,8 @@ command, answer, secret = read("command").decode(), read("answer"), read("secret
 pid, fd = pty.fork()
 if pid == 0:
     os.execvpe(shell, [shell, "-c", command], {"HOME": home, "PATH": os.environ["PATH"], "TERM": "dumb"})
-shown, asked, bound = b"", False, time.monotonic() + 15
+shown, asked, bound, at_prompt = b"", False, time.monotonic() + 15, None
+target = os.path.join(home, ".config", "blabber", "token")
 while True:
     ready, _, _ = select.select([fd], [], [], max(0.0, bound - time.monotonic()))
     if not ready:
@@ -70,13 +74,17 @@ while True:
     shown += chunk
     if not asked and prompt in shown:
         asked = True
+        exists = os.path.isfile(target)
+        mode = os.stat(target).st_mode & 0o777 if exists else None
+        folder = os.stat(os.path.dirname(target)).st_mode & 0o777 if exists else None
+        at_prompt = {"exists": exists, "empty": exists and os.path.getsize(target) == 0, "private": mode == 0o600 and folder == 0o700}
         os.write(fd, answer)
 _, status = os.waitpid(pid, 0)
-print(json.dumps({"status": os.waitstatus_to_exitcode(status), "asked": asked, "shown": secret in shown}))
+print(json.dumps({"status": os.waitstatus_to_exitcode(status), "asked": asked, "shown": secret in shown, "atPrompt": at_prompt}))
 `;
   const run = spawnSync("python3", ["-c", script, work, shell, home, STORE_PROMPT.trim()], { env: { PATH: process.env.PATH }, encoding: "utf8" });
   assert.equal(run.status, 0, "the terminal helper ran");
-  return JSON.parse(run.stdout) as { status: number; asked: boolean; shown: boolean };
+  return JSON.parse(run.stdout) as TerminalRun;
 }
 
 test("R10: the storage command creates the token file privately, stores what is pasted, and never overwrites a file", () => {
@@ -100,6 +108,7 @@ test("R10: in a terminal it asks only once the file exists, shows nothing pasted
     const home = mkdtempSync(join(tmpdir(), "blabber-connect-tty-"));
     const stored = terminal(shell, home, `${TOKEN}\n`, TOKEN);
     assert.ok(stored.status === 0 && stored.asked, `it asked and stored (${shell})`);
+    same(stored.atPrompt, { exists: true, empty: true, private: true }, `at the prompt, before any input: the private destination exists, empty (${shell})`);
     assert.equal(stored.shown, false, `what was pasted is not shown (${shell})`);
     assert.ok(readFileSync(tokenFile(home), "utf8") === `${TOKEN}\n`, "the token is stored");
     const refused = terminal(shell, home, `${OTHER}\n`, OTHER);
