@@ -28,6 +28,7 @@
     "tests",
     "tests-browser",
     "vite.config.ts",
-    "../contract-suite/src"
+    "../contract-suite/src",
+    "../api-shapes"
   ]
 }
