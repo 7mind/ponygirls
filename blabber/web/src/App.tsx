@@ -150,11 +150,16 @@ export function App({ environment }: { environment: Environment }) {
 /** A workspace's views and its account outlet, the outlet after them (a sibling of their `<main>`). */
 function Session({ workspace, children }: { workspace: Workspace; children: ReactNode }) {
   const snapshot = useSyncExternalStore(workspace.subscribe, workspace.snapshot);
+  // While an own operation is in flight the outlet is not replaced (its request would be aborted): the reduction's new
+  // node follows at the settlement.
+  const operating = useSyncExternalStore(ownOperation.watch, ownOperation.inFlight);
+  const [outlet, setOutlet] = useState(snapshot.authority);
+  if (!operating && outlet !== snapshot.authority) setOutlet(snapshot.authority);
   return <>
     {children}
     {/* A new node at every reduction of authority: the shared module has no unmount of its own; it ends the area of an
         outlet that left the document (its reads aborted, nothing it rendered kept) and mounts a new one afresh. */}
-    <div key={`account-outlet:${snapshot.authority}`} data-account-outlet="" data-account-user-id={snapshot.identity.userId} hidden />
+    <div key={`account-outlet:${outlet}`} data-account-outlet="" data-account-user-id={snapshot.identity.userId} hidden />
   </>;
 }
 

@@ -44,7 +44,8 @@ hit's room at its message, or "Back to results" when retention removed it).
   only the newest read's answer is applied. A workspace is one credential (an account and its `Identity.tokenId`); it
   ends at once, with everything it read and every request it has under way, when the credential is lost or may have
   been replaced: the socket's 4401 (the signed-out state is shown, then the identity is read; while the person's own
-  session change is in flight the page holds instead, see C3 below), a `401` (signed out, or the same hold),
+  session change is in flight the page holds instead, see C3 below), a `401` to a workspace read (the same as the 4401:
+  only the identity read's answer concludes "signed out"),
   `409 actor-mismatch`, the account module's `account:changed` or another tab's notice (nothing is shown while the
   identity is read), and an identity of another account or `tokenId` (its workspace replaces the old one, which has
   ended before the new one reads anything; another account with the notice of view 3e). Within a workspace every read
@@ -76,7 +77,10 @@ hit's room at its message, or "Back to results" when retention removed it).
   credential, whichever way the page learns it (the socket's 4401, a `401` to a workspace read, a `401` to the identity
   read), ends the workspace at once as always (its data, requests and acts go) but the shell holds: the masthead without
   an account and the same account outlet stay in the document, the page does not conclude "signed out", tells the module
-  nothing, reads nothing and sends no act; a notice of another tab or the module's `account:changed` waits. Once the
+  nothing, reads nothing and sends no act; the identification a notice of another tab or the module's `account:changed`
+  asks for waits. A notice of another account or "signed out" during the operation ends the workspace at once and holds
+  the same way (a notice of the same account is remembered and clears nothing); the account outlet is not replaced and
+  a reconnect of the socket does not make the module re-verify until the operation has settled. Once the
   operation has settled (an answer, a refusal, the module's own request deadline), the hold is over: the page is in its
   ordinary identifying state (with "cannot reach its server" and Retry when the read gets no answer) and identifies once;
   a redeemed link instead reloads the page. Every own operation that settled is followed by one identification, also

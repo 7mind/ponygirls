@@ -12,8 +12,9 @@ import assert from "node:assert/strict";
 import { after, before, test } from "node:test";
 import { pathToFileURL } from "node:url";
 import type { BrowserContext, Page } from "playwright-core";
+import { LIVE_TIMING } from "../src/live.ts";
 import { EPOCH, INVITE_CODE, openWorld, PASSWORD, RESET_CODE, type World } from "./harness.ts";
-import { indicator, lacks, main, message, roster, same, shows, timeline } from "./scenes.ts";
+import { indicator, lacks, main, message, redacted, roster, same, shows, timeline } from "./scenes.ts";
 
 let world: World;
 before(async () => { world = await openWorld(); });
@@ -25,6 +26,8 @@ const WAIT_MS = 15_000;
  * fakes: the context's clock drives it). */
 const { ACCOUNT_REQUEST_TIMEOUT_MS: MODULE_DEADLINE_MS } = await import(pathToFileURL(new URL("../../../shared/account-web/account-client.js", import.meta.url).pathname).href) as { ACCOUNT_REQUEST_TIMEOUT_MS: number };
 const SECOND_MS = 1_000;
+/** A close of the socket that is no end of the session ("try again later"): the page reconnects. */
+const RECONNECT_CLOSE = 1013;
 const COOKIE = "blabber-dev";
 const OTHER_PASSWORD = "another synthetic password";
 
@@ -44,11 +47,13 @@ async function session(context: BrowserContext): Promise<string> {
 const connected = (page: Page) => page.locator('button.conn[data-state="connected"]');
 
 /** A fresh profile signed in as alice, `tab` at `hash` with its socket connected, everything of the account plane. */
-async function signedIn(hash: string): Promise<{ context: BrowserContext; tab: Page; errors: string[] }> {
+function signedIn(hash: string): Promise<{ context: BrowserContext; tab: Page; errors: string[] }> { return signedInAs("alice", hash); }
+
+async function signedInAs(account: string, hash: string): Promise<{ context: BrowserContext; tab: Page; errors: string[] }> {
   world.releaseAccounts();
   const { context, page: tab, errors } = await world.context();
   world.fullAccounts = true;
-  await world.signIn(context, "alice");
+  await world.signIn(context, account);
   await tab.goto(`${world.origin}/${hash}`);
   await connected(tab).waitFor();
   return { context, tab, errors };
@@ -97,8 +102,8 @@ async function watchSignedOut(page: Page): Promise<() => Promise<boolean>> {
 /** Changes alice's password in the module's Password section; the requests from the submission on are recorded. */
 async function changePassword(tab: Page, current: string): Promise<string[]> {
   await tab.evaluate(() => { location.hash = "#account/password"; });
-  await tab.getByLabel("Current password").fill(current);
-  await tab.getByLabel("New password").fill(OTHER_PASSWORD);
+  await redacted(() => tab.getByLabel("Current password").fill(current), "type the current password");
+  await redacted(() => tab.getByLabel("New password").fill(OTHER_PASSWORD), "type the new password");
   const requested = record(tab);
   await tab.getByRole("button", { name: "Change password" }).click();
   return requested;
@@ -106,7 +111,7 @@ async function changePassword(tab: Page, current: string): Promise<string[]> {
 
 /** Opens the link of `code` in `tab` (its form in the signed-in outlet), then the room `room` beside it. */
 async function openLink(tab: Page, code: string, room: string): Promise<void> {
-  await tab.goto(`${world.origin}/?link#account-enroll=${code}`);
+  await redacted(() => tab.goto(`${world.origin}/?link#account-enroll=${code}`), "open the enrollment address");
   await tab.locator('[data-account-outlet] form[data-view="enrollment"]').waitFor();
   await connected(tab).waitFor();
   await tab.evaluate((hash) => { location.hash = hash; }, `#/room/${room}`);
@@ -116,8 +121,8 @@ async function openLink(tab: Page, code: string, room: string): Promise<void> {
 async function redeem(tab: Page, after: string): Promise<string[]> {
   const form = tab.locator('form[data-view="enrollment"]');
   if (after === "carol") await form.getByLabel("E-mail").fill("carol@example.net");
-  await form.getByLabel("Password", { exact: true }).fill(PASSWORD);
-  await form.getByLabel("Enter the 6-digit code the app shows").fill("123456");
+  await redacted(() => form.getByLabel("Password", { exact: true }).fill(PASSWORD), "type the password");
+  await redacted(() => form.getByLabel("Enter the 6-digit code the app shows").fill("123456"), "type the one-time code");
   const requested = record(tab);
   await form.locator('button[type="submit"]').click();
   return requested;
@@ -229,6 +234,96 @@ for (const operation of OPERATIONS) {
     }
   });
 }
+
+/** Records every failed request of the password change (the module's abort among them). */
+function failures(tab: Page): string[] {
+  const failed: string[] = [];
+  tab.on("requestfailed", (request) => { if (new URL(request.url()).pathname === "/api/account/v1/profile/password") failed.push("the password change failed"); });
+  return failed;
+}
+
+/** Marks the account outlet in the document now; `outletKept` says whether that node is still the page's outlet. */
+async function markOutlet(tab: Page): Promise<void> {
+  await tab.locator("[data-account-outlet]").evaluate((element) => { (window as unknown as { c3Outlet: Element }).c3Outlet = element; });
+}
+const outletKept = (tab: Page): Promise<boolean> => tab.evaluate(() => document.querySelector("[data-account-outlet]") === (window as unknown as { c3Outlet: Element }).c3Outlet);
+
+/** Once the page has concluded after the held change: signed in as `account`, or at sign-in. */
+const concluded = (tab: Page, account: string): Promise<void> =>
+  tab.locator("form[data-account-login]").or(tab.getByRole("button", { name: `Account: ${account}` })).waitFor();
+
+test("C3: a password change, a `rooms` frame that starts a new authority epoch reaching the page ahead of the session's end: the outlet is not replaced and the request not aborted; the tab ends signed in", async () => {
+  const room = "c3-rooms-frame";
+  await world.join("alice", room);
+  await world.say("alice", room, "alice's words in a room of others");
+  // An administrator's page that shows a room of others: a `rooms` frame purges it, a new authority epoch.
+  const { context, tab, errors } = await signedInAs("operator", `#/room/${room}`);
+  world.answerFirst = true;
+  try {
+    await message(tab, 1).waitFor();
+    const old = await session(context);
+    const failed = failures(tab);
+    world.holdAccount("/profile/password");
+    await changePassword(tab, PASSWORD);
+    await world.accountWaiting("/profile/password");
+    await markOutlet(tab);
+    // A room appears in the administrator's list: the `rooms` frame; the page purges and reads its identity.
+    const identified = tab.waitForResponse((response) => new URL(response.url()).pathname === "/api/v1/whoami", { timeout: WAIT_MS });
+    await world.join("alice", `${room}-after`);
+    await identified;
+    assert.equal(await outletKept(tab), true, "the account outlet with the submitting form is not replaced");
+    // Only then the server ends the old session (4401), and then its answer arrives.
+    world.service.signOut(old);
+    await indicator(tab).waitFor({ state: "detached" });
+    world.releaseAccount("/profile/password");
+    await concluded(tab, "operator");
+    same(failed, [], "the password change was not aborted");
+    assert.equal(await tab.getByRole("button", { name: "Account: operator" }).count(), 1, "the tab ends signed in");
+    assert.equal(await cookieAccount(context), "operator", "the browser holds the new session");
+    assert.equal(errors.length, 0, `no page error or policy violation (${errors.length})`);
+  } finally {
+    world.answerFirst = false;
+    world.releaseAccounts();
+    world.fullAccounts = false;
+    await context.close();
+  }
+});
+
+test("C3: a password change, the socket opened again with the ended cookie ahead of its 4401: the account module is not made to re-verify, the request not aborted; the tab ends signed in", async () => {
+  const { context, tab, errors } = await signedIn("#/rooms");
+  world.answerFirst = true;
+  try {
+    const old = await session(context);
+    const failed = failures(tab);
+    world.holdAccount("/profile/password");
+    await changePassword(tab, PASSWORD);
+    await world.accountWaiting("/profile/password");
+    // The socket ends (not 4401); its next attempt waits at the server's door while the old session ends.
+    world.liveHeld = true;
+    world.service.live.closeSockets("alice", RECONNECT_CLOSE);
+    await tab.locator('button.conn[data-state="reconnecting"]').waitFor({ state: "attached" });
+    const reopened = tab.waitForEvent("websocket", { timeout: WAIT_MS });
+    await tab.clock.runFor(LIVE_TIMING.firstRetryMs);
+    await reopened;
+    world.service.signOut(old);
+    // The socket opens with the ended cookie, then the server closes it with 4401.
+    world.releaseLive();
+    await indicator(tab).waitFor({ state: "detached" });
+    world.releaseAccount("/profile/password");
+    await concluded(tab, "alice");
+    same(failed, [], "the password change was not aborted");
+    assert.equal(await tab.getByRole("button", { name: "Account: alice" }).count(), 1, "the tab ends signed in");
+    assert.equal(await cookieAccount(context), "alice", "the browser holds the new session");
+    assert.equal(errors.length, 0, `no page error or policy violation (${errors.length})`);
+  } finally {
+    world.answerFirst = false;
+    world.liveHeld = false;
+    world.releaseLive();
+    world.releaseAccounts();
+    world.fullAccounts = false;
+    await context.close();
+  }
+});
 
 test("C3 edge: the session ends while nothing of the person's own is in flight: the sign-in card at once, as before", async () => {
   const { context, tab, errors } = await signedIn("#account/password");

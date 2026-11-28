@@ -6,22 +6,27 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import type { IdentityNotice } from "../src/notices.ts";
+import { ApiFailure, FAILURE_CODE } from "../src/api.ts";
 import { Shell, SHELL_TIMING, type ShellState } from "../src/shell.ts";
 import { WORKSPACE_TIMING, type Workspace } from "../src/workspace.ts";
 import { BlabberFailure } from "../../contract-suite/src/client.ts";
-import { browserFetch, Gate, NO_OWN_OPERATION, openWorld, OwnSwitch, RecordingApi, until, type Changes, type Person, type World } from "./support.ts";
+import { browserFetch, Gate, heedlessFetch, NO_OWN_OPERATION, openWorld, OwnSwitch, RecordingApi, until, type Changes, type Person, type World } from "./support.ts";
 
-interface Opened { shell: Shell; gate: Gate; api: RecordingApi; signedOut: number[]; identified: IdentityNotice[]; changes: Changes; failing: { network: boolean }; own: OwnSwitch }
+interface Opened { shell: Shell; gate: Gate; api: RecordingApi; signedOut: number[]; identified: IdentityNotice[]; changes: Changes; failing: { network: boolean }; aborts: { ignored: boolean }; own: OwnSwitch }
 
 /** A shell over the person's browser, its requests passing a gate; the workspace's own changes count as the shell's. */
 function open(world: World, person: Person, live: boolean): Opened {
   const gate = new Gate();
   // `failing.network`: the requests fail as on a network that is down.
   const failing = { network: false };
-  const api = new RecordingApi(browserFetch(person.cookie, world.bridge.origin, async (body, path) => {
+  const browser = browserFetch(person.cookie, world.bridge.origin, async (body, path) => {
     if (failing.network) throw new TypeError("network down");
     await gate.before(body, path);
-  }, gate.after), world.bridge.origin);
+  }, gate.after);
+  // `aborts.ignored`: the requests sent from now on are answered even when the page aborted them (`heedlessFetch`).
+  const aborts = { ignored: false };
+  const heedless = heedlessFetch(person.cookie, world.bridge.origin, gate);
+  const api = new RecordingApi((input, init) => aborts.ignored ? heedless(input, init) : browser(input, init), world.bridge.origin);
   const signedOut: number[] = [];
   const identified: IdentityNotice[] = [];
   const own = new OwnSwitch();
@@ -36,7 +41,7 @@ function open(world: World, person: Person, live: boolean): Opened {
       return () => { outer(); inner?.(); };
     },
   };
-  return { shell, gate, api, signedOut, identified, changes, failing, own };
+  return { shell, gate, api, signedOut, identified, changes, failing, aborts, own };
 }
 
 const kind = (opened: Opened): ShellState["kind"] => opened.shell.snapshot().kind;
@@ -314,14 +319,20 @@ test("C3: notices wait while an own operation is in flight; after it settled, a 
     await opened.own.start();
     const calls = opened.api.calls.length;
     const reads = whoamis(opened);
-    opened.shell.noticed({ kind: "signed-out" });
+    // A notice of the same account is remembered.
     opened.shell.noticed({ kind: "identity", userId: "alice", tokenId: "a credential of another tab" });
     assert.equal(kind(opened), "signed-in", "nothing concluded");
     assert.ok(first.snapshot().rooms.value !== null, "nothing cleared");
     assert.equal(opened.api.calls.length, calls, "nothing read");
+    // A notice that ends the actor clears the workspace at once and holds; the identification waits.
+    opened.shell.noticed({ kind: "signed-out" });
+    assert.equal(kind(opened), "held", "held at the notice");
+    assert.equal(first.snapshot().rooms.value, null, "cleared at once");
+    assert.equal(opened.api.calls.length, calls, "nothing read");
     // The session ends before the answer, which never comes: the module's own deadline settles the operation.
     world.service.signOut(alice.cookie.value);
-    await until(opened.changes, () => kind(opened) === "held", "held");
+    // From here on an answer is handed over even when its read was aborted: only the shell's own check keeps it out.
+    opened.aborts.ignored = true;
     opened.gate.holdAnswers("/api/v1/whoami");
     await opened.own.settle();
     await opened.gate.arrived("/api/v1/whoami");
@@ -333,12 +344,103 @@ test("C3: notices wait while an own operation is in flight; after it settled, a 
     opened.gate.passAnswers("/api/v1/whoami");
     opened.shell.noticed({ kind: "identity", userId: "alice", tokenId: "the other tab's credential" });
     await until(opened.changes, () => account(opened) === "alice", "alice, by the newer read");
-    opened.gate.releaseAnswers("/api/v1/whoami");
-    await stale.settled;
-    assert.equal(account(opened), "alice", "the stale 401 applies nothing");
-    assert.equal(opened.signedOut.length, 0, "never signed out");
     assert.deepEqual(opened.identified.at(-1), { kind: "identity", userId: "alice", tokenId: tokenOf(opened) }, "the settlement's identification is announced");
+    const current = workspaceOf(opened);
+    const announced = opened.identified.length;
+    opened.gate.releaseAnswers("/api/v1/whoami");
+    const delivered = await stale.failure;
+    assert.ok(delivered instanceof ApiFailure && delivered.code === FAILURE_CODE.unauthorized, "the old read's 401 was handed over to the shell despite its abort");
+    assert.equal(account(opened), "alice", "the stale 401 applies nothing");
+    assert.equal(workspaceOf(opened), current, "the same workspace");
+    assert.equal(opened.identified.length, announced, "nothing announced for it");
+    assert.equal(opened.signedOut.length, 0, "never signed out");
     opened.shell.dispose();
+  } finally { await world.close(); }
+});
+
+test("C3: a workspace read's 401 for the old cookie, delivered after the answer installed the new cookie and the settlement's read started: the identity is read again; signed in on the new credential, announced", async () => {
+  const world = await openWorld();
+  try {
+    const { alice, opened, first } = await signedInAlice(world, false);
+    const token = tokenOf(opened);
+    await opened.own.start();
+    // The server ended the old session; a list read with the old cookie gets its 401, which is on its way.
+    const fresh = world.service.signIn("alice", alice.cookie.value);
+    opened.gate.holdAnswers("/api/v1/rooms");
+    first.retryRooms();
+    await opened.gate.arrived("/api/v1/rooms");
+    // The answer with the new cookie arrived; the operation settled and its identification started.
+    alice.cookie.value = fresh;
+    opened.gate.hold("/api/v1/whoami");
+    await opened.own.settle();
+    await opened.gate.arrived("/api/v1/whoami");
+    assert.equal(kind(opened), "signed-in", "no sign of the end before the settlement");
+    const announced = opened.identified.length;
+    opened.gate.releaseAnswers("/api/v1/rooms");
+    await until(opened.changes, () => kind(opened) !== "signed-in", "the workspace's end");
+    assert.equal(first.snapshot().rooms.value, null, "nothing of the ended workspace is kept");
+    opened.gate.release("/api/v1/whoami");
+    await until(opened.changes, () => account(opened) === "alice", "alice's workspace of the new credential");
+    assert.notEqual(tokenOf(opened), token, "the new credential");
+    assert.deepEqual(opened.identified.slice(announced), [{ kind: "identity", userId: "alice", tokenId: tokenOf(opened) }], "the other tabs are told the new credential");
+    opened.shell.dispose();
+  } finally { await world.close(); }
+});
+
+test("C3: another tab's notice of another account while an own operation is in flight: the workspace is cleared at once and held; the identification waits for the settlement; nothing of the first account later", async () => {
+  const world = await openWorld();
+  try {
+    const { alice, opened, first } = await signedInAlice(world, false);
+    await opened.own.start();
+    // Another tab of the same browser signed in as bob: the browser's cookie is bob's; no socket tells this page.
+    alice.cookie.value = world.service.signIn("bob", alice.cookie.value);
+    const calls = opened.api.calls.length;
+    const seen: Array<string | null> = [];
+    opened.changes.subscribe(() => { seen.push(account(opened)); });
+    opened.shell.noticed({ kind: "identity", userId: "bob", tokenId: "bob's credential in the other tab" });
+    assert.equal(kind(opened), "held", "held at the notice");
+    assert.equal(first.snapshot().rooms.value, null, "nothing of alice's workspace at the notice");
+    assert.equal(opened.api.calls.length, calls, "nothing read while the operation is in flight");
+    // The operation settles without changing the cookie; its identification is held on its way.
+    opened.gate.holdAnswers("/api/v1/whoami");
+    await opened.own.settle();
+    await opened.gate.arrived("/api/v1/whoami");
+    assert.equal(kind(opened), "booting", "the ordinary identifying state, nothing of alice's");
+    opened.gate.releaseAnswers("/api/v1/whoami");
+    await until(opened.changes, () => account(opened) === "bob", "bob's workspace");
+    assert.ok(!seen.includes("alice"), "alice's workspace never came back");
+    assert.equal(opened.signedOut.length, 0, "the account module is not told of a sign-out");
+    opened.shell.dispose();
+  } finally { await world.close(); }
+});
+
+test("C3: the first identification's announcement survives a read that supersedes it: a second tab's delayed first 401 and its notice, after a link's reload", async () => {
+  const world = await openWorld();
+  try {
+    const browser = world.signIn("alice");
+    // The second tab opened after the old session ended; its first read's 401 is on its way.
+    world.service.signOut(browser.cookie.value);
+    const second = open(world, browser, false);
+    second.gate.holdAnswers("/api/v1/whoami");
+    second.shell.identify();
+    await second.gate.arrived("/api/v1/whoami");
+    // The redeeming tab reloaded with the cookie of the session the link started (bob's reset link); its first read.
+    browser.cookie.value = world.service.signIn("bob", undefined);
+    const redeeming = open(world, browser, false);
+    redeeming.gate.holdAnswers("/api/v1/whoami");
+    redeeming.shell.identify();
+    await redeeming.gate.arrived("/api/v1/whoami");
+    second.gate.releaseAnswers("/api/v1/whoami");
+    await until(second.changes, () => kind(second) === "signed-out", "the second tab's 401");
+    assert.deepEqual(second.identified, [{ kind: "signed-out" }], "the second tab announces signed out");
+    redeeming.shell.noticed({ kind: "signed-out" });
+    await redeeming.gate.arrivedAll("/api/v1/whoami", 2);
+    redeeming.gate.releaseAnswers("/api/v1/whoami");
+    await until(redeeming.changes, () => account(redeeming) === "bob", "the redeeming tab signed in");
+    assert.deepEqual(redeeming.identified, [{ kind: "identity", userId: "bob", tokenId: tokenOf(redeeming) }], "the redeeming tab announces its identity");
+    second.shell.noticed(redeeming.identified[0]!);
+    await until(second.changes, () => account(second) === "bob", "the second tab signed in");
+    for (const page of [second, redeeming]) page.shell.dispose();
   } finally { await world.close(); }
 });
 
@@ -391,3 +493,29 @@ for (const code of ["rate-limited", "unavailable"] as const) {
     });
   }
 }
+
+test("C5: a workspace read's 401 during the Retry-After pause, after a trigger asked: exactly one identity read, at the deadline", async () => {
+  const world = await openWorld();
+  try {
+    const { alice, opened, first } = await signedInAlice(world, false);
+    const retryAfterMs = 2_000;
+    world.service.fault = (operation) => operation === "whoami" ? new BlabberFailure("rate-limited", "wait", 429, retryAfterMs, null) : null;
+    opened.shell.identify();
+    await opened.api.calls.at(-1)!.settled;
+    world.service.fault = () => null;
+    const before = whoamis(opened);
+    opened.shell.identify();
+    world.service.signOut(alice.cookie.value);
+    first.retryRooms();
+    await until(opened.changes, () => kind(opened) === "signed-out", "the workspace's end");
+    assert.equal(whoamis(opened), before, "no read before the deadline");
+    await world.page.advance(retryAfterMs - 1);
+    assert.equal(whoamis(opened), before, "not a millisecond before the deadline");
+    await world.page.advance(1);
+    assert.equal(whoamis(opened), before + 1, "one read at the deadline");
+    await opened.api.calls.filter((call) => call.name === "whoami").at(-1)!.settled;
+    assert.equal(kind(opened), "signed-out", "signed out by the identity read's answer");
+    assert.equal(whoamis(opened), before + 1, "only one");
+    opened.shell.dispose();
+  } finally { world.service.fault = () => null; await world.close(); }
+});
