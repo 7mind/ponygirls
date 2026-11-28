@@ -102,25 +102,27 @@ test("2c, 7f: loading; 2j: an error with Retry keeps what was read", async () =>
   });
 });
 
-test("a refusal that is not a Failure of the contract on a room's read is a failed read (no answer), not an empty or lost room", async () => {
+test("a refusal that is not a Failure of the contract on a room's read is an answer with an error (invalid-response), not offline, not an empty or lost room", async () => {
   await world.join("alice", "askew");
   const seq = await world.say("alice", "askew", "already here");
   await scene(world, "alice", "#/rooms", async ({ page }) => {
     // A not-found without its reason: no Failure of the contract, so neither a lost room nor an empty one.
     await page.route("**/api/v1/history", (route) => route.fulfill({ status: 404, contentType: "application/json", body: JSON.stringify({ code: "not-found", message: "no such room" }) }));
     await page.evaluate(() => { location.hash = "#/room/askew"; });
-    const offline = bar(page);
-    await offline.waitFor();
-    same(await offline.getAttribute("data-state"), "offline", "the state of a read that got no answer it can trust");
-    await shows(offline, "Offline.", "the bar's text");
+    // The server answered: the notice of an answer with an error, not the connection bar's "Offline".
+    const alert = page.getByRole("alert").filter({ hasText: "New messages could not be read" });
+    await alert.waitFor();
+    await shows(alert, "The server answered with an error.", "the notice's text");
+    assert.equal(await bar(page).count(), 0, "no connection bar: the server did answer");
+    same(await page.locator("button.conn").getAttribute("data-state"), "connected", "the connection indicator stays connected");
     await page.getByRole("heading", { name: "askew" }).waitFor();
     assert.equal(await page.getByRole("heading", { name: "You are not a member of this room" }).count(), 0, "not a lost room");
     assert.equal(await timeline(page).getByText("No messages yet.", { exact: true }).count(), 0, "not an empty room");
     assert.equal(await message(page, seq).count(), 0);
     await page.unroute("**/api/v1/history");
-    await offline.getByRole("button", { name: "Reconnect" }).click();
+    await alert.getByRole("button", { name: "Retry" }).click();
     await message(page, seq).waitFor();
-    await offline.waitFor({ state: "detached" });
+    await alert.waitFor({ state: "detached" });
   });
 });
 
