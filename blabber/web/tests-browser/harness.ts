@@ -64,6 +64,9 @@ export interface World {
   origin: string;
   /** While set, the live socket's upgrades are refused at the page's origin (the connection fails). */
   liveDown: boolean;
+  /** While set, the live socket's upgrades wait at the page's origin; `releaseLive` lets the waiting ones through. */
+  liveHeld: boolean;
+  releaseLive(): void;
   /** Every request the page sent to `/api/`, by path. */
   requests: string[];
   browser: Browser;
@@ -195,7 +198,8 @@ export async function openWorld(): Promise<World> {
   const service = contractService(scheduler, memoryProfile("allowed"));
   let bridge: HttpBridge | null = null;
   const requests: string[] = [];
-  const state = { liveDown: false };
+  const state = { liveDown: false, liveHeld: false };
+  const held: Array<() => void> = [];
   const beats: Heartbeats[] = [];
   const server: Server = createServer((request, response) => {
     const path = (request.url ?? "/").split("?")[0]!;
@@ -206,6 +210,7 @@ export async function openWorld(): Promise<World> {
   });
   server.on("upgrade", (request, socket, head) => {
     if (state.liveDown) { socket.destroy(); return; }
+    if (state.liveHeld) { held.push(() => server.emit("upgrade", request, socket, head)); return; }
     requests.push((request.url ?? "").split("?")[0]!);
     const counted: Heartbeats = { pings: 0, pongs: 0, ended: false };
     beats.push(counted);
@@ -237,14 +242,21 @@ export async function openWorld(): Promise<World> {
     scheduler, service, bridge, origin, requests, browser,
     get liveDown() { return state.liveDown; },
     set liveDown(value: boolean) { state.liveDown = value; },
+    get liveHeld() { return state.liveHeld; },
+    set liveHeld(value: boolean) { state.liveHeld = value; },
+    releaseLive() { state.liveHeld = false; for (const next of held.splice(0)) next(); },
     async context(options = {}) {
       const context = await browser.newContext({ viewport: { width: options.width ?? 1440, height: options.height ?? 900 }, locale: "en-GB", timezoneId: "UTC",
         colorScheme: options.colorScheme ?? "light", serviceWorkers: "block" });
       const page = await context.newPage();
       const errors: string[] = [];
       page.on("pageerror", (error) => errors.push(error.message));
-      // The browser's own line for an answer that is not 2xx (the account module's 404s, a 401) is no page error.
-      page.on("console", (message) => { if (message.type() === "error" && !message.text().startsWith("Failed to load resource:")) errors.push(message.text()); });
+      // The browser's own lines for an answer that is not 2xx (the account module's 404s, a 401) and for a socket that
+      // could not connect are no page error.
+      page.on("console", (message) => {
+        const line = message.text();
+        if (message.type() === "error" && !line.startsWith("Failed to load resource:") && !/^WebSocket connection to '.*' failed/.test(line)) errors.push(line);
+      });
       await page.clock.install({ time: TEST_EPOCH_MS });
       await page.clock.pauseAt(TEST_EPOCH_MS);
       page.setDefaultTimeout(15_000);
