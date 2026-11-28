@@ -24,7 +24,7 @@ import { SWITCH_REFUSED } from "../src/Moderation.tsx";
 import { Shell, SHELL_TIMING, type ShellState } from "../src/shell.ts";
 import { WORKSPACE_TIMING, type Workspace, type WorkspaceSnapshot } from "../src/workspace.ts";
 import { enter, open, puller, stored, type Opened } from "./participating.ts";
-import { Gate, heedlessFetch, openWorld, openWorldWith, RecordingApi, until, type Changes, type World } from "./support.ts";
+import { Gate, heedlessFetch, NO_OWN_OPERATION, openWorld, openWorldWith, RecordingApi, until, type Changes, type World } from "./support.ts";
 import { READING_ROOM } from "./view-props.ts";
 
 function same(actual: unknown, expected: unknown, what: string): void { assert.ok(isDeepStrictEqual(actual, expected), what); }
@@ -275,7 +275,7 @@ test("P11: after a rooms frame with the switch on and the identity read held, th
     const gate = new Gate();
     const api = new RecordingApi(heedlessFetch(operator.cookie, world.bridge.origin, gate), world.bridge.origin);
     const shell = new Shell({ api, clock: world.page, live: world.live(operator), identity: SHELL_TIMING, identified: () => undefined, timing: WORKSPACE_TIMING,
-      signedOut: () => undefined, reconnected: () => undefined });
+      signedOut: () => undefined, reconnected: () => undefined, own: NO_OWN_OPERATION });
     const changes: Changes = { subscribe(listener) {
       let inner: (() => void) | null = null;
       const follow = () => { inner?.(); inner = signedIn(shell.snapshot())?.subscribe(listener) ?? null; };

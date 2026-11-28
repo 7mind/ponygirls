@@ -144,7 +144,9 @@ test("a search wakes nobody and changes nothing: it only reads", async () => {
 test("the counts are told in words: an exact count for lexical search, the ranking window for search by meaning, and pages within it", async () => {
   const w = await world(ALL_MODES);
   const bob = await attach(w.contract, "bob", ROOM, "reviewer");
-  for (const body of ["harbour one", "harbour two", "harbour three"]) await bob.post([], body);
+  // Every meadow word moves a message away from the query "harbour" in the scripted vectors: #3 is the nearest, #1 the
+  // farthest. The lexical leg ranks the newest first, so both legs of Hybrid rank #3, #2, #1, and so does their fusion.
+  for (const body of ["harbour one, meadow and pasture", "harbour two, meadow", "harbour three"]) await bob.post([], body);
   const first = await runTool(w.session, "c1", { action: "search", query: "harbour", limit: 2 }, never);
   const tail = (text: string): string[] => text.split("\n").filter((line) => line.startsWith("[blabber ") && !/ rank \d+ · | sender \(/.test(line)).map((line) => line.slice(17));
   assert.deepEqual(tail(first.text), [
@@ -590,10 +592,12 @@ test("a later page continues the ranking it started in: no fallback to another m
 test("the answer's words are accurate: ordered by rank within each part, and the candidate window as the contract describes it", async () => {
   const w = await world([SearchMode.Lexical, SearchMode.Hybrid]);
   const bob = await attach(w.contract, "bob", ROOM, "reviewer");
-  await bob.post([], "harbour from bob");
+  // Every meadow word moves a message away from the query "harbour" in the scripted vectors, and the lexical leg ranks
+  // the newest first: both legs of Hybrid rank bob's second message 1, the user's 2 and bob's first 3.
+  await bob.post([], "harbour from bob, meadow and pasture");
   const pavel = await w.contract.person("pavel");
   await pavel.join(new JoinRequest(ROOM, "", undefined), never);
-  await pavel.say(new SayRequest(ROOM, [], "harbour from the user", undefined, "s1"), never);
+  await pavel.say(new SayRequest(ROOM, [], "harbour from the user, meadow", undefined, "s1"), never);
   await bob.post([], "harbour again from bob");
   const lines = (await runTool(w.session, "c", { action: "search", query: "harbour" }, never)).text.split("\n");
   const ranks = lines.filter((line) => / rank \d+ · /.test(line)).map((line) => Number(/ rank (\d+) · /.exec(line)![1]));
