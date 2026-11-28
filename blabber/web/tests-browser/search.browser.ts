@@ -18,11 +18,13 @@ import { audit, holding, main, message, redacted, same, scene, shows, text, unti
 import { composer } from "./participants.ts";
 
 let world: World;
-/** A world whose service has an embedding endpoint: Lexical, Semantic and Hybrid for both kinds. */
+/** What a service with an embedding endpoint serves: Lexical, Semantic and Hybrid for both kinds. */
+const EVERY_MODE = { modes: [SearchMode.Lexical, SearchMode.Semantic, SearchMode.Hybrid], directModes: [SearchMode.Lexical, SearchMode.Semantic, SearchMode.Hybrid] };
+/** A world whose service has an embedding endpoint. */
 let semantic: World;
 before(async () => {
   world = await openWorld();
-  semantic = await openWorldServing({ modes: [SearchMode.Lexical, SearchMode.Semantic, SearchMode.Hybrid], directModes: [SearchMode.Lexical, SearchMode.Semantic, SearchMode.Hybrid] });
+  semantic = await openWorldServing(EVERY_MODE);
 });
 after(async () => { await world.close(); await semantic.close(); });
 
@@ -200,6 +202,9 @@ test("paging up to the ranking window: Semantic pages of 20 in their mode until 
 });
 
 test("an unavailable with its wait on a later page is retried in the same mode; while the route waits, Previous page, a mode change and Enter send nothing; the newest is sent once at the deadline", async () => {
+  // A world of its own: Semantic and Hybrid count every embedded message in scope, so in the shared `semantic` this search
+  // of all of alice's rooms would count the 1,000 messages of the window case's room too.
+  const semantic = await openWorldServing(EVERY_MODE);
   await semantic.join("alice", "retried");
   const agent = await semantic.agent("bob", "retrier", "retried");
   for (let index = 0; index < PAGE_LIMIT + 5; index++) await agent.post(`retried line ${index}`);
@@ -219,7 +224,7 @@ test("an unavailable with its wait on a later page is retried in the same mode; 
       await search(page, field(page), "retried");
       await answered(page);
       sentSince(semantic, "alice", start, [asked({ mode: SearchMode.Hybrid })], "automatic: Hybrid");
-      same(await text(page.locator("[data-search-summary]")), "Mode Hybrid (automatic) · 25 messages in the candidate window of 2,000 · in 2 rooms", "automatic: Hybrid");
+      same(await text(page.locator("[data-search-summary]")), "Mode Hybrid (automatic) · 25 messages in the candidate window of 2,000 · in 1 room", "automatic: Hybrid");
       refuse(1);
       const next = received(semantic, "alice").length;
       await page.getByRole("button", { name: "Next page" }).click();
@@ -255,7 +260,7 @@ test("an unavailable with its wait on a later page is retried in the same mode; 
       sentSince(semantic, "alice", log, [asked({ mode: SearchMode.Lexical })], "the newest: Lexical, the first page");
       await audit(page, "after the retries");
     });
-  } finally { semantic.service.fault = () => null; }
+  } finally { await semantic.close(); }
 });
 
 test("9g, N16: a hit opens the room at the message; one that retention removed says so, and Back to results returns to the results", async () => {

@@ -16,8 +16,10 @@ import { contractService, memoryProfile, openMemoryWorld } from "../src/memory/w
 import { blabberClientContract } from "../src/suite/index.ts";
 import { requestLive, upgradeHeaders, websocketKey } from "../src/websocket.ts";
 
+// The in-memory leg serves search by meaning over the scripted vectors; `memoryProfile` itself, which the dashboard's
+// cases use, serves Lexical only, as a service without an embedding endpoint.
 for (const othersDirect of ["allowed", "refused"] as const) {
-  const profile = memoryProfile(othersDirect);
+  const profile = { ...memoryProfile(othersDirect), scriptedEmbedding: true };
   blabberClientContract(`in-memory service, othersDirect ${othersDirect}`, profile, () => openMemoryWorld(profile));
 }
 
