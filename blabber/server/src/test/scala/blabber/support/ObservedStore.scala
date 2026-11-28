@@ -35,6 +35,7 @@ final class ExhaustedStore(underlying: ChatStore) extends ChatStore {
 }
 
 class ForwardingTransaction(underlying: ChatTransaction) extends ChatTransaction {
+  def connection: Option[java.sql.Connection] = underlying.connection
   def room(id: String): Option[Room] = underlying.room(id)
   def lockRoom(id: String): Option[Room] = underlying.lockRoom(id)
   def lockOrCreateRoom(id: String, retentionDays: Int, createdBy: String, createdAt: Instant): Room = underlying.lockOrCreateRoom(id, retentionDays, createdBy, createdAt)
@@ -71,4 +72,34 @@ class ForwardingTransaction(underlying: ChatTransaction) extends ChatTransaction
   def purgeSource(id: String): Unit = underlying.purgeSource(id)
   def chatMessagesOf(bytes: Int): Vector[Message] = underlying.chatMessagesOf(bytes)
   def searchIndex(query: RetrievalQuery, vector: Option[List[Double]]): RetrievalPage = underlying.searchIndex(query, vector)
+}
+
+/** A store with barriers a test arms: each completes once, when the store reaches its point, so that a test waits for
+  * a state of an operation instead of polling for it. `beforeLock`: the next `lockRoom` is about to wait for the room's
+  * lock (the barrier completes before the statement); `afterPendingRead`: the next pull read has read its messages
+  * (its last statement); `beforeTransaction`: a step that runs before the next transaction starts. */
+final class HookedStore(underlying: ChatStore) extends ChatStore {
+  private val lock = new java.util.concurrent.atomic.AtomicReference(Option.empty[java.util.concurrent.CompletableFuture[Unit]])
+  private val pendingRead = new java.util.concurrent.atomic.AtomicReference(Option.empty[java.util.concurrent.CompletableFuture[Unit]])
+  private val nextTransaction = new java.util.concurrent.atomic.AtomicReference(Option.empty[IO[Unit]])
+  def transaction[A](work: ChatTransaction => A): IO[A] = IO(nextTransaction.getAndSet(None)).flatMap(_.sequence_) *>
+    underlying.transaction(transaction => work(new ForwardingTransaction(transaction) {
+      override def lockRoom(id: String): Option[Room] = { lock.getAndSet(None).foreach(_.complete(())); super.lockRoom(id) }
+      override def pending(participant: Participant, after: Int, head: Int, limit: Int): Option[Pending] = {
+        val read = super.pending(participant, after, head, limit)
+        pendingRead.getAndSet(None).foreach(_.complete(()))
+        read
+      }
+    }))
+  private def armed(slot: java.util.concurrent.atomic.AtomicReference[Option[java.util.concurrent.CompletableFuture[Unit]]]): IO[IO[Unit]] = IO {
+    val reached = new java.util.concurrent.CompletableFuture[Unit]
+    slot.set(Some(reached))
+    IO.fromCompletableFuture(IO.pure(reached))
+  }
+  /** Armed now; the returned wait completes when the next `lockRoom` starts. */
+  def beforeLock: IO[IO[Unit]] = armed(lock)
+  /** Armed now; the returned wait completes when the next pull read has read its messages. */
+  def afterPendingRead: IO[IO[Unit]] = armed(pendingRead)
+  /** `step` runs before the next transaction starts. */
+  def beforeTransaction(step: IO[Unit]): IO[Unit] = IO(nextTransaction.set(Some(step)))
 }

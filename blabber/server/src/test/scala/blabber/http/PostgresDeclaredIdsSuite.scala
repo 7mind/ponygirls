@@ -1,6 +1,6 @@
 package blabber.http
 
-import blabber.auth.{ChatIdentityHistory, DeclaredIds}
+import blabber.auth.{ChatIdentityHistory, DeclaredIds, SqlStanding}
 import blabber.domain.ConfigFault
 import blabber.support.{ChatSuite, Fixtures, PostgresAdapter}
 import cats.effect.{IO, Ref, Resource}
@@ -19,7 +19,7 @@ final class PostgresDeclaredIdsSuite extends ChatSuite {
     notices <- Resource.eval(Ref.of[IO, Vector[String]](Vector.empty))
     storage = new SharedAccountStorage(ConnectionTransactions.jdbc(database), (c, fingerprints) => new ChatIdentityHistory(c, fingerprints))
     routes <- Routes.create(Fixtures.limits, PostgresAdapter.chatStore(database), Fixtures.live,
-      _ => AccountBackend(storage, new DeclaredIds(line => notices.update(_ :+ line)).installation(storage)), told = true)
+      _ => AccountBackend(storage, new DeclaredIds(line => notices.update(_ :+ line)).installation(storage), (_, current) => new SqlStanding(current)), told = true)
   } yield new Installed(routes, database, notices)).use(body)))
 
   private def recorded(database: JdbcDatabase): IO[Map[String, Boolean]] = database.transaction { c =>

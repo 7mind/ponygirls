@@ -44,7 +44,7 @@ final class EmberSuite extends ChatSuite {
     waiting <- server.post("pull", Accounts.Bob, pull(25000)).start
     _ <- eventually("the pull waits")(server.routes.world.signals.subscribers("deploy-sync").map(_ == 1))
     posted <- server.post("post", Accounts.Alice, """{"room":"deploy-sync","sessionKey":"pi:a1","to":[],"body":"over the wire","replyTo":null,"requestId":"r1"}""")
-    _ = assertEquals(posted.statusCode, 200, posted.body)
+    _ = assertEquals(posted.statusCode, 200)
     reply <- waiting.joinWithNever
     result = api.PullResult.codecJson.decode(Wire.ctx, io.circe.parser.parse(reply.body).fold(throw _, identity)).fold(throw _, identity)
     _ = assertEquals((reply.statusCode, result.messages.map(_.body), result.next), (200, List("over the wire"), 1))

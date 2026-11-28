@@ -1,15 +1,16 @@
 package blabber.auth
 
-import blabber.domain.{AccountType, Caller, CredentialKind, Fault, FaultCode, FaultReason}
+import blabber.domain.{AccountType, Caller, CallerCheck, CredentialKind, Fault, FaultCode, FaultReason}
 import blabber.http.{Admission, Admitted, Callers, LiveSessions, Served}
 import cats.effect.{IO, Ref}
 import cats.syntax.all.*
 import io.circe.Json
+import java.sql.Connection
 import java.time.Duration
 import org.http4s.{Header, Request, Response, Status}
 import org.typelevel.ci.CIString
 import org.typelevel.vault.Key
-import ponygirls.auth.{AccountFailure, AccountLifecycle, AccountRefusal, AccountRefused, AccountStorage, AttemptLimiter, BearerSecretPasswords, CallerReads,
+import ponygirls.auth.{AccountFailure, AccountLifecycle, AccountSql, AccountUser, Authority, Captured, ImperativeAccountSql, AccountRefusal, AccountRefused, AccountStorage, AttemptLimiter, BearerSecretPasswords, CallerReads,
   CallerRefusal, CallerRefused, ClientAddress, CredentialEndpoint, DeclarativeAccountService, DeclaredInstallation, Identified, ImperativeRuntime,
   IndexingPolicy, IndexingService}
 import ponygirls.auth.boundary.{BoundaryRefused, ConfigRefused, CookieValue, CredentialAccept, Refusal, SecureAttribute, SessionCookies}
@@ -65,12 +66,13 @@ object Accounts {
   private def accountType(wire: String): AccountType = AccountType.values.find(_.wire == wire)
     .getOrElse(throw new IllegalStateException("account invariant: an account type the configuration does not admit"))
   /** The caller of a credential the shared module identified: the account, the kind of the credential, its id, the
-    * display name of the directory entry and the effective administrator flag (never for a bearer token). */
-  def caller(identified: Identified): Caller = {
+    * display name of the directory entry and the effective administrator flag (never for a bearer token); `check` reads
+    * it again inside a chat transaction. */
+  def caller(identified: Identified, check: CallerCheck): Caller = {
     val authority = identified.captured.authority
     val browser = identified.captured.presented.cookie
     Caller(authority.userId, accountType(authority.userType), identified.displayName, if (browser) CredentialKind.BrowserSession else CredentialKind.Bearer,
-      authority.tokenId, identified.administrator && browser)
+      authority.tokenId, identified.administrator && browser, check)
   }
 
   /** The account protocol's failure code of an error on the account plane (the shared protocol's body and statuses). */
@@ -103,19 +105,68 @@ object Accounts {
 /** The callers of Blabber's own routes through the shared `ServiceCallers`: each route's kind of credential, the same-origin
   * proof of a write, the actor rule; the shared `recheck` after the body and after every wait; the cookie renewed on the
   * response. */
-final class AccountCallers(callers: ServiceCallers[BlabberAuth, Identified]) extends Callers {
+final class AccountCallers(callers: ServiceCallers[BlabberAuth, Identified], standing: TransactionStanding) extends Callers {
   private def route(admission: Admission): CallerRoute = CallerRoute(CredentialAccept.BearerOrCookie, admission.served match {
     case Served.Bearer => RouteCredential.Bearer
     case Served.BrowserSession => RouteCredential.BrowserSession
     case Served.Either => RouteCredential.Either
   }, admission.write, if (admission.actor) ActorRule.Required else ActorRule.NotRequired)
-  private def admitted(identified: Identified): Admitted = Admitted(Accounts.caller(identified), identified.captured)
+  /** The caller, read again in a chat transaction through `standing`: the same account and credential, the role now. */
+  private def check(captured: Captured): CallerCheck = new CallerCheck {
+    def current(caller: Caller, connection: Option[Connection]): Caller =
+      standing.standing(connection, captured).fold(throw Fault.unauthorized)(Accounts.caller(_, this))
+  }
+  private def admitted(identified: Identified): Admitted = Admitted(Accounts.caller(identified, check(identified.captured)), identified.captured)
   private def faults(admission: Admission)(work: IO[Identified]): IO[Admitted] =
     work.adaptError { case error => Accounts.fault(error, admission.served) }.map(admitted)
-  def admit(request: Request[IO], admission: Admission): IO[Admitted] = faults(admission)(callers.admit(request, route(admission)))
+  def admit(request: Request[IO], admission: Admission): IO[Admitted] = faults(admission)(callers.admit(AccountCallers.schemed(request), route(admission)))
   def recheck(request: Request[IO], admission: Admission, admitted: Admitted): IO[Admitted] =
-    faults(admission)(callers.recheck(request, route(admission), admitted.credential))
+    faults(admission)(callers.recheck(AccountCallers.schemed(request), route(admission), admitted.credential))
   def delivered(response: Response[IO], admitted: Admitted): Response[IO] = callers.renewed(response, admitted.credential)
+}
+
+object AccountCallers {
+  private val AuthorizationName = CIString("Authorization")
+  private val Scheme = "Bearer "
+  /** R49: the scheme of `Authorization` is case-insensitive (HTTP); the shared module reads `Bearer ` only, so the scheme
+    * of each such header is spelled `Bearer` here, at Blabber's edge, and nothing else of the request changes. */
+  def schemed(request: Request[IO]): Request[IO] =
+    if (!request.headers.headers.exists(h => h.name == AuthorizationName && h.value.regionMatches(true, 0, Scheme, 0, Scheme.length) && !h.value.startsWith(Scheme))) request
+    else request.withHeaders(org.http4s.Headers(request.headers.headers.map { h =>
+      if (h.name == AuthorizationName && h.value.regionMatches(true, 0, Scheme, 0, Scheme.length)) Header.Raw(h.name, Scheme + h.value.substring(Scheme.length)) else h
+    }))
+}
+
+/** A credential's standing read on the connection of a chat store's transaction (the caller's [[CallerCheck]]): empty once
+  * it no longer authenticates the same account and credential, otherwise with the display name and the effective role
+  * now. */
+trait TransactionStanding {
+  def standing(connection: Option[Connection], captured: Captured): Option[Identified]
+}
+
+/** [[TransactionStanding]] on the transaction's connection to the shared tables, under the published configuration: the
+  * decision of `DeclarativeAccountService.identify` (a configured token first, then the merged directory's issued
+  * tokens or browser sessions, the administrator flag of a browser session by `ImperativeAccountSql.administrator`)
+  * from the module's connection-level reads. The module offers that decision only in a transaction of its own
+  * (`identify`, `standing`), which cannot be the chat store's: this is the one place Blabber composes it. */
+final class SqlStanding(current: () => BlabberAuth) extends TransactionStanding {
+  def standing(connection: Option[Connection], captured: Captured): Option[Identified] = {
+    val c = connection.getOrElse(throw new IllegalStateException("account invariant: a chat transaction without a connection to the account tables"))
+    val s = current()
+    val presented = captured.presented
+    def displayName(users: Vector[AccountUser], id: String): Option[String] = users.find(user => user.id == id && user.enabled).map(_.displayName)
+    val configured = Option.when(!presented.cookie)(s.configured.authenticate(presented.secret)).flatten
+    val found: Option[Identified] = configured match {
+      case Some(token) => displayName(s.users, token.userId).map(name =>
+        Identified(Captured(Authority(token.userId, token.userType, token.tokenId), presented), name, administrator = false))
+      case None =>
+        val users = ImperativeAccountSql.directory(c, s.imperative, s.declared)
+        val credential = if (presented.cookie) AccountSql.browser(c, users, presented.secret) else AccountSql.bearer(c, users, presented.secret)
+        credential.flatMap(found => displayName(users, found.userId).map(name => Identified(Captured(Authority(found.userId, found.userType, found.tokenId),
+          presented), name, presented.cookie && ImperativeAccountSql.administrator(c, s.imperative, s.declared, found.userId))))
+    }
+    found.filter(_.captured.authority == captured.authority)
+  }
 }
 
 /** The live socket's origin rule (design 4.5): the one `Origin` of an upgrade is one of the published configuration's
@@ -194,9 +245,12 @@ final class AccountLayer private (val service: DeclarativeAccountService[Blabber
 object AccountLayer {
   /** `respond`: the service's JSON answer; `labelled`: the account-plane response with the account and credential the
     * request log names; `log`: the lifecycle's failures, reinstatements and security events, one line each. */
+  /** `standing`: how a caller is read in a chat transaction, over the service and the published configuration
+    * ([[SqlStanding]] where the chat store and the shared tables are one database). */
   def create(storage: AccountStorage, installation: DeclaredInstallation[BlabberAuth], initial: BlabberAuth, runtime: ImperativeRuntime,
     indexing: IndexingPolicy, limiter: AttemptLimiter, respond: (Status, Json) => Response[IO], labelled: (Response[IO], String, String) => Response[IO],
-    bodyTimeout: FiniteDuration, log: String => IO[Unit]): IO[AccountLayer] = cats.effect.Deferred[IO, blabber.http.LiveHub].map { live =>
+    bodyTimeout: FiniteDuration, standing: (DeclarativeAccountService[BlabberAuth], () => BlabberAuth) => TransactionStanding,
+    log: String => IO[Unit]): IO[AccountLayer] = cats.effect.Deferred[IO, blabber.http.LiveHub].map { live =>
     val published = new java.util.concurrent.atomic.AtomicReference[Either[Throwable, BlabberAuth]](Right(initial))
     val current: () => BlabberAuth = () => published.get.fold(throw _, identity)
     val lifecycle = AccountLifecycle.Observed(
@@ -207,6 +261,7 @@ object AccountLayer {
     val guard = new LoginGuard(limiter)
     val plane = AccountPlanes(service, current, guard, respond, (response, captured) => labelled(response, captured.authority.userId, captured.authority.tokenId),
       bodyTimeout, log)
-    new AccountLayer(service, published, live, new AccountCallers(Accounts.callers(service)), new AccountOrigins(current), guard.routes(plane))
+    new AccountLayer(service, published, live, new AccountCallers(Accounts.callers(service), standing(service, current)), new AccountOrigins(current),
+      guard.routes(plane))
   }
 }

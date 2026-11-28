@@ -95,8 +95,12 @@ function sessionCookie(header: string | undefined): string | undefined {
   return values[0]?.slice(PLAIN_HTTP_COOKIE.length + 1);
 }
 
+/** R50: two credentials (a bearer token beside the session cookie, or two `Authorization` headers) are both, and neither
+ * is evaluated. */
 function credentialOf(request: IncomingMessage): Credential {
-  const authorization = single(request, "Authorization");
+  const authorizations = request.headersDistinct.authorization ?? [];
+  if (authorizations.length > 1) return { kind: "both" };
+  const authorization = authorizations[0];
   const cookie = sessionCookie(single(request, "Cookie"));
   if (authorization !== undefined && cookie !== undefined) return { kind: "both" };
   if (authorization !== undefined) return { kind: "bearer", token: BEARER.test(authorization) ? authorization.slice(BEARER_LENGTH) : "" };
@@ -138,6 +142,13 @@ function versionChecked(request: IncomingMessage): void {
   }
 }
 
+/** Every request but versions and health names one of the service's hosts (the bridge's) in exactly one `Host` (R52). */
+function hostChecked(request: IncomingMessage, origin: string): void {
+  const hosts = request.headersDistinct.host ?? [];
+  const name = (hosts[0] ?? "").replace(/:\d+$/, "").toLowerCase();
+  if (hosts.length !== 1 || name !== new URL(origin).hostname) throw forbidden("disallowed host");
+}
+
 /**
  * The live route up to the switch, in the server's order (`http/Http.scala`, `live`): the version, the caller, one
  * `Origin` among `origins`, an HTTP/1.1 upgrade to websocket (else `invalid`, ruling R33) with one valid key of version
@@ -145,6 +156,7 @@ function versionChecked(request: IncomingMessage): void {
  */
 function liveAdmission(service: MemoryBlabber, request: IncomingMessage, origins: readonly string[]): LiveCaller | null {
   versionChecked(request);
+  hostChecked(request, origins[0]!);
   const caller = service.liveCaller(liveCredential(request));
   const origin = request.headersDistinct.origin;
   if (origin === undefined || origin.length !== 1 || !origins.includes(origin[0]!)) throw forbidden("the live socket needs the service's own origin");
@@ -158,16 +170,19 @@ function liveAdmission(service: MemoryBlabber, request: IncomingMessage, origins
 }
 
 /**
- * The credential of an upgrade as the server identifies it today: an `Authorization` header decides alone (exactly one,
- * with the bearer scheme in any case; anything else is no credential, so the request goes on to the origin and is closed
- * with 4401), and a cookie counts only without one. A repeated or malformed cookie is no credential either.
+ * The credential of an upgrade: exactly one `Authorization` header with the bearer scheme in any case (R49); two headers,
+ * or one beside a session cookie, are two credentials and no credential at all (R50); anything else malformed is no
+ * credential, so the request goes on to the origin and is closed with 4401. A repeated or malformed cookie is no
+ * credential either.
  */
 function liveCredential(request: IncomingMessage): Credential {
   const authorization = request.headersDistinct.authorization;
-  if (authorization !== undefined) {
-    return authorization.length === 1 && BEARER.test(authorization[0]!) ? { kind: "bearer", token: authorization[0]!.slice(BEARER_LENGTH) } : { kind: "none" };
-  }
   const cookies = request.headersDistinct.cookie;
+  if (authorization !== undefined) {
+    const beside = cookies !== undefined && cookies.some((header) => header.split(";").some((part) => part.trim().startsWith(`${PLAIN_HTTP_COOKIE}=`)));
+    if (authorization.length !== 1 || beside) return { kind: "none" };
+    return BEARER.test(authorization[0]!) ? { kind: "bearer", token: authorization[0]!.slice(BEARER_LENGTH) } : { kind: "none" };
+  }
   if (cookies === undefined || cookies.length !== 1) return { kind: "none" };
   try {
     const session = sessionCookie(cookies[0]);
@@ -271,8 +286,13 @@ export async function openHttpBridge(service: MemoryBlabber, limits: ServiceLimi
         liveAdmission(service, request, origins);
         throw invalid("websocket upgrade required");
       }
-      versionChecked(request);
       const operation = routeOf(request.method, path ?? "");
+      // R52: versions and health need no credential and ignore Host, Origin and the version header.
+      if (operation !== "versions" && operation !== "health") {
+        versionChecked(request);
+        if (operation === undefined) throw new BlabberFailure(FAILURE_CODE.notFound, "unknown operation", null, null, null);
+        hostChecked(request, origins[0]!);
+      }
       if (operation === undefined) throw new BlabberFailure(FAILURE_CODE.notFound, "unknown operation", null, null, null);
       if (query !== undefined) throw invalid("query parameters are not supported");
       send(response, 200, await serve(service, operation, credentialOf(request), single(request, "Content-Type"), body, gone.signal), {});

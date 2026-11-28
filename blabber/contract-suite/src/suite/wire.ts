@@ -18,7 +18,7 @@ import { MarkReadRequest, MarkReadRequest_JsonCodec } from "@ponygirls/blabber-a
 import { PostRequest, PostRequest_JsonCodec } from "@ponygirls/blabber-api/blabber/api/PostRequest.js";
 import { PullRequest, PullRequest_JsonCodec } from "@ponygirls/blabber-api/blabber/api/PullRequest.js";
 import { SayRequest, SayRequest_JsonCodec } from "@ponygirls/blabber-api/blabber/api/SayRequest.js";
-import { FAILURE_CODE, FAILURE_STATUS, type FailureCode, isFailureCode, PROTOCOL_VERSION } from "../client.ts";
+import { FAILURE_CODE, FAILURE_STATUS, type FailureCode, PROTOCOL_VERSION } from "../client.ts";
 import { ACTOR_HEADER, VERSION_HEADER } from "../http.ts";
 import { CODEC_CONTEXT, type Codec, OPERATIONS } from "../operations.ts";
 import { agent, attachRequest, head, type Scenario, sessionKey, unique, type WireAccess, wireOf } from "./world.ts";
@@ -71,22 +71,16 @@ function assertFailure(answer: Answer, code: FailureCode): void {
   assert.equal(answer.status, FAILURE_STATUS[code]);
 }
 
-/** A refusal with one of the contract's codes, not fixed here, and without a reason (ruling R27 lists none for it). */
-function assertContractFailure(answer: Answer): void {
-  const failure = answer.json as { code?: unknown; reason?: unknown };
-  const code = failure.code;
-  assert.ok(typeof code === "string" && isFailureCode(code), JSON.stringify(answer.json));
-  assert.equal(answer.status, FAILURE_STATUS[code]);
-  assert.equal(failure.reason, null, JSON.stringify(answer.json));
-}
-
 export function wireCases(scenario: Scenario): void {
-  scenario("health and versions answer without a credential", ["wire"], async (world) => {
+  scenario("health and versions answer without a credential, and ignore Host, Origin and the version header (R52); any other route of another host is forbidden", ["wire"], async (world) => {
     const wire = wireOf(world);
     const health = await send(wire, "GET", OPERATIONS.health.path, {}, undefined);
     assert.deepEqual([health.status, health.json], [200, { ok: true }]);
     const versions = await send(wire, "GET", OPERATIONS.versions.path, {}, undefined);
     assert.deepEqual([versions.status, versions.json], [200, { current: PROTOCOL_VERSION, minimum: PROTOCOL_VERSION, supported: [PROTOCOL_VERSION] }]);
+    const elsewhere = { Host: "elsewhere.test", Origin: "https://elsewhere.test", [VERSION_HEADER]: "0.1.0" };
+    for (const path of [OPERATIONS.health.path, OPERATIONS.versions.path]) assert.equal((await send(wire, "GET", path, elsewhere, undefined)).status, 200, path);
+    assertFailure(await send(wire, "GET", OPERATIONS.whoami.path, { ...bearer(wire), Host: "elsewhere.test" }, undefined), FAILURE_CODE.forbidden);
   });
 
   scenario("a version the server does not list, or two version headers, is version-mismatch; a request without the header is served", ["wire"], async (world) => {
@@ -97,14 +91,18 @@ export function wireCases(scenario: Scenario): void {
     assert.equal((await send(wire, "GET", OPERATIONS.whoami.path, token, undefined)).status, 200);
   });
 
-  scenario("a missing or unknown credential is unauthorized; a bearer token and a session cookie together are refused", ["wire", "browsers"], async (world) => {
+  scenario("a missing or unknown credential is unauthorized; two credentials (a bearer token beside a session cookie, two Authorization headers) are unauthorized, whether or not one is valid (R50)", ["wire", "browsers"], async (world) => {
     const wire = wireOf(world);
     const version = { [VERSION_HEADER]: PROTOCOL_VERSION };
     assertFailure(await send(wire, "GET", OPERATIONS.whoami.path, version, undefined), FAILURE_CODE.unauthorized);
     assertFailure(await send(wire, "GET", OPERATIONS.whoami.path, { ...version, Authorization: `Bearer ${"A".repeat(43)}` }, undefined), FAILURE_CODE.unauthorized);
     const session = await wire.session("first");
     assertFailure(await send(wire, "GET", OPERATIONS.whoami.path, { ...version, Cookie: `${session.cookie}x` }, undefined), FAILURE_CODE.unauthorized);
-    assertContractFailure(await send(wire, "GET", OPERATIONS.whoami.path, { ...version, Cookie: session.cookie, Authorization: `Bearer ${wire.token("first")}` }, undefined));
+    assertFailure(await send(wire, "GET", OPERATIONS.whoami.path, { ...version, Cookie: session.cookie, Authorization: `Bearer ${wire.token("first")}` }, undefined), FAILURE_CODE.unauthorized);
+    assertFailure(await send(wire, "GET", OPERATIONS.whoami.path, { ...version, Authorization: [`Bearer ${wire.token("first")}`, `Bearer ${wire.token("second")}`] }, undefined),
+      FAILURE_CODE.unauthorized);
+    // R49: the scheme in any case is the bearer scheme.
+    for (const scheme of ["bearer", "BEARER"]) assert.equal((await send(wire, "GET", OPERATIONS.whoami.path, { ...version, Authorization: `${scheme} ${wire.token("first")}` }, undefined)).status, 200, scheme);
   });
 
   scenario("a browser request without the actor, or with a malformed one, is invalid; whoami needs none", ["wire", "browsers"], async (world) => {

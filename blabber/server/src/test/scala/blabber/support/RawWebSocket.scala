@@ -23,11 +23,17 @@ object RawFrame {
 }
 
 /** What the server answered an upgrade request with when it did not switch protocols. */
-final case class Refusal(status: Int, body: String)
+final case class Refusal(status: Int, body: String) {
+  override def toString: String = s"Refusal($status)"
+  /** The failure's code and reason, for comparisons that print nothing else. */
+  def code: Option[(String, Option[String])] = io.circe.parser.parse(body).toOption.map(json =>
+    (json.hcursor.get[String]("code").getOrElse("?"), json.hcursor.get[Option[String]]("reason").toOption.flatten))
+}
 
 /** A WebSocket client (RFC 6455) over a plain socket that does only what a test tells it: it answers no ping by itself,
   * and it sends frames a browser would not. Its frames are masked, as a client's must be. */
-final class RawWebSocket private (socket: Socket, in: DataInputStream) {
+/** `renewed`: the server's 101 answer set a session cookie with a value (nothing of it is kept). */
+final class RawWebSocket private (socket: Socket, in: DataInputStream, val renewed: Boolean) {
   private val random = new SecureRandom()
 
   def send(opcode: Int, payload: Array[Byte], fin: Boolean): IO[Unit] = declaring(opcode, payload.length.toLong, payload, fin)
@@ -92,7 +98,11 @@ object RawWebSocket {
     if (status == 101) {
       val expected = Base64.getEncoder.encodeToString(MessageDigest.getInstance("SHA-1").digest((key + Guid).getBytes(StandardCharsets.US_ASCII)))
       if (!header("Sec-WebSocket-Accept").contains(expected)) throw new AssertionError("no valid Sec-WebSocket-Accept: " + head)
-      Right(new RawWebSocket(socket, in))
+      val renewed = lines.tail.exists { line =>
+        val lower = line.toLowerCase
+        lower.startsWith("set-cookie:") && { val value = line.drop("set-cookie:".length).trim; value.startsWith("blabber-dev=") && !value.startsWith("blabber-dev=;") }
+      }
+      Right(new RawWebSocket(socket, in, renewed))
     } else {
       val length = header("Content-Length").map(_.toInt).getOrElse(throw new AssertionError("no Content-Length: " + head))
       val body = new String(in.readNBytes(length), StandardCharsets.UTF_8)

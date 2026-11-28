@@ -124,6 +124,7 @@ object PostgresChatStore {
   }
 
   private final class Transaction(c: Connection, index: PostgresRetrieval) extends ChatTransaction {
+    def connection: Option[Connection] = Some(c)
     def room(id: String): Option[Room] = rows(c, s"SELECT $RoomColumns FROM rooms WHERE id=?", id)(PostgresChatStore.room).headOption
     def lockRoom(id: String): Option[Room] = rows(c, s"SELECT $RoomColumns FROM rooms WHERE id=? FOR UPDATE", id)(PostgresChatStore.room).headOption
     def lockOrCreateRoom(id: String, retentionDays: Int, createdBy: String, createdAt: Instant): Room = {

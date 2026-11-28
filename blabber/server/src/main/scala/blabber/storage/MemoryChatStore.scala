@@ -55,6 +55,7 @@ object MemoryChatStore {
   }
 
   private final class Transaction(var state: State, indexed: String => Boolean) extends ChatTransaction {
+    def connection: Option[java.sql.Connection] = None
     private def existingRoom(id: String): Room = state.rooms.getOrElse(id, refuse("unknown room"))
     private def existingParticipant(id: Long): Participant = state.participants.getOrElse(id, refuse("unknown participant"))
     private def stored(room: String): SortedMap[Int, Stored] = state.messages.getOrElse(room, SortedMap.empty)

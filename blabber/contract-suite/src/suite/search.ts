@@ -66,12 +66,13 @@ export function searchCases(scenario: Scenario): void {
     assert.ok(capabilities.directModes.every((mode) => capabilities.modes.includes(mode)), capabilities.directModes.join(", "));
   });
 
-  scenario("a mode the capabilities do not list is unavailable with the fixed message", ["search", "browsers"], async (world, room) => {
+  scenario("a mode the capabilities do not list is unavailable with the fixed message and, as every 503, Retry-After (R51)", ["search", "browsers"], async (world, room) => {
     const person = await joined(world, "first", room);
     const capabilities = await person.client.capabilities(never);
     for (const mode of [SearchMode.Semantic, SearchMode.Hybrid].filter((candidate) => !capabilities.modes.includes(candidate))) {
       const failure = await refusedWith(FAILURE_CODE.unavailable, search(person.client, "harbour", mode, room, false, 10));
       assert.equal(failure.detail, NOT_CONFIGURED);
+      assert.ok(failure.retryAfterMs !== null && failure.retryAfterMs >= 1_000, "Retry-After on a 503");
     }
   });
 

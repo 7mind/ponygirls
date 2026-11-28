@@ -113,16 +113,32 @@ enum CredentialKind { case Bearer, BrowserSession }
 /** The caller of the service, as the account layer establishes it for one request. `accountId` is the owner part of
   * every handle the account holds; `credentialId` names the credential (a configured token id, `issued-<uuid>` or
   * `session-<uuid>`). `accountAdministrator` is the account's flag; administrator power exists only on a browser
-  * session: [[administrator]]. */
+  * session: [[administrator]]. `check` reads the caller again in the transaction that performs a protected effect or
+  * read ([[CallerCheck]]). */
 final case class Caller(
   accountId: String,
   accountType: AccountType,
   displayName: String,
   credential: CredentialKind,
   credentialId: String,
-  accountAdministrator: Boolean
+  accountAdministrator: Boolean,
+  check: CallerCheck
 ) {
   def administrator: Boolean = accountAdministrator && credential == CredentialKind.BrowserSession
+  /** The caller as the account system has it now, read in the store's transaction whose `connection` reaches the account
+    * tables (absent for the in-memory store); `unauthorized` once the credential no longer authenticates the account. */
+  def current(connection: Option[java.sql.Connection]): Caller = check.current(this, connection)
+}
+
+/** How a caller is read again inside the chat store's transaction that performs a protected effect or read, after its
+  * waits (a room lock, the embedding wait, a retry of a read): its credential still authenticates the same account and
+  * credential, and its role is the account's now. Raises `unauthorized` otherwise. */
+trait CallerCheck {
+  def current(caller: Caller, connection: Option[java.sql.Connection]): Caller
+}
+object CallerCheck {
+  /** The caller as it was admitted: for a service without an account system (the application's own tests). */
+  val Admitted: CallerCheck = (caller, _) => caller
 }
 
 /** Who reads a room through the account-level reads (history, roster, the room list): the account; whether it may

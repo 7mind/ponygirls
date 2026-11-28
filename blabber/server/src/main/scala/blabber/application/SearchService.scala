@@ -26,10 +26,10 @@ final case class Capabilities(modes: Vector[RetrievalMode], directModes: Vector[
   *  - per room R: `r:R` and `d:R:<caller's account>`; `x:R` too when the caller asked for others' direct messages and
   *    may (an administrator on a browser session where `othersDirectAllowed`), otherwise the request is `forbidden`.
   *
-  * The caller's standing is checked again (`standing`) after the query vector, and that caller reads the page. The scope
-  * is read in the transaction of the query and once more after it, with every hit's message under the reader's own
-  * predicates: when the two reads differ or a hit is gone or no longer readable, the page is discarded whole and read
-  * again, at most [[Attempts]] times, then R44. `queries`: the query client of the configured endpoint; without one only
+  * The caller is read again in each transaction that reads the page (after the query vector, and at each retry), and
+  * that caller reads it ([[Caller.current]]). The scope is read in the transaction of the query and once more after it,
+  * with every hit's message under the reader's own predicates: when the two reads differ or a hit is gone or no longer
+  * readable, the page is discarded whole and read again, at most [[Attempts]] times, then R44. `queries`: the query client of the configured endpoint; without one only
   * lexical search is served. `candidatesPerLeg`: the index's ranking window of a leg. `background`: the store through
   * the admission of work no request waits for (the projection at start). */
 final class SearchService(store: ChatStore, background: ChatStore, indexer: MessageIndexer, policy: ProjectionPolicy, time: TimeSource,
@@ -81,8 +81,10 @@ final class SearchService(store: ChatStore, background: ChatStore, indexer: Mess
   private def empty(mode: RetrievalMode): SearchPage = SearchPage(Vector.empty, mode, countScope(mode), 0L, rankingLimit(mode), 0L)
 
   /** One read of the page, or None when the scope changed while it was read or a hit is gone or no longer readable. */
-  private def attempt(caller: Caller, command: Search, vector: Option[List[Double]]): IO[Option[SearchPage]] = time.now.flatMap { now =>
+  private def attempt(admitted: Caller, command: Search, vector: Option[List[Double]]): IO[Option[SearchPage]] = time.now.flatMap { now =>
     store.transaction { transaction =>
+      // In the transaction that reads the page, after every wait: the credential, and the role this read is decided by.
+      val caller = admitted.current(transaction.connection)
       val before = readable(transaction, caller, command)
       val rooms = scope(before, caller, command)
       if (rooms.isEmpty) Some(empty(command.mode))
@@ -105,21 +107,21 @@ final class SearchService(store: ChatStore, background: ChatStore, indexer: Mess
     }
   }
 
-  /** `standing`: the caller's standing now, read again after the query vector (the `Callers` port's recheck). */
-  def search(caller: Caller, command: Search, standing: IO[Caller]): IO[SearchPage] = IO.defer {
+  def search(caller: Caller, command: Search): IO[SearchPage] = IO.defer {
     check(command.room.forall(_.matches(Syntax.RoomId)), "invalid room id")
     // A first read decides what the request may ask, and answers an empty scope without asking the endpoint.
-    store.transaction(transaction => scope(readable(transaction, caller, command), caller, command)).flatMap { rooms =>
+    store.transaction { transaction =>
+      val checked = caller.current(transaction.connection)
+      scope(readable(transaction, checked, command), checked, command)
+    }.flatMap { rooms =>
       if (rooms.isEmpty) IO.pure(empty(command.mode))
       else QueryVector(queries, command.mode, command.query).adaptError { case RetrievalError(_, _, Some(reason)) => unavailable(reason) }.flatMap { vector =>
-        standing.flatMap { current =>
-          def read(left: Int): IO[SearchPage] = attempt(current, command, vector).flatMap {
-            case Some(page) => IO.pure(page)
-            case None if left > 1 => read(left - 1)
-            case None => IO.raiseError(Changing)
-          }
-          read(Attempts)
+        def read(left: Int): IO[SearchPage] = attempt(caller, command, vector).flatMap {
+          case Some(page) => IO.pure(page)
+          case None if left > 1 => read(left - 1)
+          case None => IO.raiseError(Changing)
         }
+        read(Attempts)
       }
     }
   }

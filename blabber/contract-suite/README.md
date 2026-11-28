@@ -39,6 +39,7 @@ are registered only for a profile that has it; they are not skipped, they do not
 | `othersDirect` | Whether an administrator on a browser session may read others' direct messages | Selects which side of the `othersDirect` cases is asserted |
 | `controlsTime` (`world.clock`) | The service's clock is the world's | The cases of a deadline, the presence window, the expiry of the post limits, distinct timestamps, retention and the absence sweep; with `liveSocket`, the heartbeat, a person kept `Online` over several presence windows, and the sweep from a person's last sight |
 | `observesPulls` (`world.pulls`, `LiveClient.settled`) | The world can tell how many long polls wait, and when everything sent to and from a live socket has arrived and the service owes it nothing | The cases of a wake, of a pull that keeps waiting, of the end of a wait by detach, removal or archive, of an aborted wait, and (with `controlsTime`) of the deadline, of the presence refresh and of the acknowledgement beyond the head; with `liveSocket`, the cases that assert that nothing is sent, or that the end of a socket ended its report |
+| `settlesLive` (optional; absent is false) | `LiveClient.settled` works without `observesPulls`: a world over a real server, through barriers of its own | With `liveSocket` and `browsers`, the live cases that need only a settled socket (`settles`): no hint for a non-member, hints after leaving, removal and archive (R32), the end of a report however its socket ends, the end of the transport, and the socket part of the non-party case |
 | `searchBuilt` | The search unit is built in the service | The search cases: with `browsers`, a person's search (admission, the order of the refusals, capabilities); with `rawHttp`, search with a bearer token (Q208: capabilities, the scope of every room of the account and of a named one, an archived room, the limit of 512 rooms, what a token finds), through `httpTokenSearchClient` over the world's raw HTTP access |
 | `rawHttp` (`world.wire`) | Raw HTTP access to the service | The wire cases: credential-free routes, the version header, credentials and the actor header, the kind of credential per route, exact request encoding, unknown routes |
 | `setsHeads` (`world.heads`) | The world can move a room's head | Sequence exhaustion |
@@ -48,11 +49,27 @@ are registered only for a profile that has it; they are not skipped, they do not
 Without `controlsTime` and `observesPulls`, the long-poll case asserts only what holds in either order of arrival:
 the message is returned once. A world over the real server declares what it can show; the in-memory worlds declare
 everything, and `rawHttp` for the bridge only. The real server's world (`tests/real-server.acceptance.ts`) declares
-`rawHttp`, `searchBuilt`, `liveSocket` and `browsers`: its people sign in with their passwords on the account plane
-(`POST /api/account/v1/login`), as a browser does, each world from a client address of its own (`X-Forwarded-For` from
-the loopback, which the server trusts as its reverse proxy, so that the per-address limit of sign-ins counts each world
-apart); it closes the sockets its browsers opened. It cannot change an account (`changeAccount`): the cases that do need
-`observesPulls`, which it does not declare.
+`rawHttp`, `searchBuilt`, `liveSocket`, `browsers` and `settlesLive`: its people sign in with their passwords on the
+account plane (`POST /api/account/v1/login`), as a browser does, each world from a client address of its own
+(`X-Forwarded-For` from the loopback, which the server trusts as its reverse proxy, so that the per-address limit of
+sign-ins counts each world apart); it closes the sockets its browsers opened. A socket of it settles through a barrier:
+a commit in a room of the world's own whose id sorts after every case's room, by an agent session of the socket's
+account attached before the socket opened, whose hint comes after every hint owed before it (the server sends pending
+rooms by room id, after control frames and `rooms`, and offers commits in their order); the barrier's frames never
+reach the case. A closed socket settles when the server has closed its TCP connection, after releasing the socket.
+
+Not run against the real server, and why:
+
+- The server's clock is real and cannot be moved (`clock`): the post limit's minute, the presence window (agents, the
+  outlook's `Away`, online counts, `lastVisibleAt` over time), timestamps at a whole second, retention and the absence
+  sweep (six cases in `retention.ts`), the heartbeat and 1001, pings over several presence windows, a pull's deadline.
+- The server's waiting long polls have no surface outside it (`pulls`): a pull woken by a post, an aborted pull, a pull
+  not ended by a commit it may not see, a session detached, removed or archived while its pull waits, the activity a
+  waiting pull records (R34), and every wake's sight.
+- A room's head cannot be set (`heads`): sequence exhaustion (three cases).
+- The live case of a change of the account (promotion, demotion, disabling: `ContractBrowser.changeAccount`): the real
+  server changes an account through its configuration file and the reload; a case that disables an account of the
+  shared instance would leave later cases without it.
 
 Refusals (ruling R27): `refusedWith(code, work)` requires the code and no reason; `refusedBecause(code, reason, work)`
 the code and that reason. Every refusal the suite provokes uses one of the two, so a reason where the contract lists

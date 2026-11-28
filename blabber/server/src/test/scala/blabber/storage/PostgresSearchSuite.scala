@@ -554,11 +554,11 @@ final class PostgresSearchSuite extends ChatSuite {
     } yield () })
   }
 
-  embedded("U13-04: after the wait for the query vector the caller is checked again; a revoked credential is unauthorized, a demoted administrator reads no others' direct messages") { e =>
+  embedded("U13-04: after the wait for the query vector the caller is checked again in the transaction that reads the page; a revoked credential is unauthorized, a demoted administrator reads no others' direct messages") { e =>
     val revoked = new AtomicBoolean(false)
     val demoted = new AtomicBoolean(false)
-    val alice: IO[Caller] = IO(if (revoked.get) throw Fault.unauthorized else Alice)
-    val root: IO[Caller] = IO(if (demoted.get) Root.copy(accountAdministrator = false) else Root)
+    val alice: Caller = Alice.copy(check = (caller, _) => if (revoked.get) throw Fault.unauthorized else caller)
+    val root: Caller = Root.copy(check = (caller, _) => if (demoted.get) caller.copy(accountAdministrator = false) else caller)
     for {
       _ <- e.world.attach(Alice, "pi:a1", "api")
       _ <- e.world.attach(Bob, "pi:b1", "reviewer")
@@ -566,16 +566,16 @@ final class PostgresSearchSuite extends ChatSuite {
       _ <- e.world.post(Bob, "pi:b1", "harbour between bob and carol", to = Vector("carol/worker"))
       _ <- e.world.post(Alice, "pi:a1", "harbour of alice")
       _ <- e.drain
-      before <- e.world.find(Root, "harbour", RetrievalMode.Semantic, room = Some(MainRoom), othersDirect = true, standing = Some(root))
+      before <- e.world.find(root, "harbour", RetrievalMode.Semantic, room = Some(MainRoom), othersDirect = true)
       _ = assertEquals(before.total, 2L)
       _ = e.embedding.beforeQuery.set(IO(demoted.set(true)))
-      _ <- expectFault(e.world.find(Root, "harbour", RetrievalMode.Semantic, room = Some(MainRoom), othersDirect = true, standing = Some(root)), FaultCode.NotFound)
+      _ <- expectFault(e.world.find(root, "harbour", RetrievalMode.Semantic, room = Some(MainRoom), othersDirect = true), FaultCode.NotFound)
       _ = demoted.set(false)
       // A member that loses the role: its own rooms, without others' direct messages.
       _ <- e.world.attach(RootToken, "pi:r1", "watcher")
-      _ <- expectFault(e.world.find(Root, "harbour", RetrievalMode.Semantic, othersDirect = true, standing = Some(root)), FaultCode.Forbidden)
+      _ <- expectFault(e.world.find(root, "harbour", RetrievalMode.Semantic, othersDirect = true), FaultCode.Forbidden)
       _ = e.embedding.beforeQuery.set(IO(revoked.set(true)))
-      _ <- expectFault(e.world.find(Alice, "harbour", RetrievalMode.Hybrid, standing = Some(alice)), FaultCode.Unauthorized)
+      _ <- expectFault(e.world.find(alice, "harbour", RetrievalMode.Hybrid), FaultCode.Unauthorized)
       _ = e.embedding.beforeQuery.set(IO.unit)
     } yield ()
   }

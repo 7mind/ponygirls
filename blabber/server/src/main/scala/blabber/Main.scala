@@ -1,7 +1,7 @@
 package blabber
 
 import blabber.application.{ChatService, PostLimiter, RoomSignals, SearchService, Sweeper, TimeSource}
-import blabber.auth.{AccountLayer, BlabberAuth, ChatIdentityHistory, DeclaredIds}
+import blabber.auth.{AccountLayer, BlabberAuth, ChatIdentityHistory, DeclaredIds, SqlStanding}
 import blabber.domain.ConfigFault
 import blabber.http.{Connections, Http, LiveCommits, LiveHub, LiveTiming}
 import blabber.retrieval.{EmbeddingClients, MessageIndexer, SearchIndex}
@@ -110,7 +110,8 @@ object Main extends IOApp {
     }
     val storage = new SharedAccountStorage(ConnectionTransactions.jdbc(database), (c, fingerprints) => new ChatIdentityHistory(c, fingerprints))
     AccountLayer.create(storage, new DeclaredIds(notice).installation(storage), auth, runtime, config.indexing,
-      new AttemptLimiter(AttemptLimiter.Capacity, Clock.systemUTC()), Http.json, Http.labelled, Http.BodyReadTimeout, notice).flatMap { accounts =>
+      new AttemptLimiter(AttemptLimiter.Capacity, Clock.systemUTC()), Http.json, Http.labelled, Http.BodyReadTimeout, (_, current) => new SqlStanding(current),
+      notice).flatMap { accounts =>
     stage("accounts", accounts.install(auth)).flatMap { suspended =>
       IO.whenA(suspended > 0)(notice(s"accounts: $suspended imperative accounts suspended (auth.accounts.enabled is off)"))
     } *>

@@ -134,11 +134,16 @@ ones of the shared database runtime under `database.limits` (`startWaitMs`, `req
 
 Bodies are the generated DTOs as JSON. Requests need `Content-Type: application/json`. A request may carry
 `X-Blabber-Version`; without it it is served as 0.2.0, with any other value, or with the header twice, it is
-`version-mismatch` (400), checked before the credential. `GET /api/versions` and `GET /api/v1/health` ignore the
-header and need no credential; everything else under `/api/v1/` needs one, taken through the shared `ServiceCallers`
-("Accounts"): exactly one `Host` among `allowedHosts`, at most one `Origin`, allowed and of the request's security class,
-one credential, and for a browser session's `POST` the same-origin proof and for every browser-session request but
-`whoami` and the socket one `X-Account-Actor` naming the session's account. Every answer is `Cache-Control: no-store`.
+`version-mismatch` (400), checked before the credential. `GET /api/versions` and `GET /api/v1/health` need no credential
+and ignore the version header, `Host` and `Origin` (ruling R52: as Haystack serves its own health and discovery routes,
+before and outside its transport rule). Everything else under `/api/v1/` needs one credential, taken through the shared
+`ServiceCallers` ("Accounts"): exactly one `Host` among `allowedHosts`, at most one `Origin`, allowed and of the
+request's security class (otherwise `forbidden`); `Authorization: Bearer <token>` with the scheme in any case (R49) or
+the session cookie, and two credentials (a bearer token beside a session cookie, two `Authorization` headers)
+`unauthorized` without either being evaluated (R50); for a browser session's `POST` the same-origin proof and for every
+browser-session request but `whoami` and the socket one `X-Account-Actor` naming the session's account. Every answer is
+`Cache-Control: no-store`; every `429` and every `503` carries `Retry-After` (R51; an outage's or an unserved mode's
+`503` names the account protocol's wait, 5 s).
 
 | Route | Request → result | Credential |
 |---|---|---|
@@ -251,7 +256,9 @@ are stated in the model's comments and here; with the tests these are their refe
   first read (ruling R34); the later reads record the sight and the acknowledgement only, so that an older pull still
   waiting cannot replace what a newer pull of the session reported. A participant detached, or whose room was archived, while
   it waits gets `forbidden` at that wake.
-- **History.** Messages the caller's account may see, oldest first, with the head. Without a cursor the newest `limit`;
+- **History.** After the room id's syntax the room's readability is judged first (an absent and an unreadable room are
+  the same `not-found`, whatever else the request says), then the page's members and `othersDirect`. Messages the
+  caller's account may see, oldest first, with the head. Without a cursor the newest `limit`;
   `before` the newest below it; `after` the oldest above it, and `next` is the last returned when more follow, otherwise
   the head (so `next == head` means caught up; a cursor above the head gets nothing and the head). Visible: room
   messages (Chat and System) and direct messages to which the account is a party (sender's or a recipient's account).
@@ -349,7 +356,11 @@ endpoint (design section 8; rulings R37 to R48 in the model's comments; `applica
   or counts the account's messages, no job of theirs is claimed, and an answer of the endpoint to a request admitted
   before the change is not accepted; what was indexed is kept (a message posted meanwhile is kept unindexed, "parked"),
   and on again everything is found, the kept vectors are reused and only what was never embedded is sent. Retention
-  purges either way. What the library does not give is in "Accounts".
+  purges either way. Ruling R48 holds with two exceptions, limits of the shared library that Blabber does not work
+  around (contract rulings 7, "Shared-library follow-ups"): a request to the endpoint whose grant committed before an opt-out
+  can still be sent after it (the library's grant is its admission boundary; the answer is then not accepted), and a
+  `retrieval.batchSize` changed while a job is paused makes its resume send a partly accepted batch again whole (the
+  worker reuses accepted vectors only for a batch range accepted entirely).
 - **At start**, after the migrations, every retained Chat message is projected again under the current policy, profile
   and answers, room by room under the room's lock: a changed `maxChunkBytes` or embedding profile rebuilds the index (the
   worker embeds again); the preferences need nothing (they are read at query time). Before it, a retained message that the
@@ -374,8 +385,9 @@ replica), like the pull signals.
 - **Upgrade.** In this order: the version header (as every route); the caller, through the shared `ServiceCallers`
   as every route takes it: its transport (one allowed `Host`, at most one `Origin`, allowed and of the request's
   security class: otherwise `forbidden`), then a bearer token is `forbidden` (403, "this operation needs a browser
-  session") and is not upgraded, a missing, invalid or ambiguous credential is upgraded and closed at once with 4401 (so a
-  browser can tell "signed out" from "server down"); exactly one `Origin`, one of `allowedOrigins` (otherwise
+  session", the scheme in any case) and is not upgraded, a missing, invalid or two credentials (R50) are upgraded and
+  closed at once with 4401 (so a browser can tell "signed out" from "server down"); an authenticated upgrade's 101 renews
+  the session's cookie, a signed-out one sets none; exactly one `Origin`, one of `allowedOrigins` (otherwise
   `forbidden`); an HTTP/1.1 upgrade to `websocket` (otherwise `invalid`, 400, "websocket
   upgrade required": ruling R33, the contract has no 426) with one valid `Sec-WebSocket-Key` of version 13
   (otherwise `invalid`, "invalid websocket handshake").
@@ -514,9 +526,16 @@ Blabber's own for its mechanisms; `auth/Accounts.scala` is the wiring, `auth/Aut
   browser session"); a missing or malformed actor `invalid`; another account's actor `conflict` with `actor-mismatch`.
   The other refusals of the module: a host not allowed, two `Host`s, a disallowed or ambiguous `Origin`, a cookie write
   without the proof, `forbidden`; an unknown, ended or revoked credential, a disabled account, a bearer token beside a
-  session cookie of either name, two `Authorization` headers, `unauthorized`. The caller is checked again with the
-  shared `recheck` after the body, after every wake of a pull and before its answer, after search's query vector, and
-  for each check of a live socket; the answer of a browser session renews its cookie (`renewed`).
+  session cookie of either name, two `Authorization` headers, `unauthorized` (R50). The scheme of `Authorization` is
+  spelled `Bearer` at Blabber's edge (`AccountCallers.schemed`, R49) before the module reads it. The caller is checked
+  again with the shared `recheck` after the body, before a pull's answer and for each check of a live socket; and inside
+  the chat store's transaction that performs every protected effect or read, after its waits (the room's lock, every
+  wake and the deadline of a pull, the query vector and every retry of search's page): `Caller.current` reads the
+  credential's standing and the account's role on that transaction's connection (`SqlStanding`: the decision of the
+  module's `identify`, composed from its connection-level reads `AccountSql.browser`/`bearer`,
+  `ImperativeAccountSql.directory`/`administrator`, because the module takes that decision only in a transaction of its
+  own). An administrator demoted or signed out while its archive waits for the room's lock is refused when it holds it.
+  The answer of a browser session renews its cookie (`renewed`), the live upgrade's 101 too.
 - **Administrators** are the accounts' administrators (a declared user with `admin`, or an imperative account an
   administrator promoted), effective on a browser session only (`Identified.administrator`); a token of their account is
   an ordinary token. `othersDirect` needs that and `administrators.othersDirect`.
@@ -549,15 +568,12 @@ Blabber's own for its mechanisms; `auth/Accounts.scala` is the wiring, `auth/Aut
   deadline, without a message. Nothing expires on the server: sessions and tokens end by these events only (shared
   README, "Session and token guarantees").
 - **Not built or not given:**
-  - The library's account-controlled form does not resume "by ordinal": its worker reuses a batch of accepted vectors
-    only when every vector of the batch's range was accepted (`IndexingWorker.process`, `PostgresRetrieval.accepted`);
-    after a change of `retrieval.batchSize` between a paused job's accepted batches and its resumption, a partly
-    accepted range is sent again whole. And a request whose grant committed before the change is sent: the library's
-    grant is the admission boundary (shared README), a change between the grant and the bytes on the wire is not
-    recalled.
-  - The shared credential selection reads `Authorization: Bearer` with that spelling of the scheme only (RFC 7235 makes
-    the scheme case-insensitive): `bearer TOKEN` is no credential (401; on the live route an upgrade closed with 4401).
-  - The live socket's standing and its readable rooms are two reads, not one statement.
+  - The two limits of the shared retrieval library stated under "Search", "The preference" (R48's exceptions).
+  - The live socket's standing and its readable rooms are read in one transaction (`ChatService.readableRooms` reads the
+    caller's standing on its connection), not in one statement. One statement would not be safer: the socket uses a read
+    only when the standing it checked before and after it is the same, the role the read is decided by is the one that
+    read found, and the window from the read to the frame on the wire exists whatever the statement (a frame is a hint
+    of a room the account could read when it was authorised, and carries nothing of the room).
   - No static web root (the dashboard's unit).
 
 ## Tests
@@ -620,6 +636,9 @@ administrator's power on a browser session only, bearer secrets refused as passw
 change), the login guard's `Retry-After` on the controlled clock, pulls whose credential ends while they wait (401 and
 no message at the wake or the deadline), live sockets ended or changed by a sign-out, a replacing sign-in, a disabled
 account, a demotion and a promotion, reloads that remove a user and that fail, and the account plane.
+`PostgresAccountRacesSuite` the caller's standing in the transaction that uses it (an administrator demoted or signed
+out while its archive waits for the room's lock, held by another transaction; during search's embedding wait and
+between the query vector and the page's transaction), behind barriers of the store and the scripted endpoint;
 `PostgresDeclaredIdsSuite` holds the binding of declared ids; `PostgresIndexingPreferenceSuite` the preference's cases
 of ruling R48 (a pause keeps every row; from the change on nobody finds or counts; nothing of a paused account reaches
 the endpoint, also a request queued at the change, and an answer arriving after it is not accepted; a resume sends

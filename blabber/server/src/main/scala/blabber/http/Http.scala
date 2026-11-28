@@ -37,8 +37,10 @@ final class Http(callers: Callers, sessions: LiveSessions, accounts: PartialFunc
       // Everything else (admission, pool and database failures included) has nothing the caller may be told.
       case _ => (Unavailable, true)
     }
+    // Every 429 and every 503 carries Retry-After (R29, R51): its own wait, or for an outage the account protocol's.
+    val retryAfter = fault.retryAfterSeconds.orElse(Option.when(fault.code == FaultCode.Unavailable)(UnavailableRetryAfterSeconds))
     val response = json(status(fault.code), Wire.encode(api.Failure.codecJson, Wire.failure(fault)))
-      .putHeaders(fault.retryAfterSeconds.toList.map(seconds => Header.Raw(CIString("Retry-After"), seconds.toString))*)
+      .putHeaders(retryAfter.toList.map(seconds => Header.Raw(CIString("Retry-After"), seconds.toString))*)
     IO.whenA(unexpected)(log(s"blabber failure route=$route error=${error.getClass.getSimpleName}")).as(response)
   }
 
@@ -96,8 +98,10 @@ final class Http(callers: Callers, sessions: LiveSessions, accounts: PartialFunc
         if (origins.size != 1 || !sessions.allowsOrigin(origins.head)) throw LiveOrigin
         handshake(request)
       } *> {
-        // The socket sees every frame as it arrived: a fragment is refused when it arrives, never joined.
-        val upgrade = ws.withFilterPingPongs(false).withDefragment(false).withHeaders(Headers(Header.Raw(CIString("Cache-Control"), "no-store")))
+        // The socket sees every frame as it arrived: a fragment is refused when it arrives, never joined. An authenticated
+        // upgrade's answer renews the session's cookie; one without a credential sets none.
+        val answer = Response[IO]().putHeaders(Header.Raw(CIString("Cache-Control"), "no-store"))
+        val upgrade = ws.withFilterPingPongs(false).withDefragment(false).withHeaders(admitted.fold(answer)(callers.delivered(answer, _)).headers)
         admitted match {
           case None => upgrade.build(Stream.emit(LiveHub.closeFrame(LiveHub.SignedOut)), _.drain)
           case Some(browser) => Deferred[IO, Option[LiveSocket]].flatMap { opened =>
@@ -130,8 +134,9 @@ final class Http(callers: Callers, sessions: LiveSessions, accounts: PartialFunc
       "pull" -> admitted(request, Admission.Bearer).flatMap(first => body(request, api.PullRequest.codecJson, maxRequestBytes).flatMap { input =>
         val standing = callers.recheck(request, Admission.Bearer, first)
         // The loser is cancelled: a pull whose client is gone leaves no waiter behind. The credential is checked after the
-        // body, after every wake and once more before the answer is written (design 4.7).
-        standing.flatMap(current => IO.race(connections.closed(request), service.pull(current.caller, Wire.pull(input), standing.void)))
+        // body, in the transaction of every read (after every wake: `Caller.current`) and once more before the answer is
+        // written (design 4.7).
+        standing.flatMap(current => IO.race(connections.closed(request), service.pull(current.caller, Wire.pull(input))))
           .flatMap(_.fold(_ => IO.raiseError(ClientClosed), pulled => standing.map(answered(api.PullResult.codecJson, Wire.pulled(pulled), _))))
       })
     case POST -> Root / "api" / "v1" / "history" =>
@@ -153,7 +158,7 @@ final class Http(callers: Callers, sessions: LiveSessions, accounts: PartialFunc
     // Both credential kinds (owner decision Q208); the scope follows the account, for a token as for a browser session.
     case POST -> Root / "api" / "v1" / "search" =>
       "search" -> callWithin(request, Admission.Either, api.SearchRequest.codecJson, api.SearchResult.codecJson, SearchRequestBytes)((caller, input) =>
-        search.search(caller.caller, Wire.search(input), callers.recheck(request, Admission.Either, caller).map(_.caller)).map(Wire.searchResult))
+        search.search(caller.caller, Wire.search(input)).map(Wire.searchResult))
     case GET -> Root / "api" / "v1" / "capabilities" =>
       "capabilities" -> read(request, Admission.EitherRead, api.SearchCapabilities.codecJson)(_ => IO.pure(Wire.capabilities(search.capabilities)))
     // The shared account plane answers every request under /api/account/ with the account protocol's bodies.
@@ -226,8 +231,12 @@ object Http {
   /** The request header that names the contract version a client speaks. */
   val VersionHeader = "X-Blabber-Version"
   private val Unavailable = Fault(FaultCode.Unavailable, "service unavailable", None, None)
+  /** The wait an outage's `503` names: the account protocol's (`ImperativeAccountApi.UnavailableRetryAfterSeconds`). */
+  val UnavailableRetryAfterSeconds: Long = ponygirls.auth.ImperativeAccountApi.UnavailableRetryAfterSeconds
   private val VersionMismatch = Fault(FaultCode.VersionMismatch, "unsupported API version", None, None)
   private val TooLarge = Fault.tooLarge("request too large")
+  /** Whether `response` is a switch to the live socket (the listener writes its 101). */
+  def upgraded(response: Response[IO]): Boolean = response.attributes.contains(Upgrade)
   /** Marks the response of an upgrade, whose status the listener writes. */
   private val Upgrade: org.typelevel.vault.Key[Unit] = org.typelevel.vault.Key.newKey[cats.effect.SyncIO, Unit].unsafeRunSync()
   private val LiveOrigin = Fault.forbidden("the live socket needs the service's own origin")
