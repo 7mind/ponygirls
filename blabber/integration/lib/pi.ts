@@ -224,12 +224,24 @@ export class Sessions {
   private used = 0;
   private live: PiSession[] = [];
   private closed = false;
+  /** Set while the work of a scenario that passed its limit is abandoned: no new session (`World.abandon`). */
+  private abandonedBy: string | null = null;
 
   constructor(private readonly runDir: string, private readonly tools: PiTools, private readonly slots: ClientSlot[],
     private readonly provider: ScriptedProvider, private readonly secrets: Secrets) {}
 
+  abandon(scenario: string): void { this.abandonedBy = scenario; }
+  resume(): void { this.abandonedBy = null; }
+  private refuseAbandoned(name: string): void {
+    if (this.abandonedBy !== null) throw new Error(`the session ${name}: refused, the work of ${this.abandonedBy} is abandoned (it passed its limit)`);
+  }
+
+  /** Sessions not ended yet: none between scenarios. */
+  get running(): number { return this.live.length; }
+
   private nextSlot(name: string): ClientSlot {
     if (this.closed) throw new Error("the run is ending: no new session");
+    this.refuseAbandoned(name);
     const slot = this.slots[this.used];
     if (slot === undefined) throw new Error(`no client slot left for ${name} (render.nix renders ${this.slots.length})`);
     this.used += 1;
@@ -293,6 +305,7 @@ export class Sessions {
     // waited for once, as an event of the directory, then one new-session, whose failure is the session's.
     await socketCreated;
     if (this.closed) throw new Error("the run is ending: no new session");
+    this.refuseAbandoned(name);
     await session.tmuxCommand(["new-session", "-d", "-s", "pi", "-x", String(TERMINAL.columns), "-y", String(TERMINAL.rows), "-c", slot.work, "--", ...command]);
     session.pane = Number((await session.tmuxCommand(["display-message", "-p", "-t", "pi", "#{pane_pid}"])).trim());
     writeFileSync(join(this.runDir, "pids", `pi-${name}`), `${session.pane}\n`);

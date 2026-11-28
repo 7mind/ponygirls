@@ -22,21 +22,28 @@ let
   };
   postgres = import ../../nix/tests/owned-postgres-environment.nix { inherit pkgs; };
   # The measurement of the native password sign-in (design section 14, item 25): the packaged executable's native artifact
-  # built again from the same sources with only the CPU baseline changed, from the packaged `-march=compatibility` to
-  # `-march=native` (every feature of the CPU of this machine, which builds and runs it: no remote builder is configured).
-  # The replacement must change exactly one flag, else the evaluation fails.
+  # built again from the same sources with only the CPU baseline changed, from the packaged `-march=compatibility` to a
+  # named baseline (`native-image -march=list`: x86-64 level 3), so that the artifact is the same wherever it is built
+  # (`-march=native` would follow the builder's CPU under the same derivation). The replacement must change exactly one
+  # flag, else the evaluation fails. The list of the toolchain's baselines and their features is kept for the
+  # measurement's journal.
+  packagedArtifact = flake.packages.${system}.blabber.nativeArtifact;
   packagedBaseline = "-march=compatibility";
-  measuredBaseline = "native";
-  baselineArtifact = flake.packages.${system}.blabber.nativeArtifact.overrideAttrs (old:
+  measuredBaseline = "x86-64-v3";
+  baselineArtifact = packagedArtifact.overrideAttrs (old:
     let replaced = builtins.replaceStrings [ packagedBaseline ] [ "-march=${measuredBaseline}" ] old.buildPhase;
     in assert lib.length (lib.splitString packagedBaseline old.buildPhase) == 2;
     { pname = "blabber-native-artifact-march-${measuredBaseline}"; buildPhase = replaced; });
+  graal = lib.head packagedArtifact.nativeBuildInputs;
+  marchList = assert lib.hasPrefix "graalvm" (lib.getName graal);
+    pkgs.runCommand "native-image-march-list" { nativeBuildInputs = [ graal ]; } "native-image -march=list > $out";
 in pkgs.writeText "blabber-integration-tools.json" (builtins.toJSON {
   blabber = "${flake.packages.${system}.blabber}";
   # Part C's measurement: the packaged executable's artifact and the one with another CPU baseline.
   baseline = {
-    packaged = { march = "compatibility"; artifact = "${flake.packages.${system}.blabber.nativeArtifact}"; };
+    packaged = { march = "compatibility"; artifact = "${packagedArtifact}"; };
     measured = { march = measuredBaseline; artifact = "${baselineArtifact}"; };
+    marchList = "${marchList}";
   };
   # Part B: the flake's Pi and its packaged extensions (ponygirls-blabber among them); tmux for the interface in a terminal.
   pi = "${flake.packages.${system}.pi-coding-agent}/bin/pi";

@@ -61,8 +61,27 @@ export function words(command: string): string[] {
   return out;
 }
 
+/** The pilot's port (README "Isolation"): never a port of the run. */
+export const PILOT_PORT = 47333;
+const RESERVED_PORTS = "/proc/sys/net/ipv4/ip_local_reserved_ports";
+
+/** Fails unless the run's network namespace reserves the pilot's port (namespace.sh), so that no automatic port
+ * assignment of the run (every `listen(0)`, the contract suite's endpoint's included, and every connect) returns it. */
+export function requirePilotPortReserved(): void {
+  const reserved = readFileSync(RESERVED_PORTS, "utf8").trim().split(",").filter((entry) => entry !== "").some((entry) => {
+    const [low, high] = entry.split("-").map(Number);
+    return low! <= PILOT_PORT && PILOT_PORT <= (high ?? low!);
+  });
+  if (!reserved) throw new Error(`the run's network namespace does not reserve the pilot's port ${PILOT_PORT} (${RESERVED_PORTS})`);
+}
+
+/** Fails when a port the run allocated is the pilot's (an independent check of the reservation). */
+export function requireNotPilotPort(port: number, what: string): void {
+  if (port === PILOT_PORT) throw new Error(`${what}: the port allocated is the pilot's ${PILOT_PORT}`);
+}
+
 export async function freePort(): Promise<number> {
-  return new Promise((resolve, reject) => {
+  const port = await new Promise<number>((resolve, reject) => {
     const server = createServer();
     server.once("error", reject);
     server.listen(0, "127.0.0.1", () => {
@@ -71,6 +90,8 @@ export async function freePort(): Promise<number> {
       server.close(() => resolve(address.port));
     });
   });
+  requireNotPilotPort(port, "a free port");
+  return port;
 }
 
 /** What a command printed and how it ended (`Environment.attempt`). */
@@ -156,6 +177,8 @@ export class Environment {
   /** The environment of this run, not started yet: the driver holds it before anything of it runs (its `stop` ends what
    * `start` started so far and forbids every later start). */
   static async create(runDir: string, database: Database, secrets: Secrets, repository: string, nix: string, embeddingPort: number): Promise<Environment> {
+    requirePilotPortReserved();
+    requireNotPilotPort(embeddingPort, "the embedding recorder");
     const ports = { listener: await freePort(), backend: await freePort() };
     return new Environment(runDir, ports, database, secrets, repository, nix, embeddingPort);
   }
@@ -203,6 +226,8 @@ export class Environment {
         indexing: { allowOptOut: true, allowOptIn: true },
         // The retention sweep's interval, the run's short value (Q206's scenario waits for one sweep).
         retention: { sweepIntervalMs: RETENTION_SWEEP_MS },
+        // Small chunks, so that search by meaning's long bodies are cut into several (its markers in every chunk).
+        retrieval: { maxChunkBytes: MAX_CHUNK_BYTES },
       },
       // Part C: what the second rendering adds, the run's scripted embedding endpoint (no credential: an empty file).
       semanticRetrieval: { embedding: scriptedEmbeddingConfig(this.embeddingPort, credential) },
@@ -215,6 +240,8 @@ export class Environment {
         return { agentDir: join(dir, "home", ".pi", "agent"), tokenFile: join(dir, "token") };
       }),
     });
+    // Every port the rendering names, checked before anything is rendered or started.
+    for (const [name, port] of Object.entries({ ...settings.ports, ...unused, backend: this.ports.backend, embedding: this.embeddingPort })) requireNotPilotPort(port, `the port ${name}`);
     const settingsFile = join(this.runDir, "settings.json");
     writeFileSync(settingsFile, JSON.stringify(settings, null, 2) + "\n");
     const expression = `import ${this.repository}/blabber/integration/render.nix { root = ${this.repository}; settingsFile = ${settingsFile}; }`;
@@ -339,6 +366,8 @@ export class Environment {
     const check = await this.attempt(words(unit.units.blabber.pre), "server-start-check");
     if (check.code !== 0) throw new Error(`the port check of ${unit.label} refused the start (exit ${check.code}; logs/server-start-check.log)`);
     if (this.closed) throw new Error("the environment is ending: the server is not started again");
+    // A start whose port check ended after its scenario was abandoned is refused here, before `serve` is spawned.
+    this.refuseAbandoned("serve");
     const rendered = words(unit.units.blabber.start);
     const command = unit.executable === null ? rendered : [unit.executable, ...rendered.slice(1)];
     const child = spawn(command[0]!, command.slice(1), { stdio: ["ignore", "pipe", "pipe"] });
@@ -396,6 +425,9 @@ export class Environment {
     try { return await within(found, ms, `no request line of the server within ${ms / 1000} s: ${what}`); } finally { this.requestWaiters = this.requestWaiters.filter((waiter) => waiter !== wake); }
   }
 
+  /** Commands of the run in progress (a unit's command, the port holder): none between scenarios. */
+  get commandsRunning(): number { return this.running.size; }
+
   get serverRunning(): boolean { return this.server !== null && !this.server.done; }
 
   private async startProxy(): Promise<void> {
@@ -438,6 +470,9 @@ export class Environment {
 
 /** How many Pi sessions a run can start (each needs its own rendered `blabber.json`). */
 export const CLIENT_SLOTS = 40;
+
+/** The largest chunk of a message body in the search index in this run (`retrieval.maxChunkBytes`). */
+export const MAX_CHUNK_BYTES = 1024;
 
 /** The retention sweep's interval in this run (`retention.sweepIntervalMs`). */
 export const RETENTION_SWEEP_MS = 2000;

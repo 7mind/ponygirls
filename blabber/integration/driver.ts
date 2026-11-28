@@ -13,7 +13,7 @@ import { Capture } from "./lib/capture.ts";
 import { within } from "./lib/deadline.ts";
 import { RecordedEmbedding } from "./lib/embedding.ts";
 import { Sql } from "./lib/database.ts";
-import { Environment } from "./lib/environment.ts";
+import { Environment, requireNotPilotPort, requirePilotPortReserved } from "./lib/environment.ts";
 import { Journal } from "./lib/journal.ts";
 import { Sessions, type ClientSlot } from "./lib/pi.ts";
 import { ScriptedProvider } from "./lib/provider.ts";
@@ -64,6 +64,8 @@ async function main(): Promise<number> {
   const say = (line: string) => { const clean = secrets.redact(line); console.log(clean); appendFileSync(results, clean + "\n"); };
 
   let failed = 0, ran = 0, unrestored = 0, abandonedUnsettled = false;
+  /** What an abandoned scenario left once its work settled and was ended once more (none expected). */
+  let abandonedLeftovers: string[] = [];
   const notRun: string[] = [];
   const conditional = (entry: Listed & { kind: "conditional" }) => {
     say(`not run  ${entry.scenario.name}  ${entry.scenario.notRun}`);
@@ -130,6 +132,8 @@ async function main(): Promise<number> {
   try {
     const opened = capture = proceed(() => Capture.open(required("BLABBER_INTEGRATION_CAPTURE"), join(runDir, "logs", "tcpdump.log"), join(runDir, "logs", "frames.log")));
     await opened;
+    // No port of the run is the pilot's: the namespace reserves it before anything allocates one.
+    proceed(() => requirePilotPortReserved());
     // The scripted embedding endpoint first: the second rendering names its port (part C, search by meaning).
     const recorded = embedding = proceed(() => RecordedEmbedding.start());
     const endpoint = await recorded;
@@ -140,6 +144,7 @@ async function main(): Promise<number> {
     const chromium = await launched;
     const starting = provider = proceed(() => ScriptedProvider.start());
     const model = await starting;
+    requireNotPilotPort(model.port, "the scripted provider");
     const tools = JSON.parse(readFileSync(required("BLABBER_INTEGRATION_TOOLS"), "utf8")) as { pi: string; piExtensions: string; tmux: string; baseline: Baselines };
     const slots: ClientSlot[] = stack.rendering.clients.map((client) => {
       const home = join(client.agentDir, "..", "..");
@@ -159,12 +164,14 @@ async function main(): Promise<number> {
       const begun = Date.now();
       ran += 1;
       current = scenario.name;
-      // The scenario's own work, abandoned (not awaited further) when its limit passes first.
+      // The scenario's own work, abandoned (not awaited further) when its limit passes first: at once, before its
+      // diagnostics, so that from then on it acquires and starts nothing.
       const work = scenario.run(world, journal);
       let overran = false;
       try {
         await within(work, limitMs, `the scenario passed its limit of ${limitMs / 1000} s`).catch((error: unknown) => {
           overran = error instanceof Error && error.message.startsWith("the scenario passed its limit");
+          if (overran) world.abandon(scenario.name);
           throw error;
         });
         const errors = world.errors();
@@ -186,14 +193,20 @@ async function main(): Promise<number> {
       } finally {
         current = null;
         ending = scenario.name;
-        if (overran) world.abandon(scenario.name);
         await world.endScenario(journal);
         if (overran) {
           // Abandoned: its sessions and profiles ended and nothing new of it is admitted; it gets a bounded time to settle.
+          // Then what it acquired meanwhile is ended too, and what is left is counted: the next scenario runs only when
+          // the work settled and nothing is left.
           abandonedUnsettled = !await within(work.then(() => true, () => true), ABANDON_BOUND_MS, "unsettled").catch(() => false);
+          if (!abandonedUnsettled) {
+            await world.endScenario(journal);
+            abandonedLeftovers = world.leftovers();
+          }
           journal.failure(abandonedUnsettled ? `after its limit, the scenario's work did not settle within ${ABANDON_BOUND_MS / 1000} s of its abandonment`
-            : "after its limit, the scenario's work settled once it was abandoned");
-          if (!abandonedUnsettled) world.resume();
+            : abandonedLeftovers.length > 0 ? `after its limit, the scenario's work settled, but its cleanup left ${abandonedLeftovers.join(", ")}`
+            : "after its limit, the scenario's work settled once it was abandoned; its cleanup left nothing");
+          if (!abandonedUnsettled && abandonedLeftovers.length === 0) world.resume();
         }
         ending = null;
       }
@@ -201,6 +214,7 @@ async function main(): Promise<number> {
       if (interrupted !== null || !chosen.slice(position + 1).some((next) => next.kind === "scenario")) continue;
       try {
         if (abandonedUnsettled) throw new Error(`the work of ${scenario.name} did not settle after its limit`);
+        if (abandonedLeftovers.length > 0) throw new Error(`the cleanup after ${scenario.name}'s limit could not be verified: ${abandonedLeftovers.join(", ")} left`);
         const done = await stack.restore();
         if (done.length > 0) journal.step(`environment restored after the scenario: ${done.join("; ")}`);
       } catch (error) {

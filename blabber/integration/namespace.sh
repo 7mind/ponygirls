@@ -14,6 +14,9 @@ field() { "$python" -c 'import json,sys; v=json.load(open(sys.argv[1])); [v:=v[k
 util=$(dirname "$(field unshare)")
 
 "$(field ip)" link set lo up
+# The pilot's port is never one of the run's: reserved in this network namespace before anything starts, so that no
+# automatic port assignment (bind or connect with port 0) returns it; the driver checks the reservation.
+echo 47333 > /proc/sys/net/ipv4/ip_local_reserved_ports
 "$util/mount" -t tmpfs -o mode=1777 tmpfs /tmp
 mkdir -p "$run/logs" "$run/journals"
 
