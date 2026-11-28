@@ -10,7 +10,10 @@
 # them; ready at the server's own line `blabber: ready`, read through a FIFO with a deadline. The suite registers the
 # same cases as in the JVM run, the same file with the same profile: the two differ only in the server (this executable
 # instead of the jar) and the database (the fixture's instead of a cluster of the instance's own, whose role is a
-# superuser). The JUnit report is gated: any failure, error or skip, or an empty run, fails the check (counts.json).
+# superuser). The fixture command's status is checked by itself, then this derivation gates the JUnit report itself
+# (scripts/junit-gate.py, as the runner does too): any failure, error or skip, a missing report or an empty run fails
+# the check (counts.json). The runner also fails when the server ends by itself after it was ready or does not shut down
+# cleanly on TERM.
 #
 # Stand-ins: none beyond the fixture. The suite needs no name resolution (every address is 127.0.0.1) and no embedding
 # endpoint (`retrieval.embedding` is null, as in the JVM run: no registered case searches by meaning); HOME is the
@@ -25,6 +28,12 @@
 # secure cookie (the origin is plain HTTP, cookie blabber-dev), the Home Manager units (blabber-hm-server), and the 31
 # shared cases this world does not register: those that need the service's clock, a view of its waiting pulls or a
 # room's head set (blabber/contract-suite/README.md, "Not run against the real server").
+#
+# What the log and the report can contain: the reporters write each failing assertion as Node prints it, operands and
+# diffs included, to the build log and the JUnit XML, and the server's log (server.log) is kept in the output. The
+# message texts in them are the suite's invented fixtures, and the credentials are the throwaway instance's, minted for
+# this run and void when it ends; no real token, password or message is ever given to the run. A 134-case acceptance
+# check must stay diagnosable, so the reporters are left as they are.
 { pkgs, blabberPackage, piExtensions }:
 let
   fs = pkgs.lib.fileset;
@@ -32,6 +41,8 @@ let
     root = ../..;
     fileset = fs.unions [
       ../../blabber/contract-suite
+      # The suite imports the response shapes it shares with the dashboard by their path in the repository.
+      ../../blabber/api-shapes
       ../../blabber/scripts/pilot-server.sh
       ../../blabber/docs/config.example.json
       ../../scripts/junit-gate.py
@@ -60,5 +71,12 @@ in pkgs.runCommand "blabber-contract-native" ({
     printf 'runner not refused outside the fixture (exit %s)\n' "$status" >&2; cat refusal.log >&2; exit 1
   fi
   rm refusal.log
-  python3 ${./with-owned-postgres.py} bash blabber/contract-suite/tests/run-real.sh --server ${executable} --owned-database --report "$out"
+  status=0
+  python3 ${./with-owned-postgres.py} bash blabber/contract-suite/tests/run-real.sh --server ${executable} --owned-database \
+    --report "$out" || status=$?
+  if [[ $status -ne 0 ]]; then
+    printf 'the real-server run failed (exit %s)\n' "$status" >&2; exit 1
+  fi
+  # The report itself, whatever the runner said: a missing or empty one fails here.
+  python3 ${../../scripts/junit-gate.py} --counts "$out/counts.json" "$out"
 ''

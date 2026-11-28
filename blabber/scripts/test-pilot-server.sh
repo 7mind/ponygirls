@@ -96,7 +96,7 @@ check "--database-url is a JDBC URL of PostgreSQL without user information or qu
   "$(status_of "$tool" init "$work/badurl" --database-url 'jdbc:postgresql://u:p@127.0.0.1:5/blabber?x=1' --database-user blabber --database-password-file /secret)" 2
 check "--database-password-file is an absolute path" equals \
   "$(status_of "$tool" init "$work/relative" --database-url jdbc:postgresql://127.0.0.1:5/blabber --database-user blabber --database-password-file secret)" 2
-check "a refused init with a database creates nothing" equals "$(find "$work" -maxdepth 1 \( -name partial -o -name badurl -o -name relative \) | wc -l)" 0
+check "a refused init with a database creates nothing" test ! -e "$work/partial" -a ! -e "$work/badurl" -a ! -e "$work/relative"
 env -u POSTGRES_HOME "$tool" init "$work/external" --listen "127.0.0.1:$port" --database-url jdbc:postgresql://127.0.0.1:5/given \
   --database-user given --database-password-file /run/given-password >/dev/null
 check "init with a database needs no POSTGRES_HOME and makes no cluster" test ! -e "$work/external/pgdata" -a -f "$work/external/external-database"
@@ -187,6 +187,91 @@ stop_run
 check "the replacement still runs after the run ended" equals "$(identity)" "$replacement"
 
 "$POSTGRES_HOME/bin/pg_ctl" -D "$state/pgdata" -m fast -w stop >/dev/null
+
+# Stub servers for `run --server`: each records its process id and start time when the command named in its name is
+# reached, then holds there; the process is identified later by both, never by name.
+mkdir "$work/stubs"
+cat >"$work/stubs/deaf" <<STUB
+#!$BASH
+# serve ignores TERM: only KILL ends it.
+case "\$1" in
+  serve) trap '' TERM; cut -d' ' -f22 /proc/\$\$/stat | sed "s/^/\$\$ /" >"$work/stubs/deaf.serve"; printf 'blabber: ready\n'; exec sleep 3600 ;;
+  *) exit 0 ;;
+esac
+STUB
+cat >"$work/stubs/slow-migrate" <<STUB
+#!$BASH
+# migrate never ends by itself; TERM ends it.
+case "\$1" in
+  migrate) cut -d' ' -f22 /proc/\$\$/stat | sed "s/^/\$\$ /" >"$work/stubs/slow-migrate.migrate"; exec sleep 3600 ;;
+  serve) printf 'serve\n' >"$work/stubs/slow-migrate.serve"; exit 0 ;;
+  *) exit 0 ;;
+esac
+STUB
+cat >"$work/stubs/quitter" <<STUB
+#!$BASH
+# serve ends by itself, with status 0, before anyone asked it to.
+exit 0
+STUB
+chmod +x "$work/stubs/deaf" "$work/stubs/slow-migrate" "$work/stubs/quitter"
+# Whether the process recorded in file $1 as "PID START" still runs as that process.
+recorded_runs() {
+  local pid start now
+  read -r pid start <"$1"
+  now=$(cut -d' ' -f22 "/proc/$pid/stat" 2>/dev/null) || return 1
+  [[ $now == "$start" ]]
+}
+# Whether the run left no child record (the directory listed by itself first).
+no_child_record() {
+  local listing
+  listing=$(find "$state/children" -type f) || return 1
+  [[ -z "$listing" ]]
+}
+# Starts `run --server STUB` and waits (bounded) until the stub wrote FILE.
+start_stub_run() { # STUB FILE
+  "$tool" run "$state" --server "$work/stubs/$1" >"$work/run.out" 2>"$work/run.err" &
+  runner=$!
+  local waited=0
+  until [[ -s "$work/stubs/$2" ]]; do
+    kill -0 "$runner" 2>/dev/null || { cat "$work/run.err" >&2; printf 'FAILED: run ended before the stub reached %s\n' "$2" >&2; exit 1; }
+    ((waited < 600)) || { printf 'FAILED: the stub did not reach %s within 60 s\n' "$2" >&2; exit 1; }
+    sleep 0.1
+    waited=$((waited + 1))
+  done
+}
+# TERM to the run; its status in $run_status.
+terminate_run() {
+  kill -TERM "$runner"
+  run_status=0
+  wait "$runner" || run_status=$?
+  runner=""
+}
+
+# A server that ignores TERM: after its grace the run kills it, reaps it, stops the cluster it launched and fails.
+start_stub_run deaf deaf.serve
+check "the deaf server runs" recorded_runs "$work/stubs/deaf.serve"
+terminate_run
+check "a run whose server had to be killed fails with the server's status" equals "$run_status" 137
+check "the run said it killed the server" grep -q 'pilot-server.sh: the server (pid [0-9]*) did not end within 10 s of TERM; killing it' "$work/run.err"
+check "the deaf server no longer runs" equals "$(status_of recorded_runs "$work/stubs/deaf.serve")" 1
+check "the run stopped the cluster it launched" equals "$(status_of running)" 3
+check "the run left no child record" no_child_record
+
+# A serve that ends by itself is a crash of the run, whatever its status.
+run_status=0
+"$tool" run "$state" --server "$work/stubs/quitter" >"$work/run.out" 2>"$work/run.err" || run_status=$?
+check "a run whose serve ended by itself fails" equals "$run_status" 1
+check "the run said serve ended by itself" grep -qx 'pilot-server.sh: serve ended by itself (exit 0)' "$work/run.err"
+check "the run whose serve ended by itself stopped the cluster it launched" equals "$(status_of running)" 3
+
+# TERM during migrate: the migration is ended, serve never starts, the cluster is stopped.
+start_stub_run slow-migrate slow-migrate.migrate
+terminate_run
+check "a run interrupted during migrate fails with the migration's status" equals "$run_status" 143
+check "the migration no longer runs" equals "$(status_of recorded_runs "$work/stubs/slow-migrate.migrate")" 1
+check "serve never started" test ! -e "$work/stubs/slow-migrate.serve"
+check "the run interrupted during migrate stopped the cluster it launched" equals "$(status_of running)" 3
+check "the interrupted run left no child record" no_child_record
 
 # A cluster replaced while the run still waits for the PostgreSQL it launched: before the run could look at what
 # runs in the directory. The run reads postmaster.pid with sed while it waits; this sed, on its first call, lets the

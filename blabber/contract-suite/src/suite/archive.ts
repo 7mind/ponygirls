@@ -26,6 +26,16 @@ import {
 /** The text of a refusal by an archived room (design, section 5.5). */
 const ROOM_ARCHIVED = "room is archived";
 
+/**
+ * Requests made together, as they are: each has a handler from the moment it was made (that of `Promise.allSettled`,
+ * which only observes), so an answer that arrives before an earlier request's is no unhandled rejection. The outcome of
+ * each is still the request's own: the case awaits and asserts every one of them.
+ */
+function together<T>(works: readonly Promise<T>[]): readonly Promise<T>[] {
+  void Promise.allSettled(works);
+  return works;
+}
+
 function archive(administrator: PersonClient, room: string, archived: boolean) {
   return administrator.archive(new ArchiveRequest(room, archived), never);
 }
@@ -91,9 +101,8 @@ export function archiveCases(scenario: Scenario): void {
     await administrator.client.detach(new DetachRequest(room, undefined, removed.handle), never);
     await refusedWith(FAILURE_CODE.forbidden, post(alice, room, [], "left in an open room", undefined));
     await archive(administrator.client, room, true);
-    // One request at a time: each is made only after the refusal of the one before was observed.
-    for (const work of [() => post(alice, room, [], "left before", undefined), () => post(removed, room, [], "removed before", undefined), () => say(person, room, [], "detached by the archive", undefined)]) {
-      assert.equal((await refusedBecause(FAILURE_CODE.conflict, FAILURE_REASON.roomArchived, work())).detail, ROOM_ARCHIVED);
+    for (const work of together([post(alice, room, [], "left before", undefined), post(removed, room, [], "removed before", undefined), say(person, room, [], "detached by the archive", undefined)])) {
+      assert.equal((await refusedBecause(FAILURE_CODE.conflict, FAILURE_REASON.roomArchived, work)).detail, ROOM_ARCHIVED);
     }
   });
 
@@ -127,8 +136,8 @@ export function archiveCases(scenario: Scenario): void {
     // A record of its own, ended by the archive: the stored post is replayed, a new message is conflict.
     const again = await alice.client.post(new PostRequest(room, alice.key, [], "stored before", undefined, requestId), never);
     assert.deepEqual(again.toJSON(), posted.with({ replayed: true }).toJSON());
-    for (const work of [() => post(alice, room, [], "after the archive", undefined), () => say(person, room, [], "after the archive too", undefined)]) {
-      assert.equal((await refusedBecause(FAILURE_CODE.conflict, FAILURE_REASON.roomArchived, work())).detail, ROOM_ARCHIVED);
+    for (const work of together([post(alice, room, [], "after the archive", undefined), say(person, room, [], "after the archive too", undefined)])) {
+      assert.equal((await refusedBecause(FAILURE_CODE.conflict, FAILURE_REASON.roomArchived, work)).detail, ROOM_ARCHIVED);
     }
   });
 
