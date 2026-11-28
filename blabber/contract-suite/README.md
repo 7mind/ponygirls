@@ -45,7 +45,7 @@ are registered only for a profile that has it; they are not skipped, they do not
 | `observesPulls` (`world.pulls`, `LiveClient.settled`) | The world can tell how many long polls wait, and when everything sent to and from a live socket has arrived and the service owes it nothing | The cases of a wake, of a pull that keeps waiting, of the end of a wait by detach, removal or archive, of an aborted wait, and (with `controlsTime`) of the deadline, of the presence refresh and of the acknowledgement beyond the head; with `liveSocket`, the cases that assert that nothing is sent, or that the end of a socket ended its report |
 | `settlesLive` (optional; absent is false) | `LiveClient.settled` works without `observesPulls`: a world over a real server, through barriers of its own | With `liveSocket` and `browsers`, the live cases that need only a settled socket (`settles`): no hint for a non-member, hints after leaving, removal and archive (R32), the end of a report however its socket ends, the end of the transport, and the socket part of the non-party case |
 | `searchBuilt` | The search unit is built in the service | The search cases: with `browsers`, a person's search (admission, the order of the refusals, capabilities); with `rawHttp`, search with a bearer token (Q208: capabilities, the scope of every room of the account and of a named one, an archived room, the limit of 512 rooms, what a token finds), through `httpTokenSearchClient` over the world's raw HTTP access |
-| `scriptedEmbedding` (optional; absent is false; `world.index`) | The service serves Semantic and Hybrid search through the scripted vectors; the world tells when what was posted in a room is embedded (`settled`) and holds a message unembedded (`hold`) | `suite/meaning.ts` (with `browsers`): `countScope` and `rankingLimit` per mode, the nearest message without a shared word, the candidate window counted and paged, a direct message between others neither counted nor returned, `pending`, the window itself (more messages than a leg holds) |
+| `scriptedEmbedding` (optional; absent is false; `world.index`) | The service serves Semantic and Hybrid search through the scripted vectors; the world tells when what was posted in a room is embedded (`settled`) and holds a message unembedded (`hold`, whose `arrived` tells when a held message has reached the indexer) | `suite/meaning.ts` (with `browsers`): `countScope` and `rankingLimit` per mode, the nearest message without a shared word, the candidate window counted and paged, a direct message between others neither counted nor returned, `pending`, the window itself (more messages than a leg holds) |
 | `rawHttp` (`world.wire`) | Raw HTTP access to the service | The wire cases: credential-free routes, the version header, credentials and the actor header, the kind of credential per route, exact request encoding, unknown routes |
 | `setsHeads` (`world.heads`) | The world can move a room's head | Sequence exhaustion |
 | `browsers` (`world.browser()`, `wire.session`) | The world can sign people in: browser sessions of a person and of an administrator | Every case that uses a browser session: people, the room list of a person, archive, an administrator's reads and removals, search admission, and the wire cases of a browser session |
@@ -138,10 +138,12 @@ PostgreSQL fixture's database, `run-real.sh --server EXECUTABLE --owned-database
 instance with `blabber/scripts/pilot-server.sh` in a temporary directory (loopback, a free port; alice, bob and carol of
 type human with passwords, operator as administrator, ci of type agent; a cluster of its own, or with
 `--owned-database` the fixture's database, which it accepts only as the fixture recorded it), starts it with
-`check-config`, `migrate` and `serve` (its configuration naming the scripted embedding endpoint on a free loopback port,
-which the cases' process serves), waits for the server's own readiness line (`blabber: ready`, read from its output through a FIFO, with a deadline
-and no polling), runs `tests/real-server.acceptance.ts` with the suite's own HTTP clients, gates the JUnit report and on
-every way out ends only the process it started, by its process id, with a bounded wait. It fails when that run ends by
+`check-config`, `migrate` and `serve` (its configuration naming the scripted embedding endpoint on the port the cases'
+process reports: that process, `tests/real-server.acceptance.ts` with the suite's own HTTP clients, starts first, binds
+the endpoint to port zero and keeps it bound, writes the port to a FIFO and waits for the line that names the ready
+server on another), waits for the server's own readiness line (`blabber: ready`, read from its output through a FIFO, with a deadline
+and no polling), lets the cases run, gates the JUnit report and on
+every way out ends only the processes it started (the cases' and the server's), each by its process id, with a bounded wait. It fails when that run ends by
 itself after the server was ready, or does not exit 0 after its TERM (a shutdown that was not clean), and when a child
 the run recorded (the server's command, the PostgreSQL it launched) outlives it: that child is ended by its recorded
 process id and start time, and nothing else is signalled. The extension's runner (`nix/pkg/pi-extensions/ponygirls-blabber/tests/run-real.sh`) runs the same suite
@@ -157,7 +159,21 @@ index: no case asserts an order, a score, or a word that only one of the two wou
 caller may see in scope, up to the window of a leg (1000); Hybrid the distinct union of that window with the lexical
 leg; `pending` the messages in scope not embedded yet. Its cases search a room whose id sorts before every other case's
 room, because the real server's indexing worker claims its jobs in the order of room ids: a barrier message in the room
-right after it tells when the room's messages are embedded, without waiting behind the backlog of the other cases.
+right after it tells when the room's messages were claimed, without waiting behind the backlog of the other cases, and
+one search of the room then checks that nothing of it is pending (an earlier document whose attempt failed waits for its
+retry): otherwise `settled` fails and says so. The window case has a time limit of its own (`WINDOW_CASE_TIMEOUT_MS`,
+with its measurements), as its 1,007 messages are indexed one at a time.
+
+Limits of the in-memory service's search by meaning, which the suite does not claim beyond:
+
+- Its lexical matching is by substring (Lexical and Hybrid's lexical leg); the server uses PostgreSQL's English full-text
+  search, which does not match `harbour` in `harbourmaster`. The fixtures of `suite/meaning.ts` use whole words, on which
+  both agree; nothing else is claimed.
+- It has no indexing preference per sender: it indexes every sender's messages. The preference is the server's and is
+  covered by the server's own suites and by the integration unit.
+- The cap of Hybrid's lexical leg (1000) is not pinned: that would need more than a thousand lexical matches.
+- Equal distances are ordered as the server orders its sources, ascending room, then sequence, before the window is
+  taken (the window case pins which falls outside); the order within a page is not asserted.
 
 The in-memory service's own cases (`tests/memory.test.ts`, not shared): its production values; the bound of the control
 frames (a burst of pings beyond `queuedFrames` or `queuedBytes` before the writer runs closes with 1013); the ping
@@ -210,7 +226,7 @@ The browser units test against the in-memory service behind the bridge, on its m
   `src/embedding/scripted.ts`: a message without any word of a concept (`CONCEPT`) is no nearer to a query than another,
   and every embedded message the caller may see in scope is in Semantic's window, up to 1000. A Chat message is embedded
   when it is posted; `service.holdEmbedding(marker)` keeps those whose body contains `marker` unembedded (counted by
-  `pending`) until its `release()`.
+  `pending`) until its `release()`; its `arrived()` resolves once such a message is posted.
 - **Late and coalesced hints.** `service.live.delayHints(ms)` holds every hint back for `ms` on the service's clock, and
   hints of a room held together become one. A page must stay correct with any delay and any coalescing; test it so.
 - **What not to assume.** Frames are hints and promise only this: a `room` frame names a room the account may read and

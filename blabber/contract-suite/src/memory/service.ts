@@ -192,6 +192,12 @@ interface Stored {
   embedded: boolean;
 }
 
+/** A hold of `holdEmbedding`: its marker, and what tells that a message it holds was posted. */
+interface EmbeddingHold {
+  marker: string;
+  arrive(): void;
+}
+
 /** A candidate of a search by meaning: the message and its distance to the query. */
 interface Candidate {
   stored: Stored;
@@ -266,6 +272,14 @@ function byCodePoint(a: string, b: string): number {
   return a < b ? -1 : a > b ? 1 : 0;
 }
 
+/**
+ * The order of the server's search sources (`SearchSource.id`): ascending room id (its characters in byte order, a
+ * shorter id before a longer one it starts), then ascending sequence.
+ */
+function bySource(a: Stored, b: Stored): number {
+  return byCodePoint(a.message.room, b.message.room) || a.message.seq - b.message.seq;
+}
+
 function validHandle(text: string): boolean {
   const parts = text.split("/");
   return parts.length === 2 && USER_ID.test(parts[0]!) && NICK.test(parts[1]!);
@@ -290,8 +304,8 @@ export class MemoryBlabber {
   private readonly handlers: { readonly [K in Operation]: Handler<K> };
   private nextMember = 1;
   private sweepTimer: unknown;
-  /** The markers of the holds of `holdEmbedding`. */
-  private readonly embeddingHolds: string[] = [];
+  /** The holds of `holdEmbedding`. */
+  private readonly embeddingHolds: EmbeddingHold[] = [];
   /** Consulted before every operation; a returned failure is thrown instead of running it. */
   fault: (operation: Operation, account: string) => BlabberFailure | null = () => null;
   /** Every operation that reached the service, in order. */
@@ -459,20 +473,25 @@ export class MemoryBlabber {
 
   /**
    * Test fixture: every Chat message posted from now on whose body contains `marker` stays unembedded (counted by
-   * `pending`, not found by meaning) until the hold is released and no other hold matches it.
+   * `pending`, not found by meaning) until the hold is released and no other hold matches it. `arrived` resolves once
+   * such a message is posted (and so held).
    */
-  holdEmbedding(marker: string): { release(): void } {
-    this.embeddingHolds.push(marker);
+  holdEmbedding(marker: string): { arrived(): Promise<void>; release(): void } {
+    let arrive = (): void => {};
+    const arrival = new Promise<void>((resolve) => { arrive = resolve; });
+    const hold: EmbeddingHold = { marker, arrive };
+    this.embeddingHolds.push(hold);
     let released = false;
     return {
+      arrived: () => arrival,
       release: () => {
         if (released) return;
         released = true;
-        this.embeddingHolds.splice(this.embeddingHolds.indexOf(marker), 1);
+        this.embeddingHolds.splice(this.embeddingHolds.indexOf(hold), 1);
         for (const room of this.rooms.values()) {
           for (const stored of room.messages) {
             const body = stored.message.body;
-            if (stored.message.kind === MessageKind.Chat && !stored.embedded && !this.embeddingHolds.some((held) => body.includes(held))) stored.embedded = true;
+            if (stored.message.kind === MessageKind.Chat && !stored.embedded && !this.embeddingHolds.some((held) => body.includes(held.marker))) stored.embedded = true;
           }
         }
       },
@@ -690,9 +709,11 @@ export class MemoryBlabber {
     // The sender's identification as it is now; a later attach does not change messages already posted.
     const message = new Message(room.id, room.lastSeq, kind, owner, causedBy === undefined ? undefined : handleOf(causedBy), causedBy?.kind,
       causedBy?.agent, event, recipients.map(handleOf), body, replyTo, this.iso(at));
-    const embedded = kind === MessageKind.Chat && !this.embeddingHolds.some((marker) => body.includes(marker));
+    const holding = kind === MessageKind.Chat ? this.embeddingHolds.filter((hold) => body.includes(hold.marker)) : [];
+    const embedded = kind === MessageKind.Chat && holding.length === 0;
     const stored: Stored = { message, at, causedBy, owner, recipients, requestId: undefined, outcome: undefined, embedded };
     room.messages.push(stored);
+    for (const hold of holding) hold.arrive();
     this.wake(room);
     this.live.committed(room.id);
     return stored;
@@ -1149,12 +1170,13 @@ export class MemoryBlabber {
   /**
    * The candidate window of the library, ranked: the semantic leg (the nearest embedded messages, at most a leg's
    * window), and for Hybrid the distinct union with the lexical leg (the embedded matches, at most a leg's window),
-   * scored by reciprocal ranks. `embedded` is newest first, which orders ties.
+   * scored by reciprocal ranks. Equal distances are ordered as the server orders its sources (`bySource`) before the
+   * window is taken; `embedded` is newest first, which orders the lexical leg.
    */
   private byMeaning(mode: SearchMode, query: string, embedded: Stored[], matching: (stored: Stored) => boolean): Array<{ stored: Stored; score: number }> {
     const target = scriptedVector(query);
     const nearest: Candidate[] = embedded.map((stored) => ({ stored, distance: cosineDistance(scriptedVector(stored.message.body), target) }))
-      .sort((a, b) => a.distance - b.distance)
+      .sort((a, b) => a.distance - b.distance || bySource(a.stored, b.stored))
       .slice(0, CANDIDATES_PER_LEG);
     if (mode === SearchMode.Semantic) return nearest.map(({ stored, distance }) => ({ stored, score: 1 - distance }));
     const lexicalLeg = new Set(embedded.filter(matching).slice(0, CANDIDATES_PER_LEG));

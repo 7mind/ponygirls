@@ -143,6 +143,8 @@ export interface HeadSetter {
 
 /** A hold of the embedding of every message whose body contains its marker. */
 export interface IndexHold {
+  /** Resolves once a held message has reached the indexer, which now waits for the release to embed it. */
+  arrived(): Promise<void>;
   /** The held messages are embedded from now on, as any other. */
   release(): void;
 }
@@ -151,9 +153,11 @@ export interface IndexHold {
 export interface IndexControl {
   /**
    * Resolves once every message posted in `room` before the call and not held is embedded. `room` is a room of
-   * `meaningRoom` (`suite/meaning.ts`), whose id sorts before every other case's room.
+   * `meaningRoom` (`suite/meaning.ts`), whose id sorts before every other case's room; `reader`, an account of a session
+   * in it, for which nothing of the room may be pending then: a world that cannot tell otherwise fails here, naming the
+   * cause.
    */
-  settled(room: string): Promise<void>;
+  settled(room: string, reader: ContractAccount): Promise<void>;
   /** Keeps every message whose body contains `marker` and that is not embedded yet unembedded until the hold is released. */
   hold(marker: string): IndexHold;
 }
@@ -177,12 +181,13 @@ export interface ContractWorld {
 
 /** A case: its world, a room of its own, and the profile it was registered for. */
 export type Case = (world: ContractWorld, room: string, profile: WorldProfile) => Promise<void>;
-export type Scenario = (name: string, requires: readonly Capability[], body: Case) => void;
+/** `timeoutMs`: a limit of the case's own instead of the run's limit per case, for a case whose cost is stated with it. */
+export type Scenario = (name: string, requires: readonly Capability[], body: Case, timeoutMs?: number) => void;
 
 export function scenarios(label: string, profile: WorldProfile, open: () => Promise<ContractWorld>): Scenario {
-  return (name, requires, body) => {
+  return (name, requires, body, timeoutMs) => {
     if (!requires.every((capability) => provides(profile, capability))) return;
-    void test(`${label}: ${name}`, async () => {
+    void test(`${label}: ${name}`, timeoutMs === undefined ? {} : { timeout: timeoutMs }, async () => {
       const world = await open();
       try {
         await body(world, unique("room"), profile);

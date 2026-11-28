@@ -22,15 +22,21 @@
  * closed has settled once the server has closed its TCP connection, which it does after releasing the socket (its
  * report withdrawn, its place freed).
  *
- * Semantic and Hybrid search. The throwaway server's configuration names the scripted embedding endpoint
- * (`src/embedding/endpoint.ts`) on the port `BLABBER_REAL_EMBEDDING_PORT`, which this process serves; nothing calls it
- * before this process runs, as no message exists before. The server's one indexing worker claims its due jobs in the
+ * The order of the start. This process starts before the throwaway server: it binds the scripted embedding endpoint
+ * (`src/embedding/endpoint.ts`) to port zero and keeps it bound, writes the port it got to the FIFO
+ * `BLABBER_REAL_PORT_FIFO`, from which `tests/run-real.sh` writes the server's configuration, and waits for the line
+ * on the FIFO `BLABBER_REAL_READY_FIFO` that names the server's origin once it is ready; it reads the accounts' secret
+ * files after that line, as the script creates them after this process has started.
+ *
+ * Semantic and Hybrid search. The server's one indexing worker claims its due jobs in the
  * order of their source ids (room id, then sequence) and publishes each before it claims the next. A case searches by
  * meaning in a room whose id sorts before every other room's (`meaningRoom`), so its messages are claimed before the
  * backlog of every other case's; `index.settled(room)` posts a marker, as the `service` account, in the room
  * `<room>.index`, whose id sorts right after the case's room and before any other, and waits until the endpoint has
- * received that marker's document: every message posted in the case's room before the marker is embedded by then.
- * `index.hold` is the endpoint's hold.
+ * received that marker's document: every message posted in the case's room before the marker was claimed by then. A
+ * claimed document is published before the next claim, unless its attempt failed and waits for a retry: so `settled`
+ * then searches the case's room once as the reader the case names and fails, saying that an earlier document is not
+ * published, when anything of the room is still pending. `index.hold` is the endpoint's hold.
  *
  * The server limits password sign-ins per client address (ten a minute). The loopback client stands where the
  * deployment's reverse proxy stands, which the server trusts for `X-Forwarded-For`: each world signs in as a client
@@ -38,12 +44,15 @@
  */
 import { randomBytes } from "node:crypto";
 import { readFileSync } from "node:fs";
+import { open as openFile, writeFile } from "node:fs/promises";
 import { after } from "node:test";
 import { PostRequest } from "@ponygirls/blabber-api/blabber/api/PostRequest.js";
+import { SearchMode } from "@ponygirls/blabber-api/blabber/api/SearchMode.js";
+import { SearchRequest } from "@ponygirls/blabber-api/blabber/api/SearchRequest.js";
 import { startScriptedEmbedding } from "../src/embedding/endpoint.ts";
 import type { Identity } from "@ponygirls/blabber-api/blabber/api/Identity.js";
 import type { PersonClient } from "../src/client.ts";
-import { httpPersonClient, httpSessionClient, PLAIN_HTTP_COOKIE } from "../src/http.ts";
+import { httpPersonClient, httpSessionClient, httpTokenSearchClient, PLAIN_HTTP_COOKIE } from "../src/http.ts";
 import { PRODUCTION_LIMITS } from "../src/limits.ts";
 import { LIVE_KIND, LIVE_PATH, type LiveClient } from "../src/live.ts";
 import { blabberClientContract, type ContractAccount, type ContractBrowser, type ContractWorld, type IndexControl, type PersonAccount, type WorldProfile } from "../src/suite/index.ts";
@@ -63,7 +72,36 @@ function secret(path: string): string {
   return readFileSync(path, "utf8").trim();
 }
 
-const origin = required("BLABBER_REAL_URL");
+/** Bytes of one read of the ready FIFO; the line is far shorter. */
+const READY_LINE_BYTES = 256;
+/**
+ * Tells `tests/run-real.sh` the endpoint's port and waits for its line naming the ready server's origin. The script
+ * holds both FIFOs open for reading and writing from before this process starts, so neither open waits, and the ready
+ * FIFO is opened before the port is written, so the line written after it reaches this reader. Reads up to the line's
+ * end (or the end of the file: no line).
+ */
+async function readyServer(port: number): Promise<string> {
+  const ready = await openFile(required("BLABBER_REAL_READY_FIFO"), "r");
+  try {
+    await writeFile(required("BLABBER_REAL_PORT_FIFO"), `${port}\n`);
+    const buffer = Buffer.alloc(READY_LINE_BYTES);
+    let text = "";
+    while (!text.includes("\n")) {
+      const { bytesRead } = await ready.read(buffer, 0, buffer.length, null);
+      if (bytesRead === 0) break;
+      text += buffer.toString("utf8", 0, bytesRead);
+    }
+    const line = text.split("\n")[0] ?? "";
+    if (!/^http:\/\/127\.0\.0\.1:\d+$/.test(line)) throw new Error("tests/run-real.sh did not name a ready server");
+    return line;
+  } finally {
+    await ready.close();
+  }
+}
+
+const embedding = await startScriptedEmbedding();
+after(() => embedding.close());
+const origin = await readyServer(embedding.port);
 const TOKEN: Readonly<Record<ContractAccount, string>> = {
   first: secret(required("BLABBER_REAL_TOKEN_FILE_FIRST")),
   second: secret(required("BLABBER_REAL_TOKEN_FILE_SECOND")),
@@ -90,12 +128,12 @@ const profile: WorldProfile = {
   rawHttp: true, setsHeads: false, browsers: true, limits: PRODUCTION_LIMITS,
 };
 
-const embedding = await startScriptedEmbedding(Number(required("BLABBER_REAL_EMBEDDING_PORT")));
-after(() => embedding.close());
 /** The session of the `service` account in each case room's index barrier room. */
 const indexSessions = new Map<string, Promise<{ client: ReturnType<typeof httpSessionClient>; key: string }>>();
+/** Any query: `pending` does not depend on it. */
+const SETTLED_QUERY = "settled";
 const index: IndexControl = {
-  settled: async (room) => {
+  settled: async (room, reader) => {
     const barrier = `${room}.index`;
     let session = indexSessions.get(barrier);
     if (session === undefined) {
@@ -111,6 +149,11 @@ const index: IndexControl = {
     const marker = `m${randomBytes(8).toString("hex")}`;
     await client.post(new PostRequest(barrier, key, [], marker, undefined, unique("request")), never);
     await embedding.seen(marker);
+    const searcher = httpTokenSearchClient({ origin, token: TOKEN[reader], fetch: fetcher });
+    const { pending } = await searcher.search(new SearchRequest(SETTLED_QUERY, SearchMode.Semantic, room, undefined, undefined, false, false, 0, 1), never);
+    if (pending !== 0n) {
+      throw new Error(`index.settled: the marker after room ${room} reached the endpoint while ${pending} earlier message(s) of the room are not published: an earlier document's indexing failed and waits for its retry`);
+    }
   },
   hold: (marker) => embedding.hold(marker),
 };

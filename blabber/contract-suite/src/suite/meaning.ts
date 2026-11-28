@@ -33,6 +33,14 @@ const LEXICAL_ONLY = 5;
 /** The query of every case: a word of the harbour concept. */
 const QUERY = CONCEPT.harbour[0];
 const MEANING_MODES = [SearchMode.Semantic, SearchMode.Hybrid] as const;
+/**
+ * The window case's own limit. Its cost is 51 writer attaches, 1,007 posts and their indexing, which a real server does
+ * one message at a time. Measured in the real-server world against the run's 60 s per case: 22.1 s and 42.5 s (two
+ * runs of the first build), 26.1 s at a load of 69. Posting from all writers at once was tried and left it at 25.3 s and
+ * 24.4 s at a load of 28 (posts 5.5 s, then 15.7 s until the last was indexed): the server's indexing bounds the case,
+ * so the posts stay sequential.
+ */
+const WINDOW_CASE_TIMEOUT_MS = 120_000;
 
 /** A room whose id sorts before every room of the suite's other cases ("room-", "zzzz-"): see `IndexControl.settled`. */
 function meaningRoom(): string {
@@ -118,7 +126,7 @@ export function meaningCases(scenario: Scenario): void {
     const room = meaningRoom();
     const writer = await agent(world, "first", room, "writer");
     await posted(writer, room, near());
-    await indexOf(world).settled(room);
+    await indexOf(world).settled(room, "first");
     const person = await signIn(world, "first");
     const answers = [];
     for (const mode of [SearchMode.Lexical, ...MEANING_MODES]) {
@@ -136,15 +144,19 @@ export function meaningCases(scenario: Scenario): void {
     const room = meaningRoom();
     const writer = await agent(world, "first", room, "writer");
     const nearest = await posted(writer, room, near());
-    await posted(writer, room, plain());
-    await posted(writer, room, far());
-    await indexOf(world).settled(room);
+    const farther = [await posted(writer, room, plain()), await posted(writer, room, far())];
+    await indexOf(world).settled(room, "first");
     const person = await signIn(world, "first");
     const semantic = await search(person.client, SearchMode.Semantic, room, 0, PAGE_LIMIT);
     const scores = new Map(semantic.hits.map((hit) => [hit.message.seq, hit.score]));
+    assert.deepEqual(sorted(scores.keys()), sorted([nearest, ...farther]), "Semantic returns the nearest message and the two farther ones");
     const best = scores.get(nearest);
-    assert.ok(best !== undefined, `Semantic finds the nearest message (${nearest}) among ${sorted(scores.keys()).join(", ")}`);
-    for (const [seq, score] of scores) if (seq !== nearest) assert.ok(score < best, `the score of ${seq} is below the nearest's`);
+    if (best === undefined) throw new Error("the nearest message returned without its score");
+    for (const seq of farther) {
+      const score = scores.get(seq);
+      if (score === undefined) throw new Error(`a farther message (${seq}) returned without its score`);
+      assert.ok(score < best, `the score of ${seq} is below the nearest's`);
+    }
     const lexical = await search(person.client, SearchMode.Lexical, room, 0, PAGE_LIMIT);
     assert.deepEqual([seqsOf(lexical), lexical.total], [[], 0n], "Lexical finds no message without the query's word");
   });
@@ -154,7 +166,7 @@ export function meaningCases(scenario: Scenario): void {
     const writer = await agent(world, "first", room, "writer");
     const all = [];
     for (const body of [near(), farMatch(), plain(), far()]) all.push(await posted(writer, room, body));
-    await indexOf(world).settled(room);
+    await indexOf(world).settled(room, "first");
     const person = await signIn(world, "first");
     for (const mode of MEANING_MODES) {
       const { first, seqs } = await everything(person.client, mode, room, 1);
@@ -172,7 +184,7 @@ export function meaningCases(scenario: Scenario): void {
     const recipient = await agent(world, "second", room, "recipient");
     const visible = [await posted(sender, room, plain()), await posted(recipient, room, far())];
     const direct = (await post(sender, room, [recipient.handle], near(), undefined)).seq;
-    await indexOf(world).settled(room);
+    await indexOf(world).settled(room, "first");
     const party = await signIn(world, "first");
     const member = await joined(world, "third", room);
     const administrator = await signIn(world, "administrator");
@@ -186,55 +198,68 @@ export function meaningCases(scenario: Scenario): void {
     }
   });
 
-  scenario("pending counts a message in scope that is not embedded yet, which total does not count and no page returns; once embedded it moves to total", ["embedding", "browsers"], async (world) => {
+  scenario("pending counts a message in scope that is not embedded yet, which Lexical finds by its word while Semantic and Hybrid neither count it in total nor return it; once embedded it moves to their total", ["embedding", "browsers"], async (world) => {
     const room = meaningRoom();
     const writer = await agent(world, "first", room, "writer");
     const embedded = await posted(writer, room, plain());
     const index = indexOf(world);
-    await index.settled(room);
+    await index.settled(room, "first");
     const person = await signIn(world, "first");
     const marker = word();
     const hold = index.hold(marker);
     const held = await (async (): Promise<number> => {
       try {
-        const seq = await posted(writer, room, `${CONCEPT.harbour[1]} ${marker}`);
+        // The query's word: Hybrid's lexical leg would find it if it searched what is not embedded.
+        const seq = await posted(writer, room, `${QUERY} ${marker}`);
+        await hold.arrived();
+        const lexical = await search(person.client, SearchMode.Lexical, room, 0, PAGE_LIMIT);
+        assert.deepEqual([seqsOf(lexical), lexical.total, lexical.pending], [[seq], 1n, 0n], "Lexical finds the message that is not embedded; pending is 0 for Lexical");
         for (const mode of MEANING_MODES) {
           const result = await search(person.client, mode, room, 0, PAGE_LIMIT);
           assert.deepEqual([seqsOf(result), result.total, result.pending], [[embedded], 1n, 1n], `${mode}: while the message is not embedded`);
         }
-        const lexical = await search(person.client, SearchMode.Lexical, room, 0, PAGE_LIMIT);
-        assert.equal(lexical.pending, 0n, "pending is 0 for Lexical");
         return seq;
       } finally {
         hold.release();
       }
     })();
-    await index.settled(room);
+    await index.settled(room, "first");
     for (const mode of MEANING_MODES) {
       const result = await search(person.client, mode, room, 0, PAGE_LIMIT);
       assert.deepEqual([sorted(seqsOf(result)), result.total, result.pending], [sorted([embedded, held]), 2n, 0n], `${mode}: once it is embedded`);
     }
   });
 
-  scenario("the candidate window: with more embedded messages in scope than one leg holds, Semantic counts and pages its window only, and Hybrid the distinct union with the lexical leg", ["embedding", "browsers"], async (world, _room, profile) => {
+  scenario("the candidate window: with more embedded messages in scope than one leg holds, Semantic counts and pages its window only, which keeps the oldest of equal distances, and Hybrid the distinct union with the lexical leg; a farther message without the query's word is in neither", ["embedding", "browsers"], async (world, _room, profile) => {
     const room = meaningRoom();
-    const seqs = await postAll(world, profile, room, [...Array.from({ length: SEMANTIC_WINDOW }, near), ...Array.from({ length: LEXICAL_ONLY }, farMatch)]);
-    const nearest = seqs.slice(0, SEMANTIC_WINDOW);
-    const matching = seqs.slice(SEMANTIC_WINDOW);
-    await indexOf(world).settled(room);
+    // One more message at the nearest distance than the window holds: the library orders equal distances by room, then
+    // sequence, so the newest of them falls outside. `plain` is farther than every other and has no word of the query.
+    const bodies = [...Array.from({ length: SEMANTIC_WINDOW + 1 }, near), ...Array.from({ length: LEXICAL_ONLY }, farMatch), plain()];
+    const seqs = await postAll(world, profile, room, bodies);
+    const equal = sorted(seqs.slice(0, SEMANTIC_WINDOW + 1));
+    const nearest = equal.slice(0, SEMANTIC_WINDOW);
+    const outside = equal[SEMANTIC_WINDOW];
+    const matching = seqs.slice(SEMANTIC_WINDOW + 1, SEMANTIC_WINDOW + 1 + LEXICAL_ONLY);
+    const farthest = seqs[seqs.length - 1];
+    if (outside === undefined || farthest === undefined) throw new Error("the window case posted fewer messages than it planned");
+    await indexOf(world).settled(room, "first");
     const person = await signIn(world, "first");
     const semantic = await everything(person.client, SearchMode.Semantic, room, PAGE_LIMIT);
     assert.equal(semantic.first.total, BigInt(SEMANTIC_WINDOW), "Semantic: total is the window");
-    assert.deepEqual(semantic.seqs, sorted(nearest), "Semantic: the window holds the nearest messages");
+    assert.ok(!semantic.seqs.includes(outside), `Semantic: the newest of the equal distances (${outside}) is outside the window`);
+    assert.ok(!semantic.seqs.includes(farthest), `Semantic: the farthest message (${farthest}) is outside the window`);
+    assert.deepEqual(semantic.seqs, nearest, "Semantic: the window holds the nearest messages, the oldest of equal distances");
     const straddling = await search(person.client, SearchMode.Semantic, room, SEMANTIC_WINDOW - 1, 2);
     assert.equal(straddling.hits.length, 1, "Semantic: the page at the window's end returns what is inside only");
     const hybrid = await everything(person.client, SearchMode.Hybrid, room, PAGE_LIMIT);
     assert.equal(hybrid.first.total, BigInt(SEMANTIC_WINDOW + matching.length), "Hybrid: total is the distinct union of the two legs");
+    assert.ok(!hybrid.seqs.includes(outside), `Hybrid: the message outside the semantic window without the query's word (${outside}) is not in the union`);
+    assert.ok(!hybrid.seqs.includes(farthest), `Hybrid: the farthest message without the query's word (${farthest}) is not in the union`);
     assert.deepEqual(hybrid.seqs, sorted([...nearest, ...matching]), "Hybrid: the union of the semantic window and the lexical matches");
     const end = SEMANTIC_WINDOW + matching.length;
     const last = await search(person.client, SearchMode.Hybrid, room, end - 1, 2);
     assert.equal(last.hits.length, 1, "Hybrid: the page at the total's end returns what is inside only");
     const beyond = await search(person.client, SearchMode.Hybrid, room, end, 2);
     assert.deepEqual([beyond.hits.length, beyond.total], [0, BigInt(end)], "Hybrid: a page beyond the total and within the window is empty");
-  });
+  }, WINDOW_CASE_TIMEOUT_MS);
 }

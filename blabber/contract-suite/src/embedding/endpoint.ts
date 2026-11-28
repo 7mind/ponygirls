@@ -1,15 +1,16 @@
 /**
  * The scripted embedding endpoint of the real-server world: the OpenAI-style operation the shared retrieval library
  * calls (`{"input": [...]}` answered by `{"data": [{"index", "embedding"}]}`), on the loopback, with the vectors of
- * `embedding/scripted.ts`. The throwaway server's configuration names it (`tests/run-real.sh`); the process that runs
- * the cases listens on the port named there, so the cases control it:
+ * `embedding/scripted.ts`. The process that runs the cases binds it to a port of the system's choice (port zero) and
+ * keeps it bound; the throwaway server's configuration names the port it reports (`tests/run-real.sh`), so the cases
+ * control it:
  *
  * - `seen(marker)` resolves once a document input containing `marker` has arrived. The server's one indexing worker
  *   claims its jobs one at a time in the order of their source ids, and publishes each before it claims the next: when
  *   the document of a message arrives, every message whose source id sorts before it and whose job was queued before
  *   that message was posted has been published.
  * - `hold(marker)` keeps every answer to a document input containing `marker` until the hold is released, so that a
- *   message stays unembedded for as long as a case needs; queries are never held.
+ *   message stays unembedded for as long as a case needs; queries are never held. Its `arrived` is `seen(marker)`.
  *
  * It holds no secret and logs nothing; a malformed request is answered 400.
  */
@@ -17,10 +18,13 @@ import { createServer, type IncomingMessage, type Server, type ServerResponse } 
 import { DIMENSIONS, DOCUMENT_PREFIX, QUERY_PREFIX, SCRIPTED_MODEL, SCRIPTED_REVISION, scriptedVector } from "./scripted.ts";
 
 export interface EmbeddingHold {
+  arrived(): Promise<void>;
   release(): void;
 }
 
 export interface ScriptedEmbedding {
+  /** The loopback port it is bound to. */
+  readonly port: number;
   seen(marker: string): Promise<void>;
   hold(marker: string): EmbeddingHold;
   close(): Promise<void>;
@@ -59,7 +63,7 @@ function inputsOf(text: string): string[] | undefined {
   return Array.isArray(input) && input.every((item) => typeof item === "string") ? input : undefined;
 }
 
-export async function startScriptedEmbedding(port: number): Promise<ScriptedEmbedding> {
+export async function startScriptedEmbedding(): Promise<ScriptedEmbedding> {
   /** Every document input that arrived. */
   const arrived: string[] = [];
   const holds: Hold[] = [];
@@ -92,16 +96,20 @@ export async function startScriptedEmbedding(port: number): Promise<ScriptedEmbe
   });
   await new Promise<void>((resolve, reject) => {
     server.once("error", reject);
-    server.listen(port, "127.0.0.1", () => {
+    server.listen(0, "127.0.0.1", () => {
       server.off("error", reject);
       resolve();
     });
   });
+  const address = server.address();
+  if (address === null || typeof address === "string") throw new Error("the scripted embedding endpoint has no TCP address");
+  const seen = (marker: string): Promise<void> => {
+    if (arrived.some((input) => input.includes(marker))) return Promise.resolve();
+    return new Promise<void>((resolve) => watches.push({ marker, arrived: resolve }));
+  };
   return {
-    seen: (marker) => {
-      if (arrived.some((input) => input.includes(marker))) return Promise.resolve();
-      return new Promise<void>((resolve) => watches.push({ marker, arrived: resolve }));
-    },
+    port: address.port,
+    seen,
     hold: (marker) => {
       let resolve = (): void => {};
       const released = new Promise<void>((done) => { resolve = done; });
@@ -115,7 +123,7 @@ export async function startScriptedEmbedding(port: number): Promise<ScriptedEmbe
         },
       };
       holds.push(hold);
-      return { release: hold.release };
+      return { arrived: () => seen(marker), release: hold.release };
     },
     close: async () => {
       for (const hold of [...holds]) hold.release();
