@@ -43,7 +43,8 @@ hit's room at its message, or "Back to results" when retention removed it).
 - **One authority epoch.** The shell is the one place that reads the identity: a newer read aborts an older one, and
   only the newest read's answer is applied. A workspace is one credential (an account and its `Identity.tokenId`); it
   ends at once, with everything it read and every request it has under way, when the credential is lost or may have
-  been replaced: the socket's 4401 (the signed-out state is shown, then the identity is read), a `401` (signed out),
+  been replaced: the socket's 4401 (the signed-out state is shown, then the identity is read; while the person's own
+  session change is in flight the page holds instead, see C3 below), a `401` (signed out, or the same hold),
   `409 actor-mismatch`, the account module's `account:changed` or another tab's notice (nothing is shown while the
   identity is read), and an identity of another account or `tokenId` (its workspace replaces the old one, which has
   ended before the new one reads anything; another account with the notice of view 3e). Within a workspace every read
@@ -66,13 +67,44 @@ hit's room at its message, or "Back to results" when retention removed it).
 - **Identity reads without an answer.** Signed in and signed out follow only a definitive answer (an identity, 401,
   403). A read without one (no answer, another refusal, none within 15 s) is read again after a back-off of 1 s doubling
   to 30 s, not before the server's `Retry-After`, and at once on the browser's `online` event; meanwhile nothing old is
-  revived.
+  revived. After `rate-limited` or `unavailable` with `Retry-After` no identity read is sent before that deadline,
+  whatever asks for it (Retry, `online`, a `rooms` frame, a notice, the end of a credential): what asked meanwhile is one
+  read at the deadline.
+- **The person's own session change (C3).** A password change, and a reset or invitation link redeemed in the signed-in
+  outlet, end the old session on the server before the answer that carries the new cookie arrives, and the module
+  aborts the request of an outlet that left the document. While such an operation is in flight, the end of the
+  credential, whichever way the page learns it (the socket's 4401, a `401` to a workspace read, a `401` to the identity
+  read), ends the workspace at once as always (its data, requests and acts go) but the shell holds: the masthead without
+  an account and the same account outlet stay in the document, the page does not conclude "signed out", tells the module
+  nothing, reads nothing and sends no act; a notice of another tab or the module's `account:changed` waits. Once the
+  operation has settled (an answer, a refusal, the module's own request deadline), the hold is over: the page is in its
+  ordinary identifying state (with "cannot reach its server" and Retry when the read gets no answer) and identifies once;
+  a redeemed link instead reloads the page. Every own operation that settled is followed by one identification, also
+  when no hold was entered because the answer came before any sign of the session's end, and it is announced (P9): that
+  is how the other tabs learn the new session. A notice that arrives while that read is under way reads again; the
+  newest read decides. The page sees the operation only by the module's markup: the submitting form's `aria-busy` in its
+  Password section and on its enrollment form, which it sets from the operation's preparatory reads on and keeps while a
+  redeemed link reloads the page. Neither attribute is part of the module's host contract; the session cases
+  (`tests-browser/session.browser.ts`) pin them. Recorded limits (the shared module is not changed for them):
+  - A window focus or the browser's `online` event between the server's end of the old session and the arrival of its
+    answer makes the module read the account with the ended cookie (its own re-verification); its `401` tears its area
+    down with the request, and the person lands at sign-in although the password was changed or the link spent
+    (reproduced in the trial of this design, not by a committed case).
+  - A click on Sign out right after a link was submitted, in the same interval (a redemption does not take the module's
+    write slot, so Sign out stays enabled), runs the module's sign-out with the ended cookie; its outcome and an answer to
+    `/logout` that clears the session cookie can leave the person at sign-in although the link was spent (inferred from
+    the module's code, not reproduced).
+  - The module's "Password changed." does not stay on screen: the identification after the change gives the new
+    credential a new workspace (or, when the answer came first, a reduction), whose account outlet is new.
+  - When the module's own request deadline ends the operation without an answer, the person lands at sign-in although the
+    server may have changed the password (the new cookie never arrived).
+  - Unsent drafts and acts are not kept across the hold: they end with the workspace.
 - **Other tabs.** A page announces on the channel `blabber.identity` (no credential, no account data) once, when its
-  first identification after the load reached a definitive answer, and on the module's `account:changed`; an
-  identification a notice caused is never announced. Every session-changing operation of the module either reloads the
-  page (sign-in, sign-up, recovery, an enrollment or reset redeemed, also in the signed-in outlet) or fires
-  `account:changed` (sign-out); the exception is a password change, which replaces the session with a fresh cookie in
-  its answer and does neither. The others end their workspace and read who is signed in: a sign-in that replaced a
+  first identification after the load reached a definitive answer, on the module's `account:changed` and after each own
+  session change that settled (above); an identification a notice caused is never announced, unless it superseded the
+  read of such an identification. Every session-changing operation of the module either reloads the page (sign-in,
+  sign-up, recovery, an enrollment or reset redeemed, also in the signed-in outlet), fires `account:changed` (sign-out) or,
+  for a password change, which replaces the session with a fresh cookie in its answer, settles its form. The others end their workspace and read who is signed in: a sign-in that replaced a
   session closes their sockets before its answer delivered the new cookie, so their first read says signed out and the
   notice signs them in as the new session.
 - What is read with `othersDirect` (`TimelineView.others` marks what only the switch shows) is never written to
@@ -100,8 +132,8 @@ hit's room at its message, or "Back to results" when retention removed it).
   room the page shows. A socket's `4401` still ends the workspace (and its acts) as in U15.
 - **The notice between tabs (P9).** A tab announces on `blabber.identity` what an identification of its own established
   (`{kind:"identity", userId, tokenId}` or `{kind:"signed-out"}`; no secret, no name, no role) after its first definitive
-  identification since the load and after one the account module's `account:changed` caused, never after one a notice
-  caused. A receiving tab with a confirmed identity ignores a notice of its own user and credential (nothing cleared or
+  identification since the load and after one the account module's `account:changed` or the settlement of an own
+  session change caused, never after one a notice caused. A receiving tab with a confirmed identity ignores a notice of its own user and credential (nothing cleared or
   read), keeps its acts and reads again for its own user with another credential, and discards everything at once for
   another user, "signed out" or a notice it cannot read; a tab without a confirmed identity identifies.
 - **One act of sending is one frozen object** (`FrozenSend` in `src/participation.ts`): when the person presses Send, the
@@ -128,8 +160,7 @@ hit's room at its message, or "Back to results" when retention removed it).
   paced by `429` or `503` stays wanted and is sent when the pause ends and its row is still displayed, also after the
   tab was hidden meanwhile. Recorded limits: a read that is already running when another read of the same route sets
   the pause waits inside its request; a trigger during that wait can give one more read of it after the deadline. The
-  identity read (`whoami`, the shell's) is not paced by `Retry-After` when Retry, the browser's `online` event or a
-  `rooms` frame asks for it; that comes with the next change of `src/shell.ts`.
+  identity read (`whoami`, the shell's) keeps its own pause of the same rule ("Identity reads without an answer").
 - **The read mark (P6, P7)** moves to the highest sequence below which every message the server returned above the mark
   had its row in the viewport of a visible tab of a joined room (the log's `data-displayed-through`); a message hidden by
   "Direct only" was not displayed, so the mark stops before it. A row only the administrator's switch shows (marked "not
@@ -268,6 +299,19 @@ the page. A heartbeat is asserted on one tab's current socket (`probe`: a pong t
 then as the page itself observed it (its connection popover: answered 0 s ago). Messages are found by their sequence; no failure prints a message's text, an input, a cookie or
 a secret.
 
+The person's own session change (C3) and the identity read's pause: `tests/shell.test.ts` drives the shell's logic with
+an own operation the case starts and settles (`OwnSwitch` in `tests/support.ts`, told in a microtask as the page's
+observer is): the hold for each way the credential's end is learned (4401, a workspace read's 401, the identity read's
+401), the identification after an operation that settled before any sign of the end and after a refused one, notices
+during the operation and during the read after it, and the pause after `rate-limited` and `unavailable` for each
+trigger alone and all together. The Chromium cases `session.browser.ts` hold both orders of a password change and of a
+reset and an invitation redeemed in the signed-in outlet, each with a second tab, live sockets and real cookies (the
+harness's `answerFirst` lets the case end the old session after the answer); the room page, its timeline and its roster,
+mounted in the submitting document, are checked to have left it during the hold. Also: a session ended with nothing in
+flight, a refused change, an answer that never comes (the module's request deadline is `AbortSignal.timeout`, which
+Playwright's clock fakes: the context's clock drives it, with the module's own `ACCOUNT_REQUEST_TIMEOUT_MS`), and
+`account:session`, which the page no longer listens to.
+
 Search (U18): `tests/search.test.ts` runs the workspace's search through the bridge, against the contract world's service
 (Lexical only, no embedding endpoint) and one whose modes the case sets and changes (`tests/search-world.ts`): what the
 service received for every search, the checks before sending, the modes, the retry rule on a first and a later page,
@@ -312,8 +356,9 @@ keeps a typed text out of Playwright's failures, in `scenes.ts`) read what was s
 requests (recipients, reply link, request id) and its own record of the room ("one message" is the service's count).
 
 What this test double does not exercise: the real server and its account transport (the account plane answers
-sign-in, sign-out and the degraded account read only: no imperative accounts, profile, password, two-factor, token issue
-or revocation, users or indexing, and none of the shared module's transport and authority checks of the account plane),
+sign-in, sign-out and the degraded account read, and where a case asks for it the policy, the profile, a password change,
+the administrator's users and the redemption of one reset and one invitation link: no other imperative accounts,
+two-factor, token issue or revocation, or indexing, and none of the shared module's transport and authority checks of the account plane),
 the proxy of the Home Manager server module (its headers, the 421 for a foreign host name; the separate check
 `blabber-proxy` covers it), and the real server's heartbeat (the in-memory service's is the production interval); search by meaning (the
 in-memory service matches words by substring in every mode, answers the whole body as the chunk and `pending` 0: the
