@@ -46,6 +46,7 @@ async function loggedAfter(world: World, before: number, route: string): Promise
 
 async function run(world: World, journal: Journal): Promise<void> {
   const files = new Map<string, { status: number; headers: Array<[string, string]> }>();
+  const recording: Array<Promise<void>> = [];
   const record = async (response: PageResponse) => {
     const url = new URL(response.url());
     if (url.origin !== world.origin || url.pathname.startsWith("/api/")) return;
@@ -54,7 +55,7 @@ async function run(world: World, journal: Journal): Promise<void> {
 
   journal.step("the page signed out, in Chromium, through the proxy");
   const out = await world.tab();
-  out.page.on("response", (response) => { void record(response); });
+  out.page.on("response", (response) => { recording.push(record(response)); });
   await world.open(out.page, "");
   await loginCard(out.page).waitFor();
   await out.page.getByRole("link", { name: "Create an account", exact: true }).click();
@@ -63,7 +64,7 @@ async function run(world: World, journal: Journal): Promise<void> {
   journal.step("the page signed in (alice), the room list and the account pages");
   const alice = await world.signedIn("alice");
   const signedIn = await world.tab();
-  signedIn.page.on("response", (response) => { void record(response); });
+  signedIn.page.on("response", (response) => { recording.push(record(response)); });
   await world.browsers.adopt(signedIn.context, alice);
   await world.open(signedIn.page, "");
   await userButton(signedIn.page, "alice").waitFor();
@@ -74,6 +75,7 @@ async function run(world: World, journal: Journal): Promise<void> {
   }
   await world.open(signedIn.page, "#/connect");
   await signedIn.page.waitForLoadState("load");
+  await Promise.all(recording);
   await world.endScenario();
 
   assert.ok(files.size > 0, "Chromium loaded files of the page");
