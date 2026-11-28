@@ -1,0 +1,104 @@
+/**
+ * What every scenario of a run shares: the environment the module rendered and the driver started, Chromium, the
+ * run's secrets, statements against its database, and the run's accounts (README "Accounts of a run"). A scenario makes
+ * its own rooms (`unique`), its own message bodies (`body`, registered as secrets: no text of a message reaches a printed
+ * line or a journal) and its own browser profiles; the driver closes the profiles a scenario opened when it ends.
+ */
+import { randomBytes } from "node:crypto";
+import type { Page } from "playwright-core";
+import { Browsers, type Tab } from "./browser.ts";
+import { Sql } from "./database.ts";
+import type { Capture } from "./capture.ts";
+import { DECLARED, type Environment } from "./environment.ts";
+import { Device, nextAddress, sessionClient } from "./http.ts";
+import type { Journal } from "./journal.ts";
+import type { Secrets } from "./secrets.ts";
+import type { SessionClient } from "../../contract-suite/src/client.ts";
+
+export class World {
+  private tabs: Tab[] = [];
+  private counter = 0;
+
+  constructor(readonly env: Environment, readonly browsers: Browsers, readonly secrets: Secrets, readonly sql: Sql, readonly capture: Capture, private readonly tag: string) {}
+
+  get origin(): string { return this.env.origin; }
+
+  /** A room id (or account name) no other scenario of the run uses. */
+  unique(prefix: string): string { this.counter += 1; return `${prefix}-${this.tag}-${this.counter}`; }
+
+  /** A message body of the run: unique, invented, and a secret for every printed line. */
+  body(words: string): string { return this.secrets.add(`${words} ${randomBytes(6).toString("hex")}`); }
+
+  password(account: string): string {
+    const password = this.env.passwords.get(account);
+    if (password === undefined) throw new Error(`no password of ${account} in the run`);
+    return password;
+  }
+
+  /** A new driver device (its own loopback address), signed out. */
+  device(): Device { return new Device(this.origin, this.env.ports.listener, nextAddress(), this.secrets); }
+
+  /** A driver device signed in as a declared account (`alice`, `bob`) or the operator, through the account plane. */
+  async signedIn(account: (typeof DECLARED)[number] | "operator"): Promise<Device> {
+    const device = this.device();
+    await device.signIn(account, this.password(account));
+    return device;
+  }
+
+  /** A driver device holding the session of a browser profile (its cookie), for requests the page would make. */
+  async deviceOf(tab: Tab): Promise<Device> {
+    const device = this.device();
+    const cookie = (await tab.context.cookies(this.origin)).find((entry) => entry.name === "blabber-dev");
+    if (cookie === undefined) throw new Error("the profile holds no session");
+    device.cookie = this.secrets.add(cookie.value);
+    await device.read();
+    return device;
+  }
+
+  /** A browser profile for the current scenario, closed when the scenario ends. */
+  async tab(): Promise<Tab> {
+    const tab = await this.browsers.device();
+    this.tabs.push(tab);
+    return tab;
+  }
+
+  /** A browser profile holding `device`'s session, its page at `hash`. */
+  async signedInTab(device: Device, hash: string): Promise<Tab> {
+    const tab = await this.tab();
+    await this.browsers.adopt(tab.context, device);
+    await this.browsers.open(tab.page, hash);
+    return tab;
+  }
+
+  async open(page: Page, hash: string): Promise<void> { await this.browsers.open(page, hash); }
+
+  session(token: string): SessionClient { return sessionClient(this.origin, this.env.ports.listener, token); }
+
+  /** Page errors of every profile of the current scenario (none expected). */
+  errors(): string[] { return this.tabs.flatMap((tab) => tab.errors); }
+
+  /** For a failure: each open profile's address (its fragment cut) and visible text, into the journal (redacted). */
+  async describe(journal: Journal): Promise<void> {
+    for (const [index, tab] of this.tabs.entries()) {
+      for (const page of tab.context.pages()) {
+        const url = page.url().replace(/#.*$/, "#…");
+        const text = await page.evaluate(() => document.body?.innerText ?? "").catch(() => "(no text)");
+        journal.failure(`profile ${index} ${url}: ${text.replace(/\s+/g, " ").slice(0, 1500)}`);
+      }
+    }
+  }
+
+  /** Closes every profile the scenario opened. */
+  async endScenario(): Promise<void> {
+    for (const tab of this.tabs.splice(0)) await tab.context.close().catch(() => undefined);
+  }
+}
+
+export interface Scenario {
+  name: string;
+  /** Part A: this driver's; B and C are added by the units that follow (README "Adding a scenario"). */
+  part: "A" | "B" | "C";
+  /** The pass criterion, in the words of the design's U19 block. */
+  criterion: string;
+  run?: (world: World, journal: Journal) => Promise<void>;
+}

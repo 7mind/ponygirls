@@ -1,0 +1,42 @@
+#!/usr/bin/env bash
+# Inside the run's namespaces, as root of its user namespace (blabber/integration/README.md, "Isolation"): the loopback
+# up, a private /tmp, the capture of the loopback's TCP segments (into a FIFO the driver reads), then the driver as the invoking user's id (a
+# nested user namespace) under the owned PostgreSQL fixture, with a clean environment. Started by run.sh only.
+unset $(compgen -e | grep -E 'TOKEN|API_KEY|SECRET|PASSWORD')
+set -euo pipefail
+
+tools=$1 run=$2 root=$3 nix=$4 uid=$5 gid=$6
+shift 6
+here="$root/blabber/integration"
+python=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["python"])' "$tools" 2>/dev/null || true)
+[[ -x "$python" ]] || { printf 'namespace.sh: no python in %s\n' "$tools" >&2; exit 2; }
+field() { "$python" -c 'import json,sys; v=json.load(open(sys.argv[1])); [v:=v[k] for k in sys.argv[2:]]; print(v)' "$tools" "$@"; }
+util=$(dirname "$(field unshare)")
+
+"$(field ip)" link set lo up
+"$util/mount" -t tmpfs -o mode=1777 tmpfs /tmp
+mkdir -p "$run/logs" "$run/home" "$run/runtime" "$run/journals"
+chmod 0700 "$run/home" "$run/runtime"
+
+# Every TCP segment on the namespace's loopback, into a FIFO the driver reads (lib/capture.ts): the driver keeps only the
+# live sockets' frames and discards every other stream unread. tcpdump starts writing once the driver opens the FIFO.
+mkfifo -m 0600 /tmp/capture.fifo
+"$(field tcpdump)" -i lo -U -n -s 0 -w /tmp/capture.fifo tcp 2>"$run/logs/tcpdump.log" &
+capture=$!
+
+status=0
+"$util/unshare" --user --map-user="$uid" --map-group="$gid" -- /usr/bin/env -i \
+  HOME="$run/home" XDG_CONFIG_HOME="$run/home/.config" XDG_CACHE_HOME="$run/home/.cache" XDG_STATE_HOME="$run/home/.local/state" \
+  XDG_DATA_HOME="$run/home/.local/share" XDG_RUNTIME_DIR="$run/runtime" TMPDIR=/tmp \
+  PATH="$(dirname "$(field node)"):$(dirname "$python"):$(dirname "$nix"):/usr/bin:/bin" \
+  PG_BIN="$(field postgres PG_BIN)" PG_HBA="$(field postgres PG_HBA)" PG_POLICY="$(field postgres PG_POLICY)" \
+  PG_PROVIDER="$(field postgres PG_PROVIDER)" PG_CONFIGURATION="$(field postgres PG_CONFIGURATION)" \
+  PLAYWRIGHT_BROWSERS_PATH="$(field browsers)" FONTCONFIG_FILE="$(field fonts)" NO_COLOR=1 \
+  BLABBER_INTEGRATION_RUN="$run" BLABBER_INTEGRATION_ROOT="$root" \
+  BLABBER_INTEGRATION_NIX="$nix" BLABBER_INTEGRATION_CAPTURE=/tmp/capture.fifo \
+  "$python" "$(field withOwnedPostgres)" \
+  "$(field node)" --experimental-transform-types --no-warnings --import "$here/lib/resolve.mjs" "$here/driver.ts" "$@" || status=$?
+
+kill -TERM "$capture" 2>/dev/null || true
+wait "$capture" 2>/dev/null || true
+exit "$status"
