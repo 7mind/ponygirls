@@ -9,7 +9,7 @@ import type { LiveRuntime, SocketLike } from "./live.ts";
 import { broadcastNotices, type IdentityNotices } from "./notices.ts";
 import { LIVE_PATH } from "./wire.ts";
 import { pageTitle } from "./words.ts";
-import { Shell, type ShellState } from "./shell.ts";
+import { Shell, SHELL_TIMING, type ShellState } from "./shell.ts";
 import { WORKSPACE_TIMING, type Clock, type Workspace } from "./workspace.ts";
 
 /** The browser's side of the page: its clock, its sockets, its fetch. Tests of the logic give their own. */
@@ -78,17 +78,16 @@ function useRoute(): { route: Route; replace(hash: string): void } {
 
 const signedOutEvent = () => document.dispatchEvent(new CustomEvent("account:invalidate", { detail: { reason: "signed-out" } }));
 
-/** A form of the account module's signed-out views: a sign-in, its second step, sign-up, recovery, enrollment. */
-function signInForm(target: EventTarget | null): boolean {
-  return target instanceof HTMLFormElement && (target.matches("[data-account-login]") || target.closest("[data-account-auth]") !== null);
-}
-
 export function App({ environment }: { environment: Environment }) {
   const { shell, echo } = useMemo(() => {
     // The module answers the page's own sign-out with `account:changed` while it is dispatched: that is no notice.
     const echo = { dispatching: false };
     const shell = new Shell({
-      api: environment.api, clock: environment.clock, live: environment.live, timing: WORKSPACE_TIMING,
+      api: environment.api, clock: environment.clock, identity: SHELL_TIMING, live: environment.live, timing: WORKSPACE_TIMING,
+      // Every operation of the account module that changes the session either reloads the page (sign-in, sign-up,
+      // recovery, an enrollment or reset redeemed) or fires `account:changed` (sign-out): a page announces its first
+      // definitive identification after its load, and the module's event.
+      identified: () => environment.notices.announce(),
       signedOut: () => { echo.dispatching = true; try { signedOutEvent(); } finally { echo.dispatching = false; } },
       reconnected: () => document.dispatchEvent(new CustomEvent("account:invalidate")),
     });
@@ -99,21 +98,16 @@ export function App({ environment }: { environment: Environment }) {
   useEffect(() => {
     shell.identify();
     // The account module's notice (a sign-out completed here, another account found): this tab ends what it showed and
-    // reads the identity; the other tabs are told. A sign-in completes with a reload of this tab: the others are told
-    // as it goes, once the answer that set the cookie has arrived.
-    let signingIn = false;
+    // reads the identity; the other tabs are told. Another tab's notice: the same, never announced again.
     const changed = () => { if (echo.dispatching) return; environment.notices.announce(); shell.noticed(); };
-    const submitted = (event: Event) => { if (signInForm(event.target)) signingIn = true; };
-    const leaving = () => { if (signingIn) environment.notices.announce(); };
+    const online = () => shell.online();
     const stopNotices = environment.notices.listen(() => shell.noticed());
     document.addEventListener("account:changed", changed);
-    document.addEventListener("submit", submitted, true);
-    window.addEventListener("pagehide", leaving);
+    window.addEventListener("online", online);
     return () => {
       stopNotices();
       document.removeEventListener("account:changed", changed);
-      document.removeEventListener("submit", submitted, true);
-      window.removeEventListener("pagehide", leaving);
+      window.removeEventListener("online", online);
       shell.dispose();
     };
   }, [shell, echo, environment]);
@@ -200,6 +194,8 @@ function SignedIn({ workspace, previous, route, replace, now }: { workspace: Wor
     <a className="skip-link" href="#/" onClick={(event) => { event.preventDefault(); document.getElementById("main")?.focus(); }}>Skip to content</a>
     <Masthead identity={identity} rooms={snapshot.rooms.value} current={room} connection={connection} now={now} />
     {page}
-    <div data-account-outlet="" data-account-user-id={identity.userId} hidden />
+    {/* A new node at every reduction of authority: the shared module has no unmount of its own; it ends the area of an
+        outlet that left the document (its reads aborted, nothing it rendered kept) and mounts a new one afresh. */}
+    <div key={snapshot.authority} data-account-outlet="" data-account-user-id={identity.userId} hidden />
   </>;
 }

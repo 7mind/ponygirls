@@ -77,9 +77,18 @@ export class Gate {
   /** How many requests of `path` wait now (before sending, or answered). */
   count(path: string): number { return (this.held.get(path) ?? []).length + (this.answers.get(path) ?? []).length; }
   /** Resolves once a request of `path` waits at the gate. */
-  arrived(path: string): Promise<void> {
-    if (this.count(path) > 0) return Promise.resolve();
-    return new Promise((resolve) => { const check = () => { if (this.count(path) > 0) { this.waiting.delete(check); resolve(); } }; this.waiting.add(check); });
+  arrived(path: string): Promise<void> { return this.arrivedAll(path, 1); }
+  /** Resolves once `count` requests of `path` wait at the gate. */
+  arrivedAll(path: string, count: number): Promise<void> {
+    if (this.count(path) >= count) return Promise.resolve();
+    return new Promise((resolve) => { const check = () => { if (this.count(path) >= count) { this.waiting.delete(check); resolve(); } }; this.waiting.add(check); });
+  }
+  /** Hands over the oldest held answer of `path` alone; the later ones stay held (and new ones are held). */
+  releaseOne(path: string): void {
+    const queue = this.answers.get(path) ?? [];
+    const first = queue.shift();
+    if (first === undefined) throw new Error(`no answer of ${path} is held`);
+    first();
   }
   private wait(into: Map<string, Array<() => void>>, path: string): Promise<void> {
     return new Promise<void>((resolve) => {
@@ -167,6 +176,25 @@ export function browserFetch(cookie: { value: string }, origin: string, before: 
     await after(path);
     // As a browser's: an answer whose request was aborted meanwhile is not handed over.
     if (init?.signal?.aborted === true) throw new DOMException("the request was aborted", "AbortError");
+    return new Response(body, { status: response.status, statusText: response.statusText, headers: response.headers });
+  };
+}
+
+/**
+ * A transport that ignores aborts (TEST-01): the request is sent without the page's signal and its answer, held at the
+ * gate, is handed over even when the page aborted the request meanwhile. What keeps an obsolete answer out is then the
+ * page's own check, not the abort.
+ */
+export function heedlessFetch(cookie: { value: string }, origin: string, gate: Gate): typeof fetch {
+  return async (input, init) => {
+    const path = new URL(String(input)).pathname;
+    await gate.before(typeof init?.body === "string" ? init.body : "", path);
+    const headers = new Headers(init?.headers);
+    headers.set("Cookie", `blabber-dev=${cookie.value}`);
+    headers.set("Origin", origin);
+    const response = await fetch(input, { ...init, headers, signal: undefined });
+    const body = await response.arrayBuffer();
+    await gate.after(path);
     return new Response(body, { status: response.status, statusText: response.statusText, headers: response.headers });
   };
 }
@@ -268,12 +296,12 @@ function actor(person: Person): string { return actorOf(person.account); }
 /** The page's client, recording every call and when it settled: a case waits for an answer to be handed over.
  * `starting` runs as a call starts, before anything is sent (a case looks at the state a new read starts from). */
 export class RecordingApi extends Api {
-  readonly calls: Array<{ name: RouteName; othersDirect: boolean; settled: Promise<void> }> = [];
-  starting: (name: RouteName) => void = () => undefined;
+  readonly calls: Array<{ name: RouteName; othersDirect: boolean; signal: AbortSignal; settled: Promise<void> }> = [];
+  starting: (name: RouteName, othersDirect: boolean) => void = () => undefined;
   override call<K extends RouteName>(name: K, actor: string | null, request: RequestOf<K>, signal: AbortSignal): Promise<ResultOf<K>> {
-    this.starting(name);
+    this.starting(name, request instanceof HistoryRequest && request.othersDirect);
     const result = super.call(name, actor, request, signal);
-    this.calls.push({ name, othersDirect: request instanceof HistoryRequest && request.othersDirect, settled: result.then(() => undefined, () => undefined) });
+    this.calls.push({ name, othersDirect: request instanceof HistoryRequest && request.othersDirect, signal, settled: result.then(() => undefined, () => undefined) });
     return result;
   }
 }

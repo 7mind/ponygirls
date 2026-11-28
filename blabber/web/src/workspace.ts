@@ -12,8 +12,15 @@
  * `forbidden` answer to a read with the administrator's switch) and when the switch changes. A change that can reduce
  * what the page may show (a demotion, the switch going off, a refusal of the switch) discards everything read under the
  * old epoch at once (room list, timelines, rosters, cursors, the switch's pages) before anything is read again; one that
- * cannot (a promotion, a `rooms` frame, the switch going on, which reads every timeline anew) keeps what is shown. In both
- * cases every request of the old epoch is aborted and the page reads again.
+ * cannot (a promotion, the switch going on, which reads every timeline anew) keeps what is shown. In both cases every
+ * request of the old epoch is aborted and the page reads again.
+ *
+ * Privileged is what the page shows only by the administrator's role: what was read with the switch, and any room of
+ * which the account is no member. A `rooms` frame may announce a demotion: a workspace that holds anything privileged
+ * purges it at once (a new epoch), reads nothing privileged until the identity read confirmed the role (`authorize`),
+ * and shows nothing privileged while that read fails or waits; one that holds nothing privileged keeps its data and
+ * reads the list and the identity again. A room that had data or a list entry under the current epoch and is lost
+ * (`not-found`, or no longer listed) reduces the whole epoch: everything is discarded and the identity read again.
  *
  * Rules it keeps besides:
  * - Frames are hints. On a `room` hint it reads the room list again and, for an opened room, reads forward from its
@@ -21,8 +28,8 @@
  *   list. After every open of the socket, on the return of a hidden tab and on its own timer it reads all of it, because
  *   nothing is sent on connecting and nothing missed is sent again; the roster is also read on a timer, because presence
  *   ages without commits. It never waits for a hint with a particular head.
- * - Loss of access: a room whose reads answer `not-found`, or that leaves the list, loses what was cached for it, its
- *   entry in the list included, and a room-list answer of a request started before that loss does not bring it back. A
+ * - Loss of access to a room the page never read under the epoch: it loses what was cached for it, its entry in the
+ *   list included, and a room-list answer of a request started before that loss does not bring it back. A
  *   `forbidden` to an ordinary read is no matter of the room (the contract refuses rooms with `not-found`): it concerns
  *   the page's origin or session, and the workspace ends (`refused`).
  * - `rate-limited` with `Retry-After`: no request of that route is sent before the server's deadline, whatever asks for
@@ -118,6 +125,8 @@ export interface WorkspaceSnapshot {
   rooms: Readable<readonly RoomEntry[]>;
   room: RoomView | null;
   othersDirect: boolean;
+  /** Changes at every reduction of authority (whatever was discarded for it): the account pages are mounted anew. */
+  authority: number;
 }
 
 export interface WorkspaceDeps {
@@ -180,6 +189,8 @@ class Epoch {
   readonly aborts = new AbortController();
   readonly flights = new Flights();
   readonly othersDirect: boolean;
+  /** The rooms that had data or a list entry read under this epoch: losing one of them reduces the epoch. */
+  readonly seen = new Set<string>();
   constructor(othersDirect: boolean) { this.othersDirect = othersDirect; }
 }
 
@@ -215,6 +226,9 @@ export class Workspace {
   private target: number | null = null;
   private visible = true;
   private switchOn = false;
+  /** After a `rooms` frame that purged privileged data: nothing privileged is read until the identity confirms the role. */
+  private confirming = false;
+  private authority = 0;
   private ended = false;
   private rosterTimer: number | null = null;
   private catchUpTimer: number | null = null;
@@ -253,7 +267,7 @@ export class Workspace {
       const room = this.current === null ? undefined : this.data.get(this.current);
       this.cached = {
         identity: this.identity, live: this.liveState, lastHeartbeat: this.heartbeat, lastUpdate: this.lastUpdate, updateRequired: this.updateRequired,
-        rooms: this.rooms, room: room === undefined ? null : this.view(room), othersDirect: this.switchOn,
+        rooms: this.rooms, room: room === undefined ? null : this.view(room), othersDirect: this.switchOn, authority: this.authority,
       };
     }
     return this.cached;
@@ -268,11 +282,15 @@ export class Workspace {
     if (this.ended) return;
     if (identity.userId !== this.identity.userId || identity.tokenId !== this.identity.tokenId) throw new Error("authority of another credential");
     const before = this.identity;
+    const confirming = this.confirming;
     this.identity = identity;
+    this.confirming = false;
     // Once this page's version is no longer served, it stays so until the page is reloaded.
     this.updateRequired = this.updateRequired || !identity.versions.supported.includes(PROTOCOL_VERSION);
     if (before.admin && !identity.admin) { this.switchOn = false; this.revise(true); }
     else if (!before.admin && identity.admin) this.revise(false);
+    // The role is confirmed: privileged reads start again (with the switch, every timeline anew).
+    else if (confirming) this.revise(this.switchOn);
     this.changed();
   }
 
@@ -309,7 +327,7 @@ export class Workspace {
     const data = this.data.get(room);
     if (this.ended || data === undefined || data.access !== "readable") return;
     const t = data.timeline;
-    if (t.startReached || t.olderLoading || t.loading) return;
+    if (t.startReached || t.olderLoading || t.loading || !this.mayRead(room)) return;
     t.olderLoading = true;
     t.olderError = null;
     const epoch = this.epoch;
@@ -391,9 +409,10 @@ export class Workspace {
    */
   private revise(reduce: boolean): void {
     this.epoch.aborts.abort();
-    this.epoch = new Epoch(this.switchOn);
+    this.epoch = new Epoch(this.switchOn && !this.confirming);
     this.lostAt.clear();
     if (reduce) {
+      this.authority++;
       this.data.clear();
       this.rooms = { value: null, loading: true, error: null, readAt: null };
     } else {
@@ -406,6 +425,43 @@ export class Workspace {
       if (!this.data.has(this.current)) this.reset(this.current);
       this.loadRoom(this.current);
     }
+  }
+
+  /** A room of which the list says the account is a member. */
+  private member(room: string): boolean { return (this.rooms.value ?? []).some((entry) => entry.room.id === room && entry.member); }
+  /** Whether `room` may be read now: not a room that may be privileged while the role awaits its confirmation. */
+  private mayRead(room: string): boolean { return !this.confirming || this.member(room); }
+  /** The workspace shows something privileged: read with the switch, or a room that is no member room. */
+  private holdsPrivileged(): boolean {
+    if (this.epoch.othersDirect) return true;
+    if (!this.identity.admin) return false;
+    return (this.rooms.value ?? []).some((entry) => !entry.member) || [...this.data.keys()].some((room) => !this.member(room));
+  }
+
+  /**
+   * A `rooms` frame while something privileged is shown: a new epoch without it. What was read with the switch (every
+   * timeline then), the rooms that are no member rooms and their list entries go at once; member rooms keep their list
+   * entries and rosters and are read again without the switch until the identity confirms the role.
+   */
+  private purgePrivileged(): void {
+    const withSwitch = this.epoch.othersDirect;
+    this.confirming = true;
+    this.epoch.aborts.abort();
+    this.epoch = new Epoch(false);
+    this.lostAt.clear();
+    this.authority++;
+    const kept = (this.rooms.value ?? []).filter((entry) => entry.member);
+    if (this.rooms.value !== null) this.rooms = { ...this.rooms, value: kept };
+    for (const [room, data] of [...this.data.entries()]) {
+      if (!this.member(room)) {
+        if (room === this.current) this.reset(room); else this.data.delete(room);
+      } else if (withSwitch) {
+        this.data.set(room, { ...data, generation: ++this.generations, timeline: freshTimeline(), roster: { ...data.roster, loading: false } });
+      } else { data.timeline.olderLoading = false; data.roster = { ...data.roster, loading: false }; }
+    }
+    this.cached = null;
+    this.readRooms();
+    if (this.current !== null) this.loadRoom(this.current);
   }
 
   private view(data: RoomData): RoomView {
@@ -482,18 +538,25 @@ export class Workspace {
       try {
         const result = await this.call(epoch, "rooms", undefined);
         // A room whose access was lost after this request started is not brought back by its answer.
-        const entries = result.rooms.filter((entry) => { const lost = this.lostAt.get(entry.room.id); return lost === undefined || lost <= mark; });
-        this.rooms = { value: entries, loading: false, error: null, readAt: this.deps.clock.now() };
         const listed = new Set(result.rooms.map((entry) => entry.room.id));
+        // A room listed or read under this epoch that is no longer listed: the epoch is reduced.
+        if ([...epoch.seen].some((room) => !listed.has(room))) { this.reduceForLoss(); return; }
+        // While the role awaits its confirmation, only member rooms are shown.
+        const entries = result.rooms.filter((entry) => { const lost = this.lostAt.get(entry.room.id); return (lost === undefined || lost <= mark) && (!this.confirming || entry.member); });
+        this.rooms = { value: entries, loading: false, error: null, readAt: this.deps.clock.now() };
+        for (const entry of entries) epoch.seen.add(entry.room.id);
         for (const data of [...this.data.values()]) {
-          // Loss of access (9.5): a room that left the list loses what was cached for it; an opened one is read again,
-          // which tells whether it is still readable.
+          // Loss of access (9.5) of a room not read under this epoch: it loses what was cached for it; an opened one is
+          // read again, which tells whether it is still readable.
           if (data.access === "readable" && !listed.has(data.id)) {
             this.markLost(data.id);
             this.reset(data.id);
             if (data.id === this.current) this.loadRoom(data.id); else this.data.delete(data.id);
           }
         }
+        // An opened member room that waited for the list (while the role awaits its confirmation) is read now.
+        const opened = this.current === null ? undefined : this.data.get(this.current);
+        if (opened !== undefined && opened.access === "readable" && opened.timeline.cursor === null && !opened.timeline.loading && this.mayRead(opened.id)) this.loadRoom(opened.id);
       } catch (error) {
         if (error instanceof Aborted || this.refusedPage(error)) return;
         this.rooms = { ...this.rooms, loading: false, error: this.failed(error) };
@@ -518,7 +581,9 @@ export class Workspace {
   private async history(epoch: Epoch, data: RoomData, before: number | undefined, after: number | undefined, limit: number): Promise<HistoryResult | null> {
     try {
       const result = await this.call(epoch, "history", new HistoryRequest(data.id, before, after, limit, epoch.othersDirect));
-      return this.applies(epoch, data) ? result : null;
+      if (!this.applies(epoch, data)) return null;
+      epoch.seen.add(data.id);
+      return result;
     } catch (error) {
       if (error instanceof Aborted || !this.applies(epoch, data)) return null;
       if (error instanceof ApiFailure && error.code === FAILURE_CODE.notFound) { this.lose(data.id); return null; }
@@ -540,8 +605,18 @@ export class Workspace {
     this.lostAt.set(room, this.accessChanges);
   }
 
-  /** The account may not read `room`: everything cached for it goes, its entry in the list as well, at once. */
+  /** A room read or listed under this epoch is lost: everything read under the epoch goes (a demotion or retention may
+   * have taken more than this room), its requests are aborted, the identity is read again, then everything else. */
+  private reduceForLoss(): void {
+    this.revise(true);
+    this.deps.identify();
+    this.changed();
+  }
+
+  /** The account may not read `room`: a room read or listed under this epoch reduces the epoch; any other loses what
+   * was cached for it, its entry in the list as well, at once. */
   private lose(room: string): void {
+    if (this.epoch.seen.has(room)) { this.reduceForLoss(); return; }
     this.markLost(room);
     if (this.data.has(room)) this.data.set(room, { id: room, generation: ++this.generations, access: "not-found", timeline: freshTimeline(), roster: empty() });
     if (this.rooms.value !== null) this.rooms = { ...this.rooms, value: this.rooms.value.filter((entry) => entry.room.id !== room) };
@@ -561,6 +636,7 @@ export class Workspace {
     const data = this.data.get(room);
     if (data === undefined) return;
     const t = data.timeline;
+    if (!this.mayRead(room)) return;
     t.loading = t.cursor === null;
     t.error = null;
     if (t.cursor === null) t.target = this.target === null || room !== this.current ? null : { seq: this.target, found: false };
@@ -580,7 +656,7 @@ export class Workspace {
     const epoch = this.epoch;
     epoch.flights.run(`timeline:${room}`, async () => {
       const data = this.data.get(room);
-      if (data === undefined || data.access !== "readable" || !this.holds(epoch)) return;
+      if (data === undefined || data.access !== "readable" || !this.holds(epoch) || !this.mayRead(room)) return;
       const t = data.timeline;
       try {
         if (t.cursor === null && !(await this.first(epoch, data))) return;
@@ -673,10 +749,11 @@ export class Workspace {
     const epoch = this.epoch;
     epoch.flights.run(`roster:${room}`, async () => {
       const current = this.data.get(room);
-      if (current === undefined || current.access !== "readable" || !this.holds(epoch)) return;
+      if (current === undefined || current.access !== "readable" || !this.holds(epoch) || !this.mayRead(room)) return;
       try {
         const result = await this.call(epoch, "roster", new RosterRequest(room));
         if (!this.applies(epoch, current)) return;
+        epoch.seen.add(room);
         current.roster = { value: { room: result.room, participants: result.participants }, loading: false, error: null, readAt: this.deps.clock.now() };
       } catch (error) {
         if (error instanceof Aborted || !this.applies(epoch, current)) return;
@@ -697,10 +774,10 @@ export class Workspace {
     }
   }
 
-  /** `rooms`: the role or the right to read a room may have changed. A new epoch (nothing of a request under way
-   * applies), the identity read again by the shell (a demotion it finds discards), the list and the room read again. */
+  /** `rooms`: the list, the role or the right to read a room changed. Privileged data is purged until the identity
+   * confirms the role; without any, a new epoch keeps what is shown. The shell reads the identity again. */
   private roomsHint(): void {
-    this.revise(false);
+    if (this.holdsPrivileged()) this.purgePrivileged(); else this.revise(false);
     this.deps.identify();
     this.changed();
   }
