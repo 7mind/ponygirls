@@ -131,13 +131,11 @@ export async function openMemoryWorld(profile: WorldProfile): Promise<ContractWo
   };
 }
 
-/** The service embeds a message when it is posted; it cannot hold one yet. */
-function memoryIndex(_service: MemoryBlabber): IndexControl {
+/** The service embeds a message when it is posted, unless a hold keeps it: nothing is ever left to settle. */
+function memoryIndex(service: MemoryBlabber): IndexControl {
   return {
     settled: async () => {},
-    hold: () => {
-      throw new Error("the in-memory service cannot hold the embedding of a message");
-    },
+    hold: (marker) => service.holdEmbedding(marker),
   };
 }
 
