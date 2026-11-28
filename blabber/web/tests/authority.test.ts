@@ -22,7 +22,7 @@ import { Shell, SHELL_TIMING, type ShellState } from "../src/shell.ts";
 import { Timeline } from "../src/Timeline.tsx";
 import { WORKSPACE_TIMING, type Workspace, type WorkspaceSnapshot } from "../src/workspace.ts";
 import { BlabberFailure } from "../../contract-suite/src/client.ts";
-import { browserFetch, Gate, heedlessFetch, openWorld, RecordingApi, until, type Changes, type Person, type World } from "./support.ts";
+import { browserFetch, Gate, heedlessFetch, NO_OWN_OPERATION, openWorld, RecordingApi, until, type Changes, type Person, type World } from "./support.ts";
 
 const ROOMS = "/api/v1/rooms", ROSTER = "/api/v1/roster", HISTORY = "/api/v1/history";
 const MINUTE_MS = 60_000;
@@ -84,7 +84,7 @@ async function open(live: boolean, heedless: boolean): Promise<Scene> {
   const api = new RecordingApi(transport, world.bridge.origin);
   const signedOut: number[] = [];
   const shell = new Shell({ api, clock: world.page, live: live ? world.live(operator) : null, identity: SHELL_TIMING, identified: () => undefined, timing: WORKSPACE_TIMING,
-    signedOut: () => signedOut.push(world.page.now()), reconnected: () => undefined });
+    signedOut: () => signedOut.push(world.page.now()), reconnected: () => undefined, own: NO_OWN_OPERATION });
   const changes = follows(shell);
   shell.identify();
   const partial = { world, operator, gate, api, shell, changes, signedOut };
@@ -360,7 +360,7 @@ test("AUTH-01: a workspace without privileged data keeps its view on a rooms fra
     const gate = new Gate();
     const api = new RecordingApi(browserFetch(alice.cookie, world.bridge.origin, gate.before, gate.after), world.bridge.origin);
     const shell = new Shell({ api, clock: world.page, live: world.live(alice), identity: SHELL_TIMING, identified: () => undefined, timing: WORKSPACE_TIMING,
-      signedOut: () => undefined, reconnected: () => undefined });
+      signedOut: () => undefined, reconnected: () => undefined, own: NO_OWN_OPERATION });
     shell.identify();
     const scene = { shell } as Scene;
     const changes = follows(shell);

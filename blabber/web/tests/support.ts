@@ -23,6 +23,7 @@ import type { RequestOf, ResultOf, RouteName } from "../src/wire.ts";
 import { HistoryRequest } from "@ponygirls/blabber-api/blabber/api/HistoryRequest.js";
 import type { LiveRuntime, SocketLike } from "../src/live.ts";
 import type { Clock } from "../src/workspace.ts";
+import type { OwnOperation } from "../src/shell.ts";
 
 /** Timers of the page that run only when a case advances them. */
 export class PageClock implements Clock {
@@ -310,12 +311,33 @@ function actor(person: Person): string { return actorOf(person.account); }
 /** The page's client, recording every call and when it settled: a case waits for an answer to be handed over.
  * `starting` runs as a call starts, before anything is sent (a case looks at the state a new read starts from). */
 export class RecordingApi extends Api {
-  readonly calls: Array<{ name: RouteName; othersDirect: boolean; signal: AbortSignal; settled: Promise<void> }> = [];
+  /** `failure`: what the call failed with (`null`: it succeeded). */
+  readonly calls: Array<{ name: RouteName; othersDirect: boolean; signal: AbortSignal; settled: Promise<void>; failure: Promise<unknown> }> = [];
   starting: (name: RouteName, othersDirect: boolean) => void = () => undefined;
   override call<K extends RouteName>(name: K, actor: string | null, request: RequestOf<K>, signal: AbortSignal): Promise<ResultOf<K>> {
     this.starting(name, request instanceof HistoryRequest && request.othersDirect);
     const result = super.call(name, actor, request, signal);
-    this.calls.push({ name, othersDirect: request instanceof HistoryRequest && request.othersDirect, signal, settled: result.then(() => undefined, () => undefined) });
+    this.calls.push({ name, othersDirect: request instanceof HistoryRequest && request.othersDirect, signal, settled: result.then(() => undefined, () => undefined),
+      failure: result.then(() => null, (error: unknown) => error) });
     return result;
+  }
+}
+
+/** A page on which no session change of the account module's own is ever in flight (the shell's `OwnOperation`). */
+export const NO_OWN_OPERATION: OwnOperation = { inFlight: () => false, watch: () => () => undefined };
+
+/** The account module's own session change as a case drives it: `start` and `settle` change it, and the watch is told
+ * in a microtask afterwards, as the page's `MutationObserver` is. */
+export class OwnSwitch implements OwnOperation {
+  private flying = false;
+  private readonly watchers = new Set<() => void>();
+  inFlight = (): boolean => this.flying;
+  watch = (changed: () => void): (() => void) => { this.watchers.add(changed); return () => { this.watchers.delete(changed); }; };
+  /** Resolves once the watch was told. */
+  start(): Promise<void> { return this.set(true); }
+  settle(): Promise<void> { return this.set(false); }
+  private set(flying: boolean): Promise<void> {
+    this.flying = flying;
+    return new Promise<void>((told) => queueMicrotask(() => { for (const changed of [...this.watchers]) changed(); told(); }));
   }
 }

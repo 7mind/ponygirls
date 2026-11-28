@@ -173,8 +173,8 @@ test("AUTH-04: a reset redeemed in one tab's signed-in outlet replaces the sessi
   await world.join("bob", "bob-after-reset");
   const { context, page: observing, errors } = await world.context();
   world.fullAccounts = true;
-  // No live socket in either tab: the redeeming tab's own 4401 would end its outlet, and the module's redemption with
-  // it, before the answer (a defect reported apart); the observing tab is signed out by reads answered 401.
+  // No live socket in either tab: the observing tab is signed out by reads answered 401 (the redeeming tab's own 4401
+  // before the answer is the case of `session.browser.ts`).
   world.liveHeld = true;
   try {
     await world.signIn(context, "alice");
