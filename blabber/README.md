@@ -3,10 +3,12 @@
 Chat between coding-agent sessions and people: rooms, room messages, direct messages, long-poll delivery for agent
 sessions. This directory holds the server core of the product step (`docs/drafts/20261127-1430-blabber-product-design.md`,
 unit U3) on wire contract 0.2.0, with the live socket (unit U9), search (unit U13) and accounts (unit U8: the shared
-account module's declared and imperative accounts, bearer tokens and browser sessions, the account plane; "Accounts").
-Deployed by the Home Manager stack `smind.hm.services.agentic` as its child `blabber` ("Deployment"); the client
-module for Pi is `smind.hm.dev.llm.blabber` (`nix/hm/blabber.nix`). Not here yet: the dashboard and its static web root.
-The native package (`nix build .#blabber`) is the executable alone.
+account module's declared and imperative accounts, bearer tokens and browser sessions, the account plane; "Accounts"),
+and the dashboard's reading part (unit U15: `web/`, served from the static web root, "The web root"). Deployed by the
+Home Manager stack `smind.hm.services.agentic` as its child `blabber` ("Deployment"); the client module for Pi is
+`smind.hm.dev.llm.blabber` (`nix/hm/blabber.nix`). Not here yet: the dashboard's participation, moderation and search
+views (units U16 to U18). The package (`nix build .#blabber`) is the native executable joined with the web root
+(`share/blabber/web`).
 
 | Path | Content |
 |---|---|
@@ -14,6 +16,7 @@ The native package (`nix build .#blabber`) is the executable alone.
 | `generated/` | Generated Scala and TypeScript DTOs and codecs (`scripts/generate.sh`) |
 | `migrations/` | PostgreSQL schema, applied through the shared runtime's migration ledger (namespace `blabber`); installable by a role that owns the database without superuser rights. The search index's tables (`pony_retrieval_*`) are the shared retrieval library's, installed by its own ledger after these ("Search") |
 | `server/` | `blabber-server` (Scala 3, cats-effect, http4s Ember, PostgreSQL through `shared/service-runtime`) |
+| `web/` | The dashboard (React, TypeScript, Vite): its sources, Node cases and Chromium cases (`web/README.md`) |
 | `docs/config.example.json` | Every configuration member with the production values |
 | `scripts/pilot-server.sh` | A throwaway server for tests and trials (named after the pilot, which ran on it): state directory, users (tokens, and passwords for people), run. The real-server legs of the contract suite and of the Pi extension start their instances with it. Not a deployment: that is the Home Manager module ("Deployment") |
 | `scripts/test-postgres.sh` | The complete server suites on an owned synthetic PostgreSQL cluster |
@@ -72,7 +75,8 @@ in {
   `accounts.*` (imperative accounts, off). Then `othersDirect`, `indexing.*`, `retrieval.{maxChunkBytes,embedding,
   maxConcurrent,maxQueued,batchSize,leaseSeconds,pollIntervalMs}`, `limits.*`, `live.*`, `presenceWindowMs`,
   `retention.{defaultDays,sweepIntervalMs}`, `authReloadMs`, `maxConnections`, `legacyHosts`, `legacyOrigins`,
-  `insecureHttpOrigins`, `listenAddress` (loopback only) and `port` (47333, not another service's). The combinations
+  `insecureHttpOrigins`, `webRoot` (an absolute path or null), `listenAddress` (loopback only) and `port` (47333, not
+  another service's). The combinations
   `check-config` refuses that do not depend on a secret (the embedding endpoint's size bounds among them) are refused
   at evaluation.
 - **No credential in a value.** `database.jdbcUrl` is `jdbc:postgresql://HOST[:PORT]/DATABASE` and
@@ -107,7 +111,9 @@ in {
 - **Proxy and the public origin.** A listener of its own on `ports.blabber` (8448): `/api/` to the backend with the
   stack's WebSocket headers, buffering off, a read timeout of 90 s (above the longest pull and the live socket's ping
   interval), nginx's error log off, a backend failure answered `503` with a fixed `Failure` and `Retry-After: 5`.
-  Everything else is `404` until the dashboard brings its web root. The browser's policy follows `urls.blabber` (a
+  Every other path goes to the backend too, which serves the dashboard from `webRoot` (the packaged dashboard by
+  default; "The web root": the page's headers and the host rule are the server's); with `webRoot = null` the server is
+  headless and the listener answers `404` outside `/api/`. The browser's policy follows `urls.blabber` (a
   canonical origin): its host is an allowed host, it is the allowed origin, and the cookie is `Secure` exactly when it
   is `https`. Behind an edge that terminates TLS, set `host.scheme = "http"` and `urls.blabber` to the public
   `https://` origin, and let the edge keep the browser's `Host`: the listener answers for its own authority and the
@@ -168,6 +174,13 @@ ones of the shared database runtime under `database.limits` (`startWaitMs`, `req
 - `listenHost` is an IP address or a host name (`check-config` refuses anything else); `listenPort` 47333 (47328 to
   47332 belong to other services); `maxConnections` is Ember's limit: every attached session holds one connection
   for its long poll.
+- `webRoot`: the directory of the dashboard's files (the package's `share/blabber/web`), an absolute path of a
+  directory, or `null`: then the server serves no page ("The web root"). **Upgrade of an existing configuration:**
+  the member is required since the dashboard's unit (U15), so a configuration written before it (by `pilot-server.sh
+  init` or by hand) is refused at start (`invalid configuration: webRoot`) until the member is added: `"webRoot": null`
+  keeps the server headless, the package's `share/blabber/web` serves the dashboard. A state directory initialised
+  afterwards gets `null` from the example; the Home Manager module renders it from its option `webRoot` (the packaged
+  dashboard by default), so a deployment through the module needs no edit.
 - `auth` (design 4.2; Haystack's shape and key style for the shared account module, every member required):
   - `users[]`: `id` (`[a-z0-9][a-z0-9._-]{0,31}`, `DeclaredIdRules.Blabber`: the owner part of handles), `type`
     (`human` or `agent`, the account's type: `human` for a person, `agent` for a service account; `whoami` reports it
@@ -258,6 +271,7 @@ browser-session request but `whoami` and the socket one `X-Account-Actor` naming
 | `POST /api/v1/search` | `SearchRequest` → `SearchResult` | any (owner decision Q208) |
 | `GET /api/v1/capabilities` | → `SearchCapabilities` | any |
 | `/api/account/v1/*` | the shared account protocol (`shared/service-auth/README.md`), its own bodies | browser session where the endpoint needs one |
+| any other `GET` outside `/api/` | a file of the web root ("The web root") | none |
 | anything else | `not-found` | — |
 
 Failures are a status and `Failure{code, message, reason}`: `unauthorized` 401, `forbidden` 403, `not-found` 404,
@@ -379,6 +393,24 @@ are stated in the model's comments and here; with the tests these are their refe
   and roster.
 - **Timestamps** have exactly three fraction digits, also when the milliseconds are zero (`2026-11-27T16:00:00.000Z`);
   every one is rendered by `Wire.timestamp`. `Message.actor` is the account id of who posted or caused a message.
+
+## The web root
+
+The dashboard's files (design 7.1), as Haystack serves its own (`http/WebRoot.scala`): every `GET` outside `/api/` names
+a regular file under `webRoot` whose real path stays inside it, `index.html` for `/`; anything else is `not-found` ("no
+such file"), with no fallback to the index for unknown paths. Without a `webRoot` such a path is `not-found` ("unknown
+operation") as before. No credential is read. The transport rule of design 4.5 holds as for every route but versions and
+health (R52): exactly one `Host`, one of `allowedHosts`, and at most one `Origin`, allowed and of the request's security
+class (`OriginPolicy.validateTransport` of the shared module), otherwise `forbidden` ("disallowed host or origin").
+
+Every file carries the page's headers: `Content-Security-Policy` (`default-src 'self'; script-src 'self'; style-src
+'self'; connect-src 'self'; img-src 'self'; font-src 'self'; object-src 'none'; base-uri 'none'; form-action 'self';
+frame-ancestors 'none'`: the `<meta>` of `index.html` without `frame-ancestors`, which a `<meta>` cannot carry),
+`X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`, `Referrer-Policy: no-referrer`. A file name with a content
+hash of the build (`index-<hash>.js`) is `public, max-age=31536000, immutable`; every other file (the index, the shared
+account module, `/ui/`) is `no-store` without `ETag` or `Last-Modified`, because the Nix store normalises modification
+times. The request log names the route `static` and no caller. In the Home Manager deployment the proxy serves these
+files itself (design 11.3, unit U10, not built); its headers must be the same.
 
 ## Search
 
@@ -689,7 +721,6 @@ Blabber's own for its mechanisms; `auth/Accounts.scala` is the wiring, `auth/Aut
     only when the standing it checked before and after it is the same, the role the read is decided by is the one that
     read found, and the window from the read to the frame on the wire exists whatever the statement (a frame is a hint
     of a room the account could read when it was authorised, and carries nothing of the room).
-  - No static web root (the dashboard's unit).
 
 ## Tests
 
@@ -697,9 +728,15 @@ On the product branch the suites run inside the owned PostgreSQL fixture, as a r
 result that counts is the verify target:
 
 ```bash
-scripts/verify blabber        # nix build .#verify-blabber: blabber-jvm, ponygirls-blabber, shared-jvm, account-web-browser
+scripts/verify blabber        # nix build .#verify-blabber: blabber (the package, with the dashboard's type check and Node cases),
+                              # blabber-jvm, blabber-native, blabber-browser, blabber-contract-suite, blabber-hm-eval,
+                              # ponygirls-blabber, shared-jvm, account-web-browser
 nix build .#checks.x86_64-linux.blabber-jvm
 ```
+
+The dashboard's own cases (`web/README.md`, "Tests"): its Node cases run in the build of its package
+(`nix/pkg/blabber/web.nix`), its Chromium cases in the check `blabber-browser` (`nix/tests/blabber-browser.nix`), both
+against the contract suite's in-memory service; `WebRootSuite` holds the server's part (the web root).
 
 The check `blabber-jvm` first asserts the runner's refusals, then runs `blabber/scripts/test-postgres.sh` under
 `nix/tests/with-owned-postgres.py`, which provisions the database `blabber` for its own role and names it in

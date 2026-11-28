@@ -61,7 +61,7 @@ export function totpCode(secret, step) {
 // ---------------------------------------------------------------------------------------------
 
 export async function runAccountFlow({ baseUrl, service, admin, browserType, launchOptions, evidenceDir }) {
-  assert.ok(['haystack', 'manure', 'chronicle'].includes(service), `unknown service ${service}`);
+  assert.ok(['haystack', 'manure', 'chronicle', 'blabber'].includes(service), `unknown service ${service}`);
   assert.ok(evidenceDir === null || path.isAbsolute(evidenceDir), 'evidenceDir is null or absolute');
   const started = Date.now();
   const secrets = new Set([admin.password]);

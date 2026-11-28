@@ -1,6 +1,6 @@
 # Shared account web UI
 
-`account.js` renders the account surfaces of the three dashboards (spec:
+`account.js` renders the account surfaces of the four dashboards (spec:
 `docs/drafts/20261117-2130-dashboard-redesign-spec.md` §4) as a thin vanilla-JS
 layer over the DOM-free client `account-client.js` (behaviour: accounts design
 §4.9, §5.1, §12). `account.css` styles them with the host's `tokens.css` and
@@ -53,6 +53,9 @@ its own. Both files and `account-client.js` are served next to each other
   `GET /profile`. When they answer 404 (accounts switched off, or a server
   without the accounts feature) the module degrades to the login form and the
   Access tokens section over the five existing endpoints.
+- **Per-application wording.** `<html data-app>` names the application (`APP_NAMES`); the explanation of
+  the indexing preference is the application's own where `INDEXING_APP_TEXT` has one (Blabber: messages are not
+  embedded and not found by search, delivery and history are not affected), otherwise the shared two sentences.
 - `#account-enroll=<code>` is captured and removed from the address bar when the
   module is evaluated, before the host's router runs.
 

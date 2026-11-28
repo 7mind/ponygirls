@@ -22,9 +22,9 @@ import scala.concurrent.duration.*
   * credential, a message body or exception text. A pull ends when its client closes the connection ([[Connections]]).
   * The live socket's frames and checks are the [[LiveHub]]'s; `sessions` is what the upgrade asks the account system.
   * `accounts`: every request under `/api/account/` (the shared account plane), which labels a response with its caller
-  * through [[Http.labelled]]. */
+  * through [[Http.labelled]]. `page`: every other `GET` outside `/api/`, the dashboard's files. */
 final class Http(callers: Callers, sessions: LiveSessions, accounts: PartialFunction[Request[IO], IO[Response[IO]]], service: ChatService,
-  search: SearchService, hub: LiveHub, connections: Connections, maxRequestBytes: Int, log: String => IO[Unit]) {
+  search: SearchService, hub: LiveHub, connections: Connections, page: WebRoot, maxRequestBytes: Int, log: String => IO[Unit]) {
   import Http.*
 
   private def all(request: Request[IO], name: String): Vector[String] = request.headers.headers.filter(_.name == CIString(name)).map(_.value).toVector
@@ -165,6 +165,8 @@ final class Http(callers: Callers, sessions: LiveSessions, accounts: PartialFunc
     case _ if accounts.isDefinedAt(request) =>
       AccountPlane.label(request.method, request.uri.path.renderString).getOrElse("account") ->
         accounts(request).map(response => (response, response.attributes.lookup(Http.Labelled)))
+    // The dashboard (design 7.1): no credential, the transport rule, the page's headers.
+    case GET -> _ if !request.uri.path.renderString.startsWith("/api/") => "static" -> page.serve(request).map((_, None))
     case _ => "unknown" -> IO.raiseError(Fault.notFound("unknown operation"))
   }
 

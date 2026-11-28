@@ -156,6 +156,7 @@ let
   blabberConfig = json.generate "agentic-services-blabber.json" {
     listenHost = blabber.listenAddress;
     listenPort = blabber.port;
+    inherit (blabber) webRoot;
     inherit (blabber) maxConnections authReloadMs limits live presenceWindowMs retention;
     retrieval = blabber.retrieval // {
       embedding = if blabber.retrieval.embedding == null then null
@@ -389,8 +390,10 @@ let
     error_log /dev/null;
     client_max_body_size ${blabberMaxRequestBody};
     location /api/ { proxy_pass http://${blabber.listenAddress}:${toString blabber.port}; ${proxyHeaders} proxy_read_timeout ${toString blabberApiReadTimeoutSeconds}s; proxy_intercept_errors on; error_page 502 504 =503 @unavailable; }
-    # No web root yet: the dashboard joins this listener with its package.
-    location / { return 404; }
+    # The dashboard: the backend serves its files with the page's headers and the host rule (blabber/README.md, "The web
+    # root"); without a web root nothing is served outside /api/.
+    ${if blabber.webRoot == null then "location / { return 404; }"
+      else "location / { proxy_pass http://${blabber.listenAddress}:${toString blabber.port}; ${proxyHeaders} proxy_intercept_errors on; error_page 502 504 =503 @unavailable; }"}
     location @unavailable { default_type application/json; add_header Cache-Control no-store always; add_header Retry-After ${toString blabberUnavailableRetrySeconds} always; return 503 '${blabberUnavailable}'; }
   '';
   manureLocations = ''

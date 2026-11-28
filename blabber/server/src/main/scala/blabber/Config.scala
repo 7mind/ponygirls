@@ -26,6 +26,8 @@ final case class Config(
   listenHost: String,
   listenPort: Int,
   maxConnections: Int,
+  /** The dashboard's files (design 7.1), or none: the server then serves no page. */
+  webRoot: Option[Path],
   database: JdbcConfig,
   databaseStartWait: FiniteDuration,
   databasePool: JdbcPoolSizing,
@@ -155,11 +157,14 @@ object Config {
     if (bytes.length > MaxConfigBytes) throw ConfigFault("configuration file too large")
     val json = LosslessJson.parseUtf8(bytes, LosslessJson.StandardLimits).toOption.flatMap(value => io.circe.parser.parse(LosslessJson.encode(value)).toOption)
       .getOrElse(throw ConfigFault("configuration is not valid JSON"))
-    val root = new Section(json.hcursor, "", Set("listenHost", "listenPort", "maxConnections", "database", "auth", "authReloadMs", "limits", "live",
+    val root = new Section(json.hcursor, "", Set("listenHost", "listenPort", "maxConnections", "webRoot", "database", "auth", "authReloadMs", "limits", "live",
       "presenceWindowMs", "retention", "administrators", "indexing", "retrieval"), Set.empty)
 
     val host = root.string("listenHost")
     if (com.comcast.ip4s.Host.fromString(host).isEmpty) fail("listenHost")
+    // An absolute path of a directory (the package's web root), or null.
+    val webRoot = root.optionalAbsolutePath("webRoot").map(Path.of(_))
+    if (webRoot.exists(path => !Files.isDirectory(path))) fail("webRoot")
     val d = root.section("database", Set("jdbcUrl", "user", "passwordFile", "limits"), Set.empty)
     val l = d.section("limits", Set("maxConnections", "maxQueued", "queueTimeoutMs", "connectTimeoutMs", "statementTimeoutMs", "lockTimeoutMs",
       "idleTransactionTimeoutMs", "socketTimeoutMs"), Set("startWaitMs", "requestConnections", "backgroundConnections"))
@@ -228,7 +233,7 @@ object Config {
     }
     val retrieval = RetrievalConfig(policy, embedding, q.int("maxConcurrent", 1, MaxEmbeddingConcurrent), q.int("maxQueued", 0, MaxEmbeddingQueued), batchSize,
       q.int("leaseSeconds", MinLeaseSeconds, MaxLeaseSeconds), q.millis("pollIntervalMs", 1, hour))
-    Config(host, root.int("listenPort", 1, 65535), root.int("maxConnections", 1, 65536), database, startWait, pool, auth,
+    Config(host, root.int("listenPort", 1, 65535), root.int("maxConnections", 1, 65536), webRoot, database, startWait, pool, auth,
       root.millis("authReloadMs", MinAuthReloadMs, MaxAuthReloadMs), limits, live,
       root.millis("presenceWindowMs", 1000, hour), RetentionConfig(r.int("defaultDays", 1, 3650), r.millis("sweepIntervalMs", 1000, 24 * hour)),
       AdministratorsConfig(a.boolean("othersDirect")), indexing, retrieval)

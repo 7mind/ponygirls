@@ -184,10 +184,14 @@ final class SqlStanding(current: () => BlabberAuth) extends TransactionStanding 
   }
 }
 
-/** The live socket's origin rule (design 4.5): the one `Origin` of an upgrade is one of the published configuration's
-  * `allowedOrigins`. */
-final class AccountOrigins(current: () => BlabberAuth) extends LiveSessions {
+/** The origin rules of the published configuration (design 4.5) where no credential is read: the live socket's (the one
+  * `Origin` of an upgrade is one of `allowedOrigins`) and the page's files' (exactly one `Host` and the shared transport
+  * rule, `OriginPolicy.validateTransport`). */
+final class AccountOrigins(current: () => BlabberAuth) extends LiveSessions with blabber.http.PageTransport {
   def allowsOrigin(origin: String): Boolean = current().config.allowedOrigins.contains(origin)
+  def admits(request: Request[IO]): Boolean =
+    request.headers.headers.count(_.name == CIString("Host")) == 1 &&
+      (try { current().originPolicy.validateTransport(AccountPlane.headers(request)); true } catch { case _: BoundaryRefused => false })
 }
 
 /** The guard of a declared user's password login on the account plane (design 4.6): the shared per-address window of

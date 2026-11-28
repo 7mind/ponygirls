@@ -1,5 +1,5 @@
 /* theme-init.js — blocking theme bootstrap; load as a classic <script> in <head> before the stylesheets.
- * Requires <html data-app="chronicle|haystack|manure"> in the markup. Always sets
+ * Requires <html data-app="chronicle|haystack|manure|blabber"> in the markup. Always sets
  *   <html data-theme="light|dark" data-theme-choice="system|light|dark" data-theme-persistence="available|unavailable|invalid">
  * from localStorage["<app>.theme.preference"] (missing → system; unreadable → system + unavailable;
  * unknown value → system + invalid) and keeps data-theme in step with the OS while the choice is system.
@@ -11,7 +11,7 @@
  */
 (() => {
   'use strict';
-  const APPS = ['chronicle', 'haystack', 'manure'];
+  const APPS = ['chronicle', 'haystack', 'manure', 'blabber'];
   const CHOICES = ['system', 'light', 'dark'];
   const CHOICE_EVENT = 'ui:theme-choice';
   const root = document.documentElement;

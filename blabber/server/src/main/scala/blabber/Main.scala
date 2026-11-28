@@ -3,7 +3,7 @@ package blabber
 import blabber.application.{ChatService, PostLimiter, RoomSignals, SearchService, Sweeper, TimeSource}
 import blabber.auth.{AccountLayer, BlabberAuth, ChatIdentityHistory, DeclaredIds, SqlStanding}
 import blabber.domain.ConfigFault
-import blabber.http.{Connections, Http, LiveCommits, LiveHub, LiveTiming}
+import blabber.http.{Connections, Http, LiveCommits, LiveHub, LiveTiming, WebRoot}
 import blabber.retrieval.{EmbeddingClients, MessageIndexer, SearchIndex}
 import blabber.storage.{Migrations, PostgresChatStore}
 import cats.effect.{ExitCode, IO, IOApp, Resource}
@@ -122,7 +122,8 @@ object Main extends IOApp {
         make[SearchService].fromValue(search)
         make[LiveHub].fromValue(hub)
         make[Http].from((service: ChatService, search: SearchService, hub: LiveHub) =>
-          new Http(accounts.callers, accounts.origins, accounts.accounts, service, search, hub, connections, Http.maxRequestBytes(config.limits), IO.println(_)))
+          new Http(accounts.callers, accounts.origins, accounts.accounts, service, search, hub, connections, new WebRoot(config.webRoot, accounts.origins),
+            Http.maxRequestBytes(config.limits), IO.println(_)))
         make[Sweeper].from((service: ChatService) => new Sweeper(service, time, config.retention.sweepInterval, notice))
         make[Services]
       }

@@ -679,6 +679,23 @@ try {
     assert.deepEqual(indexingPosts(calls, '/indexing'), [[{ choice: 'disabled' }, 'fresh-alice'], [{ choice: 'inherit' }, 'fresh-alice']]);
   });
 
+  await run('Blabber words the indexing preference in its own text; the other applications keep the shared sentences', async ({ page, open }) => {
+    const BLABBER = 'Your messages are indexed for search. With indexing off, your messages are not embedded and are not found by search, by anybody. Delivery, the timeline and history are not affected.';
+    await open('settings-indexing', '&app=blabber');
+    await indexingCard(page).getByText(BLABBER, { exact: true }).waitFor();
+    assert.equal(await indexingCard(page).getByText('Uploads, direct access and sharing don’t change.', { exact: false }).count(), 0);
+    await indexingSwitch(page).click();
+    const confirm = dialog(page, 'Turn indexing off?');
+    await confirm.getByText(BLABBER, { exact: true }).waitFor();
+    assert.equal(await confirm.getByText('Turning indexing off hides existing content results', { exact: false }).count(), 0);
+    await button(page, 'Cancel').click();
+    for (const app of ['haystack', 'manure', 'chronicle']) {
+      await open('settings-indexing', `&app=${app}`);
+      await indexingCard(page).getByText('This controls content search. Uploads, direct access and sharing don’t change. Turning indexing off hides existing content results without deleting the stored index.', { exact: true }).waitFor();
+      assert.equal(await indexingCard(page).getByText(BLABBER, { exact: true }).count(), 0, app);
+    }
+  });
+
   await run('a late opt-in acknowledgment cannot replace a newer administrator override', async ({ page, calls, open }) => {
     await open('settings-indexing-opt-in', '&app=haystack&theme=dark');
     await indexingCard(page).getByText('Off', { exact: true }).waitFor();
