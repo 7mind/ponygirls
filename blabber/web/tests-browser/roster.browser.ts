@@ -90,7 +90,7 @@ test("7g: the roster could not be read: the list read before stays, with its tim
     let failing = true;
     await page.route("**/api/v1/roster", (route) => failing ? route.fulfill({ status: 503, contentType: "application/json", headers: { "Retry-After": "5" },
       body: JSON.stringify({ code: "unavailable", message: "service unavailable", reason: null }) }) : route.continue());
-    await world.advance(page, 20_000);
+    await world.advance(20_000);
     const alert = roster(page).getByRole("alert");
     await alert.waitFor();
     assert.match(await text(alert), /^The roster could not be read The list below is from 14:00:\d\d\. Retry$/, "the notice");
@@ -107,7 +107,7 @@ test("presence ages without a commit: the roster is read again on the page's tim
   await scene(world, "alice", "#/room/ageing", async ({ page }) => {
     await row(page, "bob/fading").waitFor();
     same(await text(row(page, "bob/fading").locator(".r-line2")), "online activity not reported", "online at first");
-    await world.advance(page, 80_000);
+    await world.advance(80_000);
     await until(page, () => /^away since \d\d:\d\d/.test([...document.querySelectorAll(".roster-row")].find((element) => element.querySelector(".h-handle")?.textContent === "bob/fading")
       ?.querySelector(".r-line2")?.textContent ?? ""), "bob/fading away");
   });

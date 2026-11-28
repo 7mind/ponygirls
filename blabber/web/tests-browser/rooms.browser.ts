@@ -71,7 +71,7 @@ test("1e: loading; 1f: an error with Retry keeps the rows read before", async ()
     await page.unroute("**/api/v1/rooms");
     let failing = true;
     await page.route("**/api/v1/rooms", (route) => failing ? route.fulfill({ status: 503, contentType: "application/json", headers: { "Retry-After": "5" }, body: FAILURE }) : route.continue());
-    await world.advance(page, 60_000);
+    await world.advance(60_000);
     const alert = page.getByRole("alert").filter({ hasText: "The room list could not be read" });
     await alert.waitFor();
     await shows(alert, "The server answered with an error. The rooms below are from 14:00:", "the time of the rows");
