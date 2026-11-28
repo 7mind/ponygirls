@@ -1,0 +1,162 @@
+import { useEffect, useRef, useState, type ReactNode } from "react";
+import type { Participant } from "@ponygirls/blabber-api/blabber/api/Participant.js";
+import { ParticipantKind } from "@ponygirls/blabber-api/blabber/api/ParticipantKind.js";
+import { Presence } from "@ponygirls/blabber-api/blabber/api/Presence.js";
+import type { RoomEntry } from "@ponygirls/blabber-api/blabber/api/RoomEntry.js";
+import { focusMenu, menuKeys, useOverlay } from "./overlay.ts";
+import { UiIcon } from "./Masthead.tsx";
+import { Roster } from "./Roster.tsx";
+import { ROOMS_HASH, roomHash } from "./router.ts";
+import { Timeline, type Names } from "./Timeline.tsx";
+import { countText, localClock } from "./words.ts";
+import type { RoomView } from "./workspace.ts";
+
+const NARROW = "(max-width: 720px)";
+
+/** The unread counts of a joined room (choice 3): all unread, and apart the direct ones to the person. */
+export function Counts({ entry, compact }: { entry: RoomEntry; compact: boolean }) {
+  if (!entry.joined) return null;
+  const unread = entry.unread ?? 0, direct = entry.unreadDirect ?? 0;
+  return <>
+    {unread > 0 && <span className="count" aria-label={`${countText(unread)} unread`}>{countText(unread)}</span>}
+    {direct > 0 && <span className="count count-attn count-direct" aria-label={`${countText(direct)} unread direct to you`}><UiIcon name="mail" small />{countText(direct)}{compact ? "" : " direct"}</span>}
+  </>;
+}
+
+/** The room rail: the account's rooms (N31: "not joined"), archived ones in their own group (choice 13). */
+function Rail({ rooms, current, close }: { rooms: readonly RoomEntry[] | null; current: string; close(): void }) {
+  const member = (rooms ?? []).filter((entry) => entry.member);
+  const open = member.filter((entry) => entry.room.archivedAt === undefined);
+  const archived = member.filter((entry) => entry.room.archivedAt !== undefined);
+  const item = (entry: RoomEntry) => <li key={entry.room.id}><a className="rail-room" href={roomHash(entry.room.id)} aria-current={entry.room.id === current ? "page" : undefined}>
+    <span className="rail-hash" aria-hidden="true">#</span><span className="rail-name">{entry.room.id}</span>
+    {!entry.joined && <span className="rail-flag">not joined</span>}
+    <span className="rail-counts"><Counts entry={entry} compact /></span></a></li>;
+  return <nav className="room-rail" aria-label="Rooms" id="room-rail">
+    <div className="rail-head"><a className="rail-title" href={ROOMS_HASH}>Rooms</a>
+      <button type="button" className="btn btn-ghost btn-icon btn-sm show-drawer" aria-label="Close rooms" onClick={close}><UiIcon name="x" /></button></div>
+    <ul className="rail-list">{open.map(item)}</ul>
+    {archived.length > 0 && <details className="rail-group"><summary><UiIcon name="chevron-right" small />Archived · {archived.length}</summary><ul className="rail-list">{archived.map(item)}</ul></details>}
+  </nav>;
+}
+
+function RoomMenu({ room }: { room: string }) {
+  const overlay = useOverlay();
+  const menu = useRef<HTMLDivElement>(null);
+  const [status, setStatus] = useState("");
+  useEffect(() => { if (overlay.open) focusMenu(menu.current); }, [overlay.open]);
+  const copy = async () => {
+    overlay.close(true);
+    try { await navigator.clipboard.writeText(new URL(roomHash(room), location.href).href); setStatus("Link copied"); }
+    catch { setStatus("Clipboard unavailable. Copy the address from the address bar."); }
+  };
+  return <div className="anchor" ref={overlay.anchor}>
+    <button type="button" ref={overlay.trigger} className="btn btn-ghost btn-icon" aria-label="Room menu" aria-haspopup="menu" aria-expanded={overlay.open} onClick={overlay.toggle}><UiIcon name="more" /></button>
+    <span className="sr-only" role="status">{status}</span>
+    {overlay.open && <div className="menu" role="menu" aria-label="Room" ref={menu} onKeyDown={menuKeys}>
+      <button type="button" className="menu-item" role="menuitem" tabIndex={-1} onClick={() => void copy()}><UiIcon name="link" />Copy link to room</button>
+    </div>}
+  </div>;
+}
+
+/** The banner of the connection (3a, 3b, 3c) above the timeline. */
+export type ConnectionBar = { kind: "reconnecting"; lastUpdate: number | null } | { kind: "offline"; lastUpdate: number | null; reconnect(): void } | { kind: "update" } | null;
+
+function Bar({ bar }: { bar: ConnectionBar }) {
+  if (bar === null) return null;
+  const last = (at: number | null) => at === null ? "" : ` Last update ${localClock(at)}`;
+  if (bar.kind === "update") return <div className="conn-bar" data-state="update" role="alert"><UiIcon name="refresh" /><span className="grow"><strong>Blabber was updated.</strong> Reload to update; this page's version is no longer served.</span>
+    <button type="button" className="btn btn-sm btn-primary" onClick={() => location.reload()}>Reload</button></div>;
+  if (bar.kind === "reconnecting") return <div className="conn-bar" data-state="reconnecting" role="status"><span className="spinner" aria-hidden="true" /><span className="grow">Reconnecting…{last(bar.lastUpdate)}{bar.lastUpdate === null ? "" : "."}</span></div>;
+  return <div className="conn-bar" data-state="offline" role="status"><UiIcon name="alert" /><span className="grow"><strong>Offline.</strong>{bar.lastUpdate === null ? " What you see may be out of date." : ` Last update ${localClock(bar.lastUpdate)}; what you see may be out of date.`}</span>
+    <button type="button" className="btn btn-sm" onClick={bar.reconnect}><UiIcon name="refresh" />Reconnect</button></div>;
+}
+
+export interface RoomPageProps {
+  view: RoomView;
+  entry: RoomEntry | null;
+  rooms: readonly RoomEntry[] | null;
+  account: string;
+  bar: ConnectionBar;
+  stale: boolean;
+  loadOlder(): void;
+  retryTimeline(): void;
+  retryRoster(): void;
+  dismissTarget(): void;
+  /** Where the composer goes (U16); nothing in this unit. */
+  composer: ReactNode;
+}
+
+/** The room page (choice 1): rail, timeline with the composer below it, a roster that can be collapsed; drawers when narrow. */
+export function RoomPage({ view, entry, rooms, account, bar, stale, loadOlder, retryTimeline, retryRoster, dismissTarget, composer }: RoomPageProps) {
+  const [drawer, setDrawer] = useState<"none" | "rail" | "roster">("none");
+  const [rosterOpen, setRosterOpen] = useState(true);
+  const [directOnly, setDirectOnly] = useState(false);
+  const narrow = () => window.matchMedia(NARROW).matches;
+  const toggle = (which: "rail" | "roster") => {
+    if (narrow()) setDrawer((current) => current === which ? "none" : which);
+    else if (which === "roster") setRosterOpen((value) => !value);
+  };
+  const close = (which: "rail" | "roster" | "any") => {
+    if (narrow()) setDrawer("none");
+    else if (which === "roster") setRosterOpen(false);
+  };
+  useEffect(() => {
+    if (drawer === "none") return;
+    const key = (event: KeyboardEvent) => { if (event.key === "Escape" && !event.defaultPrevented) { event.preventDefault(); setDrawer("none"); } };
+    document.addEventListener("keydown", key);
+    return () => document.removeEventListener("keydown", key);
+  }, [drawer]);
+  useEffect(() => { setDrawer("none"); }, [view.id]);
+
+  const readable = view.access === "readable";
+  const roster = view.roster.value;
+  const participants: readonly Participant[] = roster?.participants ?? [];
+  const names: Names = {
+    account,
+    displayName: (handle) => participants.find((participant) => participant.handle === handle && participant.kind === ParticipantKind.Human)?.displayName ?? null,
+  };
+  const active = participants.filter((participant) => participant.presence !== Presence.Left).length;
+  const info = roster?.room ?? entry?.room ?? null;
+  const archived = info !== null && info.archivedAt !== undefined;
+  const rosterShown = narrow() ? drawer === "roster" : rosterOpen;
+  const timelineError = view.timeline.error !== null && !view.timeline.error.network;
+  return <div className="room-shell" data-drawer={drawer} data-roster={readable && rosterOpen ? "open" : "closed"}>
+    <Rail rooms={rooms} current={view.id} close={() => close("rail")} />
+    <section className="room-main" aria-labelledby="room-title">
+      <header className="room-head">
+        <button type="button" className="btn btn-ghost btn-icon show-drawer" aria-label="Rooms" aria-controls="room-rail" aria-expanded={drawer === "rail"} onClick={() => toggle("rail")}><UiIcon name="list" /></button>
+        <div className="room-heading">
+          <h1 className="room-title" id="room-title"><span className="rail-hash" aria-hidden="true">#</span>{view.id}</h1>
+          {readable && <p className="room-meta">
+            {info !== null && info.topic !== "" && <span className="room-topic">{info.topic}</span>}
+            {entry !== null && <><span className="sep" /><span>{entry.peopleOnline} of {entry.people} people · {entry.agentsOnline} of {entry.agents} agents online</span></>}
+            {archived && <span className="chip chip-warn"><UiIcon name="archive" small />archived</span>}
+          </p>}
+        </div>
+        <div className="room-actions">
+          {readable && <button type="button" className="filter room-direct-filter" aria-pressed={directOnly} onClick={() => setDirectOnly((value) => !value)}>
+            <UiIcon name="mail" small /><span className="hide-sm">Direct only</span><span className="show-sm">Direct</span></button>}
+          {readable && <button type="button" className="btn btn-ghost roster-toggle" aria-controls="room-roster" aria-expanded={rosterShown} aria-label="Roster" onClick={() => toggle("roster")}>
+            <UiIcon name="users" /><span className="hide-sm">{active}</span></button>}
+          <RoomMenu room={view.id} />
+        </div>
+      </header>
+      <Bar bar={bar} />
+      {readable && view.timeline.target !== null && !view.timeline.target.found && !view.timeline.loading && <div className="room-notice"><div className="notice notice-warn" role="status"><UiIcon name="alert" />
+        <div className="grow">This message is no longer available. The room is open at its newest messages.</div>
+        <button type="button" className="btn btn-ghost btn-sm btn-icon" aria-label="Dismiss" onClick={dismissTarget}><UiIcon name="x" /></button></div></div>}
+      {readable && timelineError && <div className="room-notice"><div className="notice notice-danger" role="alert"><UiIcon name="alert" /><div className="grow">
+        <div className="notice-title">New messages could not be read</div>The server answered with an error. The messages below stay.
+        <div className="notice-actions"><button type="button" className="btn btn-sm" onClick={retryTimeline}><UiIcon name="refresh" />Retry</button></div></div></div></div>}
+      {readable
+        ? <Timeline key={`${view.id}:${directOnly}`} room={view.id} view={view.timeline} names={names} directOnly={directOnly} retentionDays={info?.retentionDays ?? null} loadOlder={loadOlder} />
+        : <div className="timeline" role="region" aria-label={`Room ${view.id}`}><div className="timeline-inner"><div className="empty timeline-empty"><UiIcon name="lock" />
+          <h2>You are not a member of this room</h2>
+          <p>Joining shows you in the roster and lets every agent in the room address you. If the room does not exist yet, joining creates it.</p></div></div></div>}
+      {composer}
+    </section>
+    {readable && <Roster roster={view.roster} account={account} stale={stale} retry={retryRoster} close={() => close("roster")} />}
+    <div className="drawer-scrim" onClick={() => close("any")} />
+  </div>;
+}

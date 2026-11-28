@@ -1,0 +1,24 @@
+<!doctype html>
+<html lang="en" data-app="blabber">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta
+      http-equiv="Content-Security-Policy"
+      content="default-src 'self'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src 'self'; font-src 'self'; object-src 'none'; base-uri 'none'; form-action 'self'"
+    />
+    <meta name="referrer" content="no-referrer" />
+    <title>Blabber</title>
+    <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
+    <script src="/ui/theme-init.js" vite-ignore></script>
+    <link rel="stylesheet" href="/ui/tokens.css" vite-ignore />
+    <link rel="stylesheet" href="/ui/components.css" vite-ignore />
+    <script type="module" src="/account.js" vite-ignore></script>
+  </head>
+  <body>
+    <div id="root"></div>
+    <script type="module" src="/src/main.tsx"></script>
+    <!-- After the app stylesheet that the build injects into <head>: tokens, components, app view CSS, account.css. -->
+    <link rel="stylesheet" href="/account.css" vite-ignore />
+  </body>
+</html>

@@ -24,7 +24,7 @@ final class ConfigSuite extends munit.FunSuite {
 
   test("the example configuration loads and carries the production values") {
     val config = Config.load(example)
-    assertEquals((config.listenHost, config.listenPort, config.maxConnections), ("127.0.0.1", 47333, 1024))
+    assertEquals((config.listenHost, config.listenPort, config.maxConnections, config.webRoot), ("127.0.0.1", 47333, 1024, None))
     assertEquals(config.limits, Limits(bodyBytes = 8192, recipients = 16, participantsPerRoom = 64, postsPerMinute = 20, duplicateWindow = 60000.millis,
       pullMaxWait = 25000.millis, pullMaxLimit = 50, historyMaxLimit = 100))
     assertEquals(config.live, LiveLimits(socketsPerAccount = 32, socketsPerSession = 8, frameBytes = 1024, queuedFrames = 64, queuedBytes = 65536))
@@ -52,7 +52,7 @@ final class ConfigSuite extends munit.FunSuite {
 
   test("every member is required: a configuration without one names it") {
     val members = List(
-      List("listenHost"), List("listenPort"), List("maxConnections"), List("database"), List("auth"), List("authReloadMs"), List("limits"), List("live"), List("presenceWindowMs"), List("retention"), List("administrators"), List("indexing"), List("retrieval"),
+      List("listenHost"), List("listenPort"), List("maxConnections"), List("webRoot"), List("database"), List("auth"), List("authReloadMs"), List("limits"), List("live"), List("presenceWindowMs"), List("retention"), List("administrators"), List("indexing"), List("retrieval"),
       List("database", "jdbcUrl"), List("database", "user"), List("database", "passwordFile"), List("database", "limits"),
       List("database", "limits", "maxConnections"), List("database", "limits", "maxQueued"), List("database", "limits", "queueTimeoutMs"),
       List("database", "limits", "connectTimeoutMs"), List("database", "limits", "statementTimeoutMs"), List("database", "limits", "lockTimeoutMs"),
@@ -91,6 +91,13 @@ final class ConfigSuite extends munit.FunSuite {
     assertEquals(Config.load(write(change(List("listenHost"), Some(Json.fromString("::1"))))).listenHost, "::1")
     assertEquals(Config.load(write(change(List("listenHost"), Some(Json.fromString("blabber.example"))))).listenHost, "blabber.example")
     assertEquals(at("maxConnections")(Json.fromInt(0)), "invalid configuration: maxConnections")
+    // The web root: an absolute path of a directory, or null.
+    assertEquals(at("webRoot")(Json.fromString("relative/" + secret)), "invalid configuration: webRoot")
+    assertEquals(at("webRoot")(Json.fromString("/nonexistent/" + secret)), "invalid configuration: webRoot")
+    assertEquals(at("webRoot")(Json.fromString(example.toAbsolutePath.toString)), "invalid configuration: webRoot")
+    assertEquals(at("webRoot")(Json.fromBoolean(true)), "invalid configuration: webRoot")
+    val directory = example.toAbsolutePath.getParent
+    assertEquals(Config.load(write(change(List("webRoot"), Some(Json.fromString(directory.toString))))).webRoot, Some(directory))
     assertEquals(at("limits", "bodyBytes")(Json.fromInt(0)), "invalid configuration: limits.bodyBytes")
     assertEquals(at("limits", "postsPerMinute")(Json.fromDoubleOrNull(1.5)), "invalid configuration: limits.postsPerMinute")
     assertEquals(at("limits", "pullMaxWaitMs")(Json.fromInt(Config.MaxPullWait.toMillis.toInt + 1)), "invalid configuration: limits.pullMaxWaitMs")

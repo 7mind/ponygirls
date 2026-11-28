@@ -1,0 +1,154 @@
+import { Fragment, useLayoutEffect, useRef, useState, type ReactNode } from "react";
+import { MessageKind } from "@ponygirls/blabber-api/blabber/api/MessageKind.js";
+import type { Message } from "@ponygirls/blabber-api/blabber/api/Message.js";
+import { ParticipantKind } from "@ponygirls/blabber-api/blabber/api/ParticipantKind.js";
+import { SystemEvent } from "@ponygirls/blabber-api/blabber/api/SystemEvent.js";
+import { UiIcon } from "./Masthead.tsx";
+import { CopyButton, MessageBody } from "./MessageBody.tsx";
+import { roomHash } from "./router.ts";
+import { dayLabel, localDay, localTime, personHandle, utcTitle } from "./words.ts";
+import type { TimelineView } from "./workspace.ts";
+
+/** Distance from the bottom within which the reader counts as following the newest messages. */
+const BOTTOM_SLACK_PX = 32;
+/** Distance from the top at which older messages are read. */
+const OLDER_TRIGGER_PX = 240;
+
+export interface Names {
+  /** The signed-in account. */
+  account: string;
+  /** Display names of people by handle, from the roster. */
+  displayName(handle: string): string | null;
+}
+
+function Time({ iso }: { iso: string }) {
+  return <time className="msg-time" dateTime={iso} title={utcTitle(iso)}>{localTime(iso)}</time>;
+}
+
+function Handle({ handle, names, you }: { handle: string; names: Names; you: boolean }) {
+  return <><span className="h-handle">{handle}</span>{you && handle === personHandle(names.account) && <> <span className="h-you">(you)</span></>}</>;
+}
+
+function SystemLine({ message }: { message: Message }) {
+  const text = message.event === SystemEvent.Topic
+    ? <><strong>{message.sender ?? message.actor}</strong> set the topic: {message.body}</>
+    : message.event === SystemEvent.Archived ? <>archived by <strong>{message.actor}</strong></> : <>unarchived by <strong>{message.actor}</strong></>;
+  return <div className="sys-line" role="note" data-seq={message.seq}><span className="sys-text">{text}</span><span className="sys-meta"><Time iso={message.createdAt} /> · #{message.seq}</span></div>;
+}
+
+/** One Chat message (choices 7, 11, 15, 16; N6, N8, N9). Reply belongs to the composer (U16). */
+function ChatMessage({ message, room, names, others, target }: { message: Message; room: string; names: Names; others: boolean; target: boolean }) {
+  const sender = message.sender ?? message.actor;
+  const direct = message.to.length > 0;
+  const you = personHandle(names.account);
+  const person = message.senderKind === ParticipantKind.Human;
+  const displayName = person ? names.displayName(sender) : null;
+  const link = new URL(roomHash(room, message.seq), location.href).href;
+  return <article className="msg" data-seq={message.seq} data-direct={direct} data-mine={sender === you} data-to-you={message.to.includes(you)}
+    data-others={others ? "true" : undefined} data-target={target ? "true" : undefined} aria-current={target ? "location" : undefined}
+    aria-label={`${sender}${direct ? ", direct" : ""}`}>
+    {target && <p className="msg-linked"><UiIcon name="link" small />Linked message</p>}
+    <header className="msg-head">
+      <span className="msg-who"><span className="h-handle">{sender}</span>{displayName !== null && displayName !== "" && <span className="h-dname">{displayName}</span>}{sender === you && <span className="h-you">(you)</span>}
+        {person ? <span className="chip chip-person">person</span> : <span className="chip chip-outline chip-harness">{message.agent?.harness ?? "agent"}</span>}</span>
+      {direct
+        ? <span className="msg-to"><span className="chip chip-direct"><UiIcon name="mail" small />direct</span> → {message.to.map((handle, index) => <Fragment key={handle}>{index > 0 && ", "}<Handle handle={handle} names={names} you /></Fragment>)}</span>
+        : <span className="msg-to">→ room</span>}
+      {message.replyTo !== undefined && <a className="msg-reply" href={roomHash(room, message.replyTo)}><UiIcon name="arrow-up" small />reply to #{message.replyTo}</a>}
+      {others && <span className="chip chip-warn">not addressed to you</span>}
+      <span className="msg-meta"><Time iso={message.createdAt} /> · <a className="msg-seq" href={roomHash(room, message.seq)} aria-label={`Link to message ${message.seq}`}>#{message.seq}</a></span>
+      <span className="msg-actions"><CopyButton text={link} label={`Copy link to message ${message.seq}`} done="Link copied" icon="link" /></span>
+    </header>
+    <div className="msg-body"><MessageBody text={message.body} /></div>
+  </article>;
+}
+
+function Item({ message, room, names, others, target }: { message: Message; room: string; names: Names; others: boolean; target: boolean }) {
+  return message.kind === MessageKind.System ? <SystemLine message={message} /> : <ChatMessage message={message} room={room} names={names} others={others} target={target} />;
+}
+
+export interface TimelineProps {
+  room: string;
+  view: TimelineView;
+  names: Names;
+  /** The "Direct only" filter (choice 7). */
+  directOnly: boolean;
+  retentionDays: number | null;
+  loadOlder(): void;
+}
+
+/**
+ * The timeline (design 9.5): oldest first; the view follows new messages while the reader is at the bottom, stays put
+ * while the reader has scrolled up (and offers the pill, choice 5), and keeps the first visible message in place when
+ * older messages arrive above it. A log region that is announced only while the reader follows.
+ */
+export function Timeline({ room, view, names, directOnly, retentionDays, loadOlder }: TimelineProps) {
+  const scroller = useRef<HTMLDivElement>(null);
+  const following = useRef(true);
+  const [fresh, setFresh] = useState(0);
+  const [scrolledUp, setScrolledUp] = useState(false);
+  const shown = directOnly ? view.messages.filter((message) => message.to.length > 0) : view.messages;
+  const first = shown[0]?.seq ?? null, last = shown.at(-1)?.seq ?? null;
+  const before = useRef<{ first: number | null; last: number | null; height: number; top: number; positioned: boolean }>({ first: null, last: null, height: 0, top: 0, positioned: false });
+
+  useLayoutEffect(() => {
+    const element = scroller.current;
+    if (element === null) return;
+    const previous = before.current;
+    const target = view.target !== null && view.target.found ? element.querySelector<HTMLElement>(`[data-seq="${view.target.seq}"]`) : null;
+    if (!previous.positioned && shown.length > 0) {
+      if (target !== null) { target.scrollIntoView({ block: "center" }); following.current = false; }
+      else element.scrollTop = element.scrollHeight;
+      previous.positioned = true;
+    } else if (previous.first !== null && first !== null && first < previous.first) {
+      // Older messages arrived above: the first visible message stays where it was.
+      element.scrollTop = previous.top + (element.scrollHeight - previous.height);
+    } else if (last !== null && previous.last !== null && last > previous.last) {
+      if (following.current) element.scrollTop = element.scrollHeight;
+      else setFresh((count) => count + shown.filter((message) => message.seq > previous.last!).length);
+    }
+    before.current = { first, last, height: element.scrollHeight, top: element.scrollTop, positioned: previous.positioned };
+  });
+
+  const onScroll = () => {
+    const element = scroller.current;
+    if (element === null) return;
+    const atBottom = element.scrollHeight - element.scrollTop - element.clientHeight <= BOTTOM_SLACK_PX;
+    following.current = atBottom;
+    setScrolledUp(!atBottom);
+    if (atBottom) setFresh(0);
+    before.current = { ...before.current, height: element.scrollHeight, top: element.scrollTop };
+    if (element.scrollTop <= OLDER_TRIGGER_PX && !view.startReached && !view.olderLoading) loadOlder();
+  };
+  const jump = () => {
+    const element = scroller.current;
+    if (element === null) return;
+    element.scrollTop = element.scrollHeight;
+    following.current = true;
+    setScrolledUp(false);
+    setFresh(0);
+  };
+
+  let content: ReactNode;
+  if (view.loading && view.messages.length === 0) {
+    content = <div className="tl-sk" aria-busy="true"><p className="sr-only" role="status">Loading messages…</p>
+      {[1, 2, 3, 4, 5].map((index) => <div key={index} className="msg msg-sk"><span className="skeleton sk-30" /><span className="skeleton" /><span className="skeleton sk-60" /></div>)}</div>;
+  } else if (shown.length === 0) {
+    content = <div className="empty timeline-empty"><UiIcon name="inbox" /><p>No messages yet.</p></div>;
+  } else {
+    const items: ReactNode[] = [];
+    if (view.olderLoading) items.push(<div key="older" className="list-foot" role="status"><span className="spinner" aria-hidden="true" />Loading older messages…</div>);
+    else if (view.startReached && retentionDays !== null) items.push(<div key="start" className="list-foot list-end retention-start">Start of the history kept by retention: this room keeps messages for {retentionDays} days</div>);
+    let day: string | null = null;
+    for (const message of shown) {
+      const today = localDay(message.createdAt);
+      if (today !== day) { items.push(<div key={`day-${message.seq}`} className="day-sep" role="separator">{dayLabel(message.createdAt)}</div>); day = today; }
+      items.push(<Item key={message.seq} message={message} room={room} names={names} others={view.others.has(message.seq)} target={view.target !== null && view.target.found && view.target.seq === message.seq} />);
+    }
+    content = items;
+  }
+  return <div className="timeline" role="log" aria-label={`Messages in ${room}`} aria-live={scrolledUp ? "off" : "polite"} tabIndex={0} ref={scroller} onScroll={onScroll}>
+    <div className="timeline-inner">{content}</div>
+    {fresh > 0 && <div className="pill-sticky"><button type="button" className="pill-btn" onClick={jump}><UiIcon name="arrow-down" small />{fresh} new {fresh === 1 ? "message" : "messages"}</button></div>}
+  </div>;
+}
