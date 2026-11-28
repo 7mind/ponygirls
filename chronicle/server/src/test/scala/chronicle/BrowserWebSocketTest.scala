@@ -556,6 +556,10 @@ class BrowserWebSocketTest extends munit.FunSuite {
   }
 
   private final case class CaptureCounts(active: Int,byCredential: Map[String,Int],maximum: Int,maximumForCredential: Int)
+  // A socket checks its caller on each control worker and on its one outgoing stream, which delivers a Start's reply by
+  // reading the run (a fresh caller check) under a process-wide permit while the workers take further Starts.
+  private val ReplyDeliveriesPerSocket=1
+  private val SocketCallerChecks=BrowserControlAdmission.socketWorkers+ReplyDeliveriesPerSocket
 
   test("BG GoodCommunication: control flooding is bounded by two workers per socket and four permits process-wide") {
     (for {
@@ -584,7 +588,7 @@ class BrowserWebSocketTest extends munit.FunSuite {
               List.fill(16)(UUID.randomUUID()).traverse_(run => socket.send(Operation.StartMcpTest(catalog.instanceId,run,"bounded flooded start"),UUID.randomUUID()))
             }
             saturated <- McpTestFixtures.await(counts.get)(_.active==BrowserControlAdmission.maximumConcurrent)
-            _ <- IO { assertEquals(saturated.maximum,4); assertEquals(saturated.maximumForCredential,2) }
+            _ <- IO { assertEquals(saturated.maximum,4); assertEquals(saturated.maximumForCredential,BrowserControlAdmission.socketWorkers) }
             rejection <- sockets.head.receive
             _ <- IO(assertEquals(rejection.result.asInstanceOf[Result.Error].failure.code,"unavailable"))
             before <- model.requests.get
@@ -592,7 +596,8 @@ class BrowserWebSocketTest extends munit.FunSuite {
             _ <- release.complete(())
             _ <- McpTestFixtures.await(model.requests.get)(_.size==1)
             after <- counts.get
-            _ <- IO { assertEquals(after.maximum,4); assertEquals(after.maximumForCredential,2) }
+            // Once released, a socket's two workers take further Starts while its reply delivery checks the caller too.
+            _ <- IO { assertEquals(after.maximum,4); assert(after.maximumForCredential<=SocketCallerChecks,s"a socket overlapped ${after.maximumForCredential} caller checks, more than its workers plus one reply delivery") }
           } yield ()).guarantee(release.complete(()).void)
         }
       }}
