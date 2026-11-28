@@ -368,6 +368,158 @@ async function statusPane(world: World, journal: Journal): Promise<void> {
 
 // ---------------------------------------------------------------------------------------------------------------------
 
+async function dmModeNotWoken(world: World, journal: Journal): Promise<void> {
+  const room = world.unique("dm-mode");
+  const [alice, bob] = await joined(world, room, "alice", "bob");
+  const idle = await agent(world, alice!, room, "sleeper");
+  journal.step("bob posts to the room while the session (wake mode dm, the default) is idle");
+  const toRoom = await say(world, bob!, room, [], "a room message");
+  const handing = await handed(idle.session, toRoom.seq, BOUND_MS);
+  assert.equal(handing.held, "wake", "the batch was handed without a turn: the wake mode does not wake for it");
+  assert.equal(world.provider.requests(idle.session.model).length, 0, "no request reached the provider");
+  journal.step("the control: bob's direct message wakes it");
+  const direct = await say(world, bob!, room, [idle.handle], "a direct message");
+  const request = await world.provider.request(idle.session.model, 0, BOUND_MS, "the wake by the direct message");
+  assert.ok(holds(request, direct.body) && holds(request, toRoom.body), "the first request holds the direct message and the room message handed before");
+  journal.check(`#${toRoom.seq} handed with held=wake and no provider request; the provider's first request came with #${direct.seq}`);
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+
+async function ownerInUserBlock(world: World, journal: Journal): Promise<void> {
+  const room = world.unique("summarise");
+  const [alice, bob] = await joined(world, room, "alice", "bob");
+  const worker = await agent(world, alice!, room, "worker");
+  const fromBob = await say(world, bob!, room, [], "bob's room message");
+  await handed(worker.session, fromBob.seq, BOUND_MS);
+  journal.step("alice writes \"stop and summarise\" to her session in the dashboard");
+  const tab = await world.signedInTab(alice!, `#/room/${room}`);
+  await rosterRow(tab.page, worker.handle).waitFor();
+  const words = world.body("Stop and summarise");
+  await compose(tab.page, [worker.handle], words);
+  await composer(tab.page).getByText(`${worker.handle} is your own agent: it treats this as coming from you, and it may change what it is working on.`, { exact: true }).waitFor();
+  const sent = await send(tab.page);
+  const request = await world.provider.request(worker.session.model, 0, BOUND_MS, "the wake by alice's message");
+  const text = userText(request);
+  const heading = text.indexOf("Written by your user (account alice) in the chat room, addressed to this session");
+  const sender = text.indexOf("sender (verified by the server) alice/human: your user, account alice", heading);
+  const line = text.indexOf(`| ${words}`, heading);
+  const others = text.indexOf("From other participants of the room");
+  assert.ok(heading >= 0 && sender > heading && line > sender, "the request holds alice's message in the block of its user, after its heading and sender line");
+  assert.ok(others < 0 || others < heading || others > line, "the block of other participants does not hold it");
+  assert.ok(text.indexOf(fromBob.body) >= 0 && (others >= 0 && text.indexOf(fromBob.body) > others), "bob's message is in the other participants' block");
+  journal.check(`provider: request 1 holds #${sent.seq} under "Written by your user (account alice) …" and its sender line; bob's #${fromBob.seq} under "From other participants"`);
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+
+async function budgetRestored(world: World, journal: Journal): Promise<void> {
+  const room = world.unique("budget");
+  const [alice, bob] = await joined(world, room, "alice", "bob");
+  const busy = await agent(world, alice!, room, "spender");
+  journal.step(`bob's direct messages wake the session ${WAKE_BUDGET} times: its budget is spent`);
+  for (let wake = 0; wake < WAKE_BUDGET; wake += 1) {
+    const from = busy.session.records.length;
+    const message = await say(world, bob!, room, [busy.handle], `wake ${wake + 1}`);
+    const request = await world.provider.request(busy.session.model, wake, BOUND_MS, `wake ${wake + 1}`);
+    assert.ok(holds(request, message.body), `wake ${wake + 1} holds bob's message`);
+    await settled(busy.session, from);
+  }
+  const ninth = await say(world, bob!, room, [busy.handle], "the ninth");
+  const handing = await handed(busy.session, ninth.seq, BOUND_MS);
+  assert.equal(handing.held, "budget", "bob's ninth direct message is handed without a turn: the budget is spent");
+  assert.equal(world.provider.requests(busy.session.model).length, WAKE_BUDGET, "no ninth request reached the provider");
+
+  journal.step("alice's composer says before sending that her message restores the budget and wakes it");
+  const tab = await world.signedInTab(alice!, `#/room/${room}`);
+  await rosterRow(tab.page, busy.handle).getByText("idle, wake budget spent", { exact: false }).waitFor();
+  const words = world.body("carry on");
+  await compose(tab.page, [busy.handle], words);
+  await composer(tab.page).getByText(`${busy.handle} has spent its wake budget; your message restores it and wakes it.`, { exact: true }).waitFor();
+  const sent = await send(tab.page);
+  assert.match(sent.outlook, new RegExp(`${busy.handle.replace("/", "\\/")}: wake budget restored, will be woken`), "the outlook line after sending");
+  const request = await world.provider.request(busy.session.model, WAKE_BUDGET, BOUND_MS, "the wake by alice's message");
+  assert.ok(holds(request, words), "the provider's request holds alice's message");
+  const restored = await handed(busy.session, sent.seq, BOUND_MS);
+  assert.equal(restored.restored, true, "the batch restored the budget");
+  assert.equal(restored.held, null, "and asked for a turn");
+  journal.check(`#${ninth.seq} handed with held=budget and no request; the composer's note; alice's #${sent.seq}: restored, provider request ${WAKE_BUDGET + 1} holds it; outlook "wake budget restored, will be woken"`);
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+
+async function heldNotWoken(world: World, journal: Journal): Promise<void> {
+  const room = world.unique("held");
+  const [alice] = await joined(world, room, "alice");
+  const worker = await agent(world, alice!, room, "held");
+  journal.step("a prompt in the session's terminal starts a run; it is aborted there");
+  let release: () => void = () => undefined;
+  const released = new Promise<void>((resolve) => { release = resolve; });
+  world.provider.script(worker.session.model, (_request, index) => index === 0 ? { kind: "hold", release: released } : { kind: "text", text: "Continuing." } satisfies Reply);
+  await worker.session.prompt("Work on the report.", "the prompt");
+  await world.provider.request(worker.session.model, 0, BOUND_MS, "the prompt's request");
+  const abortFrom = worker.session.records.length;
+  await worker.session.command({ type: "abort" }, "abort");
+  release();
+  const aborted = await settled(worker.session, abortFrom);
+  journal.observation(`the run settled with aborted=${String(aborted.aborted)}`);
+
+  journal.step("alice's composer says before sending that the session is held and is not woken");
+  const abortedAt = Date.now();
+  const tab = await world.signedInTab(alice!, `#/room/${room}`);
+  await rosterRow(tab.page, worker.handle).getByText("held: waits for a prompt in its terminal", { exact: false }).waitFor();
+  const pulls = world.env.requests.filter((event) => event.route === "pull" && event.tokenId === worker.tokenId && event.at >= abortedAt - BOUND_MS);
+  journal.observation(`the roster showed the hold ${((Date.now() - abortedAt) / 1000).toFixed(1)} s after the abort settled; the session's pull lines (answered, s relative to it): ${pulls.map((event) => ((event.at - abortedAt) / 1000).toFixed(1)).join(", ")}`);
+  const words = world.body("are you there");
+  await compose(tab.page, [worker.handle], words);
+  await composer(tab.page).getByText(`${worker.handle} is held: you aborted its run, or it restarted. It reads this when you type a prompt in its terminal; a message from here does not wake it.`, { exact: true }).waitFor();
+  const sent = await send(tab.page);
+  assert.match(sent.outlook, new RegExp(`${worker.handle.replace("/", "\\/")}: held: waits for a prompt in its terminal`), "the outlook line after sending");
+  const handing = await handed(worker.session, sent.seq, BOUND_MS);
+  assert.equal(handing.held, "abort", "the message is handed without a turn: the session is held after the abort");
+  assert.equal(world.provider.requests(worker.session.model).length, 1, "no request reached the provider");
+
+  journal.step("the control: a prompt in the terminal lifts the hold; the next request holds alice's message");
+  await worker.session.prompt("Go on.", "the second prompt");
+  const request = await world.provider.request(worker.session.model, 1, BOUND_MS, "the second prompt's request");
+  assert.ok(holds(request, words), "the request holds alice's message, handed while held");
+  journal.check(`#${sent.seq} handed with held=abort, no request; composer's note and outlook; the next prompt's request holds it`);
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+
+async function agentSearch(world: World, journal: Journal): Promise<void> {
+  const room = world.unique("search-a"), other = world.unique("search-b"), foreign = world.unique("search-c");
+  const [alice, bob, operator] = await joined(world, room, "alice", "bob", "operator");
+  for (const device of [alice!, bob!]) await device.person().join(new JoinRequest(other, "", undefined), never);
+  for (const device of [bob!, operator!]) await device.person().join(new JoinRequest(foreign, "", undefined), never);
+  const word = world.secrets.add(`harbour${Math.floor(Math.random() * 1e9).toString(36)}`);
+  const inRoom = await say(world, alice!, room, [], `${word} in the session's room`);
+  const inOther = await say(world, bob!, other, [], `${word} in another room of alice's`);
+  const toAlice = await say(world, bob!, room, ["alice/human"], `${word} from bob to alice`);
+  const between = await say(world, bob!, room, ["operator/human"], `${word} from bob to the operator`);
+  const elsewhere = await say(world, bob!, foreign, [], `${word} in a room without alice`);
+  const searcher = await agent(world, alice!, room, "finder");
+  world.provider.script(searcher.session.model, (_request, index) => index === 0
+    ? { kind: "tool", name: "blabber", arguments: { action: "search", query: word, mode: "lexical" } }
+    : { kind: "text", text: "Found." });
+  journal.step("alice asks her session to search; the agent calls search");
+  await say(world, alice!, room, [searcher.handle], "search please");
+  const answered = await world.provider.request(searcher.session.model, 1, BOUND_MS, "the request after the search");
+  const result = lastToolResult(answered);
+  const line = await world.env.request((event) => event.route === "search" && event.tokenId === searcher.tokenId, BOUND_MS, "the search");
+  assert.equal(line.status, 200, "server log: the session's search 200");
+  for (const [what, message] of [["the session's room", inRoom], ["another room of alice's", inOther], ["bob's direct message to alice", toAlice]] as const) {
+    assert.ok(result.includes(message.body), `the result holds ${what}`);
+  }
+  assert.ok(!result.includes(elsewhere.body), "the result holds nothing of a room alice is not in");
+  const everything = world.provider.requests(searcher.session.model);
+  assert.ok(everything.every((request) => !holds(request, between.body)), "no request holds the direct message between bob and the operator");
+  journal.check(`server log: search 200 by the token; the tool result holds #${inRoom.seq}, #${inOther.seq} (another room), #${toAlice.seq} (to alice); not #${between.seq} (bob to the operator) nor #${elsewhere.seq} (a room without alice)`);
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+
 export const piSessionsScenario: Scenario = { name: "pi-sessions", part: "B", run: piSessions,
   criterion: "A token issued in the dashboard is used by a session; a person's direct message wakes a session and its answer appears in the browser; a token revoked in the dashboard stops its session within one poll; the raw token is refused as a password; three sessions in a room; the rate limit." };
 export const archiveScenario: Scenario = { name: "archive-while-sessions-poll", part: "B", run: archiveWhileSessionsPoll,
@@ -378,3 +530,13 @@ export const ownAcceptScenario: Scenario = { name: "own-accept-owner-direct-mess
   criterion: "A session that accepts own receives its owner's direct message and not another account's." };
 export const statusPaneScenario: Scenario = { name: "status-pane-shows-person", part: "B", run: statusPane,
   criterion: "The status pane shows a person (the pane of the interface in a terminal, read from the rendered screen: alice/human, person, has the room open)." };
+export const dmModeScenario: Scenario = { name: "dm-mode-not-woken-by-room-post", part: "B", run: dmModeNotWoken,
+  criterion: "A person posts to the room while a session in wake mode dm is idle: the session is not woken." };
+export const userBlockScenario: Scenario = { name: "owner-message-in-user-block", part: "B", run: ownerInUserBlock,
+  criterion: "The session's owner writes \"stop and summarise\" as a direct message: the model receives it in the block of its user (Q210)." };
+export const budgetScenario: Scenario = { name: "budget-restored-by-owner", part: "B", run: budgetRestored,
+  criterion: "The owner's direct message reaches a session whose budget is spent: the budget is restored and the session is woken; the composer said so before sending (Q213)." };
+export const heldScenario: Scenario = { name: "held-session-not-woken", part: "B", run: heldNotWoken,
+  criterion: "The owner's direct message reaches a held session: it is delivered and wakes nothing; the composer said so (Q213)." };
+export const searchScenario: Scenario = { name: "agent-search-scope", part: "B", run: agentSearch,
+  criterion: "An agent calls search: results from every room of its account; never a direct message between accounts of which the token's account is not a party (Q208)." };
