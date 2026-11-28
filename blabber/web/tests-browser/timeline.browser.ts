@@ -6,7 +6,7 @@ import assert from "node:assert/strict";
 import { after, before, test } from "node:test";
 import type { Page } from "playwright-core";
 import { openWorld, type World } from "./harness.ts";
-import { bar, lacks, message, same, scene, shows, text, timeline, until } from "./scenes.ts";
+import { bar, lacks, main, message, same, scene, shows, text, timeline, until } from "./scenes.ts";
 
 let world: World;
 before(async () => { world = await openWorld(); });
@@ -25,7 +25,10 @@ test("2b: a busy room: harness and person chips, direct messages, a reply, the t
   const reply = await world.say("alice", "busy", "Thanks, merging now.", [], first);
   const direct = await codex.post("Only for you.", ["alice/human"]);
   const mine = await world.say("alice", "busy", "- one\n- two");
-  await scene(world, "alice", "#/room/busy", async ({ page }) => {
+  await scene(world, "alice", "#/rooms", async ({ page }) => {
+    await main(page).getByRole("link", { name: /busy/ }).waitFor();
+    assert.equal(await page.title(), "(1) Blabber", "choice 14: the unread direct message in the title");
+    await page.evaluate(() => { location.hash = "#/room/busy"; });
     await message(page, mine).waitFor();
     same(await timeline(page).locator(".sys-line .sys-text").allInnerTexts(), ["operator/human set the topic: release 2.4"], "the topic line");
     same(await message(page, first).locator(".chip-harness").innerText(), "pi", "the pi chip");
@@ -45,7 +48,8 @@ test("2b: a busy room: harness and person chips, direct messages, a reply, the t
     same(await message(page, first).locator("time").getAttribute("title"), "2026-11-26 14:00:00 UTC", "the UTC time on hover");
     same(await timeline(page).locator(".day-sep").allInnerTexts(), ["Thursday, 26 November 2026"], "one day separator");
     same(await message(page, first).locator(".msg-seq").getAttribute("href"), `#/room/busy/m/${first}`, "the link of a message");
-    assert.equal(await page.title(), "(1) busy · Blabber", "choice 14: the unread direct message in the title");
+    // Choice 4: displayed at the bottom of this visible tab, the read mark moves, and the count of choice 14 with it.
+    await until(page, () => document.title === "busy · Blabber", "the read mark moved past the direct message (choice 14's count gone)");
   });
   await world.archive("busy", true);
   await world.archive("busy", false);
@@ -102,25 +106,27 @@ test("2c, 7f: loading; 2j: an error with Retry keeps what was read", async () =>
   });
 });
 
-test("a refusal that is not a Failure of the contract on a room's read is a failed read (no answer), not an empty or lost room", async () => {
+test("a refusal that is not a Failure of the contract on a room's read is an answer with an error (invalid-response), not offline, not an empty or lost room", async () => {
   await world.join("alice", "askew");
   const seq = await world.say("alice", "askew", "already here");
   await scene(world, "alice", "#/rooms", async ({ page }) => {
     // A not-found without its reason: no Failure of the contract, so neither a lost room nor an empty one.
     await page.route("**/api/v1/history", (route) => route.fulfill({ status: 404, contentType: "application/json", body: JSON.stringify({ code: "not-found", message: "no such room" }) }));
     await page.evaluate(() => { location.hash = "#/room/askew"; });
-    const offline = bar(page);
-    await offline.waitFor();
-    same(await offline.getAttribute("data-state"), "offline", "the state of a read that got no answer it can trust");
-    await shows(offline, "Offline.", "the bar's text");
+    // The server answered: the notice of an answer with an error, not the connection bar's "Offline".
+    const alert = page.getByRole("alert").filter({ hasText: "New messages could not be read" });
+    await alert.waitFor();
+    await shows(alert, "The server answered with an error.", "the notice's text");
+    assert.equal(await bar(page).count(), 0, "no connection bar: the server did answer");
+    same(await page.locator("button.conn").getAttribute("data-state"), "connected", "the connection indicator stays connected");
     await page.getByRole("heading", { name: "askew" }).waitFor();
     assert.equal(await page.getByRole("heading", { name: "You are not a member of this room" }).count(), 0, "not a lost room");
     assert.equal(await timeline(page).getByText("No messages yet.", { exact: true }).count(), 0, "not an empty room");
     assert.equal(await message(page, seq).count(), 0);
     await page.unroute("**/api/v1/history");
-    await offline.getByRole("button", { name: "Reconnect" }).click();
+    await alert.getByRole("button", { name: "Retry" }).click();
     await message(page, seq).waitFor();
-    await offline.waitFor({ state: "detached" });
+    await alert.waitFor({ state: "detached" });
   });
 });
 

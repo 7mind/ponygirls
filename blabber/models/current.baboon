@@ -180,6 +180,13 @@ data Message { room: str seq: i32 kind: MessageKind actor: str sender: opt[str] 
 // set), also in an archived room; a replay is not checked again. A post that is not stored yet is conflict ("room is
 // archived") in an archived room whatever the sender's state, and forbidden from a sender that left or was removed.
 // The duplicate window (conflict) and the posts per minute (rate-limited) apply to post and say alike.
+// Order around the lookup (R54): before it, only what does not depend on the present state of the room or of its
+// participants: transport and authentication, the version, the request's shape and size, the route's pacing, and the
+// sender's participant record the lookup is keyed on. Everything that depends on that state (an archived room, a sender
+// that left or was removed, a recipient, the reply rule, the sequence, the duplicate window) is judged after it, so a
+// retry of a stored post is answered with that post whatever changed since (R15). After an attempt whose outcome is
+// unknown, a refusal tells a client that the request was not stored only when it is judged after the lookup: one with
+// the reason duplicate-body, room-archived, sequence-exhausted, recipient-not-active or reply-audience.
 // replyTo: a message the sender's account may see. When it is a direct message, the reply must itself be direct and
 // each recipient's account must be the account of the target's sender or of one of its recipients; otherwise invalid,
 // "a reply to a direct message can only be addressed to its participants". A reply to a room or System message may

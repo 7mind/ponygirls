@@ -16,13 +16,18 @@
  * browser reports that the network is back (`online`).
  */
 import type { Identity } from "@ponygirls/blabber-api/blabber/api/Identity.js";
-import { Aborted, ApiFailure, FAILURE_CODE, NetworkFailure, type Api } from "./api.ts";
+import { Aborted, ApiFailure, FAILURE_CODE, InvalidResponse, NetworkFailure, type Api } from "./api.ts";
 import type { LiveRuntime } from "./live.ts";
+import type { IdentityNotice } from "./notices.ts";
 import { Workspace, type Clock, type WorkspaceEnd, type WorkspaceTiming } from "./workspace.ts";
+
+/** What caused an identity read: the page itself, another tab's notice, or the account module's own event (P9). */
+type Cause = "own" | "notice" | "module";
 
 /**
  * `booting`: the identity is being read and nothing is shown (at load, and after a credential that may have been
- * replaced). `unreachable`: an identity read without a workspace got no answer or an error. `refused`: the server refuses
+ * replaced). `unreachable`: an identity read without a workspace got no answer or an error. `server-error`: it got an
+ * answer that is not the contract's (`invalid-response`): the server answered, with an error. `refused`: the server refuses
  * the page (`forbidden`: its origin or host is not the service's). `signed-in`: `serial` names the workspace (each is a
  * view of its own); `previous` names the account whose workspace this one replaced in this browser (view 3e), if another.
  */
@@ -30,6 +35,7 @@ export type ShellState =
   | { kind: "booting" }
   | { kind: "signed-out" }
   | { kind: "unreachable"; message: string }
+  | { kind: "server-error"; message: string }
   | { kind: "refused"; message: string }
   | { kind: "signed-in"; workspace: Workspace; serial: number; previous: string | null };
 
@@ -48,9 +54,10 @@ export interface ShellDeps {
   signedOut(): void;
   /** A workspace's socket opened again: the account module re-reads its authority. */
   reconnected(): void;
-  /** The first identification since the page was loaded reached a definitive answer, and no notice caused it: the page
-   * tells the other tabs (a page loaded after a sign-in, an enrollment or a recovery is how those complete). */
-  identified(): void;
+  /** An identification to tell the other tabs (P9): the first definitive one since the load that no notice caused (a page
+   * loaded after a sign-in, an enrollment or a recovery is how those complete), and one the account module's event
+   * caused; with what it established (user and credential ids, or signed out). */
+  identified(notice: IdentityNotice): void;
 }
 
 export class Shell {
@@ -60,7 +67,7 @@ export class Shell {
   private reads = 0;
   private reading: AbortController | null = null;
   private deadline: number | null = null;
-  private retry: { timer: number; fromNotice: boolean } | null = null;
+  private retry: { timer: number; cause: Cause } | null = null;
   /** Reads in a row without a definitive answer. */
   private failures = 0;
   private identifiedOnce = false;
@@ -78,19 +85,38 @@ export class Shell {
   snapshot = (): ShellState => this.state;
 
   /** Who is signed in now: at load, after Retry, and whenever a workspace or the shell needs fresh authority. */
-  identify(): void { this.read(false); }
+  identify(): void { this.read("own"); }
 
-  /** A sign-in or sign-out completed (the account module's notice, or another tab's): the credential may have changed.
-   * Nothing read under the current one stays; then the identity is read (a read that is never announced). */
-  noticed(): void {
-    if (this.state.kind === "signed-in") this.discard({ kind: "booting" });
-    this.read(true);
+  /**
+   * Another tab's notice (P9). A tab with a confirmed identity compares: the same user and credential, nothing may have
+   * changed here (ignored: nothing cleared, nothing read); the same user with another credential, the same actor with a
+   * new session (its acts stay; what was read goes and is read again after this tab's identity read); another user, or
+   * signed out, or a notice that cannot be read: the actor ended (everything discarded at once, then identified). A tab
+   * without a confirmed identity identifies. An identification a notice caused is never announced.
+   */
+  noticed(notice: IdentityNotice | null): void {
+    const current = this.state;
+    if (current.kind === "signed-in" && notice !== null && notice.kind === "identity") {
+      const own = current.workspace.snapshot().identity;
+      if (notice.userId === own.userId && notice.tokenId === own.tokenId) return;
+      if (notice.userId === own.userId) { current.workspace.reduceReads(); this.read("notice"); return; }
+    }
+    if (current.kind === "signed-in") this.discard({ kind: "booting" });
+    this.read("notice");
+  }
+
+  /** The account module's own event (`account:changed`: a sign-out or a session change of this page): who is signed in
+   * now is read, and that identification is announced (P9). The person's acts stay until a definitive answer says the
+   * actor changed (P1 as amended); what was read goes. */
+  moduleChanged(): void {
+    if (this.state.kind === "signed-in") this.state.workspace.reduceReads();
+    this.read("module");
   }
 
   /** The browser reports that the network is back: an identity read waiting for its back-off is made now. */
   online(): void {
     const retry = this.retry;
-    if (retry !== null) this.read(retry.fromNotice);
+    if (retry !== null) this.read(retry.cause);
   }
 
   /** The page goes away: no read under way applies, the workspace ends. */
@@ -99,18 +125,18 @@ export class Shell {
     if (this.state.kind === "signed-in") this.state.workspace.dispose();
   }
 
-  private read(fromNotice: boolean): void {
+  private read(cause: Cause): void {
     const generation = this.supersede();
     const controller = new AbortController();
     this.reading = controller;
     this.deadline = this.deps.clock.setTimeout(() => {
       if (generation !== this.reads) return;
       this.supersede();
-      this.failed(new NetworkFailure("the identity read got no answer in time"), fromNotice);
+      this.failed(new NetworkFailure("the identity read got no answer in time"), cause);
     }, this.deps.identity.deadlineMs);
     this.deps.api.call("whoami", null, undefined, controller.signal).then(
-      (identity) => { if (generation === this.reads) { this.settle(); this.definitive(fromNotice); this.authorized(identity); } },
-      (error: unknown) => { if (generation === this.reads) { this.settle(); this.failed(error, fromNotice); } },
+      (identity) => { if (generation === this.reads) { this.settle(); this.authorized(identity); this.definitive(cause, { kind: "identity", userId: identity.userId, tokenId: identity.tokenId }); } },
+      (error: unknown) => { if (generation === this.reads) { this.settle(); this.failed(error, cause); } },
     );
   }
 
@@ -121,11 +147,13 @@ export class Shell {
     this.deadline = null;
   }
 
-  private definitive(fromNotice: boolean): void {
+  /** A definitive answer: announced (P9) when it is the first since the load and no notice caused it, or when the
+   * account module's own event caused it; never when a notice did. `null`: nothing to announce (a refused page). */
+  private definitive(cause: Cause, notice: IdentityNotice | null): void {
     this.failures = 0;
-    if (this.identifiedOnce) return;
+    const first = !this.identifiedOnce;
     this.identifiedOnce = true;
-    if (!fromNotice) this.deps.identified();
+    if (notice !== null && (cause === "module" || (first && cause === "own"))) this.deps.identified(notice);
   }
 
   /** A newer transition: the identity read under way is aborted and its answer will not be applied; no read waits. */
@@ -158,27 +186,31 @@ export class Shell {
     if (current.kind === "signed-in") {
       const held = current.workspace.snapshot().identity;
       if (held.userId === identity.userId && held.tokenId === identity.tokenId) { current.workspace.authorize(identity); return; }
-      // Another credential: the old workspace ends before the new one reads anything.
+      // The same account with another credential: the actor stays (P1 as amended), what was read goes (P9).
+      if (held.userId === identity.userId) { current.workspace.replaceCredential(identity); return; }
+      // Another account: the old workspace ends before the new one reads anything.
       this.ended = held.userId;
       current.workspace.dispose();
     }
     this.start(identity, this.ended !== null && this.ended !== identity.userId ? this.ended : null);
   }
 
-  private failed(error: unknown, fromNotice: boolean): void {
+  private failed(error: unknown, cause: Cause): void {
     if (error instanceof Aborted) return;
-    if (error instanceof ApiFailure && error.code === FAILURE_CODE.unauthorized) { this.definitive(fromNotice); this.signOut(); return; }
-    if (error instanceof ApiFailure && error.code === FAILURE_CODE.forbidden) { this.definitive(fromNotice); this.discard({ kind: "refused", message: error.message }); return; }
+    if (error instanceof ApiFailure && error.code === FAILURE_CODE.unauthorized) { this.signOut(); this.definitive(cause, { kind: "signed-out" }); return; }
+    if (error instanceof ApiFailure && error.code === FAILURE_CODE.forbidden) { this.discard({ kind: "refused", message: error.message }); this.definitive(cause, null); return; }
     if (!(error instanceof ApiFailure || error instanceof NetworkFailure)) throw error;
     // Without a definitive answer a workspace goes on and a signed-out page stays signed out; with nothing to show (at
     // load, after a credential that may have been replaced) the page says that the server cannot be reached. The read
     // is made again after the back-off, and not before the server's Retry-After.
-    if (this.state.kind === "booting") this.set({ kind: "unreachable", message: error.message });
+    if (this.state.kind === "booting" || this.state.kind === "unreachable" || this.state.kind === "server-error") {
+      this.set(error instanceof InvalidResponse ? { kind: "server-error", message: error.message } : { kind: "unreachable", message: error.message });
+    }
     this.failures++;
     const backOff = Math.min(this.deps.identity.maxRetryMs, this.deps.identity.firstRetryMs * 2 ** (this.failures - 1));
     const wait = Math.max(backOff, error instanceof ApiFailure && error.retryAfterMs !== null ? error.retryAfterMs : 0);
-    const timer = this.deps.clock.setTimeout(() => { this.retry = null; this.read(fromNotice); }, wait);
-    this.retry = { timer, fromNotice };
+    const timer = this.deps.clock.setTimeout(() => { this.retry = null; this.read(cause); }, wait);
+    this.retry = { timer, cause };
   }
 
   private signOut(): void {

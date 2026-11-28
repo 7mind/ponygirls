@@ -132,3 +132,34 @@ export async function freshHeartbeat(page: Page): Promise<void> {
   await page.keyboard.press("Escape");
   await popover.waitFor({ state: "detached" });
 }
+
+/** What the four stores of browser storage hold, as keys and names only (no stored value leaves the page but whether
+ * the theme's value is one of its three). */
+export async function storage(page: Page) {
+  return page.evaluate(async () => ({
+    local: Object.keys(localStorage).sort(),
+    theme: ["system", "light", "dark"].includes(localStorage.getItem("blabber.theme.preference") ?? "system"),
+    session: Object.keys(sessionStorage).sort(),
+    databases: (await indexedDB.databases()).map((database) => database.name ?? "").sort(),
+    caches: (await caches.keys()).sort(),
+  }));
+}
+/** The only key the brief allows: the theme's choice (shared/ui-web/theme-init.js). A failure names keys, never values. */
+export async function audit(page: Page, when: string): Promise<void> {
+  const stored = await storage(page);
+  // A failure names the store and a count, never a key, a name or a value (U16-13).
+  const others = stored.local.filter((key) => key !== "blabber.theme.preference").length;
+  assert.ok(others === 0, `localStorage holds only the theme's choice ${when}: ${others} other keys`);
+  assert.ok(stored.theme, `the theme's value is one of its three ${when}`);
+  for (const [store, entries] of [["sessionStorage", stored.session], ["IndexedDB", stored.databases], ["Cache Storage", stored.caches]] as const) {
+    assert.ok(entries.length === 0, `${store} empty ${when}: ${entries.length} entries`);
+  }
+}
+
+/**
+ * An action that carries text of a message (typing, pressing into a field holding it): Playwright's own failure (its
+ * call log names the value) is replaced by one that names only `what`.
+ */
+export async function redacted(action: () => Promise<unknown>, what: string): Promise<void> {
+  try { await action(); } catch { throw new assert.AssertionError({ message: `could not ${what}` }); }
+}
