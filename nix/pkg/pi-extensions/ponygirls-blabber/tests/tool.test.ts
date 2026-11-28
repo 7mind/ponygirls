@@ -19,9 +19,11 @@ import { HistoryResult } from "@ponygirls/blabber-api/blabber/api/HistoryResult.
 import { Message } from "@ponygirls/blabber-api/blabber/api/Message.js";
 import { MessageKind } from "@ponygirls/blabber-api/blabber/api/MessageKind.js";
 import { ParticipantKind } from "@ponygirls/blabber-api/blabber/api/ParticipantKind.js";
+import { SearchMode } from "@ponygirls/blabber-api/blabber/api/SearchMode.js";
 import { SystemEvent } from "@ponygirls/blabber-api/blabber/api/SystemEvent.js";
 import { BlabberFailure, type BlabberClient } from "../src/client.ts";
 import { HttpBlabberClient } from "../src/http-client.ts";
+import { SearchMemory } from "../src/search.ts";
 import { PRODUCTION_TIMING } from "../src/timing.ts";
 import { ACTIVITY_TEXT, DUPLICATE_BODY_GUIDANCE, formatPostResult, formatRoster, requestIdFor, runTool, TOOL_DESCRIPTION, TOOL_GUIDELINES, toolError, type ToolSession } from "../src/tool.ts";
 import { ManualScheduler, settle, TEST_EPOCH_MS } from "./support/manual-scheduler.ts";
@@ -58,7 +60,7 @@ async function join(contract: ContractService, owner: string, nick: string, abou
 
 async function world(): Promise<World> {
   const scheduler = new ManualScheduler(TEST_EPOCH_MS);
-  const contract = new ContractService(scheduler, ACCOUNTS);
+  const contract = new ContractService(scheduler, ACCOUNTS, [SearchMode.Lexical], [SearchMode.Lexical]);
   const self = await join(contract, "pavel", "ponygirls-7a1b", "the extension", Accept.Room, ["pavel", "devbox", "openai/gpt-6", "xhigh"]);
   const peers = {
     bob: await join(contract, "bob", "reviewer", "reviews auth changes", Accept.Room, ["bob", "review-box", "anthropic/claude-sonnet-5", "medium"]),
@@ -70,7 +72,8 @@ async function world(): Promise<World> {
   await report(peers.carol, Activity.Idle);
   await report(peers.dave, Activity.Idle);
   const markers = ["qqqqqq", "rrrrrr", "ssssss"];
-  return { scheduler, contract, service: contract.service, peers, session: { client: self.client, room: ROOM, sessionKey: self.key, self: self.handle, owner: "pavel", nextMarker: () => markers.shift()! } };
+  return { scheduler, contract, service: contract.service, peers, session: { endpoint: "https://blabber.example", client: self.client, room: ROOM, sessionKey: self.key, self: self.handle, owner: "pavel", nextMarker: () => markers.shift()!,
+    search: { memory: new SearchMemory(), scheduler, timing: PRODUCTION_TIMING } } };
 }
 
 test("send to named sessions reports the number and one outlook line per recipient", async () => {
@@ -303,7 +306,8 @@ test("a tool call that cannot reach the server fails as unavailable; a cancelled
       ? Promise.reject(new TypeError("fetch failed: ECONNREFUSED"))
       : new Promise((_resolve, reject) => init!.signal!.addEventListener("abort", () => reject(new DOMException("aborted", "AbortError")), { once: true })),
   });
-  const session: ToolSession = { client, room: ROOM, sessionKey: "pi:s", self: null, owner: null, nextMarker: () => "tttttt" };
+  const session: ToolSession = { endpoint: "https://blabber.example", client, room: ROOM, sessionKey: "pi:s", self: null, owner: null, nextMarker: () => "tttttt",
+    search: { memory: new SearchMemory(), scheduler, timing: PRODUCTION_TIMING } };
   const failed = async (work: Promise<unknown>): Promise<Error> => {
     try {
       await work;

@@ -2,7 +2,7 @@
 { pkgs, nixpkgs }:
 let
   lib = pkgs.lib;
-  databases = builtins.listToAttrs (map (name: { inherit name; value.passwordFile = "/run/secrets/${name}-database"; }) [ "haystack" "manure" "chronicle" ]);
+  databases = builtins.listToAttrs (map (name: { inherit name; value.passwordFile = "/run/secrets/${name}-database"; }) [ "haystack" "manure" "chronicle" "blabber" ]);
   hm = extra: (lib.evalModules {
     specialArgs = { inherit pkgs; };
     modules = [ ./user-services-stub.nix ../hm/service-postgres.nix {
@@ -45,7 +45,7 @@ assert lib.all (a: a.assertion) base.assertions;
 assert !(lib.all (a: a.assertion) overBudget.assertions);
 assert lib.all (a: a.assertion) hyphenAdmin.assertions;
 assert lib.hasInfix ''local all "pavel-shirshov" peer'' hyphenPolicy.hbaText;
-assert builtins.attrNames hmUnits == [ "ponygirls-database-chronicle" "ponygirls-database-haystack" "ponygirls-database-manure" "ponygirls-postgres" ];
+assert builtins.attrNames hmUnits == [ "ponygirls-database-blabber" "ponygirls-database-chronicle" "ponygirls-database-haystack" "ponygirls-database-manure" "ponygirls-postgres" ];
 assert lib.all (name: hmUnits.${name}.Unit.Requires == [ "ponygirls-postgres.service" ]) dbNames;
 assert !(hmUnits.ponygirls-postgres.Unit ? PartOf);
 assert hmUnits.ponygirls-postgres == disabledApp.systemd.user.services.ponygirls-postgres;
@@ -54,6 +54,8 @@ assert base.ponygirls.servicePostgres.databases.chronicle.lockTimeoutMs == 35000
 assert base.ponygirls.servicePostgres.databases.chronicle.idleTransactionTimeoutMs == 60000;
 assert base.ponygirls.servicePostgres.databases.haystack.lockTimeoutMs == 5000;
 assert base.ponygirls.servicePostgres.databases.manure.idleTransactionTimeoutMs == 30000;
+assert base.ponygirls.servicePostgres.databases.blabber.lockTimeoutMs == 5000;
+assert base.ponygirls.servicePostgres.connections.blabber.jdbcUrl == "jdbc:postgresql://127.0.0.1:15434/blabber";
 assert base.ponygirls.servicePostgres.connections.haystack.jdbcUrl == "jdbc:postgresql://127.0.0.1:15434/haystack";
 assert tunedPolicy.settings.shared_buffers == "16GB";
 assert tunedPolicy.settings.effective_cache_size == "128GB";
@@ -83,5 +85,5 @@ assert system.services.postgresql.settings.synchronous_commit == "on";
 pkgs.runCommand "shared-postgres-module-adapters" { } ''
   test -f ${system.services.postgresql.finalPackage}/share/postgresql/extension/vector.control
   mkdir "$out"
-  printf '%s\n' 'HM: exactly one daemon + 3 database units; independent application package change leaves provider/unrelated database unit unchanged. NixOS: existing sole postgresql.service adapter. No activation/runtime-systemd claim.' > "$out/scope"
+  printf '%s\n' 'HM: exactly one daemon + 4 database units; independent application package change leaves provider/unrelated database unit unchanged. NixOS: existing sole postgresql.service adapter. No activation/runtime-systemd claim.' > "$out/scope"
 ''

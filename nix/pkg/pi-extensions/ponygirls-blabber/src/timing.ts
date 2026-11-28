@@ -23,6 +23,12 @@ export interface Timing {
   readonly paneRefreshMs: number;
   /** While the status pane counts down to the next poll of an outage, it is redrawn this often. */
   readonly paneClockMs: number;
+  /** A search that a `Retry-After` holds back waits within its tool call up to this long; a longer wait is told to the agent. */
+  readonly searchWaitMaxMs: number;
+  /** The wait after an answer that asks for one without a usable `Retry-After` (missing, zero or unparseable). */
+  readonly retryAfterMinMs: number;
+  /** The search capabilities a membership read are read again once they are older than this. */
+  readonly capabilitiesMaxAgeMs: number;
 }
 
 export const PRODUCTION_TIMING: Timing = Object.freeze({
@@ -37,6 +43,9 @@ export const PRODUCTION_TIMING: Timing = Object.freeze({
   identityDebounceMs: 1_000,
   paneRefreshMs: 20_000,
   paneClockMs: 1_000,
+  searchWaitMaxMs: 10_000,
+  retryAfterMinMs: 1_000,
+  capabilitiesMaxAgeMs: 300_000,
 });
 
 export interface Scheduler {

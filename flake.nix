@@ -1362,6 +1362,7 @@
           # The dashboard in Chromium against the contract suite's in-memory service (U15); the package's build holds the
           # dashboard's type check and Node cases.
           blabber-browser = pkgs.callPackage ./nix/tests/blabber-browser.nix { blabberWeb = self.packages.${system}.blabber.web; };
+          blabber-hm-server = import ./nix/tests/blabber-hm-server.nix { inherit pkgs; blabberPackage = self.packages.${system}.blabber; };
           chronicle-operations-example = import ./nix/tests/chronicle-operations-example.nix { inherit pkgs nixpkgs inputs; ponygirls = self; };
           readme-hm-server = import ./nix/tests/readme-hm-server.nix { inherit pkgs inputs; ponygirls = self; };
           shared-services-modules = import ./nix/tests/shared-services-modules.nix { inherit pkgs nixpkgs inputs; };
@@ -1488,8 +1489,8 @@
                 manure-posix-acceptance manure-nixos-eval manure-hm-eval shared-jvm account-web-browser;
             };
             blabber = {
-              inherit (checks) blabber blabber-jvm blabber-native blabber-browser blabber-contract-suite blabber-hm-eval ponygirls-blabber shared-jvm
-                account-web-browser;
+              inherit (checks) blabber blabber-jvm blabber-native blabber-browser blabber-contract-suite blabber-hm-eval blabber-hm-server ponygirls-blabber
+                shared-jvm account-web-browser;
             };
             crossService = {
               inherit (checks) shared-services-modules service-accounts service-cli-hm shared-postgres shared-postgres-modules

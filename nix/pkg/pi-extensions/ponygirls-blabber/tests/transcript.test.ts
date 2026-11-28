@@ -301,6 +301,23 @@ test("tool calls: the failure is in the error colour, other outcomes are muted; 
   assert.match(shown(toolResultLine(WHO, { ...WHO_RESULT, details: { action: "who" } }, false, THEME, 100)), /^💬 who +room deploy-sync: 6 participants$/);
 });
 
+test("tool calls: a search shows its scope, mode and query, and the hits it got of how many", () => {
+  const at = (args: Record<string, unknown>, result: ToolResultView, width: number, isError = false): string => shown(toolResultLine(args, result, isError, THEME, width));
+  const found = (count: number, total: string, countScope: string): ToolResultView => ({ content: [{ type: "text", text: "[blabber aaaaaa] search results …" }],
+    details: { action: "search", mode: "hybrid", count, total, countScope } });
+  const args = { action: "search", query: "harbour lease\nsecond line", room: "deploy-sync", mode: "hybrid", offset: 10 };
+  assert.equal(at(args, found(5, "12", "CandidateWindow"), 100), spread("💬 search in deploy-sync hybrid from 11: harbour lease", "5 hits of 12 candidates", 100));
+  assert.equal(at({ action: "search", query: "harbour" }, found(1, "1", "ExactMatches"), 60), spread("💬 search: harbour", "1 hit of 1 matches", 60));
+  assert.equal(at({ action: "search", query: "harbour" }, found(0, "0", "ExactMatches"), 60), spread("💬 search: harbour", "nothing found", 60));
+  assert.equal(at({ action: "search", query: "harbour", offset: 40 }, found(0, "12", "ExactMatches"), 60), spread("💬 search from 41: harbour", "no hits of 12", 60));
+  // Narrow: the query goes first, then the outcome takes its short form.
+  assert.equal(at(args, found(5, "12", "CandidateWindow"), 50), spread("💬 search in deploy-sync hybrid from 11", "5 hits", 50));
+  // A mode or a room that is not one is not shown as given.
+  assert.equal(at({ action: "search", query: "q", mode: "\u202emagic", room: "Not A Room" }, found(0, "0", "ExactMatches"), 40), spread("💬 search in ?: q", "nothing found", 40));
+  assert.equal(at({ action: "search", query: "q" }, { content: [{ type: "text", text: "blabber search: needs a query with words in it; nothing was sent" }], details: undefined }, 100, true),
+    spread("💬 search: q", "blabber search: needs a query with words in it; nothing was sent", 100));
+});
+
 test("tool calls: while running the call line alone; collapsed with a result the call slot is empty; expanded the full result text", () => {
   const context = (expanded: boolean, isPartial: boolean, args: unknown = SEND_DIRECT) => ({ args, expanded, isPartial, isError: false });
   assert.deepEqual(toolRenderers.renderCall(SEND_DIRECT, THEME, context(false, true)).render(100).map(shown), ["💬 send → bob/reviewer: a2eae616"]);

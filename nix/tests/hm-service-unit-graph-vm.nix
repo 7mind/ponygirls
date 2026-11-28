@@ -8,7 +8,7 @@ let
   hmTree=builtins.fetchTree {type="tarball";url=hmSrc.url;narHash=hmSrc.outputHash;};
   adapter=pkgs.runCommand "hm-unit-graph-explicit-synthetic-cli" {} ''
     mkdir -p "$out/bin"
-    for service in chronicle haystack manure; do
+    for service in chronicle haystack manure blabber; do
       cat > "$out/bin/$service-server" <<SCRIPT
 #!${pkgs.runtimeShell}
 export UNIT_GRAPH_PSQL=${postgres}/bin/psql
@@ -18,7 +18,7 @@ SCRIPT
     done
   '';
   fixture="/home/alice/graph-fixtures";
-  databaseNames=["chronicle" "haystack" "manure"];
+  databaseNames=["chronicle" "haystack" "manure" "blabber"];
   syntheticPassword=name:"synthetic-owned-hm-${name}-database-only";
   connection=name:{jdbcUrl="jdbc:postgresql://127.0.0.1:15434/${name}";user=name;passwordFile="${fixture}/${name}-database";readinessUnit="ponygirls-database-${name}.service";};
   sourceManifest=pkgs.writeText "hm-unit-graph-source-inputs.sha256" (lib.concatMapStrings (path:"${builtins.hashFile "sha256" path}  ${lib.removePrefix "${toString ../..}/" (toString path)}\n") [../hm/service-postgres.nix ../hm/chronicle-server.nix ../hm/agentic-services-server.nix ../hm/agentic-services-server-options.nix ../postgres/provider.py ./service-unit-graph-adapter.py ./service-unit-graph-snapshot.py ./service-unit-graph-controller.py ./hm-service-unit-graph-vm.nix ./hm-service-unit-graph-vm.py ./service-unit-graph-restart-evidence.py]);
@@ -38,7 +38,7 @@ in pkgs.testers.runNixOSTest {
   nodes.home={config,lib,...}:{
     imports=["${hmTree.outPath}/nixos"];
     system.stateVersion="26.11";
-    assertions=[{assertion=config.virtualisation.writableStore && config.virtualisation.writableStoreUseTmpfs && !config.virtualisation.mountHostNixStore && config.virtualisation.sharedDirectories=={} && builtins.elem "ro" config.fileSystems."/nix/.ro-store".options && config.fileSystems."/nix/store".overlay.upperdir=="/nix/.rw-store/upper";message="Unit graph VM requires guest-only tmpfs overlay over isolated read-only store image, never host store/shares";}] ++ map (name:{assertion=config.home-manager.users.alice.ponygirls.servicePostgres.databases.${name}.passwordFile=="${fixture}/${name}-database";message="HM graph provider credential must match its named fixture";}) databaseNames ++ [{assertion=builtins.length (lib.unique (map syntheticPassword databaseNames))==3;message="HM graph requires three distinct synthetic database credentials";}];
+    assertions=[{assertion=config.virtualisation.writableStore && config.virtualisation.writableStoreUseTmpfs && !config.virtualisation.mountHostNixStore && config.virtualisation.sharedDirectories=={} && builtins.elem "ro" config.fileSystems."/nix/.ro-store".options && config.fileSystems."/nix/store".overlay.upperdir=="/nix/.rw-store/upper";message="Unit graph VM requires guest-only tmpfs overlay over isolated read-only store image, never host store/shares";}] ++ map (name:{assertion=config.home-manager.users.alice.ponygirls.servicePostgres.databases.${name}.passwordFile=="${fixture}/${name}-database";message="HM graph provider credential must match its named fixture";}) databaseNames ++ [{assertion=builtins.length (lib.unique (map syntheticPassword databaseNames))==builtins.length databaseNames;message="HM graph requires distinct synthetic database credentials";}];
     services.journald.settings.Journal.Storage="persistent";
     users.users.alice={isNormalUser=true;uid=1000;linger=true;};
     # Known distinct synthetic values ONLY. No real host HOME/secret is copied.
@@ -60,7 +60,7 @@ in pkgs.testers.runNixOSTest {
       home.stateVersion="26.11";
       systemd.user.startServices="sd-switch";
       ponygirls.servicePostgres={enable=true;port=15434;stateDirectory="/home/alice/.local/state/graph-postgres-18";maxConnections=64;adminReserve=8;sharedBuffers="64MB";
-        databases=lib.genAttrs ["chronicle" "haystack" "manure"] (name:{passwordFile="${fixture}/${name}-database";schemas=if name=="manure" then ["public" "manure"] else ["public"];});
+        databases=lib.genAttrs databaseNames (name:{passwordFile="${fixture}/${name}-database";schemas=if name=="manure" then ["public" "manure"] else ["public"];});
       };
       smind.hm.services.chronicle={enable=true;package=adapter;stateDirectory="/home/alice/.local/state/graph-chronicle";
         database={port=15434;passwordFile="${fixture}/chronicle-database";readinessUnit="ponygirls-database-chronicle.service";};
@@ -75,6 +75,7 @@ in pkgs.testers.runNixOSTest {
         static.enable=false;
         haystack={package=adapter;database=connection "haystack";agentTokenFile="${fixture}/haystack-token";};
         manure={package=adapter;database=connection "manure";agentTokenFile="${fixture}/manure-token";allowInsecureHttp=true;};
+        blabber={enable=true;package=adapter;database=connection "blabber";};
       };
       # Unrelated crawler/search/proxy components are NOT this graph's subject.
       # Retain their real unit definitions but do not activate them in this VM.
