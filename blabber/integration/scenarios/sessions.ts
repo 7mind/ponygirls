@@ -45,6 +45,8 @@ const WAKE_BUDGET = 8;
 /** The server's posts per minute of one participant (the rendered `limits.postsPerMinute`). */
 const POSTS_PER_MINUTE = 20;
 
+/** Whether a wait of Playwright's ended at its deadline (and not because its page closed). */
+const timedOut = (error: unknown): boolean => error instanceof Error && error.name === "TimeoutError";
 const timeline = (page: Page) => page.getByRole("log");
 const roster = (page: Page) => page.getByRole("complementary", { name: "Roster", exact: true });
 const handleIs = (page: Page, handle: string) => page.locator(".h-handle", { hasText: new RegExp(`^${handle.replace("/", "\\/")}$`) });
@@ -233,7 +235,7 @@ async function piSessions(world: World, journal: Journal): Promise<void> {
   const answered = Number(/^sent #(\d+)/.exec(lastToolResult(await world.provider.request(first.session.model, 1, BOUND_MS, "the request after the send")))?.[1] ?? Number.NaN);
   assert.ok(Number.isInteger(answered), "the send's tool result names the answer's number");
   const answerRow = timeline(bobTab.page).locator(`[data-seq="${answered}"]`);
-  await answerRow.waitFor().catch(() => { throw new assert.AssertionError({ message: `bob's timeline shows no message #${answered} within its bound` }); });
+  await answerRow.waitFor().catch((error: unknown) => { throw timedOut(error) ? new assert.AssertionError({ message: `bob's timeline shows no message #${answered} within its bound` }) : error; });
   assert.ok(await answerRow.evaluate((row, text) => (row.textContent ?? "").includes(text), answer), `bob's timeline row #${answered} does not hold the session's answer`);
   journal.check(`provider: request 1 of ${first.session.model} holds bob's #${asked.seq}; server log: post 200 by the token; bob's timeline shows the answer as #${answered}`);
 
@@ -591,7 +593,7 @@ async function heldNotWoken(world: World, journal: Journal): Promise<void> {
   const aborted = await settled(worker.session, abortFrom);
   const settledAt = worker.session.times[worker.session.records.indexOf(aborted)]!;
   journal.observation(`the run settled with aborted=${String(aborted.aborted)}`);
-  const shownAt = await heldShown.catch(() => { throw new assert.AssertionError({ message: `alice's roster did not show the hold within ${heldBound / 1000} s of the abort` }); });
+  const shownAt = await heldShown.catch((error: unknown) => { throw timedOut(error) ? new assert.AssertionError({ message: `alice's roster did not show the hold within ${heldBound / 1000} s of the abort` }) : error; });
   // From the events, not judged: when the session's pull lines (answered, so logged) began and ended, relative to the settle.
   const relative = (at: number) => ((at - settledAt) / 1000).toFixed(2);
   const pulls = world.env.requests.slice(linesFrom).filter((event) => event.route === "pull").map((event) => `${event.status}${event.tokenId === worker.tokenId ? "" : " (no caller)"} ${relative(event.at - event.durationMs)}..${relative(event.at)}`);

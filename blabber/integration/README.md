@@ -150,7 +150,11 @@ The fixture's cluster lives in the namespace's private `/tmp` and is removed wit
   the driver's status, and so do `namespace.sh` and `run.sh`. The fixture and the driver run in a session of their own
   (`setsid`), so a terminal's INT reaches neither directly (the fixture would end every process below it at once).
   Observed on 2026-11-28 with `live-socket-heartbeat` in progress: TERM, and INT, to `run.sh` ended the environment
-  0.7 to 1.3 s later, exit 143, `pids/` empty and no process of the run left. KILL to `unshare` (the child of `run.sh`)
+  0.7 to 1.3 s later, exit 143, `pids/` empty and no process of the run left; and with `held-session-not-woken`, TERM
+  to `run.sh` during the rendering, while `serve` started, during the scenario, while its session ended and during the
+  teardown: each time `run.sh` exited 143 within 0.3 to 1.8 s, `pids/` empty. The capture's FIFO is read as a pipe of
+  the event loop (`lib/capture.ts`): a blocking read of the thread pool, waiting for a first segment at start-up, kept
+  the driver from exiting after its teardown. KILL to `unshare` (the child of `run.sh`)
   remains the way to end everything at once (`--kill-child` ends the namespaces).
 - **Environment.** Every shell first unsets each inherited variable whose name holds `TOKEN`, `API_KEY`, `SECRET` or
   `PASSWORD`. `run.sh` creates the run directory with its `home/`, `runtime/` and `tmp/` before anything else; the Nix
