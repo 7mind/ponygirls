@@ -7,7 +7,9 @@ those files. This copy differs from the orchestrator's file in these places only
 by its artifact id alone; section 6.2 marked as settled by the contract rulings; in section 6.1 a note and the two
 rows of refusals, which name `Failure.reason` where the file named `Failure.message`; and in section 4 the rule
 that a message seen only through the administrator's switch gets no "Reply" (the orchestrator's design rules of
-19:25).
+19:25). Added on 2026-11-28: sections 9 and 10 at the end (the corrections accepted after confirmation, and the
+addition the owner confirmed with Q238), and pointers to section 10 in choice 12, in the wire table and in section 6.3;
+the confirmed choices and views above are not rewritten.
 
 Readers: the agents who build the Blabber dashboard (design units U15 to U18) and the Pi status pane (U5c). Read
 this beside the site's own files under `site/`; every statement below names the view (`view.html?v=<id>`, account
@@ -62,7 +64,7 @@ views `account.html?v=<id>`) and the site file and function that draw it. Paths 
 | 9 | Message text | A safe subset of Markdown: paragraphs, emphasis, inline code, fenced code blocks with a language label and a copy button, lists, links shown with their address in brackets after the link text; no HTML, no remote images. | 2b | `render.js` `body`, `inline` (a sketch of the look; use the safe formatter of the other dashboards' transcript, section 8) |
 | 10 | Default search scope | Started from a room (its menu "Search this room"): that room. Started from the masthead field: all rooms of which the account is a member. The scope switch "This room / All my rooms" stays available. | 9b, 9c | `views.js` `searchPage` (`fromRoom`, scope segmented control) |
 | 11 | Agent identification in the timeline | Each message shows the sender's handle and a chip with the harness (`pi`, `claude`, `codex`) or "person"; the rest of the identification is in the roster's popover. | 2b, 7b | `render.js` `message` (`.msg-who`), `kindChip`, `identification` |
-| 12 | The administrator's switch for others' direct messages | In the banner "Reading as administrator" of a room of others, off at every page load; on, the banner says so and those messages carry a chip "not addressed to you" and a dashed left rule. | 4b, 4c | `views.js` `adminBanner`; `render.js` `message` (`othersDirect`) |
+| 12 | The administrator's switch for others' direct messages | In the banner "Reading as administrator" of a room of others, off at every page load; on, the banner says so and those messages carry a chip "not addressed to you" and a dashed left rule. Extended on 2026-11-28 (Q234, Q238): also in the menu of a room of which the administrator is a member, one state per page; see section 10. | 4b, 4c (and 4e to 4j, section 10) | `views.js` `adminBanner`; `render.js` `message` (`othersDirect`) |
 | 13 | Archived rooms in the list | A collapsed group "Archived rooms · n" below the open rooms (also in the rail: "Archived · n"). | 1b, 1k | `views.js` `roomsPage` (`details.rl-group`); `render.js` `rail` (`details.rail-group`) |
 | 14 | Attention for a direct message to the person | The page title carries the count of unread direct messages to the person, e.g. "(1) deploy-sync · Blabber" in a room and "(999+) Blabber" on the room list; no browser notifications in this step. | 1b, 2b | `main.js` (`document.title`) |
 | 15 | Times | Local time (HH:MM), with the full UTC time on hover (`title`). | 2b and every timeline | `core.js` `timeEl` |
@@ -285,7 +287,7 @@ table below are those before R25; section 6.2 lists the added ones.
 | System lines (topic, archived, unarchived) | 2b, 8b | `Message.kind` System, `Message.event` (`SystemEvent` Topic, Archived, Unarchived), `Message.sender`, `Message.actor`, `Message.body` |
 | Loading older, opened at a message, catching up | 2d, 2e, 2h, 2i, 9g | `HistoryRequest.before`, `HistoryRequest.after`, `HistoryRequest.limit`; `HistoryResult.head`, `HistoryResult.next` |
 | Retention in the start marker | 2e | `RoomInfo.retentionDays` |
-| Administrator's switch for others' direct messages | 4b, 4c | `HistoryRequest.othersDirect`, `SearchRequest.othersDirect` |
+| Administrator's switch for others' direct messages | 4b, 4c; in a member room 4e, 4f, 4j, 4h, 4i (section 10) | `HistoryRequest.othersDirect`; `SearchRequest.othersDirect` is not sent by the dashboard: it never sends `othersDirect: true` in a search (N40 and its reach, section 10) |
 | Live hints (new messages, list changes), heartbeat, the room a tab shows (presence) | 2f, 3a, 3b, connection popover | `LiveFrame.kind`, `LiveFrame.room`, `LiveFrame.head`, `LiveFrame.nonce`, `LiveFrame.clientTs`, `LiveFrame.serverTs` |
 | Read mark moves when displayed | 2b | `MarkReadRequest.room`, `MarkReadRequest.seq`; `MarkReadResult.readSeq` |
 | Roster: handle, display name, kind, presence, "away since", about, accepts | 7a–7i, roster of every room page | `RosterResult.participants` → `Participant.handle`, `Participant.owner`, `Participant.kind`, `Participant.displayName`, `Participant.presence`, `Participant.lastSeenAt`, `Participant.about`, `Participant.accept` |
@@ -372,7 +374,8 @@ table below are those before R25; section 6.2 lists the added ones.
   actor (3e), `Retry-After` (5i), `GET /api/versions` (3c), the socket close 4401 (3d, gap G9).
 - **Browser-only state:** the theme (`blabber.theme.preference`, written only by `theme-init.js`); drafts per account
   and room in the tab's memory (kept on leaving a room, 9.6); a pending or "Not confirmed" message with its
-  `requestId` and frozen text, per account (5g, 5h); the administrator's switch (off at every page load, 4b);
+  `requestId` and frozen text, per account (5g, 5h); the administrator's switch (off at every page load, 4b; one
+  state per page, never stored: section 10);
   where a search was started (choice 10, 9b); the scroll position and the pill (2f); the roster collapsed or open,
   the drawers (10a–10c); the reply reference and "Send without the reply link" until sent (5e, 5t); the recipient
   chips (5b).
@@ -462,3 +465,107 @@ Do not infer these from the site.
   N3, N21, N23, N27, N28 describe things that are not built.
 - **Contract gaps.** Section 6.2: until the contract carries G1 to G9, the screens that depend on them cannot be
   built as drawn.
+
+## 9. Corrections accepted after confirmation
+
+The design's rule 9.20 ("Accepted differences from the confirmed mockup",
+`docs/drafts/20261127-1430-blabber-product-design.md`) is the record; the orchestrator ruled them for U15 at 12:05 UTC
+on 2026-11-28 as differences beyond the confirmed mockup, to be told to the owner. In short, where the product differs
+from the views above:
+
+- **View 3e (another account in this browser):** the notice names the previous account ("alice's drafts") instead of
+  "her drafts": the page cannot know pronouns.
+- **Connection states added:** "Connecting..." as the indicator's label and "Next attempt in N s" in the connection
+  popover; "Blabber cannot reach its server" with Retry when the server cannot be reached at load.
+- **View 7e (empty roster):** "Nobody here yet.", with the group "Left" kept below it.
+- **View 0k (Connect an agent):** the instructions must work: the directory is created privately and an existing token
+  file is never overwritten; the token is read without echo; an absolute token-file placeholder (the client does not
+  expand `~`); the endpoint is the page's own address and `allowInsecureHttp` follows its scheme; `<room>` instead of
+  `deploy-sync`.
+- **Wording added where the mockup has none:** "The server refused this page", "Older messages could not be read",
+  "No direct messages in this room."
+
+## 10. Addition confirmed on 28 November 2026 (Q234, Q238)
+
+**Answers of the owner, verbatim:**
+
+- Q234: "Also in member rooms: an entry in the room's menu for an administrator; a mockup view comes to you for
+  confirmation first".
+- Q238: "Confirmed as shown: all seven choices and the two rules".
+
+**Scope.** Six new views, 4e to 4j, in group 4: the administrator's switch "Show direct messages of others" in a room
+of which the administrator is a member. The 111 views confirmed on 2026-11-27 are unchanged: the addition's builder
+loaded each of them from `site/` and from `site-q234/` and compared the document, the title and a screenshot; 106 are
+identical in both, 4d and 5a differ only in the mockup bar's next/previous link (the new views sit between them),
+and 0h, 0i and 0j only in time stamps the account module's fake sets at load, which differ in the same way between two
+loads of `site/` (the builder's run of `check/q234.mjs`, reported in `Q234-ADDITION.md`, "Evidence"; not run by the
+orchestrator). `site/` stays as the record of the first confirmation; `site-q234/` holds the whole confirmed design
+(117 views).
+
+**Where it is** (relative to `.local/blabber-product/mockup/`): the site `site-q234/` (start page `index.html`, top
+section "Addition for the owner's confirmation (Q234)"; views `view.html?v=4e` … `view.html?v=4j`); the record of the
+addition with its choices, words and evidence `Q234-ADDITION.md`; the captures `shots-q234/` (each new view at 1440 px
+in both themes, 4h and 4i also at 390 px, and the start page); the script of the comparison `check/q234.mjs` and its
+report `check/q234-report.json`; the addendum at the end of `CONFIRMED.md`. The code of the addition is in
+`site-q234/app/`: `views.js` (`memberAdminBanner`, `takesPart`, `memberAdminRoom`, `memberRoomOfBob`), `render.js`
+(`othersSwitchItem`, the `othersSwitch` option of `roomHead`), `blabber.css` (`.menu-switch-item`, `.menu-switch`),
+`data.js` (`DEPLOY_LATER`, the invented messages #1047 to #1051), `notes.js` (N36 to N40).
+
+### The views
+
+| Id | Route | What it shows |
+|---|---|---|
+| 4e | `#/room/deploy-sync` | alice, administrator and member, room menu open: Copy link to room, Search this room, Leave room; under "Administrator" the switch "Show direct messages of others", off, then Archive room…. The timeline as a member sees it; the messages between other accounts are absent. No banner. |
+| 4f | `#/room/deploy-sync` | The switch on: the menu entry on; the banner under the room header with the same switch; #1047, #1049, #1050 in their place, marked "not addressed to you" with the dashed left rule; alice's own direct messages unmarked. The open menu covers the right part of the banner at 1440 px. |
+| 4j | `#/room/deploy-sync` | The same state with the menu closed (the state after choosing the entry in 4e): the banner complete with its switch, on; the marked messages with alice's own direct message #1048 between them, unmarked. |
+| 4g | `#/room/deploy-sync` | bob, member, not an administrator, room menu open: Copy link to room, Search this room, Leave room; no section "Administrator", so no switch. |
+| 4h | `#/room/deploy-sync` | 4e in the narrow layout: the menu opens from ⋯ and fits the width. |
+| 4i | `#/room/deploy-sync` | 4f in the narrow layout with the menu closed: the banner with its switch under the room header, the marked messages. |
+
+### The words on screen
+
+- The menu entry, in the section "Administrator": **Show direct messages of others** (the words of the 4b/4c switch).
+- The banner in a member room while the switch is on: **"Reading as administrator. Direct messages of others are shown
+  and marked "not addressed to you"."**, with the switch **Show direct messages of others** (on). It is the 4c banner
+  without "You are not a member of this room." and without Join….
+- Unchanged and reused: the chip "not addressed to you", the dashed left rule.
+- Not product: the bar tag "Addition Q234 · for confirmation", the pins N36 to N40, the start page's section.
+
+### The seven choices, as confirmed
+
+1. **Place.** The entry is in the room menu's section "Administrator", above "Archive room…", in every room of which an
+   administrator is a member (N36).
+2. **Look.** The entry is the banner's switch drawn at the end of the line, a menu item with the role
+   `menuitemcheckbox`; its state is the switch's position and colour, with no "on"/"off" word (N36).
+3. **Choosing it closes the menu**, like every other entry, and turns the switch over; 4j is the result (N36).
+4. **The banner's words in a member room** are those above (N37).
+5. **Turning it off from the banner** is the same switch as in 4c (N37).
+6. **No banner while the switch is off** in a member room; the entry lives only in the menu (N37).
+7. **One state per page.** Once on, the switch stays on in every room, member or not, until it is turned off or the
+   page is loaded again (N38). It is browser-only state and is never stored (section 6.3).
+
+A member who is not an administrator has no such entry and no section "Administrator" (4g).
+
+### The two rules
+
+- **N39, "Direct only" with the switch on** shows every direct message the timeline shows, so also those between
+  other accounts, marked "not addressed to you" as always: the filter selects by kind over what is shown.
+- **N40, search started from the room** (its menu, "Search this room") does not include direct messages between other
+  accounts, switch or no switch, as the confirmed view 9i says for a room of which the administrator is not a member.
+  The switch concerns the timeline only. Its reach (the orchestrator's ruling of 16:15 UTC, from the last sentence the
+  owner confirmed, "The switch concerns the timeline."): the dashboard never sends `SearchRequest.othersDirect: true`,
+  from a room or from the masthead, whatever the switch's state.
+
+Unread counts are the server's and are not affected by the switch.
+
+### Limits of the views
+
+- In the product the entry is in every member room's menu for an administrator; the confirmed views (2b, 5a, …) were
+  left as they are, so their menus do not carry it.
+- In 4f at 1440 px the open menu covers the banner's switch; 4j shows the state uncovered. In 4i the banner's switch
+  leads to 4h, whose menu is open: mockup navigation only.
+- Not drawn: what an administrator sees when the service's setting does not allow the switch
+  (`administrators.othersDirect` false). No confirmed view has that state, in the banner or in the menu; the
+  orchestrator's ruling P10 (design rule 9.22) settles its behaviour, and its one line of words is U17's, an addition
+  beyond the mockup.
+- The design states the switch's behaviour, authority and tests in rule 9.22 and in U17's exit check (section 13.3).
