@@ -616,7 +616,8 @@ export class Workspace {
   /**
    * A `rooms` frame while something privileged is shown: a new epoch without it. What was read with the switch (every
    * timeline then), the rooms that are no member rooms and their list entries go at once; member rooms keep their list
-   * entries and rosters, and their timelines wait in their loading state until the identity confirms the role (P11).
+   * entries and rosters; their timelines read with the switch wait in their loading state until the identity confirms
+   * the role (P11), the others stay.
    */
   private purgePrivileged(): void {
     const withSwitch = this.epoch.othersDirect;
