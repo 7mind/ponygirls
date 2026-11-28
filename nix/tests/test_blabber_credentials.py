@@ -2,12 +2,14 @@
 values. A temporary directory named by NIX_STORE_DIR stands for the Nix store."""
 import base64
 import hashlib
+import importlib.util
 import os
 from pathlib import Path
 import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 HELPER = Path(os.environ["BLABBER_CREDENTIALS_HELPER"])
 SHARED = Path(os.environ["AGENTIC_CREDENTIALS_HELPER"])
@@ -69,6 +71,18 @@ class BlabberCredentialsTest(unittest.TestCase):
         self.assertEqual(self.directory.stat().st_mode & 0o777, 0o700)
         self.succeeds()
         self.assertEqual(before, self.snapshot())
+
+    def test_operator_hash_is_derived_once_when_created_and_checked_at_every_later_start(self):
+        spec = importlib.util.spec_from_file_location("blabber_credentials", HELPER)
+        helper = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(helper)
+        shared = helper.load_shared(SHARED)
+        derive = hashlib.pbkdf2_hmac
+        with mock.patch.object(hashlib, "pbkdf2_hmac", wraps=derive) as derivations:
+            helper.provision(shared, self.directory, None, None, False, [])
+            self.assertEqual(derivations.call_count, 1)
+            helper.provision(shared, self.directory, None, None, False, [])
+            self.assertEqual(derivations.call_count, 2)
 
     def test_operator_hash_mismatch_refuses_rotation(self):
         self.succeeds()

@@ -50,6 +50,32 @@ class CredentialsTest(unittest.TestCase):
                 self.provision(directory)
             self.assertEqual(before, {p.name: p.read_bytes() for p in directory.iterdir()})
 
+    def test_operator_hash_is_derived_once_when_created_and_checked_at_every_later_run(self):
+        derive = hashlib.pbkdf2_hmac
+        with tempfile.TemporaryDirectory() as root:
+            directory = Path(root) / "credentials"
+            with mock.patch.object(credentials.hashlib, "pbkdf2_hmac", wraps=derive) as derivations:
+                self.provision(directory)
+                self.assertEqual(derivations.call_count, 2)
+                self.provision(directory)
+                self.assertEqual(derivations.call_count, 4)
+
+    def test_concurrently_published_operator_hash_is_checked(self):
+        link = os.link
+        foreign = self.password_hash("a concurrent provisioner's other password")
+
+        def concurrent_winner(source, destination):
+            if str(destination).endswith("haystack-operator.pbkdf2"):
+                Path(destination).write_text(foreign + "\n")
+            link(source, destination)
+
+        with tempfile.TemporaryDirectory() as root:
+            directory = Path(root) / "credentials"
+            with mock.patch.object(credentials.os, "link", side_effect=concurrent_winner):
+                with self.assertRaisesRegex(RuntimeError, "operator password hash mismatch: haystack; refusing rotation"):
+                    self.provision(directory)
+            self.assertEqual((directory / "haystack-operator.pbkdf2").read_text(), foreign + "\n")
+
     def test_explicit_operator_hash_is_validated_without_rotating_legacy_credentials(self):
         with tempfile.TemporaryDirectory() as root:
             root = Path(root)
