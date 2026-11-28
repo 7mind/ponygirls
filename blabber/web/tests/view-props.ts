@@ -2,10 +2,11 @@
  * no composer, no read mark. */
 import type { MessageActions, PendingActions, PendingView } from "../src/Timeline.tsx";
 
-export const READING: { actions: MessageActions; pending: readonly PendingView[]; pendingActions: PendingActions; displayed(seq: number): void } = {
+export const READING: { actions: MessageActions; pending: readonly PendingView[]; pendingActions: PendingActions; readFrom: number | null; displayed(seq: number): void } = {
   actions: { reply: null, outlooks: new Map() },
   pending: [],
   pendingActions: { retry: () => undefined, dismiss: () => undefined, retryAt: null, now: () => 0 },
+  readFrom: null,
   displayed: () => undefined,
 };
 export const READING_ROOM = { ...READING, composer: null, join: () => undefined, leave: null, message: null };

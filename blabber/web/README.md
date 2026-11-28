@@ -78,25 +78,50 @@ outlook line, read marks). Moderation and the administrator's views (U17) and se
   route follows every change of the fragment (Dismiss replaces it).
 - "Reload to update" is shown on every signed-in route once the server no longer serves the page's version.
 - An answer that is not the contract's DTO (`invalid-response`) is shown as an answer with an error ("The server answered
-  with an error"), not as a lost connection; for a send it is "Not confirmed".
+  with an error"), not as a lost connection; for the identity read at load too; for a send it is "Not confirmed".
+- **Two authorities (P1).** What the page shows belongs to the read authority (credential, role, switch, a room's
+  access). The person's acts (join, leave, say, the read mark, drafts, frozen sends, the Join dialog) belong to the actor:
+  they end, synchronously and for good, only when the workspace ends (another account, sign-out, a credential that ended,
+  `409 actor-mismatch`), and with their room when the room leaves the page (its access lost: `not-found`, or no longer
+  listed). A `rooms` frame, a demotion, the switch and the loss of another room end none of them. An act's answer only
+  settles the act; what it changes in the page is read again under the read authority of that moment, and only for the
+  room the page shows.
 - **One act of sending is one frozen object** (`FrozenSend` in `src/participation.ts`): when the person presses Send, the
-  draft's recipients, text and reply link and a `requestId` made then are frozen together; the first request and every
-  Retry are built from that object alone, so no re-render, room change, reconnect or retry sends other recipients, and
-  the server's replay rule (R15) makes it one message, also after an archive or a removal. A refusal of the server is
-  definite (the message was not stored): the frozen message comes back to an empty composer with the refusal's words
-  (by `Failure.code`, then `Failure.reason`; else the server's message), or stays in the timeline as "Not sent" when the
-  person has typed meanwhile; a new Send is a new act with a new `requestId`. No answer, an answer of the wrong shape and
-  `unavailable` are "Not confirmed" with Retry and Copy text; closing the tab then asks first.
-- **Mutations belong to an epoch.** Join, leave, say and the read mark carry the mutation epoch's abort signal, and their
-  answers apply only while it is current. A confirmed reduction of authority inside the workspace (a demotion read by the
-  identity, a refusal of the switch, the loss of a room read under the epoch) aborts them and drops the messages sending
-  or not confirmed, which are never sent again (the composer says so); the end of the workspace (another account, a
-  credential that ended, `409 actor-mismatch`) drops everything of it at once, drafts included. The Join dialog belongs
-  to the epoch it was opened in. A `rooms` frame and the administrator's switch are no reduction of mutations.
-- The read mark moves to the newest message shown at the bottom of the timeline of a visible tab of a joined room, one
-  request per room at a time, forward only; the page reads the room list after it (other tabs learn it from theirs).
+  draft's recipients, text and reply link and a `requestId` made then are frozen together; every attempt (the first and
+  each Retry) is built from that object alone, so no re-render, room change, reconnect or retry sends other recipients,
+  and the server's replay rule (R15) makes it one message, also after an archive or a removal.
+- **Settling it (P3, R54).** Each attempt has a deadline of 15 s on the page's clock (`WORKSPACE_TIMING.attemptMs`),
+  after which the act is "Not confirmed" with the same frozen request. A success of any attempt settles it as stored. A
+  refusal settles it as not stored only when it answers the latest attempt and, after an uncertain attempt, only when the
+  server judges it after looking the `requestId` up: a reason the contract defines for `say` (`duplicate-body`,
+  `room-archived`, `sequence-exhausted`, `recipient-not-active`, `reply-audience`; the order is the server's, R54 in the
+  model's comment of `PostRequest`). Any other refusal of a retry (`rate-limited`, `forbidden`, `invalid` without a
+  reason, `version-mismatch`) leaves it "Not confirmed" and names the refusal. No answer, an answer of the wrong shape and
+  `unavailable` are "Not confirmed" with Retry and Copy text; closing the tab then asks first. A refusal that settles the
+  act puts the message back into the composer only if the composer is unchanged since that send cleared it (text,
+  recipients, reply link); otherwise it stays in the timeline as "Not sent" and the new draft is untouched.
+- **A direct draft is never a room draft by subtraction (P2).** Removing the last recipient, or clearing a direct reply
+  with nobody preset, leaves a direct draft without a recipient; Send waits until the person picks an active recipient or
+  presses "Choose the room".
+- **Pacing (P5).** One `Retry-After` deadline per route, the latest outstanding one; `rate-limited` on every route and
+  `unavailable` on the person's acts (join, leave, say, read mark). Nothing of that route is sent before it, Retry
+  included (it shows the wait); a read mark that became due during the pause is sent when it ends.
+- **The read mark (P6, P7)** moves to the highest sequence below which every message the server returned above the mark
+  had its row in the viewport of a visible tab of a joined room (the log's `data-displayed-through`); a message hidden by
+  "Direct only" was not displayed, so the mark stops before it. One request per room at a time, forward only; a refused
+  mark is not asked again for what it covered; the page reads the room list after it (other tabs learn it from theirs).
+  After Leave succeeded the page sends no message and no read mark there until a room list read started after the leave
+  says otherwise; frozen sends stay replayable.
+- A `forbidden` to an ordinary act is a refusal of that act, shown with the server's message, and makes the page read its
+  identity and rooms again (P8).
 - Drafts live in the tab's memory per account and room (kept when the page shows another room); nothing of
   participation is written to browser storage.
+- **Recorded limits (P8, P4).** A stored message whose answer was lost is shown twice (once from history, once as "Not
+  confirmed") until Retry, because `Message` carries no request id; the page does not guess. Recipients stay in the
+  composer after Send. Only active participants can be picked. Leave has no confirmation dialog. Retry is offered without
+  a time bound: the server keeps a post's replay record as long as the message (the room's retention), but
+  `Identity.limits` carries no such window and the page takes no constant of its own (P4); `RoomInfo.retentionDays` is
+  per room and measured from the server's `createdAt` and sweep, not from the page's clock.
 - The heartbeat's nonce comes from `crypto.getRandomValues` (an opted-in plain-HTTP origin is no secure context and has
   no `crypto.randomUUID`); a ping that cannot be made ends the socket like a pong that does not come. Each ping has its
   own deadline; a pong answers its ping and every earlier one still awaited.
@@ -153,9 +178,12 @@ a secret.
 
 Participation (U16): `tests/participation.test.ts` runs the workspace's mutations through the bridge, with a transport
 that loses the answer after the service acted (an uncertain send) and `heedlessFetch` (obsolete answers delivered despite
-the abort); `tests/participation-epoch.test.ts` runs `Participation` alone with answers the case delivers whenever it
-wants, also after the abort, and counts every effect of an applied answer. The Chromium cases (`composer.browser.ts`,
-`participation.browser.ts`, helpers in `participants.ts`) read what was sent from the service: its log of `say`
+the abort); `tests/participation-review.test.ts` holds the rulings P1 to P8 and R54 (held answers across a `rooms`
+frame, a demotion, the loss of a room, attempt deadlines, refusals of a retry, pacing, Leave); `tests/participation-epoch.test.ts`
+runs `Participation` alone with answers the case delivers whenever it wants, also after the abort, and counts every
+effect of an applied answer (helpers: `tests/participating.ts`). The Chromium cases (`composer.browser.ts`,
+`participation.browser.ts`, `rules.browser.ts`, helpers in `participants.ts`; the storage audit and `redacted`, which
+keeps a typed text out of Playwright's failures, in `scenes.ts`) read what was sent from the service: its log of `say`
 requests (recipients, reply link, request id) and its own record of the room ("one message" is the service's count).
 
 What this test double does not exercise: the real server and its account transport (the account plane answers

@@ -1,23 +1,29 @@
 /**
- * The person's part in rooms (design 5.1, 5.4, 9.6): drafts, the messages the person sends, join, leave and the read
- * mark, under the authority epoch of the workspace that owns it.
+ * The person's part in rooms (design 5.1, 5.4, 9.6; rulings R54, P1 to P8): drafts, the messages the person sends, join,
+ * leave and the read mark.
+ *
+ * Two authorities (P1). The person's acts belong to the actor (the account and its credential): they end, synchronously
+ * and for good, only when the workspace ends (`dispose`: another account, sign-out, a credential that ended,
+ * `actor-mismatch`), and with their room when the room leaves the page (`forget`). A change of the read authority (a
+ * `rooms` frame, a demotion, the switch, the loss of another room) ends none of them. What an answer writes into the
+ * page's data is the workspace's to judge under the read authority (`ParticipationDeps.sent` and the like only ask it to
+ * read again); here an answer only settles its act.
  *
  * One act of sending. When the person presses Send, the draft is frozen into a `FrozenSend`: its `requestId` (made then,
  * once), room, recipients, text and reply link. That object is the only source of every request of that act: the first
- * one and every Retry. Nothing re-renders, re-reads or re-derives its recipients; no second `requestId` is made for it,
- * so the server's replay rule (R15) makes it one message, also after an archive or a removal (section 5.5).
+ * attempt and every Retry. Nothing re-renders, re-reads or re-derives its recipients; no second `requestId` is made for
+ * it, so the server's replay rule (R15) makes it one message, also after an archive or a removal (section 5.5).
  *
- * Outcomes of a send: confirmed (the outlook line); refused by the server, which is definite (the message was not stored,
- * the contract's order looks the id up first), and the frozen message comes back to the composer when the composer is
- * empty, or stays in the timeline as refused with its text; uncertain (no answer, an answer that is not the contract's,
- * or `unavailable`, which the contract does not give `say`): "Not confirmed", whose Retry sends the same frozen request.
+ * Settling a frozen send (P3, R54). Each attempt has a deadline on the controlled clock, after which the act is "Not
+ * confirmed" with the same frozen request. A success of any attempt settles it as stored. A refusal settles it as not
+ * stored only when it answers the latest attempt and, when an earlier attempt is uncertain, only when the server judges
+ * it after looking the `requestId` up (R54): a refusal with a reason the contract defines for `say`. Any other refusal
+ * then leaves the act "Not confirmed" with its frozen request. `unavailable` is uncertain. A refusal that settles the act
+ * puts the message back into the composer only if the composer is unchanged since that send cleared it; otherwise it
+ * stays in the timeline as "Not sent".
  *
- * The authority epoch. Every mutation belongs to the epoch it was started under (`MutationEpoch`): its abort signal goes
- * with the request and its answer is applied only while that epoch is current. `reduce` (a confirmed reduction of
- * authority inside the workspace) aborts every mutation under way and drops the messages that are sending or not
- * confirmed, which are never sent again under the new authority; drafts of the same account stay. `dispose` (the
- * credential ended or another account's identity) drops everything synchronously. Nothing here is written to browser
- * storage.
+ * A draft is to the room or direct (P2); a direct draft without a recipient is not sent until the person picks one or
+ * chooses the room. Nothing here is written to browser storage.
  */
 import type { Limits } from "@ponygirls/blabber-api/blabber/api/Limits.js";
 import type { Message } from "@ponygirls/blabber-api/blabber/api/Message.js";
@@ -28,6 +34,7 @@ import { MarkReadRequest } from "@ponygirls/blabber-api/blabber/api/MarkReadRequ
 import { SayRequest } from "@ponygirls/blabber-api/blabber/api/SayRequest.js";
 import { Aborted, ApiFailure, FAILURE_CODE, FAILURE_REASON, InvalidResponse, NetworkFailure } from "./api.ts";
 import type { RequestOf, ResultOf } from "./wire.ts";
+import type { Clock } from "./workspace.ts";
 import { bodyBytes, ownerOf, personHandle } from "./words.ts";
 
 /** The routes of the person's mutations. */
@@ -53,12 +60,17 @@ export interface ReplyLink { readonly seq: number; readonly sender: string; read
  * started (`nobody`: none was left to preset), or that the reply link was removed. */
 export type DraftNote =
   | { readonly kind: "left"; readonly left: readonly string[]; readonly nobody: boolean; readonly parties: readonly string[] }
-  | { readonly kind: "unlinked"; readonly seq: number }
-  /** Messages sending or not confirmed were dropped by a reduction of authority (never sent again). */
-  | { readonly kind: "dropped" };
+  | { readonly kind: "unlinked"; readonly seq: number };
 
-export interface Draft { readonly text: string; readonly to: readonly string[]; readonly reply: ReplyLink | null; readonly note: DraftNote | null }
-export const EMPTY_DRAFT: Draft = Object.freeze({ text: "", to: Object.freeze([]) as readonly string[], reply: null, note: null });
+/** `direct`: the draft is a direct message (P2), also while it has no recipient; to the room only when the person chose
+ * the room (the default, a reply to a room message, "Choose the room"). */
+export interface Draft { readonly text: string; readonly direct: boolean; readonly to: readonly string[]; readonly reply: ReplyLink | null; readonly note: DraftNote | null }
+export const EMPTY_DRAFT: Draft = Object.freeze({ text: "", direct: false, to: Object.freeze([]) as readonly string[], reply: null, note: null });
+
+/** The composer as it is the same: what a send's text, audience and reply link would be. */
+function sameDraft(a: Draft, b: Draft): boolean {
+  return a.text === b.text && a.direct === b.direct && a.reply === b.reply && a.to.length === b.to.length && a.to.every((handle, index) => handle === b.to[index]);
+}
 
 /** One act of sending, as the person pressed Send. */
 export interface FrozenSend {
@@ -79,6 +91,7 @@ export type Refusal =
   | { readonly kind: "reply-audience"; readonly message: string }
   | { readonly kind: "room-archived"; readonly message: string }
   | { readonly kind: "room-full"; readonly message: string }
+  | { readonly kind: "sequence-exhausted"; readonly message: string }
   | { readonly kind: "generic"; readonly code: string; readonly message: string };
 
 export function classify(error: ApiFailure, now: number): Refusal {
@@ -90,6 +103,7 @@ export function classify(error: ApiFailure, now: number): Refusal {
       if (error.reason === FAILURE_REASON.duplicateBody) return { kind: "duplicate-body" };
       if (error.reason === FAILURE_REASON.roomArchived) return { kind: "room-archived", message: error.message };
       if (error.reason === FAILURE_REASON.roomFull) return { kind: "room-full", message: error.message };
+      if (error.reason === FAILURE_REASON.sequenceExhausted) return { kind: "sequence-exhausted", message: error.message };
       break;
     case FAILURE_CODE.invalid:
       if (error.reason === FAILURE_REASON.recipientNotActive) return { kind: "recipient-not-active", message: error.message };
@@ -99,16 +113,27 @@ export function classify(error: ApiFailure, now: number): Refusal {
   return { kind: "generic", code: error.code, message: error.message };
 }
 
-/** Why an uncertain send is not confirmed: no answer, or an answer that did not tell (not the contract's, `unavailable`). */
-export type Uncertainty = "no-answer" | "unclear-answer";
+/** R54: the refusals of `say` the server judges after it looked the `requestId` up: those with a reason the contract
+ * defines for `say`. They establish that the request was not stored, whatever an earlier attempt did. */
+function establishesFate(refusal: Refusal): boolean {
+  switch (refusal.kind) {
+    case "duplicate-body": case "room-archived": case "sequence-exhausted": case "recipient-not-active": case "reply-audience": return true;
+    case "rate-limited": case "too-large": case "room-full": case "generic": return false;
+  }
+}
+
+/** Why an act is not confirmed: no answer (or none within the attempt's deadline), an answer that did not tell (not the
+ * contract's, `unavailable`), or a refusal of a retry that does not establish the first attempt's fate (R54). */
+export type Uncertainty = "no-answer" | "unclear-answer" | "refused-retry";
 
 export type OutgoingState =
   | { readonly kind: "sending" }
-  | { readonly kind: "uncertain"; readonly why: Uncertainty }
+  | { readonly kind: "uncertain"; readonly why: Uncertainty; readonly refusal: Refusal | null }
   | { readonly kind: "sent"; readonly result: PostResult }
   | { readonly kind: "refused"; readonly refusal: Refusal };
 
-export interface Outgoing { readonly send: FrozenSend; readonly state: OutgoingState; readonly epoch: number }
+/** `attempts`: how many attempts were sent; `cleared`: the composer as that send left it (U16-09). */
+export interface Outgoing { readonly send: FrozenSend; readonly state: OutgoingState; readonly attempts: number; readonly cleared: Draft }
 
 /** The person's part in one room. `refusal`: the refusal of the last send that came back to the composer, with the
  * body it was about (its words name sizes and recipients). */
@@ -119,14 +144,10 @@ export interface RoomParticipation {
 }
 export const EMPTY_ROOM: RoomParticipation = Object.freeze({ draft: EMPTY_DRAFT, outgoing: Object.freeze([]) as readonly Outgoing[], refusal: null });
 
-export interface ParticipationSnapshot {
-  /** Changes at every new mutation epoch: dialogs and forms of mutations belong to one. */
-  readonly epoch: number;
-  readonly rooms: ReadonlyMap<string, RoomParticipation>;
-}
+export interface ParticipationSnapshot { readonly rooms: ReadonlyMap<string, RoomParticipation> }
 
-/** The outcome of a join or a leave, for the dialog or form that asked: `aborted` when its epoch ended first (nothing of
- * its answer applies); `failed`: no answer, or one that is not the contract's. */
+/** The outcome of a join or a leave, for the dialog or form that asked: `aborted` when its actor or its room ended first
+ * (nothing of its answer applies); `failed`: no answer, or one that is not the contract's. */
 export type MutationOutcome =
   | { readonly kind: "done" }
   | { readonly kind: "refused"; readonly refusal: Refusal }
@@ -146,7 +167,7 @@ export function unsendable(draft: Draft, limits: Limits, pacedUntil: number | nu
   const bytes = bodyBytes(draft.text);
   if (bytes > limits.bodyBytes) return { kind: "too-large", bytes };
   if (draft.to.length > limits.recipients) return { kind: "too-many", count: draft.to.length };
-  if (draft.reply !== null && draft.reply.parties !== null && draft.to.length === 0) return { kind: "choose-recipient" };
+  if (draft.direct && draft.to.length === 0) return { kind: "choose-recipient" };
   if (draft.text.trim() === "") return { kind: "empty" };
   return null;
 }
@@ -163,12 +184,12 @@ export function allowedRecipient(handle: string, reply: ReplyLink | null): boole
 export function replyDraft(message: Message, account: string, active: ReadonlySet<string> | null, text: string): Draft {
   const sender = message.sender ?? message.actor;
   const firstLine = message.body.split("\n")[0] ?? "";
-  if (message.to.length === 0) return { text, to: [], reply: { seq: message.seq, sender, firstLine, parties: null }, note: null };
+  if (message.to.length === 0) return { text, direct: false, to: [], reply: { seq: message.seq, sender, firstLine, parties: null }, note: null };
   const takers = [...new Set([sender, ...message.to])].filter((handle) => handle !== personHandle(account));
   const parties = [...new Set([sender, ...message.to].map(ownerOf))];
   const to = active === null ? takers : takers.filter((handle) => active.has(handle));
   const left = takers.filter((handle) => !to.includes(handle));
-  return { text, to, reply: { seq: message.seq, sender, firstLine, parties }, note: left.length === 0 ? null : { kind: "left", left, nobody: to.length === 0, parties } };
+  return { text, direct: true, to, reply: { seq: message.seq, sender, firstLine, parties }, note: left.length === 0 ? null : { kind: "left", left, nobody: to.length === 0, parties } };
 }
 
 export interface ParticipationDeps {
@@ -177,38 +198,46 @@ export interface ParticipationDeps {
   mutate<K extends MutationRoute>(name: K, request: RequestOf<K>, signal: AbortSignal): Promise<ResultOf<K>>;
   /** The server's `Retry-After` deadline of `name`, or `null`. */
   pacedUntil(name: MutationRoute): number | null;
-  now(): number;
+  clock: Clock;
+  /** The deadline of one attempt of a send (P3). */
+  attemptMs: number;
   limits(): Limits;
   account(): string;
   changed(): void;
-  /** A message of `room` was stored, the person joined or left it, the read mark moved: what changed is read again. */
+  /** Whether the read mark of `room` may move now (a visible tab shows the room, the person is joined and did not leave). */
+  mayMark(room: string): boolean;
+  /** A message of `room` was stored or refused, the person joined or left it, the read mark moved: the workspace reads
+   * what changed under the read authority it has now. */
   sent(room: string): void;
   joined(room: string): void;
   left(room: string): void;
   marked(room: string): void;
+  /** An act was refused with `forbidden` (P8): the identity and the rooms are read again. */
+  forbidden(): void;
 }
 
-class MutationEpoch {
-  readonly aborts = new AbortController();
-  readonly serial: number;
-  constructor(serial: number) { this.serial = serial; }
-}
-
-/** The read mark of a room as this page knows it: the highest mark it sent and had confirmed, the highest it wants. */
+/** The read mark of a room as this page knows it: the highest mark confirmed or refused (a refused one is not asked
+ * again on a new display, U16-07), the highest wanted, a request under way. */
 interface Mark { confirmed: number; wanted: number; running: boolean }
 
 export class Participation {
   private readonly deps: ParticipationDeps;
-  private epoch = new MutationEpoch(1);
+  /** The actor's acts: aborted together when the workspace ends. */
+  private readonly actor = new AbortController();
+  /** Per room: its acts, aborted together when the room leaves the page. */
+  private readonly roomAborts = new Map<string, AbortController>();
   private rooms = new Map<string, RoomParticipation>();
   private readonly marks = new Map<string, Mark>();
+  private readonly deadlines = new Map<string, number>();
+  /** P5: the timer that resumes the read marks due during the route's pause, at its deadline. */
+  private resume: number | null = null;
   private cached: ParticipationSnapshot | null = null;
   private ended = false;
 
   constructor(deps: ParticipationDeps) { this.deps = deps; }
 
   snapshot(): ParticipationSnapshot {
-    if (this.cached === null) this.cached = { epoch: this.epoch.serial, rooms: new Map(this.rooms) };
+    if (this.cached === null) this.cached = { rooms: new Map(this.rooms) };
     return this.cached;
   }
 
@@ -221,17 +250,23 @@ export class Participation {
 
   // ── The draft ──────────────────────────────────────────────────────────────────────────────────────────────
 
-  setText(room: string, text: string): void { this.edit(room, (draft) => ({ ...draft, text, note: draft.note?.kind === "dropped" ? null : draft.note })); }
+  setText(room: string, text: string): void { this.edit(room, (draft) => ({ ...draft, text })); }
 
   addRecipient(room: string, handle: string): void {
     this.edit(room, (draft) => {
       if (draft.to.includes(handle) || handle === personHandle(this.deps.account()) || !allowedRecipient(handle, draft.reply)) return draft;
       if (draft.to.length >= this.deps.limits().recipients) return draft;
-      return { ...draft, to: [...draft.to, handle] };
+      return { ...draft, direct: true, to: [...draft.to, handle] };
     });
   }
 
-  removeRecipient(room: string, handle: string): void { this.edit(room, (draft) => ({ ...draft, to: draft.to.filter((entry) => entry !== handle) })); }
+  /** A direct draft stays direct when its last recipient goes (P2). */
+  removeRecipient(room: string, handle: string): void { this.edit(room, (draft) => draft.to.includes(handle) ? { ...draft, to: draft.to.filter((entry) => entry !== handle) } : draft); }
+
+  /** The person chooses the room explicitly for a direct draft without recipients (not for a reply limited by R14). */
+  chooseRoom(room: string): void {
+    this.edit(room, (draft) => !draft.direct || draft.to.length > 0 || (draft.reply !== null && draft.reply.parties !== null) ? draft : { ...draft, direct: false });
+  }
 
   /** Starts a reply to `message` (its draft text is kept). */
   reply(room: string, message: Message, active: ReadonlySet<string> | null): void {
@@ -243,7 +278,7 @@ export class Participation {
     this.edit(room, (draft) => draft.reply === null ? draft : { ...draft, reply: null, note: { kind: "unlinked", seq: draft.reply.seq } });
   }
 
-  /** Escape or the reply bar's close: the reference goes, nothing else. */
+  /** Escape or the reply bar's close: the reference goes, nothing else (a direct reply stays direct, P2). */
   cancelReply(room: string): void { this.edit(room, (draft) => draft.reply === null ? draft : { ...draft, reply: null, note: null }); }
 
   private edit(room: string, change: (draft: Draft) => Draft): void {
@@ -261,24 +296,25 @@ export class Participation {
     if (this.ended) return false;
     const current = this.room(room);
     const draft = current.draft;
-    if (unsendable(draft, this.deps.limits(), this.deps.pacedUntil("say"), this.deps.now()) !== null) return false;
+    if (unsendable(draft, this.deps.limits(), this.deps.pacedUntil("say"), this.deps.clock.now()) !== null) return false;
     const send: FrozenSend = Object.freeze({ requestId: mintRequestId(), room, to: Object.freeze([...draft.to]), body: draft.text, reply: draft.reply });
-    const entry: Outgoing = { send, state: { kind: "sending" }, epoch: this.epoch.serial };
-    this.put(room, { draft: { text: "", to: draft.to, reply: null, note: null }, outgoing: [...current.outgoing, entry], refusal: null });
-    this.dispatch(send);
+    const cleared: Draft = { text: "", direct: draft.direct, to: draft.to, reply: null, note: null };
+    this.put(room, { draft: cleared, outgoing: [...current.outgoing, { send, state: { kind: "sending" }, attempts: 1, cleared }], refusal: null });
+    this.dispatch(send, 1);
     return true;
   }
 
   /** Retry of a message that is not confirmed: the same frozen request again. Nothing while the server's `Retry-After`
-   * runs (the view shows the wait); never a message of another epoch (those are gone). */
+   * runs (the view shows the wait). */
   retry(room: string, requestId: string): void {
     if (this.ended) return;
-    const entry = this.room(room).outgoing.find((candidate) => candidate.send.requestId === requestId);
-    if (entry === undefined || entry.state.kind !== "uncertain" || entry.epoch !== this.epoch.serial) return;
+    const entry = this.find(room, requestId);
+    if (entry === undefined || entry.state.kind !== "uncertain") return;
     const paced = this.deps.pacedUntil("say");
-    if (paced !== null && this.deps.now() < paced) return;
-    this.settle(entry.send, { kind: "sending" });
-    this.dispatch(entry.send);
+    if (paced !== null && this.deps.clock.now() < paced) return;
+    const attempt = entry.attempts + 1;
+    this.update(entry.send, (current) => ({ ...current, state: { kind: "sending" }, attempts: attempt }));
+    this.dispatch(entry.send, attempt);
   }
 
   /** A refused message that stayed in the timeline is put away. */
@@ -288,65 +324,94 @@ export class Participation {
     this.put(room, { ...current, outgoing: current.outgoing.filter((entry) => entry.send.requestId !== requestId) });
   }
 
-  private dispatch(send: FrozenSend): void {
-    const epoch = this.epoch;
+  private find(room: string, requestId: string): Outgoing | undefined { return this.room(room).outgoing.find((entry) => entry.send.requestId === requestId); }
+  private entryOf(send: FrozenSend): Outgoing | undefined { return this.room(send.room).outgoing.find((entry) => entry.send === send); }
+
+  private dispatch(send: FrozenSend, attempt: number): void {
+    const signal = this.signal(send.room);
     const request = new SayRequest(send.room, [...send.to], send.body, send.reply === null ? undefined : send.reply.seq, send.requestId);
-    void this.deps.mutate("say", request, epoch.aborts.signal).then(
-      (result) => { if (this.holds(epoch)) { this.settle(send, { kind: "sent", result }); this.deps.sent(send.room); } },
-      (error: unknown) => { if (this.holds(epoch)) this.failedSend(send, error); },
+    const key = `${send.requestId}:${attempt}`;
+    this.deadlines.set(key, this.deps.clock.setTimeout(() => {
+      this.deadlines.delete(key);
+      const entry = this.entryOf(send);
+      if (entry !== undefined && entry.state.kind === "sending" && entry.attempts === attempt) this.settle(send, { kind: "uncertain", why: "no-answer", refusal: null });
+    }, this.deps.attemptMs));
+    const done = () => { const timer = this.deadlines.get(key); if (timer !== undefined) this.deps.clock.clearTimeout(timer); this.deadlines.delete(key); };
+    void this.deps.mutate("say", request, signal).then(
+      (result) => { done(); if (this.current(signal, send)) this.succeeded(send, result); },
+      (error: unknown) => { done(); if (this.current(signal, send)) this.failedSend(send, attempt, error); },
     );
   }
 
-  private failedSend(send: FrozenSend, error: unknown): void {
-    if (error instanceof Aborted) return;
-    if (error instanceof ApiFailure && error.code !== FAILURE_CODE.unavailable) {
-      const refusal = classify(error, this.deps.now());
-      const current = this.room(send.room);
-      if (current.draft.text === "") {
-        // Back to the composer as it was sent; the person changes it and sends it as a new message.
-        this.put(send.room, {
-          draft: { text: send.body, to: send.to, reply: send.reply, note: null },
-          outgoing: current.outgoing.filter((entry) => entry.send !== send),
-          refusal: { refusal, send },
-        });
-      } else this.settle(send, { kind: "refused", refusal });
-      // What the refusal is about (an archive, a recipient that left) shows on the next read.
-      this.deps.sent(send.room);
-      return;
-    }
-    if (error instanceof ApiFailure || error instanceof NetworkFailure) {
-      this.settle(send, { kind: "uncertain", why: error instanceof ApiFailure || error instanceof InvalidResponse ? "unclear-answer" : "no-answer" });
-      return;
-    }
-    throw error;
+  /** A success of any attempt settles the act as stored. */
+  private succeeded(send: FrozenSend, result: PostResult): void {
+    const entry = this.entryOf(send);
+    if (entry === undefined || entry.state.kind === "sent") return;
+    this.settle(send, { kind: "sent", result });
+    this.deps.sent(send.room);
   }
 
-  private settle(send: FrozenSend, state: OutgoingState): void {
+  private failedSend(send: FrozenSend, attempt: number, error: unknown): void {
+    if (error instanceof Aborted) return;
+    if (!(error instanceof ApiFailure || error instanceof NetworkFailure)) throw error;
+    const entry = this.entryOf(send);
+    // An answer of an earlier attempt than the latest settles nothing but a success; a settled act takes nothing more.
+    if (entry === undefined || entry.attempts !== attempt || entry.state.kind === "sent" || entry.state.kind === "refused") return;
+    if (error instanceof NetworkFailure || error.code === FAILURE_CODE.unavailable) {
+      this.settle(send, { kind: "uncertain", why: error instanceof ApiFailure || error instanceof InvalidResponse ? "unclear-answer" : "no-answer", refusal: null });
+      return;
+    }
+    const refusal = classify(error, this.deps.clock.now());
+    if (error.code === FAILURE_CODE.forbidden) this.deps.forbidden();
+    if (attempt > 1 && !establishesFate(refusal)) {
+      // R54: refused before the lookup, or by a refusal that does not tell: the first attempt may be stored.
+      this.settle(send, { kind: "uncertain", why: "refused-retry", refusal });
+      return;
+    }
     const current = this.room(send.room);
-    this.put(send.room, { ...current, outgoing: current.outgoing.map((entry) => entry.send === send ? { ...entry, state } : entry) });
+    if (sameDraft(current.draft, entry.cleared)) {
+      // Back to the composer as it was sent; the person changes it and sends it as a new message.
+      this.put(send.room, {
+        draft: { text: send.body, direct: send.to.length > 0 || entry.cleared.direct, to: send.to, reply: send.reply, note: null },
+        outgoing: current.outgoing.filter((candidate) => candidate.send !== send),
+        refusal: { refusal, send },
+      });
+    } else this.settle(send, { kind: "refused", refusal });
+    // What the refusal is about (an archive, a recipient that left) shows on the next read.
+    this.deps.sent(send.room);
+  }
+
+  private settle(send: FrozenSend, state: OutgoingState): void { this.update(send, (entry) => ({ ...entry, state })); }
+
+  private update(send: FrozenSend, change: (entry: Outgoing) => Outgoing): void {
+    const current = this.room(send.room);
+    this.put(send.room, { ...current, outgoing: current.outgoing.map((entry) => entry.send === send ? change(entry) : entry) });
   }
 
   // ── Join and leave ─────────────────────────────────────────────────────────────────────────────────────────
 
   join(room: string, about: string, topic: string | null): Promise<MutationOutcome> {
-    return this.once("join", new JoinRequest(room, about, topic ?? undefined), () => this.deps.joined(room));
+    return this.once(room, "join", new JoinRequest(room, about, topic ?? undefined), () => this.deps.joined(room));
   }
 
   leave(room: string): Promise<MutationOutcome> {
-    return this.once("leave", new LeaveRequest(room), () => { this.marks.delete(room); this.deps.left(room); });
+    return this.once(room, "leave", new LeaveRequest(room), () => { this.stopMark(room); this.deps.left(room); });
   }
 
-  private async once<K extends "join" | "leave">(name: K, request: RequestOf<K>, done: () => void): Promise<MutationOutcome> {
+  private async once<K extends "join" | "leave">(room: string, name: K, request: RequestOf<K>, done: () => void): Promise<MutationOutcome> {
     if (this.ended) return { kind: "aborted" };
-    const epoch = this.epoch;
+    const signal = this.signal(room);
     try {
-      await this.deps.mutate(name, request, epoch.aborts.signal);
-      if (!this.holds(epoch)) return { kind: "aborted" };
+      await this.deps.mutate(name, request, signal);
+      if (!this.live(signal)) return { kind: "aborted" };
       done();
       return { kind: "done" };
     } catch (error) {
-      if (error instanceof Aborted || !this.holds(epoch)) return { kind: "aborted" };
-      if (error instanceof ApiFailure) return { kind: "refused", refusal: classify(error, this.deps.now()) };
+      if (error instanceof Aborted || !this.live(signal)) return { kind: "aborted" };
+      if (error instanceof ApiFailure) {
+        if (error.code === FAILURE_CODE.forbidden) this.deps.forbidden();
+        return { kind: "refused", refusal: classify(error, this.deps.clock.now()) };
+      }
       if (error instanceof NetworkFailure) return { kind: "failed", invalid: error instanceof InvalidResponse };
       throw error;
     }
@@ -354,70 +419,98 @@ export class Participation {
 
   // ── The read mark ──────────────────────────────────────────────────────────────────────────────────────────
 
-  /** A message up to `seq` was displayed at the bottom of a visible tab of a joined room whose mark is `known` (the
-   * room list's): the mark moves forward to it, one request of the room at a time. */
+  /** The messages up to `seq` were displayed (P6) in a visible tab of a joined room whose mark is `known` (the room
+   * list's): the mark moves forward to it, one request of the room at a time. */
   displayed(room: string, seq: number, known: number): void {
     if (this.ended) return;
     const mark = this.marks.get(room) ?? { confirmed: known, wanted: known, running: false };
     mark.confirmed = Math.max(mark.confirmed, known);
-    if (seq <= Math.max(mark.confirmed, mark.wanted)) { this.marks.set(room, mark); return; }
-    mark.wanted = seq;
     this.marks.set(room, mark);
+    if (seq <= Math.max(mark.confirmed, mark.wanted)) return;
+    mark.wanted = seq;
     if (!mark.running) void this.mark(room, mark);
   }
 
+  /** The workspace paced `route` until `at` (the latest deadline, P5): the read marks that become due meanwhile are sent
+   * after it without a newer message. */
+  paced(route: MutationRoute, at: number): void {
+    if (this.ended || route !== "readMark") return;
+    if (this.resume !== null) this.deps.clock.clearTimeout(this.resume);
+    this.resume = this.deps.clock.setTimeout(() => {
+      this.resume = null;
+      for (const [room, mark] of [...this.marks.entries()]) if (!mark.running && mark.wanted > mark.confirmed) void this.mark(room, mark);
+    }, Math.max(0, at - this.deps.clock.now()));
+  }
+
   private async mark(room: string, mark: Mark): Promise<void> {
-    const epoch = this.epoch;
+    const signal = this.signal(room);
     mark.running = true;
     try {
-      while (this.holds(epoch) && this.marks.get(room) === mark && mark.wanted > mark.confirmed) {
+      while (this.live(signal) && this.marks.get(room) === mark && mark.wanted > mark.confirmed && this.deps.mayMark(room)) {
+        // P5: due during the pause, it is sent when the pause ends (`paced`).
         const paced = this.deps.pacedUntil("readMark");
-        if (paced !== null && this.deps.now() < paced) return;
+        if (paced !== null && this.deps.clock.now() < paced) return;
         const wanted = mark.wanted;
-        const result = await this.deps.mutate("readMark", new MarkReadRequest(room, wanted), epoch.aborts.signal);
-        if (!this.holds(epoch) || this.marks.get(room) !== mark) return;
+        const result = await this.deps.mutate("readMark", new MarkReadRequest(room, wanted), signal);
+        if (!this.live(signal) || this.marks.get(room) !== mark) return;
         mark.confirmed = Math.max(mark.confirmed, result.readSeq, wanted);
         this.deps.marked(room);
       }
     } catch (error) {
       if (!(error instanceof Aborted || error instanceof ApiFailure || error instanceof NetworkFailure)) throw error;
-      // Not moved: a later display asks again (a refusal: the person is no longer active there, the list says so).
-      if (this.holds(epoch) && this.marks.get(room) === mark) { mark.wanted = mark.confirmed; if (error instanceof ApiFailure) this.deps.marked(room); }
+      if (this.live(signal) && this.marks.get(room) === mark) {
+        if (error instanceof ApiFailure && error.code === FAILURE_CODE.rateLimited) {
+          // Paced by its own answer: still wanted, sent when the pause ends (`paced`); if the pause ended before this
+          // answer was handled, at once.
+          const paced = this.deps.pacedUntil("readMark");
+          if (paced === null || this.deps.clock.now() >= paced) queueMicrotask(() => { if (!mark.running && this.live(signal)) void this.mark(room, mark); });
+        } else if (error instanceof ApiFailure) {
+          // A refused mark is not asked again for what it covered (a later display of a newer message may ask).
+          mark.confirmed = mark.wanted;
+          if (error.code === FAILURE_CODE.forbidden) this.deps.forbidden();
+          this.deps.marked(room);
+        } else mark.wanted = mark.confirmed;
+      }
     } finally { mark.running = false; }
   }
 
-  // ── The epoch ──────────────────────────────────────────────────────────────────────────────────────────────
+  private stopMark(room: string): void { this.marks.delete(room); }
 
-  /**
-   * A confirmed reduction of authority inside the workspace: every mutation under way is aborted and its answer never
-   * applies; messages sending or not confirmed are dropped, never sent again under the new authority (the composer says
-   * so); confirmed outlooks and drafts stay. Announces nothing: the workspace does, after its own reduction.
-   */
-  reduce(): void {
+  // ── Lifetimes ──────────────────────────────────────────────────────────────────────────────────────────────
+
+  /** The room left the page (its access was lost, P1): its acts are aborted and its drafts and messages dropped. */
+  forget(room: string): void {
     if (this.ended) return;
-    this.epoch.aborts.abort();
-    this.epoch = new MutationEpoch(this.epoch.serial + 1);
-    this.marks.clear();
-    for (const [room, current] of [...this.rooms.entries()]) {
-      const kept = current.outgoing.filter((entry) => entry.state.kind === "sent");
-      if (kept.length === current.outgoing.length) continue;
-      this.rooms.set(room, { ...current, outgoing: kept, draft: { ...current.draft, note: { kind: "dropped" } } });
-    }
-    // The workspace announces the change once its own reduction is complete (nothing in between may render).
-    this.cached = null;
+    this.roomAborts.get(room)?.abort();
+    this.roomAborts.delete(room);
+    this.stopMark(room);
+    if (this.rooms.delete(room)) { this.cached = null; this.deps.changed(); }
   }
 
-  /** The workspace ended: everything is dropped at once and every mutation under way aborted. */
+  /** The workspace ended (the actor changed or its credential ended): everything is dropped at once and every act under
+   * way aborted. */
   dispose(): void {
     if (this.ended) return;
     this.ended = true;
-    this.epoch.aborts.abort();
+    this.actor.abort();
+    for (const timer of this.deadlines.values()) this.deps.clock.clearTimeout(timer);
+    if (this.resume !== null) this.deps.clock.clearTimeout(this.resume);
+    this.deadlines.clear();
+    this.roomAborts.clear();
     this.rooms = new Map();
     this.marks.clear();
     this.cached = null;
   }
 
-  private holds(epoch: MutationEpoch): boolean { return !this.ended && epoch === this.epoch; }
+  /** The signal of an act of `room`: the actor's and the room's. */
+  private signal(room: string): AbortSignal {
+    let controller = this.roomAborts.get(room);
+    if (controller === undefined) { controller = new AbortController(); this.roomAborts.set(room, controller); }
+    return AbortSignal.any([this.actor.signal, controller.signal]);
+  }
+  /** An act's answer may still settle it. */
+  private live(signal: AbortSignal): boolean { return !this.ended && !signal.aborted; }
+  private current(signal: AbortSignal, send: FrozenSend): boolean { return this.live(signal) && this.entryOf(send) !== undefined; }
 
   private put(room: string, next: RoomParticipation): void {
     this.rooms.set(room, next);

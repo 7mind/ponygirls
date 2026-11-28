@@ -34,86 +34,14 @@ import { Workspace, WORKSPACE_TIMING, type WorkspaceEnd } from "../src/workspace
 import { BlabberFailure } from "../../contract-suite/src/client.ts";
 import { PRODUCTION_LIMITS } from "../../contract-suite/src/limits.ts";
 import { actorOf } from "../../contract-suite/src/memory/service.ts";
-import { browserFetch, Gate, heedlessFetch, openWorld, RecordingApi, until, type Changes, type Person, type World } from "./support.ts";
+import { browserFetch, Gate, heedlessFetch, openWorld, RecordingApi, until } from "./support.ts";
+import { archive, enter, JOIN, losing, open, outgoing, part, puller, SAY, says, sent, states, stored } from "./participating.ts";
 
 /** A comparison whose failure names what differs, never a message's text. */
 function same(actual: unknown, expected: unknown, what: string): void { assert.ok(isDeepStrictEqual(actual, expected), what); }
 
-const SAY = "/api/v1/say", JOIN = "/api/v1/join";
 const signal = () => new AbortController().signal;
 const MINUTE_MS = 60_000;
-
-interface Opened { workspace: Workspace; ends: WorkspaceEnd[]; changes: Changes; api: Api }
-
-async function open(world: World, person: Person, api: Api = person.api): Promise<Opened> {
-  const identity: Identity = await person.api.call("whoami", null, undefined, signal());
-  const ends: WorkspaceEnd[] = [];
-  const listeners = new Set<() => void>();
-  const workspace = new Workspace(identity, {
-    api, clock: world.page, live: null, timing: WORKSPACE_TIMING, reconnected: () => undefined, identify: () => undefined,
-    ended: (end) => { ends.push(end); for (const listener of [...listeners]) listener(); },
-  });
-  const changes: Changes = { subscribe(listener) { listeners.add(listener); const stop = workspace.subscribe(listener); return () => { listeners.delete(listener); stop(); }; } };
-  return { workspace, ends, changes, api };
-}
-
-/** Opens `room` and waits for its timeline, roster and list entry. */
-async function enter(opened: Opened, room: string): Promise<void> {
-  opened.workspace.openRoom(room, null);
-  await until(opened.changes, () => {
-    const snapshot = opened.workspace.snapshot();
-    return snapshot.room?.timeline.loading === false && snapshot.room.roster.value !== null && (snapshot.rooms.value ?? []).some((entry) => entry.room.id === room);
-  }, "the room, its roster and its list entry");
-}
-
-const part = (opened: Opened, room: string): RoomParticipation | undefined => opened.workspace.snapshot().participation.rooms.get(room);
-const outgoing = (opened: Opened, room: string): readonly Outgoing[] => part(opened, room)?.outgoing ?? [];
-const states = (opened: Opened, room: string): string[] => outgoing(opened, room).map((entry) => entry.state.kind);
-
-/** Every `say` the service received from `account`, in order. */
-function says(world: World, account: string): SayRequest[] {
-  return world.service.log.filter((call) => call.operation === "say" && call.account === account).map((call) => call.request as SayRequest);
-}
-const sent = (request: SayRequest) => ({ room: request.room, to: [...request.to], replyTo: request.replyTo ?? null, requestId: request.requestId });
-
-/** The service's own record of the room, as `account` may read it. */
-async function stored(world: World, account: string, room: string): Promise<Message[]> {
-  const session = world.service.signIn(account, undefined);
-  return (await world.service.personClient(() => session, actorOf(account)).history(new HistoryRequest(room, undefined, undefined, PRODUCTION_LIMITS.historyMaxLimit, false), signal())).messages;
-}
-
-/** An agent session that attaches and pulls (reporting `activity`). */
-async function puller(world: World, account: string, nick: string, room: string, options: { accept?: Accept } = {}) {
-  const client = world.service.sessionClient(world.service.issueToken(account));
-  const sessionKey = `pi:${account}-${nick}`;
-  await client.attach(new AttachRequest(room, sessionKey, new AgentInfo(account, "host-1.example", "pi", `${account}-${nick}`, "model-x", "high"), nick, "", options.accept ?? Accept.Room, undefined), signal());
-  let cursor = 0;
-  return {
-    handle: `${account}/${nick}`,
-    async pull(activity: Activity = Activity.Idle): Promise<Message[]> {
-      const result = await client.pull(new PullRequest(room, sessionKey, cursor, PRODUCTION_LIMITS.pullMaxLimit, 0, activity), signal());
-      cursor = result.next;
-      return result.messages;
-    },
-    async detach(): Promise<void> { await client.detach(new DetachRequest(room, sessionKey, undefined), signal()); },
-  };
-}
-
-/** A browser transport that loses the answer of requests to `path` matching `lose` after the server acted on them (the
- * connection failed after the request left): the page gets no answer; the service has acted. */
-function losing(person: Person, world: World, lose: { path: string; when: () => boolean }): Api {
-  const inner = browserFetch(person.cookie, world.bridge.origin);
-  return new Api(async (input, init) => {
-    const response = await inner(input, init);
-    if (new URL(String(input)).pathname === lose.path && lose.when()) throw new TypeError("the connection was reset");
-    return response;
-  }, world.bridge.origin);
-}
-
-async function archive(world: World, room: string, archived: boolean): Promise<void> {
-  const session = world.service.signIn("operator", undefined);
-  await world.service.personClient(() => session, actorOf("operator")).archive(new ArchiveRequest(room, archived), signal());
-}
 
 test("join creates the room, with a topic; the person's read mark starts at the head after its topic; a room message is pulled by an attached session", async () => {
   const world = await openWorld();
@@ -313,7 +241,7 @@ test("every refusal of say by its code and reason: the message comes back to the
       return part(opened, "refusals")!;
     };
     const words = (current: RoomParticipation, left: string[] = []) => sendRefusalWords(current.refusal!.refusal, current.refusal!.send.body, limits, left, world.page.now());
-    const clear = () => { for (const handle of part(opened, "refusals")!.draft.to) opened.workspace.removeRecipient("refusals", handle); opened.workspace.setDraft("refusals", ""); };
+    const clear = () => { for (const handle of part(opened, "refusals")!.draft.to) opened.workspace.removeRecipient("refusals", handle); opened.workspace.chooseRoom("refusals"); opened.workspace.setDraft("refusals", ""); };
 
     // duplicate-body (conflict): the same text twice within the window.
     await attempt("same words");
@@ -408,42 +336,7 @@ test("a refusal while the composer holds a new draft stays in the timeline as re
   } finally { await world.close(); }
 });
 
-test("the epoch: an obsolete success or refusal of a send, delivered despite the abort after a demotion, is not applied; nothing is sent again", async () => {
-  for (const answer of ["success", "refusal", "no answer"] as const) {
-    const world = await openWorld();
-    try {
-      const operator = world.signIn("operator");
-      await world.join(operator, "epoch");
-      const gate = new Gate();
-      const api = new RecordingApi(heedlessFetch(operator.cookie, world.bridge.origin, gate), world.bridge.origin);
-      const opened = await open(world, operator, api);
-      await enter(opened, "epoch");
-      if (answer === "refusal") world.service.fault = (operation) => operation === "say" ? new BlabberFailure("conflict", "identical message", 409, null, "duplicate-body") : null;
-      if (answer === "no answer") world.service.fault = (operation) => operation === "say" ? new BlabberFailure("unavailable", "outage", 503, 1000, null) : null;
-      gate.holdAnswers(SAY);
-      opened.workspace.setDraft("epoch", "under the old authority");
-      opened.workspace.send("epoch");
-      await gate.arrived(SAY);
-      const call = api.calls.find((candidate) => candidate.name === "say")!;
-      // The demotion, read by the shell's identity read: a confirmed reduction of authority.
-      world.service.changeAccount("operator", "demote");
-      opened.workspace.authorize(await operator.api.call("whoami", null, undefined, signal()));
-      assert.equal(call.signal.aborted, true, `the send was aborted at the reduction (${answer})`);
-      same(outgoing(opened, "epoch").length, 0, `the message sending is dropped at once (${answer})`);
-      same(part(opened, "epoch")!.draft.note, { kind: "dropped" }, "the composer says so");
-      same(part(opened, "epoch")!.draft.text, "", "its text is not put back to be sent as a new message");
-      gate.releaseAnswers(SAY);
-      await call.settled;
-      world.service.fault = () => null;
-      opened.workspace.retrySend("epoch", "any");
-      same(outgoing(opened, "epoch").length, 0, `the obsolete answer applied nothing (${answer})`);
-      same(says(world, "operator").length, 1, `nothing was sent again (${answer})`);
-      opened.workspace.dispose();
-    } finally { await world.close(); }
-  }
-});
-
-test("the epoch: a join answered after a reduction is aborted for its dialog; a send answered after the workspace ended applies nothing", async () => {
+test("the actor ends (P1): a join and a send answered after the workspace ended apply nothing; nothing is sent again", async () => {
   const world = await openWorld();
   try {
     const operator = world.signIn("operator");
@@ -455,12 +348,6 @@ test("the epoch: a join answered after a reduction is aborted for its dialog; a 
     gate.holdAnswers(JOIN);
     const joining = opened.workspace.join("elsewhere", "", null);
     await gate.arrived(JOIN);
-    const epoch = opened.workspace.snapshot().participation.epoch;
-    world.service.changeAccount("operator", "demote");
-    opened.workspace.authorize(await operator.api.call("whoami", null, undefined, signal()));
-    assert.ok(opened.workspace.snapshot().participation.epoch > epoch, "a new mutation epoch: the dialogs of the old one are discarded");
-    gate.releaseAnswers(JOIN);
-    same(await joining, { kind: "aborted" }, "the join's success is not applied for its dialog");
     // The workspace ends (another account) with a send under way: its success applies nothing, nothing is sent again.
     gate.holdAnswers(SAY);
     opened.workspace.setDraft("seen", "last words");
@@ -469,6 +356,8 @@ test("the epoch: a join answered after a reduction is aborted for its dialog; a 
     const call = api.calls.find((candidate) => candidate.name === "say")!;
     opened.workspace.dispose();
     assert.equal(call.signal.aborted, true, "aborted with the workspace");
+    gate.releaseAnswers(JOIN);
+    same(await joining, { kind: "aborted" }, "the join's success is not applied for its dialog");
     same(opened.workspace.snapshot().participation.rooms.size, 0, "drafts and messages gone at once");
     const historyBefore = api.calls.filter((candidate) => candidate.name === "history").length;
     gate.releaseAnswers(SAY);
@@ -613,5 +502,5 @@ test("the words: outlook lines of 6a to 6f, the composer's lines of Q210 and Q21
   same(classify(new ApiFailure(400, "invalid", "m", "room-archived", null), 0).kind, "generic", "a reason under another code is no reason");
   same(classify(new ApiFailure(429, "rate-limited", "m", null, 3000), 10), { kind: "rate-limited", retryAt: 3010 }, "the wait of Retry-After");
   const message = { seq: 9, to: ["alice/human", "bob/x"], sender: "alice/human", actor: "alice", body: "line one\nline two" } as unknown as Message;
-  same(replyDraft(message, "alice", null, "kept"), { text: "kept", to: ["bob/x"], reply: { seq: 9, sender: "alice/human", firstLine: "line one", parties: ["alice", "bob"] }, note: null }, "a reply to the person's own direct message");
+  same(replyDraft(message, "alice", null, "kept"), { text: "kept", direct: true, to: ["bob/x"], reply: { seq: 9, sender: "alice/human", firstLine: "line one", parties: ["alice", "bob"] }, note: null }, "a reply to the person's own direct message");
 });

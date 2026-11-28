@@ -1,5 +1,5 @@
 /**
- * The mutation epoch of `Participation` alone, with a transport of the case's own that answers when the case says so,
+ * The lifetimes of the person's acts (P1) in `Participation` alone, with a transport of the case's own that answers when the case says so,
  * also after the abort (TEST-01's rule: what keeps an obsolete answer out is the page's own check, not the abort). The
  * workspace's cases (participation.test.ts) run the same through the HTTP bridge; here every effect of an applied answer
  * is counted: the reads it asks for, a second request, a change of state.
@@ -14,6 +14,8 @@ import { ApiFailure, NetworkFailure } from "../src/api.ts";
 import { Participation, type MutationRoute, type ParticipationSnapshot } from "../src/participation.ts";
 import type { RequestOf, ResultOf } from "../src/wire.ts";
 import { PRODUCTION_LIMITS } from "../../contract-suite/src/limits.ts";
+import { WORKSPACE_TIMING } from "../src/workspace.ts";
+import { PageClock } from "./support.ts";
 
 function same(actual: unknown, expected: unknown, what: string): void { assert.ok(isDeepStrictEqual(actual, expected), what); }
 
@@ -25,6 +27,7 @@ const LIMITS = new Limits(PRODUCTION_LIMITS.bodyBytes, PRODUCTION_LIMITS.recipie
 interface Held { name: MutationRoute; request: unknown; signal: AbortSignal; answer(result: unknown): Promise<void>; refuse(error: unknown): Promise<void> }
 
 function harness() {
+  const clock = new PageClock(0);
   const held: Held[] = [];
   const effects: string[] = [];
   let changes = 0;
@@ -42,8 +45,8 @@ function harness() {
       });
       return promise;
     },
-    pacedUntil: () => null, now: () => 0, limits: () => LIMITS, account: () => "alice",
-    changed: () => { changes++; },
+    pacedUntil: () => null, clock, attemptMs: WORKSPACE_TIMING.attemptMs, limits: () => LIMITS, account: () => "alice",
+    changed: () => { changes++; }, mayMark: () => true, forbidden: () => effects.push("forbidden"),
     sent: (room) => effects.push(`sent ${room}`), joined: (room) => effects.push(`joined ${room}`),
     left: (room) => effects.push(`left ${room}`), marked: (room) => effects.push(`marked ${room}`),
   });
@@ -52,27 +55,29 @@ function harness() {
 const snapshot = (participation: Participation): ParticipationSnapshot => participation.snapshot();
 const posted = new PostResult(4, "2026-11-26T14:00:00.000Z", [], false);
 
-test("after a reduction an obsolete success, refusal or no answer of a send applies nothing and asks for nothing; Retry cannot send it again", async () => {
+test("after its room left the page an obsolete success, refusal or no answer of a send applies nothing and asks for nothing; Retry cannot send it again", async () => {
   for (const kind of ["success", "refusal", "no answer"] as const) {
     const { participation, held, effects } = harness();
     participation.setText("room", "words");
     assert.equal(participation.send("room"), true);
     const request = held[0]!;
-    participation.reduce();
-    assert.equal(request.signal.aborted, true, `aborted at the reduction (${kind})`);
+    participation.setText("other", "another room's draft");
+    participation.forget("room");
+    assert.equal(request.signal.aborted, true, `aborted with its room (${kind})`);
     const before = snapshot(participation);
-    same(before.rooms.get("room")!.outgoing.length, 0, `dropped at once (${kind})`);
+    same(before.rooms.has("room"), false, `dropped at once (${kind})`);
+    same(before.rooms.get("other")?.draft.text, "another room's draft", `another room's acts stay (${kind})`);
     if (kind === "success") await request.answer(posted);
     else if (kind === "refusal") await request.refuse(new ApiFailure(409, "conflict", "identical", "duplicate-body", null));
     else await request.refuse(new NetworkFailure("the connection was reset"));
     assert.equal(snapshot(participation), before, `no change of state (${kind})`);
     same(effects, [], `no read asked for (${kind})`);
-    same(before.rooms.get("room")!.draft.text, "", `the text is not put back (${kind})`);
+    participation.retry("room", (request.request as { requestId: string }).requestId);
     same(held.length, 1, `nothing sent again (${kind})`);
   }
 });
 
-test("after the end of the workspace an obsolete success applies nothing; join, leave and the read mark of the old epoch neither", async () => {
+test("after the end of the workspace (the actor) obsolete answers of a send, a join, a leave and a read mark apply nothing", async () => {
   const { participation, held, effects } = harness();
   participation.setText("room", "words");
   participation.send("room");
@@ -80,21 +85,16 @@ test("after the end of the workspace an obsolete success applies nothing; join, 
   const leaving = participation.leave("room");
   participation.displayed("room", 9, 0);
   same(held.map((entry) => entry.name), ["say", "join", "leave", "readMark"], "four requests under way");
-  participation.reduce();
+  participation.dispose();
   same(held.map((entry) => entry.signal.aborted), [true, true, true, true], "all aborted");
+  same(snapshot(participation).rooms.size, 0, "everything dropped at once");
+  await held[0]!.answer(posted);
   await held[1]!.answer(undefined);
   await held[2]!.answer(undefined);
   await held[3]!.answer(new MarkReadResult("room", 9));
   same([await joining, await leaving], [{ kind: "aborted" }, { kind: "aborted" }], "the dialogs learn nothing of the obsolete answers");
-  same(effects, [], "no read asked for");
-  participation.setText("room", "after the reduction");
-  participation.send("room");
-  participation.dispose();
-  same(held[4]!.signal.aborted, true, "the end aborts the send under way");
-  same(snapshot(participation).rooms.size, 0, "everything dropped at once");
-  await held[4]!.answer(posted);
   same(snapshot(participation).rooms.size, 0, "the success applied nothing");
-  same(effects, [], "and asked for nothing");
+  same(effects, [], "no read asked for");
 });
 
 test("within one epoch: a confirmed send asks for the reads; Retry of an uncertain one sends the same frozen request", async () => {
@@ -104,7 +104,7 @@ test("within one epoch: a confirmed send asks for the reads; Retry of an uncerta
   participation.send("room");
   await held[0]!.refuse(new NetworkFailure("the connection was reset"));
   const entry = snapshot(participation).rooms.get("room")!.outgoing[0]!;
-  same(entry.state, { kind: "uncertain", why: "no-answer" }, "not confirmed");
+  same(entry.state, { kind: "uncertain", why: "no-answer", refusal: null }, "not confirmed");
   participation.setText("room", "changed meanwhile");
   participation.removeRecipient("room", "bob/agent");
   participation.retry("room", entry.send.requestId);
