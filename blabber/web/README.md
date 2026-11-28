@@ -119,9 +119,13 @@ Unarchive behind their dialogs). Search (U18) is not here.
   with nobody preset, leaves a direct draft without a recipient; Send waits until the person picks an active recipient or
   presses "Choose the room".
 - **Pacing (P5).** One `Retry-After` deadline per route, the latest outstanding one, set by `rate-limited` and
-  `unavailable` alike on every route, reads and acts. Nothing of that route is sent before it, Retry included (it shows
-  the wait); an act asked for meanwhile is refused by the page, a read is sent once at the deadline; a read mark paced by `429` or `503` stays wanted and is sent when the pause ends and its
-  row is still displayed, also after the tab was hidden meanwhile.
+  `unavailable` alike on every route, reads and acts. Nothing of that route is sent before it, Retry included (it
+  shows the wait); an act asked for meanwhile is refused by the page, a read is sent once at the deadline; a read mark
+  paced by `429` or `503` stays wanted and is sent when the pause ends and its row is still displayed, also after the
+  tab was hidden meanwhile. Recorded limits: a read that is already running when another read of the same route sets
+  the pause waits inside its request; a trigger during that wait can give one more read of it after the deadline. The
+  identity read (`whoami`, the shell's) is not paced by `Retry-After` when Retry, the browser's `online` event or a
+  `rooms` frame asks for it; that comes with the next change of `src/shell.ts`.
 - **The read mark (P6, P7)** moves to the highest sequence below which every message the server returned above the mark
   had its row in the viewport of a visible tab of a joined room (the log's `data-displayed-through`); a message hidden by
   "Direct only" was not displayed, so the mark stops before it. A row only the administrator's switch shows (marked "not
