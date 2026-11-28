@@ -55,6 +55,11 @@ export interface WorldProfile {
   othersDirect: OthersDirectPolicy;
   /** The search unit is built in the service. */
   searchBuilt: boolean;
+  /**
+   * The service serves Semantic and Hybrid search (for room and direct messages) through an embedding endpoint with the
+   * scripted vectors of `embedding/scripted.ts`, which the world controls (`ContractWorld.index`). Absent: false.
+   */
+  scriptedEmbedding?: boolean;
   /** The service has the live socket: over `wire` its route, with `browsers` a browser's socket (`ContractBrowser.live`). */
   liveSocket: boolean;
   /** Raw HTTP access to the service (`ContractWorld.wire`). */
@@ -68,7 +73,7 @@ export interface WorldProfile {
 }
 
 /** What a case may require of a profile. */
-export type Capability = "clock" | "pulls" | "settles" | "search" | "wire" | "heads" | "browsers" | "live";
+export type Capability = "clock" | "pulls" | "settles" | "search" | "embedding" | "wire" | "heads" | "browsers" | "live";
 
 function provides(profile: WorldProfile, capability: Capability): boolean {
   switch (capability) {
@@ -76,6 +81,7 @@ function provides(profile: WorldProfile, capability: Capability): boolean {
     case "pulls": return profile.observesPulls;
     case "settles": return profile.observesPulls || profile.settlesLive === true;
     case "search": return profile.searchBuilt;
+    case "embedding": return profile.searchBuilt && profile.scriptedEmbedding === true;
     case "wire": return profile.rawHttp;
     case "heads": return profile.setsHeads;
     case "browsers": return profile.browsers;
@@ -135,6 +141,20 @@ export interface HeadSetter {
   setHead(room: string, head: number): void;
 }
 
+/** A hold of the embedding of every message whose body contains its marker. */
+export interface IndexHold {
+  /** The held messages are embedded from now on, as any other. */
+  release(): void;
+}
+
+/** The world's view of the service's indexing for semantic search, over the scripted vectors. */
+export interface IndexControl {
+  /** Resolves once every message posted before the call and not held is embedded. */
+  settled(): Promise<void>;
+  /** Keeps every message posted from now on whose body contains `marker` unembedded until the hold is released. */
+  hold(marker: string): IndexHold;
+}
+
 export interface ContractWorld {
   token(account: ContractAccount): SessionClient;
   /** A browser with no session. */
@@ -147,6 +167,8 @@ export interface ContractWorld {
   readonly wire: WireAccess | undefined;
   /** Present exactly when the profile sets heads. */
   readonly heads: HeadSetter | undefined;
+  /** Present exactly when the profile declares `scriptedEmbedding`. */
+  readonly index?: IndexControl;
   close(): Promise<void>;
 }
 
@@ -187,6 +209,10 @@ export function wireOf(world: ContractWorld): WireAccess {
 
 export function headsOf(world: ContractWorld): HeadSetter {
   return present(world.heads, "head setting");
+}
+
+export function indexOf(world: ContractWorld): IndexControl {
+  return present(world.index, "scripted embedding");
 }
 
 /** A signal that never aborts. */

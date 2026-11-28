@@ -23,7 +23,7 @@ import { visibilityCases } from "./visibility.ts";
 import { wireCases } from "./wire.ts";
 import { type ContractWorld, scenarios, type WorldProfile } from "./world.ts";
 
-export type { AccountChange, Capability, ContractAccount, ContractBrowser, ContractClock, ContractWorld, HeadSetter, PersonAccount, PullObserver, WireAccess, WorldProfile } from "./world.ts";
+export type { AccountChange, Capability, ContractAccount, ContractBrowser, ContractClock, ContractWorld, HeadSetter, IndexControl, IndexHold, PersonAccount, PullObserver, WireAccess, WorldProfile } from "./world.ts";
 
 /** Registers every case whose capabilities `profile` declares; `open` gives a fresh world consistent with it. */
 export function blabberClientContract(label: string, profile: WorldProfile, open: () => Promise<ContractWorld>): void {
