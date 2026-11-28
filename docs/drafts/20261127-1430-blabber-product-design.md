@@ -1,15 +1,18 @@
 # Blabber: the product step (design, staged plan, decisions)
 
-Status of this revision (revision 2, 2026-11-27): the document brought in line with what was decided and built
-since the first version. The owner answered Q204 to Q217. The contract 0.2.0 was built and compiled, its open
-points were settled by the rulings R1 to R36 of the contract's owner (the orchestrating session), and it was frozen
-with R24 to R30. Units U0, U1, U2, U3, U4, U5, U7, U9, U11 and U1f are built and merged on the branch
-`product/blabber`. The owner confirmed the dashboard's mockup and the Pi status pane
-(Q217); its build brief is committed beside this file as
-`docs/drafts/20261127-1900-blabber-dashboard-build-brief.md`. This revision describes `product/blabber` at commit
-`2c444ad4` and the orchestrator's log up to its entry of 19:18 UTC. Text about work that is not built is the
-specification of that work and carries no tag. Nothing of the product is on `main`: by Q211 it lands in one merge
-at the end.
+Status of this revision (revision 3, 2026-11-28): the document brought in line with what was built and decided
+since revision 2. Since then accounts (U8), search (U13), the live socket in the contract suite (U9b), the status
+pane (U5c), the extension's search action (U5b) and the Home Manager server module (U10, with the fix U10b) were
+built, reviewed and merged on `product/blabber`; the account refactor's stages 1 to 3 landed on `main`; the
+contract's owner (the orchestrating session) issued the rulings R37 to R53 and the rules of the dashboard; the owner
+answered Q219 to Q231, and Q233 and Q234 are open. The dashboard's first part (U15) was built on two branches and
+merged. This revision describes `product/blabber` at commit `ec3a7f92` (which contains `83434bc5`, the last verified
+head before U15, and both U15 branches: the browser side at `beb537a0`, the server side at `7d5ba4c2`) and the
+orchestrator's records up to its block "STATE AT 14:05 UTC" and its plan rulings of 14:28 UTC. Text about work that is not built is the specification of that work and carries no tag.
+Nothing of the product is on `main`: by Q211 it lands in one merge at the end.
+
+Revision 2 (2026-11-27) described `product/blabber` at `2c444ad4`, with the rulings R1 to R36 and the owner's
+answers Q204 to Q217. Its text was replaced where this revision says so ("Changes in revision 3").
 
 First version: a draft for the owner's review, written 2026-11-27 from sources and revised once the same day after
 an independent review. Nothing was built or run for it. It follows the design draft
@@ -22,17 +25,33 @@ branch at commit `13226cf1`; four surveys of this
 repository's precedents (accounts, indexing, dashboard, packaging) written the same day by four agents. The
 surveys read the pilot one commit earlier (`c2a7833e`) and nobody had verified them.
 
-What was read for this revision: the branch `product/blabber` at `2c444ad4` (the model, `blabber/README.md`,
+What was read for revision 2: the branch `product/blabber` at `2c444ad4` (the model, `blabber/README.md`,
 `blabber/contract-suite/README.md`, the extension's README, `nix/hm/blabber.nix`, the migration, `flake.nix`); the
 branch `refactor/account-http` at `58c40b55` (the record of the account HTTP deduplication); the owner's answers,
 the contract rulings and the orchestrator's log, kept in the orchestrator's working directory
 (`.local/blabber-product/` of the main checkout, not tracked); the build brief of the confirmed mockup.
 
+What was read for revision 3: on `product/blabber` at `83434bc5` the model, `blabber/README.md`,
+`blabber/contract-suite/README.md`, the extension's README, the Home Manager modules `nix/hm/agentic-services-*.nix`
+and `nix/hm/blabber.nix` with their checks, `scripts/verify` and the aggregate `verify-blabber` of `flake.nix`; on
+`product/blabber-u15` the README of `blabber/web` and the parts of its sources it names; on `product/blabber-u15p`
+`blabber/README.md` ("The web root") and `nix/tests/blabber-proxy.nix`; after the advisory review of revision 3, on
+`product/blabber` at `ec3a7f92` `blabber/web/README.md`, the cited parts of `src/workspace.ts`, `blabber/server/.../http/Http.scala`,
+`auth/Auth.scala`, `auth/Accounts.scala`, the shared `ponygirls/auth/boundary/Declared.scala`, the aggregates of `flake.nix`
+and the pane's section of the extension's README; in the orchestrator's working directory
+`owner-decisions.md`, `contract-rulings-5.md` to `-7.md`, the builders' reports and the reviews under `units/`, the
+blocks "STATE AT" of `RESUME.md` from 12:06 to 14:05 UTC and the entries of `STATE.md` they cite. Three readers (agents
+of this revision) extracted the facts of the module, the extension and the dashboard with file and line; the
+statements built on them were checked against the files named here where this revision quotes them.
+
 Evidence tags:
 
 - **[repo]** read in this repository, with the path. A path that starts with `pilot:` is on the pilot branch at
-  `13226cf1`; `product:` on `product/blabber` at `2c444ad4`; `refactor:` on `refactor/account-http` at
-  `58c40b55`. Every other path is on `main`; line numbers of such paths are those of `feab9a9b`.
+  `13226cf1`; `product:` on `product/blabber` at `ec3a7f92` (revision 2 read it at `2c444ad4`; this revision first
+  read `83434bc5` and the two U15 branches, merged since; the merge changed `blabber/README.md`, `flake.nix`, the
+  server module and `blabber/web`, which were read again); `refactor:` on
+  `refactor/account-http` at `58c40b55` (the branch is gone since stage 3 landed; its record is on `main`). Every
+  other path is on `main`; line numbers of such paths are those of `feab9a9b`.
 - **[run]** observed: in the pilot's suites or in its run with real Pi sessions, as recorded in section 14 of the
   draft; or, for this revision, in a named run that the orchestrator's log or a README records, with its commit
   and whose run it was: a unit's **builder** (its own run, often the inner loop) or the **orchestrator** (a check
@@ -73,11 +92,59 @@ One independent review returned 15 blockers and 5 advisories. All were applied; 
 | advice-04 | Aliases are usable only where the proxy listens; the proxy listener gets the same sanitised error logging as Haystack's and is what the browser check drives | 11.3 |
 | advice-05 | The design is one commit | — |
 
+## Changes in revision 3
+
+What changed against revision 2, for a reader of revision 2:
+
+- **Decisions.** Q220 (the rerun rule), Q230 and Q231 (the two intermittent tests of other services) and the open
+  Q233 (the web root's window at start) are added, verbatim. Decisions about side work are one line each under
+  "Related work on `main`". The open table of revision 2 (Q219 to Q221) is gone: all three are answered.
+- **Rulings R37 to R53** are stated where they bind: search (R37 to R48) in section 8, accounts and the live
+  socket (R49 to R53) in sections 4, 6 and 7. R48 is marked as a ruling of the contract's owner told to the owner
+  and not confirmed by the owner.
+- **Section 4 describes the accounts as built (U8):** the credentials per route as a table, how an account event
+  reaches the live hub, the 429 and 503 answers, the configuration members, what Blabber inherits from the shared
+  module, and the two limits of the shared library for the indexing preference (new 4.11). Statements of revision 2
+  that U8 was still to build are removed.
+- **Section 8 describes search as built (U13):** labels and principals, the exact scan, the two admissions of the
+  endpoint, the preference in the library's account-controlled form, the checks of limits at start, R44 as amended
+  and R48 with its two exceptions (new 8.8). "Not built yet" and "pinned by the search unit (R7)" are removed.
+- **Section 9 states the dashboard's rules as numbered rules (new 9.13 to 9.20):** the single authority epoch,
+  frames as hints, limits and refusals, the administrator's view held apart, no body trusted before its shape is
+  checked (carried finding C1), the web root as a snapshot loaded at start with its residual (Q233), the test rules,
+  and the accepted differences from the confirmed mockup. The sentence "nothing of the dashboard is built yet" is
+  replaced by the state of U15.
+- **Section 7.1:** the web root is served by the server from a snapshot, and the module's listener passes `/` to
+  it; revision 2 said that the proxy serves the files itself.
+- **Section 10** describes the search action and the status pane as built, and the two known gaps (no "blocked on
+  user"; results of `read` and `who` not withheld after a membership change).
+- **Section 11** describes the Home Manager server module as built (options, units, credentials, the operator's
+  hash derived once, the listener, `webRoot`, the cutover), lists the checks that exist with their membership in
+  `scripts/verify blabber`, the three on-demand checks, the rerun rule and the landing script.
+- **Section 13** gives the state of every unit with its commit, and for each unit not done its goal, what it owns,
+  what it depends on and an exit check that follows what was decided: U15's three deviations from revision 2's exit
+  check, C1 as U16's first task, the Chromium cases of taking back the administrator's view in U17's exit check, U18
+  against R37 to R48, the integration unit and the final verification. The diagram is redrawn.
+- **Sections 12 and 14** state as properties what the reviews of U8, U10, U13 and U15 found and had fixed, the
+  stated residuals, and the open points (Q233; Haystack's two observations; the 31 shared contract cases that do
+  not run against the real server).
+- **Appendix A** is the model as it is on `product/blabber` at `ec3a7f92` (byte-identical to `83434bc5`).
+
+Corrected after the advisory review of revision 3 (nine findings, five advisories, all accepted by the orchestrator)
+and its plan rulings of 14:28 UTC on 2026-11-28: one authority rule in section 9 with the timeline as built; the live
+resynchronisation as built (7.2, 9.5, 9.14); the separate boundaries of the domain, account, discovery, page and proxy
+routes, the live upgrade's order and the reload failure (4.3, 4.6, 6.3, 7.1, 7.2); the privacy statements (8.2, 8.8,
+9.9, 11.3); Blabber's digest reader established (4.9); the pane's kept differences and counts (10.2, 10.3); the
+membership of the checks in the aggregates (11.6) and one statement of the rerun rule; U15 merged; the plan's units:
+U12 redefined, U12a folded into U19, U14 gating an embedding endpoint instead of the landing, C3 as a task of its own,
+U16, C3, U17 and U18 strictly in sequence, U19's gaps as scenarios; Q234 added.
+
 ## Decisions of the owner
 
 The answers as given in the decision inbox, verbatim, spelling as written (the orchestrator's file
 `owner-decisions.md`). Each answer applies only to its question. Q212, Q214 and Q215 concern the checks and the
-account code of the other services; they are listed because they were decided during this step.
+account code of the other services; they are listed because they were decided during this step. Decisions after
+Q217 that concern only side work are one line each under "Related work on `main`" below.
 
 | Id | Question | Answer (verbatim) | What follows |
 |---|---|---|---|
@@ -91,9 +158,9 @@ account code of the other services; they are listed because they were decided du
 | Q211 | Land the server in `main` early (switched off by default), or everything in one merge at the end? | One merge at the end; `main` is merged into the product branch regularly meanwhile | No first landing (section 13.5). |
 | Q212 | About 20 "must not" assertions in the Nix checks of Haystack, Manure and Chronicle cannot fail. Fix them now, as a change of its own? | Fix them now on a branch of its own, run `scripts/verify all`, report what turns red, and merge only if everything passes | Done: 22 assertions in 8 files corrected, `scripts/verify all` passed, merged into `main` as `64b64d07` **[run]** (the orchestrator's verification of record on `64b64d07`). |
 | Q213 | Does a message you write in the dashboard count as "your next prompt" for a session's safety limits? | For the budget only: it restores the wake budget, but a session you aborted or that restarted uncleanly still waits for a prompt in its terminal, and the dashboard tells you so | Sections 5.2 and 10.1; the contract carries the states (rulings R24, R25). |
-| Q214 | The comparison of Haystack, Manure and Chronicle found behaviour that looks like defects. Which of them should be fixed, after the move to shared code? | Fix the three security-relevant ones (1 to 3), each as its own change with a failing test first; record the minor ones | Three fixes after the refactor's stages (section 4.9); not started. The minor ones are recorded in `refactor:docs/drafts/20261127-1800-account-http-deduplication.md`. |
-| Q215 | Four more assertions cannot fail, for a different reason than the ones just fixed. Fix them the same way? | Fix all four now, as before: a branch of its own, `scripts/verify all` and the on-demand VM check, report what turns red, merge only if everything passes | Built; `scripts/verify all` passed; the on-demand VM check did not boot in the builder's run on `85a968e1` under load, then passed in the orchestrator's verification of record on the rebased tree `4a8485bc` **[run]** (section 14). Not landed: held for Q220. |
-| Q216 | Account-code deduplication and its three fixes: land each stage on `main` when it is verified, or hold all of it until Blabber's final merge? | Land each stage and each fix on `main` when it is verified and reviewed; I am told at each landing | The refactor reaches the product branch through `main` (section 13.5). Stages 1 and 2 are verified; their landings wait for Q220. |
+| Q214 | The comparison of Haystack, Manure and Chronicle found behaviour that looks like defects. Which of them should be fixed, after the move to shared code? | Fix the three security-relevant ones (1 to 3), each as its own change with a failing test first; record the minor ones | Three fixes after the refactor's stages (section 4.9); not started at 14:05 UTC on 2026-11-28. The minor ones are recorded in `docs/drafts/20261127-1800-account-http-deduplication.md`. |
+| Q215 | Four more assertions cannot fail, for a different reason than the ones just fixed. Fix them the same way? | Fix all four now, as before: a branch of its own, `scripts/verify all` and the on-demand VM check, report what turns red, merge only if everything passes | Built; the on-demand VM check did not boot in the builder's run on `85a968e1` under load, then passed in the orchestrator's verification of record on the rebased tree `4a8485bc` **[run]** (section 14). Landed on `main` at 20:54 UTC on 2026-11-27 (`738318ca`) by the orchestrator's landing script. |
+| Q216 | Account-code deduplication and its three fixes: land each stage on `main` when it is verified, or hold all of it until Blabber's final merge? | Land each stage and each fix on `main` when it is verified and reviewed; I am told at each landing | The refactor reaches the product branch through `main` (section 13.5). Stages 1 and 2 landed at 19:33 UTC on 2026-11-27 (`17988993`, `40ef1386`), stage 3 at 22:16 UTC (`3a73d7c5`), each after `scripts/verify all` on the landed tree **[run]** (the orchestrator's landing runs). Stage 4 (Manure) was started at 14:05 UTC on 2026-11-28. |
 | Q217 | Do you confirm the dashboard mockup and the Pi status pane as shown? | Confirmed as shown, with the recommended variant of each choice | The recommended variant of each of the 17 choices is the product; the contract was frozen after it (rulings R24 to R30; sections 6.2, 9). |
 
 How two answers were applied where their wording left room, as stated to the owner at the time:
@@ -105,14 +172,44 @@ How two answers were applied where their wording left room, as stated to the own
   budget; a message to the whole room restores nothing; no chat message lifts a hold. The owner confirmed the
   mockup that draws this (Q217).
 
-Open at the time of this revision (questions and options verbatim from `owner-decisions.md`, "Open questions,
-verbatim"; unanswered at 19:20 UTC):
+Decided after revision 2 and binding on the product or its verification (answers verbatim, from
+`owner-decisions.md`, "Answers of 2026-11-27, 19:30 to 19:33 UTC (verbatim)"):
+
+| Id | Question | Answer (verbatim) | What it means here |
+|---|---|---|---|
+| Q220 | "Verification on an overloaded machine: tests that measure real time have failed twice. May I run once more on a quieter machine and land if that passes, as a standing rule?" | Yes, as a standing rule: one new run when the machine is quieter, both runs reported, land if it passes; if the same test fails again, stop and investigate | The rerun rule of section 11.9: one rerun on a quieter machine under Q220 for a failure attributable to load, both runs reported, never for an assertion that failed for a reason; a second failure of the same test stops the work for an investigation. |
+| Q230 | (the product verification failed in two tests of other services) | Both: rerun once now, and investigate the two tests in parallel (reproduce each in a loop, find the cause, report; no code change without asking) | `product/blabber` at `25b2e889` (accounts merged) failed `scripts/verify all` in a test of Haystack and one of Chronicle; the one rerun passed **[run]** (the orchestrator's runs, 01:50 and 07:36 UTC on 2026-11-28); both failures were found to be defects of the tests (section 14, item 13). |
+| Q231 | (the two intermittent tests) | Fix both tests: Haystack waits for the reload through a marker; Chronicle asserts at most workers + 1 checks per socket | Corrected in the tests only, landed on `main` as `f9de7316` at 10:38 UTC on 2026-11-28 after `scripts/verify all` **[run]** (the orchestrator's landing run); merged into `product/blabber` with `38485c81`. |
+
+Open at the time of this revision (Q233 filed 13:35 UTC, Q234 filed 14:25 UTC on 2026-11-28, both unanswered;
+questions and options from `owner-decisions.md`):
 
 | Id | Question (verbatim) | Options as filed | Bearing on this step |
 |---|---|---|---|
-| Q219 | "Repository checks: thirteen more assertions, outside the four files, can pass when the command they test fails. Fix them too?" | fix the five where a failing command is ignored and leave the eight; fix all thirteen; fix none | None: not about Blabber. |
-| Q220 | "Verification on an overloaded machine: tests that measure real time have failed twice. May I run once more on a quieter machine and land if that passes, as a standing rule?" | yes, as a standing rule (one new run when the machine is quieter, both runs reported, land if it passes; if the same test fails again, stop and investigate); no (a failed verification blocks that landing until the owner has looked at it); yes, and also make those two tests independent of machine load, as work of its own | Until it is answered, nothing lands on `main` from a tree with a failed run, and the orchestrator holds the three landings that queued behind that rule: the refactor's stages 1 and 2 and the Q215 fix. That holds the path to accounts in Blabber (section 13.5). |
-| Q221 | "Sandbox launcher (`yolo`): a review found six weaknesses in how it passes service tokens into the sandbox. They exist today for Haystack's and Manure's tokens. Fix them?" | fix 1 to 5 now on a branch of its own, each reproduced first, and write up 6 for a macOS machine; reproduce all six and report, change nothing yet; record them as a GitHub issue; leave it to the owner | Not about Blabber's own code; Blabber's client module registers its token file with that launcher (section 11.4). |
+| Q233 | "Blabber's server reads its dashboard files at start with a small window in which someone who can write into that directory could make it read a file from outside it. Accept this with a documented precondition, enforce the precondition, or bring Manure's file-access bridge to Blabber?" | accept (README precondition; the packaged root is immutable); enforce at start (ownership and mode of every directory from / down, sshd-style); close it properly (Manure's bridge into a shared module, linked into Blabber's native executable). Meanwhile option 1 is being built; options 2 and 3 can be added later. | Option 1 is built (rule 9.18). Not blocking: options 2 and 3 can be added later. |
+| Q234 | "Dashboard: the administrator's switch for other accounts' direct messages is drawn only in rooms the administrator has never joined. Keep it that way, or also offer it in rooms where the administrator is a member?" | as drawn; also in member rooms through the room's menu, with a mockup view confirmed first (recommended); also in member rooms with the placement left to the orchestrator. Until answered: as drawn. | The confirmed mockup's choice 12 (views 4b, 4c) draws the switch only in the banner of a room the administrator is not a member of. U17 builds it as drawn until Q234 is answered (section 13.3). |
+
+Open: Q233, the web root's window at start (rule 9.18); option 1 is built.
+Open: Q234, the placement of the administrator's switch; until answered, as drawn (section 13.3, U17).
+
+Told to the owner by the orchestrator and not confirmed by the owner (from `RESUME.md`, 20:3x UTC on 2026-11-27):
+that "indexing off" pauses and keeps index data. This is ruling R48 of the contract's owner (section 8.8); this
+document calls it a ruling of the contract's owner (the orchestrator), not a decision of the owner.
+
+**Related work on `main`** (decided during this step, not part of Blabber; one line each):
+
+- Q212: 22 assertions that could not fail, corrected; landed as `64b64d07`.
+- Q215: four more such assertions; landed as `738318ca` (20:54 UTC, 2026-11-27).
+- Q219 ("Fix all thirteen"): thirteen further assertions; landed as `a0973b81` (21:44 UTC, 2026-11-27).
+- Q221 ("Fix 1 to 5 now on a branch of its own, each reproduced first; write up 6 for a macOS machine"): the
+  sandbox launcher's token channels; landed as `f4388971` (23:40 UTC, 2026-11-27).
+- Q224 and Q226: the clipboard proxy tests end only the helpers they started, by process id; landed as `b428c21c`
+  and `408246cd`.
+- Q227 ("Leave both as they are"): a partial token in one transcript; nothing redacted or rotated; closed.
+- Q228 ("Add all five to the write-up; change nothing"): `docs/drafts/20261127-1954-yolo-darwin-token-findings.md`,
+  landed as `0abfde7f`.
+- Q216, the account deduplication's stages: 1 and 2 landed at 19:33 UTC, stage 3 at 22:16 UTC on 2026-11-27; stage
+  4 (Manure) started at 14:05 UTC on 2026-11-28; stage 5 (Chronicle) and the three fixes of Q214 not started.
 
 ## 1. Summary
 
@@ -139,21 +236,26 @@ connector for Claude Code and Codex; multiple server replicas; attachments.
 
 **What it changes outside Blabber.** Small additions to shared code (a fourth service name in a handful of
 lists). The account HTTP code of Haystack, Manure and Chronicle moves into `shared/service-auth` in five stages,
-with three fixes after them (Q204, Q214); stages 1 to 3 are on Blabber's path. The shared retrieval code gained a
-set of principals per query and a purge of deleted sources (Q206; built as U7).
+with three fixes after them (Q204, Q214); stages 1 to 3, which Blabber needs, are on `main`. The shared retrieval
+code gained a set of principals per query and a purge of deleted sources (Q206; built as U7), and a parameter that
+selects an exact semantic scan (U13). The Home Manager stack's credential helper derives a new operator's password
+hash once instead of twice, for Haystack and Manure too (U10b).
 
 **Decisions.** Every decision that the first version asked for is answered; the section "Decisions of the owner"
-above lists them with what follows from each. Three questions are open; none of them changes this design, and
-Q220 holds a landing on the path to accounts (section 13.5). The product speaks contract version 0.2.0 only
-(section 6.3).
+above lists them with what follows from each. Two questions are open, Q233 and Q234; neither blocks a unit (U17
+builds the switch as drawn until Q234 is answered). The product
+speaks contract version 0.2.0 only (section 6.3).
 
-**State and order of work.** Built and merged on `product/blabber`: the bootstrap, the contract and its client
-suite, the server core, the native package, the extension on the new contract, the shared retrieval changes, the
-live socket, the Home Manager client module and the contract freeze. Running: the status pane, search in the
-server, and stage 3 of the account refactor. Next on the critical path: the refactor's stages land on `main`, `main` is merged into the
-product branch, then accounts in Blabber's server. After them: the server module, the native acceptance, search
-and the dashboard, then one integration run with real browsers and real Pi sessions, the final verification and
-the one merge. Section 13 has the details.
+**State and order of work.** Built, merged and verified on `product/blabber` at `83434bc5` (`scripts/verify all` and
+the three on-demand checks, the orchestrator's runs of 12:12 to 12:46 UTC on 2026-11-28): the bootstrap, the contract
+and its client suite with the live socket, the server core with the live socket, search and accounts, the native
+package, the extension with the status pane and the search action, the shared retrieval changes, and the Home
+Manager client and server modules. Merged since, at `ec3a7f92`: the dashboard's first part (U15). Next, strictly in
+sequence because they change the same files: participation (U16), a small task on the page's own session-changing
+account operations (C3), moderation and the administrator's views (U17), the search view (U18); in parallel the
+contract suite against the native executable (U12); then one integration unit with real browsers and real Pi
+sessions against the packaged executable behind the module's proxy, the final verification and the one merge.
+Section 13 has the details.
 
 ## 2. Scope and non-goals
 
@@ -210,8 +312,8 @@ Additions beyond the list, each small and each needed by something in it:
   in U3 **[repo]** (`product:blabber/README.md`, "Retention and absence").
 - Enforcing the version header that the extension sends and the pilot server ignored. Built in U3 (rulings R10,
   R16) **[repo]** (`product:blabber/README.md`, "API").
-- A table that binds every declared account id to one principal (section 4.3). The table exists in the schema
-  and is not used yet **[repo]** (`product:blabber/migrations/0001-initial.sql`, `declared_ids`).
+- A table that binds every declared account id to one principal (section 4.3). Built in U8 **[repo]**
+  (`product:blabber/README.md`, "Accounts", "A declared id names one principal").
 
 ## 3. What changes relative to the pilot
 
@@ -223,18 +325,18 @@ tests (`wc -l` on `13226cf1`).
 | Contract `blabber/models/current.baboon` (0.1.0) | replace | Became 0.2.0 (appendix A); the 0.1.0 file is removed; the server registers one version (section 6.3). Done in U1, frozen in U1f **[repo]** (`product:blabber/models/current.baboon`). |
 | Generated code `blabber/generated/` | change | Regenerated by `blabber/scripts/generate.sh`; never edited by hand. |
 | Chat semantics: order, idempotent post, visibility, long poll, limits, retention (`application/`, `storage/`, `domain/`) | keep | Extended for people, archive, forward history, read marks (U3). The contract suites on the in-memory store and on PostgreSQL stay the method: `blabber-jvm` passed as a Nix check on `689a6c5c` with 258 cases, 120 of them on PostgreSQL **[run]** (the orchestrator's check). |
-| `auth/Auth.scala` (72 lines: declared users, bearer only, read once at start) | replace | The shared account model (section 4), through the shared module (Q204). Until U8 the pilot's configured tokens are the server's only callers **[repo]** (`product:blabber/README.md`, "Configuration"). |
-| `Principal` with `admin` and `displayName` from the configuration **[repo]** (`pilot:blabber/server/src/main/scala/blabber/domain/Model.scala:52`) | replace | Done in U3: a `Caller` per request (account id and type, display name, credential kind, credential id, the account's administrator flag) from the port `http.Callers`; a caller acts as an administrator only on a browser session **[repo]** (`product:blabber/README.md`, "For the accounts unit"). |
-| `Config.scala` (every member required, no unknown member) | change | Gained `administrators.othersDirect` (U3) and the block `live` (U9) **[repo]** (`product:blabber/docs/config.example.json`). Still to come: the `auth` members of Haystack, `authReloadMs` and `webRoot` (U8), `indexing` and `retrieval` (U13). Stays strict about unknown members. |
-| `http/Http.scala` (128 lines, bearer JSON routes) | change | Gained the routes of people and of the archive (U3) and the live socket (U9). Still to come: cookie authentication and the account routes (U8), search (U13), the static web root (U15). |
+| `auth/Auth.scala` (72 lines: declared users, bearer only, read once at start) | replace | Done in U8: the shared account model (section 4) through the shared module (Q204); `auth/Accounts.scala` is the wiring, `auth/Auth.scala` the configuration, `auth/DeclaredIds.scala` Blabber's rule on declared ids **[repo]** (`product:blabber/README.md`, "Accounts"). |
+| `Principal` with `admin` and `displayName` from the configuration **[repo]** (`pilot:blabber/server/src/main/scala/blabber/domain/Model.scala:52`) | replace | Done in U3: a `Caller` per request (account id and type, display name, credential kind, credential id, the account's administrator flag) from the port `http.Callers`; a caller acts as an administrator only on a browser session **[repo]** (`product:blabber/README.md`, "Accounts", "Administrators"). |
+| `Config.scala` (every member required, no unknown member) | change | Gained `administrators.othersDirect` (U3), the block `live` (U9), `indexing` and `retrieval` (U13), and the `auth` members of Haystack with `reinstatedIds` and `authReloadMs` (U8) **[repo]** (`product:blabber/README.md`, "Configuration"). The required member `webRoot` comes with U15 **[repo]** (`product:blabber/README.md`). Stays strict about unknown members. |
+| `http/Http.scala` (128 lines, bearer JSON routes) | change | Gained the routes of people and of the archive (U3), the live socket (U9), search (U13), cookie authentication and the account routes (U8) **[repo]** (`product:blabber/README.md`, "API"). The static web root comes with U15 (`product:`). |
 | `http/Connections.scala` (notices a closed long poll through a `java.lang.reflect.Proxy` around the listener's sockets) | keep | Works under native image once its two proxies are registered **[run]** (U4's builder: on `71d0d657` with the pilot's server, again on `5c1d497c`), and a WebSocket upgrade passes through it on the JVM (U9) **[repo]** (`product:blabber/README.md`, "Disconnects"). What is still open is in section 14. |
 | `migrations/0001-initial.sql` | replace | Edited in place into the product schema and kept as the only migration: no product database exists that holds the pilot's schema. Installable by a role that owns the database without superuser rights **[repo]** (`product:blabber/README.md`). The product starts on an empty database (Q205). |
-| `scripts/pilot-server.sh` (301 lines) and `scripts/test-pilot-server.sh` (170) | remove | The product is deployed by Home Manager: a provided PostgreSQL, a rendered configuration, setup, migrate and serve units. Still on the branch: the extension's on-demand real-server leg starts its throwaway instance with it **[repo]** (`product:nix/pkg/pi-extensions/ponygirls-blabber/README.md`, "Tests"). Removed in U10. |
+| `scripts/pilot-server.sh` (301 lines) and `scripts/test-pilot-server.sh` (170) | keep, as a test tool | The product is deployed by Home Manager (section 11.3). By a ruling of the orchestrator for U10 the script stays as the throwaway server for tests and trials, under its name, because the real-server legs of the contract suite and of the extension start their instances with it; its header says so **[repo]** (`product:blabber/README.md`, "A throwaway server: `pilot-server.sh`"). |
 | `scripts/test-postgres.sh` | change | Done in U0: the runner binds itself to the owned PostgreSQL fixture, runs as a role without superuser rights, and refuses any other database **[repo]** (`product:blabber/README.md`, "Tests"; section 11.6). |
-| Pi extension `nix/pkg/pi-extensions/ponygirls-blabber` | change | Section 10. Done in U5 and U1f; delivery rules, wake journal, cursor rules and token binding stayed. The status pane is U5c (running). |
+| Pi extension `nix/pkg/pi-extensions/ponygirls-blabber` | change | Section 10. Done in U5 and U1f, the status pane in U5c and the search action in U5b; delivery rules, wake journal, cursor rules and token binding stayed. |
 | Extension tests against the in-memory service | change | Done in U2: the client contract suite and the in-memory service are in `blabber/contract-suite/`, and the extension runs them from there **[repo]** (`product:blabber/contract-suite/README.md`). |
-| `tests/run-real.sh` (starts the pilot script) | keep, on demand | The extension's real-server leg: the shared suite with the extension's client against a throwaway instance, not part of the flake check **[repo]** (extension README, "Tests"). The suite against the packaged executable is the check `blabber-native` in U12. |
-| No dashboard, live socket, account routes, search, package, modules, verify target | add | The native package, the verify target, the client module and the live socket exist; the rest is in sections 4 to 11. |
+| `tests/run-real.sh` (starts the pilot script) | keep, on demand | The extension's real-server leg: the shared suite with the extension's client against a throwaway instance, not part of the flake check **[repo]** (extension README, "Tests"). The contract suite against the packaged executable is the open unit U12 (section 13.3). |
+| No dashboard, live socket, account routes, search, package, modules, verify target | add | All exist on `product/blabber`; of the dashboard its first part (U15). |
 
 **The running pilot instance.** It keeps running from the pilot branch, as the transient service the owner
 starts by hand (Q198), until the owner has deployed the product through Home Manager. Then it is stopped, and its
@@ -272,43 +374,55 @@ the JSON of the account routes. It does not own HTTP, cookies, the Host and Orig
 configuration parsing or transactions **[repo]** (`shared/service-auth/README.md:3-13`). Haystack writes that
 part itself: `auth/Auth.scala` (236 lines), `auth/AccountService.scala` (172) and the account half of
 `http/Http.scala` (about 160 of 469) **[repo]**. Blabber needs the same part. By Q204 it comes from the shared
-module, which the account refactor builds (section 4.9). Everything below describes behaviour.
+module, which the account refactor's stages 1 to 3 built (section 4.9).
+
+Built in U8 and merged into `product/blabber` (01:35 UTC, 2026-11-28) without code of Blabber's own for the
+mechanisms: a `DeclarativeAccountService` over the shared tables in Blabber's database, with bearer secrets refused
+as passwords (`BearerSecretPasswords.Refused`), the installation checked by Blabber's rule on declared ids, the
+indexing key `IndexingService.Blabber`, and the account events observed for the live hub
+(`AccountLifecycle.Observed`); callers of `/api/v1/` through the shared `ServiceCallers` **[repo]**
+(`product:blabber/README.md`, "Accounts"). The sections below describe behaviour as built unless they say
+otherwise.
 
 ### 4.2 Configuration
 
 The `auth` block has Haystack's shape and key style **[repo]**
 (`haystack/server/src/main/scala/haystack/auth/Auth.scala:11-24`), without Haystack's `activityProjectId` and
-`rateLimit`, with one member of Blabber's own (`reinstatedIds`), and with the block `administrators` that U3
-built:
+`rateLimit`, with one member of Blabber's own (`reinstatedIds`). Every member is required, `null` where absent,
+and no other member is accepted (recorded with the rulings of set 7: "every configuration member is required").
+The example file's block, as built **[repo]** (`product:blabber/docs/config.example.json`):
 
 ```json
 {
   "auth": {
     "users": [
-      {"id": "alice", "type": "human", "displayName": "Alice", "login": "alice",
-       "passwordHashFile": "/run/secrets/blabber-alice.pbkdf2", "admin": true, "enabled": true,
-       "tokens": [{"id": "workstation", "hashFile": "/run/secrets/blabber-alice-workstation.sha256"}]},
-      {"id": "ci", "type": "agent", "displayName": "CI service", "enabled": true,
-       "tokens": [{"id": "default", "hashFile": "/run/secrets/blabber-ci.sha256"}]}
+      {"id":"operator","type":"human","displayName":"Operator","login":"operator","passwordHashFile":"/var/lib/blabber/credentials/operator.pbkdf2","admin":true,"enabled":true,"tokens":[]},
+      {"id":"ci","type":"agent","displayName":"CI service","login":null,"passwordHashFile":null,"admin":false,"enabled":true,"tokens":[{"id":"default","hashFile":"/var/lib/blabber/credentials/ci.sha256"}]}
     ],
     "reinstatedIds": [],
     "cookieSecure": true,
     "allowedHosts": ["chat.example", "localhost"],
     "allowedOrigins": ["https://chat.example:8448"],
     "insecureHttpOrigins": [],
-    "accounts": {"enabled": false}
+    "accounts": {"enabled": false, "keyFile": null, "signup": {"enabled": false, "requireApproval": true, "maxUsers": 100}, "enrollment": {"enabled": false, "ttlSeconds": 86400}, "issuer": null, "reservedUsernames": []}
   },
-  "administrators": {"othersDirect": true},
   "authReloadMs": 1000,
+  "administrators": {"othersDirect": false},
   "indexing": {"defaultEnabled": true, "allowOptIn": false, "allowOptOut": false}
 }
 ```
 
-As built today the server reads the pilot's `auth.users` block, with configured tokens only, and
-`administrators.othersDirect`, which decides whether an administrator on a browser session may ask for others'
-direct messages; the example file sets it to `false` and the suites test both values **[repo]**
-(`product:blabber/README.md`, "Configuration"). The product's deployment sets it to `true` (Q209, ruling set 3).
-The block above is the target of U8.
+The members that concern accounts **[repo]** (`product:blabber/README.md`, "Configuration"):
+
+| Member | Meaning |
+|---|---|
+| `auth.users[]` | `id` (Blabber's pattern, below), `type` (`human` or `agent`; it decides nothing: the kind of a participant follows the credential), `displayName` (1 to 64 characters), `login` and `passwordHashFile` (both or neither; only for `human`; the shared PBKDF2 form), `admin`, `enabled`, `tokens[{id, hashFile}]` (a hash file holds the SHA-256 hex digest of the token's 43 characters and must be a regular file). At least one user; a user has a token or a login. |
+| `auth.reinstatedIds` | Declared ids that return to the principal they named before (section 4.3). |
+| `auth.cookieSecure`, `allowedHosts`, `allowedOrigins`, `insecureHttpOrigins` | The shared origin policy; on an insecure origin the cookie is `blabber-dev` instead of `__Host-blabber`. |
+| `auth.accounts` | Imperative accounts with every member of the shared settings; with the master switch on, a key file, an issuer and an enabled declared administrator are required. |
+| `authReloadMs` | 100 to 60000: how often the file is read again for its `auth` block; the other members take effect at the next start. |
+| `administrators.othersDirect` | Whether an administrator on a browser session may ask for direct messages between other accounts. `false` in the example; the Home Manager module renders `true` (Q209; section 11.3). |
+| `indexing` | The shared policy of the preferences, read at the start (section 8.2). |
 
 Rules that are Blabber's own:
 
@@ -339,7 +453,14 @@ As Haystack **[repo]** (`haystack/server/src/main/scala/haystack/Main.scala:72-8
    existing imperative account stops the start.
 3. Every `authReloadMs` the configuration and its credential files are read again. A reload that fails is
    published as a failure: every request is refused until the configuration is repaired. This is Haystack's
-   behaviour and I follow it. Manure reads its digest and password-hash files again at each check and reconciles
+   behaviour and Blabber follows it. As built, every decision that reads the published configuration raises the
+   failure while it stands: the domain routes and the live upgrade (their caller), the account plane (503 with the
+   dispatcher's `Retry-After`) and the page's files (their transport rule) refuse with `unavailable` (503);
+   `GET /api/versions` and `GET /api/v1/health` are answered unconditionally, because they read nothing of it
+   (`product:blabber/server/.../http/Http.scala`, `open`; `auth/Accounts.scala`, `AccountLayer`). The log has one
+   line when the outcome changes, and the file is read only when, after its symbolic links, it is a regular file,
+   opened without following a link and read to a bound, so that a FIFO or a device in its place cannot hold the
+   reload **[repo]** (`product:blabber/README.md`, "Accounts", "Start and reload"). Manure reads its digest and password-hash files again at each check and reconciles
    its declared directory in every account transaction; only a change of its list of users needs a restart
    **[survey]** (the account-code survey, which corrected the first version's "Manure and Chronicle need a
    restart"). Chronicle's behaviour was not checked again.
@@ -367,6 +488,9 @@ messages. Blabber closes this with a rule and a check.
   disappears from the configuration.
 - What it cannot detect: an operator who replaces the credentials of a present id with another person's in
   one edit. No mechanism can tell that from a rotation; the rule covers it.
+- Built in U8: the refusal names the error and writes nothing; a reinstatement is logged when it takes effect.
+  The in-memory account store of the tests has no such table, so the rule is shown on PostgreSQL only
+  (`PostgresDeclaredIdsSuite`) **[repo]** (`product:blabber/README.md`, "Accounts", "Tests").
 
 The shared check for imperative creation stays as it is, with Blabber's data columns behind it (section 4.7).
 
@@ -376,31 +500,48 @@ The shared check for imperative creation stays as it is, with Blabber's data col
   time; then the issued tokens (`AccountSql.bearer`) against the merged directory **[repo]**
   (`haystack/server/src/main/scala/haystack/auth/AccountService.scala:54-60`). An issued token works only for
   an enabled account of type `human` **[repo]** (`shared/service-auth/.../Accounts.scala:47,162-166`).
+- **R49. The scheme of the `Authorization` header is case-insensitive** (`bearer`, `Bearer`, `BEARER`), as HTTP
+  defines it and as the server accepted before accounts. The shared module accepts only `Bearer `; Blabber
+  respells the scheme at its own edge (`AccountCallers.schemed`) and leaves authentication to the shared module.
 - **Cookie.** `__Host-blabber` on HTTPS; `blabber-dev` on an origin that the configuration lists as plain
   HTTP. `Path=/; HttpOnly; SameSite=Strict`, 400 days, refreshed on use, as Haystack **[repo]**
   (`haystack/server/src/main/scala/haystack/auth/Auth.scala:159-165`). There is no server-side expiry; logout,
   removal, disabling and a password change end a session **[repo]** (`shared/service-auth/README.md:28-30`).
-- A request with both a bearer token and a session cookie is refused **[repo]** (same file, line 225).
+- **R50. A request that carries two credentials** (a bearer token beside a session cookie of either name, or two
+  `Authorization` headers) **is refused as `unauthorized` (401) without either being evaluated**; it makes no
+  difference whether one of them would have been valid. On the live route the socket is opened and closed with
+  4401. As built, such a request passes the Host and Origin rule first, judged without either credential, and a
+  transport refusal (`forbidden`) is its answer on every route, the live route included (U8's review, finding F02)
+  **[repo]** (`product:blabber/README.md`, "Accounts", "Callers").
 - **A bearer secret is never a password.** `POST /login` refuses, with the same `401` as a wrong password, a
   password that has the form of a token and whose digest is a configured token digest or a live issued token.
   The shared code already keeps the two kinds of secret apart in storage **[repo]**
   (`shared/service-auth/README.md:31-32`); this rule keeps them apart when a deployment has made them equal
   (section 4.10).
 
-Which credential each route accepts is a fixed rule of this design, because it decides the participant kind:
+Which credential each route accepts is a fixed rule of this design, because it decides the participant kind. As
+built in U8 (`http.Admission`) **[repo]** (`product:blabber/README.md`, "API", "Accounts"):
 
-| Routes | Bearer | Cookie |
-|---|---|---|
-| `attach`, `detach` by session key, `post`, `pull` (an agent session acts) | yes | no |
-| `join`, `leave`, `say`, `read-mark`, `archive` (a person acts) | no | yes |
-| `whoami`, `rooms`, `history`, `roster`, `detach` by handle | yes | yes |
-| `search`, `capabilities` | yes (Q208) | yes |
-| `/api/account/v1/*` | no | yes, where the endpoint needs a session (section 4.6) |
-| `GET /api/v1/live` (WebSocket) | no | yes |
+| Route kind | Bearer token | Browser session | `X-Account-Actor` on a browser session | Same-origin proof |
+|---|---|---|---|---|
+| `GET /api/versions`, `GET /api/v1/health` | no credential; Host, Origin and the version header are not judged (R52) | | | |
+| `attach`, `post`, `pull` (an agent session acts) | yes | no | | |
+| `join`, `leave`, `say`, `read-mark` (a person acts) | no | yes | required | every `POST` |
+| `archive` | no | yes, an administrator's | required | yes |
+| `whoami` | yes | yes | not needed | |
+| `rooms`, `capabilities`, `history`, `roster`, `search` | yes (Q208 for search) | yes | required | every `POST` |
+| `detach` | by session key: bearer; by handle: either | by handle | required | yes |
+| `GET /api/v1/live` (WebSocket) | no: `forbidden`, not upgraded | yes | not needed (a browser cannot set it) | exactly one allowed `Origin` |
+| `/api/account/v1/*` | no: `401` | yes, where the endpoint needs a session (section 4.6) | per endpoint (section 4.6) | per endpoint |
 
-A route used with the other kind of credential answers `forbidden`: the caller is authenticated (ruling R9;
-built in U3). A token can therefore never post as a person, and a browser session can never attach an agent
-session. This
+A route used with the other kind of credential answers `forbidden` after authentication ("this operation needs a
+bearer token" or "... a browser session"; ruling R9). A missing or malformed actor is `invalid`; another account's
+actor is `conflict` with the reason `actor-mismatch`. The other refusals come from the shared module: a host that is
+not allowed, two `Host` headers, a disallowed or ambiguous `Origin`, a browser-session write without the proof are
+`forbidden`; an unknown, ended or revoked credential, a disabled account and two credentials (R50) are
+`unauthorized`. The table of every route against every kind of caller (17 kinds of caller, 26 routes, with what a
+refusal wrote) is a case of `AccountsContract` on both stores **[run]** (U8's builder, on `90750027`). A token can
+therefore never post as a person, and a browser session can never attach an agent session. This
 is how "a session is always a participant of kind `agent`" (Q197) holds with shared accounts: the kind follows
 the credential, not the account's type. The accounts survey still lists "kind equals account type" as a
 conflict; that was true of the commit it read and was corrected in commit `7cc2ef84` **[repo]**
@@ -414,6 +555,10 @@ CSRF (cross-site request forgery) is another site making the browser send a requ
   `allowedHosts` **[repo]** (`haystack/server/src/main/scala/haystack/http/Http.scala:54-58`,
   `auth/Auth.scala:178-187`). Consequence for clients: the endpoint that the Pi extension is given must use a
   listed host name.
+- **R52. The routes that need no credential**, `GET /api/versions` and `GET /api/v1/health`, are treated as
+  Haystack treats its own health and discovery routes: served first, without a credential, without the version
+  check and without the Host and Origin rule. As built, every other route needs one allowed `Host` **[repo]**
+  (`product:blabber/README.md`, "API").
 - **Origin.** At most one `Origin`, and it must be in `allowedOrigins`.
 - **Cookie requests that are not `GET`.** They need an allowed `Origin`, or no `Origin` and
   `Sec-Fetch-Site: same-origin` **[repo]** (`auth/Auth.scala:188-191`). In Haystack the caller passes a flag
@@ -427,9 +572,8 @@ CSRF (cross-site request forgery) is another site making the browser send a requ
   So every cookie-authenticated request to `/api/v1/` except `whoami` carries exactly one `X-Account-Actor`,
   with the value that `whoami` returned (`Identity.actor`). The server compares it with the owner of the
   presented session before any effect and before any data is returned. Another owner is `409 conflict` with the
-  reason `actor-mismatch` (ruling R27); a missing or malformed header is `400 invalid`. Nothing on the branch
-  raises `actor-mismatch` yet: the actor check comes with U8 **[repo]** (`product:blabber/README.md`, "For the
-  accounts unit"). On a `GET` the custom header is also what makes the request
+  reason `actor-mismatch` (ruling R27); a missing or malformed header is `400 invalid`. Built in U8 **[repo]**
+  (`product:blabber/README.md`, "Accounts", "Callers"). On a `GET` the custom header is also what makes the request
   impossible for a foreign page: it needs a CORS grant, and the server gives none. Bearer requests do not
   carry the header.
 - **The socket.** Exactly one allowed `Origin` and a browser session; a URL never carries a credential. A
@@ -438,7 +582,12 @@ CSRF (cross-site request forgery) is another site making the browser send a requ
 
 ### 4.6 The account routes, endpoint by endpoint
 
-Under `/api/account/v1`. The service owns five routes: `POST /login`, `POST /logout`, `GET` of the prefix
+Under `/api/account/v1`. As built, `Http.scala` hands every request under `/api/account/` to the shared account plane
+(`AccountPlane`) before any domain admission: the plane judges its own boundary below, reads no `X-Blabber-Version`
+and answers with the account protocol's bodies (R51). One exception to that body: when the backend cannot be reached,
+the module's listener answers any path under `/api/`, an account path included, with its fixed domain-shaped 503
+(`{"code":"unavailable",...}`, section 11.3), which a client of the account plane must accept as an outage. The
+service owns five routes: `POST /login`, `POST /logout`, `GET` of the prefix
 (user, tokens, scopes), `POST /tokens`, `POST /tokens/{id}/revoke`. Every other path goes to the shared
 dispatcher (`ImperativeAccountApi.handle`), and the four indexing paths to `handleIndexing` **[repo]**
 (`haystack/server/src/main/scala/haystack/http/Http.scala:226-265`, `shared/service-auth/README.md:59-139`).
@@ -471,13 +620,30 @@ endpoint does not exist it answers `404` **[repo]** (`shared/service-auth/README
 | `POST /logout` | always | required | required | Ends this session and closes its sockets. |
 | `POST /tokens`, `POST /tokens/{id}/revoke` | always | required | required | Authority is checked again after the body was read. A configured token cannot be revoked (`403`). The one scope is `api`. |
 | `GET /profile`, `GET /admin/users`, `GET /admin/enrollments` | M | required | not needed | The administrator ones need the administrator flag. |
-| `POST /profile/…`, `POST /admin/users/…`, `POST /admin/enrollments…` | M (invitations: E) | required | required | Some need a fresh password proof. |
-| `GET /indexing`, `GET /admin/indexing` | always | required | not needed | The indexing preference; independent of the master switch. |
-| `POST /indexing`, `POST /admin/indexing` | always | required | required | Exactly one `Origin` and one `Content-Type` **[repo]** (`haystack/.../http/Http.scala:189-195`). |
+| `POST /profile/…`, `POST /admin/users/…` | M | required | required | Some need a fresh password proof; the administrator ones need the administrator flag. |
+| `POST /admin/enrollments` (issue an invitation) | E | required | required | Administrator; replaces a pending invitation for the name **[repo]** (`shared/service-auth/README.md`, line 308). |
+| `POST /admin/enrollments/{id}/revoke` | M | required | required | Administrator (line 309). |
+| `GET /indexing`, `POST /indexing` | always | required | `POST` only | The person's own indexing preference; independent of the master switch. `POST` needs exactly one `Origin` and one `Content-Type` **[repo]** (`haystack/.../http/Http.scala:189-195`). |
+| `GET /admin/indexing`, `POST /admin/indexing` | always | required, an administrator's | `POST` only | Every account's preference and the administrator's override (the shared endpoints `Users` and `SetOverride`, `shared/service-auth/.../IndexingAccount.scala`). |
 
 "Required" for the actor means exactly one header that names the owner of the presented session, compared
 inside the transaction that makes the change; a missing or malformed one is `400`, another owner `409`
 **[repo]** (`shared/service-auth/README.md:110-112`).
+
+**R51. The account routes under `/api/account` speak the shared account protocol, including its error body**
+(`{error:{code,message}}`); Blabber's `Failure` applies to `/api/v1`. **Every 429 and every 503 of either carries
+`Retry-After`.** As built **[repo]** (`product:blabber/README.md`, "API", "Accounts"):
+
+- **429 on the account plane.** A declared login is guarded per client address by the shared `AttemptLimiter`
+  window (10 a minute; `LoginGuard`). The shared plane adds `Retry-After` only to a reply of its dispatcher, so the
+  guard leaves its wait in an attribute of the request and Blabber wraps the plane's routes to write it on the
+  guard's 429 (whole seconds, rounded up, at least 1). The case runs on a controlled clock in `AccountsContract`.
+- **503 on the account plane.** A 503 that the plane raises outside its dispatcher gets the dispatcher's
+  `Retry-After` too, which the account protocol requires.
+- **429 and 503 on `/api/v1`.** `rate-limited` carries the seconds until a post would be admitted; an outage's or an
+  unserved search mode's 503 names the account protocol's wait, 5 s; search's R44 answer names 1 s (section 8.8).
+- **A bearer secret as a password.** A configured token (also a disabled account's) or a live issued token is
+  verified as a wrong password at sign-in, and is `weak-password` as a new password.
 
 Blabber offers the one scope `api`: an issued token has the whole authority of its account on the bearer
 routes, as in Haystack and Manure **[repo]** (`shared/service-auth/README.md:40`). The dashboard embeds the
@@ -493,20 +659,44 @@ Authority is checked again after every wait, before anything is delivered. The s
 - **`pull`.** The credential is captured when the request is admitted, checked again after the body was read,
   after every wake, and once more immediately before the answer is written. A credential that is no longer
   live gets `401 unauthorized` and no message. A waiting pull that nothing wakes learns it at its deadline, at
-  most `pullMaxWaitMs` (25 s) later; nothing is delivered in between, because nothing was posted.
+  most `pullMaxWaitMs` later (25 s in the example and the module's default; the server admits up to 50 s); nothing
+  is delivered in between, because nothing was posted.
 - **Live sockets.** As Haystack's hub **[repo]** (`haystack/server/src/main/scala/haystack/http/LiveHub.scala:44-47`,
   `http/Http.scala:418-450`): the session is checked on every received frame, on every heartbeat (30 s) and
   before every frame that is sent. Logout and a login that replaces the cookie close that session's sockets at
   once (`endSession`). A session that is no longer valid is closed with code 4401. Beyond Haystack: before a
-  room hint is sent, the account's right to read that room is checked again (section 7.2). The live socket is
-  built (U9) and asks the account system through the port `http.LiveSessions`, whose only implementation knows
-  no browser session; U8 implements it **[repo]** (`product:blabber/README.md`, "For the accounts unit").
+  room hint is sent, the account's right to read that room is checked again (section 7.2).
+- **Authority is judged inside the transaction, after its last wait** (U8's review, finding F01; as built). Every
+  protected effect or read of the chat store reads the credential's standing and the account's role on the
+  connection of the transaction that performs it (`Caller.current`, `SqlStanding`), after the last lock the
+  transaction can wait for and before its first write: the rows an operation writes are locked first, then the
+  standing is read. Attach and join lock the caller's own participant; leave the person; detach and archive the
+  participants they end; a pull its session's participant; a read mark and a sight the person; post and say write
+  no row another transaction can hold, so the room's lock is their last wait. A caller revoked or demoted while it
+  waited leaves nothing: no acknowledgement, activity, sight, read mark, leave, archive or moderation. A role is
+  judged before the room's existence: an archive or a removal by an administrator who lost the role is `forbidden`
+  whether or not the room exists **[repo]** (`product:blabber/README.md`, "Accounts", "Callers"). Races of this kind
+  are cases of `PostgresAccountRacesSuite`, behind barriers of the store **[run]** (U8's builder, on `90750027`).
+
+**How an account event reaches the live hub** (as built; `AccountLifecycle.Observed`, after the commit, by
+credential and account id) **[repo]** (`product:blabber/README.md`, "Accounts", "What the hub is told"):
+
+- A session that a sign-out deleted, or that a sign-in, sign-up, redemption or recovery replaced, and a revoked
+  issued token are `credentialEnded`: `LiveHub.endSession` closes that session's sockets with 4401 at once.
+- An account whose rights changed (sessions or tokens revoked in bulk; disabled, enabled or activated; its password
+  or role changed; its declared entry, administrator flag or configured tokens changed or removed by a reload; the
+  master switch) is `accountChanged`: `LiveHub.accountChanged` makes its sockets check their standing now, so a
+  disabled account's sockets close with 4401 and a demoted administrator's sockets send `rooms` and no hint of a
+  room it no longer reads.
+- A configured token holds no socket (the socket is for browser sessions); a pull waiting on an ended or removed
+  token is answered 401 at its next wake or its deadline, without a message. Nothing expires on the server:
+  sessions and tokens end by these events only.
 
 | Event | Agent sessions of the account | Browser tabs of the account | Participants |
 |---|---|---|---|
 | An issued token is revoked | Sessions using it get 401 at the next request or wake, at the latest when the running poll ends. The extension stops polling with one notice **[repo]** (`pilot:.../ponygirls-blabber/README.md`, "Polling"). Sessions on other tokens are not affected. | Not affected: a token and a browser session are separate credentials. | Stay active; shown as away after the presence window (60 s). |
 | A configured token is removed from the configuration | The same, at the next reload (`authReloadMs`). | Not affected. | The same. |
-| The account is disabled or removed | Every token fails as above. Issued tokens are revoked for good **[repo]** (`shared/service-auth/.../Accounts.scala:95`). | Sessions are deleted; sockets close with 4401 at the next check, at most one heartbeat later; the dashboard shows the sign-in page. | Stay in the roster as away. An administrator can remove them (section 5.6); otherwise the absence sweep does (section 7.6). Messages already posted stay, with their handles. |
+| The account is disabled or removed | Every token fails as above. Issued tokens are revoked for good **[repo]** (`shared/service-auth/.../Accounts.scala:95`). | Sessions are deleted; the account event (`accountChanged`, or `credentialEnded` for the deleted sessions) makes the sockets check their standing at once and close with 4401; only a change that no observed event reports is noticed at the socket's next received frame, heartbeat or frame to send. The dashboard shows the sign-in page. | Stay in the roster as away. An administrator can remove them (section 5.6); otherwise the absence sweep does (section 7.6). Messages already posted stay, with their handles. |
 | Logout in one browser | Not affected. | That browser's sockets close at once; other browsers stay signed in. | The person stays joined; it is away at once when its last reporting socket has closed (ruling R31). |
 | Another account signs in in the same browser | Not affected. | The old session is deleted and its sockets close. A tab that still shows the old account has its next request refused with `409` (the actor does not match) and drops what it shows (section 9.6). | Not affected. |
 | An administrator is demoted, or loses the role by a reload | Not affected: tokens never carry the role. | The role is read per request. Queued hints for rooms the account may no longer read are dropped and the tab is told to read its room list again (section 7.2). | Not affected. |
@@ -542,17 +732,20 @@ section 5.6), which the dashboard sends only while an explicit switch is on (sec
   (`product:blabber/README.md`, "API").
 - The flag is read for the request, in the transaction that uses it. It is never cached in the session.
 
-The shared code computes the effective administrator flag only inside its own account operations; there is
-no public function for it **[repo]** (`shared/service-auth/.../ImperativeAccounts.scala:25,313-324`). Blabber needs
-one with the same rule; it is on the list of the refactor's stage 3 (section 4.9).
+The shared code computed the effective administrator flag only inside its own account operations; revision 2 found
+no public function for it **[repo]** (`shared/service-auth/.../ImperativeAccounts.scala:25,313-324` on `feab9a9b`).
+Stage 3 of the refactor added the reads Blabber uses: callers are taken with `CallerReads.WithAdministrator`, and
+inside a chat transaction the role is read on that transaction's connection from the module's connection-level
+reads (`ImperativeAccountSql.directory` and `administrator`), because the module takes that decision only in a
+transaction of its own **[repo]** (`product:blabber/README.md`, "Accounts", "Callers").
 
 What an administrator may then read and do is section 5.6.
 
 ### 4.9 Where the HTTP part comes from (Q204)
 
 Decided: a shared module, with the duplication across Haystack, Manure and Chronicle removed (Q204). The record of
-the work is `refactor:docs/drafts/20261127-1800-account-http-deduplication.md` **[repo]**; this section summarises
-it.
+the work is `docs/drafts/20261127-1800-account-http-deduplication.md` (on `main` since stage 1) **[repo]**; this
+section summarises it.
 
 **What was found.** `shared/service-auth` already held about half of the account plane: the HTTP-neutral
 dispatcher of every account route except five (login with imperative accounts off, logout, the account read,
@@ -569,23 +762,23 @@ Chronicle keeps its own tables **[repo]** (the record, "The three questions").
 verified and reviewed (Q216); the product branch gets them through `main`.
 
 1. Haystack's transport rules, configured tokens, declared-user validation and imperative settings move into
-   `ponygirls.auth.boundary`. Built and reviewed. `scripts/verify all` passed on the landing tree `17988993`
-   (rebased onto `main` at `69c11d37`): 8 members built, 36 reused **[run]** (the orchestrator's verification of
-   record). Its landing waits for Q220, because an earlier run of the same stage, the builder's on `f9b001db`
-   (then on `main` at `5de29990`), failed in a timing-sensitive test of Manure under heavy load; the landing tree's
-   run built that same derivation and passed (section 14).
-2. Haystack's account service and the five account routes move into the shared module. Built, reviewed and fixed
-   (`refactor:` `58c40b55`; Haystack's JVM suites 765 cases and `serviceAuth` 205, none skipped **[run]** (the
-   builder's inner loop on `58c40b55`)). `scripts/verify all` passed on the landing tree `40ef1386` (`main` with
-   stages 1 and 2): 14 members built, 30 reused **[run]** (the orchestrator's verification of record). Its
-   landing is held with stage 1's for Q220.
-3. The parameters Blabber needs. Started at 19:02 by the log; nothing of it is on a branch yet. The list it starts
-   from: a cookie-only credential kind; an actor helper for domain routes; refusing a token secret as a password;
-   an install hook for retained declared ids (section 4.3); Blabber's indexing service key; the read of the
-   administrator flag (section 4.8); a shared form of Haystack's credential pipeline for domain routes **[repo]**
-   (the record, "What stages 3 to 5 still need").
-4. Manure adopts the shared code.
-5. Chronicle adopts the pipeline only; its store, typed scopes and static tokens stay.
+   `ponygirls.auth.boundary`. `scripts/verify all` passed on the landing tree `17988993` (8 members built, 36
+   reused) **[run]** (the orchestrator's verification of record); an earlier run of the same stage, the builder's
+   on `f9b001db`, had failed in a timing-sensitive test of Manure under heavy load (section 14). Landed on `main`
+   at 19:33 UTC on 2026-11-27, after Q220 was answered.
+2. Haystack's account service and the five account routes move into the shared module. `scripts/verify all`
+   passed on the landing tree `40ef1386` (14 members built, 30 reused) **[run]** (the orchestrator's verification
+   of record). Landed with stage 1.
+3. The parameters Blabber needs: a cookie-only credential kind; an actor helper for domain routes; refusing a
+   token secret as a password; an install hook for declared ids (section 4.3); Blabber's indexing service key; the
+   reads of the administrator flag (section 4.8); a shared form of Haystack's credential pipeline for domain routes
+   (`ServiceCallers`). Landed on `main` as `3a73d7c5` at 22:16 UTC on 2026-11-27, after `scripts/verify all` on that
+   tree (4 members built, 40 reused) **[run]** (the orchestrator's landing run), and merged into `product/blabber`
+   with `f9029dd4`.
+4. Manure adopts the shared code. Started at 14:05 UTC on 2026-11-28 on `refactor/account-http-stage4`; it lists
+   every public signature of the shared module it changes, because Blabber constructs those types and must be
+   adapted at the next merge of `main` into the product branch.
+5. Chronicle adopts the pipeline only; its store, typed scopes and static tokens stay. Not started.
 
 Stages 4 and 5 are not on Blabber's path. **Stop rule, every stage:** the stage stops and nothing of it lands if
 an existing test file needs any edit beyond an import line, if the expected counts of Haystack's
@@ -596,10 +789,18 @@ changes **[repo]** (the record).
 password-login attempts in all three services; Haystack's strict reader for token-digest files; the `__Host-`
 prefix for Chronicle's session cookie, which logs every Chronicle user out once. Not started. Stage 2 made the
 login admission an explicit parameter, where the first fix plugs in **[repo]** (the record, "Review round of
-stage 2"). Blabber uses the strict variant of each from the start, and refuses a request that carries both a
-bearer token and a cookie.
+stage 2"). Revision 2 required Blabber to use the strict variant of each from the start. As built: a login guard
+per client address (section 4.6), the `__Host-` cookie on HTTPS, and the refusal of a request that carries two
+credentials (R50). **Digests:** Blabber reads configured token digests with the shared bounded reader, once per load
+of the configuration (`DeclaredUsers.load(..., DigestRead.Snapshot, DigestReader.Bounded)` in
+`product:blabber/server/.../auth/Auth.scala`): the path is resolved through its symbolic links and must then be a
+regular file, valid UTF-8, read to at most 64 bytes and one line feed, and the content must be 64 lowercase
+hexadecimal digits; anything else refuses the configuration as unreadable or malformed
+(`shared/service-auth/.../boundary/Declared.scala`, `DigestReader.Bounded`). The second fix of Q214 concerns Haystack's
+reader only and changes nothing in Blabber. This is the server's reading of the digests; the Home Manager setup's
+checks of the same paths (section 11.3) are a separate, earlier guard.
 
-**Blabber's part** is stage 3 and unit U8 (section 13). The first version's unit U6 is stages 1 to 3 of this
+**Blabber's part** was stage 3 and unit U8 (section 13). The first version's unit U6 is stages 1 to 3 of this
 refactor.
 
 ### 4.10 How an agent session gets its token, and the operator's credentials
@@ -637,24 +838,49 @@ For Blabber:
   from a token. The operator's agent sessions, if wanted, use tokens issued in the dashboard, like anybody's.
 - **`agent`** exists only when `agentTokenFile` is set. It is then a service account of type `agent` (Q197: "a
   service account that belongs to no person") with that one configured token and no login. Without the option
-  no such account is rendered, and the helper provisions the operator's files all the same; today it provisions
-  them only for a service that has an agent token **[repo]** (`agentic-services-credentials.py:106-108`).
+  no such account is rendered, and Blabber's own setup helper provisions the operator's files all the same
+  (section 11.3). Built in U10 as described here **[repo]** (`product:blabber/README.md`, "Deployment",
+  "Accounts the module adds").
 - **The login rule of section 4.4** holds for every account, so a deployment that has made a password equal to
   a token by hand still cannot log in with it.
-- **Acceptance** (in the check `blabber-native`, section 11.6): for an account that has a configured token and
-  a password, `POST /login` with the raw token as the password is `401`; a request to an account route with
-  the token in `Authorization` is `401`; the same holds for an issued token.
+- **Acceptance.** In `blabber-native`: a person's password sign-in on the account plane, the person's configured
+  token as a password refused as a wrong password is, and a bearer token on the account plane `unauthorized`; the
+  check passed with 7 cases in the orchestrator's verification of record on `25b2e889` **[run]** (the rerun of 07:36
+  UTC on 2026-11-28). A live issued token refused as a password (at sign-in, sign-up and a password change) is a
+  case of the JVM suites (`AccountsContract`) only **[repo]** (`product:blabber/README.md`, "Tests").
 
 People use their own accounts: a shared `agent` account would give every user's sessions the same owner, and
 attribution would be lost.
+
+### 4.11 What Blabber inherits from the shared module, and the limits it states
+
+As built in U8 **[repo]** (`product:blabber/README.md`, "Accounts"; `u8-final-1.md` to `-3.md` in the
+orchestrator's records):
+
+| Inherited behaviour | What Blabber does with it |
+|---|---|
+| The account plane's error body is the shared protocol's `{error:{code,message}}`, not `Failure` | Kept (R51); a client tells the two planes apart by path. |
+| With imperative accounts on, the shared protocol tells that an account exists in two ways its README documents ("Enumeration posture"): a locked account answers sign-in and recovery `429` until its lock lapses where an unknown name answers `401`, and sign-up answers a taken name `username-unavailable` (409) | Inherited and documented, not changed (U8's review, finding F06). Imperative accounts are off by default. |
+| The module accepts only the scheme spelling `Bearer ` | Blabber respells the scheme at its edge (R49). |
+| The module refuses a token beside a cookie before it validates `Host` and `Origin` | Blabber judges such a request again without either credential, so a transport refusal is its answer (R50; finding F02). |
+| The plane adds `Retry-After` only to its dispatcher's replies | Blabber writes it on the login guard's 429 and on the plane's other 503s (R51; section 4.6). |
+| The module takes the caller's decision only in a transaction of its own | Blabber composes the same decision from the module's connection-level reads inside each chat transaction (section 4.7). |
+
+**The two stated limits of the per-account indexing switch** in the shared retrieval library, which Blabber does
+not work around (recorded with the rulings of set 7, "Shared-library follow-ups"; section 8.8):
+
+1. A request to the embedding endpoint whose grant committed before an account opted out can still be sent after
+   the opt-out. The library's grant is its admission boundary; the endpoint's answer is then not accepted.
+2. A `retrieval.batchSize` changed while a job is paused makes its resume send a partly accepted batch again
+   whole: the worker reuses accepted vectors only for a batch range that was accepted entirely.
 
 ## 5. People in rooms
 
 ### 5.1 The participant of kind `human`
 
-The server side of this section is built (U3, with presence from U9); browser sessions come with U8, so over HTTP
-only the server's own suites, with a test stand-in for browser sessions, exercise it today **[repo]**
-(`product:blabber/README.md`, "Tests").
+The server side of this section is built (U3, with presence from U9 and browser sessions from U8); the HTTP suites
+run its routes with people signed in on the account plane **[repo]** (`product:blabber/README.md`, "Tests"). No page
+of the dashboard joins, posts or leaves yet: that is U16.
 
 - **One per account and room.** A person has at most one participant of kind `human` in a room. Its handle is
   `owner/human`: the nick `human` is fixed and reserved, and `attach` refuses it. Every tab and every device of
@@ -833,7 +1059,7 @@ returned to an administrator, so a switch in the dashboard that is off cannot be
 The readability of the room is decided first: a caller who may not read the room gets `not-found`, whatever it
 asks. A caller who may read it but is not an administrator on a browser session, or a service whose setting
 `administrators.othersDirect` is false, gets `forbidden` for `true` (ruling R8). Built for `history` in U3
-**[repo]** (`product:blabber/README.md`, "History"); search comes with U13.
+**[repo]** (`product:blabber/README.md`, "History"); for search in U13 (section 8.3).
 
 Further rules of an administrator:
 
@@ -861,7 +1087,10 @@ non-party's side.
 
 ### 6.1 The version as built
 
-Appendix A holds the complete model text of `blabber.api` 0.2.0 as it is on `product/blabber` at `2c444ad4`.
+Appendix A holds the complete model text of `blabber.api` 0.2.0 as it is on `product/blabber` at `83434bc5`. Since
+`2c444ad4` only comments changed: the rulings R37 to R53 were written into them by U13 and U8; no type, member or
+value changed (`git diff 2c444ad4 83434bc5 -- blabber/models/current.baboon`: 70 lines added, 4 removed, all of
+them comments).
 Bodies stay the generated DTOs as JSON; a request must be the exact encoding of its DTO: every member present, no
 other member, no member name twice (ruling R23) **[repo]** (`product:blabber/models/current.baboon`, header
 comment). U1 compiled the first version's appendix unchanged with Baboon 0.0.200 (43 types) **[run]** (U1's builder, on
@@ -918,9 +1147,11 @@ of `LiveFrame`, which reached `product/blabber` at `2c444ad4`.
 Since then a change of the model, of its members and values or of the rules in its comments needs a ruling of the
 contract's owner **[repo]** (`product:blabber/README.md`, "Contract status").
 
-**The rulings.** R1 to R36 were issued on 2026-11-27 in five sets (`contract-rulings-1.md` to `-5.md` in the
-orchestrator's working directory). They bind the server, the in-memory service of the client suite, the suite and
-the clients. Where each now lives:
+**The rulings.** R1 to R36 were issued on 2026-11-27 in five sets, R37 to R48 (search) in set 6 at 20:10 UTC
+the same day with an amendment at 21:34 UTC, and R49 to R53 (accounts and the live socket) in set 7 at 00:10 UTC on
+2026-11-28 (`contract-rulings-1.md` to `-7.md` in the orchestrator's working directory; where a file and the model's
+comments differ, the comments are the reference). They bind the server, the in-memory service of the client suite,
+the suite and the clients; none of sets 5 to 7 changed a type. Where each now lives:
 
 | Rulings | Subject | Where |
 |---|---|---|
@@ -929,7 +1160,7 @@ the clients. Where each now lives:
 | R3, R19, R20 | a topic set by attach or join | `AttachRequest`, `JoinRequest`, `SystemEvent` |
 | R5, R22, R31 | presence and the absence sweep | `Presence` |
 | R6 | the roster lists those that left | `RosterRequest` |
-| R7 | the details of search: left to the search unit (U13) | not yet ruled |
+| R7 | the details of search: left to the search unit (U13) | settled by R37 to R48 |
 | R8, R9, R15, R18, R36 | precedence of refusals and the failure codes | `Failure`, `PostRequest`, `AttachRequest` |
 | R10, R16, R21, R23 | the version header, timestamps, exact encoding | the model's header comment |
 | R11 | an archive with the room's own value; a token detaching its account's person | `ArchiveRequest`, `DetachRequest`. Its third point, the outlook `IdleNoWake` before a session's first pull, was replaced by R25 (`Unknown`). |
@@ -938,16 +1169,22 @@ the clients. Where each now lives:
 | R24 to R30 | the freeze: activity, outlook, limits, reasons, syntax, `rate-limited`, close codes | `Activity`, `Outlook`, `Limits`, `Failure`, the header comment, `LiveFrame` |
 | R32, R33 | leaving, removal and archiving do not end reading; a request to the live route that is not an upgrade is `invalid` | `RoomEntry`; `product:blabber/README.md`, "The live socket" |
 | R35 | the order of the refusals of attach and join | `AttachRequest`, `JoinRequest` |
+| R37 to R48 | search: blank query, order of refusals, empty scope, archived rooms, the room limit, count scope, paging, the retry answer, retention, sender, scores, the indexing preference | `SearchRequest`, `SearchHit`, `SearchResult`, `Failure`; section 8.8 |
+| R49, R50, R52 | the scheme's case; two credentials; the routes without a credential | the model's header comment; sections 4.4, 4.5 |
+| R51 | the account plane's error body; `Retry-After` on every 429 and 503 | the header comment, `Failure`; section 4.6 |
+| R53 | the live socket's behaviour as built and reviewed, where the comments were silent | `LiveFrame`; section 7.2 |
 
 ### 6.3 One version: 0.2.0
 
 The product speaks 0.2.0 and nothing else. `GET /api/versions` reports `current` and `minimum` as 0.2.0 and
 lists that one version. `GET /api/versions` and `GET /api/v1/health` are served without a version check and
-without a credential; every other route checks the header first, before the credential. There a request without
-`X-Blabber-Version` is served as 0.2.0, and a version that is not listed, or the header twice, is
-`version-mismatch` (400; R10, R16) **[repo]** (`product:blabber/server/src/main/scala/blabber/http/Http.scala`: the
-two discovery routes are answered by `open`, which reads no header; every other route passes `admitted`, which
-checks the version and then the caller).
+without a credential; every domain route under `/api/v1/` (the live upgrade included) checks the header first,
+before the credential. There a request without `X-Blabber-Version` is served as 0.2.0, and a version that is not
+listed, or the header twice, is `version-mismatch` (400; R10, R16) **[repo]**
+(`product:blabber/server/src/main/scala/blabber/http/Http.scala`: the two discovery routes are answered by `open`,
+which reads no header; every domain route passes `admitted`, which checks the version and then the caller). The
+account plane under `/api/account/` and the page's files read no version header: the first speaks the shared account
+protocol, the second serves whatever version the snapshot holds (section 7.1).
 
 Why 0.1.0 is not served beside it. Baboon's usual rule is that a server keeps every earlier version
 registered, because clients move separately. Three facts make the pilot's version an exception:
@@ -1003,13 +1240,21 @@ A Pi session that was saved as enabled against the pilot needs `/blabber enable`
 | any other `GET` outside `/api/` | a file of the web root | none |
 | anything else under `/api/` | `not-found` | — |
 
+**Five boundaries, as built** (`product:blabber/server/.../http/Http.scala`, `dispatch`):
+
+| Boundary | Paths | Version header | Caller | Error body |
+|---|---|---|---|---|
+| Discovery | `GET /api/versions`, `GET /api/v1/health` | not read | none; Host and Origin not judged (R52); answered also while a reload failure stands | the DTO |
+| Domain | every other path under `/api/v1/`, the live upgrade included | checked first | the credential kind of section 4.4 through `ServiceCallers` | `Failure` |
+| Account plane | every path under `/api/account/` | not read | the shared plane's boundary (section 4.6) | `{error:{code,message}}` (R51) |
+| Page | every other `GET` outside `/api/` | not read | none; the transport rule (one allowed `Host`, at most one allowed `Origin`) | `Failure`, with the page's headers |
+| Proxy | the module's listener in front of all of them | — | — | its own fixed 503 (domain-shaped, also for account paths), 421, and 404 for `/` without a web root (section 11.3) |
+
 Every cookie-authenticated request to `/api/v1/` except `whoami` and the socket carries the actor header
 (section 4.5).
 
-**As built on `product/blabber`** **[repo]** (`product:blabber/README.md`, "API"): every route of the table
-except `search`, `capabilities`, `/api/account/v1/*` and the web root, which answer `not-found` until U13, U8 and
-U15 build them. Until U8 the only callers over HTTP are the configured bearer tokens; the routes of a person and
-of an administrator answer `forbidden` to them, and so does the live socket.
+**As built on `product/blabber`** **[repo]** (`product:blabber/README.md`, "API"): every route of the table except
+the web root, which came with U15. Section 4.4 has the credentials per route as built.
 
 Failures are a status with `Failure{code, message, reason}`: the pilot's codes **[repo]**
 (`pilot:blabber/README.md`, "API"), `version-mismatch` (400), and the reasons of ruling R27. `rate-limited` may
@@ -1018,28 +1263,53 @@ answer any route, always with `Retry-After`; this server limits only `post` and 
 credential id of a request that succeeded. A credential id is now also `issued-<uuid>` or `session-<uuid>`; the pilot's pattern
 for token ids must not be applied to it **[survey]**.
 
-**The static web root.** The server serves the dashboard from a configured `webRoot`, as Haystack does: a
-regular file whose real path stays inside the root, `index.html` for `/`, no fallback for unknown paths
-**[repo]** (`haystack/server/src/main/scala/haystack/http/Http.scala:343-355`). In the Home Manager deployment
-the proxy serves these files itself and passes only `/api/` to the server **[repo]**
-(`nix/hm/agentic-services-server.nix:245-248`). The security headers of the page (content security policy,
-`nosniff`, no framing, no referrer) are therefore set in both places, and U15's exit check must assert them
-through the proxy. The
-dashboard survey looked only at the server's static route.
+**The static web root.** Built in U15 and merged at `ec3a7f92` **[repo]** (`product:blabber/README.md`, "The web
+root"). The server serves the dashboard from the required member `webRoot` (an absolute directory, or `null` for a
+server without a page) out of a snapshot that `serve` and `check-config` load once at start into memory; no request
+touches the file system (rule 9.18 has the loading rules, the limits and the residual of Q233). A `GET` outside
+`/api/` names a snapshot file exactly by its decoded segments, `/` names `index.html`; an empty or dot segment, an
+encoded separator or a trailing slash names nothing; anything else is `not-found`, with no fallback to the index.
+The Host and Origin rule of section 4.5 applies to page files (unlike Haystack, which serves its page without a
+Host check; a ruling of the orchestrator for U15). Every file the server's web-root route serves, and every refusal
+that route answers while a web root is configured (`not-found`, `forbidden`), carries the page's headers: a content security policy (`default-src 'self'` and `frame-ancestors 'none'` among its
+directives), `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`, `Referrer-Policy: no-referrer`. Hashed
+build files are cached for a year as immutable with a content `ETag` (a weak `If-None-Match` gives 304); every other
+file is `no-store`.
+
+Revision 2 said that the module's proxy serves these files itself and passes only `/api/` to the server, as for
+Haystack. As built, the module's listener passes `/` to the server too (section 11.3), so the server alone sets the
+page's headers; the check `blabber-proxy` asserts that the listener passes them unchanged. Answers the listener makes
+itself carry none of them: the 421 for a foreign `Host`, the 404 for `/` with `webRoot = null`, and the fixed 503
+when the backend is unreachable. This is a difference from
+the precedent, which the orchestrator will tell the owner (`RESUME.md`, 14:05 UTC).
 
 ### 7.2 The live protocol
 
-Built in U9 and merged into `product/blabber` at `2c444ad4` **[repo]** (`product:blabber/README.md`, "The live
-socket"). Until U8 no browser can open it: every caller holds a bearer token, which it refuses. The bullets say
-what the socket does; the README has the details.
+Built in U9, merged into `product/blabber` at `2c444ad4`, and joined to browser sessions by U8 **[repo]**
+(`product:blabber/README.md`, "The live socket"). The bullets say what the socket does; the model's comment of
+`LiveFrame` and the README have the details.
+
+**R53. Where the contract's comments were silent about the live socket and the server made a choice, the server's
+behaviour as built and reviewed is the rule**, unless it contradicts R49 to R52. U8 wrote each such choice into the
+model's comment of `LiveFrame` (appendix A): nothing is sent on connecting; a socket owes a close, then control
+frames, then `rooms`, then pending rooms by room id; a room hint carries the head when it is written, one hint per
+room per send, without a deadline; a written sight of a person and a withdrawal are commits of the room; an
+administrator's sockets are offered every room's commits and get `rooms` whenever the set of readable rooms changes
+(any new room); an account change sends `rooms` or closes with 4401; the client's close is answered with 1000; a
+text frame beyond the frame limit ends the connection without a close frame; the heartbeat's first ping comes one
+heartbeat after the open with an 8-byte payload.
 
 - **Hints only.** A frame says that something changed, never what. The browser then reads through the ordinary
   authorised routes. Correctness does not depend on a frame arriving.
-- **Upgrade.** In this order: the version header; the caller, where a bearer token is `forbidden` and is not
-  upgraded, and a missing or invalid credential is upgraded and closed at once with 4401, so that the browser can
-  tell "signed out" from "server down" (Haystack's handshake **[repo]**,
-  `haystack/server/src/main/scala/haystack/http/Http.scala:371-416`); exactly one `Origin`, the service's own,
-  otherwise `forbidden`. A request that is not a WebSocket upgrade is `invalid` (400; ruling R33).
+- **Upgrade** (R53, R33, R49, R50; the comment of `LiveFrame`; `Http.live`), the first that applies: the version
+  header (`version-mismatch`); the transport rule (one allowed `Host`, at most one allowed `Origin`: otherwise
+  `forbidden`, 403, before anything of a credential); a bearer token, in any case of the scheme, `forbidden` and not
+  upgraded; then exactly one `Origin`, one of the service's (`forbidden`); then a valid HTTP/1.1 WebSocket handshake
+  (`invalid`, 400; a request that is not an upgrade is `invalid` too, R33); then, without a credential that
+  authenticates (none, an unknown, ended or disabled one, two credentials), the socket is opened and closed at once
+  with 4401, so that a browser can tell "signed out" from "server down" (Haystack's handshake **[repo]**,
+  `haystack/server/src/main/scala/haystack/http/Http.scala:371-416`); beyond the socket limits it is opened and
+  closed with 1013. `POST /api/v1/live` is `not-found`.
 - **Frames from the browser.** One unfragmented text frame per `ping`, with a nonce and the client's time; `room`,
   when present, names the room that a visible tab shows, and is the socket's presence report (section 5.1).
   Anything else closes the socket.
@@ -1060,14 +1330,16 @@ what the socket does; the README has the details.
   a member, so its hints go on (ruling R32). Haystack's hub checks only that the session is live and sends every
   change to everybody **[repo]** (`haystack/server/src/main/scala/haystack/http/LiveHub.scala:44-52`); that was
   not copied.
-- **Loss of access in the browser.** On `rooms` the page reads `whoami` and `rooms` again. A room that is no
-  longer in the list is dropped from the page with everything cached for it: timeline, roster, drafts shown
-  for it. The same happens when a read of an open room answers `not-found` or `403`. On 4401 or a `401`
-  everything is dropped.
-- **Resynchronisation by cursor.** The browser keeps, per open room, the highest sequence it has applied. On a
-  `room` hint with a higher head, on reconnect, on return to a hidden tab, and on a timer, it calls `history`
-  with `after` and repeats until `next` equals `head` (section 7.3). Messages are keyed by room and sequence,
-  so a message that arrives twice is applied once. The roster and the room list are simply read again.
+- **Loss of access in the browser** is the dashboard's rule 9.13: on `rooms` the shell reads the identity and the
+  workspace the list, after purging privileged data if it holds any (9.13.7); a room that answers `not-found` or
+  leaves the list is dropped with everything cached for it (9.13.8); a `403` to an ordinary read, a 4401 and a `401`
+  end the workspace (9.13.3).
+- **Resynchronisation by cursor.** The browser keeps, per open room, its cursor. On every `room` hint, whatever
+  its head, it reads the room list again and, for an open room, reads its roster and calls `history` with `after`
+  from its cursor, repeating until the answer's `next` equals its `head` (section 7.3); the frame's head is neither a
+  threshold nor a target, because a roster or presence change sends a hint without moving the head. On every open
+  of the socket, on the return of a hidden tab and on a timer it reads all of it. Messages are keyed by room and
+  sequence, so a message that arrives twice is applied once (rule 9.14).
 - **Heartbeat.** Every 30 s the server checks the session and sends a control ping; when the previous ping got no
   pong, it closes with 1001. The interval is one object (`LiveTiming.Production`) that tests replace. The browser
   sends its `ping` every 10 s and expects the `pong` within 5 s, Haystack's browser values **[survey]**
@@ -1080,19 +1352,22 @@ what the socket does; the README has the details.
   peer closed; 1001 the server's heartbeat was not answered; 1003 a frame that is not text; 1007 a text frame that
   is not a valid ping; 1009 a fragmented message; 1013 too many sockets, too many frames waiting, or an outage:
   retry later.
-- **The seam for accounts.** The socket asks the account system through the port `http.LiveSessions`: whether
-  the `Origin` of an upgrade is the service's own, and the standing of a browser session (live or not, an
-  administrator or not). Its only implementation today admits no origin and knows no session. U8 implements it,
-  and calls `LiveHub.endSession` after a logout, a replacing login or a revocation, and `LiveHub.accountChanged`
-  after a change of an account's role, enabled state or display name **[repo]** (`product:blabber/README.md`,
-  "For the accounts unit").
+- **Accounts.** The upgrade takes its caller through the shared `ServiceCallers` like every route (section 4.4);
+  the standing is checked again through the shared `recheck` on every received frame, on every heartbeat and
+  before every frame sent but a close; the account events reach the hub as section 4.7 says. The read of the rooms
+  judges the session in its own transaction: a session that ended since the socket's check closes it with 4401,
+  and an ended session's close replaces any other close not yet written (U8's review, finding F05). An
+  authenticated upgrade's 101 renews the session's cookie; a refused or signed-out one sets none **[repo]**
+  (`product:blabber/README.md`, "The live socket", "Accounts").
 - **One replica.** The hub is process-local, like the pilot's room signals. A second replica would need a
   shared signal; that is not in this step.
-- **Tests.** The server's suites on the merged tree: 545 cases, 163 of them on PostgreSQL, run by the merging
-  agent in its inner loop **[run]** (a builder's run on `2c444ad4`; the log, 19:05). As Nix checks on this tree, `blabber-jvm` and
-  `blabber-native` have not run yet; the verification of record is queued (section 13). The upgrade runs on the
-  JVM in tests, through a test stand-in for browser sessions; on the native executable only the refusal of a
-  bearer caller is shown **[repo]** (`product:blabber/README.md`, "Disconnects").
+- **Tests.** The hub's visibility cases (`LiveContract`) run against both stores, the socket's protocol
+  (`LiveSuite`) behind the Ember listener with real sessions; `blabber-jvm` passed with 651 cases (231 on
+  PostgreSQL) in the orchestrator's verification of record on `25b2e889` and is reused on identical inputs since
+  **[run]**. The live cases of the client contract suite run in memory, behind the bridge and against a throwaway
+  JVM server (U9b, U8). On the native executable only the refusal of a bearer caller's upgrade is shown
+  **[repo]** (`product:blabber/README.md`, "Disconnects", "Tests"); an upgrade with a browser session on the native
+  executable is not covered by any check yet (section 14, item 1).
 
 ```mermaid
 sequenceDiagram
@@ -1118,7 +1393,7 @@ sequenceDiagram
 | Order | `post` locks the room row and takes `last_seq + 1` in the storing transaction **[repo]** (`pilot:blabber/README.md`, "Order") | `say`, and the System messages of topic, archive and unarchive, use the same path. |
 | Idempotent post | the same sender and `requestId` replay the stored result **[repo]** (`pilot:.../ChatService.scala:158-159`), but only for a sender that is still active (line 155) | The lookup comes first and covers a sender that has left or whose room is archived (section 5.5). `say` the same, keyed by the person's participant. |
 | Visibility | one statement decides membership and reads the messages **[repo]** (`pilot:.../PostgresChatStore.scala:182-195`) | The matrix of section 5.6, evaluated the same way for `history` in both directions, the unread counts, the hits of search and the hint check. |
-| Long poll | arm, read, wait; read once more at the deadline **[repo]** (`pilot:.../ChatService.scala:203-221`) | Unchanged. The acknowledgement belongs to the state that produced the answer (ruling R17); the activity a pull reports is recorded once, when the server admits it (R34). The authority checks of section 4.7 come with U8. People do not long-poll. |
+| Long poll | arm, read, wait; read once more at the deadline **[repo]** (`pilot:.../ChatService.scala:203-221`) | Unchanged. The acknowledgement belongs to the state that produced the answer (ruling R17); the activity a pull reports is recorded once, when the server admits it (R34). The authority checks of section 4.7 are built (U8). People do not long-poll. |
 | At least once | the session owns its cursor in its journal | Unchanged. The browser's cursor is in memory; a reload starts from the newest page. |
 | Signals are an optimisation | a client catches up from the store by its cursor | The same sentence holds for live frames. |
 
@@ -1175,7 +1450,7 @@ Changes to Blabber's own tables, as built **[repo]** (`product:blabber/migration
   the topic with its id, handle and kind; absent exactly for `Archived` and `Unarchived`, which no participant of
   the room causes. `sender_owner` is never null: it is the account that posted or caused the message. The agent
   columns are present exactly when `sender_kind` is `agent`.
-- `declared_ids` (section 4.3); it exists and nothing uses it yet.
+- `declared_ids` (section 4.3), used by U8's installation of the declared directory.
 
 **System messages.** Their invariants, in storage and on the wire:
 
@@ -1217,12 +1492,13 @@ nothing else; so is an archive call that found the room as requested and changed
   sweeper, measured as section 5.1 says (ruling R22). A session that comes back attaches again, as after a
   detach.
 - New, built: the live socket's limits (section 7.2).
-- New: search page limit 50; query text at most 2,048 UTF-16 units, the adapter's own bound **[repo]**
-  (`shared/retrieval-postgres/.../PostgresRetrieval.scala:293`); at most 512 rooms in the scope of one search.
+- New, built (U13): search page limit 50; query text at most 2,048 UTF-16 units, the adapter's own bound **[repo]**
+  (`shared/retrieval-postgres/.../PostgresRetrieval.scala:293`); at most 512 rooms in the scope of one search; an
+  offset below the mode's ranking window (section 8.8).
 - New, built: the unread counts of the room list stop counting at 1,000.
-- Attempt limits of login, signup and recovery are the shared ones, in memory, with the per-client limit on
-  password logins that the fix of Q214 adds **[repo]**
-  (`shared/service-auth/README.md:148-161`). The proxy passes the client address in `X-Forwarded-For`
+- Attempt limits of login, signup and recovery are the shared ones, in memory **[repo]**
+  (`shared/service-auth/README.md:148-161`); a declared login is guarded per client address by the shared
+  `AttemptLimiter`, 10 a minute (section 4.6). The proxy passes the client address in `X-Forwarded-For`
   **[repo]** (`nix/hm/agentic-services-server.nix:208`); the server trusts that header from a loopback peer
   only, as Haystack does **[repo]** (`haystack/.../http/Http.scala:160-161`).
 
@@ -1249,13 +1525,14 @@ straight to a place in the timeline. Short messages may rank poorly by meaning; 
 (section 8.7), not a reason to start with windows.
 
 Which messages are indexed is decided (Q207): room messages and direct messages, in one index, each under its
-sender's indexing preference. Nothing of this section is built yet (U13).
+sender's indexing preference. Built in U13 and completed for the account-controlled preference by U8; section 8.8
+summarises it as built **[repo]** (`product:blabber/README.md`, "Search").
 
 The projection of an indexed message:
 
 | Part | Value |
 |---|---|
-| Source id | `<room>/<seq>`. Room ids are never reused and sequences never repeat. |
+| Source id | The room and the sequence in a fixed-width alphabet whose base64url form the library compares, so that sources of equal score are ordered by room and numeric sequence and a hidden message moves no visible one past another (U13's review, finding F5). Room ids are never reused and sequences never repeat. Revision 2 proposed `<room>/<seq>`; no deployment holds a source of that form. |
 | Version | The projection policy id: a fixed name and `maxChunkBytes`. A message never changes, but its chunks depend on that setting, and the adapter refuses to store a source again under the same version with other chunks **[repo]** (`shared/retrieval-postgres/.../PostgresRetrieval.scala:132`). So a changed setting is a new version (section 8.4). |
 | Chunks | The body, split at `maxChunkBytes` on code-point boundaries. With the default of 8,192 a message is one chunk. Nothing else: no handle, no room, no identification, no text of the message it replies to. |
 | Attributes (exact-match filters) | `room`, `direct`, `senderOwner`, `senderKind`. Not the self-reported identification: it is not trustworthy as a filter. |
@@ -1264,15 +1541,17 @@ The projection of an indexed message:
 | Expiry | Creation time plus the room's retention. The adapter hides an expired source at query time, before any sweep **[repo]** (`PostgresRetrieval.scala:284`). |
 
 System messages are not indexed. The write is in the transaction that stores the message, as the adapter
-requires **[survey]** (`shared/retrieval-postgres/README.md:6`). The in-memory store has no index; search is
-tested on PostgreSQL only, as in Haystack **[survey]**.
+requires **[survey]** (`shared/retrieval-postgres/README.md:6`); a post or say that rolls back leaves nothing. The
+in-memory store has a lexical index of its own (`storage.MemorySearchIndex`), a second implementation of the
+library's guarantees without an embedding profile, so the search contract runs on both stores; semantic and hybrid
+search are tested on PostgreSQL with a scripted endpoint **[repo]** (`product:blabber/README.md`, "Tests").
 
 ### 8.2 The preference, and what leaves the machine
 
-`IndexingService` gets a fourth case, `Blabber` **[repo]**
-(`shared/service-auth/.../IndexingPreferences.scala:7-11`). Blabber constructs the adapter in its
-account-controlled form, like Haystack **[repo]** (`haystack/server/src/main/scala/haystack/Main.scala:80`).
-The server flags `defaultEnabled`, `allowOptIn`, `allowOptOut` are the shared ones.
+`IndexingService` has a fourth case, `Blabber`, since stage 3. Blabber constructs the adapter in its
+account-controlled form, like Haystack and Manure: `PostgresRetrieval(namespace, profile, IndexingService.Blabber,
+indexing, SemanticScan.Exact)` **[repo]** (`product:blabber/README.md`, "Search", "The preference"). The server flags
+`defaultEnabled`, `allowOptIn`, `allowOptOut` are the shared ones. What "off" does is ruling R48 (section 8.8).
 
 **The defaults, and what they mean here.** As in the other services, indexing is on for every account, and a
 person can neither opt in nor opt out unless the operator sets the flag that allows it **[repo]**
@@ -1281,9 +1560,14 @@ configured, every direct message is sent to the endpoint. The sender cannot prev
 themselves unless the operator sets `allowOptOut`; the recipient never has a say, because the preference that
 counts is the sender's. An administrator can override an account's value in either direction.
 
-What "indexing off" means for an account in Blabber: its messages are not embedded and are not found by
-search, by anybody. Delivery, the timeline and history are not affected. `docs/indexing-preferences.md` gets
-that sentence.
+What "indexing off" means for an account in Blabber, as an operational guarantee (R48, section 8.8): from the
+change on, nobody's search finds or counts its messages, and Blabber starts no new embedding request with their
+text; what was embedded before is kept. Two exceptions of the shared library remain (section 4.11): a request whose
+grant committed before the change can still be sent after it, and a batch size changed while a job is paused resends
+a partly accepted batch. Delivery, the timeline and history are not affected. And the setting governs only Blabber's
+own embedding: text that an agent receives by `pull`, `read` or `search` enters its transcript and leaves through
+whatever archives that transcript (path 3 below), whatever the sender's preference says.
+`docs/indexing-preferences.md` gets that statement.
 
 **Three independent ways in which chat text leaves the machine.** Each exists or not by its own
 configuration.
@@ -1314,8 +1598,7 @@ the endpoint from the configuration stops further sending and recalls nothing th
 
 The rule to enforce is the matrix of section 5.6: a caller finds a room message when their account is a
 member of the room now; a direct message when their account is a party and a member; an administrator as
-Q209 says; nothing from an archived room unless asked. Search in Blabber's server is not built yet (U13); the
-shared part is.
+Q209 says; nothing from an archived room unless asked. Built in U13 on the shared part that U7 built.
 
 Before this step the adapter matched **one** principal per query against the audience of each source, inside the
 SQL of every candidate leg and count **[repo]** (`shared/retrieval-postgres/.../PostgresRetrieval.scala:279-285`
@@ -1355,8 +1638,8 @@ breaks its rule.
   query text is not sent to the endpoint. More than 512 rooms is `invalid`, with the advice to name a room. The
   library bounds labels, not rooms, so Blabber enforces its limit of rooms itself.
 - Membership changes, archiving and a demotion need no index writes. They change the set.
-- What an empty scope answers, which check comes first and an archived room named without `includeArchived` are
-  pinned by the search unit together with the server's search (ruling R7).
+- What an empty scope answers (R39), which check comes first (R38), an archived room named without
+  `includeArchived` (R40) and how the 512 rooms are counted (R41) are settled by the rulings of section 8.8.
 
 **When things are evaluated.** The adapter's own second check, `visible`, takes the same
 principals and the same time as the query it is given **[repo]** (`PostgresRetrieval.scala:360-378`). Checking
@@ -1372,21 +1655,33 @@ that expired meanwhile. So the page is built as follows.
    from Blabber's own table under the timeline's rule, with expiry judged at `now`.
 4. If the two scope reads differ, or a hit's message is gone or hidden, the whole page is discarded: hits,
    total and pending. Step 3 runs again, at most twice more; after that the answer is `unavailable` with
-   `Retry-After`. A page is never returned with hits removed and its old counts.
+   `Retry-After` (R44). A page is never returned with hits removed and its old counts.
 5. The answer carries each message as it was read in step 3, not text from the index.
+
+As built **[repo]** (`product:blabber/README.md`, "Search", "One state"): after the query vector the caller's
+standing is read again (`Callers.recheck`), and that caller reads the page and its re-reads; the scope is read in
+the transaction that asks the index and again after it, with every hit's message read under the reader's own
+predicates (membership and party, as `history` reads); and every hit is checked by the shared library at delivery
+(`PostgresRetrieval.visible`, on a fresh snapshot, as Haystack checks its hits): its owners still indexed, its
+version and generation still the ones read. A sweep, a removal, an archive or an owner's opt-out committed in between
+discards the page (U8's review, finding F03). After three reads the answer is `unavailable` with `Retry-After: 1` and
+the message "what this search may see is changing; retry". A hit outside the query's scope is a violated invariant
+(503, logged by class name), never an answer.
 
 The transaction runs at the default isolation; the shared runtime does not let a service change it **[repo]**
 (`shared/service-runtime/.../GuardedConnection.scala:71`), which is why the scope is read twice rather than
 pinned by a snapshot.
 
-**Tests** (U13), on PostgreSQL: a room message is found by a member and by an account that joined later, not
-by a non-member; a direct message only by its parties; a total never counts what the caller may not see; an
-account with no rooms gets the empty answer and the scripted endpoint sees no request; `includeArchived`
-false and true; a membership change, an archive and an expiry placed between the embedding call and the
-transaction change the page, never only its hits; an administrator with a browser session, with `othersDirect`
-off and on, and with a bearer token; a bearer token whose account has only left participant records finds the
-messages of those rooms, and of an archived one among them only with `includeArchived`; a sender who opted out is
-not found.
+**Tests**, as built **[repo]** (`product:blabber/README.md`, "Tests"): `application.SearchContract` on both stores
+(by words) holds the visibility table (every kind of caller against every kind of message, direct messages in an
+archived room included, with the service's `othersDirect` on and off, `total` and `pending` included), the comparison
+of every answer a non-party gets with and without a direct message between others, the order of the refusals (R38),
+the scope limit, paging, expiry and retention, and a rolled-back post; `storage.PostgresSearchSuite` holds the same
+table and comparison for Semantic and Hybrid with a scripted endpoint, hidden sources nearer to the query than every
+visible one, the statements of a semantic query (no count of the namespace, no index walk), the purge by retention in
+every table of the library, the two admissions of the endpoint, commits during the query's embedding and between the
+scope's reads; `PostgresAccountRacesSuite` the caller's standing during the embedding wait;
+`PostgresIndexingPreferenceSuite` the cases of R48.
 
 ### 8.4 Retention, deletion and rebuilding
 
@@ -1400,11 +1695,15 @@ not found.
 - **A changed policy rebuilds the index.** The version of every source is the policy id (section 8.1), and
   the adapter's profile is the embedding space with that id. Changing `maxChunkBytes`, the embedding model, its
   revision or its dimensions therefore changes the target of every source. At the next start the server
-  projects every retained message again, in batches on the background admission, as Haystack reprojects its
-  items at start **[repo]** (`haystack/server/src/main/scala/haystack/Main.scala:83`). Word search covers a
-  message as soon as it is projected again; semantic search when the worker has embedded it, and the pending
-  count shows the difference until then. The same pass applies a change of which messages are eligible (a
-  source that should no longer be indexed is taken out of the index).
+  projects every retained message again, as Haystack reprojects its items at start **[repo]**
+  (`haystack/server/src/main/scala/haystack/Main.scala:83`). As built, the pass runs after the migrations, room by
+  room under the room's lock, under the current policy and profile; the preferences need nothing, because they are
+  read at query time. Before it, a retained message that the library could not accept under the configured
+  `maxChunkBytes` (more than 100,000 chunks) refuses the start with one line that names the member and carries no
+  text or id (U13's review, finding F10) **[repo]** (`product:blabber/README.md`, "Search", "At start"). Word search
+  covers a message as soon as it is projected again; semantic search when the worker has embedded it, and the
+  pending count shows the difference until then. A start takes longer with more retained messages (about ten
+  statements each; `product:blabber/README.md`, "Known limits").
 - A rebuild sends every retained, eligible message to the endpoint again. It does not recall what an earlier
   profile sent.
 
@@ -1429,10 +1728,13 @@ scope, the ranking limit and `pending`, the number of sources in scope that are 
 - **The `direct` filter.** Absent means both kinds in one ranking; `true` only direct messages; `false` only
   room messages.
 
-The client rule is the repository's **[repo]** (`haystack/docs/api.md:134-145`): without a chosen mode the
-client asks for hybrid when the capabilities list it, else lexical with a visible notice; a defaulted hybrid
-that fails for a stated reason is run once more as lexical with the notice; an explicit mode is never
-replaced; `pending > 0` is shown. One consequence is specific to chat: hybrid and semantic search see a
+The client rule, as the repository's precedent states it **[repo]** (`haystack/docs/api.md:134-145`) and as it
+applies to Blabber's answers (which carry no reason for a search refusal, R27, R44): without a chosen mode the client
+asks for hybrid when the capabilities list it, else lexical with a visible notice; an explicit mode is never
+replaced; `pending > 0` is shown. **One retry rule**, by `Failure.code` and `Retry-After`, never by the text: an
+`unavailable` answer is retried once after the stated wait, with the capabilities read again; a page after the first
+stays in the mode the search started in, because a page of another ranking can omit or repeat hits; an automatic
+fallback to lexical happens on the first page only, and only for a mode the client chose itself. One consequence is specific to chat: hybrid and semantic search see a
 message only after the worker has embedded it, while lexical search sees it at once **[survey]**. The
 dashboard shows the pending count for that reason.
 
@@ -1441,13 +1743,11 @@ dashboard shows the pending count for that reason.
 In the dashboard: section 9.8. For agents, Q208 decided: `search` and `capabilities` admit a bearer token, and
 the scope of a token's search is every room of which its account is a member, the same as for a browser session
 of the account that is not an administrator's **[repo]** (`product:blabber/models/current.baboon`, comment of
-`SearchRequest`). A token is never an administrator's, so `othersDirect` is `forbidden` for it. Until U13 both
-routes answer `not-found` on the server, and the in-memory service of the client suite registers its search cases
-only for a world that declares search built (ruling set 3).
+`SearchRequest`). A token is never an administrator's, so `othersDirect` is `forbidden` for it. Both routes are
+built (U13), and the client suite's search cases run in memory, behind the bridge and against a throwaway server.
 
-The extension's tool gets an action `search` (unit U5b) that calls the same route with the session's token; its
-result reaches the model framed like `read`. The admission of
-the two routes and the scope are part of the server's search unit (U13) and of the client contract suite.
+The extension's tool has an action `search` (U5b) that calls the same route with the session's token; its result
+reaches the model framed like `read` (section 10.3).
 
 Configuration: the top-level `indexing` block, and a block `retrieval`:
 
@@ -1476,10 +1776,104 @@ not that results are good. The plan follows that line.
 | No private indexed content to external models without authorisation | The corpus is synthetic. Live-provider runs send only it. No message of the pilot or of the owner's instance is used for evaluation unless the owner authorises that explicitly. |
 | Reproduce a failure before changing ranking | This step changes no ranking. It ships the shared ranking as it is. |
 | Ground truth separate from the task; same corpus, configuration and metrics for baseline and candidate; held-out cases | U14 declares the metrics (recall at 10, mean reciprocal rank) and keeps a held-out part of the corpus. Its output is a baseline of lexical against hybrid, not a tuning. |
-| Scripted runs establish workflow only | The verify target contains the scripted-provider cases (projection, worker, visibility, the fallback notice). The baseline with a live provider is an on-demand run, reported separately and never as part of verify. It runs once before the final landing (U20 names its report). |
+| Scripted runs establish workflow only | The verify target contains the scripted-provider cases (projection, worker, visibility, the fallback notice). The baseline with a live provider is an on-demand run, reported separately and never as part of verify. It gates switching an embedding endpoint on in a deployment, not the landing (U14, section 13.3). |
 | No test whose subject is test tooling; no skipped case; the timing rule | Worker lease and poll interval are constructor parameters; a separate case asserts the production values. |
 
 No claim about the quality of Blabber's search is made by this step.
+
+### 8.8 Search as built, and the rulings R37 to R48
+
+Built in U13 (merged as `814844d5`, 21:56 UTC on 2026-11-27), completed by U8 for the account-controlled preference
+**[repo]** (`product:blabber/README.md`, "Search"; the model's comments of `SearchRequest`, `SearchHit`,
+`SearchResult`).
+
+**Labels and principals.** A room message of room R carries the audience `r:R`; a direct message carries
+`d:R:<account>` for each party (its sender's account and each recipient's) and `x:R`. A query carries, for each room
+of its scope, `r:R` and `d:R:<caller's account>`, and `x:R` only when the caller asked for `othersDirect` and may
+(an administrator on a browser session where `administrators.othersDirect` allows it). The library matches the set
+inside the one statement that ranks, counts, pages and computes `pending`, so neither a hit, `total` nor `pending`
+counts what the caller may not see. Joining, leaving, a removal and an archive write nothing to the index; they
+change the scope.
+
+**The exact scan, and the size it is meant for.** Semantic and Hybrid rank by an exact scan over the published
+chunks the caller may see (`SemanticScan.Exact`, a parameter U13 added to `shared/retrieval-postgres`; Haystack and
+Manure name their present value `SemanticScan.Adaptive` explicitly). No row hidden from the caller chooses the path
+or takes part in an index walk, so hidden rows change no hit, score, `total` or `pending` (U13's review: the first
+build chose between an exact scan and the HNSW index by counts that included hidden rows). The cost is a cosine
+distance for every published chunk in the caller's scope per semantic query, linear in that scope, without the HNSW
+index. It is meant to hold to about the library's own exact-scan bound, 20,000 published chunks in one caller's
+scope, at interactive latency; beyond it a search slows in proportion. No timing was measured for Blabber.
+
+**Two admissions of the endpoint.** Queries and documents have a client each (`retrieval.EmbeddingClients`), each
+with `maxConcurrent` running and `maxQueued` waiting requests and connections of its own, so the indexing worker
+cannot fill the queue a query waits in. The endpoint therefore sees up to twice `maxConcurrent` requests at once.
+The worker is the library's `IndexingWorker`, started as Haystack starts it, on the background admission beside
+retention; a failed attempt is requeued with the library's back-off (2 s doubling to 5 min, on the service's clock).
+Without an endpoint no job is queued and no worker runs.
+
+**Limits checked at start.** `check-config` and `serve` refuse a `retrieval` block that cannot work, without any
+secret: a `maxChunkBytes` under which a body of `limits.bodyBytes` could need more than the library's 100,000 chunks
+per source; with an endpoint, a chunk with the document prefix beyond `maxInputBytes`, a `batchSize` beyond
+`maxBatch`, a largest document request or largest query (counted with every character escaped as the shared client
+serialises it) beyond `maxRequestBytes` or `maxInputBytes`, and a `maxResponseBytes` below the smallest answer the
+shared client decodes for a full batch. Every size is counted with bounded integer arithmetic, never built (U13's
+review, findings F8 and F9). The Home Manager module refuses the same combinations at evaluation (section 11.3).
+The search route has a request-size bound of its own that holds the largest legal search request whatever the
+posting limits (F11).
+
+**The rulings** (set 6; each is in the model's comments):
+
+- **R37.** A blank `query` is `invalid` (only white space and line terminators as JavaScript's `trim` removes them).
+- **R38. Order of refusals** of `POST /api/v1/search`: an undecodable body or a malformed room id is `invalid`; then
+  a named room that is absent or that the caller may not read is `not-found`, with the same code and message in both
+  cases, before any other member is judged; then the remaining members (`query`, `limit`, `offset`, `sender`) are
+  `invalid`; then `othersDirect` without the right to it is `forbidden`; then a mode the server does not serve is
+  `unavailable`; then a scope of more than 512 rooms is `invalid`; then an empty scope gives an empty result; then
+  a failed query embedding is `unavailable`.
+- **R39.** An empty scope answers with the requested mode, its `countScope` and `rankingLimit`, `total` 0 and
+  `pending` 0, and does not call the embedding endpoint.
+- **R40.** A named archived room without `includeArchived` gives an empty result; the flag filters, it is no error.
+- **R41.** The limit of 512 rooms is counted after archived rooms are dropped; a named room counts as one.
+- **R42.** `countScope` is `ExactMatches` (Lexical: `total` counts every match, no `rankingLimit`, `pending` 0) or
+  `CandidateWindow` (Semantic and Hybrid: `total` counts the candidate window, `rankingLimit` 1,000 or 2,000), as the
+  shared library reports it.
+- **R43.** An `offset` at or beyond the mode's ranking window (`rankingLimit`) is `invalid`; a client pages within
+  `rankingLimit`.
+- **R44 (as amended at 21:34 UTC).** While what the caller may see is changing under a search (the scope changed on
+  each of the server's bounded re-reads), the answer is `unavailable` with HTTP 503 and `Retry-After`, with a message
+  of its own and no new reason value. A client retries after the stated time and classifies by the code, never by
+  the text (R27). An answer that asks to retry must never depend on the existence of a message the caller may not
+  read. (The amendment removed a second clause, a window while a change of an indexing preference was applied, and
+  added the last sentence.)
+- **R45.** Search never returns a message past its retention time, also before the sweep removed it; `history` may
+  still show it until the sweep, which purges it from the index.
+- **R46.** `sender` is an account id. A malformed one is `invalid`; a well-formed one without a visible message
+  gives an empty result, the same for an account that does not exist.
+- **R47.** Scores are comparable within one answer only; their scale differs per mode.
+- **R48** (a ruling of the contract's owner, the orchestrator, told to the owner and not confirmed by the owner).
+  The sender's indexing preference (Q207, "as in the other tools"): while it is off, no search by anybody finds or
+  counts that account's messages and no call to the embedding endpoint carries their text; what was indexed before
+  is kept, not purged; turning it on again resumes without sending unchanged text again; retention purges
+  regardless. (U13's first build purged on "off"; that was withdrawn.)
+
+**The preference as built** (U8; the library's account-controlled form with Blabber's key): every Chat message is
+projected with its sender's account as its owner, and the account's preference (its own choice and an
+administrator's override on the account plane's `/indexing` and `/admin/indexing`, under the configured policy; one
+row of the shared preferences table) is read by every query, count, `pending`, claim, acceptance and publication of
+the library. A change writes nothing to the index and waits for no room and no other account. While it is off,
+nobody finds or counts the account's messages, no job of theirs is claimed, and an answer of the endpoint to a
+request admitted before the change is not accepted; a message posted meanwhile is kept unindexed ("parked"); on
+again everything is found and the kept vectors are reused, so that, apart from the second exception below, only what
+was never embedded is sent. **R48 holds with two stated exceptions**, the limits of the shared library in section 4.11: a request whose grant committed before an
+opt-out can still be sent after it, and a batch size changed while a job is paused resends a partly accepted batch.
+The model's comment of R48 still says that the preference is "one constant of the server's configuration" until
+accounts exist; accounts exist since U8, and the comment's last clause ("a preference that changes while the server
+runs must meet R48") is what applies.
+
+**What a client must do with an answer**: modes come from `capabilities` (`modes` Lexical, with an endpoint also
+Semantic and Hybrid; `directModes` the same list); pages stay inside `rankingLimit` (R43) and in the mode the search
+started in; an `unavailable` with `Retry-After` is retried once after the stated time under the rule of section 8.5,
+and the two fixed texts of section 8.5 and R44's own text are shown, not parsed. The extension does this as section 10.3 says; the dashboard's search view is U18.
 
 ## 9. Dashboard
 
@@ -1487,9 +1881,20 @@ This section was the brief for the mockup. The owner confirmed the mockup, with 
 choice (Q217): 111 views in thirteen groups, twelve of the dashboard (groups 0 to 11) and one of the pane
 (group 12), published as the artifact `6f3c4f46995d44b8bd793829d60eeb4d`. The
 build brief of the dashboard and the pane is `docs/drafts/20261127-1900-blabber-dashboard-build-brief.md`: it
-names the confirmed behaviour, the decided wording and the view of each state. Where this section and the build
-brief differ, the build brief holds, because it records what the owner confirmed. Nothing of the dashboard is
-built yet.
+names the confirmed behaviour, the decided wording and the view of each state. The contract (the model's comments,
+the rulings) and the numbered rules 9.13 to 9.19 control behaviour, authority and data handling; the build brief
+controls presentation and wording where it is compatible with them, and rule 9.20 lists the accepted differences
+from the mockup.
+
+**State.** The dashboard's first part (U15: the shell, sign-in and the account pages through the shared module, the
+room list, the room page with the live timeline and the roster, Connect an agent, and the server's web root) is
+merged into `product/blabber` at `ec3a7f92`: the browser code `blabber/web` from `product/blabber-u15` at `beb537a0`,
+and the server's web root, the check `blabber-proxy` and the contract suite's shape checks from
+`product/blabber-u15p` at `7d5ba4c2`. Views covered, by its builder's report: 0a, 0c, 0h, 0j, 0k; 1a to 1g; 2a to 2j; 3a to 3e; 4a
+without its Join button; 7a to 7c, 7e to 7i; 10a to 10c; 11a, 11b (0b, 0d to 0g and 0i are the shared module's own
+states). Not covered: 1h to 1j and the join form (U16); 1k, 4b to 4d and 7d (U17); group 9 (U18). Until U17 the
+list and the rail show member rooms only, with no banner. Sections 9.13 to 9.20 state the rules the dashboard follows;
+U16 to U18 keep them, and their numbers are stable.
 
 ### 9.1 Stack and what is reused
 
@@ -1599,8 +2004,9 @@ opens at its newest messages.
 counter, Send.
 
 - Sending: the message appears in the timeline as pending.
-- Error, in place, told apart by `Failure.code` and `Failure.reason` (R27): `too-large` (beyond
-  `limits.bodyBytes`); `rate-limited`, with the wait of `Retry-After`; `conflict` with `duplicate-body` (the same
+- Error, in place, told apart by `Failure.code` first and `Failure.reason` where the contract defines one (R27):
+  the codes `too-large` (413, beyond `limits.bodyBytes`) and `rate-limited` (429, with the wait of `Retry-After`),
+  which carry no reason; `conflict` with `duplicate-body` (the same
   text within `limits.duplicateWindowMs`); `invalid` with `recipient-not-active`; `invalid` with
   `reply-audience`; `conflict` with `room-archived`. A reason the page does not know is shown as the generic
   refusal of its code.
@@ -1636,9 +2042,9 @@ account that is signed in now, with a notice "You are now signed in as bob".
 
 ### 9.5 Live behaviour, resynchronisation and loss of access
 
-- The page holds one socket. Frames are hints (section 7.2): on a `room` hint for the open room the page reads
-  forward from its cursor; for another room it reads the room list again; on `rooms` it reads its identity and
-  the list again.
+- The page holds one socket. Frames are hints (section 7.2; rule 9.14): on every `room` hint the page reads the
+  room list again and, for an open room, reads forward until `next` equals `head` and reads its roster; on `rooms`
+  it follows rule 9.13.7.
 - A connection that passed its heartbeat proves that the socket works, not that the timeline is current. After
   every reconnect, after the tab was hidden, and every 60 s, the page reads forward from its cursor and reads
   the roster again. Presence ages without any message being posted, so the roster is also read every 20 s
@@ -1646,20 +2052,21 @@ account that is signed in now, with a notice "You are now signed in as bob".
 - New messages are appended. When the reader is at the bottom, the view follows. When the reader has scrolled
   up, the view does not move, and a pill "3 new messages" offers the jump.
 - Loading older messages keeps the first visible message where it is.
-- A reply to an obsolete request is ignored: every read carries the room, the identity and the generation of
-  the view it was started for.
-- **Loss of access.** A room that is no longer in the list, or whose reads answer `not-found` or `403`, is
-  removed from the page with everything cached for it: timeline, roster, the draft shown for it. An
-  administrator who lost the role loses the rooms they are not a member of in the same way. Leaving a room,
-  being removed from it and its archiving do not take it out of the list (ruling R32).
+- A reply to an obsolete request is ignored: every read belongs to an authority epoch and, for a room, to the
+  room's data generation, and is applied only under both (rule 9.13).
+- **Loss of access** follows rules 9.13.3 and 9.13.8: a room that answers `not-found` or leaves the list is
+  removed with everything cached for it (a room read under the current epoch reduces the whole epoch); a `403` to
+  an ordinary read ends the workspace; an administrator who lost the role loses the rooms of which it is not a
+  member by the reduction. Leaving a room, being removed from it and its archiving do not take it out of the list
+  (R32).
 - **The administrator's view can be taken back** (a design rule of the orchestrator, 19:25, inside Q209).
   Everything fetched with `othersDirect: true` (timeline pages, search results, anything derived from them) is
   held apart from the rest and is never written to browser storage. It is discarded as a whole when the switch
   is turned off; when the account is no administrator any more (the live socket's `rooms` frame, a `forbidden`
   answer, or a `whoami` that says so); when another account signs in; and on sign-out. This holds in every room,
   also in one of which the account stays a member. The page then reads again without it. No late response of a
-  request made with the switch on may paint after the switch is off: such a request carries the switch's
-  generation, and its answer is dropped when the generation changed.
+  request made with the switch on may paint after the switch is off: the switch is part of the authority epoch,
+  and an answer applies only under the epoch it was requested in (rules 9.13.4 to 9.13.6, 9.16).
 - **The read mark.** The page moves it forward to the last message that was displayed at the bottom of a
   visible tab (`read-mark`). Several tabs of one person share the mark through the server; a tab learns of
   another tab's reading when it reads the room list again.
@@ -1732,9 +2139,11 @@ messages". An administrator's search beyond their own rooms is a search in one n
 ### 9.9 The account pages
 
 The shared module: profile with the indexing preference, password, two-factor, access tokens, users and
-invitations for administrators. It gains Blabber's name and Blabber's text for the indexing preference ("Your
-messages are indexed for search. With indexing off, your messages are not embedded and are not found by search,
-by anybody. Delivery, the timeline and history are not affected."; the build brief, section 4). Which of them
+invitations for administrators. It gains Blabber's name and Blabber's text for the indexing preference, which is
+confirmed UI copy (the build brief, section 4): "Your messages are indexed for search. With indexing off, your
+messages are not embedded and are not found by search, by anybody. Delivery, the timeline and history are not
+affected." The operational guarantee behind it is narrower: section 8.2 states R48's two exceptions and that the
+setting does not govern text that leaves through an agent's transcript. Which of them
 appear follows what the server offers; with imperative accounts off, the module shows login and access tokens
 only **[survey]** (`shared/account-web/README.md:52-57`).
 
@@ -1748,7 +2157,8 @@ Moderation:
   session and person is detached and nothing is deleted.
 - An administrator outside their own rooms always sees the banner "Reading as administrator".
 - **Direct messages of other accounts** (Q209). A switch "Show direct messages of others" in the banner, off
-  at every page load. Turning it on sends the timeline's and the search's requests again with `othersDirect`.
+  at every page load. As drawn (choice 12, views 4b and 4c), the banner and the switch exist only in a room of
+  which the administrator is not a member; whether member rooms get it too is Q234, open. Turning it on sends the timeline's and the search's requests again with `othersDirect`.
   While it is on, the banner says so, and these messages are marked "not addressed to you" and offer no
   "Reply". What was fetched with it is held apart and taken back as section 9.5 says: turning the switch off,
   a demotion, another account's sign-in and sign-out discard it, and no late answer paints afterwards.
@@ -1829,6 +2239,180 @@ touch the contract; the contract already carried the recommended variants, and t
 | 16 | The person in the roster and in handles | `alice/human` with the display name beside it; the display name only | handle and display name |
 | 17 | The Pi status pane | the layout of section 10.2; the same facts as plain text (today's `/blabber`) | the pane |
 
+### 9.13 Rule: the single authority epoch
+
+Set by the orchestrator for U15's last round after the review of its fix round (13:05 UTC, 2026-11-28; the rulings
+AUTH-01 to AUTH-05 at 13:55 UTC); built and merged at `ec3a7f92` **[repo]** (`product:blabber/web/README.md`, "Rules
+the code keeps"; `src/workspace.ts`, its header comment; `src/shell.ts`). This is the one authority rule of the
+dashboard; every dashboard unit keeps it, for every kind of data it adds (search hits, excerpts, counts and `pending`
+included).
+
+1. **One place reads the identity.** The shell issues every identity read (`whoami`); a newer read aborts an older
+   one, and only the newest read's answer is applied. No other part of the page reads the identity.
+2. **A workspace is one credential**: the account and `Identity.tokenId`. An identity of another account or another
+   `tokenId` disposes of the old workspace before the new one reads anything; for another account the page shows the
+   notice of view 3e.
+3. **The workspace ends at once when the credential is lost or may have been replaced**, with everything it read and
+   every request it has under way: the socket's 4401 (the signed-out state is shown, then the identity is read), a
+   `401` (signed out), a `409` with `actor-mismatch`, the shared account module's `account:changed`, and a notice
+   from another tab (nothing is shown while the identity is read). A `forbidden` to an ordinary read is no matter of
+   a room (the contract refuses rooms with `not-found`): it concerns the page's origin or session, and the workspace
+   ends with "The server refused this page" and Retry.
+4. **Inside a workspace every read belongs to an epoch**: its abort signal, flights of its own, and the value of
+   the administrator's switch it reads with. The epoch changes when the role may have changed (a fresh identity, the
+   socket's `rooms` frame, a `forbidden` answer to a read made with the switch) and when the switch changes. There is
+   no other generation of the switch and no separate timeline for what the switch shows.
+5. **A reduction discards synchronously.** A change that can reduce what may be shown (a demotion, the switch
+   turned off, a refusal of the switch) aborts the old epoch's requests and discards everything read under it (the
+   room list, every timeline, roster and cursor, the switch's pages) before anything is read again. A change that
+   cannot reduce (a promotion; the switch turned on, which reads every timeline anew) keeps what is shown, and still
+   aborts and reads again.
+6. **An answer applies only under the epoch it was requested in**, and for a room only while the room's data is the
+   one it was requested for (`RoomData.generation`; losing access to a room replaces it). The views key their own
+   state (position, the count of new messages) by that generation.
+7. **"Privileged"** is what the page shows only by the administrator's role: what was read with the switch, and any
+   room of which the account is not a member. A `rooms` frame may announce a demotion: a workspace that holds
+   anything privileged purges it at once (a new epoch) before any read, reads nothing privileged until the identity
+   read has confirmed the role, and shows nothing privileged while that read fails or waits; a workspace that holds
+   nothing privileged keeps its data and reads the list and the identity again (an administrator receives `rooms`
+   whenever the set of readable rooms changes, for example when any room is created; R53).
+8. **Losing a room.** A room that had data or a list entry under the current epoch and is lost (`not-found`, or no
+   longer listed) reduces the whole epoch: everything is discarded and the identity read again. A room the page
+   never read under the epoch loses what was cached for it and its list entry; a list answer of a request made
+   before that loss does not bring it back. Leaving a room, being removed from it and its archiving keep the account a
+   member and do not take the room out of the list (R32).
+9. **The account outlet** (the shared module's mount) is a new node at every reduction of authority (the module has
+   no unmount of its own; it ends the area of an outlet that left the document).
+10. **The notice between tabs.** The shared module has no cross-tab notice, so the dashboard has a
+    `BroadcastChannel` named `blabber.identity` that carries only "the identity may have changed": no credential and
+    no account data. A tab announces once after its first definitive identification since it loaded and on the
+    module's `account:changed`; never from forms or on `pagehide`; an identification that a notice caused is not
+    announced. Every session-changing operation of the module either reloads the page (sign-in, sign-up, recovery, an
+    enrollment or reset redeemed, also in the signed-in outlet) or fires `account:changed` (sign-out). **The exception
+    is a password change**: the server deletes every session and sends a fresh cookie in its answer, and the module
+    neither reloads nor fires the event, so no notice goes to other tabs (carried finding C3, section 13.3).
+11. **Signed in and signed out follow only a definitive answer** (an identity, `401`, `403`). An identity read
+    without one (no answer, another refusal, none within 15 s) is read again after a back-off of 1 s doubling to 30
+    s, never before the server's `Retry-After`, and at once on the browser's `online` event; nothing old is revived
+    meanwhile.
+
+### 9.14 Rule: frames are hints
+
+As built **[repo]** (`product:blabber/web/src/workspace.ts`, header comment; the model's comment of `LiveFrame`): on
+every `room` hint the page reads the room list again and, for an opened room, reads forward from its cursor until the
+`HistoryResult`'s `next` equals its `head`, and reads that room's roster. The frame's head is not a threshold and not a
+target: a roster or presence change (an attach, a report that starts or ends) sends a hint without moving the head. On
+`rooms` the shell reads the identity and the workspace the list, after rule 9.13.7. After every open of the socket,
+on the return of a hidden tab and every 60 s it reads all of it, because nothing is sent on connecting and nothing
+missed is sent again; the roster of an open room also every 20 s, because presence ages without commits. The page
+never waits for a hint with a particular head and stays correct with any delay and any coalescing of hints (the
+in-memory service holds them back with `live.delayHints`; `product:blabber/contract-suite/README.md`, "For the
+dashboard").
+
+### 9.15 Rule: limits and refusals
+
+- Thresholds come from `Identity.limits` (R26); refusals are told apart by `Failure.code` first and by
+  `Failure.reason` where the contract defines one (R27); `Failure.message` is only shown. No constant of the page's
+  own replaces a limit.
+- After a `Retry-After`, no request on that route is sent before the deadline, whatever asks for it (a hint, a timer,
+  Retry), and Retry shows the wait. The shell's identity reads honour it too.
+- A room's `not-found` follows rule 9.13.8; an ordinary `forbidden` ends the workspace (rule 9.13.3).
+
+### 9.16 Rule: the administrator's view is held apart
+
+The orchestrator's rule of 19:25 UTC on 2026-11-27 (section 9.5), as built: a timeline read while the switch is on
+belongs to an epoch with the switch on; its messages are kept with the room's others, and `TimelineView.others`
+marks the sequences that only the switch shows (direct messages between other accounts), so the view can mark them
+"not addressed to you" and offer no "Reply". There is no separate privileged timeline: when the switch goes off, or
+on any other reduction, every timeline read with the switch is discarded whole (rule 9.13.5) and read again without
+it. Nothing of it is written to browser storage (the only key the dashboard stores is
+`localStorage["blabber.theme.preference"]`). A `forbidden` to a read made with the switch turns the switch off and
+reduces the epoch. The switch has no control before U17; as drawn (the confirmed mockup's choice 12; Q234 open), it
+exists only in the banner of a room of which the administrator is not a member. The Node cases of U15 prove the
+taking back for every trigger; the Chromium cases are U17's exit check (section 13.3).
+
+### 9.17 Rule: no body is trusted before its shape is checked (carried finding C1)
+
+The generated TypeScript decoders (Baboon 0.0.200) do not validate: a missing or wrongly typed `str`, `i32`, `bit`
+or `opt` member passes, an unknown member is dropped, an unknown `code` passes, and another envelope such as
+`{error:{code,message}}` decodes to `{}`; only enumeration values and `i64` are checked, and the generator has no
+validating option (established by U15-B's builder; `u15b-final-3.md`). The contract suite reads every response
+through exact shapes before the generated decoder (`product:blabber/contract-suite/src/shapes.ts`, from `7d5ba4c2`).
+The dashboard's client does not yet (`product:blabber/web/src/api.ts`). Rule: the dashboard reads every response,
+success and refusal, through exact shapes before the generated decoder; a body that is not the contract's DTO becomes
+a client-side `invalid-response` failure with its own state in the page. The shapes are one module shared by the
+contract suite and the dashboard, in a neutral place both import. This is U16's first task (section 13.3).
+
+### 9.18 Rule: the web root is a snapshot loaded at start (Q233)
+
+Built and merged (from `7d5ba4c2`) **[repo]** (`product:blabber/README.md`, "The web root"; `http/WebRoot.scala`):
+
+- `serve` and `check-config` read `webRoot` once, in a stage `web-root` before the database, into memory; requests
+  never touch the file system. A change takes effect at the next start; the module restarts the server when the
+  package changes.
+- The root is resolved once. Below it every entry is read without following links and must be a regular file or a
+  directory: a link, socket, pipe or device refuses the start. A file is opened without following links and must
+  have exactly the length seen at enumeration.
+- Limits: 1,024 entries, directories included, and 16 MiB, counted while enumerating (the build is 13 files, about
+  1 MB). A refusal is `stage=web-root code=config` and names the entry or the limit, never content or exception
+  text.
+- The page's headers are guaranteed for what the server's web-root route answers (section 7.1), not for answers the
+  module's listener makes itself (421, the 404 without a web root, the fixed 503).
+- **Residual (Q233).** The loader reads by path. Someone who can write the root or one of its parent directories
+  could swap a directory for a link between the check and the open, and have a file outside the root served, or
+  block the start with a pipe. Precondition, stated in the README: the packaged root lies in the Nix store and
+  cannot be changed; a custom root and its parent directories must be writable by the operator only. Closing the
+  window needs file access relative to an open directory, which the static native executable lacks; Manure solved
+  it with its own bridge (`PosixNative`). The orchestrator first ruled for a directory-relative loader and withdrew
+  it for the native executable (13:36 UTC). Q233 is open; option 1 is what is built.
+- The native test file has a case that starts the executable with a web root and fetches the index page and a
+  hashed asset with the page's headers; it passed against the JVM jar (8 of 8) **[run]** (U15-B's builder, on
+  `c89140a8`). For its result on the native executable, see the open line of section 13.2.
+
+### 9.19 Rule: how the dashboard is tested
+
+Set in the reviews of U15 and its rulings; stated in `product:blabber/web/README.md`, "Tests":
+
+- **Two clocks.** The service runs on the contract suite's manual clock; the page on a test clock in Node and on
+  Playwright's paused clock in the browser (one clock per browser context, shared by its tabs). The harness's
+  `advance` moves the service's clock and every context's clock in steps of one second, and after each step waits
+  until every live connection is quiet: each control ping of the service has the browser's pong, confirmed received
+  by the service, and each ping of a page that reached the harness has its pong delivered. A ping of a page that has
+  not reached the harness when a step ends is waited for at a later step, before its five-second deadline; that it
+  arrives within those steps is not proven. A heartbeat-sized jump would cross that deadline and is not used.
+- **No polling on real time.** Nothing waits on real time and nothing counts event-loop turns: browser waits are a
+  `MutationObserver` in the page or Playwright's own auto-waiting, Node waits are change notices, request gates and
+  settled calls; every wait has a failure bound that ends a case which would hang.
+- **The production heartbeat.** The in-memory service runs with the production heartbeat of 30 s, answered by the
+  browser (U15's fix round had set 6 h; the review rejected it, finding R14).
+- **A fake transport that delivers obsolete answers despite an abort** (TEST-01): an obsolete identity success, an
+  identity refusal and a privileged page are delivered after the abort; none applies, and each held request's signal
+  is asserted aborted.
+- **Storage audited while data is shown** (TEST-04): while a timeline and a roster are shown and after sign-out;
+  failures name keys only.
+- **Frame barriers scoped to their tab and connection** (TEST-02, carried finding C2): not yet; the harness's
+  `answered(since)` searches all traffic. U16 fixes it before it adds browser cases that depend on live frames.
+- No failure prints message text, an input, a cookie or a secret.
+- What the test double does not exercise: the real server and its account transport (the small account plane
+  answers sign-in, sign-out and the degraded account read, and where a case asks for it the policy, the profile, the
+  administrator's users and one reset link; no imperative accounts, password change, two-factor, token issue or
+  revocation, indexing, and none of the plane's transport and authority checks), the module's proxy, and the real
+  server's heartbeat. Those belong to `blabber-proxy` and the integration unit (section 13.3).
+
+### 9.20 Accepted differences from the confirmed mockup
+
+Ruled by the orchestrator for U15 (12:05 UTC, 2026-11-28) as additions beyond the confirmed mockup, to be told to
+the owner (`u15-final-1.md`, `u15-final-2.md`):
+
+| View | Mockup | Product |
+|---|---|---|
+| 3e (another account in this browser) | "... with her drafts and unconfirmed messages" | "alice's drafts" (the previous account's name): the page cannot know pronouns. |
+| Connection indicator | no countdown, no "Connecting..." | "Connecting..." as the indicator's label; "Next attempt in N s" in the connection popover. |
+| Server unreachable at load | no state | "Blabber cannot reach its server" with Retry. |
+| 7e (empty roster) | "Nobody here yet." | The same, with the group "Left" kept below it. |
+| 0k (Connect an agent) | storage commands, `~` in the token path, a fixed endpoint, `deploy-sync` | The instructions must work (the product wins over the mockup's text): the directory is created privately and an existing token file is never overwritten; the command reads the token without echo; an absolute token-file placeholder, because the client does not expand `~`; the endpoint is the page's own address, and `allowInsecureHttp` follows its scheme; `<room>` instead of `deploy-sync`. |
+| Where the mockup has no wording | — | "The server refused this page", "Older messages could not be read", "No direct messages in this room." |
+
 ## 10. The Pi extension in the product
 
 ### 10.1 What changes and what stays
@@ -1838,7 +2422,12 @@ Built in U5 (merged as `407bc4ef`) and in the extension's part of U1f (merged as
 the client suite 494 in the orchestrator's light checks on `4f07a9f0`, the first build against Pi 1.7.0
 **[run]**; the on-demand real-server leg 42 cases **[run]** (U1f's builder, on its branch). Real Pi sessions were
 driven during U5, before `main`'s Pi 1.7.0 was merged in: a wake by a direct message, a System line and an R14
-refusal were captured **[run]** (U5's builder, on `7ce20469`; the log, 17:30). The status pane and a run with real Pi 1.7.0 sessions are U5c, running.
+refusal were captured **[run]** (U5's builder, on `7ce20469`; the log, 17:30). U5c drove a real Pi 1.7.0 session pair
+with the extension at `4f07a9f0`: it loads, `enable` attaches, a direct message wakes an idle session and joins a
+running one **[run]** (U5c's builder; the log, 19:46). The status pane (U5c, merged as `12d1aa05`) and the search
+action (U5b, merged into `14059bee`) are built; `ponygirls-blabber` is a member of `verify-blabber` and was reused in
+the verification of record of `83434bc5` from the builders' own check builds **[run]** (the orchestrator's run of
+12:12 UTC; 488 cases by U5b's builder).
 
 | Area | Change, as built |
 |---|---|
@@ -1853,9 +2442,9 @@ refusal were captured **[run]** (U5's builder, on `7ce20469`; the log, 17:30). T
 | Transcript line | A person's handle is shown as it is; the expanded view shows "person" where an agent shows its self-report. |
 | Tool: `who` | Lists people (`alice/human · person · Alice · has the room open`, and `(your user)` after the own user's handle) and agents with their activity in the dashboard's roster words. |
 | Tool: `send` | One outlook line per recipient in the confirmed dashboard's words; an agent of the own account is told apart (ruling R25). A refusal is shown as `<code> (<reason>): <message>` when the server gives a reason (R27); a duplicate body adds advice not to send it again. A reply to a direct message follows R14, and the tool's description states the rule. |
-| Tool: `search` | Not built: unit U5b, after search in the server. Its scope is the one the server enforces: every room of the account (Q208). |
+| Tool: `search` | Built in U5b (section 10.3). Its scope is the one the server enforces: every room of the account (Q208). |
 | Stop notice | When polling stops with `forbidden`, the notice names the two causes it cannot tell apart: the session was removed, or the room was archived. |
-| `/blabber` without arguments | Opens the status pane (section 10.2; U5c). Until then it prints the same facts as plain text. |
+| `/blabber` without arguments | Opens the status pane in the terminal interface (section 10.2; U5c); in other modes it prints the same facts as plain text. |
 | Tests | The client contract suite and the in-memory service come from `blabber/contract-suite/` (U2); the real-server leg is on demand. |
 
 What stays: the commands; one room per session; delivery as a steer at a turn boundary; the wake modes, the
@@ -1901,9 +2490,83 @@ brief, section 7):
   an abort; held after a restart; offline; stopped because the session was removed or the room archived; not
   enabled (`Blabber is off in this session. /blabber enable <room> joins a room.`); not configured; a roster
   longer than the pane; a narrow terminal.
-- **Confirmation.** Confirmed with the dashboard mockup (Q217, choice 17). The pane is being built in unit
-  U5c, on the branch `product/blabber-u5c` from `4f07a9f0`. Until it is merged, `/blabber` prints the same facts
-  as plain text, as in the pilot.
+- **Confirmation.** Confirmed with the dashboard mockup (Q217, choice 17). Built in U5c and merged as `12d1aa05`.
+  The differences from the drawings that U5c kept were told to the owner and not confirmed (`RESUME.md`, 20:3x UTC
+  on 2026-11-27). The extension's README lists them **[repo]** (`product:nix/pkg/pi-extensions/ponygirls-blabber/README.md`,
+  "Status pane", "Deliberate differences from the drawings"): the key hints use the kit's spacing (two spaces, no
+  `·`); the body is indented by the kit's two-column gutter; the selection is the kit's band with `▌`, not `▸`; and a
+  message's text in Recent is one line, shortened with `…`, not wrapped.
+
+**As built** **[repo]** (`product:nix/pkg/pi-extensions/ponygirls-blabber/README.md`, "Status pane"): the title has
+the room and its topic and one of the states `connected`, `connecting`, `offline`, `stopped`, `off`, `not
+configured`, `settings invalid`; the session line has the handle, the wake mode and wake-ups left, the accept mode,
+and when they apply the spent budget, the hold, `server unreachable · retrying in…` and `Polling stopped` with both
+causes of `forbidden`; the roster has a kind and a state word per participant, and `⏎` shows the self-reported
+identification marked `self-reported, not verified by the server`; Recent has the newest messages the account may
+see, five or the server's history limit if that is smaller. Data that is
+out of date stays muted with `as of <time>`; a part never read shows `unavailable (code)`. The pane reads `roster`
+and `history` (never others' direct messages) through the confirmed membership's client and `whoami` once per
+membership for the history limit; it reads again when the membership is confirmed, after every batch Pi took, after
+each key and 20 s after the last read, and never before a `Retry-After`. A membership change aborts the read in
+flight and clears the snapshot; a closed pane sends nothing. Its reads move no cursor and never reach the model, the
+transcript or the journal. (The README says elsewhere that the extension calls `whoami` "nowhere"; the pane's feed
+does call it: a contradiction inside the README, recorded here.)
+
+### 10.3 The search action
+
+Built in U5b (agent's last round `433b0358`, merged into `product/blabber` as part of `14059bee`) **[repo]**
+(`product:nix/pkg/pi-extensions/ponygirls-blabber/README.md`, "Tool", "Search"):
+
+- **Parameters.** `query`, `mode`, `room`, `direct`, `sender`, `include_archived`, `offset`, `limit` (1 to 50, 10 by
+  default). It calls `POST /api/v1/search` with the membership's token and follows R37 to R48.
+- **Checked before sending**, with the contract's fixed bounds (`Identity.limits` holds no search bound): a query of
+  1 to 2,048 UTF-16 units, not blank by JavaScript's `trim`, without NUL; `limit` 1 to 50; `offset` 0 to 2,147,483,647
+(a negative one is refused before any request) and below the mode's remembered ranking window; `room`
+  a room id; `sender` an account id; an unknown mode is refused. A call that fails one sends nothing.
+- **Modes from the server's capabilities.** Read once per membership at its first search, again after an
+  `unavailable`, and when older than 5 minutes. The `mode` parameter offers only the listed modes (`lexical` alone
+  until they are read; the tool is registered again when the list changes); `directModes` applies with `direct:
+  true`. Without a mode the tool uses hybrid where it is served, otherwise lexical with a notice; an explicit mode is
+  never replaced.
+- **Paging inside the ranking window.** Offsets only; the `rankingLimit` a Semantic or Hybrid answer reports is
+  remembered per mode, and an offset at or beyond it is refused locally (R43). A next page is offered only below
+  both `total` and the window, with its mode named; the closing lines are "End of the candidate window", "No more
+  hits" or "No hits at offset N".
+- **The retry answer.** The wait comes from `Retry-After` (missing, zero or unparseable: 1 s; capped at 1 h, and the
+  text says so); it is kept per membership, only moves later, and is checked before every request: up to 10 s the
+  action sleeps, beyond that it refuses with the seconds left. An `unavailable` with a wait of at most 10 s is sent
+  once more against capabilities read again (R44): an explicit mode only as it was, a mode the tool chose as
+  lexical on a first page only; a later page in its own mode. A second refusal ends the call. The causes of
+  `unavailable` on the search route are not told apart, because only the message text distinguishes them (R27).
+- **Results.** Framed like `read`: a marker per answer, prefixed body lines, the own user's block first (Q210), each
+  block by rank; a hit names rank, room, number, sender, addressing, time and reply; counts as `ExactMatches` or as
+  the candidate window, `pending`, and that ranks and scores apply to this search only. The answer is at most 24,000
+  UTF-16 units; hits and excerpts that do not fit are named with the offset or the `read` call that shows them. A
+  result is checked against its request (mode, count scope, at most `limit` hits, Chat messages only, the named room,
+  no duplicates, the chunk inside the body) or is `invalid-response`.
+- **Bound to the membership.** A search delivers nothing, moves no cursor, writes no entry of its own into the
+  extension's state or wake journal, and changes neither the budget nor a hold. Pi itself keeps the tool's result in
+  the session's journal and transcript like any tool result. Each result records its membership; the `context`
+  handler replaces the text of a result from another membership, or of any result while disabled, with a withheld
+  line in what later turns of the model receive; the stored copy stays (section 10.4). A search whose membership
+  changed while it ran fails.
+- **Differences from section 8.5 recorded by its builder:** `directModes` may differ from `modes`; the lexical
+  fallback is chosen by the error code, not by a stated reason.
+- **Runs.** Extension tests 488 and the real-server leg 51, all passing **[run]** (U5b's builder, on `433b0358`); the
+  real-server leg is on demand and not part of a flake check.
+
+### 10.4 Known gaps of the extension
+
+- **It never reports "blocked on user".** Pi tells an extension nothing about a run that waits for its user, so the
+  extension never reports `BlockedOnUser`; such a session shows as busy (section 14, item 15).
+- **Results of `read` and `who` are not withheld after a membership change**, unlike search results: their text
+  stays in the context of the next membership. Told to the owner without a decision; not started (`RESUME.md`, 14:05
+  UTC, "Side").
+- **What was shown cannot be taken back**: a search result stays in the journal and the transcript, and a summary or
+  a later model message may repeat it.
+- The real-server leg registers no search case that needs a browser session; clock-dependent behaviour (back-off,
+  the budget across reloads) is tested in memory only.
+- A server whose `pullMaxWaitMs` is below 25 s refuses every pull, which the extension treats as an outage.
 
 ## 11. Packaging, modules and verification
 
@@ -1912,25 +2575,28 @@ other rows come from the packaging survey.
 
 ### 11.1 Files to add
 
-The column "State" says whether the path exists on `product/blabber` at `2c444ad4` **[repo]** (`git ls-tree`).
+The column "State" says whether the path exists on `product/blabber` at `83434bc5` (revision 2 checked `2c444ad4`),
+or on one of the two U15 branches **[repo]** (`ls` in the worktrees, 13:55 UTC on 2026-11-28).
 
 | Path | Content | Precedent | State |
 |---|---|---|---|
-| `blabber/contract-suite/` | The client contract as a TypeScript suite over a client factory, the in-memory service, the loopback HTTP bridge | `pilot:nix/pkg/pi-extensions/ponygirls-blabber/tests/client-contract.ts` and `tests/support/` (845 lines) | exists (U2) |
-| `blabber/server/src/main/scala/blabber/auth/` | Account configuration, service and routes over the shared module (Q204) | `haystack/server/src/main/scala/haystack/auth/` | U8 |
+| `blabber/contract-suite/` | The client contract as a TypeScript suite over a client factory, the in-memory service with the live socket, the loopback HTTP bridge | `pilot:nix/pkg/pi-extensions/ponygirls-blabber/tests/client-contract.ts` and `tests/support/` (845 lines) | exists (U2, U9b, U8); the shape checks `src/shapes.ts` on `product:` |
+| `blabber/server/src/main/scala/blabber/auth/` | Account configuration, wiring over the shared module, Blabber's rule on declared ids (Q204) | `haystack/server/src/main/scala/haystack/auth/` | exists (U8) |
 | `blabber/server/src/main/scala/blabber/http/LiveHub.scala` | The hub of section 7.2 | `haystack/.../http/LiveHub.scala` (53 lines) | exists (U9) |
-| `blabber/server/src/main/scala/blabber/retrieval/BlabberRetrieval.scala` | Projection, search, worker | `haystack/.../retrieval/HaystackRetrieval.scala` (88 lines) | U13 |
-| `blabber/server/src/test/scala/blabber/…` | Account, authority-lifetime, live, static-asset, search-visibility and archive suites | Haystack's suites for the same subjects | the live and archive suites exist; the others come with U8, U13, U15 |
-| `blabber/web/` | The dashboard: sources, `package.json` with its lock, Vite and TypeScript configuration, Node tests, browser tests | `haystack/web` | U15 to U18 |
-| `blabber/scripts/test.sh`, `test-native.sh`, `test-browser.sh` | The inner-loop dispatcher that `AGENTS.md` describes, and the runners of the native and browser checks | `haystack/scripts/test-browser.sh`, `haystack/scripts/test-current.sh` **[survey]** | `test-native.sh` exists (U4); no dispatcher yet |
-| `blabber/search-eval/` | The synthetic corpus with its version, the runner, the declared metrics | none in Haystack or Manure; `AGENTS.md`, "Search-quality experiments" | U14 |
-| `blabber/integration/` | The driver of the runs with real Pi sessions (U12a, U19) | none; the pilot's drivers were not committed **[run]** | U12a |
-| `blabber/docs/config.example.json` (rewritten), `blabber/docs/auth.md` | Every configuration member; the account contract | `haystack/docs/auth.md` | the example is rewritten for U3 and U9; `auth.md` with U8 |
-| `nix/pkg/blabber/package.nix`, `web.nix`, `test-dependencies.nix` | The executable joined with the web root; the locked web build; the locked test dependencies | `nix/pkg/haystack/` (14, 35 and 19 lines), checked | `package.nix` exists (the executable alone, U4); the others with U15 |
+| `blabber/server/src/main/scala/blabber/retrieval/` | Projection, indexer, the search index (`MessageProjection.scala`, `MessageIndexer.scala`, `SearchIndex.scala`) | `haystack/.../retrieval/HaystackRetrieval.scala` (88 lines) | exists (U13) |
+| `blabber/server/src/test/scala/blabber/…` | Account, authority-lifetime, live, static-asset, search-visibility and archive suites | Haystack's suites for the same subjects | exist (U3, U9, U13, U8); the web root's suite on `product:` |
+| `blabber/web/` | The dashboard: sources, `package.json` with its lock, Vite and TypeScript configuration, Node tests, browser tests | `haystack/web` | exists (U15); U16 to U18 add to it |
+| `blabber/scripts/test.sh`, `test-native.sh`, `test-browser.sh` | The inner-loop dispatcher that `AGENTS.md` describes, and the runners of the native and browser checks | `haystack/scripts/test-browser.sh`, `haystack/scripts/test-current.sh` **[survey]** | `test-native.sh` exists (U4); no dispatcher `test.sh` on any of the three branches |
+| `blabber/search-eval/` | The synthetic corpus with its version, the runner, the declared metrics | none in Haystack or Manure; `AGENTS.md`, "Search-quality experiments" | absent (U14, not started) |
+| `blabber/integration/` | The driver of the runs with real Pi sessions and real browsers (the integration unit) | none; the pilot's drivers were not committed **[run]** | absent |
+| `blabber/docs/config.example.json` (rewritten), `blabber/docs/auth.md` | Every configuration member; the account contract | `haystack/docs/auth.md` | the example exists; no `auth.md`: the account contract is stated in `blabber/README.md`, "Accounts" |
+| `nix/pkg/blabber/package.nix`, `web.nix`, `web-dependencies.nix`, `source.nix` | The executable joined with the web root; the locked web build | `nix/pkg/haystack/` (14, 35 and 19 lines), checked | `package.nix` exists (the executable alone); the others, and the joined package, on `product:` |
 | `nix/hm/blabber.nix` | The client module (section 11.4) | `nix/hm/manure.nix:147-152`, `nix/hm/pi.nix:508-539,1040-1045`, checked | exists (U11) |
-| `nix/tests/blabber-native.nix`, `blabber-browser.nix`, `blabber-hm-eval.nix`, `blabber-contract-suite.nix` | The checks of section 11.6 | `nix/tests/haystack-native.nix` (26 lines), `haystack-browser.nix` (30) | all but `blabber-browser.nix` exist |
-| `ponygirls.auth.boundary`, `ponygirls.auth.http4s` in `shared/service-auth` | The shared account HTTP code (section 4.9) | — | on `refactor/account-http`, not yet on `main` |
-| The pane module of the extension | Section 10.2 | `pilot:.../ponygirls-blabber/src/transcript.ts` for the rendering conventions | U5c, running |
+| `nix/hm/agentic-services-blabber-credentials.py`, `agentic-services-blabber-rules.nix` | Blabber's setup helper and the rules shared by the module's options and assertions (section 11.3) | `nix/lib/runtime-token.sh` | exist (U10, U10b) |
+| `nix/tests/blabber-native.nix`, `blabber-hm-eval.nix`, `blabber-hm-server.nix`, `blabber-contract-suite.nix`, `test_blabber_credentials.py` | The checks of section 11.6 | `nix/tests/haystack-native.nix` (26 lines), `haystack-browser.nix` (30) | exist |
+| `nix/tests/blabber-browser.nix`, `blabber-proxy.nix`, `blabber-proxy-test.py` | The browser check and the proxy check | `haystack-browser.nix`, `haystack-proxy` | exist (`blabber-browser`) and `product:` (`blabber-proxy`) |
+| `ponygirls.auth.boundary`, `ponygirls.auth.http4s` in `shared/service-auth` | The shared account HTTP code (section 4.9) | — | on `main` since stages 1 to 3 |
+| The pane module of the extension (`src/pane.ts`, `src/pane-feed.ts`) | Section 10.2 | `pilot:.../ponygirls-blabber/src/transcript.ts` for the rendering conventions | exists (U5c) |
 
 ### 11.2 Files to change
 
@@ -1942,8 +2608,15 @@ byte-identical, 640 artifacts **[run]** (U0's builder)), `scripts/verify`, the s
 (U4), `nix/pkg/pi-extensions/blabber-api.nix`,
 `package.nix` and `ponygirls-pi-ui/src/border.ts` (the pilot and U1), `nix/hm/dev-llm.nix`, `pi.nix`, `yolo.nix`,
 `nix/lib/runtime-token-test.sh` and the two launchers with their profile tests (the pilot and U11), and
-`shared/retrieval-core`, `shared/retrieval-postgres` with their call sites (U7). Every other row is still to do.
-Which parts of a row a unit did is not checked here line by line.
+`shared/retrieval-core`, `shared/retrieval-postgres` with their call sites (U7). Since then, by `git diff --stat
+main...product/blabber` at `83434bc5` **[repo]**: the four `nix/hm/agentic-services-*` files and two new ones,
+`nix/lib/jdbc-limits-options.nix` and `service-database-options.nix` (U10), `agentic-services-credentials.py` (U10b),
+the cross-service tests `agentic-services-credentials.nix`, `agentic-services-hm-eval.nix`, `service-accounts.nix`,
+`shared-services-modules.nix`, `shared-postgres-modules.nix`, `hm-service-unit-graph-vm.*` and its adapter (U10), the
+call sites of `SemanticScan` in Haystack and Manure (U13). The shared web lists (`theme-init.js`, `tokens.css`,
+`account.js`, the account flow's service list) were changed by U15. The changes of `shared/service-auth`
+reached the branch through `main` (stages 1 to 3), so they do not appear in that diff. Which parts of a row a unit
+did is not checked here line by line.
 
 | Path | Change | Checked |
 |---|---|---|
@@ -1983,79 +2656,110 @@ Not changed, on purpose: everything under `nix/pkg/oci` and `nix/tests/oci-image
 
 ### 11.3 Home Manager: the server
 
-Not built: unit U10. Blabber becomes a child of the existing stack `smind.hm.services.agentic`, beside Haystack
-and Manure. That stack already has the proxy, the credential helper and the account options. A module of its own,
-as Chronicle has, would repeat the credential provisioning.
+Built in U10 (merged at 11:35 UTC on 2026-11-28) with the fix U10b (merged as part of `83434bc5`); verified with
+`scripts/verify all` on `83434bc5`, where the VM check `hm-service-unit-graph-vm` booted with Blabber as the fourth
+consumer and passed 7 of 7 cases **[run]** (the orchestrator's verification of record, 12:12 UTC). Blabber is the
+child `smind.hm.services.agentic.blabber` of the stack that runs Haystack and Manure, beside them and like them; no OCI
+image, no NixOS module; Linux only **[repo]** (`product:blabber/README.md`, "Deployment";
+`product:nix/hm/agentic-services-server*.nix`). The option `webRoot` and the listener's `/` came with U15.
 
-| Option under `smind.hm.services.agentic.blabber` | Type | Default | Note |
-|---|---|---|---|
-| `enable` | bool | `false` | Haystack and Manure default to `true` **[repo]** (`nix/hm/agentic-services-server-options.nix:153-157,178-182`). Blabber does not: a child that is on by default would demand a database from every existing deployment. |
-| `listenAddress` | string | loopback | Asserted to stay loopback, as for the others. |
-| `port` | port | 47333 | The backend port; 47328 to 47332 belong to other services **[repo]** (`pilot:blabber/README.md`). |
-| `package` | package | built from `nix/pkg/blabber/package.nix` with the flake's sbt lock tool, as Haystack's default **[repo]** (`agentic-services-server-options.nix:158`) | Linux only, like the stack. |
-| `database` | the shared database option | — | From `ponygirls.servicePostgres.connections.blabber`. |
-| `operator.login`, `.enabled`, `.admin` | the shared options | as the others | The operator account. |
-| `operator.passwordHashFile` | null or runtime path | `null` | Null: the helper generates a password of its own for the operator (below). Never derived from a token (section 4.10). |
-| `users.<id>` | the shared option | `{}` | Declared accounts: type, display name, login, password-hash file, administrator flag, tokens by digest file. The id must match Blabber's rule (an assertion). |
-| `reinstatedIds` | list of ids | `[]` | Section 4.3. |
-| `othersDirect` | bool | `true` | Rendered as `administrators.othersDirect` (Q209: administrators may read others' direct messages, only on request). |
-| `accounts.*` | the shared options | off | Imperative accounts: master switch, signup with approval, enrollment, issuer, key file. |
-| `agentTokenFile` | null or runtime path | `null` | When set, a service account `agent` with that token exists. Required for Haystack and Manure **[repo]** (`agentic-services-server-assertions.nix:39-44`); optional here. |
-| `indexing.*` | the shared options | shared defaults | On for everybody; no opt-out unless `allowOptOut` is set (section 8.2). |
-| `retrieval.embedding` | the shared embedding option | `null` | Null means lexical search only, and Blabber sends no text anywhere. |
-| `retrieval.maxChunkBytes`, `maxConcurrent`, `maxQueued`, `batchSize`, `leaseSeconds`, `pollIntervalMs` | integers | 8192, 2, 8, 4, 120, 500 | |
-| `retentionDays` | positive integer | 30 | The retention of rooms created from now on. |
-| `maxConnections` | positive integer | 1024 | |
-| `legacyHosts`, `legacyOrigins`, `insecureHttpOrigins` | lists of strings | `[]` | As Haystack; see "aliases" below. |
+**Options** (defaults are the values of `blabber/docs/config.example.json` except where the table says otherwise;
+bounds are the server's):
 
-Beside these: `ports.blabber` (8448, the next free proxy port after `static` at 8447 **[repo]**,
-`agentic-services-server-options.nix:124-130`) and `urls.blabber`.
-
-**Credentials that setup provisions**, once, never overwritten, in the stack's credentials directory:
-
-| File | When | Content |
+| Option | Default | Note |
 |---|---|---|
-| `blabber-operator.password`, `blabber-operator.pbkdf2` | no `operator.passwordHashFile` | A random password of 64 hexadecimal characters, and its PBKDF2 hash. The owner reads the password from the file to sign in. |
-| `blabber-agent.token`, `blabber-agent.sha256` | `agentTokenFile` set | The agent token copied from the owner's file, and its digest; a changed source is refused, as for the other services **[repo]** (`agentic-services-credentials.py:126-128`). |
-| `blabber-accounts.key` | imperative accounts on, no key file named | The key for two-factor secrets. |
+| `enable` | `false` | Haystack and Manure default to `true`; Blabber needs a database of its own. |
+| `listenAddress`, `port` | `127.0.0.1`, 47333 | Loopback only (asserted); 47333 is the pilot's port (cutover below). Duplicate ports of the stack are refused. |
+| `package` | `nix/pkg/blabber/package.nix` | |
+| `database.{jdbcUrl, user, passwordFile, readinessUnit, limits}` | `jdbcUrl` and `passwordFile` required; `limits.maxConnections` 8, `maxQueued` 256 | From `ponygirls.servicePostgres.connections.blabber`. `startWaitMs` and the pool split (`requestConnections`, `backgroundConnections`) are rendered only when set, the split together and at most `maxConnections - 2`; `maxQueued` must hold a full room's waiting pulls. |
+| `operator.{login, enabled, admin}` | `operator`, `true`, `true` | The operator account (section 4.10). |
+| `operator.passwordHashFile` | `null` | Null: setup generates the operator's password (below). Never derived from a token. |
+| `users.<id>` | `{}` | Declared accounts: type, display name, login, password-hash file, administrator flag, tokens by digest file; ids `[a-z0-9][a-z0-9._-]{0,31}`; `agent` and `operator` reserved. |
+| `agentTokenFile` | `null` | With it, the service account `agent` with that token exists; optional, unlike Haystack and Manure. |
+| `reinstatedIds` | `[]` | Section 4.3; no repeats. |
+| `accounts.*` | off | Imperative accounts; with `accounts.enable` and no `keyFile`, setup provisions `credentials/blabber-accounts.key`. |
+| `othersDirect` | `true` | Rendered as `administrators.othersDirect` (Q209); the example file has `false`. |
+| `indexing.*` | the shared defaults | Section 8.2. |
+| `retrieval.{maxChunkBytes, embedding, maxConcurrent, maxQueued, batchSize, leaseSeconds, pollIntervalMs}` | 8192, `null`, 2, 8, 4, 120, 500 | `embedding` null: lexical search only, and Blabber itself sends no message or query text to any embedding endpoint; text that agents read still leaves through their transcripts where those are archived (section 8.2, path 3). The size combinations of section 8.8 are refused at evaluation. |
+| `limits.*`, `live.*`, `presenceWindowMs`, `retention.{defaultDays, sweepIntervalMs}` | the example's values | Revision 2 kept the limits out of the options; U10 exposed every member an operator sets, by the orchestrator's brief. |
+| `maxConnections`, `authReloadMs` | 1024, 1000 | |
+| `legacyHosts`, `legacyOrigins`, `insecureHttpOrigins` | `[]` | They widen what the backend accepts, not what the listener answers. |
+| `webRoot` | `${package}/share/blabber/web` | An absolute path or `null` (no page); rendered into the server's configuration. |
 
-No `blabber-operator.token` exists. The helper's cases, with and without an agent token and with and without
-an explicit hash file, are in its test file (U10).
+On the stack: `ports.blabber` (8448) and `urls.blabber` (default `scheme://hostname:8448`, a canonical origin). What
+the module cannot express, by U10's builder's report: `database.limits.maxConnections` above 256 and `maxQueued`
+above 1024 (the shared option bounds), a database user outside `[a-z_][a-z0-9_]*`, embedding `dimensions` above
+4000 and `deadlineMs` above one hour, an `operationUrl` with a query (refused on purpose), a non-loopback listener.
 
-**What the module renders and runs:**
+**No credential in a value.** `database.jdbcUrl` must be `jdbc:postgresql://HOST[:PORT]/DATABASE` and
+`retrieval.embedding.operationUrl` an http(s) URL, both without user information, query or fragment; another form
+fails the evaluation and is never rendered into the store (U10's review, finding B1). The rendered configuration in
+the store holds only paths.
 
-- The configuration as JSON in the store, holding paths to runtime files and never a secret. The pilot's
-  limits are rendered with their pilot values and are not options.
-- Units, with the stack's unit prefix: `…-blabber-migrate` (runs `check-config`, then `migrate`; requires and
-  follows the database's readiness unit; wants setup) and `…-blabber` (`serve`; requires the migrate unit),
-  shaped as Haystack's **[repo]** (`nix/hm/agentic-services-server.nix:374-381`). The provider installs the
-  `vector` and `pg_trgm` extensions before its readiness unit succeeds, and the application's role is not a
-  superuser **[repo]** (`nix/postgres/README.md:40-44`); `migrate` therefore never creates an extension that
-  is missing, and the server suites run under the same conditions (section 11.6).
-- A proxy listener of its own:
-  - the web root served from the package, with the page's security headers (section 7.1);
-  - `/api/` passed to the backend with the headers the stack already sets for WebSocket upgrades, and with
-    buffering and caching off **[repo]** (`:205-214`);
-  - a read timeout for `/api/` that is pinned above the longest pull (25 s); nginx's default is 60 s;
-  - **error logging off at this listener**, as at Haystack's **[repo]** (`:242-244`): nginx's own error lines
-    contain the request line. The proxy's access log is off for the whole stack already;
-  - a failure of the backend answered as `503` with a fixed JSON body, as Haystack's listener does
-    **[repo]** (`:247-249`).
-- **Aliases.** The proxy answers for one host name and one port per service and refuses any other `Host` with
-  421 **[repo]** (`:221-236`). `legacyHosts` and `legacyOrigins` only widen what the *backend* accepts. An
-  alias is therefore usable only for requests that reach the backend by another way that the owner provides
-  (a server block of their own in `proxy.extraServerConfig`, or an outer edge that keeps the proxy's host
-  name); listing an alias does not make the stack's proxy answer for it.
-- No backup unit in this step. Haystack has a daily dump **[repo]** (`:382-401`). For Blabber a full dump would
-  keep deleted messages past their retention. A dump of the account tables alone is a small later addition.
+**Units** (with the stack's prefix):
 
-The check `blabber-browser` (U15, not built) must drive Chromium through the proxy configuration that this
-module renders, not through the server's own listener, and must assert there: cookies, the socket upgrade, a long
-poll held to its limit, the headers of the page, and the 421 for a foreign host name.
+| Unit | What it runs | What it requires |
+|---|---|---|
+| `…-blabber-setup` | Blabber's setup helper (`agentic-services-blabber-credentials.py`): checks every credential file and provisions the generated ones | Wants and follows the shared setup and `setupDependencies`; follows the database's readiness unit. No unit of another service requires it. |
+| `…-blabber-migrate` | `check-config`, then `migrate` | Requires and follows Blabber's setup and the readiness unit. |
+| `…-blabber` | a check that the port is free (it names the unit `blabber-pilot` when the port is taken), then `serve` | Requires and follows Blabber's setup and the migrate unit; restarts on failure. |
 
-Plain HTTP on a trusted private network is the stack's explicit opt-in (`host.scheme = "http"`), which renders
-the origin as an insecure one and the cookie as `blabber-dev`, as it does for Haystack **[repo]** (`:69-84`).
-The account flow on such an origin, with the `GET` fallback of section 4.6, must be a case of the browser check.
+So a refused credential, a failed readiness unit or a failed migration leaves `serve` stopped (finding B3). A changed
+source path or configuration is a changed unit, which Home Manager restarts with the units that require it; the
+server's own `authReloadMs` re-reads the same immutable file. No backup unit: a dump would keep messages past their
+retention.
+
+**Credentials by path, judged by where they lead.** Every credential file is named by a runtime path: absolute,
+without control characters, not under `/nix`, in normal form and without store context (the client module's rules),
+the generated paths under `stateDirectory` included. At run time Blabber's setup opens each file without blocking and
+refuses one that is not a regular file or that resolves into the Nix store (a managed link to a private file is
+accepted), as `nix/lib/runtime-token.sh` judges a token file; it checks every input before it writes anything, and
+reads the agent token to a bound (finding B2). The agent token is copied to `credentials/blabber-agent.token` with its
+digest; a changed or missing source is refused, never rotated.
+
+**The operator's password hash, derived once.** Without `operator.passwordHashFile`, setup generates a password of
+64 hexadecimal characters once into `credentials/blabber-operator.password` and its PBKDF2-SHA256 hash (600,000
+rounds) into `credentials/blabber-operator.pbkdf2`; nothing is overwritten. At the first provisioning the hash used to
+be derived twice (made, then checked), about 17 s each in the emulated VM, which made the VM check's bootstrap exceed
+its 120 s limit with Blabber as the fourth consumer (the orchestrator's failed verification of `14059bee`, 11:50 UTC).
+U10b skips the second derivation only when the stored file's raw bytes are exactly those this run published; later
+setup runs check the stored hash against the stored password as before. The helper is the one Haystack and Manure use:
+they too derive once less at their first provisioning, and the shared setup unit restarts once at the next switch
+(told to the owner at 12:00 UTC). In the passing VM run Blabber's credential step took 15.8 s (it was 34 s) **[run]**
+(the orchestrator's verification of record of `83434bc5`).
+
+**The listener.** A server block of its own on `ports.blabber` **[repo]** (`product:nix/hm/agentic-services-server.nix`;
+the U15 merge for `/`):
+
+- `/api/` is passed to the backend with the stack's WebSocket headers, buffering off and a read timeout of 90 s
+  (above the longest pull and the live socket's ping interval); nginx's error log is off.
+- `/` is passed to the backend too, which serves the page from its snapshot (section 7.1); with `webRoot = null` the
+  listener answers `/` with 404 itself.
+- **The fixed 503.** A backend that is unreachable or times out (502, 504) is answered `503` with the body
+  `{"code":"unavailable","message":"service unavailable","reason":null}`, `Cache-Control: no-store` and `Retry-After:
+  5`, always as `application/json`: `blabber-proxy` found that nginx sent it as `text/html` for a path with an
+  extension, and U15-B fixed it with an empty `types { }` in the module. The listener sends this domain-shaped body
+  for any path it passes, `/api/account/` included, so a client of the account plane meets it during an outage
+  instead of the plane's `{error:{code,message}}` (section 4.6).
+- **The 421.** The listener answers only for its own authority and the public one of `urls.blabber`; any other `Host`
+  is 421 and is not forwarded.
+- **Behind an edge.** The browser's policy follows `urls.blabber`: its host is an allowed host, it is the allowed
+  origin, and the cookie is `Secure` exactly when it is `https`. Behind an edge that terminates TLS, set
+  `host.scheme = "http"` and `urls.blabber` to the public `https://` origin, and let the edge keep the browser's
+  `Host` (finding B5).
+
+**Cutover from the pilot, in this order** **[repo]** (`product:blabber/README.md`, "Deployment"): the product's default
+backend port, 47333, is the pilot's.
+
+1. Stop the pilot's user unit `blabber-pilot`; it is the owner's, not the module's.
+2. Then enable the product (`enable = true`) and switch.
+
+Or keep the pilot running and choose another `port`. If the port is taken when `…-blabber` starts, its start check
+refuses with a message that names the pilot instead of failing at bind. The pilot's state directory is not deleted by
+anybody without the owner's word (Q205).
+
+Plain HTTP on a trusted private network is the stack's explicit opt-in (`host.scheme = "http"`), which renders the
+origin as an insecure one and the cookie as `blabber-dev`, as it does for Haystack.
 
 ### 11.4 Home Manager: the client
 
@@ -2092,8 +2796,10 @@ therefore comes after the token file exists.
 An evaluation of the module cannot show that path at run time. The launcher's own profile test covered the two
 existing token names **[repo]** (`nix/pkg/yolo/profile-test.sh:789-809`); U11 gave it the same cases for
 `BLABBER_TOKEN_FILE`, and the check `yolo-profile` runs it. Six weaknesses of how the launcher passes service
-tokens in general were found during U11's review and are an open question of the owner (Q221); U11 did not
-change them.
+tokens in general were found during U11's review; by Q221 the first five were fixed on `main` (`f4388971`) and the
+sixth written up for macOS, with five further ones (Q228) in
+`docs/drafts/20261127-1954-yolo-darwin-token-findings.md`. `main` with that change was merged into the product
+branch as `fbee064d` (00:03 UTC on 2026-11-28).
 
 No MCP entry, no CLI wrapper, no hooks: none of them ships in this step. A session still opts in with
 `/blabber enable <room>`.
@@ -2147,6 +2853,7 @@ Prerequisites the owner checks:
 - **Four secret files**: the database password, the password hash, the token and its digest
   (`head -c 43 token | sha256sum`, as today **[repo]**, `pilot:blabber/README.md`, "Configuration"). The
   password must not be the token: a login with a bearer secret is refused (section 4.4).
+- **The pilot is stopped first**, or the product gets another `port` (the cutover of section 11.3).
 - **Order at activation.** Setup provisions the credentials; the provider's readiness unit for the database
   succeeds; `migrate` runs; `serve` starts. The units carry these dependencies.
 
@@ -2154,134 +2861,177 @@ The alternative to a declared token is to sign in to the dashboard, issue a toke
 store it in the file the client module names. Without `users`, the stack's `operator` account exists; its
 password is in `credentials/blabber-operator.password`, and its handles start with `operator/`.
 
-### 11.6 The verify target
+### 11.6 The verify target and the checks
 
-`scripts/verify blabber` builds `verify-blabber`. Its members on `product/blabber` at `2c444ad4` are
-`account-web-browser`, `blabber`, `blabber-contract-suite`, `blabber-hm-eval`, `blabber-jvm`, `blabber-native`,
-`ponygirls-blabber` and `shared-jvm` **[repo]** (`product:flake.nix`, the aggregate `blabber`); `verify-all`
-contains them. `blabber-browser` joins with U15.
+`scripts/verify blabber` builds `.#verify-blabber`; `verify-all` is the union of the four services' aggregates and
+the cross-service checks (`crossService`). `scripts/verify` accepts `chronicle`, `haystack`, `manure`, `blabber` and
+`all`, refuses (exit 2) while untracked files exist under the source roots, and reports each member as built or reused
+with the counts from `counts.json` **[repo]** (`product:scripts/verify`; `product:flake.nix` at `ec3a7f92`, the
+aggregates `blabber` and `crossService`; `blabber/README.md`, "Tests", lists the same eleven members). The column
+"Last result" gives builder counts with their commit and runs of record with their time; for the members that U15's
+merge changed, the run of record is the open line of section 13.2.
 
-| Member | What it establishes | From; state |
-|---|---|---|
-| `blabber-jvm` | The complete server suites: the behavioural contract on the in-memory store and on PostgreSQL; the live and archive suites; later the account, authority-lifetime and search suites. No case skips. | U0; grew with U3, U1f and U9; grows with U8, U13. Last passed as a Nix check with 258 cases on `689a6c5c` **[run]** (the orchestrator's check); not yet run as a check on `2c444ad4`. |
-| `ponygirls-blabber` | The extension: type check and its suites on a manual clock, gated through JUnit on skips and empty runs | U0 (the pilot's check); 392 cases on `4f07a9f0` **[run]** (the orchestrator's light checks) |
-| `shared-jvm`, `account-web-browser` | The shared suites, as in the other targets **[repo]** (`flake.nix:1398-1404`) | U0 |
-| `blabber-contract-suite` | The client contract against the in-memory service, directly and behind the HTTP bridge | U2; 494 cases on `4f07a9f0` **[run]** (the orchestrator's light checks) |
-| `blabber` | The package. Now: the native executable alone. Final: joined with the web root, whose build includes its type check and Node tests | U4; the web root with U15 |
-| `blabber-hm-eval` | The client module: the exact JSON, the sandbox projection, refusals of bad values; later the server child's rendering | U11; the server child with U10 |
-| `blabber-native` | Now: the executable is static; it migrates and serves on the owned database as a role without superuser rights; a closed long poll is logged as 499; the limits `whoami` reports, an activity and its outlook, a refusal with and without a reason, the refusal of a bearer caller at the live route **[repo]** (`product:blabber/README.md`, "Tests"). Later: the client contract suite against it with tokens and with a browser session obtained through the account routes; the acceptance of section 4.10; a socket upgraded and closed with the right codes; the embedding worker against a scripted provider | U4 (3 cases at `5c1d497c` **[run]**, U4's builder); U12; the worker case with U13 |
-| `blabber-browser` | The installed web root and the executable behind the proxy configuration that the Home Manager module renders, driven by Chromium | U15; grows with U16 to U18 |
+| Check | What it runs | In `scripts/verify blabber` | Last result |
+|---|---|---|---|
+| `blabber` | The package: the native executable joined with the web root (`nix/pkg/blabber/web.nix`), whose build runs the dashboard's type check, its build and its Node cases, gated through JUnit | yes | Node cases 65 by U15-A's builder on `beb537a0` |
+| `blabber-jvm` | The runner's refusals, then `blabber/scripts/test-postgres.sh` under `nix/tests/with-owned-postgres.py`: every server suite on both stores, PostgreSQL as a role without superuser rights | yes | 651 cases (231 on PostgreSQL), the orchestrator's verification of record on `25b2e889` **[run]**; 664 (231) with the web root by U15-B's builder on `c89140a8` |
+| `blabber-native` | A static-ELF check, the refusals, then `blabber/scripts/test-native.sh` against the packaged executable on the owned fixture | yes | 7 cases, the orchestrator's rerun on `25b2e889` **[run]**; with the web-root case 8 of 8 against the JVM jar by U15-B's builder on `c89140a8` |
+| `blabber-browser` | Chromium against the page served from a loopback origin with the server's headers, the contract suite's in-memory service behind its bridge and a small account plane | yes | 49 cases by U15-A's builder on `beb537a0` |
+| `blabber-contract-suite` | Type check; the client contract in memory and behind the HTTP bridge; JUnit gate | yes | 622 cases in the orchestrator's run on `14059bee` **[run]**; 292 and 332 with the shape checks by U15-B's builder on `7d5ba4c2` |
+| `blabber-hm-eval` | The client module: the exact JSON, the sandbox projection, the extension's `resolveConnection` on accepted and refused renderings | yes | reused in the verification of record of `83434bc5` |
+| `blabber-hm-server` | The server child: rendering, units and their relations, setup arguments, the listener, the port check, `webRoot`, refusals; the native `check-config` on every rendered configuration with synthetic credential files | yes | built by U10's and U10b's builders, reused in the verification of record of `83434bc5`; changed by U15 |
+| `blabber-proxy` | The module's rendered nginx configuration in front of a recording stub backend, in three modes (page, headless, behind an edge): headers passed unchanged, 421 for a foreign `Host`, the upgrade as HTTP/1.1 with one `Sec-WebSocket-Version: 13`, a long poll streamed, `/` from the backend or 404, the fixed 503 decoded with the generated `Failure` codec, nothing in nginx's log, the 90 s read timeout | yes | 34 cases by U15-B's builder on `c89140a8` |
+| `ponygirls-blabber` | The extension: type check and its suites on a manual clock, JUnit gate | yes | 488 cases by U5b's builder on `433b0358`, reused in the verification of record of `83434bc5` |
+| `shared-jvm`, `account-web-browser` | The shared suites, as in the other targets | yes | reused |
+| `agentic-services-credentials` | Both credential helpers' tests, Blabber's (`test_blabber_credentials.py`) included | no (`verify-all`) | in the verification of record of `83434bc5` |
+| `agentic-services-hm-eval`, `service-accounts`, `shared-services-modules`, `shared-postgres`, `shared-postgres-modules`, `runtime-token` | The stack's cross-service evaluations with Blabber's cases (the recorded rendering of a deployment without Blabber unchanged); the token helper | no (`verify-all`) | idem |
+| `hm-service-unit-graph-vm` | A VM with a user manager and PostgreSQL: the Home Manager unit graph with Blabber as fourth consumer | no (`verify-all`) | 7 of 7 cases, built in the orchestrator's verification of record of `83434bc5` **[run]** |
+| `readme-hm-server`, `backend-source`, `chronicle-sbt-lock`, `chronicle-sbt-lock-helper`, `yolo-profile` | The README's Home Manager example; the source selections and the lock; the launcher's profile | no aggregate | built by name by the unit that edits what they guard; U10's builder built `readme-hm-server` |
 
-`scripts/verify all` adds the cross-service checks, which this step edits (section 11.2). It has not run on
-`2c444ad4`; that run is queued (section 13.6).
+The contract suite against a throwaway real server (`blabber/contract-suite/tests/run-real.sh`) and the extension's
+real-server leg are on demand and not flake checks: 134 cases registered and passing on the JVM server by U8's builder
+on `90750027` (134 again with the shape checks by U15-B's builder on `7d5ba4c2`), 51 on the extension's leg by U5b's
+builder **[run]**. U12 makes the first of them a member of `verify-blabber` against the native executable (section
+13.3).
 
-**Checks that no aggregate contains.** `backend-source`, `chronicle-sbt-lock` and `chronicle-sbt-lock-helper`
-guard the source selections and the lock, and `yolo-profile` the launcher; they are flake checks but not
-members of `verify-all` **[repo]** (`flake.nix:1200,1294-1304,1388-1415`). A unit that edits what they guard
-builds them by name (section 13). `nix build .#onDemand.backend-coassembly` is on demand by `AGENTS.md`.
+**The database of the server suites.** Built in U0 **[repo]** (`product:blabber/README.md`, "Tests"):
 
-**The database of the server suites.** The pilot's runner started a cluster with trust authentication and ran
-as its superuser, and took any database from an environment variable (section 3). In deployment the role is
-not a superuser and the extensions come from the provider. Built in U0 **[repo]** (`product:blabber/README.md`,
-"Tests"):
-
-- `blabber-jvm` and `blabber-native` (and later `blabber-browser`) run under `nix/tests/with-owned-postgres.py`,
-  which starts a disposable cluster through the provider's own code, takes no connection argument, and hands
-  each database to the workload as `PONYGIRLS_TEST_DATABASE_<NAME>` **[repo]**
-  (`nix/tests/with-owned-postgres.py:1-8,194-200`). The fixture's policy has a database `blabber`.
+- `blabber-jvm` and `blabber-native` run under `nix/tests/with-owned-postgres.py`, which starts a disposable cluster
+  through the provider's own code, takes no connection argument, and hands each database to the workload as
+  `PONYGIRLS_TEST_DATABASE_<NAME>` **[repo]** (`nix/tests/with-owned-postgres.py:1-8,194-200`). The fixture's policy
+  has a database `blabber`.
 - `blabber/scripts/test-postgres.sh` binds itself to that fixture. It refuses (exit 2, before sbt starts) a run
   outside a marked fixture root, a descriptor that does not name the fixture's own `blabber` database, a password
   file outside the fixture root, a cluster that is not running on the recorded port, and any database named
-  through `BLABBER_TEST_JDBC`, `BLABBER_TEST_DB_USER` or `BLABBER_TEST_DB_PASSWORD_FILE`. The suites still read
-  `BLABBER_TEST_JDBC`; the runner fills it from the fixture. The check asserts the refusals first, which
-  `AGENTS.md` allows for a fixture's safety interlock.
-- The inner loop on the host runs the same runner under the fixture's tool `with-service-postgres` (the
-  README's command). An inner-loop dispatcher `blabber/scripts/test.sh` does not exist yet, and the inner-loop
-  line of `AGENTS.md` does not name Blabber.
-- `nix/tests/shared-postgres-modules.nix` keeps its own list of three databases; it belongs to the module unit
-  (U10).
-- Node test runs set `NO_COLOR`, because the JUnit gate cannot parse coloured output, and Blabber's checks
-  assert absence in a form that fails, not a bare `! cmd` (the log, 16:15 and 17:05).
-- Haystack's own JVM runner has the same shape as the pilot's **[repo]**
-  (`haystack/scripts/test-postgres-scala.sh:21-23`). This step does not change it.
+  through `BLABBER_TEST_JDBC`, `BLABBER_TEST_DB_USER` or `BLABBER_TEST_DB_PASSWORD_FILE`. The check asserts the
+  refusals first, which `AGENTS.md` allows for a fixture's safety interlock.
+- The inner loop on the host runs the same runner under the fixture's tool `with-service-postgres`. An inner-loop
+  dispatcher `blabber/scripts/test.sh` does not exist, and the inner-loop line of `AGENTS.md` does not name Blabber.
+- Node test runs set `NO_COLOR`, because the JUnit gate cannot parse coloured output.
 
 ### 11.7 Before the landing on `main`
 
 The landing is one merge into `main`, at the end (Q211). Meanwhile `main` is merged into the product branch
-regularly; the first such merge is `4f07a9f0` (Pi 1.7.0 and other updates, no conflicts) **[repo]**. For the
-landing:
+regularly (last: `f9de7316` into `38485c81`). For the landing:
 
-1. `scripts/verify all` exits 0 on the tree that is merged, with every new file staged first. The report
-   names the commit, whether the tree was dirty, which members were built and which reused, and the counts of
-   the built ones, as `AGENTS.md` requires. A member that is reused was verified on exactly these inputs
-   before; that counts.
-2. `nix build .#onDemand.backend-coassembly` and
-   `nix build .#checks.x86_64-linux.backend-source .#checks.x86_64-linux.chronicle-sbt-lock .#checks.x86_64-linux.chronicle-sbt-lock-helper .#checks.x86_64-linux.yolo-profile`
-   exit 0.
-3. The integration run U19 has passed.
-4. A check that fails or cannot run is reported with its script and log (`nix log`). It is not retried until
-   it passes. The Chromium suites are known to fail intermittently under host load; such a failure is
-   reported the same way. Whether one repeat on a quieter machine may count is Q220 (section 13.6).
+1. The final verification of section 13.3: `scripts/verify all` exits 0 on the tree that lands, with every new
+   file staged first, and the three on-demand checks of section 11.8 exit 0 on it. The report names the commit,
+   whether the tree was dirty, which members were built and which reused, and the counts of the built ones, as
+   `AGENTS.md` requires. A member that is reused was verified on exactly these inputs before; that counts.
+2. The checks that no aggregate contains are built by name when the landing changes what they guard (the table of
+   section 11.6).
+3. The integration unit has passed (section 13.3).
+4. The merge goes through the landing script of section 11.9: it verifies the exact tree it fast-forwards `main` to.
+5. A check that fails or cannot run is reported with its script and log (`nix log`); the rerun rule of section 11.9
+   applies: one rerun on a quieter machine under Q220 for a failure attributable to load, both runs reported, never for an assertion that failed for a reason.
+
+### 11.8 The three on-demand checks
+
+`AGENTS.md` asks for an on-demand check whenever a change touches what it guards. Three apply to the product branch,
+because it adds a fourth contract to the coassembly and changes the shared Home Manager server modules and the
+credential helper; none of them is specific to Blabber, and none is part of `scripts/verify`:
+
+| Check | What it guards | When it must run for this step | Last result of record on `product/blabber` |
+|---|---|---|---|
+| `nix build .#onDemand.backend-coassembly` | The Baboon runtime and the contract build settings: every current contract coassembled, Blabber's among them | every merge or unit that changes a Baboon model or the contract build settings; the final verification | passed on `83434bc5` at 12:17 UTC ("Coassembled all seven current domains") **[run]** |
+| `nix build .#onDemand.manure-vm` | Manure's NixOS and Home Manager modules, the nginx/TLS edge, the client wiring, through the shared server modules | every merge or unit that changes `nix/hm` (U15 does: `webRoot` and the 503's content type); the final verification | passed on `83434bc5` at 12:29 UTC **[run]** |
+| `nix build .#onDemand.manure-portable-root` | The root authority and its binding; its inputs differ through `build.sbt` | the final verification | failed on `83434bc5` at 12:33 UTC (PostgreSQL aborted with SIGABRT during the provider's initialisation inside the emulated VM, at a load rising to 89), passed on the one rerun at 12:41 UTC on identical inputs **[run]**; the cause of the abort is not established |
+
+The orchestrator found at 12:16 UTC that none of the three had run on the product branch before (a gap of its own)
+and ran them; since then every unit that changes `nix/hm`, a Baboon model or the contract build settings gets the
+matching check in its verification (`STATE.md`, 12:16 UTC).
+
+### 11.9 How verifications of record run: the lock, the load gate, the rerun rule and the landing script
+
+- **One verification at a time.** The orchestrator runs `scripts/verify all` and the named on-demand checks through a
+  script of its own (`run-verify-locked.sh`, in its working directory): a lock shared with other sessions, so one
+  full verification runs at a time; a load gate that waits up to three hours for the machine's load to fall below
+  a threshold and otherwise does not run; an optional rebase onto `main` right before the run.
+- **The rerun rule (Q220)**, the one statement of it in this document: one rerun on a quieter machine under Q220 for a failure attributable to load, both runs reported, never for an assertion that failed for a reason; the tree lands or is merged
+  if the rerun passes; if the same test fails again, the work stops for an investigation. A failure with a real cause
+  is attributed and fixed (the VM check that failed on `14059bee` was fixed by U10b, not rerun). Applied under Q220:
+  `manure-portable-root` on `83434bc5`. The rerun of `25b2e889`, whose failures came at a load of 3 to 36 and so were
+  not attributable to load, was the owner's own decision Q230; both failures were then found to be test defects and
+  corrected (Q231).
+- **No merge into `product/blabber` while a verification of record of it is queued or running** (the orchestrator's
+  rule of 19:25 UTC on 2026-11-27).
+- **Landings on `main` go through `land-verified.sh`.** It takes the shared lock, rebases the branch onto the current
+  `main`, runs the gated verification of the rebased tree, refuses when the worktree is dirty after the run, and
+  fast-forwards `main` only to the exact commit it verified; when `main` moved during the run it verifies again (at
+  most three times); it refuses when the main checkout is not on `main` or has uncommitted changes. The orchestrator
+  wrote it at 19:58 UTC on 2026-11-27, after `main` had moved under a verified tree; the landings of this step since
+  then (from the Q215 fix on) went through it. Stages 1 and 2 landed earlier, by a fast-forward to their verified tree.
 
 ## 12. Security
 
 | Threat | How it is handled |
 |---|---|
 | A token or password is read from the configuration, a log or a URL | Secrets are files named by path; the store and the rendered JSON hold paths only. Tokens and session secrets are stored as SHA-256 digests. The request log holds account and credential ids and never a credential or a message body **[repo]** (`pilot:blabber/README.md`, "Running the pilot"). The proxy listener logs no request lines (section 11.3). The socket's URL carries nothing. The extension's rules stay: it refuses an endpoint that contains the token and discards a response that echoes it **[repo]** (`pilot:.../ponygirls-blabber/README.md`, "Connection settings"). |
-| A bearer secret opens a browser session | No account of Blabber's setup has one secret in both roles: the operator has no token and a password of its own. A login whose password is a live bearer secret is refused for every account. Not built (U8); U12's exit check must assert it in `blabber-native` (section 4.10). |
-| A revoked credential keeps working | Authority is checked again after every wait and before every delivery (section 4.7). Required tests: a token revoked while its pull waits gets 401 and no message (U8); a session ended while its socket is open is closed with 4401 before the next frame. The live socket's re-check of the standing is built and tested with a stand-in for browser sessions **[repo]** (`product:blabber/README.md`, "The live socket"); with real sessions it is a case of U8. |
+| A bearer secret opens a browser session | No account of Blabber's setup has one secret in both roles: the operator has no token and a password of its own. A login whose password is a configured token or a live issued token is refused as a wrong password, for every account, and such a secret is `weak-password` as a new password (U8). `blabber-native` asserts it for a configured token on the executable; the JVM suites for issued tokens (section 4.10). |
+| A revoked credential keeps working | Authority is checked again after every wait and before every delivery, and judged inside the transaction that performs a protected effect, after its last wait (section 4.7). A pull waiting on an ended credential gets 401 and no message at its next wake or deadline; an ended session's sockets close with 4401 at once; a changed account's sockets check their standing at once (section 4.7). Cases of `AccountsContract` and `PostgresAccountRacesSuite` (U8). |
 | A stolen session cookie | `HttpOnly`, `SameSite=Strict`, and on HTTPS `Secure` with the `__Host-` prefix. Logout, a password change and disabling end it. There is no expiry on the server; that is the shared model **[repo]** (`shared/service-auth/README.md:28-30`) and is not changed here. Because of Q210 the thief can instruct the account's own agents (below). |
 | CSRF | Every cookie-authenticated `POST` needs an allowed Origin or same-origin fetch metadata; every cookie request of the domain API carries the actor header, which a foreign page cannot send; account changes need it too; the server grants no CORS (sections 4.5, 4.6). |
-| A tab acts for an account that another tab replaced | The actor header: the request is refused with `409` and the reason `actor-mismatch`, and the page discards the old account's pending messages and dialogs (sections 4.5, 9.6). Not built (U8, U15); U15's exit check must assert it across two tabs. |
+| A tab acts for an account that another tab replaced | The actor header: the request is refused with `409` and the reason `actor-mismatch` (built, U8). In the page a `409 actor-mismatch` ends the workspace and the identity is read again; another account's identity disposes of the old workspace before the new one reads anything; tabs notify each other without carrying account data (rules 9.13.2, 9.13.3, 9.13.10; U15, merged). After a password change no notice goes to other tabs, and the page's own session-changing operations can sign the tab out (carried finding C3). Discarding a pending message or a draft of the old account is U16's (section 9.6). |
 | A foreign page opens the socket | Exactly one allowed `Origin` is required for the upgrade. |
-| A browser session acts as an agent, or a token as a person | The credential table of section 4.4. The server's suites test the refused combinations with a stand-in for browser sessions **[repo]** (`product:blabber/README.md`, "Tests"); U8 must test every refused combination with real browser sessions. |
+| A browser session acts as an agent, or a token as a person | The credential table of section 4.4. Every route against 17 kinds of caller, with what a refusal wrote, is a case on both stores (U8). |
 | An agent session of an administrator reads everything | Administrator authority exists on browser sessions only (section 4.8). |
 | A declared id passes to another person and with it their rooms and direct messages | The binding of section 4.3: the operator's rule, and a refusal to install an id that was removed or that already owns data without an explicit reinstatement. |
 | Reading a room one is not a member of | The matrix of section 5.6, one rule for `history` in both directions, the unread counts, search and the hint check. A caller who is not a member learns nothing about the room's existence, as in the pilot **[repo]** (`pilot:blabber/README.md`, "Access"): a caller without a participant record of its own gets the same answer for an absent, an open and an archived room (rulings R18, R36). The exception is deliberate: rooms are open by id (Q173), so `attach` and `join` tell any caller that a room is archived or full, and nothing else (R36). |
 | A direct message leaks to a member who is not a party | **Property of the design:** such a member can observe that a message was stored and when, because sequence numbers have no gaps and cursors pass invisible messages (section 5.6). Nothing else may leak: no sender, recipient, kind or size through hints, room lists or counts; no hit, excerpt, total or pending count through search. Hints are identical for every kind of message. Counts and totals are computed over visible messages only. A reply to a direct message can only go to the accounts that took part, so its `replyTo` tells no other reader who took part (ruling R14). Each unit that builds a surface must test this from the non-party's side. |
-| An administrator reads others' direct messages without meaning to, or after demotion | Only on an explicit request value, honoured before paging, ranking and counting (section 5.6). The flag is read per request; queued hints are checked when sent (section 7.2). In the browser, what was fetched with the switch on is held apart, never stored, and discarded as a whole when the switch goes off, on demotion, on another account's sign-in and on sign-out, also in rooms that stay readable; no late answer paints after the switch is off (section 9.5). U15, U17 and U18 must assert this. |
+| An administrator reads others' direct messages without meaning to, or after demotion | Only on an explicit request value, honoured before paging, ranking and counting (section 5.6). The role is read per request and inside the transaction; a demoted administrator's sockets send `rooms` and no hint of a room it no longer reads (section 4.7). In the browser, what was fetched with the switch on is held apart, never stored, and discarded as a whole when the switch goes off, on demotion, on another account's sign-in and on sign-out, also in rooms that stay readable; no late answer paints (rules 9.13, 9.16). U15 shows it in Node cases; the Chromium cases are U17's exit check, search's U18's. |
 | An archived or expired message is found | The scope leaves out archived rooms unless asked; expiry is part of the projection and is judged again at delivery time; a page whose scope changed is discarded whole (sections 8.3, 8.4). |
 | Moderation by the wrong account | `archive` and `detach` of another account's handle require an administrator's browser session, checked in the transaction that makes the change. Every moderation call is logged. |
 | Prompt injection through another agent | Unchanged from the pilot: the framing with a random marker per batch, the wake budget, the abort hold, `accept own`, and the sandbox as the containment (draft section 8). |
 | Prompt injection through a person's account | By Q210 a message of the session's own account's person is treated as the user's. For the owner's own sessions the browser session is then as powerful as the terminal, within each session's own permissions: whoever controls the owner's dashboard session (script injection into the page, a stolen cookie, the account itself) **instructs the owner's agents**, and "a chat message has no authority" is not true for that sender. What bounds it: the cookie, origin and actor rules of section 4.5; the page's content security policy; the user's block is given only to a Chat message that the server vouches for as the person (kind `Human`) of the session's own account, never to a sibling agent session or to a text that imitates the block (section 10.1); no chat message lifts a hold (Q213); the budget is restored only by a direct message to the session, once per message. `accept own` does not shield a session from its own account's person (section 5.2). A person of another account has no such authority: its messages are weighed like any participant's. |
 | Prompt injection through search results (Q208) | A hit is framed like history that the agent asked for. An agent reaches the messages of every room its account may read, also of rooms where it has no session now. |
 | Self-reported identification is believed | It is marked as self-reported wherever it is shown, to people and to models. It is never an attribute of the index and never decides anything. The kind of a participant is assigned by the server. |
-| Text leaves the machine | The three ways of section 8.2, each on its own configuration. Through Blabber itself: only with an embedding endpoint; then the bodies of the messages that Q207's rule indexes, room and direct, under the sender's preference, which by default is on and cannot be changed by the person; and the text of semantic and hybrid queries. A recipient has no say. Changing a preference or removing the endpoint recalls nothing. Through an agent's transcript: whatever an agent receives by `pull`, `read` or `search` is in its transcript; a direct message between two people is never pushed to an agent, but an agent of either party's account can read or find it when it asks. Where Chronicle archives that transcript with an embedding service, the text leaves through Chronicle under Chronicle's configuration and the archive owner's preference, not the Blabber sender's. |
+| Text leaves the machine | The three ways of section 8.2, each on its own configuration. Through Blabber itself: only with an embedding endpoint; then the bodies of the messages that Q207's rule indexes, room and direct, under the sender's preference, which by default is on and cannot be changed by the person; and the text of semantic and hybrid queries. A recipient has no say. Changing a preference or removing the endpoint recalls nothing; while a sender's preference is off nothing more of theirs is sent, with the two exceptions of section 4.11 (R48). Through an agent's transcript: whatever an agent receives by `pull`, `read` or `search` is in its transcript; a direct message between two people is never pushed to an agent, but an agent of either party's account can read or find it when it asks. Where Chronicle archives that transcript with an embedding service, the text leaves through Chronicle under Chronicle's configuration and the archive owner's preference, not the Blabber sender's. |
 | Flooding | The post limits per participant; the shared attempt limits on login and signup; the socket limits; `maxConnections`. |
-| Message text attacks the page | Bodies are rendered through a safe subset of Markdown without HTML. The page's content security policy allows scripts and styles from itself only; U15's exit check must assert it through the proxy. |
-| A test or a tool destroys real data | The server suites accept only the owned fixture's database (section 11.6). No test or tool touches the running pilot instance or its state directory. |
+| Message text attacks the page | Bodies are rendered through a safe subset of Markdown without HTML. The page's content security policy allows scripts and styles from itself only, with `frame-ancestors 'none'`, `nosniff`, `X-Frame-Options: DENY` and no referrer, on every file the server's web-root route serves and every refusal it answers while a web root is configured; the module's listener passes them unchanged, which `blabber-proxy` asserts (section 7.1). Answers the listener makes itself (421, the 404 without a web root, the fixed 503) carry none of them. |
+| A test or a tool destroys real data | The server suites accept only the owned fixture's database (section 11.6). No test or tool touches the running pilot instance or its state directory. Builders stop only the processes they started, by process id. |
+| A protected effect survives a refusal | The rows an operation writes are locked first, then the caller's standing is read on that transaction's connection; a caller revoked or demoted while it waited leaves nothing (U8's review, finding F01; section 4.7). An archive or removal by a demoted administrator is `forbidden` whether or not the room exists (F04). |
+| Hidden rows influence search results | Labels are matched inside the one statement that ranks, counts, pages and computes `pending`; the semantic leg scans exactly the chunks the caller may see, so no hidden row chooses the path or takes part in an index walk; sources of equal score are ordered by room and sequence, so a hidden message moves no visible one; every hit passes the library's delivery check, so an opt-out committed during a search discards the page; an answer that asks to retry never depends on a hidden message (R44). Section 8.8. |
+| A secret enters the store through a URL, or a credential path leads elsewhere | The module refuses a JDBC or embedding URL with user information, query or fragment before rendering; credential paths are judged by where they lead at run time (no store target, no FIFO, bounded reads); a failed setup leaves `serve` stopped (section 11.3; U10's review, findings B1 to B3). |
+| The web root serves a file from outside it | Loaded once at start, nothing below the root followed, bounded; the residual window at start and its precedent are rule 9.18 (Q233, open). |
+| A client believes a body of the wrong shape | The generated TypeScript decoders do not validate. The contract suite and the extension check every body; the dashboard must before U16 adds writes (rule 9.17, carried finding C1). |
 
 A finding about credential handling that a unit's review raises is fixed in that unit. It is not recorded as a
 limit. A fix that adds states and draws new findings is replaced by one that removes states.
 
 ## 13. Staged plan
 
-This section says where the plan stands at `product/blabber` `2c444ad4` and the orchestrator's log up to 19:18
-UTC on 2026-11-27. Counts are those the log records, with the commit; "by its agent" marks a count that a builder
-reported from its inner loop and that no Nix check of record has repeated yet.
+This section says where the plan stands at `product/blabber` `83434bc5` and the orchestrator's records up to its
+block "STATE AT 14:05 UTC" on 2026-11-28. Counts are those the records give, with the commit and whose run it was: a
+builder's count is its own run, often the inner loop; a verification of record is the orchestrator's run with a time
+and an exit status.
 
 ### 13.1 Rules of the plan
 
 - Every unit works on a branch and a worktree of its own, from `product/blabber` (or from `main` for the
-  account refactor and the checks fixes), and is merged into `product/blabber` by the orchestrator with
+  account refactor and the side fixes), and is merged into `product/blabber` by the orchestrator with
   `git merge --no-ff`, reading the files that both sides changed.
 - Builders work in parallel only on files that no other running unit owns. `build.sbt`, `flake.nix`, the lock
   files and everything under `nix/` belong to the units that name them; a builder who needs a change there
   asks its owner.
-- Each unit gets at most one advisory review and a closed list of fixes from it. There are no review rounds.
+- Each unit gets one advisory review and a closed list of fixes from it. Where the review found a disclosure or an
+  authority defect, the orchestrator adds one focused review of the fix round and a last closed list (U8, U15);
+  findings that do not block the merge are recorded for the next units (`u15-carried-findings.md`).
 - Gaps that a builder finds in the contract are listed, not settled by the builder; the contract's owner
-  settles them with a numbered ruling (R1 to R36 so far, section 6.2).
+  settles them with a numbered ruling (R1 to R53 so far, section 6.2).
 - **Every exit check is a command, and it passes when the command's exit status is 0.** The JVM and browser
   checks fail by themselves on any failure, error or skip and on an empty report **[repo]**
   (`nix/tests/sbt-suite.nix:19-28`, `scripts/junit-gate.py`). Where a unit must add cases, the cases are named
   in its goal and a reader confirms them; no list of expected test names is added to the tree (`AGENTS.md`).
-- Who runs which check is section 13.6. In short: builders run their own suites; the orchestrator runs the
-  checks of record once on the integrated branch.
+- Builders run their own suites in the inner loop and may build their unit's own checks one at a time; they run no
+  `scripts/verify`, no VM check and no several checks at once, and stop only their own processes, by process id. The
+  orchestrator runs the verifications of record (section 11.9).
 - Nothing that needs a decision blocks work that does not.
 - Timing: intervals are parameters; a test may pass short ones; a separate test asserts the production value;
-  no timeout is lengthened to obtain a pass (`AGENTS.md`).
-- Sizes are given by reference to existing code, counted with `wc -l` on the commits named at the top. They
-  are not durations. No duration is claimed: none was measured for Blabber.
+  no timeout is lengthened to obtain a pass (`AGENTS.md`). The dashboard's rules are 9.19.
+- A ruling that names a facility of the JDK or of the file system is checked against the native executable's known
+  limits first (the orchestrator's lesson of 13:36 UTC on 2026-11-28, rule 9.18).
+- Sizes are given by reference to existing code. They are not durations. No duration is claimed: none was
+  measured for Blabber.
 
 ### 13.2 State of the units
 
@@ -2294,193 +3044,211 @@ reported from its inner loop and that no Nix check of record has repeated yet.
 | U3i Import of the pilot's data | dropped | Q205. |
 | U4 Native package | done | U4's builder: the first green `scripts/verify all` (48 reused) was on `71d0d657`, a tree with the pilot's server, not the product's **[run]** (the log, 16:15). After its follow-up moved the native driver to 0.2.0, it was fast-forwarded into `product/blabber` at `5c1d497c`: static executable, `blabber-native` 3 cases, a closed long poll logged as 499 after 5 ms **[run]** (U4's builder). That tree was red for `verify-blabber` until U5, because the extension still spoke 0.1.0 (the log, 16:40). |
 | U5 Extension on 0.2.0 | done | Merged as `407bc4ef`: `ponygirls-blabber` 378 cases, client suite 450, real-server leg 39 of 39; `scripts/verify blabber` exit 0 **[run]** (U5's builder, on its branch; the log does not name the commit). |
-| U6 Shared account adapter | replaced | By the account refactor's stages 1 to 3 (section 4.9). Stage 1: verified on the landing tree `17988993` (the orchestrator's verification of record), landing held for Q220. Stage 2: built, reviewed and fixed (`refactor:` `58c40b55`); verified on the landing tree `40ef1386`, landing held for Q220 **[run]** (the orchestrator's verification of record). Stage 3: started 19:02. |
 | U7 Shared retrieval changes | done | Merged as `8fadee59`. `scripts/verify all` on `f770b727`: the builder's run exit 1 (a Chronicle test timed out under heavy load); the orchestrator's rerun exit 0, 3 built and 41 reused **[run]**. |
 | U1f Wire freeze | done | Rulings R24 to R30, then R34 to R36, in model, server, suite and extension; merged as `cb0743ae`. By its agent: server 468 cases (133 on PostgreSQL), suite 494, `ponygirls-blabber` 392, real-server leg 42. |
 | U9 Live socket | done | Built on its own branch before accounts, with a seam for them (section 7.2); merged as `2c444ad4`, which also brought `4f07a9f0` into it. By the merging agent: server 545 cases (163 on PostgreSQL), client suite 240 and 254. The merge found and fixed a defect of the combination: a person was judged by the last sight instead of the live report (R31). |
 | U11 Home Manager client module | done | Merged as `886383d3`; `blabber-contract-suite` added to `verify-blabber` in `99b14cb2`. `blabber-hm-eval`, `runtime-token`, `yolo-profile` (592) passed **[run]** (U11's builder, on its branch). |
 | `main` merged into the product branch | done | `4f07a9f0` (Pi 1.7.0, tool updates, the Q212 fix), no conflicts. Light checks on it green: the extensions' build, the client suite 494, `ponygirls-blabber` 392, `blabber-hm-eval`, `runtime-token`, `yolo-profile` **[run]** (the orchestrator's light checks on `4f07a9f0`). |
-| Verification of record of `product/blabber` | running | `scripts/verify all` on `2c444ad4`, behind the load gate (section 13.6); it had the lock or was taking it at 19:18. `blabber-jvm` and `blabber-native` have not run as Nix checks on a tree with U1f and U9. |
-| U5c Status pane | running | Branch `product/blabber-u5c` from `4f07a9f0`, started 18:58; includes the first run of the extension in real Pi 1.7.0 sessions. It may be built now; it is merged into `product/blabber` only after the verification of record of `2c444ad4` has finished (section 13.6). |
-| U13 Search in the server | started | Branch `product/blabber-u13` from `2c444ad4`, at 19:18, before accounts: the per-account indexing preference is behind a port, and the Blabber service key in `shared/service-auth` is stage 3's. |
-| U8, U9b, U10, U12, U12a, U14, U5b, U15 to U20 | not started | Below. |
+| U6 Shared account adapter | replaced | By the account refactor's stages 1 to 3 (section 4.9), all on `main`: stages 1 and 2 landed at 19:33 UTC, stage 3 at 22:16 UTC on 2026-11-27, each after `scripts/verify all` on the landed tree **[run]** (the orchestrator's runs). |
+| U5c Status pane | done | Three trees: a real Pi 1.7.0 session pair with the extension at `4f07a9f0`, before the pane existed (loads, enable attaches, a direct message wakes) **[run]** (U5c's builder, part 1); the pane's first pass at `3fa9b6ed`: 413 extension cases and the real-server leg 42 of 42 **[run]** (U5c's builder); after the fix round, merged as `12d1aa05` (20:12 UTC, 2026-11-27), the orchestrator's light checks on `12d1aa05` exit 0 **[run]**. No real Pi session ran with the finished pane. |
+| U13 Search in the server | done | Merged as `814844d5` (21:56 UTC, 2026-11-27) after a review with 8 blockers and the rulings R37 to R48: server suites 604 (199 on PostgreSQL), contract suite 240 in memory and 268 behind the bridge, real server with search 48 of 48 **[run]** (U13's builder). |
+| U9b Live socket in the suite's in-memory service | done | Merged (`8e7d8f48`) into `product/blabber` at 22:3x UTC on 2026-11-27; the orchestrator's light checks on `ea8fa98b`: contract suite 618 cases, extension 461 **[run]**. |
+| `main` merged into the product branch | done | Since revision 2: `f9029dd4` (stage 3), `4629c094` (toolchain), `fbee064d` (the launcher's token fixes, Q221), `38485c81` (the Q231 test corrections). |
+| U8 Accounts in the server | done | Three rounds of review and fixes; merged at 01:35 UTC on 2026-11-28: server suites 651 (231 on PostgreSQL), contract suite 292 in memory and 330 behind the bridge, 134 cases against a real JVM server, the native test file against the JVM jar 7 of 7 **[run]** (U8's builder, on `90750027`). Verified on `25b2e889`: the first run failed in a test of Haystack and one of Chronicle, the one rerun passed (Q230), `blabber-jvm` 651 and `blabber-native` 7 **[run]** (the orchestrator's runs of 01:50 and 07:36 UTC). |
+| U10 Home Manager server module | done | Merged at 11:35 UTC on 2026-11-28 after a review with 5 blockers and 1 advisory; its builder ran the module checks one at a time (all exit 0) and not the VM check **[run]** (U10's builder, on `3e43d497`). The orchestrator's verification of `14059bee` then failed in `hm-service-unit-graph-vm` (the bootstrap's 120 s limit, a real cause, not rerun). |
+| U10b The operator's hash derived once | done | Merged into `83434bc5` (12:06 UTC): the cause of the VM failure fixed (section 11.3); its builder's VM run passed 7 of 7 **[run]** (U10b's builder, on `c2d241a2`). |
+| U5b Search action of the tool | done | Merged into `14059bee` (11:50 UTC) after a review with 7 blockers and 1 advisory: extension 488 cases, real-server leg 51 **[run]** (U5b's builder, on `433b0358`). |
+| Verification of record of `product/blabber` | done | `83434bc5`: `scripts/verify all` exit 0 at 12:12 UTC (2 built: `hm-service-unit-graph-vm`, `service-unit-graph-vm`; 49 reused); `onDemand.backend-coassembly` and `onDemand.manure-vm` exit 0; `onDemand.manure-portable-root` failed once and passed on the one rerun (Q220) **[run]** (the orchestrator's runs, 12:03 to 12:46 UTC). |
+| U15 Dashboard, first part | merged at `ec3a7f92` | The browser side from `product/blabber-u15` at `beb537a0`: Node 65, Chromium 49, `blabber-browser` built alone 49 **[run]** (U15-A's builder, on `beb537a0`). The server side from `product/blabber-u15p`: server suites 664 (231 on PostgreSQL), `blabber-proxy` 34, the native test file against the JVM jar 8 of 8 **[run]** (U15-B's builder, on `c89140a8`); the contract suite with the shape checks 292 in memory, 332 behind the bridge, 134 against a throwaway server **[run]** (U15-B's builder, on `7d5ba4c2`). Section 13.3. |
+| U12 Contract suite against the native executable | not started | Redefined (section 13.3). |
+| U14 Search evaluation baseline | not started | Gates an embedding endpoint in a deployment, not the landing (section 13.3). |
+| U16, C3, U17, U18, the integration unit (U19), the final verification (U20) | not started | Section 13.3. |
+
+**[run]** Verification of record of `ec3a7f92` by the orchestrator on 28 November 2026: `scripts/verify all` exit 0 at
+14:28 UTC (18 members built, 35 reused; built among them `blabber-jvm` with 664 cases, `blabber-native` with 8 cases
+including the case that starts the native executable with a web root, `blabber-browser` with 49 cases, the web
+build's 65 Node cases, `ponygirls-blabber` with 488 cases, `blabber-hm-server` and `hm-service-unit-graph-vm`;
+reused, built before on identical inputs by the unit's builder: `blabber-proxy`, `blabber-contract-suite`,
+`blabber-hm-eval`), and `onDemand.manure-vm` exit 0 at 14:40 UTC. `onDemand.backend-coassembly` and
+`onDemand.manure-portable-root` were last run on `83434bc5` (section 11.8) and belong to the final verification.
 
 ### 13.3 The units that remain
 
-**U5c. The status pane.** Section 10.2, as group 12 of the confirmed mockup and section 7 of the build brief
-show it. Owns the pane's module in the extension. Exit check: `nix build .#checks.x86_64-linux.ponygirls-blabber`,
-with cases for every state of section 10.2 on a manual clock. Size: the transcript module, which renders lines
-under the same conventions, is 625 lines. Risk: low. Merged only after the verification of record of
-`2c444ad4` has finished (section 13.6).
+**U15. The dashboard's first part** (done; merged at `ec3a7f92`). What it covers is section 9, "State", and its rules
+are 9.13 to 9.19. Its exit check was `nix build .#blabber .#checks.x86_64-linux.blabber-browser
+.#checks.x86_64-linux.blabber-proxy .#checks.x86_64-linux.blabber-native .#checks.x86_64-linux.account-web-browser`
+inside the orchestrator's `scripts/verify all` with `onDemand.manure-vm`; its state is the open line of section 13.2.
+**Deviations from revision 2's exit check**, decided by the orchestrator and told to the owner in chat on
+2026-11-28 at about 12:52 UTC ("These are my decisions; say if you disagree"; the orchestrator's account), not
+confirmed by the owner:
 
-**U9b. The live socket in the client suite's in-memory service** (a design rule of the orchestrator, 19:25).
+1. The Chromium cases of taking back the administrator's view move to the unit that builds the switch's control
+   (U17): the switch has no control in U15. U15 shows the taking back for every trigger in Node cases and audits
+   browser storage in Chromium.
+2. The proxy is checked by `blabber-proxy` (the module's nginx configuration in front of a fixture backend), in the
+   style of the precedent `haystack-proxy`, not through Chromium.
+3. The real server and the real account transport in a browser belong to the integration unit (U19); U15's browser
+   check runs against the in-memory service with a small account plane, as revision 2's text of U15 said.
 
-- Goal: the in-memory service of the client contract suite gets the live socket and a person's presence as ruling
-  R31 defines it: the capability `liveSocket`, frames as hints, a person `Online` only while a reporting socket
-  names the room and `Away` at once when the last report ends. The cases are shared with the real server where it
-  can run them. The dashboard's tests must not skip live cases or assert the older presence rule, under which a
-  person is present while seen within the presence window (the in-memory service's rule today, the log, 19:05).
-- Owns: `blabber/contract-suite/`, for that purpose.
-- Depends on: U9 (built); U13 having finished its own changes of the suite.
-- Exit check: `nix build .#checks.x86_64-linux.blabber-contract-suite`, with the live cases registered for the
-  in-memory world, and, where it can run them, for the real server: in `blabber-native` once browser sessions
-  exist (U8, U12).
-- Prerequisite of: U15.
+**Order of the dashboard units** (the orchestrator's ruling of 14:28 UTC): strictly in sequence, because they change
+the same files: U16 (C1 first, then C2, then participation), then C3 as a small task of its own, then U17, then U18.
+U12 runs in parallel with them.
 
-**U8. Accounts in the server.**
+**U16. Participation.**
 
-- Goal: section 4 complete, on the shared module: configuration, start, reload, the binding of declared ids
-  (`declared_ids`, `reinstatedIds`), bearer and cookie authentication (`http.Callers` with browser sessions), the
-  refusal of a bearer secret as a password, the account boundary per endpoint, the actor on domain requests
-  (with the reason `actor-mismatch`), the checks of authority in `pull`, the identity history, the administrator
-  read through the shared function, the implementation of `http.LiveSessions` (section 7.2), the static web root.
-  The pilot's `auth` block and the copy `auth/Actor.scala` go. The list the server core left for it is
-  `product:blabber/README.md`, "For the accounts unit". Cases among others: a token revoked while its pull
-  waits; a declared user removed by a reload; a removed id declared again with and without reinstatement; every
-  refused pair of route and credential; a cookie `POST` without an Origin; a request with another account's
-  actor; signup, recovery and redemption without an actor; the plain-HTTP `GET` fallback; a live socket closed
-  with 4401 at logout.
-- Owns: `blabber/server/src/main/scala/blabber/{auth,http}/`, `Config.scala`, `Main.scala`, `blabber/docs/`.
-- Depends on: the refactor's stages 1 to 3 on `main`, and `main` merged into the product branch; U3 and U9
-  (done).
-- Exit check: `nix build .#checks.x86_64-linux.blabber-jvm`.
-- Size: Haystack's account suites are 1,133 lines; the glue Blabber writes is what the shared module leaves to a
-  service (section 4.9).
-- Risk: high. Credential handling. The pilot's lesson applies in full.
+- Goal, in this order:
+  1. Carried finding C1 (rule 9.17): the dashboard's client reads every response through exact shapes before the
+     generated decoder, with one shapes module shared with the contract suite in a neutral place both import, and a
+     client-side `invalid-response` state; cases against a stubbed transport as in the suite.
+  2. Carried finding C2 (rule 9.19): the browser harness's frame barriers scoped to their tab and connection, and the
+     heartbeat assertion waiting for a fresh observation by the page itself before time advances.
+  3. Participation: join and leave (sections 5.1, 9.4), the composer with recipients (9.6), replies under R14 with
+     "Send without the reply link" (5.4), the frozen retry of an uncertain send (9.6), the outlook line with the lines
+     of Q210 and Q213 (5.3, 9.6), read marks (5.1), and the views 1h to 1j and the join form.
+- Against the contract's comments: `join` creates the room when it is absent and refuses in the order of R35, with
+  `Failure.reason` `room-archived`, `room-full`, or `sequence-exhausted` for a topic at the end of the sequence (R36
+  says the first two to any caller); a new person's read mark is the head after a topic message (R3, R19, R20). The
+  refusals of `say` are told apart by `Failure.code` first and by `Failure.reason` where the contract defines one
+  (R27): `too-large` (413) and `rate-limited` (429, with `Retry-After`; rule 9.15) are codes without a reason;
+  `conflict` with `duplicate-body`, `room-archived` or `sequence-exhausted`; `invalid` with `recipient-not-active`
+  or `reply-audience`; a reason the page does not know is shown as its code's generic refusal. A retry with the same
+  `requestId` is replayed, also after an archive or a removal (R15, section 5.5). `read-mark` only moves forward and
+  is clamped to the head (R4). `leave` stops the person's posting and read marks, keeps the room and its history
+  readable (R32), succeeds again for a person that already left, and is `not-found` for an account without a person
+  in the room. A person's recipients are handles such as `alice/human`; the outlook values are R25's, and
+  `BudgetRestored` applies only to a direct message that names the session from its own account's person. Every
+  request carries the actor; a `409 actor-mismatch` ends the workspace and discards the old account's pending
+  messages, drafts and dialogs (section 9.6, rule 9.13.3).
+- Owns: the composer, participation and read-mark parts of `blabber/web/`, its browser harness; the shared shapes
+  module and its use in `blabber/contract-suite/`.
+- Depends on: U15 (done).
+- Exit check: `nix build .#blabber .#checks.x86_64-linux.blabber-browser .#checks.x86_64-linux.blabber-contract-suite`,
+  with cases for: a body of the wrong shape, success and refusal, becoming `invalid-response`; join; leave (posting
+  and read marks disabled, the timeline still readable, a second leave succeeding); a room post that an attached
+  session pulls; a direct message; a reply to a direct message and "Send without the reply link"; a held response
+  followed by Retry that yields one message, also after an archive; each refusal above by its code and reason, 413
+  and 429 included; a read mark that another tab sees through the room list; another account signing in while a
+  message is "Not confirmed".
 
-**U10. Home Manager server child.**
+**C3. The page's own session-changing account operations** (carried finding C3; a small task of its own after U16,
+before U17).
 
-- Goal: section 11.3, and the cross-service checks that list services. Removes
-  `blabber/scripts/pilot-server.sh` and its test. Open: the extension's real-server leg starts its throwaway
-  instance with `pilot-server.sh` (section 3), and no source says what starts it once the script is removed.
-- Owns: the four `nix/hm/agentic-services-*` files and the cross-service tests of section 11.2 that U0 did
-  not take, `nix/tests/shared-postgres-modules.nix` included.
-- Depends on: U4 (done), U8.
-- Exit check:
-  - `nix build .#checks.x86_64-linux.agentic-services-hm-eval .#checks.x86_64-linux.service-accounts .#checks.x86_64-linux.agentic-services-credentials .#checks.x86_64-linux.shared-services-modules .#checks.x86_64-linux.shared-postgres .#checks.x86_64-linux.shared-postgres-modules .#checks.x86_64-linux.hm-service-unit-graph-vm`
-  - `git diff --exit-code main -- nix/tests/fixtures/agentic-services-legacy.json nix/tests/agentic-services-legacy-config.nix`
-    (the recorded rendering of a deployment without Blabber is untouched; the first check compares the
-    current rendering with it **[repo]**, `nix/tests/agentic-services-hm-eval.nix:10,278`)
-  - `scripts/verify all`
-- Size: the stack's module files are 905 lines; the three largest tests are 1,027 (one of them in two files).
-- Risk: medium. Many lists; an existing deployment must not change. `hm-service-unit-graph-vm` is a VM check;
-  on this machine VMs run emulated (section 14).
+- What: the shared account module's server ends the caller's old session before the response that carries the
+  replacement cookie arrives; the dashboard's socket gets 4401, the workspace ends, the account outlet leaves the
+  document and the module aborts its request. Observed for a reset redeemed in the signed-in outlet (the code is
+  spent, the new password set, the cookie lost); expected for the same reason, not tested, for a password change.
+  After a password change no notice goes to other tabs (rule 9.13.10). Not a disclosure: the cost is a forced sign-in.
+- Goal: changing one's own password, and redeeming a reset or an enrollment while signed in, leave the tab signed in
+  as the new session, while the workspace's data is still cleared at once when the old credential ends. No change of
+  `shared/` without the orchestrator.
+- Owns: `blabber/web/src/shell.ts`, `App.tsx` and the account outlet's lifetime.
+- Depends on: U16.
+- Exit check: `nix build .#checks.x86_64-linux.blabber-browser`, with one Chromium case with live sockets for each of
+  the three operations.
 
-**U12. Native acceptance.**
+**U17. Moderation, the administrator's views and the switch's control.**
 
-- Goal: `blabber-native` in its full form (section 11.6): the client contract suite against the executable
-  with tokens and with browser sessions obtained through the account routes; the acceptance of section 4.10;
-  a socket upgraded and closed with its codes. The documentation of the service.
-- Owns: `nix/tests/blabber-native.nix`, `blabber/scripts/test-native.sh`, `blabber/README.md`, the extension's
-  README.
-- Depends on: U2 and U9 (done), U8, U10.
-- Exit check: `nix build .#checks.x86_64-linux.blabber-native`, then `scripts/verify all`
-- Size: the suite is U2's; the check and runner are of Haystack's size.
-- Risk: medium. It is the first run of the whole against the executable with browser sessions.
+- Goal: removing a participant from the roster (`detach` by handle) behind the dialog; archive and unarchive with
+  their dialogs, System lines and the idempotent repeat (R11); the administrator's room list with rooms of which the
+  account is not a member and the banner "Reading as administrator"; the switch "Show direct messages of others" in
+  that banner, off at every page load, with the marking "not addressed to you" and no "Reply" for such a message
+  (sections 5.4, 9.10); the views 1k, 4b to 4d and 7d. The data the switch reads stays under rules 9.13 and 9.16.
+  The switch is placed as drawn until Q234 is answered.
+- Owns: the moderation and administrator parts of `blabber/web/`.
+- Depends on: C3.
+- Exit check: `nix build .#checks.x86_64-linux.blabber-browser`, with cases for: an ordinary account removing a
+  participant of its own account (it succeeds); the refusal for an ordinary account of removing another account's
+  participant, of archive and unarchive, and of privileged reads; an administrator removing any participant; archive
+  and unarchive; the administrator's list and banner; the switch off and on; no "Reply" on a message seen only
+  through the switch; and the Chromium cases moved from revision 2's U15 exit check, quoted verbatim: "for the
+  timeline, the taking back of the administrator's view (section 9.5): in a room of which the administrator stays a
+  member, others' direct messages are gone from the timeline and from browser storage after the switch goes off,
+  after a demotion announced by a `rooms` frame, by a `forbidden` answer and by `whoami`, after another account
+  signs in and after sign-out; a timeline page requested with the switch on and answered after it went off is not
+  painted." As drawn (the default until Q234 is answered), the switch exists only in a room of which the
+  administrator is not a member; the cases are then run in such a room: after the switch goes off the others' direct
+  messages are gone and the room stays; after a demotion the room itself is gone. If Q234 extends the switch to
+  member rooms, the cases run there as quoted.
 
-**U12a. Run with real Pi sessions against the packaged executable.**
+**U18. The search view.**
 
-- Goal: the pilot's two-session run, repeated as one script against the packaged executable: a throwaway
-  instance on an owned database, never the owner's instance; two accounts; real Pi sessions through the
-  extension of this branch, with the cheap hosted model where a scenario needs a model call, as in the pilot
-  **[run]**. It closes these points of the pilot's "not verified" list (draft section 14.6): the rate limit, a
-  revoked token end to end, three sessions in a room, the run as one repeatable script. By Q211 it is a gate of
-  the branch, not of a landing.
-- Owns: `blabber/integration/` (a driver that prints one line per scenario and exits non-zero when one
-  fails).
-- Depends on: U5 and U11 (done), U12.
-- Exit check: `blabber/integration/run.sh headless`
-- Risk: medium.
+- Goal: section 9.8 and group 9 of the mockup, against the rulings R37 to R48 (section 8.8) and the experience of
+  the extension's search action (section 10.3):
+  - modes come from `capabilities`, read again after an `unavailable` and when stale; without an endpoint only
+    Lexical is offered; automatic mode asks for hybrid when listed, else lexical with the visible notice; an explicit
+    mode is never replaced;
+  - checks before sending with the contract's fixed bounds: a query of 1 to 2,048 UTF-16 units, not blank by
+    JavaScript's `trim` (R37), without NUL; `limit` 1 to 50; `offset` from 0 and below the mode's `rankingLimit`
+    (R43); a `sender` filter that is an account id (R46);
+  - paging inside the ranking window, in the mode the search started in; the count worded by `countScope` (R42);
+    `pending` shown; scores never compared across answers (R47); no order assumed beyond the answer's;
+  - one retry rule, by code and `Retry-After` (section 8.5): an `unavailable` waits the stated time and is retried
+    once with the capabilities read again; a later page stays in its mode; an automatic fallback to lexical happens
+    on the first page only; the two fixed texts of section 8.5 and R44's text are shown, never parsed; no request on
+    the route before a `Retry-After` deadline (rule 9.15);
+  - an empty scope (R39) and an archived room without the filter (R40) are an empty result, not an error;
+  - a hit opens the room at the message, or "This message is no longer available" when retention removed it (R45);
+  - an administrator's search beyond its rooms is a search in one named room; with the switch on it carries
+    `othersDirect`, and its hits, excerpts, counts and `pending` belong to the epoch with the switch on (rules 9.13,
+    9.16);
+  - every response through the shared shapes of C1.
+- Owns: the search route and view of `blabber/web/`.
+- Depends on: U16 (the shared shapes) and U17 (the switch); U13 (done).
+- Exit check: `nix build .#checks.x86_64-linux.blabber-browser`, with cases for a search with results, the kind
+  filter, the fallback notice against a service without an embedding endpoint, paging up to the window, an
+  `unavailable` with its wait on a later page that is retried in the same mode, a jump to a message and to one that
+  is gone, and the taking back of the administrator's view for search: hits and excerpts found with the switch on are
+  gone after the switch goes off, after a demotion and after sign-out, and a search answered after the switch went
+  off is not painted.
 
-**U13. Search in the server.**
+**U12. The contract suite against the packaged native executable** (redefined by the orchestrator's ruling of 14:28
+UTC).
 
-- Goal: section 8: the projection in the post and sweep transactions with `purge` in the sweep, the worker, the
-  two routes admitting a bearer token and a browser session (Q208), the label sets of section 8.3 and its
-  evaluation order, the reprojection at start, the configuration, the Home Manager options for it, and the
-  tests listed in section 8.3. Room and direct messages in one index (Q207). It pins the open points of ruling
-  R7 and registers the suite's search cases (the capability `searchBuilt`). `blabber-native` gains the worker
-  case against a scripted provider. Cases: a direct message is found by its parties only; a token finds messages
-  in every room of its account and nothing of other accounts' direct messages; after the sweep no row of the
-  message is in any index table; no index write on a membership change or an archive.
-- Owns: `blabber/server/src/main/scala/blabber/retrieval/`, the search routes, their tests.
-- Depends on: U7 (done). Built before U8 behind a seam (section 13.4): the per-account indexing preference is
-  behind a port. U13 is completed, for its account-controlled preference, by U8, which implements the port over
-  the shared account tables; Blabber's indexing service key comes with the refactor's stage 3.
-- Exit check: `nix build .#checks.x86_64-linux.blabber-jvm .#checks.x86_64-linux.blabber-native`, then
-  `scripts/verify all`
-- Size: Haystack's projection is 88 lines and its retrieval tests 514.
-- Risk: high. A visibility mistake here discloses direct messages.
+- Goal: the contract suite's real-server world runs against the packaged native executable with the owned
+  PostgreSQL fixture, as a check that is a member of `verify-blabber`. Today only builders run that world, by hand,
+  against a throwaway JVM server (`blabber/contract-suite/tests/run-real.sh`, 134 cases), and `blabber-native` runs a
+  test file of eight cases.
+- Owns: the new check under `nix/tests/`, its runner, its entry in the aggregate `blabber` of `flake.nix`, and the
+  real-server world of `blabber/contract-suite/`.
+- Depends on: U8 and U13 (done). Runs in parallel with U16 to U18.
+- Exit check: that check, built alone, then `scripts/verify blabber`.
 
 **U14. Search evaluation baseline.**
 
-- Goal: section 8.7: the corpus, the runner, one baseline run. The run is made once before the final landing;
-  U20 names its report.
-- Owns: `blabber/search-eval/`. Depends on: U13.
-- Exit check: `nix develop .#backend --command blabber/search-eval/run.sh` (on a throwaway instance; it
-  writes a report with recall at 10 and mean reciprocal rank, for lexical and for hybrid, on the development
-  part and on the held-out part of the corpus). It is not a member of verify.
-- Risk: low. Its result is a number to know, not a gate.
+- Goal: section 8.7: the synthetic corpus with its version, the runner, one baseline run (recall at 10 and mean
+  reciprocal rank, for lexical and hybrid, on the development part and the held-out part).
+- Gates switching an embedding endpoint on in a deployment; it does not gate the landing. This is a change of the
+  orchestrator's earlier plan (revision 2 made its report a precondition of the final landing), told to the owner
+  with this revision.
+- Owns: `blabber/search-eval/`. Depends on: U13 (done).
+- Exit check: `nix develop .#backend --command blabber/search-eval/run.sh` on a throwaway instance, writing the
+  report; not a member of verify.
 
-**U5b. Search action of the tool.** After U13. Section 8.6. Exit check as U5c. Size: the `read` action is the
-model (part of `tool.ts`, 242 lines on `product/blabber`).
+**U19. The integration unit: real browsers and real Pi sessions against the packaged executable.**
 
-**U15. Shell, accounts, room list, timeline, roster (reading).**
+- Goal: the parts together, as deployed: Chromium and real Pi sessions with the extension against the packaged native
+  executable behind the listener the Home Manager module renders (real nginx, an owned database), never the owner's
+  instance; two accounts and an administrator. It is the one integration unit; revision 2's separate headless run
+  with real Pi sessions (U12a) is part of it, with no separate earlier gate.
+- Owns: `blabber/integration/` (a driver that prints one line per scenario and exits non-zero when one fails).
+- Depends on: U16, C3, U17, U18, U12; U5b, U5c, U13 (done).
+- Exit check: `blabber/integration/run.sh full`. The session journals and the server log are kept, uncommitted.
+- Scenarios for what no earlier check covers, each with its pass criterion, behind the rendered proxy:
 
-- Goal: sign-in through the shared module, the masthead, the room list with its counts, the room page with
-  the live timeline and the roster, resynchronisation, loss of access, the change of account; the web package
-  and the browser check. The package becomes the executable joined with the web root. The build brief is
-  `docs/drafts/20261127-1900-blabber-dashboard-build-brief.md`.
-- Its tests against the in-memory service use the live socket of U9b; none skips a live case or asserts the
-  older presence rule.
-- Owns: `blabber/web/` (shell, API client, connection, rooms, timeline, roster), `nix/pkg/blabber/web.nix`,
-  `test-dependencies.nix`, `nix/tests/blabber-browser.nix`, the entries in the shared theme and account-web
-  lists.
-- Depends on: U1f and U9 (done), U9b, U8, U10 (the proxy configuration under test).
-- Exit check: `nix build .#blabber .#checks.x86_64-linux.blabber-browser .#checks.x86_64-linux.account-web-browser`,
-  then `scripts/verify all`. Browser cases among others: sign-in; the shared account flow, also on an opted-in
-  plain-HTTP origin; a room that updates when an agent posts; a dropped socket followed by catching up without
-  a gap or a duplicate; a second account signing in in another tab; the page's security headers and the 421
-  through the proxy; and, for the timeline, the taking back of the administrator's view (section 9.5): in a room
-  of which the administrator stays a member, others' direct messages are gone from the timeline and from browser
-  storage after the switch goes off, after a demotion announced by a `rooms` frame, by a `forbidden` answer and by
-  `whoami`, after another account signs in and after sign-out; a timeline page requested with the switch on and
-  answered after it went off is not painted.
-- Size: Haystack's web source is 6,130 lines, its Node tests 1,145, its browser tests 4,931. The whole
-  dashboard is of that order; this unit is its largest part.
-- Risk: high. The largest unit; live behaviour in a real browser.
+  | Scenario | Passes when |
+  |---|---|
+  | The page through the proxy, in Chromium | Every file of the page carries the content security policy, `nosniff`, `X-Frame-Options: DENY` and no referrer as the server sends them; a request with a foreign `Host` gets 421 and reaches no backend. |
+  | A browser session's live socket on the native executable | The upgrade succeeds with the session's cookie; the socket survives at least two of the server's 30 s heartbeats with the browser answering; a sign-out closes it with 4401. |
+  | The real account transport, with imperative accounts on | Sign-up or an invitation, enrollment with a second factor, sign-in with the second factor, the profile, a password change (after C3, the tab stays signed in), the indexing preference turned off and on (the account's messages are then not found, then found again), token issue and revocation: each through the shared account module in the browser against the native executable. |
+  | Taking back the administrator's view against the real server | U17's and U18's cases of taking back, run against the native executable: nothing read with the switch remains on screen or in browser storage after the switch goes off, a demotion or a sign-out. |
+  | Real Pi sessions with the extension | A token issued in the dashboard is used by a session; a person's direct message wakes a session and its answer appears in the browser; a token revoked in the dashboard stops its session within one poll; the raw token is refused as a password; three sessions in a room; the rate limit. |
+  | The cutover check | With a process holding the backend port (as the pilot does), the product's `…-blabber` unit refuses to start with the message that names `blabber-pilot`, and starts once the port is free. |
+  | A real embedding endpoint (run only if one is configured for the run) | On a small invented corpus a paraphrase of a message is found by meaning; no text of an account whose indexing is off is sent to the endpoint. |
 
-**U16. Participation.** Join and leave, the composer with recipients, replies under R14, the frozen retry,
-outlook lines with the lines of Q210 and Q213, read marks. Depends on U15. Parallel with U17 and U18 (separate
-source files). Exit check: `nix build .#checks.x86_64-linux.blabber-browser`, with cases for join, a room post
-that an attached session pulls, a direct message, a reply to a direct message, "Send without the reply link", a
-held response followed by Retry that yields one message also after an archive, and the refusals of section 9.4.
-
-**U17. Moderation and the administrator's views.** Depends on U15. Exit check: the same command, with cases
-for removing a participant, archive and unarchive, the administrator's list and banner, the switch for others'
-direct messages off and on, no "Reply" on a message seen only through the switch, the taking back of the view
-(section 9.5) when the switch goes off and on demotion in a room that stays readable, and the refusal of each for
-an ordinary account.
-
-**U18. Search view.** Depends on U15 and U13. Exit check: the same command, with cases for a search with
-results, the kind filter, the fallback notice against a server without an embedding endpoint, a jump to a
-message, and the taking back of the administrator's view: hits and excerpts found with the switch on are gone
-after the switch goes off, after a demotion and after sign-out, and a search answered after the switch went off
-is not painted.
-
-**U19. One run with real browsers and real Pi sessions.**
-
-- Goal: what no suite shows: the parts together, as deployed.
-- Setup: as U12a, with an administrator and Chromium driven by the same driver.
-- Depends on: U12a, U13, U14, U5b, U5c, U15 to U18.
-- Exit check: `blabber/integration/run.sh full`. The session journals and the server log are kept,
-  uncommitted, beside the pilot's captures.
-- Scenarios: a token issued in the dashboard is used by a session; a person's direct message wakes a session
-  and its answer appears in the browser; a token revoked in the dashboard stops its session within one poll;
-  the raw token is refused as a password; a disabled account; removal by an administrator; archive while
-  sessions poll, and a retry of a post that was stored just before it; a server restart with tabs and sessions
-  connected; a second account signing in in another tab while a message is "Not confirmed"; a session that
-  accepts own receives its owner's direct message and not another account's; the status pane shows a person;
-  and, by the decisions:
+  And: a disabled account; removal by an administrator; archive while sessions poll, and a retry of a post that was
+  stored just before it; a server restart with tabs and sessions connected; a second account signing in in another
+  tab while a message is "Not confirmed"; a session that accepts own receives its owner's direct message and not
+  another account's; the status pane shows a person. By the decisions:
 
   | Scenario | Expectation |
   |---|---|
@@ -2489,93 +3257,73 @@ is not painted.
   | The owner's direct message reaches a session whose budget is spent | The budget is restored and the session is woken; the composer said so before sending (Q213). |
   | The owner's direct message reaches a held session | It is delivered and wakes nothing; the composer said so (Q213). |
   | A party searches for its own direct message | Found (Q207). |
-  | An agent calls search | Results from every room of its account, never another account's direct message (Q208). |
+  | An agent calls search | Results from every room of its account; never a direct message between accounts of which the token's account is not a party (Q208). |
   | An administrator opens a room of others | Others' direct messages appear only with the switch on (Q209). |
   | A message passes its retention | The driver finds no row of it in the index tables (Q206). |
 
+- What the in-memory doubles established and the integration does not repeat: the authority rules of section 9 on
+  the in-memory service, including a reset link the small account plane answers; the proxy's headers against a stub
+  backend (`blabber-proxy`).
 - Risk: medium. It is the stage that finds what the units could not.
 
-**U20. Final verification, documents, landing.** The steps of section 11.7 on the final tree; the report of
-U14's baseline run; the READMEs; the draft marked as superseded where this step changed it; the one merge into
-`main` (Q211). After the owner's deployment the pilot instance stays stopped (section 3). The owner's statement
-that the service is ready for others ends editing 0.2.0 in place (section 6.3).
+**U20. The final verification and the one merge.**
+
+1. On the final tree: `scripts/verify all` and the three on-demand checks `onDemand.backend-coassembly`,
+   `onDemand.manure-vm`, `onDemand.manure-portable-root` (section 11.8), with every new file staged; the checks of
+   section 11.6 that no aggregate contains, by name, where the step changed what they guard. Reported as `AGENTS.md`
+   requires; the rerun rule of section 11.9 applies.
+2. The one merge of the product into `main` (Q211), through the landing script of section 11.9, which verifies the
+   exact tree it fast-forwards `main` to. The READMEs are current, and the draft
+   `docs/drafts/20261126-1840-blabber-agent-chat-design.md` is marked as superseded where this step changed it.
+3. The cutover from the pilot by the owner, in the order of section 11.3: stop `blabber-pilot`, then enable the
+   product and switch. The pilot's files stay on disk until the owner says otherwise (Q205). The owner's statement
+   that the service is ready for others ends editing 0.2.0 in place (section 6.3). Switching an embedding endpoint on
+   in the deployment waits for U14.
 
 ### 13.4 Order
 
 An arrow means: the unit at its head needs the result of the unit at its tail before it can be integrated and
-declared done. A unit may start earlier behind a seam, and three did:
-
-- the live socket (U9) before accounts (U8), with the port `http.LiveSessions` that U8 implements (section 7.2);
-- search in the server (U13) before accounts, with the per-account indexing preference behind a port that U8
-  implements (section 13.3);
-- stage 3 of the account refactor on top of stage 2, before stage 2 has landed; it lands after stage 2 (Q216).
-
-A merge into `product/blabber` also waits for the verification of record of the branch that is queued or running
-when the merge would happen (section 13.6); the diagram shows that for U5c, whose merge waits for the run on
-`2c444ad4`.
+declared done. A merge into `product/blabber` also waits for the verification of record of the branch that is queued
+or running when the merge would happen (section 11.9).
 
 ```mermaid
 flowchart TD
-  DONE[Done: U0 U1 U2 U3 U4 U5 U7 U9 U11 U1f] --> V[Verification of record of 2c444ad4, running]
-  DONE --> U5c[U5c status pane, running]
-  V --> U5c
-  S1[Refactor stage 1, verified; landing held for Q220] --> S2[Refactor stage 2, verified; landing held]
-  S2 --> S3[Refactor stage 3, running]
-  S3 --> M[main merged into product/blabber]
-  M --> U8[U8 accounts in the server]
-  DONE --> U8
-  U8 --> U10[U10 server module]
-  U8 --> U12[U12 native acceptance]
-  U10 --> U12
-  U12 --> U12a[U12a run with real Pi sessions]
-  U8 --> U13[U13 search, started]
-  U13 --> U14[U14 evaluation baseline]
-  U13 --> U5b[U5b search action]
-  DONE --> U9b[U9b live socket in the suite's in-memory service]
-  U13 -->|its suite changes| U9b
-  U9b --> U15[U15 dashboard: reading]
-  U8 --> U15
-  U10 --> U15
-  U15 --> U16[U16 participation]
-  U15 --> U17[U17 moderation]
-  U15 --> U18[U18 search view]
-  U13 --> U18
-  U12a --> U19[U19 integration run]
-  U5c --> U19
-  U5b --> U19
-  U16 --> U19
-  U17 --> U19
-  U18 --> U19
-  U14 --> U20[U20 final verification]
-  U19 --> U20
+  DONE[Done: U0 U1 U2 U3 U4 U5 U7 U9 U11 U1f U5c U13 U9b U8 U10 U10b U5b U15] --> U16[U16 participation: C1, C2, then participation]
+  U16 --> C3[C3 session-changing account operations]
+  C3 --> U17[U17 moderation, administrator's views, switch control]
+  U16 -->|shared shapes| U18[U18 search view]
+  U17 -->|the switch| U18
+  DONE --> U12[U12 contract suite against the native executable]
+  DONE --> U14[U14 search evaluation baseline]
+  U18 --> U19[U19 integration: real browsers and Pi sessions behind the module's proxy]
+  U12 --> U19
+  U19 --> U20[U20 final verification: all and the three on-demand checks]
   U20 --> L([one merge into main, Q211])
+  L --> C([cutover from the pilot by the owner])
+  U14 --> E([an embedding endpoint switched on in a deployment])
+  C --> E
+  S4[Refactor stage 4, Manure, running on main] -.->|main merged into product/blabber| U19
 ```
 
-Every arrow points from what must be done to what needs it; no unit is reachable from itself. `U8 --> U13`
-says that U13 is completed by U8, not that it starts after it. `S2 --> S3` says that stage 3 lands after stage 2;
-it was built on top of stage 2 before that landed. Each refactor stage lands on `main` before the next one lands
-(Q216).
+Every solid arrow points from what must be done to what needs it; no unit is reachable from itself. U16, C3, U17 and
+U18 run strictly in sequence; U12 and U14 run in parallel with them. U14 gates only the switching on of an embedding
+endpoint in a deployment, not the landing. The dotted arrow is no dependency of the plan: when stage 4 lands on
+`main`, `main` is merged into the product branch and Blabber's construction of the shared types is adapted to the
+signatures stage 4 lists.
 
 ### 13.5 Landing (Q211, Q216) and what blocks what
 
-**Blabber** lands in one merge at the end, after U20. Nothing of it lands before. `main` is merged into the
-product branch regularly; after each such merge the branch's checks run again (section 13.6). The owner can
-deploy from the branch for their own use.
+**Blabber** lands in one merge at the end, after U20. Nothing of it lands before. `main` is merged into the product
+branch regularly; after each such merge the branch's checks run again (section 11.9). The owner can deploy from the
+branch for their own use.
 
 **The account refactor** lands on `main` stage by stage, each when it is verified and reviewed, and the owner is
-told at each landing (Q216). The product branch gets it only through `main`. The three fixes of Q214 land the
-same way, after the stages.
+told at each landing (Q216); the product branch gets it only through `main`. Stages 1 to 3 have landed; stage 4 is
+running; stage 5 and the three fixes of Q214 are not started.
 
-**What blocks what now.** All decisions of the first version are answered, and the mockup is confirmed. The
-critical path is the accounts: stage 1 lands, stage 2 lands, stage 3 is built, reviewed, verified and lands,
-`main` is merged into the product branch, then U8. Stage 1's landing waits for Q220. Its landing tree
-`17988993` passed its verification of record; an earlier run of the same stage, the builder's on `f9b001db`, had
-failed in a timing-sensitive test of Manure that the landing tree's run built again and passed (section 14). The
-orchestrator holds every landing behind that earlier failure until Q220 is answered, stage 2 and the Q215 fix
-with it (section 13.6). Everything
-after U8 in section 13.4 waits with it. Not blocked: the building of U5c (its merge waits for the verification of
-record of `2c444ad4`), that verification itself, the building of stage 3, and U13 up to its port for the
-indexing preference.
+**What blocks what now.** Nothing waits for a decision of the owner: Q233 and Q234 are open and block no unit (U17
+builds the switch as drawn). The critical path is U16, C3, U17 and U18 in sequence, then the integration unit (with
+U12 done), then the final verification and the one merge.
 
 **The contract under the landing.** 0.2.0 may be edited in place, by a ruling of the contract's owner, while
 only we use the service and server and extension are deployed from one revision (section 6.3). The landing and
@@ -2583,26 +3331,12 @@ the owner's own deployment do not change that.
 
 ### 13.6 How work is verified now
 
-The first version had every unit end with its own `scripts/verify all`. On 2026-11-27 several such runs
-overlapped on this machine with the work of other sessions, and two real-time tests of other services failed
-under that load (section 14). The procedure since then, by the log (18:20 to 18:25):
-
-- **Builders** run their own suites in the inner loop only: no `scripts/verify`, no `nix build` of several
-  checks at once, no native or VM checks. They report the exit checks of their unit as "not run, by
-  instruction", with the commands. They stop only their own processes, by process id.
-- **The orchestrator** runs one verification of record per integrated tree, `scripts/verify all` and the named
-  on-demand checks, through a script of its own in its working directory: a lock so that one full verification
-  runs at a time, a load gate that waits (up to three hours) until the machine's load is below a threshold and
-  otherwise does not run, and an optional rebase onto `main` right before the run. A failed member is attributed
-  and reported to the owner, not rerun.
-- **Open question Q220**: whether one failed verification on an overloaded machine may be repeated once on a
-  quieter machine, and the tree land if that run passes, as a standing rule. Until it is answered, a tree with a
-  failed run does not land.
-- **No merge into the integration branch while its verification of record is queued or running** (a design
-  rule of the orchestrator, 19:25). A unit that is ready waits; U5c waits for the run on `2c444ad4` (the log,
-  19:05).
-- **What counts as evidence** stays as `AGENTS.md` says: a member reused from the cache was verified on exactly
-  these inputs before. Inner-loop counts of a builder are recorded as such and are not checks of record.
+Section 11.9 has the procedure: builders run their own suites; the orchestrator runs one verification of record per
+integrated tree behind a lock and a load gate, with the on-demand checks of section 11.8 where a change touches what
+they guard; the rerun rule of section 11.9 applies; nothing is merged into the integration branch while its
+verification of record is queued or running; landings on `main` go through the landing script. What counts as
+evidence stays as `AGENTS.md` says: a member reused from the cache was verified on exactly these inputs before.
+Inner-loop counts of a builder are recorded as such and are not checks of record.
 
 ## 14. Risks and unknowns
 
@@ -2614,27 +3348,41 @@ The first version's risks, with what happened to them:
    5 ms **[run]** (U4's builder, on `5c1d497c`). A WebSocket upgrade passes through the wrapper on the JVM, where a pull on another
    connection still notices that its client went away (`LiveSuite`), and the JVM's tracing agent found one more
    type to register for native image **[repo]** (`product:blabber/README.md`, "Disconnects"). *Still open:* an
-   upgrade on the native executable. It needs a browser session (U8) and is a case of U12.
+   upgrade with a browser session on the native executable; `blabber-native` shows only the refusal of a bearer
+   caller's upgrade. It is a case of U12 or of the integration unit (section 13.3).
 2. **Credential code and reviews.** The pilot's review gates did not converge on exactly this kind of code
    **[run]** (draft section 14.1). The plan answers with reuse (Q204: the shared module of section 4.9), closed
-   fix lists, and tests taken from Haystack. The risk remains highest in U8.
+   fix lists, and tests taken from Haystack. U8 needed three rounds; its last review found that an effect could
+   survive a refusal (F01), that two credentials were judged after the transport (F02), that an opt-out during a
+   search was not seen at delivery (F03), and three more such defects; all were fixed with cases that failed before
+   (`u8-final-3.md`). The same kind of risk now sits in the dashboard's authority handling (rule 9.13), where U15's
+   second review found two identity-read mechanisms that could cross and a demotion that left administrator-only
+   rooms on screen (`review-u15-round2.md`, R01 to R05).
 3. **A regression in Haystack, Manure or Chronicle** from the account refactor or U7. Guard: `scripts/verify all`
    on each tree that lands, and the refactor's stop rule. U7 passed on the orchestrator's rerun on `f770b727`;
-   stages 1 and 2 passed the orchestrator's verifications of record on `17988993` and `40ef1386` **[run]**; the
-   builders report that no stop rule was triggered.
+   stages 1 to 3 passed the orchestrator's landing runs **[run]**; the builders report that no stop rule was
+   triggered. U8 changed `build.sbt` and the source selections, which made the other services' suites run again on
+   `25b2e889`: two of their tests failed and were found to be test defects (item 13).
 4. **Visibility in search.** The one place where a new mechanism decides who sees a direct message, and by
-   Q207 direct messages are indexed. Guard: the cases of U13 and the discard of a page whose scope changed.
+   Q207 direct messages are indexed. Guard, as built: labels matched inside the ranking statement, the exact scan,
+   the library's delivery check, the discard of a page whose scope changed, and the visibility table on both stores
+   with the non-party comparison (section 8.8). U13's review found that the first build's choice between an exact
+   scan and the HNSW index depended on hidden rows; that was replaced by the exact scan.
 5. **The suites under a role without superuser rights.** *Answered:* `blabber-jvm` passed inside the owned
    fixture as such a role on `689a6c5c`, 258 cases **[run]** (the orchestrator's check).
 6. **The size of the dashboard.** It is of the order of Haystack's, and it has a kind of page that no
    dashboard here has: a live transcript with a composer. Guard: the confirmed mockup and its build brief; U15
-   as a reading-only cut that is useful by itself.
+   as a reading-only cut that is useful by itself. U15 took a first pass, a fix round and a last round on two
+   branches, merged at `ec3a7f92`; its builder's context ran out after the fix round (951,788 of 1,000,000 tokens), and two fresh agents
+   took the last round.
 7. **Browser checks under load.** The Chromium suites fail intermittently under heavy host load (`AGENTS.md`).
-   A fifth browser suite adds to that. Such failures are reported, not retried. See risk 13.
+   A fifth browser suite adds to that. Such a failure is reported with its log, and the rerun rule of section 11.9
+   applies to it. See risk 13.
 8. **The lists.** A fourth service has to be added to about thirty lists, and two of them must not get it
    (the lists that also drive NixOS). Section 11.2 is checked only as far as its column says.
 9. **One replica.** Signals and live frames are process-local. Nothing in this step changes that.
-10. **Search quality for short messages** is unknown. U14 measures a baseline; nothing is tuned.
+10. **Search quality for short messages** is unknown. U14 measures a baseline before an embedding endpoint is switched on; nothing is
+    tuned.
 11. **English word search only.** The shared index uses PostgreSQL's English configuration **[repo]**
     (`shared/retrieval-postgres/.../PostgresRetrieval.scala:147`). Identifiers, hashes and handles match only
     as whole tokens **[survey]**.
@@ -2648,13 +3396,18 @@ Observed during the build:
     the orchestrator's rerun at a load of 51 to 67, the suite in 10.9 s. Manure's `CheckConfigSuite` waited 2 s for
     a fresh child JVM and failed at a load of 128 to 155, in the refactor builder's run on `f9b001db`; the same
     derivation passed in the orchestrator's verification of record of `17988993` at a load of 71 to 77 **[run]**
-    (the log, 17:25 to 18:40). The cause is not proven;
-    the failures go with the load. The answer so far is one full verification at a time behind a load gate
-    (section 13.6); whether a failed run may be repeated once is Q220.
-14. **The extension has not run in a real Pi 1.7.0 session yet.** `main`'s Pi 1.7.0, with the rebased patch
-    that provides `enqueueMessage`, was merged into the product branch at `4f07a9f0`; the extension's type check
-    and suites pass against it **[run]** (the orchestrator's light checks on `4f07a9f0`). Real Pi sessions were driven only on the earlier Pi, during U5. U5c
-    makes the first real run.
+    (the log, 17:25 to 18:40). The cause is not proven; the failures go with the load. The answer is one full
+    verification at a time behind a load gate and the rerun rule of Q220 (section 11.9). On `25b2e889` (accounts
+    merged) two further tests of other services failed at a load of 3 to 36, which is not overload: Haystack's
+    native transport test "disabled and removed account credentials are durably invalidated rather than resurrected
+    on re-enable" and Chronicle's `BrowserWebSocketTest` flood bound (expected 2, obtained 3). The investigation
+    (Q230) found test defects: Haystack's test slept a fixed 250 ms after a configuration write that the server
+    applies by polling; Chronicle's test counted checks per credential while the code bounds workers per socket, and
+    one reply delivery takes a third check. Neither accepts a disabled account's credential. Both tests were corrected
+    (Q231) and landed as `f9de7316`. `manure-portable-root` failed once on `83434bc5` with a PostgreSQL abort inside
+    the emulated VM and passed on the rerun; that cause is not established.
+14. *Answered:* **the extension in a real Pi 1.7.0 session.** U5c drove a real session pair on Pi 1.7.0 with the
+    extension at `4f07a9f0` **[run]** (U5c's builder; section 10.1).
 15. **A Pi session never reports "waiting for its user".** Pi gives an extension no signal for a run that waits
     for its user, so the extension never reports `BlockedOnUser` **[repo]** (extension README, "When a message
     starts or continues a run"). The contract, the roster's word and the outlook have the value; for a Pi session
@@ -2664,31 +3417,80 @@ Observed during the build:
     emulated. `onDemand.manure-vm` (for Q215) did not reach its shell within 326 s at a load of about 122 in the
     builder's run on `85a968e1`, and no test command ran. In the orchestrator's verification of record on the
     rebased tree `4a8485bc` it booted and passed: exit 0 at 19:04, the test script in 858.70 s, at a load of 42 to
-    60 when it started **[run]** (the log, 18:08 and 19:05). U10's exit includes the VM check
-    `hm-service-unit-graph-vm`.
-17. **The dashboard needs live-socket modelling in the contract suite's in-memory service.** Its capability
-    `liveSocket` registers nothing yet **[repo]** (`product:blabber/contract-suite/README.md`), and the in-memory
-    service still treats a person as present while seen within the presence window, not by the live report of
-    R31 (the log, 19:05). The dashboard's tests against it need both. Unit U9b provides them and is a
-    prerequisite of U15 (section 13.3).
+    60 when it started **[run]** (the log, 18:08 and 19:05). `hm-service-unit-graph-vm`, edited by U10, failed on
+    `14059bee` at its bootstrap limit for a real cause (the double PBKDF2 derivation, fixed by U10b) and passed on
+    `83434bc5` **[run]** (section 11.3).
+17. *Answered:* **live-socket modelling in the contract suite's in-memory service.** U9b built it, with R31's
+    presence (section 13.2).
+18. **The web root's window at start (Q233, open).** Section 9.18: the loader reads by path; a writer of the root or
+    of a parent directory could have a file outside the root served, or block the start. The precondition is
+    documented; enforcing it or bringing Manure's bridge into a shared module are the other options. The
+    orchestrator's first ruling (a directory-relative loader) would have made the native executable refuse every
+    start with a web root, the module's default; it was withdrawn before it was built.
+19. **The web-root loader on the native executable.** The case passed against the JVM jar (U15-B's builder); for its
+    native result, see the open line of section 13.2. The first ruling for the loader had named
+    a JDK facility the static native executable lacks (item 18).
+20. **31 shared contract cases do not run against the real server** (U8's builder, `u8-final-3.md`): 20 need a
+    clock the case can move (the post limit, the presence window, whole-second timestamps, retention and the absence
+    sweep, the heartbeat and 1001); 14 need to observe the server's waiting long polls, 6 of them also the clock,
+    among them the live account-change case (the real server changes accounts only by a configuration reload, and
+    disabling a shared account would break later cases); 3 need a room's head to be set (sequence exhaustion). They run
+    in memory and behind the bridge; the server's own suites cover the behaviour on both stores with an injected
+    clock.
+21. **The generated TypeScript decoders do not validate** (rule 9.17). The contract suite and the extension check
+    every body; the dashboard does not yet (carried finding C1, U16's first task).
+22. **Haystack's two observations** (pre-existing, not changed, recorded by U15-B; to be told to the owner,
+    `RESUME.md`, 14:05 UTC): Haystack's server checks the real path of a page file and then opens the original path
+    (`haystack/server/src/main/scala/haystack/http/Http.scala`, lines 223 to 225 against 231), the same
+    check-then-open sequence that U15-B replaced in Blabber; it matters only where Haystack's own server serves a
+    mutable web root, because the Home Manager deployment serves Haystack's page from the store through nginx. And
+    Haystack's `@unavailable` in the module has the content-type pattern that sent Blabber's fixed 503 as `text/html`.
+    Also told to the owner without a decision: a reload signal for Haystack (the test correction of Q231 waits for a
+    marker because the server has none).
+23. **What the module cannot express**, by U10's builder: the members listed in section 11.3; and its embedding size
+    arithmetic is tested at points well past the limits, not at the exact boundary against the native `check-config`.
+24. **The model's comment of R48 is out of date in one clause**: it says the preference is one constant of the
+    server's configuration "until accounts exist". Accounts exist since U8; correcting the comment needs a ruling of
+    the contract's owner (section 6.2). Appendix A reproduces the model as it is.
 
 Not determined:
 
 - *Answered:* the server suites run outside a flake check with the runner under the fixture's tool
   `with-service-postgres` **[repo]** (`product:blabber/README.md`, "Tests").
-- Whether the retrieval initialiser's `CREATE EXTENSION` statement is accepted for a role without superuser
-  rights when the provider has installed the extension already. Haystack runs that code in deployment under
-  the same provider, which suggests so; I did not read the statement's handling. U13 meets it.
+- *Answered:* the retrieval initialiser's `CREATE EXTENSION IF NOT EXISTS vector` needs no right when the extension
+  exists, and the provisioning creates `vector` and `pg_trgm` as the cluster's administrator, also for the owned
+  test fixture **[repo]** (`product:blabber/README.md`, "Search", "The schema").
 - What the dashboard survey says about the inner workings of Haystack's and Chronicle's web code. I read the
   server sides and the shared assets only.
 - The Darwin launcher's handling of token files: the survey names the lines, and I read the Linux launcher
   only. The server is Linux only; the client module and the extension are not.
-- Which sbt artifacts the dependencies of U8 and U13 add to the lock. The updater decides.
+- Which sbt artifacts the dependencies of U8 and U13 added to the lock was not checked for this revision;
+  `chronicle-sbt-lock` and `backend-source` passed in U8's builder's run after its merge of `main` changed the lock
+  files (`u8-final-2.md`), and the verifications of record passed since.
 - How long `scripts/verify all` takes with a fourth service. No timing exists.
 
 ## 15. Sources
 
-For this revision. On `product/blabber` at `2c444ad4`: `blabber/models/current.baboon`, `blabber/README.md`,
+For revision 3. On `product/blabber` at `83434bc5`: `blabber/models/current.baboon` and its difference from
+`2c444ad4`, `blabber/README.md` (read completely), `blabber/docs/config.example.json`, the parts of
+`blabber/contract-suite/README.md` on running and on the dashboard, the headings and the cited sections of the
+extension's README, `nix/hm/agentic-services-server*.nix`, `agentic-services-blabber-*`, `nix/hm/blabber.nix`,
+`nix/tests/blabber-*.nix`, `scripts/verify` and the aggregate `verify-blabber` of `flake.nix` (the last three through a
+reader agent's fact sheet with file and line), and `git diff --stat main...product/blabber`. On
+`product/blabber-u15` at `9f53bf47` (read again after the merge, at `ec3a7f92`, with `src/App.tsx`, `units/u15a-final-2.md`,
+`u15b-final-2.md`, `u15b-final-3.md`, `u15-carried-findings.md` with C1 to C3, the advisory review of revision 3, the
+shared account README's endpoint table and `IndexingAccount.scala`): `blabber/web/README.md`, the cited parts of `src/shell.ts`, `src/workspace.ts`,
+the tests, and `git show --stat` of its head (through a reader agent, checked where quoted). On
+`product/blabber-u15p` at `7d5ba4c2`: `blabber/README.md` ("Web root"), `nix/tests/blabber-proxy.nix`, the module's
+`webRoot` (through a reader agent). In the orchestrator's working directory: `owner-decisions.md`,
+`contract-rulings-5.md` to `-7.md`, `units/` (the final reports of U8, U10, U5b, U15, U15-A, U15-B, the review of U10 and,
+through a reader agent, the reviews of U15, and `u15-carried-findings.md`; the reports of U5b through a reader agent), the blocks
+"STATE AT" of `RESUME.md` from 12:06 to 14:05 UTC on 2026-11-28 and one block of 20:3x UTC on 2026-11-27, the entries
+of `STATE.md` from 19:36 UTC on 2026-11-27 to 14:05 UTC on 2026-11-28 found by searching it, and
+`land-verified.sh`. Not read for revision 3: the server's sources beyond the README, the reviews of U8, U13 and U5b
+in full, U5c's report, the build brief again.
+
+For revision 2. On `product/blabber` at `2c444ad4`: `blabber/models/current.baboon`, `blabber/README.md`,
 `blabber/contract-suite/README.md`, `nix/pkg/pi-extensions/ponygirls-blabber/README.md`, `nix/hm/blabber.nix` (its
 head and options), `blabber/docs/config.example.json`, the table definitions of
 `blabber/migrations/0001-initial.sql`, the aggregate `blabber` of `flake.nix`, and `git diff --stat
@@ -2740,14 +3542,14 @@ Not read: Manure's and Chronicle's HTTP code beyond their size; the web sources 
 Darwin launcher of the sandbox; the cross-service test drivers beyond the lines cited.
 
 
-## Appendix A. The model `blabber.api` 0.2.0 (`product/blabber` at `2c444ad4`)
+## Appendix A. The model `blabber.api` 0.2.0 (`product/blabber` at `ec3a7f92`)
 
 ```baboon
 model blabber.api
 version "0.2.0"
 
 // Product contract; the only version the server speaks. It incorporates the contract rulings of 2026-11-27 (R1 to
-// R30, R34 to R36 and the owner decisions Q208 to Q210 and Q213); these comments, blabber/README.md and the tests are
+// R30, R34 to R48 and the owner decisions Q208 to Q210 and Q213); these comments, blabber/README.md and the tests are
 // their reference. Frozen since the rulings R24 to R30: a change needs a ruling of the contract's owner.
 // Sequence numbers are per room, have no gaps and are bounded by i32; the server refuses a post beyond the bound.
 // Every timestamp is ISO-8601 UTC with exactly three fraction digits: 2026-11-27T16:00:00.000Z, never
@@ -2758,6 +3560,14 @@ version "0.2.0"
 // it is served as the current version; a version that GET /api/versions does not list, or the header more than once
 // (also with equal values), is version-mismatch (400). A request authenticated by a browser session carries the header
 // X-Account-Actor with Identity.actor (not whoami, not the socket); another account's actor is conflict.
+// Credentials (R49, R50): Authorization: Bearer <token>, the scheme in any case (bearer, Bearer, BEARER), or the session
+// cookie of a browser session. A request with two credentials (a bearer token beside a session cookie, or two
+// Authorization headers) is unauthorized without either being evaluated, whether or not one would be valid; on the live
+// route it is opened and closed with 4401. Every request but GET /api/versions and GET /api/v1/health names in Host one
+// of the service's hosts and carries at most one Origin, one of its origins (otherwise forbidden). Those two need no
+// credential and ignore Host, Origin and X-Blabber-Version (R52, as Haystack treats its health and discovery routes).
+// The routes under /api/account speak the shared account protocol, its error body ({error:{code,message}}) included;
+// Failure is the error body of /api/v1 (R51).
 // Syntax (R28), which a client may check before sending; a violation is invalid: room id [a-z0-9][a-z0-9._-]{0,62};
 // nick [a-z0-9][a-z0-9._-]{0,31}, and not "human", the nick of every person; about and topic at most Limits.aboutChars
 // and Limits.topicChars characters (code points), without control characters; session key <harness>:<session id> with
@@ -2765,8 +3575,9 @@ version "0.2.0"
 data VersionInfo { current: str minimum: str supported: lst[str] }
 // code and status: unauthorized 401, forbidden 403, not-found 404, invalid 400, version-mismatch 400, conflict 409,
 // rate-limited 429 (with Retry-After: the whole seconds, at least 1, until the request would be admitted), too-large 413,
-// unavailable 503. Where each applies:
-// unauthorized: a missing, unknown, disabled or revoked credential.
+// unavailable 503 (with Retry-After, R51: every 429 and every 503 of /api/v1 and of /api/account carries it). Where each
+// applies:
+// unauthorized: a missing, unknown, disabled or revoked credential; two credentials at once (R50).
 // forbidden: a route used with the other kind of credential (the caller is authenticated); archive by a caller that is
 // not an administrator on a browser session, before the room is looked at; post and pull without the caller's own
 // participant for that session key, say and read-mark without the caller's person, and pull and read-mark without an
@@ -2785,6 +3596,8 @@ data VersionInfo { current: str minimum: str supported: lst[str] }
 // participants; a nick held by another active session of the account; an exhausted room sequence; attach and join
 // in an archived room, and a new post or say there by a caller that has a participant record in it, with the message
 // "room is archived".
+// unavailable: a search mode the server does not serve, or a query that could not be embedded (SearchCapabilities);
+// a search while what the caller may see is changing (R44: SearchRequest), with Retry-After.
 // reason (R27): a stable word for a refusal that a client must tell apart, absent unless listed here; a client ignores
 // a word it does not know and never compares message texts. duplicate-body (conflict; post, say); room-archived
 // (conflict; attach, join, post, say); room-full (conflict; attach, join); nick-taken (conflict; attach);
@@ -2985,12 +3798,36 @@ enum SearchMode { Lexical Semantic Hybrid }
 // direct: only direct messages (true) or only room messages (false). sender: only messages of this account.
 // includeArchived: also messages of archived rooms. othersDirect: as in HistoryRequest.
 // An account without any room in scope gets an empty result.
+// query: 1 to 2048 UTF-16 units, without NUL; a blank query (only white space and line terminators as JavaScript's trim
+// removes them) is invalid (R37). limit: 1 to 50. offset: below the mode's
+// rankingLimit, else invalid; a client pages within rankingLimit (R43). sender: an account id; a malformed one is
+// invalid, a well-formed one without a visible message (or without an account) gives an empty result (R46).
+// Order of refusals (R38): an undecodable body or a malformed room id, invalid; then a named room that is absent or
+// that the caller may not read, not-found, with the same code and message in both cases, before any other member is
+// judged; then the remaining members (query, limit, offset, sender), invalid; then othersDirect without the right to
+// it, forbidden; then a mode the server does not serve, unavailable; then a scope of more than 512 rooms, invalid
+// (counted after archived rooms are dropped; a named room counts as one, R41); then an empty scope gives an empty
+// result; then a failed query embedding, unavailable.
+// An empty scope answers with the requested mode, its countScope and rankingLimit, total 0 and pending 0, and does not
+// call the embedding endpoint (R39). A named archived room without includeArchived is an empty scope (R40).
+// R44: while what the caller may see is changing under the search (the scope changed on each of the server's bounded
+// re-reads), the answer is unavailable (503) with Retry-After and a message of its own, without a reason; a client
+// retries after the stated time and classifies by the code, never by the text. An answer that asks to retry must never
+// depend on the existence of a message the caller may not read.
+// Search never returns a message past its retention time, also before the sweep removed it; history may show it until
+// the sweep, which purges it from the index (R45).
+// R48: while a sender's indexing preference (Q207, as in the other tools) is off, no search by anybody finds or counts
+// its messages and no call to the embedding endpoint carries their text; what was indexed before is kept; turning it on
+// again resumes without sending unchanged text again; retention purges regardless. Until accounts exist the preference
+// is one constant of the server's configuration; a preference that changes while the server runs must meet R48.
 root data SearchRequest { query: str mode: SearchMode room: opt[str] direct: opt[bit] sender: opt[str] includeArchived: bit othersDirect: bit offset: i32 limit: i32 }
 // message: the message as it is now, read under the rules of history. chunkStart, chunkEnd: the UTF-16 offsets,
 // in its body, of the chunk that ranked best. They name a chunk, not a match: a semantic hit need not contain a word
-// of the query.
+// of the query. score: comparable within one answer only; its scale differs per mode (R47).
 data SearchHit { message: Message chunkStart: i32 chunkEnd: i32 score: f64 }
 // hits, total and pending describe one state. total never counts a message the caller may not see.
+// countScope: ExactMatches (Lexical: total counts every match, rankingLimit absent) or CandidateWindow (Semantic and
+// Hybrid: total counts the candidate window, rankingLimit its size), as the shared retrieval library reports it (R42).
 // pending: messages in the query's scope that are not yet embedded for semantic search; 0 for Lexical.
 root data SearchResult { hits: lst[SearchHit] mode: SearchMode countScope: str total: i64 rankingLimit: opt[i32] pending: i64 }
 // GET with a browser session or a bearer token (Q208). modes: the modes for room messages: Lexical always; Semantic
@@ -3010,12 +3847,44 @@ root data SearchCapabilities { modes: lst[SearchMode] directModes: lst[SearchMod
 // ended; 1000 the peer closed; 1001 the server's heartbeat was not answered; 1003 a frame that is not text; 1007 a
 // text frame that is not a valid ping; 1009 a fragmented message; 1013 too many sockets, too many frames waiting, or
 // an outage: retry later.
+// The upgrade (R53, R33, R49, R50), the first that applies: the version header (version-mismatch); the Host and Origin
+// rule and the caller: a bearer token, in any case of the scheme, forbidden and not upgraded; then exactly one Origin, one
+// of the service's (forbidden); then a valid HTTP/1.1 WebSocket handshake (invalid); then without a credential that
+// authenticates (none, an unknown, malformed or disabled token, two credentials) opened and closed with 4401; beyond the
+// socket limits opened and closed with 1013. GET only: POST /api/v1/live is not-found.
+// The rest of the socket's behaviour (R53), as the server does it:
+// - Nothing is sent on connecting. A socket owes frames in this order: a close (which discards everything else), control
+//   frames (pongs, the server's heartbeat pings), rooms, then pending rooms by room id.
+// - A room hint carries the room's head when the frame is written. Commits not yet sent are kept per room, one hint per
+//   room per send; a commit gets a hint eventually, without a deadline and without one hint per commit.
+// - A written sight of a person (a report's start and its refreshes, at most once per third of the presence window
+//   while a report stands) and a withdrawal are commits of the room: members get its hint. A silent open socket keeps
+//   the person Online for at most the presence window after the last written sight. A ping naming a room in which the
+//   account has no active person is accepted and changes nothing; the report time is kept through leave, removal and
+//   rejoin. An agent's sight and its ageing are no commit.
+// - An administrator's sockets are offered every room's commits; rooms is sent when the set of rooms it may read
+//   changes (any new room). A direct message between others is the same room hint, to a member who is no party too.
+// - A hint pending for a room the account may no longer read is dropped and rooms is sent instead; a change of the
+//   account (its role, its being enabled) sends rooms even when the list did not change, or closes with 4401 when the
+//   session no longer authenticates. A join of a new room sends rooms, then the room's hint.
+// - The client's close is answered with 1000 whatever its code. A text frame longer than the service's frame limit ends
+//   the connection without a close frame (the client sees 1006). A ping is the six members of this frame, each once:
+//   nonce 1 to 64 code points without control characters, clientTs a JSON number finite as a 64-bit float (echoed as
+//   that float), serverTs and head null, room null or a room id; anything else is 1007. A pong's serverTs is the
+//   service's clock in epoch milliseconds.
+// - 1013 for the frames waiting to be written counts the rendered control frames not yet written, the one being
+//   written included, against the service's bounds. The heartbeat's first ping is one heartbeat after the open, with an
+//   8-byte payload; the socket closes with 1001 at the next heartbeat when that ping got no pong with its payload.
+// - An ended session's sockets close with 4401 at once; one that stops authenticating without that is closed at its
+//   next received frame, heartbeat or frame to send. When a socket ends, by a close frame or the end of the transport,
+//   its report is withdrawn; the service's end withdraws every report and ends its connections without a close frame.
 root data LiveFrame { kind: str nonce: opt[str] clientTs: opt[f64] serverTs: opt[f64] room: opt[str] head: opt[i32] }
 ```
 
-This is the text of `blabber/models/current.baboon` on `product/blabber` at `2c444ad4`, byte for byte. Its first
+This is the text of `blabber/models/current.baboon` on `product/blabber` at `ec3a7f92` (unchanged since `83434bc5`), byte for byte (33105 bytes). Its first
 form, the appendix of the first version, was compiled unchanged with Baboon 0.0.200 in U1 **[run]** (U1's builder); the rulings
-since then changed comments, members and enum values.
+since then changed comments, members and enum values; since `2c444ad4` (revision 2's appendix) only comments changed
+(R37 to R53).
 
 ## Appendix B. The open questions of the four surveys
 
