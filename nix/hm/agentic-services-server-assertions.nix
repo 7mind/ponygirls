@@ -6,8 +6,6 @@
   accountsKeyFile,
   blabberOrigins,
   blabberRules,
-  # The module's option declarations, for whether an option is set or at its default.
-  options,
 }:
 let
   accounts = import ../lib/service-account-options.nix { inherit lib; };
@@ -23,9 +21,21 @@ let
     message = "smind.hm.services.agentic: ${message}";
   };
   blabber = cfg.blabber;
-  # Set by a definition rather than the option's default.
-  defined = option: option.highestPrio < (lib.mkOptionDefault null).priority;
+  # What the module runs is built for nativeCpuTarget: a package of the packaging records its target (passthru
+  # cpuTarget) and must record exactly the option's value; a package that records none (not built by the packaging)
+  # cannot be rebuilt for a target, so it is admitted only while the option has the packaging's default value.
+  cpuTargets = import ../pkg/services/native-cpu-target.nix { inherit lib; };
+  defaultCpuTarget = cpuTargets.defaultFor pkgs.stdenv.hostPlatform;
+  showCpuTarget = target: "{ march = \"${target.march}\"; features = [ ${lib.concatMapStrings (feature: "\"${feature}\" ") target.features}]; }";
   nativeServices = [ "haystack" "manure" "blabber" ];
+  cpuTargetAssertion = name:
+    let package = cfg.${name}.package; target = cfg.nativeCpuTarget;
+    in if package ? cpuTarget then
+      assertThat (package.cpuTarget == target)
+        "${name}.package is built for the CPU target ${showCpuTarget package.cpuTarget}, but nativeCpuTarget is ${showCpuTarget target}: set nativeCpuTarget to ${showCpuTarget package.cpuTarget}, or remove ${name}.package (its override) and set only nativeCpuTarget."
+    else
+      assertThat (target == defaultCpuTarget)
+        "${name}.package records no CPU target (it is not built by nix/pkg/${name}/package.nix), so nativeCpuTarget ${showCpuTarget target} cannot be applied to it: keep nativeCpuTarget at its default ${showCpuTarget defaultCpuTarget}, or remove ${name}.package, or set it to the packaging's package built with package.override { cpuTarget = ...; }.";
   # Credential files by path, with the refusals of the Blabber client module (nix/hm/blabber.nix).
   nixRoot = "/nix";
   credentialRefusals = [
@@ -167,9 +177,7 @@ in
       "manure"
       "blabber"
     ]
-# nativeCpuTarget builds the default packages; a package the operator sets is used as it is and never rebuilt.
-++ map (name: assertThat (!(cfg.${name}.enable && defined options.nativeCpuTarget && defined options.${name}.package))
-  "nativeCpuTarget is set, and so is ${name}.package, which this module does not rebuild: build that package for the CPU target yourself (its cpuTarget argument, for example package.override { cpuTarget = ...; }) and remove nativeCpuTarget, or remove ${name}.package.") nativeServices
+++ map cpuTargetAssertion (lib.filter (name: cfg.${name}.enable) nativeServices)
 ++ lib.optionals cfg.blabber.enable blabberAssertions
 ++ lib.concatMap (name:
   if !cfg.${name}.enable then [ ] else

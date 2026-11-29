@@ -16,7 +16,7 @@ in runCommand "manure-0.2.0" {
   pname = "manure";
   version = "0.2.0";
   nativeBuildInputs = [ makeWrapper ];
-  passthru = { inherit nativeArtifact clients viewer; runtimeSource = nativeArtifact.runtimeSource; };
+  passthru = { inherit nativeArtifact clients viewer; runtimeSource = nativeArtifact.runtimeSource; inherit (nativeArtifact) cpuTarget; };
   meta = { description = "Native Scala Manure with POSIX storage and Python current-protocol clients"; mainProgram = "manure-server"; platforms = [ "x86_64-linux" ]; license = lib.licenses.mit; };
 } ''
   mkdir -p "$out/bin" "$out/lib/python" "$out/share/manure/web"
