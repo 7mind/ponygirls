@@ -9,15 +9,19 @@
  * restoration does). Every criterion is judged through the dashboard in Chromium (alice's tab, the room's search):
  *
  * - a message that shares no word with the query (bob's "anchorage …" for the query "harbour") is a hit in Semantic mode
- *   and not in Lexical, where nothing of the room matches;
+ *   and not in Lexical, where nothing of the room matches; the ranking follows the query: for "harbour" the near message
+ *   precedes the far one, for "meadow" (the other concept) the order is reversed, as the page shows them;
+ * - one Hybrid search (chosen; with an endpoint the automatic mode is Hybrid too) shows the two near-first, with its
+ *   candidate window of 2,000 and no fallback;
  * - the summary's words for a candidate window: `Mode Semantic (chosen) · N messages in the candidate window of 1,000 ·
  *   in ROOM`, N the number of hits on the page;
  * - a direct message between two other accounts (bob to the operator) is neither shown nor counted for alice, a third
  *   member: her hits and N are exactly the room messages; the control, bob's search (API), counts and returns it;
- * - with bob's indexing preference turned off (in bob's tab, the account page), no input holding the text of bob's later
- *   message reaches the endpoint by the time a barrier message posted after it has (the recorder's inputs, compared by
- *   the message's text, never printed), and neither of bob's messages is found by meaning; turned on again, the later
- *   message reaches the endpoint (its own event) and both are found.
+ * - bob's long messages carry markers of their own in every chunk (`sayMarked`); with indexing on they reach the
+ *   endpoint, chunked (the positive control); with bob's preference turned off (in bob's tab, the account page), no
+ *   request the recorder receives from the confirmation to the last barrier before it is turned on again, alice's
+ *   search included, holds any marker of his later message, anywhere in it, and neither of bob's messages is found by
+ *   meaning; turned on again, a request received after that holds them and both are found.
  *
  * Indexing is waited for through the endpoint's own events, as the suite does: the server's one indexing worker claims
  * its due jobs in the order of their source ids (room id, then sequence) and publishes each before the next claim, so
@@ -235,7 +239,7 @@ async function run(world: World, journal: Journal): Promise<void> {
 
 export const meaningScenario: Scenario = {
   name: "search-by-meaning", part: "C", run,
-  criterion: "Search by meaning against the real server with the scripted embedding endpoint, through the dashboard: a message that shares no word with the query is found in Semantic mode and not in Lexical; the summary's words for a candidate window are shown; a direct message between two other accounts is neither shown nor counted for a third member; with an account's indexing preference turned off no text of its later messages reaches the endpoint and its messages are not found by meaning; turned on again, they are.",
+  criterion: "Search by meaning against the real server with the scripted embedding endpoint, through the dashboard: a message that shares no word with the query is found in Semantic mode and not in Lexical, ranked by the query (another concept reverses the order); a Hybrid search shows its hits and window; the summary's words for a candidate window are shown; a direct message between two other accounts is neither shown nor counted for a third member; with an account's indexing preference turned off no request to the endpoint holds any marker of its later messages and its messages are not found by meaning; turned on again, they are.",
 };
 
 export const realEmbeddingScenario: Conditional = {
