@@ -268,6 +268,11 @@ test('login refuses no session cookie, two, and a __Host-chronicle cookie withou
       [[`${prefixed}; Max-Age=34560000; SameSite=Strict; HttpOnly; Secure`], 'Unsafe or malformed independent session cookie.'],
       [[`${prefixed}; Max-Age=34560000; Path=/api; SameSite=Strict; HttpOnly; Secure`], 'Unsafe or malformed independent session cookie.'],
       [[`${prefixed}; ${secure}; Domain=127.0.0.1`], 'Unsafe or malformed independent session cookie.'],
+      // Attributes are read as name and value split at the first '=', both trimmed, names without regard to case (RFC 6265 §5.2).
+      [[`${plain}; ${SESSION_ATTRIBUTES}; Domain =example.test`], 'Unsafe or malformed independent session cookie.'],
+      [[`${plain}; ${SESSION_ATTRIBUTES}; domain= example.test`], 'Unsafe or malformed independent session cookie.'],
+      [[`${prefixed}; ${secure}; Domain =example.test`], 'Unsafe or malformed independent session cookie.'],
+      [[`${prefixed}; ${secure}; Path =/x`], 'Unsafe or malformed independent session cookie.'],
     ] as [string[], string][]).entries()) {
       cookies = given; const result = await cli(['login', '--login', 'alice', '--password-file', password], f, {}, null);
       assert.equal(result.code, 6, `refusal ${index}`); assert.equal(result.stderr, `chronicle: protocol-error: ${message}\n`, `refusal ${index}`); assert.equal(existsSync(join(f.root, 'state')) && readdirSync(join(f.root, 'state')).some(entry => entry.endsWith('.json')), false);
@@ -277,7 +282,18 @@ test('login refuses no session cookie, two, and a __Host-chronicle cookie withou
       writeFileSync(file, JSON.stringify({ origin: f.origin, cookieName, cookie: COOKIE, actor: USER.actor, user: USER }), { mode: 0o600 });
       const result = await cli(['settings', '--json'], f, {}, null); assert.equal(result.code, 3); assert.equal(result.stderr, 'chronicle: credentials: No valid private session for this exact origin. Run chronicle login.\n');
     }
-    assert.equal(f.requests.length, 8);
+    assert.equal(f.requests.length, 12);
+  } finally { await f.close(); }
+});
+// Specified (fix 3): white space around an attribute's '=' does not hide or change it: a browser trims attribute names and
+// values (RFC 6265 §5.2), so `Path = /` is the root path and a __Host- cookie with it alone is accepted.
+test('login accepts a __Host-chronicle cookie whose only Path is written with white space around its "="', async () => {
+  const f = await fixture((_q, r) => reply(r, 200, { user: USER }, { 'Set-Cookie': `__Host-chronicle=${COOKIE}; Max-Age=34560000; Path = /; SameSite = Strict; HttpOnly; Secure` }), null);
+  try {
+    const password = join(f.root, 'password'); writeFileSync(password, 'synthetic\n', { mode: 0o600 });
+    const logged = await cli(['login', '--login', 'alice', '--password-file', password, '--json'], f, {}, null); assert.equal(logged.code, 0, logged.stderr);
+    const directory = join(f.root, 'state'); const stored = parseJson(readFileSync(join(directory, readdirSync(directory)[0]!), 'utf8')); assert.ok(isObject(stored));
+    assert.equal(stored['cookieName'], '__Host-chronicle');
   } finally { await f.close(); }
 });
 // Regression: shown server failure text masks every secret the request carried, including a login password in its body.
