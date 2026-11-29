@@ -1,7 +1,9 @@
 # Scala production backend; retain the owned Python CLI/MCP ONLY as clients.
-{ lib, callPackage, runCommand, makeWrapper, python3, squishLib }:
+{ lib, callPackage, runCommand, makeWrapper, python3, squishLib, stdenv,
+  # The CPU target of the native executable (../services/native-cpu-target.nix); the default is the decision's (Q242).
+  cpuTarget ? (import ../services/native-cpu-target.nix { inherit lib; }).defaultFor stdenv.hostPlatform }:
 let
-  nativeArtifact = callPackage ../services/native.nix { inherit squishLib; service = "manure"; };
+  nativeArtifact = callPackage ../services/native.nix { inherit squishLib; service = "manure"; inherit cpuTarget; };
   clients = callPackage ./client.nix { };
   viewer = callPackage ./viewer.nix { };
   accountWeb = lib.fileset.toSource {

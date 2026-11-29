@@ -1,6 +1,8 @@
-{ lib, stdenv, callPackage, zlib, squishLib, service }:
+# cpuTarget: { march; features; }, the CPU target of the executable (./native-cpu-target.nix): checked at evaluation.
+{ lib, stdenv, callPackage, zlib, squishLib, service, cpuTarget }:
 assert builtins.elem service [ "haystack" "manure" "blabber" ];
 let
+  cpuFlags = (import ./native-cpu-target.nix { inherit lib; }).flagsFor stdenv.hostPlatform cpuTarget;
   environment = callPackage ../chronicle/sbt-environment.nix { inherit squishLib; };
   sources = callPackage ../chronicle/source.nix { };
   project = "${service}Server";
@@ -43,7 +45,7 @@ in stdenv.mkDerivation {
       javac --add-modules org.graalvm.nativeimage -cp "$JAVA_HOME/lib/svm/builder/*" \
         -d hosted-feature manure/server/native-image/PosixLinkFeature.java
     ''}
-    native-image -J-Xmx24g --parallelism="$threads" --no-fallback -march=compatibility \
+    native-image -J-Xmx24g --parallelism="$threads" --no-fallback ${lib.escapeShellArgs cpuFlags} \
       --enable-url-protocols=http,https --enable-all-security-services \
       '-H:IncludeResources=.*\.sql|org/postgresql/.*|META-INF/services/.*' \
       --initialize-at-run-time=org.postgresql.Driver,org.postgresql.util.SharedTimer,org.postgresql.core.v3.AuthenticationPluginManager,org.postgresql.ssl.LibPQFactory \
@@ -64,6 +66,6 @@ in stdenv.mkDerivation {
     printf '%s\n' '${sources."${service}Server"}' > "$out/share/${service}/runtime-source"
     printf '%s\n' '${environment.tools.graal}' > "$out/share/${service}/toolchain"
   '';
-  passthru = { runtimeSource = sources."${service}Server"; inherit project jar; };
+  passthru = { runtimeSource = sources."${service}Server"; inherit project jar cpuTarget; };
   meta = { description = "${service} static-musl Scala server (native-runtime acceptance is a separate required check)"; platforms = [ "x86_64-linux" ]; license = lib.licenses.mit; };
 }
