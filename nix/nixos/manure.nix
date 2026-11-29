@@ -400,7 +400,7 @@ in
     maxGrantsPerArtifact = lib.mkOption { type = lib.types.ints.positive; default = 10000; description = "Grant cookies per artifact (oldest evicted)."; };
     rateLimitPerMin = lib.mkOption { type = lib.types.ints.positive; default = 600; description = "Per-principal API mutation budget."; };
     unlockRatePerMin = lib.mkOption { type = lib.types.ints.positive; default = 10; description = "Per artifact + socket-peer-IP password attempts."; };
-    loginRatePerMinPerIp = lib.mkOption { type = lib.types.ints.positive; default = 10; description = "Per socket-peer-IP logins (XFF never used)."; };
+    loginRatePerMinPerIp = lib.mkOption { type = lib.types.ints.positive; default = 10; description = "Password sign-in attempts per client a minute that do not end signed in; the client is the right-most X-Forwarded-For element from a trusted proxy, else the socket peer."; };
     sweepInterval = lib.mkOption { type = lib.types.ints.positive; default = 300; description = "Expired/orphan sweeper period (s)."; };
     incompleteSessionTtl = lib.mkOption { type = lib.types.ints.positive; default = 86400; description = "Idle uploading sessions become sweepable (s)."; };
     grantTtl = lib.mkOption { type = lib.types.ints.positive; default = 86400; description = "Content grant lifetime (capped by artifact TTL)."; };
@@ -413,7 +413,7 @@ in
     trustedProxies = lib.mkOption {
       type = lib.types.listOf lib.types.str;
       default = [ "127.0.0.1/32" "::1/128" ];
-      description = "CIDRs whose X-Forwarded-Proto is honored. All other forwarded headers are ignored.";
+      description = "CIDRs of the reverse proxies whose X-Forwarded-Proto is honored and whose right-most X-Forwarded-For element is the client of the per-client sign-in window. All other forwarded headers are ignored.";
     };
     dashboardDir = lib.mkOption {
       type = lib.types.nullOr lib.types.str;

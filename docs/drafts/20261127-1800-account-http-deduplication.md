@@ -1121,10 +1121,11 @@ render, and `MaxActiveRequests` only counts (read in `Http.app` and `Main.runSer
    (`ImperativeAccountApi.UnavailableRetryAfterSeconds`), verifies nothing, and the attempt keeps its slot. Every
    `503` of the sign-in route now carries `Retry-After` (`AccountReplies.unavailableRetryAfter`, applied by the route's
    own predicate, `signInRoute`, on the raw path as the route itself matches it).
-7. The admission: `Accounts.login(attempt, …)` uses it first; the declared path of `ImperativeAccountApi.login` (which
-   uses it first) gets `Accounts.declarative(attempt)`, which asks for the admission and does not use it again. No
-   other function of Manure verifies an account password for a caller without a session; the artifact unlock verifies
-   an artifact's external password and is not part of this fix.
+7. The admission: `Accounts.login(attempt, …)` uses it first. With imperative accounts on, `Accounts.imperativeLogin(
+   attempt, api, …)` hands the declared fallback, a private member of `Accounts`, to `ImperativeAccountApi.login` (a
+   final class) together with the admission, and that call uses it first; no member returns a verifier (review round,
+   below). No other function of Manure verifies an account password for a caller without a session; the artifact
+   unlock verifies an artifact's external password and is not part of this fix.
 8. The slot is given back only by an attempt whose result says it established a session: the dispatcher's reply sets
    a cookie (`CookieEffect.Set`), or the declared sign-in returned a session (`SignInOutcome.signedIn`); no header is
    parsed.
@@ -1181,11 +1182,57 @@ none can newly reach the window. `manure/tests/browser/viewers.mjs` pins the unl
 
 The fix is commit `b81bd238`; this text and the other documents follow it.
 
+**Review round** (two points and two advisories; the owner's rulings). (1) `Accounts.declarative(attempt)` took the
+admission, ignored it and returned a function that verified a declared password as often as it was called. It is gone:
+the fallback is the private `Accounts.declarativeLogin`, handed only by `Accounts.imperativeLogin(attempt, api, …)` to
+`ImperativeAccountApi.login` together with the admission. The public entries to a declared verification for a caller
+without a session are now `Accounts.login(attempt, …)` and that dispatcher call, and each consumes its admission
+first. (2) The no-body reproduction filled the old socket-peer throttle, which also refused before the body, so on the
+base it stopped at the missing `Retry-After`. With imperative accounts on it is now one client's shared window, filled
+through two trusted proxies with five wrong passwords each (each below the old limit of ten). (3) §5.8 of the contract
+says that the hop next to Manure must take the client's address from a hop it trusts, that an address from a header a
+caller controls is the caller's choice of bucket, and that no client may connect from an address in `trusted_proxies`.
+The amendment says that the window is the only limit at the route's entry, and that the lock of an imperative account
+after repeated wrong passwords is separate and unchanged: it answers `429` after the body was read and the account was
+looked up. (4) The NixOS module's descriptions of `loginRatePerMinPerIp` and `trustedProxies` state the rule (description
+text only).
+
+Cases (commit `4ef259bf`). `AccountsContract` (both stores): `accounts.declarative(attempt)` must not compile, checked
+with munit's `compileErrors`, beside a control expression that must compile. On `bd336c69` it compiled ("Accounts hands
+out a declared verifier"). Beside it, a guard that passed there: a second use of one admission through `Accounts.login`
+and through `AccountPlane.login` is refused with `IllegalStateException`, and no metadata transaction starts.
+`AccountHttpCharacterisationSuite`, run on part A's production code at `f84bba08`: with imperative accounts on, the shared
+window's `429` (with `Retry-After: 60`) pulled the probe's body, sent no SQL statement, committed nothing and wrote nothing
+to standard output. Read from the code, it had also read every declared user's password-hash file (`auth.declared`)
+before the window. Now it pulls no body either. The configuration-only case is kept as a guard and its title says so:
+on the base it failed only on the missing `Retry-After`, with no body pulled and no SQL.
+The change is commit `04d4b98f`.
+
+**Verification (inner loop)** of the code at `04d4b98f`, the run started with the one-minute load at 32.35: Manure
+(`manure/scripts/test-backend.sh`, 4 groups) 25 suites, 332 cases (330 before this round: plus the admission case on two
+stores, the two refusal cases replace the per-mode one). None failed, errored or was skipped. The new cases failed as
+stated in one run each: `AccountsContract` and the characterisation suite on `bd336c69` (load 12.10), the
+characterisation suite on part A's production code (load 56.95). Not run: as above, and the NixOS module's evaluation
+(its description strings only changed).
+
 **Verification (inner loop)** of the code at `b81bd238`, the run started with the one-minute load at 11.75: Manure
 (`manure/scripts/test-backend.sh`, 4 groups) 25 suites, 330 cases (320 at part A; this part adds 10). None failed,
 errored or was skipped. The reproductions failed as stated in one run of `AccountHttpCharacterisationSuite` alone (load
 24.90). Not run: `scripts/verify`, the native target suites, the browser suites (whose edge changed by one header), the
 VM checks, the shared, Haystack, Blabber and Chronicle suites (no file of theirs changed).
+
+**The artifact-unlock throttle, as it is** (unchanged; for the note that follows fix 1, read from `Http.contentCommand`
+and `Throttle`). Key: `"unlock:" + artifact id + ":" + socket peer`; `X-Forwarded-For` plays no part. Count:
+`unlock_rate_per_min` (default 10) requests in a fixed 60-second window that starts with the key's first request. Every
+request counts, a correct password included, and it is counted before the password is checked. The table is the shared
+`Throttle` map (`rate_map_max_entries`, 4096 keys with the mutation and navigation keys): expired windows are dropped,
+and a new key is refused while the map is still full. A refusal is `429 rate-limited` (the API envelope with
+`Retry-After: 5`, the form with the unlock page and no `Retry-After`). It bounds guessing of one artifact's external
+password by one peer. Behind the reverse proxy the peer is the proxy, so it is one limit per artifact for all clients
+of the proxy: a bound on guessing that artifact's password, however many clients a guesser has, and a way for any one
+client that knows the artifact's id to lock all the others out of unlocking it for up to a minute. Keying it by the
+client would give a guesser with many addresses more guesses. The owner decides about it, together with a related
+question.
 
 **What an operator of an existing deployment must check.** The reverse proxy's address must be in `trusted_proxies`
 (already required for `X-Forwarded-Proto: https`), and the proxy must set its client's address as the right-most
@@ -1331,10 +1378,6 @@ showed it.
   Behind the reverse proxy the peer is the proxy, so it is one limit per artifact for all clients: it bounds password
   guessing against an artifact whatever the number of clients, and anybody who knows an artifact's id can use it up and
   so keep its other visitors from unlocking it for a minute. Keying it by the client instead would let a guesser with many
-  addresses guess faster. The trade-off is the owner's; not changed. Read.
-- Fix 1, part C: two option descriptions of the NixOS module still state the old rule: `loginRatePerMinPerIp` "Per
-  socket-peer-IP logins (XFF never used)." (`nix/nixos/manure.nix:403`) and `trustedProxies` "CIDRs whose
-  X-Forwarded-Proto is honored. All other forwarded headers are ignored." (`nix/nixos/manure.nix:416`). Outside part C's
-  scope (`nix/`); the contract's table states the rule. Read.
+  addresses guess faster. The trade-off is the owner's; not changed (described in part C). Read.
 - Fix 1, part C: §5.8 of Manure's contract still calls the backend a plain-HTTP `ThreadingHTTPServer` (the retired Python
   server); not changed. Read.

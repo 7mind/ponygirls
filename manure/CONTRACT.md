@@ -52,12 +52,14 @@
 > not a live deployment, credential mapping or migration authorization.
 
 > **Per-client sign-in window amendment (fix 1 of the account HTTP deduplication, part C):**
-> `POST /api/account/v1/login` is limited by the shared per-client sign-in window only, in both account modes, and
-> no longer by a throttle keyed by the socket peer that counted every request. `login_rate_per_min_per_ip` keeps its
+> At its entry, `POST /api/account/v1/login` is limited by the shared per-client sign-in window only, in both account
+> modes, and no longer by a throttle keyed by the socket peer that counted every request. `login_rate_per_min_per_ip` keeps its
 > name and default (10) and is now the number of sign-in attempts per client and minute that do not end signed in; an
 > attempt that ends signed in gives its slot back. Who the client is: §5.8. The window is consulted before the body,
-> the database and any password work: a refused attempt answers `429 rate-limited` with `Retry-After` and costs
-> nothing more. The password check runs in the shared credential gate (two running, sixteen waiting); a full gate
+> the database and any password work: its refusal answers `429 rate-limited` with `Retry-After` and costs nothing
+> more. Separate and unchanged: an imperative account locked by its persistent failure counters after repeated wrong
+> passwords ([`docs/account-auth.md`](docs/account-auth.md), "Login and limits") also answers `429`, after its body
+> was read and the account was looked up. The password check runs in the shared credential gate (two running, sixteen waiting); a full gate
 > answers `503 unavailable` with `Retry-After: 5`. Every `503` of the route carries `Retry-After`. The artifact
 > unlock throttle is unchanged. This is not a deployment authorization.
 
@@ -603,10 +605,13 @@ closed. No URL alone opts in. Redirect and credential-forwarding rules remain.
   address MUST be in `trusted_proxies`. Without the header all clients
   of that proxy share its bucket: stricter, and one client can then
   refuse the others' sign-ins. With more than one proxy in front, the
-  right-most element is the previous hop, so the proxy next to Manure
-  must be given the real client's address by the hops before it (for
-  example by rewriting its client address from theirs), or all clients
-  of the outer hop share one bucket.
+  right-most element is the previous hop: the hop next to Manure must
+  receive the client's address from a hop it trusts and put it as the
+  right-most element, or all clients of the outer hop share one bucket.
+  An address taken from a header that a caller controls is the caller's
+  choice of bucket. No client may be able to connect to Manure from an
+  address listed in `trusted_proxies` (with loopback trusted, the
+  backend port must not be reachable by untrusted local users).
 - The edge MUST forward the original Host intact, including any explicit port (`proxy_set_header Host $http_host`, or an identity-preserving map of it — never normalized `$host`, which drops the port; `or equivalent` means port-preserving only) and MUST NOT add `Access-Control-Allow-Origin`. These are
   asserted by N2 with hostile-header cases: spoofed `X-Forwarded-Proto`
   from an untrusted peer still yields `tls-required`; spoofed
