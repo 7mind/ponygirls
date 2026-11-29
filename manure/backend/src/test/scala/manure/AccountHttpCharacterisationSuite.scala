@@ -1,6 +1,6 @@
 package manure
 
-import cats.effect.{IO,Resource}
+import cats.effect.{Deferred,IO,Resource}
 import cats.effect.std.Semaphore
 import cats.effect.unsafe.implicits.global
 import cats.syntax.all.*
@@ -8,7 +8,7 @@ import com.comcast.ip4s.{IpAddress,Port,SocketAddress}
 import org.http4s.{Header,Method,Request,Response,Uri}
 import org.typelevel.ci.CIString
 import manure.{api => wire}
-import ponygirls.auth.{AccountJson,CredentialGate,FastPasswordHasher,IndexingPolicy,Password,Secrets,Totp}
+import ponygirls.auth.{AccountJson,CredentialGate,FastPasswordHasher,GateOccupancy,IndexingPolicy,Password,Secrets,Totp}
 import java.nio.file.{Files,Path}
 import java.util.UUID
 import java.lang.reflect.{InvocationHandler,InvocationTargetException,Method as JavaMethod,Proxy}
@@ -47,7 +47,8 @@ final class AccountHttpCharacterisationSuite extends FunSuite:
   private def command(c: wire.Command,token: Option[String]): Request[IO] =
     json(request(Method.POST,"/api/current",token),CurrentWire.encode(wire.ClientEnvelope.codecJson,
       wire.ClientEnvelope(UUID.fromString("01234567-89ab-4def-8123-456789abcdef"),"1.0.0",c)).noSpaces)
-  private def http(f: BackendFixture,metadata: Metadata,artifacts: Artifacts,adjust: Config => Config): Http =
+  private def http(f: BackendFixture,metadata: Metadata,artifacts: Artifacts,adjust: Config => Config): Http = gatedHttp(f,metadata,artifacts,adjust,gate)
+  private def gatedHttp(f: BackendFixture,metadata: Metadata,artifacts: Artifacts,adjust: Config => Config,gate: CredentialGate): Http =
     val config = adjust(f.config.copy(apiOrigin=ApiOrigin.parse(Origin),port=47329))
     val engine = SearchProjection.retrieval(config)
     val projection = new SearchProjection(config,engine)
@@ -58,12 +59,26 @@ final class AccountHttpCharacterisationSuite extends FunSuite:
       new AccountPlane(metadata,auth,accounts,gate,FastPasswordHasher,f.clock))
   private def app(f: BackendFixture,adjust: Config => Config = c => c): Http = http(f,f.metadata,f.artifacts,adjust)
   /** The adapter over a metadata store that counts the transactions it starts. */
-  private def counted(f: BackendFixture,adjust: Config => Config = c => c): IO[(Http,AtomicInteger)] = Semaphore[IO](1L).map { exclusion =>
+  private def counted(f: BackendFixture,adjust: Config => Config = c => c): IO[(Http,AtomicInteger)] = countedGated(f,adjust,gate)
+  private def countedGated(f: BackendFixture,adjust: Config => Config,gate: CredentialGate): IO[(Http,AtomicInteger)] = Semaphore[IO](1L).map { exclusion =>
     val transactions = new AtomicInteger
     val metadata = new Metadata:
       def transaction[A](body: MetadataTxn => A): IO[A] = IO(transactions.incrementAndGet()) *> f.metadata.transaction(body)
-    (http(f,metadata,new Artifacts(metadata,f.payloads,f.config.limits,f.clock,f.auth,f.lease,exclusion,f.faults),adjust),transactions)
+    (gatedHttp(f,metadata,new Artifacts(metadata,f.payloads,f.config.limits,f.clock,f.auth,f.lease,exclusion,f.faults),adjust,gate),transactions)
   }
+  /** `r` as received on a connection from `peer`, with one `X-Forwarded-For` field per element of `forwarded`, in order. */
+  private def from(peer: String,forwarded: Vector[String])(r: Request[IO]): Request[IO] =
+    val connection = Request.Connection(SocketAddress(IpAddress.fromString("127.0.0.1").get,Port.fromInt(47329).get),
+      SocketAddress(IpAddress.fromString(peer).get,Port.fromInt(50000).get),false)
+    forwarded.foldLeft(r.withAttribute(Request.Keys.ConnectionInfo,connection))(adding(_,"X-Forwarded-For",_))
+  /** A password sign-in request of `name` (invented credentials only). */
+  private def signInRequest(name: String,password: String): Request[IO] =
+    json(request(Method.POST,Root + "/login",None,Some(Origin)),s"""{"login":"$name","password":"$password"}""")
+  /** The fixture's loopback proxy, which forwards `client` as the right-most `X-Forwarded-For` element. */
+  private def behindProxy(client: String)(r: Request[IO]): Request[IO] = from("127.0.0.1",Vector(client))(r)
+  /** The account modes a sign-in is checked in, each with its configuration for a fixture. */
+  private def modes: Vector[(String,BackendFixture => Config => Config)] =
+    Vector("accounts from the configuration only" -> (_ => c => c),"imperative accounts on" -> imperative)
   private def run(body: BackendFixture => IO[Unit]): Unit = BackendFixture.resource(true).use(body).unsafeRunSync()
   private def setCookies(r: Response[IO]): List[String] = r.headers.headers.filter(_.name == CIString("Set-Cookie")).map(_.value)
   private def value(setCookie: String): String = setCookie.takeWhile(_ != ';')
@@ -683,3 +698,112 @@ final class AccountHttpCharacterisationSuite extends FunSuite:
       }
     yield ()
   }}
+
+  // Fix 1, part C: the per-client sign-in window and the credential gate on Manure's own sign-in route.
+
+  modes.foreach { (mode,configured) =>
+    test(s"$mode: behind the trusted proxy each client has its own sign-in window: ten wrong passwords of one client refuse its eleventh with Retry-After, not another client's") { run { f =>
+      val (a,b) = ("192.0.2.1","192.0.2.2")
+      val adjust = configured(f)
+      val h = app(f,adjust)
+      for
+        wrong <- (1 to 10).toVector.traverse(_ => answer(h,behindProxy(a)(signInRequest("nobody","not the password"))))
+        other <- answer(h,behindProxy(b)(signInRequest("nobody","not the password")))
+        _ <- IO(f.clock.now += 20.5)
+        refused <- answer(h,behindProxy(a)(signInRequest("owner","fixture-password")))
+        _ <- IO(f.clock.now += 39.5)
+        later <- answer(h,behindProxy(a)(signInRequest("owner","fixture-password")))
+        _ <- IO {
+          assertEquals(wrong.map(_._1),Vector.fill(10)(401),mode)
+          assertEquals(other._1,401,s"$mode: another client behind the same proxy")
+          assert(refused._1 == 429 && refused._2 == failure("rate-limited"),s"$mode: the eleventh attempt, status ${refused._1}")
+          assert(headerValues(refused._3,"Retry-After") == List("40"),s"$mode: Retry-After of the refusal 20.5 s into the window")
+          assert(setCookies(refused._3).isEmpty,s"$mode: the refusal set a cookie")
+          assertEquals(later._1,200,s"$mode: the first client after its window")
+        }
+      yield ()
+    }}
+
+    test(s"$mode: X-Forwarded-For counts only from a trusted proxy, and then only the right-most element of its last field") { run { f =>
+      val untrusted = "192.0.2.50"
+      val (a,b,c) = ("192.0.2.1","192.0.2.2","192.0.2.3")
+      val wrong = signInRequest("nobody","not the password")
+      val adjust = configured(f)
+      val h = app(f,adjust)
+      def status(peer: String,forwarded: Vector[String]): IO[Int] = h.app.run(from(peer,forwarded)(wrong)).map(_.status.code)
+      for
+        fromUntrusted <- (1 to 10).toVector.traverse(i => status(untrusted,Vector(s"198.51.100.$i")))
+        untrustedEleventh <- status(untrusted,Vector("198.51.100.99"))
+        leftParts <- (1 to 10).toVector.traverse(i => status("127.0.0.1",Vector(s"203.0.113.$i, $a")))
+        lastFieldB <- status("127.0.0.1",Vector(a,b))
+        lastFieldA <- status("127.0.0.1",Vector(b,a))
+        spoofedLeft <- status("127.0.0.1",Vector(s"$a, $c"))
+        _ <- IO {
+          assertEquals(fromUntrusted,Vector.fill(10)(401),s"$mode: an untrusted peer's attempts")
+          assertEquals(untrustedEleventh,429,s"$mode: an untrusted peer is one client whatever its header says")
+          assertEquals(leftParts,Vector.fill(10)(401),s"$mode: a client behind the proxy with varying left parts")
+          assertEquals((lastFieldB,lastFieldA,spoofedLeft),(401,429,401),s"$mode: the right-most element of the last field decides")
+        }
+      yield ()
+    }}
+
+    test(s"$mode: sign-ins that end signed in do not use up the window") { run { f =>
+      val adjust = configured(f)
+      val h = app(f,adjust)
+      (1 to 11).toVector.traverse(_ => h.app.run(signInRequest("owner","fixture-password")).map(_.status.code))
+        .map(statuses => assertEquals(statuses,Vector.fill(11)(200),mode))
+    }}
+
+    test(s"$mode: a refused sign-in reads no body, sends nothing to the database and writes no log line") { recorded { (f,recorder) =>
+      val stale = "manure-dev=" + Secrets.generate()
+      val adjust = configured(f)
+      val h = app(f,adjust)
+      val read = new java.util.concurrent.atomic.AtomicBoolean(false)
+      val bytes = Exact.utf8("""{"login":"owner","password":"fixture-password"}""")
+      val refusal = withCookie(signInRequest("owner","fixture-password"),stale).withBodyStream(fs2.Stream.exec(IO(read.set(true))) ++ fs2.Stream.chunk(fs2.Chunk.array(bytes)))
+      val captured = new java.io.ByteArrayOutputStream()
+      val capture = new java.io.PrintStream(captured,true,"UTF-8")
+      val original = System.out
+      for
+        _ <- (1 to 10).toVector.traverse_(_ => h.app.run(signInRequest("nobody","not the password")).flatMap(_.body.compile.drain))
+        _ <- IO { recorder.statements.clear(); recorder.events.clear() }
+        refused <- IO(System.setOut(capture)).bracket(_ => answer(h,refusal))(_ => IO(System.setOut(original)))
+        _ <- IO {
+          assert(refused._1 == 429 && refused._2 == failure("rate-limited"),s"$mode: status ${refused._1}")
+          assert(headerValues(refused._3,"Retry-After") == List("60"),s"$mode: Retry-After of the refusal at the window's start")
+          assert(setCookies(refused._3).isEmpty,s"$mode: the refusal set a cookie")
+          assert(!read.get,s"$mode: the refused request's body was read")
+          assertEquals((recorder.statements.size,recorder.events.size),(0,0),s"$mode: statements and commits of the refusal")
+          assertEquals(captured.size,0,s"$mode: bytes written to standard output by the refusal")
+        }
+      yield ()
+    }}
+
+    test(s"$mode: with the credential gate full, two running and sixteen waiting, a sign-in answers 503 with Retry-After, verifies nothing and keeps its slot") { run { f =>
+      val adjust = configured(f)
+      CredentialGate.resource.use { gate =>
+        for
+          (h,transactions) <- countedGated(f,adjust.andThen(_.copy(loginRatePerMinutePerIp=1)),gate)
+          release <- Deferred[IO,Unit]
+          entered <- Vector.fill(CredentialGate.Concurrency)(Deferred[IO,Unit]).sequence
+          running <- entered.traverse(signal => gate.run(signal.complete(()) *> release.get).start)
+          _ <- entered.traverse_(_.get)
+          waiting <- Vector.fill(CredentialGate.QueueLength)(gate.run(IO.unit).start).sequence
+          _ <- (IO.cede *> GateOccupancy.of(gate)).iterateUntil(_ == CredentialGate.Concurrency + CredentialGate.QueueLength).timeout(Deadline)
+          _ <- IO(transactions.set(0))
+          full <- answer(h,behindProxy("192.0.2.1")(signInRequest("owner","fixture-password")))
+          again <- answer(h,behindProxy("192.0.2.1")(signInRequest("owner","fixture-password")))
+          verified = transactions.get
+          _ <- release.complete(())
+          _ <- (running ++ waiting).traverse_(_.joinWithNever)
+          _ <- IO {
+            assert(full._1 == 503 && full._2 == failure("unavailable"),s"$mode: with the gate full, status ${full._1}")
+            assert(headerValues(full._3,"Retry-After") == List("5"),s"$mode: Retry-After of the full gate")
+            assert(setCookies(full._3).isEmpty,s"$mode: the full gate's answer set a cookie")
+            assertEquals(verified,0,s"$mode: metadata transactions while the gate was full")
+            assert(again._1 == 429 && headerValues(again._3,"Retry-After") == List("60"),s"$mode: the next attempt of that client, status ${again._1}")
+          }
+        yield ()
+      }
+    }}
+  }
