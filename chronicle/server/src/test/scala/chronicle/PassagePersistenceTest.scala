@@ -224,7 +224,7 @@ final class PassagePersistencePostgresTest extends PassagePersistenceContract {
       def share(): Unit=db.transaction { c => Sql.exec(c,"INSERT INTO ch_groups VALUES(?,'a','synthetic') ON CONFLICT DO NOTHING",group); Sql.exec(c,"INSERT INTO ch_members VALUES(?,'a'),(?,'b') ON CONFLICT DO NOTHING",group,group); () }
       def revoke(): Unit=db.transaction { c => Sql.exec(c,"DELETE FROM ch_members WHERE group_id=? AND user_id='b'",group); () }
       def disableReader(): Unit=db.transaction { c => Sql.exec(c,"UPDATE ch_users SET enabled=false WHERE id='b'"); () }
-      def purge(id: UUID): Unit={ val auth=new Auth(db,config); val owner=auth.browser(auth.login(LoginRequest("a","synthetic"))._2); auth.mutate(owner,ClientEnvelope(UUID.randomUUID(),Operation.Purge(id))); () }
+      def purge(id: UUID): Unit={ val auth=new Auth(db,config); val owner=auth.browser(Fixtures.signIn(auth,LoginRequest("a","synthetic"))._2); auth.mutate(owner,ClientEnvelope(UUID.randomUUID(),Operation.Purge(id))); () }
       def leftover(generation: UUID)(body: => Unit): Unit=Fixtures.leftover(db,generation)(body)
       def transition(owner: String): Unit={ val plan=service.preview(owner); service(owner,UUID.randomUUID(),plan.targetProfile,plan.selectionHash,true); () }
     })

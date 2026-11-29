@@ -80,7 +80,7 @@ class PassagePostgresBoundaryTest extends munit.FunSuite {
   test("Effectual GoodCommunication: purge cascades problem metadata/spans/links together with generations and chunks") { OwnerProfilePostgres.withDatabase { (config,db,archive,catalog) =>
     transition(db); val receipt=archive.ingest("a",request(List("A🙂BαA"))); val current=claim(archive,catalog,300)
     assert(archive.publishProblems(current,topics(current)))
-    val auth=new Auth(db,config); val owner=auth.browser(auth.login(LoginRequest("a","synthetic"))._2)
+    val auth=new Auth(db,config); val owner=auth.browser(Fixtures.signIn(auth,LoginRequest("a","synthetic"))._2)
     auth.mutate(owner,ClientEnvelope(UUID.randomUUID(),Operation.Purge(receipt.sessionId)))
     db.transaction { c =>
       List("ch_generations","ch_chunks","ch_search_chunks","ch_problem_passages","ch_problem_spans","ch_problem_pieces").foreach(table =>

@@ -27,7 +27,7 @@ class AccountAuthorityTest extends munit.FunSuite {
       db <- database(c)
     } yield (c,db)).use { case (c,db) => IO.blocking {
       val auth=new Auth(db,c)
-      val secret=auth.login(LoginRequest("a","synthetic"))._2
+      val secret=Fixtures.signIn(auth,LoginRequest("a","synthetic"))._2
       val owner=auth.browser(secret)
       db.transaction(x => Sql.exec(x,"UPDATE ch_sessions SET owner='b' WHERE hash=?",Wire.hash(secret)))
       val request=ClientEnvelope(UUID.randomUUID(),Operation.Logout())
@@ -43,7 +43,7 @@ class AccountAuthorityTest extends munit.FunSuite {
       db <- database(c)
     } yield (c,db)).use { case (c,db) => IO.blocking {
       val auth=new Auth(db,c)
-      val secret=auth.login(LoginRequest("a","synthetic"))._2
+      val secret=Fixtures.signIn(auth,LoginRequest("a","synthetic"))._2
       val original=Config.credential(c.users.find(_.id=="a").get.passwordHashFile)
       val file=java.nio.file.Files.createTempFile("chronicle-invalid-password-",".hash")
       val changed=c.copy(users=c.users.map(u => if(u.id=="a") u.copy(passwordHashFile=file.toString) else u))
@@ -100,7 +100,7 @@ class AccountAuthorityTest extends munit.FunSuite {
         db <- Resource.make(IO.blocking { val db=Database.withRuntime(original,IndexProfileCatalog.current(original),runtime); db.initialize(); db })(db => IO.blocking(db.close()))
       } yield (original,pause,db)).use { case (original,pause,db) =>
         val auth=new Auth(db,original)
-        val login=IO.blocking(if(endpoint=="legacy") auth.login(LoginRequest("a","synthetic"))._2 else auth.accountLogin("a","synthetic")._2)
+        val login=IO.blocking(if(endpoint=="legacy") Fixtures.signIn(auth,LoginRequest("a","synthetic"))._2 else Fixtures.admitted(auth.accountLogin(_,"a","synthetic"))._2)
         Resource.make(login.start)(fiber => IO(pause.release.countDown()) *> fiber.cancel).use { loginFiber => for {
           _ <- IO.blocking(assert(pause.entered.await(5,TimeUnit.SECONDS),"login must reach the post-lookup barrier"))
           changed <- IO.blocking {

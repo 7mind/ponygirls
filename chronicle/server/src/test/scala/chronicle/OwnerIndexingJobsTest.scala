@@ -117,7 +117,7 @@ class OwnerIndexingJobsTest extends munit.FunSuite {
 
   test("Effectual GoodCommunication: opt-out rejects rerun, bulk retry and rebuild without changing jobs; pre-toggle plans cannot execute after re-enable") { fixture { (config,db,archive,catalog) =>
     val auth=new Auth(db,config)
-    val (_,cookie)=auth.login(LoginRequest("a","synthetic"))
+    val (_,cookie)=Fixtures.signIn(auth,LoginRequest("a","synthetic"))
     val owner=auth.browser(cookie)
     val ingest=archive.ingest("a",Fixtures.snapshot())
     archive.fail(claim(archive,catalog.knownProfiles,ClaimScope.Owner("a"),300).get,IndexingBudget.exceededCode)

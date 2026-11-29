@@ -1,7 +1,6 @@
 package chronicle
 
 import cats.effect.IO
-import cats.effect.std.Semaphore
 import cats.effect.unsafe.implicits.global
 import chronicle.api.*
 import distage.*
@@ -43,9 +42,8 @@ final class RawStreamTest extends munit.FunSuite {
     })
     ChronicleInjector().produceGet[RawStreamGraph](module).use { graph => for {
       ws <- WebSocketBuilder2[IO]
-      gate <- Semaphore[IO](2)
-      cookie <- IO.blocking(graph.auth.login(LoginRequest("a","synthetic"))._2)
-      _ <- f(new Browser(graph.http.routes(ws,gate).orNotFound,config),graph,cookie)
+      cookie <- IO.blocking(Fixtures.signIn(graph.auth,LoginRequest("a","synthetic"))._2)
+      _ <- graph.http.accountPlane.use(plane => f(new Browser(graph.http.routes(ws,plane).orNotFound,config),graph,cookie))
     } yield () }.unsafeRunSync()
   }
   /** An epoch revision 3 of three segments (one shorter, two longer than a window, with characters a window cuts) and its
@@ -114,7 +112,7 @@ final class RawStreamTest extends munit.FunSuite {
   test("browser session only, at the account boundary: no cookie, a Raw bearer, a query, a foreign Origin, another owner, bad paths") { routes { (client,graph,cookie) => IO.blocking {
     val (id,_)=epochSession(graph.archive)
     val token=graph.auth.mutate(graph.auth.browser(cookie),ClientEnvelope(UUID.randomUUID(),Operation.MintToken("raw",List(Scope.Read,Scope.Raw)))).asInstanceOf[Result.Token].result.secret.get
-    val other=graph.auth.login(LoginRequest("b","synthetic"))._2
+    val other=Fixtures.signIn(graph.auth,LoginRequest("b","synthetic"))._2
     def answer(path: String,cookie: Option[String],headers: (String,String)*): (Status,String) = { val a=client.get(path,cookie,headers*).unsafeRunSync(); (a.status,a.code) }
     List(s"/api/raw/$id",s"/api/raw/$id/1/0").foreach { path =>
       assertEquals(answer(path,None),(Status.Unauthorized,"unauthorized"),path)
@@ -145,7 +143,7 @@ final class RawStreamTest extends munit.FunSuite {
     val expected=first.raw.getBytes(UTF_8).toList
     assertEquals(download(client,s"/api/raw/$id/1/0",cookie)(graph.archive.ingest("a",request(identity,1,first++pi("a1","u1","assistant","appended",2)))),
       (expected.length.toLong,expected,None))
-    val other=graph.auth.login(LoginRequest("a","synthetic"))._2
+    val other=Fixtures.signIn(graph.auth,LoginRequest("a","synthetic"))._2
     assertEquals(download(client,s"/api/raw/$id/1/0",other)(graph.auth.logout(graph.auth.browser(other))),(expected.length.toLong,expected.take(window),Some("unauthorized")))
     def enabled(value: Boolean): Unit = graph.db.transaction(c => { Sql.exec(c,"UPDATE ch_users SET enabled=? WHERE id='a'",value); () })
     val disabled=download(client,s"/api/raw/$id/1/0",cookie)(enabled(false))

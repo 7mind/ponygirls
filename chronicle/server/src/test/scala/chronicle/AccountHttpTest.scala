@@ -1,7 +1,6 @@
 package chronicle
 
 import cats.effect.{IO,Resource}
-import cats.effect.std.Semaphore
 import cats.effect.unsafe.implicits.global
 import cats.syntax.all.*
 import chronicle.api.*
@@ -82,8 +81,7 @@ class AccountHttpTest extends munit.FunSuite {
     })
     _ <- if(accounts.isEmpty) Resource.unit[IO] else Resource.make(IO.blocking(clearImperative(services.database)))(_ => IO.blocking(clearImperative(services.database)))
     plane <- services.http.accountPlane
-    gate <- Resource.eval(Semaphore[IO](2))
-    server <- EmberServerBuilder.default[IO].withHost(Host.fromString("127.0.0.1").get).withPort(Port.fromInt(0).get).withHttpWebSocketApp(ws => services.http.routes(ws,gate,plane).orNotFound).build
+    server <- EmberServerBuilder.default[IO].withHost(Host.fromString("127.0.0.1").get).withPort(Port.fromInt(0).get).withHttpWebSocketApp(ws => services.http.routes(ws,plane).orNotFound).build
     client <- EmberClientBuilder.default[IO].build
   } yield Fixture(actual,services,client,s"http://127.0.0.1:${server.address.getPort}",token,secret)
 
@@ -473,15 +471,15 @@ class AccountHttpTest extends munit.FunSuite {
         _ <- IO.blocking {
           val auth=new Auth(f.services.database,f.config)
           def failed: Option[Int] = f.services.database.transaction(c => Sql.one(c,"SELECT password_failures FROM ponygirls_imperative_users WHERE id=?",plain)(_.getInt(1)))
-          assertEquals(intercept[DomainError](auth.login(LoginRequest(plain,"wrong "+imperativePassword))).code,"unauthorized")
+          assertEquals(intercept[DomainError](Fixtures.signIn(auth,LoginRequest(plain,"wrong "+imperativePassword))).code,"unauthorized")
           assertEquals(failed,Some(1))
-          assertEquals(intercept[DomainError](auth.accountLogin(plain,"wrong "+imperativePassword)).code,"unauthorized")
+          assertEquals(intercept[DomainError](Fixtures.admitted(auth.accountLogin(_,plain,"wrong "+imperativePassword))).code,"unauthorized")
           assertEquals(failed,Some(2))
-          assertEquals(auth.browser(auth.login(LoginRequest(plain,imperativePassword))._2).user.id,plain)
-          val (user,secret)=auth.accountLogin(plain,imperativePassword)
+          assertEquals(auth.browser(Fixtures.signIn(auth,LoginRequest(plain,imperativePassword))._2).user.id,plain)
+          val (user,secret)=Fixtures.admitted(auth.accountLogin(_,plain,imperativePassword))
           assertEquals((user.id,auth.browser(secret).user.id),(plain,plain))
           assertEquals(failed,Some(0))
-          assertEquals(intercept[DomainError](auth.accountLogin(strict,imperativePassword)).code,"totp-required")
+          assertEquals(intercept[DomainError](Fixtures.admitted(auth.accountLogin(_,strict,imperativePassword))).code,"totp-required")
         }
         _ <- IO {
           List(refused,wrong).foreach { reply =>

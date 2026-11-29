@@ -2,7 +2,6 @@ package chronicle
 
 import chronicle.api.*
 import cats.effect.IO
-import cats.effect.std.Semaphore
 import cats.effect.unsafe.implicits.global
 import com.comcast.ip4s.*
 import distage.*
@@ -43,10 +42,10 @@ final class CursorWebSocketTest extends munit.FunSuite {
             val request=Fixtures.snapshot()
             services.archive.ingest("a",request.copy(metadata=request.metadata.copy(title="x"*50000+n)))
           }
-        } *> Semaphore[IO](2).flatMap { gate =>
+        } *> services.http.accountPlane.use { plane =>
           EmberServerBuilder.default[IO].withHost(Host.fromString("127.0.0.1").get).withPort(Port.fromInt(0).get)
-            .withHttpWebSocketApp(ws => services.http.routes(ws,gate).orNotFound).build.use { server => IO.blocking {
-              val (_,secret)=new Auth(services.database,config).login(LoginRequest("a","synthetic"))
+            .withHttpWebSocketApp(ws => services.http.routes(ws,plane).orNotFound).build.use { server => IO.blocking {
+              val (_,secret)=Fixtures.signIn(new Auth(services.database,config),LoginRequest("a","synthetic"))
               val client=HttpClient.newHttpClient()
               val inbox=new LinkedBlockingQueue[ServerEnvelope]()
               val listener=new WebSocket.Listener {
@@ -136,7 +135,7 @@ final class CursorWebSocketTest extends munit.FunSuite {
     configured.validate()
     val db=Fixtures.database(configured,IndexProfileCatalog.current(configured)); db.initialize()
     val auth=new Auth(db,configured)
-    val (_,cookie)=auth.login(LoginRequest("long-owner","synthetic")); val identity=auth.browser(cookie)
+    val (_,cookie)=Fixtures.signIn(auth,LoginRequest("long-owner","synthetic")); val identity=auth.browser(cookie)
     assertEquals(identity.user.id.length,owner.length)
     val archive=new PostgresArchive(db,configured)
     (1 to 2).foreach { n => val source=Fixtures.snapshot(); archive.ingest(owner,source.copy(metadata=source.metadata.copy(title=s"bounded-$n"))) }

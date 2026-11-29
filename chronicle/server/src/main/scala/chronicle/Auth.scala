@@ -5,7 +5,7 @@ import java.time.Instant
 import java.sql.{Connection,SQLException}
 import java.nio.file.Path
 import cats.effect.{IO,Resource}
-import ponygirls.auth.{AccountOrigin,AccountUser,AccountToken,AccountIssued,AccountJson,AccountCredential,AccountSession,AccountSessions,AccountFailure,AccountOutcome,AccountRejection,AttemptLimiter,CredentialGate,DeclaredDirectory,FailurePath,IdentityHistory,IndexingAccountTransactions,IndexingPreferenceSql,IndexingPreferences,IndexingService,ImperativeAccountApi,ImperativeAccountSql,ImperativeAccounts,ImperativeSettings,ImperativeTransactions,LoginDecision,PasswordHasher,SignedIn,TotpVault}
+import ponygirls.auth.{AccountOrigin,AccountUser,AccountToken,AccountIssued,AccountJson,AccountCredential,AccountSession,AccountSessions,AccountFailure,AccountOutcome,AccountRejection,AttemptLimiter,CredentialGate,DeclaredDirectory,FailurePath,IdentityHistory,IndexingAccountTransactions,IndexingPreferenceSql,IndexingPreferences,IndexingService,ImperativeAccountApi,ImperativeAccountSql,ImperativeAccounts,ImperativeSettings,ImperativeTransactions,LoginAttempt,LoginDecision,PasswordHasher,SignedIn,TotpVault}
 
 /** Outcome of a password login. A rejection of an imperative account is a value: the transaction that counted
   * the failed attempt commits before the caller answers or raises it. */
@@ -28,15 +28,17 @@ object ImperativeAccess {
   def load(config: Config): Option[ImperativeAccess] =
     config.accounts.filter(_.enabled).map(accounts => new ImperativeAccess(settings(config,accounts),DeclaredUsers.directory(DeclaredUsers.load(config))))
 }
-/** Imperative accounts (when enabled) and indexing administration share the credential admission. */
+/** Imperative accounts (when enabled) and indexing administration share the credential admission; every password sign-in,
+  * in both modes and on both routes, takes a slot of `limiter`'s per-client window and verifies in `gate` (fix 1). */
 final class AccountPlane private (val access: Option[ImperativeAccess],val declared: DeclaredDirectory,val limiter: AttemptLimiter,val gate: CredentialGate) {
   val api = new ImperativeAccountApi(limiter,gate)
 }
 object AccountPlane {
-  def resource(config: Config,access: Option[ImperativeAccess]): Resource[IO,AccountPlane] = for {
+  /** `clock`: the clock of Chronicle's wiring, which the window reads. */
+  def resource(config: Config,access: Option[ImperativeAccess],clock: java.time.Clock): Resource[IO,AccountPlane] = for {
     declared <- Resource.eval(IO.blocking(access.fold(DeclaredUsers.directory(DeclaredUsers.load(config)))(_.declared)))
     gate <- CredentialGate.resource
-  } yield new AccountPlane(access,declared,new AttemptLimiter(AttemptLimiter.Capacity,AttemptLimiter.RequestsPerAddress,java.time.Clock.systemUTC()),gate)
+  } yield new AccountPlane(access,declared,new AttemptLimiter(AttemptLimiter.Capacity,AttemptLimiter.RequestsPerAddress,clock),gate)
 }
 object DeclaredUsers {
   /** The configured users with the password hashes of their hash files. */
@@ -115,9 +117,10 @@ private object AccountStore {
   * token that executed it first (None: a browser session). */
 final case class Receipted(result: Result,replayed: Boolean,actor: Option[UUID])
 
-/** `jobs`: the budget of job operations by tokens (JobOperations). */
-final class Auth(db: Database, config: Config, val jobs: JobBudget) {
-  def this(db: Database,config: Config) = this(db,config,new JobBudget(JobLimits.production,java.time.Clock.systemUTC()))
+/** `jobs`: the budget of job operations by tokens (JobOperations). `clock`: the clock of Chronicle's wiring, which the
+  * imperative core's second-factor and lock checks and the account plane's sign-in window read. */
+final class Auth(db: Database, config: Config, val jobs: JobBudget, val clock: java.time.Clock) {
+  def this(db: Database,config: Config) = this(db,config,new JobBudget(JobLimits.production,java.time.Clock.systemUTC()),java.time.Clock.systemUTC())
   private val allScopes = List(Scope.Ingest,Scope.Read,Scope.Raw)
   /** Present exactly while the master switch is on. */
   val accounts: Option[ImperativeAccess] = ImperativeAccess.load(config)
@@ -130,16 +133,18 @@ final class Auth(db: Database, config: Config, val jobs: JobBudget) {
       case LoginDecision.Imperative(AccountOutcome.Rejected(reason,locked)) => LoginOutcome.Rejected(reason,locked)
     }
   /** The legacy request cannot carry a TOTP code, so an account that requires one is refused. `previous` is the
-    * presented session, which an imperative login replaces. */
-  def legacyLogin(r: LoginRequest,previous: Option[String]): LoginOutcome[(LoginResponse,String)] = db.transaction { c =>
-    decide(c,r.login,r.password,previous)(login(c,r)) { signedIn =>
-      (LoginResponse(UserInfo(signedIn.user.id,signedIn.user.login.getOrElse(signedIn.user.id),allScopes),Wire.versions),signedIn.session.secret)
+    * presented session, which an imperative login replaces. `attempt` is used first. */
+  def legacyLogin(attempt: LoginAttempt,r: LoginRequest,previous: Option[String]): LoginOutcome[(LoginResponse,String)] = {
+    attempt.use()
+    db.transaction { c =>
+      decide(c,r.login,r.password,previous)(login(c,r)) { signedIn =>
+        (LoginResponse(UserInfo(signedIn.user.id,signedIn.user.login.getOrElse(signedIn.user.id),allScopes),Wire.versions),signedIn.session.secret)
+      }
+    } match {
+      case LoginOutcome.Rejected(AccountRejection.TotpRequired,_) => LoginOutcome.Rejected(AccountRejection.Unauthorized,None)
+      case outcome => outcome
     }
-  } match {
-    case LoginOutcome.Rejected(AccountRejection.TotpRequired,_) => LoginOutcome.Rejected(AccountRejection.Unauthorized,None)
-    case outcome => outcome
   }
-  def login(r: LoginRequest): (LoginResponse,String) = Auth.established(legacyLogin(r,None))
   private def login(c: Connection,r: LoginRequest): (LoginResponse,String) = {
     Check.text(r.login,128); Check.text(r.password,1024)
     // An account that has been active imperatively is authenticated by the imperative core only (password counters, TOTP).
@@ -155,14 +160,20 @@ final class Auth(db: Database, config: Config, val jobs: JobBudget) {
     val (response,secret)=login(c,LoginRequest(loginName,password))
     (accountUser(c,Identity(response.user,true,Wire.hash(secret))),secret)
   }
-  /** Configured logins only: the fallback of the shared dispatcher, which decides every other login itself. */
-  def configuredAccountLogin(loginName: String,password: String): (AccountUser,String) = db.transaction(c => configuredAccountLogin(c,loginName,password))
-  def accountLogin(loginName: String,password: String): (AccountUser,String) = Auth.established(db.transaction { c =>
-    decide(c,loginName,password,None)(configuredAccountLogin(c,loginName,password))(signedIn => (signedIn.user,signedIn.session.secret))
-  })
+  /** Configured logins only: the fallback of the shared dispatcher, which decides every other login itself. `dispatched` is
+    * the admission the dispatcher used before it fell back here (`ImperativeAccountApi.login`): required, so that no caller
+    * verifies outside the window; not used a second time. */
+  def configuredAccountLogin(dispatched: LoginAttempt,loginName: String,password: String): (AccountUser,String) = db.transaction(c => configuredAccountLogin(c,loginName,password))
+  /** `attempt` is used first. */
+  def accountLogin(attempt: LoginAttempt,loginName: String,password: String): (AccountUser,String) = {
+    attempt.use()
+    Auth.established(db.transaction { c =>
+      decide(c,loginName,password,None)(configuredAccountLogin(c,loginName,password))(signedIn => (signedIn.user,signedIn.session.secret))
+    })
+  }
   private def accountCore(c: Connection,settings: Option[ImperativeSettings],declared: DeclaredDirectory,pinBrowserSession: Boolean): ImperativeAccounts = {
     val store=new AccountStore(c,db.profiles.preferred.profile,pinBrowserSession)
-    ImperativeAccountSql.accounts(c,settings,declared,store,store,PasswordHasher.Pbkdf2,java.time.Clock.systemUTC())
+    ImperativeAccountSql.accounts(c,settings,declared,store,store,PasswordHasher.Pbkdf2,clock)
   }
   private def imperative(c: Connection,access: ImperativeAccess): ImperativeAccounts =
     accountCore(c,Some(access.settings),access.declared,pinBrowserSession=false)

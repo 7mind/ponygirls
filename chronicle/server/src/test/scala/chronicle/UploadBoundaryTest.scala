@@ -1,7 +1,7 @@
 package chronicle
 
 import cats.effect.{Deferred,IO}
-import cats.effect.std.{Queue,Semaphore}
+import cats.effect.std.Queue
 import cats.effect.unsafe.implicits.global
 import cats.syntax.all.*
 import chronicle.api.*
@@ -54,7 +54,7 @@ final class UploadBoundaryTest extends munit.FunSuite {
 
   test("a purge racing a part and a commit in flight waits for each in the writers' lock order, nothing deadlocks, and the source is gone") { database { (config,db,archive) =>
     val uploads=new Uploads(db,config,UploadPolicy.production)
-    val auth=new Auth(db,config); val owner=auth.browser(auth.login(LoginRequest("a","synthetic"))._2)
+    val auth=new Auth(db,config); val owner=auth.browser(Fixtures.signIn(auth,LoginRequest("a","synthetic"))._2)
     val pool=Executors.newFixedThreadPool(2)
     def purge(id: UUID) = pool.submit(new Callable[Result] { def call(): Result = auth.mutate(owner,ClientEnvelope(UUID.randomUUID(),Operation.Purge(id))) })
     /** Holds `table` while `writer` starts, then purge, and returns both outcomes once the table is released. */
@@ -333,12 +333,11 @@ final class UploadBoundaryTest extends munit.FunSuite {
     ChronicleInjector().produceGet[SnapshotAdmissionGraph](module).use { graph => for {
       token <- IO.blocking {
         graph.services.database.transaction(x => { Sql.exec(x,"TRUNCATE ch_tokens,ch_mutations CASCADE"); () })
-        val auth=new Auth(graph.services.database,config); val (_,cookie)=auth.login(LoginRequest("a","synthetic"))
+        val auth=new Auth(graph.services.database,config); val (_,cookie)=Fixtures.signIn(auth,LoginRequest("a","synthetic"))
         auth.mutate(auth.browser(cookie),ClientEnvelope(UUID.randomUUID(),Operation.MintToken("uploads",List(Scope.Ingest)))).asInstanceOf[Result.Token].result.secret.get
       }
       ws <- WebSocketBuilder2[IO]
-      gate <- Semaphore[IO](2)
-      _ <- f(graph.services.http.routes(ws,gate).orNotFound,graph,token)
+      _ <- graph.services.http.accountPlane.use(plane => f(graph.services.http.routes(ws,plane).orNotFound,graph,token))
     } yield () }.unsafeRunSync()
   }
   private def httpRequest(method: Method,path: String,token: String,body: String): Request[IO] =

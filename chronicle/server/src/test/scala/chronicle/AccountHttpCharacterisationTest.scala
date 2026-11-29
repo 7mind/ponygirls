@@ -1,7 +1,6 @@
 package chronicle
 
 import cats.effect.{IO,Resource}
-import cats.effect.std.Semaphore
 import cats.effect.unsafe.implicits.global
 import cats.syntax.all.*
 import com.comcast.ip4s.*
@@ -17,7 +16,7 @@ import ponygirls.auth.{AccountJson,IndexingPolicy,Secrets,Totp}
 import java.lang.reflect.{InvocationHandler,InvocationTargetException,Method as JavaMethod,Proxy}
 import java.nio.charset.StandardCharsets
 import java.sql.{Connection,Driver,DriverManager,DriverPropertyInfo,SQLException}
-import java.time.{Duration as JavaDuration,Instant}
+import java.time.Instant
 import java.util.{Properties,UUID}
 import java.util.concurrent.{CompletableFuture,CompletionStage,LinkedBlockingQueue,TimeUnit}
 import java.util.concurrent.ConcurrentLinkedQueue
@@ -35,11 +34,10 @@ import scala.concurrent.duration.*
   * The cases named "fix 3" pin the session cookie's name per mode (`__Host-chronicle` with `secureCookies`,
   * `chronicle_session` without) and that only that mode's name is read.
   *
-  * Real time, which the production code offers no seam to control today: Chronicle's account attempt window
-  * (`AccountPlane.resource` builds its `AttemptLimiter` on `Clock.systemUTC()`) and its second-factor checks (`Auth`
-  * passes `Clock.systemUTC()` to the imperative core). The `429`'s `Retry-After` is therefore pinned between bounds derived
-  * from instants read around the requests, and TOTP codes are computed from the real clock: a sign-up's code for the
-  * current step (the core accepts the steps either side of its own), a wrong code as one matching no step within ten of it.
+  * The clock: since fix 1 part B, Chronicle's account attempt window and its second-factor and lock checks read the clock
+  * of its wiring (`Auth`'s `clock`, which `AccountPlane.resource` receives too); the fixture gives `Auth` a controlled one
+  * that moves only when a case moves it. The `429`'s `Retry-After` is pinned exactly, and TOTP codes are computed for the
+  * controlled clock's instant: a sign-up's code for its step, a wrong code as one matching no step within ten of it.
   */
 final class AccountHttpCharacterisationTest extends munit.FunSuite {
   override val munitTimeout=90.seconds
@@ -111,7 +109,15 @@ final class AccountHttpCharacterisationTest extends munit.FunSuite {
     def secret: String=cookie.drop(cookie.indexOf('=')+1)
   }
   private final case class Settings(accounts: Boolean,approval: Boolean,secure: Boolean)
-  private final case class Fixture(config: Config,services: RuntimeServices,recorder: Recorder,client: Client[IO],base: String) {
+  /** The clock `Auth` reads: it moves only when a case moves it. */
+  private final class TestClock(start: Instant) extends java.time.Clock {
+    @volatile private var now: Instant=start
+    def advance(seconds: Long): Unit = now=now.plusSeconds(seconds)
+    def getZone: java.time.ZoneId = java.time.ZoneOffset.UTC
+    override def withZone(zone: java.time.ZoneId): java.time.Clock = this
+    override def instant(): Instant = now
+  }
+  private final case class Fixture(config: Config,services: RuntimeServices,recorder: Recorder,client: Client[IO],base: String,clock: TestClock) {
     val authority: String=java.net.URI.create(config.allowedOrigin).getRawAuthority
     /** Exactly `headers` beside the entity's length: no other `Content-Type`. */
     def send(method: Method,path: String,body: String,headers: List[(String,String)]): IO[Reply] = {
@@ -125,7 +131,7 @@ final class AccountHttpCharacterisationTest extends munit.FunSuite {
     def post(path: String,cookie: Option[String],actor: Option[String],body: String): IO[Reply] =
       send(Method.POST,root+path,body,browser(cookie)++actor.map(id => "X-Account-Actor"->AccountJson.actor(id)))
     def login(name: String,password: String): IO[Reply]=post("/login",None,None,s"""{"login":"$name","password":"$password"}""")
-    def signup(name: String): IO[Reply] = IO(Totp.code(Totp.decodeSecret(totpSecret).get,Totp.stepAt(Instant.now()))).flatMap { code =>
+    def signup(name: String): IO[Reply] = IO(Totp.code(Totp.decodeSecret(totpSecret).get,Totp.stepAt(clock.instant()))).flatMap { code =>
       post("/signup",None,None,s"""{"username":"$name","email":"$name@example.test","password":"$imperativePassword","totpSecret":"$totpSecret","totpCode":"$code","requireTotp":false}""")
     }
     def recover(name: String,code: String): IO[Reply] =
@@ -176,13 +182,14 @@ final class AccountHttpCharacterisationTest extends munit.FunSuite {
       indexingPolicy=IndexingPolicy(false,true,false),users=base.users.map(user => user.copy(admin=user.id=="a")))
     recorder <- Resource.make(IO { val recorder=new Recorder; DriverManager.registerDriver(recorder); recorder })(recorder => IO(DriverManager.deregisterDriver(recorder)))
     recorded <- Resource.make(IO.blocking(Fixtures.database(config.copy(jdbcUrl=recorder.url(config.jdbcUrl)),IndexProfileCatalog.current(config))))(db => IO.blocking(db.close()))
+    clock=new TestClock(Instant.now().truncatedTo(java.time.temporal.ChronoUnit.SECONDS))
     runtimeClient <- EmberClientBuilder.default[IO].build
     services <- {
       val module=(_root_.chronicle.plugins.ChroniclePlugin: Module).overriddenBy(new ModuleDef {
         make[Config].fromValue(config)
         make[Client[IO]].fromValue(runtimeClient)
         make[logstage.IzLogger].fromValue(logger(recorder))
-        make[Auth].from { (jobs: JobBudget) => new Auth(recorded,config,jobs) }
+        make[Auth].from { (jobs: JobBudget) => new Auth(recorded,config,jobs,clock) }
       })
       ChronicleInjector().produceGet[RuntimeServices](module).toCats[IO]
     }
@@ -195,10 +202,9 @@ final class AccountHttpCharacterisationTest extends munit.FunSuite {
     _ <- Resource.make(IO.blocking(clearIndexing(services.database)))(_ => IO.blocking(clearIndexing(services.database)))
     _ <- if(accounts.isEmpty) Resource.unit[IO] else Resource.make(IO.blocking(clearImperative(services.database)))(_ => IO.blocking(clearImperative(services.database)))
     plane <- services.http.accountPlane
-    gate <- Resource.eval(Semaphore[IO](2))
-    server <- EmberServerBuilder.default[IO].withHost(Host.fromString("127.0.0.1").get).withPort(Port.fromInt(0).get).withHttpWebSocketApp(ws => services.http.routes(ws,gate,plane).orNotFound).build
+    server <- EmberServerBuilder.default[IO].withHost(Host.fromString("127.0.0.1").get).withPort(Port.fromInt(0).get).withHttpWebSocketApp(ws => services.http.routes(ws,plane).orNotFound).build
     client <- EmberClientBuilder.default[IO].build
-  } yield Fixture(config,services,recorder,client,s"http://127.0.0.1:${server.address.getPort}")
+  } yield Fixture(config,services,recorder,client,s"http://127.0.0.1:${server.address.getPort}",clock)
 
   // ---- expectations, literally ----
   private def failureBody(code: String): String = s"""{"error":{"code":"$code","message":"${code.replace('-',' ')}"}}"""
@@ -241,10 +247,10 @@ final class AccountHttpCharacterisationTest extends munit.FunSuite {
     assert(found.map(_._1)==expected.map(text => Recorded.Logged(Log.Level.Info,text,List("fields"))),s"$what: the security lines differ in text, level, argument, order or number")
     found.map(_._2)
   }
-  /** A six-digit code that matches no TOTP step within ten of now for `secret`. */
-  private def wrongCode(secret: String): String = {
+  /** A six-digit code that matches no TOTP step within ten of `at`'s for `secret`. */
+  private def wrongCode(secret: String,at: Instant): String = {
     val key=Totp.decodeSecret(secret).get
-    val now=Totp.stepAt(Instant.now())
+    val now=Totp.stepAt(at)
     val near=(now-10 to now+10).map(Totp.code(key,_)).toSet
     Iterator.from(0).map(n => f"$n%06d").find(code => !near(code)).get
   }
@@ -274,7 +280,6 @@ final class AccountHttpCharacterisationTest extends munit.FunSuite {
       assert(end.exists((committed,at) => committed && at<line),s"$what: a write's transaction did not commit before the line")
     }
   }
-  private def ceilingSeconds(wait: JavaDuration): Long = math.max(1L,wait.getSeconds+(if(wait.getNano>0) 1L else 0L))
 
   List(false,true).foreach { secure =>
     test(s"a session the dispatcher sets: exact Set-Cookie, status, body and headers of a declared sign-in, an imperative sign-up and sign-in (secureCookies=$secure)") {
@@ -335,28 +340,20 @@ final class AccountHttpCharacterisationTest extends munit.FunSuite {
         _ <- authenticates(f,signedUp.cookie,imperativeProfile(name),"the sign-up")
         // The dispatcher's 503: the projection row disabled, the imperative core signs in, Chronicle's store cannot insert the session.
         _ <- IO.blocking(f.services.database.transaction(c => Sql.exec(c,"UPDATE ch_users SET enabled=false WHERE id=?",name)))
-        started <- IO(Instant.now())
         refused <- f.login(name,imperativePassword)
-        first <- IO(Instant.now())
         _ <- IO.blocking(f.services.database.transaction(c => Sql.exec(c,"UPDATE ch_users SET enabled=true WHERE id=?",name)))
-        // Nine more sign-ins from the same address fill its window of ten a minute (on the system clock); the eleventh is
-        // refused.
+        // Nine more sign-ins from the same address fill its window of ten a minute (on the wiring's clock, which then moves
+        // on 15 s); the eleventh is refused for the rest of the window.
         wrong <- List.fill(9)(f.login("a","wrong synthetic")).sequence
-        last <- IO(Instant.now())
+        _ <- IO(f.clock.advance(15))
         limited <- f.login("a","synthetic")
-        ended <- IO(Instant.now())
         database <- f.faulted(session,"08006")(f.observed(f.get("/profile",Some(signedUp.cookie))))
         failed <- f.faulted(session,"XX000")(f.observed(f.get("/profile",Some(signedUp.cookie))))
         indexing <- f.faulted(session,"XX000")(f.observed(f.get("/indexing",Some(signedUp.cookie))))
         _ <- IO {
           exactly(refused,503,unavailable,jsonHeaders(unavailable,"Retry-After"->"5"),"the dispatcher's 503")
           wrong.foreach(reply => exactly(reply,401,failureBody("unauthorized"),jsonHeaders(failureBody("unauthorized")),"a wrong password"))
-          val earliest=ceilingSeconds(JavaDuration.between(ended,started.plusSeconds(60)))
-          val latest=ceilingSeconds(JavaDuration.between(last,first.plusSeconds(60)))
-          val waits=limited.headers.collect { case ("Retry-After",value) => value }
-          val wait=waits match { case Vector(value) if value.matches("[1-9][0-9]{0,8}") => Some(value.toLong); case _ => None }
-          assert(wait.exists(seconds => seconds>=earliest && seconds<=latest),"the 429 carries one Retry-After within the rest of the window")
-          exactly(limited,429,failureBody("rate-limited"),jsonHeaders(failureBody("rate-limited"),"Retry-After"->waits.head),"the dispatcher's 429")
+          exactly(limited,429,failureBody("rate-limited"),jsonHeaders(failureBody("rate-limited"),"Retry-After"->"45"),"the dispatcher's 429")
           List(database,failed,indexing).foreach((reply,_) => exactly(reply,503,unavailable,jsonHeaders(unavailable,"Retry-After"->"5"),"a 503 outside the dispatcher"))
           assert(lines(database._2,"account request").map(line => (line.level,line.text))==Vector(Log.Level.Warn -> "account request refused: database unavailable"),
             "the database-unavailable line differs in text, level or number")
@@ -396,7 +393,7 @@ final class AccountHttpCharacterisationTest extends munit.FunSuite {
     fixture(Settings(accounts=true,approval=false,secure=false)).use { f => for {
       name <- IO(username())
       active <- f.observed(f.signup(name))
-      code <- IO(wrongCode(totpSecret))
+      code <- IO(wrongCode(totpSecret,f.clock.instant()))
       // A recovery with a wrong code counts on the account's recovery counter; the fifth locks recovery.
       counted <- List.fill(4)(f.observed(f.recover(name,code))).sequence
       locking <- f.observed(f.recover(name,code))

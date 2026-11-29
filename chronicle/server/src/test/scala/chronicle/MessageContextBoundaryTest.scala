@@ -77,7 +77,7 @@ class MessageContextBoundaryTest extends munit.FunSuite {
   }}
   test("GoodCommunication: fresh post-read authorization rejects logout after admission, without delivering already materialized context") { ReadSourceFixture.withFixture(_ => IO.pure(vector)) { f =>
     val original=Fixtures.snapshot(); val out=f.archive.ingest("a",original)
-    val auth=new Auth(f.db,f.config); val identity=auth.browser(auth.login(LoginRequest("a","synthetic"))._2)
+    val auth=new Auth(f.db,f.config); val identity=auth.browser(Fixtures.signIn(auth,LoginRequest("a","synthetic"))._2)
     val authorization=new PostgresRunAuthorization(f.db,auth); val stamp=authorization.capture(identity).unsafeRunSync()
     val access=new McpRunAccess { def fresh: IO[Identity]=authorization.verify(stamp) }
     val fired=new AtomicBoolean()

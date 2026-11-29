@@ -40,6 +40,14 @@ import ponygirls.runtime.{JdbcConnectionFactory, JdbcLimits}
 import java.sql.DriverManager
 import java.util.Properties
 object Fixtures {
+  private val signInClient = "192.0.2.250"
+  /** `verify` with an admission of a sign-in window of its own (fix 1: every password verification of a caller without a
+    * session takes one), outside HTTP; its failure is raised as it is. */
+  def admitted[A](verify: ponygirls.auth.LoginAttempt => A): A =
+    new ponygirls.auth.AttemptLimiter(1,1,java.time.Clock.systemUTC()).signIn(signInClient)(attempt => cats.effect.IO.blocking(verify(attempt)))(_ => true)
+      .unsafeRunSync()(using cats.effect.unsafe.implicits.global).fold(_ => throw new IllegalStateException("a sign-in window of its own refused its first attempt"),identity)
+  /** A sign-in as the legacy route makes it, with an admission of its own: the session of `request`, or its refusal raised. */
+  def signIn(auth: Auth,request: LoginRequest): (LoginResponse,String) = admitted(attempt => Auth.established(auth.legacyLogin(attempt,request,None)))
   def rebuild(db: Database,owner: String): OwnerReindexOutcome = {
     val service=new PostgresOwnerReindex(db); val plan=service.preview(owner)
     service(owner,UUID.randomUUID(),plan.targetProfile,plan.selectionHash,true)

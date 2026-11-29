@@ -27,7 +27,7 @@ final class DashboardOperationsTest extends munit.FunSuite {
       def query(owner: String,text: String): IO[List[Double]] = IO { calls.incrementAndGet(); throw new AssertionError("metadata operation invoked embedding") }
     }
     val app=new Application(archive,new PostgresSearch(db,archive,config),embedder,auth,db,new CollectorProgress(new PostgresCollectorProgressStore(db),Clock.systemUTC()),new PostgresArchiveIndex(db,archive,config),new PostgresActivity(db,Clock.systemUTC()),new PostgresExpressionHintIndex(db,archive,Clock.systemUTC()),ModelFixtures.usage(config))
-    val owner=auth.browser(auth.login(LoginRequest("a","synthetic"))._2)
+    val owner=auth.browser(Fixtures.signIn(auth,LoginRequest("a","synthetic"))._2)
     try f(Context(app,auth,archive,db,config,owner,calls)) finally db.close()
   }
   private def run(c: Context,identity: Identity,operation: Operation): Result =
@@ -56,7 +56,7 @@ final class DashboardOperationsTest extends munit.FunSuite {
     assertEquals(run(c,c.owner,Operation.GetPassages(source.sessionId,sourceView,0,40)),Result.Passages(unindexed))
     val missing=ContentView(1,Some(UUID.randomUUID()))
     assertEquals(intercept[DomainError](run(c,c.owner,Operation.GetPassages(source.sessionId,missing,0,40))).code,"not-found")
-    val other=c.auth.browser(c.auth.login(LoginRequest("b","synthetic"))._2)
+    val other=c.auth.browser(Fixtures.signIn(c.auth,LoginRequest("b","synthetic"))._2)
     assertEquals(intercept[DomainError](run(c,other,Operation.GetPassages(source.sessionId,tombstone,0,40))).code,"not-found")
     assertEquals(c.providerCalls.get(),0)
   }}

@@ -1,7 +1,6 @@
 package chronicle
 
 import cats.effect.IO
-import cats.effect.std.Semaphore
 import cats.effect.unsafe.implicits.global
 import distage.*
 import org.http4s.{Http as _,*}
@@ -45,9 +44,8 @@ class StaticHttpTest extends munit.FunSuite {
         })
         ChronicleInjector().produceGet[Http](module).use { http =>
           for {
-            gate <- Semaphore[IO](2)
             ws <- WebSocketBuilder2[IO]
-            _ <- f(http.routes(ws,gate).orNotFound,dir)
+            _ <- http.accountPlane.use(plane => f(http.routes(ws,plane).orNotFound,dir))
           } yield ()
         }
       }

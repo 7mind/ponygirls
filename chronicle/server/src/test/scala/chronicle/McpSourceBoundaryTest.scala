@@ -21,7 +21,7 @@ class McpSourceBoundaryTest extends munit.FunSuite {
   private def seed(f: ReadSourceFixture): IngestReceipt=f.publish(Fixtures.snapshot(),"archive synthetic","archive",Nil,Nil)
   private def payloads(f: ReadSourceFixture): List[SourceEvent.Payload]=f.probe.observations.collect { case value: SourceEvent.Payload => value }
   private def authority(f: ReadSourceFixture,user: String): (Auth,Identity,McpRunAccess) = {
-    val auth=new Auth(f.db,f.config); val identity=auth.browser(auth.login(LoginRequest(user,"synthetic"))._2)
+    val auth=new Auth(f.db,f.config); val identity=auth.browser(Fixtures.signIn(auth,LoginRequest(user,"synthetic"))._2)
     val authorization=new PostgresRunAuthorization(f.db,auth); val stamp=authorization.capture(identity).unsafeRunSync()
     (auth,identity,new McpRunAccess { def fresh: IO[Identity]=authorization.verify(stamp) })
   }

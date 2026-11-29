@@ -48,7 +48,7 @@ class ReindexCohortTest extends munit.FunSuite {
       Sql.exec(c,"UPDATE ch_owner_targets SET profile=? WHERE owner='a'",retired.preferred.profile)
       Sql.exec(c,"UPDATE ch_jobs SET profile=?,state='Failed'",retired.preferred.profile)
     }
-    val auth=new Auth(db,config); val owner=auth.browser(auth.login(LoginRequest("a","synthetic"))._2)
+    val auth=new Auth(db,config); val owner=auth.browser(Fixtures.signIn(auth,LoginRequest("a","synthetic"))._2)
     assertEquals(intercept[DomainError](auth.previewRetryFailed(owner)).code,"unavailable")
     assertEquals(db.transaction(c => Sql.one(c,"SELECT state FROM ch_jobs")(_.getString(1)).get),"Failed")
   }}
@@ -122,7 +122,7 @@ class ReindexCohortTest extends munit.FunSuite {
     archive.fail(member,"model-http")
     assertEquals(status(db,next),ReindexStatusResult(next,config.profile,1,0,1,0,0))
     assertEquals(status(db,id),ReindexStatusResult(id,config.profile,1,1,0,0,0))
-    val auth=new Auth(db,config); val owner=auth.browser(auth.login(LoginRequest("a","synthetic"))._2)
+    val auth=new Auth(db,config); val owner=auth.browser(Fixtures.signIn(auth,LoginRequest("a","synthetic"))._2)
     auth.mutate(owner,ClientEnvelope(UUID.randomUUID(),Operation.Purge(receipt.sessionId)))
     assertEquals(status(db,next).total,1L); assertEquals(status(db,next).superseded,1L)
     assertEquals(status(db,id).complete,1L)

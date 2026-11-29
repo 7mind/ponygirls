@@ -188,7 +188,7 @@ class ClaimOrderColumnsTest extends munit.FunSuite {
       assertEquals(state(db,receipt.jobId)._1,"Queued")
     }
     val auth=new Auth(db,config)
-    val (_,cookie)=auth.login(LoginRequest("a","synthetic")); val browser=auth.browser(cookie)
+    val (_,cookie)=Fixtures.signIn(auth,LoginRequest("a","synthetic")); val browser=auth.browser(cookie)
     val secret=Wire.secret()
     db.transaction(c => Sql.exec(c,"INSERT INTO ch_tokens(id,owner,hash,info,operate_jobs) VALUES(?,'a',?,?::jsonb,true)",UUID.randomUUID(),Wire.hash(secret),
       Wire.encode(TokenInfo.codecJson,TokenInfo(UUID.randomUUID(),"operator",List(Scope.Read),Instant.now().toString,false)).noSpaces))

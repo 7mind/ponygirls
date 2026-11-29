@@ -123,7 +123,7 @@ class McpTagSearchTest extends munit.FunSuite {
   test("Blackbox-GoodCommunication: logout during tag admission prevents disclosure of the already selected page") { fixture { f =>
     publish(f,List("private-tag"))
     val auth=new Auth(f.db,f.config)
-    val identity=auth.browser(auth.login(LoginRequest("a","synthetic"))._2)
+    val identity=auth.browser(Fixtures.signIn(auth,LoginRequest("a","synthetic"))._2)
     val authorization=new PostgresRunAuthorization(f.db,auth)
     val stamp=authorization.capture(identity).unsafeRunSync()
     val access=new McpRunAccess { def fresh: IO[Identity]=authorization.verify(stamp) }

@@ -348,7 +348,7 @@ class ArchiveProjectionTest extends munit.FunSuite {
       assertEquals(Sql.one(c,"SELECT count(*) FROM ch_search_chunks ch JOIN ch_sources s ON s.id=ch.session_id WHERE ch.generation<>s.published")(_.getInt(1)),Some(0))
     }
     assertEquals(archive.pageChunks("a",out.sessionId,0,100,Some(old)).total,2)
-    val auth=new Auth(db,config); val (_,cookie)=auth.login(LoginRequest("a","synthetic"))
+    val auth=new Auth(db,config); val (_,cookie)=Fixtures.signIn(auth,LoginRequest("a","synthetic"))
     auth.mutate(auth.browser(cookie),ClientEnvelope(UUID.randomUUID(),Operation.Purge(out.sessionId)))
     db.transaction(c => assertEquals(Sql.one(c,"SELECT count(*) FROM ch_search_chunks")(_.getInt(1)),Some(0)))
   }}

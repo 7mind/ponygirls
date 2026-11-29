@@ -1,7 +1,6 @@
 package chronicle
 import chronicle.api.*
 import cats.effect.IO
-import cats.effect.std.Semaphore
 import cats.effect.unsafe.implicits.global
 import org.http4s.{Message as _,*}
 import org.http4s.ember.server.EmberServerBuilder
@@ -23,8 +22,8 @@ class NulIngestionTest extends munit.FunSuite {
         IO.blocking {
           s.database.initialize()
           s.database.transaction(x => { Sql.exec(x,"TRUNCATE ch_sources,ch_revisions,ch_ingest_receipts,ch_jobs,ch_generations,ch_chunks CASCADE"); Sql.exec(x,"UPDATE ch_owner_targets SET profile=?,epoch=0",c.profile) })
-        } *> Semaphore[IO](2).flatMap { gate =>
-          EmberServerBuilder.default[IO].withHost(Host.fromString("127.0.0.1").get).withPort(Port.fromInt(0).get).withHttpWebSocketApp(ws => s.http.routes(ws,gate).orNotFound).build.use { server =>
+        } *> s.http.accountPlane.use { plane =>
+          EmberServerBuilder.default[IO].withHost(Host.fromString("127.0.0.1").get).withPort(Port.fromInt(0).get).withHttpWebSocketApp(ws => s.http.routes(ws,plane).orNotFound).build.use { server =>
             val base=Fixtures.snapshot()
             val text="\u0000alpha\u0000beta😀\u0000"
             val raw=io.circe.Json.obj("id"->io.circe.Json.fromString("u"),"text"->io.circe.Json.fromString(text)).noSpaces+"\n"
@@ -35,7 +34,7 @@ class NulIngestionTest extends munit.FunSuite {
             }
             for {
               token <- IO.blocking {
-                val auth=new Auth(s.database,c); val (_,cookie)=auth.login(LoginRequest("a","synthetic")); val owner=auth.browser(cookie)
+                val auth=new Auth(s.database,c); val (_,cookie)=Fixtures.signIn(auth,LoginRequest("a","synthetic")); val owner=auth.browser(cookie)
                 auth.mutate(owner,ClientEnvelope(UUID.randomUUID(),Operation.MintToken("nul-fixture",List(Scope.Ingest)))).asInstanceOf[Result.Token].result.secret.get
               }
               first <- post(request,token)

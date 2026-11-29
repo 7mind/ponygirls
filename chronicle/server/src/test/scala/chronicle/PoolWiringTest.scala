@@ -2,7 +2,6 @@ package chronicle
 
 import chronicle.api.*
 import cats.effect.IO
-import cats.effect.std.Semaphore
 import cats.effect.unsafe.implicits.global
 import cats.syntax.all.*
 import com.comcast.ip4s.{Host,Port}
@@ -220,7 +219,7 @@ final class PoolWiringTest extends munit.FunSuite {
       try {
         db.transaction(c => Sql.exec(c,"TRUNCATE ch_collector_progress,ch_tokens,ch_mutations CASCADE"))
         val auth=new Auth(db,config)
-        val (_,cookie)=auth.login(LoginRequest("a","synthetic")); val owner=auth.browser(cookie)
+        val (_,cookie)=Fixtures.signIn(auth,LoginRequest("a","synthetic")); val owner=auth.browser(cookie)
         def token(scope: Scope): String = auth.mutate(owner,ClientEnvelope(UUID.randomUUID(),Operation.MintToken(s"pool-$scope",List(scope)))).asInstanceOf[Result.Token].result.secret.get
         val (ingest,read)=(token(Scope.Ingest),token(Scope.Read))
         val module=(_root_.chronicle.plugins.ChroniclePlugin: Module).overriddenBy(new ModuleDef {
@@ -231,8 +230,8 @@ final class PoolWiringTest extends munit.FunSuite {
           make[Http.SocketLiveness].fromValue(Http.SocketLiveness(10.seconds,60.seconds,10.seconds,60.seconds))
         })
         ChronicleInjector().produceGet[RuntimeServices](module).use(services => (for {
-          gate <- cats.effect.Resource.eval(Semaphore[IO](2))
-          _ <- EmberServerBuilder.default[IO].withHost(Host.fromString("127.0.0.1").get).withPort(Port.fromInt(port).get).withHttpWebSocketApp(ws => services.http.routes(ws,gate).orNotFound).build
+          plane <- services.http.accountPlane
+          _ <- EmberServerBuilder.default[IO].withHost(Host.fromString("127.0.0.1").get).withPort(Port.fromInt(port).get).withHttpWebSocketApp(ws => services.http.routes(ws,plane).orNotFound).build
           client <- cats.effect.Resource.make(IO(JClient.newHttpClient()))(c => IO.blocking(c.close()))
         } yield client).use(client => IO.blocking {
           val base=s"http://127.0.0.1:$port"

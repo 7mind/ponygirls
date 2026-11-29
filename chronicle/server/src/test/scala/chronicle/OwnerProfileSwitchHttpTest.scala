@@ -1,7 +1,6 @@
 package chronicle
 
 import cats.effect.IO
-import cats.effect.std.Semaphore
 import cats.effect.unsafe.implicits.global
 import chronicle.api.*
 import distage.*
@@ -56,13 +55,12 @@ final class OwnerProfileSwitchHttpTest extends munit.FunSuite {
       })
       ChronicleInjector().produceGet[OwnerProfileSwitchGraph](module).use { graph => for {
         ws <- WebSocketBuilder2[IO]
-        gate <- Semaphore[IO](2)
-        _ <- IO.blocking {
+        _ <- graph.http.accountPlane.use(plane => IO.blocking {
           graph.db.initialize()
-          val a=graph.auth.login(LoginRequest("a","synthetic"))._2
-          val b=graph.auth.login(LoginRequest("b","synthetic"))._2
-          run(new Browser(graph.http.routes(ws,gate).orNotFound,qwen,a,b),graph,new PostgresArchive(old,mimo))
-        }
+          val a=Fixtures.signIn(graph.auth,LoginRequest("a","synthetic"))._2
+          val b=Fixtures.signIn(graph.auth,LoginRequest("b","synthetic"))._2
+          run(new Browser(graph.http.routes(ws,plane).orNotFound,qwen,a,b),graph,new PostgresArchive(old,mimo))
+        })
       } yield () }.unsafeRunSync()
     } finally old.close()
   }

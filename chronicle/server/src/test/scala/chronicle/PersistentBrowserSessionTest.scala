@@ -1,7 +1,6 @@
 package chronicle
 
 import cats.effect.{IO,Resource}
-import cats.effect.std.Semaphore
 import cats.effect.unsafe.implicits.global
 import cats.syntax.all.*
 import chronicle.api.*
@@ -42,8 +41,8 @@ class PersistentBrowserSessionTest extends munit.FunSuite {
       ChronicleInjector().produceGet[RuntimeServices](module).toCats[IO]
     }
     _ <- Resource.eval(IO.blocking { services.database.initialize(); services.database.transaction(c => Sql.exec(c,"DELETE FROM ch_sessions")) })
-    gate <- Resource.eval(Semaphore[IO](2))
-    server <- EmberServerBuilder.default[IO].withHost(Host.fromString("127.0.0.1").get).withPort(Port.fromInt(0).get).withHttpWebSocketApp(ws => services.http.routes(ws,gate).orNotFound).build
+    plane <- services.http.accountPlane
+    server <- EmberServerBuilder.default[IO].withHost(Host.fromString("127.0.0.1").get).withPort(Port.fromInt(0).get).withHttpWebSocketApp(ws => services.http.routes(ws,plane).orNotFound).build
     // The browser client must release pooled connections before the server's graceful shutdown.
     client <- EmberClientBuilder.default[IO].build
   } yield Fixture(config,services,client,s"http://127.0.0.1:${server.address.getPort}")
@@ -146,7 +145,7 @@ class PersistentBrowserSessionTest extends munit.FunSuite {
       logged <- f.login
       auth=new Auth(f.services.database,f.config)
       owner <- IO.blocking(auth.browser(logged.cookie.stripPrefix("chronicle_session=")))
-      other <- IO.blocking(auth.browser(auth.login(LoginRequest("b","synthetic"))._2))
+      other <- IO.blocking(auth.browser(Fixtures.signIn(auth,LoginRequest("b","synthetic"))._2))
       authorization=new PostgresRunAuthorization(f.services.database,auth)
       stamps <- List(owner,other).traverse(authorization.capture)
       refreshed <- f.browserPost("/api/session/refresh",logged.cookie)
@@ -198,7 +197,7 @@ class PersistentBrowserSessionTest extends munit.FunSuite {
     fixture(2592000,false).use { f => for {
       logged <- f.login
       auth=new Auth(f.services.database,f.config)
-      other <- IO.blocking(auth.browser(auth.login(LoginRequest("b","synthetic"))._2))
+      other <- IO.blocking(auth.browser(Fixtures.signIn(auth,LoginRequest("b","synthetic"))._2))
       authorization=new PostgresRunAuthorization(f.services.database,auth)
       _ <- IO.blocking(f.services.database.transaction(c => Sql.exec(c,"UPDATE ch_sessions SET expires=clock_timestamp()+interval '5 seconds' WHERE hash=?",Wire.hash(logged.cookie.stripPrefix("chronicle_session=")))))
       stamp <- authorization.capture(other)
