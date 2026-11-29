@@ -1,0 +1,100 @@
+package haystack.auth
+
+import cats.effect.IO
+import cats.syntax.all.*
+import com.comcast.ip4s.{IpAddress,Port,SocketAddress}
+import haystack.application.ItemService
+import haystack.http.{Http,LiveHub}
+import haystack.retrieval.{HaystackRetrieval,ProjectionPolicy}
+import haystack.storage.{ContractSuite,Migrations,PostgresItemRepository,TestSupport}
+import java.lang.reflect.{InvocationTargetException,Method as JavaMethod,Proxy}
+import java.sql.{Connection,Driver,DriverManager}
+import java.time.{Clock,Duration,Instant,ZoneId,ZoneOffset}
+import java.util.Properties
+import java.util.concurrent.atomic.AtomicInteger
+import org.http4s.{Header,Method,Request,Response,Uri}
+import org.http4s.server.websocket.WebSocketBuilder2
+import org.typelevel.ci.CIString
+import ponygirls.auth.PasswordHasher
+import ponygirls.retrieval.postgres.PostgresRetrieval
+import scala.jdk.CollectionConverters.*
+
+/** Communication through the production routes and an owned PostgreSQL: the per-client window of password sign-in
+  * attempts with accounts from the configuration only, on a controlled clock. A declared user's password is verified
+  * inside one transaction of the account tables, which a wrong password rolls back; a JDBC driver registered ahead of
+  * PostgreSQL's for the test counts those rollbacks, so they count the verifications that failed. */
+class LoginAttemptsHttpTest extends ContractSuite {
+  import AuthFixtures.*
+
+  private final class MovableClock(var now:Instant) extends Clock {
+    def getZone:ZoneId=ZoneOffset.UTC
+    override def withZone(zone:ZoneId):Clock=this
+    def instant():Instant=now
+    def advance(by:Duration):Unit=now=now.plus(by)
+  }
+  /** Counts `rollback()` on the connections it opens. */
+  private final class RollbackCounter extends Driver {
+    private val postgres=new org.postgresql.Driver
+    val rollbacks=new AtomicInteger
+    private def counted(connection:Connection):Connection=classOf[Connection].cast(Proxy.newProxyInstance(getClass.getClassLoader,
+      Array[Class[?]](classOf[Connection]),(_,method:JavaMethod,args:Array[AnyRef])=>{
+        if(method.getName=="rollback" && (args==null || args.isEmpty)) rollbacks.incrementAndGet()
+        try method.invoke(connection,(if(args==null)Array.empty[AnyRef] else args)*) catch { case failure:InvocationTargetException=>throw failure.getCause }
+      }))
+    def connect(url:String,info:Properties):Connection=Option(postgres.connect(url,info)).map(counted).orNull
+    def acceptsURL(url:String):Boolean=postgres.acceptsURL(url)
+    def getPropertyInfo(url:String,info:Properties):Array[java.sql.DriverPropertyInfo]=postgres.getPropertyInfo(url,info)
+    def getMajorVersion:Int=postgres.getMajorVersion
+    def getMinorVersion:Int=postgres.getMinorVersion
+    def jdbcCompliant:Boolean=postgres.jdbcCompliant
+    def getParentLogger:java.util.logging.Logger=postgres.getParentLogger
+  }
+  private def counting[A](body:RollbackCounter=>A):A={
+    val counter=new RollbackCounter
+    val registered=DriverManager.getDrivers.asScala.toVector.filter(_.isInstanceOf[org.postgresql.Driver])
+    registered.foreach(DriverManager.deregisterDriver)
+    DriverManager.registerDriver(counter)
+    registered.foreach(DriverManager.registerDriver)
+    try body(counter) finally DriverManager.deregisterDriver(counter)
+  }
+  /** The local reverse proxy: a loopback peer that names its client as the right-most `X-Forwarded-For` element. */
+  private val Proxied=Request.Connection(SocketAddress(IpAddress.fromString("127.0.0.1").get,Port.fromInt(8445).get),
+    SocketAddress(IpAddress.fromString("127.0.0.1").get,Port.fromInt(50000).get),secure=false)
+  private def signIn(client:String,password:String):Request[IO]=
+    Request[IO](Method.POST,Uri.unsafeFromString("/api/account/v1/login")).withEntity(s"""{"login":"alice","password":"$password"}""")
+      .putHeaders(Header.Raw(CIString("Host"),"ts.test:8445"),Header.Raw(CIString("Origin"),Secure),Header.Raw(CIString("Content-Type"),"application/json"),
+        Header.Raw(CIString("X-Forwarded-For"),s"203.0.113.250, $client")).withAttribute(Request.Keys.ConnectionInfo,Proxied)
+  private def retryAfter(response:Response[IO]):Option[String]=response.headers.get(CIString("Retry-After")).map(_.head.value)
+  private val WrongPassword="synthetic-wrong-password"
+
+  test("with accounts from the configuration only, a client's eleventh wrong password in a minute is 429 with Retry-After and verifies nothing; "+
+      "another client behind the same proxy is admitted, and the first again after the window") { directory { dir=>
+    val auth=Auth.load(passwordConfig(dir))
+    val clock=new MovableClock(Instant.parse("2026-11-27T12:00:00Z"))
+    counting { counter=>
+      run(TestSupport.emptyDatabase.use { db=>ImperativeRuntime.resource(clock,PasswordHasher.Pbkdf2).use { runtime=>for{
+        _<-Migrations.initialize(db,TestSupport.Activity)
+        accounts=new AccountService(db,()=>auth,runtime)
+        _<-accounts.install(auth)
+        hub<-LiveHub.create
+        retrieval=new HaystackRetrieval(db,ProjectionPolicy("attempts-test",true,Vector.empty,4096),new PostgresRetrieval("attempts-test",None),None,4)
+        http=new Http(()=>auth,new ItemService(new PostgresItemRepository(db),(_,_)=>IO.unit),hub,None,retrieval,accounts)
+        ws<-WebSocketBuilder2[IO]
+        send=(request:Request[IO])=>http.routes(ws).orNotFound(request).flatMap(response=>response.bodyText.compile.string.as(response))
+        before=counter.rollbacks.get
+        wrong<-(1 to 10).toVector.traverse(_=>send(signIn("198.51.100.7",WrongPassword)).map(_.status.code))
+        _=assertEquals(wrong.distinct,Vector(401))
+        _=clock.advance(Duration.ofSeconds(20))
+        refused<-send(signIn("198.51.100.7",WrongPassword))
+        _=assertEquals((refused.status.code,retryAfter(refused)),(429,Some("40")))
+        _=assertEquals(counter.rollbacks.get-before,10)
+        other<-send(signIn("198.51.100.8",AlicePassword))
+        _=assertEquals(other.status.code,200)
+        stillRefused<-send(signIn("198.51.100.7",AlicePassword))
+        _=assertEquals((stillRefused.status.code,retryAfter(stillRefused)),(429,Some("40")))
+        _=clock.advance(Duration.ofSeconds(40))
+        again<-send(signIn("198.51.100.7",AlicePassword))
+      }yield assertEquals(again.status.code,200)}})
+    }
+  }}
+}
