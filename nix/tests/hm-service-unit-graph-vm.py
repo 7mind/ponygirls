@@ -63,10 +63,14 @@ class Source:
 
 class HmLifecycle:
     PROVIDER = 'ponygirls-postgres.service'
-    APPS = ('chronicle.service', 'ivm-haystack.service', 'ivm-manure.service')
-    MIGRATIONS = ('chronicle-migrate.service', 'ivm-haystack-migrate.service', 'ivm-manure-migrate.service')
-    DATABASES = tuple('ponygirls-database-' + name + '.service' for name in ('chronicle', 'haystack', 'manure'))
+    APPS = ('chronicle.service', 'ivm-haystack.service', 'ivm-manure.service', 'ivm-blabber.service')
+    MIGRATIONS = ('chronicle-migrate.service', 'ivm-haystack-migrate.service', 'ivm-manure-migrate.service', 'ivm-blabber-migrate.service')
+    DATABASES = tuple('ponygirls-database-' + name + '.service' for name in ('chronicle', 'haystack', 'manure', 'blabber'))
     UNITS = (PROVIDER,) + DATABASES + MIGRATIONS + APPS
+    # The consumers other than Manure, the one the stopped and disabled cases take away.
+    BUT_MANURE = ('chronicle.service', 'ivm-haystack.service', 'ivm-blabber.service')
+    MANURE_CHAIN = ('ivm-manure.service', 'ivm-manure-migrate.service', 'ponygirls-database-manure.service')
+    BLABBER_CHAIN = ('ivm-blabber.service', 'ivm-blabber-migrate.service', 'ponygirls-database-blabber.service')
     PREFIX = 'runuser -u alice -- env XDG_RUNTIME_DIR=/run/user/1000 DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/1000/bus '
 
     def __init__(self, home: Guest, controller: Controller, source: Source,
@@ -180,7 +184,7 @@ class HmLifecycle:
         self.ctl('restart ivm-haystack.service')
         after = self.ready_all()
         self.probes_all()
-        self.stable(item['before'], after, (self.PROVIDER,) + self.DATABASES + self.MIGRATIONS + ('chronicle.service', 'ivm-manure.service'))
+        self.stable(item['before'], after, (self.PROVIDER,) + self.DATABASES + self.MIGRATIONS + ('chronicle.service', 'ivm-manure.service', 'ivm-blabber.service'))
         assert after['ivm-haystack.service']['MainPID'] != item['before']['ivm-haystack.service']['MainPID']
 
     def provider_restart(self, item: Case) -> None:
@@ -207,8 +211,8 @@ class HmLifecycle:
     def stopped(self, item: Case) -> None:
         self.ctl('stop ivm-manure.service')
         self.ctl('restart ' + self.PROVIDER)
-        after = self.ready_chains(self.APPS[:2], self.DATABASES)
-        self.probes(self.APPS[:2])
+        after = self.ready_chains(self.BUT_MANURE, self.DATABASES)
+        self.probes(self.BUT_MANURE)
         assert after['ivm-manure.service']['ActiveState'] == 'inactive'
 
     def manual(self, item: Case) -> None:
@@ -221,23 +225,24 @@ class HmLifecycle:
         self.ready_chains(self.APPS[:2], self.DATABASES[:2])
         self.probes(self.APPS[:2])
         after = self.snapshot()
-        assert all(after[u]['ActiveState'] == 'inactive' for u in (self.APPS[2], self.MIGRATIONS[2], self.DATABASES[2]))
+        assert all(after[u]['ActiveState'] == 'inactive' for u in self.MANURE_CHAIN + self.BLABBER_CHAIN)
 
     def disabled(self, item: Case) -> None:
         assert self.base is not None, 'switch requires successful bootstrap'
         self.home.succeed(self.base + '/specialisation/disabled-consumer/bin/switch-to-configuration test')
         self.home.wait_for_unit('home-manager-alice.service', timeout=120)
-        after = self.ready_chains(self.APPS[:2], self.DATABASES)
-        self.stable(item['before'], after, (self.PROVIDER,) + self.DATABASES + ('chronicle.service', 'ivm-haystack.service', 'chronicle-migrate.service', 'ivm-haystack-migrate.service'))
+        after = self.ready_chains(self.BUT_MANURE, self.DATABASES)
+        self.stable(item['before'], after, (self.PROVIDER,) + self.DATABASES + ('chronicle.service', 'ivm-haystack.service', 'ivm-blabber.service',
+                    'chronicle-migrate.service', 'ivm-haystack-migrate.service', 'ivm-blabber-migrate.service'))
         assert after['ivm-manure.service']['ActiveState'] == 'inactive'
         self.ctl('restart ' + self.PROVIDER)
-        after = self.ready_chains(self.APPS[:2], self.DATABASES)
-        self.probes(self.APPS[:2])
+        after = self.ready_chains(self.BUT_MANURE, self.DATABASES)
+        self.probes(self.BUT_MANURE)
         assert after['ivm-manure.service']['ActiveState'] == 'inactive' and after['ivm-manure-migrate.service']['ActiveState'] == 'inactive'
 
     def plans(self) -> Plans:
         return (
-            ('HM-boot-three-consumers-one-user-provider', self.boot),
+            ('HM-boot-four-consumers-one-user-provider', self.boot),
             ('HM-own-app-restart-isolates-provider-others', self.own_restart),
             ('HM-explicit-provider-restart-recovers-active-chain', self.provider_restart),
             ('HM-provider-crash-autorestart-fresh-role-reconnect', self.crash),

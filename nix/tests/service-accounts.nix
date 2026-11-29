@@ -134,6 +134,14 @@ let
   hmAccounts = extra: hm (lib.recursiveUpdate { smind.hm.services.agentic = lib.genAttrs services (_: { accounts = { enable = true; signup.enable = true; }; }); } extra);
   hmOn = hmAccounts { };
   hmRendered = config: name: if name == "haystack" then config.lib.ponygirls.agenticServices.haystackAuth.value else config.lib.ponygirls.agenticServices.manureConfig.value;
+  # Blabber is a child of the same stack with its own account rules (design 4.10): an operator without a token, an
+  # agent only with an agent token file, every member of the auth block rendered.
+  blabberDatabase = { jdbcUrl = "jdbc:postgresql://127.0.0.1:15434/blabber"; passwordFile = "/run/secrets/blabber-database"; readinessUnit = "ponygirls-database-blabber.service"; };
+  hmBlabber = settings: hm { smind.hm.services.agentic.blabber = lib.recursiveUpdate { enable = true; package = pkgs.hello; database = blabberDatabase; } settings; };
+  blabberAuth = config: config.lib.ponygirls.agenticServices.blabberConfig.value.auth;
+  blabberSetup = config: config.systemd.user.services.ivm-blabber-setup.Service.ExecStart.text;
+  hmBlabberExtra = hmBlabber { users = { inherit (users) alice password-only; }; agentTokenFile = "/run/secrets/blabber-agent"; };
+  hmBlabberOn = hmBlabber { accounts = { enable = true; signup.enable = true; }; };
   hmSetup = config: config.systemd.user.services.ivm-services-setup.Service.ExecStart.text;
   chronicleHm = settings: (lib.evalModules {
     specialArgs = { inherit pkgs; };
@@ -256,6 +264,33 @@ let
     hm-accounts-rules = rejects "enabled declarative admin" (hmAccounts { smind.hm.services.agentic.manure.operator.admin = false; })
       && rejects "never derived" (hm { smind.hm.services.agentic.haystack.accounts.enrollment.enable = true; })
       && rejects "admin = true" (hm { smind.hm.services.agentic.haystack.users.bot = { type = "agent"; admin = true; tokens.default.tokenHashFile = "/run/secrets/bot-sha256"; }; });
+    hm-blabber-positive = valid hmBlabberExtra && valid (hmBlabber { });
+    hm-blabber-extra-users = let values = (blabberAuth hmBlabberExtra).users;
+      in (user "alice" values).passwordHashFile == "/run/secrets/alice-pbkdf2" && (user "alice" values).tokens == [ { id = "configured"; hashFile = "/run/secrets/alice-api-sha256"; } ]
+        && (user "password-only" values).tokens == [ ] && (user "password-only" values).admin == false;
+    hm-blabber-operator-without-token = let operator = user "operator" (blabberAuth (hmBlabber { })).users;
+      in operator.tokens == [ ] && operator.login == "operator" && operator.admin
+        && operator.passwordHashFile == "/home/alice/.local/state/ivm-services/credentials/blabber-operator.pbkdf2";
+    hm-blabber-explicit-operator = (user "operator" (blabberAuth (hmBlabber { operator.passwordHashFile = "/run/secrets/common-operator-pbkdf2"; })).users).passwordHashFile == "/run/secrets/common-operator-pbkdf2"
+      && lib.hasInfix "--operator-password-hash-file /run/secrets/common-operator-pbkdf2" (blabberSetup (hmBlabber { operator.passwordHashFile = "/run/secrets/common-operator-pbkdf2"; }));
+    hm-blabber-agent-only-with-token = !(lib.any (u: u.id == "agent") (blabberAuth (hmBlabber { })).users)
+      && (user "agent" (blabberAuth hmBlabberExtra).users) == { id = "agent"; type = "agent"; displayName = "agent"; login = null; passwordHashFile = null; admin = false; enabled = true;
+        tokens = [ { id = "default"; hashFile = "/home/alice/.local/state/ivm-services/credentials/blabber-agent.sha256"; } ]; };
+    hm-blabber-reserved-ids = lib.all (id: !valid (hmBlabber { users.${id} = users.alice; })) [ "agent" "operator" ];
+    hm-blabber-account-rules = !valid (hmBlabber { users.alice = users.alice // { type = "agent"; }; })
+      && !valid (hmBlabber { users.alice = users.alice // { login = null; }; })
+      && !valid (hmBlabber { users.alice = users.alice // { enabled = false; login = "operator"; }; })
+      && !valid (hmBlabber { operator.passwordHashFile = "/nix/store/hash"; })
+      && !valid (hmBlabber { users.alice = users.alice // { tokens.configured.tokenHashFile = "/nix/store/digest"; }; });
+    hm-blabber-accounts-off = let accountsBlock = (blabberAuth (hmBlabber { })).accounts;
+      in accountsBlock.enabled == false && accountsBlock.keyFile == null && !(lib.hasInfix "--accounts-key" (blabberSetup (hmBlabber { })));
+    hm-blabber-accounts-provisioned-key = valid hmBlabberOn
+      && (blabberAuth hmBlabberOn).accounts.keyFile == "/home/alice/.local/state/ivm-services/credentials/blabber-accounts.key"
+      && lib.hasInfix "--accounts-key" (blabberSetup hmBlabberOn);
+    hm-blabber-accounts-rules = !valid (hmBlabber { operator.admin = false; accounts.enable = true; })
+      && !valid (hmBlabber { accounts.enrollment.enable = true; })
+      && !valid (hmBlabber { accounts = { enable = true; keyFile = "/nix/store/key"; }; });
+    hm-check-before-blabber-migrate = lib.hasInfix "check-config" (hmBlabber { }).systemd.user.services.ivm-blabber-migrate.Service.ExecStartPre;
     hm-chronicle-accounts-rules = valid chronicleHmOn
       && rejects "accounts.keyFile" (chronicleHmAccounts { accounts = { enabled = true; keyFile = "/nix/store/key"; }; })
       && rejects "never derived" (chronicleHm { accounts = { enabled = false; signup.enabled = true; }; })

@@ -1,0 +1,41 @@
+{
+  "listenHost": "127.0.0.1",
+  "listenPort": 47333,
+  "maxConnections": 1024,
+  "webRoot": null,
+  "database": {
+    "jdbcUrl": "jdbc:postgresql://127.0.0.1:5432/blabber",
+    "user": "blabber",
+    "passwordFile": "/var/lib/blabber/credentials/database-password",
+    "limits": {"maxConnections":12,"maxQueued":256,"queueTimeoutMs":5000,"connectTimeoutMs":5000,"statementTimeoutMs":30000,"lockTimeoutMs":5000,"idleTransactionTimeoutMs":30000,"socketTimeoutMs":40000}
+  },
+  "auth": {
+    "users": [
+      {"id":"operator","type":"human","displayName":"Operator","login":"operator","passwordHashFile":"/var/lib/blabber/credentials/operator.pbkdf2","admin":true,"enabled":true,"tokens":[]},
+      {"id":"ci","type":"agent","displayName":"CI service","login":null,"passwordHashFile":null,"admin":false,"enabled":true,"tokens":[{"id":"default","hashFile":"/var/lib/blabber/credentials/ci.sha256"}]}
+    ],
+    "reinstatedIds": [],
+    "cookieSecure": true,
+    "allowedHosts": ["chat.example", "localhost"],
+    "allowedOrigins": ["https://chat.example:8448"],
+    "insecureHttpOrigins": [],
+    "accounts": {"enabled": false, "keyFile": null, "signup": {"enabled": false, "requireApproval": true, "maxUsers": 100}, "enrollment": {"enabled": false, "ttlSeconds": 86400}, "issuer": null, "reservedUsernames": []}
+  },
+  "authReloadMs": 1000,
+  "limits": {
+    "bodyBytes": 8192,
+    "recipients": 16,
+    "participantsPerRoom": 64,
+    "postsPerMinute": 20,
+    "duplicateWindowMs": 60000,
+    "pullMaxWaitMs": 25000,
+    "pullMaxLimit": 50,
+    "historyMaxLimit": 100
+  },
+  "live": {"socketsPerAccount": 32, "socketsPerSession": 8, "frameBytes": 1024, "queuedFrames": 64, "queuedBytes": 65536},
+  "presenceWindowMs": 60000,
+  "retention": {"defaultDays": 30, "sweepIntervalMs": 3600000},
+  "administrators": {"othersDirect": false},
+  "indexing": {"defaultEnabled": true, "allowOptIn": false, "allowOptOut": false},
+  "retrieval": {"maxChunkBytes": 8192, "embedding": null, "maxConcurrent": 2, "maxQueued": 8, "batchSize": 4, "leaseSeconds": 120, "pollIntervalMs": 500}
+}

@@ -685,7 +685,7 @@ printf 'model = "test"\n' > "$RESHARE_HOME/.codex/config.toml"
 echo x > "$RESHARE_HOME/.codex/prompts/cq:plan.md"
 echo x > "$RESHARE_HOME/.pi/agent/settings.json"
 echo x > "$RESHARE_HOME/.pi/agent/APPEND_SYSTEM.md"
-PI_CONFIG_FIXTURES=(models.json keybindings.json subagents-policy.json historian-defaults.json historian-chronicle-defaults.json)
+PI_CONFIG_FIXTURES=(models.json keybindings.json subagents-policy.json historian-defaults.json historian-chronicle-defaults.json blabber.json)
 for asset in "${PI_CONFIG_FIXTURES[@]}"; do
   printf '{"fixture":"%s"}\n' "$asset" > "$RESHARE_HOME/.pi/agent/$asset"
 done
@@ -1148,7 +1148,7 @@ for asset in .claude/settings.json .claude/CLAUDE.md .claude/skills/review/SKILL
   .pi/agent/integration-agents/reviewer.md .pi/agent/prompts/plan.md \
   .pi/agent/skills/review/SKILL.md .pi/agent/extensions/plugin.js .pi/agent/mcp.json \
   .pi/agent/models.json .pi/agent/keybindings.json .pi/agent/subagents-policy.json \
-  .pi/agent/historian-defaults.json .pi/agent/historian-chronicle-defaults.json; do
+  .pi/agent/historian-defaults.json .pi/agent/historian-chronicle-defaults.json .pi/agent/blabber.json; do
   mkdir -p "$MANAGED_HOME/$(dirname "$asset")"
   printf 'managed:%s\n' "$asset" > "$MANAGED_HOME/$asset"
 done

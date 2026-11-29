@@ -1,0 +1,185 @@
+package blabber.support
+
+import blabber.application.*
+import blabber.domain.*
+import blabber.http.LiveCommits
+import blabber.retrieval.{MessageIndexer, ProjectionPolicy, SearchIndex}
+import blabber.storage.{ChatStore, MemoryChatStore, Migrations, PostgresChatStore, RoomSummary}
+import cats.effect.{IO, Ref, Resource}
+import cats.syntax.all.*
+import java.nio.file.Path
+import java.time.{Duration, Instant}
+import java.util.concurrent.atomic.AtomicLong
+import ponygirls.auth.IndexingPolicy
+import ponygirls.retrieval.{CandidatePolicy, EmbeddingClient, RetrievalMode}
+import ponygirls.retrieval.postgres.PostgresRetrieval
+import ponygirls.runtime.{JdbcConfig, JdbcDatabase, JdbcLimits, JdbcPoolSizing}
+import scala.concurrent.duration.*
+
+object Fixtures {
+  val Start: Instant = Instant.parse("2026-11-26T18:40:00Z")
+  /** Bearer callers: the agent sessions of four accounts. `RootToken` belongs to an administrator's account and is no
+    * administrator. */
+  val Alice: Caller = Caller("alice", AccountType.Human, "Alice", CredentialKind.Bearer, "laptop", accountAdministrator = false, CallerCheck.Admitted)
+  val Bob: Caller = Caller("bob", AccountType.Agent, "Bob", CredentialKind.Bearer, "t1", accountAdministrator = false, CallerCheck.Admitted)
+  val Carol: Caller = Caller("carol", AccountType.Agent, "Carol", CredentialKind.Bearer, "t1", accountAdministrator = false, CallerCheck.Admitted)
+  val RootToken: Caller = Caller("root", AccountType.Human, "Root", CredentialKind.Bearer, "t1", accountAdministrator = true, CallerCheck.Admitted)
+  /** Browser-session callers: the people of those accounts. `Root` is an administrator. */
+  val AlicePerson: Caller = Caller("alice", AccountType.Human, "Alice Liddell", CredentialKind.BrowserSession, "session-a", accountAdministrator = false, CallerCheck.Admitted)
+  val BobPerson: Caller = Caller("bob", AccountType.Human, "Bob", CredentialKind.BrowserSession, "session-b", accountAdministrator = false, CallerCheck.Admitted)
+  val CarolPerson: Caller = Caller("carol", AccountType.Human, "Carol", CredentialKind.BrowserSession, "session-c", accountAdministrator = false, CallerCheck.Admitted)
+  val Root: Caller = Caller("root", AccountType.Human, "Root", CredentialKind.BrowserSession, "session-r", accountAdministrator = true, CallerCheck.Admitted)
+  /** The values of `blabber/docs/config.example.json`; a test of one limit lowers that limit. */
+  val limits: Limits = Limits(8192, 16, 64, 20, 60.seconds, 25.seconds, 50, 100)
+  /** The values of `live` in `blabber/docs/config.example.json`. */
+  val live: LiveLimits = LiveLimits(socketsPerAccount = 32, socketsPerSession = 8, frameBytes = 1024, queuedFrames = 64, queuedBytes = 65536)
+  val PresenceWindow: FiniteDuration = 60.seconds
+  val RetentionDays = 30
+  val MainRoom = "deploy-sync"
+  /** `retrieval.maxChunkBytes` of `blabber/docs/config.example.json`. */
+  val Projection: ProjectionPolicy = ProjectionPolicy(8192)
+
+  /** The least a client reports: the harness and session id of the session key, nothing else. */
+  def agentOf(sessionKey: String): AgentInfo = {
+    val (harness, rest) = sessionKey.span(_ != ':')
+    AgentInfo("", "", harness, rest.drop(1), "", "")
+  }
+
+  private val counter = new AtomicLong
+  def requestId(): String = "request-" + counter.incrementAndGet()
+}
+
+/** What the service told its commit listener. */
+final case class Announced(room: String, head: Int)
+
+/** One service instance over a store, with the clock, signals, limiter, commit listener and moderation log a test
+  * inspects. Every announcement also reaches `commits`, the live hints' listener, which a test of the live socket
+  * hands to its hub. */
+final class World(val store: ObservedStore, val time: ManualTime, val signals: RoomSignals, val limiter: PostLimiter, val service: ChatService,
+  val search: SearchService, val commits: LiveCommits, announcements: Ref[IO, Vector[Announced]], moderation: Ref[IO, Vector[String]]) {
+  import Fixtures.*
+
+  def announced: IO[Vector[Announced]] = announcements.get
+  def moderated: IO[Vector[String]] = moderation.get
+
+  def attach(caller: Caller, session: String, nick: String, room: String = MainRoom, about: String = "", accept: Accept = Accept.Room,
+    topic: Option[String] = None, agent: Option[AgentInfo] = None): IO[Attached] =
+    service.attach(caller, Attach(room, session, agent.getOrElse(agentOf(session)), nick, about, accept, topic))
+  def post(caller: Caller, session: String, body: String, to: Vector[String] = Vector.empty, replyTo: Option[Int] = None,
+    requestId: String = Fixtures.requestId(), room: String = MainRoom): IO[Posted] =
+    service.post(caller, Post(room, session, to, body, replyTo, requestId))
+  def pull(caller: Caller, session: String, after: Int, limit: Int = limits.pullMaxLimit, waitMs: Int = 0, activity: Activity = Activity.Idle,
+    room: String = MainRoom): IO[Pulled] =
+    service.pull(caller, Pull(room, session, after, limit, waitMs, activity))
+  def read(caller: Caller, before: Option[Int] = None, after: Option[Int] = None, limit: Int = limits.historyMaxLimit, room: String = MainRoom,
+    othersDirect: Boolean = false): IO[HistoryResult] =
+    service.history(caller, History(room, before, after, limit, othersDirect))
+  def history(caller: Caller, before: Option[Int] = None, limit: Int = limits.historyMaxLimit, room: String = MainRoom): IO[Vector[Message]] =
+    read(caller, before = before, limit = limit, room = room).map(_.messages)
+  /** Everything stored in the room: what an administrator reads who asks for others' direct messages too. */
+  def all(room: String = MainRoom, limit: Int = limits.historyMaxLimit): IO[Vector[Message]] =
+    read(Root, limit = limit, room = room, othersDirect = true).map(_.messages)
+  def join(caller: Caller, room: String = MainRoom, about: String = "", topic: Option[String] = None): IO[Joined] = service.join(caller, Join(room, about, topic))
+  def say(caller: Caller, body: String, to: Vector[String] = Vector.empty, replyTo: Option[Int] = None, requestId: String = Fixtures.requestId(),
+    room: String = MainRoom): IO[Posted] =
+    service.say(caller, Say(room, to, body, replyTo, requestId))
+  def archive(caller: Caller, archived: Boolean, room: String = MainRoom): IO[Room] = service.archive(caller, ArchiveRoom(room, archived))
+  def entry(caller: Caller, room: String = MainRoom): IO[RoomSummary] =
+    service.rooms(caller).map(_.find(_.room.id == room).getOrElse(throw new AssertionError("no room entry " + room)))
+  def detachSession(caller: Caller, session: String, room: String = MainRoom): IO[Unit] = service.detach(caller, Detach(room, Some(session), None))
+  def detachHandle(caller: Caller, handle: String, room: String = MainRoom): IO[Unit] = service.detach(caller, Detach(room, None, Some(handle)))
+  def find(caller: Caller, query: String, mode: RetrievalMode = RetrievalMode.Lexical, room: Option[String] = None, direct: Option[Boolean] = None,
+    sender: Option[String] = None, includeArchived: Boolean = false, othersDirect: Boolean = false, offset: Int = 0,
+    limit: Int = SearchService.MaxLimit): IO[SearchPage] =
+    search.search(caller, Search(query, mode, room, direct, sender, includeArchived, othersDirect, offset, limit))
+  def participant(caller: Caller, handle: String, room: String = MainRoom): IO[ParticipantView] =
+    service.roster(caller, room).map(_.participants.find(_.participant.handle.text == handle).getOrElse(throw new AssertionError("no participant " + handle)))
+}
+object World {
+  /** Requests and retention through the same store. */
+  def create(store: ChatStore, limits: Limits): IO[World] = create(store, store, limits)
+  /** Retention through `background`, which the world does not observe. */
+  def create(store: ChatStore, background: ChatStore, limits: Limits): IO[World] = create(store, background, limits, PostLimiter.Capacity)
+  def create(store: ChatStore, background: ChatStore, limits: Limits, limiterCapacity: Int): IO[World] =
+    create(store, background, limits, limiterCapacity, othersDirectAllowed = true)
+  /** `othersDirectAllowed`: the service's setting for administrators' reading of others' direct messages. */
+  def create(store: ChatStore, background: ChatStore, limits: Limits, limiterCapacity: Int, othersDirectAllowed: Boolean): IO[World] =
+    create(store, background, limits, limiterCapacity, othersDirectAllowed, SearchSetup.lexical)
+  def create(store: ChatStore, background: ChatStore, limits: Limits, limiterCapacity: Int, othersDirectAllowed: Boolean, setup: SearchSetup): IO[World] =
+    create(store, background, limits, limiterCapacity, othersDirectAllowed, setup, Fixtures.Start)
+  /** `start`: the time of the service's clock at the start. */
+  def create(store: ChatStore, background: ChatStore, limits: Limits, limiterCapacity: Int, othersDirectAllowed: Boolean, setup: SearchSetup,
+    start: Instant): IO[World] = for {
+    observed <- ObservedStore.create(store)
+    time <- ManualTime.create(start)
+    signals <- RoomSignals.create
+    announcements <- Ref.of[IO, Vector[Announced]](Vector.empty)
+    moderation <- Ref.of[IO, Vector[String]](Vector.empty)
+    commits <- LiveCommits.create
+    limiter = new PostLimiter(limits.postsPerMinute, Duration.ofMillis(limits.duplicateWindow.toMillis), limiterCapacity)
+    listener = new CommitListener {
+      def committed(room: String, head: Int): IO[Unit] = announcements.update(_ :+ Announced(room, head)) *> commits.committed(room, head)
+    }
+    indexer = new MessageIndexer(setup.projection)
+    backgroundStore = if (background eq store) observed else background
+    service = new ChatService(observed, backgroundStore, signals, limiter, time, limits, Fixtures.PresenceWindow,
+      Fixtures.RetentionDays, othersDirectAllowed, listener, indexer, line => moderation.update(_ :+ line))
+    search = new SearchService(observed, backgroundStore, indexer, setup.projection, time, setup.queries, othersDirectAllowed, setup.candidatesPerLeg)
+  } yield new World(observed, time, signals, limiter, service, search, commits, announcements, moderation)
+}
+
+/** How a world searches: the client of the embedding endpoint (none: lexical search only, as a server without an
+  * endpoint), the index's ranking window and the projection. Whose messages are found is the store's index's policy. */
+final case class SearchSetup(queries: Option[EmbeddingClient], candidatesPerLeg: Int, projection: ProjectionPolicy)
+object SearchSetup {
+  /** The example configuration: no endpoint. */
+  val lexical: SearchSetup = SearchSetup(None, CandidatePolicy.candidatesPerLeg, Fixtures.Projection)
+}
+
+/** One store per test. The contract runs against each adapter. */
+trait StoreAdapter {
+  def label: String
+  /** A store whose index follows `indexing` with no account's preference set: every account's messages found when its
+    * default is on, none when it is off. */
+  def store(indexing: IndexingPolicy): Resource[IO, ChatStore]
+  /** The example configuration's policy: every account's messages found. */
+  def store: Resource[IO, ChatStore] = store(IndexingPolicy.defaults)
+}
+object MemoryAdapter extends StoreAdapter {
+  val label = "memory"
+  def store(indexing: IndexingPolicy): Resource[IO, ChatStore] = Resource.eval(IO(new MemoryChatStore(_ => indexing.defaultEnabled)))
+}
+/** The production adapter on an owned synthetic database. Without the environment of `blabber/scripts/test-postgres.sh`
+  * its cases fail: they never skip. */
+object PostgresAdapter extends StoreAdapter {
+  val label = "postgres"
+  private def required(name: String): String =
+    sys.env.getOrElse(name, throw new IllegalStateException(s"$name required: run blabber/scripts/test-postgres.sh (the PostgreSQL leg is mandatory)"))
+  def config: JdbcConfig = JdbcConfig(required("BLABBER_TEST_JDBC"), required("BLABBER_TEST_DB_USER"), Path.of(required("BLABBER_TEST_DB_PASSWORD_FILE")),
+    JdbcLimits(16, 64, 10.seconds, 5.seconds, 15.seconds, 10.seconds, 15.seconds, 20.seconds))
+  /** The search index without an embedding profile: the server without an endpoint, under the example's policy. */
+  val index: PostgresRetrieval = SearchIndex.create(Fixtures.Projection, None, IndexingPolicy.defaults)
+  def chatStore(database: JdbcDatabase): ChatStore = new PostgresChatStore(database, index)
+  /** A migrated, empty database: Blabber's tables and the retrieval library's, which hold no row (and no profile). */
+  def database(config: JdbcConfig): Resource[IO, JdbcDatabase] = database(config, JdbcPoolSizing.compatible(config.limits))
+  def database(config: JdbcConfig, sizing: JdbcPoolSizing): Resource[IO, JdbcDatabase] = JdbcDatabase.resource(config, sizing).evalTap(Migrations.initialize)
+    .evalTap(SearchIndex.initialize(_, index)).evalTap(_.transaction { connection =>
+      val statement = connection.createStatement()
+      try {
+        statement.execute("TRUNCATE message_recipients, messages, participants, rooms, declared_ids RESTART IDENTITY")
+        // The shared account tables: sessions, tokens, the declared directory, imperative accounts, the preferences.
+        statement.execute("""TRUNCATE ponygirls_imperative_users, ponygirls_imperative_enrollments, ponygirls_account_users, ponygirls_account_sessions,
+          ponygirls_account_tokens, ponygirls_indexing_preferences""")
+        // Every table of the library but its migration ledger, from the catalogue: a table a later migration adds too.
+        val tables = statement.executeQuery("""SELECT string_agg(quote_ident(c.relname), ',') FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace
+          WHERE n.nspname=current_schema() AND c.relkind='r' AND c.relname LIKE 'pony\_retrieval\_%' AND c.relname<>'pony_retrieval_migrations'""")
+        tables.next()
+        val names = tables.getString(1)
+        tables.close()
+        statement.execute("TRUNCATE " + names)
+      } finally statement.close()
+      ()
+    })
+  def store(indexing: IndexingPolicy): Resource[IO, ChatStore] =
+    database(config).map(new PostgresChatStore(_, SearchIndex.create(Fixtures.Projection, None, indexing)))
+}

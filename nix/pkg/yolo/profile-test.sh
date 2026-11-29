@@ -33,7 +33,7 @@ printf 'x\n' > "$FAKE_HOME/.codex/prompts/cq:plan.md"
 printf 'x\n' > "$FAKE_HOME/.pi/agent/APPEND_SYSTEM.md"
 printf 'x\n' > "$FAKE_HOME/.pi/agent/integration-agents/reviewer.md"
 printf 'x\n' > "$FAKE_HOME/.pi/agent/prompts/cq:plan.md"
-PI_CONFIG_FIXTURES=(models.json keybindings.json subagents-policy.json historian-defaults.json historian-chronicle-defaults.json)
+PI_CONFIG_FIXTURES=(models.json keybindings.json subagents-policy.json historian-defaults.json historian-chronicle-defaults.json blabber.json)
 for asset in "${PI_CONFIG_FIXTURES[@]}"; do
   printf '{"fixture":"%s"}\n' "$asset" > "$FAKE_HOME/.pi/agent/$asset"
 done
@@ -786,19 +786,27 @@ assert_eq "retired --work alias is an unknown flag" "2" "$STATUS"
 assert_contains "retired --work alias reports an unknown flag" "$OUT" "yolo: unknown flag '--work'"
 
 # Specified runtime credential modes: private literal transport and RO file mode.
-unset HAYSTACK_TOKEN HAYSTACK_TOKEN_FILE MANURE_TOKEN MANURE_TOKEN_FILE
+unset HAYSTACK_TOKEN HAYSTACK_TOKEN_FILE MANURE_TOKEN MANURE_TOKEN_FILE BLABBER_TOKEN BLABBER_TOKEN_FILE
 TOKEN="$(printf '%043d' 0 | tr 0 A)"
 TOKEN_FILE="$WORKDIR/runtime-token"
 printf '%s\n' "$TOKEN" > "$TOKEN_FILE"
-for KEY in HAYSTACK_TOKEN MANURE_TOKEN_FILE; do
+OVERRIDE_TOKEN="$(printf '%042d' 0 | tr 0 B)A"
+OVERRIDE_FILE="$WORKDIR/override-token"
+printf '%s\n' "$OVERRIDE_TOKEN" > "$OVERRIDE_FILE"
+for KEY in HAYSTACK_TOKEN MANURE_TOKEN_FILE BLABBER_TOKEN_FILE; do
+  export YOLO_VALIDATED_VARS="$KEY=$WORKDIR/missing-token"
+  OUT="$(run_yolo cmd true)"
+  assert_eq "$KEY missing fallback file fails before sandbox" "3" "$?"
+  assert_contains "$KEY missing fallback file is named" "$OUT" "runtime-token: ${KEY%_FILE}: token file not readable"
   export YOLO_VALIDATED_VARS="$KEY=$TOKEN_FILE"
   OUT="$(run_yolo cmd true)"
   assert_eq "$KEY fallback succeeds" "0" "$?"
   if [[ "$KEY" == *_FILE ]]; then
-    assert_contains "file fallback keeps the configured path" "$OUT" "MANURE_TOKEN_FILE=$TOKEN_FILE"
-    assert_contains "file fallback mounts the private copy read-only at the configured path" "$OUT" "/tokens/MANURE_TOKEN,$TOKEN_FILE"
-    assert_not_contains "file fallback binds no host path by name (--ro)" "$OUT" $'--ro\n'"$TOKEN_FILE"
-    assert_not_contains "file fallback binds no host path by name (as a source)" "$OUT" "$TOKEN_FILE,"
+    assert_contains "$KEY file fallback keeps the configured path" "$OUT" "$KEY=$TOKEN_FILE"
+    assert_contains "$KEY file fallback mounts the private copy read-only at the configured path" "$OUT" "/tokens/${KEY%_FILE},$TOKEN_FILE"
+    assert_not_contains "$KEY file fallback binds no host path by name (--ro)" "$OUT" $'--ro\n'"$TOKEN_FILE"
+    assert_not_contains "$KEY file fallback binds no host path by name (as a source)" "$OUT" "$TOKEN_FILE,"
+    assert_not_contains "$KEY file fallback composes no literal" "$OUT" "$TOKEN"
   else
     assert_contains "Haystack fallback normalizes token" "$OUT" "HAYSTACK_TOKEN=$TOKEN"
   fi
@@ -814,8 +822,19 @@ for KEY in HAYSTACK_TOKEN MANURE_TOKEN_FILE; do
   assert_eq "$KEY conflicting sources fail before sandbox" "3" "$?"
   assert_not_contains "$KEY failure reveals no token" "$OUT" "$TOKEN"
   unset "$BASE"
+  export "${BASE}_FILE=$OVERRIDE_FILE"
   OUT="$(run_yolo cmd true)"
   assert_eq "$KEY runtime file override succeeds" "0" "$?"
+  if [[ "$KEY" == *_FILE ]]; then
+    assert_contains "$KEY runtime file override is assigned" "$OUT" "$KEY=$OVERRIDE_FILE"
+    assert_contains "$KEY runtime file override mounts its private copy at the override path" "$OUT" "/tokens/$BASE,$OVERRIDE_FILE"
+    assert_not_contains "$KEY runtime file override binds no host path by name (--ro)" "$OUT" $'--ro\n'"$OVERRIDE_FILE"
+    assert_not_contains "$KEY runtime file override binds no host path by name (as a source)" "$OUT" "$OVERRIDE_FILE,"
+  else
+    assert_contains "$KEY runtime file override is composed" "$OUT" "$BASE=$OVERRIDE_TOKEN"
+    assert_not_contains "$KEY runtime file override drops the fallback token" "$OUT" "$TOKEN"
+  fi
+  assert_not_contains "$KEY runtime file override leaves the fallback file out" "$OUT" "$TOKEN_FILE"
   unset "${BASE}_FILE"
 done
 # Rejected paths after an earlier literal must not leave composed credentials.

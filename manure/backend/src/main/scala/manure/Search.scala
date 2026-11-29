@@ -5,7 +5,7 @@ import cats.syntax.all.*
 import java.sql.Connection
 import ponygirls.auth.IndexingService
 import ponygirls.retrieval.*
-import ponygirls.retrieval.postgres.{PostgresRetrieval,IndexingWorker,QueryVector,RetrievalTransactions}
+import ponygirls.retrieval.postgres.{PostgresRetrieval,IndexingWorker,QueryVector,RetrievalTransactions,SemanticScan}
 import manure.{api => wire}
 import io.circe.Json
 
@@ -23,7 +23,7 @@ object SearchProjection:
   // Eligibility does not change the deployed embedding profile or index format.
   private[manure] def retrieval(config: Config): PostgresRetrieval =
     new PostgresRetrieval("manure",config.embedding.map(e => RetrievalProfile(e.endpoint.space,"manure-metadata-paths-v1")),
-      IndexingService.Manure,config.indexingPolicy)
+      IndexingService.Manure,config.indexingPolicy,SemanticScan.Adaptive(CandidatePolicy.exactScanChunks))
 
 /** Management-only, explicitly metadata+manifest paths. No binary extraction,
   * dereferencing, HTML execution, passwords, token/grant/hash or secret fields.
@@ -106,7 +106,7 @@ final class Search(database: JdbcTransactions, root: manure.storage.RootLease, c
   }.flatMap { (mode,filters) =>
     QueryVector(embedding,mode,q.query).flatMap { values => database.transaction { c => root.run {
       Require(auth.live(new PostgresAuthTxn(c),identity), "unauthorized")
-      val query = RetrievalQuery(ManagementSearchPrincipal.all.value,q.query,mode,filters,false,0,q.limit,EpochSeconds.fromDouble(clock.now))
+      val query = RetrievalQuery(Principals.one(ManagementSearchPrincipal.all.value),q.query,mode,filters,false,0,q.limit,EpochSeconds.fromDouble(clock.now))
       val page = engine.search(c,query,values)
       val hits = page.hits.flatMap { hit =>
         // Reauthorize the exact head/publication before returning its pinned metadata.

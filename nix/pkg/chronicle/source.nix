@@ -28,6 +28,9 @@ let
   # Web assets the JVM HTTP suites serve from MANURE_SOURCE_ROOT.
   # The shared in-memory imperative-account store, reused by Manure's test dummy (sbt test->test dependency).
   manureSharedTestFixtures = [ "shared/service-auth/src/test/scala/ponygirls/auth/MemoryImperativeUsers.scala" ];
+  # The shared in-memory account store, which Blabber's HTTP suites run the account layer on (sbt test->test dependency).
+  blabberSharedTestFixtures = [ "shared/service-auth/src/test/scala/ponygirls/auth/MemoryImperativeUsers.scala"
+    "shared/service-auth/src/test/scala/ponygirls/auth/MemoryAccountStorage.scala" ];
   manureServedAssets = [ "manure/web/dashboard/index.html" "manure/web/dashboard/favicon.svg" "manure/web/dashboard/current"
     "manure/web/unlock" "manure/web/viewer/index.html" "manure/web/viewer/styles.css" ];
   runtime = common ++ shared ++ [ "chronicle/generated/scala" "chronicle/server/src/main" "chronicle/migrations" ];
@@ -84,6 +87,14 @@ in {
     # The runner, and the launcher and tool pins that test_current_target_harness.py reads.
     "manure/scripts/target-suite.py" "manure/scripts/run-owned-target.sh" "manure/scripts/acceptance-tools-x86_64-linux.json"
     "manure/pyproject.toml" "shared/account-web" "shared/ui-web" ]);
+  # ConfigSuite reads the example configuration; the runner takes its database from the owned fixture only.
+  blabberJvmTests = backendSource "blabber-jvm-tests-source" (common ++ shared ++ blabberSharedTestFixtures ++ [ "blabber/generated/scala"
+    "blabber/server/src" "blabber/migrations" "blabber/docs/config.example.json" "blabber/scripts/test-postgres.sh"
+    "scripts/junit-gate.py" ]);
+  # The native executable: the server's main sources, its generated contract code and the migrations it embeds.
+  blabberServer = backendSource "blabber-native-source" (common ++ shared ++ [ "blabber/generated/scala" "blabber/server/src/main" "blabber/migrations" ]);
+  # The native check's runner and its HTTP driver; the executable comes from the package.
+  blabberNativeTests = backendSource "blabber-native-tests-source" [ "blabber/server/tests-native" "blabber/scripts/test-native.sh" "scripts/junit-gate.py" ];
   manureJvmTests = backendSource "manure-jvm-tests-source" (common ++ shared ++ manureSharedTestFixtures ++ manureServedAssets ++ [
     "manure/generated/scala" "manure/backend/src" "manure/server/src" "manure/migration/schema.sql" "manure/models/fixtures"
     # LegacyFreeCheckSuite runs the retained post-deployment check.
@@ -110,6 +121,7 @@ in {
     "manure/generated/scala" "manure/backend/src" "manure/server/src" "manure/migrations"
     "manure/migration/schema.sql" "manure/server/native-image"
     "rites/generated/scala" "rites/server/src" "rites/migrations" "rites/models" "rites/config.example.json"
+    "blabber/generated/scala" "blabber/server/src" "blabber/migrations"
   ]);
   protocol = source "chronicle-protocol-source" [ "package.json" "generated/typescript" "models" "server/src/test/fixtures" "scripts/codec-fixtures.mjs" "web/package.json" "web/package-lock.json" ];
   # The dashboard typecheck covers the browser harness components (tsconfig

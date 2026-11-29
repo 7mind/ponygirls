@@ -2,13 +2,13 @@
 # Full verification (Tier F): builds the exact-input checks of `verify-<service>`; a cached check is the same proof.
 # Prints which member checks were built in this run and which were reused, and the counts.json of the built ones.
 set -euo pipefail
-usage='Usage: scripts/verify <chronicle|haystack|manure|all>'
+usage='Usage: scripts/verify <chronicle|haystack|manure|blabber|all>'
 if (( $# != 1 )); then echo "$usage" >&2; exit 2; fi
-case "$1" in chronicle | haystack | manure | all) service=$1 ;; *) echo "$usage" >&2; exit 2 ;; esac
+case "$1" in chronicle | haystack | manure | blabber | all) service=$1 ;; *) echo "$usage" >&2; exit 2 ;; esac
 cd "$(git rev-parse --show-toplevel)"
 # Flake builds see tracked files only: an untracked source file would silently be left out of the verified inputs.
 source_roots=(build.sbt deps.lock.json lockfile-config.json flake.nix flake.lock project nix scripts shared chronicle haystack manure
-  ontology rites)
+  blabber ontology rites)
 untracked=$(git status --porcelain --untracked-files=all -- "${source_roots[@]}" | sed -n 's/^?? //p')
 if [[ -n "$untracked" ]]; then
   printf 'Refusing to verify: untracked files under source roots are invisible to flake builds (git add or remove them):\n%s\n' \

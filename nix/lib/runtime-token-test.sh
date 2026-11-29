@@ -4,7 +4,7 @@ set -euo pipefail
 helper="${1:-$(dirname "$0")/runtime-token.sh}"
 work="$(mktemp -d)"
 trap 'rm -rf "$work"' EXIT
-unset HAYSTACK_TOKEN HAYSTACK_TOKEN_FILE MANURE_TOKEN MANURE_TOKEN_FILE
+unset HAYSTACK_TOKEN HAYSTACK_TOKEN_FILE MANURE_TOKEN MANURE_TOKEN_FILE BLABBER_TOKEN BLABBER_TOKEN_FILE
 token="$(printf '%043d' 0 | tr 0 A)"
 printf '%s' "$token" > "$work/raw"
 printf '%s\n' "$token" > "$work/lf"
@@ -68,7 +68,7 @@ exec_mode_check() {
 # path and keeps the expectations it had before descriptor reading existed.
 run_cases() {
 local platform="$1"
-for name in HAYSTACK_TOKEN MANURE_TOKEN; do
+for name in HAYSTACK_TOKEN MANURE_TOKEN BLABBER_TOKEN; do
   resolved=$(bash "$helper" "$name" "$work/raw")
   [[ "$resolved" == "$token" ]]
   resolved=$(env "$name=$token" bash "$helper" "$name" /missing)

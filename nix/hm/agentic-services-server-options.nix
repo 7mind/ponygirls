@@ -45,6 +45,15 @@ let
       inherit default;
       description = "Service package.";
     };
+  bounded =
+    min: max: default: description:
+    mkOption {
+      type = types.ints.between min max;
+      inherit default description;
+    };
+  accountsOption = service: accounts.accountsOptions { serviceName = serviceNames.${service}; host = cfg.host.hostname; } // {
+    keyFile = runtimePath "Absolute runtime accounts key file. Null provisions credentials/${service}-accounts.key once (32 random bytes, base64url, mode 0600) and retains it.";
+  };
   accountOptions = service: {
     operator = {
       login = str "operator" "Browser login for the preserved operator account. Password defaults to this service's existing operator token; no cross-service password unification is implied.";
@@ -52,31 +61,32 @@ let
       passwordHashFile = runtimePath "Explicit canonical human operator PBKDF2 hash file. Null derives credentials/${service}-operator.pbkdf2 idempotently from the existing ${service}-operator.token without rotating any token. Use the same explicit runtime hash file in each service when intentionally unifying passwords.";
       admin = mkOption { type = types.bool; default = true; description = "Whether the preserved operator account is an indexing administrator. Imperative account administration also requires accounts.enable."; };
     };
-    accounts = accounts.accountsOptions { serviceName = serviceNames.${service}; host = cfg.host.hostname; } // {
-      keyFile = runtimePath "Absolute runtime accounts key file. Null provisions credentials/${service}-accounts.key once (32 random bytes, base64url, mode 0600) and retains it.";
-    };
-    users = mkOption {
-      type = types.attrsOf (types.submodule {
-        options = {
-          type = mkOption { type = types.enum [ "human" "agent" ]; description = "Identity attribution; only humans may configure browser passwords."; };
-          displayName = str "" "Display name (empty uses the account ID).";
-          tokens = mkOption {
-            type = types.attrsOf (types.submodule {
-              options.tokenHashFile = mkOption {
-                type = types.str;
-                description = "Absolute runtime SHA-256 digest file for this immutable configured API token ID. Never a Nix path value, digest value or Nix-store file.";
-              };
-            });
-            default = { };
-            description = "Immutable configured API tokens; password-only humans may leave this empty.";
-          };
-        } // accounts.browserOptions;
-      });
-      default = { };
-      description = "Additional explicit declarative accounts. agent and operator are reserved for the preserved service credentials. No real-user identity mapping is inferred.";
-    };
+    accounts = accountsOption service;
+    users = usersOption "";
   };
-  serviceNames = { haystack = "Haystack"; manure = "Manure"; };
+  usersOption = idRule: mkOption {
+    type = types.attrsOf (types.submodule {
+      options = {
+        type = mkOption { type = types.enum [ "human" "agent" ]; description = "Identity attribution; only humans may configure browser passwords."; };
+        displayName = str "" "Display name (empty uses the account ID).";
+        tokens = mkOption {
+          type = types.attrsOf (types.submodule {
+            options.tokenHashFile = mkOption {
+              type = types.str;
+              description = "Absolute runtime SHA-256 digest file for this immutable configured API token ID. Never a Nix path value, digest value or Nix-store file.";
+            };
+          });
+          default = { };
+          description = "Immutable configured API tokens; password-only humans may leave this empty.";
+        };
+      } // accounts.browserOptions;
+    });
+    default = { };
+    description = "Additional explicit declarative accounts. agent and operator are reserved for the preserved service credentials. No real-user identity mapping is inferred.${idRule}";
+  };
+  serviceNames = { haystack = "Haystack"; manure = "Manure"; blabber = "Blabber"; };
+  # Blabber's declared ids are the owner part of every chat handle (blabber/README.md, "Configuration").
+  blabberIdPattern = "[a-z0-9][a-z0-9._-]{0,31}";
   backend = defaultPort: {
     listenAddress = str "127.0.0.1" "Loopback backend bind address; the proxy owns network exposure.";
     port = port defaultPort;
@@ -127,8 +137,9 @@ in
       haystack = 8445;
       manure = 8446;
       static = 8447;
+      blabber = 8448;
     };
-    urls = lib.genAttrs [ "searxng" "crawl4ai" "haystack" "manure" "static" ] (
+    urls = lib.genAttrs [ "searxng" "crawl4ai" "haystack" "manure" "static" "blabber" ] (
       name:
       str "${cfg.host.scheme}://${cfg.host.hostname}:${toString cfg.ports.${name}}" "Externally visible ${name} origin. May differ from the proxy listener when an external edge forwards requests."
     );
@@ -204,6 +215,84 @@ in
         default = cfg.host.scheme == "http";
         description = "Explicit private-network HTTP opt-in for Manure, including any legacy origins.";
       };
+    };
+    # Every member of Blabber's configuration that an operator sets (blabber/README.md, "Configuration"); the module
+    # derives the listener, the origin policy and the paths of the files setup provisions. Bounds are the server's.
+    blabber = backend 47333 // {
+      enable = mkOption {
+        type = types.bool;
+        default = false;
+        description = "Run native Blabber (chat between coding-agent sessions and people), its migrations and its proxy listener. Off by default, unlike Haystack and Manure: it needs a database of its own. Disabling leaves all persistent files untouched.";
+      };
+      package = package (pkgs.callPackage ../pkg/blabber/package.nix { squishLib = inputs.squish.lib; });
+      webRoot = mkOption {
+        type = types.nullOr (types.strMatching "/.*");
+        default = "${cfg.blabber.package}/share/blabber/web";
+        defaultText = lib.literalExpression ''"''${config.smind.hm.services.agentic.blabber.package}/share/blabber/web"'';
+        description = "The dashboard's files, which the server serves at every path outside /api/ (blabber/README.md, \"The web root\"): the packaged dashboard by default, an absolute path of a directory. Null: the server serves no page and the proxy answers 404 outside /api/.";
+      };
+      operator = {
+        login = str "operator" "Browser login of the operator account, a person (type human) without any token.";
+        enabled = mkOption { type = types.bool; default = true; description = "Whether the operator account may authenticate."; };
+        admin = mkOption { type = types.bool; default = true; description = "Whether the operator is an administrator: on a browser session it may archive rooms, list every room, read others' direct messages where othersDirect allows it, override indexing preferences and, with accounts.enable, administer imperative accounts."; };
+        passwordHashFile = runtimePath "Absolute runtime file of the operator's PBKDF2 password hash. Null: setup generates a random password of 64 hexadecimal characters once into credentials/blabber-operator.password, its hash into credentials/blabber-operator.pbkdf2, and keeps both. Never derived from a token.";
+      };
+      accounts = accountsOption "blabber";
+      users = usersOption " Ids match ${blabberIdPattern}: the id, never the login, is the owner part of every chat handle.";
+      agentTokenFile = runtimePath "Absolute runtime file of the 43-character token of the service account agent (type agent, no login, belongs to no person). Null: no such account. A changed token file is refused at setup, never rotated.";
+      reinstatedIds = mkOption {
+        type = types.listOf (types.strMatching blabberIdPattern);
+        default = [ ];
+        description = "Declared ids that return to the principal they named before, instead of being refused as ids of a removed account (blabber/README.md, \"Accounts\").";
+      };
+      database = import ../lib/service-database-options.nix {
+        inherit lib;
+        name = "blabber";
+        # A post wakes every waiting pull of its room and each reads once: the queue holds a full room's waiters.
+        limits = { maxQueued = 256; runtimeSizing = true; };
+      };
+      maxConnections = bounded 1 65536 1024 "The listener's connection limit. Every attached agent session holds one connection for its long poll and every open dashboard tab one for its live socket.";
+      authReloadMs = bounded 100 60000 1000 "How often the server reads its configuration file again for the auth block.";
+      othersDirect = mkOption {
+        type = types.bool;
+        default = true;
+        description = "Rendered as administrators.othersDirect: whether an administrator on a browser session may ask history and search for direct messages between other accounts (owner decision Q209: yes, only on request).";
+      };
+      indexing = indexingPolicy.options;
+      retrieval = {
+        maxChunkBytes = bounded 4 262144 8192 "Largest chunk of a message body in the search index; at least limits.bodyBytes makes every message one chunk. A change projects every message again at the next start.";
+        embedding = import ../lib/embedding-options.nix { inherit lib; };
+        maxConcurrent = bounded 1 32 2 "Requests running at once for each of the endpoint's two clients (queries, documents).";
+        maxQueued = bounded 0 1024 8 "Requests waiting for each of the endpoint's two clients.";
+        batchSize = bounded 1 1024 4 "Chunks per request of the embedding worker; at most embedding.maxBatch.";
+        leaseSeconds = bounded 3 86400 120 "The embedding worker's claim lease.";
+        pollIntervalMs = bounded 1 3600000 500 "The embedding worker's wait when idle or after a failure.";
+      };
+      limits = {
+        bodyBytes = bounded 1 1048576 8192 "Largest message body (UTF-8 bytes).";
+        recipients = bounded 1 256 16 "Most recipients of a direct message.";
+        participantsPerRoom = bounded 2 1024 64 "Most active participants, people and agent sessions alike, of one room.";
+        postsPerMinute = bounded 1 6000 20 "Posts per minute of one participant.";
+        duplicateWindowMs = bounded 1 3600000 60000 "Window in which one participant may not post the same body again.";
+        pullMaxWaitMs = bounded 0 50000 25000 "Longest wait of a pull; below the listener's 60 s idle timeout.";
+        pullMaxLimit = bounded 1 1000 50 "Most messages of one pull.";
+        historyMaxLimit = bounded 1 1000 100 "Most messages of one history page.";
+      };
+      live = {
+        socketsPerAccount = bounded 1 1024 32 "Live sockets open at once for one account; at least socketsPerSession.";
+        socketsPerSession = bounded 1 1024 8 "Live sockets open at once for one browser session.";
+        frameBytes = bounded 256 65536 1024 "Largest text frame from the browser.";
+        queuedFrames = bounded 1 1024 64 "Control frames waiting to be written to one socket.";
+        queuedBytes = bounded 1024 16777216 65536 "Bytes of the control frames waiting to be written to one socket.";
+      };
+      presenceWindowMs = bounded 1000 3600000 60000 "An agent session is online within this time of its attach or last pull.";
+      retention = {
+        defaultDays = bounded 1 3650 30 "Retention of rooms created from now on.";
+        sweepIntervalMs = bounded 1000 86400000 3600000 "Interval of the retention sweep.";
+      };
+      legacyHosts = strings "Additional allowed backend Host names (not additional proxy listeners).";
+      legacyOrigins = strings "Additional allowed backend origins (canonical scheme://host[:port]).";
+      insecureHttpOrigins = strings "Explicit trusted-private-network HTTP origin opt-ins; each must be an allowed origin.";
     };
     static = {
       enable = mkOption {

@@ -1,0 +1,11 @@
+{
+  "scheme" : 3,
+  "locks" : {
+    "blabber.api" : [
+      {
+        "version" : "0.2.0",
+        "sigId" : "fb647696d707189bbf95bea5222aaa1e4ae1e29e040ce50260a5716bad16fac6"
+      }
+    ]
+  }
+}

@@ -1,0 +1,241 @@
+package blabber
+
+import blabber.auth.AuthConfig
+import blabber.domain.{ConfigFault, Limits, LiveLimits}
+import blabber.application.SearchService
+import blabber.retrieval.{MessageProjection, ProjectionPolicy}
+import io.circe.{Decoder, HCursor, Json}
+import java.nio.file.{Files, LinkOption, Path, StandardOpenOption}
+import ponygirls.auth.{ImperativePolicy, IndexingPolicy}
+import ponygirls.auth.boundary.{DeclaredTokenConfig, DeclaredUserConfig, ImperativeAccountsConfig}
+import ponygirls.losslessjson.LosslessJson
+import ponygirls.retrieval.{EmbeddingCodec, EmbeddingEndpoint, RetrievalError}
+import ponygirls.runtime.{DatabaseWait, JdbcConfig, JdbcLimits, JdbcPoolSizing}
+import scala.concurrent.duration.*
+
+final case class RetentionConfig(defaultDays: Int, sweepInterval: FiniteDuration)
+/** `othersDirect`: whether an administrator on a browser session may ask to read direct messages between other
+  * accounts (`othersDirect` of a history request). */
+final case class AdministratorsConfig(othersDirect: Boolean)
+/** The search index and its embedding worker. `embedding`: the endpoint, or none (lexical search only, nothing leaves the
+  * machine). `maxConcurrent`, `maxQueued`: the endpoint client's admission; `batchSize`: chunks per request of the worker;
+  * `leaseSeconds`, `pollInterval`: the worker's claim lease and its wait when idle or after a failure. */
+final case class RetrievalConfig(policy: ProjectionPolicy, embedding: Option[EmbeddingEndpoint], maxConcurrent: Int, maxQueued: Int, batchSize: Int,
+  leaseSeconds: Int, pollInterval: FiniteDuration)
+final case class Config(
+  listenHost: String,
+  listenPort: Int,
+  maxConnections: Int,
+  /** The dashboard's files (design 7.1), or none: the server then serves no page. */
+  webRoot: Option[Path],
+  database: JdbcConfig,
+  databaseStartWait: FiniteDuration,
+  databasePool: JdbcPoolSizing,
+  auth: AuthConfig,
+  authReload: FiniteDuration,
+  limits: Limits,
+  live: LiveLimits,
+  presenceWindow: FiniteDuration,
+  retention: RetentionConfig,
+  administrators: AdministratorsConfig,
+  indexing: IndexingPolicy,
+  retrieval: RetrievalConfig
+)
+
+/** Every member is required and no other member is accepted; the only optional ones are those the shared database
+  * runtime defines (`database.limits.startWaitMs`, `requestConnections`, `backgroundConnections`). Credential files
+  * are named by absolute paths. A failure names the member, never a value. */
+object Config {
+  private val MaxConfigBytes = 1024 * 1024
+  /** A pull must end before Ember's idle timeout (60 s by default) closes its connection. */
+  val MaxPullWait: FiniteDuration = 50.seconds
+  /** The bounds of `live`. A frame bound leaves room for a ping naming a room; the queued bytes hold several of the
+    * largest frames the server queues (a pong echoes a nonce of at most 64 characters). */
+  val MaxLiveSockets = 1024
+  val MinLiveFrameBytes = 256
+  val MaxLiveFrameBytes = 65536
+  val MaxLiveQueuedFrames = 1024
+  val MinLiveQueuedBytes = 1024
+  val MaxLiveQueuedBytes = 16 * 1024 * 1024
+  /** The bounds of `retrieval`, those of the shared library's worker and of Haystack's configuration. */
+  val MaxEmbeddingConcurrent = 32
+  val MaxEmbeddingQueued = 1024
+  val MaxBatchSize = 1024
+  val MinLeaseSeconds = 3
+  val MaxLeaseSeconds = 86400
+  /** The bounds of `authReloadMs`, those of Haystack's configuration. */
+  val MinAuthReloadMs = 100
+  val MaxAuthReloadMs = 60000
+  /** The bounds of `auth.accounts.enrollment.ttlSeconds`, the shared imperative core's. */
+  private val MinEnrollmentTtlSeconds = ImperativePolicy.MinimumEnrollmentTtl.getSeconds.toInt
+  private val MaxEnrollmentTtlSeconds = ImperativePolicy.MaximumEnrollmentTtl.getSeconds.toInt
+
+  private def fail(member: String): Nothing = throw ConfigFault("invalid configuration: " + member)
+  /** One object of the configuration; `path` names it in failures. */
+  private final class Section(cursor: HCursor, path: String, required: Set[String], optional: Set[String]) {
+    private val keys = cursor.keys.fold(fail(path))(_.toSet)
+    (required -- keys).headOption.foreach(missing => fail(path + missing))
+    (keys -- required -- optional).headOption.foreach(_ => fail(path + "(unknown member)"))
+
+    private def get[A: Decoder](key: String): A = cursor.get[A](key).getOrElse(fail(path + key))
+    def string(key: String): String = get[String](key)
+    def boolean(key: String): Boolean = get[Boolean](key)
+    /** A member that is a string or null. */
+    def optionalString(key: String): Option[String] = get[Option[String]](key)
+    def strings(key: String): Vector[String] = get[Vector[String]](key)
+    /** Whether the member is null; a member that is neither null nor an object is refused by its name. */
+    def nullable(key: String): Boolean = cursor.downField(key).focus match {
+      case Some(value) if value.isNull => true
+      case Some(value) if value.isObject => false
+      case _ => fail(path + key)
+    }
+    def absolutePath(key: String): String = {
+      val value = string(key)
+      if (!value.startsWith("/")) fail(path + key)
+      value
+    }
+    /** An absolute path, or null. */
+    def optionalAbsolutePath(key: String): Option[String] = {
+      val value = optionalString(key)
+      if (value.exists(!_.startsWith("/"))) fail(path + key)
+      value
+    }
+    def int(key: String, min: Int, max: Int): Int = {
+      if (!cursor.downField(key).focus.exists(_.isNumber)) fail(path + key)
+      val value = get[Int](key)
+      if (value < min || value > max) fail(path + key)
+      value
+    }
+    def millis(key: String, min: Int, max: Int): FiniteDuration = int(key, min, max).millis
+    def optionalInt(key: String, min: Int, max: Int): Option[Int] = Option.when(keys(key))(int(key, min, max))
+    def section(key: String, required: Set[String], optional: Set[String]): Section =
+      new Section(cursor.downField(key).success.getOrElse(fail(path + key)), path + key + ".", required, optional)
+    def sections(key: String, required: Set[String]): Vector[Section] =
+      get[Vector[Json]](key).zipWithIndex.map((raw, index) => new Section(raw.hcursor, s"$path$key[$index].", required, Set.empty))
+  }
+
+  /** The sizes of the shared client's requests and answers, by bounded integer arithmetic (F9): the envelope and each
+    * prefix are serialised once, the variable text is counted, never built. */
+  object EmbeddingSizes {
+    /** JSON escapes a control character as six bytes, the most any byte of text takes. */
+    val EscapedByteBytes = 6L
+    /** The most UTF-8 bytes of one UTF-16 unit (three; a surrogate pair is four for two units). */
+    val Utf8BytesPerUnit = 3L
+    private def utf8(text: String): Long = text.getBytes(java.nio.charset.StandardCharsets.UTF_8).length.toLong
+    /** A JSON string's serialised bytes, quotes included. */
+    private def string(text: String): Long = utf8(Json.fromString(text).noSpaces)
+    /** A request of `inputs` inputs whose serialised strings take `inputBytes` in all. */
+    private def request(endpoint: EmbeddingEndpoint, inputs: Long, inputBytes: Long): Long =
+      utf8(EmbeddingCodec.payload(endpoint.model, Nil, endpoint.dimensions, endpoint.sendDimensions).noSpaces) + inputBytes + (inputs - 1).max(0L)
+    /** The largest document request: `batchSize` chunks of `maxChunkBytes` control characters, each after the prefix. */
+    def worstDocumentRequest(endpoint: EmbeddingEndpoint, maxChunkBytes: Int, batchSize: Int): Long =
+      request(endpoint, batchSize.toLong, batchSize.toLong * (string(endpoint.documentPrefix) + EscapedByteBytes * maxChunkBytes))
+    /** The largest query request: one query of `queryUnits` control characters after the prefix. */
+    def worstQueryRequest(endpoint: EmbeddingEndpoint, queryUnits: Int): Long =
+      request(endpoint, 1L, string(endpoint.queryPrefix) + EscapedByteBytes * queryUnits)
+    /** The UTF-8 bytes of the largest query input, prefix included. */
+    def worstQueryInput(endpoint: EmbeddingEndpoint, queryUnits: Int): Long = utf8(endpoint.queryPrefix) + Utf8BytesPerUnit * queryUnits
+    /** The smallest answer the shared client decodes for `inputs` inputs: `{"data":[...]}` of one object per input,
+      * `{"index":i,"embedding":[1,0,...]}` with the configured number of dimensions. */
+    def smallestAnswer(endpoint: EmbeddingEndpoint, inputs: Int): Long = {
+      val vector = 2L * endpoint.dimensions - 1
+      val items = (0 until inputs).iterator.map(i => utf8(s"""{"index":$i,"embedding":[]}""") + vector).sum
+      utf8("""{"data":[]}""") + items + (inputs - 1).max(0)
+    }
+  }
+
+  /** Read at start and again by every reload: the file after its symbolic links (an operator's managed link is followed
+    * at each read) must be a regular file, opened without following a link and read to a bound, so that a FIFO or a
+    * device put in its place is refused without being opened and cannot hold the reload. */
+  def load(path: Path): Config = {
+    val bytes = try {
+      val resolved = path.toAbsolutePath.toRealPath()
+      if (!Files.isRegularFile(resolved, LinkOption.NOFOLLOW_LINKS)) throw ConfigFault("configuration file is not a regular file")
+      val stream = Files.newInputStream(resolved, StandardOpenOption.READ, LinkOption.NOFOLLOW_LINKS)
+      try stream.readNBytes(MaxConfigBytes + 1) finally stream.close()
+    } catch { case _: java.io.IOException => throw ConfigFault("unreadable configuration file") }
+    if (bytes.length > MaxConfigBytes) throw ConfigFault("configuration file too large")
+    val json = LosslessJson.parseUtf8(bytes, LosslessJson.StandardLimits).toOption.flatMap(value => io.circe.parser.parse(LosslessJson.encode(value)).toOption)
+      .getOrElse(throw ConfigFault("configuration is not valid JSON"))
+    val root = new Section(json.hcursor, "", Set("listenHost", "listenPort", "maxConnections", "webRoot", "database", "auth", "authReloadMs", "limits", "live",
+      "presenceWindowMs", "retention", "administrators", "indexing", "retrieval"), Set.empty)
+
+    val host = root.string("listenHost")
+    if (com.comcast.ip4s.Host.fromString(host).isEmpty) fail("listenHost")
+    // An absolute path of a directory (the package's web root), or null.
+    val webRoot = root.optionalAbsolutePath("webRoot").map(Path.of(_))
+    if (webRoot.exists(path => !Files.isDirectory(path))) fail("webRoot")
+    val d = root.section("database", Set("jdbcUrl", "user", "passwordFile", "limits"), Set.empty)
+    val l = d.section("limits", Set("maxConnections", "maxQueued", "queueTimeoutMs", "connectTimeoutMs", "statementTimeoutMs", "lockTimeoutMs",
+      "idleTransactionTimeoutMs", "socketTimeoutMs"), Set("startWaitMs", "requestConnections", "backgroundConnections"))
+    val hour = 3600000
+    val database = JdbcConfig(d.string("jdbcUrl"), d.string("user"), Path.of(d.string("passwordFile")), JdbcLimits(
+      l.int("maxConnections", 1, 1024), l.int("maxQueued", 0, 65536), l.millis("queueTimeoutMs", 1, 600000), l.millis("connectTimeoutMs", 1, hour),
+      l.millis("statementTimeoutMs", 1, hour), l.millis("lockTimeoutMs", 1, hour), l.millis("idleTransactionTimeoutMs", 1, hour), l.millis("socketTimeoutMs", 1, hour)))
+    try database.validate() catch { case _: IllegalArgumentException | _: ponygirls.runtime.RuntimeFailure => fail("database") }
+    val startWait = l.optionalInt("startWaitMs", 1, hour).fold(DatabaseWait.defaultBound)(ms => DatabaseWait.startWait(ms.toLong).getOrElse(fail("database.limits.startWaitMs")))
+    val pool = JdbcPoolSizing.partitioned(database.limits, l.optionalInt("requestConnections", 1, 1024), l.optionalInt("backgroundConnections", 0, 1024), 0)
+      .getOrElse(fail("database.limits.requestConnections"))
+
+    // Design 4.2: Haystack's shape and key style, with Blabber's `reinstatedIds`; every member required (null where a value may be absent).
+    val au = root.section("auth", Set("users", "reinstatedIds", "cookieSecure", "allowedHosts", "allowedOrigins", "insecureHttpOrigins", "accounts"), Set.empty)
+    val users = au.sections("users", Set("id", "type", "displayName", "login", "passwordHashFile", "admin", "enabled", "tokens")).map { u =>
+      DeclaredUserConfig(u.string("id"), u.string("type"), u.string("displayName"), u.sections("tokens", Set("id", "hashFile"))
+        .map(t => DeclaredTokenConfig(t.string("id"), t.absolutePath("hashFile"))), u.optionalString("login"), u.optionalAbsolutePath("passwordHashFile"),
+        u.boolean("enabled"), u.boolean("admin"))
+    }
+    val ac = au.section("accounts", Set("enabled", "keyFile", "signup", "enrollment", "issuer", "reservedUsernames"), Set.empty)
+    val su = ac.section("signup", Set("enabled", "requireApproval", "maxUsers"), Set.empty)
+    val en = ac.section("enrollment", Set("enabled", "ttlSeconds"), Set.empty)
+    val accounts = ImperativeAccountsConfig(ac.boolean("enabled"), ac.optionalAbsolutePath("keyFile"), su.boolean("enabled"), su.boolean("requireApproval"),
+      su.int("maxUsers", 1, ImperativePolicy.HardUserCeiling), en.boolean("enabled"), en.int("ttlSeconds", MinEnrollmentTtlSeconds, MaxEnrollmentTtlSeconds).toLong,
+      ac.optionalString("issuer"), ac.strings("reservedUsernames"))
+    val auth = AuthConfig(users, au.strings("reinstatedIds"), au.boolean("cookieSecure"), au.strings("allowedHosts"), au.strings("allowedOrigins"),
+      au.strings("insecureHttpOrigins"), accounts)
+
+    val m = root.section("limits", Set("bodyBytes", "recipients", "participantsPerRoom", "postsPerMinute", "duplicateWindowMs", "pullMaxWaitMs",
+      "pullMaxLimit", "historyMaxLimit"), Set.empty)
+    val limits = Limits(m.int("bodyBytes", 1, 1024 * 1024), m.int("recipients", 1, 256), m.int("participantsPerRoom", 2, 1024),
+      m.int("postsPerMinute", 1, 6000), m.millis("duplicateWindowMs", 1, hour), m.millis("pullMaxWaitMs", 0, MaxPullWait.toMillis.toInt),
+      m.int("pullMaxLimit", 1, 1000), m.int("historyMaxLimit", 1, 1000))
+    val v = root.section("live", Set("socketsPerAccount", "socketsPerSession", "frameBytes", "queuedFrames", "queuedBytes"), Set.empty)
+    val socketsPerSession = v.int("socketsPerSession", 1, MaxLiveSockets)
+    // A session's sockets are the account's: an account limit below the session limit would make the latter unreachable.
+    val live = LiveLimits(v.int("socketsPerAccount", socketsPerSession, MaxLiveSockets), socketsPerSession, v.int("frameBytes", MinLiveFrameBytes, MaxLiveFrameBytes),
+      v.int("queuedFrames", 1, MaxLiveQueuedFrames), v.int("queuedBytes", MinLiveQueuedBytes, MaxLiveQueuedBytes))
+    val r = root.section("retention", Set("defaultDays", "sweepIntervalMs"), Set.empty)
+    val a = root.section("administrators", Set("othersDirect"), Set.empty)
+    val ix = root.section("indexing", Set("defaultEnabled", "allowOptIn", "allowOptOut"), Set.empty)
+    val indexing = IndexingPolicy(ix.boolean("defaultEnabled"), ix.boolean("allowOptIn"), ix.boolean("allowOptOut"))
+    val q = root.section("retrieval", Set("maxChunkBytes", "embedding", "maxConcurrent", "maxQueued", "batchSize", "leaseSeconds", "pollIntervalMs"), Set.empty)
+    val policy = ProjectionPolicy(q.int("maxChunkBytes", ProjectionPolicy.MinChunkBytes, ProjectionPolicy.MaxChunkBytes))
+    // Every body the limits admit is cut into chunks the library accepts in one source: a post never fails for indexing.
+    if (MessageProjection.maxChunks(limits.bodyBytes, policy.maxChunkBytes) > MessageProjection.MaxSourceChunks) fail("retrieval.maxChunkBytes")
+    val batchSize = q.int("batchSize", 1, MaxBatchSize)
+    val embedding = Option.unless(q.nullable("embedding")) {
+      val e = q.section("embedding", Set("operationUrl", "model", "revision", "dimensions", "sendDimensions", "documentPrefix", "queryPrefix", "normalization",
+        "credentialFile", "deadlineMs", "maxResponseBytes", "maxBatch", "maxInputBytes", "maxRequestBytes"), Set.empty)
+      val endpoint = EmbeddingEndpoint(e.string("operationUrl"), e.string("model"), e.string("revision"), e.int("dimensions", 1, Int.MaxValue),
+        e.boolean("sendDimensions"), e.string("documentPrefix"), e.string("queryPrefix"), e.string("normalization"), e.absolutePath("credentialFile"),
+        e.millis("deadlineMs", 1, 24 * hour), e.int("maxResponseBytes", 1, Int.MaxValue), e.int("maxBatch", 1, Int.MaxValue), e.int("maxInputBytes", 1, Int.MaxValue),
+        e.int("maxRequestBytes", 1, Int.MaxValue))
+      try endpoint.validate() catch { case _: RetrievalError => fail("retrieval.embedding") }
+      // Every chunk with its prefix must fit one input, and every batch one request: otherwise it is retried for ever.
+      if (batchSize > endpoint.maxBatch) fail("retrieval.batchSize")
+      if (policy.maxChunkBytes + endpoint.documentPrefix.getBytes(java.nio.charset.StandardCharsets.UTF_8).length > endpoint.maxInputBytes) fail("retrieval.maxChunkBytes")
+      if (EmbeddingSizes.worstDocumentRequest(endpoint, policy.maxChunkBytes, batchSize) > endpoint.maxRequestBytes) fail("retrieval.embedding.maxRequestBytes")
+      // F8: every legal query fits one input and one request, and the smallest decodable answer of a full batch fits the
+      // response bound.
+      if (EmbeddingSizes.worstQueryInput(endpoint, SearchService.MaxQueryUnits) > endpoint.maxInputBytes) fail("retrieval.embedding.maxInputBytes")
+      if (EmbeddingSizes.worstQueryRequest(endpoint, SearchService.MaxQueryUnits) > endpoint.maxRequestBytes) fail("retrieval.embedding.maxRequestBytes")
+      if (EmbeddingSizes.smallestAnswer(endpoint, batchSize) > endpoint.maxResponseBytes) fail("retrieval.embedding.maxResponseBytes")
+      endpoint
+    }
+    val retrieval = RetrievalConfig(policy, embedding, q.int("maxConcurrent", 1, MaxEmbeddingConcurrent), q.int("maxQueued", 0, MaxEmbeddingQueued), batchSize,
+      q.int("leaseSeconds", MinLeaseSeconds, MaxLeaseSeconds), q.millis("pollIntervalMs", 1, hour))
+    Config(host, root.int("listenPort", 1, 65535), root.int("maxConnections", 1, 65536), webRoot, database, startWait, pool, auth,
+      root.millis("authReloadMs", MinAuthReloadMs, MaxAuthReloadMs), limits, live,
+      root.millis("presenceWindowMs", 1000, hour), RetentionConfig(r.int("defaultDays", 1, 3650), r.millis("sweepIntervalMs", 1000, 24 * hour)),
+      AdministratorsConfig(a.boolean("othersDirect")), indexing, retrieval)
+  }
+}
