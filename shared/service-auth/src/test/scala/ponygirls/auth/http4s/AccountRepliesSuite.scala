@@ -61,7 +61,7 @@ final class AccountRepliesSuite extends munit.FunSuite {
     val passwordFile = directory.resolve("password")
     Files.writeString(passwordFile, ponygirls.auth.Password.hash(Password.toCharArray), StandardCharsets.UTF_8)
     val declared = DeclaredUsers.load(Vector(DeclaredUserConfig("alice", "human", "Alice", Vector.empty, Some("alice"), Some(passwordFile.toString), true, false)),
-      DeclaredIdRules.Haystack, DigestRead.Snapshot, DigestReader.Stream).fold(r => fail(s"refused: $r"), identity)
+      DeclaredIdRules.Haystack, DigestRead.Snapshot, DigestReader.Bounded).fold(r => fail(s"refused: $r"), identity)
     val snapshot = PlaneSnapshot(declared.users, declared.directory, None, declared.tokens)
     val policy = OriginPolicy.load(Vector("svc.test"), Vector(Origin), Vector.empty, cookieSecure = true).fold(r => fail(s"refused: $r"), identity)
     val (runtime, release) = ImperativeRuntime.resource(FrozenTime.clock, PasswordHasher.Pbkdf2).allocated.unsafeRunSync()

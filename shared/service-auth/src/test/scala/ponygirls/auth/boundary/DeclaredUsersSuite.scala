@@ -30,8 +30,8 @@ final class DeclaredUsersSuite extends munit.FunSuite {
       None, None, true, false))
   private def withPassword(dir: Path, user: DeclaredUserConfig): DeclaredUserConfig =
     user.copy(login = Some(user.id), passwordHashFile = Some(write(dir, user.id + ".password", Password.hash(AlicePassword.toCharArray))))
-  private def loaded(users: Vector[DeclaredUserConfig]): Declared = DeclaredUsers.load(users, DeclaredIdRules.Haystack, DigestRead.Snapshot, DigestReader.Stream).fold(r => fail(s"refused: $r"), identity)
-  private def refusal(users: Vector[DeclaredUserConfig]): ConfigRefusal = DeclaredUsers.load(users, DeclaredIdRules.Haystack, DigestRead.Snapshot, DigestReader.Stream).fold(identity, _ => fail("loaded"))
+  private def loaded(users: Vector[DeclaredUserConfig]): Declared = DeclaredUsers.load(users, DeclaredIdRules.Haystack, DigestRead.Snapshot, DigestReader.Bounded).fold(r => fail(s"refused: $r"), identity)
+  private def refusal(users: Vector[DeclaredUserConfig]): ConfigRefusal = DeclaredUsers.load(users, DeclaredIdRules.Haystack, DigestRead.Snapshot, DigestReader.Bounded).fold(identity, _ => fail("loaded"))
 
   directory.test("configured tokens authenticate their user and token; anything else, non-canonical included, does not") { dir =>
     val base = users(dir)
@@ -68,7 +68,7 @@ final class DeclaredUsersSuite extends munit.FunSuite {
     }
   }
   directory.test("an admin without a login is refused by the declared directory") { dir =>
-    assertEquals(intercept[AccountFailure](DeclaredUsers.load(Vector(users(dir).head.copy(admin = true)), DeclaredIdRules.Haystack, DigestRead.Snapshot, DigestReader.Stream)).code, "config")
+    assertEquals(intercept[AccountFailure](DeclaredUsers.load(Vector(users(dir).head.copy(admin = true)), DeclaredIdRules.Haystack, DigestRead.Snapshot, DigestReader.Bounded)).code, "config")
   }
   directory.test("user ids, token ids, types and credentials fail closed with their refusal") { dir =>
     val c = users(dir)
@@ -107,18 +107,6 @@ final class DeclaredUsersSuite extends munit.FunSuite {
     val c = users(dir)
     assertEquals(refusal(Vector(c.head.copy(tokens = Vector(DeclaredTokenConfig("a:b", dir.resolve("absent").toString))))), ConfigRefusal.InvalidTokenId)
   }
-  directory.test("digest files accept exactly 64 lower-case hex ASCII with at most one final LF") { dir =>
-    val good = "a" * 64
-    assert((DigestReader.Stream.read(write(dir, "exact", good))) == (Right(good)), "the credential file read differs")
-    assert((DigestReader.Stream.read(write(dir, "lf", good + "\n"))) == (Right(good)), "the credential file read differs")
-    Vector("", "abc", "A" * 64, "g" * 64, good + "\n\n", good + "\r\n", good + " ", good + "\u0000", good + "x" * (2 * 1024 * 1024)).zipWithIndex.foreach { (raw, i) =>
-      assertEquals(DigestReader.Stream.read(write(dir, s"bad$i", raw)), Left(ConfigRefusal.MalformedCredentialFile))
-    }
-    val alias = good.getBytes(StandardCharsets.US_ASCII); alias(0) = 0xe1.toByte
-    val path = dir.resolve("alias"); Files.write(path, alias)
-    assertEquals(DigestReader.Stream.read(path.toString), Left(ConfigRefusal.MalformedCredentialFile))
-    assertEquals(DigestReader.Stream.read(dir.resolve("missing").toString), Left(ConfigRefusal.UnreadableCredentialFile))
-  }
   directory.test("exact credential files take the exact length and pattern and refuse controls and high bytes") { dir =>
     assert((ExactCredentialFile.read(write(dir, "token", AliceToken + "\n"), 43, "[A-Za-z0-9_-]{43}")) == (Right(AliceToken)), "the credential file read differs")
     Vector(0xc1, 0x80, 0x01, 0x7f, 0x00, 0x0d).foreach { byte =>
@@ -130,7 +118,7 @@ final class DeclaredUsersSuite extends munit.FunSuite {
 
   private def load(users: Vector[DeclaredUserConfig], rules: DeclaredIdRules, read: DigestRead, reader: DigestReader): Either[ConfigRefusal, Declared] =
     DeclaredUsers.load(users, rules, read, reader)
-  private def manure(users: Vector[DeclaredUserConfig]): Either[ConfigRefusal, Declared] = load(users, DeclaredIdRules.Manure, DigestRead.Snapshot, DigestReader.Stream)
+  private def manure(users: Vector[DeclaredUserConfig]): Either[ConfigRefusal, Declared] = load(users, DeclaredIdRules.Manure, DigestRead.Snapshot, DigestReader.Bounded)
 
   directory.test("Manure's ids are any non-empty text; an administrator's id holds no NUL; logins keep surrounding spaces") { dir =>
     val c = users(dir)
@@ -151,12 +139,12 @@ final class DeclaredUsersSuite extends munit.FunSuite {
       assertEquals(manure(Vector(admin.copy(login = Some(login)))).map(_ => ()), Left(ConfigRefusal.InvalidLogin), login)
     }
     Vector("alice other", "alice:other", "x" * 129).foreach { id =>
-      assertEquals(load(Vector(c.head.copy(id = id)), DeclaredIdRules.Haystack, DigestRead.Snapshot, DigestReader.Stream).map(_ => ()), Left(ConfigRefusal.InvalidUser), id)
+      assertEquals(load(Vector(c.head.copy(id = id)), DeclaredIdRules.Haystack, DigestRead.Snapshot, DigestReader.Bounded).map(_ => ()), Left(ConfigRefusal.InvalidUser), id)
     }
   }
   directory.test("a snapshot keeps the digests of its load; a rewritten or removed file takes effect on the next load") { dir =>
     val c = users(dir)
-    val declared = load(c, DeclaredIdRules.Haystack, DigestRead.Snapshot, DigestReader.Stream).fold(r => fail(s"refused: $r"), identity)
+    val declared = load(c, DeclaredIdRules.Haystack, DigestRead.Snapshot, DigestReader.Bounded).fold(r => fail(s"refused: $r"), identity)
     write(dir, "alice.sha", Secrets.digest(RotationToken))
     Files.delete(dir.resolve("bot.sha"))
     assertEquals(declared.tokens.authenticate(AliceToken), Some(ConfiguredToken("alice", "human", "browser")))
@@ -167,7 +155,7 @@ final class DeclaredUsersSuite extends munit.FunSuite {
   }
   directory.test("read per check: a rewritten file takes effect at once, a removed or malformed one fails closed alone, a shared digest matches nobody") { dir =>
     val c = users(dir)
-    val declared = load(c, DeclaredIdRules.Haystack, DigestRead.PerCheck, DigestReader.Stream).fold(r => fail(s"refused: $r"), identity)
+    val declared = load(c, DeclaredIdRules.Haystack, DigestRead.PerCheck, DigestReader.Bounded).fold(r => fail(s"refused: $r"), identity)
     val alice = ConfiguredToken("alice", "human", "browser")
     assertEquals(declared.tokens.authenticate(AliceToken), Some(alice))
     write(dir, "alice.sha", Secrets.digest(RotationToken))
@@ -187,12 +175,12 @@ final class DeclaredUsersSuite extends munit.FunSuite {
   }
   directory.test("read per check: a disabled user's tokens never authenticate and stay listed; the load still refuses a shared digest") { dir =>
     val c = users(dir)
-    val declared = load(c.updated(1, c(1).copy(enabled = false)), DeclaredIdRules.Haystack, DigestRead.PerCheck, DigestReader.Stream).fold(r => fail(s"refused: $r"), identity)
+    val declared = load(c.updated(1, c(1).copy(enabled = false)), DeclaredIdRules.Haystack, DigestRead.PerCheck, DigestReader.Bounded).fold(r => fail(s"refused: $r"), identity)
     assertEquals(declared.tokens.authenticate(BotToken), None)
     assert(!declared.tokens.live("bot", "worker", Secrets.digest(BotToken)))
     assertEquals(declared.tokens.listed("bot").map(_.id), Vector("worker"))
     val shared = c.updated(1, c(1).copy(tokens = Vector(c.head.tokens.head.copy(id = "other"))))
-    assertEquals(load(shared, DeclaredIdRules.Haystack, DigestRead.PerCheck, DigestReader.Stream).map(_ => ()), Left(ConfigRefusal.DigestAssignedTwice))
+    assertEquals(load(shared, DeclaredIdRules.Haystack, DigestRead.PerCheck, DigestReader.Bounded).map(_ => ()), Left(ConfigRefusal.DigestAssignedTwice))
   }
   directory.test("the bounded reader takes regular files, also through a symbolic link or a relative path, and refuses special files and oversize unread") { dir =>
     val good = "a" * 64
@@ -202,10 +190,8 @@ final class DeclaredUsersSuite extends munit.FunSuite {
     assert((DigestReader.Bounded.read(link.toString)) == (Right(good)), "the credential file read differs")
     assert((DigestReader.Bounded.read(Path.of("").toAbsolutePath.relativize(Path.of(target)).toString)) == (Right(good)), "the credential file read differs")
     assertEquals(DigestReader.Bounded.read("/dev/null"), Left(ConfigRefusal.UnreadableCredentialFile))
-    assertEquals(DigestReader.Stream.read("/dev/null"), Left(ConfigRefusal.MalformedCredentialFile))
     Vector(good + "\nx", good + "\r\n", good + "x" * (2 * 1024 * 1024)).zipWithIndex.foreach { (raw, i) =>
       assertEquals(DigestReader.Bounded.read(write(dir, s"long$i", raw)), Left(ConfigRefusal.UnreadableCredentialFile))
-      assertEquals(DigestReader.Stream.read(dir.resolve(s"long$i").toString), Left(ConfigRefusal.MalformedCredentialFile))
     }
     Vector("", "abc", "A" * 64, "g" * 64, good.dropRight(1) + "\n\n", " " + good.drop(1), good.dropRight(1) + "\u0000").zipWithIndex.foreach { (raw, i) =>
       assertEquals(DigestReader.Bounded.read(write(dir, s"bad$i", raw)), Left(ConfigRefusal.MalformedCredentialFile), raw)
@@ -267,14 +253,14 @@ final class DeclaredUsersSuite extends munit.FunSuite {
     assertEquals(before.tokens.authenticate(AliceToken), Some(ConfiguredToken("alice", "human", "browser")))
     Files.delete(dir.resolve("bot.sha"))
     DigestRead.values.foreach { read =>
-      assertEquals(load(c, DeclaredIdRules.Haystack, read, DigestReader.Stream).map(_ => ()), Left(ConfigRefusal.UnreadableCredentialFile))
+      assertEquals(load(c, DeclaredIdRules.Haystack, read, DigestReader.Bounded).map(_ => ()), Left(ConfigRefusal.UnreadableCredentialFile))
     }
   }
   directory.test("a digest shared with a disabled user's token is refused at load in both read modes") { dir =>
     val c = users(dir)
     val shared = c.updated(1, c(1).copy(enabled = false, tokens = Vector(c.head.tokens.head.copy(id = "other"))))
     DigestRead.values.foreach { read =>
-      assertEquals(load(shared, DeclaredIdRules.Haystack, read, DigestReader.Stream).map(_ => ()), Left(ConfigRefusal.DigestAssignedTwice))
+      assertEquals(load(shared, DeclaredIdRules.Haystack, read, DigestReader.Bounded).map(_ => ()), Left(ConfigRefusal.DigestAssignedTwice))
     }
   }
   directory.test("no loaded value prints a password hash, a digest or a configured secret") { dir =>

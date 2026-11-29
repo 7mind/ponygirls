@@ -27,17 +27,13 @@ object ExactCredentialFile {
 }
 
 /** Reads the SHA-256 digest (64 lower-case hex ASCII, at most one terminal LF) of a configured API token from its
-  * runtime file. The readers differ in which files they open and how they bound the read. */
+  * runtime file. */
 sealed trait DigestReader {
   def read(path: String): Either[ConfigRefusal, String]
 }
 object DigestReader {
   private val Length = 64
   private val Pattern = "[0-9a-f]{64}"
-  /** `ExactCredentialFile`: any path the process can open, read to the exact length plus two bytes. */
-  object Stream extends DigestReader {
-    def read(path: String): Either[ConfigRefusal, String] = ExactCredentialFile.read(path, Length, Pattern)
-  }
   /** `BoundedSecretFile`: a regular file after resolving symbolic links (a relative path against the working
     * directory), valid UTF-8, read to the exact length plus one LF; anything else is unreadable. */
   object Bounded extends DigestReader {

@@ -11,7 +11,7 @@ import java.util.concurrent.CountDownLatch
   * blocks: `Left` when the writer's open returned first (the load opened the FIFO; the writer then closes, so a load that
   * reads sees the end of the file and ends), otherwise `Right` with what the load gave. The writer is released on every
   * way out: by its own close once the load opened it, else by an open of the reading end here. No real time is waited
-  * for. The same helper as Blabber's test support (`blabber.support.Fifo`). */
+  * for. `probe` is Blabber's test support (`blabber.support.Fifo`); `offering` adds what the writer writes once open. */
 private[haystack] object Fifo {
   /** A new FIFO at `path`. */
   def make(path: Path): Path = {
@@ -20,8 +20,13 @@ private[haystack] object Fifo {
     path
   }
 
-  def probe[A](path: Path)(load: IO[A]): IO[Either[Unit, A]] = (Deferred[IO, Unit], IO(new CountDownLatch(1))).flatMapN { (opened, release) =>
-    val writer = IO.blocking(new FileOutputStream(path.toFile)).bracket(_ => opened.complete(()) *> IO.blocking(release.await()))(out => IO.blocking(out.close()))
+  def probe[A](path: Path)(load: IO[A]): IO[Either[Unit, A]] = offering(path, Array.emptyByteArray)(load)
+
+  /** `probe` with a writer that writes `offered` (at most a pipe buffer, so the write never waits) as soon as its open
+    * returns. */
+  def offering[A](path: Path, offered: Array[Byte])(load: IO[A]): IO[Either[Unit, A]] = (Deferred[IO, Unit], IO(new CountDownLatch(1))).flatMapN { (opened, release) =>
+    val writer = IO.blocking(new FileOutputStream(path.toFile))
+      .bracket(out => IO.blocking(out.write(offered)) *> opened.complete(()) *> IO.blocking(release.await()))(out => IO.blocking(out.close()))
     writer.start.flatMap { waiting =>
       val outcome = load.start.flatMap { loading =>
         IO.race(loading.joinWithNever, opened.get).flatMap {

@@ -1,6 +1,6 @@
 # Account HTTP code: one shared implementation for Haystack, Manure and Chronicle
 
-Status: stages 1 to 3 on `main`; stage 4, shrunk by the owner (Q235), landed on `main` on 28 November 2026 as `37e9bd0e`, after a review of seven findings; stage 5, judged the same way, on branch `refactor/account-http-stage5` (not landed, before its review); the three fixes follow. This file records the work for a reader
+Status: stages 1 to 5 on `main` (stage 4, shrunk by the owner (Q235), landed on 28 November 2026 as `37e9bd0e` after a review of seven findings; stage 5, judged the same way, landed as `ed1f583a`); fix 2 (Haystack's strict digest reader) committed on its branch `fix/haystack-strict-digest-reader`, not yet reviewed; fixes 1 and 3 follow. This file records the work for a reader
 who has not seen the plan it condenses (`account-glue-dedup.md`, a survey kept outside the repository).
 
 ## What the work is and why
@@ -661,6 +661,61 @@ characterisation's 11 included). The characterisation alone, `testOnly`, 11 case
 of `4c36d43b` with the file copied in. Not run by this stage: `scripts/verify`, the `account-web` part of `shared/scripts/test.sh` (JavaScript, untouched;
 the owner's landing verification runs it), native, browser, VM.
 
+## Fix 2: Haystack reads its token-digest files with the strict reader
+
+**What was wrong.** Haystack read configured token digests with `DigestReader.Stream` (`ExactCredentialFile`): it opened
+any path. Opening a FIFO for reading blocks until a writer opens it, so a FIFO (or a link to one) at a declared token's
+`hashFile` never returned: at start-up the config stage hung and the process never became ready; at a reload the reload
+loop hung inside `IO.blocking`, so the configuration loaded before kept serving and no later reload ran (a removed token
+or user stayed authorised). A FIFO with a writer was read like a file and its digest loaded.
+
+**Reproduction** (commit before the fix; fails there, passes after). `StartupConfigTest` "a FIFO at a token's digest
+path fails the config stage at once with the line of an unreadable credential file" (`check-config`, `migrate` and
+`serve` through `Main.run`) and `AccountHttpTest` "a reload that finds a token's digest file missing, or a FIFO there,
+fails closed at once ..." (`AccountService.reloaded` and the published reference, as `Main`'s reload does). Each runs the
+load through `Fifo.probe` (`haystack/server/src/test/scala/haystack/auth/Fifo.scala`, Blabber's helper): a writer waits
+at the FIFO's other end, so a load that opens the FIFO is released instead of blocking, and the case fails at that event
+("... opened the FIFO at a digest path: without a writer ... does not return") rather than by a timer; a load that does
+not open it is followed by an open of the reading end that releases the writer. No real time is waited for and no thread
+stays blocked. Before the FIFO, both cases pin what Haystack does today with a missing digest file: start-up prints
+`haystack failure stage=config code=config error=Fault message="unreadable credential file"` and exits 1; a reload
+yields `Fault("config","unreadable credential file")`, which is published, so every request answers 503 `unavailable`
+(the old configuration is not kept) until a later reload succeeds; no log line is written at the reload.
+
+**The fix.** Haystack names `DigestReader.Bounded` (`BoundedSecretFile`) in `Auth.load` and `Tokens.readDigest`. A
+FIFO is now refused without being opened, with the refusal of an unreadable file, on the same paths as above.
+`DigestReader.Stream` had no other user and is removed with its shared case; `ExactCredentialFile` stays (Haystack's
+`Tokens.readToken`).
+
+**The two readers, by input** (observed by running both readers on `main`'s code; M malformed, U unreadable credential
+file):
+
+| Input | Before (`Stream`) | After (`Bounded`) |
+|---|---|---|
+| regular file: 64 hex + LF, or 64 hex | loads | loads |
+| + CRLF; + space + LF; + LF + LF; + LF + more lines; 2 MiB | M (read 66 bytes) | U (more than 65 bytes) |
+| + one trailing space; empty; upper-case or non-hex; NUL | M | M |
+| not UTF-8 (a high byte) | M | U |
+| FIFO, no writer; link to such a FIFO | does not return | U, not opened |
+| FIFO with a writer offering a valid digest | **loads** | U, not opened |
+| `/dev/null`, `/dev/zero` (character devices) | M after reading | U, not opened |
+| directory; socket; dangling link; missing; mode 000 | U | U |
+| link to a regular file; relative path (against the working directory) | loads | loads |
+
+**What an operator could notice.** Only a non-regular file that yielded a valid digest loaded before and is refused now
+(a FIFO or other pipe fed by a writer, a device). Nothing documented or provisioned produces one: the Home Manager
+helper (`nix/hm/agentic-services-credentials.py`) publishes each `*.sha256` as a regular file of 64 hex digits and one LF
+(temporary file, then a hard link) and refuses an existing special file; `haystack/docs/operations.md` writes
+`sha256sum ... | cut ... > agent.sha` (64 hex and LF); the example configuration names `$CREDENTIALS_DIRECTORY/...`,
+regular files under systemd. Refused files keep failing closed, but some now report `unreadable credential file` where
+they reported `malformed credential file` (the rows marked U above that were M). The helper accepts an existing digest
+file with CRLF; both readers refuse it, unchanged.
+
+**Verification (inner loop).** Haystack JVM: 43 suites, 769 cases (before 766: the two reproductions and `TokensTest`'s case for the other
+kinds). Shared: `serviceAuth` 29 suites, 288 cases (before 289: `DigestReader.Stream`'s case removed); all six modules 56
+suites, 501 cases. `manureServer`, `blabberServer`, `chronicleServer` `Test/compile`. PostgreSQL cases executed, no skip.
+Not run: `scripts/verify`, native, browser, VM.
+
 ## Recorded, not fixed
 
 Each item was noticed and deliberately left. "Read" means read from the code; "reproduced" means a test or run
@@ -690,6 +745,7 @@ showed it.
 - Haystack applies its per-principal rate limit to account routes, Manure a per-user mutation throttle, Chronicle
   none. Read.
 - Manure's bounded digest reader accepts a relative path (it resolves it against the working directory first). Read.
+  Haystack, which accepted one before, does so with the same reader since fix 2 (pinned in `TokensTest`).
 - For stage 4: the shared declared-user loader checks users one at a time, Manure validates all users before reading
   any file; Manure raises `bad-envelope` for an empty hash-file path where the shared loader reports an unreadable
   file; Manure reads password hashes again in every account transaction while the shared loader keeps a snapshot.

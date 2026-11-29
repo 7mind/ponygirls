@@ -80,7 +80,7 @@ final class PostgresDeclaredRefusalSuite extends munit.FunSuite {
           true, true),
         DeclaredUserConfig("bob", "human", "Bob", Vector.empty, Some("bob"), Some(hash), true, false),
         DeclaredUserConfig("dora", "human", "Dora", Vector.empty, Some("dora"), Some(file("dora", ponygirls.auth.Password.hash(Token.toCharArray))), true, false)),
-        DeclaredIdRules.Blabber, DigestRead.Snapshot, DigestReader.Stream).fold(r => fail(s"refused: $r"), identity)
+        DeclaredIdRules.Blabber, DigestRead.Snapshot, DigestReader.Bounded).fold(r => fail(s"refused: $r"), identity)
       val policy = OriginPolicy.load(Vector("chat.test"), Vector("https://chat.test:8448"), Vector.empty, cookieSecure = true).fold(r => fail(s"refused: $r"), identity)
       val off = ChatSnapshot(declared.users, declared.directory, None, declared.tokens, policy, Set.empty)
       val settings = ImperativeSettings("chat", true, false, false, 10, Duration.ofHours(24), "Chat", Set.empty,
