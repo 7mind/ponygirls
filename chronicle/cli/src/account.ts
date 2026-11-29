@@ -26,16 +26,29 @@ export function accountAcknowledgement(value: unknown): { ok: true } {
   if (!isObject(value) || Object.keys(value).join(',') !== 'ok' || value['ok'] !== true) throw uncertain(null);
   return { ok: true };
 }
+interface CookiePair { readonly name: string; readonly value: string }
+/** A `Set-Cookie` as a browser reads it (RFC 6265 §5.2): split at `;`, each part at its first `=`, name and value trimmed;
+  * the first part is the cookie's own name and value, the others its attributes. */
+interface SetCookie extends CookiePair { readonly attributes: readonly CookiePair[] }
+function cookiePair(text: string): CookiePair {
+  const at = text.indexOf('=');
+  return at < 0 ? { name: text.trim(), value: '' } : { name: text.slice(0, at).trim(), value: text.slice(at + 1).trim() };
+}
+function parseSetCookie(header: string): SetCookie {
+  const [first, ...attributes] = header.split(';');
+  return { ...cookiePair(first!), attributes: attributes.map(cookiePair) };
+}
 export async function login(http: Http, store: SessionStore, name: string, password: string): Promise<unknown> {
   const { data, headers } = await http.request('/api/account/v1/login', 'POST', { login: name, password }, null, false, { secrets: [password] });
   if (!isObject(data) || Object.keys(data).join(',') !== 'user') throw new CliError('protocol-error', 'Invalid login response.'); const user = accountUser(data['user']);
-  const named = headers.getSetCookie().flatMap(v => SESSION_COOKIE_NAMES.filter(name => v.startsWith(`${name}=`)).map(name => [name, v] as const));
+  const named = headers.getSetCookie().map(parseSetCookie).flatMap(parsed => SESSION_COOKIE_NAMES.filter(cookieName => cookieName === parsed.name).map(cookieName => [cookieName, parsed] as const));
   if (named.length !== 1) throw new CliError('protocol-error', 'Login did not return exactly one independent session cookie.');
-  const [cookieName, setCookie] = named[0]!; const parts = setCookie.split(';').map(p => p.trim()); const cookie = parts[0]!.slice(cookieName.length + 1);
-  const secure = parts.some(p => p.toLowerCase() === 'secure'); const paths = parts.slice(1).filter(p => /^path=/i.test(p));
+  const [cookieName, parsed] = named[0]!; const cookie = parsed.value;
+  const values = (attribute: string): string[] => parsed.attributes.filter(a => a.name.toLowerCase() === attribute).map(a => a.value);
+  const secure = values('secure').length > 0; const paths = values('path'); const sameSite = values('samesite');
   // A browser accepts a __Host- cookie only with Secure, Path=/ and no Domain.
-  const hostPrefixed = cookieName !== '__Host-chronicle' || (secure && paths.length > 0 && paths.every(p => p.slice('path='.length) === '/'));
-  if (!/^[A-Za-z0-9_-]{16,8192}$/.test(cookie) || !parts.some(p => p.toLowerCase() === 'httponly') || !parts.some(p => p.toLowerCase() === 'samesite=strict') || parts.some(p => /^domain=/i.test(p)) || (http.origin.startsWith('https:') && !secure) || !hostPrefixed) throw new CliError('protocol-error', 'Unsafe or malformed independent session cookie.');
+  const hostPrefixed = cookieName !== '__Host-chronicle' || (secure && paths.length > 0 && paths.every(path => path === '/'));
+  if (!/^[A-Za-z0-9_-]{16,8192}$/.test(cookie) || values('httponly').length === 0 || sameSite.length === 0 || sameSite.some(value => value.toLowerCase() !== 'strict') || values('domain').length > 0 || (http.origin.startsWith('https:') && !secure) || !hostPrefixed) throw new CliError('protocol-error', 'Unsafe or malformed independent session cookie.');
   store.save({ origin: http.origin, cookieName, cookie, actor: user.actor, user }); return { user };
 }
 export async function settings(http: Http, session: Session): Promise<Json> {
