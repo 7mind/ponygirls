@@ -1,0 +1,263 @@
+package blabber.http
+
+import baboon.runtime.shared.BaboonJsonCodec
+import blabber.api
+import blabber.application.{ChatService, SearchService}
+import blabber.domain.{Caller, Fault, FaultCode, Limits}
+import cats.effect.{Deferred, IO}
+import cats.syntax.all.*
+import fs2.Stream
+import io.circe.Json
+import org.http4s.*
+import org.http4s.dsl.io.*
+import org.http4s.server.websocket.WebSocketBuilder2
+import org.typelevel.ci.CIString
+import ponygirls.auth.http4s.AccountPlane
+import scala.concurrent.duration.*
+
+/** Transport: the version header, credentials, bounded decoding, status codes and the access log. Every rule of the
+  * chat lives in [[ChatService]]. Each route admits its caller through `callers` before its body with the kind of
+  * credential it serves ([[Admission]]), checks it again after the body and after every wait, and renews a browser
+  * session's cookie on its answer. `log` receives one line per request and one per unexpected failure; neither carries a
+  * credential, a message body or exception text. A pull ends when its client closes the connection ([[Connections]]).
+  * The live socket's frames and checks are the [[LiveHub]]'s; `sessions` is what the upgrade asks the account system.
+  * `accounts`: every request under `/api/account/` (the shared account plane), which labels a response with its caller
+  * through [[Http.labelled]]. `page`: every other `GET` outside `/api/`, the dashboard's files. */
+final class Http(callers: Callers, sessions: LiveSessions, accounts: PartialFunction[Request[IO], IO[Response[IO]]], service: ChatService,
+  search: SearchService, hub: LiveHub, connections: Connections, page: WebRoot, maxRequestBytes: Int, log: String => IO[Unit]) {
+  import Http.*
+
+  private def all(request: Request[IO], name: String): Vector[String] = request.headers.headers.filter(_.name == CIString(name)).map(_.value).toVector
+  private def json(status: Status, value: Json): Response[IO] = Http.json(status, value)
+  private def ok[A](codec: BaboonJsonCodec[A], value: A): Response[IO] = json(Status.Ok, Wire.encode(codec, value))
+
+  private def failure(route: String, error: Throwable): IO[Response[IO]] = {
+    val (fault, unexpected) = error match {
+      case fault: Fault => (fault, false)
+      // Everything else (admission, pool and database failures included) has nothing the caller may be told.
+      case _ => (Unavailable, true)
+    }
+    // Every 429 and every 503 carries Retry-After (R29, R51): its own wait, or for an outage the account protocol's.
+    val retryAfter = fault.retryAfterSeconds.orElse(Option.when(fault.code == FaultCode.Unavailable)(UnavailableRetryAfterSeconds))
+    val response = json(status(fault.code), Wire.encode(api.Failure.codecJson, Wire.failure(fault)))
+      .putHeaders(retryAfter.toList.map(seconds => Header.Raw(CIString("Retry-After"), seconds.toString))*)
+    IO.whenA(unexpected)(log(s"blabber failure route=$route error=${error.getClass.getSimpleName}")).as(response)
+  }
+
+  /** At most one `X-Blabber-Version`, and only the version this server speaks; a request without it is admitted. */
+  private def version(request: Request[IO]): Unit = {
+    val offered = all(request, VersionHeader)
+    if (offered.size > 1 || offered.exists(_ != Wire.Version)) throw VersionMismatch
+  }
+  /** An HTTP/1.1 upgrade to websocket with one valid key of version 13; refused as `invalid` otherwise, before the
+    * listener's builder could answer in a shape of its own. */
+  private def handshake(request: Request[IO]): Unit = {
+    val connection = all(request, "Connection").flatMap(_.split(",")).exists(_.trim.equalsIgnoreCase("upgrade"))
+    val upgrade = all(request, "Upgrade").exists(_.trim.equalsIgnoreCase("websocket"))
+    if (!connection || !upgrade || request.httpVersion != HttpVersion.`HTTP/1.1`) throw UpgradeRequired
+    val keys = all(request, "Sec-WebSocket-Key")
+    val key = keys.size == 1 && (try {
+      val decoded = java.util.Base64.getDecoder.decode(keys.head)
+      decoded.length == KeyBytes && java.util.Base64.getEncoder.encodeToString(decoded) == keys.head
+    } catch { case _: IllegalArgumentException => false })
+    if (all(request, "Sec-WebSocket-Version") != Vector(WebSocketVersion) || !key) throw InvalidHandshake
+  }
+  /** The version, then the caller, before a byte of the body is read. */
+  private def admitted(request: Request[IO], admission: Admission): IO[Admitted] = IO(version(request)) *> callers.admit(request, admission)
+  /** `bound`: the largest body of the route. */
+  private def body[A](request: Request[IO], codec: BaboonJsonCodec[A], bound: Int): IO[A] = IO {
+    if (request.uri.query.nonEmpty) throw Fault.invalid("query parameters are not supported")
+    if (!request.contentType.exists(_.mediaType == MediaType.application.json)) throw Fault.invalid("application/json required")
+    if (request.contentLength.exists(_ > bound)) throw TooLarge
+  } *> request.body.take(bound.toLong + 1).compile.to(Array).timeoutTo(BodyReadTimeout, IO.raiseError(Fault.invalid("request body not received in time"))).map { bytes =>
+    if (bytes.length > bound) throw TooLarge
+    Wire.decode(codec, Wire.parse(bytes, bound))
+  }
+  /** The answer of a request that succeeded: rendered for the caller checked last, whose browser session's cookie it renews. */
+  private def answered[B](output: BaboonJsonCodec[B], result: B, current: Admitted): (Response[IO], Option[Http.Label]) =
+    (callers.delivered(ok(output, result), current), Some(Http.Label(current.caller.accountId, current.caller.credentialId)))
+  private def call[A, B](request: Request[IO], admission: Admission, input: BaboonJsonCodec[A], output: BaboonJsonCodec[B])(handler: (Admitted, A) => IO[B]): IO[(Response[IO], Option[Http.Label])] =
+    callWithin(request, admission, input, output, maxRequestBytes)(handler)
+  /** Admitted before the body, checked again after it: the handler runs for the caller as it is then. */
+  private def callWithin[A, B](request: Request[IO], admission: Admission, input: BaboonJsonCodec[A], output: BaboonJsonCodec[B], bound: Int)(handler: (Admitted, A) => IO[B]): IO[(Response[IO], Option[Http.Label])] =
+    admitted(request, admission).flatMap(first => body(request, input, bound).flatMap(value => callers.recheck(request, admission, first).flatMap(current =>
+      handler(current, value).map(answered(output, _, current)))))
+  private def read[B](request: Request[IO], admission: Admission, output: BaboonJsonCodec[B])(handler: Caller => IO[B]): IO[(Response[IO], Option[Http.Label])] =
+    admitted(request, admission).flatMap(current => handler(current.caller).map(answered(output, _, current)))
+  private def open[B](output: BaboonJsonCodec[B], value: B): IO[(Response[IO], Option[Http.Label])] = IO.pure((ok(output, value), None))
+  private val acknowledged = api.Ack(true)
+
+  /** The live socket (design 7.2), for a browser session only: a bearer caller is refused before the upgrade. A request
+    * without a valid credential is upgraded and closed with [[LiveHub.SignedOut]], so that a browser can tell "signed
+    * out" from "server down". Both need exactly one `Origin`, the service's own, and a valid handshake. */
+  private def live(request: Request[IO], ws: WebSocketBuilder2[IO]): IO[(Response[IO], Option[Http.Label])] =
+    admitted(request, Admission.Live).map(Option(_)).recover { case fault: Fault if fault.code == FaultCode.Unauthorized => None }.flatMap { admitted =>
+      val caller = admitted.map(_.caller)
+      IO {
+        val origins = all(request, "Origin")
+        if (origins.size != 1 || !sessions.allowsOrigin(origins.head)) throw LiveOrigin
+        handshake(request)
+      } *> {
+        // The socket sees every frame as it arrived: a fragment is refused when it arrives, never joined. An authenticated
+        // upgrade's answer renews the session's cookie; one without a credential sets none.
+        val answer = Response[IO]().putHeaders(Header.Raw(CIString("Cache-Control"), "no-store"))
+        val upgrade = ws.withFilterPingPongs(false).withDefragment(false).withHeaders(admitted.fold(answer)(callers.delivered(answer, _)).headers)
+        admitted match {
+          case None => upgrade.build(Stream.emit(LiveHub.closeFrame(LiveHub.SignedOut)), _.drain)
+          case Some(browser) => Deferred[IO, Option[LiveSocket]].flatMap { opened =>
+            val standing = Http.standing(callers, request, browser)
+            // The socket is registered for as long as its frames are sent, which ends with its close frame or the connection.
+            val send = Stream.resource(hub.register(browser.caller, standing)).flatMap {
+              case None => Stream.eval(opened.complete(None)).drain ++ Stream.emit(LiveHub.closeFrame(LiveHub.TryLater))
+              case Some(socket) => Stream.eval(opened.complete(Some(socket))).drain ++ socket.frames.concurrently(Stream.eval(socket.heartbeat))
+            }
+            upgrade.withOnClose(opened.complete(None).void).build(send, _.evalMap(frame => opened.get.flatMap(_.traverse_(_.receive(frame)))))
+          }
+        }
+      }.map(response => (response.withAttribute(Upgrade, ()), caller.map(c => Http.Label(c.accountId, c.credentialId))))
+    }
+
+  private def dispatch(request: Request[IO], ws: WebSocketBuilder2[IO]): (String, IO[(Response[IO], Option[Http.Label])]) = request match {
+    case GET -> Root / "api" / "versions" => "versions" -> open(api.VersionInfo.codecJson, Wire.versions)
+    case GET -> Root / "api" / "v1" / "health" => "health" -> open(api.Ack.codecJson, acknowledged)
+    case GET -> Root / "api" / "v1" / "whoami" => "whoami" -> read(request, Admission.Identity, api.Identity.codecJson)(caller => IO.pure(Wire.identity(caller, service.limits)))
+    case GET -> Root / "api" / "v1" / "live" => "live" -> live(request, ws)
+    case GET -> Root / "api" / "v1" / "rooms" =>
+      "rooms" -> read(request, Admission.EitherRead, api.RoomsResult.codecJson)(caller => service.rooms(caller).map(rooms => api.RoomsResult(rooms.map(Wire.entry).toList)))
+    case POST -> Root / "api" / "v1" / "attach" =>
+      "attach" -> call(request, Admission.Bearer, api.AttachRequest.codecJson, api.AttachResult.codecJson)((caller, input) => service.attach(caller.caller, Wire.attach(input)).map(Wire.attached))
+    case POST -> Root / "api" / "v1" / "detach" =>
+      "detach" -> call(request, Admission.Either, api.DetachRequest.codecJson, api.Ack.codecJson)((caller, input) => service.detach(caller.caller, Wire.detach(input)).as(acknowledged))
+    case POST -> Root / "api" / "v1" / "post" =>
+      "post" -> call(request, Admission.Bearer, api.PostRequest.codecJson, api.PostResult.codecJson)((caller, input) => service.post(caller.caller, Wire.post(input)).map(Wire.posted))
+    case POST -> Root / "api" / "v1" / "pull" =>
+      "pull" -> admitted(request, Admission.Bearer).flatMap(first => body(request, api.PullRequest.codecJson, maxRequestBytes).flatMap { input =>
+        val standing = callers.recheck(request, Admission.Bearer, first)
+        // The loser is cancelled: a pull whose client is gone leaves no waiter behind. The credential is checked after the
+        // body, in the transaction of every read (after every wake: `Caller.current`) and once more before the answer is
+        // written (design 4.7).
+        standing.flatMap(current => IO.race(connections.closed(request), service.pull(current.caller, Wire.pull(input))))
+          .flatMap(_.fold(_ => IO.raiseError(ClientClosed), pulled => standing.map(answered(api.PullResult.codecJson, Wire.pulled(pulled), _))))
+      })
+    case POST -> Root / "api" / "v1" / "history" =>
+      "history" -> call(request, Admission.Either, api.HistoryRequest.codecJson, api.HistoryResult.codecJson)((caller, input) => service.history(caller.caller, Wire.history(input)).map(Wire.historyResult))
+    case POST -> Root / "api" / "v1" / "roster" =>
+      "roster" -> call(request, Admission.Either, api.RosterRequest.codecJson, api.RosterResult.codecJson)((caller, input) => service.roster(caller.caller, input.room).map(Wire.roster))
+    case POST -> Root / "api" / "v1" / "join" =>
+      "join" -> call(request, Admission.Person, api.JoinRequest.codecJson, api.JoinResult.codecJson)((caller, input) => service.join(caller.caller, Wire.join(input)).map(Wire.joined))
+    case POST -> Root / "api" / "v1" / "leave" =>
+      "leave" -> call(request, Admission.Person, api.LeaveRequest.codecJson, api.Ack.codecJson)((caller, input) => service.leave(caller.caller, input.room).as(acknowledged))
+    case POST -> Root / "api" / "v1" / "say" =>
+      "say" -> call(request, Admission.Person, api.SayRequest.codecJson, api.PostResult.codecJson)((caller, input) => service.say(caller.caller, Wire.say(input)).map(Wire.posted))
+    case POST -> Root / "api" / "v1" / "read-mark" =>
+      "read-mark" -> call(request, Admission.Person, api.MarkReadRequest.codecJson, api.MarkReadResult.codecJson)((caller, input) =>
+        service.markRead(caller.caller, Wire.markRead(input)).map(api.MarkReadResult(input.room, _)))
+    case POST -> Root / "api" / "v1" / "archive" =>
+      "archive" -> call(request, Admission.Person, api.ArchiveRequest.codecJson, api.ArchiveResult.codecJson)((caller, input) =>
+        service.archive(caller.caller, Wire.archive(input)).map(room => api.ArchiveResult(Wire.room(room))))
+    // Both credential kinds (owner decision Q208); the scope follows the account, for a token as for a browser session.
+    case POST -> Root / "api" / "v1" / "search" =>
+      "search" -> callWithin(request, Admission.Either, api.SearchRequest.codecJson, api.SearchResult.codecJson, SearchRequestBytes)((caller, input) =>
+        search.search(caller.caller, Wire.search(input)).map(Wire.searchResult))
+    case GET -> Root / "api" / "v1" / "capabilities" =>
+      "capabilities" -> read(request, Admission.EitherRead, api.SearchCapabilities.codecJson)(_ => IO.pure(Wire.capabilities(search.capabilities)))
+    // The shared account plane answers every request under /api/account/ with the account protocol's bodies.
+    case _ if accounts.isDefinedAt(request) =>
+      AccountPlane.label(request.method, request.uri.path.renderString).getOrElse("account") ->
+        accounts(request).map(response => (response, response.attributes.lookup(Http.Labelled)))
+    // The dashboard (design 7.1): no credential, the transport rule, the page's headers.
+    case GET -> _ if !request.uri.path.renderString.startsWith("/api/") =>
+      "static" -> page.serve(request).handleErrorWith(error => failure("static", error).map(page.refused)).map((_, None))
+    case _ => "unknown" -> IO.raiseError(Fault.notFound("unknown operation"))
+  }
+
+  /** `ws`: the listener's WebSocket builder, through which the live route upgrades. */
+  def app(ws: WebSocketBuilder2[IO]): HttpApp[IO] = HttpApp[IO] { request =>
+    IO.monotonic.flatMap { start =>
+      val (route, operation) = dispatch(request, ws)
+      IO.defer(operation).handleErrorWith {
+        case ClientClosed => IO.pure((Response[IO](ClientClosedRequest), None))
+        case error => failure(route, error).map((_, None))
+      }.flatMap { case (response, caller) =>
+        IO.monotonic.flatMap { end =>
+          // An upgrade's response is the listener's to write: it switches protocols.
+          val status = if (response.attributes.contains(Upgrade)) Status.SwitchingProtocols else response.status
+          val event = Json.obj(
+            "requestId" -> Json.fromString(java.util.UUID.randomUUID().toString),
+            "route" -> Json.fromString(route),
+            "status" -> Json.fromInt(status.code),
+            "durationMs" -> Json.fromLong((end - start).toMillis)
+          ).deepMerge(caller.fold(Json.obj())(c => Json.obj("userId" -> Json.fromString(c.account), "tokenId" -> Json.fromString(c.credential))))
+          log(event.noSpaces).as(response)
+        }
+      }
+    }
+  }
+}
+
+object Http {
+  /** A live socket's standing: the upgrade's credential checked again through `callers` ([[Callers.recheck]]), with the
+    * administrator role read now; empty once it no longer authenticates the same account and session (any refusal), a
+    * failure (an outage) otherwise. */
+  def standing(callers: Callers, upgrade: Request[IO], admitted: Admitted): IO[Option[Standing]] =
+    callers.recheck(upgrade, Admission.Live, admitted).map(now => Option(Standing(now.caller.administrator))).recover {
+      case fault: Fault if fault.code != FaultCode.Unavailable => None
+    }
+  /** A JSON answer: its content type and the service's caching rule. */
+  def json(status: Status, value: Json): Response[IO] = Response[IO](status).withEntity(value.noSpaces)
+    .putHeaders(Header.Raw(CIString("Content-Type"), "application/json"), Header.Raw(CIString("Cache-Control"), "no-store"))
+  /** What the request log names of a request that succeeded: its account and the id of its credential. */
+  final case class Label(account: String, credential: String)
+  private val Labelled: org.typelevel.vault.Key[Label] = org.typelevel.vault.Key.newKey[cats.effect.SyncIO, Label].unsafeRunSync()
+  /** An account-plane response labelled with the account and credential checked last before its delivery. */
+  def labelled(response: Response[IO], account: String, credential: String): Response[IO] = response.withAttribute(Labelled, Label(account, credential))
+  /** How long a declared body may take to arrive. */
+  val BodyReadTimeout: FiniteDuration = 30.seconds
+  /** The largest request: a post. JSON may spell each byte of the message body as a six-character escape; each
+    * recipient is a quoted handle (two 32-character parts and a separator) and a comma; everything else (identifiers,
+    * member names, and for an attach the agent's self-description and the 200-character about and topic, also
+    * escaped) fits the fixed part. */
+  val EscapedByte = 6
+  val RecipientBytes = 68
+  val EnvelopeBytes = 8192
+  def maxRequestBytes(limits: Limits): Int = limits.bodyBytes * EscapedByte + limits.recipients * RecipientBytes + EnvelopeBytes
+  /** A room id (63), a sender (32) and the longest mode name (8). */
+  private val SearchStringChars = 63 + 32 + 8
+  /** The largest search request, whatever the posting limits (F11): its strings, every character spelled as a six-byte
+    * escape (the query of its largest length, a room id, a sender, the mode's name), and the fixed part. */
+  val SearchRequestBytes: Int = (SearchService.MaxQueryUnits + SearchStringChars) * EscapedByte + EnvelopeBytes
+
+  /** The log's status of a request whose client went away before the answer; nobody receives it. */
+  val ClientClosedRequest: Status = Status.fromInt(499).fold(throw _, identity)
+  private object ClientClosed extends RuntimeException with scala.util.control.NoStackTrace
+
+  /** The request header that names the contract version a client speaks. */
+  val VersionHeader = "X-Blabber-Version"
+  private val Unavailable = Fault(FaultCode.Unavailable, "service unavailable", None, None)
+  /** The wait an outage's `503` names: the account protocol's (`ImperativeAccountApi.UnavailableRetryAfterSeconds`). */
+  val UnavailableRetryAfterSeconds: Long = ponygirls.auth.ImperativeAccountApi.UnavailableRetryAfterSeconds
+  private val VersionMismatch = Fault(FaultCode.VersionMismatch, "unsupported API version", None, None)
+  private val TooLarge = Fault.tooLarge("request too large")
+  /** Whether `response` is a switch to the live socket (the listener writes its 101). */
+  def upgraded(response: Response[IO]): Boolean = response.attributes.contains(Upgrade)
+  /** Marks the response of an upgrade, whose status the listener writes. */
+  private val Upgrade: org.typelevel.vault.Key[Unit] = org.typelevel.vault.Key.newKey[cats.effect.SyncIO, Unit].unsafeRunSync()
+  private val LiveOrigin = Fault.forbidden("the live socket needs the service's own origin")
+  private val UpgradeRequired = Fault.invalid("websocket upgrade required")
+  private val InvalidHandshake = Fault.invalid("invalid websocket handshake")
+  /** The WebSocket version of RFC 6455 and the size of a handshake key (16 bytes, base64). */
+  private val WebSocketVersion = "13"
+  private val KeyBytes = 16
+
+  def status(code: FaultCode): Status = code match {
+    case FaultCode.Unauthorized => Status.Unauthorized
+    case FaultCode.Forbidden => Status.Forbidden
+    case FaultCode.NotFound => Status.NotFound
+    case FaultCode.Invalid => Status.BadRequest
+    case FaultCode.Conflict => Status.Conflict
+    case FaultCode.RateLimited => Status.TooManyRequests
+    case FaultCode.TooLarge => Status.PayloadTooLarge
+    case FaultCode.Unavailable => Status.ServiceUnavailable
+    case FaultCode.VersionMismatch => Status.BadRequest
+  }
+}

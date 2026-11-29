@@ -6,7 +6,8 @@ import distage.*
 import ponygirls.runtime.{DatabaseWait,JdbcDatabase,JdbcPoolSizing,CatsIOInjector,StartFailure}
 import ponygirls.runtime.StartFailure.{stage,staged,unstage}
 import ponygirls.retrieval.{EmbeddingClient,EmbeddingTelemetry,RetrievalProfile}
-import ponygirls.retrieval.postgres.PostgresRetrieval
+import ponygirls.retrieval.CandidatePolicy
+import ponygirls.retrieval.postgres.{PostgresRetrieval,SemanticScan}
 import haystack.auth.{Auth,AccountService,ImperativeRuntime}
 import ponygirls.auth.{AccountFailure,IndexingService,PasswordHasher}
 import haystack.storage.{MigrationRefused,Migrations,PostgresItemRepository,ItemRepository}
@@ -71,7 +72,8 @@ object Main extends IOApp {
       suspended<-stage("accounts",accounts.install(initial) *> accounts.suspended(initial))
       _<-IO.whenA(suspended>0)(IO.println(s"haystack: $suspended imperative accounts suspended (auth.accounts.enabled is off)"))
       hub<-LiveHub.create
-      retrievalStore=new PostgresRetrieval("haystack",config.retrieval.embedding.map(e=>RetrievalProfile(e.space,config.retrieval.policy.id)),IndexingService.Haystack,config.indexingPolicy)
+      retrievalStore=new PostgresRetrieval("haystack",config.retrieval.embedding.map(e=>RetrievalProfile(e.space,config.retrieval.policy.id)),IndexingService.Haystack,config.indexingPolicy,
+        SemanticScan.Adaptive(CandidatePolicy.exactScanChunks))
       projection=new HaystackRetrieval(database,config.retrieval.policy,retrievalStore,embedding,config.retrieval.batchSize)
       repository=new PostgresItemRepository(database,Some(projection),Some(config.indexingPolicy))
       _<-stage("projection",repository.initializeProjection())

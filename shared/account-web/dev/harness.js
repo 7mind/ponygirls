@@ -1,11 +1,11 @@
 // Controlled-route harness: builds a host-like page (masthead + main + account outlet, or the signed-out
 // auth mount), installs the fake transport as window.fetch and then loads the production /account.js.
-//   /?scenario=<name>&app=chronicle|haystack|manure&theme=light|dark&steps=0
+//   /?scenario=<name>&app=chronicle|haystack|manure|blabber&theme=light|dark&steps=0
 // Sets <html data-harness-ready> once the scenario's state is on screen. Development and test scaffolding only.
 import { baseFixture, createFakeAccountServer } from './fake-server.js';
 import { SCENARIOS } from './scenarios.js';
 
-const APPS = { chronicle: ['Chronicle', ['Archive', 'Search', 'Activity', 'Access', 'MCP']], haystack: ['Haystack', ['Browse', 'Inbox', 'Upstream', 'Skill drafts', 'Archive']], manure: ['Manure', ['Artifacts', 'Upload', 'CLI']] };
+const APPS = { chronicle: ['Chronicle', ['Archive', 'Search', 'Activity', 'Access', 'MCP']], haystack: ['Haystack', ['Browse', 'Inbox', 'Upstream', 'Skill drafts', 'Archive']], manure: ['Manure', ['Artifacts', 'Upload', 'CLI']], blabber: ['Blabber', ['Rooms']] };
 const MAX_FRAMES = 600;
 
 const params = new URLSearchParams(window.location.search);

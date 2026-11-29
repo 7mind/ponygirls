@@ -72,6 +72,7 @@ def check(helper: Path, directory: Path) -> None:
     assemblies = [
         'chronicle/target/chronicle-server.jar',
         'haystack/server/target/haystack-server.jar',
+        'blabber/server/target/blabber-server.jar',
         'manure/backend/target/manure-server.jar',
         'rites/server/target/rites-server.jar',
         'ontology/server/target/ontology-server.jar',

@@ -1,7 +1,7 @@
 scalaVersion := "3.9.0"
 organization := "dev.chronicle"
 version := "0.1.0"
-lazy val contractCoassembly = taskKey[File]("Coassemble six current generated domains with exactly one canonical compiled runtime")
+lazy val contractCoassembly = taskKey[File]("Coassemble seven current generated domains with exactly one canonical compiled runtime")
 lazy val verifySingleBaboonRuntime = taskKey[Unit]("Prove every Baboon runtime class has exactly one compiled classpath owner")
 lazy val verifyBaboonRuntime = taskKey[Unit]("Verify domain runtime sources against the one canonical runtime")
 lazy val baboonRuntime = project.in(file("shared/baboon-runtime")).settings(
@@ -32,6 +32,7 @@ def contractSettings = Seq(
 )
 lazy val contracts = project.in(file("chronicle/generated/.build")).dependsOn(baboonRuntime).settings(contractSettings)
 lazy val haystackContracts = project.in(file("haystack/generated/.build")).dependsOn(baboonRuntime).settings(contractSettings)
+lazy val blabberContracts = project.in(file("blabber/generated/.build")).dependsOn(baboonRuntime).settings(contractSettings)
 lazy val manureContracts = project.in(file("manure/generated/.build")).dependsOn(baboonRuntime).settings(contractSettings)
 lazy val ritesContracts = project.in(file("rites/generated/.build")).dependsOn(baboonRuntime).settings(contractSettings)
 lazy val ontologyContracts = project.in(file("ontology/generated/.build")).dependsOn(baboonRuntime).settings(contractSettings)
@@ -170,6 +171,13 @@ lazy val manureServer = project.in(file("manure/backend")).dependsOn(manureContr
   assembly / mainClass := Some("manure.Main"),
   assembly / assemblyJarName := "manure-server.jar"
 ).settings(manureTestGroupingSettings(manureIsolatedSuites, manureSerialSuites))
+lazy val blabberServer = project.in(file("blabber/server")).dependsOn(blabberContracts, serviceRuntime, serviceAuth % "compile->compile;test->test", losslessJson, modelHttp, retrievalCore, retrievalPostgres).settings(serviceSettings ++ baboonAssemblySettings).settings(
+  name := "blabber-server",
+  Compile / unmanagedResourceDirectories += baseDirectory.value.getParentFile / "migrations",
+  Compile / mainClass := Some("blabber.Main"),
+  assembly / mainClass := Some("blabber.Main"),
+  assembly / assemblyJarName := "blabber-server.jar"
+)
 lazy val ritesServer = project.in(file("rites/server")).dependsOn(ritesContracts, serviceRuntime).settings(serviceSettings ++ baboonAssemblySettings ++ validationInventorySettings).settings(
   name := "rites-server",
   Compile / unmanagedResourceDirectories += baseDirectory.value.getParentFile / "migrations",
@@ -196,7 +204,7 @@ lazy val ontologyServer = project.in(file("ontology/server")).dependsOn(ontology
   assembly / mainClass := Some("ontology.Main"),
   assembly / assemblyJarName := "ontology-server.jar"
 )
-lazy val root = project.in(file(".")).aggregate(ontologyContracts, ontologyServer, baboonRuntime, contracts, chronicleServer, losslessJson, manureStorage, serviceRuntime, serviceAuth, modelHttp, retrievalCore, retrievalPostgres, haystackContracts, manureContracts, ritesContracts, haystackServer, manureServer, ritesServer).settings(
+lazy val root = project.in(file(".")).aggregate(ontologyContracts, ontologyServer, baboonRuntime, contracts, chronicleServer, losslessJson, manureStorage, serviceRuntime, serviceAuth, modelHttp, retrievalCore, retrievalPostgres, haystackContracts, blabberContracts, manureContracts, ritesContracts, haystackServer, blabberServer, manureServer, ritesServer).settings(
   name := "backend-foundation",
   publish / skip := true,
   cleanFiles += baseDirectory.value / "target" / "contracts-coassembly.jar",
@@ -205,6 +213,7 @@ lazy val root = project.in(file(".")).aggregate(ontologyContracts, ontologyServe
       (baboonRuntime / Compile / compile).value,
       (contracts / Compile / compile).value,
       (haystackContracts / Compile / compile).value,
+      (blabberContracts / Compile / compile).value,
       (manureContracts / Compile / compile).value,
       (ritesContracts / Compile / compile).value,
       (ontologyContracts / Compile / compile).value
@@ -213,6 +222,7 @@ lazy val root = project.in(file(".")).aggregate(ontologyContracts, ontologyServe
       (baboonRuntime / Compile / classDirectory).value,
       (contracts / Compile / classDirectory).value,
       (haystackContracts / Compile / classDirectory).value,
+      (blabberContracts / Compile / classDirectory).value,
       (manureContracts / Compile / classDirectory).value,
       (ritesContracts / Compile / classDirectory).value,
       (ontologyContracts / Compile / classDirectory).value
@@ -222,10 +232,10 @@ lazy val root = project.in(file(".")).aggregate(ontologyContracts, ontologyServe
     owners.foreach { case (name, found) => require(found.size == 1, "duplicate coassembled class: " + name) }
     val runtime = files.filter(_._2.startsWith("baboon/runtime/"))
     require(runtime.nonEmpty && runtime.forall(_._1.toPath.startsWith(roots.head.toPath)), "noncanonical compiled runtime owner")
-    Seq("chronicle/api/", "haystack/api/", "manure/api/", "rites/api/", "rites/worker/", "ontology/api/").foreach(prefix => require(files.exists(_._2.startsWith(prefix)), "missing compiled domain: " + prefix))
+    Seq("chronicle/api/", "haystack/api/", "blabber/api/", "manure/api/", "rites/api/", "rites/worker/", "ontology/api/").foreach(prefix => require(files.exists(_._2.startsWith(prefix)), "missing compiled domain: " + prefix))
     val output = baseDirectory.value / "target" / "contracts-coassembly.jar"
     IO.zip(files.sortBy(_._2), output, Some(315532800000L))
-    streams.value.log.info("Coassembled all six current domains: " + files.size + " classes; " + runtime.size + " runtime classes from exactly one canonical owner")
+    streams.value.log.info("Coassembled all seven current domains: " + files.size + " classes; " + runtime.size + " runtime classes from exactly one canonical owner")
     output
   }
 )

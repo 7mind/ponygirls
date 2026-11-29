@@ -26,7 +26,7 @@ let
       lockTimeoutMs = 250;
       idleTransactionTimeoutMs = 1000;
       workMem = "4MB";
-    }; }) [ "haystack" "manure" "chronicle" ]);
+    }; }) [ "haystack" "manure" "chronicle" "blabber" ]);
   };
   policy = import ../postgres/policy.nix { inherit (pkgs) lib; inherit pkgs cfg; };
 in pkgs.runCommand "shared-postgresql-18-provider-rehearsal" {

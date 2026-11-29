@@ -86,7 +86,7 @@ def main():
             query('manure','manure','CREATE SCHEMA IF NOT EXISTS manure',ok=False)
             query('manure','manure',"DO $$ BEGIN IF to_regnamespace('manure') IS NULL THEN CREATE SCHEMA manure; END IF; END $$; CREATE TABLE manure.scoped_probe(id int);")
             check('manure-explicit-schema-grant-without-database-create',query('manure','manure',"SELECT has_database_privilege(current_user,current_database(),'CREATE')")=='f')
-            check('three-independent-databases' , query(admin, 'postgres', "SELECT count(*) FROM pg_database WHERE datname IN ('haystack','manure','chronicle')") == '3')
+            check('four-independent-databases' , query(admin, 'postgres', "SELECT count(*) FROM pg_database WHERE datname IN ('haystack','manure','chronicle','blabber')") == '4')
             hashes = {k: Path(d['passwordFile']).read_bytes() for k,d in config['databases'].items()}
             for role in config['databases']:
                 check(f'{role}-non-superuser', query(admin,'postgres',f"SELECT NOT (rolsuper OR rolcreatedb OR rolcreaterole OR rolreplication OR rolbypassrls) FROM pg_roles WHERE rolname='{role}'") == 't')
@@ -161,7 +161,7 @@ def main():
             def workload(role):
                 query(role,role,'SELECT pg_sleep(2)',ok=False)
                 return query(role,role,'SELECT count(*) FROM isolation_probe') == '1'
-            with concurrent.futures.ThreadPoolExecutor(max_workers=3) as pool:
+            with concurrent.futures.ThreadPoolExecutor(max_workers=len(config['databases'])) as pool:
                 check('mixed-workload-serving-survives-job-timeouts',all(pool.map(workload, config['databases'])))
             # Repeated provisioning must preserve secret bytes and state exactly.
             for key in config['databases']:
@@ -185,12 +185,12 @@ def main():
             result=run(pg+'/pg_restore','--clean','--if-exists','-d','haystack',str(dumps['haystack']),env=env)
             assert result.returncode == 0
             check('individual-database-logical-restore',query('haystack','haystack','SELECT payload FROM isolation_probe') == 'haystack')
-            check('unrelated-databases-unchanged-by-service-restore',all(query(k,k,'SELECT payload FROM isolation_probe') == k for k in ['manure','chronicle']))
+            check('unrelated-databases-unchanged-by-service-restore',all(query(k,k,'SELECT payload FROM isolation_probe') == k for k in config['databases'] if k != 'haystack'))
             stop()
             start()
             check('cluster-restart-reconnect',all(query(k,k,'SELECT payload FROM isolation_probe') == k for k in config['databases']))
             # Whole cluster logical restore rehearsed by recreating each database
-            # from full dump after dropping all three. Roles persist in this leg;
+            # from full dump after dropping every one. Roles persist in this leg;
             # globals are also verified in a separate fresh owned cluster below.
             for key in config['databases']:
                 query(admin,'postgres',f'DROP DATABASE "{key}"')

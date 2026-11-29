@@ -3,6 +3,37 @@
 let
   sources = pkgs.callPackage ../pkg/chronicle/source.nix { };
   suite = pkgs.callPackage ./sbt-suite.nix { inherit squishLib; };
+  ownedPostgres = pkgs.lib.concatStringsSep " " (pkgs.lib.mapAttrsToList (name: value: "${name}=${pkgs.lib.escapeShellArg value}")
+    (import ./owned-postgres-environment.nix { inherit pkgs; }));
+  withOwnedPostgres = "env ${ownedPostgres} python3 ${./with-owned-postgres.py}";
+  # The fixture interlock of blabber/scripts/test-postgres.sh: outside the owned fixture, with an unmarked fixture
+  # root, with a database named by the caller inside the fixture, or with a live fixture's root paired with a
+  # descriptor of another cluster or of another database of the same cluster, the runner refuses before it starts sbt.
+  blabberRefusals = pkgs.writeShellScript "blabber-test-postgres-refusals" ''
+    set -euo pipefail
+    refused() {
+      local reason=$1 status=0
+      shift
+      "$@" >refusal.log 2>&1 || status=$?
+      if [[ $status -ne 2 ]] || ! grep -qF "test-postgres.sh: refused: $reason" refusal.log; then
+        printf 'runner not refused (exit %s): %s\n' "$status" "$*" >&2; cat refusal.log >&2; exit 1
+      fi
+      printf 'refused: %s\n' "$(<refusal.log)"
+    }
+    descriptor='{"jdbcUrl":"jdbc:postgresql://127.0.0.1:1/other","user":"other","passwordFile":"/nonexistent"}'
+    outside='not inside the owned PostgreSQL fixture'
+    foreign="PONYGIRLS_TEST_DATABASE_BLABBER does not name the fixture's own database blabber"
+    refused "$outside" env -u PONYGIRLS_OWNED_FIXTURE_ROOT PONYGIRLS_TEST_DATABASE_BLABBER="$descriptor" bash blabber/scripts/test-postgres.sh
+    mkdir unmarked-fixture
+    printf 'something-else\n' > unmarked-fixture/.owned-test-only
+    refused "$outside" env PONYGIRLS_OWNED_FIXTURE_ROOT="$PWD/unmarked-fixture" PONYGIRLS_TEST_DATABASE_BLABBER="$descriptor" \
+      bash blabber/scripts/test-postgres.sh
+    refused 'BLABBER_TEST_JDBC is set' ${withOwnedPostgres} env BLABBER_TEST_JDBC=jdbc:postgresql://127.0.0.1:1/other bash blabber/scripts/test-postgres.sh
+    refused "$foreign" ${withOwnedPostgres} env PONYGIRLS_TEST_DATABASE_BLABBER="$descriptor" bash blabber/scripts/test-postgres.sh
+    refused "$foreign" ${withOwnedPostgres} bash -c \
+      'PONYGIRLS_TEST_DATABASE_BLABBER=$PONYGIRLS_TEST_DATABASE_HAYSTACK exec bash blabber/scripts/test-postgres.sh'
+    rm -r unmarked-fixture refusal.log
+  '';
 in {
   # Grouped runner: one forked JVM and one cluster per group, group count from NIX_BUILD_CORES.
   chronicle-backend-full = suite {
@@ -18,6 +49,14 @@ in {
     nativeBuildInputs = [ ];
     runner = "bash haystack/scripts/test-postgres-scala.sh";
     reports = [ "haystack/server/target/test-reports" ];
+  };
+  # The server suites on the owned fixture's database `blabber`, as its role without superuser rights.
+  blabber-jvm = suite {
+    name = "blabber-jvm";
+    source = sources.blabberJvmTests;
+    nativeBuildInputs = [ ];
+    runner = "bash ${blabberRefusals} && ${withOwnedPostgres} bash blabber/scripts/test-postgres.sh";
+    reports = [ "blabber/server/target/test-reports" ];
   };
   shared-jvm = suite {
     name = "shared-jvm";

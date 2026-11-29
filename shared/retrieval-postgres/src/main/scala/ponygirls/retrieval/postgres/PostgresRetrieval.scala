@@ -32,6 +32,16 @@ private[postgres] object Jdbc {
 private[postgres] final case class RetrievalPlan(sql: String,args: List[Jdbc.Value])
 final case class WorkClaim(jobId: String,sourceId: String,version: String,epoch: Long,fence: Long,run: String,profile: String,chunks: List[InputChunk],attempt: Int,preferenceEpoch: Long = 0L)
 
+/** How a store's semantic leg chooses its candidates. */
+enum SemanticScan {
+  /** The exact scan while the published chunks counted for a query are at most `exactScanChunks` (those in the query's
+    * scope for an account-controlled store, the whole namespace otherwise); above it the approximate HNSW scan. */
+  case Adaptive(exactScanChunks: Int)
+  /** Always the exact scan over the chunks the query may see: no count chooses the path and no approximate index is
+    * walked, so the candidates depend on authorised rows only. Its cost grows with the chunks in the query's scope. */
+  case Exact
+}
+
 object PostgresRetrieval {
   val MaxFilters = 64
   /** A failed attempt n is retried no earlier than min(RetryBase*2^(n-1), RetryCap) later; no attempt count is terminal. */
@@ -50,15 +60,25 @@ object PostgresRetrieval {
   * in that same transaction. Principal authentication/revocation is app-owned; this
   * is not a cache of a previously computed allowed-ID list.
   */
-final class PostgresRetrieval private[postgres](val namespace: String,val profile: Option[RetrievalProfile],private[postgres] val candidatesPerLeg: Int,private[postgres] val exactScanChunks: Int,indexing: Option[(IndexingService,IndexingPolicy)]) {
+final class PostgresRetrieval private[postgres](val namespace: String,val profile: Option[RetrievalProfile],private[postgres] val candidatesPerLeg: Int,private[postgres] val scan: SemanticScan,indexing: Option[(IndexingService,IndexingPolicy)]) {
   import Jdbc.*
+  private[postgres] def this(namespace: String,profile: Option[RetrievalProfile],candidatesPerLeg: Int,exactScanChunks: Int,indexing: Option[(IndexingService,IndexingPolicy)]) =
+    this(namespace,profile,candidatesPerLeg,SemanticScan.Adaptive(exactScanChunks),indexing)
   def this(namespace: String,profile: Option[RetrievalProfile],candidatesPerLeg: Int,exactScanChunks: Int) = this(namespace,profile,candidatesPerLeg,exactScanChunks,None)
+  /** Without account control, with the semantic scan named. */
+  def this(namespace: String,profile: Option[RetrievalProfile],candidatesPerLeg: Int,scan: SemanticScan) = this(namespace,profile,candidatesPerLeg,scan,None)
+  /** Account-controlled, with the semantic scan named. */
+  def this(namespace: String,profile: Option[RetrievalProfile],service: IndexingService,policy: IndexingPolicy,scan: SemanticScan) =
+    this(namespace,profile,CandidatePolicy.candidatesPerLeg,scan,Some(service->policy))
   def this(namespace: String,profile: Option[RetrievalProfile]) = this(namespace,profile,CandidatePolicy.candidatesPerLeg,CandidatePolicy.exactScanChunks,None)
   def this(namespace: String,profile: Option[RetrievalProfile],service: IndexingService,policy: IndexingPolicy) =
     this(namespace,profile,CandidatePolicy.candidatesPerLeg,CandidatePolicy.exactScanChunks,Some(service->policy))
   private[postgres] val controlsIndexing: Boolean = indexing.nonEmpty
   RetrievalChecks(candidatesPerLeg>0,"config","candidate window must be positive")
-  RetrievalChecks(exactScanChunks>=0,"config","exact-scan threshold must not be negative")
+  scan match {
+    case SemanticScan.Adaptive(exactScanChunks) => RetrievalChecks(exactScanChunks>=0,"config","exact-scan threshold must not be negative")
+    case SemanticScan.Exact => ()
+  }
   private def rankingLimit(mode: RetrievalMode): Int = if(mode==RetrievalMode.Hybrid) candidatesPerLeg*2 else candidatesPerLeg
   RetrievalChecks.text(namespace,128)
   profile.foreach(_.validate())
@@ -126,8 +146,10 @@ final class PostgresRetrieval private[postgres](val namespace: String,val profil
     RetrievalChecks(source.id.nonEmpty && source.version.nonEmpty && source.chunks.size<=100000 && source.chunks.map(_.id).distinct.size==source.chunks.size,"invalid","invalid source projection")
     RetrievalChecks(source.attributes.map(_.key).distinct.size==source.attributes.size,"invalid","duplicate projection attribute")
     val id=key(source.id); val version=key(source.version); val digest=inputDigest(source.chunks); val target=profile.fold("")(_.id)
-    exec(c,"INSERT INTO pony_retrieval_sources(namespace,id,version,input_digest,target_profile,head_generation) VALUES(?,?,?,?,?,?) ON CONFLICT DO NOTHING",ns,id,version,digest,target,UUID.randomUUID().toString)
-    val old=one(c,"SELECT version,input_digest,target_profile,epoch,head_generation,array_to_string(owner_keys,','),head_parked FROM pony_retrieval_sources WHERE namespace=? AND id=? FOR UPDATE",ns,id)(r => (r.getString(1),r.getString(2),r.getString(3),r.getLong(4),r.getString(5),r.getString(6),r.getBoolean(7))).get
+    // Creates or locks the row in one statement: a row deleted (purged) between finding and locking it is inserted afresh.
+    // Assigning the key column takes the FOR UPDATE lock strength of a locking read.
+    val old=one(c,"""INSERT INTO pony_retrieval_sources(namespace,id,version,input_digest,target_profile,head_generation) VALUES(?,?,?,?,?,?)
+      ON CONFLICT(namespace,id) DO UPDATE SET id=EXCLUDED.id RETURNING version,input_digest,target_profile,epoch,head_generation,array_to_string(owner_keys,','),head_parked""",ns,id,version,digest,target,UUID.randomUUID().toString)(r => (r.getString(1),r.getString(2),r.getString(3),r.getLong(4),r.getString(5),r.getString(6),r.getBoolean(7))).get
     val owners=if(controlsIndexing) encodedOwners(source.owners) else ""
     RetrievalChecks(old._1!=version || old._2==digest,"conflict","source version reused with different retrieval content")
     RetrievalChecks(!controlsIndexing || old._1!=version || old._6.isEmpty || old._6==owners,"conflict","source version reused with different indexing owners")
@@ -181,6 +203,21 @@ final class PostgresRetrieval private[postgres](val namespace: String,val profil
       // A later explicit same-version restore must rebuild, not resurrect a stranded job.
       exec(c,"DELETE FROM pony_retrieval_head_chunks WHERE namespace=? AND source_id=?",ns,encoded)
       if(controlsIndexing) clearParked(c,encoded)
+    }
+  }
+  /** Deletes every row derived from the source in this namespace, in every table that holds rows of a source; a no-op for an unknown
+    * id. The source row is locked first, as every writer locks it: a worker transaction holding it commits first and
+    * its rows are deleted here; a later call of a held claim finds neither source nor job and is refused as stale.
+    * Afterwards a projection of the same id is a new source: nothing binds its version to earlier content. */
+  def purge(c: Connection,id: String): Unit = {
+    transaction(c)
+    one(c,"SELECT id FROM pony_retrieval_sources WHERE namespace=? AND id=? FOR UPDATE",ns,key(id))(_.getString(1)).foreach { encoded =>
+      exec(c,"DELETE FROM pony_retrieval_accepted a USING pony_retrieval_jobs j WHERE a.namespace=? AND j.namespace=a.namespace AND j.id=a.job_id AND j.source_id=?",ns,encoded)
+      exec(c,"DELETE FROM pony_retrieval_jobs WHERE namespace=? AND source_id=?",ns,encoded)
+      exec(c,"DELETE FROM pony_retrieval_chunks WHERE namespace=? AND (source_id=? OR generation IN (SELECT id FROM pony_retrieval_generations WHERE namespace=? AND source_id=?))",ns,encoded,ns,encoded)
+      List("pony_retrieval_generations","pony_retrieval_head_chunks","pony_retrieval_parked_chunks","pony_retrieval_attributes","pony_retrieval_audience")
+        .foreach(table => exec(c,s"DELETE FROM $table WHERE namespace=? AND source_id=?",ns,encoded))
+      exec(c,"DELETE FROM pony_retrieval_sources WHERE namespace=? AND id=?",ns,encoded)
     }
   }
   /** `now` (caller's retry clock) decides back-off and expiry; leases use the database clock.
@@ -276,21 +313,30 @@ final class PostgresRetrieval private[postgres](val namespace: String,val profil
     exec(c,"UPDATE pony_retrieval_jobs SET state='Queued',lease_until=NULL,not_before=? WHERE namespace=? AND id=?",retryAt,ns,claim.jobId)
     retryAt
   }
+  /** Encoded keys are base64url: a comma never occurs in one. */
+  private def principalKeys(principals: Principals): String = {
+    Principals.check(principals)
+    principals.values.iterator.map(key).toList.sorted.mkString(",")
+  }
+  /** The audience matches when it holds any of the query's principals. */
   private def authorization(query: RetrievalQuery): (String,List[Value]) = {
     val attributes=query.filters.map {
       case AttributeFilter.Equal(_,_) => " AND EXISTS(SELECT 1 FROM pony_retrieval_attributes f WHERE f.namespace=s.namespace AND f.source_id=s.id AND f.key=? AND f.value=?)"
     }.mkString
     val arguments=query.filters.toList.flatMap { case AttributeFilter.Equal(k,v) => List[Value](k.value,bytes(v.value)) }
-    ("s.namespace=? AND s.eligible AND (? OR NOT s.archived) AND (s.expires_at IS NULL OR s.expires_at>?) AND EXISTS(SELECT 1 FROM pony_retrieval_audience acl WHERE acl.namespace=s.namespace AND acl.source_id=s.id AND acl.principal=?)"+attributes,List[Value](ns,query.includeArchived,query.now.value,key(query.principal))++arguments)
+    ("s.namespace=? AND s.eligible AND (? OR NOT s.archived) AND (s.expires_at IS NULL OR s.expires_at>?) AND EXISTS(SELECT 1 FROM pony_retrieval_audience acl WHERE acl.namespace=s.namespace AND acl.source_id=s.id AND acl.principal=ANY(string_to_array(?,',')))"+attributes,List[Value](ns,query.includeArchived,query.now.value,principalKeys(query.principals))++arguments)
   }
   /** Decided per query, from a count bounded at threshold + 1. In controlled stores hidden data cannot force ANN. */
-  private def exactScan(c: Connection,base: String,baseArgs: List[Value]): Boolean = {
-    val (scope,args)=if(controlsIndexing) (base,baseArgs) else ("ch.namespace=?",List[Value](ns))
-    one(c,s"SELECT count(*) FROM (SELECT 1 FROM pony_retrieval_chunks ch WHERE $scope LIMIT ?) bounded",(args:+(exactScanChunks.toLong+1))*)(_.getLong(1)).exists(_<=exactScanChunks)
+  private def exactScan(c: Connection,base: String,baseArgs: List[Value]): Boolean = scan match {
+    case SemanticScan.Exact => true
+    case SemanticScan.Adaptive(exactScanChunks) =>
+      val (scope,args)=if(controlsIndexing) (base,baseArgs) else ("ch.namespace=?",List[Value](ns))
+      one(c,s"SELECT count(*) FROM (SELECT 1 FROM pony_retrieval_chunks ch WHERE $scope LIMIT ?) bounded",(args:+(exactScanChunks.toLong+1))*)(_.getLong(1)).exists(_<=exactScanChunks)
   }
   private[postgres] def plan(c: Connection,query: RetrievalQuery,vector: Option[List[Double]]): RetrievalPlan = {
     transaction(c)
-    RetrievalChecks(query.principal.nonEmpty && query.text.length<=2048 && query.offset>=0 && query.limit>=1 && query.filters.size<=PostgresRetrieval.MaxFilters,"invalid","invalid retrieval query")
+    Principals.check(query.principals)
+    RetrievalChecks(query.text.length<=2048 && query.offset>=0 && query.limit>=1 && query.filters.size<=PostgresRetrieval.MaxFilters,"invalid","invalid retrieval query")
     val semantic=query.mode!=RetrievalMode.Lexical
     RetrievalChecks(!semantic || query.offset<rankingLimit(query.mode),"invalid","offset exceeds candidate ranking window")
     val (scope,scopeArgs)=authorization(query)
@@ -358,7 +404,7 @@ final class PostgresRetrieval private[postgres](val namespace: String,val profil
   /** Delivery-time reauthorization on a fresh snapshot, including the pinned indexed version's own policy. */
   def visible(c: Connection,query: RetrievalQuery,hit: RetrievalHit): Boolean = visibleSource(c,query,hit.id,Some(hit))
   private def visibleSource(c: Connection,query: RetrievalQuery,id: String,hit: Option[RetrievalHit]): Boolean = {
-    transaction(c); val (scope,args)=authorization(query)
+    transaction(c); Principals.check(query.principals); val (scope,args)=authorization(query)
     def scoped(extra: String,extraArgs: List[Value]): Boolean =
       one(c,s"SELECT 1 FROM pony_retrieval_sources s WHERE $scope AND s.id=?$extra",(args++List[Value](key(id))++extraArgs)*)(_ => true).contains(true)
     if(!controlsIndexing) scoped("",Nil)

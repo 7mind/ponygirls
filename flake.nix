@@ -430,6 +430,7 @@
           ontology-web = pkgs.callPackage ./nix/pkg/ontology/web.nix { };
         } // pkgs.lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux {
           chronicle = self.lib.mkChroniclePackage { inherit pkgs; };
+          blabber = self.lib.mkBlabberPackage { inherit pkgs; };
           rites = self.lib.mkRitesPackage { inherit pkgs; };
           ontology = self.lib.mkOntologyPackage { inherit pkgs; };
           ontology-worker = self.packages.${system}.ontology.worker;
@@ -1148,6 +1149,49 @@
             node --test tests/*.test.ts tests/*.test.mjs
             touch $out
           '';
+          # The Blabber extension: type check, then its Node suites (the in-memory service of the shared client
+          # contract suite on a manual clock; the suite itself with the extension's HTTP client against that service
+          # behind its loopback bridge). The suite is imported by its path in the repository, so both trees keep
+          # their places: the extension under nix/pkg/pi-extensions, the suite under blabber/contract-suite, which
+          # resolves the generated codecs and the Node type declarations as the check blabber-contract-suite does.
+          ponygirls-blabber = pkgs.runCommand "ponygirls-blabber-test" {
+            nativeBuildInputs = [ pkgs.nodejs pkgs.typescript pkgs.python3 ];
+            PI_BLABBER_SDK_ROOT = "${self.packages.${system}.pi-coding-agent}/lib/node_modules/pi-monorepo";
+            PI_OFFLINE = "1";
+            PI_TELEMETRY = "0";
+          } ''
+            export HOME=$TMPDIR
+            mkdir -p nix/pkg/pi-extensions blabber
+            cp -r ${./blabber/contract-suite} blabber/contract-suite
+            cp -r ${./blabber/api-shapes} blabber/api-shapes
+            chmod -R u+w blabber/contract-suite blabber/api-shapes
+            mkdir -p blabber/contract-suite/node_modules/@ponygirls
+            ln -s ${self.packages.${system}.ponygirls-pi-extensions}/node_modules/@ponygirls/blabber-api blabber/contract-suite/node_modules/@ponygirls/blabber-api
+            ln -s "$PI_BLABBER_SDK_ROOT/node_modules/@types" blabber/contract-suite/node_modules/@types
+            cp -r ${./nix/pkg/pi-extensions/ponygirls-blabber} nix/pkg/pi-extensions/ponygirls-blabber
+            chmod -R u+w nix/pkg/pi-extensions/ponygirls-blabber
+            cd nix/pkg/pi-extensions/ponygirls-blabber
+            mkdir -p node_modules/@earendil-works node_modules/@ponygirls
+            ln -s ${self.packages.${system}.ponygirls-pi-extensions}/node_modules/@ponygirls/blabber-api node_modules/@ponygirls/blabber-api
+            ln -s ${self.packages.${system}.ponygirls-pi-ui} node_modules/@ponygirls/pi-ui
+            ln -s ${self.packages.${system}.ponygirls-pi-settings} node_modules/@ponygirls/pi-settings
+            ln -s "$PI_BLABBER_SDK_ROOT" node_modules/@earendil-works/pi-coding-agent
+            ln -s "$PI_BLABBER_SDK_ROOT/node_modules/@earendil-works/pi-tui" node_modules/@earendil-works/pi-tui
+            ln -s "$PI_BLABBER_SDK_ROOT/node_modules/typebox" node_modules/typebox
+            ln -s "$PI_BLABBER_SDK_ROOT/node_modules/@types" node_modules/@types
+            tsc -p tsconfig.json
+            mkdir -p "$out/node"
+            status=0
+            # The sandbox's output is a terminal: without NO_COLOR a failure message carries ANSI sequences into the JUnit
+            # XML, and the gate crashes instead of reporting.
+            NO_COLOR=1 node --test --test-reporter=spec --test-reporter-destination=stdout \
+              --test-reporter=junit --test-reporter-destination="$out/node/ponygirls-blabber.xml" \
+              tests/*.test.ts tests/*.test.mjs || status=$?
+            python3 ${./scripts/junit-gate.py} --counts "$out/counts.json" "$out/node"
+            exit "$status"
+          '';
+          blabber-hm-eval = import ./nix/tests/blabber-hm-eval.nix { inherit pkgs nixpkgs inputs; };
+          blabber-contract-suite = import ./nix/tests/blabber-contract-suite.nix { inherit pkgs; piExtensions = self.packages.${system}.ponygirls-pi-extensions; piSdk = self.packages.${system}.pi-coding-agent; };
           ponygirls-tokemon = pkgs.runCommand "ponygirls-tokemon-test" {
             nativeBuildInputs = [ pkgs.nodejs pkgs.typescript pkgs.python3 ];
             PI_SDK_ROOT = "${self.packages.${system}.pi-coding-agent}/lib/node_modules/pi-monorepo";
@@ -1286,7 +1330,7 @@
           chronicle-backend = self.packages.${system}.chronicle.backendValidation;
           chronicle-protocol = self.packages.${system}.chronicle.protocolValidation;
           inherit (import ./nix/tests/jvm-suites.nix { inherit pkgs; squishLib = inputs.squish.lib; })
-            chronicle-backend-full haystack-jvm shared-jvm;
+            chronicle-backend-full haystack-jvm blabber-jvm shared-jvm;
           chronicle-browser = pkgs.callPackage ./nix/tests/chronicle-browser.nix { };
           chronicle-account-e2e = pkgs.callPackage ./nix/tests/chronicle-account-e2e.nix {
             chroniclePackage = self.packages.${system}.chronicle;
@@ -1314,6 +1358,20 @@
             fixtureTools = self.packages.${system}.service-test-fixture-tools;
           };
           haystack-native = import ./nix/tests/haystack-native.nix { inherit pkgs; haystackPackage = self.packages.${system}.haystack; };
+          blabber = self.packages.${system}.blabber;
+          blabber-native = import ./nix/tests/blabber-native.nix { inherit pkgs; blabberPackage = self.packages.${system}.blabber; };
+          # The contract suite's real-server world against the packaged native executable on the owned fixture (U12).
+          blabber-contract-native = import ./nix/tests/blabber-contract-native.nix {
+            inherit pkgs;
+            blabberPackage = self.packages.${system}.blabber;
+            piExtensions = self.packages.${system}.ponygirls-pi-extensions;
+          };
+          # The dashboard in Chromium against the contract suite's in-memory service (U15); the package's build holds the
+          # dashboard's type check and Node cases.
+          blabber-browser = pkgs.callPackage ./nix/tests/blabber-browser.nix { blabberWeb = self.packages.${system}.blabber.web; };
+          blabber-hm-server = import ./nix/tests/blabber-hm-server.nix { inherit pkgs; blabberPackage = self.packages.${system}.blabber; };
+          # The listener the stack renders for Blabber, run by nginx in front of a recording stub backend.
+          blabber-proxy = import ./nix/tests/blabber-proxy.nix { inherit pkgs; };
           chronicle-operations-example = import ./nix/tests/chronicle-operations-example.nix { inherit pkgs nixpkgs inputs; ponygirls = self; };
           readme-hm-server = import ./nix/tests/readme-hm-server.nix { inherit pkgs inputs; ponygirls = self; };
           shared-services-modules = import ./nix/tests/shared-services-modules.nix { inherit pkgs nixpkgs inputs; };
@@ -1439,6 +1497,10 @@
               inherit (checks) manure manure-backend manure-native manure-client manure-config manure-direct-jni
                 manure-posix-acceptance manure-nixos-eval manure-hm-eval shared-jvm account-web-browser;
             };
+            blabber = {
+              inherit (checks) blabber blabber-jvm blabber-native blabber-contract-native blabber-browser blabber-contract-suite blabber-hm-eval blabber-hm-server blabber-proxy
+                ponygirls-blabber shared-jvm account-web-browser;
+            };
             crossService = {
               inherit (checks) shared-services-modules service-accounts service-cli-hm shared-postgres shared-postgres-modules
                 provider-credential-transports agentic-services-credentials agentic-services-hm-eval runtime-token oci-images
@@ -1448,7 +1510,8 @@
             verify-chronicle = pkgs.linkFarm "verify-chronicle" chronicle;
             verify-haystack = pkgs.linkFarm "verify-haystack" haystack;
             verify-manure = pkgs.linkFarm "verify-manure" manure;
-            verify-all = pkgs.linkFarm "verify-all" (chronicle // haystack // manure // crossService);
+            verify-blabber = pkgs.linkFarm "verify-blabber" blabber;
+            verify-all = pkgs.linkFarm "verify-all" (chronicle // haystack // manure // blabber // crossService);
             onDemand = {
               manure-vm = import ./nix/tests/manure-vm.nix {
                 inherit pkgs nixpkgs;
@@ -1478,6 +1541,7 @@
         lib.mkChronicleClientPackage = { pkgs }: pkgs.callPackage ./nix/pkg/chronicle/client.nix { };
         lib.mkManureClientPackage = { pkgs }: pkgs.callPackage ./nix/pkg/manure/client.nix { };
         lib.mkManurePackage = { pkgs }: pkgs.callPackage ./nix/pkg/manure/package.nix { squishLib = inputs.squish.lib; };
+        lib.mkBlabberPackage = { pkgs }: pkgs.callPackage ./nix/pkg/blabber/package.nix { squishLib = inputs.squish.lib; };
         lib.mkChroniclePackage = { pkgs }: pkgs.callPackage ./nix/pkg/chronicle/server.nix { squishLib = inputs.squish.lib; };
         lib.mkOntologyPackage = { pkgs }: pkgs.callPackage ./nix/pkg/ontology/package.nix {
           squishLib = inputs.squish.lib;

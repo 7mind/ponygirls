@@ -493,6 +493,7 @@ in
         "subagents-policy.json"
         "historian-defaults.json"
         "historian-chronicle-defaults.json"
+        "blabber.json"
         "AGENTS.md"
         "APPEND_SYSTEM.md"
         "prompts"
