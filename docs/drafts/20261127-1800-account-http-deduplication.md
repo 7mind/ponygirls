@@ -1093,7 +1093,7 @@ admission. Chronicle's window and its second-factor and lock checks read `Clock.
 wiring. The account route's `503` for a failure that was not a database outage carried no `Retry-After` with accounts
 from the configuration only.
 
-**Reproductions** (commit `48418bbd`, `LoginAttemptsHttpTest`, each run on `f84bba08`; PostgreSQL, the routes called in
+**Reproductions** (commit `47dc0753`, `LoginAttemptsHttpTest`, each run on `f84bba08`; PostgreSQL, the routes called in
 process from a client address per case, `Auth`'s database and the logger recorded, a controlled clock in the wiring):
 with accounts from the configuration only, on both routes, the eleventh wrong password of a client within a minute was
 verified (`200` instead of `429` with `Retry-After: 40`); a refused attempt read its body (both routes with accounts from
@@ -1106,7 +1106,7 @@ Passed on `f84bba08` by design and kept as guards: the refused attempt and the c
 imperative accounts on, the gate case of the account route with imperative accounts on, and a second factor still required, a pending and a locked
 account keeping their slots with imperative accounts on.
 
-**What was built** (commit `3e068591`), as the rulings of part B state it:
+**What was built** (commit `8a60baf0`), as the rulings of part B state it:
 
 1. One order on all four paths: the route's checks that read no body and no database (`noUrlSecrets`, Origin, no
    `Authorization`; on the account route `accountBoundary`: Host, Origin, the cookie and header counts, `Content-Type`),
@@ -1166,19 +1166,19 @@ until now); a sign-in that succeeds does not use a slot; the account route's sig
 session (one transaction less when a cookie comes with it). The client rule is part A's: behind the reverse proxy the
 right-most `X-Forwarded-For` element from a loopback peer, an IPv6 /64 as one client.
 
-**Verification (inner loop)** of the code at `3e068591`: Chronicle backend (`chronicle/scripts/test.sh backend`, 16 groups;
+**Verification (inner loop)** of the code at `8a60baf0`: Chronicle backend (`chronicle/scripts/test.sh backend`, 16 groups;
 load 23.79 at start) 166 suites, 1500 cases (part A's 1480 and the 20 cases of `LoginAttemptsHttpTest`). None failed,
 errored or was skipped. Not run: `scripts/verify`, native, browser, VM, the CLI and web suites (their code is unchanged),
 the real-server suites.
 
-**Review round** (two points and two advisories; the owner's rulings). Cases in commit `641c52f8`, the fix in `a5a83c4b`.
+**Review round** (two points and two advisories; the owner's rulings). Cases in commit `1ca18ba2`, the fix in `aedb14f5`.
 (1) No service-level sign-in entry is, or hands out, a reusable verifier. `Auth.configuredAccountLogin(dispatched, …)` was public and
 ignored its admission, so two calls with one admission verified twice. The configured fallback is now a private
 `DeclarativeLogin` of `Auth`, handed out only by `Auth.dispatchedLogin(api, attempt, access, request)`, which passes it to
 `ImperativeAccountApi.login` together with the admission that call uses first. The service-level sign-in entries are
 `accountLogin(attempt, …)`, `legacyLogin(attempt, …)` and `dispatchedLogin`; a transaction's account core still
 verifies without an admission (the narrowing in item 4 above; recorded below). A call of `auth.configuredAccountLogin(attempt, login, password)` from outside `Auth` no longer
-compiles (a case checks the compiler's errors; on `fadd0da0` there were none). The replay guard now covers every service-level
+compiles (a case checks the compiler's errors; on `44910578` there were none). The replay guard now covers every service-level
 entry in both modes, the dispatcher's sign-in of a configured account (its fallback) and of an in-service account included:
 the first use begins a transaction, a repeat with the same admission raises `IllegalStateException` and begins no
 transaction and prepares no statement, so it reaches no verification (every verification of these entries runs inside a
@@ -1208,11 +1208,11 @@ when it cannot open a TOTP secret to check a code, and the legacy request carrie
 header (the shipped nginx configurations set it to `$remote_addr`); the backend port must not be reachable by untrusted
 local users, who could otherwise choose their bucket.
 
-**Verification (inner loop)** of the code at `a5a83c4b`: Chronicle backend (`chronicle/scripts/test.sh backend`, 16 groups;
+**Verification (inner loop)** of the code at `aedb14f5`: Chronicle backend (`chronicle/scripts/test.sh backend`, 16 groups;
 load 14.52 at start) 166 suites, 1508 cases (eight more: `LoginAttemptsHttpTest` 26, the characterisation 18). None
 failed, errored or was skipped.
 
-**Last list** (five points of a focused review; the owner's rulings; cases in commit `8d244962`). (1) The access check
+**Last list** (five points of a focused review; the owner's rulings; cases in commit `631c665d`). (1) The access check
 calls the current members with correctly typed arguments, `auth.configuredFallback.login("a", "synthetic", None)` and
 `auth.configuredAccountLogin(c, "a", "synthetic")` with a `java.sql.Connection`, and requires the compiler's error
 "<member> cannot be accessed as a member of"; with `private` removed from both (a temporary edit, reverted) both cases
@@ -1223,7 +1223,7 @@ assertion of the window's `429` is named as the window's. (3) No raw response bo
 `Origin` and `Authorization` only and selects its cookie later, without the ambiguity check; unchanged) and the
 unauthenticated operations that are limited, by name. (5) Declined as code: the admission is a guarantee of the
 service-level sign-in entries only (item 4 above; "Recorded, not fixed"); the shared README and the comment of
-`LoginAttempt` say so. Verification (inner loop) of the code at `8d244962` with the comment of `AttemptLimiter.scala`:
+`LoginAttempt` say so. Verification (inner loop) of the code at `631c665d` with the comment of `AttemptLimiter.scala`:
 Chronicle backend (16 groups; load 19.93 at start) 166 suites, 1509 cases; none failed, errored or was skipped;
 `serviceAuth` `Test/compile` (load 20.59) passed.
 
