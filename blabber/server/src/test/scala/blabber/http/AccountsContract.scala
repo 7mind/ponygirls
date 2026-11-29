@@ -507,6 +507,20 @@ abstract class AccountsContract(world: AccountsWorld) extends ChatSuite {
     } yield ()
   }
 
+  check("the sign-in window is one across the master switch: ten failures with imperative accounts off, then on, and the next attempt is refused") { f =>
+    val routes = f.routes
+    val keyFile = Accounts.file("totp.key", ponygirls.auth.Secrets.generate() + "\n")
+    val on = Accounts.config(Accounts.users).copy(accounts = Accounts.NoImperative.copy(enabled = true, keyFile = Some(keyFile), issuer = Some("Blabber")))
+    for {
+      _ = routes.clock.advance(1.minute)
+      tried <- (1 to 10).toVector.traverse(_ => routes.login("alice", "a wrong password").map(_._1.status))
+      _ = assertEquals(tried.distinct, Vector(401))
+      _ <- routes.reload(on).map(result => assert(result.isRight, "the configuration with imperative accounts is installed"))
+      limited <- routes.login("alice", Accounts.password("alice")).map(_._1)
+      _ = assertEquals((limited.status, limited.header("Retry-After").contains("60"), limited.code), (429, true, Some("rate-limited")))
+    } yield ()
+  }
+
   // ---- what ends a credential, and what changes an account ----
 
   /** A pull of `token`'s session that waits, started once its first read has read nothing (a barrier of the store). */

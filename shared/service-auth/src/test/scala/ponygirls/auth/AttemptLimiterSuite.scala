@@ -42,6 +42,23 @@ final class AttemptLimiterSuite extends munit.FunSuite {
     assert(limiter.reserveSignup("192.0.2.1").isLeft)
   }
 
+  test("every per-address window counts a client by its bucket: an IPv6 /64, an IPv4 address with its mapped form, one bucket for every unknown address") {
+    val limiter = new AttemptLimiter(Capacity, new MovableClock(start))
+    def fill(address: String): Unit =
+      (1 to RequestsPerAddress).foreach(n => assertEquals(limiter.request(address, CredentialEndpoint.Inspect), None, s"$address $n"))
+    fill("2001:db8:0:0:1::1")
+    assertEquals(limiter.request("2001:db8::ffff:2", CredentialEndpoint.Inspect), Some(RequestWindow))
+    assertEquals(limiter.request("2001:db8:0:1::1", CredentialEndpoint.Inspect), None)
+    fill("::ffff:192.0.2.7")
+    assertEquals(limiter.request("192.0.2.7", CredentialEndpoint.Inspect), Some(RequestWindow))
+    assertEquals(limiter.request("192.0.2.8", CredentialEndpoint.Inspect), None)
+    fill("unknown")
+    assertEquals(limiter.request("another unknown peer", CredentialEndpoint.Inspect), Some(RequestWindow))
+    assertEquals(limiter.request("192.0.2.9", CredentialEndpoint.Inspect), None)
+    (1 to SignupsPerAddress).foreach(n => assert(limiter.reserveSignup("2001:db8:0:2::1").isRight, s"signup $n"))
+    assertEquals(limiter.reserveSignup("2001:db8:0:2::2").left.toOption, Some(AddressSignupWindow))
+  }
+
   test("client address: the right-most forwarded element only behind a trusted peer, otherwise the socket peer") {
     val loopback = Set("127.0.0.1", "::1")
     for ((peer, forwarded, expected) <- Vector(

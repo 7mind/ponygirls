@@ -1,6 +1,6 @@
 package ponygirls.auth.http4s
 
-import cats.effect.IO
+import cats.effect.{Deferred, IO, Resource}
 import cats.effect.unsafe.{IORuntime, IORuntimeConfig, Scheduler}
 import io.circe.Json
 import java.nio.charset.StandardCharsets
@@ -115,10 +115,12 @@ abstract class AccountPlaneContract extends munit.FunSuite {
     val broken = new AtomicBoolean(false)
     val failBeforeCommit = new AtomicBoolean(false)
     val transactions = new AtomicInteger
+    /** Runs once, before the next transaction starts: a transaction that waits outside the store. */
+    val pause = new AtomicReference[IO[Unit]](IO.unit)
     /** `loginReplacing` is the only store operation that verifies a password. */
     val verifications = new AtomicInteger
     def afterCommit(failure: Throwable): Boolean = underlying.afterCommit(failure)
-    def transaction[A](work: AccountStore => A): IO[A] = IO.defer {
+    def transaction[A](work: AccountStore => A): IO[A] = IO.defer(pause.getAndSet(IO.unit)) *> IO.defer {
       transactions.incrementAndGet()
       if (broken.get) IO.raiseError(new IllegalStateException("synthetic storage outage"))
       else underlying.transaction { store =>
@@ -168,16 +170,17 @@ abstract class AccountPlaneContract extends munit.FunSuite {
     val plane = new AccountPlane[PlaneSnapshot](service, AccountPlaneSettings[PlaneSnapshot](
       current = () => snapshot.get, origins = _ => Policy, cookies = Cookies, cookieOrder = choices.order, respond = choices.respond,
       failureCode = choices.codes, status = status, audit = event => IO(events.add(event)).void, endSession = secret => IO(ended.add(secret)).void,
-      clientAddress = _ => "client-a", admitted = _ => admitted.incrementAndGet(),
+      clientAddress = r => r.headers.get(CIString(ClientName)).fold("client-a")(_.head.value), admitted = _ => admitted.incrementAndGet(),
       delivered = (response, a) => response.putHeaders(Header.Raw(CIString("X-Authority"), a.authority.userId)),
       bodyTimeout = 30.seconds, retryAfterOn503 = choices.retryAfterOn503, loginAdmission = choices.admission))
     def run(method: Method, path: String, body: Option[String], headers: (String, String)*): (Response[IO], Json) = {
       val plain = Request[IO](method, Uri.unsafeFromString(path))
-      val request = body.fold(plain)(plain.withEntity(_)).withHeaders(Headers(headers.map((name, value) => Header.Raw(CIString(name), value))*))
-      val response = plane.routes.lift(request).getOrElse(fail(s"not an account route: $path")).unsafeRunSync()
-      val text = response.as[String].unsafeRunSync()
-      (response, if (text.isEmpty) Json.Null else io.circe.parser.parse(text).fold(throw _, identity))
+      send(body.fold(plain)(plain.withEntity(_)).withHeaders(Headers(headers.map((name, value) => Header.Raw(CIString(name), value))*))).unsafeRunSync()
     }
+    def send(request: Request[IO]): IO[(Response[IO], Json)] =
+      plane.routes.lift(request).getOrElse(fail(s"not an account route: ${request.uri}")).flatMap { response =>
+        response.as[String].map(text => (response, if (text.isEmpty) Json.Null else io.circe.parser.parse(text).fold(throw _, identity)))
+      }
     def login(user: String, previous: Option[String] = None): String = {
       val (response, _) = run(Method.POST, "/api/account/v1/login", Some(s"""{"login":"$user","password":"$Password"}"""), (json ++ previous.map(session))*)
       assertEquals(response.status, Status.Ok)
@@ -192,8 +195,8 @@ abstract class AccountPlaneContract extends munit.FunSuite {
   private def setCookie(response: Response[IO]): Option[String] = response.headers.get(CIString("Set-Cookie")).map(_.head.value)
   private def cookieOf(response: Response[IO]): Option[String] = setCookie(response).map(_.takeWhile(_ != ';').dropWhile(_ != '=').drop(1)).filter(_.nonEmpty)
   private def code(body: Json): Option[String] = body.hcursor.downField("error").get[String]("code").toOption
-  private def world(choices: Choices = Defaults)(body: World => Unit): Unit = withStorage { storage =>
-    val (runtime, release) = ImperativeRuntime.resource(FrozenTime.clock, PasswordHasher.Pbkdf2).allocated.unsafeRunSync()
+  private def world(choices: Choices = Defaults, gate: Resource[IO, CredentialGate] = CredentialGate.resource)(body: World => Unit): Unit = withStorage { storage =>
+    val (runtime, release) = ImperativeRuntime.resource(FrozenTime.clock, PasswordHasher.Pbkdf2, gate).allocated.unsafeRunSync()
     try {
       val w = new World(storage, runtime, choices)
       w.service.install(w.snapshot.get).unsafeRunSync()
@@ -396,6 +399,123 @@ abstract class AccountPlaneContract extends munit.FunSuite {
       Vector(secret, Secrets.digest(secret)).foreach(value => assert(!text.contains(value), "a browser credential prints its secret or digest"))
     }
   }}
+
+  // ---- the per-client window of password sign-in attempts (fix 1) ----
+
+  private val LoginPath = "/api/account/v1/login"
+  private val ClientName = "X-Test-Client"
+  private val WrongLogin = """{"login":"alice","password":"synthetic-wrong-password"}"""
+  private val RightLogin = s"""{"login":"alice","password":"$Password"}"""
+  private val PlaneTotpSecret = "JBSWY3DPEHPK3PXPJBSWY3DPEHPK3PXP"
+  private val ImperativePassword = "synthetic imperative plane password"
+  /** The rest of the fixed clock's window: every attempt of these cases falls into its first instant. */
+  private val WholeWindow = "60"
+  private def from(client: String): (String, String) = ClientName -> client
+  private def attempt(w: World, client: String, body: String): (Response[IO], Json) = w.run(Method.POST, LoginPath, Some(body), (json :+ from(client))*)
+  private def retryAfter(response: Response[IO]): Option[String] = response.headers.get(CIString("Retry-After")).map(_.head.value)
+  /** A sign-in whose body comes from `body`, sent with the JSON headers from `client`. */
+  private def streamed(client: String, body: fs2.Stream[IO, Byte]): Request[IO] =
+    Request[IO](Method.POST, Uri.unsafeFromString(LoginPath)).withBodyStream(body)
+      .withHeaders(Headers((json :+ from(client)).map((name, value) => Header.Raw(CIString(name), value))*))
+  private def bytes(text: String): fs2.Stream[IO, Byte] = fs2.Stream.emits(text.getBytes(StandardCharsets.UTF_8)).covary[IO]
+  /** Nine wrong passwords from `client`, then its right one: refused with the whole window as `Retry-After` when an earlier
+    * attempt of `client` kept its slot. */
+  private def ninthWrongThenRefused(w: World, client: String): Unit = {
+    (1 to AttemptLimiter.RequestsPerAddress - 1).foreach(n => assertEquals(attempt(w, client, WrongLogin)._1.status, Status.Unauthorized, s"wrong password $n"))
+    val (refused, body) = attempt(w, client, RightLogin)
+    assertEquals((refused.status, code(body), retryAfter(refused), setCookie(refused)), (Status.TooManyRequests, Some("rate-limited"), Some(WholeWindow), None))
+  }
+  private lazy val selfService = switchedOn.copy(imperative = switchedOn.imperative.map(_.copy(signup = true, requireApproval = false)))
+  private def signUp(w: World, user: String, requireTotp: Boolean): Response[IO] = {
+    val totp = Totp.code(Totp.decodeSecret(PlaneTotpSecret).getOrElse(fail("secret")), Totp.stepAt(FrozenTime.Now))
+    w.run(Method.POST, "/api/account/v1/signup", Some(Json.obj("username" -> Json.fromString(user), "email" -> Json.fromString(s"$user@example.test"),
+      "password" -> Json.fromString(ImperativePassword), "totpSecret" -> Json.fromString(PlaneTotpSecret), "totpCode" -> Json.fromString(totp),
+      "requireTotp" -> Json.fromBoolean(requireTotp)).noSpaces), (json :+ from("192.0.2.200"))*)._1
+  }
+  private val modes: Vector[(String, () => PlaneSnapshot)] = Vector("imperative accounts off" -> (() => switchedOff), "imperative accounts on" -> (() => switchedOn))
+
+  modes.foreach { (mode, snapshot) =>
+    test(s"one client per IPv6 /64 and per IPv4 address, its IPv4-mapped form included ($mode)") { world() { w =>
+      w.snapshot.set(snapshot())
+      (1 to AttemptLimiter.RequestsPerAddress).foreach(n => assertEquals(attempt(w, "2001:db8:0:0:1::1", WrongLogin)._1.status, Status.Unauthorized, s"attempt $n"))
+      val (sameNetwork, _) = attempt(w, "2001:db8::ffff:2", RightLogin)
+      assertEquals((sameNetwork.status, retryAfter(sameNetwork)), (Status.TooManyRequests, Some(WholeWindow)))
+      assertEquals(attempt(w, "2001:db8:0:1::1", RightLogin)._1.status, Status.Ok)
+      (1 to AttemptLimiter.RequestsPerAddress).foreach(n => assertEquals(attempt(w, "::ffff:192.0.2.7", WrongLogin)._1.status, Status.Unauthorized, s"mapped attempt $n"))
+      val (plain, _) = attempt(w, "192.0.2.7", RightLogin)
+      assertEquals((plain.status, retryAfter(plain)), (Status.TooManyRequests, Some(WholeWindow)))
+      assertEquals(attempt(w, "192.0.2.8", RightLogin)._1.status, Status.Ok)
+    }}
+    test(s"an attempt that established a session gives its slot back ($mode)") { world() { w =>
+      w.snapshot.set(snapshot())
+      (1 to AttemptLimiter.RequestsPerAddress).foreach(n => assertEquals(attempt(w, "192.0.2.1", RightLogin)._1.status, Status.Ok, s"sign-in $n"))
+      assertEquals(attempt(w, "192.0.2.1", WrongLogin)._1.status, Status.Unauthorized)
+      ninthWrongThenRefused(w, "192.0.2.1")
+    }}
+    test(s"a refused attempt reads no body, verifies no password and answers 429 with Retry-After ($mode)") { world() { w =>
+      w.snapshot.set(snapshot())
+      (1 to AttemptLimiter.RequestsPerAddress).foreach(n => assertEquals(attempt(w, "192.0.2.1", WrongLogin)._1.status, Status.Unauthorized, s"attempt $n"))
+      val (verifications, transactions) = (w.store.verifications.get, w.store.transactions.get)
+      val pulled = new AtomicBoolean(false)
+      val (refused, body) = w.send(streamed("192.0.2.1", fs2.Stream.eval(IO(pulled.set(true))).drain ++ bytes(RightLogin))).unsafeRunSync()
+      assertEquals((refused.status, code(body), retryAfter(refused), setCookie(refused)), (Status.TooManyRequests, Some("rate-limited"), Some(WholeWindow), None))
+      assertEquals((pulled.get, w.store.verifications.get, w.store.transactions.get, w.events.size), (false, verifications, transactions, 0))
+    }}
+    test(s"each outcome other than a session keeps its slot: a wrong password, a body that is no sign-in, an error ($mode)") { world() { w =>
+      w.snapshot.set(snapshot())
+      assertEquals(attempt(w, "192.0.2.1", WrongLogin)._1.status, Status.Unauthorized)
+      ninthWrongThenRefused(w, "192.0.2.1")
+      assertEquals(attempt(w, "192.0.2.2", """{"login":"alice"}""")._1.status, Status.BadRequest)
+      ninthWrongThenRefused(w, "192.0.2.2")
+      w.store.broken.set(true)
+      assertEquals(attempt(w, "192.0.2.3", RightLogin)._1.status, Status.ServiceUnavailable)
+      w.store.broken.set(false)
+      ninthWrongThenRefused(w, "192.0.2.3")
+    }}
+    test(s"a cancelled attempt keeps its slot ($mode)") { world() { w =>
+      w.snapshot.set(snapshot())
+      val pulled = Deferred.unsafe[IO, Unit]
+      (for {
+        waiting <- w.send(streamed("192.0.2.1", fs2.Stream.eval(pulled.complete(())).drain ++ fs2.Stream.eval(IO.never[Unit]).drain ++ bytes(RightLogin))).start
+        _ <- pulled.get
+        _ <- waiting.cancel
+      } yield ()).unsafeRunSync()
+      ninthWrongThenRefused(w, "192.0.2.1")
+    }}
+  }
+  test("with imperative accounts on the window is consulted once per attempt: the eleventh wrong password is refused, not the sixth") { world() { w =>
+    w.snapshot.set(switchedOn)
+    (1 to AttemptLimiter.RequestsPerAddress).foreach(n => assertEquals(attempt(w, "192.0.2.1", WrongLogin)._1.status, Status.Unauthorized, s"attempt $n"))
+    assertEquals(attempt(w, "192.0.2.1", WrongLogin)._1.status, Status.TooManyRequests)
+    assertEquals(w.store.verifications.get, AttemptLimiter.RequestsPerAddress)
+  }}
+  test("a second factor still needed and an approval still needed keep their slots") { world() { w =>
+    w.snapshot.set(selfService)
+    assertEquals(signUp(w, "carol", requireTotp = true).status, Status.Ok)
+    assertEquals(code(attempt(w, "192.0.2.1", s"""{"login":"carol","password":"$ImperativePassword"}""")._2), Some("totp-required"))
+    ninthWrongThenRefused(w, "192.0.2.1")
+    w.snapshot.set(selfService.copy(imperative = selfService.imperative.map(_.copy(requireApproval = true))))
+    assertEquals(signUp(w, "dave", requireTotp = false).status, Status.Accepted)
+    assertEquals(code(attempt(w, "192.0.2.2", s"""{"login":"dave","password":"$ImperativePassword"}""")._2), Some("pending-approval"))
+    ninthWrongThenRefused(w, "192.0.2.2")
+  }}
+  test("with the credential gate full, a declared sign-in with imperative accounts off answers 503 with Retry-After, verifies nothing and keeps its slot") {
+    world(gate = CredentialGate.resource(1, 0)) { w =>
+      val (entered, release) = (Deferred.unsafe[IO, Unit], Deferred.unsafe[IO, Unit])
+      w.snapshot.set(switchedOn)
+      w.store.pause.set(entered.complete(()) *> release.get)
+      val holder = (w.send(streamed("192.0.2.9", bytes("""{"login":"nobody","password":"synthetic-wrong-password"}"""))).start <* entered.get).unsafeRunSync()
+      w.snapshot.set(switchedOff)
+      val (turnedAway, body) = attempt(w, "192.0.2.1", RightLogin)
+      val verified = w.store.verifications.get
+      release.complete(()).unsafeRunSync()
+      holder.joinWithNever.unsafeRunSync()
+      assertEquals((turnedAway.status, code(body), retryAfter(turnedAway), setCookie(turnedAway)),
+        (Status.ServiceUnavailable, Some("unavailable"), Some(ImperativeAccountApi.UnavailableRetryAfterSeconds.toString), None))
+      assertEquals(verified, 0)
+      ninthWrongThenRefused(w, "192.0.2.1")
+    }
+  }
 }
 
 /** BA: the types this stage added print no credential. */
