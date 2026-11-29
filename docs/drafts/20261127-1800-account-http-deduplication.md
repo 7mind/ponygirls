@@ -940,7 +940,9 @@ Chronicle and Manure are parts B and C.
    (sign-in, sign-up, recovery, inspection, redemption, successful sign-ups per address) uses the same bucket: one
    definition of a client. Audit events keep the full address.
 4. The refusal. `429` with the service's rate-limited body and always `Retry-After` (whole seconds, rounded up, at
-   least 1), written by the plane itself; no account is looked up before it; no log line or audit event.
+   least 1), written by the plane itself; no account is looked up before it; it causes no audit event and no credential
+   lookup; the service's ordinary request log writes its line as for every response (in Haystack without `userId` and
+   `tokenId`).
 5. The clock is the limiter's constructor parameter (`ImperativeRuntime.resource(clock, …)` in Haystack and Blabber).
 6. Memory: the window is one more map of the limiter with its bound (16,384 keys, expired windows purged, a new key
    refused while the map is still full).
@@ -1051,6 +1053,31 @@ sign-ins a minute from one client or depends on an IPv6 client being its own buc
 cases (PostgreSQL 8 and 232); Chronicle backend (8 groups; load 18.33) 165 suites, 1480 cases; Manure (4 groups; load
 31.04) 25 suites, 320 cases. None failed, errored or was skipped.
 
+**Last round** (five points of a focused review; the owner's rulings). (1) The plane marks its `429` of the window with
+the response attribute `AccountPlane.WindowRefusal`, and Haystack's request log looks no caller up for a response that
+carries it, whatever its label: before, the log decided from its label, computed from the raw path, while the route
+matches decoded segments, so `/api/account/v1/%6Cogin` reached the route, was refused, and the log's lookup began and
+committed a transaction. (2) The plane's one failure handling (`handled`) adds `Retry-After` to every `503` where the
+service chose so (`retryAfterOn503`), so a `503` raised outside the dispatcher carries it on every route: before, a sign-in
+whose body did not arrive in time, a declared sign-in whose store failed and the account read's `503` had none in
+Haystack (Blabber's own wrapper added it). (3) `LoginAttempt.use()` is public for the services' own verifying functions.
+(4) and (5) The texts above say exactly which requests count and what a refusal logs. Declined: a new identity for
+windows (recorded below). Cases (commit `2f5cc8ae`, failing on `290ab7d4` as stated): Haystack's refused attempt under the
+encoded path makes no JDBC call (before: a transaction begun and committed), with a control that an ordinary failed
+sign-in carrying a live session is logged with its `userId` and `tokenId`; the plane, both stores: a sign-in body that
+does not arrive within the body time limit (a test scheduler fires the fixture's timer; both modes), a declared sign-in
+whose store fails: `503 unavailable` with `Retry-After: 5` (before: none). Changed on purpose: "a 503 raised outside the
+dispatcher on its routes carries Retry-After exactly when chosen": the account read's `503` was asserted without
+`Retry-After` in both variants (old: `None`); now with `5` when chosen and none otherwise (new: `Option.when(retry)("5")`),
+with its body code asserted too.
+
+For parts B and C, besides the notes above: Haystack labels requests and decides its static and `/mcp` branches from the
+raw path while its routes match decoded segments; nothing in this fix depends on it any more.
+
+**Verification (inner loop)** of the code at `70be2fb6`, each run started with the one-minute load below 60: shared
+(load 26.46) 56 suites, 543 cases; Haystack JVM (load 41.27) 44 suites, 770 cases; Blabber (load 21.96) 20 suites, 666
+cases (PostgreSQL 8 and 232); Chronicle and Manure `Test/compile` (load 38.08). None failed, errored or was skipped.
+
 ## Recorded, not fixed
 
 Each item was noticed and deliberately left. "Read" means read from the code; "reproduced" means a test or run
@@ -1127,6 +1154,10 @@ showed it.
   (`POST /profile/password`), replacing the second factor's secret (`POST /profile/totp`), setting the administrator
   flag (`POST /admin/users/{username}/admin`) and issuing a reset (`POST /admin/users/{username}/reset`). Not decided.
   Read.
+- Fix 1: a window is identified by its start instant, so a slot is given back to another window of the same client if,
+  and only if, the clock returns to exactly that instant after the first window was purged; the effect is one more
+  attempt for that client. A new identity for windows would touch every per-address window of the limiter for a case
+  that needs the server's clock to repeat an instant: declined. Read.
 - Fix 1: the sign-in window's table holds 16,384 client buckets; when it is full, a new client is refused for up to a
   minute. Filling it takes that many distinct IPv4 addresses or IPv6 /64 networks within a minute; saturating the gate
   takes far fewer. Read.

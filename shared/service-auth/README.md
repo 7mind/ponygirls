@@ -112,7 +112,7 @@ security events). `AccountPlaneSettings` carries the service's choices: its
 transport configuration supplier and origin policy, cookie names and attribute order,
 JSON responses, failure codes and statuses, the audit sink, what ends with a session,
 the client address, its admission and labelling of authenticated requests, the body
-timeout and `Retry-After` on a `503` outside the dispatcher. Every password sign-in
+timeout and `Retry-After` on every `503` of the plane. Every password sign-in
 (`POST /login`, imperative accounts on or off) passes the boundary, then the per-client
 sign-in window (a full one is `429` with `Retry-After`, before the body is read), then
 its body is read, then its password is verified in the credential gate (a full one is
@@ -255,7 +255,11 @@ established when the dispatcher's reply sets one or the declared sign-in returne
 `ImperativeAccountApi.admitLogin` is the bracket around `ImperativeAccountApi.login`
 alone, settled by the dispatcher's reply, for a service that consults the window where
 its sign-in has read the body (Chronicle and Manure until their own adoption), answering
-the dispatcher's `429`. A client is its `ClientBucket`:
+the dispatcher's `429`. `LoginAttempt.use()` is public, so that a service's own verifying
+function can consume an admission; it can only make a later verification fail, while
+making an admission and giving a slot back stay private to the limiter. The plane marks
+its `429` of the window with the response attribute `AccountPlane.WindowRefusal`, so that
+a service's own layers (a request log) look no caller up for it. A client is its `ClientBucket`:
 an IPv4 address (an IPv4-mapped IPv6 address too) is its own bucket, an IPv6 address
 counts by its /64, and every address that is not an IP literal is one bucket; every
 per-address window of the limiter uses it, the audit events keep the full address. With
@@ -283,6 +287,9 @@ Recorded, not built (fix 1):
   password's check), setting the administrator flag (`POST /admin/users/{username}/admin`)
   and issuing a reset (`POST /admin/users/{username}/reset`), both a fresh proof of the
   actor's password. Not decided.
+- A window is identified by its start instant, so a slot is given back to another window
+  of the same client if, and only if, the clock returns to exactly that instant after
+  the first window was purged; the effect is one more attempt for that client.
 - The sign-in window's table holds 16,384 client buckets; when it is full, a new client
   is refused for up to a minute. Filling it takes that many distinct IPv4 addresses or
   IPv6 /64 networks within a minute; saturating the gate takes far fewer.
