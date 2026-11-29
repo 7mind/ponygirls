@@ -1,6 +1,17 @@
 # Blabber: the product step (design, staged plan, decisions)
 
-Status of this revision (revision 5, 2026-11-29, about 00:30 UTC): revision 4 brought in line with `product/blabber` at
+Status (revision 5 with the changes after it, 2026-11-29, about 19:20 UTC; section "Changes after revision 5"): the
+product is on `main`. By the owner's decision Q240 `product/blabber` at `0382116a` was merged into `main` as the one
+merge `4c36d43b` and verified there; the landing pushed and deployed nothing (on the push since, section "Changes after
+revision 5"), and deploying is the owner's step (section 13).
+Landed on `main` since: the native executables' CPU target (Q242, section 14, item 25); fix 1 of the account work (Q214,
+with Q244), in which the shared per-client sign-in window replaced Blabber's own sign-in guard and the password check
+with accounts from the configuration only moved into the shared credential gate (sections 4.6, 4.9, 4.11, 7.6; the
+record `docs/drafts/20261127-1800-account-http-deduplication.md`, "Fix 1"); and fixes 2 and 3 and stage 5 of the
+account deduplication, which do not concern Blabber. Q246 is open (section 14, item 36). The rest of this paragraph
+is revision 5's.
+
+Revision 5 (2026-11-29, about 00:30 UTC): revision 4 brought in line with `product/blabber` at
 `824d85b1`, on which everything of this revision is merged: participation (U16) and the contract suite against the
 native executable (U12), merged after revision 4 was written; moderation and the administrator's views (U17), the
 search view (U18), search by meaning in the dual contract suite (C6), a person's own session change with the identity
@@ -257,6 +268,46 @@ last merge of `main` (11.7); U5c's negative statement limited to its runs, with 
 throughput as an estimate; item 29's three numbers kept apart; item 34's exact scope. `blabber/README.md` (140 cases)
 and `blabber/web/README.md` (the in-memory service's search since C6) were corrected with it.
 
+## Changes after revision 5
+
+What changed against revision 5, for a reader of revision 5. Paths without a prefix in these changes were read on
+`main` at `e966e5b9`; the product's paths are on `main` since the landing.
+
+- **The landing (Q240).** The owner's answer is added verbatim (below). `4c36d43b` (06:21 UTC, 2026-11-29) is a merge
+  with the parents `37e9bd0e` (`main`) and `0382116a` (`product/blabber`) **[repo]** (`git show 4c36d43b`);
+  `0382116a` differs from `824d85b1` in documents only (`git diff --stat 824d85b1 0382116a`: the three drafts,
+  `blabber/README.md`, `blabber/web/README.md`). The orchestrator's `scripts/verify all` on `main` at `4c36d43b`:
+  exit 0, every member reused **[run]** (the orchestrator's `STATE.md`, 06:24 UTC). The landing pushed and deployed
+  nothing. Since then the local remote-tracking ref `origin/main` points to `4c36d43b`, after an "update by push" at
+  07:45:51 UTC on 2026-11-29 **[repo]** (`git reflog origin/main`, read at about 19:20 UTC; the remote itself was not
+  read), a push the orchestrator records as not its own (`STATE.md`, 09:07 UTC). U20 is done; deploying and the
+  pilot's retirement are the owner's (section 13).
+- **The native CPU target (Q242)** is decided and built: section 14, item 25, which quotes the answer.
+- **Fix 1 of the account work for Blabber (Q214, with Q244).** Landed in three parts: `f84bba08` (the shared mechanism,
+  Haystack and Blabber), `e2ec558b` (Manure), `e966e5b9` (Chronicle) **[repo]** (`git log`; the record's status
+  line). For Blabber: its own sign-in guard (`LoginGuard`) is gone; every password sign-in takes a slot of the shared
+  plane's per-client window before its body is read (`429` with `Retry-After`); with accounts from the configuration
+  only the password check now runs in the shared credential gate (a full gate: `503` with `Retry-After`); every `503`
+  of the account plane carries `Retry-After`. Sections 4.6 (R51), 4.9, 4.11, 7.6 and 12 ("Flooding") and section 14,
+  item 25, are corrected; what fix 1 recorded and did not fix, as far as it concerns Blabber, is the new item 35. The
+  authoritative text is the record `docs/drafts/20261127-1800-account-http-deduplication.md`, "Fix 1" (parts A, B,
+  C) and "Recorded, not fixed".
+- **Fixes 2 and 3 and stage 5** of the account deduplication landed too; none concerns Blabber (section 4.9).
+- **Open:** Q246 (section 14, item 36).
+- **The decisions** (Q214's row, Q216's line, a table for Q240, Q242 and Q244) and **sections 1, 13 and 14** where
+  they said that U20 or the merge remains, that no question of the owner is open, or that stage 5 and the fixes of
+  Q214 follow; section 14 gains items 35 and 36.
+
+What was read for these changes: on `main` at `e966e5b9` the record ("Fix 1" with its three parts and "Recorded, not
+fixed"), `shared/service-auth/README.md` (the account plane, "Sign-in window", "Limits"), `blabber/README.md`
+("Accounts", "API"), `blabber/server/.../auth/Accounts.scala` (`clientAddress`, `AccountPlanes`), the login route of
+`shared/service-auth/.../http4s/AccountPlane.scala`, `AttemptLimiter.scala` (`RequestsPerAddress`, `Capacity`,
+`CredentialGate`), the names of the sign-in cases of `blabber/server/.../http/AccountsContract.scala`, `git grep
+LoginGuard` (besides this document only the record names it), `git log --first-parent` from `37e9bd0e`, `git show
+4c36d43b`, `git diff --stat 824d85b1 0382116a` and `git reflog origin/main`; in the orchestrator's working directory
+`owner-decisions.md` (Q240 to Q245), the entries of `STATE.md` from 00:37 to 19:12 UTC on 2026-11-29 cited here and
+the entry of 18:53 UTC of `RESUME.md` (Q246). Nothing was built or run for these changes.
+
 ## Decisions of the owner
 
 The answers as given in the decision inbox, verbatim, spelling as written (the orchestrator's file
@@ -276,7 +327,7 @@ Q217 that concern only side work are one line each under "Related work on `main`
 | Q211 | Land the server in `main` early (switched off by default), or everything in one merge at the end? | One merge at the end; `main` is merged into the product branch regularly meanwhile | No first landing (section 13.5). |
 | Q212 | About 20 "must not" assertions in the Nix checks of Haystack, Manure and Chronicle cannot fail. Fix them now, as a change of its own? | Fix them now on a branch of its own, run `scripts/verify all`, report what turns red, and merge only if everything passes | Done: 22 assertions in 8 files corrected, `scripts/verify all` passed, merged into `main` as `64b64d07` **[run]** (the orchestrator's verification of record on `64b64d07`). |
 | Q213 | Does a message you write in the dashboard count as "your next prompt" for a session's safety limits? | For the budget only: it restores the wake budget, but a session you aborted or that restarted uncleanly still waits for a prompt in its terminal, and the dashboard tells you so | Sections 5.2 and 10.1; the contract carries the states (rulings R24, R25). |
-| Q214 | The comparison of Haystack, Manure and Chronicle found behaviour that looks like defects. Which of them should be fixed, after the move to shared code? | Fix the three security-relevant ones (1 to 3), each as its own change with a failing test first; record the minor ones | Three fixes after the refactor's stages (section 4.9); not started at 14:05 UTC on 2026-11-28. The minor ones are recorded in `docs/drafts/20261127-1800-account-http-deduplication.md`. |
+| Q214 | The comparison of Haystack, Manure and Chronicle found behaviour that looks like defects. Which of them should be fixed, after the move to shared code? | Fix the three security-relevant ones (1 to 3), each as its own change with a failing test first; record the minor ones | Three fixes after the refactor's stages (section 4.9); all three landed on `main` on 2026-11-29: fix 2 with `4b09458d`, fix 3 with `8d2b6a1f`, fix 1 in three parts with `f84bba08`, `e2ec558b` and `e966e5b9` (Q244 below) **[repo]** (`git log`). The minor ones are recorded in `docs/drafts/20261127-1800-account-http-deduplication.md`. |
 | Q215 | Four more assertions cannot fail, for a different reason than the ones just fixed. Fix them the same way? | Fix all four now, as before: a branch of its own, `scripts/verify all` and the on-demand VM check, report what turns red, merge only if everything passes | Built; the on-demand VM check did not boot in the builder's run on `85a968e1` under load, then passed in the orchestrator's verification of record on the rebased tree `4a8485bc` **[run]** (section 14). Landed on `main` at 20:54 UTC on 2026-11-27 (`738318ca`) by the orchestrator's landing script. |
 | Q216 | Account-code deduplication and its three fixes: land each stage on `main` when it is verified, or hold all of it until Blabber's final merge? | Land each stage and each fix on `main` when it is verified and reviewed; I am told at each landing | The refactor reaches the product branch through `main` (section 13.5). Stages 1 and 2 landed at 19:33 UTC on 2026-11-27 (`17988993`, `40ef1386`), stage 3 at 22:16 UTC (`3a73d7c5`), each after `scripts/verify all` on the landed tree **[run]** (the orchestrator's landing runs). Stage 4 (Manure) was started at 14:05 UTC on 2026-11-28. |
 | Q217 | Do you confirm the dashboard mockup and the Pi status pane as shown? | Confirmed as shown, with the recommended variant of each choice | The recommended variant of each of the 17 choices is the product; the contract was frozen after it (rulings R24 to R30; sections 6.2, 9). |
@@ -329,6 +380,17 @@ Decided since revision 4 (question and answer verbatim from `owner-decisions.md`
 |---|---|---|---|
 | Q239 | "Shared account page (Q237): the safe version you approved has not converged after two review rounds, and a trial shows Blabber can fix the problem on its own side without changing the shared page. Which way should this go?" | Blabber-only fix: built properly after the moderation unit, with review; shared account page untouched; the safe version is dropped and its branch kept as the record; the rare races recorded in Blabber's README | Replaces what Q236 and Q237 approved, for C3 only. The safe version does not land; `fix/account-web-own-operations` is kept at `c9579b31` as the record; `shared/account-web` is unchanged (`git diff 14dd4387 824d85b1 -- shared/account-web` is empty), so it gives no signal of its own operations. C3 was built in `blabber/web` after U17, reviewed, and merged at `e1f5ec35` with C5 (rule 9.9); the races are recorded in `blabber/web/README.md` (section 14, item 31). |
 
+Decided since revision 5 (answers verbatim from `owner-decisions.md`, recorded at 06:21, 07:04 and 15:14 UTC on
+2026-11-29):
+
+| Id | Question (verbatim) | Answer (verbatim) | What it means here |
+|---|---|---|---|
+| Q240 | Blabber product: the candidate is verified. Land it on `main` now in one merge (Q211), or do something first? | Land now: one merge of product/blabber 0382116a into main, verified on main, nothing pushed, nothing deployed | Merged as `4c36d43b`, verified on `main` by the orchestrator; the landing pushed and deployed nothing (section "Changes after revision 5"; section 13). |
+| Q242 | The CPU-baseline measurement is done (Q241): a password sign-in is fast only with x86-64-v3 plus the SHA extensions. Which CPU target for the native executables? | Make the CPU target an option of the packaging and the Home Manager module, each deployment chooses (yours could take level 3 plus SHA). Default should be -march=x86-64-v3 plus SHA | Built and landed (section 14, item 25). |
+| Q244 | Fix 1 (login-attempt limit per client, Q214): should it also bound the password work itself, or only add the limit? | Limit and bounded work: also put every unauthenticated password check behind the shared gate, replace Chronicle's permit with it and read request bodies outside it; a saturated server then answers 503 with Retry-After | For Blabber: the declared sign-in in the shared credential gate, its body read before it (section 4.6). |
+
+Open: Q246 (section 14, item 36).
+
 Told to the owner by the orchestrator and not confirmed by the owner (from `RESUME.md`, 20:3x UTC on 2026-11-27):
 that "indexing off" pauses and keeps index data. This is ruling R48 of the contract's owner (section 8.8); this
 document calls it a ruling of the contract's owner (the orchestrator), not a decision of the owner. Likewise told and
@@ -355,7 +417,8 @@ added where the mockup has none are for the owner at the merge (rule 9.20; the b
 - Q228 ("Add all five to the write-up; change nothing"): `docs/drafts/20261127-1954-yolo-darwin-token-findings.md`,
   landed as `0abfde7f`.
 - Q216, the account deduplication's stages: 1 and 2 landed at 19:33 UTC, stage 3 at 22:16 UTC on 2026-11-27; stage
-  4 (Manure), shrunk by Q235, landed on 2026-11-28 (below); stage 5 (Chronicle) and the three fixes of Q214 follow.
+  4 (Manure), shrunk by Q235, landed on 2026-11-28 (below); stage 5 (Chronicle) landed as `ed1f583a` and the three
+  fixes of Q214 after it (the record's status line; Q214 above).
 - Q235 ("Shrink stage 4: land the pinning tests, the configured-token reader and the reply writer where they are
   exact; leave Manure's account operations and routes where they are, with the reasons recorded; judge stage 5 the
   same way"): the shrunk stage 4 landed on `main` on 2026-11-28 as `37e9bd0e`, after a review of seven findings
@@ -389,14 +452,15 @@ connector for Claude Code and Codex; multiple server replicas; attachments.
 
 **What it changes outside Blabber.** Small additions to shared code (a fourth service name in a handful of
 lists). The account HTTP code of Haystack, Manure and Chronicle moves into `shared/service-auth` in five stages,
-with three fixes after them (Q204, Q214); stages 1 to 3, which Blabber needs, and stage 4 in its shrunk form (Q235) are on `main`. The shared retrieval
+with three fixes after them (Q204, Q214); stages 1 to 3, which Blabber needs, and stage 4 in its shrunk form (Q235) are on `main`, and stage 5 and the three fixes landed after the product (section 4.9). The shared retrieval
 code gained a set of principals per query and a purge of deleted sources (Q206; built as U7), and a parameter that
 selects an exact semantic scan (U13). The Home Manager stack's credential helper derives a new operator's password
 hash once instead of twice, for Haystack and Manure too (U10b).
 
 **Decisions.** Every decision that the first version asked for is answered; the section "Decisions of the owner"
-above lists them with what follows from each. No question of the owner is open: Q233 to Q239 are answered (the
-administrator's switch is offered in two places, rule 9.22; C3 is fixed in Blabber alone, Q239). The product
+above lists them with what follows from each. Q233 to Q239 are answered (the
+administrator's switch is offered in two places, rule 9.22; C3 is fixed in Blabber alone, Q239), and so are Q240 (the
+landing), Q242 (the native CPU target) and Q244 (fix 1's gate); Q246 is open (section 14, item 36). The product
 speaks contract version 0.2.0 only (section 6.3).
 
 **State and order of work.** At `824d85b1` (29 November 2026) every unit of the product is built, reviewed and merged on
@@ -404,8 +468,9 @@ speaks contract version 0.2.0 only (section 6.3).
 native executable (U12), moderation and the administrator's views (U17), the search view (U18), search by meaning in
 the contract suite (C6), a person's own session change (C3, with C5) and the integration driver (U19). The
 orchestrator's runs on `824d85b1`: `scripts/verify all` exit 0 (all members reused from builds of identical inputs)
-and the driver's `full` run exit 0 (25 scenarios ran, none failed, the conditional one not run). What remains is U20:
-the final verification with the three on-demand checks, and the one merge into `main`. U14 (the search evaluation
+and the driver's `full` run exit 0 (25 scenarios ran, none failed, the conditional one not run). U20 is done since:
+the product landed on `main` as the one merge `4c36d43b` (Q240), verified there; what remains is the owner's,
+deploying it and retiring the pilot. U14 (the search evaluation
 baseline) gates only switching an embedding endpoint on in a deployment. Section 13 has the details. The rest of this
 paragraph is revision 4's account of how the work got there.
 
@@ -774,7 +839,7 @@ endpoint does not exist it answers `404` **[repo]** (`shared/service-auth/README
 
 | Endpoint | Exists | Session cookie | `X-Account-Actor` | Remarks |
 |---|---|---|---|---|
-| `POST /login` | always | not needed; a valid presented one is replaced | ignored | Password login; with M also the second factor. Section 4.4's rule on bearer secrets. Attempt limits per client address. |
+| `POST /login` | always | not needed; a valid presented one is replaced | ignored | Password login; with M also the second factor. Section 4.4's rule on bearer secrets. The shared per-client sign-in window and the credential gate (R51, below). |
 | `GET /policy` | M | not needed | ignored | What the server offers. `404` tells the account module to show login and tokens only. |
 | `POST /signup` | S | not needed | ignored | Creates a pending or active account. |
 | `POST /enrollments/inspect`, `POST /enrollments/redeem` | M | not needed | ignored | Invitation and reset codes. |
@@ -797,12 +862,23 @@ inside the transaction that makes the change; a missing or malformed one is `400
 (`{error:{code,message}}`); Blabber's `Failure` applies to `/api/v1`. **Every 429 and every 503 of either carries
 `Retry-After`.** As built **[repo]** (`product:blabber/README.md`, "API", "Accounts"):
 
-- **429 on the account plane.** A declared login is guarded per client address by the shared `AttemptLimiter`
-  window (10 a minute; `LoginGuard`). The shared plane adds `Retry-After` only to a reply of its dispatcher, so the
-  guard leaves its wait in an attribute of the request and Blabber wraps the plane's routes to write it on the
-  guard's 429 (whole seconds, rounded up, at least 1). The case runs on a controlled clock in `AccountsContract`.
-- **503 on the account plane.** A 503 that the plane raises outside its dispatcher gets the dispatcher's
-  `Retry-After` too, which the account protocol requires.
+- **429 on the account plane.** Since fix 1 (part A, `f84bba08`) every password sign-in, with imperative accounts on
+  or off, takes a slot of the shared plane's sign-in window: ten attempts a minute per client that do not end signed
+  in (an attempt that ends signed in gives its slot back; a wrong password, a malformed request, a full gate, a
+  cancellation and an error keep it); one window across the master switch. A client is an IPv4 address or an IPv6
+  /64 (section 7.6). The window is consulted after the boundary checks and before the body is read; a full one is
+  `429 rate-limited` with `Retry-After` (whole seconds, rounded up, at least 1), written by the plane itself, with no
+  account looked up **[repo]** (`shared/service-auth/.../http4s/AccountPlane.scala`, the login route;
+  `AttemptLimiter.scala`, `RequestsPerAddress = 10`; `shared/service-auth/README.md`, "Sign-in window";
+  `blabber/README.md`, "Accounts"). Blabber's own guard (`LoginGuard`) is gone. The cases run on a controlled clock in
+  `AccountsContract`, one of them for the window across the master switch.
+- **503 on the account plane.** After the body the password is verified in the shared credential gate (two running,
+  sixteen waiting); since fix 1 also with accounts from the configuration only, whose check ran outside the gate
+  before. A full gate is `503 unavailable` with `Retry-After: 5` and verifies nothing; the attempt keeps its slot
+  **[repo]** (`AttemptLimiter.scala`, `CredentialGate`; `AccountPlane.scala`; the record, "Fix 1", part A, item 7).
+  Every `503` of the plane carries `Retry-After`: the plane adds it where the service chooses so, which Blabber does
+  (`retryAfterOn503 = true`), and Blabber's routes add the dispatcher's value to a `503` still without one
+  (`blabber/server/.../auth/Accounts.scala`, `AccountPlanes`).
 - **429 and 503 on `/api/v1`.** `rate-limited` carries the seconds until a post would be admitted; an outage's or an
   unserved search mode's 503 names the account protocol's wait, 5 s; search's R44 answer names 1 s (section 8.8).
 - **A bearer secret as a password.** A configured token (also a disabled account's) or a live issued token is
@@ -950,11 +1026,16 @@ changes **[repo]** (the record).
 
 **Fixes after the stages** (Q214), each its own change with a failing test first: a per-client limit on
 password-login attempts in all three services; Haystack's strict reader for token-digest files; the `__Host-`
-prefix for Chronicle's session cookie, which logs every Chronicle user out once. Not started. Stage 2 made the
-login admission an explicit parameter, where the first fix plugs in **[repo]** (the record, "Review round of
-stage 2"). Revision 2 required Blabber to use the strict variant of each from the start. As built: a login guard
-per client address (section 4.6), the `__Host-` cookie on HTTPS, and the refusal of a request that carries two
-credentials (R50). **Digests:** Blabber reads configured token digests with the shared bounded reader, once per load
+prefix for Chronicle's session cookie, which logs every Chronicle user out once. All three landed on `main` on
+2026-11-29: fix 2 with `4b09458d`, fix 3 with `8d2b6a1f`, fix 1, extended by Q244 to the credential gate for every
+unauthenticated password check, in three parts (A: the shared mechanism with Haystack and Blabber, `f84bba08`; C:
+Manure, `e2ec558b`; B: Chronicle, `e966e5b9`) **[repo]** (`git log`; the record's status line and "Fix 1"). Stage 2
+made the login admission an explicit parameter, where the first fix plugs in **[repo]** (the record, "Review round of
+stage 2"); fix 1 removed that parameter (`LoginAdmission`) in favour of the window's own admission (the record, "Fix
+1"). Revision 2 required Blabber to use the strict variant of each from the start. As built: the `__Host-` cookie on
+HTTPS and the refusal of a request that carries two credentials (R50); the per-client limit was first a guard of
+Blabber's own (`LoginGuard`) and is, since fix 1, the shared plane's sign-in window with the credential gate
+(section 4.6). **Digests:** Blabber reads configured token digests with the shared bounded reader, once per load
 of the configuration (`DeclaredUsers.load(..., DigestRead.Snapshot, DigestReader.Bounded)` in
 `product:blabber/server/.../auth/Auth.scala`): the path is resolved through its symbolic links and must then be a
 regular file, valid UTF-8, read to at most 64 bytes and one line feed, and the content must be 64 lowercase
@@ -1026,7 +1107,7 @@ orchestrator's records):
 | With imperative accounts on, the shared protocol tells that an account exists in two ways its README documents ("Enumeration posture"): a locked account answers sign-in and recovery `429` until its lock lapses where an unknown name answers `401`, and sign-up answers a taken name `username-unavailable` (409) | Inherited and documented, not changed (U8's review, finding F06). Imperative accounts are off by default. |
 | The module accepts only the scheme spelling `Bearer ` | Blabber respells the scheme at its edge (R49). |
 | The module refuses a token beside a cookie before it validates `Host` and `Origin` | Blabber judges such a request again without either credential, so a transport refusal is its answer (R50; finding F02). |
-| The plane adds `Retry-After` only to its dispatcher's replies | Blabber writes it on the login guard's 429 and on the plane's other 503s (R51; section 4.6). |
+| As built in U8, the plane added `Retry-After` only to its dispatcher's replies. Since fix 1 it writes it on its own `429` of the sign-in window and its gate's `503`, and on every other `503` where the service chooses so | Blabber's own guard, which wrote it on its 429, is gone; Blabber chooses `Retry-After` on every `503` and adds the dispatcher's value to a `503` of its account routes still without one (R51; section 4.6). |
 | The module takes the caller's decision only in a transaction of its own | Blabber composes the same decision from the module's connection-level reads inside each chat transaction (section 4.7). |
 
 **The two stated limits of the per-account indexing switch** in the shared retrieval library, which Blabber does
@@ -1685,10 +1766,15 @@ nothing else; so is an archive call that found the room as requested and changed
   offset below the mode's ranking window (section 8.8).
 - New, built: the unread counts of the room list stop counting at 1,000.
 - Attempt limits of login, signup and recovery are the shared ones, in memory **[repo]**
-  (`shared/service-auth/README.md:148-161`); a declared login is guarded per client address by the shared
-  `AttemptLimiter`, 10 a minute (section 4.6). The proxy passes the client address in `X-Forwarded-For`
-  **[repo]** (`nix/hm/agentic-services-server.nix:208`); the server trusts that header from a loopback peer
-  only, as Haystack does **[repo]** (`haystack/.../http/Http.scala:160-161`).
+  (`shared/service-auth/README.md:148-161`); since fix 1 every password sign-in, with imperative accounts on or off,
+  takes a slot of the shared plane's per-client sign-in window, ten attempts a minute that do not end signed in, and
+  is verified in the shared credential gate (section 4.6) **[repo]** (`shared/service-auth/README.md`, "Sign-in
+  window", "Limits"). A client is an IPv4 address (an IPv4-mapped IPv6 address too) or an IPv6 /64, and every peer that
+  is not an IP literal is one client (`ClientBucket`). The proxy passes the client address in `X-Forwarded-For`
+  **[repo]** (`nix/hm/agentic-services-server.nix:208`); the server trusts the right-most element of that header
+  from a loopback peer only, as Haystack does **[repo]** (`haystack/.../http/Http.scala:160-161`;
+  `blabber/server/.../auth/Accounts.scala`, `clientAddress`), so the backend port must not be reachable by untrusted
+  local users (section 14, item 35).
 
 The known limits of the pilot (draft section 14.5) stay as they are unless a unit names them: the replay
 window of a request id is the room's retention; the in-memory post limiter starts empty after a restart.
@@ -3716,7 +3802,7 @@ matching check in its verification (`STATE.md`, 12:16 UTC).
 | Prompt injection through search results (Q208) | A hit is framed like history that the agent asked for. An agent reaches the messages of every room its account may read, also of rooms where it has no session now. |
 | Self-reported identification is believed | It is marked as self-reported wherever it is shown, to people and to models. It is never an attribute of the index and never decides anything. The kind of a participant is assigned by the server. |
 | Text leaves the machine | The three ways of section 8.2, each on its own configuration. Through Blabber itself: only with an embedding endpoint; then the bodies of the messages that Q207's rule indexes, room and direct, under the sender's preference, which by default is on and cannot be changed by the person; and the text of semantic and hybrid queries. A recipient has no say. Changing a preference or removing the endpoint recalls nothing; while a sender's preference is off nothing more of theirs is sent, with the two exceptions of section 4.11 (R48). Through an agent's transcript: whatever an agent receives by `pull`, `read` or `search` is in its transcript; a direct message between two people is never pushed to an agent, but an agent of either party's account can read or find it when it asks. Where Chronicle archives that transcript with an embedding service, the text leaves through Chronicle under Chronicle's configuration and the archive owner's preference, not the Blabber sender's. |
-| Flooding | The post limits per participant; the shared attempt limits on login and signup; the socket limits; `maxConnections`. |
+| Flooding | The post limits per participant; the shared per-client sign-in window and, since fix 1, the credential gate for every password check of a caller without a session (section 4.6); the shared attempt limits on signup; the socket limits; `maxConnections`. |
 | Message text attacks the page | Bodies are rendered through a safe subset of Markdown without HTML. The page's content security policy allows scripts and styles from itself only, with `frame-ancestors 'none'`, `nosniff`, `X-Frame-Options: DENY` and no referrer, on every file the server's web-root route serves and every refusal it answers while a web root is configured; the module's listener passes them unchanged, which `blabber-proxy` asserts (section 7.1). Answers the listener makes itself (421, the 404 without a web root, the fixed 503) carry none of them. |
 | A test or a tool destroys real data | The server suites accept only the owned fixture's database (section 11.6). No test or tool touches the running pilot instance or its state directory. Builders stop only the processes they started, by process id. |
 | A protected effect survives a refusal | The rows an operation writes are locked first, then the caller's standing is read on that transaction's connection; a caller revoked or demoted while it waited leaves nothing (U8's review, finding F01; section 4.7). An archive or removal by a demoted administrator is `forbidden` whether or not the room exists (F04). |
@@ -3732,7 +3818,8 @@ limit. A fix that adds states and draws new findings is replaced by one that rem
 
 This section says where the plan stands at `product/blabber` `824d85b1` (29 November 2026, about 00:20 UTC) and the
 orchestrator's records named in the status paragraph (revision 4 stood at `14dd4387` and 15:50 UTC on 2026-11-28,
-revision 3 at `83434bc5` and 14:05 UTC). It states the state at the time of
+revision 3 at `83434bc5` and 14:05 UTC). The changes after revision 5 add the landing on `main` (`4c36d43b`, Q240)
+and stand at `main` `e966e5b9`. It states the state at the time of
 writing; nothing in it says that work will be completed later. Counts are those the records give, with the commit and whose run it was: a
 builder's count is its own run, often the inner loop; a verification of record is the orchestrator's run with a time
 and an exit status.
@@ -3806,7 +3893,7 @@ and an exit status.
 | C3 A person's own session change, with C5 (the identity read's pause) | merged at `e1f5ec35` (21:30 UTC, 2026-11-28) | By Q239, in `blabber/web` alone; the rulings H1 to H9 and the corrected timing ruling (`contract-rulings-11.md`), a review (`units/review-c3.md`). Rule 9.9. |
 | U19 The integration driver | merged at `824d85b1` (00:08 UTC, 2026-11-29) | `blabber/integration/`, 26 scenarios in three parts, each part reviewed (`units/review-u19a.md`, `-u19b.md`, `-u19c.md`); the findings I1 to I4 recorded for the owner, nothing changed in the product (section 14, items 25, 27 to 29). Its run of record: below. Section 13.3. |
 | U14 Search evaluation baseline | not started | Gates an embedding endpoint in a deployment, not the landing (section 13.3). |
-| U20 The final verification and the one merge | not started | Section 13.3. |
+| U20 The final verification and the one merge | done (Q240) | On `824d85b1`: `scripts/verify all` (54 reused) and the three on-demand checks `onDemand.backend-coassembly`, `onDemand.manure-vm` and `onDemand.manure-portable-root`, each exit 0 between 00:19 and 00:37 UTC on 29 November **[run]** (the orchestrator's runs, `STATE.md`, 00:37 UTC); `0382116a` adds documents only to it (`git diff --stat 824d85b1 0382116a`), `scripts/verify all` exit 0 on it at 00:40:47 UTC (54 reused) **[run]** (`STATE.md`, 00:42 UTC). Merged into `main` as `4c36d43b` at 06:21 UTC (`git show 4c36d43b`); `scripts/verify all` on `main` at `4c36d43b` exit 0, every member reused **[run]** (`STATE.md`, 06:24 UTC). The landing pushed and deployed nothing (section "Changes after revision 5"). Section 13.3. |
 
 **[run]** Verification of record of `ec3a7f92` by the orchestrator on 28 November 2026: `scripts/verify all` exit 0 at
 14:28 UTC (18 members built, 35 reused; built among them `blabber-jvm` with 664 cases, `blabber-native` with 8 cases
@@ -4096,7 +4183,9 @@ The block as it was specified follows.
   backend (`blabber-proxy`).
 - Risk: medium. It is the stage that finds what the units could not.
 
-**U20. The final verification and the one merge.**
+**U20. The final verification and the one merge** (steps 1 and 2 done: the product is on `main` as `4c36d43b` by
+Q240, verified there, section 13.2; step 3, the cutover, is the owner's; the landing deployed nothing). Kept as
+specified:
 
 1. On the final tree: `scripts/verify all` and the three on-demand checks `onDemand.backend-coassembly`,
    `onDemand.manure-vm`, `onDemand.manure-portable-root` (section 11.8), with every new file staged; the checks of
@@ -4118,37 +4207,38 @@ or running when the merge would happen (section 11.9).
 
 ```mermaid
 flowchart TD
-  DONE[Done: U0 U1 U2 U3 U4 U5 U7 U9 U11 U1f U5c U13 U9b U8 U10 U10b U5b U15 C1 C2 U12 U16 U17 U18 C6 C3 U19] --> U20[U20 final verification: all and the three on-demand checks]
+  DONE[Done: U0 U1 U2 U3 U4 U5 U7 U9 U11 U1f U5c U13 U9b U8 U10 U10b U5b U15 C1 C2 U12 U16 U17 U18 C6 C3 U19] --> U20[U20 final verification: all and the three on-demand checks, done]
   DONE --> U14[U14 search evaluation baseline]
-  U20 --> L([one merge into main, Q211])
+  U20 --> L([one merge into main, Q211: done, 4c36d43b, Q240])
   L --> C([cutover from the pilot by the owner])
   U14 --> E([an embedding endpoint switched on in a deployment])
   C --> E
 ```
 
 Every arrow points from what must be done to what needs it; no unit is reachable from itself. Every unit of the
-product is done at `824d85b1`; U20 needs nothing else. U14 gates only the switching on of an embedding endpoint in a
+product is done at `824d85b1`, U20 and the merge since (`4c36d43b`); the cutover and U14 remain. U14 gates only the switching on of an embedding endpoint in a
 deployment, not the landing. Revision 4's nodes for the shared account page's change (Q237) and the refactor's stage 4
 are gone: the first was dropped by Q239, the second landed on `main` and was merged into the product branch
 (`f83482bf`). The order in which the units were merged is in sections 13.2 and 13.3.
 
 ### 13.5 Landing (Q211, Q216) and what blocks what
 
-**Blabber** lands in one merge at the end, after U20. Nothing of it lands before. `main` is merged into the product
-branch regularly; after each such merge the branch's checks run again (section 11.9). The owner can deploy from the
-branch for their own use.
+**Blabber** landed in one merge at the end, after U20: `4c36d43b` (Q240), verified on `main` (section 13.2). Nothing
+of it landed before. Until then `main` was merged into the product branch regularly, and after each such merge the
+branch's checks ran again (section 11.9). The owner deploys from `main`; the landing deployed nothing.
 
 **The account refactor** lands on `main` stage by stage, each when it is verified and reviewed, and the owner is
 told at each landing (Q216); the product branch gets it only through `main`. Stages 1 to 3 have landed, and stage 4
-in its shrunk form (Q235) as `37e9bd0e` on 2026-11-28, after a review of seven findings; stage 5 (to be judged the same
-way, Q235) and the three fixes of Q214 follow.
+in its shrunk form (Q235) as `37e9bd0e` on 2026-11-28, after a review of seven findings; stage 5 (judged the same way,
+Q235) as `ed1f583a` and the three fixes of Q214 on 2026-11-29, after the product (section 4.9).
 
 **The shared account page (Q237)** does not land: Q239 dropped its safe version (section 13.2).
 
-**What blocks what now.** Nothing waits for a decision of the owner: Q233 to Q239 are answered. Every unit of the
-product is merged on `product/blabber` at `824d85b1`; what remains is U20, the final verification with the three
-on-demand checks on the tree that lands, then the one merge. The findings recorded for the owner (section 14, items
-25 and 27 to 34) block nothing by any decision taken so far; item 25's packaging question is for the owner.
+**What blocks what now.** The product is on `main` (`4c36d43b`). What remains is the owner's: deploying it, in the
+order of U20's step 3 (stop `blabber-pilot`, then enable the product and switch), and retiring the pilot, whose
+files stay on disk until the owner says otherwise (Q205). No unit of this plan waits for an open question; Q246
+(section 14, item 36) is open. The findings recorded for the owner (section 14, items 27 to 35) block nothing by
+any decision taken so far; item 25's packaging question is decided (Q242).
 
 **The contract under the landing.** 0.2.0 may be edited in place, by a ruling of the contract's owner, while
 only we use the service and server and extension are deployed from one revision (section 6.3). The landing and
@@ -4320,8 +4410,9 @@ Observed during the build:
     total, and two clients sending wrong passwords can occupy both places; whether concurrent checks run as fast as
     sequential ones was not measured. Haystack and Manure are built by the same `nix/pkg/services/native.nix` with the
     same flag and share the gate, so the same estimate is expected for them, but their sign-ins were not measured.
-    It makes the planned per-client login-attempt limit (the first fix of Q214, section 4.9) more important; Blabber's
-    own guard of 10 sign-ins a minute per client address (section 4.6) bounds one address, not the shared gate.
+    It made the per-client login-attempt limit (the first fix of Q214, section 4.9) more important. Since fix 1 the
+    shared plane's window of ten sign-ins a minute per client that do not end signed in replaces Blabber's own guard
+    (section 4.6); it bounds one client, not the shared gate, and a full gate answers `503` with `Retry-After`.
     A later measurement (Blabber, this machine, 20 password sign-ins per build) isolated the missing feature: medians
     0.933 s for `-march=compatibility`, 0.594 s for `-march=x86-64-v3`, 0.237 s for `-march=x86-64-v3
     -H:CPUFeatures=SHA` and 0.959 s for `-march=compatibility -H:CPUFeatures=SHA`: the toolchain's fast SHA-256 code
@@ -4426,6 +4517,27 @@ Observed during the build:
     exceptions of R48 (section 8.8), and nothing of a real endpoint. Switching an endpoint on in a deployment waits for
     U14 (section 13.3).
 
+After revision 5:
+
+35. **What fix 1 recorded and did not fix, as far as it concerns Blabber** (the record,
+    `docs/drafts/20261127-1800-account-http-deduplication.md`, "Recorded, not fixed"; the shared README, "Recorded,
+    not built (fix 1)"), each read from the code by the fix's builders:
+    - The credential gate is held while a sign-in waits for a database connection: with a slow database or an
+      exhausted pool two sign-ins hold its places up to about ten seconds before their transaction starts, sixteen
+      wait, the rest get `503` (with the Nix modules' default limits).
+    - Password derivations caused by a signed-in caller (a password change, replacing the second factor's secret,
+      setting the administrator flag, issuing a reset) run outside the gate; not decided.
+    - The admission is required by the service-level sign-in entries (`DeclarativeAccountService.login`,
+      `ImperativeAccountApi.login`), not by the account core's `login` or the store's `loginReplacing` beneath them;
+      no route calls those without one.
+    - A loopback caller is believed about the forwarded client address (section 7.6), so it can name any client;
+      the backend port must not be reachable by untrusted local users.
+    - Successful sign-ins are not limited per client: an attempt that ends signed in gives its slot back.
+    - The window's table holds 16,384 clients; while it is full a new client is refused for up to a minute.
+36. **Q246 is open** with the owner: what to build from the design note that Q245 asked for after fix 1 (the
+    per-account lock, configured accounts without a per-account counter, Manure's unlock limit, the local caller that
+    names its client); asked at 18:53 UTC on 2026-11-29 (the orchestrator's `RESUME.md`).
+
 Not determined:
 
 - *Answered:* the server suites run outside a flake check with the runner under the fixture's tool
@@ -4443,6 +4555,9 @@ Not determined:
 - How long `scripts/verify all` takes with a fourth service. No timing exists.
 
 ## 15. Sources
+
+For the changes after revision 5: the list "What was read for these changes" in the section "Changes after revision
+5" at the top.
 
 For revision 5. On `product/blabber` at `824d85b1` (this worktree), read for this revision: the files listed under
 "What was read for revision 5" at the top, `git log --first-parent 14dd4387..824d85b1` and the merges' messages,
