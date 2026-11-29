@@ -485,6 +485,56 @@ from the views above:
 - **Wording added where the mockup has none:** "The server refused this page", "Older messages could not be read",
   "No direct messages in this room."
 
+### Added by the moderation and search units (U17, U18)
+
+Words the two units put on screen where the mockup has none, and their corrections of the mockup's texts: the
+orchestrator's ruling M6 (`contract-rulings-9.md`) and the list "Words added by the unit" (`contract-rulings-10.md`),
+both in its working directory; to be told to the owner at the merge, not confirmed by him. Each text below was checked
+against `blabber/web/src` on `product/blabber` at `824d85b1` (`Moderation.tsx`, `SearchPage.tsx`, `RoomPage.tsx`) and
+against the mockup's `site-q234/app/views.js`. The design's rules 9.10, 9.8 and 9.22 (P10) say when each appears.
+
+**Moderation (U17).**
+
+- **The refused switch (P10)**, a line with Dismiss under the room header: "This server does not allow reading direct
+  messages between other accounts; the switch is off."
+- **Removing a person** (view 7d's dialog for a participant who is a person): "Remove <h>?" + "<h> is removed from
+  <room>. The person is no longer joined there and can join again." + "The messages stay." This corrects 7d for a
+  person: 7d's words ("The session stops receiving messages from this room; its polling ends with a notice in its
+  terminal." + "Its messages stay. The session can enable Blabber again.") describe an agent session and stay for agent
+  sessions.
+
+**Search (U18).**
+
+- **The count of a candidate-window answer** in the summary: "<n> messages in the candidate window of <limit>", with
+  the singulars "1 message" and "in 1 room".
+- **Paging:** "Previous page", "Next page", "<a>–<b> of <n>", "End of the candidate window · <a>–<b>", "No messages on
+  this page."
+- **The waiting lines:** "<the server's message>. Searching again in <n> s." and "The server asked to wait: searching
+  in <n> s." ("Searching again…" while no deadline is known).
+- **A named room that cannot be searched:** "This room cannot be searched" + "The room <room> does not exist, or you
+  may not read it." with the mockup's button "Search all my rooms".
+- **No answer:** "Search failed" + "There was no answer from the server. Your query is unchanged." (the mockup has only
+  the variant for an answer with an error, "The server answered with an error. Your query is unchanged.").
+- **The seven refusals of the checks before sending** (nothing is sent): "Type what to search for: the search text may
+  not be empty or only white space." · "The search text has <n> characters; at most 2,048 are allowed." · "The search
+  text may not contain a NUL character." · "Sender account: not an account id. An account id is 1 to 32 characters:
+  lower-case letters, digits, ".", "_" and "-", starting with a letter or digit." · "This page lies beyond the ranking
+  window of the search." · "<mode> search is not offered by this server." · "Direct messages are not indexed for search
+  on this server."
+
+**Corrections of the mockup's search texts.**
+
+- **9d:** "Messages of archived rooms are not searched." is dropped when archived rooms are included, and so is the
+  button "Include archived rooms".
+- **9f:** a singular form, "1 message is not yet indexed for semantic search; results may be incomplete".
+- **9e:** the fallback notice carries the reason the server gave: "Hybrid search is not available on this server:
+  <reason>; showing lexical results", where <reason> is the message of the server's `unavailable` answer, or the
+  contract's fixed text when the capabilities did not list Hybrid (the mockup shows that fixed text).
+- **The list's foot** counts the result's total, "End of list · <n> messages", where the mockup counted the hits on the
+  page.
+- **9g** has "Back to results" and no Dismiss, as the mockup's 9g; the ruling lists it among the corrections, but the
+  mockup's 9g has no Dismiss either (2i, the same notice outside search, keeps its Dismiss in both).
+
 ## 10. Addition confirmed on 28 November 2026 (Q234, Q238)
 
 **Answers of the owner, verbatim:**
