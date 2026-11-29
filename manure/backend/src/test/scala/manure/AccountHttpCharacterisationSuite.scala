@@ -707,6 +707,45 @@ final class AccountHttpCharacterisationSuite extends FunSuite:
     yield ()
   }}
 
+  /** The probe `refused` after `fill`, with a well-formed session cookie that names no session: its status, rate-limited
+    * body, `Retry-After`, whether it set a cookie, whether its body was pulled, the statements and commits it sent to the
+    * database and the bytes it wrote to standard output (where the account event lines go), in one comparison. */
+  private def refusalCost(h: Http,recorder: StatementRecorder,label: String,fill: IO[Unit],probe: Request[IO] => Request[IO]): IO[Unit] =
+    val read = new java.util.concurrent.atomic.AtomicBoolean(false)
+    val bytes = Exact.utf8("""{"login":"owner","password":"fixture-password"}""")
+    val refusal = probe(withCookie(signInRequest("owner","fixture-password"),"manure-dev=" + Secrets.generate()))
+      .withBodyStream(fs2.Stream.exec(IO(read.set(true))) ++ fs2.Stream.chunk(fs2.Chunk.array(bytes)))
+    val captured = new java.io.ByteArrayOutputStream()
+    val capture = new java.io.PrintStream(captured,true,"UTF-8")
+    val original = System.out
+    for
+      _ <- fill
+      _ <- IO { recorder.statements.clear(); recorder.events.clear() }
+      refused <- IO(System.setOut(capture)).bracket(_ => answer(h,refusal))(_ => IO(System.setOut(original)))
+      _ <- IO {
+        val (status,body,response) = refused
+        assertEquals((status,body == failure("rate-limited"),headerValues(response,"Retry-After"),setCookies(response).nonEmpty,read.get,
+          recorder.statements.size,recorder.events.size,captured.size),(429,true,List("60"),false,false,0,0,0),
+          s"$label: (status, rate-limited body, Retry-After, cookie set, body pulled, statements, commits, bytes to standard output)")
+      }
+    yield ()
+
+  test("accounts from the configuration only: a refused sign-in reads no body, sends nothing to the database and writes no log line (a guard: before fix 1 part C the socket-peer throttle refused before the body too)") { recorded { (f,recorder) =>
+    val h = app(f)
+    refusalCost(h,recorder,"configuration only",
+      (1 to 10).toVector.traverse_(_ => h.app.run(signInRequest("nobody","not the password")).flatMap(_.body.compile.drain)),r => r)
+  }}
+
+  test("imperative accounts on: a sign-in refused by the shared window, which one client filled through two trusted proxies each below the old socket-peer limit, reads no body, sends nothing to the database and writes no log line") { recorded { (f,recorder) =>
+    val h = app(f,c => imperative(f)(c).copy(trustedProxies=c.trustedProxies :+ Network("127.0.0.2/32")))
+    val client = "192.0.2.1"
+    def wrong(peer: String): IO[Unit] = h.app.run(from(peer,Vector(client))(signInRequest("nobody","not the password"))).flatMap { response =>
+      response.body.compile.drain *> IO(assertEquals(response.status.code,401,s"a wrong password through $peer"))
+    }
+    refusalCost(h,recorder,"imperative accounts on",
+      Vector.fill(5)("127.0.0.1").traverse_(wrong) *> Vector.fill(5)("127.0.0.2").traverse_(wrong),from("127.0.0.1",Vector(client)))
+  }}
+
   // Fix 1, part C: the per-client sign-in window and the credential gate on Manure's own sign-in route.
 
   modes.foreach { (mode,configured) =>
@@ -760,31 +799,6 @@ final class AccountHttpCharacterisationSuite extends FunSuite:
       val h = app(f,adjust)
       (1 to 11).toVector.traverse(_ => h.app.run(signInRequest("owner","fixture-password")).map(_.status.code))
         .map(statuses => assertEquals(statuses,Vector.fill(11)(200),mode))
-    }}
-
-    test(s"$mode: a refused sign-in reads no body, sends nothing to the database and writes no log line") { recorded { (f,recorder) =>
-      val stale = "manure-dev=" + Secrets.generate()
-      val adjust = configured(f)
-      val h = app(f,adjust)
-      val read = new java.util.concurrent.atomic.AtomicBoolean(false)
-      val bytes = Exact.utf8("""{"login":"owner","password":"fixture-password"}""")
-      val refusal = withCookie(signInRequest("owner","fixture-password"),stale).withBodyStream(fs2.Stream.exec(IO(read.set(true))) ++ fs2.Stream.chunk(fs2.Chunk.array(bytes)))
-      val captured = new java.io.ByteArrayOutputStream()
-      val capture = new java.io.PrintStream(captured,true,"UTF-8")
-      val original = System.out
-      for
-        _ <- (1 to 10).toVector.traverse_(_ => h.app.run(signInRequest("nobody","not the password")).flatMap(_.body.compile.drain))
-        _ <- IO { recorder.statements.clear(); recorder.events.clear() }
-        refused <- IO(System.setOut(capture)).bracket(_ => answer(h,refusal))(_ => IO(System.setOut(original)))
-        _ <- IO {
-          assert(refused._1 == 429 && refused._2 == failure("rate-limited"),s"$mode: status ${refused._1}")
-          assert(headerValues(refused._3,"Retry-After") == List("60"),s"$mode: Retry-After of the refusal at the window's start")
-          assert(setCookies(refused._3).isEmpty,s"$mode: the refusal set a cookie")
-          assert(!read.get,s"$mode: the refused request's body was read")
-          assertEquals((recorder.statements.size,recorder.events.size),(0,0),s"$mode: statements and commits of the refusal")
-          assertEquals(captured.size,0,s"$mode: bytes written to standard output by the refusal")
-        }
-      yield ()
     }}
 
     test(s"$mode: with the credential gate full, two running and sixteen waiting, a sign-in answers 503 with Retry-After, verifies nothing and keeps its slot") { run { f =>
