@@ -22,6 +22,30 @@ final case class PlaneSnapshot(users: Vector[AccountUser], declared: DeclaredDir
   def unchangedIn(current: PlaneSnapshot): Boolean = current eq this
 }
 
+/** A scheduler whose timers fire only when a test fires them; `registered` counts the timers set. */
+private final class ManualScheduler extends Scheduler {
+  private val pending = new ConcurrentLinkedQueue[Runnable]
+  val registered = new java.util.concurrent.Semaphore(0)
+  def sleep(delay: FiniteDuration, task: Runnable): Runnable = {
+    pending.add(task)
+    registered.release()
+    () => { pending.remove(task); () }
+  }
+  def nowMillis(): Long = FrozenTime.Now.toEpochMilli
+  def monotonicNanos(): Long = 0L
+  /** Runs every timer set so far, as if its delay had passed. */
+  def fire(): Unit = Iterator.continually(pending.poll()).takeWhile(_ != null).foreach(_.run())
+  val runtime: IORuntime = {
+    def threads(name: String): ThreadFactory = task => {
+      val thread = new Thread(task, name)
+      thread.setDaemon(true)
+      thread
+    }
+    IORuntime(ExecutionContext.fromExecutor(Executors.newFixedThreadPool(2, threads("manual-compute"))),
+      ExecutionContext.fromExecutor(Executors.newCachedThreadPool(threads("manual-blocking"))), this, () => (), IORuntimeConfig())
+  }
+}
+
 /** An effect runtime whose timers never fire: request bodies and transactions of these suites never race a wall-clock
   * deadline. Its pools are daemon threads; nothing here waits for them. */
 private object FrozenTime {
@@ -315,8 +339,9 @@ abstract class AccountPlaneContract extends munit.FunSuite {
       val (indexing, body) = w.run(Method.GET, "/api/account/v1/indexing", None, (read :+ session(secret))*)
       assertEquals((indexing.status, code(body)), (Status.ServiceUnavailable, Some("unavailable")))
       assertEquals(indexing.headers.get(CIString("Retry-After")).map(_.head.value), Option.when(retry)(ImperativeAccountApi.UnavailableRetryAfterSeconds.toString))
-      val (account, _) = w.run(Method.GET, "/api/account/v1", None, (read :+ session(secret))*)
-      assertEquals((account.status, account.headers.get(CIString("Retry-After"))), (Status.ServiceUnavailable, None))
+      val (account, accountBody) = w.run(Method.GET, "/api/account/v1", None, (read :+ session(secret))*)
+      assertEquals((account.status, code(accountBody), account.headers.get(CIString("Retry-After")).map(_.head.value)),
+        (Status.ServiceUnavailable, Some("unavailable"), Option.when(retry)(ImperativeAccountApi.UnavailableRetryAfterSeconds.toString)))
     }}
     test(s"a failure code outside the protocol is unavailable in body and status, also at the dispatcher boundary ($retry)") {
       val codes: Throwable => String = {
@@ -481,6 +506,24 @@ abstract class AccountPlaneContract extends munit.FunSuite {
       ninthWrongThenRefused(w, "192.0.2.1")
     }}
   }
+  modes.foreach { (mode, snapshot) =>
+    test(s"a sign-in whose body does not arrive within the body time limit answers 503 with Retry-After ($mode)") { world() { w =>
+      w.snapshot.set(snapshot())
+      val scheduler = new ManualScheduler
+      val answer = w.send(streamed("192.0.2.1", fs2.Stream.eval(IO.never[Unit]).drain ++ bytes(RightLogin))).unsafeToFuture()(using scheduler.runtime)
+      scheduler.registered.acquire()
+      scheduler.fire()
+      val (response, body) = scala.concurrent.Await.result(answer, scala.concurrent.duration.Duration.Inf)
+      assertEquals((response.status, code(body), retryAfter(response)),
+        (Status.ServiceUnavailable, Some("unavailable"), Some(ImperativeAccountApi.UnavailableRetryAfterSeconds.toString)))
+    }}
+  }
+  test("a declared sign-in whose store fails answers 503 with Retry-After") { world() { w =>
+    w.store.broken.set(true)
+    val (response, body) = attempt(w, "192.0.2.1", RightLogin)
+    assertEquals((response.status, code(body), retryAfter(response)),
+      (Status.ServiceUnavailable, Some("unavailable"), Some(ImperativeAccountApi.UnavailableRetryAfterSeconds.toString)))
+  }}
   test("with imperative accounts on the window is consulted once per attempt: the eleventh wrong password is refused, not the sixth") { world() { w =>
     w.snapshot.set(switchedOn)
     (1 to AttemptLimiter.RequestsPerAddress).foreach(n => assertEquals(attempt(w, "192.0.2.1", WrongLogin)._1.status, Status.Unauthorized, s"attempt $n"))
