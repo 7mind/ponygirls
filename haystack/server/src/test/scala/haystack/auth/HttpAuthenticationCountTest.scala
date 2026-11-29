@@ -74,7 +74,7 @@ class HttpAuthenticationCountTest extends ContractSuite {
       decisions=new AtomicInteger
       accounts=new AccountService(db,()=>{decisions.incrementAndGet();auth},imperative)
       _<-accounts.install(auth)
-      signed<-accounts.login("alice",AlicePassword,None)
+      signed<-signIn(accounts,"alice",AlicePassword,None)
       retrieval=new HaystackRetrieval(db,ProjectionPolicy("authentication-count-test",true,Vector.empty,4096),new PostgresRetrieval("haystack",None),None,4)
       repository=new PostgresItemRepository(db,Some(retrieval))
       _<-repository.initializeProjection()

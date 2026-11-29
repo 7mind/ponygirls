@@ -233,7 +233,7 @@ final class AccountPlane(metadata: Metadata,auth: Auth,accounts: Accounts,gate: 
       val now = clock.now
       val seconds = math.floor(now)
       java.time.Instant.ofEpochSecond(seconds.toLong,((now-seconds)*AccountPlane.NanosPerSecond).toLong)
-  private val api = new ImperativeAccountApi(new AttemptLimiter(AttemptLimiter.Capacity,instants),gate)
+  private val api = new ImperativeAccountApi(new AttemptLimiter(AttemptLimiter.Capacity,AttemptLimiter.RequestsPerAddress,instants),gate)
   private val declarative = new DeclarativeLogin:
     def login(login: String,password: String,previous: Option[String]): IO[SignedIn] =
       accounts.login(login,password,previous).map((user,session) => SignedIn(user,session))
@@ -251,7 +251,7 @@ final class AccountPlane(metadata: Metadata,auth: Auth,accounts: Accounts,gate: 
     IO.blocking(auth.declared).flatMap(declared => api.handleIndexing(policy,declared,indexing,request))
   /** `POST /login` while the master switch is on: declared logins take `Accounts.login`, others the imperative core. */
   def login(settings: ImperativeSettings,request: AccountRequest): IO[AccountReply] =
-    IO.blocking(auth.declared).flatMap(declared => api.login(settings,declared,transactions(declared),declarative,request))
+    IO.blocking(auth.declared).flatMap(declared => api.admitLogin(request.clientAddress)(api.login(_,settings,declared,transactions(declared),declarative,request)))
 object AccountPlane:
   private val NanosPerSecond = 1e9
 

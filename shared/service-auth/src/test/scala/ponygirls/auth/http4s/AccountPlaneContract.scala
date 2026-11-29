@@ -155,8 +155,8 @@ abstract class AccountPlaneContract extends munit.FunSuite {
   }
   /** What a world varies. */
   private final case class Choices(retryAfterOn503: Boolean, order: SecureAttribute, respond: (Status, Json) => Response[IO],
-    codes: Throwable => String, admission: LoginAdmission)
-  private val Defaults = Choices(retryAfterOn503 = true, SecureAttribute.Last, plainJson, failureCode, LoginAdmission.Unguarded)
+    codes: Throwable => String)
+  private val Defaults = Choices(retryAfterOn503 = true, SecureAttribute.Last, plainJson, failureCode)
 
   /** One service and plane over a store, with a fresh credential runtime (limiter windows, gate) on the fixed clock. */
   private final class World(storage: AccountStorage, runtime: ImperativeRuntime, choices: Choices) {
@@ -172,7 +172,7 @@ abstract class AccountPlaneContract extends munit.FunSuite {
       failureCode = choices.codes, status = status, audit = event => IO(events.add(event)).void, endSession = secret => IO(ended.add(secret)).void,
       clientAddress = r => r.headers.get(CIString(ClientName)).fold("client-a")(_.head.value), admitted = _ => admitted.incrementAndGet(),
       delivered = (response, a) => response.putHeaders(Header.Raw(CIString("X-Authority"), a.authority.userId)),
-      bodyTimeout = 30.seconds, retryAfterOn503 = choices.retryAfterOn503, loginAdmission = choices.admission))
+      bodyTimeout = 30.seconds, retryAfterOn503 = choices.retryAfterOn503))
     def run(method: Method, path: String, body: Option[String], headers: (String, String)*): (Response[IO], Json) = {
       val plain = Request[IO](method, Uri.unsafeFromString(path))
       send(body.fold(plain)(plain.withEntity(_)).withHeaders(Headers(headers.map((name, value) => Header.Raw(CIString(name), value))*))).unsafeRunSync()
@@ -221,17 +221,6 @@ abstract class AccountPlaneContract extends munit.FunSuite {
     val (response, _) = w.run(Method.POST, "/api/account/v1/login", Some(s"""{"login":"bob","password":"$Password"}"""), json*)
     assert((setCookie(response)) == (Some(SessionCookie.serialize("__Host-svc", cookieOf(response), true, SecureAttribute.BeforeMaxAge))), "a session cookie or ended session differs")
   }}
-  test("a guarded password login is refused by its guard before any password is verified; an admitting guard lets it through") {
-    world(Defaults.copy(admission = LoginAdmission.Guarded(_ => IO.raiseError(AccountFailure("rate-limited"))))) { w =>
-      val (response, body) = w.run(Method.POST, "/api/account/v1/login", Some(s"""{"login":"alice","password":"$Password"}"""), json*)
-      assert((response.status, code(body), setCookie(response).isEmpty) == (Status.TooManyRequests, Some("rate-limited"), true), "a guarded login was not refused without a cookie")
-      assertEquals(w.store.verifications.get, 0)
-    }
-    world(Defaults.copy(admission = LoginAdmission.Guarded(_ => IO.unit))) { w =>
-      w.login("alice")
-      assertEquals(w.store.verifications.get, 1)
-    }
-  }
   test("the account read lists the configured and the issued tokens with the one scope, renews, admits and labels") { world() { w =>
     val secret = w.login("alice")
     val (issued, issuedBody) = w.run(Method.POST, "/api/account/v1/tokens", Some("""{"name":"client","scopes":["api"]}"""), (json :+ session(secret) :+ actor("alice"))*)

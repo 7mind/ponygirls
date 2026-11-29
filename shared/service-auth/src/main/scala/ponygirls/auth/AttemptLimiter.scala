@@ -2,13 +2,24 @@ package ponygirls.auth
 
 import cats.effect.{IO, Ref, Resource}
 import cats.effect.std.Semaphore
-import java.net.InetAddress
+import java.net.{Inet4Address, InetAddress}
 import java.time.{Clock, Duration, Instant}
+import java.util.concurrent.atomic.AtomicBoolean
 import scala.collection.mutable
 
-/** Unauthenticated account endpoints that take a per-address request window (design §4.7). */
+/** Unauthenticated account endpoints that take a per-address request window (design §4.7). Password sign-in has a window
+  * of its own, `AttemptLimiter.login`. */
 enum CredentialEndpoint {
-  case Login, Signup, Recover, Inspect, Redeem
+  case Signup, Recover, Inspect, Redeem
+}
+
+/** An admitted password sign-in attempt: its slot of the per-client sign-in window. Only `AttemptLimiter.login` makes one,
+  * and every function that verifies a password for a caller without a session takes one, so none runs outside the window
+  * and none consults it twice. The slot is kept unless the attempt established a session. */
+final class LoginAttempt private[auth] (release: () => Unit) {
+  private val settled = new AtomicBoolean(false)
+  /** The attempt established a session: its slot is given back, once. */
+  def established(): Unit = if (settled.compareAndSet(false, true)) release()
 }
 
 /** Counted slots taken before an attempt whose outcome is not known yet; the caller returns them with
@@ -16,34 +27,44 @@ enum CredentialEndpoint {
   */
 final class AttemptReservation private[auth] (private[auth] val release: () => Unit)
 
-/** In-memory fixed windows of design §4.7: requests per client address and credential endpoint, successful
-  * signups per address and globally, and failed admin proofs per declarative actor. Signups and proofs are
-  * counted when they start, so concurrent attempts cannot all pass a check made before any of them finished;
-  * the slot of an attempt that turns out not to count is refunded. Every map is bounded:
-  * expired windows are dropped when a map is full, and a new key that still does not fit is refused, never
-  * admitted. Plain synchronized state, usable from blocking and IO code; the clock is injected.
+/** In-memory fixed windows of design §4.7: password sign-in attempts per client (`loginAttempts` a minute), requests
+  * per client and credential endpoint, successful signups per client and globally, and failed admin proofs per
+  * declarative actor. A client is its `ClientBucket`. Sign-ins, signups and proofs are counted when they start, so
+  * concurrent attempts cannot all pass a check made before any of them finished; the slot of an attempt that turns out
+  * not to count is refunded. Every map is bounded: expired windows are dropped when a map is full, and a new key that
+  * still does not fit is refused, never admitted. Plain synchronized state, usable from blocking and IO code; the clock
+  * is injected.
   */
-final class AttemptLimiter(capacity: Int, clock: Clock) {
+final class AttemptLimiter(capacity: Int, loginAttempts: Int, clock: Clock) {
   import AttemptLimiter.*
   require(capacity > 0, "limiter capacity must be positive")
+  require(loginAttempts > 0, "sign-in attempts per window must be positive")
 
+  private val logins = new FixedWindows(loginAttempts, RequestWindow, capacity)
   private val requests = new FixedWindows(RequestsPerAddress, RequestWindow, capacity)
   private val addressSignups = new FixedWindows(SignupsPerAddress, AddressSignupWindow, capacity)
   private val globalSignups = new FixedWindows(SignupsGlobal, GlobalSignupWindow, 1)
   private val proofs = new FixedWindows(ProofFailuresPerActor, ProofWindow, capacity)
 
+  /** Takes a slot of the client's sign-in window, kept unless the attempt establishes a session; the wait until the
+    * window admits again when it is full. */
+  def login(address: String): Either[Duration, LoginAttempt] = synchronized {
+    val bucket = ClientBucket.of(address)
+    logins.take(bucket, clock.instant()).map(window => new LoginAttempt(() => synchronized(logins.refund(bucket, window))))
+  }
   /** Counts one request; the wait until the window admits again when it is refused. */
   def request(address: String, endpoint: CredentialEndpoint): Option[Duration] = synchronized {
-    requests.take(endpoint.toString + "\u0000" + address, clock.instant()).left.toOption
+    requests.take(endpoint.toString + "\u0000" + ClientBucket.of(address), clock.instant()).left.toOption
   }
   /** Takes a slot of both successful-signup windows, or neither; kept by a signup that succeeded. */
   def reserveSignup(address: String): Either[Duration, AttemptReservation] = synchronized {
+    val bucket = ClientBucket.of(address)
     val now = clock.instant()
-    addressSignups.take(address, now).flatMap { addressWindow =>
+    addressSignups.take(bucket, now).flatMap { addressWindow =>
       globalSignups.take(GlobalKey, now) match {
-        case Left(wait) => addressSignups.refund(address, addressWindow); Left(wait)
+        case Left(wait) => addressSignups.refund(bucket, addressWindow); Left(wait)
         case Right(globalWindow) => Right(new AttemptReservation(() => {
-          addressSignups.refund(address, addressWindow)
+          addressSignups.refund(bucket, addressWindow)
           globalSignups.refund(GlobalKey, globalWindow)
         }))
       }
@@ -119,7 +140,22 @@ object CredentialGate {
   }
 }
 
-/** The address that the per-address windows are keyed by (design §4.7). */
+/** The client a per-address window counts (fix 1): an IPv4 address, an IPv4-mapped IPv6 address included, is its own
+  * bucket; an IPv6 address counts by its /64, the usual smallest assignment to one site; every address that is not an IP
+  * literal (a peer the service could not establish) is one bucket of its own. Audit events keep the full address. */
+object ClientBucket {
+  private val Ipv6NetworkBytes = 8
+  private val Ipv6AddressBytes = 16
+  private val Ipv6Network = "/64"
+  private val Unestablished = "unestablished"
+  def of(address: String): String = ClientAddress.literal(address) match {
+    case Some(v4: Inet4Address) => v4.getHostAddress
+    case Some(v6) => InetAddress.getByAddress(v6.getAddress.take(Ipv6NetworkBytes).padTo(Ipv6AddressBytes, 0.toByte)).getHostAddress + Ipv6Network
+    case None => Unestablished
+  }
+}
+
+/** The address that the per-address windows are keyed by (design §4.7), through `ClientBucket`. */
 object ClientAddress {
   private val ForwardedSeparator = ','
 
@@ -129,11 +165,12 @@ object ClientAddress {
     * `trusted` receives `socketPeer` as given; the result is the canonical text of the chosen literal.
     */
   def resolve(socketPeer: String, xForwardedFor: Vector[String], trusted: String => Boolean): String = {
-    val peer = literal(socketPeer).getOrElse(socketPeer)
+    val peer = text(socketPeer).getOrElse(socketPeer)
     val forwarded = xForwardedFor.lastOption.map(_.split(ForwardedSeparator.toString, -1).last.trim)
-    if (!trusted(socketPeer)) peer else forwarded.flatMap(literal).getOrElse(peer)
+    if (!trusted(socketPeer)) peer else forwarded.flatMap(text).getOrElse(peer)
   }
-  /** Canonical text of an IPv4 or IPv6 literal; never a name lookup. */
-  private def literal(value: String): Option[String] =
-    try Some(InetAddress.ofLiteral(value).getHostAddress) catch { case _: IllegalArgumentException => None }
+  private def text(value: String): Option[String] = literal(value).map(_.getHostAddress)
+  /** An IPv4 or IPv6 literal (an IPv4-mapped one as IPv4); never a name lookup. */
+  private[auth] def literal(value: String): Option[InetAddress] =
+    try Some(InetAddress.ofLiteral(value)) catch { case _: IllegalArgumentException => None }
 }

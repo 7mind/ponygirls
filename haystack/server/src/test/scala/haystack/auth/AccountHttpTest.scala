@@ -42,7 +42,7 @@ class AccountHttpTest extends ContractSuite {
       _<-Migrations.initialize(db,TestSupport.Activity)
       accounts=new AccountService(db,()=>auth,imperative)
       _<-accounts.install(auth)
-      signed<-accounts.login("bob",AlicePassword,None)
+      signed<-signIn(accounts,"bob",AlicePassword,None)
       hub<-LiveHub.create
       retrieval=new HaystackRetrieval(db,ProjectionPolicy("actor-test",true,Vector.empty,4096),new PostgresRetrieval("actor-test",None),None,4)
       http=new Http(()=>auth,new ItemService(new PostgresItemRepository(db),(_,_)=>IO.unit),hub,None,retrieval,accounts)

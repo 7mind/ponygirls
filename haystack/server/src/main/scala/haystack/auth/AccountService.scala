@@ -3,7 +3,7 @@ package haystack.auth
 import cats.effect.IO
 import haystack.domain.{Fault,Principal}
 import io.circe.Json
-import ponygirls.auth.{AccountIssued,AccountRefusal,AccountRefused,AccountReply,AccountLifecycle,Authority,BearerSecretPasswords,Captured,ConnectionTransactions,DeclarativeAccountService,DeclaredInstallation,IdentityHistory,IndexingPolicy,IndexingService,ImperativeSettings,SharedAccountStorage,SignedIn}
+import ponygirls.auth.{AccountIssued,AccountRefusal,AccountRefused,AccountReply,AccountLifecycle,Authority,BearerSecretPasswords,Captured,ConnectionTransactions,DeclarativeAccountService,DeclaredInstallation,IdentityHistory,IndexingPolicy,IndexingService,ImperativeSettings,LoginAttempt,SharedAccountStorage,SignedIn}
 import ponygirls.auth.boundary
 import ponygirls.auth.boundary.{BoundaryRefused,ConfigRefused}
 import ponygirls.runtime.JdbcDatabase
@@ -50,9 +50,11 @@ final class AccountService(database:JdbcDatabase,getAuth:()=>Auth,imperative:Imp
   def caller(captured:IO[Captured]):IO[Authenticated]=
     faults(captured.adaptError { case refused@(_:BoundaryRefused|_:ConfigRefused)=>Refused.asFault(refused) }).map(AccountService.authenticated)
   def live(captured:Authenticated):IO[Boolean]=faults(shared.live(AccountService.captured(captured)))
-  def login(login:String,password:String,previous:Option[String]):IO[SignedIn]=faults(shared.login(login,password,previous))
-  def imperativeLogin(auth:Auth,settings:ImperativeSettings,body:Json,presented:Option[String],clientAddress:String):IO[AccountReply]=
-    faults(shared.imperativeLogin(auth,settings,body,presented,clientAddress))
+  def admitLogin(clientAddress:String):Either[java.time.Duration,LoginAttempt]=shared.admitLogin(clientAddress)
+  /** Empty when the credential gate is full. */
+  def login(attempt:LoginAttempt,login:String,password:String,previous:Option[String]):IO[Option[SignedIn]]=faults(shared.login(attempt,login,password,previous))
+  def imperativeLogin(attempt:LoginAttempt,auth:Auth,settings:ImperativeSettings,body:Json,presented:Option[String],clientAddress:String):IO[AccountReply]=
+    faults(shared.imperativeLogin(attempt,auth,settings,body,presented,clientAddress))
   def imperativeRequest(auth:Auth,settings:ImperativeSettings,method:String,path:String,body:Option[Json],actor:Vector[String],presented:Option[String],clientAddress:String):IO[AccountReply]=
     faults(shared.imperativeRequest(auth,settings,method,path,body,actor,presented,clientAddress))
   def indexingRequest(auth:Auth,method:String,path:String,body:Option[Json],actor:Vector[String],presented:Option[String],clientAddress:String):IO[AccountReply]=

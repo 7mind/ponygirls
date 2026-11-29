@@ -63,7 +63,7 @@ final class ImperativeAccountApiSuite extends munit.FunSuite {
       Some(ImperativeSettings("api", true, false, true, 100, Duration.ofHours(24), "Api test", Set.empty, vault))
     var transactionCount = 0
     val replies = scala.collection.mutable.ArrayBuffer.empty[AccountReply]
-    val limiter = new AttemptLimiter(AttemptLimiter.Capacity, clock)
+    val limiter = new AttemptLimiter(AttemptLimiter.Capacity, AttemptLimiter.RequestsPerAddress, clock)
     val api = new ImperativeAccountApi(limiter, gate)
     private var addresses = 0
     new Accounts(rows, clock).reconcile(declared.users)
@@ -142,8 +142,8 @@ final class ImperativeAccountApiSuite extends munit.FunSuite {
     }
     def as(secret: String, method: String, path: String, body: Option[Json]): AccountReply = send(requestAs(secret, method, path, body))
     def login(name: String, secret: String, totp: Option[String], address: String): AccountReply =
-      record(api.login(settings.get, declared, transactions, declarative, AccountRequest(E.Post, "/login",
-        json(s"""{"login":"$name","password":"$secret"${totp.fold("")(code => s""","totp":"$code"""")}}"""), Vector.empty, None, None, address)))
+      record(api.admitLogin(address)(api.login(_, settings.get, declared, transactions, declarative, AccountRequest(E.Post, "/login",
+        json(s"""{"login":"$name","password":"$secret"${totp.fold("")(code => s""","totp":"$code"""")}}"""), Vector.empty, None, None, address))))
 
     def code: String = Totp.code(Totp.decodeSecret(secretText).get, Totp.stepAt(clock.instant()))
     /** Codes are single use per step: move on before the next one. */
@@ -498,8 +498,11 @@ final class ImperativeAccountApiSuite extends munit.FunSuite {
       val held: ImperativeTransactions = new ImperativeTransactions {
         def run[A](work: ImperativeAccounts => A): IO[A] = entered.complete(()) *> release.get *> fixture.transactions.run(work)
       }
-      def login(transactions: ImperativeTransactions): IO[AccountReply] = fixture.api.login(fixture.settings.get, fixture.declared, transactions,
-        fixture.declarative, AccountRequest(E.Post, "/login", json(s"""{"login":"nobody","password":"$password"}"""), Vector.empty, None, None, fixture.address()))
+      def login(transactions: ImperativeTransactions): IO[AccountReply] = {
+        val address = fixture.address()
+        fixture.api.admitLogin(address)(fixture.api.login(_, fixture.settings.get, fixture.declared, transactions,
+          fixture.declarative, AccountRequest(E.Post, "/login", json(s"""{"login":"nobody","password":"$password"}"""), Vector.empty, None, None, address)))
+      }
       val address = "198.51.100.1"
       val signup = fixture.api.handle(fixture.settings, fixture.declared, fixture.transactions, AccountRequest(E.Post, "/signup",
         json(s"""{"username":"alice","email":"alice@example.test","password":"$password","totpSecret":"$secretText","totpCode":"${fixture.code}",""" +

@@ -203,26 +203,34 @@ final class ImperativeAccountApi(limiter: AttemptLimiter, gate: CredentialGate) 
 
   /** `POST /login` while the master switch is on; with it off the service keeps its existing login unchanged.
     * `{login,password}` or `{login,password,totp}`. A declared login takes the service's declarative path
-    * (`totp` ignored); any other login is decided by the imperative core. Both pass the per-address window
-    * and the credential gate.
+    * (`totp` ignored); any other login is decided by the imperative core. Both run in the credential gate, with
+    * `attempt`'s slot of the per-client sign-in window, which a sign-in that established a session gives back.
     */
-  def login(settings: ImperativeSettings, declared: DeclaredDirectory, transactions: ImperativeTransactions,
+  def login(attempt: LoginAttempt, settings: ImperativeSettings, declared: DeclaredDirectory, transactions: ImperativeTransactions,
     declarative: DeclarativeLogin, request: AccountRequest): IO[AccountReply] = guarded {
     val fields = body(request.body, Set("login", "password"), Set("totp"))
     val name = fields.text("login", LoginMaximumLength)
     val password = fields.text("password", PasswordMaximumLength)
     val totp = fields.optionalText("totp", Totp.Digits)
     def fallback: IO[AccountOutcome[SignedIn]] = declarative.login(name, password, request.sessionSecret).map(Completed(_))
-    admitted(request, CredentialEndpoint.Login) {
-      gated {
-        val decided = if (declared.hasLogin(name)) fallback else transactions.run(_.login(name, password, totp, request.sessionSecret)).flatMap {
-          case LoginDecision.NotImperative => fallback
-          case LoginDecision.Imperative(outcome) => IO.pure(outcome)
+    gated {
+      val decided = if (declared.hasLogin(name)) fallback else transactions.run(_.login(name, password, totp, request.sessionSecret)).flatMap {
+        case LoginDecision.NotImperative => fallback
+        case LoginDecision.Imperative(outcome) => IO.pure(outcome)
+      }
+      decided.map { outcome =>
+        outcome match {
+          case Completed(_) => attempt.established()
+          case _: Rejected => ()
         }
-        decided.map(reply(request, _, None, username(name), None)(signedIn => established(signedIn, Vector.empty)))
+        reply(request, outcome, None, username(name), None)(signedIn => established(signedIn, Vector.empty))
       }
     }
   }
+  /** The per-client sign-in window for a service that consults it where its sign-in has read the body: `signIn` runs
+    * with the attempt's slot; a full window is the dispatcher's `429` with `Retry-After`. */
+  def admitLogin(clientAddress: String)(signIn: LoginAttempt => IO[AccountReply]): IO[AccountReply] =
+    IO(limiter.login(clientAddress)).flatMap(_.fold(wait => IO.pure(rateLimited(wait)), signIn))
 
   private def dispatch(active: ImperativeSettings, declared: DeclaredDirectory, transactions: ImperativeTransactions,
     request: AccountRequest, found: AccountRoute): IO[AccountReply] = {
@@ -466,12 +474,13 @@ object ImperativeAccountApi {
     UnavailableCode -> 503)
 
   private def ok(body: Json): AccountReply = AccountReply(Ok, body, CookieEffect.Keep, None, Vector.empty)
-  private def seconds(wait: Duration): Long = math.max(1L, wait.getSeconds + (if (wait.getNano > 0) 1L else 0L))
+  /** `Retry-After` of a wait: whole seconds, rounded up, at least one. */
+  def retryAfterSeconds(wait: Duration): Long = math.max(1L, wait.getSeconds + (if (wait.getNano > 0) 1L else 0L))
   /** Sanitized `{error:{code,message}}`; 429 and 503 carry `Retry-After`. */
   private def failure(code: String, wait: Option[Duration], events: Vector[AccountEvent]): AccountReply = {
     val safe = if (Statuses.contains(code)) code else UnavailableCode
     val retryAfter = safe match {
-      case RateLimitedCode => Some(wait.fold(UnavailableRetryAfterSeconds)(seconds))
+      case RateLimitedCode => Some(wait.fold(UnavailableRetryAfterSeconds)(retryAfterSeconds))
       case UnavailableCode => Some(UnavailableRetryAfterSeconds)
       case _ => None
     }

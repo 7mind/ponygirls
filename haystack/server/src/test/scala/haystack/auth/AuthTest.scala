@@ -40,6 +40,12 @@ private[haystack] object AuthFixtures {
       UserConfig("bot", "agent", "Bot", Vector(TokenConfig("worker", bot)))), cookieSecure = true,
       allowedHosts = Vector("nb.test", "ts.test"), allowedOrigins = Vector(Plain, Secure), insecureHttpOrigins = Vector(Plain))
   }
+  /** A declared user's sign-in as the account plane makes it with imperative accounts off: a slot of the sign-in window
+    * for one test client, then the login in the credential gate. A refusal of the window or the gate fails. */
+  def signIn(accounts:AccountService,login:String,password:String,previous:Option[String]):cats.effect.IO[ponygirls.auth.SignedIn]=
+    accounts.admitLogin("192.0.2.250").fold(_=>cats.effect.IO.raiseError(new IllegalStateException("the sign-in window refused the test client")),
+      attempt=>accounts.login(attempt,login,password,previous).flatMap(_.fold(cats.effect.IO.raiseError[ponygirls.auth.SignedIn](
+        new IllegalStateException("the credential gate refused the test sign-in")))(cats.effect.IO.pure)))
   def passwordConfig(dir:Path):AuthConfig={
     val cfg=config(dir)
     val hash=write(dir,"alice.password",ponygirls.auth.Password.hash(AlicePassword.toCharArray))

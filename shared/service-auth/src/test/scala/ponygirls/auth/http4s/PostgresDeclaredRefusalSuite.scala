@@ -111,13 +111,13 @@ final class PostgresDeclaredRefusalSuite extends munit.FunSuite {
   private def loginBody(login: String, password: String): Json = Json.obj("login" -> Json.fromString(login), "password" -> Json.fromString(password))
 
   test("a refused bearer secret and a wrong password both fail before any session write or owner lock, with the same failure") { fixture { f =>
-    val previous = f.service.login("bob", Password, None).unsafeRunSync().session.secret
+    val previous = DeclaredSignIn(f.service, "bob", Password, None).unsafeRunSync().session.secret
     f.hold("dora")
     execute(f.c, "SET lock_timeout = '200ms'")
     f.c.commit()
     val before = f.writes()
-    val refused = intercept[AccountFailure](f.service.login("dora", Token, Some(previous)).unsafeRunSync())
-    val wrong = intercept[AccountFailure](f.service.login("dora", "synthetic-wrong-password", Some(previous)).unsafeRunSync())
+    val refused = intercept[AccountFailure](DeclaredSignIn(f.service, "dora", Token, Some(previous)).unsafeRunSync())
+    val wrong = intercept[AccountFailure](DeclaredSignIn(f.service, "dora", "synthetic-wrong-password", Some(previous)).unsafeRunSync())
     assert((refused, wrong) == (AccountFailure("unauthorized"), AccountFailure("unauthorized")), "the two refusals differ")
     // Two probe reads in between: the counter moved by them alone.
     assert(f.writes() == before + 1, "a refused sign-in wrote to the session table")
@@ -126,7 +126,7 @@ final class PostgresDeclaredRefusalSuite extends munit.FunSuite {
     // The probe counts: a sign-in that replaces a session inserts one row and deletes one.
     f.release()
     val counted = f.writes()
-    f.service.login("bob", Password, Some(previous)).unsafeRunSync()
+    DeclaredSignIn(f.service, "bob", Password, Some(previous)).unsafeRunSync()
     assert(f.writes() == counted + 3, "the probe did not count a sign-in's writes")
     f.c.commit()
   }}
@@ -135,19 +135,19 @@ final class PostgresDeclaredRefusalSuite extends munit.FunSuite {
     val signup = Json.obj("username" -> Json.fromString("carol"), "email" -> Json.fromString("carol@example.test"), "password" -> Json.fromString(CarolPassword),
       "totpSecret" -> Json.fromString(TotpSecret), "totpCode" -> Json.fromString(code), "requireTotp" -> Json.False)
     f.current.set(f.on)
-    val previous = f.service.login("bob", Password, None).unsafeRunSync().session.secret
+    val previous = DeclaredSignIn(f.service, "bob", Password, None).unsafeRunSync().session.secret
     assertEquals(f.service.imperativeRequest(f.on, f.settings, "POST", "/signup", Some(signup), Vector.empty, None, "client-a").unsafeRunSync().status, 200)
     f.hold("bob")
     execute(f.c, "SET lock_timeout = '200ms'")
     f.c.commit()
     val before = f.writes()
     Vector("synthetic-wrong-password", Token).foreach { password =>
-      assertEquals(f.service.imperativeLogin(f.on, f.settings, loginBody("carol", password), Some(previous), "client-a").unsafeRunSync().status, 401)
+      assertEquals(f.service.imperativeLogin(DeclaredSignIn.attempt(f.service), f.on, f.settings, loginBody("carol", password), Some(previous), "client-a").unsafeRunSync().status, 401)
     }
     assert(f.writes() == before + 1, "a refused sign-in wrote to the session table")
     f.c.commit()
     f.release()
-    assertEquals(f.service.imperativeLogin(f.on, f.settings, loginBody("carol", CarolPassword), Some(previous), "client-a").unsafeRunSync().status, 200)
+    assertEquals(f.service.imperativeLogin(DeclaredSignIn.attempt(f.service), f.on, f.settings, loginBody("carol", CarolPassword), Some(previous), "client-a").unsafeRunSync().status, 200)
     assertEquals(intercept[AccountRefused](f.service.resolve(_ => Presented(previous, true, true)).unsafeRunSync()).refusal, AccountRefusal.InvalidCredentials)
   }}
 }

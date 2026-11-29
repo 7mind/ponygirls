@@ -1,20 +1,18 @@
 package blabber.auth
 
-import blabber.domain.{AccountType, Caller, CallerCheck, CredentialKind, Fault, FaultCode, FaultReason}
+import blabber.domain.{AccountType, Caller, CallerCheck, CredentialKind, Fault, FaultReason}
 import blabber.http.{Admission, Admitted, Callers, LiveSessions, Served}
-import cats.effect.{IO, Ref}
+import cats.effect.IO
 import cats.syntax.all.*
 import io.circe.Json
 import java.sql.Connection
-import java.time.Duration
 import org.http4s.{Header, Request, Response, Status}
 import org.typelevel.ci.CIString
-import org.typelevel.vault.Key
-import ponygirls.auth.{AccountFailure, AccountLifecycle, AccountSql, AccountUser, Authority, Captured, ImperativeAccountSql, AccountRefusal, AccountRefused, AccountStorage, AttemptLimiter, BearerSecretPasswords, CallerReads,
-  CallerRefusal, CallerRefused, ClientAddress, CredentialEndpoint, DeclarativeAccountService, DeclaredInstallation, Identified, ImperativeRuntime,
+import ponygirls.auth.{AccountFailure, AccountLifecycle, AccountSql, AccountUser, Authority, Captured, ImperativeAccountSql, AccountRefusal, AccountRefused, AccountStorage, BearerSecretPasswords, CallerReads,
+  CallerRefusal, CallerRefused, ClientAddress, DeclarativeAccountService, DeclaredInstallation, Identified, ImperativeRuntime,
   IndexingPolicy, IndexingService}
 import ponygirls.auth.boundary.{BoundaryRefused, ConfigRefused, CookieValue, CredentialAccept, Refusal, SecureAttribute, SessionCookies}
-import ponygirls.auth.http4s.{AccountPlane, AccountPlaneSettings, ActorRule, CallerRoute, LoginAdmission, RequestAmbiguity, RouteCredential,
+import ponygirls.auth.http4s.{AccountPlane, AccountPlaneSettings, AccountReplies, ActorRule, CallerRoute, RequestAmbiguity, RouteCredential,
   ServiceCallerSettings, ServiceCallers}
 import scala.concurrent.duration.FiniteDuration
 
@@ -194,60 +192,31 @@ final class AccountOrigins(current: () => BlabberAuth) extends LiveSessions with
       (try { current().originPolicy.validateTransport(AccountPlane.headers(request)); true } catch { case _: BoundaryRefused => false })
 }
 
-/** The guard of a declared user's password login on the account plane (design 4.6): the shared per-address window of
-  * `AttemptLimiter` (10 attempts a minute per client address). Blabber's contract requires `Retry-After` on every `429`;
-  * the plane adds it only to a dispatcher's reply, so the guard leaves the wait in an attribute of the request that
-  * [[routes]] put there, and [[routes]] writes it on the guard's answer. The account protocol requires it on every `503`
-  * too; one the plane raises outside its dispatcher on a route it does not dispatch (the declared login, the account
-  * read, token issue and revocation, sign-out: an unavailable database or a failed reload) gets the dispatcher's
-  * value, `ImperativeAccountApi.UnavailableRetryAfterSeconds`. */
-final class LoginGuard(limiter: AttemptLimiter) {
-  import LoginGuard.*
-  val admission: LoginAdmission = LoginAdmission.Guarded(r =>
-    IO(limiter.request(Accounts.clientAddress(r), CredentialEndpoint.Login)).flatMap {
-      case None => IO.unit
-      case Some(wait) => r.attributes.lookup(Waited).traverse_(_.set(Some(wait))) *> IO.raiseError(Limited)
-    })
-  /** The plane's routes, with `Retry-After` on the guard's `429`. */
-  def routes(plane: AccountPlane[BlabberAuth]): PartialFunction[Request[IO], IO[Response[IO]]] = {
-    case request if plane.routes.isDefinedAt(request) =>
-      Ref.of[IO, Option[Duration]](None).flatMap { waited =>
-        plane.routes(request.withAttribute(Waited, waited)).flatMap { response =>
-          if (response.headers.get(RetryAfter).nonEmpty) IO.pure(response)
-          else if (response.status == Status.TooManyRequests) waited.get.map(_.fold(response)(wait => response.putHeaders(Header.Raw(RetryAfter, seconds(wait).toString))))
-          else if (response.status == Status.ServiceUnavailable)
-            IO.pure(response.putHeaders(Header.Raw(RetryAfter, ponygirls.auth.ImperativeAccountApi.UnavailableRetryAfterSeconds.toString)))
-          else IO.pure(response)
-        }
-      }
-  }
-}
-object LoginGuard {
-  private val Waited: Key[Ref[IO, Option[Duration]]] = Key.newKey[cats.effect.SyncIO, Ref[IO, Option[Duration]]].unsafeRunSync()
-  private val RetryAfter = CIString("Retry-After")
-  private val Limited = Fault(FaultCode.RateLimited, "too many sign-in attempts", None, None)
-  /** Whole seconds, rounded up, at least one (the contract's `Retry-After`). */
-  def seconds(wait: Duration): Long = math.max(1L, wait.getSeconds + (if (wait.getNano > 0) 1L else 0L))
-}
-
 /** The account plane under `/api/account/` with Blabber's choices: its cookies, the shared protocol's failure bodies with
-  * the statuses of its codes, the security events as one JSON line each, the client address, `Retry-After` on a `503`,
-  * the login guard. Live sockets are ended by credential id through the service's lifecycle, not by the plane. */
+  * the statuses of its codes, the security events as one JSON line each, the client address, `Retry-After` on a `503`.
+  * The plane's sign-in window and credential gate guard every password sign-in. Live sockets are ended by credential id
+  * through the service's lifecycle, not by the plane. */
 object AccountPlanes {
-  def apply(service: DeclarativeAccountService[BlabberAuth], current: () => BlabberAuth, guard: LoginGuard, respond: (Status, Json) => Response[IO],
+  def apply(service: DeclarativeAccountService[BlabberAuth], current: () => BlabberAuth, respond: (Status, Json) => Response[IO],
     delivered: (Response[IO], ponygirls.auth.Captured) => Response[IO], bodyTimeout: FiniteDuration, log: String => IO[Unit]): AccountPlane[BlabberAuth] =
     new AccountPlane[BlabberAuth](service, AccountPlaneSettings[BlabberAuth](
       current = current, origins = _.originPolicy, cookies = Accounts.Cookies, cookieOrder = SecureAttribute.Last, respond = respond,
       failureCode = Accounts.accountCode, status = Accounts.accountStatus,
       audit = event => log(Json.obj(event.fields.map((name, value) => name -> Json.fromString(value))*).noSpaces),
       endSession = _ => IO.unit, clientAddress = Accounts.clientAddress, admitted = _ => (), delivered = delivered, bodyTimeout = bodyTimeout,
-      retryAfterOn503 = true, loginAdmission = guard.admission))
+      retryAfterOn503 = true))
+  /** The plane's routes. The account protocol requires `Retry-After` on every `503`; one the plane raises outside its
+    * dispatcher on a route it does not dispatch (the declared login, the account read, token issue and revocation,
+    * sign-out: an unavailable database or a failed reload) gets the dispatcher's value,
+    * `ImperativeAccountApi.UnavailableRetryAfterSeconds`. */
+  def routes(plane: AccountPlane[BlabberAuth]): PartialFunction[Request[IO], IO[Response[IO]]] =
+    plane.routes.andThen(_.map(AccountReplies.unavailableRetryAfter))
 }
 
 /** The account layer of the server as `Main` wires it: the published configuration (what every account decision and
   * every caller is judged against; a refused reload publishes its failure, which every decision then raises), the
-  * shared service over `storage`, the callers of the routes, the live socket's origin rule and the account plane with
-  * the login guard. The live hub is told through the service's lifecycle once it is [[attach]]ed: a credential that
+  * shared service over `storage`, the callers of the routes, the live socket's origin rule and the account plane. The
+  * live hub is told through the service's lifecycle once it is [[attach]]ed: a credential that
   * ended (`credentialEnded`) closes its sockets with 4401 (`LiveHub.endSession`), an account that changed
   * (`accountChanged`) has its sockets checked again (`LiveHub.accountChanged`). Before a hub is attached no socket
   * exists, and nothing is told. */
@@ -267,7 +236,7 @@ object AccountLayer {
   /** `standing`: how a caller is read in a chat transaction, over the service and the published configuration
     * ([[SqlStanding]] where the chat store and the shared tables are one database). */
   def create(storage: AccountStorage, installation: DeclaredInstallation[BlabberAuth], initial: BlabberAuth, runtime: ImperativeRuntime,
-    indexing: IndexingPolicy, limiter: AttemptLimiter, respond: (Status, Json) => Response[IO], labelled: (Response[IO], String, String) => Response[IO],
+    indexing: IndexingPolicy, respond: (Status, Json) => Response[IO], labelled: (Response[IO], String, String) => Response[IO],
     bodyTimeout: FiniteDuration, standing: (DeclarativeAccountService[BlabberAuth], () => BlabberAuth) => TransactionStanding,
     log: String => IO[Unit]): IO[AccountLayer] = cats.effect.Deferred[IO, blabber.http.LiveHub].map { live =>
     val published = new java.util.concurrent.atomic.AtomicReference[Either[Throwable, BlabberAuth]](Right(initial))
@@ -277,10 +246,9 @@ object AccountLayer {
       accountChanged = id => live.tryGet.flatMap(_.traverse_(_.accountChanged(id))),
       log = log)
     val service = Accounts.service(storage, current, runtime, indexing, installation, lifecycle)
-    val guard = new LoginGuard(limiter)
-    val plane = AccountPlanes(service, current, guard, respond, (response, captured) => labelled(response, captured.authority.userId, captured.authority.tokenId),
+    val plane = AccountPlanes(service, current, respond, (response, captured) => labelled(response, captured.authority.userId, captured.authority.tokenId),
       bodyTimeout, log)
     new AccountLayer(service, published, live, new AccountCallers(Accounts.callers(service), standing(service, current)), new AccountOrigins(current),
-      guard.routes(plane))
+      AccountPlanes.routes(plane))
   }
 }

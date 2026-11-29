@@ -75,9 +75,9 @@ final class AccountRepliesSuite extends munit.FunSuite {
         failureCode = _ => "unavailable", status = _ => Status.ServiceUnavailable, audit = _ => IO.unit,
         endSession = _ => { called.incrementAndGet(); throw new IllegalStateException("endSession called for a kept session") },
         clientAddress = _ => "client-a", admitted = _ => (), delivered = (response, _) => response, bodyTimeout = 30.seconds,
-        retryAfterOn503 = true, loginAdmission = LoginAdmission.Unguarded))
+        retryAfterOn503 = true))
       service.install(snapshot).unsafeRunSync()
-      val secret = service.login("alice", Password, None).unsafeRunSync().session.secret
+      val secret = DeclaredSignIn(service, "alice", Password, None).unsafeRunSync().session.secret
       val request = Request[IO](Method.GET, Uri.unsafeFromString("/api/account/v1/indexing"))
         .withHeaders(Headers(Header.Raw(CIString("Host"), Host), Header.Raw(CIString("Origin"), Origin), Header.Raw(CIString("Cookie"), "__Host-svc=" + secret)))
       val response = plane.routes.lift(request).getOrElse(fail("not an account route")).unsafeRunSync()
