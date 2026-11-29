@@ -673,20 +673,25 @@ or user stayed authorised). A FIFO with a writer was read like a file and its di
 path fails the config stage at once with the line of an unreadable credential file" (`check-config`, `migrate` and
 `serve` through `Main.run`) and `AccountHttpTest` "a reload that finds a token's digest file missing, or a FIFO there,
 fails closed at once ..." (`AccountService.reloaded` and the published reference, as `Main`'s reload does). Each runs the
-load through `Fifo.probe` (`haystack/server/src/test/scala/haystack/auth/Fifo.scala`). As reviewed, the helper (first a
-copy of Blabber's) holds the FIFO open for reading and writing (on Linux such an open never blocks), so a load that opens
-it never blocks in its open, and learns of every open from the kernel: an inotify `IN_OPEN` watch through the JDK's
-foreign-function interface (the JDK prints its restricted-method warning once in the test JVM). The FIFO's first open decides at once ("it opened the FIFO; without a writer ... does not
-return"); a load that ends first is decided by the opens queued before a marker file's open that follows its end, so a
-load that opens and closes at once is not missed. On every way out both participants are released without a blocking
-call (the hold closed, the FIFO opened for reading and writing and closed, the marker opened) and joined within a hard
-bound of 8 s, which fires only when something is wrong; a load that still has not ended is reported. Shown in a run not
-kept in the suite (AGENTS.md: no tests of test tooling): a load that opens and closes at once, "it opened the FIFO" in
-0.4 s; one that never opens and returns, its value in 9 ms; the old reader, "it opened the FIFO" in 6 ms; one that never
-opens or returns, "neither ended nor opened the FIFO within 8 seconds" in 16 s, cancelled; each with no thread left in a
-FIFO open or the watcher and the marker removed. An uncancelable load stuck elsewhere is reported after 24 s as "its
-thread remains"; nothing in a process can end it. The reproductions fail on `8d04240c^`'s production code with "it
-opened the FIFO" and pass on the fix. Failure texts carry fixed messages and no captured output or digest. Before the
+load through `Fifo.probe` (`haystack/server/src/test/scala/haystack/auth/Fifo.scala`, 59 lines). `probe` has no writer:
+a load that opens the FIFO for reading blocks in its open until a writer comes, so it cannot end, and a load that ends is
+proof that it did not block on the FIFO, with no open to observe and no race. A load that has not ended within a hard
+bound of 8 s, which fires only when the code is wrong, is a failure with a fixed reason ("it did not end within 8
+seconds: an open of a FIFO without a writer blocks"). `offering` (the `TokensTest` case) holds the FIFO open for reading
+and writing with a valid digest in it, so a load that reads and accepts it shows in its outcome and one that reads past
+it meets the bound; it does not see a load that opens and closes without reading, which `probe` catches because there
+such a load blocks. On every way out the load is released without a blocking call (the hold closed, the FIFO opened for
+reading and writing and closed: on Linux such an open never blocks, and a load waiting in its open returns and reads the
+end of the file), joined within the bound, cancelled if that does not end it, and reported if it remains. No writer
+thread, no inotify, no foreign-function call. On the fix the three FIFO cases pass in 0.022 s (start-up, three
+commands), 0.164 s (reload, with its database work) and 0.022 s (`TokensTest`). On `8d04240c^`'s production code each
+fails at the bound with its fixed reason (8.07 s, 8.14 s, 8.01 s), the load ends after its release (no thread reported),
+and `System.err` and `System.out` were restored after the start-up case (checked once with a temporary clue, not kept).
+In a run not kept in the suite (AGENTS.md: no tests of test tooling), a load that never returns for another reason ends
+at the bound with the fixed reason and is cancelled (16 s); one stuck in an uncancelable call is reported after 24 s as
+"its thread remains", which nothing in a process can end. The first version of this helper (a copy of Blabber's, a
+writer waiting in its open) could not tell a load that opened and closed at once from one that never opened, and its
+cleanup could block; the reviewed version answered that with an inotify watch, replaced by this design. Failure texts carry fixed messages and no captured output or digest. Before the
 FIFO, both cases pin what Haystack does today with a missing digest file: start-up prints `haystack failure stage=config
 code=config error=Fault message="unreadable credential file"` and exits 1; a reload yields
 `Fault("config","unreadable credential file")`, which is published, so requests that need the credentials answer 503
@@ -739,7 +744,7 @@ kinds). Shared: `serviceAuth` 29 suites, 288 cases (before 289: `DigestReader.St
 suites, 501 cases. `manureServer`, `blabberServer`, `chronicleServer` `Test/compile`. PostgreSQL cases executed, no skip.
 Not run: `scripts/verify`, native, browser, VM. After the review (tests and documents only, no production source
 changed): Haystack JVM 43 suites, 769 cases (the same cases, the reload case now also pins health and versions); shared 56 suites,
-501 cases (`serviceAuth` 29 suites, 288 cases). No compile of the other services: no shared source changed.
+501 cases (`serviceAuth` 29 suites, 288 cases). No compile of the other services: no shared source changed. With the helper's last form: Haystack JVM 43 suites, 769 cases.
 
 ## Recorded, not fixed
 
@@ -805,7 +810,8 @@ showed it.
   reading end blocking and so relies on that writer still being there (Haystack's copy, which wrote a digest after its
   open, could hang there when a reader opened and closed at once and the write failed with a broken pipe; Blabber's
   writes nothing). Its decision also relies on the writer thread recording its open before the load's end is seen, so a
-  load that opens and closes at once can pass. Not changed here. Read.
+  load that opens and closes at once can pass. It can take the simpler form of Haystack's (no writer: a load that ends
+  did not block on the FIFO; a hard bound; release by an open for reading and writing). Not changed here. Read.
 - `PostgresServiceCallersSuite` creates the test table `consumer_declared_ids` in the owned database and empties it; it
   does not drop it. Read.
 - A refused bearer-secret password is verified as a fresh random secret: it would verify against a stored hash with

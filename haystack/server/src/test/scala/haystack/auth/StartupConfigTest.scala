@@ -191,9 +191,9 @@ class StartupConfigTest extends munit.FunSuite {
     Vector("check-config", "migrate", "serve").foreach(command => exact(captured(command, path.toString), command))
     val fifo = Fifo.make(digest)
     Vector("check-config", "migrate", "serve").foreach { command =>
-      // A load that opened the FIFO is released by the probe; without a writer it would not return.
+      // No writer: a config stage that opens the FIFO blocks until the probe's bound and its release.
       Fifo.probe(fifo)(IO.blocking(captured(command, path.toString))).unsafeRunSync()
-        .fold(reason => fail(s"$command at a FIFO digest path: $reason; without a writer the config stage does not return"), exact(_, command))
+        .fold(reason => fail(s"$command at a FIFO digest path: $reason"), exact(_, command))
     }
   } }
   test("an unreachable database is waited for until startWaitMs, then fails the database-wait stage with its SQLSTATE and without the URL") { directory { dir =>

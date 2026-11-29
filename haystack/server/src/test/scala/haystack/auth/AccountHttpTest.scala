@@ -289,9 +289,9 @@ class AccountHttpTest extends ContractSuite {
         _=assertEquals(open,(Status.Ok,false))
         _<-IO.blocking(java.nio.file.Files.delete(alice))
         fifo<-IO.blocking(Fifo.make(alice))
-        // A reload that opened the FIFO is released by the probe; without a writer it would not return.
+        // No writer: a reload that opens the FIFO blocks until the probe's bound and its release.
         probed<-Fifo.probe(fifo)(reload)
-        fromFifo=probed.fold(reason=>fail(s"the reload at a FIFO digest path: $reason; without a writer it does not return"),identity)
+        fromFifo=probed.fold(reason=>fail(s"the reload at a FIFO digest path: $reason"),identity)
         _=assertEquals(fromFifo.left.toOption,unreadable)
         closedAgain<-whoami
         _=assertEquals(closedAgain,(Status.ServiceUnavailable,true))
