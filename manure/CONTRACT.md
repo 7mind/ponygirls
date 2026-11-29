@@ -307,7 +307,7 @@ Top-level keys are exactly (unknown keys → startup failure, fail closed):
 | `max_sessions_per_user` | int | `10` | Concurrent `uploading` artifacts per user_id; over → 429 `session-limit`. |
 | `max_sessions_global` | int | `1000` | Concurrent `uploading` artifacts total; over → 429 `session-limit`. |
 | `max_grants_per_artifact` | int | `10000` | Grant cookies per artifact; oldest evicted. |
-| `rate_map_max_entries` | int | `4096` | In-memory throttle-table cap (unlock, mutation, navigation); LRU eviction. The sign-in window's table holds 16,384 clients, not configurable. |
+| `rate_map_max_entries` | int | `4096` | In-memory throttle-table cap (unlock, mutation, navigation); expired windows are dropped, and a new key is refused while the table is still full. The sign-in window's table holds 16,384 clients, not configurable. |
 | `rate_limit_per_min` | int | `600` | Per-principal API mutations (haystack-like). |
 | `unlock_rate_per_min` | int | `10` | Per artifact + socket-peer-IP password attempts. |
 | `login_rate_per_min_per_ip` | int | `10` | Password sign-in attempts per client and minute that do not end signed in (the shared sign-in window); the client is defined in §5.8, an IPv6 client counts by its /64. Read at start (no reload). |
