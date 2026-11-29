@@ -1,6 +1,8 @@
-{ lib, callPackage, runCommand, squishLib }:
+{ lib, callPackage, runCommand, squishLib, stdenv,
+  # The CPU target of the native executable (../services/native-cpu-target.nix); the default is the decision's (Q242).
+  cpuTarget ? (import ../services/native-cpu-target.nix { inherit lib; }).defaultFor stdenv.hostPlatform }:
 let
-  nativeArtifact = callPackage ../services/native.nix { inherit squishLib; service = "haystack"; };
+  nativeArtifact = callPackage ../services/native.nix { inherit squishLib; service = "haystack"; inherit cpuTarget; };
   web = callPackage ./web.nix { };
 in runCommand "haystack-0.1.0" {
   pname = "haystack";
