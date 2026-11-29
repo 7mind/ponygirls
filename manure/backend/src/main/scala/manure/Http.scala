@@ -10,7 +10,7 @@ import java.net.{URI, URLDecoder, URLEncoder}
 import java.nio.file.{Files, Path}
 import java.util.UUID
 import scala.concurrent.duration.*
-import ponygirls.auth.{AccountCredential,AccountEvent,AccountFailure,AccountJson,AccountReply,AccountRequest,ClientAddress,IndexingAccountEndpoint,PersistentCookie}
+import ponygirls.auth.{AccountCredential,AccountEvent,AccountFailure,AccountJson,AccountReply,AccountRequest,ClientAddress,CookieEffect,ImperativeAccountApi,IndexingAccountEndpoint,LoginAttempt,PersistentCookie}
 import ponygirls.auth.http4s.AccountReplies
 
 final class Throttle(capacity: Int, clock: DomainClock):
@@ -150,6 +150,12 @@ final class Http(config: Config, artifacts: Artifacts, catalogue: Catalogue, aut
   private def accountPath(req: Request[IO]): Boolean =
     val path = req.uri.path.renderString
     path == "/api/account/v1" || path.startsWith("/api/account/v1/")
+  /** The password sign-in route, decided on the raw path like the route itself. */
+  private def signInRoute(req: Request[IO]): Boolean = req.method == Method.POST && req.uri.path.renderString == "/api/account/v1/login"
+  /** Every `503` of the sign-in route carries the protocol's `Retry-After`, also one raised outside the attempt. */
+  private def signInRetry(req: Request[IO])(response: Response[IO]): Response[IO] =
+    if signInRoute(req) then AccountReplies.unavailableRetryAfter(response) else response
+  private def retryAfter(seconds: Long): Header.Raw = raw("Retry-After",seconds.toString)
   private def accountFailure(error: Throwable): Response[IO] =
     val code = error match
       case e: DomainError => e.code
@@ -191,6 +197,24 @@ final class Http(config: Config, artifacts: Artifacts, catalogue: Catalogue, aut
   /** Manure keeps nothing open for a session, so a replaced session ends nothing here. */
   private def accountReply(ctx: Context,reply: AccountReply): IO[Response[IO]] =
     AccountReplies.write(reply,(status,body) => json(body,status.code),audit,secret => raw("Set-Cookie",sessionCookie(ctx,secret,false)),IO.unit)
+  /** A sign-in's response, and whether it established a session, which gives its window slot back. */
+  private final case class SignInOutcome(response: Response[IO],signedIn: Boolean)
+  /** One admitted sign-in attempt: the body, then the credential gate, the verification, the replacement of the previous
+    * session and the response. A failure is raised and keeps the attempt's slot. */
+  private def signInAttempt(req: Request[IO],ctx: Context,previous: Option[String])(attempt: LoginAttempt): IO[SignInOutcome] = auth.imperative match
+    case Some(settings) => accountJson(req).flatMap(value => plane.login(attempt,settings,accountRequest(req,Some(value),None,previous))).flatMap { reply =>
+      val signedIn = reply.cookie match
+        case CookieEffect.Set(_) => true
+        case CookieEffect.Keep => false
+      accountReply(ctx,reply).map(SignInOutcome(_,signedIn))
+    }
+    case None => accountJson(req).flatMap(value => IO(AccountJson.decodeLogin(value))).flatMap { (login,password) =>
+      plane.declaredLogin(attempt,login,password,previous).map {
+        case Some((user,session)) =>
+          SignInOutcome(json(io.circe.Json.obj("user" -> AccountJson.user(user))).putHeaders(raw("Set-Cookie",sessionCookie(ctx,session.secret,false))),true)
+        case None => SignInOutcome(accountFailure(DomainError("unavailable")).putHeaders(retryAfter(ImperativeAccountApi.UnavailableRetryAfterSeconds)),false)
+      }
+    }
   /** The five endpoints that exist with the master switch off. */
   private def declarativeAccountPath(method: Method,path: String): Boolean =
     method == Method.GET && path == accountPrefix || method == Method.POST && (path == accountPrefix + "/logout" ||
@@ -213,18 +237,15 @@ final class Http(config: Config, artifacts: Artifacts, catalogue: Catalogue, aut
     Require(if req.method == Method.GET then offered.forall(_ == ctx.origin.value) else offered.contains(ctx.origin.value), "forbidden")
   } *> {
     val path = req.uri.path.renderString
-    if req.method == Method.POST && path == "/api/account/v1/login" then
+    if signInRoute(req) then
       IO {
         Require(header(req,"Authorization").isEmpty, "ambiguous-credentials")
-        val previous = Cookies.credential(header(req,"Cookie"),Cookies.sessionName(config.loopbackDev,ctx.insecure))
-        Require(throttle.allow("login:" + peer(req),config.loginRatePerMinutePerIp), "rate-limited")
-        previous
-      }.flatMap { previous => auth.imperative match
-        case Some(settings) => accountJson(req).flatMap(value => plane.login(settings,accountRequest(req,Some(value),None,previous))).flatMap(accountReply(ctx,_))
-        case None => accountJson(req).flatMap(value => IO(AccountJson.decodeLogin(value))).flatMap { (login,password) =>
-          accounts.login(login,password,previous).map { (user,session) =>
-            json(io.circe.Json.obj("user" -> AccountJson.user(user))).putHeaders(raw("Set-Cookie",sessionCookie(ctx,session.secret,false)))
-          }
+        Cookies.credential(header(req,"Cookie"),Cookies.sessionName(config.loopbackDev,ctx.insecure))
+      }.flatMap { previous =>
+        // The window comes before the body, the database and any derivation: a refused attempt costs nothing more.
+        plane.signIn(clientAddress(req))(signInAttempt(req,ctx,previous))(_.signedIn).map {
+          case Left(wait) => accountFailure(DomainError("rate-limited")).putHeaders(retryAfter(ImperativeAccountApi.retryAfterSeconds(wait)))
+          case Right(outcome) => outcome.response
         }
       }
     else if IndexingAccountEndpoint.route(req.method.name,path.stripPrefix(accountPrefix)).nonEmpty then
@@ -894,12 +915,12 @@ final class Http(config: Config, artifacts: Artifacts, catalogue: Catalogue, aut
       }
   val app: HttpApp[IO] = org.http4s.HttpApp[IO] { req =>
     IO(context(req)).attempt.flatMap {
-      case Left(error) => IO.pure(secure(if accountPath(req) then accountFailure(error) else failure(new UUID(0L,0L),error),false))
+      case Left(error) => IO.pure(secure(if accountPath(req) then signInRetry(req)(accountFailure(error)) else failure(new UUID(0L,0L),error),false))
       case Right(ctx) =>
         val action = IO.defer(ctx.contentId match
           case Some(id) => contentNavigation(req,ctx,id)
           case None => if accountPath(req) then account(req,ctx) else api(req,ctx))
         action.timeoutTo(config.requestTimeout,IO.raiseError(DomainError("unavailable")))
-          .handleError(e => if accountPath(req) && !ctx.content then accountFailure(e) else failure(new UUID(0L,0L),e)).map(secure(_,ctx.content))
+          .handleError(e => if accountPath(req) && !ctx.content then signInRetry(req)(accountFailure(e)) else failure(new UUID(0L,0L),e)).map(secure(_,ctx.content))
     }
   }

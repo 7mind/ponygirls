@@ -38,7 +38,9 @@ object ManurePlugin extends PluginDef:
   make[Payloads].from[FilesystemPayloads]
   make[Artifacts]
   make[Accounts]
-  make[AccountPlane]
+  make[AccountPlane].from { (metadata: Metadata,auth: Auth,accounts: Accounts,gate: ponygirls.auth.CredentialGate,hasher: PasswordHasher,clock: DomainClock,config: Config) =>
+    new AccountPlane(metadata,auth,accounts,gate,hasher,clock,config.loginRatePerMinutePerIp)
+  }
   make[Catalogue]
   make[Search]
   // The indexing worker on the background admission (restart-robustness spec §5); requests stay on the request admission.

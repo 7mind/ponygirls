@@ -26,7 +26,7 @@ final class RuntimeSuite extends FunSuite:
   test("browser sessions and runtime tokens survive complete resource release/reacquisition until explicit revocation") {
     BackendFixture.configuration.use { (config,token,_) => for
       created <- Main.resources(config).use { services => for
-        (_,session) <- services.accounts.login("owner","fixture-password",None)
+        (_,session) <- SignInAdmission.run(services.accounts.login(_,"owner","fixture-password",None))
         issued <- services.accounts.issue(session.secret,"restart",Vector(ponygirls.auth.AccountJson.actor(session.credential.userId)))
       yield (session,issued) }
       _ <- Main.resources(config).use { services => for

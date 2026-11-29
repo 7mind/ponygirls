@@ -56,7 +56,7 @@ final class AccountHttpCharacterisationSuite extends FunSuite:
     val search = new Search(f.database.get,f.lease,config,auth,f.clock,engine,projection,None)
     val accounts = new Accounts(metadata,auth)
     new Http(config,artifacts,new Catalogue(artifacts,config.limits,f.clock),auth,f.clock,search,accounts,
-      new AccountPlane(metadata,auth,accounts,gate,FastPasswordHasher,f.clock))
+      new AccountPlane(metadata,auth,accounts,gate,FastPasswordHasher,f.clock,config.loginRatePerMinutePerIp))
   private def app(f: BackendFixture,adjust: Config => Config = c => c): Http = http(f,f.metadata,f.artifacts,adjust)
   /** The adapter over a metadata store that counts the transactions it starts. */
   private def counted(f: BackendFixture,adjust: Config => Config = c => c): IO[(Http,AtomicInteger)] = countedGated(f,adjust,gate)
@@ -314,7 +314,7 @@ final class AccountHttpCharacterisationSuite extends FunSuite:
     yield ()
   }}
 
-  test("the login limit keys by the socket peer and counts before the body; account mutations share the per-user limit; neither sets Retry-After") { run { f =>
+  test("the sign-in window counts before the body what does not end signed in, a malformed body included, and its refusal carries Retry-After; account mutations share the per-user limit without Retry-After") { run { f =>
     val limited = app(f,_.copy(loginRatePerMinutePerIp=2,rateLimitPerMinute=2))
     val imperativeLimited = app(f,c => imperative(f)(c).copy(loginRatePerMinutePerIp=1))
     val malformed = json(request(Method.POST,Root + "/login",None,Some(Origin)),"x")
@@ -322,6 +322,8 @@ final class AccountHttpCharacterisationSuite extends FunSuite:
       first <- answer(limited,malformed)
       second <- login(limited)
       third <- answer(limited,json(request(Method.POST,Root + "/login",None,Some(Origin)),"""{"login":"owner","password":"fixture-password"}"""))
+      fourth <- answer(limited,malformed)
+      refused <- answer(limited,json(request(Method.POST,Root + "/login",None,Some(Origin)),"""{"login":"owner","password":"fixture-password"}"""))
       cookie = value(setCookies(second).head)
       issue = (n: Int) => actor(withCookie(json(request(Method.POST,Root + "/tokens",None,Some(Origin)),s"""{"name":"t$n","scopes":["api"]}"""),cookie),f.identity.userId)
       issued <- (1 to 2).toVector.traverse(n => limited.app.run(issue(n)).map(_.status.code))
@@ -331,40 +333,46 @@ final class AccountHttpCharacterisationSuite extends FunSuite:
       imperativeFirst <- login(imperativeLimited,"loginonly")
       imperativeSecond <- answer(imperativeLimited,json(request(Method.POST,Root + "/login",None,Some(Origin)),"""{"login":"loginonly","password":"fixture-password"}"""))
       _ <- IO {
-        assert(first._1 == 400 && first._2 == failure("invalid"),s"malformed sign-in: status ${first._1}")
-        assertEquals(second.status.code,200)
-        Vector(third,throttled,logout,imperativeSecond).foreach { (status,body,response) =>
+        Vector(first,fourth).foreach { (status,body,_) => assert(status == 400 && body == failure("invalid"),s"malformed sign-in: status $status") }
+        assertEquals((second.status.code,third._1),(200,200))
+        assert(refused._1 == 429 && refused._2 == failure("rate-limited"),s"refused sign-in: status ${refused._1}")
+        assert(headerValues(refused._3,"Retry-After") == List("60"),"the refused sign-in's Retry-After differs")
+        assert(setCookies(refused._3).isEmpty,"the refused sign-in set a cookie")
+        Vector(throttled,logout).foreach { (status,body,response) =>
           assert(status == 429 && body == failure("rate-limited"),s"throttled: status $status")
           assert(headerValues(response,"Retry-After").isEmpty,"Retry-After was set")
           assert(setCookies(response).isEmpty,"a throttled request set a cookie")
         }
         assertEquals(issued,Vector(200,200))
         assertEquals(read.status.code,200)
-        assertEquals(imperativeFirst.status.code,200)
+        assertEquals((imperativeFirst.status.code,imperativeSecond._1),(200,200))
       }
     yield ()
   }}
 
-  test("the login limit is one bucket per socket peer, whatever X-Forwarded-For says; the mutation limit one bucket per user") { run { f =>
+  test("the sign-in window is one bucket per client, the right-most X-Forwarded-For element from a trusted peer, else the socket peer; the mutation limit one bucket per user") { run { f =>
     val owner = f.config.users.find(_.id == f.identity.userId).get
     val limited = app(f,c => c.copy(loginRatePerMinutePerIp=1,rateLimitPerMinute=1,
       users=c.users :+ owner.copy(id="owner-B",tokens=Vector.empty,login=Some("owner-B"))))
-    def from(peer: String,forwarded: Option[String])(r: Request[IO]): Request[IO] =
-      val connection = Request.Connection(SocketAddress(IpAddress.fromString("127.0.0.1").get,Port.fromInt(47329).get),
-        SocketAddress(IpAddress.fromString(peer).get,Port.fromInt(50000).get),false)
-      forwarded.foldLeft(r.withAttribute(Request.Keys.ConnectionInfo,connection))((req,address) => req.putHeaders(Header.Raw(CIString("X-Forwarded-For"),address)))
-    def signIn(name: String,peer: String,forwarded: Option[String]): IO[Response[IO]] =
-      limited.app.run(from(peer,forwarded)(json(request(Method.POST,Root + "/login",None,Some(Origin)),s"""{"login":"$name","password":"fixture-password"}""")))
+    def signIn(name: String,password: String,peer: String,forwarded: Option[String]): IO[Response[IO]] =
+      limited.app.run(from(peer,forwarded.toVector)(signInRequest(name,password)))
     def issue(cookie: String,owner: String): IO[Int] = limited.app.run(actor(withCookie(json(request(Method.POST,Root + "/tokens",None,Some(Origin)),
       """{"name":"limited","scopes":["api"]}"""),cookie),owner)).map(_.status.code)
     for
-      firstPeer <- signIn("owner","127.0.0.1",Some("192.0.2.10"))
-      samePeerOtherClient <- signIn("owner-B","127.0.0.1",Some("192.0.2.11"))
-      otherPeer <- signIn("owner-B","127.0.0.2",None)
+      firstPeer <- signIn("owner","fixture-password","127.0.0.1",Some("192.0.2.10"))
+      samePeerOtherClient <- signIn("owner-B","fixture-password","127.0.0.1",Some("192.0.2.11"))
+      otherPeer <- signIn("owner-B","fixture-password","127.0.0.2",None)
+      wrong <- signIn("owner","not the password","127.0.0.1",Some("192.0.2.10"))
+      sameClient <- signIn("owner","fixture-password","127.0.0.1",Some("192.0.2.10"))
+      samePeer <- signIn("owner","not the password","127.0.0.1",Some("192.0.2.11"))
+      untrustedPeer <- signIn("owner","not the password","127.0.0.2",Some("192.0.2.10"))
+      untrustedAgain <- signIn("owner","fixture-password","127.0.0.2",Some("192.0.2.12"))
       ownerIssues <- (1 to 2).toVector.traverse(_ => issue(value(setCookies(firstPeer).head),f.identity.userId))
       otherUserIssues <- issue(value(setCookies(otherPeer).head),"owner-B")
       _ <- IO {
-        assertEquals((firstPeer.status.code,samePeerOtherClient.status.code,otherPeer.status.code),(200,429,200))
+        assertEquals((firstPeer.status.code,samePeerOtherClient.status.code,otherPeer.status.code),(200,200,200))
+        assertEquals((wrong.status.code,sameClient.status.code,samePeer.status.code),(401,429,401))
+        assertEquals((untrustedPeer.status.code,untrustedAgain.status.code),(401,429))
         assertEquals((ownerIssues,otherUserIssues),(Vector(200,429),200))
       }
     yield ()
@@ -402,7 +410,7 @@ final class AccountHttpCharacterisationSuite extends FunSuite:
     yield ()
   }}
 
-  test("an account 503 raised outside the dispatcher carries no Retry-After") { run { f =>
+  test("an account 503 raised outside the dispatcher carries no Retry-After, except on the sign-in route") { run { f =>
     val h = app(f)
     val file = ownerFile(f)
     for
@@ -415,9 +423,9 @@ final class AccountHttpCharacterisationSuite extends FunSuite:
       _ <- IO.blocking(Files.writeString(file,original))
       restored <- h.app.run(withCookie(request(Method.GET,Root),cookie))
       _ <- IO {
-        answers.foreach { (status,body,response) =>
+        answers.zip(Vector(None,None,Some("5"))).foreach { case ((status,body,response),retry) =>
           assert(status == 503 && body == failure("unavailable"),s"unavailable: status $status")
-          assert(headerValues(response,"Retry-After").isEmpty,"Retry-After was set")
+          assert(headerValues(response,"Retry-After") == retry.toList,"Retry-After differs")
         }
         assertEquals(restored.status.code,200)
       }
@@ -685,7 +693,7 @@ final class AccountHttpCharacterisationSuite extends FunSuite:
   }
 
   test("a dispatched imperative sign-in refused by the shared attempt window answers 429 with its Retry-After") { run { f =>
-    val h = app(f,c => imperative(f)(c).copy(loginRatePerMinutePerIp=100))
+    val h = app(f,imperative(f))
     val attempt = json(request(Method.POST,Root + "/login",None,Some(Origin)),"""{"login":"nobody","password":"not the password"}""")
     for
       answers <- (1 to 11).toVector.traverse(_ => answer(h,attempt))

@@ -6,7 +6,7 @@ import java.security.{MessageDigest, SecureRandom}
 import java.sql.Connection
 import cats.effect.IO
 import ponygirls.auth.boundary.{ConfiguredTokens,DeclaredTokenConfig,DeclaredUserConfig,DigestReader}
-import ponygirls.auth.{AccountCredential,AccountIssued,AccountJson,AccountLogin,AccountOrigin,AccountReply,AccountRequest,AccountSession,AccountSql,AccountToken,AccountUser,AttemptLimiter,CredentialGate,DeclarativeLogin,DeclaredDirectory,IdentityHistory,IndexingAccountTransactions,IndexingPolicy,IndexingPreferenceSql,IndexingPreferences,IndexingService,ImperativeAccountApi,ImperativeAccountSql,ImperativeAccounts,ImperativeSettings,ImperativeTransactions,Password,PasswordHasher,Secrets,SharedAccountSessions,SignedIn,TotpVault}
+import ponygirls.auth.{AccountCredential,AccountIssued,AccountJson,AccountLogin,AccountOrigin,AccountReply,AccountRequest,AccountSession,AccountSql,AccountToken,AccountUser,AttemptLimiter,CredentialGate,DeclarativeLogin,DeclaredDirectory,IdentityHistory,IndexingAccountTransactions,IndexingPolicy,IndexingPreferenceSql,IndexingPreferences,IndexingService,ImperativeAccountApi,ImperativeAccountSql,ImperativeAccounts,ImperativeSettings,ImperativeTransactions,LoginAttempt,Password,PasswordHasher,Secrets,SharedAccountSessions,SignedIn,TotpVault}
 
 object SecretCodec:
   private val random = new SecureRandom()
@@ -181,7 +181,13 @@ final class Accounts(metadata: Metadata,auth: Auth):
   def browser(secret: String): IO[Option[Identity]] = metadata.transaction(tx => auth.browser(tx.accounts,secret))
   /** The live browser session of the merged directory that `secret` names. */
   def session(secret: String): IO[Option[AccountCredential]] = metadata.transaction(tx => tx.accounts.browser(auth.current(tx.accounts),secret))
-  def login(login: String,password: String,previous: Option[String]): IO[(AccountUser,AccountSession)] = metadata.transaction { tx =>
+  /** The declared password sign-in of an admitted attempt, which it uses first. */
+  def login(attempt: LoginAttempt,login: String,password: String,previous: Option[String]): IO[(AccountUser,AccountSession)] =
+    IO(attempt.use()) *> signIn(login,password,previous)
+  /** The declared path of `ImperativeAccountApi.login(attempt, …)`, which uses `attempt` before it calls this; asking for
+    * the admission keeps the declared verification out of reach of a caller that holds none. */
+  def declarative(attempt: LoginAttempt): DeclarativeLogin = (login,password,previous) => signIn(login,password,previous).map((user,session) => SignedIn(user,session))
+  private def signIn(login: String,password: String,previous: Option[String]): IO[(AccountUser,AccountSession)] = metadata.transaction { tx =>
     val users = auth.current(tx.accounts)
     val result = tx.accounts.loginReplacing(users,login,password,previous)
     result.replaced.foreach(prior => tx.revokeCredential(prior.userId,prior.tokenId))
@@ -225,7 +231,7 @@ final class Accounts(metadata: Metadata,auth: Auth):
   * root-protected metadata transaction that commits whatever the operation returns (design D27). The service
   * boundary, cookie serialization and event logging stay in `Http`.
   */
-final class AccountPlane(metadata: Metadata,auth: Auth,accounts: Accounts,gate: CredentialGate,hasher: PasswordHasher,clock: DomainClock):
+final class AccountPlane(metadata: Metadata,auth: Auth,accounts: Accounts,gate: CredentialGate,hasher: PasswordHasher,clock: DomainClock,loginAttempts: Int):
   private val instants: java.time.Clock = new java.time.Clock:
     def getZone: java.time.ZoneId = java.time.ZoneOffset.UTC
     override def withZone(zone: java.time.ZoneId): java.time.Clock = this
@@ -233,10 +239,8 @@ final class AccountPlane(metadata: Metadata,auth: Auth,accounts: Accounts,gate: 
       val now = clock.now
       val seconds = math.floor(now)
       java.time.Instant.ofEpochSecond(seconds.toLong,((now-seconds)*AccountPlane.NanosPerSecond).toLong)
-  private val api = new ImperativeAccountApi(new AttemptLimiter(AttemptLimiter.Capacity,AttemptLimiter.RequestsPerAddress,instants),gate)
-  private val declarative = new DeclarativeLogin:
-    def login(login: String,password: String,previous: Option[String]): IO[SignedIn] =
-      accounts.login(login,password,previous).map((user,session) => SignedIn(user,session))
+  private val limiter = new AttemptLimiter(AttemptLimiter.Capacity,loginAttempts,instants)
+  private val api = new ImperativeAccountApi(limiter,gate)
   private def transactions(declared: DeclaredDirectory): ImperativeTransactions = new ImperativeTransactions:
     def run[A](work: ImperativeAccounts => A): IO[A] =
       metadata.transaction(tx => work(tx.accounts.imperative(auth.imperative,declared,hasher,instants)))
@@ -249,9 +253,18 @@ final class AccountPlane(metadata: Metadata,auth: Auth,accounts: Accounts,gate: 
         work(core,tx.accounts.indexingPreferences(policy))
       }
     IO.blocking(auth.declared).flatMap(declared => api.handleIndexing(policy,declared,indexing,request))
-  /** `POST /login` while the master switch is on: declared logins take `Accounts.login`, others the imperative core. */
-  def login(settings: ImperativeSettings,request: AccountRequest): IO[AccountReply] =
-    IO.blocking(auth.declared).flatMap(declared => api.admitLogin(request.clientAddress)(api.login(_,settings,declared,transactions(declared),declarative,request)))
+  /** One password sign-in attempt of `clientAddress` in its window (`AttemptLimiter.signIn`): `Left` is the wait of a full
+    * window, and `attempt` does not run; the slot is given back when `attempt` completed and `established` holds. */
+  def signIn[A](clientAddress: String)(attempt: LoginAttempt => IO[A])(established: A => Boolean): IO[Either[java.time.Duration,A]] =
+    limiter.signIn(clientAddress)(attempt)(established)
+  /** `POST /login` while the master switch is on: declared logins take the declared path, others the imperative core, both
+    * in the credential gate; the dispatcher uses `attempt` first. */
+  def login(attempt: LoginAttempt,settings: ImperativeSettings,request: AccountRequest): IO[AccountReply] =
+    IO.blocking(auth.declared).flatMap(declared => api.login(attempt,settings,declared,transactions(declared),accounts.declarative(attempt),request))
+  /** `POST /login` with accounts from the configuration only: the declared sign-in in the credential gate; `None` when the
+    * gate refused it, and nothing was verified. */
+  def declaredLogin(attempt: LoginAttempt,login: String,password: String,previous: Option[String]): IO[Option[(AccountUser,AccountSession)]] =
+    gate.run(accounts.login(attempt,login,password,previous))
 object AccountPlane:
   private val NanosPerSecond = 1e9
 
