@@ -733,8 +733,14 @@ No host/DNS/deployment change is implied here — operator configuration only.
   `X-Forwarded-Proto`. Secure ⇔ socket peer ∈ `trusted_proxies`
   (default loopback) **and** `X-Forwarded-Proto: https`; direct
   plaintext on HTTPS endpoints with `loopback_dev=false` → 403 `tls-required` (unless the request targets an explicitly configured HTTP endpoint as described above).
-  `X-Forwarded-Host`, `Forwarded:`, client-IP headers are always
-  ignored; unknown `Host` rejected. In subdomain mode, wildcard content hosts cannot use
+  `X-Forwarded-Host`, `Forwarded:` and client-IP headers other than
+  `X-Forwarded-For` are always ignored; unknown `Host` rejected. The edge
+  must set its client's address as the right-most `X-Forwarded-For`
+  element: from a peer in `trusted_proxies` that element is the client
+  of the per-client sign-in window (`login_rate_per_min_per_ip` attempts
+  a minute that do not end signed in), from any other peer the header is
+  ignored. Without it all clients of the proxy share one window
+  (CONTRACT §5.8). In subdomain mode, wildcard content hosts cannot use
   ACME HTTP-01 — provision a DNS-01 cert for the API host plus
   `*.<content-suffix>` out of band, point `proxy.acmeHost` at it.
 - Header nuance (reproduced against Chromium): `no-referrer` on a native

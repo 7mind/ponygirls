@@ -119,16 +119,25 @@ Login and limits. A declared login takes the existing path. Any other login is
 decided by the imperative core (optional TOTP step `401 totp-required`, `403
 pending-approval` for a correct password of an unapproved applicant, persistent
 per-account failure counters that are committed before the rejection is
-answered). `/login` keeps `login_rate_per_min_per_ip` (socket peer) and, while
-the master is on, additionally passes the shared per-client window of sign-in
-attempts (10 a minute; a request that does not end signed in counts once it
-reaches the window, which is after its JSON was parsed: a parsed body whose fields
-are missing or invalid counts, a body that is not JSON is refused before the
-window) and the PBKDF2 gate; the other unauthenticated
-endpoints use only the shared limits. The
-client address is the socket peer, or the right-most `X-Forwarded-For` element
-when the peer is in `trusted_proxies`; the shared windows count an IPv6 address
-by its /64. The added endpoints accept only the
+answered). `/login` passes the shared per-client window of sign-in attempts in
+both modes: `login_rate_per_min_per_ip` attempts a minute per client (default 10)
+that do not end signed in; an attempt that ends signed in gives its slot back. The
+window is consulted after the request's Host, Origin, query, `Authorization` and
+cookie checks and before its body is read, so every request that reaches it and
+does not end signed in counts, one whose body is not JSON, has another media type,
+is too large or lacks a field included. A refused attempt answers `429
+rate-limited` with `Retry-After` (whole seconds until the window admits again, at
+least 1); it reads no body, opens no database transaction, verifies nothing and
+writes no event. The password check of either mode runs in the shared PBKDF2 gate
+(two running, sixteen waiting), with the body read before it; a full gate answers
+`503 unavailable` with `Retry-After: 5`, and that attempt keeps its slot. Every
+`503` of `/login` carries `Retry-After`. The other unauthenticated endpoints use
+only the shared limits. The client address is the socket peer, or the right-most
+element of the last `X-Forwarded-For` field when the peer is in `trusted_proxies`
+and that element is an IP literal; the edge must set it (CONTRACT §5.8), or all
+its clients share one bucket. The shared windows count an IPv6 address by its
+/64. The count is read when the server starts; Manure has no configuration
+reload. The added endpoints accept only the
 browser session cookie (an `Authorization` header is `400 invalid`), exist only
 in the management context and never on content hosts or `/view/<id>/` mounts.
 

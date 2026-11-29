@@ -1078,6 +1078,122 @@ raw path while its routes match decoded segments; nothing in this fix depends on
 (load 26.46) 56 suites, 543 cases; Haystack JVM (load 41.27) 44 suites, 770 cases; Blabber (load 21.96) 20 suites, 666
 cases (PostgreSQL 8 and 232); Chronicle and Manure `Test/compile` (load 38.08). None failed, errored or was skipped.
 
+### Part C: Manure
+
+On the branch `fix/login-attempts-manure` from part A's head `f84bba08`: Manure's password sign-in on the mechanism
+of part A. Only `manure/`, this record and none of the shared module.
+
+**What was wrong** (read from the code at `f84bba08`, reproduced below). `POST /api/account/v1/login` first consulted
+Manure's own throttle, `throttle.allow("login:" + peer(req), login_rate_per_min_per_ip)`, keyed by the socket peer
+and counting every request, successes included. Behind the reverse proxy the peer is the proxy, so all clients shared
+one bucket: one client's ten requests a minute refused everybody's sign-in, and a user who signed in ten times in a
+minute refused himself. With imperative accounts on, the request was then counted a second time, by the shared window
+inside `ImperativeAccountApi.admitLogin`, after its body was read. With accounts from the configuration only, the
+password check (`Accounts.login`) ran outside the credential gate, and `Accounts.login` took no admission. The
+throttle's `429` carried no `Retry-After`, nor did a `503` of the route raised outside the dispatcher. The contract
+(§5.8, the configuration table) said that `X-Forwarded-For` was never used for a throttle; for the shared window,
+already on `main`, that was untrue. No outer layer of Manure's HTTP stack resolves a caller or opens a transaction for
+a response: there is no request log, `context` (Host, TLS) reads no database, the envelope and failure handling only
+render, and `MaxActiveRequests` only counts (read in `Http.app` and `Main.runServer`; the refusal case below shows it).
+
+**What was built**, ruling by ruling:
+
+1. One window. Manure's `login:` throttle is gone; the route calls `AccountPlane.signIn`, which is the plane's
+   `AttemptLimiter.signIn`, in both account modes, keyed by `clientAddress(req)` through `ClientBucket`.
+   `ImperativeAccountApi.admitLogin` is no longer called by Manure, so no request is counted twice. The `Throttle`
+   keeps its unlock, mutation and navigation keys.
+2. The count. `login_rate_per_min_per_ip` (name and default 10 unchanged) is the limiter's constructor parameter
+   (`ManurePlugin` passes it to `AccountPlane`): sign-in attempts per client and minute that do not end signed in.
+   Manure has no configuration reload (`Main.runServer` loads the configuration once; nothing re-reads it), so the
+   count changes only with a restart. The window's table holds `AttemptLimiter.Capacity` (16,384) clients;
+   `rate_map_max_entries` no longer bounds the sign-in.
+3. The client: `ClientAddress.resolve` as before (the right-most element of the last `X-Forwarded-For` field from a
+   peer in `trusted_proxies`, if it is an IP literal; otherwise the socket peer). `CONTRACT.md` §5.8 now says so, says
+   what the edge must send and that the unlock throttle keeps the socket peer.
+4. The order on the route: Host and TLS (`context`), content host, query, Origin, `Authorization` and the cookie's
+   parse; then the window; then the body (`accountJson`); then the gate; then the verification; then the replacement
+   of the previous session and the response (`accountReply`, with its event lines, or the declared reply with its
+   cookie). The bracket encloses everything after the window; the body is read before the gate in both modes.
+5. A refused attempt: `429` with Manure's rate-limited body and `Retry-After` (`ImperativeAccountApi.retryAfterSeconds`);
+   no body read, no statement sent to the database, no commit, nothing written to standard output.
+6. The gate in both modes: with accounts from the configuration only, `AccountPlane.declaredLogin` runs the sign-in in
+   the plane's `CredentialGate`; a full gate answers `503` with Manure's unavailable body and `Retry-After: 5`
+   (`ImperativeAccountApi.UnavailableRetryAfterSeconds`), verifies nothing, and the attempt keeps its slot. Every
+   `503` of the sign-in route now carries `Retry-After` (`AccountReplies.unavailableRetryAfter`, applied by the route's
+   own predicate, `signInRoute`, on the raw path as the route itself matches it).
+7. The admission: `Accounts.login(attempt, …)` uses it first; the declared path of `ImperativeAccountApi.login` (which
+   uses it first) gets `Accounts.declarative(attempt)`, which asks for the admission and does not use it again. No
+   other function of Manure verifies an account password for a caller without a session; the artifact unlock verifies
+   an artifact's external password and is not part of this fix.
+8. The slot is given back only by an attempt whose result says it established a session: the dispatcher's reply sets
+   a cookie (`CookieEffect.Set`), or the declared sign-in returned a session (`SignInOutcome.signedIn`); no header is
+   parsed.
+9. The edges this repository ships for Manure: the Home Manager server module's nginx listener
+   (`nix/hm/agentic-services-server.nix`, `proxyHeaders`: `X-Forwarded-For $remote_addr`, the only element; rendered
+   `trusted_proxies = [ "127.0.0.1/32" ]`, the backend is asserted to listen on 127.0.0.1, so nginx connects from
+   there); the NixOS module's proxy (`nix/nixos/manure.nix`: `X-Forwarded-For $remote_addr`; `trustedProxies` default
+   `127.0.0.1/32`, `::1/128`, backend 127.0.0.1 only); the VM check (`nix/tests/manure-vm.nix`: its `edge` node is the
+   NixOS module's proxy, its `strict` node has no proxy and `trustedProxies = [ ]`); `manure-portable-root.nix` has no
+   edge; the OCI image (`nix/pkg/oci/default.nix`) carries no configuration and no edge, and no Kubernetes material
+   exists in the repository. All send the header; nothing under `nix/` changed. The browser suites' TLS edge
+   (`manure/tests/browser_fixtures.py`, `TlsEdgeProxy`) stripped forwarded headers and sent none; it now sets
+   `X-Forwarded-For` to the browser's address (127.0.0.1, the bucket it had before).
+10. Every other outcome keeps its status, body, cookie and log lines. Headers changed only where stated: the window's
+    `429` and every `503` of the sign-in route carry `Retry-After`.
+
+**Reproductions** (commit `86a347c4`, the cases only, run on part A's code at `f84bba08`; each case runs in both account
+modes, ten cases in all): behind the trusted proxy, another client after one client's ten wrong passwords got `429`
+instead of `401`; with a client-supplied left part, the right-most element of the last field decided nothing (`429`
+instead of `401` for a new right-most element); the eleventh successful sign-in of one client got `429` instead of `200`;
+a refused attempt carried no `Retry-After` (the run stopped at that assertion; on `main` the throttle refused before the
+body as well, read from the code, so the no-body and no-database assertions guard the new order); with the gate full (two running, sixteen waiting, the shared production
+bounds), a sign-in with accounts from the configuration only answered `200` instead of `503`, and with imperative
+accounts on the next attempt of that client got `429` without `Retry-After`. Guards that passed on `main` by design: ten
+attempts from an untrusted peer with ten different header values are one client; with imperative accounts on the full
+gate's answer was already `503` with `Retry-After: 5`.
+
+**Tests changed on purpose** (`AccountHttpCharacterisationSuite`, stage 4's characterisation):
+
+- "the login limit keys by the socket peer and counts before the body; …" became "the sign-in window counts before
+  the body what does not end signed in, a malformed body included, and its refusal carries Retry-After; …". Old, count 2:
+  malformed `400`, sign-in `200`, sign-in `429` without `Retry-After`; imperative, count 1: `200`, `429`. New: malformed
+  `400`, sign-in `200`, sign-in `200`, malformed `400`, sign-in `429` with `Retry-After: 60`; imperative `200`, `200`. The
+  mutation limit's assertions are unchanged.
+- "the login limit is one bucket per socket peer, whatever X-Forwarded-For says; …" became "the sign-in window is one
+  bucket per client, …". Old, count 1, successful sign-ins: proxy with `192.0.2.10` `200`, same proxy with `192.0.2.11`
+  `429`, peer 127.0.0.2 `200`. New: those three `200` (a success gives its slot back), then a wrong password of
+  `192.0.2.10` `401`, its next sign-in `429`, a wrong password of `192.0.2.11` `401`, the untrusted peer 127.0.0.2 with a
+  forwarded `192.0.2.10` `401` and then with `192.0.2.12` `429` (one client). The mutation limit's assertions are unchanged.
+- "an account 503 raised outside the dispatcher carries no Retry-After": the sign-in's `503` (a malformed password-hash
+  file) old: no `Retry-After`; new: `Retry-After: 5`. The account read and the indexing read keep none.
+- "a dispatched imperative sign-in refused by the shared attempt window …": its configuration raised
+  `login_rate_per_min_per_ip` to 100 to keep the old throttle out of the way; that value is now the window's count, so the
+  override is removed (the default 10), with the same assertions.
+- Signatures only: the direct callers of `Accounts.login` in `AccountsContract`, `HttpSuite` and `RuntimeSuite` pass an
+  admission from `SignInAdmission.run` (a window of its own on a fixed clock); the constructors of `AccountPlane` in the
+  tests pass the configured count.
+
+No other test pins Manure's sign-in throttle. Searched: the backend suites, the target suites the native check runs
+(`manure/scripts/target-suite.py` and `manure/tests`), the Python client's tests and the VM checks' scripts
+(`nix/tests/manure-vm*.{nix,py}`). The browser suites raise `login_rate_per_min_per_ip` to 1000 or keep 10 and sign in a
+few times from 127.0.0.1; under the new rule they count only attempts that do not end signed in, in the same bucket, so
+none can newly reach the window. `manure/tests/browser/viewers.mjs` pins the unlock throttle, unchanged.
+
+The fix is commit `b81bd238`; this text and the other documents follow it.
+
+**Verification (inner loop)** of the code at `b81bd238`, the run started with the one-minute load at 11.75: Manure
+(`manure/scripts/test-backend.sh`, 4 groups) 25 suites, 330 cases (320 at part A; this part adds 10). None failed,
+errored or was skipped. The reproductions failed as stated in one run of `AccountHttpCharacterisationSuite` alone (load
+24.90). Not run: `scripts/verify`, the native target suites, the browser suites (whose edge changed by one header), the
+VM checks, the shared, Haystack, Blabber and Chronicle suites (no file of theirs changed).
+
+**What an operator of an existing deployment must check.** The reverse proxy's address must be in `trusted_proxies`
+(already required for `X-Forwarded-Proto: https`), and the proxy must set its client's address as the right-most
+`X-Forwarded-For` element; the repository's modules do. A proxy that sends no such header keeps all its clients in one
+bucket, now counting only attempts that do not end signed in. With several proxies in front, the one next to Manure must
+receive the real client's address from the hops before it, or the outer hop is one client. A deployment that raised
+`login_rate_per_min_per_ip` because many users shared the proxy's bucket can lower it again: it is now per client.
+
 ## Recorded, not fixed
 
 Each item was noticed and deliberately left. "Read" means read from the code; "reproduced" means a test or run
@@ -1093,7 +1209,9 @@ showed it.
 - Fix 3: a failed sign-in's diagnostic is redacted for the password only; a server that echoed a cookie value in an error
   body would have it printed. As on `main` before this fix. Read.
 - Manure answers some account 503s without `Retry-After` (those raised outside the shared dispatcher); Haystack and
-  Chronicle add it, since stage 5 through one function (`AccountReplies.unavailableRetryAfter`). Read.
+  Chronicle add it, since stage 5 through one function (`AccountReplies.unavailableRetryAfter`). Read. Fixed for the sign-in route by fix 1, part C
+  (every `503` of `POST /api/account/v1/login` carries `Retry-After: 5`); the account read and the indexing routes still
+  answer without (pinned by the characterisation).
 - Manure answers `GET /api/account/v1/policy` with imperative accounts off and no session with 401 instead of 404.
   Read.
 - In Manure and Chronicle, an answer for a failure code outside the account set can carry a status that disagrees
@@ -1209,3 +1327,14 @@ showed it.
   `ImperativeAccountApi.UnavailableRetryAfterSeconds` (the dispatcher and the rule outside it). Read.
 - Stage 5: Chronicle's account `401`s carry no `WWW-Authenticate`; the `401`s of its other routes do. Pinned by the
   characterisation.
+- Fix 1, part C: Manure's artifact unlock throttle (`unlock_rate_per_min`) keys on the artifact and the socket peer.
+  Behind the reverse proxy the peer is the proxy, so it is one limit per artifact for all clients: it bounds password
+  guessing against an artifact whatever the number of clients, and anybody who knows an artifact's id can use it up and
+  so keep its other visitors from unlocking it for a minute. Keying it by the client instead would let a guesser with many
+  addresses guess faster. The trade-off is the owner's; not changed. Read.
+- Fix 1, part C: two option descriptions of the NixOS module still state the old rule: `loginRatePerMinPerIp` "Per
+  socket-peer-IP logins (XFF never used)." (`nix/nixos/manure.nix:403`) and `trustedProxies` "CIDRs whose
+  X-Forwarded-Proto is honored. All other forwarded headers are ignored." (`nix/nixos/manure.nix:416`). Outside part C's
+  scope (`nix/`); the contract's table states the rule. Read.
+- Fix 1, part C: §5.8 of Manure's contract still calls the backend a plain-HTTP `ThreadingHTTPServer` (the retired Python
+  server); not changed. Read.

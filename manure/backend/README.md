@@ -117,6 +117,13 @@ root must already exist on the mounted `/data` and, as everywhere, have no symli
 `"viewer_dir": null` disables formatted viewers on purpose (raw bytes are still served); `dashboard_dir` and
 `unlock_shell_dir` accept `null` as described above.
 
+The image carries no edge. The reverse proxy in front of it terminates TLS and its own address must be in
+`trusted_proxies` (the default lists loopback only, which a proxy in another container or pod is not): that is the
+condition for `X-Forwarded-Proto: https` to count at all, and also for the client address. The proxy must set its
+client's address as the right-most `X-Forwarded-For` element; Manure limits password sign-ins per client so defined
+(`login_rate_per_min_per_ip` attempts a minute that do not end signed in), and without the header every client of the
+proxy shares one window, so that one client can refuse the others' sign-ins (`CONTRACT.md` §5.8).
+
 **Startup-breaking upgrade requirement.** An image configuration written against the earlier OCI contract names only
 `dashboard_dir` and `unlock_shell_dir`. Its `viewer_dir` was unset, so it defaulted to the relative
 `manure/web/viewer/dist` (`/data/manure/web/viewer/dist` in the image), which does not exist; the service started and
