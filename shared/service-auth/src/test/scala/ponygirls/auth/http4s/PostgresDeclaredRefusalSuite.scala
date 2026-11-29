@@ -142,12 +142,12 @@ final class PostgresDeclaredRefusalSuite extends munit.FunSuite {
     f.c.commit()
     val before = f.writes()
     Vector("synthetic-wrong-password", Token).foreach { password =>
-      assertEquals(f.service.imperativeLogin(DeclaredSignIn.attempt(f.service), f.on, f.settings, loginBody("carol", password), Some(previous), "client-a").unsafeRunSync().status, 401)
+      assertEquals(DeclaredSignIn.within(f.service)(f.service.imperativeLogin(_, f.on, f.settings, loginBody("carol", password), Some(previous), "client-a"))(_ => false).unsafeRunSync().status, 401)
     }
     assert(f.writes() == before + 1, "a refused sign-in wrote to the session table")
     f.c.commit()
     f.release()
-    assertEquals(f.service.imperativeLogin(DeclaredSignIn.attempt(f.service), f.on, f.settings, loginBody("carol", CarolPassword), Some(previous), "client-a").unsafeRunSync().status, 200)
+    assertEquals(DeclaredSignIn.within(f.service)(f.service.imperativeLogin(_, f.on, f.settings, loginBody("carol", CarolPassword), Some(previous), "client-a"))(_ => false).unsafeRunSync().status, 200)
     assertEquals(intercept[AccountRefused](f.service.resolve(_ => Presented(previous, true, true)).unsafeRunSync()).refusal, AccountRefusal.InvalidCredentials)
   }}
 }

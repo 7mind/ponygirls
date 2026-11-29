@@ -26,21 +26,24 @@ final class AttemptLimiterSuite extends munit.FunSuite {
     assertEquals(limiter.request("192.0.2.1", CredentialEndpoint.Inspect), Some(RequestWindow))
   }
 
-  test("the sign-in window: a slot is kept unless its attempt established a session, then given back once; the count is the constructor's; " +
-      "a full map refuses a new client") {
+  test("the sign-in window brackets an attempt: its slot is given back only when the attempt completed and established a session; " +
+      "a failure and a cancellation keep it; the count is the constructor's; a full map refuses a new client") {
+    import cats.effect.IO
+    import cats.effect.unsafe.implicits.global
     val clock = new MovableClock(start)
     val limiter = new AttemptLimiter(2, 3, clock)
-    val (first, second) = (limiter.login("192.0.2.1"), limiter.login("192.0.2.1"))
-    assert(first.isRight && second.isRight)
-    first.foreach(_.established())
-    first.foreach(_.established())
-    (1 to 2).foreach(n => assert(limiter.login("192.0.2.1").isRight, s"attempt $n"))
+    def attempt(address: String, outcome: IO[Boolean]): Either[Duration, Boolean] =
+      limiter.signIn(address)(_ => outcome)(identity).attempt.unsafeRunSync().fold(_ => Right(false), identity)
+    assertEquals(attempt("192.0.2.1", IO.pure(true)), Right(true))
+    assertEquals(attempt("192.0.2.1", IO.raiseError(new IllegalStateException("synthetic failure"))), Right(false))
+    assertEquals(limiter.signIn("192.0.2.1")(_ => IO.canceled *> IO.pure(true))(identity).start.flatMap(_.join).unsafeRunSync().isCanceled, true)
+    assertEquals(attempt("192.0.2.1", IO.pure(false)), Right(false))
     clock.advance(Duration.ofSeconds(20))
-    assertEquals(limiter.login("192.0.2.1").left.toOption, Some(Duration.ofSeconds(40)))
-    assert(limiter.login("192.0.2.2").isRight)
-    assertEquals(limiter.login("192.0.2.3").left.toOption, Some(RequestWindow))
+    assertEquals(attempt("192.0.2.1", IO.pure(true)), Left(Duration.ofSeconds(40)))
+    assertEquals(attempt("192.0.2.2", IO.pure(false)), Right(false))
+    assertEquals(attempt("192.0.2.3", IO.pure(true)), Left(RequestWindow))
     clock.advance(Duration.ofSeconds(40))
-    assert(limiter.login("192.0.2.3").isRight)
+    assertEquals(attempt("192.0.2.3", IO.pure(true)), Right(true))
   }
 
   test("successful signups are bounded per address and globally; a refunded reservation frees its slot") {

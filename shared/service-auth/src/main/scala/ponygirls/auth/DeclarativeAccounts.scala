@@ -381,12 +381,13 @@ final class DeclarativeAccountService[S <: AccountSnapshot[S]](storage: AccountS
     SignedIn(user(users, result.session.credential.userId), result.session)
   }
   private val declarativeLogin: DeclarativeLogin = (login, password, previous) => signIn(login, password, previous)
-  /** A slot of the per-client sign-in window for an attempt of `clientAddress`, or the wait until the window admits one. */
-  def admitLogin(clientAddress: String): Either[Duration, LoginAttempt] = runtime.limiter.login(clientAddress)
-  /** The declared password login while imperative accounts are off, in the credential gate with `attempt`'s slot: empty
-    * when the gate is full and nothing was verified. A refusal is raised; a session established gives the slot back. */
+  /** One sign-in attempt of `clientAddress` in the per-client sign-in window (`AttemptLimiter.signIn`). */
+  def admitting[A](clientAddress: String)(attempt: LoginAttempt => IO[A])(established: A => Boolean): IO[Either[Duration, A]] =
+    runtime.limiter.signIn(clientAddress)(attempt)(established)
+  /** The declared password login while imperative accounts are off, in the credential gate; `attempt` is used first. Empty
+    * when the gate is full and nothing was verified; a refusal is raised. */
   def login(attempt: LoginAttempt, login: String, password: String, previous: Option[String]): IO[Option[SignedIn]] =
-    runtime.gate.run(signIn(login, password, previous)).flatTap(signed => IO(signed.foreach(_ => attempt.established())))
+    IO(attempt.use()) *> runtime.gate.run(signIn(login, password, previous))
   /** One database transaction per imperative operation; it commits whatever the operation returns, so rejections
     * keep their failure counters (design D27). The configuration is read inside the transaction, never taken from
     * the request: a reload published while the request waited (for its body or the credential gate) decides it —

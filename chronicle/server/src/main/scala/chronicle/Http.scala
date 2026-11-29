@@ -119,14 +119,15 @@ final class Http(config: Config,auth: Auth,app: Application,archive: SessionArch
   private def legacyLogin(r: Request[IO],plane: AccountPlane): IO[Response[IO]] = {
     val address=clientAddress(r)
     def rejected(code: String,detail: String): Response[IO] = failure(DomainError(code,detail))
-    IO(plane.limiter.login(address)).flatMap {
+    // The window brackets the gate and the verification; the slot is given back for an established outcome.
+    plane.limiter.signIn(address)(_ => plane.gate.run(boundedBody(r,math.min(config.maxBodyBytes,Http.loginBodyBytes)).flatMap { raw =>
+      val request=Wire.decode(LoginRequest.codecJson,Wire.parse(raw))
+      IO.blocking(auth.legacyLogin(request,presentedSession(r))).map(request.login -> _)
+    }))(_.exists { case (_,LoginOutcome.Established(_)) => true; case _ => false }).flatMap {
       case Left(wait) => IO.pure(retryAfter(rejected("rate-limited","too many login attempts"),Http.retryAfterSeconds(wait)))
-      case Right(attempt) => plane.gate.run(boundedBody(r,math.min(config.maxBodyBytes,Http.loginBodyBytes)).flatMap { raw =>
-        val request=Wire.decode(LoginRequest.codecJson,Wire.parse(raw))
-        IO.blocking(auth.legacyLogin(request,presentedSession(r))).map(request.login -> _)
-      }).flatMap {
+      case Right(gated) => gated match {
         case None => IO.pure(retryAfter(rejected("unavailable","login capacity exhausted"),ImperativeAccountApi.UnavailableRetryAfterSeconds))
-        case Some((_,LoginOutcome.Established((response,secret)))) => IO(attempt.established()).as(json(Status.Ok,Wire.encode(LoginResponse.codecJson,response)).addCookie(sessionCookie(secret,PersistentCookie.maxAgeSeconds)))
+        case Some((_,LoginOutcome.Established((response,secret)))) => IO.pure(json(Status.Ok,Wire.encode(LoginResponse.codecJson,response)).addCookie(sessionCookie(secret,PersistentCookie.maxAgeSeconds)))
         case Some((login,LoginOutcome.Rejected(reason,locked))) =>
           val refused=failure(Auth.rejection(reason))
           val answer=reason match {

@@ -50,7 +50,8 @@ final class AccountService(database:JdbcDatabase,getAuth:()=>Auth,imperative:Imp
   def caller(captured:IO[Captured]):IO[Authenticated]=
     faults(captured.adaptError { case refused@(_:BoundaryRefused|_:ConfigRefused)=>Refused.asFault(refused) }).map(AccountService.authenticated)
   def live(captured:Authenticated):IO[Boolean]=faults(shared.live(AccountService.captured(captured)))
-  def admitLogin(clientAddress:String):Either[java.time.Duration,LoginAttempt]=shared.admitLogin(clientAddress)
+  def admitting[A](clientAddress:String)(attempt:LoginAttempt=>IO[A])(established:A=>Boolean):IO[Either[java.time.Duration,A]]=
+    shared.admitting(clientAddress)(attempt)(established)
   /** Empty when the credential gate is full. */
   def login(attempt:LoginAttempt,login:String,password:String,previous:Option[String]):IO[Option[SignedIn]]=faults(shared.login(attempt,login,password,previous))
   def imperativeLogin(attempt:LoginAttempt,auth:Auth,settings:ImperativeSettings,body:Json,presented:Option[String],clientAddress:String):IO[AccountReply]=

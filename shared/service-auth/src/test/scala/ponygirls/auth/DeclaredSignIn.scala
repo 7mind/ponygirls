@@ -7,12 +7,10 @@ import cats.effect.IO
 object DeclaredSignIn {
   val Client = "192.0.2.250"
   def apply[S <: AccountSnapshot[S]](service: DeclarativeAccountService[S], login: String, password: String, previous: Option[String]): IO[SignedIn] =
-    IO(service.admitLogin(Client)).flatMap {
-      case Left(_) => IO.raiseError(new IllegalStateException("the sign-in window refused the test client"))
-      case Right(attempt) => service.login(attempt, login, password, previous)
-        .flatMap(_.fold(IO.raiseError[SignedIn](new IllegalStateException("the credential gate refused the test sign-in")))(IO.pure))
-    }
-  /** A slot of the service's sign-in window for the test client. */
-  def attempt[S <: AccountSnapshot[S]](service: DeclarativeAccountService[S]): LoginAttempt =
-    service.admitLogin(Client).fold(_ => throw new IllegalStateException("the sign-in window refused the test client"), identity)
+    within(service)(service.login(_, login, password, previous))(_.nonEmpty)
+      .flatMap(_.fold(IO.raiseError[SignedIn](new IllegalStateException("the credential gate refused the test sign-in")))(IO.pure))
+  /** `signIn` in the service's sign-in window for the test client, settled by `established`; a full window fails. */
+  def within[S <: AccountSnapshot[S], A](service: DeclarativeAccountService[S])(signIn: LoginAttempt => IO[A])(established: A => Boolean): IO[A] =
+    service.admitting(Client)(signIn)(established)
+      .flatMap(_.fold(_ => IO.raiseError(new IllegalStateException("the sign-in window refused the test client")), IO.pure))
 }

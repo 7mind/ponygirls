@@ -6,7 +6,7 @@ import io.circe.Json
 import org.http4s.{Header, MediaType, Method, Request, Response, Status}
 import org.http4s.dsl.io.*
 import org.typelevel.ci.CIString
-import ponygirls.auth.{AccountEvent, AccountJson, AccountRefusal, AccountRefused, AccountReply, AccountScopes, AccountSnapshot, Captured,
+import ponygirls.auth.{AccountEvent, AccountJson, CookieEffect, LoginAttempt, AccountRefusal, AccountRefused, AccountReply, AccountScopes, AccountSnapshot, Captured,
   DeclarativeAccountService, ImperativeAccountApi, IndexingAccountEndpoint}
 import ponygirls.auth.boundary.{BoundaryRefused, CredentialAccept, CredentialSelection, OriginPolicy, PresentedHeaders, Refusal,
   SecureAttribute, SessionCookie, SessionCookies}
@@ -170,35 +170,44 @@ final class AccountPlane[S <: AccountSnapshot[S]](service: DeclarativeAccountSer
   private def dispatched(operation: => IO[Response[IO]]): IO[Response[IO]] =
     handled(operation).map(response => if (settings.retryAfterOn503) AccountReplies.unavailableRetryAfter(response) else response)
   private val ok: Json = Json.obj("ok" -> Json.True)
+  /** A password sign-in within its slot of the window: the body, then the verification in the gate, the replacement of
+    * the previous session and the response. A failure of the dispatcher's sign-in is raised as `Dispatched`, to be
+    * answered as the dispatcher's failures are once it has left the window. */
+  private def signIn(r: Request[IO], client: String, attempt: LoginAttempt): IO[SignInAnswer] = readBody(r).flatMap { raw =>
+    val s = settings.current()
+    s.imperative match {
+      case Some(active) =>
+        boundary(r)
+        val (secure, previous) = presented(s, r)
+        service.imperativeLogin(attempt, s, active, raw, previous, client).flatMap { answer =>
+          reply(answer, secure, previous).map(SignInAnswer(_, answer.cookie match {
+            case CookieEffect.Set(_) => true
+            case CookieEffect.Keep => false
+          }))
+        }.adaptError { case failure => Dispatched(failure) }
+      case None =>
+        val (login, password) = AccountJson.decodeLogin(raw)
+        boundary(r)
+        val h = headers(r)
+        val secure = settings.origins(settings.current()).secureCookie(h)
+        val previous = SessionCookie.select(h.cookie, settings.cookies.name(secure), settings.cookies.value)
+        service.login(attempt, login, password, previous).flatMap {
+          case None => IO.pure(SignInAnswer(waiting(Unavailable, ImperativeAccountApi.UnavailableRetryAfterSeconds), established = false))
+          case Some(signed) => previous.traverse_(settings.endSession).as(SignInAnswer(
+            respond(Status.Ok, Json.obj("user" -> AccountJson.user(signed.user))).putHeaders(cookie(Some(signed.session.secret), secure)), established = true))
+        }
+    }
+  }
 
   /** Every request under `/api/account/`. */
   val routes: PartialFunction[Request[IO], IO[Response[IO]]] = account.andThen(_.map(noStore))
   private def account: PartialFunction[Request[IO], IO[Response[IO]]] = {
     case r @ POST -> Root / "api" / "account" / "v1" / "login" => handled {
       IO { boundary(r); bodyHeaders(r); settings.clientAddress(r) }.flatMap { client =>
-        IO(service.admitLogin(client)).flatMap {
-          case Left(wait) => IO.pure(waiting(RateLimited, ImperativeAccountApi.retryAfterSeconds(wait)))
-          case Right(attempt) => readBody(r).flatMap { raw =>
-            val s = settings.current()
-            s.imperative match {
-              case Some(active) =>
-                boundary(r)
-                val (secure, previous) = presented(s, r)
-                dispatched(service.imperativeLogin(attempt, s, active, raw, previous, client).flatMap(reply(_, secure, previous)))
-              case None =>
-                val (login, password) = AccountJson.decodeLogin(raw)
-                boundary(r)
-                val h = headers(r)
-                val secure = settings.origins(settings.current()).secureCookie(h)
-                val previous = SessionCookie.select(h.cookie, settings.cookies.name(secure), settings.cookies.value)
-                service.login(attempt, login, password, previous).flatMap {
-                  case None => IO.pure(waiting(Unavailable, ImperativeAccountApi.UnavailableRetryAfterSeconds))
-                  case Some(signed) => previous.traverse_(settings.endSession)
-                    .as(respond(Status.Ok, Json.obj("user" -> AccountJson.user(signed.user))).putHeaders(cookie(Some(signed.session.secret), secure)))
-                }
-            }
-          }
-        }
+        service.admitting(client)(signIn(r, client, _))(_.established).map {
+          case Left(wait) => waiting(RateLimited, ImperativeAccountApi.retryAfterSeconds(wait))
+          case Right(answer) => answer.response
+        }.recoverWith { case Dispatched(cause) => dispatched(IO.raiseError(cause)) }
       }
     }
     case r @ GET -> Root / "api" / "account" / "v1" => handled { authed(r, renew = true) { a =>
@@ -225,6 +234,10 @@ final class AccountPlane[S <: AccountSnapshot[S]](service: DeclarativeAccountSer
   }
 }
 object AccountPlane {
+  /** A sign-in's response, and whether it established a session. */
+  private final case class SignInAnswer(response: Response[IO], established: Boolean)
+  /** A failure of the dispatcher's sign-in, carried through the window. */
+  private final case class Dispatched(cause: Throwable) extends RuntimeException("dispatched sign-in failure", cause)
   val AccountRoot = "/api/account/v1"
   private val AccountPrefix = AccountRoot + "/"
   private val AccountSpace = "/api/account/"
