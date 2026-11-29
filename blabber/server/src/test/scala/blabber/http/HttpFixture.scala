@@ -13,7 +13,7 @@ import java.util.concurrent.atomic.AtomicReference
 import org.http4s.{Header, Headers, HttpApp, Method, Request, Uri}
 import org.http4s.server.websocket.WebSocketBuilder2
 import org.typelevel.ci.CIString
-import ponygirls.auth.{AccountStorage, AttemptLimiter, DeclarativeAccountService, DeclaredInstallation, ImperativeRuntime, IndexingPolicy, MemoryAccountStorage,
+import ponygirls.auth.{AccountStorage, DeclarativeAccountService, DeclaredInstallation, ImperativeRuntime, IndexingPolicy, MemoryAccountStorage,
   PasswordHasher}
 import ponygirls.auth.boundary.{DeclaredTokenConfig, DeclaredUserConfig, ImperativeAccountsConfig}
 import scala.concurrent.duration.*
@@ -223,7 +223,7 @@ object Routes {
     clock = new TestClock(Fixtures.Start)
     accounts <- ImperativeRuntime.resource(clock, PasswordHasher.Pbkdf2).evalMap { runtime =>
       val chosen = backend(clock)
-      AccountLayer.create(chosen.storage, chosen.installation, Accounts.auth, runtime, IndexingPolicy.defaults, new AttemptLimiter(AttemptLimiter.Capacity, clock),
+      AccountLayer.create(chosen.storage, chosen.installation, Accounts.auth, runtime, IndexingPolicy.defaults,
         Http.json, Http.labelled, Http.BodyReadTimeout, chosen.standing, log)
     }
     _ <- Resource.eval(accounts.install(Accounts.auth))

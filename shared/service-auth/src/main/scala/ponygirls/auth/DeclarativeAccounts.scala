@@ -4,20 +4,25 @@ import cats.effect.{IO, Resource}
 import cats.syntax.all.*
 import io.circe.Json
 import java.sql.Connection
-import java.time.Clock
+import java.time.{Clock, Duration}
 import java.util.concurrent.atomic.{AtomicBoolean, AtomicReference}
 import ponygirls.auth.boundary.{ConfiguredTokens, Presented}
 import ponygirls.runtime.{JdbcDatabase, JdbcFailure}
 import scala.util.Using
 
-/** Long-lived parts of imperative accounts: the shared dispatcher with its in-memory windows and credential
-  * gate, and the clock and password hasher of the imperative core. */
-final class ImperativeRuntime private (val api: ImperativeAccountApi, val clock: Clock, val hasher: PasswordHasher)
+/** Long-lived parts of the accounts: the in-memory windows (the per-client sign-in window among them) and the
+  * credential gate, which every password sign-in passes with imperative accounts on or off; the shared dispatcher over
+  * them; and the clock and password hasher of the imperative core. */
+final class ImperativeRuntime private (val api: ImperativeAccountApi, private[auth] val limiter: AttemptLimiter, private[auth] val gate: CredentialGate,
+  val clock: Clock, val hasher: PasswordHasher)
 object ImperativeRuntime {
   def resource(clock: Clock, hasher: PasswordHasher): Resource[IO, ImperativeRuntime] = resource(clock, hasher, CredentialGate.resource)
   /** With the gate `gate` builds, for tests of a saturated gate. */
   private[auth] def resource(clock: Clock, hasher: PasswordHasher, gate: Resource[IO, CredentialGate]): Resource[IO, ImperativeRuntime] =
-    gate.map(gate => new ImperativeRuntime(new ImperativeAccountApi(new AttemptLimiter(AttemptLimiter.Capacity, clock), gate), clock, hasher))
+    gate.map { gate =>
+      val limiter = new AttemptLimiter(AttemptLimiter.Capacity, AttemptLimiter.RequestsPerAddress, clock)
+      new ImperativeRuntime(new ImperativeAccountApi(limiter, gate), limiter, gate, clock, hasher)
+    }
 }
 
 /** The configuration one account decision uses. A service reads it from its own supplier, which a reload replaces. */
@@ -376,7 +381,12 @@ final class DeclarativeAccountService[S <: AccountSnapshot[S]](storage: AccountS
     SignedIn(user(users, result.session.credential.userId), result.session)
   }
   private val declarativeLogin: DeclarativeLogin = (login, password, previous) => signIn(login, password, previous)
-  def login(login: String, password: String, previous: Option[String]): IO[SignedIn] = signIn(login, password, previous)
+  /** A slot of the per-client sign-in window for an attempt of `clientAddress`, or the wait until the window admits one. */
+  def admitLogin(clientAddress: String): Either[Duration, LoginAttempt] = runtime.limiter.login(clientAddress)
+  /** The declared password login while imperative accounts are off, in the credential gate with `attempt`'s slot: empty
+    * when the gate is full and nothing was verified. A refusal is raised; a session established gives the slot back. */
+  def login(attempt: LoginAttempt, login: String, password: String, previous: Option[String]): IO[Option[SignedIn]] =
+    runtime.gate.run(signIn(login, password, previous)).flatTap(signed => IO(signed.foreach(_ => attempt.established())))
   /** One database transaction per imperative operation; it commits whatever the operation returns, so rejections
     * keep their failure counters (design D27). The configuration is read inside the transaction, never taken from
     * the request: a reload published while the request waited (for its body or the credential gate) decides it —
@@ -418,12 +428,12 @@ final class DeclarativeAccountService[S <: AccountSnapshot[S]](storage: AccountS
     * was read; it routes the request, and each transaction rereads the configuration. With `Refused`, the sign-in is
     * decided without the presented cookie, so that a wrong or refused password does no session work; once a sign-in
     * succeeded, the presented session, if still live, ends in a transaction of its own. */
-  def imperativeLogin(s: S, settings: ImperativeSettings, body: Json, presented: Option[String], clientAddress: String): IO[AccountReply] = {
+  def imperativeLogin(attempt: LoginAttempt, s: S, settings: ImperativeSettings, body: Json, presented: Option[String], clientAddress: String): IO[AccountReply] = {
     def request(previous: Option[String]) =
       AccountRequest(AccountEndpoint.Post, LoginPath, Some(body), Vector.empty, None, previous, clientAddress)
     passwords match {
-      case BearerSecretPasswords.Accepted => runtime.api.login(settings, s.declared, transactions, declarativeLogin, request(presented))
-      case BearerSecretPasswords.Refused => runtime.api.login(settings, s.declared, transactions, declarativeLogin, request(None)).flatTap { reply =>
+      case BearerSecretPasswords.Accepted => runtime.api.login(attempt, settings, s.declared, transactions, declarativeLogin, request(presented))
+      case BearerSecretPasswords.Refused => runtime.api.login(attempt, settings, s.declared, transactions, declarativeLogin, request(None)).flatTap { reply =>
         reply.cookie match {
           case CookieEffect.Set(_) => replacing(presented)
           case CookieEffect.Keep => IO.unit

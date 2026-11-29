@@ -246,7 +246,6 @@ abstract class ServiceCallersContract extends munit.FunSuite {
     def seen(): Vector[Either[Throwable, ChatSnapshot]] = drain(seeing)
     private def callback(tell: => Unit): IO[Unit] =
       IO.defer(if (failTell.getAndSet(false)) IO.raiseError(new IllegalStateException("synthetic callback failure")) else IO(tell))
-    private val limiter = new AttemptLimiter(AttemptLimiter.Capacity, FrozenTime.clock)
     private def client(r: Request[IO]): String = r.headers.get(CIString("X-Test-Client")).fold("client-a")(_.head.value)
     val service = new DeclarativeAccountService[ChatSnapshot](probe, () => snapshot.get, runtime, IndexingService.Blabber, Indexing,
       passwords, backend.installation, AccountLifecycle.Observed(
@@ -256,11 +255,7 @@ abstract class ServiceCallersContract extends munit.FunSuite {
     private val plane = new AccountPlane[ChatSnapshot](service, AccountPlaneSettings[ChatSnapshot](
       current = () => snapshot.get, origins = _.policy, cookies = Cookies, cookieOrder = SecureAttribute.Last, respond = json, failureCode = code,
       status = status, audit = _ => IO.unit, endSession = secret => IO(ended.add(secret)).void, clientAddress = client, admitted = _ => (),
-      delivered = (response, _) => response, bodyTimeout = 30.seconds, retryAfterOn503 = true,
-      loginAdmission = LoginAdmission.Guarded(r => IO(limiter.request(client(r), CredentialEndpoint.Login)).flatMap {
-        case None => IO.unit
-        case Some(_) => IO.raiseError(AccountFailure("rate-limited"))
-      })))
+      delivered = (response, _) => response, bodyTimeout = 30.seconds, retryAfterOn503 = true))
     val callers = new ServiceCallers[ChatSnapshot, Identified](service,
       ServiceCallerSettings(_.policy, Cookies, SecureAttribute.Last, ambiguity, CallerReads.WithAdministrator))
     private val chat = new Chat(callers, pause)
@@ -562,7 +557,7 @@ abstract class ServiceCallersContract extends munit.FunSuite {
   test("the consumer's login guard refuses a client address's eleventh declared login in the window before verifying it") { world() { w =>
     (1 to 10).foreach(attempt => assertEquals(w.signIn("bob", "wrong-password").status, Status.Unauthorized, attempt.toString))
     assertEquals(w.signIn("bob", Password).status, Status.TooManyRequests)
-    assertEquals(w.run(Method.POST, "/api/account/v1/login", Some(s"""{"login":"bob","password":"$Password"}"""), (write :+ ("X-Test-Client" -> "client-b"))*)._1.status, Status.Ok)
+    assertEquals(w.run(Method.POST, "/api/account/v1/login", Some(s"""{"login":"bob","password":"$Password"}"""), (write :+ ("X-Test-Client" -> "192.0.2.2"))*)._1.status, Status.Ok)
   }}
   Vector(RequestAmbiguity.FirstHostClassCookie, RequestAmbiguity.OneHostAnyCookie).foreach { ambiguity =>
     test(s"a bearer beside the other class's session cookie and a second Host on the consumer's routes ($ambiguity)") { world(ambiguity = ambiguity) { w =>

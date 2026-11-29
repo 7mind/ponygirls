@@ -12,16 +12,6 @@ import ponygirls.auth.boundary.{BoundaryRefused, CredentialAccept, CredentialSel
   SecureAttribute, SessionCookie, SessionCookies}
 import scala.concurrent.duration.FiniteDuration
 
-/** What guards a declared user's password login on the account plane (`POST /login` while imperative accounts are off)
-  * before its password is verified. There is no default: each service states its choice. */
-sealed trait LoginAdmission
-object LoginAdmission {
-  /** Every attempt reaches password verification. */
-  case object Unguarded extends LoginAdmission
-  /** `admit` runs first; an error it raises refuses the attempt with that error's failure. */
-  final case class Guarded(admit: Request[IO] => IO[Unit]) extends LoginAdmission
-}
-
 /** A service's choices for its account plane. `current` is the configuration supplier of its transport decisions
   * (read again where a decision is taken); everything else is the service's policy. */
 final case class AccountPlaneSettings[S](
@@ -45,12 +35,14 @@ final case class AccountPlaneSettings[S](
   delivered: (Response[IO], Captured) => Response[IO],
   bodyTimeout: FiniteDuration,
   /** Whether a `503` raised outside the shared dispatcher on its routes also carries `Retry-After`. */
-  retryAfterOn503: Boolean,
-  loginAdmission: LoginAdmission)
+  retryAfterOn503: Boolean)
 
 /** The account plane under `/api/account/v1` over http4s: the five endpoints of the account protocol (login, account
   * read, token issue and revoke, logout), the imperative and indexing dispatch, and the boundary they share — exactly
-  * one Host, at most one `Sec-Fetch-Site`, no query, `OriginPolicy.accountTransport`, bounded JSON bodies. Session
+  * one Host, at most one `Sec-Fetch-Site`, no query, `OriginPolicy.accountTransport`, bounded JSON bodies. A password
+  * sign-in, with imperative accounts on or off, passes the boundary, then the per-client sign-in window (a full one is
+  * `429` with `Retry-After`, before the body is read), then its body is read, then its password is verified in the
+  * credential gate (a full one is `503` with `Retry-After`). Session
   * cookies are host-only, `HttpOnly`, `SameSite=Strict`. Every final response carries exactly one
   * `Cache-Control: no-store`, whatever the service's responder writes; issued tokens carry `AccountScopes.Api`. A request's credential is resolved by the shared service under
   * its own configuration snapshot; transport decisions read `settings.current`.
@@ -63,14 +55,17 @@ final class AccountPlane[S <: AccountSnapshot[S]](service: DeclarativeAccountSer
   private def respond(status: Status, value: Json): Response[IO] = settings.respond(status, value)
   private def cookie(secret: Option[String], secure: Boolean): Header.Raw =
     Header.Raw(CIString("Set-Cookie"), SessionCookie.serialize(settings.cookies.name(secure), secret, secure, settings.cookieOrder))
-  private def accountBody(r: Request[IO]): IO[Json] = IO {
+  private def bodyHeaders(r: Request[IO]): Unit = {
     if (r.uri.query.nonEmpty) refuse(Refusal.QueryParameters)
     if (!r.contentType.exists(_.mediaType == MediaType.application.json)) refuse(Refusal.JsonRequired)
     if (r.contentLength.exists(_ > BodyLimit)) refuse(Refusal.BodyTooLarge)
-  } *> r.body.take(BodyLimit.toLong + 1).compile.to(Array).timeout(settings.bodyTimeout).map { bytes =>
+  }
+  /** The body of a request whose headers `bodyHeaders` admitted. */
+  private def readBody(r: Request[IO]): IO[Json] = r.body.take(BodyLimit.toLong + 1).compile.to(Array).timeout(settings.bodyTimeout).map { bytes =>
     if (bytes.length > BodyLimit) refuse(Refusal.BodyTooLarge)
     AccountJson.parseUtf8(bytes)
   }
+  private def accountBody(r: Request[IO]): IO[Json] = IO(bodyHeaders(r)) *> readBody(r)
   private def boundary(r: Request[IO]): Unit = boundary(r, settings.current())
   private def boundary(r: Request[IO], s: S): Unit = {
     if (all(r, "Host").size != 1 || all(r, "Sec-Fetch-Site").size > 1) refuse(Refusal.AmbiguousHost)
@@ -85,10 +80,9 @@ final class AccountPlane[S <: AccountSnapshot[S]](service: DeclarativeAccountSer
   private def noStore(response: Response[IO]): Response[IO] =
     if (response.headers.headers.filter(_.name == CacheControl).map(_.value) == List(NoStore)) response
     else response.removeHeader(CacheControl).putHeaders(Header.Raw(CacheControl, NoStore))
-  private def admitLogin(r: Request[IO]): IO[Unit] = settings.loginAdmission match {
-    case LoginAdmission.Unguarded => IO.unit
-    case LoginAdmission.Guarded(admit) => admit(r)
-  }
+  /** A refusal the plane answers itself, with `Retry-After`. */
+  private def waiting(code: String, seconds: Long): Response[IO] =
+    respond(settings.status(code), AccountJson.failure(code)).putHeaders(Header.Raw(RetryAfter, seconds.toString))
   private def resolve(r: Request[IO]): IO[Captured] =
     service.resolve(s => CredentialSelection.resolve(settings.origins(s), settings.cookies, headers(r), CredentialAccept.BearerOrCookie, mutate = false))
   /** Initial auth admits bounded body work only. Dispatch must use the same still-current identity after that read. */
@@ -181,22 +175,29 @@ final class AccountPlane[S <: AccountSnapshot[S]](service: DeclarativeAccountSer
   val routes: PartialFunction[Request[IO], IO[Response[IO]]] = account.andThen(_.map(noStore))
   private def account: PartialFunction[Request[IO], IO[Response[IO]]] = {
     case r @ POST -> Root / "api" / "account" / "v1" / "login" => handled {
-      IO(boundary(r)) *> accountBody(r).flatMap { raw =>
-        val s = settings.current()
-        s.imperative match {
-          case Some(active) =>
-            boundary(r)
-            val (secure, previous) = presented(s, r)
-            dispatched(service.imperativeLogin(s, active, raw, previous, settings.clientAddress(r)).flatMap(reply(_, secure, previous)))
-          case None =>
-            val (login, password) = AccountJson.decodeLogin(raw)
-            boundary(r)
-            val h = headers(r)
-            val secure = settings.origins(settings.current()).secureCookie(h)
-            val previous = SessionCookie.select(h.cookie, settings.cookies.name(secure), settings.cookies.value)
-            admitLogin(r) *> service.login(login, password, previous).flatMap { signed =>
-              previous.traverse_(settings.endSession).as(respond(Status.Ok, Json.obj("user" -> AccountJson.user(signed.user))).putHeaders(cookie(Some(signed.session.secret), secure)))
+      IO { boundary(r); bodyHeaders(r); settings.clientAddress(r) }.flatMap { client =>
+        IO(service.admitLogin(client)).flatMap {
+          case Left(wait) => IO.pure(waiting(RateLimited, ImperativeAccountApi.retryAfterSeconds(wait)))
+          case Right(attempt) => readBody(r).flatMap { raw =>
+            val s = settings.current()
+            s.imperative match {
+              case Some(active) =>
+                boundary(r)
+                val (secure, previous) = presented(s, r)
+                dispatched(service.imperativeLogin(attempt, s, active, raw, previous, client).flatMap(reply(_, secure, previous)))
+              case None =>
+                val (login, password) = AccountJson.decodeLogin(raw)
+                boundary(r)
+                val h = headers(r)
+                val secure = settings.origins(settings.current()).secureCookie(h)
+                val previous = SessionCookie.select(h.cookie, settings.cookies.name(secure), settings.cookies.value)
+                service.login(attempt, login, password, previous).flatMap {
+                  case None => IO.pure(waiting(Unavailable, ImperativeAccountApi.UnavailableRetryAfterSeconds))
+                  case Some(signed) => previous.traverse_(settings.endSession)
+                    .as(respond(Status.Ok, Json.obj("user" -> AccountJson.user(signed.user))).putHeaders(cookie(Some(signed.session.secret), secure)))
+                }
             }
+          }
         }
       }
     }
@@ -229,6 +230,9 @@ object AccountPlane {
   private val AccountSpace = "/api/account/"
   val ActorHeader = "X-Account-Actor"
   private val NotFound = "not-found"
+  private val RateLimited = "rate-limited"
+  private val Unavailable = "unavailable"
+  private val RetryAfter = CIString("Retry-After")
   private val CacheControl = CIString("Cache-Control")
   private val NoStore = "no-store"
   private val BodyLimit = AccountJson.maxBodyBytes

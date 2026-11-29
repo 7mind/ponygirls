@@ -34,7 +34,7 @@ class AccountLockOrderTest extends ContractSuite {
       _<-Migrations.initialize(db,TestSupport.Activity)
       accounts=new AccountService(db,()=>auth,imperative)
       _<-accounts.install(auth)
-      old<-accounts.login("alice",AlicePassword,None)
+      old<-signIn(accounts,"alice",AlicePassword,None)
       _<-db.transaction { c=>
         val statement=c.createStatement()
         try {
@@ -49,7 +49,7 @@ class AccountLockOrderTest extends ContractSuite {
         if(!release.await(10,TimeUnit.SECONDS))throw new IllegalStateException("owned test gate release deadline")
       }.start
       _<-IO.blocking(assert(gateHeld.await(2,TimeUnit.SECONDS)))
-      login<-accounts.login("bob",AlicePassword,Some(old.session.secret)).attempt.start
+      login<-signIn(accounts,"bob",AlicePassword,Some(old.session.secret)).attempt.start
       _<-waitFor(db,s"SELECT EXISTS(SELECT 1 FROM pg_locks WHERE locktype='advisory' AND NOT granted AND classid=0 AND objid=$GateLock)")
       reconcile<-accounts.install(changed).attempt.start
       // Blocked on an owner lock that the waiting login holds, not merely on the directory lock or the gate.

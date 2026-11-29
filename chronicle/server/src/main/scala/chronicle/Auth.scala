@@ -36,7 +36,7 @@ object AccountPlane {
   def resource(config: Config,access: Option[ImperativeAccess]): Resource[IO,AccountPlane] = for {
     declared <- Resource.eval(IO.blocking(access.fold(DeclaredUsers.directory(DeclaredUsers.load(config)))(_.declared)))
     gate <- CredentialGate.resource
-  } yield new AccountPlane(access,declared,new AttemptLimiter(AttemptLimiter.Capacity,java.time.Clock.systemUTC()),gate)
+  } yield new AccountPlane(access,declared,new AttemptLimiter(AttemptLimiter.Capacity,AttemptLimiter.RequestsPerAddress,java.time.Clock.systemUTC()),gate)
 }
 object DeclaredUsers {
   /** The configured users with the password hashes of their hash files. */

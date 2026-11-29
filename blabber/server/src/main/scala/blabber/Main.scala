@@ -14,7 +14,7 @@ import fs2.io.net.Network
 import java.nio.file.Path
 import java.time.{Clock, Duration}
 import org.http4s.ember.server.EmberServerBuilder
-import ponygirls.auth.{AttemptLimiter, ConnectionTransactions, ImperativeRuntime, PasswordHasher, SharedAccountStorage}
+import ponygirls.auth.{ConnectionTransactions, ImperativeRuntime, PasswordHasher, SharedAccountStorage}
 import ponygirls.retrieval.CandidatePolicy
 import ponygirls.retrieval.postgres.PostgresRetrieval
 import ponygirls.runtime.{CatsIOInjector, DatabaseWait, JdbcDatabase, JdbcPoolSizing, StartFailure}
@@ -114,7 +114,7 @@ object Main extends IOApp {
     }
     val storage = new SharedAccountStorage(ConnectionTransactions.jdbc(database), (c, fingerprints) => new ChatIdentityHistory(c, fingerprints))
     AccountLayer.create(storage, new DeclaredIds(notice).installation(storage), auth, runtime, config.indexing,
-      new AttemptLimiter(AttemptLimiter.Capacity, Clock.systemUTC()), Http.json, Http.labelled, Http.BodyReadTimeout, (_, current) => new SqlStanding(current),
+      Http.json, Http.labelled, Http.BodyReadTimeout, (_, current) => new SqlStanding(current),
       notice).flatMap { accounts =>
     stage("accounts", accounts.install(auth)).flatMap { suspended =>
       IO.whenA(suspended > 0)(notice(s"accounts: $suspended imperative accounts suspended (auth.accounts.enabled is off)"))

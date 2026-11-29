@@ -42,7 +42,7 @@ class HttpAuthorityLifetimeTest extends ContractSuite {
         _<-Migrations.initialize(db,TestSupport.Activity)
         accounts=new AccountService(db,()=>current.get(),imperative)
         _<-accounts.install(current.get())
-        signed<-accounts.login("alice",AlicePassword,None)
+        signed<-signIn(accounts,"alice",AlicePassword,None)
         repo=new PostgresItemRepository(db)
         _<-if(Set("put","cookie-put","mcp").contains(route))IO.unit else repo.commit(TestSupport.op(key,document=TestSupport.doc(secret)),TestSupport.Bot,TestSupport.Now).void
         hub<-LiveHub.create
@@ -77,7 +77,7 @@ class HttpAuthorityLifetimeTest extends ContractSuite {
       _<-Migrations.initialize(db,TestSupport.Activity)
       accounts=new AccountService(db,()=>auth,imperative)
       _<-accounts.install(auth)
-      signed<-accounts.login("alice",AlicePassword,None)
+      signed<-signIn(accounts,"alice",AlicePassword,None)
       hub<-LiveHub.create
       retrieval=new HaystackRetrieval(db,ProjectionPolicy("upgrade-test",true,Vector.empty,4096),new PostgresRetrieval("upgrade-test",None),None,4)
       http=new Http(()=>auth,new ItemService(new PostgresItemRepository(db),(_,_)=>IO.unit),hub,None,retrieval,accounts)
@@ -97,7 +97,7 @@ class HttpAuthorityLifetimeTest extends ContractSuite {
         _<-Migrations.initialize(db,TestSupport.Activity)
         accounts=new AccountService(db,()=>auth,imperative)
         _<-accounts.install(auth)
-        signed<-accounts.login("alice",AlicePassword,None)
+        signed<-signIn(accounts,"alice",AlicePassword,None)
         owner<-accounts.resolve(RequestHeaders("ts.test:8445",cookie=Vector("__Host-haystack="+signed.session.secret)))
         issued<-accounts.issue(owner,"held read",Vector("api"),Vector(ponygirls.auth.AccountJson.actor("alice")))
         repo=new PostgresItemRepository(db)
@@ -139,7 +139,7 @@ class HttpAuthorityLifetimeTest extends ContractSuite {
         _<-Migrations.initialize(db,TestSupport.Activity)
         accounts=new AccountService(db,()=>current.get(),imperative)
         _<-accounts.install(current.get())
-        signed<-accounts.login("alice",AlicePassword,None)
+        signed<-signIn(accounts,"alice",AlicePassword,None)
         owner<-accounts.resolve(RequestHeaders("ts.test:8445",cookie=Vector("__Host-haystack="+signed.session.secret)))
         hub<-LiveHub.create
         retrieval=new HaystackRetrieval(db,ProjectionPolicy("account-authority-test",true,Vector.empty,4096),new PostgresRetrieval("account-authority-test",None),None,4)
@@ -190,7 +190,7 @@ class HttpAuthorityLifetimeTest extends ContractSuite {
       _<-Migrations.initialize(db,TestSupport.Activity)
       accounts=new AccountService(db,()=>auth,imperative)
       _<-accounts.install(auth)
-      signed<-accounts.login("alice",AlicePassword,None)
+      signed<-signIn(accounts,"alice",AlicePassword,None)
       owner<-accounts.resolve(RequestHeaders("ts.test:8445",cookie=Vector("__Host-haystack="+signed.session.secret)))
       issued<-accounts.issue(owner,"held retrieval",Vector("api"),Vector(ponygirls.auth.AccountJson.actor("alice")))
       retrieval=new HaystackRetrieval(db,ProjectionPolicy("delivery-test",true,Vector.empty,4096),new PostgresRetrieval("delivery-test",None),None,4)

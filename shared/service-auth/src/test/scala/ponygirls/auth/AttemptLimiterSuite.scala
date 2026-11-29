@@ -15,20 +15,37 @@ final class AttemptLimiterSuite extends munit.FunSuite {
 
   test("request windows per address and endpoint class reopen after their window; a full map refuses new keys until windows expire") {
     val clock = new MovableClock(start)
-    val limiter = new AttemptLimiter(2, clock)
-    (1 to RequestsPerAddress).foreach(_ => assertEquals(limiter.request("192.0.2.1", CredentialEndpoint.Login), None))
+    val limiter = new AttemptLimiter(2, RequestsPerAddress, clock)
+    (1 to RequestsPerAddress).foreach(_ => assertEquals(limiter.request("192.0.2.1", CredentialEndpoint.Inspect), None))
     clock.advance(Duration.ofSeconds(20))
-    assertEquals(limiter.request("192.0.2.1", CredentialEndpoint.Login), Some(Duration.ofSeconds(40)))
+    assertEquals(limiter.request("192.0.2.1", CredentialEndpoint.Inspect), Some(Duration.ofSeconds(40)))
     assertEquals(limiter.request("192.0.2.1", CredentialEndpoint.Recover), None)
-    assertEquals(limiter.request("192.0.2.2", CredentialEndpoint.Login), Some(RequestWindow))
+    assertEquals(limiter.request("192.0.2.2", CredentialEndpoint.Inspect), Some(RequestWindow))
     clock.advance(Duration.ofSeconds(40))
-    assertEquals(limiter.request("192.0.2.2", CredentialEndpoint.Login), None)
-    assertEquals(limiter.request("192.0.2.1", CredentialEndpoint.Login), Some(RequestWindow))
+    assertEquals(limiter.request("192.0.2.2", CredentialEndpoint.Inspect), None)
+    assertEquals(limiter.request("192.0.2.1", CredentialEndpoint.Inspect), Some(RequestWindow))
+  }
+
+  test("the sign-in window: a slot is kept unless its attempt established a session, then given back once; the count is the constructor's; " +
+      "a full map refuses a new client") {
+    val clock = new MovableClock(start)
+    val limiter = new AttemptLimiter(2, 3, clock)
+    val (first, second) = (limiter.login("192.0.2.1"), limiter.login("192.0.2.1"))
+    assert(first.isRight && second.isRight)
+    first.foreach(_.established())
+    first.foreach(_.established())
+    (1 to 2).foreach(n => assert(limiter.login("192.0.2.1").isRight, s"attempt $n"))
+    clock.advance(Duration.ofSeconds(20))
+    assertEquals(limiter.login("192.0.2.1").left.toOption, Some(Duration.ofSeconds(40)))
+    assert(limiter.login("192.0.2.2").isRight)
+    assertEquals(limiter.login("192.0.2.3").left.toOption, Some(RequestWindow))
+    clock.advance(Duration.ofSeconds(40))
+    assert(limiter.login("192.0.2.3").isRight)
   }
 
   test("successful signups are bounded per address and globally; a refunded reservation frees its slot") {
     val clock = new MovableClock(start)
-    val limiter = new AttemptLimiter(Capacity, clock)
+    val limiter = new AttemptLimiter(Capacity, RequestsPerAddress, clock)
     val first = (1 to SignupsPerAddress).map(_ => limiter.reserveSignup("192.0.2.1"))
     assert(first.forall(_.isRight))
     assertEquals(limiter.reserveSignup("192.0.2.1").left.toOption, Some(AddressSignupWindow))
@@ -43,7 +60,7 @@ final class AttemptLimiterSuite extends munit.FunSuite {
   }
 
   test("every per-address window counts a client by its bucket: an IPv6 /64, an IPv4 address with its mapped form, one bucket for every unknown address") {
-    val limiter = new AttemptLimiter(Capacity, new MovableClock(start))
+    val limiter = new AttemptLimiter(Capacity, RequestsPerAddress, new MovableClock(start))
     def fill(address: String): Unit =
       (1 to RequestsPerAddress).foreach(n => assertEquals(limiter.request(address, CredentialEndpoint.Inspect), None, s"$address $n"))
     fill("2001:db8:0:0:1::1")

@@ -10,7 +10,7 @@ import org.http4s.server.websocket.WebSocketBuilder2
 import org.http4s.websocket.WebSocketFrame
 import org.typelevel.ci.CIString
 import java.util.UUID
-import ponygirls.auth.{AccountJson,AccountFailure,PersistentCookie,AccountCredential,AccountEvent,AccountEventKind,AccountRejection,AccountReply,AccountRequest,AccountSession,ClientAddress,CredentialEndpoint,DeclarativeLogin,IndexingAccountEndpoint,ImperativeAccountApi,ImperativePolicy,SignedIn}
+import ponygirls.auth.{AccountJson,AccountFailure,PersistentCookie,AccountCredential,AccountEvent,AccountEventKind,AccountRejection,AccountReply,AccountRequest,AccountSession,ClientAddress,DeclarativeLogin,IndexingAccountEndpoint,ImperativeAccountApi,ImperativePolicy,SignedIn}
 import ponygirls.auth.http4s.AccountReplies
 import java.nio.file.{Files,Path}
 import scala.concurrent.duration.*
@@ -115,18 +115,18 @@ final class Http(config: Config,auth: Auth,app: Application,archive: SessionArch
     // Every 503 of these endpoints carries Retry-After, also one raised outside the dispatcher (the session lookup).
     answered.map(AccountReplies.unavailableRetryAfter)
   }
-  // The legacy request cannot carry a TOTP code; it shares the address window and the credential gate of account login.
+  // The legacy request cannot carry a TOTP code; it shares the sign-in window and the credential gate of account login.
   private def legacyLogin(r: Request[IO],plane: AccountPlane): IO[Response[IO]] = {
     val address=clientAddress(r)
     def rejected(code: String,detail: String): Response[IO] = failure(DomainError(code,detail))
-    IO(plane.limiter.request(address,CredentialEndpoint.Login)).flatMap {
-      case Some(wait) => IO.pure(retryAfter(rejected("rate-limited","too many login attempts"),Http.retryAfterSeconds(wait)))
-      case None => plane.gate.run(boundedBody(r,math.min(config.maxBodyBytes,Http.loginBodyBytes)).flatMap { raw =>
+    IO(plane.limiter.login(address)).flatMap {
+      case Left(wait) => IO.pure(retryAfter(rejected("rate-limited","too many login attempts"),Http.retryAfterSeconds(wait)))
+      case Right(attempt) => plane.gate.run(boundedBody(r,math.min(config.maxBodyBytes,Http.loginBodyBytes)).flatMap { raw =>
         val request=Wire.decode(LoginRequest.codecJson,Wire.parse(raw))
         IO.blocking(auth.legacyLogin(request,presentedSession(r))).map(request.login -> _)
       }).flatMap {
         case None => IO.pure(retryAfter(rejected("unavailable","login capacity exhausted"),ImperativeAccountApi.UnavailableRetryAfterSeconds))
-        case Some((_,LoginOutcome.Established((response,secret)))) => IO.pure(json(Status.Ok,Wire.encode(LoginResponse.codecJson,response)).addCookie(sessionCookie(secret,PersistentCookie.maxAgeSeconds)))
+        case Some((_,LoginOutcome.Established((response,secret)))) => IO(attempt.established()).as(json(Status.Ok,Wire.encode(LoginResponse.codecJson,response)).addCookie(sessionCookie(secret,PersistentCookie.maxAgeSeconds)))
         case Some((login,LoginOutcome.Rejected(reason,locked))) =>
           val refused=failure(Auth.rejection(reason))
           val answer=reason match {
@@ -155,7 +155,7 @@ final class Http(config: Config,auth: Auth,app: Application,archive: SessionArch
   private def declaredRoutes(ws: WebSocketBuilder2[IO],loginGate: Semaphore[IO],accounts: Option[(AccountPlane,ImperativeAccess)]): HttpRoutes[IO] = HttpRoutes.of[IO] {
     case r @ POST -> Root / "api" / "account" / "v1" / "login" => accounts match {
       case Some((plane,access)) =>
-        accountOperation(r)(plane.api.login(access.settings,access.declared,auth.imperative(access),declarativeLogin,_))
+        accountOperation(r)(request => plane.api.admitLogin(request.clientAddress)(plane.api.login(_,access.settings,access.declared,auth.imperative(access),declarativeLogin,request)))
       case None => handleAccount {
         IO(accountBoundary(r,true)) *> loginGate.permit.use { _ =>
           accountBody(r).flatMap { j => IO.blocking {
