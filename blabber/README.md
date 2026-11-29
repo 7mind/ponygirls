@@ -34,7 +34,10 @@ ruling of the contract's owner.
 `homeManagerModules.agenticServicesServer` runs Blabber as the child `smind.hm.services.agentic.blabber` of the stack
 that runs Haystack and Manure, beside them and like them (`nix/hm/agentic-services-server*.nix`): no OCI image, no
 NixOS module. It is off by default (`enable = false`), unlike Haystack and Manure, because it needs a database of its
-own. Linux only.
+own. Linux only. The native executable is built by default for x86-64 level 3 with the SHA extensions (AMD Zen and later, Intel Ice Lake and later): on a CPU without those
+features every command exits at once with status 1 and a message naming the required features, so the migrate unit
+fails at its `check-config`. Another target: the stack's `nativeCpuTarget` (decision Q242; root README,
+`agenticServicesServer`).
 
 **Cutover from the pilot, in this order.** The product's default backend port, 47333, is the pilot's.
 

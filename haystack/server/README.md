@@ -2,7 +2,10 @@
 
 Main class `haystack.Main`; independent assembly `haystack/server/target/haystack-server.jar`.
 `haystack-server serve CONFIG.json`, `migrate CONFIG.json`, `check-config CONFIG.json`.
-The native binary has the same CLI; there is no Node fallback. `migrate` applies
+The native binary has the same CLI; there is no Node fallback. It is built for the packaging's CPU target, by default
+x86-64 level 3 with the SHA extensions (AMD Zen and later, Intel Ice Lake and later); on a CPU without those features it exits at once with status 1 and a message naming the required
+features. Another target: `nativeCpuTarget` of the Home Manager module or the package's `cpuTarget` argument (root
+README, `agenticServicesServer`). `migrate` applies
 0001–0007 and reconciles authoritative `activityProjectId`; `serve` does this
 again before accepting requests, then initializes/rebuilds approved retrieval
 projections on disposable/offline migration runs. It never rewrites history.
