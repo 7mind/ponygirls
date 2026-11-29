@@ -588,6 +588,25 @@ final class AccountHttpCharacterisationTest extends munit.FunSuite {
     } yield () }.unsafeRunSync()
   }
 
+  // Enrollment redemption, recovery and the password change set the cookie through the same callback of `accountReply` as the
+  // sign-up; each needs a second factor on the system clock, which the production code offers no seam to control.
+  test("fix 3, secure mode: a dispatched reply (an active sign-up) and the legacy sign-in with the dispatcher set __Host-chronicle") {
+    fixture(Settings(accounts=true,approval=false,secure=true)).use { f => for {
+      name <- IO(username())
+      signedUp <- f.signup(name)
+      legacy <- f.send(Method.POST,"/api/login",Wire.encode(LoginRequest.codecJson,LoginRequest("a","synthetic")).noSpaces,f.browser(None))
+      upProfile <- f.get("/profile",Some(signedUp.cookie))
+      legacyProfile <- f.get("/profile",Some(legacy.cookie))
+      _ <- IO {
+        assertEquals(List("active sign-up"->(signedUp.status==200 && signedUp.setCookies==Vector(setCookie(signedUp.secret,true)) && Secrets.canonical(signedUp.secret)),
+          "legacy sign-in, dispatcher on"->(legacy.status==200 && legacy.setCookies==Vector(setCookie(legacy.secret,true)) && Secrets.canonical(legacy.secret))),
+          List("active sign-up"->true,"legacy sign-in, dispatcher on"->true),"status 200 and exactly the __Host-chronicle Set-Cookie")
+        exactly(upProfile,200,imperativeProfile(name),jsonHeaders(imperativeProfile(name)),"the sign-up's cookie")
+        exactly(legacyProfile,200,adminProfile,jsonHeaders(adminProfile),"the legacy sign-in's cookie")
+      }
+    } yield () }.unsafeRunSync()
+  }
+
   test("fix 3, secure mode: a cookie named chronicle_session authenticates nothing, on an account route, a raw read, the refresh, the WebSocket and beside a bearer") {
     fixture(Settings(accounts=false,approval=false,secure=true)).use { f => for {
       a <- f.login("a","synthetic")
