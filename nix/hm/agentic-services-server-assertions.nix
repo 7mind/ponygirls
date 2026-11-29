@@ -6,6 +6,8 @@
   accountsKeyFile,
   blabberOrigins,
   blabberRules,
+  # The module's option declarations, for whether an option is set or at its default.
+  options,
 }:
 let
   accounts = import ../lib/service-account-options.nix { inherit lib; };
@@ -21,6 +23,9 @@ let
     message = "smind.hm.services.agentic: ${message}";
   };
   blabber = cfg.blabber;
+  # Set by a definition rather than the option's default.
+  defined = option: option.highestPrio < (lib.mkOptionDefault null).priority;
+  nativeServices = [ "haystack" "manure" "blabber" ];
   # Credential files by path, with the refusals of the Blabber client module (nix/hm/blabber.nix).
   nixRoot = "/nix";
   credentialRefusals = [
@@ -162,6 +167,9 @@ in
       "manure"
       "blabber"
     ]
+# nativeCpuTarget builds the default packages; a package the operator sets is used as it is and never rebuilt.
+++ map (name: assertThat (!(cfg.${name}.enable && defined options.nativeCpuTarget && defined options.${name}.package))
+  "nativeCpuTarget is set, and so is ${name}.package, which this module does not rebuild: build that package for the CPU target yourself (its cpuTarget argument, for example package.override { cpuTarget = ...; }) and remove nativeCpuTarget, or remove ${name}.package.") nativeServices
 ++ lib.optionals cfg.blabber.enable blabberAssertions
 ++ lib.concatMap (name:
   if !cfg.${name}.enable then [ ] else
