@@ -101,6 +101,9 @@ Session files are bound to the exact origin and displayed owner, under
 `CHRONICLE_STATE_DIR` or `${XDG_STATE_HOME:-$HOME/.local/state}/chronicle-cli`.
 The CLI-owned directory must be0700 and session files0600; symlinks and cross-origin
 state are rejected. This is separate from the collector's `chronicle` spool.
+A session file records the session cookie's name as the server gave it at login (`__Host-chronicle` from a
+server on HTTPS, `chronicle_session` from an older or plain-HTTP server); a file written by an earlier CLI has no
+name and is read as `chronicle_session`, so after its server moved to HTTPS's name it needs `chronicle login` once.
 Session secrets stay in those private files and are not emitted. This client
 manages one independent human session per origin/state directory. A second
 login replaces local state; it does not revoke an earlier server session.

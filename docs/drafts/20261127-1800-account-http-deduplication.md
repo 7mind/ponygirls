@@ -746,11 +746,108 @@ Not run: `scripts/verify`, native, browser, VM. After the review (tests and docu
 changed): Haystack JVM 43 suites, 769 cases (the same cases, the reload case now also pins health and versions); shared 56 suites,
 501 cases (`serviceAuth` 29 suites, 288 cases). No compile of the other services: no shared source changed. With the helper's last form: Haystack JVM 43 suites, 769 cases.
 
+## Fix 3: Chronicle's session cookie is `__Host-chronicle` on HTTPS
+
+Branch `fix/chronicle-host-cookie`, from `main` at `ed1f583a`. Rulings of the owner for this fix: the name per mode, the
+server reads only its mode's name, no transition, existing sessions not ended and the old cookie not expired, the CLI works
+with servers before and after, what an operator must know in `chronicle/CONTRACT.md`.
+
+**What was wrong.** Chronicle named its browser session cookie `chronicle_session` in every mode. A cookie without the
+`__Host-` prefix can be set for the host by another origin of the same registrable domain or by the same host over plain
+HTTP. The browser then sends the planted cookie to Chronicle: without a session of its own the person acts inside the
+planter's account; with one, the request carries two cookies of that name and the account routes refuse it as ambiguous.
+Haystack, Blabber and Manure already use `__Host-` names.
+
+**Reproduction** (`8d9babd2`, failing on `main`'s production code, 5 of the characterisation's then 15 cases, and 3 of the
+CLI's 164 tests):
+
+- the two existing secure-mode cases of the characterisation (the session the dispatcher sets; the cleared session), with
+  the cookie strings expected as `__Host-chronicle=…`: `declared sign-in: the headers differ…` and `account sign-in without
+  the dispatcher: the headers differ…`;
+- secure mode, the legacy sign-in, the refresh and a token's issue and revoke set `__Host-chronicle`: `legacy sign-in: the
+  session cookie differs`;
+- secure mode, a request with only `chronicle_session=<a valid session's secret>`: on `main` the account read answered
+  `200` (expected `401`), a raw read `404` (expected `401`; with `__Host-chronicle`, `401` instead of `404`), the refresh
+  `200`, the WebSocket's Hello the session's user (expected `unauthorized`; with `__Host-chronicle`, `unauthorized`), a
+  bearer beside it `403` (expected `401`: the cookie is not looked at; beside `__Host-chronicle`, `401` instead of `403`);
+- secure mode, `__Host-chronicle=<a's secret>` beside a planted `chronicle_session=<b's secret>`, in both orders: on
+  `main` the account read and the WebSocket served `b`, the planter (expected `a`); two `__Host-chronicle` cookies were
+  `401` on an account route and on a raw read (expected `403`, as two session cookies are today);
+- CLI against a stub answering sign-in with `__Host-chronicle`: `chronicle: protocol-error: Login did not return exactly
+  one independent session cookie.` (exit 6); with `chronicle_session`: the stored session had no `cookieName` (expected
+  `chronicle_session`); one cookie of each name at login was accepted (exit 0, expected the protocol error).
+
+Passing on `main` as well, kept as guards: plain-HTTP mode (sign-in sets `chronicle_session`; a `__Host-chronicle` cookie
+is not read, alone or beside the session's, on the account read and the WebSocket), and the CLI's session stored without a
+name, sent as `chronicle_session` on HTTP, the WebSocket and a raw download. Plain-HTTP behaviour is otherwise pinned by the
+characterisation's `secureCookies=false` cases and cookie-selection case, `PersistentBrowserSessionTest`'s plain cases, and
+every other server suite, all on `Fixtures.config()` (`http://127.0.0.1:8448`, `secureCookies` off), and by the CLI's tests
+against plain-HTTP stubs.
+
+**The fix** (`beb317ac`). Server: `Config.sessionCookieName` (`Core.scala`) is `__Host-chronicle` with `secureCookies`,
+`chronicle_session` without; `Http.scala` reads (`cookie`, which every session read and the bearer separation use) and
+counts (`accountBoundary`'s duplicate rule) cookies of that name only and writes it in `sessionCookie` (already `Path=/`, no
+`Domain`, `Secure` with `secureCookies`). No other production code names the cookie. CLI: login takes exactly one
+`Set-Cookie` named `__Host-chronicle` or `chronicle_session`, checks what it checked (value, `HttpOnly`,
+`SameSite=Strict`, no `Domain`, `Secure` for an `https:` origin) and for `__Host-chronicle` also `Secure` and `Path=/`;
+the session file gains `cookieName`; a file without it is read as `chronicle_session`, any other value is no valid session;
+`sessionCookie(session)` (`files.ts`) is the `Cookie` value of the HTTP transport, the WebSocket and raw downloads.
+
+**Existing assertions changed on purpose**, each a secure-mode expectation of the old name; nothing else in those tests:
+
+- `AccountHttpCharacterisationTest.setCookie` and `clearedCookie`: `chronicle_session=<secret>; Max-Age=34560000; Path=/;
+  SameSite=Strict; Secure; HttpOnly` and `chronicle_session=; Max-Age=0; …; Secure; HttpOnly` become `__Host-chronicle=…`
+  with `secureCookies` (unchanged without); `Reply.secret`, `stripPrefix("chronicle_session=")`, takes the value after the
+  first `=`;
+- `PersistentBrowserSessionTest` (`durable`, `remaining`, the restart's `Auth.browser`): `stripPrefix("chronicle_session=")`
+  becomes `stripPrefix(config.sessionCookieName+"=")`, needed by its `secure=true` case;
+- CLI fixtures that build a `Session` in memory (three in `transport.test.ts`, one in `cli.test.ts`) gain
+  `cookieName: 'chronicle_session'`, which the type now requires.
+
+**Other places that name the cookie.** `git grep chronicle_session` on `main`: 79 lines. Production 8 (server 3, CLI 5),
+now through the two functions. Secure mode: 6 lines in the two suites above, changed. Plain-HTTP mode, unchanged: the other
+server suites and the plain cases (33 lines), the CLI's tests (5), the dashboard's browser tests (12; Playwright stubs on a
+loopback HTTP origin), the scripts `scripts/restart-acceptance.py`, `chronicle/scripts/ann-budget.py`, `upload-bounds.py`
+and `test-claim-order-compat.sh` (7; each configures `secureCookies: false` on an `http://127.0.0.1` origin). Documents: the
+contract (2) and the README (1), changed; this record's stage-5 text (3), `20261121-0055-ingest-limits-spec.md` and
+`20261118-0110-browser-suite-reliability/intervention-a.patch` (2), historical, unchanged. Nothing else depends on the name:
+the dashboard's sources do not name it (the cookie is `HttpOnly`); the NixOS and Home Manager modules and their tests set only
+`secureCookies`, which selects the name; no proxy configuration rewrites cookies (`proxy_cookie_*`, `Set-Cookie`: none
+under `nix/`); the OCI image builder (`nix/pkg/oci/image.nix`, generic over the service binaries, configuration mounted by the caller) and its layout test do not name it; the collector and the Pi extensions use tokens (searches:
+`git grep -i` for `chronicle_session`, `cookie`, `secureCookies`, `proxy_cookie`, `dockerTools` over `nix/`, `chronicle/web/src`,
+`chronicle/collector`, `nix/pkg/pi-extensions`).
+
+**What an operator and a user notice.** After a server on HTTPS is upgraded, every browser signs in once more (its old
+cookie is ignored). A CLI older than this change cannot sign in against it (`chronicle: protocol-error: Login did not return
+exactly one independent session cookie.`) and its stored session is refused (`chronicle: unauthorized: Authentication
+rejected; login again or check the selected bearer credential. Server unauthorized: unauthorized` on an account route,
+`… Server unauthorized: session expired or revoked` on the WebSocket and a raw download; observed with this change's CLI
+sending `chronicle_session` to a stub that answers as the server's code does, not against a real server). A CLI of this
+change works against both kinds of server; its sessions stored before the change carry no name, so after the server's
+upgrade it needs `chronicle login` once. Plain-HTTP deployments and bearer tokens are unaffected. In secure mode a bearer
+request that also carries a `chronicle_session` cookie is no longer refused for mixing transports: that cookie is not
+looked at (with `__Host-chronicle` it is refused as before). All of this is in `chronicle/CONTRACT.md` (HTTP/auth); the
+README and the CLI's README name the cookie per mode and the session file's `cookieName`.
+
+**Verification (inner loop),** on `beb317ac`, each started with the one-minute load, checked immediately before, below 60:
+Chronicle backend (`chronicle/scripts/test.sh backend`, 16 groups on owned clusters; load 14.47) 165 suites, 1479 cases,
+none failed, ignored or skipped (the characterisation's 15 included); the CLI (`npm run typecheck && npm test` in
+`chronicle/cli`, the `cli` part; load 16.74) 164 tests, none failed, cancelled or skipped. The characterisation and
+`PersistentBrowserSessionTest` alone (`testOnly`): 15 and 12 cases, none failed. Not run: `scripts/verify`, the dashboard's
+`web` and `browser` parts (no file they run changed), the CLI's real-server leg, native, VM.
+
+**Recorded, not done.** The old cookie and its session (below).
+
 ## Recorded, not fixed
 
 Each item was noticed and deliberately left. "Read" means read from the code; "reproduced" means a test or run
 showed it.
 
+- Fix 3: the server neither ends the sessions of old `chronicle_session` cookies nor expires those cookies (ruling 3). A
+  browser keeps such a cookie until its own lifetime ends, `Max-Age` 34560000 s (400 days, `PersistentCookie.maxAgeSeconds`)
+  after the server last set or renewed it, and sends it, unread, with every request; its session row stays valid until it
+  is logged out or invalidated (a disabled user, a changed password hash), since sessions created since migration 020 have
+  no server deadline (`expires` null) and older ones keep theirs. Read.
 - Manure answers some account 503s without `Retry-After` (those raised outside the shared dispatcher); Haystack and
   Chronicle add it, since stage 5 through one function (`AccountReplies.unavailableRetryAfter`). Read.
 - Manure answers `GET /api/account/v1/policy` with imperative accounts off and no session with 401 instead of 404.
