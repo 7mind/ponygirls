@@ -1,6 +1,6 @@
 # Account HTTP code: one shared implementation for Haystack, Manure and Chronicle
 
-Status: stages 1 to 3 on `main`; stage 4, shrunk by the owner (Q235), landed on `main` on 28 November 2026 as `37e9bd0e`, after a review of seven findings; stage 5 and the three fixes follow. This file records the work for a reader
+Status: stages 1 to 3 on `main`; stage 4, shrunk by the owner (Q235), landed on `main` on 28 November 2026 as `37e9bd0e`, after a review of seven findings; stage 5, judged the same way, on branch `refactor/account-http-stage5` (not landed, before its review); the three fixes follow. This file records the work for a reader
 who has not seen the plan it condenses (`account-glue-dedup.md`, a survey kept outside the repository).
 
 ## What the work is and why
@@ -528,24 +528,100 @@ removed (`AccountPlane`'s writer replaced by a call). No public signature of the
 skip. Each part's suites ran on its commit. Not run: `scripts/verify`, native, browser, VM. The message of the third
 characterisation commit says that three cases fail "on this branch's head": it was written on the attempted branch.
 
-## Stage 5 (Chronicle), to be judged the same way
+## What stage 5 did
 
-Characterise first, against `main`, then move only what passes the whole characterisation unchanged. From
-`chronicle/server/src/main/scala/chronicle/Http.scala`:
+Judged as stage 4 was (Q235): characterised first against `main`, then only what passes the whole characterisation
+unchanged moved. Branch `refactor/account-http-stage5`, from `main` at `4c36d43b`.
 
-- *Candidate: the reply writer.* `accountReply` writes status and body, `Retry-After`, then the cookie, after
-  `accountOperation` logged the reply's events: the steps of `AccountReplies.write`. Its cookie is an http4s
-  `ResponseCookie` named `chronicle_session` (`addCookie`), so the exact `Set-Cookie` string must be pinned first; its
-  events go to logstage (`account security ...`), whose line and position relative to the commit must be pinned too.
-- *Not a candidate as the module stands: the request pipeline* the survey expected. `accountOperation` (its own boundary,
-  a body rule per route with the strict read for indexing, the session lookup in Chronicle's store, the dispatch, the
-  `503` with `Retry-After` also outside the dispatcher) has no shared counterpart outside `AccountPlane`, whose pipeline
-  is private and bound to `OriginPolicy` and `DeclarativeAccountService`. Extracting one would be new shared code with
-  per-service choices; before that, pin per dispatched route: statuses and bodies of the boundary's refusals (Chronicle
-  answers `403` for ambiguous credentials), the cookie selection (`r.cookies`, duplicates refused on account routes only),
-  the body rules, `Retry-After` on each `503`, and the transactions and statements per request.
-- *Not candidates*: its store over `ch_*`, typed scopes, static tokens and their raw-token files, the legacy routes and
-  the cookie name (fix 3 changes it on its own).
+**Characterisation first.** `chronicle/server/src/test/scala/chronicle/AccountHttpCharacterisationTest.scala`, 10 cases over
+the owned PostgreSQL fixture and a real Ember server, committed alone (`a565d51f`) and passing on `main`'s production code
+(that commit changes no production file; `testOnly` of the file: 10 cases, 0 failed). Responses are compared whole: status,
+literal body, and every header in its order and multiplicity, after Ember's one leading `Date`. Assertions report fixed
+messages, never a header value, a cookie or a body. It pins:
+
+- the `Set-Cookie` of a session the dispatcher sets (declared sign-in through the dispatcher, imperative sign-up and
+  sign-in), with and without `secureCookies`: `chronicle_session=<secret>; Max-Age=34560000; Path=/; SameSite=Strict;
+  HttpOnly`, with `; Secure` after `SameSite=Strict`; the cleared cookie of the account and the legacy sign-out,
+  `chronicle_session=; Max-Age=0; Path=/; SameSite=Strict; HttpOnly` (same `Secure` position); the account sign-in without
+  the dispatcher. Answers that keep the cookie set none. Headers of an account answer: `Connection: keep-alive`,
+  `Content-Length`, `Content-Type: application/json`, `Cache-Control: no-store`, then `Retry-After`, then `Set-Cookie`;
+  no `WWW-Authenticate` on an account `401`;
+- `Retry-After`: the dispatcher's `503` (an imperative sign-in whose projection row is disabled: Chronicle's store cannot
+  insert the session) carries `5`; the dispatcher's `429` (the eleventh sign-in from one address within a minute) carries
+  one `Retry-After` between bounds derived from instants read around the first and the eleventh request (the limiter runs on
+  the system clock, see below); a `503` raised outside the dispatcher, at the session lookup before it, carries `5` both
+  for a connection-class SQLSTATE (handled as database unavailable, log line `account request refused: database
+  unavailable` at warn) and for any other (log line `account request failed` at error, the header added by the outer
+  rule), on `/profile` and on `/indexing`;
+- the `account security` line for a pending sign-up, an approval and an indexing choice: its text (`account security
+  event=... [actor=...] [target=...] [outcome=...] clientAddress=127.0.0.1`), level info, the argument name `fields`, once
+  per event, none for a read; and its position in one recorded order with the account database's statements, commits and
+  rollbacks (a JDBC driver in front of PostgreSQL's under `Auth` only, the logger's sink writing into the same queue):
+  every transaction of the request that prepared a write committed before the line;
+- the boundary's refusals on dispatched routes, 21 of them with literal bodies (query `400 invalid`; two `Host`, two
+  `Origin`, two `Cookie` headers, a duplicate session cookie, a bearer beside the cookie or alone, also on `/indexing` and
+  on the dispatched sign-in, another port, a `Host` with user information, a write without or from another `Origin`:
+  `403 forbidden`; a write without, of another or with two `Content-Type`: `400 invalid`; beyond the 16 KiB bound `413
+  too-large`; not JSON `400`; without `X-Account-Actor` `400 invalid`, another actor `409 conflict`; no session `401
+  unauthorized`), none with a cookie or `Retry-After`;
+- cookie selection: a duplicate `chronicle_session` refused on an account route, an unrelated cookie beside it accepted,
+  an empty one treated as absent (`401`); on `/api/session/refresh` the first one taken, across one or two `Cookie`
+  headers;
+- the body rule: an indexing read with a body `400 invalid`, other reads (`/profile`, `/policy`, `/admin/users`) ignore one,
+  writes need their JSON object (`400 invalid` for an empty body, an array, an unknown field);
+- transactions and statements (prepared, the pool's reset excluded) per dispatched request, counted after the body was
+  read: declared sign-in (1, 3), sign-up (1, 11), imperative sign-in (1, 3), policy without a session (0, 0) and with one
+  (1, 1), profile (2, 4), e-mail change (2, 5), user list (2, 7), indexing read (2, 7) and choice (2, 11), a wrong password
+  (1, 3). The `2` is the session lookup's own transaction before the dispatcher's.
+
+**Moved**, each under the whole characterisation:
+
+- *The reply writer* (`793f1107`). `accountReply` calls `AccountReplies.write` with Chronicle's `json`, one `account
+  security` line per event, nothing ended for a replaced session, and as the cookie
+  `Header.Raw("Set-Cookie", sessionCookie(secret, maxAge).renderString)`. Byte equality, read from http4s 0.23.38's
+  bytecode: `Response.addCookie(c)` is `headers.add(Set-Cookie(c))`, which appends `Header.Raw("Set-Cookie",
+  Renderer.renderString(c))`; `putHeaders` of a raw header appends it after dropping headers of its name, of which Chronicle's
+  `json` writes none; `Retry-After` is the same raw header in both. Shown by the characterisation cases that set a session
+  (6 `Set-Cookie` strings with fresh secrets, with and without `Secure`), the `429` and `503` replies with `Retry-After`,
+  and the security-line cases, all passing unchanged, and by a mutation run: with the cookie rendered by the shared
+  `SessionCookie.serialize` (`SecureAttribute.Last`) both session cases failed. One behavioural difference found and
+  closed: Chronicle logged a reply's events in one `IO`, the shared writer one `IO` per event, so a cancellation could fall
+  between two of them; Chronicle runs the writer in `IO.uncancelable` (inside `IO.defer`), so its events are again written
+  all or none. The response is built before the events in both (only `Status.fromInt` can throw, before any event).
+- *The `503` rule* (`b4f1d00c`). Chronicle's "a `503` without `Retry-After` gets
+  `ImperativeAccountApi.UnavailableRetryAfterSeconds`" was `AccountPlane`'s rule under `retryAfterOn503`, the same predicate
+  and header. It is now `AccountReplies.unavailableRetryAfter(response)`, called by both. Shown by the characterisation's
+  `503`s raised outside the dispatcher (with the outer rule removed in the mutation run, that case failed) and by
+  `AccountPlaneContract`'s `retryAfterOn503` cases, both unchanged.
+
+**Stays in Chronicle, and why.**
+
+- *The session cookie's serialisation.* `SessionCookie.serialize` writes `Path=/; HttpOnly; SameSite=Strict; Max-Age=N`
+  and `Secure` last or before `Max-Age`; Chronicle's `ResponseCookie` writes `Max-Age=N; Path=/; SameSite=Strict; Secure;
+  HttpOnly`. Neither `SecureAttribute` reproduces that order (with `Last`, the mutation run failed both session cases), and
+  the name changes with fix 3.
+- *The request pipeline* (`accountOperation`, `accountBoundary`, `handleAccount`): its Host rule (one `Host`, parsed as an
+  authority, compared host case-insensitively and port defaulted by the configured scheme), exact `Origin` equality, `403`
+  for every ambiguity, the duplicate-cookie rule of the account routes only, the strict read on indexing GETs, its failure
+  statuses (Chronicle's map, no `WWW-Authenticate`), its log lines, and the session lookup in its own transaction before the
+  dispatch. `AccountPlane`'s pipeline is private and bound to `OriginPolicy` and `DeclarativeAccountService`; a shared
+  pipeline would be new shared code with per-service choices.
+- *The store over `ch_*`, typed scopes, static tokens and their files, the legacy routes, the five own account routes and
+  the cookie name*: as the record's plan said. `clientAddress` and the body parse already call `ClientAddress.resolve` and
+  `AccountJson.parseUtf8`.
+
+**Yield.** Chronicle main: 11 lines removed, 8 added (`Http.scala`). Shared main: 8 added, 5 removed (`AccountReplies` 6/1,
+`AccountPlane` 2/4). Tests: 428 added (the characterisation). One public member added to the shared module
+(`AccountReplies.unavailableRetryAfter`); no type gained a member, no construction site changed, no existing test file was
+edited.
+
+**Verification (inner loop).** Chronicle backend (`chronicle/scripts/test.sh backend`, 16 groups on owned clusters): 165
+suites, 1474 cases, none failed or skipped, on `793f1107` and again on `b4f1d00c` (before the stage: 164 suites, 1464 cases;
+the characterisation adds one suite of 10). Shared JVM (`nix/tests/shared-jvm.sh`, the `jvm` part of `shared/scripts/test.sh`)
+on `b4f1d00c`: 56 suites, 502 cases, no failure, error or skip; `serviceAuth` 29 suites as before. Haystack JVM
+(`haystack/scripts/test-postgres-scala.sh`) on `b4f1d00c`: 43 suites, 766 cases (unchanged; `HttpAuthenticationCountTest`
+and `HttpAccountReadsTest` pass unchanged). `manureServer`, `blabberServer` and `haystackServer` `Test/compile`. Not run:
+`scripts/verify`, the `account-web` part (JavaScript, untouched), native, browser, VM.
 
 ## Recorded, not fixed
 
@@ -553,7 +629,7 @@ Each item was noticed and deliberately left. "Read" means read from the code; "r
 showed it.
 
 - Manure answers some account 503s without `Retry-After` (those raised outside the shared dispatcher); Haystack and
-  Chronicle add it. Read.
+  Chronicle add it, since stage 5 through one function (`AccountReplies.unavailableRetryAfter`). Read.
 - Manure answers `GET /api/account/v1/policy` with imperative accounts off and no session with 401 instead of 404.
   Read.
 - In Manure and Chronicle, an answer for a failure code outside the account set can carry a status that disagrees
@@ -620,3 +696,15 @@ showed it.
   own. `ConfiguredTokens.sameFor` compares a per-check owner by token ids and digest files, not file contents. A failure
   to read the imperative accounts a master-switch change affects is logged, and those accounts are not told. Read.
 - The `assert(a == b, message)` form of item 11 no longer prints a diff for any mismatch, secret or not. Read.
+- Stage 5: Chronicle's account attempt limiter runs on the system clock (`AccountPlane.resource` builds its
+  `AttemptLimiter` with `Clock.systemUTC()`), so the characterisation pins the `429`'s `Retry-After` between bounds derived
+  from instants read around the requests, not as one value. Its sign-up TOTP code is computed from the real clock, as
+  `AccountHttpTest`'s is. Observed.
+- Stage 5: `AccountReplies.write` writes a reply's events one `IO` each. For `AccountPlane` (Haystack, Blabber) and Manure a
+  cancellation can fall between two events of one reply (a reply carries at most two: a lock beside a refused proof or a refused recovery);
+  Chronicle runs the writer uncancelable. Read.
+- Stage 5: Chronicle's account `503`s carry `Retry-After: 5` from two constants of equal value,
+  `Http.unavailableRetryAfterSeconds` (database unavailable, `handleAccount`) and
+  `ImperativeAccountApi.UnavailableRetryAfterSeconds` (the dispatcher and the rule outside it). Read.
+- Stage 5: Chronicle's account `401`s carry no `WWW-Authenticate`; the `401`s of its other routes do. Pinned by the
+  characterisation.
