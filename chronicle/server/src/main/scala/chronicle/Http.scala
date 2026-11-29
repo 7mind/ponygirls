@@ -10,7 +10,7 @@ import org.http4s.server.websocket.WebSocketBuilder2
 import org.http4s.websocket.WebSocketFrame
 import org.typelevel.ci.CIString
 import java.util.UUID
-import ponygirls.auth.{AccountJson,AccountFailure,PersistentCookie,AccountCredential,AccountEvent,AccountEventKind,AccountRejection,AccountReply,AccountRequest,AccountSession,ClientAddress,CookieEffect,DeclarativeLogin,IndexingAccountEndpoint,ImperativeAccountApi,ImperativePolicy,LoginAttempt,SignedIn}
+import ponygirls.auth.{AccountJson,AccountFailure,PersistentCookie,AccountEvent,AccountEventKind,AccountRejection,AccountReply,AccountRequest,ClientAddress,CookieEffect,IndexingAccountEndpoint,ImperativeAccountApi,ImperativePolicy,LoginAttempt}
 import ponygirls.auth.http4s.AccountReplies
 import java.nio.file.{Files,Path}
 import scala.concurrent.duration.*
@@ -87,14 +87,6 @@ final class Http(config: Config,auth: Auth,app: Application,archive: SessionArch
     * open for a session, so a replaced session ends nothing here. Uncancelable: a reply's events are logged all or none. */
   private def accountReply(reply: AccountReply): IO[Response[IO]] = IO.uncancelable(_ => IO.defer(AccountReplies.write(reply,json,event => IO(audit(event)),
     secret => Header.Raw(CIString("Set-Cookie"),sessionCookie(secret,PersistentCookie.maxAgeSeconds).renderString),IO.unit)))
-  // The existing password login, for the configured logins the shared dispatcher hands back after it used `dispatched`.
-  private def declarativeLogin(dispatched: LoginAttempt): DeclarativeLogin = new DeclarativeLogin {
-    def login(login: String,password: String,previous: Option[String]): IO[SignedIn] = IO.blocking {
-      val (user,secret)=auth.configuredAccountLogin(dispatched,login,password)
-      val hash=Wire.hash(secret)
-      SignedIn(user,AccountSession(AccountCredential(user.id,user.userType,hash,hash,true),secret))
-    }.adaptError { case d: DomainError => AccountFailure(d.code) }
-  }
   /** The existing account boundary, then a shared dispatcher; logs audit events after its transaction commits. */
   private def accountOperation(r: Request[IO],strictRead: Boolean = false)(dispatch: AccountRequest => IO[AccountReply]): IO[Response[IO]] = {
     val mutating=r.method!=Method.GET
@@ -133,7 +125,7 @@ final class Http(config: Config,auth: Auth,app: Application,archive: SessionArch
       accountBody(r).flatMap { body => plane.access match {
         case Some(access) =>
           val request=AccountRequest(r.method.name,r.uri.path.renderString.stripPrefix(Http.accountPrefix),Some(body),accountActors(r),None,presentedSession(r),address)
-          plane.api.login(attempt,access.settings,access.declared,auth.imperative(access),declarativeLogin(attempt),request).flatMap { reply =>
+          auth.dispatchedLogin(plane.api,attempt,access,request).flatMap { reply =>
             accountReply(reply).map(Http.SignInAnswer(_,reply.cookie match { case CookieEffect.Set(_) => true; case CookieEffect.Keep => false }))
           }
         case None =>
