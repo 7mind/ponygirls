@@ -124,6 +124,14 @@ client's address as the right-most `X-Forwarded-For` element; Manure limits pass
 (`login_rate_per_min_per_ip` attempts a minute that do not end signed in), and without the header every client of the
 proxy shares one window, so that one client can refuse the others' sign-ins (`CONTRACT.md` §5.8).
 
+Three properties of the sign-in as it is. The HTTP route uses only the gated entry, `AccountPlane.declaredLogin` (or,
+with imperative accounts on, the plane's dispatcher), while `Accounts.login(attempt, …)` is the store-level sign-in,
+which requires an admission but is not gated: a new caller goes through the plane. A process that can connect to the
+backend port from an address in `trusted_proxies` (with the defaults, any local process) is believed about
+`X-Forwarded-For` and can name any client: the per-client limit does not bind it, so the backend port must not be
+reachable by untrusted local users. The NixOS option `loginRatePerMinPerIp` accepts a count above 2,147,483,647, which
+the server's configuration check refuses at start.
+
 **Startup-breaking upgrade requirement.** An image configuration written against the earlier OCI contract names only
 `dashboard_dir` and `unlock_shell_dir`. Its `viewer_dir` was unset, so it defaulted to the relative
 `manure/web/viewer/dist` (`/data/manure/web/viewer/dist` in the image), which does not exist; the service started and

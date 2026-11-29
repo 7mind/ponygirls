@@ -1081,7 +1081,9 @@ cases (PostgreSQL 8 and 232); Chronicle and Manure `Test/compile` (load 38.08). 
 ### Part C: Manure
 
 On the branch `fix/login-attempts-manure` from part A's head `f84bba08`: Manure's password sign-in on the mechanism
-of part A. Only `manure/`, this record and none of the shared module.
+of part A. It changes `manure/`, this record and, under `nix/`, the description text of two options of the NixOS module
+(`loginRatePerMinPerIp` and `trustedProxies` in `nix/nixos/manure.nix`; review round); no proxy's behaviour and no
+option's name, type or default changed, and nothing of the shared module.
 
 **What was wrong** (read from the code at `f84bba08`, reproduced below). `POST /api/account/v1/login` first consulted
 Manure's own throttle, `throttle.allow("login:" + peer(req), login_rate_per_min_per_ip)`, keyed by the socket peer
@@ -1136,7 +1138,8 @@ render, and `MaxActiveRequests` only counts (read in `Http.app` and `Main.runSer
    `127.0.0.1/32`, `::1/128`, backend 127.0.0.1 only); the VM check (`nix/tests/manure-vm.nix`: its `edge` node is the
    NixOS module's proxy, its `strict` node has no proxy and `trustedProxies = [ ]`); `manure-portable-root.nix` has no
    edge; the OCI image (`nix/pkg/oci/default.nix`) carries no configuration and no edge, and no Kubernetes material
-   exists in the repository. All send the header; nothing under `nix/` changed. The browser suites' TLS edge
+   exists in the repository. All send the header; no edge's configuration changed (under `nix/` only the two option
+   descriptions named above). The browser suites' TLS edge
    (`manure/tests/browser_fixtures.py`, `TlsEdgeProxy`) stripped forwarded headers and sent none; it now sets
    `X-Forwarded-For` to the browser's address (127.0.0.1, the bucket it had before).
 10. Every other outcome keeps its status, body, cookie and log lines. Headers changed only where stated: the window's
@@ -1220,6 +1223,24 @@ characterisation suite on part A's production code (load 56.95). Not run: as abo
 errored or was skipped. The reproductions failed as stated in one run of `AccountHttpCharacterisationSuite` alone (load
 24.90). Not run: `scripts/verify`, the native target suites, the browser suites (whose edge changed by one header), the
 VM checks, the shared, Haystack, Blabber and Chronicle suites (no file of theirs changed).
+
+**Last round** (the owner's rulings on a focused review of five points; tests and documents only, no production code).
+Cases (commit `d151276c`). The successful sign-ins of the declared owner, in both modes, now also check that each reply's
+session cookie reads the owner's account (`GET /api/account/v1` answers `200` with that `login`; the check is a
+boolean, so the cookie is never printed). A new case, with imperative accounts on: an active imperative account signs
+up, signs in ten times from one client, each session reading that account, and the client's eleventh attempt is
+admitted (`401` for a wrong password, not `429`). The full-gate case fills the bounds written out in the test (two
+running, sixteen waiting), no longer read from `CredentialGate.Concurrency` and `QueueLength`. The shared module has no
+test that asserts those two production values. Each was shown once to fail against a deliberately broken
+expectation in the test, in one run: with the expected `login` replaced by another name, the three sign-in cases
+obtained `(200, false)`; with sixteen waiting changed to fifteen, the probe was admitted by the gate and waited for a
+permit until munit's 30-second test timeout ended both full-gate cases. The rest are documents: the scope statements of
+this part (above), the contract's description of the throttle table (it drops expired windows and refuses a new key
+while full; it was described as LRU), and three items under "Recorded, not fixed".
+
+**Verification (inner loop)** of the code at `d151276c`, the run started with the one-minute load at 26.84: Manure
+(`manure/scripts/test-backend.sh`, 4 groups) 25 suites, 333 cases (one more than the review round). None failed,
+errored or was skipped. Not run: as above.
 
 **The artifact-unlock throttle, as it is** (unchanged; for the note that follows fix 1, read from `Http.contentCommand`
 and `Throttle`). Key: `"unlock:" + artifact id + ":" + socket peer`; `X-Forwarded-For` plays no part. Count:
@@ -1374,6 +1395,22 @@ showed it.
   `ImperativeAccountApi.UnavailableRetryAfterSeconds` (the dispatcher and the rule outside it). Read.
 - Stage 5: Chronicle's account `401`s carry no `WWW-Authenticate`; the `401`s of its other routes do. Pinned by the
   characterisation.
+- Fix 1, part C, the layering of the declared sign-in, as it is (declined as a code change): `Accounts.login(attempt,
+  …)` is the store-level declared sign-in; it requires an admission, which it consumes first, and is not gated.
+  `AccountPlane.declaredLogin` is the gated entry and the only one the HTTP layer uses. `Accounts.imperativeLogin` hands
+  the private fallback to the dispatcher that the plane owns. A new caller goes through the plane; the full-gate case
+  pins the HTTP path. A transaction adapter that retried its callback could verify twice under one admission; that is
+  not a case, because the plane's adapter runs the callback once. Read.
+- Fix 1, part C: a local caller chooses its client. A process that can connect to the backend port from an address in
+  `trusted_proxies` (with the defaults, any local process, since loopback is trusted) is believed about
+  `X-Forwarded-For`. Before this part such a caller shared the proxy's one sign-in bucket, and could exhaust it for
+  everybody. Now it can name any client, so the per-client limit does not bind it, and only the credential gate and an
+  in-service imperative account's lock bound its guessing (a declared account has no lock); it can also fill another client's window by naming it. The contract's
+  rule stands (§5.8): the backend port must not be reachable by untrusted local users. Neither shipped module enforces
+  that on a host with untrusted local users. Read.
+- Fix 1, part C: the NixOS option `loginRatePerMinPerIp` (`lib.types.ints.positive`) accepts a count above
+  2,147,483,647, which the server's configuration check then refuses at start (`login_rate_per_min_per_ip` is an `Int`).
+  As before this part. Read.
 - Fix 1, part C: Manure's artifact unlock throttle (`unlock_rate_per_min`) keys on the artifact and the socket peer.
   Behind the reverse proxy the peer is the proxy, so it is one limit per artifact for all clients: it bounds password
   guessing against an artifact whatever the number of clients, and anybody who knows an artifact's id can use it up and
