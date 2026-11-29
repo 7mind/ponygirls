@@ -364,9 +364,14 @@ sign-in, sign-out and the degraded account read, and where a case asks for it th
 the administrator's users and the redemption of one reset and one invitation link: no other imperative accounts,
 two-factor, token issue or revocation, or indexing, and none of the shared module's transport and authority checks of the account plane),
 the proxy of the Home Manager server module (its headers, the 421 for a foreign host name; the separate check
-`blabber-proxy` covers it), and the real server's heartbeat (the in-memory service's is the production interval); search by meaning (the
-in-memory service matches words by substring in every mode, answers the whole body as the chunk and `pending` 0: the
-page's chunk offsets and pending notice are covered by Node cases on its own excerpt and view, not by a server). An
+`blabber-proxy` covers it), and the real server's heartbeat (the in-memory service's is the production interval); search by meaning as the
+server ranks it (since C6 the in-memory service, where a case serves Semantic or Hybrid, counts as the shared retrieval
+library does over the contract suite's scripted vectors: Semantic the nearest embedded messages in scope up to a leg's
+window of 1,000, Hybrid the distinct union with a lexical leg that matches by substring, `pending` the messages held
+unembedded; it answers the whole body as the chunk, has no indexing preference per sender, does not pin the cap of
+Hybrid's lexical leg and is no oracle for Hybrid hits or capped rankings; `blabber/contract-suite/README.md`, "Limits of the
+in-memory service's search by meaning" and "For the dashboard"; the page's chunk offsets and pending notice are covered
+by Node cases on its own excerpt and view, not by a server). An
 end-to-end browser run against the real server belongs to the integration unit.
 
 Checks: the package `nix/pkg/blabber/web.nix` (type check, build, Node cases gated through JUnit) and

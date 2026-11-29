@@ -247,6 +247,16 @@ What changed against revision 4, for a reader of revision 4:
 - **The build brief**, section 9, lists the words U17 and U18 put on screen where the mockup has none, and their
   corrections of the mockup's texts. **The deduplication record**'s status line says that stage 4 landed.
 
+Corrected after the advisory review of revision 5 (four findings, eight advisories, all accepted by the orchestrator),
+each checked against the files it names: the native socket's coverage by three checks (7.2); a moderation dialog's
+validity apart from the life of a sent act (9.13.6, P1, U17); P10's refusal taking the switched view back at once,
+only the notice waiting for the identity (9.22); the shared suite's two invocations with one profile, apart from the
+extension's leg, and U12's JVM-only state as history (11.6, U12); the conditions of S4's Lexical retry, the controls
+that submit by S9 and the limits of S8's "/" (9.8, U18); which taking-back cases run in both kinds of room (9.16); the
+last merge of `main` (11.7); U5c's negative statement limited to its runs, with U19's pane scenario (13.2); item 25's
+throughput as an estimate; item 29's three numbers kept apart; item 34's exact scope. `blabber/README.md` (140 cases)
+and `blabber/web/README.md` (the in-memory service's search since C6) were corrected with it.
+
 ## Decisions of the owner
 
 The answers as given in the decision inbox, verbatim, spelling as written (the orchestrator's file
@@ -1537,9 +1547,15 @@ heartbeat after the open with an 8-byte payload.
   (`LiveSuite`) behind the Ember listener with real sessions; `blabber-jvm` passed with 651 cases (231 on
   PostgreSQL) in the orchestrator's verification of record on `25b2e889` and is reused on identical inputs since
   **[run]**. The live cases of the client contract suite run in memory, behind the bridge and against a throwaway
-  JVM server (U9b, U8). On the native executable only the refusal of a bearer caller's upgrade is shown
-  **[repo]** (`product:blabber/README.md`, "Disconnects", "Tests"); an upgrade with a browser session on the native
-  executable is not covered by any check yet (section 14, item 1).
+  JVM server (U9b, U8). On the native executable three checks cover the socket **[repo]**: `blabber-native` shows
+  only the refusal of a bearer caller's upgrade (`product:blabber/README.md`, "Disconnects", "Tests");
+  `blabber-contract-native` (U12) runs the shared suite's real-server world, whose profile declares `browsers` and
+  `liveSocket`, so its live cases open cookie-authenticated upgrades of signed-in browser sessions against the
+  packaged executable without a proxy (`nix/tests/blabber-contract-native.nix`, its run of `run-real.sh --server`;
+  `blabber/contract-suite/tests/real-server.acceptance.ts`, the profile); and the integration driver's
+  `live-socket-heartbeat` has Chromium's cookie-authenticated upgrade through the rendered proxy, the browser
+  answering the server's 30 s heartbeats and a sign-out closing the socket with 4401, judged from the capture and the
+  browser's own `CloseEvent` (`blabber/integration/README.md`, "Readings of the block"). Section 14, item 1.
 
 ```mermaid
 sequenceDiagram
@@ -2062,8 +2078,8 @@ that Hybrid's `total` is what the shared library counts (R42's comment defers to
 nor the server changed; the in-memory service follows the library's counting, not its exact ranking; scripted vectors
 establish the contract's behaviour, never semantic quality.
 
-As built **[repo]** (`product:blabber/contract-suite/README.md`, "Search by meaning" and the profile's
-`scriptedEmbedding`; `src/embedding/`; `src/suite/meaning.ts`; `src/memory/service.ts`):
+As built **[repo]** (`product:blabber/contract-suite/README.md`, the profile's `scriptedEmbedding`, "Running", the limits of the
+in-memory service's search by meaning, "For the dashboard"; `src/embedding/`; `src/suite/meaning.ts`; `src/memory/service.ts`):
 
 - **One vector function for both worlds.** `src/embedding/scripted.ts` gives a constant dimension and one vector per
   concept, whose two words share no word for a lexical search. The real-server world starts the scripted embedding
@@ -2096,9 +2112,8 @@ match `harbour` in `harbourmaster`), so the fixtures use whole words; it has no 
 server's suites and the integration unit cover the preference); the cap of Hybrid's lexical leg (1,000) is not
 pinned; the order within a page is not asserted. The reviewer's judgement, kept by the orchestrator: the corrected
 service is good for the dashboard's counts on fixtures where every sender is indexed, and is not a general oracle for
-Hybrid hits or capped rankings. `blabber/web/README.md` ("What this test double does not exercise") still describes
-the in-memory service's search by meaning as it was before C6 (substring in every mode, `pending` 0); the code is as
-this section says.
+Hybrid hits or capped rankings. `blabber/web/README.md` ("What this test double does not exercise") describes the
+in-memory service's search by meaning as it is since C6.
 
 ## 9. Dashboard
 
@@ -2379,7 +2394,8 @@ account that is signed in now, with a notice "You are now signed in as bob".
 One field in the masthead and a page of its own. Scope: this room, or every room of which the account is a
 member. Mode: automatic (the repository's rule, section 8.5), or an explicit one from those the server lists.
 Filters: room messages or direct messages, sender account, archived rooms. Search runs on submit only, never
-while typing. Results show room, sender, time and an excerpt of the body, and open the room at the message.
+while typing; as built, a change of a scope, mode, kind or archived-rooms control after a search was made also
+submits (S9 below). Results show room, sender, time and an excerpt of the body, and open the room at the message.
 The notices of the client rule are shown as worded there: the fallback to lexical, and "N messages are not
 yet indexed for semantic search; results may be incomplete".
 
@@ -2408,10 +2424,13 @@ first build and its review) and those after the focused review of its fix round 
   replaced credential) is published once, at its end.
 - **S3, a `not-found` of a named room is a loss** of the room (rule 9.13.8), through the workspace's handling of a lost
   room; the page keeps the refusal and does not ask again by itself.
-- **S4, the one retry of an automatic first page is Lexical**, after the stated wait, with the capabilities read again
-  and the visible fallback notice carrying the server's message, as the extension does (section 10.3); an explicit
-  mode and a later page keep their mode; after the focused review, Previous to the first page and its Retry keep the
-  ranking's mode too.
+- **S4, the one retry of an automatic first page is Lexical**, as the extension does (section 10.3). As built: an
+  `unavailable` with `Retry-After` is retried once, after the stated wait, with the capabilities read again; the retry
+  changes to Lexical only when all three hold: the request started an automatic ranking (a submission in automatic
+  mode, not Next, Previous or an explicit mode), the mode that failed was not already Lexical, and the capabilities
+  read again still offer Lexical for the kind asked for; then the fallback notice carries the server's message.
+  Otherwise the retry keeps the mode it was asked in (`product:blabber/web/src/search.ts`, `execute`). After the
+  focused review, Previous to the first page and its Retry keep the ranking's mode too.
 - **S5, stale capabilities are read again before any search request**, a page request included (older than five
   minutes, by the README).
 - **S6, the end of a candidate window follows `countScope`** and the boundary reached, also when `total` equals
@@ -2419,9 +2438,17 @@ first build and its review) and those after the focused review of its fix round 
 - **S7, the marker of an opened hit belongs to the search's state** and goes with it at a purge, a reduction and the end
   of the workspace; the address the person opened is not rewritten (declined: the browser's history keeps it anyway,
   and nothing read from the server is shown for it once the authority is gone).
-- **S8, "/" on a room page** opens search for that room outside an editable control; inside one it types a slash.
+- **S8, "/" on a room page** opens search for that room. As built, only while the room page shows a room the account
+  may read, and only outside an editable control (where it types a slash) and outside a dialog (where it does
+  nothing of the page's); a key with Ctrl, Meta or Alt or during text composition does nothing either
+  (`product:blabber/web/src/RoomPage.tsx`, the `keydown` handler).
 - **S9, a change of a filter control submits the form as it stands, exactly as Enter**: what the form shows is what was
   searched; typing never searches (the review's alternative, filters re-running the last submitted text, declined).
+  As built, the controls that submit are the scope buttons, the mode and kind buttons, the archived-rooms checkbox, and
+  the buttons "Include archived rooms" and "Search all my rooms" of the empty and not-found states; they submit only
+  once a search was made or refused on the page, and not while the page is offline or must be reloaded. Editing the
+  query or the sender account field submits nothing; Enter or Search does (`product:blabber/web/src/SearchPage.tsx`,
+  `change`).
 - **After the focused review, also:** one classification of "privileged" for a named room's result, by the membership
   as the page knows it now (rule 9.13.7); an answered named search registers its room as read under its epoch; the
   labels belong to the page shown (the number of rooms of an all-my-rooms result is the room list's at the time of the
@@ -2682,8 +2709,12 @@ included).
    the one it was requested for (`RoomData.generation`; losing access to a room replaces it). The views key their own
    state (position, the count of new messages) by that generation. An answer to one of the person's acts always
    settles that act while the actor is unchanged; what it returns is written into a room's data only under the
-   current read epoch and that room's access generation (rule 9.21, P1). A privileged act (moderation) belongs to
-   the read authority as well. A read of an older page belongs to its timeline's generation, so one lost to a new
+   current read epoch and that room's access generation (rule 9.21, P1). A moderation act is two things (rule 9.10,
+   as built by U17): its dialog is open only while what the page renders now would offer its opener for the same
+   participant or room (M1), so a change of read authority can close it; once sent, the act is the actor's like any
+   other act: it is not cancelled when the dialog closes or the read epoch changes, its answer settles it while the
+   actor is unchanged, and it ends only with the actor or its room; the server judges the authority when it executes
+   it. A read of an older page belongs to its timeline's generation, so one lost to a new
    epoch or a new generation does not leave the timeline loading (the focused review of U17, R6b and R7, accepted at
    18:00 UTC on 2026-11-28).
 7. **"Privileged"** is what the page shows only by the administrator's role: what was read with the switch, and any
@@ -2783,10 +2814,13 @@ it. Nothing of it is written to browser storage (the only key the dashboard stor
 `localStorage["blabber.theme.preference"]`). A `forbidden` to a read made with the switch turns the switch off and
 reduces the epoch. U17 (merged at `69482582`) built the switch's control in both confirmed places, the banner of a
 room of which the administrator is not a member and the menu of a room of which the administrator is a member (rule
-9.22). The Node cases of U15 prove the taking back for every trigger; U17's Chromium cases
-(`tests-browser/administrator.browser.ts`) show it in a member room and in a room of others after the switch goes
-off, a demotion announced by a `rooms` frame, by a `forbidden` answer and by `whoami`, another account's sign-in,
-sign-out, and for a page answered late **[repo]** (`product:blabber/web/README.md`, "Tests"). The orchestrator's
+9.22). The Node cases of U15 prove the taking back for every trigger. U17's Chromium cases
+(`tests-browser/administrator.browser.ts`) show it in both kinds of room for the switch going off (by the menu in a
+member room, by the banner in a room of others), a demotion announced by a `rooms` frame and a demotion read by
+`whoami` (in a member room the others' direct messages go and the room stays; a room of others leaves the page); and
+in a member room only for a demotion announced by a `forbidden` answer to a read with the switch (in a room of others
+the server answers `not-found` first), another account's sign-in, sign-out, and a timeline page answered after the
+switch went off **[repo]** (the cases' names and seeds in that file). The orchestrator's
 ruling after U17's focused review (R2, accepted at 18:00 UTC on 2026-11-28): after the purge of an open room of
 others nothing read from the server about it stays in the document; the room id from the address may stay (declined
 as the rest of R2: it is the address the person opened, and a `not-found` of a room read is definitive). Declined as
@@ -2890,7 +2924,7 @@ Set in the reviews of U15 and its rulings; stated in `product:blabber/web/README
   checks; nor the module's proxy, nor the real server's heartbeat. Those belong to `blabber-proxy` and the integration
   unit (section 13.3). At `824d85b1` `blabber/web/README.md` ("What this test double does not exercise") lists the
   password change and the two links among what the double answers, and adds search by meaning to what it does not
-  exercise; its description of the in-memory service's search predates C6 (section 8.8).
+  exercise, describing the in-memory service's search as it is since C6 (section 8.8).
 - **The harness after U16 to C3** (`product:blabber/web/README.md`, "Tests"): it can withhold `rooms` frames
   (`dropRooms`, a role change the page learns only from an answer), hold a page's request with Playwright's routing
   (`holding`), and answer the account plane after the service acted (`answerFirst`, so a case can end the old session
@@ -2940,7 +2974,11 @@ amended)" to "Recorded limits (P8, P4)", states them as built. P1 revises what r
    frame, a demotion, the switch, the loss of another room). An answer to an act always settles the act while the
    actor is unchanged; what it returns is written into a room's data only under the current read epoch and that
    room's access generation; otherwise the answer only settles the act. The acts of a room go with the room when the
-   room leaves the page. A privileged act (the moderation unit's) belongs to the read authority as well. This
+   room leaves the page. As ruled at 16:10 UTC, "a privileged act (the moderation unit's) belongs to the read authority
+   as well"; as built by U17 and accepted by the orchestrator (`contract-rulings-9.md`, "Accepted as built"), only
+   the moderation dialog follows what the page renders (M1, rule 9.10), while a sent moderation act is the actor's: it
+   settles across changes of read authority (`blabber/web/tests/moderation.test.ts`, the case "P1: a moderation act
+   settles across a change of read authority") and ends with the actor or the room. This
    replaces the first pass's dropping of pending messages on a demotion, a refusal of the switch or the loss of a
    room.
 2. **P2, a direct message never becomes a room message by subtraction.** A draft is either to the room or direct.
@@ -3060,10 +3098,12 @@ N39, one state per page, P11 and the taking back are `tests-browser/administrato
 10. **P10, the switch refused by the service** (the orchestrator's ruling of 16:15 UTC). `Identity` does not say
     whether the service allows reading other accounts' direct messages (`administrators.othersDirect`); the page
     learns it from the answer. The entry and the banner's switch are offered to every administrator on a browser
-    session. When a read with the switch on is answered `forbidden` and the identity read that follows still says
-    administrator, the page turns the switch off, discards what was read with it (there is nothing), and says in one
-    line that this server does not allow reading direct messages between other accounts. The entry stays; choosing
-    it again asks again. No state of the confirmed mockup shows this; the line's words are U17's (M6), an addition
+    session. When a read with the switch on is answered `forbidden`, the page at once turns the switch off and reduces
+    the epoch, discarding everything read with the switch (rule 9.13.5), and only then reads the identity; it does not
+    wait for that answer to take anything back. Only the notice waits: if the identity read still says administrator,
+    one line says that this server does not allow reading direct messages between other accounts; after a demotion
+    nothing is said (`product:blabber/web/src/workspace.ts`, the handler of a `forbidden` to a read with the switch
+    and `authorize`). The entry stays; choosing it again asks again. No state of the confirmed mockup shows this; the line's words are U17's (M6), an addition
     beyond the mockup, built in `src/Moderation.tsx`: "This server does not allow reading direct messages between
     other accounts; the switch is off.", with Dismiss; it stays until the switch is asked for again or the line is
     dismissed, and after a demotion nothing is said. U17's Chromium case is `refused-switch.browser.ts`, in a world
@@ -3557,12 +3597,13 @@ reported for this revision.
 | `hm-service-unit-graph-vm` | A VM with a user manager and PostgreSQL: the Home Manager unit graph with Blabber as fourth consumer | no (`verify-all`) | reused (7 of 7 when built in the orchestrator's verification of record of `83434bc5`) |
 | `readme-hm-server`, `backend-source`, `chronicle-sbt-lock`, `chronicle-sbt-lock-helper`, `yolo-profile` | The README's Home Manager example; the source selections and the lock; the launcher's profile | no aggregate | built by name by the unit that edits what they guard; U10's builder built `readme-hm-server` |
 
-`blabber/README.md` still says that `blabber-contract-native` runs 134 cases ("every case it registers: 134"); C6 added
-six, so the number is out of date there (the orchestrator's count of the last build is 140).
-
-The contract suite against a throwaway JVM server (`blabber/contract-suite/tests/run-real.sh`) and the extension's
-real-server leg stay on demand and are not flake checks; the same cases against the native executable are the member
-`blabber-contract-native` above.
+The shared contract suite's real-server world (`blabber/contract-suite/tests/real-server.acceptance.ts`) runs in two
+invocations of `blabber/contract-suite/tests/run-real.sh` with the same cases file and the same profile (`browsers`,
+`liveSocket`, `scriptedEmbedding` among its members): against the packaged native executable as the member
+`blabber-contract-native` above, and on demand against a throwaway JVM server (not a flake check)
+(`product:blabber/contract-suite/README.md`, "Running"). The extension's real-server leg
+(`nix/pkg/pi-extensions/ponygirls-blabber/tests/run-real.sh`) is a different set: the extension's HTTP client with a
+profile of its own, without browsers and without the live socket; it stays on demand and is not a flake check.
 
 **The integration driver, U19's exit check, outside `scripts/verify`.** `blabber/integration/run.sh full` runs the
 unit's 26 scenarios in three parts: A, Chromium and the server (12); B, real `pi` processes with the packaged
@@ -3598,7 +3639,8 @@ endpoint: conditional, none configured), 352 s.
 ### 11.7 Before the landing on `main`
 
 The landing is one merge into `main`, at the end (Q211). Meanwhile `main` is merged into the product branch
-regularly (last: `f9de7316` into `38485c81`). For the landing:
+regularly (the last such merge in `git log --first-parent 824d85b1`: `main` at `37e9bd0e`, the shrunk stage 4, into
+`f83482bf`; section 13.2). For the landing:
 
 1. The final verification of section 13.3: `scripts/verify all` exits 0 on the tree that lands, with every new
    file staged first, and the three on-demand checks of section 11.8 exit 0 on it. The report names the commit,
@@ -3741,7 +3783,7 @@ and an exit status.
 | U11 Home Manager client module | done | Merged as `886383d3`; `blabber-contract-suite` added to `verify-blabber` in `99b14cb2`. `blabber-hm-eval`, `runtime-token`, `yolo-profile` (592) passed **[run]** (U11's builder, on its branch). |
 | `main` merged into the product branch | done | `4f07a9f0` (Pi 1.7.0, tool updates, the Q212 fix), no conflicts. Light checks on it green: the extensions' build, the client suite 494, `ponygirls-blabber` 392, `blabber-hm-eval`, `runtime-token`, `yolo-profile` **[run]** (the orchestrator's light checks on `4f07a9f0`). |
 | U6 Shared account adapter | replaced | By the account refactor's stages 1 to 3 (section 4.9), all on `main`: stages 1 and 2 landed at 19:33 UTC, stage 3 at 22:16 UTC on 2026-11-27, each after `scripts/verify all` on the landed tree **[run]** (the orchestrator's runs). |
-| U5c Status pane | done | Three trees: a real Pi 1.7.0 session pair with the extension at `4f07a9f0`, before the pane existed (loads, enable attaches, a direct message wakes) **[run]** (U5c's builder, part 1); the pane's first pass at `3fa9b6ed`: 413 extension cases and the real-server leg 42 of 42 **[run]** (U5c's builder); after the fix round, merged as `12d1aa05` (20:12 UTC, 2026-11-27), the orchestrator's light checks on `12d1aa05` exit 0 **[run]**. No real Pi session ran with the finished pane. |
+| U5c Status pane | done | Three trees: a real Pi 1.7.0 session pair with the extension at `4f07a9f0`, before the pane existed (loads, enable attaches, a direct message wakes) **[run]** (U5c's builder, part 1); the pane's first pass at `3fa9b6ed`: 413 extension cases and the real-server leg 42 of 42 **[run]** (U5c's builder); after the fix round, merged as `12d1aa05` (20:12 UTC, 2026-11-27), the orchestrator's light checks on `12d1aa05` exit 0 **[run]**. No real Pi session ran with the finished pane in U5c's own runs. Since U19, the integration driver's `status-pane-shows-person` starts the packaged `pi` in a terminal (under tmux) with the extension against the scripted model provider, opens the pane with `/blabber` and reads the roster row `alice/human  person  has the room open` from the rendered screen; passed in the orchestrator's run of `824d85b1` (section 13.3). |
 | U13 Search in the server | done | Merged as `814844d5` (21:56 UTC, 2026-11-27) after a review with 8 blockers and the rulings R37 to R48: server suites 604 (199 on PostgreSQL), contract suite 240 in memory and 268 behind the bridge, real server with search 48 of 48 **[run]** (U13's builder). |
 | U9b Live socket in the suite's in-memory service | done | Merged (`8e7d8f48`) into `product/blabber` at 22:3x UTC on 2026-11-27; the orchestrator's light checks on `ea8fa98b`: contract suite 618 cases, extension 461 **[run]**. |
 | `main` merged into the product branch | done | Since revision 2: `f9029dd4` (stage 3), `4629c094` (toolchain), `fbee064d` (the launcher's token fixes, Q221), `38485c81` (the Q231 test corrections). |
@@ -3884,8 +3926,9 @@ builder (section 14, item 30).
   of a room of which the administrator is a member (section "Administrator", above "Archive room…"), off at every
   page load, one state per page, with the banner of a member room while it is on, the marking "not addressed to
   you" and no "Reply" for such a message, N39 and N40 (rule 9.22; sections 5.4, 9.10); the views 1k, 4b to 4j and
-  7d. The data the switch reads stays under rules 9.13 and 9.16; moderation's acts are privileged acts under P1
-  (rule 9.21).
+  7d. The data the switch reads stays under rules 9.13 and 9.16. As built: a moderation dialog lives only while its
+  opener is offered for the same participant or room (M1); a sent moderation act is the actor's act under P1 (rule
+  9.21), settles across changes of read authority and ends with the actor or the room (rule 9.10).
 - Owns: the moderation and administrator parts of `blabber/web/`.
 - Depended on: U16 (C3 was moved after it by Q239).
 - Exit check: `nix build .#checks.x86_64-linux.blabber-browser`, with cases for: an ordinary account removing a
@@ -3930,7 +3973,7 @@ and Hybrid cases run against the in-memory service as C6 corrected it (section 8
     `pending` shown; scores never compared across answers (R47); no order assumed beyond the answer's;
   - one retry rule, by code and `Retry-After` (section 8.5): an `unavailable` waits the stated time and is retried
     once with the capabilities read again; a later page stays in its mode; an automatic fallback to lexical happens
-    on the first page only; the two fixed texts of section 8.5 and R44's text are shown, never parsed; no request on
+    on the first page only (as built, under the three conditions of S4, section 9.8); the two fixed texts of section 8.5 and R44's text are shown, never parsed; no request on
     the route before a `Retry-After` deadline (rule 9.15);
   - an empty scope (R39) and an archived room without the filter (R40) are an empty result, not an error;
   - a hit opens the room at the message, or "This message is no longer available" when retention removed it (R45);
@@ -3955,9 +3998,9 @@ UTC); done, merged at `2860d154`; since C6 its real-server world includes the si
 (section 8.8).
 
 - Goal: the contract suite's real-server world runs against the packaged native executable with the owned
-  PostgreSQL fixture, as a check that is a member of `verify-blabber`. On `product/blabber` only builders run that
-  world, by hand, against a throwaway JVM server (`blabber/contract-suite/tests/run-real.sh`, 134 cases), and
-  `blabber-native` runs a test file of eight cases.
+  PostgreSQL fixture, as a check that is a member of `verify-blabber`. When U12 was defined (14:28 UTC on 2026-11-28),
+  only builders ran that world on `product/blabber`, by hand, against a throwaway JVM server (134 cases then), and
+  `blabber-native` ran a test file of eight cases; that is history since the merge `2860d154` (section 11.6).
 - State: the check `blabber-contract-native`, a member of `verify-blabber` since the merge `2860d154`: 134 of 134 in
   its builder's runs, 140 at its last build after C6 (the orchestrator's count, section 11.6); the defect of one suite
   case it found and the review's findings are in section 13.2. The 31 cases not registered for the real
@@ -4270,12 +4313,15 @@ Observed during the build:
     builder's own run, with quartiles, ranges and loads, is the table of I4 in `u15-carried-findings.md` (medians
     0.941 s, 0.587 s and, for `-march=native` on an Intel Xeon Platinum 8468, 0.232 s). So the orchestrator's
     hypothesis of revision 4 holds: the baseline causes most of the slowness. Level 3 gives about 1.6x; the rest of the
-    gap needs CPU features beyond it (AVX-512 or SHA; which one was not isolated). As packaged, a native service
-    verifies about two password sign-ins per second in total, and two clients sending wrong passwords can occupy both
-    places; this applies to every native service built by `native.nix` with that flag (Haystack and Manure too), not
-    only Blabber. **Open, for the owner, by a decision question:** changing the baseline is a packaging decision for
-    all three services, because an executable built for level 3 does not run on CPUs below that level; nothing was
-    changed. It makes the planned per-client login-attempt limit (the first fix of Q214, section 4.9) more important;
+    gap needs CPU features beyond it (AVX-512 or SHA; which one was not isolated). What was measured is Blabber's
+    executable, one sign-in at a time through the proxy; no throughput was measured. An estimate from those timings
+    and the gate's width of two: the packaged Blabber executable verifies roughly two password sign-ins per second in
+    total, and two clients sending wrong passwords can occupy both places; whether concurrent checks run as fast as
+    sequential ones was not measured. Haystack and Manure are built by the same `nix/pkg/services/native.nix` with the
+    same flag and share the gate, so the same estimate is expected for them, but their sign-ins were not measured.
+    **Open, for the owner, by a decision question:** changing the baseline is one packaging decision for all three
+    services, because an executable built for level 3 does not run on CPUs below that level; the measurement behind it
+    is Blabber's alone. Nothing was changed. It makes the planned per-client login-attempt limit (the first fix of Q214, section 4.9) more important;
     Blabber's own guard of 10 sign-ins a minute per client address (section 4.6) bounds one address, not the shared
     gate.
 26. **The recorded limits of P8** (rule 9.21): a stored message whose answer was lost is shown twice, once from
@@ -4297,11 +4343,16 @@ Observed during the build:
     by U19 part B's fix round, `units/u19b-final-2.md`). The session reports the hold with the poll it reissues about a
     quarter of a second after the abort; the server records it when it accepts the poll (`ChatService.pull`) and sends
     the page no hint, because by the contract an agent's sight and its ageing are no commit; the dashboard learns it at
-    its next roster read, every 20 s (`blabber/web/src/workspace.ts`, `WORKSPACE_TIMING.rosterMs`). So for up to 20 s
-    after an abort the roster and the composer do not say that the session is held. Q213's answer ends "and the
-    dashboard tells you so": that is true once the roster was read; for up to 20 s the composer says nothing or the
-    old state. Observed in 2 of about 10 runs of the builder (20.5 s instead of about 0.3 s); the driver's criterion
-    allows 250 ms + 20 s + 2 s. By the contract as it is, frozen for this step; for the owner's list.
+    its next roster read; the roster of an open room is read every 20 s (`blabber/web/src/workspace.ts`,
+    `WORKSPACE_TIMING.rosterMs`). Three numbers are distinct: the roster's interval, 20 s, is not a bound on the delay
+    after an abort, because the report reaches the server only with the reissued poll and the page's last roster read
+    may precede it; the delays observed end to end were 20.5 s in 2 of about 10 runs of U19 part B's builder (about
+    0.3 s in the others) and 20.4 s in a run the driver's README records; the driver's deadline is 250 ms + 20 s + 2 s
+    from the abort (`blabber/integration/scenarios/sessions.ts`, `heldBound`, the extension's reissue delay, the
+    roster's interval and a margin). So after an abort the roster and the composer can say nothing of the hold, or the
+    old state, for somewhat more than 20 s. Q213's answer ends "and the dashboard tells you so": that is true once the
+    roster was read after the server recorded the hold. By the contract as it is, frozen for this step; for the
+    owner's list.
 30. **A socket's 4401 discards the person's acts also when the same account continues** (carried finding C4, from
     U16's last round). P1 says that a replaced session of the same account keeps the acts, and P9 keeps them for a
     notice between tabs; but the live socket's 4401 usually arrives first and ends the workspace with its drafts and
@@ -4337,9 +4388,18 @@ Observed during the build:
 34. **The real embedding endpoint was not run.** The driver's conditional scenario is reported "not run": no means to
     configure a real endpoint exists in a run, and the namespace has no outside network
     (`product:blabber/integration/README.md`, "embedding-endpoint"). So no check of this step finds a paraphrase by
-    meaning through a real endpoint. That no text of an account whose indexing is off reaches the endpoint was shown
-    with the scripted endpoint behind the driver's recorder (`search-by-meaning`), not with a real one. Switching an
-    endpoint on in a deployment waits for U14 (section 13.3).
+    meaning through a real endpoint. What the scripted endpoint showed instead (`search-by-meaning`,
+    `blabber/integration/scenarios/meaning.ts`): the driver's recorder keeps the whole of every request to the
+    endpoint (request line, headers, body and every string of its JSON) in order of arrival. Its positive control
+    before: all twelve markers of bob's first long message reached the endpoint, in at least two strings of which none
+    holds all (chunked). Then bob turned indexing off in his tab; from the moment the card showed Off to the second
+    barrier after alice's Semantic search, no request held any of the twelve markers of one message, bob's second long
+    message posted in that window, and at least the two barriers arrived; in the same window Semantic neither found
+    nor counted either of bob's messages. Its positive control after: once indexing was on again, a request received
+    after the window held a marker of that second message, and all twelve then reached the endpoint. That is one
+    message of one account over one bounded window; it says nothing of other text, other timings, or the two
+    exceptions of R48 (section 8.8), and nothing of a real endpoint. Switching an endpoint on in a deployment waits for
+    U14 (section 13.3).
 
 Not determined:
 
