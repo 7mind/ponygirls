@@ -746,6 +746,39 @@ final class AccountHttpCharacterisationSuite extends FunSuite:
       Vector.fill(5)("127.0.0.1").traverse_(wrong) *> Vector.fill(5)("127.0.0.2").traverse_(wrong),from("127.0.0.1",Vector(client)))
   }}
 
+  /** The production bounds of the shared credential gate, written out: the full-gate case fills exactly these. */
+  private val Running = 2
+  private val Waiting = 16
+  /** A sign-in of `name` from `client` behind the proxy: its status, and whether the session cookie it set reads the account
+    * signed in as `name` (compared, never printed). */
+  private def signInSession(h: Http,name: String,password: String,client: String): IO[(Int,Boolean)] =
+    h.app.run(behindProxy(client)(signInRequest(name,password))).flatMap { response =>
+      response.body.compile.drain *> (setCookies(response).headOption.map(value) match
+        case None => IO.pure((response.status.code,false))
+        case Some(cookie) => h.app.run(withCookie(request(Method.GET,Root),cookie)).flatMap(read => read.as[String].map { body =>
+          (response.status.code,read.status.code == 200 && CurrentWire.parse(body).hcursor.downField("user").get[String]("login").toOption.contains(name))
+        }))
+    }
+
+  test("imperative accounts on: sign-ins of an in-service account that end signed in do not use up the window, and each delivers a session that reads that account") { run { f =>
+    val h = app(f,imperative(f))
+    val (name,password) = ("charlie","synthetic charlie password")
+    val secret = "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ"
+    val code = Totp.code(Totp.decodeSecret(secret).get,Totp.stepAt(java.time.Instant.ofEpochSecond(f.clock.now.toLong)))
+    val signup = json(request(Method.POST,Root + "/signup",None,Some(Origin)),
+      s"""{"username":"$name","email":"$name@example.test","password":"$password","totpSecret":"$secret","totpCode":"$code","requireTotp":false}""")
+    for
+      created <- h.app.run(signup).flatMap(response => response.body.compile.drain.as(response.status.code))
+      signedIn <- (1 to 10).toVector.traverse(_ => signInSession(h,name,password,"192.0.2.1"))
+      eleventh <- h.app.run(behindProxy("192.0.2.1")(signInRequest(name,"not the password"))).map(_.status.code)
+      _ <- IO {
+        assertEquals(created,200,"the sign-up of an active imperative account")
+        assertEquals(signedIn,Vector.fill(10)((200,true)),"ten sign-ins of the in-service account: (status, the session reads that account)")
+        assertEquals(eleventh,401,"the eleventh attempt of that client is admitted")
+      }
+    yield ()
+  }}
+
   // Fix 1, part C: the per-client sign-in window and the credential gate on Manure's own sign-in route.
 
   modes.foreach { (mode,configured) =>
@@ -794,11 +827,10 @@ final class AccountHttpCharacterisationSuite extends FunSuite:
       yield ()
     }}
 
-    test(s"$mode: sign-ins that end signed in do not use up the window") { run { f =>
-      val adjust = configured(f)
-      val h = app(f,adjust)
-      (1 to 11).toVector.traverse(_ => h.app.run(signInRequest("owner","fixture-password")).map(_.status.code))
-        .map(statuses => assertEquals(statuses,Vector.fill(11)(200),mode))
+    test(s"$mode: sign-ins of the declared owner that end signed in do not use up the window, and each delivers a session that reads the owner's account") { run { f =>
+      val h = app(f,configured(f))
+      (1 to 11).toVector.traverse(_ => signInSession(h,"owner","fixture-password","192.0.2.1"))
+        .map(results => assertEquals(results,Vector.fill(11)((200,true)),s"$mode: (status, the session reads the owner's account)"))
     }}
 
     test(s"$mode: with the credential gate full, two running and sixteen waiting, a sign-in answers 503 with Retry-After, verifies nothing and keeps its slot") { run { f =>
@@ -807,11 +839,11 @@ final class AccountHttpCharacterisationSuite extends FunSuite:
         for
           (h,transactions) <- countedGated(f,adjust.andThen(_.copy(loginRatePerMinutePerIp=1)),gate)
           release <- Deferred[IO,Unit]
-          entered <- Vector.fill(CredentialGate.Concurrency)(Deferred[IO,Unit]).sequence
+          entered <- Vector.fill(Running)(Deferred[IO,Unit]).sequence
           running <- entered.traverse(signal => gate.run(signal.complete(()) *> release.get).start)
           _ <- entered.traverse_(_.get)
-          waiting <- Vector.fill(CredentialGate.QueueLength)(gate.run(IO.unit).start).sequence
-          _ <- (IO.cede *> GateOccupancy.of(gate)).iterateUntil(_ == CredentialGate.Concurrency + CredentialGate.QueueLength).timeout(Deadline)
+          waiting <- Vector.fill(Waiting)(gate.run(IO.unit).start).sequence
+          _ <- (IO.cede *> GateOccupancy.of(gate)).iterateUntil(_ == Running + Waiting).timeout(Deadline)
           _ <- IO(transactions.set(0))
           full <- answer(h,behindProxy("192.0.2.1")(signInRequest("owner","fixture-password")))
           again <- answer(h,behindProxy("192.0.2.1")(signInRequest("owner","fixture-password")))
