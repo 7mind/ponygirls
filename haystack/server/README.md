@@ -23,11 +23,18 @@ are required; `webRoot`, `auth.rateLimit`, `retrieval.embedding` may be null.
 Per-user `login`/`passwordHashFile` are an optional human-only pair; optional
 `enabled` defaults true. Password-only humans may use an empty `tokens` list.
 Passwords use runtime PBKDF2 hash files, never literal configuration secrets.
-Credential values are files, never config values/argv. A token's digest file (`hashFile`) is read
-only as a regular file once its symbolic links are resolved: 64 lowercase hex digits and at most one final LF
-(write it atomically, as `sha256sum agent.token | cut -d' ' -f1` does). A FIFO or other pipe, a device, a directory
-or a socket, a file longer than 64 bytes and one LF or not UTF-8 fails the load as `unreadable credential file`, a
-short or non-hex one as `malformed credential file`, at start-up and at a reload alike. Only the literal prefix
+Credential values are files, never config values/argv. A token's digest file (`hashFile`) holds 64
+lowercase hex digits and at most one final LF; name a regular file (directly or through symbolic links). The reader
+resolves the path, checks that it is a regular file, then opens it: a FIFO or other pipe, a device, a directory or a
+socket that is there when it looks is refused without being opened, and so is a regular file reachable only through a
+descriptor path without a resolvable name (`/proc/self/fd/N` of a deleted file). A file replaced by a special file
+between the check and the open, or a replaced ancestor directory, is outside this guarantee: keep the directories on
+the path writable by the operator only. The read is bounded (at most 66 bytes); it is not an atomic snapshot of a file
+that is being written. A file longer than 64 bytes and one LF or not UTF-8 fails the load as `unreadable credential
+file`, a short or non-hex one as `malformed credential file`, at start-up and at a reload alike. Generating a digest and
+publishing it are two steps: write the complete digest to a temporary file in the same directory, then rename it over
+the live path. A redirect onto the live path truncates it first, and a reload in that moment refuses everybody until the
+next one. Only the literal prefix
 `$CREDENTIALS_DIRECTORY/` expands to that runtime environment directory. JDBC URL
 must be `jdbc:postgresql://HOST:PORT/DB` without credentials/options. One per-host
 PG provider supplies isolated role/database/password; pgvector must be provisioned
@@ -37,7 +44,9 @@ Version info is `GET /api/versions`. Assets are served from `webRoot`; null disa
 UI serving. Dynamic responses are no-store. No legacy routes/codecs are registered.
 
 Auth is reloaded every `authReloadMs` (100..60000); invalid replacement fails
-closed. Change the file atomically. Database/listen/retrieval config changes need
+closed: a failed reload (an unreadable digest file included) is published, requests that need the credentials answer
+`503` `unavailable` until a later reload succeeds, `GET /api/v1/health` and `GET /api/versions` keep answering and do
+not show it, and nothing is logged for the failed reload. Change the file atomically. Database/listen/retrieval config changes need
 a restart; changing the authoritative activity project requires deliberate offline
 reconciliation and otherwise prevents auth/startup. Independent browser sessions and issued API tokens use shared account tables on
 this same database/transaction engine; initialization is idempotent and requires no

@@ -129,7 +129,7 @@ class TokensTest extends munit.FunSuite {
     val link = Files.createSymbolicLink(dir.resolve("fifo.link"), fifo)
     Vector(fifo, link).foreach { path =>
       Fifo.offering(path, (good + "\n").getBytes(StandardCharsets.US_ASCII))(IO(refusal(path.toString))).unsafeRunSync()
-        .fold(_ => fail(s"the reader opened the FIFO at ${path.getFileName}"), assertEquals(_, unreadable))
+        .fold(reason => fail(s"the reader at ${path.getFileName}: $reason"), assertEquals(_, unreadable))
     }
     val socket = java.nio.channels.ServerSocketChannel.open(java.net.StandardProtocolFamily.UNIX)
     try {
@@ -150,8 +150,11 @@ class TokensTest extends munit.FunSuite {
       assertEquals(refusal(write(dir, s"bad$i", raw)), malformed, i.toString)
     }
     val target = write(dir, "regular", good + "\n")
-    assertEquals(Tokens.readDigest(Files.createSymbolicLink(dir.resolve("regular.link"), Path.of(target)).toString), good)
-    assertEquals(Tokens.readDigest(Path.of("").toAbsolutePath.relativize(Path.of(target)).toString), good)
+    // Compared, never printed: a failure text carries no digest.
+    val throughLink = Tokens.readDigest(Files.createSymbolicLink(dir.resolve("regular.link"), Path.of(target)).toString) == good
+    assert(throughLink, "a link to a regular digest file does not read as its digest")
+    val relative = Tokens.readDigest(Path.of("").toAbsolutePath.relativize(Path.of(target)).toString) == good
+    assert(relative, "a relative path to a regular digest file does not read as its digest")
   } }
 }
 

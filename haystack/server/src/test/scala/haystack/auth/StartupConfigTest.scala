@@ -184,13 +184,16 @@ class StartupConfigTest extends munit.FunSuite {
   test("a FIFO at a token's digest path fails the config stage at once with the line of an unreadable credential file") { directory { dir =>
     val path = file(dir, valid(dir)); val digest = dir.resolve("alice.sha")
     val unreadable = (ExitCode.Error, "haystack failure stage=config code=config error=Fault message=\"unreadable credential file\"\n", "")
+    // The captured output is compared, never printed: a regression could print what it read.
+    def exact(result: (ExitCode, String, String), command: String): Unit =
+      assert(result == unreadable, s"$command: the exit code or the output differs from the unreadable-credential-file failure")
     Files.delete(digest)
-    Vector("check-config", "migrate", "serve").foreach(command => assertEquals(captured(command, path.toString), unreadable, command))
+    Vector("check-config", "migrate", "serve").foreach(command => exact(captured(command, path.toString), command))
     val fifo = Fifo.make(digest)
     Vector("check-config", "migrate", "serve").foreach { command =>
-      // A load that opened the FIFO is released by the probe's writer; without one it would not return.
+      // A load that opened the FIFO is released by the probe; without a writer it would not return.
       Fifo.probe(fifo)(IO.blocking(captured(command, path.toString))).unsafeRunSync()
-        .fold(_ => fail(s"$command opened the FIFO at a digest path: without a writer the config stage does not return"), assertEquals(_, unreadable, command))
+        .fold(reason => fail(s"$command at a FIFO digest path: $reason; without a writer the config stage does not return"), exact(_, command))
     }
   } }
   test("an unreachable database is waited for until startWaitMs, then fails the database-wait stage with its SQLSTATE and without the URL") { directory { dir =>
