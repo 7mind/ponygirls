@@ -793,6 +793,28 @@ counts (`accountBoundary`'s duplicate rule) cookies of that name only and writes
 the session file gains `cookieName`; a file without it is read as `chronicle_session`, any other value is no valid session;
 `sessionCookie(session)` (`files.ts`) is the `Cookie` value of the HTTP transport, the WebSocket and raw downloads.
 
+**Review round.** An advisory review (two points, one advisory); the owner kept the server's change and the bearer
+behaviour below, and asked for three changes.
+
+- *The CLI reads a login's `Set-Cookie` as name and value pairs* (`6cffc04e`, after `63c6f8a9`). As a browser does (RFC 6265
+  §5.2): split at `;`, each part at its first `=`, name and value trimmed, attribute names compared without regard to case;
+  the first pair is the cookie's own, its name exactly one of the two, its value the existing pattern. Then `HttpOnly`
+  present, every `SameSite` `Strict`, no `Domain`, `Secure` for an `https:` origin, and for `__Host-chronicle` `Secure`, at
+  least one `Path` and every `Path` `/`. Before, white space before `=` hid an attribute from the prefix match. On
+  `99ad19cd`'s CLI: `Domain =example.test` (plain and prefixed) and a prefixed cookie with `Path=/` then `Path =/x` were
+  accepted (exit 0), now refused; `Path = /` as a prefixed cookie's only path was refused (`Unsafe or malformed independent
+  session cookie.`), now accepted, since a browser trims it to the root path; `domain= example.test` and a prefixed cookie
+  without `Path` were already refused (the old match trimmed the part and saw `domain=`; no path), and are now refused by the
+  parsed rule.
+- *The other paths that set the cookie, in secure mode* (`63c6f8a9`). One case pins the exact `Set-Cookie` of an active
+  sign-up (a dispatched reply) and of the legacy sign-in with the dispatcher on (`legacyLogin`'s own line); on `main`'s
+  production code both comparisons were false (the old name). Enrollment redemption, recovery and the password change are
+  not pinned separately: they answer through `accountReply` and its one cookie callback, `secret =>
+  Header.Raw(CIString("Set-Cookie"),sessionCookie(secret,PersistentCookie.maxAgeSeconds).renderString)` (`Http.scala` line
+  89), which the sign-up's case exercises, and each needs a second factor on the system clock, the missing seam recorded
+  under stage 5.
+- *The contract's deployment note* gives the older CLI's full texts for a stored session.
+
 **Existing assertions changed on purpose**, each a secure-mode expectation of the old name; nothing else in those tests:
 
 - `AccountHttpCharacterisationTest.setCookie` and `clearedCookie`: `chronicle_session=<secret>; Max-Age=34560000; Path=/;
@@ -835,6 +857,10 @@ none failed, ignored or skipped (the characterisation's 15 included); the CLI (`
 `chronicle/cli`, the `cli` part; load 16.74) 164 tests, none failed, cancelled or skipped. The characterisation and
 `PersistentBrowserSessionTest` alone (`testOnly`): 15 and 12 cases, none failed. Not run: `scripts/verify`, the dashboard's
 `web` and `browser` parts (no file they run changed), the CLI's real-server leg, native, VM.
+After the review round, on `6cffc04e` (the docs commit after it changes no code): Chronicle backend (load 50.62) 165 suites,
+1480 cases, none failed, ignored or skipped (the characterisation's 16 included); the CLI (load 49.97) 165 tests, none
+failed, cancelled or skipped. One intermediate CLI run of the round started at load 81.10, above the gate; it is superseded
+by the run above.
 
 **Recorded, not done.** The old cookie and its session (below).
 
