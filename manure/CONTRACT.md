@@ -1276,9 +1276,9 @@ go to stderr (stdout-purity test).
 `max_connections=128`, `request_timeout_s=30`;
 `max_sessions_per_user=10`, `max_sessions_global=1000`;
 `max_grants_per_artifact=10000` (evict oldest);
-`rate_map_max_entries=4096` (LRU);
+`rate_map_max_entries=4096` (expired windows dropped; a new key refused while full);
 `rate_limit_per_min=600`, `unlock_rate_per_min=10` per artifact+IP,
-`login_rate_per_min_per_ip=10`;
+`login_rate_per_min_per_ip=10` per client (§5.8), counting attempts that do not end signed in;
 session cookie 180 d sliding; grant `grant_ttl_s=86400` (capped by TTL);
 one-time grant 60 s single-use; `sweep_interval_s=300`;
 `incomplete_session_ttl_s=86400`; TTL input
