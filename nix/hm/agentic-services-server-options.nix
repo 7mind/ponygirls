@@ -54,7 +54,7 @@ let
       type = types.package;
       default = pkgs.callPackage ../pkg/${service}/package.nix { squishLib = inputs.squish.lib; cpuTarget = cfg.nativeCpuTarget; };
       defaultText = lib.literalExpression "the packaging's ${service} (nix/pkg/${service}/package.nix) with cpuTarget = config.smind.hm.services.agentic.nativeCpuTarget";
-      description = "Service package. The default is built for nativeCpuTarget; a package set here is used as it is, and setting nativeCpuTarget as well is refused (an assertion): build this package for the CPU target yourself (its cpuTarget argument, for example package.override { cpuTarget = { march = \"compatibility\"; features = [ ]; }; }).";
+      description = "Service package. The default is built for nativeCpuTarget. A package set here must be built for nativeCpuTarget too (an assertion): one of the packaging, which records its target, must record exactly the option's value (for example package.override { cpuTarget = { march = \"compatibility\"; features = [ ]; }; } with that nativeCpuTarget); one that records no target is admitted only while nativeCpuTarget has its default value.";
     };
   bounded =
     min: max: default: description:
@@ -136,14 +136,16 @@ in
       description = ''
         The CPU target of the native executables of Haystack, Manure and Blabber that this module builds (the default
         of their package options; Chronicle's executable is built for the oldest baseline and is not affected), as in
-        nix/pkg/services/native-cpu-target.nix. The default on x86-64, level 3 with the SHA extensions (decision Q242),
-        needs AMD Zen or later or Intel Ice Lake or later. On a CPU without one of those features every command of the
-        executable (check-config first, in the migrate unit) exits at once with status 1, printing to standard error
-        "The current machine does not support all of the following CPU features that are required by the image: [...]"
-        (every feature the image requires) and "Please rebuild the executable with an appropriate setting of the -march
-        option.". Such a host sets { march = "compatibility"; features = [ ]; } (the oldest baseline) or the newest
-        level it has. Setting this together with any enabled service's package is refused: a package set by the
-        operator is not rebuilt.
+        nix/pkg/services/native-cpu-target.nix. The default on x86-64 (decision Q242) requires a CPU with x86-64
+        level 3 and the SHA extensions (/proc/cpuinfo flags avx2, bmi1, bmi2, fma, f16c, abm and sha_ni among others).
+        For example, as general knowledge rather than a check, AMD Zen and later and Intel Ice Lake and later
+        generally have them, but low-power and older server lines of the same years can lack AVX2 or SHA. On a CPU
+        without one of those features every command of the executable (check-config first, in the migrate unit) exits
+        at once with status 1, printing to standard error "The current machine does not support all of the following
+        CPU features that are required by the image: [...]" (every feature the image requires) and "Please rebuild the
+        executable with an appropriate setting of the -march option.". Such a host sets
+        { march = "compatibility"; features = [ ]; } (the oldest baseline) or the newest level it has. A package set
+        explicitly must be built for this value (see the package options).
       '';
     };
     setupDependencies = strings "External setup/secret-provisioner unit names. Ordered with Wants, never Requires, to avoid stop propagation on secret refresh.";

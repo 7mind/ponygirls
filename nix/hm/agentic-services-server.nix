@@ -1,7 +1,6 @@
 { inputs }:
 {
   config,
-  options,
   lib,
   pkgs,
   ...
@@ -477,7 +476,7 @@ in
   imports = [
     ./service-postgres.nix (import ./agentic-services-server-options.nix { inherit inputs; }) ];
   config = lib.mkIf cfg.enable {
-    assertions = import ./agentic-services-server-assertions.nix { inherit cfg lib pkgs serviceUsers accountsKeyFile blabberOrigins blabberRules; options = options.smind.hm.services.agentic; };
+    assertions = import ./agentic-services-server-assertions.nix { inherit cfg lib pkgs serviceUsers accountsKeyFile blabberOrigins blabberRules; };
     # Retain the actual renderer records for no-build configuration checks.
     lib.ponygirls.agenticServices = {
       proxyConfig = nginxConfig;

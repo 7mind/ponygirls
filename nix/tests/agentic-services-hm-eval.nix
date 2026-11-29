@@ -152,7 +152,17 @@ let
   nativeOf = config: name: config.smind.hm.services.agentic.${name}.package.nativeArtifact;
   packagingDefault = name: pkgs.callPackage ../pkg/${name}/package.nix { squishLib = inputs.squish.lib; };
   cpuFlagsOf = artifact: lib.filter (flag: lib.hasPrefix "'-march=" flag || lib.hasPrefix "'-H:CPUFeatures=" flag) (lib.splitString " " artifact.buildPhase);
-  refusal = name: "smind.hm.services.agentic: nativeCpuTarget is set, and so is ${name}.package, which this module does not rebuild: build that package for the CPU target yourself (its cpuTarget argument, for example package.override { cpuTarget = ...; }) and remove nativeCpuTarget, or remove ${name}.package.";
+  # The two refusals of the CPU-target assertion: a package built for another target, and a package that records none.
+  showTarget = target: "{ march = \"${target.march}\"; features = [ ${lib.concatMapStrings (feature: "\"${feature}\" ") target.features}]; }";
+  otherTarget = name: built: option: "smind.hm.services.agentic: ${name}.package is built for the CPU target ${showTarget built}, but nativeCpuTarget is ${showTarget option}: set nativeCpuTarget to ${showTarget built}, or remove ${name}.package (its override) and set only nativeCpuTarget.";
+  noTarget = name: option: "smind.hm.services.agentic: ${name}.package records no CPU target (it is not built by nix/pkg/${name}/package.nix), so nativeCpuTarget ${showTarget option} cannot be applied to it: keep nativeCpuTarget at its default ${showTarget packagedTarget}, or remove ${name}.package, or set it to the packaging's package built with package.override { cpuTarget = ...; }.";
+  packagedTarget = { march = "x86-64-v3"; features = [ "SHA" ]; };
+  oldest = { march = "compatibility"; features = [ ]; };
+  withAes = { march = "x86-64-v3"; features = [ "AES" "SHA" ]; };
+  # A feature merged into the default at the default's own priority (the review's example): the value decides, not how
+  # the option was defined.
+  aesAtDefaultPriority = { nativeCpuTarget = lib.mkOptionDefault { features = [ "AES" ]; }; };
+  overridden = name: target: (packagingDefault name).override { cpuTarget = target; };
   failedMessages = config: map (a: a.message) (lib.filter (a: !a.assertion) config.assertions);
   noStatic = extend {
     static = {
@@ -291,8 +301,19 @@ assert lib.all (name: (nativeOf defaultTarget name).cpuTarget == { march = "x86-
   && defaultTarget.smind.hm.services.agentic.${name}.package.outPath == (packagingDefault name).outPath) [ "haystack" "manure" ];
 assert lib.all (name: (nativeOf oldestTarget name).cpuTarget == { march = "compatibility"; features = [ ]; }
   && cpuFlagsOf (nativeOf oldestTarget name) == [ "'-march=compatibility'" ]) [ "haystack" "manure" ];
-assert failedMessages (extend { nativeCpuTarget = { march = "compatibility"; features = [ ]; }; }) == [ (refusal "haystack") (refusal "manure") ];
-assert failedMessages (builtPackages [ { smind.hm.services.agentic = { nativeCpuTarget = { march = "x86-64-v3"; features = [ "SHA" ]; }; manure.package = pkgs.hello; }; } ]) == [ (refusal "manure") ];
+# Packages that record no target (the legacy binding's): admitted at the default value, also when it is set explicitly.
+assert allAssertions (extend { nativeCpuTarget = packagedTarget; });
+assert failedMessages (extend { nativeCpuTarget = oldest; }) == [ (noTarget "haystack" oldest) (noTarget "manure" oldest) ];
+assert (extend aesAtDefaultPriority).smind.hm.services.agentic.nativeCpuTarget == withAes;
+assert failedMessages (extend aesAtDefaultPriority) == [ (noTarget "haystack" withAes) (noTarget "manure" withAes) ];
+# Packages of the packaging: admitted when they record exactly the option's value.
+assert allAssertions (builtPackages [ { smind.hm.services.agentic = { nativeCpuTarget = oldest; manure.package = overridden "manure" oldest; }; } ]);
+assert allAssertions (builtPackages [ { smind.hm.services.agentic.manure.package = packagingDefault "manure"; } ]);
+assert allAssertions (builtPackages [ { smind.hm.services.agentic = aesAtDefaultPriority; } ]);
+assert failedMessages (builtPackages [ { smind.hm.services.agentic.manure.package = overridden "manure" oldest; } ]) == [ (otherTarget "manure" oldest packagedTarget) ];
+assert failedMessages (builtPackages [ { smind.hm.services.agentic = { nativeCpuTarget = oldest; haystack.package = packagingDefault "haystack"; }; } ]) == [ (otherTarget "haystack" packagedTarget oldest) ];
+assert failedMessages (builtPackages [ { smind.hm.services.agentic = aesAtDefaultPriority // { manure.package = packagingDefault "manure"; }; } ]) == [ (otherTarget "manure" packagedTarget withAes) ];
+# A disabled service's package is not run.
 assert allAssertions (builtPackages [ { smind.hm.services.agentic = { nativeCpuTarget = { march = "x86-64-v2"; features = [ ]; }; blabber.package = pkgs.hello; }; } ]);
 assert lib.all (target: !(builtins.tryEval (lib.deepSeq (targetOf target) null)).success) [
   { march = "native"; features = [ ]; }
