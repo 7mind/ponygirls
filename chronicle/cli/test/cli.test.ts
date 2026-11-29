@@ -10,7 +10,10 @@ import type { Duplex } from 'node:stream';
 import { fileURLToPath } from 'node:url';
 import { decodeWire, encodeWire, operationPolicy } from '../src/wire.js';
 import { download, RAW_RANGE_ATTEMPTS } from '../src/raw.js';
-import { Deadline, Http } from '../src/transport.js';
+import { Deadline, Http, type HttpReply } from '../src/transport.js';
+import { login } from '../src/account.js';
+import { CliError } from '../src/errors.js';
+import { SessionStore, type Session } from '../src/files.js';
 import { parseJson, isObject } from '../src/json.js';
 const CASE_CONCURRENCY = 16;
 const CLI = fileURLToPath(new URL('../src/main.js', import.meta.url));
@@ -229,8 +232,8 @@ test('human login stores private exact-origin session without reading bearer, an
 // mode, chronicle_session. The session stores the name it was given (a stored session without one has the old name) and the
 // cookie goes back under it on HTTP, on the WebSocket and in raw downloads.
 const SESSION_ATTRIBUTES = 'Max-Age=34560000; Path=/; SameSite=Strict; HttpOnly';
-for (const variant of ['__Host-chronicle', 'chronicle_session', 'stored without a name'] as const) test(`a session cookie ${variant === 'stored without a name' ? 'of a session stored without a name is chronicle_session' : `named ${variant} at login`} on HTTP, the WebSocket and a raw download`, async () => {
-  const name = variant === 'stored without a name' ? 'chronicle_session' : variant;
+for (const variant of ['stored as __Host-chronicle', 'chronicle_session', 'stored without a name'] as const) test(`a session cookie ${variant === 'stored without a name' ? 'of a session stored without a name is chronicle_session' : variant === 'chronicle_session' ? 'named chronicle_session at login' : 'of a session stored as __Host-chronicle'} on HTTP, the WebSocket and a raw download`, async () => {
+  const name = variant === 'stored as __Host-chronicle' ? '__Host-chronicle' : 'chronicle_session';
   const file: RawFile = { path: 'p/a.jsonl', content: Buffer.from('{"line":1}\n') }; const raw = rawServer(2, [file], () => 'none');
   const f = await fixture((q, r) => {
     if (q.url!.endsWith('/login')) reply(r, 200, { user: USER }, { 'Set-Cookie': `${name}=${COOKIE}; ${SESSION_ATTRIBUTES}${name === '__Host-chronicle' ? '; Secure' : ''}` });
@@ -239,6 +242,8 @@ for (const variant of ['__Host-chronicle', 'chronicle_session', 'stored without 
   }, ws((socket, id) => send(socket, id, { Groups: { result: { groups: [], invitations: [] } } })));
   try {
     if (variant === 'stored without a name') state(f);
+    // Login stores __Host-chronicle only from an https: origin; the fixture is loopback HTTP, so the session file is written.
+    else if (variant === 'stored as __Host-chronicle') { state(f); const directory = join(f.root, 'state'); writeFileSync(join(directory, readdirSync(directory)[0]!), JSON.stringify({ origin: f.origin, cookieName: name, cookie: COOKIE, actor: USER.actor, user: USER }), { mode: 0o600 }); }
     else {
       const password = join(f.root, 'password'); writeFileSync(password, 'synthetic\n', { mode: 0o600 });
       const logged = await cli(['login', '--login', 'alice', '--password-file', password, '--json'], f, {}, null); assert.equal(logged.code, 0, logged.stderr);
@@ -264,15 +269,11 @@ test('login refuses no session cookie, two, and a __Host-chronicle cookie withou
       [[`${prefixed}; ${secure}`, `${plain}; ${SESSION_ATTRIBUTES}`], 'Login did not return exactly one independent session cookie.'],
       [[`${plain}; ${SESSION_ATTRIBUTES}`, `${prefixed}; ${secure}`], 'Login did not return exactly one independent session cookie.'],
       [[`${prefixed}; ${secure}`, `${prefixed}; ${secure}`], 'Login did not return exactly one independent session cookie.'],
-      [[`${prefixed}; ${SESSION_ATTRIBUTES}`], 'Unsafe or malformed independent session cookie.'],
-      [[`${prefixed}; Max-Age=34560000; SameSite=Strict; HttpOnly; Secure`], 'Unsafe or malformed independent session cookie.'],
-      [[`${prefixed}; Max-Age=34560000; Path=/api; SameSite=Strict; HttpOnly; Secure`], 'Unsafe or malformed independent session cookie.'],
-      [[`${prefixed}; ${secure}; Domain=127.0.0.1`], 'Unsafe or malformed independent session cookie.'],
+      // A browser accepts a __Host- cookie only from a secure origin: from this loopback HTTP origin it is refused.
+      [[`${prefixed}; ${secure}`], 'Unsafe or malformed independent session cookie.'],
       // Attributes are read as name and value split at the first '=', both trimmed, names without regard to case (RFC 6265 §5.2).
       [[`${plain}; ${SESSION_ATTRIBUTES}; Domain =example.test`], 'Unsafe or malformed independent session cookie.'],
       [[`${plain}; ${SESSION_ATTRIBUTES}; domain= example.test`], 'Unsafe or malformed independent session cookie.'],
-      [[`${prefixed}; ${secure}; Domain =example.test`], 'Unsafe or malformed independent session cookie.'],
-      [[`${prefixed}; ${secure}; Path =/x`], 'Unsafe or malformed independent session cookie.'],
     ] as [string[], string][]).entries()) {
       cookies = given; const result = await cli(['login', '--login', 'alice', '--password-file', password], f, {}, null);
       assert.equal(result.code, 6, `refusal ${index}`); assert.equal(result.stderr, `chronicle: protocol-error: ${message}\n`, `refusal ${index}`); assert.equal(existsSync(join(f.root, 'state')) && readdirSync(join(f.root, 'state')).some(entry => entry.endsWith('.json')), false);
@@ -282,19 +283,47 @@ test('login refuses no session cookie, two, and a __Host-chronicle cookie withou
       writeFileSync(file, JSON.stringify({ origin: f.origin, cookieName, cookie: COOKIE, actor: USER.actor, user: USER }), { mode: 0o600 });
       const result = await cli(['settings', '--json'], f, {}, null); assert.equal(result.code, 3); assert.equal(result.stderr, 'chronicle: credentials: No valid private session for this exact origin. Run chronicle login.\n');
     }
-    assert.equal(f.requests.length, 12);
+    assert.equal(f.requests.length, 7);
   } finally { await f.close(); }
 });
-// Specified (fix 3): white space around an attribute's '=' does not hide or change it: a browser trims attribute names and
-// values (RFC 6265 §5.2), so `Path = /` is the root path and a __Host- cookie with it alone is accepted.
-test('login accepts a __Host-chronicle cookie whose only Path is written with white space around its "="', async () => {
-  const f = await fixture((_q, r) => reply(r, 200, { user: USER }, { 'Set-Cookie': `__Host-chronicle=${COOKIE}; Max-Age=34560000; Path = /; SameSite = Strict; HttpOnly; Secure` }), null);
-  try {
-    const password = join(f.root, 'password'); writeFileSync(password, 'synthetic\n', { mode: 0o600 });
-    const logged = await cli(['login', '--login', 'alice', '--password-file', password, '--json'], f, {}, null); assert.equal(logged.code, 0, logged.stderr);
-    const directory = join(f.root, 'state'); const stored = parseJson(readFileSync(join(directory, readdirSync(directory)[0]!), 'utf8')); assert.ok(isObject(stored));
-    assert.equal(stored['cookieName'], '__Host-chronicle');
-  } finally { await f.close(); }
+/** `login` in this process for `origin`, the sign-in answered with `setCookies` and no network: the session it stored, or the
+  * error it threw. */
+async function loginAt(origin: string, setCookies: readonly string[]): Promise<Session | CliError> {
+  class AnsweredHttp extends Http {
+    override async request(): Promise<HttpReply> { const headers = new Headers(); for (const value of setCookies) headers.append('Set-Cookie', value); return { data: { user: USER }, headers }; }
+  }
+  const root = mkdtempSync(join(tmpdir(), 'chronicle-cli-login-')); const store = new SessionStore({ CHRONICLE_STATE_DIR: join(root, 'state') }, origin);
+  try { await login(new AnsweredHttp(origin, new Deadline(10000)), store, 'alice', 'synthetic'); return store.load(); }
+  catch (error) { if (error instanceof CliError) return error; throw error; }
+  finally { rmSync(root, { recursive: true }); }
+}
+const UNSAFE_COOKIE = 'protocol-error: Unsafe or malformed independent session cookie.';
+const outcome = (result: Session | CliError): string => result instanceof CliError ? `${result.code}: ${result.message}` : `stored ${result.cookieName}`;
+// Specified (fix 3): a browser accepts a __Host- cookie only from a secure origin, so login takes __Host-chronicle only from an
+// https: origin, whatever the host.
+test('login takes a __Host-chronicle cookie from an https: origin only, not from a loopback or another http: origin', async () => {
+  const cookie = [`__Host-chronicle=${COOKIE}; ${SESSION_ATTRIBUTES}; Secure`];
+  assert.deepEqual(await Promise.all(['http://127.0.0.1:8448', 'http://chronicle.invalid:8448', 'https://chronicle.invalid'].map(async origin => outcome(await loginAt(origin, cookie)))),
+    [UNSAFE_COOKIE, UNSAFE_COOKIE, 'stored __Host-chronicle']);
+});
+// Specified (fix 3): on an https: origin, a __Host-chronicle cookie needs Secure, at least one Path, every Path '/' and no
+// Domain. Attributes are read as a browser reads them (RFC 6265 §5.2): split at the first '=', name and value trimmed of space
+// and horizontal tab only, so `Path = /` is the root path and a trailing no-break space makes another path.
+test('on an https: origin login refuses a __Host-chronicle cookie without Secure or Path, with another Path or a Domain, and reads white space as a browser does', async () => {
+  const prefixed = `__Host-chronicle=${COOKIE}`; const secure = `${SESSION_ATTRIBUTES}; Secure`;
+  const cases: [string, string][] = [
+    [`${prefixed}; ${SESSION_ATTRIBUTES}`, UNSAFE_COOKIE],
+    [`${prefixed}; Max-Age=34560000; SameSite=Strict; HttpOnly; Secure`, UNSAFE_COOKIE],
+    [`${prefixed}; Max-Age=34560000; Path=/api; SameSite=Strict; HttpOnly; Secure`, UNSAFE_COOKIE],
+    [`${prefixed}; ${secure}; Domain=chronicle.invalid`, UNSAFE_COOKIE],
+    [`${prefixed}; ${secure}; Domain =chronicle.invalid`, UNSAFE_COOKIE],
+    [`${prefixed}; ${secure}; Path =/x`, UNSAFE_COOKIE],
+    [`${prefixed}; Max-Age=34560000; Path=/\u00a0; SameSite=Strict; HttpOnly; Secure`, UNSAFE_COOKIE],
+    [`${prefixed}; Max-Age=34560000; Path = /; SameSite = Strict; HttpOnly; Secure`, 'stored __Host-chronicle'],
+    [`${prefixed}; Max-Age=34560000; Path=\t/\t; SameSite=Strict; HttpOnly; Secure`, 'stored __Host-chronicle'],
+  ];
+  const seen: string[] = []; for (const [given] of cases) seen.push(outcome(await loginAt('https://chronicle.invalid', [given])));
+  assert.deepEqual(seen.map((result, index) => `${index} ${result}`), cases.map(([, expected], index) => `${index} ${expected}`));
 });
 // Regression: shown server failure text masks every secret the request carried, including a login password in its body.
 test('a login failure echoing the submitted password shows the server text with the password masked', async () => {

@@ -607,7 +607,7 @@ final class AccountHttpCharacterisationTest extends munit.FunSuite {
     } yield () }.unsafeRunSync()
   }
 
-  test("fix 3, secure mode: a cookie named chronicle_session authenticates nothing, on an account route, a raw read, the refresh, the WebSocket and beside a bearer") {
+  test("fix 3, secure mode: a cookie named chronicle_session authenticates nothing, on an account route, a raw read, the refresh, the WebSocket and beside a bearer, valid or not") {
     fixture(Settings(accounts=false,approval=false,secure=true)).use { f => for {
       a <- f.login("a","synthetic")
       valid="__Host-chronicle="+a.secret
@@ -622,6 +622,19 @@ final class AccountHttpCharacterisationTest extends munit.FunSuite {
       mcp=(cookie: String) => f.send(Method.POST,"/mcp","{}",List("Origin"->f.config.allowedOrigin,"Content-Type"->"application/json","Authorization"->"Bearer synthetic","Cookie"->cookie))
       bearerPlain <- mcp(plain)
       bearerValid <- mcp(valid)
+      issued <- f.post("/tokens",Some(a.cookie),Some("a"),"""{"name":"fix3-bearer","scopes":["Read"]}""")
+      token <- IO(Wire.parse(issued.body).hcursor.get[String]("secret").fold(_ => fail("the issue answered no secret"),identity))
+      whoami=(cookie: Option[String]) => f.send(Method.POST,"/mcp","""{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"whoami","arguments":{}}}""",
+        List("Origin"->f.config.allowedOrigin,"Content-Type"->"application/json","Accept"->"application/json, text/event-stream","Authorization"->s"Bearer $token")++cookie.map("Cookie"->_))
+      tokenAlone <- whoami(None)
+      tokenPlain <- whoami(Some(plain))
+      tokenValid <- whoami(Some(valid))
+      _ <- IO {
+        // A valid token beside chronicle_session is served as the token alone is; beside __Host-chronicle it is a mix: 403.
+        assertEquals(List("valid token"->tokenAlone.status.toString,"valid token beside it"->tokenPlain.status.toString,"valid token beside __Host-chronicle"->tokenValid.status.toString),
+          List("valid token"->"200","valid token beside it"->"200","valid token beside __Host-chronicle"->"403"))
+        assert(tokenPlain.body==tokenAlone.body,"a valid token beside chronicle_session: not the token's own answer")
+      }
       _ <- IO {
         // A raw read of a session that does not exist: 404 once authenticated. A bearer beside a session cookie: 403.
         assertEquals(List("account read"->read.status.toString,"raw read"->rawPlain.status.toString,"raw read, __Host-chronicle"->rawValid.status.toString,
