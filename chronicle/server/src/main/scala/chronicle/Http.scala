@@ -10,7 +10,8 @@ import org.http4s.server.websocket.WebSocketBuilder2
 import org.http4s.websocket.WebSocketFrame
 import org.typelevel.ci.CIString
 import java.util.UUID
-import ponygirls.auth.{AccountJson,AccountFailure,PersistentCookie,AccountCredential,AccountEvent,AccountEventKind,AccountRejection,AccountReply,AccountRequest,AccountSession,ClientAddress,CookieEffect,CredentialEndpoint,DeclarativeLogin,IndexingAccountEndpoint,ImperativeAccountApi,ImperativePolicy,SignedIn}
+import ponygirls.auth.{AccountJson,AccountFailure,PersistentCookie,AccountCredential,AccountEvent,AccountEventKind,AccountRejection,AccountReply,AccountRequest,AccountSession,ClientAddress,CredentialEndpoint,DeclarativeLogin,IndexingAccountEndpoint,ImperativeAccountApi,ImperativePolicy,SignedIn}
+import ponygirls.auth.http4s.AccountReplies
 import java.nio.file.{Files,Path}
 import scala.concurrent.duration.*
 
@@ -82,14 +83,10 @@ final class Http(config: Config,auth: Auth,app: Application,archive: SessionArch
     val fields=event.fields.map { case (name,value) => s"$name=$value" }.mkString(" ")
     logger.info(s"account security ${fields -> "fields" -> null}")
   }
-  private def accountReply(reply: AccountReply): Response[IO] = {
-    val response=json(Status.fromInt(reply.status).fold(throw _,identity),reply.body)
-    val delayed=reply.retryAfterSeconds.fold(response)(retryAfter(response,_))
-    reply.cookie match {
-      case CookieEffect.Set(secret) => delayed.addCookie(sessionCookie(secret,PersistentCookie.maxAgeSeconds))
-      case CookieEffect.Keep => delayed
-    }
-  }
+  /** The `Set-Cookie` header that `addCookie` writes for the session cookie: the cookie's rendering. Chronicle keeps nothing
+    * open for a session, so a replaced session ends nothing here. Uncancelable: a reply's events are logged all or none. */
+  private def accountReply(reply: AccountReply): IO[Response[IO]] = IO.uncancelable(_ => IO.defer(AccountReplies.write(reply,json,event => IO(audit(event)),
+    secret => Header.Raw(CIString("Set-Cookie"),sessionCookie(secret,PersistentCookie.maxAgeSeconds).renderString),IO.unit)))
   // The existing password login, for the configured logins the shared dispatcher hands back.
   private val declarativeLogin: DeclarativeLogin = new DeclarativeLogin {
     def login(login: String,password: String,previous: Option[String]): IO[SignedIn] = IO.blocking {
@@ -113,7 +110,7 @@ final class Http(config: Config,auth: Auth,app: Application,archive: SessionArch
         IO.blocking(auth.accountSession(cookie(r))).flatMap { session =>
           dispatch(AccountRequest(r.method.name,r.uri.path.renderString.stripPrefix(Http.accountPrefix),body,accountActors(r),session,presentedSession(r),clientAddress(r)))
         }
-      }.flatMap(reply => IO(reply.events.foreach(audit)).as(accountReply(reply)))
+      }.flatMap(accountReply)
     }
     // Every 503 of these endpoints carries Retry-After, also one raised outside the dispatcher (the session lookup).
     answered.map(response => if(response.status==Status.ServiceUnavailable && response.headers.get(CIString("Retry-After")).isEmpty) retryAfter(response,ImperativeAccountApi.UnavailableRetryAfterSeconds) else response)
