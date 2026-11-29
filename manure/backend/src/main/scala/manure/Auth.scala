@@ -184,9 +184,12 @@ final class Accounts(metadata: Metadata,auth: Auth):
   /** The declared password sign-in of an admitted attempt, which it uses first. */
   def login(attempt: LoginAttempt,login: String,password: String,previous: Option[String]): IO[(AccountUser,AccountSession)] =
     IO(attempt.use()) *> signIn(login,password,previous)
-  /** The declared path of `ImperativeAccountApi.login(attempt, …)`, which uses `attempt` before it calls this; asking for
-    * the admission keeps the declared verification out of reach of a caller that holds none. */
-  def declarative(attempt: LoginAttempt): DeclarativeLogin = (login,password,previous) => signIn(login,password,previous).map((user,session) => SignedIn(user,session))
+  /** `POST /login` while the master switch is on: `api.login`, which uses `attempt` first, with the declared path as its
+    * fallback. That fallback is handed to nobody else. */
+  def imperativeLogin(attempt: LoginAttempt,api: ImperativeAccountApi,settings: ImperativeSettings,declared: DeclaredDirectory,
+    transactions: ImperativeTransactions,request: AccountRequest): IO[AccountReply] =
+    api.login(attempt,settings,declared,transactions,declarativeLogin,request)
+  private val declarativeLogin: DeclarativeLogin = (login,password,previous) => signIn(login,password,previous).map((user,session) => SignedIn(user,session))
   private def signIn(login: String,password: String,previous: Option[String]): IO[(AccountUser,AccountSession)] = metadata.transaction { tx =>
     val users = auth.current(tx.accounts)
     val result = tx.accounts.loginReplacing(users,login,password,previous)
@@ -260,7 +263,7 @@ final class AccountPlane(metadata: Metadata,auth: Auth,accounts: Accounts,gate: 
   /** `POST /login` while the master switch is on: declared logins take the declared path, others the imperative core, both
     * in the credential gate; the dispatcher uses `attempt` first. */
   def login(attempt: LoginAttempt,settings: ImperativeSettings,request: AccountRequest): IO[AccountReply] =
-    IO.blocking(auth.declared).flatMap(declared => api.login(attempt,settings,declared,transactions(declared),accounts.declarative(attempt),request))
+    IO.blocking(auth.declared).flatMap(declared => accounts.imperativeLogin(attempt,api,settings,declared,transactions(declared),request))
   /** `POST /login` with accounts from the configuration only: the declared sign-in in the credential gate; `None` when the
     * gate refused it, and nothing was verified. */
   def declaredLogin(attempt: LoginAttempt,login: String,password: String,previous: Option[String]): IO[Option[(AccountUser,AccountSession)]] =
