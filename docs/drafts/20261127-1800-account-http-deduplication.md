@@ -1,6 +1,6 @@
 # Account HTTP code: one shared implementation for Haystack, Manure and Chronicle
 
-Status: stages 1 to 5 on `main` (stage 4, shrunk by the owner (Q235), landed on 28 November 2026 as `37e9bd0e` after a review of seven findings; stage 5, judged the same way, landed as `ed1f583a`); fix 2 (Haystack's strict digest reader) committed on its branch `fix/haystack-strict-digest-reader`, not yet reviewed; fixes 1 and 3 follow. This file records the work for a reader
+Status: stages 1 to 5 on `main` (stage 4, shrunk by the owner (Q235), landed on 28 November 2026 as `37e9bd0e` after a review of seven findings; stage 5, judged the same way, landed as `ed1f583a`); fix 2 (Haystack's strict digest reader) on its branch `fix/haystack-strict-digest-reader`, reviewed (two points, four advisories, all taken in tests and documents), to land next; fixes 1 and 3 follow. This file records the work for a reader
 who has not seen the plan it condenses (`account-glue-dedup.md`, a survey kept outside the repository).
 
 ## What the work is and why
@@ -673,19 +673,38 @@ or user stayed authorised). A FIFO with a writer was read like a file and its di
 path fails the config stage at once with the line of an unreadable credential file" (`check-config`, `migrate` and
 `serve` through `Main.run`) and `AccountHttpTest` "a reload that finds a token's digest file missing, or a FIFO there,
 fails closed at once ..." (`AccountService.reloaded` and the published reference, as `Main`'s reload does). Each runs the
-load through `Fifo.probe` (`haystack/server/src/test/scala/haystack/auth/Fifo.scala`, Blabber's helper): a writer waits
-at the FIFO's other end, so a load that opens the FIFO is released instead of blocking, and the case fails at that event
-("... opened the FIFO at a digest path: without a writer ... does not return") rather than by a timer; a load that does
-not open it is followed by an open of the reading end that releases the writer. No real time is waited for and no thread
-stays blocked. Before the FIFO, both cases pin what Haystack does today with a missing digest file: start-up prints
-`haystack failure stage=config code=config error=Fault message="unreadable credential file"` and exits 1; a reload
-yields `Fault("config","unreadable credential file")`, which is published, so every request answers 503 `unavailable`
-(the old configuration is not kept) until a later reload succeeds; no log line is written at the reload.
+load through `Fifo.probe` (`haystack/server/src/test/scala/haystack/auth/Fifo.scala`). As reviewed, the helper (first a
+copy of Blabber's) holds the FIFO open for reading and writing (on Linux such an open never blocks), so a load that opens
+it never blocks in its open, and learns of every open from the kernel: an inotify `IN_OPEN` watch through the JDK's
+foreign-function interface (the JDK prints its restricted-method warning once in the test JVM). The FIFO's first open decides at once ("it opened the FIFO; without a writer ... does not
+return"); a load that ends first is decided by the opens queued before a marker file's open that follows its end, so a
+load that opens and closes at once is not missed. On every way out both participants are released without a blocking
+call (the hold closed, the FIFO opened for reading and writing and closed, the marker opened) and joined within a hard
+bound of 8 s, which fires only when something is wrong; a load that still has not ended is reported. Shown in a run not
+kept in the suite (AGENTS.md: no tests of test tooling): a load that opens and closes at once, "it opened the FIFO" in
+0.4 s; one that never opens and returns, its value in 9 ms; the old reader, "it opened the FIFO" in 6 ms; one that never
+opens or returns, "neither ended nor opened the FIFO within 8 seconds" in 16 s, cancelled; each with no thread left in a
+FIFO open or the watcher and the marker removed. An uncancelable load stuck elsewhere is reported after 24 s as "its
+thread remains"; nothing in a process can end it. The reproductions fail on `8d04240c^`'s production code with "it
+opened the FIFO" and pass on the fix. Failure texts carry fixed messages and no captured output or digest. Before the
+FIFO, both cases pin what Haystack does today with a missing digest file: start-up prints `haystack failure stage=config
+code=config error=Fault message="unreadable credential file"` and exits 1; a reload yields
+`Fault("config","unreadable credential file")`, which is published, so requests that need the credentials answer 503
+`unavailable` (the old configuration is not kept) until a later reload succeeds; `GET /api/v1/health` and
+`GET /api/versions` keep answering 200 and do not show it (pinned); no log line is written at the reload.
 
 **The fix.** Haystack names `DigestReader.Bounded` (`BoundedSecretFile`) in `Auth.load` and `Tokens.readDigest`. A
 FIFO is now refused without being opened, with the refusal of an unreadable file, on the same paths as above.
 `DigestReader.Stream` had no other user and is removed with its shared case; `ExactCredentialFile` stays (Haystack's
 `Tokens.readToken`).
+
+**The guarantee, as it is.** `BoundedSecretFile` resolves the path (`toRealPath`), checks that the result is a regular
+file, then opens that leaf without following links. A FIFO or device that is there when it looks is refused without
+being opened. A leaf replaced by a FIFO or device between the check and the open, or an ancestor directory replaced so
+that the same name leads to one, is outside the guarantee and can still block a start-up or a reload: the directories on
+the path must be writable by the operator only, the assumption the reader's own comment states
+(`shared/service-runtime/.../JdbcConfig.scala`, `BoundedSecretFile`). The read is bounded (66 bytes read, more than 65
+refused); it is not an atomic snapshot of a file that is being written.
 
 **The two readers, by input** (observed by running both readers on `main`'s code; M malformed, U unreadable credential
 file):
@@ -701,20 +720,26 @@ file):
 | `/dev/null`, `/dev/zero` (character devices) | M after reading | U, not opened |
 | directory; socket; dangling link; missing; mode 000 | U | U |
 | link to a regular file; relative path (against the working directory) | loads | loads |
+| regular file reachable only through a descriptor path without a resolvable name (`/proc/self/fd/N` of a deleted file; read, not run) | loads | U: name a regular file |
 
 **What an operator could notice.** Only a non-regular file that yielded a valid digest loaded before and is refused now
-(a FIFO or other pipe fed by a writer, a device). Nothing documented or provisioned produces one: the Home Manager
+(a FIFO or other pipe fed by a writer, a device), and a regular file reachable only through a descriptor path without a
+resolvable name. Nothing documented or provisioned produces one: the Home Manager
 helper (`nix/hm/agentic-services-credentials.py`) publishes each `*.sha256` as a regular file of 64 hex digits and one LF
 (temporary file, then a hard link) and refuses an existing special file; `haystack/docs/operations.md` writes
 `sha256sum ... | cut ... > agent.sha` (64 hex and LF); the example configuration names `$CREDENTIALS_DIRECTORY/...`,
 regular files under systemd. Refused files keep failing closed, but some now report `unreadable credential file` where
 they reported `malformed credential file` (the rows marked U above that were M). The helper accepts an existing digest
-file with CRLF; both readers refuse it, unchanged.
+file with CRLF; both readers refuse it, unchanged. Publishing a digest is two steps, now in Haystack's README and
+`haystack/docs/operations.md`: write the complete digest to a temporary file in the same directory, then rename it over
+the live path; a redirect onto the live path truncates it first, and a reload in that moment refuses everybody.
 
 **Verification (inner loop).** Haystack JVM: 43 suites, 769 cases (before 766: the two reproductions and `TokensTest`'s case for the other
 kinds). Shared: `serviceAuth` 29 suites, 288 cases (before 289: `DigestReader.Stream`'s case removed); all six modules 56
 suites, 501 cases. `manureServer`, `blabberServer`, `chronicleServer` `Test/compile`. PostgreSQL cases executed, no skip.
-Not run: `scripts/verify`, native, browser, VM.
+Not run: `scripts/verify`, native, browser, VM. After the review (tests and documents only, no production source
+changed): Haystack JVM 43 suites, 769 cases (the same cases, the reload case now also pins health and versions); shared 56 suites,
+501 cases (`serviceAuth` 29 suites, 288 cases). No compile of the other services: no shared source changed.
 
 ## Recorded, not fixed
 
@@ -770,6 +795,17 @@ showed it.
 - `ServiceCallers` repeats the actor pattern of `AccountJson.requireActor` (with typed refusals instead of its
   `AccountFailure` codes); the service's `authenticate` and `identified` repeat the configured, issued and browser
   branching, kept apart so that the account plane's resolution does exactly what it did. Read.
+- A failed configuration reload writes no log line: `Main`'s reload loop publishes the result into its reference and
+  logs nothing (`haystack/server/src/main/scala/haystack/Main.scala:82`), and `AccountService.reloaded` passes a
+  publisher that does nothing (`haystack/server/src/main/scala/haystack/auth/AccountService.scala:45`). An operator
+  learns of a failed reload only from the `503`s. Read.
+- Blabber's tests have the FIFO helper Haystack's was copied from (`blabber/server/src/test/scala/blabber/support/Fifo.scala`,
+  used by `ConfigSuite` and `auth/AuthSuite`), with the two weaknesses Haystack's had before its review: no hard bound
+  on the race, the joins or the cleanup; and a writer whose failure is not observed, with a cleanup that opens the
+  reading end blocking and so relies on that writer still being there (Haystack's copy, which wrote a digest after its
+  open, could hang there when a reader opened and closed at once and the write failed with a broken pipe; Blabber's
+  writes nothing). Its decision also relies on the writer thread recording its open before the load's end is seen, so a
+  load that opens and closes at once can pass. Not changed here. Read.
 - `PostgresServiceCallersSuite` creates the test table `consumer_declared_ids` in the owned database and empties it; it
   does not drop it. Read.
 - A refused bearer-secret password is verified as a fresh random secret: it would verify against a stored hash with

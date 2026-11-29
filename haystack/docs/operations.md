@@ -14,8 +14,12 @@ Generate outside the Nix store (example on a trusted machine):
 ```sh
 node -e "process.stdout.write(require('crypto').randomBytes(32).toString('base64url'))" > agent.token
 chmod 600 agent.token
-sha256sum agent.token | cut -d' ' -f1 > agent.sha   # digest file
+sha256sum agent.token | cut -d' ' -f1 > agent.sha.tmp   # the complete digest, beside the live file
+mv agent.sha.tmp agent.sha                              # publish: rename over the live digest file
 ```
+
+Generating a digest and publishing it are two steps. A redirect straight onto the live digest file truncates it
+first; a reload in that moment refuses every request that needs the credentials until the next reload.
 
 - Agent bearer tokens live as raw-token files per account
   (`clients.<account>.tokenFile`, e.g. agenix `/run/secrets/...`).

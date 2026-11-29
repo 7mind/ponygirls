@@ -269,7 +269,7 @@ class AccountHttpTest extends ContractSuite {
     }yield()}
   }}
 
-  test("a reload that finds a token's digest file missing, or a FIFO there, fails closed at once: requests answer 503 until a reload repairs it") { directory { dir=>
+  test("a reload that finds a token's digest file missing, or a FIFO there, fails closed at once: requests that need the credentials answer 503 until a reload repairs it") { directory { dir=>
     val cfg=config(dir);val alice=Path.of(cfg.users.head.tokens.head.hashFile);val digest=java.nio.file.Files.readString(alice)
     val unreadable=Some(haystack.domain.Fault("config","unreadable credential file"))
     // Main's reload: the next configuration through `reloaded`, its result published as the reference requests read.
@@ -289,12 +289,16 @@ class AccountHttpTest extends ContractSuite {
         _=assertEquals(open,(Status.Ok,false))
         _<-IO.blocking(java.nio.file.Files.delete(alice))
         fifo<-IO.blocking(Fifo.make(alice))
-        // A reload that opened the FIFO is released by the probe's writer; without one it would not return.
+        // A reload that opened the FIFO is released by the probe; without a writer it would not return.
         probed<-Fifo.probe(fifo)(reload)
-        fromFifo=probed.fold(_=>fail("the reload opened the FIFO at a digest path: without a writer it does not return"),identity)
+        fromFifo=probed.fold(reason=>fail(s"the reload at a FIFO digest path: $reason; without a writer it does not return"),identity)
         _=assertEquals(fromFifo.left.toOption,unreadable)
         closedAgain<-whoami
         _=assertEquals(closedAgain,(Status.ServiceUnavailable,true))
+        // The public endpoints do not depend on the credentials: they keep answering and do not show the failed reload.
+        (health,_)<-h.send(Method.GET,"/api/v1/health",None,origin=false)
+        (versions,_)<-h.send(Method.GET,"/api/versions",None,origin=false)
+        _=assertEquals((health.status,versions.status),(Status.Ok,Status.Ok))
       }yield()
     }
   }}
