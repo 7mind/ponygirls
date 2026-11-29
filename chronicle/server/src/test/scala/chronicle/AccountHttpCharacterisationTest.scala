@@ -330,6 +330,26 @@ final class AccountHttpCharacterisationTest extends munit.FunSuite {
     }
   }
 
+  // A configured account's sign-in only inserts a session: it does not end the one its request presented (an in-service
+  // account's sign-in does). Behaviour from before fix 1, pinned on both routes in both modes.
+  List(false,true).foreach { accounts =>
+    test(s"a configured account's sign-in with a live cookie leaves that cookie's session valid, on both routes (accounts=$accounts)") {
+      fixture(Settings(accounts=accounts,approval=false,secure=false)).use { f => for {
+        first <- f.login("a","synthetic")
+        account <- f.post("/login",Some(first.cookie),None,"""{"login":"a","password":"synthetic"}""")
+        afterAccount <- f.get("",Some(first.cookie))
+        legacy <- f.send(Method.POST,"/api/login",Wire.encode(LoginRequest.codecJson,LoginRequest("a","synthetic")).noSpaces,f.browser(Some(first.cookie)))
+        afterLegacy <- f.get("",Some(first.cookie))
+        _ <- IO {
+          List(first,account,legacy).foreach(reply => assert(reply.status==200 && reply.setCookies.size==1,"a sign-in that sets one cookie"))
+          assert(account.secret!=first.secret && legacy.secret!=first.secret,"each sign-in sets a session of its own")
+          assert(readUser(afterAccount)=="200 a","the earlier cookie no longer authenticates after the account sign-in")
+          assert(readUser(afterLegacy)=="200 a","the earlier cookie no longer authenticates after the legacy sign-in")
+        }
+      } yield () }.unsafeRunSync()
+    }
+  }
+
   test("Retry-After on the dispatcher's 429 and 503 and on a 503 raised outside the dispatcher, with its log line") {
     fixture(Settings(accounts=true,approval=false,secure=false)).use { f =>
       val unavailable=failureBody("unavailable")

@@ -41,12 +41,14 @@ final class LoginAttemptsHttpTest extends munit.FunSuite {
   }
   /** A JDBC driver in front of PostgreSQL's for the account database of `Auth`: it records each transaction's start and
     * each statement prepared; while `fault` is armed, preparing a statement that starts with its text fails with its
-    * SQLSTATE before anything reaches the database. */
+    * SQLSTATE before anything reaches the database; while `failAfterSessionCommit` is set, the commit of a transaction that
+    * inserted a session fails after PostgreSQL committed it. */
   private final class Recorder extends Driver {
     private val prefix="jdbc:chronicle-login-attempts:"
     private val connections=new AtomicInteger()
     val events=new ConcurrentLinkedQueue[Recorded]()
     @volatile var fault: Option[(String,String)]=None
+    @volatile var failAfterSessionCommit: Boolean=false
     def url(original: String): String=prefix+original
     def recorded: Vector[Recorded]=events.asScala.toVector
     def acceptsURL(url: String): Boolean=url.startsWith(prefix)
@@ -55,15 +57,22 @@ final class LoginAttemptsHttpTest extends munit.FunSuite {
         val delegate=DriverManager.getConnection(url.stripPrefix(prefix),properties)
         connections.incrementAndGet()
         Proxy.newProxyInstance(getClass.getClassLoader,Array(classOf[Connection]),new InvocationHandler {
+          // Whether the current transaction inserted a session.
+          private var session=false
           def invoke(proxy: AnyRef,method: JavaMethod,args: Array[AnyRef]): AnyRef = {
             val arguments=if(args==null) Array.empty[AnyRef] else args
             if(method.getName=="prepareStatement") {
               val sql=arguments(0).asInstanceOf[String]
               events.add(Recorded.Prepared(sql))
               fault.filter((start,_) => sql.startsWith(start)).foreach((_,state) => throw new SQLException("synthetic fault",state))
+              if(sql.startsWith("INSERT INTO ch_sessions")) session=true
             }
             val result=try method.invoke(delegate,arguments*) catch { case e: InvocationTargetException => throw e.getCause }
-            if(method.getName=="setAutoCommit" && arguments(0)==java.lang.Boolean.FALSE) events.add(Recorded.Began)
+            if(method.getName=="setAutoCommit" && arguments(0)==java.lang.Boolean.FALSE) { events.add(Recorded.Began); session=false }
+            if(method.getName=="commit" && arguments.isEmpty && session) {
+              session=false
+              if(failAfterSessionCommit) throw new SQLException("synthetic fault after the commit","XX000")
+            }
             result
           }
         }).asInstanceOf[Connection]
@@ -94,7 +103,7 @@ final class LoginAttemptsHttpTest extends munit.FunSuite {
   private final case class Reply(status: Int,body: String,retryAfter: Option[String],cookie: Boolean)
   private final case class Settings(accounts: Boolean,approval: Boolean)
 
-  private final class Fixture(val config: Config,val plane: AccountPlane,val recorder: Recorder,val clock: TestClock,app: HttpApp[IO],val auth: Auth) {
+  private final class Fixture(val config: Config,val plane: AccountPlane,val recorder: Recorder,val clock: TestClock,app: HttpApp[IO],val auth: Auth,val database: Database) {
     private val authority=java.net.URI.create(config.allowedOrigin).getRawAuthority
     private val local=SocketAddress(IpAddress.fromString("127.0.0.1").get,Port.fromInt(config.listenPort).get)
     def request(path: String,client: String,body: fs2.Stream[IO,Byte],cookie: Option[String]): Request[IO] =
@@ -176,7 +185,7 @@ final class LoginAttemptsHttpTest extends munit.FunSuite {
     _ <- if(settings.accounts) Resource.make(IO.blocking(clearImperative(services.database)))(_ => IO.blocking(clearImperative(services.database))) else Resource.unit[IO]
     plane <- services.http.accountPlane
     ws <- Resource.eval(WebSocketBuilder2[IO])
-  } yield new Fixture(config,plane,recorder,clock,services.http.routes(ws,plane).orNotFound,new Auth(recorded,config,new JobBudget(JobLimits.production,clock),clock))
+  } yield new Fixture(config,plane,recorder,clock,services.http.routes(ws,plane).orNotFound,new Auth(recorded,config,new JobBudget(JobLimits.production,clock),clock),services.database)
 
   // ---- expectations ----
   private def rateLimitedBody(route: Route): String = route match {
@@ -290,6 +299,14 @@ final class LoginAttemptsHttpTest extends munit.FunSuite {
     }}.unsafeRunSync()
   }
 
+  /** What compiling a call of the dispatcher's configured fallback from outside `Auth` reports (empty: it compiles). */
+  private def configuredFallbackCall(auth: Auth,attempt: ponygirls.auth.LoginAttempt): String =
+    compileErrors("auth.configuredAccountLogin(attempt,\"a\",\"synthetic\")")
+  test("the dispatcher's configured fallback is no public verifier: a call of it from outside Auth does not compile") {
+    val errors=configuredFallbackCall(null,null)
+    assert(errors.contains("configuredAccountLogin"),"Auth.configuredAccountLogin compiles from outside Auth")
+  }
+
   // ---- the gate ----
   paths.foreach { path =>
     test(s"$path: a sign-in reads its body before it waits in the account plane's gate; with eighteen admitted the next is 503 with Retry-After, verifies nothing and keeps its slot") {
@@ -346,6 +363,58 @@ final class LoginAttemptsHttpTest extends munit.FunSuite {
   }
 
   // ---- what is counted ----
+  /** The sessions of `owner` in the database. */
+  private def sessions(f: Fixture,owner: String): Int = f.database.transaction(c => Sql.one(c,"SELECT count(*) FROM ch_sessions WHERE owner=?",owner)(_.getInt(1)).get)
+  List(Route.Account,Route.Legacy).foreach { route =>
+    val path=SignInPath(route,accounts=true)
+    test(s"$path: an in-service account's sign-in gives its slot back; one whose transaction fails after its session was committed keeps it") {
+      fixture(Settings(accounts=true,approval=false),now()).use { f =>
+        val name=username()
+        for {
+          _ <- f.signup("192.0.2.120",name,requireTotp=false).map(reply => assertEquals(reply.status,200,"the sign-up"))
+          success <- f.signIn(route,"192.0.2.121",name,imperativePassword)
+          _ <- f.fill(route,"192.0.2.121",AttemptLimiterWindow-1)
+          tenth <- f.malformed(route,"192.0.2.121")
+          eleventh <- f.malformed(route,"192.0.2.121")
+          _ <- IO {
+            signedIn(success,"an in-service account's sign-in")
+            assertEquals(tenth.status,400,"the tenth counted attempt after the sign-in is admitted")
+            limited(route,eleventh,windowSeconds,"the eleventh counted attempt")
+          }
+          before <- IO.blocking(sessions(f,name))
+          failed <- Resource.make(IO { f.recorder.failAfterSessionCommit=true })(_ => IO { f.recorder.failAfterSessionCommit=false })
+            .use(_ => f.signIn(route,"192.0.2.122",name,imperativePassword))
+          after <- IO.blocking(sessions(f,name))
+          _ <- IO {
+            route match {
+              case Route.Account => assertEquals((failed.status,failed.retryAfter),(503,Some("5")),"a sign-in whose transaction failed after the commit")
+              case Route.Legacy => assertEquals(failed.status,500,"a sign-in whose transaction failed after the commit")
+            }
+            assert(!failed.cookie,"a sign-in whose transaction failed after the commit set a cookie")
+            assertEquals(after,before+1,"the failed sign-in's session was committed")
+          }
+          _ <- kept(f,route,"192.0.2.122","a sign-in whose transaction failed after its session was committed")
+        } yield ()
+      }.unsafeRunSync()
+    }
+  }
+
+  List(false,true).foreach { accounts =>
+    val path=SignInPath(Route.Legacy,accounts)
+    test(s"$path: a verification whose database is unavailable answers 503 with Retry-After and keeps its slot") {
+      fixture(Settings(accounts,approval=false),now()).use { f => for {
+        refused <- f.faulted("SELECT id,credential FROM ch_users","08006")(f.signIn(Route.Legacy,"192.0.2.130","a","synthetic"))
+        _ <- IO {
+          assertEquals(refused.status,503,"the status")
+          assertEquals(refused.body,"""{"code":"unavailable","message":"database unavailable"}""","the body")
+          assertEquals(refused.retryAfter,Some("5"),"Retry-After")
+          assert(!refused.cookie,"a cookie was set")
+        }
+        _ <- kept(f,Route.Legacy,"192.0.2.130","a verification whose database is unavailable")
+      } yield () }.unsafeRunSync()
+    }
+  }
+
   paths.foreach { path =>
     test(s"$path: an attempt that ends signed in gives its slot back; a malformed body, a body that is not JSON, a wrong password, an error and a cancellation keep theirs") {
       fixture(Settings(path.accounts,approval=false),now()).use { f =>
