@@ -1,15 +1,17 @@
 /**
- * Part C, the native password sign-in, a measurement (U19's table; design section 14, item 25): the time of a password
- * sign-in on the packaged executable as built (`-march=compatibility`) and on a build with another CPU baseline, both
+ * Part C, the native password sign-in, a measurement (U19's table; design section 14, item 25, decision Q242): the time
+ * of a password sign-in on the packaged executable as built (the packaging's default CPU target, `-march=x86-64-v3
+ * -H:CPUFeatures=SHA`) and on a build for the oldest baseline (`-march=compatibility`, the target before Q242), both
  * reported; it passes when both are measured.
  *
- * The other build (`environment.nix`) is the packaged executable's native artifact built from the same sources with only
- * `-march=compatibility` replaced by a named baseline, `-march=x86-64-v3` (the same artifact wherever it is built). The
- * journal records this machine's CPU model and the baseline's features (from the toolchain's `native-image
- * -march=list`), and the scenario fails unless this machine's CPU has each of them. Each build runs as the rendered `…-blabber` unit (same
- * configuration, database and port; for the other build only `serve`'s executable differs), started with the units'
- * commands. The builds alternate, two rounds each (packaged, other, packaged, other), so that a drift of the machine's
- * load falls on both; after each start one sign-in is not counted (the first after a start), then `SIGN_INS` are timed.
+ * The other build (`environment.nix`) is the packaged executable's native artifact built through the packaging's
+ * cpuTarget parameter for the oldest baseline: the two derivations differ in that parameter only. The journal records
+ * this machine's CPU model and each build's features (its baseline's, from the toolchain's `native-image -march=list`,
+ * and the ones added to it), and the scenario fails unless this machine's CPU has each of them. Each build runs as the
+ * rendered `…-blabber` unit (same configuration, database and port; for the other build only `serve`'s executable
+ * differs), started with the units' commands. The builds alternate, two rounds each (packaged, other, packaged, other),
+ * so that a drift of the machine's load falls on both; after each start one sign-in is not counted (the first after a
+ * start), then `SIGN_INS` are timed.
  *
  * A sign-in is the account plane's `POST /api/account/v1/login` through the proxy with a declared account's password
  * (alice and bob alternately; their PBKDF2-SHA256 hashes have 600,000 rounds, `lib/environment.ts`), one at a time,
@@ -22,7 +24,7 @@ import assert from "node:assert/strict";
 import { readFileSync, realpathSync } from "node:fs";
 import { words, type ServerUnit } from "../lib/environment.ts";
 import type { Journal } from "../lib/journal.ts";
-import type { Scenario, World } from "../lib/world.ts";
+import type { NativeBuild, Scenario, World } from "../lib/world.ts";
 
 /** Timed sign-ins per round. */
 const SIGN_INS = 10;
@@ -45,7 +47,16 @@ function featuresOf(list: string, baseline: string): string[] {
 }
 
 /** The name of a feature of GraalVM's list among the flags of `/proc/cpuinfo` (where the two differ). */
-const CPUINFO_FLAG: Readonly<Record<string, string>> = { SSE3: "pni", LZCNT: "abm", CLMUL: "pclmulqdq" };
+const CPUINFO_FLAG: Readonly<Record<string, string>> = { SSE3: "pni", LZCNT: "abm", CLMUL: "pclmulqdq", SHA: "sha_ni" };
+
+/** A build's features: its baseline's and the ones added to it. */
+function featuresOfBuild(list: string, build: NativeBuild): string[] {
+  return [...new Set([...featuresOf(list, build.march), ...build.features])];
+}
+
+/** A build's CPU target as the toolchain's flags. */
+const flagsOf = (build: NativeBuild): string =>
+  `-march=${build.march}${build.features.length === 0 ? "" : ` -H:CPUFeatures=${build.features.join(",")}`}`;
 
 /** The `q`-quantile of sorted values (linear between neighbours). */
 function quantile(sorted: number[], q: number): number {
@@ -78,14 +89,18 @@ async function run(world: World, journal: Journal): Promise<void> {
   const cpuinfo = readFileSync("/proc/cpuinfo", "utf8");
   const model = /^model name\s*:\s*(.+)$/m.exec(cpuinfo)?.[1] ?? "(no model name)";
   const flags = new Set((/^flags\s*:\s*(.+)$/m.exec(cpuinfo)?.[1] ?? "").split(/\s+/));
-  const features = featuresOf(readFileSync(world.baselines.marchList, "utf8"), world.baselines.measured.march);
-  journal.observation(`this machine's CPU: ${model}; -march=${world.baselines.measured.march}: ${features.join(" + ")}`);
-  const missing = features.filter((feature) => !flags.has(CPUINFO_FLAG[feature] ?? feature.toLowerCase()));
-  assert.deepEqual(missing, [], `this machine's CPU has every feature of -march=${world.baselines.measured.march}`);
-  world.report(`other baseline -march=${world.baselines.measured.march} (${features.length} features, each among this CPU's flags); CPU ${model}`);
+  const list = readFileSync(world.baselines.marchList, "utf8");
+  world.report(`CPU ${model}`);
+  for (const build of [world.baselines.packaged, world.baselines.measured]) {
+    const features = featuresOfBuild(list, build);
+    journal.observation(`this machine's CPU: ${model}; ${flagsOf(build)}: ${features.join(" + ")}`);
+    const missing = features.filter((feature) => !flags.has(CPUINFO_FLAG[feature] ?? feature.toLowerCase()));
+    assert.deepEqual(missing, [], `this machine's CPU has every feature of ${flagsOf(build)}`);
+    world.report(`${flagsOf(build)}: ${features.length} features, each among this CPU's flags: ${features.join(" + ")}`);
+  }
   const builds: Array<{ label: string; unit: ServerUnit; times: number[]; rounds: string[] }> = [
-    { label: `packaged (-march=${world.baselines.packaged.march})`, unit: env.rendered, times: [], rounds: [] },
-    { label: `other baseline (-march=${world.baselines.measured.march})`, unit: env.withExecutable(`the rendered unit with the -march=${world.baselines.measured.march} executable`, `${world.baselines.measured.artifact}/libexec/blabber-server`), times: [], rounds: [] },
+    { label: `packaged (${flagsOf(world.baselines.packaged)})`, unit: env.rendered, times: [], rounds: [] },
+    { label: `oldest baseline (${flagsOf(world.baselines.measured)})`, unit: env.withExecutable(`the rendered unit with the ${flagsOf(world.baselines.measured)} executable`, `${world.baselines.measured.artifact}/libexec/blabber-server`), times: [], rounds: [] },
   ];
   for (let round = 1; round <= ROUNDS; round += 1) {
     for (const build of builds) {
@@ -112,5 +127,5 @@ async function run(world: World, journal: Journal): Promise<void> {
 
 export const measurementScenario: Scenario = {
   name: "password-sign-in-measurement", part: "C", run,
-  criterion: "The native password sign-in (section 14, item 25): the time of a password sign-in is measured on the packaged executable as built (-march=compatibility) and on a build with another CPU baseline, and both numbers are reported; it passes when both are measured.",
+  criterion: "The native password sign-in (section 14, item 25, decision Q242): the time of a password sign-in is measured on the packaged executable as built (the packaging's default CPU target, -march=x86-64-v3 -H:CPUFeatures=SHA) and on a build for the oldest baseline (-march=compatibility), and both numbers are reported; it passes when both are measured.",
 };

@@ -22,9 +22,13 @@ import type { SessionClient } from "../../contract-suite/src/client.ts";
 /** How long a failure's description waits for a page to answer (a page whose main thread is busy never does). */
 const DESCRIBE_BOUND_MS = 5_000;
 
-/** Part C's measurement: the native artifact of the packaged executable and the one built with another CPU baseline
- * (`environment.nix`). */
-export interface Baselines { packaged: { march: string; artifact: string }; measured: { march: string; artifact: string };
+/** A native artifact of the measurement (`environment.nix`) and its CPU target, the packaging's cpuTarget: a named
+ * baseline (`-march`) and the features added to it (`-H:CPUFeatures`). */
+export interface NativeBuild { march: string; features: string[]; artifact: string }
+
+/** Part C's measurement: the native artifact of the packaged executable (the packaging's default CPU target) and the one
+ * built for the oldest baseline (`environment.nix`). */
+export interface Baselines { packaged: NativeBuild; measured: NativeBuild;
   /** The output of the toolchain's `native-image -march=list`: each baseline and its CPU features. */
   marchList: string }
 

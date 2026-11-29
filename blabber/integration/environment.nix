@@ -21,28 +21,24 @@ let
     dontFixup = true;
   };
   postgres = import ../../nix/tests/owned-postgres-environment.nix { inherit pkgs; };
-  # The measurement of the native password sign-in (design section 14, item 25): the packaged executable's native artifact
-  # built again from the same sources with only the CPU baseline changed, from the packaged `-march=compatibility` to a
-  # named baseline (`native-image -march=list`: x86-64 level 3), so that the artifact is the same wherever it is built
-  # (`-march=native` would follow the builder's CPU under the same derivation). The replacement must change exactly one
-  # flag, else the evaluation fails. The list of the toolchain's baselines and their features is kept for the
-  # measurement's journal.
+  # The measurement of the native password sign-in (design section 14, item 25): the packaged executable's native artifact,
+  # built for the packaging's default CPU target (nix/pkg/services/native-cpu-target.nix: x86-64 level 3 with the SHA
+  # extensions), and the same artifact built through the packaging's cpuTarget parameter for the oldest baseline
+  # (`-march=compatibility`, the target before decision Q242): the two derivations differ in that parameter only. The
+  # list of the toolchain's baselines and their features is kept for the measurement's journal.
+  cpuTargets = import ../../nix/pkg/services/native-cpu-target.nix { inherit lib; };
   packagedArtifact = flake.packages.${system}.blabber.nativeArtifact;
-  packagedBaseline = "-march=compatibility";
-  measuredBaseline = "x86-64-v3";
-  baselineArtifact = packagedArtifact.overrideAttrs (old:
-    let replaced = builtins.replaceStrings [ packagedBaseline ] [ "-march=${measuredBaseline}" ] old.buildPhase;
-    in assert lib.length (lib.splitString packagedBaseline old.buildPhase) == 2;
-    { pname = "blabber-native-artifact-march-${measuredBaseline}"; buildPhase = replaced; });
+  oldestArtifact = assert packagedArtifact.cpuTarget != cpuTargets.compatibility;
+    packagedArtifact.override { cpuTarget = cpuTargets.compatibility; };
   graal = lib.head packagedArtifact.nativeBuildInputs;
   marchList = assert lib.hasPrefix "graalvm" (lib.getName graal);
     pkgs.runCommand "native-image-march-list" { nativeBuildInputs = [ graal ]; } "native-image -march=list > $out";
 in pkgs.writeText "blabber-integration-tools.json" (builtins.toJSON {
   blabber = "${flake.packages.${system}.blabber}";
-  # Part C's measurement: the packaged executable's artifact and the one with another CPU baseline.
+  # Part C's measurement: the packaged executable's artifact and the one built for the oldest baseline.
   baseline = {
-    packaged = { march = "compatibility"; artifact = "${packagedArtifact}"; };
-    measured = { march = measuredBaseline; artifact = "${baselineArtifact}"; };
+    packaged = packagedArtifact.cpuTarget // { artifact = "${packagedArtifact}"; };
+    measured = oldestArtifact.cpuTarget // { artifact = "${oldestArtifact}"; };
     marchList = "${marchList}";
   };
   # Part B: the flake's Pi and its packaged extensions (ponygirls-blabber among them); tmux for the interface in a terminal.

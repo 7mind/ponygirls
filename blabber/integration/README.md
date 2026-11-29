@@ -4,7 +4,7 @@ The parts of Blabber together as the Home Manager module deploys them, for what 
 `docs/drafts/20261127-1430-blabber-product-design.md`, section 13.3, block "U19."): Chromium and (part B) real Pi
 sessions against the packaged native executable behind the listener the module renders, on an owned database, never
 the owner's instance; and (part C) the module's cutover check, search by meaning with a scripted embedding endpoint,
-and a measurement of the native password sign-in on two CPU baselines. Not a flake check and not a member of `scripts/verify`: it is run by hand.
+and a measurement of the native password sign-in on two CPU targets (the packaged default and the oldest baseline). Not a flake check and not a member of `scripts/verify`: it is run by hand.
 
 ```bash
 blabber/integration/run.sh browser                      # every scenario of part A (Chromium and the server)
@@ -71,11 +71,12 @@ poll (the extension's 25 s `waitMs` is its subject), and about a minute for `par
    a scenario can ask which of a message's markers reached the endpoint in a range of arrivals, in any field or chunk. `serve` runs with that rendering only during
    search-by-meaning (with an endpoint, the dashboard's automatic mode is Hybrid, which sees a message only once it is
    embedded: the other scenarios keep the rendering without one). `environment.nix` also builds, for the measurement,
-   the packaged executable's native artifact again from the same sources with only `-march=compatibility` replaced by
-   the named baseline `-march=x86-64-v3` (an `overrideAttrs` of `blabber.nativeArtifact`; the evaluation fails unless
-   exactly one flag is replaced), so that the artifact is the same wherever it is built (`-march=native` would follow
-   the builder's CPU under one derivation), and keeps the toolchain's `native-image -march=list`;
-   `nix/pkg/services/native.nix` is unchanged. Its build took about two minutes on 2026-11-28.
+   the packaged executable's native artifact again for the oldest baseline, `-march=compatibility`, through the
+   packaging's `cpuTarget` parameter (`blabber.nativeArtifact.override { cpuTarget = { march = "compatibility";
+   features = [ ]; }; }`, nix/pkg/services/native-cpu-target.nix): the packaged artifact is built for the packaging's
+   default, `-march=x86-64-v3 -H:CPUFeatures=SHA` (decision Q242), and the two derivations differ in that parameter only.
+   Both targets are named ones, so that an artifact is the same wherever it is built (`-march=native` would follow the
+   builder's CPU under one derivation). It also keeps the toolchain's `native-image -march=list`.
 
 ## Between scenarios
 
@@ -251,7 +252,7 @@ and the profile takes its session cookie (`World.signedInTab`), as the browser w
 |---|---|
 | `run.sh` | The entry: the load gate, the tools, the run directory, the namespaces |
 | `namespace.sh` | Inside the namespaces: loopback, private `/tmp`, the capture, the fixture, the driver |
-| `environment.nix`, `render.nix` | The tools (and the measurement's `-march=x86-64-v3` artifact); the module rendered with the run's settings, and again with the scripted embedding endpoint |
+| `environment.nix`, `render.nix` | The tools (and the measurement's `-march=compatibility` artifact); the module rendered with the run's settings, and again with the scripted embedding endpoint |
 | `driver.ts` | Selection of scenarios, the environment's start and end, one line per scenario, the limits, the restoration between scenarios |
 | `lib/environment.ts` | The rendering and the units' commands: start, stop, restart and switch of `serve`, the port holder, the restoration; the server's request lines |
 | `lib/embedding.ts` | Part C: the contract suite's scripted embedding endpoint behind the driver's recorder |
@@ -454,11 +455,13 @@ Part C (`scenarios/cutover.ts`, `meaning.ts`, `measurement.ts`):
 - **embedding-endpoint.** Conditional: no means to configure a real endpoint exists in a run and the namespace has no
   outside network, so it is listed and reported `not run  embedding-endpoint  no embedding endpoint is configured for
   this run`, neither passed nor failed, and `full` does not fail because of it.
-- **password-sign-in-measurement.** "Another CPU baseline": `-march=x86-64-v3`, a named baseline of the toolchain's
-  `native-image -march=list` (x86-64 level 3), so that the artifact does not depend on the CPU that builds it; the
-  journal records this machine's CPU model and the baseline's features from that list, and the scenario fails unless
-  this CPU's `/proc/cpuinfo` flags hold each of them. The other build differs from the packaged artifact's derivation
-  only in that flag (and its name). Both run as the rendered unit with the same configuration, database and port. The
+- **password-sign-in-measurement.** The packaged executable as built, for the packaging's default CPU target
+  (`-march=x86-64-v3 -H:CPUFeatures=SHA`, decision Q242), against "another CPU baseline", the oldest one,
+  `-march=compatibility` (the target before Q242), built through the packaging's `cpuTarget` parameter; both are named
+  targets, so that an artifact does not depend on the CPU that builds it. The journal records this machine's CPU model
+  and each build's features (its baseline's from the toolchain's `native-image -march=list` and the ones added to it),
+  each build's features are reported, and the scenario fails unless this CPU's `/proc/cpuinfo` flags hold each of them
+  (SHA is `sha_ni` there). The two derivations differ in the CPU target only. Both run as the rendered unit with the same configuration, database and port. The
   builds alternate, two rounds each, each round one uncounted sign-in after the start and ten timed ones: alice and bob
   alternately (their 600,000-round hashes), one at a time, each from a loopback address of its own, timed on the driver
   from the request's start to the answer's end through the proxy, each session signed out after it (untimed). The
