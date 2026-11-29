@@ -121,8 +121,9 @@ pending-approval` for a correct password of an unapproved applicant, persistent
 per-account failure counters that are committed before the rejection is
 answered). `/login` keeps `login_rate_per_min_per_ip` (socket peer) and, while
 the master is on, additionally passes the shared per-client window of sign-in
-attempts (10 a minute; an attempt that ends signed in gives its slot back) and the
-PBKDF2 gate; the other unauthenticated endpoints use only the shared limits. The
+attempts (10 a minute; every sign-in request that does not end signed in counts,
+a malformed one included) and the PBKDF2 gate; the other unauthenticated
+endpoints use only the shared limits. The
 client address is the socket peer, or the right-most `X-Forwarded-For` element
 when the peer is in `trusted_proxies`; the shared windows count an IPv6 address
 by its /64. The added endpoints accept only the
