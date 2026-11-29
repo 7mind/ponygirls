@@ -1,6 +1,6 @@
 # Account HTTP code: one shared implementation for Haystack, Manure and Chronicle
 
-Status: stages 1 to 5 on `main` (stage 4, shrunk by the owner (Q235), landed on 28 November 2026 as `37e9bd0e` after a review of seven findings; stage 5, judged the same way, landed as `ed1f583a`); fix 2 (Haystack's strict digest reader), reviewed (two points, four advisories, all taken in tests and documents), landed with the commits that carry this line; fixes 1 and 3 follow. This file records the work for a reader
+Status: stages 1 to 5 on `main` (stage 4, shrunk by the owner (Q235), landed on 28 November 2026 as `37e9bd0e` after a review of seven findings; stage 5, judged the same way, landed as `ed1f583a`); fix 2 (Haystack's strict digest reader), reviewed (two points, four advisories, all taken in tests and documents), landed; fix 3 (Chronicle's session cookie name), reviewed, landed with the commits that carry this line; fix 1 follows. This file records the work for a reader
 who has not seen the plan it condenses (`account-glue-dedup.md`, a survey kept outside the repository).
 
 ## What the work is and why
@@ -748,7 +748,9 @@ changed): Haystack JVM 43 suites, 769 cases (the same cases, the reload case now
 
 ## Fix 3: Chronicle's session cookie is `__Host-chronicle` on HTTPS
 
-Branch `fix/chronicle-host-cookie`, from `main` at `ed1f583a`. Rulings of the owner for this fix: the name per mode, the
+Branch `fix/chronicle-host-cookie`, from `main` at `ed1f583a`, rebased onto `4b09458d` (the CPU-target change and fix 2,
+neither touching Chronicle) before landing; the commit ids below are the rebased ones, and the runs named below were made
+on their counterparts before the rebase, with the same Chronicle sources. Rulings of the owner for this fix: the name per mode, the
 server reads only its mode's name, no transition, existing sessions not ended and the old cookie not expired, the CLI works
 with servers before and after, what an operator must know in `chronicle/CONTRACT.md`.
 
@@ -758,7 +760,7 @@ HTTP. The browser then sends the planted cookie to Chronicle: without a session 
 planter's account; with one, the request carries two cookies of that name and the account routes refuse it as ambiguous.
 Haystack, Blabber and Manure already use `__Host-` names.
 
-**Reproduction** (`8d9babd2`, failing on `main`'s production code, 5 of the characterisation's then 15 cases, and 3 of the
+**Reproduction** (`00abdb70`, failing on `main`'s production code, 5 of the characterisation's then 15 cases, and 3 of the
 CLI's 164 tests):
 
 - the two existing secure-mode cases of the characterisation (the session the dispatcher sets; the cleared session), with
@@ -784,7 +786,7 @@ characterisation's `secureCookies=false` cases and cookie-selection case, `Persi
 every other server suite, all on `Fixtures.config()` (`http://127.0.0.1:8448`, `secureCookies` off), and by the CLI's tests
 against plain-HTTP stubs.
 
-**The fix** (`beb317ac`). Server: `Config.sessionCookieName` (`Core.scala`) is `__Host-chronicle` with `secureCookies`,
+**The fix** (`c60ed88b`). Server: `Config.sessionCookieName` (`Core.scala`) is `__Host-chronicle` with `secureCookies`,
 `chronicle_session` without; `Http.scala` reads (`cookie`, which every session read and the bearer separation use) and
 counts (`accountBoundary`'s duplicate rule) cookies of that name only and writes it in `sessionCookie` (already `Path=/`, no
 `Domain`, `Secure` with `secureCookies`). No other production code names the cookie. CLI: login takes exactly one
@@ -796,17 +798,17 @@ the session file gains `cookieName`; a file without it is read as `chronicle_ses
 **Review round.** An advisory review (two points, one advisory); the owner kept the server's change and the bearer
 behaviour below, and asked for three changes.
 
-- *The CLI reads a login's `Set-Cookie` as name and value pairs* (`6cffc04e`, after `63c6f8a9`). As a browser does (RFC 6265
+- *The CLI reads a login's `Set-Cookie` as name and value pairs* (`304d33d6`, after `af7550b4`). As a browser does (RFC 6265
   §5.2): split at `;`, each part at its first `=`, name and value trimmed, attribute names compared without regard to case;
   the first pair is the cookie's own, its name exactly one of the two, its value the existing pattern. Then `HttpOnly`
   present, every `SameSite` `Strict`, no `Domain`, `Secure` for an `https:` origin, and for `__Host-chronicle` `Secure`, at
   least one `Path` and every `Path` `/`. Before, white space before `=` hid an attribute from the prefix match. On
-  `99ad19cd`'s CLI: `Domain =example.test` (plain and prefixed) and a prefixed cookie with `Path=/` then `Path =/x` were
+  `8ea95c3f`'s CLI: `Domain =example.test` (plain and prefixed) and a prefixed cookie with `Path=/` then `Path =/x` were
   accepted (exit 0), now refused; `Path = /` as a prefixed cookie's only path was refused (`Unsafe or malformed independent
   session cookie.`), now accepted, since a browser trims it to the root path; `domain= example.test` and a prefixed cookie
   without `Path` were already refused (the old match trimmed the part and saw `domain=`; no path), and are now refused by the
   parsed rule.
-- *The other paths that set the cookie, in secure mode* (`63c6f8a9`). One case pins the exact `Set-Cookie` of an active
+- *The other paths that set the cookie, in secure mode* (`af7550b4`). One case pins the exact `Set-Cookie` of an active
   sign-up (a dispatched reply) and of the legacy sign-in with the dispatcher on (`legacyLogin`'s own line); on `main`'s
   production code both comparisons were false (the old name). Enrollment redemption, recovery and the password change are
   not pinned separately: they answer through `accountReply` and its one cookie callback, `secret =>
@@ -851,13 +853,13 @@ request that also carries a `chronicle_session` cookie is no longer refused for 
 looked at (with `__Host-chronicle` it is refused as before). All of this is in `chronicle/CONTRACT.md` (HTTP/auth); the
 README and the CLI's README name the cookie per mode and the session file's `cookieName`.
 
-**Verification (inner loop),** on `beb317ac`, each started with the one-minute load, checked immediately before, below 60:
+**Verification (inner loop),** on `c60ed88b`, each started with the one-minute load, checked immediately before, below 60:
 Chronicle backend (`chronicle/scripts/test.sh backend`, 16 groups on owned clusters; load 14.47) 165 suites, 1479 cases,
 none failed, ignored or skipped (the characterisation's 15 included); the CLI (`npm run typecheck && npm test` in
 `chronicle/cli`, the `cli` part; load 16.74) 164 tests, none failed, cancelled or skipped. The characterisation and
 `PersistentBrowserSessionTest` alone (`testOnly`): 15 and 12 cases, none failed. Not run: `scripts/verify`, the dashboard's
 `web` and `browser` parts (no file they run changed), the CLI's real-server leg, native, VM.
-After the review round, on `6cffc04e` (the docs commit after it changes no code): Chronicle backend (load 50.62) 165 suites,
+After the review round, on `304d33d6` (the docs commit after it changes no code): Chronicle backend (load 50.62) 165 suites,
 1480 cases, none failed, ignored or skipped (the characterisation's 16 included); the CLI (load 49.97) 165 tests, none
 failed, cancelled or skipped. One intermediate CLI run of the round started at load 81.10, above the gate; it is superseded
 by the run above.
