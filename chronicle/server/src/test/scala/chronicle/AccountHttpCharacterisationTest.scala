@@ -12,7 +12,7 @@ import org.http4s.client.Client
 import org.http4s.ember.client.EmberClientBuilder
 import org.http4s.ember.server.EmberServerBuilder
 import org.typelevel.ci.CIString
-import ponygirls.auth.{AccountJson,IndexingPolicy,PersistentCookie,Secrets,Totp}
+import ponygirls.auth.{AccountJson,IndexingPolicy,Secrets,Totp}
 import java.lang.reflect.{InvocationHandler,InvocationTargetException,Method as JavaMethod,Proxy}
 import java.nio.charset.StandardCharsets
 import java.sql.{Connection,Driver,DriverManager,DriverPropertyInfo,SQLException}
@@ -28,7 +28,14 @@ import scala.concurrent.duration.*
   * cleared session, statuses, literal bodies and every response header with its order and multiplicity, `Retry-After`
   * on every `429` and `503`, the `account security` line and its position after the commit of the transaction that
   * caused it, the boundary's refusals, the cookie selection, the body rule per route, and the transactions and
-  * statements each request takes. Assertions report fixed messages, never a header value, a cookie or a body.
+  * statements each request takes. Expected bodies, cookies and lines are literals of the cases. Assertions on a header, a
+  * body, a cookie or a log line report fixed messages and never their values; statuses and counts are compared as numbers.
+  *
+  * Real time, which the production code offers no seam to control today: Chronicle's account attempt window
+  * (`AccountPlane.resource` builds its `AttemptLimiter` on `Clock.systemUTC()`) and its second-factor checks (`Auth`
+  * passes `Clock.systemUTC()` to the imperative core). The `429`'s `Retry-After` is therefore pinned between bounds derived
+  * from instants read around the requests, and TOTP codes are computed from the real clock: a sign-up's code for the
+  * current step (the core accepts the steps either side of its own), a wrong code as one matching no step within ten of it.
   */
 final class AccountHttpCharacterisationTest extends munit.FunSuite {
   override val munitTimeout=90.seconds
@@ -117,6 +124,14 @@ final class AccountHttpCharacterisationTest extends munit.FunSuite {
     def signup(name: String): IO[Reply] = IO(Totp.code(Totp.decodeSecret(totpSecret).get,Totp.stepAt(Instant.now()))).flatMap { code =>
       post("/signup",None,None,s"""{"username":"$name","email":"$name@example.test","password":"$imperativePassword","totpSecret":"$totpSecret","totpCode":"$code","requireTotp":false}""")
     }
+    def recover(name: String,code: String): IO[Reply] =
+      post("/recover",None,None,s"""{"username":"$name","totp":"$code","password":"$imperativePassword"}""")
+    /** A GET whose body is `bytes`, sent chunked: no `Content-Length`. */
+    def streamed(path: String,bytes: Array[Byte],headers: List[(String,String)]): IO[Reply] = {
+      val request=Request[IO](Method.GET,Uri.unsafeFromString(base+root+path)).withBodyStream(fs2.Stream.emits(bytes.toSeq).covary[IO])
+        .withHeaders(Headers((headers:+("Transfer-Encoding"->"chunked")).map((k,v) => Header.Raw(CIString(k),v))))
+      client.run(request).use(r => r.as[String].map(text => Reply(r.status.code,text,r.headers.headers.map(h => h.name.toString -> h.value).toVector))).timeout(10.seconds)
+    }
     /** `io` while preparing a statement that starts with `sql` fails with SQLSTATE `state`. */
     def faulted[A](sql: String,state: String)(io: IO[A]): IO[A] =
       Resource.make(IO { recorder.fault=Some(sql -> state) })(_ => IO { recorder.fault=None }).use(_ => io)
@@ -128,23 +143,31 @@ final class AccountHttpCharacterisationTest extends munit.FunSuite {
     } yield (reply,seen)
   }
   private def username(): String="u"+java.util.UUID.randomUUID().toString.take(8)
-  private def imperativeAccounts(requireApproval: Boolean): AccountsConfig = {
+  /** A synthetic accounts key file, removed on release; a write that fails removes it at once. */
+  private def accountsKey: Resource[IO,java.nio.file.Path] = Resource.make(IO.blocking {
     val key=java.nio.file.Files.createTempFile("chronicle-accounts-",".key")
-    java.nio.file.Files.setPosixFilePermissions(key,java.nio.file.attribute.PosixFilePermissions.fromString("rw-------"))
-    java.nio.file.Files.writeString(key,Wire.secret())
+    try {
+      java.nio.file.Files.setPosixFilePermissions(key,java.nio.file.attribute.PosixFilePermissions.fromString("rw-------"))
+      java.nio.file.Files.writeString(key,Wire.secret())
+      key
+    } catch { case failure: Throwable => java.nio.file.Files.deleteIfExists(key); throw failure }
+  })(key => IO.blocking(java.nio.file.Files.deleteIfExists(key)).void)
+  private def imperativeAccounts(key: java.nio.file.Path,requireApproval: Boolean): AccountsConfig =
     AccountsConfig(true,Some(key.toString),SignupConfig(true,requireApproval,AccountsConfig.defaultMaxUsers),EnrollmentConfig(false,AccountsConfig.defaultEnrollmentTtlSeconds),None,Nil)
-  }
   private def clearImperative(database: Database): Unit = database.transaction { c =>
     List("ch_sessions","ch_tokens","ch_owner_targets").foreach(table => Sql.exec(c,s"DELETE FROM $table WHERE owner IN(SELECT id FROM ponygirls_imperative_users)"))
     Sql.exec(c,"DELETE FROM ch_users WHERE id IN(SELECT id FROM ponygirls_imperative_users)")
     Sql.exec(c,"DELETE FROM ponygirls_imperative_users")
   }
+  private def clearIndexing(database: Database): Unit = database.transaction(c => Sql.exec(c,"DELETE FROM ponygirls_indexing_preferences"))
   private def fixture(settings: Settings): Resource[IO,Fixture] = for {
     base <- Resource.eval(IO {
-      if(!sys.env.contains("CHRONICLE_TEST_JDBC")) { Check(!sys.env.contains("CHRONICLE_REQUIRE_POSTGRES"),"test","PostgreSQL required"); assume(false,"PostgreSQL explicitly skipped: use scripts/test-postgres.sh") }
+      if(!sys.env.contains("CHRONICLE_TEST_JDBC"))
+        fail("PostgreSQL required: run chronicle/scripts/test-postgres.sh (or chronicle/scripts/test.sh backend), which owns the clusters and sets CHRONICLE_TEST_JDBC")
       Fixtures.config()
     })
-    accounts <- Resource.eval(IO.blocking(Option.when(settings.accounts)(imperativeAccounts(settings.approval))))
+    key <- if(settings.accounts) accountsKey.map(Some(_)) else Resource.pure[IO,Option[java.nio.file.Path]](None)
+    accounts=key.map(imperativeAccounts(_,settings.approval))
     config=base.copy(allowedOrigin=if(settings.secure) httpsOrigin else base.allowedOrigin,secureCookies=settings.secure,accounts=accounts,
       indexingPolicy=IndexingPolicy(false,true,false),users=base.users.map(user => user.copy(admin=user.id=="a")))
     recorder <- Resource.make(IO { val recorder=new Recorder; DriverManager.registerDriver(recorder); recorder })(recorder => IO(DriverManager.deregisterDriver(recorder)))
@@ -164,6 +187,8 @@ final class AccountHttpCharacterisationTest extends munit.FunSuite {
       services.database.transaction(c => Sql.exec(c,"TRUNCATE ch_tokens,ch_sessions,ch_mutations CASCADE"))
       services.database.initialize()
     })
+    // Indexing choices outlive a fixture otherwise: every case starts and ends without any.
+    _ <- Resource.make(IO.blocking(clearIndexing(services.database)))(_ => IO.blocking(clearIndexing(services.database)))
     _ <- if(accounts.isEmpty) Resource.unit[IO] else Resource.make(IO.blocking(clearImperative(services.database)))(_ => IO.blocking(clearImperative(services.database)))
     plane <- services.http.accountPlane
     gate <- Resource.eval(Semaphore[IO](2))
@@ -178,10 +203,45 @@ final class AccountHttpCharacterisationTest extends munit.FunSuite {
   /** The headers of an account answer in their order on the wire, each occurrence, without the server's `Date`. */
   private def jsonHeaders(body: String,more: (String,String)*): Vector[(String,String)] =
     Vector("Connection"->"keep-alive","Content-Length"->length(body),"Content-Type"->"application/json","Cache-Control"->"no-store")++more
+  /** 400 days in seconds, written out: the persistent cookie's lifetime. */
   private def setCookie(secret: String,secure: Boolean): String =
-    s"chronicle_session=$secret; Max-Age=${PersistentCookie.maxAgeSeconds}; Path=/; SameSite=Strict${if(secure) "; Secure" else ""}; HttpOnly"
+    s"chronicle_session=$secret; Max-Age=34560000; Path=/; SameSite=Strict${if(secure) "; Secure" else ""}; HttpOnly"
   private def clearedCookie(secure: Boolean): String =
     s"chronicle_session=; Max-Age=0; Path=/; SameSite=Strict${if(secure) "; Secure" else ""}; HttpOnly"
+  /** The profile of the declared administrator `a` (enrollment off). */
+  private val adminProfile: String = s"""{"user":${user("a")},"source":"declarative","admin":true,"email":null,"totp":{"required":false,"state":"none"},"manage":{"email":false,"password":false,"totp":false,"users":true,"enrollment":false,"reset":true}}"""
+  /** The profile of an imperative account signed up by the cases (no TOTP requirement, not an administrator). */
+  private def imperativeProfile(name: String): String =
+    s"""{"user":${user(name)},"source":"imperative","admin":false,"email":"$name@example.test","totp":{"required":false,"state":"ok"},"manage":{"email":true,"password":true,"totp":true,"users":false,"enrollment":false,"reset":false}}"""
+  /** The account read of a declared user without accounts on: no configured or issued token. */
+  private def accountRead(id: String): String = s"""{"user":${user(id)},"tokens":[],"scopes":["Ingest","Read","Raw"]}"""
+  /** The policy of the fixture's accounts: sign-up on without approval, enrollment off, the issuer named by its origin. */
+  private val policyBody: String = """{"signup":true,"approval":false,"enrollment":false,"reset":true,"issuer":"Chronicle (127.0.0.1)","username":{"pattern":"^[a-z][a-z0-9_-]{2,31}$"},"password":{"minLength":12,"maxLength":1024},"totp":{"algorithm":"SHA1","digits":6,"period":30,"secretBytes":20}}"""
+  /** The user list of the fixture: the declared users `a` (administrator), `b` and `c`, no imperative account. */
+  private val usersBody: String = {
+    def declared(id: String,admin: Boolean): String =
+      s"""{"id":"$id","login":"$id","displayName":"$id","type":"human","source":"declarative","status":"active","admin":$admin,"email":null,"createdAt":null,"createdVia":null,"createdBy":null,"approvedBy":null,"totpRequired":null,"totpState":"none","locked":false,"pendingEnrollment":null}"""
+    s"""{"users":[${declared("a",true)},${declared("b",false)},${declared("c",false)}]}"""
+  }
+  /** `a`'s indexing state under the fixture's policy (off by default, opt-in allowed), before and after choosing it. */
+  private val adminIndexing: String = """{"userId":"a","admin":true,"allowOptIn":true,"allowOptOut":false,"defaultEnabled":false,"enabled":false,"choice":"inherit","override":"inherit"}"""
+  private val adminIndexingEnabled: String = """{"userId":"a","admin":true,"allowOptIn":true,"allowOptOut":false,"defaultEnabled":false,"enabled":true,"choice":"enabled","override":"inherit"}"""
+  /** `cookie` authenticates the account whose profile is `profile`: its profile read answers exactly that. */
+  private def authenticates(f: Fixture,cookie: String,profile: String,what: String): IO[Unit] =
+    f.get("/profile",Some(cookie)).map(reply => exactly(reply,200,profile,jsonHeaders(profile),s"$what: the profile its cookie reads"))
+  /** The `account security` lines of `seen`: exactly `expected` (level info, argument `fields`), in order; their positions. */
+  private def security(seen: Vector[Recorded],expected: Vector[String],what: String): Vector[Int] = {
+    val found=seen.zipWithIndex.collect { case (line: Recorded.Logged,at) if line.text.startsWith("account security") => (line,at) }
+    assert(found.map(_._1)==expected.map(text => Recorded.Logged(Log.Level.Info,text,List("fields"))),s"$what: the security lines differ in text, level, argument, order or number")
+    found.map(_._2)
+  }
+  /** A six-digit code that matches no TOTP step within ten of now for `secret`. */
+  private def wrongCode(secret: String): String = {
+    val key=Totp.decodeSecret(secret).get
+    val now=Totp.stepAt(Instant.now())
+    val near=(now-10 to now+10).map(Totp.code(key,_)).toSet
+    Iterator.from(0).map(n => f"$n%06d").find(code => !near(code)).get
+  }
   private def exactly(reply: Reply,status: Int,body: String,headers: Vector[(String,String)],what: String): Unit = {
     assert(reply.status==status,s"$what: the status differs")
     assert(reply.body==body,s"$what: the body differs")
@@ -228,8 +288,10 @@ final class AccountHttpCharacterisationTest extends munit.FunSuite {
           exactly(signedUp,200,signedUpBody,jsonHeaders(signedUpBody,"Set-Cookie"->setCookie(signedUp.secret,secure)),"imperative sign-up")
           val imperativeBody=s"""{"user":${user(name)}}"""
           exactly(imperative,200,imperativeBody,jsonHeaders(imperativeBody,"Set-Cookie"->setCookie(imperative.secret,secure)),"imperative sign-in")
-          // A reply that keeps the cookie sets none; each cookie set above authenticates.
-          List(profile,declaredProfile,upProfile).foreach(reply => exactly(reply,200,reply.body,jsonHeaders(reply.body),"profile"))
+          // A reply that keeps the cookie sets none; each cookie set above reads its own account's profile.
+          exactly(declaredProfile,200,adminProfile,jsonHeaders(adminProfile),"the declared sign-in's cookie")
+          exactly(upProfile,200,imperativeProfile(name),jsonHeaders(imperativeProfile(name)),"the sign-up's cookie")
+          exactly(profile,200,imperativeProfile(name),jsonHeaders(imperativeProfile(name)),"the imperative sign-in's cookie")
         }
       } yield () }.unsafeRunSync()
     }
@@ -240,11 +302,16 @@ final class AccountHttpCharacterisationTest extends munit.FunSuite {
       fixture(Settings(accounts=false,approval=false,secure=secure)).use { f => for {
         a <- f.login("a","synthetic")
         b <- f.login("b","synthetic")
+        aRead <- f.get("",Some(a.cookie))
+        bRead <- f.get("",Some(b.cookie))
         out <- f.post("/logout",Some(a.cookie),Some("a"),"{}")
         legacy <- f.send(Method.POST,"/api/logout","{}",f.browser(Some(b.cookie)))
         _ <- IO {
           val aBody=s"""{"user":${user("a")}}"""
           exactly(a,200,aBody,jsonHeaders(aBody,"Set-Cookie"->setCookie(a.secret,secure)),"account sign-in without the dispatcher")
+          // Each cookie reads its own account (accounts off: the account read, which renews the cookie).
+          exactly(aRead,200,accountRead("a"),jsonHeaders(accountRead("a"),"Set-Cookie"->setCookie(a.secret,secure)),"a's cookie")
+          exactly(bRead,200,accountRead("b"),jsonHeaders(accountRead("b"),"Set-Cookie"->setCookie(b.secret,secure)),"b's cookie")
           exactly(out,200,"""{"ok":true}""",jsonHeaders("""{"ok":true}""","Set-Cookie"->clearedCookie(secure)),"account sign-out")
           exactly(legacy,200,"{}",jsonHeaders("{}","Set-Cookie"->clearedCookie(secure)),"legacy sign-out")
         }
@@ -259,13 +326,15 @@ final class AccountHttpCharacterisationTest extends munit.FunSuite {
       for {
         name <- IO(username())
         signedUp <- f.signup(name)
+        _ <- authenticates(f,signedUp.cookie,imperativeProfile(name),"the sign-up")
         // The dispatcher's 503: the projection row disabled, the imperative core signs in, Chronicle's store cannot insert the session.
         _ <- IO.blocking(f.services.database.transaction(c => Sql.exec(c,"UPDATE ch_users SET enabled=false WHERE id=?",name)))
         started <- IO(Instant.now())
         refused <- f.login(name,imperativePassword)
         first <- IO(Instant.now())
         _ <- IO.blocking(f.services.database.transaction(c => Sql.exec(c,"UPDATE ch_users SET enabled=true WHERE id=?",name)))
-        // Nine more sign-ins from the same address fill its window of ten a minute; the eleventh is refused.
+        // Nine more sign-ins from the same address fill its window of ten a minute (on the system clock); the eleventh is
+        // refused.
         wrong <- List.fill(9)(f.login("a","wrong synthetic")).sequence
         last <- IO(Instant.now())
         limited <- f.login("a","synthetic")
@@ -279,11 +348,14 @@ final class AccountHttpCharacterisationTest extends munit.FunSuite {
           val earliest=ceilingSeconds(JavaDuration.between(ended,started.plusSeconds(60)))
           val latest=ceilingSeconds(JavaDuration.between(last,first.plusSeconds(60)))
           val waits=limited.headers.collect { case ("Retry-After",value) => value }
-          assert(waits.size==1 && waits.head.matches("[1-9][0-9]*") && waits.head.toLong>=earliest && waits.head.toLong<=latest,"the 429 carries one Retry-After: the rest of the window")
+          val wait=waits match { case Vector(value) if value.matches("[1-9][0-9]{0,8}") => Some(value.toLong); case _ => None }
+          assert(wait.exists(seconds => seconds>=earliest && seconds<=latest),"the 429 carries one Retry-After within the rest of the window")
           exactly(limited,429,failureBody("rate-limited"),jsonHeaders(failureBody("rate-limited"),"Retry-After"->waits.head),"the dispatcher's 429")
           List(database,failed,indexing).foreach((reply,_) => exactly(reply,503,unavailable,jsonHeaders(unavailable,"Retry-After"->"5"),"a 503 outside the dispatcher"))
-          assertEquals(lines(database._2,"account request").map(line => (line.level,line.text)),Vector(Log.Level.Warn -> "account request refused: database unavailable"))
-          List(failed,indexing).foreach((_,seen) => assertEquals(lines(seen,"account request").map(line => (line.level,line.text)),Vector(Log.Level.Error -> "account request failed")))
+          assert(lines(database._2,"account request").map(line => (line.level,line.text))==Vector(Log.Level.Warn -> "account request refused: database unavailable"),
+            "the database-unavailable line differs in text, level or number")
+          List(failed,indexing).foreach((_,seen) => assert(lines(seen,"account request").map(line => (line.level,line.text))==Vector(Log.Level.Error -> "account request failed"),
+            "the failure line differs in text, level or number"))
         }
       } yield ()
     }.unsafeRunSync()
@@ -300,23 +372,45 @@ final class AccountHttpCharacterisationTest extends munit.FunSuite {
       _ <- IO {
         exactly(applied._1,202,"""{"status":"pending"}""",jsonHeaders("""{"status":"pending"}"""),"a pending sign-up")
         exactly(approved._1,200,"""{"ok":true}""",jsonHeaders("""{"ok":true}"""),"an approval")
-        assertEquals(chosen._1.status,200)
+        exactly(chosen._1,200,adminIndexingEnabled,jsonHeaders(adminIndexingEnabled),"an indexing choice")
+        exactly(read._1,200,adminProfile,jsonHeaders(adminProfile),"the administrator's cookie")
         List(
           (applied._2,s"account security event=account.signup target=$name outcome=pending clientAddress=127.0.0.1","sign-up"),
           (approved._2,s"account security event=account.approved actor=a target=$name clientAddress=127.0.0.1","approval"),
           (chosen._2,"account security event=account.indexing.choice-changed actor=a target=a outcome=enabled clientAddress=127.0.0.1","indexing choice")
         ).foreach { (seen,text,what) =>
-          val logged=lines(seen,"account security")
-          assertEquals(logged.map(line => (line.level,line.text,line.names)),Vector((Log.Level.Info,text,List("fields"))),what)
-          committedBefore(seen,seen.indexOf(logged.head),what)
+          security(seen,Vector(text),what).foreach(committedBefore(seen,_,what))
         }
-        assert(lines(read._2,"account security").isEmpty,"a read logs no security event")
+        security(read._2,Vector.empty,"a read")
+      }
+    } yield () }.unsafeRunSync()
+  }
+
+  test("the security lines of a reply that sets a cookie and of a reply with two events, each after the commit of its write") {
+    fixture(Settings(accounts=true,approval=false,secure=false)).use { f => for {
+      name <- IO(username())
+      active <- f.observed(f.signup(name))
+      code <- IO(wrongCode(totpSecret))
+      // A recovery with a wrong code counts on the account's recovery counter; the fifth locks recovery.
+      counted <- List.fill(4)(f.observed(f.recover(name,code))).sequence
+      locking <- f.observed(f.recover(name,code))
+      _ <- authenticates(f,active._1.cookie,imperativeProfile(name),"the active sign-up")
+      _ <- IO {
+        val activeBody=s"""{"status":"active","user":${user(name)}}"""
+        exactly(active._1,200,activeBody,jsonHeaders(activeBody,"Set-Cookie"->setCookie(active._1.secret,false)),"an active sign-up")
+        security(active._2,Vector(s"account security event=account.signup target=$name outcome=active clientAddress=127.0.0.1"),"an active sign-up")
+          .foreach(committedBefore(active._2,_,"an active sign-up"))
+        val rejected=s"account security event=account.recovery.rejected target=$name outcome=unauthorized clientAddress=127.0.0.1"
+        (counted:+locking).foreach((reply,_) => exactly(reply,401,failureBody("unauthorized"),jsonHeaders(failureBody("unauthorized")),"a refused recovery"))
+        counted.foreach((_,seen) => security(seen,Vector(rejected),"a refused recovery").foreach(committedBefore(seen,_,"a refused recovery")))
+        security(locking._2,Vector(s"account security event=account.locked target=$name outcome=recovery clientAddress=127.0.0.1",rejected),"the locking recovery")
+          .foreach(committedBefore(locking._2,_,"the locking recovery"))
       }
     } yield () }.unsafeRunSync()
   }
 
   test("the boundary's refusals on the dispatched routes: statuses and literal bodies, neither a cookie nor Retry-After") {
-    fixture(Settings(accounts=true,approval=false,secure=false)).use { f => f.login("a","synthetic").flatMap { a =>
+    fixture(Settings(accounts=true,approval=false,secure=false)).use { f => f.login("a","synthetic").flatTap(a => authenticates(f,a.cookie,adminProfile,"a")).flatMap { a =>
       val cookie=a.cookie
       val browser=f.browser(Some(cookie))
       def without(name: String): List[(String,String)]=browser.filterNot(_._1==name)
@@ -366,7 +460,7 @@ final class AccountHttpCharacterisationTest extends munit.FunSuite {
       refreshHeaders <- f.send(Method.POST,"/api/session/refresh","",others:+("Cookie"->valid):+("Cookie"->stale))
       _ <- IO {
         exactly(duplicate,403,failureBody("forbidden"),jsonHeaders(failureBody("forbidden")),"a duplicate session cookie on an account route")
-        exactly(unrelated,200,unrelated.body,jsonHeaders(unrelated.body),"an unrelated cookie beside the session's")
+        exactly(unrelated,200,adminProfile,jsonHeaders(adminProfile),"an unrelated cookie beside the session's")
         exactly(empty,401,failureBody("unauthorized"),jsonHeaders(failureBody("unauthorized")),"an empty session cookie")
         List(refreshFirst,refreshHeaders).foreach { reply =>
           assertEquals(reply.status,200)
@@ -383,17 +477,22 @@ final class AccountHttpCharacterisationTest extends munit.FunSuite {
       a <- f.login("a","synthetic")
       browser=f.browser(Some(a.cookie))
       indexingBody <- f.send(Method.GET,root+"/indexing","{}",browser)
+      indexingStreamed <- f.streamed("/indexing","{}".getBytes(StandardCharsets.UTF_8),browser)
       indexingEmpty <- f.get("/indexing",Some(a.cookie))
       profileBody <- f.send(Method.GET,root+"/profile","{}",browser)
-      policyBody <- f.send(Method.GET,root+"/policy","not json",f.browser(None))
-      usersBody <- f.send(Method.GET,root+"/admin/users","{}",browser)
+      policyRead <- f.send(Method.GET,root+"/policy","not json",f.browser(None))
+      usersRead <- f.send(Method.GET,root+"/admin/users","{}",browser)
       loginEmpty <- f.post("/login",None,None,"")
       emailArray <- f.post("/profile/email",Some(a.cookie),Some("a"),"[]")
       approveFields <- f.post("/admin/users/nobody1/approve",Some(a.cookie),Some("a"),"""{"extra":true}""")
       choiceExtra <- f.post("/indexing",Some(a.cookie),Some("a"),"""{"choice":"enabled","extra":true}""")
       _ <- IO {
         exactly(indexingBody,400,failureBody("invalid"),jsonHeaders(failureBody("invalid")),"an indexing read with a body")
-        List(indexingEmpty,profileBody,policyBody,usersBody).foreach(reply => exactly(reply,200,reply.body,jsonHeaders(reply.body),"a read"))
+        exactly(indexingStreamed,400,failureBody("invalid"),jsonHeaders(failureBody("invalid")),"an indexing read with a streamed body")
+        exactly(indexingEmpty,200,adminIndexing,jsonHeaders(adminIndexing),"an indexing read")
+        exactly(profileBody,200,adminProfile,jsonHeaders(adminProfile),"a profile read with a body")
+        exactly(policyRead,200,policyBody,jsonHeaders(policyBody),"a policy read with a body")
+        exactly(usersRead,200,usersBody,jsonHeaders(usersBody),"a user list with a body")
         List(loginEmpty,emailArray,approveFields,choiceExtra).foreach(reply => exactly(reply,400,failureBody("invalid"),jsonHeaders(failureBody("invalid")),"a write's body"))
       }
     } yield () }.unsafeRunSync()
@@ -415,6 +514,9 @@ final class AccountHttpCharacterisationTest extends munit.FunSuite {
       indexing <- f.observed(f.get("/indexing",Some(cookie)))
       choice <- f.observed(f.post("/indexing",Some(cookie),Some(name),"""{"choice":"enabled"}"""))
       wrong <- f.observed(f.login(name,"wrong "+imperativePassword))
+      _ <- authenticates(f,admin,adminProfile,"the declared sign-in")
+      _ <- authenticates(f,signedUp._1.cookie,imperativeProfile(name),"the sign-up")
+      _ <- authenticates(f,cookie,imperativeProfile(name),"the imperative sign-in")
       _ <- IO {
         val all=List(declared,signedUp,imperative,policy,policyCookie,profile,email,users,indexing,choice)
         all.foreach((reply,_) => assertEquals(reply.status,200))
