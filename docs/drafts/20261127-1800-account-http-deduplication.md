@@ -1,6 +1,6 @@
 # Account HTTP code: one shared implementation for Haystack, Manure and Chronicle
 
-Status: stages 1 to 5 on `main` (stage 4, shrunk by the owner (Q235), landed on 28 November 2026 as `37e9bd0e` after a review of seven findings; stage 5, judged the same way, landed as `ed1f583a`); fix 2 (Haystack's strict digest reader) on its branch `fix/haystack-strict-digest-reader`, reviewed (two points, four advisories, all taken in tests and documents), to land next; fixes 1 and 3 follow. This file records the work for a reader
+Status: stages 1 to 5 on `main` (stage 4, shrunk by the owner (Q235), landed on 28 November 2026 as `37e9bd0e` after a review of seven findings; stage 5, judged the same way, landed as `ed1f583a`); fix 2 (Haystack's strict digest reader), reviewed (two points, four advisories, all taken in tests and documents), landed with the commits that carry this line; fixes 1 and 3 follow. This file records the work for a reader
 who has not seen the plan it condenses (`account-glue-dedup.md`, a survey kept outside the repository).
 
 ## What the work is and why
