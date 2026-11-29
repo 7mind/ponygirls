@@ -113,7 +113,7 @@ final class Http(config: Config,auth: Auth,app: Application,archive: SessionArch
       }.flatMap(accountReply)
     }
     // Every 503 of these endpoints carries Retry-After, also one raised outside the dispatcher (the session lookup).
-    answered.map(response => if(response.status==Status.ServiceUnavailable && response.headers.get(CIString("Retry-After")).isEmpty) retryAfter(response,ImperativeAccountApi.UnavailableRetryAfterSeconds) else response)
+    answered.map(AccountReplies.unavailableRetryAfter)
   }
   // The legacy request cannot carry a TOTP code; it shares the address window and the credential gate of account login.
   private def legacyLogin(r: Request[IO],plane: AccountPlane): IO[Response[IO]] = {
