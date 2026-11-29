@@ -7,7 +7,7 @@ import type { RawFileInfo } from '../../generated/typescript/chronicle/api/RawFi
 import type { RawManifest } from '../../generated/typescript/chronicle/api/RawManifest.js';
 import { CliError, RemoteError, remoteFailure } from './errors.js';
 import { integer, option, type Arguments } from './commands.js';
-import { MAX_BYTES, type Session } from './files.js';
+import { MAX_BYTES, sessionCookie, type Session } from './files.js';
 import { isObject, parseJson } from './json.js';
 import { httpFault, JSON_CONTENT_TYPE, type Http } from './transport.js';
 import { decodeWire, sameUuid, uuid } from './wire.js';
@@ -134,7 +134,7 @@ function within<T>(work: Promise<T>, signal: AbortSignal): Promise<T> {
 async function range(http: Http, session: Session, path: string, first: number, last: number, total: number, etag: string, timeoutMs: number, digest: Hash, sink: Sink, received: { bytes: number }, collect: Collect): Promise<void> {
   const requested = `${first}-${last}`; const signal = AbortSignal.timeout(timeoutMs);
   let response: Response;
-  try { response = await fetch(`${http.origin}${path}`, { headers: { Accept: 'application/octet-stream', 'Accept-Encoding': 'identity', Origin: http.origin, Cookie: `chronicle_session=${session.cookie}`, Range: `bytes=${requested}`, 'If-Range': etag }, redirect: 'manual', signal }); }
+  try { response = await fetch(`${http.origin}${path}`, { headers: { Accept: 'application/octet-stream', 'Accept-Encoding': 'identity', Origin: http.origin, Cookie: sessionCookie(session), Range: `bytes=${requested}`, 'If-Range': etag }, redirect: 'manual', signal }); }
   catch (error) { throw transportFailure(error, requested, timeoutMs, false); }
   if (response.status !== 206) throw await rejection(response, path, session, requested);
   const length = last - first + 1;

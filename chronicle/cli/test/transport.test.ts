@@ -46,7 +46,7 @@ function hasCode(code: string): (error: unknown) => boolean { return error => er
 async function observed(f: Adapter, label: string): Promise<void> { await pause(OBSERVATION_MS); console.info(JSON.stringify({ label, ...f.stats, liveOwnedSockets: f.live() })); }
 test('transport expired absolute budget rejects before acquiring an owned WebSocket', { timeout: TEST_TIMEOUT_MS }, async () => {
   const f = await adapter(); const deadline = new transport.Deadline(0);
-  try { assert.throws(() => deadline.remaining(), hasCode('deadline')); await assert.rejects(transport.websocket(f.origin, { origin: f.origin, cookie: COOKIE, actor: USER.actor, user: USER }, wire.decodeOperation({ Whoami: {} }), REQUEST_ID, false, deadline), hasCode('deadline')); await observed(f, 'expired-before-acquisition'); assert.equal(f.stats.upgrades, 0); assert.equal(f.live(), 0); } finally { await f.close(); }
+  try { assert.throws(() => deadline.remaining(), hasCode('deadline')); await assert.rejects(transport.websocket(f.origin, { origin: f.origin, cookieName: 'chronicle_session', cookie: COOKIE, actor: USER.actor, user: USER }, wire.decodeOperation({ Whoami: {} }), REQUEST_ID, false, deadline), hasCode('deadline')); await observed(f, 'expired-before-acquisition'); assert.equal(f.stats.upgrades, 0); assert.equal(f.live(), 0); } finally { await f.close(); }
 });
 for (const setup of ['deadline', 'exception']) test(`transport ${setup} during post-acquisition setup releases the owned WebSocket`, { timeout: TEST_TIMEOUT_MS }, async () => {
   class SetupDeadline extends transport.Deadline {
@@ -54,9 +54,9 @@ for (const setup of ['deadline', 'exception']) test(`transport ${setup} during p
     override remaining(): number { this.calls++; if (this.calls === 2) throw setup === 'deadline' ? new errors.CliError('deadline', 'Command deadline exceeded.') : new Error('owned-setup-canary'); return super.remaining(); }
   }
   const f = await adapter(); const deadline = new SetupDeadline(HEALTHY_BUDGET_MS);
-  try { await assert.rejects(transport.websocket(f.origin, { origin: f.origin, cookie: COOKIE, actor: USER.actor, user: USER }, wire.decodeOperation({ Whoami: {} }), REQUEST_ID, false, deadline), hasCode(setup === 'deadline' ? 'deadline' : 'unavailable')); assert.equal(deadline.calls, 2); await observed(f, `post-acquisition-${setup}`); assert.equal(f.stats.upgrades, 0); assert.equal(f.live(), 0); } finally { await f.close(); }
+  try { await assert.rejects(transport.websocket(f.origin, { origin: f.origin, cookieName: 'chronicle_session', cookie: COOKIE, actor: USER.actor, user: USER }, wire.decodeOperation({ Whoami: {} }), REQUEST_ID, false, deadline), hasCode(setup === 'deadline' ? 'deadline' : 'unavailable')); assert.equal(deadline.calls, 2); await observed(f, `post-acquisition-${setup}`); assert.equal(f.stats.upgrades, 0); assert.equal(f.live(), 0); } finally { await f.close(); }
 });
 test('transport healthy absolute budget retains negotiation and ordinary owned-socket close', { timeout: TEST_TIMEOUT_MS }, async () => {
   const f = await adapter();
-  try { const result = await transport.websocket(f.origin, { origin: f.origin, cookie: COOKIE, actor: USER.actor, user: USER }, wire.decodeOperation({ Whoami: {} }), REQUEST_ID, false, new transport.Deadline(HEALTHY_BUDGET_MS)); assert.deepEqual(wire.encodeWire('Result', result), { Whoami: { user: { id: USER.id, login: USER.login, scopes: ['Read'] } } }); await observed(f, 'healthy'); assert.equal(f.stats.upgrades, 1); assert.equal(f.stats.requests, 2); assert.equal(f.live(), 0); } finally { await f.close(); }
+  try { const result = await transport.websocket(f.origin, { origin: f.origin, cookieName: 'chronicle_session', cookie: COOKIE, actor: USER.actor, user: USER }, wire.decodeOperation({ Whoami: {} }), REQUEST_ID, false, new transport.Deadline(HEALTHY_BUDGET_MS)); assert.deepEqual(wire.encodeWire('Result', result), { Whoami: { user: { id: USER.id, login: USER.login, scopes: ['Read'] } } }); await observed(f, 'healthy'); assert.equal(f.stats.upgrades, 1); assert.equal(f.stats.requests, 2); assert.equal(f.live(), 0); } finally { await f.close(); }
 });

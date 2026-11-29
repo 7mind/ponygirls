@@ -1,7 +1,7 @@
 import { CliError, uncertain } from './errors.js';
 import { Http } from './transport.js';
 import { isObject, type Json } from './json.js';
-import { SessionStore, type Session } from './files.js';
+import { SESSION_COOKIE_NAMES, SessionStore, type Session } from './files.js';
 import { uuid } from './wire.js';
 export function accountUser(value: unknown): Session['user'] {
   if (!isObject(value) || Object.keys(value).sort().join(',') !== 'actor,displayName,id,login') throw new CliError('protocol-error', 'Invalid account user.');
@@ -29,11 +29,14 @@ export function accountAcknowledgement(value: unknown): { ok: true } {
 export async function login(http: Http, store: SessionStore, name: string, password: string): Promise<unknown> {
   const { data, headers } = await http.request('/api/account/v1/login', 'POST', { login: name, password }, null, false, { secrets: [password] });
   if (!isObject(data) || Object.keys(data).join(',') !== 'user') throw new CliError('protocol-error', 'Invalid login response.'); const user = accountUser(data['user']);
-  const cookies = headers.getSetCookie().filter(v => v.startsWith('chronicle_session='));
-  if (cookies.length !== 1) throw new CliError('protocol-error', 'Login did not return exactly one independent session cookie.');
-  const parts = cookies[0]!.split(';').map(p => p.trim()); const cookie = parts[0]!.slice('chronicle_session='.length);
-  if (!/^[A-Za-z0-9_-]{16,8192}$/.test(cookie) || !parts.some(p => p.toLowerCase() === 'httponly') || !parts.some(p => p.toLowerCase() === 'samesite=strict') || parts.some(p => /^domain=/i.test(p)) || (http.origin.startsWith('https:') && !parts.some(p => p.toLowerCase() === 'secure'))) throw new CliError('protocol-error', 'Unsafe or malformed independent session cookie.');
-  store.save({ origin: http.origin, cookie, actor: user.actor, user }); return { user };
+  const named = headers.getSetCookie().flatMap(v => SESSION_COOKIE_NAMES.filter(name => v.startsWith(`${name}=`)).map(name => [name, v] as const));
+  if (named.length !== 1) throw new CliError('protocol-error', 'Login did not return exactly one independent session cookie.');
+  const [cookieName, setCookie] = named[0]!; const parts = setCookie.split(';').map(p => p.trim()); const cookie = parts[0]!.slice(cookieName.length + 1);
+  const secure = parts.some(p => p.toLowerCase() === 'secure'); const paths = parts.slice(1).filter(p => /^path=/i.test(p));
+  // A browser accepts a __Host- cookie only with Secure, Path=/ and no Domain.
+  const hostPrefixed = cookieName !== '__Host-chronicle' || (secure && paths.length > 0 && paths.every(p => p.slice('path='.length) === '/'));
+  if (!/^[A-Za-z0-9_-]{16,8192}$/.test(cookie) || !parts.some(p => p.toLowerCase() === 'httponly') || !parts.some(p => p.toLowerCase() === 'samesite=strict') || parts.some(p => /^domain=/i.test(p)) || (http.origin.startsWith('https:') && !secure) || !hostPrefixed) throw new CliError('protocol-error', 'Unsafe or malformed independent session cookie.');
+  store.save({ origin: http.origin, cookieName, cookie, actor: user.actor, user }); return { user };
 }
 export async function settings(http: Http, session: Session): Promise<Json> {
   const { data } = await http.request('/api/account/v1', 'GET', null, { session, actor: false }, false);
