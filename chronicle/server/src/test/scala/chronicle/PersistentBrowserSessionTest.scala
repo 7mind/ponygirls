@@ -28,8 +28,8 @@ class PersistentBrowserSessionTest extends munit.FunSuite {
     }
     def browserPost(path: String,cookie: String): IO[Reply]=post(path,List("Origin"->config.allowedOrigin,"Cookie"->cookie),"")
     def login: IO[Reply]=post("/api/login",List("Origin"->config.allowedOrigin),Wire.encode(LoginRequest.codecJson,LoginRequest("a","synthetic")).noSpaces)
-    def durable(cookie: String): IO[Boolean]=IO.blocking(services.database.transaction(c => Sql.one(c,"SELECT expires IS NULL FROM ch_sessions WHERE hash=?",Wire.hash(cookie.stripPrefix("chronicle_session=")))(_.getBoolean(1)).get))
-    def remaining(cookie: String): IO[Double]=IO.blocking(services.database.transaction(c => Sql.one(c,"SELECT extract(epoch FROM expires-clock_timestamp()) FROM ch_sessions WHERE hash=?",Wire.hash(cookie.stripPrefix("chronicle_session=")))(_.getDouble(1)).get))
+    def durable(cookie: String): IO[Boolean]=IO.blocking(services.database.transaction(c => Sql.one(c,"SELECT expires IS NULL FROM ch_sessions WHERE hash=?",Wire.hash(cookie.stripPrefix(config.sessionCookieName+"=")))(_.getBoolean(1)).get))
+    def remaining(cookie: String): IO[Double]=IO.blocking(services.database.transaction(c => Sql.one(c,"SELECT extract(epoch FROM expires-clock_timestamp()) FROM ch_sessions WHERE hash=?",Wire.hash(cookie.stripPrefix(config.sessionCookieName+"=")))(_.getDouble(1)).get))
   }
   private def fixture(ttl: Int,secure: Boolean): Resource[IO,Fixture] = for {
     _ <- Resource.eval(IO {
@@ -108,7 +108,7 @@ class PersistentBrowserSessionTest extends munit.FunSuite {
           val restarted=new Database(f.config,f.services.database.profiles)
           try {
             restarted.initialize()
-            assertEquals(new Auth(restarted,f.config).browser(logged.cookie.stripPrefix("chronicle_session=")).user.id,"a")
+            assertEquals(new Auth(restarted,f.config).browser(logged.cookie.stripPrefix(f.config.sessionCookieName+"=")).user.id,"a")
           } finally restarted.close()
         }
         logout <- f.browserPost("/api/logout",logged.cookie)

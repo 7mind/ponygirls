@@ -100,6 +100,10 @@ object IndexingCapacity {
 }
 final case class Config(listenHost: String, listenPort: Int, allowedOrigin: String, secureCookies: Boolean, jdbcUrl: String, databaseUser: String, databasePasswordFile: String, users: List[UserConfig], maxBodyBytes: Int, maxFiles: Int, maxFileBytes: Long, maxMessages: Int, sessionTtlSeconds: Int, annotation: ModelConfig, embedding: EmbeddingConfig, allowInsecureHttp: Boolean, staticTokens: List[StaticTokenConfig],indexing: IndexingCapacity,databaseLimits: JdbcLimits,accounts: Option[AccountsConfig],maxRawReadBytes: Long,maxIndexingBudgetBytes: Long,maxSmallJobBudgetBytes: Option[Long],maxRecordBytes: Long=Config.defaultMaxRecordBytes,databaseStartWaitMs: Long=DatabaseWait.defaultBound.toMillis,databaseRequestConnections: Option[Int]=None,databaseBackgroundConnections: Option[Int]=None,indexingPolicy: IndexingPolicy=IndexingPolicy.defaults) {
   def accountsEnabled: Boolean = accounts.exists(_.enabled)
+  /** The browser session cookie's name, the only one read and written. With `secureCookies` (an `https:` origin) it has the
+    * `__Host-` prefix, which browsers accept only from this exact host over HTTPS with `Secure`, `Path=/` and no `Domain`, so
+    * no other origin of the site and no plain-HTTP response can plant it; the plain-HTTP modes cannot carry the prefix. */
+  def sessionCookieName: String = if(secureCookies) Config.secureSessionCookieName else Config.plainSessionCookieName
   def jdbcConfig: JdbcConfig = JdbcConfig(jdbcUrl,databaseUser,Path.of(databasePasswordFile),databaseLimits)
   def databaseStartWait: FiniteDuration = databaseStartWaitMs.millis
   /** The pool (restart-robustness spec §5) from `databaseLimits.requestConnections` and `backgroundConnections`. */
@@ -153,6 +157,8 @@ object Config {
     * alone in a large part. The maximum keeps a message text derived from one record far below PostgreSQL's jsonb
     * string limit (256 MiB). */
   val defaultMaxRecordBytes: Long = 32L*1024*1024
+  val secureSessionCookieName: String = "__Host-chronicle"
+  val plainSessionCookieName: String = "chronicle_session"
   val minimumRecordBytes: Long = 1024L*1024
   val maximumRecordBytes: Long = 128L*1024*1024
   /** Background connections of a partitioned pool kept for short indexing work whatever long work holds. */

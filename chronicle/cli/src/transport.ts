@@ -3,7 +3,7 @@ import { ClientEnvelope } from '../../generated/typescript/chronicle/api/ClientE
 import { Operation_Hello, Operation_Pong, Operation_StartMcpTest, Operation_CancelMcpTest, Operation_ReadMcpTest, type Operation } from '../../generated/typescript/chronicle/api/Operation.js';
 import { Result_Error, Result_Hello, Result_Ping, Result_McpTestRun, type Result } from '../../generated/typescript/chronicle/api/Result.js';
 import { CliError, definiteFailure, jobUncertain, RemoteError, remoteFailure, uncertain, type ServerFailure } from './errors.js';
-import { MAX_BYTES, type Session } from './files.js';
+import { MAX_BYTES, sessionCookie, type Session } from './files.js';
 import { isObject, parseJson, type Json } from './json.js';
 import { decodeWire, encodeWire, schema, sameUuid, validateResponse } from './wire.js';
 export function origin(raw: string | null, allowHttp: boolean): string {
@@ -89,7 +89,7 @@ export class Http {
     const secrets = [...(options.secrets ?? []), ...(auth === null ? [] : 'token' in auth ? [auth.token] : [auth.session.cookie])];
     const headers: Record<string, string> = { 'Accept': 'application/json, text/event-stream', 'Origin': this.origin };
     if (method === 'POST') headers['Content-Type'] = 'application/json';
-    if (auth !== null) { if ('token' in auth) { headers['Authorization'] = `Bearer ${auth.token}`; headers['MCP-Protocol-Version'] = '2025-11-25'; } else { headers['Cookie'] = `chronicle_session=${auth.session.cookie}`; if (auth.actor) headers['X-Account-Actor'] = auth.session.actor; } }
+    if (auth !== null) { if ('token' in auth) { headers['Authorization'] = `Bearer ${auth.token}`; headers['MCP-Protocol-Version'] = '2025-11-25'; } else { headers['Cookie'] = sessionCookie(auth.session); if (auth.actor) headers['X-Account-Actor'] = auth.session.actor; } }
     if (path === ACCOUNT_PATH || path.startsWith(`${ACCOUNT_PATH}/`)) headers[ACCOUNT_SCOPES_HEADER] = 'all';
     let sent = false;
     try {
@@ -165,7 +165,7 @@ export async function websocket(origin: string, session: Session, operation: Ope
   const WebSocketClass = WebSocket as unknown as typeof import('undici-types').WebSocket; const dispatcher = answerDispatcher();
   const serverFailure = (message: string): ServerFailure => ({ message, secrets: [session.cookie] });
   return new Promise<Result>((resolve, reject) => {
-    const socket = new WebSocketClass(`${origin.replace(/^http/, 'ws')}/api/ws`, { headers: { Origin: origin, Cookie: `chronicle_session=${session.cookie}` }, dispatcher });
+    const socket = new WebSocketClass(`${origin.replace(/^http/, 'ws')}/api/ws`, { headers: { Origin: origin, Cookie: sessionCookie(session) }, dispatcher });
     let sent = false; let finished = false; let negotiated = false;
     let activeId = requestId; let activeOperation = operation; let poll: NodeJS.Timeout | null = null; let timer: NodeJS.Timeout | null = null;
     const events: import('../../generated/typescript/chronicle/api/McpTestEvent.js').McpTestEvent[] = []; let eventBytes = 0; let sequence = 0n;

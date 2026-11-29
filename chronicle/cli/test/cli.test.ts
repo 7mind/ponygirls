@@ -713,7 +713,7 @@ test('a busy range is retried after Retry-After (capped, announced, bounded) wit
   try {
     const out = join(f.root, 'out'); mkdirSync(out); const waits: number[] = []; const notices: string[] = [];
     const pause = { wait: async (milliseconds: number) => { waits.push(milliseconds); }, notify: async (line: string) => { notices.push(line); } };
-    const session = { origin: f.origin, cookie: COOKIE, actor: USER.actor, user: USER }; const http = new Http(f.origin, new Deadline(10000));
+    const session = { origin: f.origin, cookieName: 'chronicle_session' as const, cookie: COOKIE, actor: USER.actor, user: USER }; const http = new Http(f.origin, new Deadline(10000));
     busy = 2; const saved = await download(http, session, { sessionId: ID, revision: null, file: 0, output: join(out, 'large.jsonl') }, 10000, pause);
     assert.deepEqual(saved, { sessionId: ID, revision: 1, file: 0, path: join(out, 'large.jsonl'), bytes: String(large.length), sha256: sha256(large) }); assert.equal(sha256(readFileSync(join(out, 'large.jsonl'))), sha256(large));
     const second = `${RAW_RANGE_BYTES}-${RAW_RANGE_BYTES + 4}`;

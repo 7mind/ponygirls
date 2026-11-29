@@ -21,7 +21,7 @@ final class Http(config: Config,auth: Auth,app: Application,archive: SessionArch
   private val normalCloseCode = 1000
   private def header(r: Request[IO],key: String): Option[String] = r.headers.get(CIString(key)).map(_.head.value)
   private def origin(r: Request[IO],required: Boolean): Unit = Check(header(r,"Origin").contains(config.allowedOrigin) || (!required && header(r,"Origin").isEmpty),"forbidden","Origin not allowed")
-  private def cookie(r: Request[IO]): String = r.cookies.find(_.name=="chronicle_session").map(_.content).getOrElse("")
+  private def cookie(r: Request[IO]): String = r.cookies.find(_.name==config.sessionCookieName).map(_.content).getOrElse("")
   private def bearer(r: Request[IO]): Identity = { Check(cookie(r).isEmpty,"forbidden","cookie and bearer transports are separate"); val value = header(r,"Authorization").getOrElse(""); Check(value.startsWith("Bearer "),"unauthorized","bearer credential required"); auth.bearer(value.substring(7)) }
   private def noUrlSecrets(r: Request[IO]): Unit = Check(r.uri.query.isEmpty,"invalid","query parameters are not supported")
   private def boundedBody(r: Request[IO],maximum: Int): IO[String] = boundedBytes(r,maximum).map(bytes => new String(bytes,java.nio.charset.StandardCharsets.UTF_8))
@@ -30,7 +30,7 @@ final class Http(config: Config,auth: Auth,app: Application,archive: SessionArch
     r.body.take(maximum.toLong+1).compile.to(Array).timeout(30.seconds).map { bytes => Check(bytes.length<=maximum,"too-large","request body too large"); bytes }
   }
   private def json(status: Status,j: io.circe.Json): Response[IO] = Response[IO](status).withEntity(j.noSpaces).putHeaders(Header.Raw(CIString("Content-Type"),"application/json"),Header.Raw(CIString("Cache-Control"),"no-store"))
-  private def sessionCookie(secret: String,maxAge: Long): ResponseCookie = ResponseCookie("chronicle_session",secret,path=Some("/"),maxAge=Some(maxAge),secure=config.secureCookies,httpOnly=true,sameSite=Some(SameSite.Strict))
+  private def sessionCookie(secret: String,maxAge: Long): ResponseCookie = ResponseCookie(config.sessionCookieName,secret,path=Some("/"),maxAge=Some(maxAge),secure=config.secureCookies,httpOnly=true,sameSite=Some(SameSite.Strict))
   private def failure(d: DomainError): Response[IO] = {
     val status = d.code match { case "unauthorized" | "totp-required" => Status.Unauthorized; case "forbidden" | "pending-approval" => Status.Forbidden; case "not-found" => Status.NotFound; case "conflict" | "base-mismatch" | "upload-busy" | "content-mismatch" | "upload-expired" => Status.Conflict; case "gone" => Status.Gone; case "too-large" | "record-too-large" => Status.PayloadTooLarge; case "range-not-satisfiable" => Status.RangeNotSatisfiable; case "rate-limited" => Status.TooManyRequests; case "unavailable" => Status.ServiceUnavailable; case _ => Status.BadRequest }
     val r = json(status,Wire.encode(Failure.codecJson,Failure(d.code,d.detail)))
@@ -40,7 +40,7 @@ final class Http(config: Config,auth: Auth,app: Application,archive: SessionArch
     noUrlSecrets(r)
     def count(name: String): Int = r.headers.headers.count(_.name==CIString(name))
     Check(count("Origin")<=1 && count("Host")==1 && count("Cookie")<=1,"forbidden","ambiguous browser credentials")
-    Check(r.cookies.count(_.name=="chronicle_session")<=1,"forbidden","ambiguous browser credentials")
+    Check(r.cookies.count(_.name==config.sessionCookieName)<=1,"forbidden","ambiguous browser credentials")
     Check(count("Authorization")==0,"forbidden","browser session required")
     origin(r,mutating)
     val configured=java.net.URI.create(config.allowedOrigin)

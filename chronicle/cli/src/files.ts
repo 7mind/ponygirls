@@ -5,7 +5,16 @@ import { CliError } from './errors.js';
 import { isObject, parseJson } from './json.js';
 export const MAX_BYTES = 8 * 1024 * 1024;
 export interface Environment { readonly [key: string]: string | undefined }
-export interface Session { origin: string; cookie: string; actor: string; user: { id: string; login: string; displayName: string; actor: string } }
+/** The session cookie's names: `__Host-chronicle` from a server on HTTPS, `chronicle_session` from a server before that
+  * change or in a plain-HTTP mode. */
+export const SESSION_COOKIE_NAMES = ['__Host-chronicle', 'chronicle_session'] as const;
+export type SessionCookieName = typeof SESSION_COOKIE_NAMES[number];
+/** The name of a session stored before sessions stored their cookie's name. */
+const UNNAMED_SESSION_COOKIE: SessionCookieName = 'chronicle_session';
+function sessionCookieName(value: unknown): SessionCookieName | null { return SESSION_COOKIE_NAMES.find(name => name === value) ?? null; }
+export interface Session { origin: string; cookieName: SessionCookieName; cookie: string; actor: string; user: { id: string; login: string; displayName: string; actor: string } }
+/** The `Cookie` header value that presents `session`. */
+export function sessionCookie(session: Session): string { return `${session.cookieName}=${session.cookie}`; }
 function own(uid: number): boolean { return process.getuid === undefined || uid === process.getuid(); }
 function noSymlinks(path: string): void {
   if (!isAbsolute(path)) throw new CliError('state', 'An absolute filesystem path is required.');
@@ -67,7 +76,8 @@ export class SessionStore {
       if (!isObject(value) || value['origin'] !== this.origin || typeof value['cookie'] !== 'string' || !/^[A-Za-z0-9_-]{16,8192}$/.test(value['cookie']) || typeof value['actor'] !== 'string' || !isObject(value['user'])) throw new Error();
       const user = value['user']; for (const key of ['id', 'login', 'displayName', 'actor']) if (typeof user[key] !== 'string') throw new Error();
       if (user['actor'] !== value['actor']) throw new Error();
-      return value as unknown as Session;
+      const cookieName = value['cookieName'] === undefined ? UNNAMED_SESSION_COOKIE : sessionCookieName(value['cookieName']); if (cookieName === null) throw new Error();
+      return { ...(value as unknown as Session), cookieName };
     } catch { throw new CliError('credentials', 'No valid private session for this exact origin. Run chronicle login.'); }
   }
   private locked<T>(action: () => T): T {
