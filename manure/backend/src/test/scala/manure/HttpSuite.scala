@@ -35,7 +35,7 @@ final class HttpSuite extends FunSuite:
     val search = new Search(f.database.get,f.lease,config,auth,f.clock,engine,projection,None)
     val accounts = new Accounts(metadata,auth)
     new Http(config,artifacts,new Catalogue(artifacts,config.limits,f.clock),auth,f.clock,search,accounts,
-      new AccountPlane(metadata,auth,accounts,gate,hasher,f.clock))
+      new AccountPlane(metadata,auth,accounts,gate,hasher,f.clock,config.loginRatePerMinutePerIp))
   /** The adapter over accounts and artifacts that count the metadata transactions they start (each one pooled
     * database transaction); `afterCommit` follows the commit of the n-th of them. */
   private final class Counted(val http: Http,transactions: AtomicInteger):
@@ -716,7 +716,7 @@ final class HttpSuite extends FunSuite:
     def failure(body: Array[Byte]): wire.ErrorCode =
       CurrentWire.decode(wire.ServerEnvelope.codecJson,CurrentWire.parse(Exact.string(body))).result.asInstanceOf[wire.Result.Error].failure.code
     for
-      (_,session) <- accounts.login("owner","fixture-password",None)
+      (_,session) <- SignInAdmission.run(accounts.login(_,"owner","fixture-password",None))
       actor = Vector(AccountJson.actor(session.credential.userId))
       issued <- accounts.issue(session.secret,"download",actor)
       revoking = new java.util.concurrent.atomic.AtomicBoolean(false)

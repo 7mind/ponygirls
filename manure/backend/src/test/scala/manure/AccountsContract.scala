@@ -25,8 +25,8 @@ abstract class AccountsContract(postgres: Boolean) extends FunSuite:
   test("password sessions are independent durable credentials, never bearer tokens, with no clock deadline") { run { f =>
     val accounts = new Accounts(f.metadata,f.auth)
     for
-      (_,first) <- accounts.login("owner","fixture-password",None)
-      (_,second) <- accounts.login("owner","fixture-password",None)
+      (_,first) <- SignInAdmission.run(accounts.login(_,"owner","fixture-password",None))
+      (_,second) <- SignInAdmission.run(accounts.login(_,"owner","fixture-password",None))
       _ <- IO { assert(first.secret != second.secret); assert(first.secret != f.token) }
       cookie <- accounts.browser(first.secret)
       _ <- IO(assertEquals(cookie.map(_.userId),Some(f.identity.userId)))
@@ -49,19 +49,19 @@ abstract class AccountsContract(postgres: Boolean) extends FunSuite:
   test("password reauthentication replaces only a live prior session and failed login leaves it valid") { run { f =>
     val accounts = new Accounts(f.metadata,f.auth)
     for
-      (_,prior) <- accounts.login("owner","fixture-password",None)
-      _ <- rejected(accounts.login("owner","wrong-password",Some(prior.secret)),"unauthorized")
+      (_,prior) <- SignInAdmission.run(accounts.login(_,"owner","fixture-password",None))
+      _ <- rejected(SignInAdmission.run(accounts.login(_,"owner","wrong-password",Some(prior.secret))),"unauthorized")
       preserved <- accounts.browser(prior.secret)
       _ <- IO(assert(preserved.nonEmpty))
-      (_,replacement) <- accounts.login("owner","fixture-password",Some(prior.secret))
+      (_,replacement) <- SignInAdmission.run(accounts.login(_,"owner","fixture-password",Some(prior.secret)))
       old <- accounts.browser(prior.secret)
       current <- accounts.browser(replacement.secret)
       _ <- IO { assertEquals(old,None); assert(current.nonEmpty) }
-      (_,staleRecovery) <- accounts.login("owner","fixture-password",Some(prior.secret))
+      (_,staleRecovery) <- SignInAdmission.run(accounts.login(_,"owner","fixture-password",Some(prior.secret)))
       recovered <- accounts.browser(staleRecovery.secret)
       _ <- IO(assert(recovered.nonEmpty))
       _ <- Vector("invalid-cookie",SecretCodec.token(),f.token).traverse_ { previous => for
-        (_,ignored) <- accounts.login("owner","fixture-password",Some(previous))
+        (_,ignored) <- SignInAdmission.run(accounts.login(_,"owner","fixture-password",Some(previous)))
         valid <- accounts.browser(ignored.secret)
         independent <- accounts.browser(staleRecovery.secret)
         bearer <- accounts.bearer(f.token)
@@ -78,7 +78,7 @@ abstract class AccountsContract(postgres: Boolean) extends FunSuite:
       _ <- accounts.initialize()
       gate <- Semaphore[IO](1L)
       service = new Artifacts(f.metadata,f.payloads,f.config.limits,f.clock,auth,f.lease,gate,f.faults)
-      (_,prior) <- accounts.login("owner","fixture-password",None)
+      (_,prior) <- SignInAdmission.run(accounts.login(_,"owner","fixture-password",None))
       priorIdentity <- accounts.browser(prior.secret).map(_.get)
       initialized <- service.init(priorIdentity,InitUpload("replacement grants",ArtifactKind.Directory,Visibility.Internal,Vector.empty,None,Vector.empty,None,None))
       id = initialized.artifact.id
@@ -86,11 +86,11 @@ abstract class AccountsContract(postgres: Boolean) extends FunSuite:
       pending <- service.createGrant(priorIdentity,id)
       handoff <- service.createGrant(priorIdentity,id)
       (content,_) <- service.redeem(id,handoff)
-      (_,independent) <- accounts.login("replacement-owner","fixture-password",None)
+      (_,independent) <- SignInAdmission.run(accounts.login(_,"replacement-owner","fixture-password",None))
       independentIdentity <- accounts.browser(independent.secret).map(_.get)
       independentHandoff <- service.createGrant(independentIdentity,id)
       (independentContent,_) <- service.redeem(id,independentHandoff)
-      _ <- rejected(accounts.login("replacement-owner","wrong-password",Some(prior.secret)),"unauthorized")
+      _ <- rejected(SignInAdmission.run(accounts.login(_,"replacement-owner","wrong-password",Some(prior.secret))),"unauthorized")
       preserved <- accounts.browser(prior.secret)
       _ <- service.contentInfo(id,Some(content),None,None)
       _ <- f.metadata.transaction { tx =>
@@ -98,7 +98,7 @@ abstract class AccountsContract(postgres: Boolean) extends FunSuite:
         assertEquals(tx.oneTime(SecretCodec.sha256(pending)).flatMap(_.userId),Some(original.id))
         assertEquals(tx.content(SecretCodec.sha256(content)).flatMap(_.userId),Some(original.id))
       }
-      (user,replacement) <- accounts.login("replacement-owner","fixture-password",Some(prior.secret))
+      (user,replacement) <- SignInAdmission.run(accounts.login(_,"replacement-owner","fixture-password",Some(prior.secret)))
       current <- accounts.browser(replacement.secret)
       old <- accounts.browser(prior.secret)
       other <- accounts.browser(independent.secret)
@@ -129,8 +129,8 @@ abstract class AccountsContract(postgres: Boolean) extends FunSuite:
     val other = changed(f,users)
     for
       _ <- other.initialize()
-      (_,session) <- accounts.login("owner","fixture-password",None)
-      (_,otherSession) <- other.login("second-human","fixture-password",None)
+      (_,session) <- SignInAdmission.run(accounts.login(_,"owner","fixture-password",None))
+      (_,otherSession) <- SignInAdmission.run(other.login(_,"second-human","fixture-password",None))
       issued <- accounts.issue(session.secret,"terminal",Vector(ponygirls.auth.AccountJson.actor(session.credential.userId)))
       before <- accounts.read(session.secret)
       _ <- IO {
@@ -157,7 +157,7 @@ abstract class AccountsContract(postgres: Boolean) extends FunSuite:
   test("disabled/removed owners invalidate sessions and issued tokens durably across reenable") { run { f =>
     val accounts = new Accounts(f.metadata,f.auth)
     for
-      (_,session) <- accounts.login("owner","fixture-password",None)
+      (_,session) <- SignInAdmission.run(accounts.login(_,"owner","fixture-password",None))
       issued <- accounts.issue(session.secret,"revoked-by-disable",Vector(ponygirls.auth.AccountJson.actor(session.credential.userId)))
       disabled = changed(f,f.config.users.map(u => if u.id == f.identity.userId then u.copy(enabled=false) else u))
       _ <- disabled.initialize()
@@ -169,7 +169,7 @@ abstract class AccountsContract(postgres: Boolean) extends FunSuite:
       sessionReplay <- restored.browser(session.secret)
       tokenReplay <- restored.bearer(issued.secret)
       _ <- IO { assertEquals(sessionReplay,None); assertEquals(tokenReplay,None) }
-      (_,fresh) <- restored.login("owner","fixture-password",None)
+      (_,fresh) <- SignInAdmission.run(restored.login(_,"owner","fixture-password",None))
       freshToken <- restored.issue(fresh.secret,"revoked-by-remove",Vector(ponygirls.auth.AccountJson.actor(fresh.credential.userId)))
       removed = changed(f,f.config.users.filterNot(_.id == f.identity.userId))
       _ <- removed.initialize()
@@ -183,15 +183,15 @@ abstract class AccountsContract(postgres: Boolean) extends FunSuite:
     val accounts = new Accounts(f.metadata,f.auth)
     val file = f.config.users.find(_.id == f.identity.userId).get.passwordHashFile.get
     for
-      (_,session) <- accounts.login("owner","fixture-password",None)
+      (_,session) <- SignInAdmission.run(accounts.login(_,"owner","fixture-password",None))
       issued <- accounts.issue(session.secret,"survives-password-change",Vector(ponygirls.auth.AccountJson.actor(session.credential.userId)))
       original <- IO.blocking(Files.readString(file))
       _ <- IO.blocking(Files.writeString(file,Password.hash("replacement-password".toCharArray)+"\n"))
       expired <- accounts.browser(session.secret)
       token <- accounts.bearer(issued.secret)
       _ <- IO { assertEquals(expired,None); assert(token.nonEmpty) }
-      _ <- rejected(accounts.login("owner","fixture-password",None),"unauthorized")
-      (_,fresh) <- accounts.login("owner","replacement-password",None)
+      _ <- rejected(SignInAdmission.run(accounts.login(_,"owner","fixture-password",None)),"unauthorized")
+      (_,fresh) <- SignInAdmission.run(accounts.login(_,"owner","replacement-password",None))
       _ <- IO.blocking(Files.writeString(file,original))
       replay <- accounts.browser(session.secret)
       _ <- IO(assertEquals(replay,None))
@@ -202,7 +202,7 @@ abstract class AccountsContract(postgres: Boolean) extends FunSuite:
   test("publication intent revalidates credentials revoked after the initial finish lookup") { run { f =>
     val accounts = new Accounts(f.metadata,f.auth)
     for
-      (_,session) <- accounts.login("owner","fixture-password",None)
+      (_,session) <- SignInAdmission.run(accounts.login(_,"owner","fixture-password",None))
       issued <- accounts.issue(session.secret,"publication",Vector(ponygirls.auth.AccountJson.actor(session.credential.userId)))
       principal <- accounts.bearer(issued.secret).map(_.get)
       initialized <- f.artifacts.init(principal,InitUpload("publication race",ArtifactKind.Directory,Visibility.Internal,Vector.empty,None,Vector.empty,None,None))
@@ -221,7 +221,7 @@ abstract class AccountsContract(postgres: Boolean) extends FunSuite:
   test("runtime token revocation prevents grant redemption, metadata access and content reopening") { run { f =>
     val accounts = new Accounts(f.metadata,f.auth)
     for
-      (_,session) <- accounts.login("owner","fixture-password",None)
+      (_,session) <- SignInAdmission.run(accounts.login(_,"owner","fixture-password",None))
       issued <- accounts.issue(session.secret,"content-authority",Vector(ponygirls.auth.AccountJson.actor(session.credential.userId)))
       principal <- accounts.bearer(issued.secret).map(_.get)
       initialized <- f.artifacts.init(principal,InitUpload("runtime grant",ArtifactKind.Directory,Visibility.Internal,Vector.empty,None,Vector.empty,None,None))
@@ -251,7 +251,7 @@ abstract class AccountsContract(postgres: Boolean) extends FunSuite:
       s"""{"username":"$name","email":"$name@example.test","password":"synthetic account password","totpSecret":"$secret","totpCode":"$code","requireTotp":false}""").toOption.get),
       Vector.empty,None,None,"192.0.2.1")).map(_.status)
     CredentialGate.resource.use { gate =>
-      val plane = new AccountPlane(f.metadata,auth,accounts,gate,FastPasswordHasher,f.clock)
+      val plane = new AccountPlane(f.metadata,auth,accounts,gate,FastPasswordHasher,f.clock,f.config.loginRatePerMinutePerIp)
       for
         initialized <- f.artifacts.init(f.identity,InitUpload("creator",ArtifactKind.Directory,Visibility.Internal,Vector.empty,None,Vector.empty,None,None))
         _ <- f.metadata.transaction(_.put(initialized.artifact.copy(id=SecretCodec.artifactId(),createdByUser="carol")))

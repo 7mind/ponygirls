@@ -601,8 +601,9 @@ def _read_http_message(sock):
 
 class TlsEdgeProxy:
     """TLS terminator on 127.0.0.1:port forwarding plain HTTP to the
-    backend on 127.0.0.2:port with Host preserved and a single exact
-    X-Forwarded-Proto: https (incoming forwarding headers stripped)."""
+    backend on 127.0.0.2:port with Host preserved, a single exact
+    X-Forwarded-Proto: https and X-Forwarded-For set to the browser's
+    address (incoming forwarding headers stripped)."""
 
     def __init__(self, port: int, backend_ip: str, cert: str, key: str):
         import socket as _socket
@@ -679,6 +680,7 @@ class TlsEdgeProxy:
                         continue
                     out.append(line)
                 out.append("X-Forwarded-Proto: https")
+                out.append("X-Forwarded-For: " + browser.getpeername()[0])
                 out.append("Connection: close")
                 upstream = _socket.create_connection(self._backend, timeout=30)
                 try:
