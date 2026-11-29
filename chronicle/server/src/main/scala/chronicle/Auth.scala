@@ -5,7 +5,7 @@ import java.time.Instant
 import java.sql.{Connection,SQLException}
 import java.nio.file.Path
 import cats.effect.{IO,Resource}
-import ponygirls.auth.{AccountOrigin,AccountUser,AccountToken,AccountIssued,AccountJson,AccountCredential,AccountSession,AccountSessions,AccountFailure,AccountOutcome,AccountRejection,AttemptLimiter,CredentialGate,DeclaredDirectory,FailurePath,IdentityHistory,IndexingAccountTransactions,IndexingPreferenceSql,IndexingPreferences,IndexingService,ImperativeAccountApi,ImperativeAccountSql,ImperativeAccounts,ImperativeSettings,ImperativeTransactions,LoginAttempt,LoginDecision,PasswordHasher,SignedIn,TotpVault}
+import ponygirls.auth.{AccountOrigin,AccountUser,AccountToken,AccountIssued,AccountJson,AccountCredential,AccountSession,AccountSessions,AccountFailure,AccountOutcome,AccountRejection,AccountReply,AccountRequest,AttemptLimiter,CredentialGate,DeclarativeLogin,DeclaredDirectory,FailurePath,IdentityHistory,IndexingAccountTransactions,IndexingPreferenceSql,IndexingPreferences,IndexingService,ImperativeAccountApi,ImperativeAccountSql,ImperativeAccounts,ImperativeSettings,ImperativeTransactions,LoginAttempt,LoginDecision,PasswordHasher,SignedIn,TotpVault}
 
 /** Outcome of a password login. A rejection of an imperative account is a value: the transaction that counted
   * the failed attempt commits before the caller answers or raises it. */
@@ -160,10 +160,19 @@ final class Auth(db: Database, config: Config, val jobs: JobBudget, val clock: j
     val (response,secret)=login(c,LoginRequest(loginName,password))
     (accountUser(c,Identity(response.user,true,Wire.hash(secret))),secret)
   }
-  /** Configured logins only: the fallback of the shared dispatcher, which decides every other login itself. `dispatched` is
-    * the admission the dispatcher used before it fell back here (`ImperativeAccountApi.login`): required, so that no caller
-    * verifies outside the window; not used a second time. */
-  def configuredAccountLogin(dispatched: LoginAttempt,loginName: String,password: String): (AccountUser,String) = db.transaction(c => configuredAccountLogin(c,loginName,password))
+  /** The existing password login of a configured user, for the configured logins the shared dispatcher hands back. Private:
+    * only `dispatchedLogin` hands it out, to the dispatcher, together with the admission the dispatcher uses first. */
+  private val configuredFallback: DeclarativeLogin = new DeclarativeLogin {
+    def login(login: String,password: String,previous: Option[String]): IO[SignedIn] = IO.blocking {
+      val (user,secret)=db.transaction(c => configuredAccountLogin(c,login,password))
+      val hash=Wire.hash(secret)
+      SignedIn(user,AccountSession(AccountCredential(user.id,user.userType,hash,hash,true),secret))
+    }.adaptError { case d: DomainError => AccountFailure(d.code) }
+  }
+  /** `POST /login` with imperative accounts on: the shared dispatcher's sign-in (`ImperativeAccountApi.login`), which uses
+    * `attempt` first and decides every login but a configured one, for which it calls the configured fallback once. */
+  def dispatchedLogin(api: ImperativeAccountApi,attempt: LoginAttempt,access: ImperativeAccess,request: AccountRequest): IO[AccountReply] =
+    api.login(attempt,access.settings,access.declared,imperative(access),configuredFallback,request)
   /** `attempt` is used first. */
   def accountLogin(attempt: LoginAttempt,loginName: String,password: String): (AccountUser,String) = {
     attempt.use()

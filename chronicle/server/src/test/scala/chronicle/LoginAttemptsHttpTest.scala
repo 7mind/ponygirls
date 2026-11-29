@@ -282,21 +282,37 @@ final class LoginAttemptsHttpTest extends munit.FunSuite {
     } }.unsafeRunSync()
   }
 
-  test("Chronicle's verifying functions use their admission first: a second use verifies nothing and touches no database") {
-    fixture(Settings(accounts=false,approval=false),now()).use { f => IO.blocking {
-      val verifications=List[(String,ponygirls.auth.LoginAttempt => Unit)](
-        "the legacy sign-in" -> (attempt => { f.auth.legacyLogin(attempt,LoginRequest("a","synthetic"),None); () }),
-        "the account sign-in" -> (attempt => { f.auth.accountLogin(attempt,"a","synthetic"); () }))
-      verifications.foreach { (what,verify) =>
-        Fixtures.admitted { attempt =>
-          verify(attempt)
-          val before=f.recorder.recorded.size
-          val second=intercept[IllegalStateException](verify(attempt))
-          assertEquals(second.getMessage,"a sign-in admission was used twice",s"$what: the second use")
-          assertEquals(f.recorder.recorded.size,before,s"$what: the second use touched the database")
+  /** Every public entry to a password verification for a caller without a session, with the outcome of a first use: the
+    * functions that use their admission first, and in imperative mode the dispatcher's sign-in, whose configured fallback
+    * only it hands out. Each runs its verification inside a transaction of `Auth`'s database. */
+  private def entries(f: Fixture): List[(String,ponygirls.auth.LoginAttempt => Int)] = {
+    val legacy="the legacy sign-in" -> ((attempt: ponygirls.auth.LoginAttempt) => { f.auth.legacyLogin(attempt,LoginRequest("a","synthetic"),None); 200 })
+    val account="the account sign-in" -> ((attempt: ponygirls.auth.LoginAttempt) => { f.auth.accountLogin(attempt,"a","synthetic"); 200 })
+    def dispatched(login: String,password: String)(attempt: ponygirls.auth.LoginAttempt): Int = {
+      val body=io.circe.Json.obj("login"->io.circe.Json.fromString(login),"password"->io.circe.Json.fromString(password))
+      f.auth.dispatchedLogin(f.plane.api,attempt,f.plane.access.get,ponygirls.auth.AccountRequest("POST","/login",Some(body),Vector.empty,None,None,"192.0.2.250")).unsafeRunSync().status
+    }
+    List(legacy,account)++f.plane.access.toList.flatMap(_ => List(
+      "the dispatcher's sign-in of a configured account (its fallback)" -> dispatched("a","synthetic"),
+      "the dispatcher's sign-in of an in-service account" -> dispatched(f.config.users.head.id+"-unknown","synthetic")))
+  }
+  List(false,true).foreach { accounts =>
+    test(s"every public entry to a password verification uses its admission first: a repeat reaches neither the database nor a verification (accounts=$accounts)") {
+      fixture(Settings(accounts,approval=false),now()).use { f => IO.blocking {
+        entries(f).foreach { (what,verify) =>
+          Fixtures.admitted { attempt =>
+            val first=f.recorder.recorded.size
+            val status=verify(attempt)
+            assert(f.recorder.recorded.drop(first).contains(Recorded.Began),s"$what: the first use began no transaction")
+            assert(status==200 || status==401,s"$what: the first use answered $status")
+            val before=f.recorder.recorded.size
+            val second=intercept[IllegalStateException](verify(attempt))
+            assertEquals(second.getMessage,"a sign-in admission was used twice",s"$what: the second use")
+            assertEquals(f.recorder.recorded.size,before,s"$what: the second use began a transaction or prepared a statement")
+          }
         }
-      }
-    }}.unsafeRunSync()
+      }}.unsafeRunSync()
+    }
   }
 
   /** What compiling a call of the dispatcher's configured fallback from outside `Auth` reports (empty: it compiles). */
