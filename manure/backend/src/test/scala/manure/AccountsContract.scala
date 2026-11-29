@@ -6,7 +6,7 @@ import cats.effect.unsafe.implicits.global
 import cats.syntax.all.*
 import java.nio.file.Files
 import munit.FunSuite
-import ponygirls.auth.{AccountFailure,AccountRequest,CredentialGate,FastPasswordHasher,Password,Secrets,Totp}
+import ponygirls.auth.{AccountFailure,AccountRequest,CredentialGate,FastPasswordHasher,LoginAttempt,Password,Secrets,Totp}
 
 /** Specified-origin behavioral blackbox contract; same cases against the
   * handwritten metadata dummy and production PostgreSQL/root/FS adapter.
@@ -261,6 +261,39 @@ abstract class AccountsContract(postgres: Boolean) extends FunSuite:
         dave = UserConfig("dave","human",Vector.empty,"",login=Some("dave-login"),passwordHashFile=users.head.passwordHashFile)
         _ <- rejected(new Accounts(f.metadata,new Auth(users :+ dave,Some(settings))).initialize(),"config")
         _ <- rejected(new Accounts(f.metadata,new Auth(users :+ dave)).initialize(),"config")
+      yield ()
+    }
+  }}
+
+  test("a declared password is verified for a caller without a session only through Accounts.login and the dispatcher's sign-in, each consuming its admission first: no member hands out a verifier, and a second use of one admission verifies nothing") { run { f =>
+    assert(compileErrors("(accounts: Accounts,attempt: LoginAttempt) => accounts.declarative(attempt)").nonEmpty,"Accounts hands out a declared verifier")
+    assert(compileErrors("(accounts: Accounts,attempt: LoginAttempt) => accounts.login(attempt,\"owner\",\"fixture-password\",None)").isEmpty,
+      "the control expression does not compile")
+    val transactions = new java.util.concurrent.atomic.AtomicInteger
+    val metadata = new Metadata:
+      def transaction[A](body: MetadataTxn => A): IO[A] = IO(transactions.incrementAndGet()) *> f.metadata.transaction(body)
+    val key = Files.writeString(f.rootPath.resolveSibling("accounts.key"),Secrets.generate())
+    val settings = AccountsConfig(true,Some(key),AccountSignupConfig(true,false,100),AccountsConfig.defaultEnrollment,"Manure (fixture)",Vector.empty)
+    val auth = new Auth(f.config.users,Some(settings))
+    val accounts = new Accounts(metadata,auth)
+    val request = AccountRequest("POST","/login",io.circe.parser.parse("""{"login":"owner","password":"fixture-password"}""").toOption,
+      Vector.empty,None,None,"192.0.2.1")
+    /** The transactions of the second use of one admission, and its outcome. */
+    def twice[A](entry: LoginAttempt => IO[A]): IO[(Int,Either[Throwable,A])] = SignInAdmission.run { attempt =>
+      entry(attempt) *> IO(transactions.get).flatMap(before => entry(attempt).attempt.map(second => (transactions.get - before,second)))
+    }
+    CredentialGate.resource.use { gate =>
+      val plane = new AccountPlane(metadata,auth,accounts,gate,FastPasswordHasher,f.clock,f.config.loginRatePerMinutePerIp)
+      for
+        _ <- accounts.initialize()
+        declared <- twice(accounts.login(_,"owner","fixture-password",None))
+        dispatched <- twice(plane.login(_,auth.imperative.get,request))
+        _ <- IO {
+          Vector("Accounts.login" -> declared,"AccountPlane.login" -> dispatched).foreach { case (entry,(count,second)) =>
+            assertEquals(count,0,s"$entry: transactions of the second use")
+            assert(second.left.exists(_.isInstanceOf[IllegalStateException]),s"$entry: the second use was not refused as a violated invariant")
+          }
+        }
       yield ()
     }
   }}
