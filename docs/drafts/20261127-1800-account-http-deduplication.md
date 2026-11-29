@@ -616,8 +616,8 @@ messages, never a header value, a cookie or a body. It pins:
 edited.
 
 **Verification (inner loop).** Chronicle backend (`chronicle/scripts/test.sh backend`, 16 groups on owned clusters): 165
-suites, 1474 cases, none failed or skipped, on `793f1107` and again on `b4f1d00c` (before the stage: 164 suites, 1464 cases;
-the characterisation adds one suite of 10). Shared JVM (`nix/tests/shared-jvm.sh`, the `jvm` part of `shared/scripts/test.sh`)
+suites, 1474 cases, none failed or skipped, on `793f1107` and again on `b4f1d00c`, the characterisation's one suite of 10 included (a full run of `4c36d43b` itself
+was not made). Shared JVM (`nix/tests/shared-jvm.sh`, the `jvm` part of `shared/scripts/test.sh`)
 on `b4f1d00c`: 56 suites, 502 cases, no failure, error or skip; `serviceAuth` 29 suites as before. Haystack JVM
 (`haystack/scripts/test-postgres-scala.sh`) on `b4f1d00c`: 43 suites, 766 cases (unchanged; `HttpAuthenticationCountTest`
 and `HttpAccountReadsTest` pass unchanged). `manureServer`, `blabberServer` and `haystackServer` `Test/compile`. Not run:
