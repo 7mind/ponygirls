@@ -1,0 +1,403 @@
+package chronicle
+
+import cats.effect.{Deferred,IO,Ref,Resource}
+import cats.effect.std.Semaphore
+import cats.effect.unsafe.implicits.global
+import cats.syntax.all.*
+import com.comcast.ip4s.{IpAddress,Port,SocketAddress}
+import distage.*
+import izumi.logstage.api.Log
+import org.http4s.{Http as _,*}
+import org.http4s.client.Client
+import org.http4s.server.websocket.WebSocketBuilder2
+import org.typelevel.ci.CIString
+import chronicle.api.LoginRequest
+import ponygirls.auth.{CredentialGate,GateOccupancy,Totp}
+import java.lang.reflect.{InvocationHandler,InvocationTargetException,Method as JavaMethod,Proxy}
+import java.nio.charset.StandardCharsets
+import java.sql.{Connection,Driver,DriverManager,DriverPropertyInfo,SQLException}
+import java.time.Instant
+import java.util.{Properties,UUID}
+import java.util.concurrent.ConcurrentLinkedQueue
+import java.util.concurrent.atomic.AtomicInteger
+import scala.jdk.CollectionConverters.*
+import scala.concurrent.duration.*
+
+/** Fix 1, part B: Chronicle's password sign-in is limited per client and its password work is bounded by the account
+  * plane's credential gate, on both sign-in routes (`POST /api/account/v1/login` and the legacy `POST /api/login`) and in
+  * both modes (imperative accounts on; accounts from the configuration only). The routes are called in process, each
+  * request from a client address of its case; the account database of `Auth` and the logger are recorded, and the clock
+  * of Chronicle's wiring is a controlled one. Assertions never print a cookie: a reply records only whether it set one.
+  */
+final class LoginAttemptsHttpTest extends munit.FunSuite {
+  override val munitTimeout=120.seconds
+  private val imperativePassword="synthetic imperative"
+  private val totpSecret="GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ"
+  private val windowSeconds=60L
+
+  private enum Recorded {
+    case Began
+    case Prepared(sql: String)
+    case Logged(level: Log.Level,text: String)
+  }
+  /** A JDBC driver in front of PostgreSQL's for the account database of `Auth`: it records each transaction's start and
+    * each statement prepared; while `fault` is armed, preparing a statement that starts with its text fails with its
+    * SQLSTATE before anything reaches the database. */
+  private final class Recorder extends Driver {
+    private val prefix="jdbc:chronicle-login-attempts:"
+    private val connections=new AtomicInteger()
+    val events=new ConcurrentLinkedQueue[Recorded]()
+    @volatile var fault: Option[(String,String)]=None
+    def url(original: String): String=prefix+original
+    def recorded: Vector[Recorded]=events.asScala.toVector
+    def acceptsURL(url: String): Boolean=url.startsWith(prefix)
+    def connect(url: String,properties: Properties): Connection =
+      if(!acceptsURL(url)) null else {
+        val delegate=DriverManager.getConnection(url.stripPrefix(prefix),properties)
+        connections.incrementAndGet()
+        Proxy.newProxyInstance(getClass.getClassLoader,Array(classOf[Connection]),new InvocationHandler {
+          def invoke(proxy: AnyRef,method: JavaMethod,args: Array[AnyRef]): AnyRef = {
+            val arguments=if(args==null) Array.empty[AnyRef] else args
+            if(method.getName=="prepareStatement") {
+              val sql=arguments(0).asInstanceOf[String]
+              events.add(Recorded.Prepared(sql))
+              fault.filter((start,_) => sql.startsWith(start)).foreach((_,state) => throw new SQLException("synthetic fault",state))
+            }
+            val result=try method.invoke(delegate,arguments*) catch { case e: InvocationTargetException => throw e.getCause }
+            if(method.getName=="setAutoCommit" && arguments(0)==java.lang.Boolean.FALSE) events.add(Recorded.Began)
+            result
+          }
+        }).asInstanceOf[Connection]
+      }
+    def getPropertyInfo(url: String,properties: Properties): Array[DriverPropertyInfo]=Array.empty
+    def getMajorVersion: Int=1
+    def getMinorVersion: Int=0
+    def jdbcCompliant: Boolean=false
+    def getParentLogger: java.util.logging.Logger=java.util.logging.Logger.getLogger("chronicle.test.login-attempts")
+  }
+  private def logger(recorder: Recorder): logstage.IzLogger = logstage.IzLogger(Log.Level.Info,List(new izumi.logstage.api.logger.LogSink {
+    def flush(entry: Log.Entry): Unit = { recorder.events.add(Recorded.Logged(entry.context.dynamic.level,entry.message.template.parts.mkString)); () }
+  }))
+  /** The clock of Chronicle's wiring in these cases: it moves only when a case moves it. */
+  private final class TestClock(start: Instant) extends java.time.Clock {
+    @volatile private var now: Instant=start
+    def advance(seconds: Long): Unit = now=now.plusSeconds(seconds)
+    def getZone: java.time.ZoneId = java.time.ZoneOffset.UTC
+    override def withZone(zone: java.time.ZoneId): java.time.Clock = this
+    override def instant(): Instant = now
+  }
+
+  private enum Route { case Account, Legacy }
+  private final case class SignInPath(route: Route,accounts: Boolean) {
+    override def toString: String = s"${if(route==Route.Account) "POST /api/account/v1/login" else "POST /api/login"} with ${if(accounts) "imperative accounts on" else "accounts from the configuration only"}"
+  }
+  private val paths: List[SignInPath] = for { accounts <- List(false,true); route <- List(Route.Account,Route.Legacy) } yield SignInPath(route,accounts)
+  private final case class Reply(status: Int,body: String,retryAfter: Option[String],cookie: Boolean)
+  private final case class Settings(accounts: Boolean,approval: Boolean)
+
+  private final class Fixture(val config: Config,val plane: AccountPlane,val recorder: Recorder,val clock: TestClock,app: HttpApp[IO],val permit: Semaphore[IO]) {
+    private val authority=java.net.URI.create(config.allowedOrigin).getRawAuthority
+    private val local=SocketAddress(IpAddress.fromString("127.0.0.1").get,Port.fromInt(config.listenPort).get)
+    def request(path: String,client: String,body: fs2.Stream[IO,Byte],cookie: Option[String]): Request[IO] =
+      Request[IO](Method.POST,Uri.unsafeFromString(path)).withBodyStream(body)
+        .putHeaders((List("Host"->authority,"Origin"->config.allowedOrigin,"Content-Type"->"application/json")++cookie.map(secret => "Cookie"->s"chronicle_session=$secret")).map((k,v) => Header.Raw(CIString(k),v))*)
+        .withAttribute(Request.Keys.ConnectionInfo,Request.Connection(local,SocketAddress(IpAddress.fromString(client).get,Port.fromInt(40000).get),false))
+    def signInRequest(route: Route,client: String,body: fs2.Stream[IO,Byte],cookie: Option[String]): Request[IO] =
+      request(route match { case Route.Account => Http.accountPrefix+"/login"; case Route.Legacy => "/api/login" },client,body,cookie)
+    def send(request: Request[IO]): IO[Reply] = app.run(request).flatMap(r => r.as[String].map(text =>
+      Reply(r.status.code,text,r.headers.get(CIString("Retry-After")).map(_.head.value),r.headers.get(CIString("Set-Cookie")).nonEmpty)))
+    def signIn(route: Route,client: String,login: String,password: String): IO[Reply] = send(signInRequest(route,client,credentials(route,login,password),None))
+    /** A sign-in body whose password field is missing. */
+    def malformed(route: Route,client: String): IO[Reply] = send(signInRequest(route,client,bytes("""{"login":"a"}"""),None))
+    def notJson(route: Route,client: String): IO[Reply] = send(signInRequest(route,client,bytes("not json"),None))
+    /** `count` malformed sign-ins of `client`, each answered 400. */
+    def fill(route: Route,client: String,count: Int): IO[Unit] = (1 to count).toList.traverse_(_ => malformed(route,client).map(reply => assertEquals(reply.status,400,"a malformed sign-in")))
+    def signup(client: String,name: String,requireTotp: Boolean): IO[Reply] = IO(Totp.code(Totp.decodeSecret(totpSecret).get,Totp.stepAt(clock.instant()))).flatMap { code =>
+      send(request(Http.accountPrefix+"/signup",client,bytes(s"""{"username":"$name","email":"$name@example.test","password":"$imperativePassword","totpSecret":"$totpSecret","totpCode":"$code","requireTotp":$requireTotp}"""),None))
+    }
+    /** `io` while preparing a statement that starts with `sql` fails with SQLSTATE `state`. */
+    def faulted[A](sql: String,state: String)(io: IO[A]): IO[A] =
+      Resource.make(IO { recorder.fault=Some(sql -> state) })(_ => IO { recorder.fault=None }).use(_ => io)
+    /** What the recorder saw while `io` ran. */
+    def observed[A](io: IO[A]): IO[(A,Vector[Recorded])] = for {
+      before <- IO(recorder.recorded.size)
+      result <- io
+      seen <- IO(recorder.recorded.drop(before))
+    } yield (result,seen)
+  }
+  private def bytes(text: String): fs2.Stream[IO,Byte] = fs2.Stream.emits(text.getBytes(StandardCharsets.UTF_8).toSeq).covary[IO]
+  private def credentials(route: Route,login: String,password: String): fs2.Stream[IO,Byte] = route match {
+    case Route.Account => bytes(io.circe.Json.obj("login"->io.circe.Json.fromString(login),"password"->io.circe.Json.fromString(password)).noSpaces)
+    case Route.Legacy => bytes(Wire.encode(LoginRequest.codecJson,LoginRequest(login,password)).noSpaces)
+  }
+  private def username(): String="u"+UUID.randomUUID().toString.take(8)
+  private def accountsKey: Resource[IO,java.nio.file.Path] = Resource.make(IO.blocking {
+    val key=java.nio.file.Files.createTempFile("chronicle-accounts-",".key")
+    try {
+      java.nio.file.Files.setPosixFilePermissions(key,java.nio.file.attribute.PosixFilePermissions.fromString("rw-------"))
+      java.nio.file.Files.writeString(key,Wire.secret())
+      key
+    } catch { case failure: Throwable => java.nio.file.Files.deleteIfExists(key); throw failure }
+  })(key => IO.blocking(java.nio.file.Files.deleteIfExists(key)).void)
+  private def clearImperative(database: Database): Unit = database.transaction { c =>
+    List("ch_sessions","ch_tokens","ch_owner_targets").foreach(table => Sql.exec(c,s"DELETE FROM $table WHERE owner IN(SELECT id FROM ponygirls_imperative_users)"))
+    Sql.exec(c,"DELETE FROM ch_users WHERE id IN(SELECT id FROM ponygirls_imperative_users)")
+    Sql.exec(c,"DELETE FROM ponygirls_imperative_users")
+  }
+  /** The instant the controlled clock starts at: now, to the second (a TOTP code computed for it is the current one). */
+  private def now(): Instant = Instant.now().truncatedTo(java.time.temporal.ChronoUnit.SECONDS)
+  private def fixture(settings: Settings,start: Instant): Resource[IO,Fixture] = for {
+    base <- Resource.eval(IO {
+      if(!sys.env.contains("CHRONICLE_TEST_JDBC"))
+        fail("PostgreSQL required: run chronicle/scripts/test-postgres.sh (or chronicle/scripts/test.sh backend), which owns the clusters and sets CHRONICLE_TEST_JDBC")
+      Fixtures.config()
+    })
+    key <- if(settings.accounts) accountsKey.map(Some(_)) else Resource.pure[IO,Option[java.nio.file.Path]](None)
+    // Imperative accounts require an enabled administrator: `a`.
+    config=base.copy(accounts=key.map(path => AccountsConfig(true,Some(path.toString),SignupConfig(true,settings.approval,AccountsConfig.defaultMaxUsers),
+      EnrollmentConfig(false,AccountsConfig.defaultEnrollmentTtlSeconds),None,Nil)),users=base.users.map(user => user.copy(admin=user.id=="a")))
+    recorder <- Resource.make(IO { val recorder=new Recorder; DriverManager.registerDriver(recorder); recorder })(recorder => IO(DriverManager.deregisterDriver(recorder)))
+    recorded <- Resource.make(IO.blocking(Fixtures.database(config.copy(jdbcUrl=recorder.url(config.jdbcUrl)),IndexProfileCatalog.current(config))))(db => IO.blocking(db.close()))
+    clock=new TestClock(start)
+    services <- {
+      val module=(_root_.chronicle.plugins.ChroniclePlugin: Module).overriddenBy(new ModuleDef {
+        make[Config].fromValue(config)
+        make[Client[IO]].fromValue(Client.fromHttpApp[IO](HttpApp.notFound[IO]))
+        make[logstage.IzLogger].fromValue(logger(recorder))
+        make[java.time.Clock].fromValue(clock)
+        make[Auth].from { (jobs: JobBudget) => new Auth(recorded,config,jobs) }
+      })
+      ChronicleInjector().produceGet[RuntimeServices](module).toCats[IO]
+    }
+    _ <- Resource.eval(IO.blocking {
+      services.database.initialize()
+      services.database.transaction(c => Sql.exec(c,"TRUNCATE ch_tokens,ch_sessions,ch_mutations CASCADE"))
+      services.database.initialize()
+    })
+    _ <- if(settings.accounts) Resource.make(IO.blocking(clearImperative(services.database)))(_ => IO.blocking(clearImperative(services.database))) else Resource.unit[IO]
+    plane <- services.http.accountPlane
+    permit <- Resource.eval(Semaphore[IO](2))
+    ws <- Resource.eval(WebSocketBuilder2[IO])
+  } yield new Fixture(config,plane,recorder,clock,services.http.routes(ws,permit,plane).orNotFound,permit)
+
+  // ---- expectations ----
+  private def rateLimitedBody(route: Route): String = route match {
+    case Route.Account => """{"error":{"code":"rate-limited","message":"rate limited"}}"""
+    case Route.Legacy => """{"code":"rate-limited","message":"too many login attempts"}"""
+  }
+  private def unavailableBody(route: Route): String = route match {
+    case Route.Account => """{"error":{"code":"unavailable","message":"unavailable"}}"""
+    case Route.Legacy => """{"code":"unavailable","message":"login capacity exhausted"}"""
+  }
+  /** The window's refusal: `429`, the route's rate-limited body, `Retry-After` `seconds`, no cookie. */
+  private def limited(route: Route,reply: Reply,seconds: Long,what: String): Unit = {
+    assertEquals(reply.status,429,s"$what: the status")
+    assertEquals(reply.body,rateLimitedBody(route),s"$what: the body")
+    assertEquals(reply.retryAfter,Some(seconds.toString),s"$what: Retry-After")
+    assert(!reply.cookie,s"$what: a cookie was set")
+  }
+  private def signedIn(reply: Reply,what: String): Unit = {
+    assertEquals(reply.status,200,s"$what: the status")
+    assert(reply.cookie,s"$what: no cookie was set")
+  }
+  /** The work `seen` shows: transactions begun, statements prepared, log lines. */
+  private def work(seen: Vector[Recorded]): Int = seen.size
+  /** The slot of the attempt `client` made is kept: nine malformed sign-ins fill the window, the next is refused. */
+  private def kept(f: Fixture,route: Route,client: String,what: String): IO[Unit] =
+    f.fill(route,client,AttemptLimiterWindow-1) *> f.malformed(route,client).map(reply => limited(route,reply,windowSeconds,s"$what: the attempt kept its slot"))
+  private val AttemptLimiterWindow=ponygirls.auth.AttemptLimiter.RequestsPerAddress
+  /** Both places of the gate's running operations held by the test until `use` ends. */
+  private def holding[A](f: Fixture)(use: IO[A]): IO[A] =
+    Deferred[IO,Unit].flatMap { release =>
+      (1 to CredentialGate.Concurrency).toList.traverse(_ => Deferred[IO,Unit].flatMap(in => f.plane.gate.run(in.complete(()) *> release.get).start.map(_ -> in))).flatMap { holders =>
+        holders.traverse_(_._2.get) *> use.guarantee(release.complete(()).void *> holders.traverse_(_._1.join.void))
+      }
+    }
+  /** Waits until the gate holds at least `count` running and waiting operations. */
+  private def occupied(f: Fixture,count: Int): IO[Unit] = GateOccupancy(f.plane.gate).flatMap(n => if(n>=count) IO.unit else IO.cede *> occupied(f,count))
+
+  // ---- the window ----
+  List(Route.Account,Route.Legacy).foreach { route =>
+    val path=SignInPath(route,accounts=false)
+    test(s"$path: the eleventh wrong password of a client within a minute is 429 with Retry-After; another client and another /64 are admitted, a /64 is one client") {
+      fixture(Settings(accounts=false,approval=false),now()).use { f => for {
+        wrong <- (1 to AttemptLimiterWindow).toList.traverse(_ => f.signIn(route,"192.0.2.10","a","wrong synthetic"))
+        _ <- IO(f.clock.advance(20))
+        refused <- f.signIn(route,"192.0.2.10","a","synthetic")
+        other <- f.signIn(route,"192.0.2.11","a","synthetic")
+        _ <- f.fill(route,"2001:db8:1:2::a",AttemptLimiterWindow)
+        neighbour <- f.signIn(route,"2001:db8:1:2::b","a","synthetic")
+        elsewhere <- f.signIn(route,"2001:db8:1:3::a","a","synthetic")
+        _ <- IO(f.clock.advance(windowSeconds-20))
+        again <- f.signIn(route,"192.0.2.10","a","synthetic")
+      } yield {
+        wrong.foreach(reply => assertEquals(reply.status,401,"a wrong password"))
+        limited(route,refused,windowSeconds-20,"the eleventh attempt")
+        signedIn(other,"another client")
+        limited(route,neighbour,windowSeconds,"another address of the same /64")
+        signedIn(elsewhere,"an address of another /64")
+        signedIn(again,"the first client after its window")
+      } }.unsafeRunSync()
+    }
+  }
+
+  paths.foreach { path =>
+    test(s"$path: a refused attempt reads no body, touches no database and logs nothing, a stale session cookie beside it included") {
+      fixture(Settings(path.accounts,approval=false),now()).use { f => for {
+        _ <- f.fill(path.route,"192.0.2.20",AttemptLimiterWindow)
+        pulled <- Ref.of[IO,Boolean](false)
+        poisoned=fs2.Stream.eval(pulled.set(true)).drain ++ fs2.Stream.raiseError[IO](new IllegalStateException("the body of a refused attempt was read"))
+        stale=Wire.secret()
+        (unread,unreadSeen) <- f.observed(f.send(f.signInRequest(path.route,"192.0.2.20",poisoned,Some(stale))))
+        read <- pulled.get
+        (looked,lookedSeen) <- f.observed(f.send(f.signInRequest(path.route,"192.0.2.20",credentials(path.route,"a","synthetic"),Some(stale))))
+      } yield {
+        assert(!read,"the body of the refused attempt was read")
+        limited(path.route,unread,windowSeconds,"the refused attempt with an unreadable body")
+        assertEquals(work(unreadSeen),0,"the refused attempt with an unreadable body: transactions, statements and log lines")
+        limited(path.route,looked,windowSeconds,"the refused attempt with a stale session cookie")
+        assertEquals(work(lookedSeen),0,"the refused attempt with a stale session cookie: transactions, statements and log lines")
+      } }.unsafeRunSync()
+    }
+  }
+
+  test("the window and the second factor read the clock of Chronicle's wiring") {
+    fixture(Settings(accounts=true,approval=false),now().plusSeconds(86400)).use { f => for {
+      signedUp <- f.signup("192.0.2.100",username(),requireTotp=false)
+      _ <- IO(assertEquals(signedUp.status,200,"a sign-up whose code is the current one on the wiring's clock"))
+      _ <- f.fill(Route.Account,"192.0.2.101",AttemptLimiterWindow)
+      refused <- f.malformed(Route.Account,"192.0.2.101")
+      _ <- IO(f.clock.advance(windowSeconds))
+      again <- f.malformed(Route.Account,"192.0.2.101")
+    } yield {
+      limited(Route.Account,refused,windowSeconds,"the eleventh attempt")
+      assertEquals(again.status,400,"the window ends a minute later on the wiring's clock")
+    } }.unsafeRunSync()
+  }
+
+  // ---- the gate ----
+  paths.foreach { path =>
+    test(s"$path: a sign-in reads its body before it waits in the account plane's gate; with eighteen admitted the next is 503 with Retry-After, verifies nothing and keeps its slot") {
+      fixture(Settings(path.accounts,approval=false),now()).use { f => for {
+        read <- Deferred[IO,Unit]
+        (first,refused,seen) <- holding(f)(for {
+          first <- f.send(f.signInRequest(path.route,"192.0.2.60",credentials(path.route,"a","synthetic") ++ fs2.Stream.exec(read.complete(()).void),None)).start
+          waited <- IO.race(first.joinWithNever,occupied(f,CredentialGate.Concurrency+1))
+          _ <- IO(assert(waited.isRight,"the sign-in did not wait in the account plane's gate"))
+          bodyRead <- read.tryGet
+          _ <- IO(assert(bodyRead.nonEmpty,"the sign-in waited in the gate before its body was read"))
+          waiters <- (1 until CredentialGate.QueueLength).toList.traverse(_ => f.plane.gate.run(IO.unit).start)
+          _ <- occupied(f,CredentialGate.Concurrency+CredentialGate.QueueLength)
+          (refused,seen) <- f.observed(f.signIn(path.route,"192.0.2.61","a","synthetic"))
+        } yield (first,refused,seen))
+        answered <- first.joinWithNever
+        _ <- kept(f,path.route,"192.0.2.61","the sign-in the full gate refused")
+      } yield {
+        assertEquals(refused.status,503,"the sign-in beyond the gate's queue: the status")
+        assertEquals(refused.body,unavailableBody(path.route),"the sign-in beyond the gate's queue: the body")
+        assertEquals(refused.retryAfter,Some("5"),"the sign-in beyond the gate's queue: Retry-After")
+        assertEquals(seen.count { case Recorded.Logged(_,_) => false; case _ => true },0,"the sign-in beyond the gate's queue: transactions and statements")
+        signedIn(answered,"the sign-in that waited in the gate")
+      } }.unsafeRunSync()
+    }
+  }
+
+  List(Route.Account,Route.Legacy).foreach { route =>
+    val path=SignInPath(route,accounts=false)
+    test(s"$path: two sign-ins that hold their bodies open do not stall a third") {
+      fixture(Settings(accounts=false,approval=false),now()).use { f =>
+        Deferred[IO,Unit].flatMap { release =>
+          val body=Wire.encode(LoginRequest.codecJson,LoginRequest("a","synthetic")).noSpaces.getBytes(StandardCharsets.UTF_8)
+          val opened=if(route==Route.Account) io.circe.Json.obj("login"->io.circe.Json.fromString("a"),"password"->io.circe.Json.fromString("synthetic")).noSpaces.getBytes(StandardCharsets.UTF_8) else body
+          def held(client: String): IO[(cats.effect.FiberIO[Reply],Deferred[IO,Unit])] = Deferred[IO,Unit].flatMap { pulling =>
+            val stream=fs2.Stream.emits(opened.take(4).toSeq).covary[IO] ++ fs2.Stream.exec(pulling.complete(()).void) ++ fs2.Stream.exec(release.get) ++ fs2.Stream.emits(opened.drop(4).toSeq)
+            f.send(f.signInRequest(route,client,stream,None)).start.map(_ -> pulling)
+          }
+          // The permit of the code before fix 1 part B: a request waiting for it shows as a negative count.
+          def waitingForPermit: IO[Unit] = f.permit.count.flatMap(n => if(n<0) IO.unit else IO.cede *> waitingForPermit)
+          (for {
+            (a,aPulling) <- held("192.0.2.30")
+            (b,bPulling) <- held("192.0.2.31")
+            _ <- aPulling.get *> bPulling.get
+            third <- f.signIn(route,"192.0.2.32","a","synthetic").start
+            outcome <- IO.race(third.joinWithNever,waitingForPermit)
+            _ <- IO(assert(outcome.isLeft,"a third sign-in waits for a permit that two open bodies hold"))
+            _ <- release.complete(())
+            answers <- List(a,b).traverse(_.joinWithNever)
+          } yield {
+            outcome.left.foreach(reply => signedIn(reply,"the third sign-in"))
+            answers.foreach(reply => signedIn(reply,"a sign-in whose body was held open"))
+          }).guarantee(release.complete(()).void)
+        }
+      }.unsafeRunSync()
+    }
+  }
+
+  // ---- what is counted ----
+  paths.foreach { path =>
+    test(s"$path: an attempt that ends signed in gives its slot back; a malformed body, a body that is not JSON, a wrong password, an error and a cancellation keep theirs") {
+      fixture(Settings(path.accounts,approval=false),now()).use { f =>
+        val route=path.route
+        for {
+          success <- f.signIn(route,"192.0.2.40","a","synthetic")
+          _ <- f.fill(route,"192.0.2.40",AttemptLimiterWindow-1)
+          tenth <- f.malformed(route,"192.0.2.40")
+          eleventh <- f.malformed(route,"192.0.2.40")
+          _ <- IO {
+            signedIn(success,"a sign-in")
+            assertEquals(tenth.status,400,"the tenth counted attempt after a sign-in is admitted")
+            limited(route,eleventh,windowSeconds,"the eleventh counted attempt")
+          }
+          malformed <- f.malformed(route,"192.0.2.41")
+          _ <- IO(assertEquals(malformed.status,400,"a body whose fields are missing")) *> kept(f,route,"192.0.2.41","a body whose fields are missing")
+          notJson <- f.notJson(route,"192.0.2.42")
+          _ <- IO(assertEquals(notJson.status,400,"a body that is not JSON")) *> kept(f,route,"192.0.2.42","a body that is not JSON")
+          wrong <- f.signIn(route,"192.0.2.43","a","wrong synthetic")
+          _ <- IO(assertEquals(wrong.status,401,"a wrong password")) *> kept(f,route,"192.0.2.43","a wrong password")
+          failed <- f.faulted("SELECT id,credential FROM ch_users","XX000")(f.signIn(route,"192.0.2.44","a","synthetic"))
+          _ <- IO {
+            route match {
+              case Route.Account => assertEquals((failed.status,failed.retryAfter),(503,Some("5")),"a sign-in whose database statement fails")
+              case Route.Legacy => assertEquals(failed.status,500,"a sign-in whose database statement fails")
+            }
+          } *> kept(f,route,"192.0.2.44","a sign-in whose database statement fails")
+          _ <- holding(f)(for {
+            cancelled <- f.signIn(route,"192.0.2.45","a","synthetic").start
+            waited <- IO.race(cancelled.joinWithNever,occupied(f,CredentialGate.Concurrency+1))
+            _ <- IO(assert(waited.isRight,"the sign-in did not wait in the account plane's gate"))
+            _ <- cancelled.cancel
+          } yield ())
+          _ <- kept(f,route,"192.0.2.45","a sign-in cancelled in the gate")
+        } yield ()
+      }.unsafeRunSync()
+    }
+  }
+
+  List(Route.Account,Route.Legacy).foreach { route =>
+    val path=SignInPath(route,accounts=true)
+    test(s"$path: a second factor still required, a pending and a locked account keep the slot") {
+      val totpCode=fixture(Settings(accounts=true,approval=false),now()).use { f =>
+        val second=username()
+        val locked=username()
+        for {
+          _ <- f.signup("192.0.2.70",second,requireTotp=true).map(reply => assertEquals(reply.status,200,"the sign-up of an account that requires a second factor"))
+          required <- f.signIn(route,"192.0.2.71",second,imperativePassword)
+          _ <- IO(assertEquals(required.status,401,"a sign-in without the second factor it requires")) *> kept(f,route,"192.0.2.71","a second factor still required")
+          _ <- f.signup("192.0.2.72",locked,requireTotp=false).map(reply => assertEquals(reply.status,200,"the sign-up of an account to lock"))
+          _ <- (1 to ponygirls.auth.LockSchedule.Password.threshold).toList.traverse_(n => f.signIn(route,s"198.51.100.$n",locked,"wrong "+imperativePassword).map(reply => assertEquals(reply.status,401,"a wrong password")))
+          refused <- f.signIn(route,"192.0.2.73",locked,imperativePassword)
+          _ <- IO(assertEquals(refused.status,429,"a sign-in of a locked account")) *> kept(f,route,"192.0.2.73","a locked account")
+        } yield ()
+      }
+      val pending=fixture(Settings(accounts=true,approval=true),now()).use { f =>
+        val applicant=username()
+        for {
+          _ <- f.signup("192.0.2.80",applicant,requireTotp=false).map(reply => assertEquals(reply.status,202,"an application"))
+          refused <- f.signIn(route,"192.0.2.81",applicant,imperativePassword)
+          _ <- IO(assertEquals(refused.status,403,"a sign-in of a pending account")) *> kept(f,route,"192.0.2.81","a pending account")
+        } yield ()
+      }
+      (totpCode *> pending).unsafeRunSync()
+    }
+  }
+}
