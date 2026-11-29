@@ -4297,7 +4297,8 @@ Observed during the build:
 24. **The model's comment of R48 is out of date in one clause**: it says the preference is one constant of the
     server's configuration "until accounts exist". Accounts exist since U8; correcting the comment needs a ruling of
     the contract's owner (section 6.2). Appendix A reproduces the model as it is.
-25. **A password sign-in is slow on the native executable; measured by the integration unit.** First observed by U12's
+25. **A password sign-in is slow on the native executable; measured by the integration unit; the CPU target decided
+    by Q242 (end of this item).** First observed by U12's
     builder: about 0.94 s per sign-in on the native executable against about 0.17 s on the JVM (`u12-final-1.md`; not
     measured by the orchestrator). The hash is PBKDF2-SHA256 with 600,000 rounds (section 11.3). The native service
     builds use the compatibility CPU baseline (`nix/pkg/services/native.nix`, `-march=compatibility`; Blabber's
@@ -4319,11 +4320,30 @@ Observed during the build:
     total, and two clients sending wrong passwords can occupy both places; whether concurrent checks run as fast as
     sequential ones was not measured. Haystack and Manure are built by the same `nix/pkg/services/native.nix` with the
     same flag and share the gate, so the same estimate is expected for them, but their sign-ins were not measured.
-    **Open, for the owner, by a decision question:** changing the baseline is one packaging decision for all three
-    services, because an executable built for level 3 does not run on CPUs below that level; the measurement behind it
-    is Blabber's alone. Nothing was changed. It makes the planned per-client login-attempt limit (the first fix of Q214, section 4.9) more important;
-    Blabber's own guard of 10 sign-ins a minute per client address (section 4.6) bounds one address, not the shared
-    gate.
+    It makes the planned per-client login-attempt limit (the first fix of Q214, section 4.9) more important; Blabber's
+    own guard of 10 sign-ins a minute per client address (section 4.6) bounds one address, not the shared gate.
+    A later measurement (Blabber, this machine, 20 password sign-ins per build) isolated the missing feature: medians
+    0.933 s for `-march=compatibility`, 0.594 s for `-march=x86-64-v3`, 0.237 s for `-march=x86-64-v3
+    -H:CPUFeatures=SHA` and 0.959 s for `-march=compatibility -H:CPUFeatures=SHA`: the toolchain's fast SHA-256 code
+    needs the SHA extensions together with level 3. **Decided by the owner, Q242** (verbatim): "Make the CPU target an
+    option of the packaging and the Home Manager module, each deployment chooses (yours could take level 3 plus SHA).
+    Default should be -march=x86-64-v3 plus SHA". **Built** (branch `feat/native-cpu-target`): the packaging's parameter
+    `cpuTarget = { march; features; }` (`nix/pkg/services/native-cpu-target.nix`, passed by each service's `package.nix`
+    to `nix/pkg/services/native.nix`), checked at evaluation against the pinned toolchain's machine types and CPU
+    features (never `native`); its default on x86-64 is `{ march = "x86-64-v3"; features = [ "SHA" ]; }`, on AArch64 the
+    oldest baseline (the packages are built for `x86_64-linux` only). The Home Manager stack's option
+    `smind.hm.services.agentic.nativeCpuTarget` chooses it for the Haystack, Manure and Blabber the module builds, with
+    the packaging's default; setting it together with an enabled service's own `package` is refused by an assertion.
+    The flake's packages and the NixOS modules use the default. The default needs x86-64 level 3 with the SHA
+    extensions (AMD Zen and later, Intel Ice Lake and later); on a CPU without one of them every command of the
+    executable exits at once with status 1 and the toolchain's message "The current machine does not support all of the
+    following CPU features that are required by the image: [...]" (observed under QEMU's user-mode emulation with CPU
+    models lacking SHA or AVX2), so the migrate unit's `check-config` fails first; no start check was added. The
+    integration driver's measurement now compares the packaged default with the oldest baseline, built through the same
+    parameter: in a run on this machine (Intel Xeon Platinum 8468, 2026-11-29, load 18 to 25) the packaged
+    executable had a median of 0.230 s (rounds 0.231 s and 0.227 s, n=20), the oldest baseline 0.918 s (0.962 s and
+    0.903 s, n=20). Chronicle's and Rites' native executables are still built for the oldest baseline
+    (`-march=compatibility`).
 26. **The recorded limits of P8** (rule 9.21): a stored message whose answer was lost is shown twice, once from
     history and once as "Not confirmed", until Retry, because `Message` carries no request id and the page does not
     guess; recipients stay in the composer after Send; only active participants can be picked; Leave has no

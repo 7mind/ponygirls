@@ -5,6 +5,10 @@ Python ≥3.12, stdlib only, no runtime dependencies.
 Service/storage supported runtime is Linux (exclusive `data_dir` claim
 requires Linux abstract Unix sockets, fails closed elsewhere);
 CLI/MCP client portability beyond Linux is unverified.
+The native server is built by default for x86-64 level 3 with the SHA extensions (AMD Zen and later, Intel Ice Lake and later);
+on a CPU without those features it exits at once with status 1 and a message naming the required features.
+Another target: `nativeCpuTarget` of the Home Manager module or the package's `cpuTarget` argument (root README,
+`agenticServicesServer`).
 Normative spec: `CONTRACT.md` (v0.2.0 plus explicit path-mode amendment); this README is a handoff
 summary, not a second contract. Where they disagree, `CONTRACT.md` wins.
 

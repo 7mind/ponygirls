@@ -610,6 +610,38 @@ adopted: the provider uses a new marked PostgreSQL 18 state directory.
   accounts and proxy listener (port 8448) are described in
   [Blabber's README](blabber/README.md), "Deployment".
 
+  `nativeCpuTarget` chooses the CPU target of the native Haystack, Manure and
+  Blabber executables the module builds (decision Q242). Its default on x86-64,
+  `{ march = "x86-64-v3"; features = [ "SHA" ]; }`, is x86-64 level 3 with the
+  SHA extensions: in general terms AMD Zen and later, Intel Ice Lake and later
+  (a measured password sign-in of Blabber took 0.24 s instead of 0.93 s on the
+  oldest baseline). On an older host set the oldest baseline, or the newest
+  level the host has (`x86-64-v2`, `haswell`, ...):
+
+  ```nix
+  smind.hm.services.agentic.nativeCpuTarget = { march = "compatibility"; features = [ ]; };
+  ```
+
+  On a CPU without one of the target's features every command of the
+  executable exits at once with status 1, so each service's `…-migrate` unit
+  fails at its `check-config`, with this on standard error:
+
+  ```text
+  The current machine does not support all of the following CPU features that are required by the image: [CX8, CMOV, FXSR, MMX, SSE, SSE2, SSE3, SSSE3, SSE4_1, SSE4_2, POPCNT, LZCNT, AVX, AVX2, BMI1, BMI2, SHA, FMA, F16C].
+  Please rebuild the executable with an appropriate setting of the -march option.
+  ```
+
+  The list holds every feature the executable requires, not only the missing
+  ones (compare `/proc/cpuinfo`; SHA is `sha_ni` there). A service `package` set
+  explicitly is used as it is: setting `nativeCpuTarget` as well is refused by
+  an assertion; build such a package with the packaging's `cpuTarget` argument
+  instead, for example
+  `inputs.ponygirls.packages.x86_64-linux.haystack.override { cpuTarget = { march = "compatibility"; features = [ ]; }; }`.
+  The flake's packages `haystack`, `manure` and `blabber`, the OCI images built
+  from them and the NixOS modules use the default target (on NixOS set
+  `smind.services.<service>.package` to such an override). Chronicle's and Rites' native executables are still
+  built for the oldest baseline (`-march=compatibility`) and run on any x86-64.
+
 - **`homeManagerModules.chronicleServer`** — user-owned Chronicle,
   password-hash provisioning and daily backups, consuming an independently
   provisioned PostgreSQL/pgvector database. Configure
@@ -701,6 +733,9 @@ Haystack and Manure.
 
 - `x86_64-linux`: everything, including `yolo` (bubblewrap), containers, and
   the VM capability.
+  The native Haystack, Manure and Blabber executables (and the OCI images of
+  Haystack and Manure) need x86-64 level 3 with the SHA extensions by default,
+  and so does a machine that runs their checks; see `nativeCpuTarget` above.
 - `aarch64-darwin`: the agents, Pi extensions, tokemon, content packages, and
   `yolo` (= `yolo-darwin`, Seatbelt), plus Chronicle's collector CLI/dashboard.
   The Chronicle native server and managed collector daemon are Linux-only.
