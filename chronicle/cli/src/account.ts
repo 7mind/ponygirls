@@ -27,12 +27,14 @@ export function accountAcknowledgement(value: unknown): { ok: true } {
   return { ok: true };
 }
 interface CookiePair { readonly name: string; readonly value: string }
-/** A `Set-Cookie` as a browser reads it (RFC 6265 §5.2): split at `;`, each part at its first `=`, name and value trimmed;
+/** A `Set-Cookie` as a browser reads it (RFC 6265 §5.2): split at `;`, each part at its first `=`, name and value trimmed of
+  * space and horizontal tab (only those);
   * the first part is the cookie's own name and value, the others its attributes. */
 interface SetCookie extends CookiePair { readonly attributes: readonly CookiePair[] }
+function cookieTrim(text: string): string { return text.replace(/^[ \t]+|[ \t]+$/g, ''); }
 function cookiePair(text: string): CookiePair {
   const at = text.indexOf('=');
-  return at < 0 ? { name: text.trim(), value: '' } : { name: text.slice(0, at).trim(), value: text.slice(at + 1).trim() };
+  return at < 0 ? { name: cookieTrim(text), value: '' } : { name: cookieTrim(text.slice(0, at)), value: cookieTrim(text.slice(at + 1)) };
 }
 function parseSetCookie(header: string): SetCookie {
   const [first, ...attributes] = header.split(';');
@@ -46,8 +48,8 @@ export async function login(http: Http, store: SessionStore, name: string, passw
   const [cookieName, parsed] = named[0]!; const cookie = parsed.value;
   const values = (attribute: string): string[] => parsed.attributes.filter(a => a.name.toLowerCase() === attribute).map(a => a.value);
   const secure = values('secure').length > 0; const paths = values('path'); const sameSite = values('samesite');
-  // A browser accepts a __Host- cookie only with Secure, Path=/ and no Domain.
-  const hostPrefixed = cookieName !== '__Host-chronicle' || (secure && paths.length > 0 && paths.every(path => path === '/'));
+  // A browser accepts a __Host- cookie only from a secure origin, with Secure, Path=/ and no Domain.
+  const hostPrefixed = cookieName !== '__Host-chronicle' || (http.origin.startsWith('https:') && secure && paths.length > 0 && paths.every(path => path === '/'));
   if (!/^[A-Za-z0-9_-]{16,8192}$/.test(cookie) || values('httponly').length === 0 || sameSite.length === 0 || sameSite.some(value => value.toLowerCase() !== 'strict') || values('domain').length > 0 || (http.origin.startsWith('https:') && !secure) || !hostPrefixed) throw new CliError('protocol-error', 'Unsafe or malformed independent session cookie.');
   store.save({ origin: http.origin, cookieName, cookie, actor: user.actor, user }); return { user };
 }
