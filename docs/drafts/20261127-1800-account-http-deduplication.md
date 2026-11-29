@@ -1078,6 +1078,95 @@ raw path while its routes match decoded segments; nothing in this fix depends on
 (load 26.46) 56 suites, 543 cases; Haystack JVM (load 41.27) 44 suites, 770 cases; Blabber (load 21.96) 20 suites, 666
 cases (PostgreSQL 8 and 232); Chronicle and Manure `Test/compile` (load 38.08). None failed, errored or was skipped.
 
+### Part B: Chronicle
+
+On the branch `fix/login-attempts-chronicle` from part A's head `f84bba08`.
+
+**What was wrong** (read from the code at `f84bba08`, then reproduced). Chronicle has two sign-in routes, `POST
+/api/account/v1/login` and the legacy `POST /api/login`, each in two modes. With accounts from the configuration only
+neither had a per-client limit, and both verified under a permit of Chronicle's own (`Semaphore[IO](2)` made in `Main`,
+an unbounded waiting line) while holding it across the body read (up to 30 s a body), so two clients that held their
+bodies open stalled every other sign-in. With imperative accounts on, the account route read the body and looked up the
+presented session (a transaction whenever a cookie came with the request) before part A's window, and wrote its reply
+outside the bracket; the legacy route read its body inside the gate, and its verification (`Auth.legacyLogin`) took no
+admission. Chronicle's window and its second-factor and lock checks read `Clock.systemUTC()`, not the clock of its
+wiring. The account route's `503` for a failure that was not a database outage carried no `Retry-After` with accounts
+from the configuration only.
+
+**Reproductions** (commit `48418bbd`, `LoginAttemptsHttpTest`, each run on `f84bba08`; PostgreSQL, the routes called in
+process from a client address per case, `Auth`'s database and the logger recorded, a controlled clock in the wiring):
+with accounts from the configuration only, on both routes, the eleventh wrong password of a client within a minute was
+verified (`200` instead of `429` with `Retry-After: 40`); a refused attempt read its body (both routes with accounts from
+the configuration only, the account route with imperative accounts on); a sign-in did not wait in the account plane's gate
+(both routes, accounts from the configuration only) or waited in it before its body was read (the legacy route, imperative
+accounts on); two sign-ins holding their bodies open stalled a third (the permit's count turned negative: the third waited for a permit the two held); with accounts from the configuration only nothing counted (the eleventh malformed attempt after a
+sign-in `400` instead of `429`), and with imperative accounts on a body that is not JSON was not counted; a sign-up
+whose second-factor code is the current one on the wiring's clock, set a day ahead, was refused (`400` instead of `200`).
+Passed on `f84bba08` by design and kept as guards: the refused attempt and the counting case of the legacy route with
+imperative accounts on, the gate case of the account route with imperative accounts on, and a second factor still required, a pending and a locked
+account keeping their slots with imperative accounts on.
+
+**What was built** (commit `3e068591`), as the rulings of part B state it:
+
+1. One order on all four paths: the route's checks that read no body and no database (`noUrlSecrets`, Origin, no
+   `Authorization`; on the account route `accountBoundary`: Host, Origin, the cookie and header counts, `Content-Type`),
+   then the client's slot of the sign-in window (`Http.signIn`, a bracket of `AttemptLimiter.signIn`), then the body, then
+   the account plane's `CredentialGate`, then the verification, then the reply (the replacement of the previous session
+   is part of the sign-in transaction in Chronicle) and its audit lines. The bracket encloses everything after the checks,
+   the reply writer included.
+2. A refused attempt reads no body, opens no transaction, prepares no statement and writes no log line (counted on the
+   recorded database and logger, with a well-formed stale session cookie beside it as well). It answers `429` with the
+   route's rate-limited body (`{"error":{"code":"rate-limited","message":"rate limited"}}` on the account route, the
+   `Failure` `rate-limited` "too many login attempts" on the legacy route) and `Retry-After` (`Http.retryAfterSeconds`).
+   Chronicle has no request log in its HTTP layer (`Main` serves the routes without middleware); `handle` and
+   `handleAccount` resolve no caller. The one outer lookup was `accountOperation`'s session lookup, which the sign-in
+   no longer passes through: the dispatcher's sign-in reads the presented secret (`sessionSecret`), never the looked-up
+   session, so the account route passes none and looks none up, also for a sign-in that is admitted.
+3. Chronicle's permit is gone from `Main` and from `Http.routes`, which now takes the account plane only (the overload
+   without a plane, used by fixtures, is gone). All four paths verify in the plane's one gate; the body is read before
+   it. A full gate answers `503` with `Retry-After: 5` (`ImperativeAccountApi.UnavailableRetryAfterSeconds`) and
+   Chronicle's unavailable body for the route, verifies nothing, and the attempt keeps its slot. Every `503` of both
+   routes carries `Retry-After` (`AccountReplies.unavailableRetryAfter` on both).
+4. `Auth.accountLogin` and `Auth.legacyLogin` take the admission and use it before anything else; `Auth.login` (a
+   verification without one, used by the configured-only legacy route and by tests) is gone. The dispatcher's fallback
+   for a configured login, `Auth.configuredAccountLogin`, takes the admission the dispatcher used
+   (`ImperativeAccountApi.login` uses it first) and does not use it again: the shared `DeclarativeLogin` it serves has no
+   admission parameter, and the shared module is outside part B. So a path without the window does not compile, and a
+   second verification on one admission raises before it touches the database (guard case).
+5. The slot is given back only for an answer judged established structurally: the dispatcher's reply sets a session
+   (`CookieEffect.Set`), the configured login returned a session, the legacy outcome is `Established`. Kept (cases on
+   every path): a body that misses a field or is not JSON, a wrong password, a full gate, a failed statement, a sign-in
+   cancelled while it waits in the gate; with imperative accounts on also a second factor still required, a pending and
+   a locked account.
+6. `Auth` takes the clock of Chronicle's wiring (the graph's `java.time.Clock`, `Clock.systemUTC()` in production) and
+   gives it to the imperative core (second factor, locks) and to `AccountPlane.resource` (the window). This closes the
+   seam recorded at stage 5 below.
+7. Nothing else changes: `AccountHttpCharacterisationTest` passes, with one assertion changed on purpose (below).
+
+**Tests changed on purpose.** `AccountHttpCharacterisationTest` "Retry-After on the dispatcher's 429 and 503 …": the
+`429`'s `Retry-After` was pinned between bounds derived from real-time instants read around the requests (old: within
+`[earliest, latest]`); its fixture now gives `Auth` a controlled clock, which moves 15 s before the eleventh attempt, and
+the header is pinned exactly (new: `"45"`). Its sign-up and wrong TOTP codes are computed for the controlled clock's
+instant instead of `Instant.now()`; no other expected value changed. Signatures only, no assertion changed: 17 suites
+build the account plane and pass it to `Http.routes` instead of a `Semaphore` (those that used the overload without a
+plane now serve the plane's indexing routes too, which none of their cases requests); the tests' 81 calls of `Auth.login`
+go through `Fixtures.signIn` (an admission of a window of its own, then `Auth.legacyLogin`), the 4 of `Auth.accountLogin`
+through `Fixtures.admitted`; `JobOperationsHttpTest` builds its `Auth` with the system clock, as before.
+
+**What a user and an operator notice.** With accounts from the configuration only: eleven sign-ins that do not end
+signed in from one client within a minute are refused with `429` and `Retry-After` until the window ends, on both
+routes (before, unlimited); a saturated server answers a sign-in `503` with `Retry-After: 5` instead of letting it wait
+without bound, and a client that holds its body open no longer holds a verification place. In both modes: a malformed
+sign-in counts (with imperative accounts on also a body that is not JSON or is too large, refused before the window
+until now); a sign-in that succeeds does not use a slot; the account route's sign-in no longer looks up the presented
+session (one transaction less when a cookie comes with it). The client rule is part A's: behind the reverse proxy the
+right-most `X-Forwarded-For` element from a loopback peer, an IPv6 /64 as one client.
+
+**Verification (inner loop)** of the code at `3e068591`: Chronicle backend (`chronicle/scripts/test.sh backend`, 16 groups;
+load 23.79 at start) 166 suites, 1500 cases (part A's 1480 and the 20 cases of `LoginAttemptsHttpTest`). None failed,
+errored or was skipped. Not run: `scripts/verify`, native, browser, VM, the CLI and web suites (their code is unchanged),
+the real-server suites.
+
 ### Part C: Manure
 
 On the branch `fix/login-attempts-manure` from part A's head `f84bba08`: Manure's password sign-in on the mechanism
@@ -1386,7 +1475,8 @@ showed it.
   `Clock.systemUTC()` and `Auth.accountCore` passes `Clock.systemUTC()` to the imperative core; neither takes a constructor
   parameter or configuration value for it, and the graph's bound `java.time.Clock` does not reach them. The characterisation
   therefore pins the `429`'s `Retry-After` between bounds derived from instants read around the requests, not as one value at
-  a known instant, and computes its TOTP codes from the real clock, as `AccountHttpTest` does. Read; observed.
+  a known instant, and computes its TOTP codes from the real clock, as `AccountHttpTest` does. Read; observed. Fixed by fix 1, part B:
+  `Auth` takes the wiring's clock and gives it to the core and to `AccountPlane.resource`; the case pins `Retry-After` exactly.
 - Stage 5: `AccountReplies.write` writes a reply's events one `IO` each. For `AccountPlane` (Haystack, Blabber) and Manure a
   cancellation can fall between two events of one reply (a reply carries at most two: a lock beside a refused proof or a refused recovery);
   Chronicle runs the writer uncancelable. Read.
