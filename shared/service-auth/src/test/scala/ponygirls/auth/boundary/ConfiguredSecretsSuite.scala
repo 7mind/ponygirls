@@ -25,7 +25,7 @@ final class ConfiguredSecretsSuite extends munit.FunSuite {
     DeclaredUserConfig("alice", "human", "Alice", Vector(DeclaredTokenConfig("laptop", write(dir, "alice.sha", Secrets.digest(Alice)))), None, None, true, false),
     DeclaredUserConfig("bob", "agent", "Bob", Vector(DeclaredTokenConfig("worker", write(dir, "bob.sha", Secrets.digest(Bob)))), None, None, bobEnabled, false))
   private def loaded(users: Vector[DeclaredUserConfig], read: DigestRead): ConfiguredTokens =
-    DeclaredUsers.load(users, DeclaredIdRules.Haystack, read, DigestReader.Stream).fold(r => fail(s"refused: $r"), _.tokens)
+    DeclaredUsers.load(users, DeclaredIdRules.Haystack, read, DigestReader.Bounded).fold(r => fail(s"refused: $r"), _.tokens)
 
   Vector(DigestRead.Snapshot, DigestRead.PerCheck).foreach { read =>
     directory.test(s"a disabled owner's digest is configured though it authenticates nobody ($read)") { dir =>

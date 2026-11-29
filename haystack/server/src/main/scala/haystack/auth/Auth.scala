@@ -93,7 +93,7 @@ object Tokens {
     if (!Secrets.canonical(token)) throw Refused.fault(ConfigRefusal.MalformedCredentialFile)
     token
   }
-  def readDigest(path: String): String = Refused.configured(DigestReader.Stream.read(path))
+  def readDigest(path: String): String = Refused.configured(DigestReader.Bounded.read(path))
 }
 
 /** `users` are the declarative users; `imperative` exists only while the master switch `auth.accounts.enabled` is on. */
@@ -120,7 +120,7 @@ object Auth {
     // The origin checks run between the user-id checks and the remaining user checks, as before the move.
     Refused.configured(DeclaredUsers.identities(users))
     Refused.configured(config.originPolicy.checked)
-    val declared = Refused.configured(DeclaredUsers.load(users, DeclaredIdRules.Haystack, DigestRead.Snapshot, DigestReader.Stream))
+    val declared = Refused.configured(DeclaredUsers.load(users, DeclaredIdRules.Haystack, DigestRead.Snapshot, DigestReader.Bounded))
     val imperative = Refused.configured(ImperativeConfig.settings(ServiceName, config.accounts.map(accounts), declared.directory, KeyFilePolicy.LiteralStorePrefix))
     new Auth(config, declared.users, declared.directory, imperative, declared.tokens)
   }

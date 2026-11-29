@@ -118,6 +118,41 @@ class TokensTest extends munit.FunSuite {
     }
     assertEquals(intercept[Fault](Tokens.readDigest(dir.resolve("missing").toString)).code, "config")
   } }
+  test("digest files are read only as regular files: a FIFO, a link to one, a device, a directory or a socket is an unreadable credential file") { directory { dir =>
+    import cats.effect.IO
+    import cats.effect.unsafe.implicits.global
+    val good = "a" * 64
+    def refusal(path: String): String = intercept[Fault](Tokens.readDigest(path)).message
+    val (unreadable, malformed) = ("unreadable credential file", "malformed credential file")
+    // Before fix 2 a FIFO was opened: with a writer offering a digest it loaded, without one the read did not return.
+    val fifo = Fifo.make(dir.resolve("digest.fifo"))
+    val link = Files.createSymbolicLink(dir.resolve("fifo.link"), fifo)
+    Vector(fifo, link).foreach { path =>
+      Fifo.offering(path, (good + "\n").getBytes(StandardCharsets.US_ASCII))(IO(refusal(path.toString))).unsafeRunSync()
+        .fold(_ => fail(s"the reader opened the FIFO at ${path.getFileName}"), assertEquals(_, unreadable))
+    }
+    val socket = java.nio.channels.ServerSocketChannel.open(java.net.StandardProtocolFamily.UNIX)
+    try {
+      socket.bind(java.net.UnixDomainSocketAddress.of(dir.resolve("digest.sock")))
+      val folder = Files.createDirectory(dir.resolve("digest.d"))
+      val dangling = Files.createSymbolicLink(dir.resolve("dangling.link"), dir.resolve("absent"))
+      Vector("/dev/null", "/dev/zero", folder.toString, dir.resolve("digest.sock").toString, dangling.toString).foreach { path =>
+        assertEquals(refusal(path), unreadable, path)
+      }
+    } finally socket.close()
+    // Regular files: the content rule is unchanged; past 64 bytes and one LF, or not UTF-8, the file is now unreadable
+    // (the earlier reader called these malformed).
+    val nonUtf8 = good.getBytes(StandardCharsets.US_ASCII); nonUtf8(0) = 0xe1.toByte
+    Files.write(dir.resolve("non-utf8"), nonUtf8)
+    (Vector(good + "\r\n", good + " \n", good + "\n\n", good + "\n" + good + "\n", good + "x" * (2 * 1024 * 1024)).zipWithIndex
+      .map((raw, i) => write(dir, s"long$i", raw)) :+ dir.resolve("non-utf8").toString).foreach(path => assertEquals(refusal(path), unreadable, path))
+    Vector("", "abc", "A" * 64, good + " ", good.dropRight(1) + "\u0000").zipWithIndex.foreach { (raw, i) =>
+      assertEquals(refusal(write(dir, s"bad$i", raw)), malformed, i.toString)
+    }
+    val target = write(dir, "regular", good + "\n")
+    assertEquals(Tokens.readDigest(Files.createSymbolicLink(dir.resolve("regular.link"), Path.of(target)).toString), good)
+    assertEquals(Tokens.readDigest(Path.of("").toAbsolutePath.relativize(Path.of(target)).toString), good)
+  } }
 }
 
 class AuthConfigTest extends munit.FunSuite {

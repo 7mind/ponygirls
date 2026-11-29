@@ -92,7 +92,7 @@ abstract class ServiceCallersContract extends munit.FunSuite {
   private lazy val fay = DeclaredUserConfig("fay", "human", "Fay", Vector.empty, Some("fay"), Some(passwordFile("fay", EveToken)), true, false)
   private lazy val erinToken = DeclaredTokenConfig("rotation", file("erin.sha", Secrets.digest(ErinSecret)))
   private def configuration(users: Vector[DeclaredUserConfig], reinstated: Set[String] = Set.empty): ChatSnapshot = {
-    val declared = DeclaredUsers.load(users, DeclaredIdRules.Blabber, DigestRead.Snapshot, DigestReader.Stream).fold(r => fail(s"refused: $r"), identity)
+    val declared = DeclaredUsers.load(users, DeclaredIdRules.Blabber, DigestRead.Snapshot, DigestReader.Bounded).fold(r => fail(s"refused: $r"), identity)
     ChatSnapshot(declared.users, declared.directory, None, declared.tokens, Policy, reinstated)
   }
   private lazy val imperative = ImperativeSettings("chat", true, false, false, 10, Duration.ofHours(24), "Chat", Set.empty,

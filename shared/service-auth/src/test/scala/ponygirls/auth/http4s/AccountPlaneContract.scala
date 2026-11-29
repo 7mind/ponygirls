@@ -73,7 +73,7 @@ abstract class AccountPlaneContract extends munit.FunSuite {
       DeclaredUserConfig("alice", "human", "Alice", Vector(DeclaredTokenConfig("browser", write("alice.sha", Secrets.digest(Configured)))),
         Some("alice"), Some(passwordFile), true, true),
       DeclaredUserConfig("bob", "human", "Bob", bobTokens, Some("bob"), Some(passwordFile), true, false)),
-    DeclaredIdRules.Haystack, DigestRead.Snapshot, DigestReader.Stream).fold(r => fail(s"refused: $r"), identity)
+    DeclaredIdRules.Haystack, DigestRead.Snapshot, DigestReader.Bounded).fold(r => fail(s"refused: $r"), identity)
   private lazy val declared: Declared = declare(Vector.empty)
   private lazy val switchedOff = PlaneSnapshot(declared.users, declared.directory, None, declared.tokens)
   private lazy val switchedOn = switchedOff.copy(imperative = Some(ImperativeSettings("svc", false, true, false, 10, Duration.ofHours(24), "Service",

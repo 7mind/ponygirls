@@ -23,7 +23,11 @@ are required; `webRoot`, `auth.rateLimit`, `retrieval.embedding` may be null.
 Per-user `login`/`passwordHashFile` are an optional human-only pair; optional
 `enabled` defaults true. Password-only humans may use an empty `tokens` list.
 Passwords use runtime PBKDF2 hash files, never literal configuration secrets.
-Credential values are files, never config values/argv. Only the literal prefix
+Credential values are files, never config values/argv. A token's digest file (`hashFile`) is read
+only as a regular file once its symbolic links are resolved: 64 lowercase hex digits and at most one final LF
+(write it atomically, as `sha256sum agent.token | cut -d' ' -f1` does). A FIFO or other pipe, a device, a directory
+or a socket, a file longer than 64 bytes and one LF or not UTF-8 fails the load as `unreadable credential file`, a
+short or non-hex one as `malformed credential file`, at start-up and at a reload alike. Only the literal prefix
 `$CREDENTIALS_DIRECTORY/` expands to that runtime environment directory. JDBC URL
 must be `jdbc:postgresql://HOST:PORT/DB` without credentials/options. One per-host
 PG provider supplies isolated role/database/password; pgvector must be provisioned
