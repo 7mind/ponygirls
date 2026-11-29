@@ -199,7 +199,7 @@ final class LoginAttemptsHttpTest extends munit.FunSuite {
   /** The window's refusal: `429`, the route's rate-limited body, `Retry-After` `seconds`, no cookie. */
   private def limited(route: Route,reply: Reply,seconds: Long,what: String): Unit = {
     assertEquals(reply.status,429,s"$what: the status")
-    assertEquals(reply.body,rateLimitedBody(route),s"$what: the body")
+    assert(reply.body==rateLimitedBody(route),s"$what: the body differs")
     assertEquals(reply.retryAfter,Some(seconds.toString),s"$what: Retry-After")
     assert(!reply.cookie,s"$what: a cookie was set")
   }
@@ -315,12 +315,15 @@ final class LoginAttemptsHttpTest extends munit.FunSuite {
     }
   }
 
-  /** What compiling a call of the dispatcher's configured fallback from outside `Auth` reports (empty: it compiles). */
-  private def configuredFallbackCall(auth: Auth,attempt: ponygirls.auth.LoginAttempt): String =
-    compileErrors("auth.configuredAccountLogin(attempt,\"a\",\"synthetic\")")
-  test("the dispatcher's configured fallback is no public verifier: a call of it from outside Auth does not compile") {
-    val errors=configuredFallbackCall(null,null)
-    assert(errors.contains("configuredAccountLogin"),"Auth.configuredAccountLogin compiles from outside Auth")
+  /** What compiling a use of `Auth`'s configured fallback, a private `DeclarativeLogin`, from outside `Auth` reports. */
+  private def fallbackUse(auth: Auth): String = compileErrors("auth.configuredFallback.login(\"a\",\"synthetic\",None)")
+  /** What compiling a call of `Auth`'s configured verification on a transaction's connection from outside `Auth` reports. */
+  private def configuredVerification(auth: Auth,c: java.sql.Connection): String = compileErrors("auth.configuredAccountLogin(c,\"a\",\"synthetic\")")
+  List("configuredFallback" -> (() => fallbackUse(null)),"configuredAccountLogin" -> (() => configuredVerification(null,null))).foreach { (member,errors) =>
+    test(s"Auth's $member cannot be accessed from outside Auth") {
+      val reported=errors()
+      assert(reported.contains(s"$member cannot be accessed as a member of"),s"$member: the compiler does not refuse it for its access: $reported")
+    }
   }
 
   // ---- the gate ----
@@ -342,7 +345,7 @@ final class LoginAttemptsHttpTest extends munit.FunSuite {
         _ <- kept(f,path.route,"192.0.2.61","the sign-in the full gate refused")
       } yield {
         assertEquals(refused.status,503,"the sign-in beyond the gate's queue: the status")
-        assertEquals(refused.body,unavailableBody(path.route),"the sign-in beyond the gate's queue: the body")
+        assert(refused.body==unavailableBody(path.route),"the sign-in beyond the gate's queue: the body differs")
         assertEquals(refused.retryAfter,Some("5"),"the sign-in beyond the gate's queue: Retry-After")
         assertEquals(seen.count { case Recorded.Logged(_,_) => false; case _ => true },0,"the sign-in beyond the gate's queue: transactions and statements")
         signedIn(answered,"the sign-in that waited in the gate")
@@ -422,7 +425,7 @@ final class LoginAttemptsHttpTest extends munit.FunSuite {
         refused <- f.faulted("SELECT id,credential FROM ch_users","08006")(f.signIn(Route.Legacy,"192.0.2.130","a","synthetic"))
         _ <- IO {
           assertEquals(refused.status,503,"the status")
-          assertEquals(refused.body,"""{"code":"unavailable","message":"database unavailable"}""","the body")
+          assert(refused.body=="""{"code":"unavailable","message":"database unavailable"}""","the body differs")
           assertEquals(refused.retryAfter,Some("5"),"Retry-After")
           assert(!refused.cookie,"a cookie was set")
         }
@@ -482,8 +485,13 @@ final class LoginAttemptsHttpTest extends munit.FunSuite {
           _ <- IO(assertEquals(required.status,401,"a sign-in without the second factor it requires")) *> kept(f,route,"192.0.2.71","a second factor still required")
           _ <- f.signup("192.0.2.72",locked,requireTotp=false).map(reply => assertEquals(reply.status,200,"the sign-up of an account to lock"))
           _ <- (1 to ponygirls.auth.LockSchedule.Password.threshold).toList.traverse_(n => f.signIn(route,s"198.51.100.$n",locked,"wrong "+imperativePassword).map(reply => assertEquals(reply.status,401,"a wrong password")))
+          // The lock lasts a minute from the last failure; the clock moves on 15 s.
+          _ <- IO(f.clock.advance(15))
           refused <- f.signIn(route,"192.0.2.73",locked,imperativePassword)
-          _ <- IO(assertEquals(refused.status,429,"a sign-in of a locked account")) *> kept(f,route,"192.0.2.73","a locked account")
+          _ <- IO {
+            assertEquals(refused.status,429,"a sign-in of a locked account")
+            assertEquals(refused.retryAfter,Some("45"),"a sign-in of a locked account: Retry-After, the rest of the lock")
+          } *> kept(f,route,"192.0.2.73","a locked account")
         } yield ()
       }
       val pending=fixture(Settings(accounts=true,approval=true),now()).use { f =>

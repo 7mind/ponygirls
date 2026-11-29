@@ -350,7 +350,7 @@ final class AccountHttpCharacterisationTest extends munit.FunSuite {
     }
   }
 
-  test("Retry-After on the dispatcher's 429 and 503 and on a 503 raised outside the dispatcher, with its log line") {
+  test("Retry-After on the sign-in window's 429, the dispatcher's 503 and a 503 raised outside the dispatcher, with its log line") {
     fixture(Settings(accounts=true,approval=false,secure=false)).use { f =>
       val unavailable=failureBody("unavailable")
       val session="SELECT u.id,u.login FROM ch_sessions s JOIN ch_users u"
@@ -373,7 +373,7 @@ final class AccountHttpCharacterisationTest extends munit.FunSuite {
         _ <- IO {
           exactly(refused,503,unavailable,jsonHeaders(unavailable,"Retry-After"->"5"),"the dispatcher's 503")
           wrong.foreach(reply => exactly(reply,401,failureBody("unauthorized"),jsonHeaders(failureBody("unauthorized")),"a wrong password"))
-          exactly(limited,429,failureBody("rate-limited"),jsonHeaders(failureBody("rate-limited"),"Retry-After"->"45"),"the dispatcher's 429")
+          exactly(limited,429,failureBody("rate-limited"),jsonHeaders(failureBody("rate-limited"),"Retry-After"->"45"),"the sign-in window's 429")
           List(database,failed,indexing).foreach((reply,_) => exactly(reply,503,unavailable,jsonHeaders(unavailable,"Retry-After"->"5"),"a 503 outside the dispatcher"))
           assert(lines(database._2,"account request").map(line => (line.level,line.text))==Vector(Log.Level.Warn -> "account request refused: database unavailable"),
             "the database-unavailable line differs in text, level or number")
