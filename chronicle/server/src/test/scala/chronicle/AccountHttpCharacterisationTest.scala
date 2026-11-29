@@ -12,12 +12,14 @@ import org.http4s.client.Client
 import org.http4s.ember.client.EmberClientBuilder
 import org.http4s.ember.server.EmberServerBuilder
 import org.typelevel.ci.CIString
+import chronicle.api.{ClientEnvelope,LoginRequest,Operation,Result,ServerEnvelope}
 import ponygirls.auth.{AccountJson,IndexingPolicy,Secrets,Totp}
 import java.lang.reflect.{InvocationHandler,InvocationTargetException,Method as JavaMethod,Proxy}
 import java.nio.charset.StandardCharsets
 import java.sql.{Connection,Driver,DriverManager,DriverPropertyInfo,SQLException}
 import java.time.{Duration as JavaDuration,Instant}
-import java.util.Properties
+import java.util.{Properties,UUID}
+import java.util.concurrent.{CompletableFuture,CompletionStage,LinkedBlockingQueue,TimeUnit}
 import java.util.concurrent.ConcurrentLinkedQueue
 import java.util.concurrent.atomic.AtomicInteger
 import scala.jdk.CollectionConverters.*
@@ -30,6 +32,8 @@ import scala.concurrent.duration.*
   * caused it, the boundary's refusals, the cookie selection, the body rule per route, and the transactions and
   * statements each request takes. Expected bodies, cookies and lines are literals of the cases. Assertions on a header, a
   * body, a cookie or a log line report fixed messages and never their values; statuses and counts are compared as numbers.
+  * The cases named "fix 3" pin the session cookie's name per mode (`__Host-chronicle` with `secureCookies`,
+  * `chronicle_session` without) and that only that mode's name is read.
   *
   * Real time, which the production code offers no seam to control today: Chronicle's account attempt window
   * (`AccountPlane.resource` builds its `AttemptLimiter` on `Clock.systemUTC()`) and its second-factor checks (`Auth`
@@ -104,7 +108,7 @@ final class AccountHttpCharacterisationTest extends munit.FunSuite {
   private final case class Reply(status: Int,body: String,headers: Vector[(String,String)]) {
     def setCookies: Vector[String]=headers.collect { case (name,value) if name.equalsIgnoreCase("Set-Cookie") => value }
     def cookie: String=setCookies.head.takeWhile(_!=';')
-    def secret: String=cookie.stripPrefix("chronicle_session=")
+    def secret: String=cookie.drop(cookie.indexOf('=')+1)
   }
   private final case class Settings(accounts: Boolean,approval: Boolean,secure: Boolean)
   private final case class Fixture(config: Config,services: RuntimeServices,recorder: Recorder,client: Client[IO],base: String) {
@@ -205,9 +209,11 @@ final class AccountHttpCharacterisationTest extends munit.FunSuite {
     Vector("Connection"->"keep-alive","Content-Length"->length(body),"Content-Type"->"application/json","Cache-Control"->"no-store")++more
   /** 400 days in seconds, written out: the persistent cookie's lifetime. */
   private def setCookie(secret: String,secure: Boolean): String =
-    s"chronicle_session=$secret; Max-Age=34560000; Path=/; SameSite=Strict${if(secure) "; Secure" else ""}; HttpOnly"
+    s"${cookieName(secure)}=$secret; Max-Age=34560000; Path=/; SameSite=Strict${if(secure) "; Secure" else ""}; HttpOnly"
   private def clearedCookie(secure: Boolean): String =
-    s"chronicle_session=; Max-Age=0; Path=/; SameSite=Strict${if(secure) "; Secure" else ""}; HttpOnly"
+    s"${cookieName(secure)}=; Max-Age=0; Path=/; SameSite=Strict${if(secure) "; Secure" else ""}; HttpOnly"
+  /** The session cookie's name, written out: `__Host-` with `secureCookies` (HTTPS), the unprefixed name without. */
+  private def cookieName(secure: Boolean): String = if(secure) "__Host-chronicle" else "chronicle_session"
   /** The profile of the declared administrator `a` (enrollment off). */
   private val adminProfile: String = s"""{"user":${user("a")},"source":"declarative","admin":true,"email":null,"totp":{"required":false,"state":"none"},"manage":{"email":false,"password":false,"totp":false,"users":true,"enrollment":false,"reset":true}}"""
   /** The profile of an imperative account signed up by the cases (no TOTP requirement, not an administrator). */
@@ -524,6 +530,128 @@ final class AccountHttpCharacterisationTest extends munit.FunSuite {
         // declared sign-in, sign-up, imperative sign-in, policy without and with a session, profile, e-mail change, user list,
         // indexing read and choice, a wrong password
         assertEquals((all:+wrong).map((_,seen) => work(seen)),List((1,3),(1,11),(1,3),(0,0),(1,1),(2,4),(2,5),(2,7),(2,7),(2,11),(1,3)))
+      }
+    } yield () }.unsafeRunSync()
+  }
+
+  // ---- fix 3: the session cookie is `__Host-chronicle` with `secureCookies`, and only its mode's name is read ----
+  /** A browser WebSocket that sends `Cookie: cookie` and a Hello: the result of the first answer (a close before any answer
+    * reads as `transport-closed`). */
+  private def hello(f: Fixture,cookie: String): IO[Result] = IO.blocking {
+    val inbox=new LinkedBlockingQueue[Result]()
+    val client=java.net.http.HttpClient.newHttpClient()
+    try {
+      val listener=new java.net.http.WebSocket.Listener {
+        private val text=new java.lang.StringBuilder()
+        override def onText(ws: java.net.http.WebSocket,part: CharSequence,last: Boolean): CompletionStage[?] = {
+          text.append(part)
+          if(last) { inbox.offer(Wire.decode(ServerEnvelope.codecJson,Wire.parse(text.toString)).result); text.setLength(0) }
+          ws.request(1); CompletableFuture.completedFuture(null)
+        }
+        override def onClose(ws: java.net.http.WebSocket,code: Int,reason: String): CompletionStage[?] = {
+          inbox.offer(Result.Error(chronicle.api.Failure("transport-closed",""))); CompletableFuture.completedFuture(null)
+        }
+      }
+      val ws=client.newWebSocketBuilder().header("Origin",f.config.allowedOrigin).header("Cookie",cookie)
+        .buildAsync(java.net.URI.create(f.base.replace("http://","ws://")+"/api/ws"),listener).get(10,TimeUnit.SECONDS)
+      try {
+        ws.sendText(Wire.encode(ClientEnvelope.codecJson,ClientEnvelope(UUID.randomUUID(),Operation.Hello(List(Wire.versions.current)))).noSpaces,true).get(10,TimeUnit.SECONDS)
+        val answer=inbox.poll(10,TimeUnit.SECONDS)
+        assert(answer!=null,"the WebSocket did not answer the Hello")
+        answer
+      } finally ws.abort()
+    } finally client.close()
+  }
+  /** The status of an account read and the user it answers (`-` for none). */
+  private def readUser(reply: Reply): String =
+    s"${reply.status} ${Wire.parse(reply.body).hcursor.downField("user").get[String]("id").getOrElse("-")}"
+  /** The user a Hello answers, or the failure code of its refusal. */
+  private def helloUser(result: Result): Either[String,String] = result match {
+    case hello: Result.Hello => Right(hello.user.id)
+    case Result.Error(failure) => Left(failure.code)
+    case _ => Left("unexpected answer")
+  }
+
+  test("fix 3, secure mode: the legacy sign-in, the refresh and a token's issue and revoke set the cookie as __Host-chronicle") {
+    fixture(Settings(accounts=false,approval=false,secure=true)).use { f => for {
+      legacy <- f.send(Method.POST,"/api/login",Wire.encode(LoginRequest.codecJson,LoginRequest("a","synthetic")).noSpaces,f.browser(None))
+      refreshed <- f.send(Method.POST,"/api/session/refresh","",f.browser(Some(legacy.cookie)))
+      issued <- f.post("/tokens",Some(legacy.cookie),Some("a"),"""{"name":"fix3","scopes":["Read"]}""")
+      id <- IO(Wire.parse(issued.body).hcursor.downField("token").get[String]("id").fold(_ => fail("the issued token has no id"),identity))
+      revoked <- f.post(s"/tokens/$id/revoke",Some(legacy.cookie),Some("a"),"{}")
+      _ <- IO {
+        assert(legacy.status==200 && legacy.setCookies==Vector(setCookie(legacy.secret,true)) && Secrets.canonical(legacy.secret),"legacy sign-in: the session cookie differs")
+        List(refreshed -> "refresh",issued -> "token issue",revoked -> "token revoke").foreach { (reply,what) =>
+          assert(reply.status==200 && reply.setCookies==Vector(setCookie(legacy.secret,true)),s"$what: the renewed session cookie differs")
+        }
+      }
+    } yield () }.unsafeRunSync()
+  }
+
+  test("fix 3, secure mode: a cookie named chronicle_session authenticates nothing, on an account route, a raw read, the refresh, the WebSocket and beside a bearer") {
+    fixture(Settings(accounts=false,approval=false,secure=true)).use { f => for {
+      a <- f.login("a","synthetic")
+      valid="__Host-chronicle="+a.secret
+      plain="chronicle_session="+a.secret
+      raw=s"/api/raw/${UUID.randomUUID()}"
+      read <- f.get("",Some(plain))
+      rawPlain <- f.send(Method.GET,raw,"",f.browser(Some(plain)))
+      rawValid <- f.send(Method.GET,raw,"",f.browser(Some(valid)))
+      refresh <- f.send(Method.POST,"/api/session/refresh","",f.browser(Some(plain)))
+      socketPlain <- hello(f,plain)
+      socketValid <- hello(f,valid)
+      mcp=(cookie: String) => f.send(Method.POST,"/mcp","{}",List("Origin"->f.config.allowedOrigin,"Content-Type"->"application/json","Authorization"->"Bearer synthetic","Cookie"->cookie))
+      bearerPlain <- mcp(plain)
+      bearerValid <- mcp(valid)
+      _ <- IO {
+        // A raw read of a session that does not exist: 404 once authenticated. A bearer beside a session cookie: 403.
+        assertEquals(List("account read"->read.status.toString,"raw read"->rawPlain.status.toString,"raw read, __Host-chronicle"->rawValid.status.toString,
+          "refresh"->refresh.status.toString,"WebSocket"->helloUser(socketPlain).toString,"WebSocket, __Host-chronicle"->helloUser(socketValid).toString,
+          "bearer beside it"->bearerPlain.status.toString,"bearer beside __Host-chronicle"->bearerValid.status.toString),
+          List("account read"->"401","raw read"->"401","raw read, __Host-chronicle"->"404","refresh"->"401","WebSocket"->"Left(unauthorized)",
+            "WebSocket, __Host-chronicle"->"Right(a)","bearer beside it"->"401","bearer beside __Host-chronicle"->"403"))
+        exactly(read,401,failureBody("unauthorized"),jsonHeaders(failureBody("unauthorized")),"the account read with chronicle_session")
+        assert(refresh.setCookies.isEmpty,"the refused refresh set a cookie")
+      }
+    } yield () }.unsafeRunSync()
+  }
+
+  test("fix 3, secure mode: a planted chronicle_session beside the session's cookie is ignored, two __Host-chronicle are refused") {
+    fixture(Settings(accounts=false,approval=false,secure=true)).use { f => for {
+      a <- f.login("a","synthetic")
+      b <- f.login("b","synthetic")
+      valid="__Host-chronicle="+a.secret
+      planted="chronicle_session="+b.secret
+      before <- f.get("",Some(s"$valid; $planted"))
+      after <- f.get("",Some(s"$planted; $valid"))
+      socket <- hello(f,s"$planted; $valid")
+      twice <- f.get("",Some(s"$valid; __Host-chronicle=${b.secret}"))
+      rawTwice <- f.send(Method.GET,s"/api/raw/${UUID.randomUUID()}","",f.browser(Some(s"$valid; __Host-chronicle=${b.secret}")))
+      _ <- IO {
+        assertEquals(List(readUser(before),readUser(after),helloUser(socket).toString,readUser(twice),rawTwice.status.toString),
+          List("200 a","200 a",Right("a").toString,"403 -","403"),"account read planted after, before, WebSocket, two __Host-chronicle on an account route and a raw read")
+        List(before -> "planted after",after -> "planted before").foreach { (reply,what) =>
+          exactly(reply,200,accountRead("a"),jsonHeaders(accountRead("a"),"Set-Cookie"->setCookie(a.secret,true)),s"$what: the account read")
+        }
+        assertEquals(helloUser(socket),Right("a"),"the WebSocket beside a planted chronicle_session")
+        exactly(twice,403,failureBody("forbidden"),jsonHeaders(failureBody("forbidden")),"two __Host-chronicle cookies on an account route")
+        assertEquals(rawTwice.status,403,"two __Host-chronicle cookies on a raw read")
+      }
+    } yield () }.unsafeRunSync()
+  }
+
+  test("fix 3, plain-HTTP mode: the session cookie stays chronicle_session; a __Host-chronicle cookie is not read") {
+    fixture(Settings(accounts=false,approval=false,secure=false)).use { f => for {
+      a <- f.login("a","synthetic")
+      b <- f.login("b","synthetic")
+      prefixed <- f.get("",Some("__Host-chronicle="+a.secret))
+      beside <- f.get("",Some(s"${a.cookie}; __Host-chronicle=${b.secret}"))
+      socket <- hello(f,"__Host-chronicle="+a.secret)
+      _ <- IO {
+        assert(a.cookie=="chronicle_session="+a.secret,"plain-HTTP sign-in: not named chronicle_session")
+        exactly(prefixed,401,failureBody("unauthorized"),jsonHeaders(failureBody("unauthorized")),"the account read with __Host-chronicle")
+        exactly(beside,200,accountRead("a"),jsonHeaders(accountRead("a"),"Set-Cookie"->setCookie(a.secret,false)),"the account read beside a __Host-chronicle")
+        assertEquals(helloUser(socket),Left("unauthorized"),"the WebSocket with __Host-chronicle")
       }
     } yield () }.unsafeRunSync()
   }
