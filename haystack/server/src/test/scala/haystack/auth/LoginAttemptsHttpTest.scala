@@ -15,14 +15,16 @@ import java.util.concurrent.atomic.AtomicInteger
 import org.http4s.{Header,Method,Request,Response,Uri}
 import org.http4s.server.websocket.WebSocketBuilder2
 import org.typelevel.ci.CIString
-import ponygirls.auth.PasswordHasher
+import ponygirls.auth.{PasswordHasher,Secrets}
 import ponygirls.retrieval.postgres.PostgresRetrieval
 import scala.jdk.CollectionConverters.*
 
-/** Communication through the production routes and an owned PostgreSQL: the per-client window of password sign-in
-  * attempts with accounts from the configuration only, on a controlled clock. A declared user's password is verified
-  * inside one transaction of the account tables, which a wrong password rolls back; a JDBC driver registered ahead of
-  * PostgreSQL's for the test counts those rollbacks, so they count the verifications that failed. */
+/** Communication through the production routes, their request log included, and an owned PostgreSQL: the per-client
+  * window of password sign-in attempts with accounts from the configuration only, on a controlled clock. A JDBC driver
+  * registered ahead of PostgreSQL's for the test observes what the pool's connections do: how many connections it
+  * opens, the transactions begun (`setAutoCommit(false)`), committed and rolled back, and every call made on a
+  * connection. It observes the database, not the password verifier: that a refused attempt verifies no password is
+  * the shared plane's case, which counts verifications. */
 class LoginAttemptsHttpTest extends ContractSuite {
   import AuthFixtures.*
 
@@ -32,16 +34,29 @@ class LoginAttemptsHttpTest extends ContractSuite {
     def instant():Instant=now
     def advance(by:Duration):Unit=now=now.plus(by)
   }
-  /** Counts `rollback()` on the connections it opens. */
-  private final class RollbackCounter extends Driver {
+  /** Counts what the connections it opens do. */
+  private final class JdbcCounter extends Driver {
     private val postgres=new org.postgresql.Driver
+    val connections=new AtomicInteger
+    val calls=new AtomicInteger
+    val begun=new AtomicInteger
+    val commits=new AtomicInteger
     val rollbacks=new AtomicInteger
     private def counted(connection:Connection):Connection=classOf[Connection].cast(Proxy.newProxyInstance(getClass.getClassLoader,
       Array[Class[?]](classOf[Connection]),(_,method:JavaMethod,args:Array[AnyRef])=>{
-        if(method.getName=="rollback" && (args==null || args.isEmpty)) rollbacks.incrementAndGet()
-        try method.invoke(connection,(if(args==null)Array.empty[AnyRef] else args)*) catch { case failure:InvocationTargetException=>throw failure.getCause }
+        calls.incrementAndGet()
+        val none=args==null || args.isEmpty
+        method.getName match {
+          case "setAutoCommit" if !none && args(0)==java.lang.Boolean.FALSE=>begun.incrementAndGet()
+          case "commit" if none=>commits.incrementAndGet()
+          case "rollback" if none=>rollbacks.incrementAndGet()
+          case _=>()
+        }
+        try method.invoke(connection,(if(none)Array.empty[AnyRef] else args)*) catch { case failure:InvocationTargetException=>throw failure.getCause }
       }))
-    def connect(url:String,info:Properties):Connection=Option(postgres.connect(url,info)).map(counted).orNull
+    /** Everything counted so far. */
+    def snapshot:Vector[Int]=Vector(connections.get,calls.get,begun.get,commits.get,rollbacks.get)
+    def connect(url:String,info:Properties):Connection=Option(postgres.connect(url,info)).map { opened=>connections.incrementAndGet(); counted(opened) }.orNull
     def acceptsURL(url:String):Boolean=postgres.acceptsURL(url)
     def getPropertyInfo(url:String,info:Properties):Array[java.sql.DriverPropertyInfo]=postgres.getPropertyInfo(url,info)
     def getMajorVersion:Int=postgres.getMajorVersion
@@ -49,8 +64,8 @@ class LoginAttemptsHttpTest extends ContractSuite {
     def jdbcCompliant:Boolean=postgres.jdbcCompliant
     def getParentLogger:java.util.logging.Logger=postgres.getParentLogger
   }
-  private def counting[A](body:RollbackCounter=>A):A={
-    val counter=new RollbackCounter
+  private def counting[A](body:JdbcCounter=>A):A={
+    val counter=new JdbcCounter
     val registered=DriverManager.getDrivers.asScala.toVector.filter(_.isInstanceOf[org.postgresql.Driver])
     registered.foreach(DriverManager.deregisterDriver)
     DriverManager.registerDriver(counter)
@@ -64,10 +79,13 @@ class LoginAttemptsHttpTest extends ContractSuite {
     Request[IO](Method.POST,Uri.unsafeFromString("/api/account/v1/login")).withEntity(s"""{"login":"alice","password":"$password"}""")
       .putHeaders(Header.Raw(CIString("Host"),"ts.test:8445"),Header.Raw(CIString("Origin"),Secure),Header.Raw(CIString("Content-Type"),"application/json"),
         Header.Raw(CIString("X-Forwarded-For"),s"203.0.113.250, $client")).withAttribute(Request.Keys.ConnectionInfo,Proxied)
+  /** With a well-formed session cookie that names no session. */
+  private def withStaleSession(request:Request[IO]):Request[IO]=request.putHeaders(Header.Raw(CIString("Cookie"),"__Host-haystack="+Secrets.generate()))
   private def retryAfter(response:Response[IO]):Option[String]=response.headers.get(CIString("Retry-After")).map(_.head.value)
   private val WrongPassword="synthetic-wrong-password"
 
-  test("with accounts from the configuration only, a client's eleventh wrong password in a minute is 429 with Retry-After and verifies nothing; "+
+  test("with accounts from the configuration only, a client's ten wrong passwords in a minute each run one sign-in transaction that rolls back; "+
+      "the eleventh, with a stale session cookie, is 429 with Retry-After and makes no database call, its request log line included; "+
       "another client behind the same proxy is admitted, and the first again after the window") { directory { dir=>
     val auth=Auth.load(passwordConfig(dir))
     val clock=new MovableClock(Instant.parse("2026-11-27T12:00:00Z"))
@@ -81,13 +99,13 @@ class LoginAttemptsHttpTest extends ContractSuite {
         http=new Http(()=>auth,new ItemService(new PostgresItemRepository(db),(_,_)=>IO.unit),hub,None,retrieval,accounts)
         ws<-WebSocketBuilder2[IO]
         send=(request:Request[IO])=>http.routes(ws).orNotFound(request).flatMap(response=>response.bodyText.compile.string.as(response))
-        before=counter.rollbacks.get
-        wrong<-(1 to 10).toVector.traverse(_=>send(signIn("198.51.100.7",WrongPassword)).map(_.status.code))
-        _=assertEquals(wrong.distinct,Vector(401))
+        wrong<-(1 to 10).toVector.traverse(_=>IO(counter.snapshot).flatMap(before=>
+          send(signIn("198.51.100.7",WrongPassword)).map(response=>(response.status.code,counter.snapshot.zip(before).map(_-_).drop(2)))))
+        _=assertEquals(wrong.distinct,Vector((401,Vector(1,0,1))))
         _=clock.advance(Duration.ofSeconds(20))
-        refused<-send(signIn("198.51.100.7",WrongPassword))
-        _=assertEquals((refused.status.code,retryAfter(refused)),(429,Some("40")))
-        _=assertEquals(counter.rollbacks.get-before,10)
+        before=counter.snapshot
+        refused<-send(withStaleSession(signIn("198.51.100.7",WrongPassword)))
+        _=assertEquals((refused.status.code,retryAfter(refused),counter.snapshot),(429,Some("40"),before))
         other<-send(signIn("198.51.100.8",AlicePassword))
         _=assertEquals(other.status.code,200)
         stillRefused<-send(signIn("198.51.100.7",AlicePassword))

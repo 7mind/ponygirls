@@ -296,6 +296,39 @@ final class ImperativeAccountApiSuite extends munit.FunSuite {
     }
   }
 
+  test("through the bracket the services use around login, a body without its fields answers 400 and keeps its slot") {
+    withFixture { fixture =>
+      val address = fixture.address()
+      val malformed = fixture.record(fixture.api.admitLogin(address)(fixture.api.login(_, fixture.settings.get, fixture.declared, fixture.transactions,
+        fixture.declarative, AccountRequest(E.Post, "/login", json("""{"login":"alice"}"""), Vector.empty, None, None, address))))
+      assertError(malformed, 400, "invalid")
+      (1 until AttemptLimiter.RequestsPerAddress).foreach(_ => assertError(fixture.login("nobody", wrongPassword, None, address), 401, "unauthorized"))
+      assertError(fixture.login("nobody", password, None, address), 429, "rate-limited")
+    }
+  }
+
+  test("an admission is used once: a second login with it is refused before any transaction") {
+    withFixture { fixture =>
+      val address = fixture.address()
+      def login(attempt: LoginAttempt): IO[AccountReply] = fixture.api.login(attempt, fixture.settings.get, fixture.declared, fixture.transactions,
+        fixture.declarative, AccountRequest(E.Post, "/login", json(s"""{"login":"nobody","password":"$password"}"""), Vector.empty, None, None, address))
+      var second = Option.empty[Either[Throwable, AccountReply]]
+      var transactionsBetween = -1
+      val first = fixture.api.admitLogin(address) { attempt =>
+        login(attempt).flatMap { reply =>
+          val before = fixture.transactionCount
+          login(attempt).attempt.map { again =>
+            second = Some(again)
+            transactionsBetween = fixture.transactionCount - before
+            reply
+          }
+        }
+      }.unsafeRunSync()
+      assertError(first, 401, "unauthorized")
+      assertEquals((second.flatMap(_.left.toOption).map(_.getClass.getSimpleName), transactionsBetween), (Some("IllegalStateException"), 0))
+    }
+  }
+
   test("signup answers 202 without a cookie in approval mode and 200 with a session otherwise") {
     withFixture { fixture =>
       val active = fixture.signup("alice", false)

@@ -117,17 +117,23 @@ abstract class AccountPlaneContract extends munit.FunSuite {
     val transactions = new AtomicInteger
     /** Runs once, before the next transaction starts: a transaction that waits outside the store. */
     val pause = new AtomicReference[IO[Unit]](IO.unit)
+    /** Runs once, before the transaction of this number (counted from 1) starts. */
+    val pauses = new java.util.concurrent.ConcurrentHashMap[Int, IO[Unit]]
+    /** The number of a transaction that fails before it starts; 0 for none. */
+    val failing = new AtomicInteger
     /** `loginReplacing` is the only store operation that verifies a password. */
     val verifications = new AtomicInteger
     def afterCommit(failure: Throwable): Boolean = underlying.afterCommit(failure)
     def transaction[A](work: AccountStore => A): IO[A] = IO.defer(pause.getAndSet(IO.unit)) *> IO.defer {
-      transactions.incrementAndGet()
-      if (broken.get) IO.raiseError(new IllegalStateException("synthetic storage outage"))
-      else underlying.transaction { store =>
-        val recording = new Recording(store)
-        val result = work(recording)
-        if (failBeforeCommit.get && recording.indexed) throw new IllegalStateException("synthetic failure before commit")
-        result
+      val number = transactions.incrementAndGet()
+      Option(pauses.remove(number)).getOrElse(IO.unit) *> IO.defer {
+        if (broken.get || failing.get == number) IO.raiseError(new IllegalStateException("synthetic storage outage"))
+        else underlying.transaction { store =>
+          val recording = new Recording(store)
+          val result = work(recording)
+          if (failBeforeCommit.get && recording.indexed) throw new IllegalStateException("synthetic failure before commit")
+          result
+        }
       }
     }
     private final class Recording(store: AccountStore) extends AccountStore {
@@ -155,8 +161,8 @@ abstract class AccountPlaneContract extends munit.FunSuite {
   }
   /** What a world varies. */
   private final case class Choices(retryAfterOn503: Boolean, order: SecureAttribute, respond: (Status, Json) => Response[IO],
-    codes: Throwable => String)
-  private val Defaults = Choices(retryAfterOn503 = true, SecureAttribute.Last, plainJson, failureCode)
+    codes: Throwable => String, passwords: BearerSecretPasswords)
+  private val Defaults = Choices(retryAfterOn503 = true, SecureAttribute.Last, plainJson, failureCode, BearerSecretPasswords.Accepted)
 
   /** One service and plane over a store, with a fresh credential runtime (limiter windows, gate) on the fixed clock. */
   private final class World(storage: AccountStorage, runtime: ImperativeRuntime, choices: Choices) {
@@ -164,12 +170,15 @@ abstract class AccountPlaneContract extends munit.FunSuite {
     val store = new Observed(storage)
     val events = new ConcurrentLinkedQueue[AccountEvent]
     val ended = new ConcurrentLinkedQueue[String]
+    /** The next `endSession` fails. */
+    val failEnd = new AtomicBoolean(false)
     val admitted = new AtomicInteger
     val service = new DeclarativeAccountService[PlaneSnapshot](store, () => snapshot.get, runtime, IndexingService.Haystack, Indexing,
-      BearerSecretPasswords.Accepted, DeclaredInstallation.Reconciled, AccountLifecycle.Unobserved)
+      choices.passwords, DeclaredInstallation.Reconciled, AccountLifecycle.Unobserved)
     val plane = new AccountPlane[PlaneSnapshot](service, AccountPlaneSettings[PlaneSnapshot](
       current = () => snapshot.get, origins = _ => Policy, cookies = Cookies, cookieOrder = choices.order, respond = choices.respond,
-      failureCode = choices.codes, status = status, audit = event => IO(events.add(event)).void, endSession = secret => IO(ended.add(secret)).void,
+      failureCode = choices.codes, status = status, audit = event => IO(events.add(event)).void,
+      endSession = secret => IO.defer(if (failEnd.getAndSet(false)) IO.raiseError(new IllegalStateException("synthetic end failure")) else IO(ended.add(secret)).void),
       clientAddress = r => r.headers.get(CIString(ClientName)).fold("client-a")(_.head.value), admitted = _ => admitted.incrementAndGet(),
       delivered = (response, a) => response.putHeaders(Header.Raw(CIString("X-Authority"), a.authority.userId)),
       bodyTimeout = 30.seconds, retryAfterOn503 = choices.retryAfterOn503))
@@ -412,7 +421,7 @@ abstract class AccountPlaneContract extends munit.FunSuite {
   private def ninthWrongThenRefused(w: World, client: String): Unit = {
     (1 to AttemptLimiter.RequestsPerAddress - 1).foreach(n => assertEquals(attempt(w, client, WrongLogin)._1.status, Status.Unauthorized, s"wrong password $n"))
     val (refused, body) = attempt(w, client, RightLogin)
-    assertEquals((refused.status, code(body), retryAfter(refused), setCookie(refused)), (Status.TooManyRequests, Some("rate-limited"), Some(WholeWindow), None))
+    assertEquals((refused.status, code(body), retryAfter(refused), setCookie(refused).isEmpty), (Status.TooManyRequests, Some("rate-limited"), Some(WholeWindow), true))
   }
   private lazy val selfService = switchedOn.copy(imperative = switchedOn.imperative.map(_.copy(signup = true, requireApproval = false)))
   private def signUp(w: World, user: String, requireTotp: Boolean): Response[IO] = {
@@ -447,7 +456,7 @@ abstract class AccountPlaneContract extends munit.FunSuite {
       val (verifications, transactions) = (w.store.verifications.get, w.store.transactions.get)
       val pulled = new AtomicBoolean(false)
       val (refused, body) = w.send(streamed("192.0.2.1", fs2.Stream.eval(IO(pulled.set(true))).drain ++ bytes(RightLogin))).unsafeRunSync()
-      assertEquals((refused.status, code(body), retryAfter(refused), setCookie(refused)), (Status.TooManyRequests, Some("rate-limited"), Some(WholeWindow), None))
+      assertEquals((refused.status, code(body), retryAfter(refused), setCookie(refused).isEmpty), (Status.TooManyRequests, Some("rate-limited"), Some(WholeWindow), true))
       assertEquals((pulled.get, w.store.verifications.get, w.store.transactions.get, w.events.size), (false, verifications, transactions, 0))
     }}
     test(s"each outcome other than a session keeps its slot: a wrong password, a body that is no sign-in, an error ($mode)") { world() { w =>
@@ -499,12 +508,56 @@ abstract class AccountPlaneContract extends munit.FunSuite {
       val verified = w.store.verifications.get
       release.complete(()).unsafeRunSync()
       holder.joinWithNever.unsafeRunSync()
-      assertEquals((turnedAway.status, code(body), retryAfter(turnedAway), setCookie(turnedAway)),
-        (Status.ServiceUnavailable, Some("unavailable"), Some(ImperativeAccountApi.UnavailableRetryAfterSeconds.toString), None))
+      assertEquals((turnedAway.status, code(body), retryAfter(turnedAway), setCookie(turnedAway).isEmpty),
+        (Status.ServiceUnavailable, Some("unavailable"), Some(ImperativeAccountApi.UnavailableRetryAfterSeconds.toString), true))
       assertEquals(verified, 0)
       ninthWrongThenRefused(w, "192.0.2.1")
     }
   }
+  private lazy val refusingBearers = Defaults.copy(passwords = BearerSecretPasswords.Refused)
+  /** A sign-in from `client` that presents the session `previous`. */
+  private def replacing(client: String, previous: String): Request[IO] =
+    streamed(client, bytes(RightLogin)).putHeaders(Header.Raw(CIString(session(previous)._1), session(previous)._2))
+  test("a sign-in that committed its session and whose replacement of the previous session then fails keeps its slot (imperative accounts on)") {
+    world(refusingBearers) { w =>
+      w.snapshot.set(switchedOn)
+      val previous = w.login("alice")
+      w.store.failing.set(w.store.transactions.get + 2)
+      val (failed, body) = w.send(replacing("192.0.2.1", previous)).unsafeRunSync()
+      assertEquals((failed.status, code(body), setCookie(failed).isEmpty), (Status.ServiceUnavailable, Some("unavailable"), true))
+      ninthWrongThenRefused(w, "192.0.2.1")
+    }
+  }
+  test("a declared sign-in that committed its session and whose ending of the previous one then fails keeps its slot (imperative accounts off)") {
+    world() { w =>
+      val previous = w.login("alice")
+      w.failEnd.set(true)
+      val (failed, body) = w.send(replacing("192.0.2.1", previous)).unsafeRunSync()
+      assertEquals((failed.status, code(body), setCookie(failed).isEmpty), (Status.ServiceUnavailable, Some("unavailable"), true))
+      ninthWrongThenRefused(w, "192.0.2.1")
+    }
+  }
+  test("a sign-in cancelled after its session was committed, while it replaces the previous one, keeps its slot") {
+    world(refusingBearers) { w =>
+      w.snapshot.set(switchedOn)
+      val previous = w.login("alice")
+      val replacement = Deferred.unsafe[IO, Unit]
+      w.store.pauses.put(w.store.transactions.get + 2, replacement.complete(()) *> IO.never)
+      (for {
+        waiting <- w.send(replacing("192.0.2.1", previous)).start
+        _ <- replacement.get
+        _ <- waiting.cancel
+      } yield ()).unsafeRunSync()
+      ninthWrongThenRefused(w, "192.0.2.1")
+    }
+  }
+  test("an admission is used once: its second use is refused before anything is verified") { world() { w =>
+    val attempt = w.service.admitLogin("192.0.2.1").fold(_ => fail("the window refused the first attempt"), identity)
+    assert(w.service.login(attempt, "alice", "synthetic-wrong-password", None).attempt.unsafeRunSync().isLeft, "a wrong password signed in")
+    val verified = w.store.verifications.get
+    val again = w.service.login(attempt, "alice", Password, None).attempt.unsafeRunSync()
+    assertEquals((again.left.toOption.map(_.getClass.getSimpleName), w.store.verifications.get), (Some("IllegalStateException"), verified))
+  }}
 }
 
 /** BA: the types this stage added print no credential. */
