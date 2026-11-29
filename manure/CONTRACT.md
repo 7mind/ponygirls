@@ -51,6 +51,16 @@
 > `X-Account-Actor` to the current owner inside their effect transaction. This is
 > not a live deployment, credential mapping or migration authorization.
 
+> **Per-client sign-in window amendment (fix 1 of the account HTTP deduplication, part C):**
+> `POST /api/account/v1/login` is limited by the shared per-client sign-in window only, in both account modes, and
+> no longer by a throttle keyed by the socket peer that counted every request. `login_rate_per_min_per_ip` keeps its
+> name and default (10) and is now the number of sign-in attempts per client and minute that do not end signed in; an
+> attempt that ends signed in gives its slot back. Who the client is: §5.8. The window is consulted before the body,
+> the database and any password work: a refused attempt answers `429 rate-limited` with `Retry-After` and costs
+> nothing more. The password check runs in the shared credential gate (two running, sixteen waiting); a full gate
+> answers `503 unavailable` with `Retry-After: 5`. Every `503` of the route carries `Retry-After`. The artifact
+> unlock throttle is unchanged. This is not a deployment authorization.
+
 # manure — file & directory hosting (v0.2.0, amended)
 
 Original implementation freeze, with the explicit §0.1 amendment below.
@@ -278,7 +288,7 @@ Top-level keys are exactly (unknown keys → startup failure, fail closed):
 | `loopback_dev` | bool | `false` | `true` allows http + non-Secure dev cookies on loopback only (§5.7). Production MUST be `false`. |
 | `allow_insecure_http` | bool | `false` | Explicit plaintext HTTP opt-in for an operator-secured private overlay; independent of `loopback_dev`. |
 | `allowed_api_origins` | list[str] | `[]` | Additional exact API origins, path mode only and `loopback_dev=false`; distinct hostnames including canonical origin. HTTP requires `allow_insecure_http=true`. |
-| `trusted_proxies` | list[str] | `["127.0.0.1/32", "::1/128"]` | CIDRs whose `X-Forwarded-Proto` is honored (§5.8). All other forwarded headers ignored. |
+| `trusted_proxies` | list[str] | `["127.0.0.1/32", "::1/128"]` | CIDRs of the reverse proxies whose `X-Forwarded-Proto` is honored and whose right-most `X-Forwarded-For` element names the client of the account plane's per-client windows (§5.8). All other forwarded headers ignored. |
 | `dashboard_dir` | str\|null | package `manure/manure/web/dashboard` (repo fallback `manure/web/dashboard`, §11) | `null` = JSON API only (`dashboard-disabled`). |
 | `unlock_shell_dir` | str\|null | package `manure/manure/web/unlock` (repo fallback `manure/web/unlock`, §11) | `null` = built-in minimal unlock form (§5.4). |
 | `viewer_dir` | str\|null | repo fallback `manure/web/viewer/dist` (build first; installed packages and OCI images set `…/share/manure/web/viewer`) | `null` = no formatted viewers, raw bytes only (§7.3.1). |
@@ -295,10 +305,10 @@ Top-level keys are exactly (unknown keys → startup failure, fail closed):
 | `max_sessions_per_user` | int | `10` | Concurrent `uploading` artifacts per user_id; over → 429 `session-limit`. |
 | `max_sessions_global` | int | `1000` | Concurrent `uploading` artifacts total; over → 429 `session-limit`. |
 | `max_grants_per_artifact` | int | `10000` | Grant cookies per artifact; oldest evicted. |
-| `rate_map_max_entries` | int | `4096` | In-memory throttle-table cap; LRU eviction. |
+| `rate_map_max_entries` | int | `4096` | In-memory throttle-table cap (unlock, mutation, navigation); LRU eviction. The sign-in window's table holds 16,384 clients, not configurable. |
 | `rate_limit_per_min` | int | `600` | Per-principal API mutations (haystack-like). |
 | `unlock_rate_per_min` | int | `10` | Per artifact + socket-peer-IP password attempts. |
-| `login_rate_per_min_per_ip` | int | `10` | Per socket-peer-IP logins (XFF never used, §5.8). |
+| `login_rate_per_min_per_ip` | int | `10` | Password sign-in attempts per client and minute that do not end signed in (the shared sign-in window); the client is defined in §5.8, an IPv6 client counts by its /64. Read at start (no reload). |
 | `sweep_interval_s` | int | `300` | Expired/orphan sweeper period. |
 | `incomplete_session_ttl_s` | int | `86400` | Idle `uploading` sessions become sweepable (§6). |
 | `grant_ttl_s` | int | `86400` | Content grant lifetime (capped by artifact TTL). |
@@ -573,11 +583,30 @@ closed. No URL alone opts in. Redirect and credential-forwarding rules remain.
   header absent/≠https) targeting an HTTPS endpoint with `loopback_dev=false` → 403 `tls-required`
   (no redirect; the edge owns redirects/HSTS).
 - `X-Forwarded-Host` (and any `Forwarded:` header) is ALWAYS ignored;
-  authority comes only from the request `Host`. `X-Forwarded-For` /
-  client-IP headers are ignored for ALL auth/throttle decisions;
-  unauthenticated throttling (login, unlock) keys on the socket peer IP
-  only — never on spoofable headers. Authenticated throttling keys on
-  the principal.
+  authority comes only from the request `Host`. Client-IP headers other
+  than `X-Forwarded-For` are ignored for all auth/throttle decisions.
+  `X-Forwarded-For` decides only who the client is for the account
+  plane's per-client windows (the password sign-in window,
+  `login_rate_per_min_per_ip`, and the shared windows of the other
+  unauthenticated account endpoints) and for the `clientAddress` of
+  account events: when the socket peer ∈ `trusted_proxies`, the client
+  is the right-most element of the last `X-Forwarded-For` field if that
+  element is an IP literal; from any other peer the header is ignored and
+  the client is the socket peer, as it is when the trusted proxy sends no
+  usable element. A client is counted by its IPv4 address, or an IPv6
+  address by its /64. The artifact unlock throttle keys on the artifact
+  and the socket peer only (behind a proxy: one limit per artifact for
+  all its clients). Authenticated throttling keys on the principal.
+- The edge MUST set the address of its own client as the right-most
+  element of `X-Forwarded-For` (nginx: `proxy_set_header X-Forwarded-For
+  $remote_addr`, or `$proxy_add_x_forwarded_for` to append), and its own
+  address MUST be in `trusted_proxies`. Without the header all clients
+  of that proxy share its bucket: stricter, and one client can then
+  refuse the others' sign-ins. With more than one proxy in front, the
+  right-most element is the previous hop, so the proxy next to Manure
+  must be given the real client's address by the hops before it (for
+  example by rewriting its client address from theirs), or all clients
+  of the outer hop share one bucket.
 - The edge MUST forward the original Host intact, including any explicit port (`proxy_set_header Host $http_host`, or an identity-preserving map of it — never normalized `$host`, which drops the port; `or equivalent` means port-preserving only) and MUST NOT add `Access-Control-Allow-Origin`. These are
   asserted by N2 with hostile-header cases: spoofed `X-Forwarded-Proto`
   from an untrusted peer still yields `tls-required`; spoofed
@@ -1271,7 +1300,7 @@ release. M1 MUST NOT survive past the skeleton stage.
 | F8 | list pagination (default 50, order, opaque cursor, invalid→400, stable full traversal); `files` carries hashes; list/info carry none | S | unittest |
 | F8b | exact schemas: summary/`files`/`upload-status`/PUT-ack examples validate; Range 206/416; `hash-mismatch` on bad publish; uploading byte reads 409; PATCH/rotate permission matrix (§7.2) | S | protocol unittest |
 | F9 | CLI env precedence: direct+file → exit 2 `ambiguous-credentials` no-network; exact-byte token files | C | unittest |
-| F9b | bounds: oversized JSON body 413; concurrent inits overcommit → quota-respecting subset only; session caps 429 `session-limit`; login throttle 429; idle sessions swept; activity definition | S | unittest |
+| F9b | bounds: oversized JSON body 413; concurrent inits overcommit → quota-respecting subset only; session caps 429 `session-limit`; per-client sign-in window 429 with `Retry-After` (§5.8); idle sessions swept; activity definition | S | unittest |
 | F10 | MCP: initialize negotiation (supported + offered-downgrade), `tools/list` (9 tools+schemas), `tools/call` round-trip, JSON-RPC error shapes, stdout-purity, official-SDK-client lifecycle against the real service (1.32.1 verified; fail without SDK/node, never skip) | C | unittest + SDK (official `@modelcontextprotocol/sdk` + Node; `MANURE_MCP_SDK_PATH` required) |
 | F10b | token-free external `fetch` (password→manifest→ranged files→verify incl. empty dirs); credential isolation: no bearer/session to content hosts, jar exact-host, cross-origin redirect drops credentials (canary asserts) | C | unittest |
 | F9c | CLI resume: proc1 dies mid-upload → `upload --resume`/auto-resume completes; changed source → `source-changed`; cache holds no secrets/passwords; resumed external prints null+note | C | two-process unittest |
