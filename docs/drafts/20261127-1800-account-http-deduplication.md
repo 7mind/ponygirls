@@ -1,6 +1,6 @@
 # Account HTTP code: one shared implementation for Haystack, Manure and Chronicle
 
-Status: stages 1 to 5 on `main` (stage 4, shrunk by the owner (Q235), landed on 28 November 2026 as `37e9bd0e` after a review of seven findings; stage 5, judged the same way, landed as `ed1f583a`); fix 2 (Haystack's strict digest reader), reviewed (two points, four advisories, all taken in tests and documents), landed; fix 3 (Chronicle's session cookie name), reviewed, landed with the commits that carry this line; fix 1 follows. This file records the work for a reader
+Status: stages 1 to 5 on `main` (stage 4, shrunk by the owner (Q235), landed on 28 November 2026 as `37e9bd0e` after a review of seven findings; stage 5, judged the same way, landed as `ed1f583a`); fix 2 (Haystack's strict digest reader), reviewed (two points, four advisories, all taken in tests and documents), landed; fix 3 (Chronicle's session cookie name), reviewed, landed with the commits that carry this line; fix 1: part A (the shared window and gate, Haystack, Blabber) built on its branch, parts B (Chronicle) and C (Manure) to come. This file records the work for a reader
 who has not seen the plan it condenses (`account-glue-dedup.md`, a survey kept outside the repository).
 
 ## What the work is and why
@@ -897,6 +897,116 @@ After the last round, on `46b5abb7` (the docs commit after it changes no code): 
 **Recorded, not done.** The old cookie and its session, the CLI's check of a sign-in's cookie, a failed sign-in's
 diagnostic (below).
 
+## Fix 1: a per-client limit on password sign-in attempts
+
+Part A of three, on the branch `fix/login-attempts-shared` from `main` at `8d2b6a1f`: the shared mechanism, Haystack and
+Blabber. Part B (Chronicle) and part C (Manure) follow as their own changes. Besides the limit, the owner chose the
+shared credential gate for every unauthenticated password check (verbatim: "Limit and bounded work: also put every
+unauthenticated password check behind the shared gate, replace Chronicle's permit with it and read request bodies
+outside it; a saturated server then answers 503 with Retry-After").
+
+**What was wrong** (read from the code at `8d2b6a1f`). With accounts from the configuration only, Haystack had no limit
+on password sign-in attempts (`LoginAdmission.Unguarded`) and verified them outside the credential gate; Blabber guarded
+them with a second `AttemptLimiter` of its own (`LoginGuard`), apart from the one that counted them with imperative
+accounts on, and wrote `Retry-After` through a request attribute because the plane did not. With imperative accounts on,
+a window inside `ImperativeAccountApi.login` counted every request per address, successes included, after the body was
+read. Every per-address window keyed an IPv6 address as one address, so one host with a /64 was never limited.
+Chronicle and Manure are parts B and C.
+
+**What was built** (part A), as the owner's rulings state it:
+
+1. One window, consulted once per attempt, by construction. `AttemptLimiter.login(address)` is the window of password
+   sign-in attempts per client and the only maker of a `LoginAttempt`. Every function that verifies a password for a
+   caller without a session takes one: `DeclarativeAccountService.login` and `imperativeLogin`,
+   `ImperativeAccountApi.login`. `CredentialEndpoint.Login` is gone, so no other window can count a sign-in. The account
+   plane (Haystack, Blabber) consults the window at the route's entry, after the boundary checks (Host, origin, query,
+   content type and length) and before the body is read, the gate or any database read, with imperative accounts on
+   and off. Chronicle's and Manure's call sites obtain the attempt where their inner window was consulted before: after
+   the body was read, with imperative accounts on only (`ImperativeAccountApi.admitLogin`; Chronicle's legacy route
+   calls `AttemptLimiter.login` before its body, as it called the window before).
+2. What is counted. A slot is taken when the attempt starts and given back only by an attempt that established a
+   session (`LoginAttempt.established`, once). A refused, failed, malformed or cancelled attempt, one that still needs a
+   second factor or an approval, one the gate turned away and one that ended in an error keep it. Ten a minute per
+   client (`RequestsPerAddress`, `RequestWindow`); the count is a constructor parameter of `AttemptLimiter`.
+3. The client. `ClientAddress.resolve` with the service's trust rule, then `ClientBucket`: an IPv4 address (an
+   IPv4-mapped IPv6 address too) is its own bucket, an IPv6 address counts by its /64, and every address that is not an
+   IP literal (a peer the service could not establish) is one bucket. Every per-address window of the shared limiter
+   (sign-in, sign-up, recovery, inspection, redemption, successful sign-ups per address) uses the same bucket: one
+   definition of a client. Audit events keep the full address.
+4. The refusal. `429` with the service's rate-limited body and always `Retry-After` (whole seconds, rounded up, at
+   least 1), written by the plane itself; no account is looked up before it; no log line or audit event.
+5. The clock is the limiter's constructor parameter (`ImperativeRuntime.resource(clock, …)` in Haystack and Blabber).
+6. Memory: the window is one more map of the limiter with its bound (16,384 keys, expired windows purged, a new key
+   refused while the map is still full).
+7. The gate. With imperative accounts off, the declared login now runs in the runtime's `CredentialGate` (two running,
+   sixteen waiting), the one the dispatcher's password work uses; its body is read before, outside the gate. A full
+   gate answers `503` with `Retry-After` `ImperativeAccountApi.UnavailableRetryAfterSeconds` (5: the plane's rule for a
+   `503`, whose cause gives no better estimate) and verifies nothing; the attempt keeps its slot. The order on the
+   plane's sign-in, in both modes: boundary checks, window, body, gate, verification.
+
+The plane's other routes on which a caller without a session makes the server derive a password were checked and not
+changed: sign-up (a hash), recovery (a hash after a correct code) and the redemption of an enrollment or a reset (a
+hash) derive inside the gate (`gate.run`, `gated`), and the plane reads their body before the dispatch, outside it;
+inspection derives nothing. Derivations of callers with a session, ungated (for the owner to decide): a password change
+(verifies the current password, hashes the new one), the replacement of the TOTP secret (verifies the current
+password), granting or revoking the admin flag and issuing a reset (verify the actor's password as a fresh proof). The
+indexing override's proof is gated.
+
+**Part A in Chronicle and Manure.** Only their call sites: the attempt is taken where the inner window was. Through the
+one window they get its two changes: an IPv6 client counts by its /64, and an attempt that ends signed in gives its slot
+back (before, every request counted). One more difference: their sign-in requests whose fields do not decode
+(`400 invalid`) now count, because the attempt is taken before `ImperativeAccountApi.login` decodes them (before, the
+window came after the decoding). Chronicle's `CONTRACT.md` ("Limits") and Manure's `docs/account-auth.md` state the
+window as it is now; Manure's peer-keyed throttle (`login_rate_per_min_per_ip`, its §5.8) is unchanged.
+
+**Reproductions** (commit `8ca96109`, each run on `main`'s code at `b6a7e81f`, which only lets a test build the runtime
+with a gate of its own). The shared plane on both stores, on the fixed clock: an IPv6 /64, and an IPv4 address with its
+mapped form, are one client each (`200` instead of `429`, both modes); a session gives its slot back (on: the eleventh
+attempt `429` instead of `401`; off: `200` instead of `429`); a refused attempt reads no body, verifies nothing and
+carries `Retry-After` (off: `200`; on: the body was read); a wrong password, a malformed body, an error and a cancelled
+attempt keep their slot (off: `200` instead of `429`; on: the malformed body and the cancelled attempt were not
+counted); with the gate full, a declared sign-in answers `503` with `Retry-After` and verifies nothing (`200`).
+`AttemptLimiterSuite`: an IPv6 /64, a mapped address and unknown peers share their buckets in the other windows
+(admitted instead of refused). Haystack (`LoginAttemptsHttpTest`, PostgreSQL, a movable clock, behind the loopback
+proxy): the eleventh wrong password of a client within a minute is `429` with `Retry-After: 40` (`401` before); ten
+verifications, counted as the rollbacks of the sign-in transactions, because the declared path verifies with
+`Password.verify`, not through the injectable hasher; another client behind the proxy is admitted; the first again
+after the window. Blabber (`AccountsContract`, both stores): ten failures with imperative accounts off, then on, and the
+next sign-in is `429` (`200` before). Two cases pass on `main` by design and guard the new code: the window is consulted
+once with imperative accounts on (the eleventh wrong password is refused, not the sixth), and a second factor or an
+approval still needed keeps its slot.
+
+**Tests changed on purpose.** `AttemptLimiterSuite` "request windows per address and endpoint class …": the endpoint
+`Login` becomes `Inspect` (the class is gone), with the same values. `AccountPlaneContract` "a guarded password login is
+refused by its guard before any password is verified; an admitting guard lets it through" is removed with
+`LoginAdmission` (old: a guard raising `rate-limited` gives `429` and no verification); its successor is "a refused
+attempt reads no body, verifies no password and answers 429 with Retry-After" (new: `429`, `Retry-After: 60`, no
+verification, no body read, both modes). `ServiceCallersContract` "the consumer's login guard refuses a client address's
+eleventh declared login …": the second client `client-b` becomes `192.0.2.2` (two addresses that are not literals are
+one client now), with the same assertions. Signatures only, no assertion changed: the tests' callers of `login` and
+`imperativeLogin` pass an attempt (`DeclaredSignIn` in the shared tests, `AuthFixtures.signIn` in Haystack's), the
+sign-ins of `ImperativeAccountApiSuite` go through `admitLogin`, Blabber's fixture builds the account layer without a
+limiter. Blabber's guard case ("ten attempts a minute per client address, then 429 with Retry-After until the window
+ends") passes unchanged. No suite of the runs below needed a change for more than ten failing sign-ins a minute from
+one client against one server; the integration driver signs in from a loopback address per device (not run here).
+
+**What a user and an operator notice.** Haystack with accounts from the configuration only: eleven wrong passwords from
+one client within a minute are refused with `429` until the window ends (before, unlimited). Blabber: one window across
+the master switch, and a malformed sign-in request now counts. On the plane of both: a sign-in that succeeds no longer
+uses a slot; an IPv6 /64 is one client; a saturated password gate answers a declared sign-in `503` with
+`Retry-After: 5` instead of letting it wait without bound. Behind the reverse proxy the client is the right-most
+`X-Forwarded-For` element from a loopback peer: the proxy must set it to its own client (the Home Manager module does);
+a loopback peer is trusted as the proxy, so the backend port must not be reachable by untrusted local users; without
+the header everybody behind the proxy is one client.
+
+**Verification (inner loop)** of the code at `c844f149`, each run started with the one-minute load below 60: shared
+(`shared/scripts/test.sh jvm`; load 38.35) 56 suites, 527 cases, `serviceAuth` 29 suites, 314 cases (288 at fix 2; this
+change adds 28 and removes 2); Haystack JVM (`haystack/scripts/test.sh jvm`; load 12.86) 44 suites, 770 cases; Blabber
+(`blabber/scripts/test-postgres.sh` in the owned fixture; load 19.22) 20 suites, 666 cases (PostgreSQL 8 and 232);
+Chronicle backend (`chronicle/scripts/test-postgres.sh`, 8 groups; load 29.18) 165 suites, 1480 cases; Manure
+(`manure/scripts/test-backend.sh`, 4 groups; load 18.67) 25 suites, 320 cases. None failed, errored or was skipped.
+Not run: `scripts/verify`, native, browser, VM, the integration driver.
+
 ## Recorded, not fixed
 
 Each item was noticed and deliberately left. "Read" means read from the code; "reproduced" means a test or run
@@ -956,7 +1066,12 @@ showed it.
   session or token secret. It exists on `main` in that form and is not known to be logged anywhere. Read from the code,
   not reproduced.
 - A `429` that a `LoginAdmission.Guarded` guard raises carries no `Retry-After` (the plane's login path is not a
-  dispatched route); Blabber's contract requires it on every `429`. For fix 1. Read.
+  dispatched route); Blabber's contract requires it on every `429`. For fix 1. Read. Fixed by fix 1, part A: the plane
+  writes `Retry-After` on its own `429`, and `LoginAdmission` is gone.
+- Fix 1: successful sign-ins are not limited per client: an attempt that ends signed in gives its slot back (before
+  this fix, the shared window counted them when imperative accounts were on). Read.
+- Fix 1: configured (declared) accounts have no limit per account: a guesser with many clients is bounded only by the
+  per-client window and the credential gate. Imperative accounts keep their persistent per-account lock. Read.
 - `ServiceCallers` repeats the actor pattern of `AccountJson.requireActor` (with typed refusals instead of its
   `AccountFailure` codes); the service's `authenticate` and `identified` repeat the configured, issued and browser
   branching, kept apart so that the account plane's resolution does exactly what it did. Read.
