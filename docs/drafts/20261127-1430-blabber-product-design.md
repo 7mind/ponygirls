@@ -297,6 +297,8 @@ What changed against revision 5, for a reader of revision 5. Paths without a pre
 - **The decisions** (Q214's row, Q216's line, a table for Q240, Q242 and Q244) and **sections 1, 13 and 14** where
   they said that U20 or the merge remains, that no question of the owner is open, or that stage 5 and the fixes of
   Q214 follow; section 14 gains items 35 and 36.
+- **Sections 11.7, 11.8 and 13.2:** the older results of the on-demand checks are marked as history, and the completed
+  runs of record from `824d85b1` to `e966e5b9` are listed in section 11.8. **Section 4.9:** stages 4 and 5 as landed.
 
 What was read for these changes: on `main` at `e966e5b9` the record ("Fix 1" with its three parts and "Recorded, not
 fixed"), `shared/service-auth/README.md` (the account plane, "Sign-in window", "Limits"), `blabber/README.md`
@@ -862,11 +864,14 @@ inside the transaction that makes the change; a missing or malformed one is `400
 (`{error:{code,message}}`); Blabber's `Failure` applies to `/api/v1`. **Every 429 and every 503 of either carries
 `Retry-After`.** As built **[repo]** (`product:blabber/README.md`, "API", "Accounts"):
 
-- **429 on the account plane.** Since fix 1 (part A, `f84bba08`) every password sign-in, with imperative accounts on
-  or off, takes a slot of the shared plane's sign-in window: ten attempts a minute per client that do not end signed
-  in (an attempt that ends signed in gives its slot back; a wrong password, a malformed request, a full gate, a
-  cancellation and an error keep it); one window across the master switch. A client is an IPv4 address or an IPv6
-  /64 (section 7.6). The window is consulted after the boundary checks and before the body is read; a full one is
+- **429 on the account plane.** Since fix 1 (part A, `f84bba08`) a password sign-in, with imperative accounts on or
+  off, reaches the shared plane's sign-in window only once it has passed the route's transport checks (the boundary
+  above) and its body-header checks (no query, `Content-Type` JSON, a declared `Content-Length` not above the body
+  limit); a request refused there takes no slot and gets that refusal, not the window's `429` (`AccountPlane.scala`,
+  `boundary`, `bodyHeaders`, the login route). From there every attempt takes a slot: ten attempts a minute per client
+  that do not end signed in (an attempt that ends signed in gives its slot back; a wrong password, a malformed body, a
+  full gate, a cancellation and an error keep it); one window across the master switch. A client is an IPv4 address
+  or an IPv6 /64 (section 7.6). The window is consulted before the body is read; a full one is
   `429 rate-limited` with `Retry-After` (whole seconds, rounded up, at least 1), written by the plane itself, with no
   account looked up **[repo]** (`shared/service-auth/.../http4s/AccountPlane.scala`, the login route;
   `AttemptLimiter.scala`, `RequestsPerAddress = 10`; `shared/service-auth/README.md`, "Sign-in window";
@@ -1014,10 +1019,10 @@ verified and reviewed (Q216); the product branch gets them through `main`.
    (`ServiceCallers`). Landed on `main` as `3a73d7c5` at 22:16 UTC on 2026-11-27, after `scripts/verify all` on that
    tree (4 members built, 40 reused) **[run]** (the orchestrator's landing run), and merged into `product/blabber`
    with `f9029dd4`.
-4. Manure adopts the shared code. Started at 14:05 UTC on 2026-11-28 on `refactor/account-http-stage4`; it lists
-   every public signature of the shared module it changes, because Blabber constructs those types and must be
-   adapted at the next merge of `main` into the product branch.
-5. Chronicle adopts the pipeline only; its store, typed scopes and static tokens stay. Not started.
+4. Manure adopts the shared code. Landed in its shrunk form (Q235) as `37e9bd0e` on 2026-11-28 **[repo]** (the
+   record, "What stage 4 did").
+5. Chronicle adopts the pipeline only; its store, typed scopes and static tokens stay. Landed as `ed1f583a` on
+   2026-11-29 **[repo]** (the record, "What stage 5 did").
 
 Stages 4 and 5 are not on Blabber's path. **Stop rule, every stage:** the stage stops and nothing of it lands if
 an existing test file needs any edit beyond an import line, if the expected counts of Haystack's
@@ -3724,7 +3729,8 @@ endpoint: conditional, none configured), 352 s.
 
 ### 11.7 Before the landing on `main`
 
-The landing is one merge into `main`, at the end (Q211). Meanwhile `main` is merged into the product branch
+The landing is one merge into `main`, at the end (Q211); it was made by Q240 as `4c36d43b` (section 13.2), and the
+list below is kept as the rule it followed. Until then `main` was merged into the product branch
 regularly (the last such merge in `git log --first-parent 824d85b1`: `main` at `37e9bd0e`, the shrunk stage 4, into
 `f83482bf`; section 13.2). For the landing:
 
@@ -3746,13 +3752,25 @@ regularly (the last such merge in `git log --first-parent 824d85b1`: `main` at `
 because it adds a fourth contract to the coassembly and changes the shared Home Manager server modules and the
 credential helper; none of them is specific to Blabber, and none is part of `scripts/verify`:
 
-| Check | What it guards | When it must run for this step | Last result of record on `product/blabber` |
+| Check | What it guards | When it must run for this step | Result of record on `product/blabber` at `83434bc5` (history; the completed runs below) |
 |---|---|---|---|
 | `nix build .#onDemand.backend-coassembly` | The Baboon runtime and the contract build settings: every current contract coassembled, Blabber's among them | every merge or unit that changes a Baboon model or the contract build settings; the final verification | passed on `83434bc5` at 12:17 UTC ("Coassembled all seven current domains") **[run]** |
 | `nix build .#onDemand.manure-vm` | Manure's NixOS and Home Manager modules, the nginx/TLS edge, the client wiring, through the shared server modules | every merge or unit that changes `nix/hm` (U15 does: `webRoot` and the 503's content type); the final verification | passed on `83434bc5` at 12:29 UTC **[run]** |
 | `nix build .#onDemand.manure-portable-root` | The root authority and its binding; its inputs differ through `build.sbt` | the final verification | failed on `83434bc5` at 12:33 UTC (PostgreSQL aborted with SIGABRT during the provider's initialisation inside the emulated VM, at a load rising to 89), passed on the one rerun at 12:41 UTC on identical inputs **[run]**; the cause of the abort is not established |
 
-On `824d85b1` they belong to the final verification (U20); this revision records no result of them on that tree.
+The completed runs since, each the orchestrator's (`STATE.md`), all exit 0 **[run]**:
+
+- on `824d85b1` (the product branch before the documents of revision 5), 29 November: `scripts/verify all` at 00:19
+  UTC, `onDemand.backend-coassembly` 00:19, `onDemand.manure-vm` 00:33, `onDemand.manure-portable-root` 00:37;
+- on `main` at `d346aea9` (the landing of the native CPU target, Q242): `scripts/verify all` 08:10, the three
+  on-demand checks 08:11, 08:22 and 08:26;
+- on `main` at `e2ec558b` (fix 1, Manure): `scripts/verify all` 18:47, `onDemand.manure-vm` 18:58,
+  `onDemand.manure-portable-root` 19:01;
+- on `main` at `e966e5b9` (fix 1, Chronicle; the tree this document describes): `scripts/verify all` at 19:11 UTC, and
+  the integration driver's `full` run at 19:19 UTC: 25 scenarios ran, 0 failed, 1 not run (the real embedding
+  endpoint: conditional, none configured).
+
+The rule stays: an on-demand check runs when what it guards changes.
 The orchestrator found at 12:16 UTC that none of the three had run on the product branch before (a gap of its own)
 and ran them; since then every unit that changes `nix/hm`, a Baboon model or the contract build settings gets the
 matching check in its verification (`STATE.md`, 12:16 UTC).
@@ -3901,7 +3919,8 @@ including the case that starts the native executable with a web root, `blabber-b
 build's 65 Node cases, `ponygirls-blabber` with 488 cases, `blabber-hm-server` and `hm-service-unit-graph-vm`;
 reused, built before on identical inputs by the unit's builder: `blabber-proxy`, `blabber-contract-suite`,
 `blabber-hm-eval`), and `onDemand.manure-vm` exit 0 at 14:40 UTC. `onDemand.backend-coassembly` and
-`onDemand.manure-portable-root` were last run on `83434bc5` (section 11.8) and belong to the final verification.
+`onDemand.manure-portable-root` had then last run on `83434bc5` (section 11.8); the final verification ran them
+since (section 11.8, U20 above).
 At revision 4 no verification of record had run on `product/blabber` since `ec3a7f92`: revision 3, C1 and C2 were
 merged after it on their builders' runs only, and the head `14dd4387` had none.
 
@@ -3910,8 +3929,9 @@ merged after it on their builders' runs only, and the head `14dd4387` had none.
 case counts at their last build as section 11.6 gives them (`blabber-jvm` 664, `blabber-native` 8,
 `blabber-contract-suite` 637, `blabber-contract-native` 140, `blabber-browser` 131, `ponygirls-blabber` 488,
 `blabber-proxy` 34); and `blabber/integration/run.sh full` exit 0 at 00:16:31 UTC: 25 scenarios ran, 0 failed, 1 not
-run (the real embedding endpoint: conditional, none configured), 352 s. The three on-demand checks of section 11.8 were
-last recorded on `83434bc5` and `ec3a7f92`; their run on the final tree is part of U20.
+run (the real embedding endpoint: conditional, none configured), 352 s. The three on-demand checks of section 11.8 ran
+on `824d85b1` too, all exit 0, and again on `main` later; the runs of record up to `e966e5b9` are listed in section
+11.8.
 
 ### 13.3 The units that remain
 
