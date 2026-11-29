@@ -1,6 +1,5 @@
 package chronicle
 import cats.effect.{IO,IOApp,ExitCode}
-import cats.effect.std.Semaphore
 import cats.syntax.all.*
 import org.http4s.ember.server.EmberServerBuilder
 import com.comcast.ip4s.{Host,Port}
@@ -80,9 +79,8 @@ object Main extends IOApp {
   }
   private[chronicle] def serve(config: Config,s: RuntimeServices,workersEnabled: Boolean,startLines: List[String] = Nil): IO[Nothing] = stage("accounts",s.http.accountPlane.use { accounts => for {
     _ <- reportAccounts(s,accounts)
-    gate <- Semaphore[IO](2)
     (host,port) = listener(config)
-    _ <- stage("bind",EmberServerBuilder.default[IO].withHost(host).withPort(port).withMaxConnections(128).withMaxHeaderSize(16384).withHttpWebSocketApp(ws => s.http.routes(ws,gate,accounts).orNotFound).build.use { server =>
+    _ <- stage("bind",EmberServerBuilder.default[IO].withHost(host).withPort(port).withMaxConnections(128).withMaxHeaderSize(16384).withHttpWebSocketApp(ws => s.http.routes(ws,accounts).orNotFound).build.use { server =>
       IO(unobserved.settle(None)) *> IO(s.logger.info(s"chronicle listening address=${server.address} workersEnabled=$workersEnabled")) *>
         IO(startLines.foreach(line => s.logger.info(s"chronicle start $line"))) *>
         // The configured claim order, once serving (a failed start prints only its failure line): the evidence of the mode.

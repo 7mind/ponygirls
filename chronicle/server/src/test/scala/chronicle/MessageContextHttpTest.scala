@@ -2,7 +2,6 @@ package chronicle
 
 import chronicle.api.*
 import cats.effect.{IO,Resource}
-import cats.effect.std.Semaphore
 import cats.effect.unsafe.implicits.global
 import com.comcast.ip4s.*
 import io.circe.Json
@@ -24,9 +23,9 @@ class MessageContextHttpTest extends munit.FunSuite {
       runs <- McpTestRuns.resource(tools,model,new PostgresRunAuthorization(f.db,auth),new SystemMcpRunClock(java.time.Clock.systemUTC(),cats.effect.Clock[IO]),wire,IO(UUID.randomUUID()))
       controls <- BrowserControlAdmission.resource
       snapshots <- SnapshotAdmission.resource(logstage.IzLogger(),SnapshotAdmission.ingestWait)
-      gate <- Resource.eval(Semaphore[IO](2))
       http=new Http(f.config,auth,f.app,f.archive,f.mcp,logstage.IzLogger(),Http.WebRoot(None),protocol,new BrowserRpc(f.app,runs,wire),controls,Http.SocketLiveness.production,snapshots,new Uploads(f.db,f.config,UploadPolicy.production),new RawStream(f.db,f.archive,auth,logstage.IzLogger(),RawStream.Policy.production))
-      server <- EmberServerBuilder.default[IO].withHost(Host.fromString("127.0.0.1").get).withPort(Port.fromInt(0).get).withHttpWebSocketApp(ws => http.routes(ws,gate).orNotFound).build
+      plane <- http.accountPlane
+      server <- EmberServerBuilder.default[IO].withHost(Host.fromString("127.0.0.1").get).withPort(Port.fromInt(0).get).withHttpWebSocketApp(ws => http.routes(ws,plane).orNotFound).build
       client <- EmberClientBuilder.default[IO].build
     } yield (client,s"http://127.0.0.1:${server.address.getPort}/mcp")).use { (client,url) => use(client,url) }
   }
@@ -37,10 +36,10 @@ class MessageContextHttpTest extends munit.FunSuite {
   List("token","sharing").foreach { change =>
     test(s"BG GoodCommunication regression: public HTTP context refuses $change revocation after source transfer before delivery") { ReadSourceFixture.withFixture(_ => IO.pure(ProblemPublicationFixtures.vector)) { f =>
       val original=Fixtures.snapshot(); val out=f.archive.ingest("a",original); val auth=new Auth(f.db,f.config)
-      val owner=auth.browser(auth.login(LoginRequest("a","synthetic"))._2)
+      val owner=auth.browser(Fixtures.signIn(auth,LoginRequest("a","synthetic"))._2)
       val group=UUID.randomUUID()
       if(change=="sharing") f.db.transaction { c => Sql.exec(c,"INSERT INTO ch_groups VALUES(?,'a','synthetic')",group); Sql.exec(c,"INSERT INTO ch_members VALUES(?,'a'),(?,'b')",group,group) }
-      val tokenOwner=if(change=="token") owner else auth.browser(auth.login(LoginRequest("b","synthetic"))._2)
+      val tokenOwner=if(change=="token") owner else auth.browser(Fixtures.signIn(auth,LoginRequest("b","synthetic"))._2)
       val token=auth.mutate(tokenOwner,ClientEnvelope(UUID.randomUUID(),Operation.MintToken("context-http",List(Scope.Read)))).asInstanceOf[Result.Token].result
       val fired=new AtomicBoolean()
       f.probe.afterPayload(event => if(event.column=="source_value" && fired.compareAndSet(false,true)) {
@@ -58,7 +57,7 @@ class MessageContextHttpTest extends munit.FunSuite {
     }}
   }
   test("BG GoodCommunication: public HTTP context rejects revoked bearer before any archive query") { ReadSourceFixture.withFixture(_ => IO.pure(ProblemPublicationFixtures.vector)) { f =>
-    val original=Fixtures.snapshot(); val out=f.archive.ingest("a",original); val auth=new Auth(f.db,f.config); val owner=auth.browser(auth.login(LoginRequest("a","synthetic"))._2)
+    val original=Fixtures.snapshot(); val out=f.archive.ingest("a",original); val auth=new Auth(f.db,f.config); val owner=auth.browser(Fixtures.signIn(auth,LoginRequest("a","synthetic"))._2)
     val token=auth.mutate(owner,ClientEnvelope(UUID.randomUUID(),Operation.MintToken("context-pre-revoked",List(Scope.Read)))).asInstanceOf[Result.Token].result
     auth.mutate(owner,ClientEnvelope(UUID.randomUUID(),Operation.RevokeToken(token.token.id)))
     val response=withHttp(f)((client,url) => call(client,url,token.secret.get,rpc(out.sessionId,original.messages.head.id))).unsafeRunSync()
@@ -66,7 +65,7 @@ class MessageContextHttpTest extends munit.FunSuite {
   }}
   test("BG GoodCommunication regression: public HTTP context framing overflow is a correlated MCP tool error") { ReadSourceFixture.withFixture(_ => IO.pure(ProblemPublicationFixtures.vector)) { f =>
     // Corrupts a legacy message row: pinned to the legacy layout.
-    val original=Fixtures.snapshot(); val out=new PostgresArchive(f.db,f.config,RevisionLayoutPolicy.Legacy).ingest("a",original); val auth=new Auth(f.db,f.config); val owner=auth.browser(auth.login(LoginRequest("a","synthetic"))._2)
+    val original=Fixtures.snapshot(); val out=new PostgresArchive(f.db,f.config,RevisionLayoutPolicy.Legacy).ingest("a",original); val auth=new Auth(f.db,f.config); val owner=auth.browser(Fixtures.signIn(auth,LoginRequest("a","synthetic"))._2)
     val token=auth.mutate(owner,ClientEnvelope(UUID.randomUUID(),Operation.MintToken("context-framing",List(Scope.Read)))).asInstanceOf[Result.Token].result
     // Corrupted metadata exceeds valid-ingest role bounds; exercise defensive public framing.
     f.db.transaction(c => Sql.exec(c,"UPDATE ch_messages SET value=jsonb_set(value,'{role}',to_jsonb(repeat(chr(127),20000))) WHERE session_id=?",out.sessionId))
@@ -80,7 +79,7 @@ class MessageContextHttpTest extends munit.FunSuite {
     assert(JsonUtf8Size(response._2)<MessageContextPolicy.maximumResultBytes)
   }}
   test("BG GoodCommunication: public HTTP context succeeds with Read-only bearer and exact source citation") { ReadSourceFixture.withFixture(_ => IO.pure(ProblemPublicationFixtures.vector)) { f =>
-    val original=Fixtures.snapshot(); val out=f.archive.ingest("a",original); val auth=new Auth(f.db,f.config); val owner=auth.browser(auth.login(LoginRequest("a","synthetic"))._2)
+    val original=Fixtures.snapshot(); val out=f.archive.ingest("a",original); val auth=new Auth(f.db,f.config); val owner=auth.browser(Fixtures.signIn(auth,LoginRequest("a","synthetic"))._2)
     val token=auth.mutate(owner,ClientEnvelope(UUID.randomUUID(),Operation.MintToken("context-success",List(Scope.Read)))).asInstanceOf[Result.Token].result
     val response=withHttp(f)((client,url) => call(client,url,token.secret.get,rpc(out.sessionId,original.messages.head.id))).unsafeRunSync()
     assertEquals(response._1,Status.Ok); assertEquals(response._2.hcursor.downField("result").get[Boolean]("isError").toOption,Some(false))
@@ -100,7 +99,7 @@ class MessageContextHttpTest extends munit.FunSuite {
     assertEquals(f.mcp.handle(f.identity,old).unsafeRunSync().get.hcursor.downField("result").get[Boolean]("isError").toOption,Some(false))
   }}
   test("BG GoodCommunication: browser API1.9 context refreshes currentBrowser before and after archive materialization") { ReadSourceFixture.withFixture(_ => IO.pure(ProblemPublicationFixtures.vector)) { f =>
-    val original=Fixtures.snapshot(); val out=f.archive.ingest("a",original); val auth=new Auth(f.db,f.config); val owner=auth.browser(auth.login(LoginRequest("a","synthetic"))._2)
+    val original=Fixtures.snapshot(); val out=f.archive.ingest("a",original); val auth=new Auth(f.db,f.config); val owner=auth.browser(Fixtures.signIn(auth,LoginRequest("a","synthetic"))._2)
     val request=ClientEnvelope(UUID.randomUUID(),Operation.ReadMessageContext(out.sessionId,ContentView(1,None),Span(original.messages.head.id,0,1),0,4))
     val fired=new AtomicBoolean()
     f.probe.afterPayload(event => if(event.column=="source_value" && fired.compareAndSet(false,true)) auth.logout(owner))
@@ -113,7 +112,7 @@ class MessageContextHttpTest extends munit.FunSuite {
 
   test("Blackbox-GoodCommunication specified: opt-in public HTTP text keeps source framing and correlated budget errors") { ReadSourceFixture.withFixture(_ => IO.pure(ProblemPublicationFixtures.vector)) { f =>
     // Corrupts a legacy message row: pinned to the legacy layout.
-    val original=Fixtures.snapshot(); val out=new PostgresArchive(f.db,f.config,RevisionLayoutPolicy.Legacy).ingest("a",original); val auth=new Auth(f.db,f.config); val owner=auth.browser(auth.login(LoginRequest("a","synthetic"))._2)
+    val original=Fixtures.snapshot(); val out=new PostgresArchive(f.db,f.config,RevisionLayoutPolicy.Legacy).ingest("a",original); val auth=new Auth(f.db,f.config); val owner=auth.browser(Fixtures.signIn(auth,LoginRequest("a","synthetic"))._2)
     val token=auth.mutate(owner,ClientEnvelope(UUID.randomUUID(),Operation.MintToken("context-text",List(Scope.Read)))).asInstanceOf[Result.Token].result
     val base=rpc(out.sessionId,original.messages.head.id)
     val arguments=base.hcursor.downField("params").downField("arguments").focus.get.mapObject(_.add("responseFormat",Json.fromString("text")))

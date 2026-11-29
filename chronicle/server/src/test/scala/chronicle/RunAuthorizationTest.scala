@@ -143,8 +143,8 @@ final class PostgresRunAuthorizationTest extends RunAuthorizationContract {
       Sql.exec(c,"INSERT INTO ch_groups VALUES(?,?,?)",group,"a","synthetic sharing")
       Sql.exec(c,"INSERT INTO ch_members VALUES(?,?),(?,?)",group,"a",group,"b")
     }
-    val reader=auth.browser(auth.login(LoginRequest("b","synthetic"))._2)
-    val owner=auth.browser(auth.login(LoginRequest("a","synthetic"))._2)
+    val reader=auth.browser(Fixtures.signIn(auth,LoginRequest("b","synthetic"))._2)
+    val owner=auth.browser(Fixtures.signIn(auth,LoginRequest("a","synthetic"))._2)
     assertEquals(archive.session("b",source.sessionId).ownerId,"a")
     val authority=new PostgresRunAuthorization(db,auth)
     val fixture=new RunAuthorizationFixture {

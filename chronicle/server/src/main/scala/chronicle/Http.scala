@@ -1,7 +1,7 @@
 package chronicle
 import chronicle.api.*
 import cats.effect.{IO,Ref,Deferred,Resource}
-import cats.effect.std.{Queue,Semaphore}
+import cats.effect.std.Queue
 import cats.syntax.all.*
 import fs2.{Stream,Pipe}
 import org.http4s.*
@@ -10,7 +10,7 @@ import org.http4s.server.websocket.WebSocketBuilder2
 import org.http4s.websocket.WebSocketFrame
 import org.typelevel.ci.CIString
 import java.util.UUID
-import ponygirls.auth.{AccountJson,AccountFailure,PersistentCookie,AccountCredential,AccountEvent,AccountEventKind,AccountRejection,AccountReply,AccountRequest,AccountSession,ClientAddress,DeclarativeLogin,IndexingAccountEndpoint,ImperativeAccountApi,ImperativePolicy,SignedIn}
+import ponygirls.auth.{AccountJson,AccountFailure,PersistentCookie,AccountCredential,AccountEvent,AccountEventKind,AccountRejection,AccountReply,AccountRequest,AccountSession,ClientAddress,CookieEffect,DeclarativeLogin,IndexingAccountEndpoint,ImperativeAccountApi,ImperativePolicy,LoginAttempt,SignedIn}
 import ponygirls.auth.http4s.AccountReplies
 import java.nio.file.{Files,Path}
 import scala.concurrent.duration.*
@@ -87,10 +87,10 @@ final class Http(config: Config,auth: Auth,app: Application,archive: SessionArch
     * open for a session, so a replaced session ends nothing here. Uncancelable: a reply's events are logged all or none. */
   private def accountReply(reply: AccountReply): IO[Response[IO]] = IO.uncancelable(_ => IO.defer(AccountReplies.write(reply,json,event => IO(audit(event)),
     secret => Header.Raw(CIString("Set-Cookie"),sessionCookie(secret,PersistentCookie.maxAgeSeconds).renderString),IO.unit)))
-  // The existing password login, for the configured logins the shared dispatcher hands back.
-  private val declarativeLogin: DeclarativeLogin = new DeclarativeLogin {
+  // The existing password login, for the configured logins the shared dispatcher hands back after it used `dispatched`.
+  private def declarativeLogin(dispatched: LoginAttempt): DeclarativeLogin = new DeclarativeLogin {
     def login(login: String,password: String,previous: Option[String]): IO[SignedIn] = IO.blocking {
-      val (user,secret)=auth.configuredAccountLogin(login,password)
+      val (user,secret)=auth.configuredAccountLogin(dispatched,login,password)
       val hash=Wire.hash(secret)
       SignedIn(user,AccountSession(AccountCredential(user.id,user.userType,hash,hash,true),secret))
     }.adaptError { case d: DomainError => AccountFailure(d.code) }
@@ -115,36 +115,63 @@ final class Http(config: Config,auth: Auth,app: Application,archive: SessionArch
     // Every 503 of these endpoints carries Retry-After, also one raised outside the dispatcher (the session lookup).
     answered.map(AccountReplies.unavailableRetryAfter)
   }
-  // The legacy request cannot carry a TOTP code; it shares the sign-in window and the credential gate of account login.
+  /** A password sign-in of a caller without a session (fix 1), after its route's boundary checks: the client's slot of the
+    * sign-in window around everything else the attempt does. A full window answers `refused` with `Retry-After` and
+    * nothing else runs: no body is read, no database touched, nothing logged. The slot is given back when, and only when,
+    * the attempt completed and its answer is `established`. */
+  private def signIn(address: String,plane: AccountPlane,refused: Response[IO])(attempt: LoginAttempt => IO[Http.SignInAnswer]): IO[Response[IO]] =
+    plane.limiter.signIn(address)(attempt)(_.established).map {
+      case Left(wait) => retryAfter(refused,Http.retryAfterSeconds(wait))
+      case Right(answer) => answer.response
+    }
+  /** `POST /api/account/v1/login`, in both modes: in its slot the body, then the verification in the account plane's gate
+    * (the dispatcher's, or the configured login's), then the response. The dispatcher's sign-in reads the presented secret
+    * (`sessionSecret`), never a looked-up session, so none is looked up. Every 503 carries Retry-After. */
+  private def accountLogin(r: Request[IO],plane: AccountPlane): IO[Response[IO]] = handleAccount {
+    val address=clientAddress(r)
+    IO(accountBoundary(r,true)) *> signIn(address,plane,json(Status.TooManyRequests,AccountJson.failure("rate-limited"))) { attempt =>
+      accountBody(r).flatMap { body => plane.access match {
+        case Some(access) =>
+          val request=AccountRequest(r.method.name,r.uri.path.renderString.stripPrefix(Http.accountPrefix),Some(body),accountActors(r),None,presentedSession(r),address)
+          plane.api.login(attempt,access.settings,access.declared,auth.imperative(access),declarativeLogin(attempt),request).flatMap { reply =>
+            accountReply(reply).map(Http.SignInAnswer(_,reply.cookie match { case CookieEffect.Set(_) => true; case CookieEffect.Keep => false }))
+          }
+        case None =>
+          IO(AccountJson.decodeLogin(body)).flatMap((login,password) => plane.gate.run(IO.blocking(auth.accountLogin(attempt,login,password)))).map {
+            case None => Http.SignInAnswer(retryAfter(json(Status.ServiceUnavailable,AccountJson.failure("unavailable")),ImperativeAccountApi.UnavailableRetryAfterSeconds),false)
+            case Some((user,secret)) => Http.SignInAnswer(json(Status.Ok,io.circe.Json.obj("user"->AccountJson.user(user))).addCookie(sessionCookie(secret,PersistentCookie.maxAgeSeconds)),true)
+          }
+      }}
+    }
+  }.map(AccountReplies.unavailableRetryAfter)
+  /** The legacy `POST /api/login`, in both modes, after its boundary checks: in its slot the body, then the verification in
+    * the account plane's gate, then the response. Its request cannot carry a TOTP code. */
   private def legacyLogin(r: Request[IO],plane: AccountPlane): IO[Response[IO]] = {
     val address=clientAddress(r)
     def rejected(code: String,detail: String): Response[IO] = failure(DomainError(code,detail))
-    // The window brackets the gate and the verification; the slot is given back for an established outcome.
-    plane.limiter.signIn(address)(_ => plane.gate.run(boundedBody(r,math.min(config.maxBodyBytes,Http.loginBodyBytes)).flatMap { raw =>
-      val request=Wire.decode(LoginRequest.codecJson,Wire.parse(raw))
-      IO.blocking(auth.legacyLogin(request,presentedSession(r))).map(request.login -> _)
-    }))(_.exists { case (_,LoginOutcome.Established(_)) => true; case _ => false }).flatMap {
-      case Left(wait) => IO.pure(retryAfter(rejected("rate-limited","too many login attempts"),Http.retryAfterSeconds(wait)))
-      case Right(gated) => gated match {
-        case None => IO.pure(retryAfter(rejected("unavailable","login capacity exhausted"),ImperativeAccountApi.UnavailableRetryAfterSeconds))
-        case Some((_,LoginOutcome.Established((response,secret)))) => IO.pure(json(Status.Ok,Wire.encode(LoginResponse.codecJson,response)).addCookie(sessionCookie(secret,PersistentCookie.maxAgeSeconds)))
-        case Some((login,LoginOutcome.Rejected(reason,locked))) =>
-          val refused=failure(Auth.rejection(reason))
-          val answer=reason match {
-            case AccountRejection.RateLimited(wait) => retryAfter(refused,Http.retryAfterSeconds(wait))
-            case _ => refused
-          }
-          IO(locked.foreach(path => audit(AccountEvent(AccountEventKind.Locked,None,Some(ImperativePolicy.fold(login)),Some(path.text),address)))).as(answer)
+    signIn(address,plane,rejected("rate-limited","too many login attempts")) { attempt =>
+      boundedBody(r,math.min(config.maxBodyBytes,Http.loginBodyBytes)).flatMap { raw =>
+        val request=Wire.decode(LoginRequest.codecJson,Wire.parse(raw))
+        plane.gate.run(IO.blocking(auth.legacyLogin(attempt,request,presentedSession(r)))).flatMap {
+          case None => IO.pure(Http.SignInAnswer(retryAfter(rejected("unavailable","login capacity exhausted"),ImperativeAccountApi.UnavailableRetryAfterSeconds),false))
+          case Some(LoginOutcome.Established((response,secret))) =>
+            IO.pure(Http.SignInAnswer(json(Status.Ok,Wire.encode(LoginResponse.codecJson,response)).addCookie(sessionCookie(secret,PersistentCookie.maxAgeSeconds)),true))
+          case Some(LoginOutcome.Rejected(reason,locked)) =>
+            val refused=failure(Auth.rejection(reason))
+            val answer=reason match {
+              case AccountRejection.RateLimited(wait) => retryAfter(refused,Http.retryAfterSeconds(wait))
+              case _ => refused
+            }
+            IO(locked.foreach(path => audit(AccountEvent(AccountEventKind.Locked,None,Some(ImperativePolicy.fold(request.login)),Some(path.text),address)))).as(Http.SignInAnswer(answer,false))
+        }
       }
     }
   }
-  def accountPlane: Resource[IO,AccountPlane] = AccountPlane.resource(config,auth.accounts)
-  /** Routes without the shared account dispatcher, for fixtures that only need the existing endpoints. */
-  def routes(ws: WebSocketBuilder2[IO],loginGate: Semaphore[IO]): HttpRoutes[IO] = declaredRoutes(ws,loginGate,None)
+  def accountPlane: Resource[IO,AccountPlane] = AccountPlane.resource(config,auth.accounts,auth.clock)
   private def relativeAccountPath(r: Request[IO]): Option[String] =
     Some(r.uri.path.renderString).filter(_.startsWith(Http.accountPrefix+"/")).map(_.stripPrefix(Http.accountPrefix))
-  def routes(ws: WebSocketBuilder2[IO],loginGate: Semaphore[IO],plane: AccountPlane): HttpRoutes[IO] = {
-    declaredRoutes(ws,loginGate,plane.access.map(plane -> _)) <+> HttpRoutes.of[IO] {
+  def routes(ws: WebSocketBuilder2[IO],plane: AccountPlane): HttpRoutes[IO] = {
+    declaredRoutes(ws,plane) <+> HttpRoutes.of[IO] {
       // After the five existing account endpoints, add just the four indexing routes regardless of signup.
       case r if relativeAccountPath(r).exists(path => IndexingAccountEndpoint.route(r.method.name,path).nonEmpty) =>
         accountOperation(r,strictRead=true)(plane.api.handleIndexing(config.indexingPolicy,plane.declared,auth.indexing(plane),_))
@@ -153,20 +180,8 @@ final class Http(config: Config,auth: Auth,app: Application,archive: SessionArch
         accountOperation(r)(plane.api.handle(Some(access.settings),access.declared,auth.imperative(access),_))
     }
   }
-  private def declaredRoutes(ws: WebSocketBuilder2[IO],loginGate: Semaphore[IO],accounts: Option[(AccountPlane,ImperativeAccess)]): HttpRoutes[IO] = HttpRoutes.of[IO] {
-    case r @ POST -> Root / "api" / "account" / "v1" / "login" => accounts match {
-      case Some((plane,access)) =>
-        accountOperation(r)(request => plane.api.admitLogin(request.clientAddress)(plane.api.login(_,access.settings,access.declared,auth.imperative(access),declarativeLogin,request)))
-      case None => handleAccount {
-        IO(accountBoundary(r,true)) *> loginGate.permit.use { _ =>
-          accountBody(r).flatMap { j => IO.blocking {
-            val (login,password)=AccountJson.decodeLogin(j)
-            val (user,secret)=auth.accountLogin(login,password)
-            json(Status.Ok,io.circe.Json.obj("user"->AccountJson.user(user))).addCookie(sessionCookie(secret,PersistentCookie.maxAgeSeconds))
-          }}
-        }
-      }
-    }
+  private def declaredRoutes(ws: WebSocketBuilder2[IO],plane: AccountPlane): HttpRoutes[IO] = HttpRoutes.of[IO] {
+    case r @ POST -> Root / "api" / "account" / "v1" / "login" => accountLogin(r,plane)
     case r @ GET -> Root / "api" / "account" / "v1" => handleAccount { IO.blocking {
       accountBoundary(r,false)
       val all=accountScopesAll(r)
@@ -209,14 +224,10 @@ final class Http(config: Config,auth: Auth,app: Application,archive: SessionArch
       }}
     }
     case r @ GET -> Root / "api" / "versions" => IO(json(Status.Ok,Wire.encode(VersionInfo.codecJson,Wire.versions)))
+    // Every 503 of the sign-in carries Retry-After.
     case r @ POST -> Root / "api" / "login" => handle {
-      IO { noUrlSecrets(r); origin(r,true); Check(header(r,"Authorization").isEmpty,"forbidden","browser cookie transport only") } *> (accounts match {
-        case Some((plane,_)) => legacyLogin(r,plane)
-        case None => loginGate.permit.use { _ =>
-          boundedBody(r,math.min(config.maxBodyBytes,Http.loginBodyBytes)).flatMap(raw => IO.blocking(auth.login(Wire.decode(LoginRequest.codecJson,Wire.parse(raw))))).map { case (response,secret) => json(Status.Ok,Wire.encode(LoginResponse.codecJson,response)).addCookie(sessionCookie(secret,PersistentCookie.maxAgeSeconds)) }
-        }
-      })
-    }
+      IO { noUrlSecrets(r); origin(r,true); Check(header(r,"Authorization").isEmpty,"forbidden","browser cookie transport only") } *> legacyLogin(r,plane)
+    }.map(AccountReplies.unavailableRetryAfter)
     case r @ POST -> Root / "api" / "session" / "refresh" => handle { IO.blocking {
       noUrlSecrets(r); origin(r,true); Check(header(r,"Authorization").isEmpty,"forbidden","browser cookie transport only")
       val secret=cookie(r)
@@ -547,6 +558,8 @@ object Http {
     case _ => false
   }
   val unavailableRetryAfterSeconds = 5L
+  /** A sign-in attempt's response, and whether it established a session (its slot is then given back). */
+  private final case class SignInAnswer(response: Response[IO],established: Boolean)
   final case class WebRoot(path: Option[String])
   /** `hello` bounds the wait for Hello, a Ping is due every `pingEvery` and its Pong within `pongWithin`; the session is rechecked every `tick`. */
   final case class SocketLiveness(hello: FiniteDuration,pingEvery: FiniteDuration,pongWithin: FiniteDuration,tick: FiniteDuration) {

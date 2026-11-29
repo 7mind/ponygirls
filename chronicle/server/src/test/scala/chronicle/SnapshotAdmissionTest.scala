@@ -2,7 +2,6 @@ package chronicle
 
 import chronicle.api.*
 import cats.effect.{Deferred,IO,Ref}
-import cats.effect.std.Semaphore
 import cats.effect.unsafe.implicits.global
 import cats.syntax.all.*
 import distage.*
@@ -69,11 +68,10 @@ final class SnapshotAdmissionTest extends munit.FunSuite {
         token <- IO.blocking {
           graph.services.database.initialize()
           graph.services.database.transaction(x => { Sql.exec(x,"TRUNCATE ch_tokens,ch_mutations CASCADE"); () })
-          val auth=new Auth(graph.services.database,c); val (_,cookie)=auth.login(LoginRequest("a","synthetic"))
+          val auth=new Auth(graph.services.database,c); val (_,cookie)=Fixtures.signIn(auth,LoginRequest("a","synthetic"))
           auth.mutate(auth.browser(cookie),ClientEnvelope(UUID.randomUUID(),Operation.MintToken("test",List(Scope.Ingest)))).asInstanceOf[Result.Token].result.secret.get
         }
         ws <- WebSocketBuilder2[IO]
-        gate <- Semaphore[IO](2)
         inside <- Deferred[IO,Unit]
         release <- Deferred[IO,Unit]
         holder <- admission.claim(inside.complete(()) *> release.get).start
@@ -81,7 +79,7 @@ final class SnapshotAdmissionTest extends munit.FunSuite {
         body=fs2.Stream.eval(IO { read=true }).drain ++ fs2.Stream.emits(Array.fill[Byte](16)(32)).covary[IO]
         request=Request[IO](Method.POST,Uri.unsafeFromString("/api/ingest")).withBodyStream(body)
           .putHeaders(Header.Raw(CIString("Authorization"),s"Bearer $token"),Header.Raw(CIString("Content-Length"),(SnapshotAdmission.largeBodyBytes+1).toString))
-        response <- graph.services.http.routes(ws,gate).orNotFound(request)
+        response <- graph.services.http.accountPlane.use(plane => graph.services.http.routes(ws,plane).orNotFound(request))
         _ <- release.complete(()) *> holder.joinWithNever.timeout(5.seconds)
       } yield { assertEquals(response.status,Status.ServiceUnavailable); assert(!read,"the body of a waiting ingest is not read") } }
     }.unsafeRunSync()

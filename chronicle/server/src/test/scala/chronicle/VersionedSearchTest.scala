@@ -1,7 +1,6 @@
 package chronicle
 import chronicle.api.*
 import cats.effect.{IO,Resource}
-import cats.effect.std.Semaphore
 import cats.effect.unsafe.implicits.global
 import org.http4s.ember.server.EmberServerBuilder
 import com.comcast.ip4s.*
@@ -44,9 +43,9 @@ class VersionedSearchTest extends munit.FunSuite {
       controls <- BrowserControlAdmission.resource
       snapshots <- SnapshotAdmission.resource(logstage.IzLogger(),SnapshotAdmission.ingestWait)
     } yield new Http(config,auth,app,archive,new Mcp(app),logstage.IzLogger(),Http.WebRoot(None),protocol,new BrowserRpc(app,runs,wire),controls,Http.SocketLiveness.production,snapshots,new Uploads(db,config,UploadPolicy.production),new RawStream(db,archive,auth,logstage.IzLogger(),RawStream.Policy.production))).use { http =>
-    Semaphore[IO](2).flatMap { gate =>
-      EmberServerBuilder.default[IO].withHost(Host.fromString("127.0.0.1").get).withPort(Port.fromInt(0).get).withHttpWebSocketApp(ws => http.routes(ws,gate).orNotFound).build.use { server => IO.blocking {
-        val (_,secret)=auth.login(LoginRequest("a","synthetic"))
+    http.accountPlane.use { plane =>
+      EmberServerBuilder.default[IO].withHost(Host.fromString("127.0.0.1").get).withPort(Port.fromInt(0).get).withHttpWebSocketApp(ws => http.routes(ws,plane).orNotFound).build.use { server => IO.blocking {
+        val (_,secret)=Fixtures.signIn(auth,LoginRequest("a","synthetic"))
         val client=HttpClient.newHttpClient()
         def connection(): (WebSocket,LinkedBlockingQueue[String]) = {
           val inbox=new LinkedBlockingQueue[String]()

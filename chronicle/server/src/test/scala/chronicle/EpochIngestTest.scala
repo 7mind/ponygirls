@@ -183,7 +183,7 @@ final class EpochIngestTest extends munit.FunSuite {
   test("a purge racing an append completes without waiting for it, and the append then ends gone") { database { (config,db,archive) =>
     val identity=source(); val u1=pi("u1","s","user","question",1)
     val id=archive.ingest("a",session(identity,0,header(3),List(u1))).sessionId
-    val auth=new Auth(db,config); val owner=auth.browser(auth.login(LoginRequest("a","synthetic"))._2)
+    val auth=new Auth(db,config); val owner=auth.browser(Fixtures.signIn(auth,LoginRequest("a","synthetic"))._2)
     val park=1729020001L
     db.transaction { c =>
       Sql.exec(c,s"CREATE FUNCTION ch_test_park_info() RETURNS trigger LANGUAGE plpgsql AS $$$$ BEGIN PERFORM pg_advisory_xact_lock_shared($park); RETURN NEW; END $$$$")
@@ -217,7 +217,7 @@ final class EpochIngestTest extends munit.FunSuite {
   }}
 
   test("a purge that commits between the ingest's source read and its head-revision lookup ends the ingest gone, in either layout") { database { (config,db,epochs) =>
-    val auth=new Auth(db,config); val owner=auth.browser(auth.login(LoginRequest("a","synthetic"))._2)
+    val auth=new Auth(db,config); val owner=auth.browser(Fixtures.signIn(auth,LoginRequest("a","synthetic"))._2)
     val pool=Executors.newFixedThreadPool(2)
     try List(new PostgresArchive(db,config,RevisionLayoutPolicy.Legacy),epochs).foreach { archive =>
       val identity=source(); val u1=pi("u1","s","user","question",1)
@@ -244,7 +244,7 @@ final class EpochIngestTest extends munit.FunSuite {
     archive.ingest("a",session(identity,1,header(3),List(u1)))
     val purgedSource=source()
     val purged=archive.ingest("a",session(purgedSource,0,header(3),List(u1))).sessionId
-    val auth=new Auth(db,config); auth.mutate(auth.browser(auth.login(LoginRequest("a","synthetic"))._2),ClientEnvelope(UUID.randomUUID(),Operation.Purge(purged)))
+    val auth=new Auth(db,config); auth.mutate(auth.browser(Fixtures.signIn(auth,LoginRequest("a","synthetic"))._2),ClientEnvelope(UUID.randomUUID(),Operation.Purge(purged)))
     val (superseded,head,removed)=db.transaction(c => (epochOf(c,rewritten,1).get,epochOf(c,rewritten,2).get,Sql.one(c,"SELECT id FROM ch_epochs WHERE session_id=?",purged)(_.getObject(1,classOf[UUID])).get))
     def state(): (String,Int,String,Int,Int) = db.transaction { c =>
       def candidatesOf(epoch: UUID) = Sql.one(c,"SELECT count(*) FILTER (WHERE head_candidate) FROM ch_epoch_fragments WHERE epoch=?",epoch)(_.getInt(1)).get

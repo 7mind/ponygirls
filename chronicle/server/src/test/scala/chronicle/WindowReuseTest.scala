@@ -115,7 +115,7 @@ final class WindowReuseTest extends munit.FunSuite {
       Sql.one(c,s"SELECT count(*) FROM $where IN(?,?)",jobs.head,jobs(1))(_.getInt(1)).get))
     assert(remaining.forall(_>0),remaining)
     val auth=new Auth(db,config)
-    auth.mutate(auth.browser(auth.login(LoginRequest("a","synthetic"))._2),ClientEnvelope(UUID.randomUUID(),Operation.Purge(first.sessionId)))
+    auth.mutate(auth.browser(Fixtures.signIn(auth,LoginRequest("a","synthetic"))._2),ClientEnvelope(UUID.randomUUID(),Operation.Purge(first.sessionId)))
     assertEquals(remaining,List(0,0,0,0))
   }}
 
@@ -124,7 +124,7 @@ final class WindowReuseTest extends munit.FunSuite {
     val lane=worker(archive,config,annotator,vectors)
     val receipt=archive.ingest("a",request(messages(0,202)))
     assertEquals(calls(annotator,vectors)(assert(lane.once.unsafeRunSync())),(4,13))
-    val auth=new Auth(db,config); val owner=auth.browser(auth.login(LoginRequest("a","synthetic"))._2)
+    val auth=new Auth(db,config); val owner=auth.browser(Fixtures.signIn(auth,LoginRequest("a","synthetic"))._2)
     val plan=auth.previewOwnerReindex(owner)
     assertEquals(plan.targetProfile,config.profile)
     auth.mutate(owner,ClientEnvelope(UUID.randomUUID(),Operation.ApplyOwnerReindex(plan.targetProfile,plan.selectionHash,true)))

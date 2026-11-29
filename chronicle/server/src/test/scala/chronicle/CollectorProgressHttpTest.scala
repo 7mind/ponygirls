@@ -1,7 +1,6 @@
 package chronicle
 import chronicle.api.*
 import cats.effect.IO
-import cats.effect.std.Semaphore
 import cats.effect.unsafe.implicits.global
 import distage.*
 import org.http4s.{Http as _,Message as _,*}
@@ -19,15 +18,14 @@ class CollectorProgressHttpTest extends munit.FunSuite {
       ChronicleInjector().produceGet[RuntimeServices](module).use { s => for {
         _ <- IO.blocking { s.database.initialize(); s.database.transaction(x => { Sql.exec(x,"TRUNCATE ch_collector_progress,ch_tokens,ch_mutations CASCADE"); Sql.exec(x,"UPDATE ch_owner_targets SET profile=?,epoch=0",c.profile); () }) }
         ws <- WebSocketBuilder2[IO]
-        gate <- Semaphore[IO](2)
-        _ <- IO.defer {
+        _ <- s.http.accountPlane.use(plane => IO.defer {
           val auth=new Auth(s.database,c)
-          val (_,cookie)=auth.login(LoginRequest("a","synthetic")); val owner=auth.browser(cookie)
+          val (_,cookie)=Fixtures.signIn(auth,LoginRequest("a","synthetic")); val owner=auth.browser(cookie)
           def token(scopes: List[Scope]): String=auth.mutate(owner,ClientEnvelope(UUID.randomUUID(),Operation.MintToken("test",scopes))).asInstanceOf[Result.Token].result.secret.get
           val ingest=token(List(Scope.Ingest)); val read=token(List(Scope.Read))
           val report=CollectorProgressUpdate("test-collector",1,UUID.randomUUID(),CollectorPhase.Idle,"2026-10-26T00:00:00Z",CollectorCounters(1,1,0,0,0,0,1,0,0,0,0,0,123L),123L,123L,None,None)
           val payload=Wire.encode(CollectorProgressUpdate.codecJson,report).noSpaces
-          val app=s.http.routes(ws,gate).orNotFound
+          val app=s.http.routes(ws,plane).orNotFound
           def request(secret: String,body: String): Request[IO]=Request[IO](Method.POST,Uri.unsafeFromString("/api/collector/progress")).withEntity(body).putHeaders(Header.Raw(CIString("Authorization"),s"Bearer $secret"))
           def expect(req: Request[IO],status: Status): IO[Unit]=app(req).flatMap(r => r.as[String].map(_ => assertEquals(r.status,status)))
           for {
@@ -61,7 +59,7 @@ class CollectorProgressHttpTest extends munit.FunSuite {
               assertEquals(service.status(owner.copy(user=owner.user.copy(id="b"))).collectors,Nil)
             }
           } yield ()
-        }
+        })
       } yield () }
     }.unsafeRunSync()
   }

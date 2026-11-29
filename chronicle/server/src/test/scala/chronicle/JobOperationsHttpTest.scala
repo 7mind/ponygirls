@@ -1,7 +1,6 @@
 package chronicle
 import chronicle.api.*
 import cats.effect.{IO,Resource}
-import cats.effect.std.Semaphore
 import cats.effect.unsafe.implicits.global
 import cats.syntax.all.*
 import distage.*
@@ -37,10 +36,10 @@ class JobOperationsHttpTest extends munit.FunSuite {
     override def instant(): Instant = { barrier.foreach(_.await(guardSeconds,TimeUnit.SECONDS)); now }
   }
   private final class Fixture(val config: Config,val services: RuntimeServices,app: HttpApp[IO],val clock: TestClock,val budget: JobBudget) {
-    val auth=new Auth(services.database,config,budget)
+    val auth=new Auth(services.database,config,budget,java.time.Clock.systemUTC())
     def reply(request: Request[IO]): IO[Reply] = app.run(request).flatMap(r => r.as[String].map(Reply(r.status,_,r.headers)))
     def send(request: Request[IO]): Reply = reply(request).unsafeRunSync()
-    def login(owner: String): String = auth.login(LoginRequest(owner,"synthetic"))._2
+    def login(owner: String): String = Fixtures.signIn(auth,LoginRequest(owner,"synthetic"))._2
     def account(method: Method,path: String,owner: String,cookie: String,body: String,extra: List[(String,String)]): Reply = {
       val headers=List("Host"->java.net.URI.create(config.allowedOrigin).getRawAuthority,"Origin"->config.allowedOrigin,"Content-Type"->"application/json","Cookie"->s"chronicle_session=$cookie","X-Account-Actor"->ponygirls.auth.AccountJson.actor(owner))++extra
       send(Request[IO](method,Uri.unsafeFromString(Http.accountPrefix+path)).withEntity(body).putHeaders(headers.map((k,v) => Header.Raw(CIString(k),v))*))
@@ -117,8 +116,8 @@ class JobOperationsHttpTest extends munit.FunSuite {
         make[Config].fromValue(config); make[Client[IO]].fromValue(client); make[JobBudget].fromValue(budget)
       })).toCats[IO]
       ws <- Resource.eval(WebSocketBuilder2[IO])
-      gate <- Resource.eval(Semaphore[IO](2))
-    } yield (services,services.http.routes(ws,gate).orNotFound)
+      plane <- services.http.accountPlane
+    } yield (services,services.http.routes(ws,plane).orNotFound)
     val ((services,app),release)=resources.allocated.unsafeRunSync()
     try {
       services.database.initialize()

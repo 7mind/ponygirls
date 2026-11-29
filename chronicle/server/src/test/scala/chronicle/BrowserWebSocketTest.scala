@@ -1,7 +1,6 @@
 package chronicle
 
 import cats.effect.{IO,Resource,Deferred,Ref}
-import cats.effect.std.Semaphore
 import cats.effect.unsafe.implicits.global
 import cats.syntax.all.*
 import chronicle.api.*
@@ -93,12 +92,12 @@ class BrowserWebSocketTest extends munit.FunSuite {
   } yield Fixture(config,db,auth,app,archive,protocol,wire,runs)
 
   private def server(fixture: Fixture): Resource[IO,String] = for {
-    gate <- Resource.eval(Semaphore[IO](2))
     controls <- BrowserControlAdmission.resource
     snapshots <- SnapshotAdmission.resource(logstage.IzLogger(),SnapshotAdmission.ingestWait)
     rpc=new BrowserRpc(fixture.app,fixture.runs,fixture.wire)
     http=new Http(fixture.config,fixture.auth,fixture.app,fixture.archive,new Mcp(fixture.app),logstage.IzLogger(),Http.WebRoot(None),fixture.protocol,rpc,controls,TestLiveness,snapshots,new Uploads(fixture.db,fixture.config,UploadPolicy.production),new RawStream(fixture.db,fixture.archive,fixture.auth,logstage.IzLogger(),RawStream.Policy.production))
-    server <- EmberServerBuilder.default[IO].withHost(Host.fromString("127.0.0.1").get).withPort(Port.fromInt(0).get).withHttpWebSocketApp(ws => http.routes(ws,gate).orNotFound).build
+    plane <- http.accountPlane
+    server <- EmberServerBuilder.default[IO].withHost(Host.fromString("127.0.0.1").get).withPort(Port.fromInt(0).get).withHttpWebSocketApp(ws => http.routes(ws,plane).orNotFound).build
   } yield s"ws://127.0.0.1:${server.address.getPort}/api/ws"
 
   private val immediateEmbedder: Embedder = new Embedder {
@@ -115,7 +114,7 @@ class BrowserWebSocketTest extends munit.FunSuite {
         rpc.connection(UUID.randomUUID()).use { connection =>
           List("logout","disabled","reassigned").traverse_ { mode => for {
             _ <- IO.blocking(f.db.initialize())
-            secret <- IO.blocking(f.auth.login(LoginRequest("a","synthetic"))._2)
+            secret <- IO.blocking(Fixtures.signIn(f.auth,LoginRequest("a","synthetic"))._2)
             owner <- IO.blocking(f.auth.browser(secret))
             reply <- rpc.execute(owner,ClientEnvelope(UUID.randomUUID(),Operation.Whoami()),Wire.versions.current,connection)
             live <- rpc.materialize(reply,IO.blocking(f.auth.browser(secret)),Wire.versions.current,f.protocol)
@@ -150,7 +149,7 @@ class BrowserWebSocketTest extends munit.FunSuite {
         val rpc=new BrowserRpc(f.app,f.runs,f.wire)
         val version=Wire.negotiate(List(Wire.versions.current))
         rpc.connection(UUID.randomUUID()).use { connection => for {
-          owner <- IO.blocking(f.auth.browser(f.auth.login(LoginRequest("a","synthetic"))._2))
+          owner <- IO.blocking(f.auth.browser(Fixtures.signIn(f.auth,LoginRequest("a","synthetic"))._2))
           catalogHandle <- rpc.execute(owner,ClientEnvelope(UUID.randomUUID(),Operation.McpTestTools()),version,connection)
           catalogFrame <- rpc.materialize(catalogHandle,IO.pure(owner),version,f.protocol)
           catalog=Wire.decode(ServerEnvelope.codecJson,catalogFrame).result.asInstanceOf[Result.McpTestTools].result
@@ -180,7 +179,7 @@ class BrowserWebSocketTest extends munit.FunSuite {
       tools <- McpTestFixtures.ordinaryTools
       model <- McpTestFixtures.model(_ => IO.pure(McpTestFixtures.finalReply("not used")))
       _ <- fixture(embedder,model,tools,identity).use { f => server(f).use { url =>
-        IO.blocking(f.auth.login(LoginRequest("a","synthetic"))._2).flatMap { secret => socket(url,f.config,secret).use { socket =>
+        IO.blocking(Fixtures.signIn(f.auth,LoginRequest("a","synthetic"))._2).flatMap { secret => socket(url,f.config,secret).use { socket =>
           (for {
             hello <- socket.request(Operation.Hello(List("1.9.0")))
             _ <- IO(assert(hello.isInstanceOf[Result.Hello]))
@@ -202,7 +201,7 @@ class BrowserWebSocketTest extends munit.FunSuite {
         tools <- McpTestFixtures.ordinaryTools
         model <- McpTestFixtures.model(_ => IO.pure(McpTestFixtures.finalReply("unused")))
         _ <- fixture(immediateEmbedder,model,tools,identity).use { f => for {
-          secret <- IO.blocking(f.auth.login(LoginRequest("a","synthetic"))._2)
+          secret <- IO.blocking(Fixtures.signIn(f.auth,LoginRequest("a","synthetic"))._2)
           _ <- server(f).use { url => EmberClientBuilder.default[IO].build.use { httpClient => socket(url,f.config,secret).use { client =>
             def expires: IO[java.sql.Timestamp]=IO.blocking(f.db.transaction(c => Sql.one(c,"SELECT expires FROM ch_sessions WHERE hash=?",Wire.hash(secret))(_.getTimestamp(1)).get))
             for {
@@ -265,7 +264,7 @@ class BrowserWebSocketTest extends munit.FunSuite {
           fixture(immediateEmbedder,model,tools,identity).use { f =>
             val observed=f.config.copy(jdbcUrl=prefix+f.config.jdbcUrl)
             Resource.make(IO.blocking(Fixtures.database(observed,f.db.profiles)))(db => IO.blocking(db.close())).use { observedDb => val auth=new Auth(observedDb,observed); for {
-              secret <- IO.blocking(auth.login(LoginRequest("a","synthetic"))._2)
+              secret <- IO.blocking(Fixtures.signIn(auth,LoginRequest("a","synthetic"))._2)
               _ <- server(f.copy(auth=auth)).use(url => socket(url,f.config,secret).use { client => for {
                 _ <- if(phase=="negotiated heartbeat") client.request(Operation.Hello(List(Wire.versions.current))).flatMap(hello => IO(assert(hello.isInstanceOf[Result.Hello]))) else IO.unit
                 _ <- IO(failing.set(true))
@@ -310,7 +309,7 @@ class BrowserWebSocketTest extends munit.FunSuite {
         } else McpTestFixtures.finalReply(text)
       }}
       _ <- fixture(immediateEmbedder,model,tools,identity).use { f => server(f).use { url =>
-        IO.blocking(f.auth.login(LoginRequest("a","synthetic"))._2).flatMap { secret => socket(url,f.config,secret).use { socket =>
+        IO.blocking(Fixtures.signIn(f.auth,LoginRequest("a","synthetic"))._2).flatMap { secret => socket(url,f.config,secret).use { socket =>
           for {
             _ <- socket.request(Operation.Hello(List("1.9.0")))
             catalogResult <- socket.request(Operation.McpTestTools())
@@ -378,7 +377,7 @@ class BrowserWebSocketTest extends munit.FunSuite {
         def documents(owner: String,text: List[String]): IO[List[List[Double]]] = immediateEmbedder.documents(owner,text)
       }
       _ <- fixture(embedder,model,tools,identity).use { f => server(f).use { url =>
-        IO.blocking(f.auth.login(LoginRequest("a","synthetic"))._2).flatMap { secret => socket(url,f.config,secret).use { socket =>
+        IO.blocking(Fixtures.signIn(f.auth,LoginRequest("a","synthetic"))._2).flatMap { secret => socket(url,f.config,secret).use { socket =>
           (for {
             _ <- socket.request(Operation.Hello(List("1.9.0")))
             catalog <- socket.request(Operation.McpTestTools()).map(_.asInstanceOf[Result.McpTestTools].result)
@@ -413,7 +412,7 @@ class BrowserWebSocketTest extends munit.FunSuite {
       tools <- McpTestFixtures.ordinaryTools
       model <- McpTestFixtures.model(_ => IO.pure(McpTestFixtures.finalReply("private synthetic trace marker")))
       _ <- fixture(immediateEmbedder,model,tools,gatedAuthorization(gate)).use { f => server(f).use { url =>
-        IO.blocking(f.auth.login(LoginRequest("a","synthetic"))._2).flatMap { secret => socket(url,f.config,secret).use { socket =>
+        IO.blocking(Fixtures.signIn(f.auth,LoginRequest("a","synthetic"))._2).flatMap { secret => socket(url,f.config,secret).use { socket =>
           for {
             _ <- socket.request(Operation.Hello(List("1.9.0")))
             catalog <- socket.request(Operation.McpTestTools()).map(_.asInstanceOf[Result.McpTestTools].result)
@@ -453,7 +452,7 @@ class BrowserWebSocketTest extends munit.FunSuite {
       tools <- McpTestFixtures.ordinaryTools
       model <- McpTestFixtures.model(_ => IO.pure(McpTestFixtures.finalReply("must not reach queued reads")))
       _ <- fixture(immediateEmbedder,model,tools,gatedAuthorization(gate)).use { f => server(f).use { url =>
-        IO.blocking(f.auth.login(LoginRequest("a","synthetic"))._2).flatMap { secret => socket(url,f.config,secret).use { socket =>
+        IO.blocking(Fixtures.signIn(f.auth,LoginRequest("a","synthetic"))._2).flatMap { secret => socket(url,f.config,secret).use { socket =>
           for {
             _ <- socket.request(Operation.Hello(List("1.9.0")))
             catalog <- socket.request(Operation.McpTestTools()).map(_.asInstanceOf[Result.McpTestTools].result)
@@ -492,7 +491,7 @@ class BrowserWebSocketTest extends munit.FunSuite {
       tools <- McpTestFixtures.ordinaryTools
       model <- McpTestFixtures.model(_ => IO.pure(McpTestFixtures.finalReply("must not run")))
       _ <- fixture(immediateEmbedder,model,tools,identity).use { f => server(f).use { url =>
-        IO.blocking(f.auth.login(LoginRequest("a","synthetic"))._2).flatMap { secret =>
+        IO.blocking(Fixtures.signIn(f.auth,LoginRequest("a","synthetic"))._2).flatMap { secret =>
           socket(url,f.config,secret).use { socket => for {
             _ <- socket.send(Operation.McpTestTools(),UUID.randomUUID())
             failure <- socket.receive
@@ -523,7 +522,7 @@ class BrowserWebSocketTest extends munit.FunSuite {
         tools <- McpTestFixtures.ordinaryTools
         model <- McpTestFixtures.model(_ => IO.pure(McpTestFixtures.finalReply("revoked queued trace marker")))
         _ <- fixture(immediateEmbedder,model,tools,gatedAuthorization(gate)).use { f => server(f).use { url =>
-          IO.blocking(f.auth.login(LoginRequest("a","synthetic"))._2).flatMap { secret => socket(url,f.config,secret).use { socket =>
+          IO.blocking(Fixtures.signIn(f.auth,LoginRequest("a","synthetic"))._2).flatMap { secret => socket(url,f.config,secret).use { socket =>
             for {
               _ <- socket.request(Operation.Hello(List("1.9.0")))
               catalog <- socket.request(Operation.McpTestTools()).map(_.asInstanceOf[Result.McpTestTools].result)
@@ -580,7 +579,7 @@ class BrowserWebSocketTest extends munit.FunSuite {
         }
       }
       _ <- fixture(immediateEmbedder,model,tools,wrap).use { f => server(f).use { url =>
-        List.fill(3)(Resource.eval(IO.blocking(f.auth.login(LoginRequest("a","synthetic"))._2)).flatMap(secret => socket(url,f.config,secret))).sequence.use { sockets =>
+        List.fill(3)(Resource.eval(IO.blocking(Fixtures.signIn(f.auth,LoginRequest("a","synthetic"))._2)).flatMap(secret => socket(url,f.config,secret))).sequence.use { sockets =>
           (for {
             catalogs <- sockets.traverse(socket => socket.request(Operation.Hello(List("1.9.0"))) *> socket.request(Operation.McpTestTools()).map(_.asInstanceOf[Result.McpTestTools].result))
             _ <- block.set(true)
@@ -618,7 +617,7 @@ class BrowserWebSocketTest extends munit.FunSuite {
         }
       }
       _ <- fixture(immediateEmbedder,model,tools,wrap).use { f => server(f).use { url =>
-        IO.blocking(f.auth.login(LoginRequest("a","synthetic"))._2).flatMap { secret =>
+        IO.blocking(Fixtures.signIn(f.auth,LoginRequest("a","synthetic"))._2).flatMap { secret =>
           for {
             origin <- socket(url,f.config,secret).allocated
             _ <- origin._1.request(Operation.Hello(List("1.9.0")))
@@ -651,7 +650,7 @@ class BrowserWebSocketTest extends munit.FunSuite {
       _ <- fixture(immediateEmbedder,model,tools,identity).use { f => server(f).use { url =>
         EmberClientBuilder.default[IO].build.use { client =>
           for {
-            secret <- IO.blocking(f.auth.login(LoginRequest("a","synthetic"))._2)
+            secret <- IO.blocking(Fixtures.signIn(f.auth,LoginRequest("a","synthetic"))._2)
             _ <- (1 to 20).toList.traverse_ { index =>
               val base=Request[IO](Method.GET,Uri.unsafeFromString(url.replace("ws://","http://"))).putHeaders(Header.Raw(org.typelevel.ci.CIString("Origin"),f.config.allowedOrigin),Header.Raw(org.typelevel.ci.CIString("Cookie"),s"chronicle_session=$secret"))
               val request=if(index%2==0) base.putHeaders(Header.Raw(org.typelevel.ci.CIString("Upgrade"),"websocket"),Header.Raw(org.typelevel.ci.CIString("Connection"),"Upgrade")) else base
@@ -672,7 +671,7 @@ class BrowserWebSocketTest extends munit.FunSuite {
       tools <- McpTestFixtures.ordinaryTools
       model <- McpTestFixtures.model(_ => IO.never)
       _ <- fixture(immediateEmbedder,model,tools,identity).use { f => server(f).use { url =>
-        IO.blocking(f.auth.login(LoginRequest("a","synthetic"))._2).flatMap { secret => socket(url,f.config,secret).use { other =>
+        IO.blocking(Fixtures.signIn(f.auth,LoginRequest("a","synthetic"))._2).flatMap { secret => socket(url,f.config,secret).use { other =>
           for {
             _ <- other.request(Operation.Hello(List("1.9.0")))
             catalog <- other.request(Operation.McpTestTools()).map(_.asInstanceOf[Result.McpTestTools].result)
@@ -704,7 +703,7 @@ class BrowserWebSocketTest extends munit.FunSuite {
       }
       model <- McpTestFixtures.model(_ => IO.pure(McpTestFixtures.finalReply("must not run")))
       _ <- fixture(immediateEmbedder,model,tools,identity).use { f => server(f).use { url =>
-        IO.blocking(f.auth.login(LoginRequest("a","synthetic"))._2).flatMap { secret => socket(url,f.config,secret).use { socket =>
+        IO.blocking(Fixtures.signIn(f.auth,LoginRequest("a","synthetic"))._2).flatMap { secret => socket(url,f.config,secret).use { socket =>
           for {
             _ <- socket.request(Operation.Hello(List("1.9.0")))
             result <- socket.request(Operation.McpTestTools())
@@ -728,12 +727,12 @@ class BrowserWebSocketTest extends munit.FunSuite {
       model <- McpTestFixtures.model(_ => IO.pure(McpTestFixtures.finalReply("unused")))
       _ <- fixture(immediateEmbedder,model,tools,identity).use { f => server(f).use { url =>
         for {
-          secret <- IO.blocking(f.auth.login(LoginRequest("a","synthetic"))._2)
+          secret <- IO.blocking(Fixtures.signIn(f.auth,LoginRequest("a","synthetic"))._2)
           mutation <- IO(UUID.randomUUID())
           original <- socket(url,f.config,secret).use { socket =>
             socket.request(Operation.Hello(List("1.9.0"))) *> socket.send(Operation.Logout(),mutation) *> socket.receive
           }
-          replacement <- IO.blocking(f.auth.login(LoginRequest("a","synthetic"))._2)
+          replacement <- IO.blocking(Fixtures.signIn(f.auth,LoginRequest("a","synthetic"))._2)
           _ <- socket(url,f.config,replacement).use { socket =>
             for {
               _ <- socket.request(Operation.Hello(List("1.9.0")))
@@ -752,7 +751,7 @@ class BrowserWebSocketTest extends munit.FunSuite {
       tools <- McpTestFixtures.ordinaryTools
       model <- McpTestFixtures.model(_ => IO.never)
       _ <- fixture(immediateEmbedder,model,tools,identity).use { f => server(f).use { url =>
-        IO.blocking(f.auth.login(LoginRequest("a","synthetic"))._2).flatMap { secret => socket(url,f.config,secret).use { observer =>
+        IO.blocking(Fixtures.signIn(f.auth,LoginRequest("a","synthetic"))._2).flatMap { secret => socket(url,f.config,secret).use { observer =>
           for {
             _ <- observer.request(Operation.Hello(List("1.9.0")))
             source <- IO.blocking(f.archive.ingest("a",Fixtures.snapshot()))

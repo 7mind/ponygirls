@@ -1,7 +1,6 @@
 package chronicle
 
 import cats.effect.{Deferred,IO,Ref,Resource}
-import cats.effect.std.Semaphore
 import cats.effect.unsafe.implicits.global
 import cats.syntax.all.*
 import com.comcast.ip4s.{IpAddress,Port,SocketAddress}
@@ -95,7 +94,7 @@ final class LoginAttemptsHttpTest extends munit.FunSuite {
   private final case class Reply(status: Int,body: String,retryAfter: Option[String],cookie: Boolean)
   private final case class Settings(accounts: Boolean,approval: Boolean)
 
-  private final class Fixture(val config: Config,val plane: AccountPlane,val recorder: Recorder,val clock: TestClock,app: HttpApp[IO],val permit: Semaphore[IO]) {
+  private final class Fixture(val config: Config,val plane: AccountPlane,val recorder: Recorder,val clock: TestClock,app: HttpApp[IO],val auth: Auth) {
     private val authority=java.net.URI.create(config.allowedOrigin).getRawAuthority
     private val local=SocketAddress(IpAddress.fromString("127.0.0.1").get,Port.fromInt(config.listenPort).get)
     def request(path: String,client: String,body: fs2.Stream[IO,Byte],cookie: Option[String]): Request[IO] =
@@ -165,7 +164,7 @@ final class LoginAttemptsHttpTest extends munit.FunSuite {
         make[Client[IO]].fromValue(Client.fromHttpApp[IO](HttpApp.notFound[IO]))
         make[logstage.IzLogger].fromValue(logger(recorder))
         make[java.time.Clock].fromValue(clock)
-        make[Auth].from { (jobs: JobBudget) => new Auth(recorded,config,jobs) }
+        make[Auth].from { (jobs: JobBudget) => new Auth(recorded,config,jobs,clock) }
       })
       ChronicleInjector().produceGet[RuntimeServices](module).toCats[IO]
     }
@@ -176,9 +175,8 @@ final class LoginAttemptsHttpTest extends munit.FunSuite {
     })
     _ <- if(settings.accounts) Resource.make(IO.blocking(clearImperative(services.database)))(_ => IO.blocking(clearImperative(services.database))) else Resource.unit[IO]
     plane <- services.http.accountPlane
-    permit <- Resource.eval(Semaphore[IO](2))
     ws <- Resource.eval(WebSocketBuilder2[IO])
-  } yield new Fixture(config,plane,recorder,clock,services.http.routes(ws,permit,plane).orNotFound,permit)
+  } yield new Fixture(config,plane,recorder,clock,services.http.routes(ws,plane).orNotFound,new Auth(recorded,config,new JobBudget(JobLimits.production,clock),clock))
 
   // ---- expectations ----
   private def rateLimitedBody(route: Route): String = route match {
@@ -275,6 +273,23 @@ final class LoginAttemptsHttpTest extends munit.FunSuite {
     } }.unsafeRunSync()
   }
 
+  test("Chronicle's verifying functions use their admission first: a second use verifies nothing and touches no database") {
+    fixture(Settings(accounts=false,approval=false),now()).use { f => IO.blocking {
+      val verifications=List[(String,ponygirls.auth.LoginAttempt => Unit)](
+        "the legacy sign-in" -> (attempt => { f.auth.legacyLogin(attempt,LoginRequest("a","synthetic"),None); () }),
+        "the account sign-in" -> (attempt => { f.auth.accountLogin(attempt,"a","synthetic"); () }))
+      verifications.foreach { (what,verify) =>
+        Fixtures.admitted { attempt =>
+          verify(attempt)
+          val before=f.recorder.recorded.size
+          val second=intercept[IllegalStateException](verify(attempt))
+          assertEquals(second.getMessage,"a sign-in admission was used twice",s"$what: the second use")
+          assertEquals(f.recorder.recorded.size,before,s"$what: the second use touched the database")
+        }
+      }
+    }}.unsafeRunSync()
+  }
+
   // ---- the gate ----
   paths.foreach { path =>
     test(s"$path: a sign-in reads its body before it waits in the account plane's gate; with eighteen admitted the next is 503 with Retry-After, verifies nothing and keeps its slot") {
@@ -313,19 +328,16 @@ final class LoginAttemptsHttpTest extends munit.FunSuite {
             val stream=fs2.Stream.emits(opened.take(4).toSeq).covary[IO] ++ fs2.Stream.exec(pulling.complete(()).void) ++ fs2.Stream.exec(release.get) ++ fs2.Stream.emits(opened.drop(4).toSeq)
             f.send(f.signInRequest(route,client,stream,None)).start.map(_ -> pulling)
           }
-          // The permit of the code before fix 1 part B: a request waiting for it shows as a negative count.
-          def waitingForPermit: IO[Unit] = f.permit.count.flatMap(n => if(n<0) IO.unit else IO.cede *> waitingForPermit)
+          // Before fix 1 part B the two held Chronicle's two login permits while their bodies were read, and the third waited.
           (for {
             (a,aPulling) <- held("192.0.2.30")
             (b,bPulling) <- held("192.0.2.31")
             _ <- aPulling.get *> bPulling.get
-            third <- f.signIn(route,"192.0.2.32","a","synthetic").start
-            outcome <- IO.race(third.joinWithNever,waitingForPermit)
-            _ <- IO(assert(outcome.isLeft,"a third sign-in waits for a permit that two open bodies hold"))
+            third <- f.signIn(route,"192.0.2.32","a","synthetic")
             _ <- release.complete(())
             answers <- List(a,b).traverse(_.joinWithNever)
           } yield {
-            outcome.left.foreach(reply => signedIn(reply,"the third sign-in"))
+            signedIn(third,"the third sign-in, while the two bodies are open")
             answers.foreach(reply => signedIn(reply,"a sign-in whose body was held open"))
           }).guarantee(release.complete(()).void)
         }

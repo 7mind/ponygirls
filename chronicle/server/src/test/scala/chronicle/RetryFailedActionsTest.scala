@@ -20,7 +20,7 @@ private[chronicle] object ApplicationFixture extends munit.Assertions {
       Sql.exec(c,"UPDATE ch_users SET enabled=true")
     }
     val archive=new PostgresArchive(db,config); val auth=new Auth(db,config)
-    val (_,cookie)=auth.login(LoginRequest("a","synthetic")); val owner=auth.browser(cookie)
+    val (_,cookie)=Fixtures.signIn(auth,LoginRequest("a","synthetic")); val owner=auth.browser(cookie)
     val forbiddenEmbedder=new Embedder {
       def query(owner: String,text: String): IO[List[Double]] = IO.raiseError(new AssertionError("Activity/actions must not invoke embeddings"))
       def documents(owner: String,text: List[String]): IO[List[List[Double]]] = IO.raiseError(new AssertionError("Activity/actions must not invoke models"))

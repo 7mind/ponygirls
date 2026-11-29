@@ -70,7 +70,7 @@ final class LiveMcpGraphTest extends munit.FunSuite {
             val claim=graph.archive.claim(graph.archive.knownProfiles,ClaimScope.Owner("a"),300).get
             val chunks=Fragments.split(source.messages).map(_.copy(sessionId=receipt.sessionId))
             assert(graph.archive.publish(claim,chunks.map(chunk => IndexedChunk(chunk,List(1.0,0.0,0.0)))))
-            graph.auth.browser(graph.auth.login(LoginRequest("a","synthetic"))._2)
+            graph.auth.browser(Fixtures.signIn(graph.auth,LoginRequest("a","synthetic"))._2)
           }
           _ <- graph.rpc.connection(UUID.randomUUID()).use { connection =>
             for {
@@ -125,7 +125,7 @@ final class LiveMcpGraphTest extends munit.FunSuite {
       _ <- Resource.make(Ref.of[IO,IO[Unit]](IO.unit))(_.get.flatten).use { socketCleanup =>
         ChronicleInjector().produceGet[LiveMcpGraph](module).use { graph =>
           for {
-            owner <- IO.blocking { graph.database.initialize(); graph.auth.browser(graph.auth.login(LoginRequest("a","synthetic"))._2) }
+            owner <- IO.blocking { graph.database.initialize(); graph.auth.browser(Fixtures.signIn(graph.auth,LoginRequest("a","synthetic"))._2) }
             lease <- IO.uncancelable(_ => graph.rpc.connection(UUID.randomUUID()).allocated.flatTap(pair => socketCleanup.set(pair._2))).map(_._1)
             catalog <- graph.runs.catalog(owner)
             _ <- graph.runs.start(owner,lease,catalog.instanceId,UUID.randomUUID(),"Synthetic active resource release")

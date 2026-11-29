@@ -213,7 +213,7 @@ final class MessageContextPostgresTest extends MessageContextContract {
       def revoke(): Unit=db.transaction { x => Sql.exec(x,"DELETE FROM ch_members WHERE group_id=? AND user_id='b'",group); () }
       def disableReader(): Unit=db.transaction { x => Sql.exec(x,"UPDATE ch_users SET enabled=false WHERE id='b'"); () }
       def disableOwner(): Unit=db.transaction { x => Sql.exec(x,"UPDATE ch_users SET enabled=false WHERE id='a'"); () }
-      def purge(id: UUID): Unit={ val auth=new Auth(db,c); val owner=auth.browser(auth.login(LoginRequest("a","synthetic"))._2); auth.mutate(owner,ClientEnvelope(UUID.randomUUID(),Operation.Purge(id))); () }
+      def purge(id: UUID): Unit={ val auth=new Auth(db,c); val owner=auth.browser(Fixtures.signIn(auth,LoginRequest("a","synthetic"))._2); auth.mutate(owner,ClientEnvelope(UUID.randomUUID(),Operation.Purge(id))); () }
       def retire(view: ContentView): Unit=db.transaction { x => Sql.exec(x,"UPDATE ch_generations SET retired=true WHERE id=?",view.generationId.get); () }
     })
   }

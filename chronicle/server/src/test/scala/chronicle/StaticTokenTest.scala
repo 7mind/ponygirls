@@ -30,7 +30,7 @@ class StaticTokenTest extends munit.FunSuite {
     val old=Wire.secret(); val t=token("a",old); val managed=c.copy(staticTokens=List(t)); managed.validate()
     Fixtures.initialize(managed); val auth=new Auth(db,managed)
     assertEquals(auth.bearer(old).user.scopes,List(Scope.Ingest))
-    val (_,cookie)=auth.login(LoginRequest("a","synthetic")); val owner=auth.browser(cookie)
+    val (_,cookie)=Fixtures.signIn(auth,LoginRequest("a","synthetic")); val owner=auth.browser(cookie)
     val duplicate=managed.copy(staticTokens=List(t,t.copy(id=UUID.randomUUID())))
     assertEquals(intercept[DomainError](Fixtures.initialize(duplicate)).code,"config")
     val publicToken=token("a",Wire.secret())
@@ -55,7 +55,7 @@ class StaticTokenTest extends munit.FunSuite {
     assertEquals(intercept[DomainError](Fixtures.initialize(wrongOwner)).code,"config")
     Fixtures.initialize(c); assertEquals(intercept[DomainError](auth.bearer(next)).code,"unauthorized")
     assertEquals(intercept[DomainError](auth.mutate(owner,ClientEnvelope(UUID.randomUUID(),Operation.MintToken("stale",List(Scope.Read))))).code,"unauthorized")
-    val freshOwner=auth.browser(auth.login(LoginRequest("a","synthetic"))._2)
+    val freshOwner=auth.browser(Fixtures.signIn(auth,LoginRequest("a","synthetic"))._2)
     val issued=auth.mutate(freshOwner,ClientEnvelope(UUID.randomUUID(),Operation.MintToken("issued",List(Scope.Read)))).asInstanceOf[Result.Token].result
     val collision=c.copy(staticTokens=List(t.copy(id=issued.token.id)))
     assertEquals(intercept[DomainError](Fixtures.initialize(collision)).code,"config")

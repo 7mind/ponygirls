@@ -279,7 +279,7 @@ class ArchiveSearchTest extends munit.FunSuite {
     val auth=new Auth(f.db,f.config)
     val app=new Application(f.archive,new PostgresSearch(f.db,f.archive,f.config),embedder,auth,f.db,new CollectorProgress(new PostgresCollectorProgressStore(f.db),Clock.systemUTC()),f.index,new PostgresActivity(f.db,Clock.systemUTC()),new PostgresExpressionHintIndex(f.db,f.archive,Clock.systemUTC()),ModelFixtures.usage(f.config))
     publish(f,"a",snapshot(List("needle")))
-    val identity=auth.browser(auth.login(LoginRequest("a","synthetic"))._2)
+    val identity=auth.browser(Fixtures.signIn(auth,LoginRequest("a","synthetic"))._2)
     def call(q: ArchiveQuery): Result = app.operation(identity,ClientEnvelope(UUID.randomUUID(),Operation.ArchiveSearch(q))).unsafeRunSync()
     assert(call(query("needle OR amber")).isInstanceOf[Result.ArchiveSearch]); assertEquals(queries,2)
     assertEquals(intercept[DomainError](call(query("needle").copy(limit=11))).code,"invalid"); assertEquals(queries,2)

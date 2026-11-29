@@ -22,7 +22,7 @@ final class OwnerReindexActionsTest extends munit.FunSuite {
     legacy.close()
     val catalog=IndexProfileCatalog.current(c)
     val db=Fixtures.database(c,catalog); db.initialize()
-    val auth=new Auth(db,c); val owner=auth.browser(auth.login(LoginRequest("a","synthetic"))._2)
+    val auth=new Auth(db,c); val owner=auth.browser(Fixtures.signIn(auth,LoginRequest("a","synthetic"))._2)
     try f(Context(c,db,new PostgresArchive(db,c),auth,owner)) finally db.close()
   }
   private def plan(c: Context): OwnerReindexPlan = c.auth.previewOwnerReindex(c.owner)
@@ -84,7 +84,7 @@ final class OwnerReindexActionsTest extends munit.FunSuite {
     val foreign=c.archive.ingest("b",Fixtures.snapshot())
     val group=c.auth.mutate(c.owner,ClientEnvelope(UUID.randomUUID(),Operation.CreateGroup("synthetic"))).asInstanceOf[Result.Mutation].receipt.entityId.get
     val invitation=c.auth.mutate(c.owner,ClientEnvelope(UUID.randomUUID(),Operation.Invite(group,"b"))).asInstanceOf[Result.Mutation].receipt.entityId.get
-    val other=c.auth.browser(c.auth.login(LoginRequest("b","synthetic"))._2)
+    val other=c.auth.browser(Fixtures.signIn(c.auth,LoginRequest("b","synthetic"))._2)
     c.auth.mutate(other,ClientEnvelope(UUID.randomUUID(),Operation.AcceptInvite(invitation,true)))
     val q=ArchiveQuery("mode:lexical user:b",ArchiveSort.Title,SortDirection.Asc,None,100,false)
     assertEquals(new PostgresArchiveIndex(c.db,c.archive,c.config).browse("a",q,ArchiveExpression.parse(q.expression),Nil).rows.map(_.head.id),List(foreign.sessionId))
