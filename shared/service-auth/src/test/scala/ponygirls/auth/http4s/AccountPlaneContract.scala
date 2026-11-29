@@ -552,10 +552,14 @@ abstract class AccountPlaneContract extends munit.FunSuite {
     }
   }
   test("an admission is used once: its second use is refused before anything is verified") { world() { w =>
-    val attempt = w.service.admitLogin("192.0.2.1").fold(_ => fail("the window refused the first attempt"), identity)
-    assert(w.service.login(attempt, "alice", "synthetic-wrong-password", None).attempt.unsafeRunSync().isLeft, "a wrong password signed in")
-    val verified = w.store.verifications.get
-    val again = w.service.login(attempt, "alice", Password, None).attempt.unsafeRunSync()
+    val (first, verified, again) = w.service.admitting("192.0.2.1") { attempt =>
+      for {
+        first <- w.service.login(attempt, "alice", "synthetic-wrong-password", None).attempt
+        verified <- IO(w.store.verifications.get)
+        again <- w.service.login(attempt, "alice", Password, None).attempt
+      } yield (first, verified, again)
+    }(_ => false).unsafeRunSync().fold(_ => fail("the window refused the first attempt"), identity)
+    assert(first.isLeft, "a wrong password signed in")
     assertEquals((again.left.toOption.map(_.getClass.getSimpleName), w.store.verifications.get), (Some("IllegalStateException"), verified))
   }}
 }

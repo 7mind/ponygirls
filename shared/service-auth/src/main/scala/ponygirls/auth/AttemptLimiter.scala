@@ -13,14 +13,8 @@ enum CredentialEndpoint {
   case Signup, Recover, Inspect, Redeem
 }
 
-/** An admitted password sign-in attempt: its slot of the per-client sign-in window. Only `AttemptLimiter.login` makes one,
-  * and every function that verifies a password for a caller without a session takes one, so none runs outside the window
-  * and none consults it twice. The slot is kept unless the attempt established a session. */
-final class LoginAttempt private[auth] (release: () => Unit) {
-  private val settled = new AtomicBoolean(false)
-  /** The attempt established a session: its slot is given back, once. */
-  def established(): Unit = if (settled.compareAndSet(false, true)) release()
-}
+/** An admitted password sign-in attempt (`AttemptLimiter.LoginAttempt`). */
+type LoginAttempt = AttemptLimiter.LoginAttempt
 
 /** Counted slots taken before an attempt whose outcome is not known yet; the caller returns them with
   * `AttemptLimiter.refund` unless the attempt is one that the window counts.
@@ -46,11 +40,21 @@ final class AttemptLimiter(capacity: Int, loginAttempts: Int, clock: Clock) {
   private val globalSignups = new FixedWindows(SignupsGlobal, GlobalSignupWindow, 1)
   private val proofs = new FixedWindows(ProofFailuresPerActor, ProofWindow, capacity)
 
-  /** Takes a slot of the client's sign-in window, kept unless the attempt establishes a session; the wait until the
-    * window admits again when it is full. */
-  def login(address: String): Either[Duration, LoginAttempt] = synchronized {
+  /** One password sign-in attempt of the client in its window: with the window full, the wait until it admits again, and
+    * `attempt` does not run; otherwise `attempt` runs with the admission and its slot is given back when, and only when,
+    * `attempt` completed and `established` holds for its result. A failure or a cancellation keeps the slot, whenever it
+    * happens. */
+  def signIn[A](address: String)(attempt: LoginAttempt => IO[A])(established: A => Boolean): IO[Either[Duration, A]] =
+    IO.uncancelable { poll =>
+      IO(slot(address)).flatMap {
+        case Left(wait) => IO.pure(Left(wait))
+        case Right(release) => poll(attempt(AttemptLimiter.admitted())).flatMap(result => IO(if (established(result)) release()).as(Right(result)))
+      }
+    }
+  /** A slot of the client's sign-in window and the way to give it back, or the wait. */
+  private def slot(address: String): Either[Duration, () => Unit] = synchronized {
     val bucket = ClientBucket.of(address)
-    logins.take(bucket, clock.instant()).map(window => new LoginAttempt(() => synchronized(logins.refund(bucket, window))))
+    logins.take(bucket, clock.instant()).map(window => () => synchronized(logins.refund(bucket, window)))
   }
   /** Counts one request; the wait until the window admits again when it is refused. */
   def request(address: String, endpoint: CredentialEndpoint): Option[Duration] = synchronized {
@@ -88,6 +92,17 @@ object AttemptLimiter {
   val ProofFailuresPerActor = 5
   val ProofWindow: Duration = Duration.ofMinutes(15)
   private val GlobalKey = "global"
+
+  /** An admitted password sign-in attempt: its slot of the per-client sign-in window, while `AttemptLimiter.signIn` runs it.
+    * Only the limiter makes one, and every function that verifies a password for a caller without a session takes one and
+    * uses it once, so no such verification runs outside the window and none is made twice with one admission. It cannot
+    * give its slot back: the window does, when the attempt it brackets established a session. */
+  final class LoginAttempt private[AttemptLimiter] () {
+    private val used = new AtomicBoolean(false)
+    /** The verification this admission was made for starts; a second use is a violated invariant. */
+    private[auth] def use(): Unit = if (!used.compareAndSet(false, true)) throw new IllegalStateException("a sign-in admission was used twice")
+  }
+  private def admitted(): LoginAttempt = new LoginAttempt()
 
   private final case class Window(start: Instant, count: Int)
 

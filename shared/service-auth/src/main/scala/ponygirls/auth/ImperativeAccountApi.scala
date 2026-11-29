@@ -203,11 +203,11 @@ final class ImperativeAccountApi(limiter: AttemptLimiter, gate: CredentialGate) 
 
   /** `POST /login` while the master switch is on; with it off the service keeps its existing login unchanged.
     * `{login,password}` or `{login,password,totp}`. A declared login takes the service's declarative path
-    * (`totp` ignored); any other login is decided by the imperative core. Both run in the credential gate, with
-    * `attempt`'s slot of the per-client sign-in window, which a sign-in that established a session gives back.
+    * (`totp` ignored); any other login is decided by the imperative core. Both run in the credential gate; `attempt`
+    * is used first, once for both.
     */
   def login(attempt: LoginAttempt, settings: ImperativeSettings, declared: DeclaredDirectory, transactions: ImperativeTransactions,
-    declarative: DeclarativeLogin, request: AccountRequest): IO[AccountReply] = guarded {
+    declarative: DeclarativeLogin, request: AccountRequest): IO[AccountReply] = IO(attempt.use()) *> guarded {
     val fields = body(request.body, Set("login", "password"), Set("totp"))
     val name = fields.text("login", LoginMaximumLength)
     val password = fields.text("password", PasswordMaximumLength)
@@ -218,19 +218,16 @@ final class ImperativeAccountApi(limiter: AttemptLimiter, gate: CredentialGate) 
         case LoginDecision.NotImperative => fallback
         case LoginDecision.Imperative(outcome) => IO.pure(outcome)
       }
-      decided.map { outcome =>
-        outcome match {
-          case Completed(_) => attempt.established()
-          case _: Rejected => ()
-        }
-        reply(request, outcome, None, username(name), None)(signedIn => established(signedIn, Vector.empty))
-      }
+      decided.map(reply(request, _, None, username(name), None)(signedIn => established(signedIn, Vector.empty)))
     }
   }
-  /** The per-client sign-in window for a service that consults it where its sign-in has read the body: `signIn` runs
-    * with the attempt's slot; a full window is the dispatcher's `429` with `Retry-After`. */
+  /** The per-client sign-in window around `signIn`, for a service that consults it where its sign-in has read the body:
+    * the slot is given back when the reply sets a session; a full window is the dispatcher's `429` with `Retry-After`. */
   def admitLogin(clientAddress: String)(signIn: LoginAttempt => IO[AccountReply]): IO[AccountReply] =
-    IO(limiter.login(clientAddress)).flatMap(_.fold(wait => IO.pure(rateLimited(wait)), signIn))
+    limiter.signIn(clientAddress)(signIn)(_.cookie match {
+      case CookieEffect.Set(_) => true
+      case CookieEffect.Keep => false
+    }).map(_.fold(rateLimited, identity))
 
   private def dispatch(active: ImperativeSettings, declared: DeclaredDirectory, transactions: ImperativeTransactions,
     request: AccountRequest, found: AccountRoute): IO[AccountReply] = {
