@@ -858,7 +858,7 @@ second server with a web root serving its index page, a hashed asset and a missi
 same file runs against the JVM jar when `BLABBER_SERVER_COMMAND` names a script that runs it.
 
 `nix build .#checks.x86_64-linux.blabber-contract-native` runs the contract suite's real-server world
-(`contract-suite/tests/real-server.acceptance.ts`, every case it registers: 134) against the package's native executable
+(`contract-suite/tests/real-server.acceptance.ts`, every case it registers: 140) against the package's native executable
 on the same fixture's database: `contract-suite/tests/run-real.sh --server EXECUTABLE --owned-database` makes the
 instance with `pilot-server.sh` on that database and starts it with `check-config`, `migrate` and `serve`. Its header
 comment says what it establishes and what not; the cases the real-server world does not register are listed in
