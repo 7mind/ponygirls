@@ -817,6 +817,34 @@ behaviour below, and asked for three changes.
   under stage 5.
 - *The contract's deployment note* gives the older CLI's full texts for a stored session.
 
+**Last round.** A final review of the rebased branch (seven points); the owner ruled on each, and declined as code the
+modelling of expiry and of the old name's path, making a new session file unreadable to an older CLI, redacting a response
+cookie in a failed sign-in's diagnostic and joining several `Cookie` fields (recorded below where they remain).
+
+- *`__Host-chronicle` only from an `https:` origin* (`46b5abb7`, after `2d79e159`), whatever the host: a browser accepts a
+  `__Host-` cookie only from a secure origin. On `1cc0828b`'s CLI the prefixed cookie was stored from all three origins
+  tried (the loopback HTTP origin, exit 0 end to end; `http://chronicle.invalid:8448`; `https://chronicle.invalid`); now
+  the two `http:` ones are refused with `Unsafe or malformed independent session cookie.`. The prefixed cookie's attribute cases now run on an `https:`
+  origin, `login` called in the test's process with the sign-in answered without network (`loginAt`); the transport case
+  of `__Host-chronicle` reads a stored session of that name instead of signing in on the loopback HTTP origin; the refusal
+  list keeps its plain and two-cookie cases and gains the prefixed cookie from the loopback HTTP origin.
+- *Trim what a browser trims* (same commits): names and values are trimmed of space and horizontal tab only, as RFC 6265
+  §5.2 does, not of every white space `String.prototype.trim` removes. On `1cc0828b` a prefixed cookie whose `Path` is `/`
+  and a no-break space was stored; now refused (a browser reads another path). `Path = /` and `Path=` tab `/` tab stay
+  accepted.
+- *A valid token beside the cookies, in secure mode* (`2d79e159`). On `main`'s production code a valid token's MCP `whoami`
+  answered `200` alone, `403` beside a planted `chronicle_session` (a mix of transports) and `200` beside
+  `__Host-chronicle`; now `200` (the token's own answer), and `403` beside the mode's own name. The invalid-token assertions
+  stay.
+- *The contract*: the old name is ignored within one `Cookie` field (the account routes, the owner profile switch and raw
+  downloads refuse more than one field whatever the names, `accountBoundary`'s field count; the WebSocket, the refresh and
+  the legacy sign-out read every field), and the configuration sentence on `secureCookies=false` now names the
+  `allowInsecureHttp` opt-in that `Config.validate` permits.
+
+**Rollback.** A session file written by this CLI is readable by an older one, which ignores `cookieName` and sends the
+cookie under the old name: against an upgraded HTTPS server that is refused, as the deployment note says. If server and CLI
+are both rolled back, the session keeps working: the session's secret is the credential, and the name only its transport.
+
 **Existing assertions changed on purpose**, each a secure-mode expectation of the old name; nothing else in those tests:
 
 - `AccountHttpCharacterisationTest.setCookie` and `clearedCookie`: `chronicle_session=<secret>; Max-Age=34560000; Path=/;
@@ -863,8 +891,11 @@ After the review round, on `304d33d6` (the docs commit after it changes no code)
 1480 cases, none failed, ignored or skipped (the characterisation's 16 included); the CLI (load 49.97) 165 tests, none
 failed, cancelled or skipped. One intermediate CLI run of the round started at load 81.10, above the gate; it is superseded
 by the run above.
+After the last round, on `46b5abb7` (the docs commit after it changes no code): Chronicle backend (load 43.44) 165 suites,
+1480 cases, none failed, ignored or skipped; the CLI (load 35.90) 166 tests, none failed, cancelled or skipped.
 
-**Recorded, not done.** The old cookie and its session (below).
+**Recorded, not done.** The old cookie and its session, the CLI's check of a sign-in's cookie, a failed sign-in's
+diagnostic (below).
 
 ## Recorded, not fixed
 
@@ -876,6 +907,10 @@ showed it.
   after the server last set or renewed it, and sends it, unread, with every request; its session row stays valid until it
   is logged out or invalidated (a disabled user, a changed password hash), since sessions created since migration 020 have
   no server deadline (`expires` null) and older ones keep theirs. Read.
+- Fix 3: the CLI's check of a sign-in's `Set-Cookie` is a check of the server's answer, not a browser's cookie store: it does
+  not model expiry (`Max-Age`, `Expires`) nor, for `chronicle_session`, the path's scope. As on `main` before this fix. Read.
+- Fix 3: a failed sign-in's diagnostic is redacted for the password only; a server that echoed a cookie value in an error
+  body would have it printed. As on `main` before this fix. Read.
 - Manure answers some account 503s without `Retry-After` (those raised outside the shared dispatcher); Haystack and
   Chronicle add it, since stage 5 through one function (`AccountReplies.unavailableRetryAfter`). Read.
 - Manure answers `GET /api/account/v1/policy` with imperative accounts off and no session with 401 instead of 404.
