@@ -1132,8 +1132,11 @@ account keeping their slots with imperative accounts on.
 4. `Auth.accountLogin` and `Auth.legacyLogin` take the admission and use it before anything else; `Auth.login` (a
    verification without one, used by the configured-only legacy route and by tests) is gone. The dispatcher's fallback
    for a configured login is private to `Auth` and handed out only by `Auth.dispatchedLogin`, together with the
-   admission, to `ImperativeAccountApi.login`, which uses the admission first (review round, below). So a path without
-   the window does not compile, and a second verification on one admission raises before it touches the database.
+   admission, to `ImperativeAccountApi.login`, which uses the admission first (review round, below). So the service-level
+   sign-in entries (`accountLogin`, `legacyLogin`, `dispatchedLogin`) cannot be called without an admission, and a second
+   verification on one admission raises before it touches the database. Code that holds a transaction's account core
+   (`ImperativeAccounts`, which `Auth.imperative(access).run` and `Auth.indexing(plane).run` hand to their caller) can
+   verify without one through the core's `login`; no route does (recorded below).
 5. The slot is given back only for an answer judged established structurally: the dispatcher's reply sets a session
    (`CookieEffect.Set`), the configured login returned a session, the legacy outcome is `Established`. Kept (cases on
    every path): a body that misses a field or is not JSON, a wrong password, a full gate, a failed statement, a sign-in
@@ -1169,13 +1172,13 @@ errored or was skipped. Not run: `scripts/verify`, native, browser, VM, the CLI 
 the real-server suites.
 
 **Review round** (two points and two advisories; the owner's rulings). Cases in commit `641c52f8`, the fix in `a5a83c4b`.
-(1) No function is, or hands out, a reusable verifier. `Auth.configuredAccountLogin(dispatched, …)` was public and
+(1) No service-level sign-in entry is, or hands out, a reusable verifier. `Auth.configuredAccountLogin(dispatched, …)` was public and
 ignored its admission, so two calls with one admission verified twice. The configured fallback is now a private
 `DeclarativeLogin` of `Auth`, handed out only by `Auth.dispatchedLogin(api, attempt, access, request)`, which passes it to
-`ImperativeAccountApi.login` together with the admission that call uses first. The public entries to a password
-verification for a caller without a session are `accountLogin(attempt, …)`, `legacyLogin(attempt, …)` and
-`dispatchedLogin`. A call of `auth.configuredAccountLogin(attempt, login, password)` from outside `Auth` no longer
-compiles (a case checks the compiler's errors; on `fadd0da0` there were none). The replay guard now covers every public
+`ImperativeAccountApi.login` together with the admission that call uses first. The service-level sign-in entries are
+`accountLogin(attempt, …)`, `legacyLogin(attempt, …)` and `dispatchedLogin`; a transaction's account core still
+verifies without an admission (the narrowing in item 4 above; recorded below). A call of `auth.configuredAccountLogin(attempt, login, password)` from outside `Auth` no longer
+compiles (a case checks the compiler's errors; on `fadd0da0` there were none). The replay guard now covers every service-level
 entry in both modes, the dispatcher's sign-in of a configured account (its fallback) and of an in-service account included:
 the first use begins a transaction, a repeat with the same admission raises `IllegalStateException` and begins no
 transaction and prepares no statement, so it reaches no verification (every verification of these entries runs inside a
@@ -1208,6 +1211,21 @@ local users, who could otherwise choose their bucket.
 **Verification (inner loop)** of the code at `a5a83c4b`: Chronicle backend (`chronicle/scripts/test.sh backend`, 16 groups;
 load 14.52 at start) 166 suites, 1508 cases (eight more: `LoginAttemptsHttpTest` 26, the characterisation 18). None
 failed, errored or was skipped.
+
+**Last list** (five points of a focused review; the owner's rulings; cases in commit `8d244962`). (1) The access check
+calls the current members with correctly typed arguments, `auth.configuredFallback.login("a", "synthetic", None)` and
+`auth.configuredAccountLogin(c, "a", "synthetic")` with a `java.sql.Connection`, and requires the compiler's error
+"<member> cannot be accessed as a member of"; with `private` removed from both (a temporary edit, reverted) both cases
+failed. (2) A locked in-service account's `429` carries `Retry-After` on both routes: on the controlled clock, 15 s after
+the tenth wrong password, `45` on the account route and on the legacy route; nothing was missing. The characterisation's
+assertion of the window's `429` is named as the window's. (3) No raw response body in a failure text of
+`LoginAttemptsHttpTest`. (4) `CONTRACT.md` names each route's header checks (the legacy route checks the query string,
+`Origin` and `Authorization` only and selects its cookie later, without the ambiguity check; unchanged) and the
+unauthenticated operations that are limited, by name. (5) Declined as code: the admission is a guarantee of the
+service-level sign-in entries only (item 4 above; "Recorded, not fixed"); the shared README and the comment of
+`LoginAttempt` say so. Verification (inner loop) of the code at `8d244962` with the comment of `AttemptLimiter.scala`:
+Chronicle backend (16 groups; load 19.93 at start) 166 suites, 1509 cases; none failed, errored or was skipped;
+`serviceAuth` `Test/compile` (load 20.59) passed.
 
 ### Part C: Manure
 
@@ -1461,6 +1479,12 @@ showed it.
 - Fix 1, part B: in Chronicle a configured account's sign-in leaves an earlier session of the same browser valid until it
   expires or is signed out, on both routes and in both modes (the new session is added beside it); an in-service account's
   sign-in ends it. As on `main` before fix 1; pinned in `AccountHttpCharacterisationTest`. Reproduced.
+- Fix 1: the admission is required by the service-level sign-in entries only (in Chronicle `accountLogin`, `legacyLogin`,
+  `dispatchedLogin`; in the shared module `ImperativeAccountApi.login`, `DeclarativeAccountService.login`). Beneath them the
+  account core's `login` (`ImperativeAccounts`) and the store's `loginReplacing` take none, and both are public: Chronicle's
+  `Auth.imperative(access).run` and `Auth.indexing(plane).run` hand a transaction's core to their caller, so code holding one
+  can verify a password without an admission or the gate. No route does. A follow-up could pass the admission down to the
+  core and the store as a witness. Read.
 - Fix 1: configured (declared) accounts have no limit per account: a guesser with many clients is bounded only by the
   per-client window and the credential gate. Imperative accounts keep their persistent per-account lock. Read.
 - Fix 1: the credential gate is held across the whole sign-in transaction, its wait for a database connection included,

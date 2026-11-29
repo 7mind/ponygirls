@@ -94,9 +94,10 @@ object AttemptLimiter {
   private val GlobalKey = "global"
 
   /** An admitted password sign-in attempt: its slot of the per-client sign-in window, while `AttemptLimiter.signIn` runs it.
-    * Only the limiter makes one, and every function that verifies a password for a caller without a session takes one and
-    * uses it once, so no such verification runs outside the window and none is made twice with one admission. It cannot
-    * give its slot back: the window does, when the attempt it brackets established a session. */
+    * Only the limiter makes one, and every service-level sign-in entry takes one and uses it once, so no sign-in through
+    * them runs outside the window and none verifies twice with one admission; the account core's `login` and the store's
+    * `loginReplacing` beneath them take none. It cannot give its slot back: the window does, when the attempt it brackets
+    * established a session. */
   final class LoginAttempt private[AttemptLimiter] () {
     private val used = new AtomicBoolean(false)
     /** The verification this admission was made for starts; a second use is a violated invariant. Public, so that a

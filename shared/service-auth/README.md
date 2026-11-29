@@ -243,10 +243,12 @@ password, a malformed request, a second factor or an approval still needed, a fu
 credential gate). Taking the slot when the attempt starts means concurrent attempts
 cannot all pass. Its refusal reads no account. Only the limiter makes a `LoginAttempt`
 (its constructor is private to `AttemptLimiter`), the admission cannot give a slot back,
-and every function that verifies a password for a caller without a session takes one
-and uses it first, once (`DeclarativeAccountService.login`, `ImperativeAccountApi.login`,
-which `imperativeLogin` calls; the fallback from the imperative to the declared path is
-the same use): a second use is a violated invariant, raised before anything is verified.
+and every service-level sign-in entry takes one and uses it first, once
+(`DeclarativeAccountService.login`, `ImperativeAccountApi.login`, which `imperativeLogin`
+calls; the fallback from the imperative to the declared path is the same use): a second
+use is a violated invariant, raised before anything is verified. The account core's
+`login` and the store's `loginReplacing` beneath them take none: code that holds a
+transaction's core can verify without an admission, and no route does.
 The account plane puts the bracket at the route's entry, after the boundary and before
 the body, in both modes, around the body read, the gate, the verification, the
 replacement of the previous session and the response; it writes `429` with
