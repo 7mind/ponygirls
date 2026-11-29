@@ -1,6 +1,6 @@
 # Account HTTP code: one shared implementation for Haystack, Manure and Chronicle
 
-Status: stages 1 to 5 on `main` (stage 4, shrunk by the owner (Q235), landed on 28 November 2026 as `37e9bd0e` after a review of seven findings; stage 5, judged the same way, landed as `ed1f583a`); fix 2 (Haystack's strict digest reader) and fix 3 (Chronicle's session cookie name), each reviewed, landed; fix 1: part A (the shared window and gate, Haystack, Blabber) landed as `f84bba08`; part C (Manure), reviewed twice, landed with the commits that carry this line; part B (Chronicle) to come. This file records the work for a reader
+Status: stages 1 to 5 on `main` (stage 4, shrunk by the owner (Q235), landed on 28 November 2026 as `37e9bd0e` after a review of seven findings; stage 5, judged the same way, landed as `ed1f583a`); fix 2 (Haystack's strict digest reader) and fix 3 (Chronicle's session cookie name), each reviewed, landed; fix 1 (a per-client limit on password sign-in attempts and one gate for every password check of a caller without a session, in all four services): part A landed as `f84bba08`, part C (Manure) landed, part B (Chronicle), reviewed twice, landed with the commits that carry this line; with it all three security fixes are on `main`. This file records the work for a reader
 who has not seen the plan it condenses (`account-glue-dedup.md`, a survey kept outside the repository).
 
 ## What the work is and why
