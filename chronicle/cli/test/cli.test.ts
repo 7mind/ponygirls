@@ -225,6 +225,61 @@ test('human login stores private exact-origin session without reading bearer, an
     const result = await cli(['logout', '--yes', '--json'], f, {}, null); assert.equal(result.code, 0, result.stderr); assert.ok(!existsSync(file));
   } finally { await f.close(); }
 });
+// Specified (fix 3): a server on HTTPS names its session cookie __Host-chronicle; one before that change, or in a plain-HTTP
+// mode, chronicle_session. The session stores the name it was given (a stored session without one has the old name) and the
+// cookie goes back under it on HTTP, on the WebSocket and in raw downloads.
+const SESSION_ATTRIBUTES = 'Max-Age=34560000; Path=/; SameSite=Strict; HttpOnly';
+for (const variant of ['__Host-chronicle', 'chronicle_session', 'stored without a name'] as const) test(`a session cookie ${variant === 'stored without a name' ? 'of a session stored without a name is chronicle_session' : `named ${variant} at login`} on HTTP, the WebSocket and a raw download`, async () => {
+  const name = variant === 'stored without a name' ? 'chronicle_session' : variant;
+  const file: RawFile = { path: 'p/a.jsonl', content: Buffer.from('{"line":1}\n') }; const raw = rawServer(2, [file], () => 'none');
+  const f = await fixture((q, r) => {
+    if (q.url!.endsWith('/login')) reply(r, 200, { user: USER }, { 'Set-Cookie': `${name}=${COOKIE}; ${SESSION_ATTRIBUTES}${name === '__Host-chronicle' ? '; Secure' : ''}` });
+    else if (q.url!.startsWith('/api/raw/')) raw(q, r);
+    else reply(r, 200, { user: USER, tokens: [], scopes: ['Read'] }, {});
+  }, ws((socket, id) => send(socket, id, { Groups: { result: { groups: [], invitations: [] } } })));
+  try {
+    if (variant === 'stored without a name') state(f);
+    else {
+      const password = join(f.root, 'password'); writeFileSync(password, 'synthetic\n', { mode: 0o600 });
+      const logged = await cli(['login', '--login', 'alice', '--password-file', password, '--json'], f, {}, null); assert.equal(logged.code, 0, logged.stderr);
+      const directory = join(f.root, 'state'); const stored = parseJson(readFileSync(join(directory, readdirSync(directory)[0]!), 'utf8')); assert.ok(isObject(stored));
+      assert.equal(stored['cookieName'], name); assert.equal(stored['cookie'] === COOKIE, true, 'the stored cookie value differs');
+      f.requests.length = 0;
+    }
+    for (const args of [['settings', '--json'], ['groups', '--json'], ['raw', ID, '--file', '0', '--output', join(f.root, 'a.jsonl')]]) { const result = await cli(args, f, {}, null); assert.equal(result.code, 0, result.stderr); }
+    assert.deepEqual(f.requests.map(q => [q.path, q.headers.cookie === `${name}=${COOKIE}`]), [['/api/account/v1', true], ['/api/ws', true], [`/api/raw/${ID}`, true], [`/api/raw/${ID}/2/0`, true]]);
+  } finally { await f.close(); }
+});
+// Specified (fix 3): login takes exactly one session cookie of either name with today's attributes, and for __Host-chronicle
+// also Secure, Path=/ and no Domain; anything else is a protocol error and stores nothing. A stored name of neither kind is
+// no valid session.
+test('login refuses no session cookie, two, and a __Host-chronicle cookie without Secure, Path=/ or with a Domain; an unknown stored name is no session', async () => {
+  let cookies: string[] = [];
+  const f = await fixture((_q, r) => { r.writeHead(200, { 'Content-Type': 'application/json', 'Set-Cookie': cookies }); r.end(JSON.stringify({ user: USER })); }, null);
+  try {
+    const password = join(f.root, 'password'); writeFileSync(password, 'synthetic\n', { mode: 0o600 });
+    const prefixed = `__Host-chronicle=${COOKIE}`; const plain = `chronicle_session=${COOKIE}`; const secure = `${SESSION_ATTRIBUTES}; Secure`;
+    for (const [index, [given, message]] of ([
+      [[`unrelated=${COOKIE}; ${secure}`], 'Login did not return exactly one independent session cookie.'],
+      [[`${prefixed}; ${secure}`, `${plain}; ${SESSION_ATTRIBUTES}`], 'Login did not return exactly one independent session cookie.'],
+      [[`${plain}; ${SESSION_ATTRIBUTES}`, `${prefixed}; ${secure}`], 'Login did not return exactly one independent session cookie.'],
+      [[`${prefixed}; ${secure}`, `${prefixed}; ${secure}`], 'Login did not return exactly one independent session cookie.'],
+      [[`${prefixed}; ${SESSION_ATTRIBUTES}`], 'Unsafe or malformed independent session cookie.'],
+      [[`${prefixed}; Max-Age=34560000; SameSite=Strict; HttpOnly; Secure`], 'Unsafe or malformed independent session cookie.'],
+      [[`${prefixed}; Max-Age=34560000; Path=/api; SameSite=Strict; HttpOnly; Secure`], 'Unsafe or malformed independent session cookie.'],
+      [[`${prefixed}; ${secure}; Domain=127.0.0.1`], 'Unsafe or malformed independent session cookie.'],
+    ] as [string[], string][]).entries()) {
+      cookies = given; const result = await cli(['login', '--login', 'alice', '--password-file', password], f, {}, null);
+      assert.equal(result.code, 6, `refusal ${index}`); assert.equal(result.stderr, `chronicle: protocol-error: ${message}\n`, `refusal ${index}`); assert.equal(existsSync(join(f.root, 'state')) && readdirSync(join(f.root, 'state')).some(entry => entry.endsWith('.json')), false);
+    }
+    state(f); const directory = join(f.root, 'state'); const file = join(directory, readdirSync(directory).find(entry => entry.endsWith('.json'))!);
+    for (const cookieName of ['__Secure-chronicle', 'chronicle', '', 7]) {
+      writeFileSync(file, JSON.stringify({ origin: f.origin, cookieName, cookie: COOKIE, actor: USER.actor, user: USER }), { mode: 0o600 });
+      const result = await cli(['settings', '--json'], f, {}, null); assert.equal(result.code, 3); assert.equal(result.stderr, 'chronicle: credentials: No valid private session for this exact origin. Run chronicle login.\n');
+    }
+    assert.equal(f.requests.length, 8);
+  } finally { await f.close(); }
+});
 // Regression: shown server failure text masks every secret the request carried, including a login password in its body.
 test('a login failure echoing the submitted password shows the server text with the password masked', async () => {
   const password = 'synthetic-"login"-password';
