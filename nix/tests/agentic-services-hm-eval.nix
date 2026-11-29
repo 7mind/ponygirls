@@ -139,6 +139,21 @@ let
       ];
     };
   };
+  # The CPU target of the native services (nativeCpuTarget): the legacy binding without its own packages, so that the
+  # module builds Haystack's and Manure's.
+  legacyConfig = import ./agentic-services-legacy-config.nix;
+  modulePackages = args:
+    let settings = (legacyConfig args).smind.hm.services.agentic;
+    in { smind.hm.services.agentic = settings // lib.mapAttrs (name: _: builtins.removeAttrs settings.${name} [ "package" ]) { haystack = null; manure = null; }; };
+  builtPackages = modules: (eval ([ modulePackages ] ++ modules)).config;
+  defaultTarget = builtPackages [ ];
+  oldestTarget = builtPackages [ { smind.hm.services.agentic.nativeCpuTarget = { march = "compatibility"; features = [ ]; }; } ];
+  targetOf = target: (builtPackages [ { smind.hm.services.agentic.nativeCpuTarget = target; } ]).smind.hm.services.agentic.nativeCpuTarget;
+  nativeOf = config: name: config.smind.hm.services.agentic.${name}.package.nativeArtifact;
+  packagingDefault = name: pkgs.callPackage ../pkg/${name}/package.nix { squishLib = inputs.squish.lib; };
+  cpuFlagsOf = artifact: lib.filter (flag: lib.hasPrefix "'-march=" flag || lib.hasPrefix "'-H:CPUFeatures=" flag) (lib.splitString " " artifact.buildPhase);
+  refusal = name: "smind.hm.services.agentic: nativeCpuTarget is set, and so is ${name}.package, which this module does not rebuild: build that package for the CPU target yourself (its cpuTarget argument, for example package.override { cpuTarget = ...; }) and remove nativeCpuTarget, or remove ${name}.package.";
+  failedMessages = config: map (a: a.message) (lib.filter (a: !a.assertion) config.assertions);
   noStatic = extend {
     static = {
       enable = lib.mkForce false;
@@ -269,6 +284,22 @@ assert noStatic.lib.ponygirls.agenticServices.proxyConfig.text != "";
 assert !(lib.hasInfix ":8447" noStatic.lib.ponygirls.agenticServices.proxyConfig.text);
 assert
   !(lib.hasInfix "static.htpasswd" noStatic.systemd.user.services.ivm-services-setup.Service.ExecStart.text);
+assert allAssertions defaultTarget && allAssertions oldestTarget;
+assert defaultTarget.smind.hm.services.agentic.nativeCpuTarget == { march = "x86-64-v3"; features = [ "SHA" ]; };
+assert lib.all (name: (nativeOf defaultTarget name).cpuTarget == { march = "x86-64-v3"; features = [ "SHA" ]; }
+  && cpuFlagsOf (nativeOf defaultTarget name) == [ "'-march=x86-64-v3'" "'-H:CPUFeatures=SHA'" ]
+  && defaultTarget.smind.hm.services.agentic.${name}.package.outPath == (packagingDefault name).outPath) [ "haystack" "manure" ];
+assert lib.all (name: (nativeOf oldestTarget name).cpuTarget == { march = "compatibility"; features = [ ]; }
+  && cpuFlagsOf (nativeOf oldestTarget name) == [ "'-march=compatibility'" ]) [ "haystack" "manure" ];
+assert failedMessages (extend { nativeCpuTarget = { march = "compatibility"; features = [ ]; }; }) == [ (refusal "haystack") (refusal "manure") ];
+assert failedMessages (builtPackages [ { smind.hm.services.agentic = { nativeCpuTarget = { march = "x86-64-v3"; features = [ "SHA" ]; }; manure.package = pkgs.hello; }; } ]) == [ (refusal "manure") ];
+assert allAssertions (builtPackages [ { smind.hm.services.agentic = { nativeCpuTarget = { march = "x86-64-v2"; features = [ ]; }; blabber.package = pkgs.hello; }; } ]);
+assert lib.all (target: !(builtins.tryEval (lib.deepSeq (targetOf target) null)).success) [
+  { march = "native"; features = [ ]; }
+  { march = "x86-64-v3"; features = [ "SHA-NI" ]; }
+  { features = [ "SHA" ]; }
+];
+assert targetOf { march = "x86-64-v4"; } == { march = "x86-64-v4"; features = [ ]; };
 assert fails { stateDirectory = lib.mkForce "relative"; };
 assert fails { stateDirectory = lib.mkForce "/nix/store/state"; };
 assert fails { crawl4ai.tokenFile = lib.mkForce "/nix/store/token"; };

@@ -45,6 +45,17 @@ let
       inherit default;
       description = "Service package.";
     };
+  cpuTargets = import ../pkg/services/native-cpu-target.nix { inherit lib; };
+  platform = pkgs.stdenv.hostPlatform;
+  # The packages of the native services, built for nativeCpuTarget.
+  nativePackage =
+    service:
+    mkOption {
+      type = types.package;
+      default = pkgs.callPackage ../pkg/${service}/package.nix { squishLib = inputs.squish.lib; cpuTarget = cfg.nativeCpuTarget; };
+      defaultText = lib.literalExpression "the packaging's ${service} (nix/pkg/${service}/package.nix) with cpuTarget = config.smind.hm.services.agentic.nativeCpuTarget";
+      description = "Service package. The default is built for nativeCpuTarget; a package set here is used as it is, and setting nativeCpuTarget as well is refused (an assertion): build this package for the CPU target yourself (its cpuTarget argument, for example package.override { cpuTarget = { march = \"compatibility\"; features = [ ]; }; }).";
+    };
   bounded =
     min: max: default: description:
     mkOption {
@@ -104,6 +115,36 @@ in
       type = types.strMatching "[A-Za-z0-9_-]+";
       default = "agentic";
       description = "Stable unit-name prefix. For example ivm retains ivm-services-setup, ivm-crawl4ai and ivm-services-proxy.";
+    };
+    nativeCpuTarget = mkOption {
+      type = types.submodule {
+        options = {
+          march = mkOption {
+            type = types.enum (cpuTargets.machinesFor platform);
+            description = "The machine type, a value of `native-image -march` (never native, which follows the building machine's CPU).";
+          };
+          features = mkOption {
+            type = types.listOf (types.enum (cpuTargets.featuresFor platform));
+            default = [ ];
+            description = "CPU features added to the machine type's (`-H:CPUFeatures`), by the toolchain's names. Empty when the target is set without them.";
+          };
+        };
+      };
+      default = cpuTargets.defaultFor platform;
+      defaultText = lib.literalExpression ''{ march = "x86-64-v3"; features = [ "SHA" ]; } # on x86-64; { march = "compatibility"; features = [ ]; } on AArch64'';
+      example = lib.literalExpression ''{ march = "compatibility"; features = [ ]; }'';
+      description = ''
+        The CPU target of the native executables of Haystack, Manure and Blabber that this module builds (the default
+        of their package options; Chronicle's executable is built for the oldest baseline and is not affected), as in
+        nix/pkg/services/native-cpu-target.nix. The default on x86-64, level 3 with the SHA extensions (decision Q242),
+        needs AMD Zen or later or Intel Ice Lake or later. On a CPU without one of those features every command of the
+        executable (check-config first, in the migrate unit) exits at once with status 1, printing to standard error
+        "The current machine does not support all of the following CPU features that are required by the image: [...]"
+        (every feature the image requires) and "Please rebuild the executable with an appropriate setting of the -march
+        option.". Such a host sets { march = "compatibility"; features = [ ]; } (the oldest baseline) or the newest
+        level it has. Setting this together with any enabled service's package is refused: a package set by the
+        operator is not rebuilt.
+      '';
     };
     setupDependencies = strings "External setup/secret-provisioner unit names. Ordered with Wants, never Requires, to avoid stop propagation on secret refresh.";
     host = {
@@ -166,7 +207,7 @@ in
         default = true;
         description = "Run native Haystack, backups and its proxy listener; PostgreSQL is an independent provider. Disabling leaves all persistent files untouched.";
       };
-      package = package (pkgs.callPackage ../pkg/haystack/package.nix { squishLib = inputs.squish.lib; });
+      package = nativePackage "haystack";
       agentTokenFile = runtimePath "Absolute runtime 43-character agent token file. Existing token mismatches fail closed without rotation.";
       database = import ../lib/service-database-options.nix { inherit lib; name = "haystack"; };
       indexing = indexingPolicy.options;
@@ -191,7 +232,7 @@ in
         default = true;
         description = "Run Manure and its proxy listener. Disabling leaves all persistent files untouched.";
       };
-      package = package (pkgs.callPackage ../pkg/manure/package.nix { squishLib = inputs.squish.lib; });
+      package = nativePackage "manure";
       agentTokenFile = runtimePath "Absolute runtime 43-character agent token file. Existing token mismatches fail closed without rotation.";
       database = import ../lib/service-database-options.nix { inherit lib; name = "manure"; };
       indexing = indexingPolicy.options;
@@ -224,7 +265,7 @@ in
         default = false;
         description = "Run native Blabber (chat between coding-agent sessions and people), its migrations and its proxy listener. Off by default, unlike Haystack and Manure: it needs a database of its own. Disabling leaves all persistent files untouched.";
       };
-      package = package (pkgs.callPackage ../pkg/blabber/package.nix { squishLib = inputs.squish.lib; });
+      package = nativePackage "blabber";
       webRoot = mkOption {
         type = types.nullOr (types.strMatching "/.*");
         default = "${cfg.blabber.package}/share/blabber/web";
