@@ -15,7 +15,8 @@
  *
  * A sign-in is the account plane's `POST /api/account/v1/login` through the proxy with a declared account's password
  * (alice and bob alternately; their PBKDF2-SHA256 hashes have 600,000 rounds, `lib/environment.ts`), one at a time,
- * each from a loopback address of its own (the server's limit of ten sign-ins a minute per address is never reached),
+ * each from a loopback address of its own (the server's limit of ten sign-in attempts a minute per client is never
+ * reached: each device is a client of its own, and an attempt that ends signed in does not count),
  * timed from the request's start to the answer's end on the driver; each session is signed out after it, untimed.
  * Reported: per build the median, the quartiles and the range of the counted sign-ins, their count, and the load at the
  * start and end of each round.

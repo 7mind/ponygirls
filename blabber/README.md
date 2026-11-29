@@ -736,11 +736,19 @@ Blabber's own for its mechanisms; `auth/Accounts.scala` is the wiring, `auth/Aut
   security events as one JSON line each, `Retry-After` on a dispatcher's `503`): login, logout, the account read, token
   issue and revoke (scope `api`), the imperative paths (404 with the master switch off) and the indexing paths. A bearer
   secret, configured (also a disabled account's) or a live issued token, is verified as a wrong password at sign-in
-  and is `weak-password` as a new password. A declared login is guarded per client address by the shared
-  `AttemptLimiter` window (10 a minute; `LoginGuard`): Blabber's contract requires `Retry-After` on every `429`, and the
-  plane adds it only to a dispatcher's reply, so the guard leaves its wait in an attribute of the request and the
-  plane's routes are wrapped to write it on the guard's `429` (whole seconds, rounded up, at least 1); a `503` the plane
-  raises outside its dispatcher gets the dispatcher's `Retry-After` too (the account protocol requires it).
+  and is `weak-password` as a new password. Every password sign-in, with imperative accounts on or off, takes a slot
+  of the plane's window of sign-in attempts per client: 10 a minute, one window across the master switch; only an
+  attempt that ends signed in gives its slot back (a wrong password, a refused or malformed request, a second factor or
+  an approval still needed, a cancelled request, a full credential gate and an error keep it). A full window is `429`
+  with `Retry-After` (whole seconds, rounded up, at least 1), answered before the body is read and before any password
+  or account is looked at. The password is then verified in the shared credential gate (two at a time, sixteen
+  waiting); a full gate is `503` with `Retry-After` 5. A client is its address, an IPv6 address counted by its /64:
+  the socket peer, or, when the peer is a loopback address (the local reverse proxy), the right-most
+  `X-Forwarded-For` element. So the proxy must put its own client's address as the right-most element (the Home
+  Manager module does); a loopback peer is trusted as the proxy, so the backend's port must not be reachable by
+  untrusted local users, who could name any client; and without the header everybody behind the proxy is one client.
+  A `503` the plane raises outside its dispatcher gets the dispatcher's `Retry-After` too (the account protocol
+  requires it).
   Inherited, not changed in Blabber: with imperative accounts on, the shared protocol tells that an account exists in
   two ways its README documents ("Enumeration posture"): a locked account answers sign-in and recovery `429` until its
   lock lapses where an unknown name answers `401`, and sign-up answers a taken name `username-unavailable` (409).
@@ -835,7 +843,7 @@ token, a token, an administrator's token, a person's and an administrator's brow
 revoked issued token, a disabled account, a token beside a session, another host, another origin, a write without an
 origin, no actor, another account's actor: status, code and reason, and that a refusal wrote nothing), the
 administrator's power on a browser session only, bearer secrets refused as passwords (sign-in, sign-up, password
-change), the login guard's `Retry-After` on the controlled clock, pulls whose credential ends while they wait (401 and
+change), the sign-in window's `Retry-After` on the controlled clock and its one window across the master switch, pulls whose credential ends while they wait (401 and
 no message at the wake or the deadline), live sockets ended or changed by a sign-out, a replacing sign-in, a disabled
 account, a demotion and a promotion, reloads that remove a user and that fail, and the account plane.
 `PostgresAccountRacesSuite` the caller's standing in the transaction that uses it (an administrator demoted or signed

@@ -63,6 +63,21 @@
   Browser-compatible 400-day persistence is refreshed on authenticated use.
   Sessions have no server-side idle or absolute expiry. Browser eviction/caps
   are outside the service's control.
+- Sign-in attempts are limited per client, with imperative accounts on or off
+  (one window across the master switch): 10 a minute, and only an attempt that
+  ends signed in gives its slot back (a wrong password, a refused or malformed
+  request, a second factor or an approval still needed, a cancelled request, a
+  full password gate and an error keep it). A full window answers `429
+  rate-limited` with `Retry-After` (whole seconds, at least 1) before the body is
+  read and before any password or account is looked at. The password is then
+  verified in the shared PBKDF2 gate (two at a time, sixteen waiting); a full gate
+  answers `503 unavailable` with `Retry-After: 5`. A client is its address, an
+  IPv6 address counted by its /64: the socket peer, or, when the peer is a
+  loopback address (the local reverse proxy), the right-most `X-Forwarded-For`
+  element. The proxy must put its own client's address as that right-most element
+  (the Home Manager module does); a loopback peer is trusted as the proxy, so
+  the backend port must not be reachable by untrusted local users, who could
+  name any client; without the header everybody behind the proxy is one client.
 - Optional `insecureHttpOrigins: string[]` enables plain `haystack-dev`
   cookies for dedicated HTTP authorities while keeping `cookieSecure: true`
   and `__Host-haystack; Secure` on HTTPS. Absent/empty preserves existing
@@ -199,11 +214,13 @@ Configuration lives inside the hot-reloaded `auth` object; users gain `admin`:
   revalidation, as for a disabled user. Startup logs the number of suspended
   accounts. Administrative disable, unlike suspension, deletes the user's sessions
   and revokes its issued tokens.
-- With the master on, `/login` and the unauthenticated account endpoints pass the
-  shared per-client-address windows and the PBKDF2 gate. The client address is
-  the socket peer, or the right-most `X-Forwarded-For` element when the peer is a
-  loopback address (the local reverse proxy). Without the header behind the
-  proxy all clients share one bucket: stricter, never weaker.
+- With the master on, the unauthenticated account endpoints pass the shared
+  per-client windows (10 requests a minute per endpoint class) and the PBKDF2
+  gate; `/login` passes its sign-in window and the gate as with the master off
+  (§3). The client is as there: the socket peer, or the right-most
+  `X-Forwarded-For` element when the peer is a loopback address (the local
+  reverse proxy), an IPv6 address counted by its /64. Without the header behind
+  the proxy all clients share one bucket: stricter, never weaker.
 - Key file: base64url of 32 random bytes; it encrypts TOTP secrets
   (AES-256-GCM). Deliver it as a systemd credential like the password files;
   it is re-read on every reload. Losing or replacing it makes stored TOTP

@@ -3,8 +3,8 @@
  * exact `Host`, a `fetch` over them for the contract suite's clients, and the account plane of the shared module
  * (`shared/service-auth/README.md`, "Account HTTP protocol v1"). Each device of the driver connects from a loopback
  * address of its own (127.0.0.N): the proxy forwards it as `X-Forwarded-For`, which the server takes from its local
- * proxy, so that the server's per-address sign-in limit (ten a minute) counts each device apart, as it counts clients in
- * use. Chromium's pages connect from 127.0.0.1.
+ * proxy, so that the server's per-client limit of sign-in attempts (ten a minute; one that ends signed in does not count)
+ * counts each device apart, as it counts clients in use. Chromium's pages connect from 127.0.0.1.
  */
 import { request as httpRequest } from "node:http";
 import { randomBytes } from "node:crypto";

@@ -112,8 +112,11 @@ security events). `AccountPlaneSettings` carries the service's choices: its
 transport configuration supplier and origin policy, cookie names and attribute order,
 JSON responses, failure codes and statuses, the audit sink, what ends with a session,
 the client address, its admission and labelling of authenticated requests, the body
-timeout, `Retry-After` on a `503` outside the dispatcher, and what guards a declared
-user's password login before its password is verified (`LoginAdmission`, no default).
+timeout and `Retry-After` on a `503` outside the dispatcher. Every password sign-in
+(`POST /login`, imperative accounts on or off) passes the boundary, then the per-client
+sign-in window (a full one is `429` with `Retry-After`, before the body is read), then
+its body is read, then its password is verified in the credential gate (a full one is
+`503` with `Retry-After`); the plane writes both refusals itself ("Sign-in window").
 The plane normalises a failure code the protocol does not know to `unavailable` before
 deriving body and status, and every final response carries exactly one
 `Cache-Control: no-store`. Issued and configured tokens carry `AccountScopes.Api`, the
@@ -212,7 +215,7 @@ val service = new DeclarativeAccountService[BlabberAuth](storage, () => current,
 val reload = service.reloaded(load, result => IO(published.set(result)))  // published first, told afterwards
 val plane = new AccountPlane[BlabberAuth](service, AccountPlaneSettings(/* its responses, codes, statuses, audit */
   endSession = _ => IO.unit,  // keyed by the session secret; Blabber's hub is told by credential id above
-  loginAdmission = LoginAdmission.Guarded(perClientAddressLimit), /* ... */))
+  /* ... */))
 val callers = new ServiceCallers[BlabberAuth, Identified](service, ServiceCallerSettings(_.originPolicy,
   SessionCookies("__Host-blabber", "blabber-dev", CookieValue.Trimmed), SecureAttribute.Last,
   RequestAmbiguity.OneHostAnyCookie, CallerReads.WithAdministrator))
@@ -228,14 +231,27 @@ Declared users load with `DeclaredIdRules.Blabber`. `CallerRefused(ActorMismatch
 Haystack's does (the supplier then throws the failure, and every decision fails closed);
 `reloaded` publishes through the function it is given, before it tells.
 
-**Login admission.** `LoginAdmission` has no default, and `Unguarded` is a value a service
-has to write out (Haystack does, stating that it never limited declared logins). Blabber
-passes `Guarded` with a per-client-address limit of password-login attempts (design
-§4.6); the shared limit for that is the later fix 1. Blabber's contract requires
-`Retry-After` on every `429`. A `429` that a guard raises does not carry it: the plane's
-login path adds `Retry-After` only to a dispatcher reply. Until fix 1, a guard a service
-builds (for example over `AttemptLimiter`) answers a `429` without `Retry-After`, which
-does not meet that contract.
+**Sign-in window** (fix 1). One window of password sign-in attempts per client,
+`AttemptLimiter.login`: 10 a minute (`RequestsPerAddress`, `RequestWindow`; the count is
+a constructor parameter). A slot is taken when the attempt starts, so concurrent attempts
+cannot all pass, and is given back only by an attempt that established a session
+(`LoginAttempt.established`); a refused, failed, malformed or cancelled attempt, one that
+still needs a second factor or an approval, one the credential gate turned away and one
+that ended in an error keep it. Its refusal reads no account. Only the window makes a
+`LoginAttempt`, and every function that verifies a password for a caller without a
+session takes one (`DeclarativeAccountService.login` and `imperativeLogin`,
+`ImperativeAccountApi.login`), so no such path runs outside the window and none consults
+it twice. The account plane consults it at the route's entry, after the boundary and
+before the body, in both modes, and writes `429` with `Retry-After` itself (whole
+seconds, rounded up, at least 1); `ImperativeAccountApi.admitLogin` consults it for a
+service that does so where its sign-in has read the body (Chronicle and Manure until
+their own adoption), answering the dispatcher's `429`. A client is its `ClientBucket`:
+an IPv4 address (an IPv4-mapped IPv6 address too) is its own bucket, an IPv6 address
+counts by its /64, and every address that is not an IP literal is one bucket; every
+per-address window of the limiter uses it, the audit events keep the full address. With
+imperative accounts off, the declared login runs in the same `CredentialGate` as the
+dispatcher's password work (a full gate is `503` with `Retry-After`
+`ImperativeAccountApi.UnavailableRetryAfterSeconds`).
 
 ## Account HTTP protocol v1
 
@@ -336,16 +352,19 @@ account, pending ones included, answers `429` until its lock lapses, whereas an
 unknown name never does: a locked name exists. Recovery treats pending like
 unknown.
 
-Limits, all in memory and only while the master switch is on
-(`AttemptLimiter`, `CredentialGate`): 10 requests per minute per client address
-for each of login, signup, recovery, inspection and redemption; 5 successful
-signups per address and day and 20 per hour in total; 5 failed admin proofs per
-quarter hour for a declarative admin (imperative admins have a persistent
-counter). Signups and declarative proofs take their slot when they start and
-return it unless they succeed (signup) or fail (proof), also when the request is
-cancelled, so concurrent attempts cannot overrun a window. PBKDF2 work of login,
-signup, redemption and recovery runs through 2 slots with a queue of 16, beyond
-which the answer is `503`; a waiting request leaves the queue when it is
+Limits, all in memory (`AttemptLimiter`, `CredentialGate`): 10 password sign-in
+attempts per minute per client, with the master switch on or off, of which an
+attempt that ends signed in gives its slot back ("Sign-in window"); while the master
+switch is on, 10 requests per minute per client for each of signup, recovery,
+inspection and redemption; 5 successful signups per client and day and 20 per hour
+in total; 5 failed admin proofs per quarter hour for a declarative admin (imperative
+admins have a persistent counter). A client is its `ClientBucket` (an IPv6 address
+by its /64). Sign-ins, signups and declarative proofs take their slot when they
+start, so concurrent attempts cannot overrun a window: a sign-in returns it only
+when it established a session; a signup returns it unless it succeeded and a proof
+unless it failed, also when the request is cancelled. PBKDF2 work of
+login (in both modes), signup, redemption and recovery runs through 2 slots with a
+queue of 16, beyond which the answer is `503`; a waiting request leaves the queue when it is
 cancelled (for example by the server's request timeout). Every map is
 bounded; a new key that does not fit is refused. `ClientAddress.resolve` takes
 the right-most `X-Forwarded-For` element only from a trusted peer, otherwise the
