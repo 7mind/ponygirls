@@ -231,27 +231,61 @@ Declared users load with `DeclaredIdRules.Blabber`. `CallerRefused(ActorMismatch
 Haystack's does (the supplier then throws the failure, and every decision fails closed);
 `reloaded` publishes through the function it is given, before it tells.
 
-**Sign-in window** (fix 1). One window of password sign-in attempts per client,
-`AttemptLimiter.login`: 10 a minute (`RequestsPerAddress`, `RequestWindow`; the count is
-a constructor parameter). A slot is taken when the attempt starts, so concurrent attempts
-cannot all pass, and is given back only by an attempt that established a session
-(`LoginAttempt.established`); a refused, failed, malformed or cancelled attempt, one that
-still needs a second factor or an approval, one the credential gate turned away and one
-that ended in an error keep it. Its refusal reads no account. Only the window makes a
-`LoginAttempt`, and every function that verifies a password for a caller without a
-session takes one (`DeclarativeAccountService.login` and `imperativeLogin`,
-`ImperativeAccountApi.login`), so no such path runs outside the window and none consults
-it twice. The account plane consults it at the route's entry, after the boundary and
-before the body, in both modes, and writes `429` with `Retry-After` itself (whole
-seconds, rounded up, at least 1); `ImperativeAccountApi.admitLogin` consults it for a
-service that does so where its sign-in has read the body (Chronicle and Manure until
-their own adoption), answering the dispatcher's `429`. A client is its `ClientBucket`:
+**Sign-in window** (fix 1). One window of password sign-in attempts per client: 10 a
+minute (`RequestsPerAddress`, `RequestWindow`; the count is a constructor parameter of
+`AttemptLimiter`). The window is a bracket around one attempt,
+`AttemptLimiter.signIn(address)(attempt)(established)`: with the window full it answers
+the wait and the attempt does not run; otherwise the attempt runs with an admission, a
+`LoginAttempt`, and its slot is given back when, and only when, the attempt completed and
+`established` holds for its result. A failure or a cancellation keeps the slot, also
+after the session was committed; so does every outcome that is not a session (a wrong
+password, a malformed request, a second factor or an approval still needed, a full
+credential gate). Taking the slot when the attempt starts means concurrent attempts
+cannot all pass. Its refusal reads no account. Only the limiter makes a `LoginAttempt`
+(its constructor is private to `AttemptLimiter`), the admission cannot give a slot back,
+and every function that verifies a password for a caller without a session takes one
+and uses it first, once (`DeclarativeAccountService.login`, `ImperativeAccountApi.login`,
+which `imperativeLogin` calls; the fallback from the imperative to the declared path is
+the same use): a second use is a violated invariant, raised before anything is verified.
+The account plane puts the bracket at the route's entry, after the boundary and before
+the body, in both modes, around the body read, the gate, the verification, the
+replacement of the previous session and the response; it writes `429` with
+`Retry-After` itself (whole seconds, rounded up, at least 1), and a session is
+established when the dispatcher's reply sets one or the declared sign-in returned one.
+`ImperativeAccountApi.admitLogin` is the bracket around `ImperativeAccountApi.login`
+alone, settled by the dispatcher's reply, for a service that consults the window where
+its sign-in has read the body (Chronicle and Manure until their own adoption), answering
+the dispatcher's `429`. A client is its `ClientBucket`:
 an IPv4 address (an IPv4-mapped IPv6 address too) is its own bucket, an IPv6 address
 counts by its /64, and every address that is not an IP literal is one bucket; every
 per-address window of the limiter uses it, the audit events keep the full address. With
 imperative accounts off, the declared login runs in the same `CredentialGate` as the
 dispatcher's password work (a full gate is `503` with `Retry-After`
 `ImperativeAccountApi.UnavailableRetryAfterSeconds`).
+
+Recorded, not built (fix 1):
+
+- The credential gate is held across the whole sign-in transaction, its wait for a
+  database connection included, in both modes (with imperative accounts on it was so
+  before). Per transaction that wait is bounded by the request admission's queue
+  (`queueTimeoutMs`; beyond `maxConnections + maxQueued` waiting or running the
+  admission refuses at once) and then by the pool's acquisition budget
+  (`connectTimeoutMs`, rounded up to whole seconds); the transaction's statements by
+  `statementTimeoutMs`, `lockTimeoutMs` and `socketTimeoutMs`
+  (`ponygirls.runtime.JdbcLimits`, `Admission`, `JdbcTransactionEngine`). The Nix
+  modules' defaults (`nix/lib/jdbc-limits-options.nix`) are 5000, 5000, 30000, 5000 and
+  40000 ms. So with a slow database or an exhausted pool, sign-ins hold the gate's two
+  places for up to about ten seconds before their transaction starts, the next sixteen
+  wait, and the rest answer `503`.
+- Password derivations caused by a caller with a session run outside the gate: a
+  password change (`POST /profile/password`: the current password's check and the new
+  hash), replacing the second factor's secret (`POST /profile/totp`: the current
+  password's check), setting the administrator flag (`POST /admin/users/{username}/admin`)
+  and issuing a reset (`POST /admin/users/{username}/reset`), both a fresh proof of the
+  actor's password. Not decided.
+- The sign-in window's table holds 16,384 client buckets; when it is full, a new client
+  is refused for up to a minute. Filling it takes that many distinct IPv4 addresses or
+  IPv6 /64 networks within a minute; saturating the gate takes far fewer.
 
 ## Account HTTP protocol v1
 

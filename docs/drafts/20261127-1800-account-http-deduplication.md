@@ -915,18 +915,24 @@ Chronicle and Manure are parts B and C.
 
 **What was built** (part A), as the owner's rulings state it:
 
-1. One window, consulted once per attempt, by construction. `AttemptLimiter.login(address)` is the window of password
-   sign-in attempts per client and the only maker of a `LoginAttempt`. Every function that verifies a password for a
-   caller without a session takes one: `DeclarativeAccountService.login` and `imperativeLogin`,
-   `ImperativeAccountApi.login`. `CredentialEndpoint.Login` is gone, so no other window can count a sign-in. The account
-   plane (Haystack, Blabber) consults the window at the route's entry, after the boundary checks (Host, origin, query,
-   content type and length) and before the body is read, the gate or any database read, with imperative accounts on
-   and off. Chronicle's and Manure's call sites obtain the attempt where their inner window was consulted before: after
-   the body was read, with imperative accounts on only (`ImperativeAccountApi.admitLogin`; Chronicle's legacy route
-   calls `AttemptLimiter.login` before its body, as it called the window before).
-2. What is counted. A slot is taken when the attempt starts and given back only by an attempt that established a
-   session (`LoginAttempt.established`, once). A refused, failed, malformed or cancelled attempt, one that still needs a
-   second factor or an approval, one the gate turned away and one that ended in an error keep it. Ten a minute per
+1. One window, consulted once per attempt, by construction. The window is a bracket around one attempt,
+   `AttemptLimiter.signIn(address)(attempt)(established)`, and the only maker of a `LoginAttempt` (its constructor is
+   private to `AttemptLimiter`; the admission has no way to give a slot back). Every function that verifies a password
+   for a caller without a session takes one and uses it first, once: `DeclarativeAccountService.login`,
+   `ImperativeAccountApi.login` (which `imperativeLogin` calls; its fallback to the declared path is the same use); a
+   second use raises a violated invariant before anything is verified. `CredentialEndpoint.Login` is gone, so no other
+   window can count a sign-in. The account plane (Haystack, Blabber) puts the bracket at the route's entry, after the
+   boundary checks (Host, origin, query, content type and length) and before the body is read, the gate or any
+   database read, with imperative accounts on and off, around the body read, the gate, the verification, the
+   replacement of the previous session and the response, inside the route's failure handling. Chronicle's and Manure's
+   call sites put it where their inner window was consulted before: after the body was read, with imperative accounts
+   on only, around `ImperativeAccountApi.login` (`ImperativeAccountApi.admitLogin`); Chronicle's legacy route around
+   its gate and verification, before its body, as it consulted the window before. Their reply writers stay outside the
+   bracket in this part; parts B and C move the bracket to their routes' entry.
+2. What is counted. A slot is taken when the attempt starts and given back when, and only when, the bracketed attempt
+   completed and established a session (the dispatcher's reply sets one; the declared sign-in returned one; Chronicle's
+   legacy outcome is established). A failure or a cancellation keeps the slot, also after the session was committed; so
+   do a wrong password, a malformed request, a second factor or an approval still needed and a full gate. Ten a minute per
    client (`RequestsPerAddress`, `RequestWindow`); the count is a constructor parameter of `AttemptLimiter`.
 3. The client. `ClientAddress.resolve` with the service's trust rule, then `ClientBucket`: an IPv4 address (an
    IPv4-mapped IPv6 address too) is its own bucket, an IPv6 address counts by its /64, and every address that is not an
@@ -954,10 +960,11 @@ indexing override's proof is gated.
 
 **Part A in Chronicle and Manure.** Only their call sites: the attempt is taken where the inner window was. Through the
 one window they get its two changes: an IPv6 client counts by its /64, and an attempt that ends signed in gives its slot
-back (before, every request counted). One more difference: their sign-in requests whose fields do not decode
-(`400 invalid`) now count, because the attempt is taken before `ImperativeAccountApi.login` decodes them (before, the
-window came after the decoding). Chronicle's `CONTRACT.md` ("Limits") and Manure's `docs/account-auth.md` state the
-window as it is now; Manure's peer-keyed throttle (`login_rate_per_min_per_ip`, its §5.8) is unchanged.
+back (before, every request counted). One more difference, accepted by the owner: their sign-in requests whose fields
+do not decode (`400 invalid`) now count, because the attempt is taken before `ImperativeAccountApi.login` decodes them
+(before, the window came after the decoding); after parts B and C a malformed body counts in all four services.
+Chronicle's `CONTRACT.md` ("Limits") and Manure's `docs/account-auth.md` say that every sign-in request that does not
+end signed in counts, a malformed one included; Manure's peer-keyed throttle (`login_rate_per_min_per_ip`, its §5.8) is unchanged.
 
 **Reproductions** (commit `8ca96109`, each run on `main`'s code at `b6a7e81f`, which only lets a test build the runtime
 with a gate of its own). The shared plane on both stores, on the fixed clock: an IPv6 /64, and an IPv4 address with its
@@ -1006,6 +1013,43 @@ change adds 28 and removes 2); Haystack JVM (`haystack/scripts/test.sh jvm`; loa
 Chronicle backend (`chronicle/scripts/test-postgres.sh`, 8 groups; load 29.18) 165 suites, 1480 cases; Manure
 (`manure/scripts/test-backend.sh`, 4 groups; load 18.67) 25 suites, 320 cases. None failed, errored or was skipped.
 Not run: `scripts/verify`, native, browser, VM, the integration driver.
+
+**Review round** (six points and one advisory; the owner's rulings). (1) One place gives a slot back, the window's own
+bracket, above; before, `ImperativeAccountApi.login` and `DeclarativeAccountService.login` gave it back as soon as the
+session was committed, before the replacement of the previous session and the response, and a fabricated or reused
+admission compiled and verified. (2) Haystack's request log resolves no credential for a `429` of the sign-in route (a
+refused client may send any number of them); every other line is unchanged. (3) Chronicle's and Manure's malformed
+sign-ins count, as built. (4) No refusal assertion compares a `Set-Cookie` value. (5) Haystack's case says what it
+observes: each of the ten wrong passwords begins one transaction and rolls it back, none commits; the refused attempt,
+with a session cookie that names no session, makes no JDBC call at all (no connection opened, no call on a pooled
+connection); that a refused attempt verifies nothing is the shared plane's case, whose counter counts `loginReplacing`,
+the store operation that verifies a declared user's password, on both stores and in both modes (the declared fallback
+with imperative accounts on included; an imperative user's verification goes through the runtime's hasher and is not
+counted there). (6) Recorded below.
+
+Cases (commit `a0652420`, each failing on `74fa8efe` as stated): through the plane with imperative accounts on and bearer
+secrets refused, the new session committed and the replacement of the previous session then fails: the slot is kept
+(before: given back, the eleventh attempt `200`); with accounts from the configuration only, `endSession` fails after
+the sign-in committed: kept (before: `200`); a sign-in cancelled after its session was committed, held by a barrier of
+the test's store before the replacement's transaction: kept (before: `200`); a second use of one admission, through
+`DeclarativeAccountService.login` and through `ImperativeAccountApi.login`: refused with `IllegalStateException`, the
+verification counter and the transaction count unchanged (before: verified again). Haystack: the refused attempt with a
+stale session cookie made a lookup (before: a transaction begun and committed by the request log). Through the services'
+bracket around `ImperativeAccountApi.login`, a body without its fields answers `400` and keeps its slot (passed before:
+pinned as built).
+
+For parts B and C: Chronicle's and Manure's reply writers are outside the bracket in this part, and their brackets
+move to their routes' entry there. Chronicle's account route looks up the presented session (`auth.accountSession`)
+before it dispatches, so before the window with imperative accounts on; its legacy route's verification
+(`Auth.legacyLogin`) does not take the admission. No outer request log that resolves a caller was found in Chronicle's
+or Manure's HTTP layer. Real-server suites outside the inner loop (read, not run): none makes more than ten failing
+sign-ins a minute from one client or depends on an IPv6 client being its own bucket; the closest is Haystack's
+`server/tests-current/account.test.mjs` (at most eight from 127.0.0.1, some of them refused before the window).
+
+**Verification (inner loop)** of the code at `cfdef734`, each run started with the one-minute load below 60: shared
+(load 23.98) 56 suites, 537 cases; Haystack JVM (load 16.06) 44 suites, 770 cases; Blabber (load 32.26) 20 suites, 666
+cases (PostgreSQL 8 and 232); Chronicle backend (8 groups; load 18.33) 165 suites, 1480 cases; Manure (4 groups; load
+31.04) 25 suites, 320 cases. None failed, errored or was skipped.
 
 ## Recorded, not fixed
 
@@ -1072,6 +1116,20 @@ showed it.
   this fix, the shared window counted them when imperative accounts were on). Read.
 - Fix 1: configured (declared) accounts have no limit per account: a guesser with many clients is bounded only by the
   per-client window and the credential gate. Imperative accounts keep their persistent per-account lock. Read.
+- Fix 1: the credential gate is held across the whole sign-in transaction, its wait for a database connection included,
+  in both modes (with imperative accounts on it was so before). The wait is bounded per transaction by the request
+  admission's queue (`queueTimeoutMs`; beyond `maxConnections + maxQueued` the admission refuses at once) and the pool's
+  acquisition budget (`connectTimeoutMs` rounded up to whole seconds), the statements by `statementTimeoutMs`,
+  `lockTimeoutMs` and `socketTimeoutMs`; the Nix modules' defaults (`nix/lib/jdbc-limits-options.nix`) are 5000, 5000,
+  30000, 5000 and 40000 ms. With a slow database or an exhausted pool, sign-ins hold the gate's two places up to about
+  ten seconds before their transaction starts, sixteen wait, and the rest answer `503`. Read.
+- Fix 1: password derivations caused by a caller with a session run outside the gate: a password change
+  (`POST /profile/password`), replacing the second factor's secret (`POST /profile/totp`), setting the administrator
+  flag (`POST /admin/users/{username}/admin`) and issuing a reset (`POST /admin/users/{username}/reset`). Not decided.
+  Read.
+- Fix 1: the sign-in window's table holds 16,384 client buckets; when it is full, a new client is refused for up to a
+  minute. Filling it takes that many distinct IPv4 addresses or IPv6 /64 networks within a minute; saturating the gate
+  takes far fewer. Read.
 - `ServiceCallers` repeats the actor pattern of `AccountJson.requireActor` (with typed refusals instead of its
   `AccountFailure` codes); the service's `authenticate` and `identified` repeat the configured, issued and browser
   branching, kept apart so that the account plane's resolution does exactly what it did. Read.
