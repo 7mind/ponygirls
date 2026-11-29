@@ -173,10 +173,8 @@ final class AccountPlane[S <: AccountSnapshot[S]](service: DeclarativeAccountSer
   /** The shared account protocol: a `503` raised outside the dispatcher once a request was routed to it (for
     * example an unavailable database or a reload that failed meanwhile) also carries `Retry-After` where the service
     * chose so. */
-  private def dispatched(operation: => IO[Response[IO]]): IO[Response[IO]] = handled(operation).map { response =>
-    if (!settings.retryAfterOn503 || response.status != Status.ServiceUnavailable || response.headers.get(CIString("Retry-After")).nonEmpty) response
-    else response.putHeaders(Header.Raw(CIString("Retry-After"), ImperativeAccountApi.UnavailableRetryAfterSeconds.toString))
-  }
+  private def dispatched(operation: => IO[Response[IO]]): IO[Response[IO]] =
+    handled(operation).map(response => if (settings.retryAfterOn503) AccountReplies.unavailableRetryAfter(response) else response)
   private val ok: Json = Json.obj("ok" -> Json.True)
 
   /** Every request under `/api/account/`. */

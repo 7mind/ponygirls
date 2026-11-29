@@ -5,7 +5,7 @@ import cats.syntax.all.*
 import io.circe.Json
 import org.http4s.{Header, Response, Status}
 import org.typelevel.ci.CIString
-import ponygirls.auth.{AccountEvent, AccountReply, CookieEffect}
+import ponygirls.auth.{AccountEvent, AccountReply, CookieEffect, ImperativeAccountApi}
 
 /** The reply writer of the account protocol's dispatched requests, also for a service that keeps its own account boundary. */
 object AccountReplies {
@@ -22,4 +22,9 @@ object AccountReplies {
       case CookieEffect.Set(secret) => replaced.as(response.putHeaders(setCookie(secret)))
     })
   }
+  /** The protocol's `Retry-After` on a `503` raised outside the dispatcher once a request was routed to it: a `503` without
+    * one gets `ImperativeAccountApi.UnavailableRetryAfterSeconds`; every other response is returned as it is. */
+  def unavailableRetryAfter(response: Response[IO]): Response[IO] =
+    if (response.status != Status.ServiceUnavailable || response.headers.get(CIString("Retry-After")).nonEmpty) response
+    else response.putHeaders(Header.Raw(CIString("Retry-After"), ImperativeAccountApi.UnavailableRetryAfterSeconds.toString))
 }
