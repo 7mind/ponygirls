@@ -239,6 +239,11 @@ assert hmSrc.rev == "7834e82588860aaf780cec1366524456a70898d7";
     virtualisation.interfaces = lib.mkForce { };
   };
   sshBackdoor.enable = false;
+  # The guest runs the packaged native Manure, built for the packaging's default CPU target (x86-64 level 3 with the SHA
+  # extensions, nix/pkg/services/native-cpu-target.nix). Without KVM the driver's QEMU emulates `-cpu max`
+  # (nixos/lib/qemu-common.nix), whose TCG model in the pinned QEMU 11.1.2 offers every feature of that target (AVX2,
+  # BMI1/2, FMA, F16C, LZCNT, SHA; no AVX-512): observed with qemu-x86_64 of the same package, and manure-portable-root
+  # passed under TCG with the default executable (2026-11-29). With KVM, `max` is the host's CPU, which then needs them.
   # Real QEMU TCG is supported on builders without KVM; never a skip or
   # fabricated host feature. The outer pre-exec attachment auditor still applies.
   requiredFeatures.kvm = false;
