@@ -268,4 +268,34 @@ class AccountHttpTest extends ContractSuite {
       _=assertEquals((closed.status,closedBody.contains("\"unavailable\"")),(Status.ServiceUnavailable,true))
     }yield()}
   }}
+
+  test("a reload that finds a token's digest file missing, or a FIFO there, fails closed at once: requests answer 503 until a reload repairs it") { directory { dir=>
+    val cfg=config(dir);val alice=Path.of(cfg.users.head.tokens.head.hashFile);val digest=java.nio.file.Files.readString(alice)
+    val unreadable=Some(haystack.domain.Fault("config","unreadable credential file"))
+    // Main's reload: the next configuration through `reloaded`, its result published as the reference requests read.
+    seam(Auth.load(cfg)) { h=>
+      val reload=h.accounts.reloaded(IO.blocking(Auth.load(cfg))).flatTap(result=>IO(h.auth.set(result)))
+      val whoami=h.send(Method.GET,"/api/v1/whoami",None,bearer=Some(AliceToken),origin=false).map((response,body)=>(response.status,body.contains("\"unavailable\"")))
+      for{
+        _<-IO.blocking(java.nio.file.Files.delete(alice))
+        missing<-reload
+        _=assertEquals(missing.left.toOption,unreadable)
+        closed<-whoami
+        _=assertEquals(closed,(Status.ServiceUnavailable,true))
+        _<-IO.blocking(java.nio.file.Files.writeString(alice,digest))
+        repaired<-reload
+        _=assert(repaired.isRight,"the repaired reload was refused")
+        open<-whoami
+        _=assertEquals(open,(Status.Ok,false))
+        _<-IO.blocking(java.nio.file.Files.delete(alice))
+        fifo<-IO.blocking(Fifo.make(alice))
+        // A reload that opened the FIFO is released by the probe's writer; without one it would not return.
+        probed<-Fifo.probe(fifo)(reload)
+        fromFifo=probed.fold(_=>fail("the reload opened the FIFO at a digest path: without a writer it does not return"),identity)
+        _=assertEquals(fromFifo.left.toOption,unreadable)
+        closedAgain<-whoami
+        _=assertEquals(closedAgain,(Status.ServiceUnavailable,true))
+      }yield()
+    }
+  }}
 }
