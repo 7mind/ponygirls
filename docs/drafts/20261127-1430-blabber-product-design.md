@@ -4333,17 +4333,22 @@ Observed during the build:
     features (never `native`); its default on x86-64 is `{ march = "x86-64-v3"; features = [ "SHA" ]; }`, on AArch64 the
     oldest baseline (the packages are built for `x86_64-linux` only). The Home Manager stack's option
     `smind.hm.services.agentic.nativeCpuTarget` chooses it for the Haystack, Manure and Blabber the module builds, with
-    the packaging's default; setting it together with an enabled service's own `package` is refused by an assertion.
-    The flake's packages and the NixOS modules use the default. The default needs x86-64 level 3 with the SHA
-    extensions (AMD Zen and later, Intel Ice Lake and later); on a CPU without one of them every command of the
-    executable exits at once with status 1 and the toolchain's message "The current machine does not support all of the
+    the packaging's default; an assertion holds what the module runs to that value (a package of the packaging must
+    record exactly the option's value, one that records no target is admitted only at the default value). The flake's
+    packages, its OCI images and the NixOS modules use the default; another target is built with the package's
+    `override { cpuTarget = …; }`. The default requires a CPU with x86-64 level 3 and the SHA extensions (as examples
+    from general knowledge, not a check: AMD Zen and later and Intel Ice Lake and later generally have them, but
+    low-power and older server lines of the same years can lack AVX2 or SHA); on a CPU without one of them every
+    command of the executable exits at once with status 1 and the toolchain's message "The current machine does not support all of the
     following CPU features that are required by the image: [...]" (observed under QEMU's user-mode emulation with CPU
-    models lacking SHA or AVX2), so the migrate unit's `check-config` fails first; no start check was added. The
+    models lacking SHA or AVX2), so the migrate unit's `check-config` fails first; no start check was added. Such a
+    host sets the oldest baseline: `smind.hm.services.agentic.nativeCpuTarget = { march = "compatibility"; features =
+    [ ]; };` (root README, `agenticServicesServer`). The
     integration driver's measurement now compares the packaged default with the oldest baseline, built through the same
     parameter: in a run on this machine (Intel Xeon Platinum 8468, 2026-11-29, load 18 to 25) the packaged
     executable had a median of 0.230 s (rounds 0.231 s and 0.227 s, n=20), the oldest baseline 0.918 s (0.962 s and
-    0.903 s, n=20). Chronicle's and Rites' native executables are still built for the oldest baseline
-    (`-march=compatibility`).
+    0.903 s, n=20). Chronicle's and Rites' native executables and Manure's POSIX acceptance probe are still built for
+    the oldest baseline (`-march=compatibility`).
 26. **The recorded limits of P8** (rule 9.21): a stored message whose answer was lost is shown twice, once from
     history and once as "Not confirmed", until Retry, because `Message` carries no request id and the page does not
     guess; recipients stay in the composer after Send; only active participants can be picked; Leave has no

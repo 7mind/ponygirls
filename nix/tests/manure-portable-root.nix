@@ -50,7 +50,9 @@ in pkgs.testers.runNixOSTest {
   # extensions, nix/pkg/services/native-cpu-target.nix). Without KVM the driver's QEMU emulates `-cpu max`
   # (nixos/lib/qemu-common.nix), whose TCG model in the pinned QEMU 11.1.2 offers every feature of that target (AVX2,
   # BMI1/2, FMA, F16C, LZCNT, SHA; no AVX-512): observed with qemu-x86_64 of the same package, and manure-portable-root
-  # passed under TCG with the default executable (2026-11-29). With KVM, `max` is the host's CPU, which then needs them.
+  # passed under TCG with the default executable (2026-11-29). With hardware acceleration (KVM, which the driver tries
+  # first) the guest gets the host's CPU, so the host needs those features too, as does the builder of the checks that
+  # run the default executable in the build sandbox (root README, verification).
   requiredFeatures.kvm = false;
   qemu.forceAccel = false;
   nodes.machine = { config, ... }: {

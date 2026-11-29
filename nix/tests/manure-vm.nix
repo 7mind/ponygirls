@@ -243,7 +243,9 @@ assert hmSrc.rev == "7834e82588860aaf780cec1366524456a70898d7";
   # extensions, nix/pkg/services/native-cpu-target.nix). Without KVM the driver's QEMU emulates `-cpu max`
   # (nixos/lib/qemu-common.nix), whose TCG model in the pinned QEMU 11.1.2 offers every feature of that target (AVX2,
   # BMI1/2, FMA, F16C, LZCNT, SHA; no AVX-512): observed with qemu-x86_64 of the same package, and manure-portable-root
-  # passed under TCG with the default executable (2026-11-29). With KVM, `max` is the host's CPU, which then needs them.
+  # passed under TCG with the default executable (2026-11-29). With hardware acceleration (KVM, which the driver tries
+  # first) the guest gets the host's CPU, so the host needs those features too, as does the builder of the checks that
+  # run the default executable in the build sandbox (root README, verification).
   # Real QEMU TCG is supported on builders without KVM; never a skip or
   # fabricated host feature. The outer pre-exec attachment auditor still applies.
   requiredFeatures.kvm = false;

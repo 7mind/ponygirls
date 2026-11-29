@@ -163,6 +163,14 @@ scripts/verify all
 What each level proves, and the on-demand checks, are in the "Validation" section of
 [`AGENTS.md`](AGENTS.md).
 
+The native Haystack, Manure and Blabber executables are built by default for x86-64 level 3 with the SHA extensions
+(`nativeCpuTarget` below). The checks that run such a default executable in the build sandbox (`haystack-native`,
+`haystack-browser`, `manure-native`, `manure-client`, `manure-config`, `blabber-native`, `blabber-contract-native`,
+`blabber-hm-server`) need a builder CPU with those features. The virtual-machine checks that run one
+(`onDemand.manure-vm`, `onDemand.manure-portable-root`) run under software emulation with the test driver's CPU model
+(`-cpu max`), which has them; with hardware acceleration (KVM) the guest gets the host's CPU, so the host needs them
+too. `manure-posix-acceptance` runs a probe still built for the oldest baseline.
+
 Restart acceptance (on demand, not part of verify): [`scripts/restart-acceptance.sh`](scripts/restart-acceptance.sh)
 runs the three service packages of the tree against a PostgreSQL cluster of its own and stops, restarts, fences and
 occupies around them (a start before PostgreSQL and during "starting up", restarts under indexing load, terminated and
@@ -612,10 +620,13 @@ adopted: the provider uses a new marked PostgreSQL 18 state directory.
 
   `nativeCpuTarget` chooses the CPU target of the native Haystack, Manure and
   Blabber executables the module builds (decision Q242). Its default on x86-64,
-  `{ march = "x86-64-v3"; features = [ "SHA" ]; }`, is x86-64 level 3 with the
-  SHA extensions: in general terms AMD Zen and later, Intel Ice Lake and later
-  (a measured password sign-in of Blabber took 0.24 s instead of 0.93 s on the
-  oldest baseline). On an older host set the oldest baseline, or the newest
+  `{ march = "x86-64-v3"; features = [ "SHA" ]; }`, requires a CPU with x86-64
+  level 3 and the SHA extensions (a measured password sign-in of Blabber took
+  0.24 s instead of 0.93 s on the oldest baseline). As examples from general
+  knowledge, not a check: AMD Zen and later and Intel Ice Lake and later
+  generally have them, but low-power and older server lines of the same years
+  can lack AVX2 or SHA; `/proc/cpuinfo` decides (`avx2`, `bmi2`, `fma`,
+  `sha_ni`, ...). On a host without them set the oldest baseline, or the newest
   level the host has (`x86-64-v2`, `haswell`, ...):
 
   ```nix
@@ -632,15 +643,23 @@ adopted: the provider uses a new marked PostgreSQL 18 state directory.
   ```
 
   The list holds every feature the executable requires, not only the missing
-  ones (compare `/proc/cpuinfo`; SHA is `sha_ni` there). A service `package` set
-  explicitly is used as it is: setting `nativeCpuTarget` as well is refused by
-  an assertion; build such a package with the packaging's `cpuTarget` argument
-  instead, for example
-  `inputs.ponygirls.packages.x86_64-linux.haystack.override { cpuTarget = { march = "compatibility"; features = [ ]; }; }`.
-  The flake's packages `haystack`, `manure` and `blabber`, the OCI images built
-  from them and the NixOS modules use the default target (on NixOS set
-  `smind.services.<service>.package` to such an override). Chronicle's and Rites' native executables are still
-  built for the oldest baseline (`-march=compatibility`) and run on any x86-64.
+  ones (compare `/proc/cpuinfo`; SHA is `sha_ni` there). What the module runs
+  is built for `nativeCpuTarget`, and an assertion holds it to that: a service
+  `package` set explicitly from this packaging records its target and must
+  record exactly the option's value; a package that records none (built
+  elsewhere) is admitted only while `nativeCpuTarget` has its default value.
+
+  The flake's exported packages `haystack`, `manure` and `blabber`, its OCI
+  images `oci-haystack` and `oci-manure`, and the NixOS modules
+  (`nixosModules.haystack`, `nixosModules.manure`) use the default target. A
+  deployment builds one of them for another target with the package's
+  `override` and its `cpuTarget` argument, for example
+  `inputs.ponygirls.packages.x86_64-linux.haystack.override { cpuTarget = { march = "compatibility"; features = [ ]; }; }`
+  (on NixOS as `smind.services.haystack.package`; for an image, pass it to
+  `lib.oci`'s `haystack { package = …; }`). Not affected, still built for the
+  oldest baseline (`-march=compatibility`): Chronicle's and Rites' native
+  executables and Manure's POSIX acceptance probe
+  (`nix/pkg/manure/posix-acceptance.nix`).
 
 - **`homeManagerModules.chronicleServer`** — user-owned Chronicle,
   password-hash provisioning and daily backups, consuming an independently
@@ -735,7 +754,8 @@ Haystack and Manure.
   the VM capability.
   The native Haystack, Manure and Blabber executables (and the OCI images of
   Haystack and Manure) need x86-64 level 3 with the SHA extensions by default,
-  and so does a machine that runs their checks; see `nativeCpuTarget` above.
+  and so does a machine that runs their checks (see the verification notes and
+  `nativeCpuTarget` above).
 - `aarch64-darwin`: the agents, Pi extensions, tokemon, content packages, and
   `yolo` (= `yolo-darwin`, Seatbelt), plus Chronicle's collector CLI/dashboard.
   The Chronicle native server and managed collector daemon are Linux-only.

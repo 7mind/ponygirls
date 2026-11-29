@@ -5,10 +5,12 @@ Python ≥3.12, stdlib only, no runtime dependencies.
 Service/storage supported runtime is Linux (exclusive `data_dir` claim
 requires Linux abstract Unix sockets, fails closed elsewhere);
 CLI/MCP client portability beyond Linux is unverified.
-The native server is built by default for x86-64 level 3 with the SHA extensions (AMD Zen and later, Intel Ice Lake and later);
-on a CPU without those features it exits at once with status 1 and a message naming the required features.
-Another target: `nativeCpuTarget` of the Home Manager module or the package's `cpuTarget` argument (root README,
-`agenticServicesServer`).
+The native server is built by default for a CPU with x86-64 level 3 and the SHA extensions
+(as examples from general knowledge, not a check: AMD Zen and later and Intel Ice Lake and later generally have
+them, but low-power and older server lines of the same years can lack AVX2 or SHA; `/proc/cpuinfo` decides);
+on a CPU without those features it exits at once with status 1 and a message naming the required features. Such a host
+sets the oldest baseline, `smind.hm.services.agentic.nativeCpuTarget = { march = "compatibility"; features = [ ]; };`, or builds the
+package with `override { cpuTarget = { march = "compatibility"; features = [ ]; }; }` (root README, `agenticServicesServer`).
 Normative spec: `CONTRACT.md` (v0.2.0 plus explicit path-mode amendment); this README is a handoff
 summary, not a second contract. Where they disagree, `CONTRACT.md` wins.
 
