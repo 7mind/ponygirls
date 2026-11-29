@@ -99,8 +99,9 @@ object AttemptLimiter {
     * give its slot back: the window does, when the attempt it brackets established a session. */
   final class LoginAttempt private[AttemptLimiter] () {
     private val used = new AtomicBoolean(false)
-    /** The verification this admission was made for starts; a second use is a violated invariant. */
-    private[auth] def use(): Unit = if (!used.compareAndSet(false, true)) throw new IllegalStateException("a sign-in admission was used twice")
+    /** The verification this admission was made for starts; a second use is a violated invariant. Public, so that a
+      * service's own verifying function can consume it; it can only make a later verification fail. */
+    def use(): Unit = if (!used.compareAndSet(false, true)) throw new IllegalStateException("a sign-in admission was used twice")
   }
   private def admitted(): LoginAttempt = new LoginAttempt()
 
