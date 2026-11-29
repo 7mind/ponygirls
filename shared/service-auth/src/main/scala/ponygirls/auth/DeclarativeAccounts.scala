@@ -14,8 +14,10 @@ import scala.util.Using
   * gate, and the clock and password hasher of the imperative core. */
 final class ImperativeRuntime private (val api: ImperativeAccountApi, val clock: Clock, val hasher: PasswordHasher)
 object ImperativeRuntime {
-  def resource(clock: Clock, hasher: PasswordHasher): Resource[IO, ImperativeRuntime] =
-    CredentialGate.resource.map(gate => new ImperativeRuntime(new ImperativeAccountApi(new AttemptLimiter(AttemptLimiter.Capacity, clock), gate), clock, hasher))
+  def resource(clock: Clock, hasher: PasswordHasher): Resource[IO, ImperativeRuntime] = resource(clock, hasher, CredentialGate.resource)
+  /** With the gate `gate` builds, for tests of a saturated gate. */
+  private[auth] def resource(clock: Clock, hasher: PasswordHasher, gate: Resource[IO, CredentialGate]): Resource[IO, ImperativeRuntime] =
+    gate.map(gate => new ImperativeRuntime(new ImperativeAccountApi(new AttemptLimiter(AttemptLimiter.Capacity, clock), gate), clock, hasher))
 }
 
 /** The configuration one account decision uses. A service reads it from its own supplier, which a reload replaces. */
