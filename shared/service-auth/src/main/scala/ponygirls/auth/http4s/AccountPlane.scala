@@ -1,11 +1,12 @@
 package ponygirls.auth.http4s
 
-import cats.effect.IO
+import cats.effect.{IO, SyncIO}
 import cats.syntax.all.*
 import io.circe.Json
 import org.http4s.{Header, MediaType, Method, Request, Response, Status}
 import org.http4s.dsl.io.*
 import org.typelevel.ci.CIString
+import org.typelevel.vault.Key
 import ponygirls.auth.{AccountEvent, AccountJson, CookieEffect, LoginAttempt, AccountRefusal, AccountRefused, AccountReply, AccountScopes, AccountSnapshot, Captured,
   DeclarativeAccountService, ImperativeAccountApi, IndexingAccountEndpoint}
 import ponygirls.auth.boundary.{BoundaryRefused, CredentialAccept, CredentialSelection, OriginPolicy, PresentedHeaders, Refusal,
@@ -34,7 +35,8 @@ final case class AccountPlaneSettings[S](
   /** Labels a response with the authority checked last before its delivery. */
   delivered: (Response[IO], Captured) => Response[IO],
   bodyTimeout: FiniteDuration,
-  /** Whether a `503` raised outside the shared dispatcher on its routes also carries `Retry-After`. */
+  /** Whether every `503` of the plane carries `Retry-After` (`ImperativeAccountApi.UnavailableRetryAfterSeconds` unless
+    * the reply names its own). */
   retryAfterOn503: Boolean)
 
 /** The account plane under `/api/account/v1` over http4s: the five endpoints of the account protocol (login, account
@@ -72,10 +74,12 @@ final class AccountPlane[S <: AccountSnapshot[S]](service: DeclarativeAccountSer
     if (r.uri.query.nonEmpty) refuse(Refusal.QueryParameters)
     settings.origins(s).accountTransport(headers(r), safeRead = r.method == Method.GET, settings.cookies)
   }
+  /** Every route's answer: a failure as the service's failure; a `503` also carries `Retry-After` where the service chose
+    * so (one that already has it keeps its own). */
   private def handled(operation: => IO[Response[IO]]): IO[Response[IO]] = IO.defer(operation).handleError { error =>
     val code = AccountJson.code(settings.failureCode(error))
     respond(settings.status(code), AccountJson.failure(code))
-  }
+  }.map(response => if (settings.retryAfterOn503) AccountReplies.unavailableRetryAfter(response) else response)
   /** The account protocol's caching rule; a responder that already writes exactly it keeps its headers as they are. */
   private def noStore(response: Response[IO]): Response[IO] =
     if (response.headers.headers.filter(_.name == CacheControl).map(_.value) == List(NoStore)) response
@@ -164,15 +168,9 @@ final class AccountPlane[S <: AccountSnapshot[S]](service: DeclarativeAccountSer
         .flatMap(reply(_, secure, previous))
     }
   }
-  /** The shared account protocol: a `503` raised outside the dispatcher once a request was routed to it (for
-    * example an unavailable database or a reload that failed meanwhile) also carries `Retry-After` where the service
-    * chose so. */
-  private def dispatched(operation: => IO[Response[IO]]): IO[Response[IO]] =
-    handled(operation).map(response => if (settings.retryAfterOn503) AccountReplies.unavailableRetryAfter(response) else response)
   private val ok: Json = Json.obj("ok" -> Json.True)
   /** A password sign-in within its slot of the window: the body, then the verification in the gate, the replacement of
-    * the previous session and the response. A failure of the dispatcher's sign-in is raised as `Dispatched`, to be
-    * answered as the dispatcher's failures are once it has left the window. */
+    * the previous session and the response. A failure leaves the window as it is and is answered by the route. */
   private def signIn(r: Request[IO], client: String, attempt: LoginAttempt): IO[SignInAnswer] = readBody(r).flatMap { raw =>
     val s = settings.current()
     s.imperative match {
@@ -184,7 +182,7 @@ final class AccountPlane[S <: AccountSnapshot[S]](service: DeclarativeAccountSer
             case CookieEffect.Set(_) => true
             case CookieEffect.Keep => false
           }))
-        }.adaptError { case failure => Dispatched(failure) }
+        }
       case None =>
         val (login, password) = AccountJson.decodeLogin(raw)
         boundary(r)
@@ -205,9 +203,9 @@ final class AccountPlane[S <: AccountSnapshot[S]](service: DeclarativeAccountSer
     case r @ POST -> Root / "api" / "account" / "v1" / "login" => handled {
       IO { boundary(r); bodyHeaders(r); settings.clientAddress(r) }.flatMap { client =>
         service.admitting(client)(signIn(r, client, _))(_.established).map {
-          case Left(wait) => waiting(RateLimited, ImperativeAccountApi.retryAfterSeconds(wait))
+          case Left(wait) => waiting(RateLimited, ImperativeAccountApi.retryAfterSeconds(wait)).withAttribute(WindowRefusal, ())
           case Right(answer) => answer.response
-        }.recoverWith { case Dispatched(cause) => dispatched(IO.raiseError(cause)) }
+        }
       }
     }
     case r @ GET -> Root / "api" / "account" / "v1" => handled { authed(r, renew = true) { a =>
@@ -226,9 +224,9 @@ final class AccountPlane[S <: AccountSnapshot[S]](service: DeclarativeAccountSer
       emptyBody(r, a) *> service.logout(a, Some(all(r, ActorHeader))) *> settings.endSession(a.presented.secret)
         .as(respond(Status.Ok, ok).putHeaders(cookie(None, a.presented.secureCookie)))
     }}
-    case r if r.uri.path.renderString.startsWith(AccountPrefix) && IndexingAccountEndpoint.route(r.method.name, relative(r)).nonEmpty => dispatched(indexing(r))
+    case r if r.uri.path.renderString.startsWith(AccountPrefix) && IndexingAccountEndpoint.route(r.method.name, relative(r)).nonEmpty => handled(indexing(r))
     case r if r.uri.path.renderString.startsWith(AccountPrefix) => handled { IO(boundary(r)) *> IO.defer {
-      if (settings.current().imperative.isEmpty) IO.pure(respond(Status.NotFound, AccountJson.failure(NotFound))) else dispatched(imperative(r))
+      if (settings.current().imperative.isEmpty) IO.pure(respond(Status.NotFound, AccountJson.failure(NotFound))) else handled(imperative(r))
     }}
     case r if r.uri.path.renderString.startsWith(AccountSpace) => handled { IO { boundary(r); respond(Status.NotFound, AccountJson.failure(NotFound)) } }
   }
@@ -236,8 +234,9 @@ final class AccountPlane[S <: AccountSnapshot[S]](service: DeclarativeAccountSer
 object AccountPlane {
   /** A sign-in's response, and whether it established a session. */
   private final case class SignInAnswer(response: Response[IO], established: Boolean)
-  /** A failure of the dispatcher's sign-in, carried through the window. */
-  private final case class Dispatched(cause: Throwable) extends RuntimeException("dispatched sign-in failure", cause)
+  /** Marks the plane's `429` that refused a sign-in at its window: a request no account was looked up for, whose
+    * response a service's own layers must not look a caller up for either. */
+  val WindowRefusal: Key[Unit] = Key.newKey[SyncIO, Unit].unsafeRunSync()
   val AccountRoot = "/api/account/v1"
   private val AccountPrefix = AccountRoot + "/"
   private val AccountSpace = "/api/account/"
