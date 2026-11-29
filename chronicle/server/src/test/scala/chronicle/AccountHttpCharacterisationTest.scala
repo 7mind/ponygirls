@@ -1,0 +1,428 @@
+package chronicle
+
+import cats.effect.{IO,Resource}
+import cats.effect.std.Semaphore
+import cats.effect.unsafe.implicits.global
+import cats.syntax.all.*
+import com.comcast.ip4s.*
+import distage.*
+import izumi.logstage.api.Log
+import org.http4s.{Message as _,Http as _,*}
+import org.http4s.client.Client
+import org.http4s.ember.client.EmberClientBuilder
+import org.http4s.ember.server.EmberServerBuilder
+import org.typelevel.ci.CIString
+import ponygirls.auth.{AccountJson,IndexingPolicy,PersistentCookie,Secrets,Totp}
+import java.lang.reflect.{InvocationHandler,InvocationTargetException,Method as JavaMethod,Proxy}
+import java.nio.charset.StandardCharsets
+import java.sql.{Connection,Driver,DriverManager,DriverPropertyInfo,SQLException}
+import java.time.{Duration as JavaDuration,Instant}
+import java.util.Properties
+import java.util.concurrent.ConcurrentLinkedQueue
+import java.util.concurrent.atomic.AtomicInteger
+import scala.jdk.CollectionConverters.*
+import scala.concurrent.duration.*
+
+/** Characterisation of Chronicle's account routes served through the shared dispatcher, as they are before the account
+  * reply writer is shared (stage 5 of the account HTTP deduplication): the exact `Set-Cookie` strings of a set and a
+  * cleared session, statuses, literal bodies and every response header with its order and multiplicity, `Retry-After`
+  * on every `429` and `503`, the `account security` line and its position after the commit of the transaction that
+  * caused it, the boundary's refusals, the cookie selection, the body rule per route, and the transactions and
+  * statements each request takes. Assertions report fixed messages, never a header value, a cookie or a body.
+  */
+final class AccountHttpCharacterisationTest extends munit.FunSuite {
+  override val munitTimeout=90.seconds
+  private val root="/api/account/v1"
+  private val imperativePassword="synthetic imperative"
+  private val totpSecret="GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ"
+  private val httpsOrigin="https://127.0.0.1:8448"
+
+  /** What the recorded account database and the logger saw, in one order. */
+  private enum Recorded {
+    case Began(connection: Int)
+    case Prepared(connection: Int,sql: String)
+    case Committed(connection: Int)
+    case RolledBack(connection: Int)
+    case Logged(level: Log.Level,text: String,names: List[String])
+  }
+  /** A JDBC driver in front of PostgreSQL's for the account database of `Auth`: it records each transaction's start
+    * (auto-commit off), each statement prepared, each commit and rollback once it returned; while `fault` is armed, preparing
+    * a statement that starts with its text fails with its SQLSTATE before anything reaches the database. */
+  private final class Recorder extends Driver {
+    private val prefix="jdbc:chronicle-account-characterisation:"
+    private val connections=new AtomicInteger()
+    val events=new ConcurrentLinkedQueue[Recorded]()
+    @volatile var fault: Option[(String,String)]=None
+    def url(original: String): String=prefix+original
+    def recorded: Vector[Recorded]=events.asScala.toVector
+    def acceptsURL(url: String): Boolean=url.startsWith(prefix)
+    def connect(url: String,properties: Properties): Connection =
+      if(!acceptsURL(url)) null else {
+        val delegate=DriverManager.getConnection(url.stripPrefix(prefix),properties)
+        val id=connections.incrementAndGet()
+        Proxy.newProxyInstance(getClass.getClassLoader,Array(classOf[Connection]),new InvocationHandler {
+          def invoke(proxy: AnyRef,method: JavaMethod,args: Array[AnyRef]): AnyRef = {
+            val arguments=if(args==null) Array.empty[AnyRef] else args
+            if(method.getName=="prepareStatement") {
+              val sql=arguments(0).asInstanceOf[String]
+              events.add(Recorded.Prepared(id,sql))
+              fault.filter((start,_) => sql.startsWith(start)).foreach((_,state) => throw new SQLException("synthetic fault",state))
+            }
+            val result=try method.invoke(delegate,arguments*) catch { case e: InvocationTargetException => throw e.getCause }
+            method.getName match {
+              case "setAutoCommit" if arguments(0)==java.lang.Boolean.FALSE => events.add(Recorded.Began(id))
+              case "commit" if arguments.isEmpty => events.add(Recorded.Committed(id))
+              case "rollback" if arguments.isEmpty => events.add(Recorded.RolledBack(id))
+              case _ => ()
+            }
+            result
+          }
+        }).asInstanceOf[Connection]
+      }
+    def getPropertyInfo(url: String,properties: Properties): Array[DriverPropertyInfo]=Array.empty
+    def getMajorVersion: Int=1
+    def getMinorVersion: Int=0
+    def jdbcCompliant: Boolean=false
+    def getParentLogger: java.util.logging.Logger=java.util.logging.Logger.getLogger("chronicle.test.account")
+  }
+  /** Log lines as the code interpolated them, with their level and argument names, into the recorder's order. */
+  private def logger(recorder: Recorder): logstage.IzLogger = logstage.IzLogger(Log.Level.Info,List(new izumi.logstage.api.logger.LogSink {
+    def flush(entry: Log.Entry): Unit = {
+      val text=entry.message.template.parts.zipAll(entry.message.args.map(arg => String.valueOf(arg.value)),"","").map(_+_).mkString
+      recorder.events.add(Recorded.Logged(entry.context.dynamic.level,text,entry.message.args.map(_.name).toList))
+      ()
+    }
+  }))
+
+  private final case class Reply(status: Int,body: String,headers: Vector[(String,String)]) {
+    def setCookies: Vector[String]=headers.collect { case (name,value) if name.equalsIgnoreCase("Set-Cookie") => value }
+    def cookie: String=setCookies.head.takeWhile(_!=';')
+    def secret: String=cookie.stripPrefix("chronicle_session=")
+  }
+  private final case class Settings(accounts: Boolean,approval: Boolean,secure: Boolean)
+  private final case class Fixture(config: Config,services: RuntimeServices,recorder: Recorder,client: Client[IO],base: String) {
+    val authority: String=java.net.URI.create(config.allowedOrigin).getRawAuthority
+    /** Exactly `headers` beside the entity's length: no other `Content-Type`. */
+    def send(method: Method,path: String,body: String,headers: List[(String,String)]): IO[Reply] = {
+      val entity=Request[IO](method,Uri.unsafeFromString(base+path)).withEntity(body)
+      val request=entity.withHeaders(Headers(entity.headers.headers.filterNot(_.name==CIString("Content-Type"))++headers.map((k,v) => Header.Raw(CIString(k),v))))
+      client.run(request).use(r => r.as[String].map(text => Reply(r.status.code,text,r.headers.headers.map(h => h.name.toString -> h.value).toVector))).timeout(10.seconds)
+    }
+    def browser(cookie: Option[String]): List[(String,String)] =
+      List("Host"->authority,"Origin"->config.allowedOrigin,"Content-Type"->"application/json")++cookie.map("Cookie"->_)
+    def get(path: String,cookie: Option[String]): IO[Reply]=send(Method.GET,root+path,"",browser(cookie))
+    def post(path: String,cookie: Option[String],actor: Option[String],body: String): IO[Reply] =
+      send(Method.POST,root+path,body,browser(cookie)++actor.map(id => "X-Account-Actor"->AccountJson.actor(id)))
+    def login(name: String,password: String): IO[Reply]=post("/login",None,None,s"""{"login":"$name","password":"$password"}""")
+    def signup(name: String): IO[Reply] = IO(Totp.code(Totp.decodeSecret(totpSecret).get,Totp.stepAt(Instant.now()))).flatMap { code =>
+      post("/signup",None,None,s"""{"username":"$name","email":"$name@example.test","password":"$imperativePassword","totpSecret":"$totpSecret","totpCode":"$code","requireTotp":false}""")
+    }
+    /** `io` while preparing a statement that starts with `sql` fails with SQLSTATE `state`. */
+    def faulted[A](sql: String,state: String)(io: IO[A]): IO[A] =
+      Resource.make(IO { recorder.fault=Some(sql -> state) })(_ => IO { recorder.fault=None }).use(_ => io)
+    /** What the recorder saw while `io` ran, `io`'s reply read completely. */
+    def observed(io: IO[Reply]): IO[(Reply,Vector[Recorded])] = for {
+      before <- IO(recorder.recorded.size)
+      reply <- io
+      seen <- IO(recorder.recorded.drop(before))
+    } yield (reply,seen)
+  }
+  private def username(): String="u"+java.util.UUID.randomUUID().toString.take(8)
+  private def imperativeAccounts(requireApproval: Boolean): AccountsConfig = {
+    val key=java.nio.file.Files.createTempFile("chronicle-accounts-",".key")
+    java.nio.file.Files.setPosixFilePermissions(key,java.nio.file.attribute.PosixFilePermissions.fromString("rw-------"))
+    java.nio.file.Files.writeString(key,Wire.secret())
+    AccountsConfig(true,Some(key.toString),SignupConfig(true,requireApproval,AccountsConfig.defaultMaxUsers),EnrollmentConfig(false,AccountsConfig.defaultEnrollmentTtlSeconds),None,Nil)
+  }
+  private def clearImperative(database: Database): Unit = database.transaction { c =>
+    List("ch_sessions","ch_tokens","ch_owner_targets").foreach(table => Sql.exec(c,s"DELETE FROM $table WHERE owner IN(SELECT id FROM ponygirls_imperative_users)"))
+    Sql.exec(c,"DELETE FROM ch_users WHERE id IN(SELECT id FROM ponygirls_imperative_users)")
+    Sql.exec(c,"DELETE FROM ponygirls_imperative_users")
+  }
+  private def fixture(settings: Settings): Resource[IO,Fixture] = for {
+    base <- Resource.eval(IO {
+      if(!sys.env.contains("CHRONICLE_TEST_JDBC")) { Check(!sys.env.contains("CHRONICLE_REQUIRE_POSTGRES"),"test","PostgreSQL required"); assume(false,"PostgreSQL explicitly skipped: use scripts/test-postgres.sh") }
+      Fixtures.config()
+    })
+    accounts <- Resource.eval(IO.blocking(Option.when(settings.accounts)(imperativeAccounts(settings.approval))))
+    config=base.copy(allowedOrigin=if(settings.secure) httpsOrigin else base.allowedOrigin,secureCookies=settings.secure,accounts=accounts,
+      indexingPolicy=IndexingPolicy(false,true,false),users=base.users.map(user => user.copy(admin=user.id=="a")))
+    recorder <- Resource.make(IO { val recorder=new Recorder; DriverManager.registerDriver(recorder); recorder })(recorder => IO(DriverManager.deregisterDriver(recorder)))
+    recorded <- Resource.make(IO.blocking(Fixtures.database(config.copy(jdbcUrl=recorder.url(config.jdbcUrl)),IndexProfileCatalog.current(config))))(db => IO.blocking(db.close()))
+    runtimeClient <- EmberClientBuilder.default[IO].build
+    services <- {
+      val module=(_root_.chronicle.plugins.ChroniclePlugin: Module).overriddenBy(new ModuleDef {
+        make[Config].fromValue(config)
+        make[Client[IO]].fromValue(runtimeClient)
+        make[logstage.IzLogger].fromValue(logger(recorder))
+        make[Auth].from { (jobs: JobBudget) => new Auth(recorded,config,jobs) }
+      })
+      ChronicleInjector().produceGet[RuntimeServices](module).toCats[IO]
+    }
+    _ <- Resource.eval(IO.blocking {
+      services.database.initialize()
+      services.database.transaction(c => Sql.exec(c,"TRUNCATE ch_tokens,ch_sessions,ch_mutations CASCADE"))
+      services.database.initialize()
+    })
+    _ <- if(accounts.isEmpty) Resource.unit[IO] else Resource.make(IO.blocking(clearImperative(services.database)))(_ => IO.blocking(clearImperative(services.database)))
+    plane <- services.http.accountPlane
+    gate <- Resource.eval(Semaphore[IO](2))
+    server <- EmberServerBuilder.default[IO].withHost(Host.fromString("127.0.0.1").get).withPort(Port.fromInt(0).get).withHttpWebSocketApp(ws => services.http.routes(ws,gate,plane).orNotFound).build
+    client <- EmberClientBuilder.default[IO].build
+  } yield Fixture(config,services,recorder,client,s"http://127.0.0.1:${server.address.getPort}")
+
+  // ---- expectations, literally ----
+  private def failureBody(code: String): String = s"""{"error":{"code":"$code","message":"${code.replace('-',' ')}"}}"""
+  private def user(id: String): String = s"""{"id":"$id","login":"$id","displayName":"$id","actor":"${AccountJson.actor(id)}"}"""
+  private def length(body: String): String=body.getBytes(StandardCharsets.UTF_8).length.toString
+  /** The headers of an account answer in their order on the wire, each occurrence, without the server's `Date`. */
+  private def jsonHeaders(body: String,more: (String,String)*): Vector[(String,String)] =
+    Vector("Connection"->"keep-alive","Content-Length"->length(body),"Content-Type"->"application/json","Cache-Control"->"no-store")++more
+  private def setCookie(secret: String,secure: Boolean): String =
+    s"chronicle_session=$secret; Max-Age=${PersistentCookie.maxAgeSeconds}; Path=/; SameSite=Strict${if(secure) "; Secure" else ""}; HttpOnly"
+  private def clearedCookie(secure: Boolean): String =
+    s"chronicle_session=; Max-Age=0; Path=/; SameSite=Strict${if(secure) "; Secure" else ""}; HttpOnly"
+  private def exactly(reply: Reply,status: Int,body: String,headers: Vector[(String,String)],what: String): Unit = {
+    assert(reply.status==status,s"$what: the status differs")
+    assert(reply.body==body,s"$what: the body differs")
+    // Ember's server writes one `Date` first, the time of the answer.
+    assert(reply.headers.headOption.exists(_._1=="Date") && reply.headers.count(_._1.equalsIgnoreCase("Date"))==1,s"$what: not exactly one Date, first")
+    assert(reply.headers.tail==headers,s"$what: the headers differ in name, value, order or number")
+  }
+  private def lines(seen: Vector[Recorded],start: String): Vector[Recorded.Logged] =
+    seen.collect { case line: Recorded.Logged if line.text.startsWith(start) => line }
+  /** (transactions begun, statements prepared other than the pool's reset at each borrow) */
+  private def work(seen: Vector[Recorded]): (Int,Int) =
+    (seen.count { case Recorded.Began(_) => true; case _ => false },seen.count { case Recorded.Prepared(_,sql) => sql!=Fixtures.runtimeSetupSql; case _ => false })
+  private def write(sql: String): Boolean = { val verb=sql.trim.takeWhile(_!=' ').toUpperCase; Set("INSERT","UPDATE","DELETE")(verb) }
+  /** Every transaction of `seen` that prepared a write ended by a commit that returned before the line at `line`; there is
+    * at least one. */
+  private def committedBefore(seen: Vector[Recorded],line: Int,what: String): Unit = {
+    val writes=seen.zipWithIndex.collect { case (Recorded.Prepared(connection,sql),index) if write(sql) => connection -> index }
+    assert(writes.nonEmpty,s"$what: the request wrote nothing")
+    writes.foreach { (connection,index) =>
+      val end=seen.zipWithIndex.drop(index).collectFirst {
+        case (Recorded.Committed(`connection`),at) => true -> at
+        case (Recorded.RolledBack(`connection`),at) => false -> at
+      }
+      assert(end.exists((committed,at) => committed && at<line),s"$what: a write's transaction did not commit before the line")
+    }
+  }
+  private def ceilingSeconds(wait: JavaDuration): Long = math.max(1L,wait.getSeconds+(if(wait.getNano>0) 1L else 0L))
+
+  List(false,true).foreach { secure =>
+    test(s"a session the dispatcher sets: exact Set-Cookie, status, body and headers of a declared sign-in, an imperative sign-up and sign-in (secureCookies=$secure)") {
+      fixture(Settings(accounts=true,approval=false,secure=secure)).use { f => for {
+        declared <- f.login("a","synthetic")
+        name <- IO(username())
+        signedUp <- f.signup(name)
+        imperative <- f.login(name,imperativePassword)
+        profile <- f.get("/profile",Some(imperative.cookie))
+        declaredProfile <- f.get("/profile",Some(declared.cookie))
+        upProfile <- f.get("/profile",Some(signedUp.cookie))
+        _ <- IO {
+          List(declared,signedUp,imperative).foreach(reply => assert(reply.setCookies.size==1 && Secrets.canonical(reply.secret),"one cookie with a canonical secret"))
+          val declaredBody=s"""{"user":${user("a")}}"""
+          exactly(declared,200,declaredBody,jsonHeaders(declaredBody,"Set-Cookie"->setCookie(declared.secret,secure)),"declared sign-in")
+          val signedUpBody=s"""{"status":"active","user":${user(name)}}"""
+          exactly(signedUp,200,signedUpBody,jsonHeaders(signedUpBody,"Set-Cookie"->setCookie(signedUp.secret,secure)),"imperative sign-up")
+          val imperativeBody=s"""{"user":${user(name)}}"""
+          exactly(imperative,200,imperativeBody,jsonHeaders(imperativeBody,"Set-Cookie"->setCookie(imperative.secret,secure)),"imperative sign-in")
+          // A reply that keeps the cookie sets none; each cookie set above authenticates.
+          List(profile,declaredProfile,upProfile).foreach(reply => exactly(reply,200,reply.body,jsonHeaders(reply.body),"profile"))
+        }
+      } yield () }.unsafeRunSync()
+    }
+  }
+
+  List(false,true).foreach { secure =>
+    test(s"a cleared session: exact Set-Cookie of the account and the legacy sign-out, and of the account sign-in without the dispatcher (secureCookies=$secure)") {
+      fixture(Settings(accounts=false,approval=false,secure=secure)).use { f => for {
+        a <- f.login("a","synthetic")
+        b <- f.login("b","synthetic")
+        out <- f.post("/logout",Some(a.cookie),Some("a"),"{}")
+        legacy <- f.send(Method.POST,"/api/logout","{}",f.browser(Some(b.cookie)))
+        _ <- IO {
+          val aBody=s"""{"user":${user("a")}}"""
+          exactly(a,200,aBody,jsonHeaders(aBody,"Set-Cookie"->setCookie(a.secret,secure)),"account sign-in without the dispatcher")
+          exactly(out,200,"""{"ok":true}""",jsonHeaders("""{"ok":true}""","Set-Cookie"->clearedCookie(secure)),"account sign-out")
+          exactly(legacy,200,"{}",jsonHeaders("{}","Set-Cookie"->clearedCookie(secure)),"legacy sign-out")
+        }
+      } yield () }.unsafeRunSync()
+    }
+  }
+
+  test("Retry-After on the dispatcher's 429 and 503 and on a 503 raised outside the dispatcher, with its log line") {
+    fixture(Settings(accounts=true,approval=false,secure=false)).use { f =>
+      val unavailable=failureBody("unavailable")
+      val session="SELECT u.id,u.login FROM ch_sessions s JOIN ch_users u"
+      for {
+        name <- IO(username())
+        signedUp <- f.signup(name)
+        // The dispatcher's 503: the projection row disabled, the imperative core signs in, Chronicle's store cannot insert the session.
+        _ <- IO.blocking(f.services.database.transaction(c => Sql.exec(c,"UPDATE ch_users SET enabled=false WHERE id=?",name)))
+        started <- IO(Instant.now())
+        refused <- f.login(name,imperativePassword)
+        first <- IO(Instant.now())
+        _ <- IO.blocking(f.services.database.transaction(c => Sql.exec(c,"UPDATE ch_users SET enabled=true WHERE id=?",name)))
+        // Nine more sign-ins from the same address fill its window of ten a minute; the eleventh is refused.
+        wrong <- List.fill(9)(f.login("a","wrong synthetic")).sequence
+        last <- IO(Instant.now())
+        limited <- f.login("a","synthetic")
+        ended <- IO(Instant.now())
+        database <- f.faulted(session,"08006")(f.observed(f.get("/profile",Some(signedUp.cookie))))
+        failed <- f.faulted(session,"XX000")(f.observed(f.get("/profile",Some(signedUp.cookie))))
+        indexing <- f.faulted(session,"XX000")(f.observed(f.get("/indexing",Some(signedUp.cookie))))
+        _ <- IO {
+          exactly(refused,503,unavailable,jsonHeaders(unavailable,"Retry-After"->"5"),"the dispatcher's 503")
+          wrong.foreach(reply => exactly(reply,401,failureBody("unauthorized"),jsonHeaders(failureBody("unauthorized")),"a wrong password"))
+          val earliest=ceilingSeconds(JavaDuration.between(ended,started.plusSeconds(60)))
+          val latest=ceilingSeconds(JavaDuration.between(last,first.plusSeconds(60)))
+          val waits=limited.headers.collect { case ("Retry-After",value) => value }
+          assert(waits.size==1 && waits.head.matches("[1-9][0-9]*") && waits.head.toLong>=earliest && waits.head.toLong<=latest,"the 429 carries one Retry-After: the rest of the window")
+          exactly(limited,429,failureBody("rate-limited"),jsonHeaders(failureBody("rate-limited"),"Retry-After"->waits.head),"the dispatcher's 429")
+          List(database,failed,indexing).foreach((reply,_) => exactly(reply,503,unavailable,jsonHeaders(unavailable,"Retry-After"->"5"),"a 503 outside the dispatcher"))
+          assertEquals(lines(database._2,"account request").map(line => (line.level,line.text)),Vector(Log.Level.Warn -> "account request refused: database unavailable"))
+          List(failed,indexing).foreach((_,seen) => assertEquals(lines(seen,"account request").map(line => (line.level,line.text)),Vector(Log.Level.Error -> "account request failed")))
+        }
+      } yield ()
+    }.unsafeRunSync()
+  }
+
+  test("the account security line: its text, once per event, written after the transaction that caused it committed") {
+    fixture(Settings(accounts=true,approval=true,secure=false)).use { f => for {
+      name <- IO(username())
+      admin <- f.login("a","synthetic")
+      applied <- f.observed(f.signup(name))
+      approved <- f.observed(f.post(s"/admin/users/$name/approve",Some(admin.cookie),Some("a"),"{}"))
+      chosen <- f.observed(f.post("/indexing",Some(admin.cookie),Some("a"),"""{"choice":"enabled"}"""))
+      read <- f.observed(f.get("/profile",Some(admin.cookie)))
+      _ <- IO {
+        exactly(applied._1,202,"""{"status":"pending"}""",jsonHeaders("""{"status":"pending"}"""),"a pending sign-up")
+        exactly(approved._1,200,"""{"ok":true}""",jsonHeaders("""{"ok":true}"""),"an approval")
+        assertEquals(chosen._1.status,200)
+        List(
+          (applied._2,s"account security event=account.signup target=$name outcome=pending clientAddress=127.0.0.1","sign-up"),
+          (approved._2,s"account security event=account.approved actor=a target=$name clientAddress=127.0.0.1","approval"),
+          (chosen._2,"account security event=account.indexing.choice-changed actor=a target=a outcome=enabled clientAddress=127.0.0.1","indexing choice")
+        ).foreach { (seen,text,what) =>
+          val logged=lines(seen,"account security")
+          assertEquals(logged.map(line => (line.level,line.text,line.names)),Vector((Log.Level.Info,text,List("fields"))),what)
+          committedBefore(seen,seen.indexOf(logged.head),what)
+        }
+        assert(lines(read._2,"account security").isEmpty,"a read logs no security event")
+      }
+    } yield () }.unsafeRunSync()
+  }
+
+  test("the boundary's refusals on the dispatched routes: statuses and literal bodies, neither a cookie nor Retry-After") {
+    fixture(Settings(accounts=true,approval=false,secure=false)).use { f => f.login("a","synthetic").flatMap { a =>
+      val cookie=a.cookie
+      val browser=f.browser(Some(cookie))
+      def without(name: String): List[(String,String)]=browser.filterNot(_._1==name)
+      val actor="X-Account-Actor"->AccountJson.actor("a")
+      val email="""{"email":"a@example.test"}"""
+      def read(path: String,headers: List[(String,String)]): IO[Reply]=f.send(Method.GET,root+path,"",headers)
+      def change(headers: List[(String,String)],body: String=email): IO[Reply]=f.send(Method.POST,root+"/profile/email",body,headers)
+      List(
+        ("a query",read("/profile?x=1",browser),400,"invalid"),
+        ("two Host headers",read("/profile",browser:+("Host"->f.authority)),403,"forbidden"),
+        ("two Origin headers",read("/profile",browser:+("Origin"->f.config.allowedOrigin)),403,"forbidden"),
+        ("two Cookie headers",read("/profile",browser:+("Cookie"->cookie)),403,"forbidden"),
+        ("a duplicate session cookie",read("/profile",without("Cookie"):+("Cookie"->s"$cookie; $cookie")),403,"forbidden"),
+        ("a bearer beside the cookie",read("/profile",browser:+("Authorization"->"Bearer synthetic")),403,"forbidden"),
+        ("a bearer alone",read("/profile",without("Cookie"):+("Authorization"->"Bearer synthetic")),403,"forbidden"),
+        ("an indexing read with a bearer",read("/indexing",without("Cookie"):+("Authorization"->"Bearer synthetic")),403,"forbidden"),
+        ("a sign-in with a bearer",f.send(Method.POST,root+"/login","""{"login":"a","password":"synthetic"}""",List("Host"->f.authority,"Origin"->f.config.allowedOrigin,"Content-Type"->"application/json","Authorization"->"Bearer synthetic")),403,"forbidden"),
+        ("another port",read("/profile",without("Host"):+("Host"->"127.0.0.1:1")),403,"forbidden"),
+        ("a Host with user information",read("/profile",without("Host"):+("Host"->s"user@${f.authority}")),403,"forbidden"),
+        ("a write without Origin",change(without("Origin"):+actor),403,"forbidden"),
+        ("a write from another origin",change(without("Origin"):+("Origin"->"http://127.0.0.1:1"):+actor),403,"forbidden"),
+        ("a write without Content-Type",change(without("Content-Type"):+actor),400,"invalid"),
+        ("a write of another Content-Type",change(without("Content-Type"):+("Content-Type"->"text/plain"):+actor),400,"invalid"),
+        ("a write with two Content-Type headers",change(browser:+("Content-Type"->"application/json"):+actor),400,"invalid"),
+        ("a write beyond the account body bound",change(browser:+actor," "*(AccountJson.maxBodyBytes+1)),413,"too-large"),
+        ("a write that is not JSON",change(browser:+actor,"{not json}"),400,"invalid"),
+        ("a write without X-Account-Actor",change(browser),400,"invalid"),
+        ("a write naming another actor",change(browser:+("X-Account-Actor"->AccountJson.actor("b"))),409,"conflict"),
+        ("a read without a session",read("/profile",without("Cookie")),401,"unauthorized")
+      ).traverse((what,reply,status,code) => reply.map(r => (what,r,status,code))).map { refusals =>
+        refusals.foreach((what,reply,status,code) => exactly(reply,status,failureBody(code),jsonHeaders(failureBody(code)),what))
+      }
+    } }.unsafeRunSync()
+  }
+
+  test("cookie selection: a duplicate session cookie is refused on the account routes only, elsewhere the first is taken") {
+    fixture(Settings(accounts=true,approval=false,secure=false)).use { f => for {
+      a <- f.login("a","synthetic")
+      valid=a.cookie
+      stale="chronicle_session="+Secrets.generate()
+      others=f.browser(None)
+      duplicate <- f.send(Method.GET,root+"/profile","",others:+("Cookie"->s"$valid; $stale"))
+      unrelated <- f.send(Method.GET,root+"/profile","",others:+("Cookie"->s"unrelated=1; $valid"))
+      empty <- f.send(Method.GET,root+"/profile","",others:+("Cookie"->"chronicle_session="))
+      refreshFirst <- f.send(Method.POST,"/api/session/refresh","",others:+("Cookie"->s"$valid; $stale"))
+      refreshSecond <- f.send(Method.POST,"/api/session/refresh","",others:+("Cookie"->s"$stale; $valid"))
+      refreshHeaders <- f.send(Method.POST,"/api/session/refresh","",others:+("Cookie"->valid):+("Cookie"->stale))
+      _ <- IO {
+        exactly(duplicate,403,failureBody("forbidden"),jsonHeaders(failureBody("forbidden")),"a duplicate session cookie on an account route")
+        exactly(unrelated,200,unrelated.body,jsonHeaders(unrelated.body),"an unrelated cookie beside the session's")
+        exactly(empty,401,failureBody("unauthorized"),jsonHeaders(failureBody("unauthorized")),"an empty session cookie")
+        List(refreshFirst,refreshHeaders).foreach { reply =>
+          assertEquals(reply.status,200)
+          assert(reply.setCookies==Vector(setCookie(a.secret,false)),"the first session cookie is renewed")
+        }
+        assertEquals(refreshSecond.status,401)
+        assert(refreshSecond.setCookies.isEmpty,"a refused refresh sets no cookie")
+      }
+    } yield () }.unsafeRunSync()
+  }
+
+  test("the body rule per dispatched route: indexing reads refuse a body, other reads ignore it, writes need their JSON object") {
+    fixture(Settings(accounts=true,approval=false,secure=false)).use { f => for {
+      a <- f.login("a","synthetic")
+      browser=f.browser(Some(a.cookie))
+      indexingBody <- f.send(Method.GET,root+"/indexing","{}",browser)
+      indexingEmpty <- f.get("/indexing",Some(a.cookie))
+      profileBody <- f.send(Method.GET,root+"/profile","{}",browser)
+      policyBody <- f.send(Method.GET,root+"/policy","not json",f.browser(None))
+      usersBody <- f.send(Method.GET,root+"/admin/users","{}",browser)
+      loginEmpty <- f.post("/login",None,None,"")
+      emailArray <- f.post("/profile/email",Some(a.cookie),Some("a"),"[]")
+      approveFields <- f.post("/admin/users/nobody1/approve",Some(a.cookie),Some("a"),"""{"extra":true}""")
+      choiceExtra <- f.post("/indexing",Some(a.cookie),Some("a"),"""{"choice":"enabled","extra":true}""")
+      _ <- IO {
+        exactly(indexingBody,400,failureBody("invalid"),jsonHeaders(failureBody("invalid")),"an indexing read with a body")
+        List(indexingEmpty,profileBody,policyBody,usersBody).foreach(reply => exactly(reply,200,reply.body,jsonHeaders(reply.body),"a read"))
+        List(loginEmpty,emailArray,approveFields,choiceExtra).foreach(reply => exactly(reply,400,failureBody("invalid"),jsonHeaders(failureBody("invalid")),"a write's body"))
+      }
+    } yield () }.unsafeRunSync()
+  }
+
+  test("transactions and statements per dispatched request, counted after the response was read") {
+    fixture(Settings(accounts=true,approval=false,secure=false)).use { f => for {
+      name <- IO(username())
+      declared <- f.observed(f.login("a","synthetic"))
+      signedUp <- f.observed(f.signup(name))
+      imperative <- f.observed(f.login(name,imperativePassword))
+      cookie=imperative._1.cookie
+      admin=declared._1.cookie
+      policy <- f.observed(f.get("/policy",None))
+      policyCookie <- f.observed(f.get("/policy",Some(cookie)))
+      profile <- f.observed(f.get("/profile",Some(cookie)))
+      email <- f.observed(f.post("/profile/email",Some(cookie),Some(name),s"""{"email":"$name@example.test"}"""))
+      users <- f.observed(f.get("/admin/users",Some(admin)))
+      indexing <- f.observed(f.get("/indexing",Some(cookie)))
+      choice <- f.observed(f.post("/indexing",Some(cookie),Some(name),"""{"choice":"enabled"}"""))
+      wrong <- f.observed(f.login(name,"wrong "+imperativePassword))
+      _ <- IO {
+        val all=List(declared,signedUp,imperative,policy,policyCookie,profile,email,users,indexing,choice)
+        all.foreach((reply,_) => assertEquals(reply.status,200))
+        assertEquals(wrong._1.status,401)
+        // declared sign-in, sign-up, imperative sign-in, policy without and with a session, profile, e-mail change, user list,
+        // indexing read and choice, a wrong password
+        assertEquals((all:+wrong).map((_,seen) => work(seen)),List((1,3),(1,11),(1,3),(0,0),(1,1),(2,4),(2,5),(2,7),(2,7),(2,11),(1,3)))
+      }
+    } yield () }.unsafeRunSync()
+  }
+}
