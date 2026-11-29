@@ -1,6 +1,6 @@
 # Account HTTP code: one shared implementation for Haystack, Manure and Chronicle
 
-Status: stages 1 to 3 on `main`; stage 4 shrunk by the owner (Q235) and done on its branch, not reviewed; stage 5 and three fixes follow. This file records the work for a reader
+Status: stages 1 to 3 on `main`; stage 4, shrunk by the owner (Q235), landed on `main` on 28 November 2026 as `37e9bd0e`, after a review of seven findings; stage 5 and the three fixes follow. This file records the work for a reader
 who has not seen the plan it condenses (`account-glue-dedup.md`, a survey kept outside the repository).
 
 ## What the work is and why
