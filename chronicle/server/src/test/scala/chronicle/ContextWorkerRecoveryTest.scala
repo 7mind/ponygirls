@@ -54,7 +54,8 @@ class ForwardingArchive(delegate: SessionArchive) extends SessionArchive {
   * (ContractStore.failing): a claim and a failure record the store refuses, a reservation and a rejection that took effect
   * and are reported failed, a reservation refused for a lock wait. The cases of a transient class (the job held with
   * back-off, its attempt not charged) stay in the PostgreSQL-only suites until the in-memory archive records holds (slice
-  * F3b): TransientPublicationTest, ProviderHoldTest, AnnotationContinuationTest. */
+  * F3b): TransientPublicationTest, AnnotationContinuationTest; the provider back-off's are ProviderHoldContract's, on both
+  * stores. */
 abstract class ContextWorkerRecoveryContract(adapter: StoreAdapter) extends munit.FunSuite {
   def withFixture(run: ContractStore => Unit): Unit = adapter.store(Fixtures.config())(run)
   protected def request(values: List[(String,String)]): IngestRequest = {

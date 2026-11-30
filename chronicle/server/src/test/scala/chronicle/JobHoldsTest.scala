@@ -11,7 +11,7 @@ import scala.concurrent.duration.*
   * Time is the store's: a case reads the store's clock and moves it forward (ContractStore.now, advance). Every case has one
   * claimer whose claims come one after another, so a claim that answers None says that no job of the owner is claimable (a
   * claim beside another claim may miss a claimable job: docs/drafts/20261130-1630-annotation-pool-p4-intermittent.md). The
-  * parking of a claim that its owner's indexing no longer admits is PostgreSQL-only (ProviderHoldTest, OwnerIndexingJobsTest):
+  * parking of a claim that its owner's indexing no longer admits is PostgreSQL-only (ProviderHoldPostgresTest, OwnerIndexingJobsTest):
   * the in-memory archive has no owner's indexing choice. */
 abstract class JobHoldsContract(adapter: StoreAdapter) extends munit.FunSuite {
   private val lease=300
