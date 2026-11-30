@@ -16,6 +16,8 @@ if [[ -d shared/clickhouse-runtime/target/test-reports ]]; then
   mv shared/clickhouse-runtime/target/test-reports "$report/previous-test-reports"
 fi
 echo "ClickHouse runtime test report: $report"
+# The fixture's interlock first: the native server's process group is signalled only while its leader is unreaped.
+python3 nix/tests/with-owned-clickhouse-test.py nix/tests/with-owned-clickhouse.py
 status=0
 python3 nix/tests/with-owned-clickhouse.py "${owner[@]}" bash scripts/backend-sbt.sh 'clickhouseRuntime/testFull' 2>&1 | tee "$report/run.log" || status=$?
 python3 scripts/junit-gate.py --counts "$report/counts.json" shared/clickhouse-runtime/target/test-reports || status=1

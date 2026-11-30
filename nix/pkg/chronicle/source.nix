@@ -104,7 +104,8 @@ in {
   sharedJvmTests = backendSource "shared-jvm-tests-source" (common ++ shared ++ sharedModuleTests ++ [ "scripts/junit-gate.py" ]);
   # The runner and the fixture it starts: a ClickHouse server the run owns.
   clickhouseRuntimeJvmTests = backendSource "clickhouse-runtime-jvm-tests-source" (common ++ shared ++ clickhouseRuntimeTests ++ [
-    "shared/clickhouse-runtime/scripts/test-clickhouse.sh" "nix/tests/with-owned-clickhouse.py" "scripts/junit-gate.py" ]);
+    "shared/clickhouse-runtime/scripts/test-clickhouse.sh" "nix/tests/with-owned-clickhouse.py" "nix/tests/with-owned-clickhouse-test.py"
+    "scripts/junit-gate.py" ]);
   # The account browser test loads playwright-core from the Chronicle dashboard's locked dependencies.
   accountWebBrowserTests = backendSource "account-web-browser-tests-source" [ "shared/account-web" "shared/ui-web"
     "chronicle/web/package.json" "chronicle/web/package-lock.json" ];

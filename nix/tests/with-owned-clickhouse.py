@@ -216,7 +216,10 @@ class Server:
 
 
 class NativeServer(Server):
-    """A process of the binary this wrapper started, in a session of its own; nothing else is ever signalled."""
+    """A process of the binary this wrapper started, in a session of its own; nothing else is ever signalled.
+    The server's pid, and with it the id of its process group, is this wrapper's exactly while the child is unreaped:
+    an unreaped child keeps its pid whatever its state. Once it was reaped the number can belong to any process, so
+    the group is signalled, and the pid named at all, only before that."""
     def __init__(self,root,binary):
         super().__init__(root)
         self.binary=binary
@@ -233,17 +236,21 @@ class NativeServer(Server):
         arguments+=[f'--{name}={port}' for name,port in zip(NATIVE_OTHER_PORTS,self.others)]
         self.process=subprocess.Popen(arguments,cwd=self.data,stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,start_new_session=True)
 
+    def unreaped(self):
+        """Popen sets returncode when it reaps the child, and nothing else here reaps it (reap_orphans leaves it out)."""
+        return self.process is not None and self.process.returncode is None
+
     def running(self): return self.process is not None and self.process.poll() is None
 
-    def processes(self): return set() if self.process is None else {self.process.pid}
+    def processes(self): return {self.process.pid} if self.unreaped() else set()
 
     def kill(self):
         # The session is the server's own: SIGKILL reaches the server and whatever it forked, and nothing else.
-        with contextlib.suppress(ProcessLookupError): os.killpg(self.process.pid,signal.SIGKILL)
-        self.process.wait()
+        if self.unreaped():
+            with contextlib.suppress(ProcessLookupError): os.killpg(self.process.pid,signal.SIGKILL)
+            self.process.wait()
 
-    def remove(self):
-        if self.process is not None: self.kill()
+    def remove(self): self.kill()
 
     def diagnostics(self):
         log=self.root/'server.err.log'
