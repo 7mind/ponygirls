@@ -105,8 +105,7 @@ abstract class ProviderCoolDownContract(adapter: StoreAdapter,orders: List[Claim
       }
     }
   }
-  /** The oversized case, the lane's side; then `rejected` reads how the store kept the cut-off answer of the job. */
-  protected def oversized(l: ProviderCase[ContractStore])(rejected: UUID => Unit): Unit = {
+  test("Cool-down: an oversized streaming 2xx cut off before its end is no completed answer: the lane's level stays, and the next provider failure takes the incremented pause") { lanes(ClaimOrderSetting.SourceId) { l =>
     val id=l.archive.ingest("a",Fixtures.snapshot()).jobId
     // Chat: 429; then, in the next attempt, a 200 whose streamed body exceeds the response bound (the client stops
     // reading at maxResponseBytes + 1, before the body ends: a response-byte-bound rejection, asked again), then 429.
@@ -122,17 +121,11 @@ abstract class ProviderCoolDownContract(adapter: StoreAdapter,orders: List[Claim
     assertEquals(lane.pause.current,(2,Some(annotation)))
     assertEquals(l.log.lines.filter(_.startsWith("indexing lane")),List(
       "indexing lane paused lane=0 upstream=Annotation level=1 pauseSeconds=1","indexing lane paused lane=0 upstream=Annotation level=2 pauseSeconds=2"))
-    rejected(id)
-  }
-  test("Cool-down: an oversized streaming 2xx cut off before its end is no completed answer and is rejected for its size: the lane's level stays, and the next provider failure takes the incremented pause") {
-    lanes(ClaimOrderSetting.SourceId) { l =>
-      oversized(l) { id =>
-        assertEquals(l.store.evidence(id),WorkerEvidence(0,3,1),"three reservations of the window and one rejected answer; both attempts refunded")
-        val line=l.lines("annotation attempt failed"); assertEquals(line.size,1)
-        assert(line.head.matches(s"annotation attempt failed jobId=$id .* attempt=2 rejected=1 .* code=model-output reason=${ModelRejectionReason.ResponseByteBound.value} .*"),line.head)
-      }
-    }
-  }
+    assertEquals(l.store.ledger(id,0).map(_.reason),List(None,Some(ModelRejectionReason.ResponseByteBound.value),None),"the cut-off answer was rejected as response-byte-bound")
+    assertEquals(l.store.evidence(id),WorkerEvidence(0,3,1),"three reservations of the window and one rejected answer; both attempts refunded")
+    val line=l.lines("annotation attempt failed"); assertEquals(line.size,1)
+    assert(line.head.matches(s"annotation attempt failed jobId=$id .* attempt=2 rejected=1 .* code=model-output reason=${ModelRejectionReason.ResponseByteBound.value} .*"),line.head)
+  }}
   test("Cool-down: off, a lane never pauses after a provider failure") { lanes(ClaimOrderSetting.SourceId,backoff=false) { l =>
     l.archive.ingest("a",Fixtures.snapshot()); l.stub.chat=_ => 429
     val w=workerWith(l.archive,l.config,l.client,l.log.logger,ModelAdmission.make(l.config.indexing).unsafeRunSync(),coolDown)
@@ -199,14 +192,4 @@ abstract class ProviderCoolDownContract(adapter: StoreAdapter,orders: List[Claim
   }
 }
 final class ProviderCoolDownDummyTest extends ProviderCoolDownContract(MemoryAdapter,memoryOrders)
-final class ProviderCoolDownPostgresTest extends ProviderCoolDownContract(PostgresAdapter,postgresOrders) {
-  // PostgreSQL-only: which reservation's row carries the rejection and its reason (ch_annotation_attempts) is read by SQL; the adapters give the counts.
-  test("Cool-down: an oversized streaming 2xx cut off before its end is no completed answer: the lane's level stays, and the next provider failure takes the incremented pause") {
-    postgresOnly(ClaimOrderSetting.SourceId,continuations=false,backoff=true) { l =>
-      oversized(l) { id =>
-        assertEquals(l.store.db.transaction(c => Sql.rows(c,"SELECT rejection_reason FROM ch_annotation_attempts WHERE job_id=? ORDER BY attempt",id)(r => Option(r.getString(1)))),
-          List(None,Some(ModelRejectionReason.ResponseByteBound.value),None),"the cut-off answer was rejected as response-byte-bound")
-      }
-    }
-  }
-}
+final class ProviderCoolDownPostgresTest extends ProviderCoolDownContract(PostgresAdapter,postgresOrders)
