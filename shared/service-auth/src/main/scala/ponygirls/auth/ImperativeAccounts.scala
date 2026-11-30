@@ -188,7 +188,7 @@ final class ImperativeAccounts private[auth] (repository: ImperativeUserReposito
       repository.user(name).filter(_.status != AccountStatus.Disabled) match {
         case None => unknown
         case Some(row) if LockSchedule.Password.retryAfter(row.passwordFailures, at).nonEmpty =>
-          totp.fold[AccountOutcome[SignedIn]](unknown)(code => lockedLogin(active, row, password, code, previous, at).getOrElse(unknown))
+          totp.fold[AccountOutcome[SignedIn]](unknown)(code => lockedLogin(active, row, password, code, previous, at))
         case Some(row) => passwordProof(row, password, Unauthorized, at) match {
           case Left(rejected) => rejected
           case Right(proven) if proven.status == AccountStatus.Pending => refuse(PendingApproval)
@@ -205,27 +205,34 @@ final class ImperativeAccounts private[auth] (repository: ImperativeUserReposito
     }
   }
 
-  /** A sign-in with a code while the row's password lock holds, one derivation against the row's hash. `None` when
-    * neither factor may be judged (the code counter is locked or the secret cannot be opened): the caller answers as
-    * for an unknown account. Every refusal here is `Unauthorized`, the unknown account's answer too.
+  /** A sign-in with a code while the row's password lock holds: exactly one derivation and exactly one write of the
+    * row, whatever the factors, the code counter or the vault, so that neither shows in the attempt's cost. Neither
+    * factor is judged while the code counter is locked or the secret cannot be opened (the dummy hash, the row written
+    * unchanged). Every refusal is `Unauthorized`, the unknown account's answer too.
     */
   private def lockedLogin(active: ImperativeSettings, row: StoredImperativeUser, password: String, code: String,
-    previous: Option[String], at: Instant): Option[AccountOutcome[SignedIn]] =
-    if (LockSchedule.Totp.retryAfter(row.totpFailures, at).nonEmpty) None
-    else opened(active, row).map { secret =>
-      val rightPassword = verifyPassword(password, row.passwordHash)
-      // Exactly one right factor counts once on the code counter (5 failures, then 15 minutes doubling): neither the
-      // authenticator nor the password alone buys uncounted guesses at the other. Both wrong count nothing, so a
-      // stranger cannot lock the code counter and with it this way in.
-      (rightPassword, verifyCode(secret, code, at, row.totpLastStep)) match {
-        case (true, Some(step)) =>
-          val cleared = store(row.copy(passwordFailures = FailureCounter.Clear, totpLastStep = step), at)
-          if (cleared.status == AccountStatus.Pending) refuse(PendingApproval) else Completed(establish(cleared, previous))
-        case (false, None) => refuse(Unauthorized)
-        case _ =>
-          val counted = store(row.withCounter(FailurePath.Totp, LockSchedule.Totp.failed(row.totpFailures, at)), at)
-          Rejected(Unauthorized, lockStarted(counted, FailurePath.Totp, at))
-      }
+    previous: Option[String], at: Instant): AccountOutcome[SignedIn] =
+    (if (LockSchedule.Totp.retryAfter(row.totpFailures, at).nonEmpty) None else opened(active, row)) match {
+      case None =>
+        verifyPassword(password, Password.dummyHash)
+        store(row, at)
+        refuse(Unauthorized)
+      case Some(secret) =>
+        val rightPassword = verifyPassword(password, row.passwordHash)
+        // Exactly one right factor counts once on the code counter (5 failures, then 15 minutes doubling): neither the
+        // authenticator nor the password alone buys uncounted guesses at the other. Both wrong count nothing, so a
+        // stranger cannot lock the code counter and with it this way in.
+        (rightPassword, verifyCode(secret, code, at, row.totpLastStep)) match {
+          case (true, Some(step)) =>
+            val cleared = store(row.copy(passwordFailures = FailureCounter.Clear, totpLastStep = step), at)
+            if (cleared.status == AccountStatus.Pending) refuse(PendingApproval) else Completed(establish(cleared, previous))
+          case (false, None) =>
+            store(row, at)
+            refuse(Unauthorized)
+          case _ =>
+            val counted = store(row.withCounter(FailurePath.Totp, LockSchedule.Totp.failed(row.totpFailures, at)), at)
+            Rejected(Unauthorized, lockStarted(counted, FailurePath.Totp, at))
+        }
     }
 
   /** Username, current TOTP code and a new password. Its failures count on the recovery counter only. */

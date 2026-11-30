@@ -286,14 +286,14 @@ abstract class ImperativeAccountContract extends munit.FunSuite {
       assertEquals(first.toOption, Some(rejected(Unauthorized)))
       (2 to 9).foreach(_ => assertEquals(world.login("alice", wrongPassword, None), rejected(Unauthorized)))
       assertEquals(world.login("alice", wrongPassword, None), Rejected(Unauthorized, Some(FailurePath.Password)))
-      assertEquals(world.login("alice", password, None), rejected(Unauthorized))
-      assertEquals(world.login("alice", wrongPassword, None), rejected(Unauthorized))
+      assertOutcome(world.login("alice", password, None), rejected(Unauthorized), "the right password during the lock")
+      assertOutcome(world.login("alice", wrongPassword, None), rejected(Unauthorized), "a wrong password during the lock")
       assertEquals(counters(world.row("alice")), (10, 0, 0))
       assertEquals(completed(world(_.listUsers(world.root))).flatMap(_.imperative).map(_.locked), Vector(true))
       world.clock.advance(Duration.ofMinutes(1))
       assertEquals(world.login("alice", wrongPassword, None), Rejected(Unauthorized, Some(FailurePath.Password)))
       world.clock.advance(Duration.ofSeconds(119))
-      assertEquals(world.login("alice", password, None), rejected(Unauthorized))
+      assertOutcome(world.login("alice", password, None), rejected(Unauthorized), "a second before the longer lock ends")
       assertEquals(counters(world.row("alice")), (11, 0, 0))
       world.clock.advance(Duration.ofSeconds(1))
       assert(world.live(completed(world.login("alice", password, None))))
@@ -333,7 +333,7 @@ abstract class ImperativeAccountContract extends munit.FunSuite {
       world.tick()
       (1 to 4).foreach(_ => assertEquals(world.recover("bob", world.code(otherSecretText), newPassword), rejected(Unauthorized)))
       assertEquals(world.recover("bob", world.code(otherSecretText), newPassword), Rejected(Unauthorized, Some(FailurePath.Recovery)))
-      assertEquals(world.recover("bob", world.code(secretText), newPassword), rejected(Unauthorized))
+      assertOutcome(world.recover("bob", world.code(secretText), newPassword), rejected(Unauthorized), "the right code during the recovery lock")
       assertEquals(counters(world.row("bob")), (0, 0, 5))
       assert(world.live(completed(world.login("bob", password, Some(world.code(secretText))))))
       (1 to 4).foreach(_ => assertEquals(world.login("bob", password, Some(world.code(otherSecretText))), rejected(Unauthorized)))
@@ -617,10 +617,19 @@ abstract class ImperativeAccountContract extends munit.FunSuite {
     }
   }
 
+  /** An outcome as a failure text may show it: never a completed operation's value (a user with its hash, a session). */
+  private def shown(outcome: AccountOutcome[Any]): String = outcome match {
+    case Completed(_) => "Completed(<value>)"
+    case Rejected(reason, locked) => s"Rejected($reason, $locked)"
+  }
+  private def assertOutcome(obtained: AccountOutcome[Any], expected: AccountOutcome[Any], clue: String): Unit =
+    assert(obtained == expected, s"$clue: ${shown(obtained)}, expected ${shown(expected)}")
+  private def assertOutcomes(obtained: Vector[AccountOutcome[Any]], expected: Vector[AccountOutcome[Any]], clue: String): Unit =
+    assert(obtained == expected, obtained.map(shown).mkString(s"$clue: ", ", ", ""))
   /** Ten wrong passwords: the password lock holds for a minute from now. */
   private def lockPassword(world: World, name: String): Unit = {
-    (1 until LockSchedule.Password.threshold).foreach(_ => assertEquals(world.login(name, wrongPassword, None), rejected(Unauthorized), name))
-    assertEquals(world.login(name, wrongPassword, None), Rejected(Unauthorized, Some(FailurePath.Password)), name)
+    (1 until LockSchedule.Password.threshold).foreach(_ => assertOutcome(world.login(name, wrongPassword, None), rejected(Unauthorized), name))
+    assertOutcome(world.login(name, wrongPassword, None), Rejected(Unauthorized, Some(FailurePath.Password)), name)
   }
   /** What a sign-in may write: the three counters and the last accepted step. */
   private def written(row: StoredImperativeUser): (FailureCounter, FailureCounter, FailureCounter, Long) =
@@ -633,11 +642,11 @@ abstract class ImperativeAccountContract extends munit.FunSuite {
       lockPassword(world, "alice")
       val before = world.row("alice")
       (1 to LockSchedule.Totp.threshold + 2).foreach { attempt =>
-        assertEquals(world.login("alice", wrongPassword, Some(world.code(otherSecretText))), rejected(Unauthorized), attempt.toString)
+        assertOutcome(world.login("alice", wrongPassword, Some(world.code(otherSecretText))), rejected(Unauthorized), attempt.toString)
       }
       assertEquals(written(world.row("alice")), written(before))
       val code = world.code(secretText)
-      assertEquals(world.login("alice", wrongPassword, Some(code)), rejected(Unauthorized))
+      assertOutcome(world.login("alice", wrongPassword, Some(code)), rejected(Unauthorized), "a wrong password with a valid code")
       assertEquals(written(world.row("alice")), written(before).copy(_2 = FailureCounter(1, Some(world.now))))
       assert(world.live(completed(world.login("alice", password, Some(code)))))
       assertEquals(written(world.row("alice")), (FailureCounter.Clear, FailureCounter(1, Some(world.now)), FailureCounter.Clear, world.step))
@@ -646,8 +655,8 @@ abstract class ImperativeAccountContract extends munit.FunSuite {
       lockPassword(world, "carol")
       val viaLock = Vector.fill(LockSchedule.Totp.threshold)(world.login("carol", wrongPassword, Some(world.code(secretText))))
       val viaCode = Vector.fill(LockSchedule.Totp.threshold)(world.login("bob", password, Some(world.code(otherSecretText))))
-      assertEquals(viaLock, Vector.fill(LockSchedule.Totp.threshold - 1)(rejected(Unauthorized)) :+ Rejected(Unauthorized, Some(FailurePath.Totp)))
-      assertEquals(viaCode, viaLock)
+      assertOutcomes(viaLock, Vector.fill(LockSchedule.Totp.threshold - 1)(rejected(Unauthorized)) :+ Rejected(Unauthorized, Some(FailurePath.Totp)), "during the lock")
+      assertOutcomes(viaCode, viaLock, "unlocked, against the locked")
       assertEquals(world.row("carol").totpFailures, world.row("bob").totpFailures)
       assertEquals(world.row("carol").totpLastStep, world.row("bob").totpLastStep)
     }
@@ -659,7 +668,7 @@ abstract class ImperativeAccountContract extends munit.FunSuite {
       world.member("alice", true)
       world.member("dave", false)
       world.configure(_.copy(requireApproval = true))
-      assertEquals(world.signup("erin", true), Completed(SignupResult.Pending))
+      assertOutcome(world.signup("erin", true), Completed(SignupResult.Pending), "the application")
       world.tick()
       Vector("alice", "dave", "erin").foreach(name => lockPassword(world, name))
       val code = world.code(secretText)
@@ -667,13 +676,13 @@ abstract class ImperativeAccountContract extends munit.FunSuite {
       assert(world.live(alice))
       assertEquals(written(world.row("alice")), (FailureCounter.Clear, FailureCounter.Clear, FailureCounter.Clear, world.step))
       // The spent step is refused as a wrong code is, and counted as one.
-      assertEquals(world.login("alice", password, Some(code)), rejected(Unauthorized))
+      assertOutcome(world.login("alice", password, Some(code)), rejected(Unauthorized), "the spent step again")
       assertEquals(world.row("alice").totpFailures, FailureCounter(1, Some(world.now)))
-      assertEquals(world.login("alice", password, Some(world.code(otherSecretText))), rejected(Unauthorized))
+      assertOutcome(world.login("alice", password, Some(world.code(otherSecretText))), rejected(Unauthorized), "a wrong code")
       assertEquals(world.row("alice").totpFailures, FailureCounter(2, Some(world.now)))
       assert(world.live(completed(world.login("dave", password, Some(code)))))
       assertEquals(written(world.row("dave")), (FailureCounter.Clear, FailureCounter.Clear, FailureCounter.Clear, world.step))
-      assertEquals(world.login("erin", password, Some(code)), rejected(PendingApproval))
+      assertOutcome(world.login("erin", password, Some(code)), rejected(PendingApproval), "the pending account with both factors")
       assertEquals(written(world.row("erin")), (FailureCounter.Clear, FailureCounter.Clear, FailureCounter.Clear, world.step))
       assertEquals(world.sessionCount("erin"), 0)
     }
@@ -690,27 +699,27 @@ abstract class ImperativeAccountContract extends munit.FunSuite {
         if (attempt % 2 == 0) world.login("alice", password, Some(world.code(otherSecretText)))
         else world.login("alice", wrongPassword, Some(world.code(secretText)))
       }
-      assertEquals(oneRight, Vector.fill(LockSchedule.Totp.threshold - 1)(rejected(Unauthorized)) :+ Rejected(Unauthorized, Some(FailurePath.Totp)))
+      assertOutcomes(oneRight, Vector.fill(LockSchedule.Totp.threshold - 1)(rejected(Unauthorized)) :+ Rejected(Unauthorized, Some(FailurePath.Totp)), "one right factor")
       val codeLocked = written(world.row("alice"))
       assertEquals(codeLocked._2, FailureCounter(LockSchedule.Totp.threshold, Some(world.now)))
       def refusedUncounted(what: String): Unit = {
         val before = written(world.row("alice"))
-        assertEquals(world.login("alice", password, Some(world.code(secretText))), rejected(Unauthorized), what)
-        assertEquals(world.login("alice", wrongPassword, Some(world.code(secretText))), rejected(Unauthorized), what)
-        assertEquals(world.login("alice", password, Some(world.code(otherSecretText))), rejected(Unauthorized), what)
+        assertOutcome(world.login("alice", password, Some(world.code(secretText))), rejected(Unauthorized), what)
+        assertOutcome(world.login("alice", wrongPassword, Some(world.code(secretText))), rejected(Unauthorized), what)
+        assertOutcome(world.login("alice", password, Some(world.code(otherSecretText))), rejected(Unauthorized), what)
         assertEquals(written(world.row("alice")), before, what)
       }
       refusedUncounted("at once")
       // The password lock is renewed at each of its ends (1, 2, 4 and 8 minutes) until the code lock's 15 minutes are over.
       Vector(1L, 2L, 4L).foreach { minutes =>
         world.clock.advance(Duration.ofMinutes(minutes))
-        assertEquals(world.login("alice", wrongPassword, None), Rejected(Unauthorized, Some(FailurePath.Password)), s"after $minutes min")
+        assertOutcome(world.login("alice", wrongPassword, None), Rejected(Unauthorized, Some(FailurePath.Password)), s"after $minutes min")
         refusedUncounted(s"after $minutes min")
       }
       world.clock.advance(Duration.ofMinutes(8).minusSeconds(1))
       refusedUncounted("a second before both locks end")
       world.clock.advance(Duration.ofSeconds(1))
-      assertEquals(world.login("alice", wrongPassword, None), Rejected(Unauthorized, Some(FailurePath.Password)))
+      assertOutcome(world.login("alice", wrongPassword, None), Rejected(Unauthorized, Some(FailurePath.Password)), "when both locks end")
       assert(world.live(completed(world.login("alice", password, Some(world.code(secretText))))))
       assertEquals(written(world.row("alice")), (FailureCounter.Clear, codeLocked._2, FailureCounter.Clear, world.step))
 
@@ -718,8 +727,8 @@ abstract class ImperativeAccountContract extends munit.FunSuite {
       val sealedBy = world.settings
       world.configure(_.copy(vault = otherVault))
       val before = written(world.row("bob"))
-      assertEquals(world.login("bob", password, Some(world.code(secretText))), rejected(Unauthorized))
-      assertEquals(world.login("bob", wrongPassword, Some(world.code(secretText))), rejected(Unauthorized))
+      assertOutcome(world.login("bob", password, Some(world.code(secretText))), rejected(Unauthorized), "an unopenable secret, the right password")
+      assertOutcome(world.login("bob", wrongPassword, Some(world.code(secretText))), rejected(Unauthorized), "an unopenable secret, a wrong password")
       assertEquals(written(world.row("bob")), before)
       world.settings = sealedBy
       assert(world.live(completed(world.login("bob", password, Some(world.code(secretText))))))

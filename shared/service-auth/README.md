@@ -396,22 +396,25 @@ that a name is taken where sign-up is on, and an unlocked wrong password still
 costs a write of its counter that an unknown name does not.
 
 The lock's answer. While an account's password lock holds (10 failures, then a
-minute doubling to 15 minutes from the last failure), a sign-in for it has
-exactly two kinds of answer: what an unlocked sign-in gives after all its proofs
-(a session; `pending-approval` for a pending account), for the right password
-together with an accepted authenticator code; or the reply of an unknown name,
-equal in status, headers and body (`401 unauthorized`, no `Retry-After`). The
-row is read under its owner's lock, as every sign-in's; one derivation in every
-row:
+minute doubling to 15 minutes from the last failure) and while the store accepts
+the write, a sign-in for it has exactly two kinds of answer: what an unlocked
+sign-in gives after all its proofs (a session; `pending-approval` for a pending
+account), for the right password together with an accepted authenticator code;
+or the reply of an unknown name, equal in status, headers and body (`401
+unauthorized`, no `Retry-After`). The row is read under its owner's lock, as
+every sign-in's. A sign-in without a code makes one derivation (the dummy hash)
+and writes nothing, as for an unknown name; one with a code makes exactly one
+derivation and exactly one write of the account's row, whatever the factors, the
+code counter or the vault, the row written unchanged where nothing is recorded:
 
 | The request | Derivation | Written | Answer |
 |---|---|---|---|
 | no `totp` | dummy hash | nothing | unknown name's |
-| `totp`; the code counter locked, or the secret cannot be opened | dummy hash | nothing | unknown name's |
-| `totp`; right password, accepted code | the account's hash | the password counter cleared and the step, in one write | session, or `pending-approval`; `totpRequired` is not consulted |
+| `totp`; the code counter locked, or the secret cannot be opened | dummy hash | the row, unchanged | unknown name's |
+| `totp`; right password, accepted code | the account's hash | the password counter cleared and the step | session, or `pending-approval`; `totpRequired` is not consulted |
 | `totp`; right password, wrong code | the account's hash | one failure on the sign-in code counter (`account.locked` when it starts that lock) | unknown name's |
 | `totp`; wrong password, valid code | the account's hash | the same one failure; the step is not spent | unknown name's |
-| `totp`; wrong password, wrong code | the account's hash | nothing | unknown name's |
+| `totp`; wrong password, wrong code | the account's hash | the row, unchanged | unknown name's |
 
 Why exactly one right factor counts: otherwise a holder of the authenticator
 alone could guess passwords during the lock at the client's window, uncounted
@@ -420,24 +423,48 @@ more than the code counter allows (5 failures, then 15 minutes doubling to 24
 hours), which is stricter than the password lock. Both wrong count nothing, so a
 stranger cannot lock the code counter and with it this way in. The code
 counter's lock and an unopenable secret are hidden during a password lock, since
-either would tell a guesser that the password was right.
+either would tell a guesser that the password was right; and the write in every
+code-carrying row keeps the attempt's cost from telling whether the password was
+right, or whether the code counter is locked.
+
+A failing write: a count is never dropped to keep an answer equal. When the
+row's write fails, the attempt answers the service's ordinary `unavailable`
+(`503` with `Retry-After`), alike for every code-carrying attempt during the lock
+whatever its factors, and nothing of it remains (no count, no spent step, no
+cleared lock, no session). Under such a fault a locked account differs from an
+unknown name, whose attempt writes nothing, as an unlocked account's wrong
+password already does.
+
+Recorded property of the second factor during a lock: a caller who holds a valid
+code and not the password moves the sign-in code counter (five such attempts
+start the code lock), also on a pending account; and a person's own mistyped
+passwords with valid codes during a lock add to that counter, which a successful
+sign-in does not clear. The owner accepted this (Q249: a wrong password with a
+valid code counts on the code counter).
 
 Recovery while its own lock holds (5 wrong codes, then 15 minutes doubling to 24
 hours) answers as for an unknown name: the dummy code check, `401 unauthorized`,
-no `Retry-After`, nothing written. Unlocked sign-in is unchanged: the tenth
-failure answers as the first, `totp-required`, a wrong code's `unauthorized`, and
-the code counter's `429 rate-limited` with `Retry-After` at the second step (the
-caller has proved the password there). A signed-in caller's password and code
-proofs keep `429 rate-limited` with `Retry-After` during their locks. Configured
+no `Retry-After`, nothing written. Anonymous recovery cannot end its own lock;
+what ends it is time, an administrator's reset (redeeming it clears the
+counters), or the signed-in replacement of the authenticator
+(`ImperativeAccounts.replaceTotp`, `POST /profile/totp`), which clears the code
+and recovery counters. Unlocked sign-in is unchanged: the tenth failure answers
+as the first, `totp-required`, a wrong code's `unauthorized`, and the code
+counter's `429 rate-limited` with `Retry-After` at the second step (the caller
+has proved the password there). A signed-in caller's password and code proofs
+keep `429 rate-limited` with `Retry-After` during their locks. Configured
 accounts have no lock and no second factor at sign-in. The `account.locked` event
 and the administrator's `locked` flag are unchanged.
 
-Limits of the lock's answer: timing is equalised to the one derivation only (with
-a code the locked path also judges the code and, when exactly one factor is
-right, writes the code counter); a person without the authenticator waits out
-the lock or asks an administrator for a reset; during a password lock a locked
-code counter or an unopenable secret is answered as a wrong password; recovery's
-lock is hidden and ends only by time or an administrator's reset.
+Limits of the lock's answer: password correctness changes neither the number of
+derivations nor the number of writes of a locked attempt; what remains is that
+an account's existence and its lock can show in the cost of a write when a code
+is sent (an unknown name writes nothing), as for an unlocked account. A person
+without the authenticator waits out the lock or asks an administrator for a
+reset, and so does every user of a client that cannot send a code: the Haystack
+and Chronicle command-line clients and Chronicle's legacy `POST /api/login`.
+During a password lock a locked code counter or an unopenable secret is answered
+as a wrong password.
 
 Limits, all in memory (`AttemptLimiter`, `CredentialGate`): 10 password sign-in
 attempts per minute per client, with the master switch on or off, of which an
