@@ -312,8 +312,8 @@ abstract class RetrievalContractTest extends BackendSuite {
     val justBelow=EpochSeconds(BigDecimal(integer+"."+"9"*(EpochSeconds.MaxFractionDigits-1)+"8"))
     val least=EpochSeconds(BigDecimal("-"+integer+"."+"9"*EpochSeconds.MaxFractionDigits))
     store.put(base.copy(expiresAt=Some(greatest)))
-    // Zeros at the end of a fraction are no digits of it.
-    store.put(base.copy(id="zeros",expiresAt=Some(EpochSeconds(BigDecimal("4102444801."+"0"*60)))))
+    // Zeros at the end of a fraction are digits as any other: 38 of them are kept, 39 are refused below.
+    store.put(base.copy(id="zeros",expiresAt=Some(EpochSeconds(BigDecimal("4102444801."+"0"*EpochSeconds.MaxFractionDigits)))))
     store.put(base.copy(id="long-gone",expiresAt=Some(least)))
     store.publishAll()
     val hit=store.search(query(RetrievalMode.Semantic).copy(now=justBelow)).hits.head
@@ -325,7 +325,8 @@ abstract class RetrievalContractTest extends BackendSuite {
       assertEquals(store.search(query(mode)).hits.map(_.id).toSet,Set("kept","zeros"),mode)
       assertEquals(store.search(query(mode).copy(now=least)).hits.map(_.id).toSet,Set("kept","zeros"),mode)
     }
-    val beyond=List("1e38","-1e38",integer+"9","1e-39","-1e-39","0."+"0"*EpochSeconds.MaxFractionDigits+"1","1."+"0"*EpochSeconds.MaxFractionDigits+"1","1e1000","1e-1000")
+    val beyond=List("1e38","-1e38",integer+"9","1e-39","-1e-39","0."+"0"*EpochSeconds.MaxFractionDigits+"1","1."+"0"*EpochSeconds.MaxFractionDigits+"1",
+      "4102444801."+"0"*(EpochSeconds.MaxFractionDigits+1),"1e1000","1e-1000","100e2147483647","1e-2147483647","0e2147483647")
       .map(text => EpochSeconds(BigDecimal(text)))
     beyond.zipWithIndex.foreach { (refused,i) =>
       assertEquals(intercept[RetrievalError](store.put(base.copy(id="refused",expiresAt=Some(refused)))).code,"invalid",i)

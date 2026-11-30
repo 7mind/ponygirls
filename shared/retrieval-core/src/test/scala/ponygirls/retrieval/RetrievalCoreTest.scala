@@ -60,13 +60,16 @@ class RetrievalCoreTest extends munit.FunSuite {
     assertEquals(seconds.value.bigDecimal,new java.math.BigDecimal(x))
     assertNotEquals(seconds.value,BigDecimal(1000))
   }
-  test("BA: epoch seconds have at most 38 digits before the decimal point and 38 after it, zeros at the end of the fraction apart") {
+  test("BA: epoch seconds have at most 38 digits before the decimal point and 38 after it, as they are written") {
     assertEquals((EpochSeconds.MaxIntegerDigits,EpochSeconds.MaxFractionDigits),(38,38))
-    def invalid(text: String): Boolean = scala.util.Try(EpochSeconds.check(EpochSeconds(BigDecimal(text)))).failed.toOption.collect { case e: RetrievalError => e.code }.contains("invalid")
-    List("0","0.000","-0.0","1","9"*38,"-"+"9"*38,"9"*38+"."+"9"*38,"-"+"9"*38+"."+"9"*38,"1e37","1e-38","-1e-38","0."+"0"*37+"1","5."+"0"*100,"1.5e37")
-      .foreach(text => assert(!invalid(text),text))
-    List("1e38","-1e38","9"*39,"1e-39","-1e-39","0."+"0"*38+"1","1."+"0"*38+"1","1e2147483647","1e-2147483647")
-      .foreach(text => assert(invalid(text),text))
+    /** Some("invalid") for a refused value, None for one that passes; any other failure is the case's. */
+    def refusal(text: String): Option[String] = try { EpochSeconds.check(EpochSeconds(BigDecimal(text))); None } catch { case e: RetrievalError => Some(e.code) }
+    List("0","0.000","-0.0","1","9"*38,"-"+"9"*38,"9"*38+"."+"9"*38,"-"+"9"*38+"."+"9"*38,"1e37","1.5e37","1e-38","-1e-38","0."+"0"*37+"1","5."+"0"*38,"0e+37","0e-38")
+      .foreach(text => assertEquals(refusal(text),None,text))
+    // Zeros count as they are written, at the end of a fraction and in a zero with an exponent; no exponent leaves the check.
+    List("1e38","-1e38","9"*39,"1e-39","-1e-39","0."+"0"*38+"1","1."+"0"*38+"1","5."+"0"*39,"0e+38","0e-39",
+      "1e2147483647","100e2147483647","1e-2147483647","0e2147483647","0e-2147483647")
+      .foreach(text => assertEquals(refusal(text),Some("invalid"),text))
   }
   test("BA: no clock of the services comes near the bounds of epoch seconds") {
     def digits(seconds: EpochSeconds): (Int,Int) = {
