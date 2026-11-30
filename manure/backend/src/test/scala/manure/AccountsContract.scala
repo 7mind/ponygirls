@@ -199,6 +199,35 @@ abstract class AccountsContract(postgres: Boolean) extends FunSuite:
       _ <- rejected(accounts.browser(fresh.secret),"unavailable")
     yield ()
   }}
+  test("a session or an issued token is judged against the directory presented with it: a changed password file refuses both before any reconciliation, which then ends the session and keeps the token") { run { f =>
+    val accounts = new Accounts(f.metadata,f.auth)
+    val file = f.config.users.find(_.id == f.identity.userId).get.passwordHashFile.get
+    /** What the store answers for the directory as the files now give it, without reconciling it: the session by its
+      * secret, the session by its credential, the token by its secret. */
+    def judged(session: ponygirls.auth.AccountSession,token: String): IO[(Boolean,Boolean,Boolean)] = f.metadata.transaction { tx =>
+      val users = f.auth.accountUsers
+      (tx.accounts.browser(users,session.secret).nonEmpty,
+        tx.accounts.live(users,session.credential.userId,session.credential.tokenId,session.credential.digest),
+        tx.accounts.bearer(users,token).nonEmpty)
+    }
+    for
+      (_,session) <- SignInAdmission.run(accounts.login(_,"owner","fixture-password",None))
+      issued <- accounts.issue(session.secret,"judged",Vector(ponygirls.auth.AccountJson.actor(session.credential.userId)))
+      original <- IO.blocking(Files.readString(file))
+      before <- judged(session,issued.secret)
+      _ <- IO.blocking(Files.writeString(file,Password.hash("replacement-password".toCharArray)+"\n"))
+      changed <- judged(session,issued.secret)
+      token <- accounts.bearer(issued.secret)
+      reconciled <- judged(session,issued.secret)
+      _ <- IO.blocking(Files.writeString(file,original))
+      _ <- IO {
+        assertEquals(before,(true,true,true))
+        assertEquals(changed,(false,false,false))
+        assert(token.nonEmpty)
+        assertEquals(reconciled,(false,false,true))
+      }
+    yield ()
+  }}
   test("publication intent revalidates credentials revoked after the initial finish lookup") { run { f =>
     val accounts = new Accounts(f.metadata,f.auth)
     for
