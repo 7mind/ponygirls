@@ -506,7 +506,7 @@ at a time per database" stays true.
 `with-owned-postgres.py`: a private temporary directory, free loopback ports, `clickhouse server -- --path=…
 --http_port=… --listen_host=127.0.0.1`, wait for `SELECT 1`, export the URL, run the bounded command, kill, remove.
 `chlab.NativeServer` in the experiments directory does exactly this in 40 lines, and all 14 experiments pass against
-the nixpkgs binary run that way, Keeper included `[O]`. The embedded configuration is enough (user `default`, no
+the nixpkgs binary run that way, Keeper included (`results/native/`). The embedded configuration is enough (user `default`, no
 password, loopback only); a `config.d` directory beside it is read. Costs: the package's closure is 1409 MiB, the
 binary 781 MB; the server answers its first statement about 1 s after its start (three ad-hoc starts: 0.8 to 1.0 s).
 **Not verified:** inside the Nix build sandbox (it needs TCP on loopback, where
@@ -518,7 +518,7 @@ the PostgreSQL fixture uses a socket).
 |---|---|---|
 | What it is | `scripts/with-clickhouse-docker.sh COMMAND…`: `docker run` of the image pinned by digest, `-p 127.0.0.1::8123`, limits, wait, export the URL, run, remove. `chlab.Server` is this, in Python | the container as a node of a distage object graph, started and reused by the test JVM |
 | `build.sbt` | nothing | `distage-framework-docker` 1.2.25 in `Test` of each module with a ClickHouse leg (the services already have `distage-core`, `-extension-plugins`, `-framework-api` 1.2.25); for its intended use also `distage-testkit-scalatest` |
-| `deps.lock.json` | nothing | regenerated: it has 642 artifacts and none of docker-java, scalatest or distage-testkit today `[O]` |
+| `deps.lock.json` | nothing | regenerated: it has 642 artifacts and none of docker-java, scalatest, distage-testkit or distage-framework-docker today (read 2026-11-30) |
 | Suites | unchanged: munit, endpoint from the environment | `ContainerDef` is made for distage-testkit specs (scalatest), which inject and memoize the container. From munit it has to be driven by hand (build an injector in a fixture, hold the resource for the suite), which keeps the dependency and loses the reuse; or the suites move to distage-testkit, which rewrites every suite of step 1. Not tried |
 | Nix checks | the same variable from `with-owned-clickhouse.py` | no Docker daemon there: the suites need the environment path anyway, so there are two mechanisms |
 | Behaviour to know | none | a matching running container is reused across test processes by default, and a failed availability check cancels the tests instead of failing them (read in the izumi skill, section 4.3; not tried). The first is hostile to tests that kill the server, the second to the rule that store-backed cases never skip |
@@ -555,12 +555,15 @@ in `JSONCompact`; circe parses them exactly, to be pinned by a test).
 
 **Against: the vendor's Java client.** `com.clickhouse:client-v2:0.11.2` (released 2026-11-14) declares 19 compile
 dependencies, among them Apache HttpClient 5, `zstd-jni` (a JNI library), `lz4-java`, Guava, four commons libraries,
-RoaringBitmap and ASM `[R mvn]`. None of them is in `deps.lock.json` except `lz4-java` `[O]`. The services are built
-as GraalVM native images with `--no-fallback` (`nix/pkg/services/native.nix`); a JNI library and a bytecode library
-are the two kinds of dependency that need reachability metadata or do not work there. That is an inference from the
-dependency list: **no native image was built with either client.** What the vendor client would add (binary formats,
-compression, pooling) matters for bulk loads, not for blocks of a few rows; Chronicle's staged batches may want
-`RowBinary` later, which the HTTP interface also takes.
+RoaringBitmap and ASM `[R mvn]`. `deps.lock.json` (read 2026-11-30) has no ClickHouse artifact, no RoaringBitmap, no
+`zstd-jni` and no `commons-compress`; it does hold HttpClient 5, `lz4-java`, Guava, ASM, `slf4j-api` and three of the
+commons libraries in some version, and I did not check whether those are on the services' classpath or only on the
+build tool's. The services are built as GraalVM native images with `--no-fallback` (`nix/pkg/services/native.nix`).
+A JNI library needs its native part and its metadata in such an image, and a second HTTP stack beside ember is
+weight the images do not carry today. That is an inference from the dependency list: **no native image was built
+with either client.** What the vendor client would add (binary formats, compression, pooling) matters for bulk
+loads, not for blocks of a few rows; Chronicle's staged batches may want `RowBinary` later, which the HTTP interface
+also takes.
 
 ## 9. Open questions for the owner
 
