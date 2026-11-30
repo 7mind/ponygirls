@@ -21,4 +21,10 @@ class TimingDefaultsTest extends munit.FunSuite {
   test("the service is wired with a 2 s worker back-off after a failed job") {
     assertEquals(wired[Worker.FailureBackoff],Worker.FailureBackoff(2.seconds))
   }
+  test("the service is wired with 300 s leases renewed every 30 s and tracked 5 s short, and a failure record's tries of at most 4.5 s, none started with less than 100 ms of the lease left") {
+    assertEquals(wired[Worker.Leases],Worker.Leases(300.seconds,30.seconds,5.seconds,4500.millis,100.millis))
+  }
+  test("the worker starts no try of a failure record that the PostgreSQL runtime would refuse for its deadline") {
+    assert(Worker.Leases.production.minimumTry>=ponygirls.runtime.BlockingJdbcDatabase.minimumTry)
+  }
 }

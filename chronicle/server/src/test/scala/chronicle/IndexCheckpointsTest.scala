@@ -3,13 +3,17 @@ package chronicle
 import chronicle.api.*
 import io.circe.Json
 import java.util.UUID
+import scala.concurrent.duration.*
 
 // Specified behavioral contract: small durable accepted-work store, not a simulated transaction engine.
 abstract class IndexCheckpointsContract(adapter: StoreAdapter) extends munit.FunSuite {
   def withFixture(run: ContractStore => Unit): Unit = adapter.store(Fixtures.config())(run)
   private val value=Json.obj("accepted"->Json.fromString("synthetic"))
   private def key(claim: Claim): CheckpointKey = IndexCheckpoints.key(claim,IndexingStage.Annotation,0,0,"synthetic-policy",Json.fromString("exact input"))
-  private def claim(f: ContractStore): Claim = f.archive.claim(f.archive.knownProfiles,ClaimScope.Owner("a"),300).get
+  private val lease=300
+  private def claim(f: ContractStore): Claim = f.archive.claim(f.archive.knownProfiles,ClaimScope.Owner("a"),lease).get
+  /** The store's time moves past the end of every lease the case's claims took. */
+  private def expire(f: ContractStore): Unit = f.advance((lease+1).seconds)
   // Regression hypothesis: JSONB rewrites numeric lexemes; accepted vector identity must survive storage.
   test("BG/GoodCommunication: accepted finite vectors roundtrip scientific notation negative zero and normal floats") { withFixture { f =>
     f.archive.ingest("a",Fixtures.snapshot()); val current=claim(f)
@@ -44,7 +48,7 @@ abstract class IndexCheckpointsContract(adapter: StoreAdapter) extends munit.Fun
     f.archive.ingest("a",Fixtures.snapshot()); val first=claim(f)
     def part(window: Int,part: Int): CheckpointKey = IndexCheckpoints.key(first,IndexingStage.Embedding,window,part,"synthetic-embedding",Json.fromString(s"slice $window $part"))
     val stored=List(key(first),part(0,0),part(0,1),part(1,0)); stored.foreach(f.archive.checkpoint(first,_,value))
-    f.expire(first); val next=claim(f); assertEquals(next.runId,first.runId)
+    expire(f); val next=claim(f); assertEquals(next.runId,first.runId)
     assertEquals(intercept[DomainError](f.archive.discardCheckpoints(first,IndexingStage.Embedding,0)).code,"stale-claim")
     assertEquals(stored.map(f.archive.checkpoint(next,_)),List.fill(4)(Some(value)),"a stale worker changes nothing")
     assertEquals(f.archive.discardCheckpoints(next,IndexingStage.Embedding,0),2)
@@ -53,7 +57,7 @@ abstract class IndexCheckpointsContract(adapter: StoreAdapter) extends munit.Fun
   }}
   test("BG/GoodCommunication: expired lease is denial, later reclaim reuses accepted work without extending old authority") { withFixture { f =>
     f.archive.ingest("a",Fixtures.snapshot()); val first=claim(f); f.archive.checkpoint(first,key(first),value)
-    f.expire(first)
+    expire(f)
     assertEquals(intercept[DomainError](f.archive.checkpoint(first,key(first))).code,"stale-claim")
     assertEquals(intercept[DomainError](f.archive.checkpoint(first,key(first),value)).code,"stale-claim")
     val next=claim(f); assertEquals(next.runId,first.runId)
