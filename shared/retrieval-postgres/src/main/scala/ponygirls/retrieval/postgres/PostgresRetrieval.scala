@@ -2,13 +2,14 @@ package ponygirls.retrieval.postgres
 
 import ponygirls.auth.{IndexingPolicy,IndexingPreferenceSql,IndexingService}
 import ponygirls.retrieval.*
+import ponygirls.runtime.{JdbcFailure,RuntimeFailure}
+import cats.effect.IO
 import io.circe.Json
 import java.nio.charset.StandardCharsets.UTF_8
 import java.sql.{Connection,PreparedStatement,ResultSet}
 import java.time.{Instant,OffsetDateTime,ZoneOffset}
 import java.time.temporal.ChronoUnit
 import java.util.{Base64,UUID}
-import scala.concurrent.duration.*
 import scala.util.Using
 
 private[postgres] object Jdbc {
@@ -30,7 +31,11 @@ private[postgres] object Jdbc {
   def bytes(value: String): Array[Byte] = { RetrievalChecks(UTF_8.newEncoder().canEncode(value),"invalid","invalid Unicode retrieval value"); value.getBytes(UTF_8) }
 }
 private[postgres] final case class RetrievalPlan(sql: String,args: List[Jdbc.Value])
-final case class WorkClaim(jobId: String,sourceId: String,version: String,epoch: Long,fence: Long,run: String,profile: String,chunks: List[InputChunk],attempt: Int,preferenceEpoch: Long = 0L)
+/** The transactions a [[PostgresRetrieval]] store runs its units of work in: `run` gets the connection of one
+  * transaction, committed when it returns and rolled back when it throws. */
+trait RetrievalTransactions {
+  def transaction[A](run: Connection => A): IO[A]
+}
 
 /** How a store's semantic leg chooses its candidates. */
 enum SemanticScan {
@@ -42,23 +47,13 @@ enum SemanticScan {
   case Exact
 }
 
-object PostgresRetrieval {
-  val MaxFilters = 64
-  /** A failed attempt n is retried no earlier than min(RetryBase*2^(n-1), RetryCap) later; no attempt count is terminal. */
-  val RetryBase: FiniteDuration = 2.seconds
-  val RetryCap: FiniteDuration = 5.minutes
-  private val retryDoublings = Iterator.iterate(RetryBase)(_*2).indexWhere(_>=RetryCap)
-  def retryDelay(attempt: Int): FiniteDuration = {
-    RetrievalChecks(attempt>=1,"invalid","retry attempt must be positive")
-    if(attempt-1>=retryDoublings) RetryCap else RetryBase*(1L<<(attempt-1))
-  }
-}
-
-/** All operations run on the caller's Connection: projection/outbox/publication can
+/** The PostgreSQL index. All operations run on the caller's Connection: projection/outbox/publication can
   * participate atomically in authoritative app mutations. Never opens/commits a tx.
   * Callers must synchronize EVERY visibility/archive/delete mutation using put/remove
   * in that same transaction. Principal authentication/revocation is app-owned; this
   * is not a cache of a previously computed allowed-ID list.
+  * `on(c)` is the same index as the backend-neutral [[RetrievalUnit]], `units(transactions)` as a [[RetrievalStore]];
+  * the limits and the retry back-off are [[RetrievalUnit]]'s.
   */
 final class PostgresRetrieval private[postgres](val namespace: String,val profile: Option[RetrievalProfile],private[postgres] val candidatesPerLeg: Int,private[postgres] val scan: SemanticScan,indexing: Option[(IndexingService,IndexingPolicy)]) {
   import Jdbc.*
@@ -73,7 +68,7 @@ final class PostgresRetrieval private[postgres](val namespace: String,val profil
   def this(namespace: String,profile: Option[RetrievalProfile]) = this(namespace,profile,CandidatePolicy.candidatesPerLeg,CandidatePolicy.exactScanChunks,None)
   def this(namespace: String,profile: Option[RetrievalProfile],service: IndexingService,policy: IndexingPolicy) =
     this(namespace,profile,CandidatePolicy.candidatesPerLeg,CandidatePolicy.exactScanChunks,Some(service->policy))
-  private[postgres] val controlsIndexing: Boolean = indexing.nonEmpty
+  val controlsIndexing: Boolean = indexing.nonEmpty
   RetrievalChecks(candidatesPerLeg>0,"config","candidate window must be positive")
   scan match {
     case SemanticScan.Adaptive(exactScanChunks) => RetrievalChecks(exactScanChunks>=0,"config","exact-scan threshold must not be negative")
@@ -143,7 +138,7 @@ final class PostgresRetrieval private[postgres](val namespace: String,val profil
   }
   def put(c: Connection,source: SourceProjection): Unit = {
     transaction(c)
-    RetrievalChecks(source.id.nonEmpty && source.version.nonEmpty && source.chunks.size<=100000 && source.chunks.map(_.id).distinct.size==source.chunks.size,"invalid","invalid source projection")
+    RetrievalChecks(source.id.nonEmpty && source.version.nonEmpty && source.chunks.size<=RetrievalUnit.MaxSourceChunks && source.chunks.map(_.id).distinct.size==source.chunks.size,"invalid","invalid source projection")
     RetrievalChecks(source.attributes.map(_.key).distinct.size==source.attributes.size,"invalid","duplicate projection attribute")
     val id=key(source.id); val version=key(source.version); val digest=inputDigest(source.chunks); val target=profile.fold("")(_.id)
     // Creates or locks the row in one statement: a row deleted (purged) between finding and locking it is inserted afresh.
@@ -223,7 +218,7 @@ final class PostgresRetrieval private[postgres](val namespace: String,val profil
   /** `now` (caller's retry clock) decides back-off and expiry; leases use the database clock.
     * Due: Queued past its back-off, or Running past its lease (an expired lease is its own back-off). */
   def claim(c: Connection,leaseSeconds: Int,now: Instant): Option[WorkClaim] = {
-    transaction(c); RetrievalChecks(leaseSeconds>0 && leaseSeconds<=86400,"invalid","invalid retrieval lease")
+    transaction(c); RetrievalChecks(leaseSeconds>0 && leaseSeconds<=RetrievalUnit.MaxLeaseSeconds,"invalid","invalid retrieval lease")
     profile.flatMap { p =>
       val policyExpired=if(controlsIndexing) s" OR j.preference_epoch IS DISTINCT FROM ${preferenceEpoch("s.owner_keys")}" else ""
       val due=s"((j.state='Queued' AND (j.not_before IS NULL OR j.not_before<=?)) OR (j.state='Running' AND (j.lease_until<clock_timestamp()$policyExpired)))"
@@ -252,7 +247,7 @@ final class PostgresRetrieval private[postgres](val namespace: String,val profil
   }
   private[postgres] def requireCurrent(c: Connection,claim: WorkClaim): Unit = RetrievalChecks(current(c,claim),"stale-claim","retrieval claim no longer current")
   def renew(c: Connection,claim: WorkClaim,leaseSeconds: Int): Unit = {
-    requireCurrent(c,claim); RetrievalChecks(leaseSeconds>0 && leaseSeconds<=86400,"invalid","invalid retrieval lease")
+    requireCurrent(c,claim); RetrievalChecks(leaseSeconds>0 && leaseSeconds<=RetrievalUnit.MaxLeaseSeconds,"invalid","invalid retrieval lease")
     exec(c,"UPDATE pony_retrieval_jobs SET lease_until=clock_timestamp()+make_interval(secs=>?) WHERE namespace=? AND id=?",leaseSeconds,ns,claim.jobId)
   }
   /** Accepted results are immutable and survive lease reclamation; no exactly-once provider-call claim. */
@@ -309,7 +304,7 @@ final class PostgresRetrieval private[postgres](val namespace: String,val profil
   /** Requeues a current claim with back-off from `now` and returns its earliest retry time;
     * None when the claim is no longer current (superseded, removed, opted out or its lease lost). */
   def fail(c: Connection,claim: WorkClaim,now: Instant): Option[Instant] = Option.when(current(c,claim)) {
-    val retryAt=now.plusNanos(PostgresRetrieval.retryDelay(claim.attempt).toNanos).truncatedTo(ChronoUnit.MICROS)
+    val retryAt=now.plusNanos(RetrievalUnit.retryDelay(claim.attempt).toNanos).truncatedTo(ChronoUnit.MICROS)
     exec(c,"UPDATE pony_retrieval_jobs SET state='Queued',lease_until=NULL,not_before=? WHERE namespace=? AND id=?",retryAt,ns,claim.jobId)
     retryAt
   }
@@ -336,7 +331,7 @@ final class PostgresRetrieval private[postgres](val namespace: String,val profil
   private[postgres] def plan(c: Connection,query: RetrievalQuery,vector: Option[List[Double]]): RetrievalPlan = {
     transaction(c)
     Principals.check(query.principals)
-    RetrievalChecks(query.text.length<=2048 && query.offset>=0 && query.limit>=1 && query.filters.size<=PostgresRetrieval.MaxFilters,"invalid","invalid retrieval query")
+    RetrievalChecks(query.text.length<=RetrievalUnit.MaxQueryLength && query.offset>=0 && query.limit>=1 && query.filters.size<=RetrievalUnit.MaxFilters,"invalid","invalid retrieval query")
     val semantic=query.mode!=RetrievalMode.Lexical
     RetrievalChecks(!semantic || query.offset<rankingLimit(query.mode),"invalid","offset exceeds candidate ranking window")
     val (scope,scopeArgs)=authorization(query)
@@ -419,6 +414,41 @@ final class PostgresRetrieval private[postgres](val namespace: String,val profil
       val pin=if(hit.nonEmpty) " AND g.id=? AND g.version=?" else ""
       val pinArgs=hit.toList.flatMap(h => List[Value](h.generation,key(h.version)))
       scoped(s" AND EXISTS(SELECT 1 FROM pony_retrieval_generations g WHERE g.namespace=s.namespace AND g.id=s.published AND g.profile=? AND ${allowed("g.owner_keys")}$pin)",List[Value](p.id)++pinArgs)
+    }
+  }
+  /** The index inside the caller's transaction as the backend-neutral unit of work: each call is the method of the same
+    * name on `c`. The caller owns the transaction: nothing here begins or ends it. */
+  def on(c: Connection): RetrievalUnit = {
+    val index=this
+    new RetrievalUnit {
+      def put(source: SourceProjection): Unit = index.put(c,source)
+      def backfillPublishedOwners(id: String)(ownersForVersion: String => Set[String]): Unit = index.backfillPublishedOwners(c,id)(ownersForVersion)
+      def remove(id: String): Unit = index.remove(c,id)
+      def purge(id: String): Unit = index.purge(c,id)
+      def claim(leaseSeconds: Int,now: Instant): Option[WorkClaim] = index.claim(c,leaseSeconds,now)
+      def renew(claim: WorkClaim,leaseSeconds: Int): Unit = index.renew(c,claim,leaseSeconds)
+      def accepted(claim: WorkClaim,firstOrdinal: Int,count: Int): Option[List[List[Double]]] = index.accepted(c,claim,firstOrdinal,count)
+      def accept(claim: WorkClaim,firstOrdinal: Int,vectors: List[List[Double]]): Unit = index.accept(c,claim,firstOrdinal,vectors)
+      def publish(claim: WorkClaim): String = index.publish(c,claim)
+      def fail(claim: WorkClaim,now: Instant): Option[Instant] = index.fail(c,claim,now)
+      def requireCurrent(claim: WorkClaim): Unit = index.requireCurrent(c,claim)
+      def search(query: RetrievalQuery,vector: Option[List[Double]]): RetrievalPage = index.search(c,query,vector)
+      def visible(query: RetrievalQuery,id: String): Boolean = index.visible(c,query,id)
+      def visible(query: RetrievalQuery,hit: RetrievalHit): Boolean = index.visible(c,query,hit)
+    }
+  }
+  /** The index as a store: each unit of work is one transaction of `transactions`. */
+  def units(transactions: RetrievalTransactions): RetrievalStore = {
+    val index=this
+    new RetrievalStore {
+      def namespace: String = index.namespace
+      def controlsIndexing: Boolean = index.controlsIndexing
+      def unit[A](work: RetrievalUnit => A): IO[A] = transactions.transaction(c => work(index.on(c)))
+      def failureCode(error: Throwable): Option[String] = error match {
+        case e: JdbcFailure => Some(e.code)
+        case e: RuntimeFailure => Some(e.code)
+        case _ => None
+      }
     }
   }
 }

@@ -149,7 +149,7 @@ class PublicationFenceTest extends munit.FunSuite {
     assertEquals((second.jobId,second.attempt),(first.jobId,2))
     assertEquals(f.tx(c => f.index.fail(c,second,t0.plusSeconds(2))),Some(t0.plusSeconds(6)))
     assertEquals(f.tx(c => f.index.claim(c,30,t0.plusMillis(5999))),None)
-    assertEquals(List(1,2,8,9,Int.MaxValue).map(PostgresRetrieval.retryDelay),List(2.seconds,4.seconds,256.seconds,5.minutes,5.minutes))
+    assertEquals(List(1,2,8,9,Int.MaxValue).map(RetrievalUnit.retryDelay),List(2.seconds,4.seconds,256.seconds,5.minutes,5.minutes))
   }
   test("M1: a v1-initialized database holding a Failed job: initialize requeues it, idempotently") {
     val f=fixture(); val schema="retrieval_v1_"+UUID.randomUUID().toString.replace("-","")

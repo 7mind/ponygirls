@@ -5,7 +5,7 @@ import cats.syntax.all.*
 import haystack.domain.*
 import ponygirls.losslessjson.LosslessJson
 import ponygirls.retrieval.*
-import ponygirls.retrieval.postgres.{PostgresRetrieval,IndexingEvent,IndexingWorker,QueryVector,RetrievalTransactions}
+import ponygirls.retrieval.postgres.{PostgresRetrieval,RetrievalTransactions}
 import ponygirls.runtime.JdbcDatabase
 import java.sql.Connection
 import java.time.Instant
@@ -81,8 +81,8 @@ final class HaystackRetrieval(val database:JdbcDatabase,val policy:ProjectionPol
   }yield page.copy(hits=visible)
   /** The indexing worker on the background admission (restart-robustness spec §5): requests and the fail-closed auth
     * reload never wait behind it. */
-  def worker(events:IndexingEvent=>IO[Unit]):Option[IndexingWorker]=embedding.map(client=>new IndexingWorker(store,new RetrievalTransactions{
+  def worker(events:IndexingEvent=>IO[Unit]):Option[IndexingWorker]=embedding.map(client=>new IndexingWorker(store.units(new RetrievalTransactions{
     def transaction[A](run:Connection=>A):IO[A]=database.background.transaction(run)
-  },client,batchSize,120,500.millis,IO.realTimeInstant,events))
+  }),client,batchSize,120,500.millis,IO.realTimeInstant,events))
   def run(events:IndexingEvent=>IO[Unit]):IO[Nothing]=worker(events).fold(IO.never)(_.run)
 }

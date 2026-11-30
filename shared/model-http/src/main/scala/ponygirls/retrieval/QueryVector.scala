@@ -1,6 +1,5 @@
-package ponygirls.retrieval.postgres
+package ponygirls.retrieval
 
-import ponygirls.retrieval.*
 import cats.effect.IO
 
 /** Query vector for `mode`: a missing client and any provider failure are typed reasons, never provider text. */

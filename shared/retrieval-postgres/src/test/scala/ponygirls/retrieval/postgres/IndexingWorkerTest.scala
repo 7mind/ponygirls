@@ -41,11 +41,11 @@ class IndexingWorkerTest extends munit.FunSuite {
       }
       def query(text: String): IO[List[Double]] = IO.raiseError(new AssertionError("worker must not embed queries"))
     }
-    val worker=new IndexingWorker(f.index,transactions(f,active),embedder,1,30,100.millis,clock.now,recorded(events))
+    val worker=new IndexingWorker(f.index.units(transactions(f,active)),embedder,1,30,100.millis,clock.now,recorded(events))
     assert(worker.once.attempt.unsafeRunSync().isLeft)
     assertEquals(calls.get(),2)
     assertEquals(events.asScala.toList,List(IndexingEvent.AttemptFailed(f.index.namespace,"one",1,Some(start.plusSeconds(2)),"model-http")))
-    clock.advance(PostgresRetrieval.RetryBase)
+    clock.advance(RetrievalUnit.RetryBase)
     assertEquals(worker.once.unsafeRunSync(),true)
     assertEquals(calls.get(),3) // NOT four: the first accepted provider response was reused.
     assertEquals(worker.once.unsafeRunSync(),false)
@@ -64,11 +64,11 @@ class IndexingWorkerTest extends munit.FunSuite {
         }
         def query(text: String): IO[List[Double]] = IO.raiseError(new AssertionError("not a query"))
       }
-      worker = new IndexingWorker(f.index,transactions(f,active),embedder,1,30,100.millis,clock.now,recorded(events))
+      worker = new IndexingWorker(f.index.units(transactions(f,active)),embedder,1,30,100.millis,clock.now,recorded(events))
       fiber <- worker.once.start
       _ <- second.get
       _ <- fiber.cancel
-      _ <- IO(clock.advance(PostgresRetrieval.RetryBase))
+      _ <- IO(clock.advance(RetrievalUnit.RetryBase))
       _ <- worker.once
       _ <- IO { assertEquals(calls.get(),3); assertEquals(f.store.search(query(RetrievalMode.Semantic)).total,1L) }
     } yield ()).timeout(10.seconds).unsafeRunSync()
@@ -81,7 +81,7 @@ class IndexingWorkerTest extends munit.FunSuite {
       def documents(text: List[String]): IO[List[List[Double]]] = IO(assertEquals(active.get(),0)) *> IO.sleep(4.seconds).as(List(List(1.0,0.0,0.0)))
       def query(text: String): IO[List[Double]] = IO.raiseError(new AssertionError("not a query"))
     }
-    val worker=new IndexingWorker(f.index,transactions(f,active),embedder,1,3,100.millis,IO.realTimeInstant,_ => IO.unit)
+    val worker=new IndexingWorker(f.index.units(transactions(f,active)),embedder,1,3,100.millis,IO.realTimeInstant,_ => IO.unit)
     assertEquals(worker.once.timeout(10.seconds).unsafeRunSync(),true)
     assertEquals(f.store.search(query(RetrievalMode.Semantic)).total,1L)
   }
@@ -95,11 +95,11 @@ class IndexingWorkerTest extends munit.FunSuite {
       }
       def query(text: String): IO[List[Double]] = IO.raiseError(new AssertionError("not a query"))
     }
-    val worker=new IndexingWorker(f.index,transactions(f,new AtomicInteger()),embedder,1,30,100.millis,clock.now,recorded(events))
+    val worker=new IndexingWorker(f.index.units(transactions(f,new AtomicInteger())),embedder,1,30,100.millis,clock.now,recorded(events))
     (1 to 5).foreach { attempt =>
       assert(worker.once.attempt.unsafeRunSync().isLeft)
       assertEquals(worker.once.unsafeRunSync(),false) // not due before its back-off
-      clock.advance(PostgresRetrieval.retryDelay(attempt))
+      clock.advance(RetrievalUnit.retryDelay(attempt))
     }
     assertEquals(worker.once.unsafeRunSync(),true)
     val page=f.store.search(query(RetrievalMode.Semantic))
@@ -118,7 +118,7 @@ class IndexingWorkerTest extends munit.FunSuite {
         }
         def query(text: String): IO[List[Double]] = IO.raiseError(new AssertionError("not a query"))
       }
-      worker = new IndexingWorker(f.index,transactions(f,new AtomicInteger()),embedder,1,30,1.hour,IO.realTimeInstant,_ => IO.unit)
+      worker = new IndexingWorker(f.index.units(transactions(f,new AtomicInteger())),embedder,1,30,1.hour,IO.realTimeInstant,_ => IO.unit)
       _ <- IO.race(worker.run,second.get).timeout(20.seconds)
     } yield ()).unsafeRunSync()
     val page=f.store.search(query(RetrievalMode.Semantic))
