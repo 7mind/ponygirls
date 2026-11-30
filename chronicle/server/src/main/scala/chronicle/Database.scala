@@ -31,7 +31,9 @@ final class Database private (config: Config,val profiles: IndexProfileCatalog,r
     target
   }
   /** The five transaction methods are the boundary of the PostgreSQL adapters (PostgresFailures.boundary): a failure of
-    * the runtime or of the publication gate leaves each as a StorageFailure. */
+    * the runtime or of the publication gate leaves each as a StorageFailure. A callback of `transactionWithin` opens no
+    * other unit: the runtime turns only a driver failure caught after its deadline into the deadline's outcome, and an
+    * inner unit's failure, already classified, would pass through it with its own class. */
   def transaction[A](f: Connection => A): A = PostgresFailures.boundary(admitted(publicationTimeout)(transactions.transaction(f)))
   def extendedTransaction[A](timeout: FiniteDuration)(f: Connection => A): A = PostgresFailures.boundary(admitted(publicationTimeout)(transactions.extendedTransaction(timeout)(f)))
   def transactionWithin[A](deadline: Deadline)(f: Connection => A): A = PostgresFailures.boundary(admitted(deadline.timeLeft.min(publicationTimeout))(transactions.transactionWithin(deadline)(f)))
