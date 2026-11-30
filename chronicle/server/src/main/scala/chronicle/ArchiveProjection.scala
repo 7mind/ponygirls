@@ -6,6 +6,12 @@ import java.time.Instant
 import java.util.UUID
 import scala.util.{Try,Using}
 
+/** The archive's lexical projection: what an ingest stores of a revision for literal matching. Of each projected field,
+  * a message text or a metadata value (`metadataValues`), the store keeps the `fragments` of its case fold,
+  * [[TextFold.fold]]: stored data that the port fixes for every backend (owner decision Q254). A field is folded whole
+  * and then cut: a fragment is a slice of the field's fold, which the fold of a slice of the field need not be (a
+  * capital sigma is folded by what stands beside it). PostgreSQL folds in SQL (`lexical`, `persistEpoch`,
+  * EpochWriter.append), and TextFoldPostgresTest holds the fragments it stores equal to the definition's. */
 object ArchiveProjection {
   val fragmentBytes = 4096
   val overlapScalars = 512
@@ -14,6 +20,9 @@ object ArchiveProjection {
   private val messageFetchSize = 32
   private val batchSize = 128
 
+  /** The fragments of a folded field, in its order: each the longest run of whole code points from its start that has
+    * at most `fragmentBytes` UTF-8 bytes; the next begins `overlapScalars` code points before the end of the one before
+    * it, so that every occurrence of at most that many code points lies whole in one fragment. */
   def fragments(value: String): Iterator[String] = new Iterator[String] {
     private var start = 0
     def hasNext: Boolean = start < value.length
@@ -68,6 +77,7 @@ object ArchiveProjection {
     }
     def close(): Unit = { message.close(); fragment.close() }
   }
+  // lower under pg_unicode_fast is TextFold.fold in SQL, here and in persistEpoch (TextFoldPostgresTest).
   private def lexical(c: Connection,id: UUID,revision: Int,metadata: Metadata,source: SourceIdentity,writer: Writer): Unit =
     folded(c,"SELECT lower(field.value COLLATE pg_unicode_fast) FROM (SELECT jsonb_array_elements_text(?::jsonb) AS value UNION ALL SELECT value->>'text' FROM ch_messages WHERE session_id=? AND revision=?) field",List(metadataJson(metadata,source),id,revision),writer)
   private def metadataJson(metadata: Metadata,source: SourceIdentity): String = io.circe.Json.arr(metadataValues(metadata,source).map(io.circe.Json.fromString)*).noSpaces
