@@ -27,7 +27,7 @@ experiment. Latencies are of this host (virtual disks, shared with other work) a
 
 ## Experiments and results
 
-All 13 gave the same outcomes on both servers. "D" = Docker 26.10.18.3, "N" = native 26.10.4.207.
+All 14 gave the same outcomes on both servers. "D" = Docker 26.10.18.3, "N" = native 26.10.4.207.
 
 | Script | Question | Result |
 |---|---|---|
@@ -45,6 +45,8 @@ All 13 gave the same outcomes on both servers. "D" = Docker 26.10.18.3, "N" = na
 | `12_replicated_single_node.py` | What changes on `ReplicatedMergeTree`? (one node, embedded Keeper: not a cluster) | Deduplication is on by default (10 000 blocks, 3600 s). The token is a put-if-absent there too (100 slots, 8 writers). `INSERT` p50 D 13.5 ms, N 20.1 ms |
 | `13_model_checks.py` | Do the reads and writes of the recommended data model behave and cost as assumed? | Head of 1 000 000 headers 4.7 to 5.3 ms; newest version of a key at a snapshot 5.8 to 6.7 ms; of 200 000 keys 19 to 34 ms; versions survive a merge and an earlier snapshot reads the earlier state; an overlay of uncommitted rows in the statement works; 8 rows into 307 columns cost 13.6 ms (D) against 2.2 ms into 3; NUL and other bytes survive JSON; `Decimal(76, 38)` compares exactly; base64url order without padding |
 
+| `14_block_limits_and_threads.py` | Up to what size is one HTTP `INSERT` one block; what do the thread settings cost? | One part up to 1 048 449 rows and 256 MiB: 1 000 000 rows in 124 MiB made one part, 1 100 000 rows two, 450 000 rows in 309 MiB two. One-row `INSERT` inside the server on the 128-core host (64 threads derived): 5.6 ms by default, 1.5 ms with `max_insert_threads = 1`, 1.3 ms with `max_threads = 1`; with 4 CPUs 2.0 and 1.5 ms |
+
 ## What the runs corrected
 
 - 06: I expected block numbers to be given when a write starts. They are given at the commit.
@@ -52,8 +54,8 @@ All 13 gave the same outcomes on both servers. "D" = Docker 26.10.18.3, "N" = na
 - 04, step H: my expected total was wrong (the test data gave the reader all matching sources); the data was fixed.
 - 13, step D: a `String` statement parameter is read in escaped form; a raw newline in it is refused (code 457).
 - Native runs were first 3 to 12 times slower per small insert than Docker. Cause: thread settings derived from the
-  128 cores. With `max_threads = 1` and `max_insert_threads = 1` a one-row insert took 1.3 ms inside the server
-  instead of 5.9 ms (measured ad hoc, not kept as a file). 03, 11 and 13 set both to 1.
+  128 cores (14, step C). 03, 11 and 13 set `max_threads` and `max_insert_threads` to 1.
+- I first wrote that a block is cut by rows only. 14 showed that a body above 256 MiB is cut as well.
 
 ## Not covered
 

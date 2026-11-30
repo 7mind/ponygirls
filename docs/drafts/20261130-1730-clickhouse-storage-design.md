@@ -62,7 +62,7 @@ or is absent.
 | Docker | 26.10.18.3, official build, image `clickhouse/clickhouse-server:26.10`, digest `sha256:27ee5c679cf6c69784ac3f8cac4a6b51fa876f61add555668501f6d1d5955ace` | 4 CPUs, 6 GiB (16 GiB for E01 and E06), data in the image's anonymous volume on the host's data volume (ext4 on LVM, virtual disk) |
 | Native | 26.10.4.207, the build of the flake's pinned nixpkgs (`nix build --inputs-from . nixpkgs#clickhouse`, fetched from cache.nixos.org) | a process the script owns, embedded configuration, data in a temporary directory on the root disk (ext4, virtual disk), 128 cores |
 
-The tag `26.10` is 14 patch releases ahead of nixpkgs. All 13 experiments were run on both and gave the same
+The tag `26.10` is 14 patch releases ahead of nixpkgs. All 14 experiments were run on both and gave the same
 outcomes; latencies differ and are reported per server.
 
 **What the design assumes.** One ClickHouse server per service or per host (single node), self-hosted, non-replicated
@@ -78,7 +78,7 @@ outcomes; latencies differ and are reported per server.
 | An `INSERT` into one partition of one MergeTree table, packed as a single block, is atomic: confirmation means all rows, an error means none | `[R doc]` guides/developer/transactional, "Case 1" |
 | A single-block `INSERT` that throws leaves no row | `[O E01 A]` |
 | A multi-block `INSERT` that throws in a later block keeps the earlier blocks: 49 000 of 100 000 rows stayed | `[O E01 B]` |
-| A block is cut by rows, not by bytes: `max_insert_block_size_rows = 1048449`, `max_insert_block_size_bytes = 0`; `INSERT ... SELECT` is squashed by `min_insert_block_size_rows` / `_bytes` | `[R bin]` |
+| The body of one HTTP `INSERT` is one block, and one part, up to two limits: 1 048 449 rows (`max_insert_block_size_rows`) and 256 MiB (`min_insert_block_size_bytes = 268402944`). 200 000 rows in 44 MiB and 1 000 000 rows in 124 MiB made one part; 1 100 000 rows made two; 450 000 rows in 309 MiB made two | `[O E14 B]`, `[R bin]` |
 | One block over two partitions makes two parts. Whether a failure can fall between their commits was not injected | `[O E01 B2]`; the docs' "Case 2" says such an `INSERT` is not atomic `[R doc]` |
 | `SIGKILL` while the temporary part directory is being written (26 MiB in it): after the restart no row, no part, no temporary directory | `[O E01 C]` |
 | `SIGKILL` right after the acknowledgement: all rows are there | `[O E01 D]` |
@@ -181,12 +181,11 @@ authorisation inside the scan. In ClickHouse: `ORDER BY cosineDistance(embedding
 - Parts: at most 6 active parts were seen at 100 to 250 inserts per second; 1 part per table 20 s after the last
   insert (5 in one view's target). 1803 parts were created per table. Far from `parts_to_delay_insert = 1000` and `parts_to_throw_insert = 3000` `[R bin]`.
   Not measured: hours of sustained commits beside large merges.
-- Threads: a one-row `INSERT` took 5.9 ms inside the server of the 128-core host with the default thread settings
-  (`max_threads`, `max_insert_threads`: derived from the cores) and 1.3 ms with both at 1. This was measured ad hoc
-  while looking for the cause of slow native runs and is **not kept as a result file**; the official binary run
-  natively was as slow as the nixpkgs build and a tmpfs data directory changed nothing, so it is neither the build
-  nor the disk. E03 and E11 as recorded already run with both at 1. The adapter sets both to 1 on commits and
-  point reads.
+- Threads: on the 128-core host the server derives `max_threads = 64` and `max_insert_threads = 64`, and a one-row
+  `INSERT` took 5.6 ms inside the server; 1.5 ms with `max_insert_threads = 1`, 1.3 ms with `max_threads = 1` or
+  both. With 4 CPUs (Docker): 2.0 ms and 1.5 ms `[O E14 C]`. It is neither the build nor the disk: the official
+  binary run natively was as slow, and a tmpfs data directory changed nothing (two ad-hoc runs, not kept). The
+  adapter sets both to 1 on commits and point reads; E03, E11 and E13 do.
 - Width: 8 rows into a table of 307 columns cost 13.6 ms (Docker) against 2.2 ms for 3 columns `[O E13 E]`. `control`
   must stay narrow.
 
@@ -302,8 +301,8 @@ Chronicle's passages and raw streams. A stage is visible only while a `control` 
    `issued_at = stamp`, `valid_until` = the earliest lease the unit relied on, else the far future) and one row per
    changed logical row (`seq = k`, the new `body`, or `deleted = 1`). Sent as one `INSERT … FORMAT JSONEachRow` with
    `insert_deduplication_token = 'slot-<k>'`, `async_insert = 0`, `insert_deduplicate = 1`, `max_threads = 1`,
-   `max_insert_threads = 1`, `max_execution_time` bounded. The block must stay below `max_insert_block_size_rows`;
-   the adapter refuses a larger unit (it belongs in a staged table).
+   `max_insert_threads = 1`, `max_execution_time` bounded. The block must stay below 1 048 449 rows and 256 MiB
+   `[O E14 B]`; the adapter counts both and refuses a larger unit (it belongs in a staged table).
 4. **Read-back.** `SELECT commit_id FROM control WHERE kind='commit' AND key=<k>`:
    - the unit's `commit_id`: `Committed(k)`; acknowledge;
    - another one: `Conflict` (another writer holds the slot); the unit fails with the store's failure
@@ -475,7 +474,7 @@ Sentences the design cannot keep as written, or keeps only at a cost. Each with 
 | P3 | Every unit-of-work port (`RetrievalStore.unit`, `ChatStore.transaction`, `AccountStorage.transaction`, `Metadata.transaction`, `SearchStore.transaction`) | None says whether a unit only reads. The adapter must then queue every unit, and a search holds the queue while it runs | Add a read-only entry point to each (`read[A](work)`), or a flag. Reads then run on snapshots, in parallel |
 | P4 | `HaystackStorage.background`: "so that requests and the reload of the accounts never wait behind the worker"; `Metadata.background`; `SearchStore.indexing` | The worker's units share the one queue. Its vectors do not (they are staged), but each `claim`, `accept`, `publish` is a unit in front of requests | Reword to a bound: "wait behind at most one unit of the worker". The conditional wording ("where the backend separates one") already allows it |
 | P5 | `HaystackStorage.migrate`: "refused … and left unchanged", "All or nothing". `RootBindingStore.migrate`: "takes effect completely or not at all" | A layout change is several statements (`CREATE TABLE`, `ALTER … ADD COLUMN`) and I found no way to make them one (the transactions page names none; not tested). A failed run leaves tables or columns behind | "For every reader nothing changes and the layout version stays; what a failed run created is kept and used by the next". Migrations are written as repeatable steps and one commit of the version row |
-| P6 | `RootMigrationStore`: "the store must show no other client connected to it: `migration-active-clients`" | HTTP has no connected clients; the server knows running statements and the sessions registered since its start, not who is alive | Replace the sample by a fence: the migration's first commit raises a store epoch that every writer's block must name (a fourth `CHECK`), so an older process cannot commit afterwards. Stronger than a sample. `RootMigrationDatabase`'s "name and number the store has for itself" can be the database's name and UUID (the `default` database is Atomic and has one: an ad-hoc query, not a result file) |
+| P6 | `RootMigrationStore`: "the store must show no other client connected to it: `migration-active-clients`" | HTTP has no connected clients; the server knows running statements and the sessions registered since its start, not who is alive | Replace the sample by a fence: the migration's first commit raises a store epoch that every writer's block must name (a fourth `CHECK`, not tried), so an older process cannot commit afterwards. Stronger than a sample. `RootMigrationDatabase`'s "name and number the store has for itself" can be the database's name and UUID (the `default` database is Atomic and has one: an ad-hoc query, not a result file) |
 | P7 | `RetrievalUnit`: "not expired at the query's own `now` (compared exactly, no rounding)", `EpochSeconds(BigDecimal)` | The widest decimal has 76 digits. `Decimal(76, 38)` compared exactly 1e-38 apart `[O E13 F]`; a value with more than 38 fractional digits or above 10^38 cannot be stored | Bound `EpochSeconds` in the port (digits before and after the point), as `Vectors` and the lease already are bounded |
 | P8 | `RetrievalUnit.search`: "hits are ordered by score"; the Chronicle inventory 4.12 (ranking, `websearch` syntax, stemming as observable results) | The port leaves words and scores to the store, so no sentence breaks. But ClickHouse has no rank function and no stemming in the index: scores will be a count of matched words and `run` will not find `running` | Owner decision Q254 has to accept store-defined matching and ranking, or the adapter must stem at projection and query time with a library of its own |
 | P9 | `RetrievalUnit.search`: the semantic leg "(a store may find them through an approximate index where it says so, and then miss some)" | Kept. But the miss ClickHouse offers by default under a scope is total (2.6) | The adapter documents: `prefilter` always; the window above 1000 needs `max_limit_for_vector_search_queries` |
@@ -503,7 +502,7 @@ at a time per database" stays true.
 **A Nix check that owns its server.** `nix/tests/with-owned-clickhouse.py`, the counterpart of
 `with-owned-postgres.py`: a private temporary directory, free loopback ports, `clickhouse server -- --path=…
 --http_port=… --listen_host=127.0.0.1`, wait for `SELECT 1`, export the URL, run the bounded command, kill, remove.
-`chlab.NativeServer` in the experiments directory does exactly this in 40 lines, and all 13 experiments pass against
+`chlab.NativeServer` in the experiments directory does exactly this in 40 lines, and all 14 experiments pass against
 the nixpkgs binary run that way, Keeper included `[O]`. The embedded configuration is enough (user `default`, no
 password, loopback only); a `config.d` directory beside it is read. Costs: the package's closure is 1409 MiB, the
 binary 781 MB; a start takes 1 to 2 s. **Not verified:** inside the Nix build sandbox (it needs TCP on loopback, where
@@ -587,6 +586,5 @@ compression, pooling) matters for bulk loads, not for blocks of a few rows; Chro
   time and memory at Chronicle's size and at 768 or more dimensions; the collection of old versions and unreferenced
   rows (5.8), which is designed and not prototyped; renewals outside the log; validation of read sets.
 - Whether layout changes can be made atomic; errors after the HTTP headers; `distage-framework-docker` from munit.
-- Which of `max_threads` and `max_insert_threads` causes the 5.9 ms: they were only set together.
 - The prototype is two writers in Python threads on one host. It is evidence for the protocol's steps, not for an
   implementation.
