@@ -59,9 +59,11 @@ lock, a constraint violation) cannot be implemented there; a port that names the
 | F0 | Chronicle: one test adapter per backend (`StoreAdapter`, `MemoryAdapter`, `PostgresAdapter`), a shared reset with an ownership interlock | `agent/chronicle-contract-groundwork` | on `agent/storage-ports`, not on `main` (see Log) |
 | F3a | Chronicle: a port-level vocabulary for storage failures, `StorageFailure` (the worker and the HTTP layer stop reading JDBC failures) | `agent/chronicle-storage-failures` | on `agent/storage-ports`, not on `main` (see Log) |
 | F3b | Chronicle: holds and store time in the in-memory archive, one shared decision for failure outcomes, the worker's failure cases on both stores | `agent/chronicle-holds-store-time` | started 2026-11-30 |
-| F1 | Chronicle: the read budget's byte measure defined by the port (Q254), `ReadMaterialization` out of the port signatures | `agent/chronicle-read-budget` | started 2026-11-30 |
+| F1 | Chronicle: the read budget's byte measure defined by the port (Q254), `ReadMaterialization` out of the port signatures | `agent/chronicle-read-budget` | on `agent/storage-ports`, not on `main` |
+| S2-E | Step 2: the shared ClickHouse engine (`shared/clickhouse-runtime`: commit protocol of the design's 5.2, snapshot reads, staged tables, an owned test server for Nix and Docker) | `agent/clickhouse-runtime` | started 2026-11-30 |
+| S2-P | Step 2: the design's port changes for the shared libraries and Haystack (read-only entry points, outcome-unknown and conflict failures, bounds, exclusion stated as effect) | `agent/ports-for-second-store` | started 2026-11-30 |
 | F2, F4-F10 | Chronicle: the remaining slices of the inventory, section 6.5 (F2 after F1; F8 after F1 and F2) | | not started |
-| H1 | Chronicle product correction (Q257, option A): `claimHead` asks for the owner's next candidate when the fenced UPDATE changes no row | `agent/claim-head-next-candidate` | started 2026-11-30 |
+| H1 | Chronicle product correction (Q257, option A; Q258): `claimHead` asks for the owner's next candidate when the fenced UPDATE changes no row | `agent/claim-head-next-candidate` | on `agent/storage-ports`, not on `main` |
 | H2 | Blabber test correction for `EmberSuite` (Q259: setup in process, last wait `count == 0`, the fixture owns its HTTP client) | `agent/ember-suite-own-connection` | started 2026-11-30 |
 | G1 | `shared/service-auth`: the in-memory storage implementations in main code; Haystack and Blabber without a test-to-test dependency; ports and PostgreSQL building blocks named in its README | `agent/service-auth-memory-main` | on `agent/storage-ports`, not on `main` (see Log) |
 | G2 | `shared/service-auth`: the PostgreSQL building blocks in a package of their own (imports in all four services; after F3a, to avoid conflicts in Chronicle) | | not started |
@@ -140,6 +142,22 @@ from it and are merged into it; it is merged into `main` after `scripts/verify a
   the session's report, not in this repository).
 - 2026-11-30: Q258 answered (any no-row UPDATE goes on to the owner's next candidate, bounded) and Q259 answered
   (O3 with O1) -> slice H2 started on `agent/ember-suite-own-connection`.
+- 2026-11-30 19:55 UTC: H1 merged (`claimHead` asks for the owner's next candidate, at most `ClaimOrder.maxProbes`
+  sources of an owner per claim). Failing first: 4 of 4 new claim-level cases failed on the unchanged code. After:
+  P4 0 failures in 2,000 runs (13 in 1,000 before, same host and period); the author's complete Chronicle runner
+  169 suites, 1,532 cases, 0 failed; restart acceptance 8 of 8. The path without contention issues the same
+  statements as before (server statement logs compared). The owner's first probe has no savepoint, so the first
+  passed source stays locked until the claim's transaction ends, as before; reversing that is a two-line change
+  (Q262 asks the owner).
+- 2026-11-30 19:55 UTC: F1 merged (the read budget's byte measure is `ReadBudget.bytes`, pinned against PostgreSQL;
+  `ReadMaterialization` is the PostgreSQL adapters' helper only). Statement trace identical before and after
+  (1,399 statements). Open for F2 and F8: the context read's contract now pins the charges of the PostgreSQL
+  adapter's internal rows (locator, size, boundary), and exact search totals depend on backend-defined ranking;
+  both need a rule before a second backend implements them.
+- 2026-11-30: Q261 answered: go on with the design on one self-hosted node, adopt the port changes, implement
+  Haystack first and run its contract suites against ClickHouse. Started: S2-E (the shared engine,
+  `agent/clickhouse-runtime`) and S2-P (the port changes for the shared libraries and Haystack,
+  `agent/ports-for-second-store`).
 
 ## Owner decisions
 
@@ -156,7 +174,8 @@ from it and are merged into it; it is merged into `main` after `scripts/verify a
 - Q258: any no-row UPDATE of `claimHead` goes on to the owner's next candidate, bounded (both reasons alike).
 - Q259: `EmberSuite` corrected by O3 with O1 (setup in process, `count == 0`, the fixture owns its client; no
   product code).
-- Pending: Q261 (the ClickHouse design: what drives the move, the deployment, and its two costs).
+- Q261: go on with the ClickHouse design on one self-hosted node; adopt the port changes; Haystack first.
+- Pending: Q262 (should the first probe of `claimHead` also run in a savepoint).
 - Owner instruction: ClickHouse runs in Docker for development; `distage-framework-docker` may manage it.
 
 ## Open points
