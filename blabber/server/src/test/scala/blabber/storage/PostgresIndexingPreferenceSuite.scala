@@ -28,7 +28,7 @@ import scala.util.Using
   * account. */
 final class PostgresIndexingPreferenceSuite extends ChatSuite {
   private val temp = new TempPaths
-  override def afterEach(context: AfterEach): Unit = temp.release()
+  override def afterEach(context: AfterEach): Unit = try temp.release() finally super.afterEach(context)
   /** A person may opt out and in again (the shared policy members `allowOptIn`, `allowOptOut`). */
   private val Policy = IndexingPolicy(defaultEnabled = true, allowOptIn = true, allowOptOut = true)
   private val index: PostgresRetrieval = SearchIndex.create(Projection, Some(ScriptedEmbedding.space), Policy)

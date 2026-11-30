@@ -16,7 +16,7 @@ final class ConfigSuite extends munit.FunSuite {
   private val example = Path.of("..", "docs", "config.example.json")
   private lazy val exampleJson: Json = parse(Files.readString(example)).fold(throw _, identity)
   private val temp = new blabber.support.TempPaths
-  override def afterEach(context: AfterEach): Unit = temp.release()
+  override def afterEach(context: AfterEach): Unit = try temp.release() finally super.afterEach(context)
   private def write(json: Json): Path = Files.writeString(temp.file("blabber-config", ".json"), json.noSpaces)
   private def change(path: List[String], value: Option[Json]): Json = {
     val parent = path.init.foldLeft(exampleJson.hcursor: io.circe.ACursor)(_.downField(_))

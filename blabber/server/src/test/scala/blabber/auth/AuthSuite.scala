@@ -13,8 +13,8 @@ import ponygirls.auth.boundary.{DeclaredTokenConfig, DeclaredUserConfig}
   * and never a value. */
 final class AuthSuite extends munit.FunSuite {
   private val temp = new TempPaths
-  private val credentials = Credentials.create(temp)
-  override def afterAll(): Unit = temp.release()
+  private lazy val credentials = Credentials.create(temp)
+  override def afterAll(): Unit = try temp.release() finally super.afterAll()
   private def refused(member: String)(config: => AuthConfig): Unit = {
     val fault = intercept[ConfigFault](BlabberAuth.load(config))
     assert(fault.message.startsWith("invalid configuration: " + member), fault.message)
