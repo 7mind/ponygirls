@@ -6,8 +6,9 @@ import java.time.Clock
 /** The hand-written in-memory [[AccountStorage]]: what [[SharedAccountStorage]] is over the shared tables, with owner
   * keys equal to user ids. The account logic is the module's own (`Accounts`, the imperative core), over in-memory
   * rows ([[MemoryAccounts]], [[MemoryImperativeUsers]]) and [[MemoryIndexingPreferences]], on the given clock; the
-  * rows refuse what the tables refuse. One transaction at a time; a transaction that throws leaves every row as it
-  * was. Tests and local experiments only: nothing survives the process, and production wiring never names it.
+  * rows refuse what the tables refuse. One unit of work at a time, those that only read among them; a transaction that
+  * throws leaves every row as it was. Tests and local experiments only: nothing survives the process, and production
+  * wiring never names it.
   *
   * `history` adds the service's own retained identities to the fingerprint rows, as `SharedAccountStorage`'s does; what
   * it reads must not wait for a transaction of this storage.
@@ -15,11 +16,13 @@ import java.time.Clock
   * Where it cannot equal PostgreSQL:
   *  - Concurrency. Transactions run one at a time, so none waits for a lock that another holds: what PostgreSQL
   *    decides after such a wait (a sign-in behind a removal, a reconciliation behind another one), its order of lock
-  *    acquisition and the absence of deadlocks are stated on PostgreSQL only (`AccountRaceSuite`). A transaction
-  *    started inside another one of this storage is refused, where a service's database would give it a second
-  *    connection.
+  *    acquisition and the absence of deadlocks are stated on PostgreSQL only (`AccountRaceSuite`). A unit that only
+  *    reads waits for the transaction that is running, and every call of it answers from one state; on PostgreSQL it
+  *    waits for none and each statement reads the state at its own start. A unit of work started inside another one of
+  *    this storage is refused, where a service's database would give it a second connection.
   *  - Commit. Nothing follows the commit of a transaction, so `afterCommit` is never true: the failure "committed, but
-  *    the connection was not released" cannot occur. There is no schema to initialize and no schema version.
+  *    the connection was not released" cannot occur. No unit fails by the store itself: none is too long or too large,
+  *    none meets another writer, and no outcome is unknown. There is no schema to initialize and no schema version.
   *  - Password-hash cost is the same, not lower: a declared sign-in is verified by the account logic with PBKDF2 at its
   *    full cost, whatever the store, and imperative accounts use the hasher their caller passes.
   *  - Installation. `SharedAccountStorage.checked` has no counterpart: a service's own rule on its declared ids runs in
@@ -43,6 +46,13 @@ final class MemoryAccountStorage(clock: Clock, history: IdentityHistory => Ident
     if (open) throw new IllegalStateException("nested transaction")
     open = true
     try rows.transaction(imperativeUsers.transaction(preferences.transaction(work(store))))
+    finally open = false
+  })
+  /** Alone, as a transaction is: every call answers from the rows as the last transaction that ended left them. */
+  def read[A](work: AccountReads => A): IO[A] = IO.blocking(synchronized {
+    if (open) throw new IllegalStateException("nested transaction")
+    open = true
+    try work(reads)
     finally open = false
   })
 
@@ -72,21 +82,26 @@ final class MemoryAccountStorage(clock: Clock, history: IdentityHistory => Ident
     val sessions = new Sessions(directory, record)
     imperativeUsers.accounts(settings, declared, sessions, history(sessions), hasher, clock)
   }
-  private object store extends AccountStore {
+  private class Reads extends AccountReads {
     def directory(settings: Option[ImperativeSettings], declared: DeclaredDirectory): Vector[AccountUser] =
       core(settings, declared, () => Vector.empty, PasswordHasher.Pbkdf2, clock, new LifecycleRecord).directory
+    def activeImperativeUsers(): Int = imperativeUsers.users.count(_.status == AccountStatus.Active)
+    def browser(users: Vector[AccountUser], secret: String): Option[AccountCredential] = accounts.browser(users, secret)
+    def bearer(users: Vector[AccountUser], secret: String): Option[AccountCredential] = accounts.bearer(users, secret)
+    def tokens(owner: String): Vector[AccountToken] = accounts.tokens(owner)
+    def administrator(settings: Option[ImperativeSettings], declared: DeclaredDirectory, userId: String): Boolean =
+      core(settings, declared, () => Vector.empty, PasswordHasher.Pbkdf2, clock, new LifecycleRecord).administrator(userId)
+  }
+  private val reads = new Reads
+  private object store extends Reads with AccountStore {
     def installDeclared(declared: DeclaredDirectory, users: Vector[AccountUser]): Unit = {
       rows.lockDirectory()
       directory(None, declared)
       accounts.reconcile(users)
     }
-    def activeImperativeUsers(): Int = imperativeUsers.users.count(_.status == AccountStatus.Active)
-    def browser(users: Vector[AccountUser], secret: String): Option[AccountCredential] = accounts.browser(users, secret)
-    def bearer(users: Vector[AccountUser], secret: String): Option[AccountCredential] = accounts.bearer(users, secret)
     def loginReplacing(users: Vector[AccountUser], login: String, password: String, previous: Option[String]): AccountLogin =
       accounts.loginReplacing(users, login, password, previous)
     def logout(users: Vector[AccountUser], secret: String): Unit = accounts.logout(users, secret)
-    def tokens(owner: String): Vector[AccountToken] = accounts.tokens(owner)
     def issue(users: Vector[AccountUser], session: AccountCredential, name: String): AccountIssued = accounts.issue(users, session, name)
     def revoke(users: Vector[AccountUser], session: AccountCredential, id: String): Unit = accounts.revoke(users, session, id)
     def imperative(settings: Option[ImperativeSettings], declared: DeclaredDirectory, directory: () => Vector[AccountUser],

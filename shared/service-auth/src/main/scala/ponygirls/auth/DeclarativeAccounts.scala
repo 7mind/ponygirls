@@ -129,19 +129,34 @@ object DeclaredInstallation {
   final case class Own[S](install: S => IO[Unit]) extends DeclaredInstallation[S]
 }
 
-/** One transaction's account storage: the shared tables of sessions, issued tokens, declared-directory fingerprints
-  * and imperative users, and the indexing preferences. Every method runs in the caller's transaction. */
-trait AccountStore {
+/** What a unit of work that only reads may ask of the account storage: the calls of [[AccountStore]] that write
+  * nothing and exclude nothing. Each reads what units of work that ended wrote and nothing of any other unit.
+  * `directory`, `activeImperativeUsers`, `tokens` and `administrator` each answer from one state of the store.
+  * `browser` and `bearer` read the credential and then the fingerprint of its owner: a store may read the two at
+  * different states, so that a unit that ended between them is seen by the second read alone. */
+trait AccountReads {
   /** The declared users plus, while the master switch is on, the active imperative users. */
   def directory(settings: Option[ImperativeSettings], declared: DeclaredDirectory): Vector[AccountUser]
-  /** Under the directory lock: refuses a declared id or login of an existing imperative account, then reconciles `users`. */
-  def installDeclared(declared: DeclaredDirectory, users: Vector[AccountUser]): Unit
   def activeImperativeUsers(): Int
   def browser(users: Vector[AccountUser], secret: String): Option[AccountCredential]
   def bearer(users: Vector[AccountUser], secret: String): Option[AccountCredential]
+  def tokens(owner: String): Vector[AccountToken]
+  /** The effective administrator flag of an account, as `ImperativeAccounts.administrator` states it: the declared
+    * flag of an enabled declared user, or the flag of an active imperative user while the master switch is on; false
+    * for anyone else. Whether a session of the account is live is the caller's. */
+  def administrator(settings: Option[ImperativeSettings], declared: DeclaredDirectory, userId: String): Boolean
+}
+/** One transaction's account storage: the shared tables of sessions, issued tokens, declared-directory fingerprints
+  * and imperative users, and the indexing preferences. Every method runs in the caller's transaction. Its reads are
+  * [[AccountReads]]; what it adds writes, or excludes other units of work. */
+trait AccountStore extends AccountReads {
+  /** Refuses a declared id or login of an existing imperative account, then reconciles `users`. It excludes every
+    * other installation and every operation of the imperative core that takes the directory's exclusion
+    * (`AccountRepository.lockDirectory`: the directory lock, where the store excludes by a lock): of two of them one
+    * takes effect after the other, or one fails with the store's `conflict-with-writer`. */
+  def installDeclared(declared: DeclaredDirectory, users: Vector[AccountUser]): Unit
   def loginReplacing(users: Vector[AccountUser], login: String, password: String, previous: Option[String]): AccountLogin
   def logout(users: Vector[AccountUser], secret: String): Unit
-  def tokens(owner: String): Vector[AccountToken]
   def issue(users: Vector[AccountUser], session: AccountCredential, name: String): AccountIssued
   def revoke(users: Vector[AccountUser], session: AccountCredential, id: String): Unit
   /** The imperative core in this transaction; `directory` reads the merged directory again on every call. What its
@@ -150,15 +165,30 @@ trait AccountStore {
     hasher: PasswordHasher, clock: Clock, record: LifecycleRecord): ImperativeAccounts
   def indexing(service: IndexingService, policy: IndexingPolicy): IndexingPreferences
 }
-/** One transaction per call: committed when `work` returns, rolled back when it throws. */
+/** The account storage as units of work, one per call.
+  *
+  * '''Failures of the store.''' A unit fails with what `work` threw, and then nothing of it exists. Every other failure
+  * is the store's own. A store may bound how long one unit lasts and how much it changes (`unit-too-long`,
+  * `unit-too-large`) and may fail a unit because another writer committed first (`conflict-with-writer`, after which the
+  * unit may be run again): nothing of such a unit exists. Any other failure of the store leaves the outcome unknown,
+  * the whole unit or nothing, unless `afterCommit` says that it committed; a store that knows it could not learn the
+  * outcome says `outcome-unknown`. The four codes are those of [[ponygirls.storage.StorageFailureClass]]. */
 trait AccountStorage {
+  /** One unit of work that may write: committed when `work` returns, rolled back when it throws. */
   def transaction[A](work: AccountStore => A): IO[A]
+  /** One unit of work that only reads: its view has no call that writes. It reads what units of work that ended wrote
+    * and nothing of any other unit, each call as [[AccountReads]] states. A store may answer every call of the unit
+    * from the same state and need not: where it does not, a later call can see a unit that ended after an earlier
+    * call. Where the store can run it so, it does not wait for units that write, nor they for it. It leaves nothing
+    * behind, so after any failure it may be run again. */
+  def read[A](work: AccountReads => A): IO[A]
   /** Whether `failure`, raised by `transaction` after its work returned, came after the commit (releasing the
     * connection failed): what the work did is committed. */
   def afterCommit(failure: Throwable): Boolean
 }
 
-/** The service's transaction owner over the database of the shared tables. */
+/** The service's transaction owner over the database of the shared tables. A unit of work that only reads is a
+  * transaction of it as any other. */
 trait ConnectionTransactions {
   def transaction[A](work: Connection => A): IO[A]
   /** Whether `failure`, raised by `transaction` after its work returned, came after the commit. */
@@ -180,7 +210,9 @@ object ConnectionTransactions {
 /** `AccountStore` over the shared tables (`AccountSql`, `ImperativeAccountSql`, `IndexingPreferenceSql`). Owner keys
   * are the user ids. `history` adds the service's own retained identities to the fingerprint rows. */
 final class SharedAccountStorage(transactions: ConnectionTransactions, history: (Connection, IdentityHistory) => IdentityHistory) extends AccountStorage {
-  def transaction[A](work: AccountStore => A): IO[A] = transactions.transaction(c => work(store(c)))
+  def transaction[A](work: AccountStore => A): IO[A] = transactions.transaction(c => work(new Store(c)))
+  /** A transaction as `transaction`'s, under read committed: each statement reads the state at its own start. */
+  def read[A](work: AccountReads => A): IO[A] = transactions.transaction(c => work(new Reads(c)))
   def afterCommit(failure: Throwable): Boolean = transactions.afterCommit(failure)
   /** The installation of a declared directory with the service's own rule on its declared ids. In one transaction, under
     * the directory lock: the shared check against imperative accounts, then `check` on the same connection with the
@@ -191,18 +223,22 @@ final class SharedAccountStorage(transactions: ConnectionTransactions, history: 
       check(c, s)
       AccountSql.reconcile(c, s.users)
     }))
-  private def store(c: Connection): AccountStore = new AccountStore {
+  private class Reads(c: Connection) extends AccountReads {
     def directory(settings: Option[ImperativeSettings], declared: DeclaredDirectory): Vector[AccountUser] = ImperativeAccountSql.directory(c, settings, declared)
-    def installDeclared(declared: DeclaredDirectory, users: Vector[AccountUser]): Unit = ImperativeAccountSql.installDeclared(c, declared)(AccountSql.reconcile(c, users))
     def activeImperativeUsers(): Int = Using.resource(c.prepareStatement("SELECT count(*) FROM ponygirls_imperative_users WHERE status='active'")) { statement =>
       Using.resource(statement.executeQuery()) { result => result.next(); result.getInt(1) }
     }
     def browser(users: Vector[AccountUser], secret: String): Option[AccountCredential] = AccountSql.browser(c, users, secret)
     def bearer(users: Vector[AccountUser], secret: String): Option[AccountCredential] = AccountSql.bearer(c, users, secret)
+    def tokens(owner: String): Vector[AccountToken] = AccountSql.tokens(c, owner)
+    def administrator(settings: Option[ImperativeSettings], declared: DeclaredDirectory, userId: String): Boolean =
+      ImperativeAccountSql.administrator(c, settings, declared, userId)
+  }
+  private final class Store(c: Connection) extends Reads(c) with AccountStore {
+    def installDeclared(declared: DeclaredDirectory, users: Vector[AccountUser]): Unit = ImperativeAccountSql.installDeclared(c, declared)(AccountSql.reconcile(c, users))
     def loginReplacing(users: Vector[AccountUser], login: String, password: String, previous: Option[String]): AccountLogin =
       AccountSql.loginReplacing(c, users, login, password, previous)
     def logout(users: Vector[AccountUser], secret: String): Unit = AccountSql.logout(c, users, secret)
-    def tokens(owner: String): Vector[AccountToken] = AccountSql.tokens(c, owner)
     def issue(users: Vector[AccountUser], session: AccountCredential, name: String): AccountIssued = AccountSql.issue(c, users, session, name)
     def revoke(users: Vector[AccountUser], session: AccountCredential, id: String): Unit = AccountSql.revoke(c, users, session, id)
     def imperative(settings: Option[ImperativeSettings], declared: DeclaredDirectory, directory: () => Vector[AccountUser],
@@ -219,6 +255,11 @@ final class SharedAccountStorage(transactions: ConnectionTransactions, history: 
   * dispatch. Every account decision reads the configuration once through `current` (in the transaction where the
   * operation has one), so a reload published meanwhile decides it; every decision uses the merged directory. SQL
   * callbacks never acquire another connection or run an effect synchronously. Issued tokens carry `AccountScopes.Api`.
+  *
+  * Units of work that only read are the storage's `read`: the resolution of a credential (`resolve`, `live`,
+  * `identify`, `standing`), the presented session of an account request, `account`, `suspended` and the directory a
+  * reload announces. Everything else is a `transaction`: it writes, or it is a request of the imperative or indexing
+  * dispatcher, which excludes the other units of work of its owner before it answers, whatever it then does.
   */
 final class DeclarativeAccountService[S <: AccountSnapshot[S]](storage: AccountStorage, current: () => S, runtime: ImperativeRuntime,
     indexing: IndexingService, indexingPolicy: IndexingPolicy, passwords: BearerSecretPasswords, installation: DeclaredInstallation[S],
@@ -227,7 +268,7 @@ final class DeclarativeAccountService[S <: AccountSnapshot[S]](storage: AccountS
   /** The configuration last installed; a reload's announcements compare against it. */
   private val installed = new AtomicReference[Option[S]](None)
   private def refuse(refusal: AccountRefusal): Nothing = throw AccountRefused(refusal)
-  private def directory(store: AccountStore, s: S): Vector[AccountUser] = store.directory(s.imperative, s.declared)
+  private def directory(store: AccountReads, s: S): Vector[AccountUser] = store.directory(s.imperative, s.declared)
 
   // ---- lifecycle ----
 
@@ -292,24 +333,24 @@ final class DeclarativeAccountService[S <: AccountSnapshot[S]](storage: AccountS
         case _ => None
       }
       val imperative = switched.fold(IO.pure(Vector.empty[String])) { on =>
-        storage.transaction(store => store.directory(on.imperative, on.declared).filter(_.origin == AccountOrigin.Imperative).map(_.id))
+        storage.read(store => store.directory(on.imperative, on.declared).filter(_.origin == AccountOrigin.Imperative).map(_.id))
           .handleErrorWith(failure => IO.defer(log(s"account lifecycle: imperative accounts not read (${failure.getClass.getName})"))
             .handleError(_ => ()).as(Vector.empty))
       }
       imperative.flatMap(ids => tell(Vector.empty, declared ++ ids))
   }
   /** Active imperative accounts that the master switch being off suspends. */
-  def suspended(s: S): IO[Int] = if (s.imperative.nonEmpty) IO.pure(0) else storage.transaction(_.activeImperativeUsers())
+  def suspended(s: S): IO[Int] = if (s.imperative.nonEmpty) IO.pure(0) else storage.read(_.activeImperativeUsers())
 
   // ---- credentials ----
 
   private def authority(c: AccountCredential): Authority = Authority(c.userId, c.userType, c.tokenId)
   private def user(users: Vector[AccountUser], id: String): AccountUser = users.find(u => u.id == id && u.enabled).getOrElse(refuse(AccountRefusal.InvalidCredentials))
   private def authenticate(s: S, secret: String, cookie: Boolean): IO[Option[Authority]] = {
-    if (cookie) storage.transaction(store => store.browser(directory(store, s), secret).map(authority))
+    if (cookie) storage.read(store => store.browser(directory(store, s), secret).map(authority))
     else s.configured.authenticate(secret) match {
       case Some(token) => IO.pure(Some(Authority(token.userId, token.userType, token.tokenId)))
-      case None => storage.transaction(store => store.bearer(directory(store, s), secret).map(authority))
+      case None => storage.read(store => store.bearer(directory(store, s), secret).map(authority))
     }
   }
   /** `select` chooses the presented credential under the configuration this decision reads. */
@@ -327,20 +368,20 @@ final class DeclarativeAccountService[S <: AccountSnapshot[S]](storage: AccountS
   /** `authenticate` with the display name and, for a browser session, the administrator flag. The whole decision — the
     * transport rule and the credential `selection` makes, the precedence of configured tokens and the lookup — is taken
     * under one configuration: the current one for a configured token, decided without waiting; for a lookup, the one
-    * read inside its transaction's callback, so that a reload published while it waited for a connection decides all
-    * of it. */
+    * read inside the callback of its unit of work, so that a reload published while it waited for a connection decides
+    * all of it. */
   private def identified(selection: S => Presented): IO[Option[Identified]] = IO.defer {
     val s = current()
     configuredIdentity(s, selection(s)) match {
       case found @ Some(_) => IO.pure(found)
-      case None => storage.transaction { store =>
+      case None => storage.read { store =>
         val now = current()
         val presented = selection(now)
         configuredIdentity(now, presented).orElse {
           val users = directory(store, now)
           val found = if (presented.cookie) store.browser(users, presented.secret) else store.bearer(users, presented.secret)
           found.map(c => Identified(Captured(authority(c), presented), user(users, c.userId).displayName,
-            presented.cookie && accountCore(store, now, () => users, new LifecycleRecord, new AtomicBoolean(false)).administrator(c.userId)))
+            presented.cookie && store.administrator(now.imperative, now.declared, c.userId)))
         }
       }
     }
@@ -362,7 +403,7 @@ final class DeclarativeAccountService[S <: AccountSnapshot[S]](storage: AccountS
     * (except with probability 2^-256), so that it fails on the path and with the failure of a wrong password, before any
     * session work. */
   private def verifiable(refused: Boolean, password: String): String = if (refused) Secrets.generate() else password
-  private def browser(store: AccountStore, s: S, captured: Captured): AccountCredential = {
+  private def browser(store: AccountReads, s: S, captured: Captured): AccountCredential = {
     if (!captured.presented.cookie) refuse(AccountRefusal.BrowserSessionRequired)
     val found = store.browser(directory(store, s), captured.presented.secret).getOrElse(refuse(AccountRefusal.InvalidCredentials))
     if (authority(found) != captured.authority) refuse(AccountRefusal.AuthorityChanged)
@@ -478,7 +519,7 @@ final class DeclarativeAccountService[S <: AccountSnapshot[S]](storage: AccountS
   /** The presented cookie's session under the merged directory. */
   private def presentedSession(s: S, presented: Option[String]): IO[Option[AccountCredential]] = presented.filter(Secrets.canonical) match {
     case None => IO.pure(None)
-    case Some(secret) => storage.transaction(store => store.browser(directory(store, s), secret))
+    case Some(secret) => storage.read(store => store.browser(directory(store, s), secret))
   }
   /** `actor` is the `X-Account-Actor` values of the request; `None` for a logout without the account protocol. */
   def logout(captured: Captured, actor: Option[Vector[String]]): IO[Unit] = IO.defer {
@@ -492,7 +533,7 @@ final class DeclarativeAccountService[S <: AccountSnapshot[S]](storage: AccountS
   }
   def account(captured: Captured): IO[AccountView] = IO.defer {
     val s = current()
-    storage.transaction { store =>
+    storage.read { store =>
       val session = browser(store, s, captured)
       AccountView(user(directory(store, s), session.userId), s.configured.listed(session.userId) ++ store.tokens(session.userId))
     }

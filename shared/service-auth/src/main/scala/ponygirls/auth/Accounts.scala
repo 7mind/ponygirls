@@ -15,9 +15,11 @@ private[auth] final case class StoredToken(id: String, owner: String, digest: St
   * text are faults (an exception that is no `AccountFailure`), after which the transaction can only roll back.
   */
 private[auth] trait AccountRepository {
-  /** Level 1 of the lock order (design D22); every fingerprint write happens under it. Held until the transaction ends. */
+  /** Level 1 of the lock order (design D22); every fingerprint write happens after it. Until the unit of work ends it
+    * excludes every other unit that calls it: of two of them one takes effect after the other, reading after the call
+    * what the earlier one left, or one fails with the store's `conflict-with-writer` and nothing of it exists. */
   def lockDirectory(): Unit
-  /** Until the transaction ends, no other transaction holds this owner's lock. */
+  /** As `lockDirectory`, among the units of work that call it for this owner. */
   def lockOwner(owner: String): Unit
   def allUsers: Vector[StoredUser]
   def user(owner: String): Option[StoredUser]

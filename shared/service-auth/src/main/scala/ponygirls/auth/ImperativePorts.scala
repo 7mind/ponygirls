@@ -21,7 +21,7 @@ object PasswordHasher {
   * roll back.
   */
 private[auth] trait ImperativeUserRepository {
-  /** Level 1 of the lock order (design D22): the same lock as `AccountRepository.lockDirectory`. */
+  /** Level 1 of the lock order (design D22): the same exclusion as `AccountRepository.lockDirectory`. */
   def lockDirectory(): Unit
   /** Every row, by id. */
   def users: Vector[StoredImperativeUser]
@@ -46,15 +46,19 @@ private[auth] trait ImperativeUserRepository {
   * A method may abort the transaction with an `AccountFailure`; it never reports a rejection that way.
   */
 trait AccountSessions {
-  /** Levels 2 and 3 of the lock order: declarative-scope owners sorted, then imperative owners sorted.
+  /** Excludes, for the rest of the unit of work, every other unit that names one of these owners in this call. Of two
+    * such units one takes effect after the other, and what the later one reads of a common owner after the call is
+    * what the earlier one left; or one of them fails with the store's `conflict-with-writer`, and nothing of it
+    * exists. A store that excludes by a lock takes the locks in one order, so that no two units wait for each other:
+    * levels 2 and 3 of the lock order, declarative-scope owners sorted, then imperative owners sorted.
     * The imperative core calls it exactly once per operation, after any directory lock.
     */
   def lockOwners(declarative: Vector[String], imperative: Vector[String]): Unit
-  /** Owner of the stored browser session with this secret, valid or not; an unlocked read, used only to
+  /** Owner of the stored browser session with this secret, valid or not; a read before the exclusion, used only to
     * put the owner of a session that is about to be replaced into the `lockOwners` call.
     */
   def sessionOwner(secret: String): Option[String]
-  /** Whether the browser session is live now. Called under its owner's lock, before any effect. */
+  /** Whether the browser session is live now. Called after `lockOwners` named its owner, before any effect. */
   def live(session: AccountCredential): Boolean
   /** Creates a browser session for the verified `user` and revokes the presented session `replaced` when it is valid. */
   def establish(user: AccountUser, replaced: Option[String]): AccountSession
