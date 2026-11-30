@@ -201,6 +201,73 @@ final class UnitMachineSuite extends munit.FunSuite {
     ended(unknown)
   }
 
+  // A 200 whose body is cut, lacks its column, holds another type or is not ClickHouse's at all.
+  test("a 200 that cannot be read is no answer: the block is repeated and the slot read again, and the unit is committed") {
+    val b = bench()
+    begin(b, 0).step { case Sent.Commit(1, _, _) => foreign }.step { case Sent.Commit(1, _, _) => done }
+      .step { case Sent.Slot(Slot1, _) => rows("""{"commit_id":"id-""") }.step { case Sent.Slot(Slot1, _) => rows("""{"another":"column"}""") }
+      .step { case Sent.Slot(Slot1, _) => rows("""{"commit_id":7}""") }.step { case Sent.Slot(Slot1, _) => foreign }
+      .step { case Sent.Slot(Slot1, _) => holder("id-2") }.step { case Sent.Open => opened(1, Stamp0) }
+    assertEquals(b.unit(write), Right("result"))
+    assertEquals(b.unit(_.head), Right(1L), "the writer goes on: nothing was a fault")
+    ended(b)
+    assertEquals(b.script.commits.size, 2)
+  }
+
+  test("in the close and in the restart exit a 200 that cannot be read is no answer either") {
+    val closing = bench()
+    begin(closing, 0).step { case Sent.Commit(1, _, _) => lost }.step { case Sent.Commit(1, _, _) => refused("lease") }
+      .step { case Sent.Slot(Slot1, _) => foreign }
+      .step { case Sent.Slot(Slot1, _) => empty }.step { case Sent.Stamp => rows("""{"stamp":""") }
+      .step { case Sent.Slot(Slot1, _) => empty }.step { case Sent.Stamp => rows("""{"now":1}""") }
+      .step { case Sent.Slot(Slot1, _) => empty }.step { case Sent.Stamp => rows(s"""{"stamp":$Stamp0}""") }
+      .step { case Sent.Commit(1, _, _) => foreign }.step { case Sent.Slot(Slot1, _) => holder("id-2/void") }
+    assertEquals(closing.unit(write), Left("lease-ended"))
+    ended(closing)
+    val restarted = bench()
+    begin(restarted, 0).step { case Sent.Commit(1, _, _) => lost }.step { case Sent.Commit(1, _, _) => refused("registered") }
+      .step { case Sent.Register("id-3") => foreign }.step { case Sent.Register("id-4") => done }
+      .step { case Sent.Slot(Slot1, _) => rows("""{"commit_id":""") }.step { case Sent.Slot(Slot1, _) => holder("id-2") }
+    assertEquals(restarted.unit(write), Right("result"))
+    ended(restarted)
+  }
+
+  test("a 200 that cannot be read before the block is sent fails the unit store-unavailable, and a read so answered keeps it from committing") {
+    val opening = bench()
+    opening.script.step { case Sent.Register("id-1") => done }.step { case Sent.Open => foreign }
+    assertEquals(opening.unit(write), Left("store-unavailable"))
+    val chain = bench()
+    begin(chain, 3).step { case _: Sent.Headers => rows("""{"seq":1}""") }
+    assertEquals(chain.unit(write), Left("store-unavailable"))
+    val registering = bench()
+    registering.script.step { case Sent.Register("id-1") => foreign }.step { case Sent.Register("id-2") => done }.step { case Sent.Open => opened(0, Stamp0) }
+    assertEquals((registering.unit(write), registering.unit(_.head)), (Left("store-unavailable"), Right(0L)))
+    val reading = bench()
+    begin(reading, 0).step { case Sent.Point("item", "a") => rows("""{"seq":1,"key":"a"}""") }
+    assertEquals(reading.unit { unit => try unit.get("item", "a") catch { case scala.util.control.NonFatal(_) => None }; write(unit) }, Left("store-unavailable"))
+    List(opening, chain, registering, reading).foreach { b => ended(b); assertEquals(b.script.commits, Nil) }
+  }
+
+  test("a staged INSERT answered by a 200 that is not the server's is not acknowledged: its stage is abandoned") {
+    val b = bench()
+    begin(b, 0).step { case Sent.Other(_) => foreign }
+    val outcome = b.unit { unit =>
+      val stage = unit.staging.open(StagedTable("chunks", List(StagedColumn.Text("body"))), "ns", "source")
+      val answered = try { stage.insert(List(StagedRow(0, List(StagedValue.Text("x"))))); "acknowledged" } catch { case failure: ClickHouseFailure => failure.code }
+      intercept[IllegalArgumentException](unit.record(stage))
+      (answered, stage.rows)
+    }
+    assertEquals(outcome, Right(("store-unavailable", 0L)))
+    ended(b)
+  }
+
+  test("whatever is thrown after the block was sent, the caller is told outcome-unknown, and nothing follows the unresolved unit") {
+    val b = bench()
+    begin(b, 0).step { case Sent.Commit(1, _, _) => done }.step { case Sent.Slot(Slot1, _) => throw new IllegalStateException("not the wire's failure") }
+    assertEquals((b.unit(write), b.unit(write)), (Left("outcome-unknown"), Left("store-fault")))
+    ended(b)
+  }
+
   test("a commit in doubt at the unit's deadline: the answer is outcome-unknown at the deadline and not before, and the unit is resolved afterwards") {
     val b = bench()
     begin(b, 0)
@@ -305,7 +372,8 @@ final class UnitMachineSuite extends munit.FunSuite {
     ended(behind)
     val doubled = bench()
     begin(doubled, 0).step { case Sent.Commit(1, _, _) => done }.step { case Sent.Slot(Slot1, _) => rows("""{"commit_id":"id-2"}""", """{"commit_id":"x"}""") }
-    assertEquals((doubled.unit(write), doubled.unit(write)), (Left("store-fault"), Left("store-fault")))
+    // The block was sent: what became of the unit is not known, and nothing follows it.
+    assertEquals((doubled.unit(write), doubled.unit(write)), (Left("outcome-unknown"), Left("store-fault")))
     ended(doubled)
   }
 

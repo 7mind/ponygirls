@@ -17,6 +17,9 @@ enum Fault {
   case Hold(held: Held)
   /** The request waits in the proxy until the gate opens, then travels as usual. */
   case Pause(parked: CountDownLatch, gate: CountDownLatch)
+  /** The request reaches the server and runs to its end there; the client gets a 200 with `body` in place of the
+    * server's answer: what a broken or foreign intermediary would send. */
+  case Garble(body: String)
 }
 
 /** A request held back inside the server. */
@@ -88,6 +91,16 @@ final class FaultProxy(upstream: URI) extends AutoCloseable {
             socket.getInputStream.readAllBytes()
           } finally socket.close()
           andThen()
+        case Some(Fault.Garble(body)) =>
+          val socket = server()
+          try {
+            socket.getOutputStream.write(closing(call.head) ++ call.body)
+            socket.getOutputStream.flush()
+            socket.getInputStream.readAllBytes()
+          } finally socket.close()
+          val bytes = body.getBytes(StandardCharsets.UTF_8)
+          client.getOutputStream.write(s"HTTP/1.1 200 OK\r\nContent-Length: ${bytes.length}\r\nConnection: close\r\n\r\n".getBytes(StandardCharsets.ISO_8859_1) ++ bytes)
+          client.getOutputStream.flush()
         case other =>
           other.foreach { case Fault.Pause(parked, gate) => parked.countDown(); Engines.await(gate); case _ => () }
           val socket = server()
@@ -110,4 +123,12 @@ object FaultProxy {
   private val HeldBytes = 20
   /** A block sent into `control`: a commit attempt or a void header. */
   def commit(call: WireCall): Boolean = call.parameter("query").contains("INSERT INTO control FORMAT JSONEachRow")
+  /** The read of a slot: the read-back, and the slot reads of the close and of the restart exit. */
+  def slotRead(call: WireCall): Boolean = call.text.startsWith("SELECT commit_id FROM control")
+  /** The fresh stamp of the close. */
+  def stampRead(call: WireCall): Boolean = call.text.startsWith("SELECT toUnixTimestamp64Milli(now64(3)) AS stamp")
+  /** A point read at a snapshot. */
+  def pointRead(call: WireCall): Boolean = call.text.startsWith("SELECT seq, key, deleted")
+  /** What an intermediary that is not ClickHouse answers. */
+  val Foreign = "<html><body>It works</body></html>"
 }

@@ -55,36 +55,47 @@ final class ClientSuite extends munit.FunSuite {
     val registered = "Code: 469. DB::Exception: Constraint `registered` for table exp1.control (41af67a0-623a-4703-8043-bc13e1e2b346) is violated at row 1. Expression: (joinGet('exp1.incarnation', 'ok', writer) = 1). Column values: writer = 'nobody'. (VIOLATED_CONSTRAINT) (version 26.10.4.207)\n"
     val notStale = "Code: 469. DB::Exception: Constraint `not_stale` for table exp1.control (41af67a0-623a-4703-8043-bc13e1e2b346) is violated at row 1. Expression: (issued_at >= (now64(3) - toIntervalSecond(60))). Column values: issued_at = '1796069696.259'. (VIOLATED_CONSTRAINT) (version 26.10.4.207)\n"
     val lease = "Code: 469. DB::Exception: Constraint `lease` for table exp1.control (41af67a0-623a-4703-8043-bc13e1e2b346) is violated at row 1. Expression: (valid_until >= now64(3)). Column values: valid_until = '1796069757.258'. (VIOLATED_CONSTRAINT) (version 26.10.4.207)\n"
-    assertEquals(List(registered, notStale, lease).map(text => Answer.of(answer(500, Some("469"), text))),
+    assertEquals(List(registered, notStale, lease).map(text => Answer.of(answer(500, Some("469"), text))(Record.lines)),
       List(Answer.Refused("registered"), Answer.Refused("not_stale"), Answer.Refused("lease")))
   }
 
   test("a constraint's name in the text of another error is not a refusal, and code 469 without a name is a failure") {
-    assertEquals(Answer.of(answer(500, Some("395"), "Code: 395. DB::Exception: Constraint `lease` for table d.control is violated")), Answer.Failed(500, Some(395)))
-    assertEquals(Answer.of(answer(500, Some("469"), "Code: 469. DB::Exception: violated")), Answer.Failed(500, Some(469)))
-    assertEquals(Answer.of(answer(500, None, "Constraint `lease` for table d.control is violated")), Answer.Failed(500, None))
+    assertEquals(Answer.of(answer(500, Some("395"), "Code: 395. DB::Exception: Constraint `lease` for table d.control is violated"))(Record.lines), Answer.Failed(500, Some(395)))
+    assertEquals(Answer.of(answer(500, Some("469"), "Code: 469. DB::Exception: violated"))(Record.lines), Answer.Failed(500, Some(469)))
+    assertEquals(Answer.of(answer(500, None, "Constraint `lease` for table d.control is violated"))(Record.lines), Answer.Failed(500, None))
   }
 
   test("an error status, a timeout of the server, and a 200 that carries an exception code are failures") {
-    assertEquals(Answer.of(answer(408, Some("159"), "Code: 159. DB::Exception: Timeout exceeded")), Answer.Failed(408, Some(159)))
-    assertEquals(Answer.of(answer(503, None, "")), Answer.Failed(503, None))
-    assertEquals(Answer.of(answer(200, Some("395"), "{\"x\":1}\n")), Answer.Failed(200, Some(395)))
+    assertEquals(Answer.of(answer(408, Some("159"), "Code: 159. DB::Exception: Timeout exceeded"))(Record.lines), Answer.Failed(408, Some(159)))
+    assertEquals(Answer.of(answer(503, None, ""))(Record.lines), Answer.Failed(503, None))
+    assertEquals(Answer.of(answer(200, Some("395"), "{\"x\":1}\n"))(Record.lines), Answer.Failed(200, Some(395)))
   }
 
   test("JSONEachRow is read exactly: 64-bit integers as numbers and as strings, text with NUL, arrays") {
-    val body = "{\"u\":18446744073709551615,\"i\":-9223372036854775808,\"n\":9007199254740993,\"q\":\"9007199254740993\",\"s\":\"a\\u0000\\\"\\\\\\n\\té😀\",\"a\":[\"x\",\"\"],\"v\":[0.1,-2]}\n"
-    val Answer.Done(rows) = Answer.of(answer(200, None, body)): @unchecked
+    val body = "{\"u\":18446744073709551615,\"i\":-9223372036854775808,\"n\":9007199254740993,\"q\":\"9007199254740993\",\"s\":\"a\\u0000\\\"\\\\\\n\\té😀\",\"a\":[\"x\",\"\"],\"v\":[0.1,-2],\"v0\":0.1}\n"
+    val Answer.Done(rows) = Answer.of(answer(200, None, body))(Record.lines): @unchecked
     val row = rows.head
     assertEquals((row.whole("i"), row.whole("n"), row.whole("q")), (Long.MinValue, 9007199254740993L, 9007199254740993L))
     assertEquals((row.text("s"), row.texts("a"), row.decimals("v")), ("a\u0000\"\\\n\té😀", Vector("x", ""), Vector(0.1f, -2f)))
-    intercept[IllegalStateException](row.whole("u"))
-    intercept[IllegalStateException](row.whole("s"))
-    intercept[IllegalStateException](row.text("missing"))
-    intercept[IllegalStateException](row.texts("v"))
+    assertEquals((row.decimal("n"), row.decimal("q"), row.decimal("v0")), (BigDecimal(9007199254740993L), BigDecimal(9007199254740993L), BigDecimal("0.1")))
+    intercept[UnreadableAnswer](row.whole("u"))
+    intercept[UnreadableAnswer](row.whole("s"))
+    intercept[UnreadableAnswer](row.text("missing"))
+    intercept[UnreadableAnswer](row.texts("v"))
+    intercept[UnreadableAnswer](row.decimal("s"))
   }
 
-  test("an answer of 200 that is not JSONEachRow is a fault of the statement") {
-    intercept[IllegalStateException](Answer.of(answer(200, None, "1\t2\n")))
+  test("a 200 that cannot be read is an answer of its own, never an exception: a body that is not JSONEachRow, cut short, without a column, with rows where none belong") {
+    val client = (body: String) => new ClickHouseClient(new ScriptedWire(_ => answer(200, None, body)), "db", limits)
+    val select = Statement("SELECT x FORMAT JSONEachRow", Nil, Nil, Payload.Alone)
+    val insert = Statement("INSERT INTO t FORMAT JSONEachRow", Nil, Nil, Payload.Rows("{\"x\":1}\n".getBytes(StandardCharsets.UTF_8)))
+    assertEquals(client("{\"x\":1}\n{\"x\":2}\n").rows(select)(_.whole("x")), Answer.Done(Vector(1L, 2L)))
+    List("1\t2\n", "<html><body>It works</body></html>", "{\"x\":1}\n{\"x\":", "{\"y\":1}\n", "{\"x\":\"one\"}\n", "[1]\n")
+      .foreach(body => assertEquals(client(body).rows(select)(_.whole("x")), Answer.Unreadable, body))
+    assertEquals(client("").command(insert), Answer.Done(Vector.empty))
+    List("{\"x\":1}\n", "<html></html>", "Ok.\n").foreach(body => assertEquals(client(body).command(insert), Answer.Unreadable, body))
+    // What the decoder throws of its own is its caller's, not an answer.
+    intercept[ArithmeticException](client("{\"x\":0}\n").rows(select)(row => 1 / row.whole("x")))
   }
 
   test("statement limits and names outside their ranges are refused") {

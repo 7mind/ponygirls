@@ -120,10 +120,8 @@ private[clickhouse] object Snapshot {
   /** The opening read (5.2 step 1): one statement returns the head and the server's clock. */
   def open(client: ClickHouseClient, limits: UnitLimits, pace: Pace): Snapshot = {
     val openedAt = pace.nanos()
-    client.execute(Statements.headAndStamp) match {
-      case Answer.Done(rows) if rows.size == 1 =>
-        val stamp = rows.head.whole("stamp")
-        Snapshot(rows.head.whole("head"), stamp, openedAt, stamp + limits.duration.toMillis)
+    client.rows(Statements.headAndStamp)(row => (row.whole("head"), row.whole("stamp"))) match {
+      case Answer.Done(Vector((head, stamp))) => Snapshot(head, stamp, openedAt, stamp + limits.duration.toMillis)
       case other => throw Statements.unavailable(other)
     }
   }
@@ -192,7 +190,7 @@ private[clickhouse] object Statements {
       "limit" -> Parameter.Whole(limit.toLong), "deadline" -> Parameter.Whole(at.deadline)), Nil, Payload.Alone)
 
   /** A statement outside a commit did not run to its end: nothing is in doubt, the caller may try again. */
-  def unavailable(answer: Answer): ClickHouseFailure = answer match {
+  def unavailable(answer: Answer[Any]): ClickHouseFailure = answer match {
     case Answer.Failed(_, exception) => ClickHouseFailure(ClickHouseFailure.Kind.Unavailable, exception)
     case Answer.Refused(_) => ClickHouseFailure(ClickHouseFailure.Kind.Unavailable, Some(Answer.ViolatedConstraint.toInt))
     case _ => ClickHouseFailure(ClickHouseFailure.Kind.Unavailable)
@@ -204,7 +202,7 @@ private[clickhouse] final class Reads(client: ClickHouseClient, at: Snapshot) {
   private var first: Option[ClickHouseFailure] = None
   def failure: Option[ClickHouseFailure] = first
 
-  private def rows(statement: Statement): Vector[Record] = client.execute(statement) match {
+  private def rows[A](statement: Statement)(decode: Record => A): Vector[A] = client.rows(statement)(decode) match {
     case Answer.Done(rows) => rows
     case other =>
       val failed = other match {
@@ -218,11 +216,11 @@ private[clickhouse] final class Reads(client: ClickHouseClient, at: Snapshot) {
     record.whole("n1"), record.whole("n2"), record.whole("t1"), record.texts("a1"), record.texts("a2")))
 
   def point(kind: String, key: String): Option[Row] =
-    rows(Statements.point(at, kind, key)).headOption.filter(_.whole("deleted") == 0).map(row(kind, _))
-  def range(range: KeyRange, own: Vector[Change]): Vector[Row] = rows(Statements.range(at, range, own)).map(row(range.kind, _))
+    rows(Statements.point(at, kind, key))(record => (record.whole("deleted"), row(kind, record))).headOption.collect { case (0, found) => found }
+  def range(range: KeyRange, own: Vector[Change]): Vector[Row] = rows(Statements.range(at, range, own))(row(range.kind, _))
   def staged(table: StagedTable, namespace: String, source: String, stage: String, from: Long, limit: Int): Vector[StagedRow] = {
     require(limit >= 1, "a staged read is bounded")
-    rows(Statements.staged(at, table, namespace, source, stage, from, limit)).map { record =>
+    rows(Statements.staged(at, table, namespace, source, stage, from, limit)) { record =>
       StagedRow(record.whole("ordinal"), table.columns.map {
         case StagedColumn.Vector(name, _) => StagedValue.Vector(record.decimals(name))
         case column => StagedValue.Text(record.text(column.name))
@@ -350,7 +348,7 @@ private[clickhouse] final class Writer(client: ClickHouseClient, statements: Sta
 
   private def register(): Unit = {
     val id = ids()
-    client.execute(Statements.register(id)) match {
+    client.command(Statements.register(id)) match {
       case Answer.Done(_) => session = Some(id)
       case other => throw Statements.unavailable(other)
     }
@@ -363,8 +361,8 @@ private[clickhouse] final class Writer(client: ClickHouseClient, statements: Sta
     var after = known
     var more = head > 0
     while (more) {
-      val links = client.execute(Statements.headers(after, head, limits.chainPage)) match {
-        case Answer.Done(rows) => rows.map(row => Chain.Link(row.whole("seq"), row.whole("prev")))
+      val links = client.rows(Statements.headers(after, head, limits.chainPage))(row => Chain.Link(row.whole("seq"), row.whole("prev"))) match {
+        case Answer.Done(rows) => rows
         case other => throw Statements.unavailable(other)
       }
       Chain.check(after, links) match {
@@ -392,10 +390,14 @@ private[clickhouse] final class Writer(client: ClickHouseClient, statements: Sta
       try attempts()
       catch {
         case Abandoned => delivery.fail(ClickHouseFailure(ClickHouseFailure.Kind.OutcomeUnknown))
-        case NonFatal(error) =>
-          // The unit is not resolved and cannot be: nothing may follow it.
-          fault.raise()
-          delivery.fail(error)
+        case error: Throwable =>
+          // Once the block was sent the unit is not resolved and cannot be: its caller is told so, whatever was thrown,
+          // and nothing may follow it.
+          if (sent) {
+            fault.raise()
+            delivery.fail(ClickHouseFailure(ClickHouseFailure.Kind.OutcomeUnknown))
+          } else delivery.fail(error)
+          if (!NonFatal(error)) throw error
       }
 
     /** The block was sent and the unit is not resolved: its caller is told `outcome-unknown` once the deadline has
@@ -426,8 +428,8 @@ private[clickhouse] final class Writer(client: ClickHouseClient, statements: Sta
     /** The header in the slot, read until the server answers. Two headers in one slot break I2. */
     private def holder(): Option[String] = {
       var found: Option[Option[String]] = None
-      while (found.isEmpty) client.execute(Statements.slot(slot), within()) match {
-        case Answer.Done(rows) if rows.size <= 1 => found = Some(rows.headOption.map(_.text("commit_id")))
+      while (found.isEmpty) client.rows(Statements.slot(slot), within())(_.text("commit_id")) match {
+        case Answer.Done(rows) if rows.size <= 1 => found = Some(rows.headOption)
         case Answer.Done(_) => throw fault.raise()
         case _ => again()
       }
@@ -443,7 +445,7 @@ private[clickhouse] final class Writer(client: ClickHouseClient, statements: Sta
         val block = Rows.block(header(commitId, void = false, at.stamp, validUntil), changes)
         val wait = within()
         sent = true
-        client.execute(Statements.commit(slot, block), wait) match {
+        client.command(Statements.commit(slot, block), wait) match {
           case Answer.Done(_) =>
             // Step 4. At most one of the attempts landed; the slot says whose block holds it.
             holder() match {
@@ -493,10 +495,10 @@ private[clickhouse] final class Writer(client: ClickHouseClient, statements: Sta
         case Some(id) if id == commitId => committed(); resolved = true
         case Some(_) => absent(why); resolved = true
         case None =>
-          client.execute(Statements.stamp, within()) match {
-            case Answer.Done(rows) if rows.size == 1 =>
-              val void = Rows.block(header(Rows.voidId(commitId), void = true, rows.head.whole("stamp"), Rows.Forever), Nil)
-              client.execute(Statements.commit(slot, void), within()) match {
+          client.rows(Statements.stamp, within())(_.whole("stamp")) match {
+            case Answer.Done(Vector(fresh)) =>
+              val void = Rows.block(header(Rows.voidId(commitId), void = true, fresh, Rows.Forever), Nil)
+              client.command(Statements.commit(slot, void), within()) match {
                 case Answer.Done(_) =>
                   holder() match {
                     case Some(id) if id == commitId => committed()

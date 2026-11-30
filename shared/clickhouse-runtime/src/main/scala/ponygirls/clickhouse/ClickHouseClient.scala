@@ -55,28 +55,33 @@ final case class StatementLimits(serverSeconds: Int, deadline: FiniteDuration) {
   }
 }
 
-/** What became of a statement. */
-enum Answer {
-  /** HTTP 200: the statement ran to its end; the rows of a `SELECT`. For an `INSERT` under a deduplication token it does
-    * not say whether the block was written or dropped as a duplicate (design 2.2). */
-  case Done(rows: Vector[Record])
+/** What became of a statement. `A` is what its rows were read as. */
+enum Answer[+A] {
+  /** HTTP 200 and an answer that could be read: the statement ran to its end; the rows of a `SELECT`. For an `INSERT`
+    * under a deduplication token it does not say whether the block was written or dropped as a duplicate (design 2.2). */
+  case Done(rows: Vector[A])
   /** A `CHECK` constraint refused the block (exception code 469): nothing of this statement was written. */
-  case Refused(constraint: String)
+  case Refused(constraint: String) extends Answer[Nothing]
   /** The server answered another error. Whether the statement had an effect is not known from the answer. */
-  case Failed(status: Int, exception: Option[Int])
+  case Failed(status: Int, exception: Option[Int]) extends Answer[Nothing]
   /** No complete answer: not sent, timed out, or the connection broke. Whether the statement ran is not known. */
-  case Lost(reason: WireLost.Reason)
+  case Lost(reason: WireLost.Reason) extends Answer[Nothing]
+  /** HTTP 200 with a body that is not what the statement returns: cut short, without a column the statement selects,
+    * with a value of another type, with rows where none belong, or not ClickHouse's at all (an intermediary's page).
+    * Whether the statement ran is not known from it. */
+  case Unreadable extends Answer[Nothing]
 }
 object Answer {
   private[clickhouse] val ViolatedConstraint = "469"
   private val Constraint = "Constraint `([^`]+)` for table".r.unanchored
 
-  /** Reads a wire answer. A refusal is told by the exception code and the constraint's name in the text; a 200 that
-    * carries an exception code is a failure (the server reports an error after its headers that way). */
-  def of(answer: WireAnswer): Answer = {
+  /** Reads a wire answer; `rows` reads the body of a 200. A refusal is told by the exception code and the constraint's
+    * name in the text; a 200 that carries an exception code is a failure (the server reports an error after its headers
+    * that way); a 200 whose body `rows` cannot read is [[Unreadable]]. Total: it throws nothing of its own. */
+  private[clickhouse] def of[A](answer: WireAnswer)(rows: String => Vector[A]): Answer[A] = {
     def text: String = new String(answer.body, StandardCharsets.UTF_8)
     (answer.status, answer.exceptionCode) match {
-      case (200, None) => Done(Record.lines(text))
+      case (200, None) => try Done(rows(text)) catch { case _: UnreadableAnswer => Unreadable }
       case (_, Some(ViolatedConstraint)) => text match {
         case Constraint(name) => Refused(name)
         case _ => Failed(answer.status, Some(ViolatedConstraint.toInt))
@@ -86,11 +91,17 @@ object Answer {
   }
 }
 
-/** One row of a `JSONEachRow` answer. The readers are exact: a column that is absent or of another type is a fault of
-  * the statement, never a default. 64-bit integers are read whether the server writes them as numbers or as strings.
+/** A 200 answer, or a row of one, is not what the statement returns. Thrown by the readers of a [[Record]]; where the
+  * engine reads rows (its own statements, and the decoder of a snapshot statement) it never reaches a caller: the
+  * statement then has no answer. */
+final class UnreadableAnswer private[clickhouse] (what: String) extends RuntimeException(what)
+
+/** One row of a `JSONEachRow` answer. The readers are exact: a column that is absent or of another type is never a
+  * default but an [[UnreadableAnswer]]. 64-bit integers are read whether the server writes them as numbers or as
+  * strings.
   */
 final class Record private (fields: JsonObject) {
-  private def field(name: String): Json = fields(name).getOrElse(throw new IllegalStateException(s"column $name is absent from the answer"))
+  private def field(name: String): Json = fields(name).getOrElse(throw new UnreadableAnswer(s"column $name is absent from the answer"))
   def text(name: String): String = field(name).asString.getOrElse(wrong(name))
   def whole(name: String): Long = {
     val value = field(name)
@@ -104,13 +115,17 @@ final class Record private (fields: JsonObject) {
     val numbers = items.flatMap(_.asNumber.map(_.toFloat))
     Option.when(numbers.size == items.size)(numbers)
   }).getOrElse(wrong(name))
-  private def wrong(name: String): Nothing = throw new IllegalStateException(s"column $name has another type in the answer")
+  /** A decimal number, also one the server writes as a string or as an integer. */
+  def decimal(name: String): BigDecimal = {
+    val value = field(name)
+    value.asNumber.flatMap(_.toBigDecimal).orElse(value.asString.flatMap(text => scala.util.Try(BigDecimal(text)).toOption)).getOrElse(wrong(name))
+  }
+  private def wrong(name: String): Nothing = throw new UnreadableAnswer(s"column $name has another type in the answer")
 }
 object Record {
   private[clickhouse] def lines(text: String): Vector[Record] =
     text.linesIterator.filter(_.nonEmpty).map { line =>
-      io.circe.parser.parse(line).toOption.flatMap(_.asObject).map(new Record(_))
-        .getOrElse(throw new IllegalStateException("the answer is not JSONEachRow"))
+      io.circe.parser.parse(line).toOption.flatMap(_.asObject).map(new Record(_)).getOrElse(throw new UnreadableAnswer("the answer is not JSONEachRow"))
     }.toVector
 }
 
@@ -119,16 +134,26 @@ object Record {
   * Every statement runs in `database` with `wait_end_of_query = 1` (the status then tells whether it failed, also for an
   * error late in a `SELECT`: design 2.8, observed on 26.10.4.207), `max_execution_time` and `async_insert = 0` (2.1).
   * The client sends a statement once and never repeats it; what to do after a lost answer is the caller's decision.
+  * It is total: whatever the wire returns becomes an [[Answer]], also a 200 that cannot be read.
   */
 final class ClickHouseClient(wire: Wire, database: String, limits: StatementLimits) {
   require(database.matches(Endpoint.Identifier), "invalid database name")
   limits.validate()
   private val common = List("database" -> database, "wait_end_of_query" -> "1", "max_execution_time" -> limits.serverSeconds.toString, "async_insert" -> "0")
 
-  def execute(statement: Statement): Answer = execute(statement, limits.deadline)
-
+  /** A statement that returns no rows (an `INSERT`, a `CREATE`): [[Answer.Done]] only for a 200 with an empty body. */
+  def command(statement: Statement): Answer[Nothing] = command(statement, limits.deadline)
   /** `within` replaces the client's deadline for this statement. */
-  def execute(statement: Statement, within: FiniteDuration): Answer = {
+  def command(statement: Statement, within: FiniteDuration): Answer[Nothing] =
+    send(statement, within)(text => if (text.isEmpty) Vector.empty else throw new UnreadableAnswer("rows where none belong"))
+
+  /** A `SELECT … FORMAT JSONEachRow` whose rows `decode` reads: [[Answer.Done]] only if every row could be read. A
+    * [[Record]] is read inside `decode`: what `decode` throws besides [[UnreadableAnswer]] is passed on. */
+  def rows[A](statement: Statement)(decode: Record => A): Answer[A] = rows(statement, limits.deadline)(decode)
+  /** `within` replaces the client's deadline for this statement. */
+  def rows[A](statement: Statement, within: FiniteDuration)(decode: Record => A): Answer[A] = send(statement, within)(Record.lines(_).map(decode))
+
+  private def send[A](statement: Statement, within: FiniteDuration)(read: String => Vector[A]): Answer[A] = {
     val query = common ++ statement.settings ++ statement.parameters.map((name, value) => ("param_" + name, Parameter.encode(value)))
     val request = statement.payload match {
       case Payload.Alone => WireRequest(query, statement.text.getBytes(StandardCharsets.UTF_8), None, within)
@@ -140,7 +165,8 @@ final class ClickHouseClient(wire: Wire, database: String, limits: StatementLimi
         val table = List("query" -> statement.text, name + "_structure" -> structure, name + "_format" -> "JSONEachRow")
         WireRequest(table ++ query, body, Some("multipart/form-data; boundary=" + ClickHouseClient.Boundary), within)
     }
-    try Answer.of(wire.send(request)) catch { case lost: WireLost => Answer.Lost(lost.reason) }
+    val answer = try wire.send(request) catch { case lost: WireLost => return Answer.Lost(lost.reason) }
+    Answer.of(answer)(read)
   }
 }
 object ClickHouseClient {

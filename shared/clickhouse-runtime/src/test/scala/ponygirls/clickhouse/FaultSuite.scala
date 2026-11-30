@@ -144,6 +144,58 @@ final class FaultSuite extends ServerSuite {
     })
   }
 
+  store.test("a 200 that cannot be read on the read-back, cut short and not the server's: the slot is read again and the unit is committed") { db =>
+    run(proxied(db, Engines.Units).use { (engine, proxy) =>
+      for {
+        _ <- IO { proxy.arm(FaultProxy.slotRead, Fault.Garble("{\"commit_id\":\"")); proxy.arm(FaultProxy.slotRead, Fault.Garble(FaultProxy.Foreign)) }
+        answer <- engine.write { unit => unit.put(row("item", "a", "read back twice in vain")); "done" }
+        next <- engine.write { unit => unit.put(row("item", "a", "next")); unit.head }
+      } yield {
+        assertEquals((answer, next, proxy.unused), ("done", 1L, 0))
+        assertEquals(headers(db), Vector((1L, 0L, 0L), (2L, 1L, 0L)))
+        assertEquals(commits(proxy), 2, "the block was sent once per unit")
+      }
+    })
+  }
+
+  // Real time against the server's clock: the lease is an instant of that clock.
+  store.test("a 200 that cannot be read on the slot read and on the stamp of the close: both are asked again before the void header") { db =>
+    run(proxied(db, Engines.Units).use { (engine, proxy) =>
+      val (parked, gate) = (new CountDownLatch(1), new CountDownLatch(1))
+      for {
+        _ <- engine.write(_.put(row("item", "a", "base")))
+        _ <- IO {
+          proxy.arm(FaultProxy.commit, Fault.DropRequest)
+          proxy.arm(FaultProxy.commit, Fault.Pause(parked, gate))
+          proxy.arm(FaultProxy.slotRead, Fault.Garble(FaultProxy.Foreign))
+          proxy.arm(FaultProxy.stampRead, Fault.Garble("{\"stamp\":"))
+        }
+        unit <- Engines.code(engine.write { unit => unit.relyOnLease(unit.stamp + 1500); unit.put(row("item", "a", "lost")) }).start
+        _ <- IO.blocking { await(parked); passed(db, now(db) + 1500); gate.countDown() }
+        lost <- unit.joinWithNever
+        next <- engine.write { unit => unit.put(row("item", "a", "next")); unit.head }
+      } yield {
+        assertEquals((lost, next, proxy.unused), (Left("lease-ended"), 2L, 0))
+        assertEquals(slot(db, 2), Vector(header(2, 1)))
+        assertEquals(headers(db), Vector((1L, 0L, 0L), (2L, 1L, 1L), (3L, 2L, 0L)))
+      }
+    })
+  }
+
+  store.test("a snapshot read answered by a 200 that cannot be read fails the unit, whatever its work makes of it") { db =>
+    run(proxied(db, Engines.Units).use { (engine, proxy) =>
+      for {
+        _ <- engine.write(_.put(row("item", "a", "base")))
+        _ <- IO(proxy.arm(FaultProxy.pointRead, Fault.Garble(FaultProxy.Foreign)))
+        swallowed <- Engines.code(engine.write { unit =>
+          try unit.get("item", "a") catch { case scala.util.control.NonFatal(_) => None }
+          unit.put(row("item", "a", "written after a failed read"))
+        })
+        kept <- engine.read(unit => (unit.head, unit.get("item", "a").map(_.body)))
+      } yield assertEquals((swallowed, kept, commits(proxy), proxy.unused), (Left("store-unavailable"), (1L, Some("base")), 1, 0))
+    })
+  }
+
   // The case the first version of the design got wrong (5.2, "Changed after review").
   store.test("a first attempt held back inside the restarted server until after the writer registered again is refused, and the unit is absent") { db =>
     run(proxied(db, Engines.Units).use { (engine, proxy) =>

@@ -100,6 +100,22 @@ final class StagedSuite extends ServerSuite {
     }.guarantee(IO(proxy.close())))
   }
 
+  store.test("a staged INSERT answered by a 200 that is not the server's is not acknowledged: its stage is abandoned") { db =>
+    val proxy = new FaultProxy(db.server.uri)
+    run(engine(db, db.wire(proxy.uri)).use { engine =>
+      for {
+        _ <- IO(proxy.arm(_.parameter("query").contains("INSERT INTO head_chunks FORMAT JSONEachRow"), Fault.Garble(FaultProxy.Foreign)))
+        abandoned <- engine.staging { staging =>
+          val stage = staging.open(Chunks, "ns", "source")
+          val answered = try { stage.insert((0 until 3).map(chunk)); "acknowledged" } catch { case failure: ClickHouseFailure => failure.code }
+          assertEquals(answered, "store-unavailable")
+          stage
+        }
+        refused <- engine.write { unit => intercept[IllegalArgumentException](unit.record(abandoned)).getMessage }
+      } yield assertEquals((refused, abandoned.rows, count(db, Chunks)), ("requirement failed: the stage is abandoned or already recorded", 0L, Map(abandoned.id -> 3L)))
+    }.guarantee(IO(proxy.close())))
+  }
+
   store.test("a stage is recorded by one unit, whatever becomes of that unit, and takes no rows afterwards") { db =>
     run(engine(db, db.wire()).use { engine =>
       for {

@@ -77,6 +77,8 @@ object Script {
     s"Code: 469. DB::Exception: Constraint `$constraint` for table db.control (41af67a0) is violated at row 1. (VIOLATED_CONSTRAINT)")
   def failed(status: Int, code: Int): WireAnswer = answer(status, Some(code.toString), s"Code: $code. DB::Exception: scripted")
   def lost: WireAnswer = throw WireLost(WireLost.Reason.Connection)
+  /** A 200 that is not ClickHouse's: what a foreign intermediary answers. */
+  val foreign: WireAnswer = answer(200, None, "<html><body>It works</body></html>")
 
   /** One writer over a script, with ids `id-1`, `id-2`, … in the order the writer asks for them and a clock the test
     * moves. */
