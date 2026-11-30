@@ -16,7 +16,7 @@ import org.http4s.ember.server.EmberServerBuilder
 import org.http4s.server.websocket.WebSocketBuilder2
 import org.typelevel.ci.CIString
 import ponygirls.auth.IndexingPolicy
-import ponygirls.retrieval.{RetrievalStore,RetrievalUnit}
+import ponygirls.retrieval.{RetrievalReads,RetrievalStore,RetrievalUnit}
 import com.comcast.ip4s.{Host,Port}
 import scala.concurrent.duration.*
 
@@ -160,18 +160,17 @@ abstract class HttpAuthorityLifetimeContract(adapter:StorageAdapter) extends Con
       }yield()})
     }}
   }
-  /** The index with a barrier inside its units of work: once a case sets one, a unit of work that began says so and
-    * waits there, in its store, for the release. */
+  /** The index with a barrier inside its units of work, those that only read among them: once a case sets one, a unit
+    * of work that began says so and waits there, in its store, for the release. */
   private final class HeldIndex(inner:RetrievalStore) extends RetrievalStore {
     @volatile var barrier=Option.empty[(CountDownLatch,CountDownLatch)]
     export inner.{namespace,controlsIndexing,failureCode}
-    def unit[A](work:RetrievalUnit=>A):IO[A]=inner.unit { index=>
-      barrier.foreach { (begun,release)=>
-        begun.countDown()
-        if(!release.await(10,TimeUnit.SECONDS))throw new IllegalStateException("held index release deadline")
-      }
-      work(index)
+    private def held():Unit=barrier.foreach { (begun,release)=>
+      begun.countDown()
+      if(!release.await(10,TimeUnit.SECONDS))throw new IllegalStateException("held index release deadline")
     }
+    def unit[A](work:RetrievalUnit=>A):IO[A]=inner.unit { index=>held();work(index) }
+    def read[A](work:RetrievalReads=>A):IO[A]=inner.read { index=>held();work(index) }
   }
   // (the page the retrieval reads, what a caller who stays authorized is answered)
   Vector(("a private hit",Status.Ok),("a hit whose published identity is invalid",Status.ServiceUnavailable)).foreach { (page,authorized)=>

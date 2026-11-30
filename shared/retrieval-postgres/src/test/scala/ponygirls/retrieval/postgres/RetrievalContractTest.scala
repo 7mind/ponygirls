@@ -1,9 +1,13 @@
 package ponygirls.retrieval.postgres
 
+import cats.effect.IO
+import cats.effect.unsafe.implicits.global
+import cats.syntax.all.*
 import ponygirls.retrieval.*
 import java.nio.charset.StandardCharsets.UTF_8
 import java.time.Instant
 import java.util.Base64
+import scala.concurrent.duration.*
 
 /** What every index guarantees a caller, stated against the port and run on both implementations. */
 abstract class RetrievalContractTest extends BackendSuite {
@@ -258,6 +262,86 @@ abstract class RetrievalContractTest extends BackendSuite {
       assertEquals(store.search(query(mode).copy(offset=limit-1)).hits,Nil)
     }
     assertEquals(store.search(query(RetrievalMode.Lexical).copy(offset=CandidatePolicy.rankingLimit(RetrievalMode.Hybrid))).hits,Nil)
+  }
+  test("Blackbox: a unit of work that only reads answers as one that writes would: queries, visibility and the reads of a claim") {
+    val store=fresh(); store.put(source("one","alpha",Set("reader")))
+    val claim=store.claim().get
+    assertEquals(store.read(_.accepted(claim,0,1)),None)
+    store.read(_.requireCurrent(claim))
+    store.unit(_.accept(claim,0,List(vector)))
+    assertEquals(store.read(_.accepted(claim,0,1)),Some(List(vector)))
+    assertEquals(store.unit(_.accepted(claim,0,1)),Some(List(vector)))
+    store.unit(_.publish(claim))
+    // The claim is no longer current: a unit that only reads is refused as any other.
+    assertEquals(intercept[RetrievalError](store.read(_.requireCurrent(claim))).code,"stale-claim")
+    assertEquals(intercept[RetrievalError](store.read(_.accepted(claim,0,1))).code,"stale-claim")
+    modes.foreach { mode =>
+      val embedding=Option.when(mode!=RetrievalMode.Lexical)(vector)
+      val page=store.read(_.search(query(mode),embedding))
+      assertEquals(page,store.unit(_.search(query(mode),embedding)),mode)
+      assertEquals(page.hits.map(_.id),List("one"),mode)
+      val seen=store.read(view => (view.visible(query(mode),"one"),view.visible(query(mode),page.hits.head),view.visible(query(mode),"absent")))
+      assertEquals(seen,(true,true,false),mode)
+      assertEquals(intercept[RetrievalError](store.read(_.search(query(mode).copy(limit=0),embedding))).code,"invalid",mode)
+    }
+  }
+  test("Blackbox: a unit of work that only reads sees of a unit that runs beside it everything or nothing") {
+    val index=fixture(None).index; val store=index.store
+    val pair=List(source("first","alpha",Set("reader")),source("second","alpha",Set("reader")))
+    index.unit(u => pair.foreach(u.put))
+    val rounds=40
+    // Each unit archives both sources or shows both again: a query that finds one of them saw half a unit.
+    val writer=(1 to rounds).toList.traverse_(round => store.unit(u => pair.foreach(s => u.put(s.copy(archived=round%2==1)))))
+    val lexical=query(RetrievalMode.Lexical)
+    val (observed,last)=(for {
+      done <- IO.ref(false)
+      seen <- IO.ref(Vector.empty[(Long,Int)])
+      reader = store.read(_.search(lexical,None)).flatMap(page => seen.update(_ :+ (page.total,page.hits.size))).whileM_(done.get.map(!_))
+      _ <- (writer.guarantee(done.set(true)),reader,reader).parTupled
+      observed <- seen.get
+      last <- store.read(_.search(lexical,None))
+    } yield (observed,last)).timeout(60.seconds).unsafeRunSync()
+    assert(observed.nonEmpty)
+    assertEquals(observed.filterNot(found => found==(0L,0) || found==(2L,2)),Vector.empty)
+    assertEquals(last.hits.map(_.id).toSet,Set("first","second"))
+  }
+  test("Blackbox: an expiry and a query's time are kept and compared exactly within 38 digits on each side of the decimal point, and invalid beyond") {
+    val store=fresh(); val base=source("kept","alpha",Set("reader"))
+    val integer="9"*EpochSeconds.MaxIntegerDigits
+    val greatest=EpochSeconds(BigDecimal(integer+"."+"9"*EpochSeconds.MaxFractionDigits))
+    val justBelow=EpochSeconds(BigDecimal(integer+"."+"9"*(EpochSeconds.MaxFractionDigits-1)+"8"))
+    val least=EpochSeconds(BigDecimal("-"+integer+"."+"9"*EpochSeconds.MaxFractionDigits))
+    store.put(base.copy(expiresAt=Some(greatest)))
+    // Zeros at the end of a fraction are digits as any other: 38 of them are kept, 39 are refused below.
+    store.put(base.copy(id="zeros",expiresAt=Some(EpochSeconds(BigDecimal("4102444801."+"0"*EpochSeconds.MaxFractionDigits)))))
+    store.put(base.copy(id="long-gone",expiresAt=Some(least)))
+    store.publishAll()
+    val hit=store.search(query(RetrievalMode.Semantic).copy(now=justBelow)).hits.head
+    modes.foreach { mode =>
+      // One unit of the last digit before the greatest expiry the source is found; at that instant itself no longer.
+      assertEquals(store.search(query(mode).copy(now=justBelow)).hits.map(_.id),List("kept"),mode)
+      assertEquals(store.search(query(mode).copy(now=greatest)).total,0L,mode)
+      assertEquals((store.visible(query(mode).copy(now=justBelow),"kept"),store.visible(query(mode).copy(now=greatest),"kept")),(true,false),mode)
+      assertEquals(store.search(query(mode)).hits.map(_.id).toSet,Set("kept","zeros"),mode)
+      assertEquals(store.search(query(mode).copy(now=least)).hits.map(_.id).toSet,Set("kept","zeros"),mode)
+    }
+    val beyond=List("1e38","-1e38",integer+"9","1e-39","-1e-39","0."+"0"*EpochSeconds.MaxFractionDigits+"1","1."+"0"*EpochSeconds.MaxFractionDigits+"1",
+      "4102444801."+"0"*(EpochSeconds.MaxFractionDigits+1),"1e1000","1e-1000","100e2147483647","1e-2147483647","0e2147483647")
+      .map(text => EpochSeconds(BigDecimal(text)))
+    beyond.zipWithIndex.foreach { (refused,i) =>
+      assertEquals(intercept[RetrievalError](store.put(base.copy(id="refused",expiresAt=Some(refused)))).code,"invalid",i)
+      assertEquals(intercept[RetrievalError](store.put(base.copy(expiresAt=Some(refused)))).code,"invalid",i)
+      modes.foreach { mode =>
+        val q=query(mode).copy(now=refused)
+        assertEquals(intercept[RetrievalError](store.search(q)).code,"invalid",s"$i $mode")
+        assertEquals(intercept[RetrievalError](store.visible(q,"kept")).code,"invalid",s"$i $mode")
+        assertEquals(intercept[RetrievalError](store.read(_.visible(q,hit))).code,"invalid",s"$i $mode")
+        assertEquals(intercept[RetrievalError](store.unit(_.search(q,Some(vector)))).code,"invalid",s"$i $mode")
+      }
+    }
+    // Nothing of a refused projection was kept, and the expiry of the source the refused ones named is as it was.
+    assertEquals(store.search(query(RetrievalMode.Lexical).copy(now=justBelow)).hits.map(_.id),List("kept"))
+    assert(!store.visible(query(RetrievalMode.Lexical),"refused"))
   }
 }
 class MemoryRetrievalContractTest extends RetrievalContractTest with OnMemory
