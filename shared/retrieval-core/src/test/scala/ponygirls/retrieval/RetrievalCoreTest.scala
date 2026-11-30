@@ -60,4 +60,45 @@ class RetrievalCoreTest extends munit.FunSuite {
     assertEquals(seconds.value.bigDecimal,new java.math.BigDecimal(x))
     assertNotEquals(seconds.value,BigDecimal(1000))
   }
+  test("BA: epoch seconds have at most 38 digits before the decimal point and 38 after it, zeros at the end of the fraction apart") {
+    assertEquals((EpochSeconds.MaxIntegerDigits,EpochSeconds.MaxFractionDigits),(38,38))
+    def invalid(text: String): Boolean = scala.util.Try(EpochSeconds.check(EpochSeconds(BigDecimal(text)))).failed.toOption.collect { case e: RetrievalError => e.code }.contains("invalid")
+    List("0","0.000","-0.0","1","9"*38,"-"+"9"*38,"9"*38+"."+"9"*38,"-"+"9"*38+"."+"9"*38,"1e37","1e-38","-1e-38","0."+"0"*37+"1","5."+"0"*100,"1.5e37")
+      .foreach(text => assert(!invalid(text),text))
+    List("1e38","-1e38","9"*39,"1e-39","-1e-39","0."+"0"*38+"1","1."+"0"*38+"1","1e2147483647","1e-2147483647")
+      .foreach(text => assert(invalid(text),text))
+  }
+  test("BA: no clock of the services comes near the bounds of epoch seconds") {
+    def digits(seconds: EpochSeconds): (Int,Int) = {
+      EpochSeconds.check(seconds)
+      val exact=seconds.value.bigDecimal.stripTrailingZeros
+      (exact.precision-exact.scale,exact.scale.max(0))
+    }
+    // An instant: at most 17 digits before the point (the whole range of `Instant`) and 9 after it.
+    assertEquals(List(java.time.Instant.MAX,java.time.Instant.MIN).map(instant => digits(EpochSeconds.fromInstant(instant))),List((17,9),(17,0)))
+    assertEquals(digits(EpochSeconds.fromInstant(java.time.Instant.parse("2026-11-30T12:00:00.123456789Z"))),(10,9))
+    // A binary64 number of seconds between 2^30 and 2^32 (2004 to 2106) is a multiple of 2^-22: at most 22 digits after the point.
+    List(Math.nextUp(1073741824.0),1764500000.123,Math.nextDown(2147483648.0),Math.nextUp(2147483648.0),Math.nextDown(4294967296.0)).foreach { seconds =>
+      val (integer,fraction)=digits(EpochSeconds.fromDouble(seconds))
+      assert(integer==10 && fraction<=22,s"$seconds: $integer $fraction")
+    }
+    // Where a binary64 number leaves the bound: below 2^14 seconds (1970-01-01T04:33:04Z) its fraction can have 39 digits.
+    assertEquals(digits(EpochSeconds.fromDouble(Math.nextUp(16384.0))),(5,38))
+    assertEquals(intercept[RetrievalError](EpochSeconds.check(EpochSeconds.fromDouble(Math.nextDown(16384.0)))).code,"invalid")
+  }
+  test("BA: the view of a unit of work that only reads has none of the calls that write: the compiler refuses them") {
+    val refused=List(
+      compileErrors("(??? : RetrievalReads).put(???)"),
+      compileErrors("(??? : RetrievalReads).backfillPublishedOwners(???)(???)"),
+      compileErrors("(??? : RetrievalReads).remove(???)"),
+      compileErrors("(??? : RetrievalReads).purge(???)"),
+      compileErrors("(??? : RetrievalReads).claim(???,???)"),
+      compileErrors("(??? : RetrievalReads).renew(???,???)"),
+      compileErrors("(??? : RetrievalReads).accept(???,???,???)"),
+      compileErrors("(??? : RetrievalReads).publish(???)"),
+      compileErrors("(??? : RetrievalReads).fail(???,???)"))
+    refused.foreach(error => assert(error.contains("is not a member of ponygirls.retrieval.RetrievalReads"),error))
+    // The reads are on both views; the calls that write on the view of a unit that may write.
+    assertEquals(compileErrors("(??? : RetrievalReads).requireCurrent(???); (??? : RetrievalUnit).requireCurrent(???); (??? : RetrievalUnit).publish(???)"),"")
+  }
 }
