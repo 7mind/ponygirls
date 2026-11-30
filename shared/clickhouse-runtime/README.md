@@ -110,12 +110,26 @@ Readings of the text where it leaves a choice, each the more cautious one:
 | `CONSTRAINT registered`, `not_stale` (60 s), `lease` | `control` | the server refuses a stale writer's block itself (I7) [5.1, 5.4] |
 | `ENGINE = Join … SETTINGS persistent = 0` | `incarnation` | a registration is lost with the server, so an id is known to exactly one incarnation [5.2] |
 | `non_replicated_deduplication_window = 10000` | staged tables | drops a staged `INSERT` delivered twice under its token; nothing else depends on it [5.1, 5.7] |
+| `fsync_after_insert = 1`, `fsync_part_directory = 1` | staged tables | a durable `control` row must not name staged rows a power loss could take: the design's 5.1 corrected (its "Corrections from the implementation") |
 | `async_insert = 0` | every statement | the default is 1 in this version [2.1] |
 | `wait_end_of_query = 1` | every statement | the status then tells of an error late in a statement [2.8]; observed here: 500 with the exception code, and without it 200 with a broken body |
 | `max_execution_time` (20 s) | every statement | a statement the client gave up is not stopped by that [2.8] |
 | `insert_deduplication_token = slot-<k>`, `insert_deduplicate = 1` | the commit | one block per slot [2.2, 5.2 step 3] |
-| `max_threads = 1`, `max_insert_threads = 1` | the commit, point reads | thread counts derived from the cores cost milliseconds per small statement [2.7] |
+| `max_threads = 1`, `max_insert_threads = 1` | the commit, a staged `INSERT`, point reads | thread counts derived from the cores cost milliseconds per small statement [2.7]; 8 to 14 ms per staged `INSERT` on 128 cores [E19] |
 | `insert_deduplication_token = <stage>/<n>` | a staged `INSERT` | a token of its own [5.2 step 2, 5.7] |
+
+What the durability of staged tables costs, per staged `INSERT` at the median, one thread per statement (experiment
+19 of the design, `19_staged_fsync.py`, run on the owned server both ways while the host was under load; the same rows
+into two tables that differ in the two settings only):
+
+| Staged `INSERT` | Native 26.10.4.207, root disk: without / with | Docker 26.10.4.207, 4 CPUs, data volume: without / with |
+|---|---|---|
+| 3 chunks, 3 KiB | 3.5 / 16.5 ms | 3.0 / 10.3 ms |
+| 1 chunk, 1 KiB | 3.6 / 17.0 ms | 2.9 / 9.5 ms |
+| 64 vectors of 1024 dimensions, 671 KiB | 8.8 / 17.2 ms | 8.3 / 12.2 ms |
+
+So 4 to 13 ms more per staged `INSERT`, as for a commit [2.1: 5 to 15 ms]. A Haystack item commit of the design's
+measurement (8 statements, one of them staged, 42 to 66 ms) becomes that much longer.
 
 Facts about ClickHouse 26.10.4.207 that the code depends on and the design does not state, each pinned by a case of
 `ClientServerSuite` or `EngineSuite`:
@@ -194,8 +208,6 @@ share only the table, a reader, five kills; bounded by counts of committed units
 
 ## Open points
 
-- Staged tables are created as section 5.1 writes them, without `fsync` settings. After a power loss a durable
-  `control` row could name a stage whose rows were lost.
 - A slot whose token was used up by a real `SIGKILL`, which the design's runs never met, was met here twice in about
   450 kills (both writers' blocks for the slot were in flight when the server died; the next unit found the slot empty
   after a 200 and took the next one). The engine handled it as designed.
