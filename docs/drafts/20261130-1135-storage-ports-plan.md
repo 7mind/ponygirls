@@ -64,7 +64,7 @@ lock, a constraint violation) cannot be implemented there; a port that names the
 | S2-P | Step 2: the design's port changes for the shared libraries and Haystack (read-only entry points, outcome-unknown and conflict failures, bounds, exclusion stated as effect) | `agent/ports-for-second-store` | started 2026-11-30 |
 | F2, F4-F10 | Chronicle: the remaining slices of the inventory, section 6.5 (F2 after F1; F8 after F1 and F2) | | not started |
 | H1 | Chronicle product correction (Q257, option A; Q258): `claimHead` asks for the owner's next candidate when the fenced UPDATE changes no row | `agent/claim-head-next-candidate` | on `agent/storage-ports`, not on `main` |
-| H2 | Blabber test correction for `EmberSuite` (Q259: setup in process, last wait `count == 0`, the fixture owns its HTTP client) | `agent/ember-suite-own-connection` | started 2026-11-30 |
+| H2 | Blabber test correction for `EmberSuite` (Q259: setup in process, last wait `count == 0`, the fixture owns its HTTP client) | `agent/ember-suite-own-connection` | on `agent/storage-ports`, not on `main` |
 | G1 | `shared/service-auth`: the in-memory storage implementations in main code; Haystack and Blabber without a test-to-test dependency; ports and PostgreSQL building blocks named in its README | `agent/service-auth-memory-main` | on `agent/storage-ports`, not on `main` (see Log) |
 | G2 | `shared/service-auth`: the PostgreSQL building blocks in a package of their own (imports in all four services; after F3a, to avoid conflicts in Chronicle) | | not started |
 | G3 | Manure: its hand-written in-memory accounts replaced by the library's logic over in-memory rows (needs a public facade in the library; G1's report lists the steps) | | not started |
@@ -158,6 +158,22 @@ from it and are merged into it; it is merged into `main` after `scripts/verify a
   Haystack first and run its contract suites against ClickHouse. Started: S2-E (the shared engine,
   `agent/clickhouse-runtime`) and S2-P (the port changes for the shared libraries and Haystack,
   `agent/ports-for-second-store`).
+- 2026-11-30 20:03 UTC: H2 merged (`EmberSuite`: setup in process, last wait `count == 0`, the fixture owns its
+  client; test code only). One-off evidence by its author: with the raw connection's release held, the corrected
+  cases fail (before the correction they passed after 29.8 s on the pooled connection's keep-alive); under
+  allocation pressure 0 failures in 800 runs of the three cases (22 in 300 before). No longer asserted, as a
+  consequence of the chosen option: that the client's pooled connection survives the raw one.
+- 2026-11-30 20:05 UTC: `main` had moved to `8319b0a4` (another session: Blabber's JVM suites delete their temp
+  files); merged into `agent/storage-ports` at `ff5e5fac`, no conflict; inner loop on that tree: `Test/compile`
+  exit 0, Blabber runner 20 suites, 670 cases, 0 failures.
+- 2026-11-30 20:12 UTC: landing run started on a detached worktree at `ff5e5fac` under the host's shared landing
+  and verification locks with a load gate (`.local/storage-ports/land-storage-ports.sh`, following the other
+  session's convention): `scripts/verify all`, then the two on-demand checks that guard what this tree changes
+  (`scripts/restart-acceptance.sh POOL`; the native indexing-recovery acceptance of `chronicle/tests`), then a
+  fast-forward of `main` only if every check exited 0 and `main` did not move. It carries D, F0, G1, F3a, F1, H1,
+  H2 and the documents.
+- Evidence that lived in ignored directories of slice worktrees is kept, untracked, under
+  `.local/storage-ports/evidence/` (H1, F1, H2). The traces of E2 were lost with its worktree.
 
 ## Owner decisions
 
@@ -175,14 +191,15 @@ from it and are merged into it; it is merged into `main` after `scripts/verify a
 - Q259: `EmberSuite` corrected by O3 with O1 (setup in process, `count == 0`, the fixture owns its client; no
   product code).
 - Q261: go on with the ClickHouse design on one self-hosted node; adopt the port changes; Haystack first.
-- Pending: Q262 (should the first probe of `claimHead` also run in a savepoint).
+- Q262: keep `claimHead` as built: no savepoint on an owner's first probe.
 - Owner instruction: ClickHouse runs in Docker for development; `distage-framework-docker` may manage it.
 
 ## Open points
 
-- No verification of record runs on `agent/storage-ports` before H1 and H2 are merged (Q255, Q256). Then:
-  `scripts/verify all` on the clean final tree, started in a later call than the last merge, printing head and
-  dirty count at start and end; land only on a pass.
+- H1 and H2 are merged (Q255, Q256), so verifications of record run again: on a clean detached worktree at the
+  exact commit, started in a later call than the last merge, under the shared locks, printing head, dirty count
+  and load at start and end; land only on a pass of `scripts/verify all` and of the on-demand checks that guard
+  what the tree changes.
 - Chronicle (inventory 4.9, read, not run): the start-up statement of `001.sql` that supersedes unfinished jobs
   of revisions older than their source's head has no lease condition, so a `migrate` or `serve-standby` started
   beside a running `serve` ends such jobs under that server's valid leases. Those jobs can no longer publish, so
