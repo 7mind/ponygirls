@@ -1,0 +1,519 @@
+package ponygirls.clickhouse
+
+import io.circe.Json
+import java.nio.charset.StandardCharsets
+import java.util.concurrent.CompletableFuture
+import scala.concurrent.duration.*
+import scala.util.control.NonFatal
+
+/** A bounded read of one kind in the order of the keys' UTF-8 bytes: the keys that start with `prefix` and lie strictly
+  * beyond `beyond` in the direction of the read (after it, or before it when `reverse`), at most `limit` of them. */
+final case class KeyRange(kind: String, prefix: String, beyond: Option[String], limit: Int, reverse: Boolean) {
+  private[clickhouse] def validate(): Unit = {
+    Rows.requireName(kind)
+    (prefix :: beyond.toList).foreach(Rows.requireText)
+    require(limit >= 1, "a range read is bounded")
+  }
+}
+
+/** What a unit of work reads: one state of the store, the state at the head the unit opened at (invariant I4: per kind
+  * and key the version with the greatest slot not above the head, unless it is deleted).
+  *
+  * Guarantees. Every read of the unit sees that state, whatever commits meanwhile, in this process or another, and
+  * sees no part of any other unit. Reads are exact.
+  *
+  * Limits. A snapshot is usable until the unit's deadline (the engine's unit duration from the opening read, by the
+  * server's clock): a later read fails `unit-too-long`. A read that the server or the network fails ends the unit
+  * `store-unavailable`; a unit whose read failed never commits, whatever its `work` returns.
+  */
+trait ReadView {
+  /** The slot of the newest header when the unit opened, 0 for an empty log. */
+  def head: Long
+  /** The server's clock at the opening read, in milliseconds since the epoch: the one clock for leases. */
+  def stamp: Long
+  /** The row of `kind` with `key` in the unit's state. */
+  def get(kind: String, key: String): Option[Row]
+  /** The rows of a range in the unit's state, in key order. */
+  def range(range: KeyRange): Vector[Row]
+  /** The rows of one stage of a staged table from ordinal `from` on, in ordinal order, at most `limit`. A staged row is
+    * part of the unit's state only through a row of that state that names its stage (invariant I5): the caller passes
+    * stage ids it read from such rows and no others. */
+  def staged(table: StagedTable, namespace: String, source: String, stage: String, from: Long, limit: Int): Vector[StagedRow]
+}
+
+/** What a unit of work that may write does. Its writes are the unit's own until the commit: its later reads see them
+  * (design 5.5), nobody else does.
+  *
+  * Guarantees. All writes of the unit become visible together, in one block of `control`, or not at all (I1). The unit
+  * commits only in the slot after the head it read, so nothing committed between its reads and its writes: they are one
+  * serial step (I6). A unit that writes nothing commits nothing and takes no slot.
+  *
+  * Limits. One block: the unit's row versions and their bytes are bounded (`unit-too-large`), and so is its duration
+  * from the opening read (`unit-too-long`).
+  */
+trait WriteView extends ReadView {
+  /** A new version of the row. A unit writes one version per kind and key: the last write wins. */
+  def put(row: Row): Unit
+  /** The row is absent from now on. */
+  def delete(kind: String, key: String): Unit
+  /** The unit relies on a lease that ends at `until` (milliseconds since the epoch, the server's clock): the server
+    * refuses the unit's block once the earliest such instant has passed (`lease-ended`). */
+  def relyOnLease(until: Long): Unit
+  /** Records a stage: returns its id for the row that will name it. The stage takes no more rows, and no other unit can
+    * record it, whatever becomes of this one. */
+  def record(stage: Stage): String
+  /** Stages opened here are used as any other; staging inside a unit holds the queue while it lasts. */
+  def staging: Staging
+}
+
+/** The bounds of a unit of work.
+  *
+  * @param duration how long a unit may last from its opening read; equal to the `not_stale` bound of the `control`
+  *   table, which is what the server enforces
+  * @param rows the row versions of one block, header included
+  * @param bytes the engine's measure of one block (an upper bound of what ClickHouse counts for it)
+  * @param repeatPause the pause between two attempts while a commit is in doubt
+  * @param chainPage headers read by one statement of the chain check
+  */
+final case class UnitLimits(duration: FiniteDuration, rows: Int, bytes: Long, repeatPause: FiniteDuration, chainPage: Int) {
+  def validate(): Unit = {
+    require(duration >= 1.second && duration <= 1.hour && duration.toMillis % 1000 == 0, "invalid unit duration")
+    require(rows >= 2 && rows <= UnitLimits.MaxRows, "invalid row bound")
+    require(bytes >= 1 && bytes <= UnitLimits.MaxBytes, "invalid byte bound")
+    require(repeatPause >= 1.millis && repeatPause <= 1.minute, "invalid repeat pause")
+    require(chainPage >= 1 && chainPage <= 1000000, "invalid chain page")
+  }
+}
+object UnitLimits {
+  /** One HTTP `INSERT` is one block and one part below 1 048 449 rows and below 256 MiB (design 2.1, `[O E14 B]`). */
+  val MaxRows = 1048448
+  val MaxBytes = 268402943L
+  val production: UnitLimits = UnitLimits(ControlTable.StaleSeconds.seconds, MaxRows, MaxBytes, 250.millis, 10000)
+}
+
+/** Time as the protocol uses it: a monotonic reading and a pause. */
+private[clickhouse] trait Pace {
+  def nanos(): Long
+  def pause(duration: FiniteDuration): Unit
+}
+private[clickhouse] object Pace {
+  val system: Pace = new Pace {
+    def nanos(): Long = System.nanoTime()
+    def pause(duration: FiniteDuration): Unit = Thread.sleep(duration.toMillis)
+  }
+}
+
+/** The fault of an engine (design 5.2 step 1: "a fault that stops the service"): once raised, every unit fails. */
+private[clickhouse] final class FaultLatch {
+  @volatile private var raised = false
+  def raise(): ClickHouseFailure = {
+    raised = true
+    ClickHouseFailure(ClickHouseFailure.Kind.Fault)
+  }
+  def check(): Unit = if (raised) throw ClickHouseFailure(ClickHouseFailure.Kind.Fault)
+}
+
+/** The opening read of a unit: the head, the server's stamp, the local reading before it was sent and the snapshot's
+  * deadline on the server's clock. */
+private[clickhouse] final case class Snapshot(head: Long, stamp: Long, openedAt: Long, deadline: Long)
+
+private[clickhouse] object Statements {
+  private val Point = List("max_threads" -> "1")
+  private val Commit = "'" + Rows.HeaderKind + "'"
+  /** `throwIf` raises this exception code; only the snapshot's deadline does so in the engine's statements. */
+  val Expired = 395
+  /** A scalar subquery is evaluated whatever the rest of the statement selects (observed: a plain condition is not
+    * when no row reaches it). */
+  private val Alive = "(SELECT throwIf(now64(3) > fromUnixTimestamp64Milli({deadline:Int64}), 'snapshot-expired')) = 0"
+  private val Version = "seq, key, deleted, body, s1, s2, n1, n2, toUnixTimestamp64Micro(t1) AS t1, a1, a2"
+
+  /** The head (the newest header, void or not) and the server's clock, in one statement (design 5.2 step 1). */
+  val headAndStamp: Statement = Statement(
+    s"SELECT ifNull((SELECT seq FROM control WHERE kind = $Commit ORDER BY key DESC LIMIT 1), 0) AS head, toUnixTimestamp64Milli(now64(3)) AS stamp FORMAT JSONEachRow",
+    Nil, Point, Payload.Alone)
+  val stamp: Statement = Statement("SELECT toUnixTimestamp64Milli(now64(3)) AS stamp FORMAT JSONEachRow", Nil, Point, Payload.Alone)
+
+  def register(session: String): Statement = Statement("INSERT INTO incarnation FORMAT JSONEachRow", Nil, Nil,
+    Payload.Rows((Json.obj("session" -> Json.fromString(session), "ok" -> Json.fromInt(1)).noSpaces + "\n").getBytes(StandardCharsets.UTF_8)))
+
+  /** One block into `control` under the slot's token (design 5.2 step 3). */
+  def commit(slot: Long, block: Array[Byte]): Statement = Statement("INSERT INTO control FORMAT JSONEachRow", Nil,
+    List("insert_deduplication_token" -> Rows.token(slot), "insert_deduplicate" -> "1", "max_threads" -> "1", "max_insert_threads" -> "1"), Payload.Rows(block))
+
+  /** The read-back (step 4): the commit id of the header in a slot. */
+  def slot(slot: Long): Statement = Statement(s"SELECT commit_id FROM control WHERE kind = $Commit AND key = {key:String} FORMAT JSONEachRow",
+    List("key" -> Parameter.Text(Rows.slotKey(slot))), Point, Payload.Alone)
+
+  /** The headers after `after` (all of them: `None`) up to `head`, in slot order. */
+  def headers(after: Option[Long], head: Long, limit: Int): Statement = Statement(
+    s"SELECT seq, prev FROM control WHERE kind = $Commit AND key > {after:String} AND key <= {head:String} ORDER BY key ASC LIMIT {limit:UInt64} FORMAT JSONEachRow",
+    List("after" -> Parameter.Text(after.fold("")(Rows.slotKey)), "head" -> Parameter.Text(Rows.slotKey(head)), "limit" -> Parameter.Whole(limit.toLong)), Point, Payload.Alone)
+
+  private def snapshot(at: Snapshot): List[(String, Parameter)] = List("head" -> Parameter.Whole(at.head), "deadline" -> Parameter.Whole(at.deadline))
+
+  /** The newest version of one key at the snapshot (design 5.5). */
+  def point(at: Snapshot, kind: String, key: String): Statement = Statement(
+    s"SELECT $Version FROM control WHERE kind = {kind:String} AND key = {key:String} AND seq <= {head:UInt64} AND $Alive ORDER BY seq DESC LIMIT 1 FORMAT JSONEachRow",
+    List("kind" -> Parameter.Text(kind), "key" -> Parameter.Text(key)) ++ snapshot(at), Point, Payload.Alone)
+
+  /** The newest version per key of a range at the snapshot, over the committed versions and the unit's own of that
+    * kind, which travel beside the statement as the table `overlay` (design 5.5). */
+  def range(at: Snapshot, range: KeyRange, own: Vector[Change]): Statement = {
+    val direction = if (range.reverse) "DESC" else "ASC"
+    val keys = "startsWith(key, {prefix:String})" + range.beyond.fold("")(_ => if (range.reverse) " AND key < {beyond:String}" else " AND key > {beyond:String}")
+    val committed = s"SELECT $Version FROM control WHERE kind = {kind:String} AND $keys AND seq <= {head:UInt64} AND $Alive"
+    val versions = if (own.isEmpty) committed else s"$committed UNION ALL SELECT seq, key, deleted, body, s1, s2, n1, n2, t1, a1, a2 FROM overlay WHERE $keys"
+    Statement(
+      s"SELECT key, body, s1, s2, n1, n2, t1, a1, a2 FROM (SELECT * FROM ($versions) ORDER BY key $direction, seq DESC LIMIT 1 BY key) WHERE deleted = 0 ORDER BY key $direction LIMIT {limit:UInt64} FORMAT JSONEachRow",
+      List("kind" -> Parameter.Text(range.kind), "prefix" -> Parameter.Text(range.prefix), "limit" -> Parameter.Whole(range.limit.toLong)) ++
+        range.beyond.map(key => "beyond" -> Parameter.Text(key)) ++ snapshot(at),
+      Nil, if (own.isEmpty) Payload.Alone else Payload.Table("overlay", Rows.OverlayStructure, Rows.overlay(at.head + 1, own)))
+  }
+
+  def stage(table: StagedTable, token: String, lines: Array[Byte]): Statement = Statement(s"INSERT INTO ${table.name} FORMAT JSONEachRow", Nil,
+    List("insert_deduplication_token" -> token, "insert_deduplicate" -> "1"), Payload.Rows(lines))
+
+  def staged(at: Snapshot, table: StagedTable, namespace: String, source: String, stage: String, from: Long, limit: Int): Statement = Statement(
+    s"SELECT ordinal, ${table.columns.map(_.name).mkString(", ")} FROM ${table.name} WHERE namespace = {namespace:String} AND source = {source:String} AND stage = {stage:String} " +
+      s"AND ordinal >= {from:UInt32} AND $Alive ORDER BY ordinal ASC LIMIT {limit:UInt64} FORMAT JSONEachRow",
+    List("namespace" -> Parameter.Text(namespace), "source" -> Parameter.Text(source), "stage" -> Parameter.Text(stage), "from" -> Parameter.Whole(from),
+      "limit" -> Parameter.Whole(limit.toLong), "deadline" -> Parameter.Whole(at.deadline)), Nil, Payload.Alone)
+
+  /** A statement outside a commit did not run to its end: nothing is in doubt, the caller may try again. */
+  def unavailable(answer: Answer): ClickHouseFailure = answer match {
+    case Answer.Failed(_, exception) => ClickHouseFailure(ClickHouseFailure.Kind.Unavailable, exception)
+    case Answer.Refused(_) => ClickHouseFailure(ClickHouseFailure.Kind.Unavailable, Some(Answer.ViolatedConstraint.toInt))
+    case _ => ClickHouseFailure(ClickHouseFailure.Kind.Unavailable)
+  }
+}
+
+/** The reads of a unit at its snapshot. The first failure is kept: a unit whose read failed must not commit. */
+private[clickhouse] final class Reads(client: ClickHouseClient, at: Snapshot) {
+  private var first: Option[ClickHouseFailure] = None
+  def failure: Option[ClickHouseFailure] = first
+
+  private def rows(statement: Statement): Vector[Record] = client.execute(statement) match {
+    case Answer.Done(rows) => rows
+    case other =>
+      val failed = other match {
+        case Answer.Failed(_, Some(Statements.Expired)) => ClickHouseFailure(ClickHouseFailure.Kind.UnitTooLong)
+        case _ => Statements.unavailable(other)
+      }
+      if (first.isEmpty) first = Some(failed)
+      throw failed
+  }
+  private def row(kind: String, record: Record): Row = Row(kind, record.text("key"), record.text("body"), Columns(record.text("s1"), record.text("s2"),
+    record.whole("n1"), record.whole("n2"), record.whole("t1"), record.texts("a1"), record.texts("a2")))
+
+  def point(kind: String, key: String): Option[Row] =
+    rows(Statements.point(at, kind, key)).headOption.filter(_.whole("deleted") == 0).map(row(kind, _))
+  def range(range: KeyRange, own: Vector[Change]): Vector[Row] = rows(Statements.range(at, range, own)).map(row(range.kind, _))
+  def staged(table: StagedTable, namespace: String, source: String, stage: String, from: Long, limit: Int): Vector[StagedRow] = {
+    require(limit >= 1, "a staged read is bounded")
+    rows(Statements.staged(at, table, namespace, source, stage, from, limit)).map { record =>
+      StagedRow(record.whole("ordinal"), table.columns.map {
+        case StagedColumn.Vector(name, _) => StagedValue.Vector(record.decimals(name))
+        case column => StagedValue.Text(record.text(column.name))
+      })
+    }
+  }
+}
+
+/** A unit's view: its snapshot and, when it may write, its own writes. Used by the one thread that runs `work`. */
+private[clickhouse] final class UnitView(reads: Reads, at: Snapshot, val staging: Staging, writing: Boolean) extends WriteView {
+  private val own = scala.collection.mutable.LinkedHashMap.empty[(String, String), Change]
+  private var validUntil = Rows.Forever
+  private var open = true
+
+  def changes: Vector[Change] = own.values.toVector
+  def lease: Long = validUntil
+  def close(): Unit = open = false
+  private def live(): Unit = if (!open) throw new IllegalStateException("the unit of work has ended")
+  private def mine(): Unit = {
+    live()
+    if (!writing) throw new IllegalStateException("the unit only reads")
+  }
+
+  def head: Long = at.head
+  def stamp: Long = at.stamp
+  def get(kind: String, key: String): Option[Row] = {
+    live()
+    Rows.requireName(kind)
+    own.get((kind, key)) match {
+      case Some(Change.Put(row)) => Some(row)
+      case Some(Change.Delete(_, _)) => None
+      case None => reads.point(kind, key)
+    }
+  }
+  def range(range: KeyRange): Vector[Row] = {
+    live()
+    range.validate()
+    reads.range(range, own.values.filter(_.kind == range.kind).toVector)
+  }
+  def staged(table: StagedTable, namespace: String, source: String, stage: String, from: Long, limit: Int): Vector[StagedRow] = {
+    live()
+    reads.staged(table, namespace, source, stage, from, limit)
+  }
+  def put(row: Row): Unit = {
+    mine()
+    row.validate()
+    own.remove((row.kind, row.key))
+    own.put((row.kind, row.key), Change.Put(row))
+  }
+  def delete(kind: String, key: String): Unit = {
+    mine()
+    Rows.requireName(kind)
+    Rows.requireText(key)
+    own.remove((kind, key))
+    own.put((kind, key), Change.Delete(kind, key))
+  }
+  def relyOnLease(until: Long): Unit = {
+    mine()
+    require(until >= 0 && until <= Rows.Forever, "a lease ends at a supported instant")
+    validUntil = validUntil.min(until)
+  }
+  def record(stage: Stage): String = {
+    mine()
+    stage.record()
+  }
+}
+
+/** Where the answer of a unit goes: completed once, by its result or by its failure. */
+private[clickhouse] final class Delivery[A](answer: CompletableFuture[A]) {
+  private var settled = false
+  def done: Boolean = settled
+  def succeed(value: A): Unit = if (!settled) { settled = true; answer.complete(value) }
+  def fail(error: Throwable): Unit = if (!settled) { settled = true; answer.completeExceptionally(error) }
+}
+
+/** Units that only read: the opening read and `work`, at a snapshot, without the queue and without registration. */
+private[clickhouse] final class Reader(client: ClickHouseClient, limits: UnitLimits, pace: Pace, staging: Staging, fault: FaultLatch) {
+  def run[A](work: ReadView => A): A = {
+    fault.check()
+    val at = Writer.open(client, limits, pace)
+    val reads = new Reads(client, at)
+    val view = new UnitView(reads, at, staging, writing = false)
+    val result = try work(view) finally view.close()
+    reads.failure.foreach(throw _)
+    result
+  }
+}
+
+/** The writer of one process: the commit protocol of design 5.2, one unit at a time. Not thread-safe: the engine's queue
+  * runs it on one thread.
+  *
+  * Registration. A session id is fresh, sent in one `INSERT INTO incarnation`, used in blocks only after that statement
+  * was acknowledged and never registered again; an id whose registration was not acknowledged is abandoned. It is
+  * registered only at the start of a unit, before the unit reads the head, so a block always carries an id that was
+  * registered before its snapshot was read.
+  */
+private[clickhouse] final class Writer(client: ClickHouseClient, statements: StatementLimits, limits: UnitLimits, pace: Pace, ids: () => String,
+  staging: Staging, fault: FaultLatch, stopping: () => Boolean) {
+  private var session: Option[String] = None
+  /** The last header up to which the chain was checked. */
+  private var known: Option[Long] = None
+
+  /** Runs one unit to its end and completes `answer` once: with the result of `work` after the unit committed (or wrote
+    * nothing), else with the failure. It returns only when the unit is resolved, which can be after the answer: a
+    * commit in doubt is told `outcome-unknown` at the unit's deadline and resolved afterwards (5.2 step 6). */
+  def run[A](work: WriteView => A, answer: CompletableFuture[A]): Unit = {
+    val delivery = new Delivery(answer)
+    try {
+      fault.check()
+      if (session.isEmpty) register()
+      val at = Writer.open(client, limits, pace)
+      verifyChain(at.head)
+      val reads = new Reads(client, at)
+      val view = new UnitView(reads, at, staging, writing = true)
+      val result = try work(view) finally view.close()
+      reads.failure.foreach(throw _)
+      val changes = view.changes
+      if (changes.isEmpty) delivery.succeed(result)
+      else if (changes.size + 1 > limits.rows || changes.iterator.map(Rows.measure).sum + Rows.RowOverheadBytes > limits.bytes)
+        delivery.fail(ClickHouseFailure(ClickHouseFailure.Kind.UnitTooLarge))
+      else if (pace.nanos() - at.openedAt > limits.duration.toNanos) delivery.fail(ClickHouseFailure(ClickHouseFailure.Kind.UnitTooLong))
+      else new Commit(at, changes, view.lease, result, delivery).run()
+    } catch { case NonFatal(error) => delivery.fail(error) }
+  }
+
+  private def register(): Unit = {
+    val id = ids()
+    client.execute(Statements.register(id)) match {
+      case Answer.Done(_) => session = Some(id)
+      case other => throw Statements.unavailable(other)
+    }
+  }
+
+  /** The headers since the last known head form a chain that ends at `head` (5.2 step 1); a break is the engine's
+    * fault. The first unit of a process checks from the first header that is there. */
+  private def verifyChain(head: Long): Unit = if (!known.contains(head)) {
+    if (known.exists(_ > head)) throw fault.raise()
+    var after = known
+    var more = head > 0
+    while (more) {
+      val links = client.execute(Statements.headers(after, head, limits.chainPage)) match {
+        case Answer.Done(rows) => rows.map(row => Chain.Link(row.whole("seq"), row.whole("prev")))
+        case other => throw Statements.unavailable(other)
+      }
+      Chain.check(after, links) match {
+        case Left(_) => throw fault.raise()
+        case Right(last) => after = last
+      }
+      more = links.size == limits.chainPage
+    }
+    if (head > 0 && !after.contains(head)) throw fault.raise()
+    known = Some(head)
+  }
+
+  private object Abandoned extends RuntimeException("the engine is closing", null, false, false)
+
+  /** The commit of one unit: steps 3 to 6. */
+  private final class Commit[A](at: Snapshot, changes: Vector[Change], validUntil: Long, result: A, delivery: Delivery[A]) {
+    private val writer = session.getOrElse(throw new IllegalStateException("a unit commits under a registered session"))
+    private val commitId = ids()
+    private val deadline = at.openedAt + limits.duration.toNanos
+    private var slot = at.head + 1
+    private var doubt = false
+    private var sent = false
+
+    def run(): Unit =
+      try attempts()
+      catch {
+        case Abandoned => delivery.fail(ClickHouseFailure(ClickHouseFailure.Kind.OutcomeUnknown))
+        case NonFatal(error) =>
+          // The unit is not resolved and cannot be: nothing may follow it.
+          fault.raise()
+          delivery.fail(error)
+      }
+
+    /** The block was sent and the unit is not resolved: its caller is told `outcome-unknown` once the deadline has
+      * passed. */
+    private def unresolved(): Unit =
+      if (sent && pace.nanos() >= deadline) delivery.fail(ClickHouseFailure(ClickHouseFailure.Kind.OutcomeUnknown))
+    /** Before a statement is sent again. A closing engine stops here: what is left is what a writer that crashed after
+      * its `INSERT` leaves (design 5.3). */
+    private def again(): Unit = {
+      unresolved()
+      if (stopping()) throw Abandoned
+      pace.pause(limits.repeatPause)
+    }
+    /** While the caller waits, a statement is not awaited beyond the unit's deadline. */
+    private def within(): FiniteDuration = {
+      unresolved()
+      if (delivery.done) statements.deadline else statements.deadline.min((deadline - pace.nanos()).nanos.max(1.milli))
+    }
+
+    private def committed(): Unit = {
+      known = Some(slot)
+      delivery.succeed(result)
+    }
+    private def absent(kind: ClickHouseFailure.Kind): Unit = delivery.fail(ClickHouseFailure(kind))
+    private def refusal(constraint: String): ClickHouseFailure.Kind =
+      if (constraint == ControlTable.Lease) ClickHouseFailure.Kind.LeaseEnded else ClickHouseFailure.Kind.UnitTooLong
+
+    /** The header in the slot, read until the server answers. Two headers in one slot break I2. */
+    private def holder(): Option[String] = {
+      var found: Option[Option[String]] = None
+      while (found.isEmpty) client.execute(Statements.slot(slot), within()) match {
+        case Answer.Done(rows) if rows.size <= 1 => found = Some(rows.headOption.map(_.text("commit_id")))
+        case Answer.Done(_) => throw fault.raise()
+        case _ => again()
+      }
+      found.flatten
+    }
+
+    private def header(id: String, void: Boolean, issuedAt: Long, until: Long): Header = Header(slot, at.head, id, void, writer, issuedAt, until)
+
+    /** Steps 3 to 6: the same block under the same token and session id until the server answers. */
+    private def attempts(): Unit = {
+      var resolved = false
+      while (!resolved) {
+        val block = Rows.block(header(commitId, void = false, at.stamp, validUntil), changes)
+        val wait = within()
+        sent = true
+        client.execute(Statements.commit(slot, block), wait) match {
+          case Answer.Done(_) =>
+            // Step 4. At most one of the attempts landed; the slot says whose block holds it.
+            holder() match {
+              case Some(id) if id == commitId => committed(); resolved = true
+              case Some(_) => absent(ClickHouseFailure.Kind.ConflictWithWriter); resolved = true
+              case None => slot += 1 // the token is used up without a block: the next slot, the same prev
+            }
+          case Answer.Refused(ControlTable.Registered) if !doubt =>
+            // Step 5. The server restarted since the writer registered: the next unit registers a fresh id.
+            session = None
+            absent(ClickHouseFailure.Kind.Unavailable)
+            resolved = true
+          case Answer.Refused(constraint @ (ControlTable.Lease | ControlTable.NotStale)) if !doubt =>
+            absent(refusal(constraint))
+            resolved = true
+          case Answer.Refused(ControlTable.Registered) =>
+            restartExit()
+            resolved = true
+          case Answer.Refused(constraint @ (ControlTable.Lease | ControlTable.NotStale)) =>
+            close(refusal(constraint))
+            resolved = true
+          case _ =>
+            // Step 6. Timeout, reset, any other error: the outcome of this attempt is not known.
+            doubt = true
+            again()
+        }
+      }
+    }
+
+    /** The restart exit: the server that answered does not know the id the unit's blocks carry and never will, so no
+      * attempt of the unit can land any more. A fresh id, then one read of the slot. No void header. */
+    private def restartExit(): Unit = {
+      session = None
+      while (session.isEmpty) {
+        try register()
+        catch { case _: ClickHouseFailure => again() }
+      }
+      if (holder().contains(commitId)) committed() else absent(ClickHouseFailure.Kind.Unavailable)
+    }
+
+    /** The close: the server that refused may be the one that knows the id, so an earlier attempt may still land there.
+      * The slot is decided for good, by a void header under the same token and session id if it is empty, before the
+      * unit is reported as not committed. */
+    private def close(why: ClickHouseFailure.Kind): Unit = {
+      var resolved = false
+      while (!resolved) holder() match {
+        case Some(id) if id == commitId => committed(); resolved = true
+        case Some(_) => absent(why); resolved = true
+        case None =>
+          client.execute(Statements.stamp, within()) match {
+            case Answer.Done(rows) if rows.size == 1 =>
+              val void = Rows.block(header(Rows.voidId(commitId), void = true, rows.head.whole("stamp"), Rows.Forever), Nil)
+              client.execute(Statements.commit(slot, void), within()) match {
+                case Answer.Done(_) =>
+                  holder() match {
+                    case Some(id) if id == commitId => committed()
+                    case Some(id) if id == Rows.voidId(commitId) =>
+                      known = Some(slot)
+                      absent(why)
+                    case _ => absent(why) // another writer's commit, or the token is used up without a block
+                  }
+                  resolved = true
+                case Answer.Refused(ControlTable.Registered) =>
+                  restartExit()
+                  resolved = true
+                case _ => again()
+              }
+            case _ => again()
+          }
+      }
+    }
+  }
+}
+private[clickhouse] object Writer {
+  /** The opening read (5.2 step 1): one statement returns the head and the server's clock. */
+  def open(client: ClickHouseClient, limits: UnitLimits, pace: Pace): Snapshot = {
+    val openedAt = pace.nanos()
+    client.execute(Statements.headAndStamp) match {
+      case Answer.Done(rows) if rows.size == 1 =>
+        val stamp = rows.head.whole("stamp")
+        Snapshot(rows.head.whole("head"), stamp, openedAt, stamp + limits.duration.toMillis)
+      case other => throw Statements.unavailable(other)
+    }
+  }
+}

@@ -1,0 +1,109 @@
+package ponygirls.clickhouse
+
+import java.net.http.{HttpClient, HttpRequest, HttpResponse}
+import java.nio.charset.StandardCharsets
+import java.nio.file.Files
+import scala.concurrent.duration.*
+
+/** The HTTP wire against a scripted server, no ClickHouse: what it sends, that it sends it once, and its deadline. */
+final class WireSuite extends munit.FunSuite {
+  private val Body = "SELECT 1".getBytes(StandardCharsets.UTF_8)
+  private def request(within: FiniteDuration): WireRequest = WireRequest(List("database" -> "d"), Body, None, within)
+  private def lost(send: => WireAnswer): Option[WireLost.Reason] = try { send; None } catch { case lost: WireLost => Some(lost.reason) }
+  private def wire(server: FakeServer): HttpWire = HttpWire(Endpoint(server.uri, "d", "someone", None), 5.seconds, 1024)
+
+  test("a statement whose connection closes without an answer is lost and was sent once") {
+    val server = new FakeServer((_, _) => FakeServer.Reply.Close)
+    val http = wire(server)
+    assertEquals(lost(http.send(request(5.seconds))), Some(WireLost.Reason.Connection))
+    http.close()
+    server.close()
+    assertEquals((server.connections.get, server.calls.map(_.method), server.incomplete.get), (1, List("POST"), 0))
+  }
+
+  // The case in which the JDK client repeats a request on its own: a kept connection that the server closes after the
+  // request was written to it and before any answer.
+  private def expiredConnection(second: (HttpWire, WireRequest) => WireAnswer): (Option[WireLost.Reason], FakeServer) = {
+    val server = new FakeServer((index, _) => if (index == 2) FakeServer.Reply.Close else FakeServer.ok)
+    val http = wire(server)
+    assertEquals(http.send(request(5.seconds)).status, 200)
+    val outcome = lost(second(http, request(5.seconds)))
+    http.close()
+    server.close()
+    (outcome, server)
+  }
+
+  test("a statement written to a kept connection that then closes is lost and is not sent again") {
+    val (outcome, server) = expiredConnection(_.send(_))
+    assertEquals(outcome, Some(WireLost.Reason.Connection))
+    assertEquals((server.connections.get, server.calls.size, server.incomplete.get), (1, 2, 0))
+  }
+
+  test("where the JDK client repeats a request (a GET), the body that is sent once makes the repeat incomplete") {
+    // The control: the same case with the JDK client alone. It sends the request again on a new connection.
+    val control = new FakeServer((index, _) => if (index == 2) FakeServer.Reply.Close else FakeServer.ok)
+    val jdk = HttpClient.newBuilder().version(HttpClient.Version.HTTP_1_1).build()
+    def get(): Int = jdk.send(HttpRequest.newBuilder(control.uri).method("GET", HttpRequest.BodyPublishers.ofByteArray(Body)).build(),
+      HttpResponse.BodyHandlers.discarding()).statusCode
+    assertEquals((get(), get()), (200, 200))
+    jdk.close()
+    control.close()
+    assertEquals((control.connections.get, control.calls.size), (2, 3), "the JDK client did not repeat the GET: the case no longer provokes a repeat")
+
+    // The wire, made to send a GET: the client opens the second connection, and the statement does not arrive on it.
+    val (outcome, server) = expiredConnection(_.exchange("GET", _))
+    assertEquals(outcome, Some(WireLost.Reason.Connection))
+    assertEquals((server.connections.get, server.calls.size, server.incomplete.get), (2, 2, 1))
+  }
+
+  test("the wait for an answer ends at the request's deadline and not before") {
+    val server = new FakeServer((_, _) => FakeServer.Reply.Silence)
+    val http = wire(server)
+    val within = 300.millis
+    val started = System.nanoTime()
+    assertEquals(lost(http.send(request(within))), Some(WireLost.Reason.Deadline))
+    val elapsed = (System.nanoTime() - started).nanos
+    http.close()
+    server.close()
+    assert(elapsed >= within && elapsed < within + 2.seconds, s"gave up after $elapsed")
+    assertEquals(server.calls.size, 1)
+  }
+
+  test("the user and the password of the file travel as headers; an unreadable file loses the request before it is sent") {
+    val file = Files.createTempFile("ponygirls-ch-password-", "")
+    try {
+      Files.writeString(file, "a secret\n")
+      val server = new FakeServer((_, _) => FakeServer.ok)
+      val http = HttpWire(Endpoint(server.uri, "d", "someone", Some(file)), 5.seconds, 1024)
+      assertEquals(http.send(request(5.seconds)).status, 200)
+      Files.delete(file)
+      assertEquals(lost(http.send(request(5.seconds))), Some(WireLost.Reason.Credential))
+      http.close()
+      server.close()
+      assertEquals(server.calls.map(call => (call.headers.get("x-clickhouse-user"), call.headers.get("x-clickhouse-key"), call.target, call.text)),
+        List((Some("someone"), Some("a secret"), "/?database=d", "SELECT 1")))
+    } finally { Files.deleteIfExists(file); () }
+  }
+
+  test("the status, the exception code and the body of an answer are returned; a body above the bound is not accepted") {
+    val server = new FakeServer((index, _) => if (index == 1) FakeServer.Reply.Status(500, Some("469"), "refused") else FakeServer.Reply.Status(200, None, "x" * 1025))
+    val http = wire(server)
+    val answer = http.send(request(5.seconds))
+    assertEquals((answer.status, answer.exceptionCode, new String(answer.body, StandardCharsets.UTF_8)), (500, Some("469"), "refused"))
+    assertEquals(lost(http.send(request(5.seconds))), Some(WireLost.Reason.Connection))
+    http.close()
+    server.close()
+  }
+
+  test("an endpoint with credentials or a path in its URI, or a database that is not a plain name, is refused") {
+    def invalid(uri: String, database: String): Boolean =
+      try { Endpoint(java.net.URI.create(uri), database, "someone", None).validate(); false } catch { case _: IllegalArgumentException => true }
+    assert(!invalid("http://127.0.0.1:8123", "service_1"))
+    assert(invalid("http://user:secret@127.0.0.1:8123", "service"))
+    assert(invalid("http://127.0.0.1:8123/?password=secret", "service"))
+    assert(invalid("http://127.0.0.1:8123/path", "service"))
+    assert(invalid("ftp://127.0.0.1", "service"))
+    assert(invalid("http://127.0.0.1:8123", "a.b"))
+    assert(invalid("http://127.0.0.1:8123", "a'b"))
+  }
+}
