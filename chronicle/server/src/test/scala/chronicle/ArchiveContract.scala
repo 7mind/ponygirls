@@ -8,29 +8,29 @@ final class DummyArchive(config: Config,catalog: IndexProfileCatalog) extends Se
   def retireGeneration(id: UUID): Unit = synchronized { retired+=id; () }
   def readMessageContext(reader: String,id: UUID,view: ContentView,anchor: Span,beforeBytes: Int,afterBytes: Int,budget: ReadBudget): MessageContextResult = synchronized {
     MessageContextPolicy.validate(anchor,beforeBytes,afterBytes)
+    val bounded=MessageContextPolicy.budget(budget)
+    bounded.admit(viewBytes(reader,id))
     val selected=selectView(reader,id,Some(view))
-    DummyMessageContext.read(id,selected,revisions((id,selected.revision)).messages,anchor,beforeBytes,afterBytes,budget)
+    DummyMessageContext.read(id,selected,revisions((id,selected.revision)).messages,anchor,beforeBytes,afterBytes,bounded)
+  }
+  /** What a read of a session's content charges first: the session's current view, a derived value (JsonUtf8Size). */
+  private def viewBytes(reader: String,id: UUID): Long = {
+    val current=head(reader,id)
+    val generation=published.get(id).flatMap(_._1.generationId)
+    JsonUtf8Size(io.circe.Json.obj("revision"->io.circe.Json.fromInt(current.revision),"published"->generation.map(id => io.circe.Json.fromString(id.toString)).getOrElse(io.circe.Json.Null),"indexed"->current.indexed.map(io.circe.Json.fromInt).getOrElse(io.circe.Json.Null)))
   }
   private val messageSearchCursors=new MessageSearchCursors
   def searchSessionMessages(reader: String,id: UUID,selector: ContentView,literal: String,cursor: Option[String],limit: Int,budget: ReadBudget): SessionMessageSearchResult = synchronized {
     SessionMessageSearchPolicy.validate(literal,cursor,limit)
-    val current=head(reader,id)
-    val generation=published.get(id).flatMap(_._1.generationId)
-    budget.admit(JsonUtf8Size(io.circe.Json.obj("revision"->io.circe.Json.fromInt(current.revision),"published"->generation.map(id => io.circe.Json.fromString(id.toString)).getOrElse(io.circe.Json.Null),"indexed"->current.indexed.map(io.circe.Json.fromInt).getOrElse(io.circe.Json.Null))))
+    budget.admit(viewBytes(reader,id))
     val view=selectView(reader,id,Some(selector))
     val after=messageSearchCursors.decode(reader,id,view,literal,cursor)
     val query=SnapshotProjection.text(literal).toLowerCase(java.util.Locale.ROOT)
     val selected=revisions((id,view.revision)).messages.iterator.zipWithIndex
       .filter { (message,position) => position>after && message.text.toLowerCase(java.util.Locale.ROOT).contains(query) }
       .take(limit+1).map { (message,position) => MessageSearchHit(message.id,position) }.toList
-    val bytes=selected.map { hit =>
-      // Match selected-source jsonb::text framing (two colon spaces and one comma space).
-      // PostgreSQL leaves DEL/C1 scalars literal; Circe additionally escapes those controls.
-      val extraControlEscapes=hit.messageId.iterator.map { char =>
-        if(char=='\u007f') 5L else if(char>='\u0080' && char<='\u009f') 4L else 0L
-      }.sum
-      JsonUtf8Size(Wire.encode(MessageSearchHit.codecJson,hit))+3L-extraControlEscapes
-    }.sum
+    // Every selected locator, the lookahead included, is a row of the selection: charged by the read budget's measure.
+    val bytes=selected.map(hit => ReadBudget.bytes(Wire.encode(MessageSearchHit.codecJson,hit))).sum
     SessionMessageSearchPolicy.locatorBytes(bytes); budget.admit(bytes)
     val hits=selected.take(limit)
     val next=if(selected.size>limit) hits.lastOption.map(hit => messageSearchCursors.encode(reader,id,view,literal,hit.position)) else None

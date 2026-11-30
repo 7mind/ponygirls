@@ -5,6 +5,15 @@ import java.sql.Connection
 import java.util.UUID
 import ponygirls.runtime.ServerTimeout
 
+/** The source text around an anchor of one message. What the read charges its budget ([[ReadBudget]]), in this order,
+  * on every backend: the session's view, a derived value (the JSON `{"revision","published","indexed"}`: the head
+  * revision, the published generation and its revision, absent as `null`); the anchor's locator row
+  * `{"position","bytes","total","valid"}` (nothing when the session has no such message); for each side that has a byte
+  * budget, the side before the anchor first, the size rows `{"position","bytes"}` of the up to four messages next to
+  * the anchor's on that side, one charge a side; then for each such side, in the same order, a row `{"boundary"}` for
+  * every message the side reads, each its own charge; then the excerpt rows
+  * `{"source": {"messageId","messagePosition","start","end"},"role","text"}` in one charge. Whatever the caller's budget,
+  * these sources are at most MessageContextPolicy.maximumSourceBytes ([[MessageContextPolicy.budget]]). */
 trait ContextReader {
   final def readMessageContext(reader: String,id: UUID,view: ContentView,anchor: Span,beforeBytes: Int,afterBytes: Int): MessageContextResult =
     readMessageContext(reader,id,view,anchor,beforeBytes,afterBytes,ReadBudget.unrestricted)
@@ -28,21 +37,26 @@ object MessageContextPolicy {
     Check(JsonUtf8Size(Wire.encode(Result.codecJson,Result.MessageContext(value)))<=maximumResultBytes,"read-budget","context result exceeds byte budget")
     value
   }
+  /** The budget of one context read: admitted whatever its caller's is, at most `maximumSourceBytes` of sources, each
+    * charge passed on to the caller's budget. */
+  def budget(caller: ReadBudget): ReadBudget = {
+    var consumed=0L
+    ReadBudget.admitted(new ReadAdmission {
+      def consume(bytes: Long): Unit = {
+        val next=ReadSources.sum(List(consumed,bytes))
+        Check(next<=maximumSourceBytes,"read-budget","context source byte budget exceeded")
+        caller.admit(bytes)
+        consumed=next
+      }
+    })
+  }
 }
 private[chronicle] final class PostgresContextReader(db: Database,archive: PostgresArchive) extends ContextReader {
   private final case class MessageSize(position: Int,bytes: Int)
   private final case class Range(position: Int,start: Int,end: Int)
   def readMessageContext(reader: String,id: UUID,selector: ContentView,anchor: Span,beforeBytes: Int,afterBytes: Int,budget: ReadBudget): MessageContextResult = {
     MessageContextPolicy.validate(anchor,beforeBytes,afterBytes)
-    var consumed=0L
-    val bounded=ReadMaterialization.admitted(new ReadAdmission {
-      def consume(bytes: Long): Unit = {
-        val next=ReadSources.sum(List(consumed,bytes))
-        Check(next<=MessageContextPolicy.maximumSourceBytes,"read-budget","context source byte budget exceeded")
-        budget.admit(bytes)
-        consumed=next
-      }
-    })
+    val bounded=ReadMaterialization(MessageContextPolicy.budget(budget))
     try IndexedRead.transaction(db,selector.generationId.nonEmpty) { c =>
       Sql.rows(c,ServerTimeout.tightenTransaction(ServerTimeout.Statement),MessageContextPolicy.statementDeadlineMillis)(_ => ())
       val (view,content)=archive.selectContent(c,reader,id,Some(selector),bounded)

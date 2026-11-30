@@ -12,6 +12,12 @@ import javax.crypto.spec.SecretKeySpec
 import ponygirls.runtime.ServerTimeout
 import scala.util.Try
 
+/** Find: the messages of one session's revision that contain a literal. What the read charges its budget
+  * ([[ReadBudget]]), in this order, on every backend: the session's view, a derived value (the JSON
+  * `{"revision","published","indexed"}`: the head revision, the published generation and its revision, absent as `null`);
+  * then, in one charge, the selected locator rows `{"messageId","position"}`, the lookahead row of a further page
+  * included (0 when nothing matches). Whatever the caller's budget, the locators of one read are at most
+  * SessionMessageSearchPolicy.maximumLocatorBytes. */
 trait MessageSearchReader {
   final def searchSessionMessages(reader: String,id: UUID,view: ContentView,literal: String,cursor: Option[String],limit: Int): SessionMessageSearchResult =
     searchSessionMessages(reader,id,view,literal,cursor,limit,ReadBudget.unrestricted)
