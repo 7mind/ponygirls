@@ -65,7 +65,6 @@ lock, a constraint violation) cannot be implemented there; a port that names the
 | F2 | Chronicle: the session reads behind a port (`SessionReads`); `Application` takes traits for them; the reads on both stores | `agent/chronicle-session-reads` | started 2026-11-30 |
 | F7 | Chronicle: the claim in both orders behind the port; eligibility and order as pure rules; the in-memory archive claims in both orders; claim-order cases on both stores | `agent/chronicle-claim-order-memory` | started 2026-11-30 |
 | F9 | Chronicle: publication completed in the in-memory archive (incremental parent, lineage, retirement, reuse, resumption); the publication's guarantees on the port | `agent/chronicle-publication-memory` | started 2026-11-30 |
-| F11 | Chronicle: the text fold and Find's matching rule defined by the port and pinned against PostgreSQL (Q254) | `agent/chronicle-text-fold` | started 2026-11-30 |
 | F4, F5, F6, F8, F10 | Chronicle: epochs, maintenance and lifecycle (after F2); accounts and owner mutations (after F2, F4); uploads and raw (after F2, F5); search in memory (after F2, F11); the boundary enforced by the build (last) | | not started |
 | H1 | Chronicle product correction (Q257, option A; Q258): `claimHead` asks for the owner's next candidate when the fenced UPDATE changes no row | `agent/claim-head-next-candidate` | on `main` (`ff5e5fac`), 2026-11-30 |
 | H2 | Blabber test correction for `EmberSuite` (Q259: setup in process, last wait `count == 0`, the fixture owns its HTTP client) | `agent/ember-suite-own-connection` | on `main` (`ff5e5fac`), 2026-11-30 |
@@ -213,6 +212,15 @@ from it and are merged into it; it is merged into `main` after `scripts/verify a
 - 2026-11-30 22:17 UTC: S2-E passed its first review (module `shared/clickhouse-runtime`, check
   `clickhouse-runtime-jvm` built in the sandbox: 10 suites, 98 cases). A follow-up runs before the merge: the
   review's five advisories, durable staged tables, an entry point for an adapter's own `SELECT` at the snapshot.
+- 2026-11-30 23:10 UTC: F11 merged (reviewed, approved): `TextFold.fold`, `TextFold.position` and
+  `SessionMessageSearchPolicy.matches` define the fold and Find's rule. Measured against PostgreSQL 18.7 (Unicode
+  16.0) over every scalar value: the JVM's `toLowerCase(Locale.ROOT)` differs from PostgreSQL only at a capital
+  sigma in context (75,138 of 926,929 texts), so no table was needed; the sigma rule is written out. Its author's
+  runs: complete Chronicle runner 183 suites, 1,760 cases; fast 52 suites, 558 cases. Carried forward: the fold
+  follows the JDK's Unicode data (a JDK or PostgreSQL on another Unicode version fails the pinning tests, and then
+  the owner decides between a committed table and upgrading both together); a ClickHouse adapter must fold in the
+  adapter with `TextFold`; `chronicle/CONTRACT.md` still words both rules as PostgreSQL's functions.
+- 2026-11-30 22:57 UTC: landing run for S2-P started on a detached worktree at `5e90aa4d`.
 
 ## Owner decisions
 
