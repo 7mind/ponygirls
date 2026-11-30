@@ -96,9 +96,9 @@ final class PostgresStore(val config: Config,val catalog: IndexProfileCatalog,va
   def now: Instant = db.transaction(c => Sql.one(c,"SELECT clock_timestamp()")(_.getTimestamp(1).toInstant).get)
   /** The database's clock runs on by itself: every stored end of a lease or a hold moves back instead. */
   def advance(duration: FiniteDuration): Unit = db.transaction { c => Sql.exec(c,"UPDATE ch_jobs SET lease_until=lease_until-?*interval '1 microsecond' WHERE lease_until IS NOT NULL",duration.toMicros); () }
-  def retry(job: UUID): Unit = db.transaction { c =>
-    Jobs.retry(c,Sql.one(c,"SELECT s.owner FROM ch_jobs j JOIN ch_sources s ON s.id=j.session_id WHERE j.id=?",job)(_.getString(1)).get,job)
-  }
+  /** The archive's own retry of the job for its owner (PostgresArchive.retry: the owner's target profile executable here,
+    * then Jobs.retry), as the suites called it before they asked a store. */
+  def retry(job: UUID): Unit = postgres.retry(db.transaction(c => Sql.one(c,"SELECT s.owner FROM ch_jobs j JOIN ch_sources s ON s.id=j.session_id WHERE j.id=?",job)(_.getString(1)).get),job)
   def retarget(owner: String,profile: String): Unit = db.transaction { c => Sql.exec(c,"UPDATE ch_owner_targets SET profile=?,epoch=epoch+1 WHERE owner=?",profile,owner); () }
   private def instant(r: java.sql.ResultSet,column: Int): Option[Instant] = Option(r.getObject(column,classOf[java.time.OffsetDateTime])).map(_.toInstant)
   private def flag(r: java.sql.ResultSet,column: Int): Option[Boolean] = Option(r.getObject(column,classOf[java.lang.Boolean])).map(_.booleanValue)
