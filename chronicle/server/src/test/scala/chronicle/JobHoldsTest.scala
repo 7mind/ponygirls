@@ -142,21 +142,30 @@ abstract class JobHoldsContract(adapter: StoreAdapter) extends munit.FunSuite {
     assertEquals(f.archive.holdTransient(last,Some(stage),deadline),exhausted); val failed=f.job(id)
     assertEquals(f.archive.holdTransient(last,Some(stage),deadline),exhausted); assertEquals(f.job(id),failed)
   }}
-  // A job of an older revision whose claim keeps its lease: what each record makes of it.
-  private val superseded=JobRecord(JobState.Failed,1,Some(Jobs.supersededRevision),None,0,None)
-  List[(String,(SessionArchive,Claim) => Any,Any,JobRecord)](
-    ("a transient failure ends it superseded",(a,c) => a.holdTransient(c,Some(stage),deadline),TransientOutcome.Ended,superseded),
-    ("a provider failure that would be held ends it superseded",(a,c) => a.holdProvider(c,charged,deadline),ProviderOutcome.Ended,superseded),
-    ("a charged failure that would be queued again ends it superseded",(a,c) => a.fail(c,"model-timeout",IndexingStage.Annotation),(),superseded),
-    ("a provider failure at its window's last reservation fails it with the failure's code",(a,c) => a.holdProvider(c,refused.copy(reservation=Some(AnnotationAttempts.reservationLimit)),deadline),
+  // A job of an older revision whose claim keeps its lease: what each record makes of it, at the job's first attempt and at
+  // its last (`attempts`: the attempts charged when the failure is recorded). The rule of `fail` is stated twice, in the
+  // statements of PostgresArchive.failAt and in FailureRecord.failure for the stores that read the facts out: the rows of
+  // the last attempt are where the two could part unnoticed.
+  private def superseded(attempts: Int): JobRecord = JobRecord(JobState.Failed,attempts,Some(Jobs.supersededRevision),None,0,None)
+  List[(String,Int,(SessionArchive,Claim) => Any,Any,JobRecord)](
+    ("a transient failure ends it superseded",1,(a,c) => a.holdTransient(c,Some(stage),deadline),TransientOutcome.Ended,superseded(1)),
+    ("a provider failure that would be held ends it superseded",1,(a,c) => a.holdProvider(c,charged,deadline),ProviderOutcome.Ended,superseded(1)),
+    ("a charged failure that would be queued again ends it superseded",1,(a,c) => a.fail(c,"model-timeout",IndexingStage.Annotation),(),superseded(1)),
+    ("a provider failure at its window's last reservation fails it with the failure's code",1,(a,c) => a.holdProvider(c,refused.copy(reservation=Some(AnnotationAttempts.reservationLimit)),deadline),
       ProviderOutcome.Failed(1,Some(ProviderTerminal.ReservationLimit)),JobRecord(JobState.Failed,0,Some("model-http"),Some(IndexingStage.Annotation),1,None)),
-    ("a failure with a terminal code fails it with that code",(a,c) => a.fail(c,AnnotationAttempts.exhaustedCode,IndexingStage.Annotation),(),
-      JobRecord(JobState.Failed,1,Some(AnnotationAttempts.exhaustedCode),Some(IndexingStage.Annotation),0,None))
-  ).foreach { (name,record,outcome,left) =>
+    ("a failure with a terminal code fails it with that code",1,(a,c) => a.fail(c,AnnotationAttempts.exhaustedCode,IndexingStage.Annotation),(),
+      JobRecord(JobState.Failed,1,Some(AnnotationAttempts.exhaustedCode),Some(IndexingStage.Annotation),0,None)),
+    ("a charged failure of its last attempt fails it with the failure's code, the attempts kept, and does not end it superseded",Jobs.attemptLimit,(a,c) => a.fail(c,"worker-fault",IndexingStage.Embedding),(),
+      JobRecord(JobState.Failed,Jobs.attemptLimit,Some("worker-fault"),Some(IndexingStage.Embedding),0,None)),
+    ("a charged provider failure of its last attempt fails it with the failure's code, the attempts kept",Jobs.attemptLimit,(a,c) => a.holdProvider(c,charged,deadline),
+      ProviderOutcome.Failed(1,Some(ProviderTerminal.AttemptLimit)),JobRecord(JobState.Failed,Jobs.attemptLimit,Some("model-timeout"),Some(IndexingStage.Embedding),1,None)),
+    ("a provider's refusal of its last attempt, which would be held, ends it superseded",Jobs.attemptLimit,(a,c) => a.holdProvider(c,refused,deadline),ProviderOutcome.Ended,superseded(Jobs.attemptLimit)),
+    ("a transient failure of its last attempt ends it superseded",Jobs.attemptLimit,(a,c) => a.holdTransient(c,Some(stage),deadline),TransientOutcome.Ended,superseded(Jobs.attemptLimit))
+  ).foreach { (name,attempts,record,outcome,left) =>
     test(s"a job of an older revision is never held nor queued again: $name, and the head's job is claimed next") { withStore { f =>
-      val request=Fixtures.snapshot(); val older=f.archive.ingest("a",request); val first=claim(f).get
+      val request=Fixtures.snapshot(); val older=f.archive.ingest("a",request); charge(f,attempts-1); val first=claim(f).get
       val head=f.archive.ingest("a",request.copy(requestId=UUID.randomUUID(),expectedRevision=1))
-      assertEquals(f.job(older.jobId).state,JobState.Running,"a Running job with a valid lease keeps its claim under a newer head")
+      assertEquals((f.job(older.jobId).state,f.job(older.jobId).attempts),(JobState.Running,attempts),"a Running job with a valid lease keeps its claim under a newer head")
       assertEquals(record(f.archive,first),outcome)
       assertEquals(f.job(older.jobId),left)
       assertEquals(claim(f).map(_.jobId),Some(head.jobId))
