@@ -125,8 +125,10 @@ What the ports say of a store that is not PostgreSQL, which PostgreSQL keeps as 
 - **What the callers do.** The routes answer every failure of the store `503 unavailable` (the account plane with
   `Retry-After`), whatever its class, and never say whether a write took effect; `ItemService.put` raises it and
   notifies nobody. A client that wrote sends the same request again under the same request id: it gets the recorded
-  outcome if the write took effect, a fresh decision if it did not. The indexing worker ends the attempt, names the
-  store's code in its event and returns the job with its back-off; a failed claim is made again after the poll
+  outcome if the write took effect, a fresh decision if it did not. The indexing worker makes a unit of a claimed job
+  that was refused for another writer (`conflict-with-writer`) again at once, within the attempt, at no cost to the
+  job, and says so in its log (`retrieval indexing unit repeated`); for every other failure it ends the attempt, names
+  the store's code in its event and returns the job with its back-off. A failed claim is made again after the poll
   interval. `StartFailure` prints the class's code for a failure at start-up.
 - **Exclusion is stated by its effect.** Commits of one item or one identity are each decided against what the ones
   before left, or fail with `conflict-with-writer`; `migrate` called concurrently takes effect once, and another call
