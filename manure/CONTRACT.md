@@ -64,11 +64,14 @@
 
 > **The lock's answer and the unlock key (Q246):** While an imperative account's password lock holds, its sign-in
 > answers as an unknown login does (`401 unauthorized`, no `Retry-After`), unless the request carries the right
-> password and an accepted TOTP code, which signs in (or answers `pending-approval`); recovery while its lock holds
-> answers as for an unknown name. The rules are the shared module's ([`docs/account-auth.md`](docs/account-auth.md),
+> password and an accepted TOTP code, which signs in (or answers `pending-approval`); a request with a code writes the
+> account's row once whatever its factors, and a failing write answers `503 unavailable` with `Retry-After` whatever
+> its factors; recovery while its lock holds answers as for an unknown name. The rules are the shared module's ([`docs/account-auth.md`](docs/account-auth.md),
 > "Login and limits"). The artifact unlock throttle (`unlock_rate_per_min`) keys on the artifact and the client as
-> §5.8 resolves it, counted by the same bucket as sign-in, no longer on the socket peer: behind the trusted proxy one
-> client's spent attempts no longer refuse another client of the same artifact. This is not a deployment authorization.
+> §5.8 resolves it, counted by the same bucket as sign-in, no longer on the socket peer: behind the trusted proxy the
+> clients of an artifact no longer share one attempt counter. The table's rule stands: a new key is refused while the
+> table (`rate_map_max_entries`, shared with the mutation and navigation keys) is full, so a client can still be
+> refused because others filled it. This is not a deployment authorization.
 
 # manure — file & directory hosting (v0.2.0, amended)
 
@@ -604,8 +607,10 @@ closed. No URL alone opts in. Redirect and credential-forwarding rules remain.
   the client is the socket peer, as it is when the trusted proxy sends no
   usable element. A client is counted by its IPv4 address, or an IPv6
   address by its /64. The artifact unlock throttle keys on the artifact
-  and that client (its bucket), so behind the proxy each client of an
-  artifact has its own limit. Authenticated throttling keys on the principal.
+  and that client (its bucket), so behind the proxy the clients of an
+  artifact no longer share one attempt counter; a new key is still refused
+  while the shared throttle table is full (§3, `rate_map_max_entries`).
+  Authenticated throttling keys on the principal.
 - The edge MUST set the address of its own client as the right-most
   element of `X-Forwarded-For` (nginx: `proxy_set_header X-Forwarded-For
   $remote_addr`, or `$proxy_add_x_forwarded_for` to append), and its own

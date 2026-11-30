@@ -290,7 +290,10 @@ class AccountHttpTest extends ContractSuite {
         _=assertEquals(wrong.map(_._1.status),Vector.fill(ponygirls.auth.LockSchedule.Password.threshold)(Status.Unauthorized))
         locked<-h.loginFrom("192.0.2.1","carol",UserPassword)
         unknown<-h.loginFrom("192.0.2.2","nobody",UserPassword)
-        _=assertEquals(answer(locked),answer(unknown),"(status, body, headers) of the locked account and of the unknown name")
+        (lockedWhole,unknownWhole)=(answer(locked),answer(unknown))
+        differing=(lockedWhole._3.map(_._1)++unknownWhole._3.map(_._1)).distinct.filter(name=>lockedWhole._3.filter(_._1==name)!=unknownWhole._3.filter(_._1==name))
+        _=assert(lockedWhole==unknownWhole,s"the locked account's reply differs from the unknown name's: status ${lockedWhole._1} for ${unknownWhole._1}, "+
+          s"body ${lockedWhole._2.length} for ${unknownWhole._2.length} characters, equal ${lockedWhole._2==unknownWhole._2}; headers differing: ${differing.mkString(",")}")
         _=assertEquals((locked._1.status,locked._1.headers.get(CIString("Retry-After"))),(Status.Unauthorized,None))
       }yield()
     }
