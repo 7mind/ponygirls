@@ -10,6 +10,7 @@ chronicle.ClaimOrderColumnsDummyTest
 chronicle.ClaimOrderColumnsWaitingDummyTest
 chronicle.ClaimOrderDummyTest
 chronicle.ClaimOrderLaneDummyTest
+chronicle.ClaimOrderLargeContinuationDummyTest
 chronicle.ClaimOrderLargeDummyTest
 chronicle.ClaimOrderReplayDummyTest
 chronicle.ClaimOrderRerunDummyTest
