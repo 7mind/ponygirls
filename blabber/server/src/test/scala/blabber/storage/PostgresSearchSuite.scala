@@ -29,7 +29,7 @@ import scala.util.chaining.*
   * its worker, the transactions of a post, a sweep and a search, and what the tables hold. */
 final class PostgresSearchSuite extends ChatSuite {
   private val temp = new TempPaths
-  override def afterEach(context: AfterEach): Unit = temp.release()
+  override def afterEach(context: AfterEach): Unit = try temp.release() finally super.afterEach(context)
   /** The index with the scripted endpoint's profile and the production ranking window. */
   private val embeddedIndex: PostgresRetrieval = SearchIndex.create(Projection, Some(ScriptedEmbedding.space), IndexingPolicy.defaults)
   /** The configuration's answer off: no account's messages are found or embedded while none has chosen otherwise. */
