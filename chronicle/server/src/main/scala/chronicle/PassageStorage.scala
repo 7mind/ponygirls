@@ -135,29 +135,17 @@ object PassageStorage {
     * lineage's counts (a count that reaches 0 goes). Returns the segment rows closed and inserted. */
   def switchIncremental(c: Connection,session: UUID,generation: UUID,parent: PublicationParent): (Int,Int) = {
     import scala.math.Ordering.Implicits.*
-    type Point=(Int,Long)
+    import PublicationRules.Point
     val cut=parent.cut; val version=parent.version; val next=version+1
     Check(latest(c,parent.generation)==parent.lineage,"internal","an incremental publication's parent is not of its lineage")
     Check(Sql.exec(c,"UPDATE ch_generations SET lineage_version=? WHERE id=? AND lineage=? AND lineage_version IS NULL",next,generation,parent.lineage)==1,"internal","an incremental publication is not a staged version of its parent's lineage")
-    val end: Point=(GenerationRows.openMajor,GenerationRows.openEnd)
-    val first=cut.state.nextPieceOrdinal
-    // Adjacent ranges merged: consecutive rewritten windows, and the last one with the pieces from the cut's window.
-    def merged(ranges: List[(Point,Point)]): List[(Point,Point)] = ranges.foldLeft(List.empty[(Point,Point)]) { (result,range) =>
-      result match { case (lo,hi)::rest if hi==range._1 => (lo,range._2)::rest; case _ => range::result }
-    }.reverse
-    val open=cut.state.open
     // The windows before the cut whose pieces of the open passage it wrote again, each whole (Replay.pieces): a probe of
     // each window's first one, not a read of every rewritten piece (under the default horizon, all of the passage's).
-    val bFirst=open.fold(first)(value => first-value.passage.pieceCount)
-    val windows=cut.firstPieces.zip(cut.firstPieces.drop(1)).map((lo,hi) => (math.max(lo,bFirst),hi)).filter((lo,hi) => lo<hi)
+    val windows=PublicationRules.rewriteWindows(cut)
     val written=if(windows.isEmpty) Set.empty[Long] else Sql.rows(c,"SELECT o FROM unnest(?::int[]) o WHERE EXISTS(SELECT 1 FROM ch_chunks WHERE generation=? AND ordinal=o)",
       windows.map(_._1).mkString("{",",","}"),generation)(_.getLong(1)).toSet
     val rewritten=windows.filter((lo,_) => written(lo)).toList
-    val own: List[(GenerationRows.Kind,List[(Point,Point)])]=List(
-      GenerationRows.Kind.Piece->merged(rewritten.map((lo,hi) => ((0,lo),(0,hi))):+((0,first),end)),
-      GenerationRows.Kind.Passage->List(((0,open.fold(cut.state.nextPassageOrdinal)(_.passage.ordinal).toLong),end)),
-      GenerationRows.Kind.Span->List((open.fold((cut.state.nextPassageOrdinal,0L))(value => (value.passage.ordinal,value.passage.spanCount-1)),end)),
-      GenerationRows.Kind.Context->List(((0,cut.context),end)))
+    val own=PublicationRules.ownRanges(cut,rewritten)
     val parentPieces=Sql.one(c,"SELECT pieces FROM ch_generation_lineage WHERE generation=?",parent.generation)(_.getLong(1)).getOrElse(throw DomainError("internal","the parent has no lineage row"))
     var closed=0; var inserted=0
     def insert(kind: GenerationRows.Kind,origin: UUID,lo: Point,hi: Point,stagedBy: Option[UUID]): Unit = {
