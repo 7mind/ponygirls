@@ -59,7 +59,12 @@ final class DummyArchive(config: Config,catalog: IndexProfileCatalog,clock: java
     case own: MemoryAttempt => own
     case _ => throw DomainError("internal","the claim's attempt was not handed out by this archive")
   }
-  private def supersede(j: Job): Unit = { j.state=JobState.Failed; j.error=Some(Jobs.supersededRevision); j.claim=j.claim.copy(fence=j.claim.fence+1); j.until=None; failedStages.remove(j.claim.jobId); () }
+  /** Ends a job superseded (Jobs.supersede): Failed under a new fence, and without the partial answers and the chain markers
+    * of its windows, which no claim reads again. */
+  private def supersede(j: Job): Unit = {
+    j.state=JobState.Failed; j.error=Some(Jobs.supersededRevision); j.claim=j.claim.copy(fence=j.claim.fence+1); j.until=None; failedStages.remove(j.claim.jobId)
+    partials.filterInPlace((slot,_) => slot._1!=j.claim.jobId); activeChains.filterInPlace((slot,_) => slot._1!=j.claim.jobId); ()
+  }
   private def headRevision(c: Claim): Int = sources.values.find(_.id==c.sessionId).map(_.revision).getOrElse(0)
   private val sources = mutable.Map.empty[(String,String),Head]
   private val receipts = mutable.Map.empty[(String,String,UUID),(String,IngestReceipt)]
@@ -77,7 +82,7 @@ final class DummyArchive(config: Config,catalog: IndexProfileCatalog,clock: java
   private var faultsLeft=0
   def failing(value: StoreFault): Unit = synchronized { fault=Some(value); faultsLeft=value.times }
   /** What the operations a fault can fail write. */
-  private def written = (jobs.toList.map((id,job) => id -> job.copy()),failedStages.toMap,annotationAttempts.toMap,activeChains.toMap)
+  private def written = (jobs.toList.map((id,job) => id -> job.copy()),failedStages.toMap,annotationAttempts.toMap,activeChains.toMap,partials.toMap)
   /** `run` as the store's `operation` under the armed fault: when it wrote (`took`: by its result, else by what it
     * changed), it is failed with the fault's class, a refused one undone first. One that wrote nothing fails nothing, as a
     * statement that changes no row. */
@@ -90,6 +95,7 @@ final class DummyArchive(config: Config,catalog: IndexProfileCatalog,clock: java
         if(value.effect==FaultEffect.Refused) {
           before._1.foreach { (id,was) => val job=jobs(id); job.claim=was.claim; job.state=was.state; job.attempts=was.attempts; job.until=was.until; job.completed=was.completed; job.total=was.total; job.error=was.error; job.consecutive=was.consecutive }
           failedStages.clear(); failedStages++=before._2; annotationAttempts.clear(); annotationAttempts++=before._3; activeChains.clear(); activeChains++=before._4
+          partials.clear(); partials++=before._5
         }
         faultsLeft-=1; throw StorageFailure(value.failureClass,None,new MemoryFault(operation))
       }
