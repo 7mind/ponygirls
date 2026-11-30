@@ -38,21 +38,11 @@ private[chronicle] object DummyMessageContext {
     MessageContextPolicy.result(result)
   }
 }
-trait MessageContextFixture {
-  def archive: SessionArchive
-  def reader: ContextReader
-  def share(): Unit
-  def revoke(): Unit
-  def disableReader(): Unit
-  def disableOwner(): Unit
-  def purge(id: UUID): Unit
-  def retire(view: ContentView): Unit
-}
 // Specified behavioral blackbox contract, shared by the manual dummy and PostgreSQL adapter.
-abstract class MessageContextContract extends munit.FunSuite {
-  def withFixture(f: MessageContextFixture => Unit): Unit
+abstract class MessageContextContract(adapter: StoreAdapter) extends munit.FunSuite {
+  def withFixture(f: ContractStore => Unit): Unit = adapter.store(Fixtures.config())(f)
   private def request(texts: List[String]): IngestRequest = Fixtures.snapshot().copy(messages=texts.zipWithIndex.map { (text,i) => Message(s"m$i",None,if(i%2==0) "user" else "assistant",text,None,2) })
-  private def read(f: MessageContextFixture,id: UUID,anchor: Span,before: Int,after: Int): MessageContextResult = f.reader.readMessageContext("a",id,ContentView(1,None),anchor,before,after)
+  private def read(f: ContractStore,id: UUID,anchor: Span,before: Int,after: Int): MessageContextResult = f.reader.readMessageContext("a",id,ContentView(1,None),anchor,before,after)
   private def exact(result: MessageContextResult,original: IngestRequest): Unit = {
     val source=SnapshotProjection(original).messages
     assertEquals(result.excerpts.map(_.source.messagePosition),result.excerpts.map(_.source.messagePosition).sorted.distinct)
@@ -175,16 +165,16 @@ abstract class MessageContextContract extends munit.FunSuite {
     List((out.sessionId,ContentView(2,pin.generationId)),(other.sessionId,pin),(out.sessionId,ContentView(99,None))).foreach { (id,view) =>
       assertEquals(intercept[DomainError](f.reader.readMessageContext("a",id,view,Span("m0",0,3),0,0)).code,"not-found")
     }
-    f.retire(pin)
+    f.retire(pin.generationId.get)
     assertEquals(intercept[DomainError](f.reader.readMessageContext("a",out.sessionId,pin,Span("m0",0,3),0,0)).code,"indexed-view-retired")
   }}
   test("BG/GoodCommunication: fresh ACL, reader disable and owner disable reject copied anchors") { withFixture { f =>
     val out=f.archive.ingest("a",request(List("shared"))); val view=ContentView(1,None); val anchor=Span("m0",0,6)
     assertEquals(intercept[DomainError](f.reader.readMessageContext("b",out.sessionId,view,anchor,0,0)).code,"not-found")
-    f.share(); assertEquals(f.reader.readMessageContext("b",out.sessionId,view,anchor,0,0).excerpts.head.text,"shared")
-    f.revoke(); assertEquals(intercept[DomainError](f.reader.readMessageContext("b",out.sessionId,view,anchor,0,0)).code,"not-found")
-    f.share(); f.disableReader(); assertEquals(intercept[DomainError](f.reader.readMessageContext("b",out.sessionId,view,anchor,0,0)).code,"not-found")
-    f.disableOwner(); assertEquals(intercept[DomainError](read(f,out.sessionId,anchor,0,0)).code,"not-found")
+    f.share("a","b"); assertEquals(f.reader.readMessageContext("b",out.sessionId,view,anchor,0,0).excerpts.head.text,"shared")
+    f.revokeSharing("a","b"); assertEquals(intercept[DomainError](f.reader.readMessageContext("b",out.sessionId,view,anchor,0,0)).code,"not-found")
+    f.share("a","b"); f.disable("b"); assertEquals(intercept[DomainError](f.reader.readMessageContext("b",out.sessionId,view,anchor,0,0)).code,"not-found")
+    f.disable("a"); assertEquals(intercept[DomainError](read(f,out.sessionId,anchor,0,0)).code,"not-found")
   }}
   test("BG/GoodCommunication: purged sessions and absent message IDs return not-found") { withFixture { f =>
     val out=f.archive.ingest("a",request(List("source")))
@@ -192,29 +182,5 @@ abstract class MessageContextContract extends munit.FunSuite {
     f.purge(out.sessionId); assertEquals(intercept[DomainError](read(f,out.sessionId,Span("m0",0,0),0,0)).code,"not-found")
   }}
 }
-final class MessageContextDummyTest extends MessageContextContract {
-  def withFixture(f: MessageContextFixture => Unit): Unit = {
-    val c=Fixtures.config(); val value=new DummyArchive(c,IndexProfileCatalog.current(c))
-    f(new MessageContextFixture {
-      val archive: SessionArchive=value; val reader: ContextReader=value
-      def share(): Unit=value.share("a","b"); def revoke(): Unit=value.revokeSharing("a","b")
-      def disableReader(): Unit=value.setEnabled("b",false); def disableOwner(): Unit=value.setEnabled("a",false)
-      def purge(id: UUID): Unit=value.purge(id)
-      def retire(view: ContentView): Unit=value.retireGeneration(view.generationId.get)
-    })
-  }
-}
-final class MessageContextPostgresTest extends MessageContextContract {
-  def withFixture(f: MessageContextFixture => Unit): Unit = OwnerProfilePostgres.withDatabase { (c,db,value,_) =>
-    val group=UUID.randomUUID()
-    f(new MessageContextFixture {
-      val archive: SessionArchive=value; val reader: ContextReader=value
-      def share(): Unit=db.transaction { x => Sql.exec(x,"INSERT INTO ch_groups VALUES(?,'a','synthetic') ON CONFLICT DO NOTHING",group); Sql.exec(x,"INSERT INTO ch_members VALUES(?,'a'),(?,'b') ON CONFLICT DO NOTHING",group,group); () }
-      def revoke(): Unit=db.transaction { x => Sql.exec(x,"DELETE FROM ch_members WHERE group_id=? AND user_id='b'",group); () }
-      def disableReader(): Unit=db.transaction { x => Sql.exec(x,"UPDATE ch_users SET enabled=false WHERE id='b'"); () }
-      def disableOwner(): Unit=db.transaction { x => Sql.exec(x,"UPDATE ch_users SET enabled=false WHERE id='a'"); () }
-      def purge(id: UUID): Unit={ val auth=new Auth(db,c); val owner=auth.browser(Fixtures.signIn(auth,LoginRequest("a","synthetic"))._2); auth.mutate(owner,ClientEnvelope(UUID.randomUUID(),Operation.Purge(id))); () }
-      def retire(view: ContentView): Unit=db.transaction { x => Sql.exec(x,"UPDATE ch_generations SET retired=true WHERE id=?",view.generationId.get); () }
-    })
-  }
-}
+final class MessageContextDummyTest extends MessageContextContract(MemoryAdapter)
+final class MessageContextPostgresTest extends MessageContextContract(PostgresAdapter)

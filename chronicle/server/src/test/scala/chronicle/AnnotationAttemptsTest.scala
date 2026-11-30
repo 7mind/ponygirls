@@ -6,10 +6,10 @@ import cats.syntax.all.*
 import io.circe.Json
 import java.util.UUID
 
-abstract class AnnotationAttemptsContract extends munit.FunSuite {
-  def withFixture(run: CheckpointFixture => Unit): Unit
+abstract class AnnotationAttemptsContract(adapter: StoreAdapter) extends munit.FunSuite {
+  def withFixture(run: ContractStore => Unit): Unit = adapter.store(Fixtures.config())(run)
   private val reason="annotation-partition-incomplete"
-  private def claim(f: CheckpointFixture): Claim = f.archive.claim(f.archive.knownProfiles,ClaimScope.Owner("a"),300).get
+  private def claim(f: ContractStore): Claim = f.archive.claim(f.archive.knownProfiles,ClaimScope.Owner("a"),300).get
   private def key(c: Claim,window: Int): CheckpointKey = IndexCheckpoints.key(c,IndexingStage.Annotation,window,0,"synthetic-policy",Json.fromInt(window))
 
   test("BG/GoodCommunication: validation reservations and idempotent rejection records survive reclaim without extending an old fence") { withFixture { f =>
@@ -95,24 +95,13 @@ abstract class AnnotationAttemptsContract extends munit.FunSuite {
     assertEquals(f.archive.reserveAnnotation(current,selected),AnnotationReservation.Reserved(1))
     assertEquals(intercept[DomainError](f.archive.rejectAnnotation(current,selected,1,"private transcript text")).code,"internal")
     assertEquals(f.archive.rejectAnnotation(current,selected,1,reason),1)
-    f.disable()
+    f.disable("a")
     assertEquals(intercept[DomainError](f.archive.reserveAnnotation(current,selected)).code,"stale-claim")
     assertEquals(intercept[DomainError](f.archive.rejectAnnotation(current,selected,1,reason)).code,"stale-claim")
   }}
 }
-final class DummyAnnotationAttemptsTest extends AnnotationAttemptsContract {
-  def withFixture(run: CheckpointFixture => Unit): Unit = {
-    val config=Fixtures.config(); val value=new DummyArchive(config,IndexProfileCatalog.current(config))
-    run(new CheckpointFixture {
-      val archive: SessionArchive=value
-      def expire(claim: Claim): Unit=value.expireClaim(claim)
-      def retry(id: UUID): Unit=value.retryJob(id)
-      def disable(): Unit=value.setEnabled("a",false)
-      def failureStage(id: UUID): Option[IndexingStage]=value.failureStage(id)
-    })
-  }
-}
-final class PostgresAnnotationAttemptsTest extends AnnotationAttemptsContract {
+final class DummyAnnotationAttemptsTest extends AnnotationAttemptsContract(MemoryAdapter)
+final class PostgresAnnotationAttemptsTest extends AnnotationAttemptsContract(PostgresAdapter) {
   test("GoodCommunication: confirmed bulk retry advances the budget epoch without deleting prior attempt evidence") {
     CurrentIndexDatabase.withDatabase { (_,db,archive) =>
       val receipt=archive.ingest("a",Fixtures.snapshot())
@@ -130,14 +119,5 @@ final class PostgresAnnotationAttemptsTest extends AnnotationAttemptsContract {
       val evidence=db.transaction(c => Sql.rows(c,"SELECT retry_epoch,rejection_reason FROM ch_annotation_attempts WHERE job_id=? ORDER BY retry_epoch",receipt.jobId)(r => (r.getLong(1),Option(r.getString(2)))))
       assertEquals(evidence,List((0L,Some("annotation-partition-incomplete")),(1L,None)))
     }
-  }
-  def withFixture(run: CheckpointFixture => Unit): Unit = CurrentIndexDatabase.withDatabase { (_,db,value) =>
-    run(new CheckpointFixture {
-      val archive: SessionArchive=value
-      def expire(claim: Claim): Unit=db.transaction { c => Sql.exec(c,"UPDATE ch_jobs SET lease_until=clock_timestamp()-interval '1 second' WHERE id=?",claim.jobId); () }
-      def retry(id: UUID): Unit=db.transaction(c => Jobs.retry(c,"a",id))
-      def disable(): Unit=db.transaction { c => Sql.exec(c,"UPDATE ch_users SET enabled=false WHERE id='a'"); () }
-      def failureStage(id: UUID): Option[IndexingStage]=db.transaction(c => Sql.one(c,"SELECT failure_stage FROM ch_jobs WHERE id=?",id)(r => Option(r.getString(1)).map(IndexingStage.valueOf)).flatten)
-    })
   }
 }
