@@ -88,8 +88,14 @@ Readings of the text where it leaves a choice, each the more cautious one:
 - "The unit's deadline" is the engine's reading of time before the opening statement was sent plus the unit's
   duration. The server's bound counts from its stamp, slightly later, so a repeat sent just after the caller was told
   `outcome-unknown` can still land.
-- The first unit of a process has no last known head: it checks the chain from the first header that is there [5.8],
-  page by page (10 000 headers per statement).
+- A writer that has checked nothing yet (the first unit of a process) has no last known head: it checks the chain
+  from the first header that is there [5.8], page by page (10 000 headers per statement). It does so before the unit
+  opens and then reads the head anew, as does a writer that fell more than a page behind beside another one: the scan
+  is bounded by its statements' deadlines, not by a unit's duration, and what it has checked stays checked when a page
+  fails (the unit then fails `store-unavailable` before its `work` ran). A unit itself checks at most the page of
+  headers that landed since. The scan reads every header once per process, so its cost grows with the log until
+  collection (5.8) exists: 1 000 000 headers took 101 statements and 1.0 s here (9 ms per page at the median, 27 ms at
+  the most; the nixpkgs server, a plain HTTP client, the host under load), to which the engine's decoding adds.
 - After the only attempt was refused `registered`, the fresh id is registered at the start of the next unit, before
   its opening read ("only together with reading the head" [5.1]).
 - The void header's commit id is `<the unit's>/void`; it relies on no lease.
@@ -193,5 +199,4 @@ share only the table, a reader, five kills; bounded by counts of committed units
 - A slot whose token was used up by a real `SIGKILL`, which the design's runs never met, was met here twice in about
   450 kills (both writers' blocks for the slot were in flight when the server died; the next unit found the slot empty
   after a 200 and took the next one). The engine handled it as designed.
-- The first unit of a process reads every header of the log once.
 - A block is built in memory before it is sent: a unit near the byte bound needs several times its size.

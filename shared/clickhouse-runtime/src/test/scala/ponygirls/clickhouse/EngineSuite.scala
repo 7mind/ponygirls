@@ -339,6 +339,33 @@ final class EngineSuite extends ServerSuite {
     })
   }
 
+  store.test("a writer that starts on a long log checks its whole chain before its first unit: the scan costs the unit nothing and survives a failed page") { db =>
+    val paged = Engines.Units.copy(chainPage = 3)
+    val pace = new ManualPace
+    val scans = new CopyOnWriteArrayList[String]
+    @volatile var failing = true
+    // Every page of headers takes most of a unit's duration by the engine's clock; the second page of the first scan is lost.
+    val slow: Wire = { val wire = db.wire(); request =>
+      if (new String(request.body, java.nio.charset.StandardCharsets.UTF_8).startsWith("SELECT seq, prev FROM control")) {
+        scans.add(request.query.toMap.apply("param_after"))
+        pace.advance(paged.duration * 2 / 3)
+        if (scans.size == 2 && failing) { failing = false; throw WireLost(WireLost.Reason.Connection) }
+      }
+      wire.send(request)
+    }
+    run(Engines.engine(db, Engines.Units).use(first => (1 to 10).toList.traverse_(index => first.write(_.put(row("item", "a", index.toString))))) *>
+      Engines.over(db, paged, slow, pace).use { late =>
+        for {
+          failed <- Engines.code(late.write(_.put(row("item", "a", "of a late writer"))))
+          written <- Engines.code(late.write(_.put(row("item", "a", "of a late writer"))))
+          seen <- late.read(unit => (unit.head, unit.get("item", "a").map(_.body)))
+        } yield {
+          assertEquals((failed, written, seen), (Left("store-unavailable"), Right(()), (11L, Some("of a late writer"))))
+          assertEquals(scans.asScala.toList, List("", Rows.slotKey(3), Rows.slotKey(3), Rows.slotKey(6), Rows.slotKey(9)), "the second scan goes on after the page the first one checked")
+        }
+      })
+  }
+
   store.test("a view is the unit's alone: it refuses use after the unit ended, writes in a reading unit, and malformed rows") { db =>
     run(Engines.engine(db, Engines.Units).use { engine =>
       for {

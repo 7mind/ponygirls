@@ -73,7 +73,8 @@ trait WriteView extends ReadView {
   * @param rows the row versions of one block, header included
   * @param bytes the engine's measure of one block (an upper bound of what ClickHouse counts for it)
   * @param repeatPause the pause between two attempts while a commit is in doubt
-  * @param chainPage headers read by one statement of the chain check
+  * @param chainPage headers read by one statement of the chain check; a writer further behind than this checks the
+  *   chain before its unit opens
   */
 final case class UnitLimits(duration: FiniteDuration, rows: Int, bytes: Long, repeatPause: FiniteDuration, chainPage: Int) {
   def validate(): Unit = {
@@ -331,8 +332,7 @@ private[clickhouse] final class Writer(client: ClickHouseClient, statements: Sta
     try {
       fault.check()
       if (session.isEmpty) register()
-      val at = Snapshot.open(client, limits, pace)
-      verifyChain(at.head)
+      val at = open()
       val reads = new Reads(client, at)
       val view = new UnitView(reads, at, staging, writing = true)
       val result = try work(view) finally view.close()
@@ -354,24 +354,41 @@ private[clickhouse] final class Writer(client: ClickHouseClient, statements: Sta
     }
   }
 
-  /** The headers since the last known head form a chain that ends at `head` (5.2 step 1); a break is the engine's
-    * fault. The first unit of a process checks from the first header that is there. */
+  /** The opening read of a unit (5.2 step 1), with the chain checked up to its head.
+    *
+    * A writer that is more than a page of headers behind the head (its first unit: it has checked nothing yet; or after
+    * a long pause beside another writer) first checks the chain up to the head it read, outside any unit, and then
+    * reads the head anew. So the scan of a long log is never charged to a unit's duration: the unit that follows checks
+    * at most the page of headers that landed meanwhile. The scan is bounded by its own statements' deadlines; when a
+    * page fails, the unit fails `store-unavailable` before its `work` ran, and what was checked stays checked. */
+  private def open(): Snapshot = {
+    var at = Snapshot.open(client, limits, pace)
+    while (at.head - known.getOrElse(0L) > limits.chainPage) {
+      verifyChain(at.head)
+      at = Snapshot.open(client, limits, pace)
+    }
+    verifyChain(at.head)
+    at
+  }
+
+  /** The headers since the last known head form a chain that ends at `head`; a break is the engine's fault. A writer
+    * that has checked nothing yet starts at the first header that is there. Every page that was checked moves the last
+    * known head. */
   private def verifyChain(head: Long): Unit = if (!known.contains(head)) {
     if (known.exists(_ > head)) throw fault.raise()
-    var after = known
     var more = head > 0
     while (more) {
-      val links = client.rows(Statements.headers(after, head, limits.chainPage))(row => Chain.Link(row.whole("seq"), row.whole("prev"))) match {
+      val links = client.rows(Statements.headers(known, head, limits.chainPage))(row => Chain.Link(row.whole("seq"), row.whole("prev"))) match {
         case Answer.Done(rows) => rows
         case other => throw Statements.unavailable(other)
       }
-      Chain.check(after, links) match {
+      Chain.check(known, links) match {
         case Left(_) => throw fault.raise()
-        case Right(last) => after = last
+        case Right(last) => known = last
       }
       more = links.size == limits.chainPage
     }
-    if (head > 0 && !after.contains(head)) throw fault.raise()
+    if (head > 0 && !known.contains(head)) throw fault.raise()
     known = Some(head)
   }
 
