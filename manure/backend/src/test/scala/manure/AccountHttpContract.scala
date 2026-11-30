@@ -25,39 +25,40 @@ import scala.jdk.CollectionConverters.*
   * shared plane answers differently, the login and mutation throttles, the account event log line, `Retry-After`, the
   * freshness of password-hash and digest files, and the metadata transactions each account request takes. Secrets never
   * appear in an assertion's failure text.
+  *
+  * The cases here state the account plane's behaviour and run on the in-memory store and on PostgreSQL. Those that
+  * observe the database itself are in [[AccountHttpPostgresSuite]].
   */
-final class AccountHttpCharacterisationSuite extends FunSuite:
-  private val Origin = "http://127.0.0.1:47329"
-  private val Root = "/api/account/v1"
+abstract class AccountHttpContract(postgres: Boolean) extends FunSuite:
+  protected val Origin = "http://127.0.0.1:47329"
+  protected val Root = "/api/account/v1"
   private val Renewed = "; Path=/; HttpOnly; SameSite=Strict; Max-Age=34560000"
   private val Cleared = "; Path=/; HttpOnly; SameSite=Strict; Max-Age=0"
   private val gate = CredentialGate.resource.use(IO.pure).unsafeRunSync()
 
-  private def request(method: Method,path: String,token: Option[String] = None,origin: Option[String] = None): Request[IO] =
+  protected def request(method: Method,path: String,token: Option[String] = None,origin: Option[String] = None): Request[IO] =
     var r = Request[IO](method,Uri.unsafeFromString(path)).putHeaders(Header.Raw(CIString("Host"),"127.0.0.1:47329"))
     token.foreach(v => r = r.putHeaders(Header.Raw(CIString("Authorization"),"Bearer " + v)))
     origin.foreach(v => r = r.putHeaders(Header.Raw(CIString("Origin"),v)))
     r
-  private def json(r: Request[IO],body: String): Request[IO] = r.withEntity(body).putHeaders(Header.Raw(CIString("Content-Type"),"application/json"))
-  private def withCookie(r: Request[IO],cookie: String): Request[IO] = r.putHeaders(Header.Raw(CIString("Cookie"),cookie))
-  private def actor(r: Request[IO],id: String): Request[IO] = r.putHeaders(Header.Raw(CIString("X-Account-Actor"),AccountJson.actor(id)))
+  protected def json(r: Request[IO],body: String): Request[IO] = r.withEntity(body).putHeaders(Header.Raw(CIString("Content-Type"),"application/json"))
+  protected def withCookie(r: Request[IO],cookie: String): Request[IO] = r.putHeaders(Header.Raw(CIString("Cookie"),cookie))
+  protected def actor(r: Request[IO],id: String): Request[IO] = r.putHeaders(Header.Raw(CIString("X-Account-Actor"),AccountJson.actor(id)))
   /** Appends a header, keeping every earlier value of the same name. */
   private def adding(r: Request[IO],name: String,value: String): Request[IO] =
     r.withHeaders(org.http4s.Headers(r.headers.headers :+ Header.Raw(CIString(name),value)))
-  private def command(c: wire.Command,token: Option[String]): Request[IO] =
+  protected def command(c: wire.Command,token: Option[String]): Request[IO] =
     json(request(Method.POST,"/api/current",token),CurrentWire.encode(wire.ClientEnvelope.codecJson,
       wire.ClientEnvelope(UUID.fromString("01234567-89ab-4def-8123-456789abcdef"),"1.0.0",c)).noSpaces)
   private def http(f: BackendFixture,metadata: Metadata,artifacts: Artifacts,adjust: Config => Config): Http = gatedHttp(f,metadata,artifacts,adjust,gate)
   private def gatedHttp(f: BackendFixture,metadata: Metadata,artifacts: Artifacts,adjust: Config => Config,gate: CredentialGate): Http =
     val config = adjust(f.config.copy(apiOrigin=ApiOrigin.parse(Origin),port=47329))
-    val engine = SearchProjection.retrieval(config)
-    val projection = new SearchProjection(config,engine)
     val auth = new Auth(config.users,config.accounts)
-    val search = new Search(f.database.get,f.lease,config,auth,f.clock,engine,projection,None)
+    val search = new Search(f.backend.stores(config).search,f.lease,config,auth,f.clock,new SearchProjection(config),None)
     val accounts = new Accounts(metadata,auth)
     new Http(config,artifacts,new Catalogue(artifacts,config.limits,f.clock),auth,f.clock,search,accounts,
       new AccountPlane(metadata,auth,accounts,gate,FastPasswordHasher,f.clock,config.loginRatePerMinutePerIp))
-  private def app(f: BackendFixture,adjust: Config => Config = c => c): Http = http(f,f.metadata,f.artifacts,adjust)
+  protected def app(f: BackendFixture,adjust: Config => Config = c => c): Http = http(f,f.metadata,f.artifacts,adjust)
   /** The adapter over a metadata store that counts the transactions it starts. */
   private def counted(f: BackendFixture,adjust: Config => Config = c => c): IO[(Http,AtomicInteger)] = countedGated(f,adjust,gate)
   private def countedGated(f: BackendFixture,adjust: Config => Config,gate: CredentialGate): IO[(Http,AtomicInteger)] = Semaphore[IO](1L).map { exclusion =>
@@ -66,26 +67,32 @@ final class AccountHttpCharacterisationSuite extends FunSuite:
       def transaction[A](body: MetadataTxn => A): IO[A] = IO(transactions.incrementAndGet()) *> f.metadata.transaction(body)
     (gatedHttp(f,metadata,new Artifacts(metadata,f.payloads,f.config.limits,f.clock,f.auth,f.lease,exclusion,f.faults),adjust,gate),transactions)
   }
+  /** The adapter over a metadata store that runs `ended` whenever one of its transactions has ended, kept or not. */
+  private def observed(f: BackendFixture,adjust: Config => Config = c => c)(ended: IO[Unit]): IO[Http] = Semaphore[IO](1L).map { exclusion =>
+    val metadata = new Metadata:
+      def transaction[A](body: MetadataTxn => A): IO[A] = f.metadata.transaction(body).guarantee(ended)
+    http(f,metadata,new Artifacts(metadata,f.payloads,f.config.limits,f.clock,f.auth,f.lease,exclusion,f.faults),adjust)
+  }
   /** `r` as received on a connection from `peer`, with one `X-Forwarded-For` field per element of `forwarded`, in order. */
-  private def from(peer: String,forwarded: Vector[String])(r: Request[IO]): Request[IO] =
+  protected def from(peer: String,forwarded: Vector[String])(r: Request[IO]): Request[IO] =
     val connection = Request.Connection(SocketAddress(IpAddress.fromString("127.0.0.1").get,Port.fromInt(47329).get),
       SocketAddress(IpAddress.fromString(peer).get,Port.fromInt(50000).get),false)
     forwarded.foldLeft(r.withAttribute(Request.Keys.ConnectionInfo,connection))(adding(_,"X-Forwarded-For",_))
   /** A password sign-in request of `name` (invented credentials only). */
-  private def signInRequest(name: String,password: String): Request[IO] =
+  protected def signInRequest(name: String,password: String): Request[IO] =
     json(request(Method.POST,Root + "/login",None,Some(Origin)),s"""{"login":"$name","password":"$password"}""")
   /** The fixture's loopback proxy, which forwards `client` as the right-most `X-Forwarded-For` element. */
   private def behindProxy(client: String)(r: Request[IO]): Request[IO] = from("127.0.0.1",Vector(client))(r)
   /** The account modes a sign-in is checked in, each with its configuration for a fixture. */
   private def modes: Vector[(String,BackendFixture => Config => Config)] =
     Vector("accounts from the configuration only" -> (_ => c => c),"imperative accounts on" -> imperative)
-  private def run(body: BackendFixture => IO[Unit]): Unit = BackendFixture.resource(true).use(body).unsafeRunSync()
-  private def setCookies(r: Response[IO]): List[String] = r.headers.headers.filter(_.name == CIString("Set-Cookie")).map(_.value)
-  private def value(setCookie: String): String = setCookie.takeWhile(_ != ';')
-  private def headerValues(r: Response[IO],name: String): List[String] = r.headers.headers.filter(_.name == CIString(name)).map(_.value)
-  private def login(h: Http,name: String = "owner",password: String = "fixture-password",cookie: Option[String] = None): IO[Response[IO]] =
+  protected def run(body: BackendFixture => IO[Unit]): Unit = BackendFixture.resource(postgres).use(body).unsafeRunSync()
+  protected def setCookies(r: Response[IO]): List[String] = r.headers.headers.filter(_.name == CIString("Set-Cookie")).map(_.value)
+  protected def value(setCookie: String): String = setCookie.takeWhile(_ != ';')
+  protected def headerValues(r: Response[IO],name: String): List[String] = r.headers.headers.filter(_.name == CIString(name)).map(_.value)
+  protected def login(h: Http,name: String = "owner",password: String = "fixture-password",cookie: Option[String] = None): IO[Response[IO]] =
     h.app.run(cookie.foldLeft(json(request(Method.POST,Root + "/login",None,Some(Origin)),s"""{"login":"$name","password":"$password"}"""))(withCookie))
-  private def signedIn(h: Http,name: String = "owner"): IO[String] = login(h,name).map { r =>
+  protected def signedIn(h: Http,name: String = "owner"): IO[String] = login(h,name).map { r =>
     assertEquals(r.status.code,200)
     value(setCookies(r).head)
   }
@@ -97,18 +104,18 @@ final class AccountHttpCharacterisationSuite extends FunSuite:
     "not-found" -> """{"error":{"code":"not-found","message":"not found"}}""",
     "rate-limited" -> """{"error":{"code":"rate-limited","message":"rate limited"}}""",
     "unavailable" -> """{"error":{"code":"unavailable","message":"unavailable"}}""")
-  private def failure(code: String): String = Refusals(code)
+  protected def failure(code: String): String = Refusals(code)
   /** Status, body and response; assertions on them report fixed messages, never the body or a header value. */
-  private def answer(h: Http,r: Request[IO]): IO[(Int,String,Response[IO])] = h.app.run(r).flatMap(res => res.as[String].map(body => (res.status.code,body,res)))
+  protected def answer(h: Http,r: Request[IO]): IO[(Int,String,Response[IO])] = h.app.run(r).flatMap(res => res.as[String].map(body => (res.status.code,body,res)))
   /** The headers of an account response other than the entity's length and the cookie, each occurrence counted. */
   private def securityHeaders(r: Response[IO]): Vector[(String,String)] =
     r.headers.headers.filterNot(h => Set("Content-Length","Set-Cookie").contains(h.name.toString)).map(h => h.name.toString -> h.value).toVector.sorted
   private val AccountHeaders: Vector[(String,String)] = Vector("Content-Type" -> "application/json","Origin-Agent-Cluster" -> "?1",
     "Cross-Origin-Opener-Policy" -> "same-origin","Cross-Origin-Resource-Policy" -> "same-origin","X-Content-Type-Options" -> "nosniff",
     "Cache-Control" -> "no-store","Referrer-Policy" -> "no-referrer").sorted
-  private def ownerFile(f: BackendFixture): Path = f.config.users.find(_.id == f.identity.userId).get.passwordHashFile.get
+  protected def ownerFile(f: BackendFixture): Path = f.config.users.find(_.id == f.identity.userId).get.passwordHashFile.get
   private def digestFile(f: BackendFixture,user: String): Path = f.config.users.find(_.id == user).get.tokens.head.hashFile
-  private def imperative(f: BackendFixture): Config => Config =
+  protected def imperative(f: BackendFixture): Config => Config =
     val key = f.rootPath.resolveSibling("accounts.key")
     if !Files.exists(key) then Files.writeString(key,Secrets.generate())
     c => c.copy(users=c.users.map(u => if u.id == "loginonly" then u.copy(admin=true) else u),
@@ -117,7 +124,7 @@ final class AccountHttpCharacterisationSuite extends FunSuite:
   /** Metadata whose `nth` transaction after `arm` waits at its entry, before its connection, the root lease and the
     * metadata lock, until released. Every metadata transaction runs inside the root lease, an in-process monitor, so this
     * is the only point at which another transaction can commit while one waits; no clock is involved. */
-  private final class EntryGate(f: BackendFixture):
+  protected final class EntryGate(f: BackendFixture):
     private val armed = new AtomicReference[Option[(Int,CompletableFuture[Unit],CountDownLatch)]](None)
     private val seen = new AtomicInteger
     def arm(nth: Int): (CompletableFuture[Unit],CountDownLatch) =
@@ -135,92 +142,19 @@ final class AccountHttpCharacterisationSuite extends FunSuite:
             release.await()
           case _ => ()
       } *> f.metadata.transaction(body)
-  private def entryGated(f: BackendFixture): IO[(EntryGate,Http)] = Semaphore[IO](1L).map { exclusion =>
+  protected def entryGated(f: BackendFixture): IO[(EntryGate,Http)] = Semaphore[IO](1L).map { exclusion =>
     val gate = new EntryGate(f)
     (gate,http(f,gate.metadata,new Artifacts(gate.metadata,f.payloads,f.config.limits,f.clock,f.auth,f.lease,exclusion,f.faults),c => c))
   }
   /** `r` running while `body` runs; when `body` ends, also by failure, the lock gate is released and then the request is
     * cancelled, so that nothing is left waiting. */
-  private def whileRunning[A](h: Http,r: Request[IO],release: CountDownLatch)(body: IO[Response[IO]] => IO[A]): IO[A] =
+  protected def whileRunning[A](h: Http,r: Request[IO],release: CountDownLatch)(body: IO[Response[IO]] => IO[A]): IO[A] =
     (for
       outcome <- h.app.run(r).background
       _ <- Resource.onFinalize(IO(release.countDown()))
     yield outcome).use(outcome => body(outcome.flatMap(_.embedNever)))
   /** A deadline on a case that waits for a gate; it bounds a defect, never a step that passes. */
-  private val Deadline = 30.seconds
-
-  /** What a recorded PostgreSQL connection did, in order. */
-  private enum Recorded:
-    case Sql(text: String)
-    case Committed
-  /** Records the SQL text of every statement the PostgreSQL connections it opens prepare or execute (Haystack's
-    * `HttpAccountReadsTest` does the same) and each commit that succeeded, after which it runs `committed`. An armed lock
-    * gate holds the `nth` acquisition of Manure's metadata lock, on the connection's thread before the lock statement is
-    * prepared, until released; no clock is involved. */
-  private final class StatementRecorder extends Driver:
-    private val postgres = new org.postgresql.Driver
-    val statements = new ConcurrentLinkedQueue[String]
-    val events = new ConcurrentLinkedQueue[Recorded]
-    @volatile var committed: () => Unit = () => ()
-    private val lockArmed = new AtomicReference[Option[(Int,CompletableFuture[Unit],CountDownLatch)]](None)
-    private val acquisitions = new AtomicInteger
-    /** Arrival and release of the `nth` acquisition of the metadata lock from now. */
-    def armLock(nth: Int): (CompletableFuture[Unit],CountDownLatch) =
-      val arrived = new CompletableFuture[Unit]
-      val release = new CountDownLatch(1)
-      acquisitions.set(0)
-      lockArmed.set(Some((nth,arrived,release)))
-      (arrived,release)
-    private def sql(text: String): Unit =
-      statements.add(text)
-      events.add(Recorded.Sql(text))
-    private def acquiring(text: String): Unit = if text.contains(MetadataLock) then lockArmed.get match
-      case Some((nth,arrived,release)) if acquisitions.incrementAndGet() == nth =>
-        lockArmed.set(None)
-        arrived.complete(())
-        release.await()
-      case _ => ()
-    private def forwarded(target: AnyRef,method: JavaMethod,args: Array[AnyRef]): AnyRef =
-      try method.invoke(target,(if args == null then Array.empty[AnyRef] else args)*) catch case failure: InvocationTargetException => throw failure.getCause
-    private def proxy[A](kind: Class[A],handler: InvocationHandler): A = kind.cast(Proxy.newProxyInstance(getClass.getClassLoader,Array[Class[?]](kind),handler))
-    private def recorded(statement: Statement): Statement = proxy(classOf[Statement],(_,method,args) => {
-      if Set("execute","executeQuery","executeUpdate","executeLargeUpdate","addBatch")(method.getName) && args != null && args.nonEmpty then
-        args(0) match
-          case text: String => sql(text)
-          case _ => ()
-      forwarded(statement,method,args)
-    })
-    private def recorded(connection: Connection): Connection = proxy(classOf[Connection],(_,method,args) => {
-      if Set("prepareStatement","prepareCall")(method.getName) then
-        val text = args(0).asInstanceOf[String]
-        sql(text)
-        acquiring(text)
-      val result = forwarded(connection,method,args)
-      if method.getName == "commit" then
-        events.add(Recorded.Committed)
-        committed()
-      result match
-        case statement: Statement if method.getName == "createStatement" => recorded(statement)
-        case other => other
-    })
-    def connect(url: String,info: Properties): Connection = Option(postgres.connect(url,info)).map(recorded).orNull
-    def acceptsURL(url: String): Boolean = postgres.acceptsURL(url)
-    def getPropertyInfo(url: String,info: Properties): Array[java.sql.DriverPropertyInfo] = postgres.getPropertyInfo(url,info)
-    def getMajorVersion: Int = postgres.getMajorVersion
-    def getMinorVersion: Int = postgres.getMinorVersion
-    def jdbcCompliant: Boolean = postgres.jdbcCompliant
-    def getParentLogger: java.util.logging.Logger = postgres.getParentLogger
-  /** Manure's metadata lock, taken by every metadata transaction. */
-  private val MetadataLock = "pg_advisory_xact_lock(714159263)"
-  /** The recorder ahead of the registered PostgreSQL driver for `body`, then unregistered. */
-  private def recording[A](body: StatementRecorder => A): A =
-    val recorder = new StatementRecorder
-    val registered = DriverManager.getDrivers.asScala.toVector.filter(_.isInstanceOf[org.postgresql.Driver])
-    registered.foreach(DriverManager.deregisterDriver)
-    DriverManager.registerDriver(recorder)
-    registered.foreach(DriverManager.registerDriver)
-    try body(recorder) finally DriverManager.deregisterDriver(recorder)
-  private def recorded(body: (BackendFixture,StatementRecorder) => IO[Unit]): Unit = recording(recorder => run(f => body(f,recorder)))
+  protected val Deadline = 30.seconds
 
   test("session cookies are set, renewed and cleared with exact strings; account responses carry the security headers") { run { f =>
     val h = app(f)
@@ -378,38 +312,6 @@ final class AccountHttpCharacterisationSuite extends FunSuite:
     yield ()
   }}
 
-  test("account events are written after their transaction's commit as one MANURE_ACCOUNT_EVENT line each; a wrong password writes none") { recorded { (f,recorder) =>
-    val secret = "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ"
-    val code = Totp.code(Totp.decodeSecret(secret).get,Totp.stepAt(java.time.Instant.ofEpochSecond(f.clock.now.toLong)))
-    val signup = json(request(Method.POST,Root + "/signup",None,Some(Origin)),
-      s"""{"username":"charlie","email":"charlie@example.test","password":"synthetic charlie password","totpSecret":"$secret","totpCode":"$code","requireTotp":false}""")
-    val captured = new java.io.ByteArrayOutputStream()
-    val capture = new java.io.PrintStream(captured,true,"UTF-8")
-    def lines: Vector[String] = captured.synchronized(captured.toString("UTF-8")).linesIterator.filter(_.startsWith("MANURE_ACCOUNT_EVENT ")).toVector
-    // The event lines written when each JDBC commit has returned.
-    val atCommit = new ConcurrentLinkedQueue[Int]
-    val h = app(f,imperative(f))
-    val original = System.out
-    def capturing[A](work: IO[A]): IO[A] =
-      IO { recorder.committed = () => { atCommit.add(lines.size); () }; System.setOut(capture) }
-        .bracket(_ => work)(_ => IO { System.setOut(original); recorder.committed = () => () })
-    val expected = Vector("""MANURE_ACCOUNT_EVENT {"event":"account.signup","target":"charlie","outcome":"active","clientAddress":"unknown"}""")
-    for
-      response <- capturing(h.app.run(signup).flatTap(_.body.compile.drain))
-      afterSignup = lines
-      signupCommits = atCommit.asScala.toVector
-      _ <- IO(atCommit.clear())
-      wrong <- capturing(login(h,"charlie","not the password").flatTap(_.body.compile.drain))
-      _ <- IO {
-        assertEquals((response.status.code,wrong.status.code),(200,401))
-        assert(signupCommits.nonEmpty && signupCommits.forall(_ == 0),"an event line was written before the sign-up's commit returned")
-        assert(afterSignup == expected,"the sign-up did not write exactly its one event line")
-        assert(atCommit.asScala.forall(_ == 1),"an event line was written during the wrong password's transaction")
-        assert(lines == expected,"a wrong password wrote an event line")
-      }
-    yield ()
-  }}
-
   test("an account 503 raised outside the dispatcher carries no Retry-After, except on the sign-in route") { run { f =>
     val h = app(f)
     val file = ownerFile(f)
@@ -533,6 +435,468 @@ final class AccountHttpCharacterisationSuite extends FunSuite:
     yield ()
   }}
 
+  test("a configured digest replaced between the checks before and after one request's body refuses the request") { run { f =>
+    val h = app(f)
+    val file = digestFile(f,f.identity.userId)
+    val rotated = SecretCodec.token()
+    val original = command(wire.Command.Whoami(),Some(f.token))
+    val rotating = original.withBodyStream(fs2.Stream.eval(IO.blocking(Files.writeString(file,SecretCodec.sha256(rotated) + "\n"))).drain ++ original.body)
+    for
+      digest <- IO.blocking(Files.readString(file))
+      response <- h.app.run(rotating)
+      body <- response.as[String].map(text => CurrentWire.decode(wire.ServerEnvelope.codecJson,CurrentWire.parse(text)))
+      next <- h.app.run(command(wire.Command.Whoami(),Some(rotated)))
+      _ <- IO.blocking(Files.writeString(file,digest))
+      _ <- IO {
+        assertEquals(response.status.code,401)
+        assertEquals(body.result.asInstanceOf[wire.Result.Error].failure.code,wire.ErrorCode.Unauthorized)
+        assertEquals(next.status.code,200)
+      }
+    yield ()
+  }}
+
+  test("a dispatched imperative sign-in refused by the shared attempt window answers 429 with its Retry-After") { run { f =>
+    val h = app(f,imperative(f))
+    val attempt = json(request(Method.POST,Root + "/login",None,Some(Origin)),"""{"login":"nobody","password":"not the password"}""")
+    for
+      answers <- (1 to 11).toVector.traverse(_ => answer(h,attempt))
+      _ <- IO {
+        assertEquals(answers.map(_._1),Vector.fill(10)(401) :+ 429)
+        val (_,body,response) = answers.last
+        assert(body == failure("rate-limited"),"the refused sign-in's body differs")
+        assert(headerValues(response,"Retry-After") == List("60"),"the refused sign-in's Retry-After differs")
+        assert(setCookies(response).isEmpty,"the refused sign-in set a cookie")
+      }
+    yield ()
+  }}
+
+  /** The production bounds of the shared credential gate, written out: the full-gate case fills exactly these. */
+  private val Running = 2
+  private val Waiting = 16
+  /** A sign-in of `name` from `client` behind the proxy: its status, and whether the session cookie it set reads the account
+    * signed in as `name` (compared, never printed). */
+  private def signInSession(h: Http,name: String,password: String,client: String): IO[(Int,Boolean)] =
+    h.app.run(behindProxy(client)(signInRequest(name,password))).flatMap { response =>
+      response.body.compile.drain *> (setCookies(response).headOption.map(value) match
+        case None => IO.pure((response.status.code,false))
+        case Some(cookie) => h.app.run(withCookie(request(Method.GET,Root),cookie)).flatMap(read => read.as[String].map { body =>
+          (response.status.code,read.status.code == 200 && CurrentWire.parse(body).hcursor.downField("user").get[String]("login").toOption.contains(name))
+        }))
+    }
+
+  test("imperative accounts on: sign-ins of an in-service account that end signed in do not use up the window, and each delivers a session that reads that account") { run { f =>
+    val h = app(f,imperative(f))
+    val (name,password) = ("charlie","synthetic charlie password")
+    val secret = "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ"
+    val code = Totp.code(Totp.decodeSecret(secret).get,Totp.stepAt(java.time.Instant.ofEpochSecond(f.clock.now.toLong)))
+    val signup = json(request(Method.POST,Root + "/signup",None,Some(Origin)),
+      s"""{"username":"$name","email":"$name@example.test","password":"$password","totpSecret":"$secret","totpCode":"$code","requireTotp":false}""")
+    for
+      created <- h.app.run(signup).flatMap(response => response.body.compile.drain.as(response.status.code))
+      signedIn <- (1 to 10).toVector.traverse(_ => signInSession(h,name,password,"192.0.2.1"))
+      eleventh <- h.app.run(behindProxy("192.0.2.1")(signInRequest(name,"not the password"))).map(_.status.code)
+      _ <- IO {
+        assertEquals(created,200,"the sign-up of an active imperative account")
+        assertEquals(signedIn,Vector.fill(10)((200,true)),"ten sign-ins of the in-service account: (status, the session reads that account)")
+        assertEquals(eleventh,401,"the eleventh attempt of that client is admitted")
+      }
+    yield ()
+  }}
+
+  test("imperative accounts on: a sign-in of an in-service account whose password lock holds answers as one of an unknown name: status, body and every header, no Retry-After") { run { f =>
+    val h = app(f,imperative(f))
+    val (name,password) = ("delia","synthetic delia password")
+    val secret = "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ"
+    val code = Totp.code(Totp.decodeSecret(secret).get,Totp.stepAt(java.time.Instant.ofEpochSecond(f.clock.now.toLong)))
+    val signup = json(request(Method.POST,Root + "/signup",None,Some(Origin)),
+      s"""{"username":"$name","email":"$name@example.test","password":"$password","totpSecret":"$secret","totpCode":"$code","requireTotp":false}""")
+    val threshold = ponygirls.auth.LockSchedule.Password.threshold
+    def whole(reply: (Int,String,Response[IO])): (Int,String,List[(String,String)]) = (reply._1,reply._2,reply._3.headers.headers.map(header => header.name.toString -> header.value))
+    for
+      created <- h.app.run(signup).flatMap(response => response.body.compile.drain.as(response.status.code))
+      wrong <- (1 to threshold).toVector.traverse(n => answer(h,behindProxy(s"198.51.100.$n")(signInRequest(name,"not the password"))))
+      locked <- answer(h,behindProxy("192.0.2.1")(signInRequest(name,password)))
+      unknown <- answer(h,behindProxy("192.0.2.2")(signInRequest("nobody",password)))
+      _ <- IO {
+        assertEquals(created,200,"the sign-up of an active imperative account")
+        assertEquals(wrong.map(_._1),Vector.fill(threshold)(401),"the wrong passwords that lock it")
+        assert(whole(locked) == whole(unknown),"the locked account's status, body or headers differ from the unknown name's")
+        assertEquals((locked._1,headerValues(locked._3,"Retry-After")),(401,Nil),"(status, Retry-After) of the locked account's sign-in")
+      }
+    yield ()
+  }}
+
+  // The next six cases state through the storage port what `AccountHttpPostgresSuite` also observes in the database:
+  // a unit of work that has ended in place of a JDBC commit, the start of a metadata transaction in place of the
+  // acquisition of the metadata lock, the metadata transactions a request takes in place of its statements.
+
+  test("account events are written when the metadata transactions of their request have ended, as one MANURE_ACCOUNT_EVENT line each; a wrong password writes none") { run { f =>
+    val secret = "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ"
+    val code = Totp.code(Totp.decodeSecret(secret).get,Totp.stepAt(java.time.Instant.ofEpochSecond(f.clock.now.toLong)))
+    val signup = json(request(Method.POST,Root + "/signup",None,Some(Origin)),
+      s"""{"username":"charlie","email":"charlie@example.test","password":"synthetic charlie password","totpSecret":"$secret","totpCode":"$code","requireTotp":false}""")
+    val captured = new java.io.ByteArrayOutputStream()
+    val capture = new java.io.PrintStream(captured,true,"UTF-8")
+    def lines: Vector[String] = captured.synchronized(captured.toString("UTF-8")).linesIterator.filter(_.startsWith("MANURE_ACCOUNT_EVENT ")).toVector
+    // The event lines written when each metadata transaction has ended.
+    val atEnd = new ConcurrentLinkedQueue[Int]
+    val original = System.out
+    def capturing[A](work: IO[A]): IO[A] = IO(System.setOut(capture)).bracket(_ => work)(_ => IO(System.setOut(original)))
+    val expected = Vector("""MANURE_ACCOUNT_EVENT {"event":"account.signup","target":"charlie","outcome":"active","clientAddress":"unknown"}""")
+    for
+      h <- observed(f,imperative(f))(IO { atEnd.add(lines.size); () })
+      response <- capturing(h.app.run(signup).flatTap(_.body.compile.drain))
+      afterSignup = lines
+      signupEnds = atEnd.asScala.toVector
+      _ <- IO(atEnd.clear())
+      wrong <- capturing(login(h,"charlie","not the password").flatTap(_.body.compile.drain))
+      wrongEnds = atEnd.asScala.toVector
+      _ <- IO {
+        assertEquals((response.status.code,wrong.status.code),(200,401))
+        assert(signupEnds.nonEmpty && signupEnds.forall(_ == 0),"an event line was written before the sign-up's transactions had ended")
+        assert(afterSignup == expected,"the sign-up did not write exactly its one event line")
+        assert(wrongEnds.nonEmpty && wrongEnds.forall(_ == 1),"an event line was written during the wrong password's transaction")
+        assert(lines == expected,"a wrong password wrote an event line")
+      }
+    yield ()
+  }}
+
+  test("account-plane sign-out and a replacing sign-in end the session's content grants with the session: no metadata transaction ends with one gone and the other left") { run { f =>
+    def granted(cookie: String): IO[(String,String,String)] = for
+      identity <- new Accounts(f.metadata,f.auth).browser(cookie.stripPrefix("manure-dev=")).map(_.get)
+      initialized <- f.artifacts.init(identity,InitUpload("grants",ArtifactKind.Directory,Visibility.Internal,Vector.empty,None,Vector.empty,None,None))
+      id = initialized.artifact.id
+      _ <- f.artifacts.finish(identity,id)
+      pending <- f.artifacts.createGrant(identity,id)
+      oneTime <- f.artifacts.createGrant(identity,id)
+      (grant,_) <- f.artifacts.redeem(id,oneTime)
+    yield (id,pending,grant)
+    def usable(id: String,grant: String): IO[Boolean] = f.artifacts.contentInfo(id,Some(grant),None,None).attempt.map(_.isRight)
+    /** In one unit of work: whether the session of `cookie` is live, and whether its pending one-time grant and its
+      * redeemed content grant are stored. */
+    def stored(cookie: String,pending: String,grant: String): IO[(Boolean,Boolean,Boolean)] = f.metadata.transaction { tx =>
+      (f.auth.browser(tx.accounts,cookie.stripPrefix("manure-dev=")).nonEmpty,tx.oneTime(SecretCodec.sha256(pending)).nonEmpty,tx.content(SecretCodec.sha256(grant)).nonEmpty)
+    }
+    val watched = new AtomicReference[Option[(String,String,String)]](None)
+    val seen = new ConcurrentLinkedQueue[(Boolean,Boolean,Boolean)]
+    val whole = Set((true,true,true),(false,false,false))
+    for
+      // After each metadata transaction of the watched request: the session and both grants, read together.
+      h <- observed(f)(IO(watched.get).flatMap(_.traverse_((cookie,pending,grant) => stored(cookie,pending,grant).map(state => { seen.add(state); () }))))
+      first <- signedIn(h)
+      (firstId,firstPending,firstGrant) <- granted(first)
+      beforeReplacement <- stored(first,firstPending,firstGrant)
+      _ <- IO(watched.set(Some((first,firstPending,firstGrant))))
+      replacing <- login(h,cookie=Some(first)).flatTap(_.body.compile.drain)
+      replaced <- IO { watched.set(None); val states = seen.asScala.toVector; seen.clear(); states }
+      second = value(setCookies(replacing).head)
+      (secondId,secondPending,secondGrant) <- granted(second)
+      afterReplacement <- (usable(firstId,firstGrant),usable(secondId,secondGrant)).tupled
+      _ <- IO(watched.set(Some((second,secondPending,secondGrant))))
+      logout <- h.app.run(actor(withCookie(json(request(Method.POST,Root + "/logout",None,Some(Origin)),"{}"),second),f.identity.userId)).flatTap(_.body.compile.drain)
+      loggedOut <- IO { watched.set(None); seen.asScala.toVector }
+      afterLogout <- usable(secondId,secondGrant)
+      _ <- IO {
+        assertEquals(beforeReplacement,(true,true,true))
+        assertEquals(afterReplacement,(false,true))
+        assert(replaced.nonEmpty && replaced.forall(whole) && replaced.last == (false,false,false),s"the replacing sign-in: $replaced")
+        assertEquals((logout.status.code,afterLogout),(200,false))
+        assert(loggedOut.nonEmpty && loggedOut.forall(whole) && loggedOut.last == (false,false,false),s"the sign-out: $loggedOut")
+      }
+    yield ()
+  }}
+
+  test("a password hash rotated while a request waits to start its metadata transaction decides it; one waiting to start does not undo a later rotation") { run { f =>
+    val file = ownerFile(f)
+    def rotate(password: String): IO[Unit] = IO.blocking(Files.writeString(file,Password.hash(password.toCharArray) + "\n")).void
+    (for
+      (gate,h) <- entryGated(f)
+      original <- IO.blocking(Files.readString(file))
+      before <- signedIn(h)
+      // An account read with the old session waits to start its transaction; the hash is rotated.
+      (arrived,release) <- IO(gate.arm(1))
+      staleRead <- whileRunning(h,withCookie(request(Method.GET,Root),before),release) { response =>
+        IO.fromCompletableFuture(IO(arrived)) *> rotate("second password") *> IO(release.countDown()) *> response
+      }
+      // A configured bearer's request waits to start its transaction; the hash is rotated again and a sign-in with the
+      // new password ends first.
+      (bearerArrived,bearerRelease) <- IO(gate.arm(1))
+      (whoami,fresh) <- whileRunning(h,command(wire.Command.Whoami(),Some(f.token)),bearerRelease) { response => for
+        _ <- IO.fromCompletableFuture(IO(bearerArrived))
+        _ <- rotate("third password")
+        fresh <- login(h,"owner","third password")
+        _ <- IO(bearerRelease.countDown())
+        whoami <- response
+      yield (whoami,fresh) }
+      freshCookie = value(setCookies(fresh).head)
+      afterWaiting <- h.app.run(withCookie(request(Method.GET,Root),freshCookie))
+      replay <- h.app.run(withCookie(request(Method.GET,Root),before))
+      _ <- IO.blocking(Files.writeString(file,original))
+      _ <- IO {
+        assertEquals((staleRead.status.code,replay.status.code,fresh.status.code,whoami.status.code,afterWaiting.status.code),(401,401,200,200,200))
+        assert(setCookies(staleRead).isEmpty,"the stale read set a cookie")
+      }
+    yield ()).timeout(Deadline)
+  }}
+
+  test("a declared password rotated between an indexing request's cookie lookup and the start of its transaction refuses it without effect") { run { f =>
+    val file = ownerFile(f)
+    (for
+      (gate,h) <- entryGated(f)
+      original <- IO.blocking(Files.readString(file))
+      cookie <- signedIn(h)
+      // The lookup is the request's first metadata transaction; the indexing transaction, its second, waits to start.
+      (arrived,release) <- IO(gate.arm(2))
+      response <- whileRunning(h,actor(withCookie(json(request(Method.POST,Root + "/indexing",None,Some(Origin)),"""{"choice":"disabled"}"""),cookie),
+          f.identity.userId),release) { response =>
+        IO.fromCompletableFuture(IO(arrived)) *> IO.blocking(Files.writeString(file,Password.hash("replacement password".toCharArray) + "\n")) *>
+          IO(release.countDown()) *> response
+      }
+      (status,body) <- response.as[String].map(text => (response.status.code,text))
+      _ <- IO.blocking(Files.writeString(file,original))
+      preference <- f.metadata.transaction(_.accounts.indexingPreferences(f.config.indexingPolicy).get(f.identity.userId))
+      _ <- IO {
+        assertEquals((status,preference == ponygirls.auth.IndexingPreference.inherited),(401,true))
+        assert(body == failure("unauthorized"),"indexing after the rotation: another failure body")
+      }
+    yield ()).timeout(Deadline)
+  }}
+
+  /** The probe refused after `fill`, with a well-formed session cookie that names no session: its status, rate-limited
+    * body, `Retry-After`, whether it set a cookie, whether its body was pulled, the metadata transactions it took and
+    * the bytes it wrote to standard output (where the account event lines go), in one comparison. */
+  private def refusalWork(h: Http,transactions: AtomicInteger,label: String,fill: IO[Unit],probe: Request[IO] => Request[IO]): IO[Unit] =
+    val read = new java.util.concurrent.atomic.AtomicBoolean(false)
+    val bytes = Exact.utf8("""{"login":"owner","password":"fixture-password"}""")
+    val refusal = probe(withCookie(signInRequest("owner","fixture-password"),"manure-dev=" + Secrets.generate()))
+      .withBodyStream(fs2.Stream.exec(IO(read.set(true))) ++ fs2.Stream.chunk(fs2.Chunk.array(bytes)))
+    val captured = new java.io.ByteArrayOutputStream()
+    val capture = new java.io.PrintStream(captured,true,"UTF-8")
+    val original = System.out
+    for
+      _ <- fill
+      _ <- IO(transactions.set(0))
+      refused <- IO(System.setOut(capture)).bracket(_ => answer(h,refusal))(_ => IO(System.setOut(original)))
+      _ <- IO {
+        val (status,body,response) = refused
+        assertEquals((status,body == failure("rate-limited"),headerValues(response,"Retry-After"),setCookies(response).nonEmpty,read.get,
+          transactions.get,captured.size),(429,true,List("60"),false,false,0,0),
+          s"$label: (status, rate-limited body, Retry-After, cookie set, body pulled, metadata transactions, bytes to standard output)")
+      }
+    yield ()
+
+  test("accounts from the configuration only: a refused sign-in reads no body, takes no metadata transaction and writes no log line") { run { f =>
+    counted(f).flatMap { (h,transactions) =>
+      refusalWork(h,transactions,"configuration only",
+        (1 to 10).toVector.traverse_(_ => h.app.run(signInRequest("nobody","not the password")).flatMap(_.body.compile.drain)),r => r)
+    }
+  }}
+
+  test("imperative accounts on: a sign-in refused by the shared window, which one client filled through two trusted proxies, reads no body, takes no metadata transaction and writes no log line") { run { f =>
+    counted(f,c => imperative(f)(c).copy(trustedProxies=c.trustedProxies :+ Network("127.0.0.2/32"))).flatMap { (h,transactions) =>
+      val client = "192.0.2.1"
+      def wrong(peer: String): IO[Unit] = h.app.run(from(peer,Vector(client))(signInRequest("nobody","not the password"))).flatMap { response =>
+        response.body.compile.drain *> IO(assertEquals(response.status.code,401,s"a wrong password through $peer"))
+      }
+      refusalWork(h,transactions,"imperative accounts on",
+        Vector.fill(5)("127.0.0.1").traverse_(wrong) *> Vector.fill(5)("127.0.0.2").traverse_(wrong),from("127.0.0.1",Vector(client)))
+    }
+  }}
+
+  // Fix 1, part C: the per-client sign-in window and the credential gate on Manure's own sign-in route.
+
+  modes.foreach { (mode,configured) =>
+    test(s"$mode: behind the trusted proxy each client has its own sign-in window: ten wrong passwords of one client refuse its eleventh with Retry-After, not another client's") { run { f =>
+      val (a,b) = ("192.0.2.1","192.0.2.2")
+      val adjust = configured(f)
+      val h = app(f,adjust)
+      for
+        wrong <- (1 to 10).toVector.traverse(_ => answer(h,behindProxy(a)(signInRequest("nobody","not the password"))))
+        other <- answer(h,behindProxy(b)(signInRequest("nobody","not the password")))
+        _ <- IO(f.clock.now += 20.5)
+        refused <- answer(h,behindProxy(a)(signInRequest("owner","fixture-password")))
+        _ <- IO(f.clock.now += 39.5)
+        later <- answer(h,behindProxy(a)(signInRequest("owner","fixture-password")))
+        _ <- IO {
+          assertEquals(wrong.map(_._1),Vector.fill(10)(401),mode)
+          assertEquals(other._1,401,s"$mode: another client behind the same proxy")
+          assert(refused._1 == 429 && refused._2 == failure("rate-limited"),s"$mode: the eleventh attempt, status ${refused._1}")
+          assert(headerValues(refused._3,"Retry-After") == List("40"),s"$mode: Retry-After of the refusal 20.5 s into the window")
+          assert(setCookies(refused._3).isEmpty,s"$mode: the refusal set a cookie")
+          assertEquals(later._1,200,s"$mode: the first client after its window")
+        }
+      yield ()
+    }}
+
+    test(s"$mode: X-Forwarded-For counts only from a trusted proxy, and then only the right-most element of its last field") { run { f =>
+      val untrusted = "192.0.2.50"
+      val (a,b,c) = ("192.0.2.1","192.0.2.2","192.0.2.3")
+      val wrong = signInRequest("nobody","not the password")
+      val adjust = configured(f)
+      val h = app(f,adjust)
+      def status(peer: String,forwarded: Vector[String]): IO[Int] = h.app.run(from(peer,forwarded)(wrong)).map(_.status.code)
+      for
+        fromUntrusted <- (1 to 10).toVector.traverse(i => status(untrusted,Vector(s"198.51.100.$i")))
+        untrustedEleventh <- status(untrusted,Vector("198.51.100.99"))
+        leftParts <- (1 to 10).toVector.traverse(i => status("127.0.0.1",Vector(s"203.0.113.$i, $a")))
+        lastFieldB <- status("127.0.0.1",Vector(a,b))
+        lastFieldA <- status("127.0.0.1",Vector(b,a))
+        spoofedLeft <- status("127.0.0.1",Vector(s"$a, $c"))
+        _ <- IO {
+          assertEquals(fromUntrusted,Vector.fill(10)(401),s"$mode: an untrusted peer's attempts")
+          assertEquals(untrustedEleventh,429,s"$mode: an untrusted peer is one client whatever its header says")
+          assertEquals(leftParts,Vector.fill(10)(401),s"$mode: a client behind the proxy with varying left parts")
+          assertEquals((lastFieldB,lastFieldA,spoofedLeft),(401,429,401),s"$mode: the right-most element of the last field decides")
+        }
+      yield ()
+    }}
+
+    test(s"$mode: sign-ins of the declared owner that end signed in do not use up the window, and each delivers a session that reads the owner's account") { run { f =>
+      val h = app(f,configured(f))
+      (1 to 11).toVector.traverse(_ => signInSession(h,"owner","fixture-password","192.0.2.1"))
+        .map(results => assertEquals(results,Vector.fill(11)((200,true)),s"$mode: (status, the session reads the owner's account)"))
+    }}
+
+    test(s"$mode: with the credential gate full, two running and sixteen waiting, a sign-in answers 503 with Retry-After, verifies nothing and keeps its slot") { run { f =>
+      val adjust = configured(f)
+      CredentialGate.resource.use { gate =>
+        for
+          (h,transactions) <- countedGated(f,adjust.andThen(_.copy(loginRatePerMinutePerIp=1)),gate)
+          release <- Deferred[IO,Unit]
+          entered <- Vector.fill(Running)(Deferred[IO,Unit]).sequence
+          running <- entered.traverse(signal => gate.run(signal.complete(()) *> release.get).start)
+          _ <- entered.traverse_(_.get)
+          waiting <- Vector.fill(Waiting)(gate.run(IO.unit).start).sequence
+          _ <- (IO.cede *> GateOccupancy.of(gate)).iterateUntil(_ == Running + Waiting).timeout(Deadline)
+          _ <- IO(transactions.set(0))
+          full <- answer(h,behindProxy("192.0.2.1")(signInRequest("owner","fixture-password")))
+          again <- answer(h,behindProxy("192.0.2.1")(signInRequest("owner","fixture-password")))
+          verified = transactions.get
+          _ <- release.complete(())
+          _ <- (running ++ waiting).traverse_(_.joinWithNever)
+          _ <- IO {
+            assert(full._1 == 503 && full._2 == failure("unavailable"),s"$mode: with the gate full, status ${full._1}")
+            assert(headerValues(full._3,"Retry-After") == List("5"),s"$mode: Retry-After of the full gate")
+            assert(setCookies(full._3).isEmpty,s"$mode: the full gate's answer set a cookie")
+            assertEquals(verified,0,s"$mode: metadata transactions while the gate was full")
+            assert(again._1 == 429 && headerValues(again._3,"Retry-After") == List("60"),s"$mode: the next attempt of that client, status ${again._1}")
+          }
+        yield ()
+      }
+    }}
+  }
+
+final class AccountHttpMemorySuite extends AccountHttpContract(false)
+
+/** PostgreSQL only, beyond the contract: these cases need the JDBC statement recorder, which sees the statements a
+  * request sends, each commit, and the acquisition of the metadata lock at which a transaction can be held.
+  */
+final class AccountHttpPostgresSuite extends AccountHttpContract(true):
+  /** What a recorded PostgreSQL connection did, in order. */
+  private enum Recorded:
+    case Sql(text: String)
+    case Committed
+  /** Records the SQL text of every statement the PostgreSQL connections it opens prepare or execute (Haystack's
+    * `HttpAccountReadsTest` does the same) and each commit that succeeded, after which it runs `committed`. An armed lock
+    * gate holds the `nth` acquisition of Manure's metadata lock, on the connection's thread before the lock statement is
+    * prepared, until released; no clock is involved. */
+  private final class StatementRecorder extends Driver:
+    private val postgres = new org.postgresql.Driver
+    val statements = new ConcurrentLinkedQueue[String]
+    val events = new ConcurrentLinkedQueue[Recorded]
+    @volatile var committed: () => Unit = () => ()
+    private val lockArmed = new AtomicReference[Option[(Int,CompletableFuture[Unit],CountDownLatch)]](None)
+    private val acquisitions = new AtomicInteger
+    /** Arrival and release of the `nth` acquisition of the metadata lock from now. */
+    def armLock(nth: Int): (CompletableFuture[Unit],CountDownLatch) =
+      val arrived = new CompletableFuture[Unit]
+      val release = new CountDownLatch(1)
+      acquisitions.set(0)
+      lockArmed.set(Some((nth,arrived,release)))
+      (arrived,release)
+    private def sql(text: String): Unit =
+      statements.add(text)
+      events.add(Recorded.Sql(text))
+    private def acquiring(text: String): Unit = if text.contains(MetadataLock) then lockArmed.get match
+      case Some((nth,arrived,release)) if acquisitions.incrementAndGet() == nth =>
+        lockArmed.set(None)
+        arrived.complete(())
+        release.await()
+      case _ => ()
+    private def forwarded(target: AnyRef,method: JavaMethod,args: Array[AnyRef]): AnyRef =
+      try method.invoke(target,(if args == null then Array.empty[AnyRef] else args)*) catch case failure: InvocationTargetException => throw failure.getCause
+    private def proxy[A](kind: Class[A],handler: InvocationHandler): A = kind.cast(Proxy.newProxyInstance(getClass.getClassLoader,Array[Class[?]](kind),handler))
+    private def recorded(statement: Statement): Statement = proxy(classOf[Statement],(_,method,args) => {
+      if Set("execute","executeQuery","executeUpdate","executeLargeUpdate","addBatch")(method.getName) && args != null && args.nonEmpty then
+        args(0) match
+          case text: String => sql(text)
+          case _ => ()
+      forwarded(statement,method,args)
+    })
+    private def recorded(connection: Connection): Connection = proxy(classOf[Connection],(_,method,args) => {
+      if Set("prepareStatement","prepareCall")(method.getName) then
+        val text = args(0).asInstanceOf[String]
+        sql(text)
+        acquiring(text)
+      val result = forwarded(connection,method,args)
+      if method.getName == "commit" then
+        events.add(Recorded.Committed)
+        committed()
+      result match
+        case statement: Statement if method.getName == "createStatement" => recorded(statement)
+        case other => other
+    })
+    def connect(url: String,info: Properties): Connection = Option(postgres.connect(url,info)).map(recorded).orNull
+    def acceptsURL(url: String): Boolean = postgres.acceptsURL(url)
+    def getPropertyInfo(url: String,info: Properties): Array[java.sql.DriverPropertyInfo] = postgres.getPropertyInfo(url,info)
+    def getMajorVersion: Int = postgres.getMajorVersion
+    def getMinorVersion: Int = postgres.getMinorVersion
+    def jdbcCompliant: Boolean = postgres.jdbcCompliant
+    def getParentLogger: java.util.logging.Logger = postgres.getParentLogger
+  /** Manure's metadata lock, taken by every metadata transaction. */
+  private val MetadataLock = "pg_advisory_xact_lock(714159263)"
+  /** The recorder ahead of the registered PostgreSQL driver for `body`, then unregistered. */
+  private def recording[A](body: StatementRecorder => A): A =
+    val recorder = new StatementRecorder
+    val registered = DriverManager.getDrivers.asScala.toVector.filter(_.isInstanceOf[org.postgresql.Driver])
+    registered.foreach(DriverManager.deregisterDriver)
+    DriverManager.registerDriver(recorder)
+    registered.foreach(DriverManager.registerDriver)
+    try body(recorder) finally DriverManager.deregisterDriver(recorder)
+  private def recorded(body: (BackendFixture,StatementRecorder) => IO[Unit]): Unit = recording(recorder => run(f => body(f,recorder)))
+
+  test("account events are written after their transaction's commit as one MANURE_ACCOUNT_EVENT line each; a wrong password writes none") { recorded { (f,recorder) =>
+    val secret = "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ"
+    val code = Totp.code(Totp.decodeSecret(secret).get,Totp.stepAt(java.time.Instant.ofEpochSecond(f.clock.now.toLong)))
+    val signup = json(request(Method.POST,Root + "/signup",None,Some(Origin)),
+      s"""{"username":"charlie","email":"charlie@example.test","password":"synthetic charlie password","totpSecret":"$secret","totpCode":"$code","requireTotp":false}""")
+    val captured = new java.io.ByteArrayOutputStream()
+    val capture = new java.io.PrintStream(captured,true,"UTF-8")
+    def lines: Vector[String] = captured.synchronized(captured.toString("UTF-8")).linesIterator.filter(_.startsWith("MANURE_ACCOUNT_EVENT ")).toVector
+    // The event lines written when each JDBC commit has returned.
+    val atCommit = new ConcurrentLinkedQueue[Int]
+    val h = app(f,imperative(f))
+    val original = System.out
+    def capturing[A](work: IO[A]): IO[A] =
+      IO { recorder.committed = () => { atCommit.add(lines.size); () }; System.setOut(capture) }
+        .bracket(_ => work)(_ => IO { System.setOut(original); recorder.committed = () => () })
+    val expected = Vector("""MANURE_ACCOUNT_EVENT {"event":"account.signup","target":"charlie","outcome":"active","clientAddress":"unknown"}""")
+    for
+      response <- capturing(h.app.run(signup).flatTap(_.body.compile.drain))
+      afterSignup = lines
+      signupCommits = atCommit.asScala.toVector
+      _ <- IO(atCommit.clear())
+      wrong <- capturing(login(h,"charlie","not the password").flatTap(_.body.compile.drain))
+      _ <- IO {
+        assertEquals((response.status.code,wrong.status.code),(200,401))
+        assert(signupCommits.nonEmpty && signupCommits.forall(_ == 0),"an event line was written before the sign-up's commit returned")
+        assert(afterSignup == expected,"the sign-up did not write exactly its one event line")
+        assert(atCommit.asScala.forall(_ == 1),"an event line was written during the wrong password's transaction")
+        assert(lines == expected,"a wrong password wrote an event line")
+      }
+    yield ()
+  }}
+
   test("account-plane sign-out and a replacing sign-in delete the session's content grants in the transaction that ends the session") { recorded { (f,recorder) =>
     val h = app(f)
     def granted(cookie: String): IO[(String,String,String)] = for
@@ -634,26 +998,6 @@ final class AccountHttpCharacterisationSuite extends FunSuite:
     yield ()).timeout(Deadline)
   }}
 
-  test("a configured digest replaced between the checks before and after one request's body refuses the request") { run { f =>
-    val h = app(f)
-    val file = digestFile(f,f.identity.userId)
-    val rotated = SecretCodec.token()
-    val original = command(wire.Command.Whoami(),Some(f.token))
-    val rotating = original.withBodyStream(fs2.Stream.eval(IO.blocking(Files.writeString(file,SecretCodec.sha256(rotated) + "\n"))).drain ++ original.body)
-    for
-      digest <- IO.blocking(Files.readString(file))
-      response <- h.app.run(rotating)
-      body <- response.as[String].map(text => CurrentWire.decode(wire.ServerEnvelope.codecJson,CurrentWire.parse(text)))
-      next <- h.app.run(command(wire.Command.Whoami(),Some(rotated)))
-      _ <- IO.blocking(Files.writeString(file,digest))
-      _ <- IO {
-        assertEquals(response.status.code,401)
-        assertEquals(body.result.asInstanceOf[wire.Result.Error].failure.code,wire.ErrorCode.Unauthorized)
-        assertEquals(next.status.code,200)
-      }
-    yield ()
-  }}
-
   /** Counted, after each response body was drained, with imperative accounts off: a declared sign-in, the account read, a
     * token issued and revoked, `Whoami` with the configured bearer and with the session cookie, the indexing read and
     * choice, the sign-out; with imperative accounts on: a declared sign-in through the dispatch, the profile, the account
@@ -691,21 +1035,6 @@ final class AccountHttpCharacterisationSuite extends FunSuite:
       yield ()
     }}
   }
-
-  test("a dispatched imperative sign-in refused by the shared attempt window answers 429 with its Retry-After") { run { f =>
-    val h = app(f,imperative(f))
-    val attempt = json(request(Method.POST,Root + "/login",None,Some(Origin)),"""{"login":"nobody","password":"not the password"}""")
-    for
-      answers <- (1 to 11).toVector.traverse(_ => answer(h,attempt))
-      _ <- IO {
-        assertEquals(answers.map(_._1),Vector.fill(10)(401) :+ 429)
-        val (_,body,response) = answers.last
-        assert(body == failure("rate-limited"),"the refused sign-in's body differs")
-        assert(headerValues(response,"Retry-After") == List("60"),"the refused sign-in's Retry-After differs")
-        assert(setCookies(response).isEmpty,"the refused sign-in set a cookie")
-      }
-    yield ()
-  }}
 
   /** The probe `refused` after `fill`, with a well-formed session cookie that names no session: its status, rate-limited
     * body, `Retry-After`, whether it set a cookie, whether its body was pulled, the statements and commits it sent to the
@@ -745,142 +1074,3 @@ final class AccountHttpCharacterisationSuite extends FunSuite:
     refusalCost(h,recorder,"imperative accounts on",
       Vector.fill(5)("127.0.0.1").traverse_(wrong) *> Vector.fill(5)("127.0.0.2").traverse_(wrong),from("127.0.0.1",Vector(client)))
   }}
-
-  /** The production bounds of the shared credential gate, written out: the full-gate case fills exactly these. */
-  private val Running = 2
-  private val Waiting = 16
-  /** A sign-in of `name` from `client` behind the proxy: its status, and whether the session cookie it set reads the account
-    * signed in as `name` (compared, never printed). */
-  private def signInSession(h: Http,name: String,password: String,client: String): IO[(Int,Boolean)] =
-    h.app.run(behindProxy(client)(signInRequest(name,password))).flatMap { response =>
-      response.body.compile.drain *> (setCookies(response).headOption.map(value) match
-        case None => IO.pure((response.status.code,false))
-        case Some(cookie) => h.app.run(withCookie(request(Method.GET,Root),cookie)).flatMap(read => read.as[String].map { body =>
-          (response.status.code,read.status.code == 200 && CurrentWire.parse(body).hcursor.downField("user").get[String]("login").toOption.contains(name))
-        }))
-    }
-
-  test("imperative accounts on: sign-ins of an in-service account that end signed in do not use up the window, and each delivers a session that reads that account") { run { f =>
-    val h = app(f,imperative(f))
-    val (name,password) = ("charlie","synthetic charlie password")
-    val secret = "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ"
-    val code = Totp.code(Totp.decodeSecret(secret).get,Totp.stepAt(java.time.Instant.ofEpochSecond(f.clock.now.toLong)))
-    val signup = json(request(Method.POST,Root + "/signup",None,Some(Origin)),
-      s"""{"username":"$name","email":"$name@example.test","password":"$password","totpSecret":"$secret","totpCode":"$code","requireTotp":false}""")
-    for
-      created <- h.app.run(signup).flatMap(response => response.body.compile.drain.as(response.status.code))
-      signedIn <- (1 to 10).toVector.traverse(_ => signInSession(h,name,password,"192.0.2.1"))
-      eleventh <- h.app.run(behindProxy("192.0.2.1")(signInRequest(name,"not the password"))).map(_.status.code)
-      _ <- IO {
-        assertEquals(created,200,"the sign-up of an active imperative account")
-        assertEquals(signedIn,Vector.fill(10)((200,true)),"ten sign-ins of the in-service account: (status, the session reads that account)")
-        assertEquals(eleventh,401,"the eleventh attempt of that client is admitted")
-      }
-    yield ()
-  }}
-
-  test("imperative accounts on: a sign-in of an in-service account whose password lock holds answers as one of an unknown name: status, body and every header, no Retry-After") { run { f =>
-    val h = app(f,imperative(f))
-    val (name,password) = ("delia","synthetic delia password")
-    val secret = "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ"
-    val code = Totp.code(Totp.decodeSecret(secret).get,Totp.stepAt(java.time.Instant.ofEpochSecond(f.clock.now.toLong)))
-    val signup = json(request(Method.POST,Root + "/signup",None,Some(Origin)),
-      s"""{"username":"$name","email":"$name@example.test","password":"$password","totpSecret":"$secret","totpCode":"$code","requireTotp":false}""")
-    val threshold = ponygirls.auth.LockSchedule.Password.threshold
-    def whole(reply: (Int,String,Response[IO])): (Int,String,List[(String,String)]) = (reply._1,reply._2,reply._3.headers.headers.map(header => header.name.toString -> header.value))
-    for
-      created <- h.app.run(signup).flatMap(response => response.body.compile.drain.as(response.status.code))
-      wrong <- (1 to threshold).toVector.traverse(n => answer(h,behindProxy(s"198.51.100.$n")(signInRequest(name,"not the password"))))
-      locked <- answer(h,behindProxy("192.0.2.1")(signInRequest(name,password)))
-      unknown <- answer(h,behindProxy("192.0.2.2")(signInRequest("nobody",password)))
-      _ <- IO {
-        assertEquals(created,200,"the sign-up of an active imperative account")
-        assertEquals(wrong.map(_._1),Vector.fill(threshold)(401),"the wrong passwords that lock it")
-        assert(whole(locked) == whole(unknown),"the locked account's status, body or headers differ from the unknown name's")
-        assertEquals((locked._1,headerValues(locked._3,"Retry-After")),(401,Nil),"(status, Retry-After) of the locked account's sign-in")
-      }
-    yield ()
-  }}
-
-  // Fix 1, part C: the per-client sign-in window and the credential gate on Manure's own sign-in route.
-
-  modes.foreach { (mode,configured) =>
-    test(s"$mode: behind the trusted proxy each client has its own sign-in window: ten wrong passwords of one client refuse its eleventh with Retry-After, not another client's") { run { f =>
-      val (a,b) = ("192.0.2.1","192.0.2.2")
-      val adjust = configured(f)
-      val h = app(f,adjust)
-      for
-        wrong <- (1 to 10).toVector.traverse(_ => answer(h,behindProxy(a)(signInRequest("nobody","not the password"))))
-        other <- answer(h,behindProxy(b)(signInRequest("nobody","not the password")))
-        _ <- IO(f.clock.now += 20.5)
-        refused <- answer(h,behindProxy(a)(signInRequest("owner","fixture-password")))
-        _ <- IO(f.clock.now += 39.5)
-        later <- answer(h,behindProxy(a)(signInRequest("owner","fixture-password")))
-        _ <- IO {
-          assertEquals(wrong.map(_._1),Vector.fill(10)(401),mode)
-          assertEquals(other._1,401,s"$mode: another client behind the same proxy")
-          assert(refused._1 == 429 && refused._2 == failure("rate-limited"),s"$mode: the eleventh attempt, status ${refused._1}")
-          assert(headerValues(refused._3,"Retry-After") == List("40"),s"$mode: Retry-After of the refusal 20.5 s into the window")
-          assert(setCookies(refused._3).isEmpty,s"$mode: the refusal set a cookie")
-          assertEquals(later._1,200,s"$mode: the first client after its window")
-        }
-      yield ()
-    }}
-
-    test(s"$mode: X-Forwarded-For counts only from a trusted proxy, and then only the right-most element of its last field") { run { f =>
-      val untrusted = "192.0.2.50"
-      val (a,b,c) = ("192.0.2.1","192.0.2.2","192.0.2.3")
-      val wrong = signInRequest("nobody","not the password")
-      val adjust = configured(f)
-      val h = app(f,adjust)
-      def status(peer: String,forwarded: Vector[String]): IO[Int] = h.app.run(from(peer,forwarded)(wrong)).map(_.status.code)
-      for
-        fromUntrusted <- (1 to 10).toVector.traverse(i => status(untrusted,Vector(s"198.51.100.$i")))
-        untrustedEleventh <- status(untrusted,Vector("198.51.100.99"))
-        leftParts <- (1 to 10).toVector.traverse(i => status("127.0.0.1",Vector(s"203.0.113.$i, $a")))
-        lastFieldB <- status("127.0.0.1",Vector(a,b))
-        lastFieldA <- status("127.0.0.1",Vector(b,a))
-        spoofedLeft <- status("127.0.0.1",Vector(s"$a, $c"))
-        _ <- IO {
-          assertEquals(fromUntrusted,Vector.fill(10)(401),s"$mode: an untrusted peer's attempts")
-          assertEquals(untrustedEleventh,429,s"$mode: an untrusted peer is one client whatever its header says")
-          assertEquals(leftParts,Vector.fill(10)(401),s"$mode: a client behind the proxy with varying left parts")
-          assertEquals((lastFieldB,lastFieldA,spoofedLeft),(401,429,401),s"$mode: the right-most element of the last field decides")
-        }
-      yield ()
-    }}
-
-    test(s"$mode: sign-ins of the declared owner that end signed in do not use up the window, and each delivers a session that reads the owner's account") { run { f =>
-      val h = app(f,configured(f))
-      (1 to 11).toVector.traverse(_ => signInSession(h,"owner","fixture-password","192.0.2.1"))
-        .map(results => assertEquals(results,Vector.fill(11)((200,true)),s"$mode: (status, the session reads the owner's account)"))
-    }}
-
-    test(s"$mode: with the credential gate full, two running and sixteen waiting, a sign-in answers 503 with Retry-After, verifies nothing and keeps its slot") { run { f =>
-      val adjust = configured(f)
-      CredentialGate.resource.use { gate =>
-        for
-          (h,transactions) <- countedGated(f,adjust.andThen(_.copy(loginRatePerMinutePerIp=1)),gate)
-          release <- Deferred[IO,Unit]
-          entered <- Vector.fill(Running)(Deferred[IO,Unit]).sequence
-          running <- entered.traverse(signal => gate.run(signal.complete(()) *> release.get).start)
-          _ <- entered.traverse_(_.get)
-          waiting <- Vector.fill(Waiting)(gate.run(IO.unit).start).sequence
-          _ <- (IO.cede *> GateOccupancy.of(gate)).iterateUntil(_ == Running + Waiting).timeout(Deadline)
-          _ <- IO(transactions.set(0))
-          full <- answer(h,behindProxy("192.0.2.1")(signInRequest("owner","fixture-password")))
-          again <- answer(h,behindProxy("192.0.2.1")(signInRequest("owner","fixture-password")))
-          verified = transactions.get
-          _ <- release.complete(())
-          _ <- (running ++ waiting).traverse_(_.joinWithNever)
-          _ <- IO {
-            assert(full._1 == 503 && full._2 == failure("unavailable"),s"$mode: with the gate full, status ${full._1}")
-            assert(headerValues(full._3,"Retry-After") == List("5"),s"$mode: Retry-After of the full gate")
-            assert(setCookies(full._3).isEmpty,s"$mode: the full gate's answer set a cookie")
-            assertEquals(verified,0,s"$mode: metadata transactions while the gate was full")
-            assert(again._1 == 429 && headerValues(again._3,"Retry-After") == List("60"),s"$mode: the next attempt of that client, status ${again._1}")
-          }
-        yield ()
-      }
-    }}
-  }

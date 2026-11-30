@@ -21,7 +21,7 @@ import munit.FunSuite
 /** The server's pool (restart-robustness spec §5, §7 D8, D9-style), through the production plugin graph: the search
   * worker and the sweeper on the background admission, requests on the request admission, a request that finds the
   * database unavailable answered 503 with Retry-After 5. Every transaction of the graph runs under the root lease, one at
-  * a time; the admissions are held directly on the pool. */
+  * a time; the admissions are held directly on the pool. PostgreSQL only: the pool and its admissions are the subject. */
 final class PoolWiringSuite extends FunSuite:
   /** `count` transactions of `transaction` held until the returned release runs. */
   private def held(count: Int)(transaction: (java.sql.Connection => Unit) => IO[Unit]): IO[IO[Unit]] = for

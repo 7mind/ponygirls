@@ -14,6 +14,8 @@ import munit.FunSuite
   * backfill. Real production lifecycle, owned PG and non-owner runtime role.
   * Expected behavior is SUCCESS, never acceptance/skipping of SQLSTATE 54000.
   * Diagnostics contain only synthetic ID length/hash, never the raw wide ID.
+  * PostgreSQL only: its subjects are PostgreSQL's index-row limit, the runtime role's privileges and audience rows of
+  * an earlier form, written with SQL; what a wide manager id means for search on any store is in `SearchContract`.
   */
 final class WideAudienceAuditSuite extends FunSuite:
   private val wide = Base64.getUrlEncoder.withoutPadding.encodeToString(

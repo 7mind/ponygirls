@@ -10,6 +10,8 @@ import manure.storage.RootLease
   * lease. Lock order: root lease -> process exclusion -> quota advisory -> artifact
   * rows -> receipts/grants. Every mutator takes the same quota lock first, so a
   * quota SUM or session count cannot race with admission/deletion/publication.
+  * The search index of the artifacts is part of the same store: `put` and `delete` keep it in step inside the
+  * transaction, and [[SearchStore]] is how queries, the indexing worker and start-up reach it.
   */
 trait Metadata:
   def transaction[A](body: MetadataTxn => A): IO[A]
@@ -20,7 +22,13 @@ trait MetadataTxn:
   def artifact(id: String): Option[Artifact]
   def artifacts(after: Option[String], limit: Int): Vector[Artifact]
   def catalogue(selection: CataloguePolicy.Selection): Vector[Artifact]
+  /** Stores the artifact in the place of the one with its id and, in this unit of work, projects it into the search
+    * index ([[SearchProjection.put]]): the artifact and its projection take effect together or not at all, and no
+    * unit of work of [[SearchStore]] sees one without the other. A ready artifact becomes the head of its source
+    * under the version of this content; an artifact in any other state is hidden from every query. */
   def put(artifact: Artifact): Unit
+  /** Deletes the artifact with its receipts, grants, recoverable password and search snapshots and, in this unit of
+    * work, hides it from every query ([[SearchProjection.remove]]); nothing for an unknown id. */
   def delete(id: String): Unit
   def externalPassword(id: String): Option[ExternalPasswordSecret]
   def putExternalPassword(id: String, password: Option[ExternalPasswordSecret]): Unit
@@ -45,13 +53,13 @@ trait JdbcTransactions:
   /** The background admission's transactions (restart-robustness spec §5); without one, these. */
   def background: JdbcTransactions = this
 
-final class PostgresMetadata(database: JdbcTransactions, root: RootLease, projection: SearchProjection) extends Metadata:
-  override lazy val background: Metadata = new PostgresMetadata(database.background,root,projection)
+final class PostgresMetadata(database: JdbcTransactions, root: RootLease, search: PostgresSearch) extends Metadata:
+  override lazy val background: Metadata = new PostgresMetadata(database.background,root,search)
   override def transaction[A](body: MetadataTxn => A): IO[A] = database.transaction { connection =>
     root.run {
       // Fixed namespace, never derived from user data; transaction-scoped lock.
       Jdbc.exec(connection, "SELECT pg_advisory_xact_lock(714159263)")
-      body(new PostgresTxn(connection,projection))
+      body(new PostgresTxn(connection,search))
     }
   }
 
@@ -151,7 +159,7 @@ private[manure] object CatalogueSql:
       ORDER BY page.sort_value $direction NULLS LAST,page.id $direction"""
     (sql,params :+ s.fetch)
 
-private[manure] final class PostgresTxn(c: Connection,projection: SearchProjection) extends MetadataTxn:
+private[manure] final class PostgresTxn(c: Connection,search: PostgresSearch) extends MetadataTxn:
   val accounts: AuthTxn = new PostgresAuthTxn(c)
   import Jdbc.*
   private def readArtifact(r: ResultSet): Artifact = Artifact(
@@ -183,9 +191,9 @@ private[manure] final class PostgresTxn(c: Connection,projection: SearchProjecti
     Exact.utf8(a.id),Exact.utf8(a.name),Exact.utf8(a.kind.wire),Exact.utf8(a.visibility.wire),Exact.utf8(a.createdByUser),Exact.utf8(a.createdByToken),Exact.utf8(a.createdAt),Exact.timestamp(a.createdAtSeconds),bytes(a.expiresAt),bits(a.expiresAtSeconds),Exact.utf8(a.state.wire),a.totalBytes,a.fileCount,a.reservedBytes,bytes(a.externalPasswordHash),Exact.timestamp(a.lastActivityAt),Exact.utf8(a.manifestJson),Exact.utf8(MetadataRules.encodeTags(a.tags)),bytes(a.hostname),bytes(a.projectPath),a.createdAtSeconds,double(a.expiresAtSeconds),a.lastActivityAt)
     CatalogueProjection.backfill(c,a)
     ArtifactMetadataProjection.backfill(c,a)
-    projection.put(c,a)
+    search.put(c,a)
   def delete(id: String): Unit =
-    projection.remove(c,id); revokeArtifact(id); clearReceipts(id); exec(c,"DELETE FROM manure.artifacts WHERE id=?",Exact.utf8(id))
+    search.remove(c,id); revokeArtifact(id); clearReceipts(id); exec(c,"DELETE FROM manure.artifacts WHERE id=?",Exact.utf8(id))
   def externalPassword(id: String): Option[ExternalPasswordSecret] =
     rows(c,"SELECT password FROM manure.external_passwords WHERE artifact_id=?",Exact.utf8(id))(r => ExternalPasswordSecret(text(r,"password"))).headOption
   def putExternalPassword(id: String, password: Option[ExternalPasswordSecret]): Unit = password match

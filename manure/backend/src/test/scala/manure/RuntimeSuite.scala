@@ -8,7 +8,10 @@ import manure.storage.{ConfinedDirectory,PosixNative}
 import ponygirls.runtime.JdbcDatabase
 import munit.FunSuite
 
-/** Actual production distage graph/lifecycle plus owned PG and real physical root. */
+/** Actual production distage graph/lifecycle plus owned PG and real physical root.
+  * PostgreSQL only: its subjects are that graph's acquisition and release, the migration ledger, the root binding and
+  * rows of earlier schemas, which only the real stack has.
+  */
 final class RuntimeSuite extends FunSuite:
   test("production plugin graph acquires, migrates, reopens same physical root and releases claim") {
     BackendFixture.configuration.use { (config,token,_) =>
@@ -68,7 +71,7 @@ final class RuntimeSuite extends FunSuite:
           _ <- services.database.transaction { c =>
             assertEquals(ledger(c),original._3)
             assertEquals(Jdbc.rows(c,"SELECT version FROM ponygirls_runtime_migrations WHERE namespace='manure' ORDER BY version")(_.getInt(1)),Vector(1,2,3,4,5))
-            val pinned=services.projection.pinned(c,current.id,original._2)
+            val pinned=services.postgres.pinned(c,current.id,original._2)
             assertEquals(pinned.tags,Nil);assertEquals(pinned.hostname,None);assertEquals(pinned.projectPath,None)
             val stored=Jdbc.rows(c,"SELECT metadata FROM manure.search_versions WHERE artifact_id=? AND version=?",Exact.utf8(current.id),Exact.utf8(original._2))(r => CurrentWire.parse(Exact.string(r.getBytes(1)))).head
             assertEquals(CurrentWire.decode(api.Artifact.codecJson,stored),pinned)
@@ -139,7 +142,7 @@ final class RuntimeSuite extends FunSuite:
           _ <- services.database.transaction { c =>
             // Exact crash/cancel window: authoritative deletion committed, next
             // filesystem cleanup has not run. Existing root_owner is untouched.
-            new PostgresTxn(c,services.projection).delete(initialized.artifact.id)
+            new PostgresTxn(c,services.postgres).delete(initialized.artifact.id)
           }
         yield initialized.artifact.id }
         _ <- IO.blocking(assert(Files.exists(config.dataDir.resolve("staging/"+id))))

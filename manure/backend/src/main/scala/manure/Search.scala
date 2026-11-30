@@ -2,10 +2,7 @@ package manure
 
 import cats.effect.IO
 import cats.syntax.all.*
-import java.sql.Connection
-import ponygirls.auth.IndexingService
 import ponygirls.retrieval.*
-import ponygirls.retrieval.postgres.{PostgresRetrieval,RetrievalTransactions,SemanticScan}
 import manure.{api => wire}
 import io.circe.Json
 
@@ -19,16 +16,67 @@ private[manure] object ManagementSearchPrincipal:
   val all: ManagementSearchPrincipal =
     new ManagementSearchPrincipal(SecretCodec.sha256(Exact.utf8("manure-management-search-principal-v2\u0000all")))
 
+/** The search side of the store that holds the artifacts, as queries, the indexing worker and start-up use it: a port
+  * beside [[Metadata]], over the same data. The index is written where the artifacts are written: [[MetadataTxn.put]]
+  * and [[MetadataTxn.delete]] project an artifact in the unit of work that changes it, so nothing here changes an
+  * artifact and no caller keeps the two in step.
+  *
+  * A unit of work of this port is atomic: what it writes becomes visible to other units of work and durable together
+  * when its effect succeeds, or not at all. It takes no part in the mutual exclusion of metadata transactions and
+  * must not rely on it: every call of a view reads committed data and the unit's own changes, and another unit of
+  * work may end between two calls of one unit (a store may exclude that, none promises it).
+  */
+trait SearchStore:
+  /** Runs `body` once as the unit of work of one query, over the accounts, the index and the snapshots of the store.
+    * `body` is synchronous. Because an artifact may change between two of its calls, a query delivers a hit only
+    * after [[ponygirls.retrieval.RetrievalUnit.visible]] confirmed that hit and it read the snapshot of the hit's
+    * version in the same unit: a change in between then withholds the hit or refuses the query, and no hit is
+    * delivered with another version's content. */
+  def transaction[A](body: SearchTxn => A): IO[A]
+  /** The index as the indexing worker uses it: every `unit` is a unit of work of its own, atomic and isolated as
+    * [[ponygirls.retrieval.RetrievalUnit]] states, and counts as background work where the store admits requests and
+    * background work apart. No artifact, account or snapshot changes in such a unit. */
+  def indexing: RetrievalStore
+  /** Start-up, before the service serves: recomputes from every stored artifact what the store derives from it for
+    * finding it, in the order of the ids and in bounded steps, each a unit of work of its own: what the catalogue
+    * matches by, where the store keeps that beside the artifact, and [[SearchProjection.backfill]] (the stored
+    * snapshots, the head of the source, the owners of its publication). It changes no artifact and may be repeated;
+    * a step that fails leaves the steps before it done and fails the effect. */
+  def reproject(): IO[Unit]
+
+/** The search side of the store inside one unit of work: the accounts, the retrieval index of the artifacts (one
+  * source per artifact id) and the snapshot kept for each projected version of an artifact, which is what a hit of
+  * that version is delivered with. Whatever a unit of work does through this view is part of that unit and takes
+  * effect with the rest of it or not at all. The view is synchronous and is not used after its unit.
+  */
+trait SearchTxn:
+  def accounts: AuthTxn
+  /** The index of the artifacts in this unit of work. It is account-controlled by the indexing preferences these
+    * accounts hold ([[AuthTxn.indexingPreferences]]), as this unit of work sees them. */
+  def index: RetrievalUnit
+  /** The snapshot of `version` of the artifact: the text `keepSnapshot` kept, or the last `replaceSnapshot` put in its
+    * place. */
+  def snapshot(id: String,version: String): Option[String]
+  /** Every version of the artifact that has a snapshot, with it, in no particular order. */
+  def snapshots(id: String): Vector[(String,String)]
+  /** Keeps `metadata` as the snapshot of `version` of a stored artifact unless that version has one: the first one
+    * stays. Refused for an id that names no stored artifact. A snapshot lives as long as its artifact
+    * ([[MetadataTxn.delete]] removes it). */
+  def keepSnapshot(id: String,version: String,metadata: String): Unit
+  /** Puts `metadata` in the place of the snapshot of `version`; nothing for a version without one. */
+  def replaceSnapshot(id: String,version: String,metadata: String): Unit
+
 object SearchProjection:
   // Eligibility does not change the deployed embedding profile or index format.
-  private[manure] def retrieval(config: Config): PostgresRetrieval =
-    new PostgresRetrieval("manure",config.embedding.map(e => RetrievalProfile(e.endpoint.space,"manure-metadata-paths-v1")),
-      IndexingService.Manure,config.indexingPolicy,SemanticScan.Adaptive(CandidatePolicy.exactScanChunks))
+  private[manure] def profile(config: Config): Option[RetrievalProfile] =
+    config.embedding.map(e => RetrievalProfile(e.endpoint.space,"manure-metadata-paths-v1"))
 
 /** Management-only, explicitly metadata+manifest paths. No binary extraction,
   * dereferencing, HTML execution, passwords, token/grant/hash or secret fields.
+  * The rules are the same on every store: the store's adapter runs `put`, `remove` and `backfill` on its own
+  * [[SearchTxn]], inside the unit of work that holds the artifact.
   */
-final class SearchProjection(config: Config, engine: PostgresRetrieval):
+final class SearchProjection(config: Config):
   val policy = "manure-metadata-paths-v2"
   private def attribute(key: String,value: String): ProjectionAttribute = ProjectionAttribute(AttributeKey.parse(key),AttributeValue(value))
   def tagKey(tag: String): String = "tag-" + SecretCodec.sha256(Exact.utf8(tag))
@@ -37,11 +85,10 @@ final class SearchProjection(config: Config, engine: PostgresRetrieval):
     CurrentWire.encode(wire.Artifact.codecJson,snapshot(a)),
     Json.fromValues(a.manifest.map(e => Json.fromString(e.path))),
     a.expiresAtSeconds.map(v => Json.fromString(SecretCodec.hex(Exact.timestamp(v)))).getOrElse(Json.Null)).noSpaces)
-  def initialize(c: Connection): Unit =
-    engine.initialize(c)
-    Jdbc.exec(c,"CREATE TABLE IF NOT EXISTS manure.search_versions(artifact_id bytea NOT NULL REFERENCES manure.artifacts(id) ON DELETE CASCADE, version bytea NOT NULL, metadata bytea NOT NULL, PRIMARY KEY(artifact_id,version))")
-  def put(c: Connection,a: Artifact): Unit =
-    if a.state != UploadState.Ready then engine.remove(c,a.id)
+  /** Projects the artifact as it is stored: a ready one becomes the head of its source under [[version]], owned by its
+    * creator, and its snapshot is kept for that version; in any other state the source is hidden. */
+  def put(tx: SearchTxn,a: Artifact): Unit =
+    if a.state != UploadState.Ready then tx.index.remove(a.id)
     else
       val revision = version(a)
       val chunks = List(InputChunk("name",a.name,ChunkProvenance("name",None,None,None))) ++ a.manifest.zipWithIndex.map { (e,i) =>
@@ -53,10 +100,9 @@ final class SearchProjection(config: Config, engine: PostgresRetrieval):
         Vector(attribute("visibility",a.visibility.wire),attribute("kind",a.kind.wire),attribute("createdByUser",a.createdByUser)) ++
           a.tags.map(tag => attribute(tagKey(tag),tag)) ++ a.hostname.map(attribute("hostname",_)) ++ a.projectPath.map(attribute("projectPath",_)),
         Set(ManagementSearchPrincipal.all.value),true,false,a.expiresAtSeconds.map(EpochSeconds.fromDouble),owners=Set(a.createdByUser))
-      engine.put(c,source)
-      Jdbc.exec(c,"INSERT INTO manure.search_versions(artifact_id,version,metadata) VALUES(?,?,?) ON CONFLICT DO NOTHING",
-        Exact.utf8(a.id),Exact.utf8(revision),Exact.utf8(CurrentWire.encode(wire.Artifact.codecJson,snapshot(a)).noSpaces))
-  def remove(c: Connection,id: String): Unit = engine.remove(c,id)
+      tx.index.put(source)
+      tx.keepSnapshot(a.id,revision,CurrentWire.encode(wire.Artifact.codecJson,snapshot(a)).noSpaces)
+  def remove(tx: SearchTxn,id: String): Unit = tx.index.remove(id)
   private[manure] def storedSnapshot(value: Json): wire.Artifact =
     val obj = value.asObject.getOrElse(throw DomainError("unavailable"))
     val metadata = Set("tags","hostname","projectPath")
@@ -66,31 +112,30 @@ final class SearchProjection(config: Config, engine: PostgresRetrieval):
     val decoded = CurrentWire.decode(wire.Artifact.codecJson,current)
     MetadataRules.validate(decoded.tags,decoded.hostname,decoded.projectPath)
     decoded
-  def backfill(c: Connection,a: Artifact): Unit =
-    backfillSnapshots(c,a.id)
-    put(c,a)
+  /** Start-up's step for one artifact: brings its stored snapshots to the current form, projects it and attributes a
+    * publication that has no owners yet. */
+  def backfill(tx: SearchTxn,a: Artifact): Unit =
+    backfillSnapshots(tx,a.id)
+    put(tx,a)
     // Creator is immutable across metadata revisions. A retained semantic publication can safely use
     // the authoritative creator even when that publication is older than the current head.
-    if a.state == UploadState.Ready then engine.backfillPublishedOwners(c,a.id)(_ => Set(a.createdByUser))
-  private def backfillSnapshots(c: Connection,id: String): Unit =
-    Jdbc.rows(c,"SELECT version,metadata FROM manure.search_versions WHERE artifact_id=?",Exact.utf8(id)) { r =>
-      (Exact.string(r.getBytes(1)),CurrentWire.parse(Exact.string(r.getBytes(2))))
-    }.foreach { (version,value) =>
+    if a.state == UploadState.Ready then tx.index.backfillPublishedOwners(a.id)(_ => Set(a.createdByUser))
+  private def backfillSnapshots(tx: SearchTxn,id: String): Unit =
+    tx.snapshots(id).map((version,metadata) => (version,CurrentWire.parse(metadata))).foreach { (version,value) =>
       val current = CurrentWire.encode(wire.Artifact.codecJson,storedSnapshot(value))
-      if current != value then Jdbc.exec(c,"UPDATE manure.search_versions SET metadata=? WHERE artifact_id=? AND version=?",Exact.utf8(current.noSpaces),Exact.utf8(id),Exact.utf8(version))
+      if current != value then tx.replaceSnapshot(id,version,current.noSpaces)
     }
-  def pinned(c: Connection,id: String,version: String): wire.Artifact =
-    Jdbc.rows(c,"SELECT metadata FROM manure.search_versions WHERE artifact_id=? AND version=?",Exact.utf8(id),Exact.utf8(version)) { r =>
-      storedSnapshot(CurrentWire.parse(Exact.string(r.getBytes(1))))
-    }.headOption.getOrElse(throw DomainError("search-not-ready"))
+  /** The artifact as a hit of `version` shows it; `search-not-ready` when that version has no snapshot. */
+  def pinned(tx: SearchTxn,id: String,version: String): wire.Artifact =
+    tx.snapshot(id,version).map(metadata => storedSnapshot(CurrentWire.parse(metadata))).getOrElse(throw DomainError("search-not-ready"))
 
-final class Search(database: JdbcTransactions, root: manure.storage.RootLease, config: Config,
-  auth: Auth, clock: DomainClock, engine: PostgresRetrieval, projection: SearchProjection,
+final class Search(store: SearchStore, root: manure.storage.RootLease, config: Config,
+  auth: Auth, clock: DomainClock, projection: SearchProjection,
   embedding: Option[EmbeddingClient]):
   def modes: List[wire.SearchMode] = if embedding.nonEmpty then List(wire.SearchMode.Lexical,wire.SearchMode.Semantic,wire.SearchMode.Hybrid) else List(wire.SearchMode.Lexical)
   private def filter(key: String,value: String): AttributeFilter = AttributeFilter.Equal(AttributeKey.parse(key),AttributeValue(value))
-  def query(identity: Identity,q: wire.SearchQuery,origin: ApiOrigin): IO[wire.SearchPage] = database.transaction { c =>
-    Require(auth.live(new PostgresAuthTxn(c),identity), "unauthorized")
+  def query(identity: Identity,q: wire.SearchQuery,origin: ApiOrigin): IO[wire.SearchPage] = store.transaction { tx =>
+    Require(auth.live(tx.accounts,identity), "unauthorized")
   } *> IO {
     Require(q.query.nonEmpty && q.query.length <= 4096 && q.limit > 0 && q.limit <= config.limits.maxListLimit && q.cursor.isEmpty, "bad-envelope")
     MetadataRules.validate(q.filter.tags,q.filter.hostname,q.filter.projectPath)
@@ -104,15 +149,15 @@ final class Search(database: JdbcTransactions, root: manure.storage.RootLease, c
       q.filter.tags.map(tag => filter(projection.tagKey(tag),tag)) ++ q.filter.hostname.map(filter("hostname",_)) ++ q.filter.projectPath.map(filter("projectPath",_))
     (mode,filters)
   }.flatMap { (mode,filters) =>
-    QueryVector(embedding,mode,q.query).flatMap { values => database.transaction { c => root.run {
-      Require(auth.live(new PostgresAuthTxn(c),identity), "unauthorized")
+    QueryVector(embedding,mode,q.query).flatMap { values => store.transaction { tx => root.run {
+      Require(auth.live(tx.accounts,identity), "unauthorized")
       val query = RetrievalQuery(Principals.one(ManagementSearchPrincipal.all.value),q.query,mode,filters,false,0,q.limit,EpochSeconds.fromDouble(clock.now))
-      val page = engine.search(c,query,values)
+      val page = tx.index.search(query,values)
       val hits = page.hits.flatMap { hit =>
         // Reauthorize the exact head/publication before returning its pinned metadata.
-        if !auth.live(new PostgresAuthTxn(c),identity) || !engine.visible(c,query.copy(now=EpochSeconds.fromDouble(clock.now)),hit) then None
+        if !auth.live(tx.accounts,identity) || !tx.index.visible(query.copy(now=EpochSeconds.fromDouble(clock.now)),hit) then None
         else
-          val a = projection.pinned(c,hit.id,hit.version).copy(contentUrl=config.contentUrl(hit.id,origin))
+          val a = projection.pinned(tx,hit.id,hit.version).copy(contentUrl=config.contentUrl(hit.id,origin))
           val field = hit.chunk.provenance.field match
             case "name" => wire.EvidenceField.Name
             case "manifest-path" => wire.EvidenceField.ManifestPath
@@ -132,17 +177,14 @@ final class Search(database: JdbcTransactions, root: manure.storage.RootLease, c
   }
 
 /** Explicit durable indexing worker. It never runs on writes/serving, calls the
-  * model outside transactions and commits each accepted batch under source/run/
-  * profile/fence checks implemented by the shared adapter.
+  * model outside units of work and commits each accepted batch under the source/run/
+  * profile/fence checks of the index (`index` is [[SearchStore.indexing]]).
   */
-final class SearchWorker(database: JdbcTransactions,root: manure.storage.RootLease,engine: PostgresRetrieval,
-  client: Option[EmbeddingClient],settings: Option[EmbeddingSettings]):
-  private val transactions = new RetrievalTransactions:
-    def transaction[A](f: Connection => A): IO[A] = database.transaction(c => root.run(f(c)))
+final class SearchWorker(index: RetrievalStore,client: Option[EmbeddingClient],settings: Option[EmbeddingSettings]):
   private val worker = for
     model <- client
     config <- settings
-  yield new IndexingWorker(engine.units(transactions),model,config.batchSize,config.leaseSeconds,config.pollInterval,IO.realTimeInstant,
+  yield new IndexingWorker(index,model,config.batchSize,config.leaseSeconds,config.pollInterval,IO.realTimeInstant,
     event => IO(System.err.println("manure " + event.line)))
   def once(): IO[Boolean] = worker.fold(IO.pure(false))(_.once)
   def run: IO[Nothing] = worker.fold(IO.never)(_.run)
