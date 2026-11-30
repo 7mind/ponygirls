@@ -8,7 +8,11 @@ import scala.concurrent.duration.*
 
 /** Fixtures of the claim-order suites (claim-order DESIGN §9, U4): the waiting order's lanes, jobs with stored
   * `waiting_since`/`bulk` values, an independent model of each lane's order and of lock waits. Orders come from the stored
-  * values the fixtures write (timing rule); leases and holds are set far from the database clock (hours). */
+  * values the fixtures write (timing rule); leases and holds are set far from the store's clock (hours).
+  *
+  * Two sets of helpers. The ones over a ContractStore serve the suites that run on both stores (a `...Contract` with a
+  * `...DummyTest` and a PostgreSQL leg): they arrange and read the queue through the store's hooks (QueueHooks). The
+  * ones over a Database serve the suites and cases that only PostgreSQL has (locks, statements, plans, columns). */
 private[chronicle] object ClaimOrderFixtures extends munit.Assertions {
   val lane0: ClaimLane = ClaimLane.of(0,1)
   val bulkLane: ClaimLane = ClaimLane.of(1,1)
@@ -32,6 +36,13 @@ private[chronicle] object ClaimOrderFixtures extends munit.Assertions {
     try f(c,db,a) finally clean()
   }
   def database(f: (Config,Database,PostgresArchive) => Unit): Unit = database(waiting(ClaimOrderPostgres.config()))(f)
+  /** One empty store of `adapter` for one case, on `config`. */
+  def store(adapter: StoreAdapter,config: Config)(f: ContractStore => Unit): Unit = adapter.store(config)(f)
+  /** One empty store of `adapter` for one case, under the waiting order on four lanes. */
+  def store(adapter: StoreAdapter)(f: ContractStore => Unit): Unit = store(adapter,waiting(Fixtures.config()))(f)
+  /** `store` for a PostgreSQL-only case of a suite that runs on both stores: the store with its database and archive. */
+  def postgres(config: Config)(f: (PostgresStore,Database,PostgresArchive) => Unit): Unit = PostgresAdapter.database(config)(s => f(s,s.db,s.postgres))
+  def postgres(f: (PostgresStore,Database,PostgresArchive) => Unit): Unit = postgres(waiting(Fixtures.config()))(f)
 
   val base: Instant = Instant.parse("2026-01-01T00:00:00Z")
   /** The stored age `second` seconds after a fixed instant. */
@@ -46,6 +57,29 @@ private[chronicle] object ClaimOrderFixtures extends munit.Assertions {
     val id=a.ingest(owner,Fixtures.snapshot()).jobId
     order(db,id,second,bulk,total); id
   }
+  /** Sets the job's stored age and class (and a deferral's window count), through the store. */
+  def order(s: ContractStore,id: UUID,second: Int,bulk: Boolean,total: Option[Int]): Unit =
+    s.plant(id)(row => row.copy(waitingSince=Some(base.plusSeconds(second.toLong)),bulk=Some(bulk),total=total.orElse(row.total)))
+  def order(s: ContractStore,id: UUID,second: Int,bulk: Boolean): Unit = order(s,id,second,bulk,None)
+  /** A queued job of a new source of `owner` in the store, waiting since `second`, of class `bulk`, sized when `total` is given. */
+  def job(s: ContractStore,owner: String,second: Int,bulk: Boolean,total: Option[Int]): UUID = {
+    val id=s.archive.ingest(owner,Fixtures.snapshot()).jobId
+    order(s,id,second,bulk,total); id
+  }
+  def job(s: ContractStore,owner: String,second: Int,bulk: Boolean): UUID = job(s,owner,second,bulk,None)
+  /** The states a case gives a job without the operations that lead to them (ContractStore.plant), an hour from the
+    * store's clock: the assignments `held`, `leased` and `leaseEnded` of the PostgreSQL-only helpers below. */
+  object Planted {
+    private def hour(s: ContractStore,sign: Int): Option[Instant] = Some(s.now.plusSeconds(sign*3600L))
+    def held(s: ContractStore)(row: QueueRow): QueueRow = row.copy(state=JobState.Queued,until=hour(s,1),error=Some("database-transient"),consecutive=1)
+    def leased(s: ContractStore)(row: QueueRow): QueueRow = row.copy(state=JobState.Running,attempts=row.attempts+1,fence=row.fence+1,until=hour(s,1))
+    def leaseEnded(s: ContractStore)(row: QueueRow): QueueRow = row.copy(state=JobState.Running,attempts=row.attempts+1,fence=row.fence+1,until=hour(s,-1))
+    /** The lease or hold of the row ended an hour ago. */
+    def ended(s: ContractStore)(row: QueueRow): QueueRow = row.copy(until=hour(s,-1))
+    def complete(row: QueueRow): QueueRow = row.copy(state=JobState.Complete,until=None)
+  }
+  def source(s: ContractStore,job: UUID): UUID = s.queue.rows.find(_.job.id==job).map(_.job.source).getOrElse(fail(s"no job $job"))
+  def owner(s: ContractStore,job: UUID): String = s.queue.rows.find(_.job.id==job).map(_.owner).getOrElse(fail(s"no job $job"))
   /** A bulk retry-failed apply of `owner` (preview, then the confirmed apply): its jobs Queued as bulk work at one now(). */
   def bulkApply(db: Database,owner: String): Long = {
     val plan=db.transaction { c => c.setTransactionIsolation(java.sql.Connection.TRANSACTION_REPEATABLE_READ); RetryFailedJobs.preview(c,owner) }
@@ -57,12 +91,12 @@ private[chronicle] object ClaimOrderFixtures extends munit.Assertions {
   val leased = "state='Running',attempts=attempts+1,fence=fence+1,lease_until=clock_timestamp()+interval '1 hour'"
   val leaseEnded = "state='Running',attempts=attempts+1,fence=fence+1,lease_until=clock_timestamp()-interval '1 hour'"
 
-  def claim(a: PostgresArchive,lane: ClaimLane,scope: ClaimScope = ClaimScope.AllOwners,lease: Int = 300): ClaimOutcome = a.claimInLane(a.knownProfiles,scope,lease,lane)
+  def claim(a: SessionArchive,lane: ClaimLane,scope: ClaimScope = ClaimScope.AllOwners,lease: Int = 300): ClaimOutcome = a.claimInLane(a.knownProfiles,scope,lease,lane)
   def claimed(outcome: ClaimOutcome): Claim = outcome match {
     case ClaimOutcome.Claimed(value) => value
     case other => fail(s"no claim: $other")
   }
-  def taken(a: PostgresArchive,lane: ClaimLane): UUID = claimed(claim(a,lane)).jobId
+  def taken(a: SessionArchive,lane: ClaimLane): UUID = claimed(claim(a,lane)).jobId
   /** The claim the configured order makes (as Worker.run dispatches): today's claim under `source-id`; under `waiting` lane 0
     * where the claim may take a large job, else the first fresh lane. A test claim is never contended: no other claim runs. */
   def claimAs(config: Config,a: SessionArchive,profiles: Set[String],scope: ClaimScope,lease: Int,large: LargeJobs = LargeJobs.Admitted): Option[Claim] =
@@ -223,6 +257,15 @@ private[chronicle] object ClaimOrderFixtures extends munit.Assertions {
       id -> Owner(id,enabled,profile,epoch,eligibility.enabled,eligibility.epoch)
     }.toMap
     Snapshot(rows,owners)
+  }
+  /** The model's facts of the store's queue as its hooks show it (ContractStore.queue), the lease flags by the store's
+    * clock at the snapshot. */
+  def snapshot(s: ContractStore): Snapshot = {
+    val queue=s.queue
+    Snapshot(queue.rows.map { r =>
+      val j=r.job
+      Row(j.id,j.source,r.owner,j.revision,r.head,r.tombstone,j.profile,j.state.toString,j.attempts,j.until.isEmpty,j.until.exists(_.isBefore(queue.now)),j.until.exists(!_.isAfter(queue.now)),j.indexingEpoch,j.waitingSince,j.bulk,j.total)
+    },queue.owners.map((id,o) => id -> Owner(id,o.enabled,o.profile,o.targetEpoch,o.allowed,o.indexingEpoch)))
   }
   /** `(waiting_since, session_id)` ascending as PostgreSQL orders them: NULL ages last, uuids by their bytes (canonical text). */
   given ageOrder: Ordering[Row] = Ordering.by((r: Row) => (r.waitingSince.isEmpty,r.waitingSince.getOrElse(Instant.EPOCH),r.source.toString))
