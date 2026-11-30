@@ -714,11 +714,14 @@ Blabber's own for its mechanisms; `auth/Accounts.scala` is the wiring, `auth/Aut
   spelled `Bearer` at Blabber's edge (`AccountCallers.schemed`, R49) before the module reads it. The caller is checked
   again with the shared `recheck` after the body, before a pull's answer and for each check of a live socket; and inside
   the chat store's transaction that performs every protected effect or read, after its waits (the room's lock, every
-  wake and the deadline of a pull, the query vector and every retry of search's page): `Caller.current` reads the
-  credential's standing and the account's role on that transaction's connection (`SqlStanding`: the decision of the
-  module's `identify`, composed from its connection-level reads `AccountSql.browser`/`bearer`,
-  `ImperativeAccountSql.directory`/`administrator`, because the module takes that decision only in a transaction of its
-  own). The judgement comes after the last lock the transaction can wait for and before its first write: the rows an
+  wake and the deadline of a pull, the query vector and every retry of search's page): `Caller.current` asks that
+  transaction for the credential's standing and the account's role (`ChatTransaction.standing`: judged in the state of
+  the store the transaction reads and writes, whatever the store). The PostgreSQL store reads them on the transaction's
+  own connection (`SqlStanding`: the decision of the module's `identify`, composed from its connection-level reads
+  `AccountSql.browser`/`bearer`, `ImperativeAccountSql.directory`/`administrator`, because the module takes that
+  decision only in a transaction of its own); the in-memory store of the tests asks the account service inside its
+  transaction, and its transactions run one at a time.
+  The judgement comes after the last lock the transaction can wait for and before its first write: the rows an
   operation writes are locked first (`lockParticipants`, after the room's lock where it takes one), then the standing is
   read. Per operation: attach and join lock the caller's own participant; leave the person; detach and archive the
   participants they end; a pull its session's participant; a read mark and a sight (`shows`) the person; post and say
@@ -774,8 +777,8 @@ Blabber's own for its mechanisms; `auth/Accounts.scala` is the wiring, `auth/Aut
   README, "Session and token guarantees").
 - **Not built or not given:**
   - The two limits of the shared retrieval library stated under "Search", "The preference" (R48's exceptions).
-  - The live socket's standing and its readable rooms are read in one transaction (`ChatService.readableRooms` reads the
-    caller's standing on its connection), not in one statement. One statement would not be safer: the socket uses a read
+  - The live socket's standing and its readable rooms are read in one transaction (`ChatService.readableRooms` asks it
+    for the caller's standing), not in one statement. One statement would not be safer: the socket uses a read
     only when the standing it checked before and after it is the same, the role the read is decided by is the one that
     read found, and the window from the read to the frame on the wire exists whatever the statement (a frame is a hint
     of a room the account could read when it was authorised, and carries nothing of the room).
@@ -844,7 +847,10 @@ revoked issued token, a disabled account, a token beside a session, another host
 origin, no actor, another account's actor: status, code and reason, and that a refusal wrote nothing), the
 administrator's power on a browser session only, bearer secrets refused as passwords (sign-in, sign-up, password
 change), the sign-in window's `Retry-After` on the controlled clock and its one window across the master switch, pulls whose credential ends while they wait (401 and
-no message at the wake or the deadline), live sockets ended or changed by a sign-out, a replacing sign-in, a disabled
+no message at the wake or the deadline), callers that stood at the route's last check and are refused by the store's
+transaction, which writes nothing (an issued token revoked, a session signed out, a configured token removed and an
+administrator demoted right before that transaction starts, a barrier of the store),
+live sockets ended or changed by a sign-out, a replacing sign-in, a disabled
 account, a demotion and a promotion, reloads that remove a user and that fail, and the account plane.
 `PostgresAccountRacesSuite` the caller's standing in the transaction that uses it (an administrator demoted or signed
 out while its archive waits for the room's lock, held by another transaction; during search's embedding wait and
