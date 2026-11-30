@@ -34,6 +34,19 @@ enum StoreOperation {
   case HoldTransient
   /** `holdProvider`: the record of an attempt's provider failure, a hold or a terminal one. */
   case HoldProvider
+  /** `publishProblems`: the part that stages the passage of this ordinal (as it opens or as it closes). */
+  case StagePassages(passage: Int)
+  /** `publishProblems`: the part that stages the piece of this ordinal. */
+  case StagePieces(piece: Int)
+  /** `publishProblems`: the part of its last phase that makes the staged piece of this ordinal searchable. */
+  case SearchEntries(piece: Int)
+}
+object StoreOperation {
+  /** A part of a publication: a store refuses it whole (FaultEffect.Refused), and has kept the parts before it. */
+  def staged(operation: StoreOperation): Boolean = operation match {
+    case StagePassages(_) | StagePieces(_) | SearchEntries(_) => true
+    case _ => false
+  }
 }
 /** What became of an operation its store failed. */
 enum FaultEffect {
@@ -118,6 +131,8 @@ trait ContractStore {
   def headSnapshot(reader: String,id: UUID): IngestRequest
   /** The first page of a view's chunks and the raw files of a revision: reads both archives have outside a port. */
   def chunks(reader: String,id: UUID,view: ContentView): ChunksResult
+  /** The page of a view's chunks with ordinals in [offset, offset+limit). */
+  def chunks(reader: String,id: UUID,view: ContentView,offset: Int,limit: Int): ChunksResult
   def raw(reader: String,id: UUID,revision: Int): RawResult
   /** The job as the store keeps it. */
   def job(id: UUID): JobRecord
@@ -136,6 +151,11 @@ trait ContractStore {
   def failureStage(job: UUID): Option[IndexingStage]
   /** The job's accepted checkpoints of `stage`. */
   def acceptedParts(job: UUID,stage: IndexingStage): Int
+  /** The accepted work of other runs that the job's current run took by reference (IndexCheckpoints.windowWork): at its
+    * own coordinates (stage, window, part) the job, window and part of the checkpoint it names. */
+  def references(job: UUID): Map[(IndexingStage,Int,Int),(UUID,Int,Int)]
+  /** The generation that the job's current run has staged and not switched to, which no reader selects. */
+  def staged(job: UUID): Option[UUID]
   def evidence(job: UUID): WorkerEvidence
 }
 
@@ -178,6 +198,7 @@ final class MemoryStore(val config: Config) extends ContractStore {
   def leftover(generation: UUID)(body: => Unit): Unit = value.leftover(generation)(body)
   def headSnapshot(reader: String,id: UUID): IngestRequest = value.headSnapshot(reader,id)
   def chunks(reader: String,id: UUID,view: ContentView): ChunksResult = value.pageChunks(reader,id,0,100,Some(view))
+  def chunks(reader: String,id: UUID,view: ContentView,offset: Int,limit: Int): ChunksResult = value.pageChunks(reader,id,offset,limit,Some(view))
   def raw(reader: String,id: UUID,revision: Int): RawResult = value.raw(reader,id,Some(revision))
   def job(id: UUID): JobRecord = value.jobRecord(id)
   def ledger(job: UUID,window: Int): List[LedgerRecord] = value.ledgerRecords(job,window)
@@ -186,6 +207,8 @@ final class MemoryStore(val config: Config) extends ContractStore {
   def written(job: UUID): List[String] = value.writtenOf(job)
   def failureStage(job: UUID): Option[IndexingStage] = value.failureStage(job)
   def acceptedParts(job: UUID,stage: IndexingStage): Int = value.acceptedParts(job,stage)
+  def references(job: UUID): Map[(IndexingStage,Int,Int),(UUID,Int,Int)] = value.referenceRecords(job)
+  def staged(job: UUID): Option[UUID] = value.stagedGeneration(job)
   def evidence(job: UUID): WorkerEvidence = value.workerEvidence(job)
 }
 object MemoryStore {
