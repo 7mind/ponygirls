@@ -116,6 +116,23 @@ final class PostgresStore(val config: Config,val catalog: IndexProfileCatalog,va
       JobRecord(JobState.parse(r.getString(1)).get,r.getInt(2),Option(r.getString(3)),Option(r.getString(4)).map(IndexingStage.valueOf),r.getInt(5),Option(r.getTimestamp(6)).map(_.toInstant))
     }.get
   }
+  def ledger(job: UUID,window: Int): List[LedgerRecord] = db.transaction(c => Sql.rows(c,"""SELECT rejection_reason,continued_kept_hash IS NOT NULL,accepted_continuations
+      FROM ch_annotation_attempts WHERE job_id=? AND window_ordinal=? ORDER BY retry_epoch,attempt""",job,window) { r =>
+    LedgerRecord(Option(r.getString(1)),r.getBoolean(2),Option(r.getObject(3)).map(_ => r.getInt(3)))
+  })
+  def partials(job: UUID): List[PartialRecord] = db.transaction(c => Sql.rows(c,"""SELECT window_ordinal,covered_fragments,continuations,array_to_string(stops,','),chain_id,attempt
+      FROM ch_annotation_partials WHERE job_id=? ORDER BY run_id,retry_epoch,window_ordinal""",job) { r =>
+    PartialRecord(r.getInt(1),r.getInt(2),r.getInt(3),r.getString(4).split(',').toList.map(_.toInt),r.getObject(5,classOf[UUID]),r.getInt(6))
+  })
+  def chainMarkers(job: UUID): List[Option[UUID]] = db.transaction(c => Sql.rows(c,"SELECT active_chain FROM ch_annotation_active_chains WHERE job_id=? ORDER BY window_ordinal",job)(r => Option(r.getObject(1,classOf[UUID]))))
+  /** The job row, the ledger, partials and markers, and the accepted checkpoints. */
+  def written(job: UUID): List[String] = db.transaction { c =>
+    Sql.rows(c,"SELECT concat_ws('|',state,attempts,fence,error,failure_stage,transient_failures,transient_range,lease_until,completed_windows,total_windows) FROM ch_jobs WHERE id=?",job)(_.getString(1))++
+      Sql.rows(c,"SELECT concat_ws('|',retry_epoch,window_ordinal,attempt,fence,rejection_reason,accepted_continuations,continued_kept_hash,chain_id) FROM ch_annotation_attempts WHERE job_id=? ORDER BY 1",job)(_.getString(1))++
+      Sql.rows(c,"SELECT row_to_json(p)::text FROM ch_annotation_partials p WHERE job_id=? ORDER BY 1",job)(_.getString(1))++
+      Sql.rows(c,"SELECT row_to_json(m)::text FROM ch_annotation_active_chains m WHERE job_id=? ORDER BY 1",job)(_.getString(1))++
+      Sql.rows(c,"SELECT concat_ws('|',stage,window_ordinal,part,output_hash) FROM ch_index_checkpoints WHERE job_id=? ORDER BY 1",job)(_.getString(1))
+  }
   def failureStage(job: UUID): Option[IndexingStage] = db.transaction(c => Sql.one(c,"SELECT failure_stage FROM ch_jobs WHERE id=?",job)(r => Option(r.getString(1)).map(IndexingStage.valueOf)).flatten)
   def acceptedParts(job: UUID,stage: IndexingStage): Int = db.transaction(c => Sql.one(c,"SELECT count(*) FROM ch_index_checkpoints WHERE job_id=? AND stage=?",job,stage.toString)(_.getInt(1)).get)
   def evidence(job: UUID): WorkerEvidence = db.transaction { c =>

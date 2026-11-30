@@ -7,6 +7,14 @@ import scala.concurrent.duration.FiniteDuration
 
 /** What the worker suites read of a job beside the archive's port: its claims and its annotation ledger. */
 final case class WorkerEvidence(claims: Int,reservations: Int,rejections: Int)
+/** One authorization of a window's annotation call as the job's ledger keeps it: the reason recorded with its answer (a
+  * rejection's, or AnnotationAttempts.continuedReason), whether that answer's parts were kept (a continued answer that was
+  * the window's last non-final one keeps none), and the kept answers before the acceptance the authorization recorded.
+  * Without a reason and an acceptance the call left no outcome. */
+final case class LedgerRecord(reason: Option[String],kept: Boolean,accepted: Option[Int])
+/** A window's partial answer as the store keeps it: the fragments its kept parts cover, the kept answers so far and the
+  * fragments they stopped at, its chain, and the authorization of its last kept answer. */
+final case class PartialRecord(window: Int,covered: Int,continuations: Int,stops: List[Int],chain: UUID,attempt: Int)
 /** What the cases of a job's failures read of it beside the archive's port: its state, the attempts charged to it, the
   * code and the stage of its last recorded failure, its count of consecutive failures without progress, and `until`,
   * on the store's clock the end of its lease while it is Running and of its hold while it is Queued (None: neither). */
@@ -113,6 +121,17 @@ trait ContractStore {
   def raw(reader: String,id: UUID,revision: Int): RawResult
   /** The job as the store keeps it. */
   def job(id: UUID): JobRecord
+  /** The job's annotation ledger of `window`: its authorizations in the order they were given, over every budget epoch. */
+  def ledger(job: UUID,window: Int): List[LedgerRecord]
+  /** The partial answers the store keeps of the job's windows, in the windows' order. */
+  def partials(job: UUID): List[PartialRecord]
+  /** The chain markers the store keeps of the job's windows, in the windows' order: the chain whose partial answer may be
+    * resumed (None: no chain of the window may). */
+  def chainMarkers(job: UUID): List[Option[UUID]]
+  /** Everything the store keeps of the job and of its attempts' work, in lines of the store's own that are the same as
+    * long as none of it changed: the job as it is queued, its annotation ledger, its partial answers, its chain markers
+    * and its accepted parts. A case compares what it read at two moments. */
+  def written(job: UUID): List[String]
   /** The stage recorded with the job's last failure. */
   def failureStage(job: UUID): Option[IndexingStage]
   /** The job's accepted checkpoints of `stage`. */
@@ -161,6 +180,10 @@ final class MemoryStore(val config: Config) extends ContractStore {
   def chunks(reader: String,id: UUID,view: ContentView): ChunksResult = value.pageChunks(reader,id,0,100,Some(view))
   def raw(reader: String,id: UUID,revision: Int): RawResult = value.raw(reader,id,Some(revision))
   def job(id: UUID): JobRecord = value.jobRecord(id)
+  def ledger(job: UUID,window: Int): List[LedgerRecord] = value.ledgerRecords(job,window)
+  def partials(job: UUID): List[PartialRecord] = value.partialRecords(job)
+  def chainMarkers(job: UUID): List[Option[UUID]] = value.chainMarkers(job)
+  def written(job: UUID): List[String] = value.writtenOf(job)
   def failureStage(job: UUID): Option[IndexingStage] = value.failureStage(job)
   def acceptedParts(job: UUID,stage: IndexingStage): Int = value.acceptedParts(job,stage)
   def evidence(job: UUID): WorkerEvidence = value.workerEvidence(job)
