@@ -169,7 +169,7 @@ either session-cookie name is rejected even alongside a bearer. No GET/SSE strea
 stdio, OAuth server or resources/prompts. Official Node SDK tests initialize,
 list exactly `get`, `put`, `search`, `retrieve`, call `get`/`put`/`search` and
 exercise transport/version errors; `retrieve` is exercised through the same
-production route in `RetrievalSurfaceTest`.
+production route in `RetrievalSurfaceContract` (on the in-memory storage and on PostgreSQL).
 
 MCP tool arguments retain their externally declared schemas:
 

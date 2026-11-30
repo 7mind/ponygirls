@@ -88,7 +88,58 @@ Non-null embedding object requires `operationUrl`, `model`, immutable `revision`
 credential file and bounded admission are mandatory. Chunk bytes plus document
 prefix must fit maxInputBytes; batchSize must fit maxBatch. No provider is invoked
 by writes or metadata browsing. Approved projections and durable shared index jobs
-are written on the authoritative JDBC transaction; worker calls are outside it.
+are written in the unit of work of the item write (in PostgreSQL the authoritative JDBC
+transaction); worker calls are outside it.
+
+## Storage ports
+
+The application (`haystack.application`), the routes (`haystack.http`), the account service
+(`haystack.auth.AccountService`) and the retrieval logic (`haystack.retrieval.HaystackRetrieval`, with the corpus
+policy `ProjectionPolicy` and its pure `project(item)`) reach storage through ports only: none of them names a
+database, a connection or SQL. `haystack.storage.HaystackStorage` is the storage of one server, whatever keeps it:
+
+| Member | Port | Content |
+|---|---|---|
+| `items` | `haystack.storage.ItemRepository` | items, revisions and recorded writes; a commit and its index projection are one unit of work; the free-text atoms of `search` follow the accounts' indexing preferences |
+| `accounts` | `ponygirls.auth.AccountStorage` (`shared/service-auth`) | sessions, issued tokens, the declared directory's fingerprints, imperative accounts and indexing preferences; its transactions also see the identities the items name, as retained names |
+| `index`, `background` | `ponygirls.retrieval.RetrievalStore` (`shared/model-http`) | the account-controlled index of namespace `haystack`, for queries and for the indexing worker (capacity of its own where the backend has one) |
+| `migrate`, `initializeProjection` | | start-up: the store's layout and its activity project; then every current item projected under the corpus policy and profile, and publications without owners attributed |
+
+The Scaladoc of `HaystackStorage` and `ItemRepository` states the guarantees in backend-neutral words (what is atomic,
+what a reader sees, what is recorded, what start-up does); the shared ports state theirs. `AccountService` takes
+`storage.accounts`, `HaystackRetrieval` takes `storage.index` and `storage.background`, `ItemService` takes
+`storage.items`. No handle of a backend passes through a port: each backend composes the three in one place.
+
+- **PostgreSQL**, package `haystack.storage.postgres` (main sources): `PostgresStorage(database, policy, profile,
+  indexingPolicy)` builds `PostgresItemRepository` (with `PostgresSearch`), the account storage (`SharedAccountStorage`
+  with the SQL of Haystack's retained identities) and `PostgresRetrieval` over one `JdbcDatabase`; `Migrations` is its
+  `migrate`. An item commit writes its projection on its own connection, an account transaction reads the items'
+  identities on its own connection, queries run on the request admission of the pool and the worker on the background
+  admission. Only this package and `Main` name these classes; `Main` is the one place that chooses the backend.
+- **In memory**, `haystack.storage.MemoryStorage` over a `MemoryState` (test sources; tests only): `MemoryItemRepository`
+  (main sources, beside the port), the shared `MemoryRetrieval` and the shared `MemoryAccountStorage`, which the build
+  takes from `shared/service-auth`'s test sources (sbt `test->test`; the Nix source of the `haystack-jvm` check lists
+  the two files). Its Scaladoc and those of its parts say where it differs from PostgreSQL: word matching without
+  stemming and the lexical scores, the order among nearly equal semantic distances, no lock waits and no unknown
+  outcomes, one capacity for queries and worker, nothing durable.
+
+Suites that state behaviour of the service are written once, as an abstract class over a `StorageAdapter`
+(`src/test/scala/haystack/storage/TestSupport.scala`), and run by a `Memory...` and a `Postgres...` class: the item
+repository, the application service and the browse grammar (`RepositoryContract`, `ServiceContract`,
+`SearchRepositoryContractTest`, `ReviewedQueryContract`, on the bare repositories), the storage itself
+(`StorageContract`), retrieval (`RetrievalCorpusContract`, `IndexingPreferencesContract`, `PointerDomainContract`) and
+the HTTP surface (`AccountHttpContract`, `HttpAuthenticationCountContract`, `HttpAuthorityLifetimeContract`,
+`LoginAttemptsHttpContract`, `QueryRequestHttpContract`, `StaticAssetsHttpContract`, `RetrievalSurfaceContract`). The
+adapter gives a case an empty store, storages over it as servers with given configurations open them, and the few
+arrangements below the ports that a case needs (the store as a server left it before its index was bound to the
+accounts, the count of recorded writes, lost browser sessions, a count of what the store did). The PostgreSQL leg
+needs the owned cluster and fails without it. A case that passes on one store and fails on the other shows a defect
+of the contract or of an implementation. Suites that test PostgreSQL itself stay PostgreSQL-only and say why in their
+Scaladoc: migrations and legacy data (`MigrationsTest`, `LegacyFreeCheckTest`, `HistoricalIdentityTest`,
+`HistoricalStoredReadTest`, `PostgresIncompleteHistoryTest`), locks and races (`PostgresSemanticsTest`,
+`AccountLockOrderTest`), the rows of its tables and its query plans (`ProjectionTransactionTest`,
+`TagCompletionProjectionTest`, `PostgresQueryResourceTest`), statements and pool (`HttpAccountReadsTest`,
+`PoolWiringTest`); `StartupConfigTest` starts `Main`, which wires PostgreSQL.
 
 ## Executable acceptance runner
 
