@@ -6,18 +6,19 @@ import haystack.application.ItemService
 import haystack.http.{Http,LiveHub}
 import haystack.retrieval.{HaystackRetrieval,ProjectionPolicy}
 import haystack.storage.{ContractSuite,TestSupport}
-import haystack.storage.postgres.{Migrations,PostgresItemRepository,PostgresStorage}
+import haystack.storage.postgres.{Migrations,PostgresStorage}
 import org.http4s.{Header,Method,Request,Status,Uri}
 import org.http4s.server.websocket.WebSocketBuilder2
 import org.typelevel.ci.CIString
+import ponygirls.auth.IndexingPolicy
 import ponygirls.retrieval.{EmbeddingClient,EmbeddingSpace,RetrievalProfile}
-import ponygirls.retrieval.postgres.PostgresRetrieval
 import ponygirls.runtime.{JdbcDatabase,JdbcPoolSizing,RuntimeFailure}
 import java.util.concurrent.CountDownLatch
 import scala.concurrent.duration.*
 
 /** The server's pool (restart-robustness spec §5, §7 D8, D9-style): the indexing worker on the background admission,
-  * requests on the request admission, a request that finds the database unavailable answered 503 `unavailable`. */
+  * requests on the request admission, a request that finds the database unavailable answered 503 `unavailable`.
+  * PostgreSQL only: the admissions of the connection pool behind the PostgreSQL storage. */
 class PoolWiringTest extends ContractSuite {
   import AuthFixtures.*
   private val embedding: EmbeddingClient = new EmbeddingClient {
@@ -41,10 +42,10 @@ class PoolWiringTest extends ContractSuite {
       _ <- Migrations.initialize(db,TestSupport.Activity) *> TestSupport.wipe(db)
       policy=ProjectionPolicy("pool-wiring-test",true,Vector.empty,4096)
       profile=Some(RetrievalProfile(EmbeddingSpace("synthetic-fixture","v1",3,false,"","","cosine"),policy.id))
-      storage=new PostgresStorage(db,policy,new PostgresRetrieval("haystack",profile),None)
+      storage=PostgresStorage(db,policy,profile,IndexingPolicy.defaults)
       retrieval=new HaystackRetrieval(policy,profile,storage.index,storage.background,Some(embedding),4)
       repository=storage.items
-      _ <- repository.initializeProjection()
+      _ <- storage.initializeProjection
       _ <- repository.commit(TestSupport.op("p:pool"),TestSupport.Bot,TestSupport.Now)
       hub <- LiveHub.create
       http=new Http(()=>auth,new ItemService(repository,(_,_)=>IO.unit),hub,None,retrieval,new AccountService(storage.accounts,()=>auth,imperative))

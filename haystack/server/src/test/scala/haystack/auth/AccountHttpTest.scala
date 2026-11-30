@@ -2,11 +2,8 @@ package haystack.auth
 
 import cats.effect.IO
 import haystack.{api}
-import haystack.application.ItemService
-import haystack.http.{Http,LiveHub,Wire}
-import haystack.retrieval.{HaystackRetrieval,ProjectionPolicy}
-import haystack.storage.{ContractSuite,TestSupport}
-import haystack.storage.postgres.{Migrations,PostgresItemRepository,PostgresStorage}
+import haystack.http.{Http,ServerUnderTest,Wire}
+import haystack.storage.{ContractSuite,MemoryStorageAdapter,PostgresStorageAdapter,StorageAdapter,TestSupport}
 import cats.effect.Deferred
 import cats.syntax.all.*
 import fs2.Stream
@@ -15,23 +12,20 @@ import org.http4s.{Header,Method,Request,Response,Status,Uri}
 import org.http4s.server.websocket.WebSocketBuilder2
 import org.typelevel.ci.CIString
 import ponygirls.auth.{AccountFailure,AccountJson,IndexingPolicy,Password,PasswordHasher,Secrets,Totp}
-import ponygirls.retrieval.postgres.PostgresRetrieval
 import java.nio.file.Path
 import java.time.{Clock,Instant,ZoneOffset}
 import java.util.concurrent.atomic.AtomicReference
 
-/** Behavioral Blackbox Good-Communication: production routes and owned PG. */
-class AccountHttpTest extends ContractSuite {
+/** Behavioral Blackbox Good-Communication: the production routes and the account plane over each storage, the
+  * in-memory one and an owned PostgreSQL. */
+abstract class AccountHttpContract(adapter:StorageAdapter) extends ContractSuite {
   import AuthFixtures.*
-  test("legacy token login cannot install an API bearer as a browser session") { directory { dir=>
+  private def check(name:String)(body: =>Any)(implicit location:munit.Location):Unit=test(name+" ["+adapter.label+"]")(body)
+  check("legacy token login cannot install an API bearer as a browser session") { directory { dir=>
     val auth=Auth.load(config(dir))
-    run(TestSupport.emptyDatabase.use { db=>for{
-      _<-Migrations.initialize(db,TestSupport.Activity)
-      hub<-LiveHub.create
-      corpus=ProjectionPolicy("account-test",true,Vector.empty,4096)
-      storage=new PostgresStorage(db,corpus,new PostgresRetrieval("account-test",None),None)
-      retrieval=new HaystackRetrieval(corpus,None,storage.index,storage.background,None,4)
-      http=new Http(()=>auth,new ItemService(new PostgresItemRepository(db),(_,_)=>IO.unit),hub,None,retrieval,new AccountService(PostgresStorage.accounts(db),()=>auth,imperative))
+    run(adapter.store.use { store=>for{
+      server<-ServerUnderTest.start(store,auth,imperative)
+      http=server.http
       ws<-WebSocketBuilder2[IO]
       request=Request[IO](Method.POST,Uri.unsafeFromString("/api/v1/login")).withEntity(Wire.encode(api.LoginRequest.codecJson,api.LoginRequest(AliceToken)).noSpaces).putHeaders(Header.Raw(CIString("Host"),"ts.test:8445"),Header.Raw(CIString("Origin"),Secure),Header.Raw(CIString("Content-Type"),"application/json"))
       response<-http.routes(ws).orNotFound(request)
@@ -39,19 +33,14 @@ class AccountHttpTest extends ContractSuite {
       _=assert(response.headers.get(CIString("Set-Cookie")).isEmpty)
     }yield()})
   }}
-  test("account token mint rejects stale actor even when a different browser cookie is valid") { directory { dir=>
+  check("account token mint rejects stale actor even when a different browser cookie is valid") { directory { dir=>
     val cfg=passwordConfig(dir)
     val auth=Auth.load(cfg.copy(users=cfg.users :+ UserConfig("bob","human","Bob",Vector.empty,Some("bob"),cfg.users.head.passwordHashFile,true)))
-    run(TestSupport.emptyDatabase.use { db=>for{
-      _<-Migrations.initialize(db,TestSupport.Activity)
-      accounts=new AccountService(PostgresStorage.accounts(db),()=>auth,imperative)
-      _<-accounts.install(auth)
+    run(adapter.store.use { store=>for{
+      server<-ServerUnderTest.start(store,auth,imperative)
+      accounts=server.accounts
       signed<-signIn(accounts,"bob",AlicePassword,None)
-      hub<-LiveHub.create
-      corpus=ProjectionPolicy("actor-test",true,Vector.empty,4096)
-      storage=new PostgresStorage(db,corpus,new PostgresRetrieval("actor-test",None),None)
-      retrieval=new HaystackRetrieval(corpus,None,storage.index,storage.background,None,4)
-      http=new Http(()=>auth,new ItemService(new PostgresItemRepository(db),(_,_)=>IO.unit),hub,None,retrieval,accounts)
+      http=server.http
       ws<-WebSocketBuilder2[IO]
       request=Request[IO](Method.POST,Uri.unsafeFromString("/api/account/v1/tokens")).withEntity("{\"name\":\"wrong-owner\",\"scopes\":[\"api\"]}").putHeaders(Header.Raw(CIString("Host"),"ts.test:8445"),Header.Raw(CIString("Origin"),Secure),Header.Raw(CIString("Cookie"),"__Host-haystack="+signed.session.secret),Header.Raw(CIString("X-Account-Actor"),ponygirls.auth.AccountJson.actor("alice")),Header.Raw(CIString("Content-Type"),"application/json"))
       response<-http.routes(ws).orNotFound(request)
@@ -89,7 +78,9 @@ class AccountHttpTest extends ContractSuite {
     base.copy(users=base.users.updated(0,alice),accounts=Some(AccountsConfig(true,Some(write(dir,"accounts.key",Secrets.generate())),
       SignupConfig(true,requireApproval,100),EnrollmentConfig(false,86400),Some("Haystack test"),Vector.empty)))
   }
-  private final class Seam(val db:ponygirls.runtime.JdbcDatabase,val http:Http,val accounts:AccountService,val auth:AtomicReference[Either[Throwable,Auth]],ws:WebSocketBuilder2[IO]) {
+  private final class Seam(val server:ServerUnderTest,val auth:AtomicReference[Either[Throwable,Auth]],ws:WebSocketBuilder2[IO]) {
+    val http:Http=server.http
+    val accounts:AccountService=server.accounts
     def send(method:Method,path:String,body:Option[String],cookie:Option[String]=None,actor:Option[String]=None,
       origin:Boolean=true,bearer:Option[String]=None,fetchSite:Option[String]=None):IO[(Response[IO],String)]=
       exchange(method,path,body.map(text=>Stream.emits(text.getBytes(StandardCharsets.UTF_8)).covary[IO]),cookie,actor,origin,bearer,fetchSite)
@@ -136,23 +127,16 @@ class AccountHttpTest extends ContractSuite {
   private def cookie(response:Response[IO]):String=
     response.headers.get(CIString("Set-Cookie")).map(_.head.value).getOrElse(fail("session cookie expected")).takeWhile(_!=';').dropWhile(_!='=').drop(1)
   private def code(body:String):String=io.circe.parser.parse(body).toOption.flatMap(_.hcursor.downField("error").get[String]("code").toOption).getOrElse(fail("error body expected"))
-  private def seam(initial:Auth,indexingPolicy:IndexingPolicy=IndexingPolicy.defaults)(body:Seam=>IO[Unit]):Unit=run(TestSupport.emptyDatabase.use { db=>
+  private def seam(initial:Auth,indexingPolicy:IndexingPolicy=IndexingPolicy.defaults)(body:Seam=>IO[Unit]):Unit=run(adapter.store.use { store=>
     ImperativeRuntime.resource(Clock.fixed(Now,ZoneOffset.UTC),FastHasher).use { runtime=>for{
-      _<-Migrations.initialize(db,TestSupport.Activity)
-      reference=new AtomicReference[Either[Throwable,Auth]](Right(initial))
-      accounts=new AccountService(PostgresStorage.accounts(db),()=>reference.get().fold(throw _,identity),runtime,indexingPolicy)
-      _<-accounts.install(initial)
-      hub<-LiveHub.create
-      corpus=ProjectionPolicy("imperative-test",true,Vector.empty,4096)
-      storage=new PostgresStorage(db,corpus,new PostgresRetrieval("imperative-test",None),None)
-      retrieval=new HaystackRetrieval(corpus,None,storage.index,storage.background,None,4)
-      http=new Http(()=>reference.get().fold(throw _,identity),new ItemService(new PostgresItemRepository(db),(_,_)=>IO.unit),hub,None,retrieval,accounts)
+      reference<-IO(new AtomicReference[Either[Throwable,Auth]](Right(initial)))
+      server<-ServerUnderTest.start(store,initial,()=>reference.get().fold(throw _,identity),runtime,indexingPolicy,None)
       ws<-WebSocketBuilder2[IO]
-      _<-body(new Seam(db,http,accounts,reference,ws))
+      _<-body(new Seam(server,reference,ws))
     }yield()}
   })
 
-  test("imperative signup waits for a declared admin's approval, then logs in, reads its profile and logs out; suspension and disable cut its session") { directory { dir=>
+  check("imperative signup waits for a declared admin's approval, then logs in, reads its profile and logs out; suspension and disable cut its session") { directory { dir=>
     val cfg=accountsConfig(dir,requireApproval=true);val on=Auth.load(cfg);val off=Auth.load(cfg.copy(accounts=None))
     val demoted=Auth.load(cfg.copy(users=cfg.users.updated(0,cfg.users.head.copy(admin=false)):+
       UserConfig("olga","human","Olga",Vector.empty,Some("olga"),cfg.users.head.passwordHashFile,true,admin=true)))
@@ -197,7 +181,7 @@ class AccountHttpTest extends ContractSuite {
     }yield()}
   }}
 
-  test("account boundary: Origin required, bearer refused, master off answers 404, the existing endpoints keep their bytes") { directory { dir=>
+  check("account boundary: Origin required, bearer refused, master off answers 404, the existing endpoints keep their bytes") { directory { dir=>
     val cfg=accountsConfig(dir,requireApproval=true);val on=Auth.load(cfg);val off=Auth.load(cfg.copy(accounts=None))
     seam(on) { h=>for{
       (noOrigin,noOriginBody)<-h.send(Method.POST,"/api/account/v1/signup",Some("{}"),origin=false)
@@ -233,7 +217,7 @@ class AccountHttpTest extends ContractSuite {
     }yield()}
   }}
 
-  test("indexing administration is independent of signup and refuses a demoted admin after a held request body") { directory { dir=>
+  check("indexing administration is independent of signup and refuses a demoted admin after a held request body") { directory { dir=>
     val cfg=accountsConfig(dir,requireApproval=true).copy(accounts=None)
     val admin=Auth.load(cfg)
     val demoted=Auth.load(cfg.copy(users=cfg.users.map(_.copy(admin=false))))
@@ -269,10 +253,10 @@ class AccountHttpTest extends ContractSuite {
     }yield()}
   }}
 
-  test("a retained author id cannot be registered and a reload whose declared login collides with an imperative account fails closed") { directory { dir=>
+  check("a retained author id cannot be registered and a reload whose declared login collides with an imperative account fails closed") { directory { dir=>
     val cfg=accountsConfig(dir,requireApproval=false)
     seam(Auth.load(cfg)) { h=>for{
-      _<-new PostgresItemRepository(h.db).commit(TestSupport.op("p:retained"),haystack.domain.Principal("erin","agent","removed"),TestSupport.Now)
+      _<-h.server.storage.items.commit(TestSupport.op("p:retained"),haystack.domain.Principal("erin","agent","removed"),TestSupport.Now)
       (retained,retainedBody)<-h.signup("erin")
       _=assertEquals((retained.status,code(retainedBody)),(Status.Conflict,"username-unavailable"))
       (created,_)<-h.signup("frank")
@@ -286,7 +270,26 @@ class AccountHttpTest extends ContractSuite {
     }yield()}
   }}
 
-  test("a sign-in of an in-service account whose password lock holds answers as one of an unknown name: status, body and every header, no Retry-After") { directory { dir=>
+  check("every identity the items name is retained: the creator, the author of an earlier revision, the principal of a refused write, and each in another letter case") { directory { dir=>
+    seam(Auth.load(accountsConfig(dir,requireApproval=false))) { h=>
+      val items=h.server.storage.items
+      def principal(name:String)=haystack.domain.Principal(name,"agent","removed")
+      for{
+        _<-items.commit(TestSupport.op("p:edited"),principal("gina"),TestSupport.Now)
+        _<-items.commit(TestSupport.op("p:edited",1L,TestSupport.doc("edited")),principal("Heidi"),TestSupport.Later)
+        _<-items.commit(TestSupport.op("p:edited",2L,TestSupport.doc("edited again")),principal("ivan"),TestSupport.Later)
+        // Judy wrote nothing: the outcome recorded under her name is a refusal.
+        refused<-items.commit(TestSupport.op("p:edited",9L),principal("JUDY"),TestSupport.Later).attempt
+        _=assertEquals(refused.left.toOption.collect { case fault:haystack.domain.Fault=>fault.code },Some("conflict"))
+        taken<-Vector("gina","heidi","ivan","judy").traverse(name=>h.signup(name).map((response,body)=>(name,response.status,code(body))))
+        _=assertEquals(taken,Vector("gina","heidi","ivan","judy").map(name=>(name,Status.Conflict,"username-unavailable")))
+        (free,_)<-h.signup("karl")
+        _=assertEquals(free.status,Status.Ok)
+      }yield()
+    }
+  }}
+
+  check("a sign-in of an in-service account whose password lock holds answers as one of an unknown name: status, body and every header, no Retry-After") { directory { dir=>
     seam(Auth.load(accountsConfig(dir,requireApproval=false))) { h=>
       def answer(reply:(Response[IO],String)):(Int,String,Vector[(String,String)])=
         (reply._1.status.code,reply._2,reply._1.headers.headers.map(header=>header.name.toString->header.value).toVector)
@@ -306,7 +309,7 @@ class AccountHttpTest extends ContractSuite {
     }
   }}
 
-  test("a reload that finds a token's digest file missing, or a FIFO there, fails closed at once: requests that need the credentials answer 503 until a reload repairs it") { directory { dir=>
+  check("a reload that finds a token's digest file missing, or a FIFO there, fails closed at once: requests that need the credentials answer 503 until a reload repairs it") { directory { dir=>
     val cfg=config(dir);val alice=Path.of(cfg.users.head.tokens.head.hashFile);val digest=java.nio.file.Files.readString(alice)
     val unreadable=Some(haystack.domain.Fault("config","unreadable credential file"))
     // Main's reload: the next configuration through `reloaded`, its result published as the reference requests read.
@@ -340,3 +343,5 @@ class AccountHttpTest extends ContractSuite {
     }
   }}
 }
+class MemoryAccountHttpTest extends AccountHttpContract(MemoryStorageAdapter)
+class PostgresAccountHttpTest extends AccountHttpContract(PostgresStorageAdapter)

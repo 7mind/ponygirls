@@ -17,6 +17,7 @@ import scala.util.Using
 
 /** BA/BG + owned filesystem: characterize the actual configuration/startup
   * rejection path. Subprocess/SIGTERM is transport-owned.
+  * PostgreSQL only where a case starts a server: `Main` wires the PostgreSQL storage.
   */
 class StartupConfigTest extends munit.FunSuite {
   override val munitTimeout = 30.seconds

@@ -11,6 +11,7 @@ import TestSupport.*
 
 /** Behavioral-Active / Blackbox-GoodCommunication plus Effectual checks of
   * atomic projections. These exercise real locks/transactions, not a simulated DB.
+  * PostgreSQL only: locks, races of concurrent transactions and the rows they leave.
   */
 class PostgresSemanticsTest extends ContractSuite {
   def check(name: String)(body: (JdbcDatabase, PostgresItemRepository) => IO[Unit]): Unit = test(name) {

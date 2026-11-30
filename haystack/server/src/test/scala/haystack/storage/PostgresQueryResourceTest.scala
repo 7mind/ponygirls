@@ -9,6 +9,7 @@ import haystack.storage.postgres.{Migrations,PostgresItemRepository,PostgresSear
 import ponygirls.retrieval.postgres.PostgresRetrieval
 import TestSupport.*
 
+/** PostgreSQL only: the query plans and bind parameters of the item search, and the start-up repair of its derived rows. */
 class PostgresQueryResourceTest extends ContractSuite {
   test("dense filtering and global keyset limiting happen in SQL without document_text hydration") { run(initializedDatabase.use { db=>
     val repo=new PostgresItemRepository(db)

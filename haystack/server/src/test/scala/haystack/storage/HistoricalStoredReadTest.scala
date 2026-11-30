@@ -12,6 +12,7 @@ import TestSupport.*
 /** Real PostgreSQL synthetic legacy rows. Payload bytes were acknowledged by
   * the actual old TS production validator/service (see fixture manifest), then
   * admitted by real JSONB here. No live reads, migrations or history rewrites.
+  * PostgreSQL only: legacy data, rows of an earlier codec seeded with SQL.
   */
 class HistoricalStoredReadTest extends ContractSuite {
   private def seed(db: JdbcDatabase, key: ItemKey, text: String): IO[Unit] = db.transaction { c =>

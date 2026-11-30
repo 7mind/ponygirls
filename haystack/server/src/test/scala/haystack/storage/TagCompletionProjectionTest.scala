@@ -12,6 +12,7 @@ import TestSupport.*
 
 /** GoodCommunication regressions: real tag prefix acquisition, atomic derived
   * projection writes and startup repair, with synthetic rows only.
+  * PostgreSQL only: the derived tag rows of the PostgreSQL adapter and a statement that fails inside its transaction.
   */
 class TagCompletionProjectionTest extends ContractSuite {
   private def tagged(tags: Vector[String]): String = doc(extra = ",\"tags\":" + Json.arr(tags.map(Json.fromString)*).noSpaces)

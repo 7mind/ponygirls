@@ -1,16 +1,22 @@
 package haystack.storage
 
-import cats.effect.{IO, Resource}
+import cats.effect.{IO, Outcome, Resource}
 import cats.effect.unsafe.implicits.global
 import haystack.domain.*
-import haystack.storage.postgres.{Migrations, PostgresItemRepository, Sql}
+import haystack.retrieval.ProjectionPolicy
+import haystack.storage.postgres.{Migrations, PostgresItemRepository, PostgresStorage, Sql}
+import java.lang.reflect.{InvocationTargetException, Method, Proxy}
 import java.nio.file.Path
 import java.time.Instant
-import java.util.concurrent.atomic.AtomicLong
+import java.util.concurrent.atomic.{AtomicBoolean, AtomicInteger, AtomicLong}
+import ponygirls.auth.{AccountCredential, AccountIssued, AccountLogin, AccountStorage, AccountStore, AccountUser, IndexingPolicy}
+import ponygirls.retrieval.{CandidatePolicy, MemoryRetrieval, RetrievalProfile, RetrievalStore, RetrievalUnit}
+import ponygirls.retrieval.postgres.{PostgresRetrieval, RetrievalTransactions}
 import ponygirls.runtime.{CredentialFile, JdbcConfig, JdbcDatabase, JdbcLimits}
-import java.sql.DriverManager
+import java.sql.{Connection, Driver, DriverManager}
 import java.util.{Properties, UUID}
 import scala.concurrent.duration.*
+import scala.jdk.CollectionConverters.*
 
 /** Synthetic fixtures only. The PG leg deliberately fails, not silently skips,
   * without explicit test database credentials. Use test-postgres-scala.sh.
@@ -80,6 +86,159 @@ object MemoryAdapter extends RepositoryAdapter {
 object PostgresAdapter extends RepositoryAdapter {
   val label = "postgres"
   def resource: Resource[IO, ItemRepository] = TestSupport.initializedDatabase.map(new PostgresItemRepository(_))
+}
+
+/** One empty store of a backend for one case: what one database is to the PostgreSQL storage. It gives what the suites
+  * ask of a backend beyond the storage port. */
+trait StoreUnderTest {
+  /** A storage over this store, as a server with this configuration opens it, before its start-up (`migrate`, then
+    * `initializeProjection`). Storages of one store see the same items, accounts and index rows. */
+  def open(policy: ProjectionPolicy, profile: Option[RetrievalProfile], indexing: IndexingPolicy): HaystackStorage
+  /** The store as a server wrote it before its index was bound to the accounts' preferences: the items without a
+    * projection, and the index of the same sources without account control, started. What such a server left is what
+    * a storage of this store finds at its start-up. */
+  def unbound(profile: Option[RetrievalProfile]): IO[(ItemRepository, RetrievalStore)]
+  /** How many writes the store has recorded, whatever their outcomes. */
+  def recordedWrites: IO[Long]
+  /** From now on the store cannot read a browser session: a unit of work that looks one up fails, every other one
+    * goes on. */
+  def loseSessions: IO[Unit]
+}
+/** A backend of the suites that run on both stores: an abstract suite takes one, and a `Memory...` and a `Postgres...`
+  * class give it [[MemoryStorageAdapter]] and [[PostgresStorageAdapter]]. */
+trait StorageAdapter {
+  def label: String
+  /** An empty store of its own at each use. */
+  def store: Resource[IO, StoreUnderTest]
+  /** As `store`, with a count of what the store did so far: its last three numbers are the transactions begun,
+    * committed and rolled back, the ones before them count the calls the backend can count below the ports. Equal
+    * counts before and after mean that nothing reached the store. */
+  def counted: Resource[IO, (StoreUnderTest, IO[Vector[Int]])]
+}
+/** The in-memory storage over a state of its own for each store. */
+object MemoryStorageAdapter extends StorageAdapter {
+  val label = "memory"
+  private final class Store(wrap: HaystackStorage => HaystackStorage) extends StoreUnderTest {
+    private val state = new MemoryState
+    private val sessionsLost = new AtomicBoolean(false)
+    /** The account store once its browser sessions are lost: an operation of the store that reads one fails. What the
+      * imperative core reads of them is not cut: no case of a lost store reaches it. */
+    private final class Sessionless(inner: AccountStore) extends AccountStore {
+      export inner.{directory, installDeclared, activeImperativeUsers, bearer, tokens, imperative, indexing}
+      private def lost: Nothing = throw new IllegalStateException("memory store: the browser sessions are lost")
+      def browser(users: Vector[AccountUser], secret: String): Option[AccountCredential] = lost
+      def loginReplacing(users: Vector[AccountUser], login: String, password: String, previous: Option[String]): AccountLogin = lost
+      def logout(users: Vector[AccountUser], secret: String): Unit = lost
+      def issue(users: Vector[AccountUser], session: AccountCredential, name: String): AccountIssued = lost
+      def revoke(users: Vector[AccountUser], session: AccountCredential, id: String): Unit = lost
+    }
+    def open(policy: ProjectionPolicy, profile: Option[RetrievalProfile], indexing: IndexingPolicy): HaystackStorage = {
+      val storage = new MemoryStorage(state, policy, profile, indexing)
+      wrap(new HaystackStorage {
+        export storage.{migrate, items, index, background, initializeProjection}
+        val accounts: AccountStorage = new AccountStorage {
+          def transaction[A](work: AccountStore => A): IO[A] = storage.accounts.transaction(store => work(if (sessionsLost.get) new Sessionless(store) else store))
+          def afterCommit(failure: Throwable): Boolean = storage.accounts.afterCommit(failure)
+        }
+      })
+    }
+    def unbound(profile: Option[RetrievalProfile]): IO[(ItemRepository, RetrievalStore)] = IO(new MemoryItemRepository(state.items, None, None) ->
+      RetrievalStore.memory(new MemoryRetrieval(HaystackStorage.IndexNamespace, profile, CandidatePolicy.candidatesPerLeg, None, state.index, () => Instant.now())))
+    def recordedWrites: IO[Long] = IO(state.items.recorded.toLong)
+    def loseSessions: IO[Unit] = IO(sessionsLost.set(true))
+  }
+  def store: Resource[IO, StoreUnderTest] = Resource.eval(IO(new Store(identity)))
+  /** Counted at the ports: every call of a member of a storage, and the account transactions begun, committed (their
+    * work returned) and rolled back (it threw), as `AccountStorage` states them. */
+  def counted: Resource[IO, (StoreUnderTest, IO[Vector[Int]])] = Resource.eval(IO {
+    val calls = new AtomicInteger; val begun = new AtomicInteger; val committed = new AtomicInteger; val rolledBack = new AtomicInteger
+    val called = IO { calls.incrementAndGet(); () }
+    def countedIndex(inner: RetrievalStore): RetrievalStore = new RetrievalStore {
+      export inner.{namespace, controlsIndexing, failureCode}
+      def unit[A](work: RetrievalUnit => A): IO[A] = called *> inner.unit(work)
+    }
+    def storage(inner: HaystackStorage): HaystackStorage = new HaystackStorage {
+      def migrate(activityProjectId: String): IO[Unit] = called *> inner.migrate(activityProjectId)
+      val items: ItemRepository = new ItemRepository {
+        def current(key: ItemKey): IO[Option[StoredItem]] = called *> inner.items.current(key)
+        def revision(key: ItemKey, revision: Long): IO[Option[StoredItem]] = called *> inner.items.revision(key, revision)
+        def history(key: ItemKey): IO[Vector[RevisionMeta]] = called *> inner.items.history(key)
+        def allCurrent(): IO[Vector[StoredItem]] = called *> inner.items.allCurrent()
+        override def search(input: haystack.query.SearchInput): IO[haystack.query.SearchResult] = called *> inner.items.search(input)
+        override def complete(fragment: String): IO[Vector[String]] = called *> inner.items.complete(fragment)
+        override def observedValues(field: String): IO[Vector[String]] = called *> inner.items.observedValues(field)
+        def commit(operation: AcceptedOperation, principal: Principal, now: Instant): IO[CommitSuccess] = called *> inner.items.commit(operation, principal, now)
+      }
+      val accounts: AccountStorage = new AccountStorage {
+        def transaction[A](work: AccountStore => A): IO[A] = called *> IO(begun.incrementAndGet()) *> inner.accounts.transaction(work).guaranteeCase {
+          case Outcome.Succeeded(_) => IO { committed.incrementAndGet(); () }
+          case _ => IO { rolledBack.incrementAndGet(); () }
+        }
+        def afterCommit(failure: Throwable): Boolean = inner.accounts.afterCommit(failure)
+      }
+      val index: RetrievalStore = countedIndex(inner.index)
+      val background: RetrievalStore = countedIndex(inner.background)
+      def initializeProjection: IO[Unit] = called *> inner.initializeProjection
+    }
+    (new Store(storage), IO(Vector(calls.get, begun.get, committed.get, rolledBack.get)))
+  })
+}
+/** The PostgreSQL storage as `Main` opens it, over an empty database of its own for each store, on the owned cluster. */
+object PostgresStorageAdapter extends StorageAdapter {
+  val label = "postgres"
+  private final class Store(database: JdbcDatabase) extends StoreUnderTest {
+    def open(policy: ProjectionPolicy, profile: Option[RetrievalProfile], indexing: IndexingPolicy): HaystackStorage = PostgresStorage(database, policy, profile, indexing)
+    def unbound(profile: Option[RetrievalProfile]): IO[(ItemRepository, RetrievalStore)] = {
+      val index = new PostgresRetrieval(HaystackStorage.IndexNamespace, profile)
+      database.transaction(index.initialize).as(new PostgresItemRepository(database) -> index.units(new RetrievalTransactions {
+        def transaction[A](run: Connection => A): IO[A] = database.transaction(run)
+      }))
+    }
+    def recordedWrites: IO[Long] = database.transaction(c => Sql.rows(c, "SELECT count(*) FROM write_requests")(_.getLong(1)).head)
+    def loseSessions: IO[Unit] = database.transaction(c => Sql.update(c, "ALTER TABLE ponygirls_account_sessions RENAME TO ponygirls_account_sessions_unavailable")).void
+  }
+  def store: Resource[IO, StoreUnderTest] = TestSupport.emptyDatabase.map(new Store(_))
+  /** Counts what the connections it opens do. */
+  private final class JdbcCounter extends Driver {
+    private val postgres = new org.postgresql.Driver
+    val connections = new AtomicInteger
+    val calls = new AtomicInteger
+    val begun = new AtomicInteger
+    val commits = new AtomicInteger
+    val rollbacks = new AtomicInteger
+    private def counted(connection: Connection): Connection = classOf[Connection].cast(Proxy.newProxyInstance(getClass.getClassLoader,
+      Array[Class[?]](classOf[Connection]), (_, method: Method, args: Array[AnyRef]) => {
+        calls.incrementAndGet()
+        val none = args == null || args.isEmpty
+        method.getName match {
+          case "setAutoCommit" if !none && args(0) == java.lang.Boolean.FALSE => begun.incrementAndGet()
+          case "commit" if none => commits.incrementAndGet()
+          case "rollback" if none => rollbacks.incrementAndGet()
+          case _ => ()
+        }
+        try method.invoke(connection, (if (none) Array.empty[AnyRef] else args)*) catch { case failure: InvocationTargetException => throw failure.getCause }
+      }))
+    /** Everything counted so far. */
+    def snapshot: Vector[Int] = Vector(connections.get, calls.get, begun.get, commits.get, rollbacks.get)
+    def connect(url: String, info: Properties): Connection = Option(postgres.connect(url, info)).map { opened => connections.incrementAndGet(); counted(opened) }.orNull
+    def acceptsURL(url: String): Boolean = postgres.acceptsURL(url)
+    def getPropertyInfo(url: String, info: Properties): Array[java.sql.DriverPropertyInfo] = postgres.getPropertyInfo(url, info)
+    def getMajorVersion: Int = postgres.getMajorVersion
+    def getMinorVersion: Int = postgres.getMinorVersion
+    def jdbcCompliant: Boolean = postgres.jdbcCompliant
+    def getParentLogger: java.util.logging.Logger = postgres.getParentLogger
+  }
+  /** Counted below the pool: a JDBC driver registered ahead of PostgreSQL's while the store is in use observes what the
+    * pool's connections do: how many connections it opens, every call made on a connection, and the transactions begun
+    * (`setAutoCommit(false)`), committed and rolled back. */
+  def counted: Resource[IO, (StoreUnderTest, IO[Vector[Int]])] = Resource.make(IO {
+    val counter = new JdbcCounter
+    val registered = DriverManager.getDrivers.asScala.toVector.filter(_.isInstanceOf[org.postgresql.Driver])
+    registered.foreach(DriverManager.deregisterDriver)
+    DriverManager.registerDriver(counter)
+    registered.foreach(DriverManager.registerDriver)
+    counter
+  })(counter => IO(DriverManager.deregisterDriver(counter))).flatMap(counter => store.map(_ -> IO(counter.snapshot)))
 }
 
 abstract class ContractSuite extends munit.FunSuite {

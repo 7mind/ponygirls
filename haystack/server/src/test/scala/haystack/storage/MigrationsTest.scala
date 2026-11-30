@@ -10,6 +10,7 @@ import TestSupport.*
 
 /** Effectual-GoodCommunication: actual legacy schema fixtures and production
   * migration transactions, not rewritten golden expectations or a fake upgrader.
+  * PostgreSQL only: the schema migrations of the PostgreSQL adapter.
   */
 class MigrationsTest extends ContractSuite {
   private def legacy(database: JdbcDatabase, versions: Vector[String] = Vector("0001-initial", "0002-search", "0003-tags")): IO[Unit] = database.transaction { c =>
