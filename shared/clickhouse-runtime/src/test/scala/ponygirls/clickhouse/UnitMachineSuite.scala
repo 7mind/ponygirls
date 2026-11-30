@@ -338,14 +338,53 @@ final class UnitMachineSuite extends munit.FunSuite {
     ended(b)
   }
 
-  test("the first unit of a writer checks the chain from the first header that is there, page by page") {
+  test("a writer more than a page of headers behind checks the chain from the first header that is there, page by page, before its unit opens") {
     val b = new Bench(Limits.copy(chainPage = 2))
     // The log was shortened below slot 7 (design 5.8) and slot 9 has no header (a used-up token).
     b.script.step { case Sent.Register("id-1") => done }.step { case Sent.Open => opened(12, Stamp0) }
       .step { case Sent.Headers("", "00000000000000000012", "2") => links(7L -> 6L, 8L -> 7L) }
       .step { case Sent.Headers("00000000000000000008", "00000000000000000012", "2") => links(10L -> 8L, 11L -> 10L) }
       .step { case Sent.Headers("00000000000000000011", "00000000000000000012", "2") => links(12L -> 11L) }
-    assertEquals(b.unit(_.head), Right(12L))
+      .step { case Sent.Open => opened(12, Stamp0 + 5) }
+    assertEquals(b.unit(unit => (unit.head, unit.stamp)), Right((12L, Stamp0 + 5)), "the unit is the second opening read's")
+    ended(b)
+  }
+
+  test("the scan of a long log is not charged to a unit: however long its pages take, the unit that follows has its whole duration") {
+    val b = new Bench(Limits.copy(chainPage = 2))
+    val slow = Limits.duration * 2 / 3
+    b.script.step { case Sent.Register("id-1") => done }.step { case Sent.Open => opened(5, Stamp0) }
+      .step { case Sent.Headers("", _, _) => b.pace.advance(slow); links(1L -> 0L, 2L -> 1L) }
+      .step { case Sent.Headers("00000000000000000002", _, _) => b.pace.advance(slow); links(3L -> 2L, 4L -> 3L) }
+      .step { case Sent.Headers("00000000000000000004", _, _) => b.pace.advance(slow); links(5L -> 4L) }
+      // Another writer committed slot 6 meanwhile: the unit checks that one header itself.
+      .step { case Sent.Open => opened(6, Stamp0 + 120000) }.step { case Sent.Headers("00000000000000000005", "00000000000000000006", "2") => links(6L -> 5L) }
+      .step { case Sent.Commit(7, _, _) => done }.step { case Sent.Slot("00000000000000000007", _) => holder("id-2") }
+    assertEquals(b.unit(write), Right("result"))
+    ended(b)
+    assertEquals(field(b.script.commits.head, "issued_at"), Json.fromString("1700000120.000"))
+  }
+
+  test("what the scan has checked stays checked: after a page that failed, the next unit goes on from the last header it reached") {
+    val b = new Bench(Limits.copy(chainPage = 2))
+    b.script.step { case Sent.Register("id-1") => done }.step { case Sent.Open => opened(5, Stamp0) }
+      .step { case Sent.Headers("", _, _) => links(1L -> 0L, 2L -> 1L) }.step { case Sent.Headers("00000000000000000002", _, _) => lost }
+    assertEquals(b.unit(write), Left("store-unavailable"))
+    b.script.step { case Sent.Open => opened(5, Stamp0) }
+      .step { case Sent.Headers("00000000000000000002", _, _) => links(3L -> 2L, 4L -> 3L) }.step { case Sent.Headers("00000000000000000004", _, _) => foreign }
+    assertEquals(b.unit(write), Left("store-unavailable"))
+    // One header is left: within a page of the head the unit checks it itself.
+    b.script.step { case Sent.Open => opened(5, Stamp0) }.step { case Sent.Headers("00000000000000000004", _, _) => links(5L -> 4L) }
+    assertEquals(b.unit(_.head), Right(5L))
+    ended(b)
+    assertEquals(b.script.commits, Nil)
+  }
+
+  test("a break found by the scan is the engine's fault as any other") {
+    val b = new Bench(Limits.copy(chainPage = 2))
+    b.script.step { case Sent.Register("id-1") => done }.step { case Sent.Open => opened(5, Stamp0) }
+      .step { case Sent.Headers("", _, _) => links(1L -> 0L, 2L -> 1L) }.step { case Sent.Headers("00000000000000000002", _, _) => links(3L -> 2L, 4L -> 2L) }
+    assertEquals((b.unit(write), b.unit(write)), (Left("store-fault"), Left("store-fault")))
     ended(b)
   }
 
