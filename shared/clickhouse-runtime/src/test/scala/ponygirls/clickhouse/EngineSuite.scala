@@ -1,0 +1,328 @@
+package ponygirls.clickhouse
+
+import cats.effect.IO
+import cats.syntax.all.*
+import java.util.concurrent.{CopyOnWriteArrayList, CountDownLatch}
+import scala.concurrent.duration.*
+import scala.jdk.CollectionConverters.*
+
+/** The ordinary paths of the engine against the owned server: commit, snapshot reads, a unit's own writes, the conflict
+  * of two writers, the queue, the bounds and the leases. */
+final class EngineSuite extends ServerSuite {
+  import Engines.{row, await}
+
+  private def head(db: TestDatabase): Long = db.rows("SELECT ifNull(max(seq), 0) AS head FROM control WHERE kind = 'commit'").head.whole("head")
+  private def all(kind: String): KeyRange = KeyRange(kind, "", None, 1000, reverse = false)
+
+  store.test("the rows a unit wrote are committed together in one slot and read by the next unit; a unit that writes nothing takes no slot") { db =>
+    run(Engines.engine(db, Engines.Units).use { engine =>
+      for {
+        answer <- engine.write { unit =>
+          assertEquals((unit.head, unit.get("item", "a")), (0L, None))
+          unit.put(row("item", "a", "1"))
+          unit.put(Row("item", "b", "2", Columns("s", "t", -1, 2, 1767225600000001L, Vector("x"), Vector("y", "z"))))
+          unit.put(row("other", "a", "3"))
+          "written"
+        }
+        read <- engine.read(unit => (unit.head, unit.get("item", "a"), unit.get("item", "b"), unit.range(all("item")).map(_.key), unit.get("item", "c")))
+        nothing <- engine.write(unit => unit.get("item", "a").map(_.body))
+      } yield {
+        assertEquals(answer, "written")
+        assertEquals(read, (1L, Some(row("item", "a", "1")), Some(Row("item", "b", "2", Columns("s", "t", -1, 2, 1767225600000001L, Vector("x"), Vector("y", "z")))), Vector("a", "b"), None))
+        assertEquals(nothing, Some("1"))
+        assertEquals(db.rows("SELECT seq, count() AS rows, uniqExact(_block_number) AS blocks FROM control GROUP BY seq").map(r => (r.whole("seq"), r.whole("rows"), r.whole("blocks"))),
+          Vector((1L, 4L, 1L)))
+      }
+    })
+  }
+
+  store.test("a unit reads its own writes: point and range reads see its puts and deletes before the commit, and nobody else does") { db =>
+    run(Engines.engine(db, Engines.Units).use { engine =>
+      for {
+        _ <- engine.write { unit => List("a", "b", "c", "d").foreach(key => unit.put(row("item", key, "old"))) }
+        own <- engine.write { unit =>
+          unit.put(row("item", "b", "new"))
+          unit.delete("item", "c")
+          unit.put(row("item", "e", "added"))
+          unit.put(row("item", "f", "added and withdrawn"))
+          unit.delete("item", "f")
+          unit.delete("other", "a")
+          (unit.get("item", "b").map(_.body), unit.get("item", "c"), unit.get("item", "e").map(_.body), unit.get("item", "f"),
+            unit.range(all("item")).map(found => found.key -> found.body), unit.range(all("item").copy(limit = 3)).map(_.key))
+        }
+        after <- engine.read(_.range(all("item")).map(found => found.key -> found.body))
+      } yield {
+        val expected = Vector("a" -> "old", "b" -> "new", "d" -> "old", "e" -> "added")
+        assertEquals(own, (Some("new"), None, Some("added"), None, expected, Vector("a", "b", "d")))
+        assertEquals(after, expected)
+      }
+    })
+  }
+
+  store.test("a deleted row is absent and its earlier version does not come back; a later put returns it") { db =>
+    run(Engines.engine(db, Engines.Units).use { engine =>
+      for {
+        _ <- engine.write(unit => List("a", "b").foreach(key => unit.put(row("item", key, "first"))))
+        _ <- engine.write(_.delete("item", "a"))
+        gone <- engine.read(unit => (unit.get("item", "a"), unit.range(all("item")).map(_.key)))
+        _ <- engine.write(_.put(row("item", "a", "second")))
+        back <- engine.read(unit => (unit.get("item", "a").map(_.body), unit.range(all("item")).map(_.key)))
+      } yield assertEquals((gone, back), ((None, Vector("b")), (Some("second"), Vector("a", "b"))))
+    })
+  }
+
+  store.test("a range read is bounded and ordered by the keys' UTF-8 bytes: prefix, beyond, limit, reverse") { db =>
+    // U+FFFF sorts before U+1F600 by bytes and after it by UTF-16 units.
+    val keys = Vector("p/", "p/a", "p/a\u0000", "p/b", "p/\uffff", "p/😀", "q/a")
+    run(Engines.engine(db, Engines.Units).use { engine =>
+      for {
+        _ <- engine.write(unit => (keys :+ "o/z").foreach(key => unit.put(row("item", key, key))))
+        read <- engine.read { unit =>
+          def keysOf(range: KeyRange): Vector[String] = unit.range(range).map(_.key)
+          (keysOf(KeyRange("item", "p/", None, 100, reverse = false)), keysOf(KeyRange("item", "p/", Some("p/a"), 2, reverse = false)),
+            keysOf(KeyRange("item", "p/", None, 2, reverse = true)), keysOf(KeyRange("item", "p/", Some("p/b"), 100, reverse = true)),
+            keysOf(KeyRange("item", "", None, 100, reverse = false)).size, keysOf(KeyRange("none", "", None, 100, reverse = false)))
+        }
+      } yield assertEquals(read, (Vector("p/", "p/a", "p/a\u0000", "p/b", "p/\uffff", "p/😀"), Vector("p/a\u0000", "p/b"), Vector("p/😀", "p/\uffff"),
+        Vector("p/a\u0000", "p/a", "p/"), 8, Vector.empty))
+    })
+  }
+
+  store.test("of two writers that read the same head one commits; the other fails conflict-with-writer and nothing of it exists") { db =>
+    run((Engines.engine(db, Engines.Units), Engines.engine(db, Engines.Units)).tupled.use { (first, second) =>
+      val (opened, committed) = (new CountDownLatch(1), new CountDownLatch(1))
+      for {
+        _ <- first.write(_.put(row("item", "a", "base")))
+        slow <- first.write { unit =>
+          unit.put(row("item", "a", "of the first, read at " + unit.head))
+          unit.put(row("item", "only-first", "x"))
+          opened.countDown()
+          await(committed)
+        }.attempt.start
+        _ <- IO.blocking(await(opened))
+        _ <- second.write(_.put(row("item", "a", "of the second")))
+        _ <- IO(committed.countDown())
+        lost <- slow.joinWithNever
+        state <- second.read(unit => (unit.head, unit.get("item", "a").map(_.body), unit.get("item", "only-first")))
+        again <- first.write { unit => unit.put(row("item", "a", "of the first, read at " + unit.head)) } *> first.read(_.get("item", "a").map(_.body))
+      } yield {
+        assertEquals(lost.left.map { case failure: ClickHouseFailure => failure.code }, Left("conflict-with-writer"))
+        assertEquals(state, (2L, Some("of the second"), None))
+        assertEquals(again, Some("of the first, read at 2"))
+        assertEquals(db.rows("SELECT count() AS headers, uniqExact(seq) AS slots FROM control WHERE kind = 'commit'").map(r => (r.whole("headers"), r.whole("slots"))), Vector((3L, 3L)))
+      }
+    })
+  }
+
+  store.test("a reading unit keeps its snapshot while writers commit, and does not wait for a writing unit") { db =>
+    run(Engines.engine(db, Engines.Units).use { engine =>
+      val (reading, moved, writing, release) = (new CountDownLatch(1), new CountDownLatch(1), new CountDownLatch(1), new CountDownLatch(1))
+      for {
+        _ <- engine.write(unit => List("a", "b").foreach(key => unit.put(row("item", key, "1"))))
+        reader <- engine.read { unit =>
+          val before = (unit.head, unit.get("item", "a").map(_.body), unit.range(all("item")).map(_.body))
+          reading.countDown()
+          await(moved)
+          (before, (unit.head, unit.get("item", "a").map(_.body), unit.range(all("item")).map(_.body)))
+        }.start
+        _ <- IO.blocking(await(reading))
+        _ <- engine.write { unit => unit.put(row("item", "a", "2")); unit.delete("item", "b"); unit.put(row("item", "c", "2")) }
+        // A writing unit that holds the queue: readers pass it.
+        holder <- engine.write { unit => writing.countDown(); await(release); unit.put(row("item", "a", "3")) }.start
+        _ <- IO.blocking(await(writing))
+        during <- engine.read(unit => (unit.head, unit.get("item", "a").map(_.body)))
+        _ <- IO(moved.countDown())
+        seen <- reader.joinWithNever
+        _ <- IO(release.countDown()) *> holder.joinWithNever
+        after <- engine.read(unit => (unit.head, unit.get("item", "a").map(_.body)))
+      } yield {
+        val old = (1L, Some("1"), Vector("1", "1"))
+        assertEquals(seen, (old, old))
+        assertEquals((during, after), ((2L, Some("2")), (3L, Some("3"))))
+      }
+    })
+  }
+
+  store.test("writing units run one at a time, in the order they arrived, each on the state the one before it left") { db =>
+    val units = 12
+    run(Engines.engine(db, Engines.Units).use { engine =>
+      val (holding, release) = (new CountDownLatch(1), new CountDownLatch(1))
+      val order = new CopyOnWriteArrayList[Int]
+      def unit(index: Int)(view: WriteView): Int = {
+        if (index == 1) { holding.countDown(); await(release) }
+        order.add(index)
+        val counter = view.get("counter", "c").fold(0)(_.body.toInt)
+        view.put(row("counter", "c", (counter + 1).toString))
+        counter
+      }
+      for {
+        first <- engine.submit(unit(1))
+        _ <- IO.blocking(await(holding))
+        // Each of these has arrived when its outer effect ends: the order of arrival is the order of this list.
+        rest <- (2 to units).toList.traverse(index => engine.submit(unit(index)))
+        _ <- IO(release.countDown())
+        seen <- (first :: rest).sequence
+        last <- engine.read(_.get("counter", "c").map(_.body))
+      } yield {
+        assertEquals(order.asScala.toList, (1 to units).toList)
+        assertEquals(seen, (0 until units).toList)
+        assertEquals((last, head(db)), (Some(units.toString), units.toLong))
+      }
+    })
+  }
+
+  store.test("a unit above the row bound or the byte bound is refused before its block is sent; one at the bound commits") { db =>
+    val wire = new RecordingWire(HttpWire(db.endpoint, 5.seconds, ServerSuite.AnswerBytes))
+    val rows = Engines.Units.copy(rows = 4)
+    val bytes = Engines.Units.copy(bytes = Rows.RowOverheadBytes * 3 + 100)
+    def fill(count: Int, body: String)(unit: WriteView): Unit = (1 to count).foreach(index => unit.put(row("item", index.toString, body)))
+    run((Engines.over(db, rows, wire, Pace.system), Engines.over(db, bytes, wire, Pace.system)).tupled.use { (byRows, byBytes) =>
+      for {
+        tooMany <- Engines.code(byRows.write(fill(4, "")))
+        tooBig <- Engines.code(byBytes.write(fill(2, "x" * 100)))
+        sent <- IO(wire.commits.size)
+        atBound <- Engines.code(byRows.write(fill(3, "")))
+        fits <- Engines.code(byBytes.write(fill(2, "x" * 40)))
+      } yield {
+        assertEquals((tooMany, tooBig, sent), (Left("unit-too-large"), Left("unit-too-large"), 0))
+        assertEquals((atBound, fits, wire.commits.size, head(db)), (Right(()), Right(()), 2, 2L))
+      }
+    })
+  }
+
+  store.test("the engine's measure of a block is not below what the server counts for it") { db =>
+    val wire = new RecordingWire(HttpWire(db.endpoint, 5.seconds, ServerSuite.AnswerBytes))
+    val summaries = new CopyOnWriteArrayList[Long]
+    val summarising: Wire = request => {
+      val answer = wire.send(request)
+      if (request.query.contains("query" -> "INSERT INTO control FORMAT JSONEachRow"))
+        answer.summary.flatMap(io.circe.parser.parse(_).toOption).flatMap(_.hcursor.get[String]("written_bytes").toOption).foreach(bytes => summaries.add(bytes.toLong))
+      answer
+    }
+    val shapes: List[Vector[Row]] = List(
+      Vector(row("k", "a", "")),
+      (1 to 500).map(index => row("kind-" + index % 7, "key-" + index, "")).toVector,
+      (1 to 50).map(index => Row("item", "key-" + index, "é😀\u0000" * 200, Columns("s" * 300, "", 1, 2, 3, Vector.fill(40)(""), Vector.fill(10)("中" * 20)))).toVector)
+    run(Engines.over(db, Engines.Units, summarising, Pace.system).use { engine =>
+      shapes.traverse(rows => engine.write(unit => rows.foreach(unit.put))).map { _ =>
+        val measured = shapes.map(rows => rows.map(found => Rows.measure(Change.Put(found))).sum + Rows.RowOverheadBytes)
+        assertEquals(summaries.size, shapes.size)
+        measured.zip(summaries.asScala.toList).foreach((mine, servers) => assert(mine >= servers, s"measured $mine below the server's $servers"))
+      }
+    })
+  }
+
+  store.test("a unit that outlived its bound by the engine's clock is refused before its block is sent") { db =>
+    val wire = new RecordingWire(HttpWire(db.endpoint, 5.seconds, ServerSuite.AnswerBytes))
+    val pace = new ManualPace
+    run(Engines.over(db, Engines.Units, wire, pace).use { engine =>
+      for {
+        late <- Engines.code(engine.write { unit => unit.put(row("item", "a", "late")); pace.advance(Engines.Units.duration) })
+        sent <- IO(wire.commits.size)
+        inTime <- Engines.code(engine.write { unit => unit.put(row("item", "a", "in time")); pace.advance(Engines.Units.duration - 1.second) })
+      } yield assertEquals((late, sent, inTime, head(db)), (Left("unit-too-long"), 0, Right(()), 1L))
+    })
+  }
+
+  // Real time against the server's clock: the bound is the table's own, given short through the engine's configuration.
+  store.test("the server refuses the block of a unit older than the table's bound, and a snapshot read after its deadline") { db =>
+    val short = Engines.Units.copy(duration = 2.seconds)
+    def passed(db: TestDatabase, instant: Long): Unit = while (db.rows("SELECT toUnixTimestamp64Milli(now64(3)) AS now").head.whole("now") <= instant) Thread.sleep(20)
+    // The engine's own clock stands still, so only the server can refuse.
+    run(Engines.over(db, short, HttpWire(db.endpoint, 5.seconds, ServerSuite.AnswerBytes), new ManualPace).use { engine =>
+      for {
+        early <- Engines.code(engine.write { unit => unit.put(row("item", "a", "early")); passed(db, unit.stamp + 200) })
+        stale <- Engines.code(engine.write { unit => unit.put(row("item", "a", "stale")); passed(db, unit.stamp + 2000) })
+        expired <- Engines.code(engine.read { unit => unit.get("item", "a"); passed(db, unit.stamp + 2000); unit.get("item", "a") })
+        ranged <- Engines.code(engine.read { unit => passed(db, unit.stamp + 2000); unit.range(all("item")) })
+        kept <- engine.read(_.get("item", "a").map(_.body))
+      } yield assertEquals((early, stale, expired, ranged, kept, head(db)), (Right(()), Left("unit-too-long"), Left("unit-too-long"), Left("unit-too-long"), Some("early"), 1L))
+    })
+  }
+
+  // Real time against the server's clock: a lease is an instant of that clock.
+  store.test("a unit commits while the leases it relied on last, and the server refuses its block once the earliest has ended") { db =>
+    def passed(instant: Long): Unit = while (db.rows("SELECT toUnixTimestamp64Milli(now64(3)) AS now").head.whole("now") <= instant) Thread.sleep(20)
+    run(Engines.engine(db, Engines.Units).use { engine =>
+      for {
+        held <- Engines.code(engine.write { unit => unit.relyOnLease(unit.stamp + 600000); unit.relyOnLease(unit.stamp + 30000); unit.put(row("item", "a", "held")) })
+        ended <- Engines.code(engine.write { unit =>
+          unit.relyOnLease(unit.stamp + 600000)
+          unit.relyOnLease(unit.stamp + 300)
+          unit.put(row("item", "a", "ended"))
+          passed(unit.stamp + 300)
+        })
+        kept <- engine.read(_.get("item", "a").map(_.body))
+      } yield {
+        assertEquals((held, ended, kept, head(db)), (Right(()), Left("lease-ended"), Some("held"), 1L))
+        val stored = db.rows("SELECT toUnixTimestamp64Milli(valid_until) - toUnixTimestamp64Milli(issued_at) AS lease FROM control WHERE kind = 'commit'")
+        assertEquals(stored.map(_.whole("lease")), Vector(30000L))
+      }
+    })
+  }
+
+  store.test("a unit whose work fails commits nothing, and the next unit runs") { db =>
+    run(Engines.engine(db, Engines.Units).use { engine =>
+      for {
+        failed <- engine.write[Unit] { unit => unit.put(row("item", "a", "never")); throw new IllegalArgumentException("refused by the caller") }.attempt
+        next <- engine.write { unit => unit.put(row("item", "b", "next")); unit.get("item", "a") }
+      } yield {
+        assertEquals(failed.left.map(_.getMessage), Left("refused by the caller"))
+        assertEquals((next, head(db)), (None, 1L))
+      }
+    })
+  }
+
+  store.test("after a restart of the server a writer's unit fails store-unavailable once and the next commits under a fresh session id") { db =>
+    run(Engines.engine(db, Engines.Units).use { engine =>
+      for {
+        _ <- engine.write(_.put(row("item", "a", "before")))
+        _ <- IO.blocking { db.server.kill(); db.server.start() }
+        refused <- Engines.code(engine.write(_.put(row("item", "a", "refused"))))
+        _ <- engine.write(_.put(row("item", "a", "after")))
+        last <- engine.read(unit => (unit.head, unit.get("item", "a").map(_.body)))
+      } yield {
+        assertEquals((refused, last), (Left("store-unavailable"), (2L, Some("after"))))
+        val writers = db.rows("SELECT writer FROM control WHERE kind = 'commit' ORDER BY seq").map(_.text("writer"))
+        assertEquals((writers.size, writers.distinct.size), (2, 2))
+      }
+    })
+  }
+
+  store.test("a header that names another prev is the engine's fault: every unit fails store-fault from then on") { db =>
+    run(Engines.engine(db, Engines.Units).use { engine =>
+      for {
+        _ <- engine.write(_.put(row("item", "a", "1")))
+        _ <- engine.write(_.put(row("item", "a", "2")))
+        // A second header that names slot 1 as its prev: what a slot written twice, or a lost token, would leave.
+        _ <- IO.blocking {
+          ServerSuite.done(db.direct.execute(Statements.register("intruder")))
+          val now = db.rows("SELECT toUnixTimestamp64Milli(now64(3)) AS stamp").head.whole("stamp")
+          ServerSuite.done(db.direct.execute(Statements.commit(3, Rows.block(Header(3, 1, "intruding", void = false, "intruder", now, Rows.Forever), Nil))))
+        }
+        faulted <- Engines.code(engine.write(_.put(row("item", "a", "3"))))
+        later <- Engines.code(engine.write(_.put(row("item", "a", "4"))))
+        reading <- Engines.code(engine.read(_.get("item", "a")))
+      } yield assertEquals((faulted, later, reading, head(db)), (Left("store-fault"), Left("store-fault"), Left("store-fault"), 3L))
+    })
+  }
+
+  store.test("a view is the unit's alone: it refuses use after the unit ended, writes in a reading unit, and malformed rows") { db =>
+    run(Engines.engine(db, Engines.Units).use { engine =>
+      for {
+        escaped <- engine.write(unit => unit)
+        reading <- engine.read(unit => unit)
+        malformed <- engine.write { unit =>
+          List(() => unit.put(row("commit", "a", "")), () => unit.put(row("", "a", "")), () => unit.put(row("item", "", "")), () => unit.put(row("item", "\ud83d", "")),
+            () => unit.put(row("item", "a", "lone \udc00")), () => unit.put(Row("item", "a", "", Columns.empty.copy(t1 = -1))), () => unit.relyOnLease(-1),
+            () => { unit.range(all("item").copy(limit = 0)); () }).map(attempt => intercept[IllegalArgumentException](attempt()))
+        }
+      } yield {
+        intercept[IllegalStateException](escaped.get("item", "a"))
+        intercept[IllegalStateException](escaped.put(row("item", "a", "")))
+        intercept[IllegalStateException](reading.asInstanceOf[WriteView].put(row("item", "a", "")))
+        assertEquals((malformed.size, head(db)), (8, 0L))
+      }
+    })
+  }
+}
