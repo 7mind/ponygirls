@@ -170,6 +170,8 @@ final class DummyArchive(config: Config,catalog: IndexProfileCatalog,clock: java
   def jobRecord(jobId: UUID): JobRecord = synchronized { val job=jobs(jobId); JobRecord(job.state,job.attempts,job.error,failedStages.get(jobId),job.consecutive,job.until) }
   def retryJob(jobId: UUID): Unit = synchronized {
     val job=jobs(jobId)
+    // Jobs.retry: for an enabled owner whose indexing is on.
+    Check(enabled(job.claim.owner),"unauthorized","owner disabled"); Check(eligibility(job.claim.owner)._1,"forbidden","indexing is disabled for this account")
     if(job.state==JobState.Complete) { job.claim=job.claim.copy(runId=UUID.randomUUID()); failedStages.remove(jobId); job.error=None }
     job.state=JobState.Queued; job.attempts=0; job.claim=job.claim.copy(fence=job.claim.fence+1); job.until=None; job.consecutive=0; job.completed=0; job.total=None
     annotationEpochs(jobId)=annotationEpochs.getOrElse(jobId,0L)+1; waiting(jobId)=(Some(now),Some(false))
@@ -537,7 +539,7 @@ final class DummyArchive(config: Config,catalog: IndexProfileCatalog,clock: java
   private def ownerHeads(owner: String): List[Head] = sources.values.filter(h => h.owner==owner && !removed(h.id)).toList.sortBy(_.id.toString)
   private def ready(h: Head,profile: String): Boolean = published.get(h.id).exists(p => p._1.revision==h.revision && p._3==profile)
   def preview(owner: String): OwnerReindexPreview = synchronized {
-    Check(enabled(owner),"unauthorized","owner disabled")
+    Check(enabled(owner),"unauthorized","owner disabled"); Check(eligibility(owner)._1,"forbidden","indexing is disabled for this account")
     val current=target(owner); val destination=catalog.preferred
     val heads=ownerHeads(owner)
     val versions=heads.map(h => s"${h.id}:${h.revision}:${published.get(h.id).map(_._1)}")++jobs.values.filter(_.claim.owner==owner).toList.map(j => s"${j.claim}:${j.state}:${j.attempts}:${j.until}:${j.completed}:${j.total}")
@@ -545,7 +547,7 @@ final class DummyArchive(config: Config,catalog: IndexProfileCatalog,clock: java
   }
   def apply(owner: String,requestId: UUID,targetProfile: String,selectionHash: String,confirm: Boolean): OwnerReindexOutcome = synchronized {
     Check(confirm && requestId!=null && selectionHash!=null && selectionHash.matches("[0-9a-f]{64}"),"invalid","valid selection and explicit confirmation required")
-    Check(enabled(owner),"unauthorized","owner disabled")
+    Check(enabled(owner),"unauthorized","owner disabled"); Check(eligibility(owner)._1,"forbidden","indexing is disabled for this account")
     rebuilds.get((owner,requestId)) match {
       case Some(replay) =>
         Check(replay.hash==selectionHash && replay.result.targetProfile==targetProfile,"conflict","rebuild request ID bound to another selection")
