@@ -224,7 +224,7 @@ class TagSearchTest extends munit.FunSuite {
     }
     try {
       val config=f.config.copy(databaseUser=role,jdbcUrl=f.probe.url(f.config.jdbcUrl)); val db=f.database(config)
-      assertEquals(intercept[java.sql.SQLException](db.transaction(c => Sql.exec(c,"CREATE TEMP TABLE forbidden(i integer)"))).getSQLState,"42501")
+      assertEquals(intercept[StorageFailure](db.transaction(c => Sql.exec(c,"CREATE TEMP TABLE forbidden(i integer)"))).state,Some("42501"))
       val search=new PostgresSearch(db,new PostgresArchive(db,config),config)
       assertEquals(search.tags("a",query("",None,100),admission(f,65536L,_ => ())),List(Facet("select-only",1)))
       assert(!f.probe.observations.exists { case SourceEvent.Statement(_,sql) => List("INSERT","UPDATE","DELETE").exists(sql.startsWith); case _ => false })

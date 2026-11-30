@@ -19,7 +19,8 @@ import ProblemPassages.{Carry,Decision,Part,Point,Window}
   * 12 connections, R 5, a background admission of 4 shared permits, the renewal permit, a publication gate of 3): the
   * part-2 transactions wait in the Worker's background admission or fail its named transient, never deadlock with a
   * publication and never take the renewal permit (P1-P4); a part-2 write that meets a connection-unavailable or a statement
-  * timeout is held as decision B holds the accepted answer's write (F). */
+  * timeout is held as decision B holds the accepted answer's write (F). PostgreSQL only: the pool's admissions and how
+  * PostgreSQL makes each failure are its subject. */
 final class AnnotationContinuationPoolTest extends munit.FunSuite {
   override val munitTimeout=5.minutes
   /** The indexing configuration of every case: production's, with the continuations switch on (off only for the pool
@@ -78,7 +79,7 @@ final class AnnotationContinuationPoolTest extends munit.FunSuite {
     IO.pure(if(window.fragments.size==fragments) problem(Point(kept,0),false) else problem(window.terminal,true))
   private def whole(window: Window,previous: Option[Carry]): IO[Decision] = IO.pure(problem(window.terminal,previous.nonEmpty))
   /** A transient database failure while the call is in flight: the job is held with its committed kept parts. */
-  private val interrupted: IO[Decision] = IO.raiseError(JdbcFailure("database-unavailable",Some("08006")))
+  private val interrupted: IO[Decision] = IO.raiseError(PostgresFailures.failure(JdbcFailure("database-unavailable",Some("08006"))))
   private val full=Asked(0,fragments); private val rest=Asked(kept,fragments-kept)
 
   private final case class Job(state: String,attempts: Int,error: Option[String],stage: Option[String],transient: Int,range: Option[Int],held: Boolean)
@@ -183,7 +184,7 @@ final class AnnotationContinuationPoolTest extends munit.FunSuite {
         val provider=new Provider((window,previous) => IO.blocking(if(saturated(window)) saturate()) *> keptThenWhole(window,previous))
         val observed=new Observed(archive)
         val run=worker(observed,config,provider,log).once.unsafeToFuture()
-        assertEquals(observed.ended(write),Some(RuntimeFailure("admission-timeout")))
+        assertEquals(observed.ended(write),Some(PostgresFailures.failure(RuntimeFailure("admission-timeout"))))
         // The hold's record tries meet the same admission until the permits free.
         freeAll()
         finished(run)
@@ -236,7 +237,7 @@ final class AnnotationContinuationPoolTest extends munit.FunSuite {
       val provider=new Provider(keptThenWhole)
       val runs=List.fill(4)(worker(archive,config,provider,leases=leases).once.unsafeToFuture())
       eventually("four continueAnnotation transactions wait inside, each on a shared permit")(waiting(fixtureDb,"INSERT INTO ch_annotation_partials")==4)
-      assertEquals(intercept[RuntimeFailure](service.background.transactionWithin(Deadline.now+200.millis)(_ => ())).code,"admission-timeout")
+      assertEquals(intercept[StorageFailure](service.background.transactionWithin(Deadline.now+200.millis)(_ => ())),PostgresFailures.failure(RuntimeFailure("admission-timeout")))
       val renewed=archive.renew(claimed,300)
       assert(renewed,"renewed while continuation work holds every shared permit")
       lock.free()
@@ -386,7 +387,7 @@ final class AnnotationContinuationPoolTest extends munit.FunSuite {
     try {
       val stalledArchive=new PostgresArchive(stalled.background,slow)
       val injection=new Injection { def apply[A](job: UUID)(write: SessionArchive => A): A = write(stalledArchive) }
-      assertOutcomes(outcomes(config,fixtureDb,fixtureArchive,archive,injection,JdbcFailure("connection-unavailable",None)),"none")
+      assertOutcomes(outcomes(config,fixtureDb,fixtureArchive,archive,injection,PostgresFailures.failure(JdbcFailure("connection-unavailable",None))),"none")
     } finally { logins.countDown(); stalled.close() }
   }}
 
@@ -403,7 +404,7 @@ final class AnnotationContinuationPoolTest extends munit.FunSuite {
           try write(boundedArchive) finally row.free()
         }
       }
-      val cut=JdbcFailure("database-unavailable",Some("57014"))
+      val cut=PostgresFailures.failure(JdbcFailure("database-unavailable",Some("57014")))
       assertOutcomes(outcomes(config,fixtureDb,fixtureArchive,archive,injection,cut),"57014")
       // RetryJob (requests' admission) is one transaction: cut at its partial delete (after its job update) or at its job
       // row (before it), it leaves the Failed job, its epoch and its partial as they were.
@@ -415,7 +416,7 @@ final class AnnotationContinuationPoolTest extends munit.FunSuite {
       val requests=new PostgresArchive(bounded,config)
       List("ch_annotation_partials","ch_jobs").foreach { table =>
         val row=new Held(executor,f => fixtureDb.transaction { c => Sql.exec(c,s"SELECT 1 FROM $table WHERE "+(if(table=="ch_jobs") "id" else "job_id")+"=? FOR UPDATE",failed.jobId); f(c) })
-        try assertEquals(intercept[JdbcFailure](requests.retry("a",failed.jobId)),cut,table) finally row.free()
+        try assertEquals(intercept[StorageFailure](requests.retry("a",failed.jobId)),cut,table) finally row.free()
         assertEquals((job(fixtureDb,failed.jobId),epoch,covered(fixtureDb,failed.jobId)),before,table)
       }
     } finally { executor.shutdown(); bounded.close() }

@@ -49,6 +49,11 @@ class ForwardingArchive(delegate: SessionArchive) extends SessionArchive {
   def acceptAnnotation(c: Claim,key: CheckpointKey,attempt: Int,continuations: Int,value: Json): Unit=delegate.acceptAnnotation(c,key,attempt,continuations,value)
   def holdTransient(c: Claim,stage: Option[IndexingStage],deadline: Deadline): TransientOutcome=delegate.holdTransient(c,stage,deadline)
 }
+/** The worker's recovery, on both stores. A case of a storage failure asks its store for the failure
+  * (ContractStore.failing): a claim and a failure record the store refuses, a reservation and a rejection that took effect
+  * and are reported failed, a reservation refused for a lock wait. The cases of a transient class (the job held with
+  * back-off, its attempt not charged) stay in the PostgreSQL-only suites until the in-memory archive records holds (slice
+  * F3b): TransientPublicationTest, ProviderHoldTest, AnnotationContinuationTest. */
 abstract class ContextWorkerRecoveryContract(adapter: StoreAdapter) extends munit.FunSuite {
   def withFixture(run: ContractStore => Unit): Unit = adapter.store(Fixtures.config())(run)
   protected def request(values: List[(String,String)]): IngestRequest = {
@@ -156,9 +161,12 @@ abstract class ContextWorkerRecoveryContract(adapter: StoreAdapter) extends muni
       assertEquals(published(0).chunks.map(c => (c.chunk.text,c.vector)),published(1).chunks.map(c => (c.chunk.text,c.vector)),"the clean run under the current batch size publishes the same vectors")
     }}
   }
-  test("BG/GoodCommunication regression: a failed claim is logged and the lane claims again after the failure back-off instead of ending the worker") { withFixture { f =>
+  // A claim the store fails, whatever the class of its failure: every class with which a store ends a claim's statement.
+  List(StorageFailureClass.DeadlineExceeded,StorageFailureClass.Unavailable,StorageFailureClass.Overloaded,StorageFailureClass.LockTimeout,StorageFailureClass.Fault).foreach { failureClass =>
+  test(s"BG/GoodCommunication regression: a failed claim is logged and the lane claims again after the failure back-off instead of ending the worker (the store's failure: $failureClass)") { withFixture { f =>
     val config=f.config.copy(indexing=f.config.indexing.copy(annotationSessions=1)); val log=new WorkerLog
     val receipt=f.opened().ingest("a",request(List("user"->"synthetic task")))
+    val names=f.failing(StoreFault(StoreOperation.Claim,failureClass,FaultEffect.Refused,1))
     @volatile var claims=0
     val model=new ScriptedAnnotator {
       def annotate(owner: String,window: ProblemPassages.Window,previous: Option[ProblemPassages.Carry]): IO[ProblemPassages.Decision] = IO(one(window,previous))
@@ -171,11 +179,7 @@ abstract class ContextWorkerRecoveryContract(adapter: StoreAdapter) extends muni
       published <- Deferred[IO,Unit]
       terminated <- Deferred[IO,OutcomeIO[Nothing]]
       archive=new ForwardingArchive(f.opened()) {
-        override def claim(profiles: Set[String],scope: ClaimScope,lease: Int,large: LargeJobs): Option[Claim] = {
-          claims+=1
-          if(claims==1) throw new java.sql.SQLException("canceling statement due to statement timeout","57014")
-          super.claim(profiles,scope,lease,large)
-        }
+        override def claim(profiles: Set[String],scope: ClaimScope,lease: Int,large: LargeJobs): Option[Claim] = { claims+=1; super.claim(profiles,scope,lease,large) }
         override def publishProblems(c: Claim,p: ProblemRows): Boolean = { val result=super.publishProblems(c,p); published.complete(()).unsafeRunSync(); result }
       }
       fiber <- worker(archive,config,model,embedding,ModelFixtures.failureBackoff,log.logger).run.guaranteeCase(outcome => terminated.complete(outcome).void).start
@@ -187,12 +191,13 @@ abstract class ContextWorkerRecoveryContract(adapter: StoreAdapter) extends muni
     assert(outcome.isCanceled,s"cancellation stops the lane: $outcome")
     assert(claims>=2); assertEquals(f.opened().session("a",receipt.sessionId).indexedRevision,Some(1))
     val failures=log.lines.filter(_.startsWith("job claim failed")); assertEquals(failures.size,1)
-    assert(failures.head.matches("job claim failed code=worker-fault exceptionClass=java\\.sql\\.SQLException sqlState=57014 origin=\\S+"),failures.head)
-  }}
+    assert(failures.head.matches(s"job claim failed code=worker-fault ${names.pattern} origin=\\S+"),failures.head)
+  }}}
   test("BG/GoodCommunication regression: a job failure that cannot be recorded is logged and the lane keeps indexing instead of ending the worker") { withFixture { f =>
     val config=f.config.copy(indexing=f.config.indexing.copy(annotationSessions=1)); val log=new WorkerLog
     val failing=f.opened().ingest("a",request(List("user"->"synthetic failing task")))
     val healthy=f.opened().ingest("b",request(List("user"->"synthetic task")))
+    val names=f.failing(StoreFault(StoreOperation.Fail,StorageFailureClass.DeadlineExceeded,FaultEffect.Refused,1))
     @volatile var records=0
     val model=new ScriptedAnnotator {
       def annotate(owner: String,window: ProblemPassages.Window,previous: Option[ProblemPassages.Carry]): IO[ProblemPassages.Decision] =
@@ -206,7 +211,7 @@ abstract class ContextWorkerRecoveryContract(adapter: StoreAdapter) extends muni
       published <- Deferred[IO,Unit]
       terminated <- Deferred[IO,OutcomeIO[Nothing]]
       archive=new ForwardingArchive(f.opened()) {
-        override def fail(c: Claim,code: String,stage: IndexingStage): Unit = { records+=1; throw new java.sql.SQLException("canceling statement due to statement timeout","57014") }
+        override def fail(c: Claim,code: String,stage: IndexingStage): Unit = { records+=1; super.fail(c,code,stage) }
         override def publishProblems(c: Claim,p: ProblemRows): Boolean = { val result=super.publishProblems(c,p); published.complete(()).unsafeRunSync(); result }
       }
       fiber <- worker(archive,config,model,embedding,ModelFixtures.failureBackoff,log.logger).run.guaranteeCase(outcome => terminated.complete(outcome).void).start
@@ -219,7 +224,7 @@ abstract class ContextWorkerRecoveryContract(adapter: StoreAdapter) extends muni
     assertEquals(records,1); assertEquals(f.opened().session("b",healthy.sessionId).indexedRevision,Some(1))
     assertEquals(f.failureStage(failing.jobId),None,"nothing was recorded for the failed job: it keeps its lease until it expires")
     val unrecorded=log.lines.filter(_.startsWith("job failure not recorded")); assertEquals(unrecorded.size,1)
-    assert(unrecorded.head.matches(s"job failure not recorded jobId=${failing.jobId} failureCode=model-timeout code=worker-fault exceptionClass=java\\.sql\\.SQLException sqlState=57014 origin=\\S+"),unrecorded.head)
+    assert(unrecorded.head.matches(s"job failure not recorded jobId=${failing.jobId} failureCode=model-timeout code=worker-fault ${names.pattern} origin=\\S+"),unrecorded.head)
   }}
   test("BG/GoodCommunication regression: a model-telemetry invariant still ends the worker run instead of being contained") { withFixture { f =>
     val config=f.config.copy(indexing=f.config.indexing.copy(annotationSessions=1))
@@ -352,19 +357,9 @@ abstract class ContextWorkerRecoveryContract(adapter: StoreAdapter) extends muni
   }}
   List(false,true).foreach { reservationFailure =>
     test(s"BG/GoodCommunication regression: an unknown ${if(reservationFailure) "reservation" else "rejection"} commit outcome releases the claim instead of locally replaying") { withFixture { f =>
-      val archive=f.opened(); val receipt=archive.ingest("a",request(List("user"->"synthetic task"))); var interrupted=false; var calls=0
-      val uncertain=new ForwardingArchive(archive) {
-        override def reserveAnnotation(c: Claim,key: CheckpointKey): AnnotationReservation = {
-          val result=super.reserveAnnotation(c,key)
-          if(reservationFailure && !interrupted) { interrupted=true; throw new java.sql.SQLException("synthetic unknown commit outcome") }
-          result
-        }
-        override def rejectAnnotation(c: Claim,key: CheckpointKey,attempt: Int,reason: String): Int = {
-          val result=super.rejectAnnotation(c,key,attempt,reason)
-          if(!reservationFailure && !interrupted) { interrupted=true; throw new java.sql.SQLException("synthetic unknown commit outcome") }
-          result
-        }
-      }
+      val archive=f.opened(); val receipt=archive.ingest("a",request(List("user"->"synthetic task"))); var calls=0; val log=new WorkerLog
+      // The store's first reservation (rejection) takes effect and is reported failed, in a class that is not transient.
+      val names=f.failing(StoreFault(if(reservationFailure) StoreOperation.ReserveAnnotation else StoreOperation.RejectAnnotation,StorageFailureClass.Fault,FaultEffect.Lost,1))
       val model=new ScriptedAnnotator {
         def annotate(owner: String,window: ProblemPassages.Window,previous: Option[ProblemPassages.Carry]): IO[ProblemPassages.Decision] = IO {
           calls+=1
@@ -376,7 +371,9 @@ abstract class ContextWorkerRecoveryContract(adapter: StoreAdapter) extends muni
         def query(owner: String,text: String): IO[List[Double]] = IO.raiseError(new AssertionError("unexpected query"))
         def documents(owner: String,text: List[String]): IO[List[List[Double]]] = IO.pure(text.map(_ => List(1.0,0.0,0.0)))
       }
-      assert(worker(uncertain,f.config,model,embedding).once.unsafeRunSync()); assert(interrupted)
+      assert(worker(f.opened(),f.config,model,embedding,ModelFixtures.failureBackoff,log.logger).once.unsafeRunSync())
+      val interrupted=log.lines.filter(_.startsWith("job failed")); assertEquals(interrupted.size,1)
+      assert(interrupted.head.matches(s"job failed jobId=${receipt.jobId} code=worker-fault ${names.pattern} origin=\\S+ reason=unknown httpStatus=unavailable"),interrupted.head)
       assertEquals(calls,if(reservationFailure) 0 else 1,"uncertain commit must not enter a local provider retry")
       assertEquals(f.evidence(receipt.jobId),WorkerEvidence(1,1,if(reservationFailure) 0 else 1))
       assertEquals(archive.session("a",receipt.sessionId).indexedRevision,None)
@@ -385,6 +382,26 @@ abstract class ContextWorkerRecoveryContract(adapter: StoreAdapter) extends muni
       assertEquals(f.evidence(receipt.jobId),WorkerEvidence(2,2,if(reservationFailure) 0 else 1))
     }}
   }
+  test("a storage failure in an attempt that is not transient, a lock wait that ran out, is recorded as any failure: the attempt stays charged and the next claim completes") { withFixture { f =>
+    val archive=f.opened(); val receipt=archive.ingest("a",request(List("user"->"synthetic task"))); var calls=0; val log=new WorkerLog
+    val names=f.failing(StoreFault(StoreOperation.ReserveAnnotation,StorageFailureClass.LockTimeout,FaultEffect.Refused,1))
+    val model=new ScriptedAnnotator {
+      def annotate(owner: String,window: ProblemPassages.Window,previous: Option[ProblemPassages.Carry]): IO[ProblemPassages.Decision] = IO { calls+=1; one(window,previous) }
+    }
+    val embedding=new Embedder {
+      def query(owner: String,text: String): IO[List[Double]] = IO.raiseError(new AssertionError("unexpected query"))
+      def documents(owner: String,text: List[String]): IO[List[List[Double]]] = IO.pure(text.map(_ => List(1.0,0.0,0.0)))
+    }
+    assert(worker(f.opened(),f.config,model,embedding,ModelFixtures.failureBackoff,log.logger).once.unsafeRunSync())
+    assertEquals(calls,0,"no call without its authorization")
+    assertEquals(f.evidence(receipt.jobId),WorkerEvidence(1,0,0),"the refused reservation left nothing")
+    assertEquals(f.failureStage(receipt.jobId),Some(IndexingStage.Annotation)); assertEquals(archive.session("a",receipt.sessionId).indexedRevision,None)
+    val failed=log.lines.filter(_.startsWith("job failed")); assertEquals(failed.size,1)
+    assert(failed.head.matches(s"job failed jobId=${receipt.jobId} code=worker-fault ${names.pattern} origin=\\S+ reason=unknown httpStatus=unavailable"),failed.head)
+    assert(worker(f,model,embedding).once.unsafeRunSync())
+    assertEquals(archive.session("a",receipt.sessionId).indexedRevision,Some(1)); assertEquals(calls,1)
+    assertEquals(f.evidence(receipt.jobId),WorkerEvidence(2,1,0))
+  }}
   test("BG/GoodCommunication specified: Historian role and normalized summary reach the unchanged annotation and embedding pipeline") { withFixture { f =>
     val archive=f.opened(); val original=HistorianFixtures.snapshot(); val receipt=archive.ingest("a",original)
     var annotations=0; val embedded=ListBuffer.empty[String]

@@ -85,7 +85,7 @@ final class IndexProfilesTest extends munit.FunSuite {
           db.initialize(); val added=check
           assert(added.nonEmpty); assertEquals(db.transaction(x => Sql.one(x,"SELECT count(*) FROM ch_schema_migrations WHERE version=22")(_.getInt(1))),Some(1))
           db.transaction(x => Sql.exec(x,"INSERT INTO ch_sources(id,owner,source_key) VALUES(?,'a','old-format-source')",source))
-          assertEquals(intercept[java.sql.SQLException](db.transaction(x => Sql.exec(x,insert,generation,source))).getSQLState,"23514")
+          assertEquals(intercept[StorageFailure](db.transaction(x => Sql.exec(x,insert,generation,source))).state,Some("23514"))
           db.initialize(); assertEquals(check,added,"added once, not re-created at every start")
           // A database from before migration 022 that still holds a generation that is not retired, in an old format or without one.
           db.transaction { x => Sql.exec(x,"ALTER TABLE ch_generations DROP CONSTRAINT ch_generations_current_format_check"); Sql.exec(x,insert,generation,source) }

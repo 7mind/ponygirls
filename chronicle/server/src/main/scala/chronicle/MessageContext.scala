@@ -1,7 +1,7 @@
 package chronicle
 
 import chronicle.api.*
-import java.sql.{Connection,SQLException}
+import java.sql.Connection
 import java.util.UUID
 import ponygirls.runtime.ServerTimeout
 
@@ -108,7 +108,7 @@ private[chronicle] final class PostgresContextReader(db: Database,archive: Postg
       val next=if(last.end<finalBytes || last.messagePosition<located._2-1) Some(Span(last.messageId,last.end,last.end)) else None
       MessageContextPolicy.result(MessageContextResult(id,view,PassageSourceSpan(anchor.messageId,center.position,anchor.start,anchor.end),excerpts,previous,next))
     } catch {
-      case error: SQLException if error.getSQLState=="57014" => throw DomainError("deadline","context statement deadline exceeded")
+      case error if PostgresFailures.statementCancelled(error) => throw DomainError("deadline","context statement deadline exceeded")
     }
   }
 }

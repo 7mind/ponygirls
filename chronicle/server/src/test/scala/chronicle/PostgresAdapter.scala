@@ -26,6 +26,7 @@ object PostgresAdapter extends StoreAdapter {
     * with the tokens; a case that needs one starts the database again. Reached through [[database]] only, which has
     * refused every database but the runner's by then. */
   private def empty(db: Database,config: Config): Unit = db.transaction { c =>
+    PostgresFaults.drop(c)
     Sql.exec(c,"TRUNCATE ch_sources,ch_epochs,ch_uploads,ch_ingest_receipts,ch_reindex_requests,ch_groups,ch_sessions,ch_tokens,ch_mutations,ch_collector_progress CASCADE")
     Sql.exec(c,"DELETE FROM ponygirls_indexing_preferences WHERE service='chronicle'")
     Sql.exec(c,"UPDATE ch_owner_targets SET profile=?,epoch=0",config.profile); ()
@@ -40,7 +41,11 @@ object PostgresAdapter extends StoreAdapter {
   private[chronicle] def database(config: Config,runner: Option[String])(run: PostgresStore => Unit): Unit = {
     Check(runner.contains(config.jdbcUrl),"test",foreignDatabase)
     val catalog=IndexProfileCatalog.current(config); val db=new Database(config,catalog)
-    try { db.initialize(); empty(db,config); run(new PostgresStore(config,catalog,db)) } finally db.close()
+    try {
+      db.initialize(); empty(db,config)
+      val store=new PostgresStore(config,catalog,db)
+      try run(store) finally store.close()
+    } finally db.close()
   }
   def store(config: Config)(run: ContractStore => Unit): Unit = database(config)(run)
   def activity(seed: ActivityTestData.Seed)(run: ActivityIndex => Unit): Unit = ActivitySchema.seeded(seed)(run)
@@ -62,7 +67,21 @@ extension (archive: PostgresArchive) {
 final class PostgresStore(val config: Config,val catalog: IndexProfileCatalog,val db: Database) extends ContractStore {
   val postgres: PostgresArchive = new PostgresArchive(db,config)
   def archive: SessionArchive & PassageReader & MessageSearchReader & ContextReader = postgres
-  def opened(): SessionArchive = new PostgresArchive(db,config)
+  /** The pool of the Lost faults, once a case asked for one: archives opened afterwards work on it. */
+  private var lossy=Option.empty[(LossyConnections,Database)]
+  def opened(): SessionArchive = new PostgresArchive(lossy.fold(db)(_._2),config)
+  def failing(fault: StoreFault): FaultNames = synchronized {
+    db.transaction(PostgresFaults.drop); lossy.foreach(_._1.disarm())
+    fault.effect match {
+      case FaultEffect.Refused => db.transaction(PostgresFaults.refuse(_,fault))
+      case FaultEffect.Lost =>
+        val connections=lossy.getOrElse { val created=new LossyConnections; val value=(created,Database.withFactory(config,catalog,created)); lossy=Some(value); value }._1
+        connections.arm(fault)
+    }
+    FaultNames(classOf[ponygirls.runtime.JdbcFailure].getName,PostgresFaults.state(fault))
+  }
+  /** Ends the faults: the trigger of a refused one, the pool of a lost one. */
+  def close(): Unit = synchronized { try db.transaction(PostgresFaults.drop) finally lossy.foreach(_._2.close()) }
   val reindex: OwnerReindex = new PostgresOwnerReindex(db)
   val collectors: CollectorProgressStore = new PostgresCollectorProgressStore(db)
   /** Sharing is membership of one group: a group of its own for each pair. */
@@ -94,6 +113,70 @@ final class PostgresStore(val config: Config,val catalog: IndexProfileCatalog,va
   def evidence(job: UUID): WorkerEvidence = db.transaction { c =>
     val claims=Sql.one(c,"SELECT attempts FROM ch_jobs WHERE id=?",job)(_.getInt(1)).get
     Sql.one(c,"SELECT count(*),count(rejection_reason) FROM ch_annotation_attempts WHERE job_id=?",job)(r => WorkerEvidence(claims,r.getInt(1),r.getInt(2))).get
+  }
+}
+/** The faults PostgreSQL raises for a case (ContractStore.failing). A refused one is a row trigger on the table the
+  * operation writes that raises the SQLSTATE with which PostgreSQL ends a statement for the class, counted by a sequence
+  * (a sequence is not rolled back with the statement); a lost one is a connection that commits and then fails
+  * ([[LossyConnections]]). Either way the failure reaches the caller through the driver, the runtime and the boundary of
+  * the production adapters. */
+private object PostgresFaults {
+  /** The SQLSTATE of a refused statement of each class; of a lost reply the driver's state, if it gives one. The classes
+    * without one are the runtime's and the adapter's own (a closing runtime, a deadline's try, a job's leftover staging):
+    * no statement of these operations ends with them. */
+  def state(fault: StoreFault): Option[String] = (fault.effect,fault.failureClass) match {
+    case (_,StorageFailureClass.Unavailable) => Some("08006")
+    case (FaultEffect.Lost,StorageFailureClass.Fault) => None
+    case (FaultEffect.Refused,StorageFailureClass.Fault) => Some("XX000")
+    case (FaultEffect.Refused,StorageFailureClass.Overloaded) => Some("53300")
+    case (FaultEffect.Refused,StorageFailureClass.DeadlineExceeded) => Some("57014")
+    case (FaultEffect.Refused,StorageFailureClass.LockTimeout) => Some("55P03")
+    case _ => throw DomainError("test",s"PostgreSQL ends no statement of ${fault.operation} ${fault.effect} with ${fault.failureClass}")
+  }
+  /** The statement of each operation: its table, its event and the rows it writes. */
+  private def statement(operation: StoreOperation): (String,String,Option[String]) = operation match {
+    case StoreOperation.Claim => ("ch_jobs","UPDATE",Some("NEW.state='Running' AND NEW.fence<>OLD.fence"))
+    case StoreOperation.Fail => ("ch_jobs","UPDATE",Some("OLD.state='Running' AND NEW.state IN('Queued','Failed') AND NEW.error IS NOT NULL AND NEW.lease_until IS NULL AND NEW.fence=OLD.fence"))
+    case StoreOperation.ReserveAnnotation => ("ch_annotation_attempts","INSERT",None)
+    case StoreOperation.RejectAnnotation => ("ch_annotation_attempts","UPDATE",Some("OLD.rejection_reason IS NULL AND NEW.rejection_reason IS NOT NULL AND NEW.continued_kept_hash IS NULL"))
+  }
+  /** The text with which each operation's statement starts, for a connection that only sees SQL. */
+  def starts(operation: StoreOperation)(sql: String): Boolean = operation match {
+    case StoreOperation.Claim => sql.startsWith("UPDATE ch_jobs SET state='Running'")
+    case StoreOperation.Fail => sql.startsWith("UPDATE ch_jobs SET state=CASE WHEN attempts>=")
+    case StoreOperation.ReserveAnnotation => sql.startsWith("INSERT INTO ch_annotation_attempts(")
+    case StoreOperation.RejectAnnotation => sql.startsWith("UPDATE ch_annotation_attempts SET rejection_reason=?") && !sql.startsWith("UPDATE ch_annotation_attempts SET rejection_reason=?,")
+  }
+  def drop(c: java.sql.Connection): Unit = { Sql.exec(c,"DROP FUNCTION IF EXISTS ch_test_fault() CASCADE"); Sql.exec(c,"DROP SEQUENCE IF EXISTS ch_test_faults"); () }
+  def refuse(c: java.sql.Connection,fault: StoreFault): Unit = {
+    val (table,event,rows)=statement(fault.operation); val sqlState=state(fault).get
+    Check(sqlState.matches("[0-9A-Z]{5}") && fault.times>=0,"test","invalid fault")
+    Sql.exec(c,"CREATE SEQUENCE ch_test_faults")
+    Sql.exec(c,s"CREATE FUNCTION ch_test_fault() RETURNS trigger LANGUAGE plpgsql AS $$$$ BEGIN IF nextval('ch_test_faults')<=${fault.times} THEN RAISE EXCEPTION 'synthetic storage fault' USING ERRCODE='$sqlState'; END IF; RETURN NEW; END $$$$")
+    Sql.exec(c,s"CREATE TRIGGER ch_test_fault BEFORE $event ON $table FOR EACH ROW ${rows.fold("")(condition => s"WHEN ($condition) ")}EXECUTE FUNCTION ch_test_fault()"); ()
+  }
+}
+/** A pool's logins for the Lost faults: a transaction that prepared the armed operation's statement commits, and then its
+  * COMMIT fails as if the reply were lost (with the SQLSTATE of the fault's class, if the driver gives one for it). */
+private final class LossyConnections extends ponygirls.runtime.JdbcConnectionFactory {
+  @volatile private var armed=Option.empty[StoreFault]
+  private val left=new java.util.concurrent.atomic.AtomicInteger(0)
+  def arm(fault: StoreFault): Unit = { PostgresFaults.state(fault); left.set(fault.times); armed=Some(fault) }
+  def disarm(): Unit = armed=None
+  def open(url: String,properties: java.util.Properties): java.sql.Connection = {
+    val c=java.sql.DriverManager.getConnection(url,properties); val wrote=new java.util.concurrent.atomic.AtomicBoolean(false)
+    java.lang.reflect.Proxy.newProxyInstance(getClass.getClassLoader,Array[Class[?]](classOf[java.sql.Connection]),new java.lang.reflect.InvocationHandler {
+      def invoke(self: AnyRef,method: java.lang.reflect.Method,raw: Array[AnyRef]): AnyRef = {
+        val args=Option(raw).getOrElse(Array.empty[AnyRef])
+        if(method.getName=="prepareStatement") args.headOption.foreach { case sql: String => if(armed.exists(fault => PostgresFaults.starts(fault.operation)(sql))) wrote.set(true); case _ => () }
+        val result=try method.invoke(c,args*) catch { case e: java.lang.reflect.InvocationTargetException => throw e.getCause }
+        if(args.isEmpty && (method.getName=="commit" || method.getName=="rollback")) {
+          val lost=wrote.getAndSet(false) && method.getName=="commit" && armed.exists(_ => left.getAndUpdate(count => math.max(0,count-1))>0)
+          if(lost) throw PostgresFaults.state(armed.get).fold(new java.sql.SQLException("the reply to the commit was lost"))(state => new java.sql.SQLException("the reply to the commit was lost",state))
+        }
+        result
+      }
+    }).asInstanceOf[java.sql.Connection]
   }
 }
 /** A schema of its own in the owned database with the tables Activity reads, created by this DDL and not by the migrations,

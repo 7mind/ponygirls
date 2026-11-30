@@ -223,7 +223,7 @@ final class GenerationLineageTest extends munit.FunSuite {
       Sql.exec(c,"ALTER TABLE ch_generations DROP CONSTRAINT IF EXISTS ch_generations_passage_format_check")
       Sql.exec(c,"ALTER TABLE ch_generations ADD CONSTRAINT ch_generations_passage_format_check CHECK(passage_format IN ('LegacyAnnotations','ContiguousProblems','ContextAwareProblems'))")
     }
-    assertEquals(intercept[ponygirls.runtime.JdbcFailure](previousRelease()).sqlState,Some("23514"))
+    assertEquals(intercept[StorageFailure](previousRelease()).state,Some("23514"))
     val name=f.config.jdbcUrl.drop(f.config.jdbcUrl.lastIndexOf('/')+1)
     def down(variables: (String,String)*): (Int,List[String]) = {
       val psql=java.nio.file.Path.of(sys.env.getOrElse("POSTGRES_HOME",throw DomainError("test","POSTGRES_HOME required (nix develop .#chronicle)")),"bin","psql").toString

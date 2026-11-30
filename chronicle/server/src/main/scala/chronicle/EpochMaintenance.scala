@@ -19,7 +19,10 @@ final class EpochMaintenance private (db: Database,logger: logstage.IzLogger,val
   import EpochMaintenance.rowsPerStatement
   private def pass: IO[Unit] = prune *> deletePurged *> sweepUploads *> mergeFragmentIndex *> sweepStaged *> retireGenerations
   /** A pass whose failure is logged: it ends only that pass. */
-  private def attempt: IO[Unit] = pass.handleErrorWith(error => IO(logger.warn(s"epoch maintenance pass failed, next pass in $interval: $error")))
+  private def attempt: IO[Unit] = pass.handleErrorWith { failure =>
+    val error=StorageFailure.reported(failure)
+    IO(logger.warn(s"epoch maintenance pass failed, next pass in $interval: $error"))
+  }
   private def transaction[A](f: java.sql.Connection => A): IO[A] = IO.blocking(db.transaction(f))
   private def repeatWhile(step: IO[Boolean]): IO[Unit] = step.flatMap(more => if(more) repeatWhile(step) else IO.unit)
 
