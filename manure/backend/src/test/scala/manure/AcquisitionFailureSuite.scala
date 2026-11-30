@@ -41,7 +41,7 @@ final class AcquisitionFailureSuite extends FunSuite:
         _ <- f.artifacts.putChunk(f.identity,a.artifact.id,"file",0,bytes,SecretCodec.sha256(bytes))
         _ <- f.artifacts.finish(f.identity,a.artifact.id)
         gate <- Semaphore[IO](1L)
-        service = new Artifacts(new PostgresMetadata(transactions,f.lease,f.projection.get),payloads,f.config.limits,f.clock,f.auth,f.lease,gate,NoFaults)
+        service = new Artifacts(new PostgresMetadata(transactions,f.lease,f.postgres.get),payloads,f.config.limits,f.clock,f.auth,f.lease,gate,NoFaults)
         _ <- IO(armed.set(true))
         result <- service.openContent(a.artifact.id,"file",None,None,None).use(_ => IO.unit).attempt
         _ <- IO {

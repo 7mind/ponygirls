@@ -20,9 +20,21 @@ final class TestFaults extends Faults:
     if armed(window) then
       armed -= window
       throw DomainError("unavailable")
+/** The storage ports of the service as one configuration builds them over a fixture's data. */
+final case class Stores(metadata: Metadata,search: SearchStore)
+/** A fixture's data on one backend, PostgreSQL or memory. */
+trait StoreBackend:
+  /** The stores of the service configured by `config`, as a start of the service with that configuration builds them. */
+  def stores(config: Config): Stores
+  /** What start-up does to the store before the service uses it under `config`: on PostgreSQL the bootstrap of the
+    * index, which registers a configured embedding profile; nothing in memory. */
+  def bootstrap(config: Config): IO[Unit]
+/** `metadata` and `search` are the stores of `config`; `database` and `postgres` are their PostgreSQL side and exist on
+  * that backend only, for the suites and assertions that are about PostgreSQL itself. */
 final case class BackendFixture(config: Config,rootPath: Path,root: ConfinedDirectory,lease: RootLease,
   auth: Auth,identity: Identity,other: Identity,clock: TestClock,faults: TestFaults,metadata: Metadata,
-  artifacts: Artifacts,payloads: Payloads,token: String,database: Option[JdbcTransactions],projection: Option[SearchProjection])
+  artifacts: Artifacts,payloads: Payloads,token: String,database: Option[JdbcTransactions],postgres: Option[PostgresSearch],
+  search: SearchStore,backend: StoreBackend)
 
 object BackendFixture:
   val source: Path = Path.of(sys.env.getOrElse("MANURE_SOURCE_ROOT",throw new IllegalArgumentException("MANURE_SOURCE_ROOT required")))
@@ -102,13 +114,14 @@ object BackendFixture:
     lease <- Resource.make(IO.blocking(root.lease()))(l => IO.blocking(l.close()))
     db <- if postgres then JdbcDatabase.resource(cfg.database).map(Some(_)) else Resource.pure[IO,Option[JdbcDatabase]](None)
     transactions = db.map { d => new JdbcTransactions { def transaction[A](f: java.sql.Connection => A): IO[A] = d.transaction(c => lease.run(f(c))) } }
-    engine = SearchProjection.retrieval(cfg)
-    projection = new SearchProjection(cfg,engine)
-    _ <- Resource.eval(transactions.traverse_(_.transaction { c =>
+    index = transactions.map(_ => postgresSearch(cfg))
+    _ <- Resource.eval((transactions,index).tupled.traverse_ { (t,search) => t.transaction { c =>
       val sql = Files.readString(source.resolve("manure/migration/schema.sql"))
-      Using.resource(c.createStatement())(_.execute(sql)); CatalogueProjection.initialize(c); projection.initialize(c)
-    }))
-    repo: Metadata = transactions.map(t => new PostgresMetadata(t,lease,projection)).getOrElse(new MemoryMetadata(lease))
+      Using.resource(c.createStatement())(_.execute(sql)); CatalogueProjection.initialize(c); search.initialize(c)
+    }})
+    backend = transactions.fold[StoreBackend](new MemoryBackend(lease))(new PostgresBackend(_,lease))
+    stores = backend.stores(cfg)
+    repo = stores.metadata
     gate <- Resource.eval(Semaphore[IO](1L))
     auth = new Auth(cfg.users)
     clock = new TestClock(1700000000.125)
@@ -116,4 +129,16 @@ object BackendFixture:
     payloads = new FilesystemPayloads(root,cfg.limits)
     service = new Artifacts(repo,payloads,cfg.limits,clock,auth,lease,gate,faults)
     _ <- Resource.eval(new Accounts(repo,auth).initialize() *> service.initialize())
-  yield BackendFixture(cfg,cfg.dataDir,root,lease,auth,auth.authenticate(token).get,auth.authenticate(otherToken).get,clock,faults,repo,service,payloads,token,transactions,if postgres then Some(projection) else None)
+  yield BackendFixture(cfg,cfg.dataDir,root,lease,auth,auth.authenticate(token).get,auth.authenticate(otherToken).get,clock,faults,repo,service,payloads,token,transactions,index,stores.search,backend)
+  private def postgresSearch(config: Config): PostgresSearch = new PostgresSearch(PostgresSearch.retrieval(config),new SearchProjection(config))
+  private final class PostgresBackend(transactions: JdbcTransactions,lease: RootLease) extends StoreBackend:
+    def stores(config: Config): Stores =
+      val search = postgresSearch(config)
+      Stores(new PostgresMetadata(transactions,lease,search),new PostgresSearchStore(transactions,lease,search))
+    def bootstrap(config: Config): IO[Unit] = transactions.transaction(c => postgresSearch(config).initialize(c))
+  private final class MemoryBackend(lease: RootLease) extends StoreBackend:
+    private val store = new MemoryStore
+    def stores(config: Config): Stores =
+      val metadata = new MemoryMetadata(store,lease,config)
+      Stores(metadata,metadata.search)
+    def bootstrap(config: Config): IO[Unit] = IO.unit

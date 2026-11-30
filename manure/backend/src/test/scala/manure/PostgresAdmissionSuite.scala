@@ -123,7 +123,7 @@ final class PostgresAdmissionSuite extends FunSuite:
             // claim, bypassing ONLY the Java monitor. Its SQL lock wait is real;
             // the sweep itself is deliberately queued on the process gate.
             Jdbc.exec(reader,"SELECT pg_advisory_xact_lock(714159263)")
-            val actual=new PostgresTxn(reader,f.projection.get).artifact(a.artifact.id).get
+            val actual=new PostgresTxn(reader,f.postgres.get).artifact(a.artifact.id).get
             reader.commit();actual
           },page,receiptWindow).use { raw => for
             _ <- {
@@ -172,7 +172,7 @@ final class PostgresAdmissionSuite extends FunSuite:
             assertEquals(open,0L) // Paused page callback committed, publish SQL ended.
             observer.setAutoCommit(false)
             assert(Jdbc.rows(observer,"SELECT pg_try_advisory_xact_lock(714159263)")(_.getBoolean(1)).head)
-            assertEquals(new PostgresTxn(observer,f.projection.get).artifact(a.artifact.id).get.state,UploadState.Publishing)
+            assertEquals(new PostgresTxn(observer,f.postgres.get).artifact(a.artifact.id).get.state,UploadState.Publishing)
             observer.commit();observer.setAutoCommit(true)
           }
           _ <- IO.blocking(page.release())

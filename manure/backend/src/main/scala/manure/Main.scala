@@ -145,29 +145,14 @@ object Main extends IOApp:
           if observation.binding.isEmpty then Jdbc.exec(c,"INSERT INTO manure.root_owner(singleton,identity) VALUES(true,?) ON CONFLICT DO NOTHING",bytes)
           Require(Jdbc.rows(c,"SELECT identity FROM manure.root_owner WHERE singleton")(_.getBytes(1)).headOption.exists(java.util.Arrays.equals(_,bytes)), "migration-required")
         }
-      services.projection.initialize(c)
+      services.postgres.initialize(c)
       ponygirls.auth.AccountSql.initialize(c)
       ponygirls.auth.ImperativeAccountSql.initialize(c)
     })
     _ <- Resource.eval(stage("auth",if recover then services.accounts.initialize() else IO.unit))
     _ <- Resource.eval(stage("reconcile",if recover then services.artifacts.initialize() else IO.unit))
-    _ <- Resource.eval(stage("projection",if recover then backfill(services) else IO.unit))
+    _ <- Resource.eval(stage("projection",if recover then services.searchStore.reproject() else IO.unit))
   yield services
-  private def backfill(services: RuntimeServices): IO[Unit] =
-    def loop(after: Option[String]): IO[Unit] = services.database.transaction { c =>
-      val tx = new PostgresTxn(c,services.projection)
-      val batch = tx.artifacts(after,1000)
-      batch.foreach { a =>
-        CatalogueProjection.backfill(c,a)
-        ArtifactMetadataProjection.backfill(c,a)
-        services.projection.backfill(c,a)
-      }
-      batch.lastOption.map(_.id).filter(_ => batch.size == 1000)
-    }.flatMap {
-      case Some(next) => loop(Some(next))
-      case None => IO.unit
-    }
-    loop(None)
   /** A configured asset directory that does not exist would answer every request that needs it with a JSON not-found, so `serve`
     * refuses to start. `check-config` stays free of filesystem access and does not look. */
   private def requireAssetDirectories(config: Config): IO[Unit] = IO.blocking {
