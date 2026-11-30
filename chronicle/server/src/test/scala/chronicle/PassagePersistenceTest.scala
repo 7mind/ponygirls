@@ -6,7 +6,9 @@ import java.nio.charset.StandardCharsets.UTF_8
 
 abstract class PassagePersistenceContract(adapter: StoreAdapter) extends munit.FunSuite {
   import ProblemPublicationFixtures.*
-  def withFixture(f: ContractStore => Unit): Unit = adapter.store(Fixtures.config())(f)
+  /** Every case starts after a confirmed rebuild of owner a, made while a's archive is empty: a's claims then carry a target
+    * epoch other than the default 0 and a rebuild request without members exists, also in the cases that rebuild nothing. */
+  def withFixture(f: ContractStore => Unit): Unit = adapter.store(Fixtures.config()) { store => store.rebuild("a"); f(store) }
   private def claim(f: ContractStore,owner: String): Claim = f.archive.claim(f.catalog.knownProfiles,ClaimScope.Owner(owner),300).get
   private def publish(f: ContractStore,request: IngestRequest): (IngestReceipt,Claim,ProblemsPublication,ContentView) = {
     val receipt=f.archive.ingest("a",request); val current=claim(f,"a"); val publication=topics(current)
