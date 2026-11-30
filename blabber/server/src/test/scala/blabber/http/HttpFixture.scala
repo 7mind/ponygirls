@@ -2,8 +2,8 @@ package blabber.http
 
 import baboon.runtime.shared.BaboonJsonCodec
 import blabber.api
-import blabber.auth.{AccountLayer, AuthConfig, BlabberAuth, TransactionStanding}
-import blabber.domain.{Caller, Limits, LiveLimits}
+import blabber.auth.{AccountLayer, AuthConfig, BlabberAuth}
+import blabber.domain.{Caller, CallerStanding, Limits, LiveLimits}
 import blabber.storage.{ChatStore, MemoryChatStore}
 import blabber.support.{Credentials, Fixtures, World}
 import cats.effect.{IO, Ref, Resource}
@@ -99,29 +99,29 @@ final case class Reply(status: Int, body: String, headers: Headers) {
   * id (`session-<uuid>`). */
 final case class Session(cookie: String, actor: String, credentialId: String)
 
-/** Where the account layer keeps its rows: the shared module's in-memory store, or the shared tables of a database; and
-  * how a caller is read inside a chat transaction (`standing`). */
-final case class AccountBackend(storage: AccountStorage, installation: DeclaredInstallation[BlabberAuth],
-  standing: (DeclarativeAccountService[BlabberAuth], () => BlabberAuth) => TransactionStanding)
+/** Where the account layer keeps its rows: the shared module's in-memory store, or the shared tables of a database. How
+  * a caller is read inside a chat transaction is the chat store's: a test builds its store from the account layer, as
+  * `Main` does ([[Routes.create]]). */
+final case class AccountBackend(storage: AccountStorage, installation: DeclaredInstallation[BlabberAuth])
 object AccountBackend {
-  /** The in-memory chat store has no connection: its transactions run one at a time, and the caller is read through the
-    * shared service's own `standing`, run to its end inside the chat transaction (tests only). */
-  def memory(clock: Clock): AccountBackend = AccountBackend(new MemoryAccountStorage(clock), DeclaredInstallation.Reconciled, (service, _) => new MemoryStanding(service))
+  def memory(clock: Clock): AccountBackend = AccountBackend(new MemoryAccountStorage(clock), DeclaredInstallation.Reconciled)
 }
 
-/** [[TransactionStanding]] for the in-memory stores: the shared service's `standing`, run inside the chat transaction. */
-final class MemoryStanding(service: DeclarativeAccountService[BlabberAuth]) extends TransactionStanding {
-  def standing(connection: Option[java.sql.Connection], captured: ponygirls.auth.Captured): Option[ponygirls.auth.Identified] = {
+/** [[CallerStanding]] for the in-memory chat store over the shared module's in-memory account store: its transactions
+  * run one at a time, and the caller is read through the shared service's own `standing`, run to its end inside the
+  * chat transaction (tests only). */
+final class MemoryStanding(service: DeclarativeAccountService[BlabberAuth]) extends CallerStanding {
+  def of(captured: ponygirls.auth.Captured): Option[ponygirls.auth.Identified] = {
     import cats.effect.unsafe.implicits.global
     service.standing(captured).unsafeRunSync()
   }
 }
 
 /** The real routes over a service on a store, with the real account layer as `Main` wires it (on the account backend
-  * given), the log lines they wrote, the live hub, and the published configuration a test reloads. `told`: whether the
-  * account layer tells the hub of ended credentials and changed accounts (as in production); without it a socket learns
-  * of them only by its own checks. `app` serves through a WebSocket builder of its own; a listener passes its own to
-  * [[Http.app]]. */
+  * given, the chat store built from that layer), the log lines they wrote, the live hub, and the published
+  * configuration a test reloads. `told`: whether the account layer tells the hub of ended credentials and changed
+  * accounts (as in production); without it a socket learns of them only by its own checks. `app` serves through a
+  * WebSocket builder of its own; a listener passes its own to [[Http.app]]. */
 final class Routes(val world: World, val http: Http, val hub: LiveHub, val accounts: AccountLayer, val clock: TestClock, val lines: Ref[IO, Vector[String]],
   val connections: Connections, val readsFail: Ref[IO, Boolean], sessions: Ref[IO, Map[String, Session]], ws: WebSocketBuilder2[IO]) {
   val app: HttpApp[IO] = http.app(ws)
@@ -205,16 +205,24 @@ object Routes {
   /** The interval a test of the live socket injects; the production heartbeat is asserted on its own. */
   val Heartbeat: FiniteDuration = 7.seconds
 
-  def create(limits: Limits, store: ChatStore, live: LiveLimits, backend: TestClock => AccountBackend, told: Boolean): Resource[IO, Routes] =
+  /** The in-memory chat store whose transactions judge a caller by `accounts`, over its in-memory account store. */
+  def memory(accounts: AccountLayer): MemoryChatStore = new MemoryChatStore(_ => true, new MemoryStanding(accounts.service))
+
+  /** `store`: the chat store over the account layer of the routes, whose transactions judge the callers that layer
+    * admits (the in-memory store: [[memory]]; PostgreSQL: the layer's `sqlStanding`, as `Main` passes it). */
+  def create(limits: Limits, store: AccountLayer => ChatStore, live: LiveLimits, backend: TestClock => AccountBackend, told: Boolean): Resource[IO, Routes] =
     create(limits, store, live, backend, told, blabber.support.SearchSetup.lexical)
   /** `search`: how the world searches (an embedding client for the modes that need one). */
-  def create(limits: Limits, store: ChatStore, live: LiveLimits, backend: TestClock => AccountBackend, told: Boolean,
+  def create(limits: Limits, store: AccountLayer => ChatStore, live: LiveLimits, backend: TestClock => AccountBackend, told: Boolean,
     search: blabber.support.SearchSetup): Resource[IO, Routes] = create(limits, store, live, backend, told, search, None)
   /** `webRoot`: the directory of the page's files, or none. */
-  def create(limits: Limits, store: ChatStore, live: LiveLimits, backend: TestClock => AccountBackend, told: Boolean,
-    search: blabber.support.SearchSetup, webRoot: Option[java.nio.file.Path]): Resource[IO, Routes] = for {
+  def create(limits: Limits, store: AccountLayer => ChatStore, live: LiveLimits, backend: TestClock => AccountBackend, told: Boolean,
+    search: blabber.support.SearchSetup, webRoot: Option[java.nio.file.Path]): Resource[IO, Routes] =
+    over(limits, store, live, backend, told, search, webRoot).map(_._1)
+  /** The routes with the store they were built over, for a test that holds it (a store with barriers). */
+  def over[S <: ChatStore](limits: Limits, store: AccountLayer => S, live: LiveLimits, backend: TestClock => AccountBackend, told: Boolean,
+    search: blabber.support.SearchSetup, webRoot: Option[java.nio.file.Path]): Resource[IO, (Routes, S)] = for {
     pages <- Resource.eval(WebRoot.load(webRoot))
-    world <- Resource.eval(World.create(store, store, limits, blabber.application.PostLimiter.Capacity, othersDirectAllowed = true, search))
     lines <- Resource.eval(Ref.of[IO, Vector[String]](Vector.empty))
     connections <- Resource.eval(Connections.create)
     readsFail <- Resource.eval(Ref.of[IO, Boolean](false))
@@ -224,9 +232,12 @@ object Routes {
     accounts <- ImperativeRuntime.resource(clock, PasswordHasher.Pbkdf2).evalMap { runtime =>
       val chosen = backend(clock)
       AccountLayer.create(chosen.storage, chosen.installation, Accounts.auth, runtime, IndexingPolicy.defaults,
-        Http.json, Http.labelled, Http.BodyReadTimeout, chosen.standing, log)
+        Http.json, Http.labelled, Http.BodyReadTimeout, log)
     }
+    // As `Main`: the account layer, then the chat store built from it, then the installation.
+    built = store(accounts)
     _ <- Resource.eval(accounts.install(Accounts.auth))
+    world <- Resource.eval(World.create(built, built, limits, blabber.application.PostLimiter.Capacity, othersDirectAllowed = true, search))
     // The service's reads; while `readsFail` is set, what an account may read cannot be read.
     reads = new blabber.application.LiveReads {
       def members(rooms: Set[String]): IO[Map[String, Set[String]]] = world.service.members(rooms)
@@ -236,9 +247,9 @@ object Routes {
     hub <- LiveHub.resource(reads, world.service, world.commits, live, LiveTiming(Heartbeat), world.time, log)
     _ <- Resource.eval(IO.whenA(told)(accounts.attach(hub)))
     ws <- Resource.eval(WebSocketBuilder2[IO])
-  } yield new Routes(world, new Http(accounts.callers, accounts.origins, accounts.accounts, world.service, world.search, hub, connections,
-    new WebRoot(pages, accounts.origins), Http.maxRequestBytes(limits), log), hub, accounts, clock, lines, connections, readsFail, sessions, ws)
-  def create(limits: Limits, store: ChatStore, live: LiveLimits): Resource[IO, Routes] = create(limits, store, live, AccountBackend.memory, told = true)
-  def create(limits: Limits, store: ChatStore): Resource[IO, Routes] = create(limits, store, Fixtures.live)
-  def create(limits: Limits): Resource[IO, Routes] = Resource.eval(IO(new MemoryChatStore(_ => true))).flatMap(create(limits, _))
+  } yield (new Routes(world, new Http(accounts.callers, accounts.origins, accounts.accounts, world.service, world.search, hub, connections,
+    new WebRoot(pages, accounts.origins), Http.maxRequestBytes(limits), log), hub, accounts, clock, lines, connections, readsFail, sessions, ws), built)
+  def create(limits: Limits, store: AccountLayer => ChatStore, live: LiveLimits): Resource[IO, Routes] = create(limits, store, live, AccountBackend.memory, told = true)
+  def create(limits: Limits, store: AccountLayer => ChatStore): Resource[IO, Routes] = create(limits, store, Fixtures.live)
+  def create(limits: Limits): Resource[IO, Routes] = create(limits, memory)
 }

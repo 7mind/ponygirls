@@ -1,10 +1,10 @@
 package blabber.http
 
 import blabber.api
-import blabber.auth.{ChatIdentityHistory, DeclaredIds, SqlStanding}
+import blabber.auth.{ChatIdentityHistory, DeclaredIds}
 import blabber.domain.{Caller, LiveLimits}
-import blabber.storage.{ChatStore, MemoryChatStore}
-import blabber.support.{ChatSuite, Fixtures, HookedStore, PostgresAdapter, RawFrame, RawWebSocket}
+import blabber.storage.ChatStore
+import blabber.support.{ChatSuite, Fixtures, HookedStore, PostgresAdapter, RawFrame, RawWebSocket, SearchSetup}
 import com.comcast.ip4s.{Host, Port}
 import fs2.io.net.Network
 import org.http4s.ember.server.EmberServerBuilder
@@ -33,9 +33,9 @@ trait AccountsWorld {
 }
 object MemoryAccountsWorld extends AccountsWorld {
   val label = "memory"
-  def fixture(live: LiveLimits, told: Boolean): Resource[IO, AccountsFixture] = {
-    val hooks = new HookedStore(new MemoryChatStore(_ => true))
-    Routes.create(Fixtures.limits, hooks, live, AccountBackend.memory, told).evalMap { routes =>
+  def fixture(live: LiveLimits, told: Boolean): Resource[IO, AccountsFixture] =
+    Routes.over(Fixtures.limits, accounts => new HookedStore(Routes.memory(accounts)), live, AccountBackend.memory, told, SearchSetup.lexical, None)
+      .evalMap { (routes, hooks) =>
       // The in-memory account store shows its rows through the account plane only: Alice's and Root's tokens (revoked
       // ones included) and Alice's indexing preference, read by sessions of their own.
       (routes.signIn("alice"), routes.signIn("root")).tupled.map { (alice, root) =>
@@ -44,7 +44,6 @@ object MemoryAccountsWorld extends AccountsWorld {
         new AccountsFixture(routes, hooks, (read(alice), read(root)).mapN(_ + _))
       }
     }
-  }
 }
 object PostgresAccountsWorld extends AccountsWorld {
   val label = "postgres"
@@ -58,9 +57,9 @@ object PostgresAccountsWorld extends AccountsWorld {
   }
   def fixture(live: LiveLimits, told: Boolean): Resource[IO, AccountsFixture] = PostgresAdapter.database(PostgresAdapter.config).flatMap { database =>
     val storage = new SharedAccountStorage(ConnectionTransactions.jdbc(database), (c, fingerprints) => new ChatIdentityHistory(c, fingerprints))
-    val hooks = new HookedStore(PostgresAdapter.chatStore(database))
-    Routes.create(Fixtures.limits, hooks, live, _ => AccountBackend(storage, new DeclaredIds(_ => IO.unit).installation(storage), (_, current) => new SqlStanding(current)),
-      told).map(routes => new AccountsFixture(routes, hooks, rows(database)))
+    Routes.over(Fixtures.limits, accounts => new HookedStore(PostgresAdapter.chatStore(database, accounts.sqlStanding)), live,
+      _ => AccountBackend(storage, new DeclaredIds(_ => IO.unit).installation(storage)), told, SearchSetup.lexical, None)
+      .map((routes, hooks) => new AccountsFixture(routes, hooks, rows(database)))
   }
 }
 

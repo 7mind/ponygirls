@@ -45,7 +45,7 @@ final class PostgresIndexingPreferenceSuite extends ChatSuite {
     PostgresAdapter.database(PostgresAdapter.config).evalTap(SearchIndex.initialize(_, index)).use { database =>
       IO.realTimeInstant.map(_.truncatedTo(ChronoUnit.MILLIS)).flatMap { at =>
         val embedding = new ScriptedEmbedding
-        val store = new HookedStore(new PostgresChatStore(database, index))
+        val store = new HookedStore(new PostgresChatStore(database, index, NoAccounts))
         World.create(store, store, limits, PostLimiter.Capacity, othersDirectAllowed = true,
           SearchSetup(Some(documents.fold(embedding.client)(_.queries)), CandidatePolicy.candidatesPerLeg, Projection), at).flatMap { world =>
           val events = new ConcurrentLinkedQueue[IndexingEvent]

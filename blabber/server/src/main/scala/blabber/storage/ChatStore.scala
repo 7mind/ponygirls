@@ -6,7 +6,8 @@ import java.time.Instant
 import ponygirls.retrieval.{RetrievalHit, RetrievalPage, RetrievalQuery, SourceProjection}
 
 /** The durable state of the service. One `transaction` is atomic and isolated from the effects of unfinished ones;
-  * `work` is synchronous, runs once, and its failure leaves the state unchanged. */
+  * `work` is synchronous, runs once, and its failure leaves the state unchanged. A time given in whole milliseconds is
+  * stored and read back as given. */
 trait ChatStore {
   def transaction[A](work: ChatTransaction => A): IO[A]
 }
@@ -119,9 +120,13 @@ object SearchSource {
   * sequence other than the room head plus one, a second message of one sender and request id, a message whose columns
   * do not match its kind) by throwing. */
 trait ChatTransaction {
-  /** The transaction's connection, through which the account system's tables are read in this transaction (the caller's
-    * check, [[blabber.domain.CallerCheck]]); none for a store without one (the in-memory store). */
-  def connection: Option[java.sql.Connection]
+  /** The account system in this transaction, through which a caller is read again ([[blabber.domain.Caller.current]]):
+    * a caller's standing is judged in the state of the store that this transaction reads and writes, as that state is
+    * when the judgement is asked. It therefore follows every wait the transaction has made until then ([[lockRoom]],
+    * [[lockOrCreateRoom]], [[lockParticipants]]), includes what committed during those waits, and includes nothing of
+    * an unfinished transaction. It is made anew each time it is asked. The transaction is atomic with it as with any of
+    * its reads: when `work` fails on a refusal, nothing of the transaction is kept. */
+  def standing: CallerStanding
   def room(id: String): Option[Room]
   /** The room, locked against every other `lockRoom` and `lockOrCreateRoom` of it until the transaction ends. */
   def lockRoom(id: String): Option[Room]
@@ -208,7 +213,7 @@ trait ChatTransaction {
   def chatMessagesOf(bytes: Int): Vector[Message]
   /** One page of the search index for the query: hits, total and pending of one state of the store. */
   def searchIndex(query: RetrievalQuery, vector: Option[List[Double]]): RetrievalPage
-  /** The shared library's check of a hit at delivery, on a fresh snapshot (`PostgresRetrieval.visible`): whether the hit,
+  /** The search index's check of a hit at delivery, on the state of the store when the check is made: whether the hit,
     * as the index holds it, is still visible to the query's principals, its source's owners still indexed. */
   def deliverable(query: RetrievalQuery, hit: RetrievalHit): Boolean
 

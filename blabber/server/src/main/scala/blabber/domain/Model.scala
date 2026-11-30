@@ -1,6 +1,7 @@
 package blabber.domain
 
 import java.time.Instant
+import ponygirls.auth.{Captured, Identified}
 import scala.concurrent.duration.FiniteDuration
 import scala.util.control.NoStackTrace
 
@@ -125,20 +126,29 @@ final case class Caller(
   check: CallerCheck
 ) {
   def administrator: Boolean = accountAdministrator && credential == CredentialKind.BrowserSession
-  /** The caller as the account system has it now, read in the store's transaction whose `connection` reaches the account
-    * tables (absent for the in-memory store); `unauthorized` once the credential no longer authenticates the account. */
-  def current(connection: Option[java.sql.Connection]): Caller = check.current(this, connection)
+  /** The caller as the account system has it now, judged by `standing`, which the store's transaction offers for the
+    * state it reads and writes; `unauthorized` once the credential no longer authenticates the account. */
+  def current(standing: CallerStanding): Caller = check.current(this, standing)
 }
 
 /** How a caller is read again inside the chat store's transaction that performs a protected effect or read, after its
   * waits (a room lock, the embedding wait, a retry of a read): its credential still authenticates the same account and
   * credential, and its role is the account's now. Raises `unauthorized` otherwise. */
 trait CallerCheck {
-  def current(caller: Caller, connection: Option[java.sql.Connection]): Caller
+  def current(caller: Caller, standing: CallerStanding): Caller
 }
 object CallerCheck {
   /** The caller as it was admitted: for a service without an account system (the application's own tests). */
   val Admitted: CallerCheck = (caller, _) => caller
+}
+
+/** The account system as one transaction of the chat store sees it: its judgement of a credential in the state of the
+  * store that the transaction reads and writes. A store's transaction offers it; a [[CallerCheck]] asks it. */
+trait CallerStanding {
+  /** The credential the account layer captured for a caller, as the account system has it in that state: empty once it
+    * no longer authenticates the same account and credential, otherwise with the display name and the effective role
+    * now. */
+  def of(captured: Captured): Option[Identified]
 }
 
 /** Who reads a room through the account-level reads (history, roster, the room list): the account; whether it may

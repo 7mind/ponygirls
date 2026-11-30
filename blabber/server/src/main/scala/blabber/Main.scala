@@ -1,7 +1,7 @@
 package blabber
 
 import blabber.application.{ChatService, PostLimiter, RoomSignals, SearchService, Sweeper, TimeSource}
-import blabber.auth.{AccountLayer, BlabberAuth, ChatIdentityHistory, DeclaredIds, SqlStanding}
+import blabber.auth.{AccountLayer, BlabberAuth, ChatIdentityHistory, DeclaredIds}
 import blabber.domain.ConfigFault
 import blabber.http.{Connections, Http, LiveCommits, LiveHub, LiveTiming, WebRoot}
 import blabber.retrieval.{EmbeddingClients, MessageIndexer, SearchIndex}
@@ -95,9 +95,14 @@ object Main extends IOApp {
     (RoomSignals.create, Connections.create, LiveCommits.create).flatMapN { (signals, connections, commits) =>
     val time = TimeSource.system
     val notice: String => IO[Unit] = line => IO.println(s"$Service: $line")
+    val storage = new SharedAccountStorage(ConnectionTransactions.jdbc(database), (c, fingerprints) => new ChatIdentityHistory(c, fingerprints))
+    AccountLayer.create(storage, new DeclaredIds(notice).installation(storage), auth, runtime, config.indexing,
+      Http.json, Http.labelled, Http.BodyReadTimeout, notice).flatMap { accounts =>
     val indexer = new MessageIndexer(config.retrieval.policy)
-    val requests = new PostgresChatStore(database, index)
-    val background = new PostgresChatStore(database.background, index)
+    // The shared tables are in the chat database: a chat transaction judges its caller on its own connection, under the
+    // configuration the account layer publishes.
+    val requests = new PostgresChatStore(database, index, accounts.sqlStanding)
+    val background = new PostgresChatStore(database.background, index, accounts.sqlStanding)
     // Requests through the request admission; retention through the background admission of the same pool. The live
     // hints learn of commits through `commits`.
     val service = new ChatService(requests, background, signals,
@@ -112,10 +117,6 @@ object Main extends IOApp {
       SearchIndex.worker(index, database.background, clients.documents, config.retrieval.batchSize, config.retrieval.leaseSeconds,
         config.retrieval.pollInterval, time.now, event => notice(event.line)).run
     }
-    val storage = new SharedAccountStorage(ConnectionTransactions.jdbc(database), (c, fingerprints) => new ChatIdentityHistory(c, fingerprints))
-    AccountLayer.create(storage, new DeclaredIds(notice).installation(storage), auth, runtime, config.indexing,
-      Http.json, Http.labelled, Http.BodyReadTimeout, (_, current) => new SqlStanding(current),
-      notice).flatMap { accounts =>
     stage("accounts", accounts.install(auth)).flatMap { suspended =>
       IO.whenA(suspended > 0)(notice(s"accounts: $suspended imperative accounts suspended (auth.accounts.enabled is off)"))
     } *>

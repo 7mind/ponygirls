@@ -35,7 +35,7 @@ final class ExhaustedStore(underlying: ChatStore) extends ChatStore {
 }
 
 class ForwardingTransaction(underlying: ChatTransaction) extends ChatTransaction {
-  def connection: Option[java.sql.Connection] = underlying.connection
+  def standing: CallerStanding = underlying.standing
   def room(id: String): Option[Room] = underlying.room(id)
   def lockRoom(id: String): Option[Room] = underlying.lockRoom(id)
   def lockParticipants(ids: Vector[Long]): Unit = underlying.lockParticipants(ids)

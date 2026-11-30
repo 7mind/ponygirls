@@ -10,13 +10,15 @@ import scala.collection.immutable.SortedMap
   * leaves untouched. It refuses the writes the PostgreSQL schema refuses. Tests and local experiments only: nothing
   * survives the process. `indexed`: whether an account's messages are found now, the in-memory form of the shared
   * library's account-controlled policy (a source is found while it has owners and each of them is indexed), read by
-  * every query. */
-final class MemoryChatStore(indexed: String => Boolean) extends ChatStore {
+  * every query. `accounts`: the account system, asked by a transaction that judges a caller
+  * ([[ChatTransaction.standing]]): transactions run one at a time, so the judgement and the operation are one step in
+  * which nothing else changes the chat state. */
+final class MemoryChatStore(indexed: String => Boolean, accounts: CallerStanding) extends ChatStore {
   import MemoryChatStore.*
   private var state = State(Map.empty, SortedMap.empty, Map.empty, 1L, Map.empty)
 
   def transaction[A](work: ChatTransaction => A): IO[A] = IO.blocking(synchronized {
-    val transaction = new Transaction(state, indexed)
+    val transaction = new Transaction(state, indexed, accounts)
     val result = work(transaction)
     state = transaction.state
     result
@@ -54,8 +56,7 @@ object MemoryChatStore {
     agentMatchesSender && byKind
   }
 
-  private final class Transaction(var state: State, indexed: String => Boolean) extends ChatTransaction {
-    def connection: Option[java.sql.Connection] = None
+  private final class Transaction(var state: State, indexed: String => Boolean, val standing: CallerStanding) extends ChatTransaction {
     private def existingRoom(id: String): Room = state.rooms.getOrElse(id, refuse("unknown room"))
     private def existingParticipant(id: Long): Participant = state.participants.getOrElse(id, refuse("unknown participant"))
     private def stored(room: String): SortedMap[Int, Stored] = state.messages.getOrElse(room, SortedMap.empty)

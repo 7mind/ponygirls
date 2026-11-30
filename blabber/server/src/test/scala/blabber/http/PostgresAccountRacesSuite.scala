@@ -1,7 +1,7 @@
 package blabber.http
 
 import blabber.api
-import blabber.auth.{ChatIdentityHistory, DeclaredIds, SqlStanding}
+import blabber.auth.{ChatIdentityHistory, DeclaredIds}
 import blabber.retrieval.SearchIndex
 import blabber.storage.PostgresChatStore
 import blabber.domain.{Caller, Participant}
@@ -23,11 +23,10 @@ final class PostgresAccountRacesSuite extends ChatSuite {
   private def check(name: String)(body: Raced => IO[Unit]): Unit = test(name)(run((for {
     database <- PostgresAdapter.database(PostgresAdapter.config).evalTap(SearchIndex.initialize(_, index))
     storage = new SharedAccountStorage(ConnectionTransactions.jdbc(database), (c, fingerprints) => new ChatIdentityHistory(c, fingerprints))
-    hooks = new HookedStore(new PostgresChatStore(database, index))
     embedding = new ScriptedEmbedding
-    routes <- Routes.create(Fixtures.limits, hooks, Fixtures.live,
-      _ => AccountBackend(storage, new DeclaredIds(_ => IO.unit).installation(storage), (_, current) => new SqlStanding(current)), told = true,
-      SearchSetup(Some(embedding.client), CandidatePolicy.candidatesPerLeg, Fixtures.Projection))
+    (routes, hooks) <- Routes.over(Fixtures.limits, accounts => new HookedStore(new PostgresChatStore(database, index, accounts.sqlStanding)), Fixtures.live,
+      _ => AccountBackend(storage, new DeclaredIds(_ => IO.unit).installation(storage)), told = true,
+      SearchSetup(Some(embedding.client), CandidatePolicy.candidatesPerLeg, Fixtures.Projection), None)
   } yield new Raced(routes, hooks, database, embedding)).use(body)))
 
   private def demoted(routes: Routes): IO[Unit] =
