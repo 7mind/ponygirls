@@ -38,25 +38,24 @@ abstract class IndexingPreferencesContract extends munit.FunSuite {
       assertEquals(store.get(owner), IndexingPreference(Inherit, Inherit, 2))
     }
   }
+
+  test("an account id that UTF-8 cannot encode is refused as invalid, in a read as in a write") {
+    withStores { (store, _) =>
+      val unpaired = "owner\uD800"
+      def refused(call: => Any): Unit = assertEquals(intercept[AccountFailure](call).code, "invalid")
+      refused(store.get(unpaired))
+      refused(store.lock(unpaired))
+      refused(store.setChoice(unpaired, Disable))
+      refused(store.setOverride(unpaired, Disable))
+      assertEquals(store.setChoice("owner", Disable), IndexingPreference(Disable, Inherit, 1))
+    }
+  }
 }
 
 final class MemoryIndexingPreferencesSuite extends IndexingPreferencesContract {
   protected def withStores(test: (IndexingPreferences, IndexingPreferences) => Unit): Unit = {
-    def fresh(): IndexingPreferences = new IndexingPreferences {
-      private var values = Map.empty[String, IndexingPreference]
-      def lock(owner: String): Unit = ()
-      def get(owner: String): IndexingPreference = values.getOrElse(owner, IndexingPreference.inherited)
-      private def save(owner: String, wanted: IndexingPreference): IndexingPreference = {
-        val previous = get(owner)
-        val policy = IndexingPolicy.defaults
-        val saved = if (previous.enabled(policy) == wanted.enabled(policy)) wanted else wanted.copy(epoch = wanted.epoch + 1)
-        values += owner -> saved
-        saved
-      }
-      def setChoice(owner: String, choice: IndexingChoice): IndexingPreference = save(owner, get(owner).copy(choice = choice))
-      def setOverride(owner: String, overrideChoice: IndexingChoice): IndexingPreference = save(owner, get(owner).copy(overrideChoice = overrideChoice))
-    }
-    test(fresh(), fresh())
+    val preferences = new MemoryIndexingPreferences
+    test(preferences.store(IndexingService.Manure, IndexingPolicy.defaults), preferences.store(IndexingService.Haystack, IndexingPolicy.defaults))
   }
 }
 

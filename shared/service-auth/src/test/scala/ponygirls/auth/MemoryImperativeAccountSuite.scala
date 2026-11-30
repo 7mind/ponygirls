@@ -10,16 +10,8 @@ final class MemoryImperativeAccountSuite extends ImperativeAccountContract {
         // A real backend has one connection: the contract must never open a transaction inside another.
         assert(!open, "nested transaction")
         open = true
-        val (sessions, tokens) = (accounts.sessions, accounts.allTokens)
-        try users.transaction(work(users, accounts))
-        catch {
-          case failure: Throwable =>
-            accounts.sessions.foreach(row => accounts.deleteSession(row.digest))
-            sessions.foreach(accounts.insertSession)
-            accounts.allTokens.foreach(row => accounts.deleteToken(row.id))
-            tokens.foreach(accounts.insertToken)
-            throw failure
-        } finally open = false
+        try accounts.transaction(users.transaction(work(users, accounts)))
+        finally open = false
       }
     })
   }
