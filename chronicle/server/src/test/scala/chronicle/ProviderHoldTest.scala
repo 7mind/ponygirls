@@ -18,7 +18,7 @@ import ProviderBackoffFixtures.*
   * through the archive's port. No case relies on an order between the claimable jobs of two owners, which the port does
   * not promise. `orders`: the claim orders of the leg's store. What only PostgreSQL has is in its leg, each case with its
   * reason: the place of a job in the claim order (`waiting_since`, `bulk`, the lanes' sized jobs), the owner's indexing
-  * choice, a start of the database, the rows of a kept answer, "retry failed". */
+  * choice, a start of the database, "retry failed". */
 abstract class ProviderHoldContract(adapter: StoreAdapter,orders: List[ClaimOrderSetting]) extends munit.FunSuite {
   private def modeName(order: ClaimOrderSetting,continuations: Boolean): String = s"claimOrder ${order.key}, continuations ${if(continuations) "on" else "off"}"
   private def scenario(order: ClaimOrderSetting=ClaimOrderSetting.SourceId,continuations: Boolean=false,backoff: Boolean=true,adjust: Config => Config=identity)(f: ProviderCase[ContractStore] => Unit): Unit =
@@ -88,20 +88,17 @@ abstract class ProviderHoldContract(adapter: StoreAdapter,orders: List[ClaimOrde
       assertEquals(s.stub.chatCalls.get,4)
     }}
   }
-  /** The case of a kept answer; `kept` reads how the store keeps the answer of the job while the job is held. */
-  protected def keptAnswer(s: ProviderCase[ContractStore])(kept: UUID => Unit): Unit = {
-    s.stub.chat=n => if(n==2) 429 else 200
-    s.stub.partial=_==1
-    val id=s.ingest("a",ProviderSources.source(4)); val w=s.worker()
-    assert(s.claim(w)); assertHeld(s.row(id),0,"model-http","Annotation",1)
-    kept(id)
-    s.due(id); assert(s.claim(w)); assertEquals(s.row(id).state,"Complete")
-    assertEquals(s.lines("annotation partial resumed").size,1)
-    assertEquals(s.stub.chatCalls.get,3)
-  }
-  test("Hold rows: a kept answer (annotation continuations) survives a hold in its window's ledger, and the next attempt resumes it") {
+  test("Hold rows: a kept partial answer (annotation continuations) survives a hold and the next attempt resumes it") {
     scenario(continuations=true) { s =>
-      keptAnswer(s)(id => assertEquals(s.store.evidence(id),WorkerEvidence(0,2,1),"the window's two reservations, the first one's answer kept; the attempt refunded"))
+      s.stub.chat=n => if(n==2) 429 else 200
+      s.stub.partial=_==1
+      val id=s.ingest("a",ProviderSources.source(4)); val w=s.worker()
+      assert(s.claim(w)); assertHeld(s.row(id),0,"model-http","Annotation",1)
+      assertEquals(s.store.partials(id).size,1,"the kept answer is stored")
+      assertEquals(s.store.evidence(id),WorkerEvidence(0,2,1),"the window's two reservations, the first one's answer kept; the attempt refunded")
+      s.due(id); assert(s.claim(w)); assertEquals(s.row(id).state,"Complete")
+      assertEquals(s.lines("annotation partial resumed").size,1)
+      assertEquals(s.stub.chatCalls.get,3)
     }
   }
 
@@ -411,12 +408,6 @@ final class ProviderHoldPostgresTest extends ProviderHoldContract(PostgresAdapte
       assert(s.is(first,"waiting_since='2026-11-25T10:01:00Z' AND NOT bulk"))
       assert(s.claim(w)); assertEquals(s.row(third).state,"Complete")
     }}
-  }
-  // PostgreSQL-only: the row of a kept answer (ch_annotation_partials) is counted by SQL.
-  test("Hold rows: a kept partial answer (annotation continuations) survives a hold and the next attempt resumes it") {
-    database(continuations=true) { s =>
-      keptAnswer(s)(id => assertEquals(s.db.transaction(c => Sql.one(c,"SELECT count(*) FROM ch_annotation_partials WHERE job_id=?",id)(_.getInt(1)).get),1,"the kept answer is stored"))
-    }
   }
   // PostgreSQL-only: the parking of a claim that its owner's indexing no longer admits; the in-memory archive has no owner's indexing choice.
   for(backoff <- List(true,false)) {
