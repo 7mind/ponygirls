@@ -427,13 +427,20 @@ object ClaimOrderSetting {
   *    parts of the run that are discarded (`discardCheckpoints`) make its staged pieces be written again from the first
   *    step. Two attempts of one job never write staged parts at once: a publication that finds an earlier
   *    attempt of its job still writing fails with a [[StorageFailure]] of class LeftoverStaging and has written nothing.
-  *  - ''A claim that is no longer current publishes nothing.'' The start and the switch need a current claim. Every part
-  *    between them is written only while the claim's job is Running under the claim's fence and run with its lease not
-  *    ended and the run still owns the staged generation; so an attempt that lost its job stops at its next part, and
-  *    the switch decides again. What it staged stays staged and invisible for the job's run, a later claim of which
-  *    continues it. A staged generation that no run continues is removed and no reader notices: the job's own, of its
-  *    other runs, at the start of the job's next publication; one whose job ended, was retried as another run or is gone,
-  *    by the store's maintenance; a source's, with its purge.
+  *  - ''A claim that is no longer current publishes nothing.'' The start and the switch need a current claim that its
+  *    owner's indexing admits (indexing on, in the claim's indexing epoch). A part between them is begun only while
+  *    the owner's indexing admits the claim, the claim's job is Running under the claim's fence and run with its lease
+  *    not ended, and the run owns the staged generation, which it then owns until the part ends. Nothing fences the
+  *    part's own write: a part in flight when the lease ends or the job is claimed again may still complete. It writes
+  *    rows of its run, which a later claim of that run would write alike, and a later attempt begins its own staging
+  *    only after it has ended (or fails LeftoverStaging, as above). So an attempt that lost its job stops at its next
+  *    part, and the switch decides again. A publication of a claim that the owner's indexing no longer admits stages
+  *    and switches nothing from then on, wherever it stands (at its start, at a part, at the switch): it answers false
+  *    and leaves the job as it is, and the record of the attempt then parks the job (`fail`). What a publication staged
+  *    stays staged and invisible for the job's run, a later claim of which continues it. A staged generation that no
+  *    run continues is removed and no reader notices: the job's own, of its other runs, at the start of the job's next
+  *    publication; one whose job ended, was retried as another run or is gone, by the store's maintenance; a source's,
+  *    with its purge.
   *  - ''Incremental generations.'' `publicationParent` names the published generation that a claim's publication may
   *    continue as the next ''version'' of its ''lineage''; a publication without a parent is a ''root'', version 0 of a
   *    lineage of its own. An incremental publication stages the rows from its parent's ''cut'' on (the parent's last
@@ -486,11 +493,12 @@ trait SessionArchive extends IndexCheckpoints {
   /** Publishes the claim's revision from `rows` (''Publications'' above; ingest-limits spec §5.2.4): stages what its job's
     * run has not staged yet, part by part, and switches. True when this call switched: the generation is the source's
     * published one and the job is Complete. False when nothing became visible by this call: the claim is not, or is no
-    * longer, current; or its job ended superseded under a published generation of a newer revision; or the publication's
-    * parent was no longer the published generation at the switch. False as well when an earlier call of the claim
-    * already switched (the claim is no longer current then): the answer does not tell these apart. `invalid` when the
-    * claim's profile publishes no passages or a piece's vector is not of the configured dimensions. A failure of the
-    * store inside a part is a [[StorageFailure]]; whatever its class, the parts written before it stay staged. */
+    * longer, current; or its owner's indexing no longer admits it; or its job ended superseded under a published
+    * generation of a newer revision; or the publication's parent was no longer the published generation at the switch.
+    * False as well when an earlier call of the claim already switched (the claim is no longer current then): the answer
+    * does not tell these apart. `invalid` when the claim's profile publishes no passages or a piece's vector is not of
+    * the configured dimensions. A failure of the store inside a part is a [[StorageFailure]]; whatever its class, the
+    * parts written before it stay staged. */
   def publishProblems(claim: Claim, rows: ProblemRows): Boolean
   /** The published generation that the claim's publication may continue as the next version of its lineage (ingest-limits
     * spec §5.6.2, eligibility), None for a full publication (a root). Some only when all of this holds: incremental
