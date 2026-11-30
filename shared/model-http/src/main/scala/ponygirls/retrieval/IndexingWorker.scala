@@ -18,6 +18,18 @@ enum IndexingEvent {
 /** Durable worker over any [[RetrievalStore]]. Provider IO is NEVER run in a unit of work. Reclaimed jobs
   * reuse committed accepted vectors. A response/commit crash can repeat a call.
   * `clock` decides retry back-off; every failure reaches `events`.
+  *
+  * Its units of work that only read (`accepted`, `requireCurrent`) are the store's `read`; `claim`, `renew`, `accept`,
+  * `publish` and `fail` are units of their own that write.
+  *
+  * A failure of the store is handled as every other failure of a step, whatever its class
+  * ([[ponygirls.storage.StorageFailureClass]]), and named in the event by the store's code. A failed claim gives the
+  * worker no job: it asks again after `pollInterval`. A failed step of a claimed job ends the attempt: the job is
+  * returned by `fail` with the back-off of its attempt and claimed again later, and the batches accepted before are not
+  * sent again. So `conflict-with-writer` (nothing of the unit exists) costs a repeat, and an unknown outcome is safe
+  * because every write of a job is fenced or the same when made twice: a claim that did commit runs out with its
+  * lease, a vector accepted again changes nothing, a publication is made once, and `fail` returns no time once the
+  * claim is no longer current. No number of attempts is final.
   */
 final class IndexingWorker(store: RetrievalStore,embedder: EmbeddingClient,batchSize: Int,leaseSeconds: Int,pollInterval: FiniteDuration,clock: IO[Instant],events: IndexingEvent => IO[Unit]) {
   RetrievalChecks(batchSize>=1 && batchSize<=1024 && leaseSeconds>=3 && leaseSeconds<=86400 && pollInterval>Duration.Zero,"config","invalid retrieval worker limits")
@@ -30,11 +42,11 @@ final class IndexingWorker(store: RetrievalStore,embedder: EmbeddingClient,batch
     val batches=claim.chunks.zipWithIndex.grouped(batchSize).toList
     val work=batches.traverse_ { batch =>
       val first=batch.head._2
-      store.unit(_.accepted(claim,first,batch.size)).flatMap {
+      store.read(_.accepted(claim,first,batch.size)).flatMap {
         case Some(_) => IO.unit
         case None =>
           val text=batch.map(_._1.text)
-          val response=if(store.controlsIndexing) embedder.documents(text,IO.defer(store.unit(_.requireCurrent(claim))))
+          val response=if(store.controlsIndexing) embedder.documents(text,IO.defer(store.read(_.requireCurrent(claim))))
             else embedder.documents(text)
           response.flatMap { vectors =>
             IO(RetrievalChecks(vectors.size==batch.size,"model-output","embedding count mismatch")) *>

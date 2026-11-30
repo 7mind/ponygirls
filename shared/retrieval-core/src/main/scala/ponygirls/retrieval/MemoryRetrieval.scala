@@ -41,8 +41,10 @@ trait IndexingAllowance {
   *    can order differently.
   *  - Order among equal scores and of claims is by the base64url form of the id, compared by code unit; PostgreSQL
   *    compares the same form under the database's collation (the same order under a `C` collation).
-  *  - Time and concurrency. Units of work run one at a time and a call takes no time: lock waits, a claim that skips a
-  *    source another transaction holds, and a lease that ends during a publication do not occur.
+  *  - Time and concurrency. Units of work run one at a time, those that only read among them, and a call takes no
+  *    time: lock waits, a claim that skips a source another transaction holds, and a lease that ends during a
+  *    publication do not occur. No unit fails by the store itself: none is too long or too large, none meets another
+  *    writer, and no outcome is unknown.
   *  - Refusals. An owner id that is not encodable is `invalid` here and a failure of the account library in
   *    PostgreSQL. NUL in a query text is `invalid` here and, as in the job id, run or profile of a claim or the
   *    generation of a hit, a failure of the database in PostgreSQL. PostgreSQL knows the chunks of a version by a
@@ -62,6 +64,10 @@ final class MemoryRetrieval(val namespace: String,val profile: Option[RetrievalP
     val result=work(view)
     (view.rows,result)
   }
+  /** Runs `work` as one unit of work that only reads: alone as `unit` runs one, so that all its calls answer from the
+    * rows as the units before it left them, and it leaves them as they were. Here it waits for the unit that is running
+    * and the next one waits for it; inside another unit of the same rows it is refused. */
+  def read[A](work: RetrievalReads => A): A = rows.exclusive(namespace) { before => (before,work(new View(before))) }
 
   private def rankingLimit(mode: RetrievalMode): Int = if(mode==RetrievalMode.Hybrid) candidatesPerLeg*2 else candidatesPerLeg
   private def allowed(owners: Set[String]): Boolean = indexing.forall(policy => owners.nonEmpty && owners.forall(policy.allows))
@@ -70,9 +76,10 @@ final class MemoryRetrieval(val namespace: String,val profile: Option[RetrievalP
   private def preferenceEpoch(owners: Set[String]): Option[Long] = Option.when(allowed(owners))(epochOf(owners))
   private def executable(claim: WorkClaim): RetrievalProfile = profile.filter(_.id==claim.profile).getOrElse(throw RetrievalError("unavailable","retrieval profile not executable"))
   private def lease(seconds: Int): Unit = RetrievalChecks(seconds>0 && seconds<=RetrievalUnit.MaxLeaseSeconds,"invalid","invalid retrieval lease")
-  /** The checks of a query's principals and filters that precede every read. */
+  /** The checks of a query's principals, time and filters that precede every read. */
   private def checked(query: RetrievalQuery): Unit = {
     Principals.check(query.principals)
+    EpochSeconds.check(query.now)
     query.principals.values.foreach(encodable)
     query.filters.foreach { case AttributeFilter.Equal(_,value) => encodable(value.value) }
   }
@@ -84,6 +91,7 @@ final class MemoryRetrieval(val namespace: String,val profile: Option[RetrievalP
     def put(source: SourceProjection): Unit = {
       RetrievalChecks(source.id.nonEmpty && source.version.nonEmpty && source.chunks.size<=RetrievalUnit.MaxSourceChunks && source.chunks.map(_.id).distinct.size==source.chunks.size,"invalid","invalid source projection")
       RetrievalChecks(source.attributes.map(_.key).distinct.size==source.attributes.size,"invalid","duplicate projection attribute")
+      source.expiresAt.foreach(EpochSeconds.check)
       val owners=if(controlsIndexing) source.owners else Set.empty[String]
       (List(source.id,source.version)++owners).foreach(encodable)
       val target=profile.fold("")(_.id)
