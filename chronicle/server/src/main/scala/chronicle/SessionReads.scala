@@ -29,9 +29,9 @@ import java.util.UUID
   *    as its revision exists.
   *  - '''Indexing choices.''' A read that can return indexed content (`session`, `readSession` and `statuses` always; any
   *    other unless it is given a view without a generation) fails `unavailable`, "indexing policy changed during read;
-  *    retry the request", and returns nothing, when an owner's indexing choice changed between the state it read and
-  *    its return: any owner's, not only the owner of what it read. The check is the read's last step, not a fence on
-  *    the delivery of its answer.
+  *    retry the request", and returns nothing, when an owner's indexing was switched off or on between the state it
+  *    read and its return: any owner's, not only the owner of what it read. A choice that leaves an owner's indexing
+  *    as it was fails no read. The check is the read's last step, not a fence on the delivery of its answer.
   *  - '''Budget.''' A read that takes a [[ReadBudget]] keeps that type's guarantees: what it selects is charged before
   *    any of it leaves the store, and a read whose charge is refused fails `read-budget` and returns nothing. Each read
   *    states its charges in their order. A selected row costs [[ReadBudget.bytes]] of the JSON object named for it; a
