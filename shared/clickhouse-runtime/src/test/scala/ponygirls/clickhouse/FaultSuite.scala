@@ -1,0 +1,221 @@
+package ponygirls.clickhouse
+
+import cats.effect.{IO, Resource}
+import cats.syntax.all.*
+import java.util.concurrent.CountDownLatch
+import scala.concurrent.duration.*
+
+/** The commit protocol of design 5.2 with its faults forced one by one against the owned server: answers dropped,
+  * requests lost, held or paused by a proxy between the engine and the server, and the server killed by its control
+  * command. Each case says which attempt meets which fault; nothing is left to timing. */
+final class FaultSuite extends ServerSuite {
+  import Engines.{row, await}
+
+  private def proxied(db: TestDatabase, units: UnitLimits): Resource[IO, (ClickHouseEngine, FaultProxy)] = for {
+    proxy <- Resource.fromAutoCloseable(IO(new FaultProxy(db.server.uri)))
+    wire <- Resource.fromAutoCloseable(IO(HttpWire(db.endpoint.copy(uri = proxy.uri), 5.seconds, ServerSuite.AnswerBytes)))
+    engine <- Engines.over(db, units, wire, Pace.system)
+  } yield (engine, proxy)
+
+  private def now(db: TestDatabase): Long = db.rows("SELECT toUnixTimestamp64Milli(now64(3)) AS now").head.whole("now")
+  private def passed(db: TestDatabase, instant: Long): Unit = while (now(db) <= instant) Thread.sleep(20)
+  /** The rows of one slot: kind, key, body, void. */
+  private def slot(db: TestDatabase, slot: Long): Vector[(String, String, String, Long)] =
+    db.rows(s"SELECT kind, key, body, void FROM control WHERE seq = $slot ORDER BY kind, key").map(r => (r.text("kind"), r.text("key"), r.text("body"), r.whole("void")))
+  private def header(slot: Long, void: Long): (String, String, String, Long) = ("commit", Rows.slotKey(slot), "", void)
+  private def headers(db: TestDatabase): Vector[(Long, Long, Long)] =
+    db.rows("SELECT seq, prev, void FROM control WHERE kind = 'commit' ORDER BY seq").map(r => (r.whole("seq"), r.whole("prev"), r.whole("void")))
+  private def commits(proxy: FaultProxy): Int = proxy.calls.count(FaultProxy.commit)
+  private val nothing: () => Unit = () => ()
+
+  store.test("the answer to a block is lost: the block is repeated unchanged and the unit is committed once") { db =>
+    run(proxied(db, Engines.Units).use { (engine, proxy) =>
+      for {
+        _ <- engine.write(_.put(row("item", "a", "base")))
+        _ <- IO(proxy.arm(FaultProxy.commit, Fault.DropAnswer(nothing)))
+        answer <- engine.write { unit => unit.put(row("item", "a", "repeated")); unit.put(row("item", "b", "repeated")); "done" }
+      } yield {
+        assertEquals((answer, proxy.unused), ("done", 0))
+        assertEquals(slot(db, 2), Vector(header(2, 0), ("item", "a", "repeated", 0L), ("item", "b", "repeated", 0L)))
+        val sent = proxy.calls.filter(FaultProxy.commit).takeRight(2)
+        assert(java.util.Arrays.equals(sent(0).body, sent(1).body) && sent(0).target == sent(1).target, "the repeat is the same block under the same token")
+        assertEquals(headers(db), Vector((1L, 0L, 0L), (2L, 1L, 0L)))
+      }
+    })
+  }
+
+  // Real time against the server's clock: the lease is an instant of that clock.
+  store.test("the first attempt landed and its answer was lost; the repeat is refused by `lease`: the unit is committed") { db =>
+    run(proxied(db, Engines.Units).use { (engine, proxy) =>
+      val (parked, gate) = (new CountDownLatch(1), new CountDownLatch(1))
+      for {
+        _ <- IO { proxy.arm(FaultProxy.commit, Fault.DropAnswer(nothing)); proxy.arm(FaultProxy.commit, Fault.Pause(parked, gate)) }
+        unit <- engine.write { unit => unit.relyOnLease(unit.stamp + 1500); unit.put(row("item", "a", "landed")); unit.stamp }.start
+        // The repeat waits in the proxy until the lease has ended.
+        _ <- IO.blocking { await(parked); passed(db, now(db) + 1500); gate.countDown() }
+        stamp <- unit.joinWithNever
+      } yield {
+        assertEquals(proxy.unused, 0)
+        assertEquals(slot(db, 1), Vector(header(1, 0), ("item", "a", "landed", 0L)))
+        assertEquals((commits(proxy), stamp > 0), (2, true), "the first attempt, the refused repeat, and no void header")
+      }
+    })
+  }
+
+  // Real time against the server's clock: the lease is an instant of that clock.
+  store.test("the first attempt was lost; the repeat is refused by `lease`: the slot is closed by a void header and the unit is absent") { db =>
+    run(proxied(db, Engines.Units).use { (engine, proxy) =>
+      val (parked, gate) = (new CountDownLatch(1), new CountDownLatch(1))
+      for {
+        _ <- engine.write(_.put(row("item", "a", "base")))
+        _ <- IO { proxy.arm(FaultProxy.commit, Fault.DropRequest); proxy.arm(FaultProxy.commit, Fault.Pause(parked, gate)) }
+        unit <- Engines.code(engine.write { unit => unit.relyOnLease(unit.stamp + 1500); unit.put(row("item", "a", "lost")) }).start
+        _ <- IO.blocking { await(parked); passed(db, now(db) + 1500); gate.countDown() }
+        lost <- unit.joinWithNever
+        next <- engine.write { unit => unit.put(row("item", "a", "next")); unit.head }
+      } yield {
+        assertEquals((lost, proxy.unused), (Left("lease-ended"), 0))
+        assertEquals(slot(db, 2), Vector(header(2, 1)), "the slot holds the void header and nothing else")
+        assertEquals(next, 2L, "the void header is the head")
+        assertEquals(headers(db), Vector((1L, 0L, 0L), (2L, 1L, 1L), (3L, 2L, 0L)))
+        assertEquals(db.rows("SELECT count() AS rows FROM control WHERE body = 'lost'").map(_.whole("rows")), Vector(0L))
+      }
+    })
+  }
+
+  store.test("a slot whose token is used up without a block: the unit takes the next slot with the same prev") { db =>
+    run(proxied(db, Engines.Units).use { (engine, proxy) =>
+      for {
+        _ <- engine.write(_.put(row("item", "a", "base")))
+        // What a server killed between the token's record and the part leaves (design 2.2): made here by a block under
+        // the slot's token whose rows are then removed.
+        _ <- IO.blocking {
+          ServerSuite.done(db.direct.execute(Statements.register("burner")))
+          ServerSuite.done(db.direct.execute(Statements.commit(2, Rows.block(Header(2, 1, "burnt", void = false, "burner", now(db), Rows.Forever), Nil))))
+          db.command("DELETE FROM control WHERE seq = 2")
+          assertEquals(slot(db, 2), Vector.empty)
+        }
+        _ <- engine.write(_.put(row("item", "a", "after the gap")))
+        next <- engine.write { unit => unit.put(row("item", "a", "next")); unit.head }
+      } yield {
+        assertEquals(slot(db, 3), Vector(header(3, 0), ("item", "a", "after the gap", 0L)))
+        assertEquals((slot(db, 2), next), (Vector.empty, 3L))
+        assertEquals(headers(db), Vector((1L, 0L, 0L), (3L, 1L, 0L), (4L, 3L, 0L)), "the slot numbers have a gap, the chain has none")
+      }
+    })
+  }
+
+  store.test("the server is killed after the part was added and before the answer: the unit is committed") { db =>
+    run(proxied(db, Engines.Units).use { (engine, proxy) =>
+      val killed = new CountDownLatch(1)
+      for {
+        _ <- engine.write(_.put(row("item", "a", "base")))
+        _ <- IO(proxy.arm(FaultProxy.commit, Fault.DropAnswer(() => { db.server.kill(); killed.countDown() })))
+        unit <- engine.write { unit => unit.put(row("item", "a", "acknowledged by a dead server")); "done" }.start
+        _ <- IO.blocking { await(killed); db.server.start() }
+        answer <- unit.joinWithNever
+        next <- engine.write { unit => unit.put(row("item", "a", "next")); unit.head }
+      } yield {
+        assertEquals((answer, next), ("done", 2L))
+        assertEquals(slot(db, 2), Vector(header(2, 0), ("item", "a", "acknowledged by a dead server", 0L)))
+        val writers = db.rows("SELECT writer FROM control WHERE kind = 'commit' ORDER BY seq").map(_.text("writer"))
+        assertEquals((writers(0) == writers(1), writers(1) == writers(2)), (true, false), "a fresh session id after the restart")
+        assertEquals(headers(db), Vector((1L, 0L, 0L), (2L, 1L, 0L), (3L, 2L, 0L)))
+      }
+    })
+  }
+
+  store.test("the server is killed before the part is added: the unit is absent and its slot is free") { db =>
+    run(proxied(db, Engines.Units).use { (engine, proxy) =>
+      val held = new Held
+      for {
+        _ <- engine.write(_.put(row("item", "a", "base")))
+        _ <- IO(proxy.arm(FaultProxy.commit, Fault.Hold(held)))
+        unit <- Engines.code(engine.write(_.put(row("item", "a", "never whole at the server")))).start
+        // The server holds the block without its last bytes when it dies.
+        _ <- IO.blocking { await(held.arrived); db.server.kill(); held.abandon(); db.server.start() }
+        absent <- unit.joinWithNever
+        next <- engine.write { unit => unit.put(row("item", "a", "next")); unit.head }
+      } yield {
+        assertEquals((absent, next), (Left("store-unavailable"), 1L))
+        assertEquals(slot(db, 2), Vector(header(2, 0), ("item", "a", "next", 0L)))
+        assertEquals(headers(db), Vector((1L, 0L, 0L), (2L, 1L, 0L)))
+      }
+    })
+  }
+
+  // The case the first version of the design got wrong (5.2, "Changed after review").
+  store.test("a first attempt held back inside the restarted server until after the writer registered again is refused, and the unit is absent") { db =>
+    run(proxied(db, Engines.Units).use { (engine, proxy) =>
+      val held = new Held
+      for {
+        _ <- engine.write(_.put(row("item", "a", "base")))
+        _ <- IO.blocking { db.server.kill(); db.server.start() }
+        _ <- IO(proxy.arm(FaultProxy.commit, Fault.Hold(held)))
+        // The first attempt waits inside the new incarnation; the repeat is refused `registered`; the writer registers
+        // again and reads the slot once.
+        reported <- Engines.code(engine.write(_.put(row("item", "a", "held"))))
+        registered <- engine.write { unit => unit.put(row("item", "b", "after the registration")); unit.head }
+        late <- IO.blocking(held.release())
+      } yield {
+        assertEquals((reported, registered), (Left("store-unavailable"), 1L))
+        assert(late.startsWith("HTTP/1.1 500") && late.contains("Constraint `registered`"), s"the held INSERT was not refused `registered`: ${late.take(200)}")
+        assertEquals(db.rows("SELECT count() AS rows FROM control WHERE body = 'held'").map(_.whole("rows")), Vector(0L), "the unit reported as not committed is in the table")
+        assertEquals(slot(db, 2), Vector(header(2, 0), ("item", "b", "after the registration", 0L)))
+        assertEquals(headers(db), Vector((1L, 0L, 0L), (2L, 1L, 0L)))
+      }
+    })
+  }
+
+  // Real time: the unit's duration, given short through the engine's configuration (and the table's bound with it).
+  store.test("a commit in doubt at the unit's deadline is answered outcome-unknown; no other writing unit starts until it is resolved") { db =>
+    val short = Engines.Units.copy(duration = 2.seconds)
+    run(proxied(db, short).use { (engine, proxy) =>
+      val killed = new CountDownLatch(1)
+      @volatile var secondRan = false
+      for {
+        _ <- engine.write(_.put(row("item", "a", "base")))
+        _ <- IO(proxy.arm(FaultProxy.commit, Fault.DropAnswer(() => { db.server.kill(); killed.countDown() })))
+        started <- IO.monotonic
+        first <- Engines.code(engine.write(_.put(row("item", "a", "in doubt")))).start
+        _ <- IO.blocking(await(killed))
+        second <- engine.submit { unit => secondRan = true; unit.get("item", "a").map(_.body) }
+        // The server stays down beyond the unit's deadline.
+        unknown <- first.joinWithNever
+        answered <- IO.monotonic
+        waiting <- IO(secondRan)
+        _ <- IO.blocking(db.server.start())
+        seen <- second
+      } yield {
+        assertEquals(unknown, Left("outcome-unknown"))
+        assert(answered - started >= short.duration && answered - started < short.duration + 3.seconds, s"answered after ${answered - started}")
+        assertEquals(waiting, false, "a writing unit started while the commit before it was in doubt")
+        assertEquals(seen, Some("in doubt"), "the unit in doubt had landed: the next unit reads it")
+        assertEquals(headers(db), Vector((1L, 0L, 0L), (2L, 1L, 0L)))
+      }
+    })
+  }
+
+  // Real time against the server's clock: the table's `not_stale` bound, given short through the engine's configuration.
+  store.test("a lost attempt whose repeat comes after the bound: outcome-unknown at the deadline, then the slot is closed by a void header") { db =>
+    val short = Engines.Units.copy(duration = 2.seconds)
+    run(proxied(db, short).use { (engine, proxy) =>
+      val (parked, gate) = (new CountDownLatch(2), new CountDownLatch(1))
+      @volatile var stamp = 0L
+      for {
+        _ <- engine.write(_.put(row("item", "a", "base")))
+        // The first attempt is lost. The second waits in the proxy and is given up by the engine at the unit's deadline;
+        // the third waits there too, until the server's clock has passed the table's bound.
+        _ <- IO { proxy.arm(FaultProxy.commit, Fault.DropRequest); (1 to 2).foreach(_ => proxy.arm(FaultProxy.commit, Fault.Pause(parked, gate))) }
+        unknown <- Engines.code(engine.write { unit => stamp = unit.stamp; unit.put(row("item", "a", "stale")) })
+        _ <- IO.blocking { await(parked); passed(db, stamp + short.duration.toMillis); gate.countDown() }
+        next <- engine.write { unit => unit.put(row("item", "a", "next")); unit.head }
+      } yield {
+        assertEquals((unknown, next, proxy.unused), (Left("outcome-unknown"), 2L, 0))
+        assertEquals(slot(db, 2), Vector(header(2, 1)))
+        assertEquals(headers(db), Vector((1L, 0L, 0L), (2L, 1L, 1L), (3L, 2L, 0L)))
+        assertEquals(db.rows("SELECT count() AS rows FROM control WHERE body = 'stale'").map(_.whole("rows")), Vector(0L))
+      }
+    })
+  }
+}
