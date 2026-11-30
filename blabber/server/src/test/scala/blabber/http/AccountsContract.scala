@@ -67,9 +67,10 @@ object PostgresAccountsWorld extends AccountsWorld {
 /** Accounts in the server (unit U8) over HTTP, written once and run on both account stores: every route, the live
   * upgrade and the account plane's routes against every kind of caller, the administrator's power on a browser session
   * only, bearer secrets refused as passwords, the login guard's `Retry-After`, and what a revocation, a sign-out, a
-  * replacing sign-in, a disabled account, a demotion and a reload end or change, for waiting pulls and for live sockets,
-  * on the controlled clock and behind barriers, never by polling. No assertion shows a body, a cookie or a credential:
-  * replies print their status only, and the clues are fixed text, routes and codes. */
+  * replacing sign-in, a disabled account, a demotion and a reload end or change, for a request the route has checked
+  * and the store's transaction has yet to judge, for waiting pulls and for live sockets, on the controlled clock and
+  * behind barriers, never by polling. No assertion shows a body, a cookie or a credential: replies print their status
+  * only, and the clues are fixed text, routes and codes. */
 abstract class AccountsContract(world: AccountsWorld) extends ChatSuite {
   private def check(name: String, told: Boolean = true)(body: AccountsFixture => IO[Unit]): Unit =
     test(s"$name [${world.label}]") { run(world.fixture(Fixtures.live, told).use(body)) }
@@ -260,13 +261,15 @@ abstract class AccountsContract(world: AccountsWorld) extends ChatSuite {
 
   /** A reader of every message of every room. */
   private val Everything = blabber.domain.Reader("root", anyRoom = true, othersDirect = true)
-  /** Everything a request could change: every room with its every participant as stored (state, activity, acknowledgement
-    * or read mark, last sight, report time) and its messages, and the account system's rows. */
-  private def snapshot(f: AccountsFixture): IO[String] =
+  /** Everything of the chat a request could change: every room with its every participant as stored (state, activity,
+    * acknowledgement or read mark, last sight, report time) and its messages. */
+  private def chat(f: AccountsFixture): IO[String] =
     f.routes.world.store.transaction { t =>
       t.roomIds.map(id => s"${t.room(id)} ${t.participants(id).map(p => p.copy(agent = None))} ${t.history(id, Everything, blabber.storage.HistoryPage.Newest, 1000)}")
         .mkString("\n")
-    }.flatMap(chat => f.accountRows.map(chat + "\n" + _))
+    }
+  /** Everything a request could change: the chat and the account system's rows. */
+  private def snapshot(f: AccountsFixture): IO[String] = chat(f).flatMap(chat => f.accountRows.map(chat + "\n" + _))
 
   /** One cell: `route` sent as `kind` presents it, with the state before and after (a live socket driven to its end
     * first); the expectation, what was got, and whether the state is unchanged. */
@@ -565,6 +568,48 @@ abstract class AccountsContract(world: AccountsWorld) extends ChatSuite {
       _ <- routes.world.time.advance(20.seconds)
       reply <- pending.joinWithNever
       _ = assertEquals((reply.status, reply.code), (401, Some("unauthorized")))
+    } yield ()
+  }
+
+  /** `request` of a caller that stands, with `change` made after the route's last check of that caller: right before the
+    * request's first transaction of the chat store starts (a barrier of the store). The reply, whether the change was
+    * made inside the request, and whether the chat is as it was. */
+  private def judgedInside(f: AccountsFixture, change: IO[Unit])(request: IO[Reply]): IO[(Reply, Boolean, Boolean)] = for {
+    made <- IO.ref(false)
+    before <- chat(f)
+    _ <- f.hooks.beforeTransaction(change *> made.set(true))
+    reply <- request
+    inside <- made.get
+    after <- chat(f)
+  } yield (reply, inside, before == after)
+
+  check("a caller that stood at the route's last check and stands no more when the store's transaction judges it is refused there and writes nothing: a revoked issued token, a signed-out session, a configured token removed and an administrator demoted by a reload") { f =>
+    val routes = f.routes
+    def join(room: String): IO[Reply] = routes.browser("join", "bob", api.JoinRequest.codecJson, api.JoinRequest(room, "", None))
+    val archive = routes.browser("archive", "root", api.ArchiveRequest.codecJson, api.ArchiveRequest(Main, true))
+    for {
+      alice <- routes.session("alice")
+      bob <- routes.session("bob")
+      _ <- routes.session("root")
+      (id, secret) <- issue(routes, alice)
+      // The controls: while its caller stands, each operation is served.
+      _ <- routes.attach(secret, "pi:i1", "issued", room = Main).map(ok("attach"))
+      _ <- routes.attach(Accounts.Alice, "pi:a1", "api", room = Main).map(ok("attach"))
+      _ <- routes.post(secret, "pi:i1", "by the issued token", room = Main).map(ok("post"))
+      _ <- routes.post(Accounts.Alice, "pi:a1", "by the configured token", room = Main).map(ok("post"))
+      _ <- join(Main).map(ok("join"))
+      revoked <- judgedInside(f, revoke(routes, alice, id))(routes.post(secret, "pi:i1", "after the revocation", room = Main))
+      // A join creates its room before the judgement: the refused one leaves no room either.
+      signedOut <- judgedInside(f, routes.signOut(bob).map(ok("sign-out")).void)(join("r-unjoined"))
+      _ <- routes.forget("bob")
+      removed <- judgedInside(f, reloaded(routes, changed("alice")(_.copy(tokens = Vector.empty))))(routes.post(Accounts.Alice, "pi:a1", "after the removal", room = Main))
+      demoted <- judgedInside(f, reloaded(routes, changed("root")(_.copy(admin = false))))(archive)
+      _ = assertEquals(Vector(revoked, signedOut, removed, demoted).map((reply, inside, unchanged) => (reply.status, reply.code, inside, unchanged)),
+        Vector((401, Some("unauthorized"), true, true), (401, Some("unauthorized"), true, true), (401, Some("unauthorized"), true, true),
+          (403, Some("forbidden"), true, true)))
+      // The control of the role: restored, the same session's archive is served.
+      _ <- reloaded(routes, Accounts.users)
+      _ <- archive.map(ok("archive"))
     } yield ()
   }
 
