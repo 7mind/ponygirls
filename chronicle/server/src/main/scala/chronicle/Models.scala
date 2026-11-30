@@ -12,7 +12,6 @@ import java.util.UUID
 import java.nio.charset.StandardCharsets.UTF_8
 import scala.concurrent.duration.*
 import ponygirls.retrieval.{JsonHttp,EmbeddingCodec,RetrievalError}
-import ponygirls.runtime.BlockingJdbcDatabase
 
 object Fragments {
   val maxBytes = 2048
@@ -643,7 +642,7 @@ final class Worker(archive: SessionArchive,problemAnnotator: ProblemPassageAnnot
   private def fencedRecord[A](lease: AttemptLease,first: Throwable)(write: Deadline => A): IO[A] = {
     def record(last: Throwable): IO[A] = IO(Deadline.now).flatMap { now =>
       val end=lease.end; val deadline=if(now+leases.recordTry<end) now+leases.recordTry else end
-      if(end-now<BlockingJdbcDatabase.minimumTry) IO.raiseError(last)
+      if(end-now<leases.minimumTry) IO.raiseError(last)
       else IO.blocking(write(deadline)).handleErrorWith {
         case refused if Worker.recordRetried(refused) => IO.sleep(failureBackoff.delay.min(lease.timeLeft.max(Duration.Zero))) *> record(refused)
         case other => IO.raiseError(other)
@@ -856,10 +855,12 @@ object Worker {
   }
   /** An attempt's lease (restart-robustness spec §4): `lease` long, renewed every `renewal`, its end tracked less `skewMargin`;
     * a try of a transient failure's record ends by `recordTry` from its start (and never past the tracked end): with the
-    * abort of its connection at that deadline, within 5 s (R-a2 M1). */
-  final case class Leases(lease: FiniteDuration,renewal: FiniteDuration,skewMargin: FiniteDuration,recordTry: FiniteDuration)
+    * abort of its connection at that deadline, within 5 s (R-a2 M1). No try of a record starts with less than `minimumTry`
+    * of the tracked lease left: a store does not take a record in so little (the PostgreSQL runtime refuses a try with
+    * less than the same time to its deadline). */
+  final case class Leases(lease: FiniteDuration,renewal: FiniteDuration,skewMargin: FiniteDuration,recordTry: FiniteDuration,minimumTry: FiniteDuration)
   object Leases {
-    val production: Leases = Leases(300.seconds,30.seconds,5.seconds,4500.millis)
+    val production: Leases = Leases(300.seconds,30.seconds,5.seconds,4500.millis,100.millis)
   }
   /** The storage failures not charged to the attempts (restart-robustness spec §4), a job's transient ones: the store
     * could not take the work now (unavailable, out of capacity), it ended a statement at its time limit, or a publication
