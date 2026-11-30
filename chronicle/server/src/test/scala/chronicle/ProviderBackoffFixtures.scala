@@ -72,9 +72,50 @@ object ProviderStub {
     }
   })
 }
-/** A job row as the provider back-off cases read it. `leaseSeconds`: `lease_until` less now, in seconds. */
+/** A job as the provider back-off cases read it from its store (ContractStore.job). `leaseSeconds`: what is left of its
+  * lease or hold, its `until` less the store's clock (read after the job), in seconds. */
 final case class JobRow(state: String,attempts: Int,error: Option[String],stage: Option[String],leaseSeconds: Option[Double],transientFailures: Int)
+/** One case of the provider back-off contracts: an empty store of the case's leg under the case's configuration, whose
+  * model endpoints are the loopback stub's, a model client for the stub, and the worker's lines. A case reads a job as the
+  * store keeps it and moves the store's time (ContractStore.job, now, advance); it works on the store's archive unless it
+  * gives a worker another one. */
+final case class ProviderCase[+S <: ContractStore](store: S,stub: ProviderStub,client: org.http4s.client.Client[IO]) {
+  val log=new WorkerLog
+  def config: Config = store.config
+  def archive: SessionArchive = store.archive
+  def worker(archive: SessionArchive=archive,config: Config=config): Worker = ProviderBackoffFixtures.worker(archive,config,client,log.logger)
+  def claim(w: Worker,config: Config=config): Boolean = ProviderBackoffFixtures.once(w,config)
+  def row(id: UUID): JobRow = {
+    val job=store.job(id); val now=store.now
+    JobRow(job.state.toString,job.attempts,job.error,job.stage.map(_.toString),job.until.map(end => java.time.Duration.between(now,end).toNanos/1e9),job.consecutive)
+  }
+  /** The window reservations of the job's annotation ledger. */
+  def ledger(id: UUID): Int = store.evidence(id).reservations
+  /** The end of the job's hold has come: store time moves on by the whole delay of the job's count of consecutive
+    * failures (which moves every lease and hold of the store). Nothing moves for a job that is not held. */
+  def due(id: UUID): Unit = { val job=store.job(id); if(job.state==chronicle.api.JobState.Queued && job.until.nonEmpty) store.advance(Jobs.transientBackoff.delay(job.consecutive)) }
+  /** The owner's claimable job, claimed through the archive's port with the lease of a worker's claim. */
+  def claimed(owner: String): Claim = archive.claim(archive.knownProfiles,ClaimScope.Owner(owner),ProviderBackoffFixtures.leaseSeconds).get
+  /** The owner's job after `attempts` charged failures, each a claim ended by `fail`: Queued, without a hold. */
+  def charge(owner: String,attempts: Int): Unit = (1 to attempts).foreach(_ => archive.fail(claimed(owner),"model-timeout",IndexingStage.Annotation))
+  /** The owner's job after `count` transient storage failures in a row, each a claim ended by `holdTransient` and its
+    * hold's end passed: Queued and claimable, its attempts refunded, its count of consecutive failures at `count`. */
+  def failTransiently(owner: String,count: Int): Unit = (1 to count).foreach { n =>
+    archive.holdTransient(claimed(owner),None,scala.concurrent.duration.Deadline.now+scala.concurrent.duration.DurationInt(30).seconds) match {
+      case TransientOutcome.Held(consecutive,_) if consecutive==n => store.advance(Jobs.transientBackoff.delay(n))
+      case other => throw new IllegalStateException(s"transient failure $n of the job of $owner was not held as the count's next: $other")
+    }
+  }
+  def lines(prefix: String): List[String] = log.lines.filter(_.startsWith(prefix))
+  def ingest(owner: String,request: chronicle.api.IngestRequest=Fixtures.snapshot()): UUID = archive.ingest(owner,request).jobId
+}
 object ProviderBackoffFixtures {
+  /** The claim orders a leg's store has: the in-memory archive only today's (it claims in its own order whatever the lane;
+    * the waiting order in memory is slice F7), PostgreSQL both. A contract runs its cases of an order once per order of its leg. */
+  val memoryOrders: List[ClaimOrderSetting] = List(ClaimOrderSetting.SourceId)
+  val postgresOrders: List[ClaimOrderSetting] = List(ClaimOrderSetting.SourceId,ClaimOrderSetting.Waiting)
+  /** The lease of a worker's claim, in seconds. */
+  val leaseSeconds: Int = Worker.Leases.production.lease.toSeconds.toInt
   def configured(config: Config,order: ClaimOrderSetting,continuations: Boolean,backoff: Boolean): Config = {
     val capacity=order match {
       case ClaimOrderSetting.SourceId => config.indexing
@@ -82,12 +123,17 @@ object ProviderBackoffFixtures {
     }
     config.copy(indexing=capacity.copy(annotationContinuations=continuations,providerBackoff=backoff))
   }
-  def row(db: Database,id: UUID): JobRow = db.transaction { c =>
-    Sql.one(c,"SELECT state,attempts,error,failure_stage,EXTRACT(EPOCH FROM lease_until-clock_timestamp())::float8,transient_failures FROM ch_jobs WHERE id=?",id) { r =>
-      JobRow(r.getString(1),r.getInt(2),Option(r.getString(3)),Option(r.getString(4)),Option(r.getObject(5)).map(_ => r.getDouble(5)),r.getInt(6))
-    }.get
-  }
-  def ledger(db: Database,id: UUID): Int = db.transaction(c => Sql.one(c,"SELECT count(*) FROM ch_annotation_attempts WHERE job_id=?",id)(_.getInt(1)).get)
+  /** The stub, a model client for it and a case's configuration: the fixture's under `order` and the two flags, its model
+    * endpoints the stub's, then `adjust`ed. No store. */
+  def provided(order: ClaimOrderSetting,continuations: Boolean,backoff: Boolean,adjust: Config => Config=identity)(f: (Config,ProviderStub,org.http4s.client.Client[IO]) => Unit): Unit =
+    provider.use { (stub,client) => IO(f(adjust(stub.configure(configured(Fixtures.config(),order,continuations,backoff))),stub,client)) }.unsafeRunSync()
+  /** A case on an empty store of `adapter`. */
+  def scenario(adapter: StoreAdapter,order: ClaimOrderSetting,continuations: Boolean,backoff: Boolean,adjust: Config => Config=identity)(f: ProviderCase[ContractStore] => Unit): Unit =
+    provided(order,continuations,backoff,adjust)((config,stub,client) => adapter.store(config)(store => f(ProviderCase(store,stub,client))))
+  /** A case that only PostgreSQL has, on the emptied database: its store is PostgreSQL's, for what the case plants and
+    * reads by SQL (`store.db`) and asks of the PostgreSQL archive alone (`store.postgres`). */
+  def postgresOnly(order: ClaimOrderSetting,continuations: Boolean,backoff: Boolean,adjust: Config => Config=identity)(f: ProviderCase[PostgresStore] => Unit): Unit =
+    provided(order,continuations,backoff,adjust)((config,stub,client) => PostgresAdapter.database(config)(store => f(ProviderCase(store,stub,client))))
   /** A worker of `config` over the stub through the production annotator, embedder and ModelHttp. */
   def worker(archive: SessionArchive,config: Config,client: org.http4s.client.Client[IO],logger: logstage.IzLogger): Worker = {
     val http=ProviderBackoffFixtures.http(client,config)
@@ -114,10 +160,6 @@ object ProviderBackoffFixtures {
     * JsonHttp applies per call from the configuration. */
   def provider: Resource[IO,(ProviderStub,org.http4s.client.Client[IO])] =
     for { stub <- ProviderStub.resource; client <- ponygirls.retrieval.JsonHttp.client(scala.concurrent.duration.DurationInt(5).seconds) } yield (stub,client)
-}
-/** Forwards the provider record too (ForwardingArchive predates it); tests override the calls they observe or fail. */
-class ProviderForwardingArchive(delegate: SessionArchive) extends ForwardingArchive(delegate) {
-  override def holdProvider(c: Claim,failure: ProviderFailure,deadline: scala.concurrent.duration.Deadline): ProviderOutcome = delegate.holdProvider(c,failure,deadline)
 }
 object ProviderSources {
   /** A source of `count` user messages (64 fragments make a window). */

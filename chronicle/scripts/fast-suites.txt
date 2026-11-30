@@ -35,6 +35,11 @@ chronicle.PostgresFailuresTest
 chronicle.ProblemPassagesTest
 chronicle.ProblemsPublicationTest
 chronicle.ProvenanceTest
+chronicle.ProviderBackoffClassificationTest
+chronicle.ProviderBackoffDummyTest
+chronicle.ProviderCoolDownDummyTest
+chronicle.ProviderCoolDownStateTest
+chronicle.ProviderHoldDummyTest
 chronicle.ProviderUsageTest
 chronicle.ReadSourcesTest
 chronicle.RecordedYoloProfileTest
