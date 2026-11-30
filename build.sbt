@@ -160,7 +160,7 @@ lazy val manureSerialSuites = Seq(
 )
 // Suites that get a group (and cluster) of their own: slow ones bound the grouped wall time.
 lazy val manureIsolatedSuites = manureSerialSuites ++ Seq(
-  IsolatedSuite("manure.HttpSuite", "34 cases, one PostgreSQL fixture each; 30 s"),
+  IsolatedSuite("manure.HttpPostgresSuite", "43 cases, one PostgreSQL fixture each; 21 s"),
   IsolatedSuite("manure.RootAuthoritySuite", "TLS loopback authority fixture per case; 13 s"),
   IsolatedSuite("manure.PostgresCatalogueSuite", "33 cases, one PostgreSQL fixture each; 16 s"),
   IsolatedSuite("manure.RootMigrationSuite", "PostgreSQL and payload-root migration cases; 15 s")

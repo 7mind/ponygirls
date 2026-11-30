@@ -25,7 +25,7 @@ in pkgs.runCommand "manure-complete-jvm-backend-filesystem" {
   export MANURE_SOURCE_ROOT="$PWD"
   # Suites run in groups: one forked test JVM and one owned PostgreSQL cluster per group, one group per
   # NIX_BUILD_CORES core (at most 16). Measured under load 150-190 (sbt start and compile aside): serial tests
-  # 163 s; grouped, the slowest suite (HttpSuite, ~30 s) plus the CheckConfigSuite group, which runs alone after
+  # 163 s; grouped, the slowest suite (HttpPostgresSuite, ~30 s) plus the CheckConfigSuite group, which runs alone after
   # the others (~20 s). Deadline: 2.5x (sbt start and compile 80 s + max(slowest suite 30 s, 165 s serial work /
   # groups) + that tail 20 s); the serial case (1 core) gets ~660 s.
   cores=''${NIX_BUILD_CORES:-0}; (( cores > 0 )) || cores=$(nproc)

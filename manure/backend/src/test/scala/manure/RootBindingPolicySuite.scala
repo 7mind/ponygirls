@@ -7,6 +7,9 @@ import io.circe.Json
 import java.nio.file.Files
 import ponygirls.runtime.JdbcDatabase
 
+/** The root binding policy through the real start-up. PostgreSQL only: the binding is the `manure.root_owner` row and
+  * start-up's own transactions, which are not behind a storage port yet.
+  */
 final class RootBindingPolicySuite extends munit.FunSuite:
   private def configured(base: Config,mode: String): Config =
     val path=base.dataDir.getParent.resolve("config.json")

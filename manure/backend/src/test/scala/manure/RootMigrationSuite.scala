@@ -14,6 +14,9 @@ import scala.util.Using
 private final case class RootMetadataFingerprint(table: String,rows: Vector[String])
 private final case class RootPayloadFingerprint(path: String,sha256: String)
 
+/** The root-identity migration against a real database. PostgreSQL only: its subjects are the migration's receipt
+  * table, its trigger and the database's own identity and clients.
+  */
 final class RootMigrationSuite extends munit.FunSuite:
   private val originalVolume="computedisk-original"
   private val originalPod="11111111-1111-4111-8111-111111111111"

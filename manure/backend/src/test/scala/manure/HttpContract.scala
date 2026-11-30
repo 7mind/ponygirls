@@ -15,10 +15,10 @@ import java.util.concurrent.atomic.AtomicInteger
 import scala.concurrent.duration.*
 import munit.FunSuite
 
-/** Actual http4s adapter + real PG/FS; target-process/socket/browser legs are
+/** Actual http4s adapter + real FS, over the in-memory store and over real PG; target-process/socket/browser legs are
   * additional suites, not substituted by these controlled request tests.
   */
-final class HttpSuite extends FunSuite:
+abstract class HttpContract(postgres: Boolean) extends FunSuite:
   private def request(method: Method,path: String,token: Option[String] = None,origin: Option[String] = None): Request[IO] =
     var r = Request[IO](method,Uri.unsafeFromString(path)).putHeaders(Header.Raw(CIString("Host"),"127.0.0.1:47329"))
     token.foreach(v => r = r.putHeaders(Header.Raw(CIString("Authorization"),"Bearer " + v)))
@@ -34,8 +34,8 @@ final class HttpSuite extends FunSuite:
     val accounts = new Accounts(metadata,auth)
     new Http(config,artifacts,new Catalogue(artifacts,config.limits,f.clock),auth,f.clock,search,accounts,
       new AccountPlane(metadata,auth,accounts,gate,hasher,f.clock,config.loginRatePerMinutePerIp))
-  /** The adapter over accounts and artifacts that count the metadata transactions they start (each one pooled
-    * database transaction); `afterCommit` follows the commit of the n-th of them. */
+  /** The adapter over accounts and artifacts that count the metadata transactions they start (on PostgreSQL each one
+    * pooled database transaction); `afterCommit` follows the commit of the n-th of them. */
   private final class Counted(val http: Http,transactions: AtomicInteger):
     /** The response of `request`, its body drained, and the transactions it took. */
     def run(request: Request[IO]): IO[(org.http4s.Response[IO],Array[Byte],Int)] = for
@@ -62,7 +62,7 @@ final class HttpSuite extends FunSuite:
     assertEquals(response.status.code,200)
     response.headers.headers.find(_.name == CIString("Set-Cookie")).get.value.takeWhile(_ != ';')
   }
-  private def run(body: (BackendFixture,Http) => IO[Unit]): Unit = BackendFixture.resource(true).use(f => body(f,app(f))).unsafeRunSync()
+  private def run(body: (BackendFixture,Http) => IO[Unit]): Unit = BackendFixture.resource(postgres).use(f => body(f,app(f))).unsafeRunSync()
   test("account settings requires browser authentication and static bearer cookies are not sessions") { run { (f,h) => for
     account <- h.app.run(request(Method.GET,"/api/account/v1"))
     _ <- IO(assertEquals(account.status.code,401))
@@ -257,7 +257,8 @@ final class HttpSuite extends FunSuite:
       signedIn <- h.app.run(login)
       cookie = setCookie(signedIn).get
       profile <- h.app.run(account(Method.GET,"/profile",None,Some(cookie),None)).flatMap(_.as[String]).map(CurrentWire.parse(_).hcursor)
-      owners <- f.database.get.transaction(c => Jdbc.rows(c,"SELECT owner FROM ponygirls_account_sessions")(_.getString(1)))
+      // PostgreSQL's own rows: its sessions are kept under the bounded owner key, never the public id.
+      owners <- f.database.traverse(_.transaction(c => Jdbc.rows(c,"SELECT owner FROM ponygirls_account_sessions")(_.getString(1))))
       initialized <- f.artifacts.init(f.identity,InitUpload("imperative needle",ArtifactKind.Directory,Visibility.Internal,Vector.empty,None,Vector.empty,None,None))
       _ <- f.artifacts.finish(f.identity,initialized.artifact.id)
       found <- h.app.run(command(wire.Command.Search(wire.SearchQuery("needle",wire.SearchMode.Lexical,wire.SearchFilter(None,None,None,Nil,None,None),1,None)),None,Some(origin))
@@ -267,7 +268,7 @@ final class HttpSuite extends FunSuite:
       _ <- IO {
         assertEquals((approved.status.code,signedIn.status.code),(200,200))
         assertEquals((profile.downField("user").get[String]("id").toOption,profile.get[String]("source").toOption),(Some("alice"),Some("imperative")))
-        assert(owners.contains(SecretCodec.sha256("manure-account-owner-v1\u0000alice")) && !owners.contains("alice"),clue(owners))
+        owners.foreach(rows => assert(rows.contains(SecretCodec.sha256("manure-account-owner-v1\u0000alice")) && !rows.contains("alice"),clue(rows)))
         val page = CurrentWire.decode(wire.ServerEnvelope.codecJson,CurrentWire.parse(found)).result.asInstanceOf[wire.Result.SearchResults].page
         assertEquals(page.hits.map(_.artifact.artifactId),List(initialized.artifact.id))
         assertEquals((logout.status.code,replay.status.code),(200,401))
@@ -530,7 +531,7 @@ final class HttpSuite extends FunSuite:
       yield ()
     }}
   // Regression: direct path-mode navigation previously ignored the dashboard session.
-  // Behavioral/blackbox with controlled PostgreSQL and filesystem dependencies.
+  // Behavioral/blackbox with a controlled store (memory or PostgreSQL) and filesystem dependencies.
   test("internal document navigation exchanges a human session for a scoped grant, never raw management access") { run { (f,h) =>
     val bytes = Exact.utf8("internal navigation fixture")
     def navigate(path: String,cookie: Option[String]): Request[IO] =
@@ -976,7 +977,7 @@ final class HttpSuite extends FunSuite:
     yield ()
   }}
 
-  // Specified: Behavioral-Active / Blackbox / Good Communication (owned PG + FS).
+  // Specified: Behavioral-Active / Blackbox / Good Communication (memory or owned PG + FS).
   test("Manure-owned preview and access shells share a mount-aware public favicon without changing artifact bytes") { run { (f,_) =>
     val source = java.nio.file.Path.of(sys.env("MANURE_SOURCE_ROOT"))
     val files = Vector("README.md" -> "# Preview", "empty" -> "", "site/index.html" -> "<title>Uploaded site</title>", "favicon.svg" -> "uploaded favicon")
@@ -1321,7 +1322,7 @@ final class HttpSuite extends FunSuite:
     yield ()
   }}
   // Regression: directories without an index were inaccessible, including empty uploads.
-  // Behavioral-Active / Blackbox / Good Communication (owned PostgreSQL + filesystem).
+  // Behavioral-Active / Blackbox / Good Communication (memory or owned PostgreSQL + filesystem).
   test("no-index directories browse immediate children, nested and empty directories") { run { (f,h) =>
     for
       a <- f.artifacts.init(f.identity,InitUpload("directory",ArtifactKind.Directory,Visibility.Public,
@@ -1392,7 +1393,7 @@ final class HttpSuite extends FunSuite:
     yield ()
   }}
   // Regression: a lowercase readme.md was listed but not rendered.
-  // Behavioral-Active / Blackbox / Good Communication (owned PG + filesystem).
+  // Behavioral-Active / Blackbox / Good Communication (memory or owned PG + filesystem).
   test("directory README matching is immediate, case-insensitive and deterministically preferred") { run { (f,_) =>
     val files = Vector("lower/readme.md", "upper/README.md", "upper/readme.md", "upper/ReadMe.md",
       "prefer-lower/readme.md", "prefer-lower/ReadMe.md", "mixed/Readme.MD", "mixed/ReadMe.md",
@@ -1420,3 +1421,6 @@ final class HttpSuite extends FunSuite:
       }
     yield ()
   }}
+
+final class HttpMemorySuite extends HttpContract(false)
+final class HttpPostgresSuite extends HttpContract(true)

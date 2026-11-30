@@ -16,6 +16,7 @@ import scala.util.Using
   * a suppressed exception). Regression for the deployment outage where SHA-256
   * hex password credentials (the token digest codec) were provisioned for the
   * PBKDF2 password-hash codec and the service reported `stage=wiring code=wiring`.
+  * PostgreSQL only where a case starts the service: the subject is the start of the real process and its failure lines.
   */
 final class WiringDiagnosticSuite extends munit.FunSuite:
   /** A failed start exits within seconds; the bound only stops a hung child. */
