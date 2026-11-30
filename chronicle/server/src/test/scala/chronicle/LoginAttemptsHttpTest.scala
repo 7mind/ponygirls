@@ -119,6 +119,12 @@ final class LoginAttemptsHttpTest extends munit.FunSuite {
     def exchange(route: Route,client: String,login: String,password: String): IO[(Int,String,List[(String,String)])] =
       app.run(signInRequest(route,client,credentials(route,login,password),None)).flatMap(r =>
         r.as[String].map(text => (r.status.code,text,r.headers.headers.map(header => header.name.toString -> header.value))))
+    /** An account-route sign-in with a TOTP code, whole as `exchange` gives it. */
+    def codeExchange(client: String,login: String,password: String,totp: String): IO[(Int,String,List[(String,String)])] = {
+      val body=io.circe.Json.obj("login"->io.circe.Json.fromString(login),"password"->io.circe.Json.fromString(password),"totp"->io.circe.Json.fromString(totp))
+      app.run(signInRequest(Route.Account,client,bytes(body.noSpaces),None)).flatMap(r =>
+        r.as[String].map(text => (r.status.code,text,r.headers.headers.map(header => header.name.toString -> header.value))))
+    }
     /** A sign-in body whose password field is missing. */
     def malformed(route: Route,client: String): IO[Reply] = send(signInRequest(route,client,bytes("""{"login":"a"}"""),None))
     def notJson(route: Route,client: String): IO[Reply] = send(signInRequest(route,client,bytes("not json"),None))
@@ -510,5 +516,57 @@ final class LoginAttemptsHttpTest extends munit.FunSuite {
       }
       (totpCode *> pending).unsafeRunSync()
     }
+  }
+
+  test("POST /api/account/v1/login with imperative accounts on: while the password lock holds and the account row cannot be written, every attempt " +
+    "with a code answers alike, unavailable with Retry-After; one without a code answers as an unknown name; nothing of them remains") {
+    fixture(Settings(accounts=true,approval=false),now()).use { f =>
+      val (judged,codeLocked)=(username(),username())
+      val otherSecret="ABCDEFGHIJKLMNOPQRSTUVWXYZ234567"
+      val wrong="wrong "+imperativePassword
+      val clients=new AtomicInteger(0)
+      def client(): String = s"198.51.100.${clients.incrementAndGet()}"
+      def code(secret: String): String = Totp.code(Totp.decodeSecret(secret).get,Totp.stepAt(f.clock.instant()))
+      def stored(id: String): IO[(Int,Option[String],Int,Option[String],Long)] = IO.blocking(f.database.transaction(c => Sql.one(c,
+        "SELECT password_failures,password_failed_at,totp_failures,totp_failed_at,totp_last_step FROM ponygirls_imperative_users WHERE id=?",id)(r =>
+        (r.getInt(1),Option(r.getObject(2)).map(_.toString),r.getInt(3),Option(r.getObject(4)).map(_.toString),r.getLong(5))).get))
+      def lock(id: String): IO[Unit] = (1 to ponygirls.auth.LockSchedule.Password.threshold).toList.traverse_(_ =>
+        f.signIn(Route.Account,client(),id,wrong).map(reply => assertEquals(reply.status,401,"a wrong password")))
+      val labels=Vector("the code counter locked","a wrong password, a wrong code","the right password, a wrong code","a wrong password, a valid code","both right")
+      for {
+        _ <- List(judged,codeLocked).traverse_(id => f.signup(client(),id,requireTotp=true).map(reply => assertEquals(reply.status,200,"a sign-up")))
+        // The sign-ups spent the current step: the codes below are of the next one.
+        _ <- IO(f.clock.advance(Totp.StepSeconds.toLong))
+        _ <- lock(judged) *> lock(codeLocked)
+        _ <- (1 to ponygirls.auth.LockSchedule.Totp.threshold).toList.traverse_(_ =>
+          f.codeExchange(client(),codeLocked,imperativePassword,code(otherSecret)).map(reply => assertEquals(reply._1,401,"the right password, a wrong code")))
+        before <- (stored(judged),stored(codeLocked)).tupled
+        signedUp <- IO.blocking((sessions(f,judged),sessions(f,codeLocked)))
+        attempts <- f.faulted("UPDATE ponygirls_imperative_users","XX000")(for {
+          replies <- List(
+            f.codeExchange(client(),codeLocked,imperativePassword,code(totpSecret)),
+            f.codeExchange(client(),judged,wrong,code(otherSecret)),
+            f.codeExchange(client(),judged,imperativePassword,code(otherSecret)),
+            f.codeExchange(client(),judged,wrong,code(totpSecret)),
+            f.codeExchange(client(),judged,imperativePassword,code(totpSecret))).sequence
+          withoutCode <- f.exchange(Route.Account,client(),judged,imperativePassword)
+          unknown <- f.exchange(Route.Account,client(),username(),imperativePassword)
+        } yield (replies,withoutCode,unknown))
+        after <- (stored(judged),stored(codeLocked)).tupled
+        left <- IO.blocking((sessions(f,judged),sessions(f,codeLocked)))
+        _ <- IO {
+          val (replies,withoutCode,unknown)=attempts
+          labels.zip(replies).foreach { (label,reply) =>
+            assert(reply==replies.head,s"under the fault, $label: status ${reply._1}; its reply differs from the first attempt's (status ${replies.head._1})")
+          }
+          val retryAfter=replies.head._3.collect { case (name,value) if name.equalsIgnoreCase("Retry-After") => value }
+          assertEquals((replies.head._1,retryAfter),(503,List("5")),"under the fault: (status, Retry-After)")
+          assert(replies.head._2=="""{"error":{"code":"unavailable","message":"unavailable"}}""","under the fault: the body differs from unavailable's")
+          assert(withoutCode==unknown,s"under the fault, without a code: status ${withoutCode._1}; its reply differs from an unknown name's (status ${unknown._1})")
+          assertEquals(after,before,"the rows after the fault: (password failures, when, code failures, when, last step)")
+          assertEquals(left,signedUp,"sessions of the two accounts: those of their sign-ups only")
+        }
+      } yield ()
+    }.unsafeRunSync()
   }
 }
