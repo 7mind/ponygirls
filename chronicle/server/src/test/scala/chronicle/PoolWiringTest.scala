@@ -22,7 +22,8 @@ import scala.util.Using
 
 /** One pool per process, wired (restart-robustness spec §5, §7 D7-D9): Chronicle's background admission behind the
   * publication gate with the renewal permit (deviation A), the server's Worker on the background admission, and the
-  * answers of REST, WS and MCP while the database is unavailable. */
+  * answers of REST, WS and MCP while the database is unavailable. PostgreSQL only: the pool is its subject, and the HTTP
+  * layer is built on Auth and Application, which are built on Database until slice F5. */
 final class PoolWiringTest extends munit.FunSuite {
   override val munitTimeout=120.seconds
   private val embedder=new Embedder {
@@ -85,7 +86,7 @@ final class PoolWiringTest extends munit.FunSuite {
           val annotator=new ScriptedAnnotator {
             def annotate(owner: String,window: ProblemPassages.Window,previous: Option[ProblemPassages.Carry]): IO[ProblemPassages.Decision] =
               IO(annotating.incrementAndGet()) *> (IO.blocking(lanes.claim(background.knownProfiles,ClaimScope.Owner("c"),300,LargeJobs.Skipped)) *> IO(renewed)).iterateUntil(identity) *>
-                IO.raiseError(JdbcFailure("database-unavailable",Some("57P01")))
+                IO.raiseError(PostgresFailures.failure(JdbcFailure("database-unavailable",Some("57P01"))))
           }
           val worker=new Worker(lanes,annotator,embedder,config,IndexProfileCatalog.current(config),ModelAdmission.make(config.indexing).unsafeRunSync(),
             logstage.IzLogger(),ModelFixtures.failureBackoff,ModelFixtures.snapshots,Worker.Leases(2.seconds,100.millis,Duration.Zero,5.seconds))
@@ -103,7 +104,7 @@ final class PoolWiringTest extends munit.FunSuite {
           val slow=new CountDownLatch(1)
           val claimHolder=latched(executor,slow,1)(f => db.background.transaction(f))
           try {
-            assertEquals(intercept[RuntimeFailure](db.background.transactionWithin(Deadline.now+200.millis)(_ => ())).code,"admission-timeout")
+            assertEquals(intercept[StorageFailure](db.background.transactionWithin(Deadline.now+200.millis)(_ => ())),PostgresFailures.failure(RuntimeFailure("admission-timeout")))
             assert(background.renew(claimed,300),"renewed while every shared permit is held")
           } finally slow.countDown()
           claimHolder.foreach(_.get(10,TimeUnit.SECONDS))
@@ -151,7 +152,7 @@ final class PoolWiringTest extends munit.FunSuite {
           val annotator=new ScriptedAnnotator {
             def annotate(owner: String,window: ProblemPassages.Window,previous: Option[ProblemPassages.Carry]): IO[ProblemPassages.Decision] =
               IO(annotating.incrementAndGet()) *> (IO.blocking(lanes.claim(background.knownProfiles,ClaimScope.Owner("c"),300,LargeJobs.Skipped)) *> IO(renewed)).iterateUntil(identity) *>
-                IO.raiseError(JdbcFailure("database-unavailable",Some("57P01")))
+                IO.raiseError(PostgresFailures.failure(JdbcFailure("database-unavailable",Some("57P01"))))
           }
           val worker=new Worker(lanes,annotator,embedder,config,IndexProfileCatalog.current(config),ModelAdmission.make(config.indexing).unsafeRunSync(),
             logstage.IzLogger(),ModelFixtures.failureBackoff,ModelFixtures.snapshots,Worker.Leases(2.seconds,100.millis,Duration.Zero,5.seconds))

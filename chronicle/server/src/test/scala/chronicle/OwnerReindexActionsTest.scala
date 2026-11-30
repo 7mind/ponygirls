@@ -228,7 +228,7 @@ final class OwnerReindexActionsTest extends munit.FunSuite {
     List(ConnectionFault.None,ConnectionFault.CreateSavepoint,ConnectionFault.RollbackSavepoint,ConnectionFault.ReleaseSavepoint).foreach { fault => database { c =>
       c.archive.ingest("a",Fixtures.snapshot()); val request=envelope(plan(c)); val before=ownerRows(c,"a")
       observed(c,sql => if(fault==ConnectionFault.None && sql.startsWith("INSERT INTO ch_mutations")) throw new SQLException("synthetic receipt fault"),(sql,_) => if(fault==ConnectionFault.RollbackSavepoint && sql.startsWith("INSERT INTO ch_jobs(")) throw DomainError("conflict","synthetic handler conflict"),fault) { auth =>
-        intercept[SQLException](auth.mutate(c.owner,request))
+        intercept[StorageFailure](auth.mutate(c.owner,request))
         assertEquals(ownerRows(c,"a"),before); assertEquals(receiptCount(c,request.requestId),0L)
       }
     }}
@@ -237,7 +237,7 @@ final class OwnerReindexActionsTest extends munit.FunSuite {
     c.archive.ingest("a",Fixtures.snapshot())
     c.db.transaction(x => Sql.exec(x,"UPDATE ch_jobs SET fence=? WHERE session_id IN(SELECT id FROM ch_sources WHERE owner='a')",Long.MaxValue))
     val request=envelope(plan(c)); val before=ownerRows(c,"a")
-    assertEquals(intercept[SQLException](c.auth.mutate(c.owner,request)).getSQLState,"22003")
+    assertEquals(intercept[StorageFailure](c.auth.mutate(c.owner,request)).state,Some("22003"))
     assertEquals(ownerRows(c,"a"),before); assertEquals(receiptCount(c,request.requestId),0L)
   }}
   test("Effectual GoodCommunication: delayed original cannot execute after actual A to AB to A selection restoration") { database { c =>

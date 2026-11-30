@@ -540,15 +540,11 @@ object Http {
   /** The reverse proxy in front of Chronicle is local: only a loopback peer may name the client address. */
   def loopback(peer: String): Boolean = try java.net.InetAddress.ofLiteral(peer).isLoopbackAddress catch { case _: IllegalArgumentException => false }
   def retryAfterSeconds(wait: java.time.Duration): Long = math.max(1L,wait.getSeconds+(if(wait.getNano>0) 1L else 0L))
-  /** A database the request may find available again (restart-robustness spec §5 B7): a full, timed-out or closed admission,
-    * a connection the pool could not supply by its deadline (a fenced role's 28000 included) or a connection-class
-    * SQLSTATE (08xxx, 57P01-57P03). REST answers 503 `unavailable` with Retry-After [[unavailableRetryAfterSeconds]]. */
-  def databaseUnavailable(error: Throwable): Boolean = error match {
-    case ponygirls.runtime.RuntimeFailure("admission-full" | "admission-timeout" | "runtime-closed") => true
-    case ponygirls.runtime.JdbcFailure("connection-unavailable",_) => true
-    case ponygirls.runtime.JdbcFailure(_,Some(state)) => state.startsWith("08") || Set("57P01","57P02","57P03").contains(state)
-    case _ => false
-  }
+  /** The storage failures of a store the request may find available again (restart-robustness spec §5 B7): it cannot take
+    * the request now, or this process's access to it is closing. REST answers 503 `unavailable` with Retry-After
+    * [[unavailableRetryAfterSeconds]]. */
+  private[chronicle] val unavailableClasses: Set[StorageFailureClass] = Set(StorageFailureClass.Unavailable,StorageFailureClass.Closed)
+  def databaseUnavailable(error: Throwable): Boolean = StorageFailure.classOf(error).exists(unavailableClasses)
   val unavailableRetryAfterSeconds = 5L
   /** A sign-in attempt's response, and whether it established a session (its slot is then given back). */
   private final case class SignInAnswer(response: Response[IO],established: Boolean)

@@ -7,6 +7,38 @@ import java.util.UUID
 /** What the worker suites read of a job beside the archive's port: its claims and its annotation ledger. */
 final case class WorkerEvidence(claims: Int,reservations: Int,rejections: Int)
 
+/** An operation of the archive's ports that a case can make its store fail. */
+enum StoreOperation {
+  /** `claim` and `claimInLane`. */
+  case Claim
+  /** `fail`: the record of an attempt's failure. */
+  case Fail
+  /** `reserveAnnotation`: the authorization of a window's call. */
+  case ReserveAnnotation
+  /** `rejectAnnotation`: the record of a rejected answer. */
+  case RejectAnnotation
+}
+/** What became of an operation its store failed. */
+enum FaultEffect {
+  /** Nothing of the operation took effect. */
+  case Refused
+  /** The operation took effect, and its caller is told that it failed. */
+  case Lost
+}
+/** A failure a case asks of its store: the next `times` executions of `operation` fail with a storage failure of
+  * `failureClass`; the ones after them run as usual. */
+final case class StoreFault(operation: StoreOperation,failureClass: StorageFailureClass,effect: FaultEffect,times: Int)
+/** How the worker's lines name a failure its store raised (StorageFailure.reported, StorageFailure.state): each store's own. */
+final case class FaultNames(exceptionClass: String,state: Option[String]) {
+  /** The names in a line that carries both, as a regular expression. */
+  def pattern: String = {
+    val quoted=java.util.regex.Pattern.quote(exceptionClass); val sqlState=state.getOrElse("unavailable")
+    s"exceptionClass=$quoted sqlState=$sqlState"
+  }
+}
+/** What the in-memory store reports as the origin of a failure it raised. */
+final class MemoryFault(operation: StoreOperation) extends RuntimeException(s"the in-memory store failed $operation")
+
 /** One empty store for one case of a contract suite: its ports, and what a case arranges or observes that no port gives.
   * A suite states its behaviour once against this trait; both backends honour every member. */
 trait ContractStore {
@@ -43,6 +75,13 @@ trait ContractStore {
   def retire(generation: UUID): Unit
   /** Runs `body` while the generation carries an old-format label without being retired (a leftover), then restores it. */
   def leftover(generation: UUID)(body: => Unit): Unit
+
+  /** From now on the store fails as `fault` says, in every archive `opened` afterwards; a new fault replaces the one
+    * before. In memory the double raises the class. PostgreSQL ends the operation's statement with the SQLSTATE of the
+    * class (a trigger raises it, as the server would), or loses the reply to the operation's COMMIT, so that the production
+    * classifier makes the failure; it refuses (`test`) a fault that no statement of the operation ends with. Returns how
+    * the worker's lines name the failure on this store. */
+  def failing(fault: StoreFault): FaultNames
 
   /** The head revision as it was stored (no production read materializes a whole revision). */
   def headSnapshot(reader: String,id: UUID): IngestRequest
@@ -88,6 +127,7 @@ final class MemoryStore(val config: Config) extends ContractStore {
   def retry(job: UUID): Unit = value.retryJob(job)
   def retarget(owner: String,profile: String): Unit = value.retainTarget(owner,profile)
   def purge(id: UUID): Unit = value.purge(id)
+  def failing(fault: StoreFault): FaultNames = { value.failing(fault); FaultNames(classOf[MemoryFault].getName,None) }
   def retire(generation: UUID): Unit = value.retireGeneration(generation)
   def leftover(generation: UUID)(body: => Unit): Unit = value.leftover(generation)(body)
   def headSnapshot(reader: String,id: UUID): IngestRequest = value.headSnapshot(reader,id)

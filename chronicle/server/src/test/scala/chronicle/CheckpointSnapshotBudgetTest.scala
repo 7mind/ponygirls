@@ -75,8 +75,8 @@ class CheckpointSnapshotBudgetTest extends munit.FunSuite {
     // Updates the legacy snapshot column: pinned to the legacy layout (EpochSchemaTest covers epoch revisions).
     val receipt=new PostgresArchive(db,config,RevisionLayoutPolicy.Legacy).ingest("a",Fixtures.snapshot())
     List("snapshot=jsonb_set(snapshot,'{metadata,title}',to_jsonb('changed metadata'::text))","binding_id=gen_random_uuid()").foreach { replacement =>
-      val error=intercept[java.sql.SQLException](db.transaction(c => Sql.exec(c,s"UPDATE ch_revisions SET $replacement WHERE session_id=? AND revision=1",receipt.sessionId)))
-      assertEquals(error.getSQLState,"23514")
+      val error=intercept[StorageFailure](db.transaction(c => Sql.exec(c,s"UPDATE ch_revisions SET $replacement WHERE session_id=? AND revision=1",receipt.sessionId)))
+      assertEquals(error.state,Some("23514"))
     }
   }}
   test("GoodCommunication: logical INSERT SELECT roundtrip changes physical xmin but preserves source binding and accepted work") { CurrentIndexDatabase.withDatabase { (config,db,_) =>

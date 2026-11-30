@@ -53,6 +53,28 @@ final class DummyArchive(config: Config,catalog: IndexProfileCatalog) extends Se
   private val failedStages=mutable.Map.empty[UUID,IndexingStage]
   private val partials=mutable.Map.empty[(UUID,UUID,Long,Int),(Int,AnnotationPartial)]
   private val activeChains=mutable.Map.empty[(UUID,UUID,Long,Int),Option[UUID]]
+  /** The fault a case asked for (ContractStore.failing) and how many of its failures are still to come. */
+  private var fault=Option.empty[StoreFault]
+  private var faultsLeft=0
+  def failing(value: StoreFault): Unit = synchronized { fault=Some(value); faultsLeft=value.times }
+  /** What the operations a fault can fail write. */
+  private def written = (jobs.toList.map((id,job) => id -> job.copy()),failedStages.toMap,annotationAttempts.toMap,activeChains.toMap)
+  /** `run` as the store's `operation` under the armed fault: when it wrote (`took`: by its result, else by what it
+    * changed), it is failed with the fault's class, a refused one undone first. One that wrote nothing fails nothing, as a
+    * statement that changes no row. */
+  private def faulted[A](operation: StoreOperation,took: A => Option[Boolean]=(_: A) => None)(run: => A): A = fault.filter(value => value.operation==operation && faultsLeft>0) match {
+    case None => run
+    case Some(value) =>
+      val before=written
+      val result=run
+      if(!took(result).getOrElse(written!=before)) result else {
+        if(value.effect==FaultEffect.Refused) {
+          before._1.foreach { (id,was) => val job=jobs(id); job.claim=was.claim; job.state=was.state; job.attempts=was.attempts; job.lease=was.lease; job.completed=was.completed; job.total=was.total }
+          failedStages.clear(); failedStages++=before._2; annotationAttempts.clear(); annotationAttempts++=before._3; activeChains.clear(); activeChains++=before._4
+        }
+        faultsLeft-=1; throw StorageFailure(value.failureClass,None,new MemoryFault(operation))
+      }
+  }
   def failureStage(jobId: UUID): Option[IndexingStage] = synchronized(failedStages.get(jobId))
   def acceptedParts(jobId: UUID,stage: IndexingStage): Int = synchronized(acceptedWork.keys.count(slot => slot._1==jobId && slot._3==stage))
   def workerEvidence(jobId: UUID): WorkerEvidence = synchronized {
@@ -95,8 +117,8 @@ final class DummyArchive(config: Config,catalog: IndexProfileCatalog) extends Se
     }
   }
   def authorizeModelDispatch(claim: Claim): Unit = synchronized(authorized(claim,false))
-  def reserveAnnotation(claim: Claim,key: CheckpointKey): AnnotationReservation = synchronized(reserve(claim,key,false,false))
-  def reserveAnnotation(claim: Claim,key: CheckpointKey,prefix: Boolean): AnnotationReservation = synchronized(reserve(claim,key,true,prefix))
+  def reserveAnnotation(claim: Claim,key: CheckpointKey): AnnotationReservation = synchronized(faulted(StoreOperation.ReserveAnnotation)(reserve(claim,key,false,false)))
+  def reserveAnnotation(claim: Claim,key: CheckpointKey,prefix: Boolean): AnnotationReservation = synchronized(faulted(StoreOperation.ReserveAnnotation)(reserve(claim,key,true,prefix)))
   private def record(claim: Claim,key: CheckpointKey,attempt: Int,update: Attempt => Option[Attempt]): Int = {
     Check(attempt>=1 && attempt<=AnnotationAttempts.reservationLimit,"internal","invalid annotation reservation")
     val slot=(claim.jobId,claim.runId,annotationEpochs.getOrElse(claim.jobId,0L),key.window,attempt)
@@ -110,10 +132,10 @@ final class DummyArchive(config: Config,catalog: IndexProfileCatalog) extends Se
     rejected
   }
   def rejectAnnotation(claim: Claim,key: CheckpointKey,attempt: Int,reason: String): Int = rejectAnnotation(claim,key,attempt,reason,false)
-  def rejectAnnotation(claim: Claim,key: CheckpointKey,attempt: Int,reason: String,prefix: Boolean): Int = synchronized {
+  def rejectAnnotation(claim: Claim,key: CheckpointKey,attempt: Int,reason: String,prefix: Boolean): Int = synchronized(faulted(StoreOperation.RejectAnnotation) {
     authorized(claim,prefix); AnnotationAttempts.validate(key); AnnotationAttempts.validateReason(reason)
     record(claim,key,attempt,stored => Option.when(stored.reason.forall(_==reason))(stored.copy(reason=Some(reason))))
-  }
+  })
   def loadPartial(claim: Claim,key: CheckpointKey): PartialLoad = synchronized {
     authorized(claim,false)
     val (epoch,previous)=ledger(claim,key,true); val slot=(claim.jobId,claim.runId,epoch,key.window)
@@ -235,7 +257,8 @@ final class DummyArchive(config: Config,catalog: IndexProfileCatalog) extends Se
     SessionInfo(view,id,h.owner,h.revision,h.indexed,r.metadata,r.source,r.completion,r.redacted)
   }
   def headSnapshot(reader: String,id: UUID): IngestRequest = synchronized(head(reader,id).request)
-  def claim(profiles: Set[String],scope: ClaimScope,leaseSeconds: Int,large: LargeJobs): Option[Claim] = synchronized {
+  def claim(profiles: Set[String],scope: ClaimScope,leaseSeconds: Int,large: LargeJobs): Option[Claim] = synchronized(faulted(StoreOperation.Claim,(taken: Option[Claim]) => Some(taken.nonEmpty))(claimed(profiles,scope,leaseSeconds,large)))
+  private def claimed(profiles: Set[String],scope: ClaimScope,leaseSeconds: Int,large: LargeJobs): Option[Claim] = {
     Check(profiles.nonEmpty && leaseSeconds>=0,"invalid","invalid claim profiles or lease"); profiles.foreach(catalog.resolve)
     def eligible(j: Job): Boolean = {
       val c=j.claim; val selected=target(c.owner)
@@ -347,8 +370,8 @@ final class DummyArchive(config: Config,catalog: IndexProfileCatalog) extends Se
     if(!terminal && headRevision(c)>c.revision) supersede(j)
     else { j.state=if(terminal) JobState.Failed else JobState.Queued; j.lease=Instant.EPOCH; stage.fold(failedStages.remove(c.jobId))(value => failedStages.put(c.jobId,value)); () }
   }
-  def fail(c: Claim,code: String): Unit = synchronized(failed(c,code,None))
-  def fail(c: Claim,code: String,stage: IndexingStage): Unit = synchronized(failed(c,code,Some(stage)))
+  def fail(c: Claim,code: String): Unit = synchronized(faulted(StoreOperation.Fail)(failed(c,code,None)))
+  def fail(c: Claim,code: String,stage: IndexingStage): Unit = synchronized(faulted(StoreOperation.Fail)(failed(c,code,Some(stage))))
   private def ownerHeads(owner: String): List[Head] = sources.values.filter(h => h.owner==owner && !removed(h.id)).toList.sortBy(_.id.toString)
   private def ready(h: Head,profile: String): Boolean = published.get(h.id).exists(p => p._1.revision==h.revision && p._3==profile)
   def preview(owner: String): OwnerReindexPreview = synchronized {

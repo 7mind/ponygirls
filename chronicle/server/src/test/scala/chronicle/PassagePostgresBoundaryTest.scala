@@ -52,7 +52,7 @@ class PassagePostgresBoundaryTest extends munit.FunSuite {
     }
     try {
       val before=census(db,receipt.sessionId)
-      intercept[java.sql.SQLException](archive.publishProblems(current,publication))
+      intercept[StorageFailure](archive.publishProblems(current,publication))
       assertEquals(census(db,receipt.sessionId),before)
     } finally db.transaction { c => Sql.exec(c,"DROP TRIGGER ch_test_reject_span ON ch_problem_spans"); Sql.exec(c,"DROP FUNCTION ch_test_reject_span()") }
     assert(archive.publishProblems(current,publication)); assertEquals(archive.passages("a",receipt.sessionId,0,100,None).total,1L)
@@ -74,7 +74,7 @@ class PassagePostgresBoundaryTest extends munit.FunSuite {
       val spans=reader.passageSpans("a",receipt.sessionId,expected.passages.head.id,100,100,Some(view))
       assertEquals(spans.spans.size,60); assertEquals(spans.total,160L)
       assertEquals(reader.passageSpans("a",receipt.sessionId,expected.passages.head.id,Int.MaxValue,100,Some(view)).spans,Nil)
-      intercept[java.sql.SQLException](reader.headSnapshot("a",receipt.sessionId))
+      intercept[StorageFailure](reader.headSnapshot("a",receipt.sessionId))
     } finally db.transaction { c => Sql.exec(c,s"DROP OWNED BY $role"); Sql.exec(c,s"DROP ROLE $role") }
   }}
   test("Effectual GoodCommunication: purge cascades problem metadata/spans/links together with generations and chunks") { OwnerProfilePostgres.withDatabase { (config,db,archive,catalog) =>
