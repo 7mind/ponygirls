@@ -388,6 +388,10 @@ object ClaimOrderSetting {
   * superseded). A hold is the store's state: every archive opened on the store honours it. */
 trait SessionArchive extends IndexCheckpoints {
   def knownProfiles: Set[String]
+  /** With each revision it stores, the archive stores the revision's lexical projection, which the archive index's
+    * literal matching reads: of each message text and of each metadata value (ArchiveProjection.metadataValues), the
+    * fragments of its case fold, ArchiveProjection.fragments of [[TextFold.fold]]. The fold and the cut are stored data
+    * that the port fixes (owner decision Q254): every backend stores the same fragments. */
   def ingest(owner: String, request: IngestRequest): IngestReceipt
   def session(reader: String, id: UUID): SessionInfo
   /** A claim of today's order (`indexing.claimOrder` "source-id"): the owners in `scope`, in the order of their ids, are each
