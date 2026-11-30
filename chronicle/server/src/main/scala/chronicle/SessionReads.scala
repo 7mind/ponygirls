@@ -39,7 +39,7 @@ import java.util.UUID
   *    first ''the session's view'', a derived value: `{"revision","published","indexed"}`, the head revision, the
   *    published generation and its revision (both `null` while nothing is published or the owner's indexing is off).
   *
-  * A failure of the store itself is a [[StorageFailure]]; an inconsistency of what it holds is `projection`. */
+  * A failure of the store itself is a [[StorageFailure]]; an inconsistency of what it holds is `projection` or `internal`. */
 trait SessionReads extends PassageReader with MessageSearchReader with ContextReader {
   /** The session as its default view shows it: the view, the owner, the head revision, the revision of the published
     * generation (None while nothing is published or the owner's indexing is off), and the metadata, source identity,
