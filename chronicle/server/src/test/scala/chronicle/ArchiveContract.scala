@@ -4,11 +4,16 @@ import java.util.UUID
 import java.time.Instant
 import scala.collection.mutable
 
-/** What the in-memory archive keeps of a claimed attempt: whether it committed progress. */
-final class MemoryAttempt extends ClaimAttempt {
+/** What the in-memory archive keeps of a claimed attempt: the resume hint its claim handed out (`resumeRange`: the part
+  * of a publication's last phase in which its job's last transient failure stopped), the part it stops in itself, and
+  * whether it committed progress. */
+final class MemoryAttempt(val resumeRange: Option[Int]) extends ClaimAttempt {
   private val advanced=new java.util.concurrent.atomic.AtomicBoolean(false)
+  private val stopped=new java.util.concurrent.atomic.AtomicReference[Option[Int]](None)
   def advance(): Unit = advanced.set(true)
   def progressed: Boolean = advanced.get
+  def stoppedAt(range: Int): Unit = { stopped.compareAndSet(None,Some(range)); () }
+  def stoppedRange: Option[Int] = stopped.get
   override def toString: String = "MemoryAttempt"
 }
 /** The in-memory archive. `clock` is the store's clock: leases and holds are judged by it alone, as PostgreSQL judges them
@@ -47,8 +52,12 @@ final class DummyArchive(config: Config,catalog: IndexProfileCatalog,clock: java
   }
   private final case class Head(id: UUID,owner: String,var request: IngestRequest,var revision: Int,var indexed: Option[Int])
   /** A job as the queue keeps it. `until`: the end of its lease while Running, of its hold while Queued (None: no hold);
-    * `error`: the code of its last recorded failure; `consecutive`: its failures in a row without progress. */
-  private final case class Job(var claim: Claim,var state: JobState,var attempts: Int,var until: Option[Instant],var completed: Int,var total: Option[Int],var error: Option[String],var consecutive: Int)
+    * `error`: the code of its last recorded failure; `consecutive`: its failures in a row without progress; `range`: the
+    * resume hint its next claim hands out (ClaimAttempt). */
+  private final case class Job(var claim: Claim,var state: JobState,var attempts: Int,var until: Option[Instant],var completed: Int,var total: Option[Int],var error: Option[String],var consecutive: Int,var range: Option[Int]=None)
+  /** The hint a hold leaves (PostgresArchive's `transient_range`): the part the attempt stopped in; without one the
+    * job's earlier hint, unless the attempt committed progress. */
+  private def stopped(j: Job,attempt: MemoryAttempt): Option[Int] = attempt.stoppedRange.orElse(if(attempt.progressed) None else j.range)
   private def now: Instant = clock.instant()
   /** A valid lease (Jobs.leased): Running before the lease's end. A lease has ended once the clock is at its end. */
   private def leased(j: Job): Boolean = j.state==JobState.Running && j.until.exists(_.isAfter(now))
@@ -80,7 +89,11 @@ final class DummyArchive(config: Config,catalog: IndexProfileCatalog,clock: java
   /** The fault a case asked for (ContractStore.failing) and how many of its failures are still to come. */
   private var fault=Option.empty[StoreFault]
   private var faultsLeft=0
-  def failing(value: StoreFault): Unit = synchronized { fault=Some(value); faultsLeft=value.times }
+  def failing(value: StoreFault): Unit = synchronized {
+    // A part of a publication is refused whole: its reply is not lost (PostgresFaults.state refuses the same).
+    Check(value.effect==FaultEffect.Refused || !StoreOperation.staged(value.operation),"test",s"the in-memory archive fails no ${value.operation} ${value.effect}")
+    fault=Some(value); faultsLeft=value.times
+  }
   /** What the operations a fault can fail write. */
   private def written = (jobs.toList.map((id,job) => id -> job.copy()),failedStages.toMap,annotationAttempts.toMap,activeChains.toMap,partials.toMap)
   /** `run` as the store's `operation` under the armed fault: when it wrote (`took`: by its result, else by what it
@@ -93,7 +106,7 @@ final class DummyArchive(config: Config,catalog: IndexProfileCatalog,clock: java
       val result=run
       if(!took(result).getOrElse(written!=before)) result else {
         if(value.effect==FaultEffect.Refused) {
-          before._1.foreach { (id,was) => val job=jobs(id); job.claim=was.claim; job.state=was.state; job.attempts=was.attempts; job.until=was.until; job.completed=was.completed; job.total=was.total; job.error=was.error; job.consecutive=was.consecutive }
+          before._1.foreach { (id,was) => val job=jobs(id); job.claim=was.claim; job.state=was.state; job.attempts=was.attempts; job.until=was.until; job.completed=was.completed; job.total=was.total; job.error=was.error; job.consecutive=was.consecutive; job.range=was.range }
           failedStages.clear(); failedStages++=before._2; annotationAttempts.clear(); annotationAttempts++=before._3; activeChains.clear(); activeChains++=before._4
           partials.clear(); partials++=before._5
         }
@@ -115,7 +128,7 @@ final class DummyArchive(config: Config,catalog: IndexProfileCatalog,clock: java
   def writtenOf(jobId: UUID): List[String] = synchronized {
     val job=jobs(jobId)
     def rows[K](kept: Iterator[(K,Any)])(of: K => UUID): List[String] = kept.collect { case (slot,value) if of(slot)==jobId => s"$slot|$value" }.toList.sorted
-    s"${job.state}|${job.attempts}|${job.claim.fence}|${job.claim.runId}|${job.error}|${failedStages.get(jobId)}|${job.consecutive}|${job.until}|${job.completed}|${job.total}"::
+    s"${job.state}|${job.attempts}|${job.claim.fence}|${job.claim.runId}|${job.error}|${failedStages.get(jobId)}|${job.consecutive}|${job.range}|${job.until}|${job.completed}|${job.total}"::
       rows(annotationAttempts.iterator)(_._1):::rows(partials.iterator)(_._1):::rows(activeChains.iterator)(_._1):::
       rows(acceptedWork.iterator.map((slot,work) => slot -> (work._1,IndexCheckpoints.hash(work._2))))(_._1)
   }
@@ -129,7 +142,7 @@ final class DummyArchive(config: Config,catalog: IndexProfileCatalog,clock: java
   def retryJob(jobId: UUID): Unit = synchronized {
     val job=jobs(jobId)
     if(job.state==JobState.Complete) { job.claim=job.claim.copy(runId=UUID.randomUUID()); failedStages.remove(jobId); job.error=None }
-    job.state=JobState.Queued; job.attempts=0; job.claim=job.claim.copy(fence=job.claim.fence+1); job.until=None; job.consecutive=0; job.completed=0; job.total=None
+    job.state=JobState.Queued; job.attempts=0; job.claim=job.claim.copy(fence=job.claim.fence+1); job.until=None; job.consecutive=0; job.range=None; job.completed=0; job.total=None
     annotationEpochs(jobId)=annotationEpochs.getOrElse(jobId,0L)+1
     partials.filterInPlace((slot,_) => slot._1!=jobId)
   }
@@ -221,20 +234,22 @@ final class DummyArchive(config: Config,catalog: IndexProfileCatalog,clock: java
     acceptedWork.get((claim.jobId,claim.runId,key.stage,key.window,key.part)).map { (input,value) =>
       if(input!=key.inputHash) throw new CheckpointInputMismatch
       value
-    }
+    }.orElse(publications.referenced(claim,key))
   }
-  /** The in-memory archive keeps no work reusable across runs: every run computes its own. */
-  def windowWork(claim: Claim,key: CheckpointKey): Option[WindowWork] = checkpoint(claim,key).map(WindowWork.Accepted(_))
+  /** The run's accepted work, else another run's for the key's content, recorded as the run's reference
+    * (MemoryPublications.reuse). */
+  def windowWork(claim: Claim,key: CheckpointKey): Option[WindowWork] = synchronized(checkpoint(claim,key).map(WindowWork.Accepted(_)).orElse(publications.reuse(claim,key).map(WindowWork.Reused(_))))
   def discardCheckpoints(claim: Claim,stage: IndexingStage,window: Int): Int = synchronized {
     Check(valid(claim),"stale-claim","indexing claim is no longer current")
     val slots=acceptedWork.keys.filter(slot => slot._1==claim.jobId && slot._2==claim.runId && slot._3==stage && slot._4==window).toList
     acceptedWork--=slots
-    slots.size
+    slots.size+publications.discarded(claim,stage,window)
   }
   /** An accepted part is progress of the attempt, as PostgresArchive counts it. */
   def checkpoint(claim: Claim,key: CheckpointKey,value: io.circe.Json): Unit = synchronized { accepted(claim,key,value); attemptOf(claim).advance() }
   private def accepted(claim: Claim,key: CheckpointKey,value: io.circe.Json): Unit = {
     Check(valid(claim),"stale-claim","indexing claim is no longer current")
+    publications.accepting(claim,key)
     val slot=(claim.jobId,claim.runId,key.stage,key.window,key.part)
     acceptedWork.get(slot).foreach { (input,stored) => Check(input==key.inputHash && IndexCheckpoints.hash(stored)==IndexCheckpoints.hash(value),"internal","immutable checkpoint output mismatch") }
     acceptedWork(slot)=(key.inputHash,value)
@@ -253,7 +268,7 @@ final class DummyArchive(config: Config,catalog: IndexProfileCatalog,clock: java
       case j if j.state==JobState.Failed && j.error.contains(Jobs.transientCode) => TransientOutcome.Exhausted(j.consecutive)
     }.getOrElse(TransientOutcome.Ended) else {
       val j=jobs(c.jobId)
-      def record(consecutive: Int): Unit = { j.attempts-=1; j.error=Some(Jobs.transientCode); j.consecutive=consecutive; stage.fold(failedStages.remove(c.jobId))(value => failedStages.put(c.jobId,value)); () }
+      def record(consecutive: Int): Unit = { j.attempts-=1; j.error=Some(Jobs.transientCode); j.consecutive=consecutive; j.range=stopped(j,attemptOf(c)); stage.fold(failedStages.remove(c.jobId))(value => failedStages.put(c.jobId,value)); () }
       FailureRecord.transient(c.revision,headRevision(c),j.consecutive,attemptOf(c).progressed) match {
         case FailureRecord.Transient.Superseded => supersede(j); TransientOutcome.Ended
         case FailureRecord.Transient.Exhausted(consecutive) => j.state=JobState.Failed; j.until=None; record(consecutive); TransientOutcome.Exhausted(consecutive)
@@ -272,7 +287,7 @@ final class DummyArchive(config: Config,catalog: IndexProfileCatalog,clock: java
       case j if j.state==JobState.Failed && j.error.contains(code) => ProviderOutcome.Failed(j.consecutive,None)
     }.getOrElse(ProviderOutcome.Ended) else {
       val j=jobs(c.jobId)
-      def record(consecutive: Int,refund: Int): Unit = { j.attempts-=refund; j.error=Some(code); j.consecutive=consecutive; failedStages.put(c.jobId,failure.stage); () }
+      def record(consecutive: Int,refund: Int): Unit = { j.attempts-=refund; j.error=Some(code); j.consecutive=consecutive; j.range=stopped(j,attemptOf(c)); failedStages.put(c.jobId,failure.stage); () }
       FailureRecord.provider(c.revision,headRevision(c),j.attempts,j.consecutive,attemptOf(c).progressed,failure) match {
         case FailureRecord.Provider.Failed(consecutive,limit,refund) => j.state=JobState.Failed; j.until=None; record(consecutive,refund); ProviderOutcome.Failed(consecutive,Some(limit))
         case FailureRecord.Provider.Superseded => supersede(j); ProviderOutcome.Ended
@@ -328,6 +343,7 @@ final class DummyArchive(config: Config,catalog: IndexProfileCatalog,clock: java
         Check(h.revision==r.expectedRevision,"conflict","revision mismatch")
         h.request=SnapshotProjection(r); h.revision+=1
         revisions((h.id,h.revision))=h.request; revisionIdentities((h.id,h.revision))=UUID.randomUUID()
+        publications.ingested(h.id,h.revision,revisions.get((h.id,h.revision-1)),h.request)
         // Jobs.switched: the unfinished jobs of older revisions end superseded, but a Running one with a valid lease.
         jobs.values.filter(j => j.claim.sessionId==h.id && j.claim.revision<h.revision && Set(JobState.Queued,JobState.Running)(j.state) && !leased(j)).foreach(supersede)
         // Like PostgresArchive.claim: indexing carries the envelope and a reader of the messages.
@@ -358,7 +374,7 @@ final class DummyArchive(config: Config,catalog: IndexProfileCatalog,clock: java
     jobs.values.filter(j => eligible(j) && j.state==JobState.Running && !leased(j) && j.attempts>=Jobs.attemptLimit).foreach { j => j.state=JobState.Failed; j.error=Some("lease-exhausted"); j.until=None; j.claim=j.claim.copy(fence=j.claim.fence+1); failedStages.remove(j.claim.jobId) }
     // Jobs.claimable: Queued and not held, or Running with an ended lease. The job's last failure and its count stay.
     jobs.values.find(j => eligible(j) && older(j).isEmpty && j.attempts<Jobs.attemptLimit && ((j.state==JobState.Queued && !held(j)) || (j.state==JobState.Running && !leased(j)))).map { j =>
-      j.state=JobState.Running; j.attempts+=1; j.claim=j.claim.copy(fence=j.claim.fence+1,targetEpoch=target(j.claim.owner).epoch,attempt=new MemoryAttempt)
+      j.state=JobState.Running; j.attempts+=1; j.claim=j.claim.copy(fence=j.claim.fence+1,targetEpoch=target(j.claim.owner).epoch,attempt=new MemoryAttempt(j.range))
       j.until=Some(now.plusSeconds(leaseSeconds)); j.completed=0; j.total=None; j.claim
     }
   }
@@ -385,21 +401,40 @@ final class DummyArchive(config: Config,catalog: IndexProfileCatalog,clock: java
     if(!valid(c)) false else { val j=jobs(c.jobId); j.until=Some(now.plusSeconds(leaseSeconds)); if(attemptOf(c).progressed) j.consecutive=0; true }
   }
   def publish(c: Claim,chunks: List[IndexedChunk]): Boolean = publishProblems(c,ProblemsPublication.rows(TestPublications.from(c,chunks)))
-  /** Stages in memory: the rows collected into the oracle's publication, validated by it, published at once. */
-  def publishProblems(c: Claim,rows: ProblemRows): Boolean = synchronized {
-    if(!valid(c)) false else { val publication=ProblemsPublication.collect(rows); publishGeneration(c,publication.chunks,IndexPolicy.ContextAwareProblemsV1,PassageFormat.ContextAwareProblems,Some(publication)) }
-  }
-  /** Nothing to retire: the dummy archive has no search rows. */
+  /** Staged in memory part by part and switched (MemoryPublications.publish): resumable by the job's run, a root or
+    * the next version of the parent's lineage. */
+  def publishProblems(c: Claim,rows: ProblemRows): Boolean = synchronized(valid(c) && publications.publish(c,rows,attemptOf(c)))
+  /** Nothing is left to remove: the in-memory archive keeps no search entries, and the switch of an explicit rebuild's
+    * publication drops the rows of the generations it retires at once. */
   def retire(c: Claim): Unit = ()
-  /** Every publication of this archive is a root. */
-  def publicationParent(c: Claim): Option[PublicationParent] = None
-  private def publishGeneration(c: Claim,chunks: List[IndexedChunk],policy: IndexPolicy,format: PassageFormat,problems: Option[ProblemsPublication]): Boolean = synchronized {
+  def publicationParent(c: Claim): Option[PublicationParent] = synchronized(publications.parent(c))
+  /** What the publications read and change of this archive (MemoryPublications.Archive). */
+  private val publications=new MemoryPublications(config,new MemoryPublications.Archive {
+    def current(claim: Claim): Boolean = valid(claim)
+    def leased(claim: Claim): Boolean = jobs.get(claim.jobId).exists(j => j.claim==claim && DummyArchive.this.leased(j))
+    def requirePolicy(claim: Claim): Unit = Check(catalog.resolve(claim.profile).policy==IndexPolicy.ContextAwareProblemsV1,"invalid","publication payload does not match profile policy")
+    def job(id: UUID): Option[MemoryPublications.Queued] = jobs.get(id).map(j => MemoryPublications.Queued(j.claim.sessionId,j.claim.profile,j.claim.revision,j.claim.runId))
+    def published(session: UUID): Option[MemoryPublications.Published] = for { (view,_,profile) <- DummyArchive.this.published.get(session); id <- view.generationId; stored <- generations.get(id) }
+      yield MemoryPublications.Published(id,view.revision,profile,retired(id),stored.format.contains(PassageFormat.ContextAwareProblems))
+    def content(generation: UUID): Option[ProblemsPublication] = generations.get(generation).flatMap(_.problems)
+    def accepted(slot: MemoryPublications.Slot): Option[io.circe.Json] = acceptedWork.get(slot).map(_._2)
+    def rebuilding(claim: Claim): Boolean = rebuilds.values.exists(_.members.exists(member => member.jobId==claim.jobId && member.runId==claim.runId))
+    def retiring(claim: Claim): Boolean = rebuilds.exists { case ((owner,_),value) => owner==claim.owner && value.epoch==claim.targetEpoch && value.result.targetProfile==claim.profile && !value.retirement(claim.sessionId) && value.members.exists(member => member.sessionId==claim.sessionId && member.revision<=claim.revision) }
+    def supersede(claim: Claim): Unit = DummyArchive.this.supersede(jobs(claim.jobId))
+    def switch(claim: Claim,generation: UUID,rows: ProblemsPublication): Boolean = publishGeneration(claim,generation,rows.chunks,IndexPolicy.ContextAwareProblemsV1,PassageFormat.ContextAwareProblems,Some(rows))
+    def refuse(part: StoreOperation => Boolean): Unit = fault.filter(value => part(value.operation) && faultsLeft>0).foreach { value => faultsLeft-=1; throw StorageFailure(value.failureClass,None,new MemoryFault(value.operation)) }
+  })
+  /** The generation the job's current run has staged (ContractStore.staged) and the references of that run
+    * (ContractStore.references). */
+  def stagedGeneration(job: UUID): Option[UUID] = synchronized(publications.stagedBy(job))
+  def referenceRecords(job: UUID): Map[(IndexingStage,Int,Int),(UUID,Int,Int)] = synchronized(publications.referencesOf(job))
+  private def publishGeneration(c: Claim,generation: UUID,chunks: List[IndexedChunk],policy: IndexPolicy,format: PassageFormat,problems: Option[ProblemsPublication]): Boolean = synchronized {
     if(!valid(c)) false else {
       Check(catalog.resolve(c.profile).policy==policy,"invalid","publication payload does not match profile policy")
       problems.foreach(_.validate(c,config.embedding.dimensions,ProblemPassages.Source(c.messages.decoded)))
       if(!valid(c)) false else if(published.get(c.sessionId).exists(_._1.revision>c.revision)) { supersede(jobs(c.jobId)); false } else {
         val h=head(c.owner,c.sessionId); h.indexed=Some(c.revision)
-        val generation=UUID.randomUUID(); val view=ContentView(c.revision,Some(generation))
+        val view=ContentView(c.revision,Some(generation))
         published(h.id)=(view,c.snapshot,c.profile)
         generations(generation)=Publication(c.sessionId,view,Some(format),chunks,problems)
         val captures=rebuilds.iterator.collect { case ((owner,_),value) if owner==c.owner && value.epoch==c.targetEpoch && value.members.exists(member => member.jobId==c.jobId && member.runId==c.runId && member.revision==c.revision) => value }.toList
@@ -460,7 +495,7 @@ final class DummyArchive(config: Config,catalog: IndexProfileCatalog,clock: java
       case FailureRecord.Failure.Superseded => supersede(j)
       case decided =>
         val queued=decided==FailureRecord.Failure.Queued
-        j.state=if(queued) JobState.Queued else JobState.Failed; j.until=None; j.error=Some(code.take(64)); j.consecutive=0
+        j.state=if(queued) JobState.Queued else JobState.Failed; j.until=None; j.error=Some(code.take(64)); j.consecutive=0; j.range=None
         if(queued) { j.completed=0; j.total=None }
         stage.fold(failedStages.remove(c.jobId))(value => failedStages.put(c.jobId,value)); ()
     }
@@ -495,7 +530,7 @@ final class DummyArchive(config: Config,catalog: IndexProfileCatalog,clock: java
         val members=heads.map { h =>
           val current=jobs.values.find(j => j.claim.sessionId==h.id && j.claim.revision==h.revision && j.claim.profile==targetProfile) match {
             case Some(j) =>
-              j.state=JobState.Queued; j.attempts=0; j.claim=j.claim.copy(fence=j.claim.fence+1,targetEpoch=epoch,runId=UUID.randomUUID()); j.until=None; j.completed=0; j.total=None; j.error=None; j.consecutive=0; failedStages.remove(j.claim.jobId); j.claim
+              j.state=JobState.Queued; j.attempts=0; j.claim=j.claim.copy(fence=j.claim.fence+1,targetEpoch=epoch,runId=UUID.randomUUID()); j.until=None; j.completed=0; j.total=None; j.error=None; j.consecutive=0; j.range=None; failedStages.remove(j.claim.jobId); j.claim
             case None =>
               val indexed=h.request.copy(messages=Nil,files=Nil); val messages=ClaimedMessages.decoded(h.request.messages)
               val claim=Claim(UUID.randomUUID(),h.id,h.revision,0,targetProfile,indexed,owner,epoch,UUID.randomUUID(),RevisionBinding.captured(revisionIdentities((h.id,h.revision)),h.id,h.revision,indexed,messages),messages)
