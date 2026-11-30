@@ -1,87 +1,14 @@
 package ponygirls.retrieval.postgres
 
 import ponygirls.retrieval.*
-import java.sql.{Connection,DriverManager}
+import java.nio.charset.StandardCharsets.UTF_8
 import java.time.Instant
-import java.util.UUID
-import scala.util.Using
+import java.util.Base64
 
-private[postgres] object ControlledFixtures {
-  val profile=RetrievalProfile(EmbeddingSpace("controlled-fixture","immutable-v1",3,false,"","","cosine"),"controlled-metadata-v1")
-  val field=AttributeKey.parse("project")
-  val provenance=ChunkProvenance("metadata",Some("/description"),None,None)
-  def source(id: String,text: String,audience: Set[String]): SourceProjection = SourceProjection(id,"version-1",List(InputChunk("first",text,provenance)),Vector(ProjectionAttribute(field,AttributeValue("controlled"))),audience,true,false,None)
-  def query(mode: RetrievalMode): RetrievalQuery = RetrievalQuery(Principals.one("reader"),"alpha",mode,Vector.empty,false,0,100,EpochSeconds(BigDecimal("4102444800")))
-}
-private[postgres] trait RetrievalContractStore {
-  def put(source: SourceProjection): Unit
-  def remove(id: String): Unit
-  def purge(id: String): Unit
-  def publishAll(): Unit
-  def search(query: RetrievalQuery): RetrievalPage
-  def visible(query: RetrievalQuery,id: String): Boolean
-}
-/** Hand-written strict in-memory reference for the common publication/visibility contract;
-  * FTS stemming and ANN scan behavior are intentionally tested separately on PostgreSQL. */
-private[postgres] final class MemoryStore extends RetrievalContractStore {
+/** What every index guarantees a caller, stated against the port and run on both implementations. */
+abstract class RetrievalContractTest extends BackendSuite {
   import ControlledFixtures.*
-  private var sources=Map.empty[String,SourceProjection]
-  private var published=Map.empty[String,(SourceProjection,String)]
-  def put(source: SourceProjection): Unit = {
-    sources.get(source.id).foreach(old => RetrievalChecks(old.version!=source.version || old.chunks==source.chunks,"conflict","source version reused"))
-    sources+=source.id->source
-  }
-  def remove(id: String): Unit = { sources.get(id).foreach(s => sources+=id->s.copy(eligible=false,audience=Set.empty)); published-=id }
-  def purge(id: String): Unit = { sources-=id; published-=id }
-  def publishAll(): Unit = sources.values.filter(_.eligible).foreach(s => published+=s.id->(s,UUID.randomUUID().toString))
-  def visible(q: RetrievalQuery,id: String): Boolean = sources.get(id).exists { s =>
-    s.eligible && (q.includeArchived || !s.archived) && s.expiresAt.forall(_.value>q.now.value) && s.audience.exists(q.principals.values.contains) && q.filters.forall {
-      case AttributeFilter.Equal(k,v) => s.attributes.contains(ProjectionAttribute(k,v))
-    }
-  }
-  def search(q: RetrievalQuery): RetrievalPage = {
-    val semantic=q.mode!=RetrievalMode.Lexical
-    val scoped=sources.values.toList.filter(s => visible(q,s.id))
-    val selected=scoped.flatMap { current =>
-      val served=if(!semantic) Some((current,"head")) else published.get(current.id)
-      served.flatMap { (s,generation) => s.chunks.filter(ch => semantic || ch.text.contains(q.text)).sortBy(_.id).headOption.map { ch =>
-        RetrievalHit(s.id,s.version,generation,if(semantic) Some(profile.id) else None,if(semantic) Some(profile.space.id) else None,ch,1.0)
-      } }
-    }.sortBy(_.id)
-    val pending=if(semantic) scoped.count(s => !published.get(s.id).exists(_._1.version==s.version)).toLong else 0L
-    RetrievalPage(selected.drop(q.offset).take(q.limit),selected.size.toLong,if(semantic) CountScope.CandidateWindow else CountScope.ExactMatches,if(semantic) Some(CandidatePolicy.rankingLimit(q.mode)) else None,pending)
-  }
-}
-private[postgres] final class PgFixture(val profile: Option[RetrievalProfile],candidatesPerLeg: Int,exactScanChunks: Int) {
-  def this(profile: Option[RetrievalProfile],candidatesPerLeg: Int) = this(profile,candidatesPerLeg,CandidatePolicy.exactScanChunks)
-  def this(profile: Option[RetrievalProfile]) = this(profile,CandidatePolicy.candidatesPerLeg)
-  val index=new PostgresRetrieval("controlled-"+UUID.randomUUID().toString,profile,candidatesPerLeg,exactScanChunks)
-  val url=sys.env.getOrElse("CHRONICLE_TEST_JDBC",throw new IllegalStateException("CHRONICLE_TEST_JDBC required: real PostgreSQL tests must execute"))
-  def tx[A](run: Connection => A): A = Using.resource(DriverManager.getConnection(url,"postgres","")) { c =>
-    c.setAutoCommit(false)
-    try { val out=run(c); c.commit(); out } catch { case scala.util.control.NonFatal(e) => c.rollback(); throw e }
-  }
-  tx(index.initialize)
-  val store: RetrievalContractStore = new RetrievalContractStore {
-    def put(source: SourceProjection): Unit = tx(c => index.put(c,source))
-    def remove(id: String): Unit = tx(c => index.remove(c,id))
-    def purge(id: String): Unit = tx(c => index.purge(c,id))
-    def publishAll(): Unit = {
-      var claim=tx(c => index.claim(c,30,Instant.now()))
-      while(claim.nonEmpty) {
-        val work=claim.get
-        if(work.chunks.nonEmpty) tx(c => index.accept(c,work,0,List.fill(work.chunks.size)(List(1.0,0.0,0.0))))
-        tx(c => index.publish(c,work))
-        claim=tx(c => index.claim(c,30,Instant.now()))
-      }
-    }
-    def search(query: RetrievalQuery): RetrievalPage = tx(c => index.search(c,query,if(query.mode==RetrievalMode.Lexical) None else Some(List(1.0,0.0,0.0))))
-    def visible(query: RetrievalQuery,id: String): Boolean = tx(c => index.visible(c,query,id))
-  }
-}
-abstract class RetrievalContractTest extends munit.FunSuite {
-  import ControlledFixtures.*
-  protected def fresh(): RetrievalContractStore
+  protected def fresh(): IndexUnderTest = fixture().index
   test("Blackbox: opaque non-UUID IDs, NUL metadata/content round trip without invalidating writes") {
     val store=fresh(); val s=source("not-a-uuid\u0000/α","alpha\u0000original",Set("reader")).copy(version="v\u0000one",attributes=Vector(ProjectionAttribute(field,AttributeValue("with\u0000nul"))))
     store.put(s); store.publishAll()
@@ -177,66 +104,56 @@ abstract class RetrievalContractTest extends munit.FunSuite {
     val lex=store.search(query(RetrievalMode.Lexical).copy(offset=1)); assertEquals(lex.total,1L); assertEquals(lex.hits,Nil); assertEquals(lex.countScope,CountScope.ExactMatches); assertEquals(lex.rankingLimit,None)
     List(RetrievalMode.Semantic,RetrievalMode.Hybrid).foreach { mode => val page=store.search(query(mode)); assertEquals(page.countScope,CountScope.CandidateWindow); assertEquals(page.rankingLimit,Some(CandidatePolicy.rankingLimit(mode))) }
   }
-}
-class MemoryRetrievalContractTest extends RetrievalContractTest {
-  protected def fresh(): RetrievalContractStore = new MemoryStore
-}
-class PostgresRetrievalContractTest extends RetrievalContractTest {
-  protected def fresh(): RetrievalContractStore = new PgFixture(Some(ControlledFixtures.profile)).store
   test("Blackbox-GoodCommunication: 37 caller filters and the bounded maximum remain exact conjunctions in every mode") {
-    import ControlledFixtures.*
-    val fixture=new PgFixture(Some(profile))
-    val attributes=Vector.tabulate(PostgresRetrieval.MaxFilters)(i => ProjectionAttribute(AttributeKey.parse("filter-"+i),AttributeValue("value-"+i)))
+    val store=fresh()
+    val attributes=Vector.tabulate(RetrievalUnit.MaxFilters)(i => ProjectionAttribute(AttributeKey.parse("filter-"+i),AttributeValue("value-"+i)))
     val filters=attributes.map(a => AttributeFilter.Equal(a.key,a.value))
-    fixture.store.put(source("matching","alpha",Set("reader")).copy(attributes=attributes))
-    fixture.store.put(source("excluded","alpha",Set("reader")).copy(attributes=attributes.updated(0,attributes.head.copy(value=AttributeValue("other")))))
-    fixture.store.publishAll()
+    store.put(source("matching","alpha",Set("reader")).copy(attributes=attributes))
+    store.put(source("excluded","alpha",Set("reader")).copy(attributes=attributes.updated(0,attributes.head.copy(value=AttributeValue("other")))))
+    store.publishAll()
     List(RetrievalMode.Lexical,RetrievalMode.Semantic,RetrievalMode.Hybrid).foreach { mode =>
-      List(37,PostgresRetrieval.MaxFilters).foreach { count =>
-        val page=fixture.store.search(query(mode).copy(filters=filters.take(count)))
+      List(37,RetrievalUnit.MaxFilters).foreach { count =>
+        val page=store.search(query(mode).copy(filters=filters.take(count)))
         assertEquals(page.total,1L);assertEquals(page.hits.map(_.id),List("matching"))
       }
       val overflow=query(mode).copy(filters=filters :+ filters.head)
-      assertEquals(intercept[RetrievalError](fixture.store.search(overflow)).code,"invalid")
+      assertEquals(intercept[RetrievalError](store.search(overflow)).code,"invalid")
     }
   }
   test("Blackbox-GoodCommunication: the bounded maximum of principals remains one exact disjunction in every mode") {
-    import ControlledFixtures.*
-    val fixture=new PgFixture(Some(profile))
+    val store=fresh()
     val labels=(0 until Principals.Max).map(i => s"label-$i").toSet
-    fixture.store.put(source("matching","alpha",Set(s"label-${Principals.Max-1}","outside")))
-    fixture.store.put(source("excluded","alpha",Set("outside")))
-    fixture.store.publishAll()
-    fixture.store.put(source("pending","alpha",Set("label-0")))
+    store.put(source("matching","alpha",Set(s"label-${Principals.Max-1}","outside")))
+    store.put(source("excluded","alpha",Set("outside")))
+    store.publishAll()
+    store.put(source("pending","alpha",Set("label-0")))
     List(RetrievalMode.Lexical,RetrievalMode.Semantic,RetrievalMode.Hybrid).foreach { mode =>
       val q=query(mode).copy(principals=Principals.of(labels))
-      val page=fixture.store.search(q)
+      val page=store.search(q)
       val expected=if(mode==RetrievalMode.Lexical) Set("matching","pending") else Set("matching")
       assertEquals((page.hits.map(_.id).toSet,page.total,page.pending),(expected,expected.size.toLong,if(mode==RetrievalMode.Lexical) 0L else 1L))
-      assert(fixture.store.visible(q,"matching")); assert(!fixture.store.visible(q,"excluded"))
+      assert(store.visible(q,"matching")); assert(!store.visible(q,"excluded"))
     }
   }
-  test("Blackbox-GoodCommunication: the adapter refuses principals that break the invariant at search and at both visible checks") {
-    import ControlledFixtures.*
-    // Only reflection reaches the private constructor; the adapter is the boundary and checks again.
+  test("Blackbox-GoodCommunication: the index refuses principals that break the invariant at search and at both visible checks") {
+    // Only reflection reaches the private constructor; the index is the boundary and checks again.
     def unchecked(values: Set[String]): Principals = {
       val constructor=classOf[Principals].getDeclaredConstructor(classOf[Set[?]])
       constructor.setAccessible(true)
       constructor.newInstance(values)
     }
-    val fixture=new PgFixture(Some(profile)); val s=source("one","alpha",Set("reader","")); fixture.store.put(s); fixture.store.publishAll()
-    val hit=fixture.store.search(query(RetrievalMode.Semantic)).hits.head
+    val store=fresh(); val s=source("one","alpha",Set("reader","")); store.put(s); store.publishAll()
+    val hit=store.search(query(RetrievalMode.Semantic)).hits.head
     List(Set.empty[String],(0 to Principals.Max).map(i => s"label-$i").toSet,Set("reader","")).foreach { values =>
       List(RetrievalMode.Lexical,RetrievalMode.Semantic,RetrievalMode.Hybrid).foreach { mode =>
         val q=query(mode).copy(principals=unchecked(values))
-        assertEquals(intercept[RetrievalError](fixture.store.search(q)).code,"invalid",s"$mode ${values.size}")
-        assertEquals(intercept[RetrievalError](fixture.tx(c => fixture.index.visible(c,q,"one"))).code,"invalid")
-        assertEquals(intercept[RetrievalError](fixture.tx(c => fixture.index.visible(c,q,hit))).code,"invalid")
+        assertEquals(intercept[RetrievalError](store.search(q)).code,"invalid",s"$mode ${values.size}")
+        assertEquals(intercept[RetrievalError](store.unit(_.visible(q,"one"))).code,"invalid")
+        assertEquals(intercept[RetrievalError](store.unit(_.visible(q,hit))).code,"invalid")
       }
     }
   }
   test("Blackbox-GoodCommunication: nonpositive page limits remain invalid in every mode") {
-    import ControlledFixtures.*
     val store=fresh()
     List(RetrievalMode.Lexical,RetrievalMode.Semantic,RetrievalMode.Hybrid).foreach { mode =>
       List(0,-1,Int.MinValue).foreach { limit =>
@@ -244,6 +161,108 @@ class PostgresRetrievalContractTest extends RetrievalContractTest {
       }
     }
   }
+  test("Blackbox: sources of equal score are ordered, and their jobs claimed, by the base64url form of their ids") {
+    val store=fresh()
+    val ids=List("a","B","-","z","я","é","0","_")
+    val expected=ids.sortBy(id => Base64.getUrlEncoder.withoutPadding.encodeToString(id.getBytes(UTF_8)))
+    // Not the order of the ids themselves: the form of "я" begins with a digit, before every letter.
+    assertEquals(expected.head,"я"); assertNotEquals(expected,ids.sorted)
+    ids.foreach(id => store.put(source(id,"alpha",Set("reader"))))
+    val claims=Iterator.continually(store.claim()).takeWhile(_.nonEmpty).flatten.toList
+    assertEquals(claims.map(_.sourceId),expected)
+    claims.foreach(claim => store.unit { u => u.accept(claim,0,List(vector)); u.publish(claim) })
+    modes.foreach(mode => assertEquals(store.search(query(mode)).hits.map(_.id),expected,mode))
+  }
+  test("Blackbox: a projection outside its bounds is invalid, a version reused with other chunks is a conflict, and neither changes what is found") {
+    val store=fresh(); val s=source("one","alpha",Set("reader")); val chunk=s.chunks.head
+    store.put(s)
+    val unpaired="unpaired\ud800"
+    val another=source("another","alpha",Set("reader"))
+    List(s.copy(id=""),s.copy(version=""),s.copy(chunks=List(chunk,chunk.copy(text="alpha twin"))),s.copy(attributes=s.attributes++s.attributes),
+      s.copy(id=unpaired),s.copy(version=unpaired),another.copy(chunks=List(chunk.copy(id=unpaired))),another.copy(chunks=List(chunk.copy(text=unpaired))),
+      another.copy(chunks=List(chunk.copy(provenance=provenance.copy(pointer=Some(unpaired))))),another.copy(audience=Set(unpaired)),
+      another.copy(attributes=Vector(ProjectionAttribute(field,AttributeValue(unpaired))))).zipWithIndex.foreach { (refused,i) =>
+      assertEquals(intercept[RetrievalError](store.put(refused)).code,"invalid",i)
+    }
+    assertEquals(intercept[RetrievalError](store.put(s.copy(chunks=List(chunk.copy(text="alpha other"))))).code,"conflict")
+    assertEquals(store.search(query(RetrievalMode.Lexical)).hits.map(hit => (hit.id,hit.version,hit.chunk)),List(("one","version-1",chunk)))
+    // The same version with the same chunks is no conflict, whatever else of the projection changes.
+    store.put(s.copy(archived=true))
+    assertEquals(store.search(query(RetrievalMode.Lexical)).total,0L)
+  }
+  test("Blackbox: leases, batches and vectors outside their bounds are invalid for a current claim") {
+    val store=fresh(); val s=source("one","alpha",Set("reader"))
+    store.put(s.copy(chunks=s.chunks:+InputChunk("second","alpha second",provenance)))
+    def invalid(call: RetrievalUnit => Any): Unit = assertEquals(intercept[RetrievalError](store.unit(call)).code,"invalid")
+    List(0,-1,RetrievalUnit.MaxLeaseSeconds+1).foreach(seconds => invalid(_.claim(seconds,Instant.now())))
+    val claim=store.unit(_.claim(RetrievalUnit.MaxLeaseSeconds,Instant.now())).get
+    List(0,RetrievalUnit.MaxLeaseSeconds+1).foreach(seconds => invalid(_.renew(claim,seconds)))
+    List((-1,1),(0,0),(0,3),(2,1)).foreach((first,count) => invalid(_.accepted(claim,first,count)))
+    List((-1,List(vector)),(0,Nil),(1,List(vector,vector)),(2,List(vector))).foreach((first,vectors) => invalid(_.accept(claim,first,vectors)))
+    List(List(1.0,0.0),List(1.0,0.0,0.0,0.0),List(Double.NaN,0.0,1.0),List(Double.PositiveInfinity,0.0,1.0),List(1e100,0.0,0.0),List(0.0,0.0,0.0),List(1e-200,0.0,0.0))
+      .foreach(refused => invalid(_.accept(claim,0,List(refused))))
+    // Nothing of the refused calls was kept: the claim is current and no vector was accepted.
+    assertEquals(store.unit(_.accepted(claim,0,2)),None)
+    store.unit { u => u.renew(claim,RetrievalUnit.MaxLeaseSeconds); u.accept(claim,0,List(vector,vector)); u.publish(claim) }
+    assertEquals(store.search(query(RetrievalMode.Semantic)).total,1L)
+  }
+  test("Blackbox: accepted vectors are kept in single precision, and compared as they were offered") {
+    val store=fresh(); val s=source("one","alpha",Set("reader"))
+    store.put(s.copy(chunks=s.chunks:+InputChunk("second","alpha second",provenance)))
+    val claim=store.claim().get
+    // The second vector's first component is the smallest single-precision number: its shortest decimal is 1e-45.
+    val offered=List(List(0.1,0.30000001192092896,1.0000000001),List(1.4e-45,-0.0,2.5))
+    store.unit(_.accept(claim,0,offered))
+    assertEquals(store.unit(_.accepted(claim,0,2)),Some(List(List(0.1,0.3,1.0),List(1.0e-45,-0.0,2.5))))
+    store.unit(_.accept(claim,0,offered))
+    // The vector as it is kept is another offer than the one that was accepted.
+    assertEquals(intercept[RetrievalError](store.unit(_.accept(claim,0,List(List(0.1,0.3,1.0))))).code,"conflict")
+  }
+  test("Blackbox: text that cannot be encoded is invalid where a claim, a hit or a query's scope names it; in a query's text it is no part of a word") {
+    val store=fresh(); store.put(source("one","alpha",Set("reader")))
+    val unpaired="unpaired\ud800"
+    val claim=store.claim().get
+    def invalid(call: RetrievalUnit => Any): Unit = assertEquals(intercept[RetrievalError](store.unit(call)).code,"invalid")
+    List(claim.copy(sourceId=unpaired),claim.copy(version=unpaired)).foreach { named =>
+      invalid(_.requireCurrent(named)); invalid(_.renew(named,30)); invalid(_.accepted(named,0,1)); invalid(_.accept(named,0,List(vector)))
+      invalid(_.publish(named)); invalid(_.fail(named,Instant.now()))
+    }
+    store.unit { u => u.accept(claim,0,List(vector)); u.publish(claim) }
+    modes.foreach { mode =>
+      invalid(_.visible(query(mode),unpaired)); invalid(_.remove(unpaired)); invalid(_.purge(unpaired))
+      invalid(_.search(query(mode).copy(filters=Vector(AttributeFilter.Equal(field,AttributeValue(unpaired)))),Some(vector)))
+      assertEquals(store.search(query(mode).copy(text="alpha"+unpaired.takeRight(1))).hits.map(_.id),List("one"),mode)
+    }
+  }
+  test("Blackbox: the retry clock is kept to the microsecond: a returned job is due from the nearest microsecond to its retry time") {
+    val store=fresh(); store.put(source("one","alpha",Set("reader")))
+    val t0=Instant.parse("2030-01-01T00:00:00.000000400Z")
+    val first=store.unit(_.claim(30,t0)).get
+    val retryAt=Instant.parse("2030-01-01T00:00:02Z")
+    assertEquals(store.unit(_.fail(first,t0)),Some(retryAt))
+    assertEquals(store.unit(_.claim(30,retryAt.minusNanos(501))),None)
+    assertEquals(store.unit(_.claim(30,retryAt.minusNanos(500))).map(claim => (claim.jobId,claim.attempt)),Some((first.jobId,2)))
+  }
+  test("Blackbox: a query outside its bounds is invalid in every mode; a semantic offset stays below the ranking limit") {
+    val store=fresh(); store.put(source("one","alpha",Set("reader"))); store.publishAll()
+    modes.foreach { mode =>
+      List(query(mode).copy(text="a"*(RetrievalUnit.MaxQueryLength+1)),query(mode).copy(offset= -1)).foreach { refused =>
+        assertEquals(intercept[RetrievalError](store.search(refused)).code,"invalid",mode)
+      }
+      // The longest text is a query like any other: by words it asks for a word the source does not have.
+      assertEquals(store.search(query(mode).copy(text="alpha "*341+"al")).total,if(mode==RetrievalMode.Lexical) 0L else 1L)
+    }
+    List(RetrievalMode.Semantic,RetrievalMode.Hybrid).foreach { mode =>
+      val limit=CandidatePolicy.rankingLimit(mode)
+      assertEquals(intercept[RetrievalError](store.search(query(mode).copy(offset=limit))).code,"invalid")
+      assertEquals(store.search(query(mode).copy(offset=limit-1)).hits,Nil)
+    }
+    assertEquals(store.search(query(RetrievalMode.Lexical).copy(offset=CandidatePolicy.rankingLimit(RetrievalMode.Hybrid))).hits,Nil)
+  }
+}
+class MemoryRetrievalContractTest extends RetrievalContractTest with OnMemory
+class PostgresRetrievalContractTest extends RetrievalContractTest with OnPostgres {
+  // PostgreSQL only: rewrites the rows of the profile registry to the retired v1 form.
   test("BG: a publication under a retired v1 registry row is never served and is declared pending until the source is projected again and re-embedded") {
     import ControlledFixtures.*
     import Jdbc.*
