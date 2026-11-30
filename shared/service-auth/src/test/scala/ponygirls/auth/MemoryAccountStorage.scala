@@ -5,8 +5,10 @@ import java.time.Clock
 
 /** Handwritten in-memory `AccountStorage`: the shared `Accounts` and imperative core over in-memory rows, and
   * in-memory indexing preferences, on the given clock. One transaction at a time; a transaction that throws leaves
-  * every row as it was. */
-final class MemoryAccountStorage(clock: Clock) extends AccountStorage {
+  * every row as it was. `history` adds the service's own retained identities to the fingerprint rows, as
+  * `SharedAccountStorage`'s does; what it reads must not wait for a transaction of this storage. */
+final class MemoryAccountStorage(clock: Clock, history: IdentityHistory => IdentityHistory) extends AccountStorage {
+  def this(clock: Clock) = this(clock, fingerprints => fingerprints)
   private final class Rows extends AccountRepository {
     var users = Map.empty[String, StoredUser]
     var sessionRows = Map.empty[String, StoredSession]
@@ -43,6 +45,9 @@ final class MemoryAccountStorage(clock: Clock) extends AccountStorage {
 
   /** Nothing follows the commit of an in-memory transaction. */
   def afterCommit(failure: Throwable): Boolean = false
+  /** The account's indexing preference as the last transaction that ended left it, for an in-memory index of the
+    * service: it waits for a transaction that is running and is not called inside one. */
+  def preference(service: IndexingService, owner: String): IndexingPreference = synchronized(preferences.getOrElse(service -> owner, IndexingPreference.inherited))
   def transaction[A](work: AccountStore => A): IO[A] = IO.blocking(synchronized {
     if (open) throw new IllegalStateException("nested transaction")
     open = true
@@ -77,7 +82,7 @@ final class MemoryAccountStorage(clock: Clock) extends AccountStorage {
   private def core(settings: Option[ImperativeSettings], declared: DeclaredDirectory, directory: () => Vector[AccountUser],
       hasher: PasswordHasher, clock: Clock, record: LifecycleRecord): ImperativeAccounts = {
     val sessions = new Sessions(directory, record)
-    imperativeUsers.accounts(settings, declared, sessions, sessions, hasher, clock)
+    imperativeUsers.accounts(settings, declared, sessions, history(sessions), hasher, clock)
   }
   private object store extends AccountStore {
     def directory(settings: Option[ImperativeSettings], declared: DeclaredDirectory): Vector[AccountUser] =
