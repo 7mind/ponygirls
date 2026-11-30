@@ -58,7 +58,7 @@ lock, a constraint violation) cannot be implemented there; a port that names the
 | E2 | Manure: root binding, root-identity migration and schema bootstrap behind `RootBindingStore` and `RootMigrationStore` (202 Manure cases on both stores, 65 before E) | `agent/manure-root-binding-port` | on `main` (`87c74036`), 2026-11-30 |
 | F0 | Chronicle: one test adapter per backend (`StoreAdapter`, `MemoryAdapter`, `PostgresAdapter`), a shared reset with an ownership interlock | `agent/chronicle-contract-groundwork` | on `main` (`ff5e5fac`), 2026-11-30 |
 | F3a | Chronicle: a port-level vocabulary for storage failures, `StorageFailure` (the worker and the HTTP layer stop reading JDBC failures) | `agent/chronicle-storage-failures` | on `main` (`ff5e5fac`), 2026-11-30 |
-| F3b | Chronicle: holds and store time in the in-memory archive (a clock given at construction, `ContractStore.advance`), one shared decision for failure outcomes (`FailureRecord`), the hold's guarantees on `SessionArchive`, an opaque `ClaimAttempt`; the worker's failure cases on both stores (the in-memory legs ran 142 cases before the slice and run 261 after the merge, one of them F1's) | `agent/chronicle-holds-store-time` | candidate approved 2026-11-30; `agent/storage-ports` (`389aa9bf`) merged into the branch, not yet merged into `agent/storage-ports` |
+| F3b | Chronicle: holds and store time in the in-memory archive (a clock given at construction, `ContractStore.advance`), one shared decision for failure outcomes (`FailureRecord`), the hold's guarantees on `SessionArchive`, an opaque `ClaimAttempt`; the worker's failure cases on both stores (the in-memory legs ran 142 cases before the slice and run 261 after the merge, one of them F1's) | `agent/chronicle-holds-store-time` | on `main` (`8c4b711b`), 2026-11-30 |
 | F1 | Chronicle: the read budget's byte measure defined by the port (Q254), `ReadMaterialization` out of the port signatures | `agent/chronicle-read-budget` | on `main` (`ff5e5fac`), 2026-11-30 |
 | S2-E | Step 2: the shared ClickHouse engine (`shared/clickhouse-runtime`: commit protocol of the design's 5.2, snapshot reads, staged tables, an owned test server for Nix and Docker) | `agent/clickhouse-runtime` | started 2026-11-30 |
 | S2-P | Step 2: the design's port changes for the shared libraries and Haystack (read-only entry points, outcome-unknown and conflict failures, bounds, exclusion stated as effect) | `agent/ports-for-second-store` | started 2026-11-30 |
@@ -196,6 +196,10 @@ from it and are merged into it; it is merged into `main` after `scripts/verify a
   now run 256 cases against 142 before the slice. Landing run started on a detached worktree at `8c4b711b`.
 - 2026-11-30 21:40 UTC: started F2, F7, F9 and F11 in parallel from `8c4b711b`. All four extend the in-memory
   archive; each was told to put its code in new files and that the last branch to be merged merges the others in.
+- 2026-11-30 21:45 UTC: **landed**: `main` `ff5e5fac` -> `8c4b711b` (F3b). On the clean detached tree `8c4b711b`
+  under the shared locks (logs under `.local/storage-ports/landing-8c4b711b-1`, untracked): `scripts/verify all`
+  exit 0 with `chronicle-backend-full` built fresh; `scripts/restart-acceptance.sh POOL` 8 of 8 PASS; the native
+  indexing-recovery acceptance 1 of 1.
 
 ## Owner decisions
 
