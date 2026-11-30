@@ -749,9 +749,10 @@ Blabber's own for its mechanisms; `auth/Accounts.scala` is the wiring, `auth/Aut
   untrusted local users, who could name any client; and without the header everybody behind the proxy is one client.
   A `503` the plane raises outside its dispatcher gets the dispatcher's `Retry-After` too (the account protocol
   requires it).
-  Inherited, not changed in Blabber: with imperative accounts on, the shared protocol tells that an account exists in
-  two ways its README documents ("Enumeration posture"): a locked account answers sign-in and recovery `429` until its
-  lock lapses where an unknown name answers `401`, and sign-up answers a taken name `username-unavailable` (409).
+  Inherited, not changed in Blabber: with imperative accounts on, a locked account answers sign-in and recovery as an
+  unknown name does (`401`, no `Retry-After`), and the right password with an accepted authenticator code signs in
+  during a password lock (the shared README, "The lock's answer"); sign-up still answers a taken name
+  `username-unavailable` (409), which tells that the account exists ("Enumeration posture").
 - **Start and reload.** `serve` installs the configuration (`install`: the shared check against imperative accounts,
   Blabber's declared ids, the reconciliation, one transaction), then every `authReloadMs` reads the configuration file
   again (after its symbolic links it must be a regular file, opened without following a link and read to a bound: a

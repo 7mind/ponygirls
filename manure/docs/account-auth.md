@@ -119,7 +119,11 @@ Login and limits. A declared login takes the existing path. Any other login is
 decided by the imperative core (optional TOTP step `401 totp-required`, `403
 pending-approval` for a correct password of an unapproved applicant, persistent
 per-account failure counters that are committed before the rejection is
-answered). `/login` passes the shared per-client window of sign-in attempts in
+answered). While an account's password lock holds, its sign-in answers as an
+unknown login does (`401 unauthorized`, no `Retry-After`) unless it carries the
+right password and an accepted TOTP code, which signs in; a locked recovery
+answers as for an unknown name (the shared module's README, "The lock's
+answer"). `/login` passes the shared per-client window of sign-in attempts in
 both modes: `login_rate_per_min_per_ip` attempts a minute per client (default 10)
 that do not end signed in; an attempt that ends signed in gives its slot back. The
 window is consulted after the request's Host, Origin, query, `Authorization` and

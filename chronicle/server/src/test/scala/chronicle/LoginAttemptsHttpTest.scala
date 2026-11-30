@@ -115,6 +115,10 @@ final class LoginAttemptsHttpTest extends munit.FunSuite {
     def send(request: Request[IO]): IO[Reply] = app.run(request).flatMap(r => r.as[String].map(text =>
       Reply(r.status.code,text,r.headers.get(CIString("Retry-After")).map(_.head.value),r.headers.get(CIString("Set-Cookie")).nonEmpty)))
     def signIn(route: Route,client: String,login: String,password: String): IO[Reply] = send(signInRequest(route,client,credentials(route,login,password),None))
+    /** A sign-in's status, body and every response header in order, to compare two replies whole; never printed. */
+    def exchange(route: Route,client: String,login: String,password: String): IO[(Int,String,List[(String,String)])] =
+      app.run(signInRequest(route,client,credentials(route,login,password),None)).flatMap(r =>
+        r.as[String].map(text => (r.status.code,text,r.headers.headers.map(header => header.name.toString -> header.value))))
     /** A sign-in body whose password field is missing. */
     def malformed(route: Route,client: String): IO[Reply] = send(signInRequest(route,client,bytes("""{"login":"a"}"""),None))
     def notJson(route: Route,client: String): IO[Reply] = send(signInRequest(route,client,bytes("not json"),None))
@@ -475,7 +479,7 @@ final class LoginAttemptsHttpTest extends munit.FunSuite {
 
   List(Route.Account,Route.Legacy).foreach { route =>
     val path=SignInPath(route,accounts=true)
-    test(s"$path: a second factor still required, a pending and a locked account keep the slot") {
+    test(s"$path: a second factor still required, a pending and a locked account keep the slot; a locked account answers as an unknown name") {
       val totpCode=fixture(Settings(accounts=true,approval=false),now()).use { f =>
         val second=username()
         val locked=username()
@@ -488,9 +492,11 @@ final class LoginAttemptsHttpTest extends munit.FunSuite {
           // The lock lasts a minute from the last failure; the clock moves on 15 s.
           _ <- IO(f.clock.advance(15))
           refused <- f.signIn(route,"192.0.2.73",locked,imperativePassword)
+          lockedReply <- f.exchange(route,"192.0.2.74",locked,imperativePassword)
+          unknownReply <- f.exchange(route,"192.0.2.75",username(),imperativePassword)
           _ <- IO {
-            assertEquals(refused.status,429,"a sign-in of a locked account")
-            assertEquals(refused.retryAfter,Some("45"),"a sign-in of a locked account: Retry-After, the rest of the lock")
+            assertEquals((refused.status,refused.retryAfter,refused.cookie),(401,None,false),"a sign-in of a locked account: (status, Retry-After, cookie)")
+            assert(lockedReply==unknownReply,"a sign-in of a locked account: its status, body or headers differ from an unknown name's")
           } *> kept(f,route,"192.0.2.73","a locked account")
         } yield ()
       }
