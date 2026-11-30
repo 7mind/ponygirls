@@ -1418,38 +1418,52 @@ receive the real client's address from the hops before it, or the outer hop is o
 
 The owner chose "B + F + D" of the Q245 note (`q245-design-note.md`, kept outside the repository): a locked account
 answers like a wrong password, the authenticator opens it, Manure's unlock is keyed by the client. The orchestrator's
-rulings K1 to K12 (`contract-rulings-12.md`, outside the repository) are the specification; in one line each:
+rulings K1 to K12 and, after the unit's review, K13 to K17 (`contract-rulings-12.md`, outside the repository) are the
+specification; in one line each:
 
-- K1: while an account's password lock holds, a sign-in has two kinds of answer only: the unlocked sign-in's after all
-  its proofs, for the right password with an accepted code; or the unknown name's reply, equal in status, headers, body.
+- K1: while an account's password lock holds and the store accepts the write, a sign-in has two kinds of answer only:
+  the unlocked sign-in's after all its proofs, for the right password with an accepted code; or the unknown name's
+  reply, equal in status, headers, body.
 - K2: no code in the request: one derivation against the dummy hash, the unknown name's answer, nothing stored.
 - K3: a code: a locked code counter or an unopenable secret is judged as K2; otherwise one derivation against the
   account's hash and the code judged too: both right sign in (counter cleared, step stored, `totpRequired` not
-  consulted), exactly one right counts one failure on the sign-in code counter, both wrong store nothing.
+  consulted), exactly one right counts one failure on the sign-in code counter, both wrong record nothing (K13: the row
+  is written unchanged).
 - K4: the code counter's lock and the vault's fault are hidden there, since either would tell that the password was right.
 - K5: both factors are judged and "exactly one right" counts, so that neither the authenticator nor the password alone
   buys uncounted guesses at the other; a stranger with neither counts nothing and cannot lock this way in.
 - K6: the unlocked path is unchanged (the tenth failure's answer, `totp-required`, a wrong code's `unauthorized`, the
   code counter's `429` with `Retry-After` at the second step).
 - K7: recovery while its lock holds answers as for an unknown name (dummy code check, `401`, no `Retry-After`), nothing
-  stored.
+  stored (what ends that lock: K16).
 - K8: a signed-in caller's password and code proofs keep `429` with `Retry-After`.
 - K9: no new audit event kind, option, table or protocol field.
 - K10: configured accounts are untouched; A, C and E of the note are not built.
 - K11: Manure's artifact-unlock key is the artifact with the client bucket of the resolved client address.
+- K13: every locked attempt with a code makes exactly one derivation and exactly one write of the row, the row written
+  unchanged where nothing is recorded, so that neither the password's correctness nor the code counter's lock shows in
+  the attempt's cost; an attempt without a code writes nothing.
+- K14: a count is never dropped to keep an answer equal: a failing write answers the service's `unavailable`, alike for
+  every code-carrying locked attempt; under it a locked account differs from an unknown name (recorded below).
+- K15: a wrong password with a valid code counts, as built; the code-only capability it gives is recorded below; the
+  owner accepted it (Q249).
+- K16: a recovery lock ends by time, an administrator's reset, or the signed-in replacement of the authenticator.
+- K17: Manure's sentence says that clients no longer share one attempt counter, and keeps the full-table rule.
 
 **What changed.** `ImperativeAccounts.imperativeLogin` takes the locked path before `passwordProof` when the row's
-password lock holds: without a code it answers as `unknown` does; with one, the private `lockedLogin` applies K3
-(`passwordProof` and `codeProof` are unchanged for their other callers). `ImperativeAccounts.recover` answers as
+password lock holds: without a code it answers as `unknown` does; with one, the private `lockedLogin` applies K3 with
+one derivation and one `store` in every branch (K13; `passwordProof` and `codeProof` are unchanged for their other
+callers). `ImperativeAccounts.recover` answers as
 `unknown` while the recovery counter's lock holds. Manure's `Http.contentCommand` keys the unlock throttle on
 `ClientBucket.of(clientAddress(req))` in place of the socket peer. Documents: the shared README ("Enumeration posture",
 "The lock's answer"), `chronicle/CONTRACT.md`, `manure/CONTRACT.md` (an amendment, the `unlock_rate_per_min` row, §5.8,
 the limits list), `manure/docs/account-auth.md`, `blabber/README.md`, the NixOS option text of `unlockRatePerMin`.
 
 **Tests.** The shared module: `ImperativeAccountApiSuite` "while the password lock holds, every sign-in answers as an
-unknown account does after one derivation, and writes only what its row of the table says" (every row, the hasher's
-inputs and the rows written counted), "… the fifth attempt with exactly one right factor locks the code counter with one
-audit event, and no reply shows it", "without a lock on the password, the code counter's lock answers at the second
+unknown account does after one derivation; with a code it writes the row exactly once, without one not at all, and
+changes only what its row of the table says" (every row, the hasher's inputs and the rows written counted), "… five
+right passwords with wrong codes lock the code counter with one audit event; every attempt with a code, before and after,
+costs one derivation and one write, and no reply shows the lock", "without a lock on the password, the code counter's lock answers at the second
 step rate-limited with its Retry-After", "recovery while its lock holds answers as an unknown account's recovery …",
 "a signed-in caller's proofs keep rate-limited with Retry-After during their locks …", and the changed "login: …"
 case; the account contract (memory and PostgreSQL) cases 7 and 9 (changed), 18 (a wrong password with a valid code,
@@ -1457,7 +1471,9 @@ both wrong), 19 (the accepted row, `totpRequired` off, pending) and 20 (the code
 unopenable secret). Over HTTP: Haystack `AccountHttpTest`, Blabber `AccountsContract` (memory and PostgreSQL), Manure
 `AccountHttpCharacterisationSuite`, each "a sign-in of an in-service account whose password lock holds answers as one
 of an unknown name …"; Chronicle `LoginAttemptsHttpTest` "… a locked account answers as an unknown name" on both
-routes. Manure `HttpSuite` "the unlock throttle counts per artifact and client …".
+routes, and "… while the password lock holds and the account row cannot be written, every attempt with a code answers
+alike, unavailable with Retry-After; one without a code answers as an unknown name; nothing of them remains" (its
+statement fault fails the `UPDATE ponygirls_imperative_users` only). Manure `HttpSuite` "the unlock throttle counts per artifact and client …".
 
 ## Recorded, not fixed
 
@@ -1618,20 +1634,32 @@ showed it.
 - Fix 1, part C: the NixOS option `loginRatePerMinPerIp` (`lib.types.ints.positive`) accepts a count above
   2,147,483,647, which the server's configuration check then refuses at start (`login_rate_per_min_per_ip` is an `Int`).
   As before this part. Read.
-- Q246: timing is not equalised beyond the one derivation: with a code in the request a locked sign-in also judges the
-  code and, when exactly one factor is right, writes the code counter. Read.
+- Q246: password correctness changes neither the number of derivations nor the number of writes of a locked sign-in;
+  what remains is that an account's existence and its lock can show in the cost of a write when a code is sent (an
+  unknown name writes nothing), as for an unlocked account. Not measured. Read.
+- Q246 (K14): when the account row's write fails, every code-carrying sign-in of a locked account answers `503
+  unavailable` with `Retry-After` and leaves nothing, where an unknown name answers `401`: under such a fault a locked
+  account differs from an unknown name, as an unlocked account's wrong password already does. Reproduced
+  (Chronicle's `LoginAttemptsHttpTest`).
+- Q246 (K15; the owner accepted it, Q249: "Keep it as built"): a caller who holds a valid code and not the password
+  moves the sign-in code counter during a password lock (five such attempts start the 15-minute code lock), also on a
+  pending account; and a person's own mistyped passwords with valid codes during a lock add to that counter, which a
+  successful sign-in does not clear. Reproduced (contract case 18).
 - Q246: a person without the authenticator still waits out a password lock (or asks an administrator for a reset); during
   a password lock a locked code counter or an unopenable secret is answered as a wrong password. Read.
-- Q246: recovery's lock is hidden from the person and ends only by time (15 minutes doubling to 24 hours) or an
-  administrator's reset. Read.
+- Q246: recovery's lock is hidden from the person; anonymous recovery cannot end it. It ends by time (15 minutes doubling
+  to 24 hours), by an administrator's reset, or by the signed-in replacement of the authenticator
+  (`ImperativeAccounts.replaceTotp`, which clears the code and recovery counters). Read.
 - Q246: sign-up's `409 username-unavailable` still tells that a name exists where sign-up is on; an unlocked wrong password
   still costs a write of its counter that an unknown name does not. Read.
-- Q246: the command-line clients send no code with a password (Haystack's `login` and Chronicle's send `{login,password}`
-  only), so they cannot open a locked account; a locked account's refusal is now their ordinary `unauthorized` (Haystack:
+- Q246: the Haystack and Chronicle command-line clients send no code with a password (both send `{login,password}`
+  only), and Chronicle's legacy `POST /api/login` cannot carry one, so none of them can open a locked account; a locked account's refusal is now their ordinary `unauthorized` (Haystack:
   "authentication required"; Chronicle: the server's `unauthorized`), where before Haystack printed "server rate limit
   reached" and Chronicle refused the `429` as outside its fault protocol. Read.
-- Q246: an unknown well-formed artifact id takes an unlock key before the artifact is looked up, and a full `Throttle`
-  table refuses every new unlock, mutation and navigation key until a window expires (the note's look-up-first was not
-  built, K11). Read.
+- Q246: an unknown well-formed artifact id takes an unlock key before the artifact is looked up (the note's look-up-first
+  was not built, K11). Read.
+- Q246: the unlock keys share the `Throttle` table of `rate_map_max_entries` (4096) with the mutation and navigation keys;
+  while it is full every new key is refused until a window expires, so a client can still be refused unlocking because
+  others filled the table (K17). Read.
 - Fix 1, part C: §5.8 of Manure's contract still calls the backend a plain-HTTP `ThreadingHTTPServer` (the retired Python
   server); not changed. Read.
