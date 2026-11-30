@@ -4,7 +4,7 @@ import cats.effect.{IO,Resource}
 import java.time.Instant
 import manure.storage.RootLease
 import ponygirls.auth.{IndexingPreference,MemoryImperativeUsers}
-import ponygirls.retrieval.{CandidatePolicy,IndexingAllowance,MemoryRetrieval,RetrievalStore,RetrievalUnit}
+import ponygirls.retrieval.{CandidatePolicy,IndexingAllowance,MemoryRetrieval,RetrievalReads,RetrievalStore,RetrievalUnit}
 
 private[manure] final case class MemoryData(artifacts: Map[String,Artifact],receipts: Map[(String,String,Long),Receipt],
   oneTime: Map[String,OneTimeGrant],content: Map[String,ContentGrant],passwords: Map[String,ExternalPasswordSecret],
@@ -107,6 +107,7 @@ final class MemoryMetadata(store: MemoryStore,root: RootLease,config: Config) ex
       val namespace: String = MemoryMetadata.Namespace
       val controlsIndexing: Boolean = true
       def unit[A](work: RetrievalUnit => A): IO[A] = IO.blocking(MemoryMetadata.this.unit(tx => work(tx.index)))
+      def read[A](work: RetrievalReads => A): IO[A] = IO.blocking(MemoryMetadata.this.unit(tx => work(tx.index)))
       def failureCode(error: Throwable): Option[String] = None
     def reproject(): IO[Unit] = IO.blocking(unit(tx => tx.stored.foreach(projection.backfill(tx,_))))
 object MemoryMetadata:

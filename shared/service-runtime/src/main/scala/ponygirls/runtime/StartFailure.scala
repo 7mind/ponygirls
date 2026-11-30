@@ -30,6 +30,7 @@ object StartFailure {
     case _: java.net.BindException => (Bind, "bind failed")
     case jdbc: JdbcFailure if jdbc.code.matches(SafeCode) => ("jdbc-" + jdbc.sqlState.filter(_.matches(SqlState)).getOrElse("unknown"), jdbc.code)
     case failure: RuntimeFailure => (failure.code, failure.code)
+    case failure: ponygirls.storage.StorageFailure => (failure.failureClass.code, failure.failureClass.code)
     case _: java.net.ConnectException => ("connect", "connection refused")
     case _: java.net.SocketTimeoutException | _: java.util.concurrent.TimeoutException => ("timeout", "timed out")
   }

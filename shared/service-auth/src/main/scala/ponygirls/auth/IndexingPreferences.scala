@@ -19,8 +19,10 @@ object IndexingPreference {
 }
 
 /** The indexing preferences of one service's accounts in the caller's transaction, one per exact account id; an id that
-  * UTF-8 cannot encode is `invalid`. `lock(owner)` keeps every other transaction from changing the owner's preference
-  * until this one ends: lock before a read that will authorize a change based on it. A change advances `epoch` exactly
+  * UTF-8 cannot encode is `invalid`. After `lock(owner)` no change that another unit of work makes to the owner's
+  * preference takes effect before this unit ends: of two units that lock one owner, one takes effect after the other,
+  * reading after its `lock` what the earlier one left, or one fails with the store's `conflict-with-writer` and nothing
+  * of it exists. Lock before a read that will authorize a change based on it. A change advances `epoch` exactly
   * when it turns the account's effective indexing on or off under the store's policy, and `epoch` never falls. */
 trait IndexingPreferences {
   def lock(owner: String): Unit

@@ -77,10 +77,13 @@ final case class AccountReply(status: Int, body: Json, cookie: CookieEffect, ret
   override def toString: String = s"AccountReply($status,<redacted>,$cookie,$retryAfterSeconds,$events)"
 }
 
-/** One database transaction per call over the service's store: committed when `work` returns, whatever it
+/** One unit of work per call over the service's store: committed when `work` returns, whatever it
   * returns (a rejection may carry a failure counter), rolled back when it throws. The adapter builds the
-  * `ImperativeAccounts` from the transaction's connection with the same settings and declared directory it
-  * passes to `ImperativeAccountApi`.
+  * `ImperativeAccounts` in that unit with the same settings and declared directory it passes to
+  * `ImperativeAccountApi`. No call is known to only read before it runs: an operation that answers a read may still
+  * exclude the other units of its owner or of the directory first and delete enrollments that have expired, and one
+  * that is refused early does neither. A failure of the store itself is as the store's port states it
+  * (`AccountStorage`: an unknown outcome, another writer, a unit too long or too large).
   */
 trait ImperativeTransactions {
   def run[A](work: ImperativeAccounts => A): IO[A]

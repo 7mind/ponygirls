@@ -3,6 +3,7 @@ package ponygirls.retrieval.postgres
 import ponygirls.auth.{IndexingPolicy,IndexingPreferenceSql,IndexingService}
 import ponygirls.retrieval.*
 import ponygirls.runtime.{JdbcFailure,RuntimeFailure}
+import ponygirls.storage.StorageFailure
 import cats.effect.IO
 import io.circe.Json
 import java.nio.charset.StandardCharsets.UTF_8
@@ -31,8 +32,8 @@ private[postgres] object Jdbc {
   def bytes(value: String): Array[Byte] = { RetrievalChecks(UTF_8.newEncoder().canEncode(value),"invalid","invalid Unicode retrieval value"); value.getBytes(UTF_8) }
 }
 private[postgres] final case class RetrievalPlan(sql: String,args: List[Jdbc.Value])
-/** The transactions a [[PostgresRetrieval]] store runs its units of work in: `run` gets the connection of one
-  * transaction, committed when it returns and rolled back when it throws. */
+/** The transactions a [[PostgresRetrieval]] store runs its units of work in, those that only read among them: `run`
+  * gets the connection of one transaction, committed when it returns and rolled back when it throws. */
 trait RetrievalTransactions {
   def transaction[A](run: Connection => A): IO[A]
 }
@@ -140,6 +141,7 @@ final class PostgresRetrieval private[postgres](val namespace: String,val profil
     transaction(c)
     RetrievalChecks(source.id.nonEmpty && source.version.nonEmpty && source.chunks.size<=RetrievalUnit.MaxSourceChunks && source.chunks.map(_.id).distinct.size==source.chunks.size,"invalid","invalid source projection")
     RetrievalChecks(source.attributes.map(_.key).distinct.size==source.attributes.size,"invalid","duplicate projection attribute")
+    source.expiresAt.foreach(EpochSeconds.check)
     val id=key(source.id); val version=key(source.version); val digest=inputDigest(source.chunks); val target=profile.fold("")(_.id)
     // Creates or locks the row in one statement: a row deleted (purged) between finding and locking it is inserted afresh.
     // Assigning the key column takes the FOR UPDATE lock strength of a locking read.
@@ -313,8 +315,9 @@ final class PostgresRetrieval private[postgres](val namespace: String,val profil
     Principals.check(principals)
     principals.values.iterator.map(key).toList.sorted.mkString(",")
   }
-  /** The audience matches when it holds any of the query's principals. */
+  /** The audience matches when it holds any of the query's principals. The query's `now` is within its bounds. */
   private def authorization(query: RetrievalQuery): (String,List[Value]) = {
+    EpochSeconds.check(query.now)
     val attributes=query.filters.map {
       case AttributeFilter.Equal(_,_) => " AND EXISTS(SELECT 1 FROM pony_retrieval_attributes f WHERE f.namespace=s.namespace AND f.source_id=s.id AND f.key=? AND f.value=?)"
     }.mkString
@@ -418,39 +421,50 @@ final class PostgresRetrieval private[postgres](val namespace: String,val profil
   }
   /** The index inside the caller's transaction as the backend-neutral unit of work: each call is the method of the same
     * name on `c`. The caller owns the transaction: nothing here begins or ends it. */
-  def on(c: Connection): RetrievalUnit = {
-    val index=this
-    new RetrievalUnit {
-      def put(source: SourceProjection): Unit = index.put(c,source)
-      def backfillPublishedOwners(id: String)(ownersForVersion: String => Set[String]): Unit = index.backfillPublishedOwners(c,id)(ownersForVersion)
-      def remove(id: String): Unit = index.remove(c,id)
-      def purge(id: String): Unit = index.purge(c,id)
-      def claim(leaseSeconds: Int,now: Instant): Option[WorkClaim] = index.claim(c,leaseSeconds,now)
-      def renew(claim: WorkClaim,leaseSeconds: Int): Unit = index.renew(c,claim,leaseSeconds)
-      def accepted(claim: WorkClaim,firstOrdinal: Int,count: Int): Option[List[List[Double]]] = index.accepted(c,claim,firstOrdinal,count)
-      def accept(claim: WorkClaim,firstOrdinal: Int,vectors: List[List[Double]]): Unit = index.accept(c,claim,firstOrdinal,vectors)
-      def publish(claim: WorkClaim): String = index.publish(c,claim)
-      def fail(claim: WorkClaim,now: Instant): Option[Instant] = index.fail(c,claim,now)
-      def requireCurrent(claim: WorkClaim): Unit = index.requireCurrent(c,claim)
-      def search(query: RetrievalQuery,vector: Option[List[Double]]): RetrievalPage = index.search(c,query,vector)
-      def visible(query: RetrievalQuery,id: String): Boolean = index.visible(c,query,id)
-      def visible(query: RetrievalQuery,hit: RetrievalHit): Boolean = index.visible(c,query,hit)
-    }
-  }
-  /** The index as a store: each unit of work is one transaction of `transactions`. */
+  def on(c: Connection): RetrievalUnit = new UnitView(this,c)
+  /** As `on`, for a transaction of the caller that only reads: the view has no call that writes. */
+  def reads(c: Connection): RetrievalReads = new ReadView(this,c)
+  /** The index as a store: each unit of work is one transaction of `transactions`, one that only reads as well. A
+    * failure of `transactions` that carries no class of [[ponygirls.storage.StorageFailureClass]] (the JDBC runtime's
+    * failures) leaves the outcome of a unit that writes unknown, as [[RetrievalStore]] states. */
   def units(transactions: RetrievalTransactions): RetrievalStore = {
     val index=this
     new RetrievalStore {
       def namespace: String = index.namespace
       def controlsIndexing: Boolean = index.controlsIndexing
       def unit[A](work: RetrievalUnit => A): IO[A] = transactions.transaction(c => work(index.on(c)))
+      def read[A](work: RetrievalReads => A): IO[A] = transactions.transaction(c => work(index.reads(c)))
       def failureCode(error: Throwable): Option[String] = error match {
         case e: JdbcFailure => Some(e.code)
         case e: RuntimeFailure => Some(e.code)
+        case e: StorageFailure => Some(e.failureClass.code)
         case _ => None
       }
     }
   }
+}
+
+/** The reads of the index on `c`: each call is the method of the same name on `c`. Under read committed each statement
+  * reads the state at its own start; the calls of a claim lock the rows they read until the transaction ends, so they
+  * wait for a transaction that writes those rows, and it for them. */
+private class ReadView(index: PostgresRetrieval,c: Connection) extends RetrievalReads {
+  def accepted(claim: WorkClaim,firstOrdinal: Int,count: Int): Option[List[List[Double]]] = index.accepted(c,claim,firstOrdinal,count)
+  def requireCurrent(claim: WorkClaim): Unit = index.requireCurrent(c,claim)
+  def search(query: RetrievalQuery,vector: Option[List[Double]]): RetrievalPage = index.search(c,query,vector)
+  def visible(query: RetrievalQuery,id: String): Boolean = index.visible(c,query,id)
+  def visible(query: RetrievalQuery,hit: RetrievalHit): Boolean = index.visible(c,query,hit)
+}
+/** The whole index on `c`: the reads and the calls that write. */
+private final class UnitView(index: PostgresRetrieval,c: Connection) extends ReadView(index,c) with RetrievalUnit {
+  def put(source: SourceProjection): Unit = index.put(c,source)
+  def backfillPublishedOwners(id: String)(ownersForVersion: String => Set[String]): Unit = index.backfillPublishedOwners(c,id)(ownersForVersion)
+  def remove(id: String): Unit = index.remove(c,id)
+  def purge(id: String): Unit = index.purge(c,id)
+  def claim(leaseSeconds: Int,now: Instant): Option[WorkClaim] = index.claim(c,leaseSeconds,now)
+  def renew(claim: WorkClaim,leaseSeconds: Int): Unit = index.renew(c,claim,leaseSeconds)
+  def accept(claim: WorkClaim,firstOrdinal: Int,vectors: List[List[Double]]): Unit = index.accept(c,claim,firstOrdinal,vectors)
+  def publish(claim: WorkClaim): String = index.publish(c,claim)
+  def fail(claim: WorkClaim,now: Instant): Option[Instant] = index.fail(c,claim,now)
 }
 
 private[postgres] object Schema {
