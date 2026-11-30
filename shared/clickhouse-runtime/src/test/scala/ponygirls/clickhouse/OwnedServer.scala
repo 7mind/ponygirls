@@ -40,6 +40,12 @@ object OwnedServer {
   def required: OwnedServer = from(sys.env.get).fold(reason => throw new IllegalStateException(reason), identity)
 }
 
+/** A statement's rows as they came, for the suites: a `SELECT`'s records, none for a statement that returns none. */
+extension (client: ClickHouseClient) {
+  def execute(statement: Statement): Answer[Record] = client.rows(statement)(identity)
+  def execute(statement: Statement, within: FiniteDuration): Answer[Record] = client.rows(statement, within)(identity)
+}
+
 /** A database of its own on the owned server for one test, removed afterwards. */
 final class TestDatabase(val server: OwnedServer) extends AutoCloseable {
   val name: String = "ponygirls_test_" + UUID.randomUUID().toString.replace("-", "")
@@ -78,7 +84,7 @@ object ServerSuite {
   val TestBound: FiniteDuration = 25.seconds
   val AnswerBytes: Long = 64L * 1024 * 1024
   val Statements: StatementLimits = StatementLimits(20, 25.seconds)
-  def done(answer: Answer): Vector[Record] = answer match {
+  def done(answer: Answer[Record]): Vector[Record] = answer match {
     case Answer.Done(rows) => rows
     case other => throw new AssertionError(s"the statement did not run: $other")
   }

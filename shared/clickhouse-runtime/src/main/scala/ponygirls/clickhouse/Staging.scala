@@ -41,7 +41,7 @@ final class Stage private[clickhouse] (client: ClickHouseClient, val table: Stag
     val lines = batch.map(Stage.line(this, _) + "\n").mkString.getBytes(StandardCharsets.UTF_8)
     val token = s"$id/${statements + 1}"
     statements += 1
-    client.execute(Statements.stage(table, token, lines)) match {
+    client.command(Statements.stage(table, token, lines)) match {
       case Answer.Done(_) => acknowledged += batch.size
       case other =>
         state = Stage.State.Abandoned

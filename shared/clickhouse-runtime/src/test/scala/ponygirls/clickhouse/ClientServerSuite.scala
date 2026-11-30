@@ -66,7 +66,7 @@ final class ClientServerSuite extends ServerSuite {
   }
   private def stamp(db: TestDatabase): Long = db.rows("SELECT toUnixTimestamp64Milli(now64(3)) AS stamp").head.whole("stamp")
   private def header(slot: Long, writer: String, issuedAt: Long, validUntil: Long): Header = Header(slot, slot - 1, s"commit-$slot", void = false, writer, issuedAt, validUntil)
-  private def put(db: TestDatabase, header: Header, changes: Change*): Answer = db.direct.execute(Statements.commit(header.slot, Rows.block(header, changes)))
+  private def put(db: TestDatabase, header: Header, changes: Change*): Answer[Record] = db.direct.execute(Statements.commit(header.slot, Rows.block(header, changes)))
 
   store.test("the control table of design 5.1 accepts a registered writer's block and keeps every column as written") { db =>
     tables(db, ControlTable.StaleSeconds)

@@ -66,7 +66,8 @@ final class ClickHouseEngine private (client: ClickHouseClient, config: EngineCo
     * Succeeds with the result of `work` once the unit's block is committed and read back, or at once when `work` wrote
     * nothing (no slot is taken). Fails with what `work` threw (nothing is committed), with a [[ClickHouseFailure]], or
     * with the queue's `RuntimeFailure` (`admission-full`, `admission-timeout`, `runtime-closed`: the unit did not
-    * start). A caller that is cancelled while its unit waits withdraws it; once the unit runs, it runs to its end.
+    * start). Once the unit's block was sent, the only failures are those of [[ClickHouseFailure.Kind]] that say what
+    * became of it, `outcome-unknown` among them: nothing else that goes wrong then reaches the caller as anything else. A caller that is cancelled while its unit waits withdraws it; once the unit runs, it runs to its end.
     */
   def write[A](work: WriteView => A): IO[A] = IO.uncancelable(poll => submit(work).flatMap(poll(_)))
 
@@ -97,7 +98,7 @@ final class ClickHouseEngine private (client: ClickHouseClient, config: EngineCo
   def createTables(staged: List[StagedTable]): IO[Unit] = IO.blocking {
     val statements = ControlTable.incarnation :: ControlTable.control(config.endpoint.database, config.units.duration.toSeconds.toInt) :: staged.map(_.create)
     statements.foreach { text =>
-      client.execute(Statement(text, Nil, Nil, Payload.Alone)) match {
+      client.command(Statement(text, Nil, Nil, Payload.Alone)) match {
         case Answer.Done(_) => ()
         case other => throw Statements.unavailable(other)
       }
