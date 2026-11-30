@@ -72,8 +72,8 @@ object PublicationFixtures {
   }
   /** What a reader reads of an indexed view: its passages, each passage's source spans and its chunks, every page, with
     * the ids of rows replaced by their places (rows carry the ids of the runs that wrote them) and the session's by one
-    * value (sources of the same content compare). */
-  final case class Content(passages: List[PassageInfo],spans: List[List[PassageSourceSpan]],chunks: List[Chunk])
+    * value (sources of the same content compare); and the chunks that a read of the session answers with the view. */
+  final case class Content(passages: List[PassageInfo],spans: List[List[PassageSourceSpan]],chunks: List[Chunk],session: List[Chunk])
   private val page=100
   private def paged[A](read: Int => (List[A],Long)): List[A] = {
     val (first,total)=read(0)
@@ -83,7 +83,10 @@ object PublicationFixtures {
     val passages=paged { offset => val result=store.reader.passages(reader,session,offset,page,Some(view)); (result.passages,result.total) }
     val spans=passages.map(passage => paged { offset => val result=store.reader.passageSpans(reader,session,passage.id,offset,page,Some(view)); (result.spans,result.total) })
     val chunks=paged { offset => val result=store.chunks(reader,session,view,offset,page); (result.chunks,result.total.toLong) }
-    Content(passages.map(passage => passage.copy(id=new UUID(1,passage.ordinal))),spans,chunks.zipWithIndex.map((chunk,ordinal) => chunk.copy(id=new UUID(2,ordinal),sessionId=new UUID(0,0))))
+    def placed(values: List[Chunk]): List[Chunk] = values.zipWithIndex.map((chunk,ordinal) => chunk.copy(id=new UUID(2,ordinal),sessionId=new UUID(0,0)))
+    val read=store.archive.readSession(reader,session,Some(view))
+    if(read.session.view!=view) throw new AssertionError(s"the session was read of ${read.session.view}, not of $view")
+    Content(passages.map(passage => passage.copy(id=new UUID(1,passage.ordinal))),spans,placed(chunks),placed(read.chunks))
   }
 }
 
@@ -150,6 +153,8 @@ abstract class PublicationContract(adapter: StoreAdapter) extends munit.FunSuite
     assertEquals(code(store.reader.passages("a",session,0,10,Some(pin))),"not-found")
     assertEquals(code(store.reader.passageSpans("a",session,new UUID(0,0),0,10,Some(pin))),"not-found")
     assertEquals(code(store.chunks("a",session,pin)),"not-found")
+    assertEquals(code(store.archive.readSession("a",session,Some(pin))),"not-found")
+    assertEquals(code(store.archive.messages("a",session,0,10,Some(pin))),"not-found")
   }
 
   for((name,part) <- List("its passages" -> StoreOperation.StagePassages(0),"its pieces" -> StoreOperation.StagePieces(200),"its search entries" -> StoreOperation.SearchEntries(200)))
@@ -167,6 +172,8 @@ abstract class PublicationContract(adapter: StoreAdapter) extends munit.FunSuite
     assertEquals((info.view,info.revision,info.indexedRevision),(previous,2,Some(1)))
     assertEquals(content(store,"a",first.sessionId,previous),before)
     assertEquals(store.reader.passages("a",first.sessionId,0,10,None).view,previous)
+    assertEquals((store.archive.readSession("a",first.sessionId,None).session.view,store.archive.pageChunks("a",first.sessionId,0,10,None).view),(previous,previous))
+    assertEquals(store.archive.statuses("a",0,100).jobs.map(job => (job.revision,job.state)).sortBy(_._1),List((1,JobState.Complete),(2,JobState.Queued)))
     assertEquals(store.chunks("a",first.sessionId,previous,100,100).total,120)
     absent(store,first.sessionId,ContentView(2,Some(staged)))
     val unindexed=store.reader.passages("a",first.sessionId,0,10,Some(ContentView(2,None)))
@@ -248,6 +255,24 @@ abstract class PublicationContract(adapter: StoreAdapter) extends munit.FunSuite
     refusing(store,StoreOperation.SearchEntries(0)); due(store,id); assert(once(archive,config,model)); held(store,id,1)
     due(store,id); assert(once(archive,config,model))
     assertEquals((store.job(id).state,archive.session("a",receipt.sessionId).indexedRevision,model.calls.get),(JobState.Complete,Some(1),windows(values)))
+  }}
+
+  test("discarded embedding parts make a stopped publication write its staged pieces again: resumed by a worker that groups the embedding parts otherwise, it asks its pieces from the first step although every phase was staged, and switches to the staged generation") { adapter.store(Fixtures.config()) { store =>
+    val config=store.config; val archive=new Recorded(store.archive); val model=new Scripted; val vectors=new Vectors
+    val values=dense(100); val receipt=archive.ingest("a",request(values))
+    refusing(store,StoreOperation.SearchEntries(0))
+    assert(worker(archive,config,model,vectors).once.unsafeRunSync()); held(store,receipt.jobId,1)
+    val staged=store.staged(receipt.jobId).getOrElse(fail("the stopped publication staged no generation"))
+    val embedded=vectors.texts.get
+    assertEquals((archive.calls.last.asked.toList,embedded),(List("passages from 0","pieces from 0"),values.size))
+    // The same run under another embedding batch size: its accepted parts are of another grouping, so the worker
+    // discards them and embeds its windows again; the staged pieces may hold the discarded parts' vectors.
+    val regrouped=config.copy(indexing=config.indexing.copy(embeddingBatchSize=config.indexing.embeddingBatchSize/2))
+    due(store,receipt.jobId); assert(worker(archive,regrouped,model,vectors).once.unsafeRunSync())
+    assertEquals((archive.calls.last.asked.toList,archive.calls.last.result,vectors.texts.get-embedded,model.calls.get),(List("pieces from 0"),Some(Right(true)),values.size,windows(values)))
+    assertEquals((view(store,receipt.sessionId),store.staged(receipt.jobId)),(ContentView(1,Some(staged)),None))
+    val whole=archive.ingest("b",request(values)); drain(store.archive,config,new Scripted)
+    assertEquals(content(store,"a",receipt.sessionId,view(store,receipt.sessionId)),content(store,"b",whole.sessionId,store.archive.session("b",whole.sessionId).view))
   }}
 
   for(horizon <- List(ProblemRows.metadataHorizonWindows,2))
