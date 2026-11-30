@@ -3,7 +3,6 @@ import chronicle.api.*
 import java.util.UUID
 import java.time.Instant
 import scala.collection.mutable
-import distage.*
 
 final class DummyArchive(config: Config,catalog: IndexProfileCatalog) extends SessionArchive with OwnerReindex with PassageReader with MessageSearchReader with ContextReader {
   def retireGeneration(id: UUID): Unit = synchronized { retired+=id; () }
@@ -405,14 +404,15 @@ final class DummyArchive(config: Config,catalog: IndexProfileCatalog) extends Se
     rebuilds.keysIterator.filter(_._1==owner).toList.lastOption.exists { (_,id) => val result=status(owner,id); result.complete==result.total }
   }
 }
-abstract class ArchiveContract extends munit.FunSuite {
-  def withArchive(f: (SessionArchive,Config) => Unit): Unit
-  test("B-Atomic/GoodCommunication regression: display NUL projection preserves raw fidelity and binds the original request") { withArchive { (a,c) =>
+abstract class ArchiveContract(adapter: StoreAdapter) extends munit.FunSuite {
+  /** A case's archive and configuration, and its store for what the archive's port does not read. */
+  def withArchive(f: (SessionArchive,Config,ContractStore) => Unit): Unit = adapter.store(Fixtures.config())(store => f(store.archive,store.config,store))
+  test("B-Atomic/GoodCommunication regression: display NUL projection preserves raw fidelity and binds the original request") { withArchive { (a,c,s) =>
     val original=Fixtures.snapshot(); val value="\u0000start\u0000middle\u0000\t\nend\u0000😀"
     val raw=io.circe.Json.obj("id"->io.circe.Json.fromString("u"),"text"->io.circe.Json.fromString(value)).noSpaces+"\n"
     val metadata=original.metadata.copy(title=value,project=Some(value),gitRemote=Some(value),gitBranch=Some(value),gitCommit=Some(value),producer=value,model=Some(value),tags=List(value))
     val request=original.copy(metadata=metadata,messages=List(Message("u",None,"user",value,None,0)),files=List(RawFile("session.jsonl",Wire.hash(raw),raw)),digest=Wire.hash(raw))
-    val receipt=a.ingest("a",request); val stored=a.headSnapshot("a",receipt.sessionId)
+    val receipt=a.ingest("a",request); val stored=s.headSnapshot("a",receipt.sessionId)
     val display=value.replace("\u0000","\\u0000")
     assertEquals(stored.messages.head.text,display)
     assertEquals(stored.metadata,metadata.copy(title=display,project=Some(display),gitRemote=Some(display),gitBranch=Some(display),gitCommit=Some(display),producer=display,model=Some(display),tags=List(display)))
@@ -423,19 +423,19 @@ abstract class ArchiveContract extends munit.FunSuite {
     assertEquals((claim.snapshot,claim.messages.decoded),(stored.copy(messages=Nil,files=Nil),stored.messages)); assert(a.publish(claim,Nil))
     assertEquals(a.session("a",receipt.sessionId).metadata,stored.metadata)
   }}
-  test("B-Atomic/GoodCommunication regression: scalar and repeated display NULs terminate fragment derivation") { withArchive { (a,c) =>
+  test("B-Atomic/GoodCommunication regression: scalar and repeated display NULs terminate fragment derivation") { withArchive { (a,c,s) =>
     List("\u0000","\u0000\u0000","\u0000start","end\u0000","mid\u0000dle").foreach { text =>
       val original=Fixtures.snapshot()
       val raw=io.circe.Json.obj("id"->io.circe.Json.fromString("u"),"text"->io.circe.Json.fromString(text)).noSpaces+"\n"
       val request=original.copy(messages=List(Message("u",None,"user",text,None,0)),files=List(RawFile("session.jsonl",Wire.hash(raw),raw)),digest=Wire.hash(raw))
-      val receipt=a.ingest("a",request); val stored=a.headSnapshot("a",receipt.sessionId)
+      val receipt=a.ingest("a",request); val stored=s.headSnapshot("a",receipt.sessionId)
       val fragments=Fragments.split(stored.messages)
       assertEquals(fragments.map(_.text).mkString,text.replace("\u0000","\\u0000"))
       assertEquals(fragments.last.spans.last.end,stored.messages.head.text.length)
       assertEquals(stored.files,request.files)
     }
   }}
-  test("B-Atomic/GoodCommunication regression: metadata tags obey the length bound after display projection") { withArchive { (a,c) =>
+  test("B-Atomic/GoodCommunication regression: metadata tags obey the length bound after display projection") { withArchive { (a,c,s) =>
     val original=Fixtures.snapshot()
     List(123,127).foreach { count =>
       val overflow=original.copy(metadata=original.metadata.copy(tags=List("a"*count+"\u0000")))
@@ -444,13 +444,13 @@ abstract class ArchiveContract extends munit.FunSuite {
     List("a"*128,"a"*122+"\u0000","a"*126+"\t\n").foreach { tag =>
       val request=Fixtures.snapshot().copy(metadata=original.metadata.copy(tags=List(tag)))
       val receipt=a.ingest("a",request)
-      val stored=a.headSnapshot("a",receipt.sessionId)
+      val stored=s.headSnapshot("a",receipt.sessionId)
       assertEquals(stored.metadata.tags,List(tag.replace("\u0000","\\u0000")))
       assertEquals(stored.metadata.tags.head.length,128)
       assertEquals(stored.files,request.files)
     }
   }}
-  test("B-Atomic/GoodCommunication regression: unsupported structured NUL and non-scalar Unicode are domain errors") { withArchive { (a,c) =>
+  test("B-Atomic/GoodCommunication regression: unsupported structured NUL and non-scalar Unicode are domain errors") { withArchive { (a,c,s) =>
     val r=Fixtures.snapshot()
     val invalid: List[IngestRequest => IngestRequest]=List(
       r => r.copy(source=r.source.copy(collectorNamespace="bad\u0000")),
@@ -474,23 +474,23 @@ abstract class ArchiveContract extends munit.FunSuite {
     )
     invalid.foreach(change => assertEquals(intercept[DomainError](a.ingest("a",change(r))).code,"invalid"))
   }}
-  test("B-Atomic/GoodCommunication: supported non-NUL controls in opaque IDs paths and display text remain unchanged") { withArchive { (a,c) =>
+  test("B-Atomic/GoodCommunication: supported non-NUL controls in opaque IDs paths and display text remain unchanged") { withArchive { (a,c,s) =>
     val original=Fixtures.snapshot(); val value="tab\tline\ncarriage\r"
     val r=original.copy(source=original.source.copy(collectorNamespace=value,discoveryRootId=value,producerSessionId=value,subagentId=Some(value)),files=original.files.map(_.copy(path=value)),metadata=original.metadata.copy(title=value,workdir=Some(value)),messages=original.messages.map(_.copy(id=value,parentId=None,role=value,text=value,timestamp=Some(value))))
     val receipt=a.ingest("a",r)
-    assertEquals(a.headSnapshot("a",receipt.sessionId),r)
+    assertEquals(s.headSnapshot("a",receipt.sessionId),r)
   }}
-  test("BG/GoodCommunication specified: Historian revisions reuse source identity, durable receipts, CAS and generic indexing jobs") { withArchive { (a,c) =>
+  test("BG/GoodCommunication specified: Historian revisions reuse source identity, durable receipts, CAS and generic indexing jobs") { withArchive { (a,c,s) =>
     val original=HistorianFixtures.snapshot(); val first=a.ingest("a",original)
     assertEquals(a.ingest("a",original),first)
-    assertEquals(a.headSnapshot("a",first.sessionId),original)
+    assertEquals(s.headSnapshot("a",first.sessionId),original)
     assertEquals(intercept[DomainError](a.ingest("a",original.copy(metadata=original.metadata.copy(title="changed replay")))).code,"conflict")
     val older=a.claim(Set(c.profile),ClaimScope.Owner("a"),300).get
     val revised=HistorianFixtures.next(original); val second=a.ingest("a",revised)
     assertEquals(second.sessionId,first.sessionId); assertEquals(second.revision,2); assert(second.jobId!=first.jobId)
     assertEquals(a.ingest("a",original),first); assertEquals(a.ingest("a",revised),second)
     assertEquals(intercept[DomainError](a.ingest("a",original.copy(requestId=UUID.randomUUID()))).code,"conflict")
-    assertEquals(a.headSnapshot("a",first.sessionId),revised)
+    assertEquals(s.headSnapshot("a",first.sessionId),revised)
     assert(a.publishProblems(older,ProblemPublicationFixtures.oneProblem(older)))
     val current=a.claim(Set(c.profile),ClaimScope.Owner("a"),300).get
     assertEquals(current.jobId,second.jobId); assertEquals((current.snapshot,current.messages.decoded),(revised.copy(messages=Nil,files=Nil),revised.messages))
@@ -500,27 +500,27 @@ abstract class ArchiveContract extends munit.FunSuite {
     assert(a.publishProblems(current,publication))
     assertEquals(a.session("a",first.sessionId).indexedRevision,Some(2))
     assertEquals(a.session("a",first.sessionId).source,original.source)
-    assertEquals(intercept[DomainError](a.headSnapshot("b",first.sessionId)).code,"not-found")
+    assertEquals(intercept[DomainError](s.headSnapshot("b",first.sessionId)).code,"not-found")
   }}
-  test("B-Atomic/GoodCommunication: durable replay binding CAS and raw retention") { withArchive { (a,c) =>
+  test("B-Atomic/GoodCommunication: durable replay binding CAS and raw retention") { withArchive { (a,c,s) =>
     val r=Fixtures.snapshot(); val out=a.ingest("a",r)
     assertEquals(a.ingest("a",r),out)
-    assertEquals(a.headSnapshot("a",out.sessionId),r)
+    assertEquals(s.headSnapshot("a",out.sessionId),r)
     assertEquals(intercept[DomainError](a.ingest("a",r.copy(metadata=r.metadata.copy(title="different")))).code,"conflict")
     assertEquals(intercept[DomainError](a.ingest("a",r.copy(requestId=UUID.randomUUID()))).code,"conflict")
     assertEquals(a.ingest("a",r.copy(requestId=UUID.randomUUID(),expectedRevision=1)).revision,2)
-    assertEquals(intercept[DomainError](a.headSnapshot("b",out.sessionId)).code,"not-found")
+    assertEquals(intercept[DomainError](s.headSnapshot("b",out.sessionId)).code,"not-found")
   }}
-  test("B-Atomic/GoodCommunication: discovery binds published source while head remains explicitly readable") { withArchive { (a,c) =>
+  test("B-Atomic/GoodCommunication: discovery binds published source while head remains explicitly readable") { withArchive { (a,c,s) =>
     val r=Fixtures.snapshot(); val out=a.ingest("a",r)
     assert(a.publish(a.claim(Set(c.profile),ClaimScope.AllOwners,300).get,Nil))
     a.ingest("a",r.copy(requestId=UUID.randomUUID(),expectedRevision=1,metadata=r.metadata.copy(title="new-head")))
     val selected=a.session("a",out.sessionId)
     assertEquals(selected.view.revision,1); assert(selected.view.generationId.isDefined)
     assertEquals(selected.revision,2); assertEquals(selected.metadata.title,r.metadata.title)
-    assertEquals(a.headSnapshot("a",out.sessionId).metadata.title,"new-head")
+    assertEquals(s.headSnapshot("a",out.sessionId).metadata.title,"new-head")
   }}
-  test("B-Atomic/GoodCommunication: a worker whose lease expired cannot publish over newer archive head") { withArchive { (a,c) =>
+  test("B-Atomic/GoodCommunication: a worker whose lease expired cannot publish over newer archive head") { withArchive { (a,c,s) =>
     val r=Fixtures.snapshot(); val out=a.ingest("a",r); val claim=a.claim(Set(c.profile),ClaimScope.AllOwners,0).get
     a.ingest("a",r.copy(requestId=UUID.randomUUID(),expectedRevision=1))
     assert(!a.publish(claim,Nil)); assertEquals(a.session("a",out.sessionId).indexedRevision,None)
@@ -528,19 +528,5 @@ abstract class ArchiveContract extends munit.FunSuite {
     assert(!a.publish(fresh,Nil))
   }}
 }
-final class ArchiveDummyTest extends ArchiveContract {
-  def withArchive(f: (SessionArchive,Config) => Unit): Unit = {
-    val c=Fixtures.config()
-    Injector().produceGet[SessionArchive](new ModuleDef { tag(StandardAxis.Repo.Dummy); make[Config].fromValue(c); make[IndexProfileCatalog].fromValue(IndexProfileCatalog.current(c)); make[SessionArchive].from[DummyArchive] }).use(a => f(a,c))
-  }
-}
-final class ArchivePostgresTest extends ArchiveContract {
-  def withArchive(f: (SessionArchive,Config) => Unit): Unit = {
-    if(!sys.env.contains("CHRONICLE_TEST_JDBC")) { Check(!sys.env.contains("CHRONICLE_REQUIRE_POSTGRES"),"test","PostgreSQL required"); assume(false,"PostgreSQL explicitly skipped; run scripts/test-postgres.sh for full verification") }
-    val c=Fixtures.config()
-    val db=new Database(c,IndexProfileCatalog.current(c)); db.initialize()
-    db.transaction(x => { Sql.exec(x,"TRUNCATE ch_sources,ch_revisions,ch_ingest_receipts,ch_jobs,ch_generations,ch_chunks CASCADE"); Sql.exec(x,"UPDATE ch_owner_targets SET profile=?,epoch=0",c.profile) })
-    try Injector().produceGet[SessionArchive](new ModuleDef { tag(StandardAxis.Repo.Prod); make[Config].fromValue(c); make[Database].fromValue(db); make[RevisionLayoutPolicy].fromValue(RevisionLayoutPolicy.production); make[SessionArchive].from[PostgresArchive] }).use(a => f(a,c))
-    finally db.close()
-  }
-}
+final class ArchiveDummyTest extends ArchiveContract(MemoryAdapter)
+final class ArchivePostgresTest extends ArchiveContract(PostgresAdapter)

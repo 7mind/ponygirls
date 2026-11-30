@@ -4,19 +4,12 @@ import chronicle.api.*
 import io.circe.Json
 import java.util.UUID
 
-trait CheckpointFixture {
-  def archive: SessionArchive
-  def expire(claim: Claim): Unit
-  def retry(id: UUID): Unit
-  def disable(): Unit
-  def failureStage(id: UUID): Option[IndexingStage]
-}
 // Specified behavioral contract: small durable accepted-work store, not a simulated transaction engine.
-abstract class IndexCheckpointsContract extends munit.FunSuite {
-  def withFixture(run: CheckpointFixture => Unit): Unit
+abstract class IndexCheckpointsContract(adapter: StoreAdapter) extends munit.FunSuite {
+  def withFixture(run: ContractStore => Unit): Unit = adapter.store(Fixtures.config())(run)
   private val value=Json.obj("accepted"->Json.fromString("synthetic"))
   private def key(claim: Claim): CheckpointKey = IndexCheckpoints.key(claim,IndexingStage.Annotation,0,0,"synthetic-policy",Json.fromString("exact input"))
-  private def claim(f: CheckpointFixture): Claim = f.archive.claim(f.archive.knownProfiles,ClaimScope.Owner("a"),300).get
+  private def claim(f: ContractStore): Claim = f.archive.claim(f.archive.knownProfiles,ClaimScope.Owner("a"),300).get
   // Regression hypothesis: JSONB rewrites numeric lexemes; accepted vector identity must survive storage.
   test("BG/GoodCommunication: accepted finite vectors roundtrip scientific notation negative zero and normal floats") { withFixture { f =>
     f.archive.ingest("a",Fixtures.snapshot()); val current=claim(f)
@@ -65,7 +58,7 @@ abstract class IndexCheckpointsContract extends munit.FunSuite {
     assertEquals(intercept[DomainError](f.archive.checkpoint(first,key(first),value)).code,"stale-claim")
     val next=claim(f); assertEquals(next.runId,first.runId)
     assertEquals(f.archive.checkpoint(next,key(next)),Some(value))
-    f.disable()
+    f.disable("a")
     assertEquals(intercept[DomainError](f.archive.checkpoint(next,key(next))).code,"stale-claim")
     assertEquals(intercept[DomainError](f.archive.checkpoint(next,key(next),value)).code,"stale-claim")
   }}
@@ -90,26 +83,5 @@ abstract class IndexCheckpointsContract extends munit.FunSuite {
     val next=claim(f); assert(next.runId!=first.runId); assertEquals(f.archive.checkpoint(next,key(next)),None)
   }}
 }
-final class DummyIndexCheckpointsTest extends IndexCheckpointsContract {
-  def withFixture(run: CheckpointFixture => Unit): Unit = {
-    val config=Fixtures.config(); val value=new DummyArchive(config,IndexProfileCatalog.current(config))
-    run(new CheckpointFixture {
-      val archive: SessionArchive=value
-      def expire(claim: Claim): Unit=value.expireClaim(claim)
-      def retry(id: UUID): Unit=value.retryJob(id)
-      def disable(): Unit=value.setEnabled("a",false)
-      def failureStage(id: UUID): Option[IndexingStage]=value.failureStage(id)
-    })
-  }
-}
-final class PostgresIndexCheckpointsTest extends IndexCheckpointsContract {
-  def withFixture(run: CheckpointFixture => Unit): Unit = OwnerProfilePostgres.withDatabase { (_,db,value,_) =>
-    run(new CheckpointFixture {
-      val archive: SessionArchive=value
-      def expire(claim: Claim): Unit=db.transaction { c => Sql.exec(c,"UPDATE ch_jobs SET lease_until=clock_timestamp()-interval '1 second' WHERE id=?",claim.jobId); () }
-      def retry(id: UUID): Unit=db.transaction(c => Jobs.retry(c,"a",id))
-      def disable(): Unit=db.transaction { c => Sql.exec(c,"UPDATE ch_users SET enabled=false WHERE id='a'"); () }
-      def failureStage(id: UUID): Option[IndexingStage]=db.transaction(c => Sql.one(c,"SELECT failure_stage FROM ch_jobs WHERE id=?",id)(r => Option(r.getString(1)).map(IndexingStage.valueOf)).flatten)
-    })
-  }
-}
+final class DummyIndexCheckpointsTest extends IndexCheckpointsContract(MemoryAdapter)
+final class PostgresIndexCheckpointsTest extends IndexCheckpointsContract(PostgresAdapter)
