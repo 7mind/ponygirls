@@ -128,12 +128,13 @@ final class FaultSuite extends ServerSuite {
   store.test("the server is killed before the part is added: the unit is absent and its slot is free") { db =>
     run(proxied(db, Engines.Units).use { (engine, proxy) =>
       val held = new Held
+      val (parked, gate) = (new CountDownLatch(1), new CountDownLatch(1))
       for {
         _ <- engine.write(_.put(row("item", "a", "base")))
-        _ <- IO(proxy.arm(FaultProxy.commit, Fault.Hold(held)))
+        // The first attempt reaches the server without its last bytes; the repeat waits in the proxy until the server is dead.
+        _ <- IO { proxy.arm(FaultProxy.commit, Fault.Hold(held)); proxy.arm(FaultProxy.commit, Fault.Pause(parked, gate)) }
         unit <- Engines.code(engine.write(_.put(row("item", "a", "never whole at the server")))).start
-        // The server holds the block without its last bytes when it dies.
-        _ <- IO.blocking { await(held.arrived); db.server.kill(); held.abandon(); db.server.start() }
+        _ <- IO.blocking { await(held.arrived); await(parked); db.server.kill(); gate.countDown(); held.abandon(); db.server.start() }
         absent <- unit.joinWithNever
         next <- engine.write { unit => unit.put(row("item", "a", "next")); unit.head }
       } yield {
@@ -153,14 +154,16 @@ final class FaultSuite extends ServerSuite {
         _ <- IO.blocking { db.server.kill(); db.server.start() }
         _ <- IO(proxy.arm(FaultProxy.commit, Fault.Hold(held)))
         // The first attempt waits inside the new incarnation; the repeat is refused `registered`; the writer registers
-        // again and reads the slot once.
+        // again and reads the slot once. Then the held attempt is evaluated, with the slot still free.
         reported <- Engines.code(engine.write(_.put(row("item", "a", "held"))))
-        registered <- engine.write { unit => unit.put(row("item", "b", "after the registration")); unit.head }
         late <- IO.blocking(held.release())
+        present <- IO.blocking(db.rows("SELECT count() AS rows FROM control WHERE body = 'held'").head.whole("rows"))
+        next <- engine.write { unit => unit.put(row("item", "b", "after the registration")); unit.head }
       } yield {
-        assertEquals((reported, registered), (Left("store-unavailable"), 1L))
+        assertEquals(reported, Left("store-unavailable"))
+        assertEquals(present, 0L, s"the unit reported as not committed is in the table; the held INSERT was answered ${late.take(15)}")
         assert(late.startsWith("HTTP/1.1 500") && late.contains("Constraint `registered`"), s"the held INSERT was not refused `registered`: ${late.take(200)}")
-        assertEquals(db.rows("SELECT count() AS rows FROM control WHERE body = 'held'").map(_.whole("rows")), Vector(0L), "the unit reported as not committed is in the table")
+        assertEquals(next, 1L)
         assertEquals(slot(db, 2), Vector(header(2, 0), ("item", "b", "after the registration", 0L)))
         assertEquals(headers(db), Vector((1L, 0L, 0L), (2L, 1L, 0L)))
       }
