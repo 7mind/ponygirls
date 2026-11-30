@@ -12,10 +12,16 @@ import javax.crypto.spec.SecretKeySpec
 import ponygirls.runtime.ServerTimeout
 import scala.util.Try
 
+/** Find: the messages of one session's revision that contain a literal. What the read charges its budget
+  * ([[ReadBudget]]), in this order, on every backend: the session's view, a derived value (the JSON
+  * `{"revision","published","indexed"}`: the head revision, the published generation and its revision, absent as `null`);
+  * then, in one charge, the selected locator rows `{"messageId","position"}`, the lookahead row of a further page
+  * included (0 when nothing matches). Whatever the caller's budget, the locators of one read are at most
+  * SessionMessageSearchPolicy.maximumLocatorBytes. */
 trait MessageSearchReader {
   final def searchSessionMessages(reader: String,id: UUID,view: ContentView,literal: String,cursor: Option[String],limit: Int): SessionMessageSearchResult =
-    searchSessionMessages(reader,id,view,literal,cursor,limit,ReadMaterialization.unrestricted)
-  def searchSessionMessages(reader: String,id: UUID,view: ContentView,literal: String,cursor: Option[String],limit: Int,materialization: ReadMaterialization): SessionMessageSearchResult
+    searchSessionMessages(reader,id,view,literal,cursor,limit,ReadBudget.unrestricted)
+  def searchSessionMessages(reader: String,id: UUID,view: ContentView,literal: String,cursor: Option[String],limit: Int,budget: ReadBudget): SessionMessageSearchResult
 }
 object SessionMessageSearchPolicy {
   val maximumQueryBytes=2048
@@ -71,8 +77,9 @@ private[chronicle] final class PostgresMessageSearch(db: Database,archive: Postg
   private def deadline(c: Connection,millis: Int): Unit =
     Sql.exec(c,ServerTimeout.tightenTransaction(ServerTimeout.Statement),millis)
   private val matches="strpos(lower((value->>'text') COLLATE pg_unicode_fast),lower(? COLLATE pg_unicode_fast))>0"
-  def searchSessionMessages(reader: String,id: UUID,selector: ContentView,literal: String,cursor: Option[String],limit: Int,materialization: ReadMaterialization): SessionMessageSearchResult = {
+  def searchSessionMessages(reader: String,id: UUID,selector: ContentView,literal: String,cursor: Option[String],limit: Int,budget: ReadBudget): SessionMessageSearchResult = {
     SessionMessageSearchPolicy.validate(literal,cursor,limit)
+    val materialization=ReadMaterialization(budget)
     try IndexedRead.transaction(db,selector.generationId.nonEmpty) { c =>
       // Apply even to unrestricted browser reads, preserving any stricter configured deadline.
       deadline(c,SessionMessageSearchPolicy.statementDeadlineMillis)

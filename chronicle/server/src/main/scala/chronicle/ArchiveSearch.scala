@@ -18,9 +18,11 @@ object ArchiveSearchPolicy {
     ()
   }
   def page(limit: Int): Unit = Check(limit>=1 && limit<=maximumPageSize,"invalid","invalid archive search page bounds")
-  def materialization(caller: ReadMaterialization): ReadMaterialization = {
+  /** The budget of one archive search: admitted whatever its caller's is, at most `maximumSourceBytes` of sources, each
+    * charge passed on to the caller's budget. */
+  def budget(caller: ReadBudget): ReadBudget = {
     var consumed=0L
-    ReadMaterialization.admitted(new ReadAdmission {
+    ReadBudget.admitted(new ReadAdmission {
       def consume(bytes: Long): Unit = {
         val next=ReadSources.sum(List(consumed,bytes))
         Check(next<=maximumSourceBytes,"read-budget","archive search source byte budget exceeded")
