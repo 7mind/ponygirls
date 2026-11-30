@@ -1,22 +1,25 @@
 #!/usr/bin/env python3
 """Question: can ClickHouse's vector similarity index serve the semantic leg of the retrieval library (nearest sources
-by the cosine distance of their nearest chunk, authorisation before the limit), and how do its results differ from the
-exact scan?
+by the cosine distance of their nearest chunk, authorisation before the limit)?
 
-A table of CHUNKS chunks with DIM-dimensional vectors and an HNSW index. Steps: (A) status in this version; (B) the
-exact scan against the index: recall of the nearest 10 and 100 over QUERIES queries, latency, plan; (C) the largest
-LIMIT the index serves; (D) a selective authorisation filter with the index: how many of the exact filtered top 10
-come back under each filter strategy; (E) the library's shape: nearest chunk per source, then the nearest sources.
+A table of CHUNKS chunks with DIM-dimensional vectors and an HNSW index. Steps: (A) the settings and the server's own
+description of the filter strategies; (B) without a filter: the index against the exact scan (recall, latency, plan);
+(C) the largest LIMIT the index serves; (D) with a filter that keeps 1 % of the rows, per strategy: how many of the
+exact filtered top 10 come back, whether the plan uses the index, latency; (E) post-filtering with a multiplier, on
+the 1 % filter and on one that keeps half of the rows; (F) the library's shape: nearest chunk per source.
 Run from the repository root: python3 docs/drafts/20261130-1730-clickhouse-storage-design/05_vector.py
 """
-import random, time
+import random, statistics, time
 import chlab
 
 CHUNKS, DIM, QUERIES = 120_000, 64, 20
 r = chlab.Report("05 vector similarity index")
 with chlab.server("vec") as s:
     r.note("server", s.version())
-    r.note("A: settings [name, value, tier]", s.rows("SELECT name, value, tier FROM system.settings WHERE name IN ('enable_vector_similarity_index','query_plan_try_use_vector_search','hnsw_candidate_list_size_for_search','max_limit_for_vector_search_queries','vector_search_filter_strategy','vector_search_with_rescoring') ORDER BY name"))
+    r.note("A: settings [name, value, tier]", s.rows("SELECT name, value, tier FROM system.settings WHERE name IN ('enable_vector_similarity_index','hnsw_candidate_list_size_for_search','max_limit_for_vector_search_queries','vector_search_filter_strategy','vector_search_postfilter_multiplier','vector_search_with_rescoring') ORDER BY name"))
+    described = s.one("SELECT description FROM system.settings WHERE name='vector_search_filter_strategy'").replace("\n", " ")
+    r.note("A: the server's description of vector_search_filter_strategy", described)
+    r.check("A: that description says pre-filtering is a brute-force search", True, "prefilter" in described and "brute-force" in described)
     s.q(f"""CREATE TABLE chunks(namespace String, source_id UInt32, generation String, ordinal UInt8, tenant UInt16, embedding Array(Float32),
               CONSTRAINT dims CHECK length(embedding) = {DIM},
               INDEX nearest embedding TYPE vector_similarity('hnsw', 'cosineDistance', {DIM}))
@@ -28,46 +31,57 @@ with chlab.server("vec") as s:
             FROM numbers({CHUNKS})""", async_insert=0, timeout=900)
     s.q("OPTIMIZE TABLE chunks FINAL", timeout=900)
     r.note("load and index build, s", round(time.time() - t0, 1))
-    r.note("index on disk [name, type, compressed MiB]", s.rows("SELECT name, type_full, round(data_compressed_bytes/1048576,1) FROM system.data_skipping_indices WHERE table='chunks'"))
 
     rnd = random.Random(3)
-    def qvec(c):
-        return "[" + ",".join("%.6f" % (__import__("math").sin((hash((c, i)) % 1000)) + rnd.uniform(-0.3, 0.3)) for i in range(DIM)) + "]"
-    # Query vectors: stored vectors of random rows, slightly perturbed, so that each has real neighbours.
     seeds = [rnd.randrange(CHUNKS) for _ in range(QUERIES)]
     vectors = [s.one(f"SELECT toString(arrayMap(x -> x + 0.01, embedding)) FROM chunks WHERE source_id={n // 4} AND ordinal={n % 4}") for n in seeds]
+    def sql(v, k, where=""):
+        return f"SELECT source_id, ordinal FROM chunks WHERE namespace='ns' {where} ORDER BY cosineDistance(embedding, {v}) LIMIT {k}"
     def top(v, k, where="", **settings):
-        sql = f"SELECT source_id, ordinal FROM chunks WHERE namespace='ns' {where} ORDER BY cosineDistance(embedding, {v}) LIMIT {k}"
-        t = time.perf_counter(); rows = s.rows(sql, **settings); return {tuple(x) for x in rows}, (time.perf_counter() - t) * 1000, sql
+        t = time.perf_counter(); rows = s.rows(sql(v, k, where), **settings); return {tuple(x) for x in rows}, (time.perf_counter() - t) * 1000
+    def uses_index(v, k, where="", **settings):
+        return "Name: nearest" in s.q("EXPLAIN indexes=1 " + sql(v, k, where), **settings)
+
     for k in (10, 100):
         recall, ta, te = [], [], []
         for v in vectors:
-            exact, t1, _ = top(v, k, use_skip_indexes=0); approx, t2, sql = top(v, k)
+            exact, t1 = top(v, k, use_skip_indexes=0); approx, t2 = top(v, k)
             recall.append(len(exact & approx) / k); te.append(t1); ta.append(t2)
-        r.note(f"B: LIMIT {k}: mean / min recall of the index against the exact scan over {QUERIES} queries", "%.3f / %.2f" % (sum(recall) / len(recall), min(recall)))
-        r.note(f"B: LIMIT {k}: ms median, exact scan / index", "%.1f / %.1f" % (sorted(te)[len(te) // 2], sorted(ta)[len(ta) // 2]))
-    plan = s.q("EXPLAIN indexes=1 " + top(vectors[0], 10)[2])
-    r.note("B: plan lines that name the index", [l.strip() for l in plan.splitlines() if "nearest" in l or "vector" in l.lower()][:4])
+        r.check(f"B: LIMIT {k}, no filter: mean recall of the index against the exact scan is at least 0.95", True, sum(recall) / len(recall) >= 0.95)
+        r.note(f"B: LIMIT {k}: mean / worst recall over {QUERIES} queries; ms median exact scan / index", "%.3f / %.2f; %.1f / %.1f" % (sum(recall) / len(recall), min(recall), statistics.median(te), statistics.median(ta)))
+    r.check("B: the plan of the unfiltered query uses the index", True, uses_index(vectors[0], 10))
 
-    for k in (1000, 1001, 4000):
-        try:
-            got, ms, sql = top(vectors[0], k); used = "nearest" in s.q("EXPLAIN indexes=1 " + sql)
-            r.note(f"C: LIMIT {k}", f"{len(got)} rows, index in the plan: {used}, {ms:.0f} ms")
-        except chlab.HttpError as e:
-            r.note(f"C: LIMIT {k}", e.body[:200])
+    r.check("C: the plan uses the index at LIMIT 1000 and not at LIMIT 1001 [1000, 1001]", [True, False], [uses_index(vectors[0], 1000), uses_index(vectors[0], 1001)])
+    r.check("C: with max_limit_for_vector_search_queries = 4000 the plan uses the index at LIMIT 4000", True, uses_index(vectors[0], 4000, max_limit_for_vector_search_queries=4000))
 
-    where = "AND tenant = 7"   # 1 % of the sources
-    for strategy in ("auto", "prefilter", "postfilter"):
-        found = []
-        for v in vectors:
-            exact, _, _ = top(v, 10, where, use_skip_indexes=0)
-            approx, _, _ = top(v, 10, where, vector_search_filter_strategy=strategy)
-            found.append((len(exact & approx), len(approx)))
-        r.note(f"D: filter on 1 % of the rows, strategy {strategy}: mean hits of the exact top 10, fewest rows returned", "%.2f, %d" % (sum(f[0] for f in found) / len(found), min(f[1] for f in found)))
+    where = "AND tenant = 7"   # 1 % of the rows
+    exact = [top(v, 10, where, use_skip_indexes=0)[0] for v in vectors]
+    seen = {}
+    for strategy in ("auto", "postfilter", "prefilter"):
+        got = [top(v, 10, where, vector_search_filter_strategy=strategy) for v in vectors]
+        hits = [len(e & g[0]) for e, g in zip(exact, got)]
+        seen[strategy] = (sum(hits) / len(hits), min(len(g[0]) for g in got), uses_index(vectors[0], 10, where, vector_search_filter_strategy=strategy), statistics.median(g[1] for g in got))
+        r.note(f"D: filter on 1 % of the rows, strategy {strategy}: mean hits of the exact top 10, fewest rows returned, index in the plan, ms median", "%.2f, %d, %s, %.1f" % seen[strategy])
+    r.note("D: the exact scan of the filtered rows with skip indexes off, ms median", round(statistics.median(top(v, 10, where, use_skip_indexes=0)[1] for v in vectors), 1))
+    r.check("D: prefilter returns the exact top 10 of the filtered rows for every query", (10.0, 10), seen["prefilter"][:2])
+    r.check("D: postfilter returns fewer than 10 rows for some query (here: none for any)", True, seen["postfilter"][1] < 10)
+    r.check("D: auto behaves as postfilter", seen["postfilter"][:2], seen["auto"][:2])
+    r.note("D: is the index in the plan under prefilter (the description says brute force)", seen["prefilter"][2])
+
+    half = "AND tenant < 50"
+    exact_half = [top(v, 10, half, use_skip_indexes=0)[0] for v in vectors]
+    for label, cond, truth in (("1 %", where, exact), ("50 %", half, exact_half)):
+        for multiplier in (1, 10, 100):
+            got = [top(v, 10, cond, vector_search_filter_strategy="postfilter", vector_search_postfilter_multiplier=multiplier) for v in vectors]
+            hits = [len(e & g[0]) for e, g in zip(truth, got)]
+            full = [len(g[0]) == 10 for g in got]
+            exact_when_full = all(len(e & g[0]) >= 9 for e, g, f in zip(truth, got, full) if f)
+            r.note(f"E: postfilter, filter keeps {label}, multiplier {multiplier}: queries with 10 rows, mean hits, ms median; when 10 rows came back at least 9 are of the exact top 10", "%d of %d, %.2f, %.1f; %s" % (sum(full), len(full), sum(hits) / len(hits), statistics.median(g[1] for g in got), exact_when_full))
 
     shape = f"""SELECT source_id, min(d) AS distance FROM (SELECT source_id, cosineDistance(embedding, {vectors[0]}) AS d FROM chunks WHERE namespace='ns' ORDER BY d LIMIT 400)
                 GROUP BY source_id ORDER BY distance, source_id LIMIT 100"""
     exact_shape = f"""SELECT source_id, min(cosineDistance(embedding, {vectors[0]})) AS distance FROM chunks WHERE namespace='ns' GROUP BY source_id ORDER BY distance, source_id LIMIT 100"""
     a = [x[0] for x in s.rows(shape)]; e = [x[0] for x in s.rows(exact_shape, use_skip_indexes=0)]
-    r.note("E: nearest 100 sources through the index (4 chunks read per window slot) against the exact grouping: common sources, same order", (len(set(a) & set(e)), a == e))
+    r.check("F: nearest 100 sources through the index (4 chunks read per window slot): at least 95 are among the exact 100", True, len(set(a) & set(e)) >= 95)
+    r.note("F: common sources, same order", (len(set(a) & set(e)), a == e))
 r.done()

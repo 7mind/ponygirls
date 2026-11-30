@@ -64,6 +64,11 @@ with chlab.server("model") as s:
     r.check("F: its length in bytes as the server holds it", len(odd.encode()), int(s.one("SELECT length(v) FROM bytes")))
     r.check("F: an expiry 1e-38 above the query's now is later, 0 above is not", [1, 0], [int(s.one("SELECT expires > toDecimal256('4102444800', 38) FROM bytes")), int(s.one("SELECT expires > toDecimal256('4102444800.00000000000000000000000000000000000001', 38) FROM bytes"))])
     r.check("F: ids ordered by their base64url form without padding", [["YQ", "a"], ["YWI", "ab"], ["Yg", "b"]], s.rows("SELECT base64URLEncode(x) AS e, x FROM (SELECT arrayJoin(['b','ab','a']) AS x) ORDER BY e"))
+    words = ["z", "Z", "\u00e9", "a\u0000", "a", "\U0001f600", "\u4e2d"]
+    s.q("CREATE TABLE ord(x String) ENGINE=MergeTree ORDER BY tuple()")
+    s.q("INSERT INTO ord FORMAT JSONEachRow", "".join(json.dumps({"x": w}) + "\n" for w in words), async_insert=0)
+    r.check("F: ORDER BY of a String is the order of its UTF-8 bytes (what a C collation gives)", [ascii(w) for w in sorted(words, key=lambda w: w.encode())], [ascii(json.loads(l)["x"]) for l in s.q("SELECT x FROM ord ORDER BY x FORMAT JSONEachRow").splitlines()])
+    r.check("F: length() counts bytes and position() finds bytes: of 'a\u00e9\U0001f600b'", [8, 8], [int(x) for x in s.rows("SELECT length('a\u00e9\U0001f600b'), position('a\u00e9\U0001f600b', 'b')")[0]])
 
     # G. The two statements of section 5.1 of the design, read from the document and run as written.
     import os, re
@@ -73,7 +78,7 @@ with chlab.server("model") as s:
     s.q("CREATE DATABASE design51")
     for statement in [x.strip() for x in ddl.split(";") if x.strip()]:
         s.q(statement, database="design51")
-    r.check("G: tables the design's statements created", [["control"], ["incarnation"]], s.rows("SELECT name FROM system.tables WHERE database='design51' ORDER BY name"))
+    r.check("G: tables the design's statements created", [["control"], ["head_chunks"], ["incarnation"], ["vectors_64"]], s.rows("SELECT name FROM system.tables WHERE database='design51' ORDER BY name"))
     row = lambda seq, kind, key, void=0: dict(seq=seq, kind=kind, key=key, deleted=0, body="b", commit_id="c%d" % seq, prev=seq - 1, void=void, writer="w", issued_at=s.one("SELECT toString(now64(3))"), valid_until="2299-12-31 00:00:00.000")
     block = lambda seq, void=0: "".join(json.dumps(x) + "\n" for x in ([row(seq, "commit", "%020d" % seq, void)] + ([] if void else [row(seq, "item", "k")])))
     def put(seq, void=0):
@@ -84,7 +89,8 @@ with chlab.server("model") as s:
     r.check("G: a block of a writer that has not registered", "registered", put(1))
     s.q("INSERT INTO incarnation VALUES ('w', 1)", database="design51")
     r.check("G: the same block after the writer registered; then a void header in slot 2 and a commit in slot 3", ["accepted", "accepted", "accepted"], [put(1), put(2, void=1), put(3)])
-    s.q("DELETE FROM control WHERE kind='commit' AND void", database="design51", lightweight_delete_mode="lightweight_update")
-    r.check("G: headers left after the void one was removed by a lightweight delete in lightweight_update mode", [[1], [3]], s.rows("SELECT seq FROM control WHERE kind='commit' ORDER BY seq", database="design51"))
     r.check("G: the newest version of the item at snapshot 3 and at snapshot 2", [["c3"], ["c1"]], [s.rows("SELECT commit_id FROM control WHERE kind='item' AND key='k' AND seq <= %d ORDER BY seq DESC LIMIT 1" % h3, database="design51")[0] for h3 in (3, 2)])
+    # Collection (5.8): a superseded version is removed by a lightweight delete in lightweight_update mode; headers stay.
+    s.q("DELETE FROM control WHERE kind='item' AND key='k' AND seq = 1", database="design51", lightweight_delete_mode="lightweight_update")
+    r.check("G: after the superseded version was collected: versions of the item, headers (the void one included)", [[[3]], [[1], [2], [3]]], [s.rows("SELECT seq FROM control WHERE kind='item' ORDER BY seq", database="design51"), s.rows("SELECT seq FROM control WHERE kind='commit' ORDER BY seq", database="design51")])
 r.done()

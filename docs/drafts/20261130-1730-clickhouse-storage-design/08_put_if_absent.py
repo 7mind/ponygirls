@@ -3,7 +3,8 @@
 MergeTree table, and can the server itself refuse a stale writer's block?
 
 Steps: (A) WRITERS threads race to insert a different block under the same token, for SLOTS tokens: exactly one block
-per token must land; what the HTTP answer tells the losers; (B) the block number of a row survives a merge when
+per token must land, and every writer, winner or loser, must see that block at its next read; what the HTTP answer
+tells the losers; (B) the block number of a row survives a merge when
 enable_block_number_column=1, and orders the slots; (C) a CHECK constraint with now64() refuses a block stamped too
 long ago; (D) a CHECK constraint over a non-persistent Join table refuses every writer that has not registered since
 the server started.
@@ -18,18 +19,23 @@ with chlab.server("cas") as s:
     r.note("server", s.version())
     s.q("""CREATE TABLE log(seq UInt64, commit_id String, writer UInt32, n UInt8) ENGINE=MergeTree ORDER BY (seq, n)
            SETTINGS non_replicated_deduplication_window=100000, enable_block_number_column=1""")
-    summaries, barrier = {}, threading.Barrier(WRITERS)
+    summaries, barrier, unseen = {}, threading.Barrier(WRITERS), []
     def writer(w):
         for k in range(1, SLOTS + 1):
             body = "".join(json.dumps({"seq": k, "commit_id": f"w{w}-k{k}", "writer": w, "n": n}) + "\n" for n in range(3))
             barrier.wait()
             _, h, _ = s.request("INSERT INTO log FORMAT JSONEachRow", body, async_insert=0, insert_deduplication_token=f"seq-{k}")
             summaries[(w, k)] = h.get("X-ClickHouse-Summary", "")
+            # What the commit protocol relies on: once an INSERT under a token was answered, the block that holds the
+            # slot (this writer's or the winner's) is visible to this writer's next read.
+            if int(s.one(f"SELECT uniqExact(commit_id) FROM log WHERE seq = {k}")) != 1:
+                unseen.append((w, k))
     ts = [threading.Thread(target=writer, args=(w,)) for w in range(WRITERS)]
     [t.start() for t in ts]; [t.join() for t in ts]
     per = s.rows("SELECT seq, uniqExact(commit_id), count() FROM log GROUP BY seq ORDER BY seq")
     r.check(f"A: slots with exactly one block of 3 rows, of {SLOTS} raced by {WRITERS} writers", SLOTS, sum(1 for p in per if int(p[1]) == 1 and int(p[2]) == 3))
     r.check("A: slots present", SLOTS, len(per))
+    r.check(f"A: read-backs right after an answered INSERT that did not see exactly one block in the slot, of {WRITERS * SLOTS} (winners and losers)", [], unseen)
     r.note("A: winners per writer", s.rows("SELECT writer, uniqExact(seq) FROM log GROUP BY writer ORDER BY writer"))
     win = s.one("SELECT writer FROM log WHERE seq=1 LIMIT 1")
     lose = [w for w in range(WRITERS) if str(w) != str(win)][0]

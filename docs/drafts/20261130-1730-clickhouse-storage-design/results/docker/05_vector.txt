@@ -1,18 +1,50 @@
 == 05 vector similarity index
 [observed] server: 26.10.18.3
-[observed] A: settings [name, value, tier]: [['enable_vector_similarity_index', '1', 'Obsolete'], ['hnsw_candidate_list_size_for_search', '256', 'Production'], ['max_limit_for_vector_search_queries', '1000', 'Production'], ['query_plan_try_use_vector_search', '1', 'Production'], ['vector_search_filter_strategy', 'auto', 'Production'], ['vector_search_with_rescoring', '0', 'Production']]
-[observed] load and index build, s: 11.1
-[observed] index on disk [name, type, compressed MiB]: [['nearest', "vector_similarity('hnsw', 'cosineDistance', 64)", 27]]
-[observed] B: LIMIT 10: mean / min recall of the index against the exact scan over 20 queries: 0.990 / 0.90
-[observed] B: LIMIT 10: ms median, exact scan / index: 24.9 / 4.9
-[observed] B: LIMIT 100: mean / min recall of the index against the exact scan over 20 queries: 0.991 / 0.97
-[observed] B: LIMIT 100: ms median, exact scan / index: 25.2 / 5.5
-[observed] B: plan lines that name the index: ['│                  Name: nearest', '│                  Description: vector_similarity GRANULARITY 100000000']
-[observed] C: LIMIT 1000: 1000 rows, index in the plan: True, 8 ms
-[observed] C: LIMIT 1001: 1001 rows, index in the plan: False, 33 ms
-[observed] C: LIMIT 4000: 4000 rows, index in the plan: False, 31 ms
-[observed] D: filter on 1 % of the rows, strategy auto: mean hits of the exact top 10, fewest rows returned: 0.00, 0
-[observed] D: filter on 1 % of the rows, strategy prefilter: mean hits of the exact top 10, fewest rows returned: 10.00, 10
-[observed] D: filter on 1 % of the rows, strategy postfilter: mean hits of the exact top 10, fewest rows returned: 0.00, 0
-[observed] E: nearest 100 sources through the index (4 chunks read per window slot) against the exact grouping: common sources, same order: (99, False)
+[observed] A: settings [name, value, tier]: [['enable_vector_similarity_index', '1', 'Obsolete'], ['hnsw_candidate_list_size_for_search', '256', 'Production'], ['max_limit_for_vector_search_queries', '1000', 'Production'], ['vector_search_filter_strategy', 'auto', 'Production'], ['vector_search_postfilter_multiplier', '1', 'Production'], ['vector_search_with_rescoring', '0', 'Production']]
+[observed] A: the server's description of vector_search_filter_strategy: If a vector search query has a WHERE clause, this setting determines if it is evaluated first (pre-filtering) OR if the vector similarity index is checked first (post-filtering). Possible values: - 'auto' - Postfiltering (the exact semantics may change in future). - 'postfilter' - Use vector similarity index to identify the nearest neighbours, then apply other filters - 'prefilter' - Evaluate other filters first, then perform brute-force search to identify neighbours.
+[ok] A: that description says pre-filtering is a brute-force search
+      expected: True
+      observed: True
+[observed] load and index build, s: 11.2
+[ok] B: LIMIT 10, no filter: mean recall of the index against the exact scan is at least 0.95
+      expected: True
+      observed: True
+[observed] B: LIMIT 10: mean / worst recall over 20 queries; ms median exact scan / index: 0.990 / 0.90; 25.8 / 5.0
+[ok] B: LIMIT 100, no filter: mean recall of the index against the exact scan is at least 0.95
+      expected: True
+      observed: True
+[observed] B: LIMIT 100: mean / worst recall over 20 queries; ms median exact scan / index: 0.992 / 0.97; 26.9 / 5.6
+[ok] B: the plan of the unfiltered query uses the index
+      expected: True
+      observed: True
+[ok] C: the plan uses the index at LIMIT 1000 and not at LIMIT 1001 [1000, 1001]
+      expected: [True, False]
+      observed: [True, False]
+[ok] C: with max_limit_for_vector_search_queries = 4000 the plan uses the index at LIMIT 4000
+      expected: True
+      observed: True
+[observed] D: filter on 1 % of the rows, strategy auto: mean hits of the exact top 10, fewest rows returned, index in the plan, ms median: 0.00, 0, True, 4.5
+[observed] D: filter on 1 % of the rows, strategy postfilter: mean hits of the exact top 10, fewest rows returned, index in the plan, ms median: 0.00, 0, True, 4.2
+[observed] D: filter on 1 % of the rows, strategy prefilter: mean hits of the exact top 10, fewest rows returned, index in the plan, ms median: 10.00, 10, False, 20.9
+[observed] D: the exact scan of the filtered rows with skip indexes off, ms median: 21.7
+[ok] D: prefilter returns the exact top 10 of the filtered rows for every query
+      expected: (10.0, 10)
+      observed: (10.0, 10)
+[ok] D: postfilter returns fewer than 10 rows for some query (here: none for any)
+      expected: True
+      observed: True
+[ok] D: auto behaves as postfilter
+      expected: (0.0, 0)
+      observed: (0.0, 0)
+[observed] D: is the index in the plan under prefilter (the description says brute force): False
+[observed] E: postfilter, filter keeps 1 %, multiplier 1: queries with 10 rows, mean hits, ms median; when 10 rows came back at least 9 are of the exact top 10: 0 of 20, 0.00, 4.4; True
+[observed] E: postfilter, filter keeps 1 %, multiplier 10: queries with 10 rows, mean hits, ms median; when 10 rows came back at least 9 are of the exact top 10: 0 of 20, 0.00, 5.0; True
+[observed] E: postfilter, filter keeps 1 %, multiplier 100: queries with 10 rows, mean hits, ms median; when 10 rows came back at least 9 are of the exact top 10: 0 of 20, 0.00, 6.3; True
+[observed] E: postfilter, filter keeps 50 %, multiplier 1: queries with 10 rows, mean hits, ms median; when 10 rows came back at least 9 are of the exact top 10: 0 of 20, 4.70, 4.9; True
+[observed] E: postfilter, filter keeps 50 %, multiplier 10: queries with 10 rows, mean hits, ms median; when 10 rows came back at least 9 are of the exact top 10: 20 of 20, 9.90, 5.2; True
+[observed] E: postfilter, filter keeps 50 %, multiplier 100: queries with 10 rows, mean hits, ms median; when 10 rows came back at least 9 are of the exact top 10: 20 of 20, 9.90, 6.5; True
+[ok] F: nearest 100 sources through the index (4 chunks read per window slot): at least 95 are among the exact 100
+      expected: True
+      observed: True
+[observed] F: common sources, same order: (99, False)
 == all as expected

@@ -6,8 +6,11 @@
 [ok] A: slots present
       expected: 300
       observed: 300
-[observed] A: winners per writer: [[0, 40], [1, 31], [2, 30], [3, 40], [4, 30], [5, 39], [6, 49], [7, 41]]
-[observed] A: X-ClickHouse-Summary of the winner and of a loser of slot 1: ('{"read_rows":"3","read_bytes":"78","written_rows":"3","written_bytes":"78","total_rows_to_read":"0","result_rows":"3","result_bytes":"78","elapsed_ns":"57275873","memory_usage":"3404939"}', '{"read_rows":"3","read_bytes":"78","written_rows":"3","written_bytes":"78","total_rows_to_read":"0","result_rows":"3","result_bytes":"78","elapsed_ns":"58940005","memory_usage":"3409395"}')
+[ok] A: read-backs right after an answered INSERT that did not see exactly one block in the slot, of 2400 (winners and losers)
+      expected: []
+      observed: []
+[observed] A: winners per writer: [[0, 39], [1, 38], [2, 34], [3, 40], [4, 37], [5, 45], [6, 31], [7, 36]]
+[observed] A: X-ClickHouse-Summary of the winner and of a loser of slot 1: ('{"read_rows":"3","read_bytes":"78","written_rows":"3","written_bytes":"78","total_rows_to_read":"0","result_rows":"3","result_bytes":"78","elapsed_ns":"65796076","memory_usage":"3430595"}', '{"read_rows":"3","read_bytes":"78","written_rows":"3","written_bytes":"78","total_rows_to_read":"0","result_rows":"3","result_bytes":"78","elapsed_ns":"67774423","memory_usage":"3430963"}')
 [observed] A: server profile event DuplicatedInsertedBlocks: 4200
 [ok] B: active parts after OPTIMIZE FINAL
       expected: 1

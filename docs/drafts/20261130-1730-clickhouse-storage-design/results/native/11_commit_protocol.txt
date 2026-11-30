@@ -22,16 +22,16 @@
       expected: True
       observed: True
 [ok] after the last restart, writers stopped: journal rows = commits that are not void
-      expected: 471
-      observed: 471
+      expected: 671
+      observed: 671
 [ok] totals the reader saw at its snapshots, while writers ran and the server was killed
       expected: {10000}
       observed: {10000}
-[observed] snapshots the reader summed: 1874
-[observed] writer w0-dadb8e67: {'committed': 235, 'conflict': 237, 'not_committed': 5, 'unknown': 4, 'burnt': 0, 'void': 0, 'reregistered': 6}
-[observed] writer w1-7bbacee5: {'committed': 237, 'conflict': 232, 'not_committed': 6, 'unknown': 5, 'burnt': 0, 'void': 0, 'reregistered': 6}
-[observed] commit (INSERT with fsync + read-back of the slot), ms p50 / p95 / p99: 28.4 / 62.8 / 90.8
-[observed] head of the log, headers, void headers: (472, 472, 0)
+[observed] snapshots the reader summed: 1933
+[observed] writer w0-2a215661: {'committed': 330, 'conflict': 340, 'not_committed': 5, 'unknown': 5, 'burnt': 0, 'void': 0, 'reregistered': 6}
+[observed] writer w1-25fd2d8e: {'committed': 342, 'conflict': 328, 'not_committed': 5, 'unknown': 5, 'burnt': 0, 'void': 0, 'reregistered': 6}
+[observed] commit (INSERT with fsync + read-back of the slot), ms p50 / p95 / p99: 18.1 / 28.8 / 37.0
+[observed] head of the log, headers, void headers: (672, 672, 0)
 [ok] a unit whose snapshot is older than the bound
       expected: ('not-committed', 'not_stale')
       observed: ('not-committed', 'not_stale')
@@ -60,17 +60,17 @@
       expected: True
       observed: True
 [ok] after the refused units: journal rows = commits that are not void
-      expected: 471
-      observed: 471
+      expected: 671
+      observed: 671
 [ok] INSERT taken by the server, answer lost, repeated unchanged
-      expected: ('committed', 473)
-      observed: ('committed', 473)
+      expected: ('committed', 673)
+      observed: ('committed', 673)
 [ok]   its rows are there once (the repeat was dropped by the token)
       expected: 2
       observed: 2
 [ok] INSERT taken by the server, answer lost, the repeat refused because the lease ended meanwhile
-      expected: ('committed', 474)
-      observed: ('committed', 474)
+      expected: ('committed', 674)
+      observed: ('committed', 674)
 [ok] INSERT lost before the server, the repeat refused because the lease ended: the slot is closed by a void header
       expected: ('not-committed', 'lease')
       observed: ('not-committed', 'lease')
@@ -78,14 +78,32 @@
       expected: [[1, 1]]
       observed: [[1, 1]]
 [ok]   the next unit continues after the void slot
-      expected: ('committed', 476)
-      observed: ('committed', 476)
+      expected: ('committed', 676)
+      observed: ('committed', 676)
 [ok] a slot whose token is used up without a block: the unit takes the next slot
-      expected: ('committed', 478)
-      observed: ('committed', 478)
+      expected: ('committed', 678)
+      observed: ('committed', 678)
 [ok]   slots found used up
       expected: 1
       observed: 1
+[ok] the earlier rule (same id registered again): what the writer reports for a unit whose first INSERT is held back in the restarted server
+      expected: ('not-committed', 'server-restarted')
+      observed: ('not-committed', 'server-restarted')
+[ok] the earlier rule (same id registered again): what the held INSERT gets once its body is complete
+      expected: landed
+      observed: landed
+[ok] the earlier rule (same id registered again): the unit reported as not committed is in the table
+      expected: True
+      observed: True
+[ok] a fresh id for every registration: what the writer reports for a unit whose first INSERT is held back in the restarted server
+      expected: ('not-committed', 'server-restarted')
+      observed: ('not-committed', 'server-restarted')
+[ok] a fresh id for every registration: what the held INSERT gets once its body is complete
+      expected: registered
+      observed: registered
+[ok] a fresh id for every registration: the unit reported as not committed is in the table
+      expected: False
+      observed: False
 [ok] after the forced branches: slots that hold more than one header
       expected: 0
       observed: 0
@@ -105,6 +123,6 @@
       expected: True
       observed: True
 [ok] after the forced branches: journal rows = commits that are not void
-      expected: 475
-      observed: 475
+      expected: 676
+      observed: 676
 == all as expected
