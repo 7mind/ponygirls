@@ -234,6 +234,13 @@ from it and are merged into it; it is merged into `main` after `scripts/verify a
   throwaway pause of 1.1 s between ingest and claim in one of the two runs: the case fails in all 11 failure
   classes, differing in `waitingSeconds=1` against `0` only; under today's order it does not (no such line).
   Not observed failing without the pause. Decision Q263; F7 delivers without changing the comparison.
+- 2026-11-30 23:40 UTC: F2 merged at `4966fb71` after two review rounds (the first corrected one sentence of
+  `statuses` that was stronger than PostgreSQL). Two textual conflicts, both resolved by keeping every side's
+  lines (`fast-suites.txt`, this table). `SessionReads` gathers the session reads; `Application` takes it; 34
+  cases run on both stores. Its author's runs on its own tree: complete Chronicle runner 185 suites, 1,796 cases;
+  fast 53 suites, 582 cases; a trace of 8,427 statements identical before and after. `Application` still takes
+  `PostgresArchive` for `GetRaw` alone (F6), `Database` (F4, F5) and `Auth` (F5). The in-memory archive has no
+  indexing choice yet (F4). Inner loop on the merged tree (S2-P + F11 + F2) started.
 
 ## Owner decisions
 
