@@ -6,6 +6,9 @@ import java.util.UUID
 import java.util.concurrent.{Callable,Executors,Future,TimeUnit}
 import scala.concurrent.duration.*
 
+/** What only PostgreSQL has of leases, locks and what a transaction in flight shows; each case says in a line why. The two
+  * cases of this suite that are port calls alone (what a claim carries, a deferred large job) went whole to
+  * SessionReadsContract. */
 final class OwnerLeaseBoundaryTest extends munit.FunSuite {
   private def awaitBlocked(db: Database,prefix: String): Unit = {
     val deadline=System.nanoTime()+TimeUnit.SECONDS.toNanos(5)
@@ -13,6 +16,7 @@ final class OwnerLeaseBoundaryTest extends munit.FunSuite {
     while(!blocked && System.nanoTime()<deadline) Thread.sleep(5)
     assert(blocked,s"expected real PostgreSQL lock wait for $prefix")
   }
+  // PostgreSQL-only: a lease that ends during a wait for PostgreSQL's row lock.
   List("progress","renew","publish","fail").foreach { operation => List("source","job").foreach { blocking =>
     test(s"Effectual GoodCommunication regression: $operation rejects a lease that expires while waiting for the $blocking lock") {
       OwnerProfilePostgres.withDatabase { (c,db,a,catalog) =>
@@ -43,6 +47,7 @@ final class OwnerLeaseBoundaryTest extends munit.FunSuite {
       }
     }
   }}
+  // PostgreSQL-only: an ingest parked inside its transaction by a table lock.
   test("Effectual GoodCommunication regression: an ingest projecting the next revision does not hold up the heartbeat, progress, checkpoint or failure record of the claim on that source") {
     OwnerProfilePostgres.withDatabase { (c,db,a,catalog) =>
       val original=Fixtures.snapshot(); a.ingest("a",original)
@@ -71,6 +76,8 @@ final class OwnerLeaseBoundaryTest extends munit.FunSuite {
       } finally { pool.shutdownNow(); assert(pool.awaitTermination(6,TimeUnit.SECONDS)); workerDb.close() }
     }
   }
+  // PostgreSQL-only: an append parked inside its transaction by a table lock, and the epoch layout read by SQL;
+  // SessionReadsContract states what the reads answer once the revision is there.
   test("Effectual GoodCommunication: an epoch append parked at its fragment insert stays invisible to readers until it commits, then the new head is read whole") {
     OwnerProfilePostgres.withDatabase { (c,db,a,catalog) =>
       val original=Fixtures.snapshot(); val id=a.ingest("a",original).sessionId
@@ -97,6 +104,7 @@ final class OwnerLeaseBoundaryTest extends munit.FunSuite {
       } finally { pool.shutdownNow(); assert(pool.awaitTermination(6,TimeUnit.SECONDS)) }
     }
   }
+  // PostgreSQL-only: uploads (slice F6), and a transaction of the case's own that holds a snapshot.
   test("Effectual GoodCommunication: parts staged while a reader holds a pinned view and a REPEATABLE READ transaction stay unreachable; the commit makes the new revision appear whole") {
     OwnerProfilePostgres.withDatabase { (c,db,a,catalog) =>
       val uploads=new Uploads(db,c,UploadPolicy.production)
@@ -123,6 +131,7 @@ final class OwnerLeaseBoundaryTest extends munit.FunSuite {
     }
   }
   private def bounded(c: Config,timeout: FiniteDuration): Config = c.copy(databaseLimits=c.databaseLimits.copy(statementTimeout=timeout,lockTimeout=timeout))
+  // PostgreSQL-only: a claim parked by a trigger while it holds PostgreSQL's locks.
   test("Effectual GoodCommunication regression: a claim streaming its snapshot does not hold up the projection of an ingest of a source whose older job's lease ended") {
     OwnerProfilePostgres.withDatabase { (c,db,a,catalog) =>
       val original=Fixtures.snapshot(); a.ingest("a",original)
@@ -159,6 +168,7 @@ final class OwnerLeaseBoundaryTest extends munit.FunSuite {
     val raw=values.map(m => io.circe.Json.obj("id"->Json.fromString(m.id),"text"->Json.fromString(m.text)).noSpaces+"\n").mkString
     original.copy(messages=values,files=List(RawFile("source.jsonl",Wire.hash(raw),raw)),digest=Wire.hash(raw))
   }
+  // PostgreSQL-only: a publication parked by a table lock.
   test("Effectual GoodCommunication regression: a publication writing its generation does not hold up the job's renewal and progress or the source's next revision switch, and still publishes its revision") {
     OwnerProfilePostgres.withDatabase { (c,db,a,catalog) =>
       val original=Fixtures.snapshot(); a.ingest("a",original)
@@ -181,6 +191,7 @@ final class OwnerLeaseBoundaryTest extends munit.FunSuite {
       } finally { pool.shutdownNow(); assert(pool.awaitTermination(6,TimeUnit.SECONDS)); workerDb.close() }
     }
   }
+  // PostgreSQL-only: the statements of a publication, slowed by a trigger.
   test("Effectual GoodCommunication regression: a publication's search rows are inserted in statements that do not grow with the job") {
     OwnerProfilePostgres.withDatabase { (c,db,a,catalog) =>
       val rows=PostgresArchive.searchRowsPerStatement*3
@@ -199,26 +210,6 @@ final class OwnerLeaseBoundaryTest extends munit.FunSuite {
       }
       assertEquals(a.session("a",claim.sessionId).indexedRevision,Some(1))
       assertEquals(db.transaction(x => Sql.one(x,"SELECT count(*) FROM ch_search_chunks WHERE session_id=?",claim.sessionId)(_.getInt(1))),Some(rows))
-    }
-  }
-  test("Effectual GoodCommunication: a claim carries the stored revision's envelope and digest, not its messages or raw files, and reads its messages in order") {
-    OwnerProfilePostgres.withDatabase { (c,db,a,catalog) =>
-      val receipt=a.ingest("a",messages(Fixtures.snapshot(),3*StoredMessages.sizeBatch+1))
-      val claim=a.claim(catalog.knownProfiles,ClaimScope.Owner("a"),300).get
-      val head=a.headSnapshot("a",receipt.sessionId)
-      assertEquals((claim.snapshot,claim.messages.decoded),(head.copy(messages=Nil,files=Nil),head.messages))
-    }
-  }
-  test("Effectual GoodCommunication: a deferred large job returns to the queue without its attempt and only claims that admit large jobs take it") {
-    OwnerProfilePostgres.withDatabase { (c,db,a,catalog) =>
-      val large=a.ingest("a",Fixtures.snapshot()); val small=a.ingest("b",Fixtures.snapshot())
-      val claim=a.claim(catalog.knownProfiles,ClaimScope.Owner("a"),300,LargeJobs.Skipped).get
-      assert(a.defer(claim,LargeJobs.windows+1))
-      assertEquals(db.transaction(x => Sql.one(x,"SELECT state,attempts,total_windows,lease_until IS NULL FROM ch_jobs WHERE id=?",large.jobId)(r => (r.getString(1),r.getInt(2),r.getInt(3),r.getBoolean(4)))),Some(("Queued",0,LargeJobs.windows+1,true)))
-      assert(!a.defer(claim,LargeJobs.windows+1),"the deferred claim is stale")
-      assertEquals(a.claim(catalog.knownProfiles,ClaimScope.Owner("a"),300,LargeJobs.Skipped),None)
-      assertEquals(a.claim(catalog.knownProfiles,ClaimScope.AllOwners,300,LargeJobs.Skipped).map(_.jobId),Some(small.jobId))
-      assertEquals(a.claim(catalog.knownProfiles,ClaimScope.Owner("a"),300,LargeJobs.Admitted).map(_.jobId),Some(large.jobId))
     }
   }
 }

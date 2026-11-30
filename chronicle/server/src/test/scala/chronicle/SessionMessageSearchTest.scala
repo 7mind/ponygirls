@@ -110,6 +110,13 @@ abstract class SessionMessageSearchContract(adapter: StoreAdapter) extends munit
       assertEquals(find(f,out.sessionId,view,query,None,"a",100).hits.map(_.position),positions,s"query=$query")
     }
   }}
+  test("BG/GoodCommunication: a sigma's form is the fold's in a text and in a literal, also where the JVM's lower case gives the other") { withFixture { f =>
+    // The JVM reads a sigma's word; the fold reads the code points beside it (TextFold.fold). The two differ on each text.
+    val out=f.archive.ingest("a",request(List("Α1Σ","ΟΣ_ΑΒ","\u02b0Σ","ΑΣ\u02b0","A\ud801\udc00Σ"))); val view=ContentView(1,None)
+    List(("σ",List(0,2)),("ς",List(1,3,4)),("Σ",List(0,2)),("1Σ",List(0)),("ΟΣ_",List(1)),("\ud801\udc00Σ",List(4))).foreach { (query,positions) =>
+      assertEquals(find(f,out.sessionId,view,query,None,"a",100).hits.map(_.position),positions,s"query=$query")
+    }
+  }}
   test("BG/GoodCommunication: one locator per matching message, stable keyset pages and bound authenticated cursor") { withFixture { f =>
     val out=f.archive.ingest("a",request(List.fill(105)("Echo echo"))); val view=ContentView(1,None)
     val first=find(f,out.sessionId,view,"echo",None,"a",100); assertEquals(first.view,view)

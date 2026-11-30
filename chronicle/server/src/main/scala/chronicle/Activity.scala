@@ -9,6 +9,12 @@ import java.time.temporal.ChronoUnit
 import java.util.{Base64,UUID}
 import scala.util.Try
 
+/** The owner's collectors and indexing jobs. Text of an expression is compared under the archive's one case fold,
+  * [[TextFold]], on every backend (owner decision Q254): a bare text matches a row when its fold occurs in the fold of one
+  * of the row's searched values ([[TextFold.position]]), and the text of a field (tag, project, branch, producer, model,
+  * reason) matches a value of the same fold. The sorts by title, state, reason, classification and phase order rows by
+  * the fold of that value, code point by code point. Identifiers (owner, collector, profile, recorded yolo profile, the
+  * ids of jobs and sessions) are compared and ordered as they are. */
 trait ActivityIndex {
   def summary(user: UserInfo,q: ActivityQuery): ActivityResult
   def jobs(owner: String,q: ActivityJobsQuery): ActivityJobsResult
@@ -206,6 +212,7 @@ final class PostgresActivity(db: Database,clock: Clock,view: ActivityClaimOrderV
   private val mode=view.mode
   import ActivityMetadataCorpus.parameters
   private val base=ActivityMetadataCorpus.base(ChronicleIndexing.allowsOwnerSql(db.indexingDefaultEnabled,"s.owner"))
+  // lower under this collation is TextFold.fold in SQL (TextFoldPostgresTest).
   private val unicode="COLLATE pg_unicode_fast"
   private val aggregate = """count(*) AS total,
     count(*) FILTER (WHERE state='Queued') AS queued,

@@ -1,11 +1,13 @@
 package chronicle
 
 import chronicle.api.*
-import java.util.UUID
 import java.util.concurrent.{Callable,Executors,Future,TimeUnit}
 
+/** What only PostgreSQL has of a disabled owner's claims; each case says in a line why. What a read answers of a disabled
+  * owner or reader, and the case of an owner with an empty id, are stated for both stores in SessionReadsContract. */
 final class OwnerDisabledTest extends munit.FunSuite {
   private def jobs(db: Database,owner: String): List[String] = db.transaction(c => Sql.rows(c,"SELECT to_jsonb(j)::text FROM ch_jobs j JOIN ch_sources s ON s.id=j.session_id WHERE s.owner=? ORDER BY j.id",owner)(_.getString(1)))
+  // PostgreSQL-only: states no read: what a disabled owner's claim may still write, asserted on the stored job rows (to_jsonb of ch_jobs).
   List("progress","renew","publish","fail").foreach { operation =>
     test(s"Blackbox GoodCommunication regression: disabled owner makes captured $operation claim ineligible without an adapter fault") {
       OwnerProfilePostgres.withDatabase { (c,db,a,catalog) =>
@@ -27,6 +29,7 @@ final class OwnerDisabledTest extends munit.FunSuite {
       }
     }
   }
+  // PostgreSQL-only: states no read: a claim that takes nothing, asserted on the stored job rows.
   test("Blackbox GoodCommunication: already-disabled queued work is skipped without consuming an attempt") { OwnerProfilePostgres.withDatabase { (c,db,a,catalog) =>
     a.ingest("a",Fixtures.snapshot()); db.transaction(x => Sql.exec(x,"UPDATE ch_users SET enabled=false WHERE id='a'"))
     val before=jobs(db,"a")
@@ -34,6 +37,7 @@ final class OwnerDisabledTest extends munit.FunSuite {
     assertEquals(a.claim(catalog.knownProfiles,ClaimScope.Owner("a"),300),None)
     assertEquals(jobs(db,"a"),before)
   }}
+  // PostgreSQL-only: a wait for PostgreSQL's row lock.
   test("Effectual GoodCommunication regression: disable committing during owner-lock wait skips that owner and still claims another") { OwnerProfilePostgres.withDatabase { (c,db,a,catalog) =>
     a.ingest("a",Fixtures.snapshot()); a.ingest("b",Fixtures.snapshot())
     val before=jobs(db,"a"); val other=jobs(db,"b")
@@ -52,21 +56,5 @@ final class OwnerDisabledTest extends munit.FunSuite {
       val claim=pending.get(5,TimeUnit.SECONDS).get
       assertEquals(claim.owner,"b"); assertEquals(jobs(db,"a"),before); assert(a.publish(claim,Nil))
     } finally { pool.shutdownNow(); assert(pool.awaitTermination(6,TimeUnit.SECONDS)) }
-  }}
-  test("Blackbox GoodCommunication: accepted empty owner IDs retain indexing and owner-transition semantics") { OwnerProfilePostgres.withDatabase { (c,db,a,catalog) =>
-    val config=c.copy(users=c.users:+c.users.head.copy(id="",login="synthetic-empty-owner"))
-    val configured=new Database(config,catalog); configured.initialize()
-    try {
-      val archive=new PostgresArchive(configured,config); val out=archive.ingest("",Fixtures.snapshot())
-      val claim=archive.claim(catalog.knownProfiles,ClaimScope.Owner(""),300).get
-      assertEquals(claim.owner,""); assert(archive.progress(claim,1,1)); assert(archive.renew(claim,300)); assert(ProblemPublicationFixtures.publish(archive,claim,catalog))
-      val service=new PostgresOwnerReindex(configured); val plan=service.preview("")
-      val result=service("",UUID.randomUUID(),plan.targetProfile,plan.selectionHash,true)
-      assertEquals(result.heads,1L); assertEquals(result.alreadyCurrent,plan.alreadyCurrent); assertEquals(result.queued,plan.replacements)
-      val replacement=archive.claim(catalog.knownProfiles,ClaimScope.Owner(""),300)
-      assertEquals(replacement.nonEmpty,plan.replacements==1L); replacement.foreach(claim => assert(ProblemPublicationFixtures.publish(archive,claim,catalog)))
-      assert(service.completed(""))
-      assertEquals(archive.session("",out.sessionId).ownerId,"")
-    } finally { configured.close(); scala.util.Using.resource(new Database(c,catalog))(_.initialize()) }
   }}
 }

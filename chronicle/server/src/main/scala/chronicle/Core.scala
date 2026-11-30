@@ -454,7 +454,12 @@ object ClaimOrderSetting {
   * the answer of any read. */
 trait SessionArchive extends IndexCheckpoints {
   def knownProfiles: Set[String]
+  /** With each revision it stores, the archive stores the revision's lexical projection, which the archive index's
+    * literal matching reads: of each message text and of each metadata value (ArchiveProjection.metadataValues), the
+    * fragments of its case fold, ArchiveProjection.fragments of [[TextFold.fold]]. The fold and the cut are stored data
+    * that the port fixes (owner decision Q254): every backend stores the same fragments. */
   def ingest(owner: String, request: IngestRequest): IngestReceipt
+  /** [[SessionReads.session]], which states it: here for a caller of this port that reads what a publication left. */
   def session(reader: String, id: UUID): SessionInfo
   /** A claim of today's order (`indexing.claimOrder` "source-id"): the owners in `scope`, in the order of their ids, are each
     * asked for a job the claim may take (claimable, of a profile in `profiles`, a large one as `large` says) until one is

@@ -14,7 +14,10 @@ val ImperativeRuntime=ponygirls.auth.ImperativeRuntime
 
 /** Haystack's account service: the shared `DeclarativeAccountService` over the account storage of Haystack's storage
   * (its transactions, with Haystack's retained identities), with Haystack's `Fault`s. Every account decision uses
-  * the merged directory: the declared users plus, while `auth.accounts.enabled` is on, the active imperative users. */
+  * the merged directory: the declared users plus, while `auth.accounts.enabled` is on, the active imperative users.
+  * Only the shared service's refusals become `Fault`s: a failure of the store is raised as the storage raised it,
+  * whatever its class, and the routes answer it as unavailable; a reload whose installation fails so publishes the
+  * failure and every request fails closed until a later reload succeeds. */
 final class AccountService(storage:AccountStorage,getAuth:()=>Auth,imperative:ImperativeRuntime,indexingPolicy:IndexingPolicy=IndexingPolicy.defaults) {
   private[haystack] val shared=new DeclarativeAccountService[Auth](storage,
     getAuth,imperative,IndexingService.Haystack,indexingPolicy,

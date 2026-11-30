@@ -227,10 +227,10 @@ leg and a PostgreSQL leg; its definitions run once on each. There are 14 such su
 | Owner rebuild | `OwnerReindex` (`OwnerReindex.scala:8`), which production does not call (2.4) | `DummyArchive` | `OwnerProfileContract` (5), `RebuildRetirementContract` (1) | `ReindexCohortTest` (8), `OwnerReindexActionsTest` (13), `OwnerTargetConcurrencyTest` (4), `OwnerProfilePostgresTest` (8) |
 | Owner profile switch, index profiles | none | `DummyArchive.retainTarget` as a seam | none | `OwnerProfileSwitchHttpTest` (4), `IndexProfilesTest` (3 of 6) |
 | Publication (`publishProblems`, `publicationParent`, `retire`) | `SessionArchive` | `DummyArchive`, since slice F9 through `MemoryPublications` (`test/MemoryPublications.scala`): staged in parts, resumable by the job's run, a root or the next version of the parent's lineage; `retire` has nothing to remove (no search entries in memory) | `PassagePersistenceContract` (11), `PassageWorkerContract` (8), `RebuildRetirementContract` (1); since F9 `PublicationContract` (14) | `StagedGenerationTest` (10), `GenerationLineageTest` (5), `IncrementalPublicationDifferentialTest` (6 of 7), `StreamedPublicationDifferentialTest` (1), `TransientPublicationTest` (16), `PassagePostgresBoundaryTest` (5), `ArchivePublishedFormatTest` (3); each says in its header what keeps it PostgreSQL-only |
-| Session reads outside a trait (`readSession`, `messages`, `pageChunks`, `raw`, `statuses`, `locateMessage`) | none (`session` alone is on `SessionArchive`) | `DummyArchive` has `session`, `raw`, `pageChunks` | parts of `ArchiveContract`, `PassagePersistenceContract` | `PostgresBehaviorTest`, `ArchiveContentBoundaryTest` (3), `EpochReadDifferentialTest` (3), `OversizeGuardTest` |
-| Passage reads | `PassageReader` (`PassageStorage.scala:8`) | `DummyArchive` | `PassagePersistenceContract` (11) | `PassagePostgresBoundaryTest` (5) |
-| Find in a session | `MessageSearchReader` (`SessionMessageSearch.scala:15`) | `DummyArchive` | `SessionMessageSearchContract` (14) | 5 own cases of `SessionMessageSearchPostgresTest` |
-| Message context | `ContextReader` (`MessageContext.scala:8`) | `DummyMessageContext` (`test/MessageContextTest.scala:8`) | `MessageContextContract` (12) | `MessageContextBoundaryTest` (8), `MessageContextHttpTest` (7), `McpMessageContextTest` (3) |
+| Session reads (`session`, `readSession`, `messages`, `pageChunks`, `locateMessage`, `statuses`) | `SessionReads` (`SessionReads.scala`, slice F2), with the three read traits of the rows below gathered under it; `Application` takes it. The whole-file read `raw` of `GetRaw` is still on `PostgresArchive` alone (slice F6) | `DummyArchive` through `MemorySessionReads` (`test/MemorySessionReads.scala`); `raw` as before | `SessionReadsContract` (32), `SessionReadsBoundaryContract` (2), parts of `ArchiveContract`, `PassagePersistenceContract` | what stays of `PostgresBehaviorTest` (18) and `ArchiveContentBoundaryTest` (2), each case with its reason; `EpochReadDifferentialTest` (3), `OversizeGuardTest`, 1 own case of `SessionReadsPostgresTest` (an owner's indexing switched off or on while a read ran), `IndexingReadPolicyTest` (4: an owner's indexing off) |
+| Passage reads | `PassageReader` (`PassageStorage.scala:8`), under `SessionReads` | `DummyArchive` | `PassagePersistenceContract` (11) | `PassagePostgresBoundaryTest` (5) |
+| Find in a session | `MessageSearchReader` (`SessionMessageSearch.scala:15`), under `SessionReads` | `DummyArchive` | `SessionMessageSearchContract` (14) | 5 own cases of `SessionMessageSearchPostgresTest` |
+| Message context | `ContextReader` (`MessageContext.scala:8`), under `SessionReads` | `DummyMessageContext` (`test/MessageContextTest.scala:8`) | `MessageContextContract` (12) | `MessageContextBoundaryTest` (8), `MessageContextHttpTest` (7), `McpMessageContextTest` (3) |
 | Search, facets, tags | `SearchIndex` (`Search.scala:7`) | **none** | **none**; no test file names the trait | `IndexedSearchTest` (3), `IndexedSearchSnapshotTest` (1), `SemanticLegBudgetTest` (5 of 6), `VersionedSearchTest` (1), `TagSearchTest` (14 of 15), `McpSearchGuidanceTest` (6), `McpTagSearchTest` (6), `IndexingReadPolicyTest` (4) |
 | Archive browse and archive search | `ArchiveIndex` (`ArchiveIndex.scala:14`) | **none** | **none** | `ArchiveIndexTest` (14), `ArchiveSearchTest` (14), `ArchiveRelevanceTest` (10), `ArchiveLiteralWitnessTest` (3), `ArchiveApplicationTest` (3), `ArchivePublishedFormatTest` (3), `CursorWebSocketTest` (4), `ArchiveHeadCandidateTest` (8) |
 | Expression hints | `ExpressionHintStore` under `CorpusExpressionHintIndex` (`ExpressionHints.scala:14`) | an in-test store (`test/ExpressionHintsTest.scala:248`) | `ExpressionHintsContract` (10) | 1 own case of `ExpressionHintsPostgresTest` |
@@ -252,6 +252,8 @@ leg and a PostgreSQL leg; its definitions run once on each. There are 14 such su
 | Claim-order reads of Activity | `test/ActivityTest.scala:664` |
 | The byte accounting of reads is copied from PostgreSQL's `jsonb::text` by hand | `test/ArchiveContract.scala:28` |
 | The owner's indexing choice: no claim is ever parked, `holdProvider` never answers `Parked` (found in slice F3b) | `DummyArchive.holdProvider`; the cases stay in `ProviderHoldPostgresTest` and `OwnerIndexingJobsTest` |
+| The owner's indexing choice in the reads: no read fails `unavailable` for an owner's indexing switched off or on while it ran, no view is `indexed-view-disabled`, the default view never falls back to the head for an owner whose indexing is off, no Running job is shown as parked (its owner's indexing off, or switched off and on again since the claim) (slice F2) | `MemorySessionReads`; the cases stay in `IndexingReadPolicyTest`, and the switch during a read in the own case of `SessionReadsPostgresTest` |
+| Sharing is one way in memory and a group of the two on PostgreSQL (the owner reads the reader's sessions too); a contract shares towards a reader without sources of its own (F2) | `ContractStore.share` |
 | A deferred job without the large-job permit: only one above `LargeJobs.windows` is passed by, where PostgreSQL passes by every deferred job (`Jobs.sized`); no case reaches the difference (F3b) | `DummyArchive.claimed` |
 | A stored partial answer's own hashes and profile: `loadPartial` answers with the key's and the claim's (F3b) | `DummyArchive.loadPartial` |
 | Search entries of pieces and what removes them: the last phase of a publication writes nothing in memory (its parts can be refused and carry the resume hint), `retire` removes nothing, and there are no retirement queues; tag counts of a lineage (F9; for F8 and F4) | `MemoryPublications.writeSearchEntries`, `DummyArchive.retire` |
@@ -267,6 +269,27 @@ Slice F3b (2026-11-30) closed two gaps of this table. Transient and provider hol
 Store time: the in-memory archive judges leases and holds by a clock it is given at construction, and a contract moves
 store time through its store (`ContractStore.advance`, `now`). The line numbers of the other rows are still those of
 the inventory's commit.
+
+Slice F2 (2026-11-30) put the session reads behind `SessionReads` and into the in-memory archive. `SessionReadsContract`
+(32 definitions) and `SessionReadsBoundaryContract` (2) run on both stores: 14 cases came whole from the PostgreSQL-only
+suites (`PostgresBehaviorTest` 6, `IndexProgressTest` 4, `OwnerLeaseBoundaryTest` 2, `ArchiveContentBoundaryTest` 1,
+`OwnerDisabledTest` 1), the reads of 8 more are stated beside their originals (`PostgresBehaviorTest` 4, one each of
+`ArchiveContentBoundaryTest`, `IndexProgressTest`, `OwnerLeaseBoundaryTest`, `OwnerProfilePostgresTest`), and 12 state
+the port's guarantees. The definitions left in those suites: `PostgresBehaviorTest` 18 (24 before), `IndexProgressTest`
+1 (5), `OwnerLeaseBoundaryTest` 7 (9), `ArchiveContentBoundaryTest` 2 (3), `OwnerDisabledTest` 3 (4),
+`OwnerProfilePostgresTest` 8 (8); each remaining case says in a line why it is PostgreSQL-only. The counts of these
+suites in the other rows of 3.1 are still the inventory's. Not on both stores, and why: a read across a switch of an
+owner's indexing, off or on (the in-memory archive has no indexing choice; the PostgreSQL leg of the contract has a
+case of its own for it, the first test of that guard for these reads; a choice that switches nothing fails no read);
+a read while a write is in flight (a transaction parked by a lock, `OwnerLeaseBoundaryTest`); the reads through
+`Application` and a browser's session (F5); the plan of a far page.
+Five definitions of `OwnerDisabledTest` and `OwnerProfilePostgresTest` state no read and no PostgreSQL mechanism but
+a claim's or a rebuild's writes: three compare stored rows byte for byte, two (of `OwnerProfilePostgresTest`) are port
+calls alone and could join `OwnerProfileContract` as they are.
+
+Slice F11 (2026-11-30) closed the case-folding row: the fold is defined in backend-neutral code (`TextFold.fold`),
+`TextFoldPostgresTest` holds PostgreSQL's `lower(… COLLATE pg_unicode_fast)` equal to it, and `DummyArchive` (Find),
+`DummyActivity` and the in-test hint store fold with it. Section 4.12 has what was measured.
 
 Slice F9 (2026-11-30) closed three more. Reuse across runs: `windowWork` takes another run's accepted work by a reference
 to the exact checkpoint, in PostgreSQL's order (the published lineage's first, then the newest revision's), and a
@@ -563,6 +586,65 @@ a difference.
 | Timestamps at microsecond precision | `timestamptz` | `Activity.scala:232` |
 | Hint values: prefix match and order by the database's lower-casing | PostgreSQL | `ExpressionHints.scala:177` |
 
+**After slice F11 (2026-11-30): the fold and Find's match are the port's.** The first two rows are defined in
+backend-neutral code now (owner decision Q254): `TextFold.fold` is the case fold, `TextFold.position` the place of a
+literal under it, `SessionMessageSearchPolicy.matches` Find's rule, for which the wire name
+`normalized-message-text/pg-lower-strpos/v1` stands. PostgreSQL goes on folding and matching in SQL; `TextFoldPostgresTest`
+holds its expressions equal to the definition, `TextFoldTest` holds the definition to fixed values without a store.
+
+Measured on PostgreSQL 18.7 (`unicode_version()` 16.0) against the pinned GraalVM CE 25.0.5, whose `java.lang.Character`
+follows Unicode 16.0 (raw results outside the repository: `.local/storage-ports/evidence/chronicle-text-fold/` of the
+main checkout):
+
+- One code point alone, all 1,112,063 scalar values but U+0000: PostgreSQL's fold is the JVM's
+  `String.toLowerCase(Locale.ROOT)` for every one, and `Character.toLowerCase(int)` for every one but U+0130 (two code
+  points, U+0069 U+0307). 1,460 do not fold to themselves.
+- In a text the two differ, and only at a capital sigma: of 926,929 texts (all of up to 4 of 23 chosen characters, all
+  of 5 to 7 of 6 of them, 300,000 generated ones) 75,138 fold differently, each of them with a U+03A3. PostgreSQL reads
+  the standard's Final_Sigma from the code points beside the sigma: it passes case-ignorable ones, and one that is
+  also cased counts as case-ignorable only. The JDK reads the sigma's word (`ConditionalSpecialCasing.isFinalCased`
+  asks a word `BreakIterator`). So `Α1Σ` is `α1σ` in PostgreSQL and `α1ς` in the JVM, and `ΟΣ_ΑΒ` is `ος_αβ` and `οσ_αβ`.
+- For that rule PostgreSQL has three classes of code points, and they are the JVM's general categories and case
+  properties exactly: 2,749 case-ignorable (Mn, Me, Cf, Lm, Sk and seventeen punctuation characters), 4,311 cased and
+  not case-ignorable, the others neither.
+- `strpos` counts characters (code points) from 1, gives 0 for no occurrence and 1 for the empty needle, in the empty
+  text too. On 926,933 pairs of a text and a query the definition agrees with it on all; a position in UTF-16 units
+  would differ on 139,801, and the JVM's lower case with `indexOf` differs on 13,513 (on 13,025 of them in whether the
+  query occurs at all).
+- The definition is therefore the JVM's mapping with two exceptions that are written out (U+0130; the sigma rule with
+  its seventeen punctuation characters): no mapping table is committed. It follows the JDK's Unicode version;
+  `TextFoldTest` pins that with a digest over every code point, so a JDK of another version fails a test.
+
+**For the search slice (F8): the other results that a collation or the database's lower-casing decides.** Nothing of
+this was changed by F11. "Covered" says whether `TextFold` already states what the port would have to fix.
+
+| Place | What decides today | What the port would fix under Q254 | Covered by `TextFold` |
+|---|---|---|---|
+| Archive, lexical membership of a text operand (`PostgresArchiveIndex.compile`) | `fragment.value LIKE lower(pattern)` over the head's stored fragments | the operand matches a head when its fold occurs in one stored fragment of the head: every occurrence of at most 512 code points, a longer one only where one fragment holds it whole | yes: `position` over `ArchiveProjection.fragments` of `fold`; the fold of the LIKE pattern is the pattern of the fold (926,929 texts) |
+| Archive, literal evidence: which messages (`ArchiveSearchWitnesses.literalSelection`) | `strpos(lower(text),lower(operand))>0`, the first by operand and position | Find's rule | yes |
+| Archive, literal evidence: the span (same function) | `strpos-1` and `char_length` of the folded operand, mapped to code points of the text by the lengths of folded prefixes, then to UTF-8 byte offsets | the span rule: the smallest run of whole code points of the stored text whose folds hold the occurrence, in UTF-8 bytes (by `CONTRACT.md`, an occurrence that begins or ends inside the fold of U+0130 takes the whole letter; not measured here) | its inputs: `position`, and a fold has one code point for each code point of its text and two for U+0130 (pinned). The span function is not written |
+| Archive and Activity, a field's text (tag, project, branch, producer, model, format; Activity's reason) | `lower(column)=lower(?)` | equal folds | yes |
+| Activity, a bare text of an expression (`PostgresActivity.text`) | `lower(value) LIKE lower(pattern)` over the row's values and tags | the fold of the text occurs in the fold of a value | yes; the in-memory index does so since F11 |
+| Archive and Activity, sort keys of text (title, owner, project, branch, producer, format, model, first tag; state, reason, classification, phase) | `lower(value COLLATE pg_unicode_fast)`, ordered under that collation; a cursor carries the key, or an anchor from which the key is read again | the key is the fold; the order is by code point (measured: `pg_unicode_fast` orders all scalar values by code point, as `"C"` does), which is not the order of UTF-16 units; nulls last, ties by id; a cursor's key is the fold | the key. The order and the cursor formats are F8's |
+| Archive, the order of a row's tags (the `corpus` of `PostgresArchiveIndex`) | `ORDER BY lower(tag COLLATE pg_unicode_fast),tag`: the second key under the database's default collation | an order for tags of one fold (`Tag`, `tag`): by code point | the first key; the second is the deployment's today (below) |
+| Tag search (`PostgresSearch.tags`) | match: `strpos(lower(tag),lower(?))>0`, so the empty query matches every tag; distinct values, order and cursor under `COLLATE "C"` | match: Find's rule; values distinct as stored; ordered by code point of the tag itself; the cursor is the last tag | the match. The order needs no fold |
+| Facets (`PostgresSearch.facets`) | `GROUP BY value ORDER BY n DESC,value LIMIT 100`: the values of equal count, and which of them the limit keeps, by the database's default collation | an order for values of equal count: by code point | not a fold |
+| Hint values (`PostgresExpressionHintStore.read`) | `starts_with(lower(value),lower(?))`; `DISTINCT` and both order keys under `COLLATE "C"` | prefix under the fold; distinct as stored; ordered by fold, then by value, both by code point | yes; stated on `ExpressionHintStore.read`, and the in-test store does so since F11 |
+| Hint field names, operators and fixed values (`CorpusExpressionHintIndex.matching`) | the JVM's `toLowerCase(Locale.ROOT)`, in backend-neutral code already | nothing: the candidates are ASCII, and the JVM and the fold differ only on a prefix with a capital sigma, which begins no ASCII text under either | same answers; it could call `TextFold.fold` |
+| Activity, the collector a head belongs to (`ActivityMetadataCorpus.base`) | the longest reported id that is a prefix, `length` in characters, ties under `COLLATE "C"` | no fold | n/a |
+| Recorded yolo profile, owner, collector and profile predicates; the filters of indexed search | exact equality | exact | n/a |
+| The lexical query language, ranking, relevance scores in cursors | `websearch_to_tsquery('english')`, `ts_rank_cd`, `numeric::text` | backend-defined (Q254) | n/a |
+
+The database's default collation is `C` in the test clusters (`initdb --no-locale`) and `C.UTF-8` in a cluster that the
+repository's provider creates (`nix/postgres/provider.py`). Both order single code points by code point (measured for
+`C.utf8` over all scalar values), so fixing code point order for the tags of one fold, for facet values of equal count
+and for Archive's sort by status (four ASCII names) changes neither kind. A database created with another locale
+orders them otherwise; no production database was inspected.
+
+Outside the search slice the default collation also orders collector reports (`PostgresCollectorProgressStore.status`,
+with a limit of 100), a group's members (`Auth.groups`) and the owners a claim asks in turn (`claimHead` of
+`PostgresArchive`, `ClaimOrder.eligible`).
+
 ## 5. Numbers
 
 ### 5.1 SQL calls per file (main code)
@@ -719,17 +801,18 @@ guarantees. R3: PostgreSQL adapter, strict in-memory implementation, one contrac
 
 | Trait | R1 | R2 | R3 | What has to change |
 |---|---|---|---|---|
-| `SessionArchive` (`Core.scala:347`) | signature clean. Leaks around it: `Application` takes `PostgresArchive`; `ClaimOrder.claim` takes `PostgresArchive` (the resume hint is opaque since F3b, the failure classes are the port's since F3a) | claims, failure records and holds since F3b; publications since F9 (invisible before the switch, the switch all or nothing, monotonic, resumable, a claim that is no longer current, incremental generations, retirement; `publicationParent`'s conditions; what the resume hint carries); `ingest` and the remaining write operations not yet | adapter and `DummyArchive` exist; the double lacks what 3.2 lists | the waiting order in memory (F7); `ingest`'s guarantees on the trait; what 3.2 leaves of a publication for F4 and F8 |
+| `SessionArchive` (`Core.scala:347`) | signature clean. Leaks around it: `Application` took `PostgresArchive` (since F2 it takes `SessionReads`, and `PostgresArchive` for `GetRaw` alone); `ClaimOrder.claim` takes `PostgresArchive` (the resume hint is opaque since F3b, the failure classes are the port's since F3a) | claims, failure records and holds since F3b; publications since F9 (invisible before the switch, the switch all or nothing, monotonic, resumable, a claim that is no longer current, incremental generations, retirement; `publicationParent`'s conditions; what the resume hint carries); `ingest` and the remaining write operations not yet | adapter and `DummyArchive` exist; the double lacks what 3.2 lists | the waiting order in memory (F7); `ingest`'s guarantees on the trait; what 3.2 leaves of a publication for F4 and F8 |
 | `IndexCheckpoints` | clean | documented | yes (2 contracts, 12 definitions) | none beyond the shared in-memory archive |
-| `PassageReader` | clean | none | yes | Scaladoc |
-| `MessageSearchReader`, `ContextReader` | **no**: both take `ReadMaterialization`, whose methods take a `Connection` and a SQL selection (`ReadMaterialization.scala:7, 9`) | none | yes (26 definitions) | 6.2 item 1 |
+| `SessionReads` (F2) | clean | stated: one state, visibility, views, indexing choices, budget, pages, and each read's charges | yes: `MemorySessionReads`, `SessionReadsContract` (32), `SessionReadsBoundaryContract` (2) | the whole-file read `raw` (F6); the owner's indexing choice in memory (3.2); `Application` still takes `Database`, `Auth` and, for `GetRaw`, `PostgresArchive` (F4, F5, F6) |
+| `PassageReader` | clean | the general guarantees are `SessionReads`'s (F2); none of its own | yes | Scaladoc |
+| `MessageSearchReader`, `ContextReader` | clean since F1 (they take `ReadBudget`); before: both took `ReadMaterialization`, whose methods take a `Connection` and a SQL selection | their charges (F1); the general guarantees are `SessionReads`'s (F2) | yes (26 definitions) | none |
 | `SearchIndex`, `ArchiveIndex` | **no**, same parameter | none | **no** in-memory implementation, **no** contract | 6.2 item 1; new in-memory implementations and contracts (slice F8) |
 | `ActivityIndex` | clean | partly | the double refuses the claim-order reads; the PostgreSQL leg builds its own schema instead of the migrations (`test/ActivityTest.scala:440`) | claim-order reads in memory; PostgreSQL leg on the real schema |
 | `ExpressionHintStore` | clean | none | yes | Scaladoc |
 | `CollectorProgressStore` | clean | none | yes | Scaladoc (the 100-collector limit is atomic) |
 | `RunAuthorization` | clean | none | the in-memory leg is a stand-in, not a store that shares sessions and the epoch with the rest | back it by the shared in-memory store in F5: the PostgreSQL adapter reads the live session and the epoch in one snapshot (`RunAuthorization.scala:27`), so the in-memory one needs the account plane's sessions |
 | `OwnerReindex` | clean | none | yes, but production never calls the trait: `Auth` runs `OwnerReindex(c,…)` inside its own transaction (2.4) | fold into the owner-mutation unit (6.3) so that the tested path is the production path |
-| `ClaimedMessages` | clean | documented | two implementations (`StoredMessages`, `ClaimedMessages.decoded`) but **no contract suite of its own**: it is exercised only through `ArchiveContract` and the worker contracts (`test/ArchiveContract.scala:423`) and by PostgreSQL-only suites (`StreamedSourceTest`, `OversizeGuardTest`, `CheckpointSnapshotBudgetTest`) | cases in F2's `SessionReadsContract` that pin its guarantees: positions dense from 0 and as many as the revision's count; a read by position stable while the revision exists; a read after a purge ends the claim (`stale-claim`); a message above the budget refused before it is fetched |
+| `ClaimedMessages` | clean | documented | two implementations (`StoredMessages`, `ClaimedMessages.decoded`) but **no contract suite of its own**: it is exercised only through `ArchiveContract` and the worker contracts (`test/ArchiveContract.scala:423`) and by PostgreSQL-only suites (`StreamedSourceTest`, `OversizeGuardTest`, `CheckpointSnapshotBudgetTest`) | still open after F2: `SessionReadsContract` holds one case of it (a claim reads the messages of its revision in order, as many as the revision's count, the same messages as the reader's pages). Not pinned on both stores: a read by position stable while the revision exists; a read after a purge ends the claim (`stale-claim`); a message above the budget refused before it is fetched. The in-memory claim reads a list it was given (`ClaimedMessages.decoded`), which refuses neither, and the claims of the in-memory archive were another slice's while F2 ran |
 
 ### 6.2 Changes that cut across ports
 
