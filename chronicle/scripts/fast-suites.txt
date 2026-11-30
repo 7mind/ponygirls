@@ -1,6 +1,7 @@
 chronicle.ActivityDummyTest
 chronicle.ActivityExpressionTest
 chronicle.AgentKindTest
+chronicle.AnnotationContinuationDummyTest
 chronicle.ApiVersionCompatibilityTest
 chronicle.ArchiveDummyTest
 chronicle.ArchiveExpressionTest
@@ -17,6 +18,8 @@ chronicle.DummyRebuildRetirementTest
 chronicle.DummyRunAuthorizationTest
 chronicle.ExpressionHintContextTest
 chronicle.ExpressionHintsDummyTest
+chronicle.FailureRecordTest
+chronicle.JobHoldsDummyTest
 chronicle.JsonUtf8SizeTest
 chronicle.McpTestWireTest
 chronicle.MessageContextDummyTest
@@ -33,6 +36,11 @@ chronicle.PostgresFailuresTest
 chronicle.ProblemPassagesTest
 chronicle.ProblemsPublicationTest
 chronicle.ProvenanceTest
+chronicle.ProviderBackoffClassificationTest
+chronicle.ProviderBackoffDummyTest
+chronicle.ProviderCoolDownDummyTest
+chronicle.ProviderCoolDownStateTest
+chronicle.ProviderHoldDummyTest
 chronicle.ProviderUsageTest
 chronicle.ReadBudgetTest
 chronicle.ReadSourcesTest
@@ -40,3 +48,4 @@ chronicle.RecordedYoloProfileTest
 chronicle.RevisionSortAnchorTest
 chronicle.SessionMessageSearchDummyTest
 chronicle.TimingDefaultsTest
+chronicle.TransientRecordDummyTest

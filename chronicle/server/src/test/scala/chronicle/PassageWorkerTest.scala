@@ -47,6 +47,7 @@ abstract class PassageWorkerContract(adapter: StoreAdapter) extends munit.FunSui
     def windowWork(c: Claim,key: CheckpointKey): Option[WindowWork] = delegate.windowWork(c,key)
     def discardCheckpoints(c: Claim,stage: IndexingStage,window: Int): Int = delegate.discardCheckpoints(c,stage,window)
     def holdTransient(c: Claim,stage: Option[IndexingStage],deadline: Deadline): TransientOutcome = delegate.holdTransient(c,stage,deadline)
+    def holdProvider(c: Claim,failure: ProviderFailure,deadline: Deadline): ProviderOutcome = delegate.holdProvider(c,failure,deadline)
   }
   protected def source(texts: List[String]): IngestRequest = {
     val messages=texts.zipWithIndex.map((text,index) => Message(s"m$index",None,"assistant",text,None,index))
@@ -272,6 +273,7 @@ abstract class PassageWorkerContract(adapter: StoreAdapter) extends munit.FunSui
         def windowWork(c: Claim,key: CheckpointKey): Option[WindowWork] = delegate.windowWork(c,key)
         def discardCheckpoints(c: Claim,stage: IndexingStage,window: Int): Int = delegate.discardCheckpoints(c,stage,window)
         def holdTransient(c: Claim,stage: Option[IndexingStage],deadline: Deadline): TransientOutcome = delegate.holdTransient(c,stage,deadline)
+        def holdProvider(c: Claim,failure: ProviderFailure,deadline: Deadline): ProviderOutcome = delegate.holdProvider(c,failure,deadline)
       }
       fiber <- new Worker(archive,model,embedder,config,catalog,admission,logstage.IzLogger(),ModelFixtures.failureBackoff,ModelFixtures.snapshots).run.start
       _ <- blocked.get.timeout(3.seconds)

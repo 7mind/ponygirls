@@ -1,11 +1,24 @@
 package chronicle
 
 import chronicle.api.*
-import java.time.{Clock,ZoneOffset}
+import java.time.{Clock,Instant,ZoneId,ZoneOffset}
 import java.util.UUID
+import scala.concurrent.duration.FiniteDuration
 
 /** What the worker suites read of a job beside the archive's port: its claims and its annotation ledger. */
 final case class WorkerEvidence(claims: Int,reservations: Int,rejections: Int)
+/** One authorization of a window's annotation call as the job's ledger keeps it: the reason recorded with its answer (a
+  * rejection's, or AnnotationAttempts.continuedReason), whether that answer's parts were kept (a continued answer that was
+  * the window's last non-final one keeps none), and the kept answers before the acceptance the authorization recorded.
+  * Without a reason and an acceptance the call left no outcome. */
+final case class LedgerRecord(reason: Option[String],kept: Boolean,accepted: Option[Int])
+/** A window's partial answer as the store keeps it: the fragments its kept parts cover, the kept answers so far and the
+  * fragments they stopped at, its chain, and the authorization of its last kept answer. */
+final case class PartialRecord(window: Int,covered: Int,continuations: Int,stops: List[Int],chain: UUID,attempt: Int)
+/** What the cases of a job's failures read of it beside the archive's port: its state, the attempts charged to it, the
+  * code and the stage of its last recorded failure, its count of consecutive failures without progress, and `until`,
+  * on the store's clock the end of its lease while it is Running and of its hold while it is Queued (None: neither). */
+final case class JobRecord(state: JobState,attempts: Int,error: Option[String],stage: Option[IndexingStage],consecutive: Int,until: Option[Instant])
 
 /** An operation of the archive's ports that a case can make its store fail. */
 enum StoreOperation {
@@ -17,6 +30,10 @@ enum StoreOperation {
   case ReserveAnnotation
   /** `rejectAnnotation`: the record of a rejected answer. */
   case RejectAnnotation
+  /** `holdTransient`: the record of an attempt's transient failure, a hold or the terminal one. */
+  case HoldTransient
+  /** `holdProvider`: the record of an attempt's provider failure, a hold or a terminal one. */
+  case HoldProvider
 }
 /** What became of an operation its store failed. */
 enum FaultEffect {
@@ -38,6 +55,14 @@ final case class FaultNames(exceptionClass: String,state: Option[String]) {
 }
 /** What the in-memory store reports as the origin of a failure it raised. */
 final class MemoryFault(operation: StoreOperation) extends RuntimeException(s"the in-memory store failed $operation")
+/** The clock of an in-memory store: it stands at `start` until a case moves it forward (ContractStore.advance). */
+final class StoreClock(start: Instant) extends Clock {
+  private val current=new java.util.concurrent.atomic.AtomicReference[Instant](start)
+  def advance(duration: FiniteDuration): Unit = { current.updateAndGet(_.plusNanos(duration.toNanos)); () }
+  def instant(): Instant = current.get
+  def getZone: ZoneId = ZoneOffset.UTC
+  override def withZone(zone: ZoneId): Clock = this
+}
 
 /** One empty store for one case of a contract suite: its ports, and what a case arranges or observes that no port gives.
   * A suite states its behaviour once against this trait; both backends honour every member. */
@@ -62,8 +87,14 @@ trait ContractStore {
   /** Ends what `share` gave `reader`. */
   def revokeSharing(owner: String,reader: String): Unit
   def disable(user: String): Unit
-  /** Ends the lease of the claim's job, by the store's clock. */
-  def expire(claim: Claim): Unit
+  /** The store's clock now: the one clock by which its leases and holds are judged. */
+  def now: Instant
+  /** Moves the store's time forward by `duration` for what the archive judges by it: afterwards every lease and every
+    * hold of the store's jobs is that much nearer its end, or past it. The in-memory store's clock moves. PostgreSQL's
+    * clock cannot be moved, and runs on by itself: there the stored ends move back by `duration` instead (and `now` stays
+    * the database's), so a case states what is due after an advance, and what is not yet due only with a margin for the
+    * time its own statements take. Nothing else of the store is moved (not when a job began to wait). */
+  def advance(duration: FiniteDuration): Unit
   /** The owner's retry of one job: queued again with a new fence and a new annotation budget, a Complete one as a new run. */
   def retry(job: UUID): Unit
   /** Moves the owner's target to `profile` at its next epoch (the in-memory archive: for an owner that has sources), so
@@ -88,6 +119,19 @@ trait ContractStore {
   /** The first page of a view's chunks and the raw files of a revision: reads both archives have outside a port. */
   def chunks(reader: String,id: UUID,view: ContentView): ChunksResult
   def raw(reader: String,id: UUID,revision: Int): RawResult
+  /** The job as the store keeps it. */
+  def job(id: UUID): JobRecord
+  /** The job's annotation ledger of `window`: its authorizations in the order they were given, over every budget epoch. */
+  def ledger(job: UUID,window: Int): List[LedgerRecord]
+  /** The partial answers the store keeps of the job's windows, in the windows' order. */
+  def partials(job: UUID): List[PartialRecord]
+  /** The chain markers the store keeps of the job's windows, in the windows' order: the chain whose partial answer may be
+    * resumed (None: no chain of the window may). */
+  def chainMarkers(job: UUID): List[Option[UUID]]
+  /** Everything the store keeps of the job and of its attempts' work, in lines of the store's own that are the same as
+    * long as none of it changed: the job as it is queued, its annotation ledger, its partial answers, its chain markers
+    * and its accepted parts. A case compares what it read at two moments. */
+  def written(job: UUID): List[String]
   /** The stage recorded with the job's last failure. */
   def failureStage(job: UUID): Option[IndexingStage]
   /** The job's accepted checkpoints of `stage`. */
@@ -115,7 +159,8 @@ object MemoryAdapter extends StoreAdapter {
 }
 final class MemoryStore(val config: Config) extends ContractStore {
   val catalog: IndexProfileCatalog = IndexProfileCatalog.current(config)
-  private val value=new DummyArchive(config,catalog)
+  private val clock=new StoreClock(MemoryStore.start)
+  private val value=new DummyArchive(config,catalog,clock)
   def archive: SessionArchive & PassageReader & MessageSearchReader & ContextReader = value
   def opened(): SessionArchive = value
   def reindex: OwnerReindex = value
@@ -123,7 +168,8 @@ final class MemoryStore(val config: Config) extends ContractStore {
   def share(owner: String,reader: String): Unit = value.share(owner,reader)
   def revokeSharing(owner: String,reader: String): Unit = value.revokeSharing(owner,reader)
   def disable(user: String): Unit = value.setEnabled(user,false)
-  def expire(claim: Claim): Unit = value.expireClaim(claim)
+  def now: Instant = clock.instant()
+  def advance(duration: FiniteDuration): Unit = clock.advance(duration)
   def retry(job: UUID): Unit = value.retryJob(job)
   def retarget(owner: String,profile: String): Unit = value.retainTarget(owner,profile)
   def purge(id: UUID): Unit = value.purge(id)
@@ -133,7 +179,16 @@ final class MemoryStore(val config: Config) extends ContractStore {
   def headSnapshot(reader: String,id: UUID): IngestRequest = value.headSnapshot(reader,id)
   def chunks(reader: String,id: UUID,view: ContentView): ChunksResult = value.pageChunks(reader,id,0,100,Some(view))
   def raw(reader: String,id: UUID,revision: Int): RawResult = value.raw(reader,id,Some(revision))
+  def job(id: UUID): JobRecord = value.jobRecord(id)
+  def ledger(job: UUID,window: Int): List[LedgerRecord] = value.ledgerRecords(job,window)
+  def partials(job: UUID): List[PartialRecord] = value.partialRecords(job)
+  def chainMarkers(job: UUID): List[Option[UUID]] = value.chainMarkers(job)
+  def written(job: UUID): List[String] = value.writtenOf(job)
   def failureStage(job: UUID): Option[IndexingStage] = value.failureStage(job)
   def acceptedParts(job: UUID,stage: IndexingStage): Int = value.acceptedParts(job,stage)
   def evidence(job: UUID): WorkerEvidence = value.workerEvidence(job)
+}
+object MemoryStore {
+  /** Where an in-memory store's clock starts: an instant of its own, so that no case reads it as this process's time. */
+  val start: Instant = Instant.parse("2026-01-01T00:00:00Z")
 }

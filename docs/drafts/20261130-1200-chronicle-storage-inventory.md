@@ -248,16 +248,24 @@ leg and a PostgreSQL leg; its definitions run once on each. There are 14 such su
 | Gap | Evidence |
 |---|---|
 | The waiting claim order | `DummyArchive` does not override `claimInLane` (`Core.scala:355`) |
-| Transient and provider holds | `test/ArchiveContract.scala:177`; `Core.scala:384` |
 | Reuse of accepted work across runs | `test/ArchiveContract.scala:161` |
 | Incremental publication, retirement | `test/ArchiveContract.scala:284, 282` |
-| Store time: leases compare with the JVM clock | `test/ArchiveContract.scala:42` |
 | PostgreSQL's case folding: the double lower-cases with `Locale.ROOT` | `test/ArchiveContract.scala:23`; `DummyActivity` says so itself (`test/ActivityTest.scala:529`) |
 | Claim-order reads of Activity | `test/ActivityTest.scala:664` |
 | The byte accounting of reads is copied from PostgreSQL's `jsonb::text` by hand | `test/ArchiveContract.scala:28` |
+| The owner's indexing choice: no claim is ever parked, `holdProvider` never answers `Parked` (found in slice F3b) | `DummyArchive.holdProvider`; the cases stay in `ProviderHoldPostgresTest` and `OwnerIndexingJobsTest` |
+| A place to resume a publication: an attempt keeps only whether it committed progress, and a publication is written at once, so no failure stops it at a range (F3b) | `MemoryAttempt`, `DummyArchive.publishProblems`; `TransientPublicationTest` |
+| A deferred job without the large-job permit: only one above `LargeJobs.windows` is passed by, where PostgreSQL passes by every deferred job (`Jobs.sized`); no case reaches the difference (F3b) | `DummyArchive.claimed` |
+| A stored partial answer's own hashes and profile: `loadPartial` answers with the key's and the claim's (F3b) | `DummyArchive.loadPartial` |
 
 All doubles live in test sources. `DummyArchive` is 400 lines that restate the archive's rules (eligibility, supersession,
 attempt limits, annotation ledger) next to the SQL that states them for PostgreSQL.
+
+Slice F3b (2026-11-30) closed two gaps of this table. Transient and provider holds: `DummyArchive.holdTransient` and
+`holdProvider` record them with the decision that PostgreSQL applies too (`FailureRecord`), and a claim respects a hold.
+Store time: the in-memory archive judges leases and holds by a clock it is given at construction, and a contract moves
+store time through its store (`ContractStore.advance`, `now`). The line numbers of the other rows are still those of
+the inventory's commit.
 
 ### 3.3 Runner facts that bear on rule R4
 

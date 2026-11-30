@@ -233,10 +233,11 @@ object PostgresArchive {
     * (the attempt's own start after it; a later attempt exists only once this claim is stale). */
   def stagingLock(claim: Claim): String = s"staging:${claim.jobId}"
 }
-/** One claimed attempt (restart-robustness spec §4): the first search-row range of the statement its job's last transient
-  * failure stopped in (`transient_range`), the range it stops in itself, and whether it committed work that ends a run of
-  * consecutive transient failures: a model answer's checkpoint, a staged resume step or that range. */
-final class ClaimAttempt(val transientRange: Option[Int]) {
+/** One claimed attempt as the PostgreSQL archive keeps it with its claim (restart-robustness spec §4): the first search-row
+  * range of the statement its job's last transient failure stopped in (`transient_range`), the range it stops in itself,
+  * and whether it committed work that ends a run of consecutive transient failures: a model answer's checkpoint, a staged
+  * resume step or that range. */
+final class PostgresAttempt(val transientRange: Option[Int]) extends ClaimAttempt {
   private val advanced=new java.util.concurrent.atomic.AtomicBoolean(false)
   private val stopped=new java.util.concurrent.atomic.AtomicReference[Option[Int]](None)
   def advance(): Unit = advanced.set(true)
@@ -245,9 +246,13 @@ final class ClaimAttempt(val transientRange: Option[Int]) {
   def stoppedRange: Option[Int] = stopped.get
   override def toString: String = s"ClaimAttempt($transientRange)"
 }
-object ClaimAttempt {
-  /** The attempt of a claim built without a claim transaction (tests). */
-  def unclaimed(): ClaimAttempt = new ClaimAttempt(None)
+object PostgresAttempt {
+  /** The attempt this archive handed out with `claim`. Every claim of a PostgreSQL archive carries one; a claim that
+    * carries another store's, or none, was not made here. */
+  def of(claim: Claim): PostgresAttempt = claim.attempt match {
+    case own: PostgresAttempt => own
+    case _ => throw DomainError("internal","the claim's attempt was not handed out by this archive")
+  }
 }
 enum TransientOutcome {
   /** Queued until `nextAttempt`, after the `consecutive`-th transient failure in a row. */
@@ -568,7 +573,7 @@ final class PostgresArchive(private[chronicle] val db: Database, config: Config,
             RETURNING id,fence,run_id,transient_range""",epoch,leaseSeconds,id,revision,target.profile) { row =>
             val range=Option(row.getObject("transient_range",classOf[java.lang.Integer])).map(_.intValue)
             val (snap,binding,messages)=claimedSnapshot(c,id,revision)
-            Claim(row.getObject("id",classOf[UUID]),id,revision,row.getLong("fence"),target.profile,snap,owner,target.epoch,row.getObject("run_id",classOf[UUID]),binding,messages,new ClaimAttempt(range),epoch)
+            Claim(row.getObject("id",classOf[UUID]),id,revision,row.getLong("fence"),target.profile,snap,owner,target.epoch,row.getObject("run_id",classOf[UUID]),binding,messages,new PostgresAttempt(range),epoch)
           }
         }
         // A candidate whose fenced UPDATE changes no row is passed, and the claim asks for the owner's next candidate (owner's
@@ -610,6 +615,7 @@ final class PostgresArchive(private[chronicle] val db: Database, config: Config,
   private def sourceHead(c: Connection,claim: Claim): Option[Int] =
     Sql.one(c,"SELECT revision FROM ch_sources WHERE id=? AND owner=? AND revision>=? AND NOT tombstone FOR NO KEY UPDATE",claim.sessionId,claim.owner,claim.revision)(_.getInt(1))
   private def current(c: Connection,claim: Claim): Boolean = head(c,claim).nonEmpty
+  private def attemptOf(claim: Claim): PostgresAttempt = PostgresAttempt.of(claim)
   private val jobIdentity="id=? AND session_id=? AND revision=? AND profile=? AND fence=? AND run_id=? AND indexing_epoch=?"
   private val claimedJob=jobIdentity+" AND state='Running'"
   private val validJob=claimedJob+" AND lease_until>clock_timestamp()"
@@ -692,7 +698,7 @@ final class PostgresArchive(private[chronicle] val db: Database, config: Config,
       prefixAuthority(c,claim)
       rejected
     }
-    claim.attempt.advance()
+    attemptOf(claim).advance()
     rejected
   }
   def acceptAnnotation(claim: Claim,key: CheckpointKey,attempt: Int,continuations: Int,value: Json): Unit = {
@@ -703,7 +709,7 @@ final class PostgresArchive(private[chronicle] val db: Database, config: Config,
       AnnotationPartials.accepted(c,claim,key.window)
       annotationAuthority(c,claim,continuations>0)
     }
-    claim.attempt.advance()
+    attemptOf(claim).advance()
   }
   def checkpoint(claim: Claim,key: CheckpointKey): Option[Json] = db.transaction { c =>
     checkpointAuthority(c,claim)
@@ -719,7 +725,7 @@ final class PostgresArchive(private[chronicle] val db: Database, config: Config,
       if(key.stage==IndexingStage.Annotation) AnnotationPartials.accepted(c,claim,key.window)
       checkpointAuthority(c,claim)
     }
-    claim.attempt.advance()
+    attemptOf(claim).advance()
   }
   def windowWork(claim: Claim,key: CheckpointKey): Option[WindowWork] = db.transaction { c =>
     checkpointAuthority(c,claim)
@@ -755,7 +761,7 @@ final class PostgresArchive(private[chronicle] val db: Database, config: Config,
     * job's count of consecutive transient failures. */
   def renew(claim: Claim,leaseSeconds: Int): Boolean = {
     Check(leaseSeconds>0,"invalid","invalid claim lease")
-    val progressed=claim.attempt.progressed
+    val progressed=attemptOf(claim).progressed
     db.control { c =>
       current(c,claim) && lockJob(c,claim) && Sql.exec(c,s"UPDATE ch_jobs SET lease_until=clock_timestamp()+make_interval(secs=>?),transient_failures=CASE WHEN ? THEN 0 ELSE transient_failures END WHERE $validJob",(List[Sql.Param](leaseSeconds,progressed)++jobArgs(claim))*)==1
     }
@@ -857,7 +863,7 @@ final class PostgresArchive(private[chronicle] val db: Database, config: Config,
         next.counts.foreach(counts => PassageStorage.writeLineage(c,staged.generation,rows.parent.map(_.generation),cut,counts.pieces))
         Check(PassageStorage.resume(c,claim,next),"internal","staged generation resume point not recorded")
       }
-      claim.attempt.advance()
+      attemptOf(claim).advance()
     }
     val batches=new Batches[ProblemRows.Passages](bytes,(batch,step) => written(staged.copy(step=step),None)(batch))
     val replayed=rows.passages(staged.step) { (step,value) =>
@@ -902,7 +908,7 @@ final class PostgresArchive(private[chronicle] val db: Database, config: Config,
         PassageStorage.writePieces(c,staged.generation,batch,rows.parent)
         Check(PassageStorage.resume(c,claim,staged.copy(step=step)),"internal","staged generation resume point not recorded")
       }
-      claim.attempt.advance()
+      attemptOf(claim).advance()
     }
     val batches=new Batches[ProblemRows.Piece](bytes,(batch,step) => written(step)(batch))
     rows.pieces(staged.step,stored) { (step,pieces) => pieces.foreach(batches.add(step,_)) }
@@ -919,11 +925,11 @@ final class PostgresArchive(private[chronicle] val db: Database, config: Config,
     def write(from: Int): Unit = {
       PostgresArchive.searchRowWriters.acquire()
       try staging(claim,generation,StagedLock.Share)(c => PassageStorage.writeSearchRows(c,generation,from,(from+size).min(pieces)))
-      catch { case failed if PostgresFailures.jdbc(failed) => claim.attempt.stoppedAt(from); throw failed }
+      catch { case failed if PostgresFailures.jdbc(failed) => attemptOf(claim).stoppedAt(from); throw failed }
       finally PostgresArchive.searchRowWriters.release()
     }
-    val stoppedBefore=claim.attempt.transientRange.filter(range => resumed && range>=first && range<pieces && (range-first)%size==0)
-    stoppedBefore.foreach { range => write(range); claim.attempt.advance() }
+    val stoppedBefore=attemptOf(claim).transientRange.filter(range => resumed && range>=first && range<pieces && (range-first)%size==0)
+    stoppedBefore.foreach { range => write(range); attemptOf(claim).advance() }
     val next=new java.util.concurrent.atomic.AtomicInteger(first)
     val stopped=new java.util.concurrent.atomic.AtomicBoolean(false)
     def writer(): Unit = {
@@ -990,8 +996,10 @@ final class PostgresArchive(private[chronicle] val db: Database, config: Config,
   }
   def fail(claim: Claim,code: String): Unit = failAt(claim,code,None)
   def fail(claim: Claim,code: String,stage: IndexingStage): Unit = failAt(claim,code,Some(stage))
+  /** The charged record (FailureRecord.failure). Its statements compare the attempts with the limit themselves, so the
+    * rule is stated twice, here in SQL and there for the stores that read the facts out; the terminal codes are there. */
   private def failAt(claim: Claim,code: String,stage: Option[IndexingStage]): Unit = db.transaction { c =>
-    val exhausted=AnnotationAttempts.terminal(code) || code==IndexingBudget.exceededCode
+    val exhausted=FailureRecord.terminal(code)
     val eligibility=ownerIndexing(c,claim)
     eligibility.filterNot(_.admits(claim)).foreach(_ => park(c,claim))
     eligibility.filter(_.admits(claim)).flatMap(_ => sourceHead(c,claim)).filter(_ => lockJob(c,claim)).foreach { head =>
@@ -1018,34 +1026,28 @@ final class PostgresArchive(private[chronicle] val db: Database, config: Config,
     * held Queued until `delay(k)` from now (`waiting_since` and `bulk` kept), a refusal's attempt refunded. A job of an
     * older revision is never queued again: where it would be held, it ends superseded. Only a row the fenced UPDATE
     * returns is reported; a record of this attempt that committed although its acknowledgement was lost is read again
-    * (the row still carries the claim's fence and run), not written twice. */
-  override def holdProvider(claim: Claim,failure: ProviderFailure,deadline: Deadline): ProviderOutcome = db.transactionWithin(deadline) { c =>
+    * (the row still carries the claim's fence and run), not written twice. The decision is FailureRecord.provider's, over
+    * the facts read here under the fence; this method applies it. */
+  def holdProvider(claim: Claim,failure: ProviderFailure,deadline: Deadline): ProviderOutcome = db.transactionWithin(deadline) { c =>
     val eligibility=ownerIndexing(c,claim)
     if(eligibility.exists(!_.admits(claim))) { if(park(c,claim)) ProviderOutcome.Parked else ProviderOutcome.Ended }
     else eligibility.flatMap(_ => sourceHead(c,claim)).filter(_ => lockJob(c,claim))
       .flatMap(head => Sql.one(c,s"SELECT attempts,transient_failures FROM ch_jobs WHERE $validJob",jobArgs(claim)*)(r => (head,r.getInt(1),r.getInt(2)))) match {
       case None => recordedProvider(c,claim,failure.code).getOrElse(ProviderOutcome.Ended)
       case Some((head,attempts,previous)) =>
-        val consecutive=if(claim.attempt.progressed) 1 else previous+1
-        val terminal=
-          if(failure.reservation.exists(_>=AnnotationAttempts.reservationLimit)) Some(ProviderTerminal.ReservationLimit)
-          else if(consecutive>=Jobs.transientBackoff.limit) Some(ProviderTerminal.ConsecutiveLimit)
-          else if(!failure.refunded && attempts>=Jobs.attemptLimit) Some(ProviderTerminal.AttemptLimit)
-          else None
-        val refund=if(failure.refunded) 1 else 0
-        val stopped=claim.attempt.stoppedRange
-        val values=List[Sql.Param](refund,failure.code.take(64),failure.stage.toString,consecutive,stopped.nonEmpty,stopped.getOrElse(0),claim.attempt.progressed)
+        val own=attemptOf(claim); val progressed=own.progressed
+        val stopped=own.stoppedRange
+        def values(consecutive: Int,refund: Int): List[Sql.Param] = List[Sql.Param](refund,failure.code.take(64),failure.stage.toString,consecutive,stopped.nonEmpty,stopped.getOrElse(0),progressed)
         val recorded="attempts=attempts-?,error=?,failure_stage=?,transient_failures=?,transient_range=CASE WHEN ? THEN ? WHEN ? THEN NULL ELSE transient_range END"
-        terminal match {
-          case Some(limit) =>
-            Sql.one(c,s"UPDATE ch_jobs SET state='Failed',lease_until=NULL,$recorded WHERE $validJob RETURNING transient_failures",(values++jobArgs(claim))*)(r => ProviderOutcome.Failed(r.getInt(1),Some(limit)))
+        FailureRecord.provider(claim.revision,head,attempts,previous,progressed,failure) match {
+          case FailureRecord.Provider.Failed(consecutive,limit,refund) =>
+            Sql.one(c,s"UPDATE ch_jobs SET state='Failed',lease_until=NULL,$recorded WHERE $validJob RETURNING transient_failures",(values(consecutive,refund)++jobArgs(claim))*)(r => ProviderOutcome.Failed(r.getInt(1),Some(limit)))
               .getOrElse(ProviderOutcome.Ended)
-          case None if head>claim.revision =>
+          case FailureRecord.Provider.Superseded =>
             Jobs.supersede(c,s"UPDATE ch_jobs SET ${Jobs.superseding} WHERE $validJob RETURNING id",jobArgs(claim)*); ProviderOutcome.Ended
-          case None =>
-            val delay=Jobs.transientBackoff.delay(consecutive).toSeconds.toInt
+          case FailureRecord.Provider.Held(consecutive,delay,refund) =>
             Sql.one(c,s"""UPDATE ch_jobs SET state='Queued',$recorded,lease_until=clock_timestamp()+make_interval(secs=>?),completed_windows=0,total_windows=NULL
-              WHERE $validJob RETURNING transient_failures,lease_until""",(values++List[Sql.Param](delay)++jobArgs(claim))*)(r => ProviderOutcome.Held(r.getInt(1),r.getTimestamp(2).toInstant))
+              WHERE $validJob RETURNING transient_failures,lease_until""",(values(consecutive,refund)++List[Sql.Param](delay.toSeconds.toInt)++jobArgs(claim))*)(r => ProviderOutcome.Held(r.getInt(1),r.getTimestamp(2).toInstant))
               .getOrElse(ProviderOutcome.Ended)
         }
     }
@@ -1057,29 +1059,30 @@ final class PostgresArchive(private[chronicle] val db: Database, config: Config,
   /** The transient branch of the failure record (restart-robustness spec §4), fenced as `failAt`: the claim's Running job
     * with a valid lease, the whole try by `deadline` (R-a2 M1). Held, its claim's attempt refunded, until `delay(k)`
     * from now, or Failed at the limit; the count restarts at 1 when the attempt committed progress. Only a row the fenced
-    * UPDATE returns is reported held or failed: a lease that ended after the read leaves the job as it was (gate r1 F2). */
+    * UPDATE returns is reported held or failed: a lease that ended after the read leaves the job as it was (gate r1 F2).
+    * The decision is FailureRecord.transient's, over the facts read here under the fence; this method applies it. */
   def holdTransient(claim: Claim,stage: Option[IndexingStage],deadline: Deadline): TransientOutcome = db.transactionWithin(deadline) { c =>
     head(c,claim).filter(_ => lockJob(c,claim)).flatMap(head => Sql.one(c,s"SELECT transient_failures FROM ch_jobs WHERE $validJob",jobArgs(claim)*)(_.getInt(1)).map(head -> _)) match {
       // A record of this attempt that committed although its acknowledgement was lost: the row still carries the claim's
       // fence and run (any later claim, retry or supersession changes the fence), so it is reported, not written again.
       case None => recordedTransient(c,claim).getOrElse(TransientOutcome.Ended)
-      // A job of an older revision is never queued again: it ends superseded.
-      case Some((head,_)) if head>claim.revision => Jobs.supersede(c,s"UPDATE ch_jobs SET ${Jobs.superseding} WHERE $validJob RETURNING id",jobArgs(claim)*); TransientOutcome.Ended
-      case Some((_,previous)) =>
-        val consecutive=if(claim.attempt.progressed) 1 else previous+1
+      case Some((head,previous)) =>
+        val own=attemptOf(claim); val progressed=own.progressed
         // The range this attempt stopped in; without one, the job's earlier range stays unless this attempt committed
         // progress (gate r1 F3: a P0 that met a leftover stopped in no range).
-        val stopped=claim.attempt.stoppedRange
-        val values=List[Sql.Param](Jobs.transientCode,stage.fold("")(_.toString),consecutive,stopped.nonEmpty,stopped.getOrElse(0),claim.attempt.progressed)
+        val stopped=own.stoppedRange
+        def values(consecutive: Int): List[Sql.Param] = List[Sql.Param](Jobs.transientCode,stage.fold("")(_.toString),consecutive,stopped.nonEmpty,stopped.getOrElse(0),progressed)
         val recorded="error=?,failure_stage=NULLIF(?,''),transient_failures=?,transient_range=CASE WHEN ? THEN ? WHEN ? THEN NULL ELSE transient_range END"
-        if(consecutive>=Jobs.transientBackoff.limit)
-          Sql.one(c,s"UPDATE ch_jobs SET state='Failed',attempts=attempts-1,lease_until=NULL,$recorded WHERE $validJob RETURNING transient_failures",(values++jobArgs(claim))*)(r => TransientOutcome.Exhausted(r.getInt(1)))
-            .getOrElse(TransientOutcome.Ended)
-        else {
-          val delay=Jobs.transientBackoff.delay(consecutive).toSeconds.toInt
-          Sql.one(c,s"""UPDATE ch_jobs SET state='Queued',attempts=attempts-1,$recorded,lease_until=clock_timestamp()+make_interval(secs=>?),completed_windows=0,total_windows=NULL
-            WHERE $validJob RETURNING transient_failures,lease_until""",(values++List[Sql.Param](delay)++jobArgs(claim))*)(r => TransientOutcome.Held(r.getInt(1),r.getTimestamp(2).toInstant))
-            .getOrElse(TransientOutcome.Ended)
+        FailureRecord.transient(claim.revision,head,previous,progressed) match {
+          // A job of an older revision is never queued again: it ends superseded.
+          case FailureRecord.Transient.Superseded => Jobs.supersede(c,s"UPDATE ch_jobs SET ${Jobs.superseding} WHERE $validJob RETURNING id",jobArgs(claim)*); TransientOutcome.Ended
+          case FailureRecord.Transient.Exhausted(consecutive) =>
+            Sql.one(c,s"UPDATE ch_jobs SET state='Failed',attempts=attempts-1,lease_until=NULL,$recorded WHERE $validJob RETURNING transient_failures",(values(consecutive)++jobArgs(claim))*)(r => TransientOutcome.Exhausted(r.getInt(1)))
+              .getOrElse(TransientOutcome.Ended)
+          case FailureRecord.Transient.Held(consecutive,delay) =>
+            Sql.one(c,s"""UPDATE ch_jobs SET state='Queued',attempts=attempts-1,$recorded,lease_until=clock_timestamp()+make_interval(secs=>?),completed_windows=0,total_windows=NULL
+            WHERE $validJob RETURNING transient_failures,lease_until""",(values(consecutive)++List[Sql.Param](delay.toSeconds.toInt)++jobArgs(claim))*)(r => TransientOutcome.Held(r.getInt(1),r.getTimestamp(2).toInstant))
+              .getOrElse(TransientOutcome.Ended)
         }
     }
   }
