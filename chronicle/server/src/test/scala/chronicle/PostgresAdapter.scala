@@ -67,7 +67,7 @@ extension (archive: PostgresArchive) {
 /** One emptied database for one case. `db` and `postgres` are for the cases that only PostgreSQL has. */
 final class PostgresStore(val config: Config,val catalog: IndexProfileCatalog,val db: Database) extends ContractStore {
   val postgres: PostgresArchive = new PostgresArchive(db,config)
-  def archive: SessionArchive & PassageReader & MessageSearchReader & ContextReader = postgres
+  def archive: SessionArchive & SessionReads = postgres
   /** The pool of the Lost faults, once a case asked for one: archives opened afterwards work on it. */
   private var lossy=Option.empty[(LossyConnections,Database)]
   def opened(): SessionArchive = new PostgresArchive(lossy.fold(db)(_._2),config)
@@ -109,9 +109,8 @@ final class PostgresStore(val config: Config,val catalog: IndexProfileCatalog,va
   def retire(generation: UUID): Unit = db.transaction { c => Sql.exec(c,"UPDATE ch_generations SET retired=true WHERE id=?",generation); () }
   def leftover(generation: UUID)(body: => Unit): Unit = Fixtures.leftover(db,generation)(body)
   def headSnapshot(reader: String,id: UUID): IngestRequest = PostgresAdapter.headSnapshot(postgres,reader,id)
-  def chunks(reader: String,id: UUID,view: ContentView): ChunksResult = postgres.pageChunks(reader,id,0,100,Some(view))
-  def chunks(reader: String,id: UUID,view: ContentView,offset: Int,limit: Int): ChunksResult = postgres.pageChunks(reader,id,offset,limit,Some(view))
   def raw(reader: String,id: UUID,revision: Int): RawResult = postgres.raw(reader,id,Some(revision))
+  def messagesWithin(reader: String,id: UUID,offset: Int,limit: Int,view: ContentView,pageBytes: Long): MessagesResult = postgres.messages(reader,id,offset,limit,Some(view),ReadBudget.unrestricted,pageBytes)
   def job(id: UUID): JobRecord = db.transaction { c =>
     Sql.one(c,"SELECT state,attempts,error,failure_stage,transient_failures,lease_until FROM ch_jobs WHERE id=?",id) { r =>
       JobRecord(JobState.parse(r.getString(1)).get,r.getInt(2),Option(r.getString(3)),Option(r.getString(4)).map(IndexingStage.valueOf),r.getInt(5),Option(r.getTimestamp(6)).map(_.toInstant))

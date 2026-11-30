@@ -119,9 +119,38 @@ during commit is an uncertain outcome, not proof of rollback or a retry invitati
 `StartFailure.classify(error, known)` reduces a start or run failure to a code, the simple class name of the chosen
 cause and a fixed message: breadth-first over causes and suppressed exceptions (distage wrappers; each queued once, at
 most `MaxCauses` = 64), the first `BindException` (`address-in-use`, else `bind`), `JdbcFailure` (`jdbc-<SQLSTATE>`),
-`RuntimeFailure`, connect failure or timeout, or a type of the service's `known` partial function; otherwise
-`internal`. No exception message is printed. `StartFailure.line(service, stage, failure, port)` is the services' one
+`RuntimeFailure`, `StorageFailure` (its class's code), connect failure or timeout, or a type of the service's `known`
+partial function; otherwise `internal`. No exception message is printed. `StartFailure.line(service, stage, failure, port)` is the services' one
 stderr line `<service> failure stage=… code=… error=… message="…"`, with ` port=…` only for a bind failure.
+
+## Failures of a store (`ponygirls.storage`)
+
+The vocabulary every storage port uses for a failure of the store itself, whatever keeps the store. It lives in this
+module because every module with a storage port (`model-http`, `service-auth`, `retrieval-postgres`) and every service
+already depends on it; the package names nothing of JDBC or PostgreSQL, and `retrieval-core`, which depends on nothing,
+names the codes in words.
+
+```scala
+import ponygirls.storage.*
+StorageFailure(failureClass: StorageFailureClass, origin: Option[Throwable])   // message: the class's code only
+StorageFailure.classOf(error): Option[StorageFailureClass]
+StorageFailure.code(error): Option[String]
+```
+
+| Class | Code | What the caller may assume |
+|---|---|---|
+| `OutcomeUnknown` | `outcome-unknown` | The store could not say whether the unit of work committed: the whole unit, or nothing, and a read made right after may still precede its effect. Repeat only what the store recognises as the same unit (a request id, a fence, a write that is the same when made twice) |
+| `ConflictWithWriter` | `conflict-with-writer` | Another writer committed first and the store does not decide this unit against what it left. Nothing of the unit exists; it may be run again from its first read |
+| `UnitTooLong` | `unit-too-long` | The unit lasted longer than the store lets a unit last. Nothing of it exists; run again as it is, it fails again |
+| `UnitTooLarge` | `unit-too-large` | The unit changes more than the store lets a unit change. Nothing of it exists; run again as it is, it fails again |
+
+A backend's adapter classifies its own failures; a caller decides on the class. What a port refuses by its own rules, and
+what a caller's own work throws inside a unit, are not storage failures: what a refusal leaves is the port's to state (a
+refused write may be recorded), and a unit whose work threw never commits. A failure of a
+store without a class is to be taken as an unknown outcome unless its port says more: the PostgreSQL adapters do not
+classify and keep failing with `JdbcFailure` and `RuntimeFailure`, whose codes and log lines are unchanged. Chronicle
+has a vocabulary of its own (`chronicle.StorageFailure`) with the same names for the type, its `failureClass` and
+`OutcomeUnknown`; it is not unified with this one yet.
 
 `DatabaseWait.await(config, bound, report)` holds a start until PostgreSQL accepts queries: a new connection through
 the engine's own login (same properties, password file read per attempt) runs `SELECT 1`. One monotonic deadline

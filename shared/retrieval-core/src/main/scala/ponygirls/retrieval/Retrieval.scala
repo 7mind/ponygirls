@@ -92,9 +92,23 @@ final case class ProjectionAttribute(key: AttributeKey,value: AttributeValue)
 sealed trait AttributeFilter
 object AttributeFilter { final case class Equal(key: AttributeKey,value: AttributeValue) extends AttributeFilter }
 /** Exact epoch seconds, including original binary64 expiry represented as a decimal;
-  * deliberately NOT a PostgreSQL timestamptz (which rounds to microseconds). */
+  * deliberately NOT a PostgreSQL timestamptz (which rounds to microseconds).
+  *
+  * Bounded, so that every store can keep a value and compare two of them exactly: at most
+  * [[EpochSeconds.MaxIntegerDigits]] digits before the decimal point and [[EpochSeconds.MaxFractionDigits]] after it,
+  * as the value is written (its precision and its scale: zeros at the end of the fraction count, and so do those of
+  * a zero written with an exponent). An index refuses a value outside as `invalid` wherever it takes one: the expiry
+  * of a projection, the `now` of a query. No clock comes near: an `Instant` has at most 17 digits before the point
+  * and 9 after it, and a binary64 number of seconds from 16384 (1970-01-01T04:33:04Z) up has at most 38 after it. */
 final case class EpochSeconds(value: BigDecimal)
 object EpochSeconds {
+  val MaxIntegerDigits = 38
+  val MaxFractionDigits = 38
+  /** Passes for a value within the bounds, else `invalid`. */
+  def check(seconds: EpochSeconds): Unit = {
+    val written=seconds.value.bigDecimal
+    RetrievalChecks(written.scale<=MaxFractionDigits && written.precision.toLong-written.scale.toLong<=MaxIntegerDigits,"invalid","epoch seconds outside their bounds")
+  }
   def fromDouble(value: Double): EpochSeconds = {
     RetrievalChecks(value.isFinite,"invalid","non-finite expiry")
     EpochSeconds(BigDecimal(new java.math.BigDecimal(value)))

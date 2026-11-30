@@ -22,6 +22,20 @@ class MemoryRetrievalTest extends munit.FunSuite {
     }
     List(one,two).foreach(index => assertEquals(index.unit(_.search(query("alpha"),None)).hits.map(_.id),if(index eq one) List("kept") else Nil))
   }
+  test("BA: a unit of work that only reads runs alone as any unit and leaves the rows as they were: inside another unit of the same rows it is refused") {
+    val rows=new MemoryRetrieval.Rows; val one=index("one",rows); val two=index("two",rows)
+    one.unit(_.put(source("kept","alpha")))
+    assertEquals(one.read(_.search(query("alpha"),None)).hits.map(_.id),List("kept"))
+    assertEquals(one.read(view => (view.visible(query("alpha"),"kept"),view.visible(query("alpha"),"absent"))),(true,false))
+    List(one,two).foreach { inner =>
+      val refused=intercept[IllegalStateException](one.unit { u => u.put(source("outer","alpha")); inner.read(_.search(query("alpha"),None)) })
+      assertEquals(refused.getMessage,"memory retrieval invariant: a unit of work inside another")
+      assertEquals(intercept[IllegalStateException](one.read(_ => inner.unit(_.put(source("inner","alpha"))))).getMessage,"memory retrieval invariant: a unit of work inside another")
+    }
+    // A unit that only reads and fails leaves nothing behind either.
+    intercept[IllegalStateException](one.read(_ => throw new IllegalStateException("controlled failure")))
+    List(one,two).foreach(index => assertEquals(index.read(_.search(query("alpha"),None)).hits.map(_.id),if(index eq one) List("kept") else Nil))
+  }
   test("BA: a chunk matches a text when every word of the text is one of its words, without case; its score counts those words") {
     val memory=index("words",new MemoryRetrieval.Rows)
     memory.unit(_.put(source("one","Alpha beta-gamma","alpha ALPHA delta")))

@@ -2,6 +2,7 @@ package ponygirls.retrieval
 
 import cats.effect.{IO,Outcome}
 import cats.syntax.all.*
+import ponygirls.storage.{StorageFailure,StorageFailureClass}
 import java.time.Instant
 import scala.concurrent.duration.*
 
@@ -10,14 +11,38 @@ enum IndexingEvent {
   /** `retryAt` None: not requeued by this worker (claim superseded/removed, or lease lost and reclaimable at its expiry). */
   case AttemptFailed(namespace: String,sourceId: String,attempt: Int,retryAt: Option[Instant],code: String)
   case ClaimFailed(namespace: String,code: String)
+  /** A unit of work of a claimed job that the store refused because another writer committed first (`code`) is made
+    * again: the attempt goes on, and the job is charged neither an attempt nor a back-off. */
+  case UnitRepeated(namespace: String,sourceId: String,attempt: Int,code: String)
   def line: String = this match {
     case AttemptFailed(namespace,sourceId,attempt,retryAt,code) => s"retrieval indexing attempt failed namespace=$namespace source=$sourceId attempt=$attempt next-retry=${retryAt.fold("not-requeued")(_.toString)} code=$code"
     case ClaimFailed(namespace,code) => s"retrieval indexing claim failed namespace=$namespace code=$code"
+    case UnitRepeated(namespace,sourceId,attempt,code) => s"retrieval indexing unit repeated namespace=$namespace source=$sourceId attempt=$attempt code=$code"
   }
 }
 /** Durable worker over any [[RetrievalStore]]. Provider IO is NEVER run in a unit of work. Reclaimed jobs
   * reuse committed accepted vectors. A response/commit crash can repeat a call.
   * `clock` decides retry back-off; every failure reaches `events`.
+  *
+  * Its units of work that only read (`accepted`, `requireCurrent`) are the store's `read`; `claim`, `renew`, `accept`,
+  * `publish` and `fail` are units of their own that write.
+  *
+  * '''A unit the store refuses because another writer committed first''' (`conflict-with-writer`,
+  * [[ponygirls.storage.StorageFailureClass]]) costs a claimed job nothing. Nothing of such a unit exists, so the worker
+  * makes it again at once, within the attempt: the acceptance with the vectors it holds (the batch is not sent to the
+  * embedding endpoint again), the publication, the renewal of the lease beside a step in progress, the return of the
+  * job. No attempt and no back-off is charged, and every repeat reaches `events` as `UnitRepeated`. The repeats are
+  * bounded by the claim: once it is no longer current (its lease has ended unrenewed, or the job was superseded) the
+  * unit fails `stale-claim` instead, and the attempt ends as a lost lease ends it. A refused claim gives the worker no
+  * job and costs the job nothing either: it asks again after `pollInterval`.
+  *
+  * '''Every other failure of the store''' is handled as every other failure of a step and named in the event by the
+  * store's code: a unit whose outcome is unknown is never made again in place. A failed claim gives the worker no job:
+  * it asks again after `pollInterval`. A failed step of a claimed job ends the attempt: the job is returned by `fail`
+  * with the back-off of its attempt and claimed again later, and the batches accepted before are not sent again. An
+  * unknown outcome is safe because every write of a job is fenced or the same when made twice: a claim that did commit
+  * runs out with its lease, a vector accepted again changes nothing, a publication is made once, and `fail` returns no
+  * time once the claim is no longer current. No number of attempts is final.
   */
 final class IndexingWorker(store: RetrievalStore,embedder: EmbeddingClient,batchSize: Int,leaseSeconds: Int,pollInterval: FiniteDuration,clock: IO[Instant],events: IndexingEvent => IO[Unit]) {
   RetrievalChecks(batchSize>=1 && batchSize<=1024 && leaseSeconds>=3 && leaseSeconds<=86400 && pollInterval>Duration.Zero,"config","invalid retrieval worker limits")
@@ -26,23 +51,33 @@ final class IndexingWorker(store: RetrievalStore,embedder: EmbeddingClient,batch
     case e: RetrievalError => e.code
     case other => store.failureCode(other).getOrElse("internal")
   }
+  /** A unit of work of the claimed job, made again for as long as the store refuses it because another writer
+    * committed first: nothing of a refused unit exists, so the attempt goes on. It ends with the unit's result or with
+    * its first other failure; a claim that is no longer current fails the unit `stale-claim`, so the repeats end with
+    * the lease at the latest. Each repeat reaches `events`. */
+  private def unrefused[A](claim: WorkClaim,unit: IO[A]): IO[A] = unit.recoverWith {
+    case refused if StorageFailure.classOf(refused).contains(StorageFailureClass.ConflictWithWriter) =>
+      events(IndexingEvent.UnitRepeated(store.namespace,claim.sourceId,claim.attempt,StorageFailureClass.ConflictWithWriter.code)) *>
+        IO.cede *> unrefused(claim,unit)
+  }
   private def process(claim: WorkClaim): IO[Unit] = {
+    def again[A](unit: IO[A]): IO[A] = unrefused(claim,unit)
     val batches=claim.chunks.zipWithIndex.grouped(batchSize).toList
     val work=batches.traverse_ { batch =>
       val first=batch.head._2
-      store.unit(_.accepted(claim,first,batch.size)).flatMap {
+      again(store.read(_.accepted(claim,first,batch.size))).flatMap {
         case Some(_) => IO.unit
         case None =>
           val text=batch.map(_._1.text)
-          val response=if(store.controlsIndexing) embedder.documents(text,IO.defer(store.unit(_.requireCurrent(claim))))
+          val response=if(store.controlsIndexing) embedder.documents(text,IO.defer(again(store.read(_.requireCurrent(claim)))))
             else embedder.documents(text)
           response.flatMap { vectors =>
             IO(RetrievalChecks(vectors.size==batch.size,"model-output","embedding count mismatch")) *>
-              store.unit(_.accept(claim,first,vectors))
+              again(store.unit(_.accept(claim,first,vectors)))
           }
       }
-    } *> store.unit(_.publish(claim)).void
-    val heartbeat=(IO.sleep((leaseSeconds/3).seconds) *> store.unit(_.renew(claim,leaseSeconds))).foreverM
+    } *> again(store.unit(_.publish(claim))).void
+    val heartbeat=(IO.sleep((leaseSeconds/3).seconds) *> again(store.unit(_.renew(claim,leaseSeconds)))).foreverM
     IO.race(work,heartbeat).void.guaranteeCase {
       case Outcome.Succeeded(_) => IO.unit
       case outcome =>
@@ -50,7 +85,7 @@ final class IndexingWorker(store: RetrievalStore,embedder: EmbeddingClient,batch
           case Outcome.Errored(error) => code(error)
           case _ => "cancelled"
         }
-        clock.flatMap(now => store.unit(_.fail(claim,now))).attempt.flatMap { requeued =>
+        clock.flatMap(now => again(store.unit(_.fail(claim,now)))).attempt.flatMap { requeued =>
           events(IndexingEvent.AttemptFailed(store.namespace,claim.sourceId,claim.attempt,requeued.toOption.flatten,failure))
         }
     }

@@ -91,12 +91,19 @@ final class Http(getAuth:()=>Auth,service:ItemService,hub:LiveHub,webRoot:Option
     case "unavailable"=>Status.ServiceUnavailable
     case _=>Status.BadRequest
   }
+  /** A failure of the store itself is `unavailable`, whatever its class ([[ponygirls.storage.StorageFailureClass]]) and
+    * whatever the backend names it: the answer does not say whether a write took effect. A client that wrote sends the
+    * same request again, under the same request id: it is answered with the recorded outcome if the write took effect
+    * (an unknown outcome) and is decided afresh if it did not (another writer committed first). A unit beyond a
+    * store's bounds (`unit-too-long`, `unit-too-large`) is answered the same although it fails again when it is sent
+    * again: no request of this service can reach those bounds, so no other answer was chosen for it. */
   private def failure(error:Throwable):Response[IO]={
     val (code,spans,current)=error match {
       case f:AccountFailure=>(if(f.code=="config")"unavailable"else f.code,List.empty[api.Span],None)
       case f:Fault if f.code=="config"=>("unavailable",List.empty[api.Span],None)
       case f:Fault=>(f.code,List.empty[api.Span],f.currentRevision.map(_.toInt))
       case _:ponygirls.retrieval.RetrievalError=>("unavailable",List.empty[api.Span],None)
+      case _:ponygirls.storage.StorageFailure=>("unavailable",List.empty[api.Span],None)
       case q:haystack.query.InvalidQuery=>("invalid-query",q.diagnostics.map(d=>api.Span(d.message,d.span.start,d.span.end)).toList,None)
       case _:haystack.query.InvalidCursor=>("invalid-cursor",List.empty[api.Span],None)
       case _=>("unavailable",List.empty[api.Span],None)

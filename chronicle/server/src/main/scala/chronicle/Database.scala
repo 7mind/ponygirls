@@ -223,9 +223,6 @@ object PostgresArchive {
   val searchRowsPerStatement = 500
   /** The permits of the process's search-row writers (PassageStorage.searchRowWriters), shared by its publications. */
   private[chronicle] val searchRowWriters = new java.util.concurrent.Semaphore(PassageStorage.searchRowWriters)
-  /** A message page holds the longest prefix of its messages whose stored values fit (at least one message): a page of
-    * 100 messages each bounded only by its request would otherwise hold gigabytes. */
-  val messagePageBytes: Long = 64L*1024*1024
   /** Messages fetched per round trip while a whole revision's messages are decoded one at a time (`RevisionContent.request`). */
   val claimedMessagesPerFetch = 64
   /** The advisory lock key of a job's publication (restart-robustness spec §4): every staging transaction holds it shared;
@@ -345,7 +342,7 @@ object Jobs {
 }
 /** The Worker's archive (restart-robustness spec §5): over the background view, apart from the requests' archive. */
 final case class WorkerArchive(archive: SessionArchive)
-final class PostgresArchive(private[chronicle] val db: Database, config: Config, layout: RevisionLayoutPolicy) extends SessionArchive with PassageReader with MessageSearchReader with ContextReader {
+final class PostgresArchive(private[chronicle] val db: Database, config: Config, layout: RevisionLayoutPolicy) extends SessionArchive with SessionReads {
   def this(db: Database,config: Config) = this(db,config,RevisionLayoutPolicy.production)
   private val contextReader=new PostgresContextReader(db,this)
   def readMessageContext(reader: String,id: UUID,view: ContentView,anchor: Span,beforeBytes: Int,afterBytes: Int,budget: ReadBudget): MessageContextResult =
@@ -449,16 +446,14 @@ final class PostgresArchive(private[chronicle] val db: Database, config: Config,
     }.getOrElse(throw DomainError("projection","content metadata projection missing"))
   }
   def session(reader: String,id: UUID): SessionInfo = reading(ReadMaterialization.unrestricted,indexed=true)(c => info(c,reader,id,None))
-  def readSession(reader: String,id: UUID,selector: Option[ContentView]): SessionResult = readSession(reader,id,selector,ReadBudget.unrestricted)
   def readSession(reader: String,id: UUID,selector: Option[ContentView],budget: ReadBudget): SessionResult = reading(budget,indexed=true) { (c,materialization) =>
     val view=selectView(c,reader,id,selector,materialization)
     val total=chunkCount(c,view)
     materialization.admit(ReadSources.sum(List(ReadSources.bytes(c,infoQuery(id,view)),chunkSourceBytes(c,view,0,100),chunkCountBytes(view,total))))
     SessionResult(infoForView(c,id,view),chunksForView(c,view,0,100,total).chunks)
   }
-  def messages(reader: String,id: UUID,offset: Int,limit: Int,selector: Option[ContentView]): MessagesResult = messages(reader,id,offset,limit,selector,ReadBudget.unrestricted)
   def messages(reader: String,id: UUID,offset: Int,limit: Int,selector: Option[ContentView],budget: ReadBudget): MessagesResult =
-    messages(reader,id,offset,limit,selector,budget,PostgresArchive.messagePageBytes)
+    messages(reader,id,offset,limit,selector,budget,SessionReads.messagePageBytes)
   private[chronicle] def messages(reader: String,id: UUID,offset: Int,limit: Int,selector: Option[ContentView],budget: ReadBudget,pageBytes: Long): MessagesResult = reading(budget,selector.forall(_.generationId.nonEmpty)) { (c,materialization) =>
     Check.contentPage(offset,limit)
     val (view,content)=selectContent(c,reader,id,selector,materialization)
@@ -1090,7 +1085,6 @@ final class PostgresArchive(private[chronicle] val db: Database, config: Config,
       val values=Sql.rows(c,query.sql,query.args*)(r => Wire.decode(Chunk.codecJson,Sql.json(r,"value")))
       ChunksResult(values,total,offset,view)
   }
-  def pageChunks(reader: String,id: UUID,offset: Int,limit: Int,selector: Option[ContentView]): ChunksResult = pageChunks(reader,id,offset,limit,selector,ReadBudget.unrestricted)
   def pageChunks(reader: String,id: UUID,offset: Int,limit: Int,selector: Option[ContentView],budget: ReadBudget): ChunksResult = reading(budget,selector.forall(_.generationId.nonEmpty)) { (c,materialization) =>
     Check.contentPage(offset,limit)
     val view=selectView(c,reader,id,selector,materialization)
@@ -1106,7 +1100,6 @@ final class PostgresArchive(private[chronicle] val db: Database, config: Config,
     Check.contentPage(offset,limit)
     PassageStorage.spans(c,selectView(c,reader,id,selector),passageId,offset,limit)
   }
-  def statuses(reader: String,offset: Int,limit: Int): StatusResult = statuses(reader,offset,limit,ReadBudget.unrestricted)
   def statuses(reader: String,offset: Int,limit: Int,budget: ReadBudget): StatusResult = reading(budget,indexed=true) { (c,materialization) =>
     Check.page(offset,limit)
     val from="FROM ch_jobs j JOIN ch_sources s ON s.id=j.session_id"

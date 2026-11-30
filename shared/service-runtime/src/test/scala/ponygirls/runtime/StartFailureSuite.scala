@@ -21,6 +21,14 @@ final class StartFailureSuite extends FunSuite {
     val failure = StartFailure.classify(new RuntimeException(JdbcFailure("database-unavailable", Some("57P03"))), none)
     assertEquals(StartFailure.line("svc", "bind", failure, Some(47328)), """svc failure stage=bind code=jdbc-57P03 error=JdbcFailure message="database-unavailable"""")
   }
+  test("a classified failure of a store names its class's code, never the backend's own failure") {
+    val secret = "synthetic-secret-4f1c http://store.invalid:8123/?password=synthetic"
+    ponygirls.storage.StorageFailureClass.values.foreach { failureClass =>
+      val failure = StartFailure.classify(new RuntimeException(ponygirls.storage.StorageFailure(failureClass, Some(new java.io.IOException(secret)))), none)
+      assertEquals(StartFailure.line("svc", "migrate", failure, Some(47328)),
+        s"""svc failure stage=migrate code=${failureClass.code} error=StorageFailure message="${failureClass.code}"""")
+    }
+  }
   test("an unknown failure prints its class only, never its message") {
     val secret = "synthetic-secret-4f1c jdbc:postgresql://db.invalid:5432/chronicle?password=synthetic"
     val line = StartFailure.line("svc", "migrate", StartFailure.classify(new IllegalStateException(secret, new java.sql.SQLException(secret)), none), None)
