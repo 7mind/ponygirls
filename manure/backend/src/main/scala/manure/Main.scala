@@ -5,16 +5,15 @@ import cats.effect.std.Semaphore
 import cats.syntax.all.*
 import com.comcast.ip4s.{Host,Port}
 import distage.*
-import manure.plugins.{ManurePlugin,RuntimeServices}
+import manure.plugins.{ManurePlugin,RuntimeServices,StorageWiring}
 import manure.storage.{ConfinedDirectory,RelativeName,RootLease,RootLocked}
 import ponygirls.auth.CredentialGate
-import ponygirls.runtime.{CatsIOInjector,DatabaseWait,JdbcDatabase,JdbcFailure,JdbcPoolSizing,Migration,StartFailure}
+import ponygirls.runtime.{CatsIOInjector,StartFailure}
 import ponygirls.runtime.StartFailure.{StageFailure,stage,staged,unstage}
 import ponygirls.retrieval.{EmbeddingClient,EmbeddingTelemetry}
 import org.http4s.ember.server.EmberServerBuilder
 import scala.concurrent.duration.*
 import java.nio.file.{Files,Path,NoSuchFileException}
-import scala.util.Using
 import io.circe.Json
 
 object Main extends IOApp:
@@ -25,14 +24,14 @@ object Main extends IOApp:
     case List("migrate",path) => stage("config",IO.blocking(Config.load(Path.of(path)))).flatMap(config => buildResources(config,false,config.rootAuthority.map(RootAuthorityProvider.kubernetes)).use(_ => IO.unit)).as(ExitCode.Success)
     case List("plan-root-identity",path,output,evidence) => stage("plan-root-identity",for
       config <- IO.blocking(Config.load(Path.of(path)))
-      plan <- RootIdentityMigration.prepare(config,RootAuthorityProvider.configured(config),evidence)
+      plan <- RootIdentityMigration.prepare(config,StorageWiring.migration(config),RootAuthorityProvider.configured(config),evidence)
       _ <- IO.blocking(RootMigrationPlan.writeNew(plan,Path.of(output)))
       _ <- IO.println(Json.obj("status" -> Json.fromString("planned-not-applied"),"planSha256" -> Json.fromString(plan.sha256)).noSpaces)
     yield ExitCode.Success)
     case List("migrate-root-identity",path,input,expected) => stage("migrate-root-identity",for
       config <- IO.blocking(Config.load(Path.of(path)))
       plan <- IO.blocking(RootMigrationPlan.read(Path.of(input)))
-      result <- RootIdentityMigration.applyPlan(config,RootAuthorityProvider.configured(config),plan,expected,RootMigrationCheckpoints.quiet)
+      result <- RootIdentityMigration.applyPlan(config,StorageWiring.migration(config),RootAuthorityProvider.configured(config),plan,expected,RootMigrationCheckpoints.quiet)
       _ <- IO.println(Json.obj("status" -> Json.fromString(if result.replayed then "replayed" else "applied"),"planSha256" -> Json.fromString(result.planSha256),"contextRefreshed" -> Json.fromBoolean(result.contextRefreshed)).noSpaces)
     yield ExitCode.Success)
     case List("--config",path) => runServer(path).as(ExitCode.Success)
@@ -54,9 +53,9 @@ object Main extends IOApp:
     case _: IllegalArgumentException => ("configuration","invalid configuration")
   private def safeFailure(error: Throwable): IO[ExitCode] =
     val (label,port,cause) = error match
-      // The other unstaged database work is buildResources' initialization transaction after `schema`; its domain
-      // refusals stay raw for Main.resources callers, its JDBC failures are the database's.
-      case jdbc: JdbcFailure => ("database",None,jdbc)
+      // The other unstaged database work is start-up's initialization unit of work after `schema`; its domain
+      // refusals stay raw for Main.resources callers, its own failures are the database's.
+      case own if StorageWiring.failure(own) => ("database",None,own)
       case other => unstage(other)
     val classified = StartFailure.classify(cause,category)
     val failure = if classified.code == StartFailure.Internal && cause.getClass.getName.startsWith("izumi.") then classified.copy(code = "wiring") else classified
@@ -69,10 +68,6 @@ object Main extends IOApp:
     * refusals stay raw (Main.resources callers match them). */
   private val firstUse: PartialFunction[Throwable,Throwable] =
     case error if !error.isInstanceOf[DomainError] && !error.isInstanceOf[StageFailure] => StageFailure("database",None,error)
-  private def schema: String =
-    val input = getClass.getResourceAsStream("/001_metadata.sql")
-    Require(input != null, "unavailable")
-    Using.resource(scala.io.Source.fromInputStream(input,"UTF-8"))(_.mkString)
   private def embedding(config: Config): Resource[IO,Option[EmbeddingClient]] = config.embedding match
     case None => Resource.pure(None)
     case Some(settings) => EmbeddingClient.resource(settings.endpoint,settings.maxConcurrent,settings.maxQueued,EmbeddingTelemetry.noop).map(Some(_))
@@ -82,36 +77,44 @@ object Main extends IOApp:
     */
   def resources(config: Config): Resource[IO,RuntimeServices] = buildResources(config,true,config.rootAuthority.map(RootAuthorityProvider.kubernetes))
   private[manure] def resourcesWithAuthority(config: Config,provider: RootAuthorityProvider): Resource[IO,RuntimeServices] = buildResources(config,true,Some(provider))
-  private def buildResources(config: Config,recover: Boolean,provider: Option[RootAuthorityProvider]): Resource[IO,RuntimeServices] = for
+  private[manure] def buildResources(config: Config,recover: Boolean,provider: Option[RootAuthorityProvider]): Resource[IO,RuntimeServices] = for
     files <- RootDirectories.resource(config,recover)
     directory=files.payload
     lease=files.lease
-    control=files.control
-    _ <- Resource.eval(stage("database-wait",IO.interruptibleMany(DatabaseWait.await(config.database,config.databaseStartWait,line => System.err.println("manure " + line)))))
+    _ <- Resource.eval(stage("database-wait",StorageWiring.await(config)))
     // The process's one pool (restart-robustness spec §5); `migrate` opens the compatible pool on use (one connection).
-    database <- JdbcDatabase.service(config.database,if recover then config.databasePool else JdbcPoolSizing.compatible(config.database.limits)).adaptError(staged("database"))
+    storage <- StorageWiring.pool(config,recover).adaptError(staged("database"))
     models <- if recover then embedding(config) else Resource.pure[IO,Option[EmbeddingClient]](None)
     gate <- Resource.eval(Semaphore[IO](1L))
     credentials <- CredentialGate.resource
     graph <- Resource.make(IO.pure(CatsIOInjector().produceGet[RuntimeServices](new ModuleDef {
       include(ManurePlugin)
+      include(storage)
       make[Config].fromValue(config)
       make[ConfinedDirectory].fromValue(directory)
       make[RootLease].fromValue(lease)
-      make[JdbcDatabase].fromValue(database)
       make[Option[EmbeddingClient]].fromValue(models)
       make[Semaphore[IO]].fromValue(gate)
       make[CredentialGate].fromValue(credentials)
     })))(_ => IO.unit)
     // distage Lifecycle remains scoped inside the outer resource ownership graph.
     services <- Resource.make(stage("wiring",graph.acquire))(graph.release).evalMap(inner => stage("wiring",graph.extract(inner).fold(identity,IO.pure)))
-    observation <- Resource.eval(services.database.transaction { c =>
-      // Read-only observation: no root-owner adoption or artifact mutation may
-      // precede complete imported payload verification.
-      RootOwnership.read(c)
-    }.adaptError(firstUse))
-    ownership <- Resource.eval(RootOwnership.verify(config,files,observation,provider))
-    _ <- Resource.eval(IO.blocking {
+    _ <- Resource.eval(startup(config,recover,provider,files,services.binding,services.accounts,services.artifacts,services.searchStore))
+  yield services
+  /** Start-up over the stores of a wired service, from its first use of the store to the last step before it serves,
+    * in the order `buildResources` documents: the read-only observation, the verification of the payload root
+    * against it, the schema, the binding, recovery. Every start goes through it, whichever store the wiring picked.
+    */
+  private[manure] def startup(config: Config,recover: Boolean,provider: Option[RootAuthorityProvider],files: RootDirectories,
+    store: RootBindingStore,accounts: Accounts,artifacts: Artifacts,search: SearchStore): IO[Unit] = for
+    // Read-only observation: no root-owner adoption or artifact mutation may
+    // precede complete imported payload verification.
+    observation <- store.observe().adaptError(firstUse)
+    directory=files.payload
+    lease=files.lease
+    control=files.control
+    ownership <- RootOwnership.verify(config,files,observation,provider)
+    _ <- IO.blocking {
       ownership.revalidate(directory)
       observation.destination match
         case Some(record) if recover || record.source.nonEmpty =>
@@ -131,28 +134,25 @@ object Main extends IOApp:
             }
             Require(!unexpected,"migration-required")
           case _ => ()
-    })
-    _ <- Resource.eval(stage("schema",IO.blocking(lease.validate()) *> database.migrate("manure",List(Migration(1,"metadata-byte-exact",schema),Migration(2,"physical-root-binding","CREATE TABLE IF NOT EXISTS manure.root_owner(singleton boolean PRIMARY KEY CHECK(singleton),identity bytea NOT NULL)"),CatalogueProjection.migration,ExternalPasswords.migration,ArtifactMetadataProjection.migration))))
-    _ <- Resource.eval(services.database.transaction { c =>
+    }
+    _ <- stage("schema",IO.blocking(lease.validate()) *> store.migrate())
+    _ <- store.initialize { unit =>
       if recover then
-        // File/hash validation above ran without an open DB transaction. Both
+        // File/hash validation above ran without an open unit of work. Both
         // physical claims remain held; check root identities again before the
         // FIRST insert. migrate is schema-only and NEVER adopts a payload root.
         ownership.revalidate(directory)
         control.foreach(_.physicalIdentity)
         ownership.binding.foreach { binding =>
           val bytes=binding.bytes
-          if observation.binding.isEmpty then Jdbc.exec(c,"INSERT INTO manure.root_owner(singleton,identity) VALUES(true,?) ON CONFLICT DO NOTHING",bytes)
-          Require(Jdbc.rows(c,"SELECT identity FROM manure.root_owner WHERE singleton")(_.getBytes(1)).headOption.exists(java.util.Arrays.equals(_,bytes)), "migration-required")
+          if observation.binding.isEmpty then unit.adopt(binding)
+          Require(unit.stored.exists(java.util.Arrays.equals(_,bytes)), "migration-required")
         }
-      services.postgres.initialize(c)
-      ponygirls.auth.AccountSql.initialize(c)
-      ponygirls.auth.ImperativeAccountSql.initialize(c)
-    })
-    _ <- Resource.eval(stage("auth",if recover then services.accounts.initialize() else IO.unit))
-    _ <- Resource.eval(stage("reconcile",if recover then services.artifacts.initialize() else IO.unit))
-    _ <- Resource.eval(stage("projection",if recover then services.searchStore.reproject() else IO.unit))
-  yield services
+    }
+    _ <- stage("auth",if recover then accounts.initialize() else IO.unit)
+    _ <- stage("reconcile",if recover then artifacts.initialize() else IO.unit)
+    _ <- stage("projection",if recover then search.reproject() else IO.unit)
+  yield ()
   /** A configured asset directory that does not exist would answer every request that needs it with a JSON not-found, so `serve`
     * refuses to start. `check-config` stays free of filesystem access and does not look. */
   private def requireAssetDirectories(config: Config): IO[Unit] = IO.blocking {

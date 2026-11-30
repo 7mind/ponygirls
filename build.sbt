@@ -163,7 +163,7 @@ lazy val manureIsolatedSuites = manureSerialSuites ++ Seq(
   IsolatedSuite("manure.HttpPostgresSuite", "43 cases, one PostgreSQL fixture each; 21 s"),
   IsolatedSuite("manure.RootAuthoritySuite", "TLS loopback authority fixture per case; 13 s"),
   IsolatedSuite("manure.PostgresCatalogueSuite", "33 cases, one PostgreSQL fixture each; 16 s"),
-  IsolatedSuite("manure.RootMigrationSuite", "PostgreSQL and payload-root migration cases; 15 s")
+  IsolatedSuite("manure.RootMigrationPostgresSuite", "PostgreSQL and payload-root migration cases; 18 s")
 )
 lazy val manureServer = project.in(file("manure/backend")).dependsOn(manureContracts, manureStorage, serviceRuntime, serviceAuth % "compile->compile;test->test", modelHttp, retrievalCore, retrievalPostgres).settings(serviceSettings ++ baboonAssemblySettings ++ manureTestChildSettings).settings(
   name := "manure-server",
