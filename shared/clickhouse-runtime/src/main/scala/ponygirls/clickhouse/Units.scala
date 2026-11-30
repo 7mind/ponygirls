@@ -331,7 +331,7 @@ private[clickhouse] final class Writer(client: ClickHouseClient, statements: Sta
       if (changes.isEmpty) delivery.succeed(result)
       else if (changes.size + 1 > limits.rows || changes.iterator.map(Rows.measure).sum + Rows.RowOverheadBytes > limits.bytes)
         delivery.fail(ClickHouseFailure(ClickHouseFailure.Kind.UnitTooLarge))
-      else if (pace.nanos() - at.openedAt > limits.duration.toNanos) delivery.fail(ClickHouseFailure(ClickHouseFailure.Kind.UnitTooLong))
+      else if (pace.nanos() - at.openedAt >= limits.duration.toNanos) delivery.fail(ClickHouseFailure(ClickHouseFailure.Kind.UnitTooLong))
       else new Commit(at, changes, view.lease, result, delivery).run()
     } catch { case NonFatal(error) => delivery.fail(error) }
   }
