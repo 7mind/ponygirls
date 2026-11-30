@@ -237,6 +237,19 @@ abstract class PublicationContract(adapter: StoreAdapter) extends munit.FunSuite
     assertEquals(content(store,"a",receipt.sessionId,view(store,receipt.sessionId)).chunks.size,1100)
   }}
 
+  test("a staged step is progress: an attempt that writes a part of the pieces starts the count of consecutive failures again; one that resumes and writes none adds to it") { adapter.store(Fixtures.config()) { store =>
+    val archive=store.archive; val config=store.config; val model=new Scripted
+    val values=dense(640); val receipt=archive.ingest("a",request(values)); val id=receipt.jobId
+    // The first attempt wrote the first part of the pieces and failed in the second.
+    refusing(store,StoreOperation.StagePieces(600)); assert(once(archive,config,model)); held(store,id,1)
+    // The second resumed in that part and failed in it again: nothing written.
+    refusing(store,StoreOperation.StagePieces(600)); due(store,id); assert(once(archive,config,model)); held(store,id,2)
+    // The third wrote it and stopped in the search entries.
+    refusing(store,StoreOperation.SearchEntries(0)); due(store,id); assert(once(archive,config,model)); held(store,id,1)
+    due(store,id); assert(once(archive,config,model))
+    assertEquals((store.job(id).state,archive.session("a",receipt.sessionId).indexedRevision,model.calls.get),(JobState.Complete,Some(1),windows(values)))
+  }}
+
   for(horizon <- List(ProblemRows.metadataHorizonWindows,2))
   test(s"an incremental generation reads as a full one (metadata horizon $horizon): each append's publication asks the models for the windows from its parent's cut on only and reads, through every page of passages, spans and chunks, as a root of the same revision does, from a root and from an incremental parent, where the open passage's metadata changes and after it closed; a root republication of the last revision from the accepted work reads the same; every earlier view reads as when it was published") { adapter.store(Fixtures.config().copy(indexing=Fixtures.config().indexing.copy(metadataHorizonWindows=horizon))) { store =>
     val config=store.config; val archive=store.archive; val model=new Scripted
