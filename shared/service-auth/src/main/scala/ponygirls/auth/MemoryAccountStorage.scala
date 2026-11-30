@@ -63,7 +63,9 @@ final class MemoryAccountStorage(clock: Clock, history: IdentityHistory => Ident
     def activated(user: AccountUser): Unit = record.changed(user.id)
     def updated(user: AccountUser): Unit = record.changed(user.id)
     override def adminChanged(userId: String): Unit = record.changed(userId)
-    def retained(username: String): Boolean = rows.allUsers.exists(row => row.id == username || row.id.toLowerCase(java.util.Locale.ROOT) == username)
+    /** A fingerprint row, live or tombstoned, whose id is the name or, lower-cased in ASCII only, equals it: the
+      * comparison `SharedAccountSessions.retained` makes in SQL. */
+    def retained(username: String): Boolean = rows.allUsers.exists(row => row.id == username || ImperativePolicy.fold(row.id) == username)
   }
   private def core(settings: Option[ImperativeSettings], declared: DeclaredDirectory, directory: () => Vector[AccountUser],
       hasher: PasswordHasher, clock: Clock, record: LifecycleRecord): ImperativeAccounts = {
