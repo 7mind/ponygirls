@@ -18,7 +18,10 @@ object IndexingPreference {
   val inherited: IndexingPreference = IndexingPreference(IndexingChoice.Inherit, IndexingChoice.Inherit, 0)
 }
 
-/** Connection-scoped: lock the preference before any read that will authorize a change based on it. */
+/** The indexing preferences of one service's accounts in the caller's transaction, one per exact account id; an id that
+  * UTF-8 cannot encode is `invalid`. `lock(owner)` keeps every other transaction from changing the owner's preference
+  * until this one ends: lock before a read that will authorize a change based on it. A change advances `epoch` exactly
+  * when it turns the account's effective indexing on or off under the store's policy, and `epoch` never falls. */
 trait IndexingPreferences {
   def lock(owner: String): Unit
   def get(owner: String): IndexingPreference

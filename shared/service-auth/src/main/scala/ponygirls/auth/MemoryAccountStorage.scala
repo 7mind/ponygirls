@@ -3,43 +3,34 @@ package ponygirls.auth
 import cats.effect.IO
 import java.time.Clock
 
-/** Handwritten in-memory `AccountStorage`: the shared `Accounts` and imperative core over in-memory rows, and
-  * in-memory indexing preferences, on the given clock. One transaction at a time; a transaction that throws leaves
-  * every row as it was. `history` adds the service's own retained identities to the fingerprint rows, as
-  * `SharedAccountStorage`'s does; what it reads must not wait for a transaction of this storage. */
+/** The hand-written in-memory [[AccountStorage]]: what [[SharedAccountStorage]] is over the shared tables, with owner
+  * keys equal to user ids. The account logic is the module's own (`Accounts`, the imperative core), over in-memory
+  * rows ([[MemoryAccounts]], [[MemoryImperativeUsers]]) and [[MemoryIndexingPreferences]], on the given clock; the
+  * rows refuse what the tables refuse. One transaction at a time; a transaction that throws leaves every row as it
+  * was. Tests and local experiments only: nothing survives the process, and production wiring never names it.
+  *
+  * `history` adds the service's own retained identities to the fingerprint rows, as `SharedAccountStorage`'s does; what
+  * it reads must not wait for a transaction of this storage.
+  *
+  * Where it cannot equal PostgreSQL:
+  *  - Concurrency. Transactions run one at a time, so none waits for a lock that another holds: what PostgreSQL
+  *    decides after such a wait (a sign-in behind a removal, a reconciliation behind another one), its order of lock
+  *    acquisition and the absence of deadlocks are stated on PostgreSQL only (`AccountRaceSuite`). A transaction
+  *    started inside another one of this storage is refused, where a service's database would give it a second
+  *    connection.
+  *  - Commit. Nothing follows the commit of a transaction, so `afterCommit` is never true: the failure "committed, but
+  *    the connection was not released" cannot occur. There is no schema to initialize and no schema version.
+  *  - Password-hash cost is the same, not lower: a declared sign-in is verified by the account logic with PBKDF2 at its
+  *    full cost, whatever the store, and imperative accounts use the hasher their caller passes.
+  *  - Installation. `SharedAccountStorage.checked` has no counterpart: a service's own rule on its declared ids runs in
+  *    one transaction of this storage with `AccountStore.installDeclared` (`DeclaredInstallation.Own`).
+  *  - Order, text and time, as the rows' own Scaladoc lists them: ids compared by code unit, strings and instants kept
+  *    as given. */
 final class MemoryAccountStorage(clock: Clock, history: IdentityHistory => IdentityHistory) extends AccountStorage {
   def this(clock: Clock) = this(clock, fingerprints => fingerprints)
-  private final class Rows extends AccountRepository {
-    var users = Map.empty[String, StoredUser]
-    var sessionRows = Map.empty[String, StoredSession]
-    var tokenRows = Map.empty[String, StoredToken]
-    def lockDirectory(): Unit = ()
-    def lockOwner(owner: String): Unit = ()
-    def allUsers: Vector[StoredUser] = users.values.toVector
-    def user(owner: String): Option[StoredUser] = users.get(owner)
-    def putUser(row: StoredUser): Unit = users = users.updated(row.id, row)
-    def sessions: Vector[StoredSession] = sessionRows.values.toVector
-    def ownerSessions(owner: String): Vector[StoredSession] = sessionRows.values.filter(_.owner == owner).toVector
-    def session(digest: String): Option[StoredSession] = sessionRows.get(digest)
-    def insertSession(row: StoredSession): Unit = {
-      if (sessionRows.contains(row.digest) || sessionRows.values.exists(_.id == row.id)) throw new IllegalStateException("duplicate session")
-      sessionRows = sessionRows.updated(row.digest, row)
-    }
-    def deleteSession(digest: String): Unit = sessionRows = sessionRows.removed(digest)
-    def allTokens: Vector[StoredToken] = tokenRows.values.toVector
-    def tokenByDigest(digest: String): Option[StoredToken] = tokenRows.values.find(_.digest == digest)
-    def token(id: String): Option[StoredToken] = tokenRows.get(id)
-    def tokens(owner: String): Vector[StoredToken] = tokenRows.values.filter(_.owner == owner).toVector.sortBy(t => (t.revoked, t.createdAt, t.id))
-    def insertToken(row: StoredToken): Unit = {
-      if (tokenRows.contains(row.id) || tokenRows.values.exists(_.digest == row.digest)) throw new IllegalStateException("duplicate token")
-      tokenRows = tokenRows.updated(row.id, row)
-    }
-    def revokeToken(id: String): Unit = tokenRows = tokenRows.updated(id, tokenRows(id).copy(revoked = true))
-    def deleteToken(id: String): Unit = tokenRows = tokenRows.removed(id)
-  }
-  private val rows = new Rows
+  private val rows = new MemoryAccounts
   private val imperativeUsers = new MemoryImperativeUsers
-  private var preferences = Map.empty[(IndexingService, String), IndexingPreference]
+  private val preferences = new MemoryIndexingPreferences
   private var open = false
   private val accounts = new Accounts(rows, clock)
 
@@ -47,17 +38,12 @@ final class MemoryAccountStorage(clock: Clock, history: IdentityHistory => Ident
   def afterCommit(failure: Throwable): Boolean = false
   /** The account's indexing preference as the last transaction that ended left it, for an in-memory index of the
     * service: it waits for a transaction that is running and is not called inside one. */
-  def preference(service: IndexingService, owner: String): IndexingPreference = synchronized(preferences.getOrElse(service -> owner, IndexingPreference.inherited))
+  def preference(service: IndexingService, owner: String): IndexingPreference = synchronized(preferences.preference(service, owner))
   def transaction[A](work: AccountStore => A): IO[A] = IO.blocking(synchronized {
     if (open) throw new IllegalStateException("nested transaction")
     open = true
-    val (users, sessions, tokens, saved) = (rows.users, rows.sessionRows, rows.tokenRows, preferences)
-    try imperativeUsers.transaction(work(store))
-    catch {
-      case failure: Throwable =>
-        rows.users = users; rows.sessionRows = sessions; rows.tokenRows = tokens; preferences = saved
-        throw failure
-    } finally open = false
+    try rows.transaction(imperativeUsers.transaction(preferences.transaction(work(store))))
+    finally open = false
   })
 
   /** `AccountSessions` and `IdentityHistory` over the in-memory rows, with owner keys equal to user ids, recording what
@@ -77,7 +63,9 @@ final class MemoryAccountStorage(clock: Clock, history: IdentityHistory => Ident
     def activated(user: AccountUser): Unit = record.changed(user.id)
     def updated(user: AccountUser): Unit = record.changed(user.id)
     override def adminChanged(userId: String): Unit = record.changed(userId)
-    def retained(username: String): Boolean = rows.users.keys.exists(id => id == username || id.toLowerCase(java.util.Locale.ROOT) == username)
+    /** A fingerprint row, live or tombstoned, whose id is the name or, lower-cased in ASCII only, equals it: the
+      * comparison `SharedAccountSessions.retained` makes in SQL. */
+    def retained(username: String): Boolean = rows.allUsers.exists(row => row.id == username || ImperativePolicy.fold(row.id) == username)
   }
   private def core(settings: Option[ImperativeSettings], declared: DeclaredDirectory, directory: () => Vector[AccountUser],
       hasher: PasswordHasher, clock: Clock, record: LifecycleRecord): ImperativeAccounts = {
@@ -103,20 +91,6 @@ final class MemoryAccountStorage(clock: Clock, history: IdentityHistory => Ident
     def revoke(users: Vector[AccountUser], session: AccountCredential, id: String): Unit = accounts.revoke(users, session, id)
     def imperative(settings: Option[ImperativeSettings], declared: DeclaredDirectory, directory: () => Vector[AccountUser],
         hasher: PasswordHasher, clock: Clock, record: LifecycleRecord): ImperativeAccounts = core(settings, declared, directory, hasher, clock, record)
-    def indexing(service: IndexingService, policy: IndexingPolicy): IndexingPreferences = new IndexingPreferences {
-      def lock(owner: String): Unit = ()
-      def get(owner: String): IndexingPreference = preferences.getOrElse(service -> owner, IndexingPreference.inherited)
-      private def save(owner: String, wanted: IndexingPreference): IndexingPreference = {
-        val before = get(owner)
-        if (before == wanted) before
-        else {
-          val next = wanted.copy(epoch = if (before.enabled(policy) == wanted.enabled(policy)) before.epoch else before.epoch + 1)
-          preferences = preferences.updated(service -> owner, next)
-          next
-        }
-      }
-      def setChoice(owner: String, choice: IndexingChoice): IndexingPreference = save(owner, get(owner).copy(choice = choice))
-      def setOverride(owner: String, overrideChoice: IndexingChoice): IndexingPreference = save(owner, get(owner).copy(overrideChoice = overrideChoice))
-    }
+    def indexing(service: IndexingService, policy: IndexingPolicy): IndexingPreferences = preferences.store(service, policy)
   }
 }
