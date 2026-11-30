@@ -576,8 +576,9 @@ export function installAccountUI(environment) {
       if (state.step === 'credentials') showLoginStatus(parts, 'Signing in…'); else { entry.totp.status.textContent = 'Verifying…'; entry.totp.status.hidden = false; }
       return;
     }
-    setBusy(form, false); showLoginStatus(parts, '');
+    // A success keeps the card busy: nothing in it can be typed or submitted while the page reloads.
     if (state.phase === 'done') { window.location.reload(); return; }
+    setBusy(form, false); showLoginStatus(parts, '');
     if (credentialsPhase) {
       const error = state.phase === 'pending-approval' ? { code: 'pending-approval', retryAfter: null } : state.error;
       parts.error.replaceChildren(); parts.error.hidden = error === null;
@@ -662,9 +663,11 @@ export function installAccountUI(environment) {
       const passwordField = h('div', { class: 'field' }, passwordRow, password);
       const codeId = nextId('login-code');
       const code = field({ label: ['Authenticator code ', h('span', { class: 'muted xs' }, 'optional')], input: codeInput({ name: 'totp' }), hint: LOGIN_CODE_HINT, id: codeId });
-      // This field's hint is its description (the page's other hints are not); the error joins it while shown.
+      // This field's hint is its description (the page's other hints are not); the error joins it while shown and is
+      // announced as an alert.
       code.node.querySelector('.hint').id = `${codeId}-hint`;
       code.input.setAttribute('aria-describedby', `${codeId}-hint ${codeId}-error`);
+      code.node.querySelector('.field-error').setAttribute('role', 'alert');
       const foot = h('p', { class: 'auth-foot', hidden: true });
       const form = h('form', { class: 'auth-card', 'data-account-login': true, method: 'post', action: `${ACCOUNT_API_PATH}/login`, novalidate: true, 'data-view': 'login' },
         h('div', {}, h('h1', { class: 'auth-title' }, name === null ? 'Sign in' : `Sign in to ${name}`), h('p', { class: 'auth-sub' }, 'Use your account for this service.')),

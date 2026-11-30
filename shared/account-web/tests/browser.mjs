@@ -139,6 +139,12 @@ try {
     assert.deepEqual(await noticeText(card.locator('[data-account-login-error]')), [null, LOGIN_REJECTED_WITH_CODE]);
     assert.deepEqual([await code.inputValue() === '', await password.inputValue() === '', await code.getAttribute('aria-invalid')], [true, true, null], 'code and password are empty after a request was sent');
     assert.equal(await accessibleDescription(page, 'form[data-account-login] input[name="totp"]'), LOGIN_CODE_HINT, 'the error is gone from the description');
+    const codeError = page.locator(`[id="${await code.getAttribute('id')}-error"]`);
+    assert.deepEqual([await codeError.getAttribute('role'), await codeError.isHidden()], ['alert', true], 'the field\'s error is an alert, hidden while empty');
+    await code.fill('123');
+    await code.press('Enter');
+    assert.equal(await codeError.textContent(), LOGIN_CODE_FORMAT, 'Enter in the code field with a short value announces the error');
+    assert.equal(callsTo(calls, '/login').length, 3, 'and sends nothing');
     await submitCard(page, FAKE_PASSWORD, WRONG_SIX_DIGITS);
     assert.deepEqual(await noticeText(card.locator('[data-account-login-error]')), [null, LOGIN_REJECTED_WITH_CODE], 'the right password with another six-digit code is refused');
     await card.getByLabel('Username', { exact: true }).fill('bob');
@@ -157,7 +163,7 @@ try {
       { login: FAKE_LOCKED_LOGIN, password: FAKE_PASSWORD, totp: FAKE_LOCKED_CODE }]), [], 'the requests carried exactly the trimmed code, or none');
   });
 
-  await run('login: a field that appears while a sign-in is in flight is disabled until it settles; a successful sign-in leaves no code in the document', async ({ page, calls, open }) => {
+  await run('login: a field that appears while a sign-in is in flight is disabled until it settles; after a successful sign-in the card stays disabled and empty until the reload', async ({ page, calls, open }) => {
     await open('login-locked-policy-held');
     const card = loginCard(page), code = card.locator('input[name="totp"]'), fake = action => page.evaluate(action);
     const pending = count => page.waitForFunction(expected => window.__accountFake.state.pending.length === expected, count);
@@ -184,9 +190,29 @@ try {
     await button(page, 'Sign in').click();
     await pending(1);
     assert.deepEqual([await code.inputValue() === '', await code.isDisabled()], [true, true], 'no code in the document while the successful sign-in is in flight');
-    const reloaded = page.waitForEvent('load');
+    // The reload is held at its document request; the next document is a signed-in scenario, as after a real sign-in. The
+    // card's state is taken when the page starts to unload (Playwright's own evaluation would wait for the navigation).
+    let takeSnapshot = null, reloadRequested = null, releaseReload = null;
+    const snapshot = new Promise(resolve => { takeSnapshot = resolve; }), requested = new Promise(resolve => { reloadRequested = resolve; });
+    const released = new Promise(resolve => { releaseReload = resolve; });
+    await page.exposeFunction('__cardAtUnload', value => takeSnapshot(value));
+    await page.evaluate(() => {
+      window.history.replaceState(null, '', '/?scenario=settings-profile&steps=0');
+      window.addEventListener('beforeunload', () => {
+        const form = document.querySelector('form[data-account-login]');
+        window.__cardAtUnload({ enabled: [...form.elements].filter(control => !control.disabled).map(control => control.name || control.textContent),
+          password: form.elements.namedItem('password').value === '', code: form.elements.namedItem('totp').value === '' });
+      });
+    });
+    await page.route(url => url.pathname === '/', async route => { reloadRequested(); await released; await route.continue(); });
+    const documentRequest = page.waitForRequest(request => request.isNavigationRequest());
     await fake(() => window.__accountFake.state.release());
-    await reloaded;
+    await documentRequest;
+    await requested;
+    // A deadline for a failure only: without the unload the snapshot never comes.
+    assert.deepEqual(await Promise.race([snapshot, new Promise(resolve => { setTimeout(() => resolve('no unload'), STEP_TIMEOUT_MS); })]), { enabled: [], password: true, code: true }, 'after the successful answer the card stays disabled and empty while the page reloads');
+    releaseReload();
+    await page.locator('button.user-button').waitFor();
     assert.deepEqual(bodyMismatches(callsTo(calls, '/login'), [{ login: FAKE_LOCKED_LOGIN, password: FAKE_PASSWORD }, { login: FAKE_LOCKED_LOGIN, password: FAKE_PASSWORD },
       { login: FAKE_LOCKED_LOGIN, password: FAKE_PASSWORD, totp: FAKE_LOCKED_CODE }]), []);
   });
@@ -219,6 +245,26 @@ try {
     await submitCard(page, 'not the password', null);
     assert.deepEqual(await noticeText(card.locator('[data-account-login-error]')), [null, LOGIN_REJECTED]);
     assert.equal(await code.isVisible(), true, 'after a further refusal');
+  });
+
+  await run('login: after a refusal with a code, the second step and "Use a different account", a refusal without a code shows the two-part sentence', async ({ page, open }) => {
+    await open('login-default');
+    const card = loginCard(page), alert = card.locator('[data-account-login-error]'), mode = value => page.evaluate(login => { window.__accountFake.state.login = login; }, value);
+    await card.getByRole('link', { name: 'Forgot password?', exact: true }).waitFor();
+    await card.getByLabel('Username', { exact: true }).fill('alice');
+    await mode('rejected');
+    await submitCard(page, FAKE_PASSWORD, null);
+    await card.locator('input[name="totp"]').waitFor();
+    await submitCard(page, 'not the password', '123456');
+    assert.deepEqual(await noticeText(alert), [null, LOGIN_REJECTED_WITH_CODE]);
+    await mode('totp');
+    await submitCard(page, FAKE_PASSWORD, null);
+    await page.locator('form[data-account-login-totp]').waitFor();
+    await button(page, 'Use a different account').click();
+    await card.waitFor();
+    await mode('rejected');
+    await submitCard(page, 'not the password', null);
+    assert.deepEqual(await noticeText(alert), [null, LOGIN_REJECTED], 'the sentence follows the attempt just sent');
   });
 
   await run('login: without the policy endpoint a refusal offers no code field', async ({ page, calls, open }) => {
