@@ -221,6 +221,19 @@ from it and are merged into it; it is merged into `main` after `scripts/verify a
   the owner decides between a committed table and upgrading both together); a ClickHouse adapter must fold in the
   adapter with `TextFold`; `chronicle/CONTRACT.md` still words both rules as PostgreSQL's functions.
 - 2026-11-30 22:57 UTC: landing run for S2-P started on a detached worktree at `5e90aa4d`.
+- 2026-11-30 23:20 UTC: landing run of S2-P on the clean detached tree `5e90aa4d`: **not landed**. `scripts/verify
+  all` exit 0 (19 built, 35 reused). `scripts/restart-acceptance.sh POOL` exit 3: seven cases PASS, case 6 INVALID
+  (`refused: port 45721 is not held by process ... alone`, for all 2,000 Manure requests). Mechanism, observed at
+  23:24 UTC: a Bazel server of another project (pid 597581, started 22:11:33 UTC) listens on `[::1]:45721`; the
+  harness chooses ports with `bind(('127.0.0.1', 0))` (`scripts/restart-acceptance.py:198`, `:1241`) while its
+  interlock `holds_listener` (`:237`) counts listeners on any address. The verdict says nothing about the tree.
+  The indexing-recovery acceptance did not run. Not re-run; decision Q264. Logs:
+  `.local/storage-ports/landing-5e90aa4d-1/` (untracked).
+- 2026-11-30 23:16 UTC: slice F7 found that `AnnotationContinuationContract` "SWITCH S7" compares a log token
+  derived from two clocks (`waitingSeconds=N`) under the waiting claim order. Reproduced on PostgreSQL with a
+  throwaway pause of 1.1 s between ingest and claim in one of the two runs: the case fails in all 11 failure
+  classes, differing in `waitingSeconds=1` against `0` only; under today's order it does not (no such line).
+  Not observed failing without the pause. Decision Q263; F7 delivers without changing the comparison.
 
 ## Owner decisions
 
@@ -239,6 +252,9 @@ from it and are merged into it; it is merged into `main` after `scripts/verify a
   product code).
 - Q261: go on with the ClickHouse design on one self-hosted node; adopt the port changes; Haystack first.
 - Q262: keep `claimHead` as built: no savepoint on an owner's first probe.
+- Pending: Q263 (may `normalized` leave out the number after `waitingSeconds=`), Q264 (how to handle the
+  INVALID case 6 of the restart acceptance: correct the harness's port choice first, or run again as it is).
+  No landing run is started before Q264 is answered.
 - Owner instruction: ClickHouse runs in Docker for development; `distage-framework-docker` may manage it.
 
 ## Open points
