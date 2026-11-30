@@ -156,10 +156,10 @@ final class EngineSuite extends ServerSuite {
         counter
       }
       for {
-        first <- engine.submit(unit(1))
+        first <- Engines.arriving(engine)(unit(1))
         _ <- IO.blocking(await(holding))
         // Each of these has arrived when its outer effect ends: the order of arrival is the order of this list.
-        rest <- (2 to units).toList.traverse(index => engine.submit(unit(index)))
+        rest <- (2 to units).toList.traverse(index => Engines.arriving(engine)(unit(index)))
         _ <- IO(release.countDown())
         seen <- (first :: rest).sequence
         last <- engine.read(_.get("counter", "c").map(_.body))
@@ -180,10 +180,10 @@ final class EngineSuite extends ServerSuite {
     def refusal(io: IO[?]): IO[Either[String, Unit]] = io.attempt.map(_.left.map { case failure: ponygirls.runtime.RuntimeFailure => failure.code }.void)
     run(ClickHouseEngine.resource(narrow).evalTap(_.createTables(Nil)).use { engine =>
       for {
-        holder <- engine.submit { _ => holding.countDown(); await(release); ran.add("holder") }
+        holder <- Engines.arriving(engine) { _ => holding.countDown(); await(release); ran.add("holder") }
         _ <- IO.blocking(await(holding))
         started <- IO.monotonic
-        waiting <- engine.submit(_ => ran.add("waited too long"))
+        waiting <- Engines.arriving(engine)(_ => ran.add("waited too long"))
         cancelled <- engine.write(_ => ran.add("withdrawn")).start
         _ <- IO.blocking(while (engine.waiting < 2) Thread.onSpinWait())
         beyond <- refusal(engine.write(_ => ran.add("beyond the queue")))
@@ -200,6 +200,68 @@ final class EngineSuite extends ServerSuite {
     }.flatMap(closed => refusal(closed.write(_ => ran.add("after the close")))).map { closed =>
       assertEquals(closed, Left("runtime-closed"))
       assertEquals(ran.asScala.toList, List("holder", "after"))
+    })
+  }
+
+  store.test("a unit withdrawn by its caller's cancellation leaves the queue: its place is free and it never runs") { db =>
+    val config = Engines.config(db, Engines.Units)
+    val narrow = config.copy(writers = config.writers.copy(maxQueued = 2))
+    val (holding, release) = (new CountDownLatch(1), new CountDownLatch(1))
+    val ran = new CopyOnWriteArrayList[String]
+    run(ClickHouseEngine.resource(narrow).evalTap(_.createTables(Nil)).use { engine =>
+      for {
+        holder <- Engines.arriving(engine) { _ => holding.countDown(); await(release); ran.add("holder") }
+        _ <- IO.blocking(await(holding))
+        withdrawn <- List("first", "second").traverse(name => engine.write(_ => ran.add("withdrawn " + name)).start)
+        _ <- IO.blocking(while (engine.waiting < 2) Thread.onSpinWait())
+        _ <- withdrawn.traverse_(_.cancel)
+        left <- IO(engine.waiting)
+        // The queue has its two places again.
+        later <- List("third", "fourth").traverse(name => Engines.arriving(engine)(_ => ran.add(name)))
+        _ <- IO(release.countDown()) *> holder *> later.sequence
+      } yield {
+        assertEquals(left, 0, "withdrawn units still hold places of the queue")
+        assertEquals(ran.asScala.toList, List("holder", "third", "fourth"))
+      }
+    })
+  }
+
+  // The queue's timeout is real time, given short through the engine's configuration.
+  store.test("a unit that waited too long leaves the queue") { db =>
+    val config = Engines.config(db, Engines.Units)
+    val narrow = config.copy(writers = config.writers.copy(queueTimeout = 300.millis))
+    val (holding, release) = (new CountDownLatch(1), new CountDownLatch(1))
+    run(ClickHouseEngine.resource(narrow).evalTap(_.createTables(Nil)).use { engine =>
+      for {
+        holder <- Engines.arriving(engine) { _ => holding.countDown(); await(release) }
+        _ <- IO.blocking(await(holding))
+        late <- engine.write(_ => ()).attempt
+        left <- IO(engine.waiting)
+        _ <- IO(release.countDown()) *> holder
+      } yield {
+        assertEquals(late.left.map { case failure: ponygirls.runtime.RuntimeFailure => failure.code }, Left("admission-timeout"))
+        assertEquals(left, 0, "the unit that gave up still holds a place of the queue")
+      }
+    })
+  }
+
+  store.test("a caller cancelled while its unit arrived is not served: the unit is withdrawn and never runs") { db =>
+    val (holding, release) = (new CountDownLatch(1), new CountDownLatch(1))
+    val ran = new CopyOnWriteArrayList[String]
+    run(Engines.engine(db, Engines.Units).use { engine =>
+      for {
+        holder <- Engines.arriving(engine) { _ => holding.countDown(); await(release); ran.add("holder") }
+        _ <- IO.blocking(await(holding))
+        // The cancellation comes after the unit arrived and before its caller starts to wait for it.
+        cancelled <- engine.write({ unit => ran.add("of a cancelled caller"); unit.put(row("item", "a", "of a cancelled caller")) }, IO.canceled).start
+        outcome <- cancelled.join
+        left <- IO(engine.waiting)
+        _ <- IO(release.countDown()) *> holder
+        after <- engine.write { unit => ran.add("after"); unit.get("item", "a") }
+      } yield {
+        assert(outcome.isCanceled)
+        assertEquals((left, after, ran.asScala.toList), (0, None, List("holder", "after")))
+      }
     })
   }
 
