@@ -16,7 +16,29 @@ its own. Both files and `account-client.js` are served next to each other
   enrollment landing into it. Links to sign-up and recovery appear only when
   `GET /policy` allows them. A host-rendered `form[data-account-login]` with
   `login` and `password` inputs keeps working without the mount; it gains the
-  second-factor step, the awaiting-approval notice and the rate-limit wait.
+  second-factor step, the awaiting-approval notice and the rate-limit wait, but
+  never the optional code field below (no production host renders one).
+- **Optional code at sign-in.** After the first refused sign-in of the page view,
+  and only once `GET /policy` has answered (the condition of the links), the
+  module's own card shows an optional "Authenticator code" field under the
+  password. It stays until the page is left: through further attempts, the
+  "too many attempts" notice and "Use a different account". A code entered there
+  is sent as `totp` with login and password (a right password with a current
+  code opens an account whose password lock holds); an empty field sends no
+  `totp`; a value that is not six digits is refused in the field ("Enter the
+  6-digit code.") and nothing is sent. The field is cleared after every submit,
+  as the password is, and the credentials kept for the second step never hold
+  the code. The alert of a refused attempt is chosen from what the page sent:
+  "Invalid username or password. Check both and try again." without a code,
+  "Invalid username, password or authenticator code. Check them and try again."
+  with one.
+- **Pauses.** A `429` at sign-in, in either step, reads "Sign-in is paused. Try
+  again <wait>."; at recovery "Recovery is paused. Try again <wait>.". A refused
+  recovery adds "After repeated failed attempts, recovery pauses for 15 minutes
+  or longer." The field's hint ("up to 15 minutes") and that sentence repeat
+  `LockSchedule.Password`'s cap and `LockSchedule.Recovery`'s base
+  (`shared/service-auth`); no test ties them, a comment at the sentences names
+  the constants.
 - **Signed in.** Render `<div data-account-outlet data-account-user-id="<user id>" hidden></div>`
   as a sibling of the host's `<main>`. On an `#account/<section>` route
   (`profile`, `password`, `two-factor`, `tokens`, `users`) the module hides the

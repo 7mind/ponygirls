@@ -134,7 +134,7 @@ test('QR matrices equal the libqrencode 4.1.1 output (byte mode, level M; versio
 test('login: password step, then second factor, holds credentials only in memory states', async () => {
   const { calls, client } = fakeFetch(failure(401, 'totp-required'), failure(401, 'unauthorized'), failure(429, 'rate-limited', { 'Retry-After': '90' }), reply(200, { user: OWNER }));
   const { states, emit } = recorder();
-  let state = await submitLogin(client, loginInitial(), { login: 'alice', password: 'correct horse battery' }, emit);
+  let state = await submitLogin(client, loginInitial(), { login: 'alice', password: 'correct horse battery', totp: null }, emit);
   assert.deepEqual(state, { phase: 'second-factor', credentials: { login: 'alice', password: 'correct horse battery' }, error: null });
   state = await submitLogin(client, state, { totp: '000000' }, emit);
   assert.deepEqual([state.phase, state.error], ['second-factor', { code: 'rejected', retryAfter: null }]);
@@ -152,9 +152,30 @@ test('login: password step, then second factor, holds credentials only in memory
   assert.deepEqual(phases(states), ['submitting', 'second-factor', 'submitting', 'second-factor', 'submitting', 'second-factor', 'submitting', 'done']);
 });
 
+test('login: an optional code of the credentials step is sent with them, none when absent, and never kept for the second step', async () => {
+  const { calls, client } = fakeFetch(failure(401, 'unauthorized'), failure(401, 'totp-required'), failure(401, 'unauthorized'), reply(200, { user: OWNER }));
+  const { states, emit } = recorder();
+  let state = await submitLogin(client, loginInitial(), { login: 'alice', password: 'correct horse battery', totp: '123456' }, emit);
+  assert.deepEqual(state, { phase: 'credentials', error: { code: 'rejected', retryAfter: null } });
+  // A code-carrying first step answered with totp-required: the kept credentials are login and password only.
+  state = await submitLogin(client, state, { login: 'alice', password: 'correct horse battery', totp: '234567' }, emit);
+  assert.deepEqual(state, { phase: 'second-factor', credentials: { login: 'alice', password: 'correct horse battery' }, error: null });
+  state = await submitLogin(client, state, { totp: '345678' }, emit);
+  assert.deepEqual(state, { phase: 'second-factor', credentials: { login: 'alice', password: 'correct horse battery' }, error: { code: 'rejected', retryAfter: null } });
+  state = await submitLogin(client, loginInitial(), { login: 'alice', password: 'correct horse battery', totp: null }, emit);
+  assert.deepEqual(state, { phase: 'done', user: OWNER });
+  assert.deepEqual(calls.map(call => call.body), [
+    { login: 'alice', password: 'correct horse battery', totp: '123456' },
+    { login: 'alice', password: 'correct horse battery', totp: '234567' },
+    { login: 'alice', password: 'correct horse battery', totp: '345678' },
+    { login: 'alice', password: 'correct horse battery' }
+  ]);
+  assert.ok(states.filter(item => item.phase === 'submitting').every(item => Object.keys(item.credentials).sort().join() === 'login,password'), 'no submitting state holds a code');
+});
+
 test('login: a correct password of a pending account yields pending-approval without a session', async () => {
   const { client } = fakeFetch(failure(403, 'pending-approval'));
-  const state = await submitLogin(client, loginInitial(), { login: 'bob', password: 'correct horse battery' }, () => {});
+  const state = await submitLogin(client, loginInitial(), { login: 'bob', password: 'correct horse battery', totp: null }, () => {});
   assert.deepEqual(state, { phase: 'pending-approval' });
 });
 

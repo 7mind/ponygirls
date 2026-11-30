@@ -83,6 +83,12 @@ const UNAVAILABLE_TEXT = 'The account service is unavailable or returned an inva
 const SESSION_TEXT = 'Your browser session is no longer authorized. Sign in again.';
 const CONNECTION_TEXT = 'The account could not be confirmed (connection lost). Nothing was changed; retry when the connection is back.';
 const HOLD_TEXT = 'A request on this page is still running. Stay here until it finishes; its result is shown only here.';
+// The durations repeat LockSchedule.Password's cap ("up to 15 minutes") and LockSchedule.Recovery's base ("15 minutes or
+// longer") in shared/service-auth/src/main/scala/ponygirls/auth/ImperativeModel.scala: change them together.
+const LOGIN_CODE_HINT = 'Sure the password is right? After repeated failed attempts, sign-in with the password alone pauses for up to 15 minutes. Add the current code from your authenticator app to sign in right away.';
+const RECOVERY_PAUSE_TEXT = 'After repeated failed attempts, recovery pauses for 15 minutes or longer.';
+const LOGIN_CODE_PATTERN = /^[0-9]{6}$/;
+const LOGIN_CODE_FORMAT_TEXT = 'Enter the 6-digit code.';
 
 function waitText(retryAfter) {
   if (retryAfter === null) return 'later';
@@ -315,6 +321,9 @@ export function installAccountUI(environment) {
   // Shown-once links lost to a forced teardown, per owner, until the owner dismisses the notice.
   const lostLinks = new Map();
   const loginForms = new WeakMap();
+  // The module's own sign-in cards (never a host form): `offer()` after a refused attempt; `code` is the optional code
+  // field once it is shown, otherwise null.
+  const ownLoginCards = new WeakMap();
   let ids = 0;
   let auth = null;
   let authInFlight = 0; // signed-out submissions (login, signup, enrollment, recovery) whose result renders in the current view
@@ -526,9 +535,10 @@ export function installAccountUI(environment) {
     if (status === null) { status = h('p', { class: 'small muted', role: 'status', 'data-account-login-status': true, hidden: true }); form.append(status); }
     return { error, status };
   }
-  function loginErrorNode(error, login) {
-    if (error.code === 'rejected') return notice('danger', 'alert', null, 'Invalid username or password. Check both and try again.');
-    if (error.code === 'rate-limited') return notice('warn', 'clock', 'Too many attempts', `Sign-in for this account is paused. Try again ${waitText(error.retryAfter)}, or recover the password with your authenticator.`);
+  // `withCode`: the refused attempt carried an authenticator code (what the page sent, never read from the answer).
+  function loginErrorNode(error, login, withCode) {
+    if (error.code === 'rejected') return notice('danger', 'alert', null, withCode ? 'Invalid username, password or authenticator code. Check them and try again.' : 'Invalid username or password. Check both and try again.');
+    if (error.code === 'rate-limited') return notice('warn', 'clock', 'Too many attempts', `Sign-in is paused. Try again ${waitText(error.retryAfter)}.`);
     if (error.code === 'pending-approval') return notice('warn', 'clock', 'Awaiting approval by an administrator', 'Your password is correct, but the account ', h('strong', {}, login), ' has not been approved yet. You will be able to sign in as soon as an administrator approves it.');
     return notice('danger', 'alert', null, UNAVAILABLE_TEXT);
   }
@@ -571,7 +581,11 @@ export function installAccountUI(environment) {
     if (credentialsPhase) {
       const error = state.phase === 'pending-approval' ? { code: 'pending-approval', retryAfter: null } : state.error;
       parts.error.replaceChildren(); parts.error.hidden = error === null;
-      if (error !== null) { parts.error.append(loginErrorNode(error, form.elements.namedItem('login').value)); form.elements.namedItem('password').focus(); }
+      if (error === null) return;
+      parts.error.append(loginErrorNode(error, form.elements.namedItem('login').value, entry.sentCode));
+      const card = ownLoginCards.get(form);
+      if (error.code === 'rejected' && card !== undefined) card.offer();
+      form.elements.namedItem('password').focus();
       return;
     }
     // second-factor
@@ -583,17 +597,24 @@ export function installAccountUI(environment) {
     setBusy(totp.step, false); totp.status.hidden = true;
     totp.code.setError(state.error !== null && state.error.code === 'rejected' ? 'That code did not match. Wait for the next code and try again.' : null);
     totp.error.replaceChildren(); totp.error.hidden = state.error === null || state.error.code === 'rejected';
-    if (!totp.error.hidden) totp.error.append(loginErrorNode(state.error, state.credentials.login));
+    if (!totp.error.hidden) totp.error.append(loginErrorNode(state.error, state.credentials.login, true));
     totp.code.input.focus();
   }
   function loginClient() { return coordinator.authClient(null); }
   async function submitCredentials(form) {
-    const entry = loginForms.get(form) ?? { state: loginInitial(), totp: null };
+    const entry = loginForms.get(form) ?? { state: loginInitial(), totp: null, sentCode: false };
     loginForms.set(form, entry);
     if (entry.state.phase === 'submitting') return;
     const login = form.elements.namedItem('login'), password = form.elements.namedItem('password');
     if (!(login instanceof window.HTMLInputElement) || !(password instanceof window.HTMLInputElement)) throw new Error('Account login requires login and password inputs');
-    const credentials = { login: login.value, password: password.value }; password.value = '';
+    const card = ownLoginCards.get(form);
+    const code = card === undefined ? null : card.code;
+    const totp = code === null ? '' : code.input.value.trim();
+    // A malformed code is refused here and nothing is sent; an empty field sends no code.
+    if (totp !== '' && !LOGIN_CODE_PATTERN.test(totp)) { code.setError(LOGIN_CODE_FORMAT_TEXT); code.input.focus(); return; }
+    if (code !== null) { code.setError(null); code.input.value = ''; }
+    const credentials = { login: login.value, password: password.value, totp: totp === '' ? null : totp }; password.value = '';
+    entry.sentCode = credentials.totp !== null;
     const start = entry.state.phase === 'credentials' ? entry.state : loginInitial();
     await authHeld(() => submitLogin(loginClient(), start, credentials, state => { if (form.isConnected) applyLogin(form, entry, state); }));
   }
@@ -623,7 +644,8 @@ export function installAccountUI(environment) {
     const controller = new window.AbortController();
     const client = coordinator.authClient(controller.signal);
     const page = h('div', { class: 'auth-page' });
-    const state = { mount, page, policy: { phase: 'loading' }, view: null, alive: true, loginLinks: null };
+    // `codeOffered`: a sign-in of this page view was refused, so the sign-in card shows the optional code field.
+    const state = { mount, page, policy: { phase: 'loading' }, view: null, alive: true, loginLinks: null, codeOffered: false };
     mount.replaceChildren(page);
     const policyReady = client.policy().then(policy => { state.policy = { phase: 'ready', data: policy }; }, () => { state.policy = { phase: 'absent' }; })
       .then(() => { if (state.alive && state.loginLinks !== null) state.loginLinks(); });
@@ -637,16 +659,26 @@ export function installAccountUI(environment) {
       const passwordId = nextId('password');
       const password = input({ class: 'input input-lg', id: passwordId, name: 'password', type: 'password', autocomplete: 'current-password', required: true, maxlength: 1000 });
       const passwordRow = h('div', { class: 'row row-between' }, h('label', { class: 'label', for: passwordId }, 'Password'));
+      const passwordField = h('div', { class: 'field' }, passwordRow, password);
+      const code = field({ label: ['Authenticator code ', h('span', { class: 'muted xs' }, 'optional')], input: codeInput({ name: 'totp' }), hint: LOGIN_CODE_HINT, id: nextId('login-code') });
       const foot = h('p', { class: 'auth-foot', hidden: true });
       const form = h('form', { class: 'auth-card', 'data-account-login': true, method: 'post', action: `${ACCOUNT_API_PATH}/login`, novalidate: true, 'data-view': 'login' },
         h('div', {}, h('h1', { class: 'auth-title' }, name === null ? 'Sign in' : `Sign in to ${name}`), h('p', { class: 'auth-sub' }, 'Use your account for this service.')),
         h('div', { role: 'alert', 'data-account-login-error': true, hidden: true }),
         login.node,
-        h('div', { class: 'field' }, passwordRow, password),
+        passwordField,
         h('button', { class: 'btn btn-primary btn-lg btn-block', type: 'submit' }, 'Sign in'),
         h('p', { class: 'small muted', role: 'status', 'data-account-login-status': true, hidden: true }),
         foot);
       show('login', form);
+      // The optional code field: after a refused sign-in of this page view, under the same condition as the links; it
+      // then stays until the page is left.
+      const card = { code: null, offer: () => { state.codeOffered = true; showCode(); } };
+      const showCode = () => {
+        if (!state.codeOffered || policy() === null || card.code !== null) return;
+        passwordField.after(code.node); card.code = code;
+      };
+      ownLoginCards.set(form, card);
       // Links appear only where GET /policy allows them; without the endpoint the card is today's login.
       state.loginLinks = () => {
         const current = policy();
@@ -654,6 +686,7 @@ export function installAccountUI(environment) {
         passwordRow.append(h('a', { class: 'small', href: `${ROUTE_PREFIX}recover` }, 'Forgot password?'));
         foot.replaceChildren(...(current.signup ? ['New here? ', h('a', { href: `${ROUTE_PREFIX}signup` }, 'Create an account')] : ['Accounts are created by an administrator.']));
         foot.hidden = false;
+        showCode();
       };
       if (state.policy.phase !== 'loading') state.loginLinks();
     }
@@ -692,8 +725,8 @@ export function installAccountUI(environment) {
           notices.replaceChildren(); notices.hidden = error === null || error.code === 'weak-password';
           if (error === null || error.code === 'weak-password') return;
           notices.append(error.code === 'rejected'
-            ? notice('danger', 'alert', null, 'Recovery was not accepted. Check the username and enter the code your authenticator shows right now. For accounts managed in server configuration, ask an administrator.')
-            : error.code === 'rate-limited' ? notice('warn', 'clock', 'Too many attempts', `Recovery for this account is paused. Try again ${waitText(error.retryAfter)}.`)
+            ? notice('danger', 'alert', null, `Recovery was not accepted. Check the username and enter the code your authenticator shows right now. For accounts managed in server configuration, ask an administrator. ${RECOVERY_PAUSE_TEXT}`)
+            : error.code === 'rate-limited' ? notice('warn', 'clock', 'Too many attempts', `Recovery is paused. Try again ${waitText(error.retryAfter)}.`)
               : notice('danger', 'alert', null, formErrorText(error, current)));
         }));
       });

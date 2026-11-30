@@ -54,7 +54,9 @@ export function baseFixture(app) {
     ],
     indexing: null, // null models deployments with no indexing endpoints
     indexingReadError: false,
-    // Behaviour switches used by scenarios: login 'ok' | 'totp' | 'pending' | 'rejected' | 'rate-limited';
+    // Behaviour switches used by scenarios: login 'ok' | 'totp' | 'pending' | 'rejected' | 'rate-limited' | 'locked'
+    // (a held password lock: answered as a wrong password unless the right password comes with a code that is not
+    // FAKE_WRONG_CODE; every recorded call keeps its body, so whether it carried `totp` is visible);
     // recover 'ok' | 'rejected' | 'weak' | 'rate-limited'; account 'ok' | 'loading' | 'error' | 'down' (network
     // failure of GET /); mint 'ok' | 'lost'; logout 'ok' | 'fail'.
     // hold: '<METHOD> <path>': matching requests wait in `pending` (oldest first) until release() / releaseAt(i);
@@ -99,6 +101,7 @@ export function createFakeAccountServer(fixture, onCall) {
   function handle(call) {
     const { method, path, body } = call;
     if (path === '/login' && method === 'POST') {
+      if (state.login === 'locked') return body.password === FAKE_PASSWORD && body.totp !== undefined && body.totp !== FAKE_WRONG_CODE ? json(200, { user: state.user }, {}) : failure(401, 'unauthorized', {});
       if (state.login === 'rejected' || body.password !== FAKE_PASSWORD) return failure(401, 'unauthorized', {});
       if (state.login === 'pending') return failure(403, 'pending-approval', {});
       if (state.login === 'rate-limited') return rateLimited();
