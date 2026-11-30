@@ -67,18 +67,26 @@ final class ClickHouseEngine private (client: ClickHouseClient, config: EngineCo
     * nothing (no slot is taken). Fails with what `work` threw (nothing is committed), with a [[ClickHouseFailure]], or
     * with the queue's `RuntimeFailure` (`admission-full`, `admission-timeout`, `runtime-closed`: the unit did not
     * start). Once the unit's block was sent, the only failures are those of [[ClickHouseFailure.Kind]] that say what
-    * became of it, `outcome-unknown` among them: nothing else that goes wrong then reaches the caller as anything else. A caller that is cancelled while its unit waits withdraws it; once the unit runs, it runs to its end.
+    * became of it, `outcome-unknown` among them: nothing else that goes wrong then reaches the caller as anything else.
+    * A caller that is cancelled while its unit waits withdraws it, and so does one cancelled while the unit arrived: a
+    * withdrawn unit leaves the queue and never runs. Once the unit runs, it runs to its end.
     */
-  def write[A](work: WriteView => A): IO[A] = IO.uncancelable(poll => submit(work).flatMap(poll(_)))
+  def write[A](work: WriteView => A): IO[A] = write(work, IO.unit)
 
-  /** [[write]] in two steps: the outer effect ends when the unit has arrived in the queue, the inner one with its
-    * answer. Units run in the order their outer effects ended. */
-  private[clickhouse] def submit[A](work: WriteView => A): IO[IO[A]] = IO {
-    val ticket = new Ticket[A](answer => writer.run(work, answer))
-    queue.enqueue(ticket)
-    val turn = IO.fromCompletableFuture(IO.pure(ticket.started)).void.timeoutTo(config.writers.queueTimeout, IO.unit) *>
-      IO(ticket.withdraw()).flatMap(withdrawn => IO.raiseWhen(withdrawn)(RuntimeFailure(WriteQueue.Timeout)))
-    (turn *> IO.fromCompletableFuture(IO.pure(ticket.answer))).onCancel(IO(ticket.withdraw()).void)
+  /** [[write]] with an effect that runs when the unit has arrived in the queue and before its caller can be cancelled
+    * again: units run in the order in which their arrivals ended. */
+  private[clickhouse] def write[A](work: WriteView => A, arrived: IO[Unit]): IO[A] = IO.uncancelable { poll =>
+    IO {
+      val ticket = new Ticket[A](answer => writer.run(work, answer))
+      queue.enqueue(ticket)
+      ticket
+    }.flatMap { ticket =>
+      val turn = IO.fromCompletableFuture(IO.pure(ticket.started)).void.timeoutTo(config.writers.queueTimeout, IO.unit) *>
+        IO(queue.withdraw(ticket)).flatMap(withdrawn => IO.raiseWhen(withdrawn)(RuntimeFailure(WriteQueue.Timeout)))
+      // The withdrawal is registered before the wait can be cancelled: a cancellation that came while the unit arrived
+      // is seen at the poll, and its unit must not run for a caller that is gone.
+      arrived *> poll(turn *> IO.fromCompletableFuture(IO.pure(ticket.answer))).onCancel(IO(queue.withdraw(ticket)).void)
+    }
   }
 
   /** Units waiting for their turn in the writers' queue. */
@@ -164,6 +172,13 @@ private[clickhouse] final class WriteQueue(maxQueued: Int) {
   def enqueue(ticket: Runnable): Unit =
     try executor.execute(ticket)
     catch { case _: RejectedExecutionException => throw RuntimeFailure(if (executor.isShutdown) WriteQueue.Closed else WriteQueue.Full) }
+  /** Takes a unit that has not started out of the queue: true when it will never run. Its place is free at once,
+    * however long the unit before it takes. */
+  def withdraw(ticket: Ticket[?]): Boolean = {
+    val withdrawn = ticket.withdraw()
+    if (withdrawn) executor.remove(ticket)
+    withdrawn
+  }
   /** Units waiting for their turn. */
   def waiting: Int = executor.getQueue.size
   /** New units are rejected; the units that arrived run; returns when the last one ended. */

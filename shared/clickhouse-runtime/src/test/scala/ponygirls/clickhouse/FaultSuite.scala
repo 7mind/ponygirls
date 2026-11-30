@@ -233,7 +233,7 @@ final class FaultSuite extends ServerSuite {
         started <- IO.monotonic
         first <- Engines.code(engine.write(_.put(row("item", "a", "in doubt")))).start
         _ <- IO.blocking(await(killed))
-        second <- engine.submit { unit => secondRan = true; unit.get("item", "a").map(_.body) }
+        second <- Engines.arriving(engine) { unit => secondRan = true; unit.get("item", "a").map(_.body) }
         // The server stays down beyond the unit's deadline.
         unknown <- first.joinWithNever
         answered <- IO.monotonic

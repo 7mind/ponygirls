@@ -20,6 +20,13 @@ object Engines {
     ClickHouseEngine.over(wire, config(db, units), pace).evalTap(_.createTables(Nil))
 
   def row(kind: String, key: String, body: String): Row = Row(kind, key, body, Columns.empty)
+  /** Starts a writing unit and ends when it has arrived in the queue (or failed to); the inner effect is its answer.
+    * Units started one after another so run in that order. */
+  def arriving[A](engine: ClickHouseEngine)(work: WriteView => A): IO[IO[A]] = for {
+    arrived <- IO.deferred[Unit]
+    unit <- engine.write(work, arrived.complete(()).void).start
+    _ <- IO.race(arrived.get, unit.join)
+  } yield unit.joinWithNever
   /** Waits for a signal of another thread; a test that would wait longer than its own bound fails here instead. */
   def await(latch: CountDownLatch): Unit = if (!latch.await(20, TimeUnit.SECONDS)) throw new AssertionError("the other side of the test did not arrive")
   def code(io: IO[?]): IO[Either[String, Unit]] = io.attempt.map {
