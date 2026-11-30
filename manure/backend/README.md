@@ -222,8 +222,9 @@ large source sets. Payload hashing's aggregate byte bound is the exact receipt s
 
 ## Storage ports
 
-The services see storage through two ports (`docs/drafts/20261130-1135-storage-ports-plan.md`, rules R1-R6). Only
-their adapters and the wiring (`Main`, `ManurePlugin`) name PostgreSQL.
+The services and start-up see storage through four ports (`docs/drafts/20261130-1135-storage-ports-plan.md`, rules
+R1-R6). Only their adapters and the wiring (`ManurePlugin` and `StorageWiring` in `plugins/ManurePlugin.scala`) name
+PostgreSQL; `Main` keeps the order of a start and its stage names and names no backend.
 
 - `Metadata` (`Metadata.scala`): `transaction[A](MetadataTxn => A)` is the unit of work of every change of artifacts,
   receipts, grants, recoverable passwords and accounts (`MetadataTxn.accounts: AuthTxn`); these transactions exclude
@@ -237,28 +238,59 @@ their adapters and the wiring (`Main`, `ManurePlugin`) name PostgreSQL.
   version an artifact has in the index (`put`, `remove`), start-up's step for one artifact (`backfill`) and the
   snapshot a hit is delivered with (`pinned`), each over a `SearchTxn`. `Search(store: SearchStore, …)` and
   `SearchWorker(index: RetrievalStore, …)` know the ports only.
+- `RootBindingStore` (`RootBindingStore.scala`): the store as start-up binds it to the payload root, in three units of
+  work that nothing makes one. `observe()` returns what the store says about its root (the record of an offline
+  import, the binding, whether an artifact exists, the receipt of a root-identity migration); it changes nothing and
+  is valid on a store without a schema. `migrate()` is schema-only. `initialize(work)` runs `work` over a
+  `RootBindingUnit` (`adopt`, `stored`) and then prepares what the search index and the accounts need, together or
+  not at all. A store holds at most one binding: `adopt` writes one only into a store that has none, and nothing in
+  the port replaces one. `Main.startup` is every start's path over the port, whichever store the wiring picked: the
+  observation, the verification of the payload root against it (`RootOwnership.verify`, the imported payload's
+  inventory), the schema, then inside the unit of the binding the root identities once more, the adoption and the
+  comparison of the stored binding with the accepted one, byte for byte (`migration-required`), then recovery. A
+  `migrate` run takes the same path and adopts nothing.
+- `RootMigrationStore` (same file): the store as `plan-root-identity` and `migrate-root-identity` use it
+  (`RootIdentityMigration`, which acquires it after the claims on the root directories). Every unit of work begins by
+  requiring that the store shows no other client (`migration-active-clients`) and has a binding. `snapshot` and
+  `read` cannot write; `exclusive` holds the binding and offers `begin(plan)`, which creates the store's one receipt,
+  `pending`, and `finish(plan)`, which replaces the binding and marks the receipt `applied` together, each as a
+  compare-and-set. The view of a unit carries the store's identity, which the plan records.
 
 PostgreSQL: `PostgresMetadata` and `PostgresTxn` (`Metadata.scala`); `PostgresSearch` and `PostgresSearchStore`
 (`PostgresSearch.scala`): the index and `manure.search_versions` on the caller's connection, their bootstrap, a
 query's transaction on the request admission without the metadata lock, the worker's on the background admission,
-`reproject` in transactions of 1000 artifacts. In memory, for tests only (`src/test`): `MemoryStore` is the data of
-one deployment and `MemoryMetadata(store, root, config)` implements both ports over it, projecting into
-`MemoryRetrieval` in the same serialized step. Its Scaladoc lists where it cannot equal PostgreSQL: one unit of work
-at a time, matching by whole words and its scores, always the exact semantic scan.
+`reproject` in transactions of 1000 artifacts; `PostgresRootBinding` and `PostgresRootMigration`
+(`PostgresRootBinding.scala`) over the statements of `PostgresRootSql`: the observation and the unit of the binding as
+transactions of the service under the root lease, the migration ledger in a transaction of its own, the commands'
+units as READ ONLY transactions or under `LOCK TABLE manure.root_owner`, the receipt table with its trigger. The
+commands' client check counts the sessions of this database that the configured role may see in
+`pg_stat_activity`: for an unprivileged role those are its own, so a session of another role (an administrator's)
+does not refuse a command, and fencing every other writer stays the operator's. `StorageWiring` is where the wiring
+picks PostgreSQL: the wait for the database, the pool, the store of the commands and which failures are the store's
+own.
+
+In memory, for tests only (`src/test`): `MemoryStore` is the data of one deployment and
+`MemoryMetadata(store, root, config)` implements `Metadata` and `SearchStore` over it, projecting into
+`MemoryRetrieval` in the same serialized step; `MemoryRootBinding` and `MemoryRootMigration` implement the two root
+ports over the same store, which also knows its clients. Their Scaladoc lists where they cannot equal PostgreSQL: one
+unit of work at a time, matching by whole words and its scores, always the exact semantic scan, a schema that is one
+flag, every client visible.
 
 Suites that state behaviour of the service run on both stores, each an abstract `…Contract(postgres: Boolean)` with a
 memory and a PostgreSQL suite: `ArtifactsContract`, `AccountsContract`, `CatalogueContract`, `SearchContract`,
-`IndexingPreferenceSearchContract` (the started service with its worker, across restarts), `HttpContract` and
-`AccountHttpContract`. Search cases assert which artifacts are found, with what pinned metadata and counts, never a
-lexical score or the order of equal scores. PostgreSQL only, each with its reason in its Scaladoc: the statement,
-commit and lock cases of `AccountHttpPostgresSuite`, the legacy-attribution case of
-`IndexingPreferenceSearchPostgresSuite`, `PostgresAdmissionSuite`, `AcquisitionFailureSuite`, `PoolWiringSuite`,
-`RuntimeSuite`, `WideAudienceAuditSuite`, `LegacyFreeCheckSuite`, `WiringDiagnosticSuite`, `RootBindingPolicySuite`
-and `RootMigrationSuite`. A PostgreSQL leg needs the owned clusters of `manure/scripts/test-backend.sh` and fails
-without them; none skips.
-
-Not behind a port yet: the root binding and the schema bootstrap (`RootOwnership`, `RootMigrationStore`,
-`RootIdentityMigration` and the bootstrap transactions of `Main`).
+`IndexingPreferenceSearchContract` (the started service with its worker, across restarts), `HttpContract`,
+`AccountHttpContract`, and for the payload root `RootBindingContract` (what the two root ports state),
+`RootBindingPolicyContract`, `RootMigrationContract` and `RuntimeContract` (the binding policy, the root-identity
+commands and a deployment across starts). `BackendFixture.deployment` starts the service through `Main.resources` on
+PostgreSQL and through the same root claims and `Main.startup` over one `MemoryStore` in memory; its
+`DeploymentStore` also arranges what another node, an offline import or an administrator left in the store, with SQL
+on PostgreSQL and a change of the `MemoryStore` in memory. Search cases assert which artifacts are found, with what
+pinned metadata and counts, never a lexical score or the order of equal scores. PostgreSQL only, each with its reason
+in its Scaladoc: the statement, commit and lock cases of `AccountHttpPostgresSuite`, the legacy-attribution case of
+`IndexingPreferenceSearchPostgresSuite`, the receipt-trigger cases of `RootMigrationPostgresSuite`, the ledger and
+earlier-schema cases of `RuntimePostgresSuite`, `PostgresAdmissionSuite`, `AcquisitionFailureSuite`,
+`PoolWiringSuite`, `WideAudienceAuditSuite`, `LegacyFreeCheckSuite` and `WiringDiagnosticSuite`. A PostgreSQL leg
+needs the owned clusters of `manure/scripts/test-backend.sh` and fails without them; none skips.
 
 ## Plain-host root binding policy
 

@@ -8,11 +8,140 @@ import manure.storage.{ConfinedDirectory,PosixNative}
 import ponygirls.runtime.JdbcDatabase
 import munit.FunSuite
 
-/** Actual production distage graph/lifecycle plus owned PG and real physical root.
-  * PostgreSQL only: its subjects are that graph's acquisition and release, the migration ledger, the root binding and
-  * rows of earlier schemas, which only the real stack has.
+/** A deployment across starts, on either store and a real physical root: `Main.resources` on PostgreSQL (the
+  * production distage graph and its lifecycle), the same root claims and `Main.startup` over one `MemoryStore` in
+  * memory. What history or an administrator did to the store is arranged by the fixture.
   */
-final class RuntimeSuite extends FunSuite:
+abstract class RuntimeContract(postgres: Boolean) extends FunSuite:
+  protected def run(body: Deployment => IO[Unit]): Unit = BackendFixture.deployment(postgres).use(body).unsafeRunSync()
+  private def refused(deployment: Deployment,config: Config): IO[Option[String]] =
+    deployment.start(config).use(_ => IO.unit).attempt.map(_.left.toOption.collect { case e: DomainError => e.code })
+
+  test("a deployment starts, restarts over the same root and store, and releases its claim on the root") {
+    run { deployment =>
+      val config = deployment.config
+      deployment.start(config).use(_ => IO.unit) *> deployment.start(config).use(_ => IO.unit) *> IO.blocking {
+        val root = ConfinedDirectory.open(config.dataDir,PosixNative.shared(sys.env("MANURE_POSIX_LIBRARY")))
+        root.close()
+      } *> deployment.store.observe.map(state => assert(state.binding.nonEmpty))
+    }
+  }
+  test("a migrate run is schema-only: it adopts no payload root, verifies the root as serve does, and leaves a binding as it is") {
+    run { deployment => val config = deployment.config; for
+      _ <- deployment.store.migrate(config,None) *> deployment.store.migrate(config,None)
+      unbound <- deployment.store.observe
+      untouched <- deployment.store.pristine
+      _ <- IO { assertEquals(unbound,RootOwnershipState(None,None,true,None)); assert(!untouched) }
+      _ <- deployment.start(config).use(_ => IO.unit)
+      bound <- deployment.store.observe
+      _ <- IO(assert(bound.binding.nonEmpty))
+      replacement <- IO.blocking(Files.createDirectory(config.dataDir.getParent.resolve("replacement")))
+      refusal <- deployment.store.migrate(config.copy(dataDir=replacement),None).attempt
+      _ <- IO(assertEquals(refusal.left.toOption.collect { case e: DomainError => e.code },Some("migration-required")))
+      _ <- deployment.store.migrate(config,None)
+      after <- deployment.store.observe
+      _ <- IO(assertEquals(after,bound))
+    yield () }
+  }
+  test("browser sessions and runtime tokens survive complete resource release/reacquisition until explicit revocation") {
+    run { deployment => val (config,token) = (deployment.config,deployment.ownerToken); for
+      created <- deployment.start(config).use { services => for
+        (_,session) <- SignInAdmission.run(services.accounts.login(_,"owner","fixture-password",None))
+        issued <- services.accounts.issue(session.secret,"restart",Vector(ponygirls.auth.AccountJson.actor(session.credential.userId)))
+      yield (session,issued) }
+      _ <- deployment.start(config).use { services => for
+        browser <- services.accounts.browser(created._1.secret)
+        bearer <- services.accounts.bearer(created._2.secret)
+        _ <- IO { assert(browser.nonEmpty); assert(bearer.nonEmpty); assertEquals(browser.get.userId,config.users.head.id) }
+        _ <- services.accounts.logout(created._1.secret)
+        _ <- services.accounts.bearer(token).map(principal => assert(principal.nonEmpty))
+      yield () }
+      _ <- deployment.start(config).use { services => for
+        replay <- services.accounts.browser(created._1.secret)
+        bearer <- services.accounts.bearer(created._2.secret)
+        _ <- IO { assertEquals(replay,None); assert(bearer.nonEmpty) }
+      yield () }
+    yield () }
+  }
+  test("already-bound empty metadata reopens after last-row deletion and recovers its orphan staging") {
+    run { deployment => val config = deployment.config
+      val identity = new Auth(config.users).authenticate(deployment.ownerToken).get
+      for
+        id <- deployment.start(config).use { services => for
+          initialized <- services.artifacts.init(identity,InitUpload("last session",ArtifactKind.Directory,Visibility.Internal,Vector.empty,None,Vector.empty,None,None))
+          // Exact crash/cancel window: authoritative deletion committed, next
+          // filesystem cleanup has not run. The existing binding is untouched.
+          _ <- services.metadata.transaction(_.delete(initialized.artifact.id))
+        yield initialized.artifact.id }
+        _ <- IO.blocking(assert(Files.exists(config.dataDir.resolve("staging/"+id))))
+        _ <- deployment.start(config).use(_ => IO.unit)
+        _ <- IO.blocking {
+          assert(!Files.exists(config.dataDir.resolve("staging/"+id)))
+          assert(!Files.exists(config.dataDir.resolve("staging/"+id+".json")))
+        }
+      yield ()
+    }
+  }
+  test("legacy SQLite physical root with an empty store fails migration-required before any metadata mutation") {
+    run { deployment => val config = deployment.config; for
+      _ <- IO.blocking {
+        Files.writeString(config.dataDir.resolve("manure.db"),"legacy SQLite preserved bytes")
+        Files.createDirectories(config.dataDir.resolve("live/acknowledged"))
+        Files.writeString(config.dataDir.resolve("live/acknowledged/file"),"acknowledged payload")
+      }
+      result <- refused(deployment,config)
+      _ <- IO { assertEquals(result,Some("migration-required")) }
+      _ <- deployment.store.pristine.map(untouched => assert(untouched))
+      _ <- IO.blocking {
+        assertEquals(Files.readString(config.dataDir.resolve("manure.db")),"legacy SQLite preserved bytes")
+        assertEquals(Files.readString(config.dataDir.resolve("live/acknowledged/file")),"acknowledged payload")
+        ConfinedDirectory.open(config.dataDir,PosixNative.shared(sys.env("MANURE_POSIX_LIBRARY"))).close()
+      }
+    yield () }
+  }
+  test("nonempty payload root with no import/metadata fails closed, no orphan sweep adoption") {
+    run { deployment => val config = deployment.config; for
+      _ <- IO.blocking { Files.createDirectories(config.dataDir.resolve("staging/owned/tree")); Files.writeString(config.dataDir.resolve("staging/owned/tree/file"),"preserve") }
+      result <- refused(deployment,config)
+      _ <- IO(assertEquals(result,Some("migration-required")))
+      _ <- IO.blocking(assertEquals(Files.readString(config.dataDir.resolve("staging/owned/tree/file")),"preserve"))
+    yield () }
+  }
+  test("legacy device renumbering refuses before metadata or payload effects") {
+    run { deployment => val config = deployment.config; for
+      _ <- deployment.start(config).use(_ => IO.unit)
+      legacy <- deployment.store.observe.map(_.binding.get.bytes)
+      priorNode = legacy.clone()
+      _ <- IO {
+        val bytes=java.nio.ByteBuffer.wrap(priorNode)
+        bytes.putLong(0,bytes.getLong(0) ^ 16L)
+      }
+      _ <- deployment.store.rebind(priorNode)
+      result <- refused(deployment,config)
+      _ <- IO(assertEquals(result,Some("migration-required")))
+      _ <- deployment.store.observe.map { state =>
+        assert(java.util.Arrays.equals(state.binding.get.bytes,priorNode))
+        assert(state.emptyArtifacts)
+      }
+    yield () }
+  }
+  test("wrong payload root cannot silently attach existing metadata") {
+    run { deployment => val config = deployment.config; for
+      _ <- deployment.start(config).use(_ => IO.unit)
+      bound <- deployment.store.observe.map(_.binding)
+      replacement <- IO.blocking(Files.createDirectory(config.dataDir.getParent.resolve("replacement")))
+      result <- refused(deployment,config.copy(dataDir=replacement))
+      _ <- IO(assertEquals(result,Some("migration-required")))
+      _ <- deployment.store.observe.map(state => assertEquals(state.binding,bound))
+    yield () }
+  }
+
+final class RuntimeMemorySuite extends RuntimeContract(false)
+
+/** PostgreSQL only, beyond the contract: the production plugin graph against the migration ledger, and rows and
+  * columns of earlier schemas, which are written and read with SQL.
+  */
+final class RuntimePostgresSuite extends RuntimeContract(true):
   test("production plugin graph acquires, migrates, reopens same physical root and releases claim") {
     BackendFixture.configuration.use { (config,token,_) =>
       def initialize = Main.resources(config).use { services => for
@@ -25,26 +154,6 @@ final class RuntimeSuite extends FunSuite:
         root.close()
       }
     }.unsafeRunSync()
-  }
-  test("browser sessions and runtime tokens survive complete resource release/reacquisition until explicit revocation") {
-    BackendFixture.configuration.use { (config,token,_) => for
-      created <- Main.resources(config).use { services => for
-        (_,session) <- SignInAdmission.run(services.accounts.login(_,"owner","fixture-password",None))
-        issued <- services.accounts.issue(session.secret,"restart",Vector(ponygirls.auth.AccountJson.actor(session.credential.userId)))
-      yield (session,issued) }
-      _ <- Main.resources(config).use { services => for
-        browser <- services.accounts.browser(created._1.secret)
-        bearer <- services.accounts.bearer(created._2.secret)
-        _ <- IO { assert(browser.nonEmpty); assert(bearer.nonEmpty); assertEquals(browser.get.userId,config.users.head.id) }
-        _ <- services.accounts.logout(created._1.secret)
-        _ <- services.accounts.bearer(token).map(principal => assert(principal.nonEmpty))
-      yield () }
-      _ <- Main.resources(config).use { services => for
-        replay <- services.accounts.browser(created._1.secret)
-        bearer <- services.accounts.bearer(created._2.secret)
-        _ <- IO { assertEquals(replay,None); assert(bearer.nonEmpty) }
-      yield () }
-    yield () }.unsafeRunSync()
   }
   test("cold migration5 preserves frozen ledger/old metadata and upgrades old pinned search snapshots") {
     BackendFixture.configuration.use { (config,token,_) =>
@@ -132,82 +241,4 @@ final class RuntimeSuite extends FunSuite:
         }
       yield ()
     }.unsafeRunSync()
-  }
-  test("already-bound empty metadata reopens after last-row deletion and recovers its orphan staging") {
-    BackendFixture.configuration.use { (config,token,_) =>
-      val identity = new Auth(config.users).authenticate(token).get
-      for
-        id <- Main.resources(config).use { services => for
-          initialized <- services.artifacts.init(identity,InitUpload("last session",ArtifactKind.Directory,Visibility.Internal,Vector.empty,None,Vector.empty,None,None))
-          _ <- services.database.transaction { c =>
-            // Exact crash/cancel window: authoritative deletion committed, next
-            // filesystem cleanup has not run. Existing root_owner is untouched.
-            new PostgresTxn(c,services.postgres).delete(initialized.artifact.id)
-          }
-        yield initialized.artifact.id }
-        _ <- IO.blocking(assert(Files.exists(config.dataDir.resolve("staging/"+id))))
-        _ <- Main.resources(config).use(_ => IO.unit)
-        _ <- IO.blocking {
-          assert(!Files.exists(config.dataDir.resolve("staging/"+id)))
-          assert(!Files.exists(config.dataDir.resolve("staging/"+id+".json")))
-        }
-      yield ()
-    }.unsafeRunSync()
-  }
-  test("legacy SQLite physical root with empty PG fails migration-required before any metadata mutation") {
-    BackendFixture.configuration.use { (config,_,_) => for
-      _ <- IO.blocking {
-        Files.writeString(config.dataDir.resolve("manure.db"),"legacy SQLite preserved bytes")
-        Files.createDirectories(config.dataDir.resolve("live/acknowledged"))
-        Files.writeString(config.dataDir.resolve("live/acknowledged/file"),"acknowledged payload")
-      }
-      result <- Main.resources(config).use(_ => IO.unit).attempt
-      _ <- IO { assertEquals(result.left.toOption.collect { case e: DomainError => e.code },Some("migration-required")) }
-      _ <- JdbcDatabase.resource(config.database).use(_.transaction { c =>
-        assert(!Jdbc.rows(c,"SELECT to_regclass('manure.artifacts') IS NOT NULL")(_.getBoolean(1)).head)
-      })
-      _ <- IO.blocking {
-        assertEquals(Files.readString(config.dataDir.resolve("manure.db")),"legacy SQLite preserved bytes")
-        assertEquals(Files.readString(config.dataDir.resolve("live/acknowledged/file")),"acknowledged payload")
-        ConfinedDirectory.open(config.dataDir,PosixNative.shared(sys.env("MANURE_POSIX_LIBRARY"))).close()
-      }
-    yield () }.unsafeRunSync()
-  }
-  test("nonempty payload root with no import/metadata fails closed, no orphan sweep adoption") {
-    BackendFixture.configuration.use { (config,_,_) => for
-      _ <- IO.blocking { Files.createDirectories(config.dataDir.resolve("staging/owned/tree")); Files.writeString(config.dataDir.resolve("staging/owned/tree/file"),"preserve") }
-      result <- Main.resources(config).use(_ => IO.unit).attempt
-      _ <- IO(assertEquals(result.left.toOption.collect { case e: DomainError => e.code },Some("migration-required")))
-      _ <- IO.blocking(assertEquals(Files.readString(config.dataDir.resolve("staging/owned/tree/file")),"preserve"))
-    yield () }.unsafeRunSync()
-  }
-  test("legacy device renumbering refuses before metadata or payload effects") {
-    BackendFixture.configuration.use { (config,_,_) => for
-      _ <- Main.resources(config).use(_ => IO.unit)
-      legacy <- JdbcDatabase.resource(config.database).use(_.transaction { c =>
-        Jdbc.rows(c,"SELECT identity FROM manure.root_owner WHERE singleton")(_.getBytes(1)).head
-      })
-      priorNode = legacy.clone()
-      _ <- IO {
-        val bytes=java.nio.ByteBuffer.wrap(priorNode)
-        bytes.putLong(0,bytes.getLong(0) ^ 16L)
-      }
-      _ <- JdbcDatabase.resource(config.database).use(_.transaction { c =>
-        Jdbc.exec(c,"UPDATE manure.root_owner SET identity=? WHERE singleton",priorNode)
-      })
-      result <- Main.resources(config).use(_ => IO.unit).attempt
-      _ <- IO(assertEquals(result.left.toOption.collect { case e: DomainError => e.code },Some("migration-required")))
-      _ <- JdbcDatabase.resource(config.database).use(_.transaction { c =>
-        assert(java.util.Arrays.equals(Jdbc.rows(c,"SELECT identity FROM manure.root_owner WHERE singleton")(_.getBytes(1)).head,priorNode))
-        assertEquals(Jdbc.rows(c,"SELECT count(*) FROM manure.artifacts")(_.getLong(1)).head,0L)
-      })
-    yield () }.unsafeRunSync()
-  }
-  test("wrong payload root cannot silently attach existing PG metadata") {
-    BackendFixture.configuration.use { (config,_,_) => for
-      _ <- Main.resources(config).use(_ => IO.unit)
-      replacement <- IO.blocking(Files.createDirectory(config.dataDir.getParent.resolve("replacement")))
-      result <- Main.resources(config.copy(dataDir=replacement)).use(_ => IO.unit).attempt
-      _ <- IO(assertEquals(result.left.toOption.collect { case e: DomainError => e.code },Some("migration-required")))
-    yield () }.unsafeRunSync()
   }

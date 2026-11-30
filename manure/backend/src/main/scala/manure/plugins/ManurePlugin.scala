@@ -1,11 +1,11 @@
 package manure.plugins
 
 import manure.*
-import cats.effect.IO
+import cats.effect.{IO,Resource}
 import cats.effect.std.Semaphore
 import distage.*
 import izumi.distage.plugins.PluginDef
-import ponygirls.runtime.JdbcDatabase
+import ponygirls.runtime.{DatabaseWait,JdbcDatabase,JdbcFailure,JdbcPoolSizing}
 import ponygirls.retrieval.EmbeddingClient
 import ponygirls.retrieval.postgres.PostgresRetrieval
 import manure.storage.{ConfinedDirectory,RootLease}
@@ -15,12 +15,31 @@ final class RuntimeTransactions(database: JdbcDatabase,root: RootLease) extends 
   def transaction[A](body: java.sql.Connection => A): IO[A] = database.transaction(c => root.run(body(c)))
   override lazy val background: JdbcTransactions = new RuntimeTransactions(database.background,root)
 
-/** The production graph's services. `metadata` and `searchStore` are the storage ports the services use; `database`
-  * and `postgres` are their PostgreSQL side, for the bootstrap that `Main` runs in transactions of its own.
+/** The production graph's services. `metadata`, `searchStore` and `binding` are the storage ports the services and
+  * start-up use; `database` and `postgres` are their PostgreSQL side, which the suites about PostgreSQL itself reach
+  * through the started graph.
   */
 final class RuntimeServices(val artifacts: Artifacts,val http: Http,val search: Search,
   val projection: SearchProjection,val worker: SearchWorker,val database: JdbcTransactions,val accounts: Accounts,
-  val metadata: Metadata,val searchStore: SearchStore,val postgres: PostgresSearch)
+  val metadata: Metadata,val searchStore: SearchStore,val postgres: PostgresSearch,val binding: RootBindingStore)
+
+/** Wiring picks the storage adapter (storage ports plan, R6), and PostgreSQL is the only one: what a start acquires
+  * of the store before the graph, the graph's binding of it, the store of the root-identity commands and which
+  * failures are the store's own. `Main` keeps the order and the stage names and names no backend.
+  */
+object StorageWiring:
+  /** Returns once the store accepts work, within the configured start wait; its report lines go to stderr. */
+  def await(config: Config): IO[Unit] =
+    IO.interruptibleMany(DatabaseWait.await(config.database,config.databaseStartWait,line => System.err.println("manure " + line)))
+  /** The process's one pool (restart-robustness spec §5) as the graph's binding of it: the configured sizing for
+    * `serve`, the compatible one for `migrate`. */
+  def pool(config: Config,recover: Boolean): Resource[IO,ModuleDef] =
+    JdbcDatabase.service(config.database,if recover then config.databasePool else JdbcPoolSizing.compatible(config.database.limits))
+      .map(database => new ModuleDef { make[JdbcDatabase].fromValue(database) })
+  /** The store `config` reaches, as `plan-root-identity` and `migrate-root-identity` use it. */
+  def migration(config: Config): Resource[IO,RootMigrationStore] = PostgresRootMigration.resource(config)
+  /** Whether `error` is a failure of the store itself rather than a refusal with a domain code. */
+  def failure(error: Throwable): Boolean = error.isInstanceOf[JdbcFailure]
 
 /** Explicit plugin graph, no native classpath scanning or handwritten constructor
   * forwarding. Lifecycle resources are acquired once by Main in dependency order;
@@ -41,6 +60,7 @@ object ManurePlugin extends PluginDef:
   make[PostgresSearch]
   make[Metadata].from[PostgresMetadata]
   make[SearchStore].from[PostgresSearchStore]
+  make[RootBindingStore].from[PostgresRootBinding]
   make[Payloads].from[FilesystemPayloads]
   make[Artifacts]
   make[Accounts]

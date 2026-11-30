@@ -1,9 +1,11 @@
 package manure
 
 import cats.effect.IO
-import java.sql.Connection
 import manure.storage.{ConfinedDirectory,RelativeName}
 
+/** What a store says about its payload root, as [[RootBindingStore.observe]] found it: the record of the offline
+  * import that produced the store, the binding, whether the store holds no artifact, and the receipt of a
+  * root-identity migration. */
 final case class RootOwnershipState(destination: Option[ImportedDestination],binding: Option[RootBinding],
   emptyArtifacts: Boolean,migration: Option[StoredRootMigration])
 final case class AcceptedRootOwnership(binding: Option[RootBinding],observed: RootBinding,imported: Option[ImportedRootWitness]):
@@ -17,15 +19,6 @@ final case class AcceptedRootOwnership(binding: Option[RootBinding],observed: Ro
 
 object RootOwnership:
   val TemporaryPrefix: RelativeName = RelativeName.parse(".manure-root-prepare-")
-  def read(c: Connection): RootOwnershipState =
-    val record=RootMigrationStore.destination(c)
-    val bound=if Jdbc.rows(c,"SELECT to_regclass('manure.root_owner') IS NOT NULL")(_.getBoolean(1)).head then
-      val rows=Jdbc.rows(c,"SELECT identity FROM manure.root_owner WHERE singleton")(_.getBytes(1))
-      Require(rows.size <= 1,"migration-required");rows.headOption.map(RootBinding.decode)
-    else None
-    val hasArtifacts=Jdbc.rows(c,"SELECT to_regclass('manure.artifacts') IS NOT NULL")(_.getBoolean(1)).head
-    val empty= !hasArtifacts || Jdbc.rows(c,"SELECT NOT EXISTS(SELECT 1 FROM manure.artifacts)")(_.getBoolean(1)).head
-    RootOwnershipState(record,bound,empty,RootMigrationStore.read(c))
   def verify(config: Config,files: RootDirectories,state: RootOwnershipState,
     provider: Option[RootAuthorityProvider]): IO[AcceptedRootOwnership] = IO.defer {
     Require(config.rootBinding == RootBindingMode.Strict ||

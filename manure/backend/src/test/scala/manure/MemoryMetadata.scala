@@ -1,6 +1,6 @@
 package manure
 
-import cats.effect.IO
+import cats.effect.{IO,Resource}
 import java.time.Instant
 import manure.storage.RootLease
 import ponygirls.auth.{IndexingPreference,MemoryImperativeUsers}
@@ -17,14 +17,46 @@ private[manure] final class MemoryChanges(initial: MemoryData,imperativeUsers: M
   /** The indexing preferences as this unit of work sees them, its own changes included. */
   def preferences: Map[String,IndexingPreference] = accounts.state.indexing
 
-/** The data of one in-memory deployment: what its PostgreSQL database would hold, the rows of the search index
-  * included. It outlives the stores built over it, as a database outlives a process: another `MemoryMetadata` over the
-  * same data is the service started again or configured otherwise.
+/** What a store holds about its payload root: whether its schema was brought up, the binding byte for byte, the record
+  * an offline import left and the receipt of a root-identity migration. */
+private[manure] final case class MemoryRootState(schema: Boolean,binding: Option[Vector[Byte]],
+  destination: Option[ImportedDestination],receipt: Option[StoredRootMigration])
+private[manure] object MemoryRootState:
+  val empty = MemoryRootState(false,None,None,None)
+
+/** The data of one in-memory deployment: what its PostgreSQL database would hold, the rows of the search index and
+  * what the store holds about its payload root included. It outlives the stores built over it, as a database outlives
+  * a process: another `MemoryMetadata` over the same data is the service started again or configured otherwise.
   */
 final class MemoryStore:
-  private var committed = MemoryData(Map.empty,Map.empty,Map.empty,Map.empty,Map.empty,Map.empty,MemoryAccountState.empty)
+  private var committed = MemoryStore.noData
   private val imperativeUsers = new MemoryImperativeUsers
   private val rows = new MemoryRetrieval.Rows
+  private var root = MemoryRootState.empty
+  private var connected = Set.empty[AnyRef]
+  /** The name and the number this store has for itself, drawn at random when it is created. */
+  private val unique = java.util.UUID.randomUUID()
+  private[manure] val name: String = "memory-" + unique
+  private[manure] val number: Long = (unique.getLeastSignificantBits & Long.MaxValue).max(1L)
+  /** A client of the store for as long as the resource is held: a started service, a root-identity command, or a
+    * suite standing in for another process. */
+  private[manure] def client: Resource[IO,AnyRef] =
+    Resource.make(IO { val token = new AnyRef; synchronized { connected += token }; token })(token => IO(synchronized { connected -= token }))
+  /** Everything but the accounts and what the store holds about its root, as the units of work left it. */
+  private[manure] def data: MemoryData = synchronized(committed.copy(accounts=MemoryAccountState.empty))
+  /** Whether the store is as it was created. */
+  private[manure] def pristine: Boolean = synchronized(root == MemoryRootState.empty && committed == MemoryStore.noData)
+  /** Runs `work` as one unit of work on what the store holds about its payload root: alone (no unit of work of any
+    * port runs beside it), under `lease` where one is given, on the state as the units before it left it. Its
+    * changes are kept when `work` returns and none of them when it throws. */
+  private[manure] def rootUnit[A](lease: Option[RootLease])(work: MemoryRootUnit => A): A = synchronized {
+    def run: A =
+      val unit = new MemoryRootUnit(root,committed.artifacts.isEmpty,connected)
+      val result = work(unit)
+      root = unit.state
+      result
+    lease.fold(run)(_.run(run))
+  }
   /** Runs `work` as one unit of work: alone, under the root lease, on the data as the units before it left them and
     * with the index `index` builds over this store's rows for the unit. The changes, those of the index included, are
     * kept when `work` returns and none of them when it throws. */
@@ -37,6 +69,8 @@ final class MemoryStore:
         result
       }
     }}}
+object MemoryStore:
+  private val noData = MemoryData(Map.empty,Map.empty,Map.empty,Map.empty,Map.empty,Map.empty,MemoryAccountState.empty)
 
 /** Handwritten contract dummy, not a second database/isolation emulator. Exact PG
   * lock contention and uncertain commit cases live in real-adapter-only suites.
