@@ -1,6 +1,6 @@
 package haystack.auth
 
-import cats.effect.{Deferred,IO,Ref}
+import cats.effect.{Deferred,IO}
 import cats.syntax.all.*
 import fs2.Stream
 import haystack.{api,domain}
@@ -8,6 +8,7 @@ import haystack.application.ItemService
 import haystack.http.{ServerUnderTest,Wire}
 import haystack.retrieval.HaystackRetrieval
 import haystack.storage.{ContractSuite,MemoryStorageAdapter,PostgresStorageAdapter,StorageAdapter,TestSupport}
+import java.util.concurrent.{CountDownLatch,TimeUnit}
 import java.util.concurrent.atomic.AtomicReference
 import org.http4s.{Header,Method,Request,Status,Uri}
 import org.http4s.ember.client.EmberClientBuilder
@@ -159,15 +160,24 @@ abstract class HttpAuthorityLifetimeContract(adapter:StorageAdapter) extends Con
       }yield()})
     }}
   }
-  /** The index behind a gate that a case closes: closed, a unit of work says that it arrived and waits for the release. */
-  private final class GatedIndex(inner:RetrievalStore,gate:Ref[IO,IO[Unit]]) extends RetrievalStore {
+  /** The index with a barrier inside its units of work: once a case sets one, a unit of work that began says so and
+    * waits there, in its store, for the release. */
+  private final class HeldIndex(inner:RetrievalStore) extends RetrievalStore {
+    @volatile var barrier=Option.empty[(CountDownLatch,CountDownLatch)]
     export inner.{namespace,controlsIndexing,failureCode}
-    def unit[A](work:RetrievalUnit=>A):IO[A]=gate.get.flatten *> inner.unit(work)
+    def unit[A](work:RetrievalUnit=>A):IO[A]=inner.unit { index=>
+      barrier.foreach { (begun,release)=>
+        begun.countDown()
+        if(!release.await(10,TimeUnit.SECONDS))throw new IllegalStateException("held index release deadline")
+      }
+      work(index)
+    }
   }
   // (the page the retrieval reads, what a caller who stays authorized is answered)
   Vector(("a private hit",Status.Ok),("a hit whose published identity is invalid",Status.ServiceUnavailable)).foreach { (page,authorized)=>
   check("issued bearer revoked while retrieval reads is unauthorized, whatever its page would have answered: "+page) { directory { dir=>
     val auth=Auth.load(passwordConfig(dir))
+    val begun=new CountDownLatch(1);val release=new CountDownLatch(1)
     run(adapter.store.use { store=>for{
       server<-ServerUnderTest.start(store,auth,imperative)
       accounts=server.accounts
@@ -176,8 +186,8 @@ abstract class HttpAuthorityLifetimeContract(adapter:StorageAdapter) extends Con
       issued<-accounts.issue(owner,"held retrieval",Vector("api"),Vector(ponygirls.auth.AccountJson.actor("alice")))
       repo=server.storage.items
       _<-repo.commit(TestSupport.op(key,document=TestSupport.doc(secret)),TestSupport.Bot,TestSupport.Now)
-      gate<-Ref.of[IO,IO[Unit]](IO.unit)
-      retrieval=new HaystackRetrieval(ServerUnderTest.Policy,None,new GatedIndex(server.storage.index,gate),server.storage.background,None,4)
+      held=new HeldIndex(server.storage.index)
+      retrieval=new HaystackRetrieval(ServerUnderTest.Policy,None,held,server.storage.background,None,4)
       http=server.routes(server.service,retrieval)
       ws<-WebSocketBuilder2[IO]
       // The head of the source is projected again under a version that names no projection policy.
@@ -189,18 +199,17 @@ abstract class HttpAuthorityLifetimeContract(adapter:StorageAdapter) extends Con
       answer<-answered.as[String]
       _=assertEquals(answered.status,authorized)
       _=if(authorized==Status.Ok)assert(answer.contains(secret)) else assertEquals(Wire.decode(api.Failure.codecJson,io.circe.parser.parse(answer).fold(throw _,identity)).code,"unavailable")
-      // The lexical read waits at the gate, so the request is held inside its handler, after the body was admitted.
-      entered<-Deferred[IO,Unit];release<-Deferred[IO,Unit]
-      _<-gate.set(entered.complete(()).void *> release.get)
+      // The lexical read waits at the barrier, so the request is held inside its handler, after the body was admitted.
+      _<-IO { held.barrier=Some(begun->release) }
       fiber<-http.routes(ws).orNotFound(request).start
-      _<-entered.get.timeout(2.seconds)
+      _<-IO.blocking(assert(begun.await(2,TimeUnit.SECONDS)))
       _<-accounts.revoke(owner,issued.token.id,Vector(ponygirls.auth.AccountJson.actor("alice")))
-      _<-release.complete(())
+      _<-IO(release.countDown())
       response<-fiber.joinWithNever.timeout(5.seconds)
       text<-response.as[String]
       _=assertEquals(response.status,Status.Unauthorized)
       _=assert(!text.contains(secret))
-    }yield()})
+    }yield()}.guarantee(IO(release.countDown())))
   }}
   }
 

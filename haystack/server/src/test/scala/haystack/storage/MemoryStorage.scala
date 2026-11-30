@@ -35,9 +35,15 @@ final class MemoryState {
   * the identities of the items' last committed state. Units of work take the index's lock, then the items', then the
   * accounts'; an account transaction takes only its own, so none waits for another in a cycle.
   *
-  * Where it differs from PostgreSQL, beyond what `MemoryItemRepository` and `MemoryRetrieval` say of themselves: there
-  * is one capacity, so `background` is `index`; the layout never changes, so `migrate` only binds the activity
-  * project; nothing survives the process. */
+  * Where it differs from PostgreSQL:
+  *  - Ranked retrieval matches whole words, without stemming or stop words, scores a match differently and can order
+  *    nearly equal semantic distances differently (the list is `MemoryRetrieval`'s Scaladoc). A case that runs on both
+  *    stores asserts which sources are found, never a lexical score or the order among sources of equal rank.
+  *  - The units of work of the index (item commits among them) run one at a time, as do the account transactions,
+  *    and none takes time: nothing waits for a lock held across a statement, no failure leaves an outcome unknown,
+  *    and the refusals of stored rows of an earlier codec do not occur (`MemoryItemRepository`).
+  *  - There is one capacity, so `background` is `index`; the layout never changes, so `migrate` only binds the
+  *    activity project; nothing survives the process. */
 final class MemoryStorage(state: MemoryState, policy: ProjectionPolicy, profile: Option[RetrievalProfile], indexing: IndexingPolicy) extends HaystackStorage {
   private val preferences = new IndexingAllowance {
     def allows(owner: String): Boolean = state.accounts.preference(IndexingService.Haystack, owner).enabled(indexing)
