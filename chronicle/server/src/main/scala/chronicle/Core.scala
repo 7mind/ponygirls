@@ -319,8 +319,9 @@ final case class Identity(user: UserInfo, browser: Boolean, credentialHash: Stri
 }
 /** What the store that made a claim keeps of the claimed attempt between the attempt's calls: where the attempt would
   * resume work that a failure of the job's last attempt stopped, and what the attempt has committed since. The store hands
-  * it out with the claim and reads it back from the claim its caller passes to the attempt's other operations (PostgreSQL:
-  * PostgresAttempt). Opaque: a caller carries it with the claim, reads nothing of it and makes none. */
+  * it out with the claim and reads it back from the claim its caller passes to the attempt's other operations; each store
+  * has a kind of its own and takes no other. Opaque: a caller carries it with the claim, reads nothing of it and makes
+  * none. */
 abstract class ClaimAttempt
 object ClaimAttempt {
   /** The attempt of a claim built without a store's claim (tests): nothing is kept with it. */
