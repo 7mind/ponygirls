@@ -1,6 +1,7 @@
 chronicle.ActivityDummyTest
 chronicle.ActivityExpressionTest
 chronicle.AgentKindTest
+chronicle.AnnotationContinuationDummyTest
 chronicle.ApiVersionCompatibilityTest
 chronicle.ArchiveDummyTest
 chronicle.ArchiveExpressionTest

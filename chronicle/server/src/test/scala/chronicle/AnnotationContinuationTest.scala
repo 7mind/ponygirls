@@ -6,32 +6,35 @@ import cats.effect.unsafe.implicits.global
 import io.circe.Json
 import org.http4s.{HttpApp,Response,Status}
 import org.http4s.client.Client
-import ponygirls.runtime.JdbcFailure
 import java.util.UUID
 import java.util.concurrent.ConcurrentLinkedQueue
 import scala.concurrent.duration.*
 import scala.jdk.CollectionConverters.*
 import ProblemPassages.{Carry,Decision,Part,Point,Window}
 
-/** Resumable annotation continuations (R-g part 2, ANNOT2; REL-B section r5 §3.6): G2-T1 … G2-T18 except T6
-  * (ProblemPassageHttpTest) and T10 (the real previous binary, run outside this suite), with `indexing.annotationContinuations`
-  * on; the SWITCH cases run with it off (the default) and across a change of it. A "kill" is a cancelled worker fiber,
-  * asserted to leave the database exactly as it was when the call was in flight. PostgreSQL only: its cases of a storage
-  * failure read the transient hold and the ledger's rows, which the in-memory archive records from slice F3b on. */
-class AnnotationContinuationTest extends munit.FunSuite {
+/** Resumable annotation continuations (R-g part 2, ANNOT2; REL-B section r5 §3.6) on both stores, with
+  * `indexing.annotationContinuations` on: what a failed, interrupted or killed attempt leaves of a window and what the next
+  * claim makes of it (G2-T2, T4, T8(b,c,d), T15 and SWITCH S7), and a window loaded after a newer revision of its source
+  * arrived (G2-T14's load miss). A storage failure is a store-neutral StorageFailure that the case's device raises (its
+  * annotator, its embedder, a ForwardingArchive), so the worker meets what a port of any store may raise; a "kill" is a
+  * cancelled worker fiber, asserted to leave everything the store keeps of the job as it was when the call was in flight.
+  * A case reads the job, its ledger, its partial answers and its chain markers through ContractStore. Time is the store's
+  * (ContractStore.now, advance): a case passes a lease or reaches a hold's end by moving the store's time forward, which
+  * moves every job of the store, so it has one unfinished job whenever it does. */
+abstract class AnnotationContinuationContract(adapter: StoreAdapter) extends munit.FunSuite {
   override val munitTimeout=5.minutes
   /** The claim order of the suite's claims and worker iterations, through ClaimOrderFixtures (ClaimOrderAnnotationContinuationTest:
     * the same cases under the waiting order, every job at most LargeJobs.windows windows: the claims of a fresh lane);
     * `claimTrace` records the claims of the waiting order. */
   protected def claimOrder: ClaimOrderSetting = ClaimOrderSetting.SourceId
   protected final val claimTrace=new ClaimOrderFixtures.ClaimTrace
-  private def claimed(archive: SessionArchive,profiles: Set[String],scope: ClaimScope,lease: Int): Option[Claim] =
+  protected def claimed(archive: SessionArchive,profiles: Set[String],scope: ClaimScope,lease: Int): Option[Claim] =
     ClaimOrderFixtures.claimOn(claimOrder,claimTrace,archive,profiles,scope,lease,ClaimOrderFixtures.freshLane)
-  private def iteration(worker: Worker): IO[Boolean] = ClaimOrderFixtures.onceOn(claimOrder,worker,ClaimOrderFixtures.freshLane)
+  protected def iteration(worker: Worker): IO[Boolean] = ClaimOrderFixtures.onceOn(claimOrder,worker,ClaimOrderFixtures.freshLane)
   /** A request as the provider saw it: its first fragment (message position, byte offset), its fragment count, `previous`. */
-  private final case class Asked(position: Int,byteStart: Int,fragments: Int,previous: Option[Json])
+  protected final case class Asked(position: Int,byteStart: Int,fragments: Int,previous: Option[Json])
   /** Answers its n-th request (from 0) with `script`, recording every request. */
-  private class Provider(script: (Int,Window,Option[Carry]) => IO[Decision]) extends ScriptedAnnotator {
+  protected class Provider(script: (Int,Window,Option[Carry]) => IO[Decision]) extends ScriptedAnnotator {
     private val requests=new ConcurrentLinkedQueue[Asked]()
     def annotate(owner: String,window: Window,previous: Option[Carry]): IO[Decision] = IO.defer {
       val n=requests.size
@@ -40,69 +43,365 @@ class AnnotationContinuationTest extends munit.FunSuite {
     }
     def seen: List[Asked] = requests.asScala.toList
   }
-  private val embedder=new Embedder {
+  protected val embedder=new Embedder {
     def query(owner: String,text: String): IO[List[Double]] = IO.raiseError(new AssertionError("no query embedding"))
     def documents(owner: String,text: List[String]): IO[List[List[Double]]] = IO.pure(text.map(_ => List(1.0,0.0,0.0)))
   }
   private val backoff=Worker.FailureBackoff(50.millis)
-  private def worker(archive: SessionArchive,config: Config,annotator: ProblemPassageAnnotator,log: WorkerLog=new WorkerLog,embedding: Embedder=embedder): Worker =
+  protected def worker(archive: SessionArchive,config: Config,annotator: ProblemPassageAnnotator,log: WorkerLog=new WorkerLog,embedding: Embedder=embedder): Worker =
     new Worker(ClaimOrderFixtures.traced(claimOrder,claimTrace,archive),annotator,embedding,config,IndexProfileCatalog.current(config),ModelAdmission.make(config.indexing).unsafeRunSync(),log.logger,backoff,ModelFixtures.snapshots)
-  private def once(archive: SessionArchive,config: Config,annotator: ProblemPassageAnnotator,log: WorkerLog=new WorkerLog): Unit =
+  protected def once(archive: SessionArchive,config: Config,annotator: ProblemPassageAnnotator,log: WorkerLog=new WorkerLog): Unit =
     assert(iteration(worker(archive,config,annotator,log)).unsafeRunSync(),"a job was claimed")
-  /** A transient database failure while the call is in flight: SMALL holds the job and refunds the claim. */
-  private val connectionLost=PostgresFailures.failure(JdbcFailure("database-unavailable",Some("08006")))
-  private val interrupted: IO[Decision] = IO.raiseError(connectionLost)
+  /** A transient storage failure as a port of any store raises it: the worker decides on its class. */
+  protected val unavailable=StorageFailure(StorageFailureClass.Unavailable,None,new java.io.IOException("synthetic: the store cannot be reached"))
+  /** The store fails transiently while the call is in flight: SMALL holds the job and refunds the claim. */
+  protected val interrupted: IO[Decision] = IO.raiseError(unavailable)
 
-  private def texts(count: Int,from: Int=0): Vector[String] = (from until from+count).map(i => s"synthetic message $i").toVector
-  private def source(values: Seq[String]): IngestRequest = {
+  protected def texts(count: Int,from: Int=0): Vector[String] = (from until from+count).map(i => s"synthetic message $i").toVector
+  protected def source(values: Seq[String]): IngestRequest = {
     val messages=values.zipWithIndex.map((text,i) => Message(s"m$i",None,"user",text,None,i)).toList
     val raw=messages.map(m => Json.obj("id"->Json.fromString(m.id),"text"->Json.fromString(m.text)).noSpaces+"\n").mkString
     Fixtures.snapshot().copy(messages=messages,files=List(RawFile("source.jsonl",Wire.hash(raw),raw)),digest=Wire.hash(raw))
   }
   /** The next revision of `first`'s source with `values`. */
-  private def append(first: IngestRequest,values: Seq[String],revision: Int): IngestRequest = source(values).copy(source=first.source,expectedRevision=revision)
-  private def windows(request: IngestRequest): Vector[Window] = {
+  protected def append(first: IngestRequest,values: Seq[String],revision: Int): IngestRequest = source(values).copy(source=first.source,expectedRevision=revision)
+  protected def windows(request: IngestRequest): Vector[Window] = {
     val messages=ProblemPassages.Source(request.messages)
     Iterator.unfold(ProblemPassages.SourceCursor.start)(cursor => messages.next(cursor).map(window => (window,window.next))).toVector
   }
-  private val start=ProblemPassages.State.start(new UUID(0,1),new UUID(0,2))
-  private def problem(from: Point,to: Point,continued: Boolean,summary: String="synthetic goal",tags: List[String]=Nil): Part = Part(from,to,continued,summary,tags)
+  protected val start=ProblemPassages.State.start(new UUID(0,1),new UUID(0,2))
+  protected def problem(from: Point,to: Point,continued: Boolean,summary: String="synthetic goal",tags: List[String]=Nil): Part = Part(from,to,continued,summary,tags)
   /** One problem part of the request up to its fragment `k` (its terminal when k is its fragment count). */
-  private def upTo(k: Int,continued: Boolean): Decision = Decision(Vector(problem(Point(0,0),Point(k,0),continued)))
-  private def whole(window: Window,previous: Option[Carry]): Decision = upTo(window.fragments.size,previous.nonEmpty)
-  private def carried(state: ProblemPassages.State,window: Window,kept: Vector[Part]): Option[Json] = ProblemPassages.carryAfter(state,window,kept).map(ProblemPassages.carryJson)
+  protected def upTo(k: Int,continued: Boolean): Decision = Decision(Vector(problem(Point(0,0),Point(k,0),continued)))
+  protected def whole(window: Window,previous: Option[Carry]): Decision = upTo(window.fragments.size,previous.nonEmpty)
+  protected def carried(state: ProblemPassages.State,window: Window,kept: Vector[Part]): Option[Json] = ProblemPassages.carryAfter(state,window,kept).map(ProblemPassages.carryJson)
 
-  /** The fixture database with annotation continuations on. */
-  private def database(run: (Config,Database,PostgresArchive) => Unit): Unit =
-    CurrentIndexDatabase.withDatabase((config,db,archive) => run(ClaimOrderFixtures.ordered(ModelFixtures.continuations(config),claimOrder),db,archive))
+  /** The worker's configuration of a case: annotation continuations on, under the suite's claim order. */
+  protected def continuing(config: Config): Config = ClaimOrderFixtures.ordered(ModelFixtures.continuations(config),claimOrder)
+  /** One store for one case, with that configuration and the store's archive. */
+  protected def withStore(run: (Config,ContractStore,SessionArchive) => Unit): Unit = adapter.store(Fixtures.config())(f => run(continuing(f.config),f,f.archive))
+  /** What the job's lease (Running) or hold (Queued) has left on the store's clock. */
+  private def left(f: ContractStore,id: UUID): FiniteDuration = f.job(id).until.fold(Duration.Zero)(end => java.time.Duration.between(f.now,end).toNanos.nanos.max(Duration.Zero))
+  /** The store's time moves past the end of the job's lease: the next claim takes the Running job. */
+  protected def expire(f: ContractStore,id: UUID): Unit = f.advance(left(f,id)+1.second)
+  /** The store's time moves to the end of the job's hold: its next attempt has come. */
+  protected def due(f: ContractStore,id: UUID): Unit = f.advance(left(f,id))
+  protected final case class Job(state: String,error: Option[String],attempts: Int,transient: Int)
+  protected def job(f: ContractStore,id: UUID): Job = { val record=f.job(id); Job(record.state.toString,record.error,record.attempts,record.consecutive) }
+  /** The window's authorization rows in order: a reason (`continued` for a kept answer, `continued-unkept` for one recorded
+    * as the fifth non-final answer), `accepted(n)`, or `none`. */
+  protected def ledger(f: ContractStore,id: UUID,window: Int=0): List[String] = f.ledger(id,window).map { row =>
+    row.reason.map(reason => if(reason!=AnnotationAttempts.continuedReason) reason else if(row.kept) "continued" else "continued-unkept")
+      .orElse(row.accepted.map(continuations => s"accepted($continuations)")).getOrElse("none")
+  }
+  protected def logged(log: WorkerLog,prefix: String): List[String] = log.lines.filter(_.startsWith(prefix))
+  protected def resumedLine(id: UUID,window: Int,total: Int,covered: Int,fragments: Int,continuations: Int): String =
+    s"annotation partial resumed jobId=$id fence=\\d+ windowOrdinal=$window totalWindows=$total coveredFragments=$covered windowFragments=$fragments continuations=$continuations"
+  protected def discardedLine(id: UUID,reason: String,window: Int=0,total: Int=1): String =
+    s"annotation partial discarded jobId=$id fence=\\d+ windowOrdinal=$window totalWindows=$total reason=$reason"
+  protected def matching(log: WorkerLog,pattern: String): Int = log.lines.count(_.matches(pattern))
+  /** Runs a worker whose provider blocks in its `blocked`-th request (from 0) and cancels it there: what a killed process
+    * leaves, asserted equal to what the store kept of the job while the call was in flight; then the lease is passed. */
+  protected def killedIn(f: ContractStore,archive: SessionArchive,config: Config,id: UUID,blocked: Int)(script: (Int,Window,Option[Carry]) => IO[Decision]): Provider = {
+    val inFlight=Deferred.unsafe[IO,List[String]]
+    val provider=new Provider((n,window,previous) => if(n==blocked) IO.blocking(f.written(id)).flatMap(inFlight.complete) *> IO.never else script(n,window,previous))
+    val fiber=iteration(worker(archive,config,provider)).start.unsafeRunSync()
+    val before=inFlight.get.timeout(30.seconds).unsafeRunSync()
+    fiber.cancel.timeout(30.seconds).unsafeRunSync()
+    assertEquals(f.written(id),before,"the cancelled attempt wrote nothing after its call started")
+    expire(f,id)
+    provider
+  }
+  /** A product-written partial: answers `kept` (each a request's answer), then the next call is interrupted (held) and the
+    * hold's end reached. */
+  protected def kept(f: ContractStore,archive: SessionArchive,config: Config,owner: String,answers: List[Decision]): IngestReceipt = {
+    val receipt=archive.ingest(owner,source(texts(64)))
+    once(archive,config,new Provider((n,_,_) => if(n<answers.size) IO.pure(answers(n)) else interrupted))
+    assertEquals(f.partials(receipt.jobId).map(_.continuations),List(answers.size))
+    due(f,receipt.jobId)
+    receipt
+  }
+
+  /** G2-T2(c): a stop inside a fragment of the rest is rejected and the identical rest asked again; the job completes. */
+  protected def rejectedRest(f: ContractStore,config: Config,archive: SessionArchive): IngestReceipt = {
+    val receipt=archive.ingest("a",source(texts(64)))
+    val provider=new Provider((n,window,previous) => IO(n match {
+      case 0 => upTo(10,false)
+      case 1 => Decision(Vector(problem(Point(0,0),Point(5,1),true)))
+      case _ => whole(window,previous)
+    }))
+    once(archive,config,provider)
+    assertEquals(provider.seen.size,3); assertEquals(provider.seen(2),provider.seen(1))
+    assertEquals(ledger(f,receipt.jobId),List("continued","annotation-partition-incomplete","accepted(1)"))
+    assertEquals(job(f,receipt.jobId).state,"Complete")
+    receipt
+  }
+  test("G2-T2(a,c): kept, rejected and kept answers share the five non-final answers; a rejected rest is asked again unchanged") { withStore { (config,f,archive) =>
+    // (a) kept at 10, noncanonical, kept at 20, range, then a fifth boundary stop: exhausted after exactly five answers.
+    val exhausted=archive.ingest("a",source(texts(64)))
+    val five=new Provider((n,window,_) => IO(n match {
+      case 0 | 2 | 4 => upTo(10,n>0)
+      case 1 => Decision(Vector(problem(Point(0,0),Point(0,999),true)))
+      case _ => Decision(Vector(problem(Point(1,0),window.terminal,true)))
+    }))
+    once(archive,config,five)
+    assertEquals(five.seen.map(a => (a.position,a.fragments)),List((0,64),(10,54),(10,54),(20,44),(20,44)))
+    assertEquals(job(f,exhausted.jobId),Job("Failed",Some(AnnotationAttempts.exhaustedCode),1,0))
+    assertEquals(ledger(f,exhausted.jobId),List("continued","annotation-coordinate-noncanonical","continued","annotation-partition-range","continued-unkept"))
+    assertEquals(f.partials(exhausted.jobId).map(p => (p.covered,p.continuations,p.stops)),List((20,2,List(10,20))))
+    // (c) a stop inside a fragment of the rest: rejected, and the identical rest is asked again.
+    rejectedRest(f,config,archive)
+  }}
+
+  test("G2-T2(b): interrupted authorizations, kept and rejected answers across fresh workers: every claim resumes the rest, ten authorizations end the window") { withStore { (config,f,archive) =>
+    val receipt=archive.ingest("a",source(texts(64))); val id=receipt.jobId
+    // Per claim: its answers, then an interrupted call (SMALL holds the job and refunds the claim; the fourth claim's
+    // worker is killed instead and the store's time moved past its lease).
+    val claims=List(List(upTo(10,false)),List(Decision(Vector(problem(Point(0,0),Point(0,1),true)))),List(upTo(10,true)),Nil,List(Decision(Vector(problem(Point(2,0),Point(9,0),true)))),Nil)
+    val firsts=claims.zipWithIndex.map { (answers,claim) =>
+      val script: (Int,Window,Option[Carry]) => IO[Decision] = (n,_,_) => if(n<answers.size) IO.pure(answers(n)) else interrupted
+      val provider=if(claim==3) killedIn(f,archive,config,id,answers.size)(script) else { val value=new Provider(script); once(archive,config,value); due(f,id); value }
+      (provider.seen.head.position,provider.seen.size)
+    }
+    assertEquals(firsts,List((0,2),(10,2),(10,2),(20,1),(20,2),(20,1)))
+    val last=new Provider((_,_,_) => IO.raiseError(new AssertionError("an eleventh authorization")))
+    once(archive,config,last)
+    assertEquals(last.seen,Nil)
+    assertEquals(job(f,id).copy(transient=0),Job("Failed",Some(AnnotationAttempts.reservationExhaustedCode),2,0))
+    assertEquals(ledger(f,id),List("continued","none","annotation-partition-incomplete","none","continued","none","none","annotation-partition-range","none","none"))
+  }}
+
+  test("G2-T2(d) + G2-T17: the fifth boundary stop is the fifth non-final answer, recorded without a partial; a crash before the failure record ends exhausted on the next claim") { withStore { (config,f,archive) =>
+    val receipt=archive.ingest("a",source(texts(64))); val id=receipt.jobId
+    val stops=new Provider((n,_,_) => IO.pure(upTo(10,n>0)))
+    // The process dies after the fifth reason commits and before the failure is recorded: the job keeps its lease.
+    val crashing=new ForwardingArchive(archive) { override def fail(c: Claim,code: String,stage: IndexingStage): Unit = throw new java.io.IOException("synthetic crash before failAt") }
+    once(crashing,config,stops)
+    assertEquals(stops.seen.map(_.position),List(0,10,20,30,40))
+    assertEquals(ledger(f,id),List("continued","continued","continued","continued","continued-unkept"))
+    assertEquals(f.partials(id).map(p => (p.covered,p.continuations,p.stops)),List((40,4,List(10,20,30,40))))
+    assertEquals(job(f,id).state,"Running")
+    val partial=f.partials(id); expire(f,id)
+    val log=new WorkerLog; val none=new Provider((_,_,_) => IO.raiseError(new AssertionError("a sixth call")))
+    once(archive,config,none,log)
+    assertEquals((none.seen,logged(log,"annotation partial")),(Nil,Nil))
+    assertEquals(job(f,id).copy(attempts=0),Job("Failed",Some(AnnotationAttempts.exhaustedCode),0,0))
+    assertEquals(f.partials(id),partial)
+    // Nine interrupted reservations, then a boundary stop: the tenth authorization is the last.
+    val filled=archive.ingest("a",source(texts(64)))
+    val claim=claimed(archive,archive.knownProfiles,ClaimScope.Owner("a"),300).get
+    val key=IndexCheckpoints.annotation(claim,0,Json.arr(windows(source(texts(64)))(0).sourceJson,Json.Null))
+    (1 to 9).foreach(attempt => assertEquals(archive.reserveAnnotation(claim,key),AnnotationReservation.Reserved(attempt)))
+    expire(f,filled.jobId)
+    val tenth=new Provider((n,_,_) => if(n==0) IO.pure(upTo(10,false)) else IO.raiseError(new AssertionError("an eleventh authorization")))
+    once(archive,config,tenth)
+    assertEquals(tenth.seen.size,1)
+    assertEquals(job(f,filled.jobId).error,Some(AnnotationAttempts.reservationExhaustedCode))
+    assertEquals(ledger(f,filled.jobId),List.fill(9)("none"):+"continued")
+  }}
+
+  /** What a reader sees of an owner's published session, without the ids of its run: its passages and its chunks. */
+  private def readable(f: ContractStore,owner: String,session: UUID): (List[PassageInfo],List[Chunk]) = {
+    val view=f.archive.session(owner,session).view; val none=new UUID(0,0)
+    (f.reader.passages(owner,session,0,100,Some(view)).passages.map(_.copy(id=none)),f.chunks(owner,session,view).chunks.map(_.copy(id=none,sessionId=none)))
+  }
+  /** G2-T4, the lost worker: a window kept at (40,0) whose worker is killed while the rest is asked, resumed by a fresh
+    * worker, and a reference job of the same source (owner b) whose window is one answer of the same parts: a reader sees
+    * the same passages and chunks of both. Returns the two receipts. */
+  protected def resumedRest(f: ContractStore,config: Config,archive: SessionArchive): (IngestReceipt,IngestReceipt) = {
+    val request=source(texts(64)); val window=windows(request)(0); val kept=Vector(problem(Point(0,0),Point(40,0),false))
+    val receipt=archive.ingest("a",request)
+    killedIn(f,archive,config,receipt.jobId,1)((_,_,_) => IO.pure(Decision(kept)))
+    assertEquals(ledger(f,receipt.jobId),List("continued","none"))
+    val log=new WorkerLog; val provider=new Provider((_,window,previous) => IO.pure(whole(window,previous)))
+    once(archive,config,provider,log)
+    assertEquals(matching(log,resumedLine(receipt.jobId,0,1,40,64,1)),1)
+    assertEquals(provider.seen,List(Asked(40,0,24,carried(start,window,kept))))
+    assertEquals(ledger(f,receipt.jobId),List("continued","none","accepted(1)"))
+    assertEquals((f.partials(receipt.jobId),f.chainMarkers(receipt.jobId)),(Nil,Nil))
+    val reference=archive.ingest("b",request.copy(requestId=UUID.randomUUID()))
+    once(archive,config,new Provider((_,window,_) => IO.pure(Decision(kept:+problem(Point(40,0),window.terminal,true)))))
+    assertEquals(readable(f,"a",receipt.sessionId),readable(f,"b",reference.sessionId))
+    (receipt,reference)
+  }
+  test("G2-T4: a worker lost while the rest is asked leaves what a kill leaves; a fresh worker resumes the same rest") { withStore { (config,f,archive) =>
+    resumedRest(f,config,archive)
+    // The kept answer's write fails before it commits: nothing is kept and the next claim asks the whole window.
+    val lost=archive.ingest("a",source(texts(64)))
+    val failing=new ForwardingArchive(archive) {
+      override def continueAnnotation(c: Claim,key: CheckpointKey,attempt: Int,partial: AnnotationPartial): Int = throw unavailable
+    }
+    once(failing,config,new Provider((_,_,_) => IO.pure(upTo(40,false))))
+    assertEquals((ledger(f,lost.jobId),f.partials(lost.jobId)),(List("none"),Nil))
+    due(f,lost.jobId)
+    val full=new Provider((_,window,previous) => IO.pure(whole(window,previous)))
+    once(archive,config,full)
+    assertEquals(full.seen.map(a => (a.position,a.fragments)),List((0,64)))
+    assertEquals(ledger(f,lost.jobId),List("none","accepted(0)"))
+  }}
+
+  /** A provider whose every request for the rest of a window (of 64 fragments) finds the window's kept answer committed. */
+  protected def afterKept(f: ContractStore,id: => UUID)(script: (Int,Window,Option[Carry]) => IO[Decision]): Provider = new Provider((n,window,previous) =>
+    IO.blocking(f.partials(id)).flatMap { stored =>
+      IO(if(window.fragments.size<64) assertEquals(stored.map(_.covered),List(window.fragments.head.messagePosition))) *> script(n,window,previous)
+    })
+  /** The whole window is kept at (10,0), its rest answered whole. */
+  protected def tenThenRest(n: Int,window: Window,previous: Option[Carry]): IO[Decision] = IO.pure(if(window.fragments.size==64) upTo(10,false) else whole(window,previous))
+  test("G2-T8(b,c,d): paid writes on SMALL's path: an ambiguous acceptance, an ambiguous continuation and a write after a re-claim; no rest before its kept answer commits") { withStore { (config,f,archive) =>
+    // (b) The acceptance commits and its acknowledgement is lost: the next claim finds the window accepted, no call.
+    val b=archive.ingest("a",source(texts(64)))
+    val ambiguous=new ForwardingArchive(archive) {
+      override def acceptAnnotation(c: Claim,key: CheckpointKey,attempt: Int,continuations: Int,value: Json): Unit = { super.acceptAnnotation(c,key,attempt,continuations,value); throw unavailable }
+    }
+    once(ambiguous,config,afterKept(f,b.jobId)(tenThenRest))
+    assertEquals((job(f,b.jobId).state,ledger(f,b.jobId),f.partials(b.jobId),f.chainMarkers(b.jobId)),("Queued",List("continued","accepted(1)"),Nil,Nil))
+    due(f,b.jobId); val bAgain=afterKept(f,b.jobId)(tenThenRest); once(archive,config,bAgain)
+    assertEquals((bAgain.seen,job(f,b.jobId).state),(Nil,"Complete"))
+    // (c) The kept answer commits and its acknowledgement is lost: the next claim resumes; the kept call is not repeated.
+    val c=archive.ingest("a",source(texts(64)))
+    val continuedAmbiguously=new ForwardingArchive(archive) {
+      override def continueAnnotation(x: Claim,key: CheckpointKey,attempt: Int,partial: AnnotationPartial): Int = { super.continueAnnotation(x,key,attempt,partial); throw unavailable }
+    }
+    val cFirst=afterKept(f,c.jobId)(tenThenRest); once(continuedAmbiguously,config,cFirst)
+    due(f,c.jobId); val cAgain=afterKept(f,c.jobId)(tenThenRest); once(archive,config,cAgain)
+    assertEquals((cFirst.seen.map(_.position),cAgain.seen.map(_.position),ledger(f,c.jobId)),(List(0),List(10),List("continued","accepted(1)")))
+    // (d) The lease ends and another claim takes the job before the second kept answer is written: stale-claim, nothing
+    // written; the next claim resumes from the first.
+    val d=archive.ingest("a",source(texts(64)))
+    val overtaken=new ForwardingArchive(archive) {
+      override def continueAnnotation(x: Claim,key: CheckpointKey,attempt: Int,partial: AnnotationPartial): Int = {
+        if(partial.continuations==2) {
+          expire(f,x.jobId)
+          require(claimed(archive,archive.knownProfiles,ClaimScope.Owner("a"),300).nonEmpty,"the other claim")
+        }
+        super.continueAnnotation(x,key,attempt,partial)
+      }
+    }
+    once(overtaken,config,afterKept(f,d.jobId)((n,_,_) => IO.pure(upTo(10,n>0))))
+    assertEquals((ledger(f,d.jobId),f.partials(d.jobId).map(_.covered),job(f,d.jobId).state),(List("continued","none"),List(10),"Running"))
+    expire(f,d.jobId); val dAgain=afterKept(f,d.jobId)(tenThenRest); once(archive,config,dAgain)
+    assertEquals((dAgain.seen.map(_.position),ledger(f,d.jobId)),(List(10),List("continued","none","accepted(1)")))
+  }}
+
+  test("G2-T14 (load miss): a newer revision arriving before an older leased job loads a window without a partial leaves today's authority: the window is annotated and the job publishes") { withStore { (config,f,archive) =>
+    val request=source(texts(128)); val receipt=archive.ingest("a",request)
+    val appending=new ForwardingArchive(archive) {
+      override def loadPartial(c: Claim,key: CheckpointKey): PartialLoad = {
+        if(key.window==1) archive.ingest("a",append(request,texts(129),1))
+        super.loadPartial(c,key)
+      }
+    }
+    once(appending,config,new Provider((_,window,previous) => IO.pure(whole(window,previous))))
+    assertEquals((job(f,receipt.jobId).state,ledger(f,receipt.jobId,1),archive.session("a",receipt.sessionId).indexedRevision),("Complete",List("accepted(0)"),Some(1)))
+  }}
+
+  test("G2-T15: an acceptance after a resumed rest is progress: a transient failure that follows is the first of a new streak") { withStore { (config,f,archive) =>
+    val receipt=kept(f,archive,config,"a",List(upTo(10,false)))
+    // The streak one short of its limit: after the hold `kept` left (the first), a transient failure recorded for each of
+    // the next claims, which commit nothing, and each hold's end reached.
+    (2 until Jobs.transientBackoff.limit).foreach { count =>
+      val claim=claimed(archive,archive.knownProfiles,ClaimScope.Owner("a"),300).get
+      archive.holdTransient(claim,None,Deadline.now+30.seconds) match {
+        case TransientOutcome.Held(consecutive,_) => assertEquals(consecutive,count)
+        case other => fail(s"not held: $other")
+      }
+      due(f,receipt.jobId)
+    }
+    assertEquals(job(f,receipt.jobId),Job("Queued",Some(Jobs.transientCode),0,Jobs.transientBackoff.limit-1))
+    val failing=new Embedder {
+      def query(owner: String,text: String): IO[List[Double]] = IO.raiseError(new AssertionError("no query embedding"))
+      def documents(owner: String,text: List[String]): IO[List[List[Double]]] = IO.raiseError(unavailable)
+    }
+    assert(iteration(worker(archive,config,new Provider((_,window,previous) => IO.pure(whole(window,previous))),embedding=failing)).unsafeRunSync())
+    assertEquals((job(f,receipt.jobId).copy(attempts=0),ledger(f,receipt.jobId)),(Job("Queued",Some(Jobs.transientCode),0,1),List("continued","none","accepted(1)")))
+  }}
+
+  /** A failure of a window's paid-answer write: the throwable the write raises and what the job meets (held: SMALL's
+    * transient hold; failed: the failure recorded; raised: a fatal fault ends the worker run). */
+  protected final case class WriteFailure(name: String,error: () => Throwable,outcome: String)
+  // What a paid write raises to the worker: a storage failure of each class (the worker decides on the class alone: a
+  // transient one holds the job, any other is recorded as a failure; which failure of a store is of which class is its
+  // adapter's, for PostgreSQL PostgresFailuresTest's), a claim found stale, a non-fatal error that is no storage failure,
+  // and a fatal fault.
+  protected val writeFailures: List[WriteFailure] = StorageFailureClass.values.toList.map { failureClass =>
+    WriteFailure(s"storage failure $failureClass",() => StorageFailure(failureClass,None,new java.io.IOException("synthetic storage failure")),if(Worker.transientClasses(failureClass)) "held" else "failed")
+  }:::List(
+    WriteFailure("stale claim",() => DomainError("stale-claim","indexing claim is no longer current"),"failed"),
+    WriteFailure("non-transient error",() => new IllegalStateException("synthetic write failure"),"failed"),
+    WriteFailure("fatal fault",() => DomainError("internal","synthetic invariant"),"raised"))
+  /** What a failed paid write left: how the job met it, the job as the store kept it then (and whether it had a hold or a
+    * lease), its ledger and partials, the worker's lines, and what the next claim asked. */
+  protected final case class WriteOutcome(outcome: String,row: JobRecord,timed: Boolean,ledger: List[String],partials: Int,lines: List[String],next: List[(Int,Int)])
+  /** One window (64 fragments) whose paid write fails once with `failure`: kept at (10,0), the write continueAnnotation
+    * (`continued`), or answered whole, the write acceptAnnotation with continuations 0; then the job is made claimable
+    * again and the next claim completes it. `read`: what the caller reads of the job beside, right after the failed write. */
+  protected def failedWrite[A](f: ContractStore,config: Config,archive: SessionArchive,failure: WriteFailure,continued: Boolean)(read: UUID => A): (WriteOutcome,A) = {
+    def normalized(line: String): String = line.replaceAll("jobId=\\S+","jobId=J").replaceAll("fence=\\d+","fence=F").replaceAll("nextAttemptAt=\\S+","nextAttemptAt=T")
+    val receipt=archive.ingest("a",source(texts(64))); val id=receipt.jobId
+    val armed=new java.util.concurrent.atomic.AtomicBoolean(true); val log=new WorkerLog
+    val failing=new ForwardingArchive(archive) {
+      override def continueAnnotation(c: Claim,key: CheckpointKey,attempt: Int,partial: AnnotationPartial): Int =
+        if(continued && armed.getAndSet(false)) throw failure.error() else super.continueAnnotation(c,key,attempt,partial)
+      override def acceptAnnotation(c: Claim,key: CheckpointKey,attempt: Int,continuations: Int,value: Json): Unit =
+        if(!continued && continuations==0 && armed.getAndSet(false)) throw failure.error() else super.acceptAnnotation(c,key,attempt,continuations,value)
+    }
+    val answers=new Provider((_,window,previous) => IO.pure(if(continued) upTo(10,false) else whole(window,previous)))
+    val result=iteration(worker(failing,config,answers,log)).attempt.unsafeRunSync()
+    val row=f.job(id); val observed=read(id)
+    // The job is made claimable again: a held job's next attempt has come, a raised one's lease ended.
+    val outcome=result match {
+      case Left(error: DomainError) if error.code=="internal" => expire(f,id); "raised"
+      case Left(error) => throw error
+      case Right(claimed) =>
+        assert(claimed,"a job was claimed")
+        if(row.error.contains(Jobs.transientCode)) { due(f,id); "held" } else "failed"
+    }
+    val state=(ledger(f,id),f.partials(id).size,log.lines.map(normalized))
+    val next=new Provider((_,window,previous) => IO.pure(whole(window,previous)))
+    once(archive,config,next)
+    assertEquals((armed.get,job(f,id).state),(false,"Complete"),failure.name)
+    (WriteOutcome(outcome,row.copy(until=None),row.until.nonEmpty,state._1,state._2,state._3,next.seen.map(a => (a.position,a.fragments))),observed)
+  }
+  test("SWITCH S7: a failed continueAnnotation is the failed write of an accepted answer (acceptAnnotation, continuations 0), per failure class: same job row, held/failed/raised, log lines (no window failed line) and next claim, which asks the whole window: the kept answer is lost with its write") { withStore { (config,f,archive) =>
+    val outcomes=writeFailures.map(failure => (failure,failedWrite(f,config,archive,failure,true)(_ => ())._1,failedWrite(f,config,archive,failure,false)(_ => ())._1))
+    assertEquals(outcomes.collect { case (failure,kept,accepted) if kept!=accepted => s"${failure.name}: kept answer's write $kept, accepted answer's write $accepted" },Nil)
+    outcomes.foreach { (failure,kept,_) =>
+      assertEquals((kept.outcome,kept.ledger,kept.partials,kept.next),(failure.outcome,List("none"),0,List((0,64))),failure.name)
+      assertEquals(kept.lines.filter(_.startsWith("window failed")),Nil,failure.name)
+      failure.outcome match {
+        case "held" => assert(kept.lines.exists(_.matches("job held jobId=J code=database-transient .* stage=none consecutive=1 .*")),s"${failure.name}: ${kept.lines}")
+        case "failed" => assert(kept.lines.exists(_.startsWith("job failed jobId=J code=")),s"${failure.name}: ${kept.lines}")
+        case _ => ()
+      }
+    }
+  }}
+}
+final class AnnotationContinuationDummyTest extends AnnotationContinuationContract(MemoryAdapter)
+/** The contract on PostgreSQL, and the cases of G2-T1 … G2-T18 (without T6, ProblemPassageHttpTest's, and T10, the real
+  * previous binary, run outside this suite) and of SWITCH (`indexing.annotationContinuations` off, the default, and across a
+  * change of it) that only PostgreSQL has, each for what it arranges or reads:
+  *  - G2-T1 and the "on PostgreSQL" cases of G2-T2(c) and G2-T4: what a job stored and published, compared row by row by SQL;
+  *  - G2-T3, T9, T12, T18 + T16, SWITCH off (changed input; warnings): stored rows rewritten by SQL into what no port writes;
+  *  - G2-T5, T11, T14, SWITCH (iii): accepted work reused across runs and revisions, incremental publication, jobs set by SQL;
+  *  - G2-T14 (accept), (reject), SWITCH (ii): a superseded job loses its partials and markers, which the in-memory archive keeps;
+  *  - G2-T7, SWITCH (i), down-031: scripts run through `psql` (annotation-counts.sql, down-031) and the schema they leave;
+  *  - G2-T8(a): an acceptance that fails inside its transaction, by a trigger;
+  *  - G2-T13: a second Database with another model configuration, the owners' targets moved by SQL;
+  *  - SWITCH off (boundary stop): no row or column of migration 031, and the search rows;
+  *  - SWITCH (ii) at start: what a start (Database.initialize) ends and deletes, with holds set by SQL;
+  *  - "SWITCH S7 on PostgreSQL": `transient_range`, the publication's own column, which no port reads.
+  * These cases read the job, its ledger, its partials and its markers through the store (`f`), as the contract's do; `db` is
+  * the store's database, for their own SQL. */
+class AnnotationContinuationTest extends AnnotationContinuationContract(PostgresAdapter) {
+  /** The store of a PostgreSQL-only case, its database and its archive; the worker's configuration is the contract's. */
+  private def database(run: (Config,PostgresStore,Database,PostgresArchive) => Unit): Unit =
+    PostgresAdapter.database(Fixtures.config())(f => run(continuing(f.config),f,f.db,f.postgres))
+  // The PostgreSQL-only cases end one job's lease or hold by SQL, as before the contract: G2-T7 has to (several of its jobs
+  // are held at once, and ContractStore.advance moves every job's time).
   private def expire(db: Database,job: UUID): Unit = db.transaction { c => Sql.exec(c,"UPDATE ch_jobs SET lease_until=clock_timestamp()-interval '1 second' WHERE id=?",job); () }
   /** A held job's next attempt has come. */
   private def due(db: Database,job: UUID): Unit = db.transaction { c => Sql.exec(c,"UPDATE ch_jobs SET lease_until=clock_timestamp() WHERE id=? AND state='Queued'",job); () }
-  private final case class Job(state: String,error: Option[String],attempts: Int,transient: Int)
-  private def job(db: Database,id: UUID): Job = db.transaction(c => Sql.one(c,"SELECT state,error,attempts,transient_failures FROM ch_jobs WHERE id=?",id)(r => Job(r.getString(1),Option(r.getString(2)),r.getInt(3),r.getInt(4))).get)
-  /** The window's authorization rows in order: a reason (`continued` for a kept answer, `continued-unkept` for one recorded
-    * as the fifth non-final answer), `accepted(n)`, or `none`. */
-  private def ledger(db: Database,id: UUID,window: Int=0): List[String] = db.transaction(c => Sql.rows(c,"""SELECT rejection_reason,accepted_continuations,continued_kept_hash IS NOT NULL
-      FROM ch_annotation_attempts WHERE job_id=? AND window_ordinal=? ORDER BY retry_epoch,attempt""",id,window) { r =>
-    Option(r.getString(1)).map(reason => if(reason!=AnnotationAttempts.continuedReason) reason else if(r.getBoolean(3)) "continued" else "continued-unkept")
-      .orElse(Option(r.getObject(2)).map(_ => s"accepted(${r.getInt(2)})")).getOrElse("none")
-  })
   private def chains(db: Database,id: UUID): List[UUID] = db.transaction(c => Sql.rows(c,"SELECT DISTINCT chain_id FROM ch_annotation_attempts WHERE job_id=? AND chain_id IS NOT NULL",id)(_.getObject(1,classOf[UUID])))
-  private final case class Partial(window: Int,covered: Int,continuations: Int,stops: List[Int],chain: UUID,attempt: Int)
-  private def partials(db: Database,id: UUID): List[Partial] = db.transaction(c => Sql.rows(c,"""SELECT window_ordinal,covered_fragments,continuations,array_to_string(stops,','),chain_id,attempt
-      FROM ch_annotation_partials WHERE job_id=? ORDER BY run_id,retry_epoch,window_ordinal""",id) { r =>
-    Partial(r.getInt(1),r.getInt(2),r.getInt(3),r.getString(4).split(',').toList.map(_.toInt),r.getObject(5,classOf[UUID]),r.getInt(6))
-  })
-  /** The windows' chain markers (None: cleared). */
-  private def markers(db: Database,id: UUID): List[Option[UUID]] = db.transaction(c => Sql.rows(c,"SELECT active_chain FROM ch_annotation_active_chains WHERE job_id=? ORDER BY window_ordinal",id)(r => Option(r.getObject(1,classOf[UUID]))))
-  /** Everything an attempt writes: the job row, the ledger, partials and markers. */
-  private def written(db: Database,id: UUID): List[String] = db.transaction { c =>
-    Sql.rows(c,"SELECT concat_ws('|',state,attempts,fence,error,failure_stage,transient_failures,transient_range,lease_until,completed_windows,total_windows) FROM ch_jobs WHERE id=?",id)(_.getString(1))++
-      Sql.rows(c,"SELECT concat_ws('|',retry_epoch,window_ordinal,attempt,fence,rejection_reason,accepted_continuations,continued_kept_hash,chain_id) FROM ch_annotation_attempts WHERE job_id=? ORDER BY 1",id)(_.getString(1))++
-      Sql.rows(c,"SELECT row_to_json(p)::text FROM ch_annotation_partials p WHERE job_id=? ORDER BY 1",id)(_.getString(1))++
-      Sql.rows(c,"SELECT row_to_json(m)::text FROM ch_annotation_active_chains m WHERE job_id=? ORDER BY 1",id)(_.getString(1))++
-      Sql.rows(c,"SELECT concat_ws('|',stage,window_ordinal,part,output_hash) FROM ch_index_checkpoints WHERE job_id=? ORDER BY 1",id)(_.getString(1))
-  }
   /** The published rows of a session without ids: passages, chunks and search rows; with `checkpoints`, the job's accepted
     * annotations. */
   private def published(db: Database,session: UUID,job: Option[UUID]=None): List[String] = db.transaction { c =>
@@ -118,12 +417,6 @@ class AnnotationContinuationTest extends munit.FunSuite {
       (SELECT count(DISTINCT id) FROM ch_search_chunks WHERE generation=s.published),(SELECT count(*) FROM ch_search_chunks WHERE generation=s.published) FROM ch_sources s WHERE s.id=?""",session)(r => List(r.getLong(1),r.getLong(2),r.getLong(3),r.getLong(4))).get
     assert(counts.head>0 && counts.distinct.size==1,counts.toString)
   }
-  private def logged(log: WorkerLog,prefix: String): List[String] = log.lines.filter(_.startsWith(prefix))
-  private def resumedLine(id: UUID,window: Int,total: Int,covered: Int,fragments: Int,continuations: Int): String =
-    s"annotation partial resumed jobId=$id fence=\\d+ windowOrdinal=$window totalWindows=$total coveredFragments=$covered windowFragments=$fragments continuations=$continuations"
-  private def discardedLine(id: UUID,reason: String,window: Int=0,total: Int=1): String =
-    s"annotation partial discarded jobId=$id fence=\\d+ windowOrdinal=$window totalWindows=$total reason=$reason"
-  private def matching(log: WorkerLog,pattern: String): Int = log.lines.count(_.matches(pattern))
   /** While `run` runs, the first statement `event` on `table` fails inside its transaction with SQLSTATE 57014 (transient). */
   private def failOnce(db: Database,table: String,event: String)(run: => Unit): Unit = {
     def drop(): Unit = db.transaction { c => Sql.exec(c,"DROP FUNCTION IF EXISTS ch_test_fail() CASCADE"); Sql.exec(c,"DROP SEQUENCE IF EXISTS ch_test_failures"); () }
@@ -135,20 +428,8 @@ class AnnotationContinuationTest extends munit.FunSuite {
     }
     try run finally drop()
   }
-  /** Runs a worker whose provider blocks in its `blocked`-th request (from 0) and cancels it there: what a killed process
-    * leaves, asserted equal to the database state while the call was in flight. */
-  private def killedIn(db: Database,archive: SessionArchive,config: Config,id: UUID,blocked: Int)(script: (Int,Window,Option[Carry]) => IO[Decision]): Provider = {
-    val inFlight=Deferred.unsafe[IO,List[String]]
-    val provider=new Provider((n,window,previous) => if(n==blocked) IO.blocking(written(db,id)).flatMap(inFlight.complete) *> IO.never else script(n,window,previous))
-    val fiber=iteration(worker(archive,config,provider)).start.unsafeRunSync()
-    val before=inFlight.get.timeout(30.seconds).unsafeRunSync()
-    fiber.cancel.timeout(30.seconds).unsafeRunSync()
-    assertEquals(written(db,id),before,"the cancelled attempt wrote nothing after its call started")
-    expire(db,id)
-    provider
-  }
 
-  test("G2-T1: an answer kept at a fragment boundary is completed by a request for the rest of the window; the window equals one answer of the same parts") { database { (config,db,archive) =>
+  test("G2-T1: an answer kept at a fragment boundary is completed by a request for the rest of the window; the window equals one answer of the same parts") { database { (config,f,db,archive) =>
     // Window 0 (64 fragments) stops at (40,0); a non-ASCII message split across fragments 38 and 39 stops between them;
     // a Context-only prefix of window 1 asks the rest with the window's incoming carry.
     final case class Variant(request: IngestRequest,window: Int,stop: Int,kept: Vector[Part],rest: (Window,Option[Carry]) => Decision)
@@ -171,94 +452,25 @@ class AnnotationContinuationTest extends munit.FunSuite {
       }
       val receipt=archive.ingest("a",variant.request); val provider=new Provider(answer(true))
       once(archive,config,provider)
-      assertEquals(job(db,receipt.jobId).state,"Complete")
+      assertEquals(job(f,receipt.jobId).state,"Complete")
       val asked=provider.seen.drop(variant.window)
       val first=target.fragments(variant.stop)
       assertEquals(asked(1),Asked(first.messagePosition,first.byteStart,target.fragments.size-variant.stop,carried(before,target,variant.kept)))
       val after=ProblemPassages.accept(before,target,merged).state
       assertEquals(asked(2).previous,after.carry.map(ProblemPassages.carryJson))
-      assertEquals(ledger(db,receipt.jobId,variant.window),List("continued","accepted(1)"))
-      assertEquals(partials(db,receipt.jobId),Nil)
+      assertEquals(ledger(f,receipt.jobId,variant.window),List("continued","accepted(1)"))
+      assertEquals(f.partials(receipt.jobId),Nil)
       val reference=archive.ingest("b",variant.request.copy(requestId=UUID.randomUUID()))
       once(archive,config,new Provider(answer(false)))
       assertEquals(published(db,receipt.sessionId,Some(receipt.jobId)),published(db,reference.sessionId,Some(reference.jobId)))
     }
   }}
 
-  test("G2-T2(a,c): kept, rejected and kept answers share the five non-final answers; a rejected rest is asked again unchanged") { database { (config,db,archive) =>
-    // (a) kept at 10, noncanonical, kept at 20, range, then a fifth boundary stop: exhausted after exactly five answers.
-    val exhausted=archive.ingest("a",source(texts(64)))
-    val five=new Provider((n,window,_) => IO(n match {
-      case 0 | 2 | 4 => upTo(10,n>0)
-      case 1 => Decision(Vector(problem(Point(0,0),Point(0,999),true)))
-      case _ => Decision(Vector(problem(Point(1,0),window.terminal,true)))
-    }))
-    once(archive,config,five)
-    assertEquals(five.seen.map(a => (a.position,a.fragments)),List((0,64),(10,54),(10,54),(20,44),(20,44)))
-    assertEquals(job(db,exhausted.jobId),Job("Failed",Some(AnnotationAttempts.exhaustedCode),1,0))
-    assertEquals(ledger(db,exhausted.jobId),List("continued","annotation-coordinate-noncanonical","continued","annotation-partition-range","continued-unkept"))
-    assertEquals(partials(db,exhausted.jobId).map(p => (p.covered,p.continuations,p.stops)),List((20,2,List(10,20))))
-    // (c) a stop inside a fragment of the rest: rejected, and the identical rest is asked again.
-    val receipt=archive.ingest("a",source(texts(64)))
-    val provider=new Provider((n,window,previous) => IO(n match {
-      case 0 => upTo(10,false)
-      case 1 => Decision(Vector(problem(Point(0,0),Point(5,1),true)))
-      case _ => whole(window,previous)
-    }))
-    once(archive,config,provider)
-    assertEquals(provider.seen.size,3); assertEquals(provider.seen(2),provider.seen(1))
-    assertEquals(ledger(db,receipt.jobId),List("continued","annotation-partition-incomplete","accepted(1)"))
-    assertEquals(job(db,receipt.jobId).state,"Complete"); searchRowsAreChunks(db,receipt.sessionId)
+  test("G2-T2(c) on PostgreSQL: the search rows of a job completed after a rejected rest are its chunks, each once") { database { (config,f,db,archive) =>
+    searchRowsAreChunks(db,rejectedRest(f,config,archive).sessionId)
   }}
 
-  test("G2-T2(b): interrupted authorizations, kept and rejected answers across fresh workers: every claim resumes the rest, ten authorizations end the window") { database { (config,db,archive) =>
-    val receipt=archive.ingest("a",source(texts(64))); val id=receipt.jobId
-    // Per claim: its answers, then an interrupted call (SMALL holds the job and refunds the claim; the fourth claim's
-    // worker is killed instead and the lease moved past its end).
-    val claims=List(List(upTo(10,false)),List(Decision(Vector(problem(Point(0,0),Point(0,1),true)))),List(upTo(10,true)),Nil,List(Decision(Vector(problem(Point(2,0),Point(9,0),true)))),Nil)
-    val firsts=claims.zipWithIndex.map { (answers,claim) =>
-      val script: (Int,Window,Option[Carry]) => IO[Decision] = (n,_,_) => if(n<answers.size) IO.pure(answers(n)) else interrupted
-      val provider=if(claim==3) killedIn(db,archive,config,id,answers.size)(script) else { val value=new Provider(script); once(archive,config,value); due(db,id); value }
-      (provider.seen.head.position,provider.seen.size)
-    }
-    assertEquals(firsts,List((0,2),(10,2),(10,2),(20,1),(20,2),(20,1)))
-    val last=new Provider((_,_,_) => IO.raiseError(new AssertionError("an eleventh authorization")))
-    once(archive,config,last)
-    assertEquals(last.seen,Nil)
-    assertEquals(job(db,id).copy(transient=0),Job("Failed",Some(AnnotationAttempts.reservationExhaustedCode),2,0))
-    assertEquals(ledger(db,id),List("continued","none","annotation-partition-incomplete","none","continued","none","none","annotation-partition-range","none","none"))
-  }}
-
-  test("G2-T2(d) + G2-T17: the fifth boundary stop is the fifth non-final answer, recorded without a partial; a crash before the failure record ends exhausted on the next claim") { database { (config,db,archive) =>
-    val receipt=archive.ingest("a",source(texts(64))); val id=receipt.jobId
-    val stops=new Provider((n,_,_) => IO.pure(upTo(10,n>0)))
-    // The process dies after the fifth reason commits and before the failure is recorded: the job keeps its lease.
-    val crashing=new ForwardingArchive(archive) { override def fail(c: Claim,code: String,stage: IndexingStage): Unit = throw new java.io.IOException("synthetic crash before failAt") }
-    once(crashing,config,stops)
-    assertEquals(stops.seen.map(_.position),List(0,10,20,30,40))
-    assertEquals(ledger(db,id),List("continued","continued","continued","continued","continued-unkept"))
-    assertEquals(partials(db,id).map(p => (p.covered,p.continuations,p.stops)),List((40,4,List(10,20,30,40))))
-    assertEquals(job(db,id).state,"Running")
-    val partial=partials(db,id); expire(db,id)
-    val log=new WorkerLog; val none=new Provider((_,_,_) => IO.raiseError(new AssertionError("a sixth call")))
-    once(archive,config,none,log)
-    assertEquals((none.seen,logged(log,"annotation partial")),(Nil,Nil))
-    assertEquals(job(db,id).copy(attempts=0),Job("Failed",Some(AnnotationAttempts.exhaustedCode),0,0))
-    assertEquals(partials(db,id),partial)
-    // Nine interrupted reservations, then a boundary stop: the tenth authorization is the last.
-    val filled=archive.ingest("a",source(texts(64)))
-    val claim=claimed(archive,archive.knownProfiles,ClaimScope.Owner("a"),300).get
-    val key=IndexCheckpoints.annotation(claim,0,Json.arr(windows(source(texts(64)))(0).sourceJson,Json.Null))
-    (1 to 9).foreach(attempt => assertEquals(archive.reserveAnnotation(claim,key),AnnotationReservation.Reserved(attempt)))
-    expire(db,filled.jobId)
-    val tenth=new Provider((n,_,_) => if(n==0) IO.pure(upTo(10,false)) else IO.raiseError(new AssertionError("an eleventh authorization")))
-    once(archive,config,tenth)
-    assertEquals(tenth.seen.size,1)
-    assertEquals(job(db,filled.jobId).error,Some(AnnotationAttempts.reservationExhaustedCode))
-    assertEquals(ledger(db,filled.jobId),List.fill(9)("none"):+"continued")
-  }}
-
-  test("G2-T3: boundary stops that break another rule are rejected for it and the window asked again; a rest starting elsewhere is a range; stored short partitions stay refused") { database { (config,db,archive) =>
+  test("G2-T3: boundary stops that break another rule are rejected for it and the window asked again; a rest starting elsewhere is a range; stored short partitions stay refused") { database { (config,f,db,archive) =>
     val request=source(texts(128)); val receipt=archive.ingest("a",request)
     val bad=Vector(
       Decision(Vector(problem(Point(0,0),Point(5,0),false),problem(Point(6,0),Point(10,0),false))),
@@ -276,8 +488,8 @@ class AnnotationContinuationTest extends munit.FunSuite {
     })
     once(archive,config,provider)
     assertEquals(provider.seen.map(a => (a.position,a.fragments)),List.fill(5)((0,64))++List((64,64),(64,64),(74,54),(74,54)))
-    assertEquals(ledger(db,receipt.jobId,0),List("annotation-partition-range","annotation-partition-range","annotation-context-metadata","annotation-continuation-without-problem","accepted(0)"))
-    assertEquals(ledger(db,receipt.jobId,1),List("annotation-part-count","continued","annotation-partition-range","accepted(1)"))
+    assertEquals(ledger(f,receipt.jobId,0),List("annotation-partition-range","annotation-partition-range","annotation-context-metadata","annotation-continuation-without-problem","accepted(0)"))
+    assertEquals(ledger(f,receipt.jobId,1),List("annotation-part-count","continued","annotation-partition-range","accepted(1)"))
     // A stored decision covering only (0,0)-(10,0): phase W refuses it (internal), so does the publication's replay.
     val short=CheckpointJson.decision(upTo(10,false))
     val stored=archive.ingest("c",source(texts(64)))
@@ -294,39 +506,16 @@ class AnnotationContinuationTest extends munit.FunSuite {
       }
     }
     once(corrupting,config,new Provider((_,window,previous) => IO.pure(whole(window,previous))))
-    assertEquals(job(db,replayed.jobId).copy(attempts=0),Job("Queued",Some("model-output"),0,0))
+    assertEquals(job(f,replayed.jobId).copy(attempts=0),Job("Queued",Some("model-output"),0,0))
     assertEquals(archive.session("b",replayed.sessionId).indexedRevision,None)
   }}
 
-  test("G2-T4: a worker lost while the rest is asked leaves what a kill leaves; a fresh worker resumes the same rest") { database { (config,db,archive) =>
-    val request=source(texts(64)); val window=windows(request)(0); val kept=Vector(problem(Point(0,0),Point(40,0),false))
-    val receipt=archive.ingest("a",request)
-    killedIn(db,archive,config,receipt.jobId,1)((_,_,_) => IO.pure(Decision(kept)))
-    assertEquals(ledger(db,receipt.jobId),List("continued","none"))
-    val log=new WorkerLog; val provider=new Provider((_,window,previous) => IO.pure(whole(window,previous)))
-    once(archive,config,provider,log)
-    assertEquals(matching(log,resumedLine(receipt.jobId,0,1,40,64,1)),1)
-    assertEquals(provider.seen,List(Asked(40,0,24,carried(start,window,kept))))
-    assertEquals(ledger(db,receipt.jobId),List("continued","none","accepted(1)"))
-    assertEquals((partials(db,receipt.jobId),markers(db,receipt.jobId)),(Nil,Nil))
-    val reference=archive.ingest("b",request.copy(requestId=UUID.randomUUID()))
-    once(archive,config,new Provider((_,window,_) => IO.pure(Decision(kept:+problem(Point(40,0),window.terminal,true)))))
+  test("G2-T4 on PostgreSQL: the job whose rest a fresh worker resumed stores and publishes the rows of one answer of the same parts: its accepted annotation, passages, chunks with their vectors and search rows") { database { (config,f,db,archive) =>
+    val (receipt,reference)=resumedRest(f,config,archive)
     assertEquals(published(db,receipt.sessionId,Some(receipt.jobId)),published(db,reference.sessionId,Some(reference.jobId)))
-    // The kept answer's write fails before it commits: nothing is kept and the next claim asks the whole window.
-    val lost=archive.ingest("a",source(texts(64)))
-    val failing=new ForwardingArchive(archive) {
-      override def continueAnnotation(c: Claim,key: CheckpointKey,attempt: Int,partial: AnnotationPartial): Int = throw connectionLost
-    }
-    once(failing,config,new Provider((_,_,_) => IO.pure(Decision(kept))))
-    assertEquals((ledger(db,lost.jobId),partials(db,lost.jobId)),(List("none"),Nil))
-    due(db,lost.jobId)
-    val full=new Provider((_,window,previous) => IO.pure(whole(window,previous)))
-    once(archive,config,full)
-    assertEquals(full.seen.map(a => (a.position,a.fragments)),List((0,64)))
-    assertEquals(ledger(db,lost.jobId),List("none","accepted(0)"))
   }}
 
-  test("G2-T5: a continued window is reused by a forced root republication and by an append's incremental publication; RetryJob drops a Failed job's partial") { database { (config,db,archive) =>
+  test("G2-T5: a continued window is reused by a forced root republication and by an append's incremental publication; RetryJob drops a Failed job's partial") { database { (config,f,db,archive) =>
     val first=source(texts(64)); val receipt=archive.ingest("a",first)
     def answer(n: Int,window: Window,previous: Option[Carry]): IO[Decision] = IO(if(window.fragments.size==64 && window.fragments.head.messagePosition%64==0 && n%2==0) upTo(30,previous.nonEmpty) else whole(window,previous))
     once(archive,config,new Provider(answer))
@@ -358,12 +547,12 @@ class AnnotationContinuationTest extends munit.FunSuite {
     // A Failed job holding a partial: RetryJob deletes it and the new epoch asks the whole window.
     val failed=archive.ingest("c",source(texts(64)))
     once(archive,config,new Provider((n,_,_) => IO.pure(if(n==0) upTo(10,false) else Decision(Vector(problem(Point(0,0),Point(0,1),true))))))
-    assertEquals((job(db,failed.jobId).state,partials(db,failed.jobId).size),("Failed",1))
+    assertEquals((job(f,failed.jobId).state,f.partials(failed.jobId).size),("Failed",1))
     archive.retry("c",failed.jobId)
-    assertEquals(partials(db,failed.jobId),Nil)
+    assertEquals(f.partials(failed.jobId),Nil)
     val full=new Provider((_,window,previous) => IO.pure(whole(window,previous)))
     once(archive,config,full)
-    assertEquals((full.seen.map(a => (a.position,a.fragments)),job(db,failed.jobId).state),(List((0,64)),"Complete"))
+    assertEquals((full.seen.map(a => (a.position,a.fragments)),job(f,failed.jobId).state),(List((0,64)),"Complete"))
   }}
 
   /** The counts script's lines for the jobs `ids` with the serving switch `continuations`, without the `ANNOTATION.` prefix,
@@ -380,7 +569,7 @@ class AnnotationContinuationTest extends munit.FunSuite {
     assertEquals((lines.headOption,lines.lastOption),(Some(s"ANNOTATION.continuations|$mode"),Some("ANNOTATION.result|complete")))
     lines.drop(1).dropRight(1).map(_.stripPrefix("ANNOTATION."))
   }
-  test("G2-T7: the counts script reports one-answer, continued, abandoned, rejected, no-outcome, open, invalid-or-inactive, stale, reused and unmarked windows exactly; a failed continuation write leaves nothing") { database { (config,db,archive) =>
+  test("G2-T7: the counts script reports one-answer, continued, abandoned, rejected, no-outcome, open, invalid-or-inactive, stale, reused and unmarked windows exactly; a failed continuation write leaves nothing") { database { (config,f,db,archive) =>
     def run(owner: String,request: IngestRequest,script: (Int,Window,Option[Carry]) => IO[Decision],settings: Config=config): IngestReceipt = { val receipt=archive.ingest(owner,request); once(archive,settings,new Provider(script)); receipt }
     val oneAnswer=run("a",source(texts(64)),(_,window,previous) => IO.pure(whole(window,previous)))
     val continued=run("a",source(texts(64)),(n,window,previous) => IO.pure(n match { case 0 => upTo(10,false); case 1 => Decision(Vector(problem(Point(0,0),Point(0,1),true))); case _ => whole(window,previous) }))
@@ -401,79 +590,32 @@ class AnnotationContinuationTest extends munit.FunSuite {
     // A continuation whose write fails inside its transaction leaves neither its reason nor a partial row.
     val unwritten=archive.ingest("c",source(texts(64)))
     failOnce(db,"ch_annotation_partials","INSERT") { once(archive,config,new Provider((_,_,_) => IO.pure(upTo(10,false)))) }
-    assertEquals((ledger(db,unwritten.jobId),partials(db,unwritten.jobId),markers(db,unwritten.jobId)),(List("none"),Nil,Nil))
+    assertEquals((ledger(f,unwritten.jobId),f.partials(unwritten.jobId),f.chainMarkers(unwritten.jobId)),(List("none"),Nil,Nil))
     val ids=List(oneAnswer,continued,open,abandoned,invalid,inactive,unmarked,next,unwritten).map(_.jobId)
-    assertEquals(job(db,next.jobId).state,"Complete"); assert(reused.jobId!=next.jobId)
-    assertEquals((ledger(db,unmarked.jobId),job(db,unmarked.jobId).state),(List("annotation-partition-incomplete","none"),"Complete"))
+    assertEquals(job(f,next.jobId).state,"Complete"); assert(reused.jobId!=next.jobId)
+    assertEquals((ledger(f,unmarked.jobId),job(f,unmarked.jobId).state),(List("annotation-partition-incomplete","none"),"Complete"))
     assertEquals(counts(config,ids,true),List(
       "jobs|9","windows.one_answer|3","windows.after_continuation|1","windows.accepted_unmarked|1","answers.continued|5","answers.abandoned|3",
       "answers.rejected|2","answers.rejected.annotation-partition-incomplete|2","authorizations.no_outcome|5",
       "chains.open|1","chains.invalid_or_inactive|2","chains.ignored_switch_off|0","chains.stale|0","windows.reused|1","answers|12","r|0.1667"))
   }}
 
-  test("G2-T8: paid writes on SMALL's path: a transient or ambiguous acceptance, an ambiguous continuation and a write after a re-claim; no rest before its kept answer commits") { database { (config,db,archive) =>
-    // Every request for the rest of a window finds its kept answer committed.
-    def provider(id: => UUID)(script: (Int,Window,Option[Carry]) => IO[Decision]): Provider = new Provider((n,window,previous) =>
-      IO.blocking(partials(db,id)).flatMap { stored =>
-        IO(if(window.fragments.size<64) assertEquals(stored.map(_.covered),List(window.fragments.head.messagePosition))) *> script(n,window,previous)
-      })
-    def tail(n: Int,window: Window,previous: Option[Carry]): IO[Decision] = IO.pure(if(window.fragments.size==64) upTo(10,false) else whole(window,previous))
-    // (a) The acceptance fails transiently inside its transaction: no checkpoint and no marker; the job is held and the
+  test("G2-T8(a): a paid write on SMALL's path: an acceptance that fails transiently inside its transaction; no rest before its kept answer commits") { database { (config,f,db,archive) =>
+    // The acceptance fails transiently inside its transaction: no checkpoint and no marker; the job is held and the
     // next claim asks the same rest once more.
-    val a=archive.ingest("a",source(texts(64))); val aCalls=provider(a.jobId)(tail)
+    val a=archive.ingest("a",source(texts(64))); val aCalls=afterKept(f,a.jobId)(tenThenRest)
     failOnce(db,"ch_annotation_partials","DELETE") { once(archive,config,aCalls) }
-    assertEquals((job(db,a.jobId).state,ledger(db,a.jobId),partials(db,a.jobId).map(_.covered)),("Queued",List("continued","none"),List(10)))
+    assertEquals((job(f,a.jobId).state,ledger(f,a.jobId),f.partials(a.jobId).map(_.covered)),("Queued",List("continued","none"),List(10)))
     assertEquals(db.transaction(c => Sql.one(c,"SELECT count(*) FROM ch_index_checkpoints WHERE job_id=?",a.jobId)(_.getInt(1))),Some(0))
-    due(db,a.jobId); val aAgain=provider(a.jobId)(tail); once(archive,config,aAgain)
-    assertEquals((aCalls.seen.size+aAgain.seen.size,aAgain.seen.map(_.position),ledger(db,a.jobId)),(3,List(10),List("continued","none","accepted(1)")))
-    // (b) The acceptance commits and its acknowledgement is lost: the next claim finds the window accepted, no call.
-    val b=archive.ingest("a",source(texts(64)))
-    val ambiguous=new ForwardingArchive(archive) {
-      override def acceptAnnotation(c: Claim,key: CheckpointKey,attempt: Int,continuations: Int,value: Json): Unit = { super.acceptAnnotation(c,key,attempt,continuations,value); throw connectionLost }
-    }
-    once(ambiguous,config,provider(b.jobId)(tail))
-    assertEquals((job(db,b.jobId).state,ledger(db,b.jobId),partials(db,b.jobId),markers(db,b.jobId)),("Queued",List("continued","accepted(1)"),Nil,Nil))
-    due(db,b.jobId); val bAgain=provider(b.jobId)(tail); once(archive,config,bAgain)
-    assertEquals((bAgain.seen,job(db,b.jobId).state),(Nil,"Complete"))
-    // (c) The kept answer commits and its acknowledgement is lost: the next claim resumes; the kept call is not repeated.
-    val c=archive.ingest("a",source(texts(64)))
-    val continuedAmbiguously=new ForwardingArchive(archive) {
-      override def continueAnnotation(x: Claim,key: CheckpointKey,attempt: Int,partial: AnnotationPartial): Int = { super.continueAnnotation(x,key,attempt,partial); throw connectionLost }
-    }
-    val cFirst=provider(c.jobId)(tail); once(continuedAmbiguously,config,cFirst)
-    due(db,c.jobId); val cAgain=provider(c.jobId)(tail); once(archive,config,cAgain)
-    assertEquals((cFirst.seen.map(_.position),cAgain.seen.map(_.position),ledger(db,c.jobId)),(List(0),List(10),List("continued","accepted(1)")))
-    // (d) The lease ends and another claim takes the job before the second kept answer is written: stale-claim, nothing
-    // written; the next claim resumes from the first.
-    val d=archive.ingest("a",source(texts(64)))
-    val overtaken=new ForwardingArchive(archive) {
-      override def continueAnnotation(x: Claim,key: CheckpointKey,attempt: Int,partial: AnnotationPartial): Int = {
-        if(partial.continuations==2) {
-          expire(db,x.jobId)
-          require(claimed(archive,archive.knownProfiles,ClaimScope.Owner("a"),300).nonEmpty,"the other claim")
-        }
-        super.continueAnnotation(x,key,attempt,partial)
-      }
-    }
-    once(overtaken,config,provider(d.jobId)((n,_,_) => IO.pure(upTo(10,n>0))))
-    assertEquals((ledger(db,d.jobId),partials(db,d.jobId).map(_.covered),job(db,d.jobId).state),(List("continued","none"),List(10),"Running"))
-    expire(db,d.jobId); val dAgain=provider(d.jobId)(tail); once(archive,config,dAgain)
-    assertEquals((dAgain.seen.map(_.position),ledger(db,d.jobId)),(List(10),List("continued","none","accepted(1)")))
+    due(db,a.jobId); val aAgain=afterKept(f,a.jobId)(tenThenRest); once(archive,config,aAgain)
+    assertEquals((aCalls.seen.size+aAgain.seen.size,aAgain.seen.map(_.position),ledger(f,a.jobId)),(3,List(10),List("continued","none","accepted(1)")))
   }}
 
-  /** A product-written partial: answers `kept` (each a request's answer), then the next call is interrupted (held). */
-  private def kept(db: Database,archive: PostgresArchive,config: Config,owner: String,answers: List[Decision]): IngestReceipt = {
-    val receipt=archive.ingest(owner,source(texts(64)))
-    once(archive,config,new Provider((n,_,_) => if(n<answers.size) IO.pure(answers(n)) else interrupted))
-    assertEquals(partials(db,receipt.jobId).map(_.continuations),List(answers.size))
-    due(db,receipt.jobId)
-    receipt
-  }
   private def keptJson(db: Database,id: UUID,value: Json): Unit = db.transaction { c =>
     Sql.exec(c,"UPDATE ch_annotation_partials SET kept=?::jsonb,kept_hash=? WHERE job_id=?",value.noSpaces,IndexCheckpoints.hash(value),id); ()
   }
 
-  test("G2-T9: a stored partial failing any check V1-V10 is discarded and the whole window asked; the job completes and nothing is fatal") { database { (config,db,archive) =>
+  test("G2-T9: a stored partial failing any check V1-V10 is discarded and the whole window asked; the job completes and nothing is fatal") { database { (config,f,db,archive) =>
     val window=windows(source(texts(64)))(0)
     def otherContent(carry: Option[Carry]): String = IndexCheckpoints.hash(Json.arr(Json.fromString(IndexCheckpoints.windowReuse),Json.fromString(config.profile),Json.arr(window.sourceJson,carry.map(ProblemPassages.carryJson).getOrElse(Json.Null))))
     val otherCarry=ProblemPassages.accept(start,window,whole(window,None)).state.carry
@@ -513,36 +655,36 @@ class AnnotationContinuationTest extends munit.FunSuite {
       ("provenance",one,id => { db.transaction(c => Sql.exec(c,"ALTER TABLE ch_annotation_partials ALTER COLUMN attempt DROP NOT NULL")); sql("UPDATE ch_annotation_partials SET attempt=NULL WHERE job_id=?")(id) }),
       ("kept-hash",one,id => { db.transaction(c => Sql.exec(c,"ALTER TABLE ch_annotation_partials ALTER COLUMN kept DROP NOT NULL")); sql("UPDATE ch_annotation_partials SET kept=NULL WHERE job_id=?")(id) }))
     // With every constraint of the table, stops of another shape cannot be stored; a stored row still resumes.
-    val shaped=kept(db,archive,config,"c",one)
+    val shaped=kept(f,archive,config,"c",one)
     List("{{1,3}}","[0:1]={1,3}","{1,NULL}").foreach { stops =>
       val refused=intercept[StorageFailure](db.transaction(c => Sql.exec(c,"UPDATE ch_annotation_partials SET continuations=2,stops=?::integer[] WHERE job_id=?",stops,shaped.jobId)))
       assertEquals(refused.state,Some("23514"),stops)
     }
     val resumedShaped=new Provider((_,window,previous) => IO.pure(whole(window,previous)))
     once(archive,config,resumedShaped)
-    assertEquals((resumedShaped.seen.map(_.position),job(db,shaped.jobId).state),(List(10),"Complete"))
+    assertEquals((resumedShaped.seen.map(_.position),job(f,shaped.jobId).state),(List(10),"Complete"))
     val checks=db.transaction(c => Sql.rows(c,"SELECT conname FROM pg_constraint WHERE conrelid='ch_annotation_partials'::regclass AND contype='c'")(_.getString(1)))
     try {
       // Out-of-range values and other shapes need the table's checks (and NOT NULLs) dropped: the database refuses them otherwise.
       db.transaction(c => checks.foreach(name => Sql.exec(c,s"ALTER TABLE ch_annotation_partials DROP CONSTRAINT $name")))
       cases.foreach { (reason,answers,alter) =>
-        val receipt=kept(db,archive,config,"a",answers); alter(receipt.jobId)
+        val receipt=kept(f,archive,config,"a",answers); alter(receipt.jobId)
         val log=new WorkerLog; val full=new Provider((_,window,previous) => IO.pure(whole(window,previous)))
         once(archive,config,full,log)
-        assertEquals((matching(log,discardedLine(receipt.jobId,reason)),full.seen.map(a => (a.position,a.fragments)),job(db,receipt.jobId).state),(1,List((0,64)),"Complete"),s"$reason ${log.lines}")
-        assertEquals(partials(db,receipt.jobId),Nil)
+        assertEquals((matching(log,discardedLine(receipt.jobId,reason)),full.seen.map(a => (a.position,a.fragments)),job(f,receipt.jobId).state),(1,List((0,64)),"Complete"),s"$reason ${log.lines}")
+        assertEquals(f.partials(receipt.jobId),Nil)
       }
     } finally { db.transaction(c => Sql.exec(c,"DROP TABLE ch_annotation_partials")); db.initialize() }
     // Control: valid rows resume.
     List(1->List(upTo(10,false)),2->List(upTo(1,false),Decision(Vector(problem(Point(0,0),Point(1,0),true),problem(Point(1,0),Point(2,0),true))))).foreach { (continuations,answers) =>
-      val receipt=kept(db,archive,config,"b",answers)
+      val receipt=kept(f,archive,config,"b",answers)
       val log=new WorkerLog; val rest=new Provider((_,window,previous) => IO.pure(whole(window,previous)))
       once(archive,config,rest,log)
       assertEquals((logged(log,"annotation partial discarded"),rest.seen.map(_.position)),(Nil,List(if(continuations==1) 10 else 3)))
     }
   }}
 
-  test("G2-T11: a window's kept parts are never published or visible; a new revision supersedes the job and asks the window in full") { database { (config,db,archive) =>
+  test("G2-T11: a window's kept parts are never published or visible; a new revision supersedes the job and asks the window in full") { database { (config,f,db,archive) =>
     val first=source(texts(64)); val receipt=archive.ingest("a",first)
     once(archive,config,new Provider((_,window,previous) => IO.pure(whole(window,previous))))
     val previous=archive.session("a",receipt.sessionId).view
@@ -554,41 +696,41 @@ class AnnotationContinuationTest extends munit.FunSuite {
     val shown=visible
     val second=archive.ingest("a",append(first,texts(128),1))
     // Window 0 is reused; window 1 is kept at (40,0), then the worker is lost while the rest is asked.
-    killedIn(db,archive,config,second.jobId,1)((_,_,_) => IO.pure(upTo(40,true)))
-    assertEquals(partials(db,second.jobId).map(p => (p.window,p.covered)),List((1,40)))
+    killedIn(f,archive,config,second.jobId,1)((_,_,_) => IO.pure(upTo(40,true)))
+    assertEquals(f.partials(second.jobId).map(p => (p.window,p.covered)),List((1,40)))
     assertEquals(visible,shown); assertEquals(shown._1,previous)
     once(archive,config,new Provider((_,window,previous) => IO.pure(whole(window,previous))))
     assertEquals(archive.session("a",receipt.sessionId).indexedRevision,Some(2)); searchRowsAreChunks(db,receipt.sessionId)
     // A partial of revision 3's job, superseded by revision 4 before its next claim: the new job asks window 1 in full.
     val third=archive.ingest("a",append(first,texts(192),2))
     once(archive,config,new Provider((n,window,previous) => if(window.fragments.head.messagePosition==128 && n==0) IO.pure(upTo(40,true)) else if(n==1) interrupted else IO.pure(whole(window,previous))))
-    assertEquals(partials(db,third.jobId).map(_.window),List(2))
+    assertEquals(f.partials(third.jobId).map(_.window),List(2))
     val fourth=archive.ingest("a",append(first,texts(193),3))
     val log=new WorkerLog; val full=new Provider((_,window,previous) => IO.pure(whole(window,previous)))
     once(archive,config,full,log)
-    assertEquals((job(db,third.jobId).error,job(db,fourth.jobId).state),(Some(Jobs.supersededRevision),"Complete"))
+    assertEquals((job(f,third.jobId).error,job(f,fourth.jobId).state),(Some(Jobs.supersededRevision),"Complete"))
     assertEquals((full.seen.map(a => (a.position,a.fragments)),logged(log,"annotation partial")),(List((128,64),(192,1)),Nil))
   }}
 
-  test("G2-T12: a window whose input changed under its ledger fails annotation-input-changed, keeps every row and calls nothing; RetryJob starts it afresh") { database { (config,db,archive) =>
+  test("G2-T12: a window whose input changed under its ledger fails annotation-input-changed, keeps every row and calls nothing; RetryJob starts it afresh") { database { (config,f,db,archive) =>
     val request=source(texts(128)); val receipt=archive.ingest("a",request)
     once(archive,config,new Provider((n,window,previous) => if(window.fragments.head.messagePosition==0) IO.pure(whole(window,previous)) else if(n==1) IO.pure(upTo(10,true)) else interrupted))
-    val held=(ledger(db,receipt.jobId,1),partials(db,receipt.jobId),markers(db,receipt.jobId))
+    val held=(ledger(f,receipt.jobId,1),f.partials(receipt.jobId),f.chainMarkers(receipt.jobId))
     // Window 0's accepted decision is rewritten: window 1's carry, and so its input, change.
     val other=CheckpointJson.decision(Decision(Vector(problem(Point(0,0),Point(64,0),false,"another goal"))))
     db.transaction(c => Sql.exec(c,"UPDATE ch_index_checkpoints SET value=?,output_hash=? WHERE job_id=? AND stage='Annotation' AND window_ordinal=0",other.noSpaces,IndexCheckpoints.hash(other),receipt.jobId))
     due(db,receipt.jobId)
     val none=new Provider((_,_,_) => IO.raiseError(new AssertionError("no call under a changed input")))
     once(archive,config,none)
-    assertEquals((none.seen,job(db,receipt.jobId).copy(attempts=0)),(Nil,Job("Failed",Some(AnnotationAttempts.inputChangedCode),0,0)))
-    assertEquals((ledger(db,receipt.jobId,1),partials(db,receipt.jobId),markers(db,receipt.jobId)),held)
+    assertEquals((none.seen,job(f,receipt.jobId).copy(attempts=0)),(Nil,Job("Failed",Some(AnnotationAttempts.inputChangedCode),0,0)))
+    assertEquals((ledger(f,receipt.jobId,1),f.partials(receipt.jobId),f.chainMarkers(receipt.jobId)),held)
     archive.retry("a",receipt.jobId)
     val full=new Provider((_,window,previous) => IO.pure(whole(window,previous)))
     once(archive,config,full)
-    assertEquals((full.seen.map(_.position),job(db,receipt.jobId).state),(List(64),"Complete"))
+    assertEquals((full.seen.map(_.position),job(f,receipt.jobId).state),(List(64),"Complete"))
   }}
 
-  test("G2-T13: a kept answer whose rest would exceed the request bounds is rejected unrequestable (fresh and extended); a stored one that no longer fits is discarded") { database { (fixture,_,_) =>
+  test("G2-T13: a kept answer whose rest would exceed the request bounds is rejected unrequestable (fresh and extended); a stored one that no longer fits is discarded") { database { (fixture,f,_,_) =>
     // Quote-heavy source and maximal valid metadata: the carry after such an answer is near its bound.
     val noisy=(0 until 64).map(i => "\""*60+s" $i").toVector
     val loud=problem(Point(0,0),Point(10,0),false,"\u0001"*1000,(0 until 16).map(i => "\u0001"*62+f"$i%02d").toList)
@@ -611,19 +753,19 @@ class AnnotationContinuationTest extends munit.FunSuite {
       // (a) A fresh stop with maximal metadata: rejected, no partial, the whole window asked again.
       val fresh=archive.ingest("a",request)
       once(archive,config,http(n => if(n==0) Decision(Vector(loud)) else Decision(Vector(problem(Point(0,0),Point(64,0),false)))))
-      assertEquals((ledger(db,fresh.jobId),partials(db,fresh.jobId),job(db,fresh.jobId).state),(List(AnnotationAttempts.unrequestableReason,"accepted(0)"),Nil,"Complete"))
+      assertEquals((ledger(f,fresh.jobId),f.partials(fresh.jobId),job(f,fresh.jobId).state),(List(AnnotationAttempts.unrequestableReason,"accepted(0)"),Nil,"Complete"))
       // (c) A prefix at 10 that fits, then an extension to 20 that does not: rejected, the prefix stays, its rest asked again.
       val extended=archive.ingest("a",source(noisy))
       val asked=new ConcurrentLinkedQueue[Int]()
       val recording=new ForwardingArchive(archive) {
-        override def reserveAnnotation(c: Claim,key: CheckpointKey,prefix: Boolean): AnnotationReservation = { asked.add(partials(db,c.jobId).headOption.fold(0)(_.covered)); super.reserveAnnotation(c,key,prefix) }
+        override def reserveAnnotation(c: Claim,key: CheckpointKey,prefix: Boolean): AnnotationReservation = { asked.add(f.partials(c.jobId).headOption.fold(0)(_.covered)); super.reserveAnnotation(c,key,prefix) }
       }
       once(recording,config,http {
         case 0 => Decision(Vector(quiet))
         case 1 => Decision(Vector(loud.copy(end=Point(10,0),continuePrevious=true)))
         case _ => Decision(Vector(problem(Point(0,0),Point(54,0),true)))
       })
-      assertEquals((ledger(db,extended.jobId),asked.asScala.toList,job(db,extended.jobId).state),(List("continued",AnnotationAttempts.unrequestableReason,"accepted(1)"),List(0,10,10),"Complete"))
+      assertEquals((ledger(f,extended.jobId),asked.asScala.toList,job(f,extended.jobId).state),(List("continued",AnnotationAttempts.unrequestableReason,"accepted(1)"),List(0,10,10),"Complete"))
       // (b) A stored partial whose rest no longer fits (the request bound forced): discarded, the whole window asked.
       val stored=archive.ingest("b",source(noisy))
       once(archive,config,new Provider((n,_,_) => if(n==0) IO.pure(Decision(Vector(quiet))) else interrupted)); due(db,stored.jobId)
@@ -632,11 +774,11 @@ class AnnotationContinuationTest extends munit.FunSuite {
         override def tailRequestFits(window: Window,covered: Int,previous: Option[Carry]): Boolean = false
       }
       once(archive,config,unfit,log)
-      assertEquals((matching(log,discardedLine(stored.jobId,"carry")),unfit.seen.map(_.fragments),job(db,stored.jobId).state),(1,List(64),"Complete"))
+      assertEquals((matching(log,discardedLine(stored.jobId,"carry")),unfit.seen.map(_.fragments),job(f,stored.jobId).state),(1,List(64),"Complete"))
     } finally db.close()
   }}
 
-  test("G2-T14: a newer revision ends a leased older job's chain: its kept writes, discard and reservations are stale; a job without a prefix finishes as today") { database { (config,db,archive) =>
+  test("G2-T14: a newer revision ends a leased older job's chain: its kept writes, discard and reservations are stale; a job without a prefix finishes as today") { database { (config,f,db,archive) =>
     def ingest(owner: String,count: Int): (IngestRequest,IngestReceipt) = { val request=source(texts(count)); (request,archive.ingest(owner,request)) }
     // J1: window 1 kept at (10,0); while its rest is asked, an append arrives; the extension is stale and J1 superseded.
     val (j1Request,j1)=ingest("a",128)
@@ -648,7 +790,7 @@ class AnnotationContinuationTest extends munit.FunSuite {
       case _ => IO.blocking(archive.ingest("a",append(j1Request,texts(129),1))).as(upTo(10,true))
     }))
     // Ended superseded: its partial and chain marker are deleted with it (SWITCH), its ledger rows stay.
-    assertEquals((job(db,j1.jobId).error,ledger(db,j1.jobId,1),partials(db,j1.jobId),markers(db,j1.jobId)),(Some(Jobs.supersededRevision),List("continued","none"),Nil,Nil))
+    assertEquals((job(f,j1.jobId).error,ledger(f,j1.jobId,1),f.partials(j1.jobId),f.chainMarkers(j1.jobId)),(Some(Jobs.supersededRevision),List("continued","none"),Nil,Nil))
     val staleKey=IndexCheckpoints.annotation(claims.peek,1,Json.Null)
     // J2 (the new head) keeps its window 1 partial against a stale J1 discard; then it completes. J1's row is never loaded.
     val log=new WorkerLog; val staleDiscard=new java.util.concurrent.atomic.AtomicBoolean(false)
@@ -657,9 +799,9 @@ class AnnotationContinuationTest extends munit.FunSuite {
       case 74 => IO.blocking {
         staleDiscard.set(true)
         val j2=db.transaction(c => Sql.one(c,"SELECT id FROM ch_jobs WHERE session_id=? AND revision=2",j1.sessionId)(_.getObject(1,classOf[UUID])).get)
-        val before=written(db,j2)
+        val before=f.written(j2)
         assertEquals(intercept[DomainError](archive.discardPartial(claims.peek,staleKey)).code,"stale-claim")
-        assertEquals(written(db,j2),before)
+        assertEquals(f.written(j2),before)
       }.as(whole(window,previous))
       case _ => IO.pure(whole(window,previous))
     }),log)
@@ -672,18 +814,18 @@ class AnnotationContinuationTest extends munit.FunSuite {
     }
     val none=new Provider((_,_,_) => IO.raiseError(new AssertionError("a call for a stale chain")))
     once(appending,config,none)
-    assertEquals((none.seen,job(db,j3.jobId).error,ledger(db,j3.jobId)),(Nil,Some(Jobs.supersededRevision),List("continued","none")))
+    assertEquals((none.seen,job(f,j3.jobId).error,ledger(f,j3.jobId)),(Nil,Some(Jobs.supersededRevision),List("continued","none")))
     once(archive,config,new Provider((_,window,previous) => IO.pure(whole(window,previous))))
     // J4 (control): no prefix; an append arrives while its whole-window answer is asked: it completes and publishes.
     val (j4Request,j4)=ingest("c",64)
     once(archive,config,new Provider((_,window,previous) => IO.blocking(archive.ingest("c",append(j4Request,texts(65),1))).as(whole(window,previous))))
-    assertEquals((job(db,j4.jobId).state,archive.session("c",j4.sessionId).indexedRevision),("Complete",Some(1)))
+    assertEquals((job(f,j4.jobId).state,archive.session("c",j4.sessionId).indexedRevision),("Complete",Some(1)))
     once(archive,config,new Provider((_,window,previous) => IO.pure(whole(window,previous))))
     // J5 on its fifth claim: an older leased claim's boundary stop writes no partial; Failed stale-claim, never claimed again.
     val (j5Request,j5)=ingest("c",64)
     db.transaction(c => Sql.exec(c,"UPDATE ch_jobs SET attempts=4 WHERE id=?",j5.jobId))
     once(archive,config,new Provider((_,_,_) => IO.blocking(archive.ingest("c",append(j5Request,texts(65),1))).as(upTo(10,false))))
-    assertEquals((job(db,j5.jobId),ledger(db,j5.jobId),partials(db,j5.jobId),markers(db,j5.jobId)),(Job("Failed",Some("stale-claim"),5,0),List("none"),Nil,Nil))
+    assertEquals((job(f,j5.jobId),ledger(f,j5.jobId),f.partials(j5.jobId),f.chainMarkers(j5.jobId)),(Job("Failed",Some("stale-claim"),5,0),List("none"),Nil,Nil))
   }}
 
   /** A window kept at (10,0) whose rest is answered by `rest` after the session's next revision arrived during the call. */
@@ -693,39 +835,17 @@ class AnnotationContinuationTest extends munit.FunSuite {
       if(n==0) IO.pure(upTo(10,false)) else IO.blocking(archive.ingest("a",append(request,texts(65),1))).as(rest(window,previous))))
     receipt
   }
-  test("G2-T14 (accept): a complete rest answered after a newer revision arrived is not accepted; the job ends superseded") { database { (config,db,archive) =>
+  test("G2-T14 (accept): a complete rest answered after a newer revision arrived is not accepted; the job ends superseded") { database { (config,f,db,archive) =>
     val receipt=staleRest(archive,config,whole)
-    assertEquals((job(db,receipt.jobId).error,ledger(db,receipt.jobId),partials(db,receipt.jobId)),(Some(Jobs.supersededRevision),List("continued","none"),Nil))
+    assertEquals((job(f,receipt.jobId).error,ledger(f,receipt.jobId),f.partials(receipt.jobId)),(Some(Jobs.supersededRevision),List("continued","none"),Nil))
     assertEquals(db.transaction(c => Sql.one(c,"SELECT count(*) FROM ch_index_checkpoints WHERE job_id=? AND stage='Annotation'",receipt.jobId)(_.getInt(1))),Some(0))
   }}
-  test("G2-T14 (reject): a rejected rest answered after a newer revision arrived records no rejection; the job ends superseded") { database { (config,db,archive) =>
+  test("G2-T14 (reject): a rejected rest answered after a newer revision arrived records no rejection; the job ends superseded") { database { (config,f,db,archive) =>
     val receipt=staleRest(archive,config,(_,_) => Decision(Vector(problem(Point(0,0),Point(0,1),true))))
-    assertEquals((job(db,receipt.jobId).error,ledger(db,receipt.jobId),partials(db,receipt.jobId)),(Some(Jobs.supersededRevision),List("continued","none"),Nil))
-  }}
-  test("G2-T14 (load miss): a newer revision arriving before an older leased job loads a window without a partial leaves today's authority: the window is annotated and the job publishes") { database { (config,db,archive) =>
-    val request=source(texts(128)); val receipt=archive.ingest("a",request)
-    val appending=new ForwardingArchive(archive) {
-      override def loadPartial(c: Claim,key: CheckpointKey): PartialLoad = {
-        if(key.window==1) archive.ingest("a",append(request,texts(129),1))
-        super.loadPartial(c,key)
-      }
-    }
-    once(appending,config,new Provider((_,window,previous) => IO.pure(whole(window,previous))))
-    assertEquals((job(db,receipt.jobId).state,ledger(db,receipt.jobId,1),archive.session("a",receipt.sessionId).indexedRevision),("Complete",List("accepted(0)"),Some(1)))
+    assertEquals((job(f,receipt.jobId).error,ledger(f,receipt.jobId),f.partials(receipt.jobId)),(Some(Jobs.supersededRevision),List("continued","none"),Nil))
   }}
 
-  test("G2-T15: an acceptance after a resumed rest is progress: a transient failure that follows is the first of a new streak") { database { (config,db,archive) =>
-    val receipt=kept(db,archive,config,"a",List(upTo(10,false)))
-    db.transaction(c => Sql.exec(c,"UPDATE ch_jobs SET transient_failures=? WHERE id=?",Jobs.transientBackoff.limit-1,receipt.jobId))
-    val failing=new Embedder {
-      def query(owner: String,text: String): IO[List[Double]] = IO.raiseError(new AssertionError("no query embedding"))
-      def documents(owner: String,text: List[String]): IO[List[List[Double]]] = IO.raiseError(connectionLost)
-    }
-    assert(iteration(worker(archive,config,new Provider((_,window,previous) => IO.pure(whole(window,previous))),embedding=failing)).unsafeRunSync())
-    assertEquals((job(db,receipt.jobId).copy(attempts=0),ledger(db,receipt.jobId)),(Job("Queued",Some(Jobs.transientCode),0,1),List("continued","none","accepted(1)")))
-  }}
-
-  test("G2-T18 + G2-T16: only the active chain resumes: a discarded chain's restored row is discarded, a fallback chain resumes, a restored row after a clear is discarded") { database { (config,db,archive) =>
+  test("G2-T18 + G2-T16: only the active chain resumes: a discarded chain's restored row is discarded, a fallback chain resumes, a restored row after a clear is discarded") { database { (config,f,db,archive) =>
     def row(id: UUID): String = db.transaction(c => Sql.one(c,"SELECT row_to_json(p)::text FROM ch_annotation_partials p WHERE job_id=?",id)(_.getString(1)).get)
     def restore(id: UUID,value: String): Unit = db.transaction { c =>
       Sql.exec(c,"DELETE FROM ch_annotation_partials WHERE job_id=?",id)
@@ -733,11 +853,11 @@ class AnnotationContinuationTest extends munit.FunSuite {
     }
     /** Chain A kept at 10, discarded (corrupt); the full fallback kept at 20 (chain B), then the worker is killed. */
     def fallback(owner: String): (IngestReceipt,String,String) = {
-      val receipt=kept(db,archive,config,owner,List(upTo(10,false))); val a=row(receipt.jobId)
+      val receipt=kept(f,archive,config,owner,List(upTo(10,false))); val a=row(receipt.jobId)
       db.transaction(c => Sql.exec(c,"UPDATE ch_annotation_partials SET kept_hash=repeat('0',64) WHERE job_id=?",receipt.jobId))
-      killedIn(db,archive,config,receipt.jobId,1)((_,_,_) => IO.pure(upTo(20,false)))
+      killedIn(f,archive,config,receipt.jobId,1)((_,_,_) => IO.pure(upTo(20,false)))
       assertEquals(chains(db,receipt.jobId).size,2)
-      assertEquals((partials(db,receipt.jobId).map(p => (p.covered,p.continuations)),markers(db,receipt.jobId)),(List((20,1)),List(Some(partials(db,receipt.jobId).head.chain))))
+      assertEquals((f.partials(receipt.jobId).map(p => (p.covered,p.continuations)),f.chainMarkers(receipt.jobId)),(List((20,1)),List(Some(f.partials(receipt.jobId).head.chain))))
       (receipt,a,row(receipt.jobId))
     }
     // Control (T16): chain B resumes with its rest; A's rows stay in the ledger.
@@ -745,22 +865,22 @@ class AnnotationContinuationTest extends munit.FunSuite {
     val log=new WorkerLog; val rest=new Provider((_,window,previous) => IO.pure(whole(window,previous)))
     once(archive,config,rest,log)
     assertEquals((rest.seen.map(_.position),matching(log,resumedLine(control.jobId,0,1,20,64,1))),(List(20),1))
-    assertEquals(ledger(db,control.jobId),List("continued","none","continued","none","accepted(1)"))
+    assertEquals(ledger(f,control.jobId),List("continued","none","continued","none","accepted(1)"))
     // A restored over B: discarded as inactive, no resume of A, the whole window asked (and interrupted).
     val (receipt,a,b)=fallback("b"); val id=receipt.jobId
     restore(id,a)
     val restoredA=new WorkerLog; val full=new Provider((_,_,_) => interrupted)
     once(archive,config,full,restoredA); due(db,id)
-    assertEquals((matching(restoredA,discardedLine(id,"provenance")),full.seen.map(_.position),markers(db,id)),(1,List(0),List(None)))
+    assertEquals((matching(restoredA,discardedLine(id,"provenance")),full.seen.map(_.position),f.chainMarkers(id)),(1,List(0),List(None)))
     // B restored after the clear: discarded too; the whole window completes.
     restore(id,b)
     val restoredB=new WorkerLog; val again=new Provider((_,window,previous) => IO.pure(whole(window,previous)))
     once(archive,config,again,restoredB)
-    assertEquals((matching(restoredB,discardedLine(id,"provenance")),again.seen.map(_.position),job(db,id).state),(1,List(0),"Complete"))
+    assertEquals((matching(restoredB,discardedLine(id,"provenance")),again.seen.map(_.position),job(f,id).state),(1,List(0),"Complete"))
   }}
 
-  test("down-031 drops the partials, the chain markers and the three attempt columns; a start migrates again") { database { (config,db,archive) =>
-    kept(db,archive,config,"a",List(upTo(10,false)))
+  test("down-031 drops the partials, the chain markers and the three attempt columns; a start migrates again") { database { (config,f,db,archive) =>
+    kept(f,archive,config,"a",List(upTo(10,false)))
     val name=config.jdbcUrl.drop(config.jdbcUrl.lastIndexOf('/')+1)
     def run(variables: (String,String)*): (Int,List[String]) = {
       val psql=java.nio.file.Path.of(sys.env.getOrElse("POSTGRES_HOME",throw DomainError("test","POSTGRES_HOME required (nix develop .#chronicle)")),"bin","psql").toString
@@ -796,7 +916,7 @@ class AnnotationContinuationTest extends munit.FunSuite {
     override def continueAnnotation(c: Claim,key: CheckpointKey,attempt: Int,partial: AnnotationPartial): Int = refused("continueAnnotation")
     override def acceptAnnotation(c: Claim,key: CheckpointKey,attempt: Int,continuations: Int,value: Json): Unit = refused("acceptAnnotation")
   }
-  test("SWITCH off: a boundary stop is rejected annotation-partition-incomplete as before ANNOT2 and the whole window asked again; no operation of the continuation path, no 031 row or column, the windows accepted line without its continuation fields") { database { (config,db,archive) =>
+  test("SWITCH off: a boundary stop is rejected annotation-partition-incomplete as before ANNOT2 and the whole window asked again; no operation of the continuation path, no 031 row or column, the windows accepted line without its continuation fields") { database { (config,f,db,archive) =>
     val off=ModelFixtures.continuations(config,false); val request=source(texts(64)); val window=windows(request)(0)
     val receipt=archive.ingest("a",request); val guarded=new WholeWindowOnly(archive); val log=new WorkerLog
     val provider=new Provider((n,window,previous) => IO.pure(n match {
@@ -812,8 +932,8 @@ class AnnotationContinuationTest extends munit.FunSuite {
     assertEquals((matching(log,rejected(1,Point(10,0))),matching(log,rejected(2,Point(5,1)))),(1,1))
     assertEquals(matching(log,s"windows accepted jobId=${receipt.jobId} fence=\\d+ totalWindows=1 reusedDecisions=0 reusedEmbeddingParts=0"),1)
     assertEquals(log.lines.filter(line => line.startsWith("annotation partial") || line.startsWith("annotation answer")),Nil)
-    assertEquals((ledger(db,receipt.jobId),chains(db,receipt.jobId),partials(db,receipt.jobId),markers(db,receipt.jobId)),(List("annotation-partition-incomplete","annotation-partition-incomplete","none"),Nil,Nil,Nil))
-    assertEquals(job(db,receipt.jobId).state,"Complete"); searchRowsAreChunks(db,receipt.sessionId)
+    assertEquals((ledger(f,receipt.jobId),chains(db,receipt.jobId),f.partials(receipt.jobId),f.chainMarkers(receipt.jobId)),(List("annotation-partition-incomplete","annotation-partition-incomplete","none"),Nil,Nil,Nil))
+    assertEquals(job(f,receipt.jobId).state,"Complete"); searchRowsAreChunks(db,receipt.sessionId)
   }}
   /** The `window failed`/`job failed` warnings of a log, ids and fences elided, and of each origin its source line (the
     * build's own: the class and method are compared). */
@@ -822,20 +942,20 @@ class AnnotationContinuationTest extends munit.FunSuite {
   /** The `window failed` warning of an internal fault raised at `origin` (the expected text: the pool tip's). */
   private def internalAt(window: Int,total: Int,stage: String,origin: String): String =
     s"window failed jobId=J fence=F windowOrdinal=$window totalWindows=$total stage=$stage annotationAttempt=checkpoint annotationRejectionLimit=5 code=internal exceptionClass=chronicle.DomainError origin=$origin:N reason=unknown httpStatus=unavailable structure={}"
-  test("SWITCH off: a window whose input changed under its ledger is the internal fault it was before ANNOT2: no call, every row kept, the pool tip's warning (origin AnnotationAttempts.reserve)") { database { (config,db,archive) =>
+  test("SWITCH off: a window whose input changed under its ledger is the internal fault it was before ANNOT2: no call, every row kept, the pool tip's warning (origin AnnotationAttempts.reserve)") { database { (config,f,db,archive) =>
     val off=ModelFixtures.continuations(config,false); val receipt=archive.ingest("a",source(texts(128)))
     once(archive,off,new Provider((n,window,previous) => if(window.fragments.head.messagePosition==0) IO.pure(whole(window,previous)) else if(n==1) IO.pure(upTo(10,true)) else interrupted))
-    val rows=(ledger(db,receipt.jobId,0),ledger(db,receipt.jobId,1))
+    val rows=(ledger(f,receipt.jobId,0),ledger(f,receipt.jobId,1))
     assertEquals(rows,(List("none"),List("annotation-partition-incomplete","none")))
     val other=CheckpointJson.decision(Decision(Vector(problem(Point(0,0),Point(64,0),false,"another goal"))))
     db.transaction(c => Sql.exec(c,"UPDATE ch_index_checkpoints SET value=?,output_hash=? WHERE job_id=? AND stage='Annotation' AND window_ordinal=0",other.noSpaces,IndexCheckpoints.hash(other),receipt.jobId))
     due(db,receipt.jobId)
     val none=new Provider((_,_,_) => IO.raiseError(new AssertionError("no call under a changed input"))); val log=new WorkerLog
     assertEquals(intercept[DomainError](iteration(worker(archive,off,none,log)).unsafeRunSync()).code,"internal")
-    assertEquals((none.seen,(ledger(db,receipt.jobId,0),ledger(db,receipt.jobId,1))),(Nil,rows))
+    assertEquals((none.seen,(ledger(f,receipt.jobId,0),ledger(f,receipt.jobId,1))),(Nil,rows))
     assertEquals(warnings(log),List(internalAt(1,2,"annotation","chronicle.AnnotationAttempts$.reserve")))
   }}
-  test("SWITCH off: the warnings of the whole-window path's other failures are the pool tip's, origin included: five rejections, a corrupt or undecodable accepted embedding part, a rejection count above the limit") { database { (config,db,archive) =>
+  test("SWITCH off: the warnings of the whole-window path's other failures are the pool tip's, origin included: five rejections, a corrupt or undecodable accepted embedding part, a rejection count above the limit") { database { (config,f,db,archive) =>
     val off=ModelFixtures.continuations(config,false)
     def raised(annotator: ProblemPassageAnnotator,embedding: Embedder,id: UUID): List[String] = {
       val log=new WorkerLog
@@ -874,8 +994,8 @@ class AnnotationContinuationTest extends munit.FunSuite {
     }).as(upTo(10,false)))
     assertEquals(raised(adding,embedder,count.jobId),List(internalAt(0,1,"annotation","chronicle.AnnotationAttempts$.reject")))
   }}
-  test("SWITCH (i) on then off: kept parts written with continuations on are never loaded with them off; the whole window is asked, its kept answer counts among the five; the acceptance deletes the partial and the marker and leaves its row unmarked") { database { (config,db,archive) =>
-    val receipt=kept(db,archive,config,"a",List(upTo(10,false)))
+  test("SWITCH (i) on then off: kept parts written with continuations on are never loaded with them off; the whole window is asked, its kept answer counts among the five; the acceptance deletes the partial and the marker and leaves its row unmarked") { database { (config,f,db,archive) =>
+    val receipt=kept(f,archive,config,"a",List(upTo(10,false)))
     // A valid partial of a held head job: open with continuations on; with them off never loaded, its kept answer abandoned.
     def live(open: Int,ignored: Int,abandoned: Int): List[String] = List("jobs|1","windows.one_answer|0","windows.after_continuation|0","windows.accepted_unmarked|0",
       "answers.continued|1",s"answers.abandoned|$abandoned","answers.rejected|0","authorizations.no_outcome|1",s"chains.open|$open","chains.invalid_or_inactive|0",
@@ -887,29 +1007,29 @@ class AnnotationContinuationTest extends munit.FunSuite {
     assertEquals((guarded.called.asScala.toList,provider.seen.map(a => (a.position,a.fragments,a.previous))),(Nil,List.fill(2)((0,64,None))))
     assertEquals(log.lines.filter(line => line.startsWith("annotation partial") || line.startsWith("annotation answer")),Nil)
     assertEquals(matching(log,s"annotation attempt failed jobId=${receipt.jobId} fence=\\d+ windowOrdinal=0 totalWindows=1 attempt=3 rejected=2 .* reason=annotation-partition-incomplete .*"),1)
-    assertEquals((ledger(db,receipt.jobId),partials(db,receipt.jobId),markers(db,receipt.jobId),job(db,receipt.jobId).state),(List("continued","none","annotation-partition-incomplete","none"),Nil,Nil,"Complete"))
+    assertEquals((ledger(f,receipt.jobId),f.partials(receipt.jobId),f.chainMarkers(receipt.jobId),job(f,receipt.jobId).state),(List("continued","none","annotation-partition-incomplete","none"),Nil,Nil,"Complete"))
   }}
-  test("SWITCH (ii): a job that ends superseded loses its partials and chain markers: on, held when a newer revision arrives; off, kept while its claim is leased, deleted when its transient failure ends it superseded") { database { (config,db,archive) =>
+  test("SWITCH (ii): a job that ends superseded loses its partials and chain markers: on, held when a newer revision arrives; off, kept while its claim is leased, deleted when its transient failure ends it superseded") { database { (config,f,db,archive) =>
     def keptAt10(request: IngestRequest): IngestReceipt = {
       val receipt=archive.ingest("a",request)
       once(archive,config,new Provider((n,_,_) => if(n==0) IO.pure(upTo(10,false)) else interrupted))
-      assertEquals((partials(db,receipt.jobId).map(_.covered),markers(db,receipt.jobId).map(_.nonEmpty)),(List(10),List(true)))
+      assertEquals((f.partials(receipt.jobId).map(_.covered),f.chainMarkers(receipt.jobId).map(_.nonEmpty)),(List(10),List(true)))
       receipt
     }
     val heldRequest=source(texts(64)); val held=keptAt10(heldRequest)
     archive.ingest("a",append(heldRequest,texts(65),1))
-    assertEquals((job(db,held.jobId).error,partials(db,held.jobId),markers(db,held.jobId),ledger(db,held.jobId)),(Some(Jobs.supersededRevision),Nil,Nil,List("continued","none")))
+    assertEquals((job(f,held.jobId).error,f.partials(held.jobId),f.chainMarkers(held.jobId),ledger(f,held.jobId)),(Some(Jobs.supersededRevision),Nil,Nil,List("continued","none")))
     once(archive,config,new Provider((_,window,previous) => IO.pure(whole(window,previous))))
     val leasedRequest=source(texts(64)); val leased=keptAt10(leasedRequest); due(db,leased.jobId)
     @volatile var whileLeased=(0,0)
     val appending=new Provider((_,_,_) => IO.blocking {
       archive.ingest("a",append(leasedRequest,texts(65),1))
-      whileLeased=(partials(db,leased.jobId).size,markers(db,leased.jobId).size)
+      whileLeased=(f.partials(leased.jobId).size,f.chainMarkers(leased.jobId).size)
     } *> interrupted)
     once(archive,ModelFixtures.continuations(config,false),appending)
-    assertEquals((whileLeased,job(db,leased.jobId).error,partials(db,leased.jobId),markers(db,leased.jobId)),((1,1),Some(Jobs.supersededRevision),Nil,Nil))
+    assertEquals((whileLeased,job(f,leased.jobId).error,f.partials(leased.jobId),f.chainMarkers(leased.jobId)),((1,1),Some(Jobs.supersededRevision),Nil,Nil))
   }}
-  test("SWITCH (ii) at start: an older-revision job the previous process left Running (kept at (10,0), a newer revision arrived while its rest was asked, the process ended there) is ended superseded by the start, on or off, with its partial and chain marker; a head job keeps both") { database { (config,db,archive) =>
+  test("SWITCH (ii) at start: an older-revision job the previous process left Running (kept at (10,0), a newer revision arrived while its rest was asked, the process ended there) is ended superseded by the start, on or off, with its partial and chain marker; a head job keeps both") { database { (config,f,db,archive) =>
     /** Queued jobs wait (their next attempt an hour away): only the job ingested next is claimed. */
     def parked(): Unit = db.transaction { c => Sql.exec(c,"UPDATE ch_jobs SET lease_until=clock_timestamp()+interval '1 hour' WHERE state='Queued'"); () }
     def leftRunning(owner: String): IngestReceipt = {
@@ -917,20 +1037,20 @@ class AnnotationContinuationTest extends munit.FunSuite {
       val provider=new Provider((n,_,_) => if(n==0) IO.pure(upTo(10,false)) else IO.blocking(archive.ingest(owner,append(request,texts(65),1))) *> asked.complete(()) *> IO.never)
       val fiber=iteration(worker(archive,config,provider)).start.unsafeRunSync()
       asked.get.timeout(30.seconds).unsafeRunSync(); fiber.cancel.timeout(30.seconds).unsafeRunSync()
-      assertEquals((job(db,receipt.jobId).state,partials(db,receipt.jobId).size,markers(db,receipt.jobId).flatten.size),("Running",1,1))
+      assertEquals((job(f,receipt.jobId).state,f.partials(receipt.jobId).size,f.chainMarkers(receipt.jobId).flatten.size),("Running",1,1))
       receipt
     }
-    val head=kept(db,archive,config,"c",List(upTo(10,false))); parked()
+    val head=kept(f,archive,config,"c",List(upTo(10,false))); parked()
     List(true,false).foreach { on =>
       val left=leftRunning(if(on) "a" else "b")
       val restarted=new Database(ModelFixtures.continuations(config,on),IndexProfileCatalog.current(config))
       try restarted.initialize() finally restarted.close()
-      assertEquals((job(db,left.jobId).error,partials(db,left.jobId),markers(db,left.jobId)),(Some(Jobs.supersededRevision),Nil,Nil),s"annotationContinuations=$on")
-      assertEquals((job(db,head.jobId).state,partials(db,head.jobId).map(_.covered),markers(db,head.jobId).flatten.size),("Queued",List(10),1))
+      assertEquals((job(f,left.jobId).error,f.partials(left.jobId),f.chainMarkers(left.jobId)),(Some(Jobs.supersededRevision),Nil,Nil),s"annotationContinuations=$on")
+      assertEquals((job(f,head.jobId).state,f.partials(head.jobId).map(_.covered),f.chainMarkers(head.jobId).flatten.size),("Queued",List(10),1))
       parked()
     }
   }}
-  test("SWITCH (iii) off then on: nothing to migrate; a window accepted with continuations off is reused with no call and counted unmarked, a new acceptance carries its marker") { database { (config,db,archive) =>
+  test("SWITCH (iii) off then on: nothing to migrate; a window accepted with continuations off is reused with no call and counted unmarked, a new acceptance carries its marker") { database { (config,f,db,archive) =>
     val earlier=archive.ingest("a",source(texts(64)))
     once(archive,ModelFixtures.continuations(config,false),new Provider((n,window,previous) => IO.pure(if(n==0) upTo(10,false) else whole(window,previous))))
     assertEquals(counts(config,List(earlier.jobId),false),List("jobs|1","windows.one_answer|0","windows.after_continuation|0","windows.accepted_unmarked|1","answers.continued|0","answers.abandoned|0",
@@ -941,69 +1061,14 @@ class AnnotationContinuationTest extends munit.FunSuite {
     once(new PostgresArchive(db,root),root,none)
     val later=archive.ingest("a",source(texts(64)))
     once(archive,config,new Provider((n,window,previous) => IO.pure(if(n==0) upTo(10,false) else whole(window,previous))))
-    assertEquals((none.seen,job(db,earlier.jobId).state,ledger(db,later.jobId),job(db,later.jobId).state),(Nil,"Complete",List("continued","accepted(1)"),"Complete"))
+    assertEquals((none.seen,job(f,earlier.jobId).state,ledger(f,later.jobId),job(f,later.jobId).state),(Nil,"Complete",List("continued","accepted(1)"),"Complete"))
     assertEquals(counts(config,List(earlier.jobId,later.jobId),true),List("jobs|2","windows.one_answer|0","windows.after_continuation|1","windows.accepted_unmarked|0","answers.continued|1","answers.abandoned|0",
       "answers.rejected|0","authorizations.no_outcome|0","chains.open|0","chains.invalid_or_inactive|0","chains.ignored_switch_off|0","chains.stale|0","windows.reused|1","answers|2","r|0.0000"))
   }}
 
-  /** A failure class of a window's paid-answer write: the throwable injected and what the job meets (held: SMALL's
-    * transient hold; failed: the failure recorded; raised: a fatal fault ends the worker run). */
-  private final case class WriteFailure(name: String,error: () => Throwable,outcome: String)
-  // Every branch of Worker.transient that these writes can reach, as the boundary of the PostgreSQL adapters classifies the
-  // runtime's failure (each write runs in a plain `db.transaction`: no deadline, so M1's deadline-expired cannot arise
-  // here; leftover-staging arises only at a publication's start), a claim found stale, a non-fatal non-transient error
-  // and a fatal fault.
-  private val writeFailures=List(
-    WriteFailure("connection unavailable without SQLSTATE",() => PostgresFailures.failure(JdbcFailure("connection-unavailable",None)),"held"),
-    WriteFailure("statement timeout 57014",() => PostgresFailures.failure(JdbcFailure("database-unavailable",Some("57014"))),"held"),
-    WriteFailure("connection lost 08006",() => PostgresFailures.failure(JdbcFailure("database-unavailable",Some("08006"))),"held"),
-    WriteFailure("admin shutdown 57P01",() => PostgresFailures.failure(JdbcFailure("database-unavailable",Some("57P01"))),"held"),
-    WriteFailure("admission timeout",() => PostgresFailures.failure(ponygirls.runtime.RuntimeFailure("admission-timeout")),"held"),
-    WriteFailure("stale claim",() => DomainError("stale-claim","indexing claim is no longer current"),"failed"),
-    WriteFailure("non-transient error",() => new IllegalStateException("synthetic write failure"),"failed"),
-    WriteFailure("fatal fault",() => DomainError("internal","synthetic invariant"),"raised"))
-  test("SWITCH S7: a failed continueAnnotation is the failed write of an accepted answer (acceptAnnotation, continuations 0), per failure class: same job row, held/failed/raised, log lines (no window failed line) and next claim, which asks the whole window: the kept answer is lost with its write") { database { (config,db,archive) =>
-    final case class Outcome(outcome: String,row: Option[String],ledger: List[String],partials: Int,lines: List[String],next: List[(Int,Int)])
-    def normalized(line: String): String = line.replaceAll("jobId=\\S+","jobId=J").replaceAll("fence=\\d+","fence=F").replaceAll("nextAttemptAt=\\S+","nextAttemptAt=T")
-    /** One window (64 fragments) whose write fails once with `failure`: kept at (10,0) or answered whole, as `continued`. */
-    def failed(failure: WriteFailure,continued: Boolean): Outcome = {
-      val receipt=archive.ingest("a",source(texts(64))); val id=receipt.jobId
-      val armed=new java.util.concurrent.atomic.AtomicBoolean(true); val log=new WorkerLog
-      val failing=new ForwardingArchive(archive) {
-        override def continueAnnotation(c: Claim,key: CheckpointKey,attempt: Int,partial: AnnotationPartial): Int =
-          if(continued && armed.getAndSet(false)) throw failure.error() else super.continueAnnotation(c,key,attempt,partial)
-        override def acceptAnnotation(c: Claim,key: CheckpointKey,attempt: Int,continuations: Int,value: Json): Unit =
-          if(!continued && continuations==0 && armed.getAndSet(false)) throw failure.error() else super.acceptAnnotation(c,key,attempt,continuations,value)
-      }
-      val answers=new Provider((_,window,previous) => IO.pure(if(continued) upTo(10,false) else whole(window,previous)))
-      val result=iteration(worker(failing,config,answers,log)).attempt.unsafeRunSync()
-      val row=db.transaction(c => Sql.one(c,"""SELECT concat_ws('|',state,attempts,coalesce(error,'-'),coalesce(failure_stage,'-'),transient_failures,
-        coalesce(transient_range::text,'-'),lease_until IS NULL) FROM ch_jobs WHERE id=?""",id)(_.getString(1)))
-      // The job is made claimable again: a held job's next attempt has come, a raised one's lease ended.
-      val outcome=result match {
-        case Left(error: DomainError) if error.code=="internal" => expire(db,id); "raised"
-        case Left(error) => throw error
-        case Right(claimed) =>
-          assert(claimed,"a job was claimed")
-          if(job(db,id).error.contains(Jobs.transientCode)) { due(db,id); "held" } else "failed"
-      }
-      val state=(ledger(db,id),partials(db,id).size,log.lines.map(normalized))
-      val next=new Provider((_,window,previous) => IO.pure(whole(window,previous)))
-      once(archive,config,next)
-      assertEquals((armed.get,job(db,id).state),(false,"Complete"),failure.name)
-      Outcome(outcome,row,state._1,state._2,state._3,next.seen.map(a => (a.position,a.fragments)))
-    }
-    val outcomes=writeFailures.map(failure => (failure,failed(failure,true),failed(failure,false)))
-    assertEquals(outcomes.collect { case (failure,kept,accepted) if kept!=accepted => s"${failure.name}: kept answer's write $kept, accepted answer's write $accepted" },Nil)
-    outcomes.foreach { (failure,kept,_) =>
-      assertEquals((kept.outcome,kept.ledger,kept.partials,kept.next),(failure.outcome,List("none"),0,List((0,64))),failure.name)
-      assertEquals(kept.lines.filter(_.startsWith("window failed")),Nil,failure.name)
-      failure.outcome match {
-        case "held" => assert(kept.lines.exists(_.matches("job held jobId=J code=database-transient .* stage=none consecutive=1 .*")),s"${failure.name}: ${kept.lines}")
-        case "failed" => assert(kept.lines.exists(_.startsWith("job failed jobId=J code=")),s"${failure.name}: ${kept.lines}")
-        case _ => ()
-      }
-    }
+  test("SWITCH S7 on PostgreSQL: a failed continueAnnotation and the failed write of an accepted answer leave the same search-row range of a stopped publication (transient_range), per failure class") { database { (config,f,db,archive) =>
+    def range(id: UUID): Option[String] = db.transaction(c => Sql.one(c,"SELECT coalesce(transient_range::text,'-') FROM ch_jobs WHERE id=?",id)(_.getString(1)))
+    writeFailures.foreach(failure => assertEquals(failedWrite(f,config,archive,failure,true)(range)._2,failedWrite(f,config,archive,failure,false)(range)._2,failure.name))
   }}
 }
 /** U4c (claim-order DESIGN §9; spec §5.2/§5.3): AnnotationContinuationTest's cases under the waiting order (`indexing.claimOrder`

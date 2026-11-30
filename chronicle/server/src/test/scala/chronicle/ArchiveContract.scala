@@ -94,6 +94,25 @@ final class DummyArchive(config: Config,catalog: IndexProfileCatalog,clock: java
         faultsLeft-=1; throw StorageFailure(value.failureClass,None,new MemoryFault(operation))
       }
   }
+  /** The rows the ledger keeps of a job's window, by budget epoch and authorization (ContractStore.ledger). */
+  def ledgerRecords(jobId: UUID,window: Int): List[LedgerRecord] = synchronized {
+    annotationAttempts.iterator.collect { case ((job,_,epoch,ordinal,attempt),value) if job==jobId && ordinal==window => (epoch,attempt) -> LedgerRecord(value.reason,value.keptHash.nonEmpty,value.accepted) }
+      .toList.sortBy(_._1).map(_._2)
+  }
+  def partialRecords(jobId: UUID): List[PartialRecord] = synchronized {
+    partials.iterator.collect { case ((job,run,epoch,window),(attempt,partial)) if job==jobId =>
+      (run.toString,epoch,window) -> PartialRecord(window,partial.covered,partial.continuations,partial.stops.toList,partial.chain,attempt)
+    }.toList.sortBy(_._1).map(_._2)
+  }
+  def chainMarkers(jobId: UUID): List[Option[UUID]] = synchronized(activeChains.iterator.collect { case ((job,_,_,window),chain) if job==jobId => window -> chain }.toList.sortBy(_._1).map(_._2))
+  /** Everything kept of a job: the job as it is queued, then its ledger, partials, chain markers and accepted parts (ContractStore.written). */
+  def writtenOf(jobId: UUID): List[String] = synchronized {
+    val job=jobs(jobId)
+    def rows[K](kept: Iterator[(K,Any)])(of: K => UUID): List[String] = kept.collect { case (slot,value) if of(slot)==jobId => s"$slot|$value" }.toList.sorted
+    s"${job.state}|${job.attempts}|${job.claim.fence}|${job.claim.runId}|${job.error}|${failedStages.get(jobId)}|${job.consecutive}|${job.until}|${job.completed}|${job.total}"::
+      rows(annotationAttempts.iterator)(_._1):::rows(partials.iterator)(_._1):::rows(activeChains.iterator)(_._1):::
+      rows(acceptedWork.iterator.map((slot,work) => slot -> (work._1,IndexCheckpoints.hash(work._2))))(_._1)
+  }
   def failureStage(jobId: UUID): Option[IndexingStage] = synchronized(failedStages.get(jobId))
   def acceptedParts(jobId: UUID,stage: IndexingStage): Int = synchronized(acceptedWork.keys.count(slot => slot._1==jobId && slot._3==stage))
   def workerEvidence(jobId: UUID): WorkerEvidence = synchronized {
