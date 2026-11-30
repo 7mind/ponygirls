@@ -92,10 +92,11 @@ from it and are merged into it; it is merged into `main` after `scripts/verify a
 
 - Chronicle, before slices F1, F2 and F8 (inventory 4.12): values that PostgreSQL computes and callers observe
   (case folding, the read budget in `jsonb::text` bytes, ranking, `numeric` text in cursors) are either defined by
-  the port or no longer asserted exactly by the contracts. Owner decision.
-- Chronicle (inventory 4.9, read, not run): the start-up statement of `001.sql` that supersedes older jobs has no
-  lease condition, so a `migrate` or `serve-standby` started beside a running `serve` would end that server's
-  leased jobs of older revisions.
+  the port or no longer asserted exactly by the contracts. Owner decision Q254 (pending).
+- Chronicle (inventory 4.9, read, not run): the start-up statement of `001.sql` that supersedes unfinished jobs
+  of revisions older than their source's head has no lease condition, so a `migrate` or `serve-standby` started
+  beside a running `serve` ends such jobs under that server's valid leases. Those jobs can no longer publish, so
+  this is not a defect by itself; it matters for the rule "what a second process may do" on a second backend.
 
 - Target ClickHouse deployment (single node or replicated, self-hosted or managed).
 - What drives the move to ClickHouse (not stated).
