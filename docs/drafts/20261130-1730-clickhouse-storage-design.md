@@ -276,10 +276,13 @@ CREATE TABLE control(
   CONSTRAINT not_stale  CHECK issued_at >= now64(3) - INTERVAL 60 SECOND,
   CONSTRAINT lease      CHECK valid_until >= now64(3))
 ENGINE = MergeTree ORDER BY (kind, key, seq)
-SETTINGS non_replicated_deduplication_window = 100000, fsync_after_insert = 1, fsync_part_directory = 1;
+SETTINGS non_replicated_deduplication_window = 100000, fsync_after_insert = 1, fsync_part_directory = 1,
+         enable_block_number_column = 1, enable_block_offset_column = 1;
 ```
 
-Not partitioned (one block must be one part). Narrow on purpose (2.7). Beside it, per kind of large data, an
+Not partitioned (one block must be one part). Narrow on purpose (2.7). The last two settings are what lightweight
+deletes in `lightweight_update` mode need (5.8). Experiment 13 reads these two statements from this file and runs
+them as written `[O E13 G]`. Beside it, per kind of large data, an
 append-only table with its own order and indexes, whose rows carry a *stage* id and never change:
 `head_chunks(namespace, source, stage, ordinal, chunk_id, body, provenance, INDEX … TYPE text(…))`,
 `vectors_<dimension>(namespace, stage, ordinal, digest, embedding Array(Float32), INDEX … TYPE vector_similarity(…))`,

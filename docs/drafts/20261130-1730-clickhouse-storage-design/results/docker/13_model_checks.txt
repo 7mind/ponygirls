@@ -3,19 +3,19 @@
 [ok] A: head of the log
       expected: 1000000
       observed: 1000000
-[observed] A: head of 1000000 headers by ORDER BY key DESC LIMIT 1, ms median / max: 4.7 / 6.7
-[observed] A: the same by max(seq), ms median / max: 7.3 / 31.6
+[observed] A: head of 1000000 headers by ORDER BY key DESC LIMIT 1, ms median / max: 5.9 / 39.5
+[observed] A: the same by max(seq), ms median / max: 8.7 / 36.0
 [ok] B: newest version of one key at the snapshot
       expected: 2
       observed: 2
 [ok] B: the same key at an earlier snapshot (before its second version)
       expected: 0
       observed: 0
-[observed] B: point read, ms median / max: 5.8 / 6.5
+[observed] B: point read, ms median / max: 6.9 / 7.8
 [ok] C: keys whose newest version at the snapshot is not deleted
       expected: 196000
       observed: 196000
-[observed] C: newest version of 200000 keys with 3 versions each, ms median / max: 33.9 / 40.1
+[observed] C: newest version of 200000 keys with 3 versions each, ms median / max: 33.2 / 40.5
 [ok] C: the same after a merge into one part (a plain MergeTree keeps every version)
       expected: 196000
       observed: 196000
@@ -25,7 +25,7 @@
 [ok] D: a read that sees committed rows at the snapshot and the unit's own rows
       expected: [['new-key', 'mine too'], ['s0000001', '2'], ['s0123456', 'mine']]
       observed: [['new-key', 'mine too'], ['s0000001', '2'], ['s0123456', 'mine']]
-[observed] E: INSERT of 8 rows into the table of 307 columns, ms median / max (max_threads=1, a new connection per request, no fsync): 13.6 / 21.5
+[observed] E: INSERT of 8 rows into the table of 307 columns, ms median / max (max_threads=1, a new connection per request, no fsync): 13.8 / 23.5
 [ok] F: a String with NUL, non-ASCII, a quote, a backslash, a newline, read back through JSON
       expected: 'a\x00b\xe9\U0001f600"\\\n\tz'
       observed: 'a\x00b\xe9\U0001f600"\\\n\tz'
@@ -38,4 +38,19 @@
 [ok] F: ids ordered by their base64url form without padding
       expected: [['YQ', 'a'], ['YWI', 'ab'], ['Yg', 'b']]
       observed: [['YQ', 'a'], ['YWI', 'ab'], ['Yg', 'b']]
+[ok] G: tables the design's statements created
+      expected: [['control'], ['incarnation']]
+      observed: [['control'], ['incarnation']]
+[ok] G: a block of a writer that has not registered
+      expected: registered
+      observed: registered
+[ok] G: the same block after the writer registered; then a void header in slot 2 and a commit in slot 3
+      expected: ['accepted', 'accepted', 'accepted']
+      observed: ['accepted', 'accepted', 'accepted']
+[ok] G: headers left after the void one was removed by a lightweight delete in lightweight_update mode
+      expected: [[1], [3]]
+      observed: [[1], [3]]
+[ok] G: the newest version of the item at snapshot 3 and at snapshot 2
+      expected: [['c3'], ['c1']]
+      observed: [['c3'], ['c1']]
 == all as expected

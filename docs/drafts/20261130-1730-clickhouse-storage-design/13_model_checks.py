@@ -6,7 +6,8 @@ VERSIONS versions each. Steps: (A) the head of the log by a reverse read of the 
 newest version at a snapshot; (C) the newest version of every key at a snapshot (the read that replaces FINAL), and
 the same after versions were merged into one part; (D) a unit reads its own uncommitted rows: an overlay passed in
 the statement; (E) a small INSERT into the wide table; (F) values the ports require to survive: NUL and other bytes
-in a String through JSONEachRow, an expiry compared exactly as a decimal, the order of base64url ids.
+in a String through JSONEachRow, an expiry compared exactly as a decimal, the order of base64url ids; (G) the table
+definitions of the design's section 5.1, read from the document and run as written.
 Run from the repository root: python3 docs/drafts/20261130-1730-clickhouse-storage-design/13_model_checks.py
 """
 import json, statistics, time
@@ -63,4 +64,27 @@ with chlab.server("model") as s:
     r.check("F: its length in bytes as the server holds it", len(odd.encode()), int(s.one("SELECT length(v) FROM bytes")))
     r.check("F: an expiry 1e-38 above the query's now is later, 0 above is not", [1, 0], [int(s.one("SELECT expires > toDecimal256('4102444800', 38) FROM bytes")), int(s.one("SELECT expires > toDecimal256('4102444800.00000000000000000000000000000000000001', 38) FROM bytes"))])
     r.check("F: ids ordered by their base64url form without padding", [["YQ", "a"], ["YWI", "ab"], ["Yg", "b"]], s.rows("SELECT base64URLEncode(x) AS e, x FROM (SELECT arrayJoin(['b','ab','a']) AS x) ORDER BY e"))
+
+    # G. The two statements of section 5.1 of the design, read from the document and run as written.
+    import os, re
+    doc = open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "20261130-1730-clickhouse-storage-design.md")).read()
+    ddl = re.search(r"### 5\.1 Tables.*?```sql\n(.*?)```", doc, re.S).group(1)
+    ddl = "\n".join(l.split("--")[0] for l in ddl.splitlines()).replace("<db>", "design51")
+    s.q("CREATE DATABASE design51")
+    for statement in [x.strip() for x in ddl.split(";") if x.strip()]:
+        s.q(statement, database="design51")
+    r.check("G: tables the design's statements created", [["control"], ["incarnation"]], s.rows("SELECT name FROM system.tables WHERE database='design51' ORDER BY name"))
+    row = lambda seq, kind, key, void=0: dict(seq=seq, kind=kind, key=key, deleted=0, body="b", commit_id="c%d" % seq, prev=seq - 1, void=void, writer="w", issued_at=s.one("SELECT toString(now64(3))"), valid_until="2299-12-31 00:00:00.000")
+    block = lambda seq, void=0: "".join(json.dumps(x) + "\n" for x in ([row(seq, "commit", "%020d" % seq, void)] + ([] if void else [row(seq, "item", "k")])))
+    def put(seq, void=0):
+        try:
+            s.request("INSERT INTO control FORMAT JSONEachRow", block(seq, void), database="design51", async_insert=0, max_threads=1, max_insert_threads=1, insert_deduplication_token="slot-%d" % seq); return "accepted"
+        except chlab.HttpError as e:
+            return e.body.split("Constraint `")[1].split("`")[0] if "Constraint `" in e.body else e.body[:120]
+    r.check("G: a block of a writer that has not registered", "registered", put(1))
+    s.q("INSERT INTO incarnation VALUES ('w', 1)", database="design51")
+    r.check("G: the same block after the writer registered; then a void header in slot 2 and a commit in slot 3", ["accepted", "accepted", "accepted"], [put(1), put(2, void=1), put(3)])
+    s.q("DELETE FROM control WHERE kind='commit' AND void", database="design51", lightweight_delete_mode="lightweight_update")
+    r.check("G: headers left after the void one was removed by a lightweight delete in lightweight_update mode", [[1], [3]], s.rows("SELECT seq FROM control WHERE kind='commit' ORDER BY seq", database="design51"))
+    r.check("G: the newest version of the item at snapshot 3 and at snapshot 2", [["c3"], ["c1"]], [s.rows("SELECT commit_id FROM control WHERE kind='item' AND key='k' AND seq <= %d ORDER BY seq DESC LIMIT 1" % h3, database="design51")[0] for h3 in (3, 2)])
 r.done()
