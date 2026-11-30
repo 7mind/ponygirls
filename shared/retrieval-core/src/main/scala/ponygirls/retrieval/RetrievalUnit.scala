@@ -10,8 +10,9 @@ final case class WorkClaim(jobId: String,sourceId: String,version: String,epoch:
 
 /** The calls of [[RetrievalUnit]] that write nothing: what a unit of work that only reads may make of the index of one
   * namespace. [[RetrievalUnit]]'s Scaladoc is the contract of every call here too: scope, account-controlled indexing,
-  * what keeps a claim current, order and refusals. Each call answers from one state of the index: every unit of work
-  * took effect in it as a whole or not at all, and every unit that had ended when the call began did. */
+  * what keeps a claim current, order and refusals. Each call answers from one state of the index: every other unit of
+  * work took effect in it as a whole or not at all, and every one that had ended when the call began did; in a unit
+  * that also writes, what that unit wrote before the call is part of the state. */
 trait RetrievalReads {
   /** The vectors accepted for chunks `firstOrdinal` until `firstOrdinal + count` of the current claim's job, by this
     * claim or an earlier one; None unless every one of them was accepted. */

@@ -130,7 +130,8 @@ object DeclaredInstallation {
 }
 
 /** What a unit of work that only reads may ask of the account storage: the calls of [[AccountStore]] that write
-  * nothing and exclude nothing. Each reads what units of work that ended wrote and nothing of any other unit.
+  * nothing and exclude nothing. Each reads what units of work that ended wrote, in a transaction also what the
+  * transaction itself wrote before, and nothing of any other unit.
   * `directory`, `activeImperativeUsers`, `tokens` and `administrator` each answer from one state of the store.
   * `browser` and `bearer` read the credential and then the fingerprint of its owner: a store may read the two at
   * different states, so that a unit that ended between them is seen by the second read alone. */
