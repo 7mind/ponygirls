@@ -198,7 +198,8 @@ still report their own outcomes independently of live-channel health.
 ## Port acceptance commands and evidence
 
 Use the pinned Chronicle shell. `bash haystack/scripts/test-postgres-scala.sh`
-starts an owned PostgreSQL18+pgvector and requires every discovered real-PG suite
+starts an owned PostgreSQL18+pgvector and requires every discovered suite (the
+in-memory legs and the real-PG ones, see server/README "Storage ports")
 with exact inventory/XML equality and zero failures/skips.
 
 `haystack/scripts/test-current.sh` is the bounded actual executable HTTP/MCP/WS,
