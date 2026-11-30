@@ -5,6 +5,7 @@ import io.circe.Json
 import java.nio.charset.StandardCharsets.UTF_8
 import java.time.{Clock,Instant,ZoneOffset}
 import java.util.UUID
+import scala.concurrent.duration.FiniteDuration
 
 /** PostgreSQL through the production adapters, on the database the runner owns (CHRONICLE_TEST_JDBC). The SQL a case needs
   * beside the ports to arrange or observe state is in this file, not in the suites. */
@@ -92,7 +93,9 @@ final class PostgresStore(val config: Config,val catalog: IndexProfileCatalog,va
   }
   def revokeSharing(owner: String,reader: String): Unit = db.transaction { c => Sql.exec(c,"DELETE FROM ch_members WHERE group_id=? AND user_id=?",group(owner,reader),reader); () }
   def disable(user: String): Unit = db.transaction { c => Sql.exec(c,"UPDATE ch_users SET enabled=false WHERE id=?",user); () }
-  def expire(claim: Claim): Unit = db.transaction { c => Sql.exec(c,"UPDATE ch_jobs SET lease_until=clock_timestamp()-interval '1 second' WHERE id=?",claim.jobId); () }
+  def now: Instant = db.transaction(c => Sql.one(c,"SELECT clock_timestamp()")(_.getTimestamp(1).toInstant).get)
+  /** The database's clock runs on by itself: every stored end of a lease or a hold moves back instead. */
+  def advance(duration: FiniteDuration): Unit = db.transaction { c => Sql.exec(c,"UPDATE ch_jobs SET lease_until=lease_until-?*interval '1 microsecond' WHERE lease_until IS NOT NULL",duration.toMicros); () }
   def retry(job: UUID): Unit = db.transaction { c =>
     Jobs.retry(c,Sql.one(c,"SELECT s.owner FROM ch_jobs j JOIN ch_sources s ON s.id=j.session_id WHERE j.id=?",job)(_.getString(1)).get,job)
   }
@@ -108,6 +111,11 @@ final class PostgresStore(val config: Config,val catalog: IndexProfileCatalog,va
   def headSnapshot(reader: String,id: UUID): IngestRequest = PostgresAdapter.headSnapshot(postgres,reader,id)
   def chunks(reader: String,id: UUID,view: ContentView): ChunksResult = postgres.pageChunks(reader,id,0,100,Some(view))
   def raw(reader: String,id: UUID,revision: Int): RawResult = postgres.raw(reader,id,Some(revision))
+  def job(id: UUID): JobRecord = db.transaction { c =>
+    Sql.one(c,"SELECT state,attempts,error,failure_stage,transient_failures,lease_until FROM ch_jobs WHERE id=?",id) { r =>
+      JobRecord(JobState.parse(r.getString(1)).get,r.getInt(2),Option(r.getString(3)),Option(r.getString(4)).map(IndexingStage.valueOf),r.getInt(5),Option(r.getTimestamp(6)).map(_.toInstant))
+    }.get
+  }
   def failureStage(job: UUID): Option[IndexingStage] = db.transaction(c => Sql.one(c,"SELECT failure_stage FROM ch_jobs WHERE id=?",job)(r => Option(r.getString(1)).map(IndexingStage.valueOf)).flatten)
   def acceptedParts(job: UUID,stage: IndexingStage): Int = db.transaction(c => Sql.one(c,"SELECT count(*) FROM ch_index_checkpoints WHERE job_id=? AND stage=?",job,stage.toString)(_.getInt(1)).get)
   def evidence(job: UUID): WorkerEvidence = db.transaction { c =>
@@ -133,10 +141,15 @@ private object PostgresFaults {
     case (FaultEffect.Refused,StorageFailureClass.LockTimeout) => Some("55P03")
     case _ => throw DomainError("test",s"PostgreSQL ends no statement of ${fault.operation} ${fault.effect} with ${fault.failureClass}")
   }
+  /** The rows a hold's record writes, held or terminal: the claim's Running job under its fence, with a count (`fail`
+    * records none). */
+  private val held="OLD.state='Running' AND NEW.state IN('Queued','Failed') AND NEW.fence=OLD.fence AND NEW.transient_failures>0"
   /** The statement of each operation: its table, its event and the rows it writes. */
   private def statement(operation: StoreOperation): (String,String,Option[String]) = operation match {
     case StoreOperation.Claim => ("ch_jobs","UPDATE",Some("NEW.state='Running' AND NEW.fence<>OLD.fence"))
-    case StoreOperation.Fail => ("ch_jobs","UPDATE",Some("OLD.state='Running' AND NEW.state IN('Queued','Failed') AND NEW.error IS NOT NULL AND NEW.lease_until IS NULL AND NEW.fence=OLD.fence"))
+    case StoreOperation.Fail => ("ch_jobs","UPDATE",Some("OLD.state='Running' AND NEW.state IN('Queued','Failed') AND NEW.error IS NOT NULL AND NEW.lease_until IS NULL AND NEW.fence=OLD.fence AND NEW.transient_failures=0"))
+    case StoreOperation.HoldTransient => ("ch_jobs","UPDATE",Some(s"$held AND NEW.error='${Jobs.transientCode}'"))
+    case StoreOperation.HoldProvider => ("ch_jobs","UPDATE",Some(s"$held AND NEW.error<>'${Jobs.transientCode}'"))
     case StoreOperation.ReserveAnnotation => ("ch_annotation_attempts","INSERT",None)
     case StoreOperation.RejectAnnotation => ("ch_annotation_attempts","UPDATE",Some("OLD.rejection_reason IS NULL AND NEW.rejection_reason IS NOT NULL AND NEW.continued_kept_hash IS NULL"))
   }
@@ -146,6 +159,8 @@ private object PostgresFaults {
     case StoreOperation.Fail => sql.startsWith("UPDATE ch_jobs SET state=CASE WHEN attempts>=")
     case StoreOperation.ReserveAnnotation => sql.startsWith("INSERT INTO ch_annotation_attempts(")
     case StoreOperation.RejectAnnotation => sql.startsWith("UPDATE ch_annotation_attempts SET rejection_reason=?") && !sql.startsWith("UPDATE ch_annotation_attempts SET rejection_reason=?,")
+    case StoreOperation.HoldTransient => sql.startsWith("UPDATE ch_jobs SET state='Queued',attempts=attempts-1,error=?") || sql.startsWith("UPDATE ch_jobs SET state='Failed',attempts=attempts-1,lease_until=NULL,error=?")
+    case StoreOperation.HoldProvider => sql.startsWith("UPDATE ch_jobs SET state='Queued',attempts=attempts-?,error=?") || sql.startsWith("UPDATE ch_jobs SET state='Failed',lease_until=NULL,attempts=attempts-?,error=?")
   }
   def drop(c: java.sql.Connection): Unit = { Sql.exec(c,"DROP FUNCTION IF EXISTS ch_test_fault() CASCADE"); Sql.exec(c,"DROP SEQUENCE IF EXISTS ch_test_faults"); () }
   def refuse(c: java.sql.Connection,fault: StoreFault): Unit = {

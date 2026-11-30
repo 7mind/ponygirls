@@ -18,6 +18,7 @@ chronicle.DummyRunAuthorizationTest
 chronicle.ExpressionHintContextTest
 chronicle.ExpressionHintsDummyTest
 chronicle.FailureRecordTest
+chronicle.JobHoldsDummyTest
 chronicle.JsonUtf8SizeTest
 chronicle.McpTestWireTest
 chronicle.MessageContextDummyTest

@@ -1004,7 +1004,7 @@ final class PostgresArchive(private[chronicle] val db: Database, config: Config,
     * returns is reported; a record of this attempt that committed although its acknowledgement was lost is read again
     * (the row still carries the claim's fence and run), not written twice. The decision is FailureRecord.provider's, over
     * the facts read here under the fence; this method applies it. */
-  override def holdProvider(claim: Claim,failure: ProviderFailure,deadline: Deadline): ProviderOutcome = db.transactionWithin(deadline) { c =>
+  def holdProvider(claim: Claim,failure: ProviderFailure,deadline: Deadline): ProviderOutcome = db.transactionWithin(deadline) { c =>
     val eligibility=ownerIndexing(c,claim)
     if(eligibility.exists(!_.admits(claim))) { if(park(c,claim)) ProviderOutcome.Parked else ProviderOutcome.Ended }
     else eligibility.flatMap(_ => sourceHead(c,claim)).filter(_ => lockJob(c,claim))
