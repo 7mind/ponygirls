@@ -4,7 +4,7 @@ import cats.effect.IO
 import cats.effect.unsafe.implicits.global
 import org.http4s.client.Client
 import ponygirls.auth.{IndexingChoice,IndexingPreferenceSql,IndexingService}
-import java.sql.Connection
+import java.time.Instant
 import java.util.UUID
 import java.util.concurrent.atomic.{AtomicInteger,AtomicReference}
 import scala.concurrent.duration.*
@@ -15,14 +15,18 @@ import ProviderBackoffFixtures.*
   * follow the note's test section: Hold rows, Classification, Streak, Ledger, Fenced record, Retry. A case reads its jobs
   * as their store keeps them and lets a hold's end come by moving the store's time; what a job needs before the worker
   * runs (attempts charged, failures in a row, a window's earlier reservations, another claim's fence) the case reaches
-  * through the archive's port. No case relies on an order between the claimable jobs of two owners, which the port does
-  * not promise. `orders`: the claim orders of the leg's store. What only PostgreSQL has is in its leg, each case with its
-  * reason: the place of a job in the claim order (`waiting_since`, `bulk`, the lanes' sized jobs), the owner's indexing
-  * choice, a start of the database, "retry failed". */
-abstract class ProviderHoldContract(adapter: StoreAdapter,orders: List[ClaimOrderSetting]) extends munit.FunSuite {
+  * through the archive's port, and what it needs of the queue beside (since when a job waits and its class, a window
+  * count, its owner's indexing choice, the owner's bulk retry) through the store's hooks (QueueHooks). The cases of an order
+  * run once per claim order (ProviderBackoffFixtures.orders); a job's place in either is the port's (JobClaims), and the
+  * cases that rest on it say so. What only PostgreSQL has is in its leg, each case with its reason: a start of the
+  * database, and the admin's override of an owner's indexing choice. */
+abstract class ProviderHoldContract(adapter: StoreAdapter) extends munit.FunSuite {
   private def modeName(order: ClaimOrderSetting,continuations: Boolean): String = s"claimOrder ${order.key}, continuations ${if(continuations) "on" else "off"}"
-  private def scenario(order: ClaimOrderSetting=ClaimOrderSetting.SourceId,continuations: Boolean=false,backoff: Boolean=true,adjust: Config => Config=identity)(f: ProviderCase[ContractStore] => Unit): Unit =
+  /** One case on an empty store of the leg. */
+  protected def scenario(order: ClaimOrderSetting=ClaimOrderSetting.SourceId,continuations: Boolean=false,backoff: Boolean=true,adjust: Config => Config=identity)(f: ProviderCase[ContractStore] => Unit): Unit =
     ProviderBackoffFixtures.scenario(adapter,order,continuations,backoff,adjust)(f)
+  /** Since when the jobs of the cases of the claim order wait, as the cases plant it: before every store's clock. */
+  private val since=Instant.parse("2026-11-25T10:01:00Z")
   /** Held: Queued with a next attempt time `delay(hold)` from about now on the store's clock, the shared count at `hold`. */
   protected def assertHeld(row: JobRow,attempts: Int,error: String,stage: String,hold: Int)(using loc: munit.Location): Unit = {
     assertEquals(row.copy(leaseSeconds=None),JobRow("Queued",attempts,Some(error),Some(stage),None,hold))
@@ -100,6 +104,46 @@ abstract class ProviderHoldContract(adapter: StoreAdapter,orders: List[ClaimOrde
       assertEquals(s.lines("annotation partial resumed").size,1)
       assertEquals(s.stub.chatCalls.get,3)
     }
+  }
+  test("Hold rows: a held job keeps waiting_since and bulk; a hold clears its window counts (a sized job is sized again), and lane 0 of the waiting order takes a sized job and holds it like any other") {
+    scenario(ClaimOrderSetting.Waiting) { s =>
+      s.stub.chat=_ => 429
+      val id=s.ingest("a")
+      s.store.plant(id)(_.copy(waitingSince=Some(since),bulk=Some(true),total=Some(150)))
+      assert(s.worker().onceInLane(ClaimLane.of(0,1)).unsafeRunSync(),"lane 0 takes the sized job")
+      assertHeld(s.row(id),0,"model-http","Annotation",1)
+      val row=s.store.queueRow(id); assertEquals((row.waitingSince,row.bulk,row.total,row.completed),(Some(since),Some(true),None,0))
+    }
+  }
+  test("Hold rows: a large job held at annotation is sized and deferred again without a model call before lane 0 takes it again (waiting order)") {
+    scenario(ClaimOrderSetting.Waiting) { s =>
+      s.stub.chat=n => if(n==1) 429 else 200
+      val id=s.ingest("a",ProviderSources.source((LargeJobs.windows+1)*ProblemPassages.maximumWindowFragments))
+      val w=s.worker(); val fresh=ClaimLane.of(2,1); val lane0=ClaimLane.of(0,1)
+      def total: Option[Int] = s.store.queueRow(id).total
+      assert(w.onceInLane(fresh).unsafeRunSync()); assertEquals((s.row(id).state,s.row(id).attempts),("Queued",0),"deferred, refunded")
+      assert(total.exists(_>LargeJobs.windows),"sized")
+      assert(w.onceInLane(lane0).unsafeRunSync()); assertHeld(s.row(id),0,"model-http","Annotation",1)
+      assertEquals(total,None)
+      s.due(id)
+      assert(w.onceInLane(fresh).unsafeRunSync()); assertEquals(s.row(id).state,"Queued"); assert(total.exists(_>LargeJobs.windows),"sized and deferred again")
+      assertEquals(s.stub.chatCalls.get,1,"the deferral calls no model")
+    }
+  }
+  // A job's place in its claim order (JobClaims): today's asks the owners in the order of their ids, the waiting order takes
+  // the jobs of one class by the time since which each waits, which a hold keeps.
+  for(order <- orders) {
+    test(s"Hold rows: the claim passes a held job by and it returns at its old place once its hold ends (claimOrder ${order.key})") { scenario(order) { s =>
+      s.stub.chat=n => if(n==1) 429 else 200
+      val jobs=List("a","b","c").zipWithIndex.map { (owner,i) => val id=s.ingest(owner); s.store.plant(id)(_.copy(waitingSince=Some(since.plusSeconds(60L*i)),bulk=Some(false))); id }
+      val (first,second,third)=(jobs(0),jobs(1),jobs(2)); val w=s.worker()
+      assert(s.claim(w)); assertHeld(s.row(first),0,"model-http","Annotation",1)
+      assert(s.claim(w)); assertEquals(jobs.map(s.row(_).state),List("Queued","Complete","Queued"),"the held job is passed by")
+      s.due(first)
+      assert(s.claim(w)); assertEquals(jobs.map(s.row(_).state),List("Complete","Complete","Queued"),"at its old place: before the younger job")
+      val row=s.store.queueRow(first); assertEquals((row.waitingSince,row.bulk),(Some(since),Some(false)))
+      assert(s.claim(w)); assertEquals(s.row(third).state,"Complete")
+    }}
   }
 
   // ---- Classification (statuses beside the classified ones) ----
@@ -299,6 +343,37 @@ abstract class ProviderHoldContract(adapter: StoreAdapter,orders: List[ClaimOrde
     assertEquals((s.row(id).state,s.row(id).error),("Failed",Some(Jobs.supersededRevision)))
     assertEquals(s.row(successor),JobRow("Queued",0,None,None,None,0))
   }}
+  test("Fenced record: an upload over a held job supersedes it; the successor keeps its age and class and is not held") { scenario() { s =>
+    s.stub.chat=_ => 429
+    val first=ProviderSources.source(1); val id=s.ingest("a",first); s.store.plant(id)(_.copy(waitingSince=Some(since),bulk=Some(true)))
+    assert(s.claim(s.worker())); assertHeld(s.row(id),0,"model-http","Annotation",1)
+    val successor=s.archive.ingest("a",ProviderSources.append(first,2,1)).jobId
+    assertEquals((s.row(id).state,s.row(id).error),("Failed",Some(Jobs.supersededRevision)))
+    assertEquals(s.row(successor),JobRow("Queued",0,None,None,None,0))
+    val row=s.store.queueRow(successor); assertEquals((row.waitingSince,row.bulk,row.until),(Some(since),Some(true),None))
+  }}
+  // The owner turns its indexing off by its own choice (ContractStore.chooseIndexing).
+  for(backoff <- List(true,false)) {
+    test(s"Fenced record: the owner's indexing turned off while the call runs: the job is parked as `fail` parks it (Queued, attempt refunded), not left Running (back-off ${if(backoff) "on" else "off"})") {
+      scenario(backoff=backoff) { s =>
+        s.stub.chat=_ => 429
+        s.stub.beforeChat=_ => s.store.chooseIndexing("a",false)
+        val id=s.ingest("a"); val fence=s.store.queueRow(id).fence
+        assert(s.claim(s.worker()))
+        assertEquals(s.row(id),JobRow("Queued",0,None,None,None,0))
+        assertEquals(s.store.queueRow(id).fence,fence+2,"claimed (+1) and parked (+1)")
+        if(backoff) assertEquals(s.lines("job not held").map(_.replaceAll("^job not held jobId=\\S+ ","")),List("code=model-http httpStatus=429 stage=Annotation: the owner's indexing no longer admits the claim, parked"))
+      }
+    }
+  }
+  test("Fenced record: a held job stays held while its owner's indexing is off and after it is on again, until its hold ends") { scenario() { s =>
+    s.stub.chat=n => if(n==1) 429 else 200
+    val id=s.ingest("a"); val w=s.worker()
+    assert(s.claim(w)); val held=s.store.job(id).until
+    s.store.chooseIndexing("a",false); assert(!s.claim(w)); s.store.chooseIndexing("a",true); assert(!s.claim(w))
+    assertEquals((s.row(id).state,s.store.job(id).until),("Queued",held))
+    s.due(id); assert(s.claim(w)); assertEquals(s.row(id).state,"Complete")
+  }}
   test("Fenced record: an archive opened while a job is held honours the hold (the job as it was) and claims the job once the hold ends") { scenario() { s =>
     s.stub.chat=n => if(n==1) 429 else 200
     val id=s.ingest("a"); assert(s.claim(s.worker()))
@@ -320,8 +395,8 @@ abstract class ProviderHoldContract(adapter: StoreAdapter,orders: List[ClaimOrde
       val recorded=s.row(held)
       assertEquals(recorded,JobRow("Queued",1,Some("model-http"),Some("Annotation"),None,0),"recorded as before")
       assertEquals(s.ledger(held),2,"the reservation spent while on stays spent")
-      // The port promises no order between the claimable jobs of two owners: the first job leaves the queue, under a claim
-      // of its owner's, before the baseline's attempt.
+      // The first job leaves the queue, under a claim of its owner's, before the baseline's attempt: the worker's next
+      // claim is the baseline's whatever the order between the two owners.
       s.claimed("b")
       val baseline=s.ingest("a"); assert(s.claim(w,off))
       assertEquals(s.row(baseline),recorded,"the all-off row")
@@ -354,67 +429,47 @@ abstract class ProviderHoldContract(adapter: StoreAdapter,orders: List[ClaimOrde
     assertEquals(s.row(id),JobRow("Queued",0,Some("model-http"),Some("Annotation"),None,0))
     assert(s.claim(s.worker())); assertEquals(s.row(id).state,"Complete")
   }}
+  test("Retry: RetryJob on a held job clears the hold and the count and moves it to the back of the fresh class; it is claimed at once") { scenario() { s =>
+    s.stub.chat=n => if(n==1) 429 else 200
+    val id=s.ingest("a"); s.store.plant(id)(_.copy(waitingSince=Some(since),bulk=Some(true))); assert(s.claim(s.worker()))
+    s.store.retry(id)
+    assertEquals(s.row(id),JobRow("Queued",0,Some("model-http"),Some("Annotation"),None,0))
+    val row=s.store.queueRow(id); assert(row.bulk.contains(false) && row.waitingSince.exists(_.isAfter(since)),row.toString)
+    assert(s.claim(s.worker())); assertEquals(s.row(id).state,"Complete")
+  }}
+  test("Retry: \"retry failed\" retries a job Failed with a provider code and leaves a held job held") { scenario() { s =>
+    s.stub.chat=_ => 429
+    val held=s.ingest("a"); assert(s.claim(s.worker())); val lease=s.store.job(held).until
+    // The owner's other job at its last attempt, failed with a provider code through the port: its claims pass the held job by.
+    val failed=s.ingest("a"); s.charge("a",Jobs.attemptLimit-1); s.archive.fail(s.claimed("a"),"model-http",IndexingStage.Annotation)
+    assertEquals(s.row(failed),JobRow("Failed",Jobs.attemptLimit,Some("model-http"),Some("Annotation"),None,0))
+    s.store.retryFailed("a")
+    assertEquals((s.row(failed).state,s.row(failed).attempts),("Queued",0))
+    assertEquals((s.row(held).state,s.row(held).attempts,s.store.job(held).until,s.row(held).transientFailures),("Queued",0,lease,1))
+  }}
 }
-final class ProviderHoldDummyTest extends ProviderHoldContract(MemoryAdapter,memoryOrders)
-final class ProviderHoldPostgresTest extends ProviderHoldContract(PostgresAdapter,postgresOrders) {
-  /** A case that only PostgreSQL has, on the emptied database. The owners' indexing choices a case set are removed
+final class ProviderHoldDummyTest extends ProviderHoldContract(MemoryAdapter)
+final class ProviderHoldPostgresTest extends ProviderHoldContract(PostgresAdapter) {
+  /** A case on the emptied database, with its store as PostgreSQL's. The owners' indexing choices a case set are removed
     * afterwards: the next suite of the group's database finds none. */
-  private def database(order: ClaimOrderSetting=ClaimOrderSetting.SourceId,continuations: Boolean=false,backoff: Boolean=true)(f: ProviderCase[PostgresStore] => Unit): Unit =
-    postgresOnly(order,continuations,backoff)(s => try f(s) finally s.db.transaction { c => Sql.exec(c,"DELETE FROM ponygirls_indexing_preferences WHERE service='chronicle'"); () })
-  /** The job rows as these cases plant and read what no port gives. */
+  private def database(order: ClaimOrderSetting=ClaimOrderSetting.SourceId,continuations: Boolean=false,backoff: Boolean=true,adjust: Config => Config=identity)(f: ProviderCase[PostgresStore] => Unit): Unit =
+    postgresOnly(order,continuations,backoff,adjust)(s => try f(s) finally s.db.transaction { c => Sql.exec(c,"DELETE FROM ponygirls_indexing_preferences WHERE service='chronicle'"); () })
+  /** The contract's cases too: some set an owner's indexing choice. */
+  override protected def scenario(order: ClaimOrderSetting,continuations: Boolean,backoff: Boolean,adjust: Config => Config)(f: ProviderCase[ContractStore] => Unit): Unit =
+    database(order,continuations,backoff,adjust)(f)
+  /** What these cases read and set beside the ports and the hooks: a column of a job's row, the admin's override. */
   extension (s: ProviderCase[PostgresStore]) {
     private def db: Database = s.store.db
-    private def set(id: UUID,assignments: String): Unit = db.transaction { c => Sql.exec(c,s"UPDATE ch_jobs SET $assignments WHERE id=?",id); () }
-    private def is(id: UUID,predicate: String): Boolean = db.transaction(c => Sql.one(c,s"SELECT $predicate FROM ch_jobs WHERE id=?",id)(_.getBoolean(1)).get)
     private def text(id: UUID,column: String): Option[String] = db.transaction(c => Sql.one(c,s"SELECT $column::text FROM ch_jobs WHERE id=?",id)(r => Option(r.getString(1))).flatten)
+    private def overridden(owner: String,choice: IndexingChoice): Unit = db.transaction { c => IndexingPreferenceSql.store(c,IndexingService.Chronicle,s.config.indexingPolicy).setOverride(owner,choice); () }
   }
 
-  // PostgreSQL-only: what a job keeps for the waiting order (`waiting_since`, `bulk`) and its window counts, planted and read by SQL; the in-memory archive has no waiting order (slice F7).
-  test("Hold rows: a held job keeps waiting_since and bulk; a hold clears its window counts (a sized job is sized again), and lane 0 of the waiting order takes a sized job and holds it like any other") {
-    database(ClaimOrderSetting.Waiting) { s =>
-      s.stub.chat=_ => 429
-      val id=s.ingest("a")
-      s.set(id,"waiting_since='2026-11-25T10:01:00Z',bulk=true,total_windows=150")
-      assert(s.worker().onceInLane(ClaimLane.of(0,1)).unsafeRunSync(),"lane 0 takes the sized job")
-      assertHeld(s.row(id),0,"model-http","Annotation",1)
-      assert(s.is(id,"waiting_since='2026-11-25T10:01:00Z' AND bulk AND total_windows IS NULL AND completed_windows=0"))
-    }
-  }
-  // PostgreSQL-only: the lanes of the waiting order (a fresh lane sizes and defers, lane 0 takes the sized job) and the stored window count (`total_windows`), read by SQL.
-  test("Hold rows: a large job held at annotation is sized and deferred again without a model call before lane 0 takes it again (waiting order)") {
-    database(ClaimOrderSetting.Waiting) { s =>
-      s.stub.chat=n => if(n==1) 429 else 200
-      val id=s.ingest("a",ProviderSources.source((LargeJobs.windows+1)*ProblemPassages.maximumWindowFragments))
-      val w=s.worker(); val fresh=ClaimLane.of(2,1); val lane0=ClaimLane.of(0,1)
-      assert(w.onceInLane(fresh).unsafeRunSync()); assertEquals((s.row(id).state,s.row(id).attempts),("Queued",0),"deferred, refunded")
-      assert(s.is(id,s"total_windows>${LargeJobs.windows}"),"sized")
-      assert(w.onceInLane(lane0).unsafeRunSync()); assertHeld(s.row(id),0,"model-http","Annotation",1)
-      assertEquals(s.text(id,"total_windows"),None)
-      s.due(id)
-      assert(w.onceInLane(fresh).unsafeRunSync()); assertEquals(s.row(id).state,"Queued"); assert(s.is(id,s"total_windows>${LargeJobs.windows}"),"sized and deferred again")
-      assertEquals(s.stub.chatCalls.get,1,"the deferral calls no model")
-    }
-  }
-  // PostgreSQL-only: a job's place in the claim order (today's: owner, then source id; the waiting order's `waiting_since` and `bulk`, planted by SQL): the port promises no order between claimable jobs.
-  for(order <- postgresOrders) {
-    test(s"Hold rows: the claim passes a held job by and it returns at its old place once its hold ends (claimOrder ${order.key})") { database(order) { s =>
-      s.stub.chat=n => if(n==1) 429 else 200
-      val jobs=List("a","b","c").zipWithIndex.map { (owner,i) => val id=s.ingest(owner); s.set(id,f"waiting_since='2026-11-25T10:0${i+1}:00Z',bulk=false"); id }
-      val (first,second,third)=(jobs(0),jobs(1),jobs(2)); val w=s.worker()
-      assert(s.claim(w)); assertHeld(s.row(first),0,"model-http","Annotation",1)
-      assert(s.claim(w)); assertEquals(jobs.map(s.row(_).state),List("Queued","Complete","Queued"),"the held job is passed by")
-      s.due(first)
-      assert(s.claim(w)); assertEquals(jobs.map(s.row(_).state),List("Complete","Complete","Queued"),"at its old place: before the younger job")
-      assert(s.is(first,"waiting_since='2026-11-25T10:01:00Z' AND NOT bulk"))
-      assert(s.claim(w)); assertEquals(s.row(third).state,"Complete")
-    }}
-  }
-  // PostgreSQL-only: the parking of a claim that its owner's indexing no longer admits; the in-memory archive has no owner's indexing choice.
+  // PostgreSQL-only: the admin's override of an owner's indexing choice (IndexingPreferences.setOverride), PostgreSQL's second switch of the owner's effective indexing, which no hook sets; the contract states the case by the owner's own choice.
   for(backoff <- List(true,false)) {
-    test(s"Fenced record: the owner's indexing turned off while the call runs: the job is parked as `fail` parks it (Queued, attempt refunded), not left Running (back-off ${if(backoff) "on" else "off"})") {
+    test(s"Fenced record on PostgreSQL: the owner's indexing turned off by the admin's override while the call runs parks the job as the owner's own choice does (Queued, attempt refunded), not left Running (back-off ${if(backoff) "on" else "off"})") {
       database(backoff=backoff) { s =>
         s.stub.chat=_ => 429
-        s.stub.beforeChat=_ => s.db.transaction { c => IndexingPreferenceSql.store(c,IndexingService.Chronicle,s.config.indexingPolicy).setOverride("a",IndexingChoice.Disable); () }
+        s.stub.beforeChat=_ => s.overridden("a",IndexingChoice.Disable)
         val id=s.ingest("a"); val fence=s.text(id,"fence").get.toLong
         assert(s.claim(s.worker()))
         assertEquals(s.row(id),JobRow("Queued",0,None,None,None,0))
@@ -423,25 +478,14 @@ final class ProviderHoldPostgresTest extends ProviderHoldContract(PostgresAdapte
       }
     }
   }
-  // PostgreSQL-only: the owner's indexing choice, off and on again beside a hold; the in-memory archive has none.
-  test("Fenced record: a held job stays held while its owner's indexing is off and after it is on again, until its hold ends") { database() { s =>
+  // PostgreSQL-only: the admin's override of an owner's indexing choice, off and on again beside a hold; the contract states the case by the owner's own choice.
+  test("Fenced record on PostgreSQL: a held job stays held while the admin's override turns its owner's indexing off and after it turns it on again, until its hold ends") { database() { s =>
     s.stub.chat=n => if(n==1) 429 else 200
     val id=s.ingest("a"); val w=s.worker()
     assert(s.claim(w)); val held=s.text(id,"lease_until")
-    def owner(choice: IndexingChoice): Unit = s.db.transaction { c => IndexingPreferenceSql.store(c,IndexingService.Chronicle,s.config.indexingPolicy).setOverride("a",choice); () }
-    owner(IndexingChoice.Disable); assert(!s.claim(w)); owner(IndexingChoice.Enable); assert(!s.claim(w))
+    s.overridden("a",IndexingChoice.Disable); assert(!s.claim(w)); s.overridden("a",IndexingChoice.Enable); assert(!s.claim(w))
     assertEquals((s.row(id).state,s.text(id,"lease_until")),("Queued",held))
     s.due(id); assert(s.claim(w)); assertEquals(s.row(id).state,"Complete")
-  }}
-  // PostgreSQL-only: what the successor inherits for the waiting order (`waiting_since`, `bulk`), planted and read by SQL.
-  test("Fenced record: an upload over a held job supersedes it; the successor keeps its age and class and is not held") { database() { s =>
-    s.stub.chat=_ => 429
-    val first=ProviderSources.source(1); val id=s.ingest("a",first); s.set(id,"waiting_since='2026-11-25T10:01:00Z',bulk=true")
-    assert(s.claim(s.worker())); assertHeld(s.row(id),0,"model-http","Annotation",1)
-    val successor=s.archive.ingest("a",ProviderSources.append(first,2,1)).jobId
-    assertEquals((s.row(id).state,s.row(id).error),("Failed",Some(Jobs.supersededRevision)))
-    assertEquals(s.row(successor),JobRow("Queued",0,None,None,None,0))
-    assert(s.is(successor,"waiting_since='2026-11-25T10:01:00Z' AND bulk AND lease_until IS NULL"))
   }}
   // PostgreSQL-only: a start of the database (Database.initialize) leaves the held row as it is, `waiting_since` included.
   test("Fenced record: a restart while a job is held keeps the hold (row unchanged) and the job is claimed once it ends") { database() { s =>
@@ -456,7 +500,7 @@ final class ProviderHoldPostgresTest extends ProviderHoldContract(PostgresAdapte
       assert(!s.claim(w)); s.due(id); assert(s.claim(w)); assertEquals(s.row(id).state,"Complete")
     }
   }}
-  // PostgreSQL-only: a start of the database with the flag off; its last claim is the baseline's by PostgreSQL's order between owners (owner a before owner b).
+  // PostgreSQL-only: a start of the database (Database.initialize) with the flag off; its last claim is the baseline's by today's order between owners (owner a before owner b).
   test("Off after on: with held rows and spent reservations, a restart with the flag off leaves them held until their hold ends; then a provider failure is recorded as before (charged, Queued at once, count reset), as in an all-off run except the refunded attempt and the spent reservation") {
     database() { s =>
       s.stub.chat=_ => 429
@@ -476,25 +520,6 @@ final class ProviderHoldPostgresTest extends ProviderHoldContract(PostgresAdapte
       }
     }
   }
-  // PostgreSQL-only: RetryJob as the PostgreSQL archive takes it, and the retried job's place in the waiting order (`waiting_since`, `bulk`).
-  test("Retry: RetryJob on a held job clears the hold and the count and moves it to the back of the fresh class; it is claimed at once") { database() { s =>
-    s.stub.chat=n => if(n==1) 429 else 200
-    val id=s.ingest("a"); s.set(id,"waiting_since='2026-11-25T10:01:00Z',bulk=true"); assert(s.claim(s.worker()))
-    s.store.postgres.retry("a",id)
-    assertEquals(s.row(id),JobRow("Queued",0,Some("model-http"),Some("Annotation"),None,0))
-    assert(s.is(id,"NOT bulk AND waiting_since>'2026-11-25T10:01:00Z'"))
-    assert(s.claim(s.worker())); assertEquals(s.row(id).state,"Complete")
-  }}
-  // PostgreSQL-only: "retry failed" (RetryFailedJobs) has no port.
-  test("Retry: \"retry failed\" retries a job Failed with a provider code and leaves a held job held") { database() { s =>
-    s.stub.chat=_ => 429
-    val held=s.ingest("a"); assert(s.claim(s.worker())); val lease=s.text(held,"lease_until")
-    val failed=s.ingest("a"); s.set(failed,s"state='Failed',attempts=${Jobs.attemptLimit},error='model-http',failure_stage='Annotation'")
-    val plan=s.db.transaction { c => c.setTransactionIsolation(Connection.TRANSACTION_REPEATABLE_READ); RetryFailedJobs.preview(c,"a") }
-    s.db.transaction(c => RetryFailedJobs(c,"a",UUID.randomUUID(),plan.targetProfile,plan.selectionHash,true))
-    assertEquals((s.row(failed).state,s.row(failed).attempts),("Queued",0))
-    assertEquals((s.row(held).state,s.row(held).attempts,s.text(held,"lease_until"),s.row(held).transientFailures),("Queued",0,lease,1))
-  }}
 }
 
 /** The provider back-off classification (owner's decision Q178 item 2) as a table of status (or code) by stage, and

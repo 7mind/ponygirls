@@ -4,9 +4,9 @@ import ProviderBackoffFixtures.*
 
 /** The back-off after model-provider failures (`indexing.providerBackoff`; design note
   * docs/drafts/20261126-1845-indexing-provider-backoff-design.md, owner's decisions Q177/Q178), on both stores, through the
-  * production annotator, embedder and ModelHttp against a provider stub on loopback. `orders`: the claim orders of the
-  * leg's store, each case once per order. */
-abstract class ProviderBackoffContract(adapter: StoreAdapter,orders: List[ClaimOrderSetting]) extends munit.FunSuite {
+  * production annotator, embedder and ModelHttp against a provider stub on loopback. Each case once per claim order
+  * (ProviderBackoffFixtures.orders). */
+abstract class ProviderBackoffContract(adapter: StoreAdapter) extends munit.FunSuite {
   // The reproduction (note §1, §3.7: job 7fc785e8 spent five attempts in 62 s on one window). Flag off it documents today's
   // behaviour: a job answered HTTP 429 is Queued again without a next attempt time, claimed again at once, and Failed when
   // its fifth attempt is answered 429, every attempt spending one reservation of the same window.
@@ -40,5 +40,5 @@ abstract class ProviderBackoffContract(adapter: StoreAdapter,orders: List[ClaimO
     }
   }
 }
-final class ProviderBackoffDummyTest extends ProviderBackoffContract(MemoryAdapter,memoryOrders)
-final class ProviderBackoffPostgresTest extends ProviderBackoffContract(PostgresAdapter,postgresOrders)
+final class ProviderBackoffDummyTest extends ProviderBackoffContract(MemoryAdapter)
+final class ProviderBackoffPostgresTest extends ProviderBackoffContract(PostgresAdapter)
