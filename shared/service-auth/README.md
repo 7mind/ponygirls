@@ -27,6 +27,56 @@ sharing and security-epoch tables and adapts them to the same account boundary.
 Password hashes retain Chronicle's `pbkdf2-sha256$rounds$salt$hash` format.
 References to password/hash files are runtime secrets, never Nix-store values.
 
+## Storage: ports, in-memory implementations, PostgreSQL building blocks
+
+Business logic (application services, HTTP layers, workers) names the ports of the first table and the values they
+carry (`AccountUser`, `AccountCredential`, `AccountSession`, `AccountLogin`, `AccountToken`, `AccountIssued`,
+`IndexingPreference`, `LifecycleRecord`, `ImperativeAccounts` and its outcomes), nothing of the third. No port has a
+`java.sql` type, SQL text or a PostgreSQL name in its signature. Every port has a PostgreSQL side, a hand-written
+in-memory implementation in the main sources and a contract suite that runs on both ("Verification").
+
+| Port | What it guarantees |
+|---|---|
+| `AccountStorage` | `transaction(work)` is one unit of work over all account rows: kept whole when `work` returns, not at all when it throws, durable when the effect succeeds. A unit that changes an owner's sessions or tokens decides and writes under that owner's lock, an installation of the declared directory under the directory lock: two such units never interleave for one owner. `afterCommit(failure)` tells a failure that came after the commit |
+| `AccountStore` | The view of one such unit: sessions, issued tokens, the declared directory's fingerprints, imperative accounts and indexing preferences are read and changed together. A session is unique by id and by secret, an issued token by id and by secret; `tokens(owner)` lists active tokens first, then by creation time. `browser` and `bearer` read without a lock |
+| `AccountSessions` | The sessions, tokens and owner locks of the service the imperative core runs in, in the caller's transaction. One `lockOwners` call per operation, after any directory lock: declared owners sorted, then imperative owners sorted; until the transaction ends no other one holds those owners. `establish` creates a session and ends the presented one in the same transaction |
+| `IdentityHistory` | Whether the service still holds an identity under a name, read in the caller's transaction |
+| `IndexingPreferences` | One preference per service and exact account id. After `lock(owner)` no other transaction changes that preference until this one ends. `epoch` never falls and advances exactly when a change turns effective indexing on or off. An id that UTF-8 cannot encode is `invalid` |
+| `ImperativeTransactions`, `IndexingAccountTransactions` | One transaction per call, committed whatever `work` returns (a rejection is a value and may carry a failure counter), rolled back when it throws; the second gives the account core and the indexing preferences the same transaction |
+| `AccountRepository`, `ImperativeUserRepository` (`private[auth]`) | The rows beneath the module's own logic (`Accounts`, `ImperativeAccounts`), in the caller's transaction, with the keys that are unique and the refusals that are faults; a second backend implements them inside the module |
+
+`PasswordHasher` and `DeclarativeLogin` are ports too, of a derivation's cost and of the service's declared login, not of
+storage. The windows and the gate (`AttemptLimiter`, `CredentialGate`) live in the process on every backend.
+
+In-memory implementations, package `ponygirls.auth`, main sources. Tests and local experiments only: nothing survives
+the process, and production wiring never names them. Each refuses what the tables refuse; its Scaladoc lists where it
+cannot equal PostgreSQL (no lock waits or races: one transaction at a time; ids ordered by code unit; text and
+instants kept as given; password-hash cost unchanged, since verification is the account logic's).
+
+| Type | Implements | Use |
+|---|---|---|
+| `MemoryAccountStorage(clock)`, `(clock, history)` | `AccountStorage` | What a service's suites run their account layer on: the module's own logic over the three types below. `history` adds the service's retained identities, as `SharedAccountStorage`'s does; `preference(service, owner)` gives an in-memory index the preference the last finished transaction left. Users today: the suites of Blabber and Haystack |
+| `MemoryImperativeUsers` | `ImperativeUserRepository` | `accounts(...)` is the imperative core over it with the service's own `AccountSessions` and `IdentityHistory`, what `ImperativeAccountSql.accounts` is on a connection; `transaction` undoes a unit that throws. Users today: Manure's in-memory accounts |
+| `MemoryIndexingPreferences` | `IndexingPreferences` (`store(service, policy)`) | For a service whose in-memory store has a unit of work of its own; `transaction` undoes a unit that throws |
+| `MemoryAccounts` (`private[auth]`) | `AccountRepository` | The rows under `MemoryAccountStorage` and under the module's suites |
+
+PostgreSQL building blocks. Only a service's PostgreSQL adapter and its wiring (`Main`, a migration, a plugin) name them;
+each takes a `java.sql.Connection` or builds SQL text.
+
+| Type | What it is |
+|---|---|
+| `AccountSql` | The shared tables' schema (`initialize`) and the account logic on a connection: reconciliation, sign-in, sessions, issued tokens, owner locks |
+| `ImperativeAccountSql` | The imperative tables' schema, and on a connection the imperative core (`accounts`), the merged directory, the administrator flag and the installation of the declared directory |
+| `IndexingPreferenceSql` | The preference table's schema, `store` on a connection, owner keys, the SQL forms of eligibility and epoch for a service's own queries, the shared lock of a reader |
+| `SharedAccountSessions` | `AccountSessions` and `IdentityHistory` over the shared tables on a connection, with the service's owner-key mapping |
+| `SharedAccountStorage` | `AccountStorage` over the shared tables; `checked` runs a service's own installation rule on the installing connection |
+| `ConnectionTransactions` | The service's transactions as functions of a connection; `jdbc(database)` over a `JdbcDatabase` |
+| `PostgresAccounts`, `PostgresImperativeUsers`, `ImperativeStatements`, `SqlValue` (`private[auth]`) | The repositories and the statement helpers behind the types above |
+
+The building blocks share package `ponygirls.auth`, and three files, with the ports and their values
+(`DeclarativeAccounts.scala`, `IndexingPreferences.scala`, `SharedAccountSessions.scala`): this table and their
+signatures are what tells them apart.
+
 ## Session and token guarantees
 
 - Browser sessions have independent random secrets and **no server-side expiry**.
@@ -503,12 +553,25 @@ clientAddress`; events never contain secrets, e-mail addresses, codes or bodies.
 nix develop .#backend --command bash shared/service-auth/scripts/test-postgres.sh
 ```
 
-The same behavioral account contracts run against a handwritten memory repository
-and real owned PostgreSQL; the script fails on any failure, error or skip and on
-an empty run (`scripts/junit-gate.py`). Service-specific transport, scopes,
+The same behavioral account contracts run against the in-memory implementations of the
+main sources and real owned PostgreSQL; the script fails on any failure, error or skip
+and on an empty run (`scripts/junit-gate.py`). Service-specific transport, scopes,
 live-delivery and content-grant checks remain in their respective full suites.
-The memory store of the test sources, `MemoryAccountStorage`, is what a service's own
-suites run their account layer on (sbt `test->test`: Blabber, Haystack). Its second
-constructor argument adds the service's retained identities to the fingerprint rows, as
-`SharedAccountStorage`'s `history` does; `preference(service, owner)` gives an in-memory
-index of the service the indexing preference the last finished transaction left.
+
+| Contract | Port | In memory | On PostgreSQL |
+|---|---|---|---|
+| `AccountContract` | `AccountRepository` under `Accounts` | `MemoryAccounts` | `PostgresAccounts` |
+| `ImperativeAccountContract` | `ImperativeUserRepository` under the imperative core | `MemoryImperativeUsers`, `MemoryAccounts` | `PostgresImperativeUsers`, `PostgresAccounts` |
+| `IndexingPreferencesContract` | `IndexingPreferences` | `MemoryIndexingPreferences` | `IndexingPreferenceSql.store` |
+| `AccountPlaneContract`, `ServiceCallersContract` | `AccountStorage` under the account service, the plane and a service's own routes | `MemoryAccountStorage` | `SharedAccountStorage` |
+
+PostgreSQL only, each for the reason its source states: `AccountRaceSuite` (one connection waits for a lock another
+holds; what the waiter then decides; no deadlock), `PostgresDeclaredRefusalSuite` (no write to the session table and no
+owner lock for a refused sign-in, observed by a trigger and a second connection) and two cases of
+`PostgresIndexingPreferencesSuite` (the SQL forms of eligibility and epoch; a change waiting for a reader's lock). Without
+`ACCOUNT_TEST_JDBC` the PostgreSQL legs of the first three contracts and `AccountRaceSuite` skip, and fail under
+`ACCOUNT_REQUIRE_POSTGRES` (the runners set it); the other PostgreSQL suites fail outright.
+
+A service's suites take the in-memory implementations from the main sources (an ordinary dependency on `serviceAuth`).
+`FastPasswordHasher`, a salted SHA-256 in the `Password` text format, stays in the test sources: it is no production
+hasher, and it is used on both stores (Manure's suites, sbt `test->test`).
