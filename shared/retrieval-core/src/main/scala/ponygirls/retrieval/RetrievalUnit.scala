@@ -8,6 +8,45 @@ import scala.concurrent.duration.*
   * indexing preferences. `attempt` counts the claims of the job, this one included. */
 final case class WorkClaim(jobId: String,sourceId: String,version: String,epoch: Long,fence: Long,run: String,profile: String,chunks: List[InputChunk],attempt: Int,preferenceEpoch: Long = 0L)
 
+/** The calls of [[RetrievalUnit]] that write nothing: what a unit of work that only reads may make of the index of one
+  * namespace. [[RetrievalUnit]]'s Scaladoc is the contract of every call here too: scope, account-controlled indexing,
+  * what keeps a claim current, order and refusals. Each call answers from one state of the index: every unit of work
+  * took effect in it as a whole or not at all, and every unit that had ended when the call began did. */
+trait RetrievalReads {
+  /** The vectors accepted for chunks `firstOrdinal` until `firstOrdinal + count` of the current claim's job, by this
+    * claim or an earlier one; None unless every one of them was accepted. */
+  def accepted(claim: WorkClaim,firstOrdinal: Int,count: Int): Option[List[List[Double]]]
+  /** Passes while the claim is current, else fails `stale-claim`: the worker's last check before it sends chunks to
+    * the embedding endpoint. */
+  def requireCurrent(claim: WorkClaim): Unit
+  /** One page of the query's results, the count and `pending`, all of one state of the index. A source is found once,
+    * by its best chunk; hits are ordered by score, then source id. `limit` at least 1, `offset` at least 0, at most
+    * [[RetrievalUnit.MaxQueryLength]] characters of text and [[RetrievalUnit.MaxFilters]] filters, `now` within
+    * [[EpochSeconds]]' bounds, else `invalid`.
+    *
+    * Lexical: the heads in scope with a chunk that holds the words of the text (every chunk for an empty text); how
+    * words are told apart and compared, and the score of a match, are the store's. `total` counts every such source
+    * ([[CountScope.ExactMatches]]); `pending` is 0; hits carry the head's version.
+    *
+    * Semantic and hybrid need the index's profile and `vector`, the query's embedding in the profile's space. They
+    * rank the publications under that profile of the sources in scope: the semantic leg keeps the nearest sources by
+    * the cosine distance of their nearest chunk, as many as the index's candidate window (a store may find them
+    * through an approximate index where it says so, and then miss some); hybrid adds the chunks that match the text
+    * best, as many as the window, and fuses both ranks. `total` counts the sources among these candidates
+    * ([[CountScope.CandidateWindow]], `rankingLimit` the most it can be); `offset` is below `rankingLimit`. `pending`
+    * counts the sources in scope whose head has no publication under the profile yet. Hits carry the version,
+    * publication id, profile and embedding space they were built from, never the head's. */
+  def search(query: RetrievalQuery,vector: Option[List[Double]]): RetrievalPage
+  /** Whether the source is in the query's scope now and, in an account-controlled index, could be found in the query's
+    * mode: for a lexical query when each owner of the head allows indexing, for a semantic or hybrid query when it has
+    * a publication under the profile whose owners each allow it. `invalid` for a `now` outside [[EpochSeconds]]'
+    * bounds, here and for a hit. */
+  def visible(query: RetrievalQuery,id: String): Boolean
+  /** As `visible` for the hit's source and, in an account-controlled index, for the hit itself: the head (lexical) or
+    * the publication (semantic, hybrid) still is the version and the publication the hit names. For the delivery of a
+    * hit read in an earlier unit of work. */
+  def visible(query: RetrievalQuery,hit: RetrievalHit): Boolean
+}
 /** The retrieval index of one namespace inside one unit of work of its caller, whatever stores it. An index has at most
   * one profile (embedding space and corpus policy); without one it serves lexical queries only.
   *
@@ -19,6 +58,17 @@ final case class WorkClaim(jobId: String,sourceId: String,version: String,epoch:
   * abandoned: what a caller that continues it keeps of the failed call is unspecified, except for `publish`, which
   * leaves nothing.
   *
+  * '''The store's own failures.''' Apart from its refusals a unit can fail by the store itself. A store may bound how
+  * long one unit lasts and how much one unit changes: a unit beyond a bound fails `unit-too-long` or `unit-too-large`
+  * and nothing of it exists. A store may fail a unit because another writer committed first, `conflict-with-writer`:
+  * nothing of it exists and it may be run again. Any other failure of the store leaves the outcome unknown, the whole
+  * unit or nothing; a store that knows it could not learn the outcome says `outcome-unknown`. These four codes are the
+  * stores' common vocabulary (`ponygirls.storage.StorageFailureClass`); they are no [[RetrievalError]].
+  *
+  * '''Units that only read.''' [[RetrievalReads]] holds the calls that write nothing: `accepted`, `requireCurrent`,
+  * `search` and both `visible`. A unit of work that makes no other call only reads; an index offers such units an
+  * entry of their own (`RetrievalStore.read`, [[MemoryRetrieval.read]]), whose view is [[RetrievalReads]] alone.
+  *
   * '''Sources.''' A namespace holds one source per id. A source has a head (the version last projected: its chunks,
   * attributes, audience, eligibility, archive flag, expiry and owners) and at most one publication (the vectors of one
   * version under one profile). A version names one content: projecting a version again with other chunks is a
@@ -26,10 +76,10 @@ final case class WorkClaim(jobId: String,sourceId: String,version: String,epoch:
   * text that can be encoded as UTF-8, NUL included, is kept as written; other text is `invalid`.
   *
   * '''Scope.''' A source is in a query's scope when it is eligible, not archived unless the query includes archived
-  * sources, not expired at the query's own `now` (compared exactly, no rounding), its audience holds at least one of
-  * the query's principals, and it has an attribute equal to each filter. The audience and the other conditions are
-  * those the units of work that ended before have written: nothing is cached. Scope is applied before every candidate
-  * limit, count and `pending`.
+  * sources, not expired at the query's own `now` (compared exactly, no rounding: [[EpochSeconds]] bounds the digits
+  * of an expiry and of `now`), its audience holds at least one of the query's principals, and it has an attribute
+  * equal to each filter. The audience and the other conditions are those the units of work that ended before have
+  * written: nothing is cached. Scope is applied before every candidate limit, count and `pending`.
   *
   * '''Account-controlled indexing.''' An index may be bound to the indexing preferences of the accounts that own
   * sources. Then a head is found by words, counted as `pending` and claimed only while it has owners and each of them
@@ -59,7 +109,7 @@ final case class WorkClaim(jobId: String,sourceId: String,version: String,epoch:
   * other content. `stale-claim`: a claim that is not current. `incomplete-generation`: a publication with chunks that
   * have no vector. `unavailable`: no profile for the mode or the claim ([[UnavailableReason.NotConfigured]] for a
   * query), or no query vector ([[UnavailableReason.EmbeddingFailed]]); never a fallback to another mode. */
-trait RetrievalUnit {
+trait RetrievalUnit extends RetrievalReads {
   /** Projects the source: stores its head and replaces its attributes, audience, eligibility, archive flag, expiry and
     * owners (the exact account ids of this version's contributors; none in an index without account control, whatever
     * the projection names). Called in the unit of work of the authoritative write it projects, the projection and that
@@ -69,9 +119,9 @@ trait RetrievalUnit {
     * head: its chunks replace the earlier ones for lexical queries, unfinished jobs of the source are superseded and,
     * with a profile, a job for the head is queued; the publication of the earlier version keeps serving semantic and
     * hybrid queries until the new one is published. The same version again changes no head and queues nothing.
-    * At most [[RetrievalUnit.MaxSourceChunks]] chunks with distinct ids and attributes with distinct keys, else
-    * `invalid`; the same version with other chunks, or in an account-controlled index with other owners than the
-    * version already has, is a `conflict`. */
+    * At most [[RetrievalUnit.MaxSourceChunks]] chunks with distinct ids, attributes with distinct keys and an expiry
+    * within [[EpochSeconds]]' bounds, else `invalid`; the same version with other chunks, or in an account-controlled
+    * index with other owners than the version already has, is a `conflict`. */
   def put(source: SourceProjection): Unit
   /** Account-controlled indexes only (nothing otherwise): attributes the source's publication when it has no owners,
     * as one written before the index was bound to preferences. `ownersForVersion` gets the version the publication was
@@ -98,9 +148,6 @@ trait RetrievalUnit {
   def claim(leaseSeconds: Int,now: Instant): Option[WorkClaim]
   /** Extends the current claim's lease to `leaseSeconds` from now on the store's clock. */
   def renew(claim: WorkClaim,leaseSeconds: Int): Unit
-  /** The vectors accepted for chunks `firstOrdinal` until `firstOrdinal + count` of the current claim's job, by this
-    * claim or an earlier one; None unless every one of them was accepted. */
-  def accepted(claim: WorkClaim,firstOrdinal: Int,count: Int): Option[List[List[Double]]]
   /** Accepts the vectors of the chunks from `firstOrdinal` on for the current claim's job. An accepted vector is
     * immutable: the same vector again changes nothing, another one for the same chunk is a `conflict`. Each vector
     * has the profile's dimensions and finite, single-precision components, not all zero, else `invalid`; components
@@ -116,34 +163,6 @@ trait RetrievalUnit {
     * [[RetrievalUnit.retryDelay]] of the claim's attempt, to the microsecond. None, and no change, when the claim is
     * not current. No number of attempts is final. */
   def fail(claim: WorkClaim,now: Instant): Option[Instant]
-  /** Passes while the claim is current, else fails `stale-claim`: the worker's last check before it sends chunks to
-    * the embedding endpoint. */
-  def requireCurrent(claim: WorkClaim): Unit
-  /** One page of the query's results, the count and `pending`, all of one state of the index. A source is found once,
-    * by its best chunk; hits are ordered by score, then source id. `limit` at least 1, `offset` at least 0, at most
-    * [[RetrievalUnit.MaxQueryLength]] characters of text and [[RetrievalUnit.MaxFilters]] filters, else `invalid`.
-    *
-    * Lexical: the heads in scope with a chunk that holds the words of the text (every chunk for an empty text); how
-    * words are told apart and compared, and the score of a match, are the store's. `total` counts every such source
-    * ([[CountScope.ExactMatches]]); `pending` is 0; hits carry the head's version.
-    *
-    * Semantic and hybrid need the index's profile and `vector`, the query's embedding in the profile's space. They
-    * rank the publications under that profile of the sources in scope: the semantic leg keeps the nearest sources by
-    * the cosine distance of their nearest chunk, as many as the index's candidate window (a store may find them
-    * through an approximate index where it says so, and then miss some); hybrid adds the chunks that match the text
-    * best, as many as the window, and fuses both ranks. `total` counts the sources among these candidates
-    * ([[CountScope.CandidateWindow]], `rankingLimit` the most it can be); `offset` is below `rankingLimit`. `pending`
-    * counts the sources in scope whose head has no publication under the profile yet. Hits carry the version,
-    * publication id, profile and embedding space they were built from, never the head's. */
-  def search(query: RetrievalQuery,vector: Option[List[Double]]): RetrievalPage
-  /** Whether the source is in the query's scope now and, in an account-controlled index, could be found in the query's
-    * mode: for a lexical query when each owner of the head allows indexing, for a semantic or hybrid query when it has
-    * a publication under the profile whose owners each allow it. */
-  def visible(query: RetrievalQuery,id: String): Boolean
-  /** As `visible` for the hit's source and, in an account-controlled index, for the hit itself: the head (lexical) or
-    * the publication (semantic, hybrid) still is the version and the publication the hit names. For the delivery of a
-    * hit read in an earlier unit of work. */
-  def visible(query: RetrievalQuery,hit: RetrievalHit): Boolean
 }
 object RetrievalUnit {
   val MaxFilters = 64

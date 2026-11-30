@@ -23,6 +23,7 @@ abstract class IndexingWorkerTest extends BackendSuite {
       def namespace: String = store.namespace
       def controlsIndexing: Boolean = store.controlsIndexing
       def unit[A](work: RetrievalUnit => A): IO[A] = IO.uncancelable(_ => IO(active.incrementAndGet()) *> store.unit(work).guarantee(IO(active.decrementAndGet()).void))
+      def read[A](work: RetrievalReads => A): IO[A] = IO.uncancelable(_ => IO(active.incrementAndGet()) *> store.read(work).guarantee(IO(active.decrementAndGet()).void))
       def failureCode(error: Throwable): Option[String] = store.failureCode(error)
     }
   }

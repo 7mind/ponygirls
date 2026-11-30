@@ -10,7 +10,7 @@ import java.nio.file.Path
 import java.time.Instant
 import java.util.concurrent.atomic.{AtomicBoolean, AtomicInteger, AtomicLong}
 import ponygirls.auth.{AccountCredential, AccountIssued, AccountLogin, AccountStorage, AccountStore, AccountUser, IndexingPolicy}
-import ponygirls.retrieval.{CandidatePolicy, MemoryRetrieval, RetrievalProfile, RetrievalStore, RetrievalUnit}
+import ponygirls.retrieval.{CandidatePolicy, MemoryRetrieval, RetrievalProfile, RetrievalReads, RetrievalStore, RetrievalUnit}
 import ponygirls.retrieval.postgres.{PostgresRetrieval, RetrievalTransactions}
 import ponygirls.runtime.{CredentialFile, JdbcConfig, JdbcDatabase, JdbcLimits}
 import java.sql.{Connection, Driver, DriverManager}
@@ -156,6 +156,7 @@ object MemoryStorageAdapter extends StorageAdapter {
     def countedIndex(inner: RetrievalStore): RetrievalStore = new RetrievalStore {
       export inner.{namespace, controlsIndexing, failureCode}
       def unit[A](work: RetrievalUnit => A): IO[A] = called *> inner.unit(work)
+      def read[A](work: RetrievalReads => A): IO[A] = called *> inner.read(work)
     }
     def storage(inner: HaystackStorage): HaystackStorage = new HaystackStorage {
       def migrate(activityProjectId: String): IO[Unit] = called *> inner.migrate(activityProjectId)
