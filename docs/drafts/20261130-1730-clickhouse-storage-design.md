@@ -744,10 +744,15 @@ proposal:
 - **P4, differently.** Not "at most one unit of the worker": the worker renews its lease beside the step it is
   making, so two of its units can be in progress. The sentence names both and says that each is short.
 - **Callers.** Haystack's routes answer every failure of the store `503 unavailable`, the item service raises it and
-  notifies nobody, the account service raises it, and the shared `IndexingWorker` ends the attempt under the store's
-  code and returns the job with its back-off, a failed claim being made again after the poll interval. The shared
-  worker has no notion of an attempt that is not charged: every failed attempt, transient or not, is returned with
-  the back-off of its attempt, and no number of attempts is final.
+  notifies nobody, and the account service raises it. The shared `IndexingWorker` had one path for every failure: a
+  failed claim is made again after the poll interval, and a failed step ends the attempt, which is returned with the
+  back-off of its attempt (no number of attempts is final). That path would have charged a job for every commit of a
+  second writer, so `conflict-with-writer` got one of its own: a unit of a claimed job that is refused so is made
+  again at once within the attempt (the acceptance with the vectors in hand, the publication, the lease renewal
+  beside a step in progress, the return of the job), no attempt and no back-off is charged, and each repeat is an
+  event (`UnitRepeated`). The repeats end with the claim: a unit of a claim that is no longer current fails
+  `stale-claim`. A unit whose outcome is unknown is never made again in place; the three other classes and
+  unclassified failures keep the old path, and PostgreSQL, which never raises the class, behaves as before.
 - **Not moved to the read entries**, because they are not provably units that only read: the requests of the
   imperative and indexing dispatcher (`ImperativeTransactions`, `IndexingAccountTransactions`). Which of them reads
   only is known when it has run: one that answers a read may first exclude the other units of its owner or of the

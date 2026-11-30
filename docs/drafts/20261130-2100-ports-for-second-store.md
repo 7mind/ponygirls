@@ -40,16 +40,28 @@ operation with `JdbcFailure("database-unavailable", 08006)`, `RuntimeFailure("ad
 | `ItemService.put` | raises it; no change is notified. A replay is never notified either, so a commit that took effect behind a lost answer notifies nobody |
 | `AccountService` / `DeclarativeAccountService` | raises it. A reload whose installation fails publishes the failure: requests fail closed until a later reload succeeds. An observed lifecycle is told only of a unit known to have committed |
 | start-up (`Main`, `StartFailure`) | the process ends with one line naming the stage and a code |
-| shared `IndexingWorker` | a failed claim: `ClaimFailed(code)`, the error is raised, `run` asks again after `pollInterval`. A failed step of a claimed job: the attempt ends, `fail` returns the job with the back-off of its attempt, `AttemptFailed(code)` |
+| shared `IndexingWorker` | a failed claim: `ClaimFailed(code)`, the error is raised, `run` asks again after `pollInterval`. A failed step of a claimed job: the attempt ends, `fail` returns the job with the back-off of its attempt, `AttemptFailed(code)`. Now only for the failures that are not `conflict-with-writer` (below) |
 
-The slice keeps all of it for the four classes: none needed another path. Two things are not as the task assumed
-and are reported, not changed:
+The slice keeps all of it for the four classes, with one exception, the worker's handling of `conflict-with-writer`:
 
-- The shared worker has no notion of an attempt that is "not charged". The attempt counter grows at the claim, a
-  failed attempt is returned with `min(2 s * 2^(attempt-1), 5 min)`, transient or not, and no count is final. Only a
-  failed claim costs nothing. Chronicle's own worker has that notion; the shared one does not.
-- `Retry-After` accompanies a `503` on the account plane only. The item routes and the MCP endpoint answer the same
-  failure without it.
+- **The worker and `conflict-with-writer`.** The shared worker had no notion of an attempt that is "not charged": the
+  attempt counter grows at the claim, a failed attempt is returned with `min(2 s * 2^(attempt-1), 5 min)`, transient or
+  not, and no count is final; only a failed claim cost nothing. On that path every commit of a second writer between
+  the opening read and the commit of one of the worker's units would have cost the job a doubling back-off and a
+  repeated embedding call. So a unit of a claimed job that the store refuses as `conflict-with-writer` is now made
+  again at once, within the attempt: `accept` with the vectors in hand (the batch is not sent again), `publish`, the
+  heartbeat's `renew` (the step in progress is not cut), `fail`, and the two reads. No attempt and no back-off is
+  charged; every repeat is the event `UnitRepeated(namespace, sourceId, attempt, code)`, logged as `retrieval indexing
+  unit repeated …`. Nothing of a refused unit exists, so making it again is safe. The repeats are bounded by the
+  claim: each of these units checks that the claim is current before it writes anything, so once the lease has ended
+  unrenewed, or the job was superseded, the unit fails `stale-claim` (`fail` returns no time and writes nothing) and
+  the attempt ends as a lost lease ends it.
+  `outcome-unknown`, `unit-too-long`, `unit-too-large` and unclassified failures keep the old path: a unit whose
+  outcome is unknown is never made again in place. PostgreSQL never raises the class: its behaviour and its statement
+  trace are as before. A refused claim keeps its path too (`ClaimFailed`, asked again after `pollInterval`): it
+  already cost the job nothing.
+- **`Retry-After`** accompanies a `503` on the account plane only. The item routes and the MCP endpoint answer the
+  same failure without it. Reported, not changed.
 
 ## 2. Units of work that only read
 
@@ -215,14 +227,20 @@ their main code reaches the changed traits through `PostgresRetrieval.units`, `S
   it; `PostgresFailures` classifying into the shared type; and the imports of Chronicle's callers. The shared
   PostgreSQL adapters could then classify too, with their log codes kept.
 - **P16** (a clustering key for sources), **P8** and **P9** (statements of the ClickHouse adapter), **P10** (Q3).
+- **What the routes answer for `unit-too-long` and `unit-too-large`.** As for every failure of the store: `503
+  unavailable`, on the account plane with `Retry-After: 5`, although such a unit fails again when it is made again
+  unchanged. No unit of Haystack can reach a store's bounds today (an item is bounded by the request envelope), so no
+  answer was chosen; a service whose requests can reach them needs one that does not invite a repeat.
 
 ## 8. Risks
 
-- A store that refuses instead of making a unit wait changes what two suites expect: `StorageContract`'s race for one
-  item (nine recorded conflicts) and the worker cases that count attempts. They hold on the two stores of today; a
-  ClickHouse leg with a second writer needs their expectations stated for a refused unit.
-- `conflict-with-writer` on the worker's lease renewal ends the attempt in progress, as any failure of the store does
-  today. With one writing process it does not occur; with two it costs embedding calls.
+- A store that refuses instead of making a unit wait changes what one suite expects: `StorageContract`'s race for one
+  item (nine recorded conflicts). It holds on the two stores of today; a ClickHouse leg with a second writer needs
+  its expectation stated for a refused commit.
+- A unit of the worker that is longer than the gaps between another process's commits can be refused again and
+  again while its shorter lease renewals succeed: the job then makes no progress and is not returned either, for as
+  long as the other writer keeps that pace. Every repeat is logged. The design's remedy is the validation of read
+  sets (its 5.4), which is not built.
 - A third implementation of `RetrievalStore` or `AccountStorage` that implements `read` by its writing unit is correct
   and slow; nothing but its own tests tells.
 - The integration with the ClickHouse engine built beside this slice: it has to raise `ponygirls.storage.StorageFailure`
