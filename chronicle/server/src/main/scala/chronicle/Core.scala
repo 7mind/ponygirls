@@ -357,18 +357,25 @@ object ClaimOrderSetting {
 }
 /** The archive of sources and the queue of their indexing jobs.
   *
-  * '''Claims and the store's clock.''' A claim gives its caller one attempt of a job, charged to the job's attempts,
-  * until the end of its lease. Leases and holds are times on the store's own clock, one for every claimer: no caller's
-  * clock decides anything in the store (a worker keeps its own, more cautious view of its lease's end). A claim is
-  * ''current'' while its owner is enabled and has the claim's target, its source lives with a head revision not older
-  * than the claim's, and its job is Running under the claim's fence and run with the lease not ended.
+  * '''Claims and the store's clock.''' A claim gives its caller one attempt of a job until the end of its lease, and
+  * charges that attempt to the job's attempts; only a claim that replaces a Running attempt made in another indexing
+  * epoch than its owner's current one charges none (it takes that attempt's place, and its charge). Leases and holds
+  * are times on the store's own clock, one for every claimer: no caller's clock decides anything in the store (a worker
+  * keeps its own, more cautious view of its lease's end). A claim is ''current'' while its owner is enabled and has the
+  * claim's target, its source lives with a head revision not older than the claim's, and its job is Running under the
+  * claim's fence and run with the lease not ended. Whether the owner's indexing still admits the claim (indexing on, in
+  * the indexing epoch of the claim) is no part of ''current'': it decides whether a failure is recorded or the job parked.
   *
   * '''Failure records.''' `fail`, `holdTransient` and `holdProvider` record the failure that ended a claim's attempt. Each
-  * is one atomic unit: the record is written only if the claim is current at the write itself, and no claim, renewal,
-  * retry, rebuild or revision switch of the job takes effect between that check and the write. A record of a claim that
-  * is no longer current writes nothing; a lease that ends while the record is made leaves the job as it was. The first
-  * record of an attempt ends the claim (the job is no longer Running), so an attempt is recorded at most once, however
-  * often the call is repeated. What a record decides is [[FailureRecord]]'s, the same for every store.
+  * is one atomic unit: whatever it writes, it writes only while the claim's job is Running under the claim's fence and
+  * run at the write itself, and no claim, renewal, retry, rebuild or revision switch of the job takes effect between
+  * that check and the write. A record is written only for a claim that is current at the write and that its owner's
+  * indexing admits; a lease that ends while the record is made leaves the job as it was. For a claim that the owner's
+  * indexing no longer admits, `fail` and `holdProvider` write no record and park the job instead (see `fail`), whatever
+  * the claim's lease, as long as the claim is current in every other respect; `holdTransient` writes nothing for it. For
+  * any other claim that is no longer current nothing is written. The first record or parking of an attempt ends the claim
+  * (the job is no longer Running under its fence), so an attempt is recorded at most once, however often the call is
+  * repeated. What a record decides is [[FailureRecord]]'s, the same for every store.
   *
   * '''Holds.''' A held job is Queued with a time, the hold's end, before which no claim of any claimer takes it; from
   * that time on a claim takes it as any Queued job (a new fence, an attempt charged, the lease in the hold's place). The
@@ -418,8 +425,8 @@ trait SessionArchive extends IndexCheckpoints {
     * when it is of an older revision than its source's head (such a job is never queued again); otherwise Queued again at
     * once, without a hold, its progress counts cleared. The count of consecutive failures returns to 0. A claim that the
     * owner's indexing no longer admits is parked instead: Queued at once with a new fence and its attempt refunded (or
-    * ended superseded under a newer head), whatever its lease. A claim that is no longer current changes nothing, and
-    * nothing tells the caller so. */
+    * ended superseded under a newer head), whatever its lease. Any other claim that is no longer current changes nothing,
+    * and nothing tells the caller so. */
   def fail(claim: Claim, code: String): Unit
   def fail(claim: Claim, code: String, stage: IndexingStage): Unit
   /** Records a transient storage failure of the claim's attempt (restart-robustness spec §4), which is not charged to the
@@ -429,10 +436,10 @@ trait SessionArchive extends IndexCheckpoints {
     *  - `Exhausted(consecutive)`: the failure was the last the count allows (Jobs.transientBackoff.limit in a row): the job
     *    is Failed with that code, the attempt refunded all the same;
     *  - `Ended`: nothing is held. Either the job is of an older revision than its source's head and ended superseded, or
-    *    the claim is no longer current (the owner's indexing no longer admitting it included) and nothing was written.
-    * A claim that is no longer current whose job still stands as a record of this attempt left it (under the claim's fence
-    * and run, Queued or Failed with that code) is answered with that record, `Held` or `Exhausted`, and nothing is
-    * written: a caller that did not learn the outcome of a try calls again.
+    *    the claim is no longer current, or its owner's indexing no longer admits it, and nothing was written.
+    * Such a claim, for which nothing is written, whose job still stands as a record of this attempt left it (under the
+    * claim's fence and run, Queued or Failed with that code) is answered with that record, `Held` or `Exhausted`: a caller
+    * that did not learn the outcome of a try calls again.
     *
     * `deadline` bounds the whole try, its waiting for the store included: the record is written by then, or the try fails
     * with a [[StorageFailure]] whose class says what may be assumed of it. A try cut at the deadline may have written the
