@@ -6,6 +6,7 @@ chronicle.ApiVersionCompatibilityTest
 chronicle.ArchiveDummyTest
 chronicle.ArchiveExpressionTest
 chronicle.ClaimFactsTest
+chronicle.ClaimOrderDummyTest
 chronicle.ClaimRuleDummyTest
 chronicle.ClaimRuleTest
 chronicle.CodecFixtureTest
