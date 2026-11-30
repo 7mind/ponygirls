@@ -8,7 +8,10 @@ import manure.storage.{ConfinedDirectory,PosixNative}
 import ponygirls.runtime.JdbcDatabase
 import munit.FunSuite
 
-/** Actual production distage graph/lifecycle plus owned PG and real physical root. */
+/** Actual production distage graph/lifecycle plus owned PG and real physical root.
+  * PostgreSQL only: its subjects are that graph's acquisition and release, the migration ledger, the root binding and
+  * rows of earlier schemas, which only the real stack has.
+  */
 final class RuntimeSuite extends FunSuite:
   test("production plugin graph acquires, migrates, reopens same physical root and releases claim") {
     BackendFixture.configuration.use { (config,token,_) =>

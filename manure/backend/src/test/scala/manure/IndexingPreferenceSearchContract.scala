@@ -7,19 +7,20 @@ import com.comcast.ip4s.{Host,Port}
 import io.circe.Json
 import java.nio.file.Files
 import manure.{api => wire}
-import manure.plugins.RuntimeServices
 import munit.FunSuite
 import org.http4s.{HttpApp,Response,Status}
 import org.http4s.ember.server.EmberServerBuilder
-import ponygirls.auth.{IndexingChoice,IndexingPolicy,IndexingPreferenceSql,IndexingService}
+import ponygirls.auth.{IndexingChoice,IndexingPolicy}
 import ponygirls.retrieval.EmbeddingEndpoint
+import ponygirls.runtime.JdbcDatabase
 import scala.concurrent.duration.*
 
-/** Specified-origin, Good Communication: the live service graph and owned PostgreSQL,
-  * with a loopback scripted embedding provider (behavior, not relevance quality).
+/** Specified-origin, Good Communication: the started service on either store (on PostgreSQL the live service graph
+  * and an owned database, in memory the same services over one `MemoryStore`), with a loopback scripted embedding
+  * provider (behavior, not relevance quality).
   */
-final class IndexingPreferenceSearchSuite extends FunSuite:
-  private val keyword = "prefneedle"
+abstract class IndexingPreferenceSearchContract(postgres: Boolean) extends FunSuite:
+  protected val keyword = "prefneedle"
   private val filePath = "file.txt"
   private val payload = Exact.utf8("payload is never embedded\n")
 
@@ -37,17 +38,19 @@ final class IndexingPreferenceSearchSuite extends FunSuite:
     server <- EmberServerBuilder.default[IO].withHost(Host.fromString("127.0.0.1").get).withPort(Port.fromInt(0).get).withHttpApp(app).build
   yield (s"http://127.0.0.1:${server.address.getPort}/embeddings",submitted)
 
-  private def fixture(body: (Config,Identity,Identity,Ref[IO,Vector[String]]) => IO[Unit]): Unit =
-    (BackendFixture.configuration,provider).tupled.use { case ((base,ownerToken,otherToken),(url,submitted)) => for
-      credential <- IO.blocking(Files.writeString(base.dataDir.getParent.resolve("embedding-credential"),""))
+  /** The deployment's configuration with the scripted model and opt-in and opt-out allowed, its start, the two
+    * managers and what the provider was sent. */
+  protected def fixture(body: (Config,Config => Resource[IO,Started],Identity,Identity,Ref[IO,Vector[String]]) => IO[Unit]): Unit =
+    (BackendFixture.deployment(postgres),provider).tupled.use { case (deployment,(url,submitted)) => for
+      credential <- IO.blocking(Files.writeString(deployment.config.dataDir.getParent.resolve("embedding-credential"),""))
       endpoint = EmbeddingEndpoint(url,"controlled-indexing","immutable-v1",3,false,"doc:","query:","cosine",credential.toString,
         5.seconds,4096,16,1024,4096)
-      config = base.copy(embedding=Some(EmbeddingSettings(endpoint,1,0,16,30,1.second)),indexingPolicy=IndexingPolicy(true,true,true))
+      config = deployment.config.copy(embedding=Some(EmbeddingSettings(endpoint,1,0,16,30,1.second)),indexingPolicy=IndexingPolicy(true,true,true))
       auth = new Auth(config.users)
-      _ <- body(config,auth.authenticate(ownerToken).get,auth.authenticate(otherToken).get,submitted)
+      _ <- body(config,deployment.start,auth.authenticate(deployment.ownerToken).get,auth.authenticate(deployment.otherToken).get,submitted)
     yield () }.unsafeRunSync()
 
-  private def upload(s: RuntimeServices,owner: Identity,suffix: String,withFile: Boolean = false): IO[Artifact] =
+  protected def upload(s: Started,owner: Identity,suffix: String,withFile: Boolean = false): IO[Artifact] =
     val hash = SecretCodec.sha256(payload)
     val files = if withFile then Vector(ManifestEntry(filePath,false,payload.length.toLong,hash)) else Vector.empty
     val input = InitUpload(s"$keyword $suffix",ArtifactKind.Directory,Visibility.Internal,files,None,Vector.empty,None,None)
@@ -57,29 +60,29 @@ final class IndexingPreferenceSearchSuite extends FunSuite:
       ready <- s.artifacts.finish(owner,draft.artifact.id)
     yield ready
 
-  private def choose(s: RuntimeServices,config: Config,owner: Identity,choice: IndexingChoice): IO[Unit] =
-    s.database.transaction(c => IndexingPreferenceSql.store(c,IndexingService.Manure,config.indexingPolicy).setChoice(owner.userId,choice)).void
+  protected def choose(s: Started,config: Config,owner: Identity,choice: IndexingChoice): IO[Unit] =
+    s.metadata.transaction(_.accounts.indexingPreferences(config.indexingPolicy).setChoice(owner.userId,choice)).void
 
-  private def search(s: RuntimeServices,config: Config,reader: Identity,mode: wire.SearchMode,owner: Option[String] = None): IO[wire.SearchPage] =
+  protected def search(s: Started,config: Config,reader: Identity,mode: wire.SearchMode,owner: Option[String] = None): IO[wire.SearchPage] =
     s.search.query(reader,wire.SearchQuery(keyword,mode,wire.SearchFilter(None,None,owner,Nil,None,None),20,None),config.apiOrigin)
 
-  private def expect(page: wire.SearchPage,ids: Set[String],pending: Long = 0L): Unit =
+  protected def expect(page: wire.SearchPage,ids: Set[String],pending: Long = 0L): Unit =
     assertEquals(page.hits.map(_.artifact.artifactId).toSet,ids)
     assertEquals(page.total,ids.size.toLong)
     assertEquals(page.pending,pending)
 
-  private def expectAll(s: RuntimeServices,config: Config,reader: Identity,ids: Set[String],owner: Option[String] = None): IO[Unit] =
+  protected def expectAll(s: Started,config: Config,reader: Identity,ids: Set[String],owner: Option[String] = None): IO[Unit] =
     wire.SearchMode.all.traverse_(mode => search(s,config,reader,mode,owner).map(expect(_,ids)))
 
-  private def work(s: RuntimeServices,expected: Boolean): IO[Unit] = s.worker.once().map(assertEquals(_,expected))
+  protected def work(s: Started,expected: Boolean): IO[Unit] = s.worker.once().map(assertEquals(_,expected))
 
-  private def catalogue(s: RuntimeServices,config: Config,reader: Identity): IO[Vector[Artifact]] =
+  private def catalogue(s: Started,config: Config,reader: Identity): IO[Vector[Artifact]] =
     new Catalogue(s.artifacts,config.limits,SystemDomainClock).list(reader,
       wire.CatalogueQuery(keyword,false,None,Some(wire.ArtifactState.Ready),wire.CatalogueSort.Name,wire.SortDirection.Asc,20,None,Nil,None,None)).map(_._1)
 
-  test("producer opt-out hides retained and new search content without changing upload, catalogue or links") { fixture { (config,producer,reader,submitted) =>
+  test("producer opt-out hides retained and new search content without changing upload, catalogue or links") { fixture { (config,start,producer,reader,submitted) =>
     for
-      saved <- Main.resources(config).use { s => for
+      saved <- start(config).use { s => for
         _ <- IO(assertEquals(producer.userId,"owner\u0000馬"))
         old <- upload(s,producer,"retained",withFile=true)
         other <- upload(s,reader,"control")
@@ -109,7 +112,7 @@ final class IndexingPreferenceSearchSuite extends FunSuite:
         _ <- submitted.get.map(assertEquals(_,initialDocs))
       yield (old,other,patched.artifact,oldSemantic,initialDocs) }
       (old,other,latest,oldSemantic,initialDocs) = saved
-      _ <- Main.resources(config).use { s => for
+      _ <- start(config).use { s => for
         // Preference and the latest disabled head both survive restart.
         _ <- expectAll(s,config,reader,Set(other.id)) *> work(s,false)
         all <- catalogue(s,config,reader)
@@ -130,24 +133,27 @@ final class IndexingPreferenceSearchSuite extends FunSuite:
     yield ()
   }}
 
-  test("startup restores exact creator attribution to a historical semantic publication without replacing it") { fixture { (config,producer,reader,_) =>
+final class IndexingPreferenceSearchMemorySuite extends IndexingPreferenceSearchContract(false)
+final class IndexingPreferenceSearchPostgresSuite extends IndexingPreferenceSearchContract(true):
+  // PostgreSQL only: the rows of a deployment from before attribution existed are written with SQL (legacy data).
+  test("startup restores exact creator attribution to a historical semantic publication without replacing it") { fixture { (config,start,producer,reader,_) =>
     val disabled = config.copy(indexingPolicy=config.indexingPolicy.copy(defaultEnabled=false))
     for
-      saved <- Main.resources(config).use { s => for
+      saved <- start(config).use { s => for
         old <- upload(s,producer,"historical")
         _ <- work(s,true)
         original <- search(s,config,reader,wire.SearchMode.Semantic).map(_.hits.head)
         _ <- s.artifacts.patch(producer,old.id,ArtifactPatch(Some(s"$keyword new head"),None,TtlPatch.Unchanged))
         head <- search(s,config,reader,wire.SearchMode.Lexical).map(_.hits.head)
         // Emulate the migration defaults on a pre-attribution head and retained, older generation.
-        _ <- s.database.transaction { c =>
+        _ <- JdbcDatabase.resource(config.database).use(_.transaction { c =>
           Jdbc.exec(c,"UPDATE pony_retrieval_sources SET owner_keys='{}'")
           Jdbc.exec(c,"UPDATE pony_retrieval_generations SET owner_keys='{}'")
           ()
-        }
+        })
       yield (head,original) }
       (head,original) = saved
-      _ <- Main.resources(disabled).use { s => for
+      _ <- start(disabled).use { s => for
         _ <- expectAll(s,disabled,reader,Set.empty) *> work(s,false)
         _ <- choose(s,disabled,producer,IndexingChoice.Enable)
         lexical <- search(s,disabled,reader,wire.SearchMode.Lexical)

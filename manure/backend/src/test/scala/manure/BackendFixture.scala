@@ -9,6 +9,7 @@ import scala.util.Using
 import scala.jdk.CollectionConverters.*
 import manure.storage.*
 import ponygirls.runtime.{JdbcDatabase,JdbcConfig}
+import ponygirls.retrieval.{EmbeddingClient,EmbeddingTelemetry}
 import io.circe.Json
 
 final class TestClock(var now: Double) extends DomainClock
@@ -35,6 +36,11 @@ final case class BackendFixture(config: Config,rootPath: Path,root: ConfinedDire
   auth: Auth,identity: Identity,other: Identity,clock: TestClock,faults: TestFaults,metadata: Metadata,
   artifacts: Artifacts,payloads: Payloads,token: String,database: Option[JdbcTransactions],postgres: Option[PostgresSearch],
   search: SearchStore,backend: StoreBackend)
+/** A started service as the suites use it, on either backend. */
+final case class Started(artifacts: Artifacts,search: Search,worker: SearchWorker,metadata: Metadata)
+/** A deployment that is started more than once over the same data and payload root. `start` is the whole of start-up:
+  * `Main.resources` on PostgreSQL, the same services and start-up steps over one `MemoryStore` in memory. */
+final case class Deployment(config: Config,ownerToken: String,otherToken: String,start: Config => Resource[IO,Started])
 
 object BackendFixture:
   val source: Path = Path.of(sys.env.getOrElse("MANURE_SOURCE_ROOT",throw new IllegalArgumentException("MANURE_SOURCE_ROOT required")))
@@ -142,3 +148,31 @@ object BackendFixture:
       val metadata = new MemoryMetadata(store,lease,config)
       Stores(metadata,metadata.search)
     def bootstrap(config: Config): IO[Unit] = IO.unit
+  /** A deployment for the suites that start the service more than once. In memory, a start opens the payload root as
+    * the fixture above does and then takes start-up's steps in `Main`'s order: the accounts, the reconciliation of the
+    * artifacts, the reprojection. */
+  def deployment(postgres: Boolean): Resource[IO,Deployment] =
+    if postgres then configuration.map { (config,ownerToken,otherToken) =>
+      Deployment(config,ownerToken,otherToken,configured => Main.resources(configured).map(s => Started(s.artifacts,s.search,s.worker,s.metadata)))
+    }
+    else for
+      temp <- temporary
+      ownerToken <- Resource.eval(IO(SecretCodec.token()))
+      otherToken <- Resource.eval(IO(SecretCodec.token()))
+      base <- Resource.eval(IO.blocking(config(temp,"jdbc:postgresql://127.0.0.1:1/unused",ownerToken,otherToken,21474836480L)))
+      store = new MemoryStore
+    yield Deployment(base,ownerToken,otherToken,memoryService(store,_))
+  private def memoryService(store: MemoryStore,config: Config): Resource[IO,Started] = for
+    bridge <- Resource.eval(IO.blocking(PosixNative.shared(sys.env("MANURE_POSIX_LIBRARY"))))
+    root <- Resource.make(IO.blocking(ConfinedDirectory.open(config.dataDir,bridge)))(r => IO.blocking(r.close()))
+    lease <- Resource.make(IO.blocking(root.lease()))(l => IO.blocking(l.close()))
+    models <- config.embedding match
+      case None => Resource.pure[IO,Option[EmbeddingClient]](None)
+      case Some(settings) => EmbeddingClient.resource(settings.endpoint,settings.maxConcurrent,settings.maxQueued,EmbeddingTelemetry.noop).map(Some(_))
+    gate <- Resource.eval(Semaphore[IO](1L))
+    metadata = new MemoryMetadata(store,lease,config)
+    auth = new Auth(config.users,config.accounts)
+    artifacts = new Artifacts(metadata,new FilesystemPayloads(root,config.limits),config.limits,SystemDomainClock,auth,lease,gate,NoFaults)
+    search = new Search(metadata.search,lease,config,auth,SystemDomainClock,new SearchProjection(config),models)
+    _ <- Resource.eval(new Accounts(metadata,auth).initialize() *> artifacts.initialize() *> metadata.search.reproject())
+  yield Started(artifacts,search,new SearchWorker(metadata.search.indexing,models,config.embedding),metadata)
