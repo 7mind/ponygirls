@@ -62,7 +62,7 @@ lock, a constraint violation) cannot be implemented there; a port that names the
 | F1 | Chronicle: the read budget's byte measure defined by the port (Q254), `ReadMaterialization` out of the port signatures | `agent/chronicle-read-budget` | started 2026-11-30 |
 | F2, F4-F10 | Chronicle: the remaining slices of the inventory, section 6.5 (F2 after F1; F8 after F1 and F2) | | not started |
 | H1 | Chronicle product correction (Q257, option A): `claimHead` asks for the owner's next candidate when the fenced UPDATE changes no row | `agent/claim-head-next-candidate` | started 2026-11-30 |
-| H2 | Blabber test correction for `EmberSuite` (options in Q259) | | waits for Q259 |
+| H2 | Blabber test correction for `EmberSuite` (Q259: setup in process, last wait `count == 0`, the fixture owns its HTTP client) | `agent/ember-suite-own-connection` | started 2026-11-30 |
 | G1 | `shared/service-auth`: the in-memory storage implementations in main code; Haystack and Blabber without a test-to-test dependency; ports and PostgreSQL building blocks named in its README | `agent/service-auth-memory-main` | on `agent/storage-ports`, not on `main` (see Log) |
 | G2 | `shared/service-auth`: the PostgreSQL building blocks in a package of their own (imports in all four services; after F3a, to avoid conflicts in Chronicle) | | not started |
 | G3 | Manure: its hand-written in-memory accounts replaced by the library's logic over in-memory rows (needs a public facade in the library; G1's report lists the steps) | | not started |
@@ -129,6 +129,17 @@ from it and are merged into it; it is merged into `main` after `scripts/verify a
 - 2026-11-30 18:36 UTC: first version of the ClickHouse design reviewed: four blockers (a commit-protocol branch
   that can report a unit absent which then commits; staged vectors of a refused `accept` not fenced; no evidence
   that the vector index is used under the recommended filter strategy; throughput overstated). Repair running.
+- 2026-11-30 19:42 UTC: the ClickHouse design passed its second review and is merged:
+  `docs/drafts/20261130-1730-clickhouse-storage-design.md` with 18 experiments beside it. Recommendation: one
+  `control` table per service as the only commit point; a unit of work is one synchronous single-block `INSERT`
+  under a deduplication token that acts as put-if-absent. Two costs it cannot remove (measured on this host):
+  roughly 10 to 25 writing units per second per service through one queue, and a semantic search under a scope that
+  is an exact scan of the vectors (the vector index is not used with a filter). It lists 21 port sentences the
+  design cannot keep as written (its section 6) and 11 questions for the owner (its section 9) -> decision Q260.
+  Published for reading as artifact `a31b460bdf4708376d3859ad56dc003f` on the team's artifact host (the link is in
+  the session's report, not in this repository).
+- 2026-11-30: Q258 answered (any no-row UPDATE goes on to the owner's next candidate, bounded) and Q259 answered
+  (O3 with O1) -> slice H2 started on `agent/ember-suite-own-connection`.
 
 ## Owner decisions
 
@@ -142,8 +153,10 @@ from it and are merged into it; it is merged into `main` after `scripts/verify a
   arrangement is brought to the owner as options first; land only on a passing full verification.
 - Q257: option A (correct `claimHead`, with a claim-level case that forces the stale candidate; full review and
   `scripts/verify chronicle`).
-- Pending: Q258 (does a skipped job lock also go on to the owner's next source; built as "both alike" meanwhile),
-  Q259 (which correction of `EmberSuite`).
+- Q258: any no-row UPDATE of `claimHead` goes on to the owner's next candidate, bounded (both reasons alike).
+- Q259: `EmberSuite` corrected by O3 with O1 (setup in process, `count == 0`, the fixture owns its client; no
+  product code).
+- Pending: Q260 (the ClickHouse design: what drives the move, the deployment, and its two costs).
 - Owner instruction: ClickHouse runs in Docker for development; `distage-framework-docker` may manage it.
 
 ## Open points
