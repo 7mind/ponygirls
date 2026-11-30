@@ -57,11 +57,21 @@
 > name and default (10) and is now the number of sign-in attempts per client and minute that do not end signed in; an
 > attempt that ends signed in gives its slot back. Who the client is: §5.8. The window is consulted before the body,
 > the database and any password work: its refusal answers `429 rate-limited` with `Retry-After` and costs nothing
-> more. Separate and unchanged: an imperative account locked by its persistent failure counters after repeated wrong
-> passwords ([`docs/account-auth.md`](docs/account-auth.md), "Login and limits") also answers `429`, after its body
-> was read and the account was looked up. The password check runs in the shared credential gate (two running, sixteen waiting); a full gate
-> answers `503 unavailable` with `Retry-After: 5`. Every `503` of the route carries `Retry-After`. The artifact
-> unlock throttle is unchanged. This is not a deployment authorization.
+> more. Separate: an imperative account locked by its persistent failure counters after repeated wrong passwords is
+> answered after its body was read and the account was looked up, as the Q246 amendment below says. The password check
+> runs in the shared credential gate (two running, sixteen waiting); a full gate answers `503 unavailable` with
+> `Retry-After: 5`. Every `503` of the route carries `Retry-After`. This is not a deployment authorization.
+
+> **The lock's answer and the unlock key (Q246):** While an imperative account's password lock holds, its sign-in
+> answers as an unknown login does (`401 unauthorized`, no `Retry-After`), unless the request carries the right
+> password and an accepted TOTP code, which signs in (or answers `pending-approval`); a request with a code writes the
+> account's row once whatever its factors, and a failing write answers `503 unavailable` with `Retry-After` whatever
+> its factors; recovery while its lock holds answers as for an unknown name. The rules are the shared module's ([`docs/account-auth.md`](docs/account-auth.md),
+> "Login and limits"). The artifact unlock throttle (`unlock_rate_per_min`) keys on the artifact and the client as
+> §5.8 resolves it, counted by the same bucket as sign-in, no longer on the socket peer: behind the trusted proxy the
+> clients of an artifact no longer share one attempt counter. The table's rule stands: a new key is refused while the
+> table (`rate_map_max_entries`, shared with the mutation and navigation keys) is full, so a client can still be
+> refused because others filled it. This is not a deployment authorization.
 
 # manure — file & directory hosting (v0.2.0, amended)
 
@@ -309,7 +319,7 @@ Top-level keys are exactly (unknown keys → startup failure, fail closed):
 | `max_grants_per_artifact` | int | `10000` | Grant cookies per artifact; oldest evicted. |
 | `rate_map_max_entries` | int | `4096` | In-memory throttle-table cap (unlock, mutation, navigation); expired windows are dropped, and a new key is refused while the table is still full. The sign-in window's table holds 16,384 clients, not configurable. |
 | `rate_limit_per_min` | int | `600` | Per-principal API mutations (haystack-like). |
-| `unlock_rate_per_min` | int | `10` | Per artifact + socket-peer-IP password attempts. |
+| `unlock_rate_per_min` | int | `10` | Password attempts per artifact and client (§5.8: an IPv4 address or an IPv6 /64, the right-most `X-Forwarded-For` element from a trusted proxy, else the socket peer). |
 | `login_rate_per_min_per_ip` | int | `10` | Password sign-in attempts per client and minute that do not end signed in (the shared sign-in window); the client is defined in §5.8, an IPv6 client counts by its /64. Read at start (no reload). |
 | `sweep_interval_s` | int | `300` | Expired/orphan sweeper period. |
 | `incomplete_session_ttl_s` | int | `86400` | Idle `uploading` sessions become sweepable (§6). |
@@ -597,8 +607,10 @@ closed. No URL alone opts in. Redirect and credential-forwarding rules remain.
   the client is the socket peer, as it is when the trusted proxy sends no
   usable element. A client is counted by its IPv4 address, or an IPv6
   address by its /64. The artifact unlock throttle keys on the artifact
-  and the socket peer only (behind a proxy: one limit per artifact for
-  all its clients). Authenticated throttling keys on the principal.
+  and that client (its bucket), so behind the proxy the clients of an
+  artifact no longer share one attempt counter; a new key is still refused
+  while the shared throttle table is full (§3, `rate_map_max_entries`).
+  Authenticated throttling keys on the principal.
 - The edge MUST set the address of its own client as the right-most
   element of `X-Forwarded-For` (nginx: `proxy_set_header X-Forwarded-For
   $remote_addr`, or `$proxy_add_x_forwarded_for` to append), and its own
@@ -1277,7 +1289,7 @@ go to stderr (stdout-purity test).
 `max_sessions_per_user=10`, `max_sessions_global=1000`;
 `max_grants_per_artifact=10000` (evict oldest);
 `rate_map_max_entries=4096` (expired windows dropped; a new key refused while full);
-`rate_limit_per_min=600`, `unlock_rate_per_min=10` per artifact+IP,
+`rate_limit_per_min=600`, `unlock_rate_per_min=10` per artifact and client (§5.8),
 `login_rate_per_min_per_ip=10` per client (§5.8), counting attempts that do not end signed in;
 session cookie 180 d sliding; grant `grant_ttl_s=86400` (capped by TTL);
 one-time grant 60 s single-use; `sweep_interval_s=300`;

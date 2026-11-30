@@ -115,6 +115,16 @@ final class LoginAttemptsHttpTest extends munit.FunSuite {
     def send(request: Request[IO]): IO[Reply] = app.run(request).flatMap(r => r.as[String].map(text =>
       Reply(r.status.code,text,r.headers.get(CIString("Retry-After")).map(_.head.value),r.headers.get(CIString("Set-Cookie")).nonEmpty)))
     def signIn(route: Route,client: String,login: String,password: String): IO[Reply] = send(signInRequest(route,client,credentials(route,login,password),None))
+    /** A sign-in's status, body and every response header in order, to compare two replies whole; never printed. */
+    def exchange(route: Route,client: String,login: String,password: String): IO[(Int,String,List[(String,String)])] =
+      app.run(signInRequest(route,client,credentials(route,login,password),None)).flatMap(r =>
+        r.as[String].map(text => (r.status.code,text,r.headers.headers.map(header => header.name.toString -> header.value))))
+    /** An account-route sign-in with a TOTP code, whole as `exchange` gives it. */
+    def codeExchange(client: String,login: String,password: String,totp: String): IO[(Int,String,List[(String,String)])] = {
+      val body=io.circe.Json.obj("login"->io.circe.Json.fromString(login),"password"->io.circe.Json.fromString(password),"totp"->io.circe.Json.fromString(totp))
+      app.run(signInRequest(Route.Account,client,bytes(body.noSpaces),None)).flatMap(r =>
+        r.as[String].map(text => (r.status.code,text,r.headers.headers.map(header => header.name.toString -> header.value))))
+    }
     /** A sign-in body whose password field is missing. */
     def malformed(route: Route,client: String): IO[Reply] = send(signInRequest(route,client,bytes("""{"login":"a"}"""),None))
     def notJson(route: Route,client: String): IO[Reply] = send(signInRequest(route,client,bytes("not json"),None))
@@ -475,7 +485,7 @@ final class LoginAttemptsHttpTest extends munit.FunSuite {
 
   List(Route.Account,Route.Legacy).foreach { route =>
     val path=SignInPath(route,accounts=true)
-    test(s"$path: a second factor still required, a pending and a locked account keep the slot") {
+    test(s"$path: a second factor still required, a pending and a locked account keep the slot; a locked account answers as an unknown name") {
       val totpCode=fixture(Settings(accounts=true,approval=false),now()).use { f =>
         val second=username()
         val locked=username()
@@ -488,9 +498,11 @@ final class LoginAttemptsHttpTest extends munit.FunSuite {
           // The lock lasts a minute from the last failure; the clock moves on 15 s.
           _ <- IO(f.clock.advance(15))
           refused <- f.signIn(route,"192.0.2.73",locked,imperativePassword)
+          lockedReply <- f.exchange(route,"192.0.2.74",locked,imperativePassword)
+          unknownReply <- f.exchange(route,"192.0.2.75",username(),imperativePassword)
           _ <- IO {
-            assertEquals(refused.status,429,"a sign-in of a locked account")
-            assertEquals(refused.retryAfter,Some("45"),"a sign-in of a locked account: Retry-After, the rest of the lock")
+            assertEquals((refused.status,refused.retryAfter,refused.cookie),(401,None,false),"a sign-in of a locked account: (status, Retry-After, cookie)")
+            assert(lockedReply==unknownReply,"a sign-in of a locked account: its status, body or headers differ from an unknown name's")
           } *> kept(f,route,"192.0.2.73","a locked account")
         } yield ()
       }
@@ -504,5 +516,70 @@ final class LoginAttemptsHttpTest extends munit.FunSuite {
       }
       (totpCode *> pending).unsafeRunSync()
     }
+  }
+
+  test("POST /api/account/v1/login with imperative accounts on: while the password lock holds and the account row cannot be written, every attempt " +
+    "with a code answers alike, unavailable with Retry-After and no cookie; one without a code answers as an unknown name; the rows and sessions " +
+    "are as before, column for column") {
+    // A fixed instant: Auth gives its clock to the imperative core, so every code below is of a known step.
+    val start=Instant.parse("2026-11-30T12:00:00Z")
+    fixture(Settings(accounts=true,approval=false),start).use { f =>
+      val (judged,codeLocked)=(username(),username())
+      val otherSecret="ABCDEFGHIJKLMNOPQRSTUVWXYZ234567"
+      val wrong="wrong "+imperativePassword
+      val clients=new AtomicInteger(0)
+      def client(): String = s"198.51.100.${clients.incrementAndGet()}"
+      def code(secret: String): String = Totp.code(Totp.decodeSecret(secret).get,Totp.stepAt(f.clock.instant()))
+      /** Every column of the account's row, and every column of each of its sessions; compared, never printed. */
+      def stored(id: String): IO[(String,List[String])] = IO.blocking(f.database.transaction(c => (
+        Sql.one(c,"SELECT row_to_json(u)::text FROM ponygirls_imperative_users u WHERE id=?",id)(_.getString(1)).get,
+        Sql.rows(c,"SELECT row_to_json(s)::text FROM ch_sessions s WHERE owner=? ORDER BY 1",id)(_.getString(1)))))
+      def lock(id: String): IO[Unit] = (1 to ponygirls.auth.LockSchedule.Password.threshold).toList.traverse_(_ =>
+        f.signIn(Route.Account,client(),id,wrong).map(reply => assertEquals(reply.status,401,"a wrong password")))
+      val labels=Vector("the code counter locked","a wrong password, a wrong code","the right password, a wrong code","a wrong password, a valid code","both right")
+      for {
+        _ <- List(judged,codeLocked).traverse_(id => f.signup(client(),id,requireTotp=true).map(reply => assertEquals(reply.status,200,"a sign-up")))
+        // The sign-ups spent the current step: the codes below are of the next one.
+        _ <- IO(f.clock.advance(Totp.StepSeconds.toLong))
+        _ <- IO {
+          val enrolled=Totp.decodeSecret(totpSecret).get
+          val spent=Totp.stepAt(start)
+          assert(Totp.verify(enrolled,code(totpSecret),f.clock.instant(),spent)!=Totp.Verdict.Rejected,"the valid fixture code is not accepted")
+          val current=Totp.stepAt(f.clock.instant())
+          assert(!(current-1 to current+2).exists(step => Totp.code(enrolled,step)==code(otherSecret)),"the wrong fixture code is one of the enrolled secret's codes")
+        }
+        _ <- lock(judged) *> lock(codeLocked)
+        _ <- (1 to ponygirls.auth.LockSchedule.Totp.threshold).toList.traverse_(_ =>
+          f.codeExchange(client(),codeLocked,imperativePassword,code(otherSecret)).map(reply => assertEquals(reply._1,401,"the right password, a wrong code")))
+        before <- (stored(judged),stored(codeLocked)).tupled
+        attempts <- f.faulted("UPDATE ponygirls_imperative_users","XX000")(for {
+          replies <- List(
+            f.codeExchange(client(),codeLocked,imperativePassword,code(totpSecret)),
+            f.codeExchange(client(),judged,wrong,code(otherSecret)),
+            f.codeExchange(client(),judged,imperativePassword,code(otherSecret)),
+            f.codeExchange(client(),judged,wrong,code(totpSecret)),
+            f.codeExchange(client(),judged,imperativePassword,code(totpSecret))).sequence
+          withoutCode <- f.exchange(Route.Account,client(),judged,imperativePassword)
+          unknown <- f.exchange(Route.Account,client(),username(),imperativePassword)
+        } yield (replies,withoutCode,unknown))
+        after <- (stored(judged),stored(codeLocked)).tupled
+        _ <- IO {
+          val (replies,withoutCode,unknown)=attempts
+          labels.zip(replies).foreach { (label,reply) =>
+            assert(reply==replies.head,s"under the fault, $label: status ${reply._1}; its reply differs from the first attempt's (status ${replies.head._1})")
+          }
+          val retryAfter=replies.head._3.collect { case (name,value) if name.equalsIgnoreCase("Retry-After") => value }
+          assertEquals((replies.head._1,retryAfter),(503,List("5")),"under the fault: (status, Retry-After)")
+          assert(replies.head._2=="""{"error":{"code":"unavailable","message":"unavailable"}}""","under the fault: the body differs from unavailable's")
+          assert(withoutCode==unknown,s"under the fault, without a code: status ${withoutCode._1}; its reply differs from an unknown name's (status ${unknown._1})")
+          (replies:+withoutCode:+unknown).foreach(reply => assert(!reply._3.exists(_._1.equalsIgnoreCase("Set-Cookie")),s"under the fault: a reply (status ${reply._1}) sets a cookie"))
+          List("the account whose factors were judged" -> (before._1,after._1),"the account whose code counter is locked" -> (before._2,after._2)).foreach {
+            case (which,((rowBefore,sessionsBefore),(rowAfter,sessionsAfter))) =>
+              assert(rowAfter==rowBefore,s"$which: its row differs after the fault")
+              assert(sessionsAfter==sessionsBefore,s"$which: its sessions differ after the fault (${sessionsAfter.size} for ${sessionsBefore.size})")
+          }
+        }
+      } yield ()
+    }.unsafeRunSync()
   }
 }

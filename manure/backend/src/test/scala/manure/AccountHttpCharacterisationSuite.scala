@@ -779,6 +779,29 @@ final class AccountHttpCharacterisationSuite extends FunSuite:
     yield ()
   }}
 
+  test("imperative accounts on: a sign-in of an in-service account whose password lock holds answers as one of an unknown name: status, body and every header, no Retry-After") { run { f =>
+    val h = app(f,imperative(f))
+    val (name,password) = ("delia","synthetic delia password")
+    val secret = "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ"
+    val code = Totp.code(Totp.decodeSecret(secret).get,Totp.stepAt(java.time.Instant.ofEpochSecond(f.clock.now.toLong)))
+    val signup = json(request(Method.POST,Root + "/signup",None,Some(Origin)),
+      s"""{"username":"$name","email":"$name@example.test","password":"$password","totpSecret":"$secret","totpCode":"$code","requireTotp":false}""")
+    val threshold = ponygirls.auth.LockSchedule.Password.threshold
+    def whole(reply: (Int,String,Response[IO])): (Int,String,List[(String,String)]) = (reply._1,reply._2,reply._3.headers.headers.map(header => header.name.toString -> header.value))
+    for
+      created <- h.app.run(signup).flatMap(response => response.body.compile.drain.as(response.status.code))
+      wrong <- (1 to threshold).toVector.traverse(n => answer(h,behindProxy(s"198.51.100.$n")(signInRequest(name,"not the password"))))
+      locked <- answer(h,behindProxy("192.0.2.1")(signInRequest(name,password)))
+      unknown <- answer(h,behindProxy("192.0.2.2")(signInRequest("nobody",password)))
+      _ <- IO {
+        assertEquals(created,200,"the sign-up of an active imperative account")
+        assertEquals(wrong.map(_._1),Vector.fill(threshold)(401),"the wrong passwords that lock it")
+        assert(whole(locked) == whole(unknown),"the locked account's status, body or headers differ from the unknown name's")
+        assertEquals((locked._1,headerValues(locked._3,"Retry-After")),(401,Nil),"(status, Retry-After) of the locked account's sign-in")
+      }
+    yield ()
+  }}
+
   // Fix 1, part C: the per-client sign-in window and the credential gate on Manure's own sign-in route.
 
   modes.foreach { (mode,configured) =>

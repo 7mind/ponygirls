@@ -4,8 +4,9 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { createRequire } from 'node:module';
+import { isDeepStrictEqual } from 'node:util';
 import { startDevServer } from '../dev/serve.mjs';
-import { FAKE_PASSWORD, FAKE_TOKEN_SECRET, FAKE_WRONG_CODE } from '../dev/fake-server.js';
+import { FAKE_LOCKED_CODE, FAKE_LOCKED_LOGIN, FAKE_PASSWORD, FAKE_TOKEN_SECRET, FAKE_WRONG_CODE } from '../dev/fake-server.js';
 import { LONG_TOKEN_NAME, longLogin } from '../dev/scenarios.js';
 import { LAYOUT_SCALES, launchWithScrollbars, layoutContext, resizeWindow, assertQuiescentAroundThreshold } from '../../ui-web/tests/layout-quiescence.mjs';
 
@@ -40,6 +41,43 @@ const callsTo = (calls, path) => calls.filter(call => call.path === path);
 const posts = (calls, path) => callsTo(calls, path).filter(call => call.method === 'POST').length;
 const dialog = (page, name) => page.getByRole('dialog', { name, exact: true });
 const button = (page, name) => page.getByRole('button', { name, exact: true });
+const loginCard = page => page.locator('form[data-account-login]');
+// Fills the module's sign-in card and submits it; returns once the card is no longer busy (an attempt refused in the page
+// never makes it busy).
+async function submitCard(page, password, totp) {
+  const card = loginCard(page);
+  await card.getByLabel('Password', { exact: true }).fill(password);
+  if (totp !== null) await card.locator('input[name="totp"]').fill(totp);
+  await button(page, 'Sign in').click();
+  await page.locator('form[data-account-login]:not([aria-busy="true"])').waitFor({ state: 'attached' });
+}
+// [title or null, body text] of the one notice inside `scope`.
+const noticeText = scope => scope.locator('.notice').evaluate(notice => {
+  const grow = notice.querySelector('.grow'), title = grow.querySelector('.notice-title');
+  return [title === null ? null : title.textContent, [...grow.childNodes].filter(node => node !== title).map(node => node.textContent).join('')];
+});
+// Proof-carrying request bodies are compared in memory; a mismatch reports the request index and member names only.
+const bodyMismatches = (calls, expected) => calls.length !== expected.length ? [`${calls.length} requests, ${expected.length} expected`]
+  : calls.flatMap((call, index) => isDeepStrictEqual(call.body, expected[index]) ? [] : [`request ${index}: members ${Object.keys(call.body).sort().join(',')}`]);
+// The accessible description Chromium computes for the element `selector` matches.
+async function accessibleDescription(page, selector) {
+  const cdp = await page.context().newCDPSession(page);
+  try {
+    const { root } = await cdp.send('DOM.getDocument', { depth: 0 });
+    const { nodeId } = await cdp.send('DOM.querySelector', { nodeId: root.nodeId, selector });
+    const { nodes } = await cdp.send('Accessibility.getPartialAXTree', { nodeId, fetchRelatives: false });
+    return nodes[0].description === undefined ? null : nodes[0].description.value;
+  } finally { await cdp.detach(); }
+}
+const LOGIN_REJECTED = 'Invalid username or password. Check both and try again.';
+const LOGIN_CODE_FORMAT = 'Enter the 6-digit code.';
+const WRONG_SIX_DIGITS = '135792';
+const LOGIN_REJECTED_WITH_CODE = 'Invalid username, password or authenticator code. Check them and try again.';
+const LOGIN_CODE_HINT = 'Sure the password is right? After repeated failed attempts, sign-in with the password alone pauses for up to 15 minutes. Add the current code from your authenticator app to sign in right away.';
+// The fake answers 429 with Retry-After 840 s.
+const SIGN_IN_PAUSED = 'Sign-in is paused. Try again in 14 minutes.';
+const RECOVERY_REJECTED = 'Recovery was not accepted. Check the username and enter the code your authenticator shows right now. For accounts managed in server configuration, ask an administrator. After repeated failed attempts, recovery pauses for 15 minutes or longer.';
+const RECOVERY_PAUSED = 'Recovery is paused. Try again in 14 minutes.';
 async function mint(page, name) {
   await button(page, 'New token').click();
   await page.getByLabel('Name', { exact: true }).fill(name);
@@ -65,6 +103,197 @@ try {
     assert.deepEqual(callsTo(calls, '/login').map(call => call.body), [
       { login: 'alice', password: FAKE_PASSWORD }, { login: 'alice', password: FAKE_PASSWORD, totp: FAKE_WRONG_CODE }, { login: 'alice', password: FAKE_PASSWORD, totp: '123456' }]);
     assert.equal((await storageText(page)).includes(FAKE_PASSWORD), false);
+  });
+
+  await run('login: after the first refusal the card offers the optional authenticator code, checks it in the page, clears it on submit, and a code opens a locked account', async ({ page, calls, open }) => {
+    await open('login-locked');
+    const card = loginCard(page), code = card.locator('input[name="totp"]'), password = card.getByLabel('Password', { exact: true });
+    await card.getByRole('link', { name: 'Forgot password?', exact: true }).waitFor();
+    assert.equal(await code.count(), 0, 'the first view has no code field');
+    await card.getByLabel('Username', { exact: true }).fill(FAKE_LOCKED_LOGIN);
+    await submitCard(page, FAKE_PASSWORD, null);
+    await code.waitFor();
+    assert.deepEqual(await noticeText(card.locator('[data-account-login-error]')), [null, LOGIN_REJECTED], 'the password alone is refused while the lock holds');
+    assert.equal(await page.evaluate(() => document.activeElement.name), 'password', 'the focus goes to the password, as before');
+    assert.deepEqual(await code.evaluate(input => {
+      const field = input.closest('.field'), label = input.labels.length === 1 ? input.labels[0] : null;
+      return { label: label === null ? null : [...label.childNodes].map(node => node.nodeType === Node.TEXT_NODE ? node.textContent : `<${node.className}>${node.textContent}`),
+        hint: field.querySelector('.hint').textContent, after: field.previousElementSibling.contains(input.form.elements.namedItem('password')), before: field.nextElementSibling.textContent,
+        input: [input.type, input.inputMode, input.autocomplete, input.maxLength, input.required] };
+    }), { label: ['Authenticator code ', '<muted xs>optional'], hint: LOGIN_CODE_HINT, after: true, before: 'Sign in', input: ['text', 'numeric', 'one-time-code', 6, false] });
+    assert.equal(await card.getByRole('textbox', { name: 'Authenticator code optional', exact: true }).count(), 1, 'the field is named by its label');
+    assert.equal(await accessibleDescription(page, 'form[data-account-login] input[name="totp"]'), LOGIN_CODE_HINT, 'the hint is the field\'s description');
+
+    await submitCard(page, 'not the password', '      ');
+    assert.deepEqual(await noticeText(card.locator('[data-account-login-error]')), [null, LOGIN_REJECTED], 'a field of spaces carries no code');
+    for (const [label, malformed] of [['five digits', '12345'], ['letters', 'abcdef'], ['an inner space', '12 456']]) {
+      await submitCard(page, 'not the password', malformed);
+      assert.equal(await code.getAttribute('aria-invalid'), 'true', label);
+      assert.equal(await card.locator('.field-error:not([hidden])').textContent(), LOGIN_CODE_FORMAT, label);
+      assert.equal(await accessibleDescription(page, 'form[data-account-login] input[name="totp"]'), `${LOGIN_CODE_HINT} ${LOGIN_CODE_FORMAT}`, `${label}: hint and error describe the field`);
+      assert.deepEqual([await code.inputValue() === malformed, await password.inputValue() === 'not the password'], [true, true], `${label}: the code and the password stay as typed`);
+      assert.equal(await page.evaluate(() => document.activeElement.name), 'totp', `${label}: the focus goes to the code`);
+    }
+    assert.equal(callsTo(calls, '/login').length, 2, 'a malformed code sends nothing');
+    await submitCard(page, 'not the password', '123456');
+    assert.deepEqual(await noticeText(card.locator('[data-account-login-error]')), [null, LOGIN_REJECTED_WITH_CODE]);
+    assert.deepEqual([await code.inputValue() === '', await password.inputValue() === '', await code.getAttribute('aria-invalid')], [true, true, null], 'code and password are empty after a request was sent');
+    assert.equal(await accessibleDescription(page, 'form[data-account-login] input[name="totp"]'), LOGIN_CODE_HINT, 'the error is gone from the description');
+    const codeError = page.locator(`[id="${await code.getAttribute('id')}-error"]`);
+    assert.deepEqual([await codeError.getAttribute('role'), await codeError.isHidden()], ['alert', true], 'the field\'s error is an alert, hidden while empty');
+    await code.fill('123');
+    await code.press('Enter');
+    assert.equal(await codeError.textContent(), LOGIN_CODE_FORMAT, 'Enter in the code field with a short value announces the error');
+    assert.equal(callsTo(calls, '/login').length, 3, 'and sends nothing');
+    await submitCard(page, FAKE_PASSWORD, WRONG_SIX_DIGITS);
+    assert.deepEqual(await noticeText(card.locator('[data-account-login-error]')), [null, LOGIN_REJECTED_WITH_CODE], 'the right password with another six-digit code is refused');
+    await card.getByLabel('Username', { exact: true }).fill('bob');
+    await submitCard(page, FAKE_PASSWORD, FAKE_LOCKED_CODE);
+    assert.deepEqual(await noticeText(card.locator('[data-account-login-error]')), [null, LOGIN_REJECTED_WITH_CODE], 'another login name with the right proofs is refused');
+    await card.getByLabel('Username', { exact: true }).fill(FAKE_LOCKED_LOGIN);
+    const reloaded = page.waitForEvent('load');
+    await password.fill(FAKE_PASSWORD);
+    // Six digits with spaces around them, as an autofill that ignores maxlength places them.
+    await code.evaluate((input, value) => { input.value = value; }, ` ${FAKE_LOCKED_CODE} `);
+    await button(page, 'Sign in').click();
+    await reloaded;
+    assert.deepEqual(bodyMismatches(callsTo(calls, '/login'), [
+      { login: FAKE_LOCKED_LOGIN, password: FAKE_PASSWORD }, { login: FAKE_LOCKED_LOGIN, password: 'not the password' }, { login: FAKE_LOCKED_LOGIN, password: 'not the password', totp: '123456' },
+      { login: FAKE_LOCKED_LOGIN, password: FAKE_PASSWORD, totp: WRONG_SIX_DIGITS }, { login: 'bob', password: FAKE_PASSWORD, totp: FAKE_LOCKED_CODE },
+      { login: FAKE_LOCKED_LOGIN, password: FAKE_PASSWORD, totp: FAKE_LOCKED_CODE }]), [], 'the requests carried exactly the trimmed code, or none');
+  });
+
+  await run('login: a field that appears while a sign-in is in flight is disabled until it settles; after a successful sign-in the card stays disabled and empty until the reload', async ({ page, calls, open }) => {
+    await open('login-locked-policy-held');
+    const card = loginCard(page), code = card.locator('input[name="totp"]'), fake = action => page.evaluate(action);
+    const pending = count => page.waitForFunction(expected => window.__accountFake.state.pending.length === expected, count);
+    await pending(1);
+    await card.getByLabel('Username', { exact: true }).fill(FAKE_LOCKED_LOGIN);
+    await submitCard(page, FAKE_PASSWORD, null);
+    assert.deepEqual(await noticeText(card.locator('[data-account-login-error]')), [null, LOGIN_REJECTED]);
+    assert.equal(await code.count(), 0, 'no field while the policy read is pending');
+    await fake(() => { window.__accountFake.state.hold = 'POST /login'; });
+    await card.getByLabel('Password', { exact: true }).fill(FAKE_PASSWORD);
+    await button(page, 'Sign in').click();
+    await pending(2);
+    await fake(() => window.__accountFake.state.releaseAt(0));
+    await code.waitFor();
+    await card.getByRole('link', { name: 'Forgot password?', exact: true }).waitFor();
+    assert.deepEqual([await code.isDisabled(), await code.inputValue() === ''], [true, true], 'the field appears disabled and empty during the sign-in in flight');
+    await fake(() => window.__accountFake.state.release());
+    await page.locator('form[data-account-login]:not([aria-busy="true"])').waitFor({ state: 'attached' });
+    assert.equal(await code.isDisabled(), false, 'enabled once the request settled');
+    assert.deepEqual(await noticeText(card.locator('[data-account-login-error]')), [null, LOGIN_REJECTED], 'the request in flight carried no code');
+    await fake(() => { window.__accountFake.state.hold = 'POST /login'; });
+    await card.getByLabel('Password', { exact: true }).fill(FAKE_PASSWORD);
+    await code.fill(FAKE_LOCKED_CODE);
+    await button(page, 'Sign in').click();
+    await pending(1);
+    assert.deepEqual([await code.inputValue() === '', await code.isDisabled()], [true, true], 'no code in the document while the successful sign-in is in flight');
+    // The reload is held at its document request; the next document is a signed-in scenario, as after a real sign-in. The
+    // card's state is taken when the page starts to unload (Playwright's own evaluation would wait for the navigation).
+    let takeSnapshot = null, reloadRequested = null, releaseReload = null;
+    const snapshot = new Promise(resolve => { takeSnapshot = resolve; }), requested = new Promise(resolve => { reloadRequested = resolve; });
+    const released = new Promise(resolve => { releaseReload = resolve; });
+    await page.exposeFunction('__cardAtUnload', value => takeSnapshot(value));
+    await page.evaluate(() => {
+      window.history.replaceState(null, '', '/?scenario=settings-profile&steps=0');
+      window.addEventListener('beforeunload', () => {
+        const form = document.querySelector('form[data-account-login]');
+        window.__cardAtUnload({ enabled: [...form.elements].filter(control => !control.disabled).map(control => control.name || control.textContent),
+          password: form.elements.namedItem('password').value === '', code: form.elements.namedItem('totp').value === '' });
+      });
+    });
+    await page.route(url => url.pathname === '/', async route => { reloadRequested(); await released; await route.continue(); });
+    const documentRequest = page.waitForRequest(request => request.isNavigationRequest());
+    await fake(() => window.__accountFake.state.release());
+    await documentRequest;
+    await requested;
+    // A deadline for a failure only: without the unload the snapshot never comes.
+    assert.deepEqual(await Promise.race([snapshot, new Promise(resolve => { setTimeout(() => resolve('no unload'), STEP_TIMEOUT_MS); })]), { enabled: [], password: true, code: true }, 'after the successful answer the card stays disabled and empty while the page reloads');
+    releaseReload();
+    await page.locator('button.user-button').waitFor();
+    assert.deepEqual(bodyMismatches(callsTo(calls, '/login'), [{ login: FAKE_LOCKED_LOGIN, password: FAKE_PASSWORD }, { login: FAKE_LOCKED_LOGIN, password: FAKE_PASSWORD },
+      { login: FAKE_LOCKED_LOGIN, password: FAKE_PASSWORD, totp: FAKE_LOCKED_CODE }]), []);
+  });
+
+  await run('login: the code field stays through a further refusal, both sign-in pause notices and "Use a different account"', async ({ page, open }) => {
+    await open('login-default');
+    const card = loginCard(page), code = card.locator('input[name="totp"]'), mode = value => page.evaluate(login => { window.__accountFake.state.login = login; }, value);
+    await card.getByRole('link', { name: 'Forgot password?', exact: true }).waitFor();
+    await card.getByLabel('Username', { exact: true }).fill('alice');
+    await mode('rejected');
+    await submitCard(page, FAKE_PASSWORD, null);
+    await code.waitFor();
+    await mode('rate-limited');
+    await submitCard(page, FAKE_PASSWORD, null);
+    assert.deepEqual(await noticeText(card.locator('[data-account-login-error]')), ['Too many attempts', SIGN_IN_PAUSED]);
+    assert.equal(await code.isVisible(), true, 'after the pause notice');
+    await mode('totp');
+    await submitCard(page, FAKE_PASSWORD, null);
+    const step = page.locator('form[data-account-login-totp]');
+    await step.waitFor();
+    await mode('rate-limited');
+    await step.getByLabel('6-digit code', { exact: true }).fill('123456');
+    await button(page, 'Verify and sign in').click();
+    await step.locator('[role="alert"] .notice').waitFor();
+    assert.deepEqual(await noticeText(step.locator('[role="alert"]')), ['Too many attempts', SIGN_IN_PAUSED], 'the second step pauses with the same sentence');
+    await button(page, 'Use a different account').click();
+    await card.waitFor();
+    assert.equal(await code.isVisible(), true, 'after "Use a different account"');
+    await mode('rejected');
+    await submitCard(page, 'not the password', null);
+    assert.deepEqual(await noticeText(card.locator('[data-account-login-error]')), [null, LOGIN_REJECTED]);
+    assert.equal(await code.isVisible(), true, 'after a further refusal');
+  });
+
+  await run('login: after a refusal with a code, the second step and "Use a different account", a refusal without a code shows the two-part sentence', async ({ page, open }) => {
+    await open('login-default');
+    const card = loginCard(page), alert = card.locator('[data-account-login-error]'), mode = value => page.evaluate(login => { window.__accountFake.state.login = login; }, value);
+    await card.getByRole('link', { name: 'Forgot password?', exact: true }).waitFor();
+    await card.getByLabel('Username', { exact: true }).fill('alice');
+    await mode('rejected');
+    await submitCard(page, FAKE_PASSWORD, null);
+    await card.locator('input[name="totp"]').waitFor();
+    await submitCard(page, 'not the password', '123456');
+    assert.deepEqual(await noticeText(alert), [null, LOGIN_REJECTED_WITH_CODE]);
+    await mode('totp');
+    await submitCard(page, FAKE_PASSWORD, null);
+    await page.locator('form[data-account-login-totp]').waitFor();
+    await button(page, 'Use a different account').click();
+    await card.waitFor();
+    await mode('rejected');
+    await submitCard(page, 'not the password', null);
+    assert.deepEqual(await noticeText(alert), [null, LOGIN_REJECTED], 'the sentence follows the attempt just sent');
+  });
+
+  await run('login: without the policy endpoint a refusal offers no code field', async ({ page, calls, open }) => {
+    await open('login-legacy');
+    await page.evaluate(() => { window.__accountFake.state.login = 'rejected'; });
+    const card = loginCard(page);
+    await card.getByLabel('Username', { exact: true }).fill('alice');
+    await submitCard(page, FAKE_PASSWORD, null);
+    assert.deepEqual(await noticeText(card.locator('[data-account-login-error]')), [null, LOGIN_REJECTED]);
+    assert.equal(callsTo(calls, '/policy').length, 1, 'the policy read has answered (404) before the refusal');
+    assert.equal(await card.locator('input[name="totp"]').count(), 0);
+  });
+
+  await run('recovery: a refusal says that recovery pauses after repeated failures; the pause notice is the short sentence', async ({ page, open }) => {
+    await open('recover-rejected');
+    const form = page.locator('form[data-view="recover"]');
+    const attempt = async () => {
+      await form.getByLabel('Username', { exact: true }).fill('alice');
+      await form.getByLabel('Authenticator code', { exact: true }).fill('204817');
+      await form.getByLabel('New password', { exact: true }).fill('a-new-long-password');
+      await button(page, 'Set new password and sign in').click();
+    };
+    await attempt();
+    await form.locator('[role="alert"] .notice-danger').waitFor();
+    assert.deepEqual(await noticeText(form.locator('[role="alert"]')), [null, RECOVERY_REJECTED]);
+    await page.evaluate(() => { window.__accountFake.state.recover = 'rate-limited'; });
+    await attempt();
+    await form.locator('[role="alert"] .notice-title').waitFor();
+    assert.deepEqual(await noticeText(form.locator('[role="alert"]')), ['Too many attempts', RECOVERY_PAUSED]);
   });
 
   await run('signup shows QR and manual key and ends in pending approval without storing a secret', async ({ page, calls, open }) => {
@@ -876,7 +1105,7 @@ try {
     const PHONE = { width: 390, height: 844 }, WIDE = { width: 1440, height: 900 };
     // Each scenario is driven into its state by the harness (with ?steps), on its own page: the states with a shown-once
     // value hold navigation away (beforeunload). The last one stays open for the 1440 checks.
-    const VIEWS = ['login-default', 'login-totp', 'login-pending', 'signup-default', 'signup-pending', 'signup-enroll', 'recover-default',
+    const VIEWS = ['login-default', 'login-locked', 'login-totp', 'login-pending', 'signup-default', 'signup-pending', 'signup-enroll', 'recover-default',
       'settings-profile', 'settings-indexing', 'settings-indexing-managed', 'settings-password', 'settings-totp-replace', 'users-menu', 'users-indexing-override', 'settings-tokens-long-strings', 'users-long-strings',
       'settings-tokens-secret', 'users-enroll-link'];
     const outside = view => view.evaluate(() => {
@@ -938,6 +1167,11 @@ try {
       assert.deepEqual(await view.evaluate(() => [document.scrollingElement.scrollWidth, document.scrollingElement.clientWidth]), [PHONE.width, PHONE.width], `${name}: no sideways scroll`);
       assert.deepEqual(await outside(view), [], `${name}: every cell, row action and dialog is within the viewport`);
       assert.deepEqual(await clippedText(view), [], `${name}: no text is drawn outside the viewport or clipped`);
+      if (name === 'login-locked') {
+        const [card, submit] = await Promise.all(['form[data-account-login]', 'form[data-account-login] button[type="submit"]'].map(selector => view.locator(selector).evaluate(node => node.getBoundingClientRect().toJSON())));
+        assert.equal(await view.locator('form[data-account-login] input[name="totp"]').isVisible(), true, `${name}: the code field is shown`);
+        assert.ok(submit.left >= card.left && submit.right <= card.right && submit.top >= card.top && submit.bottom <= card.bottom, `${name}: "Sign in" stays inside the card`);
+      }
       if (name === 'settings-tokens-long-strings') {
         await view.getByText(`Copy the secret for “${LONG_TOKEN_NAME}” now`).waitFor();
         assert.equal(await view.locator('tr.is-revoked').count(), 1, 'the revoked token is shown');

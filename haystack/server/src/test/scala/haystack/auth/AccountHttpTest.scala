@@ -7,6 +7,7 @@ import haystack.http.{Http,LiveHub,Wire}
 import haystack.retrieval.{HaystackRetrieval,ProjectionPolicy}
 import haystack.storage.{ContractSuite,Migrations,PostgresItemRepository,TestSupport}
 import cats.effect.Deferred
+import cats.syntax.all.*
 import fs2.Stream
 import java.nio.charset.StandardCharsets
 import org.http4s.{Header,Method,Request,Response,Status,Uri}
@@ -115,6 +116,15 @@ class AccountHttpTest extends ContractSuite {
     }
     def login(name:String,password:String):IO[(Response[IO],String)]=
       send(Method.POST,"/api/account/v1/login",Some(s"""{"login":"$name","password":"$password"}"""))
+    /** A sign-in from `client`, which the local reverse proxy (a loopback peer) names as the right-most `X-Forwarded-For` element. */
+    def loginFrom(client:String,name:String,password:String):IO[(Response[IO],String)]={
+      val proxy=Request.Connection(com.comcast.ip4s.SocketAddress(com.comcast.ip4s.IpAddress.fromString("127.0.0.1").get,com.comcast.ip4s.Port.fromInt(8445).get),
+        com.comcast.ip4s.SocketAddress(com.comcast.ip4s.IpAddress.fromString("127.0.0.1").get,com.comcast.ip4s.Port.fromInt(50000).get),secure=false)
+      val request=Request[IO](Method.POST,Uri.unsafeFromString("/api/account/v1/login")).withEntity(s"""{"login":"$name","password":"$password"}""")
+        .putHeaders(Header.Raw(CIString("Host"),"ts.test:8445"),Header.Raw(CIString("Origin"),Secure),Header.Raw(CIString("Content-Type"),"application/json"),
+          Header.Raw(CIString("X-Forwarded-For"),client)).withAttribute(Request.Keys.ConnectionInfo,proxy)
+      http.routes(ws).orNotFound(request).flatMap(response=>response.bodyText.compile.string.map(response->_))
+    }
     def signup(name:String):IO[(Response[IO],String)]=send(Method.POST,"/api/account/v1/signup",Some(
       s"""{"username":"$name","email":"$name@example.test","password":"$UserPassword","totpSecret":"$TotpSecret","totpCode":"$TotpCode","requireTotp":false}"""))
   }
@@ -267,6 +277,26 @@ class AccountHttpTest extends ContractSuite {
       (closed,closedBody)<-h.send(Method.GET,"/api/v1/whoami",None,bearer=Some(AliceToken),origin=false)
       _=assertEquals((closed.status,closedBody.contains("\"unavailable\"")),(Status.ServiceUnavailable,true))
     }yield()}
+  }}
+
+  test("a sign-in of an in-service account whose password lock holds answers as one of an unknown name: status, body and every header, no Retry-After") { directory { dir=>
+    seam(Auth.load(accountsConfig(dir,requireApproval=false))) { h=>
+      def answer(reply:(Response[IO],String)):(Int,String,Vector[(String,String)])=
+        (reply._1.status.code,reply._2,reply._1.headers.headers.map(header=>header.name.toString->header.value).toVector)
+      for{
+        (created,_)<-h.signup("carol")
+        _=assertEquals(created.status,Status.Ok)
+        wrong<-(1 to ponygirls.auth.LockSchedule.Password.threshold).toVector.traverse(n=>h.loginFrom(s"198.51.100.$n","carol","synthetic wrong password"))
+        _=assertEquals(wrong.map(_._1.status),Vector.fill(ponygirls.auth.LockSchedule.Password.threshold)(Status.Unauthorized))
+        locked<-h.loginFrom("192.0.2.1","carol",UserPassword)
+        unknown<-h.loginFrom("192.0.2.2","nobody",UserPassword)
+        (lockedWhole,unknownWhole)=(answer(locked),answer(unknown))
+        differing=(lockedWhole._3.map(_._1)++unknownWhole._3.map(_._1)).distinct.filter(name=>lockedWhole._3.filter(_._1==name)!=unknownWhole._3.filter(_._1==name))
+        _=assert(lockedWhole==unknownWhole,s"the locked account's reply differs from the unknown name's: status ${lockedWhole._1} for ${unknownWhole._1}, "+
+          s"body ${lockedWhole._2.length} for ${unknownWhole._2.length} characters, equal ${lockedWhole._2==unknownWhole._2}; headers differing: ${differing.mkString(",")}")
+        _=assertEquals((locked._1.status,locked._1.headers.get(CIString("Retry-After"))),(Status.Unauthorized,None))
+      }yield()
+    }
   }}
 
   test("a reload that finds a token's digest file missing, or a FIFO there, fails closed at once: requests that need the credentials answer 503 until a reload repairs it") { directory { dir=>

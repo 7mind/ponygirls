@@ -3,6 +3,7 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import test from 'node:test';
+import { isDeepStrictEqual } from 'node:util';
 import {
   AccountApiError, AccountOwnerChangedError, AccountResponseError, actionStart, base32Decode, base32Encode,
   captureEnrollmentFragment, createAccountClient, enrollmentLink, generateTotpSecret, indexingControls, loadEnrollment,
@@ -33,6 +34,13 @@ function fakeFetch(...responses) {
 }
 const recorder = () => { const states = []; return { states, emit: state => states.push(state) }; };
 const phases = states => states.map(state => state.phase);
+// Proof-carrying values are compared in memory; failures report request indices, member names and booleans only.
+const bodyMismatches = (calls, expected) => calls.length !== expected.length ? [`${calls.length} requests, ${expected.length} expected`]
+  : calls.flatMap((call, index) => isDeepStrictEqual(call.body, expected[index]) ? [] : [`request ${index}: members ${Object.keys(call.body).sort().join(',')}`]);
+const CREDENTIALS = { login: 'alice', password: 'correct horse battery' };
+// A state that may hold a password or a code is compared in memory; a failure shows its member names and a boolean.
+const assertState = (state, expected) => assert.deepEqual({ members: Object.keys(state).sort().join(), equal: isDeepStrictEqual(state, expected) },
+  { members: Object.keys(expected).sort().join(), equal: true });
 
 const OWN_INDEXING = { userId: 'alice', admin: false, defaultEnabled: true, allowOptIn: false, allowOptOut: true, enabled: true, choice: 'inherit', override: 'inherit' };
 const MANAGED_INDEXING = { userId: 'collector-bot', displayName: 'Collector', defaultEnabled: true, enabled: true, choice: 'inherit', override: 'inherit' };
@@ -134,28 +142,49 @@ test('QR matrices equal the libqrencode 4.1.1 output (byte mode, level M; versio
 test('login: password step, then second factor, holds credentials only in memory states', async () => {
   const { calls, client } = fakeFetch(failure(401, 'totp-required'), failure(401, 'unauthorized'), failure(429, 'rate-limited', { 'Retry-After': '90' }), reply(200, { user: OWNER }));
   const { states, emit } = recorder();
-  let state = await submitLogin(client, loginInitial(), { login: 'alice', password: 'correct horse battery' }, emit);
-  assert.deepEqual(state, { phase: 'second-factor', credentials: { login: 'alice', password: 'correct horse battery' }, error: null });
+  let state = await submitLogin(client, loginInitial(), { login: 'alice', password: 'correct horse battery', totp: null }, emit);
+  assertState(state, { phase: 'second-factor', credentials: CREDENTIALS, error: null });
   state = await submitLogin(client, state, { totp: '000000' }, emit);
-  assert.deepEqual([state.phase, state.error], ['second-factor', { code: 'rejected', retryAfter: null }]);
+  assertState(state, { phase: 'second-factor', credentials: CREDENTIALS, error: { code: 'rejected', retryAfter: null } });
   state = await submitLogin(client, state, { totp: '111111' }, emit);
-  assert.deepEqual(state.error, { code: 'rate-limited', retryAfter: 90 });
+  assertState(state, { phase: 'second-factor', credentials: CREDENTIALS, error: { code: 'rate-limited', retryAfter: 90 } });
   state = await submitLogin(client, state, { totp: '222222' }, emit);
-  assert.deepEqual(state, { phase: 'done', user: OWNER });
-  assert.deepEqual(calls.map(call => call.body), [
+  assertState(state, { phase: 'done', user: OWNER });
+  assert.deepEqual(bodyMismatches(calls, [
     { login: 'alice', password: 'correct horse battery' },
     { login: 'alice', password: 'correct horse battery', totp: '000000' },
     { login: 'alice', password: 'correct horse battery', totp: '111111' },
     { login: 'alice', password: 'correct horse battery', totp: '222222' }
-  ]);
+  ]), []);
   assert.ok(calls.every(call => call.url === '/api/account/v1/login' && call.method === 'POST' && call.actor === null));
   assert.deepEqual(phases(states), ['submitting', 'second-factor', 'submitting', 'second-factor', 'submitting', 'second-factor', 'submitting', 'done']);
 });
 
+test('login: an optional code of the credentials step is sent with them, none when absent, and never kept for the second step', async () => {
+  const { calls, client } = fakeFetch(failure(401, 'unauthorized'), failure(401, 'totp-required'), failure(401, 'unauthorized'), reply(200, { user: OWNER }));
+  const { states, emit } = recorder();
+  let state = await submitLogin(client, loginInitial(), { login: 'alice', password: 'correct horse battery', totp: '123456' }, emit);
+  assertState(state, { phase: 'credentials', error: { code: 'rejected', retryAfter: null } });
+  // A code-carrying first step answered with totp-required: the kept credentials are login and password only.
+  state = await submitLogin(client, state, { login: 'alice', password: 'correct horse battery', totp: '234567' }, emit);
+  assertState(state, { phase: 'second-factor', credentials: CREDENTIALS, error: null });
+  state = await submitLogin(client, state, { totp: '345678' }, emit);
+  assertState(state, { phase: 'second-factor', credentials: CREDENTIALS, error: { code: 'rejected', retryAfter: null } });
+  state = await submitLogin(client, loginInitial(), { login: 'alice', password: 'correct horse battery', totp: null }, emit);
+  assertState(state, { phase: 'done', user: OWNER });
+  assert.deepEqual(bodyMismatches(calls, [
+    { login: 'alice', password: 'correct horse battery', totp: '123456' },
+    { login: 'alice', password: 'correct horse battery', totp: '234567' },
+    { login: 'alice', password: 'correct horse battery', totp: '345678' },
+    { login: 'alice', password: 'correct horse battery' }
+  ]), []);
+  assert.ok(states.filter(item => item.phase === 'submitting').every(item => Object.keys(item.credentials).sort().join() === 'login,password'), 'no submitting state holds a code');
+});
+
 test('login: a correct password of a pending account yields pending-approval without a session', async () => {
   const { client } = fakeFetch(failure(403, 'pending-approval'));
-  const state = await submitLogin(client, loginInitial(), { login: 'bob', password: 'correct horse battery' }, () => {});
-  assert.deepEqual(state, { phase: 'pending-approval' });
+  const state = await submitLogin(client, loginInitial(), { login: 'bob', password: 'correct horse battery', totp: null }, () => {});
+  assertState(state, { phase: 'pending-approval' });
 });
 
 test('signup: approval mode ends in pending-approval without a user (202) and keeps the secret meanwhile', async () => {

@@ -225,12 +225,12 @@ export function loginReduce(state, event) {
   return unexpected('login', state, event);
 }
 
-// input: { login, password } from the credentials phase, { totp } from the second-factor phase.
+// input: { login, password, totp } from the credentials phase (`totp` is the optional code or null; it is sent with
+// that one request and never kept for the second step), { totp } from the second-factor phase.
 export async function submitLogin(client, state, input, emit) {
   const submitting = loginReduce(state, { type: 'submit', credentials: state.phase === 'credentials' ? { login: input.login, password: input.password } : null });
   emit(submitting);
-  const totp = submitting.step === 'second-factor' ? input.totp : null;
-  const outcome = await attempt(() => client.login({ ...submitting.credentials, totp }));
+  const outcome = await attempt(() => client.login({ ...submitting.credentials, totp: input.totp }));
   const next = loginReduce(submitting, outcome.ok ? { type: 'succeeded', user: outcome.value.user } : { type: 'failed', failure: outcome.failure });
   emit(next);
   return next;
