@@ -348,6 +348,15 @@ trait SessionArchive extends IndexCheckpoints {
   def knownProfiles: Set[String]
   def ingest(owner: String, request: IngestRequest): IngestReceipt
   def session(reader: String, id: UUID): SessionInfo
+  /** A claim of today's order (`indexing.claimOrder` "source-id"): the owners in `scope`, in the order of their ids, are each
+    * asked for a job the claim may take (claimable, of a profile in `profiles`, a large one as `large` says) until one is
+    * taken: Running under a new fence, leased for `leaseSeconds`. None when none is taken. A job the claim asked for and
+    * could not take, because another claim took it first or another transaction holds it, is passed: the claim asks the
+    * same owner for its next job. It leaves an owner for the next one only when the owner has no job left that it can
+    * take, or after passing ClaimOrder.maxProbes of that owner's jobs. So while an owner has a job the claim may take that
+    * stays free for the whole claim (no other claim takes it, no other transaction holds it or its source), the claim
+    * returns neither a later owner's job nor None, unless it passed ClaimOrder.maxProbes other jobs of that owner first.
+    * An in-memory archive claims one at a time, in its own order, and passes none. */
   def claim(profiles: Set[String], scope: ClaimScope, leaseSeconds: Int, large: LargeJobs): Option[Claim]
   final def claim(profiles: Set[String], scope: ClaimScope, leaseSeconds: Int): Option[Claim] = claim(profiles,scope,leaseSeconds,LargeJobs.Admitted)
   /** A claim of the waiting order (ClaimOrder, `indexing.claimOrder` "waiting") for `lane`. An archive without that order

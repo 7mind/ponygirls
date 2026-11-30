@@ -548,12 +548,15 @@ final class PostgresArchive(private[chronicle] val db: Database, config: Config,
         // (supersedeEndedLeases ended those whose lease ended). Without the large-job permit, a claim passes by a job
         // deferred to the lane with it (Queued with its window count: only a deferral records one while it is queued) and
         // a large one whose lease ended. No job is refused for its size (ingest-limits spec §5.2.7).
-        val source=Sql.one(c,s"""SELECT s.id,s.revision FROM ch_sources s WHERE s.owner=? AND NOT s.tombstone AND EXISTS(
+        // `passed`: the owner's sources this claim found and could not take (below); its further candidate statements leave
+        // them out. With none passed, the statement's text and parameters are the first statement's, unchanged.
+        def excluding(passed: Vector[UUID]): String = if(passed.isEmpty) "" else passed.map(_ => "?").mkString(" AND s.id NOT IN(",",",")")
+        def candidate(passed: Vector[UUID])=Sql.one(c,s"""SELECT s.id,s.revision FROM ch_sources s WHERE s.owner=? AND NOT s.tombstone AND EXISTS(
           SELECT 1 FROM ch_jobs j WHERE j.session_id=s.id AND j.revision=s.revision AND j.profile=? AND ${Jobs.claimable("j",epoch)})
           AND NOT EXISTS(SELECT 1 FROM ch_jobs o WHERE o.session_id=s.id AND o.revision<s.revision AND o.profile=? AND o.state='Running')
-          AND (? OR NOT EXISTS(SELECT 1 FROM ch_jobs d WHERE d.session_id=s.id AND d.revision=s.revision AND d.profile=? AND (d.total_windows>? OR ${Jobs.sized("d")})))
-          ORDER BY s.id FOR UPDATE OF s SKIP LOCKED LIMIT 1""",owner,target.profile,target.profile,large==LargeJobs.Admitted,target.profile,LargeJobs.windows)(r => (r.getObject(1,classOf[UUID]),r.getInt(2)))
-        source.flatMap { (id,revision) =>
+          AND (? OR NOT EXISTS(SELECT 1 FROM ch_jobs d WHERE d.session_id=s.id AND d.revision=s.revision AND d.profile=? AND (d.total_windows>? OR ${Jobs.sized("d")})))${excluding(passed)}
+          ORDER BY s.id FOR UPDATE OF s SKIP LOCKED LIMIT 1""",(List[Sql.Param](owner,target.profile,target.profile,large==LargeJobs.Admitted,target.profile,LargeJobs.windows)++passed)*)(r => (r.getObject(1,classOf[UUID]),r.getInt(2)))
+        def claimed(id: UUID,revision: Int): Option[Claim] = {
           Sql.one(c,s"""UPDATE ch_jobs SET state='Running',attempts=attempts+CASE WHEN ${Jobs.invalidated("ch_jobs",epoch.toString)} THEN 0 ELSE 1 END,
             indexing_epoch=?,fence=fence+1,lease_until=clock_timestamp()+make_interval(secs=>?),completed_windows=0,total_windows=NULL
             WHERE id=(SELECT id FROM ch_jobs WHERE session_id=? AND revision=? AND profile=? AND ${Jobs.claimable("ch_jobs",epoch)} FOR UPDATE SKIP LOCKED LIMIT 1)
@@ -563,6 +566,22 @@ final class PostgresArchive(private[chronicle] val db: Database, config: Config,
             Claim(row.getObject("id",classOf[UUID]),id,revision,row.getLong("fence"),target.profile,snap,owner,target.epoch,row.getObject("run_id",classOf[UUID]),binding,messages,new ClaimAttempt(range),epoch)
           }
         }
+        // A candidate whose fenced UPDATE changes no row is passed, and the claim asks for the owner's next candidate (owner's
+        // decisions Q257 and Q258; docs/drafts/20261130-1630-annotation-pool-p4-intermittent.md). The UPDATE changes no row
+        // when another claim committed its claim of the job after the candidate statement's snapshot (that claim only locked
+        // the source's row, so the statement locks and returns the source as its snapshot qualified it), or when another
+        // transaction holds the job's row. Once ClaimOrder.maxProbes sources of the owner are passed there is no further
+        // probe: the next owner, as after an owner without a candidate.
+        // The owner's first probe has no savepoint: one there would add two statements per eligible owner to every claim.
+        // That leaves its passed source locked until the claim's transaction ends, as it was before a claim asked on. Each
+        // later probe runs in a savepoint, whose rollback frees its passed source at once (as ClaimOrder.probe's).
+        def probe(passed: Vector[UUID]): Option[Claim] = if(passed.size>=ClaimOrder.maxProbes) None else {
+          val savepoint=Option.when(passed.nonEmpty)(c.setSavepoint())
+          val found=candidate(passed); val claim=found.flatMap((id,revision) => claimed(id,revision))
+          savepoint.foreach { point => if(found.nonEmpty && claim.isEmpty) c.rollback(point); c.releaseSavepoint(point) }
+          claim.orElse(found.flatMap((id,_) => probe(passed:+id)))
+        }
+        probe(Vector.empty)
       }
     }.collectFirst { case Some(claim) => claim }
   }
