@@ -14,6 +14,7 @@ import { CodegraphStatusPane, codegraphBadge, stateNotice, type StatusPaneOption
 import { codegraphSettings, codegraphSettingsController, policyText, SETTINGS_TITLE } from "./settings.ts";
 
 const WIDGET = "ponygirls-codegraph";
+const INVENTORY_TYPE = "codegraph-projects";
 /**
  * ponygirls-subagents delegated-call contract (its src/delegated-call.ts;
  * duplicated because the extensions are packaged separately). Subagent calls
@@ -146,14 +147,26 @@ export default function codegraphExtension(pi: ExtensionAPI): void {
     if (ctx !== undefined && ctx.mode === "tui") ctx.ui.setWidget(WIDGET, undefined);
     if (previous !== undefined) await previous.shutdown();
   });
-  pi.on("before_agent_start", async (_event, ctx) => {
+  const inventoryMessage = async (ctx: ExtensionContext) => {
     const runtime = workspace;
     if (runtime === undefined) return;
     refreshPolicy(ctx);
     const routing = runtime.routingSignal;
     const content = routing === null ? AUTOMATIC_OFF : await runtime.inventory();
     if (workspace !== runtime || (routing !== null && routing.aborted)) return;
-    return { message: { customType: "codegraph-projects", content, display: false } };
+    const latest = ctx.sessionManager.buildSessionProjection().messages.findLast(
+      (message) => message.role === "custom" && message.customType === INVENTORY_TYPE,
+    );
+    if (latest?.role === "custom" && latest.content === content) return;
+    return { customType: INVENTORY_TYPE, content, display: false };
+  };
+  pi.on("before_agent_start", async (_event, ctx) => {
+    const message = await inventoryMessage(ctx);
+    if (message !== undefined) return { message };
+  });
+  pi.on("session_compact", async (_event, ctx) => {
+    const message = await inventoryMessage(ctx);
+    if (message !== undefined) pi.sendMessage(message, { triggerTurn: false });
   });
   pi.on("tool_call", async (event) => {
     const runtime = workspace;

@@ -30,10 +30,14 @@ authoritative. Pinned Codegraph **1.6.2** already supports multiple indexes thro
   (its own worktree), or the session default when it works in Pi's cwd.
   Preparing a large checkout can take longer than the subagent's 15-minute
   tool wait; a retry joins the preparation still running.
-- Before an agent run, an undisplayed context message supplies project inventory,
-  selection, and routing instructions. Its size is bounded and omitted projects
-  are counted. This is independent graph selection, **not** merged search or
-  cross-repository dependency analysis.
+- Before an agent run, the extension appends a hidden context message with the
+  current project inventory, selection, and routing instructions, or a notice
+  that automatic routing is off. It only appends if the latest snapshot in active
+  context is missing or different. Compaction restores a missing or changed
+  snapshot without starting another turn, including before an automatic retry.
+  Earlier snapshots are not rewritten or deleted. The inventory is bounded and
+  counts omitted projects. This is independent graph selection, **not** merged
+  search or cross-repository dependency analysis.
 
 Discovery is filesystem/Git inspection only. An unmarked `.codegraph` in a non-Git
 parent is not permission for this extension to create/use a workspace-wide index.
