@@ -37,13 +37,14 @@ in-memory implementation in the main sources and a contract suite that runs on b
 
 | Port | What it guarantees |
 |---|---|
-| `AccountStorage` | `transaction(work)` is one unit of work over all account rows: kept whole when `work` returns, not at all when it throws, durable when the effect succeeds. A unit that changes an owner's sessions or tokens decides and writes under that owner's lock, an installation of the declared directory under the directory lock: two such units never interleave for one owner. `afterCommit(failure)` tells a failure that came after the commit |
-| `AccountStore` | The view of one such unit: sessions, issued tokens, the declared directory's fingerprints, imperative accounts and indexing preferences are read and changed together. A session is unique by id and by secret, an issued token by id and by secret; `tokens(owner)` lists active tokens first, then by creation time. `browser` and `bearer` read without a lock |
-| `AccountSessions` | The sessions, tokens and owner locks of the service the imperative core runs in, in the caller's transaction. One `lockOwners` call per operation, after any directory lock: declared owners sorted, then imperative owners sorted; until the transaction ends no other one holds those owners. `establish` creates a session and ends the presented one in the same transaction |
+| `AccountStorage` | `transaction(work)` is one unit of work over all account rows: kept whole when `work` returns, not at all when it throws, durable when the effect succeeds. Of two units that change one owner's sessions or tokens, and of two installations of the declared directory, one takes effect after the other, or one fails with the store's `conflict-with-writer`: they never interleave for one owner. `read(work)` is a unit of work that only reads: its view, `AccountReads`, has no call that writes or excludes; it reads what units that ended wrote; a store may give all its calls one state and need not; where the store can, it does not wait for units that write, nor they for it. A unit fails with what `work` threw, and then nothing of it exists, or by the store itself: `unit-too-long`, `unit-too-large` and `conflict-with-writer` say that nothing of the unit exists (after the last it may be run again); any other failure of the store leaves the outcome unknown, the whole unit or nothing, unless `afterCommit(failure)` tells that it came after the commit (`outcome-unknown` where the store knows it could not tell). The codes are those of `ponygirls.storage.StorageFailureClass` (`shared/service-runtime`) |
+| `AccountReads` | The reads of `AccountStore`, and the view of a unit that only reads: `directory`, `activeImperativeUsers`, `tokens` and `administrator` each answer from one state of the store; `browser` and `bearer` read the credential and then its owner's fingerprint, without a lock, and a store may read the two at different states |
+| `AccountStore` | The view of one transaction, which extends `AccountReads`: sessions, issued tokens, the declared directory's fingerprints, imperative accounts and indexing preferences are read and changed together. A session is unique by id and by secret, an issued token by id and by secret; `tokens(owner)` lists active tokens first, then by creation time |
+| `AccountSessions` | The sessions, tokens and owner exclusion of the service the imperative core runs in, in the caller's transaction. One `lockOwners` call per operation, after any directory lock: of two units that name a common owner in it, one takes effect after the other and reads of that owner, after its call, what the earlier one left, or one fails with the store's `conflict-with-writer`. A store that excludes by a lock takes the locks in one order, declared owners sorted, then imperative owners sorted. `establish` creates a session and ends the presented one in the same transaction |
 | `IdentityHistory` | Whether the service still holds an identity under a name, read in the caller's transaction |
-| `IndexingPreferences` | One preference per service and exact account id. After `lock(owner)` no other transaction changes that preference until this one ends. `epoch` never falls and advances exactly when a change turns effective indexing on or off. An id that UTF-8 cannot encode is `invalid` |
-| `ImperativeTransactions`, `IndexingAccountTransactions` | One transaction per call, committed whatever `work` returns (a rejection is a value and may carry a failure counter), rolled back when it throws; the second gives the account core and the indexing preferences the same transaction |
-| `AccountRepository`, `ImperativeUserRepository` (`private[auth]`) | The rows beneath the module's own logic (`Accounts`, `ImperativeAccounts`), in the caller's transaction, with the keys that are unique and the refusals that are faults; a second backend implements them inside the module |
+| `IndexingPreferences` | One preference per service and exact account id. After `lock(owner)` no change that another unit of work makes to that preference takes effect before this unit ends: of two units that lock one owner, one takes effect after the other, or one fails with the store's `conflict-with-writer`. `epoch` never falls and advances exactly when a change turns effective indexing on or off. An id that UTF-8 cannot encode is `invalid` |
+| `ImperativeTransactions`, `IndexingAccountTransactions` | One unit of work per call, committed whatever `work` returns (a rejection is a value and may carry a failure counter), rolled back when it throws; the second gives the account core and the indexing preferences the same unit. No call is a unit that only reads: an operation that answers a read still excludes the other units of its owner and may delete expired enrollments. A failure of the store itself is as `AccountStorage` states |
+| `AccountRepository`, `ImperativeUserRepository` (`private[auth]`) | The rows beneath the module's own logic (`Accounts`, `ImperativeAccounts`), in the caller's transaction, with the keys that are unique and the refusals that are faults; `lockDirectory` and `lockOwner` exclude as `lockOwners` does, by their effect; a second backend implements them inside the module |
 
 `PasswordHasher` and `DeclarativeLogin` are ports too, of a derivation's cost and of the service's declared login, not of
 storage. The windows and the gate (`AttemptLimiter`, `CredentialGate`) live in the process on every backend.
@@ -143,6 +144,18 @@ decision has one, so a reload published meanwhile decides it. Refusals are
 `AccountRefused(AccountRefusal)`; the service maps them. `SharedAccountStorage` is the
 store over the shared tables in the service's `ConnectionTransactions`, with the
 service's retained identities as `IdentityHistory`; owner keys are the user ids.
+
+Its units of work that only read are the storage's `read`: the resolution of a credential
+(`resolve`, `live`, `identify`, `standing`), the presented session of an account request,
+`account`, `suspended` and the directory a reload announces. Everything else is a
+`transaction`: it writes, or it is a request of the imperative or indexing dispatcher, which
+excludes the other units of its owner before it answers, also when it only answers a read.
+A failure of the store is raised as the storage raised it, whatever its class: the plane
+answers it `503 unavailable` (with `Retry-After` where the service chose so), and a reload
+whose installation failed publishes the failure, so that requests fail closed until a later
+reload succeeds. An observed lifecycle is told of what a unit ended only when the unit is
+known to have committed (its effect succeeded, or `afterCommit` says so): after an unknown
+outcome nothing is told.
 
 `AccountReplies.write` (package `ponygirls.auth.http4s`) writes a dispatcher reply after its transaction committed, for a
 service that keeps its own account boundary: status and body through the service's responder, `Retry-After`, the
@@ -564,6 +577,7 @@ live-delivery and content-grant checks remain in their respective full suites.
 | `ImperativeAccountContract` | `ImperativeUserRepository` under the imperative core | `MemoryImperativeUsers`, `MemoryAccounts` | `PostgresImperativeUsers`, `PostgresAccounts` |
 | `IndexingPreferencesContract` | `IndexingPreferences` | `MemoryIndexingPreferences` | `IndexingPreferenceSql.store` |
 | `AccountPlaneContract`, `ServiceCallersContract` | `AccountStorage` under the account service, the plane and a service's own routes | `MemoryAccountStorage` | `SharedAccountStorage` |
+| `AccountStorageContract` | `AccountStorage` itself: the view of a unit that only reads has no call that writes (the compiler refuses them); such a unit sees what the transactions before it wrote, and of a transaction that runs beside it everything or nothing | `MemoryAccountStorage` | `SharedAccountStorage`, a connection for each unit of work |
 
 PostgreSQL only, each for the reason its source states: `AccountRaceSuite` (one connection waits for a lock another
 holds; what the waiter then decides; no deadlock), `PostgresDeclaredRefusalSuite` (no write to the session table and no

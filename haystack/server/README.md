@@ -110,6 +110,29 @@ what a reader sees, what is recorded, what start-up does); the shared ports stat
 `storage.accounts`, `HaystackRetrieval` takes `storage.index` and `storage.background`, `ItemService` takes
 `storage.items`. No handle of a backend passes through a port: each backend composes the three in one place.
 
+What the ports say of a store that is not PostgreSQL, which PostgreSQL keeps as before:
+
+- **Units that only read.** Every operation of `items` but `commit`, and the `read` of `accounts`, `index` and
+  `background`, only read; the views of the three `read`s have no call that writes. The queries of
+  `HaystackRetrieval`, the worker's `accepted` and `requireCurrent`, and the account service's credential lookups and
+  account reads use them. Where a backend can, such a unit does not wait for units that write, nor they for it.
+- **Failures of the store.** Besides what a port refuses by its own rules, a unit of work can fail by the store itself,
+  with the classes of `ponygirls.storage.StorageFailureClass` (`shared/service-runtime`): `unit-too-long` and
+  `unit-too-large` (a store may bound a unit's duration and size) and `conflict-with-writer` (another writer committed
+  first; the unit may be run again) say that nothing of the unit exists; any other failure leaves the outcome unknown,
+  the whole unit or nothing (`outcome-unknown` where the store knows it could not tell). PostgreSQL raises none of the
+  four: its failures stay the JDBC runtime's, with their codes.
+- **What the callers do.** The routes answer every failure of the store `503 unavailable` (the account plane with
+  `Retry-After`), whatever its class, and never say whether a write took effect; `ItemService.put` raises it and
+  notifies nobody. A client that wrote sends the same request again under the same request id: it gets the recorded
+  outcome if the write took effect, a fresh decision if it did not. The indexing worker ends the attempt, names the
+  store's code in its event and returns the job with its back-off; a failed claim is made again after the poll
+  interval. `StartFailure` prints the class's code for a failure at start-up.
+- **Exclusion is stated by its effect.** Commits of one item or one identity are each decided against what the ones
+  before left, or fail with `conflict-with-writer`; `migrate` called concurrently takes effect once, and another call
+  takes effect after it or fails so and, made again, finds the work done; after a `migrate` that failed every reader
+  finds what it found before. `initializeProjection` works in units of a bounded number of items.
+
 - **PostgreSQL**, package `haystack.storage.postgres` (main sources): `PostgresStorage(database, policy, profile,
   indexingPolicy)` builds `PostgresItemRepository` (with `PostgresSearch`), the account storage (`SharedAccountStorage`
   with the SQL of Haystack's retained identities) and `PostgresRetrieval` over one `JdbcDatabase`; `Migrations` is its
@@ -128,7 +151,12 @@ repository, the application service and the browse grammar (`RepositoryContract`
 `SearchRepositoryContractTest`, `ReviewedQueryContract`, on the bare repositories), the storage itself
 (`StorageContract`), retrieval (`RetrievalCorpusContract`, `IndexingPreferencesContract`, `PointerDomainContract`) and
 the HTTP surface (`AccountHttpContract`, `HttpAuthenticationCountContract`, `HttpAuthorityLifetimeContract`,
-`LoginAttemptsHttpContract`, `QueryRequestHttpContract`, `StaticAssetsHttpContract`, `RetrievalSurfaceContract`). The
+`LoginAttemptsHttpContract`, `QueryRequestHttpContract`, `StaticAssetsHttpContract`, `RetrievalSurfaceContract`,
+`StoreFailureHttpContract`). `FailingStorage` (`src/test/scala/haystack/storage/FailingStorage.scala`) wraps any
+storage, or with `FailingItems` any item repository, and makes the next call of a chosen operation fail with a chosen
+failure, refused or after its commit: `StoreFailureHttpContract` and a case of `ServiceContract` state with it what the
+routes, the account service and the item service do for each class of the stores' vocabulary and for today's
+failures of the JDBC runtime, alike. The
 adapter gives a case an empty store, storages over it as servers with given configurations open them, and the few
 arrangements below the ports that a case needs (the store as a server left it before its index was bound to the
 accounts, the count of recorded writes, lost browser sessions, a count of what the store did). The PostgreSQL leg
