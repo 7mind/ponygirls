@@ -21,7 +21,7 @@ final case class CommitSuccess(revision: Long, metadata: ItemMetadata, replayed:
   * returns the recorded outcome, a success with `replayed` set, whatever was written since; with another operation it is
   * `replay-conflict` and changes nothing. Of the commits that name the same identity or the same item, each is decided
   * against what the ones before it left, or fails with the store's `conflict-with-writer` and writes nothing: of
-  * several that expect the same revision at most one writes, and exactly one of those that are decided. A result or
+  * several that expect the same revision at most one writes, the first to be decided while it is current. A result or
   * a `Fault` of these codes is durable when the effect ends; any other failure leaves the outcome unknown (the whole
   * commit, or nothing), never permission to retry under a new identity: the same request is sent again. Of the
   * store's own failures ([[HaystackStorage]]) three say more: after `conflict-with-writer`, `unit-too-long` and
@@ -29,8 +29,8 @@ final case class CommitSuccess(revision: Long, metadata: ItemMetadata, replayed:
   * learn the outcome.
   *
   * '''Reads.''' Every operation but `commit` only reads: where the store can, it does not wait for a commit, nor a
-  * commit for it, and after a failure it may be made again. Each read answers from one state between two commits.
-  * `history` is newest first. `search` is the exact Boolean browse of `haystack.query` over all current items: the
+  * commit for it, and after a failure it may be made again. Each read answers from one state between two commits,
+  * except that `complete` may read its values and its ids at two. `history` is newest first. `search` is the exact Boolean browse of `haystack.query` over all current items: the
   * whole matching relation is ordered before a page is cut, by the sort field and then by key, texts compared by
   * their UTF-8 bytes; a cursor continues after the last summary of a page under the same query and sort. Where the
   * repository is bound to the accounts' indexing preferences, a free-text atom (words or a phrase) is false for an

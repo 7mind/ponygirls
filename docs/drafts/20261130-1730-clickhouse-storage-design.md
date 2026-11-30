@@ -749,8 +749,9 @@ proposal:
   worker has no notion of an attempt that is not charged: every failed attempt, transient or not, is returned with
   the back-off of its attempt, and no number of attempts is final.
 - **Not moved to the read entries**, because they are not provably units that only read: the requests of the
-  imperative and indexing dispatcher (`ImperativeTransactions`, `IndexingAccountTransactions`), which exclude the
-  other units of their owner before they answer and delete expired enrollments.
+  imperative and indexing dispatcher (`ImperativeTransactions`, `IndexingAccountTransactions`). Which of them reads
+  only is known when it has run: one that answers a read may first exclude the other units of its owner or of the
+  directory and delete expired enrollments.
 - **Open after the slice**: everything of Blabber's and Manure's ports (`ChatStore`, `Metadata`, `SearchStore`,
   `RootBindingStore`, `RootMigrationStore`: P2, P6, P11, P13, P17, their read entries and their callers' handling
   of the new failures), P16, the adapter statements P8 and P9, and Chronicle (P15, P21, and the unification of its

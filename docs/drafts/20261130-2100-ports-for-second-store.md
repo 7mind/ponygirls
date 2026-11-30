@@ -82,10 +82,11 @@ where the store can, the unit does not wait for units that write, nor they for i
 `account`, `suspended`, the directory a reload announces.
 
 **Not moved**, because they are not provably units that only read: every request of the imperative and the indexing
-dispatcher (`ImperativeTransactions.run`, `IndexingAccountTransactions.run`), reads included. `profile`,
-`indexingProfile`, `listUsers`, `listEnrollments`, `indexingUsers` and `inspectEnrollment` take the exclusion of their
-owner or of the directory first, and the administrator's lists and `inspectEnrollment` delete expired enrollments.
-Everything else that is a `transaction` writes.
+dispatcher (`ImperativeTransactions.run`, `IndexingAccountTransactions.run`), reads included. Which of them reads only
+is known when it has run. `profile`, `indexingProfile`, `listUsers`, `listEnrollments`, `indexingUsers` and
+`inspectEnrollment` take the exclusion of their owner or of the directory first; `listUsers`, `listEnrollments` and
+`inspectEnrollment` delete expired enrollments; a request that is refused early (the accounts switched off, a declared
+login) does neither. Everything else that is a `transaction` writes.
 
 ## 3. The sentences
 
@@ -95,12 +96,12 @@ Everything else that is a `transaction` writes.
 | P1 | `AccountStorage.transaction` | "committed when `work` returns, rolled back when it throws"; silent on the store | the same, and the paragraph above, "unless `afterCommit` says that it committed" | the same engine through `ConnectionTransactions.jdbc` | `DeclarativeAccountService.committed`: tells its lifecycle only after a known commit |
 | P1 | `HaystackStorage` | "of a unit of work that failed, none reads anything" | "of a unit of work that did not take effect, none reads anything, and none takes effect in part", with the paragraph on the store's failures | the same engine: a commit whose answer was lost can be read later | `ItemService`, `Http` |
 | P1 | `ItemRepository` | "any other failure leaves the outcome unknown (the whole commit, or nothing)" | kept; the three classes after which nothing exists and the code `outcome-unknown` are named | `PostgresItemRepository.commit` is one transaction | `ItemService.put`, MCP `put` ("Retain request_id after uncertain outcome") |
-| P2 | `ItemRepository` | "Commits that name the same identity or the same item are decided one after another: of several that expect the same revision exactly one writes" | "each is decided against what the ones before it left, or fails with the store's `conflict-with-writer` and writes nothing: … at most one writes, and exactly one of those that are decided" | two `pg_advisory_xact_lock`s, the identity and then the item: the later commit waits | `ItemService.put`, `Http`, MCP: none assumes that a commit cannot fail; `StorageContract`'s race case expects nine recorded conflicts, which holds on both stores of today |
+| P2 | `ItemRepository` | "Commits that name the same identity or the same item are decided one after another: of several that expect the same revision exactly one writes" | "each is decided against what the ones before it left, or fails with the store's `conflict-with-writer` and writes nothing: … at most one writes, the first to be decided while it is current" (the old "exactly one" was also false when the expected revision is not the current one) | two `pg_advisory_xact_lock`s, the identity and then the item: the later commit waits | `ItemService.put`, `Http`, MCP: none assumes that a commit cannot fail; `StorageContract`'s race case expects nine recorded conflicts, which holds on both stores of today |
 | P2 | `AccountSessions.lockOwners` | "Levels 2 and 3 of the lock order …"; README: "until the transaction ends no other one holds those owners" | of two units that name a common owner, one takes effect after the other and reads of that owner, after its call, what the earlier left, or one fails with `conflict-with-writer`; the order of locks is said of a store that excludes by a lock | `Accounts.lockOwners`: sorted `pg_advisory_xact_lock`s, held to the end of the transaction; read committed shows the earlier unit's writes to the later statements | the imperative core and `Accounts` call it and let a failure end the unit; the plane answers `503`. `AccountRaceSuite` keeps the waits, on PostgreSQL only |
 | P17 | `AccountRepository.lockDirectory`, `lockOwner`; `AccountStore.installDeclared` | "Held until the transaction ends"; "Under the directory lock" | the same effect sentence | `pg_advisory_xact_lock(hashtextextended('ponygirls-account-directory', …))` | `install`, `reloaded`: a failure is published and the next reload installs |
 | P17 | `IndexingPreferences.lock` | "keeps every other transaction from changing the owner's preference until this one ends" | "no change that another unit of work makes to the owner's preference takes effect before this unit ends: of two units that lock one owner, one takes effect after the other, …, or one fails with `conflict-with-writer`" | exclusive advisory lock of the owner key, shared for readers of an index (`lockRead`) | `setIndexingChoice`, `setIndexingOverride` lock, read, write in one unit |
-| P4 | `HaystackStorage.background` | "so that requests and the reload of the accounts never wait behind the worker" | never for capacity where the backend separates one; otherwise behind no more than the worker's units in progress, one step of its job and one renewal of its lease | `units(database.background)`: an admission of its own. The old sentence held for capacity only: an item commit waits for the row lock a worker's unit holds on the same source | `IndexingWorker`: `IO.race(work, heartbeat)`, so two of its units can be in progress, not one as the design proposed |
-| P5 | `HaystackStorage.migrate` | "refused … and left unchanged"; "All or nothing" | after a call that was refused or failed every reader finds what it found before and the store counts as laid out as it was; a backend may keep what the call had prepared | `Migrations.initialize`: one transaction, so PostgreSQL still leaves nothing | `Main` (stage `migrate`): the process ends, the next start repeats |
+| P4 | `HaystackStorage.background` | "so that requests and the reload of the accounts never wait behind the worker" | never for capacity where the backend separates one; otherwise behind no more than the worker's units in progress, one step of its job and one renewal of its lease | `units(database.background)`: an admission of its own, unless the pool is sized without background connections (then the request admission). The old sentence held for capacity only: an item commit waits for the row lock a worker's unit holds on the same source. `HaystackRetrieval`'s two sentences that repeated it now refer to the port's | `IndexingWorker`: `IO.race(work, heartbeat)`, so two of its units can be in progress, not one as the design proposed |
+| P5 | `HaystackStorage.migrate` | "refused … and left unchanged"; "All or nothing" | after a call that was refused every reader finds what it found before and the store counts as laid out as it was; a backend may keep what the call had prepared; a call that failed by the store itself took effect as a whole or as a refused call leaves the store, and the next call finds which | `Migrations.initialize`: one transaction, so a refused call leaves nothing; its failed `commit()` is an unknown outcome as any unit's, which the old "left unchanged" did not allow for | `Main` (stage `migrate`): the process ends, the next start repeats |
 | P18 | `HaystackStorage.migrate` | "concurrent calls take effect one after another" | one takes effect; another takes effect after it, or fails with `conflict-with-writer` and, made again, finds the work done | the advisory lock `haystack/migrate/schema`: the second call waits | the same |
 | P12 | `HaystackStorage.initializeProjection` | "Item by item, each with its projection in one unit of work; … leaves the items before it projected" | "In units of work of a bounded number of items, each item with its projection in the unit that read it; … leaves projected the items of the units that ended before its own" | one transaction for each item, keys read 128 at a time: unchanged | `Main` (stage `projection`); the PostgreSQL-only suites keep the exact behaviour |
 | P19, P20 | `RetrievalUnit`, `RetrievalStore`, `AccountStorage`, `HaystackStorage`, `ItemRepository` | nothing | a store may bound how long one unit lasts and how much it changes: `unit-too-long`, `unit-too-large`, nothing of the unit exists | PostgreSQL has no such bound of its own; its statement and lock timeouts fail a unit with an unclassified `JdbcFailure` | none of these ports' operations had to be split: a source has at most 100 000 chunks |
@@ -110,8 +111,11 @@ Everything else that is a `transaction` writes.
 
 ## 4. `EpochSeconds`
 
-At most 38 digits before the decimal point and 38 after it, zeros at the end of the fraction apart: what a decimal of
-76 digits with 38 fractional ones holds (the design's P7; `Decimal(76, 38)` was observed to compare exactly).
+At most 38 digits before the decimal point and 38 after it, as the value is written (its precision and scale; zeros
+at the end of the fraction count): what a decimal of 76 digits with 38 fractional ones holds (the design's P7;
+`Decimal(76, 38)` was observed to compare exactly). The bound is of the written form because a store is handed that
+form: PostgreSQL gets the plain decimal text, and its `numeric` refuses a fraction of more than 16383 digits, zeros
+or not.
 `EpochSeconds.check` refuses a value outside as `invalid`; both stores call it before anything else of the store is
 touched, in `put` (the expiry) and in `search` and both `visible` (the query's `now`). On PostgreSQL this is the one
 change of behaviour: `expires_at` is `numeric`, which would hold far more digits.
@@ -128,9 +132,10 @@ each way; an integer part of 39 digits is beyond year 10^30.
 
 ## 5. Evidence
 
-Inner-loop runners on commit `ca9782b9` (the last commit that changes code), clean tree, one after another,
-2026-11-30 20:53 to 21:05 UTC. No verification of record ran (plan, Q255 and Q256): `scripts/verify` and the Nix
-checks are the integrator's.
+Inner-loop runners on commit `6e3e77f2` (the last commit that changes a source file; it differs from `ca9782b9`, on
+which the same five runs gave the same results, by two Scaladoc sentences), clean tree, one after another, 2026-11-30
+21:09 to 21:19 UTC. No verification of record ran (plan, Q255 and Q256): `scripts/verify` and the Nix checks are the
+integrator's.
 
 | Command | Exit | Suites, cases | Before the slice |
 |---|---|---|---|
@@ -140,7 +145,8 @@ checks are the integrator's.
 | `nix develop .#backend --command bash manure/scripts/test-backend.sh` | 0 | 34, 505 | not measured; no case of Manure was added or removed |
 | the Blabber runner under `with-service-postgres` | 0 | 20, 670 (PostgreSQL 8, 234; in memory or without a store 12, 436) | not measured; no file of Blabber changed |
 
-`blabber.http.EmberSuite` passed (6 cases); its known intermittent failure did not occur in this one run.
+`blabber.http.EmberSuite` passed (6 cases) in both runs of the Blabber runner, one for each of the two commits; its
+known intermittent failure did not occur.
 
 The cases the slice added: 29 in the shared modules (`StorageFailureSuite` 2, `StartFailureSuite` 1,
 `RetrievalCoreTest` 3, `MemoryRetrievalTest` 1, `RetrievalContractTest` 3 on each store, `IndexingWorkerTest` 6 on each
@@ -160,12 +166,32 @@ with imperative accounts (sign-up, `identify` and `standing` of an imperative us
 | Trace | Lines | SHA-256 |
 |---|---|---|
 | before: the tree of `1735448b` | 778 | `94b5cb320175a5ce4ace6dc3f4371bd76f9af47f477425469b27258815da9f0a` |
-| after: `ca9782b9` | 778 | `94b5cb320175a5ce4ace6dc3f4371bd76f9af47f477425469b27258815da9f0a` |
+| after: `6e3e77f2` | 778 | `94b5cb320175a5ce4ace6dc3f4371bd76f9af47f477425469b27258815da9f0a` |
 
 The two files are identical: the same statements in the same transactions, 80 of them, each committed, none with an
 isolation level or a read-only flag set. They are kept beside the worktree's sources, in its ignored `debug/trace/`
 (`haystack-postgres-statements-v2-before.txt`, `-after.txt`), with a first, shorter pair (602 lines, SHA-256
 `d39015434572fcfe4591136ebcc6c871a3f88a9c659e4661986ed3b0ff6f8d41` before and after) and the probe's source.
+
+## 5a. Sentences that were already stronger than PostgreSQL
+
+Found while each sentence was read against the adapters, and by an independent reading of the result; each is now as
+weak as PostgreSQL:
+
+- `RetrievalStore.unit`: "absent when it fails, whether … the store could not run or finish the unit". A failed
+  `commit()` may have committed.
+- `HaystackStorage`: "of a unit of work that failed, none reads anything", and `migrate`'s "left unchanged": the same.
+- `HaystackStorage.background` and two sentences of `HaystackRetrieval`: "requests … never wait behind the worker".
+  True of capacity when the pool has background connections, never of row locks.
+- `ItemRepository`: "Each read answers from one state between two commits". `complete` runs two statements.
+- `ItemRepository`: "of several that expect the same revision exactly one writes". None, when that revision is not
+  the current one.
+
+One defect of the in-memory index was found and is not corrected: an account-controlled `MemoryRetrieval` asks the
+accounts' preferences at each use, also within one call, so a preference that changes during one `search` can decide
+its hits and its `pending` differently. The port says "all of one state", and PostgreSQL keeps it (one statement).
+`MemoryRetrieval`'s Scaladoc now lists it. Correcting it needs `IndexingAllowance` to give an owner's permission and
+epoch in one read, which Manure's and Haystack's in-memory stores implement.
 
 ## 6. Outside `shared/` and `haystack/`
 

@@ -145,7 +145,8 @@ StorageFailure.code(error): Option[String]
 | `UnitTooLarge` | `unit-too-large` | The unit changes more than the store lets a unit change. Nothing of it exists; run again as it is, it fails again |
 
 A backend's adapter classifies its own failures; a caller decides on the class. What a port refuses by its own rules, and
-what a caller's own work throws inside a unit, are not storage failures: such a unit never commits. A failure of a
+what a caller's own work throws inside a unit, are not storage failures: what a refusal leaves is the port's to state (a
+refused write may be recorded), and a unit whose work threw never commits. A failure of a
 store without a class is to be taken as an unknown outcome unless its port says more: the PostgreSQL adapters do not
 classify and keep failing with `JdbcFailure` and `RuntimeFailure`, whose codes and log lines are unchanged. Chronicle
 has a vocabulary of its own (`chronicle.StorageFailure`) with the same names for the type, its `failureClass` and
