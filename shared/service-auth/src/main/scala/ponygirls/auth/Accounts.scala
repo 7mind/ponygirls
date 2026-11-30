@@ -8,9 +8,16 @@ private[auth] final case class StoredUser(id: String, identity: String, enabled:
 private[auth] final case class StoredSession(id: String, owner: String, digest: String, passwordIdentity: String)
 private[auth] final case class StoredToken(id: String, owner: String, digest: String, name: String, createdAt: Instant, revoked: Boolean)
 
+/** The rows the shared account logic keeps: the fingerprints of the declared directory, the browser sessions and the
+  * issued tokens. Every method runs in the caller's transaction: its writes are kept when that transaction commits and
+  * gone when it rolls back. A fingerprint is unique by id, a session by digest and by id, a token by id and by digest. A
+  * second session or token under a stored key, a digest that is not 64 lower-case hexadecimal digits and U+0000 in a
+  * text are faults (an exception that is no `AccountFailure`), after which the transaction can only roll back.
+  */
 private[auth] trait AccountRepository {
-  /** Level 1 of the lock order (design D22); every fingerprint write happens under it. */
+  /** Level 1 of the lock order (design D22); every fingerprint write happens under it. Held until the transaction ends. */
   def lockDirectory(): Unit
+  /** Until the transaction ends, no other transaction holds this owner's lock. */
   def lockOwner(owner: String): Unit
   def allUsers: Vector[StoredUser]
   def user(owner: String): Option[StoredUser]
@@ -23,8 +30,10 @@ private[auth] trait AccountRepository {
   def allTokens: Vector[StoredToken]
   def tokenByDigest(digest: String): Option[StoredToken]
   def token(id: String): Option[StoredToken]
+  /** The owner's tokens: those not revoked first, then by creation time, then by id. */
   def tokens(owner: String): Vector[StoredToken]
   def insertToken(row: StoredToken): Unit
+  /** Nothing changes when the token is not stored; so for `deleteToken` and `deleteSession`. */
   def revokeToken(id: String): Unit
   def deleteToken(id: String): Unit
 }

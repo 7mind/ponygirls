@@ -101,22 +101,12 @@ final class ImperativeAccountApiSuite extends munit.FunSuite {
     private var addresses = 0
     new Accounts(rows, clock).reconcile(declared.users)
 
-    def transaction[A](work: (ImperativeAccounts, Accounts) => A): A = {
-      val (sessions, tokens) = (rows.sessions, rows.allTokens)
-      try users.transaction {
-        val shared = new Accounts(rows, clock)
-        lazy val core: ImperativeAccounts = new ImperativeAccounts(recorded, settings, declared, new Sessions(shared, rows, () => core.directory),
-          _ => false, hasher, clock)
-        work(core, shared)
-      } catch {
-        case failure: Throwable =>
-          rows.sessions.foreach(row => rows.deleteSession(row.digest))
-          sessions.foreach(rows.insertSession)
-          rows.allTokens.foreach(row => rows.deleteToken(row.id))
-          tokens.foreach(rows.insertToken)
-          throw failure
-      }
-    }
+    def transaction[A](work: (ImperativeAccounts, Accounts) => A): A = rows.transaction(users.transaction {
+      val shared = new Accounts(rows, clock)
+      lazy val core: ImperativeAccounts = new ImperativeAccounts(recorded, settings, declared, new Sessions(shared, rows, () => core.directory),
+        _ => false, hasher, clock)
+      work(core, shared)
+    })
     val transactions: ImperativeTransactions = new ImperativeTransactions {
       // The stores are not thread-safe; a database serializes the same work through its locks.
       def run[A](work: ImperativeAccounts => A): IO[A] = IO(Fixture.this.synchronized {
@@ -124,24 +114,10 @@ final class ImperativeAccountApiSuite extends munit.FunSuite {
         transaction((core, _) => work(core))
       })
     }
-    private var choices = Map.empty[String, IndexingPreference]
+    private val preferences = new MemoryIndexingPreferences
     def indexingTransactions(policy: IndexingPolicy): IndexingAccountTransactions = new IndexingAccountTransactions {
-      def run[A](work: (ImperativeAccounts, IndexingPreferences) => A): IO[A] = transactions.run { core =>
-        val preferences = new IndexingPreferences {
-          def lock(owner: String): Unit = ()
-          def get(owner: String): IndexingPreference = choices.getOrElse(owner, IndexingPreference.inherited)
-          def setChoice(owner: String, choice: IndexingChoice): IndexingPreference = update(owner, _.copy(choice = choice))
-          def setOverride(owner: String, choice: IndexingChoice): IndexingPreference = update(owner, _.copy(overrideChoice = choice))
-          private def update(owner: String, change: IndexingPreference => IndexingPreference): IndexingPreference = {
-            val before = get(owner)
-            val wanted = change(before)
-            val after = if (wanted.enabled(policy) == before.enabled(policy)) wanted else wanted.copy(epoch = before.epoch + 1)
-            choices += owner -> after
-            after
-          }
-        }
-        work(core, preferences)
-      }
+      def run[A](work: (ImperativeAccounts, IndexingPreferences) => A): IO[A] =
+        transactions.run(core => preferences.transaction(work(core, preferences.store(IndexingService.Haystack, policy))))
     }
     def indexing(policy: IndexingPolicy, request: AccountRequest): AccountReply =
       record(api.handleIndexing(policy, declared, indexingTransactions(policy), request))

@@ -13,21 +13,29 @@ object PasswordHasher {
   }
 }
 
-/** The imperative user store. Every method runs in the caller's transaction. */
+/** The imperative user store. Every method runs in the caller's transaction: its writes are kept when that transaction
+  * commits and gone when it rolls back. A user is unique by id; an enrollment by id, by digest and by username. What the
+  * store itself refuses (a user id outside the username pattern, an e-mail address shorter than 3 or longer than 254
+  * characters, a negative failure counter, a pending administrator, a digest that is not 64 lower-case hexadecimal
+  * digits, U+0000 in a text) is a fault: an exception that is no `AccountFailure`, after which the transaction can only
+  * roll back.
+  */
 private[auth] trait ImperativeUserRepository {
   /** Level 1 of the lock order (design D22): the same lock as `AccountRepository.lockDirectory`. */
   def lockDirectory(): Unit
+  /** Every row, by id. */
   def users: Vector[StoredImperativeUser]
   def user(id: String): Option[StoredImperativeUser]
-  /** Insert only; an existing id is a fault, never an adoption. */
+  /** Insert only: an existing id aborts the transaction as `username-unavailable`; nothing is ever adopted. */
   def insertUser(row: StoredImperativeUser): Unit
-  /** Exactly one existing row. */
+  /** Exactly one existing row; without it the transaction aborts as `unavailable`. */
   def updateUser(row: StoredImperativeUser): Unit
-  /** Rejection of a pending application. */
+  /** Rejection of a pending application: exactly one pending row; without it the transaction aborts as `unavailable`. */
   def deleteUser(id: String): Unit
+  /** Every row, by creation time, then by id. */
   def enrollments: Vector[StoredEnrollment]
   def enrollmentByDigest(digest: String): Option[StoredEnrollment]
-  /** Replaces the pending row for the same username. */
+  /** Replaces the pending row for the same username. An id or a digest that another username's row holds is a fault. */
   def putEnrollment(row: StoredEnrollment): Unit
   def deleteEnrollment(id: String): Unit
   /** Deletes every row with `expiresAt <= now`. */

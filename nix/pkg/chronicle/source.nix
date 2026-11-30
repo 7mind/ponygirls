@@ -26,8 +26,9 @@ let
   manure = [ "manure/server/src" "manure/server/native-image" ];
   manureScripts = [ "scripts/manure-native-image.sh" "scripts/manure-probe-classpath.sh" ];
   # Web assets the JVM HTTP suites serve from MANURE_SOURCE_ROOT.
-  # The shared in-memory imperative-account store, reused by Manure's test dummy (sbt test->test dependency).
-  manureSharedTestFixtures = [ "shared/service-auth/src/test/scala/ponygirls/auth/MemoryImperativeUsers.scala" ];
+  # The shared test-only password hasher, which Manure's suites give their account plane on both stores (sbt test->test
+  # dependency). The shared in-memory account stores are main sources and come with `shared`.
+  manureSharedTestFixtures = [ "shared/service-auth/src/test/scala/ponygirls/auth/FastPasswordHasher.scala" ];
   # The shared in-memory account store, which Blabber's HTTP suites run the account layer on (sbt test->test dependency).
   blabberSharedTestFixtures = [ "shared/service-auth/src/test/scala/ponygirls/auth/MemoryImperativeUsers.scala"
     "shared/service-auth/src/test/scala/ponygirls/auth/MemoryAccountStorage.scala" ];
