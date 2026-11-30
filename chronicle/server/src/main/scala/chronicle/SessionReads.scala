@@ -76,9 +76,10 @@ trait SessionReads extends PassageReader with MessageSearchReader with ContextRe
     * the `offset`-th in the order of their ids (as unsigned bytes, which is the order of the ids' texts); `total` is
     * the count of all of them. The bounds are those of a page (Check.page: `offset` 0 to 100000, `limit` 1 to 100),
     * anything else `invalid`. A job is shown as the store keeps it, but a Running job whose attempt its owner's
-    * indexing no longer admits (indexing off, or the choice changed since the claim) as the parking of that attempt
-    * would leave it: Queued, the attempt not counted, without progress counts. Charges, in one charge: the derived
-    * `{"count"}` and the rows of the page's jobs,
+    * indexing no longer admits (the indexing is off, or was switched off and on again since the claim, so that it is
+    * on in another indexing epoch than the claim's) as the parking of that attempt would leave it: Queued, the
+    * attempt not counted, without progress counts. A choice that switches nothing leaves the job shown as it is kept.
+    * Charges, in one charge: the derived `{"count"}` and the rows of the page's jobs,
     * `{"id","session_id","revision","state","attempts","error","failure_stage","completed_windows","total_windows"}`. */
   def statuses(reader: String,offset: Int,limit: Int,budget: ReadBudget): StatusResult
   final def statuses(reader: String,offset: Int,limit: Int): StatusResult = statuses(reader,offset,limit,ReadBudget.unrestricted)
