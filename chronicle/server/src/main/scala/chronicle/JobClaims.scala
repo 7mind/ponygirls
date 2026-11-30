@@ -1,0 +1,104 @@
+package chronicle
+
+/** A worker lane of the waiting claim order (indexing-claim-order spec §5.3, `indexing.claimOrder` "waiting"): lane 0 owns
+  * the large-job permit and takes sized jobs first; lanes 1..`bulkLanes` prefer bulk work, the others fresh work. */
+final case class ClaimLane(index: Int,kind: ClaimLane.Kind) {
+  def large: LargeJobs = if(kind==ClaimLane.Kind.Large) LargeJobs.Admitted else LargeJobs.Skipped
+}
+object ClaimLane {
+  enum Kind { case Large,Bulk,Fresh }
+  def of(index: Int,bulkLanes: Int): ClaimLane =
+    ClaimLane(index,if(index==0) Kind.Large else if(index<=bulkLanes) Kind.Bulk else Kind.Fresh)
+}
+/** A claim of the waiting order: a claimed job, no candidate, or candidates that kept changing under the claim's probes
+  * (ClaimOrder.maxProbes); the lane waits after the last two alike. */
+enum ClaimOutcome {
+  case Claimed(claim: Claim)
+  case Idle
+  case Contended
+}
+
+/** The claims of the indexing queue: how a worker takes one attempt of a job, in one of two orders
+  * (`indexing.claimOrder`). The rule of both is [[ClaimRule]]'s, the same for every store; what a claim then is and how
+  * it ends is [[SessionArchive]]'s.
+  *
+  * '''Whom a claim asks.''' The owners in `scope` that are enabled, whose indexing is on and whose target profile is one
+  * of `profiles`, each as the claim finds it: with its target profile, its target epoch and its indexing epoch. The
+  * claim and a change of such an owner (it is disabled, its target moves, its indexing choice changes) take effect one
+  * after the other, and a claim may wait for such a change: no job is taken under a target or an indexing epoch that is
+  * not its owner's at the take.
+  *
+  * '''What it may take.''' A ''candidate'' is the job of such an owner's target profile for the head revision of one of
+  * the owner's live sources, when it is ''claimable'' and no job of an older revision of that source and profile is
+  * Running. Claimable (ClaimRule.claimable): Queued and not held (it has no hold, or the store's clock has reached the
+  * hold's end), or Running with a lease whose end the store's clock has passed, either with fewer than
+  * Jobs.attemptLimit attempts charged; or, whatever its lease and its attempts, Running in another indexing epoch than
+  * its owner's current one. A Complete or a Failed job is never claimable.
+  *
+  * '''What it ends on its way.''' Before it selects, a claim ends superseded the Running jobs of older revisions of the
+  * asked owners' sources whose lease is no longer valid or whose indexing epoch is older than their owner's
+  * (ClaimRule.endedOlder): they cannot write again, and they no longer hold up their head jobs. That is a unit of its
+  * own, which stays whatever becomes of the claim. With each owner it asks for a job (the waiting order: all of them;
+  * today's order: up to the owner whose job it takes) it also ends Failed `lease-exhausted` a head job whose Running
+  * attempt of the owner's indexing epoch has an ended lease and was the job's last (ClaimRule.leaseExhausted). Both only
+  * for sources that are free; a later claim ends what this one could not.
+  *
+  * '''Free, and never waiting for a claim.''' To select and to take, a claim waits for no unit of work that holds a
+  * source or a job (another claim, a write of a claim, a revision switch, a retry): what is held when the claim asks is
+  * not free, and the claim goes on to its next candidate. A claim never waits for another claim. A candidate whose
+  * source is held is not seen at all. A candidate the claim found and could not take, because another claim took it
+  * first or its job is held, is ''passed''; ClaimRule.maxProbes bounds how many a claim passes (per owner in today's
+  * order, in all in the waiting order). An archive whose claims run one at a time and beside nothing else (an in-memory
+  * one) never finds a candidate held: it passes none, reaches no bound and never ends `Contended`.
+  *
+  * '''Exclusive.''' The take is one atomic unit: the job is Running under a new fence, in its owner's indexing epoch,
+  * leased until `leaseSeconds` after the store's clock at the take, its window counts cleared; one attempt is charged,
+  * or none when the take replaces a Running attempt of another indexing epoch; the job's last failure and its count of
+  * consecutive failures stay as they were. Of the claims that ask for one job at the same time at most one takes it,
+  * and with the take every earlier claim of the job stops being current: a job has at most one current claim, the one
+  * with its fence. The job is, at the take, the job of its source's head revision: no revision switch of that source
+  * takes effect between the claim's reading of the head and the take. The claim carries the claimed revision's envelope,
+  * its binding and a reader of its messages.
+  *
+  * '''The store's clock.''' The ends of holds and leases are judged by the store's clock at the moment the claim reads
+  * the job, and the new lease is counted from the store's clock at the take. The time since which a job waits (the
+  * waiting order) is the store's time of the unit of work that queued it, or is inherited: a source's first job waits
+  * from its ingest as fresh work; the job a revision switch queues inherits the time and the class of the unfinished
+  * job it replaces (Jobs.successorOrder), else waits from the switch as fresh work; the owner's retry of one job queues
+  * it from the retry as fresh work; a bulk retry and an owner rebuild queue their jobs from one time, the apply's, as
+  * bulk work; a claim, a deferral, a hold, a failure record and a reclaim keep both. */
+trait JobClaims {
+  /** A claim of today's order (`indexing.claimOrder` "source-id"): the owners in `scope`, in the order of their ids, are each
+    * asked for a job the claim may take (claimable, of a profile in `profiles`, a large one as `large` says) until one is
+    * taken: Running under a new fence, leased for `leaseSeconds`. None when none is taken. A job the claim asked for and
+    * could not take, because another claim took it first or another transaction holds it, is passed: the claim asks the
+    * same owner for its next job. It leaves an owner for the next one only when the owner has no job left that it can
+    * take, or after passing ClaimOrder.maxProbes of that owner's jobs. So while an owner has a job the claim may take that
+    * stays free for the whole claim (no other claim takes it, no other transaction holds it or its source), the claim
+    * returns neither a later owner's job nor None, unless it passed ClaimOrder.maxProbes other jobs of that owner first.
+    * An in-memory archive claims one at a time and passes none.
+    *
+    * Within an owner the candidates are asked in the order of their sources' ids (ClaimRule.sourceOrder); the order of
+    * the owners' ids is the store's order of text. A claim without the large-job permit (`large` Skipped) leaves out a
+    * candidate that is sized (Queued with a window count: a deferral recorded it) or whose recorded window count is
+    * above LargeJobs.windows (ClaimRule.permitOnly). */
+  def claim(profiles: Set[String], scope: ClaimScope, leaseSeconds: Int, large: LargeJobs): Option[Claim]
+  final def claim(profiles: Set[String], scope: ClaimScope, leaseSeconds: Int): Option[Claim] = claim(profiles,scope,leaseSeconds,LargeJobs.Admitted)
+  /** A claim of the waiting order (`indexing.claimOrder` "waiting") for `lane`. The candidates of all asked owners make
+    * one queue, in the order of the time since which each waits, a job without one last, and within one time in the
+    * order of the sources' ids (ClaimRule.waitingOrder): no owner comes before another. The lane asks its steps in turn
+    * (ClaimRule.steps): lane 0 the sized candidates (Queued with a window count: deferred to it), then any candidate; a
+    * bulk lane the unsized candidates of the bulk class, then the unsized fresh ones; a fresh lane the unsized fresh
+    * ones, then the unsized bulk ones. A class lane takes no sized candidate. Of a step the claim takes the first
+    * candidate that is free when it asks; one it passes is left out for the rest of the claim and the step is asked
+    * again; the next step is asked only when the step has no candidate left.
+    *  - `Claimed`: the job, Running under a new fence and leased for `leaseSeconds`, with the `facts` of what the claim
+    *    saw of it (ClaimFacts: the lane, the step that took it, the state and the lease it replaced, since when it
+    *    waited, its class).
+    *  - `Idle`: no step has a free candidate.
+    *  - `Contended`: ClaimRule.maxProbes probes of the claim took nothing: candidates it passed, and candidates that
+    *    changed between its finding them and its hold on their jobs, after which it asks the same step again.
+    * So while a candidate of a step stays free and unchanged for the whole claim, the claim takes neither a candidate
+    * after it in the order, nor a candidate of a later step, nor ends `Idle`, unless it ends `Contended` first. */
+  def claimInLane(profiles: Set[String], scope: ClaimScope, leaseSeconds: Int, lane: ClaimLane): ClaimOutcome
+}

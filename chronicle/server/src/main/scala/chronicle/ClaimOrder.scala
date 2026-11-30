@@ -5,27 +5,6 @@ import java.time.{Instant,OffsetDateTime}
 import java.util.UUID
 import scala.util.Using
 
-/** A worker lane of the waiting claim order (indexing-claim-order spec §5.3, `indexing.claimOrder` "waiting"): lane 0 owns
-  * the large-job permit and takes sized jobs first; lanes 1..`bulkLanes` prefer bulk work, the others fresh work. */
-final case class ClaimLane(index: Int,kind: ClaimLane.Kind) {
-  def large: LargeJobs = if(kind==ClaimLane.Kind.Large) LargeJobs.Admitted else LargeJobs.Skipped
-}
-object ClaimLane {
-  enum Kind { case Large,Bulk,Fresh }
-  def of(index: Int,bulkLanes: Int): ClaimLane =
-    ClaimLane(index,if(index==0) Kind.Large else if(index<=bulkLanes) Kind.Bulk else Kind.Fresh)
-}
-/** A claim of the waiting order: a claimed job, no candidate, or candidates that kept changing under the claim's probes
-  * (ClaimOrder.maxProbes); the lane waits after the last two alike. */
-enum ClaimOutcome {
-  case Claimed(claim: Claim)
-  case Idle
-  case Contended
-}
-object ClaimOutcome {
-  def of(claim: Option[Claim]): ClaimOutcome = claim.fold(ClaimOutcome.Idle)(ClaimOutcome.Claimed(_))
-}
-
 /** The waiting claim order's selection (claim-order DESIGN §2), run by PostgresArchive.claimInLane after
   * `supersedeEndedLeases`. One transaction:
   *  - P1: the owners of today's claim (its statement), then EVERY one's `OwnerTargets.eligible` and
@@ -46,23 +25,24 @@ private[chronicle] object ClaimOrder {
     case ClaimOrderMode.Waiting(bulkLanes) => s"claim order mode=${ClaimOrderSetting.Waiting.key} bulkLanes=$bulkLanes lanes=${config.indexing.annotationSessions}"
   }
   /** Probes of one claim that may fail before it gives up (`Contended`). */
-  val maxProbes = 8
-  final case class Pair(owner: String,profile: String,targetEpoch: Long,indexingEpoch: Long)
+  val maxProbes = ClaimRule.maxProbes
+  type Pair = ClaimRule.Pair
+  val Pair = ClaimRule.Pair
   /** A point between a probe's candidate statement and its job lock, where tests let another transaction change the
     * candidate. */
   trait Race { def afterCandidate(job: UUID): Unit }
   object Race { val none: Race = new Race { def afterCandidate(job: UUID): Unit = () } }
   final case class Step(predicate: String,kind: ClaimStep)
-  /** The steps of `lane`: lane 0 sized jobs, then any; a class lane its class, then the other one, never a sized job (it
-    * defers one it sizes above LargeJobs.windows, as today). The bulk predicates are equalities so that ch_jobs_class
-    * serves them in order. */
-  def steps(lane: ClaimLane): List[Step] = {
-    val unsized=s"NOT ${Jobs.sized("j")}"
-    lane.kind match {
-      case ClaimLane.Kind.Large => List(Step(Jobs.sized("j"),ClaimStep.Preferred),Step("true",ClaimStep.Borrowed))
-      case ClaimLane.Kind.Bulk => List(Step(s"j.bulk=true AND $unsized",ClaimStep.Preferred),Step(s"j.bulk=false AND $unsized",ClaimStep.Borrowed))
-      case ClaimLane.Kind.Fresh => List(Step(s"j.bulk=false AND $unsized",ClaimStep.Preferred),Step(s"j.bulk=true AND $unsized",ClaimStep.Borrowed))
-    }
+  /** The steps of `lane` (ClaimRule.steps: lane 0 sized jobs, then any; a class lane its class, then the other one, never a
+    * sized job, which it defers when it sizes one above LargeJobs.windows, as today), each as its predicate on `j`. The
+    * bulk predicates are equalities so that ch_jobs_class serves them in order. */
+  def steps(lane: ClaimLane): List[Step] = ClaimRule.steps(lane).map(step => Step(predicate(step),step.kind))
+  /** What a step of the rule admits, as SQL on `j`: its class and its size, `true` for a step that admits any job. */
+  private def predicate(step: ClaimRule.Step): String = {
+    val bulk=step.bulk.map(value => s"j.bulk=$value")
+    val sized=step.sized.map(value => if(value) Jobs.sized("j") else s"NOT ${Jobs.sized("j")}")
+    val parts=bulk.toList++sized
+    if(parts.isEmpty) "true" else parts.mkString(" AND ")
   }
   /** No older-revision job of the candidate's source and profile Running. OFFSET 0 keeps it a per-candidate probe of
     * ch_jobs_running: pulled up into an anti-join, the planner may read every Running row instead. */

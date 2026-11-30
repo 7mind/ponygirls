@@ -66,7 +66,7 @@ final class StoreClock(start: Instant) extends Clock {
 
 /** One empty store for one case of a contract suite: its ports, and what a case arranges or observes that no port gives.
   * A suite states its behaviour once against this trait; both backends honour every member. */
-trait ContractStore {
+trait ContractStore extends QueueHooks {
   def config: Config
   def catalog: IndexProfileCatalog
   /** The archive with its readers: one object, as production wires them. */
@@ -172,6 +172,13 @@ final class MemoryStore(val config: Config) extends ContractStore {
   def advance(duration: FiniteDuration): Unit = clock.advance(duration)
   def retry(job: UUID): Unit = value.retryJob(job)
   def retarget(owner: String,profile: String): Unit = value.retainTarget(owner,profile)
+  def queueRow(job: UUID): QueueRow = value.queueRow(job)
+  def plant(job: UUID)(change: QueueRow => QueueRow): Unit = value.synchronized(value.plant(job,change(value.queueRow(job))))
+  def queue: QueueSnapshot = value.queueSnapshot
+  def targetEpoch(owner: String,epoch: Long): Unit = value.setTargetEpoch(owner,epoch)
+  def indexing(owner: String,allowed: Boolean,epoch: Long): Unit = value.setIndexing(owner,allowed,epoch)
+  def chooseIndexing(owner: String,on: Boolean): Unit = value.chooseIndexing(owner,on)
+  def enable(user: String): Unit = value.setEnabled(user,true)
   def purge(id: UUID): Unit = value.purge(id)
   def failing(fault: StoreFault): FaultNames = { value.failing(fault); FaultNames(classOf[MemoryFault].getName,None) }
   def retire(generation: UUID): Unit = value.retireGeneration(generation)
