@@ -2,35 +2,38 @@ package haystack.storage
 
 import cats.effect.IO
 import haystack.retrieval.{HaystackRetrieval, ProjectionPolicy}
+import ponygirls.auth.IndexingPolicy
 import ponygirls.retrieval.*
-import ponygirls.retrieval.postgres.PostgresRetrieval
-import ponygirls.runtime.JdbcDatabase
 import java.util.concurrent.ConcurrentLinkedQueue
 import scala.jdk.CollectionConverters.*
 import TestSupport.*
 
 /** Blackbox-GoodCommunication: the production corpus policy through the actual shared worker, and the typed query-time
-  * unavailable reasons of `HaystackRetrieval.search`. Controlled embedding client; no model or network. */
-class RetrievalCorpusTest extends ContractSuite {
+  * unavailable reasons of `HaystackRetrieval.search`, on each storage. Controlled embedding client; no model or network. */
+abstract class RetrievalCorpusContract(adapter: StorageAdapter) extends ContractSuite {
   private val space = EmbeddingSpace("synthetic-fixture", "v1", 3, false, "", "", "cosine")
   // The production values: includeMetadata true, no approved field prefixes.
   private val production = ProjectionPolicy("operator-approved-metadata-v1", true, Vector.empty, 8192)
   private val vector = List(1.0, 0.0, 0.0)
-  private def retrieval(db: JdbcDatabase, embedding: Option[EmbeddingClient]): HaystackRetrieval =
-    new HaystackRetrieval(db, production, new PostgresRetrieval("haystack", embedding.map(_ => RetrievalProfile(space, production.id))), embedding, 4)
+  /** A storage of the store as a server with this embedding client opens it (none: lexical only), and its retrieval. */
+  private def retrieval(store: StoreUnderTest, embedding: Option[EmbeddingClient]): (HaystackStorage, HaystackRetrieval) = {
+    val profile = embedding.map(_ => RetrievalProfile(space, production.id))
+    val storage = store.open(production, profile, IndexingPolicy.defaults)
+    storage -> new HaystackRetrieval(production, profile, storage.index, storage.background, embedding, 4)
+  }
 
-  test("H1: with the production policy the worker embeds title, description and tags only, never fields") {
+  test("H1: with the production policy the worker embeds title, description and tags only, never fields [" + adapter.label + "]") {
     val inputs = new ConcurrentLinkedQueue[String]()
     val capturing = new EmbeddingClient {
       def documents(text: List[String]): IO[List[List[Double]]] = IO { text.foreach(inputs.add); text.map(_ => vector) }
       def query(text: String): IO[List[Double]] = IO.pure(vector)
     }
-    run(emptyDatabase.use { db => for {
-      _ <- Migrations.initialize(db, Activity)
-      shared = retrieval(db, Some(capturing))
-      _ <- shared.initialize(Vector.empty)
+    run(adapter.store.use { store => for {
+      (storage, shared) <- IO(retrieval(store, Some(capturing)))
+      _ <- storage.migrate(Activity)
+      _ <- storage.initializeProjection
       fields = """{"top":"FIELD-CANARY-TOP","nested":{"deep":["FIELD-CANARY-NESTED"]}}"""
-      _ <- new PostgresItemRepository(db, Some(shared)).commit(op(document = doc("corpus title", fields, ""","tags":["first tag","second tag"]""")), Alice, Now)
+      _ <- storage.items.commit(op(document = doc("corpus title", fields, ""","tags":["first tag","second tag"]""")), Alice, Now)
       worker = shared.worker(_ => IO.unit).get
       _ <- worker.once.iterateWhile(identity)
       page <- shared.search("corpus", RetrievalMode.Semantic, Some("p"), false, 0, 10)
@@ -40,7 +43,7 @@ class RetrievalCorpusTest extends ContractSuite {
     } })
   }
 
-  test("U1: a failed query embedding is embedding-failed and an absent embedding is not-configured, never provider text") {
+  test("U1: a failed query embedding is embedding-failed and an absent embedding is not-configured, never provider text [" + adapter.label + "]") {
     val failing = new EmbeddingClient {
       def documents(text: List[String]): IO[List[List[Double]]] = IO.pure(text.map(_ => vector))
       def query(text: String): IO[List[Double]] = IO.raiseError(RetrievalError("model-http", "model returned HTTP 503"))
@@ -49,10 +52,12 @@ class RetrievalCorpusTest extends ContractSuite {
       case Left(e: RetrievalError) if e.code == "unavailable" => e.reason
       case other => fail("expected typed unavailable, got " + other)
     }
-    run(emptyDatabase.use { db => for {
-      _ <- Migrations.initialize(db, Activity)
-      failed <- retrieval(db, Some(failing)).search("anything", RetrievalMode.Hybrid, None, false, 0, 10).attempt
-      absent <- retrieval(db, None).search("anything", RetrievalMode.Semantic, None, false, 0, 10).attempt
+    run(adapter.store.use { store => for {
+      _ <- retrieval(store, None)._1.migrate(Activity)
+      failed <- retrieval(store, Some(failing))._2.search("anything", RetrievalMode.Hybrid, None, false, 0, 10).attempt
+      absent <- retrieval(store, None)._2.search("anything", RetrievalMode.Semantic, None, false, 0, 10).attempt
     } yield assertEquals((reason(failed), reason(absent)), (Some(UnavailableReason.EmbeddingFailed), Some(UnavailableReason.NotConfigured))) })
   }
 }
+class MemoryRetrievalCorpusTest extends RetrievalCorpusContract(MemoryStorageAdapter)
+class PostgresRetrievalCorpusTest extends RetrievalCorpusContract(PostgresStorageAdapter)

@@ -4,12 +4,14 @@ import cats.effect.IO
 import cats.syntax.all.*
 import haystack.domain.*
 import haystack.auth.{Auth,AuthFixtures}
+import haystack.storage.postgres.{Migrations,PostgresItemRepository,Sql}
 import io.circe.Json
 import java.nio.charset.StandardCharsets.UTF_8
 
 /** Regression from executing the baseline production auth loader and frozen
   * ItemService: ECMAScript whitespace is not Java isWhitespace; regex lengths
   * were UTF16 code units, not JVM regex code points. No live credentials/data.
+  * PostgreSQL only where it reaches a store: legacy data, rows seeded with SQL as the earlier implementation left them.
   */
 class HistoricalIdentityTest extends ContractSuite {
   import AuthFixtures.*

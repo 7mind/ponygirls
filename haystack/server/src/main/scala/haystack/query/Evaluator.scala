@@ -6,16 +6,20 @@ import haystack.domain.{ItemKey, QualifiedId, StoredItem}
 
 object Evaluator {
   type IncomingLinks = (String, String) => Vector[ItemKey]
-  def evaluate(ast: AstNode, candidate: StoredItem, incoming: IncomingLinks): Boolean = {
+  def evaluate(ast: AstNode, candidate: StoredItem, incoming: IncomingLinks): Boolean = evaluate(ast, candidate, incoming, _ => true)
+  /** `indexable`: whether the item's text may be found by its words now. A free-text atom (words, a phrase) is false for an
+    * item that is not; no other predicate asks. */
+  def evaluate(ast: AstNode, candidate: StoredItem, incoming: IncomingLinks, indexable: StoredItem => Boolean): Boolean = {
     val d = candidate.document
     lazy val segments = Text.corpusSegments(d.title, d.description, d.fields, d.tags)
     lazy val words = segments.flatten.toSet
+    lazy val content = indexable(candidate)
     def run(a: AstNode): Boolean = a match {
       case AstNode.And(xs) => xs.forall(run)
       case AstNode.Or(xs) => xs.exists(run)
       case AstNode.Not(x) => !run(x)
-      case AstNode.Text(ws, _) => ws.forall(words.contains)
-      case AstNode.Phrase(ws, _) => segments.exists(_.sliding(ws.length).exists(_ == ws))
+      case AstNode.Text(ws, _) => ws.forall(words.contains) && content
+      case AstNode.Phrase(ws, _) => segments.exists(_.sliding(ws.length).exists(_ == ws)) && content
       case AstNode.Pred(p) => p match {
         case Predicate.Project(v, _) => candidate.key.project == v
         case Predicate.Id(v, _) => candidate.key == QualifiedId.decodeKey(v)

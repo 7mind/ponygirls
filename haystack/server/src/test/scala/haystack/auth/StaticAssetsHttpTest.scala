@@ -1,39 +1,35 @@
 package haystack.auth
 
 import cats.effect.IO
-import haystack.application.ItemService
-import haystack.http.{Http,LiveHub}
-import haystack.retrieval.{HaystackRetrieval,ProjectionPolicy}
-import haystack.storage.{ContractSuite,Migrations,PostgresItemRepository,TestSupport}
+import haystack.http.ServerUnderTest
+import haystack.storage.{ContractSuite,MemoryStorageAdapter,PostgresStorageAdapter,StorageAdapter}
 import java.nio.file.{Files,Path}
 import java.nio.file.attribute.FileTime
 import java.time.Instant
 import org.http4s.{Header,HttpApp,Method,Request,Response,Status,Uri}
 import org.http4s.server.websocket.WebSocketBuilder2
 import org.typelevel.ci.CIString
-import ponygirls.retrieval.postgres.PostgresRetrieval
+import ponygirls.auth.IndexingPolicy
 
-/** Behavioral Blackbox Good-Communication: real routes, files and owned PG. */
-class StaticAssetsHttpTest extends ContractSuite {
+/** Behavioral Blackbox Good-Communication: real routes and files, over each storage. */
+abstract class StaticAssetsHttpContract(adapter:StorageAdapter) extends ContractSuite {
   import AuthFixtures.*
+  private def check(name:String)(body: =>Any)(implicit location:munit.Location):Unit=test(name+" ["+adapter.label+"]")(body)
   private val NixTimestamp=FileTime.from(Instant.ofEpochSecond(1))
   private def header(response:Response[IO],name:String):String=
     response.headers.headers.find(_.name==CIString(name)).map(_.value).getOrElse(fail(s"missing $name"))
   private def request(name:String):Request[IO]=Request[IO](Method.GET,Uri.unsafeFromString("/"+name)).putHeaders(Header.Raw(CIString("Host"),"ts.test:8445"))
-  private def withApp(dir:Path)(check:(HttpApp[IO],Path)=>IO[Unit]):IO[Unit]=TestSupport.emptyDatabase.use { db=>
+  private def withApp(dir:Path)(served:(HttpApp[IO],Path)=>IO[Unit]):IO[Unit]=adapter.store.use { store=>
     val auth=Auth.load(config(dir))
     for {
       root<-IO.blocking(Files.createDirectory(dir.resolve("web")))
-      _<-Migrations.initialize(db,TestSupport.Activity)
-      hub<-LiveHub.create
-      retrieval=new HaystackRetrieval(db,ProjectionPolicy("static-test",true,Vector.empty,4096),new PostgresRetrieval("static-test",None),None,4)
-      http=new Http(()=>auth,new ItemService(new PostgresItemRepository(db),(_,_)=>IO.unit),hub,Some(root),retrieval,new AccountService(db,()=>auth,imperative))
+      server<-ServerUnderTest.start(store,auth,()=>auth,imperative,IndexingPolicy.defaults,Some(root))
       ws<-WebSocketBuilder2[IO]
-      _<-check(http.routes(ws).orNotFound,root)
+      _<-served(server.http.routes(ws).orNotFound,root)
     } yield ()
   }
   Vector("account.js","account-client.js","account.css","ui/tokens.css").foreach { name=>
-    test(s"fixed $name serves replacement bytes despite equal size and Nix timestamp") { directory { dir=>run(withApp(dir) { (app,root)=>
+    check(s"fixed $name serves replacement bytes despite equal size and Nix timestamp") { directory { dir=>run(withApp(dir) { (app,root)=>
       val file=root.resolve(name)
       val original="/* account version 1 */\n"
       val replacement="/* account version 2 */\n"
@@ -53,7 +49,7 @@ class StaticAssetsHttpTest extends ContractSuite {
       } yield ()
     })}}
   }
-  test("immutable-name static bundles retain conditional caching") { directory { dir=>run(withApp(dir) { (app,root)=>
+  check("immutable-name static bundles retain conditional caching") { directory { dir=>run(withApp(dir) { (app,root)=>
     val name="index-12345678.js"
     for {
       _<-IO.blocking(Files.writeString(root.resolve(name),"/* immutable */\n"))
@@ -66,3 +62,5 @@ class StaticAssetsHttpTest extends ContractSuite {
     } yield ()
   })}}
 }
+class MemoryStaticAssetsHttpTest extends StaticAssetsHttpContract(MemoryStorageAdapter)
+class PostgresStaticAssetsHttpTest extends StaticAssetsHttpContract(PostgresStorageAdapter)

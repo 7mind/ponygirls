@@ -1,4 +1,4 @@
-package haystack.storage
+package haystack.storage.postgres
 
 import haystack.domain.{Fault,ItemKey,QualifiedId}
 import haystack.query.*

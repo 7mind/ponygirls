@@ -2,13 +2,15 @@ package haystack.auth
 
 import cats.effect.IO
 import cats.syntax.all.*
-import haystack.storage.{ContractSuite,Migrations,TestSupport}
+import haystack.storage.{ContractSuite,TestSupport}
+import haystack.storage.postgres.{Migrations,PostgresStorage}
 import ponygirls.runtime.{JdbcDatabase,JdbcFailure}
 import java.util.concurrent.{CountDownLatch,TimeUnit}
 import scala.concurrent.duration.*
 
 /** Exact PostgreSQL lock-order regression: the insert trigger is a controlled
-  * barrier after owner-lock acquisition and before session insertion. */
+  * barrier after owner-lock acquisition and before session insertion.
+  * PostgreSQL only: the order of its locks. */
 class AccountLockOrderTest extends ContractSuite {
   import AuthFixtures.*
   private val GateLock=848975299L
@@ -32,7 +34,7 @@ class AccountLockOrderTest extends ContractSuite {
     val gateHeld=new CountDownLatch(1);val release=new CountDownLatch(1)
     run(TestSupport.emptyDatabase.use { db=>for{
       _<-Migrations.initialize(db,TestSupport.Activity)
-      accounts=new AccountService(db,()=>auth,imperative)
+      accounts=new AccountService(PostgresStorage.accounts(db),()=>auth,imperative)
       _<-accounts.install(auth)
       old<-signIn(accounts,"alice",AlicePassword,None)
       _<-db.transaction { c=>
