@@ -17,13 +17,17 @@ final class ImperativeAccountApiSuite extends munit.FunSuite {
   private val newPassword = "synthetic replacement password"
   private val wrongPassword = "synthetic wrong password"
   private val secretText = "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ"
+  private val otherSecretText = "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567"
   private val start = Instant.parse("2026-01-01T00:00:00Z")
   private val keyDirectory = Files.createTempDirectory("imperative-api-")
-  private lazy val vault = {
-    val file = keyDirectory.resolve("key")
+  private def loadVault(name: String): TotpVault = {
+    val file = keyDirectory.resolve(name)
     Files.writeString(file, Secrets.generate())
     TotpVault.load(file, "api")
   }
+  private lazy val vault = loadVault("key")
+  /** A key that opens none of the secrets the fixture's vault sealed. */
+  private lazy val otherVault = loadVault("other-key")
   private lazy val (sharedGate, closeGate) = CredentialGate.resource.allocated.unsafeRunSync()
   override def afterAll(): Unit = {
     closeGate.unsafeRunSync()
@@ -62,6 +66,34 @@ final class ImperativeAccountApiSuite extends munit.FunSuite {
     var settings: Option[ImperativeSettings] =
       Some(ImperativeSettings("api", true, false, true, 100, Duration.ofHours(24), "Api test", Set.empty, vault))
     var transactionCount = 0
+    /** Every password verification of the imperative core, by the encoded hash it checked against, in order. */
+    val derivations = scala.collection.mutable.ArrayBuffer.empty[String]
+    /** Every row the imperative core wrote over an existing one, in order. */
+    val writes = scala.collection.mutable.ArrayBuffer.empty[StoredImperativeUser]
+    private val hasher: PasswordHasher = new PasswordHasher {
+      def hash(chars: Array[Char]): String = FastPasswordHasher.hash(chars)
+      def verify(chars: Array[Char], encoded: String): Boolean = {
+        derivations += encoded
+        FastPasswordHasher.verify(chars, encoded)
+      }
+    }
+    private val recorded: ImperativeUserRepository = new ImperativeUserRepository {
+      def lockDirectory(): Unit = Fixture.this.users.lockDirectory()
+      def users: Vector[StoredImperativeUser] = Fixture.this.users.users
+      def user(id: String): Option[StoredImperativeUser] = Fixture.this.users.user(id)
+      def insertUser(row: StoredImperativeUser): Unit = Fixture.this.users.insertUser(row)
+      def updateUser(row: StoredImperativeUser): Unit = {
+        writes += row
+        Fixture.this.users.updateUser(row)
+      }
+      def deleteUser(id: String): Unit = Fixture.this.users.deleteUser(id)
+      def enrollments: Vector[StoredEnrollment] = Fixture.this.users.enrollments
+      def enrollmentByDigest(digest: String): Option[StoredEnrollment] = Fixture.this.users.enrollmentByDigest(digest)
+      def putEnrollment(row: StoredEnrollment): Unit = Fixture.this.users.putEnrollment(row)
+      def deleteEnrollment(id: String): Unit = Fixture.this.users.deleteEnrollment(id)
+      def deleteExpiredEnrollments(now: Instant): Unit = Fixture.this.users.deleteExpiredEnrollments(now)
+    }
+    def row(name: String): StoredImperativeUser = users.user(name).getOrElse(fail(s"no row for $name"))
     val replies = scala.collection.mutable.ArrayBuffer.empty[AccountReply]
     val limiter = new AttemptLimiter(AttemptLimiter.Capacity, AttemptLimiter.RequestsPerAddress, clock)
     val api = new ImperativeAccountApi(limiter, gate)
@@ -72,8 +104,8 @@ final class ImperativeAccountApiSuite extends munit.FunSuite {
       val (sessions, tokens) = (rows.sessions, rows.allTokens)
       try users.transaction {
         val shared = new Accounts(rows, clock)
-        lazy val core: ImperativeAccounts = users.accounts(settings, declared, new Sessions(shared, rows, () => core.directory), _ => false,
-          FastPasswordHasher, clock)
+        lazy val core: ImperativeAccounts = new ImperativeAccounts(recorded, settings, declared, new Sessions(shared, rows, () => core.directory),
+          _ => false, hasher, clock)
         work(core, shared)
       } catch {
         case failure: Throwable =>
@@ -146,6 +178,8 @@ final class ImperativeAccountApiSuite extends munit.FunSuite {
         json(s"""{"login":"$name","password":"$secret"${totp.fold("")(code => s""","totp":"$code"""")}}"""), Vector.empty, None, None, address))))
 
     def code: String = Totp.code(Totp.decodeSecret(secretText).get, Totp.stepAt(clock.instant()))
+    /** The current code of another secret: a wrong code. */
+    def wrongCode: String = Totp.code(Totp.decodeSecret(otherSecretText).get, Totp.stepAt(clock.instant()))
     /** Codes are single use per step: move on before the next one. */
     def tick(): Unit = clock.advance(Duration.ofSeconds(Totp.StepSeconds))
     def signup(name: String, requireTotp: Boolean): AccountReply = {
@@ -167,6 +201,14 @@ final class ImperativeAccountApiSuite extends munit.FunSuite {
     case CookieEffect.Keep => fail(s"expected a new session in $reply")
   }
   private def kinds(reply: AccountReply): Vector[String] = reply.events.map(_.kind.text)
+  /** What a client receives of a reply: everything but the audit events. */
+  private def answer(reply: AccountReply): (Int, Json, CookieEffect, Option[Long]) = (reply.status, reply.body, reply.cookie, reply.retryAfterSeconds)
+  /** What a sign-in may write: the three counters and the last accepted step. */
+  private def written(row: StoredImperativeUser): (FailureCounter, FailureCounter, FailureCounter, Long) =
+    (row.passwordFailures, row.totpFailures, row.recoveryFailures, row.totpLastStep)
+  /** Ten wrong passwords of `name`, each from a fresh client: its password lock holds for a minute from now. */
+  private def lockPassword(fixture: Fixture, name: String): Unit =
+    (1 to LockSchedule.Password.threshold).foreach(_ => assertError(fixture.login(name, wrongPassword, None, fixture.address()), 401, "unauthorized"))
   private val enrollmentId = "enrollment-0f8e2a6c-2b1d-4c3e-9f00-5a6b7c8d9e0f"
   private val parameters: Map[String, String] = Map(AccountEndpoint.Username -> "alice", AccountEndpoint.Enrollment -> enrollmentId)
   private val concrete: Map[AccountEndpoint, String] = AccountEndpoint.values.map(endpoint =>
@@ -264,7 +306,8 @@ final class ImperativeAccountApiSuite extends munit.FunSuite {
     }
   }
 
-  test("login: totp-required, pending-approval, then rate-limited with Retry-After and a lock event; declared logins keep their path") {
+  test("login: totp-required, pending-approval; the tenth failure answers as the first, with a lock event; a locked account answers as an unknown one; " +
+    "declared logins keep their path") {
     withFixture { fixture =>
       fixture.signup("alice", true)
       assertError(fixture.login("alice", password, None, fixture.address()), 401, "totp-required")
@@ -273,11 +316,12 @@ final class ImperativeAccountApiSuite extends munit.FunSuite {
       assert(fixture.live(secret(signedIn)))
       val failures = (1 to 10).map(_ => fixture.login("alice", wrongPassword, None, fixture.address()))
       assert(failures.forall(reply => reply.status == 401 && code(reply) == "unauthorized"))
+      assertEquals(failures.map(answer).distinct, Vector(answer(failures.head)))
       assertEquals(failures.last.events.map(_.fields), Vector(Vector("event" -> "account.locked", "target" -> "alice", "outcome" -> "password",
         "clientAddress" -> failures.last.events.head.clientAddress)))
       val locked = fixture.login("alice", password, None, fixture.address())
-      assertError(locked, 429, "rate-limited")
-      assertEquals(locked.retryAfterSeconds, Some(60L))
+      assertEquals((answer(locked), locked.events), (answer(fixture.login("nobody", password, None, fixture.address())), Vector.empty))
+      assertEquals(locked.retryAfterSeconds, None)
 
       fixture.settings = fixture.settings.map(_.copy(requireApproval = true))
       fixture.signup("bob", false)
@@ -293,6 +337,114 @@ final class ImperativeAccountApiSuite extends munit.FunSuite {
       val address = fixture.address()
       (1 to AttemptLimiter.RequestsPerAddress).foreach(_ => fixture.login("nobody", wrongPassword, None, address))
       assertError(fixture.login("root", password, None, address), 429, "rate-limited")
+    }
+  }
+
+  test("while the password lock holds, every sign-in answers as an unknown account does after one derivation, and writes only what its row of the table says") {
+    withFixture { fixture =>
+      fixture.signup("alice", true)
+      fixture.signup("carol", true)
+      (1 to LockSchedule.Totp.threshold).foreach(_ => assertError(fixture.login("carol", password, Some(fixture.wrongCode), fixture.address()), 401, "unauthorized"))
+      Vector("alice", "carol").foreach(name => lockPassword(fixture, name))
+      // A later instant than the last write's, so that any write in a row below is seen.
+      fixture.clock.advance(Duration.ofSeconds(1))
+      val aliceHash = fixture.row("alice").passwordHash
+      /** The reply, the hashes verified against and the rows written by one sign-in from a fresh client. */
+      def attempt(name: String, secret: String, totp: Option[String]): (AccountReply, Vector[String], Vector[StoredImperativeUser]) = {
+        val (derived, stored) = (fixture.derivations.size, fixture.writes.size)
+        val reply = fixture.login(name, secret, totp, fixture.address())
+        (reply, fixture.derivations.drop(derived).toVector, fixture.writes.drop(stored).toVector)
+      }
+      def unknown(secret: String, totp: Option[String]): AccountReply = {
+        val (reply, derived, stored) = attempt("nobody", secret, totp)
+        assertEquals((derived, stored), (Vector(Password.dummyHash), Vector.empty))
+        reply
+      }
+      def refused(what: String, name: String, secret: String, totp: Option[String], hash: String): Vector[StoredImperativeUser] = {
+        val (reply, derived, stored) = attempt(name, secret, totp)
+        assertEquals(answer(reply), answer(unknown(secret, totp)), what)
+        assertEquals(derived, Vector(hash), what)
+        stored
+      }
+      val code = fixture.code
+      assertEquals(refused("no code, the right password", "alice", password, None, Password.dummyHash), Vector.empty)
+      assertEquals(refused("no code, a wrong password", "alice", wrongPassword, None, Password.dummyHash), Vector.empty)
+      assertEquals(refused("a code, the code counter locked", "carol", password, Some(code), Password.dummyHash), Vector.empty)
+      val sealedBy = fixture.settings
+      fixture.settings = fixture.settings.map(_.copy(vault = otherVault))
+      assertEquals(refused("a code, the secret cannot be opened", "alice", password, Some(code), Password.dummyHash), Vector.empty)
+      fixture.settings = sealedBy
+      assertEquals(refused("a wrong password, a wrong code", "alice", wrongPassword, Some(fixture.wrongCode), aliceHash), Vector.empty)
+      val before = written(fixture.row("alice"))
+      val at = Some(fixture.clock.instant())
+      assertEquals(refused("the right password, a wrong code", "alice", password, Some(fixture.wrongCode), aliceHash).map(written),
+        Vector(before.copy(_2 = FailureCounter(1, at))))
+      assertEquals(refused("a wrong password, a valid code", "alice", wrongPassword, Some(code), aliceHash).map(written),
+        Vector(before.copy(_2 = FailureCounter(2, at))))
+      val (accepted, derived, stored) = attempt("alice", password, Some(code))
+      assertEquals((accepted.status, accepted.body.hcursor.downField("user").get[String]("id"), derived), (200, Right("alice"), Vector(aliceHash)))
+      assert(fixture.live(secret(accepted)))
+      assertEquals(stored.map(written), Vector((FailureCounter.Clear, FailureCounter(2, at), FailureCounter.Clear, Totp.stepAt(fixture.clock.instant()))))
+    }
+  }
+
+  test("while the password lock holds, the fifth attempt with exactly one right factor locks the code counter with one audit event, and no reply shows it") {
+    withFixture { fixture =>
+      fixture.signup("alice", true)
+      lockPassword(fixture, "alice")
+      def unknown(secret: String, totp: String): (Int, Json, CookieEffect, Option[Long]) = answer(fixture.login("nobody", secret, Some(totp), fixture.address()))
+      val attempts = Vector.tabulate(LockSchedule.Totp.threshold)(n => if (n % 2 == 0) (password, fixture.wrongCode) else (wrongPassword, fixture.code))
+      val replies = attempts.map((secret, totp) => fixture.login("alice", secret, Some(totp), fixture.address()))
+      replies.zip(attempts).foreach { case (reply, (secret, totp)) => assertEquals(answer(reply), unknown(secret, totp)) }
+      assertEquals(replies.map(_.events.map(event => (event.kind, event.target, event.outcome))),
+        Vector.fill(LockSchedule.Totp.threshold - 1)(Vector.empty) :+ Vector((AccountEventKind.Locked, Some("alice"), Some(FailurePath.Totp.text))))
+      val after = fixture.login("alice", password, Some(fixture.code), fixture.address())
+      assertEquals((answer(after), after.events), (unknown(password, fixture.code), Vector.empty))
+    }
+  }
+
+  test("without a lock on the password, the code counter's lock answers at the second step rate-limited with its Retry-After") {
+    withFixture { fixture =>
+      fixture.signup("alice", true)
+      (1 to LockSchedule.Totp.threshold).foreach(_ => assertError(fixture.login("alice", password, Some(fixture.wrongCode), fixture.address()), 401, "unauthorized"))
+      val limited = fixture.login("alice", password, Some(fixture.code), fixture.address())
+      assertError(limited, 429, "rate-limited")
+      assertEquals(limited.retryAfterSeconds, Some(LockSchedule.Totp.base.getSeconds))
+    }
+  }
+
+  test("recovery while its lock holds answers as an unknown account's recovery, without Retry-After, and writes nothing; once the lock ends the right code recovers") {
+    withFixture { fixture =>
+      fixture.signup("alice", false)
+      def recover(name: String, totp: String): AccountReply =
+        fixture.anonymous(E.Post, "/recover", json(s"""{"username":"$name","totp":"$totp","password":"$newPassword"}"""))
+      (1 to LockSchedule.Recovery.threshold).foreach(_ => assertError(recover("alice", fixture.wrongCode), 401, "unauthorized"))
+      val stored = fixture.writes.size
+      val locked = recover("alice", fixture.code)
+      assertEquals(answer(locked), answer(recover("nobody", fixture.code)))
+      assertEquals(locked.retryAfterSeconds, None)
+      fixture.clock.advance(LockSchedule.Recovery.base.minusSeconds(1))
+      assertEquals(answer(recover("alice", fixture.code)), answer(recover("nobody", fixture.code)))
+      assertEquals(fixture.writes.size, stored)
+      fixture.clock.advance(Duration.ofSeconds(1))
+      val recovered = recover("alice", fixture.code)
+      assertEquals((recovered.status, kinds(recovered)), (200, Vector("account.recovery.succeeded")))
+      assert(fixture.live(secret(recovered)))
+    }
+  }
+
+  test("a signed-in caller's proofs keep rate-limited with Retry-After during their locks: the current password during the password lock, a code during the code lock") {
+    withFixture { fixture =>
+      val alice = secret(fixture.signup("alice", false))
+      lockPassword(fixture, "alice")
+      val changed = fixture.as(alice, E.Post, "/profile/password", json(s"""{"currentPassword":"$password","newPassword":"$newPassword"}"""))
+      assertError(changed, 429, "rate-limited")
+      assertEquals(changed.retryAfterSeconds, Some(LockSchedule.Password.base.getSeconds))
+      def required(totp: String): AccountReply = fixture.as(alice, E.Post, "/profile/totp-required", json(s"""{"required":false,"totp":"$totp"}"""))
+      (1 to LockSchedule.Totp.threshold).foreach(_ => assertError(required(fixture.wrongCode), 403, "proof-rejected"))
+      val limited = required(fixture.code)
+      assertError(limited, 429, "rate-limited")
+      assertEquals(limited.retryAfterSeconds, Some(LockSchedule.Totp.base.getSeconds))
     }
   }
 
