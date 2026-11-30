@@ -34,9 +34,8 @@ final class DummyArchive(config: Config,catalog: IndexProfileCatalog,clock: java
     budget.admit(viewBytes(reader,id))
     val view=selectView(reader,id,Some(selector))
     val after=messageSearchCursors.decode(reader,id,view,literal,cursor)
-    val query=SnapshotProjection.text(literal).toLowerCase(java.util.Locale.ROOT)
     val selected=revisions((id,view.revision)).messages.iterator.zipWithIndex
-      .filter { (message,position) => position>after && message.text.toLowerCase(java.util.Locale.ROOT).contains(query) }
+      .filter { (message,position) => position>after && SessionMessageSearchPolicy.matches(message.text,literal) }
       .take(limit+1).map { (message,position) => MessageSearchHit(message.id,position) }.toList
     // Every selected locator, the lookahead included, is a row of the selection: charged by the read budget's measure.
     val bytes=selected.map(hit => ReadBudget.bytes(Wire.encode(MessageSearchHit.codecJson,hit))).sum
