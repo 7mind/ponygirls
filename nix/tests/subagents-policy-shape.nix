@@ -230,7 +230,10 @@ assert haystackDisabledOverride == [ ];
 assert haystackOwnOverride == [ "mcp__haystack__get" ];
 assert builtins.all (asset: builtins.elem asset managedPiAssets) [ "AGENTS.md" "skills" "prompts" "models.json" "keybindings.json" ];
 assert nixpkgs.lib.assertMsg (missingPiAssets == [ ]) "Pi Home Manager files missing from yolo shared assets: ${nixpkgs.lib.concatStringsSep ", " missingPiAssets}";
-assert builtins.all (asset: !(builtins.elem asset piSharedAssets)) [ "auth.json" "sessions" "historian.json" "historian-chronicle.json" ];
+assert builtins.all (asset: !(builtins.elem asset piSharedAssets)) [ "auth.json" "sessions" "archeologist.json" "historian.json" "historian-chronicle.json" ];
+assert limitsDefault.smind.hm.dev.llm.pi.archeologist == { mainNested = false; nested = false; worktree = false; parent = false; global = false; };
+assert let cfg = evalWorktree { archeologist.parent = true; }; in
+  builtins.fromJSON cfg.home.file."/home/alice/.pi/agent/archeologist-defaults.json".text == { version = 1; mainNested = false; nested = false; worktree = false; parent = true; global = false; };
 assert latestModelsOptOut.home.file ? "/home/alice/.pi/agent/subagents-policy.json";
 # The default tool grant differs from the extension's empty default: with
 # `subagentsAllowAllModels = false`, a hand-maintained file is left alone
