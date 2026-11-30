@@ -1480,6 +1480,41 @@ alike, unavailable with Retry-After and no cookie; one without a code answers as
 are as before, column for column" (a fixed instant; its statement fault fails the `UPDATE ponygirls_imperative_users`
 only). Manure `HttpSuite` "the unlock throttle counts per artifact and client …" (client and artifact isolation).
 
+### The page (unit W)
+
+The design note said the shared page already asks for a code when sign-in is paused; it only showed a sentence. A
+locked person therefore needed a field, and the owner confirmed its design from a mockup (Q247: "Confirmed as shown:
+all four sections") and one sentence the mockup did not show (Q248). The rulings W1 to W22 are in
+`contract-rulings-12.md`. What changed in `shared/account-web`:
+
+- **The sign-in card.** After the first refused sign-in of a page view, and only when the policy read has answered
+  (the condition of the "Forgot password?" link), the module's own card shows an optional "Authenticator code" field
+  under the password, with one constant hint. It stays until the page is left. The first view is unchanged, and a
+  host-rendered `form[data-account-login]` gets no field (no service renders one).
+- **What is sent.** The field's value is trimmed; empty sends no `totp`; six digits are sent with that one request and
+  never kept for the second step; anything else is refused in the page with "Enter the 6-digit code." (announced as an
+  alert), nothing is sent and what was typed stays. After every request sent the password and the code are cleared.
+- **The sentences.** A refused attempt without a code keeps "Invalid username or password. Check both and try again.";
+  one that carried a code shows "Invalid username, password or authenticator code. Check them and try again." (Q248).
+  The page chooses from what it sent, never from the answer. "Too many attempts" reads "Sign-in is paused. Try again
+  …" in both steps and "Recovery is paused. Try again …"; a refused recovery adds "After repeated failed attempts,
+  recovery pauses for 15 minutes or longer."
+- **Two details found by review.** A field that appears while a sign-in is in flight (the policy answered late) is
+  disabled until that request settles. After a successful sign-in the card stays disabled until the page reloads; that
+  holds for every sign-in, not only one with the field.
+- **The durations** in the hint ("up to 15 minutes") and in the recovery sentence ("15 minutes or longer") repeat
+  `LockSchedule.Password`'s cap and `LockSchedule.Recovery`'s base. No test ties them: neither check's sources contain
+  the other language's file. A comment at the constants and one at the sentences name each other.
+- **Tests.** `tests/account-client.test.mjs` (the code of the credentials step is sent with it and never kept),
+  `tests/browser.mjs` against the page's fake server (the field's appearance and absence, its accessible description,
+  malformed and trimmed values, a locked account opened through the page, the field shown during a sign-in in flight,
+  the card after a success, both alert sentences in order, the pause sentences, the card at 390 px), and step g2 of
+  `tests/e2e/flow.mjs` against the real servers of Haystack, Manure and Chronicle: a stranger at another client address
+  locks the account with ten refused sign-ins; the person is refused with the right password alone, the field appears,
+  and the password with a code signs in, within less than the first lock's minute of the tenth refusal (the step
+  measures that span and fails if a run is too slow to prove that the lock still held). No harness runs that flow for
+  Blabber; its dashboard loads the same page.
+
 ## Recorded, not fixed
 
 Each item was noticed and deliberately left. "Read" means read from the code; "reproduced" means a test or run
@@ -1674,5 +1709,10 @@ showed it.
 - Q246: the unlock keys share the `Throttle` table of `rate_map_max_entries` (4096) with the mutation and navigation keys;
   while it is full every new key is refused until a window expires, so a client can still be refused unlocking because
   others filled the table (K17). Read.
+- Q246 (W17): when a host disposes the signed-out mount while it is still in the document, the sign-in card's inputs and
+  a password held for the second step are not scrubbed (`dispose` aborts the policy read only). That is the mount's
+  behaviour before Q246 as well, and the new code field shares it. A possible follow-up to the page's lifecycle. Read.
+- Q246: the fake server of the page's suites models the answers the page can see, not the counters, replay or sessions
+  of the real server; step g2 is the one place where the page meets real servers' locks. Read.
 - Fix 1, part C: §5.8 of Manure's contract still calls the backend a plain-HTTP `ThreadingHTTPServer` (the retired Python
   server); not changed. Read.
