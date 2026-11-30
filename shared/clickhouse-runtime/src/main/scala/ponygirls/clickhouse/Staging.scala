@@ -22,8 +22,8 @@ final case class StagedRow(ordinal: Long, values: List[StagedValue])
   * that unit; nothing is inserted under it afterwards.
   *
   * Limits. A staged `INSERT` is not sent again by the engine. Rows under a stage nothing names stay in the table until
-  * they are collected (design 5.8: not built). Staged tables are not synced part by part: design 5.1 gives them no
-  * `fsync` setting.
+  * they are collected (design 5.8: not built). An acknowledged `INSERT` is as durable as a commit: staged tables sync
+  * every part ([[StagedTable]]).
   */
 final class Stage private[clickhouse] (client: ClickHouseClient, val table: StagedTable, val namespace: String, val source: String, val id: String) {
   private var state = Stage.State.Open

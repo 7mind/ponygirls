@@ -48,6 +48,11 @@ enum StagedColumn(val name: String) {
   * filter every read puts on it, `(source, stage)`, is a filter on its primary key. A row is visible only through a
   * `control` row that names its stage. The deduplication window drops a statement delivered twice under its token and
   * nothing else depends on it.
+  *
+  * It is as durable as `control`: every part is synced (`fsync_after_insert`, `fsync_part_directory`), so that a
+  * `control` row that survives a power loss does not name staged rows that did not. The design's section 5.1 had
+  * given staged tables the window only; this is its correction (its "Corrections from the implementation"). The cost
+  * is that of the same settings on `control`: 4 to 13 ms per staged `INSERT` here (the design's experiment 19).
   */
 final case class StagedTable(name: String, columns: List[StagedColumn]) {
   require(name.matches(Endpoint.Identifier) && !StagedTable.Reserved.contains(name), "invalid staged table name")
@@ -68,7 +73,7 @@ final case class StagedTable(name: String, columns: List[StagedColumn]) {
     val constraints = columns.collect { case StagedColumn.Vector(column, dimension) => s"CONSTRAINT dimension CHECK length($column) = $dimension" }
     val body = ("namespace String, source String, stage String, ordinal UInt32" :: declared ++ indexes ++ constraints).mkString(", ")
     s"CREATE TABLE IF NOT EXISTS $name($body) ENGINE = MergeTree ORDER BY (namespace, source, stage, ordinal) " +
-      s"SETTINGS non_replicated_deduplication_window = ${StagedTable.DeduplicationWindow}"
+      s"SETTINGS non_replicated_deduplication_window = ${StagedTable.DeduplicationWindow}, fsync_after_insert = 1, fsync_part_directory = 1"
   }
 }
 object StagedTable {

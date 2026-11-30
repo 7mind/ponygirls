@@ -45,7 +45,12 @@ final class StagedSuite extends ServerSuite {
         assertEquals((page, elsewhere), ((15 until 18).map(chunk).toVector, (Vector.empty, Vector.empty)))
         val inserts = wire.requests.filter(staged(_, Chunks))
         assertEquals(inserts.map(_.query.toMap.apply("insert_deduplication_token")), List(stage.id + "/1", stage.id + "/2"))
-        assertEquals(inserts.map(_.query.toMap.get("insert_deduplicate")), List(Some("1"), Some("1")))
+        assertEquals(inserts.map(_.query.toMap).map(query => (query.get("insert_deduplicate"), query.get("max_threads"), query.get("max_insert_threads"), query.get("async_insert"))).distinct,
+          List((Some("1"), Some("1"), Some("1"), Some("0"))))
+        // The server keeps the staged tables' settings: every part of theirs is synced, as every part of control.
+        val settings = db.rows("SELECT name, engine_full FROM system.tables WHERE database = currentDatabase() AND name IN ('control', 'head_chunks', 'vectors_4') ORDER BY name")
+        assertEquals(settings.map(found => (found.text("name"), List("fsync_after_insert = 1", "fsync_part_directory = 1").forall(found.text("engine_full").contains))),
+          Vector(("control", true), ("head_chunks", true), ("vectors_4", true)))
         assertEquals(new String(inserts.head.body, StandardCharsets.UTF_8).linesIterator.next(),
           s"""{"namespace":"ns","source":"source","stage":"${stage.id}","ordinal":0,"chunk_id":"c0","body":"passage 0 é\\u0000","provenance":""}""")
       }

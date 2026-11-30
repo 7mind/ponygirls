@@ -93,15 +93,16 @@ final class EncodingSuite extends munit.FunSuite {
     intercept[IllegalArgumentException](ControlTable.control("service", 0))
   }
 
-  test("a staged table's statement is made from its description: the two staged tables of design 5.1") {
+  // Section 5.1's two staged tables, with the durability settings of `control` (the design's corrections, item b).
+  test("a staged table's statement is made from its description, and the table is as durable as control") {
     val chunks = StagedTable("head_chunks", List(StagedColumn.Text("chunk_id"), StagedColumn.SearchableText("body"), StagedColumn.Text("provenance")))
     assertEquals(chunks.create, "CREATE TABLE IF NOT EXISTS head_chunks(namespace String, source String, stage String, ordinal UInt32, chunk_id String, body String, provenance String, " +
       "INDEX body_text body TYPE text(tokenizer = splitByNonAlpha, preprocessor = lower(body))) " +
-      "ENGINE = MergeTree ORDER BY (namespace, source, stage, ordinal) SETTINGS non_replicated_deduplication_window = 10000")
+      "ENGINE = MergeTree ORDER BY (namespace, source, stage, ordinal) SETTINGS non_replicated_deduplication_window = 10000, fsync_after_insert = 1, fsync_part_directory = 1")
     val vectors = StagedTable("vectors_64", List(StagedColumn.Text("digest"), StagedColumn.Vector("embedding", 64)))
     assertEquals(vectors.create, "CREATE TABLE IF NOT EXISTS vectors_64(namespace String, source String, stage String, ordinal UInt32, digest String, embedding Array(Float32), " +
       "CONSTRAINT dimension CHECK length(embedding) = 64) " +
-      "ENGINE = MergeTree ORDER BY (namespace, source, stage, ordinal) SETTINGS non_replicated_deduplication_window = 10000")
+      "ENGINE = MergeTree ORDER BY (namespace, source, stage, ordinal) SETTINGS non_replicated_deduplication_window = 10000, fsync_after_insert = 1, fsync_part_directory = 1")
   }
 
   test("a staged table with a reserved or malformed name, a duplicate column or two vector columns is refused") {

@@ -181,8 +181,10 @@ private[clickhouse] object Statements {
       Nil, if (own.isEmpty) Payload.Alone else Payload.Table("overlay", Rows.OverlayStructure, Rows.overlay(at.head + 1, own)))
   }
 
+  /** One staged `INSERT` under a token of its own, with one thread as the commit (design 2.7: threads derived from the
+    * cores cost a small statement milliseconds; 8 to 14 ms per staged `INSERT` on 128 cores in experiment 19). */
   def stage(table: StagedTable, token: String, lines: Array[Byte]): Statement = Statement(s"INSERT INTO ${table.name} FORMAT JSONEachRow", Nil,
-    List("insert_deduplication_token" -> token, "insert_deduplicate" -> "1"), Payload.Rows(lines))
+    List("insert_deduplication_token" -> token, "insert_deduplicate" -> "1", "max_threads" -> "1", "max_insert_threads" -> "1"), Payload.Rows(lines))
 
   def staged(at: Snapshot, table: StagedTable, namespace: String, source: String, stage: String, from: Long, limit: Int): Statement = Statement(
     s"SELECT ordinal, ${table.columns.map(_.name).mkString(", ")} FROM ${table.name} WHERE namespace = {namespace:String} AND source = {source:String} AND stage = {stage:String} " +
