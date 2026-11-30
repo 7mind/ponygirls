@@ -44,7 +44,7 @@ final class RandomisedSuite extends ServerSuite {
     val committed = new Semaphore(0)
     val stop = new AtomicBoolean(false)
     val random = new Random(11)
-    val (wire0, wire1) = (new Counting(HttpWire(db.endpoint, 5.seconds, ServerSuite.AnswerBytes)), new Counting(HttpWire(db.endpoint, 5.seconds, ServerSuite.AnswerBytes)))
+    val (wire0, wire1) = (new Counting(db.wire()), new Counting(db.wire()))
     val wires = List(wire0, wire1)
 
     def balances(unit: ReadView): Map[Int, Long] = unit.range(KeyRange("acct", "", None, Accounts + 1, reverse = false)).map(found => found.key.toInt -> found.body.toLong).toMap

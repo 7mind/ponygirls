@@ -44,10 +44,17 @@ object OwnedServer {
 final class TestDatabase(val server: OwnedServer) extends AutoCloseable {
   val name: String = "ponygirls_test_" + UUID.randomUUID().toString.replace("-", "")
   val endpoint: Endpoint = server.endpoint(name)
-  private val wire = HttpWire(server.endpoint("default"), 5.seconds, ServerSuite.AnswerBytes)
-  private val system = new ClickHouseClient(wire, "default", ServerSuite.Statements)
-  /** One statement in the test's database, straight to the server; anything but a 200 fails the test. */
-  val direct: ClickHouseClient = new ClickHouseClient(wire, name, ServerSuite.Statements)
+  private val wires = new java.util.concurrent.ConcurrentLinkedQueue[HttpWire]
+  /** A wire to the test's database through `uri` (the server itself, or a proxy before it), closed with the test. */
+  def wire(uri: URI): HttpWire = {
+    val wire = HttpWire(endpoint.copy(uri = uri), 5.seconds, ServerSuite.AnswerBytes)
+    wires.add(wire)
+    wire
+  }
+  def wire(): HttpWire = wire(server.uri)
+  private val system = new ClickHouseClient(wire(), "default", ServerSuite.Statements)
+  /** One statement in the test's database, straight to the server. */
+  val direct: ClickHouseClient = new ClickHouseClient(wire(), name, ServerSuite.Statements)
 
   ServerSuite.done(system.execute(Statement(s"CREATE DATABASE $name", Nil, Nil, Payload.Alone)))
 
@@ -55,7 +62,7 @@ final class TestDatabase(val server: OwnedServer) extends AutoCloseable {
   def command(text: String): Unit = { ServerSuite.done(direct.execute(Statement(text, Nil, Nil, Payload.Alone))); () }
   def close(): Unit = {
     try ServerSuite.done(system.execute(Statement(s"DROP DATABASE IF EXISTS $name SYNC", Nil, Nil, Payload.Alone)))
-    finally wire.close()
+    finally wires.forEach(_.close())
     ()
   }
 }

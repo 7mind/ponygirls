@@ -68,7 +68,7 @@ final class ClickHouseEngine private (client: ClickHouseClient, config: EngineCo
     * with the queue's `RuntimeFailure` (`admission-full`, `admission-timeout`, `runtime-closed`: the unit did not
     * start). A caller that is cancelled while its unit waits withdraws it; once the unit runs, it runs to its end.
     */
-  def write[A](work: WriteView => A): IO[A] = submit(work).flatten
+  def write[A](work: WriteView => A): IO[A] = IO.uncancelable(poll => submit(work).flatMap(poll(_)))
 
   /** [[write]] in two steps: the outer effect ends when the unit has arrived in the queue, the inner one with its
     * answer. Units run in the order their outer effects ended. */
@@ -79,6 +79,9 @@ final class ClickHouseEngine private (client: ClickHouseClient, config: EngineCo
       IO(ticket.withdraw()).flatMap(withdrawn => IO.raiseWhen(withdrawn)(RuntimeFailure(WriteQueue.Timeout)))
     (turn *> IO.fromCompletableFuture(IO.pure(ticket.answer))).onCancel(IO(ticket.withdraw()).void)
   }
+
+  /** Units waiting for their turn in the writers' queue. */
+  private[clickhouse] def waiting: Int = queue.waiting
 
   /** A unit of work that only reads: it does not wait for writing units and holds none back. `work` sees one state
     * (see [[ReadView]]). Fails with what `work` threw, with a [[ClickHouseFailure]], or with the readers' admission
@@ -136,7 +139,12 @@ private[clickhouse] final class Ticket[A](unit: CompletableFuture[A] => Unit) ex
   def run(): Unit = if (state.compareAndSet(Ticket.Queued, Ticket.Running)) {
     started.complete(())
     try unit(answer)
-    catch { case NonFatal(error) => answer.completeExceptionally(error) }
+    catch {
+      // No caller waits for ever: an error that ends the thread is told too.
+      case error: Throwable =>
+        answer.completeExceptionally(error)
+        if (!NonFatal(error)) throw error
+    }
   }
 }
 private[clickhouse] object Ticket {

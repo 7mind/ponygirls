@@ -24,7 +24,7 @@ final class StagedSuite extends ServerSuite {
     engine.read(unit => unit.get("head", source).fold(Vector.empty[StagedRow])(head => unit.staged(Chunks, "ns", source, head.body, 0, 1000)))
 
   store.test("rows staged outside a unit are visible only once a committed unit names their stage, each INSERT under a token of its own") { db =>
-    val wire = new RecordingWire(HttpWire(db.endpoint, 5.seconds, ServerSuite.AnswerBytes))
+    val wire = new RecordingWire(db.wire())
     run(engine(db, wire).use { engine =>
       for {
         stage <- engine.staging { staging =>
@@ -53,7 +53,7 @@ final class StagedSuite extends ServerSuite {
   }
 
   store.test("a stage is used once: two stages of one source hold their rows apart, and a reader sees those of the stage its head names") { db =>
-    run(engine(db, HttpWire(db.endpoint, 5.seconds, ServerSuite.AnswerBytes)).use { engine =>
+    run(engine(db, db.wire()).use { engine =>
       for {
         first <- engine.staging { staging => val stage = staging.open(Chunks, "ns", "source"); stage.insert((0 until 3).map(chunk)); stage }
         second <- engine.staging { staging => val stage = staging.open(Chunks, "ns", "source"); stage.insert((0 until 5).map(chunk)); stage }
@@ -77,7 +77,7 @@ final class StagedSuite extends ServerSuite {
 
   store.test("a stage whose INSERT was not acknowledged is abandoned: nothing more goes under it and no unit can record it, whatever landed") { db =>
     val proxy = new FaultProxy(db.server.uri)
-    run(engine(db, HttpWire(db.endpoint.copy(uri = proxy.uri), 5.seconds, ServerSuite.AnswerBytes)).use { engine =>
+    run(engine(db, db.wire(proxy.uri)).use { engine =>
       for {
         // The first INSERT under the stage lands and its answer is lost.
         _ <- IO(proxy.arm(_.parameter("query").contains("INSERT INTO head_chunks FORMAT JSONEachRow"), Fault.DropAnswer(() => ())))
@@ -101,7 +101,7 @@ final class StagedSuite extends ServerSuite {
   }
 
   store.test("a stage is recorded by one unit, whatever becomes of that unit, and takes no rows afterwards") { db =>
-    run(engine(db, HttpWire(db.endpoint, 5.seconds, ServerSuite.AnswerBytes)).use { engine =>
+    run(engine(db, db.wire()).use { engine =>
       for {
         stage <- engine.staging { staging => val stage = staging.open(Chunks, "ns", "source"); stage.insert((0 until 4).map(chunk)); stage }
         failed <- engine.write[Unit] { unit => unit.put(row("head", "source", unit.record(stage))); throw new IllegalStateException("the unit fails after recording") }.attempt
@@ -116,7 +116,7 @@ final class StagedSuite extends ServerSuite {
   }
 
   store.test("an acknowledged staged INSERT that is delivered a second time under its token is dropped") { db =>
-    val wire = new RecordingWire(HttpWire(db.endpoint, 5.seconds, ServerSuite.AnswerBytes))
+    val wire = new RecordingWire(db.wire())
     run(engine(db, wire).use { engine =>
       for {
         stage <- engine.staging { staging => val stage = staging.open(Chunks, "ns", "source"); stage.insert((0 until 10).map(chunk)); stage }
@@ -128,7 +128,7 @@ final class StagedSuite extends ServerSuite {
 
   store.test("vectors are kept exactly and have the column's dimension; a row of another shape is refused before it is sent") { db =>
     val vectors = Vector(Vector(0.1f, -2.5f, 1.0e-7f, Float.MaxValue), Vector(0f, -0f, Float.MinPositiveValue, 3.4028233e38f))
-    run(engine(db, HttpWire(db.endpoint, 5.seconds, ServerSuite.AnswerBytes)).use { engine =>
+    run(engine(db, db.wire()).use { engine =>
       for {
         stage <- engine.staging { staging =>
           val stage = staging.open(Vectors, "ns", "source")

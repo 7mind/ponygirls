@@ -171,8 +171,40 @@ final class EngineSuite extends ServerSuite {
     })
   }
 
+  // The queue's timeout is real time, given short through the engine's configuration; UnitMachineSuite holds the default.
+  store.test("the writers' queue is finite: a unit beyond it, one that waited too long, a withdrawn one and one after the close do not run") { db =>
+    val config = Engines.config(db, Engines.Units)
+    val narrow = config.copy(writers = config.writers.copy(maxQueued = 2, queueTimeout = 400.millis))
+    val (holding, release) = (new CountDownLatch(1), new CountDownLatch(1))
+    val ran = new CopyOnWriteArrayList[String]
+    def refusal(io: IO[?]): IO[Either[String, Unit]] = io.attempt.map(_.left.map { case failure: ponygirls.runtime.RuntimeFailure => failure.code }.void)
+    run(ClickHouseEngine.resource(narrow).evalTap(_.createTables(Nil)).use { engine =>
+      for {
+        holder <- engine.submit { _ => holding.countDown(); await(release); ran.add("holder") }
+        _ <- IO.blocking(await(holding))
+        started <- IO.monotonic
+        waiting <- engine.submit(_ => ran.add("waited too long"))
+        cancelled <- engine.write(_ => ran.add("withdrawn")).start
+        _ <- IO.blocking(while (engine.waiting < 2) Thread.onSpinWait())
+        beyond <- refusal(engine.write(_ => ran.add("beyond the queue")))
+        _ <- cancelled.cancel
+        late <- refusal(waiting)
+        waited <- IO.monotonic.map(_ - started)
+        _ <- IO(release.countDown()) *> holder
+        after <- engine.write { _ => ran.add("after"); "ran" }
+      } yield {
+        assertEquals((beyond, late, after), (Left("admission-full"), Left("admission-timeout"), "ran"))
+        assert(waited >= narrow.writers.queueTimeout, s"told after $waited")
+        engine
+      }
+    }.flatMap(closed => refusal(closed.write(_ => ran.add("after the close")))).map { closed =>
+      assertEquals(closed, Left("runtime-closed"))
+      assertEquals(ran.asScala.toList, List("holder", "after"))
+    })
+  }
+
   store.test("a unit above the row bound or the byte bound is refused before its block is sent; one at the bound commits") { db =>
-    val wire = new RecordingWire(HttpWire(db.endpoint, 5.seconds, ServerSuite.AnswerBytes))
+    val wire = new RecordingWire(db.wire())
     val rows = Engines.Units.copy(rows = 4)
     val bytes = Engines.Units.copy(bytes = Rows.RowOverheadBytes * 3 + 100)
     def fill(count: Int, body: String)(unit: WriteView): Unit = (1 to count).foreach(index => unit.put(row("item", index.toString, body)))
@@ -191,7 +223,7 @@ final class EngineSuite extends ServerSuite {
   }
 
   store.test("the engine's measure of a block is not below what the server counts for it") { db =>
-    val wire = new RecordingWire(HttpWire(db.endpoint, 5.seconds, ServerSuite.AnswerBytes))
+    val wire = new RecordingWire(db.wire())
     val summaries = new CopyOnWriteArrayList[Long]
     val summarising: Wire = request => {
       val answer = wire.send(request)
@@ -213,7 +245,7 @@ final class EngineSuite extends ServerSuite {
   }
 
   store.test("a unit that outlived its bound by the engine's clock is refused before its block is sent") { db =>
-    val wire = new RecordingWire(HttpWire(db.endpoint, 5.seconds, ServerSuite.AnswerBytes))
+    val wire = new RecordingWire(db.wire())
     val pace = new ManualPace
     run(Engines.over(db, Engines.Units, wire, pace).use { engine =>
       for {
@@ -229,7 +261,7 @@ final class EngineSuite extends ServerSuite {
     val short = Engines.Units.copy(duration = 2.seconds)
     def passed(db: TestDatabase, instant: Long): Unit = while (db.rows("SELECT toUnixTimestamp64Milli(now64(3)) AS now").head.whole("now") <= instant) Thread.sleep(20)
     // The engine's own clock stands still, so only the server can refuse.
-    run(Engines.over(db, short, HttpWire(db.endpoint, 5.seconds, ServerSuite.AnswerBytes), new ManualPace).use { engine =>
+    run(Engines.over(db, short, db.wire(), new ManualPace).use { engine =>
       for {
         early <- Engines.code(engine.write { unit => unit.put(row("item", "a", "early")); passed(db, unit.stamp + 200) })
         stale <- Engines.code(engine.write { unit => unit.put(row("item", "a", "stale")); passed(db, unit.stamp + 2000) })
