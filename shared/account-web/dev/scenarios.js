@@ -47,6 +47,8 @@ export const SCENARIOS = new Map([
   auth('totp', { fixture: f => { f.login = 'totp'; }, steps: d => signIn(d, 'alice'), ready: 'form[data-account-login-totp]' }),
   auth('totp-error', { fixture: f => { f.login = 'totp'; }, steps: async d => { await signIn(d, 'alice'); await d.fill('6-digit code', FAKE_WRONG_CODE); await d.click('Verify and sign in'); }, ready: 'form[data-account-login-totp] [aria-invalid="true"]' }),
   auth('rate-limited', { fixture: f => { f.login = 'rate-limited'; }, steps: d => signIn(d, 'alice'), ready: '[data-account-login-error]:not([hidden])' }),
+  // A held password lock: the password alone is refused, and the refusal offers the optional code field.
+  auth('locked', { fixture: f => { f.login = 'locked'; }, steps: d => signIn(d, 'alice'), ready: `${LOGIN} input[name="totp"]` }),
   auth('signup-off', { fixture: f => { f.policy.signup = false; }, ready: `${LOGIN} .auth-foot:not([hidden])` }),
   auth('legacy', { fixture: f => { f.policy = null; f.profile = null; } }),
   signup('default', { steps: d => signupValues(d, 'bob', 'hunter2hunter2', '731905'), ready: '[data-view="signup"] [data-account-qr] i' }),
