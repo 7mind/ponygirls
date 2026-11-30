@@ -277,7 +277,7 @@ abstract class ImperativeAccountContract extends munit.FunSuite {
     }
   }
 
-  test("7 a rejected password attempt is counted in the committed transaction, backs off and clears on success") {
+  test("7 a rejected password attempt is counted in the committed transaction, backs off and clears on success; during the lock a sign-in without a code is unauthorized and counts nothing") {
     withWorld { world =>
       world.member("alice", false)
       // Design D27: were the rejection thrown, the transaction and the count it made would be rolled back.
@@ -286,12 +286,14 @@ abstract class ImperativeAccountContract extends munit.FunSuite {
       assertEquals(first.toOption, Some(rejected(Unauthorized)))
       (2 to 9).foreach(_ => assertEquals(world.login("alice", wrongPassword, None), rejected(Unauthorized)))
       assertEquals(world.login("alice", wrongPassword, None), Rejected(Unauthorized, Some(FailurePath.Password)))
-      assertEquals(world.login("alice", password, None), rejected(RateLimited(Duration.ofMinutes(1))))
+      assertOutcome(world.login("alice", password, None), rejected(Unauthorized), "the right password during the lock")
+      assertOutcome(world.login("alice", wrongPassword, None), rejected(Unauthorized), "a wrong password during the lock")
+      assertEquals(counters(world.row("alice")), (10, 0, 0))
       assertEquals(completed(world(_.listUsers(world.root))).flatMap(_.imperative).map(_.locked), Vector(true))
       world.clock.advance(Duration.ofMinutes(1))
       assertEquals(world.login("alice", wrongPassword, None), Rejected(Unauthorized, Some(FailurePath.Password)))
       world.clock.advance(Duration.ofSeconds(119))
-      assertEquals(world.login("alice", password, None), rejected(RateLimited(Duration.ofSeconds(1))))
+      assertOutcome(world.login("alice", password, None), rejected(Unauthorized), "a second before the longer lock ends")
       assertEquals(counters(world.row("alice")), (11, 0, 0))
       world.clock.advance(Duration.ofSeconds(1))
       assert(world.live(completed(world.login("alice", password, None))))
@@ -325,13 +327,13 @@ abstract class ImperativeAccountContract extends munit.FunSuite {
     }
   }
 
-  test("9 the counters are independent: recovery failures never lock login, and TOTP counters lapse instead of clearing") {
+  test("9 the counters are independent: recovery failures never lock login, a locked recovery is unauthorized and spends nothing, and TOTP counters lapse instead of clearing") {
     withWorld { world =>
       world.member("bob", true)
       world.tick()
       (1 to 4).foreach(_ => assertEquals(world.recover("bob", world.code(otherSecretText), newPassword), rejected(Unauthorized)))
       assertEquals(world.recover("bob", world.code(otherSecretText), newPassword), Rejected(Unauthorized, Some(FailurePath.Recovery)))
-      assertEquals(world.recover("bob", world.code(secretText), newPassword), rejected(RateLimited(Duration.ofMinutes(15))))
+      assertOutcome(world.recover("bob", world.code(secretText), newPassword), rejected(Unauthorized), "the right code during the recovery lock")
       assertEquals(counters(world.row("bob")), (0, 0, 5))
       assert(world.live(completed(world.login("bob", password, Some(world.code(secretText))))))
       (1 to 4).foreach(_ => assertEquals(world.login("bob", password, Some(world.code(otherSecretText))), rejected(Unauthorized)))
@@ -612,6 +614,140 @@ abstract class ImperativeAccountContract extends munit.FunSuite {
       assertEquals(states, Vector(None, None, None, Some(TotpState.Unavailable), Some(TotpState.Ok)))
       world.tick()
       assert(world.live(completed(world.login("bob", newPassword, Some(world.code(otherSecretText))))))
+    }
+  }
+
+  /** An outcome as a failure text may show it: never a completed operation's value (a user with its hash, a session). */
+  private def shown(outcome: AccountOutcome[Any]): String = outcome match {
+    case Completed(_) => "Completed(<value>)"
+    case Rejected(reason, locked) => s"Rejected($reason, $locked)"
+  }
+  private def assertOutcome(obtained: AccountOutcome[Any], expected: AccountOutcome[Any], clue: String): Unit =
+    assert(obtained == expected, s"$clue: ${shown(obtained)}, expected ${shown(expected)}")
+  private def assertOutcomes(obtained: Vector[AccountOutcome[Any]], expected: Vector[AccountOutcome[Any]], clue: String): Unit =
+    assert(obtained == expected, obtained.map(shown).mkString(s"$clue: ", ", ", ""))
+  /** Ten wrong passwords: the password lock holds for a minute from now. */
+  private def lockPassword(world: World, name: String): Unit = {
+    (1 until LockSchedule.Password.threshold).foreach(_ => assertOutcome(world.login(name, wrongPassword, None), rejected(Unauthorized), name))
+    assertOutcome(world.login(name, wrongPassword, None), Rejected(Unauthorized, Some(FailurePath.Password)), name)
+  }
+  /** What a sign-in may write: the three counters and the last accepted step. */
+  private def written(row: StoredImperativeUser): (FailureCounter, FailureCounter, FailureCounter, Long) =
+    (row.passwordFailures, row.totpFailures, row.recoveryFailures, row.totpLastStep)
+
+  test("18 while the password lock holds, a wrong password with a valid code counts one code failure and leaves the code unspent; both wrong count nothing") {
+    withWorld { world =>
+      Vector("alice", "bob", "carol").foreach(name => world.member(name, true))
+      world.tick()
+      lockPassword(world, "alice")
+      val before = world.row("alice")
+      (1 to LockSchedule.Totp.threshold + 2).foreach { attempt =>
+        assertOutcome(world.login("alice", wrongPassword, Some(world.code(otherSecretText))), rejected(Unauthorized), attempt.toString)
+      }
+      assertEquals(written(world.row("alice")), written(before))
+      val code = world.code(secretText)
+      assertOutcome(world.login("alice", wrongPassword, Some(code)), rejected(Unauthorized), "a wrong password with a valid code")
+      assertEquals(written(world.row("alice")), written(before).copy(_2 = FailureCounter(1, Some(world.now))))
+      assert(world.live(completed(world.login("alice", password, Some(code)))))
+      assertEquals(written(world.row("alice")), (FailureCounter.Clear, FailureCounter(1, Some(world.now)), FailureCounter.Clear, world.step))
+
+      // Five such attempts during the lock lock the code counter exactly as five wrong codes after the right password do.
+      lockPassword(world, "carol")
+      val viaLock = Vector.fill(LockSchedule.Totp.threshold)(world.login("carol", wrongPassword, Some(world.code(secretText))))
+      val viaCode = Vector.fill(LockSchedule.Totp.threshold)(world.login("bob", password, Some(world.code(otherSecretText))))
+      assertOutcomes(viaLock, Vector.fill(LockSchedule.Totp.threshold - 1)(rejected(Unauthorized)) :+ Rejected(Unauthorized, Some(FailurePath.Totp)), "during the lock")
+      assertOutcomes(viaCode, viaLock, "unlocked, against the locked")
+      assertEquals(world.row("carol").totpFailures, world.row("bob").totpFailures)
+      assertEquals(world.row("carol").totpLastStep, world.row("bob").totpLastStep)
+    }
+  }
+
+  test("19 while the password lock holds, the right password with an accepted code signs in, clears the counter and spends the step, " +
+    "whatever totpRequired says; a pending account is pending-approval") {
+    withWorld { world =>
+      world.member("alice", true)
+      world.member("dave", false)
+      world.configure(_.copy(requireApproval = true))
+      assertOutcome(world.signup("erin", true), Completed(SignupResult.Pending), "the application")
+      world.tick()
+      Vector("alice", "dave", "erin").foreach(name => lockPassword(world, name))
+      val code = world.code(secretText)
+      val alice = completed(world.login("alice", password, Some(code)))
+      assert(world.live(alice))
+      assertEquals(written(world.row("alice")), (FailureCounter.Clear, FailureCounter.Clear, FailureCounter.Clear, world.step))
+      // The spent step is refused as a wrong code is, and counted as one.
+      assertOutcome(world.login("alice", password, Some(code)), rejected(Unauthorized), "the spent step again")
+      assertEquals(world.row("alice").totpFailures, FailureCounter(1, Some(world.now)))
+      assertOutcome(world.login("alice", password, Some(world.code(otherSecretText))), rejected(Unauthorized), "a wrong code")
+      assertEquals(world.row("alice").totpFailures, FailureCounter(2, Some(world.now)))
+      assert(world.live(completed(world.login("dave", password, Some(code)))))
+      assertEquals(written(world.row("dave")), (FailureCounter.Clear, FailureCounter.Clear, FailureCounter.Clear, world.step))
+      assertOutcome(world.login("erin", password, Some(code)), rejected(PendingApproval), "the pending account with both factors")
+      assertEquals(written(world.row("erin")), (FailureCounter.Clear, FailureCounter.Clear, FailureCounter.Clear, world.step))
+      assertEquals(world.sessionCount("erin"), 0)
+    }
+  }
+
+  test("20 while the password lock holds, five attempts with exactly one right factor lock the code counter; then the right password with a valid " +
+    "code is unauthorized and counts nothing until the code lock ends, and so it is for an account whose secret cannot be opened") {
+    withWorld { world =>
+      world.member("alice", true)
+      world.member("bob", true)
+      world.tick()
+      lockPassword(world, "alice")
+      val oneRight = Vector.tabulate(LockSchedule.Totp.threshold) { attempt =>
+        if (attempt % 2 == 0) world.login("alice", password, Some(world.code(otherSecretText)))
+        else world.login("alice", wrongPassword, Some(world.code(secretText)))
+      }
+      assertOutcomes(oneRight, Vector.fill(LockSchedule.Totp.threshold - 1)(rejected(Unauthorized)) :+ Rejected(Unauthorized, Some(FailurePath.Totp)), "one right factor")
+      val codeLocked = written(world.row("alice"))
+      assertEquals(codeLocked._2, FailureCounter(LockSchedule.Totp.threshold, Some(world.now)))
+      def refusedUncounted(what: String): Unit = {
+        val before = written(world.row("alice"))
+        assertOutcome(world.login("alice", password, Some(world.code(secretText))), rejected(Unauthorized), what)
+        assertOutcome(world.login("alice", wrongPassword, Some(world.code(secretText))), rejected(Unauthorized), what)
+        assertOutcome(world.login("alice", password, Some(world.code(otherSecretText))), rejected(Unauthorized), what)
+        assertEquals(written(world.row("alice")), before, what)
+      }
+      refusedUncounted("at once")
+      // The password lock is renewed at each of its ends (1, 2, 4 and 8 minutes) until the code lock's 15 minutes are over.
+      Vector(1L, 2L, 4L).foreach { minutes =>
+        world.clock.advance(Duration.ofMinutes(minutes))
+        assertOutcome(world.login("alice", wrongPassword, None), Rejected(Unauthorized, Some(FailurePath.Password)), s"after $minutes min")
+        refusedUncounted(s"after $minutes min")
+      }
+      world.clock.advance(Duration.ofMinutes(8).minusSeconds(1))
+      refusedUncounted("a second before both locks end")
+      world.clock.advance(Duration.ofSeconds(1))
+      assertOutcome(world.login("alice", wrongPassword, None), Rejected(Unauthorized, Some(FailurePath.Password)), "when both locks end")
+      assert(world.live(completed(world.login("alice", password, Some(world.code(secretText))))))
+      assertEquals(written(world.row("alice")), (FailureCounter.Clear, codeLocked._2, FailureCounter.Clear, world.step))
+
+      lockPassword(world, "bob")
+      val sealedBy = world.settings
+      world.configure(_.copy(vault = otherVault))
+      val before = written(world.row("bob"))
+      assertOutcome(world.login("bob", password, Some(world.code(secretText))), rejected(Unauthorized), "an unopenable secret, the right password")
+      assertOutcome(world.login("bob", wrongPassword, Some(world.code(secretText))), rejected(Unauthorized), "an unopenable secret, a wrong password")
+      assertEquals(written(world.row("bob")), before)
+      world.settings = sealedBy
+      assert(world.live(completed(world.login("bob", password, Some(world.code(secretText))))))
+    }
+  }
+
+  test("21 while the password lock holds, the right password with a code whose step is already spent, still inside the window, is unauthorized, " +
+    "opens no session and counts one code failure") {
+    withWorld { world =>
+      world.member("alice", true)
+      world.tick()
+      val code = world.code(secretText)
+      assert(world.live(completed(world.login("alice", password, Some(code)))))
+      assertEquals(world.row("alice").totpLastStep, world.step)
+      lockPassword(world, "alice")
+      val (before, sessions) = (written(world.row("alice")), world.sessionCount("alice"))
+      assertOutcome(world.login("alice", password, Some(code)), rejected(Unauthorized), "the spent code during the lock")
+      assertEquals(world.sessionCount("alice"), sessions)
+      assertEquals(written(world.row("alice")), before.copy(_2 = FailureCounter(1, Some(world.now))))
     }
   }
 }

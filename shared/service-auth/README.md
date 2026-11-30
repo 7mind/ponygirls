@@ -354,8 +354,8 @@ Unauthenticated (they ignore `X-Account-Actor`):
 | POST `/signup` | S | `{username,email,password,totpSecret,totpCode,requireTotp}` | approval: `202 {status:"pending"}`, cookie untouched; otherwise `{status:"active",user}` plus session cookie | 400 `invalid`/`weak-password`/`totp-mismatch`; 409 `username-unavailable`; 403 `forbidden` (user cap); 429; 503 |
 | POST `/enrollments/inspect` | M | `{code}` | `{username,kind:"invite"\|"reset",expiresAt}` | 404 (unknown, expired, revoked, or an invitation while E is off); 429 |
 | POST `/enrollments/redeem` | M | `{code,password,totpSecret,totpCode,requireTotp}`, plus `email` exactly for an invitation | `{user}` plus session cookie | 404; 400 as signup; 409 `username-unavailable`; 429; 503 |
-| POST `/recover` | M | `{username,totp,password}` | `{user}` plus session cookie; other sessions deleted, tokens kept | 401 `unauthorized` (unknown, pending, disabled, declarative or wrong code); 400 `weak-password`; 429; 503 |
-| POST `/login` | always | `{login,password}`; also `{login,password,totp}` when M | `{user}` plus session cookie | as before, plus 401 `totp-required`, 403 `pending-approval`, 429 |
+| POST `/recover` | M | `{username,totp,password}` | `{user}` plus session cookie; other sessions deleted, tokens kept | 401 `unauthorized` (unknown, pending, disabled, declarative, wrong code, or recovery locked); 400 `weak-password`; 429 (the client's window); 503 |
+| POST `/login` | always | `{login,password}`; also `{login,password,totp}` when M | `{user}` plus session cookie | as before, plus 401 `totp-required`, 403 `pending-approval`, 429 (the client's window; the code counter at the second step) |
 
 Authenticated (browser session; every POST needs exactly one `X-Account-Actor`
 naming the session owner: missing or malformed `400 invalid`, another owner
@@ -390,10 +390,89 @@ anything is read or logged. New error codes: `totp-required` (401),
 
 Enumeration posture: login answers an unknown, disabled or wrong-password
 account with the same `401` after one password verification; a pending
-applicant learns `pending-approval` only with the correct password. A locked
-account, pending ones included, answers `429` until its lock lapses, whereas an
-unknown name never does: a locked name exists. Recovery treats pending like
-unknown.
+applicant learns `pending-approval` only with the correct password. Recovery
+treats pending like unknown. Sign-up's `409 username-unavailable` still tells
+that a name is taken where sign-up is on, and an unlocked wrong password still
+costs a write of its counter that an unknown name does not.
+
+The lock's answer. While an account's password lock holds (10 failures, then a
+minute doubling to 15 minutes from the last failure) and while the store accepts
+the write, a sign-in for it has exactly two kinds of answer: what an unlocked
+sign-in gives after all its proofs (a session; `pending-approval` for a pending
+account), for the right password together with an accepted authenticator code;
+or the reply of an unknown name, equal in status, headers and body (`401
+unauthorized`, no `Retry-After`). The row is read under its owner's lock, as
+every sign-in's. A sign-in without a code makes one derivation (the dummy hash)
+and writes nothing, as for an unknown name; one with a code makes exactly one
+derivation and exactly one write of the account's row, whatever the factors, the
+code counter or the vault, the row written unchanged where nothing is recorded:
+
+| The request | Derivation | Written | Answer |
+|---|---|---|---|
+| no `totp` | dummy hash | nothing | unknown name's |
+| `totp`; the code counter locked, or the secret cannot be opened | dummy hash | the row, unchanged | unknown name's |
+| `totp`; right password, accepted code | the account's hash | the password counter cleared and the step | session, or `pending-approval`; `totpRequired` is not consulted |
+| `totp`; right password, wrong code | the account's hash | one failure on the sign-in code counter (`account.locked` when it starts that lock) | unknown name's |
+| `totp`; wrong password, valid code | the account's hash | the same one failure; the step is not spent | unknown name's |
+| `totp`; wrong password, wrong code | the account's hash | the row, unchanged | unknown name's |
+
+Why exactly one right factor counts: otherwise a holder of the authenticator
+alone could guess passwords during the lock at the client's window, uncounted
+(and a holder of the password guess codes); counted, neither single factor gets
+more than the code counter allows (5 failures, then 15 minutes doubling to 24
+hours), which is stricter than the password lock. Both wrong count nothing, so a
+stranger cannot lock the code counter and with it this way in. The code
+counter's lock and an unopenable secret are hidden during a password lock, since
+either would tell a guesser that the password was right. A code-carrying
+attempt costs one derivation and one write of the account's row whatever the
+factors; the failure that starts or renews the code lock also has its
+`account.locked` audit record written before the reply, as every lock's start
+does (`AccountReplies.write`), so a slow or failing audit sink shows on that one
+reply, which during a password lock only an attempt with exactly one right factor
+can cause.
+
+A failing write: a count is never dropped to keep an answer equal. When the
+row's write fails, the attempt answers the service's ordinary `unavailable`
+(`503` with `Retry-After`), alike for every code-carrying attempt during the lock
+whatever its factors, and nothing of it remains (no count, no spent step, no
+cleared lock, no session). Under such a fault a locked account differs from an
+unknown name, whose attempt writes nothing, as an unlocked account's wrong
+password already does.
+
+Recorded property of the second factor during a lock: a caller who holds a valid
+code and not the password moves the sign-in code counter (five such attempts
+start the code lock), also on a pending account; and a person's own mistyped
+passwords with valid codes during a lock add to that counter, which a successful
+sign-in does not clear. The owner accepted this (Q249: a wrong password with a
+valid code counts on the code counter).
+
+Recovery while its own lock holds (5 wrong codes, then 15 minutes doubling to 24
+hours) answers as for an unknown name: the dummy code check, `401 unauthorized`,
+no `Retry-After`, nothing written. Anonymous recovery cannot end its own lock;
+what ends it is time, an administrator's reset (redeeming it clears the
+counters), or the signed-in replacement of the authenticator
+(`ImperativeAccounts.replaceTotp`, `POST /profile/totp`), which clears the code
+and recovery counters. Unlocked sign-in is unchanged: the tenth failure answers
+as the first, `totp-required`, a wrong code's `unauthorized`, and the code
+counter's `429 rate-limited` with `Retry-After` at the second step (the caller
+has proved the password there). A signed-in caller's password and code proofs
+keep `429 rate-limited` with `Retry-After` during their locks. Configured
+accounts have no lock and no second factor at sign-in. The `account.locked` event
+and the administrator's `locked` flag are unchanged.
+
+Limits of the lock's answer: password correctness changes neither the number of
+derivations nor the number of writes of a locked attempt; what remains is that
+an account's existence and its lock can show in the cost of a write when a code
+is sent (an unknown name writes nothing), as for an unlocked account, and that
+the reply which starts or renews the code lock waits for its audit record. A
+locked attempt that carries a code makes the server write a row, bounded by the
+per-client window and the credential gate; before this change an attempt during
+a lock wrote nothing. A person
+without the authenticator waits out the lock or asks an administrator for a
+reset, and so does every user of a client that cannot send a code: the Haystack
+and Chronicle command-line clients and Chronicle's legacy `POST /api/login`.
+During a password lock a locked code counter or an unopenable secret is answered
+as a wrong password.
 
 Limits, all in memory (`AttemptLimiter`, `CredentialGate`): 10 password sign-in
 attempts per minute per client, with the master switch on or off, of which an

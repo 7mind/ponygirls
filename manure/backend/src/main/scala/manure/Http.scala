@@ -10,7 +10,7 @@ import java.net.{URI, URLDecoder, URLEncoder}
 import java.nio.file.{Files, Path}
 import java.util.UUID
 import scala.concurrent.duration.*
-import ponygirls.auth.{AccountCredential,AccountEvent,AccountFailure,AccountJson,AccountReply,AccountRequest,ClientAddress,CookieEffect,ImperativeAccountApi,IndexingAccountEndpoint,LoginAttempt,PersistentCookie}
+import ponygirls.auth.{AccountCredential,AccountEvent,AccountFailure,AccountJson,AccountReply,AccountRequest,ClientAddress,ClientBucket,CookieEffect,ImperativeAccountApi,IndexingAccountEndpoint,LoginAttempt,PersistentCookie}
 import ponygirls.auth.http4s.AccountReplies
 
 final class Throttle(capacity: Int, clock: DomainClock):
@@ -750,7 +750,7 @@ final class Http(config: Config, artifacts: Artifacts, catalogue: Catalogue, aut
     case wire.ContentCommand.Unlock(password) =>
       IO {
         Require(originHeader(req).contains(ctx.contentOrigin), "forbidden")
-        Require(throttle.allow("unlock:" + id + ":" + peer(req),config.unlockRatePerMinute), "rate-limited")
+        Require(throttle.allow("unlock:" + id + ":" + ClientBucket.of(clientAddress(req)),config.unlockRatePerMinute), "rate-limited")
       } *> artifacts.unlock(id,password).map { (value,expiry) =>
         envelope(requestId,wire.Result.Ok()).putHeaders(raw("Set-Cookie",contentCookie(ctx,id,value,expiry,false)))
       }

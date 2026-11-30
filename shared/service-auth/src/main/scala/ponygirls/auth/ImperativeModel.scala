@@ -51,6 +51,8 @@ final case class LockSchedule(threshold: Int, base: Duration, cap: Duration, lap
 }
 object LockSchedule {
   private val MaximumDoublings = 30
+  /** The shared page repeats two of these durations in its sentences (`shared/account-web/account.js`): `Password`'s cap
+    * ("up to 15 minutes") and `Recovery`'s base ("15 minutes or longer"). Change them together. */
   val Password: LockSchedule = LockSchedule(10, Duration.ofMinutes(1), Duration.ofMinutes(15), None)
   /** Codes checked after a correct password or inside a session. Not cleared by a successful code. */
   val Totp: LockSchedule = LockSchedule(5, Duration.ofMinutes(15), Duration.ofHours(24), Some(Duration.ofDays(7)))

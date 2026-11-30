@@ -5,6 +5,9 @@ const HOUR_MS = 3_600_000;
 const DAY_MS = 24 * HOUR_MS;
 export const FAKE_PASSWORD = 'correct horse battery';
 export const FAKE_WRONG_CODE = '000000';
+// The locked account of login mode 'locked' and the one code it accepts.
+export const FAKE_LOCKED_LOGIN = 'alice';
+export const FAKE_LOCKED_CODE = '246810';
 export const FAKE_TAKEN_USERNAME = 'taken';
 export const FAKE_ENROLLMENT_CODE = 'Zk3vQ9hT2mXa7LrN5pWcB8sDyE1uG4jH6oKtVfIqRzM';
 export const FAKE_TOKEN_SECRET = 'chrpat-Zk3vQ9hT2mXa7LrN5pWcB8sDyE1uG4jH6oKt9f2c';
@@ -54,7 +57,9 @@ export function baseFixture(app) {
     ],
     indexing: null, // null models deployments with no indexing endpoints
     indexingReadError: false,
-    // Behaviour switches used by scenarios: login 'ok' | 'totp' | 'pending' | 'rejected' | 'rate-limited';
+    // Behaviour switches used by scenarios: login 'ok' | 'totp' | 'pending' | 'rejected' | 'rate-limited' | 'locked'
+    // (a held password lock of FAKE_LOCKED_LOGIN: answered as a wrong password unless the right password comes with
+    // FAKE_LOCKED_CODE; every recorded call keeps its body, so whether it carried `totp` is visible);
     // recover 'ok' | 'rejected' | 'weak' | 'rate-limited'; account 'ok' | 'loading' | 'error' | 'down' (network
     // failure of GET /); mint 'ok' | 'lost'; logout 'ok' | 'fail'.
     // hold: '<METHOD> <path>': matching requests wait in `pending` (oldest first) until release() / releaseAt(i);
@@ -99,6 +104,7 @@ export function createFakeAccountServer(fixture, onCall) {
   function handle(call) {
     const { method, path, body } = call;
     if (path === '/login' && method === 'POST') {
+      if (state.login === 'locked') return body.login === FAKE_LOCKED_LOGIN && body.password === FAKE_PASSWORD && body.totp === FAKE_LOCKED_CODE ? json(200, { user: state.user }, {}) : failure(401, 'unauthorized', {});
       if (state.login === 'rejected' || body.password !== FAKE_PASSWORD) return failure(401, 'unauthorized', {});
       if (state.login === 'pending') return failure(403, 'pending-approval', {});
       if (state.login === 'rate-limited') return rateLimited();
