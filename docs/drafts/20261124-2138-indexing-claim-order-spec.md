@@ -76,6 +76,11 @@ Nothing is implemented, measured or scheduled; building it needs a new owner dec
 - **Timestamps.** `ch_jobs`: only `lease_until`. Committed uploads record `ch_uploads.terminal_at` (025_uploads.sql:40-44,
   Uploads.scala:286); rebuilds `ch_reindex_requests.created_at` (012:7); direct ingest and retries none. Index:
   `ch_jobs_claim(state,lease_until)` (001.sql:15).
+- **Changed 30 Nov** (owner decision Q257, option A, and the owner's ruling Q258, which supersedes "the claim moves to the
+  **next owner**, not the next source" above): when the fenced UPDATE of an owner's candidate changes no row, because its
+  job lock is skipped or because another claim committed its claim of that job after the candidate statement's snapshot,
+  the claim asks for that owner's next source, the tried ones excluded, at most `ClaimOrder.maxProbes` (8) sources of one
+  owner per claim; then the next owner, as before. Diagnosis: `docs/drafts/20261130-1630-annotation-pool-p4-intermittent.md`.
 
 ## 3. Observed effects, 24 Nov [r]
 - Queue: 15:53Z 289 Queued (288 fresh) + 4 Running; 16:59Z, after the 891-job apply, 1,148 (all pavel); 20:57Z 1,074.
