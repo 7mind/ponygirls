@@ -400,8 +400,14 @@ abstract class AnnotationContinuationContract(adapter: StoreAdapter) extends mun
     assertEquals((armed.get,job(f,id).state),(false,"Complete"),failure.name)
     (WriteOutcome(outcome,row.copy(until=None),row.until.nonEmpty,state._1,state._2,state._3,next.seen.map(a => (a.position,a.fragments))),observed)
   }
-  test("SWITCH S7: a failed continueAnnotation is the failed write of an accepted answer (acceptAnnotation, continuations 0), per failure class: same job row, held/failed/raised, log lines (no window failed line) and next claim, which asks the whole window: the kept answer is lost with its write") { withStore { (config,f,archive) =>
-    val outcomes=writeFailures.map(failure => (failure,failedWrite(f,config,archive,failure,true)(_ => ())._1,failedWrite(f,config,archive,failure,false)(_ => ())._1))
+  test("SWITCH S7: a failed continueAnnotation is the failed write of an accepted answer (acceptAnnotation, continuations 0), per failure class: same job row, held/failed/raised, log lines (no window failed line), resume hint and next claim, which asks the whole window: the kept answer is lost with its write") { withStore { (config,f,archive) =>
+    // The resume hint a failed write leaves (where a stopped publication of the job would resume: none here) is read
+    // right after the failure, of both writes.
+    val outcomes=writeFailures.map { failure =>
+      val (kept,keptHint)=failedWrite(f,config,archive,failure,true)(f.resumeHint); val (accepted,acceptedHint)=failedWrite(f,config,archive,failure,false)(f.resumeHint)
+      assertEquals(keptHint,acceptedHint,failure.name)
+      (failure,kept,accepted)
+    }
     assertEquals(outcomes.collect { case (failure,kept,accepted) if kept!=accepted => s"${failure.name}: kept answer's write $kept, accepted answer's write $accepted" },Nil)
     outcomes.foreach { (failure,kept,_) =>
       assertEquals((kept.outcome,kept.ledger,kept.partials,kept.next),(failure.outcome,List("none"),0,List((0,64))),failure.name)
@@ -413,6 +419,78 @@ abstract class AnnotationContinuationContract(adapter: StoreAdapter) extends mun
       }
     }
   }}
+
+  /** An archive whose publications are roots, as under `indexing.incrementalPublication` off: its worker reads every
+    * window, the accepted ones by reuse. */
+  protected def rooted(archive: SessionArchive): SessionArchive = new ForwardingArchive(archive) { override def publicationParent(c: Claim): Option[PublicationParent] = None }
+  test("G2-T5: a continued window is reused by a root republication and by an append's incremental publication, which reads as a root publication of the same content; a retry drops a Failed job's partial") { withStore { (config,f,archive) =>
+    val first=source(texts(64)); val receipt=archive.ingest("a",first)
+    def answer(n: Int,window: Window,previous: Option[Carry]): IO[Decision] = IO(if(window.fragments.size==64 && window.fragments.head.messagePosition%64==0 && n%2==0) upTo(30,previous.nonEmpty) else whole(window,previous))
+    once(archive,config,new Provider(answer))
+    val read=readable(f,"a",receipt.sessionId); val view=archive.session("a",receipt.sessionId).view
+    // A new run of the same revision: the window's decision by reference to the job's earlier run, no call, a new generation.
+    f.retry(receipt.jobId)
+    val none=new Provider((_,_,_) => IO.raiseError(new AssertionError("a reused window called the model")))
+    once(rooted(archive),config,none)
+    assertEquals(none.seen,Nil)
+    assertEquals(f.references(receipt.jobId).filter(_._1._1==IndexingStage.Annotation),Map((IndexingStage.Annotation,0,0)->(receipt.jobId,0,0)))
+    assertEquals((readable(f,"a",receipt.sessionId),archive.session("a",receipt.sessionId).view==view),(read,false))
+    // An append: window 0 is reused, window 1 is kept at (30,0) and completed; it reads as a root publication of the same content.
+    val grown=texts(150)
+    val parents=new ConcurrentLinkedQueue[Option[PublicationParent]]()
+    val asking=new ForwardingArchive(archive) { override def publicationParent(c: Claim): Option[PublicationParent] = { val parent=super.publicationParent(c); parents.add(parent); parent } }
+    archive.ingest("a",append(first,grown,1))
+    val appended=new Provider(answer); once(asking,config,appended)
+    assert(parents.asScala.toList.flatten.nonEmpty,"the append published incrementally")
+    assertEquals(appended.seen.map(a => (a.position,a.fragments)),List((64,64),(94,34),(128,22)))
+    val reference=archive.ingest("b",source(grown))
+    once(rooted(archive),config,new Provider(answer))
+    assertEquals(readable(f,"a",receipt.sessionId),readable(f,"b",reference.sessionId))
+    // A Failed job holding a partial: a retry deletes it and the new epoch asks the whole window.
+    val failed=archive.ingest("c",source(texts(64)))
+    once(archive,config,new Provider((n,_,_) => IO.pure(if(n==0) upTo(10,false) else Decision(Vector(problem(Point(0,0),Point(0,1),true))))))
+    assertEquals((job(f,failed.jobId).state,f.partials(failed.jobId).size),("Failed",1))
+    f.retry(failed.jobId)
+    assertEquals(f.partials(failed.jobId),Nil)
+    val full=new Provider((_,window,previous) => IO.pure(whole(window,previous)))
+    once(archive,config,full)
+    assertEquals((full.seen.map(a => (a.position,a.fragments)),job(f,failed.jobId).state),(List((0,64)),"Complete"))
+  }}
+  test("G2-T11: a window's kept parts are never published or visible; a new revision supersedes the job and asks the window in full") { withStore { (config,f,archive) =>
+    val first=source(texts(64)); val receipt=archive.ingest("a",first)
+    once(archive,config,new Provider((_,window,previous) => IO.pure(whole(window,previous))))
+    def visible: (ContentView,Int,(List[PassageInfo],List[Chunk])) = { val view=archive.session("a",receipt.sessionId).view; (view,f.chunks("a",receipt.sessionId,view).total,readable(f,"a",receipt.sessionId)) }
+    val shown=visible
+    val second=archive.ingest("a",append(first,texts(128),1))
+    // Window 0 is the published revision's (reused, no call); window 1 is kept at (40,0), then the worker is lost while
+    // the rest is asked.
+    killedIn(f,archive,config,second.jobId,1)((_,_,_) => IO.pure(upTo(40,true)))
+    assertEquals(f.partials(second.jobId).map(p => (p.window,p.covered)),List((1,40)))
+    assertEquals(visible,shown)
+    once(archive,config,new Provider((_,window,previous) => IO.pure(whole(window,previous))))
+    assertEquals(archive.session("a",receipt.sessionId).indexedRevision,Some(2))
+    // A partial of revision 3's job, superseded by revision 4 before its next claim: the new job asks window 2 in full.
+    val third=archive.ingest("a",append(first,texts(192),2))
+    once(archive,config,new Provider((n,window,previous) => if(window.fragments.head.messagePosition==128 && n==0) IO.pure(upTo(40,true)) else if(n==1) interrupted else IO.pure(whole(window,previous))))
+    assertEquals(f.partials(third.jobId).map(_.window),List(2))
+    val fourth=archive.ingest("a",append(first,texts(193),3))
+    val log=new WorkerLog; val full=new Provider((_,window,previous) => IO.pure(whole(window,previous)))
+    once(archive,config,full,log)
+    assertEquals((job(f,third.jobId).error,job(f,fourth.jobId).state),(Some(Jobs.supersededRevision),"Complete"))
+    assertEquals((full.seen.map(a => (a.position,a.fragments)),logged(log,"annotation partial")),(List((128,64),(192,1)),Nil))
+  }}
+  test("SWITCH (iii) off then on: a window accepted with continuations off is reused with no call by a later run with them on; a new acceptance carries its marker") { withStore { (config,f,archive) =>
+    val earlier=archive.ingest("a",source(texts(64)))
+    once(archive,ModelFixtures.continuations(config,false),new Provider((n,window,previous) => IO.pure(if(n==0) upTo(10,false) else whole(window,previous))))
+    assertEquals(job(f,earlier.jobId).state,"Complete")
+    f.retry(earlier.jobId)
+    val none=new Provider((_,_,_) => IO.raiseError(new AssertionError("a call for a window accepted with continuations off")))
+    once(rooted(archive),config,none)
+    assertEquals(f.references(earlier.jobId).filter(_._1._1==IndexingStage.Annotation),Map((IndexingStage.Annotation,0,0)->(earlier.jobId,0,0)))
+    val later=archive.ingest("a",source(texts(64)))
+    once(archive,config,new Provider((n,window,previous) => IO.pure(if(n==0) upTo(10,false) else whole(window,previous))))
+    assertEquals((none.seen,job(f,earlier.jobId).state,ledger(f,later.jobId),job(f,later.jobId).state),(Nil,"Complete",List("continued","accepted(1)"),"Complete"))
+  }}
 }
 final class AnnotationContinuationDummyTest extends AnnotationContinuationContract(MemoryAdapter)
 /** The contract on PostgreSQL, and the cases of G2-T1 … G2-T18 (without T6, ProblemPassageHttpTest's, and T10, the real
@@ -420,13 +498,15 @@ final class AnnotationContinuationDummyTest extends AnnotationContinuationContra
   * change of it) that only PostgreSQL has, each for what it arranges or reads:
   *  - G2-T1 and the "on PostgreSQL" cases of G2-T2(c) and G2-T4: what a job stored and published, compared row by row by SQL;
   *  - G2-T3, T9, T12, T18 + T16, SWITCH off (changed input; warnings): stored rows rewritten by SQL into what no port writes;
-  *  - G2-T5, T11, T14, SWITCH (iii): accepted work reused across runs and revisions, incremental publication, jobs set by SQL;
+  *  - the "on PostgreSQL" cases of G2-T5, T11 and SWITCH (iii): beside the contract's cases, what a reused window and an
+  *    incremental publication leave in rows (the run a reference names, generations, members and search rows of a
+  *    lineage), a second archive with incremental publication off, and the counts script;
+  *  - G2-T14: a job set to its last attempt by SQL, and another job's id read by SQL between a provider's calls;
   *  - G2-T7, SWITCH (i), down-031: scripts run through `psql` (annotation-counts.sql, down-031) and the schema they leave;
   *  - G2-T8(a): an acceptance that fails inside its transaction, by a trigger;
   *  - G2-T13: a second Database with another model configuration, the owners' targets moved by SQL;
   *  - SWITCH off (boundary stop): no row or column of migration 031, and the search rows;
   *  - SWITCH (ii) at start: what a start (Database.initialize) ends and deletes, with holds set by SQL;
-  *  - "SWITCH S7 on PostgreSQL": `transient_range`, the publication's own column, which no port reads.
   * These cases read the job, its ledger, its partials and its markers through the store (`f`), as the contract's do; `db` is
   * the store's database, for their own SQL. */
 class AnnotationContinuationTest extends AnnotationContinuationContract(PostgresAdapter) {
@@ -552,7 +632,7 @@ class AnnotationContinuationTest extends AnnotationContinuationContract(Postgres
     assertEquals(published(db,receipt.sessionId,Some(receipt.jobId)),published(db,reference.sessionId,Some(reference.jobId)))
   }}
 
-  test("G2-T5: a continued window is reused by a forced root republication and by an append's incremental publication; RetryJob drops a Failed job's partial") { database { (config,f,db,archive) =>
+  test("G2-T5 on PostgreSQL: a continued window is reused by a forced root republication (incremental publication off) and by an append's incremental publication: the reference names the first run, the published rows stay, and the members and search rows of the append's generation are a root publication's; RetryJob drops a Failed job's partial") { database { (config,f,db,archive) =>
     val first=source(texts(64)); val receipt=archive.ingest("a",first)
     def answer(n: Int,window: Window,previous: Option[Carry]): IO[Decision] = IO(if(window.fragments.size==64 && window.fragments.head.messagePosition%64==0 && n%2==0) upTo(30,previous.nonEmpty) else whole(window,previous))
     once(archive,config,new Provider(answer))
@@ -721,7 +801,7 @@ class AnnotationContinuationTest extends AnnotationContinuationContract(Postgres
     }
   }}
 
-  test("G2-T11: a window's kept parts are never published or visible; a new revision supersedes the job and asks the window in full") { database { (config,f,db,archive) =>
+  test("G2-T11 on PostgreSQL: while a window's parts are kept no generation and no search row is added, and the search rows are the published chunks; a new revision supersedes the job and asks the window in full") { database { (config,f,db,archive) =>
     val first=source(texts(64)); val receipt=archive.ingest("a",first)
     once(archive,config,new Provider((_,window,previous) => IO.pure(whole(window,previous))))
     val previous=archive.session("a",receipt.sessionId).view
@@ -1050,7 +1130,7 @@ class AnnotationContinuationTest extends AnnotationContinuationContract(Postgres
       parked()
     }
   }}
-  test("SWITCH (iii) off then on: nothing to migrate; a window accepted with continuations off is reused with no call and counted unmarked, a new acceptance carries its marker") { database { (config,f,db,archive) =>
+  test("SWITCH (iii) off then on, on PostgreSQL: nothing to migrate; the counts script counts a window accepted with continuations off as unmarked and, reused with no call, as reused; a new acceptance carries its marker") { database { (config,f,db,archive) =>
     val earlier=archive.ingest("a",source(texts(64)))
     once(archive,ModelFixtures.continuations(config,false),new Provider((n,window,previous) => IO.pure(if(n==0) upTo(10,false) else whole(window,previous))))
     assertEquals(counts(config,List(earlier.jobId),false),List("jobs|1","windows.one_answer|0","windows.after_continuation|0","windows.accepted_unmarked|1","answers.continued|0","answers.abandoned|0",
@@ -1066,10 +1146,6 @@ class AnnotationContinuationTest extends AnnotationContinuationContract(Postgres
       "answers.rejected|0","authorizations.no_outcome|0","chains.open|0","chains.invalid_or_inactive|0","chains.ignored_switch_off|0","chains.stale|0","windows.reused|1","answers|2","r|0.0000"))
   }}
 
-  test("SWITCH S7 on PostgreSQL: a failed continueAnnotation and the failed write of an accepted answer leave the same search-row range of a stopped publication (transient_range), per failure class") { database { (config,f,db,archive) =>
-    def range(id: UUID): Option[String] = db.transaction(c => Sql.one(c,"SELECT coalesce(transient_range::text,'-') FROM ch_jobs WHERE id=?",id)(_.getString(1)))
-    writeFailures.foreach(failure => assertEquals(failedWrite(f,config,archive,failure,true)(range)._2,failedWrite(f,config,archive,failure,false)(range)._2,failure.name))
-  }}
 }
 /** U4c (claim-order DESIGN §9; spec §5.2/§5.3): AnnotationContinuationTest's cases under the waiting order (`indexing.claimOrder`
   * "waiting"): its claims and worker iterations those of a fresh lane (every job at most LargeJobs.windows windows). Each case

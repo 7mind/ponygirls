@@ -16,8 +16,11 @@ import scala.jdk.CollectionConverters.*
   * keeps of one, by means the in-memory archive does not model:
   *  - A1, A2, A6: the publication's statement timeout beside the requests', the statement PostgreSQL cancels at it, and
   *    the lease renewed while one runs (A2 also what Activity lists of the held job);
-  *  - A3, A3 parallel, 55P03 at the leftover barrier: staged publication, where the search-row range a publication
-  *    stopped in (`transient_range`) and the staged steps restart the count or add to it;
+  *  - A3, A3 parallel, 55P03 at the leftover barrier: the column of the search-row range a publication stopped in
+  *    (`transient_range`), a staged step and an off-grid range planted by SQL, parallel writers, and the leftover made
+  *    by a lock another session holds. What the range and the staged steps do to the count of consecutive failures
+  *    (written first and alone it is progress; stopped in again it adds; kept by an attempt that stops nowhere) is
+  *    PublicationContract's, on both stores, by faults the store raises itself;
   *  - 55P03 on the staging lock and on a live writer's lock: the job's staging lock, lock timeouts, and an earlier
   *    attempt's staging transaction still in PostgreSQL;
   *  - connection-unavailable, T2, T3, T4a, T4c, control connection: the connection pool and its admissions, logins that

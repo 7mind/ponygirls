@@ -9,11 +9,191 @@ import java.util.concurrent.atomic.AtomicInteger
 import scala.concurrent.duration.*
 import ProblemPassages.{Decision,Part,Point}
 
-/** Window reuse for append-only growth, I2 (ingest-limits spec §5.4, migration 027): a run's window whose input (source
-  * and carry) an earlier run of the source accepted takes that output by a reference to the exact checkpoint, the
-  * publication and a resumed run replay the reference, purge removes everything; the down-script of 027. */
-final class WindowReuseTest extends munit.FunSuite {
+/** Sources and scripted models of the window-reuse cases, for any store. */
+object WindowReuseFixtures {
+  def message(id: String,position: Int,text: String): Message = Message(id,None,"user",text,None,position)
+  /** Short distinct messages from position `from`: one fragment each, 64 to a window. */
+  def messages(from: Int,until: Int): List[Message] = (from until until).map(i => message(s"s$i",i,s"message $i about topic ${i%7}")).toList
+  def request(values: List[Message],source: Option[SourceIdentity]=None,revision: Int=0): IngestRequest = {
+    val raw=values.map(m => Json.obj("id"->Json.fromString(m.id),"text"->Json.fromString(m.text)).noSpaces+"\n").mkString
+    val base=Fixtures.snapshot()
+    base.copy(source=source.getOrElse(base.source),expectedRevision=revision,messages=values,files=List(RawFile("session.jsonl",Wire.hash(raw),raw)),digest=Wire.hash(raw))
+  }
+  /** A filler message ('x's, id `fill…`) placed after `before` that ends a window exactly: `following` no longer fits. */
+  def filler(id: String,before: List[Message],following: Message): Message =
+    (62*ProblemPassages.maximumFragmentBytes to 58*ProblemPassages.maximumFragmentBytes by -16).iterator.map(n => message(id,before.size,"x"*n)).find { candidate =>
+      val source=ProblemPassages.Source(before:+candidate:+following)
+      Iterator.iterate(source.next(ProblemPassages.SourceCursor.start))(_.flatMap(window => source.next(window.next))).takeWhile(_.nonEmpty).flatten
+        .exists(window => window.next.messagePosition==before.size+1 && window.next.utf16Offset==0)
+    }.getOrElse(throw new AssertionError("no filler length ends a window"))
+  /** A window that starts with a filler message is Context; any other is a new problem named by the label and its first
+    * message. Counts its calls. */
+  final class Annotator(@volatile var label: String) extends ScriptedAnnotator {
+    val calls=new AtomicInteger(0)
+    def annotate(owner: String,window: ProblemPassages.Window,previous: Option[ProblemPassages.Carry]): IO[Decision] = IO {
+      calls.incrementAndGet()
+      val first=window.fragments.head.messageId
+      Decision(Vector(if(first.startsWith("fill")) Part.context(Point(0,0),window.terminal) else Part(Point(0,0),window.terminal,false,s"$label $first",List(label))))
+    }
+  }
+  /** The same vector for the same text; counts its calls; `failing` fails the next call. */
+  final class Vectors extends Embedder {
+    val calls=new AtomicInteger(0)
+    @volatile var failing=false
+    def documents(owner: String,text: List[String]): IO[List[List[Double]]] = IO {
+      if(failing) { failing=false; throw DomainError("model-timeout","synthetic embedding deadline") }
+      calls.incrementAndGet()
+      text.map { value => val h=Wire.hash(value); List(1.0,Integer.parseInt(h.take(4),16)/65536.0,Integer.parseInt(h.slice(4,8),16)/65536.0) }
+    }
+    def query(owner: String,text: String): IO[List[Double]] = IO.raiseError(new AssertionError("worker queried embedding"))
+  }
+  /** Model calls made by `body`: (annotation, embedding). */
+  def calls(annotator: Annotator,vectors: Vectors)(body: => Unit): (Int,Int) = {
+    annotator.calls.set(0); vectors.calls.set(0); body; (annotator.calls.get,vectors.calls.get)
+  }
+}
+/** Window reuse for append-only growth, I2 (ingest-limits spec §5.4, migration 027), on both stores: what
+  * IndexCheckpoints.windowWork states. A run's window whose input (source and carry) an earlier run of the source
+  * accepted takes that output by a reference to the exact checkpoint instead of a model call; the publication and a
+  * resumed run read the reference. By what the models are asked, what a reader reads (PublicationFixtures.content) and
+  * the references of a job's run (ContractStore.references). Full publications: an incremental one reads no window before
+  * its parent's cut (PublicationContract has those). */
+abstract class WindowReuseContract(adapter: StoreAdapter) extends munit.FunSuite {
+  import WindowReuseFixtures.*
   override val munitTimeout=2.minutes
+  private def withStore(run: (ContractStore,SessionArchive,Config) => Unit): Unit = {
+    val base=Fixtures.config()
+    adapter.store(base.copy(indexing=base.indexing.copy(incrementalPublication=false)))(store => run(store,store.archive,store.config))
+  }
+  private def lane(archive: SessionArchive,config: Config,annotator: Annotator,vectors: Vectors): Worker = ModelFixtures.worker(archive,annotator,vectors,config,new WorkerLog().logger)
+  private def appended(store: ContractStore,id: UUID,values: List[Message],revision: Int): IngestReceipt =
+    store.archive.ingest("a",request(values,Some(store.headSnapshot("a",id).source),revision))
+  private def view(store: ContractStore,id: UUID): ContentView = store.archive.session("a",id).view
+  private def read(store: ContractStore,id: UUID): PublicationFixtures.Content = PublicationFixtures.content(store,"a",id,view(store,id))
+  /** The references of a run whose every window and part is another job's or run's: per stage and window its parts. */
+  private def taken(parts: Seq[(Int,Int,UUID)]): Map[(IndexingStage,Int,Int),(UUID,Int,Int)] =
+    parts.flatMap((window,embedded,job) => ((IndexingStage.Annotation,window,0) -> (job,window,0))+:(0 until embedded).map(part => (IndexingStage.Embedding,window,part) -> (job,window,part))).toMap
+
+  test("an append asks the models only for the windows from the previous revision's last one on and takes the earlier windows by reference to the first run's checkpoints at the same coordinates; it reads as a fresh run's publication; a retry of the Complete job republishes with every window by reference, no model call, as a new generation that reads the same") { withStore { (store,archive,config) =>
+    val (annotator,vectors)=(new Annotator("goal"),new Vectors)
+    val worker=lane(archive,config,annotator,vectors)
+    // Revision 1: windows of 64, 64, 64 and 10 messages (13 embedding parts of at most 16 pieces).
+    val first=archive.ingest("a",request(messages(0,202)))
+    assertEquals(calls(annotator,vectors)(assert(worker.once.unsafeRunSync())),(4,13))
+    // Revision 2 appends 70: windows 0-2 are revision 1's; window 3 (now 64 messages) and window 4 (16) are new.
+    val second=appended(store,first.sessionId,messages(0,272),1)
+    assertEquals(calls(annotator,vectors)(assert(worker.once.unsafeRunSync())),(2,5))
+    assertEquals(store.references(second.jobId),taken((0 until 3).map(window => (window,4,first.jobId))))
+    val reused=view(store,first.sessionId); val content=read(store,first.sessionId)
+    val fresh=archive.ingest("a",request(messages(0,272)))
+    assertEquals(calls(annotator,vectors)(assert(worker.once.unsafeRunSync())),(5,17))
+    assertEquals(content,read(store,fresh.sessionId))
+    // A new run of the same revision: every decision and part by reference, to the checkpoint that holds it (the first
+    // job's for windows 0-2, the job's own earlier run's for windows 3 and 4); a new generation.
+    store.retry(second.jobId)
+    assertEquals(calls(annotator,vectors)(assert(worker.once.unsafeRunSync())),(0,0))
+    assertEquals(store.job(second.jobId).state,JobState.Complete)
+    assertEquals(store.references(second.jobId),taken((0 until 3).map(window => (window,4,first.jobId))++List((3,4,second.jobId),(4,1,second.jobId))))
+    assert(view(store,first.sessionId)!=reused)
+    assertEquals(read(store,first.sessionId),content)
+  }}
+
+  test("a confirmed rebuild's run takes no other run's work: it asks the models for every window, also across its own resume; a retry of its Complete job asks for none") { withStore { (store,archive,config) =>
+    val (annotator,vectors)=(new Annotator("goal"),new Vectors)
+    val worker=lane(archive,config,annotator,vectors)
+    val receipt=archive.ingest("a",request(messages(0,202)))
+    assertEquals(calls(annotator,vectors)(assert(worker.once.unsafeRunSync())),(4,13))
+    assertEquals(store.rebuild("a").targetProfile,config.profile)
+    // The rebuild's run stops at its first embedding part and resumes from its own window 0.
+    vectors.failing=true
+    assertEquals(calls(annotator,vectors)(assert(worker.once.unsafeRunSync())),(1,0))
+    assertEquals(calls(annotator,vectors)(assert(worker.once.unsafeRunSync())),(3,13))
+    assertEquals((store.job(receipt.jobId).state,store.references(receipt.jobId)),(JobState.Complete,Map.empty))
+    store.retry(receipt.jobId)
+    assertEquals(calls(annotator,vectors)(assert(worker.once.unsafeRunSync())),(0,0))
+    assertEquals((store.job(receipt.jobId).state,store.references(receipt.jobId).size),(JobState.Complete,4+13))
+  }}
+
+  test("a replacement reuses each decision whose source and positions are unchanged, from the older run's checkpoint at another window, and none where positions moved") { withStore { (store,archive,config) =>
+    val (annotator,vectors)=(new Annotator("goal"),new Vectors)
+    val worker=lane(archive,config,annotator,vectors)
+    val tail=messages(2,101)
+    // Revision 1: two filler windows (Context), then windows from position 2 and 66.
+    val fill1=filler("fill1",List(filler("fill0",Nil,message("fill1",1,"x"))),tail.head)
+    val fill0=filler("fill0",Nil,fill1)
+    val first=archive.ingest("a",request(fill0::fill1::tail))
+    assertEquals(calls(annotator,vectors)(assert(worker.once.unsafeRunSync()))._1,4)
+    // Revision 2 replaces the fillers by one filler window of two messages: the windows from position 2 are revision 1's
+    // windows 2 and 3, now windows 1 and 2, with the same carry.
+    val short=message("fill-short",0,"short")
+    val replaced=appended(store,first.sessionId,short::filler("fill-long",List(short),tail.head)::tail,1)
+    assertEquals(calls(annotator,vectors)(assert(worker.once.unsafeRunSync())),(1,0))
+    val references=store.references(replaced.jobId)
+    assertEquals(references.filter(_._1._1==IndexingStage.Annotation),Map((IndexingStage.Annotation,1,0)->(first.jobId,2,0),(IndexingStage.Annotation,2,0)->(first.jobId,3,0)))
+    assert(references.exists(_._1._1==IndexingStage.Embedding) && references.filter(_._1._1==IndexingStage.Embedding).forall((key,source) => source._1==first.jobId && source._2==key._2+1),references)
+    val published=read(store,first.sessionId)
+    assertEquals((published.passages.map(_.summary),published.spans.map(_.head.messagePosition)),(List("goal s2","goal s66"),List(2,66)))
+    // Revision 3 inserts a message in front: every position moved, every window is annotated.
+    val moved=(message("fill-new",0,"new")::short::filler("fill-long",List(short),tail.head)::tail).zipWithIndex.map((m,i) => m.copy(recordIndex=i))
+    var third=Option.empty[IngestReceipt]
+    val (annotated,_)=calls(annotator,vectors) { third=Some(appended(store,first.sessionId,moved,2)); assert(worker.once.unsafeRunSync()) }
+    assertEquals((store.job(third.get.jobId).state,annotated,store.references(third.get.jobId).count(_._1._1==IndexingStage.Annotation)),(JobState.Complete,PublicationFixtures.windows(moved),0))
+  }}
+
+  for(published <- List(true,false))
+  test(s"two runs hold different outputs for one window input: ${if(published) "the published generation's is taken first, before a newer revision's" else "where neither run published, the newest revision's is taken"}") { withStore { (store,archive,config) =>
+    val (annotator,vectors)=(new Annotator("first"),new Vectors)
+    val worker=lane(archive,config,annotator,vectors)
+    // Revision 1 (windows of 64 and 6 messages): its run accepts window 0 as "first", and publishes or fails at its first
+    // embedding part.
+    val first=archive.ingest("a",request(messages(0,70)))
+    vectors.failing= !published
+    assert(worker.once.unsafeRunSync())
+    assertEquals(archive.session("a",first.sessionId).indexedRevision,if(published) Some(1) else None)
+    // Revision 2 is the head when the owner rebuilds: its job's run is the rebuild's, which takes no other run's work. It
+    // accepts window 0 as "second" and fails at its first embedding part: nothing of it is published.
+    val second=appended(store,first.sessionId,messages(0,80),1)
+    store.rebuild("a")
+    annotator.label="second"; vectors.failing=true
+    assertEquals(calls(annotator,vectors)(assert(worker.once.unsafeRunSync())),(1,0))
+    assertEquals(store.job(second.jobId).state,JobState.Queued)
+    // Revision 3's run finds both outputs for window 0's input and asks the model for window 1 alone.
+    val third=appended(store,first.sessionId,messages(0,90),2)
+    annotator.label="third"
+    assertEquals(calls(annotator,vectors)(assert(worker.once.unsafeRunSync()))._1,1)
+    assertEquals(store.job(third.jobId).state,JobState.Complete)
+    assertEquals(store.references(third.jobId).get((IndexingStage.Annotation,0,0)),Some((if(published) first.jobId else second.jobId,0,0)))
+    assertEquals(read(store,first.sessionId).passages.map(_.summary),List(if(published) "first s0" else "second s0","third s64"))
+  }}
+
+  test("the first write of a checkpoint decides whether it can be reused: one first stored without a content hash is never taken by another run, whatever a later write of the same coordinates names; one first stored with it is") { withStore { (store,archive,config) =>
+    val first=archive.ingest("a",request(messages(0,3)))
+    val claim=archive.claim(Set(config.profile),ClaimScope.Owner("a"),300).get
+    val value=Json.obj("accepted"->Json.fromString("work"))
+    def key(of: Claim,window: Int): CheckpointKey = IndexCheckpoints.key(of,IndexingStage.Annotation,window,0,"window-reuse-contract",Json.fromInt(window))
+    def content(window: Int): Option[String] = Some(IndexCheckpoints.hash(Json.arr(Json.fromString("one input"),Json.fromInt(window))))
+    // Window 0: stored without a content hash, then written again with one. Window 1: stored with one.
+    archive.checkpoint(claim,key(claim,0),value); archive.checkpoint(claim,key(claim,0).copy(contentHash=content(0)),value)
+    archive.checkpoint(claim,key(claim,1).copy(contentHash=content(1)),value)
+    // The next revision's job is another run of the source, claimed once the first job's lease has ended.
+    store.advance(301.seconds)
+    val second=appended(store,first.sessionId,messages(0,4),1)
+    val next=archive.claim(Set(config.profile),ClaimScope.Owner("a"),300).get
+    assertEquals(next.jobId,second.jobId)
+    assertEquals(archive.windowWork(next,key(next,0).copy(contentHash=content(0))),None)
+    assertEquals(archive.windowWork(next,key(next,1).copy(contentHash=content(1))),Some(WindowWork.Reused(value)))
+    assertEquals(store.references(next.jobId),Map((IndexingStage.Annotation,1,0)->(first.jobId,1,0)))
+  }}
+}
+final class WindowReuseDummyTest extends WindowReuseContract(MemoryAdapter)
+/** The contract on PostgreSQL, and the cases only PostgreSQL has. The first three state what the contract's three state
+  * and are kept whole for what they read by SQL beside it: the rows of the generations (vectors, documents, Context
+  * spans, tags), the runs the references name, a job's stored window count and the rows a purge removes; the second
+  * also applies the rebuild as the dashboard does (Auth.mutate), which no port of a contract store does. The fourth and
+  * fifth arrange two competing outputs for one input by SQL (content hashes hidden and restored, the published pointer
+  * moved back), which no port does; the sixth runs the down-script of 027 through psql. */
+final class WindowReuseTest extends WindowReuseContract(PostgresAdapter) {
+  import WindowReuseFixtures.*
   private def database(f: (Config,Database,PostgresArchive) => Unit): Unit = {
     if(!sys.env.contains("CHRONICLE_TEST_JDBC")) { Check(!sys.env.contains("CHRONICLE_REQUIRE_POSTGRES"),"test","PostgreSQL required"); assume(false,"PostgreSQL explicitly skipped: use scripts/test-postgres.sh") }
     // Window reuse of full publications (an incremental one reads no window before its parent's cut).
@@ -25,49 +205,9 @@ final class WindowReuseTest extends munit.FunSuite {
     }
     try f(config,db,new PostgresArchive(db,config)) finally db.close()
   }
-  private def message(id: String,position: Int,text: String): Message = Message(id,None,"user",text,None,position)
-  /** Short distinct messages from position `from`: one fragment each, 64 to a window. */
-  private def messages(from: Int,until: Int): List[Message] = (from until until).map(i => message(s"s$i",i,s"message $i about topic ${i%7}")).toList
-  private def request(values: List[Message],source: Option[SourceIdentity]=None,revision: Int=0): IngestRequest = {
-    val raw=values.map(m => Json.obj("id"->Json.fromString(m.id),"text"->Json.fromString(m.text)).noSpaces+"\n").mkString
-    val base=Fixtures.snapshot()
-    base.copy(source=source.getOrElse(base.source),expectedRevision=revision,messages=values,files=List(RawFile("session.jsonl",Wire.hash(raw),raw)),digest=Wire.hash(raw))
-  }
   private def next(archive: PostgresArchive,id: UUID,values: List[Message],revision: Int): IngestReceipt =
     archive.ingest("a",request(values,Some(archive.headSnapshot("a",id).source),revision))
-  /** A filler message ('x's, id `fill…`) placed after `before` that ends a window exactly: `following` no longer fits. */
-  private def filler(id: String,before: List[Message],following: Message): Message =
-    (62*ProblemPassages.maximumFragmentBytes to 58*ProblemPassages.maximumFragmentBytes by -16).iterator.map(n => message(id,before.size,"x"*n)).find { candidate =>
-      val source=ProblemPassages.Source(before:+candidate:+following)
-      Iterator.iterate(source.next(ProblemPassages.SourceCursor.start))(_.flatMap(window => source.next(window.next))).takeWhile(_.nonEmpty).flatten
-        .exists(window => window.next.messagePosition==before.size+1 && window.next.utf16Offset==0)
-    }.getOrElse(fail("no filler length ends a window"))
-  /** A window that starts with a filler message is Context; any other is a new problem named by the label and its first
-    * message. Counts its calls. */
-  private final class Annotator(@volatile var label: String) extends ScriptedAnnotator {
-    val calls=new AtomicInteger(0)
-    def annotate(owner: String,window: ProblemPassages.Window,previous: Option[ProblemPassages.Carry]): IO[Decision] = IO {
-      calls.incrementAndGet()
-      val first=window.fragments.head.messageId
-      Decision(Vector(if(first.startsWith("fill")) Part.context(Point(0,0),window.terminal) else Part(Point(0,0),window.terminal,false,s"$label $first",List(label))))
-    }
-  }
-  /** The same vector for the same text; counts its calls; `failing` fails the next call. */
-  private final class Vectors extends Embedder {
-    val calls=new AtomicInteger(0)
-    @volatile var failing=false
-    def documents(owner: String,text: List[String]): IO[List[List[Double]]] = IO {
-      if(failing) { failing=false; throw DomainError("model-timeout","synthetic embedding deadline") }
-      calls.incrementAndGet()
-      text.map { value => val h=Wire.hash(value); List(1.0,Integer.parseInt(h.take(4),16)/65536.0,Integer.parseInt(h.slice(4,8),16)/65536.0) }
-    }
-    def query(owner: String,text: String): IO[List[Double]] = IO.raiseError(new AssertionError("worker queried embedding"))
-  }
   private def worker(archive: SessionArchive,config: Config,annotator: Annotator,vectors: Vectors): Worker = ModelFixtures.worker(archive,annotator,vectors,config,logstage.IzLogger())
-  /** Model calls made by `body`: (annotation, embedding). */
-  private def calls(annotator: Annotator,vectors: Vectors)(body: => Unit): (Int,Int) = {
-    annotator.calls.set(0); vectors.calls.set(0); body; (annotator.calls.get,vectors.calls.get)
-  }
   /** A generation's rows without the ids its run names (chunks, passages) and its session. */
   private def content(db: Database,generation: UUID): Map[String,List[String]] = db.transaction { c => Map(
     "chunks"->"SELECT concat_ws('|',(value-'id'-'sessionId')::text,document::text,embedding::text,ordinal) FROM ch_chunks WHERE generation=? ORDER BY ordinal",
