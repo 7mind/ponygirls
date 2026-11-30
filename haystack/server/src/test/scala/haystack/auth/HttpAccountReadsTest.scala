@@ -4,7 +4,8 @@ import cats.effect.IO
 import haystack.application.ItemService
 import haystack.http.{Http,LiveHub}
 import haystack.retrieval.{HaystackRetrieval,ProjectionPolicy}
-import haystack.storage.{ContractSuite,Migrations,PostgresItemRepository,TestSupport}
+import haystack.storage.{ContractSuite,TestSupport}
+import haystack.storage.postgres.{Migrations,PostgresItemRepository,PostgresStorage}
 import java.lang.reflect.{InvocationHandler,InvocationTargetException,Method as JavaMethod,Proxy}
 import java.sql.{Connection,Driver,DriverManager,Statement}
 import java.time.{Clock,Instant,ZoneOffset}
@@ -71,10 +72,12 @@ class HttpAccountReadsTest extends ContractSuite {
     recording { recorder=>
       run(TestSupport.emptyDatabase.use { db=>ImperativeRuntime.resource(Clock.fixed(Now,ZoneOffset.UTC),PasswordHasher.Pbkdf2).use { runtime=>for{
         _<-Migrations.initialize(db,TestSupport.Activity)
-        accounts=new AccountService(db,()=>auth,runtime)
+        accounts=new AccountService(PostgresStorage.accounts(db),()=>auth,runtime)
         _<-accounts.install(auth)
         hub<-LiveHub.create
-        retrieval=new HaystackRetrieval(db,ProjectionPolicy("reads-test",true,Vector.empty,4096),new PostgresRetrieval("reads-test",None),None,4)
+        corpus=ProjectionPolicy("reads-test",true,Vector.empty,4096)
+        storage=new PostgresStorage(db,corpus,new PostgresRetrieval("reads-test",None),None)
+        retrieval=new HaystackRetrieval(corpus,None,storage.index,storage.background,None,4)
         http=new Http(()=>auth,new ItemService(new PostgresItemRepository(db),(_,_)=>IO.unit),hub,None,retrieval,accounts)
         ws<-WebSocketBuilder2[IO]
         signup=Request[IO](Method.POST,Uri.unsafeFromString("/api/account/v1/signup")).withEntity(

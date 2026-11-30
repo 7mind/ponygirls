@@ -3,6 +3,7 @@ package haystack.storage
 import cats.effect.{IO, Resource}
 import cats.effect.unsafe.implicits.global
 import haystack.domain.*
+import haystack.storage.postgres.{Migrations, PostgresItemRepository, Sql}
 import java.nio.file.Path
 import java.time.Instant
 import java.util.concurrent.atomic.AtomicLong

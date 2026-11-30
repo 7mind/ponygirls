@@ -39,7 +39,7 @@ object Wire {
       val revision=hit.version.takeWhile(_!='/').toInt
       val publishedPolicy=hit.version.dropWhile(_!='/').drop(1)
       if(!publishedPolicy.matches("[0-9a-f]{64}")) throw Fault("unavailable","invalid published projection identity")
-      if(mode!=RetrievalMode.Lexical && (!hit.profile.contains(retrieval.store.profile.get.id) || !hit.embeddingSpace.contains(retrieval.store.profile.get.space.id) || publishedPolicy!=retrieval.policy.id)) throw Fault("unavailable","incompatible published profile")
+      if(mode!=RetrievalMode.Lexical && (!hit.profile.contains(retrieval.profile.get.id) || !hit.embeddingSpace.contains(retrieval.profile.get.space.id) || publishedPolicy!=retrieval.policy.id)) throw Fault("unavailable","incompatible published profile")
       api.RetrievedSource(hit.id,revision,hit.chunk.provenance.pointer.getOrElse(""),hit.chunk.text,hit.score,hit.generation,hit.profile,hit.embeddingSpace,publishedPolicy,hit.chunk.provenance.field,hit.chunk.provenance.start,hit.chunk.provenance.end)
     }
     api.RetrieveResult(sources,apiMode(mode),page.countScope.toString,page.total,page.rankingLimit,page.pending)

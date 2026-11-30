@@ -3,6 +3,7 @@ package haystack.storage
 import cats.effect.{Deferred, IO}
 import cats.syntax.all.*
 import haystack.domain.*
+import haystack.storage.postgres.{Migrations, PostgresItemRepository, Sql}
 import ponygirls.runtime.{JdbcDatabase, JdbcFailure}
 import java.util.concurrent.{CountDownLatch, TimeUnit}
 import scala.concurrent.duration.*

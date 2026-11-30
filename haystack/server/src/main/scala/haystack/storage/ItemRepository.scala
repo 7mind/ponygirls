@@ -5,6 +5,29 @@ import haystack.domain.*
 import java.time.Instant
 
 final case class CommitSuccess(revision: Long, metadata: ItemMetadata, replayed: Boolean)
+/** The items of one Haystack store, whatever keeps it. An item is one key (project and item, each an exact text: the
+  * pair, never a joined string) with its revisions 1, 2, 3 and so on without a gap; the last one is current. Nothing is
+  * ever removed.
+  *
+  * '''Commit.''' `commit` is one atomic unit of work. A write is identified by the user and the token of its principal and
+  * by its request id (the user type is attribution only). The first commit under an identity is decided against the
+  * current revision and its outcome is recorded: the new revision, or a refusal that is final (`conflict` with the
+  * revision found, `not-found`, `invalid-document`). The new revision with the token that wrote it, the recorded outcome,
+  * everything `search`, `complete` and `observedValues` read of the item and, where the repository projects into a
+  * retrieval index, the item's projection with the job that embeds it take effect together or not at all: no reader
+  * and no query sees one of them without the others. Every later commit under the same identity with the same operation
+  * returns the recorded outcome, a success with `replayed` set, whatever was written since; with another operation it is
+  * `replay-conflict` and changes nothing. Commits that name the same identity or the same item are decided one after
+  * another: of several that expect the same revision exactly one writes. A result or a `Fault` of these codes is
+  * durable when the effect ends; any other failure leaves the outcome unknown (the whole commit, or nothing), never
+  * permission to retry under a new identity.
+  *
+  * '''Reads.''' Each read answers from one state between two commits. `history` is newest first. `search` is the exact
+  * Boolean browse of `haystack.query` over all current items: the whole matching relation is ordered before a page is
+  * cut, by the sort field and then by key, texts compared by their UTF-8 bytes; a cursor continues after the last
+  * summary of a page under the same query and sort. Where the repository is bound to the accounts' indexing preferences,
+  * a free-text atom (words or a phrase) is false for an item while its creator or the author of its current revision
+  * does not allow indexing; no other predicate and no other operation depends on a preference. */
 trait ItemRepository {
   def current(key: ItemKey): IO[Option[StoredItem]]
   def revision(key: ItemKey, revision: Long): IO[Option[StoredItem]]

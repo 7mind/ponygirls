@@ -6,11 +6,10 @@ import distage.*
 import ponygirls.runtime.{DatabaseWait,JdbcDatabase,JdbcPoolSizing,CatsIOInjector,StartFailure}
 import ponygirls.runtime.StartFailure.{stage,staged,unstage}
 import ponygirls.retrieval.{EmbeddingClient,EmbeddingTelemetry,RetrievalProfile}
-import ponygirls.retrieval.CandidatePolicy
-import ponygirls.retrieval.postgres.{PostgresRetrieval,SemanticScan}
 import haystack.auth.{Auth,AccountService,ImperativeRuntime}
-import ponygirls.auth.{AccountFailure,IndexingService,PasswordHasher}
-import haystack.storage.{MigrationRefused,Migrations,PostgresItemRepository,ItemRepository}
+import ponygirls.auth.{AccountFailure,PasswordHasher}
+import haystack.storage.{HaystackStorage,ItemRepository}
+import haystack.storage.postgres.{MigrationRefused,PostgresStorage}
 import haystack.application.ItemService
 import haystack.http.{Http,LiveHub}
 import haystack.retrieval.HaystackRetrieval
@@ -30,8 +29,10 @@ object Main extends IOApp {
         if(command=="check-config")IO.unit
         else stage("database-wait",IO.interruptibleMany(DatabaseWait.await(config.database,config.databaseStartWait,line=>System.err.println("haystack "+line)))) *>
           JdbcDatabase.service(config.database,poolSizing(config,address.nonEmpty)).adaptError(staged("database")).use { database=>
-          stage("migrate",Migrations.initialize(database,config.auth.activityProjectId)) *>
-          address.fold(IO.unit)(serve(config,file,database,_))
+          // The one place that names the backend: everything after it knows the storage's ports only.
+          val storage=PostgresStorage(database,config.retrieval.policy,profile(config),config.indexingPolicy)
+          stage("migrate",storage.migrate(config.auth.activityProjectId)) *>
+          address.fold(IO.unit)(serve(config,file,storage,_))
         }
       }.as(ExitCode.Success)
     case _=>IO.println("usage: haystack-server serve CONFIG.json | migrate CONFIG.json | check-config CONFIG.json").as(ExitCode.Error)
@@ -58,8 +59,10 @@ object Main extends IOApp {
     if(serving)config.databasePool else JdbcPoolSizing.compatible(config.database.limits)
   private def listener(config:Config):(Host,Port)=
     (Host.fromString(config.listenHost).getOrElse(throw Fault("config","invalid listen host")),Port.fromInt(config.listenPort).getOrElse(throw Fault("config","invalid port")))
-  private def serve(config:Config,file:Path,database:JdbcDatabase,address:(Host,Port)):IO[Unit]=GracefulShutdown.resource.use(stop=>serveOwned(config,file,database,address).race(stop).void)
-  private def serveOwned(config:Config,file:Path,database:JdbcDatabase,address:(Host,Port)):IO[Unit]={
+  /** The embedding profile of the index: none without an embedding endpoint (a lexical-only server). */
+  private def profile(config:Config):Option[RetrievalProfile]=config.retrieval.embedding.map(e=>RetrievalProfile(e.space,config.retrieval.policy.id))
+  private def serve(config:Config,file:Path,storage:HaystackStorage,address:(Host,Port)):IO[Unit]=GracefulShutdown.resource.use(stop=>serveOwned(config,file,storage,address).race(stop).void)
+  private def serveOwned(config:Config,file:Path,storage:HaystackStorage,address:(Host,Port)):IO[Unit]={
     val client:Resource[IO,Option[EmbeddingClient]]=config.retrieval.embedding match{
       case None=>Resource.pure(None)
       case Some(endpoint)=>EmbeddingClient.resource(endpoint,config.retrieval.maxConcurrent,config.retrieval.maxQueued,EmbeddingTelemetry.noop).map(Some(_))
@@ -68,20 +71,17 @@ object Main extends IOApp {
       initial<-stage("config",IO.blocking(Auth.load(config.auth)))
       reference=new AtomicReference[Either[Throwable,Auth]](Right(initial))
       getAuth=()=>reference.get().fold(throw _,identity)
-      accounts=new AccountService(database,getAuth,imperative,config.indexingPolicy)
+      accounts=new AccountService(storage.accounts,getAuth,imperative,config.indexingPolicy)
       suspended<-stage("accounts",accounts.install(initial) *> accounts.suspended(initial))
       _<-IO.whenA(suspended>0)(IO.println(s"haystack: $suspended imperative accounts suspended (auth.accounts.enabled is off)"))
       hub<-LiveHub.create
-      retrievalStore=new PostgresRetrieval("haystack",config.retrieval.embedding.map(e=>RetrievalProfile(e.space,config.retrieval.policy.id)),IndexingService.Haystack,config.indexingPolicy,
-        SemanticScan.Adaptive(CandidatePolicy.exactScanChunks))
-      projection=new HaystackRetrieval(database,config.retrieval.policy,retrievalStore,embedding,config.retrieval.batchSize)
-      repository=new PostgresItemRepository(database,Some(projection),Some(config.indexingPolicy))
-      _<-stage("projection",repository.initializeProjection())
+      projection=new HaystackRetrieval(config.retrieval.policy,profile(config),storage.index,storage.background,embedding,config.retrieval.batchSize)
+      _<-stage("projection",storage.initializeProjection)
       // Every reload is fail-closed; invalid/unreadable replacement config
       // revokes access until repaired, rather than retaining stale authority.
       reload=(IO.sleep(config.authReloadMs.millis) *> accounts.reloaded(IO.blocking { val next=Config.load(file);if(next.auth.activityProjectId!=config.auth.activityProjectId)throw haystack.domain.Fault("config","activity namespace mismatch");Auth.load(next.auth) }).flatMap(value=>IO(reference.set(value)))).foreverM
       graph=new ModuleDef{
-        make[ItemRepository].fromValue(repository)
+        make[ItemRepository].fromValue(storage.items)
         make[LiveHub].fromValue(hub)
         make[ItemService].from((repo:ItemRepository,live:LiveHub)=>new ItemService(repo,(key,revision)=>live.changed(key,revision,accounts)))
         make[HaystackRetrieval].fromValue(projection)

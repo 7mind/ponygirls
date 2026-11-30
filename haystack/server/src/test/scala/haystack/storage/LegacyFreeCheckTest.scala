@@ -1,7 +1,8 @@
 package haystack.storage
 
 import cats.effect.{IO, Resource}
-import haystack.retrieval.{HaystackRetrieval, ProjectionPolicy}
+import haystack.retrieval.ProjectionPolicy
+import haystack.storage.postgres.{Migrations, PostgresItemRepository, PostgresProjection}
 import ponygirls.retrieval.{EmbeddingSpace, RetrievalProfile}
 import ponygirls.retrieval.postgres.PostgresRetrieval
 import ponygirls.runtime.{CredentialFile, JdbcDatabase}
@@ -36,9 +37,9 @@ class LegacyFreeCheckTest extends ContractSuite {
     try statements.foreach { sql => val statement = connection.createStatement(); try statement.execute(sql) finally statement.close() } finally connection.close()
   }
   private def opened(database: String): Resource[IO, JdbcDatabase] = JdbcDatabase.resource(databaseConfig.copy(jdbcUrl = url(database)))
-  private def projection(db: JdbcDatabase): HaystackRetrieval = {
+  private def projection: PostgresProjection = {
     val policy = ProjectionPolicy("synthetic-test-approved-fields", true, Vector("/public"), 4096)
-    new HaystackRetrieval(db, policy, new PostgresRetrieval("haystack", Some(RetrievalProfile(EmbeddingSpace("synthetic-fixture", "v1", 3, true, "", "", "cosine"), policy.id))), None, 16)
+    new PostgresProjection(policy, new PostgresRetrieval("haystack", Some(RetrievalProfile(EmbeddingSpace("synthetic-fixture", "v1", 3, true, "", "", "cosine"), policy.id))))
   }
   /** One fresh database of the current binary (Main's serving start-up: migrations, then the projection), copied for every case. */
   private val fresh = new Fixture[String]("fresh database of the current binary") {
@@ -47,7 +48,7 @@ class LegacyFreeCheckTest extends ContractSuite {
     override def beforeAll(): Unit = run {
       val created = "haystack_legacy_free_" + UUID.randomUUID().toString.replace("-", "")
       admin(maintenance, List(s"CREATE DATABASE $created")) *> IO { name = Some(created) } *> opened(created).use { db =>
-        Migrations.initialize(db, Activity) *> new PostgresItemRepository(db, Some(projection(db))).initializeProjection()
+        Migrations.initialize(db, Activity) *> new PostgresItemRepository(db, Some(projection)).initializeProjection()
       }
     }
     override def afterAll(): Unit = name.foreach(created => run(admin(maintenance, List(s"DROP DATABASE $created WITH (FORCE)"))))
@@ -87,7 +88,7 @@ class LegacyFreeCheckTest extends ContractSuite {
   }
   test("a write of the current binary (its replay row and retrieval projection) stays legacy-free") {
     val ran = run(copy(name => opened(name).use { db =>
-      new PostgresItemRepository(db, Some(projection(db))).commit(op(key = "p:current", document = doc("current")), Bot, Later).map(written => assertEquals(written.revision, 1L))
+      new PostgresItemRepository(db, Some(projection)).commit(op(key = "p:current", document = doc("current")), Bot, Later).map(written => assertEquals(written.revision, 1L))
     }, Nil))
     assertEquals((ran.exit, ran.last), (0, "LF.result|legacy-free"), ran.err)
     assertEquals(ran.counters, clean)

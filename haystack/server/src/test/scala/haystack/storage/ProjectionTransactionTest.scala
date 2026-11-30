@@ -4,6 +4,7 @@ import cats.effect.IO
 import cats.syntax.all.*
 import haystack.domain.*
 import haystack.retrieval.{HaystackRetrieval, ProjectionPolicy}
+import haystack.storage.postgres.{Migrations, PostgresItemRepository, PostgresStorage, Sql}
 import ponygirls.retrieval.{EmbeddingSpace, RetrievalMode, RetrievalProfile}
 import ponygirls.retrieval.postgres.PostgresRetrieval
 import ponygirls.runtime.{JdbcDatabase, JdbcFailure}
@@ -15,17 +16,14 @@ import TestSupport.*
   * Synthetic embedding identity only; no client/network/model is configured.
   */
 class ProjectionTransactionTest extends ContractSuite {
-  private def projection(db: JdbcDatabase): HaystackRetrieval = {
-    val policy = ProjectionPolicy("synthetic-test-approved-fields", true, Vector("/public"), 4096)
-    val space = EmbeddingSpace("synthetic-fixture", "v1", 3, true, "", "", "cosine")
-    new HaystackRetrieval(db, policy, new PostgresRetrieval("haystack", Some(RetrievalProfile(space, policy.id))), None, 16)
-  }
+  private val policy = ProjectionPolicy("synthetic-test-approved-fields", true, Vector("/public"), 4096)
+  private val profile = Some(RetrievalProfile(EmbeddingSpace("synthetic-fixture", "v1", 3, true, "", "", "cosine"), policy.id))
   private def withProjection(body: (JdbcDatabase, PostgresItemRepository, HaystackRetrieval) => IO[Unit]): Unit =
     run(emptyDatabase.use { db => for {
       _ <- Migrations.initialize(db, Activity)
-      retrieval = projection(db)
-      _ <- retrieval.initialize(Vector.empty)
-      _ <- body(db, new PostgresItemRepository(db, Some(retrieval)), retrieval)
+      storage = new PostgresStorage(db, policy, new PostgresRetrieval("haystack", profile), None)
+      _ <- storage.initializeProjection
+      _ <- body(db, storage.items, new HaystackRetrieval(policy, profile, storage.index, storage.background, None, 16))
     } yield () })
   private def snapshot(db: JdbcDatabase): IO[Map[String, Vector[String]]] = db.transaction { c =>
     Vector("items", "item_revisions", "item_links", "item_search", "write_requests", "pony_retrieval_sources", "pony_retrieval_head_chunks",

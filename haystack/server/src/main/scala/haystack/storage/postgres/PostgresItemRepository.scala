@@ -1,10 +1,12 @@
-package haystack.storage
+package haystack.storage.postgres
 
 import cats.effect.IO
 import cats.syntax.all.*
 import haystack.domain.*
-import haystack.retrieval.HaystackRetrieval
+import haystack.retrieval.{HaystackRetrieval, ProjectionPolicy}
+import haystack.storage.{CommitSuccess, ItemRepository, Mutation}
 import ponygirls.auth.IndexingPolicy
+import ponygirls.retrieval.postgres.PostgresRetrieval
 import ponygirls.runtime.JdbcDatabase
 import java.sql.{Connection, PreparedStatement, ResultSet, Timestamp}
 import java.time.Instant
@@ -38,7 +40,13 @@ private[storage] object Sql {
   }
 }
 
-final class PostgresItemRepository(database: JdbcDatabase, projection: Option[HaystackRetrieval] = None, indexingPolicy: Option[IndexingPolicy] = None) extends ItemRepository {
+/** How the repository projects: under `policy`, into `index`, on the connection of the transaction that writes the item. */
+final class PostgresProjection(val policy: ProjectionPolicy, val index: PostgresRetrieval)
+
+/** The items in PostgreSQL. A commit is one transaction: the item, its revision, its links, the derived search rows, the
+  * projection into the shared retrieval index (where `projection` is given) and the recorded outcome. `indexingPolicy`
+  * binds the free-text atoms of `search` to the accounts' indexing preferences in the same database. */
+final class PostgresItemRepository(database: JdbcDatabase, projection: Option[PostgresProjection] = None, indexingPolicy: Option[IndexingPolicy] = None) extends ItemRepository {
   import Sql.*
   private val columns = "project_id,item_id,revision,document_text,created_at,created_by,modified_at,modified_by"
   private def stored(r: ResultSet): StoredItem = {
@@ -90,19 +98,13 @@ final class PostgresItemRepository(database: JdbcDatabase, projection: Option[Ha
         lock(c,"haystack/item/",Vector(key.project,key.item))
         readCurrent(c,key).foreach { item=>
           writeSearchProjection(c,item)
-          shared.put(c,item)
-          // The publication can lag the head, including across projection policy changes.
-          // Use only its exact revision's author; missing history leaves the publication hidden.
-          shared.store.backfillPublishedOwners(c,key.qualified) { version=>
-            HaystackRetrieval.originatingRevision(version).flatMap { revision=>
-              rows(c,"SELECT modified_by FROM item_revisions WHERE project_id=? AND item_id=? AND revision=?",
-                Seq(key.project,key.item,revision))(_.getString(1)).headOption
-            }.fold(Set.empty[String])(author=>Set(item.metadata.createdBy,author))
-          }
+          HaystackRetrieval.reproject(shared.index.on(c),shared.policy,item,revision=>
+            rows(c,"SELECT modified_by FROM item_revisions WHERE project_id=? AND item_id=? AND revision=?",
+              Seq(key.project,key.item,revision))(_.getString(1)).headOption)
         }
       }} *> (if(keys.isEmpty)IO.unit else loop(keys.lastOption))
     }
-    database.transaction(c=>shared.store.initialize(c)) *> loop(None)
+    database.transaction(c=>shared.index.initialize(c)) *> loop(None)
   }
 
   def commit(op: AcceptedOperation, principal: Principal, now: Instant): IO[CommitSuccess] = database.transaction { c =>
@@ -139,7 +141,7 @@ final class PostgresItemRepository(database: JdbcDatabase, projection: Option[Ha
       update(c,"INSERT INTO item_links(source_project_id,source_item_id,position,link_type,target_project_id,target_item_id) VALUES(?,?,?,?,?,?)",k.project,k.item,position,kind,dest.project,dest.item)
     }
     writeSearchProjection(c,item)
-    projection.foreach(_.put(c,item))
+    projection.foreach(shared=>shared.index.put(c,shared.policy.project(item)))
   }
   private def writeSearchProjection(c:Connection,item:StoredItem):Unit={
     val k=item.key

@@ -1,0 +1,56 @@
+package haystack.storage.postgres
+
+import cats.effect.IO
+import haystack.retrieval.ProjectionPolicy
+import haystack.storage.HaystackStorage
+import ponygirls.auth.{AccountStorage, ConnectionTransactions, IdentityHistory, IndexingPolicy, IndexingService, SharedAccountStorage}
+import ponygirls.retrieval.{CandidatePolicy, RetrievalProfile, RetrievalStore}
+import ponygirls.retrieval.postgres.{PostgresRetrieval, RetrievalTransactions, SemanticScan}
+import ponygirls.runtime.JdbcDatabase
+import java.sql.Connection
+import scala.util.Using
+
+/** Retained identities (design §4.1.3 rule 3): fingerprint rows, live or tombstoned, and every author or
+  * replay identity stored in Haystack data, compared ASCII case-insensitively like the fingerprints. */
+private final class HaystackIdentityHistory(c:Connection,fingerprints:IdentityHistory) extends IdentityHistory {
+  private val Fold="translate(%s,'ABCDEFGHIJKLMNOPQRSTUVWXYZ','abcdefghijklmnopqrstuvwxyz')=?"
+  private val Columns=Vector("items"->"created_by","items"->"modified_by","item_revisions"->"modified_by","write_requests"->"principal_user")
+  private val Retained=Columns.map((table,column)=>s"EXISTS(SELECT 1 FROM $table WHERE ${Fold.format(column)})").mkString("SELECT ", " OR ", "")
+  def retained(username:String):Boolean=fingerprints.retained(username) || Using.resource(c.prepareStatement(Retained)) { statement=>
+    Columns.indices.foreach(index=>statement.setString(index+1,username))
+    Using.resource(statement.executeQuery())(result=>result.next() && result.getBoolean(1))
+  }
+}
+
+/** Haystack's storage in one PostgreSQL database: the composition point of the items, the shared account tables and
+  * the shared retrieval index. Everything is a transaction of `database`, and what must change together changes in one:
+  * an item commit writes its projection into `retrieval` on its own connection; an account transaction reads Haystack's
+  * retained identities and writes the indexing preferences on its own connection, and the SQL of the item search and of
+  * the index reads those preferences where it runs. Queries and account transactions run on the request admission of the
+  * pool, the worker's units of work on its background admission.
+  *
+  * `retrieval`: the index of the database that commits project into under `policy`. `indexing`: the policy that binds
+  * the free-text atoms of the item search to the accounts' preferences; none leaves them unbound. */
+final class PostgresStorage(database: JdbcDatabase, policy: ProjectionPolicy, retrieval: PostgresRetrieval, indexing: Option[IndexingPolicy]) extends HaystackStorage {
+  private def units(transactions: JdbcDatabase): RetrievalStore = retrieval.units(new RetrievalTransactions {
+    def transaction[A](run: Connection => A): IO[A] = transactions.transaction(run)
+  })
+  val items: PostgresItemRepository = new PostgresItemRepository(database, Some(new PostgresProjection(policy, retrieval)), indexing)
+  val accounts: AccountStorage = PostgresStorage.accounts(database)
+  val index: RetrievalStore = units(database)
+  val background: RetrievalStore = units(database.background)
+  /** The schema migrations of Haystack and of the shared account tables, in one transaction under the schema lock. */
+  def migrate(activityProjectId: String): IO[Unit] = Migrations.initialize(database, activityProjectId)
+  /** The migrations of the index, then every item in key order, each in a transaction of its own under the item's lock. */
+  def initializeProjection: IO[Unit] = items.initializeProjection()
+}
+object PostgresStorage {
+  /** The storage as a server opens it: the account-controlled index of Haystack's namespace in the shared retrieval
+    * tables, with the adaptive semantic scan, and the item search bound to the same preferences. */
+  def apply(database: JdbcDatabase, policy: ProjectionPolicy, profile: Option[RetrievalProfile], indexing: IndexingPolicy): PostgresStorage =
+    new PostgresStorage(database, policy, new PostgresRetrieval(HaystackStorage.IndexNamespace, profile, IndexingService.Haystack, indexing, SemanticScan.Adaptive(CandidatePolicy.exactScanChunks)), Some(indexing))
+  /** The shared account tables in Haystack's transactions, with Haystack's retained identities. Reuses the
+    * application's connection admission and transaction owner. */
+  def accounts(database: JdbcDatabase): AccountStorage =
+    new SharedAccountStorage(ConnectionTransactions.jdbc(database), (c, fingerprints) => new HaystackIdentityHistory(c, fingerprints))
+}

@@ -5,7 +5,8 @@ import haystack.{api}
 import haystack.application.ItemService
 import haystack.http.{Http,LiveHub,Wire}
 import haystack.retrieval.{HaystackRetrieval,ProjectionPolicy}
-import haystack.storage.{ContractSuite,Migrations,PostgresItemRepository,TestSupport}
+import haystack.storage.{ContractSuite,TestSupport}
+import haystack.storage.postgres.{Migrations,PostgresItemRepository,PostgresStorage}
 import cats.effect.Deferred
 import cats.syntax.all.*
 import fs2.Stream
@@ -27,8 +28,10 @@ class AccountHttpTest extends ContractSuite {
     run(TestSupport.emptyDatabase.use { db=>for{
       _<-Migrations.initialize(db,TestSupport.Activity)
       hub<-LiveHub.create
-      retrieval=new HaystackRetrieval(db,ProjectionPolicy("account-test",true,Vector.empty,4096),new PostgresRetrieval("account-test",None),None,4)
-      http=new Http(()=>auth,new ItemService(new PostgresItemRepository(db),(_,_)=>IO.unit),hub,None,retrieval,new AccountService(db,()=>auth,imperative))
+      corpus=ProjectionPolicy("account-test",true,Vector.empty,4096)
+      storage=new PostgresStorage(db,corpus,new PostgresRetrieval("account-test",None),None)
+      retrieval=new HaystackRetrieval(corpus,None,storage.index,storage.background,None,4)
+      http=new Http(()=>auth,new ItemService(new PostgresItemRepository(db),(_,_)=>IO.unit),hub,None,retrieval,new AccountService(PostgresStorage.accounts(db),()=>auth,imperative))
       ws<-WebSocketBuilder2[IO]
       request=Request[IO](Method.POST,Uri.unsafeFromString("/api/v1/login")).withEntity(Wire.encode(api.LoginRequest.codecJson,api.LoginRequest(AliceToken)).noSpaces).putHeaders(Header.Raw(CIString("Host"),"ts.test:8445"),Header.Raw(CIString("Origin"),Secure),Header.Raw(CIString("Content-Type"),"application/json"))
       response<-http.routes(ws).orNotFound(request)
@@ -41,11 +44,13 @@ class AccountHttpTest extends ContractSuite {
     val auth=Auth.load(cfg.copy(users=cfg.users :+ UserConfig("bob","human","Bob",Vector.empty,Some("bob"),cfg.users.head.passwordHashFile,true)))
     run(TestSupport.emptyDatabase.use { db=>for{
       _<-Migrations.initialize(db,TestSupport.Activity)
-      accounts=new AccountService(db,()=>auth,imperative)
+      accounts=new AccountService(PostgresStorage.accounts(db),()=>auth,imperative)
       _<-accounts.install(auth)
       signed<-signIn(accounts,"bob",AlicePassword,None)
       hub<-LiveHub.create
-      retrieval=new HaystackRetrieval(db,ProjectionPolicy("actor-test",true,Vector.empty,4096),new PostgresRetrieval("actor-test",None),None,4)
+      corpus=ProjectionPolicy("actor-test",true,Vector.empty,4096)
+      storage=new PostgresStorage(db,corpus,new PostgresRetrieval("actor-test",None),None)
+      retrieval=new HaystackRetrieval(corpus,None,storage.index,storage.background,None,4)
       http=new Http(()=>auth,new ItemService(new PostgresItemRepository(db),(_,_)=>IO.unit),hub,None,retrieval,accounts)
       ws<-WebSocketBuilder2[IO]
       request=Request[IO](Method.POST,Uri.unsafeFromString("/api/account/v1/tokens")).withEntity("{\"name\":\"wrong-owner\",\"scopes\":[\"api\"]}").putHeaders(Header.Raw(CIString("Host"),"ts.test:8445"),Header.Raw(CIString("Origin"),Secure),Header.Raw(CIString("Cookie"),"__Host-haystack="+signed.session.secret),Header.Raw(CIString("X-Account-Actor"),ponygirls.auth.AccountJson.actor("alice")),Header.Raw(CIString("Content-Type"),"application/json"))
@@ -135,10 +140,12 @@ class AccountHttpTest extends ContractSuite {
     ImperativeRuntime.resource(Clock.fixed(Now,ZoneOffset.UTC),FastHasher).use { runtime=>for{
       _<-Migrations.initialize(db,TestSupport.Activity)
       reference=new AtomicReference[Either[Throwable,Auth]](Right(initial))
-      accounts=new AccountService(db,()=>reference.get().fold(throw _,identity),runtime,indexingPolicy)
+      accounts=new AccountService(PostgresStorage.accounts(db),()=>reference.get().fold(throw _,identity),runtime,indexingPolicy)
       _<-accounts.install(initial)
       hub<-LiveHub.create
-      retrieval=new HaystackRetrieval(db,ProjectionPolicy("imperative-test",true,Vector.empty,4096),new PostgresRetrieval("imperative-test",None),None,4)
+      corpus=ProjectionPolicy("imperative-test",true,Vector.empty,4096)
+      storage=new PostgresStorage(db,corpus,new PostgresRetrieval("imperative-test",None),None)
+      retrieval=new HaystackRetrieval(corpus,None,storage.index,storage.background,None,4)
       http=new Http(()=>reference.get().fold(throw _,identity),new ItemService(new PostgresItemRepository(db),(_,_)=>IO.unit),hub,None,retrieval,accounts)
       ws<-WebSocketBuilder2[IO]
       _<-body(new Seam(db,http,accounts,reference,ws))

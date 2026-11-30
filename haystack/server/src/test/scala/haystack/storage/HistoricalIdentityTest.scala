@@ -4,6 +4,7 @@ import cats.effect.IO
 import cats.syntax.all.*
 import haystack.domain.*
 import haystack.auth.{Auth,AuthFixtures}
+import haystack.storage.postgres.{Migrations,PostgresItemRepository,Sql}
 import io.circe.Json
 import java.nio.charset.StandardCharsets.UTF_8
 

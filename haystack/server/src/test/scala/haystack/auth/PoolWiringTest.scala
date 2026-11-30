@@ -5,7 +5,8 @@ import cats.syntax.all.*
 import haystack.application.ItemService
 import haystack.http.{Http,LiveHub}
 import haystack.retrieval.{HaystackRetrieval,ProjectionPolicy}
-import haystack.storage.{ContractSuite,Migrations,PostgresItemRepository,TestSupport}
+import haystack.storage.{ContractSuite,TestSupport}
+import haystack.storage.postgres.{Migrations,PostgresItemRepository,PostgresStorage}
 import org.http4s.{Header,Method,Request,Status,Uri}
 import org.http4s.server.websocket.WebSocketBuilder2
 import org.typelevel.ci.CIString
@@ -39,12 +40,14 @@ class PoolWiringTest extends ContractSuite {
     run(JdbcDatabase.resource(TestSupport.databaseConfig.copy(limits=limits),sizing).use { db => for {
       _ <- Migrations.initialize(db,TestSupport.Activity) *> TestSupport.wipe(db)
       policy=ProjectionPolicy("pool-wiring-test",true,Vector.empty,4096)
-      retrieval=new HaystackRetrieval(db,policy,new PostgresRetrieval("haystack",Some(RetrievalProfile(EmbeddingSpace("synthetic-fixture","v1",3,false,"","","cosine"),policy.id))),Some(embedding),4)
-      repository=new PostgresItemRepository(db,Some(retrieval))
+      profile=Some(RetrievalProfile(EmbeddingSpace("synthetic-fixture","v1",3,false,"","","cosine"),policy.id))
+      storage=new PostgresStorage(db,policy,new PostgresRetrieval("haystack",profile),None)
+      retrieval=new HaystackRetrieval(policy,profile,storage.index,storage.background,Some(embedding),4)
+      repository=storage.items
       _ <- repository.initializeProjection()
       _ <- repository.commit(TestSupport.op("p:pool"),TestSupport.Bot,TestSupport.Now)
       hub <- LiveHub.create
-      http=new Http(()=>auth,new ItemService(repository,(_,_)=>IO.unit),hub,None,retrieval,new AccountService(db,()=>auth,imperative))
+      http=new Http(()=>auth,new ItemService(repository,(_,_)=>IO.unit),hub,None,retrieval,new AccountService(storage.accounts,()=>auth,imperative))
       ws <- WebSocketBuilder2[IO]
       get=Request[IO](Method.POST,Uri.unsafeFromString("/api/v1/get")).withEntity("""{"key":"p:pool","revision":null}""")
         .putHeaders(Header.Raw(CIString("Host"),"ts.test:8445"),Header.Raw(CIString("Authorization"),"Bearer "+AliceToken),Header.Raw(CIString("Content-Type"),"application/json"))

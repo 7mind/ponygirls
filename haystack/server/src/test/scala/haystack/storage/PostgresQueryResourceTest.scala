@@ -5,6 +5,7 @@ import cats.syntax.all.*
 import haystack.domain.*
 import haystack.query.*
 import haystack.retrieval.{HaystackRetrieval,ProjectionPolicy}
+import haystack.storage.postgres.{Migrations,PostgresItemRepository,PostgresSearch,PostgresStorage,Sql}
 import ponygirls.retrieval.postgres.PostgresRetrieval
 import TestSupport.*
 
@@ -54,14 +55,15 @@ class PostgresQueryResourceTest extends ContractSuite {
   test("streamed startup projection rebuild preserves acknowledged bytes/history and fresh current generation") { run(emptyDatabase.use { db=>for{
     _<-Migrations.initialize(db,Activity)
     policy=ProjectionPolicy("bounded-backfill-test",true,Vector("/public"),4096)
-    retrieval=new HaystackRetrieval(db,policy,new PostgresRetrieval("haystack",None),None,4)
+    storage=new PostgresStorage(db,policy,new PostgresRetrieval("haystack",None),None)
+    retrieval=new HaystackRetrieval(policy,None,storage.index,storage.background,None,4)
     legacy=new PostgresItemRepository(db)
     _<-legacy.commit(op("p:one",document=doc("old","{\"public\":\"old content\"}")),Alice,Now)
     _<-legacy.commit(op("p:one",1,doc("new","{\"public\":\"current content\"}")),Bot,Later)
     before<-legacy.current(ItemKey("p","one"))
     _<-db.transaction(c=>Sql.update(c,"DELETE FROM item_search"))
-    repo=new PostgresItemRepository(db,Some(retrieval))
-    _<-repo.initializeProjection()
+    repo=storage.items
+    _<-storage.initializeProjection
     after<-repo.current(ItemKey("p","one"));_=assertEquals(after.map(_.documentCanonical),before.map(_.documentCanonical));_=assertEquals(after.map(_.metadata),before.map(_.metadata));_=assertEquals(after.map(_.revision),before.map(_.revision));_=assertEquals(after.map(_.key),before.map(_.key))
     history<-repo.history(ItemKey("p","one"));_=assertEquals(history.size,2)
     page<-repo.search(SearchInput("current"));_=assertEquals(page.items.map(_.revision),Vector(2L))
