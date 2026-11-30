@@ -197,7 +197,7 @@ private[chronicle] object ClaimOrder {
     }.map { (id,fence,run,range) =>
       Check(id==found.job,"internal","claimed job is not the locked candidate")
       val (snap,binding,messages)=archive.claimedSnapshot(c,found.source,found.revision)
-      Claim(id,found.source,found.revision,fence,found.pair.profile,snap,found.pair.owner,found.pair.targetEpoch,run,binding,messages,new ClaimAttempt(range),epoch,Some(facts))
+      Claim(id,found.source,found.revision,fence,found.pair.profile,snap,found.pair.owner,found.pair.targetEpoch,run,binding,messages,new PostgresAttempt(range),epoch,Some(facts))
     }
   }
 }
