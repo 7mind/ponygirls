@@ -132,9 +132,9 @@ each way; an integer part of 39 digits is beyond year 10^30.
 
 ## 5. Evidence
 
-Inner-loop runners on commit `6e3e77f2` (the last commit that changes a source file; it differs from `ca9782b9`, on
-which the same five runs gave the same results, by two Scaladoc sentences), clean tree, one after another, 2026-11-30
-21:09 to 21:19 UTC. No verification of record ran (plan, Q255 and Q256): `scripts/verify` and the Nix checks are the
+Inner-loop runners on commit `32eb2d0a` (the last commit that changes a source file), clean tree, one after another,
+2026-11-30 21:57 to 22:07 UTC. The same five runs gave the same results on `ca9782b9` and on `6e3e77f2`, earlier
+states of the slice. No verification of record ran (plan, Q255 and Q256): `scripts/verify` and the Nix checks are the
 integrator's.
 
 | Command | Exit | Suites, cases | Before the slice |
@@ -145,8 +145,8 @@ integrator's.
 | `nix develop .#backend --command bash manure/scripts/test-backend.sh` | 0 | 34, 505 | not measured; no case of Manure was added or removed |
 | the Blabber runner under `with-service-postgres` | 0 | 20, 670 (PostgreSQL 8, 234; in memory or without a store 12, 436) | not measured; no file of Blabber changed |
 
-`blabber.http.EmberSuite` passed (6 cases) in both runs of the Blabber runner, one for each of the two commits; its
-known intermittent failure did not occur.
+`blabber.http.EmberSuite` passed (6 cases) in each of the three runs of the Blabber runner, one for each of the three
+commits; its known intermittent failure did not occur.
 
 The cases the slice added: 29 in the shared modules (`StorageFailureSuite` 2, `StartFailureSuite` 1,
 `RetrievalCoreTest` 3, `MemoryRetrievalTest` 1, `RetrievalContractTest` 3 on each store, `IndexingWorkerTest` 6 on each
@@ -166,7 +166,7 @@ with imperative accounts (sign-up, `identify` and `standing` of an imperative us
 | Trace | Lines | SHA-256 |
 |---|---|---|
 | before: the tree of `1735448b` | 778 | `94b5cb320175a5ce4ace6dc3f4371bd76f9af47f477425469b27258815da9f0a` |
-| after: `6e3e77f2` | 778 | `94b5cb320175a5ce4ace6dc3f4371bd76f9af47f477425469b27258815da9f0a` |
+| after: `32eb2d0a` | 778 | `94b5cb320175a5ce4ace6dc3f4371bd76f9af47f477425469b27258815da9f0a` |
 
 The two files are identical: the same statements in the same transactions, 80 of them, each committed, none with an
 isolation level or a read-only flag set. They are kept beside the worktree's sources, in its ignored `debug/trace/`
