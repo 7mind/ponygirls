@@ -1,0 +1,110 @@
+== 11 commit protocol under SIGKILL: 2 writers, 6 kills
+[observed] server: 26.10.18.3
+[ok] initial commit
+      expected: ('committed', 1)
+      observed: ('committed', 1)
+[ok] after the last restart, writers stopped: slots that hold more than one header
+      expected: 0
+      observed: 0
+[ok] after the last restart, writers stopped: the headers form one chain (each names the header before it)
+      expected: True
+      observed: True
+[ok] after the last restart, writers stopped: units reported committed that are missing
+      expected: 0
+      observed: 0
+[ok] after the last restart, writers stopped: units reported not committed (or conflict) that are present
+      expected: 0
+      observed: 0
+[ok] after the last restart, writers stopped: total of the balances at the head
+      expected: 10000
+      observed: 10000
+[ok] after the last restart, writers stopped: replaying the journal rows gives the balances
+      expected: True
+      observed: True
+[ok] after the last restart, writers stopped: journal rows = commits that are not void
+      expected: 823
+      observed: 823
+[ok] totals the reader saw at its snapshots, while writers ran and the server was killed
+      expected: {10000}
+      observed: {10000}
+[observed] snapshots the reader summed: 2009
+[observed] writer w0-32cb54c0: {'committed': 426, 'conflict': 397, 'not_committed': 6, 'unknown': 3, 'burnt': 0, 'void': 0, 'reregistered': 6}
+[observed] writer w1-733e17f6: {'committed': 398, 'conflict': 425, 'not_committed': 6, 'unknown': 3, 'burnt': 0, 'void': 0, 'reregistered': 6}
+[observed] commit (INSERT with fsync + read-back of the slot), ms p50 / p95 / p99: 14.2 / 17.8 / 25.5
+[observed] head of the log, headers, void headers: (824, 824, 0)
+[ok] a unit whose snapshot is older than the bound
+      expected: ('not-committed', 'not_stale')
+      observed: ('not-committed', 'not_stale')
+[ok] a unit that relies on a lease that has ended
+      expected: ('not-committed', 'lease')
+      observed: ('not-committed', 'lease')
+[ok] a unit of a writer that has not registered since the server started
+      expected: ('not-committed', 'server-restarted')
+      observed: ('not-committed', 'server-restarted')
+[ok] after the refused units: slots that hold more than one header
+      expected: 0
+      observed: 0
+[ok] after the refused units: the headers form one chain (each names the header before it)
+      expected: True
+      observed: True
+[ok] after the refused units: units reported committed that are missing
+      expected: 0
+      observed: 0
+[ok] after the refused units: units reported not committed (or conflict) that are present
+      expected: 0
+      observed: 0
+[ok] after the refused units: total of the balances at the head
+      expected: 10000
+      observed: 10000
+[ok] after the refused units: replaying the journal rows gives the balances
+      expected: True
+      observed: True
+[ok] after the refused units: journal rows = commits that are not void
+      expected: 823
+      observed: 823
+[ok] INSERT taken by the server, answer lost, repeated unchanged
+      expected: ('committed', 825)
+      observed: ('committed', 825)
+[ok]   its rows are there once (the repeat was dropped by the token)
+      expected: 2
+      observed: 2
+[ok] INSERT taken by the server, answer lost, the repeat refused because the lease ended meanwhile
+      expected: ('committed', 826)
+      observed: ('committed', 826)
+[ok] INSERT lost before the server, the repeat refused because the lease ended: the slot is closed by a void header
+      expected: ('not-committed', 'lease')
+      observed: ('not-committed', 'lease')
+[ok]   the slot holds the void header and nothing else
+      expected: [[1, 1]]
+      observed: [[1, 1]]
+[ok]   the next unit continues after the void slot
+      expected: ('committed', 828)
+      observed: ('committed', 828)
+[ok] a slot whose token is used up without a block: the unit takes the next slot
+      expected: ('committed', 830)
+      observed: ('committed', 830)
+[ok]   slots found used up
+      expected: 1
+      observed: 1
+[ok] after the forced branches: slots that hold more than one header
+      expected: 0
+      observed: 0
+[ok] after the forced branches: the headers form one chain (each names the header before it)
+      expected: True
+      observed: True
+[ok] after the forced branches: units reported committed that are missing
+      expected: 0
+      observed: 0
+[ok] after the forced branches: units reported not committed (or conflict) that are present
+      expected: 0
+      observed: 0
+[ok] after the forced branches: total of the balances at the head
+      expected: 10000
+      observed: 10000
+[ok] after the forced branches: replaying the journal rows gives the balances
+      expected: True
+      observed: True
+[ok] after the forced branches: journal rows = commits that are not void
+      expected: 827
+      observed: 827
+== all as expected

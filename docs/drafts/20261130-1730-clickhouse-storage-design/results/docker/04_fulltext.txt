@@ -1,0 +1,37 @@
+== 04 full-text index
+[observed] server: 26.10.18.3
+[observed] A: settings of the text index [name, value, tier]: [['enable_full_text_index', '1', 'Production'], ['allow_experimental_full_text_index', '1', 'Production'], ['query_plan_direct_read_from_text_index', '1', 'Production']]
+[ok] B/C: chunks with both words: through the index, with skip indexes off, by a scan with hasToken
+      expected: [81, 81, 81]
+      observed: [81, 81, 81]
+[observed] B: plan lines that name the text index: ['Parts: 1 | Granules: 49', "Prewhere filter column:  namespace = \\'ns\\' AND __text_index_body_text_hasAllTokens_5341ecb6d45815b846670b492ef65c3f", 'Granules: 49/49', 'Name: body_text', 'Description: text GRANULARITY 100000000', 'Granules: 49/49']
+[ok] D: 'run' finds the chunks that hold 'running' (PostgreSQL english stemming would)
+      expected: 0
+      observed: 0
+[ok] D: 'connections' finds 'Connections' (case folded by the preprocessor)
+      expected: 58
+      observed: 58
+[observed] D: stem('running','en'), stem('connections','en'), tokens('The Quick-Brown fox'): [['run', 'connect', ['The', 'Quick', 'Brown', 'fox']]]
+[observed] D: tier of the setting that gates stem(): [['allow_experimental_nlp_functions', '0', 'Experimental']]
+[ok] E: phrase 'quick brown fox'
+      expected: 1
+      observed: 1
+[ok] E: phrase in another order 'brown quick fox'
+      expected: 0
+      observed: 0
+[ok] E: OR and negation: alpha or beta, not quick
+      expected: 80
+      observed: 80
+[observed] F: functions whose name suggests a relevance score: []
+[observed] G: 'all words' count, ms best of 5: with the index / with skip indexes off: (4.9, 80.6)
+[ok] H: total of the authorised lexical page (the reader may see 41 of the 81 matching sources)
+      expected: 41
+      observed: 41
+[observed] H: first hits [total, source, chunk, score]: [[41, 's0000000', 'c0', 2], [41, 's0002500', 'c0', 2], [41, 's0003086', 'c1', 2]]
+[observed] H: ms best of 5: 77.6
+[observed] H: indexes the plan names: ['Name: body_text', 'PrimaryKey', 'Skip']
+[ok] H2: the same page with the scope restricted to the matched sources gives the same rows
+      expected: [[41, 's0000000', 'c0', 2], [41, 's0002500', 'c0', 2], [41, 's0003086', 'c1', 2], [41, 's0005000', 'c0', 2], [41, 's0007500', 'c0', 2]]
+      observed: [[41, 's0000000', 'c0', 2], [41, 's0002500', 'c0', 2], [41, 's0003086', 'c1', 2], [41, 's0005000', 'c0', 2], [41, 's0007500', 'c0', 2]]
+[observed] H2: ms best of 5: 69.7
+== all as expected

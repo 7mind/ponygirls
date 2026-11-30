@@ -1,0 +1,42 @@
+== 08 deduplication token as put-if-absent; server-side refusals of stale blocks
+[observed] server: 26.10.18.3
+[ok] A: slots with exactly one block of 3 rows, of 300 raced by 8 writers
+      expected: 300
+      observed: 300
+[ok] A: slots present
+      expected: 300
+      observed: 300
+[observed] A: winners per writer: [[0, 40], [1, 31], [2, 35], [3, 45], [4, 33], [5, 40], [6, 40], [7, 36]]
+[observed] A: X-ClickHouse-Summary of the winner and of a loser of slot 1: ('{"read_rows":"3","read_bytes":"78","written_rows":"3","written_bytes":"78","total_rows_to_read":"0","result_rows":"3","result_bytes":"78","elapsed_ns":"3330663","memory_usage":"4562426"}', '{"read_rows":"3","read_bytes":"78","written_rows":"3","written_bytes":"78","total_rows_to_read":"0","result_rows":"3","result_bytes":"78","elapsed_ns":"3660534","memory_usage":"4562930"}')
+[observed] A: server profile event DuplicatedInsertedBlocks: 4200
+[ok] B: active parts after OPTIMIZE FINAL
+      expected: 1
+      observed: 1
+[ok] B: _block_number of every row is the same before and after the merge
+      expected: True
+      observed: True
+[ok] B: block numbers grow with the slot (slot k was raced only after slot k-1 was acknowledged)
+      expected: True
+      observed: True
+[ok] C: a block stamped 10 s ago against a 5 s bound
+      expected: HTTP 500 code 469
+      observed: HTTP 500 code 469
+[ok] C: rows
+      expected: 1
+      observed: 1
+[ok] D: before the writer registered
+      expected: HTTP 500 code 469
+      observed: HTTP 500 code 469
+[ok] D: after it registered
+      expected: accepted
+      observed: accepted
+[ok] D: after SIGKILL and restart of the server (the registration is gone)
+      expected: HTTP 500 code 469
+      observed: HTTP 500 code 469
+[ok] D: after registering again
+      expected: accepted
+      observed: accepted
+[ok] D: rows
+      expected: [[2], [4]]
+      observed: [[2], [4]]
+== all as expected

@@ -1,0 +1,18 @@
+== 05 vector similarity index
+[observed] server: 26.10.4.207
+[observed] A: settings [name, value, tier]: [['enable_vector_similarity_index', '1', 'Obsolete'], ['hnsw_candidate_list_size_for_search', '256', 'Production'], ['max_limit_for_vector_search_queries', '1000', 'Production'], ['query_plan_try_use_vector_search', '1', 'Production'], ['vector_search_filter_strategy', 'auto', 'Production'], ['vector_search_with_rescoring', '0', 'Production']]
+[observed] load and index build, s: 4.3
+[observed] index on disk [name, type, compressed MiB]: [['nearest', "vector_similarity('hnsw', 'cosineDistance', 64)", 27]]
+[observed] B: LIMIT 10: mean / min recall of the index against the exact scan over 20 queries: 0.990 / 0.90
+[observed] B: LIMIT 10: ms median, exact scan / index: 34.6 / 6.8
+[observed] B: LIMIT 100: mean / min recall of the index against the exact scan over 20 queries: 0.992 / 0.97
+[observed] B: LIMIT 100: ms median, exact scan / index: 31.9 / 7.2
+[observed] B: plan lines that name the index: ['│                  Name: nearest', '│                  Description: vector_similarity GRANULARITY 100000000']
+[observed] C: LIMIT 1000: 1000 rows, index in the plan: True, 7 ms
+[observed] C: LIMIT 1001: 1001 rows, index in the plan: False, 39 ms
+[observed] C: LIMIT 4000: 4000 rows, index in the plan: False, 38 ms
+[observed] D: filter on 1 % of the rows, strategy auto: mean hits of the exact top 10, fewest rows returned: 0.00, 0
+[observed] D: filter on 1 % of the rows, strategy prefilter: mean hits of the exact top 10, fewest rows returned: 10.00, 10
+[observed] D: filter on 1 % of the rows, strategy postfilter: mean hits of the exact top 10, fewest rows returned: 0.00, 0
+[observed] E: nearest 100 sources through the index (4 chunks read per window slot) against the exact grouping: common sources, same order: (99, False)
+== all as expected
