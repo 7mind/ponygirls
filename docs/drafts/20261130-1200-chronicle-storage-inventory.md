@@ -84,8 +84,10 @@ makes `Auth`, `Uploads`, `RawStream`, `Application` and `EpochMaintenance` as co
 `serve`; `serve-standby` ("writable API, no background workers", `Main.scala:47`; the
 worker loop is replaced by `IO.never`, `Main.scala:71`); `migrate` (start-up
 initialisation alone, on a pool opened on use, `Database.scala:174`);
-`reseed-claim-order` ("server stopped"). Every `serve*` start and every `migrate` runs `Database.initialize` under one
-advisory lock (`Database.scala:88`). The maintenance loop is a dependency of
+`reseed-claim-order` ("server stopped"). Every `serve*` start and every `migrate` runs `Database.initialize`: two
+transactions that each take the start lock (`Database.scala:88, 138`;
+it is transaction-scoped, so it is released at each commit), with the projection backfill between them under a lock
+of its own (4.1). The maintenance loop is a dependency of
 `RuntimeServices` (`plugins/ChroniclePlugin.scala:68`), so it also
 runs in `serve-standby` (inferred from the wiring; not run).
 
@@ -135,7 +137,7 @@ with SQL and both files with transactions but no SQL are in these tables.
 | Claim authority (`head`, `sourceHead`, `lockJob`, `revisionMatches`, `checkpointAuthority`, `prefixAuthority`) | `Database.scala:579-612` | 4 | sources, jobs, revisions, owner_targets, users, indexing preferences | every fenced operation below |
 | `progress`, `defer`, `renew` | `Database.scala:713-731` | 3 | jobs | the `Worker` (renewal fiber: `Models.scala:590`) |
 | `fail`, `park`, `holdProvider`, `holdTransient` | `Database.scala:968-1061` | 11 | jobs, annotation_partials | the `Worker`'s failure paths (`Models.scala:626, 658`) |
-| Checkpoint and annotation operations of `PostgresArchive` (13 transactions) over `IndexCheckpoints`, `AnnotationAttempts`, `AnnotationPartials` | `Database.scala:613-705`; `IndexCheckpoints.scala`; `AnnotationAttempts.scala` | 0 + 10 + 22 | index_checkpoints, index_checkpoint_refs, annotation_attempts, annotation_partials, annotation_active_chains, jobs, generations, reindex_members, staged_generations | the `Worker`'s windows (`Models.scala:204, 212`) through `IndexCheckpoints` |
+| Checkpoint and annotation operations of `PostgresArchive` (12 transactions in the cited range; `authorizeModelDispatch` just above it is a 13th) over `IndexCheckpoints`, `AnnotationAttempts`, `AnnotationPartials` | `Database.scala:613-705`; `IndexCheckpoints.scala`; `AnnotationAttempts.scala` | 0 + 10 + 22 | index_checkpoints, index_checkpoint_refs, annotation_attempts, annotation_partials, annotation_active_chains, jobs, generations, reindex_members, staged_generations | the `Worker`'s windows (`Models.scala:204, 212`) through `IndexCheckpoints` |
 | `Jobs.retry`, `PostgresArchive.retry` | `Database.scala:288, 1103` | 4 | jobs, sources, annotation_partials | `Auth.mutation`, `RetryJob` (`Auth.scala:428`). `PostgresArchive.retry` has no caller in main code |
 | `RetryFailedJobs` (preview, apply) | `RetryFailedJobs.scala` | 8 | jobs, sources, users, a temporary table | `Auth.previewRetryFailed`, `Auth.mutation` (`Auth.scala:301, 422`) |
 | `ReindexCohort`, `OwnerReindex`, `PostgresOwnerReindex` | `ReindexCohort.scala`, `OwnerReindex.scala` | 18 + 1 | owner_targets, sources, jobs, reindex_requests, reindex_members, generations, generation_retirements, a temporary table | `Auth.previewOwnerReindex`, `Auth.mutation`, `Auth.reindexStatus` (`Auth.scala:309, 424, 340`); the switch (`Database.scala:949`). `PostgresOwnerReindex` has no caller in main code |
@@ -148,7 +150,7 @@ with SQL and both files with transactions but no SQL are in these tables.
 
 | Integration point | Where | SQL | Tables | Business logic that calls it |
 |---|---|---|---|---|
-| `PostgresArchive.publishProblems` (P0 `stage`, P1 `writePassages`, P2 `writePieces`, P3 `writeSearchRows`, `switch`), `publicationParent`, `retire` | `Database.scala:739-961` (17 transaction sites) | 16 | staged_generations, generations, chunks, search_chunks, sources, jobs, generation_retirements, generation_lineage, reindex_members, reindex_requests, revisions | the `Worker` (`Models.scala:562, 566`) |
+| `PostgresArchive.publishProblems` (P0 `stage`, P1 `writePassages`, P2 `writePieces`, P3 `writeSearchRows`, `switch`), `publicationParent`, `retire` | `Database.scala:739-961` (16 transaction sites: 6 direct, 10 through `staging`) | 16 | staged_generations, generations, chunks, search_chunks, sources, jobs, generation_retirements, generation_lineage, reindex_members, reindex_requests, revisions | the `Worker` (`Models.scala:562, 566`) |
 | `PassageStorage` (staging, lineage switch, batches, members, search rows, abandonment, retirement, passage reads) | `PassageStorage.scala` | 69 | generations, staged_generations, lineage_segments, generation_lineage, lineage_tags, lineage_tag_deltas, lineage_retirements, generation_tags, problem_passages, problem_spans, problem_pieces, context_spans, chunks, search_chunks, search_retirements, generation_retirements, index_profiles, epoch_messages | `PostgresArchive` (publication, `discardCheckpoints`, reads), `EpochMaintenance` (sweep and retirement) |
 | `GenerationRows` (which rows a generation holds) | `GenerationRows.scala` | 2, plus SQL fragments used by 5 files | generations, lineage_segments, generation_lineage, lineage_tags, generation_tags, revision_info, chunks | search, archive index, hints, passage reads |
 
@@ -193,8 +195,8 @@ with SQL and both files with transactions but no SQL are in these tables.
 
 | Integration point | Where | SQL | Tables | Business logic that calls it |
 |---|---|---|---|---|
-| `EpochMaintenance` (prune candidates, delete purged epochs, sweep uploads, retire old attempts, merge the trigram pending list, sweep staged generations, retire generations) | `EpochMaintenance.scala` (17 transaction sites) | 12 | epochs, epoch_fragments, epoch_*, sources, uploads, upload_parts, upload_parents, and 2.5's retirement tables | its own fiber, every 60 s (`EpochMaintenance.scala:93`); the loop, the scheduling and the SQL are one class |
-| `Database.initialize`: the migrations, start-up guards, user and session reconciliation, owner-target seeding, HNSW index creation | `Database.scala:85-143` and 29 files in `chronicle/migrations` | 16 + 1 | every table; `pg_constraint`, `pg_index` | `Main` at every start and `migrate` (`Main.scala:63`) |
+| `EpochMaintenance` (prune candidates, delete purged epochs, sweep uploads, retire old attempts, merge the trigram pending list, sweep staged generations, retire generations) | `EpochMaintenance.scala` (16 transaction sites) | 12 | epochs, epoch_fragments, epoch_*, sources, uploads, upload_parts, upload_parents, and 2.5's retirement tables | its own fiber, every 60 s (`EpochMaintenance.scala:93`); the loop, the scheduling and the SQL are one class |
+| `Database.initialize`: the migrations, start-up guards, user and session reconciliation, owner-target seeding, HNSW index creation, in two transactions with the projection backfill between them (4.1) | `Database.scala:85-143` and 29 files in `chronicle/migrations` | 16 + 1 | every table; `pg_constraint`, `pg_index` | `Main` at every start and `migrate` (`Main.scala:63`) |
 | `Database` object: account diagnostics | `Database.scala:157, 158` | 2 | ponygirls_imperative_users | `Main.reportAccounts` (`Main.scala:73`) |
 | `Application`: 5 transactions, no SQL of its own | `Application.scala:24, 34, 50, 53, 80` | 0 | security_epoch, sessions, users | it is the business logic: it opens transactions on `Database` to run other classes' SQL |
 | `Main`: 3 transactions, no SQL of its own | `Main.scala:29, 73, 76` | 0 | — | — |
@@ -264,7 +266,7 @@ attempt limits, annotation ledger) next to the SQL that states them for PostgreS
   Both runner scripts set the variable (`chronicle/scripts/test-postgres.sh:49`,
   `chronicle/scripts/test-fast.sh:15`); a plain `sbt testOnly` skips. R4 asks for a leg that
   fails. A few fixtures already fail (`test/ClaimOrderLaneTest.scala:140`).
-- `scripts/fast-suites.txt` (32 suites, run without PostgreSQL in the package gate) lists 7 of the 14 in-memory legs:
+- `chronicle/scripts/fast-suites.txt` (`chronicle/scripts/fast-suites.txt:7`; 32 suites, run without PostgreSQL in the package gate) lists 7 of the 14 in-memory legs:
   `CollectorProgressDummyTest`, `DummyContextWorkerRecoveryTest`, `DummyPassageWorkerTest`,
   `DummyRebuildRetirementTest`, `DummyRunAuthorizationTest`, `ExpressionHintsDummyTest`, `OwnerProfilesDummyTest`. The
   other 7 (`ActivityDummyTest`, `ArchiveDummyTest`, `DummyAnnotationAttemptsTest`, `DummyIndexCheckpointsTest`,
@@ -301,7 +303,9 @@ it. 4.11 and 4.12 are two dependencies the task's list did not name and the code
 | Owner profile switch | the target and epoch, the other profiles' jobs superseded, the receipt | `OwnerProfileSwitch.scala:50-62`; `Auth.scala:322-335` |
 | Retry of failed jobs | exactly the captured set requeued, or nothing | `RetryFailedJobs.scala:65-91` |
 | Imperative accounts | the shared account row, Chronicle's `ch_users` projection and the owner target in the core's transaction; a rejection commits too (failure counters) | `Auth.scala:90-93`; `Auth.scala:189` |
-| Start-up | every migration, the user upsert, session and token reconciliation and target seeding in one transaction; a failed start leaves none of it | `Database.scala:87-134`; `Database.scala:84` |
+| Start-up, phase 1 | one transaction under the start lock: every migration but 017 (001.sql's supersession of older unfinished jobs among them), the claim-order fill, the cleanup of superseded jobs' partials, the HNSW index, profile registration, the installation of declared users against imperative accounts, the user upsert, session deletion, token reconciliation, owner-target seeding. A failure inside it leaves none of it | `Database.scala:87-134` |
+| Start-up, phase 2 | the projection backfill, outside the start lock: one check transaction that can refuse the start (`migration-required`), then one committed transaction per batch of 4 legacy revisions, each under the lock `archive-projection-backfill` | `Database.scala:136`; `ArchiveProjection.scala:109, 112, 13` |
+| Start-up, phase 3 | a second transaction that takes the start lock again, repeats the candidate-index guard (which can refuse the start) and runs migration 017 with its index builds | `Database.scala:138-141` |
 
 Not atomic by design, and safe only because each step is idempotent and fenced: publication as a whole (P0, batches,
 search rows, switch are separate transactions; `Database.scala:757`), retirement
@@ -309,18 +313,29 @@ after the switch (`Database.scala:960`), every maintenance step
 (`EpochMaintenance.scala:16`), the indexed-read epoch check in a
 second transaction (`ReadSources.scala:5`).
 
+**Start-up is three phases, not one transaction.** The start lock is `pg_advisory_xact_lock`: it is held per
+transaction and released between the phases, so a start-up transaction of another process can run between them. A
+start that fails in phase 2 or 3 (the backfill's check, the repeated index guard, migration 017) leaves phase 1
+committed: the schema changes, the supersession of older unfinished jobs, the claim-order fill, the reconciled users,
+sessions, tokens and targets, and every backfill batch that committed before the failure. What the code relies on
+instead of one atomic start: each phase is atomic by itself, and every statement of a start is written to be run
+again (the migrations say so, `migrations/026_staged_generations.sql:10`; the README,
+`chronicle/README.md:198`), so the next start
+converges. Only the progress lines are held back until the whole start succeeded
+(`Database.scala:84`).
+
 ### 4.2 Mutual exclusion
 
 **Advisory locks** (transaction-scoped; `Sql.lock` hashes a text key):
 
 | Key | Serialises | Evidence |
 |---|---|---|
-| the constant `71393721` | start-up initialisation across processes; the reseed command | `Database.scala:88, 138`; `ClaimOrderSeed.scala:27` |
+| the constant `71393721` | each of the two start-up transactions against the same transaction of another process, not the start as a whole (4.1); the reseed command | `Database.scala:88, 138`; `ClaimOrderSeed.scala:27` |
 | `ingest:<owner>:<source key>` | all writers of one source: `/api/ingest`, every upload operation, the upload sweep and the deletion of a purged epoch (the last two by try-lock, skipping a busy source) | `Database.scala:361`; `Uploads.scala:52, 111`; `EpochMaintenance.scala:116` |
 | `uploads:<owner>` | the count of an owner's live attempts against opens and lease renewals; taken last | `Uploads.scala:153, 225` |
 | `mutation:<owner>` | every owner mutation over WebSocket and HTTP, token mint and revoke, profile switch; the shared account core takes the same key through `lockOwners` | `Auth.scala:275, 284, 326, 348`; `Auth.scala:62` |
 | `collector-progress:<owner>` | the 100-collector limit against concurrent first reports | `CollectorProgress.scala:11` |
-| `archive-projection-backfill` | the start-up backfill across processes | `ArchiveProjection.scala:113` |
+| `archive-projection-backfill` | each batch of the start-up backfill across processes | `ArchiveProjection.scala:113` |
 | `staging:<job id>`, shared by every staging transaction, exclusive by P0 | a new attempt's P0 waits for the staging statements of the job's earlier attempts that are still running in PostgreSQL | `Database.scala:230, 748, 802` |
 | the indexing-preference key of an owner (shared `IndexingPreferenceSql`), shared by Chronicle, exclusive by a preference change | a claim, an authority check, a retry or a rebuild against a change of the owner's indexing choice | `ChronicleIndexing.scala:24`; `service-auth/IndexingPreferences.scala:80` |
 
@@ -376,6 +391,7 @@ raw download permits, and `DummyArchive`'s `synchronized`.
 | A unique violation used as the check | duplicate message ids in an epoch; a user name that is taken | `Uploads.scala:205` with `migrations/024_epoch_layout.sql:19`; `Auth.scala:92` |
 | Collector progress | the newest sequence wins; a repeat acknowledges without writing | `CollectorProgress.scala:15` |
 | Registries | an index profile and an embedding space are registered once and are immutable: insert-if-absent, then compare | `IndexProfiles.scala:67, 69` |
+| Session creation | a session row is inserted only for an existing, enabled user: a conditional insert that must affect exactly one row | `Auth.scala:73` |
 | Singletons | one security-epoch row | `migrations/009_transient_security_epoch.sql:2` |
 
 ### 4.4 Foreign keys and cascades
@@ -388,7 +404,7 @@ in four ways.
 | Purge | four `DELETE`s (chunks, generations, jobs, revisions) remove the whole derived tree: search rows, pieces, passages and spans, context spans, tags, lineage rows, staged and retirement rows, checkpoints and their references, annotation attempts and partials, revision info, messages and fragments | `Auth.scala:434`; cascades at `migrations/002.sql:4`, `migrations/006_archive_projection.sql:14`, `migrations/010_index_checkpoints.sql:7`; the migrations say purge depends on it (`migrations/027_window_reuse.sql:8`, `migrations/028_generation_lineage.sql:35`) |
 | Group deletion | members and invitations go with the group | `Auth.scala:419`; `migrations/001.sql:6` |
 | Abandoned and retired generations | "chunks take their search rows and pieces with them, passages their spans" | `PassageStorage.scala:213`; `PassageStorage.scala:400` |
-| Referential refusal as the check | a session can only be created for an existing, enabled user; an epoch row's revision must exist; a checkpoint reference must name a stored checkpoint, checked at the end of the statement | `Auth.scala:73`; `migrations/027_window_reuse.sql:7` |
+| Referential integrity that only the schema states | a checkpoint reference must name a stored checkpoint (checked at the end of the statement, so that one delete can remove both); an epoch revision must name an existing epoch; every owner column names an existing user. No main file handles a foreign-key violation (SQLSTATE 23503 occurs in none), so these keys are declared invariants, not refusals the code branches on | `migrations/027_window_reuse.sql:7`; `migrations/024_epoch_layout.sql:43` |
 | Lock strength chosen around foreign-key locks | the head switch and the authority checks take `NO KEY UPDATE` on the source row so that they are "compatible with the key-share locks of an ingest's projection" | `Database.scala:507`, `Database.scala:584` |
 
 Two tables deliberately have no foreign key (`migrations/024_epoch_layout.sql:7`,
@@ -432,7 +448,7 @@ a token's `createdAt` (`Auth.scala:263`).
 |---|---|---|
 | Publication staging | statements that run up to the publication timeout (5 min by default, 1 h at most) on a connection of the background admission, behind the publication gate | `Database.scala:43`; `Core.scala:81` |
 | Ingest | one transaction projects a whole snapshot; the code avoids holding the source row lock during it | `Database.scala:377` |
-| Start-up | all migrations in one transaction under the service's 30 s statement and 35 s socket timeouts; an index build inside it only on a small table | `Database.scala:151` |
+| Start-up | two long transactions with a batched phase between them (4.1). The first runs every migration but 017 and the reconciliation, the last runs migration 017 and builds its indexes, both under the service's 30 s statement and 35 s socket timeouts: so a missing candidate index is built inside a start only on a table of at most 1 GiB; above that, or when the index is invalid, the start is refused with the operator's commands. The backfill commits every 4 revisions, so no transaction grows with the archive | `Database.scala:151, 77, 154` |
 | Failure records | one try by a deadline, whose outcome is unknown when the deadline cuts the commit | `Database.scala:35`; `service-runtime/JdbcTransient.scala:26` |
 | The switch | a savepoint: "its last statement can still find the lease ended", and then nothing of the switch stays | `Database.scala:935, 952` |
 | Claim probes (waiting order) | a savepoint per probe: a passed or changed candidate releases its source lock without ending the claim transaction | `ClaimOrder.scala:163, 164` |
@@ -461,7 +477,7 @@ a token's `createdAt` (`Auth.scala:263`).
 | What | How the code depends on it | Evidence |
 |---|---|---|
 | `serve` beside `serve-standby` | both serve the writable API on the same database; only `serve` runs the worker | `Main.scala:31, 71` |
-| `migrate` beside a serving process | a one-shot process on its own small pool "so a migration beside a serving process stays within the role's headroom"; the start lock serialises it with any start | `Database.scala:173` |
+| `migrate` beside a serving process | a one-shot process on its own small pool "so a migration beside a serving process stays within the role's headroom"; the start lock serialises each of its start-up transactions with those of any other start, not the start as a whole (4.1) | `Database.scala:173` |
 | A start beside a running worker | every start ends "superseded" the jobs of older revisions that are Queued or Running, "as their leases belong to the previous process" (README). The statement is in a migration file that runs at every start and has no lease predicate. So a `serve-standby` or a `migrate` started beside a `serve` ends such jobs of the running worker while their leases are valid (inferred from the statement; not run) | `migrations/001.sql:20`; `chronicle/README.md:180` |
 | Several worker lanes in one process, and several workers | claims never wait for each other (`SKIP LOCKED`, 4.2); every write of a claim is fenced (4.3); "Drain all old workers before deploying the reservation-aware worker" (README) | `ClaimOrder.scala:43`; `chronicle/README.md:192` |
 | Lease renewal while the pool is busy | a connection that nothing else may take, "so they never wait behind publication statements, failure records or any other transaction" | `Database.scala:44`, `Database.scala:181` |
@@ -505,7 +521,7 @@ that no Scala code restates.
 | **Head candidates**: when a source's revision changes, the fragments of the new head become literal-search candidates and the older ones stop being, skipping locked rows | `migrations/017_head_literal_candidates.sql:1-30` | archive search over legacy revisions (`ArchiveIndex.scala:198`); the head switch only updates `ch_sources.revision` |
 | **Immutable revisions and epochs**: an update that changes a revision's identity, content or counts, an epoch's identity, or any epoch row (but a fragment's candidate flag) is refused with SQLSTATE 23514 | `migrations/024_epoch_layout.sql:77-117` | the binding check of every fenced write assumes it (`Database.scala:596`) |
 | **Committed epoch rows cannot be deleted**: a row below a count of any revision of its epoch | `migrations/024_epoch_layout.sql:121-141` | the sweeps delete "staged" rows by a floor and rely on the guard as the backstop (`EpochMaintenance.scala:65`) |
-| **A start supersedes older unfinished jobs** | `migrations/001.sql:20` | 4.9; `AnnotationPartials.supersededAtStart` cleans up after it (`AnnotationAttempts.scala:206`) |
+| **A start supersedes older unfinished jobs** | `migrations/001.sql:20` | 4.9; it commits with the first start-up transaction even when the start fails later (4.1); `AnnotationPartials.supersededAtStart` cleans up after it (`AnnotationAttempts.scala:206`) |
 | **Layout invariants as `CHECK`**: a revision is either legacy or epoch, never mixed; an upload is Open exactly while it has no terminal time and Committed exactly while it has a receipt; a generation that is not retired is in a current format; progress bounds of a job; attempt numbers 1 to 10; the shape of a partial | `migrations/024_epoch_layout.sql:62`; `migrations/025_uploads.sql:42, 43`; `migrations/028_generation_lineage.sql:77`; `migrations/003_index_progress.sql:5`; `migrations/015_annotation_attempts.sql:7` | start-up refuses a database that would violate two of them (`Database.scala:69`); tests assert the refusals by SQLSTATE 23514 |
 | **Generated identities and defaults**: a job's `run_id`, a revision's `binding_id` | `migrations/010_index_checkpoints.sql:2`; `migrations/013_revision_bindings.sql:4` | claims return `run_id`; every fenced write compares the binding |
 | **Autovacuum tuning as a correctness input**: dead search rows "cost the ANN scan budget until vacuumed" | `migrations/026_staged_generations.sql:21` | the semantic leg's completeness (`SemanticLeg.scala:9`) |
@@ -690,9 +706,9 @@ guarantees. R3: PostgreSQL adapter, strict in-memory implementation, one contrac
 | `ActivityIndex` | clean | partly | the double refuses the claim-order reads; the PostgreSQL leg builds its own schema instead of the migrations (`test/ActivityTest.scala:440`) | claim-order reads in memory; PostgreSQL leg on the real schema |
 | `ExpressionHintStore` | clean | none | yes | Scaladoc |
 | `CollectorProgressStore` | clean | none | yes | Scaladoc (the 100-collector limit is atomic) |
-| `RunAuthorization` | clean | none | the in-memory leg is a stand-in, not a store that shares sessions and the epoch with the rest | back it by the shared in-memory store (F4) |
+| `RunAuthorization` | clean | none | the in-memory leg is a stand-in, not a store that shares sessions and the epoch with the rest | back it by the shared in-memory store in F5: the PostgreSQL adapter reads the live session and the epoch in one snapshot (`RunAuthorization.scala:27`), so the in-memory one needs the account plane's sessions |
 | `OwnerReindex` | clean | none | yes, but production never calls the trait: `Auth` runs `OwnerReindex(c,…)` inside its own transaction (2.4) | fold into the owner-mutation unit (6.3) so that the tested path is the production path |
-| `ClaimedMessages` | clean | documented | `StoredMessages` and `ClaimedMessages.decoded` | none |
+| `ClaimedMessages` | clean | documented | two implementations (`StoredMessages`, `ClaimedMessages.decoded`) but **no contract suite of its own**: it is exercised only through `ArchiveContract` and the worker contracts (`test/ArchiveContract.scala:423`) and by PostgreSQL-only suites (`StreamedSourceTest`, `OversizeGuardTest`, `CheckpointSnapshotBudgetTest`) | cases in F2's `SessionReadsContract` that pin its guarantees: positions dense from 0 and as many as the revision's count; a read by position stable while the revision exists; a read after a purge ends the claim (`stale-claim`); a message above the budget refused before it is fetched |
 
 ### 6.2 Changes that cut across ports
 
@@ -748,8 +764,8 @@ of work where the service composes several stores and must stay the only place t
 | `OwnerMutations` | `Auth.receipted`, `withMutationReceipt`, `mutationResult`, `mutation`, token mint and revoke over HTTP, `applyOwnerProfileSwitch` | `mutate(owner)(view => A)`: units of one owner never overlap; the unit is atomic; the caller's credential, once checked in the unit, stays valid until it ends; a request id is bound to one operation digest and a repeat returns the stored result; `view.attempt(step)` undoes a refused step and lets the refusal be recorded in the same unit. The view exposes receipts, tokens, groups and invitations, sessions (logout), and the coarse archive operations that must be atomic with the receipt: `retryJob`, `retryFailed`, `ownerReindex`, `profileSwitch`, `purge` | unit of work; the rules (limits, scopes, "owner cannot leave") stay in `Auth` |
 | the shared `ImperativeTransactions` and `IndexingAccountTransactions` | `Auth.imperative`, `Auth.indexing`, `AccountStore` | already ports of `service-auth`; Chronicle supplies the PostgreSQL adapter and needs an in-memory one (depends on slice G: the in-memory account core is in the shared module's test sources and `ImperativeAccounts` has a package-private constructor) | unit of work (existing) |
 | `AccessEpochs` | `SecurityEpoch.current`, `IndexedRead.epoch` called through `db.transaction` by `Application` | `security()`, `indexing()`: counters that only grow and that advance in the same atomic unit as every change listed in 4.11 | coarse reads; the in-memory store must advance them explicitly at every write path |
-| `StorageMaintenance` | the SQL of `EpochMaintenance` and the retirement loops of `PassageStorage` | named steps (`pruneCandidates`, `deletePurged`, `sweepUploads`, `sweepStaged`, `retire`), each bounded, idempotent, safe beside writers, invisible to readers; a backend-specific `tune` step for what has no meaning elsewhere (the trigram pending list) | coarse steps; `EpochMaintenance` keeps the loop, the interval and the logging |
-| `ArchiveLifecycle` | `Database.initialize`, `StaticTokens.reconcile`, `ClaimOrderSeed`, the account diagnostics of `Main` | `start(declared users, configured tokens, profile catalog)`: exclusive across processes, all or nothing, reports what it filled; `reseedClaimOrder()`; the diagnostics. Migrations themselves stay PostgreSQL (R5) | coarse operations |
+| `StorageMaintenance` | the SQL of `EpochMaintenance` and the retirement loops of `PassageStorage` | named steps (`pruneCandidates`, `deletePurged`, `sweepUploads`, `sweepStaged`, `retire`), each bounded, idempotent, safe beside writers, invisible to readers; a backend-specific `tune` step for what has no meaning elsewhere (the trigram pending list) | coarse steps; `EpochMaintenance` keeps the loop, the interval and the logging; contract in 6.5 |
+| `ArchiveLifecycle` | `Database.initialize`, `StaticTokens.reconcile`, `ClaimOrderSeed`, the account diagnostics of `Main` | `start(declared users, configured tokens, profile catalog)`: a sequence of phases (4.1), each atomic and each exclusive across processes while it runs, not the start as a whole; every phase idempotent, so a start that failed after a phase is completed by starting again, and a repeated start changes nothing. When it succeeds: declared users reconciled (a disabled, removed or re-credentialed user loses its sessions), configured tokens reconciled, owner targets seeded, unfinished jobs of older revisions superseded, claim-order values filled; progress is reported only then. `reseedClaimOrder()`: one atomic unit, exclusive with a start's phase, converging. The diagnostics. Migrations themselves stay PostgreSQL (R5) | coarse operations; contract in 6.5 |
 | (existing) `SessionArchive` write side | — | add to the Scaladoc what section 4 found: `ingest` is idempotent per request id and atomic with supersession, queueing and receipt; a claim is exclusive per fence; every write of a claim is refused once the claim is not current (source head or tombstone, owner target epoch, owner enabled, indexing preference epoch, lease by the store's clock, revision binding); `publishProblems` is invisible until its switch, monotonic, resumable, and its switch is all or nothing | coarse operations (as today) |
 
 ### 6.4 Where logic and SQL are interleaved, and how to separate them
@@ -767,9 +783,9 @@ of work where the service composes several stores and must stay the only place t
 | `ReindexCohort.apply`, `RetryFailedJobs.apply` | the selection hash is computed in the JVM over rows streamed inside the locked transaction; temp tables | keep as coarse operations of the mutation view; the hash format becomes a shared pure function over a listing the store returns |
 | `EpochMaintenance` | loop, schedule, logging and SQL in one class | loop over `StorageMaintenance` |
 | `RawStream` | HTTP response, ranges, permits and SQL | `RawStore` |
-| `Application` | opens transactions to call `auth.currentBrowser(c,…)`, `SecurityEpoch.current`, `IndexedRead.epoch` | `Credentials` and `AccessEpochs`; `Application` loses `Database` and `PostgresArchive` |
+| `Application` | opens transactions to call `auth.currentBrowser(c,…)`, `SecurityEpoch.current`, `IndexedRead.epoch` | `PostgresArchive` goes in F2; the three epoch transactions go in F4 (`AccessEpochs`); the two credential transactions (`Application.scala:24, 34`), and with them `Database`, go in F5 (`Credentials`) |
 | `PostgresSearch`, `PostgresArchiveIndex`, `PostgresActivity`, `PostgresExpressionHintStore` | the meaning of an expression, a filter or a sort exists only as generated SQL | an evaluator over the in-memory store (`DummyActivity` and the in-test hint store already have one for their part); the SQL compilers stay as they are |
-| `Database.initialize` | migrations, guards and the reconciliation of users, sessions, tokens, targets, jobs | `ArchiveLifecycle.start`; the supersession of 001.sql becomes an explicit step of it |
+| `Database.initialize` | migrations, guards and the reconciliation of users, sessions, tokens, targets, jobs | `ArchiveLifecycle.start`; the supersession of 001.sql becomes an explicit step of its first phase |
 
 ### 6.5 Extraction slices, in order
 
@@ -783,15 +799,58 @@ in; the case references are the surveys' (section 0), not re-checked one by one.
 | F1 | **Read budget**: `ReadMaterialization` out of the port signatures (6.2 item 1) | F0 | M | no new suite; `SearchIndex`, `ArchiveIndex`, `MessageSearchReader`, `ContextReader` become R1-clean; `ReadSourcesTest`, the two read contracts and the `Mcp*` PostgreSQL suites must stay green |
 | F2 | **Session reads**: `SessionReads`; `Application` takes traits; the in-memory archive gains `messages`, `readSession`, `statuses`, `locateMessage`, `retry` | F1 | M | a `SessionReadsContract` from the API-level cases of `PostgresBehaviorTest`, `ArchiveContentBoundaryTest`, `IndexProgressTest`, `OwnerDisabledTest`, `OwnerLeaseBoundaryTest`, `OwnerProfilePostgresTest` |
 | F3 | **Failures, holds, store time**: the port-level failure class; an opaque resume hint; `holdTransient` and `holdProvider` in memory; a store clock in the in-memory archive | F0 | M | `ProviderBackoffTest`, the lane cases of `ProviderCoolDownTest`, `ProviderHoldTest` (its SQL arrangement moved to hooks), `ClaimOrderRerunTest` |
-| F4 | **Epochs, maintenance, lifecycle**: `AccessEpochs`, `StorageMaintenance`, `ArchiveLifecycle`; `Application`, `Main` and `EpochMaintenance` lose `Database`; `RunAuthorization` in memory on the shared store | F2 | M | a contract for the epochs (each change of 4.11 advances them); `RunAuthorizationContract` on a real in-memory store; the epoch cases of `McpSourceBoundaryTest` and `BrowserWebSocketTest` |
-| F5 | **Accounts and owner mutations**: `Credentials`, `OwnerMutations`, the in-memory account plane | F2, F4; slice G or a test dependency on `service-auth`'s test sources | L | reply-only cases of `AccountHttpTest` and `AccountHttpCharacterisationTest`, `DashboardOperationsTest`, the API cases of `OwnerReindexActionsTest`, `RetryFailedActionsTest`, `JobOperationsHttpTest`, the group and token cases of `PostgresBehaviorTest` |
-| F6 | **Uploads and raw**: `UploadStore`, `RawStore`; the in-memory store models append and replacement of a head | F2, F5 (purge) | M | `UploadProtocolTest`, three cases of `UploadBoundaryTest`, `RawStreamTest` |
-| F7 | **Claim order**: the waiting order and its job attributes in memory; Activity's claim-order reads in memory | F3 | L | `ClaimOrderTest`, `ClaimOrderLaneTest` (but its lock cases), `ClaimOrderLargeTest`, `ClaimOrderReplayTest`, the value cases of `ClaimOrderColumnsTest`, `ActivityClaimOrderTest` |
+| F4 | **Epochs, maintenance, lifecycle**: `AccessEpochs`, `StorageMaintenance`, `ArchiveLifecycle`, each with its in-memory side; `Main` and `EpochMaintenance` lose `Database`; `Application` reads the epochs through the port and keeps `Database` only for its two credential transactions, until F5; `RunAuthorization` is not touched | F2 | M | three new contracts, described under the table: `AccessEpochsContract` (membership, user and purge changes through the F0 hooks), `StorageMaintenanceContract`, `ArchiveLifecycleContract` (their first cases) |
+| F5 | **Accounts and owner mutations**: `Credentials` (the read-only credential check included), `OwnerMutations`, the in-memory account plane with users, sessions and tokens; `Application` loses `Database`; `RunAuthorization` in memory on the shared store | F2, F4; slice G or a test dependency on `service-auth`'s test sources | L | reply-only cases of `AccountHttpTest` and `AccountHttpCharacterisationTest`, `DashboardOperationsTest`, the API cases of `OwnerReindexActionsTest`, `RetryFailedActionsTest`, `JobOperationsHttpTest`, the group and token cases of `PostgresBehaviorTest`; `RunAuthorizationContract` on a real in-memory store; the session cases of `AccessEpochsContract`, the epoch cases of `McpSourceBoundaryTest` and `BrowserWebSocketTest`; the user, session and token cases of `ArchiveLifecycleContract` |
+| F6 | **Uploads and raw**: `UploadStore`, `RawStore`; the in-memory store models append and replacement of a head | F2, F5 (purge, and the credential check inside every raw window) | M | `UploadProtocolTest`, three cases of `UploadBoundaryTest`, `RawStreamTest`; the upload-sweep cases of `StorageMaintenanceContract` |
+| F7 | **Claim order**: the waiting order and its job attributes in memory; Activity's claim-order reads in memory | F3 | L | `ClaimOrderTest`, `ClaimOrderLaneTest` (but its lock cases), `ClaimOrderLargeTest`, `ClaimOrderReplayTest`, the value cases of `ClaimOrderColumnsTest`, `ActivityClaimOrderTest`; the fill and reseed cases of `ArchiveLifecycleContract` |
 | F8 | **Search**: in-memory `SearchIndex` and `ArchiveIndex`, contracts | F1, F2; slice A | L | `ArchiveRelevanceTest`, the API cases of `ArchiveIndexTest`, `ArchiveSearchTest`, `CursorWebSocketTest`, `TagSearchTest`, `McpSearchGuidanceTest`, `McpTagSearchTest`, `ArchiveApplicationTest`, `ArchivePublishedFormatTest`, `IndexingReadPolicyTest` |
-| F9 | **Publication in memory, completed**: incremental parent, lineage membership, retirement, reuse across runs | F3 | M | the store-neutral cases of `WindowReuseTest`; the worker contracts under an incremental configuration |
+| F9 | **Publication in memory, completed**: incremental parent, lineage membership, retirement, reuse across runs | F3 | M | the store-neutral cases of `WindowReuseTest`; the worker contracts under an incremental configuration; the staged-generation and retirement cases of `StorageMaintenanceContract` |
 | F10 | **Boundary**: no `java.sql`, `Database`, `Sql` or `Postgres*` outside the adapters and the wiring, enforced by the build (a package or module for the adapters) | all | S to M | — |
 
-F3, F7, F8 and F9 do not depend on F4 to F6 and can run beside them. What stays PostgreSQL-only by nature, in every
+**The three contracts of F4** (rule R3: each new port has an in-memory side and one suite on both stores).
+
+- `AccessEpochsContract`. Pins: both counters only grow; the security epoch advances with each change listed in
+  4.11; a change of an owner's indexing choice advances both; a read advances neither. Before the account plane
+  exists (F5), the changes are made through adapter hooks that the stores already have: sharing and its revocation
+  (membership), enabling and disabling a user, purge (tombstone, deleted revisions and generations). In memory:
+  `test/ArchiveContract.scala:197, 198`; on PostgreSQL the SQL the legs use today
+  (`test/RunAuthorizationTest.scala:155, 164`).
+  The indexing choice needs one more hook (whether the in-memory archive models it was not checked). Session
+  deletion and a session update that shortens or imposes an expiry join the contract in F5, with the sessions.
+  Seeds: the hook-driven cases of `RunAuthorizationContract`; the epoch-delta case of `OwnerIndexingJobsTest` (named
+  by the surveys).
+- `StorageMaintenanceContract`. Pins: a pass is invisible to readers (session reads, raw, Find and search of
+  published content answer the same before and after); a pass is idempotent (a second pass right after it changes
+  nothing a port can observe); a sweep never removes committed content (after an aborted or expired attempt is
+  swept, the head's messages and raw are intact and the next append succeeds); what a purge left behind is removed
+  and the tombstone stays; an attempt past its lease ends Expired at the pass and not before (the store clock of
+  F3); a superseded job's staged work is removed and a retry publishes afresh; a retirement interrupted after the
+  switch is completed by the pass. In memory several steps have nothing to do (no staged rows, no candidate mask,
+  no pending list): there the contract pins the observable half, and the bounded-statement behaviour (rows per
+  statement, skipped locked rows, the try-lock) stays in the PostgreSQL-only suites. Seeds, whose table assertions
+  stay where they are: `test/EpochIngestTest.scala:241`,
+  `test/UploadBoundaryTest.scala:37, 97`,
+  `test/StagedGenerationTest.scala:177`. Stages:
+  purge, reader-invisibility and idempotence cases in F4; upload cases in F6; staged and retirement cases in F9.
+- `ArchiveLifecycleContract`. Pins: a start is repeatable (a second start with the same declaration changes nothing
+  a port can observe); a start supersedes unfinished jobs of older revisions and leaves Complete and Failed ones as
+  they are; a start seeds the owner target of a newly declared user and disables a user that the declaration
+  removed or disabled; a start refused in its first phase changes nothing. From F5: such a user, and one whose
+  password hash changed, loses its sessions; configured tokens are added, rotated and removed while issued ones
+  stay. From F7: the fill gives every unfinished job its order values, and `reseedClaimOrder` converges. Seeds:
+  `test/PostgresBehaviorTest.scala:112`,
+  `test/ClaimOrderRerunTest.scala:74`,
+  `test/PersistentBrowserSessionTest.scala:262`,
+  `test/StaticTokenTest.scala:26`,
+  `test/ClaimOrderMigrationTest.scala:115`. Not in
+  the contract, PostgreSQL-only by nature: the migrations, the guards that refuse a start, index builds, down
+  scripts and the phase boundaries of 4.1.
+
+F4 is verified by these three suites on both stores and by the PostgreSQL-only suites that cover maintenance and
+start-up today, unchanged. The seed cases were chosen by their titles; their bodies were not re-read.
+
+F3, F7, F8 and F9 need nothing from F4 to F6 for their own ports and can run beside them; the cases they add to
+F4's contracts wait for F4. What stays PostgreSQL-only by nature, in every
 ordering: plans and index use, catalogs, migrations and down scripts, lock waits and `SKIP LOCKED` under contention,
 SQLSTATE and timeout cases, JDBC-traffic assertions, pool admission. By the surveys that is roughly these suites:
 `ClaimOrderConcurrencyTest`, `ClaimOrderAuthorityTest`, `ClaimOrderDifferentialTest`, `ClaimOrderPlanTest`,
@@ -886,11 +945,14 @@ its place. Nothing here designs that layer.
     the rest (4.4). *Guarantee needed:* the derived tree of a source disappears atomically with its tombstone for every
     reader, and no orphan row can be read through another path afterwards.
 
-12. **More than one process.** `serve`, `serve-standby` and `migrate` on one database, a start-up section that is
-    exclusive across processes and all-or-nothing, a start that supersedes older jobs, maintenance in every serving
-    process (4.9). *Guarantee needed:* either an enforced single writer process, or every guarantee above across
-    processes. The plan's working assumption is the former; this inventory found three places that today assume the
-    latter is possible: the start lock, the standby mode, and `migrate` beside a serving process.
+12. **More than one process.** `serve`, `serve-standby` and `migrate` on one database; a start-up of three phases,
+    each atomic and exclusive across processes only while it runs, which can fail between phases and is completed by
+    the next start because every phase can be run again (4.1); a start that supersedes older jobs; maintenance in
+    every serving process (4.9). *Guarantee needed:* either an enforced single writer process, or every guarantee
+    above across processes; for start-up itself, phases that are each all-or-nothing and repeatable, exclusion per
+    phase, and a re-run that converges. The plan's working assumption is a single writer; this inventory found three
+    places that today assume more than one process: the start lock, the standby mode, and `migrate` beside a serving
+    process.
 
 ## 8. Risks and unknowns
 
@@ -977,6 +1039,8 @@ Findings of the surveys; the citations were checked by script.
 - The inference of 4.9 (a start or `migrate` beside a running worker supersedes its leased older-revision jobs) and
   whether `serve-standby` is deployed beside `serve` at all (the Nix modules were not read).
 - The sizes of 6.5 are estimates without a spike.
+- The seed cases named for F4's three contracts were chosen by their titles; whether the in-memory archive models
+  an owner's indexing choice (a hook of `AccessEpochsContract`) was not checked.
 - `CONTRACT.md` and `docs/operations.md` may state guarantees that the code relies on and this document missed.
 - The shared building blocks' own SQL and locks (`ImperativeAccountSql`, `AccountSql`, `CandidateSql`,
   `JdbcTransactionEngine`).
