@@ -131,7 +131,8 @@ abstract class IndexingWorkerTest extends BackendSuite {
     def query(text: String): IO[List[Double]] = IO.raiseError(new AssertionError("worker must not embed queries"))
   }
   private val twoChunks=List(InputChunk("a","alpha first",provenance),InputChunk("b","alpha second",provenance))
-  StorageFailureClass.values.foreach { failureClass =>
+  // Every class but the refusal for another writer, which costs a job nothing (the cases below).
+  StorageFailureClass.values.filterNot(_==StorageFailureClass.ConflictWithWriter).foreach { failureClass =>
     test(s"Blackbox-GoodCommunication: a step the store refuses as ${failureClass.code} ends the attempt under that code: nothing of the step exists, the job is returned with its back-off and the next attempt makes the step again") {
       val f=fixture(); val calls=new AtomicInteger(); val clock=new ManualClock(start); val events=new ConcurrentLinkedQueue[IndexingEvent]()
       f.index.put(source("one","alpha",Set("reader")).copy(chunks=twoChunks))
@@ -148,6 +149,70 @@ abstract class IndexingWorkerTest extends BackendSuite {
       assertEquals(f.index.search(query(RetrievalMode.Semantic)).total,1L)
       assertEquals(events.size,1)
     }
+  }
+  test("Blackbox-GoodCommunication: a step the store refuses because another writer committed first is made again within the attempt: the job is charged no attempt and no back-off, and the batch of a refused acceptance is not sent again") {
+    val f=fixture(); val calls=new AtomicInteger(); val clock=new ManualClock(start); val events=new ConcurrentLinkedQueue[IndexingEvent]()
+    f.index.put(source("one","alpha",Set("reader")).copy(chunks=twoChunks))
+    val store=new FailingStore(f.index.store)
+    // The second call of the embedder fails: the one failure that is the job's own.
+    val embedder=new EmbeddingClient {
+      def documents(text: List[String]): IO[List[List[Double]]] = IO(calls.incrementAndGet()).flatMap { n =>
+        if(n==2) IO.raiseError(RetrievalError("model-http","controlled fixture outage")) else IO.pure(text.map(_ => vector))
+      }
+      def query(text: String): IO[List[Double]] = IO.raiseError(new AssertionError("worker must not embed queries"))
+    }
+    val worker=new IndexingWorker(store,embedder,1,30,100.millis,clock.now,recorded(events))
+    val repeated=IndexingEvent.UnitRepeated(f.namespace,"one",_,"conflict-with-writer")
+    // The acceptance of the first batch is refused twice. It is made again with the vectors in hand, and the attempt goes
+    // on to the second batch, whose embedding fails: that failure finds the job in its first attempt, with the first back-off.
+    store.refuse(IndexCall.Accept,StorageFailureClass.ConflictWithWriter,_<=2,_ => ())
+    assertEquals(worker.once.attempt.unsafeRunSync().left.map(refusal),Left("model-http"))
+    assertEquals(calls.get(),2)
+    assertEquals(events.asScala.toList,List(repeated(1),repeated(1),IndexingEvent.AttemptFailed(f.namespace,"one",1,Some(start.plusSeconds(2)),"model-http")))
+    assertEquals(worker.once.unsafeRunSync(),false) // not due before the back-off of its first attempt
+    clock.advance(RetrievalUnit.RetryBase)
+    // The second attempt does not send the first batch again: its acceptance took effect when it was made again. The
+    // publication is refused once and made again.
+    store.failNext(IndexCall.Publish,StorageFailureClass.ConflictWithWriter,FailurePoint.Refused)
+    assertEquals(worker.once.unsafeRunSync(),true)
+    assertEquals(calls.get(),3)
+    assertEquals(f.index.search(query(RetrievalMode.Semantic)).total,1L)
+    assertEquals(events.asScala.toList.drop(3),List(repeated(2)))
+    assertEquals(worker.once.unsafeRunSync(),false)
+  }
+  test("Blackbox-GoodCommunication: a renewal of the lease that the store refuses because another writer committed first is made again beside the step in progress, which goes on") {
+    val f=fixture(); val calls=new AtomicInteger(); val events=new ConcurrentLinkedQueue[IndexingEvent]()
+    f.index.put(source("one","alpha",Set("reader")))
+    val store=new FailingStore(f.index.store)
+    // One call that outlasts the lease of three seconds: the job is published only if the lease was renewed meanwhile.
+    val embedder=new EmbeddingClient {
+      def documents(text: List[String]): IO[List[List[Double]]] = IO(calls.incrementAndGet()) *> IO.sleep(4.seconds).as(text.map(_ => vector))
+      def query(text: String): IO[List[Double]] = IO.raiseError(new AssertionError("not a query"))
+    }
+    val worker=new IndexingWorker(store,embedder,1,3,100.millis,IO.realTimeInstant,recorded(events))
+    // The first try of every renewal is refused: no renewal takes effect unless it is made again.
+    store.refuse(IndexCall.Renew,StorageFailureClass.ConflictWithWriter,_%2==1,_ => ())
+    assertEquals(worker.once.timeout(10.seconds).unsafeRunSync(),true)
+    assertEquals(calls.get(),1) // the call in progress was not cut and made again
+    assertEquals(f.index.search(query(RetrievalMode.Semantic)).total,1L)
+    val told=events.asScala.toList
+    assert(told.nonEmpty && told.forall(_==IndexingEvent.UnitRepeated(f.namespace,"one",1,"conflict-with-writer")),told)
+  }
+  test("Blackbox-GoodCommunication: a step that the store goes on refusing is made again only while the claim is current: once its lease has ended the step fails stale-claim and the attempt ends as a lost lease ends it") {
+    val f=fixture(); val calls=new AtomicInteger(); val clock=new ManualClock(start); val events=new ConcurrentLinkedQueue[IndexingEvent]()
+    f.index.put(source("one","alpha",Set("reader")))
+    val store=new FailingStore(f.index.store)
+    val worker=new IndexingWorker(store,counting(calls),1,30,100.millis,clock.now,recorded(events))
+    // Every acceptance is refused; after the third refusal the lease ends.
+    store.refuse(IndexCall.Accept,StorageFailureClass.ConflictWithWriter,_ => true,number => if(number==3) f.endLeases())
+    assertEquals(worker.once.attempt.unsafeRunSync().left.map(refusal),Left("stale-claim"))
+    assertEquals(calls.get(),1)
+    val repeated=IndexingEvent.UnitRepeated(f.namespace,"one",1,"conflict-with-writer")
+    assertEquals(events.asScala.toList,List(repeated,repeated,repeated,IndexingEvent.AttemptFailed(f.namespace,"one",1,None,"stale-claim")))
+    // Nothing of the refused acceptances was kept, and the job is claimed again as any job whose lease has ended.
+    val again=f.index.claim()
+    assertEquals(again.map(claim => (claim.sourceId,claim.attempt)),Some(("one",2)))
+    assertEquals(f.index.unit(_.accepted(again.get,0,1)),None)
   }
   test("Blackbox-GoodCommunication: a claim the store refuses because another writer committed first gives the worker no job and costs the job nothing: its next claim is its first") {
     val f=fixture(); val calls=new AtomicInteger(); val events=new ConcurrentLinkedQueue[IndexingEvent]()
