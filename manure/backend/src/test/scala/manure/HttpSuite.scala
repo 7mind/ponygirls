@@ -817,8 +817,9 @@ final class HttpSuite extends FunSuite:
       _ <- emptyRedirect(redeemed)
     yield ()
   }}
-  test("the unlock throttle counts per artifact and client: behind the trusted proxy a client that spent its attempts leaves another judged by its password; " +
-    "an IPv6 /64 is one client, two IPv4 addresses are two; without a trusted proxy the socket peer's bucket counts") { run { (f,h) =>
+  test("the unlock throttle counts per artifact and client: behind the trusted proxy a client that spent its attempts leaves another judged by its password, " +
+    "and is itself judged by its password on another artifact; an IPv6 /64 is one client, two IPv4 addresses are two; without a trusted proxy the socket " +
+    "peer's bucket counts") { run { (f,h) =>
     val limit = f.config.unlockRatePerMinute
     /** The status of an unlock form posted on a connection from `peer`, which forwards `forwarded` as `X-Forwarded-For`. */
     def unlock(id: String,password: String,peer: String,forwarded: Option[String]): IO[Int] =
@@ -844,6 +845,9 @@ final class HttpSuite extends FunSuite:
       stillA <- proxied(first,right,"192.0.2.1")
       _ <- IO(assertEquals((refusedA,wrongB,rightB,stillA),(429,401,303,429),"(A after its attempts, B wrong, B right, A again)"))
       (second,secondRight) <- external("per client v6")
+      otherArtifactWrong <- proxied(second,wrong,"192.0.2.1")
+      otherArtifactRight <- proxied(second,secondRight,"192.0.2.1")
+      _ <- IO(assertEquals((otherArtifactWrong,otherArtifactRight),(401,303),"(client A on another artifact: wrong, right)"))
       _ <- spend(proxied(second,wrong,"2001:db8:1:2::1"),"an IPv6 client's wrong passwords")
       sameNetwork <- proxied(second,secondRight,"2001:db8:1:2::ffff")
       otherNetwork <- proxied(second,secondRight,"2001:db8:1:3::1")
