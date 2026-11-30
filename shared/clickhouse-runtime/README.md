@@ -53,6 +53,10 @@ In the design's terms; the Scaladoc of each type says the same at the place of u
 What it does not guarantee: nothing waits between processes (the later commit is refused); a unit can fail although its
 `work` succeeded; after `outcome-unknown` the caller does not learn the outcome from that call.
 
+Closing the engine rejects new units, answers the units that still wait `runtime-closed` without running them, and lets
+the unit that runs end; a commit still in doubt is then no longer resolved and its caller is told `outcome-unknown`.
+A unit that its caller withdrew (cancelled, or after the queue's timeout) leaves the queue at once and never runs.
+
 | Failure (`ClickHouseFailure.code`) | When | What the caller may assume |
 |---|---|---|
 | `conflict-with-writer` | another commit holds the slot [5.2 step 4] | nothing of the unit exists; run it again |
@@ -103,9 +107,11 @@ Readings of the text where it leaves a choice, each the more cautious one:
 
 - A unit that was in doubt stays so when it moves to the next slot after a used-up token; a refusal there runs the
   close rather than ending the unit at once.
-- "Any other error" [step 6] is taken literally: an answer that is neither 200 nor one of the three refusals leaves
-  the attempt's outcome unknown. A server that keeps answering a commit so keeps the unit in doubt and the writer
-  stopped.
+- "Any other error" [step 6] is taken literally: an answer that is neither 200 nor one of the three refusals, also a
+  200 that cannot be read (cut short, without its column, an intermediary's page), leaves the attempt's outcome
+  unknown. A server that keeps answering a commit so keeps the unit in doubt and the writer stopped until the error
+  ends or the bound refuses the repeat (the design's section 11, e). Whatever goes wrong after the block was sent, the
+  caller is told `outcome-unknown` or the resolved outcome, nothing else.
 - "The unit's deadline" is the engine's reading of time before the opening statement was sent plus the unit's
   duration. The server's bound counts from its stamp, slightly later, so a repeat sent just after the caller was told
   `outcome-unknown` can still land.
@@ -206,12 +212,14 @@ The suites never start a server. `nix/tests/with-owned-clickhouse.py COMMAND…`
 
 Suites (munit): `WireSuite`, `ClientSuite`, `EncodingSuite`, `UnitMachineSuite`
 (the protocol's every branch against scripted answers and a clock the test moves) run without a server.
-`OwnedServerSuite`, `ClientServerSuite`, `EngineSuite`, `FaultSuite`, `StagedSuite` and `RandomisedSuite` need the
-owned server, in a database of their own per case, and fail without the fixture's environment.
+`OwnedServerSuite`, `ClientServerSuite`, `EngineSuite`, `FaultSuite`, `StagedSuite`, `SnapshotQuerySuite` and
+`RandomisedSuite` need the owned server, in a database of their own per case, and fail without the fixture's
+environment. Before the suites the runner runs `nix/tests/with-owned-clickhouse-test.py`, the test of the fixture's
+own interlock (the native server's process group is signalled only while its leader is unreaped).
 
 `FaultSuite` forces each fault through a proxy between the engine and the server (an answer dropped after the
 statement ran, a request lost, a request held inside the server without its last bytes, a request paused until the
-test releases it) and through the control command. `RandomisedSuite` is experiment 11 of the design: two writers that
+test releases it, an answer replaced by a 200 that cannot be read) and through the control command. `RandomisedSuite` is experiment 11 of the design: two writers that
 share only the table, a reader, five kills; bounded by counts of committed units and of kills.
 
 ## What is not built
@@ -228,6 +236,23 @@ share only the table, a reader, five kills; bounded by counts of committed units
   answers of the units.
 
 ## Open points
+
+For the adapter slices:
+
+- One engine per process and database: two engines are two writers and conflict as two processes do.
+- The database must exist. `createTables` is repeatable and not atomic (P5).
+- A kind is any name but `commit`; a key is non-empty well-formed text; keys order by their UTF-8 bytes; a unit writes
+  one version per kind and key.
+- A lease is an instant of the server's clock in milliseconds, compared with `view.stamp` and passed to
+  `relyOnLease`; `lease-ended` is the retrieval port's `stale-claim`.
+- A `Stage` is recorded by one unit, whatever becomes of that unit: after a failed unit the rows are staged again under
+  a new stage.
+- `OwnedServer`, `TestDatabase`, `FaultProxy` and `Script` are test sources of this module: an adapter's module needs a
+  test-to-test dependency on it to use them.
+- The check `clickhouse-runtime-jvm` is a member of `verify-all` only. A service that comes to depend on the module
+  adds it to its own verify set.
+
+Of the engine:
 
 - A slot whose token was used up by a real `SIGKILL`, which the design's runs never met, was met here twice in about
   450 kills (both writers' blocks for the slot were in flight when the server died; the next unit found the slot empty
