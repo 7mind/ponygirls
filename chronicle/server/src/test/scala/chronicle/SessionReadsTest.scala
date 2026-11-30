@@ -675,7 +675,40 @@ abstract class SessionReadsContract(protected val adapter: StoreAdapter) extends
   }}
 }
 final class SessionReadsDummyTest extends SessionReadsContract(MemoryAdapter)
-final class SessionReadsPostgresTest extends SessionReadsContract(PostgresAdapter)
+final class SessionReadsPostgresTest extends SessionReadsContract(PostgresAdapter) {
+  import ponygirls.auth.{IndexingChoice,IndexingPreferenceSql,IndexingService}
+  // PostgreSQL-only: the in-memory archive has no indexing choice of an owner, so none changes under its reads.
+  test("Blackbox GoodCommunication: a read that can return indexed content is unavailable when an indexing choice changes while it runs, any owner's; a read of a view without a generation is answered") {
+    PostgresAdapter.database(Fixtures.config()) { s =>
+      val id=s.archive.ingest("a",request(List("first source text","second source text"))).sessionId
+      val view=publish(s,claim(s)); val source=ContentView(1,None)
+      var next=IndexingChoice.Disable; var changes=0
+      /** A budget whose first charge, made inside the read, changes the indexing choice of owner b, who owns nothing here. */
+      def changing: ReadBudget = {
+        var fired=false
+        ReadBudget.admitted(new ReadAdmission { def consume(bytes: Long): Unit = if(!fired) {
+          fired=true; changes+=1
+          s.db.transaction { c => IndexingPreferenceSql.store(c,IndexingService.Chronicle,s.config.indexingPolicy).setChoice("b",next); () }
+          next=if(next==IndexingChoice.Disable) IndexingChoice.Enable else IndexingChoice.Disable
+        } })
+      }
+      val changed=("unavailable","indexing policy changed during read; retry the request")
+      val indexed=List[(String,ReadBudget => Any)](("readSession",s.reader.readSession("a",id,None,_)),("readSession of the published view",s.reader.readSession("a",id,Some(view),_)),
+        ("readSession of the source view",s.reader.readSession("a",id,Some(source),_)),("messages",s.reader.messages("a",id,0,100,None,_)),("messages of the published view",s.reader.messages("a",id,0,100,Some(view),_)),
+        ("pageChunks",s.reader.pageChunks("a",id,0,100,None,_)),("pageChunks of the published view",s.reader.pageChunks("a",id,0,100,Some(view),_)),("statuses",s.reader.statuses("a",0,100,_)),
+        ("searchSessionMessages of the published view",s.reader.searchSessionMessages("a",id,view,"source",None,10,_)),("readMessageContext of the published view",s.reader.readMessageContext("a",id,view,Span("m1",0,6),8,8,_)))
+      indexed.foreach { (name,read) =>
+        val open=read(ReadBudget.unrestricted)
+        assertEquals(refused(read(changing)),changed,name)
+        assertEquals(read(ReadBudget.unrestricted),open,s"$name: the read made again")
+      }
+      val unindexed=List[(String,ReadBudget => Any)](("messages of the source view",s.reader.messages("a",id,0,100,Some(source),_)),("pageChunks of the source view",s.reader.pageChunks("a",id,0,100,Some(source),_)),
+        ("searchSessionMessages of the source view",s.reader.searchSessionMessages("a",id,source,"source",None,10,_)),("readMessageContext of the source view",s.reader.readMessageContext("a",id,source,Span("m1",0,6),8,8,_)))
+      unindexed.foreach { (name,read) => assertEquals(read(changing),read(ReadBudget.unrestricted),name) }
+      assertEquals(changes,indexed.size+unindexed.size,"every read charged its budget, and so every read ran across a change")
+    }
+  }
+}
 
 /** The reads of [[SessionReads]] at the far end of a large revision, on every store; a suite of its own for the time
   * the 100101 messages of its first case take to store. */
