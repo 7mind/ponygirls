@@ -50,10 +50,8 @@ final class AccountHttpCharacterisationSuite extends FunSuite:
   private def http(f: BackendFixture,metadata: Metadata,artifacts: Artifacts,adjust: Config => Config): Http = gatedHttp(f,metadata,artifacts,adjust,gate)
   private def gatedHttp(f: BackendFixture,metadata: Metadata,artifacts: Artifacts,adjust: Config => Config,gate: CredentialGate): Http =
     val config = adjust(f.config.copy(apiOrigin=ApiOrigin.parse(Origin),port=47329))
-    val engine = SearchProjection.retrieval(config)
-    val projection = new SearchProjection(config,engine)
     val auth = new Auth(config.users,config.accounts)
-    val search = new Search(f.database.get,f.lease,config,auth,f.clock,engine,projection,None)
+    val search = new Search(f.backend.stores(config).search,f.lease,config,auth,f.clock,new SearchProjection(config),None)
     val accounts = new Accounts(metadata,auth)
     new Http(config,artifacts,new Catalogue(artifacts,config.limits,f.clock),auth,f.clock,search,accounts,
       new AccountPlane(metadata,auth,accounts,gate,FastPasswordHasher,f.clock,config.loginRatePerMinutePerIp))

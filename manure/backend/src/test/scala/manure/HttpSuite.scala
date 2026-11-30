@@ -29,10 +29,8 @@ final class HttpSuite extends FunSuite:
     adapter(f,f.metadata,f.artifacts,adjust,hasher)
   private def adapter(f: BackendFixture,metadata: Metadata,artifacts: Artifacts,adjust: Config => Config,hasher: PasswordHasher): Http =
     val config = adjust(f.config.copy(apiOrigin=ApiOrigin.parse("http://127.0.0.1:47329"),port=47329))
-    val engine = SearchProjection.retrieval(config)
-    val projection = new SearchProjection(config,engine)
     val auth = new Auth(config.users,config.accounts)
-    val search = new Search(f.database.get,f.lease,config,auth,f.clock,engine,projection,None)
+    val search = new Search(f.backend.stores(config).search,f.lease,config,auth,f.clock,new SearchProjection(config),None)
     val accounts = new Accounts(metadata,auth)
     new Http(config,artifacts,new Catalogue(artifacts,config.limits,f.clock),auth,f.clock,search,accounts,
       new AccountPlane(metadata,auth,accounts,gate,hasher,f.clock,config.loginRatePerMinutePerIp))
