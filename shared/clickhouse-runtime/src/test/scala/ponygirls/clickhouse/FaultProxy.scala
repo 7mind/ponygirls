@@ -124,7 +124,7 @@ object FaultProxy {
   /** A block sent into `control`: a commit attempt or a void header. */
   def commit(call: WireCall): Boolean = call.parameter("query").contains("INSERT INTO control FORMAT JSONEachRow")
   /** The read of a slot: the read-back, and the slot reads of the close and of the restart exit. */
-  def slotRead(call: WireCall): Boolean = call.text.startsWith("SELECT commit_id FROM control")
+  def slotRead(call: WireCall): Boolean = call.text.startsWith("SELECT groupArray(commit_id) AS holders FROM control")
   /** The fresh stamp of the close. */
   def stampRead(call: WireCall): Boolean = call.text.startsWith("SELECT toUnixTimestamp64Milli(now64(3)) AS stamp")
   /** A point read at a snapshot. */

@@ -141,6 +141,7 @@ Readings of the text where it leaves a choice, each the more cautious one:
 | `async_insert = 0` | every statement | the default is 1 in this version [2.1] |
 | `wait_end_of_query = 1` | every statement | the status then tells of an error late in a statement [2.8]; observed here: 500 with the exception code, and without it 200 with a broken body |
 | `max_execution_time` (20 s) | every statement | a statement the client gave up is not stopped by that [2.8] |
+| `timeout_overflow_mode`, `read_overflow_mode`, `result_overflow_mode`, `group_by_overflow_mode`, `sort_overflow_mode`, `set_overflow_mode`, `join_overflow_mode`, `transfer_overflow_mode`, `distinct_overflow_mode`, and the two `…_leaf` modes, all `throw` | every statement | with `break` (or `any`) a statement that reaches a limit answers 200 with a part of its result, or none, which would read as a smaller state; sent explicitly so that no profile of the server decides it |
 | `insert_deduplication_token = slot-<k>`, `insert_deduplicate = 1` | the commit | one block per slot [2.2, 5.2 step 3] |
 | `max_threads = 1`, `max_insert_threads = 1` | the commit, a staged `INSERT`, point reads | thread counts derived from the cores cost milliseconds per small statement [2.7]; 8 to 14 ms per staged `INSERT` on 128 cores [E19] |
 | `insert_deduplication_token = <stage>/<n>` | a staged `INSERT` | a token of its own [5.2 step 2, 5.7] |
@@ -169,6 +170,20 @@ Facts about ClickHouse 26.10.4.207 that the code depends on and the design does 
   not evaluated when no row reaches it.
 - A unit's own rows reach a set read as external data in the request's body (the table `overlay`), whatever their
   number: one form, not two [5.5].
+- A 200 without a row is not an answer where an empty result would have a meaning. Per statement of the protocol:
+  the opening read (head and stamp) and the stamp of the close are one row by their form, and exactly one row is
+  required; the read-back and the slot reads of the close and of the restart exit select `groupArray(commit_id)`, one
+  row whatever the slot holds, so an empty slot is a row with no id; a page of the chain is one row of two arrays, so
+  "no header" is a row with empty arrays; the registration, the commit and a staged `INSERT` read nothing and are
+  acknowledged by a 200 with an empty body. Zero rows, or more than one, on a framed read is `Answer.Unreadable`: the
+  statement is asked again (a slot, the stamp) or the unit fails `store-unavailable` before its block is sent (the
+  opening read, the chain). Before this a 200 with `Content-Length: 0` on the read-back of a block that had landed made
+  the writer send the block again for the next slot, and two headers named one `prev`.
+- What remains: a snapshot read of data (`get`, `range`, `staged`, `select`) may have no row by right, so a 200
+  without a row from an intermediary reads there as "nothing found"; and an intermediary that answers an `INSERT` 200
+  without passing it on is believed (a registration so lost shows at the next commit, refused `registered`; a commit so
+  lost shows at the read-back, an empty slot). The server's own cause, a limit that breaks a statement off, is removed
+  by the overflow modes above. Requiring one of ClickHouse's own headers on every 200 would close the rest; not built.
 - A unit's byte bound is the engine's own measure of its block (512 bytes per row version plus its text in UTF-8), an
   upper bound of what the server reports as written for the same block. Which measure the server applies at 256 MiB
   was not examined.

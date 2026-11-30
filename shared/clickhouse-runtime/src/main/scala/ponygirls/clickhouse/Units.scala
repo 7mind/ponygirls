@@ -213,13 +213,17 @@ private[clickhouse] object Statements {
   def commit(slot: Long, block: Array[Byte]): Statement = Statement("INSERT INTO control FORMAT JSONEachRow", Nil,
     List("insert_deduplication_token" -> Rows.token(slot), "insert_deduplicate" -> "1", "max_threads" -> "1", "max_insert_threads" -> "1"), Payload.Rows(block))
 
-  /** The read-back (step 4): the commit id of the header in a slot. */
-  def slot(slot: Long): Statement = Statement(s"SELECT commit_id FROM control WHERE kind = $Commit AND key = {key:String} FORMAT JSONEachRow",
+  /** The read-back (step 4): the commit ids of the headers in a slot. An aggregate, so that the answer is one row
+    * whatever the slot holds: an empty slot is a row with no id, and a 200 without a row is no answer at all (what an
+    * intermediary, or a statement broken off at a limit, can return). */
+  def slot(slot: Long): Statement = Statement(s"SELECT groupArray(commit_id) AS holders FROM control WHERE kind = $Commit AND key = {key:String} FORMAT JSONEachRow",
     List("key" -> Parameter.Text(Rows.slotKey(slot))), Point, Payload.Alone)
 
-  /** The headers after `after` (all of them: `None`) up to `head`, in slot order. */
+  /** The headers after `after` (all of them: `None`) up to `head`, in slot order, at most `limit`: one row of two
+    * arrays, for the same reason as [[slot]]: "no header" is a row with empty arrays. */
   def headers(after: Option[Long], head: Long, limit: Int): Statement = Statement(
-    s"SELECT seq, prev FROM control WHERE kind = $Commit AND key > {after:String} AND key <= {head:String} ORDER BY key ASC LIMIT {limit:UInt64} FORMAT JSONEachRow",
+    "SELECT arrayMap(link -> link.1, links) AS slots, arrayMap(link -> link.2, links) AS prevs FROM (SELECT arraySort(groupArray((seq, prev))) AS links FROM (" +
+      s"SELECT seq, prev FROM control WHERE kind = $Commit AND key > {after:String} AND key <= {head:String} ORDER BY key ASC LIMIT {limit:UInt64})) FORMAT JSONEachRow",
     List("after" -> Parameter.Text(after.fold("")(Rows.slotKey)), "head" -> Parameter.Text(Rows.slotKey(head)), "limit" -> Parameter.Whole(limit.toLong)), Point, Payload.Alone)
 
   private def snapshot(at: Snapshot): List[(String, Parameter)] = List("head" -> Parameter.Whole(at.head), "deadline" -> Parameter.Whole(at.deadline))
@@ -470,8 +474,14 @@ private[clickhouse] final class Writer(client: ClickHouseClient, statements: Sta
     if (known.exists(_ > head)) throw fault.raise()
     var more = head > 0
     while (more) {
-      val links = client.rows(Statements.headers(known, head, limits.chainPage))(row => Chain.Link(row.whole("seq"), row.whole("prev"))) match {
-        case Answer.Done(rows) => rows
+      val page = client.rows(Statements.headers(known, head, limits.chainPage)) { row =>
+        val (slots, prevs) = (row.wholes("slots"), row.wholes("prevs"))
+        if (slots.size != prevs.size) throw new UnreadableAnswer("a page of headers with uneven columns")
+        slots.zip(prevs).map(Chain.Link(_, _))
+      }
+      // One row is the page, also an empty one; any other number of rows is no answer.
+      val links = page match {
+        case Answer.Done(Vector(links)) => links
         case other => throw Statements.unavailable(other)
       }
       Chain.check(known, links) match {
@@ -534,12 +544,13 @@ private[clickhouse] final class Writer(client: ClickHouseClient, statements: Sta
     private def refusal(constraint: String): ClickHouseFailure.Kind =
       if (constraint == ControlTable.Lease) ClickHouseFailure.Kind.LeaseEnded else ClickHouseFailure.Kind.UnitTooLong
 
-    /** The header in the slot, read until the server answers. Two headers in one slot break I2. */
+    /** The header in the slot, read until the server answers. Its answer is one row with the slot's commit ids: only
+      * such a row says that the slot is empty; a 200 without a row is no answer. Two headers in one slot break I2. */
     private def holder(): Option[String] = {
       var found: Option[Option[String]] = None
-      while (found.isEmpty) client.rows(Statements.slot(slot), within())(_.text("commit_id")) match {
-        case Answer.Done(rows) if rows.size <= 1 => found = Some(rows.headOption)
-        case Answer.Done(_) => throw fault.raise()
+      while (found.isEmpty) client.rows(Statements.slot(slot), within())(_.texts("holders")) match {
+        case Answer.Done(Vector(holders)) if holders.size <= 1 => found = Some(holders.headOption)
+        case Answer.Done(Vector(_)) => throw fault.raise()
         case _ => again()
       }
       found.flatten

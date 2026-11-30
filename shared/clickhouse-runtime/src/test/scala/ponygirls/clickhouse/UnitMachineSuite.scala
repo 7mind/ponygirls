@@ -29,7 +29,8 @@ final class UnitMachineSuite extends munit.FunSuite {
       """{"seq":1,"kind":"commit","key":"00000000000000000001","deleted":0,"body":"","s1":"","s2":"","n1":0,"n2":0,"t1":"0000000000.000000","a1":[],"a2":[],"commit_id":"id-2","prev":0,"void":0,"writer":"id-1","issued_at":"1700000000.000","valid_until":"1700000005.000"}""",
       """{"seq":1,"kind":"item","key":"a","deleted":0,"body":"x","s1":"","s2":"","n1":0,"n2":0,"t1":"0000000000.000000","a1":[],"a2":[],"commit_id":"id-2","prev":0,"void":0,"writer":"id-1","issued_at":"1700000000.000","valid_until":"1700000005.000"}"""))
     assertEquals(commit.request.query, List("query" -> "INSERT INTO control FORMAT JSONEachRow", "database" -> "db", "wait_end_of_query" -> "1", "max_execution_time" -> "20",
-      "async_insert" -> "0", "insert_deduplication_token" -> "slot-1", "insert_deduplicate" -> "1", "max_threads" -> "1", "max_insert_threads" -> "1"))
+      "async_insert" -> "0") ++ ClickHouseClient.OverflowModes.map(_ -> "throw") ++
+      List("insert_deduplication_token" -> "slot-1", "insert_deduplicate" -> "1", "max_threads" -> "1", "max_insert_threads" -> "1"))
   }
 
   test("the next unit of the writer does not register again, opens at the slot it committed and commits in the next") {
@@ -66,7 +67,7 @@ final class UnitMachineSuite extends munit.FunSuite {
 
   test("an empty slot after an acknowledged block: the token is used up, and the unit takes the next slot with the same prev") {
     val b = bench()
-    begin(b, 0).step { case Sent.Commit(1, _, _) => done }.step { case Sent.Slot(Slot1, _) => empty }
+    begin(b, 0).step { case Sent.Commit(1, _, _) => done }.step { case Sent.Slot(Slot1, _) => vacant }
       .step { case Sent.Commit(2, _, _) => done }.step { case Sent.Slot(Slot2, _) => holder("id-2") }
       .step { case Sent.Open => opened(2, Stamp0) }
     assertEquals(b.unit(write), Right("result"))
@@ -122,7 +123,7 @@ final class UnitMachineSuite extends munit.FunSuite {
       (b.unit(write), b)
     }
     val (landed, afterLanded) = exit(holder("id-2"))
-    val (absent, afterAbsent) = exit(empty)
+    val (absent, afterAbsent) = exit(vacant)
     val (taken, afterTaken) = exit(holder("of-another-writer"))
     assertEquals((landed, absent, taken), (Right("result"), Left("store-unavailable"), Left("store-unavailable")))
     List(afterLanded, afterAbsent, afterTaken).foreach { b =>
@@ -149,7 +150,7 @@ final class UnitMachineSuite extends munit.FunSuite {
     def close(constraint: String, afterVoid: WireAnswer): (Either[String, String], Bench) = {
       val b = bench()
       begin(b, 0).step { case Sent.Commit(1, _, _) => lost }.step { case Sent.Commit(1, _, _) => refused(constraint) }
-        .step { case Sent.Slot(Slot1, _) => empty }.step { case Sent.Stamp => rows(s"""{"stamp":${Stamp0 + 7000}}""") }
+        .step { case Sent.Slot(Slot1, _) => vacant }.step { case Sent.Stamp => rows(s"""{"stamp":${Stamp0 + 7000}}""") }
         .step { case Sent.Commit(1, _, _) => done }.step { case Sent.Slot(Slot1, _) => afterVoid }
       (b.unit(write), b)
     }
@@ -157,7 +158,7 @@ final class UnitMachineSuite extends munit.FunSuite {
     val (stale, afterStale) = close("not_stale", holder("id-2/void"))
     val (landed, afterLanded) = close("lease", holder("id-2"))
     val (taken, afterTaken) = close("lease", holder("of-another-writer"))
-    val (usedUp, afterUsedUp) = close("not_stale", empty)
+    val (usedUp, afterUsedUp) = close("not_stale", vacant)
     assertEquals((closed, stale, landed, taken, usedUp), (Left("lease-ended"), Left("unit-too-long"), Right("result"), Left("lease-ended"), Left("unit-too-long")))
     List(afterClosed, afterStale, afterLanded, afterTaken, afterUsedUp).foreach(ended)
     // The void header: alone in its block, under the slot's token, with the unit's session id, a fresh stamp and no lease.
@@ -187,15 +188,15 @@ final class UnitMachineSuite extends munit.FunSuite {
   test("a void header refused `registered` is the restart exit; one of unknown outcome is decided again from the slot") {
     val restarted = bench()
     begin(restarted, 0).step { case Sent.Commit(1, _, _) => lost }.step { case Sent.Commit(1, _, _) => refused("lease") }
-      .step { case Sent.Slot(Slot1, _) => empty }.step { case Sent.Stamp => rows(s"""{"stamp":$Stamp0}""") }.step { case Sent.Commit(1, _, _) => refused("registered") }
-      .step { case Sent.Register("id-3") => done }.step { case Sent.Slot(Slot1, _) => empty }
+      .step { case Sent.Slot(Slot1, _) => vacant }.step { case Sent.Stamp => rows(s"""{"stamp":$Stamp0}""") }.step { case Sent.Commit(1, _, _) => refused("registered") }
+      .step { case Sent.Register("id-3") => done }.step { case Sent.Slot(Slot1, _) => vacant }
     assertEquals(restarted.unit(write), Left("store-unavailable"))
     ended(restarted)
 
     val unknown = bench()
     begin(unknown, 0).step { case Sent.Commit(1, _, _) => lost }.step { case Sent.Commit(1, _, _) => refused("lease") }
-      .step { case Sent.Slot(Slot1, _) => empty }.step { case Sent.Stamp => lost }
-      .step { case Sent.Slot(Slot1, _) => empty }.step { case Sent.Stamp => rows(s"""{"stamp":$Stamp0}""") }.step { case Sent.Commit(1, _, _) => lost }
+      .step { case Sent.Slot(Slot1, _) => vacant }.step { case Sent.Stamp => lost }
+      .step { case Sent.Slot(Slot1, _) => vacant }.step { case Sent.Stamp => rows(s"""{"stamp":$Stamp0}""") }.step { case Sent.Commit(1, _, _) => lost }
       .step { case Sent.Slot(Slot1, _) => holder("id-2/void") }
     assertEquals(unknown.unit(write), Left("lease-ended"))
     ended(unknown)
@@ -205,8 +206,8 @@ final class UnitMachineSuite extends munit.FunSuite {
   test("a 200 that cannot be read is no answer: the block is repeated and the slot read again, and the unit is committed") {
     val b = bench()
     begin(b, 0).step { case Sent.Commit(1, _, _) => foreign }.step { case Sent.Commit(1, _, _) => done }
-      .step { case Sent.Slot(Slot1, _) => rows("""{"commit_id":"id-""") }.step { case Sent.Slot(Slot1, _) => rows("""{"another":"column"}""") }
-      .step { case Sent.Slot(Slot1, _) => rows("""{"commit_id":7}""") }.step { case Sent.Slot(Slot1, _) => foreign }
+      .step { case Sent.Slot(Slot1, _) => rows("""{"holders":["id-""") }.step { case Sent.Slot(Slot1, _) => rows("""{"another":"column"}""") }
+      .step { case Sent.Slot(Slot1, _) => rows("""{"holders":"id-2"}""") }.step { case Sent.Slot(Slot1, _) => foreign }
       .step { case Sent.Slot(Slot1, _) => holder("id-2") }.step { case Sent.Open => opened(1, Stamp0) }
     assertEquals(b.unit(write), Right("result"))
     assertEquals(b.unit(_.head), Right(1L), "the writer goes on: nothing was a fault")
@@ -214,20 +215,34 @@ final class UnitMachineSuite extends munit.FunSuite {
     assertEquals(b.script.commits.size, 2)
   }
 
+  test("a 200 without a row is no answer where an empty result has a meaning: an empty slot and a page of the chain are told by a row") {
+    val b = bench()
+    begin(b, 0).step { case Sent.Commit(1, _, _) => done }.step { case Sent.Slot(Slot1, _) => empty }.step { case Sent.Slot(Slot1, _) => rows("""{"holders":[]}""", """{"holders":[]}""") }
+      .step { case Sent.Slot(Slot1, _) => holder("id-2") }
+    assertEquals(b.unit(write), Right("result"))
+    ended(b)
+    assertEquals(b.script.commits.size, 1, "the block was sent for a second slot")
+    // A page of headers without a row is not "no header": the unit fails, the engine is not at fault.
+    val chain = bench()
+    begin(chain, 3).step { case _: Sent.Headers => empty }.step { case Sent.Open => opened(3, Stamp0) }.step { case _: Sent.Headers => links(1L -> 0L, 2L -> 1L, 3L -> 2L) }
+    assertEquals((chain.unit(write), chain.unit(_.head)), (Left("store-unavailable"), Right(3L)))
+    ended(chain)
+  }
+
   test("in the close and in the restart exit a 200 that cannot be read is no answer either") {
     val closing = bench()
     begin(closing, 0).step { case Sent.Commit(1, _, _) => lost }.step { case Sent.Commit(1, _, _) => refused("lease") }
       .step { case Sent.Slot(Slot1, _) => foreign }
-      .step { case Sent.Slot(Slot1, _) => empty }.step { case Sent.Stamp => rows("""{"stamp":""") }
-      .step { case Sent.Slot(Slot1, _) => empty }.step { case Sent.Stamp => rows("""{"now":1}""") }
-      .step { case Sent.Slot(Slot1, _) => empty }.step { case Sent.Stamp => rows(s"""{"stamp":$Stamp0}""") }
+      .step { case Sent.Slot(Slot1, _) => vacant }.step { case Sent.Stamp => rows("""{"stamp":""") }
+      .step { case Sent.Slot(Slot1, _) => vacant }.step { case Sent.Stamp => rows("""{"now":1}""") }
+      .step { case Sent.Slot(Slot1, _) => vacant }.step { case Sent.Stamp => rows(s"""{"stamp":$Stamp0}""") }
       .step { case Sent.Commit(1, _, _) => foreign }.step { case Sent.Slot(Slot1, _) => holder("id-2/void") }
     assertEquals(closing.unit(write), Left("lease-ended"))
     ended(closing)
     val restarted = bench()
     begin(restarted, 0).step { case Sent.Commit(1, _, _) => lost }.step { case Sent.Commit(1, _, _) => refused("registered") }
       .step { case Sent.Register("id-3") => foreign }.step { case Sent.Register("id-4") => done }
-      .step { case Sent.Slot(Slot1, _) => rows("""{"commit_id":""") }.step { case Sent.Slot(Slot1, _) => holder("id-2") }
+      .step { case Sent.Slot(Slot1, _) => rows("""{"holders":[""") }.step { case Sent.Slot(Slot1, _) => holder("id-2") }
     assertEquals(restarted.unit(write), Right("result"))
     ended(restarted)
   }
@@ -237,7 +252,7 @@ final class UnitMachineSuite extends munit.FunSuite {
     opening.script.step { case Sent.Register("id-1") => done }.step { case Sent.Open => foreign }
     assertEquals(opening.unit(write), Left("store-unavailable"))
     val chain = bench()
-    begin(chain, 3).step { case _: Sent.Headers => rows("""{"seq":1}""") }
+    begin(chain, 3).step { case _: Sent.Headers => rows("""{"slots":[1,2,3],"prevs":[0,1]}""") }
     assertEquals(chain.unit(write), Left("store-unavailable"))
     val registering = bench()
     registering.script.step { case Sent.Register("id-1") => foreign }.step { case Sent.Register("id-2") => done }.step { case Sent.Open => opened(0, Stamp0) }
@@ -401,7 +416,7 @@ final class UnitMachineSuite extends munit.FunSuite {
     broken(3, links(1L -> 0L, 2L -> 1L, 3L -> 1L)) // two headers name the same prev
     broken(3, links(1L -> 0L, 3L -> 2L)) // a header was removed from the middle
     broken(3, links(1L -> 0L, 2L -> 1L)) // the chain ends before the head
-    broken(3, empty) // the head has no header
+    broken(3, links()) // the head has no header
   }
 
   test("a head behind the last known head, and two headers in one slot, are the engine's fault") {
@@ -410,7 +425,7 @@ final class UnitMachineSuite extends munit.FunSuite {
     assertEquals((behind.unit(write), behind.unit(write), behind.unit(write)), (Right("result"), Left("store-fault"), Left("store-fault")))
     ended(behind)
     val doubled = bench()
-    begin(doubled, 0).step { case Sent.Commit(1, _, _) => done }.step { case Sent.Slot(Slot1, _) => rows("""{"commit_id":"id-2"}""", """{"commit_id":"x"}""") }
+    begin(doubled, 0).step { case Sent.Commit(1, _, _) => done }.step { case Sent.Slot(Slot1, _) => holders("id-2", "x") }
     // The block was sent: what became of the unit is not known, and nothing follows it.
     assertEquals((doubled.unit(write), doubled.unit(write)), (Left("outcome-unknown"), Left("store-fault")))
     ended(doubled)

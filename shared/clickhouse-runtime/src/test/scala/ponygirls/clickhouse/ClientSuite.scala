@@ -12,7 +12,11 @@ final class ClientSuite extends munit.FunSuite {
     new ClickHouseClient(wire, "db", limits).execute(statement)
     wire.requests.head
   }
-  private val Common = List("database" -> "db", "wait_end_of_query" -> "1", "max_execution_time" -> "7", "async_insert" -> "0")
+  // Every statement fails at a limit: no profile of the server may answer 200 with a part of a result.
+  private val Common = List("database" -> "db", "wait_end_of_query" -> "1", "max_execution_time" -> "7", "async_insert" -> "0",
+    "timeout_overflow_mode" -> "throw", "timeout_overflow_mode_leaf" -> "throw", "read_overflow_mode" -> "throw", "read_overflow_mode_leaf" -> "throw",
+    "result_overflow_mode" -> "throw", "group_by_overflow_mode" -> "throw", "sort_overflow_mode" -> "throw", "set_overflow_mode" -> "throw",
+    "join_overflow_mode" -> "throw", "transfer_overflow_mode" -> "throw", "distinct_overflow_mode" -> "throw")
 
   test("a statement alone travels in the body, with the bounds of every statement, its settings and its parameters") {
     val request = sent(Statement("SELECT {a:String}, {b:UInt64}", List("a" -> Parameter.Text("x"), "b" -> Parameter.Whole(-5L)), List("max_threads" -> "1"), Payload.Alone))
