@@ -53,19 +53,19 @@ lock, a constraint violation) cannot be implemented there; a port that names the
 | A | `shared/retrieval-*`: backend-neutral index port (`RetrievalUnit`, `RetrievalStore`), in-memory index (`MemoryRetrieval`), worker over the port; 56 cases on both implementations, 11 PostgreSQL-only | `agent/retrieval-port` | on `main` (`fc3a2073`), 2026-11-30 |
 | B | Blabber: no `java.sql` in `ChatTransaction`, domain model or application code (`CallerStanding`); a case on both stores that fails when the standing check is skipped | `agent/blabber-store-port` | on `main` (`fc3a2073`), 2026-11-30 |
 | C | Chronicle: inventory of integration points, guarantees and a port map: `docs/drafts/20261130-1200-chronicle-storage-inventory.md` | `agent/chronicle-storage-inventory` | on `main` (`fc3a2073`), 2026-11-30 |
-| D | Haystack: accounts and retrieval behind one port, `HaystackStorage`; HTTP, account and retrieval suites on both stores (205 cases on both, 144 before) | `agent/haystack-store-ports` | on `agent/storage-ports`, not on `main` (see Log) |
+| D | Haystack: accounts and retrieval behind one port, `HaystackStorage`; HTTP, account and retrieval suites on both stores (205 cases on both, 144 before) | `agent/haystack-store-ports` | on `main` (`ff5e5fac`), 2026-11-30 |
 | E | Manure: search behind `SearchStore`; search and HTTP suites on both stores | `agent/manure-search-port` | on `main` (`572ff479`), 2026-11-30 |
 | E2 | Manure: root binding, root-identity migration and schema bootstrap behind `RootBindingStore` and `RootMigrationStore` (202 Manure cases on both stores, 65 before E) | `agent/manure-root-binding-port` | on `main` (`87c74036`), 2026-11-30 |
-| F0 | Chronicle: one test adapter per backend (`StoreAdapter`, `MemoryAdapter`, `PostgresAdapter`), a shared reset with an ownership interlock | `agent/chronicle-contract-groundwork` | on `agent/storage-ports`, not on `main` (see Log) |
-| F3a | Chronicle: a port-level vocabulary for storage failures, `StorageFailure` (the worker and the HTTP layer stop reading JDBC failures) | `agent/chronicle-storage-failures` | on `agent/storage-ports`, not on `main` (see Log) |
+| F0 | Chronicle: one test adapter per backend (`StoreAdapter`, `MemoryAdapter`, `PostgresAdapter`), a shared reset with an ownership interlock | `agent/chronicle-contract-groundwork` | on `main` (`ff5e5fac`), 2026-11-30 |
+| F3a | Chronicle: a port-level vocabulary for storage failures, `StorageFailure` (the worker and the HTTP layer stop reading JDBC failures) | `agent/chronicle-storage-failures` | on `main` (`ff5e5fac`), 2026-11-30 |
 | F3b | Chronicle: holds and store time in the in-memory archive, one shared decision for failure outcomes, the worker's failure cases on both stores | `agent/chronicle-holds-store-time` | started 2026-11-30 |
-| F1 | Chronicle: the read budget's byte measure defined by the port (Q254), `ReadMaterialization` out of the port signatures | `agent/chronicle-read-budget` | on `agent/storage-ports`, not on `main` |
+| F1 | Chronicle: the read budget's byte measure defined by the port (Q254), `ReadMaterialization` out of the port signatures | `agent/chronicle-read-budget` | on `main` (`ff5e5fac`), 2026-11-30 |
 | S2-E | Step 2: the shared ClickHouse engine (`shared/clickhouse-runtime`: commit protocol of the design's 5.2, snapshot reads, staged tables, an owned test server for Nix and Docker) | `agent/clickhouse-runtime` | started 2026-11-30 |
 | S2-P | Step 2: the design's port changes for the shared libraries and Haystack (read-only entry points, outcome-unknown and conflict failures, bounds, exclusion stated as effect) | `agent/ports-for-second-store` | started 2026-11-30 |
 | F2, F4-F10 | Chronicle: the remaining slices of the inventory, section 6.5 (F2 after F1; F8 after F1 and F2) | | not started |
-| H1 | Chronicle product correction (Q257, option A; Q258): `claimHead` asks for the owner's next candidate when the fenced UPDATE changes no row | `agent/claim-head-next-candidate` | on `agent/storage-ports`, not on `main` |
-| H2 | Blabber test correction for `EmberSuite` (Q259: setup in process, last wait `count == 0`, the fixture owns its HTTP client) | `agent/ember-suite-own-connection` | on `agent/storage-ports`, not on `main` |
-| G1 | `shared/service-auth`: the in-memory storage implementations in main code; Haystack and Blabber without a test-to-test dependency; ports and PostgreSQL building blocks named in its README | `agent/service-auth-memory-main` | on `agent/storage-ports`, not on `main` (see Log) |
+| H1 | Chronicle product correction (Q257, option A; Q258): `claimHead` asks for the owner's next candidate when the fenced UPDATE changes no row | `agent/claim-head-next-candidate` | on `main` (`ff5e5fac`), 2026-11-30 |
+| H2 | Blabber test correction for `EmberSuite` (Q259: setup in process, last wait `count == 0`, the fixture owns its HTTP client) | `agent/ember-suite-own-connection` | on `main` (`ff5e5fac`), 2026-11-30 |
+| G1 | `shared/service-auth`: the in-memory storage implementations in main code; Haystack and Blabber without a test-to-test dependency; ports and PostgreSQL building blocks named in its README | `agent/service-auth-memory-main` | on `main` (`ff5e5fac`), 2026-11-30 |
 | G2 | `shared/service-auth`: the PostgreSQL building blocks in a package of their own (imports in all four services; after F3a, to avoid conflicts in Chronicle) | | not started |
 | G3 | Manure: its hand-written in-memory accounts replaced by the library's logic over in-memory rows (needs a public facade in the library; G1's report lists the steps) | | not started |
 
@@ -174,6 +174,17 @@ from it and are merged into it; it is merged into `main` after `scripts/verify a
   H2 and the documents.
 - Evidence that lived in ignored directories of slice worktrees is kept, untracked, under
   `.local/storage-ports/evidence/` (H1, F1, H2). The traces of E2 were lost with its worktree.
+- 2026-11-30 20:38 UTC: **landed**: `main` `8319b0a4` -> `ff5e5fac` (D, F0, G1, F3a, F1, H1, H2, the two
+  diagnoses, the ClickHouse design). Evidence, all on the clean detached tree `ff5e5fac` under the shared locks
+  (logs under `.local/storage-ports/landing-ff5e5fac-1` and `-2`, untracked):
+  - `scripts/verify all`: exit 0, 18 member checks built, 36 reused. Built fresh, because the corrections changed
+    their inputs, and passed: `chronicle-backend-full` (171 suites, 1,547 cases) and `blabber-jvm` (20 suites, 670
+    cases), the two checks that had failed on earlier trees.
+  - `scripts/restart-acceptance.sh POOL` (rule set r7 rev 5.1, the registered calibration): 8 of 8 cases PASS.
+  - the native indexing-recovery acceptance of `chronicle/tests`: 1 of 1 passed.
+  The first landing run stopped before the restart acceptance ran: the integrator's script did not pass
+  `RESTART_ACC_CALIBRATION` and the acceptance script ended as a usage error (exit 2); nothing was landed. The
+  second run reused all 54 members of the verification (same tree) and ran the two on-demand checks.
 
 ## Owner decisions
 
