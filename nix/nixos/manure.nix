@@ -399,7 +399,7 @@ in
     maxSessionsGlobal = lib.mkOption { type = lib.types.ints.positive; default = 1000; description = "Concurrent uploading artifacts total."; };
     maxGrantsPerArtifact = lib.mkOption { type = lib.types.ints.positive; default = 10000; description = "Grant cookies per artifact (oldest evicted)."; };
     rateLimitPerMin = lib.mkOption { type = lib.types.ints.positive; default = 600; description = "Per-principal API mutation budget."; };
-    unlockRatePerMin = lib.mkOption { type = lib.types.ints.positive; default = 10; description = "Per artifact + socket-peer-IP password attempts."; };
+    unlockRatePerMin = lib.mkOption { type = lib.types.ints.positive; default = 10; description = "Password attempts per minute per artifact and client: an IPv4 address or an IPv6 /64, the right-most X-Forwarded-For element from a trusted proxy, otherwise the socket peer."; };
     loginRatePerMinPerIp = lib.mkOption { type = lib.types.ints.positive; default = 10; description = "Password sign-in attempts per client a minute that do not end signed in; the client is the right-most X-Forwarded-For element from a trusted proxy, else the socket peer."; };
     sweepInterval = lib.mkOption { type = lib.types.ints.positive; default = 300; description = "Expired/orphan sweeper period (s)."; };
     incompleteSessionTtl = lib.mkOption { type = lib.types.ints.positive; default = 86400; description = "Idle uploading sessions become sweepable (s)."; };
