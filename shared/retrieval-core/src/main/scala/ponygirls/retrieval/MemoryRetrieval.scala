@@ -1,0 +1,366 @@
+package ponygirls.retrieval
+
+import io.circe.Json
+import java.math.{MathContext,RoundingMode}
+import java.nio.charset.StandardCharsets.UTF_8
+import java.time.Instant
+import java.time.temporal.ChronoUnit
+import java.util.{Base64,Locale,UUID}
+
+/** The indexing preferences of accounts, as an account-controlled [[MemoryRetrieval]] reads them at each call. */
+trait IndexingAllowance {
+  /** Whether the account allows its content to be indexed and found now. */
+  def allows(owner: String): Boolean
+  /** Grows at each change of `allows(owner)` and never falls: a claim taken before a change is not current after it,
+    * also when the account allows again. */
+  def epoch(owner: String): Long
+}
+
+/** The hand-written in-memory index: the whole of [[RetrievalUnit]] over immutable rows, one unit of work at a time; a
+  * unit that fails leaves the rows untouched. It refuses what the PostgreSQL index refuses. Tests and local
+  * experiments only: nothing survives the process.
+  *
+  * `rows`: what the index stores. Indexes over the same rows and namespace see the same sources, as two PostgreSQL
+  * indexes of one database do: an index with another profile (a restart with another embedding space or corpus
+  * policy), or an account-controlled index over rows written by one that was not. `candidatesPerLeg`: the candidate
+  * window of a leg of a semantic or hybrid query. `indexing`: the accounts' preferences; None for an index that is
+  * not account-controlled. `clock`: the store's clock, which measures leases and the expiry of a claimed source.
+  *
+  * Where it differs from PostgreSQL, and what therefore stays in the PostgreSQL-only suites:
+  *  - Words. A chunk matches a text when each word of the text (runs of letters and digits, compared without case) is
+  *    one of its words; its lexical score is the number of its words that are words of the text. PostgreSQL stems
+  *    words, drops stop words, reads `"phrases"`, `or` and `-word` in the text and ranks by cover density: which
+  *    chunks match such texts, and every lexical score, differ.
+  *  - Vectors. The semantic leg is always the exact scan; PostgreSQL's approximate index and the count that selects it
+  *    do not exist here. Distances are computed in double precision over the single-precision components, where
+  *    PostgreSQL computes in single precision: scores agree to single precision only, sources at nearly equal
+  *    distances can change places, and components whose squares leave single precision (beyond about 1e19, below
+  *    about 1e-23) give PostgreSQL a distance of 1 or none at all where this one stays exact.
+  *  - Fusion. A hybrid score is a sum of two reciprocal ranks, in double precision here and of two 20-digit decimals
+  *    in PostgreSQL: scores agree to about 16 digits, and two sums that are the same fraction (1/61 and 1/122+1/122)
+  *    can order differently.
+  *  - Order among equal scores and of claims is by the base64url form of the id, compared by code unit; PostgreSQL
+  *    compares the same form under the database's collation (the same order under a `C` collation).
+  *  - Time and concurrency. Units of work run one at a time and a call takes no time: lock waits, a claim that skips a
+  *    source another transaction holds, and a lease that ends during a publication do not occur.
+  *  - Refusals. An owner id that is not encodable is `invalid` here and a failure of the account library in
+  *    PostgreSQL. NUL in a query text is `invalid` here and, as in the job id, run or profile of a claim or the
+  *    generation of a hit, a failure of the database in PostgreSQL. PostgreSQL knows the chunks of a version by a
+  *    digest of their UTF-8 bytes, so chunks that differ only in text that is not encodable are the same version to
+  *    it and a `conflict` here. The size limits of PostgreSQL's rows, indexes, numbers and times are not modelled. */
+final class MemoryRetrieval(val namespace: String,val profile: Option[RetrievalProfile],candidatesPerLeg: Int,indexing: Option[IndexingAllowance],rows: MemoryRetrieval.Rows,clock: () => Instant) {
+  import MemoryRetrieval.*
+  RetrievalChecks(candidatesPerLeg>0,"config","candidate window must be positive")
+  RetrievalChecks.text(namespace,128)
+  profile.foreach(_.validate())
+  val controlsIndexing: Boolean = indexing.nonEmpty
+
+  /** Runs `work` as one unit of work: alone, on the rows as the units before it left them; they change only when it
+    * returns. A unit inside another unit of the same rows is refused. */
+  def unit[A](work: RetrievalUnit => A): A = rows.exclusive(namespace) { before =>
+    val view=new View(before)
+    val result=work(view)
+    (view.rows,result)
+  }
+
+  private def rankingLimit(mode: RetrievalMode): Int = if(mode==RetrievalMode.Hybrid) candidatesPerLeg*2 else candidatesPerLeg
+  private def allowed(owners: Set[String]): Boolean = indexing.forall(policy => owners.nonEmpty && owners.forall(policy.allows))
+  private def epochOf(owners: Set[String]): Long = indexing.fold(0L)(policy => owners.iterator.map(policy.epoch).sum)
+  /** The fence of the owners' preferences; None while the index is account-controlled and they do not all allow. */
+  private def preferenceEpoch(owners: Set[String]): Option[Long] = Option.when(allowed(owners))(epochOf(owners))
+  private def executable(claim: WorkClaim): RetrievalProfile = profile.filter(_.id==claim.profile).getOrElse(throw RetrievalError("unavailable","retrieval profile not executable"))
+  private def lease(seconds: Int): Unit = RetrievalChecks(seconds>0 && seconds<=RetrievalUnit.MaxLeaseSeconds,"invalid","invalid retrieval lease")
+  /** The checks of a query's principals and filters that precede every read. */
+  private def checked(query: RetrievalQuery): Unit = {
+    Principals.check(query.principals)
+    query.principals.values.foreach(encodable)
+    query.filters.foreach { case AttributeFilter.Equal(_,value) => encodable(value.value) }
+  }
+  private def inScope(query: RetrievalQuery,source: Source): Boolean =
+    source.eligible && (query.includeArchived || !source.archived) && source.expiresAt.forall(_.value>query.now.value) &&
+      source.audience.exists(query.principals.values) && query.filters.forall { case AttributeFilter.Equal(key,value) => source.attributes.contains(ProjectionAttribute(key,value)) }
+
+  private final class View(var rows: Namespace) extends RetrievalUnit {
+    def put(source: SourceProjection): Unit = {
+      RetrievalChecks(source.id.nonEmpty && source.version.nonEmpty && source.chunks.size<=RetrievalUnit.MaxSourceChunks && source.chunks.map(_.id).distinct.size==source.chunks.size,"invalid","invalid source projection")
+      RetrievalChecks(source.attributes.map(_.key).distinct.size==source.attributes.size,"invalid","duplicate projection attribute")
+      val owners=if(controlsIndexing) source.owners else Set.empty[String]
+      (List(source.id,source.version)++owners).foreach(encodable)
+      val target=profile.fold("")(_.id)
+      val old=rows.sources.get(source.id)
+      old.foreach { held =>
+        RetrievalChecks(held.version!=source.version || held.input==source.chunks,"conflict","source version reused with different retrieval content")
+        RetrievalChecks(!controlsIndexing || held.version!=source.version || held.owners.isEmpty || held.owners==owners,"conflict","source version reused with different indexing owners")
+      }
+      val changed=old.forall(held => held.version!=source.version || held.targetProfile!=target || held.headGeneration.isEmpty)
+      (source.attributes.map(_.value.value)++source.audience).foreach(encodable)
+      if(changed) source.chunks.foreach(chunk => (List(chunk.id,chunk.text,chunk.provenance.field)++chunk.provenance.pointer).foreach(encodable))
+      val projected=old.getOrElse(Source(source.version,source.chunks,target,0L,"",None,true,false,None,Set.empty,false,Set.empty,Vector.empty,Nil))
+        .copy(eligible=source.eligible,archived=source.archived,expiresAt=source.expiresAt,owners=owners,audience=source.audience,attributes=source.attributes)
+      if(changed) {
+        // A head whose owners do not all allow indexing is parked: what was indexed before stays beside it.
+        val parked= !allowed(owners)
+        val head=projected.copy(version=source.version,input=source.chunks,targetProfile=target,epoch=projected.epoch+1,headGeneration=newId(),headParked=parked,indexed=if(parked) projected.indexed else source.chunks)
+        val superseded=rows.jobs.map((id,job) => id -> (if(job.source==source.id && job.state!=JobState.Complete) job.copy(state=JobState.Superseded,fence=job.fence+1) else job))
+        rows=rows.copy(sources=rows.sources.updated(source.id,head),jobs=profile.fold(superseded)(p => superseded.updated(newId(),Job.queued(source.id,head.epoch,p.id))))
+      } else rows=rows.copy(sources=rows.sources.updated(source.id,if(projected.headParked && allowed(owners)) projected.materialized else projected))
+    }
+    def backfillPublishedOwners(id: String)(ownersForVersion: String => Set[String]): Unit = if(controlsIndexing) {
+      encodable(id)
+      for {
+        source <- rows.sources.get(id)
+        published <- source.published
+        generation <- rows.generations.get(published) if generation.owners.isEmpty
+      } {
+        val owners=ownersForVersion(generation.version)
+        owners.foreach(encodable)
+        if(owners.nonEmpty) rows=rows.copy(generations=rows.generations.updated(published,generation.copy(owners=owners)))
+        else profile.foreach { p =>
+          // No replacement is outstanding when the job of the head is complete: the head is what was published.
+          if(source.targetProfile==p.id && source.owners.nonEmpty && rows.jobs.values.exists(job => job.source==id && job.epoch==source.epoch && job.state==JobState.Complete))
+            rows=rows.copy(sources=rows.sources.updated(id,source.copy(epoch=source.epoch+1)),jobs=rows.jobs.updated(newId(),Job.queued(id,source.epoch+1,p.id)))
+        }
+      }
+    }
+    def remove(id: String): Unit = {
+      encodable(id)
+      rows.sources.get(id).foreach { source =>
+        rows=Namespace(
+          rows.sources.updated(id,source.copy(eligible=false,epoch=source.epoch+1,published=None,headGeneration="",headParked=false,audience=Set.empty,indexed=Nil)),
+          rows.jobs.map((jobId,job) => jobId -> (if(job.source==id) job.copy(state=JobState.Superseded,fence=job.fence+1) else job)),
+          rows.generations,rows.chunks-id)
+      }
+    }
+    def purge(id: String): Unit = {
+      encodable(id)
+      rows=Namespace(rows.sources-id,rows.jobs.filterNot((_,job) => job.source==id),rows.generations.filterNot((_,generation) => generation.source==id),rows.chunks-id)
+    }
+    def claim(leaseSeconds: Int,now: Instant): Option[WorkClaim] = {
+      lease(leaseSeconds)
+      val at=clock()
+      // Back-off is kept to the microsecond and `now` read to the nearest one; the source's expiry is compared exactly.
+      val retry=(if(now.getNano%NanosPerMicro>=NanosPerMicro/2) now.plusNanos(NanosPerMicro) else now).truncatedTo(ChronoUnit.MICROS)
+      profile.flatMap { p =>
+        def due(source: Source,job: Job): Boolean = job.epoch==source.epoch && job.profile==source.targetProfile && (job.state match {
+          case JobState.Queued => job.notBefore.forall(!_.isAfter(retry))
+          case JobState.Running => job.leaseUntil.exists(_.isBefore(at)) || (controlsIndexing && !job.preferenceEpoch.contains(epochOf(source.owners)))
+          case JobState.Complete | JobState.Superseded => false
+        })
+        val claimable=for {
+          (jobId,job) <- rows.jobs.toList
+          source <- rows.sources.get(job.source)
+          if source.targetProfile==p.id && source.eligible && source.expiresAt.forall(_.value>EpochSeconds.fromInstant(now).value) && allowed(source.owners) && due(source,job)
+        } yield (jobId,job,source)
+        claimable.sortBy((_,job,_) => key(job.source)).headOption.map { (jobId,job,source) =>
+          val policy=epochOf(source.owners)
+          val running=job.copy(state=JobState.Running,attempts=job.attempts+1,fence=job.fence+1,preferenceEpoch=Some(policy),notBefore=None,leaseUntil=Some(at.plusSeconds(leaseSeconds)))
+          rows=rows.copy(jobs=rows.jobs.updated(jobId,running))
+          WorkClaim(jobId,job.source,source.version,job.epoch,running.fence,job.run,job.profile,if(source.headParked) source.input else source.indexed,running.attempts,policy)
+        }
+      }
+    }
+    private def current(claim: WorkClaim,at: Instant): Boolean = {
+      encodable(claim.sourceId); encodable(claim.version)
+      rows.sources.get(claim.sourceId).exists { source =>
+        source.epoch==claim.epoch && source.targetProfile==claim.profile && source.eligible && source.version==claim.version && source.input==claim.chunks &&
+          source.expiresAt.forall(_.value>EpochSeconds.fromInstant(at).value) && preferenceEpoch(source.owners).contains(claim.preferenceEpoch)
+      } && rows.jobs.get(claim.jobId).exists { job =>
+        job.source==claim.sourceId && job.epoch==claim.epoch && job.profile==claim.profile && job.fence==claim.fence && job.run==claim.run &&
+          (!controlsIndexing || job.preferenceEpoch.contains(claim.preferenceEpoch)) && job.state==JobState.Running && job.leaseUntil.exists(_.isAfter(at))
+      }
+    }
+    private def requireCurrent(claim: WorkClaim,at: Instant): Unit = RetrievalChecks(current(claim,at),"stale-claim","retrieval claim no longer current")
+    def requireCurrent(claim: WorkClaim): Unit = requireCurrent(claim,clock())
+    def renew(claim: WorkClaim,leaseSeconds: Int): Unit = {
+      val at=clock()
+      requireCurrent(claim,at); lease(leaseSeconds)
+      rows=rows.copy(jobs=rows.jobs.updated(claim.jobId,rows.jobs(claim.jobId).copy(leaseUntil=Some(at.plusSeconds(leaseSeconds)))))
+    }
+    def accepted(claim: WorkClaim,firstOrdinal: Int,count: Int): Option[List[List[Double]]] = {
+      requireCurrent(claim,clock())
+      RetrievalChecks(firstOrdinal>=0 && count>0 && firstOrdinal.toLong+count<=claim.chunks.size,"invalid","invalid accepted batch range")
+      val held=rows.jobs(claim.jobId).accepted
+      val found=(firstOrdinal until firstOrdinal+count).toList.flatMap(held.get)
+      Option.when(found.size==count)(found.map(_.vector))
+    }
+    def accept(claim: WorkClaim,firstOrdinal: Int,vectors: List[List[Double]]): Unit = {
+      requireCurrent(claim,clock())
+      val p=executable(claim)
+      RetrievalChecks(firstOrdinal>=0 && vectors.nonEmpty && firstOrdinal.toLong+vectors.size<=claim.chunks.size,"invalid","invalid accepted batch range")
+      val job=rows.jobs(claim.jobId)
+      val accepted=vectors.zipWithIndex.foldLeft(job.accepted) { case (held,(vector,i)) =>
+        val offered=Accepted(stored(vector,p.space.dimensions),RetrievalChecks.hash(Json.arr(vector.map(Json.fromDoubleOrNull)*).noSpaces))
+        val kept=held.getOrElse(firstOrdinal+i,offered)
+        RetrievalChecks(kept.digest==offered.digest,"conflict","accepted embedding batch changed")
+        held.updated(firstOrdinal+i,kept)
+      }
+      rows=rows.copy(jobs=rows.jobs.updated(claim.jobId,job.copy(accepted=accepted)))
+    }
+    def publish(claim: WorkClaim): String = {
+      encodable(claim.sourceId); encodable(claim.version)
+      val completed=for {
+        source <- rows.sources.get(claim.sourceId)
+        if source.epoch==claim.epoch && source.version==claim.version && source.input==claim.chunks && source.targetProfile==claim.profile && source.eligible
+        job <- rows.jobs.get(claim.jobId)
+        if job.source==claim.sourceId && job.fence==claim.fence && job.run==claim.run && job.state==JobState.Complete && (!controlsIndexing || job.preferenceEpoch.contains(claim.preferenceEpoch))
+        if preferenceEpoch(source.owners).contains(claim.preferenceEpoch)
+        generation <- source.published
+      } yield generation
+      completed.getOrElse {
+        requireCurrent(claim,clock())
+        val p=executable(claim)
+        val job=rows.jobs(claim.jobId)
+        RetrievalChecks(job.accepted.size==claim.chunks.size,"incomplete-generation","cannot publish partial retrieval generation")
+        val generation=newId()
+        val source=rows.sources(claim.sourceId)
+        val head=if(controlsIndexing && source.headParked) source.materialized else source
+        val chunks=head.indexed.zipWithIndex.flatMap((chunk,ordinal) => job.accepted.get(ordinal).map(accepted => Embedded(chunk,accepted.vector)))
+        rows=Namespace(rows.sources.updated(claim.sourceId,head.copy(published=Some(generation))),
+          rows.jobs.updated(claim.jobId,job.copy(state=JobState.Complete,leaseUntil=None)),
+          rows.generations.updated(generation,Generation(claim.sourceId,head.version,p.id,p.space.id,head.owners)),
+          rows.chunks.updated(claim.sourceId,Publication(generation,p.id,chunks)))
+        generation
+      }
+    }
+    def fail(claim: WorkClaim,now: Instant): Option[Instant] = Option.when(current(claim,clock())) {
+      val retryAt=now.plusNanos(RetrievalUnit.retryDelay(claim.attempt).toNanos).truncatedTo(ChronoUnit.MICROS)
+      rows=rows.copy(jobs=rows.jobs.updated(claim.jobId,rows.jobs(claim.jobId).copy(state=JobState.Queued,leaseUntil=None,notBefore=Some(retryAt))))
+      retryAt
+    }
+    def search(query: RetrievalQuery,vector: Option[List[Double]]): RetrievalPage = {
+      Principals.check(query.principals)
+      RetrievalChecks(query.text.length<=RetrievalUnit.MaxQueryLength && query.offset>=0 && query.limit>=1 && query.filters.size<=RetrievalUnit.MaxFilters,"invalid","invalid retrieval query")
+      val semantic=query.mode!=RetrievalMode.Lexical
+      RetrievalChecks(!semantic || query.offset<rankingLimit(query.mode),"invalid","offset exceeds candidate ranking window")
+      checked(query)
+      // PostgreSQL meets a text it cannot hold only when it runs the query, after the checks of the mode.
+      def held: Text = {
+        RetrievalChecks(!query.text.contains('\u0000'),"invalid","invalid retrieval query")
+        new Text(query.text)
+      }
+      val scoped=rows.sources.toList.filter((_,source) => inScope(query,source))
+      if(!semantic) {
+        val text=held
+        val found=for {
+          (id,source) <- scoped if allowed(source.owners)
+          // An account-controlled index reads a parked head as it was written; what was indexed before is another version.
+          chunks=if(controlsIndexing && source.headParked) source.input else source.indexed
+          (chunk,score) <- chunks.flatMap(chunk => text.score(chunk.text).map(chunk -> _)).sortBy((chunk,score) => (-score,key(chunk.id))).headOption
+        } yield RetrievalHit(id,source.version,source.headGeneration,None,None,chunk,score)
+        val ordered=found.sortBy(hit => (-hit.score,key(hit.id)))
+        RetrievalPage(ordered.drop(query.offset).take(query.limit),ordered.size.toLong,CountScope.ExactMatches,None,0L)
+      } else {
+        val p=profile.getOrElse(throw RetrievalError.unavailable(UnavailableReason.NotConfigured))
+        val wanted=stored(vector.getOrElse(throw RetrievalError.unavailable(UnavailableReason.EmbeddingFailed)),p.space.dimensions)
+        val text=held
+        def served(source: Source): Option[(String,Generation)] = source.published.flatMap(id => rows.generations.get(id).map(id -> _)).filter((_,generation) => generation.profile==p.id && allowed(generation.owners))
+        val pending=scoped.count((_,source) => allowed(source.owners) && !served(source).exists((_,generation) => generation.version==source.version))
+        val published=for {
+          (id,source) <- scoped
+          (generationId,generation) <- served(source).toList
+          publication <- rows.chunks.get(id).toList if publication.generation==generationId && publication.profile==p.id
+          embedded <- publication.chunks
+        } yield Candidate(s"${key(id)}:${key(embedded.chunk.id)}",key(id),RetrievalHit(id,generation.version,generationId,Some(publication.profile),Some(generation.space),embedded.chunk,0.0),
+          text.score(embedded.chunk.text).getOrElse(0.0),Vectors.cosineDistance(embedded.vector,wanted))
+        // The window keeps each source's nearest chunk; the lexical leg of a hybrid query adds the best matching chunks.
+        val nearest=published.groupBy(_.source).values.map(_.minBy(candidate => (candidate.distance,candidate.id))).toList.sortBy(candidate => (candidate.distance,candidate.source)).take(candidatesPerLeg)
+        val matching=if(query.mode==RetrievalMode.Hybrid && query.text.nonEmpty)
+          published.filter(_.lexical>0).sortBy(candidate => (-candidate.lexical,candidate.id)).take(candidatesPerLeg) else Nil
+        val candidates=(nearest++matching).distinctBy(_.id)
+        val byId=candidates.map(candidate => candidate.id -> candidate).toMap
+        val ranked=Fusion.rank(candidates.map(candidate => Fusion.Candidate(candidate.id,candidate.source,candidate.lexical,candidate.distance)),query.mode)
+        RetrievalPage(ranked.drop(query.offset).take(query.limit).map(r => byId(r.candidate.id).hit.copy(score=r.score)),ranked.size.toLong,CountScope.CandidateWindow,Some(rankingLimit(query.mode)),pending.toLong)
+      }
+    }
+    def visible(query: RetrievalQuery,id: String): Boolean = visibleSource(query,id,None)
+    def visible(query: RetrievalQuery,hit: RetrievalHit): Boolean = visibleSource(query,hit.id,Some(hit))
+    private def visibleSource(query: RetrievalQuery,id: String,hit: Option[RetrievalHit]): Boolean = {
+      checked(query)
+      def scoped(found: Source => Boolean): Boolean = {
+        encodable(id)
+        rows.sources.get(id).filter(inScope(query,_)).exists(found)
+      }
+      def pinned(): Unit = hit.foreach(named => encodable(named.version))
+      if(!controlsIndexing) scoped(_ => true)
+      else if(query.mode==RetrievalMode.Lexical) {
+        pinned()
+        scoped(source => allowed(source.owners) && hit.forall(named => source.version==named.version && source.headGeneration==named.generation))
+      }
+      else profile.exists { p =>
+        pinned()
+        scoped(source => source.published.exists(published => rows.generations.get(published).exists { generation =>
+          generation.profile==p.id && allowed(generation.owners) && hit.forall(named => published==named.generation && generation.version==named.version)
+        }))
+      }
+    }
+  }
+}
+object MemoryRetrieval {
+  private enum JobState { case Queued, Running, Complete, Superseded }
+  /** `vector`: as stored, in single precision; `digest`: of the vector as it was offered. */
+  private final case class Accepted(vector: List[Double],digest: String)
+  /** One job per source and epoch; `fence` counts its claims and supersessions, `run` never changes. */
+  private final case class Job(source: String,epoch: Long,profile: String,run: String,state: JobState,fence: Long,attempts: Int,leaseUntil: Option[Instant],notBefore: Option[Instant],preferenceEpoch: Option[Long],accepted: Map[Int,Accepted])
+  private object Job {
+    def queued(source: String,epoch: Long,profile: String): Job = Job(source,epoch,profile,newId(),JobState.Queued,0L,0,None,None,None,Map.empty)
+  }
+  /** What a publication was built from: `owners` are those of that version, empty when written by an index that was not account-controlled. */
+  private final case class Generation(source: String,version: String,profile: String,space: String,owners: Set[String])
+  private final case class Embedded(chunk: InputChunk,vector: List[Double])
+  /** The published chunks of one source: those of one generation, replaced as a whole. */
+  private final case class Publication(generation: String,profile: String,chunks: List[Embedded])
+  /** `input`: the chunks of `version`, kept after `remove`. `indexed`: the chunks lexical queries read, those of an earlier
+    * version while `headParked`. `headGeneration`: names the head for the delivery of a lexical hit; empty after `remove`. */
+  private final case class Source(version: String,input: List[InputChunk],targetProfile: String,epoch: Long,headGeneration: String,published: Option[String],
+    eligible: Boolean,archived: Boolean,expiresAt: Option[EpochSeconds],owners: Set[String],headParked: Boolean,audience: Set[String],attributes: Vector[ProjectionAttribute],indexed: List[InputChunk]) {
+    def materialized: Source = copy(headParked=false,indexed=input)
+  }
+  private final case class Namespace(sources: Map[String,Source],jobs: Map[String,Job],generations: Map[String,Generation],chunks: Map[String,Publication])
+  private final case class Candidate(id: String,source: String,hit: RetrievalHit,lexical: Double,distance: Double)
+
+  /** What indexes store: the rows of every namespace, changed by one unit of work at a time. */
+  final class Rows {
+    private var namespaces=Map.empty[String,Namespace]
+    private var open=false
+    private[MemoryRetrieval] def exclusive[A](namespace: String)(work: Namespace => (Namespace,A)): A = synchronized {
+      if(open) throw new IllegalStateException("memory retrieval invariant: a unit of work inside another")
+      open=true
+      try {
+        val (after,result)=work(namespaces.getOrElse(namespace,Namespace(Map.empty,Map.empty,Map.empty,Map.empty)))
+        namespaces=namespaces.updated(namespace,after)
+        result
+      } finally open=false
+    }
+  }
+
+  private def newId(): String = UUID.randomUUID().toString
+  /** The form ids are ordered by. */
+  private def key(value: String): String = Base64.getUrlEncoder.withoutPadding.encodeToString(value.getBytes(UTF_8))
+  private def encodable(value: String): Unit = RetrievalChecks(UTF_8.newEncoder().canEncode(value),"invalid","invalid Unicode retrieval value")
+  private val NanosPerMicro = 1000
+  /** Decimal digits that tell any two single-precision numbers apart. */
+  private val SinglePrecisionDigits = 9
+  /** The vector as the index keeps it: each component the single-precision number nearest to its decimal form, read
+    * back as PostgreSQL prints that number, by the shortest decimal that names it. */
+  private def stored(vector: List[Double],dimensions: Int): List[Double] = {
+    Vectors.validate(vector,dimensions)
+    vector.map { component =>
+      val single=java.lang.Float.parseFloat(component.toString)
+      if(single==0.0f) single.toDouble
+      else {
+        val exact=new java.math.BigDecimal(single.toDouble)
+        (1 to SinglePrecisionDigits).iterator.map(digits => exact.round(new MathContext(digits,RoundingMode.HALF_EVEN))).find(_.floatValue==single).get.doubleValue
+      }
+    }
+  }
+  private val WordSeparator = "[^\\p{L}\\p{N}]+"
+  private def words(text: String): Vector[String] = text.toLowerCase(Locale.ROOT).split(WordSeparator).toVector.filter(_.nonEmpty)
+  /** The text of a query. An empty text matches every chunk with score 0; a text without a word matches none. */
+  private final class Text(text: String) {
+    private val wanted=words(text).toSet
+    def score(chunk: String): Option[Double] =
+      if(text.isEmpty) Some(0.0)
+      else if(wanted.isEmpty) None
+      else { val held=words(chunk); Option.when(wanted.subsetOf(held.toSet))(held.count(wanted).toDouble) }
+  }
+}

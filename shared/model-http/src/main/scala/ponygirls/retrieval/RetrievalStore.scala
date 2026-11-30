@@ -17,3 +17,12 @@ trait RetrievalStore {
     * run or finish); None for an error of any other kind. Never a text of the failure. */
   def failureCode(error: Throwable): Option[String]
 }
+object RetrievalStore {
+  /** The in-memory index as a store: tests and local experiments only. */
+  def memory(index: MemoryRetrieval): RetrievalStore = new RetrievalStore {
+    def namespace: String = index.namespace
+    def controlsIndexing: Boolean = index.controlsIndexing
+    def unit[A](work: RetrievalUnit => A): IO[A] = IO.blocking(index.unit(work))
+    def failureCode(error: Throwable): Option[String] = None
+  }
+}
