@@ -1441,14 +1441,17 @@ specification; in one line each:
 - K10: configured accounts are untouched; A, C and E of the note are not built.
 - K11: Manure's artifact-unlock key is the artifact with the client bucket of the resolved client address.
 - K13: every locked attempt with a code makes exactly one derivation and exactly one write of the row, the row written
-  unchanged where nothing is recorded, so that neither the password's correctness nor the code counter's lock shows in
-  the attempt's cost; an attempt without a code writes nothing.
+  unchanged where nothing is recorded; an attempt without a code writes nothing. Read with K18.
 - K14: a count is never dropped to keep an answer equal: a failing write answers the service's `unavailable`, alike for
   every code-carrying locked attempt; under it a locked account differs from an unknown name (recorded below).
 - K15: a wrong password with a valid code counts, as built; the code-only capability it gives is recorded below; the
   owner accepted it (Q249).
 - K16: a recovery lock ends by time, an administrator's reset, or the signed-in replacement of the authenticator.
 - K17: Manure's sentence says that clients no longer share one attempt counter, and keeps the full-table rule.
+- K18: the cost of a code-carrying locked attempt is one derivation and one write of the row whatever the factors, plus,
+  for the failure that starts or renews the code lock, its audit record written before the reply (`AccountReplies.write`);
+  the shared audit-before-reply rule is not changed here.
+- K19: a locked attempt that carries a code makes the server write a row; at `main` an attempt during a lock wrote nothing.
 
 **What changed.** `ImperativeAccounts.imperativeLogin` takes the locked path before `passwordProof` when the row's
 password lock holds: without a code it answers as `unknown` does; with one, the private `lockedLogin` applies K3 with
@@ -1461,19 +1464,21 @@ the limits list), `manure/docs/account-auth.md`, `blabber/README.md`, the NixOS 
 
 **Tests.** The shared module: `ImperativeAccountApiSuite` "while the password lock holds, every sign-in answers as an
 unknown account does after one derivation; with a code it writes the row exactly once, without one not at all, and
-changes only what its row of the table says" (every row, the hasher's inputs and the rows written counted), "… five
+that write is the complete expected row, no other row changing" (every row, the hasher's inputs and the complete rows
+written and stored compared), "… five
 right passwords with wrong codes lock the code counter with one audit event; every attempt with a code, before and after,
 costs one derivation and one write, and no reply shows the lock", "without a lock on the password, the code counter's lock answers at the second
 step rate-limited with its Retry-After", "recovery while its lock holds answers as an unknown account's recovery …",
 "a signed-in caller's proofs keep rate-limited with Retry-After during their locks …", and the changed "login: …"
 case; the account contract (memory and PostgreSQL) cases 7 and 9 (changed), 18 (a wrong password with a valid code,
-both wrong), 19 (the accepted row, `totpRequired` off, pending) and 20 (the code counter through the locked path, an
-unopenable secret). Over HTTP: Haystack `AccountHttpTest`, Blabber `AccountsContract` (memory and PostgreSQL), Manure
+both wrong), 19 (the accepted row, `totpRequired` off, pending), 20 (the code counter through the locked path, an
+unopenable secret) and 21 (a spent code inside the window during the lock: refused, no session, one code failure). Over HTTP: Haystack `AccountHttpTest`, Blabber `AccountsContract` (memory and PostgreSQL), Manure
 `AccountHttpCharacterisationSuite`, each "a sign-in of an in-service account whose password lock holds answers as one
 of an unknown name …"; Chronicle `LoginAttemptsHttpTest` "… a locked account answers as an unknown name" on both
 routes, and "… while the password lock holds and the account row cannot be written, every attempt with a code answers
-alike, unavailable with Retry-After; one without a code answers as an unknown name; nothing of them remains" (its
-statement fault fails the `UPDATE ponygirls_imperative_users` only). Manure `HttpSuite` "the unlock throttle counts per artifact and client …".
+alike, unavailable with Retry-After and no cookie; one without a code answers as an unknown name; the rows and sessions
+are as before, column for column" (a fixed instant; its statement fault fails the `UPDATE ponygirls_imperative_users`
+only). Manure `HttpSuite` "the unlock throttle counts per artifact and client …" (client and artifact isolation).
 
 ## Recorded, not fixed
 
@@ -1637,6 +1642,14 @@ showed it.
 - Q246: password correctness changes neither the number of derivations nor the number of writes of a locked sign-in;
   what remains is that an account's existence and its lock can show in the cost of a write when a code is sent (an
   unknown name writes nothing), as for an unlocked account. Not measured. Read.
+- Q246 (K18): audit delivery is not isolated from refusals. The failure that starts or renews the code lock carries its
+  `account.locked` record, written before the reply (`AccountReplies.write`), as every lock's start is; a slow or failing
+  audit sink therefore shows on that one reply, which during a password lock only an attempt with exactly one right
+  factor can cause, and so can tell that a guessed password was right. With a working sink the difference is one log line
+  per started lock. A possible follow-up; it would change the audit-before-reply rule of every account endpoint. Read.
+- Q246 (K19): a locked attempt that carries a code makes the server write a row; before Q246 an attempt during a lock
+  wrote nothing (an unlocked wrong password wrote then and writes now). The per-client window and the credential gate
+  bound it. Read.
 - Q246 (K14): when the account row's write fails, every code-carrying sign-in of a locked account answers `503
   unavailable` with `Retry-After` and leaves nothing, where an unknown name answers `401`: under such a fault a locked
   account differs from an unknown name, as an unlocked account's wrong password already does. Reproduced

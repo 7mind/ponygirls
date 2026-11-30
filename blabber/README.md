@@ -751,7 +751,8 @@ Blabber's own for its mechanisms; `auth/Accounts.scala` is the wiring, `auth/Aut
   requires it).
   Inherited, not changed in Blabber: with imperative accounts on, a locked account answers sign-in and recovery as an
   unknown name does (`401`, no `Retry-After`) while its row can be written (a failing write answers `503`), and the
-  right password with an accepted authenticator code signs in during a password lock (the shared README, "The lock's
+  right password with an accepted authenticator code signs in during a password lock (a pending account gets
+  `pending-approval`, its password counter cleared and the step used, and no session; the shared README, "The lock's
   answer"); sign-up still answers a taken name
   `username-unavailable` (409), which tells that the account exists ("Enumeration posture").
 - **Start and reload.** `serve` installs the configuration (`install`: the shared check against imperative accounts,
