@@ -81,7 +81,7 @@ object HaystackRetrieval {
 /** Ranked retrieval over the index of Haystack's storage, whatever keeps it: the queries of `/api/v1/retrieve` and of
   * the MCP tool, and the worker that embeds what item writes projected. `policy` and `profile` are the corpus policy and
   * the embedding profile the storage projects under (no profile: a lexical-only index). `index` runs the units of work
-  * of queries; `background` those of the worker, which never take the capacity requests run on. */
+  * of queries, which only read; `background` those of the worker, which never take the capacity requests run on. */
 final class HaystackRetrieval(val policy:ProjectionPolicy,val profile:Option[RetrievalProfile],index:RetrievalStore,background:RetrievalStore,val embedding:Option[EmbeddingClient],val batchSize:Int) {
   /** Modes this server can serve: semantic/hybrid need both the query embedding client and the registered profile. */
   val modes:List[RetrievalMode]=
@@ -90,9 +90,9 @@ final class HaystackRetrieval(val policy:ProjectionPolicy,val profile:Option[Ret
     now<-IO.realTimeInstant
     query=RetrievalQuery(Principals.one("authenticated"),text,mode,project.toVector.map(p=>AttributeFilter.Equal(AttributeKey.parse("project"),AttributeValue(p))),includeArchived,offset,limit,EpochSeconds.fromInstant(now))
     vector<-QueryVector(embedding,mode,text)
-    page<-index.unit(_.search(query,vector))
+    page<-index.read(_.search(query,vector))
     // Fresh delivery-time eligibility/ACL check, preserving immutable hit version.
-    visible<-index.unit(view=>page.hits.filter(hit=>view.visible(query,hit)))
+    visible<-index.read(view=>page.hits.filter(hit=>view.visible(query,hit)))
   }yield page.copy(hits=visible)
   /** The indexing worker on the background admission (restart-robustness spec §5): requests and the fail-closed auth
     * reload never wait behind it. */

@@ -19,17 +19,23 @@ final case class CommitSuccess(revision: Long, metadata: ItemMetadata, replayed:
   * retrieval index, the item's projection with the job that embeds it take effect together or not at all: no reader
   * and no query sees one of them without the others. Every later commit under the same identity with the same operation
   * returns the recorded outcome, a success with `replayed` set, whatever was written since; with another operation it is
-  * `replay-conflict` and changes nothing. Commits that name the same identity or the same item are decided one after
-  * another: of several that expect the same revision exactly one writes. A result or a `Fault` of these codes is
-  * durable when the effect ends; any other failure leaves the outcome unknown (the whole commit, or nothing), never
-  * permission to retry under a new identity.
+  * `replay-conflict` and changes nothing. Of the commits that name the same identity or the same item, each is decided
+  * against what the ones before it left, or fails with the store's `conflict-with-writer` and writes nothing: of
+  * several that expect the same revision at most one writes, and exactly one of those that are decided. A result or
+  * a `Fault` of these codes is durable when the effect ends; any other failure leaves the outcome unknown (the whole
+  * commit, or nothing), never permission to retry under a new identity: the same request is sent again. Of the
+  * store's own failures ([[HaystackStorage]]) three say more: after `conflict-with-writer`, `unit-too-long` and
+  * `unit-too-large` nothing of the commit exists; `outcome-unknown` is the code of a store that knows it could not
+  * learn the outcome.
   *
-  * '''Reads.''' Each read answers from one state between two commits. `history` is newest first. `search` is the exact
-  * Boolean browse of `haystack.query` over all current items: the whole matching relation is ordered before a page is
-  * cut, by the sort field and then by key, texts compared by their UTF-8 bytes; a cursor continues after the last
-  * summary of a page under the same query and sort. Where the repository is bound to the accounts' indexing preferences,
-  * a free-text atom (words or a phrase) is false for an item while its creator or the author of its current revision
-  * does not allow indexing; no other predicate and no other operation depends on a preference. */
+  * '''Reads.''' Every operation but `commit` only reads: where the store can, it does not wait for a commit, nor a
+  * commit for it, and after a failure it may be made again. Each read answers from one state between two commits.
+  * `history` is newest first. `search` is the exact Boolean browse of `haystack.query` over all current items: the
+  * whole matching relation is ordered before a page is cut, by the sort field and then by key, texts compared by
+  * their UTF-8 bytes; a cursor continues after the last summary of a page under the same query and sort. Where the
+  * repository is bound to the accounts' indexing preferences, a free-text atom (words or a phrase) is false for an
+  * item while its creator or the author of its current revision does not allow indexing; no other predicate and no
+  * other operation depends on a preference. */
 trait ItemRepository {
   def current(key: ItemKey): IO[Option[StoredItem]]
   def revision(key: ItemKey, revision: Long): IO[Option[StoredItem]]
@@ -75,10 +81,11 @@ private[storage] object Mutation {
   * project into; a commit then runs inside one unit of work of that index and keeps nothing when the index refuses the
   * projection. `indexing`: the accounts' indexing preferences that `search` reads for free-text atoms.
   *
-  * Where it differs from PostgreSQL: commits run one at a time and take no time, so nothing waits for a lock and no
-  * failure leaves an outcome unknown; nothing survives the process; a stored text is the document it was accepted as,
-  * so the PostgreSQL adapter's refusals of rows stored under an earlier codec do not occur; `complete` and
-  * `observedValues` are computed from all current items, where PostgreSQL bounds what it reads. */
+  * Where it differs from PostgreSQL: commits run one at a time and take no time, so nothing waits for a lock, no
+  * commit fails by the store itself and no failure leaves an outcome unknown; nothing survives the process; a stored
+  * text is the document it was accepted as, so the PostgreSQL adapter's refusals of rows stored under an earlier codec
+  * do not occur; `complete` and `observedValues` are computed from all current items, where PostgreSQL bounds what it
+  * reads. */
 final class MemoryItemRepository(rows: MemoryItemRepository.Rows, projection: Option[(ProjectionPolicy, MemoryRetrieval)], indexing: Option[IndexingAllowance]) extends ItemRepository {
   import MemoryItemRepository.*
   def this() = this(new MemoryItemRepository.Rows, None, None)

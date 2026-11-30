@@ -10,8 +10,8 @@ import ponygirls.retrieval.RetrievalStore
   * one place, and no handle of a backend (a connection, a transaction, a lock) passes through a member.
   *
   * '''One state.''' What a unit of work of one member wrote, every later unit of work of any member reads; of a unit of
-  * work that failed, none reads anything. What a member reports as done stays done for as long as the store exists.
-  * In particular:
+  * work that did not take effect, none reads anything, and none takes effect in part. What a member reports as done
+  * stays done for as long as the store exists. In particular:
   *  - an item commit and its projection are one unit of work ([[ItemRepository]]): the index never holds a revision the
   *    items do not hold, nor the reverse;
   *  - a transaction of `accounts` reads, with the names the accounts themselves retain, the identities the items name
@@ -21,16 +21,31 @@ import ponygirls.retrieval.RetrievalStore
   *    free-text atom: `items` and both index stores read the preferences `accounts` writes, under the indexing policy
   *    the storage was opened with.
   *
+  * '''Failures of the store.''' A unit of work that a member refuses by its own rules (a `Fault`, a refusal of the
+  * index, a refusal of the accounts) writes nothing. Every other failure is the store's own, and its classes are those
+  * of every storage port ([[ponygirls.storage.StorageFailureClass]]). A store may bound how long one unit of work lasts
+  * and how much it changes: beyond a bound the unit fails `unit-too-long` or `unit-too-large`. A store may fail a unit
+  * because another writer committed first, `conflict-with-writer`, after which the unit may be run again. Nothing of
+  * a unit that failed in one of these three ways exists. Any other failure of the store leaves the outcome unknown,
+  * the whole unit or nothing: the caller learns which by reading, and repeats only what the store recognises (a write
+  * under its request id); a store that knows it could not learn the outcome says `outcome-unknown`.
+  *
+  * '''Units that only read.''' Every operation of `items` but `commit`, and the `read` of `accounts`, of `index` and
+  * of `background`, only read. They take no part in the order of the units that write: where the backend can, they
+  * do not wait for those, nor those for them. After any failure they may be made again.
+  *
   * '''Start-up.''' `migrate` first: no other member is used before it has succeeded. `accounts` needs nothing more.
   * `initializeProjection` next, before an item is committed and before the index is read or worked. Storages opened
   * over the same store with other configurations each start this way; the last start-up decides under which corpus
   * policy the current items are projected. */
 trait HaystackStorage {
   /** Brings the store to the layout this binary reads and binds it to the activity project, or verifies both: a store
-    * bound to another project, or laid out by a binary this one does not know, is refused as `Fault("config", ..)` and
-    * left unchanged. A backend may also refuse, with a failure of its own, a store whose data it cannot bring to that
-    * layout; the store is left unchanged then too. All or nothing; repeating it changes nothing; concurrent calls take
-    * effect one after another. */
+    * bound to another project, or laid out by a binary this one does not know, is refused as `Fault("config", ..)`. A
+    * backend may also refuse, with a failure of its own, a store whose data it cannot bring to that layout. After a
+    * call that was refused or that failed, every reader finds what it found before and the store counts as laid out
+    * as it was; a backend may keep what the call had prepared, and the next call uses it. Repeating it changes
+    * nothing. Of concurrent calls one takes effect; another takes effect after it, or fails with the store's
+    * `conflict-with-writer` and, made again, finds the work done. */
   def migrate(activityProjectId: String): IO[Unit]
   /** The items. Its commits project under the corpus policy and its `search` reads the indexing preferences. */
   def items: ItemRepository
@@ -41,13 +56,17 @@ trait HaystackStorage {
     * work runs on the capacity requests share. */
   def index: RetrievalStore
   /** The same index for the indexing worker: its units of work run on capacity of their own where the backend
-    * separates one, so that requests and the reload of the accounts never wait behind the worker. */
+    * separates one, and requests and the reload of the accounts then never wait for capacity behind the worker. Where
+    * the backend has one capacity for all, they wait behind no more of the worker than its units in progress: one step
+    * of its job and one renewal of its lease, each short, since the worker calls the embedding endpoint outside every
+    * unit of work. */
   def background: RetrievalStore
   /** Projects every current item again as a commit would, under the storage's corpus policy and profile, and gives a
     * publication without owners the creator of its item and the author of exactly the revision it was built from
-    * (none when the store no longer holds that revision: the publication stays hidden and is rebuilt). Item by item,
-    * each with its projection in one unit of work; an item whose stored text cannot be read fails it `unavailable` and
-    * leaves the items before it projected. Repeating it changes nothing. It never changes an item or its history. */
+    * (none when the store no longer holds that revision: the publication stays hidden and is rebuilt). In units of
+    * work of a bounded number of items, each item with its projection in the unit that read it; an item whose stored
+    * text cannot be read fails it `unavailable` and leaves projected the items of the units that ended before its own.
+    * Repeating it changes nothing. It never changes an item or its history. */
   def initializeProjection: IO[Unit]
 }
 object HaystackStorage {
