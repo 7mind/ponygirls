@@ -52,39 +52,39 @@ final class Application(archive: PostgresArchive,searchIndex: SearchIndex,embedd
         Check(identity.user.id==expected.user.id && identity.browser==expected.browser && identity.credentialHash==expected.credentialHash,"unauthorized","context credential changed")
         Check(db.transaction(SecurityEpoch.current)==epoch,"authorization-changed","access changed during context read")
       }}
-      ReadAccess(current,ReadMaterialization.unrestricted)
+      ReadAccess(current,ReadBudget.unrestricted)
     }
   def searchTags(access: ReadAccess,query: TagSearchQuery): IO[Result] =
-    access.blocking(i => Result.Facets(FacetsResult(Nil,Nil,searchIndex.tags(i.user.id,query,access.materialization))))
+    access.blocking(i => Result.Facets(FacetsResult(Nil,Nil,searchIndex.tags(i.user.id,query,access.budget))))
   def read(access: ReadAccess,operation: Operation): IO[Result] = IO.defer {
-    val materialization=access.materialization
+    val budget=access.budget
     operation match {
       case Operation.Whoami() => access.fresh.map { identity =>
-        materialization.admit(JsonUtf8Size(Wire.encode(UserInfo.codecJson,identity.user)))
+        budget.admit(JsonUtf8Size(Wire.encode(UserInfo.codecJson,identity.user)))
         Result.Whoami(identity.user)
       }
       case Operation.Search(q) => query(access,q).map(Result.Search.apply)
       case Operation.ArchiveSearch(q) =>
         ArchiveSearchPolicy.page(q.limit)
         access.identity.flatMap(i => archivePlan(i.user.id,q)).flatMap { (parsed,values) =>
-          access.blocking(i => Result.ArchiveSearch(archiveIndex.sourceSearch(i.user.id,q,parsed,values,materialization)))
+          access.blocking(i => Result.ArchiveSearch(archiveIndex.sourceSearch(i.user.id,q,parsed,values,budget)))
         }
-      case Operation.GetSession(id,view) => access.blocking(i => Result.Session(archive.readSession(i.user.id,id,view,materialization)))
-      case Operation.GetChunks(id,offset,limit,view) => access.blocking(i => Result.Chunks(archive.pageChunks(i.user.id,id,offset,limit,view,materialization)))
-      case Operation.ReadMessageContext(id,view,anchor,beforeBytes,afterBytes) => access.blocking(i => Result.MessageContext(archive.readMessageContext(i.user.id,id,view,anchor,beforeBytes,afterBytes,materialization)))
-      case Operation.GetMessages(id,offset,limit,view) => access.blocking(i => Result.Messages(archive.messages(i.user.id,id,offset,limit,view,materialization)))
-      case Operation.SearchSessionMessages(id,view,literal,cursor,limit) => access.blocking(i => Result.SessionMessageSearch(archive.searchSessionMessages(i.user.id,id,view,literal,cursor,limit,materialization)))
+      case Operation.GetSession(id,view) => access.blocking(i => Result.Session(archive.readSession(i.user.id,id,view,budget)))
+      case Operation.GetChunks(id,offset,limit,view) => access.blocking(i => Result.Chunks(archive.pageChunks(i.user.id,id,offset,limit,view,budget)))
+      case Operation.ReadMessageContext(id,view,anchor,beforeBytes,afterBytes) => access.blocking(i => Result.MessageContext(archive.readMessageContext(i.user.id,id,view,anchor,beforeBytes,afterBytes,budget)))
+      case Operation.GetMessages(id,offset,limit,view) => access.blocking(i => Result.Messages(archive.messages(i.user.id,id,offset,limit,view,budget)))
+      case Operation.SearchSessionMessages(id,view,literal,cursor,limit) => access.blocking(i => Result.SessionMessageSearch(archive.searchSessionMessages(i.user.id,id,view,literal,cursor,limit,budget)))
       case Operation.Related(id,limit) =>
         Check.page(0,limit)
         // The seed and retrieval use separate snapshots. Results still depend on the seed's generation.
         IO.blocking(db.transaction(IndexedRead.epoch)).flatMap { epoch =>
-          access.blocking(i => archive.pageChunks(i.user.id,id,0,1,None,materialization).chunks.headOption.map(_.summary).getOrElse("")).flatMap { text =>
+          access.blocking(i => archive.pageChunks(i.user.id,id,0,1,None,budget).chunks.headOption.map(_.summary).getOrElse("")).flatMap { text =>
             if(text.isEmpty) IO.pure(Result.Related(RelatedResult(Nil)))
             else query(access,SearchQuery(text.take(2048),SearchMode.Lexical,emptyFilter,math.min(limit+1,100),0)).map(r => Result.Related(RelatedResult(r.hits.filterNot(_.session.id==id).take(limit))))
           }.flatTap(_ => IO.blocking(IndexedRead.verify(db,epoch)))
         }
-      case Operation.Facets(f) => access.blocking(i => Result.Facets(searchIndex.facets(i.user.id,f,materialization)))
-      case Operation.IngestStatus(offset,limit) => access.blocking(i => Result.Status(archive.statuses(i.user.id,offset,limit,materialization)))
+      case Operation.Facets(f) => access.blocking(i => Result.Facets(searchIndex.facets(i.user.id,f,budget)))
+      case Operation.IngestStatus(offset,limit) => access.blocking(i => Result.Status(archive.statuses(i.user.id,offset,limit,budget)))
       case _ => IO.raiseError(DomainError("invalid","operation is not a source read tool"))
     }
   }
@@ -99,7 +99,7 @@ final class Application(archive: PostgresArchive,searchIndex: SearchIndex,embedd
     SearchPolicy.validateQuery(q,false)
     access.identity.flatMap { identity =>
       val vector = if(q.mode==SearchMode.Lexical) IO.pure(None) else embedder.query(identity.user.id,q.query).map(Some(_))
-      vector.flatMap(v => access.blocking(i => searchIndex.search(i.user.id,q,v,access.materialization)))
+      vector.flatMap(v => access.blocking(i => searchIndex.search(i.user.id,q,v,access.budget)))
     }
   }
 }

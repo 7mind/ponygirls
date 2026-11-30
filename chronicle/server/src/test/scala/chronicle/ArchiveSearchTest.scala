@@ -17,7 +17,7 @@ class ArchiveSearchTest extends munit.FunSuite {
     def vectors(parsed: ParsedArchiveExpression): List[ArchiveVector] = if(parsed.mode==SearchMode.Lexical) Nil else parsed.textOperands.map(value => ArchiveVector(value,List(1.0,0.0,0.0)))
     def search(q: ArchiveQuery,reader: String): ArchiveSearchResult = {
       val parsed=ArchiveExpression.parse(q.expression)
-      index.sourceSearch(reader,q,parsed,vectors(parsed),ReadMaterialization.unrestricted)
+      index.sourceSearch(reader,q,parsed,vectors(parsed),ReadBudget.unrestricted)
     }
     def browse(q: ArchiveQuery,reader: String): ArchiveResult = {
       val parsed=ArchiveExpression.parse(q.expression)
@@ -176,7 +176,7 @@ class ArchiveSearchTest extends munit.FunSuite {
     val id=publish(f,"a",original)
     val pinned=f.archive.session("a",id).view
     var switched=false
-    val caller=ReadMaterialization.admitted(new ReadAdmission {
+    val caller=ReadBudget.admitted(new ReadAdmission {
       def consume(bytes: Long): Unit = {
         assert(bytes>=0)
         if(!switched) {
@@ -198,7 +198,7 @@ class ArchiveSearchTest extends munit.FunSuite {
     f.archive.ingest("a",snapshot(List("needle one")))
     f.archive.ingest("a",snapshot(List("needle two")))
     var consumed=0L; var calls=0
-    val caller=ReadMaterialization.admitted(new ReadAdmission {
+    val caller=ReadBudget.admitted(new ReadAdmission {
       def consume(bytes: Long): Unit = { calls+=1; consumed+=bytes; Check(calls<3,"read-budget","synthetic caller budget exhausted") }
     })
     val q=query("mode:lexical needle"); val parsed=ArchiveExpression.parse(q.expression)
@@ -266,7 +266,7 @@ class ArchiveSearchTest extends munit.FunSuite {
     try {
       val parsed=ArchiveExpression.parse("mode:lexical needle")
       val start=System.nanoTime()
-      assertEquals(intercept[DomainError](index.sourceSearch("a",query("mode:lexical needle"),parsed,Nil,ReadMaterialization.unrestricted)).code,"deadline")
+      assertEquals(intercept[DomainError](index.sourceSearch("a",query("mode:lexical needle"),parsed,Nil,ReadBudget.unrestricted)).code,"deadline")
       assert((System.nanoTime()-start)/1000000<3000,"stricter inherited deadline was enlarged")
     } finally { release.complete(true); lock.get(5,TimeUnit.SECONDS) }
   }}
@@ -287,7 +287,7 @@ class ArchiveSearchTest extends munit.FunSuite {
     assertEquals(intercept[DomainError](call(query("mode:lexical OR needle"))).code,"invalid")
     assert(!new Mcp(app).tools.asArray.get.exists(_.hcursor.get[String]("name").exists(_.contains("archive"))))
     var fresh=0
-    val access=ReadAccess(IO { fresh+=1; Check(fresh<3,"unauthorized","synthetic revocation before delivery"); identity },ReadMaterialization.unrestricted)
+    val access=ReadAccess(IO { fresh+=1; Check(fresh<3,"unauthorized","synthetic revocation before delivery"); identity },ReadBudget.unrestricted)
     assertEquals(intercept[DomainError](app.read(access,Operation.ArchiveSearch(query("mode:lexical needle"))).unsafeRunSync()).code,"unauthorized")
   }}
 }

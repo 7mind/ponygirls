@@ -198,7 +198,7 @@ class McpTextPresentationTest extends munit.FunSuite {
     val f=fixture
     List(2,3).foreach { rejectAt =>
       val count=new java.util.concurrent.atomic.AtomicInteger()
-      val access=ReadAccess(IO { Check(count.incrementAndGet()!=rejectAt,"authorization-changed","revoked"); f.identity },ReadMaterialization.unrestricted)
+      val access=ReadAccess(IO { Check(count.incrementAndGet()!=rejectAt,"authorization-changed","revoked"); f.identity },ReadBudget.unrestricted)
       assertEquals(intercept[DomainError](f.mcp.invoke(access,"whoami",Json.obj("responseFormat"->s("text"))).unsafeRunSync()).code,"authorization-changed")
       assertEquals(count.get(),rejectAt)
     }

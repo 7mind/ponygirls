@@ -140,7 +140,7 @@ class McpSourceBoundaryTest extends munit.FunSuite {
         }
         ()
       })
-      val result=reader.messages(who,receipt.sessionId,0,100,None,ReadMaterialization.admitted(counted))
+      val result=reader.messages(who,receipt.sessionId,0,100,None,ReadBudget.admitted(counted))
       assert(fired.get()); assertEquals(result.messages,original.messages); assertEquals(result.view,ContentView(1,None))
       if(change=="append") assertEquals(reader.messages(who,receipt.sessionId,0,100,None).view,ContentView(2,None))
       else assertEquals(intercept[DomainError](reader.messages(who,receipt.sessionId,0,100,None)).code,"not-found")
