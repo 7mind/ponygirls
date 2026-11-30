@@ -372,7 +372,7 @@
             MANURE_POSIX_LIBRARY = "${(pkgs.callPackage ./nix/pkg/manure/posix.nix { }).shared}/lib/libmanure_posix.so";
             MANURE_POSIX_STATIC = "${(pkgs.callPackage ./nix/pkg/manure/posix.nix { }).static}/lib";
           });
-        devShells.chronicle = pkgs.mkShell {
+        devShells.chronicle = pkgs.mkShell ({
           packages = [ chronicleTools.graal chronicleTools.baboon chronicleTools.sbt chronicleTools.postgres pkgs.nodejs_24 pkgs.python3 pkgs.git pkgs.pkg-config pkgs.zlib pkgs.openssl pkgs.stdenv.cc ]
             # `unshare` and `ip` for the network namespaces of chronicle/web/tests-browser/run-all.mjs (CHRONICLE_BROWSER_NETNS).
             ++ pkgs.lib.optionals pkgs.stdenv.hostPlatform.isLinux [ pkgs.util-linux pkgs.iproute2 ];
@@ -387,7 +387,10 @@
           PLAYWRIGHT_BROWSERS_PATH = "${pkgs.playwright-driver.browsers}";
           PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD = "1";
           FONTCONFIG_FILE = pkgs.makeFontsConf { fontDirectories = [ pkgs.dejavu_fonts ]; };
-        };
+        } // pkgs.lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux {
+          # The server nix/tests/with-owned-clickhouse.py owns for the suites of shared/clickhouse-runtime.
+          CLICKHOUSE_BIN = "${pkgs.clickhouse}/bin/clickhouse";
+        });
         packages = {
           llm-skills = skills.package;
           llm-contexts = contexts.package;
