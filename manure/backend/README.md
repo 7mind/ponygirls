@@ -183,9 +183,10 @@ client or model worker; semantic/hybrid requests return typed unavailable):
 Every field required when configured; synthetic local example, not authorization
 to transmit existing/private data. `leaseSeconds` is explicitly bounded to 3..3600; the shared worker renews fenced leases during provider IO, so a finite provider deadline may exceed one lease.
 Only authenticated management search over ready/unexpired names+manifest paths is
-indexed; never credentials/grants/password hashes or payload/file bytes. Writes
-atomically enqueue source jobs using caller Connection; model calls happen only
-in explicit query/index worker paths, outside transactions. Profile identity pins
+indexed; never credentials/grants/password hashes or payload/file bytes. A write of
+an artifact projects it and queues its indexing job in the same unit of work of the
+store (`MetadataTxn.put`; on PostgreSQL the same transaction); model calls happen only
+in explicit query/index worker paths, outside units of work. Profile identity pins
 endpoint/model/revision/dimensions/prefixes/normalization; rebuild never mixes spaces.
 
 Process readiness: stdout `MANURE_READY {"apiOrigin":"...","port":12345,"pid":123}`
@@ -218,6 +219,46 @@ re-compared after acknowledged new writes; the persisted physical binding remain
 `migration_manifest_max_entries` defaults 1000000. Oversized inventories refuse
 explicitly without adoption; plan higher finite migration capacity before importing
 large source sets. Payload hashing's aggregate byte bound is the exact receipt sum.
+
+## Storage ports
+
+The services see storage through two ports (`docs/drafts/20261130-1135-storage-ports-plan.md`, rules R1-R6). Only
+their adapters and the wiring (`Main`, `ManurePlugin`) name PostgreSQL.
+
+- `Metadata` (`Metadata.scala`): `transaction[A](MetadataTxn => A)` is the unit of work of every change of artifacts,
+  receipts, grants, recoverable passwords and accounts (`MetadataTxn.accounts: AuthTxn`); these transactions exclude
+  each other. `put` stores an artifact and projects it into the search index in the same unit of work; `delete`
+  removes it with its receipts, grants, password and snapshots and hides it from search.
+- `SearchStore` (`Search.scala`), beside it and over the same data. `transaction[A](SearchTxn => A)` is the unit of
+  work of one query (the accounts, `index: RetrievalUnit` of `shared/retrieval-core`, the snapshots of the projected
+  versions) and takes no part in that exclusion. `indexing: RetrievalStore` is the index as the indexing worker uses
+  it. `reproject()` is start-up's pass over every artifact (the `projection` stage).
+- `SearchProjection(config)` holds the rules, the same on every store: the chunks, attributes, audience, owners and
+  version an artifact has in the index (`put`, `remove`), start-up's step for one artifact (`backfill`) and the
+  snapshot a hit is delivered with (`pinned`), each over a `SearchTxn`. `Search(store: SearchStore, …)` and
+  `SearchWorker(index: RetrievalStore, …)` know the ports only.
+
+PostgreSQL: `PostgresMetadata` and `PostgresTxn` (`Metadata.scala`); `PostgresSearch` and `PostgresSearchStore`
+(`PostgresSearch.scala`): the index and `manure.search_versions` on the caller's connection, their bootstrap, a
+query's transaction on the request admission without the metadata lock, the worker's on the background admission,
+`reproject` in transactions of 1000 artifacts. In memory, for tests only (`src/test`): `MemoryStore` is the data of
+one deployment and `MemoryMetadata(store, root, config)` implements both ports over it, projecting into
+`MemoryRetrieval` in the same serialized step. Its Scaladoc lists where it cannot equal PostgreSQL: one unit of work
+at a time, matching by whole words and its scores, always the exact semantic scan.
+
+Suites that state behaviour of the service run on both stores, each an abstract `…Contract(postgres: Boolean)` with a
+memory and a PostgreSQL suite: `ArtifactsContract`, `AccountsContract`, `CatalogueContract`, `SearchContract`,
+`IndexingPreferenceSearchContract` (the started service with its worker, across restarts), `HttpContract` and
+`AccountHttpContract`. Search cases assert which artifacts are found, with what pinned metadata and counts, never a
+lexical score or the order of equal scores. PostgreSQL only, each with its reason in its Scaladoc: the statement,
+commit and lock cases of `AccountHttpPostgresSuite`, the legacy-attribution case of
+`IndexingPreferenceSearchPostgresSuite`, `PostgresAdmissionSuite`, `AcquisitionFailureSuite`, `PoolWiringSuite`,
+`RuntimeSuite`, `WideAudienceAuditSuite`, `LegacyFreeCheckSuite`, `WiringDiagnosticSuite`, `RootBindingPolicySuite`
+and `RootMigrationSuite`. A PostgreSQL leg needs the owned clusters of `manure/scripts/test-backend.sh` and fails
+without them; none skips.
+
+Not behind a port yet: the root binding and the schema bootstrap (`RootOwnership`, `RootMigrationStore`,
+`RootIdentityMigration` and the bootstrap transactions of `Main`).
 
 ## Plain-host root binding policy
 
