@@ -89,7 +89,7 @@ final class PoolWiringTest extends munit.FunSuite {
                 IO.raiseError(PostgresFailures.failure(JdbcFailure("database-unavailable",Some("57P01"))))
           }
           val worker=new Worker(lanes,annotator,embedder,config,IndexProfileCatalog.current(config),ModelAdmission.make(config.indexing).unsafeRunSync(),
-            logstage.IzLogger(),ModelFixtures.failureBackoff,ModelFixtures.snapshots,Worker.Leases(2.seconds,100.millis,Duration.Zero,5.seconds))
+            logstage.IzLogger(),ModelFixtures.failureBackoff,ModelFixtures.snapshots,Worker.Leases(2.seconds,100.millis,Duration.Zero,5.seconds,Worker.Leases.production.minimumTry))
           assertEquals(List.fill(4)(worker.once).parSequence.timeout(60.seconds).unsafeRunSync(),List.fill(4)(true))
           assertEquals((failures.asScala.toList,annotating.get),(Nil,4))
           jobs.foreach { id =>
@@ -155,7 +155,7 @@ final class PoolWiringTest extends munit.FunSuite {
                 IO.raiseError(PostgresFailures.failure(JdbcFailure("database-unavailable",Some("57P01"))))
           }
           val worker=new Worker(lanes,annotator,embedder,config,IndexProfileCatalog.current(config),ModelAdmission.make(config.indexing).unsafeRunSync(),
-            logstage.IzLogger(),ModelFixtures.failureBackoff,ModelFixtures.snapshots,Worker.Leases(2.seconds,100.millis,Duration.Zero,5.seconds))
+            logstage.IzLogger(),ModelFixtures.failureBackoff,ModelFixtures.snapshots,Worker.Leases(2.seconds,100.millis,Duration.Zero,5.seconds,Worker.Leases.production.minimumTry))
           assertEquals(List.fill(4)(worker.once).parSequence.timeout(60.seconds).unsafeRunSync(),List.fill(4)(true))
           assertEquals((failures.asScala.toList,annotating.get),(Nil,4))
           // Each lane's window: one loadPartial and one three-argument reservation (none with the switch off).

@@ -382,7 +382,7 @@ final class TransientPublicationTest extends munit.FunSuite {
   test("record: a database back at least the skew margin plus a try's bound before the lease end is held; one back inside the last margin is charged as today, through reclaim") {
     CurrentIndexDatabase.withDatabase { (config,db,archive) =>
       // A lease of 3 s tracked less 1 s, tries bounded at 1 s: the database must be back 2 s before the lease end.
-      val leases=Worker.Leases(3.seconds,30.seconds,1.second,1.second)
+      val leases=Worker.Leases(3.seconds,30.seconds,1.second,1.second,Worker.Leases.production.minimumTry)
       def attempt(owner: String,backAfter: FiniteDuration): (UUID,List[Deadline],Deadline,Deadline,WorkerLog) = {
         val log=new WorkerLog
         val tries=new ConcurrentLinkedQueue[Deadline]; val claimed=new java.util.concurrent.atomic.AtomicReference[Deadline]
@@ -408,14 +408,14 @@ final class TransientPublicationTest extends munit.FunSuite {
       val (charged,tries,claimed,started,log)=attempt("b",2500.millis)
       val ended=Deadline.now; val trackedEnd=claimed+leases.lease-leases.skewMargin
       assert(tries.size>=2 && tries.forall(_<trackedEnd),tries.map(trackedEnd-_).toString)
-      assert(ended-started>=leases.lease-leases.skewMargin-ponygirls.runtime.BlockingJdbcDatabase.minimumTry,s"gave up ${leases.lease-leases.skewMargin-(ended-started)} before the tracked lease end")
+      assert(ended-started>=leases.lease-leases.skewMargin-leases.minimumTry,s"gave up ${leases.lease-leases.skewMargin-(ended-started)} before the tracked lease end")
       assert(log.lines.exists(_.startsWith(s"job failure not recorded jobId=$charged failureCode=database-transient")),log.lines.mkString("\n"))
       assertEquals(job(db,charged).copy(heldSeconds=None),JobRow("Running",1,None,None,0,None,None))
       db.transaction(x => Sql.exec(x,"UPDATE ch_jobs SET lease_until=clock_timestamp()-interval '1 second' WHERE id=?",charged))
       assert(archive.claim(archive.knownProfiles,ClaimScope.Owner("b"),300).nonEmpty)
       assertEquals(job(db,charged).attempts,2)
     }
-    assertEquals((Worker.Leases.production,Worker.FailureBackoff.production.delay),(Worker.Leases(300.seconds,30.seconds,5.seconds,4500.millis),2.seconds))
+    assertEquals((Worker.Leases.production,Worker.FailureBackoff.production.delay),(Worker.Leases(300.seconds,30.seconds,5.seconds,4500.millis,100.millis),2.seconds))
   }
 
   /** R-a2 M1: a try's end may follow its deadline by the abort of its connection; with `recordTry` a try ends within
@@ -565,7 +565,7 @@ final class TransientPublicationTest extends munit.FunSuite {
 
   test("T4a each record try's deadline is min(its start + recordTry, the tracked lease end), no try starts with less than minimumTry left, then the failure is not recorded") {
     CurrentIndexDatabase.withDatabase { (config,db,archive) =>
-      val leases=Worker.Leases(2.seconds,30.seconds,Duration.Zero,1.second)
+      val leases=Worker.Leases(2.seconds,30.seconds,Duration.Zero,1.second,Worker.Leases.production.minimumTry)
       // Every login of the record's pool is refused at once.
       val unreachable=Database.withFactory(config,db.profiles,new ponygirls.runtime.JdbcConnectionFactory {
         def open(url: String,properties: java.util.Properties): java.sql.Connection = throw new java.sql.SQLException("refused","08001")
@@ -588,9 +588,9 @@ final class TransientPublicationTest extends munit.FunSuite {
         val recorded=tries.asScala.toList
         assert(recorded.size>=2,recorded.toString)
         recorded.foreach { (entry,deadline) =>
-          assert(deadline<=entry+leases.recordTry && deadline<=upper && deadline-entry>=ponygirls.runtime.BlockingJdbcDatabase.minimumTry && entry<upper,(entry,deadline,upper).toString)
+          assert(deadline<=entry+leases.recordTry && deadline<=upper && deadline-entry>=leases.minimumTry && entry<upper,(entry,deadline,upper).toString)
         }
-        assert(Deadline.now>=lower-ponygirls.runtime.BlockingJdbcDatabase.minimumTry,s"gave up ${lower-Deadline.now} before the tracked end")
+        assert(Deadline.now>=lower-leases.minimumTry,s"gave up ${lower-Deadline.now} before the tracked end")
         assertEquals(job(db,receipt.jobId).copy(heldSeconds=None),JobRow("Running",1,None,None,0,None,None))
       } finally unreachable.close()
     }
@@ -598,7 +598,7 @@ final class TransientPublicationTest extends munit.FunSuite {
 
   test("T4c a permanent error raised before the try's deadline but delivered after it (its ROLLBACK cut by the abort) is not retried: one try, reported at once") {
     CurrentIndexDatabase.withDatabase { (config,db,archive) =>
-      val leases=Worker.Leases(5.seconds,30.seconds,Duration.Zero,1.second)
+      val leases=Worker.Leases(5.seconds,30.seconds,Duration.Zero,1.second,Worker.Leases.production.minimumTry)
       // The record's ROLLBACK reaches the driver only once the try's watch aborted the connection (at most 10 s).
       val rollbacks=new AtomicInteger(0)
       val proxied=Database.withFactory(config,db.profiles,new Decorated((method,_,aborted) =>
@@ -691,7 +691,7 @@ final class TransientPublicationTest extends munit.FunSuite {
 
   test("A6: the lease stays valid while one publication statement runs up to the publication timeout") {
     CurrentIndexDatabase.withDatabase { (fixture,_,archive) => database(bounded(fixture,4.seconds)) { (db,publisher) =>
-      val leases=Worker.Leases(2.seconds,200.millis,Duration.Zero,recordTry)
+      val leases=Worker.Leases(2.seconds,200.millis,Duration.Zero,recordTry,Worker.Leases.production.minimumTry)
       val receipt=archive.ingest("a",Fixtures.snapshot())
       withTrigger(db,"STATEMENT","PERFORM pg_sleep(3.5); RETURN NULL;") {
         val sample=IO.blocking(db.transaction(c => Sql.one(c,"SELECT state,lease_until>clock_timestamp() FROM ch_jobs WHERE id=?",receipt.jobId)(r => (r.getString(1),r.getBoolean(2))).get))
@@ -712,7 +712,7 @@ final class TransientPublicationTest extends munit.FunSuite {
       // holds in turn for 3.5 s.
       val published=bounded(fixture,4.seconds)
       val config=published.copy(databaseLimits=published.databaseLimits.copy(maxConnections=Database.controlConnections+1,queueTimeout=10.seconds))
-      val leases=Worker.Leases(2.seconds,200.millis,Duration.Zero,recordTry)
+      val leases=Worker.Leases(2.seconds,200.millis,Duration.Zero,recordTry,Worker.Leases.production.minimumTry)
       val size=PostgresArchive.searchRowsPerStatement
       database(config) { (db,publisher) =>
         assertEquals(db.publicationPermits,1)
