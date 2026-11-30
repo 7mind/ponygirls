@@ -817,6 +817,44 @@ final class HttpSuite extends FunSuite:
       _ <- emptyRedirect(redeemed)
     yield ()
   }}
+  test("the unlock throttle counts per artifact and client: behind the trusted proxy a client that spent its attempts leaves another judged by its password; " +
+    "an IPv6 /64 is one client, two IPv4 addresses are two; without a trusted proxy the socket peer's bucket counts") { run { (f,h) =>
+    val limit = f.config.unlockRatePerMinute
+    /** The status of an unlock form posted on a connection from `peer`, which forwards `forwarded` as `X-Forwarded-For`. */
+    def unlock(id: String,password: String,peer: String,forwarded: Option[String]): IO[Int] =
+      val connection = Request.Connection(com.comcast.ip4s.SocketAddress(com.comcast.ip4s.IpAddress.fromString("127.0.0.1").get,com.comcast.ip4s.Port.fromInt(47329).get),
+        com.comcast.ip4s.SocketAddress(com.comcast.ip4s.IpAddress.fromString(peer).get,com.comcast.ip4s.Port.fromInt(50000).get),false)
+      val form = request(Method.POST,s"/view/$id/__manure/unlock",None,Some("http://127.0.0.1:47329")).withEntity("password=" + password)
+        .putHeaders(Header.Raw(CIString("Content-Type"),"application/x-www-form-urlencoded")).withAttribute(Request.Keys.ConnectionInfo,connection)
+      h.app.run(forwarded.fold(form)(client => form.putHeaders(Header.Raw(CIString("X-Forwarded-For"),client)))).flatMap(r => r.body.compile.drain.as(r.status.code))
+    def proxied(id: String,password: String,client: String): IO[Int] = unlock(id,password,"127.0.0.1",Some(client))
+    def spend(attempt: => IO[Int],what: String): IO[Unit] =
+      Vector.fill(limit)(attempt).sequence.map(statuses => assertEquals(statuses,Vector.fill(limit)(401),what))
+    def external(name: String): IO[(String,String)] = for
+      created <- f.artifacts.init(f.identity,InitUpload(name,ArtifactKind.Directory,Visibility.External,Vector.empty,None,Vector.empty,None,None))
+      _ <- f.artifacts.finish(f.identity,created.artifact.id)
+    yield (created.artifact.id,created.externalPassword.get)
+    val wrong = "not-the-password"
+    for
+      (first,right) <- external("per client v4")
+      _ <- spend(proxied(first,wrong,"192.0.2.1"),"client A's wrong passwords")
+      refusedA <- proxied(first,right,"192.0.2.1")
+      wrongB <- proxied(first,wrong,"192.0.2.2")
+      rightB <- proxied(first,right,"192.0.2.2")
+      stillA <- proxied(first,right,"192.0.2.1")
+      _ <- IO(assertEquals((refusedA,wrongB,rightB,stillA),(429,401,303,429),"(A after its attempts, B wrong, B right, A again)"))
+      (second,secondRight) <- external("per client v6")
+      _ <- spend(proxied(second,wrong,"2001:db8:1:2::1"),"an IPv6 client's wrong passwords")
+      sameNetwork <- proxied(second,secondRight,"2001:db8:1:2::ffff")
+      otherNetwork <- proxied(second,secondRight,"2001:db8:1:3::1")
+      _ <- IO(assertEquals((sameNetwork,otherNetwork),(429,303),"(another address of the same /64, an address of another /64)"))
+      (third,thirdRight) <- external("per peer without a trusted proxy")
+      _ <- spend(unlock(third,wrong,"192.0.2.50",Some("198.51.100.1")),"an untrusted peer's wrong passwords")
+      samePeer <- unlock(third,thirdRight,"192.0.2.50",Some("198.51.100.2"))
+      otherPeer <- unlock(third,thirdRight,"192.0.2.51",Some("198.51.100.1"))
+      _ <- IO(assertEquals((samePeer,otherPeer),(429,303),"(the untrusted peer naming another client, another untrusted peer naming the first client)"))
+    yield ()
+  }}
   test("locked external landing alone prompts; unknown assets and revoked file grants are never a 200 password form") { run { (f,h) =>
     val bytes=Exact.utf8("private artifact bytes")
     for
