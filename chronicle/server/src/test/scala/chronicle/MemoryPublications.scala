@@ -25,10 +25,12 @@ final class MemoryPublications(config: Config,archive: MemoryPublications.Archiv
   private final case class Reference(inputHash: String,source: Slot,outputHash: String)
   private val references=mutable.Map.empty[Slot,Reference]
   private def slot(claim: Claim,key: CheckpointKey): Slot = (claim.jobId,claim.runId,key.stage,key.window,key.part)
-  /** Before the archive stores the claim's own checkpoint at the key's coordinates (IndexCheckpoints.write). */
+  /** Before the archive stores the claim's own checkpoint at the key's coordinates (IndexCheckpoints.write). The first
+    * write of a checkpoint decides its content hash with its other columns (ON CONFLICT DO NOTHING): one first stored
+    * without a hash has none, whatever a later write of the same coordinates names, and is never reused. */
   def accepting(claim: Claim,key: CheckpointKey): Unit = {
     Check(!references.contains(slot(claim,key)),"internal","checkpoint coordinates hold a reference")
-    key.contentHash.foreach(content => contents.getOrElseUpdate(slot(claim,key),content)); ()
+    if(archive.accepted(slot(claim,key)).isEmpty) key.contentHash.foreach(content => contents(slot(claim,key))=content)
   }
   /** The checkpoint the run's reference at the key's coordinates names, with the output it accepted
     * (IndexCheckpoints.referenced). */
