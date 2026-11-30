@@ -62,7 +62,11 @@ lock, a constraint violation) cannot be implemented there; a port that names the
 | F1 | Chronicle: the read budget's byte measure defined by the port (Q254), `ReadMaterialization` out of the port signatures | `agent/chronicle-read-budget` | on `main` (`ff5e5fac`), 2026-11-30 |
 | S2-E | Step 2: the shared ClickHouse engine (`shared/clickhouse-runtime`: commit protocol of the design's 5.2, snapshot reads, staged tables, an owned test server for Nix and Docker) | `agent/clickhouse-runtime` | started 2026-11-30 |
 | S2-P | Step 2: the design's port changes for the shared libraries and Haystack (read-only entry points, outcome-unknown and conflict failures, bounds, exclusion stated as effect) | `agent/ports-for-second-store` | started 2026-11-30 |
-| F2, F4-F10 | Chronicle: the remaining slices of the inventory, section 6.5 (F2 after F1; F8 after F1 and F2) | | not started |
+| F2 | Chronicle: the session reads behind a port (`SessionReads`); `Application` takes traits for them; the reads on both stores | `agent/chronicle-session-reads` | started 2026-11-30 |
+| F7 | Chronicle: the claim in both orders behind the port; eligibility and order as pure rules; the in-memory archive claims in both orders; claim-order cases on both stores | `agent/chronicle-claim-order-memory` | started 2026-11-30 |
+| F9 | Chronicle: publication completed in the in-memory archive (incremental parent, lineage, retirement, reuse, resumption); the publication's guarantees on the port | `agent/chronicle-publication-memory` | started 2026-11-30 |
+| F11 | Chronicle: the text fold and Find's matching rule defined by the port and pinned against PostgreSQL (Q254) | `agent/chronicle-text-fold` | started 2026-11-30 |
+| F4, F5, F6, F8, F10 | Chronicle: epochs, maintenance and lifecycle (after F2); accounts and owner mutations (after F2, F4); uploads and raw (after F2, F5); search in memory (after F2, F11); the boundary enforced by the build (last) | | not started |
 | H1 | Chronicle product correction (Q257, option A; Q258): `claimHead` asks for the owner's next candidate when the fenced UPDATE changes no row | `agent/claim-head-next-candidate` | on `main` (`ff5e5fac`), 2026-11-30 |
 | H2 | Blabber test correction for `EmberSuite` (Q259: setup in process, last wait `count == 0`, the fixture owns its HTTP client) | `agent/ember-suite-own-connection` | on `main` (`ff5e5fac`), 2026-11-30 |
 | G1 | `shared/service-auth`: the in-memory storage implementations in main code; Haystack and Blabber without a test-to-test dependency; ports and PostgreSQL building blocks named in its README | `agent/service-auth-memory-main` | on `main` (`ff5e5fac`), 2026-11-30 |
@@ -185,6 +189,13 @@ from it and are merged into it; it is merged into `main` after `scripts/verify a
   The first landing run stopped before the restart acceptance ran: the integrator's script did not pass
   `RESTART_ACC_CALIBRATION` and the acceptance script ended as a usage error (exit 2); nothing was landed. The
   second run reused all 54 members of the verification (same tree) and ran the two on-demand checks.
+- 2026-11-30 21:35 UTC: F3b merged at `8c4b711b` (after its review: the trait-level sentences about records and
+  charges made no stronger than PostgreSQL; four rows added to the dual contract for a last attempt under a newer
+  head; the integration branch merged into it by its author, no change needed). Its author's runs on the merged
+  tree: complete Chronicle runner 181 suites, 1,741 cases, 0 failed; fast 51 suites, 548 cases. The in-memory legs
+  now run 256 cases against 142 before the slice. Landing run started on a detached worktree at `8c4b711b`.
+- 2026-11-30 21:40 UTC: started F2, F7, F9 and F11 in parallel from `8c4b711b`. All four extend the in-memory
+  archive; each was told to put its code in new files and that the last branch to be merged merges the others in.
 
 ## Owner decisions
 
