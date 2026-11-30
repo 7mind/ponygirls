@@ -141,6 +141,11 @@ final class PostgresStore(val config: Config,val catalog: IndexProfileCatalog,va
     ponygirls.auth.IndexingPreferenceSql.store(c,ponygirls.auth.IndexingService.Chronicle,config.indexingPolicy).setChoice(owner,if(on) ponygirls.auth.IndexingChoice.Enable else ponygirls.auth.IndexingChoice.Disable); ()
   }
   def enable(user: String): Unit = db.transaction { c => Sql.exec(c,"UPDATE ch_users SET enabled=true WHERE id=?",user); () }
+  /** The preview, at the isolation it requires, then the confirmed apply. */
+  def retryFailed(owner: String): Long = {
+    val plan=db.transaction { c => c.setTransactionIsolation(java.sql.Connection.TRANSACTION_REPEATABLE_READ); RetryFailedJobs.preview(c,owner,db.indexingDefaultEnabled) }
+    db.transaction(c => RetryFailedJobs(c,owner,UUID.randomUUID(),plan.targetProfile,plan.selectionHash,true,db.indexingDefaultEnabled).retried)
+  }
   /** The mutation the dashboard sends, in a browser session of the source's owner (the password of Fixtures.config's users). */
   def purge(id: UUID): Unit = {
     val owner=db.transaction(c => Sql.one(c,"SELECT owner FROM ch_sources WHERE id=?",id)(_.getString(1)).get)
