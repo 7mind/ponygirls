@@ -4,6 +4,8 @@ import chronicle.api.*
 import java.util.UUID
 import scala.concurrent.duration.*
 
+/** What only PostgreSQL has of the content boundaries; each case says in a line why. The reads at the far end of a large
+  * revision are stated for both stores in SessionReadsBoundaryContract, where the third case of this suite went whole. */
 class ArchiveContentBoundaryTest extends munit.FunSuite {
   override val munitTimeout=2.minutes
   private def database(maxMessages: Int)(f: (Config,Database,PostgresArchive,PostgresArchiveIndex) => Unit): Unit = {
@@ -17,6 +19,7 @@ class ArchiveContentBoundaryTest extends munit.FunSuite {
     val archive=new PostgresArchive(db,config)
     try f(config,db,archive,new PostgresArchiveIndex(db,archive,config)) finally db.close()
   }
+  // PostgreSQL-only: the fold of PostgreSQL's collation, through the archive index (slice F8).
   test("BG GoodCommunication regression: whole-field contextual Sigma folding neither loses sigma nor invents final sigma") { database(10000) { (config,db,archive,index) =>
     val original=Fixtures.snapshot(); val text="aΣ"+"\u0301"*5000+"b"
     val raw=io.circe.Json.obj("id"->io.circe.Json.fromString("u"),"text"->io.circe.Json.fromString(text)).noSpaces+"\n"
@@ -32,6 +35,7 @@ class ArchiveContentBoundaryTest extends munit.FunSuite {
     assert(goldSigma); assert(!goldFinal)
     assertEquals(sigma,1L); assertEquals(finalSigma,0L)
   }}
+  // PostgreSQL-only: the plan of the page's seek, read by EXPLAIN; SessionReadsBoundaryContract states the reads.
   test("BG GoodCommunication regression: locator and normalized messages reach every supported100101-message position") { database(100101) { (config,db,archive,index) =>
     val size=100101; val original=Fixtures.snapshot()
     val messages=List.tabulate(size)(position => Message(s"m$position",None,"user","",None,position))
@@ -58,10 +62,5 @@ class ArchiveContentBoundaryTest extends munit.FunSuite {
     println("CONTENT POSITION SEEK PLAN\n"+plan)
     assert(plan.contains("Index Scan using ch_epoch_messages_pkey"),plan)
 
-  }}
-  test("BG GoodCommunication regression: annotation content pages have no unrelated100000 offset ceiling") { database(10000) { (config,db,archive,index) =>
-    val receipt=archive.ingest("a",Fixtures.snapshot()); val view=ContentView(1,None)
-    val page=archive.pageChunks("a",receipt.sessionId,100100,100,Some(view))
-    assertEquals(page,ChunksResult(Nil,0,100100,view))
   }}
 }
