@@ -29,20 +29,22 @@ A failure of a store without a class is to be taken as an unknown outcome. The P
 they fail with `JdbcFailure` and `RuntimeFailure` as before. `RetrievalStore.failureCode` (both stores) and
 `StartFailure.classify` know the codes.
 
-**How a store failure was handled before the slice** (read in the code, then pinned by cases that fail the same
-operation with `JdbcFailure("database-unavailable", 08006)`, `RuntimeFailure("admission-timeout")` and each class):
+**How a store failure is handled**: before the slice (read in the code, then pinned by cases that fail the same
+operation with `JdbcFailure("database-unavailable", 08006)`, `RuntimeFailure("admission-timeout")` and each class), and
+what the slice does for the four classes.
 
-| Caller | A failure of the store, of any kind |
-|---|---|
-| Haystack's item routes (`Http.failure`) | `503` with the failure `unavailable`; no `Retry-After` |
-| Haystack's account plane (shared `AccountPlane`, `retryAfterOn503`) | `503 unavailable` with `Retry-After: 5`; no session cookie |
-| Haystack's MCP tools (`Mcp.toolFailure`) | a tool result with `isError` and code `unavailable` |
-| `ItemService.put` | raises it; no change is notified. A replay is never notified either, so a commit that took effect behind a lost answer notifies nobody |
-| `AccountService` / `DeclarativeAccountService` | raises it. A reload whose installation fails publishes the failure: requests fail closed until a later reload succeeds. An observed lifecycle is told only of a unit known to have committed |
-| start-up (`Main`, `StartFailure`) | the process ends with one line naming the stage and a code |
-| shared `IndexingWorker` | a failed claim: `ClaimFailed(code)`, the error is raised, `run` asks again after `pollInterval`. A failed step of a claimed job: the attempt ends, `fail` returns the job with the back-off of its attempt, `AttemptFailed(code)`. Now only for the failures that are not `conflict-with-writer` (below) |
+| Caller | A failure of the store, before the slice | The four classes, after the slice |
+|---|---|---|
+| Haystack's item routes (`Http.failure`) | `503` with the failure `unavailable`; no `Retry-After` | the same |
+| Haystack's account plane (shared `AccountPlane`, `retryAfterOn503`) | `503 unavailable` with `Retry-After: 5`; no session cookie | the same |
+| Haystack's MCP tools (`Mcp.toolFailure`) | a tool result with `isError` and code `unavailable` | the same |
+| `ItemService.put` | raises it; no change is notified. A replay is never notified either, so a commit that took effect behind a lost answer notifies nobody | the same |
+| `AccountService` / `DeclarativeAccountService` | raises it. A reload whose installation fails publishes the failure: requests fail closed until a later reload succeeds. An observed lifecycle is told only of a unit known to have committed | the same |
+| start-up (`Main`, `StartFailure`) | the process ends with one line naming the stage and a code | the same; the code is the class's |
+| shared `IndexingWorker`, a claim | `ClaimFailed(code)`, the error is raised, `run` asks again after `pollInterval`; the job is charged nothing | the same |
+| shared `IndexingWorker`, a unit of a claimed job | the attempt ends, `fail` returns the job with the back-off of its attempt, `AttemptFailed(code)`; the next claim counts one more attempt | `conflict-with-writer`: the unit is made again at once within the attempt, `UnitRepeated(code)`, no attempt and no back-off charged, until it succeeds or the claim is no longer current (`stale-claim`). `outcome-unknown`, `unit-too-long`, `unit-too-large`: as before |
 
-The slice keeps all of it for the four classes, with one exception, the worker's handling of `conflict-with-writer`:
+One path is new, and one inconsistency of today's handling is reported and not changed:
 
 - **The worker and `conflict-with-writer`.** The shared worker had no notion of an attempt that is "not charged": the
   attempt counter grows at the claim, a failed attempt is returned with `min(2 s * 2^(attempt-1), 5 min)`, transient or
