@@ -6,13 +6,13 @@ import ponygirls.retrieval.{CandidatePolicy,CandidateSql,RetrievalMode,Vectors}
 
 trait SearchIndex {
   def search(reader: String,q: SearchQuery,vector: Option[List[Double]]): SearchResult
-  def search(reader: String,q: SearchQuery,vector: Option[List[Double]],budget: ReadBudget): SearchResult
+  def search(reader: String,q: SearchQuery,vector: Option[List[Double]],readBudget: ReadBudget): SearchResult
   def searchLegacy(reader: String,q: SearchQuery,vector: Option[List[Double]]): SearchResult
-  def searchLegacy(reader: String,q: SearchQuery,vector: Option[List[Double]],budget: ReadBudget): SearchResult
+  def searchLegacy(reader: String,q: SearchQuery,vector: Option[List[Double]],readBudget: ReadBudget): SearchResult
   def facets(reader: String,f: SearchFilter): FacetsResult
-  def facets(reader: String,f: SearchFilter,budget: ReadBudget): FacetsResult
+  def facets(reader: String,f: SearchFilter,readBudget: ReadBudget): FacetsResult
   def tags(reader: String,q: TagSearchQuery): List[Facet]
-  def tags(reader: String,q: TagSearchQuery,budget: ReadBudget): List[Facet]
+  def tags(reader: String,q: TagSearchQuery,readBudget: ReadBudget): List[Facet]
 }
 object SearchPolicy {
   val maxDimensions = Vectors.maxDimensions
@@ -128,9 +128,9 @@ final class PostgresSearch(db: Database, archive: PostgresArchive,config: Config
     SearchStatement(plan.sql+s",result_sessions AS MATERIALIZED(SELECT id,session_id,score FROM sessions) SELECT counted.total,${annRows}page.id,page.generation,page.session_id,page.revision,page.score FROM (SELECT count(*) AS total FROM result_sessions) counted LEFT JOIN LATERAL(SELECT hit.id,hs.published AS generation,hit.session_id,hp.revision,hit.score FROM (SELECT * FROM result_sessions ORDER BY score DESC,session_id LIMIT ? OFFSET ?) hit JOIN ch_sources hs ON hs.id=hit.session_id JOIN ch_generations hp ON hp.id=hs.published) page ON true ORDER BY page.score DESC,page.session_id",plan.args++List(q.limit,q.offset),plan.ann)
   }
   def search(reader: String,q: SearchQuery,vector: Option[List[Double]]): SearchResult = search(reader,q,vector,ReadBudget.unrestricted)
-  def search(reader: String,q: SearchQuery,vector: Option[List[Double]],budget: ReadBudget): SearchResult = run(reader,q,vector,false,ReadMaterialization(budget))
+  def search(reader: String,q: SearchQuery,vector: Option[List[Double]],readBudget: ReadBudget): SearchResult = run(reader,q,vector,false,ReadMaterialization(readBudget))
   def searchLegacy(reader: String,q: SearchQuery,vector: Option[List[Double]]): SearchResult = searchLegacy(reader,q,vector,ReadBudget.unrestricted)
-  def searchLegacy(reader: String,q: SearchQuery,vector: Option[List[Double]],budget: ReadBudget): SearchResult = run(reader,q,vector,true,ReadMaterialization(budget))
+  def searchLegacy(reader: String,q: SearchQuery,vector: Option[List[Double]],readBudget: ReadBudget): SearchResult = run(reader,q,vector,true,ReadMaterialization(readBudget))
   private final case class Reference(id: UUID,sessionId: UUID,view: ContentView,score: Double)
   private def referenceBytes(total: Int,reference: Option[Reference]): Long = JsonUtf8Size(io.circe.Json.obj(
     "total"->io.circe.Json.fromInt(total),"id"->reference.map(r => io.circe.Json.fromString(r.id.toString)).getOrElse(io.circe.Json.Null),
@@ -174,8 +174,8 @@ final class PostgresSearch(db: Database, archive: PostgresArchive,config: Config
     SearchResult(hits,rows.head._1,if(exact) SearchCountScope.ExactMatches else SearchCountScope.CandidateWindow,if(exact) None else Some(SearchPolicy.rankingLimit(q.mode)))
   }
   def facets(reader: String,f: SearchFilter): FacetsResult = facets(reader,f,ReadBudget.unrestricted)
-  def facets(reader: String,f: SearchFilter,budget: ReadBudget): FacetsResult = IndexedRead.transaction(db) { c =>
-    val materialization=ReadMaterialization(budget)
+  def facets(reader: String,f: SearchFilter,readBudget: ReadBudget): FacetsResult = IndexedRead.transaction(db) { c =>
+    val materialization=ReadMaterialization(readBudget)
     materialization.begin(c)
     PassageStorage.requireCurrentPublications(c,archive.indexVisible,reader)
     val source=facetCorpus(reader,f)
@@ -198,7 +198,7 @@ final class PostgresSearch(db: Database, archive: PostgresArchive,config: Config
     FacetsResult(values(0),values(1),values(2))
   }
   def tags(reader: String,q: TagSearchQuery): List[Facet] = tags(reader,q,ReadBudget.unrestricted)
-  def tags(reader: String,q: TagSearchQuery,budget: ReadBudget): List[Facet] = {
+  def tags(reader: String,q: TagSearchQuery,readBudget: ReadBudget): List[Facet] = {
     TagSearchPolicy.validate(q)
     val corpus=facetCorpus(reader,q.filter)
     val position=if(q.afterTag.nonEmpty) " AND tag COLLATE \"C\">? COLLATE \"C\"" else ""
@@ -208,7 +208,7 @@ final class PostgresSearch(db: Database, archive: PostgresArchive,config: Config
       " GROUP BY tag ORDER BY tag COLLATE \"C\" LIMIT ?"
     val args=corpus.args++List[Sql.Param](q.query)++q.afterTag.toList++List(q.limit)
     IndexedRead.transaction(db) { c =>
-      val materialization=ReadMaterialization(budget)
+      val materialization=ReadMaterialization(readBudget)
       materialization.begin(c)
       PassageStorage.requireCurrentPublications(c,archive.indexVisible,reader)
       materialization.selected(c,ReadSources.Selection(ReadSources.Query(selection,args),"value COLLATE \"C\"",q.limit)) { value =>
