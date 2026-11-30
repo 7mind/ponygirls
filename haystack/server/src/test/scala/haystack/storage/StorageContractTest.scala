@@ -1,11 +1,11 @@
 package haystack.storage
 
-import cats.effect.IO
+import cats.effect.{Deferred, IO}
 import cats.syntax.all.*
 import haystack.domain.*
 import haystack.query.SearchInput
 import haystack.retrieval.{HaystackRetrieval, ProjectionPolicy}
-import ponygirls.auth.IndexingPolicy
+import ponygirls.auth.{IndexingChoice, IndexingPolicy, IndexingService}
 import ponygirls.retrieval.*
 import TestSupport.*
 
@@ -71,6 +71,44 @@ abstract class StorageContract(adapter: StorageAdapter) extends ContractSuite {
     browsed <- storage.items.search(SearchInput("replacement")); _ = assertEquals(browsed.items.map(_.revision), Vector(2L))
     replay <- storage.items.commit(operation, Bot, Later); _ = assertEquals(replay, retry.copy(replayed = true))
   } yield () }
+
+  check("commits that race for one item are decided one after another, each with its projection: one writes, the others are recorded conflicts, and every replay repeats its outcome") { (store, storage, retrieval) => for {
+    operations <- IO(Vector.tabulate(10)(i => op(document = doc(s"racer $i", "{\"public\":\"raced words\"}"))))
+    start <- Deferred[IO, Unit]
+    racers <- operations.traverse(operation => (start.get *> storage.items.commit(operation, Alice, Now).attempt).start)
+    _ <- start.complete(())
+    results <- racers.traverse(_.joinWithNever)
+    outcomes = results.map(_.left.map { case fault: Fault => fault.code -> fault.currentRevision; case other => throw other })
+    _ = assertEquals((outcomes.count(_.isRight), outcomes.collect { case Left(refusal) => refusal }), (1, Vector.fill(9)("conflict" -> Some(1L))))
+    winner = operations(outcomes.indexWhere(_.isRight))
+    held <- authoritative(storage.items)
+    _ = assertEquals((held._1.map(current => current._1 -> current._2), held._2.map(_.revision)), (Some(1L -> winner.documentCanonical), Vector(1L)))
+    writes <- store.recordedWrites; _ = assertEquals(writes, 10L)
+    hits <- found(retrieval, "raced"); _ = assertEquals(hits, List("p:a" -> s"1/${policy.id}"))
+    replays <- operations.traverse(storage.items.commit(_, Alice, Later).attempt)
+    _ = assertEquals(replays.map(_.left.map { case fault: Fault => fault.code -> fault.currentRevision; case other => throw other }), outcomes.map(_.map(_.copy(replayed = true))))
+    again <- authoritative(storage.items); _ = assertEquals(again, held)
+  } yield () }
+
+  check("commits, account transactions that change an indexing preference, queries and item searches run side by side: each one ends, and what is found afterwards follows the last preference") { (_, storage, retrieval) =>
+    val count = 12
+    def choose(choice: IndexingChoice): IO[Unit] = storage.accounts.transaction { accounts =>
+      accounts.indexing(IndexingService.Haystack, IndexingPolicy.defaults).setChoice(Alice.userId, choice)
+      ()
+    }
+    val writers = (1 to count).toVector.map(i => storage.items.commit(op(key = s"p:side$i", document = doc(s"side $i", "{\"public\":\"sidewords\"}")), Alice, Now).void)
+    val readers = Vector.fill(count)(found(retrieval, "sidewords").void) ++ Vector.fill(count)(storage.items.search(SearchInput("sidewords")).void)
+    // The preference changes in one order, so its last value is known; everything else runs beside it and each other.
+    val choices = Vector(IndexingChoice.Disable, IndexingChoice.Enable, IndexingChoice.Disable).traverse_(choose)
+    for {
+      _ <- (writers ++ readers :+ choices).parSequence_
+      hidden <- (found(retrieval, "sidewords"), storage.items.search(SearchInput("sidewords", limit = 100)), storage.items.search(SearchInput("project:p", limit = 100))).tupled
+      _ = assertEquals((hidden._1, hidden._2.items, hidden._3.items.size), (Nil, Vector.empty, count))
+      _ <- choose(IndexingChoice.Inherit)
+      shown <- (found(retrieval, "sidewords"), storage.items.search(SearchInput("sidewords", limit = 100))).tupled
+      _ = assertEquals((shown._1.map(_._1).toSet, shown._2.items.map(_.item).toSet), ((1 to count).map(i => s"p:side$i").toSet, (1 to count).map(i => s"side$i").toSet))
+    } yield ()
+  }
 
   check("the store is bound to one activity project: the same one again changes nothing, another one is refused as a configuration fault and changes nothing") { (_, storage, _) => for {
     _ <- storage.items.commit(op(), Alice, Now)
