@@ -126,8 +126,8 @@ What the passing runs showed:
 
 1. **`others` is 1, and it is the client connection.** In 1,040 recorded runs of the copy `others` was 1 and the only
    key in the map was the connection the `attach` had come through. In the 2,120 runs of the unmodified suite the
-   listener of the case that ran last (g4 and g6: of their case) registered exactly two connections, the client's and
-   then the raw one; no key was ever replaced and no release removed another connection's entry.
+   listener of the case under study (in g4 and g6: of their own case) registered exactly two connections, the
+   client's and then the raw one; no key was ever replaced and no release removed another connection's entry.
 2. **During the last wait the client is unreachable.** The last expression that mentions `server` is the argument of
    the last wait; the wait itself holds the connections and `others` only. In p1 a poll of the last wait saw the client
    collected (a `WeakReference` to it cleared) in 75 of 400 runs. In p2, where one line after the wait still mentions
@@ -140,9 +140,8 @@ What the passing runs showed:
    `ConnectionPool.stop`, 342). Observed in F1: three forced collections while the fixture was referenced left the
    client and both connections in place; the first collection after the last reference cleared it, the server read
    the client connection's end of input 2.5 ms after the probe saw it cleared, and the client's selector thread was
-   gone. Observed in the
-   batches: the server read that end of input 0.6 to 1.0 ms after the end of the collection (ci1, 11 runs), 1.2 ms at
-   the median in g2, 2.5 ms in g1.
+   gone. Observed in the batches: the server read that end of input 0.6 to 1.0 ms after the end of the collection
+   (ci1, 11 runs), 1.2 ms at the median in g2, 2.5 ms in g1.
 4. **The server forgets the client connection**, 0.7 to 2.3 ms after reading its end (ci1), about 3 ms in g1 and g2.
    That is `Connections` doing what it is for.
 5. **The raw connection is still on its way out.** The 499 is logged before the answer goes back to Ember
@@ -224,8 +223,9 @@ Each is a case of the throwaway probe that checks its own expectation; all four 
 | (b) the client connection goes away as well | count 0 for good, no connection open at the end: 30 s plus the case's work | every one of the 133 failures (69 of the case, 64 of the two others); F1, F2 |
 | (c) `others` read while something else is connected | a third registration in the case's listener | never in 3,160 runs |
 
-For the recorded failure (b) is an inference: its message, its line and its duration are those of the reproduced
-failures, the reproduction in the check's order needed nothing but repetition, and neither other hypothesis occurred.
+For the recorded failure (b) is an inference: its case, its message (which in that case only the wait at line 91
+gives) and the shape of its duration are those of the reproduced failures, the reproduction in the check's order
+needed nothing but repetition, and neither other hypothesis occurred.
 The trigger inside (b) was a collection in every reproduced failure. The client's keep-alive is the only other way I
 found for the client connection to close, and it comes after 29 to 30 s, too late to make a failure.
 
@@ -245,7 +245,8 @@ what ran before in the JVM and on the host, so it is not the rate of the check.
   as it should be.
 - **Today's changes.** `EmberSuite.scala` was last changed on 2026-11-28 and `Connections.scala` on 2026-11-27; the
   baseline `others` and the JDK client date from 2026-11-27 (`682f0b92`, `290e3b8c`, `787e9dce`). Blabber's sources
-  are the same in `3e372eb3`, which passed, and `a63c10a2`. The changes to `HttpFixture.scala` and to the shared
+  are the same in `a63c10a2` and in `3e372eb3` (`git diff` over `blabber/` is empty), whose check passed according to
+  the task's record. The changes to `HttpFixture.scala` and to the shared
   in-memory account storage do not touch the client, the count or the wait. They can change how much is allocated
   before the case and so where a collection falls (not measured): the probability, not the mechanism.
 
