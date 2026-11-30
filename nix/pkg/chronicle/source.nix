@@ -31,6 +31,9 @@ let
   # The shared in-memory account store, which Blabber's HTTP suites run the account layer on (sbt test->test dependency).
   blabberSharedTestFixtures = [ "shared/service-auth/src/test/scala/ponygirls/auth/MemoryImperativeUsers.scala"
     "shared/service-auth/src/test/scala/ponygirls/auth/MemoryAccountStorage.scala" ];
+  # The same store, the accounts of the in-memory storage that Haystack's suites run on (sbt test->test dependency).
+  haystackSharedTestFixtures = [ "shared/service-auth/src/test/scala/ponygirls/auth/MemoryImperativeUsers.scala"
+    "shared/service-auth/src/test/scala/ponygirls/auth/MemoryAccountStorage.scala" ];
   manureServedAssets = [ "manure/web/dashboard/index.html" "manure/web/dashboard/favicon.svg" "manure/web/dashboard/current"
     "manure/web/unlock" "manure/web/viewer/index.html" "manure/web/viewer/styles.css" ];
   runtime = common ++ shared ++ [ "chronicle/generated/scala" "chronicle/server/src/main" "chronicle/migrations" ];
@@ -77,7 +80,7 @@ in {
   haystackTests = backendSource "haystack-native-tests-source" (common ++ shared ++ [ "haystack/generated/scala" "haystack/migrations" "haystack/tests" "haystack/server/tests-current"
     "haystack/scripts/test-current.sh" "haystack/scripts/register-generated.mjs" "scripts/junit-gate.py"
     "haystack/docs/scala-config.example.json" "haystack/generated/typescript" "haystack/package.json" "haystack/package-lock.json" "haystack/web/package.json" "haystack/server/package.json" ]);
-  haystackJvmTests = backendSource "haystack-jvm-tests-source" (common ++ shared ++ [ "haystack/generated/scala"
+  haystackJvmTests = backendSource "haystack-jvm-tests-source" (common ++ shared ++ haystackSharedTestFixtures ++ [ "haystack/generated/scala"
     "haystack/models" "haystack/server/src" "haystack/migrations" "haystack/scripts/test-postgres-scala.sh" "scripts/junit-gate.py"
     # LegacyFreeCheckTest runs the retained post-deployment check.
     "haystack/scripts/check-legacy-free.sql" ]);
