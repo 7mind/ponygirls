@@ -81,6 +81,10 @@ from it and are merged into it; it is merged into `main` after `scripts/verify a
   `migrate` processes and leases designed for several workers conflict with it.
 - Not yet checked: ClickHouse vector and full-text indexes against the queries in use; the ClickHouse Java client
   under GraalVM native-image.
+- Two facts that shape the first spike (observed 2026-11-30, neither tried): the nixpkgs revision pinned by this
+  flake has `clickhouse` 26.10.4.207, so a Nix check can own a ClickHouse process as it owns PostgreSQL today;
+  ClickHouse serves queries over HTTP and the services already ship `http4s-ember-client` and circe, so an
+  adapter over the HTTP interface would add no driver to the native images.
 
 ## Log
 
