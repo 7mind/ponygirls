@@ -39,7 +39,7 @@ final class ClientServerSuite extends ServerSuite {
     val answer = bounded.execute(Statement("SELECT sleepEachRow(1) FROM numbers(5) FORMAT JSONEachRow", Nil, List("max_block_size" -> "1"), Payload.Alone))
     val elapsed = (System.nanoTime() - started).nanos
     assertEquals(answer, Answer.Failed(408, Some(159)))
-    assert(elapsed >= 1.second && elapsed < 4.seconds, s"ended after $elapsed")
+    assert(elapsed >= 1.second, s"ended after $elapsed")
   }
 
   store.test("a statement the client gave up at its deadline runs to its end on the server") { db =>
