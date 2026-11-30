@@ -423,9 +423,13 @@ more than the code counter allows (5 failures, then 15 minutes doubling to 24
 hours), which is stricter than the password lock. Both wrong count nothing, so a
 stranger cannot lock the code counter and with it this way in. The code
 counter's lock and an unopenable secret are hidden during a password lock, since
-either would tell a guesser that the password was right; and the write in every
-code-carrying row keeps the attempt's cost from telling whether the password was
-right, or whether the code counter is locked.
+either would tell a guesser that the password was right. A code-carrying
+attempt costs one derivation and one write of the account's row whatever the
+factors; the failure that starts or renews the code lock also has its
+`account.locked` audit record written before the reply, as every lock's start
+does (`AccountReplies.write`), so a slow or failing audit sink shows on that one
+reply, which during a password lock only an attempt with exactly one right factor
+can cause.
 
 A failing write: a count is never dropped to keep an answer equal. When the
 row's write fails, the attempt answers the service's ordinary `unavailable`
@@ -459,7 +463,11 @@ and the administrator's `locked` flag are unchanged.
 Limits of the lock's answer: password correctness changes neither the number of
 derivations nor the number of writes of a locked attempt; what remains is that
 an account's existence and its lock can show in the cost of a write when a code
-is sent (an unknown name writes nothing), as for an unlocked account. A person
+is sent (an unknown name writes nothing), as for an unlocked account, and that
+the reply which starts or renews the code lock waits for its audit record. A
+locked attempt that carries a code makes the server write a row, bounded by the
+per-client window and the credential gate; before this change an attempt during
+a lock wrote nothing. A person
 without the authenticator waits out the lock or asks an administrator for a
 reset, and so does every user of a client that cannot send a code: the Haystack
 and Chronicle command-line clients and Chronicle's legacy `POST /api/login`.

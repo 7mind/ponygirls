@@ -734,4 +734,20 @@ abstract class ImperativeAccountContract extends munit.FunSuite {
       assert(world.live(completed(world.login("bob", password, Some(world.code(secretText))))))
     }
   }
+
+  test("21 while the password lock holds, the right password with a code whose step is already spent, still inside the window, is unauthorized, " +
+    "opens no session and counts one code failure") {
+    withWorld { world =>
+      world.member("alice", true)
+      world.tick()
+      val code = world.code(secretText)
+      assert(world.live(completed(world.login("alice", password, Some(code)))))
+      assertEquals(world.row("alice").totpLastStep, world.step)
+      lockPassword(world, "alice")
+      val (before, sessions) = (written(world.row("alice")), world.sessionCount("alice"))
+      assertOutcome(world.login("alice", password, Some(code)), rejected(Unauthorized), "the spent code during the lock")
+      assertEquals(world.sessionCount("alice"), sessions)
+      assertEquals(written(world.row("alice")), before.copy(_2 = FailureCounter(1, Some(world.now))))
+    }
+  }
 }

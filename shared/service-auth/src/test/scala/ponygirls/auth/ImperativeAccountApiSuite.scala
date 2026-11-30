@@ -94,6 +94,7 @@ final class ImperativeAccountApiSuite extends munit.FunSuite {
       def deleteExpiredEnrollments(now: Instant): Unit = Fixture.this.users.deleteExpiredEnrollments(now)
     }
     def row(name: String): StoredImperativeUser = users.user(name).getOrElse(fail(s"no row for $name"))
+    def accounts: Vector[StoredImperativeUser] = users.users
     val replies = scala.collection.mutable.ArrayBuffer.empty[AccountReply]
     val limiter = new AttemptLimiter(AttemptLimiter.Capacity, AttemptLimiter.RequestsPerAddress, clock)
     val api = new ImperativeAccountApi(limiter, gate)
@@ -210,6 +211,9 @@ final class ImperativeAccountApiSuite extends munit.FunSuite {
     Option.when(obtained.cookie != expected.cookie)("the cookie effect"),
     Option.when(obtained.retryAfterSeconds != expected.retryAfterSeconds)(s"Retry-After ${obtained.retryAfterSeconds} for ${expected.retryAfterSeconds}"))
     .flatten.mkString(", ")
+  /** The names of the fields in which two stored rows differ; never their values. */
+  private def differingFields(pair: (StoredImperativeUser, StoredImperativeUser)): Vector[String] =
+    pair._1.productElementNames.zip(pair._1.productIterator.zip(pair._2.productIterator)).collect { case (field, (a, b)) if a != b => field }.toVector
   private def assertSameAnswer(obtained: AccountReply, expected: AccountReply, clue: String): Unit =
     assert(answer(obtained) == answer(expected), s"$clue: ${differences(obtained, expected)} differ")
   /** The hashes a sign-in was verified against, named; never an encoded digest. */
@@ -355,7 +359,7 @@ final class ImperativeAccountApiSuite extends munit.FunSuite {
   }
 
   test("while the password lock holds, every sign-in answers as an unknown account does after one derivation; with a code it writes the row exactly " +
-    "once, without one not at all, and changes only what its row of the table says") {
+    "once, without one not at all, and that write is the complete expected row, no other row changing") {
     withFixture { fixture =>
       fixture.signup("alice", true)
       fixture.signup("carol", true)
@@ -374,37 +378,57 @@ final class ImperativeAccountApiSuite extends munit.FunSuite {
         assert(derived == Vector(Password.dummyHash) && stored.isEmpty, s"the unknown name: ${named(derived, Password.dummyHash)}, ${stored.size} rows written")
         reply
       }
-      /** The rows written by a refused sign-in of `name`, whose one derivation was against `dummy` or the account's hash. */
-      def refused(what: String, name: String, secret: String, totp: Option[String], dummy: Boolean): Vector[StoredImperativeUser] = {
+      val at = fixture.clock.instant()
+      /** After an attempt of `name`, written as `expected` gives it (none: no write): the rows written are exactly that
+        * one complete row, the stored row is it (or the row before), and no other account's row changed. Only field
+        * names are reported. */
+      def wrote(what: String, name: String, stored: Vector[StoredImperativeUser], before: Vector[StoredImperativeUser],
+        expected: StoredImperativeUser => Option[StoredImperativeUser]): Unit = {
+        val previous = before.find(_.id == name).getOrElse(fail(s"$what: no row before"))
+        val wanted = expected(previous).toVector
+        assert(stored.size == wanted.size && stored.zip(wanted).forall(_ == _),
+          s"$what: ${stored.size} rows written, ${wanted.size} expected; differing fields: ${stored.zip(wanted).flatMap(differingFields).mkString(",")}")
+        val after = fixture.accounts
+        val current = after.find(_.id == name).getOrElse(fail(s"$what: no row after"))
+        val expectedNow = wanted.headOption.getOrElse(previous)
+        assert(current == expectedNow, s"$what: the stored row differs in ${differingFields((current, expectedNow)).mkString(",")}")
+        val others = (after.filterNot(_.id == name).sortBy(_.id), before.filterNot(_.id == name).sortBy(_.id))
+        assert(others._1 == others._2, s"$what: another account's row changed: ${others._1.zip(others._2).filter(_ != _).map(_._1.id).mkString(",")}")
+      }
+      /** A refused sign-in of `name`, whose one derivation was against `dummy` or the account's hash. */
+      def refused(what: String, name: String, secret: String, totp: Option[String], dummy: Boolean)(
+        expected: StoredImperativeUser => Option[StoredImperativeUser]): Unit = {
         val accountHash = fixture.row(name).passwordHash
+        val before = fixture.accounts
         val (reply, derived, stored) = attempt(name, secret, totp)
         assertSameAnswer(reply, unknown(secret, totp), what)
         assert(derived == Vector(if (dummy) Password.dummyHash else accountHash), s"$what: ${named(derived, accountHash)}")
-        stored
+        wrote(what, name, stored, before, expected)
       }
       val code = fixture.code
-      val (alice, carol) = (written(fixture.row("alice")), written(fixture.row("carol")))
-      assertEquals(refused("no code, the right password", "alice", password, None, dummy = true), Vector.empty)
-      assertEquals(refused("no code, a wrong password", "alice", wrongPassword, None, dummy = true), Vector.empty)
-      assertEquals(refused("the code counter locked, the right password", "carol", password, Some(code), dummy = true).map(written), Vector(carol))
-      assertEquals(refused("the code counter locked, a wrong password", "carol", wrongPassword, Some(code), dummy = true).map(written), Vector(carol))
-      assertEquals(refused("the code counter locked, a wrong code", "carol", password, Some(fixture.wrongCode), dummy = true).map(written), Vector(carol))
+      val unchanged: StoredImperativeUser => Option[StoredImperativeUser] = row => Some(row.copy(updatedAt = at))
+      refused("no code, the right password", "alice", password, None, dummy = true)(_ => None)
+      refused("no code, a wrong password", "alice", wrongPassword, None, dummy = true)(_ => None)
+      refused("the code counter locked, the right password", "carol", password, Some(code), dummy = true)(unchanged)
+      refused("the code counter locked, a wrong password", "carol", wrongPassword, Some(code), dummy = true)(unchanged)
+      refused("the code counter locked, a wrong code", "carol", password, Some(fixture.wrongCode), dummy = true)(unchanged)
       val sealedBy = fixture.settings
       fixture.settings = fixture.settings.map(_.copy(vault = otherVault))
-      assertEquals(refused("the secret cannot be opened", "alice", password, Some(code), dummy = true).map(written), Vector(alice))
+      refused("the secret cannot be opened", "alice", password, Some(code), dummy = true)(unchanged)
       fixture.settings = sealedBy
-      assertEquals(refused("a wrong password, a wrong code", "alice", wrongPassword, Some(fixture.wrongCode), dummy = false).map(written), Vector(alice))
-      val at = Some(fixture.clock.instant())
-      assertEquals(refused("the right password, a wrong code", "alice", password, Some(fixture.wrongCode), dummy = false).map(written),
-        Vector(alice.copy(_2 = FailureCounter(1, at))))
-      assertEquals(refused("a wrong password, a valid code", "alice", wrongPassword, Some(code), dummy = false).map(written),
-        Vector(alice.copy(_2 = FailureCounter(2, at))))
+      refused("a wrong password, a wrong code", "alice", wrongPassword, Some(fixture.wrongCode), dummy = false)(unchanged)
+      refused("the right password, a wrong code", "alice", password, Some(fixture.wrongCode), dummy = false)(row =>
+        Some(row.copy(totpFailures = FailureCounter(1, Some(at)), updatedAt = at)))
+      refused("a wrong password, a valid code", "alice", wrongPassword, Some(code), dummy = false)(row =>
+        Some(row.copy(totpFailures = FailureCounter(2, Some(at)), updatedAt = at)))
       val aliceHash = fixture.row("alice").passwordHash
+      val before = fixture.accounts
       val (accepted, derived, stored) = attempt("alice", password, Some(code))
       assertEquals((accepted.status, accepted.body.hcursor.downField("user").get[String]("id")), (200, Right("alice")))
       assert(derived == Vector(aliceHash), s"the accepted sign-in: ${named(derived, aliceHash)}")
       assert(fixture.live(secret(accepted)))
-      assertEquals(stored.map(written), Vector((FailureCounter.Clear, FailureCounter(2, at), FailureCounter.Clear, Totp.stepAt(fixture.clock.instant()))))
+      wrote("both right", "alice", stored, before, row =>
+        Some(row.copy(passwordFailures = FailureCounter.Clear, totpLastStep = Totp.stepAt(at), updatedAt = at)))
     }
   }
 
