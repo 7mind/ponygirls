@@ -17,7 +17,7 @@ export class Deadline {
   constructor(milliseconds: number) { this.expires = performance.now() + milliseconds; }
   remaining(): number { const n = Math.ceil(this.expires - performance.now()); if (n <= 0) throw new CliError('deadline', 'Command deadline exceeded.'); return n; }
 }
-/** PostgresArchive.messagePageBytes: a page of more than one message holds stored values whose PostgreSQL jsonb text
+/** SessionReads.messagePageBytes: a page of more than one message holds stored values whose PostgreSQL jsonb text
   * (`jsonb_build_object('value',value)::text` per message) is at most this many bytes. */
 const SERVER_PAGE_BYTES = 64 * 1024 * 1024;
 /** The server's JSON printer (circe) escapes U+007F..U+009F as six bytes (`\u007f`); jsonb text writes them unescaped

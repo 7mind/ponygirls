@@ -3,7 +3,8 @@ import chronicle.api.*
 import cats.effect.IO
 import cats.syntax.all.*
 import java.util.UUID
-final class Application(archive: PostgresArchive,searchIndex: SearchIndex,embedder: Embedder,auth: Auth,db: Database,collectors: CollectorProgress,archiveIndex: ArchiveIndex,activityIndex: ActivityIndex,hints: ExpressionHintIndex,usage: ModelUsageView) {
+/** `rawArchive`: the whole-file read of GetRaw, which is on no port yet (the raw reads get theirs with the raw stream). */
+final class Application(archive: SessionReads,rawArchive: PostgresArchive,searchIndex: SearchIndex,embedder: Embedder,auth: Auth,db: Database,collectors: CollectorProgress,archiveIndex: ArchiveIndex,activityIndex: ActivityIndex,hints: ExpressionHintIndex,usage: ModelUsageView) {
   def collectorProgress(i: Identity,r: CollectorProgressUpdate): CollectorProgressAck = collectors.update(i,r)
   private val emptyFilter = SearchFilter(None,None,None,None,Nil)
   def operationVersion(i: Identity,e: ClientEnvelope,version: String): IO[Result] = {
@@ -34,7 +35,7 @@ final class Application(archive: PostgresArchive,searchIndex: SearchIndex,embedd
         contextReadAccess(i,IO.blocking(db.transaction(c => auth.currentBrowser(c,i)))).flatMap(access => read(access,request))
       case Operation.LocateMessage(id,view,messageId) => i.requireScope(Scope.Read); IO.blocking(Result.LocatedMessage(archive.locateMessage(uid,id,view,messageId)))
       case Operation.GetSession(_,_) | Operation.GetChunks(_,_,_,_) | Operation.GetMessages(_,_,_,_) | Operation.SearchSessionMessages(_,_,_,_,_) => read(ReadAccess.current(i),e.operation)
-      case Operation.GetRaw(id,revision) => i.requireScope(Scope.Read); i.requireScope(Scope.Raw); IO.blocking(Result.Raw(archive.raw(uid,id,revision)))
+      case Operation.GetRaw(id,revision) => i.requireScope(Scope.Read); i.requireScope(Scope.Raw); IO.blocking(Result.Raw(rawArchive.raw(uid,id,revision)))
       case Operation.Related(_,_) | Operation.Facets(_) | Operation.IngestStatus(_,_) => read(ReadAccess.current(i),e.operation)
       case Operation.CollectionStatus() => IO.blocking(Result.CollectionStatus(collectors.status(i)))
       case Operation.ListTokens() => IO.blocking(Result.Tokens(auth.tokens(i)))

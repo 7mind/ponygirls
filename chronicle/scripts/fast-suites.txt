@@ -47,6 +47,8 @@ chronicle.ReadSourcesTest
 chronicle.RecordedYoloProfileTest
 chronicle.RevisionSortAnchorTest
 chronicle.SessionMessageSearchDummyTest
+chronicle.SessionReadsBoundaryDummyTest
+chronicle.SessionReadsDummyTest
 chronicle.TextFoldTest
 chronicle.TimingDefaultsTest
 chronicle.TransientRecordDummyTest
