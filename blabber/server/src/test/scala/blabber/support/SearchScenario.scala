@@ -170,7 +170,7 @@ object ScriptedEmbedding {
   * that answers each request with the vectors of [[ScriptedEmbedding]] for its inputs (without their prefix), records
   * every request that reached it, and holds document requests (inputs with the document prefix) while a test holds
   * them. */
-final class ScriptedTransport private (arrivals: cats.effect.std.Queue[IO, List[String]], held: cats.effect.Ref[IO, Option[cats.effect.Deferred[IO, Unit]]]) {
+final class ScriptedTransport private (arrivals: cats.effect.std.Queue[IO, List[String]], held: cats.effect.Ref[IO, Option[cats.effect.Deferred[IO, Unit]]], temp: TempPaths) {
   import ScriptedTransport.*
   val received = new ConcurrentLinkedQueue[String]
   val client: org.http4s.client.Client[IO] = org.http4s.client.Client.fromHttpApp(org.http4s.HttpApp[IO] { request =>
@@ -193,19 +193,19 @@ final class ScriptedTransport private (arrivals: cats.effect.std.Queue[IO, List[
   /** A client of this transport with its own admission, as `SearchIndex.clients` makes each. */
   def embeddingClient(maxConcurrent: Int, maxQueued: Int, telemetry: EmbeddingTelemetry): IO[EmbeddingClient] =
     EmbeddingClient.make(client, endpoint, maxConcurrent, maxQueued, telemetry)
-  lazy val endpoint: EmbeddingEndpoint = ScriptedTransport.endpoint(MaxRequestBytes)
+  lazy val endpoint: EmbeddingEndpoint = ScriptedTransport.endpoint(MaxRequestBytes, temp)
 }
 object ScriptedTransport {
   val DocumentPrefix = "passage: "
   val QueryPrefix = "query: "
   val MaxRequestBytes = 1048576
-  /** An endpoint description of the scripted space; its credential file is empty (no authentication). */
-  def endpoint(maxRequestBytes: Int): EmbeddingEndpoint = {
-    val credential = java.nio.file.Files.createTempFile("blabber-embedding-credential", "")
+  /** An endpoint description of the scripted space; its credential file, one of `temp`'s, is empty (no authentication). */
+  def endpoint(maxRequestBytes: Int, temp: TempPaths): EmbeddingEndpoint = {
+    val credential = temp.file("blabber-embedding-credential", "")
     EmbeddingEndpoint("http://embedder.test/v1/embeddings", ScriptedEmbedding.space.model, ScriptedEmbedding.space.revision, ScriptedEmbedding.Dimensions,
       sendDimensions = false, DocumentPrefix, QueryPrefix, "cosine", credential.toString, 1.day,
       1048576, 64, 16384, maxRequestBytes)
   }
-  def create: IO[ScriptedTransport] =
-    (cats.effect.std.Queue.unbounded[IO, List[String]], cats.effect.Ref.of[IO, Option[cats.effect.Deferred[IO, Unit]]](None)).mapN(new ScriptedTransport(_, _))
+  def create(temp: TempPaths): IO[ScriptedTransport] =
+    (cats.effect.std.Queue.unbounded[IO, List[String]], cats.effect.Ref.of[IO, Option[cats.effect.Deferred[IO, Unit]]](None)).mapN(new ScriptedTransport(_, _, temp))
 }

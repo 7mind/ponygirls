@@ -1,0 +1,30 @@
+== 02 idempotent retry
+[observed] server: 26.10.4.207
+[observed] defaults: [['non_replicated_deduplication_window', '0'], ['insert_deduplicate', '1'], ['deduplicate_blocks_in_dependent_materialized_views', '1']]
+[ok] A: default table, the same block and token twice: rows
+      expected: 2
+      observed: 2
+[ok] B: window 3, the same block and token twice: rows
+      expected: 1
+      observed: 1
+[observed] B: X-ClickHouse-Summary of the first and of the repeated INSERT: ('1', '1')
+[ok] B: other rows under the same token are dropped too (the token alone identifies the block)
+      expected: 1
+      observed: 1
+[ok] C: the repeat after SIGKILL and restart is still dropped
+      expected: 1
+      observed: 1
+[ok] D: after 4 more inserts (window 3) the repeat of the first is written again: rows with k=1
+      expected: 2
+      observed: 2
+[ok] E: two INSERTs of equal rows without a token: the second is dropped as a duplicate
+      expected: 1
+      observed: 1
+[ok] F: rows in [journal, fast view target, slow view target] after SIGKILL during the slow view
+      expected: [3, 3, 0]
+      observed: [3, 3, 0]
+[ok] F: the same INSERT again with the same token: the journal and the filled target are unchanged, the missing target is filled
+      expected: [3, 3, 3]
+      observed: [3, 3, 3]
+[observed] F: once more with deduplicate_blocks_in_dependent_materialized_views=0: rows in [journal, fast, slow]: [3, 6, 6]
+== all as expected

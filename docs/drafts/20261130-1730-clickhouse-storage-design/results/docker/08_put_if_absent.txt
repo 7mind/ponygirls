@@ -1,0 +1,45 @@
+== 08 deduplication token as put-if-absent; server-side refusals of stale blocks
+[observed] server: 26.10.18.3
+[ok] A: slots with exactly one block of 3 rows, of 300 raced by 8 writers
+      expected: 300
+      observed: 300
+[ok] A: slots present
+      expected: 300
+      observed: 300
+[ok] A: read-backs right after an answered INSERT that did not see exactly one block in the slot, of 2400 (winners and losers)
+      expected: []
+      observed: []
+[observed] A: winners per writer: [[0, 43], [1, 38], [2, 37], [3, 37], [4, 38], [5, 44], [6, 31], [7, 32]]
+[observed] A: X-ClickHouse-Summary of the winner and of a loser of slot 1: ('{"read_rows":"3","read_bytes":"78","written_rows":"3","written_bytes":"78","total_rows_to_read":"0","result_rows":"3","result_bytes":"78","elapsed_ns":"3586510","memory_usage":"4561218"}', '{"read_rows":"3","read_bytes":"78","written_rows":"3","written_bytes":"78","total_rows_to_read":"0","result_rows":"3","result_bytes":"78","elapsed_ns":"4071609","memory_usage":"4562074"}')
+[observed] A: server profile event DuplicatedInsertedBlocks: 4200
+[ok] B: active parts after OPTIMIZE FINAL
+      expected: 1
+      observed: 1
+[ok] B: _block_number of every row is the same before and after the merge
+      expected: True
+      observed: True
+[ok] B: block numbers grow with the slot (slot k was raced only after slot k-1 was acknowledged)
+      expected: True
+      observed: True
+[ok] C: a block stamped 10 s ago against a 5 s bound
+      expected: HTTP 500 code 469
+      observed: HTTP 500 code 469
+[ok] C: rows
+      expected: 1
+      observed: 1
+[ok] D: before the writer registered
+      expected: HTTP 500 code 469
+      observed: HTTP 500 code 469
+[ok] D: after it registered
+      expected: accepted
+      observed: accepted
+[ok] D: after SIGKILL and restart of the server (the registration is gone)
+      expected: HTTP 500 code 469
+      observed: HTTP 500 code 469
+[ok] D: after registering again
+      expected: accepted
+      observed: accepted
+[ok] D: rows
+      expected: [[2], [4]]
+      observed: [[2], [4]]
+== all as expected

@@ -1,0 +1,11 @@
+== 12 ReplicatedMergeTree on one node with an embedded Keeper
+[observed] server: 26.10.4.207
+[observed] A: defaults [name, value]: [['replicated_deduplication_window', '10000'], ['replicated_deduplication_window_seconds', '3600']]
+[ok] B: slots with exactly one block of 3 rows, of 100 raced by 8 writers
+      expected: 100
+      observed: 100
+[ok] C: reads that did not see the INSERT acknowledged just before, of 500
+      expected: 0
+      observed: 0
+[observed] C: INSERT latency ms p50 / p99 (a new HTTP connection per request): 20.1 / 31.0
+== all as expected

@@ -1,0 +1,44 @@
+== 01 insert atomicity
+[observed] server: 26.10.4.207
+[observed] default of async_insert / wait_for_async_insert: [['async_insert', '1'], ['wait_for_async_insert', '1']]
+[observed] A: failure: HTTP 500 code 395
+[ok] A: rows after a failed single-block INSERT
+      expected: 0
+      observed: 0
+[ok] B: a failed multi-block INSERT leaves the earlier blocks (not atomic)
+      expected: True
+      observed: True
+[observed] B: rows left, parts: (49000, 3)
+[ok] B2: one block over two partitions makes two parts
+      expected: 2
+      observed: 2
+[ok] C: the server is killed while the temporary part directory is being written (at least 20 MiB in it)
+      expected: True
+      observed: True
+[observed] C: temporary part directory when the server is killed (MiB, path): 24	/tmp/ponygirls-ch-design-atomicity-_epmseqh/store/ddb/ddb342fb-08d8-4b42-8b43-2e55c494f3bb/tmp_insert_all_1_1_0
+[ok] C: rows after SIGKILL during the write of a single-block INSERT
+      expected: 0
+      observed: 0
+[ok] C: parts of the table after the restart
+      expected: []
+      observed: []
+[ok] C: temporary part directories after the restart
+      expected: 
+      observed: 
+[ok] D: rows after SIGKILL right after an acknowledged INSERT
+      expected: 1000
+      observed: 1000
+[observed] D: fsync_after_insert, fsync_part_directory (defaults): [['fsync_after_insert', '0'], ['fsync_part_directory', '0']]
+[ok] E: the INSERT whose view throws is reported as failed
+      expected: True
+      observed: True
+[ok] E: rows in [source, target of the good view, target of the failing view]: the source part is committed
+      expected: [1, 1, 0]
+      observed: [1, 1, 0]
+[ok] F: rows in [source, view target] 1.2 s into the INSERT (another connection already reads the source rows)
+      expected: [3, 0]
+      observed: [3, 0]
+[ok] F: rows in [source, view target] after SIGKILL and restart
+      expected: [3, 0]
+      observed: [3, 0]
+== all as expected

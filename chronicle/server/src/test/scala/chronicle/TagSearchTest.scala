@@ -34,8 +34,8 @@ class TagSearchTest extends munit.FunSuite {
     f.db.transaction { c => Sql.exec(c,"INSERT INTO ch_groups VALUES(?,'a','tag catalog fixture')",group); Sql.exec(c,"INSERT INTO ch_members VALUES(?,'a'),(?,'b')",group,group) }
     group
   }
-  private def admission(f: ReadSourceFixture,maximum: Long,after: Long => Unit): ReadMaterialization =
-    ReadMaterialization.admitted(f.probe.admission(ReadAdmission.limited(maximum).unsafeRunSync(),after))
+  private def admission(f: ReadSourceFixture,maximum: Long,after: Long => Unit): ReadBudget =
+    ReadBudget.admitted(f.probe.admission(ReadAdmission.limited(maximum).unsafeRunSync(),after))
   private def payloads(f: ReadSourceFixture): List[SourceEvent.Payload]=f.probe.observations.collect { case event: SourceEvent.Payload => event }
 
   // Specified-origin: exact live catalog pages, not the existing top-100 frequency facets.
@@ -180,7 +180,7 @@ class TagSearchTest extends munit.FunSuite {
     val invalid=List(valid.copy(limit=0),valid.copy(limit=101),valid.copy(query="x"*2049))++
       malformed.flatMap(value => List(valid.copy(query=value),valid.copy(afterTag=Some(value)),valid.copy(filter=emptyFilter.copy(project=Some(value))),valid.copy(filter=emptyFilter.copy(gitBranch=Some(value))),valid.copy(filter=emptyFilter.copy(after=Some(value))),valid.copy(filter=emptyFilter.copy(before=Some(value))),valid.copy(filter=emptyFilter.copy(tags=List(value)))))++
       List(valid.copy(filter=emptyFilter.copy(project=Some("x"*257))),valid.copy(filter=emptyFilter.copy(gitBranch=Some("x"*257))),valid.copy(filter=emptyFilter.copy(tags=List("x"*129))),valid.copy(filter=emptyFilter.copy(tags=List.fill(33)("a"))),valid.copy(filter=emptyFilter.copy(after=Some("not a timestamp"))))
-    invalid.foreach(q => assertEquals(intercept[DomainError](search.tags("a",q,ReadMaterialization.admitted(ReadAdmission.limited(1).unsafeRunSync()))).code,"invalid"))
+    invalid.foreach(q => assertEquals(intercept[DomainError](search.tags("a",q,ReadBudget.admitted(ReadAdmission.limited(1).unsafeRunSync()))).code,"invalid"))
     assertEquals(f.probe.observations,Nil)
   }}
 
@@ -198,9 +198,9 @@ class TagSearchTest extends munit.FunSuite {
   test("WG GoodCommunication: admitted tags use a bounded frozen RR selection before decode and fresh pages see sharing loss") { fixture { f =>
     publish(f,"a",request(List("visible")),List(List("also-visible")))
     val group=share(f); val changed=new AtomicBoolean()
-    val materialization=admission(f,65536L,_ => if(changed.compareAndSet(false,true)) f.db.transaction(c => Sql.exec(c,"DELETE FROM ch_members WHERE group_id=? AND user_id='b'",group)))
+    val budget=admission(f,65536L,_ => if(changed.compareAndSet(false,true)) f.db.transaction(c => Sql.exec(c,"DELETE FROM ch_members WHERE group_id=? AND user_id='b'",group)))
     val search=index(f)
-    assertEquals(search.tags("b",query("",None,2),materialization),List(Facet("also-visible",1),Facet("visible",1)))
+    assertEquals(search.tags("b",query("",None,2),budget),List(Facet("also-visible",1),Facet("visible",1)))
     assert(changed.get()); assertEquals(search.tags("b",query("",None,2)),Nil)
     val events=f.probe.observations
     val consumed=events.indexWhere { case _: SourceEvent.Consumed => true; case _ => false }

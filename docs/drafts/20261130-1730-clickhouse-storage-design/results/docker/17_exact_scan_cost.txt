@@ -1,0 +1,29 @@
+== 17 cost of the exact semantic scan
+[observed] server, max_threads by default: ('26.10.18.3', 4)
+[ok] v_256_400000: every query returned its window
+      expected: [1000, 1000, 1000, 1000, 1000]
+      observed: [1000, 1000, 1000, 1000, 1000]
+[observed] 256 dimensions, 400000 vectors (275.32 MiB on disk, loaded in 14 s): ms by scope, default threads; all rows with 4 threads: {'all': 543, 'scattered 10 %': 574, 'scattered 1 %': 495, 'contiguous 10 %': 130, 'contiguous 1 %': 23}; 523
+[ok] v_1024_200000: every query returned its window
+      expected: [1000, 1000, 1000, 1000, 1000]
+      observed: [1000, 1000, 1000, 1000, 1000]
+[observed] 1024 dimensions, 200000 vectors (547.23 MiB on disk, loaded in 26 s): ms by scope, default threads; all rows with 4 threads: {'all': 799, 'scattered 10 %': 734, 'scattered 1 %': 683, 'contiguous 10 %': 242, 'contiguous 1 %': 42}; 765
+[ok] v_2048_100000: every query returned its window
+      expected: [1000, 1000, 1000, 1000, 1000]
+      observed: [1000, 1000, 1000, 1000, 1000]
+[observed] 2048 dimensions, 100000 vectors (550.30 MiB on disk, loaded in 27 s): ms by scope, default threads; all rows with 4 threads: {'all': 768, 'scattered 10 %': 735, 'scattered 1 %': 740, 'contiguous 10 %': 227, 'contiguous 1 %': 41}; 773
+[observed] 2048 dimensions, 100000 vectors: ms to read every vector without computing a distance (median of 3): 680
+[ok] v_small_granules: every query returned its window
+      expected: [1000, 1000, 1000, 1000, 1000]
+      observed: [1000, 1000, 1000, 1000, 1000]
+[observed] 2048 dimensions, 100000 vectors, 16 rows per granule: ms by scope: {'all': 1781, 'scattered 10 %': 2000, 'scattered 1 %': 388, 'contiguous 10 %': 230, 'contiguous 1 %': 39}
+[ok] v_2048_300000: every query returned its window
+      expected: [1000, 1000, 1000, 1000, 1000]
+      observed: [1000, 1000, 1000, 1000, 1000]
+[observed] thresholds below which a range is read by one thread [name, value]: [['merge_tree_min_bytes_for_concurrent_read', '251658240'], ['merge_tree_min_rows_for_concurrent_read', '163840']]
+[ok] v_2048_300000: the contiguous 10 % (30000 rows) is read by one stream by default
+      expected: 1
+      observed: 1
+[observed] v_2048_300000: contiguous 10 %: read streams and ms with both thresholds at 1: (3, 245)
+[observed] 2048 dimensions, 300000 vectors (1.61 GiB on disk, loaded in 60 s): ms by scope, default threads; all rows with 4 threads: {'all': 1558, 'scattered 10 %': 1514, 'scattered 1 %': 1506, 'contiguous 10 %': 541, 'contiguous 1 %': 70}; 1476
+== all as expected

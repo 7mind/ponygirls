@@ -14,7 +14,7 @@ class MessageContextBoundaryTest extends munit.FunSuite {
   private val vector=ProblemPublicationFixtures.vector
   private def context(f: ReadSourceFixture,id: UUID,anchor: Span,admission: ReadAdmission): MessageContextResult = {
     val reader=new PostgresArchive(f.database(f.config.copy(jdbcUrl=f.probe.url(f.config.jdbcUrl))),f.config)
-    reader.readMessageContext("a",id,ContentView(1,None),anchor,2048,2048,ReadMaterialization.admitted(f.probe.admission(admission,_ => ())))
+    reader.readMessageContext("a",id,ContentView(1,None),anchor,2048,2048,ReadBudget.admitted(f.probe.admission(admission,_ => ())))
   }
   private def args(id: UUID,messageId: String): Json=Json.obj("sessionId"->Json.fromString(id.toString),"view"->Wire.encode(ContentView.codecJson,ContentView(1,None)),"anchor"->Wire.encode(Span.codecJson,Span(messageId,0,1)),"beforeBytes"->Json.fromInt(4),"afterBytes"->Json.fromInt(4))
   private def payloads(f: ReadSourceFixture): List[SourceEvent.Payload]=f.probe.observations.collect { case event: SourceEvent.Payload => event }

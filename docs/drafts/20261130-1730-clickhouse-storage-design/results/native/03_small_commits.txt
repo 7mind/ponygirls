@@ -1,0 +1,42 @@
+== 03 small commits: 1500 inserts of 8 rows
+[observed] server: 26.10.4.207
+[observed] max_threads the server would use by default, and the one used here: (64, 1)
+[ok] c_threads_default: reads that did not see the INSERT acknowledged just before, of 1500
+      expected: 0
+      observed: 0
+[observed] c_threads_default: INSERT latency ms p50/p95/p99/max: 2.3 / 6.3 / 15.3 / 41.3
+[observed] c_threads_default: read latency ms p50/p99: 1.7 / 6.1
+[observed] c_threads_default: commits per second (with the read after each), active parts at most (sampled) / at the end: 202, 6 / 6
+[ok] c_default: reads that did not see the INSERT acknowledged just before, of 1500
+      expected: 0
+      observed: 0
+[observed] c_default: INSERT latency ms p50/p95/p99/max: 1.9 / 3.4 / 7.5 / 24.6
+[observed] c_default: read latency ms p50/p99: 1.6 / 2.7
+[observed] c_default: commits per second (with the read after each), active parts at most (sampled) / at the end: 250, 6 / 6
+[ok] c_fsync: reads that did not see the INSERT acknowledged just before, of 1500
+      expected: 0
+      observed: 0
+[observed] c_fsync: INSERT latency ms p50/p95/p99/max: 16.6 / 34.5 / 45.8 / 63.8
+[observed] c_fsync: read latency ms p50/p99: 2.1 / 4.0
+[observed] c_fsync: commits per second (with the read after each), active parts at most (sampled) / at the end: 49, 6 / 6
+[ok] c_dedup: reads that did not see the INSERT acknowledged just before, of 1500
+      expected: 0
+      observed: 0
+[observed] c_dedup: INSERT latency ms p50/p95/p99/max: 1.6 / 2.6 / 5.6 / 41.8
+[observed] c_dedup: read latency ms p50/p99: 1.3 / 2.1
+[observed] c_dedup: commits per second (with the read after each), active parts at most (sampled) / at the end: 302, 6 / 6
+[ok] c_dedup_fsync: reads that did not see the INSERT acknowledged just before, of 1500
+      expected: 0
+      observed: 0
+[observed] c_dedup_fsync: INSERT latency ms p50/p95/p99/max: 8.5 / 13.9 / 18.1 / 67.2
+[observed] c_dedup_fsync: read latency ms p50/p99: 1.4 / 1.7
+[observed] c_dedup_fsync: commits per second (with the read after each), active parts at most (sampled) / at the end: 94, 6 / 6
+[ok] c_views: reads that did not see the INSERT acknowledged just before, of 1500
+      expected: 0
+      observed: 0
+[observed] c_views: INSERT latency ms p50/p95/p99/max: 5.8 / 7.8 / 8.9 / 20.9
+[observed] c_views: read latency ms p50/p99: 1.4 / 2.0
+[observed] c_views: commits per second (with the read after each), active parts at most (sampled) / at the end: 131, 1 / 1
+[observed] active parts 20 s after the last insert [table, parts]: [['c_dedup', 1], ['c_dedup_fsync', 1], ['c_default', 1], ['c_fsync', 1], ['c_threads_default', 1], ['c_views', 1], ['c_views_a', 1], ['c_views_b', 5]]
+[observed] merges recorded in system.part_log would need its configuration; parts ever created per table [table, parts]: [['c_dedup', 1803], ['c_dedup_fsync', 1803], ['c_default', 1803], ['c_fsync', 1803], ['c_threads_default', 1803], ['c_views', 1803], ['c_views_a', 1872], ['c_views_b', 1802]]
+== all as expected

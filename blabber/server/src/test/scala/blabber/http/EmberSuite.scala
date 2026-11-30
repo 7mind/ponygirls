@@ -15,8 +15,7 @@ import scala.concurrent.duration.*
 
 /** The routes behind the production listener (http4s Ember on a loopback socket), driven by another HTTP client. */
 final class EmberSuite extends ChatSuite {
-  private final class Listening(val routes: Routes, val address: InetSocketAddress) {
-    private val client = HttpClient.newHttpClient()
+  private final class Listening(val routes: Routes, val address: InetSocketAddress, client: HttpClient) {
     private def uri(path: String): URI = URI.create(s"http://127.0.0.1:${address.getPort}$path")
     def get(path: String): IO[HttpResponse[String]] =
       IO.fromCompletableFuture(IO(client.sendAsync(HttpRequest.newBuilder(uri(path)).GET().build(), HttpResponse.BodyHandlers.ofString())))
@@ -29,7 +28,10 @@ final class EmberSuite extends ChatSuite {
     // As Main builds it: the listener's connections are watched.
     server <- EmberServerBuilder.default[IO](using IO.asyncForIO, routes.connections.network(Network[IO])).withHost(Host.fromString("127.0.0.1").get).withPort(Port.fromInt(0).get)
       .withShutdownTimeout(1.second).withMaxConnections(16).withHttpWebSocketApp(routes.http.app).build
-  } yield new Listening(routes, server.addressIp4s.toInetSocketAddress)
+    // The fixture's own client, closed before the server stops. `close` alone waits for the requests in flight, and a long
+    // poll that a failing case left behind never ends: those are aborted first.
+    client <- Resource.make(IO(HttpClient.newHttpClient()))(client => IO.blocking { client.shutdownNow(); client.close() })
+  } yield new Listening(routes, server.addressIp4s.toInetSocketAddress, client)
   private def check(name: String)(body: Listening => IO[Unit]): Unit = test(name) { run(listening.use(body)) }
 
   private def pull(waitMs: Int): String = s"""{"room":"deploy-sync","sessionKey":"pi:b1","after":0,"limit":50,"waitMs":$waitMs,"activity":"Idle"}"""
@@ -76,9 +78,8 @@ final class EmberSuite extends ChatSuite {
   private def write(socket: Socket, bytes: Array[Byte]): IO[Unit] = IO.blocking { socket.getOutputStream.write(bytes); socket.getOutputStream.flush() }
 
   check("a client that disconnects from a long poll leaves no waiter behind, without the pull's time passing") { server => for {
-    _ <- server.post("attach", Accounts.Bob, attach("pi:b1", "reviewer"))
-    // The connection the attach came through stays open, idle, in its client's pool.
-    others <- server.routes.connections.count
+    // Attached in process: the socket below is the listener's only connection.
+    _ <- server.routes.attach(Accounts.Bob, "pi:b1", "reviewer")
     socket <- connect(server)
     _ <- write(socket, request("pull", Accounts.Bob, pull(25000)))
     _ <- eventually("the pull waits")((server.routes.world.signals.subscribers("deploy-sync"), server.routes.world.time.sleepers).mapN((subscribers, timers) => subscribers == 1 && timers.size == 1))
@@ -88,12 +89,12 @@ final class EmberSuite extends ChatSuite {
     now <- server.routes.world.time.now
     _ = assertEquals(now, Fixtures.Start)
     _ <- eventually("the pull is logged as closed by its client")(server.routes.lines.get.map(_.exists(line => line.contains("\"route\":\"pull\"") && line.contains("\"status\":499"))))
-    _ <- eventually("the connection is forgotten")(server.routes.connections.count.map(_ == others))
+    _ <- eventually("the connection is forgotten")(server.routes.connections.count.map(_ == 0))
   } yield () }
 
   check("a client that disconnects after its next request was read ahead leaves no waiter behind either") { server => for {
-    _ <- server.post("attach", Accounts.Bob, attach("pi:b1", "reviewer"))
-    others <- server.routes.connections.count
+    // Attached in process: the socket below is the listener's only connection.
+    _ <- server.routes.attach(Accounts.Bob, "pi:b1", "reviewer")
     socket <- connect(server)
     _ <- write(socket, request("pull", Accounts.Bob, pull(25000)))
     _ <- eventually("the pull waits")((server.routes.world.signals.subscribers("deploy-sync"), server.routes.world.time.sleepers).mapN((subscribers, timers) => subscribers == 1 && timers.size == 1))
@@ -109,7 +110,7 @@ final class EmberSuite extends ChatSuite {
     _ <- eventually("the waiter is gone")((server.routes.world.signals.rooms, server.routes.world.time.sleepers).mapN((rooms, timers) => rooms == 0 && timers.isEmpty))
     now <- server.routes.world.time.now
     _ = assertEquals(now, Fixtures.Start)
-    _ <- eventually("the connection is forgotten")(server.routes.connections.count.map(_ == others))
+    _ <- eventually("the connection is forgotten")(server.routes.connections.count.map(_ == 0))
   } yield () }
 
   check("read-ahead is bounded: a client that keeps sending while its poll waits is not buffered beyond the bound") { server => for {
@@ -126,15 +127,15 @@ final class EmberSuite extends ChatSuite {
   } yield () }
 
   check("a connection whose long poll was answered serves its next requests, also one sent while the poll was waiting") { server => for {
-    _ <- server.post("attach", Accounts.Alice, attach("pi:a1", "api"))
-    _ <- server.post("attach", Accounts.Bob, attach("pi:b1", "reviewer"))
-    others <- server.routes.connections.count
+    // Attached, and posted below, in process: the socket is the listener's only connection.
+    _ <- server.routes.attach(Accounts.Alice, "pi:a1", "api")
+    _ <- server.routes.attach(Accounts.Bob, "pi:b1", "reviewer")
     socket <- connect(server)
     // The second request arrives while the server waits in the first: the watch reads it and hands it on.
     _ <- write(socket, request("pull", Accounts.Bob, pull(25000)))
     _ <- eventually("the pull waits")(server.routes.world.signals.subscribers("deploy-sync").map(_ == 1))
     _ <- write(socket, request("roster", Accounts.Bob, """{"room":"deploy-sync"}"""))
-    _ <- server.post("post", Accounts.Alice, """{"room":"deploy-sync","sessionKey":"pi:a1","to":[],"body":"first","replyTo":null,"requestId":"r1"}""")
+    _ <- server.routes.post(Accounts.Alice, "pi:a1", "first")
     pulled <- IO.blocking(response(socket.getInputStream))
     _ = assert(pulled._1.startsWith("HTTP/1.1 200") && pulled._2.contains("\"body\":\"first\""), pulled.toString)
     roster <- IO.blocking(response(socket.getInputStream))
@@ -149,6 +150,6 @@ final class EmberSuite extends ChatSuite {
     again <- IO.blocking(response(socket.getInputStream))
     _ = assert(again._1.startsWith("HTTP/1.1 200"), again.toString)
     _ <- IO.blocking(socket.close())
-    _ <- eventually("the connection is forgotten")(server.routes.connections.count.map(_ == others))
+    _ <- eventually("the connection is forgotten")(server.routes.connections.count.map(_ == 0))
   } yield () }
 }
