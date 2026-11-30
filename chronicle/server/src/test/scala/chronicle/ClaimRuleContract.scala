@@ -123,6 +123,56 @@ abstract class ClaimRuleContract(adapter: StoreAdapter) extends munit.FunSuite {
     val third=drained(s,"with a enabled again",next)
     assert(first>=10 && second>=5 && third>=1,s"the generated queue exercised the rule: $first, $second and $third claims of ${jobs.size} jobs")
   }}
+  private def today(s: ContractStore,large: LargeJobs): Option[UUID] = s.archive.claim(s.archive.knownProfiles,ClaimScope.AllOwners,lease,large).map(_.jobId)
+  private def inLane(s: ContractStore,lane: ClaimLane): Option[Claim] = s.archive.claimInLane(s.archive.knownProfiles,ClaimScope.AllOwners,lease,lane) match {
+    case ClaimOutcome.Claimed(claim) => Some(claim)
+    case ClaimOutcome.Idle => None
+    case ClaimOutcome.Contended => fail("a claim beside no other was contended")
+  }
+  private val (lane0,bulkLane,freshLane)=(lanes(0),lanes(1),lanes(2))
+
+  test("the order between two owners: today's order asks the owner of the lower id first and each owner's sources in the order of their ids, whatever the ages; the waiting order takes the job that waits longest, whatever its owner") { withStore { s =>
+    import ClaimOrderFixtures.{job,source}
+    // b's jobs wait longer than a's.
+    val ofA=(0 until 4).map(i => job(s,"a",50+i,false)).toList; val ofB=(0 until 4).map(i => job(s,"b",10+i,false)).toList
+    def bySource(jobs: List[UUID]): List[UUID] = jobs.sortBy(id => source(s,id).toString)
+    assertEquals((1 to 6).toList.flatMap(_ => today(s,LargeJobs.Admitted)),bySource(ofA)++bySource(ofB).take(2))
+    val older=bySource(ofB).drop(2).sortBy(ofB.indexOf)
+    val late=job(s,"a",5,false)
+    assertEquals(List(freshLane,freshLane,freshLane,freshLane).map(inLane(s,_).map(_.jobId)),List(Some(late),Some(older(0)),Some(older(1)),None))
+  }}
+  test("a held job and a leased one are claimed in neither order while the hold lasts and the lease is valid; the held one is taken once the store's clock has reached the hold's end, the leased one once it has passed the lease's end") { withStore { s =>
+    import ClaimOrderFixtures.{job,Planted}
+    val held=job(s,"a",1,false); val leased=job(s,"b",2,false)
+    s.plant(held)(Planted.held(s)); s.plant(leased)(row => Planted.leased(s)(row).copy(until=Some(s.now.plusSeconds(7200))))
+    def none(): Unit = { assertEquals(today(s,LargeJobs.Admitted),None); assertEquals(lanes.toList.map(inLane(s,_)),List.fill(4)(None)) }
+    none()
+    assertEquals(List(held,leased).map(id => (s.queueRow(id).state,s.queueRow(id).attempts,s.queueRow(id).fence)),List((JobState.Queued,0,0L),(JobState.Running,1,1L)))
+    s.advance(1.hour)
+    assertEquals(today(s,LargeJobs.Admitted),Some(held),"the hold's end is reached")
+    assertEquals((s.queueRow(held).state,s.queueRow(held).attempts,s.queueRow(held).fence),(JobState.Running,1,1L))
+    none()
+    s.plant(held)(Planted.complete)
+    s.advance(1.hour+1.second)
+    val reclaimed=inLane(s,freshLane).getOrElse(fail("the lease's end is passed: the job is reclaimed"))
+    assertEquals((reclaimed.jobId,reclaimed.facts.map(facts => (facts.preState,facts.reclaimed,facts.step)),s.queueRow(leased).attempts,s.queueRow(leased).fence),(leased,Some(("Running",true,ClaimStep.Preferred)),2,2L))
+    none()
+  }}
+  test("the large-job permit: today's claim without it passes by a sized job and a job with more than LargeJobs.windows windows recorded, and takes them with it; in the waiting order a class lane takes no sized job, reclaims a large one whose lease ended, and lane 0 takes the sized ones first") { withStore { s =>
+    import ClaimOrderFixtures.{job,Planted}
+    val sized=job(s,"a",1,false,Some(150)); val large=job(s,"a",2,false); val small=job(s,"b",3,false); val sizedSmall=job(s,"c",4,false,Some(40)); val later=job(s,"c",0,false)
+    s.plant(large)(row => Planted.leaseEnded(s)(row).copy(total=Some(LargeJobs.windows+1)))
+    s.plant(later)(Planted.held(s))
+    assertEquals(today(s,LargeJobs.Skipped),Some(small),"without the permit: neither a's sized job nor a's large one, though a comes first")
+    assertEquals(today(s,LargeJobs.Skipped),None)
+    assertEquals(List(sized,sizedSmall).map(s.queueRow(_).total),List(Some(150),Some(40)),"a job passed by keeps its window count")
+    val taken=inLane(s,freshLane).getOrElse(fail("a class lane reclaims a lease-ended job whatever its recorded count"))
+    assertEquals((taken.jobId,taken.facts.map(_.step),s.queueRow(large).total),(large,Some(ClaimStep.Preferred),None))
+    assertEquals(List(freshLane,bulkLane).map(inLane(s,_)),List(None,None),"no class lane takes a sized job")
+    assertEquals(today(s,LargeJobs.Admitted),Some(sized),"with the permit")
+    assertEquals(inLane(s,lane0).map(claim => (claim.jobId,claim.facts.map(_.step))),Some((sizedSmall,Some(ClaimStep.Preferred))),"sized whatever the count")
+    assertEquals(inLane(s,lane0),None)
+  }}
   test("a claim's supersession is a unit of its own: it stays when the store refuses the claim's take, which ends no job lease-exhausted and takes none") { withStore { s =>
     val a=s.archive; val request=Fixtures.snapshot()
     val older=a.ingest("a",request).jobId
