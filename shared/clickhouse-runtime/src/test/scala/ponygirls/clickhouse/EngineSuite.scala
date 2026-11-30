@@ -265,6 +265,34 @@ final class EngineSuite extends ServerSuite {
     })
   }
 
+  store.test("a closing engine runs none of the units that still wait: they are answered runtime-closed, and the unit in doubt outcome-unknown") { db =>
+    val attempts = new java.util.concurrent.atomic.AtomicInteger
+    val ran = new CopyOnWriteArrayList[String]
+    // The server takes no block: the first unit stays in doubt and holds the queue.
+    val deaf: Wire = { val wire = db.wire(); request =>
+      if (request.query.contains("query" -> "INSERT INTO control FORMAT JSONEachRow")) { attempts.incrementAndGet(); throw WireLost(WireLost.Reason.Connection) }
+      wire.send(request)
+    }
+    def code(io: IO[?]): IO[String] = io.attempt.map {
+      case Left(failure: ClickHouseFailure) => failure.code
+      case Left(failure: ponygirls.runtime.RuntimeFailure) => failure.code
+      case other => other.toString
+    }
+    run(for {
+      allocated <- Engines.over(db, Engines.Units, deaf, Pace.system).allocated
+      (engine, close) = allocated
+      doubtful <- Engines.arriving(engine) { unit => ran.add("in doubt"); unit.put(row("item", "a", "in doubt")) }
+      _ <- IO.blocking(while (attempts.get < 2) Thread.onSpinWait())
+      waiting <- List("first", "second", "third").traverse(name => Engines.arriving(engine) { unit => ran.add(name); unit.put(row("item", name, "never")) })
+      _ <- close
+      answers <- (doubtful :: waiting).traverse(code)
+      late <- code(engine.write(_ => ran.add("after the close")))
+    } yield {
+      assertEquals(answers, List("outcome-unknown", "runtime-closed", "runtime-closed", "runtime-closed"))
+      assertEquals((late, ran.asScala.toList), ("runtime-closed", List("in doubt")))
+    })
+  }
+
   store.test("a unit above the row bound or the byte bound is refused before its block is sent; one at the bound commits") { db =>
     val wire = new RecordingWire(db.wire())
     val rows = Engines.Units.copy(rows = 4)
