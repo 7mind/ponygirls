@@ -2,9 +2,10 @@ package manure
 
 import java.sql.Connection
 
-final case class StoredRootMigration(plan: RootMigrationPlan,status: String)
-
-object RootMigrationStore:
+/** The SQL of the root binding, of the migration receipt and of the root observation, each statement on the caller's
+  * connection and in the caller's transaction; none begins or ends one.
+  */
+private[manure] object PostgresRootSql:
   private val FunctionBody="""BEGIN
     IF TG_OP = 'DELETE' THEN RAISE EXCEPTION 'immutable-root-migration' USING ERRCODE='23514'; END IF;
     IF OLD.status <> 'pending' OR NEW.status <> 'applied' OR
@@ -67,3 +68,23 @@ object RootMigrationStore:
   def finish(c: Connection,plan: RootMigrationPlan): Unit =
     Require(Jdbc.rows(c,"UPDATE manure.root_owner SET identity=? WHERE singleton AND identity=? RETURNING true",plan.portable.bytes,plan.legacy.bytes)(_.getBoolean(1)).size == 1,"migration-plan-stale")
     Require(Jdbc.rows(c,"UPDATE manure.root_identity_migrations SET status='applied' WHERE singleton AND plan_hash=? AND status='pending' RETURNING true",plan.sha256)(_.getBoolean(1)).size == 1,"migration-receipt-invalid")
+  /** What [[RootBindingStore.observe]] returns, in this order: the destination record, the binding, whether an artifact
+    * exists, the receipt. Each read is skipped where its table does not exist, so an empty database answers. */
+  def observe(c: Connection): RootOwnershipState =
+    val record=destination(c)
+    val bound=if Jdbc.rows(c,"SELECT to_regclass('manure.root_owner') IS NOT NULL")(_.getBoolean(1)).head then
+      val rows=Jdbc.rows(c,"SELECT identity FROM manure.root_owner WHERE singleton")(_.getBytes(1))
+      Require(rows.size <= 1,"migration-required");rows.headOption.map(RootBinding.decode)
+    else None
+    val hasArtifacts=Jdbc.rows(c,"SELECT to_regclass('manure.artifacts') IS NOT NULL")(_.getBoolean(1)).head
+    val empty= !hasArtifacts || Jdbc.rows(c,"SELECT NOT EXISTS(SELECT 1 FROM manure.artifacts)")(_.getBoolean(1)).head
+    RootOwnershipState(record,bound,empty,read(c))
+  /** The reads every unit of work of [[RootMigrationStore]] begins with, in this order. */
+  def view(config: Config,c: Connection): RootMigrationView =
+    noOtherClients(c)
+    RootMigrationView(database(config,c),RootBinding.decode(binding(c)),destination(c),read(c))
+  def adopt(c: Connection,bytes: Array[Byte]): Unit =
+    Jdbc.exec(c,"INSERT INTO manure.root_owner(singleton,identity) VALUES(true,?) ON CONFLICT DO NOTHING",bytes)
+  def stored(c: Connection): Option[Array[Byte]] =
+    Jdbc.rows(c,"SELECT identity FROM manure.root_owner WHERE singleton")(_.getBytes(1)).headOption
+  def lock(c: Connection): Unit = Jdbc.exec(c,"LOCK TABLE manure.root_owner IN ACCESS EXCLUSIVE MODE")

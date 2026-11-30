@@ -2,8 +2,6 @@ package manure
 
 import cats.effect.{IO,Resource}
 import manure.storage.{ConfinedDirectory,ExistingFileAccess,RelativeName}
-import ponygirls.runtime.JdbcDatabase
-import java.sql.Connection
 import scala.util.Using
 
 enum RootMigrationPoint:
@@ -17,28 +15,23 @@ object RootMigrationCheckpoints:
     def reached(point: RootMigrationPoint): Unit = ()
 
 final case class RootMigrationResult(planSha256: String,replayed: Boolean,contextRefreshed: Boolean)
-private final case class RootMigrationView(database: RootMigrationDatabase,binding: RootBinding,
-  destination: Option[ImportedDestination],migration: Option[StoredRootMigration])
 
+/** The root-identity migration commands over a [[RootMigrationStore]], `store`, which each command acquires after the
+  * physical claims on the payload root and releases before them.
+  */
 object RootIdentityMigration:
-  private def resources(config: Config): Resource[IO,(RootDirectories,JdbcDatabase)] = for
+  private def resources(config: Config,store: Resource[IO,RootMigrationStore]): Resource[IO,(RootDirectories,RootMigrationStore)] = for
     files <- RootDirectories.resource(config,true)
-    database <- JdbcDatabase.resource(config.database)
-  yield (files,database)
-  private def view(config: Config,c: Connection): RootMigrationView =
-    RootMigrationStore.noOtherClients(c)
-    RootMigrationView(RootMigrationStore.database(config,c),RootBinding.decode(RootMigrationStore.binding(c)),
-      RootMigrationStore.destination(c),RootMigrationStore.read(c))
+    migration <- store
+  yield (files,migration)
   private def physical(value: RootBinding): PhysicalRootBinding = value match
     case found: PhysicalRootBinding => found
     case _ => throw DomainError("migration-not-legacy")
   private def observe(provider: RootAuthorityProvider,path: java.nio.file.Path,root: ConfinedDirectory): IO[RootVolumeWitness] =
     provider.resource(path).use(authority => IO.blocking(authority.observe(root)))
-  def prepare(config: Config,provider: RootAuthorityProvider,continuityEvidence: String): IO[RootMigrationPlan] =
-    resources(config).use { (files,database) => for
-      before <- database.transaction { c =>
-        c.setReadOnly(true);c.setTransactionIsolation(Connection.TRANSACTION_REPEATABLE_READ)
-        val result=view(config,c)
+  def prepare(config: Config,store: Resource[IO,RootMigrationStore],provider: RootAuthorityProvider,continuityEvidence: String): IO[RootMigrationPlan] =
+    resources(config,store).use { (files,migration) => for
+      before <- migration.snapshot { result =>
         Require(result.migration.isEmpty,"migration-pending")
         result
       }
@@ -63,10 +56,7 @@ object RootIdentityMigration:
         RootMigrationPlan(before.database,config.dataDir,config.migrationReceiptDir,legacy,RootBinding.physical(files.payload),witness,
           imported,before.destination,nonce.toVector,continuityEvidence)
       }
-      _ <- database.transaction { c =>
-        c.setReadOnly(true)
-        Require(view(config,c) == before,"migration-plan-stale")
-      }
+      _ <- migration.read(current => Require(current == before,"migration-plan-stale"))
     yield plan }
   private def validate(config: Config,plan: RootMigrationPlan,files: RootDirectories,current: RootMigrationView,witness: RootVolumeWitness): Unit =
     files.lease.validate();files.controlLease.foreach(_.validate())
@@ -116,16 +106,15 @@ object RootIdentityMigration:
         root.moveNew(name,RootMarker.Name);root.forceRootDirectory()
         Require(RootMarker.read(root).exists(_.toVector == plan.marker),"migration-pending")
     steps.reached(RootMigrationPoint.MarkerPublished)
-  def applyPlan(config: Config,provider: RootAuthorityProvider,plan: RootMigrationPlan,expectedSha256: String,
+  def applyPlan(config: Config,store: Resource[IO,RootMigrationStore],provider: RootAuthorityProvider,plan: RootMigrationPlan,expectedSha256: String,
     steps: RootMigrationCheckpoints): IO[RootMigrationResult] = IO.defer {
     Require(expectedSha256.matches("[0-9a-f]{64}") && expectedSha256 == plan.sha256,"migration-plan-invalid")
-    resources(config).use { (files,database) => for
+    resources(config,store).use { (files,migration) => for
       witness <- observe(provider,config.dataDir,files.payload)
       _ <- IO.blocking(Require(witness.volume == plan.volume.volume,"migration-plan-stale"))
       _ <- validateImport(config,plan,files,provider)
-      before <- database.transaction { c =>
-        Jdbc.exec(c,"LOCK TABLE manure.root_owner IN ACCESS EXCLUSIVE MODE")
-        val current=view(config,c);validate(config,plan,files,current,witness)
+      before <- migration.exclusive { unit =>
+        val current=unit.view;validate(config,plan,files,current,witness)
         current.migration match
           case Some(receipt) if receipt.status == "applied" =>
             Require(current.binding == plan.portable,"migration-receipt-invalid")
@@ -133,7 +122,7 @@ object RootIdentityMigration:
             Require(receipt.status == "pending" && current.binding == plan.legacy,"migration-receipt-invalid")
           case None =>
             Require(RootMarker.read(files.payload).isEmpty && !files.payload.hasRootEntryPrefix(RootOwnership.TemporaryPrefix,config.migrationManifestMaxEntries),"migration-pending")
-            RootMigrationStore.begin(c,plan)
+            unit.begin(plan)
         current
       }
       contextRefreshed=witness != plan.volume || RootBinding.physical(files.payload) != plan.observed
@@ -146,13 +135,12 @@ object RootIdentityMigration:
         case _ =>
           for
             _ <- IO.blocking {steps.reached(RootMigrationPoint.PendingCommitted);installMarker(files,plan,steps,config.migrationManifestMaxEntries)}
-            _ <- database.transaction { c =>
-              Jdbc.exec(c,"LOCK TABLE manure.root_owner IN ACCESS EXCLUSIVE MODE")
-              val current=view(config,c);validate(config,plan,files,current,witness)
+            _ <- migration.exclusive { unit =>
+              val current=unit.view;validate(config,plan,files,current,witness)
               Require(current.binding == plan.legacy && current.migration.exists(receipt => receipt.status == "pending" && receipt.plan == plan),"migration-plan-stale")
               Require(RootMarker.binding(files.payload,witness) == plan.portable,"migration-pending")
               steps.reached(RootMigrationPoint.BeforeBindingCommit)
-              RootMigrationStore.finish(c,plan)
+              unit.finish(plan)
             }
             _ <- IO.blocking(steps.reached(RootMigrationPoint.AppliedCommitted))
           yield RootMigrationResult(plan.sha256,false,contextRefreshed)

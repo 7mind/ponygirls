@@ -30,7 +30,7 @@ final class RootMigrationSuite extends munit.FunSuite:
     )
   private def database[A](config: Config)(body: java.sql.Connection => A): IO[A] =
     JdbcDatabase.resource(config.database).use(_.transaction(body))
-  private def state(config: Config): IO[RootOwnershipState] = database(config)(RootOwnership.read)
+  private def state(config: Config): IO[RootOwnershipState] = database(config)(PostgresRootSql.observe)
   private def metadata(config: Config): IO[Vector[RootMetadataFingerprint]] = database(config) { c =>
     val tables=Jdbc.rows(c,"SELECT tablename FROM pg_tables WHERE schemaname='manure' AND tablename NOT IN ('root_owner','root_identity_migrations') ORDER BY tablename")(_.getString(1))
     tables.map { table =>
@@ -109,7 +109,7 @@ final class RootMigrationSuite extends munit.FunSuite:
     case other => fail("expected "+code+", got "+other.map(_ => "success"))
   }
   private def applyQuiet(config: Config,plan: RootMigrationPlan,authority: RootAuthorityProvider): IO[RootMigrationResult] =
-    RootIdentityMigration.applyPlan(config,authority,plan,plan.sha256,RootMigrationCheckpoints.quiet)
+    RootIdentityMigration.applyPlan(config,PostgresRootMigration.resource(config),authority,plan,plan.sha256,RootMigrationCheckpoints.quiet)
 
   test("authority-enabled startup refuses an unbound root before schema or adoption effects") {
     BackendFixture.configuration.use { (config,_,_) =>
@@ -153,7 +153,7 @@ final class RootMigrationSuite extends munit.FunSuite:
         _ <- database(config)(c => Jdbc.exec(c,"UPDATE manure.root_owner SET identity=? WHERE singleton",prior.bytes))
         before <- metadata(config)
         beforeFiles <- files(config)
-        plan <- RootIdentityMigration.prepare(config,authority,"owned fixture: independently retained original volume")
+        plan <- RootIdentityMigration.prepare(config,PostgresRootMigration.resource(config),authority,"owned fixture: independently retained original volume")
         _ <- IO {
           assertEquals(plan.legacy,prior)
           assertEquals(plan.observed,old)
@@ -195,8 +195,8 @@ final class RootMigrationSuite extends munit.FunSuite:
           _ <- initialize(config,token)
           before <- metadata(config)
           beforeFiles <- files(config)
-          plan <- RootIdentityMigration.prepare(config,authority,"owned crash fixture original volume")
-          _ <- fails("owned-fault",RootIdentityMigration.applyPlan(config,authority,plan,plan.sha256,fault))
+          plan <- RootIdentityMigration.prepare(config,PostgresRootMigration.resource(config),authority,"owned crash fixture original volume")
+          _ <- fails("owned-fault",RootIdentityMigration.applyPlan(config,PostgresRootMigration.resource(config),authority,plan,plan.sha256,fault))
           interrupted <- state(config)
           _ <- Vector(RootBindingMode.InodeAnchored,RootBindingMode.UnsafeOff).traverse_ { mode =>
             fails("root-binding-policy",Main.resources(config.copy(rootBinding=mode)).use(_ => IO.unit))
@@ -223,8 +223,8 @@ final class RootMigrationSuite extends munit.FunSuite:
           if point == RootMigrationPoint.PendingCommitted then throw DomainError("owned-fault")
       for
         _ <- initialize(config,token)
-        plan <- RootIdentityMigration.prepare(config,authority,"owned pending pod replacement fixture")
-        _ <- fails("owned-fault",RootIdentityMigration.applyPlan(config,authority,plan,plan.sha256,fault))
+        plan <- RootIdentityMigration.prepare(config,PostgresRootMigration.resource(config),authority,"owned pending pod replacement fixture")
+        _ <- fails("owned-fault",RootIdentityMigration.applyPlan(config,PostgresRootMigration.resource(config),authority,plan,plan.sha256,fault))
         _ <- fails("migration-plan-stale",applyQuiet(config,plan,provider("computedisk-clone",originalPod)))
         resumed <- applyQuiet(config,plan,moved)
         after <- state(config)
@@ -242,12 +242,12 @@ final class RootMigrationSuite extends munit.FunSuite:
       val previousDeviceDelta=16L
       for
         _ <- initialize(config,token)
-        plan <- RootIdentityMigration.prepare(config,authority,"owned historical device witness simulation")
+        plan <- RootIdentityMigration.prepare(config,PostgresRootMigration.resource(config),authority,"owned historical device witness simulation")
         previous=plan.observed.copy(device=plan.observed.device ^ previousDeviceDelta)
         historical=plan.copy(legacy=previous,observed=previous,volume=plan.volume.copy(podUid="44444444-4444-4444-8444-444444444444"))
         _ <- database(config) { c =>
           Jdbc.exec(c,"UPDATE manure.root_owner SET identity=? WHERE singleton",previous.bytes)
-          RootMigrationStore.begin(c,historical)
+          PostgresRootSql.begin(c,historical)
         }
         result <- applyQuiet(config,historical,authority)
         after <- state(config)
@@ -267,7 +267,7 @@ final class RootMigrationSuite extends munit.FunSuite:
         beforeFiles <- files(target)
         beforeState <- state(target)
         _ <- fails("migration-required",Main.resources(target).use(_ => IO.unit))
-        plan <- RootIdentityMigration.prepare(target,authority,"owned imported prior-device receipt simulation")
+        plan <- RootIdentityMigration.prepare(target,PostgresRootMigration.resource(target),authority,"owned imported prior-device receipt simulation")
         _ <- IO {
           assertEquals(plan.imported.get.payload,plan.legacy)
           assertEquals(plan.imported.get.manifestSha256,SecretCodec.sha256(Files.readAllBytes(target.migrationReceiptDir.get.resolve("PAYLOAD.json"))))
@@ -300,7 +300,7 @@ final class RootMigrationSuite extends munit.FunSuite:
         _ <- initialize(config,token)
         target <- imported(config,0L)
         _ <- database(target)(c => Jdbc.exec(c,"DELETE FROM manure.root_owner"))
-        _ <- fails("migration-required",RootIdentityMigration.prepare(target,authority,"owned unbound import"))
+        _ <- fails("migration-required",RootIdentityMigration.prepare(target,PostgresRootMigration.resource(target),authority,"owned unbound import"))
         _ <- IO(assert(!Files.exists(target.dataDir.resolve(RootMarker.Name.toString))))
       yield ()
     }.unsafeRunSync()
@@ -314,8 +314,8 @@ final class RootMigrationSuite extends munit.FunSuite:
           if point == RootMigrationPoint.TemporaryCreated then throw DomainError("owned-fault")
       for
         _ <- initialize(config,token)
-        plan <- RootIdentityMigration.prepare(config,authority,"owned partial marker fixture")
-        _ <- fails("owned-fault",RootIdentityMigration.applyPlan(config,authority,plan,plan.sha256,fault))
+        plan <- RootIdentityMigration.prepare(config,PostgresRootMigration.resource(config),authority,"owned partial marker fixture")
+        _ <- fails("owned-fault",RootIdentityMigration.applyPlan(config,PostgresRootMigration.resource(config),authority,plan,plan.sha256,fault))
         _ <- fails("migration-plan-conflict",applyQuiet(config,plan.copy(continuityEvidence="different intent"),authority))
         temporary=config.dataDir.resolve(RootOwnership.TemporaryPrefix.toString+plan.sha256)
         _ <- IO.blocking(Files.write(temporary,Array((plan.marker.head ^ 1).toByte)))
@@ -335,7 +335,7 @@ final class RootMigrationSuite extends munit.FunSuite:
       val authority=provider(originalVolume,originalPod)
       for
         _ <- initialize(config,token)
-        plan <- RootIdentityMigration.prepare(config,authority,"owned directory-copy fixture")
+        plan <- RootIdentityMigration.prepare(config,PostgresRootMigration.resource(config),authority,"owned directory-copy fixture")
         _ <- applyQuiet(config,plan,authority)
         copied <- IO.blocking {
           val target=config.dataDir.resolveSibling("copied-root")
@@ -358,7 +358,7 @@ final class RootMigrationSuite extends munit.FunSuite:
       val authority=provider(originalVolume,originalPod)
       for
         _ <- initialize(config,token)
-        plan <- RootIdentityMigration.prepare(config,authority,"owned schema-tamper fixture")
+        plan <- RootIdentityMigration.prepare(config,PostgresRootMigration.resource(config),authority,"owned schema-tamper fixture")
         _ <- applyQuiet(config,plan,authority)
         _ <- database(config)(c => Jdbc.exec(c,"ALTER TABLE manure.root_identity_migrations DISABLE TRIGGER manure_root_identity_immutable"))
         _ <- fails("migration-receipt-invalid",Main.resourcesWithAuthority(config,authority).use(_ => IO.unit))
@@ -372,8 +372,8 @@ final class RootMigrationSuite extends munit.FunSuite:
       for
         _ <- initialize(config,token)
         before <- state(config)
-        plan <- RootIdentityMigration.prepare(config,authority,"owned stale plan fixture")
-        _ <- fails("migration-plan-invalid",RootIdentityMigration.applyPlan(config,authority,plan,"0"*64,RootMigrationCheckpoints.quiet))
+        plan <- RootIdentityMigration.prepare(config,PostgresRootMigration.resource(config),authority,"owned stale plan fixture")
+        _ <- fails("migration-plan-invalid",RootIdentityMigration.applyPlan(config,PostgresRootMigration.resource(config),authority,plan,"0"*64,RootMigrationCheckpoints.quiet))
         _ <- fails("migration-plan-stale",applyQuiet(config,plan,provider("computedisk-other",originalPod)))
         _ <- fails("migration-plan-stale",applyQuiet(config,plan,provider(originalVolume,"44444444-4444-4444-8444-444444444444")))
         after <- state(config)
@@ -387,7 +387,7 @@ final class RootMigrationSuite extends munit.FunSuite:
       val authority=provider(originalVolume,originalPod)
       for
         _ <- initialize(config,token)
-        plan <- RootIdentityMigration.prepare(config,authority,"owned immutable receipt fixture")
+        plan <- RootIdentityMigration.prepare(config,PostgresRootMigration.resource(config),authority,"owned immutable receipt fixture")
         _ <- applyQuiet(config,plan,authority)
         changed <- database(config)(c => Jdbc.exec(c,"UPDATE manure.root_identity_migrations SET status='pending'")).attempt
         removed <- database(config)(c => Jdbc.exec(c,"DELETE FROM manure.root_identity_migrations")).attempt
@@ -406,7 +406,7 @@ final class RootMigrationSuite extends munit.FunSuite:
       val authority=provider(originalVolume,originalPod)
       for
         _ <- initialize(config,token)
-        plan <- RootIdentityMigration.prepare(config,authority,"owned plan file fixture")
+        plan <- RootIdentityMigration.prepare(config,PostgresRootMigration.resource(config),authority,"owned plan file fixture")
         _ <- IO.blocking {
           val path=config.dataDir.getParent.resolve("reviewed-plan.json")
           RootMigrationPlan.writeNew(plan,path)
