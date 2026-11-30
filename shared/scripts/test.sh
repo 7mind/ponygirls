@@ -1,15 +1,19 @@
 #!/usr/bin/env bash
-# Inner loop: runs the shared-module tests with their existing runners, concurrently (they share no state). Run inside
-# `nix develop .#chronicle` after `npm ci` in chronicle/web (the account-web browser test loads its Playwright). It is
-# for iteration, not evidence: full verification is `scripts/verify all` (the shared-jvm and account-web-browser checks
-# are members of every service's verify target). Without arguments every part runs.
+# Inner loop: runs the shared-module tests with their existing runners, concurrently where they share no state (the sbt
+# parts share one build and run in sequence). Run inside `nix develop .#chronicle` after `npm ci` in chronicle/web (the
+# account-web browser test loads its Playwright). It is for iteration, not evidence: full verification is
+# `scripts/verify all` (the shared-jvm and account-web-browser checks are members of every service's verify target, the
+# clickhouse-runtime-jvm check of `all`). Without arguments every part runs.
 set -euo pipefail
-usage='Usage: shared/scripts/test.sh [jvm|account-web]...'
-all_parts=(jvm account-web)
+usage='Usage: shared/scripts/test.sh [jvm|clickhouse|account-web]...'
+all_parts=(jvm clickhouse account-web)
+sbt_parts=(jvm clickhouse)
 cd "$(dirname "$0")/../.."
 
 # The six shared sbt modules against one owned PostgreSQL cluster (the runner of the shared-jvm check).
 part_jvm() { bash nix/tests/shared-jvm.sh; }
+# shared/clickhouse-runtime against an owned ClickHouse server (the runner of the clickhouse-runtime-jvm check).
+part_clickhouse() { bash shared/clickhouse-runtime/scripts/test-clickhouse.sh; }
 part_account-web() {
   node --test shared/account-web/tests/account-client.test.mjs && node shared/account-web/tests/browser.mjs
 }
@@ -29,11 +33,17 @@ run_part() {
   ( "part_$name" ) > "$logs/$name.log" 2>&1 || status=$?
   printf '%s %s\n' "$status" "$((SECONDS - started))" > "$logs/$name.status"
 }
-# Each part is its own process group, so an interrupt stops whole runner trees and their EXIT traps run.
+run_lane() { local name; for name in "$@"; do run_part "$name"; done; }
+# Each lane is its own process group, so an interrupt stops whole runner trees and their EXIT traps run.
 set -m
 lanes=()
 trap 'for lane in "${lanes[@]}"; do kill -TERM -- "-$lane" 2>/dev/null || true; done; wait; exit 130' INT TERM
-for part in "${parts[@]}"; do run_part "$part" & lanes+=($!); done
+sbt_lane=()
+for part in "${sbt_parts[@]}"; do if contains "$part" "${parts[@]}"; then sbt_lane+=("$part"); fi; done
+if (( ${#sbt_lane[@]} > 0 )); then run_lane "${sbt_lane[@]}" & lanes+=($!); fi
+for part in "${parts[@]}"; do
+  if ! contains "$part" "${sbt_parts[@]}"; then run_lane "$part" & lanes+=($!); fi
+done
 for lane in "${lanes[@]}"; do wait "$lane"; done
 failed=0
 for part in "${parts[@]}"; do

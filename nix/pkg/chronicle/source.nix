@@ -22,7 +22,7 @@ let
   # repository: Manure/Haystack UIs, data and unrelated tooling are not inputs.
   shared = [ "shared/lossless-json/src/main" "shared/baboon-runtime/src/main"
     "shared/service-runtime/src/main" "shared/service-auth/src/main" "shared/model-http/src/main"
-    "shared/retrieval-core/src/main" "shared/retrieval-postgres/src/main" ];
+    "shared/retrieval-core/src/main" "shared/retrieval-postgres/src/main" "shared/clickhouse-runtime/src/main" ];
   manure = [ "manure/server/src" "manure/server/native-image" ];
   manureScripts = [ "scripts/manure-native-image.sh" "scripts/manure-probe-classpath.sh" ];
   # The shared test-only password hasher, which Manure's suites give their account plane on both stores (sbt test->test
@@ -47,7 +47,9 @@ let
   sharedModuleTests = [ "shared/lossless-json/src/test"
     "shared/service-runtime/src/test" "shared/service-auth/src/test" "shared/model-http/src/test"
     "shared/retrieval-core/src/test" "shared/retrieval-postgres/src/test" ];
-  sharedTests = [ "shared/baboon-runtime/src/test" ] ++ sharedModuleTests;
+  # The engine's suites need a ClickHouse server: they run in a check of their own, not in shared-jvm.
+  clickhouseRuntimeTests = [ "shared/clickhouse-runtime/src/test" ];
+  sharedTests = [ "shared/baboon-runtime/src/test" ] ++ sharedModuleTests ++ clickhouseRuntimeTests;
   ontologyRuntime = [ "ontology/generated/scala" "ontology/generated/wire"
     "ontology/server/src/main" "ontology/migrations" ];
   ontologyTests = [ "ontology/server/src/test" "ontology/models" "ontology/scripts"
@@ -100,6 +102,10 @@ in {
   manureTests = backendSource "manure-native-tests-source" (common ++ shared ++ manureSharedTestFixtures ++ [ "manure/generated/scala" "manure/backend/src" "manure/migrations" "manure/server/src" "manure/server/native-image" "manure/tests" ]);
   backendTests = backendSource "chronicle-backend-tests-source" (runtime ++ tests);
   sharedJvmTests = backendSource "shared-jvm-tests-source" (common ++ shared ++ sharedModuleTests ++ [ "scripts/junit-gate.py" ]);
+  # The runner and the fixture it starts: a ClickHouse server the run owns.
+  clickhouseRuntimeJvmTests = backendSource "clickhouse-runtime-jvm-tests-source" (common ++ shared ++ clickhouseRuntimeTests ++ [
+    "shared/clickhouse-runtime/scripts/test-clickhouse.sh" "nix/tests/with-owned-clickhouse.py" "nix/tests/with-owned-clickhouse-test.py"
+    "scripts/junit-gate.py" ]);
   # The account browser test loads playwright-core from the Chronicle dashboard's locked dependencies.
   accountWebBrowserTests = backendSource "account-web-browser-tests-source" [ "shared/account-web" "shared/ui-web"
     "chronicle/web/package.json" "chronicle/web/package-lock.json" ];

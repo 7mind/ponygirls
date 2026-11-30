@@ -61,7 +61,6 @@ lock, a constraint violation) cannot be implemented there; a port that names the
 | F3b | Chronicle: holds and store time in the in-memory archive (a clock given at construction, `ContractStore.advance`), one shared decision for failure outcomes (`FailureRecord`), the hold's guarantees on `SessionArchive`, an opaque `ClaimAttempt`; the worker's failure cases on both stores (the in-memory legs ran 142 cases before the slice and run 261 after the merge, one of them F1's) | `agent/chronicle-holds-store-time` | on `main` (`8c4b711b`), 2026-11-30 |
 | F1 | Chronicle: the read budget's byte measure defined by the port (Q254), `ReadMaterialization` out of the port signatures | `agent/chronicle-read-budget` | on `main` (`ff5e5fac`), 2026-11-30 |
 | F11 | Chronicle: the case fold of stored fragments and Find's matching rule defined by the port (Q254): `TextFold.fold`, `TextFold.position` and `SessionMessageSearchPolicy.matches`, held equal to PostgreSQL's `lower(… COLLATE pg_unicode_fast)` and `strpos` by a differential suite; the in-memory Find, hint store and Activity index fold by the definition; the list for F8 is in the inventory, section 4.12 | `agent/chronicle-text-fold` | candidate 2026-11-30, not yet merged into `agent/storage-ports` |
-| S2-E | Step 2: the shared ClickHouse engine (`shared/clickhouse-runtime`: commit protocol of the design's 5.2, snapshot reads, staged tables, an owned test server for Nix and Docker) | `agent/clickhouse-runtime` | started 2026-11-30 |
 | F7 | Chronicle: the claim in both orders behind the port; eligibility and order as pure rules; the in-memory archive claims in both orders; claim-order cases on both stores | `agent/chronicle-claim-order-memory` | started 2026-11-30 |
 | F9 | Chronicle: publication completed in the in-memory archive (incremental parent, lineage, retirement, reuse, resumption); the publication's guarantees on the port | `agent/chronicle-publication-memory` | started 2026-11-30 |
 | F2 | Chronicle: the session reads behind `SessionReads` (`session`, `readSession`, `messages`, `pageChunks`, `locateMessage`, `statuses`, with `PassageReader`, `MessageSearchReader` and `ContextReader` gathered under it); `Application` takes it, and keeps `PostgresArchive` for `GetRaw` alone, `Database` and `Auth`; the reads in the in-memory archive (`MemorySessionReads`); `SessionReadsContract` and `SessionReadsBoundaryContract` on both stores (34 cases a store: 14 whole from the PostgreSQL-only suites, the reads of 8 more beside their originals, 12 for the port's guarantees; one more on PostgreSQL alone, for a read across a switch of an owner's indexing) | `agent/chronicle-session-reads` | candidate 2026-11-30, not yet merged into `agent/storage-ports` |
@@ -70,6 +69,7 @@ lock, a constraint violation) cannot be implemented there; a port that names the
 | H2 | Blabber test correction for `EmberSuite` (Q259: setup in process, last wait `count == 0`, the fixture owns its HTTP client) | `agent/ember-suite-own-connection` | on `main` (`ff5e5fac`), 2026-11-30 |
 | G1 | `shared/service-auth`: the in-memory storage implementations in main code; Haystack and Blabber without a test-to-test dependency; ports and PostgreSQL building blocks named in its README | `agent/service-auth-memory-main` | on `main` (`ff5e5fac`), 2026-11-30 |
 | G2 | `shared/service-auth`: the PostgreSQL building blocks in a package of their own (imports in all four services; after F3a, to avoid conflicts in Chronicle) | | not started |
+| S2-E | Step 2: `shared/clickhouse-runtime`, the ClickHouse storage engine of the design's section 5 (the commit protocol of 5.2, snapshot reads, a unit's own writes, staged tables, an adapter's own `SELECT` at a snapshot), no adapter and no port; an owned test server (`nix/tests/with-owned-clickhouse.py`: the nixpkgs binary, or Docker for development); check `clickhouse-runtime-jvm`, a member of `verify-all` only | `agent/clickhouse-runtime` | built, reviewed and corrected 2026-11-30; not merged |
 | G3 | Manure: its hand-written in-memory accounts replaced by the library's logic over in-memory rows (needs a public facade in the library; G1's report lists the steps) | | not started |
 | S2-P | Step 2 (Q261): the port changes of the ClickHouse design for the shared retrieval port, the shared account port and Haystack. A failure vocabulary for stores (`ponygirls.storage.StorageFailure`: `outcome-unknown`, `conflict-with-writer`, `unit-too-long`, `unit-too-large`) and what Haystack's callers and the shared worker do for each class; units of work that only read (`RetrievalStore.read` over `RetrievalReads`, `AccountStorage.read` over `AccountReads`) and their callers; the sentences of the design's section 6 restated (its 6.2 says row by row what was adopted, what differently and what is open); `EpochSeconds` bounded to 38 digits on each side of the decimal point. PostgreSQL's statements and transactions are as before (a statement trace of Haystack is identical). Record: `docs/drafts/20261130-2100-ports-for-second-store.md`. Open: Blabber's and Manure's ports, Chronicle | `agent/ports-for-second-store` | done on its branch, 2026-11-30; not merged, no verification of record |
 
@@ -241,6 +241,26 @@ from it and are merged into it; it is merged into `main` after `scripts/verify a
   fast 53 suites, 582 cases; a trace of 8,427 statements identical before and after. `Application` still takes
   `PostgresArchive` for `GetRaw` alone (F6), `Database` (F4, F5) and `Auth` (F5). The in-memory archive has no
   indexing choice yet (F4). Inner loop on the merged tree (S2-P + F11 + F2) started.
+- 2026-11-30: S2-E, the shared ClickHouse engine, built on `agent/clickhouse-runtime` and corrected after its review
+  (an unreadable 200 answer, the chain scan outside the first unit, the writers' queue, close, the native fixture's
+  kill, durable staged tables, an entry point for an adapter's own `SELECT`). Its suites run against a ClickHouse
+  server the runner owns, also inside the Nix build sandbox (the design's "not verified" item). The design has five
+  corrections from the implementation (its section 11), among them: a token used up by a real kill is an ordinary
+  outcome (twice in about 450 kills), and staged tables are as durable as `control`. Not run for it: `scripts/verify`
+  and every check but its own; `build.sbt` and the shared source list changed, so every JVM check is to be rebuilt.
+- 2026-11-30 23:50 UTC: S2-E merged after three reviews, each approved (the second and third each found a
+  further hole that was then closed: an unreadable 200 during a commit; a 200 without a row on a slot read, which
+  could send a committed unit again for the next slot). Check `clickhouse-runtime-jvm` in the sandbox: 11 suites,
+  124 cases. Open from the third review, to be closed before any adapter is built on the engine (slice S2-E2):
+  (1) an intermediary that answers a commit `INSERT` with 200 without passing it on can, with a second writer at
+  the same head, lead to two units committed from one head: treat a 200 without ClickHouse's own headers as
+  unreadable, and bound the "next slot" loop; (2) send `empty_result_for_aggregation_by_empty_set = 0` and
+  `aggregate_functions_null_for_empty = 0` with the framed reads; (3) the engine raises
+  `ponygirls.storage.StorageFailure` for the four classes of S2-P's vocabulary.
+- 2026-11-30 23:42 UTC: inner loop on the merged tree `4966fb71` (S2-P + F11 + F2): `Test/compile` exit 0; fast
+  54 suites, 592 cases; complete Chronicle runner 187 suites, 1,815 cases, 0 failed. Not evidence of record: the
+  integrator committed a change of this document in the same worktree while the run was going (start `4966fb71`,
+  end `329f67dc`; the two differ in this document only). Inner loops run on a detached worktree from now on.
 
 ## Owner decisions
 

@@ -6,6 +6,9 @@ in `docs/drafts/20261130-1730-clickhouse-storage-design/` (`README.md` there lis
 
 ## 0. Summary
 
+*Corrected by the implementation on 2026-11-30 in five points: section 11. The sections they concern are left as they
+were written.*
+
 Revised twice on 2026-11-30 after review. First: the restart branch of the commit protocol (5.2), the staging of
 vectors (5.6), what `prefilter` does to the vector index (2.6) and the throughput figure (5.9). Second: staged batches
 of a publication (5.7), the cost of a contiguous scope (2.6), and the figures of P11 and P12. Latencies were measured
@@ -909,3 +912,63 @@ The first two are not answered yet and decide the most.
   substring search through the text index; ClickHouse's own case folding against PostgreSQL's.
 - The prototype is two writers in Python threads on one host. It is evidence for the protocol's steps, not for an
   implementation.
+
+## 11. Corrections from the implementation (2026-11-30)
+
+The engine of section 5 was built as `shared/clickhouse-runtime` (its README has the rest: the readings taken where
+5.2 leaves a choice, the client, the tests). Five statements of this document are corrected here. Labels as in
+section 1; `[O impl]`: observed with the implementation's suites on the nixpkgs server 26.10.4.207.
+
+**(a) A token used up by a real kill is not a rarity (2.2, 5.3, 10).** Section 2.2 says of the state "token used up,
+no block" that it was "not reached by random kills (the window is microseconds)", and section 10 that it was "never
+hit". The implementation's randomised run (experiment 11 as a suite: two writers, a reader, `SIGKILL`s at moments the
+writers' progress picks) met it twice in about 450 kills `[O impl]`. The second time with a trace of every statement
+of both writers:
+
+- both writers had committed slot 102 and sent their blocks for slot 103 at 21:15:58.050 and .054;
+- the kill, asked for at .038, reached the server at about .104: both requests ended there without an answer, after
+  50 ms, where an `INSERT` otherwise took 13 ms;
+- the server answered again at .88. Each writer's repeat was refused `registered`, each registered a fresh id and read
+  slot 103: empty. Both units were reported as not committed (the restart exit of 5.2);
+- the next unit's `INSERT` under `slot-103` was answered `200` and its read-back found the slot empty; it took slot
+  104 with the same `prev` and committed there (step 4 of 5.2). The audit after that run found one chain, with a gap in
+  the slot numbers.
+
+So one of the two blocks had recorded its token and not added its part when the server died, as 2.2 reads in the
+source; the protocol handled it as designed. What is corrected is the estimate: with two writers whose blocks are in
+flight together, and with `fsync` of every part, the state is an ordinary outcome of a kill. Why the window is that
+wide (whether the token is recorded before a part's `fsync`) was not examined.
+
+**(b) Staged tables are as durable as `control` (5.1, 5.3).** Section 5.1 gives the staged tables a deduplication
+window only. A commit is durable by `fsync_after_insert` and `fsync_part_directory` (2.1, Q3: "It is what PostgreSQL
+gives today"); a `control` row that survives a power loss must not name staged rows that did not. Corrected by the
+integrator: every staged table has the same two settings,
+`SETTINGS non_replicated_deduplication_window = 10000, fsync_after_insert = 1, fsync_part_directory = 1`. The cost,
+per staged `INSERT` at the median, one thread per statement, without / with the two settings `[O E19]`: 3 chunks 3.5 /
+16.5 ms natively and 3.0 / 10.3 ms in Docker; 1 chunk 3.6 / 17.0 and 2.9 / 9.5; 64 vectors of 1024 dimensions 8.8 /
+17.2 and 8.3 / 12.2. So 4 to 13 ms per staged `INSERT`, which the units of 5.9 that stage rows now pay once more
+(the host was under load during both runs). Power loss itself remains untested (10).
+
+**(c) Instants travel as epoch seconds (5.1, 5.2).** The prototype sent `issued_at` and `valid_until` as the text of
+`toString(now64(3))`, a local time of the server, into `DateTime64` columns without a zone. Such a text is read back in
+the server's zone and is ambiguous in the hour in which the clocks are set back: a stamp or a lease could be read an
+hour off, and a lease an hour late lets a block land after it ended. The implementation reads the server's clock as
+`toUnixTimestamp64Milli(now64(3))` and writes every instant as epoch seconds in ten digits with its fraction
+(`1796069757.259`, `0000000005.001`); the columns of 5.1 are unchanged. Fewer than ten digits are read as a date, and
+ten digits end on 2286-11-20, which is "the far future" of a unit without a lease `[O impl]`.
+
+**(d) The deadline of a snapshot read is a scalar subquery (5.5).** "A statement carries the deadline as a server-side
+check" cannot be a plain condition: `… WHERE kind = 'x' AND throwIf(now64(3) > …) = 0` is not evaluated when no row
+reaches it, and the statement answers `200` after its deadline. `… AND (SELECT throwIf(now64(3) >
+fromUnixTimestamp64Milli({deadline:Int64}), 'snapshot-expired')) = 0` is evaluated whatever the statement selects,
+also on an empty table `[O impl]`. A scalar subquery named in a `WITH` clause and not used is not evaluated either.
+
+**(e) Step 6 of 5.2 under a server that keeps answering a commit with another error.** "Unknown outcome (timeout,
+reset, any other error)" is meant as written: an answer that is neither `200` nor one of the three refusals, also a
+`200` that cannot be read (an intermediary's page, a body cut short), leaves the attempt's outcome unknown. The writer
+repeats the same block; it stays in doubt, and the process starts no other writing unit, for as long as the server
+answers so, and the caller is told `outcome-unknown` at the unit's deadline. When the server takes the block again,
+the repeat lands, or is refused: by `not_stale` once the bound has passed since the opening read, which leads to the
+close, or by `registered` after a restart. An error that does not end (the table was dropped) keeps the writer stopped
+until an operator acts. This is the intended behaviour: after an attempt of unknown outcome nothing but the server's
+answer to the block can say whether that attempt landed, and a writer that went on would break the order of 5.4.
