@@ -1,0 +1,23 @@
+== 14 block limits of one INSERT; thread settings
+[observed] server: 26.10.18.3
+[observed] A: settings [name, value]: [['input_format_parallel_parsing', '1'], ['max_insert_block_size_bytes', '0'], ['max_insert_block_size_rows', '1048449'], ['max_insert_threads', 'auto(4)'], ['max_threads', 'auto(4)'], ['min_chunk_bytes_for_parallel_parsing', '10485760'], ['min_insert_block_size_bytes', '268402944'], ['min_insert_block_size_rows', '1048449']]
+[ok] B: 200 000 rows, 44 MiB body (several chunks of the parallel parser): parts
+      expected: 1
+      observed: 1
+[ok] B: 1 000 000 rows, 124 MiB body (below both limits): parts
+      expected: 1
+      observed: 1
+[ok] B: 1 100 000 rows, 126 MiB body (above max_insert_block_size_rows): more than one part
+      expected: True
+      observed: True
+[observed] B: parts that INSERT made: 2
+[observed] B: 450 000 rows, 309 MiB body (above min_insert_block_size_bytes, below the row limit): parts: 2
+[ok] B: 200 000 rows with max_threads = 1, max_insert_threads = 1: parts
+      expected: 1
+      observed: 1
+[observed] C: threads the server derives from this machine [max_threads, max_insert_threads]: [4, 4]
+[observed] C: one-row INSERT inside the server, ms median: default thread settings: 1.96
+[observed] C: with max_insert_threads = 1: 1.77
+[observed] C: with max_threads = 1: 1.53
+[observed] C: with both at 1: 1.56
+== all as expected

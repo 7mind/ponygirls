@@ -1,0 +1,53 @@
+== 09 experimental transactions
+[observed] server: 26.10.4.207
+[observed] tier of the transaction settings: [['throw_on_unsupported_query_inside_transaction', 'Experimental'], ['implicit_transaction', 'Experimental']]
+[ok] A: rows [a, b] seen before COMMIT by another session that is NOT in a transaction (it reads uncommitted rows)
+      expected: [1, 1]
+      observed: [1, 1]
+[ok] A: rows [a, b] seen before COMMIT by another session inside its own transaction
+      expected: [0, 0]
+      observed: [0, 0]
+[ok] A: rows [a, b] seen inside the transaction
+      expected: [1, 1]
+      observed: [1, 1]
+[ok] A: rows [a, b] after COMMIT
+      expected: [1, 1]
+      observed: [1, 1]
+[ok] B: rows [a, b] after SIGKILL before COMMIT (one committed transaction, one open)
+      expected: [1, 1]
+      observed: [1, 1]
+[ok] C: round 1: a and b hold the same keys after SIGKILL
+      expected: 0
+      observed: 0
+[ok] C: round 1: every acknowledged COMMIT is there (rows of a at least 1 + acknowledged)
+      expected: True
+      observed: True
+[ok] C: round 2: a and b hold the same keys after SIGKILL
+      expected: 0
+      observed: 0
+[ok] C: round 2: every acknowledged COMMIT is there (rows of a at least 1 + acknowledged)
+      expected: True
+      observed: True
+[ok] C: round 3: a and b hold the same keys after SIGKILL
+      expected: 0
+      observed: 0
+[ok] C: round 3: every acknowledged COMMIT is there (rows of a at least 1 + acknowledged)
+      expected: True
+      observed: True
+[ok] C: round 4: a and b hold the same keys after SIGKILL
+      expected: 0
+      observed: 0
+[ok] C: round 4: every acknowledged COMMIT is there (rows of a at least 1 + acknowledged)
+      expected: True
+      observed: True
+[observed] C: transactions acknowledged over the rounds, rows in a: (45, 46)
+[observed] D: BEGIN + 2 INSERT + COMMIT, four HTTP requests, ms p50/p99: 52.0 / 157.6
+[observed] D: the same two INSERTs without a transaction, two HTTP requests, ms p50/p99: 11.6 / 129.1
+[ok] E: rows with the key that two concurrent transactions inserted
+      expected: 2
+      observed: 2
+[observed] F: lightweight UPDATE inside a transaction: HTTP 501 code 48: Code: 48. DB::Exception: Transactions are not supported for this type of query (UpdateQuery__a). (NOT_IMPLEMENTED)
+
+[observed] F: lightweight DELETE inside a transaction: HTTP 500 code 341: Code: 341. DB::Exception: Exception happened during execution of mutation 'mutation_651.txt' with part 'all_645_645_0' reason: 'Serialization error: part all_64
+[observed] F: ALTER UPDATE inside a transaction: accepted
+== all as expected

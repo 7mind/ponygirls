@@ -1,0 +1,12 @@
+== 06 block numbers against commit order
+[observed] server: 26.10.4.207
+[observed] A: temporary part directory while A is being written: tmp_insert_all_1_1_0
+[observed] parts visible after B was acknowledged, A still running: [['all_1_1_0', 1]]
+[observed] parts after A ended [name, block number, rows]: [['all_1_1_0', 1, 1], ['all_2_2_0', 2, 30000000]]
+[ok] A (started first, committed last) has the larger block number: numbers follow the order of commits
+      expected: True
+      observed: True
+[ok] B was visible while A was not
+      expected: [['all_1_1_0', '1']]
+      observed: [['all_1_1_0', '1']]
+== all as expected

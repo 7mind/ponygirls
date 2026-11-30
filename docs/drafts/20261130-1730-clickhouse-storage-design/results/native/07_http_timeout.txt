@@ -1,0 +1,20 @@
+== 07 HTTP: timeouts and cut bodies
+[observed] server: 26.10.4.207
+[ok] A: what the client gets after its 1 s timeout
+      expected: TimeoutError
+      observed: TimeoutError
+[observed] A: rows in [source, view target] right after the timeout: [3, 0]
+[ok] A: rows in [source, view target] 4 s later: the server finished the INSERT the client gave up
+      expected: [3, 3]
+      observed: [3, 3]
+[ok] B: rows after a body cut short of its Content-Length (5 of 10 rows sent)
+      expected: 0
+      observed: 0
+[ok] C: rows after a chunked body that ends at a row boundary without the final chunk
+      expected: 0
+      observed: 0
+[ok] D: the same with wait_end_of_query=1
+      expected: 0
+      observed: 0
+[observed] the server's log lines about the cut bodies: 
+== all as expected
