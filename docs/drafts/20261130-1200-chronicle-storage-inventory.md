@@ -227,10 +227,10 @@ leg and a PostgreSQL leg; its definitions run once on each. There are 14 such su
 | Owner rebuild | `OwnerReindex` (`OwnerReindex.scala:8`), which production does not call (2.4) | `DummyArchive` | `OwnerProfileContract` (5), `RebuildRetirementContract` (1) | `ReindexCohortTest` (8), `OwnerReindexActionsTest` (13), `OwnerTargetConcurrencyTest` (4), `OwnerProfilePostgresTest` (8) |
 | Owner profile switch, index profiles | none | `DummyArchive.retainTarget` as a seam | none | `OwnerProfileSwitchHttpTest` (4), `IndexProfilesTest` (3 of 6) |
 | Publication (`publishProblems`, `publicationParent`, `retire`) | `SessionArchive` | `DummyArchive`: every publication a root, nothing to retire (`test/ArchiveContract.scala:284, 282`) | `PassagePersistenceContract` (11), `PassageWorkerContract` (8), `RebuildRetirementContract` (1) | `StagedGenerationTest` (10), `GenerationLineageTest` (5), `IncrementalPublicationDifferentialTest` (6 of 7), `StreamedPublicationDifferentialTest` (1), `TransientPublicationTest` (19), `PassagePostgresBoundaryTest` (5), `ArchivePublishedFormatTest` (3) |
-| Session reads outside a trait (`readSession`, `messages`, `pageChunks`, `raw`, `statuses`, `locateMessage`) | none (`session` alone is on `SessionArchive`) | `DummyArchive` has `session`, `raw`, `pageChunks` | parts of `ArchiveContract`, `PassagePersistenceContract` | `PostgresBehaviorTest`, `ArchiveContentBoundaryTest` (3), `EpochReadDifferentialTest` (3), `OversizeGuardTest` |
-| Passage reads | `PassageReader` (`PassageStorage.scala:8`) | `DummyArchive` | `PassagePersistenceContract` (11) | `PassagePostgresBoundaryTest` (5) |
-| Find in a session | `MessageSearchReader` (`SessionMessageSearch.scala:15`) | `DummyArchive` | `SessionMessageSearchContract` (14) | 5 own cases of `SessionMessageSearchPostgresTest` |
-| Message context | `ContextReader` (`MessageContext.scala:8`) | `DummyMessageContext` (`test/MessageContextTest.scala:8`) | `MessageContextContract` (12) | `MessageContextBoundaryTest` (8), `MessageContextHttpTest` (7), `McpMessageContextTest` (3) |
+| Session reads (`session`, `readSession`, `messages`, `pageChunks`, `locateMessage`, `statuses`) | `SessionReads` (`SessionReads.scala`, slice F2), with the three read traits of the rows below gathered under it; `Application` takes it. The whole-file read `raw` of `GetRaw` is still on `PostgresArchive` alone (slice F6) | `DummyArchive` through `MemorySessionReads` (`test/MemorySessionReads.scala`); `raw` as before | `SessionReadsContract` (32), `SessionReadsBoundaryContract` (2), parts of `ArchiveContract`, `PassagePersistenceContract` | what stays of `PostgresBehaviorTest` (18) and `ArchiveContentBoundaryTest` (2), each case with its reason; `EpochReadDifferentialTest` (3), `OversizeGuardTest`, 1 own case of `SessionReadsPostgresTest` (an indexing choice changed while a read ran), `IndexingReadPolicyTest` (4: an owner's indexing off) |
+| Passage reads | `PassageReader` (`PassageStorage.scala:8`), under `SessionReads` | `DummyArchive` | `PassagePersistenceContract` (11) | `PassagePostgresBoundaryTest` (5) |
+| Find in a session | `MessageSearchReader` (`SessionMessageSearch.scala:15`), under `SessionReads` | `DummyArchive` | `SessionMessageSearchContract` (14) | 5 own cases of `SessionMessageSearchPostgresTest` |
+| Message context | `ContextReader` (`MessageContext.scala:8`), under `SessionReads` | `DummyMessageContext` (`test/MessageContextTest.scala:8`) | `MessageContextContract` (12) | `MessageContextBoundaryTest` (8), `MessageContextHttpTest` (7), `McpMessageContextTest` (3) |
 | Search, facets, tags | `SearchIndex` (`Search.scala:7`) | **none** | **none**; no test file names the trait | `IndexedSearchTest` (3), `IndexedSearchSnapshotTest` (1), `SemanticLegBudgetTest` (5 of 6), `VersionedSearchTest` (1), `TagSearchTest` (14 of 15), `McpSearchGuidanceTest` (6), `McpTagSearchTest` (6), `IndexingReadPolicyTest` (4) |
 | Archive browse and archive search | `ArchiveIndex` (`ArchiveIndex.scala:14`) | **none** | **none** | `ArchiveIndexTest` (14), `ArchiveSearchTest` (14), `ArchiveRelevanceTest` (10), `ArchiveLiteralWitnessTest` (3), `ArchiveApplicationTest` (3), `ArchivePublishedFormatTest` (3), `CursorWebSocketTest` (4), `ArchiveHeadCandidateTest` (8) |
 | Expression hints | `ExpressionHintStore` under `CorpusExpressionHintIndex` (`ExpressionHints.scala:14`) | an in-test store (`test/ExpressionHintsTest.scala:248`) | `ExpressionHintsContract` (10) | 1 own case of `ExpressionHintsPostgresTest` |
@@ -254,6 +254,8 @@ leg and a PostgreSQL leg; its definitions run once on each. There are 14 such su
 | Claim-order reads of Activity | `test/ActivityTest.scala:664` |
 | The byte accounting of reads is copied from PostgreSQL's `jsonb::text` by hand | `test/ArchiveContract.scala:28` |
 | The owner's indexing choice: no claim is ever parked, `holdProvider` never answers `Parked` (found in slice F3b) | `DummyArchive.holdProvider`; the cases stay in `ProviderHoldPostgresTest` and `OwnerIndexingJobsTest` |
+| The owner's indexing choice in the reads: no read fails `unavailable` for a choice changed while it ran, no view is `indexed-view-disabled`, the default view never falls back to the head for an owner whose indexing is off, no Running job is shown as parked (slice F2) | `MemorySessionReads`; the cases stay in `IndexingReadPolicyTest`, and the changed choice in the own case of `SessionReadsPostgresTest` |
+| Sharing is one way in memory and a group of the two on PostgreSQL (the owner reads the reader's sessions too); a contract shares towards a reader without sources of its own (F2) | `ContractStore.share` |
 | A place to resume a publication: an attempt keeps only whether it committed progress, and a publication is written at once, so no failure stops it at a range (F3b) | `MemoryAttempt`, `DummyArchive.publishProblems`; `TransientPublicationTest` |
 | A deferred job without the large-job permit: only one above `LargeJobs.windows` is passed by, where PostgreSQL passes by every deferred job (`Jobs.sized`); no case reaches the difference (F3b) | `DummyArchive.claimed` |
 | A stored partial answer's own hashes and profile: `loadPartial` answers with the key's and the claim's (F3b) | `DummyArchive.loadPartial` |
@@ -266,6 +268,22 @@ Slice F3b (2026-11-30) closed two gaps of this table. Transient and provider hol
 Store time: the in-memory archive judges leases and holds by a clock it is given at construction, and a contract moves
 store time through its store (`ContractStore.advance`, `now`). The line numbers of the other rows are still those of
 the inventory's commit.
+
+Slice F2 (2026-11-30) put the session reads behind `SessionReads` and into the in-memory archive. `SessionReadsContract`
+(32 definitions) and `SessionReadsBoundaryContract` (2) run on both stores: 14 cases came whole from the PostgreSQL-only
+suites (`PostgresBehaviorTest` 6, `IndexProgressTest` 4, `OwnerLeaseBoundaryTest` 2, `ArchiveContentBoundaryTest` 1,
+`OwnerDisabledTest` 1), the reads of 8 more are stated beside their originals (`PostgresBehaviorTest` 4, one each of
+`ArchiveContentBoundaryTest`, `IndexProgressTest`, `OwnerLeaseBoundaryTest`, `OwnerProfilePostgresTest`), and 12 state
+the port's guarantees. The definitions left in those suites: `PostgresBehaviorTest` 18 (24 before), `IndexProgressTest`
+1 (5), `OwnerLeaseBoundaryTest` 7 (9), `ArchiveContentBoundaryTest` 2 (3), `OwnerDisabledTest` 3 (4),
+`OwnerProfilePostgresTest` 8 (8); each remaining case says in a line why it is PostgreSQL-only. The counts of these
+suites in the other rows of 3.1 are still the inventory's. Not on both stores, and why: a read across a change of an
+indexing choice (the in-memory archive has none; the PostgreSQL leg of the contract has a case of its own for it, the
+first test of that guard for these reads); a read while a write is in flight (a transaction parked by a lock,
+`OwnerLeaseBoundaryTest`); the reads through `Application` and a browser's session (F5); the plan of a far page.
+Five definitions of `OwnerDisabledTest` and `OwnerProfilePostgresTest` state no read and no PostgreSQL mechanism but
+a claim's or a rebuild's writes: three compare stored rows byte for byte, two (of `OwnerProfilePostgresTest`) are port
+calls alone and could join `OwnerProfileContract` as they are.
 
 ### 3.3 Runner facts that bear on rule R4
 
@@ -706,17 +724,18 @@ guarantees. R3: PostgreSQL adapter, strict in-memory implementation, one contrac
 
 | Trait | R1 | R2 | R3 | What has to change |
 |---|---|---|---|---|
-| `SessionArchive` (`Core.scala:347`) | signature clean. Leaks around it: `Claim.attempt` carries the search-row range of a PostgreSQL statement (`Database.scala:238`); `Application` takes `PostgresArchive`; `ClaimOrder.claim` takes `PostgresArchive`; the `Worker` classifies failures by SQLSTATE (4.10) | partly: fencing, lease and supersession rules are documented on `PostgresArchive` and `Jobs`, not on the trait | adapter and `DummyArchive` exist; the double lacks what 3.2 lists | complete the in-memory archive (waiting order, holds, reuse, incremental parent, store clock); move the guarantees into the trait's Scaladoc; make the resume hint opaque; give failures a port-level class |
+| `SessionArchive` (`Core.scala:347`) | signature clean. Leaks around it: `Claim.attempt` carries the search-row range of a PostgreSQL statement (`Database.scala:238`); `Application` took `PostgresArchive` (since F2 it takes `SessionReads`, and `PostgresArchive` for `GetRaw` alone); `ClaimOrder.claim` takes `PostgresArchive`; the `Worker` classifies failures by SQLSTATE (4.10) | partly: fencing, lease and supersession rules are documented on `PostgresArchive` and `Jobs`, not on the trait | adapter and `DummyArchive` exist; the double lacks what 3.2 lists | complete the in-memory archive (waiting order, holds, reuse, incremental parent, store clock); move the guarantees into the trait's Scaladoc; make the resume hint opaque; give failures a port-level class |
 | `IndexCheckpoints` | clean | documented | yes (2 contracts, 12 definitions) | none beyond the shared in-memory archive |
-| `PassageReader` | clean | none | yes | Scaladoc |
-| `MessageSearchReader`, `ContextReader` | **no**: both take `ReadMaterialization`, whose methods take a `Connection` and a SQL selection (`ReadMaterialization.scala:7, 9`) | none | yes (26 definitions) | 6.2 item 1 |
+| `SessionReads` (F2) | clean | stated: one state, visibility, views, indexing choices, budget, pages, and each read's charges | yes: `MemorySessionReads`, `SessionReadsContract` (32), `SessionReadsBoundaryContract` (2) | the whole-file read `raw` (F6); the owner's indexing choice in memory (3.2); `Application` still takes `Database`, `Auth` and, for `GetRaw`, `PostgresArchive` (F4, F5, F6) |
+| `PassageReader` | clean | the general guarantees are `SessionReads`'s (F2); none of its own | yes | Scaladoc |
+| `MessageSearchReader`, `ContextReader` | clean since F1 (they take `ReadBudget`); before: both took `ReadMaterialization`, whose methods take a `Connection` and a SQL selection | their charges (F1); the general guarantees are `SessionReads`'s (F2) | yes (26 definitions) | none |
 | `SearchIndex`, `ArchiveIndex` | **no**, same parameter | none | **no** in-memory implementation, **no** contract | 6.2 item 1; new in-memory implementations and contracts (slice F8) |
 | `ActivityIndex` | clean | partly | the double refuses the claim-order reads; the PostgreSQL leg builds its own schema instead of the migrations (`test/ActivityTest.scala:440`) | claim-order reads in memory; PostgreSQL leg on the real schema |
 | `ExpressionHintStore` | clean | none | yes | Scaladoc |
 | `CollectorProgressStore` | clean | none | yes | Scaladoc (the 100-collector limit is atomic) |
 | `RunAuthorization` | clean | none | the in-memory leg is a stand-in, not a store that shares sessions and the epoch with the rest | back it by the shared in-memory store in F5: the PostgreSQL adapter reads the live session and the epoch in one snapshot (`RunAuthorization.scala:27`), so the in-memory one needs the account plane's sessions |
 | `OwnerReindex` | clean | none | yes, but production never calls the trait: `Auth` runs `OwnerReindex(c,…)` inside its own transaction (2.4) | fold into the owner-mutation unit (6.3) so that the tested path is the production path |
-| `ClaimedMessages` | clean | documented | two implementations (`StoredMessages`, `ClaimedMessages.decoded`) but **no contract suite of its own**: it is exercised only through `ArchiveContract` and the worker contracts (`test/ArchiveContract.scala:423`) and by PostgreSQL-only suites (`StreamedSourceTest`, `OversizeGuardTest`, `CheckpointSnapshotBudgetTest`) | cases in F2's `SessionReadsContract` that pin its guarantees: positions dense from 0 and as many as the revision's count; a read by position stable while the revision exists; a read after a purge ends the claim (`stale-claim`); a message above the budget refused before it is fetched |
+| `ClaimedMessages` | clean | documented | two implementations (`StoredMessages`, `ClaimedMessages.decoded`) but **no contract suite of its own**: it is exercised only through `ArchiveContract` and the worker contracts (`test/ArchiveContract.scala:423`) and by PostgreSQL-only suites (`StreamedSourceTest`, `OversizeGuardTest`, `CheckpointSnapshotBudgetTest`) | still open after F2: `SessionReadsContract` holds one case of it (a claim reads the messages of its revision in order, as many as the revision's count, the same messages as the reader's pages). Not pinned on both stores: a read by position stable while the revision exists; a read after a purge ends the claim (`stale-claim`); a message above the budget refused before it is fetched. The in-memory claim reads a list it was given (`ClaimedMessages.decoded`), which refuses neither, and the claims of the in-memory archive were another slice's while F2 ran |
 
 ### 6.2 Changes that cut across ports
 
