@@ -492,6 +492,40 @@ abstract class AccountsContract(world: AccountsWorld) extends ChatSuite {
     } yield ()
   }
 
+  check("with imperative accounts on, a sign-in of an in-service account whose password lock holds answers as one of an unknown name: status, body and every header, no Retry-After") { f =>
+    val routes = f.routes
+    val totpSecret = "JBSWY3DPEHPK3PXPJBSWY3DPEHPK3PXP"
+    val password = "a synthetic password for erin"
+    val keyFile = Accounts.file("totp.key", ponygirls.auth.Secrets.generate() + "\n")
+    val on = Accounts.config(Accounts.users).copy(accounts = Accounts.NoImperative.copy(enabled = true, keyFile = Some(keyFile), signupEnabled = true,
+      requireApproval = false, issuer = Some("Blabber")))
+    /** A sign-in from `client`, which the local reverse proxy (a loopback peer) names as the right-most `X-Forwarded-For` element. */
+    def signIn(client: String, login: String, secret: String): IO[Reply] = {
+      val proxy = Request.Connection(com.comcast.ip4s.SocketAddress(com.comcast.ip4s.IpAddress.fromString("127.0.0.1").get, Port.fromInt(8080).get),
+        com.comcast.ip4s.SocketAddress(com.comcast.ip4s.IpAddress.fromString("127.0.0.1").get, Port.fromInt(50000).get), false)
+      routes.send(Request[IO](Method.POST, org.http4s.Uri.unsafeFromString("/api/account/v1/login"))
+        .withEntity(Json.obj("login" -> Json.fromString(login), "password" -> Json.fromString(secret)).noSpaces)
+        .putHeaders(Header.Raw(CIString("Host"), Accounts.Host), Header.Raw(CIString("Origin"), Accounts.Origin),
+          Header.Raw(CIString("Content-Type"), "application/json"), Header.Raw(CIString("X-Forwarded-For"), client))
+        .withAttribute(Request.Keys.ConnectionInfo, proxy))
+    }
+    def answer(reply: Reply): (Int, String, List[(String, String)]) = (reply.status, reply.body, reply.headers.headers.map(h => h.name.toString -> h.value))
+    val threshold = ponygirls.auth.LockSchedule.Password.threshold
+    for {
+      _ <- routes.reload(on).map(result => assert(result.isRight, "the configuration with imperative accounts is installed"))
+      code = Totp.code(Totp.decodeSecret(totpSecret).get, Totp.stepAt(routes.clock.instant()))
+      _ <- routes.account(Method.POST, "/signup", None, Some(Json.obj("username" -> Json.fromString("erin"), "email" -> Json.fromString("erin@example.test"),
+        "password" -> Json.fromString(password), "totpSecret" -> Json.fromString(totpSecret), "totpCode" -> Json.fromString(code),
+        "requireTotp" -> Json.False))).map(ok("sign-up"))
+      wrong <- (1 to threshold).toVector.traverse(n => signIn(s"198.51.100.$n", "erin", "a wrong password").map(_.status))
+      _ = assertEquals(wrong, Vector.fill(threshold)(401))
+      locked <- signIn("192.0.2.1", "erin", password)
+      unknown <- signIn("192.0.2.2", "nobody", password)
+      _ = assert(answer(locked) == answer(unknown), s"the locked account's reply (${locked.status}) differs from the unknown name's (${unknown.status})")
+      _ = assertEquals((locked.status, locked.header("Retry-After")), (401, None))
+    } yield ()
+  }
+
   check("the declared login's guard: ten attempts a minute per client address, then 429 with Retry-After until the window ends") { f =>
     val routes = f.routes
     for {
