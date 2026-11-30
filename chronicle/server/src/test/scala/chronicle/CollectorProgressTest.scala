@@ -3,12 +3,12 @@ import chronicle.api.*
 import java.time.{Clock,Instant,ZoneOffset}
 import java.util.UUID
 
-abstract class CollectorProgressContract extends munit.FunSuite {
-  def store(): CollectorProgressStore
+abstract class CollectorProgressContract(adapter: StoreAdapter) extends munit.FunSuite {
+  def withStore(f: CollectorProgressStore => Unit): Unit = adapter.store(Fixtures.config())(store => f(store.collectors))
   val now=Instant.parse("2026-10-26T00:00:00Z")
   def report(id: String,seq: Long): CollectorProgressUpdate = CollectorProgressUpdate(id,seq,UUID.randomUUID(),CollectorPhase.Uploading,now.toString,CollectorCounters(1,1,0,0,0,0,2,0,0,0,0,0,9007199254740993L),10000000000L,9000000000L,Some(1000000000L),None)
-  test("specified: owner scoped durable Long sequences, duplicates never refresh freshness, capacity is per owner") {
-    val s=store(); val r=report("collector",9007199254740993L)
+  test("specified: owner scoped durable Long sequences, duplicates never refresh freshness, capacity is per owner") { withStore { s =>
+    val r=report("collector",9007199254740993L)
     assertEquals(s.update("a",r,now),CollectorProgressAck(r.sequence,true))
     assertEquals(s.update("a",r.copy(sequence=r.sequence-1),now.plusSeconds(100)),CollectorProgressAck(r.sequence,false))
     assertEquals(s.update("a",r,now.plusSeconds(100)),CollectorProgressAck(r.sequence,false))
@@ -18,9 +18,9 @@ abstract class CollectorProgressContract extends munit.FunSuite {
     assertEquals(intercept[DomainError](s.update("a",report("overflow",1),now)).code,"invalid")
     assertEquals(s.update("a",r.copy(sequence=r.sequence+1),now.plusSeconds(121)),CollectorProgressAck(r.sequence+1,true))
     assertEquals(s.update("b",report("overflow",1),now),CollectorProgressAck(1,true))
-  }
-  test("specified: validation denies malformed counters/identifiers/timestamps but allows prior pending uploads") {
-    val storage=store(); val s=new CollectorProgress(storage,Clock.fixed(now,ZoneOffset.UTC))
+  }}
+  test("specified: validation denies malformed counters/identifiers/timestamps but allows prior pending uploads") { withStore { storage =>
+    val s=new CollectorProgress(storage,Clock.fixed(now,ZoneOffset.UTC))
     val ingest=Identity(UserInfo("a","a",List(Scope.Ingest)),false,"")
     val read=Identity(UserInfo("a","a",List(Scope.Read)),false,"")
     val r=report("collector",1)
@@ -34,12 +34,11 @@ abstract class CollectorProgressContract extends munit.FunSuite {
     val later=new CollectorProgress(storage,Clock.fixed(now.plusSeconds(121),ZoneOffset.UTC))
     assert(later.status(read).collectors.head.stale)
     assert(!new CollectorProgress(storage,Clock.fixed(now.plusSeconds(120),ZoneOffset.UTC)).status(read).collectors.head.stale)
-  }
+  }}
 }
-class CollectorProgressDummyTest extends CollectorProgressContract { def store(): CollectorProgressStore = new DummyCollectorProgressStore }
-class CollectorProgressPostgresTest extends CollectorProgressContract {
-  test("GoodCommunication specified: identity capacity is atomic under concurrent submissions and reports survive adapter restart") {
-    val s=store()
+class CollectorProgressDummyTest extends CollectorProgressContract(MemoryAdapter)
+class CollectorProgressPostgresTest extends CollectorProgressContract(PostgresAdapter) {
+  test("GoodCommunication specified: identity capacity is atomic under concurrent submissions and reports survive adapter restart") { withStore { s =>
     (1 to 98).foreach(n => s.update("a",report(s"existing-$n",1),now))
     val executor=java.util.concurrent.Executors.newFixedThreadPool(math.min(4,Runtime.getRuntime.availableProcessors()))
     try {
@@ -51,14 +50,7 @@ class CollectorProgressPostgresTest extends CollectorProgressContract {
       val db=new Database(Fixtures.config(),IndexProfileCatalog.current(Fixtures.config())); db.initialize()
       assertEquals(new PostgresCollectorProgressStore(db).status("a"),s.status("a"))
     } finally executor.shutdownNow()
-  }
-
-  def store(): CollectorProgressStore = {
-    if(!sys.env.contains("CHRONICLE_TEST_JDBC")) { Check(!sys.env.contains("CHRONICLE_REQUIRE_POSTGRES"),"test","PostgreSQL required"); assume(false,"PostgreSQL explicitly skipped") }
-    val db=new Database(Fixtures.config(),IndexProfileCatalog.current(Fixtures.config())); db.initialize()
-    db.transaction(c => { Sql.exec(c,"TRUNCATE ch_collector_progress"); () })
-    new PostgresCollectorProgressStore(db)
-  }
+  }}
 }
 final class DummyCollectorProgressStore extends CollectorProgressStore {
   private var values=Map.empty[(String,String),(CollectorProgressUpdate,Instant)]

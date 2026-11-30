@@ -5,15 +5,8 @@ import java.util.UUID
 import java.sql.Connection
 
 object CurrentIndexDatabase extends munit.Assertions {
-  def withDatabase(run: (Config,Database,PostgresArchive) => Unit): Unit = {
-    if(!sys.env.contains("CHRONICLE_TEST_JDBC")) { Check(!sys.env.contains("CHRONICLE_REQUIRE_POSTGRES"),"test","PostgreSQL required"); assume(false,"PostgreSQL explicitly skipped") }
-    val config=Fixtures.config(); val db=new Database(config,IndexProfileCatalog.current(config)); db.initialize()
-    db.transaction { c =>
-      Sql.exec(c,"TRUNCATE ch_reindex_members,ch_reindex_requests,ch_sources,ch_mutations,ch_sessions,ch_groups CASCADE")
-      Sql.exec(c,"UPDATE ch_owner_targets SET profile=?,epoch=0",config.profile)
-    }
-    try run(config,db,new PostgresArchive(db,config)) finally db.close()
-  }
+  /** The emptied database of [[PostgresAdapter]] with the default configuration. */
+  def withDatabase(run: (Config,Database,PostgresArchive) => Unit): Unit = PostgresAdapter.database(Fixtures.config())(store => run(store.config,store.db,store.postgres))
   def publication(claim: Claim,contextOnly: Boolean): ProblemsPublication = {
     val source=ProblemPassages.Source(claim.messages.decoded); var state=ProblemPassages.State.start(claim.sessionId,claim.runId); var builder=ProblemsPublication.empty
     var next=source.next(state.nextSource)

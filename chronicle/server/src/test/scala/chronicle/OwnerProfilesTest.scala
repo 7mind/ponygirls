@@ -5,8 +5,9 @@ import io.circe.Json
 import java.time.Clock
 import java.util.UUID
 
-abstract class OwnerProfileContract extends munit.FunSuite {
-  def withOwnerProfiles(f: (SessionArchive,OwnerReindex,Config,IndexProfileCatalog) => Unit): Unit
+abstract class OwnerProfileContract(adapter: StoreAdapter) extends munit.FunSuite {
+  def withStore(f: ContractStore => Unit): Unit = adapter.store(Fixtures.config())(f)
+  def withOwnerProfiles(f: (SessionArchive,OwnerReindex,Config,IndexProfileCatalog) => Unit): Unit = withStore(store => f(store.archive,store.reindex,store.config,store.catalog))
   private def applyPlan(service: OwnerReindex,owner: String): OwnerReindexOutcome = {
     val plan=service.preview(owner)
     service(owner,UUID.randomUUID(),plan.targetProfile,plan.selectionHash,true)
@@ -53,7 +54,8 @@ abstract class OwnerProfileContract extends munit.FunSuite {
     }
     assert(a.renew(claim,300)); assert(a.publish(claim,Nil))
   }}
-  test("Behavioral Blackbox Atomic/GoodCommunication: owner plan preserves publication until atomic replacement and binds job versions") { withOwnerProfiles { (a,reindex,c,catalog) =>
+  test("Behavioral Blackbox Atomic/GoodCommunication: owner plan preserves publication until atomic replacement and binds job versions") { withStore { s =>
+    val a=s.archive; val reindex=s.reindex; val catalog=s.catalog
     val source=Fixtures.snapshot(); val out=a.ingest("a",source)
     assert(a.publish(a.claim(catalog.knownProfiles,ClaimScope.Owner("a"),300).get,Nil))
     val published=a.session("a",out.sessionId).view
@@ -63,7 +65,7 @@ abstract class OwnerProfileContract extends munit.FunSuite {
     val stale=reindex.preview("a")
     val claim=a.claim(catalog.knownProfiles,ClaimScope.Owner("a"),300).get
     assertEquals(intercept[DomainError](reindex("a",UUID.randomUUID(),stale.targetProfile,stale.selectionHash,true)).code,"conflict")
-    assertEquals(a.headSnapshot("a",out.sessionId).files,source.files)
+    assertEquals(s.headSnapshot("a",out.sessionId).files,source.files)
     assert(ProblemPublicationFixtures.publish(a,claim,catalog)); assertNotEquals(a.session("a",out.sessionId).view,published)
   }}
   test("Behavioral Blackbox Atomic/GoodCommunication: failed destination work is retried by an explicit confirmed owner plan") { withOwnerProfiles { (a,reindex,c,catalog) =>
@@ -76,34 +78,12 @@ abstract class OwnerProfileContract extends munit.FunSuite {
     assert(ProblemPublicationFixtures.publish(a,a.claim(catalog.knownProfiles,ClaimScope.Owner("a"),300).get,catalog)); assert(reindex.completed("a"))
   }}
 }
-final class OwnerProfilesDummyTest extends OwnerProfileContract {
-  def withOwnerProfiles(f: (SessionArchive,OwnerReindex,Config,IndexProfileCatalog) => Unit): Unit = {
-    val c=Fixtures.config(); val catalog=IndexProfileCatalog.current(c)
-    val a=new DummyArchive(c,catalog); List("a","b","c").foreach(a.retainTarget(_,c.profile))
-    f(a,a,c,catalog)
-  }
-}
-final class OwnerProfilesPostgresTest extends OwnerProfileContract {
-  def withOwnerProfiles(f: (SessionArchive,OwnerReindex,Config,IndexProfileCatalog) => Unit): Unit = {
-    OwnerProfilePostgres.withDatabase { (c,db,a,catalog) => f(a,new PostgresOwnerReindex(db),c,catalog) }
-  }
-}
+final class OwnerProfilesDummyTest extends OwnerProfileContract(MemoryAdapter)
+final class OwnerProfilesPostgresTest extends OwnerProfileContract(PostgresAdapter)
+/** The emptied database of [[PostgresAdapter]] with the default configuration, for the suites that only PostgreSQL has. */
 private[chronicle] object OwnerProfilePostgres extends munit.Assertions {
-  def withDatabase(f: (Config,Database,PostgresArchive,IndexProfileCatalog) => Unit): Unit = {
-    if(!sys.env.contains("CHRONICLE_TEST_JDBC")) {
-      Check(!sys.env.contains("CHRONICLE_REQUIRE_POSTGRES"),"test","PostgreSQL required")
-      assume(false,"PostgreSQL explicitly skipped")
-    }
-    val c=Fixtures.config(); val legacy=new Database(c,IndexProfileCatalog.current(c)); legacy.initialize()
-    legacy.transaction { x =>
-      Sql.exec(x,"TRUNCATE ch_sources,ch_revisions,ch_ingest_receipts,ch_jobs,ch_generations,ch_chunks,ch_groups,ch_members CASCADE")
-      Sql.exec(x,"UPDATE ch_owner_targets SET profile=?,epoch=0",c.profile)
-    }
-    val catalog=IndexProfileCatalog.current(c)
-    legacy.close()
-    val db=new Database(c,catalog); db.initialize()
-    try f(c,db,new PostgresArchive(db,c),catalog) finally db.close()
-  }
+  def withDatabase(f: (Config,Database,PostgresArchive,IndexProfileCatalog) => Unit): Unit =
+    PostgresAdapter.database(Fixtures.config())(store => f(store.config,store.db,store.postgres,store.catalog))
 }
 final class OwnerProfilePostgresTest extends munit.FunSuite {
   private def applyPlan(db: Database,owner: String): OwnerReindexOutcome = {
