@@ -237,6 +237,14 @@ statement ran, a request lost, a request held inside the server without its last
 test releases it, an answer replaced by a 200 that cannot be read) and through the control command. `RandomisedSuite` is experiment 11 of the design: two writers that
 share only the table, a reader, five kills; bounded by counts of committed units and of kills.
 
+The runner keeps the log of every local run, failed ones too, under `shared/clickhouse-runtime/target/validation-runs/`.
+One failed run there is of a case's first arrangement and not of the engine: `20261130T212256Z.okPHuu`, `FaultSuite`
+"the server is killed before the part is added", `store-unavailable` from the case's second write. With the Docker
+server the kill took longer than the engine's repeat, so the repeat reached the old server and the unit committed; the
+case's next write was then the first unit after a restart the engine had not seen, which the protocol answers
+`store-unavailable` by design (5.2 step 5; `EngineSuite` pins it). No registration was unknown to its own incarnation.
+Since `f763a051` the case makes the repeat wait in the proxy until the server is dead.
+
 ## What is not built
 
 - Deletion and collection [5.8]: a logical delete is a version with `deleted = 1`; nothing is ever removed, neither
