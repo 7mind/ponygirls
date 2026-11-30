@@ -719,7 +719,9 @@ committed first. Workers and request handlers must treat it as they treat a tran
 
 The last column of the table says, row by row, what the slice `agent/ports-for-second-store` did for the shared
 retrieval port, the shared account port and Haystack's own ports. PostgreSQL's SQL, transactions and answers are as
-they were, except for P7. What it built, and where it departed from a proposal:
+they were, except for P7. The sentences before and after, what was read in the PostgreSQL code for each, and the
+evidence are in `docs/drafts/20261130-2100-ports-for-second-store.md`. What it built, and where it departed from a
+proposal:
 
 - **The failure vocabulary (Q6).** `ponygirls.storage.StorageFailure` and `StorageFailureClass` in
   `shared/service-runtime`: `outcome-unknown`, `conflict-with-writer`, `unit-too-long`, `unit-too-large`.
