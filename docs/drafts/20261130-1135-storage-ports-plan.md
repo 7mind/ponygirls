@@ -61,7 +61,6 @@ lock, a constraint violation) cannot be implemented there; a port that names the
 | F3b | Chronicle: holds and store time in the in-memory archive (a clock given at construction, `ContractStore.advance`), one shared decision for failure outcomes (`FailureRecord`), the hold's guarantees on `SessionArchive`, an opaque `ClaimAttempt`; the worker's failure cases on both stores (the in-memory legs ran 142 cases before the slice and run 261 after the merge, one of them F1's) | `agent/chronicle-holds-store-time` | on `main` (`8c4b711b`), 2026-11-30 |
 | F1 | Chronicle: the read budget's byte measure defined by the port (Q254), `ReadMaterialization` out of the port signatures | `agent/chronicle-read-budget` | on `main` (`ff5e5fac`), 2026-11-30 |
 | S2-E | Step 2: the shared ClickHouse engine (`shared/clickhouse-runtime`: commit protocol of the design's 5.2, snapshot reads, staged tables, an owned test server for Nix and Docker) | `agent/clickhouse-runtime` | started 2026-11-30 |
-| S2-P | Step 2: the design's port changes for the shared libraries and Haystack (read-only entry points, outcome-unknown and conflict failures, bounds, exclusion stated as effect) | `agent/ports-for-second-store` | started 2026-11-30 |
 | F2 | Chronicle: the session reads behind a port (`SessionReads`); `Application` takes traits for them; the reads on both stores | `agent/chronicle-session-reads` | started 2026-11-30 |
 | F7 | Chronicle: the claim in both orders behind the port; eligibility and order as pure rules; the in-memory archive claims in both orders; claim-order cases on both stores | `agent/chronicle-claim-order-memory` | started 2026-11-30 |
 | F9 | Chronicle: publication completed in the in-memory archive (incremental parent, lineage, retirement, reuse, resumption); the publication's guarantees on the port | `agent/chronicle-publication-memory` | started 2026-11-30 |
@@ -201,6 +200,18 @@ from it and are merged into it; it is merged into `main` after `scripts/verify a
   under the shared locks (logs under `.local/storage-ports/landing-8c4b711b-1`, untracked): `scripts/verify all`
   exit 0 with `chronicle-backend-full` built fresh; `scripts/restart-acceptance.sh POOL` 8 of 8 PASS; the native
   indexing-recovery acceptance 1 of 1.
+- 2026-11-30 22:55 UTC: S2-P merged at `42a2c78b` after two review rounds (the first found that a
+  `conflict-with-writer` on a step of a claimed job charged the job's attempt; corrected: the unit is made again
+  within the attempt, bounded by the claim staying current). Record: `docs/drafts/20261130-2100-ports-for-second-store.md`.
+  Its author's runs: shared 67 suites, 656 cases; Haystack 60 suites, 851 cases; Manure and Blabber runners passed;
+  Haystack's statement trace on PostgreSQL identical before and after (778 lines).
+  Carried to the adapter slices, from the review: pace the worker's repeats of a refused unit and bound the
+  repeats of `fail` in its finalizer before a store that raises the class is wired in; decide a non-retryable HTTP
+  answer for `unit-too-long` and `unit-too-large`; the engine raises `ponygirls.storage.StorageFailure` for the
+  four shared classes (its module already depends on `service-runtime`) and implements both `read` entry points.
+- 2026-11-30 22:17 UTC: S2-E passed its first review (module `shared/clickhouse-runtime`, check
+  `clickhouse-runtime-jvm` built in the sandbox: 10 suites, 98 cases). A follow-up runs before the merge: the
+  review's five advisories, durable staged tables, an entry point for an adapter's own `SELECT` at the snapshot.
 
 ## Owner decisions
 
