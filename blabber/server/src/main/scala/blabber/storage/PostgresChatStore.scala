@@ -4,6 +4,7 @@ import blabber.domain.*
 import cats.effect.IO
 import java.sql.{Connection, PreparedStatement, ResultSet, Timestamp}
 import java.time.Instant
+import ponygirls.auth.{Captured, Identified}
 import ponygirls.retrieval.{RetrievalHit, RetrievalPage, RetrievalQuery, SourceProjection}
 import ponygirls.retrieval.postgres.PostgresRetrieval
 import ponygirls.runtime.JdbcDatabase
@@ -40,10 +41,19 @@ private[storage] object Sql {
   }
 }
 
+/** How the PostgreSQL store judges a caller ([[ChatTransaction.standing]]): a credential's standing read from the
+  * account tables of the chat database on `connection`, the connection of the chat transaction that asks, with every
+  * call (no second connection, nothing kept from an earlier call). Empty once the credential no longer authenticates
+  * the same account and credential, otherwise with the display name and the effective role now. */
+trait ConnectionStanding {
+  def standing(connection: Connection, captured: Captured): Option[Identified]
+}
+
 /** `index`: the shared retrieval library's index of the messages, whose rows are written in the transactions of this
-  * store. */
-final class PostgresChatStore(database: JdbcDatabase, index: PostgresRetrieval) extends ChatStore {
-  def transaction[A](work: ChatTransaction => A): IO[A] = database.transaction(connection => work(PostgresChatStore.on(connection, index)))
+  * store. `accounts`: the account system, whose tables are in the same database: a transaction judges a caller on its
+  * own connection, so the judgement and the operation are one PostgreSQL transaction. */
+final class PostgresChatStore(database: JdbcDatabase, index: PostgresRetrieval, accounts: ConnectionStanding) extends ChatStore {
+  def transaction[A](work: ChatTransaction => A): IO[A] = database.transaction(connection => work(PostgresChatStore.on(connection, index, accounts)))
 }
 
 object PostgresChatStore {
@@ -51,7 +61,7 @@ object PostgresChatStore {
 
   /** The primitives on a connection whose transaction the caller owns (READ COMMITTED: each statement is one state
     * of the database, which is why every primitive that returns messages is one statement). */
-  def on(connection: Connection, index: PostgresRetrieval): ChatTransaction = new Transaction(connection, index)
+  def on(connection: Connection, index: PostgresRetrieval, accounts: ConnectionStanding): ChatTransaction = new Transaction(connection, index, accounts)
 
   /** A write that did not change exactly the row it names: the caller's view of the state is wrong. */
   private def refuse(invariant: String): Nothing = throw new IllegalStateException("store invariant: " + invariant)
@@ -123,8 +133,8 @@ object PostgresChatStore {
       Option(r.getString("event")).map(decode(Events, _)), recipients, r.getString("body"), replyTo, r.getTimestamp("created_at").toInstant)
   }
 
-  private final class Transaction(c: Connection, index: PostgresRetrieval) extends ChatTransaction {
-    def connection: Option[Connection] = Some(c)
+  private final class Transaction(c: Connection, index: PostgresRetrieval, accounts: ConnectionStanding) extends ChatTransaction {
+    val standing: CallerStanding = captured => accounts.standing(c, captured)
     def room(id: String): Option[Room] = rows(c, s"SELECT $RoomColumns FROM rooms WHERE id=?", id)(PostgresChatStore.room).headOption
     def lockRoom(id: String): Option[Room] = rows(c, s"SELECT $RoomColumns FROM rooms WHERE id=? FOR UPDATE", id)(PostgresChatStore.room).headOption
     def lockParticipants(ids: Vector[Long]): Unit = ids.distinct.sorted.foreach { id =>

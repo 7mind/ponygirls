@@ -85,7 +85,7 @@ final class SearchService(store: ChatStore, background: ChatStore, indexer: Mess
   private def attempt(admitted: Caller, command: Search, vector: Option[List[Double]]): IO[Option[SearchPage]] = time.now.flatMap { now =>
     store.transaction { transaction =>
       // In the transaction that reads the page, after every wait: the credential, and the role this read is decided by.
-      val caller = admitted.current(transaction.connection)
+      val caller = admitted.current(transaction.standing)
       val before = readable(transaction, caller, command)
       val rooms = scope(before, caller, command)
       if (rooms.isEmpty) Some(empty(command.mode))
@@ -116,7 +116,7 @@ final class SearchService(store: ChatStore, background: ChatStore, indexer: Mess
     check(command.room.forall(_.matches(Syntax.RoomId)), "invalid room id")
     // A first read decides what the request may ask, and answers an empty scope without asking the endpoint.
     store.transaction { transaction =>
-      val checked = caller.current(transaction.connection)
+      val checked = caller.current(transaction.standing)
       scope(readable(transaction, checked, command), checked, command)
     }.flatMap { rooms =>
       if (rooms.isEmpty) IO.pure(empty(command.mode))

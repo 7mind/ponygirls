@@ -37,7 +37,7 @@ final class LiveSuite extends ChatSuite {
     }
   }
   private def listening(live: LiveLimits, told: Boolean): Resource[IO, Listening] = for {
-    routes <- Routes.create(Fixtures.limits, new blabber.storage.MemoryChatStore(_ => true), live, AccountBackend.memory, told)
+    routes <- Routes.create(Fixtures.limits, Routes.memory, live, AccountBackend.memory, told)
     server <- EmberServerBuilder.default[IO](using IO.asyncForIO, routes.connections.network(Network[IO])).withHost(Host.fromString("127.0.0.1").get)
       .withPort(Port.fromInt(0).get).withShutdownTimeout(1.second).withMaxConnections(64).withMaxWebSocketMessageSize(live.frameBytes)
       .withHttpWebSocketApp(routes.http.app).build

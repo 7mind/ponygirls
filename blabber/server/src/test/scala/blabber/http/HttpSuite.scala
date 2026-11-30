@@ -439,7 +439,7 @@ final class HttpSuite extends ChatSuite {
   }
 
   test("an unexpected failure is unavailable, with a fixed message and a log line that names only its class") {
-    run(Routes.create(Fixtures.limits, new BrokenStore("relation \"messages\" does not exist; password=hunter2")).use { routes => for {
+    run(Routes.create(Fixtures.limits, _ => new BrokenStore("relation \"messages\" does not exist; password=hunter2")).use { routes => for {
       reply <- routes.attach(Accounts.Alice, "pi:a1", "api")
       _ = assertEquals(assertFailure(reply, 503, "unavailable").message, "service unavailable")
       lines <- routes.lines.get

@@ -202,7 +202,7 @@ final class PostgresSemanticsSuite extends ChatSuite {
         case ("prepareStatement", statement: PreparedStatement) => forwarding(classOf[PreparedStatement], statement) {
           case ("executeQuery" | "executeUpdate" | "execute", result) => after(result)
         }
-      }, PostgresAdapter.index))
+      }, PostgresAdapter.index, NoAccounts))
     }
   }
 
