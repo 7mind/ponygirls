@@ -321,7 +321,17 @@ final case class Identity(user: UserInfo, browser: Boolean, credentialHash: Stri
   * resume work that a failure of the job's last attempt stopped, and what the attempt has committed since. The store hands
   * it out with the claim and reads it back from the claim its caller passes to the attempt's other operations; each store
   * has a kind of its own and takes no other. Opaque: a caller carries it with the claim, reads nothing of it and makes
-  * none. */
+  * none.
+  *
+  * '''The resume hint.''' What an attempt resumes is in the store, not here: a publication continues from the steps its
+  * job's run has staged (SessionArchive, ''Publications''). The hint names one part of a publication's last phase, the
+  * one in which the job's last transient failure stopped, so that the next attempt writes that part alone and first:
+  * once it is written the attempt has got past its predecessor's failure, which is progress (it restarts the job's count
+  * of consecutive failures), although that phase keeps no steps. A hold (`holdTransient`, `holdProvider`) records the
+  * part its attempt stopped in; a hold of an attempt that stopped in none keeps the job's earlier hint unless the attempt
+  * committed progress, which drops it; `fail`, and what queues the job anew (a retry, a rebuild), drop it. A claim hands
+  * the job's hint to its attempt, and a publication uses it only where it continues the staged generation that the
+  * failure left and the part is one of its own. */
 abstract class ClaimAttempt
 object ClaimAttempt {
   /** The attempt of a claim built without a store's claim (tests): nothing is kept with it. */
@@ -385,7 +395,70 @@ object ClaimOrderSetting {
   * failure recorded by `fail`, a renewal by an attempt that committed progress, and what queues the job anew for its
   * owner (a retry, a rebuild) return it to 0. Before its end a hold ends when the job itself is queued anew or ended,
   * among others by the owner's retry or rebuild (queued anew at once) and by a newer revision of its source (ended
-  * superseded). A hold is the store's state: every archive opened on the store honours it. */
+  * superseded). A hold is the store's state: every archive opened on the store honours it.
+  *
+  * '''Publications.''' `publishProblems` publishes the passages of a claim's revision as a ''generation'', the indexed
+  * content that a view of the source selects (`ContentView`). It writes the generation ''staged'', in parts, and makes
+  * it the source's published generation by one ''switch''.
+  *  - ''Invisible before the switch.'' No reader reads anything of a staged generation: not through the source's
+  *    current view or a view of an earlier generation, not through search, and a view that names the staged generation
+  *    is not found.
+  *  - ''The switch is all or nothing.'' One atomic unit makes the staged generation the source's published one, whole
+  *    and for every reader at once, and its job Complete; where a confirmed owner rebuild asked for the source's earlier
+  *    generations to be retired and no publication has done so yet, the same unit retires every other generation of the
+  *    source (a view of one answers `indexed-view-retired` from then on). The claim must be current when the unit ends: a
+  *    lease that ends inside it leaves nothing of it. No revision switch, purge, rebuild or other switch of the source
+  *    takes effect inside it.
+  *  - ''Monotonic.'' A switch replaces the source's published generation by one of the same or of a newer revision,
+  *    never by one of an older revision: a publication that meets a published generation of a newer revision than its
+  *    claim's publishes nothing, and its job ends superseded.
+  *  - ''Resumable.'' A staged generation belongs to its job's run. It is written in two phases of steps (the passages
+  *    with their spans, then the pieces; the steps are `ProblemRows`'), each in parts: a part is written whole, together
+  *    with the step at which a repeat starts, or not at all, and each written part is progress of its attempt. A part that
+  *    the store fails, or cuts at the time limit it enforces on a publication's operation, leaves nothing of itself; the
+  *    parts before it stay. A repeat is a publication by a claim of the same job and run (a later attempt, of any
+  *    process), over the same parent and under the same metadata horizon: it asks `rows` for the first step whose rows
+  *    are not all written and writes from there, that step's rows again (so a step's rows must be the same each time; a
+  *    store keeps a row as first written, and a passage's final values when it closes). A last phase, which keeps no
+  *    steps, makes the staged pieces searchable (still invisible) and is written anew by every repeat, the part named by
+  *    the attempt's resume hint first ([[ClaimAttempt]]). Then the switch, once: after it the job is Complete and no claim
+  *    of it is current. A publication of another run of the job (a Complete job's retry, a rebuild), over another parent
+  *    or under another horizon continues nothing: what the job had staged before is abandoned at its start. Embedding
+  *    parts of the run that are discarded (`discardCheckpoints`) make its staged pieces be written again from the first
+  *    step. Two attempts of one job never write staged parts at once: a publication that finds an earlier
+  *    attempt of its job still writing fails with a [[StorageFailure]] of class LeftoverStaging and has written nothing.
+  *  - ''A claim that is no longer current publishes nothing.'' The start and the switch need a current claim that its
+  *    owner's indexing admits (indexing on, in the claim's indexing epoch). A part between them is begun only while
+  *    the owner's indexing admits the claim, the claim's job is Running under the claim's fence and run with its lease
+  *    not ended, and the run owns the staged generation, which it then owns until the part ends. Nothing fences the
+  *    part's own write: a part in flight when the lease ends or the job is claimed again may still complete. It writes
+  *    rows of its run, which a later claim of that run would write alike, and a later attempt begins its own staging
+  *    only after it has ended (or fails LeftoverStaging, as above). So an attempt that lost its job stops at its next
+  *    part, and the switch decides again. A publication of a claim that the owner's indexing no longer admits stages
+  *    and switches nothing from then on, wherever it stands (at its start, at a part, at the switch): it answers false
+  *    and leaves the job as it is, and the record of the attempt then parks the job (`fail`). What a publication staged
+  *    stays staged and invisible for the job's run, a later claim of which continues it. A staged generation that no
+  *    run continues is removed and no reader notices: the job's own, of its other runs, at the start of the job's next
+  *    publication; one whose job ended, was retried as another run or is gone, by the store's maintenance; a source's,
+  *    with its purge.
+  *  - ''Incremental generations.'' `publicationParent` names the published generation that a claim's publication may
+  *    continue as the next ''version'' of its ''lineage''; a publication without a parent is a ''root'', version 0 of a
+  *    lineage of its own. An incremental publication stages the rows from its parent's ''cut'' on (the parent's last
+  *    window with the passage open there, and all that follows) and, before the cut, the pieces of that passage whose
+  *    summary or tags its windows change; every other row it holds is the parent's, shared and never written again. Of
+  *    its parent it reads, through `ProblemRows.Stored`, the summary and tags of pieces and the pieces it writes again,
+  *    which the parent must hold as its lineage's latest version (`stale-claim` otherwise). At the switch the parent must
+  *    still be the source's published generation: otherwise nothing is published and the staged generation is abandoned
+  *    (the job's next attempt asks for its parent again). A version reads as a root of the same revision, from the same
+  *    accepted work and under the same horizon, reads: the same passages, spans and pieces in the same order, up to the
+  *    ids of rows, which name the run that wrote each. The parent stays what it was: a view of it reads as before the
+  *    switch. No row that a version holds is removed while a view of that version can be read, so a parent is retired
+  *    only together with the versions that continue it (an explicit rebuild's publication retires them all at once).
+  *
+  * '''Retirement.''' After a switch some of what the store keeps has no reader left: what made a replaced generation,
+  * or the pieces an incremental version wrote again, searchable; and the content of generations that a rebuild's
+  * publication retired. `retire` removes it, as the store's maintenance does for what `retire` left. Neither changes
+  * the answer of any read. */
 trait SessionArchive extends IndexCheckpoints {
   def knownProfiles: Set[String]
   /** With each revision it stores, the archive stores the revision's lexical projection, which the archive index's
@@ -417,13 +490,30 @@ trait SessionArchive extends IndexCheckpoints {
   /** Final authorization after model request admission. This transaction ends before dispatch. */
   def authorizeModelDispatch(claim: Claim): Unit
   def progress(claim: Claim, completedWindows: Int, totalWindows: Int): Boolean
-  /** Stages the publication's rows and switches the source to it (ingest-limits spec §5.2.4); false when the claim is no
-    * longer current. */
+  /** Publishes the claim's revision from `rows` (''Publications'' above; ingest-limits spec §5.2.4): stages what its job's
+    * run has not staged yet, part by part, and switches. True when this call switched: the generation is the source's
+    * published one and the job is Complete. False when nothing became visible by this call: the claim is not, or is no
+    * longer, current; or its owner's indexing no longer admits it; or its job ended superseded under a published
+    * generation of a newer revision; or the publication's parent was no longer the published generation at the switch.
+    * False as well when an earlier call of the claim already switched (the claim is no longer current then): the answer
+    * does not tell these apart. `invalid` when the claim's profile publishes no passages or a piece's vector is not of
+    * the configured dimensions. A failure of the store inside a part is a [[StorageFailure]]; whatever its class, the
+    * parts written before it stay staged. */
   def publishProblems(claim: Claim, rows: ProblemRows): Boolean
-  /** The published generation the claim's publication may continue incrementally (ingest-limits spec §5.6.2, eligibility),
-    * None for a full publication (a root). */
+  /** The published generation that the claim's publication may continue as the next version of its lineage (ingest-limits
+    * spec §5.6.2, eligibility), None for a full publication (a root). Some only when all of this holds: incremental
+    * publication is configured (`indexing.incrementalPublication`); the source's published generation is a version of a
+    * lineage that recorded a cut under the configured metadata horizon, was published for the claim's profile and is not
+    * retired; the claim's revision is that generation's revision or continues it by appends alone (each revision between
+    * them kept its predecessor's messages and raw and added to them, as its ingest decided), holding at least its
+    * messages; the claim's run is not a confirmed owner rebuild's (which replaces the accepted work), and no explicit
+    * rebuild's retirement of the source's earlier generations is still open at this publication. The cut it returns is
+    * continued by the claim's run. A caller passes the answer on with its rows (`ProblemRows.parent`); the switch checks
+    * again that the parent is still published. */
   def publicationParent(claim: Claim): Option[PublicationParent]
-  /** Deletes the search rows of the generations the claim's publication replaced (bounded statements). */
+  /** Removes what the switches of the claim's source left without a reader (''Retirement'' above; ingest-limits spec
+    * §5.2.4), in bounded steps. It may fail or be interrupted at any step and be repeated; the store's maintenance
+    * completes what it leaves. A store that keeps nothing of the kind does nothing. */
   def retire(claim: Claim): Unit
   /** Records a failure of the claim's attempt that is charged to it (FailureRecord.failure), with its code and, if given,
     * its stage: the job Failed when the attempt was its last (Jobs.attemptLimit) or the code is terminal; ended superseded

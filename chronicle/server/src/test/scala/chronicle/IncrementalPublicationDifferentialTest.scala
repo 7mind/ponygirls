@@ -15,7 +15,11 @@ import GenerationRows.Kind
   * metadata changes (under the default horizon all of them, under a finite one those of the windows it reaches), and
   * reads exactly as a full publication (a root) of the same content does; a window whose metadata returns to its member
   * rows' keeps them; a stopped incremental publication is invisible and resumed; a root's switch is O(1);
-  * `indexing.metadataHorizonWindows` changes exactly the pieces beyond the horizon. */
+  * `indexing.metadataHorizonWindows` changes exactly the pieces beyond the horizon.
+  *
+  * PostgreSQL only: it compares two code paths of the PostgreSQL archive (incremental and full) row by row, with the
+  * rows each wrote, their search rows and search answers, and the statements a switch issues. That an incremental
+  * generation reads as a full one through the ports is PublicationContract's, on both stores. */
 final class IncrementalPublicationDifferentialTest extends munit.FunSuite {
   override val munitTimeout=5.minutes
   /** A finite horizon an operator may choose: sessions of a few windows reach beyond it. */

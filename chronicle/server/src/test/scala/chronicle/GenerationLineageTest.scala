@@ -9,7 +9,12 @@ import GenerationRows.Kind
 
 /** Generation lineage, migration 028 (ingest-limits spec §5.6.2–§5.6.4, unit L5e-1): readers over rows shared by the
   * versions of a lineage (built here by hand as an incremental publication writes them; this release publishes roots),
-  * the per-tuple membership probe's plan, the ranking tie-break, the roots' lineage rows and down-028. */
+  * the per-tuple membership probe's plan, the ranking tie-break, the roots' lineage rows and down-028.
+  *
+  * PostgreSQL only. What a reader sees of a lineage is PublicationContract's, on both stores, by the worker's own
+  * incremental publications (a version reads as the whole content; a staged version is no view; earlier versions read
+  * on). The cases here work on lineage rows written by SQL and read rows, search results (the search slice's), the plans
+  * of the search statements, and the down-script through psql. */
 final class GenerationLineageTest extends munit.FunSuite {
   override val munitTimeout=3.minutes
   private final case class Fixture(config: Config,db: Database,archive: PostgresArchive,search: PostgresSearch,index: PostgresArchiveIndex)
