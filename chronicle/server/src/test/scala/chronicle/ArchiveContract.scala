@@ -50,10 +50,8 @@ final class DummyArchive(config: Config,catalog: IndexProfileCatalog,clock: java
     * `error`: the code of its last recorded failure; `consecutive`: its failures in a row without progress. */
   private final case class Job(var claim: Claim,var state: JobState,var attempts: Int,var until: Option[Instant],var completed: Int,var total: Option[Int],var error: Option[String],var consecutive: Int)
   private def now: Instant = clock.instant()
-  /** A valid lease (Jobs.leased): Running before the lease's end. A lease has ended once the clock is at its end. */
-  private def leased(j: Job): Boolean = j.state==JobState.Running && j.until.exists(_.isAfter(now))
-  /** A hold (Jobs.claimable): Queued before the hold's end. */
-  private def held(j: Job): Boolean = j.state==JobState.Queued && j.until.exists(_.isAfter(now))
+  /** A valid lease (ClaimRule.leased): Running before the lease's end. */
+  private def leased(j: Job): Boolean = ClaimRule.leased(j.state,j.until,now)
   /** The attempt this archive handed out with a claim that is current. */
   private def attemptOf(c: Claim): MemoryAttempt = c.attempt match {
     case own: MemoryAttempt => own
@@ -70,6 +68,51 @@ final class DummyArchive(config: Config,catalog: IndexProfileCatalog,clock: java
   private val receipts = mutable.Map.empty[(String,String,UUID),(String,IngestReceipt)]
   private val targets=mutable.Map.empty[String,OwnerTarget]
   private val jobs=mutable.LinkedHashMap.empty[UUID,Job]
+  /** Since when each job waits and its class (JobClaims), and the owners' indexing choices with their epochs (none: the
+    * configured default at epoch 0). A job's own indexing epoch is its claim's. */
+  private val waiting=mutable.Map.empty[UUID,(Option[Instant],Option[Boolean])]
+  private val indexing=mutable.Map.empty[String,(Boolean,Long)]
+  private def eligibility(owner: String): (Boolean,Long) = indexing.getOrElse(owner,(config.indexingPolicy.defaultEnabled,0L))
+  /** Whether the owner's indexing admits the claim: on, in the claim's indexing epoch. */
+  private def admitted(c: Claim): Boolean = eligibility(c.owner)==(true,c.indexingEpoch)
+  /** The instant at which an operation judges the ends of leases and holds: after the clock's reading, as every statement
+    * of PostgreSQL reads a clock that has run on since the ends it judges were written (so a lease of no seconds has
+    * ended for the next claim, while the clock stands). */
+  private def reading: Instant = now.plusNanos(1)
+  /** The queue as it stands (ContractStore.queue), and as the claim's rule reads it. */
+  def queueSnapshot: QueueSnapshot = synchronized {
+    val heads=sources.values.map(h => h.id -> h).toMap
+    val rows=jobs.values.toList.map { j =>
+      val h=heads(j.claim.sessionId); val (since,bulk)=waiting(j.claim.jobId)
+      QueueSnapshot.Row(ClaimRule.Job(j.claim.jobId,h.id,j.claim.revision,j.claim.profile,j.state,j.attempts,j.until,j.claim.indexingEpoch,j.total,since,bulk),h.owner,h.revision,removed(h.id))
+    }
+    QueueSnapshot(reading,rows,config.users.map { u => val (allowed,epoch)=eligibility(u.id); val selected=target(u.id); u.id -> QueueSnapshot.Owner(u.id,enabled(u.id),selected.profile,selected.epoch,allowed,epoch) }.toMap)
+  }
+  /** What the claim's rule changes of the queue (MemoryClaims). */
+  private val queue=new MemoryQueue {
+    def snapshot: QueueSnapshot = queueSnapshot
+    def supersede(job: UUID): Unit = DummyArchive.this.supersede(jobs(job))
+    def exhaust(job: UUID): Unit = { val j=jobs(job); j.state=JobState.Failed; j.error=Some("lease-exhausted"); j.until=None; j.claim=j.claim.copy(fence=j.claim.fence+1); failedStages.remove(job); () }
+    // The job's last failure and its count stay.
+    def take(job: UUID,pair: ClaimRule.Pair,charge: Int,leaseSeconds: Int,facts: Option[ClaimFacts]): Claim = {
+      val j=jobs(job)
+      j.state=JobState.Running; j.attempts+=charge; j.claim=j.claim.copy(fence=j.claim.fence+1,targetEpoch=pair.targetEpoch,attempt=new MemoryAttempt,indexingEpoch=pair.indexingEpoch,facts=facts)
+      j.until=Some(now.plusSeconds(leaseSeconds)); j.completed=0; j.total=None; j.claim
+    }
+  }
+  def queueRow(jobId: UUID): QueueRow = synchronized {
+    val j=jobs(jobId); val (since,bulk)=waiting(jobId)
+    QueueRow(j.state,j.attempts,j.claim.fence,j.until,j.claim.indexingEpoch,since,bulk,j.total,j.completed,j.error,j.consecutive)
+  }
+  def plant(jobId: UUID,row: QueueRow): Unit = synchronized {
+    val j=jobs(jobId)
+    j.state=row.state; j.attempts=row.attempts; j.claim=j.claim.copy(fence=row.fence,indexingEpoch=row.indexingEpoch); j.until=row.until; j.total=row.total; j.completed=row.completed
+    j.error=row.error; j.consecutive=row.consecutive; waiting(jobId)=(row.waitingSince,row.bulk)
+  }
+  def setTargetEpoch(owner: String,epoch: Long): Unit = synchronized { targets(owner)=target(owner).copy(epoch=epoch) }
+  def setIndexing(owner: String,allowed: Boolean,epoch: Long): Unit = synchronized { indexing(owner)=(allowed,epoch) }
+  /** The account's preference (IndexingPreferences): the epoch advances exactly when the choice turns indexing on or off. */
+  def chooseIndexing(owner: String,on: Boolean): Unit = synchronized { val (allowed,epoch)=eligibility(owner); indexing(owner)=(on,if(on==allowed) epoch else epoch+1) }
   private val acceptedWork=mutable.Map.empty[(UUID,UUID,IndexingStage,Int,Int),(String,io.circe.Json)]
   private val annotationEpochs=mutable.Map.empty[UUID,Long]
   private final case class Attempt(inputHash: String,fence: Long,reason: Option[String],keptHash: Option[String]=None,chain: Option[UUID]=None,accepted: Option[Int]=None)
@@ -130,7 +173,7 @@ final class DummyArchive(config: Config,catalog: IndexProfileCatalog,clock: java
     val job=jobs(jobId)
     if(job.state==JobState.Complete) { job.claim=job.claim.copy(runId=UUID.randomUUID()); failedStages.remove(jobId); job.error=None }
     job.state=JobState.Queued; job.attempts=0; job.claim=job.claim.copy(fence=job.claim.fence+1); job.until=None; job.consecutive=0; job.completed=0; job.total=None
-    annotationEpochs(jobId)=annotationEpochs.getOrElse(jobId,0L)+1
+    annotationEpochs(jobId)=annotationEpochs.getOrElse(jobId,0L)+1; waiting(jobId)=(Some(now),Some(false))
     partials.filterInPlace((slot,_) => slot._1!=jobId)
   }
   private def authorized(claim: Claim,prefix: Boolean): Unit =
@@ -263,11 +306,11 @@ final class DummyArchive(config: Config,catalog: IndexProfileCatalog,clock: java
       }
     }
   })
-  /** The in-memory archive has no owner's indexing choice: no claim is parked. */
   def holdProvider(c: Claim,failure: ProviderFailure,deadline: scala.concurrent.duration.Deadline): ProviderOutcome = synchronized(faulted(StoreOperation.HoldProvider) {
     within(StoreOperation.HoldProvider,deadline)
     val code=failure.code.take(64)
-    if(!valid(c)) recorded(c) {
+    if(targeted(c) && !admitted(c)) { if(park(c)) ProviderOutcome.Parked else ProviderOutcome.Ended }
+    else if(!valid(c)) recorded(c) {
       case j if j.state==JobState.Queued && j.until.nonEmpty && j.error.contains(code) => ProviderOutcome.Held(j.consecutive,j.until.get)
       case j if j.state==JobState.Failed && j.error.contains(code) => ProviderOutcome.Failed(j.consecutive,None)
     }.getOrElse(ProviderOutcome.Ended) else {
@@ -328,12 +371,17 @@ final class DummyArchive(config: Config,catalog: IndexProfileCatalog,clock: java
         Check(h.revision==r.expectedRevision,"conflict","revision mismatch")
         h.request=SnapshotProjection(r); h.revision+=1
         revisions((h.id,h.revision))=h.request; revisionIdentities((h.id,h.revision))=UUID.randomUUID()
-        // Jobs.switched: the unfinished jobs of older revisions end superseded, but a Running one with a valid lease.
-        jobs.values.filter(j => j.claim.sessionId==h.id && j.claim.revision<h.revision && Set(JobState.Queued,JobState.Running)(j.state) && !leased(j)).foreach(supersede)
+        // Jobs.switched: the unfinished jobs of older revisions end superseded, but a Running one with a valid lease; the
+        // new job waits since, and in the class of, the predecessor that Jobs.successorOrder names, else from now as fresh work.
+        val (ended,kept)=jobs.values.filter(j => j.claim.sessionId==h.id && j.claim.revision<h.revision && Set(JobState.Queued,JobState.Running)(j.state)).toList.partition(!leased(_))
+        def predecessors(of: List[Job]): List[Jobs.Predecessor] = of.map(j => Jobs.Predecessor(j.claim.jobId,j.claim.revision,j.state==JobState.Queued,ClaimRule.invalidated(j.state,j.claim.indexingEpoch,eligibility(owner)._2)))
+        val inherited=Jobs.successorOrder(predecessors(ended),predecessors(kept)).map(waiting)
+        ended.foreach(supersede)
         // Like PostgresArchive.claim: indexing carries the envelope and a reader of the messages.
         val indexed=h.request.copy(messages=Nil,files=Nil); val messages=ClaimedMessages.decoded(h.request.messages)
         val claim=Claim(UUID.randomUUID(),h.id,h.revision,0L,selected.profile,indexed,owner,selected.epoch,UUID.randomUUID(),RevisionBinding.captured(revisionIdentities((h.id,h.revision)),h.id,h.revision,indexed,messages),messages)
         jobs(claim.jobId)=Job(claim,JobState.Queued,0,None,0,None,None,0)
+        waiting(claim.jobId)=inherited.map((since,bulk) => (since.orElse(Some(now)),bulk.orElse(Some(false)))).getOrElse((Some(now),Some(false)))
         val out=IngestReceipt(r.requestId,h.id,h.revision,claim.jobId); receipts((owner,k,r.requestId))=(digest,out); out
     }
   }
@@ -344,28 +392,31 @@ final class DummyArchive(config: Config,catalog: IndexProfileCatalog,clock: java
     SessionInfo(view,id,h.owner,h.revision,h.indexed,r.metadata,r.source,r.completion,r.redacted)
   }
   def headSnapshot(reader: String,id: UUID): IngestRequest = synchronized(head(reader,id).request)
-  def claim(profiles: Set[String],scope: ClaimScope,leaseSeconds: Int,large: LargeJobs): Option[Claim] = synchronized(faulted(StoreOperation.Claim,(taken: Option[Claim]) => Some(taken.nonEmpty))(claimed(profiles,scope,leaseSeconds,large)))
-  private def claimed(profiles: Set[String],scope: ClaimScope,leaseSeconds: Int,large: LargeJobs): Option[Claim] = {
-    Check(profiles.nonEmpty && leaseSeconds>=0,"invalid","invalid claim profiles or lease"); profiles.foreach(catalog.resolve)
-    def eligible(j: Job): Boolean = {
-      val c=j.claim; val selected=target(c.owner)
-      val scoped=scope match { case ClaimScope.AllOwners => true; case ClaimScope.Owner(owner) => c.owner==owner }
-      scoped && enabled(c.owner) && !removed(c.sessionId) && profiles(c.profile) && selected.profile==c.profile && sources.values.exists(h => h.id==c.sessionId && h.revision==c.revision) &&
-        (large==LargeJobs.Admitted || !j.total.exists(_>LargeJobs.windows))
-    }
-    def older(j: Job): Iterable[Job] = jobs.values.filter(o => o.claim.sessionId==j.claim.sessionId && o.claim.profile==j.claim.profile && o.claim.revision<j.claim.revision && o.state==JobState.Running)
-    jobs.values.filter(eligible).toList.flatMap(older).filterNot(leased).foreach(supersede)
-    jobs.values.filter(j => eligible(j) && j.state==JobState.Running && !leased(j) && j.attempts>=Jobs.attemptLimit).foreach { j => j.state=JobState.Failed; j.error=Some("lease-exhausted"); j.until=None; j.claim=j.claim.copy(fence=j.claim.fence+1); failedStages.remove(j.claim.jobId) }
-    // Jobs.claimable: Queued and not held, or Running with an ended lease. The job's last failure and its count stay.
-    jobs.values.find(j => eligible(j) && older(j).isEmpty && j.attempts<Jobs.attemptLimit && ((j.state==JobState.Queued && !held(j)) || (j.state==JobState.Running && !leased(j)))).map { j =>
-      j.state=JobState.Running; j.attempts+=1; j.claim=j.claim.copy(fence=j.claim.fence+1,targetEpoch=target(j.claim.owner).epoch,attempt=new MemoryAttempt)
-      j.until=Some(now.plusSeconds(leaseSeconds)); j.completed=0; j.total=None; j.claim
-    }
+  def claim(profiles: Set[String],scope: ClaimScope,leaseSeconds: Int,large: LargeJobs): Option[Claim] = synchronized {
+    claimable(profiles,leaseSeconds); MemoryClaims.claim(queue,profiles,scope,leaseSeconds,large)(taking)
   }
-  private def valid(c: Claim): Boolean = {
-    val selected=target(c.owner)
-    enabled(c.owner) && !removed(c.sessionId) && c.revisionBinding.matches(c) && revisionIdentities.get((c.sessionId,c.revision)).contains(c.revisionBinding.id) && selected==OwnerTarget(c.profile,c.targetEpoch) && sources.values.exists(h => h.id==c.sessionId && h.owner==c.owner && h.revision>=c.revision) &&
+  def claimInLane(profiles: Set[String],scope: ClaimScope,leaseSeconds: Int,lane: ClaimLane): ClaimOutcome = synchronized {
+    claimable(profiles,leaseSeconds); MemoryClaims.claimInLane(queue,profiles,scope,leaseSeconds,lane)(taking)
+  }
+  /** The checks of a claim of either order (PostgresArchive.claim). */
+  private def claimable(profiles: Set[String],leaseSeconds: Int): Unit = { Check(profiles.nonEmpty && leaseSeconds>=0,"invalid","invalid claim profiles or lease"); profiles.foreach(catalog.resolve) }
+  /** A claim's second unit, which a case can make the store fail: what the claim ends `lease-exhausted`, and its take. */
+  private def taking(unit: => Option[Claim]): Option[Claim] = faulted(StoreOperation.Claim,(taken: Option[Claim]) => Some(taken.nonEmpty))(unit)
+  /** The claim's owner is enabled and has the claim's target (PostgresArchive.ownerIndexing), whatever its indexing. */
+  private def targeted(c: Claim): Boolean = enabled(c.owner) && target(c.owner)==OwnerTarget(c.profile,c.targetEpoch)
+  private def valid(c: Claim): Boolean =
+    targeted(c) && admitted(c) && !removed(c.sessionId) && c.revisionBinding.matches(c) && revisionIdentities.get((c.sessionId,c.revision)).contains(c.revisionBinding.id) && sources.values.exists(h => h.id==c.sessionId && h.owner==c.owner && h.revision>=c.revision) &&
       jobs.get(c.jobId).exists(j => j.claim==c && leased(j))
+  /** Parks the job of a claim that its owner's indexing no longer admits (PostgresArchive.park): Queued at once under a
+    * new fence, or ended superseded under a newer head, the claim's attempt refunded, whatever its lease; true when the
+    * claim still held the job. */
+  private def park(c: Claim): Boolean = {
+    val holds=targeted(c) && !removed(c.sessionId) && sources.values.exists(h => h.id==c.sessionId && h.owner==c.owner && h.revision>=c.revision) && jobs.get(c.jobId).exists(j => j.claim==c && j.state==JobState.Running)
+    if(holds) {
+      val j=jobs(c.jobId); j.attempts-=1
+      if(headRevision(c)>c.revision) supersede(j) else { j.state=JobState.Queued; j.until=None; j.claim=j.claim.copy(fence=j.claim.fence+1); j.completed=0; j.total=None }
+    }
+    holds
   }
   def progress(c: Claim,completedWindows: Int,totalWindows: Int): Boolean = synchronized {
     Check(completedWindows>=0 && totalWindows>=completedWindows,"invalid","invalid indexing progress")
@@ -454,7 +505,7 @@ final class DummyArchive(config: Config,catalog: IndexProfileCatalog,clock: java
     }.toList
     PassageSpansResult(view,passageId,spans,passage.spanCount,offset)
   }
-  private def failed(c: Claim,code: String,stage: Option[IndexingStage]): Unit = if(valid(c)) {
+  private def failed(c: Claim,code: String,stage: Option[IndexingStage]): Unit = if(targeted(c) && !admitted(c)) { park(c); () } else if(valid(c)) {
     val j=jobs(c.jobId)
     FailureRecord.failure(c.revision,headRevision(c),j.attempts,code) match {
       case FailureRecord.Failure.Superseded => supersede(j)
@@ -492,6 +543,7 @@ final class DummyArchive(config: Config,catalog: IndexProfileCatalog,clock: java
           if(j.state==JobState.Running) invalidated+=1
           j.state=JobState.Failed; j.error=Some("explicit-rebuild-superseded"); j.claim=j.claim.copy(fence=j.claim.fence+1); j.until=None; failedStages.remove(j.claim.jobId)
         }
+        val applied=now
         val members=heads.map { h =>
           val current=jobs.values.find(j => j.claim.sessionId==h.id && j.claim.revision==h.revision && j.claim.profile==targetProfile) match {
             case Some(j) =>
@@ -501,6 +553,7 @@ final class DummyArchive(config: Config,catalog: IndexProfileCatalog,clock: java
               val claim=Claim(UUID.randomUUID(),h.id,h.revision,0,targetProfile,indexed,owner,epoch,UUID.randomUUID(),RevisionBinding.captured(revisionIdentities((h.id,h.revision)),h.id,h.revision,indexed,messages),messages)
               jobs(claim.jobId)=Job(claim,JobState.Queued,0,None,0,None,None,0); claim
           }
+          waiting(current.jobId)=(Some(applied),Some(true))
           Member(h.id,h.revision,current.jobId,current.runId)
         }
         val result=OwnerReindexOutcome(requestId,targetProfile,plan.heads,heads.size.toLong,0L,invalidated)

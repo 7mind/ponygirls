@@ -100,6 +100,47 @@ final class PostgresStore(val config: Config,val catalog: IndexProfileCatalog,va
     Jobs.retry(c,Sql.one(c,"SELECT s.owner FROM ch_jobs j JOIN ch_sources s ON s.id=j.session_id WHERE j.id=?",job)(_.getString(1)).get,job)
   }
   def retarget(owner: String,profile: String): Unit = db.transaction { c => Sql.exec(c,"UPDATE ch_owner_targets SET profile=?,epoch=epoch+1 WHERE owner=?",profile,owner); () }
+  private def instant(r: java.sql.ResultSet,column: Int): Option[Instant] = Option(r.getObject(column,classOf[java.time.OffsetDateTime])).map(_.toInstant)
+  private def flag(r: java.sql.ResultSet,column: Int): Option[Boolean] = Option(r.getObject(column,classOf[java.lang.Boolean])).map(_.booleanValue)
+  private def count(r: java.sql.ResultSet,column: Int): Option[Int] = Option(r.getObject(column,classOf[java.lang.Integer])).map(_.intValue)
+  private def queueRow(c: java.sql.Connection,job: UUID,lock: String): QueueRow =
+    Sql.one(c,s"SELECT state,attempts,fence,lease_until,indexing_epoch,waiting_since,bulk,total_windows,completed_windows,error,transient_failures FROM ch_jobs WHERE id=?$lock",job) { r =>
+      QueueRow(JobState.parse(r.getString(1)).get,r.getInt(2),r.getLong(3),instant(r,4),r.getLong(5),instant(r,6),flag(r,7),count(r,8),r.getInt(9),Option(r.getString(10)),r.getInt(11))
+    }.get
+  def queueRow(job: UUID): QueueRow = db.transaction(queueRow(_,job,""))
+  def plant(job: UUID)(change: QueueRow => QueueRow): Unit = db.transaction { c =>
+    val row=change(queueRow(c,job," FOR UPDATE"))
+    // A NULL has no parameter (Sql.Param): each optional column is a placeholder or the literal.
+    def optional[A](value: Option[A],placeholder: String)(param: A => Sql.Param): (String,List[Sql.Param]) = value.fold(("NULL",List.empty[Sql.Param]))(present => (placeholder,List(param(present))))
+    val columns=List[(String,(String,List[Sql.Param]))]("state" -> ("?",List(row.state.toString)),"attempts" -> ("?",List(row.attempts)),"fence" -> ("?",List(row.fence)),
+      "lease_until" -> optional(row.until,"?::timestamptz")(_.toString),"indexing_epoch" -> ("?",List(row.indexingEpoch)),"waiting_since" -> optional(row.waitingSince,"?::timestamptz")(_.toString),
+      "bulk" -> optional(row.bulk,"?")(identity),"total_windows" -> optional(row.total,"?")(identity),"completed_windows" -> ("?",List(row.completed)),"error" -> optional(row.error,"?")(identity),
+      "transient_failures" -> ("?",List(row.consecutive)))
+    Sql.exec(c,s"UPDATE ch_jobs SET ${columns.map((name,value) => s"$name=${value._1}").mkString(",")} WHERE id=?",(columns.flatMap(_._2._2):+(job: Sql.Param))*); ()
+  }
+  def queue: QueueSnapshot = db.transaction { c =>
+    val now=Sql.one(c,"SELECT clock_timestamp()")(instant(_,1).get).get
+    val rows=Sql.rows(c,"""SELECT j.id,s.id,j.revision,j.profile,j.state,j.attempts,j.lease_until,j.indexing_epoch,j.total_windows,j.waiting_since,j.bulk,s.owner,s.revision,s.tombstone
+      FROM ch_jobs j JOIN ch_sources s ON s.id=j.session_id""") { r =>
+      QueueSnapshot.Row(ClaimRule.Job(r.getObject(1,classOf[UUID]),r.getObject(2,classOf[UUID]),r.getInt(3),r.getString(4),JobState.parse(r.getString(5)).get,r.getInt(6),instant(r,7),r.getLong(8),count(r,9),instant(r,10),flag(r,11)),
+        r.getString(12),r.getInt(13),r.getBoolean(14))
+    }
+    val owners=Sql.rows(c,"SELECT u.id,u.enabled,t.profile,t.epoch FROM ch_users u JOIN ch_owner_targets t ON t.owner=u.id")(r => (r.getString(1),r.getBoolean(2),r.getString(3),r.getLong(4))).map { (id,enabled,profile,epoch) =>
+      val eligibility=ChronicleIndexing.read(c,db.indexingDefaultEnabled,id)
+      id -> QueueSnapshot.Owner(id,enabled,profile,epoch,eligibility.enabled,eligibility.epoch)
+    }.toMap
+    QueueSnapshot(now,rows,owners)
+  }
+  def targetEpoch(owner: String,epoch: Long): Unit = db.transaction { c => Sql.exec(c,"UPDATE ch_owner_targets SET epoch=? WHERE owner=?",epoch,owner); () }
+  def indexing(owner: String,allowed: Boolean,epoch: Long): Unit = db.transaction { c =>
+    Sql.exec(c,"INSERT INTO ponygirls_indexing_preferences(service,owner_key,user_choice,admin_override,epoch) VALUES('chronicle',?,?,NULL,?) ON CONFLICT(service,owner_key) DO UPDATE SET user_choice=excluded.user_choice,admin_override=NULL,epoch=excluded.epoch",
+      ponygirls.auth.IndexingPreferenceSql.ownerKey(owner),allowed,epoch); ()
+  }
+  /** The account's own write of the choice (IndexingPreferences.setChoice). */
+  def chooseIndexing(owner: String,on: Boolean): Unit = db.transaction { c =>
+    ponygirls.auth.IndexingPreferenceSql.store(c,ponygirls.auth.IndexingService.Chronicle,config.indexingPolicy).setChoice(owner,if(on) ponygirls.auth.IndexingChoice.Enable else ponygirls.auth.IndexingChoice.Disable); ()
+  }
+  def enable(user: String): Unit = db.transaction { c => Sql.exec(c,"UPDATE ch_users SET enabled=true WHERE id=?",user); () }
   /** The mutation the dashboard sends, in a browser session of the source's owner (the password of Fixtures.config's users). */
   def purge(id: UUID): Unit = {
     val owner=db.transaction(c => Sql.one(c,"SELECT owner FROM ch_sources WHERE id=?",id)(_.getString(1)).get)
