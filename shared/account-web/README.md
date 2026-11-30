@@ -18,27 +18,32 @@ its own. Both files and `account-client.js` are served next to each other
   `login` and `password` inputs keeps working without the mount; it gains the
   second-factor step, the awaiting-approval notice and the rate-limit wait, but
   never the optional code field below (no production host renders one).
-- **Optional code at sign-in.** After the first refused sign-in of the page view,
-  and only once `GET /policy` has answered (the condition of the links), the
-  module's own card shows an optional "Authenticator code" field under the
-  password. It stays until the page is left: through further attempts, the
-  "too many attempts" notice and "Use a different account". A code entered there
-  is sent as `totp` with login and password (a right password with a current
-  code opens an account whose password lock holds). The value is trimmed, as the
-  second step trims its code: empty after trimming sends no `totp`; not six
-  digits after trimming is refused in the field ("Enter the 6-digit code."),
-  nothing is sent, the password and the code stay as typed and the focus goes to
-  the code. After every request sent both fields are empty, and the credentials
-  kept for the second step never hold the code. The hint is the field's
-  accessible description (`aria-describedby`; the error joins it while shown);
-  the page's other hints are not descriptions. When the policy answers while a
-  sign-in is in flight, the field appears disabled until that request settles,
-  so the request carries what the form held when it was sent and no code stays
-  in the document during a successful sign-in. The alert of a refused attempt
-  is chosen from what the page sent: "Invalid username or password. Check both
-  and try again." without a code,
-  "Invalid username, password or authenticator code. Check them and try again."
-  with one.
+- **Optional code at sign-in.** After the first refused sign-in of the page
+  view, and only once `GET /policy` has answered (the condition of the links),
+  the module's own card shows an optional "Authenticator code" field under the
+  password. It stays until the page is left: through further attempts, the "too
+  many attempts" notice and "Use a different account". A code entered there is
+  sent as `totp` with login and password. While an account's password lock
+  holds, the right password with a current, unused code opens it, provided the
+  server can open the account's authenticator key and the sign-in code counter
+  is not itself locked; otherwise the answer is the ordinary refusal, as for a
+  wrong password (shared/service-auth README, "The lock's answer"). The value is
+  trimmed, as the second step trims its code: empty after trimming sends no
+  `totp`; not six digits after trimming is refused in the field ("Enter the
+  6-digit code."), nothing is sent, the password and the code stay as typed and
+  the focus goes to the code; the field's error element is an alert, so the text
+  is announced also when Enter is pressed inside the field. After every request
+  sent both fields are empty, and the credentials kept for the second step never
+  hold the code. The hint is the field's accessible description
+  (`aria-describedby`; the error joins it while shown); the page's other hints
+  are not descriptions. When the policy answers while a sign-in is in flight,
+  the field appears disabled until that request settles, so the request carries
+  what the form held when it was sent and no code stays in the document during a
+  successful sign-in. After a successful sign-in the card stays disabled until
+  the page has reloaded. The alert of a refused attempt is chosen from what the
+  page sent: "Invalid username or password. Check both and try again." without a
+  code, "Invalid username, password or authenticator code. Check them and try
+  again." with one.
 - **Pauses.** A `429` at sign-in, in either step, reads "Sign-in is paused. Try
   again <wait>."; at recovery "Recovery is paused. Try again <wait>.". A refused
   recovery adds "After repeated failed attempts, recovery pauses for 15 minutes
@@ -291,7 +296,13 @@ real dashboard and server, run by `haystack/web/tests-browser/accounts-e2e.mjs`
 (target suite, check `manure-native`) and `chronicle/scripts/account-e2e.mjs`
 (check `chronicle-account-e2e`). Its step g2 locks an account from another
 client address (a stranger's ten refused sign-ins, sent as the page sends them)
-and opens it at the person's own address with the password and a current code;
-it relies on each harness trusting `X-Forwarded-For` from its loopback peer and
-on a sign-in window of at least ten attempts a minute per client.
-`ACCOUNT_E2E_EVIDENCE_DIR=/absolute/dir` saves a screenshot of each step.
+and opens it at the person's own address with the password and a current code.
+The person's page and an unused code accepted for at least another minute are
+prepared before the stranger starts; from the answer to the tenth refusal to the
+answer of the successful sign-in nothing waits, and that span must be below the
+first lock's minute (`LockSchedule.Password`), so the account was still locked
+when it was opened. A run too slow for that fails; its failure text is the span
+in whole seconds. The step relies on each harness trusting `X-Forwarded-For`
+from its loopback peer and on a sign-in window of at least ten attempts a minute
+per client. `ACCOUNT_E2E_EVIDENCE_DIR=/absolute/dir` saves a screenshot of each
+step and the measured span (`g2-lock-span.json`).

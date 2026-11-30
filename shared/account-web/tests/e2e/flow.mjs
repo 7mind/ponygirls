@@ -15,7 +15,7 @@
 // token and link of the run redacted.
 import assert from 'node:assert/strict';
 import { createHmac, randomBytes } from 'node:crypto';
-import { mkdir } from 'node:fs/promises';
+import { mkdir, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 
 const STEP_SECONDS = 30;
@@ -35,6 +35,11 @@ const PASSWORD_BYTES = 18;
 const ADDRESS_PREFIX = '198.51.100.';
 // Refused sign-ins that lock an account's password (LockSchedule.Password's threshold in shared/service-auth).
 const PASSWORD_LOCK_FAILURES = 10;
+// The first password lock lasts a minute (LockSchedule.Password's base in shared/service-auth): step g2 opens the account
+// within that span after its tenth refused sign-in, so the lock still held.
+const PASSWORD_LOCK_SECONDS = 60;
+// The least validity left for the code secured in step g2 when it is submitted.
+const CODE_SUBMIT_MARGIN_SECONDS = 5;
 // What the page sends with every account request (account-client.js ACCOUNT_REQUEST_HEADERS).
 const ACCOUNT_REQUEST_HEADERS = { Accept: 'application/json', 'X-Account-Request': '1', 'X-Account-Scopes': 'all' };
 // 32 random bytes, base64url without padding (design §4.4).
@@ -102,6 +107,16 @@ export async function runAccountFlow({ baseUrl, service, admin, browserType, lau
     for (;;) {
       const step = usableStep(account);
       if (step !== null) { lastStep.set(account, step); return remember(totpCode(secret, step)); }
+      await waitForBoundary(purpose);
+    }
+  }
+  // An unused code that the server accepts for at least `seconds` more (a step's code verifies until the end of the next
+  // step), from the highest such step; waits for a step boundary when none qualifies. `acceptedUntil` is in ms.
+  async function securedCode(account, secret, seconds, purpose) {
+    for (;;) {
+      const now = nowSeconds(), step = Math.floor(now / STEP_SECONDS), floor = lastStep.has(account) ? lastStep.get(account) : -1;
+      const chosen = [step + 1, step, step - 1].find(candidate => candidate > floor && (candidate + 2) * STEP_SECONDS - now >= seconds);
+      if (chosen !== undefined) { lastStep.set(account, chosen); return { code: remember(totpCode(secret, chosen)), acceptedUntil: (chosen + 2) * STEP_SECONDS * 1000 }; }
       await waitForBoundary(purpose);
     }
   }
@@ -536,33 +551,44 @@ export async function runAccountFlow({ baseUrl, service, admin, browserType, lau
 
     // The lock belongs to the account, the attempt window to the client: a stranger at another address locks alice's
     // password; at her own address the password alone is refused like a wrong one, the card offers the code field, and
-    // the password with a current code signs her in. No wait: alice's address has spent nothing of its window.
+    // the password with a current code signs her in. Alice's page and her code are ready before the stranger starts (a
+    // wait for a step boundary happens there); from the tenth refusal to the successful answer nothing waits, and that
+    // span must stay below the first lock's duration, so the account was still locked when it was opened.
     await step('g2. a password lock set from another address is opened with the password and a current code', async () => {
+      const aliceKiosk = await device(alice);
+      await openSignedOut(aliceKiosk);
       const stranger = await device(person('stranger'));
       await openSignedOut(stranger);
-      const refusals = await stranger.evaluate(async ({ login, password, attempts, headers }) => {
+      const secured = await securedCode(ALICE, keys.alice, PASSWORD_LOCK_SECONDS, 'a code for opening the password lock');
+      const { answers, lastAnswerAt } = await stranger.evaluate(async ({ login, password, attempts, headers }) => {
         const answers = [];
+        let lastAnswerAt = null;
         for (let index = 0; index < attempts; index++) {
           const response = await fetch('/api/account/v1/login', { method: 'POST', credentials: 'same-origin', cache: 'no-store', redirect: 'error',
             headers: { ...headers, 'Content-Type': 'application/json' }, body: JSON.stringify({ login, password }) });
+          lastAnswerAt = Date.now();
           const body = await response.json().catch(() => null);
           answers.push([response.status, body !== null && typeof body.error === 'object' && body.error !== null ? body.error.code : null, response.headers.has('Retry-After')]);
         }
-        return answers;
+        return { answers, lastAnswerAt };
       }, { login: ALICE, password: newPassword(), attempts: PASSWORD_LOCK_FAILURES, headers: ACCOUNT_REQUEST_HEADERS });
-      assert.deepEqual(refusals, refusals.map(() => [401, 'unauthorized', false]), 'every refused sign-in of the stranger is the ordinary refusal');
+      assert.deepEqual(answers, answers.map(() => [401, 'unauthorized', false]), 'every refused sign-in of the stranger is the ordinary refusal');
 
-      const aliceKiosk = await device(alice);
-      await openSignedOut(aliceKiosk);
       await rejectedLogin(aliceKiosk, ALICE, passwords.aliceReset);
       const card = loginCard(aliceKiosk);
       assert.equal(await card.getByRole('alert').innerText(), 'Invalid username or password. Check both and try again.', 'the password alone is refused as a wrong one');
       const code = card.getByRole('textbox', { name: 'Authenticator code optional', exact: true });
       await code.waitFor();
-      await shot(aliceKiosk, 'locked-sign-in-offers-code');
       await card.getByLabel('Password', { exact: true }).fill(passwords.aliceReset);
-      await code.fill(await nextCode(ALICE, keys.alice, 'opening the password lock'));
+      if (secured.acceptedUntil - Date.now() < CODE_SUBMIT_MARGIN_SECONDS * 1000) throw new Error('the code secured before the lock is no longer accepted: the step ran too slowly to prove the lock');
+      await code.fill(secured.code);
+      const answered = aliceKiosk.waitForResponse(response => response.request().method() === 'POST' && new URL(response.url()).pathname === '/api/account/v1/login');
       await button(card, 'Sign in').click();
+      const opened = await answered;
+      const spanMs = Date.now() - lastAnswerAt;
+      assert.equal(opened.status(), 200, 'the password with the secured code signs in');
+      assert.ok(spanMs < PASSWORD_LOCK_SECONDS * 1000, `${Math.floor(spanMs / 1000)} s`);
+      if (evidenceDir !== null) { await mkdir(evidenceDir, { recursive: true }); await writeFile(path.join(evidenceDir, 'g2-lock-span.json'), JSON.stringify({ spanMs })); }
       await signedIn(aliceKiosk, ALICE);
     });
 
