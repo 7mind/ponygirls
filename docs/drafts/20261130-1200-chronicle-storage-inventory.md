@@ -222,11 +222,11 @@ leg and a PostgreSQL leg; its definitions run once on each. There are 14 such su
 | Claims in today's order, leases, progress, defer, fail | `SessionArchive` | `DummyArchive` | `ArchiveContract` (9), `ContextWorkerRecoveryContract` (16), `PassageWorkerContract` (8), `OwnerProfileContract` (5) | `PostgresBehaviorTest` (24), `OwnerLeaseBoundaryTest` (9), `OwnerDisabledTest` (4), `OwnerIndexingJobsTest` (7), `IndexProgressTest` (5), `PoolWiringTest` (4), `WorkerFailureServeTest` (1) |
 | Claims in the waiting order (`ClaimOrder`) | `SessionArchive.claimInLane`, whose default ignores the order (`Core.scala:353`) | none: `DummyArchive` inherits the default | none | `ClaimOrderTest` (7), `ClaimOrderLaneTest` (7), `ClaimOrderLargeTest` (5), `ClaimOrderConcurrencyTest` (10), `ClaimOrderAuthorityTest` (5), `ClaimOrderColumnsTest` (9, and again as `ClaimOrderColumnsWaitingTest`), `ClaimOrderDifferentialTest` (1), `ClaimOrderPlanTest` (1), `ClaimOrderReplayTest` (4), `ClaimOrderRerunTest` (6), `ClaimOrderMigrationTest` (5), `ClaimOrderStartLineTest` (2) |
 | Holds: `holdTransient`, `holdProvider` | `SessionArchive`; `holdProvider` has a throwing default (`Core.scala:384`) | none: `DummyArchive.holdTransient` throws (`test/ArchiveContract.scala:177`) | none | `TransientPublicationTest` (19), `ProviderHoldTest` (29), `ProviderBackoffTest` (2), `ProviderCoolDownTest` (6 of 11), `ProviderBackoffConfigTest` (2 of 4) |
-| Checkpoints, annotation ledger and partials | `IndexCheckpoints` (`IndexCheckpoints.scala:21`) | `DummyArchive`, without reuse across runs (`test/ArchiveContract.scala:161`) | `IndexCheckpointsContract` (6), `AnnotationAttemptsContract` (6), `ContextWorkerRecoveryContract` (16) | `AnnotationContinuationTest` (28, and again as `ClaimOrderAnnotationContinuationTest` + 1), `AnnotationContinuationPoolTest` (8), `WindowReuseTest` (6), `CheckpointSnapshotBudgetTest` (5) |
+| Checkpoints, annotation ledger and partials | `IndexCheckpoints` (`IndexCheckpoints.scala:21`) | `DummyArchive`, since slice F9 with reuse across runs by reference (`test/MemoryPublications.scala`) | `IndexCheckpointsContract` (6), `AnnotationAttemptsContract` (6), `ContextWorkerRecoveryContract` (16); since F9 `WindowReuseContract` (3) and three more cases of `AnnotationContinuationContract` (14) | `AnnotationContinuationTest` (20 of its own, and again as `ClaimOrderAnnotationContinuationTest` + 1), `AnnotationContinuationPoolTest` (8), `WindowReuseTest` (6 of its own), `CheckpointSnapshotBudgetTest` (5) |
 | Retry of one job, retry of failed jobs | none (`Jobs.retry`, `RetryFailedJobs` on a `Connection`) | `DummyArchive.retryJob` as a test seam only | none | `RetryFailedJobsTest` (18), `RetryFailedActionsTest` (11), `JobOperationsHttpTest` (10) |
 | Owner rebuild | `OwnerReindex` (`OwnerReindex.scala:8`), which production does not call (2.4) | `DummyArchive` | `OwnerProfileContract` (5), `RebuildRetirementContract` (1) | `ReindexCohortTest` (8), `OwnerReindexActionsTest` (13), `OwnerTargetConcurrencyTest` (4), `OwnerProfilePostgresTest` (8) |
 | Owner profile switch, index profiles | none | `DummyArchive.retainTarget` as a seam | none | `OwnerProfileSwitchHttpTest` (4), `IndexProfilesTest` (3 of 6) |
-| Publication (`publishProblems`, `publicationParent`, `retire`) | `SessionArchive` | `DummyArchive`: every publication a root, nothing to retire (`test/ArchiveContract.scala:284, 282`) | `PassagePersistenceContract` (11), `PassageWorkerContract` (8), `RebuildRetirementContract` (1) | `StagedGenerationTest` (10), `GenerationLineageTest` (5), `IncrementalPublicationDifferentialTest` (6 of 7), `StreamedPublicationDifferentialTest` (1), `TransientPublicationTest` (19), `PassagePostgresBoundaryTest` (5), `ArchivePublishedFormatTest` (3) |
+| Publication (`publishProblems`, `publicationParent`, `retire`) | `SessionArchive` | `DummyArchive`, since slice F9 through `MemoryPublications` (`test/MemoryPublications.scala`): staged in parts, resumable by the job's run, a root or the next version of the parent's lineage; `retire` has nothing to remove (no search entries in memory) | `PassagePersistenceContract` (11), `PassageWorkerContract` (8), `RebuildRetirementContract` (1); since F9 `PublicationContract` (14) | `StagedGenerationTest` (10), `GenerationLineageTest` (5), `IncrementalPublicationDifferentialTest` (6 of 7), `StreamedPublicationDifferentialTest` (1), `TransientPublicationTest` (16), `PassagePostgresBoundaryTest` (5), `ArchivePublishedFormatTest` (3); each says in its header what keeps it PostgreSQL-only |
 | Session reads outside a trait (`readSession`, `messages`, `pageChunks`, `raw`, `statuses`, `locateMessage`) | none (`session` alone is on `SessionArchive`) | `DummyArchive` has `session`, `raw`, `pageChunks` | parts of `ArchiveContract`, `PassagePersistenceContract` | `PostgresBehaviorTest`, `ArchiveContentBoundaryTest` (3), `EpochReadDifferentialTest` (3), `OversizeGuardTest` |
 | Passage reads | `PassageReader` (`PassageStorage.scala:8`) | `DummyArchive` | `PassagePersistenceContract` (11) | `PassagePostgresBoundaryTest` (5) |
 | Find in a session | `MessageSearchReader` (`SessionMessageSearch.scala:15`) | `DummyArchive` | `SessionMessageSearchContract` (14) | 5 own cases of `SessionMessageSearchPostgresTest` |
@@ -248,15 +248,16 @@ leg and a PostgreSQL leg; its definitions run once on each. There are 14 such su
 | Gap | Evidence |
 |---|---|
 | The waiting claim order | `DummyArchive` does not override `claimInLane` (`Core.scala:355`) |
-| Reuse of accepted work across runs | `test/ArchiveContract.scala:161` |
-| Incremental publication, retirement | `test/ArchiveContract.scala:284, 282` |
 | PostgreSQL's case folding: the double lower-cases with `Locale.ROOT` | `test/ArchiveContract.scala:23`; `DummyActivity` says so itself (`test/ActivityTest.scala:529`) |
 | Claim-order reads of Activity | `test/ActivityTest.scala:664` |
 | The byte accounting of reads is copied from PostgreSQL's `jsonb::text` by hand | `test/ArchiveContract.scala:28` |
 | The owner's indexing choice: no claim is ever parked, `holdProvider` never answers `Parked` (found in slice F3b) | `DummyArchive.holdProvider`; the cases stay in `ProviderHoldPostgresTest` and `OwnerIndexingJobsTest` |
-| A place to resume a publication: an attempt keeps only whether it committed progress, and a publication is written at once, so no failure stops it at a range (F3b) | `MemoryAttempt`, `DummyArchive.publishProblems`; `TransientPublicationTest` |
 | A deferred job without the large-job permit: only one above `LargeJobs.windows` is passed by, where PostgreSQL passes by every deferred job (`Jobs.sized`); no case reaches the difference (F3b) | `DummyArchive.claimed` |
 | A stored partial answer's own hashes and profile: `loadPartial` answers with the key's and the claim's (F3b) | `DummyArchive.loadPartial` |
+| Search entries of pieces and what removes them: the last phase of a publication writes nothing in memory (its parts can be refused and carry the resume hint), `retire` removes nothing, and there are no retirement queues; tag counts of a lineage (F9; for F8 and F4) | `MemoryPublications.writeSearchEntries`, `DummyArchive.retire` |
+| The sweep of staged generations that no run continues (their job ended, was retried as another run or is gone): they stay in memory, invisible; only the start of the job's next publication removes its own. A purge keeps a source's jobs, checkpoints, references and staged generations (F9; for F4) | `MemoryPublications.stage`, `DummyArchive.purge` |
+| An earlier attempt of a job still writing staged parts (`LeftoverStaging`): the in-memory archive runs one operation at a time; only a wrapper raises that failure (F9) | `TransientRecordContract` |
+| What an earlier release left: a generation without a lineage, a root whose tag counts are incomplete, a staged generation without a metadata horizon; a second configuration on one store (another horizon, incremental publication off beside on) (F9) | `StagedGenerationTest`, `IncrementalPublicationDifferentialTest` |
 
 All doubles live in test sources. `DummyArchive` is 400 lines that restate the archive's rules (eligibility, supersession,
 attempt limits, annotation ledger) next to the SQL that states them for PostgreSQL.
@@ -266,6 +267,18 @@ Slice F3b (2026-11-30) closed two gaps of this table. Transient and provider hol
 Store time: the in-memory archive judges leases and holds by a clock it is given at construction, and a contract moves
 store time through its store (`ContractStore.advance`, `now`). The line numbers of the other rows are still those of
 the inventory's commit.
+
+Slice F9 (2026-11-30) closed three more. Reuse across runs: `windowWork` takes another run's accepted work by a reference
+to the exact checkpoint, in PostgreSQL's order (the published lineage's first, then the newest revision's), and a
+rebuild's run takes none. Incremental publication: `publicationParent` answers by PostgreSQL's conditions (stated again
+in memory: an ingest's epoch, the profile, the cut and its horizon, retirement, rebuilds), and a version holds its own
+rows inside the ranges of `PublicationRules.ownRanges` and its parent's outside them. Resumption: a publication is staged
+in the parts of `PublicationRules.Batches` with the step a repeat starts at, a store fails a part
+(`StoreOperation.StagePassages`, `StagePieces`, `SearchEntries`), and a claim's attempt carries the resume hint
+(`MemoryAttempt.resumeRange`). What PostgreSQL decides between its statements is one function for both stores
+(`PublicationRules`); what its SQL decides is stated again in `MemoryPublications`, and `PublicationContract` and
+`WindowReuseContract` hold the two together. The rows it added to the table say what the in-memory archive still does not
+model of a publication.
 
 ### 3.3 Runner facts that bear on rule R4
 
@@ -706,7 +719,7 @@ guarantees. R3: PostgreSQL adapter, strict in-memory implementation, one contrac
 
 | Trait | R1 | R2 | R3 | What has to change |
 |---|---|---|---|---|
-| `SessionArchive` (`Core.scala:347`) | signature clean. Leaks around it: `Claim.attempt` carries the search-row range of a PostgreSQL statement (`Database.scala:238`); `Application` takes `PostgresArchive`; `ClaimOrder.claim` takes `PostgresArchive`; the `Worker` classifies failures by SQLSTATE (4.10) | partly: fencing, lease and supersession rules are documented on `PostgresArchive` and `Jobs`, not on the trait | adapter and `DummyArchive` exist; the double lacks what 3.2 lists | complete the in-memory archive (waiting order, holds, reuse, incremental parent, store clock); move the guarantees into the trait's Scaladoc; make the resume hint opaque; give failures a port-level class |
+| `SessionArchive` (`Core.scala:347`) | signature clean. Leaks around it: `Application` takes `PostgresArchive`; `ClaimOrder.claim` takes `PostgresArchive` (the resume hint is opaque since F3b, the failure classes are the port's since F3a) | claims, failure records and holds since F3b; publications since F9 (invisible before the switch, the switch all or nothing, monotonic, resumable, a claim that is no longer current, incremental generations, retirement; `publicationParent`'s conditions; what the resume hint carries); `ingest` and the remaining write operations not yet | adapter and `DummyArchive` exist; the double lacks what 3.2 lists | the waiting order in memory (F7); `ingest`'s guarantees on the trait; what 3.2 leaves of a publication for F4 and F8 |
 | `IndexCheckpoints` | clean | documented | yes (2 contracts, 12 definitions) | none beyond the shared in-memory archive |
 | `PassageReader` | clean | none | yes | Scaladoc |
 | `MessageSearchReader`, `ContextReader` | **no**: both take `ReadMaterialization`, whose methods take a `Connection` and a SQL selection (`ReadMaterialization.scala:7, 9`) | none | yes (26 definitions) | 6.2 item 1 |
