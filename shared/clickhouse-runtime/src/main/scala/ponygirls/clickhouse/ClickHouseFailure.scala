@@ -25,9 +25,11 @@ object ClickHouseFailure {
       * the unit exists. The retrieval adapter's `stale-claim`. */
     case LeaseEnded extends Kind("lease-ended")
     /** The server or the network failed while no commit of the unit was in doubt (an opening read, a snapshot read, a
-      * registration, a staged `INSERT`), or the server restarted before the unit's only commit attempt. Nothing of the
-      * unit exists; the same call can be made again. A staged `INSERT` that ends so has an unknown outcome: its stage is
-      * abandoned and must not be recorded (5.2 step 2). */
+      * registration, a staged `INSERT`), or the server restarted and the unit did not land before (its only attempt
+      * was refused `registered`, or its commit in doubt ended in the restart exit with the slot not its own: 5.2 steps
+      * 5 and 6). Nothing of the unit exists and none of its attempts can land any more; the same call can be made
+      * again. A staged `INSERT` that ends so has an unknown outcome: its stage is abandoned and must not be recorded
+      * (5.2 step 2). */
     case Unavailable extends Kind("store-unavailable")
     /** The log contradicts an invariant of the design (a broken chain of headers, a head that moved backwards, a slot
       * with two headers): never a state to continue from. Every later unit of this engine fails the same way; the

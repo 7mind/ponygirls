@@ -13,8 +13,7 @@ final class FaultSuite extends ServerSuite {
 
   private def proxied(db: TestDatabase, units: UnitLimits): Resource[IO, (ClickHouseEngine, FaultProxy)] = for {
     proxy <- Resource.fromAutoCloseable(IO(new FaultProxy(db.server.uri)))
-    wire <- Resource.fromAutoCloseable(IO(HttpWire(db.endpoint.copy(uri = proxy.uri), 5.seconds, ServerSuite.AnswerBytes)))
-    engine <- Engines.over(db, units, wire, Pace.system)
+    engine <- Engines.over(db, units, db.wire(proxy.uri), Pace.system)
   } yield (engine, proxy)
 
   private def now(db: TestDatabase): Long = db.rows("SELECT toUnixTimestamp64Milli(now64(3)) AS now").head.whole("now")

@@ -116,6 +116,18 @@ private[clickhouse] final class FaultLatch {
 /** The opening read of a unit: the head, the server's stamp, the local reading before it was sent and the snapshot's
   * deadline on the server's clock. */
 private[clickhouse] final case class Snapshot(head: Long, stamp: Long, openedAt: Long, deadline: Long)
+private[clickhouse] object Snapshot {
+  /** The opening read (5.2 step 1): one statement returns the head and the server's clock. */
+  def open(client: ClickHouseClient, limits: UnitLimits, pace: Pace): Snapshot = {
+    val openedAt = pace.nanos()
+    client.execute(Statements.headAndStamp) match {
+      case Answer.Done(rows) if rows.size == 1 =>
+        val stamp = rows.head.whole("stamp")
+        Snapshot(rows.head.whole("head"), stamp, openedAt, stamp + limits.duration.toMillis)
+      case other => throw Statements.unavailable(other)
+    }
+  }
+}
 
 private[clickhouse] object Statements {
   private val Point = List("max_threads" -> "1")
@@ -290,7 +302,7 @@ private[clickhouse] final class Delivery[A](answer: CompletableFuture[A]) {
 private[clickhouse] final class Reader(client: ClickHouseClient, limits: UnitLimits, pace: Pace, staging: Staging, fault: FaultLatch) {
   def run[A](work: ReadView => A): A = {
     fault.check()
-    val at = Writer.open(client, limits, pace)
+    val at = Snapshot.open(client, limits, pace)
     val reads = new Reads(client, at)
     val view = new UnitView(reads, at, staging, writing = false)
     val result = try work(view) finally view.close()
@@ -321,7 +333,7 @@ private[clickhouse] final class Writer(client: ClickHouseClient, statements: Sta
     try {
       fault.check()
       if (session.isEmpty) register()
-      val at = Writer.open(client, limits, pace)
+      val at = Snapshot.open(client, limits, pace)
       verifyChain(at.head)
       val reads = new Reads(client, at)
       val view = new UnitView(reads, at, staging, writing = true)
@@ -389,7 +401,7 @@ private[clickhouse] final class Writer(client: ClickHouseClient, statements: Sta
     /** The block was sent and the unit is not resolved: its caller is told `outcome-unknown` once the deadline has
       * passed. */
     private def unresolved(): Unit =
-      if (sent && pace.nanos() >= deadline) delivery.fail(ClickHouseFailure(ClickHouseFailure.Kind.OutcomeUnknown))
+      if (sent && pace.nanos() - deadline >= 0) delivery.fail(ClickHouseFailure(ClickHouseFailure.Kind.OutcomeUnknown))
     /** Before a statement is sent again. A closing engine stops here: what is left is what a writer that crashed after
       * its `INSERT` leaves (design 5.3). */
     private def again(): Unit = {
@@ -502,18 +514,6 @@ private[clickhouse] final class Writer(client: ClickHouseClient, statements: Sta
             case _ => again()
           }
       }
-    }
-  }
-}
-private[clickhouse] object Writer {
-  /** The opening read (5.2 step 1): one statement returns the head and the server's clock. */
-  def open(client: ClickHouseClient, limits: UnitLimits, pace: Pace): Snapshot = {
-    val openedAt = pace.nanos()
-    client.execute(Statements.headAndStamp) match {
-      case Answer.Done(rows) if rows.size == 1 =>
-        val stamp = rows.head.whole("stamp")
-        Snapshot(rows.head.whole("head"), stamp, openedAt, stamp + limits.duration.toMillis)
-      case other => throw Statements.unavailable(other)
     }
   }
 }

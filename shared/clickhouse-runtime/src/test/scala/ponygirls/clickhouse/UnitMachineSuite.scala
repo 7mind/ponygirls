@@ -331,8 +331,8 @@ final class UnitMachineSuite extends munit.FunSuite {
     assertEquals(UnitLimits.production, UnitLimits(60.seconds, 1048448, 268402943L, 250.millis, 10000))
     assertEquals(ControlTable.StaleSeconds.seconds, UnitLimits.production.duration)
     val config = EngineConfig.production(Endpoint(java.net.URI.create("http://127.0.0.1:8123"), "service", "default", None))
-    assertEquals((config.statements, config.writers.maxActive, config.writers.maxQueued, config.readers.maxActive, config.connectTimeout),
-      (StatementLimits(20, 25.seconds), 1, 64, 8, 5.seconds))
+    assertEquals((config.statements, config.writers, config.readers, config.connectTimeout, config.maxAnswerBytes), (StatementLimits(20, 25.seconds),
+      ponygirls.runtime.AdmissionConfig(1, 64, 30.seconds), ponygirls.runtime.AdmissionConfig(8, 64, 30.seconds), 5.seconds, 64L * 1024 * 1024))
     config.validate()
     intercept[IllegalArgumentException](config.copy(writers = config.writers.copy(maxActive = 2)).validate())
     intercept[IllegalArgumentException](config.copy(units = config.units.copy(rows = UnitLimits.MaxRows + 1)).validate())

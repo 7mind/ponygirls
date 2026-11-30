@@ -34,7 +34,7 @@ final class ClientServerSuite extends ServerSuite {
   }
 
   store.test("the server ends a statement at its execution bound") { db =>
-    val bounded = new ClickHouseClient(HttpWire(db.endpoint, 5.seconds, ServerSuite.AnswerBytes), db.name, StatementLimits(1, 20.seconds))
+    val bounded = new ClickHouseClient(db.wire(), db.name, StatementLimits(1, 20.seconds))
     val started = System.nanoTime()
     val answer = bounded.execute(Statement("SELECT sleepEachRow(1) FROM numbers(5) FORMAT JSONEachRow", Nil, List("max_block_size" -> "1"), Payload.Alone))
     val elapsed = (System.nanoTime() - started).nanos
