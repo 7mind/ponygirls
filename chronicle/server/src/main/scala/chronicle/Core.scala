@@ -317,9 +317,19 @@ final case class Identity(user: UserInfo, browser: Boolean, credentialHash: Stri
     requireScope(Scope.Read)
   }
 }
+/** What the store that made a claim keeps of the claimed attempt between the attempt's calls: where the attempt would
+  * resume work that a failure of the job's last attempt stopped, and what the attempt has committed since. The store hands
+  * it out with the claim and reads it back from the claim its caller passes to the attempt's other operations (PostgreSQL:
+  * PostgresAttempt). Opaque: a caller carries it with the claim, reads nothing of it and makes none. */
+abstract class ClaimAttempt
+object ClaimAttempt {
+  /** The attempt of a claim built without a store's claim (tests): nothing is kept with it. */
+  def unclaimed(): ClaimAttempt = new ClaimAttempt {}
+}
 /** `snapshot` is the claimed revision's envelope (no messages, no raw files); `messages` reads its messages by position
-  * (ingest-limits spec §5.2.1). `facts`: what the waiting claim order saw of the job under its lock (ClaimOrderContract);
-  * None under today's order. */
+  * (ingest-limits spec §5.2.1). `attempt`: the store's own record of the attempt ([[ClaimAttempt]]), carried as it was
+  * handed out. `facts`: what the waiting claim order saw of the job under its lock (ClaimOrderContract); None under today's
+  * order. */
 final case class Claim(jobId: UUID, sessionId: UUID, revision: Int, fence: Long, profile: String, snapshot: IngestRequest, owner: String, targetEpoch: Long, runId: UUID, revisionBinding: RevisionBinding, messages: ClaimedMessages, attempt: ClaimAttempt = ClaimAttempt.unclaimed(), indexingEpoch: Long = 0L, facts: Option[ClaimFacts] = None)
 final case class IndexedChunk(chunk: Chunk, vector: Seq[Double])
 enum ClaimScope {

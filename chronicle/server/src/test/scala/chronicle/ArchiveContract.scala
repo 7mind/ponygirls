@@ -4,6 +4,13 @@ import java.util.UUID
 import java.time.Instant
 import scala.collection.mutable
 
+/** What the in-memory archive keeps of a claimed attempt: whether it committed progress. */
+final class MemoryAttempt extends ClaimAttempt {
+  private val advanced=new java.util.concurrent.atomic.AtomicBoolean(false)
+  def advance(): Unit = advanced.set(true)
+  def progressed: Boolean = advanced.get
+  override def toString: String = "MemoryAttempt"
+}
 final class DummyArchive(config: Config,catalog: IndexProfileCatalog) extends SessionArchive with OwnerReindex with PassageReader with MessageSearchReader with ContextReader {
   def retireGeneration(id: UUID): Unit = synchronized { retired+=id; () }
   def readMessageContext(reader: String,id: UUID,view: ContentView,anchor: Span,beforeBytes: Int,afterBytes: Int,materialization: ReadMaterialization): MessageContextResult = synchronized {
@@ -39,6 +46,11 @@ final class DummyArchive(config: Config,catalog: IndexProfileCatalog) extends Se
   private final case class Head(id: UUID,owner: String,var request: IngestRequest,var revision: Int,var indexed: Option[Int])
   private final case class Job(var claim: Claim,var state: JobState,var attempts: Int,var lease: Instant,var completed: Int,var total: Option[Int]) {
     def leased: Boolean = state==JobState.Running && lease.isAfter(Instant.now())
+  }
+  /** The attempt this archive handed out with a claim that is current. */
+  private def attemptOf(c: Claim): MemoryAttempt = c.attempt match {
+    case own: MemoryAttempt => own
+    case _ => throw DomainError("internal","the claim's attempt was not handed out by this archive")
   }
   private def supersede(j: Job): Unit = { j.state=JobState.Failed; j.claim=j.claim.copy(fence=j.claim.fence+1); j.lease=Instant.EPOCH; failedStages.remove(j.claim.jobId); () }
   private def headRevision(c: Claim): Int = sources.values.find(_.id==c.sessionId).map(_.revision).getOrElse(0)
@@ -163,14 +175,14 @@ final class DummyArchive(config: Config,catalog: IndexProfileCatalog) extends Se
     val kept=Attempt(key.inputHash,claim.fence,Some(AnnotationAttempts.continuedReason),Some(partial.keptHash),Some(partial.chain))
     val rejected=record(claim,key,attempt,stored => Option.when(stored.reason.isEmpty || stored==kept)(kept))
     partials(slot)=(attempt,partial); activeChains(slot)=Some(partial.chain)
-    claim.attempt.advance()
+    attemptOf(claim).advance()
     rejected
   }
   def acceptAnnotation(claim: Claim,key: CheckpointKey,attempt: Int,continuations: Int,value: io.circe.Json): Unit = synchronized {
     authorized(claim,continuations>0)
     checkpoint(claim,key,value)
     record(claim,key,attempt,stored => Option.when(stored.reason.isEmpty && stored.accepted.forall(_==continuations))(stored.copy(accepted=Some(continuations))))
-    claim.attempt.advance()
+    attemptOf(claim).advance()
   }
   def checkpoint(claim: Claim,key: CheckpointKey): Option[io.circe.Json] = synchronized {
     Check(valid(claim),"stale-claim","indexing claim is no longer current")
@@ -270,7 +282,7 @@ final class DummyArchive(config: Config,catalog: IndexProfileCatalog) extends Se
     jobs.values.filter(eligible).toList.flatMap(older).filterNot(_.leased).foreach(supersede)
     jobs.values.filter(j => eligible(j) && j.state==JobState.Running && !j.lease.isAfter(Instant.now()) && j.attempts>=Jobs.attemptLimit).foreach { j => j.state=JobState.Failed; j.claim=j.claim.copy(fence=j.claim.fence+1); failedStages.remove(j.claim.jobId) }
     jobs.values.find(j => eligible(j) && older(j).isEmpty && j.attempts<Jobs.attemptLimit && (j.state==JobState.Queued || (j.state==JobState.Running && !j.lease.isAfter(Instant.now())))).map { j =>
-      j.state=JobState.Running; j.attempts+=1; j.claim=j.claim.copy(fence=j.claim.fence+1,targetEpoch=target(j.claim.owner).epoch)
+      j.state=JobState.Running; j.attempts+=1; j.claim=j.claim.copy(fence=j.claim.fence+1,targetEpoch=target(j.claim.owner).epoch,attempt=new MemoryAttempt)
       j.lease=Instant.now().plusSeconds(leaseSeconds); j.completed=0; j.total=None; j.claim
     }
   }
