@@ -4,17 +4,19 @@ import ponygirls.auth.IndexingPreferenceSql
 import java.util.UUID
 import scala.collection.mutable
 
-/** (a) (claim-order DESIGN §9): with `claimOrder` "source-id" (flag off) the claim is today's (fe4f69f7) claim. An independent
-  * model of that rule — owners in id order; within an owner the first source by id whose head job is claimable, has no
-  * older revision Running and, without the large-job permit, no head job above LargeJobs.windows or sized; a held job lock
-  * passes to the next owner; the first transaction's supersession of ended older runs and the lease-exhausted cleanup —
-  * is compared with the production claim over generated queues: identical claim sequences. Each clause decides some claim:
-  * the model with that clause alone replaced by its counterfactual takes another job there. */
+/** (a) (claim-order DESIGN §9): with `claimOrder` "source-id" (flag off) the claim is today's claim: fe4f69f7's, but for
+  * a held job lock since the owner's decisions Q257 and Q258 (30 Nov). An independent model of that rule — owners in id
+  * order; within an owner the first source by id whose head job is claimable, has no older revision Running and, without
+  * the large-job permit, no head job above LargeJobs.windows or sized; a held job lock passes to the owner's next such
+  * source, and ClaimOrder.maxProbes passed ones to the next owner (in fe4f69f7 the first held lock did); the first
+  * transaction's supersession of ended older runs and the lease-exhausted cleanup — is compared with the production claim
+  * over generated queues: identical claim sequences. Each clause decides some claim: the model with that clause alone
+  * replaced by its counterfactual takes another job there. */
 final class ClaimOrderDifferentialTest extends munit.FunSuite {
   import ClaimOrderFixtures.*
   /** The clauses of the rule; a clause decides a claim when the model without it (its counterfactual below) takes another job. */
   private enum Clause { case OwnerOrder,SourceOrder,Permit,OlderRunning,JobLock,NotClaimable }
-  /** fe4f69f7's claim over the stored rows (`locked`: jobs whose row lock another transaction holds), with the clauses
+  /** Today's claim over the stored rows (`locked`: jobs whose row lock another transaction holds), with the clauses
     * `without` replaced by their counterfactuals: owners and sources in descending id order, the permit always held, older
     * Running revisions and held job locks ignored, any Queued or Running head taken whether claimable or not. */
   private def legacy(s: Snapshot,large: Boolean,locked: Set[UUID],without: Set[Clause] = Set.empty): Option[UUID] = {
@@ -32,15 +34,14 @@ final class ClaimOrderDifferentialTest extends munit.FunSuite {
       val live=rows.filterNot(r => exhausted.contains(r.job))
       val sourceOrder=live.map(_.source).distinct.sortBy(_.toString)
       val sources=if(without(Clause.SourceOrder)) sourceOrder.reverse else sourceOrder
-      sources.find { source =>
+      sources.filter { source =>
         val head=live.filter(r => r.source==source && r.revision==r.head && r.profile==owner.profile)
         val older=live.exists(r => r.source==source && r.revision<r.head && r.profile==owner.profile && r.state=="Running")
         val permit=large || without(Clause.Permit) || !head.exists(r => r.total.exists(_>LargeJobs.windows) || sized(r))
         head.exists(eligibleHead(_,owner)) && (!older || without(Clause.OlderRunning)) && permit
-      }.flatMap { source =>
-        val job=live.find(r => r.source==source && r.revision==r.head && r.profile==owner.profile && eligibleHead(r,owner)).get.job
-        Option.when(!locked.contains(job) || without(Clause.JobLock))(job)
-      }
+      }.take(ClaimOrder.maxProbes).map { source =>
+        live.find(r => r.source==source && r.revision==r.head && r.profile==owner.profile && eligibleHead(r,owner)).get.job
+      }.find(job => !locked.contains(job) || without(Clause.JobLock))
     }.collectFirst { case Some(job) => job }
   }
   private def decisive(s: Snapshot,large: Boolean,locked: Set[UUID]): Set[Clause] = {
