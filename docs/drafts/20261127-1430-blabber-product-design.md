@@ -3,11 +3,12 @@
 Status (revision 5 with the changes after it and after Q246, 2026-11-30, about 12:45 UTC; section "Changes after
 Q246"): the document describes `main` at `8cc66b72`. Landed since the changes after revision 5, by the orchestrator's
 record: the Blabber browser suite's fix of a race in its tests (`983cb8d1`, test files and `blabber/web/README.md`
-only; Q250, Q251) and Q246 (`8cc66b72`): with imperative accounts on, an in-service account whose password lock holds
-answers a sign-in as an unknown name does, the right password with a current authenticator code opens it, recovery's
-lock is hidden the same way, and the dashboard's sign-in card offers an optional authenticator code after a refused
-sign-in (sections 4.6, 4.11, 9.4, 12; section 14, items 36 to 38). Nothing is pushed or deployed. The rest of this
-paragraph is the status after revision 5.
+only; Q250, Q251) and Q246 (`8cc66b72`): with imperative accounts on, a sign-in to an in-service account whose password
+lock holds is refused, ordinarily, with the unknown name's `401` instead of a `429`; the right password with an accepted
+authenticator code can end the lock and sign an active account in, under the conditions of section 4.6 (R51, which
+gives the whole rule); recovery's own lock is hidden in the same way; and the dashboard's sign-in card offers an
+optional authenticator code after a refused sign-in (sections 4.6, 4.11, 9.4, 12; section 14, items 36 to 38). Nothing
+is pushed or deployed. The rest of this paragraph is the status after revision 5.
 
 The status after revision 5 (2026-11-29, about 19:20 UTC; section "Changes after revision 5"): the
 product is on `main`. By the owner's decision Q240 `product/blabber` at `0382116a` was merged into `main` as the one
@@ -326,24 +327,29 @@ read on `main` at `8cc66b72`. Times and runs are the orchestrator's record (its 
 
 - **The browser suite's race (Q250, Q251).** `983cb8d1`, landed at 11:15:18 UTC, changes six files under
   `blabber/web/tests-browser/` and `blabber/web/README.md` and nothing else **[repo]** (`git diff --stat 983cb8d1~1
-  983cb8d1`): a scene removes its page's routes once, at its end, with Playwright's waiting removal, so no request
-  handler is removed while an invocation of it is still running (`blabber/web/README.md`, "Tests"). It was the cause of
+  983cb8d1`): a page's routes are removed once, where the scene ends, with Playwright's waiting removal, so that
+  normal teardown cuts off no handler invocation still running; when a case's body fails the scene closes without the
+  waiting removal, and a handler still in its fetch can then report a second error after the case's own; the few
+  removals that remain inside cases each follow the one request they served (`blabber/web/README.md`, "Tests"; section
+  14, item 38). The race it removes was the cause of
   the first two failed verifications of Q246's landing (section 11.8). `scripts/verify all` exit 0 on that tree
   **[run]** (the orchestrator's run). The order of the two landings is Q251's (below).
 - **Q246.** `8cc66b72`, landed at 12:36:32 UTC, is thirteen commits after `983cb8d1` **[repo]** (`git log
   983cb8d1..8cc66b72`): the server side in `shared/service-auth` and Manure, the shared account page
-  (`shared/account-web`), the services' documents and tests, and the record. For Blabber: an in-service account whose
-  password lock holds answers a sign-in exactly as an unknown name does (`401`, no `Retry-After`; before, `429` with the
-  wait); the right password together with a current authenticator code opens it; with a code both factors are judged,
-  and exactly one right factor counts on the code counter (Q249); recovery's lock is hidden the same way; the sign-in
-  card offers an optional authenticator code after a refused sign-in where the service has its own accounts, with the
+  (`shared/account-web`), the services' documents and tests, and the record. For Blabber: a sign-in to an in-service
+  account whose password lock holds is ordinarily refused with the unknown name's answer (`401`, no `Retry-After`;
+  before, `429` with the wait); the right password with an accepted authenticator code can end the lock and sign an
+  active account in; where both factors are judged, exactly one right counts on the code counter (Q249); a failed
+  write of the row answers a code-carrying sign-in `503` (the whole rule, with its conditions: section 4.6, R51);
+  recovery's own lock is hidden in the same way; the sign-in card offers an optional authenticator code after a refused sign-in where the service has its own accounts, with the
   sentences of Q247 and Q248. Blabber's own code is unchanged; its README's "Accounts" and one case of
   `AccountsContract` changed (`git diff --stat 983cb8d1 8cc66b72 -- blabber`). Manure's artifact-unlock limit is keyed by
   the artifact and the client; that does not concern Blabber. The authoritative text is the record
   `docs/drafts/20261127-1800-account-http-deduplication.md`, "Q246: the lock's answer, the second factor, Manure's
   unlock key", "The page (unit W)" and "Recorded, not fixed"; this document does not repeat it.
-- **Verification.** `scripts/verify all` exit 0 on `8cc66b72` at 12:25:04 UTC, after four failed attempts, the last
-  with the builds one at a time by the owner's decision Q253; `onDemand.manure-vm` exit 0; the integration driver's
+- **Verification.** Four attempts failed; the fifth, `scripts/verify all` on `8cc66b72`, passed (exit 0 at 12:25:04
+  UTC): it is the one run with the builds one at a time, started at a 1-minute load below 20, by the owner's decision
+  Q253; `onDemand.manure-vm` exit 0; the integration driver's
   `full` run on the same tree **[run]** (section 11.8, which lists the five attempts). Nothing is pushed or deployed;
   `main` is 76 commits ahead of `origin/main` (the orchestrator's record; the local ref `origin/main` still points to
   `4c36d43b`, `git rev-parse origin/main`, read at about 12:40 UTC; the remote itself was not read).
@@ -916,11 +922,11 @@ endpoint does not exist it answers `404` **[repo]** (`shared/service-auth/README
 
 | Endpoint | Exists | Session cookie | `X-Account-Actor` | Remarks |
 |---|---|---|---|---|
-| `POST /login` | always | not needed; a valid presented one is replaced | ignored | Password login; with M also the second factor. Section 4.4's rule on bearer secrets. The shared per-client sign-in window and the credential gate (R51, below). With M, an in-service account whose password lock holds answers as an unknown name, and the right password with a current authenticator code opens it (Q246, below). |
+| `POST /login` | always | not needed; a valid presented one is replaced | ignored | Password login; with M also the second factor. Section 4.4's rule on bearer secrets. The shared per-client sign-in window and the credential gate (R51, below). With M, a sign-in to an in-service account whose password lock holds is ordinarily refused as an unknown name's, and the right password with an accepted authenticator code can end the lock; the conditions are in the per-account lock below (Q246). |
 | `GET /policy` | M | not needed | ignored | What the server offers. `404` tells the account module to show login and tokens only. |
 | `POST /signup` | S | not needed | ignored | Creates a pending or active account. |
 | `POST /enrollments/inspect`, `POST /enrollments/redeem` | M | not needed | ignored | Invitation and reset codes. |
-| `POST /recover` | M | not needed | ignored | Username, second factor, new password. While the account's recovery lock holds, answered as an unknown name (Q246, below). |
+| `POST /recover` | M | not needed | ignored | Username, second factor, new password. While the account's own recovery lock holds, recovery's answer for an unknown name, nothing written (Q246, below). |
 | `GET` of the prefix | always | required | not needed; the answer carries the actor | The cookie is renewed. |
 | `POST /logout` | always | required | required | Ends this session and closes its sockets. |
 | `POST /tokens`, `POST /tokens/{id}/revoke` | always | required | required | Authority is checked again after the body was read. A configured token cannot be revoked (`403`). The one scope is `api`. |
@@ -959,23 +965,33 @@ inside the transaction that makes the change; a missing or malformed one is `400
   Every `503` of the plane carries `Retry-After`: the plane adds it where the service chooses so, which Blabber does
   (`retryAfterOn503 = true`), and Blabber's routes add the dispatcher's value to a `503` still without one
   (`blabber/server/.../auth/Accounts.scala`, `AccountPlanes`).
-- **The per-account lock (Q246, landed as `8cc66b72`).** With M, an in-service account (not a login from the
-  configuration, which has no per-account lock) whose password lock holds (from 10 failures on, 1 minute after the
-  last failure, doubling to 15 minutes) answers a sign-in exactly as an unknown name does: `401 unauthorized`, no
-  `Retry-After`; before Q246 it answered `429` with the lock's wait. A sign-in without a code is checked against the
-  dummy hash only. One with a code judges both factors with one derivation and one write of the account's row: the
-  right password with an accepted code signs in (a pending account gets `pending-approval`) and clears the password
-  counter; exactly one right factor counts one failure on the sign-in code counter (5 failures, then 15 minutes
-  doubling to 24 hours), as the owner kept it (Q249); both wrong count nothing; while the code counter is locked or the
-  secret cannot be opened neither factor is judged; every other outcome is the unknown name's `401` **[repo]**
-  (`shared/service-auth/src/main/scala/ponygirls/auth/ImperativeAccounts.scala`, `login`, `imperativeLogin`,
-  `lockedLogin`; `ImperativeModel.scala`, `LockSchedule`). A recovery whose lock holds answers as an unknown name too
-  (`recover`). When the row cannot be written, a sign-in with a code to a locked account answers `503`
-  (`blabber/README.md`, "Accounts"). A `429` of the account core remains for a locked code counter after the right
-  password outside a password lock (`codeProof`), and, like every `429`, it carries `Retry-After`
-  (`ImperativeAccountApi.scala`, `failure`). Blabber's case: `AccountsContract`, "with imperative accounts on, a sign-in
-  of an in-service account whose password lock holds answers as one of an unknown name" (status, body and every
-  header). The record has the rest ("Q246: the lock's answer, the second factor, Manure's unlock key").
+- **The per-account lock (Q246, landed as `8cc66b72`); the one place where this document gives the whole rule.** With
+  M, a sign-in of an in-service account (a login from the configuration has no per-account lock) whose password lock
+  holds (from 10 failures on: 1 minute after the last failure, doubling to 15 minutes) is decided as follows; before
+  Q246 every such sign-in answered `429` with the lock's wait **[repo]**
+  (`shared/service-auth/src/main/scala/ponygirls/auth/ImperativeAccounts.scala`, `imperativeLogin`, `lockedLogin`;
+  `ImperativeModel.scala`, `LockSchedule`; `ImperativeAccountApi.scala`, `Statuses`):
+  - no code in the request: one derivation against the dummy hash, nothing written, `401 unauthorized` without
+    `Retry-After`: the answer of an unknown name, the ordinary refusal during the lock;
+  - a code in the request while the sign-in code counter is locked or the authenticator's key cannot be opened: neither
+    factor is judged; one derivation against the dummy hash, the row written unchanged, `401`;
+  - a code in the request otherwise: both factors are judged (one derivation against the account's hash). Both right:
+    the password counter is cleared and the code's step stored, in one write; an active account is signed in, a
+    pending account gets `pending-approval` (`403`) and no session. Exactly one right: one failure on the code counter
+    (5 failures, then 15 minutes doubling to 24 hours; kept so by the owner, Q249), `401`. Both wrong: the row written
+    unchanged, `401`;
+  - if the row's write fails, every attempt that carried a code answers `503 unavailable` with `Retry-After` and leaves
+    nothing (the shared README, "The lock's answer"; `blabber/README.md`, "Accounts").
+
+  Each `401` above is the unknown name's answer, equal in status, headers and body (the shared README, "The lock's
+  answer"); Blabber's case pins that for a sign-in without a code: `AccountsContract`, "with imperative accounts on, a
+  sign-in of an in-service account whose password lock holds answers as one of an unknown name" (status, body and every
+  header, no `Retry-After`). Recovery has a lock of its own, on its own counter (5 wrong codes, then 15 minutes
+  doubling to 24 hours): while it holds, a recovery whose new password passes the policy gets recovery's answer for an
+  unknown name (the dummy code check, `401`), and no row is written; a password lock alone does not change recovery's
+  answer (`recover`). A `429` of the account core remains for a locked code counter after the right password outside a
+  password lock (`codeProof`), and, like every `429`, it carries `Retry-After` (`ImperativeAccountApi.scala`,
+  `failure`). The record has the rest ("Q246: the lock's answer, the second factor, Manure's unlock key").
 - **429 and 503 on `/api/v1`.** `rate-limited` carries the seconds until a post would be admitted; an outage's or an
   unserved search mode's 503 names the account protocol's wait, 5 s; search's R44 answer names 1 s (section 8.8).
 - **A bearer secret as a password.** A configured token (also a disabled account's) or a live issued token is
@@ -1201,7 +1217,7 @@ orchestrator's records):
 | Inherited behaviour | What Blabber does with it |
 |---|---|
 | The account plane's error body is the shared protocol's `{error:{code,message}}`, not `Failure` | Kept (R51); a client tells the two planes apart by path. |
-| With imperative accounts on, sign-up answers a taken name `username-unavailable` (409), which tells that the account exists (the shared README, "Enumeration posture"). Until Q246 a locked account also answered sign-in and recovery `429` until its lock lapsed where an unknown name answers `401`; since Q246 (`8cc66b72`) it answers both as an unknown name (`401`, no `Retry-After`) while its row can be written, and a locked sign-in with a code costs one derivation and one write of the row (section 4.6; the shared README, "The lock's answer") | Inherited and documented, not changed in Blabber (U8's review, finding F06; Q246 changed the shared module). What can still tell a locked account from an unknown name (a failing write of the row answers `503`; a sign-in with a code writes the row, an unknown name's writes nothing) is in the record's "Recorded, not fixed". Imperative accounts are off by default. |
+| With imperative accounts on, sign-up answers a taken name `username-unavailable` (409), which tells that the account exists (the shared README, "Enumeration posture"). Until Q246 a locked account also answered sign-in and recovery `429` until its lock lapsed where an unknown name answers `401`. Since Q246 (`8cc66b72`) the two locks are hidden separately: a sign-in during an account's password lock is ordinarily refused with the unknown name's answer (`401`, no `Retry-After`), with the exceptions and the costs that section 4.6 (R51) states; a recovery during the account's own recovery lock gets recovery's answer for an unknown name and writes nothing, and a password lock alone does not change recovery's answer (the shared README, "The lock's answer") | Inherited and documented, not changed in Blabber (U8's review, finding F06; Q246 changed the shared module). What can still tell a locked account from an unknown name at sign-in (a failing write of the row answers a code-carrying sign-in during a password lock `503`; such a sign-in writes the row, an unknown name's writes nothing) is in the record's "Recorded, not fixed". Imperative accounts are off by default. |
 | The module accepts only the scheme spelling `Bearer ` | Blabber respells the scheme at its edge (R49). |
 | The module refuses a token beside a cookie before it validates `Host` and `Origin` | Blabber judges such a request again without either credential, so a transport refusal is its answer (R50; finding F02). |
 | As built in U8, the plane added `Retry-After` only to its dispatcher's replies. Since fix 1 it writes it on its own `429` of the sign-in window and its gate's `503`, and on every other `503` where the service chooses so | Blabber's own guard, which wrote it on its 429, is gone; Blabber chooses `Retry-After` on every `503` and adds the dispatcher's value to a `503` of its account routes still without one (R51; section 4.6). |
@@ -2415,9 +2431,16 @@ that card: the dashboard mounts the module's `[data-account-auth]` (`blabber/web
 - Error: the module's messages (`loginErrorNode`): a refused attempt "Invalid username or password. Check both and try
   again.", or, when the attempt carried a code, "Invalid username, password or authenticator code. Check them and try
   again." (Q248); too many attempts "Sign-in is paused. Try again …" under "Too many attempts", which no longer speaks
-  of "this account" (it did at `983cb8d1`); pending approval. Recovery's refusal adds "After repeated failed attempts,
-  recovery pauses for 15 minutes or longer." (`renderRecovery`). The two durations repeat `LockSchedule.Password`'s cap
-  and `LockSchedule.Recovery`'s base, which a comment on each side ties together (`account.js`; `ImperativeModel.scala`).
+  of "this account" (it did at `983cb8d1`) and since Q246 follows a `429` of the per-client window or of a locked code
+  counter after the right password, never a password lock (section 4.6); pending approval.
+- Recovery (`renderRecovery`): the notice of a refused recovery (a wrong name or code, `401`) now ends with "After
+  repeated failed attempts, recovery pauses for 15 minutes or longer."; that sentence is on that notice only. A weak
+  password is an error of the password field. A `429` has its own notice, "Too many attempts", "Recovery is paused. Try
+  again …", which since Q246 comes from the per-client limit on recovery requests, not from an account's recovery lock:
+  during that lock recovery answers as for an unknown name (`401`), so the person sees the refused-recovery notice
+  (section 4.6; `shared/service-auth/.../ImperativeAccountApi.scala`, the route `Recover` under `admitted`). The two
+  durations repeat `LockSchedule.Password`'s cap and `LockSchedule.Recovery`'s base, which a comment on each side ties
+  together (`account.js`; `ImperativeModel.scala`).
 - Offline: the shared module's own wording for a failed request, which says that the credentials were not
   rejected (view 0f of the build brief). The dashboard adds no wording of its own there.
 
@@ -3882,8 +3905,9 @@ The completed runs since, each the orchestrator's (`STATE.md`; for 30 November i
 - on `main` at `983cb8d1` (the browser suite's race, Q250, Q251), 30 November: `scripts/verify all`, 5 checks built
   (`blabber`, `blabber-browser` 131 cases, `blabber-contract-native` 140, `blabber-hm-server`, `blabber-native` 8), 49
   reused;
-- on `main` at `8cc66b72` (Q246; the tree this document describes): `scripts/verify all` at 12:25:04 UTC, run with the
-  builds one at a time on a machine whose 1-minute load was below 20 at the start (Q253; section 11.9): 7 checks built
+- on `main` at `8cc66b72` (Q246; the tree this document describes): `scripts/verify all` at 12:25:04 UTC, the fifth
+  attempt and the one run with the builds one at a time on a machine whose 1-minute load was below 20 at its start
+  (Q253; section 11.9): 7 checks built
   (`chronicle`, `chronicle-account-e2e` 1 case, `chronicle-backend-full` 1510, `haystack-browser`, `manure-native`
   411, `service-unit-graph-vm`, `shared-jvm` 556), 47 reused; nine of the reused ones had been built and had passed on
   the same tree between 11:20 and 11:27 UTC (`blabber-browser` 131, `blabber-jvm` 668, `haystack-jvm` 771, Manure's
@@ -3900,9 +3924,13 @@ Q251). The third and fourth (11:27 and 11:37 UTC) failed in `vm-test-run-shared-
 the derivation of the check `service-unit-graph-vm` **[repo]** (`nix/tests/service-unit-graph-vm.nix`, its `name`): the
 emulated machine (this host has no hardware virtualization) did not reach `multi-user.target` within the check's 120
 seconds (`nix/tests/service-unit-graph-vm.py`, `wait_for_unit`), at 123.6 s and 121.6 s, and no case ran; the last
-passing build before, at 18:47 UTC on 29 November, had needed 113.4 s; in the third, `blabber-browser` passed with every
-check rebuilding at once. The fourth was the one rerun of Q220, so the fifth needed the owner's Q253; it ran from 11:57
-to 12:36 UTC with the builds one at a time and passed, the machine check needing 109.9 of its 120 seconds.
+passing build before, at 18:47 UTC on 29 November, had needed 113.4 s. The third rebuilt every check at once, and in it
+`blabber-browser` passed; the fourth reused the checks that had passed in the third and built the rest. The fourth was
+the one rerun of Q220, so a fifth needed the owner's Q253. The fifth, from 11:57 to 12:36 UTC, is the one run with the
+builds one at a time, started at a 1-minute load below 20; it passed, the machine check needing 109.9 of its 120
+seconds. `service-unit-graph-vm` is not in section 11.6's table of Blabber's members: it is one of the cross-service
+members of `verify-all` (`flake.nix`, the aggregate `crossService`), the NixOS unit graph, of which Blabber is no part
+(section 11.2, "Not changed, on purpose").
 
 The rule stays: an on-demand check runs when what it guards changes.
 The orchestrator found at 12:16 UTC that none of the three had run on the product branch before (a gap of its own)
@@ -3921,11 +3949,12 @@ matching check in its verification (`STATE.md`, 12:16 UTC).
   `manure-portable-root` on `83434bc5`. The rerun of `25b2e889`, whose failures came at a load of 3 to 36 and so were
   not attributable to load, was the owner's own decision Q230; both failures were then found to be test defects and
   corrected (Q231).
-- **Builds one at a time, once (Q253).** The verification of record of `8cc66b72` ran with the builds one at a time and
-  started at a 1-minute load below 20, by the owner's decision Q253: the emulated machine of `service-unit-graph-vm`
-  (no hardware virtualization on this host) had twice missed its 120 s boot bound while every check rebuilt at once,
-  and Q220's one rerun was spent; one at a time, it does not compete with the other checks (Q253's answer). Q253 allowed
-  that one run, not a standing rule (its scope in `owner-decisions.md`); section 11.8 has the five attempts.
+- **Builds one at a time, once (Q253).** The verification of record of `8cc66b72`, the fifth attempt, ran with the
+  builds one at a time and started at a 1-minute load below 20, by the owner's decision Q253: the emulated machine of
+  `service-unit-graph-vm` (no hardware virtualization on this host) had missed its 120 s boot bound in the third
+  attempt, which rebuilt every check at once, and in the fourth, Q220's one rerun, which reused the checks that had
+  passed in the third; one at a time, it does not compete with the other checks (Q253's answer). Q253 allowed that one
+  run, not a standing rule (its scope in `owner-decisions.md`); section 11.8 has the five attempts.
 - **No merge into `product/blabber` while a verification of record of it is queued or running** (the orchestrator's
   rule of 19:25 UTC on 2026-11-27).
 - **Landings on `main` go through `land-verified.sh`.** It takes the shared lock, rebases the branch onto the current
@@ -3959,7 +3988,7 @@ matching check in its verification (`STATE.md`, 12:16 UTC).
 | Prompt injection through search results (Q208) | A hit is framed like history that the agent asked for. An agent reaches the messages of every room its account may read, also of rooms where it has no session now. |
 | Self-reported identification is believed | It is marked as self-reported wherever it is shown, to people and to models. It is never an attribute of the index and never decides anything. The kind of a participant is assigned by the server. |
 | Text leaves the machine | The three ways of section 8.2, each on its own configuration. Through Blabber itself: only with an embedding endpoint; then the bodies of the messages that Q207's rule indexes, room and direct, under the sender's preference, which by default is on and cannot be changed by the person; and the text of semantic and hybrid queries. A recipient has no say. Changing a preference or removing the endpoint recalls nothing; while a sender's preference is off nothing more of theirs is sent, with the two exceptions of section 4.11 (R48). Through an agent's transcript: whatever an agent receives by `pull`, `read` or `search` is in its transcript; a direct message between two people is never pushed to an agent, but an agent of either party's account can read or find it when it asks. Where Chronicle archives that transcript with an embedding service, the text leaves through Chronicle under Chronicle's configuration and the archive owner's preference, not the Blabber sender's. |
-| Flooding | The post limits per participant; the shared per-client sign-in window and, since fix 1, the credential gate for every password check of a caller without a session (section 4.6); with imperative accounts on, the per-account password lock of an in-service account, which since Q246 answers as an unknown name and which the right password with a current authenticator code opens, exactly one right factor counting on the code counter (section 4.6; a locked sign-in with a code costs one derivation and one write of the row, bounded by the window and the gate); the shared attempt limits on signup; the socket limits; `maxConnections`. |
+| Flooding | The post limits per participant; the shared per-client sign-in window and, since fix 1, the credential gate for every password check of a caller without a session (section 4.6); with imperative accounts on, the per-account password lock of an in-service account, during which a sign-in is since Q246 ordinarily refused with the unknown name's answer and the right password with an accepted authenticator code can end the lock (the conditions, and when exactly one right factor counts on the code counter: section 4.6, R51; a locked sign-in with a code costs one derivation and one write of the row, bounded by the window and the gate); the shared attempt limits on signup; the socket limits; `maxConnections`. |
 | Message text attacks the page | Bodies are rendered through a safe subset of Markdown without HTML. The page's content security policy allows scripts and styles from itself only, with `frame-ancestors 'none'`, `nosniff`, `X-Frame-Options: DENY` and no referrer, on every file the server's web-root route serves and every refusal it answers while a web root is configured; the module's listener passes them unchanged, which `blabber-proxy` asserts (section 7.1). Answers the listener makes itself (421, the 404 without a web root, the fixed 503) carry none of them. |
 | A test or a tool destroys real data | The server suites accept only the owned fixture's database (section 11.6). No test or tool touches the running pilot instance or its state directory. Builders stop only the processes they started, by process id. |
 | A protected effect survives a refusal | The rows an operation writes are locked first, then the caller's standing is read on that transaction's connection; a caller revoked or demoted while it waited leaves nothing (U8's review, finding F01; section 4.7). An archive or removal by a demoted administrator is `forbidden` whether or not the room exists (F04). |
@@ -4394,7 +4423,8 @@ with its own reviews, landed as `8cc66b72` on 2026-11-30, after the browser suit
 
 **The shared account page (Q237)** does not land: Q239 dropped its safe version (section 13.2).
 
-**What blocks what now.** The product is on `main` (`4c36d43b`). What remains is the owner's: deploying it, in the
+**What blocks what now.** The product is on `main`: it landed as the merge `4c36d43b` (Q240), and this hand-over
+describes `main` at `8cc66b72`. What remains is the owner's: deploying it, in the
 order of U20's step 3 (stop `blabber-pilot`, then enable the product and switch), and retiring the pilot, whose
 files stay on disk until the owner says otherwise (Q205). No unit of this plan waits for an open question; Q246 has
 landed (`8cc66b72`; section 14, item 36). The findings recorded for the owner (section 14, items 27 to 35, 37 and 38)
@@ -4696,8 +4726,9 @@ After revision 5:
     - The window's table holds 16,384 clients; while it is full a new client is refused for up to a minute.
 36. **Q246 is decided and landed** (asked at 18:53 UTC on 2026-11-29, then open with the owner): what to build from the
     design note that Q245 asked for after fix 1. The owner chose B, F and D (Q246, verbatim in "Decisions of the
-    owner"): a locked account answers as an unknown name, the authenticator opens it, Manure's unlock is keyed by the
-    artifact and the client; landed as `8cc66b72` (sections 4.6, 9.4; section "Changes after Q246"). Not built, by the
+    owner"); built and landed as `8cc66b72`: the per-account lock's answer and the second factor during a password lock
+    (section 4.6, R51, which gives the rule with its conditions), the sign-in card (section 9.4), and Manure's unlock
+    limit keyed by the artifact and the client (section "Changes after Q246"). Not built, by the
     scope the orchestrator recorded with the answer: per-client failure counting, a counter for configured accounts,
     and the local caller that names its client (that one stays as item 35 records it).
 
@@ -4709,16 +4740,21 @@ After Q246:
       one reply.
     - The signed-out view is not scrubbed when a host disposes its mount (the sign-in card's inputs, the new code
       field among them).
-    - The command-line clients (Haystack's and Chronicle's) cannot send a code, so none of them can open a locked
-      account.
+    - Haystack's and Chronicle's command-line clients send no code with a password, so none of them can sign in during
+      a password lock. Blabber has no such client: its agent sessions authenticate with bearer tokens, not with a
+      password (`blabber/README.md`, "Credentials and kinds").
     - A holder of one valid code can move the code counter during a password lock (accepted by the owner, Q249).
     - No harness runs the shared end-to-end account flow for Blabber: `shared/account-web/tests/e2e/flow.mjs`, whose
-      step g2 opens a locked account with a code, is run for Haystack, Manure and Chronicle (`shared/account-web/README.md`).
+      step g2 signs in during a password lock with the password and a current code, is run for Haystack, Manure and
+      Chronicle (`shared/account-web/README.md`).
 38. **Two findings of the test environment** (the orchestrator's record of the five attempts, section 11.8):
-    - The browser suite's rule for removing request handlers: a page's routes are removed once, at the scene's end,
-      with the waiting removal, never while an invocation runs (`blabber/web/README.md`, "Tests", since `983cb8d1`).
-      Recorded there with it: three Retry cases (`rooms.browser.ts`, `timeline.browser.ts`) can pass without the Retry
-      having caused the successful read, and a case whose body fails closes its scene without the waiting removal.
+    - The browser suite's rule for removing request handlers (`blabber/web/README.md`, "Tests", since `983cb8d1`): a
+      page's routes are removed once, where the scene ends, with Playwright's waiting removal (no handler is dispatched
+      to any more, the invocations still running finish, then the interception ends), whereas `page.unroute` cuts off an
+      invocation still running; the removals that remain inside cases each follow the one request they served. Recorded
+      there as limits: when a case's body fails, the scene closes without the waiting removal, so a handler still in its
+      fetch can report a second error after the case's own; and three Retry cases (`rooms.browser.ts`,
+      `timeline.browser.ts`) can pass without the Retry having caused the successful read.
     - The emulated machine check (`service-unit-graph-vm`) counts the boot inside its 120 seconds; on this host, which
       has no hardware virtualization, that leaves about 6 to 10 seconds of margin (113.4 s and 109.9 s in the passing
       builds, 123.6 s and 121.6 s in the failed ones). Not changed.
