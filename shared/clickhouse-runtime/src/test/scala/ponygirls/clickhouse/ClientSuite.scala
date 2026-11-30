@@ -31,12 +31,17 @@ final class ClientSuite extends munit.FunSuite {
     assertEquals(new String(request.body, StandardCharsets.UTF_8), "{\"x\":1}\n")
   }
 
-  test("rows beside a SELECT travel as external data: one multipart part, its structure and its format in the query string") {
-    val request = sent(Statement("SELECT * FROM own", Nil, Nil, Payload.Table("own", "x UInt8", "{\"x\":1}\n".getBytes(StandardCharsets.UTF_8))))
-    assertEquals(request.query, List("query" -> "SELECT * FROM own", "own_structure" -> "x UInt8", "own_format" -> "JSONEachRow") ++ Common)
+  test("rows beside a SELECT travel as external data: one multipart part per table, its structure and its format in the query string") {
+    def lines(text: String): Array[Byte] = text.getBytes(StandardCharsets.UTF_8)
+    val request = sent(Statement("SELECT * FROM own, other", Nil, Nil,
+      Payload.Tables(List(ExternalTable("own", "x UInt8", lines("{\"x\":1}\n")), ExternalTable("other", "y String", lines("{\"y\":\"a\"}\n{\"y\":\"b\"}\n"))))))
+    assertEquals(request.query, List("query" -> "SELECT * FROM own, other", "own_structure" -> "x UInt8", "own_format" -> "JSONEachRow",
+      "other_structure" -> "y String", "other_format" -> "JSONEachRow") ++ Common)
     assertEquals(request.contentType, Some("multipart/form-data; boundary=ponygirls-clickhouse-external-data"))
     assertEquals(new String(request.body, StandardCharsets.UTF_8),
-      "--ponygirls-clickhouse-external-data\r\nContent-Disposition: form-data; name=\"own\"; filename=\"own\"\r\n\r\n{\"x\":1}\n\r\n--ponygirls-clickhouse-external-data--\r\n")
+      "--ponygirls-clickhouse-external-data\r\nContent-Disposition: form-data; name=\"own\"; filename=\"own\"\r\n\r\n{\"x\":1}\n\r\n" +
+        "--ponygirls-clickhouse-external-data\r\nContent-Disposition: form-data; name=\"other\"; filename=\"other\"\r\n\r\n{\"y\":\"a\"}\n{\"y\":\"b\"}\n\r\n" +
+        "--ponygirls-clickhouse-external-data--\r\n")
   }
 
   test("a deadline given for one statement replaces the client's") {

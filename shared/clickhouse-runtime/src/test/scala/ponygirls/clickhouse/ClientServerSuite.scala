@@ -56,7 +56,7 @@ final class ClientServerSuite extends ServerSuite {
   store.test("rows passed beside a statement are read as a table") { db =>
     val own = (1 to 3).map(n => Json.obj("x" -> Json.fromInt(n), "s" -> Json.fromString(Odd + n)).noSpaces + "\n").mkString.getBytes(StandardCharsets.UTF_8)
     val statement = Statement("SELECT sum(x) AS total, max(s) AS last FROM own WHERE x >= {least:UInt8} FORMAT JSONEachRow", List("least" -> Parameter.Whole(2)), Nil,
-      Payload.Table("own", "x UInt8, s String", own))
+      Payload.Tables(List(ExternalTable("own", "x UInt8, s String", own))))
     assertEquals(ServerSuite.done(db.direct.execute(statement)).map(row => (row.whole("total"), row.text("last"))), Vector((5L, Odd + 3)))
   }
 
