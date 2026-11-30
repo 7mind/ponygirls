@@ -2,7 +2,7 @@ package blabber.auth
 
 import blabber.domain.ConfigFault
 import blabber.http.Accounts
-import blabber.support.{Credentials, Fifo}
+import blabber.support.{Credentials, Fifo, TempPaths}
 import cats.effect.IO
 import cats.effect.unsafe.implicits.global
 import java.nio.file.{Files, Path}
@@ -12,7 +12,9 @@ import ponygirls.auth.boundary.{DeclaredTokenConfig, DeclaredUserConfig}
   * choices (its id rule, digests read once from regular files, the strict origin policy), each refusal naming the member
   * and never a value. */
 final class AuthSuite extends munit.FunSuite {
-  private val credentials = Credentials.create()
+  private val temp = new TempPaths
+  private val credentials = Credentials.create(temp)
+  override def afterAll(): Unit = temp.release()
   private def refused(member: String)(config: => AuthConfig): Unit = {
     val fault = intercept[ConfigFault](BlabberAuth.load(config))
     assert(fault.message.startsWith("invalid configuration: " + member), fault.message)

@@ -27,6 +27,8 @@ import scala.util.Using
   * sends, that no answer depends on a hidden message, and that a change is one row that waits for no room and no other
   * account. */
 final class PostgresIndexingPreferenceSuite extends ChatSuite {
+  private val temp = new TempPaths
+  override def afterEach(context: AfterEach): Unit = temp.release()
   /** A person may opt out and in again (the shared policy members `allowOptIn`, `allowOptOut`). */
   private val Policy = IndexingPolicy(defaultEnabled = true, allowOptIn = true, allowOptOut = true)
   private val index: PostgresRetrieval = SearchIndex.create(Projection, Some(ScriptedEmbedding.space), Policy)
@@ -157,7 +159,7 @@ final class PostgresIndexingPreferenceSuite extends ChatSuite {
 
   test("no request to the endpoint carries a paused account's text: one waiting in the client's queue at the change is not sent; an answer that arrives after the change is neither accepted nor published") {
     run(for {
-      transport <- ScriptedTransport.create
+      transport <- ScriptedTransport.create(temp)
       admitted = new AtomicInteger(0)
       second <- Deferred[IO, Unit]
       telemetry = new EmbeddingTelemetry {
@@ -191,7 +193,7 @@ final class PostgresIndexingPreferenceSuite extends ChatSuite {
         _ = assertEquals(transport.received.asScala.toVector.count(_.contains("kestrel from bob")), 1)
       } yield () }
       // An answer that arrives after the change: Bob's request is at the transport when he pauses.
-      transport2 <- ScriptedTransport.create
+      transport2 <- ScriptedTransport.create(temp)
       documents2 <- transport2.embeddingClient(1, 0, EmbeddingTelemetry.noop)
       queries2 <- transport2.embeddingClient(1, 0, EmbeddingTelemetry.noop)
       _ <- embedded(Some(EmbeddingClients(queries2, documents2))) { e => for {

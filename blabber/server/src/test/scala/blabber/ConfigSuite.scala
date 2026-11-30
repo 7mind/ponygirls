@@ -15,7 +15,9 @@ final class ConfigSuite extends munit.FunSuite {
   /** Tests run in `blabber/server`. */
   private val example = Path.of("..", "docs", "config.example.json")
   private lazy val exampleJson: Json = parse(Files.readString(example)).fold(throw _, identity)
-  private def write(json: Json): Path = Files.writeString(Files.createTempFile("blabber-config", ".json"), json.noSpaces)
+  private val temp = new blabber.support.TempPaths
+  override def afterEach(context: AfterEach): Unit = temp.release()
+  private def write(json: Json): Path = Files.writeString(temp.file("blabber-config", ".json"), json.noSpaces)
   private def change(path: List[String], value: Option[Json]): Json = {
     val parent = path.init.foldLeft(exampleJson.hcursor: io.circe.ACursor)(_.downField(_))
     value.fold(parent.downField(path.last).delete)(replacement => parent.withFocus(_.mapObject(_.add(path.last, replacement)))).top.getOrElse(fail("no such member: " + path))
@@ -145,7 +147,7 @@ final class ConfigSuite extends munit.FunSuite {
     assertEquals(at("authReloadMs")(Json.fromInt(99)), "invalid configuration: authReloadMs")
     assertEquals(at("authReloadMs")(Json.fromInt(60001)), "invalid configuration: authReloadMs")
     assertEquals(Config.load(write(change(List("authReloadMs"), Some(Json.fromInt(100))))).authReload, 100.millis)
-    assertEquals(intercept[ConfigFault](Config.load(Files.writeString(Files.createTempFile("blabber-config", ".json"), s"""{"listenHost": "$secret" """))).message,
+    assertEquals(intercept[ConfigFault](Config.load(Files.writeString(temp.file("blabber-config", ".json"), s"""{"listenHost": "$secret" """))).message,
       "configuration is not valid JSON")
     assertEquals(intercept[ConfigFault](Config.load(Path.of("/nonexistent/blabber.json"))).message, "unreadable configuration file")
   }
@@ -153,7 +155,7 @@ final class ConfigSuite extends munit.FunSuite {
   test("the configuration file is read only when it is a regular file after its links (the reload reads it again): a FIFO is refused without being opened, a directory too; a link to a file is followed") {
     import cats.effect.IO
     import cats.effect.unsafe.implicits.global
-    val directory = Files.createTempDirectory("blabber-config")
+    val directory = temp.directory("blabber-config")
     val fifo = blabber.support.Fifo.make(directory.resolve("config.fifo"))
     val outcome = blabber.support.Fifo.probe(fifo)(IO.blocking(Config.load(fifo)).attempt).unsafeRunSync()
     assertEquals(outcome.map(_.left.toOption.collect { case fault: ConfigFault => fault.message }), Right(Some("configuration file is not a regular file")))
@@ -221,7 +223,7 @@ final class ConfigSuite extends munit.FunSuite {
     assertEquals(Config.EmbeddingSizes.worstDocumentRequest(endpoint, chunk, 1), budget.toLong)
     assertEquals(refused(configured(budget - 1)), "invalid configuration: retrieval.embedding.maxRequestBytes")
     // The shared client sends that batch within the budget and refuses one byte more of it.
-    val credential = Files.createTempFile("blabber-credential", "")
+    val credential = temp.file("blabber-credential", "")
     val sent = new java.util.concurrent.ConcurrentLinkedQueue[String]
     val transport = org.http4s.client.Client.fromHttpApp(org.http4s.HttpApp[cats.effect.IO](request => request.as[String].map { body =>
       sent.add(body)
@@ -286,7 +288,7 @@ final class ConfigSuite extends munit.FunSuite {
   }
 
   test("check-config accepts the example with readable credential files and reports a failure as one sanitized line") {
-    val credentials = blabber.support.Credentials.create()
+    val credentials = blabber.support.Credentials.create(temp)
     val token = credentials.token()
     val password = credentials.file("operator.pbkdf2", ponygirls.auth.Password.hash("synthetic operator password".toCharArray) + "\n")
     val digest = credentials.file("ci.sha256", credentials.digestHex(token) + "\n")
@@ -316,11 +318,11 @@ final class ConfigSuite extends munit.FunSuite {
   }
 
   test("check-config reads the web root as serve does: a symbolic link inside it is refused, named relative to it") {
-    val credentials = blabber.support.Credentials.create()
+    val credentials = blabber.support.Credentials.create(temp)
     val password = credentials.file("operator.pbkdf2", ponygirls.auth.Password.hash("synthetic operator password".toCharArray) + "\n")
     val digest = credentials.file("ci.sha256", credentials.digestHex(credentials.token()) + "\n")
-    val outside = Files.writeString(Files.createTempFile("blabber-outside", ".txt"), "outside-content-canary")
-    val root = Files.createTempDirectory("blabber-web")
+    val outside = Files.writeString(temp.file("blabber-outside", ".txt"), "outside-content-canary")
+    val root = temp.directory("blabber-web")
     Files.writeString(root.resolve("index.html"), "<!doctype html>")
     val users = exampleJson.hcursor.downField("auth").downField("users")
     val configured = write(users.downArray.downField("passwordHashFile").set(Json.fromString(password)).up.up
