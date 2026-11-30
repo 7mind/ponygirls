@@ -9,6 +9,7 @@ chronicle.ClaimFactsTest
 chronicle.ClaimOrderDummyTest
 chronicle.ClaimOrderLaneDummyTest
 chronicle.ClaimOrderLargeDummyTest
+chronicle.ClaimOrderReplayDummyTest
 chronicle.ClaimOrderRerunDummyTest
 chronicle.ClaimRuleDummyTest
 chronicle.ClaimRuleTest
