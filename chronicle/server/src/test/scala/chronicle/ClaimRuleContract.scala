@@ -137,9 +137,10 @@ abstract class ClaimRuleContract(adapter: StoreAdapter) extends munit.FunSuite {
     val ofA=(0 until 4).map(i => job(s,"a",50+i,false)).toList; val ofB=(0 until 4).map(i => job(s,"b",10+i,false)).toList
     def bySource(jobs: List[UUID]): List[UUID] = jobs.sortBy(id => source(s,id).toString)
     assertEquals((1 to 6).toList.flatMap(_ => today(s,LargeJobs.Admitted)),bySource(ofA)++bySource(ofB).take(2))
+    // Of b's two jobs left, the one that waits longer first; before them c's, which waits longest; a's, the youngest, last.
     val older=bySource(ofB).drop(2).sortBy(ofB.indexOf)
-    val late=job(s,"a",5,false)
-    assertEquals(List(freshLane,freshLane,freshLane,freshLane).map(inLane(s,_).map(_.jobId)),List(Some(late),Some(older(0)),Some(older(1)),None))
+    val youngest=job(s,"a",60,false); val oldest=job(s,"c",1,false)
+    assertEquals(List.fill(5)(freshLane).map(inLane(s,_).map(_.jobId)),List(Some(oldest),Some(older(0)),Some(older(1)),Some(youngest),None))
   }}
   test("a held job and a leased one are claimed in neither order while the hold lasts and the lease is valid; the held one is taken once the store's clock has reached the hold's end, the leased one once it has passed the lease's end") { withStore { s =>
     import ClaimOrderFixtures.{job,Planted}
