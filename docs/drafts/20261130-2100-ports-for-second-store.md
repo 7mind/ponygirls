@@ -146,26 +146,31 @@ each way; an integer part of 39 digits is beyond year 10^30.
 
 ## 5. Evidence
 
-Inner-loop runners on commit `32eb2d0a` (the last commit that changes a source file), clean tree, one after another,
-2026-11-30 21:57 to 22:07 UTC. The same five runs gave the same results on `ca9782b9` and on `6e3e77f2`, earlier
-states of the slice. No verification of record ran (plan, Q255 and Q256): `scripts/verify` and the Nix checks are the
-integrator's.
+Inner-loop runners on commit `ae7b8f94` (it holds the last change of a source file, `17dadd07`), clean tree, one
+after another, 2026-11-30 22:35 to 22:47 UTC. The same five runs passed on `ca9782b9`, `6e3e77f2` and `32eb2d0a`,
+earlier states of the slice (67 suites and 652 cases in the shared modules then). No verification of record ran (plan,
+Q255 and Q256): `scripts/verify` and the Nix checks are the integrator's.
 
 | Command | Exit | Suites, cases | Before the slice |
 |---|---|---|---|
-| `nix develop .#chronicle --command shared/scripts/test.sh jvm` | 0 | 67, 652 | 64, 623 |
+| `nix develop .#chronicle --command shared/scripts/test.sh jvm` | 0 | 67, 656 | 64, 623 |
 | `nix develop .#chronicle --command bash haystack/scripts/test-postgres-scala.sh` | 0 | 60, 851 | 58, 839 |
 | `nix develop .#backend --command bash scripts/backend-sbt.sh Test/compile` | 0 | the whole build | |
 | `nix develop .#backend --command bash manure/scripts/test-backend.sh` | 0 | 34, 505 | not measured; no case of Manure was added or removed |
 | the Blabber runner under `with-service-postgres` | 0 | 20, 670 (PostgreSQL 8, 234; in memory or without a store 12, 436) | not measured; no file of Blabber changed |
 
-`blabber.http.EmberSuite` passed (6 cases) in each of the three runs of the Blabber runner, one for each of the three
+`blabber.http.EmberSuite` passed (6 cases) in each of the four runs of the Blabber runner, one for each of the four
 commits; its known intermittent failure did not occur.
 
-The cases the slice added: 29 in the shared modules (`StorageFailureSuite` 2, `StartFailureSuite` 1,
-`RetrievalCoreTest` 3, `MemoryRetrievalTest` 1, `RetrievalContractTest` 3 on each store, `IndexingWorkerTest` 6 on each
+The cases the slice added: 33 in the shared modules (`StorageFailureSuite` 2, `StartFailureSuite` 1,
+`RetrievalCoreTest` 3, `MemoryRetrievalTest` 1, `RetrievalContractTest` 3 on each store, `IndexingWorkerTest` 8 on each
 store, `AccountStorageContract` 2 on each store) and 12 in Haystack (`StoreFailureHttpContract` 5 and one case of
 `ServiceContract`, each on both stores).
+
+The worker's three cases for a unit refused for another writer (a refused acceptance and publication; refused lease
+renewals; refusals until the lease has ended) were run on the in-memory index against the worker as it was before
+`17dadd07`, by putting its old path back for the run: all three failed with `StorageFailure: conflict-with-writer`,
+the renewal case at the first heartbeat. With the correction they pass on both stores.
 
 **Statement trace of Haystack on PostgreSQL.** A probe that is not committed registers a JDBC driver ahead of
 PostgreSQL's and writes, in order, every statement text that the pool's connections execute and every
@@ -180,7 +185,7 @@ with imperative accounts (sign-up, `identify` and `standing` of an imperative us
 | Trace | Lines | SHA-256 |
 |---|---|---|
 | before: the tree of `1735448b` | 778 | `94b5cb320175a5ce4ace6dc3f4371bd76f9af47f477425469b27258815da9f0a` |
-| after: `32eb2d0a` | 778 | `94b5cb320175a5ce4ace6dc3f4371bd76f9af47f477425469b27258815da9f0a` |
+| after: `ae7b8f94` | 778 | `94b5cb320175a5ce4ace6dc3f4371bd76f9af47f477425469b27258815da9f0a` |
 
 The two files are identical: the same statements in the same transactions, 80 of them, each committed, none with an
 isolation level or a read-only flag set. They are kept beside the worktree's sources, in its ignored `debug/trace/`
