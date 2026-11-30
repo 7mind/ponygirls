@@ -2,6 +2,8 @@ package chronicle
 
 class ReadSourcesTest extends munit.FunSuite {
   test("BA: unrestricted materialization never evaluates numeric source work") {
+    ReadBudget.unrestricted.admit(throw new AssertionError("ordinary flow evaluated a preflight"))
+    ReadMaterialization(ReadBudget.unrestricted).admit(throw new AssertionError("ordinary flow evaluated a preflight"))
     ReadMaterialization.unrestricted.admit(throw new AssertionError("ordinary flow evaluated a preflight"))
   }
   test("BA: numeric preflight totals are exact nonnegative Longs, never truncated or wrapped") {

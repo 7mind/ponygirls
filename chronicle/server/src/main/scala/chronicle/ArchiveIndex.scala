@@ -13,7 +13,7 @@ import scala.util.Try
 final case class ArchiveVector(operand: String,values: List[Double])
 trait ArchiveIndex {
   def browse(reader: String,query: ArchiveQuery,parsed: ParsedArchiveExpression,vectors: List[ArchiveVector]): ArchiveResult
-  def sourceSearch(reader: String,query: ArchiveQuery,parsed: ParsedArchiveExpression,vectors: List[ArchiveVector],materialization: ReadMaterialization): ArchiveSearchResult
+  def sourceSearch(reader: String,query: ArchiveQuery,parsed: ParsedArchiveExpression,vectors: List[ArchiveVector],budget: ReadBudget): ArchiveSearchResult
 }
 private[chronicle] final case class ArchiveSql(text: String,args: List[Sql.Param])
 private[chronicle] final case class ArchiveCursor(query: String,sort: String,direction: String,owner: String,last: Option[String],id: UUID,anchor: Option[RevisionSortAnchor],relevanceScore: Option[String])
@@ -274,9 +274,9 @@ final class PostgresArchiveIndex(db: Database,archive: PostgresArchive,config: C
   }
   def browse(reader: String,query: ArchiveQuery,parsed: ParsedArchiveExpression,vectors: List[ArchiveVector]): ArchiveResult =
     IndexedRead.transaction(db)(c => execute(c,reader,query,parsed,vectors,None)._1)
-  def sourceSearch(reader: String,query: ArchiveQuery,parsed: ParsedArchiveExpression,vectors: List[ArchiveVector],materialization: ReadMaterialization): ArchiveSearchResult = {
+  def sourceSearch(reader: String,query: ArchiveQuery,parsed: ParsedArchiveExpression,vectors: List[ArchiveVector],budget: ReadBudget): ArchiveSearchResult = {
     ArchiveSearchPolicy.page(query.limit)
-    val bounded=ArchiveSearchPolicy.materialization(materialization)
+    val bounded=ReadMaterialization(ArchiveSearchPolicy.budget(budget))
     try IndexedRead.transaction(db) { c =>
       Sql.exec(c,ServerTimeout.tightenTransaction(ServerTimeout.Statement),ArchiveSearchPolicy.statementDeadlineMillis)
       val (page,selected)=execute(c,reader,query,parsed,vectors,Some(bounded))

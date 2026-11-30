@@ -6,7 +6,7 @@ import java.nio.charset.StandardCharsets.UTF_8
 import java.util.UUID
 
 private[chronicle] object DummyMessageContext {
-  def read(id: UUID,view: ContentView,messages: List[Message],anchor: Span,before: Int,after: Int,materialization: ReadMaterialization): MessageContextResult = {
+  def read(id: UUID,view: ContentView,messages: List[Message],anchor: Span,before: Int,after: Int,budget: ReadBudget): MessageContextResult = {
     val position=messages.indexWhere(_.id==anchor.messageId)
     Check(position>=0,"not-found","message not found")
     val bytes=messages.map(_.text.getBytes(UTF_8)).toVector
@@ -34,7 +34,7 @@ private[chronicle] object DummyMessageContext {
     val result=MessageContextResult(id,view,PassageSourceSpan(anchor.messageId,position,anchor.start,anchor.end),excerpts,previous,next)
     val measured=JsonUtf8Size(Wire.encode(MessageContextResult.codecJson,result))
     Check(measured<=MessageContextPolicy.maximumSourceBytes,"read-budget","context source byte budget exceeded")
-    materialization.admit(measured)
+    budget.admit(measured)
     MessageContextPolicy.result(result)
   }
 }
@@ -143,14 +143,14 @@ abstract class MessageContextContract(adapter: StoreAdapter) extends munit.FunSu
   test("BG/GoodCommunication: exact caller N and N-1 admission and cumulative request budget") { withFixture { f =>
     val original=request(List("\u0001α🙂\"\\"*100)); val out=f.archive.ingest("a",original); val view=ContentView(1,None); val anchor=Span("m0",0,1)
     var bytes=0L
-    val recorder=ReadMaterialization.admitted(new ReadAdmission { def consume(n: Long): Unit={ bytes+=n; () } })
+    val recorder=ReadBudget.admitted(new ReadAdmission { def consume(n: Long): Unit={ bytes+=n; () } })
     val result=f.reader.readMessageContext("a",out.sessionId,view,anchor,0,2048,recorder)
     assert(bytes>0 && bytes<=MessageContextPolicy.maximumSourceBytes)
-    val exactLimit=ReadMaterialization.admitted(ReadAdmission.limited(bytes).unsafeRunSync())
+    val exactLimit=ReadBudget.admitted(ReadAdmission.limited(bytes).unsafeRunSync())
     assertEquals(f.reader.readMessageContext("a",out.sessionId,view,anchor,0,2048,exactLimit),result)
-    val short=ReadMaterialization.admitted(ReadAdmission.limited(bytes-1).unsafeRunSync())
+    val short=ReadBudget.admitted(ReadAdmission.limited(bytes-1).unsafeRunSync())
     assertEquals(intercept[DomainError](f.reader.readMessageContext("a",out.sessionId,view,anchor,0,2048,short)).code,"read-budget")
-    val shared=ReadMaterialization.admitted(ReadAdmission.limited(bytes*2-1).unsafeRunSync())
+    val shared=ReadBudget.admitted(ReadAdmission.limited(bytes*2-1).unsafeRunSync())
     assertEquals(f.reader.readMessageContext("a",out.sessionId,view,anchor,0,2048,shared),result)
     assertEquals(intercept[DomainError](f.reader.readMessageContext("a",out.sessionId,view,anchor,0,2048,shared)).code,"read-budget")
   }}

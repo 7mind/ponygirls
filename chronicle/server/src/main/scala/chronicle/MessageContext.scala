@@ -7,8 +7,8 @@ import ponygirls.runtime.ServerTimeout
 
 trait ContextReader {
   final def readMessageContext(reader: String,id: UUID,view: ContentView,anchor: Span,beforeBytes: Int,afterBytes: Int): MessageContextResult =
-    readMessageContext(reader,id,view,anchor,beforeBytes,afterBytes,ReadMaterialization.unrestricted)
-  def readMessageContext(reader: String,id: UUID,view: ContentView,anchor: Span,beforeBytes: Int,afterBytes: Int,materialization: ReadMaterialization): MessageContextResult
+    readMessageContext(reader,id,view,anchor,beforeBytes,afterBytes,ReadBudget.unrestricted)
+  def readMessageContext(reader: String,id: UUID,view: ContentView,anchor: Span,beforeBytes: Int,afterBytes: Int,budget: ReadBudget): MessageContextResult
 }
 object MessageContextPolicy {
   val maximumAnchorBytes=2048
@@ -32,14 +32,14 @@ object MessageContextPolicy {
 private[chronicle] final class PostgresContextReader(db: Database,archive: PostgresArchive) extends ContextReader {
   private final case class MessageSize(position: Int,bytes: Int)
   private final case class Range(position: Int,start: Int,end: Int)
-  def readMessageContext(reader: String,id: UUID,selector: ContentView,anchor: Span,beforeBytes: Int,afterBytes: Int,materialization: ReadMaterialization): MessageContextResult = {
+  def readMessageContext(reader: String,id: UUID,selector: ContentView,anchor: Span,beforeBytes: Int,afterBytes: Int,budget: ReadBudget): MessageContextResult = {
     MessageContextPolicy.validate(anchor,beforeBytes,afterBytes)
     var consumed=0L
     val bounded=ReadMaterialization.admitted(new ReadAdmission {
       def consume(bytes: Long): Unit = {
         val next=ReadSources.sum(List(consumed,bytes))
         Check(next<=MessageContextPolicy.maximumSourceBytes,"read-budget","context source byte budget exceeded")
-        materialization.admit(bytes)
+        budget.admit(bytes)
         consumed=next
       }
     })

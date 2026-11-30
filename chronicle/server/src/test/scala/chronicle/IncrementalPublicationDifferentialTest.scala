@@ -148,7 +148,7 @@ final class IncrementalPublicationDifferentialTest extends munit.FunSuite {
     val archive=List("mode:lexical finding","mode:semantic shared finding","shared","tag:beta").map { expression =>
       val parsed=ArchiveExpression.parse(expression)
       val vectors=if(parsed.mode==SearchMode.Lexical) Nil else parsed.textOperands.map(ArchiveVector(_,queryVector))
-      encode(Result.ArchiveSearch(f.index.sourceSearch(owner,ArchiveQuery(expression,ArchiveSort.LastTimestamp,SortDirection.Desc,None,10,true),parsed,vectors,ReadMaterialization.unrestricted)))
+      encode(Result.ArchiveSearch(f.index.sourceSearch(owner,ArchiveQuery(expression,ArchiveSort.LastTimestamp,SortDirection.Desc,None,10,true),parsed,vectors,ReadBudget.unrestricted)))
     }
     // A semantic leg that answers holds at least min(visible rows, candidatesPerLeg) candidates (SemanticLeg.complete:
     // else a second pass, exact here, or unavailable): below the limit, every visible row.

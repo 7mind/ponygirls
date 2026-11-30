@@ -173,7 +173,7 @@ final class OversizeGuardTest extends munit.FunSuite {
     database(Fixtures.config()) { (db,archive) =>
       val receipt=archive.ingest("a",request(List.fill(5)("x"*3000):+("y"*20000)))
       val view=Some(ContentView(1,None))
-      def bounded(offset: Int): MessagesResult = archive.messages("a",receipt.sessionId,offset,100,view,ReadMaterialization.unrestricted,10000)
+      def bounded(offset: Int): MessagesResult = archive.messages("a",receipt.sessionId,offset,100,view,ReadBudget.unrestricted,10000)
       assertEquals((bounded(0).messages.map(_.id),bounded(0).total,bounded(0).offset),(List("m0","m1","m2"),6,0))
       assertEquals(bounded(5).messages.map(_.id),List("m5"))
       assertEquals(PostgresArchive.messagePageBytes,64L*1024*1024)

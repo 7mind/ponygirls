@@ -14,8 +14,8 @@ import scala.util.Try
 
 trait MessageSearchReader {
   final def searchSessionMessages(reader: String,id: UUID,view: ContentView,literal: String,cursor: Option[String],limit: Int): SessionMessageSearchResult =
-    searchSessionMessages(reader,id,view,literal,cursor,limit,ReadMaterialization.unrestricted)
-  def searchSessionMessages(reader: String,id: UUID,view: ContentView,literal: String,cursor: Option[String],limit: Int,materialization: ReadMaterialization): SessionMessageSearchResult
+    searchSessionMessages(reader,id,view,literal,cursor,limit,ReadBudget.unrestricted)
+  def searchSessionMessages(reader: String,id: UUID,view: ContentView,literal: String,cursor: Option[String],limit: Int,budget: ReadBudget): SessionMessageSearchResult
 }
 object SessionMessageSearchPolicy {
   val maximumQueryBytes=2048
@@ -71,8 +71,9 @@ private[chronicle] final class PostgresMessageSearch(db: Database,archive: Postg
   private def deadline(c: Connection,millis: Int): Unit =
     Sql.exec(c,ServerTimeout.tightenTransaction(ServerTimeout.Statement),millis)
   private val matches="strpos(lower((value->>'text') COLLATE pg_unicode_fast),lower(? COLLATE pg_unicode_fast))>0"
-  def searchSessionMessages(reader: String,id: UUID,selector: ContentView,literal: String,cursor: Option[String],limit: Int,materialization: ReadMaterialization): SessionMessageSearchResult = {
+  def searchSessionMessages(reader: String,id: UUID,selector: ContentView,literal: String,cursor: Option[String],limit: Int,budget: ReadBudget): SessionMessageSearchResult = {
     SessionMessageSearchPolicy.validate(literal,cursor,limit)
+    val materialization=ReadMaterialization(budget)
     try IndexedRead.transaction(db,selector.generationId.nonEmpty) { c =>
       // Apply even to unrestricted browser reads, preserving any stricter configured deadline.
       deadline(c,SessionMessageSearchPolicy.statementDeadlineMillis)

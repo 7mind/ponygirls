@@ -6,17 +6,17 @@ import scala.collection.mutable
 
 final class DummyArchive(config: Config,catalog: IndexProfileCatalog) extends SessionArchive with OwnerReindex with PassageReader with MessageSearchReader with ContextReader {
   def retireGeneration(id: UUID): Unit = synchronized { retired+=id; () }
-  def readMessageContext(reader: String,id: UUID,view: ContentView,anchor: Span,beforeBytes: Int,afterBytes: Int,materialization: ReadMaterialization): MessageContextResult = synchronized {
+  def readMessageContext(reader: String,id: UUID,view: ContentView,anchor: Span,beforeBytes: Int,afterBytes: Int,budget: ReadBudget): MessageContextResult = synchronized {
     MessageContextPolicy.validate(anchor,beforeBytes,afterBytes)
     val selected=selectView(reader,id,Some(view))
-    DummyMessageContext.read(id,selected,revisions((id,selected.revision)).messages,anchor,beforeBytes,afterBytes,materialization)
+    DummyMessageContext.read(id,selected,revisions((id,selected.revision)).messages,anchor,beforeBytes,afterBytes,budget)
   }
   private val messageSearchCursors=new MessageSearchCursors
-  def searchSessionMessages(reader: String,id: UUID,selector: ContentView,literal: String,cursor: Option[String],limit: Int,materialization: ReadMaterialization): SessionMessageSearchResult = synchronized {
+  def searchSessionMessages(reader: String,id: UUID,selector: ContentView,literal: String,cursor: Option[String],limit: Int,budget: ReadBudget): SessionMessageSearchResult = synchronized {
     SessionMessageSearchPolicy.validate(literal,cursor,limit)
     val current=head(reader,id)
     val generation=published.get(id).flatMap(_._1.generationId)
-    materialization.admit(JsonUtf8Size(io.circe.Json.obj("revision"->io.circe.Json.fromInt(current.revision),"published"->generation.map(id => io.circe.Json.fromString(id.toString)).getOrElse(io.circe.Json.Null),"indexed"->current.indexed.map(io.circe.Json.fromInt).getOrElse(io.circe.Json.Null))))
+    budget.admit(JsonUtf8Size(io.circe.Json.obj("revision"->io.circe.Json.fromInt(current.revision),"published"->generation.map(id => io.circe.Json.fromString(id.toString)).getOrElse(io.circe.Json.Null),"indexed"->current.indexed.map(io.circe.Json.fromInt).getOrElse(io.circe.Json.Null))))
     val view=selectView(reader,id,Some(selector))
     val after=messageSearchCursors.decode(reader,id,view,literal,cursor)
     val query=SnapshotProjection.text(literal).toLowerCase(java.util.Locale.ROOT)
@@ -31,7 +31,7 @@ final class DummyArchive(config: Config,catalog: IndexProfileCatalog) extends Se
       }.sum
       JsonUtf8Size(Wire.encode(MessageSearchHit.codecJson,hit))+3L-extraControlEscapes
     }.sum
-    SessionMessageSearchPolicy.locatorBytes(bytes); materialization.admit(bytes)
+    SessionMessageSearchPolicy.locatorBytes(bytes); budget.admit(bytes)
     val hits=selected.take(limit)
     val next=if(selected.size>limit) hits.lastOption.map(hit => messageSearchCursors.encode(reader,id,view,literal,hit.position)) else None
     SessionMessageSearchResult(view,hits,next)

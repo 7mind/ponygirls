@@ -85,7 +85,7 @@ class ArchiveLiteralWitnessTest extends munit.FunSuite {
   test("literal positions leave the page budget as it was: a page just under it with one operand passes with sixteen operands, admitting the same bytes") { database { s =>
     def search(parsed: ParsedArchiveExpression): (ArchiveSearchResult,List[Long]) = {
       val admitted=List.newBuilder[Long]
-      val caller=ReadMaterialization.admitted(new ReadAdmission { def consume(bytes: Long): Unit = admitted+=bytes })
+      val caller=ReadBudget.admitted(new ReadAdmission { def consume(bytes: Long): Unit = admitted+=bytes })
       (s.index.sourceSearch("a",query(parsed),parsed,Nil,caller),admitted.result())
     }
     val one=lexical(words.head)
@@ -109,7 +109,7 @@ class ArchiveLiteralWitnessTest extends munit.FunSuite {
       // The parser bounds a literal to 512 bytes, and so to 512 folded scalars.
       ParsedArchiveExpression(ArchiveExpression.Text(long),SearchMode.Lexical,List(long),ArchiveExpression.True) -> Map(s.epoch -> List("m30")))
     cases.foreach { (parsed,expected) =>
-      val result=s.index.sourceSearch("a",query(parsed),parsed,Nil,ReadMaterialization.unrestricted)
+      val result=s.index.sourceSearch("a",query(parsed),parsed,Nil,ReadBudget.unrestricted)
       assertEquals(result.evidence.map(evidence => evidence.sessionId -> evidence.matches.map(_.span.messageId)).toMap,expected,parsed.textOperands)
       val scanned=s.db.transaction(c => result.page.rows.map(row => ArchiveSearchEvidence(row.head.id,ArchiveSearchWitnesses.read(c,s.archive,"a",row,parsed,Nil,Map.empty,true,ReadMaterialization.unrestricted))))
       assertEquals(result.evidence,scanned,parsed.textOperands)

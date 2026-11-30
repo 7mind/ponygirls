@@ -54,7 +54,7 @@ class SemanticLegBudgetTest extends munit.FunSuite {
   private def archiveQuery(expression: String,limit: Int) = ArchiveQuery(expression,ArchiveSort.LastTimestamp,SortDirection.Desc,None,limit,true)
   private def archiveSearch(index: PostgresArchiveIndex,expression: String): ArchiveSearchResult = {
     val q=archiveQuery(expression,ArchiveSearchPolicy.maximumPageSize); val parsed=ArchiveExpression.parse(q.expression)
-    index.sourceSearch("a",q,parsed,parsed.textOperands.map(ArchiveVector(_,query)),ReadMaterialization.unrestricted)
+    index.sourceSearch("a",q,parsed,parsed.textOperands.map(ArchiveVector(_,query)),ReadBudget.unrestricted)
   }
   private def archiveBrowse(index: PostgresArchiveIndex,expression: String): ArchiveResult = {
     val q=archiveQuery(expression,100); val parsed=ArchiveExpression.parse(q.expression)
