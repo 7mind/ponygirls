@@ -125,7 +125,8 @@ object EpochWriter {
   }
   /** Writes into `epoch` past its rows: `messages` at positions from `firstPosition`, the lines of `content` from
     * character `from` as raw segments at byte offset `offset` (`digest` continues over their bytes), the SHA-256 keys of
-    * their records' `id`/`uuid` strings from record index `firstRecord`, and the fragments of the written messages. */
+    * their records' `id`/`uuid` strings from record index `firstRecord`, and of each written message the fragments of its
+    * text's case fold (ArchiveProjection; PostgreSQL's `lower` under pg_unicode_fast is TextFold.fold in SQL). */
   private[chronicle] def append(c: Connection,epoch: UUID,firstPosition: Int,messages: List[Message],content: String,from: Int,offset: Long,firstRecord: Int,digest: ResumableSha256): Appended = {
     var messageBytes=0L
     var fragmentCount=0L
