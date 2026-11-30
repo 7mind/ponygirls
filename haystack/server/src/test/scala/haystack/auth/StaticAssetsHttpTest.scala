@@ -4,7 +4,8 @@ import cats.effect.IO
 import haystack.application.ItemService
 import haystack.http.{Http,LiveHub}
 import haystack.retrieval.{HaystackRetrieval,ProjectionPolicy}
-import haystack.storage.{ContractSuite,Migrations,PostgresItemRepository,TestSupport}
+import haystack.storage.{ContractSuite,TestSupport}
+import haystack.storage.postgres.{Migrations,PostgresItemRepository,PostgresStorage}
 import java.nio.file.{Files,Path}
 import java.nio.file.attribute.FileTime
 import java.time.Instant
@@ -26,8 +27,10 @@ class StaticAssetsHttpTest extends ContractSuite {
       root<-IO.blocking(Files.createDirectory(dir.resolve("web")))
       _<-Migrations.initialize(db,TestSupport.Activity)
       hub<-LiveHub.create
-      retrieval=new HaystackRetrieval(db,ProjectionPolicy("static-test",true,Vector.empty,4096),new PostgresRetrieval("static-test",None),None,4)
-      http=new Http(()=>auth,new ItemService(new PostgresItemRepository(db),(_,_)=>IO.unit),hub,Some(root),retrieval,new AccountService(db,()=>auth,imperative))
+      corpus=ProjectionPolicy("static-test",true,Vector.empty,4096)
+      storage=new PostgresStorage(db,corpus,new PostgresRetrieval("static-test",None),None)
+      retrieval=new HaystackRetrieval(corpus,None,storage.index,storage.background,None,4)
+      http=new Http(()=>auth,new ItemService(new PostgresItemRepository(db),(_,_)=>IO.unit),hub,Some(root),retrieval,new AccountService(PostgresStorage.accounts(db),()=>auth,imperative))
       ws<-WebSocketBuilder2[IO]
       _<-check(http.routes(ws).orNotFound,root)
     } yield ()

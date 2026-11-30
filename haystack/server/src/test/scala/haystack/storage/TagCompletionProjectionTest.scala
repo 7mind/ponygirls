@@ -3,7 +3,8 @@ package haystack.storage
 import cats.effect.IO
 import cats.syntax.all.*
 import haystack.domain.*
-import haystack.retrieval.{HaystackRetrieval, ProjectionPolicy}
+import haystack.retrieval.ProjectionPolicy
+import haystack.storage.postgres.{Migrations, PostgresItemRepository, PostgresProjection, Sql}
 import io.circe.Json
 import ponygirls.retrieval.postgres.PostgresRetrieval
 import ponygirls.runtime.{JdbcDatabase, JdbcFailure}
@@ -25,8 +26,7 @@ class TagCompletionProjectionTest extends ContractSuite {
   }
   private def startupRepository(db: JdbcDatabase): PostgresItemRepository = {
     val policy = ProjectionPolicy("reviewed-tag-startup", true, Vector.empty, 4096)
-    val shared = new HaystackRetrieval(db, policy, new PostgresRetrieval("haystack", None), None, 16)
-    new PostgresItemRepository(db, Some(shared))
+    new PostgresItemRepository(db, Some(new PostgresProjection(policy, new PostgresRetrieval("haystack", None))))
   }
 
   test("tag slots preserve repetition/order and exact ROOT fold; replay and replacement do not leave stale suggestions") { run(initializedDatabase.use { db =>

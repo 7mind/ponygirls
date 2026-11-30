@@ -3,6 +3,7 @@ package haystack.storage
 import cats.effect.IO
 import cats.syntax.all.*
 import haystack.domain.*
+import haystack.storage.postgres.{MigrationRefused, Migrations, PostgresItemRepository, Sql}
 import ponygirls.runtime.{JdbcDatabase, JdbcFailure}
 import java.nio.charset.StandardCharsets
 import TestSupport.*

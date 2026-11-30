@@ -5,7 +5,8 @@ import haystack.{api,domain}
 import haystack.application.ItemService
 import haystack.http.{Http,LiveHub,Wire}
 import haystack.retrieval.{HaystackRetrieval,ProjectionPolicy}
-import haystack.storage.{ContractSuite,Migrations,PostgresItemRepository,TestSupport}
+import haystack.storage.{ContractSuite,TestSupport}
+import haystack.storage.postgres.{Migrations,PostgresItemRepository,PostgresStorage}
 import org.http4s.{Header,Method,Request,Status,Uri}
 import org.http4s.server.websocket.WebSocketBuilder2
 import org.typelevel.ci.CIString
@@ -22,8 +23,10 @@ class QueryRequestHttpTest extends ContractSuite {
       hub<-LiveHub.create
       repo=new PostgresItemRepository(db)
       service=new ItemService(repo,(_,_)=>IO.unit)
-      retrieval=new HaystackRetrieval(db,ProjectionPolicy("request-boundary-test",true,Vector.empty,4096),new PostgresRetrieval("query-request",None),None,4)
-      http=new Http(()=>auth,service,hub,None,retrieval,new AccountService(db,()=>auth,imperative))
+      corpus=ProjectionPolicy("request-boundary-test",true,Vector.empty,4096)
+      storage=new PostgresStorage(db,corpus,new PostgresRetrieval("query-request",None),None)
+      retrieval=new HaystackRetrieval(corpus,None,storage.index,storage.background,None,4)
+      http=new Http(()=>auth,service,hub,None,retrieval,new AccountService(PostgresStorage.accounts(db),()=>auth,imperative))
       ws<-WebSocketBuilder2[IO]
       route=if(path=="complete")"/api/v1/complete"else"/api/v1/query/analyze"
       input=Request[IO](Method.POST,Uri.unsafeFromString(route)).withEntity(Wire.encode(api.QueryRequest.codecJson,api.QueryRequest(query,caret)).noSpaces).putHeaders(Header.Raw(CIString("Host"),"ts.test:8445"),Header.Raw(CIString("Authorization"),"Bearer "+AliceToken),Header.Raw(CIString("Content-Type"),"application/json"))

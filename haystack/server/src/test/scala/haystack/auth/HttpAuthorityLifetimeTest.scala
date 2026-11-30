@@ -7,7 +7,8 @@ import haystack.{api,domain}
 import haystack.application.ItemService
 import haystack.http.{Http,LiveHub,Wire}
 import haystack.retrieval.{HaystackRetrieval,ProjectionPolicy}
-import haystack.storage.{ContractSuite,Migrations,PostgresItemRepository,TestSupport}
+import haystack.storage.{ContractSuite,TestSupport}
+import haystack.storage.postgres.{Migrations,PostgresItemRepository,PostgresStorage}
 import java.util.concurrent.{CountDownLatch,TimeUnit}
 import java.util.concurrent.atomic.AtomicReference
 import org.http4s.{Header,Method,Request,Status,Uri}
@@ -40,14 +41,16 @@ class HttpAuthorityLifetimeTest extends ContractSuite {
       val configBefore=passwordConfig(dir);val current=new AtomicReference(Auth.load(configBefore))
       run(TestSupport.emptyDatabase.use { db=>for{
         _<-Migrations.initialize(db,TestSupport.Activity)
-        accounts=new AccountService(db,()=>current.get(),imperative)
+        accounts=new AccountService(PostgresStorage.accounts(db),()=>current.get(),imperative)
         _<-accounts.install(current.get())
         signed<-signIn(accounts,"alice",AlicePassword,None)
         repo=new PostgresItemRepository(db)
         _<-if(Set("put","cookie-put","mcp").contains(route))IO.unit else repo.commit(TestSupport.op(key,document=TestSupport.doc(secret)),TestSupport.Bot,TestSupport.Now).void
         hub<-LiveHub.create
         service=new ItemService(repo,(_,_)=>IO.unit)
-        retrieval=new HaystackRetrieval(db,ProjectionPolicy("authority-test",true,Vector.empty,4096),new PostgresRetrieval("authority-test",None),None,4)
+        corpus=ProjectionPolicy("authority-test",true,Vector.empty,4096)
+        storage=new PostgresStorage(db,corpus,new PostgresRetrieval("authority-test",None),None)
+        retrieval=new HaystackRetrieval(corpus,None,storage.index,storage.background,None,4)
         http=new Http(()=>current.get(),service,hub,None,retrieval,accounts)
         ws<-WebSocketBuilder2[IO]
         entered<-Deferred[IO,Unit];release<-Deferred[IO,Unit]
@@ -75,11 +78,13 @@ class HttpAuthorityLifetimeTest extends ContractSuite {
     val auth=Auth.load(passwordConfig(dir).copy(cookieSecure=false,allowedHosts=Vector("127.0.0.1"),allowedOrigins=Vector("http://allowed.test"),insecureHttpOrigins=Vector.empty))
     run(TestSupport.emptyDatabase.use { db=>for{
       _<-Migrations.initialize(db,TestSupport.Activity)
-      accounts=new AccountService(db,()=>auth,imperative)
+      accounts=new AccountService(PostgresStorage.accounts(db),()=>auth,imperative)
       _<-accounts.install(auth)
       signed<-signIn(accounts,"alice",AlicePassword,None)
       hub<-LiveHub.create
-      retrieval=new HaystackRetrieval(db,ProjectionPolicy("upgrade-test",true,Vector.empty,4096),new PostgresRetrieval("upgrade-test",None),None,4)
+      corpus=ProjectionPolicy("upgrade-test",true,Vector.empty,4096)
+      storage=new PostgresStorage(db,corpus,new PostgresRetrieval("upgrade-test",None),None)
+      retrieval=new HaystackRetrieval(corpus,None,storage.index,storage.background,None,4)
       http=new Http(()=>auth,new ItemService(new PostgresItemRepository(db),(_,_)=>IO.unit),hub,None,retrieval,accounts)
       _<-EmberServerBuilder.default[IO].withHost(Host.fromString("127.0.0.1").get).withPort(Port.fromInt(0).get).withShutdownTimeout(1.second).withHttpWebSocketApp(ws=>http.routes(ws).orNotFound).build.use { server=>
         EmberClientBuilder.default[IO].build.use { client=>
@@ -95,7 +100,7 @@ class HttpAuthorityLifetimeTest extends ContractSuite {
       val auth=Auth.load(passwordConfig(dir))
       run(TestSupport.emptyDatabase.use { db=>for{
         _<-Migrations.initialize(db,TestSupport.Activity)
-        accounts=new AccountService(db,()=>auth,imperative)
+        accounts=new AccountService(PostgresStorage.accounts(db),()=>auth,imperative)
         _<-accounts.install(auth)
         signed<-signIn(accounts,"alice",AlicePassword,None)
         owner<-accounts.resolve(RequestHeaders("ts.test:8445",cookie=Vector("__Host-haystack="+signed.session.secret)))
@@ -108,7 +113,9 @@ class HttpAuthorityLifetimeTest extends ContractSuite {
           def current(key:domain.ItemKey):IO[Option[domain.StoredItem]]=repo.current(key).flatTap(_=>entered.complete(()).void *> release.get)
         }
         hub<-LiveHub.create
-        retrieval=new HaystackRetrieval(db,ProjectionPolicy("delivery-test",true,Vector.empty,4096),new PostgresRetrieval("delivery-test",None),None,4)
+        corpus=ProjectionPolicy("delivery-test",true,Vector.empty,4096)
+        storage=new PostgresStorage(db,corpus,new PostgresRetrieval("delivery-test",None),None)
+        retrieval=new HaystackRetrieval(corpus,None,storage.index,storage.background,None,4)
         http=new Http(()=>auth,new ItemService(delayed,(_,_)=>IO.unit),hub,None,retrieval,accounts)
         ws<-WebSocketBuilder2[IO]
         input=if(transport=="http")Wire.encode(api.GetRequest.codecJson,api.GetRequest(key,None))else io.circe.Json.obj("jsonrpc"->io.circe.Json.fromString("2.0"),"id"->io.circe.Json.fromInt(1),"method"->io.circe.Json.fromString("tools/call"),"params"->io.circe.Json.obj("name"->io.circe.Json.fromString("get"),"arguments"->io.circe.Json.obj("key"->io.circe.Json.fromString(key))))
@@ -137,12 +144,14 @@ class HttpAuthorityLifetimeTest extends ContractSuite {
       val configBefore=passwordConfig(dir);val current=new AtomicReference(Auth.load(configBefore))
       run(TestSupport.emptyDatabase.use { db=>for{
         _<-Migrations.initialize(db,TestSupport.Activity)
-        accounts=new AccountService(db,()=>current.get(),imperative)
+        accounts=new AccountService(PostgresStorage.accounts(db),()=>current.get(),imperative)
         _<-accounts.install(current.get())
         signed<-signIn(accounts,"alice",AlicePassword,None)
         owner<-accounts.resolve(RequestHeaders("ts.test:8445",cookie=Vector("__Host-haystack="+signed.session.secret)))
         hub<-LiveHub.create
-        retrieval=new HaystackRetrieval(db,ProjectionPolicy("account-authority-test",true,Vector.empty,4096),new PostgresRetrieval("account-authority-test",None),None,4)
+        corpus=ProjectionPolicy("account-authority-test",true,Vector.empty,4096)
+        storage=new PostgresStorage(db,corpus,new PostgresRetrieval("account-authority-test",None),None)
+        retrieval=new HaystackRetrieval(corpus,None,storage.index,storage.background,None,4)
         http=new Http(()=>current.get(),new ItemService(new PostgresItemRepository(db),(_,_)=>IO.unit),hub,None,retrieval,accounts)
         ws<-WebSocketBuilder2[IO]
         entered<-Deferred[IO,Unit];release<-Deferred[IO,Unit]
@@ -188,13 +197,15 @@ class HttpAuthorityLifetimeTest extends ContractSuite {
     val lockHeld=new CountDownLatch(1);val release=new CountDownLatch(1)
     run(TestSupport.emptyDatabase.use { db=>for{
       _<-Migrations.initialize(db,TestSupport.Activity)
-      accounts=new AccountService(db,()=>auth,imperative)
+      accounts=new AccountService(PostgresStorage.accounts(db),()=>auth,imperative)
       _<-accounts.install(auth)
       signed<-signIn(accounts,"alice",AlicePassword,None)
       owner<-accounts.resolve(RequestHeaders("ts.test:8445",cookie=Vector("__Host-haystack="+signed.session.secret)))
       issued<-accounts.issue(owner,"held retrieval",Vector("api"),Vector(ponygirls.auth.AccountJson.actor("alice")))
-      retrieval=new HaystackRetrieval(db,ProjectionPolicy("delivery-test",true,Vector.empty,4096),new PostgresRetrieval("delivery-test",None),None,4)
-      repo=new PostgresItemRepository(db,Some(retrieval))
+      corpus=ProjectionPolicy("delivery-test",true,Vector.empty,4096)
+      storage=new PostgresStorage(db,corpus,new PostgresRetrieval("delivery-test",None),None)
+      retrieval=new HaystackRetrieval(corpus,None,storage.index,storage.background,None,4)
+      repo=storage.items
       _<-repo.initializeProjection()
       _<-repo.commit(TestSupport.op(key,document=TestSupport.doc(secret)),TestSupport.Bot,TestSupport.Now)
       hub<-LiveHub.create

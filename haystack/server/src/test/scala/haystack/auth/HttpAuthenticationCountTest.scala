@@ -5,7 +5,8 @@ import haystack.api
 import haystack.application.ItemService
 import haystack.http.{Http,LiveHub,Wire}
 import haystack.retrieval.{HaystackRetrieval,ProjectionPolicy}
-import haystack.storage.{ContractSuite,Migrations,PostgresItemRepository,TestSupport}
+import haystack.storage.{ContractSuite,TestSupport}
+import haystack.storage.postgres.{Migrations,PostgresItemRepository,PostgresStorage}
 import io.circe.Json
 import java.io.{ByteArrayOutputStream,PrintStream}
 import java.nio.charset.StandardCharsets.UTF_8
@@ -72,11 +73,13 @@ class HttpAuthenticationCountTest extends ContractSuite {
     run(TestSupport.emptyDatabase.use { db=>for {
       _<-Migrations.initialize(db,TestSupport.Activity)
       decisions=new AtomicInteger
-      accounts=new AccountService(db,()=>{decisions.incrementAndGet();auth},imperative)
+      accounts=new AccountService(PostgresStorage.accounts(db),()=>{decisions.incrementAndGet();auth},imperative)
       _<-accounts.install(auth)
       signed<-signIn(accounts,"alice",AlicePassword,None)
-      retrieval=new HaystackRetrieval(db,ProjectionPolicy("authentication-count-test",true,Vector.empty,4096),new PostgresRetrieval("haystack",None),None,4)
-      repository=new PostgresItemRepository(db,Some(retrieval))
+      corpus=ProjectionPolicy("authentication-count-test",true,Vector.empty,4096)
+      storage=new PostgresStorage(db,corpus,new PostgresRetrieval("haystack",None),None)
+      retrieval=new HaystackRetrieval(corpus,None,storage.index,storage.background,None,4)
+      repository=storage.items
       _<-repository.initializeProjection()
       _<-repository.commit(TestSupport.op(Key,document=TestSupport.doc("harbour notes")),TestSupport.Bot,TestSupport.Now)
       hub<-LiveHub.create

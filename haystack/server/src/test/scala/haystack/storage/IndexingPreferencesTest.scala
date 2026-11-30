@@ -5,6 +5,7 @@ import cats.syntax.all.*
 import haystack.domain.{Principal, QualifiedId}
 import haystack.query.SearchInput
 import haystack.retrieval.{HaystackRetrieval, ProjectionPolicy}
+import haystack.storage.postgres.{Migrations, PostgresItemRepository, PostgresStorage, Sql}
 import ponygirls.auth.{IndexingChoice, IndexingPolicy, IndexingPreferenceSql, IndexingService}
 import ponygirls.retrieval.*
 import ponygirls.retrieval.postgres.PostgresRetrieval
@@ -22,14 +23,17 @@ class IndexingPreferencesTest extends ContractSuite {
   private val creator = Principal("Créator/雪", "human", "creator-token")
   private val editor = Principal("Editör/雪", "human", "editor-token")
 
-  private def retrieval(db: JdbcDatabase, inputs: ConcurrentLinkedQueue[String], scoped: Boolean = true): HaystackRetrieval = {
+  /** An index of the database, the repository that projects into it and the retrieval of a server over it. */
+  private final class Indexed(db: JdbcDatabase, inputs: ConcurrentLinkedQueue[String], scoped: Boolean, browse: Option[IndexingPolicy]) {
     val store = if (scoped) new PostgresRetrieval("haystack", profile, IndexingService.Haystack, policy)
       else new PostgresRetrieval("haystack", profile)
-    val embedding = new EmbeddingClient {
+    private val embedding = new EmbeddingClient {
       def documents(text: List[String]): IO[List[List[Double]]] = IO { text.foreach(inputs.add); text.map(_ => vector) }
       def query(text: String): IO[List[Double]] = IO.pure(vector)
     }
-    new HaystackRetrieval(db, projection, store, Some(embedding), 4)
+    private val storage = new PostgresStorage(db, projection, store, browse)
+    val repo: PostgresItemRepository = storage.items
+    val retrieval = new HaystackRetrieval(projection, profile, storage.index, storage.background, Some(embedding), 4)
   }
 
   private def choose(db: JdbcDatabase, principal: Principal, choice: IndexingChoice): IO[Unit] = db.transaction { c =>
@@ -50,8 +54,9 @@ class IndexingPreferencesTest extends ContractSuite {
     run(emptyDatabase.use { db => for {
       _ <- Migrations.initialize(db, Activity)
       inputs = new ConcurrentLinkedQueue[String]()
-      shared = retrieval(db, inputs)
-      repo = new PostgresItemRepository(db, Some(shared), Some(policy))
+      indexed = new Indexed(db, inputs, scoped = true, Some(policy))
+      shared = indexed.retrieval
+      repo = indexed.repo
       _ <- repo.initializeProjection()
       _ <- choose(db, creator, IndexingChoice.Disable)
       _ <- repo.commit(op("p:creator", document = doc("witness creator")), creator, Now)
@@ -80,21 +85,23 @@ class IndexingPreferencesTest extends ContractSuite {
       _ <- Migrations.initialize(db, Activity)
       key = QualifiedId.decodeKey("p:caf%C3%A9%3Anote")
       inputs = new ConcurrentLinkedQueue[String]()
-      legacy = retrieval(db, inputs, scoped = false)
+      unbound = new Indexed(db, inputs, scoped = false, None)
+      legacy = unbound.retrieval
       items = new PostgresItemRepository(db)
-      _ <- legacy.initialize(Vector.empty)
+      _ <- db.transaction(unbound.store.initialize)
       _ <- items.commit(op(key.qualified, document = doc("witness first")), creator, Now)
       _ <- items.commit(op(key.qualified, 1L, doc("witness prior")), editor, Later)
       prior <- items.current(key).map(_.get)
-      _ <- db.transaction(c => legacy.store.put(c, legacy.project(prior).copy(owners = Set.empty)))
+      _ <- db.transaction(c => unbound.store.put(c, projection.project(prior).copy(owners = Set.empty)))
       processed <- once(legacy); _ = assert(processed)
       old <- page(legacy, RetrievalMode.Semantic, List(key.qualified), 0L).map(_.hits.head)
       _ <- items.commit(op(key.qualified, 2L, doc("witness current")), Alice, Later)
       current <- items.current(key).map(_.get)
-      _ <- db.transaction(c => legacy.store.put(c, legacy.project(current).copy(owners = Set.empty)))
+      _ <- db.transaction(c => unbound.store.put(c, projection.project(current).copy(owners = Set.empty)))
       _ <- choose(db, editor, IndexingChoice.Disable)
-      shared = retrieval(db, inputs)
-      repo = new PostgresItemRepository(db, Some(shared))
+      indexed = new Indexed(db, inputs, scoped = true, None)
+      shared = indexed.retrieval
+      repo = indexed.repo
       _ <- repo.initializeProjection()
       _ <- page(shared, RetrievalMode.Lexical, List(key.qualified), 0L)
       _ <- page(shared, RetrievalMode.Semantic, Nil, 1L)
@@ -105,7 +112,7 @@ class IndexingPreferencesTest extends ContractSuite {
       republished <- once(shared); _ = assert(republished)
       query = RetrievalQuery(Principals.one("authenticated"), "witness", RetrievalMode.Semantic, Vector.empty, false, 0, 10, EpochSeconds.fromInstant(Now))
       _ <- choose(db, editor, IndexingChoice.Disable)
-      pinned <- db.transaction(c => shared.store.visible(c, query, restored))
+      pinned <- db.transaction(c => indexed.store.visible(c, query, restored))
       _ = assert(!pinned)
       fresh <- page(shared, RetrievalMode.Semantic, List(key.qualified), 0L).map(_.hits.head)
       _ = assertEquals(fresh.version, s"3/${projection.id}")
@@ -117,18 +124,20 @@ class IndexingPreferencesTest extends ContractSuite {
       _ <- Migrations.initialize(db, Activity)
       key = QualifiedId.decodeKey("p:a")
       inputs = new ConcurrentLinkedQueue[String]()
-      legacy = retrieval(db, inputs, scoped = false)
+      unbound = new Indexed(db, inputs, scoped = false, None)
+      legacy = unbound.retrieval
       items = new PostgresItemRepository(db)
-      _ <- legacy.initialize(Vector.empty)
+      _ <- db.transaction(unbound.store.initialize)
       _ <- items.commit(op(key.qualified, document = doc("witness prior")), creator, Now)
       prior <- items.current(key).map(_.get)
-      _ <- db.transaction(c => legacy.store.put(c, legacy.project(prior).copy(owners = Set.empty)))
+      _ <- db.transaction(c => unbound.store.put(c, projection.project(prior).copy(owners = Set.empty)))
       processed <- once(legacy); _ = assert(processed)
       _ <- items.commit(op(key.qualified, 1L, doc("witness current")), Alice, Later)
       // Model an incomplete legacy history while leaving the retained generation and authoritative head intact.
       _ <- db.transaction(c => Sql.update(c, "DELETE FROM item_revisions WHERE project_id = ? AND item_id = ? AND revision = 1", key.project, key.item))
-      shared = retrieval(db, inputs)
-      _ <- new PostgresItemRepository(db, Some(shared)).initializeProjection()
+      indexed = new Indexed(db, inputs, scoped = true, None)
+      shared = indexed.retrieval
+      _ <- indexed.repo.initializeProjection()
       _ <- page(shared, RetrievalMode.Lexical, List(key.qualified), 0L)
       _ <- page(shared, RetrievalMode.Semantic, Nil, 1L)
       refreshed <- once(shared); _ = assert(refreshed)

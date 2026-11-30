@@ -1,4 +1,4 @@
-package haystack.storage
+package haystack.storage.postgres
 
 import cats.effect.IO
 import haystack.domain.{Fault,ItemKey,OperationDigest,QualifiedId}

@@ -6,7 +6,8 @@ import haystack.api
 import haystack.application.ItemService
 import haystack.auth.{AccountService,Auth}
 import haystack.retrieval.{HaystackRetrieval,ProjectionPolicy}
-import haystack.storage.{ContractSuite,Migrations,PostgresItemRepository,TestSupport}
+import haystack.storage.{ContractSuite,TestSupport}
+import haystack.storage.postgres.{Migrations,PostgresItemRepository,PostgresStorage}
 import io.circe.Json
 import java.nio.file.{Files,Path}
 import org.http4s.{Header,Method,Request,Status,Uri}
@@ -50,12 +51,14 @@ class RetrievalSurfaceTest extends ContractSuite {
       _<-Migrations.initialize(db,TestSupport.Activity)
       auth=Auth.load(config(dir))
       hub<-LiveHub.create
-      accounts=new AccountService(db,()=>auth,imperative)
-      profiled=new PostgresRetrieval("haystack",Some(RetrievalProfile(space,policy.id)))
-      configured=new HaystackRetrieval(db,policy,profiled,Some(embedding(IO.pure(vector))),4)
-      failing=new HaystackRetrieval(db,policy,profiled,Some(embedding(IO.raiseError(RetrievalError("model-http",ProviderCanary)))),4)
-      lexical=new HaystackRetrieval(db,policy,new PostgresRetrieval("haystack",None),None,4)
-      repository=new PostgresItemRepository(db,Some(configured))
+      accounts=new AccountService(PostgresStorage.accounts(db),()=>auth,imperative)
+      profile=Some(RetrievalProfile(space,policy.id))
+      profiled=new PostgresStorage(db,policy,new PostgresRetrieval("haystack",profile),None)
+      unprofiled=new PostgresStorage(db,policy,new PostgresRetrieval("haystack",None),None)
+      configured=new HaystackRetrieval(policy,profile,profiled.index,profiled.background,Some(embedding(IO.pure(vector))),4)
+      failing=new HaystackRetrieval(policy,profile,profiled.index,profiled.background,Some(embedding(IO.raiseError(RetrievalError("model-http",ProviderCanary)))),4)
+      lexical=new HaystackRetrieval(policy,None,unprofiled.index,unprofiled.background,None,4)
+      repository=profiled.items
       _<-repository.initializeProjection()
       // Committed and queued, never published: no worker runs in this suite.
       _<-repository.commit(TestSupport.op("p:a",document=TestSupport.doc("harbour notes")),TestSupport.Bot,TestSupport.Now)
@@ -176,10 +179,11 @@ class RetrievalSurfaceTest extends ContractSuite {
       def start():IO[(Http,PostgresItemRepository)]=for {
         auth<-IO.blocking(Auth.load(config(dir)))
         hub<-LiveHub.create
-        retrieval=new HaystackRetrieval(db,policy,new PostgresRetrieval("haystack",None,IndexingService.Haystack,indexing),None,4)
-        repo=new PostgresItemRepository(db,Some(retrieval),Some(indexing))
+        storage=PostgresStorage(db,policy,None,indexing)
+        retrieval=new HaystackRetrieval(policy,None,storage.index,storage.background,None,4)
+        repo=storage.items
         _<-repo.initializeProjection()
-        accounts=new AccountService(db,()=>auth,imperative)
+        accounts=new AccountService(storage.accounts,()=>auth,imperative)
       } yield (new Http(()=>auth,new ItemService(repo,(_,_)=>IO.unit),hub,None,retrieval,accounts),repo)
       def browseKeys(http:Http,query:String):List[String]={
         val search=api.SearchRequest(query,Some("p"),10,None,api.SearchSort("key","asc"))
