@@ -266,7 +266,8 @@ clamping. An unconfirmed level is `"unresolved"`, not `"off"`.
 Explicit overrides and reviewer models must be in `allowedModels` (or the
 allowlist must be disabled with `"allowedModels": null`). Independently,
 `latestModelsOnly` (default `true`) rejects older generations for inherited
-and explicit models, reviewers, and reused agents. A model is older only if
+and explicit models, reviewers, and reused agents, except the governing session's
+current provider/model identity (regardless of thinking level). A model is older only if
 the governing registry has an available, strictly newer version of the same
 recognized family and serving variant on that provider route. Unrecognized
 IDs and floating aliases are not retired. No model is switched automatically.

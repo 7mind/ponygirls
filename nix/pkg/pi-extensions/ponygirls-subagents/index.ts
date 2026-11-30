@@ -120,7 +120,6 @@ interface SessionBinding {
   historyAbort: AbortController;
   /** Parent-provider registry remains usable during a bounded reload handoff. */
   providerActive: boolean;
-  /** The governing session's model at its latest tool call (what children inherit). */
   model: ResolvedModel | null;
   modelRegistry: ExtensionContext["modelRegistry"];
   backends: BackendRegistry;
@@ -391,10 +390,14 @@ export default function (pi: ExtensionAPI): void {
     return binding;
   }
 
+  function currentModel(ctx: ExtensionContext): ResolvedModel | null {
+    return ctx.model ? { provider: ctx.model.provider, id: ctx.model.id, thinkingLevel: pi.getThinkingLevel() } : null;
+  }
+
   /** Bind and record the governing model children inherit at this call. */
   function governing(ctx: ExtensionContext): SessionBinding {
     const binding = bindingFor(ctx);
-    binding.model = ctx.model ? { provider: ctx.model.provider, id: ctx.model.id, thinkingLevel: pi.getThinkingLevel() } : null;
+    binding.model = currentModel(ctx);
     if (binding.modelRegistry !== ctx.modelRegistry) binding.supervisor.refreshBackendAuthority();
     binding.backends = backends;
     binding.modelRegistry = ctx.modelRegistry;
@@ -778,10 +781,15 @@ export default function (pi: ExtensionAPI): void {
       const sessionId = ctx.sessionManager.getSessionId();
       const retiring = sessionId ? durableBindings.get(join(agentBaseDir(), "subagents", sessionId))?.retiring : null;
       if (retiring) await retiring;
-      bindingFor(ctx);
+      bindingFor(ctx).model = currentModel(ctx);
     } catch (e) {
       ctx.ui.notify(`subagents unavailable: ${(e as Error).message}`, "error");
     }
+  });
+
+  pi.on("model_select", (_event, ctx) => {
+    const binding = bindings.get(ctx.sessionManager.getSessionId());
+    if (binding) binding.model = currentModel(ctx);
   });
 
   // What pi loaded for this run is what children can be handed.

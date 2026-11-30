@@ -41,9 +41,10 @@ function setup(t: TestContext, configure: (policy: SupervisorPolicy) => void) {
   configure(policy);
   const workers: AdmissionWorker[] = [];
   const backends = new BackendRegistry();
+  const governor = { ...testGovernor(), cwd: dir, model: latest };
   const sup = new Supervisor({
     rootId: "latest-models", rootDir: dir, store: new InMemoryRunStore("latest-models"), policy,
-    governor: () => ({ ...testGovernor(), cwd: dir, model: older }),
+    governor: () => governor,
     availableModels: () => catalogue,
     backends: () => backends,
     workerFactory: () => {
@@ -56,13 +57,12 @@ function setup(t: TestContext, configure: (policy: SupervisorPolicy) => void) {
     await sup.shutdown();
     rmSync(dir, { recursive: true, force: true });
   });
-  return { sup, catalogue, workers, backends };
+  return { sup, catalogue, workers, backends, governor };
 }
 
 // Blackbox group: commands and provider-admission calls through the worker port, without inference.
-test("default rejects older inherited, explicit and panel models before admitting an identity", async (t) => {
+test("default rejects older explicit and panel models other than the root model before admitting an identity", async (t) => {
   const { sup, workers } = setup(t, (p) => { p.allowedModels = null; });
-  await assert.rejects(sup.spawn("governor", params, "inherited"), denied);
   await assert.rejects(sup.spawn("governor", { ...params, model: older }, "explicit"), denied);
   await assert.rejects(sup.spawn("governor", {
     ...params,
@@ -76,6 +76,22 @@ test("default rejects older inherited, explicit and panel models before admittin
   assert.deepEqual(await workers[0]!.admit(latest, child.agentId, child.taskRunId), { ok: true });
 });
 
+for (const explicit of [false, true]) {
+  test(`current root model permits ${explicit ? "explicit selection" : "inheritance"} and provider requests`, async (t) => {
+    const { sup, workers, governor } = setup(t, (p) => { p.allowedModels = explicit ? [older] : []; });
+    governor.model = { ...older, thinkingLevel: "high" };
+    const child = await sup.spawn("governor", { ...params, ...(explicit ? { model: older } : {}) }, "root-model");
+    assert.equal(sup.list("governor")[0]!.model, "openai-codex/gpt-6.1-sol");
+    const selected = explicit ? older : governor.model;
+    assert.deepEqual(await workers[0]!.admit(selected, child.agentId, child.taskRunId), { ok: true });
+    governor.model = { ...older, provider: "other-provider" };
+    const next = await workers[0]!.admit(selected, child.agentId, child.taskRunId);
+    assert.equal(next.ok, false);
+    assert.match(next.error!, denied);
+    await assert.rejects(sup.sendMessage("governor", child.agentId, "task", "next", {}, "other-root"), denied);
+  });
+}
+
 test("opt-out permits an older generation, but does not widen the explicit allowlist", async (t) => {
   const { sup, workers } = setup(t, (p) => { p.latestModelsOnly = false; p.allowedModels = [older]; });
   await assert.rejects(sup.spawn("governor", { ...params, model: latest }, "not-approved"), /not in root allowlist/);
@@ -85,9 +101,9 @@ test("opt-out permits an older generation, but does not widen the explicit allow
 });
 
 test("a new catalogue generation prevents future requests, nested inheritance and same-model task reuse", async (t) => {
-  const { sup, catalogue, workers } = setup(t, (p) => { p.nesting = true; p.maxDepth = 2; });
+  const { sup, catalogue, workers } = setup(t, (p) => { p.nesting = true; p.maxDepth = 2; p.allowedModels = [older]; });
   catalogue.pop();
-  const child = await sup.spawn("governor", params, "before-release");
+  const child = await sup.spawn("governor", { ...params, model: older }, "before-release");
   const worker = workers[0]!;
   assert.deepEqual(await worker.admit(older, child.agentId, child.taskRunId), { ok: true });
   catalogue.push(latest);
@@ -102,7 +118,7 @@ test("a new catalogue generation prevents future requests, nested inheritance an
 
 // Regression: a model catalogue update affects new requests, not already-admitted backend results.
 test("an admitted native backend request can finish after its model is superseded", async (t) => {
-  const { sup, catalogue, workers, backends } = setup(t, () => {});
+  const { sup, catalogue, workers, backends } = setup(t, (p) => { p.allowedModels = [older]; });
   catalogue.pop();
   backends.register({
     version: 1,
@@ -128,7 +144,7 @@ test("an admitted native backend request can finish after its model is supersede
       };
     },
   });
-  const { agentId, taskRunId } = await sup.spawn("governor", params, "backend-before-release");
+  const { agentId, taskRunId } = await sup.spawn("governor", { ...params, model: older }, "backend-before-release");
   const worker = workers[0]!;
   assert.deepEqual(await worker.admit(older, agentId, taskRunId), { ok: true });
   assert.equal(await worker.backend(agentId, taskRunId, "start"), "started");
