@@ -34,6 +34,7 @@ chronicle.ProblemPassagesTest
 chronicle.ProblemsPublicationTest
 chronicle.ProvenanceTest
 chronicle.ProviderUsageTest
+chronicle.ReadBudgetTest
 chronicle.ReadSourcesTest
 chronicle.RecordedYoloProfileTest
 chronicle.RevisionSortAnchorTest
