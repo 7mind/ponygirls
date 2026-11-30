@@ -7,6 +7,7 @@ import haystack.query.{SearchInput, SearchSort}
 import haystack.storage.*
 import haystack.storage.TestSupport.*
 import java.time.Instant
+import ponygirls.storage.{StorageFailure, StorageFailureClass}
 
 final case class ServiceFixture(service: ItemService, repo: ItemRepository, clock: Ref[IO, Instant], changed: Ref[IO, Vector[(String, Long)]]) {
   def put(key: String = "p:a", document: String = doc(), expected: Long = 0L, id: String = requestId(), principal: Principal = Alice): IO[CommitSuccess] =
@@ -24,6 +25,44 @@ abstract class ServiceContract(adapter: RepositoryAdapter) extends ContractSuite
       service = new ItemService(repo, (key, revision) => changes.update(_ :+ (key -> revision)), clock.get)
       _ <- body(ServiceFixture(service, repo, clock, changes))
     } yield () })
+  }
+  /** As `check`, with the service over a repository that fails where the case says; the fixture's repository is the
+    * one beneath it. */
+  def failing(name: String)(body: (ServiceFixture, StoreFailures) => IO[Unit]): Unit = test(name + " [" + adapter.label + "]") {
+    run(adapter.resource.use { repo => for {
+      clock <- Ref.of[IO, Instant](Now)
+      changes <- Ref.of[IO, Vector[(String, Long)]](Vector.empty)
+      failures <- IO(new StoreFailures)
+      service = new ItemService(new FailingItems(repo, failures), (key, revision) => changes.update(_ :+ (key -> revision)), clock.get)
+      _ <- body(ServiceFixture(service, repo, clock, changes), failures)
+    } yield () })
+  }
+  failing("a failure of the store is raised as the store raised it, whatever its class, and notifies nobody: after one that left nothing the same request commits and notifies once; after an unknown outcome that took effect it is a replay, which never notifies") { (f, failures) =>
+    val unknown = StorageFailure(StorageFailureClass.OutcomeUnknown, None)
+    def notified(key: String): IO[Vector[(String, Long)]] = f.changed.get.map(_.filter(_._1 == key))
+    for {
+      _ <- StorageFailureClass.values.toVector.zipWithIndex.traverse_ { (failureClass, i) =>
+        val failure = StorageFailure(failureClass, None); val key = s"p:refused$i"; val id = requestId()
+        for {
+          _ <- failures.failNext(StorageOperation.ItemCommit, failure, FailurePoint.Refused)
+          refused <- f.put(key = key, id = id).attempt; _ = assertEquals(refused, Left(failure))
+          held <- f.repo.current(QualifiedId.decodeKey(key)); told <- notified(key)
+          _ = assertEquals((held, told), (None, Vector.empty), failureClass.code)
+          again <- f.put(key = key, id = id); told <- notified(key)
+          _ = assertEquals((again.revision, again.replayed, told), (1L, false, Vector(key -> 1L)), failureClass.code)
+        } yield ()
+      }
+      id <- IO(requestId())
+      _ <- failures.failNext(StorageOperation.ItemCommit, unknown, FailurePoint.AfterCommit)
+      failed <- f.put(key = "p:unknown", id = id).attempt; _ = assertEquals(failed, Left(unknown))
+      held <- f.repo.current(ItemKey("p", "unknown")); _ = assertEquals(held.map(_.revision), Some(1L))
+      replay <- f.put(key = "p:unknown", id = id); told <- notified("p:unknown")
+      _ = assertEquals((replay.revision, replay.replayed, told), (1L, true, Vector.empty))
+      // A read that the store fails leaves nothing behind and answers when it is made again.
+      _ <- failures.failNext(StorageOperation.ItemRead, unknown, FailurePoint.Refused)
+      read <- f.service.get("p:unknown").attempt; _ = assertEquals(read.left.toOption, Some(unknown))
+      again <- f.service.get("p:unknown"); _ = assertEquals(again.revision, 1L)
+    } yield ()
   }
   check("exact big integers/decimals/prototype keys and all JSON roots survive service") { f =>
     Vector("9007199254740993", "0.123456789012345678901", "null", "true", "[null,1.00e2]", "{\"__proto__\":9007199254740993,\"constructor\":{\"prototype\":-0}}").zipWithIndex.traverse_ { case (fields, i) => for {

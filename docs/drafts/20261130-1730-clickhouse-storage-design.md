@@ -6,6 +6,9 @@ in `docs/drafts/20261130-1730-clickhouse-storage-design/` (`README.md` there lis
 
 ## 0. Summary
 
+*Corrected by the implementation on 2026-11-30 in five points: section 11. The sections they concern are left as they
+were written.*
+
 Revised twice on 2026-11-30 after review. First: the restart branch of the commit protocol (5.2), the staging of
 vectors (5.6), what `prefilter` does to the vector index (2.6) and the throughput figure (5.9). Second: staged batches
 of a publication (5.7), the cost of a contiguous scope (2.6), and the figures of P11 and P12. Latencies were measured
@@ -687,33 +690,80 @@ The slot protocol itself (one block, a token, a read-back) carries over; its cos
 
 Sentences the design cannot keep as written, or keeps only at a cost. Each with a proposal.
 
-| # | Port, sentence | Problem | Proposal |
-|---|---|---|---|
-| P1 | `RetrievalStore.unit`: "absent when it fails, whether `work` threw or the store could not run or finish the unit". `SearchStore`: "durable together when its effect succeeds, or not at all". `ChatStore.transaction`, `Metadata.transaction` and `AccountStorage.transaction` speak only of a `work` that fails (kept: such a unit never commits) and are silent on a store that fails | When the commit's `INSERT` was sent and the server stops answering, the adapter cannot say "absent" before the unit's deadline (5.2, step 6). PostgreSQL cannot either when the connection dies during `COMMIT` (inferred, not tested) | Say everywhere what `ItemRepository` already says: a failure of the store itself "leaves the outcome unknown (the whole commit, or nothing)", with a fixed code (`outcome-unknown`) through `failureCode` / `afterCommit` |
-| P2 | `ChatTransaction.lockRoom`: "locked against every other `lockRoom` … until the transaction ends"; `AccountSessions.lockOwners`; `ItemRepository`: commits of one item "are decided one after another"; `RootMigrationStore.exclusive`: "Another unit waits for it" and "no other unit of work of the store reads or writes the binding meanwhile" | In one process: kept, by the queue. Between processes nothing waits: the later unit fails with `conflict-with-writer`, also when it touched other rows. Reads by another process cannot be excluded at all | State exclusion as its effect: "of two units that …, one takes effect after the other, or one fails with the store's conflict". For `exclusive`: "no other unit commits a change of the binding meanwhile; a unit that read it and commits later is refused" |
-| P3 | Every unit-of-work port (`RetrievalStore.unit`, `ChatStore.transaction`, `AccountStorage.transaction`, `Metadata.transaction`, `SearchStore.transaction`) | None says whether a unit only reads. The adapter must then queue every unit, and a search holds the queue while it runs | Add a read-only entry point to each (`read[A](work)`), or a flag. Reads then run on snapshots, in parallel |
-| P4 | `HaystackStorage.background`: "so that requests and the reload of the accounts never wait behind the worker"; `Metadata.background`; `SearchStore.indexing` | The worker's units share the one queue. Its vectors do not (they are staged), but each `claim`, `accept`, `publish` is a unit in front of requests | Reword to a bound: "wait behind at most one unit of the worker". The conditional wording ("where the backend separates one") already allows it |
-| P5 | `HaystackStorage.migrate`: "refused … and left unchanged", "All or nothing". `RootBindingStore.migrate`: "takes effect completely or not at all" | A layout change is several statements (`CREATE TABLE`, `ALTER … ADD COLUMN`) and I found no way to make them one (the transactions page names none; not tested). A failed run leaves tables or columns behind | "For every reader nothing changes and the layout version stays; what a failed run created is kept and used by the next". Migrations are written as repeatable steps and one commit of the version row |
-| P6 | `RootMigrationStore`: "the store must show no other client connected to it: `migration-active-clients`" | HTTP has no connected clients; the server knows running statements and the sessions registered since its start, not who is alive | Replace the sample by a fence: the migration's first commit raises a store epoch that every writer's block must name (a fourth `CHECK`, not tried), so an older process cannot commit afterwards. Stronger than a sample. `RootMigrationDatabase`'s "name and number the store has for itself" can be the database's name and UUID (the `default` database is Atomic and has one: an ad-hoc query, not a result file) |
-| P7 | `RetrievalUnit`: "not expired at the query's own `now` (compared exactly, no rounding)", `EpochSeconds(BigDecimal)` | The widest decimal has 76 digits. `Decimal(76, 38)` compared exactly 1e-38 apart `[O E13 F]`; a value with more than 38 fractional digits or above 10^38 cannot be stored | Bound `EpochSeconds` in the port (digits before and after the point), as `Vectors` and the lease already are bounded |
-| P8 | `RetrievalUnit.search`: "hits are ordered by score"; the Chronicle inventory 4.12 (ranking, `websearch` syntax, stemming as observable results) | **Decided by Q254** (6.1): ranking and the lexical query language are backend-defined, and cursors name the rule that produced them. ClickHouse has no rank function and no stemming in the index: this store's score is a count of matched words and `run` does not find `running` | Give this store's rule a name of its own in cursors and say it in the adapter's Scaladoc |
-| P9 | `RetrievalUnit.search`: the semantic leg "(a store may find them through an approximate index where it says so, and then miss some)" | The permission does not help: under a scope ClickHouse's index either answers before the scope is applied (too few rows, or none) or is not used (2.6). This store's semantic leg is exact and costs a scan | The adapter says: exact; a scan of all vectors of the dimension's table, 0.5 to 1.4 s per GiB on 4 CPUs as measured; only a scope that is contiguous in the order of source ids and small is cheaper, at 2 to 4 ms per MiB of its vectors (P16, Q7). `max_limit_for_vector_search_queries` matters only if the index is used later |
-| P10 | All "durable when the effect ends/succeeds" sentences | Kept only with `fsync` of every part: 5 to 15 ms per commit here, and not tested against power loss | Owner decision (Q3) |
-| P11 | `ChatTransaction.seen`, `touch`, `markRead` ("Takes no lock on the room"); `reattach` ("a pull, which holds no room lock, …") | Not false. But every pull of every participant becomes a writing unit in the service's one queue: the unit E16 measured as "pull" (opening read, one read, commit, read-back), 22 to 38 ms each, so 26 to 45 pulls per second for the whole service with nothing else in the queue. It is the dominant write load of Blabber | Say that acknowledgements are monotone and may be recorded late, so that the adapter can commit several in one block; or accept the cost |
-| P12 | `HaystackStorage.initializeProjection`: "Item by item, each with its projection in one unit of work" | One writing unit per item whose projection changes. No such unit was measured; it lies between E16's smallest unit (22 to 38 ms) and its Haystack item commit (4 reads, 3 chunks staged, 6 rows: 42 to 66 ms), which it resembles more. 10 000 items are then 4 to 6 minutes at the least and 7 to 11 minutes by the second figure, after a policy change. Items whose projection is unchanged cost their reads only | Allow a bounded batch of items per unit |
-| P13 | `Metadata` (Scaladoc): "Lock order: root lease -> process exclusion -> quota advisory -> artifact rows -> receipts/grants" | Names PostgreSQL's mechanisms in a port (rule R2) | "Mutators run one after another; a quota sum or a session count is of the state the mutator writes to" |
-| P14 | `RetrievalUnit.claim`: "measured on the store's clock" | Kept on one node. On a cluster it is one replica's clock | Nothing now; a note for the replicated case |
-| P15 | Chronicle inventory 7.1: "a claimer never waits for another claimer, for an ingest or for a publication"; 7.3: a renewal's latency "bounded independently of every other load on the store" | In a process a claim or a renewal waits behind the unit in front of it (publication batches are not units). ClickHouse has no reserved lane: a stalled server delays renewals with everything else | 7.1: "waits at most for one short unit; between processes it never waits and may be refused". 7.3: the bound is the queue's; or renewals outside the log (5.6) |
+| # | Port, sentence | Problem | Proposal | Slice S2-P (2026-11-30) |
+|---|---|---|---|---|
+| P1 | `RetrievalStore.unit`: "absent when it fails, whether `work` threw or the store could not run or finish the unit". `SearchStore`: "durable together when its effect succeeds, or not at all". `ChatStore.transaction`, `Metadata.transaction` and `AccountStorage.transaction` speak only of a `work` that fails (kept: such a unit never commits) and are silent on a store that fails | When the commit's `INSERT` was sent and the server stops answering, the adapter cannot say "absent" before the unit's deadline (5.2, step 6). PostgreSQL cannot either when the connection dies during `COMMIT` (inferred, not tested) | Say everywhere what `ItemRepository` already says: a failure of the store itself "leaves the outcome unknown (the whole commit, or nothing)", with a fixed code (`outcome-unknown`) through `failureCode` / `afterCommit` | **Adopted, differently** for `RetrievalStore.unit`, `AccountStorage.transaction`, `HaystackStorage`, `ItemRepository` (6.2). **Open**: `SearchStore`, `ChatStore`, `Metadata` |
+| P2 | `ChatTransaction.lockRoom`: "locked against every other `lockRoom` … until the transaction ends"; `AccountSessions.lockOwners`; `ItemRepository`: commits of one item "are decided one after another"; `RootMigrationStore.exclusive`: "Another unit waits for it" and "no other unit of work of the store reads or writes the binding meanwhile" | In one process: kept, by the queue. Between processes nothing waits: the later unit fails with `conflict-with-writer`, also when it touched other rows. Reads by another process cannot be excluded at all | State exclusion as its effect: "of two units that …, one takes effect after the other, or one fails with the store's conflict". For `exclusive`: "no other unit commits a change of the binding meanwhile; a unit that read it and commits later is refused" | **Adopted** for `ItemRepository` and `AccountSessions.lockOwners`. **Open**: `ChatTransaction.lockRoom`, `RootMigrationStore.exclusive` |
+| P3 | Every unit-of-work port (`RetrievalStore.unit`, `ChatStore.transaction`, `AccountStorage.transaction`, `Metadata.transaction`, `SearchStore.transaction`) | None says whether a unit only reads. The adapter must then queue every unit, and a search holds the queue while it runs | Add a read-only entry point to each (`read[A](work)`), or a flag. Reads then run on snapshots, in parallel | **Adopted, differently** for `RetrievalStore` and `AccountStorage`: `read[A](work)` over the split views `RetrievalReads` and `AccountReads` (6.2). **Open**: `ChatStore`, `Metadata`, `SearchStore` |
+| P4 | `HaystackStorage.background`: "so that requests and the reload of the accounts never wait behind the worker"; `Metadata.background`; `SearchStore.indexing` | The worker's units share the one queue. Its vectors do not (they are staged), but each `claim`, `accept`, `publish` is a unit in front of requests | Reword to a bound: "wait behind at most one unit of the worker". The conditional wording ("where the backend separates one") already allows it | **Adopted, differently** for `HaystackStorage.background` (6.2). **Open**: `Metadata.background`, `SearchStore.indexing` |
+| P5 | `HaystackStorage.migrate`: "refused … and left unchanged", "All or nothing". `RootBindingStore.migrate`: "takes effect completely or not at all" | A layout change is several statements (`CREATE TABLE`, `ALTER … ADD COLUMN`) and I found no way to make them one (the transactions page names none; not tested). A failed run leaves tables or columns behind | "For every reader nothing changes and the layout version stays; what a failed run created is kept and used by the next". Migrations are written as repeatable steps and one commit of the version row | **Adopted** for `HaystackStorage.migrate`. **Open**: `RootBindingStore.migrate` |
+| P6 | `RootMigrationStore`: "the store must show no other client connected to it: `migration-active-clients`" | HTTP has no connected clients; the server knows running statements and the sessions registered since its start, not who is alive | Replace the sample by a fence: the migration's first commit raises a store epoch that every writer's block must name (a fourth `CHECK`, not tried), so an older process cannot commit afterwards. Stronger than a sample. `RootMigrationDatabase`'s "name and number the store has for itself" can be the database's name and UUID (the `default` database is Atomic and has one: an ad-hoc query, not a result file) | **Open** (Manure) |
+| P7 | `RetrievalUnit`: "not expired at the query's own `now` (compared exactly, no rounding)", `EpochSeconds(BigDecimal)` | The widest decimal has 76 digits. `Decimal(76, 38)` compared exactly 1e-38 apart `[O E13 F]`; a value with more than 38 fractional digits or above 10^38 cannot be stored | Bound `EpochSeconds` in the port (digits before and after the point), as `Vectors` and the lease already are bounded | **Adopted**: `EpochSeconds` has at most 38 digits before and 38 after the decimal point; `put`, `search` and `visible` refuse more as `invalid` on both stores (the one change of PostgreSQL's behaviour in the slice) |
+| P8 | `RetrievalUnit.search`: "hits are ordered by score"; the Chronicle inventory 4.12 (ranking, `websearch` syntax, stemming as observable results) | **Decided by Q254** (6.1): ranking and the lexical query language are backend-defined, and cursors name the rule that produced them. ClickHouse has no rank function and no stemming in the index: this store's score is a count of matched words and `run` does not find `running` | Give this store's rule a name of its own in cursors and say it in the adapter's Scaladoc | **Open** (a statement of the ClickHouse adapter) |
+| P9 | `RetrievalUnit.search`: the semantic leg "(a store may find them through an approximate index where it says so, and then miss some)" | The permission does not help: under a scope ClickHouse's index either answers before the scope is applied (too few rows, or none) or is not used (2.6). This store's semantic leg is exact and costs a scan | The adapter says: exact; a scan of all vectors of the dimension's table, 0.5 to 1.4 s per GiB on 4 CPUs as measured; only a scope that is contiguous in the order of source ids and small is cheaper, at 2 to 4 ms per MiB of its vectors (P16, Q7). `max_limit_for_vector_search_queries` matters only if the index is used later | **Open** (a statement of the ClickHouse adapter) |
+| P10 | All "durable when the effect ends/succeeds" sentences | Kept only with `fsync` of every part: 5 to 15 ms per commit here, and not tested against power loss | Owner decision (Q3) | **Open** (Q3) |
+| P11 | `ChatTransaction.seen`, `touch`, `markRead` ("Takes no lock on the room"); `reattach` ("a pull, which holds no room lock, …") | Not false. But every pull of every participant becomes a writing unit in the service's one queue: the unit E16 measured as "pull" (opening read, one read, commit, read-back), 22 to 38 ms each, so 26 to 45 pulls per second for the whole service with nothing else in the queue. It is the dominant write load of Blabber | Say that acknowledgements are monotone and may be recorded late, so that the adapter can commit several in one block; or accept the cost | **Open** (Blabber) |
+| P12 | `HaystackStorage.initializeProjection`: "Item by item, each with its projection in one unit of work" | One writing unit per item whose projection changes. No such unit was measured; it lies between E16's smallest unit (22 to 38 ms) and its Haystack item commit (4 reads, 3 chunks staged, 6 rows: 42 to 66 ms), which it resembles more. 10 000 items are then 4 to 6 minutes at the least and 7 to 11 minutes by the second figure, after a policy change. Items whose projection is unchanged cost their reads only | Allow a bounded batch of items per unit | **Adopted** (the wording; PostgreSQL keeps one item per unit) |
+| P13 | `Metadata` (Scaladoc): "Lock order: root lease -> process exclusion -> quota advisory -> artifact rows -> receipts/grants" | Names PostgreSQL's mechanisms in a port (rule R2) | "Mutators run one after another; a quota sum or a session count is of the state the mutator writes to" | **Open** (Manure) |
+| P14 | `RetrievalUnit.claim`: "measured on the store's clock" | Kept on one node. On a cluster it is one replica's clock | Nothing now; a note for the replicated case | Left as it is |
+| P15 | Chronicle inventory 7.1: "a claimer never waits for another claimer, for an ingest or for a publication"; 7.3: a renewal's latency "bounded independently of every other load on the store" | In a process a claim or a renewal waits behind the unit in front of it (publication batches are not units). ClickHouse has no reserved lane: a stalled server delays renewals with everything else | 7.1: "waits at most for one short unit; between processes it never waits and may be refused". 7.3: the bound is the queue's; or renewals outside the log (5.6) | **Open** (Chronicle) |
 
-| P16 | `RetrievalUnit` ("Sources": ids "are opaque"; "Scope": an audience is a set of labels) | Nothing tells the store which sources share scopes, so it cannot keep the vectors of one scope together, and a scattered scope costs a scan of every vector of the table (2.6). PostgreSQL's index walk does not have this cost | An optional clustering key in `SourceProjection` (what the service's scopes are made of: an owner, a room), used for physical order only; or the statement that sources of one audience share an id prefix, which Blabber's ids already do. What it buys is limited: a contiguous scope is read by one thread at 2 to 4 ms per MiB of its vectors, so it helps scopes of tens of MiB and not a tenth of a large table on a many-core server (2.6) |
-| P17 | `ChatTransaction.lockParticipants` ("against every other write of them until the transaction ends"), `lockOrCreateRoom`; `lockDirectory` of the account repositories (README: "an installation of the declared directory under the directory lock"); `IndexingPreferences.lock` ("no other transaction changes that preference until this one ends") | The same as P2: kept in one process by the queue; between processes nothing waits and the later commit fails `conflict-with-writer`, whatever it touched | As P2: state the effect, not the wait |
-| P18 | `HaystackStorage.migrate`: "concurrent calls take effect one after another". `RootBindingStore.migrate`: "one such run at a time" | Two processes can run their layout statements at the same time (each statement must therefore be repeatable); only the commit of the version row is decided, by its slot: one lands, the other fails `conflict-with-writer` | "Of concurrent calls one takes effect; another fails with the store's conflict and, run again, finds the work done" |
-| P21 | Chronicle inventory 7.4: "work of a superseded attempt cannot land after its successor started" | Its rows can reach the disk at any time (an `INSERT` the client gave up is finished by the server, 2.8). They cannot become visible, because nothing can record their stage any more (5.7) | "… cannot become visible after its successor started"; the collector removes what landed |
-| P19 | Every unit-of-work port; no sentence today | A unit must commit within the `not_stale` bound of its opening read (60 s): a longer one is refused by the server, `unit-too-long`. PostgreSQL has no such limit | State a bound on a unit's duration in each port, with the code. Long work is already outside units (publication batches, `reproject` "in bounded steps") |
-| P20 | Every unit-of-work port; `ChatTransaction.expire`, `RetrievalUnit.purge`, `MetadataTxn.delete`, Chronicle's purge and cascades | A unit can change at most 1 048 449 row versions and 256 MiB (one block, 2.1): a larger one is refused before it is sent, `unit-too-large`. PostgreSQL has no such limit. Staged rows do not count | State the bound, with the code; let operations that can be large proceed in parts (`expire` already returns counts and can be called again) |
+| P16 | `RetrievalUnit` ("Sources": ids "are opaque"; "Scope": an audience is a set of labels) | Nothing tells the store which sources share scopes, so it cannot keep the vectors of one scope together, and a scattered scope costs a scan of every vector of the table (2.6). PostgreSQL's index walk does not have this cost | An optional clustering key in `SourceProjection` (what the service's scopes are made of: an owner, a room), used for physical order only; or the statement that sources of one audience share an id prefix, which Blabber's ids already do. What it buys is limited: a contiguous scope is read by one thread at 2 to 4 ms per MiB of its vectors, so it helps scopes of tens of MiB and not a tenth of a large table on a many-core server (2.6) | **Open** |
+| P17 | `ChatTransaction.lockParticipants` ("against every other write of them until the transaction ends"), `lockOrCreateRoom`; `lockDirectory` of the account repositories (README: "an installation of the declared directory under the directory lock"); `IndexingPreferences.lock` ("no other transaction changes that preference until this one ends") | The same as P2: kept in one process by the queue; between processes nothing waits and the later commit fails `conflict-with-writer`, whatever it touched | As P2: state the effect, not the wait | **Adopted** for the directory lock of the account repositories and `AccountStore.installDeclared`, and for `IndexingPreferences.lock`. **Open**: `ChatTransaction.lockParticipants`, `lockOrCreateRoom` |
+| P18 | `HaystackStorage.migrate`: "concurrent calls take effect one after another". `RootBindingStore.migrate`: "one such run at a time" | Two processes can run their layout statements at the same time (each statement must therefore be repeatable); only the commit of the version row is decided, by its slot: one lands, the other fails `conflict-with-writer` | "Of concurrent calls one takes effect; another fails with the store's conflict and, run again, finds the work done" | **Adopted** for `HaystackStorage.migrate`. **Open**: `RootBindingStore.migrate` |
+| P21 | Chronicle inventory 7.4: "work of a superseded attempt cannot land after its successor started" | Its rows can reach the disk at any time (an `INSERT` the client gave up is finished by the server, 2.8). They cannot become visible, because nothing can record their stage any more (5.7) | "… cannot become visible after its successor started"; the collector removes what landed | **Open** (Chronicle) |
+| P19 | Every unit-of-work port; no sentence today | A unit must commit within the `not_stale` bound of its opening read (60 s): a longer one is refused by the server, `unit-too-long`. PostgreSQL has no such limit | State a bound on a unit's duration in each port, with the code. Long work is already outside units (publication batches, `reproject` "in bounded steps") | **Adopted** for `RetrievalUnit` and `RetrievalStore`, `AccountStorage`, `HaystackStorage` and `ItemRepository`. **Open**: the ports of Blabber, Manure and Chronicle |
+| P20 | Every unit-of-work port; `ChatTransaction.expire`, `RetrievalUnit.purge`, `MetadataTxn.delete`, Chronicle's purge and cascades | A unit can change at most 1 048 449 row versions and 256 MiB (one block, 2.1): a larger one is refused before it is sent, `unit-too-large`. PostgreSQL has no such limit. Staged rows do not count | State the bound, with the code; let operations that can be large proceed in parts (`expire` already returns counts and can be called again) | **Adopted** for the same ports; none of their operations had to be split. **Open**: `ChatTransaction.expire`, `MetadataTxn.delete`, Chronicle |
 
 Not a sentence but a consequence for callers: a unit can now fail with `conflict-with-writer` when another process
 committed first. Workers and request handlers must treat it as they treat a transient database failure today.
+
+### 6.2 What slice S2-P did (2026-11-30, decision Q261)
+
+The last column of the table says, row by row, what the slice `agent/ports-for-second-store` did for the shared
+retrieval port, the shared account port and Haystack's own ports. PostgreSQL's SQL, transactions and answers are as
+they were, except for P7. The sentences before and after, what was read in the PostgreSQL code for each, and the
+evidence are in `docs/drafts/20261130-2100-ports-for-second-store.md`. What it built, and where it departed from a
+proposal:
+
+- **The failure vocabulary (Q6).** `ponygirls.storage.StorageFailure` and `StorageFailureClass` in
+  `shared/service-runtime`: `outcome-unknown`, `conflict-with-writer`, `unit-too-long`, `unit-too-large`.
+  `RetrievalStore.failureCode` and `StartFailure` know the codes. The PostgreSQL adapters classify nothing: their
+  failures and log codes stay the JDBC runtime's.
+- **P1, differently.** The sentence is not "a failure of the store fails with `outcome-unknown`" but: after
+  `conflict-with-writer`, `unit-too-long` and `unit-too-large` nothing of the unit exists; every other failure of the
+  store leaves the outcome unknown, the whole unit or nothing, and `outcome-unknown` is the code of a store that knows
+  it could not tell. PostgreSQL keeps that sentence with the failures it has. No code passes through `afterCommit`,
+  which still says only that a failure came after the commit.
+- **P3, differently.** The proposal's "reads then run on snapshots" is what a store may do, not what the port
+  promises. PostgreSQL runs these units in the transactions it used before, under read committed: each statement
+  reads the state at its own start. So the port says: a unit that only reads sees what units that ended wrote and
+  nothing of any other; each call answers from one state where its port says so (every call of `RetrievalReads`;
+  `directory`, `activeImperativeUsers`, `tokens`, `administrator` of `AccountReads`; `browser` and `bearer` read two
+  rows and may read them at two states); a store may give the whole unit one state and need not; it does not wait
+  for units that write where the store can run it so (on PostgreSQL `accepted` and `requireCurrent` lock the rows
+  they read and wait). The views are split by type: `RetrievalUnit extends RetrievalReads`, `AccountStore extends
+  AccountReads`, and the read entries hand out the smaller one.
+- **P4, differently.** Not "at most one unit of the worker": the worker renews its lease beside the step it is
+  making, so two of its units can be in progress. The sentence names both and says that each is short.
+- **Callers.** Haystack's routes answer every failure of the store `503 unavailable`, the item service raises it and
+  notifies nobody, and the account service raises it. The shared `IndexingWorker` had one path for every failure: a
+  failed claim is made again after the poll interval, and a failed step ends the attempt, which is returned with the
+  back-off of its attempt (no number of attempts is final). That path would have charged a job for every commit of a
+  second writer, so `conflict-with-writer` got one of its own: a unit of a claimed job that is refused so is made
+  again at once within the attempt (the acceptance with the vectors in hand, the publication, the lease renewal
+  beside a step in progress, the return of the job), no attempt and no back-off is charged, and each repeat is an
+  event (`UnitRepeated`). The repeats end with the claim: a unit of a claim that is no longer current fails
+  `stale-claim`. A unit whose outcome is unknown is never made again in place; the three other classes and
+  unclassified failures keep the old path, and PostgreSQL, which never raises the class, behaves as before.
+- **Not moved to the read entries**, because they are not provably units that only read: the requests of the
+  imperative and indexing dispatcher (`ImperativeTransactions`, `IndexingAccountTransactions`). Which of them reads
+  only is known when it has run: one that answers a read may first exclude the other units of its owner or of the
+  directory and delete expired enrollments.
+- **Open after the slice**: everything of Blabber's and Manure's ports (`ChatStore`, `Metadata`, `SearchStore`,
+  `RootBindingStore`, `RootMigrationStore`: P2, P6, P11, P13, P17, their read entries and their callers' handling
+  of the new failures), P16, the adapter statements P8 and P9, and Chronicle (P15, P21, and the unification of its
+  `StorageFailure` with the shared one).
 
 ### 6.1 Owner decision Q254
 
@@ -862,3 +912,63 @@ The first two are not answered yet and decide the most.
   substring search through the text index; ClickHouse's own case folding against PostgreSQL's.
 - The prototype is two writers in Python threads on one host. It is evidence for the protocol's steps, not for an
   implementation.
+
+## 11. Corrections from the implementation (2026-11-30)
+
+The engine of section 5 was built as `shared/clickhouse-runtime` (its README has the rest: the readings taken where
+5.2 leaves a choice, the client, the tests). Five statements of this document are corrected here. Labels as in
+section 1; `[O impl]`: observed with the implementation's suites on the nixpkgs server 26.10.4.207.
+
+**(a) A token used up by a real kill is not a rarity (2.2, 5.3, 10).** Section 2.2 says of the state "token used up,
+no block" that it was "not reached by random kills (the window is microseconds)", and section 10 that it was "never
+hit". The implementation's randomised run (experiment 11 as a suite: two writers, a reader, `SIGKILL`s at moments the
+writers' progress picks) met it twice in about 450 kills `[O impl]`. The second time with a trace of every statement
+of both writers:
+
+- both writers had committed slot 102 and sent their blocks for slot 103 at 21:15:58.050 and .054;
+- the kill, asked for at .038, reached the server at about .104: both requests ended there without an answer, after
+  50 ms, where an `INSERT` otherwise took 13 ms;
+- the server answered again at .88. Each writer's repeat was refused `registered`, each registered a fresh id and read
+  slot 103: empty. Both units were reported as not committed (the restart exit of 5.2);
+- the next unit's `INSERT` under `slot-103` was answered `200` and its read-back found the slot empty; it took slot
+  104 with the same `prev` and committed there (step 4 of 5.2). The audit after that run found one chain, with a gap in
+  the slot numbers.
+
+So one of the two blocks had recorded its token and not added its part when the server died, as 2.2 reads in the
+source; the protocol handled it as designed. What is corrected is the estimate: with two writers whose blocks are in
+flight together, and with `fsync` of every part, the state is an ordinary outcome of a kill. Why the window is that
+wide (whether the token is recorded before a part's `fsync`) was not examined.
+
+**(b) Staged tables are as durable as `control` (5.1, 5.3).** Section 5.1 gives the staged tables a deduplication
+window only. A commit is durable by `fsync_after_insert` and `fsync_part_directory` (2.1, Q3: "It is what PostgreSQL
+gives today"); a `control` row that survives a power loss must not name staged rows that did not. Corrected by the
+integrator: every staged table has the same two settings,
+`SETTINGS non_replicated_deduplication_window = 10000, fsync_after_insert = 1, fsync_part_directory = 1`. The cost,
+per staged `INSERT` at the median, one thread per statement, without / with the two settings `[O E19]`: 3 chunks 3.5 /
+16.5 ms natively and 3.0 / 10.3 ms in Docker; 1 chunk 3.6 / 17.0 and 2.9 / 9.5; 64 vectors of 1024 dimensions 8.8 /
+17.2 and 8.3 / 12.2. So 4 to 13 ms per staged `INSERT`, which the units of 5.9 that stage rows now pay once more
+(the host was under load during both runs). Power loss itself remains untested (10).
+
+**(c) Instants travel as epoch seconds (5.1, 5.2).** The prototype sent `issued_at` and `valid_until` as the text of
+`toString(now64(3))`, a local time of the server, into `DateTime64` columns without a zone. Such a text is read back in
+the server's zone and is ambiguous in the hour in which the clocks are set back: a stamp or a lease could be read an
+hour off, and a lease an hour late lets a block land after it ended. The implementation reads the server's clock as
+`toUnixTimestamp64Milli(now64(3))` and writes every instant as epoch seconds in ten digits with its fraction
+(`1796069757.259`, `0000000005.001`); the columns of 5.1 are unchanged. Fewer than ten digits are read as a date, and
+ten digits end on 2286-11-20, which is "the far future" of a unit without a lease `[O impl]`.
+
+**(d) The deadline of a snapshot read is a scalar subquery (5.5).** "A statement carries the deadline as a server-side
+check" cannot be a plain condition: `… WHERE kind = 'x' AND throwIf(now64(3) > …) = 0` is not evaluated when no row
+reaches it, and the statement answers `200` after its deadline. `… AND (SELECT throwIf(now64(3) >
+fromUnixTimestamp64Milli({deadline:Int64}), 'snapshot-expired')) = 0` is evaluated whatever the statement selects,
+also on an empty table `[O impl]`. A scalar subquery named in a `WITH` clause and not used is not evaluated either.
+
+**(e) Step 6 of 5.2 under a server that keeps answering a commit with another error.** "Unknown outcome (timeout,
+reset, any other error)" is meant as written: an answer that is neither `200` nor one of the three refusals, also a
+`200` that cannot be read (an intermediary's page, a body cut short), leaves the attempt's outcome unknown. The writer
+repeats the same block; it stays in doubt, and the process starts no other writing unit, for as long as the server
+answers so, and the caller is told `outcome-unknown` at the unit's deadline. When the server takes the block again,
+the repeat lands, or is refused: by `not_stale` once the bound has passed since the opening read, which leads to the
+close, or by `registered` after a restart. An error that does not end (the table was dropped) keeps the writer stopped
+until an operator acts. This is the intended behaviour: after an attempt of unknown outcome nothing but the server's
+answer to the block can say whether that attempt landed, and a writer that went on would break the order of 5.4.

@@ -69,10 +69,10 @@ final class StoreClock(start: Instant) extends Clock {
 trait ContractStore extends QueueHooks {
   def config: Config
   def catalog: IndexProfileCatalog
-  /** The archive with its readers: one object, as production wires them. */
-  def archive: SessionArchive & PassageReader & MessageSearchReader & ContextReader
+  /** The archive with its reads: one object, as production wires them. */
+  def archive: SessionArchive & SessionReads
   /** The same object, as the suites of its read ports name it. */
-  def reader: PassageReader & MessageSearchReader & ContextReader = archive
+  def reader: SessionReads = archive
   /** An archive opened on the store now, as a process started beside or after the first has one: on PostgreSQL a new
     * archive object on the same database, in memory the one object that holds the state. */
   def opened(): SessionArchive
@@ -116,9 +116,12 @@ trait ContractStore extends QueueHooks {
 
   /** The head revision as it was stored (no production read materializes a whole revision). */
   def headSnapshot(reader: String,id: UUID): IngestRequest
-  /** The first page of a view's chunks and the raw files of a revision: reads both archives have outside a port. */
-  def chunks(reader: String,id: UUID,view: ContentView): ChunksResult
+  /** The first page of a view's chunks. */
+  def chunks(reader: String,id: UUID,view: ContentView): ChunksResult = archive.pageChunks(reader,id,0,100,Some(view))
+  /** The raw files of a revision: a read both archives have outside a port. */
   def raw(reader: String,id: UUID,revision: Int): RawResult
+  /** `messages` of the archive with `pageBytes` in the place of the port's bound of a page (SessionReads.messagePageBytes). */
+  def messagesWithin(reader: String,id: UUID,offset: Int,limit: Int,view: ContentView,pageBytes: Long): MessagesResult
   /** The job as the store keeps it. */
   def job(id: UUID): JobRecord
   /** The job's annotation ledger of `window`: its authorizations in the order they were given, over every budget epoch. */
@@ -161,7 +164,7 @@ final class MemoryStore(val config: Config) extends ContractStore {
   val catalog: IndexProfileCatalog = IndexProfileCatalog.current(config)
   private val clock=new StoreClock(MemoryStore.start)
   private val value=new DummyArchive(config,catalog,clock)
-  def archive: SessionArchive & PassageReader & MessageSearchReader & ContextReader = value
+  def archive: SessionArchive & SessionReads = value
   def opened(): SessionArchive = value
   def reindex: OwnerReindex = value
   val collectors: CollectorProgressStore = new DummyCollectorProgressStore
@@ -185,8 +188,8 @@ final class MemoryStore(val config: Config) extends ContractStore {
   def retire(generation: UUID): Unit = value.retireGeneration(generation)
   def leftover(generation: UUID)(body: => Unit): Unit = value.leftover(generation)(body)
   def headSnapshot(reader: String,id: UUID): IngestRequest = value.headSnapshot(reader,id)
-  def chunks(reader: String,id: UUID,view: ContentView): ChunksResult = value.pageChunks(reader,id,0,100,Some(view))
   def raw(reader: String,id: UUID,revision: Int): RawResult = value.raw(reader,id,Some(revision))
+  def messagesWithin(reader: String,id: UUID,offset: Int,limit: Int,view: ContentView,pageBytes: Long): MessagesResult = value.messagesWithin(reader,id,offset,limit,Some(view),ReadBudget.unrestricted,pageBytes)
   def job(id: UUID): JobRecord = value.jobRecord(id)
   def ledger(job: UUID,window: Int): List[LedgerRecord] = value.ledgerRecords(job,window)
   def partials(job: UUID): List[PartialRecord] = value.partialRecords(job)

@@ -12,6 +12,11 @@ trait ExpressionHintIndex {
 }
 private[chronicle] final case class HintValues(observedAt: Instant,values: List[String],truncated: Boolean)
 private[chronicle] trait ExpressionHintStore {
+  /** The values of `field` that `reader` may be offered in `target` (none without a field). A value is a candidate when
+    * its case fold begins with the fold of `prefix`, [[TextFold.fold]], code point by code point; candidates are distinct
+    * as they are stored, not by their folds. Returned are the candidates of 1 to ExpressionHintBounds.literalBytes UTF-8
+    * bytes, ordered by their folds and then by themselves, both by code point, the first `limit` of them; `truncated`
+    * says that a candidate was left out for its size. The fold is the port's on every backend (owner decision Q254). */
   def read(reader: String,target: ExpressionHintTarget,field: Option[HintField],prefix: String,limit: Int): HintValues
 }
 
@@ -103,6 +108,7 @@ final class PostgresExpressionHintIndex(db: Database,archive: PostgresArchive,cl
   def hints(reader: String,query: ExpressionHintQuery): ExpressionHintsResult = index.hints(reader,query)
 }
 private[chronicle] final class PostgresExpressionHintStore(db: Database,archive: PostgresArchive,clock: Clock) extends ExpressionHintStore {
+  // lower under this collation is TextFold.fold in SQL (TextFoldPostgresTest).
   private val unicode="COLLATE pg_unicode_fast"
   private val statementMillis=5000
   /** Archive hint fields whose values include the generated tags of publications. */

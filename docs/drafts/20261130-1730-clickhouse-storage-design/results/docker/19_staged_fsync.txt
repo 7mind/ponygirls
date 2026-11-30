@@ -1,0 +1,25 @@
+19 staged INSERTs with and without fsync; server 26.10.4.207 ; load average 90.66943359375
+chunks_3, one thread per statement: 300 INSERTs of 3 KiB each into either table
+  as section 5.1 had it  ms mean / p50 / p95 / p99:    3.2 /    3.0 /    4.4 /    5.3
+  durable as control     ms mean / p50 / p95 / p99:   10.7 /   10.3 /   14.3 /   17.6
+  the two settings cost 7.3 ms per INSERT at the median
+chunks_1, one thread per statement: 300 INSERTs of 1 KiB each into either table
+  as section 5.1 had it  ms mean / p50 / p95 / p99:    2.9 /    2.9 /    3.5 /    4.7
+  durable as control     ms mean / p50 / p95 / p99:    9.8 /    9.5 /   12.1 /   16.1
+  the two settings cost 6.7 ms per INSERT at the median
+vectors_64x1024, one thread per statement: 100 INSERTs of 671 KiB each into either table
+  as section 5.1 had it  ms mean / p50 / p95 / p99:   11.4 /    8.3 /   37.8 /   72.5
+  durable as control     ms mean / p50 / p95 / p99:   16.8 /   12.2 /   63.6 /   76.1
+  the two settings cost 3.9 ms per INSERT at the median
+chunks_3, threads derived from the cores: 300 INSERTs of 3 KiB each into either table
+  as section 5.1 had it  ms mean / p50 / p95 / p99:    4.2 /    3.4 /    8.7 /   12.2
+  durable as control     ms mean / p50 / p95 / p99:   11.9 /   10.4 /   20.1 /   23.5
+  the two settings cost 7.0 ms per INSERT at the median
+chunks_1, threads derived from the cores: 300 INSERTs of 1 KiB each into either table
+  as section 5.1 had it  ms mean / p50 / p95 / p99:    3.2 /    3.1 /    4.0 /    4.6
+  durable as control     ms mean / p50 / p95 / p99:   10.1 /    9.9 /   12.2 /   17.9
+  the two settings cost 6.8 ms per INSERT at the median
+vectors_64x1024, threads derived from the cores: 100 INSERTs of 671 KiB each into either table
+  as section 5.1 had it  ms mean / p50 / p95 / p99:    8.2 /    7.9 /    9.8 /   11.9
+  durable as control     ms mean / p50 / p95 / p99:   12.6 /   12.1 /   18.4 /   22.6
+  the two settings cost 4.1 ms per INSERT at the median
