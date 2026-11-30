@@ -43,7 +43,10 @@ final class MemoryState {
   *    and none takes time: nothing waits for a lock held across a statement, no failure leaves an outcome unknown,
   *    and the refusals of stored rows of an earlier codec do not occur (`MemoryItemRepository`).
   *  - There is one capacity, so `background` is `index`; the layout never changes, so `migrate` only binds the
-  *    activity project; nothing survives the process. */
+  *    activity project; nothing survives the process.
+  *  - The start-up order of [[HaystackStorage]] is not enforced: a member used before `migrate`, or a commit or an
+  *    index read before `initializeProjection`, works here and fails on PostgreSQL, whose tables do not exist yet.
+  *    Only the PostgreSQL leg of a case catches such a use. */
 final class MemoryStorage(state: MemoryState, policy: ProjectionPolicy, profile: Option[RetrievalProfile], indexing: IndexingPolicy) extends HaystackStorage {
   private val preferences = new IndexingAllowance {
     def allows(owner: String): Boolean = state.accounts.preference(IndexingService.Haystack, owner).enabled(indexing)

@@ -28,7 +28,9 @@ import ponygirls.retrieval.RetrievalStore
 trait HaystackStorage {
   /** Brings the store to the layout this binary reads and binds it to the activity project, or verifies both: a store
     * bound to another project, or laid out by a binary this one does not know, is refused as `Fault("config", ..)` and
-    * left unchanged. All or nothing; repeating it changes nothing; concurrent calls take effect one after another. */
+    * left unchanged. A backend may also refuse, with a failure of its own, a store whose data it cannot bring to that
+    * layout; the store is left unchanged then too. All or nothing; repeating it changes nothing; concurrent calls take
+    * effect one after another. */
   def migrate(activityProjectId: String): IO[Unit]
   /** The items. Its commits project under the corpus policy and its `search` reads the indexing preferences. */
   def items: ItemRepository
