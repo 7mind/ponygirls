@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { execFileSync } from "node:child_process";
-import type { Extension, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { SessionManager, type BeforeAgentStartEventResult, type Extension, type ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { isolateAgentConfig, emptySettingsContext } from "./test-fixtures.ts";
 
 // Specified Behavioral-Active / Blackbox-Group: actual Pi loader, public extension hooks.
@@ -51,7 +51,8 @@ test("Pi loader: factory is inert, session startup returns before CLI, commands 
     fg(color: string, text: string) { badgeColours.push(color); return text; },
     bg(color: string, text: string) { return `[${color}]${text}[/]`; },
   };
-  const ctx = { ...emptySettingsContext, cwd: root, mode: "tui", hasUI: true, ui: {
+  const manager = SessionManager.inMemory(root);
+  const ctx = { ...emptySettingsContext, cwd: root, mode: "tui", hasUI: true, sessionManager: manager, ui: {
     theme,
     setWidget(_key: string, widget: string[] | ((...args: unknown[]) => { render(width: number): string[]; invalidate(): void }) | undefined, options: { placement: string } | undefined) {
       let text: string[] | undefined;
@@ -134,9 +135,19 @@ test("Pi loader: factory is inert, session startup returns before CLI, commands 
   await writeFile(binary, `#!${process.execPath}\nprocess.stdout.write(${JSON.stringify(JSON.stringify(status))});\n`);
   delete process.env.SMIND_CODEGRAPH_DISABLED;
   emit("session_start", { type: "session_start", reason: "reload" });
+  const takeInventory = async () => {
+    const result = await emit("before_agent_start", { type: "before_agent_start", messageType: "user" }) as BeforeAgentStartEventResult | undefined;
+    const message = result?.message;
+    if (message === undefined) return undefined;
+    manager.appendCustomMessageEntry(message.customType, message.content, message.display, message.details);
+    return message.content;
+  };
+  assert.match(String(await takeInventory()), /"phase":"working"/);
   const implicitInput: { query: string; projectPath?: string } = { query: "childOnly" };
   await emit("tool_call", { toolName: "mcp__codegraph__codegraph_explore", toolCallId: "implicit", input: implicitInput });
   assert.equal(implicitInput.projectPath, root, "verified checkout must replace an omitted MCP default root");
+  assert.match(String(await takeInventory()), /"phase":"ready"/);
+  assert.equal(await takeInventory(), undefined, "ready state is delivered only once while unchanged");
   const explicitInput = { query: "parentOnly", projectPath: "/explicit-other-checkout" };
   await emit("tool_call", { toolName: "mcp__codegraph__codegraph_explore", toolCallId: "explicit", input: explicitInput });
   assert.equal(explicitInput.projectPath, "/explicit-other-checkout");

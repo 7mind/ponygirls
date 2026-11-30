@@ -42,6 +42,7 @@ chronicle.ProviderCoolDownDummyTest
 chronicle.ProviderCoolDownStateTest
 chronicle.ProviderHoldDummyTest
 chronicle.ProviderUsageTest
+chronicle.ReadBudgetTest
 chronicle.ReadSourcesTest
 chronicle.RecordedYoloProfileTest
 chronicle.RevisionSortAnchorTest

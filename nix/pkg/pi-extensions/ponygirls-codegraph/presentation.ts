@@ -368,7 +368,7 @@ export class CodegraphStatusPane extends PanelLayout {
     };
   }
 
-  private detailsView(width: number): { header: string[]; body: string[]; hints(overflows: boolean): KeyHint[] } {
+  private detailsView(width: number): { header: string[]; body: readonly string[]; hints(overflows: boolean): KeyHint[] } {
     const th = this.options.theme;
     return {
       header: [frameTitle(th, width, { title: PANE_TITLE, meta: "details", right: this.summary() }, "none").line],
