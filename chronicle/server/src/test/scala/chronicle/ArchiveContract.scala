@@ -13,7 +13,7 @@ final class MemoryAttempt extends ClaimAttempt {
 }
 /** The in-memory archive. `clock` is the store's clock: leases and holds are judged by it alone, as PostgreSQL judges them
   * by the database's. */
-final class DummyArchive(config: Config,catalog: IndexProfileCatalog,clock: java.time.Clock) extends SessionArchive with OwnerReindex with PassageReader with MessageSearchReader with ContextReader {
+final class DummyArchive(config: Config,catalog: IndexProfileCatalog,clock: java.time.Clock) extends SessionArchive with OwnerReindex with MemorySessionReads {
   def retireGeneration(id: UUID): Unit = synchronized { retired+=id; () }
   def readMessageContext(reader: String,id: UUID,view: ContentView,anchor: Span,beforeBytes: Int,afterBytes: Int,budget: ReadBudget): MessageContextResult = synchronized {
     MessageContextPolicy.validate(anchor,beforeBytes,afterBytes)
@@ -34,9 +34,8 @@ final class DummyArchive(config: Config,catalog: IndexProfileCatalog,clock: java
     budget.admit(viewBytes(reader,id))
     val view=selectView(reader,id,Some(selector))
     val after=messageSearchCursors.decode(reader,id,view,literal,cursor)
-    val query=SnapshotProjection.text(literal).toLowerCase(java.util.Locale.ROOT)
     val selected=revisions((id,view.revision)).messages.iterator.zipWithIndex
-      .filter { (message,position) => position>after && message.text.toLowerCase(java.util.Locale.ROOT).contains(query) }
+      .filter { (message,position) => position>after && SessionMessageSearchPolicy.matches(message.text,literal) }
       .take(limit+1).map { (message,position) => MessageSearchHit(message.id,position) }.toList
     // Every selected locator, the lookahead included, is a row of the selection: charged by the read budget's measure.
     val bytes=selected.map(hit => ReadBudget.bytes(Wire.encode(MessageSearchHit.codecJson,hit))).sum
@@ -396,7 +395,9 @@ final class DummyArchive(config: Config,catalog: IndexProfileCatalog,clock: java
         val out=IngestReceipt(r.requestId,h.id,h.revision,claim.jobId); receipts((owner,k,r.requestId))=(digest,out); out
     }
   }
-  private def head(reader: String,id: UUID): Head = sources.values.find(h => h.id==id && !removed(id) && enabled(h.owner) && enabled(reader) && (h.owner==reader || sharing((h.owner,reader)))).getOrElse(throw DomainError("not-found","not found"))
+  /** Whether `reader` may read the source (PostgresArchive.visible). */
+  private def readable(h: Head,reader: String): Boolean = !removed(h.id) && enabled(h.owner) && enabled(reader) && (h.owner==reader || sharing((h.owner,reader)))
+  private def head(reader: String,id: UUID): Head = sources.values.find(h => h.id==id && readable(h,reader)).getOrElse(throw DomainError("not-found","session not found"))
   def session(reader: String,id: UUID): SessionInfo = synchronized {
     val h=head(reader,id); selectView(reader,id,None); val value=published.get(id)
     val (view,r)=value.map(x => (x._1,x._2)).getOrElse((ContentView(h.revision,None),h.request))
@@ -491,10 +492,14 @@ final class DummyArchive(config: Config,catalog: IndexProfileCatalog,clock: java
     Check(selected>0,"invalid","content revision must be positive")
     RawResult(revisions.getOrElse((id,selected),throw DomainError("not-found","content view not found")).files,selected)
   }
-  def pageChunks(reader: String,id: UUID,offset: Int,limit: Int,selector: Option[ContentView]): ChunksResult = synchronized {
-    Check.contentPage(offset,limit); val view=selectView(reader,id,selector)
-    val chunks=view.generationId.toList.flatMap(g => generations(g).chunks.map(_.chunk))
-    ChunksResult(chunks.drop(offset).take(limit),chunks.size,offset,view)
+  // What the session reads (MemorySessionReads) take of this archive's state.
+  protected def visibleSource(reader: String,id: UUID): MemorySource = { val h=head(reader,id); MemorySource(h.owner,h.revision,h.indexed) }
+  protected def viewCharge(reader: String,id: UUID): Long = viewBytes(reader,id)
+  protected def selectedView(reader: String,id: UUID,selector: Option[ContentView]): ContentView = selectView(reader,id,selector)
+  protected def revisionOf(id: UUID,revision: Int): IngestRequest = revisions((id,revision))
+  protected def chunksOf(generation: UUID): List[Chunk] = generations(generation).chunks.map(_.chunk)
+  protected def visibleJobs(reader: String): List[JobInfo] = jobs.values.filter(j => sources.values.exists(h => h.id==j.claim.sessionId && readable(h,reader))).toList.map { j =>
+    JobInfo(j.claim.jobId,j.claim.sessionId,j.claim.revision,j.state,j.attempts,j.error,j.completed,j.total,failedStages.get(j.claim.jobId).flatMap(stage => IndexingFailureStage.parse(stage.toString)))
   }
   def passages(reader: String,id: UUID,offset: Int,limit: Int,selector: Option[ContentView]): PassagesResult = synchronized {
     Check.contentPage(offset,limit); val view=selectView(reader,id,selector)

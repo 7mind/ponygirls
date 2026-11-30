@@ -133,8 +133,9 @@ abstract class AccountPlaneContract extends munit.FunSuite {
   private def plainJson(status: Status, value: Json): Response[IO] =
     Response[IO](status).withEntity(value.noSpaces).putHeaders(Header.Raw(CIString("Content-Type"), "application/json"))
 
-  /** The store the service uses, observed: transactions, password verifications, an outage, and a failure before the
-    * commit of a transaction that used the indexing preferences. */
+  /** The store the service uses, observed: its units of work (those that only read are counted and numbered with the
+    * transactions), password verifications, an outage, and a failure before the commit of a transaction that used the
+    * indexing preferences. */
   private final class Observed(underlying: AccountStorage) extends AccountStorage {
     val broken = new AtomicBoolean(false)
     val failBeforeCommit = new AtomicBoolean(false)
@@ -148,18 +149,20 @@ abstract class AccountPlaneContract extends munit.FunSuite {
     /** `loginReplacing` is the only store operation that verifies a password. */
     val verifications = new AtomicInteger
     def afterCommit(failure: Throwable): Boolean = underlying.afterCommit(failure)
-    def transaction[A](work: AccountStore => A): IO[A] = IO.defer(pause.getAndSet(IO.unit)) *> IO.defer {
+    private def numbered[A](unit: IO[A]): IO[A] = IO.defer(pause.getAndSet(IO.unit)) *> IO.defer {
       val number = transactions.incrementAndGet()
       Option(pauses.remove(number)).getOrElse(IO.unit) *> IO.defer {
         if (broken.get || failing.get == number) IO.raiseError(new IllegalStateException("synthetic storage outage"))
-        else underlying.transaction { store =>
-          val recording = new Recording(store)
-          val result = work(recording)
-          if (failBeforeCommit.get && recording.indexed) throw new IllegalStateException("synthetic failure before commit")
-          result
-        }
+        else unit
       }
     }
+    def transaction[A](work: AccountStore => A): IO[A] = numbered(underlying.transaction { store =>
+      val recording = new Recording(store)
+      val result = work(recording)
+      if (failBeforeCommit.get && recording.indexed) throw new IllegalStateException("synthetic failure before commit")
+      result
+    })
+    def read[A](work: AccountReads => A): IO[A] = numbered(underlying.read(work))
     private final class Recording(store: AccountStore) extends AccountStore {
       var indexed = false
       def directory(settings: Option[ImperativeSettings], declared: DeclaredDirectory): Vector[AccountUser] = store.directory(settings, declared)
@@ -173,6 +176,7 @@ abstract class AccountPlaneContract extends munit.FunSuite {
       }
       def logout(users: Vector[AccountUser], secret: String): Unit = store.logout(users, secret)
       def tokens(owner: String): Vector[AccountToken] = store.tokens(owner)
+      def administrator(settings: Option[ImperativeSettings], declared: DeclaredDirectory, userId: String): Boolean = store.administrator(settings, declared, userId)
       def issue(users: Vector[AccountUser], session: AccountCredential, name: String): AccountIssued = store.issue(users, session, name)
       def revoke(users: Vector[AccountUser], session: AccountCredential, id: String): Unit = store.revoke(users, session, id)
       def imperative(settings: Option[ImperativeSettings], declared: DeclaredDirectory, directory: () => Vector[AccountUser],

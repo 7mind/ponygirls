@@ -7,6 +7,9 @@ import haystack.storage.{ItemRepository,CommitSuccess}
 import haystack.query.{Search,SearchInput,SearchResult}
 import java.time.Instant
 
+/** The item operations of the routes and of the MCP tools over the items' port. A failure of the store is raised as
+  * the port raised it, whatever its class: `put` then tells nobody of a change, and its caller sends the same request
+  * again under the same request id (`ItemRepository`: recorded if the write took effect, decided afresh if not). */
 final class ItemService(repo: ItemRepository, changed: (String,Long) => IO[Unit], clock: IO[Instant] = IO.realTimeInstant) {
   def get(key: String, revision: Option[Long] = None): IO[StoredItem] = IO(QualifiedId.decodeKey(key)).flatMap { decoded =>
     revision match {

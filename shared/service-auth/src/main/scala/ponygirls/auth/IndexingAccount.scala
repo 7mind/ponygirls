@@ -15,8 +15,10 @@ object IndexingAccountEndpoint {
     values.find(endpoint => endpoint.method == method && endpoint.path == rawPath)
 }
 
-/** Same transaction for the live account authority and the indexing preferences. It commits every returned
-  * outcome, including wrong-password rejections that count toward lockout. */
+/** Same unit of work for the live account authority and the indexing preferences. It commits every returned
+  * outcome, including wrong-password rejections that count toward lockout. As with `ImperativeTransactions`, no call is
+  * known to only read before it runs (each of the four excludes the other units of its owner first), and a failure of
+  * the store itself is as the store's port states it. */
 trait IndexingAccountTransactions {
   def run[A](work: (ImperativeAccounts, IndexingPreferences) => A): IO[A]
 }

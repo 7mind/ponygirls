@@ -418,6 +418,24 @@ abstract class ActivityContract(adapter: StoreAdapter) extends munit.FunSuite {
   }
 
 
+  test("Behavioral-Blackbox Atomic/GoodCommunication specified: a sigma's form is the fold's in metadata and in a literal, also where the JVM's lower case gives the other") {
+    // The JVM reads a sigma's word; the fold reads the code points beside it (TextFold.fold). The two differ on both capitals.
+    val values=List("Α1Σ","α1ς","ΟΣ_ΑΒ","οσ_αβ")
+    val heads=values.zipWithIndex.map { (value,n) => val h=head(n+1,"a",1,s"sigma-$n",false); h.copy(metadata=h.metadata.copy(title=value,project=Some(value))) }
+    val jobs=heads.indices.map(n => job(n+1,n+1,1,target,JobState.Queued,None)).toList
+    withIndex(Seed(heads,jobs,Nil,Set.empty,now)) { index =>
+      val query=jobsQuery(None,ActivityJobScope.All,None,100)
+      def found(expression: String): List[UUID] = index.jobs("a",query.copy(expression=expression)).jobs.map(_.job.id)
+      assertEquals(found("σ"),List(id(1),id(4)))
+      assertEquals(found("ς"),List(id(2),id(3)))
+      assertEquals(found("project:α1σ"),List(id(1)))
+      assertEquals(found("project:α1ς"),List(id(2)))
+      assertEquals(found("project:"+Json.fromString("ος_αβ").noSpaces),List(id(3)))
+      assertEquals(allJobs(index,query.copy(sort=ActivityJobSort.Title,limit=1)).map(_.job.id),List(id(2),id(1),id(3),id(4)))
+      assertEquals(allJobs(index,query.copy(sort=ActivityJobSort.Title,direction=SortDirection.Desc,limit=1)).map(_.job.id),List(id(4),id(3),id(1),id(2)))
+    }
+  }
+
 }
 
 final class ActivityDummyTest extends ActivityContract(MemoryAdapter)
@@ -464,8 +482,7 @@ private final class DummyActivity(seed: ActivityTestData.Seed,clock: Clock) exte
     val running=rows.filter(_.job.state==JobState.Running)
     JobCounts(rows.size.toLong,state(JobState.Queued),state(JobState.Running),state(JobState.Failed),state(JobState.Complete),running.count(_.leaseActive).toLong,running.count(j => j.leaseExpiresAt.nonEmpty && !j.leaseActive).toLong,running.count(_.leaseExpiresAt.isEmpty).toLong)
   }
-  // PostgreSQL Unicode-provider edge cases are verified on the real adapter, not this JVM approximation.
-  private def fold(value: String): String = value.toLowerCase(java.util.Locale.ROOT)
+  private def fold(value: String): String = TextFold.fold(value)
   private def equal(value: Option[String],expected: String): Boolean = value.exists(v => fold(v)==fold(expected))
   private def substring(values: List[String],expected: String): Boolean = values.exists(v => fold(v).contains(fold(expected)))
   private def lease(j: ActivityJob): String = if(j.leaseExpiresAt.isEmpty) "unleased" else if(j.job.state!=JobState.Running) "inactive" else if(j.leaseActive) "active" else "expired"

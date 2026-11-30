@@ -103,7 +103,7 @@ private[chronicle] final class ReadSourceFixture(val config: Config,val db: Data
   def application(selected: Config): Application = {
     val projected=selected.copy(jdbcUrl=probe.url(selected.jdbcUrl))
     val readerDb=database(projected); val reader=new PostgresArchive(readerDb,projected)
-    new Application(reader,new PostgresSearch(readerDb,reader,projected),embedder,new Auth(db,config),readerDb,
+    new Application(reader,reader,new PostgresSearch(readerDb,reader,projected),embedder,new Auth(db,config),readerDb,
       new CollectorProgress(new PostgresCollectorProgressStore(readerDb),Clock.systemUTC()),new PostgresArchiveIndex(readerDb,reader,projected),new PostgresActivity(readerDb,Clock.systemUTC()),new PostgresExpressionHintIndex(readerDb,reader,Clock.systemUTC()),ModelFixtures.usage(projected))
   }
   val app: Application=application(config)

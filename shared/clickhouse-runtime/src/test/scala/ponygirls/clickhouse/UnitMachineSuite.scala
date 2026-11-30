@@ -1,0 +1,464 @@
+package ponygirls.clickhouse
+
+import io.circe.Json
+import scala.concurrent.duration.*
+
+/** The commit protocol of design 5.2 as a state machine, against scripted answers and a clock the test moves: no server.
+  * Each case states the statements the writer must send, in order, and nothing else. */
+final class UnitMachineSuite extends munit.FunSuite {
+  import Script.*
+  import Engines.row
+
+  private val Slot1 = "00000000000000000001"
+  private val Slot2 = "00000000000000000002"
+  private def bench(): Bench = new Bench(Limits)
+  /** The first unit of a writer: it registers `id-1` and opens at `head`; its commit id is `id-2`. */
+  private def begin(bench: Bench, head: Long): Script =
+    bench.script.step { case Sent.Register("id-1") => done }.step { case Sent.Open => opened(head, Stamp0) }
+  private def write(unit: WriteView): String = { unit.put(row("item", "a", "x")); "result" }
+  private def field(commit: Sent.Commit, name: String): Json = commit.rows.head.hcursor.downField(name).focus.get
+  private def ended(bench: Bench): Unit = assert(bench.script.finished, bench.script.problems)
+
+  test("a unit commits by one block under the slot's token and the read-back of the slot") {
+    val b = bench()
+    begin(b, 0).step { case Sent.Commit(1, _, _) => done }.step { case Sent.Slot(Slot1, _) => holder("id-2") }
+    assertEquals(b.unit { unit => unit.relyOnLease(Stamp0 + 9000); unit.relyOnLease(Stamp0 + 5000); write(unit) }, Right("result"))
+    ended(b)
+    val commit = b.script.commits.head
+    assertEquals(commit.rows.map(_.noSpaces), Vector(
+      """{"seq":1,"kind":"commit","key":"00000000000000000001","deleted":0,"body":"","s1":"","s2":"","n1":0,"n2":0,"t1":"0000000000.000000","a1":[],"a2":[],"commit_id":"id-2","prev":0,"void":0,"writer":"id-1","issued_at":"1700000000.000","valid_until":"1700000005.000"}""",
+      """{"seq":1,"kind":"item","key":"a","deleted":0,"body":"x","s1":"","s2":"","n1":0,"n2":0,"t1":"0000000000.000000","a1":[],"a2":[],"commit_id":"id-2","prev":0,"void":0,"writer":"id-1","issued_at":"1700000000.000","valid_until":"1700000005.000"}"""))
+    assertEquals(commit.request.query, List("query" -> "INSERT INTO control FORMAT JSONEachRow", "database" -> "db", "wait_end_of_query" -> "1", "max_execution_time" -> "20",
+      "async_insert" -> "0") ++ ClickHouseClient.OverflowModes.map(_ -> "throw") ++
+      List("insert_deduplication_token" -> "slot-1", "insert_deduplicate" -> "1", "max_threads" -> "1", "max_insert_threads" -> "1"))
+  }
+
+  test("the next unit of the writer does not register again, opens at the slot it committed and commits in the next") {
+    val b = bench()
+    begin(b, 0).step { case Sent.Commit(1, _, _) => done }.step { case Sent.Slot(Slot1, _) => holder("id-2") }
+      .step { case Sent.Open => opened(1, Stamp0 + 10) }.step { case Sent.Commit(2, _, _) => done }.step { case Sent.Slot(Slot2, _) => holder("id-3") }
+    assertEquals((b.unit(write), b.unit(write)), (Right("result"), Right("result")))
+    ended(b)
+    val second = b.script.commits(1)
+    assertEquals((field(second, "prev"), field(second, "writer"), field(second, "commit_id"), field(second, "issued_at")),
+      (Json.fromInt(1), Json.fromString("id-1"), Json.fromString("id-3"), Json.fromString("1700000000.010")))
+  }
+
+  test("a unit that writes nothing sends no block; a deleted row and a row written twice are one version each") {
+    val b = bench()
+    begin(b, 0)
+    assertEquals(b.unit(_.head), Right(0L))
+    b.script.step { case Sent.Open => opened(0, Stamp0) }.step { case Sent.Commit(1, _, _) => done }.step { case Sent.Slot(Slot1, _) => holder("id-2") }
+    assertEquals(b.unit { unit => unit.put(row("item", "a", "1")); unit.delete("item", "b"); unit.put(row("item", "a", "2")); unit.get("item", "a").map(_.body) -> unit.get("item", "b") },
+      Right(Some("2") -> None))
+    ended(b)
+    assertEquals(b.script.commits.head.rows.tail.map(line => (line.hcursor.get[String]("key").toOption.get, line.hcursor.get[Int]("deleted").toOption.get, line.hcursor.get[String]("body").toOption.get)),
+      Vector(("b", 1, ""), ("a", 0, "2")))
+  }
+
+  test("another commit id in the slot: the unit fails conflict-with-writer, and the next unit checks the header that passed it") {
+    val b = bench()
+    begin(b, 0).step { case Sent.Commit(1, _, _) => done }.step { case Sent.Slot(Slot1, _) => holder("of-another-writer") }
+    assertEquals(b.unit(write), Left("conflict-with-writer"))
+    b.script.step { case Sent.Open => opened(1, Stamp0) }.step { case Sent.Headers("00000000000000000000", Slot1, "10000") => links(1L -> 0L) }
+    assertEquals(b.unit(_.head), Right(1L))
+    ended(b)
+  }
+
+  test("an empty slot after an acknowledged block: the token is used up, and the unit takes the next slot with the same prev") {
+    val b = bench()
+    begin(b, 0).step { case Sent.Commit(1, _, _) => done }.step { case Sent.Slot(Slot1, _) => vacant }
+      .step { case Sent.Commit(2, _, _) => done }.step { case Sent.Slot(Slot2, _) => holder("id-2") }
+      .step { case Sent.Open => opened(2, Stamp0) }
+    assertEquals(b.unit(write), Right("result"))
+    assertEquals(b.unit(_.head), Right(2L))
+    ended(b)
+    val List(first, second) = b.script.commits
+    assertEquals(List("seq", "key", "prev", "commit_id", "writer").map(field(second, _)),
+      List(Json.fromInt(2), Json.fromString(Slot2), Json.fromInt(0), field(first, "commit_id"), field(first, "writer")))
+  }
+
+  test("the only attempt refused: lease-ended, unit-too-long, and after a restart store-unavailable with a fresh registration next") {
+    def refusedBy(constraint: String): (Either[String, String], Bench) = {
+      val b = bench()
+      begin(b, 0).step { case Sent.Commit(1, _, _) => refused(constraint) }
+      (b.unit(write), b)
+    }
+    val (lease, afterLease) = refusedBy("lease")
+    val (stale, afterStale) = refusedBy("not_stale")
+    val (restarted, afterRestart) = refusedBy("registered")
+    assertEquals((lease, stale, restarted), (Left("lease-ended"), Left("unit-too-long"), Left("store-unavailable")))
+    List(afterLease, afterStale, afterRestart).foreach(ended)
+    // After `lease` the session stays; after `registered` the next unit registers an id never used before.
+    afterLease.script.step { case Sent.Open => opened(0, Stamp0) }
+    afterRestart.script.step { case Sent.Register("id-3") => done }.step { case Sent.Open => opened(0, Stamp0) }
+    assertEquals((afterLease.unit(_.head), afterRestart.unit(_.head)), (Right(0L), Right(0L)))
+    List(afterLease, afterRestart).foreach(ended)
+  }
+
+  test("an attempt of unknown outcome is repeated unchanged, under the same token and session, until the server answers") {
+    val b = bench()
+    begin(b, 0).step { case Sent.Commit(1, _, _) => lost }.step { case Sent.Commit(1, _, _) => failed(500, 241) }.step { case Sent.Commit(1, _, _) => failed(503, 0) }
+      .step { case Sent.Commit(1, _, _) => done }.step { case Sent.Slot(Slot1, _) => holder("id-2") }
+    assertEquals(b.unit(write), Right("result"))
+    ended(b)
+    val attempts = b.script.commits
+    assertEquals(attempts.size, 4)
+    assert(attempts.forall(attempt => java.util.Arrays.equals(attempt.request.body, attempts.head.request.body) && attempt.request.query == attempts.head.request.query))
+    assertEquals(b.pace.nanos(), (Limits.repeatPause * 3).toNanos, "one pause before each repeat")
+  }
+
+  test("in doubt, then another commit id in the slot: conflict-with-writer") {
+    val b = bench()
+    begin(b, 0).step { case Sent.Commit(1, _, _) => lost }.step { case Sent.Commit(1, _, _) => done }.step { case Sent.Slot(Slot1, _) => holder("of-another-writer") }
+    assertEquals(b.unit(write), Left("conflict-with-writer"))
+    ended(b)
+  }
+
+  test("the restart exit: a repeat refused `registered` ends in a fresh registration and one read of the slot, with no void header") {
+    def exit(inSlot: WireAnswer): (Either[String, String], Bench) = {
+      val b = bench()
+      begin(b, 0).step { case Sent.Commit(1, _, _) => lost }.step { case Sent.Commit(1, _, _) => refused("registered") }
+        .step { case Sent.Register("id-3") => done }.step { case Sent.Slot(Slot1, _) => inSlot }
+      (b.unit(write), b)
+    }
+    val (landed, afterLanded) = exit(holder("id-2"))
+    val (absent, afterAbsent) = exit(vacant)
+    val (taken, afterTaken) = exit(holder("of-another-writer"))
+    assertEquals((landed, absent, taken), (Right("result"), Left("store-unavailable"), Left("store-unavailable")))
+    List(afterLanded, afterAbsent, afterTaken).foreach { b =>
+      ended(b)
+      assertEquals(b.script.commits.size, 2, "the block is not sent again and no void header is written")
+    }
+    // The next unit carries the fresh id, and after the commit that landed it opens without a chain read.
+    afterLanded.script.step { case Sent.Open => opened(1, Stamp0) }.step { case Sent.Commit(2, _, _) => done }.step { case Sent.Slot(Slot2, _) => holder("id-4") }
+    assertEquals(afterLanded.unit(write), Right("result"))
+    ended(afterLanded)
+    assertEquals(field(afterLanded.script.commits.last, "writer"), Json.fromString("id-3"))
+  }
+
+  test("the restart exit registers until a registration is acknowledged, each time under an id never used before") {
+    val b = bench()
+    begin(b, 0).step { case Sent.Commit(1, _, _) => lost }.step { case Sent.Commit(1, _, _) => refused("registered") }
+      .step { case Sent.Register("id-3") => lost }.step { case Sent.Register("id-4") => failed(500, 202) }.step { case Sent.Register("id-5") => done }
+      .step { case Sent.Slot(Slot1, _) => lost }.step { case Sent.Slot(Slot1, _) => holder("id-2") }
+    assertEquals(b.unit(write), Right("result"))
+    ended(b)
+  }
+
+  test("the close: a repeat refused `lease` or `not_stale` reads the slot and, if it is empty, decides it by a void header") {
+    def close(constraint: String, afterVoid: WireAnswer): (Either[String, String], Bench) = {
+      val b = bench()
+      begin(b, 0).step { case Sent.Commit(1, _, _) => lost }.step { case Sent.Commit(1, _, _) => refused(constraint) }
+        .step { case Sent.Slot(Slot1, _) => vacant }.step { case Sent.Stamp => rows(s"""{"stamp":${Stamp0 + 7000}}""") }
+        .step { case Sent.Commit(1, _, _) => done }.step { case Sent.Slot(Slot1, _) => afterVoid }
+      (b.unit(write), b)
+    }
+    val (closed, afterClosed) = close("lease", holder("id-2/void"))
+    val (stale, afterStale) = close("not_stale", holder("id-2/void"))
+    val (landed, afterLanded) = close("lease", holder("id-2"))
+    val (taken, afterTaken) = close("lease", holder("of-another-writer"))
+    val (usedUp, afterUsedUp) = close("not_stale", vacant)
+    assertEquals((closed, stale, landed, taken, usedUp), (Left("lease-ended"), Left("unit-too-long"), Right("result"), Left("lease-ended"), Left("unit-too-long")))
+    List(afterClosed, afterStale, afterLanded, afterTaken, afterUsedUp).foreach(ended)
+    // The void header: alone in its block, under the slot's token, with the unit's session id, a fresh stamp and no lease.
+    val List(attempt, _, void) = afterClosed.script.commits
+    assertEquals(void.rows.map(_.noSpaces), Vector(
+      """{"seq":1,"kind":"commit","key":"00000000000000000001","deleted":0,"body":"","s1":"","s2":"","n1":0,"n2":0,"t1":"0000000000.000000","a1":[],"a2":[],"commit_id":"id-2/void","prev":0,"void":1,"writer":"id-1","issued_at":"1700000007.000","valid_until":"9999999999.999"}"""))
+    assertEquals(void.request.query, attempt.request.query)
+    // The void header is the head now: the next unit opens at it without a chain read. A slot another writer took is checked.
+    afterClosed.script.step { case Sent.Open => opened(1, Stamp0) }
+    afterTaken.script.step { case Sent.Open => opened(1, Stamp0) }.step { case Sent.Headers(_, Slot1, _) => links(1L -> 0L) }
+    assertEquals((afterClosed.unit(_.head), afterTaken.unit(_.head)), (Right(1L), Right(1L)))
+    List(afterClosed, afterTaken).foreach(ended)
+  }
+
+  test("the close ends without a void header when the slot already holds the unit's commit or another writer's") {
+    def close(inSlot: WireAnswer): (Either[String, String], Bench) = {
+      val b = bench()
+      begin(b, 0).step { case Sent.Commit(1, _, _) => lost }.step { case Sent.Commit(1, _, _) => refused("lease") }.step { case Sent.Slot(Slot1, _) => inSlot }
+      (b.unit(write), b)
+    }
+    val (landed, afterLanded) = close(holder("id-2"))
+    val (taken, afterTaken) = close(holder("of-another-writer"))
+    assertEquals((landed, taken), (Right("result"), Left("lease-ended")))
+    List(afterLanded, afterTaken).foreach(ended)
+  }
+
+  test("a void header refused `registered` is the restart exit; one of unknown outcome is decided again from the slot") {
+    val restarted = bench()
+    begin(restarted, 0).step { case Sent.Commit(1, _, _) => lost }.step { case Sent.Commit(1, _, _) => refused("lease") }
+      .step { case Sent.Slot(Slot1, _) => vacant }.step { case Sent.Stamp => rows(s"""{"stamp":$Stamp0}""") }.step { case Sent.Commit(1, _, _) => refused("registered") }
+      .step { case Sent.Register("id-3") => done }.step { case Sent.Slot(Slot1, _) => vacant }
+    assertEquals(restarted.unit(write), Left("store-unavailable"))
+    ended(restarted)
+
+    val unknown = bench()
+    begin(unknown, 0).step { case Sent.Commit(1, _, _) => lost }.step { case Sent.Commit(1, _, _) => refused("lease") }
+      .step { case Sent.Slot(Slot1, _) => vacant }.step { case Sent.Stamp => lost }
+      .step { case Sent.Slot(Slot1, _) => vacant }.step { case Sent.Stamp => rows(s"""{"stamp":$Stamp0}""") }.step { case Sent.Commit(1, _, _) => lost }
+      .step { case Sent.Slot(Slot1, _) => holder("id-2/void") }
+    assertEquals(unknown.unit(write), Left("lease-ended"))
+    ended(unknown)
+  }
+
+  // A 200 whose body is cut, lacks its column, holds another type or is not ClickHouse's at all.
+  test("a 200 that cannot be read is no answer: the block is repeated and the slot read again, and the unit is committed") {
+    val b = bench()
+    begin(b, 0).step { case Sent.Commit(1, _, _) => foreign }.step { case Sent.Commit(1, _, _) => done }
+      .step { case Sent.Slot(Slot1, _) => rows("""{"holders":["id-""") }.step { case Sent.Slot(Slot1, _) => rows("""{"another":"column"}""") }
+      .step { case Sent.Slot(Slot1, _) => rows("""{"holders":"id-2"}""") }.step { case Sent.Slot(Slot1, _) => foreign }
+      .step { case Sent.Slot(Slot1, _) => holder("id-2") }.step { case Sent.Open => opened(1, Stamp0) }
+    assertEquals(b.unit(write), Right("result"))
+    assertEquals(b.unit(_.head), Right(1L), "the writer goes on: nothing was a fault")
+    ended(b)
+    assertEquals(b.script.commits.size, 2)
+  }
+
+  test("a 200 without a row is no answer where an empty result has a meaning: an empty slot and a page of the chain are told by a row") {
+    val b = bench()
+    begin(b, 0).step { case Sent.Commit(1, _, _) => done }.step { case Sent.Slot(Slot1, _) => empty }.step { case Sent.Slot(Slot1, _) => rows("""{"holders":[]}""", """{"holders":[]}""") }
+      .step { case Sent.Slot(Slot1, _) => holder("id-2") }
+    assertEquals(b.unit(write), Right("result"))
+    ended(b)
+    assertEquals(b.script.commits.size, 1, "the block was sent for a second slot")
+    // A page of headers without a row is not "no header": the unit fails, the engine is not at fault.
+    val chain = bench()
+    begin(chain, 3).step { case _: Sent.Headers => empty }.step { case Sent.Open => opened(3, Stamp0) }.step { case _: Sent.Headers => links(1L -> 0L, 2L -> 1L, 3L -> 2L) }
+    assertEquals((chain.unit(write), chain.unit(_.head)), (Left("store-unavailable"), Right(3L)))
+    ended(chain)
+  }
+
+  test("in the close and in the restart exit a 200 that cannot be read is no answer either") {
+    val closing = bench()
+    begin(closing, 0).step { case Sent.Commit(1, _, _) => lost }.step { case Sent.Commit(1, _, _) => refused("lease") }
+      .step { case Sent.Slot(Slot1, _) => foreign }
+      .step { case Sent.Slot(Slot1, _) => vacant }.step { case Sent.Stamp => rows("""{"stamp":""") }
+      .step { case Sent.Slot(Slot1, _) => vacant }.step { case Sent.Stamp => rows("""{"now":1}""") }
+      .step { case Sent.Slot(Slot1, _) => vacant }.step { case Sent.Stamp => rows(s"""{"stamp":$Stamp0}""") }
+      .step { case Sent.Commit(1, _, _) => foreign }.step { case Sent.Slot(Slot1, _) => holder("id-2/void") }
+    assertEquals(closing.unit(write), Left("lease-ended"))
+    ended(closing)
+    val restarted = bench()
+    begin(restarted, 0).step { case Sent.Commit(1, _, _) => lost }.step { case Sent.Commit(1, _, _) => refused("registered") }
+      .step { case Sent.Register("id-3") => foreign }.step { case Sent.Register("id-4") => done }
+      .step { case Sent.Slot(Slot1, _) => rows("""{"holders":[""") }.step { case Sent.Slot(Slot1, _) => holder("id-2") }
+    assertEquals(restarted.unit(write), Right("result"))
+    ended(restarted)
+  }
+
+  test("a 200 that cannot be read before the block is sent fails the unit store-unavailable, and a read so answered keeps it from committing") {
+    val opening = bench()
+    opening.script.step { case Sent.Register("id-1") => done }.step { case Sent.Open => foreign }
+    assertEquals(opening.unit(write), Left("store-unavailable"))
+    val chain = bench()
+    begin(chain, 3).step { case _: Sent.Headers => rows("""{"slots":[1,2,3],"prevs":[0,1]}""") }
+    assertEquals(chain.unit(write), Left("store-unavailable"))
+    val registering = bench()
+    registering.script.step { case Sent.Register("id-1") => foreign }.step { case Sent.Register("id-2") => done }.step { case Sent.Open => opened(0, Stamp0) }
+    assertEquals((registering.unit(write), registering.unit(_.head)), (Left("store-unavailable"), Right(0L)))
+    val reading = bench()
+    begin(reading, 0).step { case Sent.Point("item", "a") => rows("""{"seq":1,"key":"a"}""") }
+    assertEquals(reading.unit { unit => try unit.get("item", "a") catch { case scala.util.control.NonFatal(_) => None }; write(unit) }, Left("store-unavailable"))
+    List(opening, chain, registering, reading).foreach { b => ended(b); assertEquals(b.script.commits, Nil) }
+  }
+
+  test("a staged INSERT answered by a 200 that is not the server's is not acknowledged: its stage is abandoned") {
+    val b = bench()
+    begin(b, 0).step { case Sent.Other(_) => foreign }
+    val outcome = b.unit { unit =>
+      val stage = unit.staging.open(StagedTable("chunks", List(StagedColumn.Text("body"))), "ns", "source")
+      val answered = try { stage.insert(List(StagedRow(0, List(StagedValue.Text("x"))))); "acknowledged" } catch { case failure: ClickHouseFailure => failure.code }
+      intercept[IllegalArgumentException](unit.record(stage))
+      (answered, stage.rows)
+    }
+    assertEquals(outcome, Right(("store-unavailable", 0L)))
+    ended(b)
+  }
+
+  test("whatever is thrown after the block was sent, the caller is told outcome-unknown, and nothing follows the unresolved unit") {
+    val b = bench()
+    begin(b, 0).step { case Sent.Commit(1, _, _) => done }.step { case Sent.Slot(Slot1, _) => throw new IllegalStateException("not the wire's failure") }
+    assertEquals((b.unit(write), b.unit(write)), (Left("outcome-unknown"), Left("store-fault")))
+    ended(b)
+  }
+
+  test("a commit in doubt at the unit's deadline: the answer is outcome-unknown at the deadline and not before, and the unit is resolved afterwards") {
+    val b = bench()
+    begin(b, 0)
+    val answer = new java.util.concurrent.CompletableFuture[String]
+    var attempts = 0
+    var answeredAt: Option[Long] = None
+    var waits = List.empty[FiniteDuration]
+    // The server is silent until a quarter of a second after the deadline; then it takes the block.
+    val silentUntil = (Limits.duration + Limits.repeatPause).toNanos
+    lazy val attempt: PartialFunction[Sent, WireAnswer] = { case Sent.Commit(1, _, request) =>
+      attempts += 1
+      waits ::= request.within
+      if (answer.isDone && answeredAt.isEmpty) answeredAt = Some(b.pace.nanos())
+      if (b.pace.nanos() < silentUntil) { b.script.step(attempt); lost }
+      else { b.script.step { case Sent.Slot(Slot1, within) => waits ::= within; holder("id-2") }; done }
+    }
+    b.script.step(attempt)
+    b.writer.run(write, answer)
+    ended(b)
+    assertEquals(outcome(answer), Left("outcome-unknown"))
+    assertEquals(answeredAt, Some(Limits.duration.toNanos), "told at the first attempt after the deadline, not earlier")
+    assertEquals(attempts, (Limits.duration / Limits.repeatPause).toInt + 2)
+    // While the caller waited no statement was awaited beyond the deadline; afterwards a statement has its own deadline.
+    assertEquals(waits.reverse.take(3), List(25.seconds, 25.seconds, 25.seconds))
+    assertEquals(waits.take(4), List(25.seconds, 25.seconds, 25.seconds, Limits.repeatPause))
+    // The unit committed after all: the writer knows its slot, and the next unit opens there.
+    b.script.step { case Sent.Open => opened(1, Stamp0) }
+    assertEquals(b.unit(_.head), Right(1L))
+    ended(b)
+  }
+
+  test("a closing engine stops resolving a commit in doubt: its caller is told outcome-unknown") {
+    val b = bench()
+    begin(b, 0).step { case Sent.Commit(1, _, _) => lost }.step { case Sent.Commit(1, _, _) => b.stopping = true; lost }
+    assertEquals(b.unit(write), Left("outcome-unknown"))
+    ended(b)
+  }
+
+  test("a unit above its rows or its bytes, or beyond its duration, is refused before any block is sent") {
+    val rows = new Bench(Limits.copy(rows = 3))
+    begin(rows, 0)
+    assertEquals(rows.unit { unit => (1 to 3).foreach(index => unit.put(row("item", index.toString, ""))) }, Left("unit-too-large"))
+    val bytes = new Bench(Limits.copy(bytes = Rows.RowOverheadBytes * 2 + 4 + 1 + 9))
+    begin(bytes, 0)
+    assertEquals(bytes.unit(_.put(row("item", "a", "0123456789"))), Left("unit-too-large"))
+    val late = bench()
+    begin(late, 0)
+    assertEquals(late.unit { unit => late.pace.advance(Limits.duration); write(unit) }, Left("unit-too-long"))
+    List(rows, bytes, late).foreach { b => ended(b); assertEquals(b.script.commits, Nil) }
+    // At the bounds a unit is sent.
+    val atRows = new Bench(Limits.copy(rows = 3))
+    begin(atRows, 0).step { case Sent.Commit(1, _, _) => done }.step { case Sent.Slot(Slot1, _) => holder("id-2") }
+    assertEquals(atRows.unit { unit => (1 to 2).foreach(index => unit.put(row("item", index.toString, ""))) }, Right(()))
+    val atBytes = new Bench(Limits.copy(bytes = Rows.RowOverheadBytes * 2 + 4 + 1 + 10))
+    begin(atBytes, 0).step { case Sent.Commit(1, _, _) => done }.step { case Sent.Slot(Slot1, _) => holder("id-2") }
+    assertEquals(atBytes.unit(_.put(row("item", "a", "0123456789"))), Right(()))
+    List(atRows, atBytes).foreach(ended)
+  }
+
+  test("a registration that is not acknowledged fails the unit before it reads the head, and its id is abandoned") {
+    val b = bench()
+    b.script.step { case Sent.Register("id-1") => lost }
+    assertEquals(b.unit(write), Left("store-unavailable"))
+    b.script.step { case Sent.Register("id-2") => failed(500, 241) }
+    assertEquals(b.unit(write), Left("store-unavailable"))
+    b.script.step { case Sent.Register("id-3") => done }.step { case Sent.Open => opened(0, Stamp0) }
+    assertEquals(b.unit(_.head), Right(0L))
+    ended(b)
+  }
+
+  test("a writer more than a page of headers behind checks the chain from the first header that is there, page by page, before its unit opens") {
+    val b = new Bench(Limits.copy(chainPage = 2))
+    // The log was shortened below slot 7 (design 5.8) and slot 9 has no header (a used-up token).
+    b.script.step { case Sent.Register("id-1") => done }.step { case Sent.Open => opened(12, Stamp0) }
+      .step { case Sent.Headers("", "00000000000000000012", "2") => links(7L -> 6L, 8L -> 7L) }
+      .step { case Sent.Headers("00000000000000000008", "00000000000000000012", "2") => links(10L -> 8L, 11L -> 10L) }
+      .step { case Sent.Headers("00000000000000000011", "00000000000000000012", "2") => links(12L -> 11L) }
+      .step { case Sent.Open => opened(12, Stamp0 + 5) }
+    assertEquals(b.unit(unit => (unit.head, unit.stamp)), Right((12L, Stamp0 + 5)), "the unit is the second opening read's")
+    ended(b)
+  }
+
+  test("the scan of a long log is not charged to a unit: however long its pages take, the unit that follows has its whole duration") {
+    val b = new Bench(Limits.copy(chainPage = 2))
+    val slow = Limits.duration * 2 / 3
+    b.script.step { case Sent.Register("id-1") => done }.step { case Sent.Open => opened(5, Stamp0) }
+      .step { case Sent.Headers("", _, _) => b.pace.advance(slow); links(1L -> 0L, 2L -> 1L) }
+      .step { case Sent.Headers("00000000000000000002", _, _) => b.pace.advance(slow); links(3L -> 2L, 4L -> 3L) }
+      .step { case Sent.Headers("00000000000000000004", _, _) => b.pace.advance(slow); links(5L -> 4L) }
+      // Another writer committed slot 6 meanwhile: the unit checks that one header itself.
+      .step { case Sent.Open => opened(6, Stamp0 + 120000) }.step { case Sent.Headers("00000000000000000005", "00000000000000000006", "2") => links(6L -> 5L) }
+      .step { case Sent.Commit(7, _, _) => done }.step { case Sent.Slot("00000000000000000007", _) => holder("id-2") }
+    assertEquals(b.unit(write), Right("result"))
+    ended(b)
+    assertEquals(field(b.script.commits.head, "issued_at"), Json.fromString("1700000120.000"))
+  }
+
+  test("what the scan has checked stays checked: after a page that failed, the next unit goes on from the last header it reached") {
+    val b = new Bench(Limits.copy(chainPage = 2))
+    b.script.step { case Sent.Register("id-1") => done }.step { case Sent.Open => opened(5, Stamp0) }
+      .step { case Sent.Headers("", _, _) => links(1L -> 0L, 2L -> 1L) }.step { case Sent.Headers("00000000000000000002", _, _) => lost }
+    assertEquals(b.unit(write), Left("store-unavailable"))
+    b.script.step { case Sent.Open => opened(5, Stamp0) }
+      .step { case Sent.Headers("00000000000000000002", _, _) => links(3L -> 2L, 4L -> 3L) }.step { case Sent.Headers("00000000000000000004", _, _) => foreign }
+    assertEquals(b.unit(write), Left("store-unavailable"))
+    // One header is left: within a page of the head the unit checks it itself.
+    b.script.step { case Sent.Open => opened(5, Stamp0) }.step { case Sent.Headers("00000000000000000004", _, _) => links(5L -> 4L) }
+    assertEquals(b.unit(_.head), Right(5L))
+    ended(b)
+    assertEquals(b.script.commits, Nil)
+  }
+
+  test("a break found by the scan is the engine's fault as any other") {
+    val b = new Bench(Limits.copy(chainPage = 2))
+    b.script.step { case Sent.Register("id-1") => done }.step { case Sent.Open => opened(5, Stamp0) }
+      .step { case Sent.Headers("", _, _) => links(1L -> 0L, 2L -> 1L) }.step { case Sent.Headers("00000000000000000002", _, _) => links(3L -> 2L, 4L -> 2L) }
+    assertEquals((b.unit(write), b.unit(write)), (Left("store-fault"), Left("store-fault")))
+    ended(b)
+  }
+
+  test("a broken chain is the engine's fault: the unit fails store-fault and so does every later unit, without a statement") {
+    def broken(head: Long, headers: WireAnswer): Bench = {
+      val b = bench()
+      b.script.step { case Sent.Register("id-1") => done }.step { case Sent.Open => opened(head, Stamp0) }.step { case _: Sent.Headers => headers }
+      assertEquals(b.unit(write), Left("store-fault"))
+      assertEquals(b.unit(write), Left("store-fault"))
+      intercept[ClickHouseFailure](b.reader.run(_.head))
+      ended(b)
+      b
+    }
+    broken(3, links(1L -> 0L, 2L -> 1L, 3L -> 1L)) // two headers name the same prev
+    broken(3, links(1L -> 0L, 3L -> 2L)) // a header was removed from the middle
+    broken(3, links(1L -> 0L, 2L -> 1L)) // the chain ends before the head
+    broken(3, links()) // the head has no header
+  }
+
+  test("a head behind the last known head, and two headers in one slot, are the engine's fault") {
+    val behind = bench()
+    begin(behind, 0).step { case Sent.Commit(1, _, _) => done }.step { case Sent.Slot(Slot1, _) => holder("id-2") }.step { case Sent.Open => opened(0, Stamp0) }
+    assertEquals((behind.unit(write), behind.unit(write), behind.unit(write)), (Right("result"), Left("store-fault"), Left("store-fault")))
+    ended(behind)
+    val doubled = bench()
+    begin(doubled, 0).step { case Sent.Commit(1, _, _) => done }.step { case Sent.Slot(Slot1, _) => holders("id-2", "x") }
+    // The block was sent: what became of the unit is not known, and nothing follows it.
+    assertEquals((doubled.unit(write), doubled.unit(write)), (Left("outcome-unknown"), Left("store-fault")))
+    ended(doubled)
+  }
+
+  test("a unit whose read failed does not commit, whatever its work made of the failure") {
+    val b = bench()
+    begin(b, 0).step { case Sent.Point("item", "a") => lost }
+    assertEquals(b.unit { unit => try unit.get("item", "a") catch { case _: ClickHouseFailure => None }; write(unit) }, Left("store-unavailable"))
+    ended(b)
+    assertEquals(b.script.commits, Nil)
+  }
+
+  test("a snapshot read carries the unit's head and deadline; one refused by the deadline fails the unit unit-too-long") {
+    val b = bench()
+    begin(b, 5).step { case Sent.Headers("", _, _) => links(5L -> 4L) }.step { case Sent.Point("item", "a") => failed(500, 395) }
+    assertEquals(b.unit(_.get("item", "a")), Left("unit-too-long"))
+    ended(b)
+    val read = b.script.requests.last.query.toMap
+    assertEquals((read.get("param_head"), read.get("param_deadline"), read.get("max_threads")),
+      (Some("5"), Some((Stamp0 + Limits.duration.toMillis).toString), Some("1")))
+  }
+
+  test("the production bounds: 60 s, one block below 1 048 449 rows and 256 MiB, a quarter of a second between repeats") {
+    assertEquals(UnitLimits.production, UnitLimits(60.seconds, 1048448, 268402943L, 250.millis, 10000))
+    assertEquals(ControlTable.StaleSeconds.seconds, UnitLimits.production.duration)
+    val config = EngineConfig.production(Endpoint(java.net.URI.create("http://127.0.0.1:8123"), "service", "default", None))
+    assertEquals((config.statements, config.writers, config.readers, config.connectTimeout, config.maxAnswerBytes), (StatementLimits(20, 25.seconds),
+      ponygirls.runtime.AdmissionConfig(1, 64, 30.seconds), ponygirls.runtime.AdmissionConfig(8, 64, 30.seconds), 5.seconds, 64L * 1024 * 1024))
+    config.validate()
+    intercept[IllegalArgumentException](config.copy(writers = config.writers.copy(maxActive = 2)).validate())
+    intercept[IllegalArgumentException](config.copy(units = config.units.copy(rows = UnitLimits.MaxRows + 1)).validate())
+    intercept[IllegalArgumentException](config.copy(units = config.units.copy(bytes = UnitLimits.MaxBytes + 1)).validate())
+    intercept[IllegalArgumentException](config.copy(units = config.units.copy(duration = 1500.millis)).validate())
+  }
+}
