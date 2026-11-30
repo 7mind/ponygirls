@@ -136,7 +136,7 @@ final class GenerationLineageTest extends munit.FunSuite {
     val archive=List("mode:lexical grape","mode:semantic goal","goal","tag:t-final").map { expression =>
       val parsed=ArchiveExpression.parse(expression)
       val vectors=if(parsed.mode==SearchMode.Lexical) Nil else parsed.textOperands.map(ArchiveVector(_,vector))
-      encode(Result.ArchiveSearch(f.index.sourceSearch(owner,ArchiveQuery(expression,ArchiveSort.LastTimestamp,SortDirection.Desc,None,10,true),parsed,vectors,ReadMaterialization.unrestricted)))
+      encode(Result.ArchiveSearch(f.index.sourceSearch(owner,ArchiveQuery(expression,ArchiveSort.LastTimestamp,SortDirection.Desc,None,10,true),parsed,vectors,ReadBudget.unrestricted)))
     }
     searches++filtered++archive++List(encode(Result.Facets(f.search.facets(owner,emptyFilter))),encode(Result.Facets(FacetsResult(Nil,Nil,f.search.tags(owner,TagSearchQuery("t-",emptyFilter,None,100))))))
   }
@@ -404,7 +404,7 @@ final class GenerationLineageTest extends munit.FunSuite {
     for((pass,budget) <- passes; expression <- List("mode:semantic goal","goal",s"mode:lexical \"${texts.head}\"")) {
       val parsed=ArchiveExpression.parse(expression)
       val vectors=if(parsed.mode==SearchMode.Lexical) Nil else parsed.textOperands.map(ArchiveVector(_,hiddenVector))
-      def archive(reader: String) = new PostgresArchiveIndex(f.db,f.archive,f.config,budget).sourceSearch(reader,ArchiveQuery(expression,ArchiveSort.LastTimestamp,SortDirection.Desc,None,10,true),parsed,vectors,ReadMaterialization.unrestricted)
+      def archive(reader: String) = new PostgresArchiveIndex(f.db,f.archive,f.config,budget).sourceSearch(reader,ArchiveQuery(expression,ArchiveSort.LastTimestamp,SortDirection.Desc,None,10,true),parsed,vectors,ReadBudget.unrestricted)
       // A semantic witness is read as a piece of the row's published generation: a hidden one fails the search.
       val found=archive("a")
       assertEquals(found.page.rows.map(_.head.id).toSet,Set(h.s1,h.s2),s"$pass $expression")

@@ -60,7 +60,7 @@ final class EpochReadDifferentialTest extends munit.FunSuite {
       val index=new PostgresArchiveIndex(db,archive,config)
       expressions.map { expression =>
         val query=ArchiveQuery(expression,ArchiveSort.LastTimestamp,SortDirection.Desc,None,ArchiveSearchPolicy.maximumPageSize,false)
-        searched(index.sourceSearch(reader,query,ArchiveExpression.parse(expression),Nil,ReadMaterialization.unrestricted))
+        searched(index.sourceSearch(reader,query,ArchiveExpression.parse(expression),Nil,ReadBudget.unrestricted))
       }
     }
     def same[A](what: String)(read: (String,UUID,PostgresArchive) => A): Unit = {

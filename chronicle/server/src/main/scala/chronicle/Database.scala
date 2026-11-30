@@ -343,11 +343,11 @@ final case class WorkerArchive(archive: SessionArchive)
 final class PostgresArchive(private[chronicle] val db: Database, config: Config, layout: RevisionLayoutPolicy) extends SessionArchive with PassageReader with MessageSearchReader with ContextReader {
   def this(db: Database,config: Config) = this(db,config,RevisionLayoutPolicy.production)
   private val contextReader=new PostgresContextReader(db,this)
-  def readMessageContext(reader: String,id: UUID,view: ContentView,anchor: Span,beforeBytes: Int,afterBytes: Int,materialization: ReadMaterialization): MessageContextResult =
-    contextReader.readMessageContext(reader,id,view,anchor,beforeBytes,afterBytes,materialization)
+  def readMessageContext(reader: String,id: UUID,view: ContentView,anchor: Span,beforeBytes: Int,afterBytes: Int,budget: ReadBudget): MessageContextResult =
+    contextReader.readMessageContext(reader,id,view,anchor,beforeBytes,afterBytes,budget)
   private[chronicle] val messageSearch=new PostgresMessageSearch(db,this,new MessageSearchCursors,SessionMessageSearchPolicy.scanDeadlineMillis)
-  def searchSessionMessages(reader: String,id: UUID,view: ContentView,literal: String,cursor: Option[String],limit: Int,materialization: ReadMaterialization): SessionMessageSearchResult =
-    messageSearch.searchSessionMessages(reader,id,view,literal,cursor,limit,materialization)
+  def searchSessionMessages(reader: String,id: UUID,view: ContentView,literal: String,cursor: Option[String],limit: Int,budget: ReadBudget): SessionMessageSearchResult =
+    messageSearch.searchSessionMessages(reader,id,view,literal,cursor,limit,budget)
   val visible = """EXISTS(SELECT 1 FROM ch_users ou WHERE ou.id=s.owner AND ou.enabled) AND EXISTS(SELECT 1 FROM ch_users ru WHERE ru.id=? AND ru.enabled) AND (s.owner=? OR EXISTS(SELECT 1 FROM ch_members a JOIN ch_members b ON a.group_id=b.group_id WHERE a.user_id=? AND b.user_id=s.owner)) AND NOT s.tombstone"""
   private[chronicle] def ownerIndexingAllowed(ownerSql: String): String = ChronicleIndexing.allowsOwnerSql(config.indexingPolicy.defaultEnabled,ownerSql)
   private[chronicle] val indexingAllowed = ownerIndexingAllowed("s.owner")
@@ -396,6 +396,11 @@ final class PostgresArchive(private[chronicle] val db: Database, config: Config,
     materialization.begin(c)
     f(c)
   }
+  /** A read under a port's budget: its PostgreSQL side is made here, for the read's one transaction. */
+  private def reading[A](budget: ReadBudget,indexed: Boolean)(f: (Connection,ReadMaterialization) => A): A = {
+    val materialization=ReadMaterialization(budget)
+    reading(materialization,indexed)(c => f(c,materialization))
+  }
   private def content(c: Connection,id: UUID,revision: Int): RevisionContent =
     RevisionContent.resolve(c,id,revision).getOrElse(throw DomainError("not-found","content view not found"))
   private[chronicle] def selectView(c: Connection,reader: String,id: UUID,selector: Option[ContentView]): ContentView = selectView(c,reader,id,selector,ReadMaterialization.unrestricted)
@@ -439,17 +444,17 @@ final class PostgresArchive(private[chronicle] val db: Database, config: Config,
     }.getOrElse(throw DomainError("projection","content metadata projection missing"))
   }
   def session(reader: String,id: UUID): SessionInfo = reading(ReadMaterialization.unrestricted,indexed=true)(c => info(c,reader,id,None))
-  def readSession(reader: String,id: UUID,selector: Option[ContentView]): SessionResult = readSession(reader,id,selector,ReadMaterialization.unrestricted)
-  def readSession(reader: String,id: UUID,selector: Option[ContentView],materialization: ReadMaterialization): SessionResult = reading(materialization,indexed=true) { c =>
+  def readSession(reader: String,id: UUID,selector: Option[ContentView]): SessionResult = readSession(reader,id,selector,ReadBudget.unrestricted)
+  def readSession(reader: String,id: UUID,selector: Option[ContentView],budget: ReadBudget): SessionResult = reading(budget,indexed=true) { (c,materialization) =>
     val view=selectView(c,reader,id,selector,materialization)
     val total=chunkCount(c,view)
     materialization.admit(ReadSources.sum(List(ReadSources.bytes(c,infoQuery(id,view)),chunkSourceBytes(c,view,0,100),chunkCountBytes(view,total))))
     SessionResult(infoForView(c,id,view),chunksForView(c,view,0,100,total).chunks)
   }
-  def messages(reader: String,id: UUID,offset: Int,limit: Int,selector: Option[ContentView]): MessagesResult = messages(reader,id,offset,limit,selector,ReadMaterialization.unrestricted)
-  def messages(reader: String,id: UUID,offset: Int,limit: Int,selector: Option[ContentView],materialization: ReadMaterialization): MessagesResult =
-    messages(reader,id,offset,limit,selector,materialization,PostgresArchive.messagePageBytes)
-  private[chronicle] def messages(reader: String,id: UUID,offset: Int,limit: Int,selector: Option[ContentView],materialization: ReadMaterialization,pageBytes: Long): MessagesResult = reading(materialization,selector.forall(_.generationId.nonEmpty)) { c =>
+  def messages(reader: String,id: UUID,offset: Int,limit: Int,selector: Option[ContentView]): MessagesResult = messages(reader,id,offset,limit,selector,ReadBudget.unrestricted)
+  def messages(reader: String,id: UUID,offset: Int,limit: Int,selector: Option[ContentView],budget: ReadBudget): MessagesResult =
+    messages(reader,id,offset,limit,selector,budget,PostgresArchive.messagePageBytes)
+  private[chronicle] def messages(reader: String,id: UUID,offset: Int,limit: Int,selector: Option[ContentView],budget: ReadBudget,pageBytes: Long): MessagesResult = reading(budget,selector.forall(_.generationId.nonEmpty)) { (c,materialization) =>
     Check.contentPage(offset,limit)
     val (view,content)=selectContent(c,reader,id,selector,materialization)
     val total=Sql.one(c,"SELECT message_count FROM ch_revision_info WHERE session_id=? AND revision=?",id,view.revision)(_.getInt(1)).getOrElse(throw DomainError("projection","message projection missing"))
@@ -1074,8 +1079,8 @@ final class PostgresArchive(private[chronicle] val db: Database, config: Config,
       val values=Sql.rows(c,query.sql,query.args*)(r => Wire.decode(Chunk.codecJson,Sql.json(r,"value")))
       ChunksResult(values,total,offset,view)
   }
-  def pageChunks(reader: String,id: UUID,offset: Int,limit: Int,selector: Option[ContentView]): ChunksResult = pageChunks(reader,id,offset,limit,selector,ReadMaterialization.unrestricted)
-  def pageChunks(reader: String,id: UUID,offset: Int,limit: Int,selector: Option[ContentView],materialization: ReadMaterialization): ChunksResult = reading(materialization,selector.forall(_.generationId.nonEmpty)) { c =>
+  def pageChunks(reader: String,id: UUID,offset: Int,limit: Int,selector: Option[ContentView]): ChunksResult = pageChunks(reader,id,offset,limit,selector,ReadBudget.unrestricted)
+  def pageChunks(reader: String,id: UUID,offset: Int,limit: Int,selector: Option[ContentView],budget: ReadBudget): ChunksResult = reading(budget,selector.forall(_.generationId.nonEmpty)) { (c,materialization) =>
     Check.contentPage(offset,limit)
     val view=selectView(c,reader,id,selector,materialization)
     val total=chunkCount(c,view)
@@ -1090,8 +1095,8 @@ final class PostgresArchive(private[chronicle] val db: Database, config: Config,
     Check.contentPage(offset,limit)
     PassageStorage.spans(c,selectView(c,reader,id,selector),passageId,offset,limit)
   }
-  def statuses(reader: String,offset: Int,limit: Int): StatusResult = statuses(reader,offset,limit,ReadMaterialization.unrestricted)
-  def statuses(reader: String,offset: Int,limit: Int,materialization: ReadMaterialization): StatusResult = reading(materialization,indexed=true) { c =>
+  def statuses(reader: String,offset: Int,limit: Int): StatusResult = statuses(reader,offset,limit,ReadBudget.unrestricted)
+  def statuses(reader: String,offset: Int,limit: Int,budget: ReadBudget): StatusResult = reading(budget,indexed=true) { (c,materialization) =>
     Check.page(offset,limit)
     val from="FROM ch_jobs j JOIN ch_sources s ON s.id=j.session_id"
     val n = Sql.one(c,s"SELECT count(*) $from WHERE $visible",reader,reader,reader)(_.getInt(1)).get

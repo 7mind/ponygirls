@@ -44,7 +44,7 @@ class ArchiveHeadCandidateTest extends munit.FunSuite {
   }
   private def search(index: PostgresArchiveIndex,reader: String,body: String): ArchiveSearchResult = {
     val query=ArchiveQuery("mode:lexical ("+body+")",ArchiveSort.Title,SortDirection.Asc,None,10,false)
-    index.sourceSearch(reader,query,ArchiveExpression.parse(query.expression),Nil,ReadMaterialization.unrestricted)
+    index.sourceSearch(reader,query,ArchiveExpression.parse(query.expression),Nil,ReadBudget.unrestricted)
   }
   private def ids(index: PostgresArchiveIndex,reader: String,body: String): Set[UUID] = {
     val result=search(index,reader,body)

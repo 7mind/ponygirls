@@ -39,7 +39,7 @@ final class IndexingReadPolicyTest extends munit.FunSuite {
     val q=ArchiveQuery(expression,ArchiveSort.LastTimestamp,SortDirection.Desc,None,10,true)
     val parsed=ArchiveExpression.parse(expression)
     val vectors=if(parsed.mode==SearchMode.Lexical) Nil else parsed.textOperands.map(ArchiveVector(_,vector))
-    val result=index.sourceSearch(reader,q,parsed,vectors,ReadMaterialization.unrestricted)
+    val result=index.sourceSearch(reader,q,parsed,vectors,ReadBudget.unrestricted)
     assertEquals(index.browse(reader,q,parsed,vectors),result.page)
     result
   }

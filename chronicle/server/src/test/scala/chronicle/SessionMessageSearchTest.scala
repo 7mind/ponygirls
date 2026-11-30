@@ -18,7 +18,7 @@ abstract class SessionMessageSearchContract(adapter: StoreAdapter) extends munit
   // Regression-origin: dummy previously omitted the metadata charge on no-match reads.
   test("BG/GoodCommunication: no-match reads still consume the caller view metadata budget") { withFixture { f =>
     val out=f.archive.ingest("a",request(List("source text")))
-    val materialization=ReadMaterialization.admitted(ReadAdmission.limited(0).unsafeRunSync())
+    val materialization=ReadBudget.admitted(ReadAdmission.limited(0).unsafeRunSync())
     assertEquals(intercept[DomainError](f.reader.searchSessionMessages("a",out.sessionId,ContentView(1,None),"absent",None,1,materialization)).code,"read-budget")
   }}
   test("BG/GoodCommunication: caller budget admits metadata then fails on the separate selected locator charge") { withFixture { f =>
@@ -26,18 +26,18 @@ abstract class SessionMessageSearchContract(adapter: StoreAdapter) extends munit
     val limit=ReadAdmission.limited(sourceViewBytes).unsafeRunSync()
     val charges=scala.collection.mutable.ListBuffer.empty[Long]
     val admission=new ReadAdmission { def consume(bytes: Long): Unit = { charges+=bytes; limit.consume(bytes) } }
-    assertEquals(intercept[DomainError](f.reader.searchSessionMessages("a",out.sessionId,ContentView(1,None),"source",None,1,ReadMaterialization.admitted(admission))).code,"read-budget")
+    assertEquals(intercept[DomainError](f.reader.searchSessionMessages("a",out.sessionId,ContentView(1,None),"source",None,1,ReadBudget.admitted(admission))).code,"read-budget")
     assertEquals(charges.toList,List(sourceViewBytes,locatorSourceBytes(MessageSearchHit("m0",0))))
   }}
   test("BG/GoodCommunication: caller admission accumulates metadata and exact locator framing across reads") { withFixture { f =>
     val out=f.archive.ingest("a",request(List("source text"))); val view=ContentView(1,None)
     val oneRead=sourceViewBytes+locatorSourceBytes(MessageSearchHit("m0",0))
-    val exact=ReadMaterialization.admitted(ReadAdmission.limited(oneRead).unsafeRunSync())
+    val exact=ReadBudget.admitted(ReadAdmission.limited(oneRead).unsafeRunSync())
     assertEquals(f.reader.searchSessionMessages("a",out.sessionId,view,"source",None,1,exact).hits,List(MessageSearchHit("m0",0)))
-    val shared=ReadMaterialization.admitted(ReadAdmission.limited(2*oneRead-1).unsafeRunSync())
+    val shared=ReadBudget.admitted(ReadAdmission.limited(2*oneRead-1).unsafeRunSync())
     assertEquals(f.reader.searchSessionMessages("a",out.sessionId,view,"source",None,1,shared).hits,List(MessageSearchHit("m0",0)))
     assertEquals(intercept[DomainError](f.reader.searchSessionMessages("a",out.sessionId,view,"source",None,1,shared)).code,"read-budget")
-    val noMatch=ReadMaterialization.admitted(ReadAdmission.limited(sourceViewBytes).unsafeRunSync())
+    val noMatch=ReadBudget.admitted(ReadAdmission.limited(sourceViewBytes).unsafeRunSync())
     assertEquals(f.reader.searchSessionMessages("a",out.sessionId,view,"absent",None,1,noMatch).hits,Nil)
     assertEquals(intercept[DomainError](f.reader.searchSessionMessages("a",out.sessionId,view,"absent",None,1,noMatch)).code,"read-budget")
   }}
@@ -47,7 +47,7 @@ abstract class SessionMessageSearchContract(adapter: StoreAdapter) extends munit
     val out=f.archive.ingest("a",original.copy(messages=original.messages.map(_.copy(id=messageId))))
     val charges=scala.collection.mutable.ListBuffer.empty[Long]
     val admission=new ReadAdmission { def consume(bytes: Long): Unit = { charges+=bytes; () } }
-    val hits=f.reader.searchSessionMessages("a",out.sessionId,ContentView(1,None),"source",None,1,ReadMaterialization.admitted(admission)).hits
+    val hits=f.reader.searchSessionMessages("a",out.sessionId,ContentView(1,None),"source",None,1,ReadBudget.admitted(admission)).hits
     assertEquals(hits,List(MessageSearchHit(messageId,0)))
     // JSONB leaves DEL/C1 scalars literal, saving 5+4 bytes over Circe's escapes.
     assertEquals(charges.toList,List(sourceViewBytes,locatorSourceBytes(hits.head)-9L))
@@ -59,7 +59,7 @@ abstract class SessionMessageSearchContract(adapter: StoreAdapter) extends munit
     f.archive.ingest("a",original.copy(requestId=UUID.randomUUID(),expectedRevision=1))
     val charges=scala.collection.mutable.ListBuffer.empty[Long]
     val admission=new ReadAdmission { def consume(bytes: Long): Unit = { charges+=bytes; () } }
-    val result=f.reader.searchSessionMessages("a",out.sessionId,ContentView(1,None),"absent",None,1,ReadMaterialization.admitted(admission))
+    val result=f.reader.searchSessionMessages("a",out.sessionId,ContentView(1,None),"absent",None,1,ReadBudget.admitted(admission))
     val expected=JsonUtf8Size(io.circe.Json.obj("revision"->io.circe.Json.fromInt(2),"published"->io.circe.Json.fromString(published.generationId.get.toString),"indexed"->io.circe.Json.fromInt(1)))
     assertEquals(result.view,ContentView(1,None)); assertEquals(result.hits,Nil)
     assertEquals(charges.toList,List(expected,0L))
@@ -188,7 +188,7 @@ final class SessionMessageSearchPostgresTest extends SessionMessageSearchContrac
   test("GoodCommunication: zero-budget caller is denied on view metadata before locator retrieval") { OwnerProfilePostgres.withDatabase { (_,_,a,_) =>
     val out=a.ingest("a",Fixtures.snapshot()); val view=ContentView(1,None)
     val admission=ReadAdmission.limited(0).unsafeRunSync()
-    assertEquals(intercept[DomainError](a.searchSessionMessages("a",out.sessionId,view,"archive",None,1,ReadMaterialization.admitted(admission))).code,"read-budget")
+    assertEquals(intercept[DomainError](a.searchSessionMessages("a",out.sessionId,view,"archive",None,1,ReadBudget.admitted(admission))).code,"read-budget")
   }}
   test("GoodCommunication: lock wait hits explicit five second database deadline, never empty or partial hits") { OwnerProfilePostgres.withDatabase { (c,db,a,_) =>
     // Locks the legacy message table: pinned to the legacy layout.
