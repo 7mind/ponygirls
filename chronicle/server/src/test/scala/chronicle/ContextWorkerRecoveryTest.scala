@@ -48,6 +48,7 @@ class ForwardingArchive(delegate: SessionArchive) extends SessionArchive {
   def continueAnnotation(c: Claim,key: CheckpointKey,attempt: Int,partial: AnnotationPartial): Int=delegate.continueAnnotation(c,key,attempt,partial)
   def acceptAnnotation(c: Claim,key: CheckpointKey,attempt: Int,continuations: Int,value: Json): Unit=delegate.acceptAnnotation(c,key,attempt,continuations,value)
   def holdTransient(c: Claim,stage: Option[IndexingStage],deadline: Deadline): TransientOutcome=delegate.holdTransient(c,stage,deadline)
+  def holdProvider(c: Claim,failure: ProviderFailure,deadline: Deadline): ProviderOutcome=delegate.holdProvider(c,failure,deadline)
 }
 /** The worker's recovery, on both stores. A case of a storage failure asks its store for the failure
   * (ContractStore.failing): a claim and a failure record the store refuses, a reservation and a rejection that took effect

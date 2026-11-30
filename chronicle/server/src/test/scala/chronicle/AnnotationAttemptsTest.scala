@@ -5,11 +5,15 @@ import cats.effect.unsafe.implicits.global
 import cats.syntax.all.*
 import io.circe.Json
 import java.util.UUID
+import scala.concurrent.duration.*
 
 abstract class AnnotationAttemptsContract(adapter: StoreAdapter) extends munit.FunSuite {
   def withFixture(run: ContractStore => Unit): Unit = adapter.store(Fixtures.config())(run)
   private val reason="annotation-partition-incomplete"
-  private def claim(f: ContractStore): Claim = f.archive.claim(f.archive.knownProfiles,ClaimScope.Owner("a"),300).get
+  private val lease=300
+  private def claim(f: ContractStore): Claim = f.archive.claim(f.archive.knownProfiles,ClaimScope.Owner("a"),lease).get
+  /** The store's time moves past the end of every lease the case's claims took. */
+  private def expire(f: ContractStore): Unit = f.advance((lease+1).seconds)
   private def key(c: Claim,window: Int): CheckpointKey = IndexCheckpoints.key(c,IndexingStage.Annotation,window,0,"synthetic-policy",Json.fromInt(window))
 
   test("BG/GoodCommunication: validation reservations and idempotent rejection records survive reclaim without extending an old fence") { withFixture { f =>
@@ -18,7 +22,7 @@ abstract class AnnotationAttemptsContract(adapter: StoreAdapter) extends munit.F
     assertEquals(f.archive.rejectAnnotation(first,selected,1,reason),1)
     assertEquals(f.archive.rejectAnnotation(first,selected,1,reason),1)
     assertEquals(intercept[DomainError](f.archive.rejectAnnotation(first,selected,1,"annotation-token-limit")).code,"internal")
-    f.expire(first)
+    expire(f)
     assertEquals(intercept[DomainError](f.archive.reserveAnnotation(first,selected)).code,"stale-claim")
     assertEquals(intercept[DomainError](f.archive.rejectAnnotation(first,selected,1,reason)).code,"stale-claim")
     val next=claim(f); assertEquals(next.runId,first.runId)
@@ -37,7 +41,7 @@ abstract class AnnotationAttemptsContract(adapter: StoreAdapter) extends munit.F
       assertEquals(f.archive.reserveAnnotation(first,key(first,0)),AnnotationReservation.Reserved(attempt))
       assertEquals(f.archive.rejectAnnotation(first,key(first,0),attempt,reason),attempt)
     }
-    f.expire(first)
+    expire(f)
     val next=claim(f)
     assertEquals(f.archive.reserveAnnotation(next,key(next,0)),AnnotationReservation.Exhausted(reason,5))
     f.archive.fail(next,AnnotationAttempts.exhaustedCode,IndexingStage.Annotation)
