@@ -80,6 +80,7 @@ final class PostgresIndexingPreferencesSuite extends IndexingPreferencesContract
       IndexingPreferenceSql.store(c, IndexingService.Haystack, IndexingPolicy.defaults))
   }
 
+  // PostgreSQL only: the SQL forms of the table's rules (`allowsAllSql`, `epochSql`) and a connection's commit and rollback.
   test("SQL eligibility and generation fences use all producers; changes survive commit and not rollback") {
     import IndexingChoice.*
     import IndexingPreferenceSql.*
@@ -121,6 +122,7 @@ final class PostgresIndexingPreferencesSuite extends IndexingPreferencesContract
     }
   }
 
+  // PostgreSQL only: a lock wait between connections (`lockRead`, shared, against a change), which one in-memory transaction at a time cannot have.
   test("a write waits for admitted work's DB transaction without holding up other owners") {
     import IndexingChoice.*
     import IndexingPreferenceSql.*
