@@ -53,11 +53,15 @@ lock, a constraint violation) cannot be implemented there; a port that names the
 | A | `shared/retrieval-*`: backend-neutral index port (`RetrievalUnit`, `RetrievalStore`), in-memory index (`MemoryRetrieval`), worker over the port; 56 cases on both implementations, 11 PostgreSQL-only | `agent/retrieval-port` | on `main` (`fc3a2073`), 2026-11-30 |
 | B | Blabber: no `java.sql` in `ChatTransaction`, domain model or application code (`CallerStanding`); a case on both stores that fails when the standing check is skipped | `agent/blabber-store-port` | on `main` (`fc3a2073`), 2026-11-30 |
 | C | Chronicle: inventory of integration points, guarantees and a port map: `docs/drafts/20261130-1200-chronicle-storage-inventory.md` | `agent/chronicle-storage-inventory` | on `main` (`fc3a2073`), 2026-11-30 |
-| D | Haystack: accounts and retrieval behind ports; HTTP and account suites on both stores | `agent/haystack-store-ports` | started 2026-11-30 |
-| E | Manure: search behind a port; search and HTTP suites on both stores | `agent/manure-search-port` | started 2026-11-30 |
-| E2 | Manure: root ownership and root-identity storage behind a port (security-critical, own slice) | after E | not started |
-| F0-F10 | Chronicle: the eleven slices of the inventory, section 6.5 | F0 `agent/chronicle-contract-groundwork` | F0 started 2026-11-30; others not started |
-| G | `shared/service-auth`: review of the public API against R1-R5 once D, E and B show what the services need | after B, D, E | not started |
+| D | Haystack: accounts and retrieval behind one port, `HaystackStorage`; HTTP, account and retrieval suites on both stores (205 cases on both, 144 before) | `agent/haystack-store-ports` | on `agent/storage-ports`, not on `main` (see Log) |
+| E | Manure: search behind `SearchStore`; search and HTTP suites on both stores | `agent/manure-search-port` | on `main` (`572ff479`), 2026-11-30 |
+| E2 | Manure: root binding, root-identity migration and schema bootstrap behind `RootBindingStore` and `RootMigrationStore` (202 Manure cases on both stores, 65 before E) | `agent/manure-root-binding-port` | on `main` (`87c74036`), 2026-11-30 |
+| F0 | Chronicle: one test adapter per backend (`StoreAdapter`, `MemoryAdapter`, `PostgresAdapter`), a shared reset with an ownership interlock | `agent/chronicle-contract-groundwork` | on `agent/storage-ports`, not on `main` (see Log) |
+| F3a | Chronicle: a port-level vocabulary for storage failures (the worker and the HTTP layer stop reading JDBC failures) | `agent/chronicle-storage-failures` | started 2026-11-30 |
+| F1, F2, F3b, F4-F10 | Chronicle: the remaining slices of the inventory, section 6.5; F1, F2 and F8 wait for decision Q254 | | not started |
+| G1 | `shared/service-auth`: the in-memory storage implementations in main code; Haystack and Blabber without a test-to-test dependency; ports and PostgreSQL building blocks named in its README | `agent/service-auth-memory-main` | on `agent/storage-ports`, not on `main` (see Log) |
+| G2 | `shared/service-auth`: the PostgreSQL building blocks in a package of their own (imports in all four services; after F3a, to avoid conflicts in Chronicle) | | not started |
+| G3 | Manure: its hand-written in-memory accounts replaced by the library's logic over in-memory rows (needs a public facade in the library; G1's report lists the steps) | | not started |
 
 Integration branch: `agent/storage-ports` (worktree `.worktrees/wt-ponygirls-storage-ports`). Slice branches start
 from it and are merged into it; it is merged into `main` after `scripts/verify all` passes on its final tree.
@@ -92,7 +96,27 @@ from it and are merged into it; it is merged into `main` after `scripts/verify a
   clean tree `fc3a2073`: exit 0, 54 member checks (19 built in the first run, all 54 reused in the second);
   `main` fast-forwarded to `fc3a2073`.
 
+- 2026-11-30: E landed on `main` at `572ff479` (`scripts/verify all` on that clean tree: exit 0, 13 built, 41 reused).
+  E2 landed at `87c74036` (`scripts/verify all`: exit 0, 20 built, 34 reused; `.#onDemand.manure-portable-root`:
+  exit 0, reused from the slice author's build of the same tree).
+- 2026-11-30 16:01 UTC: `scripts/verify all` on `agent/storage-ports` at `98803263` (D and F0 merged) FAILED: one
+  case of `chronicle-backend-full`, `AnnotationContinuationPoolTest` P4 (`:101`, the 10 s wait for four
+  continuation transactions). Recorded by earlier sessions as an intermittent of unknown mechanism. Not re-run.
+  The five members the failure cancelled were built afterwards and passed. Decision Q255; diagnosis on
+  `agent/p4-intermittent`.
+- 2026-11-30 17:12 UTC: member checks on `agent/storage-ports` at `a63c10a2` (G1 merged): `haystack-jvm` and
+  `manure-backend` passed, `shared-jvm` cancelled, `blabber-jvm` FAILED: `EmberSuite`, "a client that disconnects
+  from a long poll leaves no waiter behind" (`:91`, the connection count did not return within 30 s). The same
+  Blabber code passed in G1's own build of the check. Not re-run. Decision Q256; diagnosis on
+  `agent/ember-intermittent`.
+- D, F0 and G1 are not landed: no passing run of `chronicle-backend-full` and `blabber-jvm` exists for a tree that
+  holds them. A passing build of either check made alone during a diagnosis must not be used for the landing
+  without the owner's word.
+- Design of the ClickHouse layer started on `agent/clickhouse-engine-design` (document and experiments only).
+
 ## Open points
+
+- Landing rule for the two intermittent failures: decisions Q255 and Q256 (pending).
 
 - Chronicle, before slices F1, F2 and F8 (inventory 4.12): values that PostgreSQL computes and callers observe
   (case folding, the read budget in `jsonb::text` bytes, ranking, `numeric` text in cursors) are either defined by
