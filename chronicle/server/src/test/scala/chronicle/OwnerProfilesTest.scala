@@ -95,6 +95,7 @@ final class OwnerProfilePostgresTest extends munit.FunSuite {
       Sql.rows(c,"SELECT to_jsonb(s)::text FROM ch_sources s WHERE owner=? ORDER BY id",owner)(_.getString(1))++
       Sql.rows(c,"SELECT to_jsonb(t)::text FROM ch_owner_targets t WHERE owner=?",owner)(_.getString(1))
   }
+  // PostgreSQL-only: states no read: a rebuild's fences, by port calls alone (it could join OwnerProfileContract as it is).
   test("Blackbox GoodCommunication regression: every confirmed force-all rebuild rotates and fences Running work even at the same current profile") { OwnerProfilePostgres.withDatabase { (c,db,a,catalog) =>
     a.ingest("a",Fixtures.snapshot()); val old=a.claim(Set(c.profile),ClaimScope.Owner("a"),300).get
     applyPlan(db,"a")
@@ -105,6 +106,7 @@ final class OwnerProfilePostgresTest extends munit.FunSuite {
     val newest=a.claim(Set(c.profile),ClaimScope.Owner("a"),300).get
     assert(a.publish(newest,Nil)); assert(new PostgresOwnerReindex(db).completed("a"))
   }}
+  // PostgreSQL-only: states no read: a rebuild's preview and status, by port calls alone (it could join OwnerProfileContract as it is).
   test("Blackbox GoodCommunication regression: accepted rebuild changes invalidate an older preview and completion requires publication") { OwnerProfilePostgres.withDatabase { (c,db,a,catalog) =>
     a.ingest("a",Fixtures.snapshot())
     val service=new PostgresOwnerReindex(db); val plan=service.preview("a")
@@ -113,6 +115,8 @@ final class OwnerProfilePostgresTest extends munit.FunSuite {
     assertEquals(service.status("a",accepted.requestId).pending,1L); assert(!service.completed("a"))
     assert(a.publish(a.claim(Set(c.profile),ClaimScope.Owner("a"),300).get,Nil)); assert(service.completed("a"))
   }}
+  // PostgreSQL-only: the other owner's rows are compared byte for byte (to_jsonb of its jobs, sources and target);
+  // SessionReadsContract states what the reads and the store's record of the job show.
   test("Effectual GoodCommunication: owner scope includes exhausted-lease cleanup and leaves other owner rows byte-identical") { OwnerProfilePostgres.withDatabase { (c,db,a,catalog) =>
     a.ingest("a",Fixtures.snapshot()); a.ingest("b",Fixtures.snapshot())
     (1 to 5).foreach(_ => assert(a.claim(catalog.knownProfiles,ClaimScope.Owner("b"),0).isDefined))
@@ -124,6 +128,7 @@ final class OwnerProfilePostgresTest extends munit.FunSuite {
     assertNotEquals(fingerprint(db,"b"),before)
     assertEquals(a.statuses("b",0,100).jobs.head.error,Some("lease-exhausted"))
   }}
+  // PostgreSQL-only: states no read: a stale claim that writes nothing, asserted on the stored rows.
   test("Effectual GoodCommunication regression: repeated current-target epochs reject stale progress renew publish and fail even when profile returns") { OwnerProfilePostgres.withDatabase { (c,db,a,catalog) =>
     a.ingest("a",Fixtures.snapshot()); val old=a.claim(catalog.knownProfiles,ClaimScope.Owner("a"),300).get
     applyPlan(db,"a")
@@ -135,6 +140,7 @@ final class OwnerProfilePostgresTest extends munit.FunSuite {
     val before=fingerprint(db,"a"); a.fail(old,"stale-aba"); assertEquals(fingerprint(db,"a"),before)
     assert(a.publish(back,Nil)); assert(new PostgresOwnerReindex(db).completed("a"))
   }}
+  // PostgreSQL-only: what a start keeps and seeds (slice F4).
   test("Effectual GoodCommunication: restart retains owner targets and seeds only genuinely new owners to preferred") { OwnerProfilePostgres.withDatabase { (c,db,a,catalog) =>
     a.ingest("a",Fixtures.snapshot()); applyPlan(db,"a")
     val before=fingerprint(db,"a")++fingerprint(db,"b")
@@ -145,6 +151,7 @@ final class OwnerProfilePostgresTest extends munit.FunSuite {
     assertEquals(db.transaction(x => Sql.one(x,"SELECT profile FROM ch_owner_targets WHERE owner=?",owner)(_.getString(1)).get),catalog.preferred.profile)
     scala.util.Using.resource(new Database(c,catalog))(_.initialize())
   }}
+  // PostgreSQL-only: search, the archive index and Activity (slice F8).
   test("Blackbox GoodCommunication: independent current publications remain semantically readable through every retained search wire leg") { OwnerProfilePostgres.withDatabase { (c,db,a,catalog) =>
     val first=a.ingest("a",Fixtures.snapshot()); val other=a.ingest("b",Fixtures.snapshot())
     def publish(claim: Claim): Unit = assert(a.publishProblems(claim,ProblemPublicationFixtures.oneProblem(claim)))
@@ -172,6 +179,7 @@ final class OwnerProfilePostgresTest extends munit.FunSuite {
     val archiveQuery=ArchiveQuery("mode:lexical",ArchiveSort.Title,SortDirection.Asc,None,20,false)
     assertEquals(new PostgresArchiveIndex(db,a,c).browse("a",archiveQuery,ArchiveExpression.parse(archiveQuery.expression),Nil).rows.find(_.head.id==first.sessionId).get.headJob.get.state,JobState.Complete)
   }}
+  // PostgreSQL-only: profiles and spaces planted by SQL, read through search (slice F8).
   test("Blackbox GoodCommunication: unknown same-dimension and incompatible published profiles are explicit availability failures") { OwnerProfilePostgres.withDatabase { (c,db,a,catalog) =>
     val out=a.ingest("a",Fixtures.snapshot()); val claim=a.claim(catalog.knownProfiles,ClaimScope.Owner("a"),300).get
     assert(a.publish(claim,List(IndexedChunk(Fragments.split(claim.messages.decoded).head.copy(sessionId=out.sessionId),List(1.0,0.0,0.0)))))
@@ -207,6 +215,7 @@ final class OwnerProfilePostgresTest extends munit.FunSuite {
     assertEquals(new PostgresOwnerReindex(db).preview("a").targetProfile,catalog.preferred.profile)
     assertEquals(intercept[DomainError](a.ingest("a",Fixtures.snapshot())).code,"unavailable")
   }}
+  // PostgreSQL-only: search (slice F8).
   test("regression: annotation-only profile changes must not disable compatible semantic reads") { OwnerProfilePostgres.withDatabase { (c,db,a,catalog) =>
     val out=a.ingest("a",Fixtures.snapshot())
     val claim=a.claim(Set(c.profile),ClaimScope.AllOwners,300).get

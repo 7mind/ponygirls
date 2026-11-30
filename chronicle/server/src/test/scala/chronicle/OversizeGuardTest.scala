@@ -176,7 +176,7 @@ final class OversizeGuardTest extends munit.FunSuite {
       def bounded(offset: Int): MessagesResult = archive.messages("a",receipt.sessionId,offset,100,view,ReadBudget.unrestricted,10000)
       assertEquals((bounded(0).messages.map(_.id),bounded(0).total,bounded(0).offset),(List("m0","m1","m2"),6,0))
       assertEquals(bounded(5).messages.map(_.id),List("m5"))
-      assertEquals(PostgresArchive.messagePageBytes,64L*1024*1024)
+      assertEquals(SessionReads.messagePageBytes,64L*1024*1024)
       assertEquals(archive.messages("a",receipt.sessionId,0,100,view).messages.size,6)
     }
   }
