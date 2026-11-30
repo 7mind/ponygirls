@@ -6,26 +6,26 @@ import haystack.api
 import haystack.application.ItemService
 import haystack.auth.{AccountService,Auth}
 import haystack.retrieval.{HaystackRetrieval,ProjectionPolicy}
-import haystack.storage.{ContractSuite,TestSupport}
-import haystack.storage.postgres.{Migrations,PostgresItemRepository,PostgresStorage}
+import haystack.storage.{ContractSuite,ItemRepository,MemoryStorageAdapter,PostgresStorageAdapter,StorageAdapter,TestSupport}
 import io.circe.Json
 import java.nio.file.{Files,Path}
 import org.http4s.{Header,Method,Request,Status,Uri}
 import org.http4s.server.websocket.WebSocketBuilder2
 import org.typelevel.ci.CIString
-import ponygirls.auth.{IndexingChoice,IndexingPolicy,IndexingPreferenceSql,IndexingService}
+import ponygirls.auth.{IndexingChoice,IndexingPolicy,IndexingService}
 import ponygirls.retrieval.*
-import ponygirls.retrieval.postgres.PostgresRetrieval
 import scala.jdk.CollectionConverters.*
 
 /** Blackbox-GoodCommunication: the capability read, `/api/v1/retrieve` and the MCP `retrieve` tool through the production
-  * routes of three servers over one database holding one unpublished item in project `p` (and long-titled items in another
+  * routes of three servers over one store holding one unpublished item in project `p` (and long-titled items in another
   * project): lexical-only, configured, and configured with a failing query embedding. Controlled embedding clients; no model
-  * or network. */
-class RetrievalSurfaceTest extends ContractSuite {
+  * or network. On each storage. */
+abstract class RetrievalSurfaceContract(adapter:StorageAdapter) extends ContractSuite {
+  private def check(name:String)(body: =>Any)(implicit location:munit.Location):Unit=test(name+" ["+adapter.label+"]")(body)
   import haystack.auth.AuthFixtures.*
   private val space=EmbeddingSpace("synthetic-fixture","v1",3,false,"","","cosine")
   private val policy=ProjectionPolicy("retrieval-surface-test",true,Vector.empty,4096)
+  private val profile=Some(RetrievalProfile(space,policy.id))
   private val vector=List(1.0,0.0,0.0)
   private def embedding(answer:IO[List[Double]]):EmbeddingClient=new EmbeddingClient {
     def documents(text:List[String]):IO[List[List[Double]]]=IO.pure(text.map(_=>vector))
@@ -46,20 +46,20 @@ class RetrievalSurfaceTest extends ContractSuite {
   }}
   private def servers:Resource[IO,Servers]=for {
     dir<-temporary
-    db<-TestSupport.emptyDatabase
+    store<-adapter.store
+    // Two storages over the one store: the server with an embedding profile, which writes, and the lexical-only one.
+    profiled=store.open(policy,profile,IndexingPolicy.defaults)
+    unprofiled=store.open(policy,None,IndexingPolicy.defaults)
     servers<-Resource.eval(for {
-      _<-Migrations.initialize(db,TestSupport.Activity)
+      _<-profiled.migrate(TestSupport.Activity)
       auth=Auth.load(config(dir))
       hub<-LiveHub.create
-      accounts=new AccountService(PostgresStorage.accounts(db),()=>auth,imperative)
-      profile=Some(RetrievalProfile(space,policy.id))
-      profiled=new PostgresStorage(db,policy,new PostgresRetrieval("haystack",profile),None)
-      unprofiled=new PostgresStorage(db,policy,new PostgresRetrieval("haystack",None),None)
+      accounts=new AccountService(profiled.accounts,()=>auth,imperative)
       configured=new HaystackRetrieval(policy,profile,profiled.index,profiled.background,Some(embedding(IO.pure(vector))),4)
       failing=new HaystackRetrieval(policy,profile,profiled.index,profiled.background,Some(embedding(IO.raiseError(RetrievalError("model-http",ProviderCanary)))),4)
       lexical=new HaystackRetrieval(policy,None,unprofiled.index,unprofiled.background,None,4)
       repository=profiled.items
-      _<-repository.initializeProjection()
+      _<-profiled.initializeProjection
       // Committed and queued, never published: no worker runs in this suite.
       _<-repository.commit(TestSupport.op("p:a",document=TestSupport.doc("harbour notes")),TestSupport.Bot,TestSupport.Now)
       _<-(1 to LongItems).toList.traverse_(i=>repository.commit(TestSupport.op(f"$LongProject:i$i%02d",document=TestSupport.doc(LongTitle)),TestSupport.Bot,TestSupport.Now))
@@ -67,7 +67,7 @@ class RetrievalSurfaceTest extends ContractSuite {
       http=(retrieval:HaystackRetrieval)=>new Http(()=>auth,service,hub,None,retrieval,accounts)
     } yield Servers(http(lexical),http(configured),http(failing)))
   } yield servers
-  private val surface=new Fixture[Servers]("three retrieval servers over one database") {
+  private val surface=new Fixture[Servers]("three retrieval servers over one store") {
     private var allocated=Option.empty[(Servers,IO[Unit])]
     def apply():Servers=allocated.fold(fail("servers were not started"))(_._1)
     override def beforeAll():Unit=allocated=Some(run(servers.allocated))
@@ -116,14 +116,14 @@ class RetrievalSurfaceTest extends ContractSuite {
     Tool(result.hcursor.get[Boolean]("isError").getOrElse(false),text,result.hcursor.downField("structuredContent").focus.getOrElse(Json.Null))
   }
 
-  test("capabilities: Lexical only without an embedding, all three modes with one; unauthenticated is 401") {
+  check("capabilities: Lexical only without an embedding, all three modes with one; unauthenticated is 401") {
     assertEquals(modes(surface().lexical),List(api.RetrievalMode.Lexical))
     assertEquals(modes(surface().configured),List(api.RetrievalMode.Lexical,api.RetrievalMode.Semantic,api.RetrievalMode.Hybrid))
     val (status,body)=call(surface().configured,Method.GET,"/api/v1/capabilities",bearer=false)
     assertEquals((status,Wire.decode(api.Failure.codecJson,body).code),(Status.Unauthorized,"unauthorized"))
   }
 
-  test("retrieve: pending passes through; not-configured and embedding-failed are 503 with fixed messages, never provider text") {
+  check("retrieve: pending passes through; not-configured and embedding-failed are 503 with fixed messages, never provider text") {
     val (status,body)=retrieve(surface().configured,api.RetrievalMode.Semantic)
     assertEquals(status,Status.Ok)
     val page=Wire.decode(api.RetrieveResult.codecJson,body)
@@ -133,7 +133,7 @@ class RetrievalSurfaceTest extends ContractSuite {
     assertEquals(unavailable(retrieve(surface().failing,api.RetrievalMode.Hybrid)),EmbeddingFailed)
   }
 
-  test("MCP: exactly four tools; retrieve defaults to hybrid when offered and declares pending items") {
+  check("MCP: exactly four tools; retrieve defaults to hybrid when offered and declares pending items") {
     val tools=mcp(surface().configured,"tools/list",Json.obj()).hcursor.downField("tools").as[List[Json]].fold(throw _,identity)
     assertEquals(tools.flatMap(_.hcursor.get[String]("name").toOption),List("get","put","search","retrieve"))
     val defaulted=retrieveTool(surface().configured)
@@ -143,7 +143,7 @@ class RetrievalSurfaceTest extends ContractSuite {
     assert(defaulted.text.linesIterator.contains(PendingLine),defaulted.text)
   }
 
-  test("MCP: retrieve falls back to lexical with a notice when hybrid is not offered or its query embedding fails; an explicit mode is never substituted") {
+  check("MCP: retrieve falls back to lexical with a notice when hybrid is not offered or its query embedding fails; an explicit mode is never substituted") {
     for((http,reason)<-List(surface().lexical->NotConfigured,surface().failing->EmbeddingFailed)) {
       val fallback=retrieveTool(http)
       assertEquals((fallback.error,fallback.field("effective_mode"),fallback.field("notice")),(false,Json.fromString("lexical"),Json.fromString(lexicalNotice(reason))))
@@ -160,7 +160,7 @@ class RetrievalSurfaceTest extends ContractSuite {
     assertEquals(retrieveTool(surface().lexical,"mode"->Json.fromString("lexical")).field("notice"),Json.Null)
   }
 
-  test("MCP: retrieve keeps every hit line when its text exceeds 8000 characters") {
+  check("MCP: retrieve keeps every hit line when its text exceeds 8000 characters") {
     val page=retrieveTool(surface().lexical,"project"->Json.fromString(LongProject),"mode"->Json.fromString("lexical"),"limit"->Json.fromInt(50))
     val hits=page.text.linesIterator.filter(_.startsWith(LongProject+":")).toList
     assert(!page.error && page.text.length>8000,page.text.length)
@@ -168,21 +168,22 @@ class RetrievalSurfaceTest extends ContractSuite {
     assert(hits.forall(line=>line.endsWith(LongTitle.trim.take(200))),hits.head)
   }
 
-  test("a persisted author's choice hides content matches for another bearer viewer without changing exact access") {
-    val fixture=temporary.flatMap(dir=>TestSupport.emptyDatabase.map(dir->_))
-    run(fixture.use { (dir,db)=>
+  check("a persisted author's choice hides content matches for another bearer viewer without changing exact access") {
+    val fixture=temporary.flatMap(dir=>adapter.store.map(dir->_))
+    run(fixture.use { (dir,store)=>
       val indexing=IndexingPolicy(defaultEnabled=true,allowOptIn=true,allowOptOut=true)
-      def choose(user:String,choice:IndexingChoice):IO[Unit]=db.transaction { c=>
-        IndexingPreferenceSql.store(c,IndexingService.Haystack,indexing).setChoice(user,choice)
+      def choose(user:String,choice:IndexingChoice):IO[Unit]=store.open(policy,None,indexing).accounts.transaction { accounts=>
+        accounts.indexing(IndexingService.Haystack,indexing).setChoice(user,choice)
         ()
       }
-      def start():IO[(Http,PostgresItemRepository)]=for {
+      // A start of the server over the same store: a storage of its own, as a new process opens one.
+      def start():IO[(Http,ItemRepository)]=for {
         auth<-IO.blocking(Auth.load(config(dir)))
         hub<-LiveHub.create
-        storage=PostgresStorage(db,policy,None,indexing)
+        storage=store.open(policy,None,indexing)
         retrieval=new HaystackRetrieval(policy,None,storage.index,storage.background,None,4)
         repo=storage.items
-        _<-repo.initializeProjection()
+        _<-storage.initializeProjection
         accounts=new AccountService(storage.accounts,()=>auth,imperative)
       } yield (new Http(()=>auth,new ItemService(repo,(_,_)=>IO.unit),hub,None,retrieval,accounts),repo)
       def browseKeys(http:Http,query:String):List[String]={
@@ -193,7 +194,7 @@ class RetrievalSurfaceTest extends ContractSuite {
       }
       val phrase="\"exact fixture body\""
       for {
-        _<-Migrations.initialize(db,TestSupport.Activity)
+        _<-store.open(policy,None,indexing).migrate(TestSupport.Activity)
         initial<-start()
         operation=TestSupport.op("p:a",document=TestSupport.doc("harbour notes","""{"body":"exact fixture body"}"""))
         _<-initial._2.commit(operation,TestSupport.Alice,TestSupport.Now)
@@ -230,8 +231,10 @@ class RetrievalSurfaceTest extends ContractSuite {
     })
   }
 
-  test("MCP: retrieve refuses arguments outside its declared schema instead of ignoring them") {
+  check("MCP: retrieve refuses arguments outside its declared schema instead of ignoring them") {
     val misspelled=retrieveTool(surface().lexical,"projectt"->Json.fromString(LongProject))
     assertEquals((misspelled.error,misspelled.field("code")),(true,Json.fromString("bad-envelope")))
   }
 }
+class MemoryRetrievalSurfaceTest extends RetrievalSurfaceContract(MemoryStorageAdapter)
+class PostgresRetrievalSurfaceTest extends RetrievalSurfaceContract(PostgresStorageAdapter)

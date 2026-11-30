@@ -2,11 +2,8 @@ package haystack.auth
 
 import cats.effect.IO
 import haystack.api
-import haystack.application.ItemService
-import haystack.http.{Http,LiveHub,Wire}
-import haystack.retrieval.{HaystackRetrieval,ProjectionPolicy}
-import haystack.storage.{ContractSuite,TestSupport}
-import haystack.storage.postgres.{Migrations,PostgresItemRepository,PostgresStorage}
+import haystack.http.{Http,LiveHub,ServerUnderTest,Wire}
+import haystack.storage.{ContractSuite,MemoryStorageAdapter,PostgresStorageAdapter,StorageAdapter,TestSupport}
 import io.circe.Json
 import java.io.{ByteArrayOutputStream,PrintStream}
 import java.nio.charset.StandardCharsets.UTF_8
@@ -14,15 +11,14 @@ import java.util.concurrent.atomic.AtomicInteger
 import org.http4s.{Header,Method,Request,Response,Status,Uri}
 import org.http4s.server.websocket.WebSocketBuilder2
 import org.typelevel.ci.CIString
-import ponygirls.auth.AccountJson
-import ponygirls.retrieval.postgres.PostgresRetrieval
+import ponygirls.auth.{AccountJson,IndexingPolicy}
 
 /** How many times one request authenticates its caller, and what its access-log row says of the caller, through the
-  * production routes and an owned PostgreSQL. `AccountService` reads the configuration exactly once per account
+  * production routes over each storage. `AccountService` reads the configuration exactly once per account
   * decision (a credential resolved, a captured credential checked, an account operation's transaction), so the reads
-  * of its own supplier count them. For a session cookie each one is a database lookup, in a transaction of its own
-  * unless an account operation makes it. */
-class HttpAuthenticationCountTest extends ContractSuite {
+  * of its own supplier count them. For a session cookie each one is a lookup in the account storage, in a transaction
+  * of its own unless an account operation makes it. */
+abstract class HttpAuthenticationCountContract(adapter:StorageAdapter) extends ContractSuite {
   import AuthFixtures.*
   private val Key="p:a"
   private val SessionLabel="<session>"
@@ -70,20 +66,17 @@ class HttpAuthenticationCountTest extends ContractSuite {
   }
   private def served(body:(Served,Browser)=>IO[Unit]):Unit=directory { dir=>
     val auth=Auth.load(passwordConfig(dir))
-    run(TestSupport.emptyDatabase.use { db=>for {
-      _<-Migrations.initialize(db,TestSupport.Activity)
-      decisions=new AtomicInteger
-      accounts=new AccountService(PostgresStorage.accounts(db),()=>{decisions.incrementAndGet();auth},imperative)
+    run(adapter.store.use { store=>for {
+      decisions<-IO(new AtomicInteger)
+      storage=store.open(ServerUnderTest.Policy,None,IndexingPolicy.defaults)
+      _<-storage.migrate(TestSupport.Activity)
+      accounts=new AccountService(storage.accounts,()=>{decisions.incrementAndGet();auth},imperative)
       _<-accounts.install(auth)
       signed<-signIn(accounts,"alice",AlicePassword,None)
-      corpus=ProjectionPolicy("authentication-count-test",true,Vector.empty,4096)
-      storage=new PostgresStorage(db,corpus,new PostgresRetrieval("haystack",None),None)
-      retrieval=new HaystackRetrieval(corpus,None,storage.index,storage.background,None,4)
-      repository=storage.items
-      _<-repository.initializeProjection()
-      _<-repository.commit(TestSupport.op(Key,document=TestSupport.doc("harbour notes")),TestSupport.Bot,TestSupport.Now)
+      _<-storage.initializeProjection
+      _<-storage.items.commit(TestSupport.op(Key,document=TestSupport.doc("harbour notes")),TestSupport.Bot,TestSupport.Now)
       hub<-LiveHub.create
-      http=new Http(()=>auth,new ItemService(repository,(_,_)=>IO.unit),hub,None,retrieval,accounts)
+      http=new ServerUnderTest(storage,accounts,hub,()=>auth,None).http
       ws<-WebSocketBuilder2[IO]
       _<-body(new Served(http,ws,accounts,decisions),Browser(signed.session.secret,signed.session.credential.tokenId))
     } yield ()})
@@ -91,7 +84,7 @@ class HttpAuthenticationCountTest extends ContractSuite {
   private def encoded[A](codec:baboon.runtime.shared.BaboonJsonCodec[A],value:A):Option[String]=Some(Wire.encode(codec,value).noSpaces)
   private def parsed(text:String):Json=io.circe.parser.parse(text).fold(throw _,identity)
 
-  test("each route authenticates as often as its contract names, and its access-log row names the caller as before") { served { (s,alice)=>
+  test("each route authenticates as often as its contract names, and its access-log row names the caller as before ["+adapter.label+"]") { served { (s,alice)=>
     val session=Some("alice"->SessionLabel)
     val actor="X-Account-Actor"->AccountJson.actor("alice")
     val upgrade=Vector("Connection"->"Upgrade","Upgrade"->"websocket","Sec-WebSocket-Version"->"13","Sec-WebSocket-Key"->java.util.Base64.getEncoder.encodeToString(Array.fill[Byte](16)(7)))
@@ -151,3 +144,5 @@ class HttpAuthenticationCountTest extends ContractSuite {
       Observed("legacy logout",200,"logout",None,3)).map(_.line))
   }}
 }
+class MemoryHttpAuthenticationCountTest extends HttpAuthenticationCountContract(MemoryStorageAdapter)
+class PostgresHttpAuthenticationCountTest extends HttpAuthenticationCountContract(PostgresStorageAdapter)

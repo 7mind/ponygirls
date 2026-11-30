@@ -19,6 +19,7 @@ import TestSupport.*
   * (psql -f), on copies of one fresh database of the current binary (its serving start-up with a configured retrieval
   * profile; its migrations include 0007, the clean-up of the legacy data retirement plan
   * docs/drafts/20261118-1100-legacy-data-retirement.md §6.6). Every copy receives one legacy shape, seeded with plain SQL.
+  * PostgreSQL only: the operator's SQL check over PostgreSQL's own schema, and legacy data.
   */
 class LegacyFreeCheckTest extends ContractSuite {
   // The forked test JVM runs in haystack/server.

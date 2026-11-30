@@ -9,7 +9,8 @@ import java.util.concurrent.{CountDownLatch,TimeUnit}
 import scala.concurrent.duration.*
 
 /** Exact PostgreSQL lock-order regression: the insert trigger is a controlled
-  * barrier after owner-lock acquisition and before session insertion. */
+  * barrier after owner-lock acquisition and before session insertion.
+  * PostgreSQL only: the order of its locks. */
 class AccountLockOrderTest extends ContractSuite {
   import AuthFixtures.*
   private val GateLock=848975299L
