@@ -9,7 +9,7 @@ import { HostToolExecutor } from "../src/sandbox.ts";
 import { InMemoryRunStore } from "../src/store.ts";
 import { Supervisor } from "../src/supervisor.ts";
 import { newWorkerBinding, WorkerHandle } from "../src/worker-launch.ts";
-import type { Reply, WireExchange, WireItem, WireResult } from "./fixtures/instruction-wire-worker.ts";
+import type { Reply, WireDeveloper, WireExchange, WireItem, WireResult } from "./fixtures/instruction-wire-worker.ts";
 
 const MODEL = { provider: "openai-codex", id: "gpt-6-luna", thinkingLevel: "off" };
 const WORKER = fileURLToPath(new URL("./fixtures/instruction-wire-worker.ts", import.meta.url));
@@ -149,6 +149,16 @@ function fixture(t: TestContext, options: FixtureOptions, plan: (rules: Rules) =
 
 function read(path: string): Reply { return { tool: "read", args: { path } }; }
 function wrapped(rule: Snapshot): string { return `<project_instructions path="${rule.path}">\n${rule.content}\n</project_instructions>`; }
+function isDeveloperText(item: WireItem): item is WireDeveloper {
+  return "content" in item && item.role === "developer" && typeof item.content === "string";
+}
+
+function headerText(input: readonly WireItem[]): string {
+  const header = input.find(isDeveloperText);
+  assert.ok(header && header.content.length > 0, "full Codex input must contain a developer text header");
+  return header.content;
+}
+
 function logicalInputs(wire: WireExchange[]): ReadonlyArray<WireItem[]> {
   const baselines = new Map<string, WireItem[]>();
   return wire.map(({ request, responseId, assistant }) => {
@@ -156,7 +166,10 @@ function logicalInputs(wire: WireExchange[]): ReadonlyArray<WireItem[]> {
     if (request.previous_response_id !== undefined) {
       const prefix = baselines.get(request.previous_response_id);
       assert.ok(prefix, "continuation must refer to an earlier response in the trace");
+      assert.equal(full.some(isDeveloperText), false, "raw cached delta must not repeat the developer text header");
       full = [...prefix, ...full];
+    } else {
+      headerText(full);
     }
     baselines.set(responseId, [...full, assistant]);
     return full;
@@ -170,9 +183,13 @@ function ruleBlocks(text: string): string[] {
 function expectRules(wire: WireExchange[], byRequest: Snapshot[][]): void {
   assert.equal(wire.length, byRequest.length, "unexpected number of wire requests");
   const expanded = logicalInputs(wire);
-  for (const [index, row] of wire.entries()) {
-    const text = expanded[index].flatMap(item => item.type === "function_call_output" ? [item.output] : "content" in item ? item.content.map(block => block.text) : []);
-    const actual = ruleBlocks([row.request.instructions, ...text].join("\n")).sort();
+  for (const [index, input] of expanded.entries()) {
+    const text = input.flatMap(item => {
+      if (item.type === "function_call_output") return [item.output];
+      if (!("content" in item)) return [];
+      return typeof item.content === "string" ? [item.content] : item.content.map(block => block.text);
+    });
+    const actual = ruleBlocks(text.join("\n")).sort();
     assert.deepEqual(actual, byRequest[index].map(wrapped).sort(), `automatic rule blocks in logical request ${index + 1}`);
   }
 }
@@ -211,6 +228,7 @@ test("nested discoveries stay in their first tool results across follow-up and w
   expectRules(wire, [[], [a], [a, b], [a, b], [a, b], [a, b], [a, b]]);
   const [first, aResult, bResult, raw, followup, reload, resumed] = wire;
   assert.equal(first.request.previous_response_id, undefined);
+  assert.ok(first.request.input.some(item => item.type === "additional_tools" && item.role === "developer" && item.tools.length > 0), "first request declares tools in developer input");
   expectDelta(first, aResult, [toolResult(first, `${wrapped(a)}\n\n${f.data.a}`)]);
   expectDelta(aResult, bResult, [toolResult(aResult, `${wrapped(b)}\n\n${f.data.b}`)]);
   expectDelta(bResult, raw, [toolResult(bResult, a.content)]);
@@ -218,8 +236,9 @@ test("nested discoveries stay in their first tool results across follow-up and w
   assert.notEqual(prior.ref.historySourceId, restored.ref.historySourceId);
   assert.notEqual(reload.pid, first.pid);
   assert.equal(reload.request.previous_response_id, undefined);
-  assert.equal(reload.request.instructions, followup.request.instructions);
-  assert.deepEqual(reload.request.input, [...logicalInputs(wire)[4], followup.assistant, user("Task after reload")]);
+  const followupInput = logicalInputs(wire)[4];
+  assert.equal(headerText(reload.request.input), headerText(followupInput));
+  assert.deepEqual(reload.request.input, [...followupInput, followup.assistant, user("Task after reload")]);
   expectDelta(reload, resumed, [toolResult(reload, f.data.b)]);
 });
 
@@ -252,7 +271,7 @@ test("partial compaction reanchors only the missing rule before new discoveries 
   assert.notEqual(summary.connection, replay.connection);
   assert.equal(summary.request.previous_response_id, undefined);
   assert.equal(replay.request.previous_response_id, undefined);
-  assert.deepEqual(ruleBlocks(replay.request.instructions), [wrapped(a)]);
+  assert.deepEqual(ruleBlocks(headerText(replay.request.input)), [wrapped(a)]);
   assert.deepEqual(replay.request.input.filter(item => item.type === "function_call_output"), [toolResult(aResult, `${wrapped(b)}\n\n${f.data.b}`)]);
   expectDelta(replay, cResult, [toolResult(replay, `${wrapped(c)}\n\n${f.data.c}`)]);
   expectDelta(cResult, followup, [user("Follow-up after discovery")]);
@@ -301,7 +320,7 @@ test("a descendant merges same-path startup selections and inherits a held rule 
   const startup = [global, project, a, local];
   expectRules(wire, [startup, startup, [...startup, b]]);
   const [first, plainA, bResult] = wire;
-  assert.deepEqual(ruleBlocks(first.request.instructions).sort(), startup.map(wrapped).sort());
+  assert.deepEqual(ruleBlocks(headerText(first.request.input)).sort(), startup.map(wrapped).sort());
   expectDelta(first, plainA, [toolResult(first, f.data.a)]);
   expectDelta(plainA, bResult, [toolResult(plainA, `${wrapped(b)}\n\n${f.data.b}`)]);
 });
