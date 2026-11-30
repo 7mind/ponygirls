@@ -234,7 +234,7 @@ final class RetryFailedActionsTest extends munit.FunSuite {
       try {
         val config=c.config.copy(jdbcUrl=prefix+c.config.jdbcUrl)
         val auth=new Auth(Fixtures.database(config,IndexProfileCatalog.current(config)),config)
-        intercept[SQLException](auth.mutate(c.owner,request))
+        intercept[StorageFailure](auth.mutate(c.owner,request))
         assertEquals(receipts(c),0L); assertEquals(fence(c,failed.jobId),7L)
         assertEquals(c.archive.statuses("a",0,100).jobs.head.state,JobState.Failed)
       } finally DriverManager.deregisterDriver(driver)
@@ -244,7 +244,7 @@ final class RetryFailedActionsTest extends munit.FunSuite {
     val failed=ingest(c,"a","overflow"); fail(c,failed.jobId)
     c.db.transaction(connection => Sql.exec(connection,"UPDATE ch_jobs SET fence=? WHERE id=?",Long.MaxValue,failed.jobId))
     val request=envelope(preview(c),true)
-    intercept[SQLException](apply(c,request))
+    intercept[StorageFailure](apply(c,request))
     assertEquals(receipts(c),0L); assertEquals(fence(c,failed.jobId),Long.MaxValue)
     assertEquals(c.archive.statuses("a",0,100).jobs.head.state,JobState.Failed)
   }}

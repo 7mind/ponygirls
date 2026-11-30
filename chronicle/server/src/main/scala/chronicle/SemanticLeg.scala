@@ -1,6 +1,6 @@
 package chronicle
 
-import java.sql.{Connection,SQLException}
+import java.sql.Connection
 import ponygirls.retrieval.CandidatePolicy
 import ponygirls.runtime.ServerTimeout
 
@@ -68,7 +68,7 @@ private[chronicle] object SemanticLeg {
       saved.foreach((name,value) => Sql.exec(c,"SELECT set_config(?,?,true)",name,value))
       result
     } catch {
-      case error: SQLException if error.getSQLState=="57014" =>
+      case error if PostgresFailures.statementCancelled(error) =>
         c.rollback(savepoint)
         throw DomainError("unavailable",incompleteDetail)
     }

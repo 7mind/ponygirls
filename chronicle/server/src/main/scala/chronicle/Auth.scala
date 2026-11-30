@@ -89,7 +89,7 @@ private final class AccountStore(c: Connection,profile: String,pinBrowserSession
   /** Insert only, never an upsert: an existing id or login aborts the transaction, so nothing is ever adopted. */
   def activated(user: AccountUser): Unit = {
     try Sql.exec(c,"INSERT INTO ch_users(id,login,enabled,credential) VALUES(?,?,true,?)",user.id,required(user.login),required(user.passwordHash))
-    catch { case failure: SQLException if failure.getSQLState==uniqueViolation => throw AccountFailure("username-unavailable") }
+    catch { case failure: SQLException if PostgresFailures.uniqueViolation(failure) => throw AccountFailure("username-unavailable") }
     Sql.exec(c,"INSERT INTO ch_owner_targets(owner,profile) VALUES(?,?)",user.id,profile)
     ()
   }
@@ -104,7 +104,6 @@ private final class AccountStore(c: Connection,profile: String,pinBrowserSession
     Sql.one(c,s"SELECT 1 FROM ch_users WHERE ${asciiLower("id")}=? OR ${asciiLower("login")}=? LIMIT 1",username,username)(_ => true).nonEmpty
 }
 private object AccountStore {
-  val uniqueViolation = "23505"
   val liveSession = "(s.expires IS NULL OR s.expires>clock_timestamp()) AND u.enabled"
   // ASCII folding independent of the database locale, as `ImperativePolicy.fold` compares names.
   def asciiLower(column: String): String = s"translate($column,'ABCDEFGHIJKLMNOPQRSTUVWXYZ','abcdefghijklmnopqrstuvwxyz')"

@@ -13,7 +13,8 @@ import ProviderBackoffFixtures.*
 
 /** The hold of `indexing.providerBackoff` (design note 20261126-1845 §3.3, §7; owner's decisions Q178 items 2, 3, 5, 6) on
   * PostgreSQL, through the production annotator, embedder and ModelHttp against the loopback provider stub. Section names
-  * follow the note's test section: Hold rows, Classification, Streak, Ledger, Fenced record, Retry. */
+  * follow the note's test section: Hold rows, Classification, Streak, Ledger, Fenced record, Retry. PostgreSQL only: the
+  * cases read the holds (`holdProvider`, `holdTransient`) in ch_jobs, which the in-memory archive records from slice F3b on. */
 class ProviderHoldTest extends munit.FunSuite {
   private val orders=List(ClaimOrderSetting.SourceId,ClaimOrderSetting.Waiting)
   private def modeName(order: ClaimOrderSetting,continuations: Boolean): String = s"claimOrder ${order.key}, continuations ${if(continuations) "on" else "off"}"
@@ -44,7 +45,7 @@ class ProviderHoldTest extends munit.FunSuite {
   }
   private def heldLine(id: UUID,status: String,stage: String,failureClass: String,hold: Int,reservation: String): String =
     s"job held jobId=$id code=model-http httpStatus=$status stage=$stage class=$failureClass hold=$hold holdEnds=\\S+ reservation=$reservation"
-  private val transientFailure=JdbcFailure("database-unavailable",Some("08006"))
+  private val transientFailure=PostgresFailures.failure(JdbcFailure("database-unavailable",Some("08006")))
 
   // ---- Hold rows ----
   for(status <- ProviderBackoff.refundedStatuses.toList.sorted++ProviderBackoff.chargedStatuses.toList.sorted) {

@@ -5,7 +5,7 @@ import io.circe.Json
 import java.nio.ByteBuffer
 import java.nio.charset.StandardCharsets.UTF_8
 import java.security.{MessageDigest,SecureRandom}
-import java.sql.{Connection,SQLException}
+import java.sql.Connection
 import java.util.{Base64,UUID}
 import javax.crypto.Mac
 import javax.crypto.spec.SecretKeySpec
@@ -95,7 +95,7 @@ private[chronicle] final class PostgresMessageSearch(db: Database,archive: Postg
           val scanning=c.setSavepoint()
           try { deadline(c,scanDeadlineMillis); page(scan) }
           catch {
-            case error: SQLException if error.getSQLState=="57014" =>
+            case error if PostgresFailures.statementCancelled(error) =>
               c.rollback(scanning)
               page(ReadSources.Selection(ReadSources.Query(
                 s"SELECT message_id AS \"messageId\",position FROM ${stored.sql} m WHERE position>? AND position IN(SELECT position FROM ch_epoch_fragments WHERE epoch=? AND head_candidate AND position>? AND position<? AND value LIKE lower(? COLLATE pg_unicode_fast) ESCAPE '\\') AND $matches ORDER BY position LIMIT ?",
@@ -107,7 +107,7 @@ private[chronicle] final class PostgresMessageSearch(db: Database,archive: Postg
       val next=if(selected.size>limit) hits.lastOption.map(hit => cursors.encode(reader,id,view,literal,hit.position)) else None
       SessionMessageSearchResult(view,hits,next)
     } catch {
-      case error: SQLException if error.getSQLState=="57014" => throw DomainError("deadline","message search statement deadline exceeded")
+      case error if PostgresFailures.statementCancelled(error) => throw DomainError("deadline","message search statement deadline exceeded")
     }
   }
   /** Whether the epoch's fragments can answer the literal: the epoch is current (every fragment is a head candidate),

@@ -51,7 +51,7 @@ final class UploadProtocolTest extends munit.FunSuite {
   private def stored(content: Content): List[Message] = content.messages.map(m => m.copy(text=SnapshotProjection.text(m.text)))
   private val mebibyte=1024*1024
   private def verdict(f: => Any): String = try { f; "accepted" } catch {
-    case error: DomainError => error.code; case error: java.sql.SQLException => s"SQLSTATE ${error.getSQLState}"; case error: ArithmeticException => error.toString
+    case error: DomainError => error.code; case error: StorageFailure => s"SQLSTATE ${error.state.orNull}"; case error: ArithmeticException => error.toString
   }
 
   test("a new source, an append on the head's epoch, an /api/ingest append after it and a replacement commit through parts and read back whole") { database { (config,db,archive) =>

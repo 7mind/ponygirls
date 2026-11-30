@@ -173,7 +173,7 @@ abstract class ContextWorkerRecoveryContract(adapter: StoreAdapter) extends muni
       archive=new ForwardingArchive(f.opened()) {
         override def claim(profiles: Set[String],scope: ClaimScope,lease: Int,large: LargeJobs): Option[Claim] = {
           claims+=1
-          if(claims==1) throw new java.sql.SQLException("canceling statement due to statement timeout","57014")
+          if(claims==1) throw PostgresFailures.failure(ponygirls.runtime.JdbcFailure("database-unavailable",Some("57014")))
           super.claim(profiles,scope,lease,large)
         }
         override def publishProblems(c: Claim,p: ProblemRows): Boolean = { val result=super.publishProblems(c,p); published.complete(()).unsafeRunSync(); result }
@@ -187,7 +187,7 @@ abstract class ContextWorkerRecoveryContract(adapter: StoreAdapter) extends muni
     assert(outcome.isCanceled,s"cancellation stops the lane: $outcome")
     assert(claims>=2); assertEquals(f.opened().session("a",receipt.sessionId).indexedRevision,Some(1))
     val failures=log.lines.filter(_.startsWith("job claim failed")); assertEquals(failures.size,1)
-    assert(failures.head.matches("job claim failed code=worker-fault exceptionClass=java\\.sql\\.SQLException sqlState=57014 origin=\\S+"),failures.head)
+    assert(failures.head.matches("job claim failed code=worker-fault exceptionClass=ponygirls\\.runtime\\.JdbcFailure sqlState=57014 origin=\\S+"),failures.head)
   }}
   test("BG/GoodCommunication regression: a job failure that cannot be recorded is logged and the lane keeps indexing instead of ending the worker") { withFixture { f =>
     val config=f.config.copy(indexing=f.config.indexing.copy(annotationSessions=1)); val log=new WorkerLog
@@ -206,7 +206,7 @@ abstract class ContextWorkerRecoveryContract(adapter: StoreAdapter) extends muni
       published <- Deferred[IO,Unit]
       terminated <- Deferred[IO,OutcomeIO[Nothing]]
       archive=new ForwardingArchive(f.opened()) {
-        override def fail(c: Claim,code: String,stage: IndexingStage): Unit = { records+=1; throw new java.sql.SQLException("canceling statement due to statement timeout","57014") }
+        override def fail(c: Claim,code: String,stage: IndexingStage): Unit = { records+=1; throw PostgresFailures.failure(ponygirls.runtime.JdbcFailure("database-unavailable",Some("57014"))) }
         override def publishProblems(c: Claim,p: ProblemRows): Boolean = { val result=super.publishProblems(c,p); published.complete(()).unsafeRunSync(); result }
       }
       fiber <- worker(archive,config,model,embedding,ModelFixtures.failureBackoff,log.logger).run.guaranteeCase(outcome => terminated.complete(outcome).void).start
@@ -219,7 +219,7 @@ abstract class ContextWorkerRecoveryContract(adapter: StoreAdapter) extends muni
     assertEquals(records,1); assertEquals(f.opened().session("b",healthy.sessionId).indexedRevision,Some(1))
     assertEquals(f.failureStage(failing.jobId),None,"nothing was recorded for the failed job: it keeps its lease until it expires")
     val unrecorded=log.lines.filter(_.startsWith("job failure not recorded")); assertEquals(unrecorded.size,1)
-    assert(unrecorded.head.matches(s"job failure not recorded jobId=${failing.jobId} failureCode=model-timeout code=worker-fault exceptionClass=java\\.sql\\.SQLException sqlState=57014 origin=\\S+"),unrecorded.head)
+    assert(unrecorded.head.matches(s"job failure not recorded jobId=${failing.jobId} failureCode=model-timeout code=worker-fault exceptionClass=ponygirls\\.runtime\\.JdbcFailure sqlState=57014 origin=\\S+"),unrecorded.head)
   }}
   test("BG/GoodCommunication regression: a model-telemetry invariant still ends the worker run instead of being contained") { withFixture { f =>
     val config=f.config.copy(indexing=f.config.indexing.copy(annotationSessions=1))
@@ -356,12 +356,12 @@ abstract class ContextWorkerRecoveryContract(adapter: StoreAdapter) extends muni
       val uncertain=new ForwardingArchive(archive) {
         override def reserveAnnotation(c: Claim,key: CheckpointKey): AnnotationReservation = {
           val result=super.reserveAnnotation(c,key)
-          if(reservationFailure && !interrupted) { interrupted=true; throw new java.sql.SQLException("synthetic unknown commit outcome") }
+          if(reservationFailure && !interrupted) { interrupted=true; throw PostgresFailures.failure(ponygirls.runtime.JdbcFailure("database-unavailable",None)) }
           result
         }
         override def rejectAnnotation(c: Claim,key: CheckpointKey,attempt: Int,reason: String): Int = {
           val result=super.rejectAnnotation(c,key,attempt,reason)
-          if(!reservationFailure && !interrupted) { interrupted=true; throw new java.sql.SQLException("synthetic unknown commit outcome") }
+          if(!reservationFailure && !interrupted) { interrupted=true; throw PostgresFailures.failure(ponygirls.runtime.JdbcFailure("database-unavailable",None)) }
           result
         }
       }

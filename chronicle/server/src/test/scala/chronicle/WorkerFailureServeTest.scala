@@ -10,6 +10,7 @@ import java.util.concurrent.CountDownLatch
 import scala.util.Using
 import scala.concurrent.duration.*
 
+/** PostgreSQL only: a held row lock under the statement and lock timeouts makes the failure, in the production graph. */
 final class WorkerFailureServeTest extends munit.FunSuite {
   private val answerBound = 1.second
   test("Blackbox-GoodCommunication regression: /api/versions keeps answering while the worker's database path is blocked and its failure record fails") {

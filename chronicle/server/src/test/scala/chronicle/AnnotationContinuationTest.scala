@@ -16,7 +16,8 @@ import ProblemPassages.{Carry,Decision,Part,Point,Window}
 /** Resumable annotation continuations (R-g part 2, ANNOT2; REL-B section r5 §3.6): G2-T1 … G2-T18 except T6
   * (ProblemPassageHttpTest) and T10 (the real previous binary, run outside this suite), with `indexing.annotationContinuations`
   * on; the SWITCH cases run with it off (the default) and across a change of it. A "kill" is a cancelled worker fiber,
-  * asserted to leave the database exactly as it was when the call was in flight. */
+  * asserted to leave the database exactly as it was when the call was in flight. PostgreSQL only: its cases of a storage
+  * failure read the transient hold and the ledger's rows, which the in-memory archive records from slice F3b on. */
 class AnnotationContinuationTest extends munit.FunSuite {
   override val munitTimeout=5.minutes
   /** The claim order of the suite's claims and worker iterations, through ClaimOrderFixtures (ClaimOrderAnnotationContinuationTest:
@@ -49,7 +50,8 @@ class AnnotationContinuationTest extends munit.FunSuite {
   private def once(archive: SessionArchive,config: Config,annotator: ProblemPassageAnnotator,log: WorkerLog=new WorkerLog): Unit =
     assert(iteration(worker(archive,config,annotator,log)).unsafeRunSync(),"a job was claimed")
   /** A transient database failure while the call is in flight: SMALL holds the job and refunds the claim. */
-  private val interrupted: IO[Decision] = IO.raiseError(JdbcFailure("database-unavailable",Some("08006")))
+  private val connectionLost=PostgresFailures.failure(JdbcFailure("database-unavailable",Some("08006")))
+  private val interrupted: IO[Decision] = IO.raiseError(connectionLost)
 
   private def texts(count: Int,from: Int=0): Vector[String] = (from until from+count).map(i => s"synthetic message $i").toVector
   private def source(values: Seq[String]): IngestRequest = {
@@ -313,7 +315,7 @@ class AnnotationContinuationTest extends munit.FunSuite {
     // The kept answer's write fails before it commits: nothing is kept and the next claim asks the whole window.
     val lost=archive.ingest("a",source(texts(64)))
     val failing=new ForwardingArchive(archive) {
-      override def continueAnnotation(c: Claim,key: CheckpointKey,attempt: Int,partial: AnnotationPartial): Int = throw JdbcFailure("database-unavailable",Some("08006"))
+      override def continueAnnotation(c: Claim,key: CheckpointKey,attempt: Int,partial: AnnotationPartial): Int = throw connectionLost
     }
     once(failing,config,new Provider((_,_,_) => IO.pure(Decision(kept))))
     assertEquals((ledger(db,lost.jobId),partials(db,lost.jobId)),(List("none"),Nil))
@@ -427,7 +429,7 @@ class AnnotationContinuationTest extends munit.FunSuite {
     // (b) The acceptance commits and its acknowledgement is lost: the next claim finds the window accepted, no call.
     val b=archive.ingest("a",source(texts(64)))
     val ambiguous=new ForwardingArchive(archive) {
-      override def acceptAnnotation(c: Claim,key: CheckpointKey,attempt: Int,continuations: Int,value: Json): Unit = { super.acceptAnnotation(c,key,attempt,continuations,value); throw JdbcFailure("database-unavailable",Some("08006")) }
+      override def acceptAnnotation(c: Claim,key: CheckpointKey,attempt: Int,continuations: Int,value: Json): Unit = { super.acceptAnnotation(c,key,attempt,continuations,value); throw connectionLost }
     }
     once(ambiguous,config,provider(b.jobId)(tail))
     assertEquals((job(db,b.jobId).state,ledger(db,b.jobId),partials(db,b.jobId),markers(db,b.jobId)),("Queued",List("continued","accepted(1)"),Nil,Nil))
@@ -436,7 +438,7 @@ class AnnotationContinuationTest extends munit.FunSuite {
     // (c) The kept answer commits and its acknowledgement is lost: the next claim resumes; the kept call is not repeated.
     val c=archive.ingest("a",source(texts(64)))
     val continuedAmbiguously=new ForwardingArchive(archive) {
-      override def continueAnnotation(x: Claim,key: CheckpointKey,attempt: Int,partial: AnnotationPartial): Int = { super.continueAnnotation(x,key,attempt,partial); throw JdbcFailure("database-unavailable",Some("08006")) }
+      override def continueAnnotation(x: Claim,key: CheckpointKey,attempt: Int,partial: AnnotationPartial): Int = { super.continueAnnotation(x,key,attempt,partial); throw connectionLost }
     }
     val cFirst=provider(c.jobId)(tail); once(continuedAmbiguously,config,cFirst)
     due(db,c.jobId); val cAgain=provider(c.jobId)(tail); once(archive,config,cAgain)
@@ -513,8 +515,8 @@ class AnnotationContinuationTest extends munit.FunSuite {
     // With every constraint of the table, stops of another shape cannot be stored; a stored row still resumes.
     val shaped=kept(db,archive,config,"c",one)
     List("{{1,3}}","[0:1]={1,3}","{1,NULL}").foreach { stops =>
-      val refused=intercept[JdbcFailure](db.transaction(c => Sql.exec(c,"UPDATE ch_annotation_partials SET continuations=2,stops=?::integer[] WHERE job_id=?",stops,shaped.jobId)))
-      assertEquals(refused.sqlState,Some("23514"),stops)
+      val refused=intercept[StorageFailure](db.transaction(c => Sql.exec(c,"UPDATE ch_annotation_partials SET continuations=2,stops=?::integer[] WHERE job_id=?",stops,shaped.jobId)))
+      assertEquals(refused.state,Some("23514"),stops)
     }
     val resumedShaped=new Provider((_,window,previous) => IO.pure(whole(window,previous)))
     once(archive,config,resumedShaped)
@@ -717,7 +719,7 @@ class AnnotationContinuationTest extends munit.FunSuite {
     db.transaction(c => Sql.exec(c,"UPDATE ch_jobs SET transient_failures=? WHERE id=?",Jobs.transientBackoff.limit-1,receipt.jobId))
     val failing=new Embedder {
       def query(owner: String,text: String): IO[List[Double]] = IO.raiseError(new AssertionError("no query embedding"))
-      def documents(owner: String,text: List[String]): IO[List[List[Double]]] = IO.raiseError(JdbcFailure("database-unavailable",Some("08006")))
+      def documents(owner: String,text: List[String]): IO[List[List[Double]]] = IO.raiseError(connectionLost)
     }
     assert(iteration(worker(archive,config,new Provider((_,window,previous) => IO.pure(whole(window,previous))),embedding=failing)).unsafeRunSync())
     assertEquals((job(db,receipt.jobId).copy(attempts=0),ledger(db,receipt.jobId)),(Job("Queued",Some(Jobs.transientCode),0,1),List("continued","none","accepted(1)")))
@@ -947,15 +949,16 @@ class AnnotationContinuationTest extends munit.FunSuite {
   /** A failure class of a window's paid-answer write: the throwable injected and what the job meets (held: SMALL's
     * transient hold; failed: the failure recorded; raised: a fatal fault ends the worker run). */
   private final case class WriteFailure(name: String,error: () => Throwable,outcome: String)
-  // Every branch of Worker.transient/JdbcTransient.job that these writes can reach (each run in a plain `db.transaction`:
-  // no deadline, so M1's deadline-expired cannot arise here; leftover-staging arises only at a publication's start), a
-  // claim found stale, a non-fatal non-transient error and a fatal fault.
+  // Every branch of Worker.transient that these writes can reach, as the boundary of the PostgreSQL adapters classifies the
+  // runtime's failure (each write runs in a plain `db.transaction`: no deadline, so M1's deadline-expired cannot arise
+  // here; leftover-staging arises only at a publication's start), a claim found stale, a non-fatal non-transient error
+  // and a fatal fault.
   private val writeFailures=List(
-    WriteFailure("connection unavailable without SQLSTATE",() => JdbcFailure("connection-unavailable",None),"held"),
-    WriteFailure("statement timeout 57014",() => JdbcFailure("database-unavailable",Some("57014")),"held"),
-    WriteFailure("connection lost 08006",() => JdbcFailure("database-unavailable",Some("08006")),"held"),
-    WriteFailure("admin shutdown 57P01",() => JdbcFailure("database-unavailable",Some("57P01")),"held"),
-    WriteFailure("admission timeout",() => ponygirls.runtime.RuntimeFailure("admission-timeout"),"held"),
+    WriteFailure("connection unavailable without SQLSTATE",() => PostgresFailures.failure(JdbcFailure("connection-unavailable",None)),"held"),
+    WriteFailure("statement timeout 57014",() => PostgresFailures.failure(JdbcFailure("database-unavailable",Some("57014"))),"held"),
+    WriteFailure("connection lost 08006",() => PostgresFailures.failure(JdbcFailure("database-unavailable",Some("08006"))),"held"),
+    WriteFailure("admin shutdown 57P01",() => PostgresFailures.failure(JdbcFailure("database-unavailable",Some("57P01"))),"held"),
+    WriteFailure("admission timeout",() => PostgresFailures.failure(ponygirls.runtime.RuntimeFailure("admission-timeout")),"held"),
     WriteFailure("stale claim",() => DomainError("stale-claim","indexing claim is no longer current"),"failed"),
     WriteFailure("non-transient error",() => new IllegalStateException("synthetic write failure"),"failed"),
     WriteFailure("fatal fault",() => DomainError("internal","synthetic invariant"),"raised"))

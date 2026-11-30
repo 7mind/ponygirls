@@ -27,6 +27,8 @@ import scala.concurrent.duration.*
   * both modes (imperative accounts on; accounts from the configuration only). The routes are called in process, each
   * request from a client address of its case; the account database of `Auth` and the logger are recorded, and the clock
   * of Chronicle's wiring is a controlled one. Assertions never print a cookie: a reply records only whether it set one.
+  * PostgreSQL only: the routes are built on Auth, which is built on Database until slice F5; a storage failure is a SQLSTATE
+  * the recorded driver injects.
   */
 final class LoginAttemptsHttpTest extends munit.FunSuite {
   override val munitTimeout=120.seconds

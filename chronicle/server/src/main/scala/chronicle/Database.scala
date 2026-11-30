@@ -30,9 +30,11 @@ final class Database private (config: Config,val profiles: IndexProfileCatalog,r
     if(!profiles.knownProfiles(target.profile) && ChronicleIndexing.allows(c,indexingDefaultEnabled,owner)) profiles.resolve(target.profile)
     target
   }
-  def transaction[A](f: Connection => A): A = admitted(publicationTimeout)(transactions.transaction(f))
-  def extendedTransaction[A](timeout: FiniteDuration)(f: Connection => A): A = admitted(publicationTimeout)(transactions.extendedTransaction(timeout)(f))
-  def transactionWithin[A](deadline: Deadline)(f: Connection => A): A = admitted(deadline.timeLeft.min(publicationTimeout))(transactions.transactionWithin(deadline)(f))
+  /** The five transaction methods are the boundary of the PostgreSQL adapters (PostgresFailures.boundary): a failure of
+    * the runtime or of the publication gate leaves each as a StorageFailure. */
+  def transaction[A](f: Connection => A): A = PostgresFailures.boundary(admitted(publicationTimeout)(transactions.transaction(f)))
+  def extendedTransaction[A](timeout: FiniteDuration)(f: Connection => A): A = PostgresFailures.boundary(admitted(publicationTimeout)(transactions.extendedTransaction(timeout)(f)))
+  def transactionWithin[A](deadline: Deadline)(f: Connection => A): A = PostgresFailures.boundary(admitted(deadline.timeLeft.min(publicationTimeout))(transactions.transactionWithin(deadline)(f)))
   /** The background admission's shared permits. */
   lazy val background: Database = new Database(config,profiles,runtime,Database.Lane.Background,gate)
   /** Long background work (EpochMaintenance, retirements, abandoned generations): each transaction takes a publication gate
@@ -40,11 +42,11 @@ final class Database private (config: Config,val profiles: IndexProfileCatalog,r
   lazy val maintenance: Database = new Database(config,profiles,runtime,Database.Lane.Gated,gate)
   /** A publication's staging transaction: a publication gate permit (waiting at most the publication timeout), then the
     * background admission, its statements under the publication timeout. */
-  def publication[A](f: Connection => A): A = gate.run(publicationTimeout)(runtime.background.extendedTransaction(publicationTimeout)(f))
+  def publication[A](f: Connection => A): A = PostgresFailures.boundary(gate.run(publicationTimeout)(runtime.background.extendedTransaction(publicationTimeout)(f)))
   /** Lease renewals (restart-robustness spec §4, D3; §5 deviation A): the renewal permit, which no other work takes, so
     * they never wait behind publication statements, failure records or any other transaction for a connection (one
     * connection: the one admission). */
-  def control[A](f: Connection => A): A = runtime.reserved.transaction(f)
+  def control[A](f: Connection => A): A = PostgresFailures.boundary(runtime.reserved.transaction(f))
   /** The publication gate's permits: staging transactions at once, so a publication's search-row writers at most. */
   def publicationPermits: Int = gate.permits
   def close(): Unit = runtime.close()
@@ -228,9 +230,6 @@ object PostgresArchive {
     * P0 takes it exclusively, before anything else, so it waits only for staging transactions of the job's earlier attempts
     * (the attempt's own start after it; a later attempt exists only once this claim is stale). */
   def stagingLock(claim: Claim): String = s"staging:${claim.jobId}"
-  /** P0's lock timeout on [[stagingLock]] (SQLSTATE 55P03): an earlier attempt's staging transaction still runs. */
-  val leftoverStaging = "leftover-staging"
-  val lockTimeout = "55P03"
 }
 /** One claimed attempt (restart-robustness spec §4): the first search-row range of the statement its job's last transient
   * failure stopped in (`transient_range`), the range it stops in itself, and whether it committed work that ends a run of
@@ -796,11 +795,11 @@ final class PostgresArchive(private[chronicle] val db: Database, config: Config,
     * none): its pieces, tag counts and cut follow its own, so it starts again from nothing (ingest-limits spec §5.6.2). First
     * it takes its job's staging lock exclusively (`PostgresArchive.stagingLock`), before any other lock: it waits for the
     * staging transactions of the job's earlier attempts still in PostgreSQL, and a lock timeout there is
-    * `PostgresArchive.leftoverStaging` (restart-robustness spec §4), transient. Whether the run's staged generation is
-    * resumed comes with it. */
+    * `PostgresFailures.leftover` (restart-robustness spec §4), the storage failure LeftoverStaging. Whether the run's
+    * staged generation is resumed comes with it. */
   private def stage(claim: Claim,parent: Option[PublicationParent]): Option[(StagedGeneration,List[UUID],Boolean)] = db.transaction { c =>
     try Sql.lock(c,PostgresArchive.stagingLock(claim)) catch {
-      case timeout: java.sql.SQLException if timeout.getSQLState==PostgresArchive.lockTimeout => throw ponygirls.runtime.JdbcFailure(PostgresArchive.leftoverStaging,Some(PostgresArchive.lockTimeout))
+      case timeout: java.sql.SQLException if PostgresFailures.lockTimeout(timeout) => throw PostgresFailures.leftover()
     }
     Option.when(current(c,claim) && lockJob(c,claim) && Sql.one(c,s"SELECT 1 FROM ch_jobs WHERE $validJob",jobArgs(claim)*)(_ => true).contains(true) && revisionMatches(c,claim)) {
       PassageStorage.requirePolicy(c,claim.profile,IndexPolicy.ContextAwareProblemsV1)
@@ -894,7 +893,7 @@ final class PostgresArchive(private[chronicle] val db: Database, config: Config,
     def write(from: Int): Unit = {
       PostgresArchive.searchRowWriters.acquire()
       try staging(claim,generation,StagedLock.Share)(c => PassageStorage.writeSearchRows(c,generation,from,(from+size).min(pieces)))
-      catch { case failed: java.sql.SQLException => claim.attempt.stoppedAt(from); throw failed }
+      catch { case failed if PostgresFailures.jdbc(failed) => claim.attempt.stoppedAt(from); throw failed }
       finally PostgresArchive.searchRowWriters.release()
     }
     val stoppedBefore=claim.attempt.transientRange.filter(range => resumed && range>=first && range<pieces && (range-first)%size==0)

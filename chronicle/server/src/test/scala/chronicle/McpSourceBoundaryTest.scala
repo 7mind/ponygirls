@@ -184,7 +184,7 @@ class McpSourceBoundaryTest extends munit.FunSuite {
     }
     try {
       val denied=f.database(f.config.copy(databaseUser=role))
-      assertEquals(intercept[java.sql.SQLException](denied.transaction(c => Sql.exec(c,"CREATE TEMP TABLE forbidden(i integer)"))).getSQLState,"42501")
+      assertEquals(intercept[StorageFailure](denied.transaction(c => Sql.exec(c,"CREATE TEMP TABLE forbidden(i integer)"))).state,Some("42501"))
       val tools=new LiveMcpRunTools(new Mcp(f.application(f.config.copy(databaseUser=role))))
       List("get_session"->args(receipt.sessionId),"get_chunks"->args(receipt.sessionId),"get_messages"->args(receipt.sessionId),"list_facets"->Json.obj(),"search_tags"->Json.obj("query"->string("")),
         "search_sessions"->query("semantic"),"related_sessions"->args(receipt.sessionId),"ingest_status"->Json.obj(),"whoami"->Json.obj()).foreach { (name,arguments) =>
@@ -203,9 +203,9 @@ class McpSourceBoundaryTest extends munit.FunSuite {
     }
     try {
       val before=System.nanoTime()
-      val error=intercept[java.sql.SQLException](f.tools.invoke(f.access,"get_messages",args(receipt.sessionId),admission(f,_ => ())).unsafeRunSync())
+      val error=intercept[StorageFailure](f.tools.invoke(f.access,"get_messages",args(receipt.sessionId),admission(f,_ => ())).unsafeRunSync())
       val elapsed=(System.nanoTime()-before).nanos
-      assertEquals(error.getSQLState,"57014"); assert(elapsed>=4.seconds && elapsed<12.seconds)
+      assertEquals((error.failureClass,error.state),(StorageFailureClass.DeadlineExceeded,Some("57014"))); assert(elapsed>=4.seconds && elapsed<12.seconds)
       assertEquals(payloads(f),Nil)
       assert(f.probe.observations.exists { case SourceEvent.Statement(_,sql) => sql=="SET LOCAL statement_timeout = '5s'"; case _ => false })
     } finally f.db.transaction { c => Sql.exec(c,"DROP VIEW ch_messages"); Sql.exec(c,"ALTER TABLE ch_test_source_messages RENAME TO ch_messages") }
