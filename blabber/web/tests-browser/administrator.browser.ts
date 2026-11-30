@@ -467,7 +467,6 @@ test("a cold direct link of an administrator whose room list cannot be read: the
     await message(page, seq).waitFor();
     assert.equal(await alert.count(), 0, "the failure gone");
     same(await bannerReads(page), [OTHERS_OFF, false, true], "the room of others with its banner");
-    await page.unroute("**/api/v1/rooms");
   }, { prepare });
 });
 

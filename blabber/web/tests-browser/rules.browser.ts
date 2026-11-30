@@ -64,7 +64,6 @@ test("P6: under Direct only the mark stops before the first hidden unread messag
     await page.getByRole("button", { name: "Direct only" }).click();
     release();
     await message(page, direct).waitFor();
-    await page.unroute("**/api/v1/history");
     assert.equal(await message(page, roomLine).count(), 0, "the room message is hidden");
     assert.ok(await displayedThrough(page) < roomLine, "the mark stops before the hidden room message");
     await until(page, () => document.title.startsWith("(1) "), "the direct count stays lit");
@@ -198,7 +197,9 @@ test("U16-07: a room's Join dialog ends with the room's acts when the room is co
     });
     await world.say("alice", "kept-room", "a commit that makes the page read its list again");
     await dialog.waitFor({ state: "detached" });
-    await page.unroute("**/api/v1/rooms");
+    // The loss reads the list again, through the route as well: the list after the loss is without the lost room.
+    await main(page).locator(".rl-row").filter({ has: page.locator(".cell-title", { hasText: /^#kept-room$/ }) }).waitFor();
+    assert.equal(await row.count(), 0, "the list read after the loss is the route's: without the lost room");
   });
 });
 

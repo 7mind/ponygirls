@@ -68,7 +68,7 @@ test("1e: loading; 1f: an error with Retry keeps the rows read before", async ()
     await page.getByText("Loading rooms…").waitFor({ state: "attached" });
     release();
     await row(page, "listed").waitFor();
-    await page.unroute("**/api/v1/rooms");
+    // The held route stays, passing through (the socket's read of the list may still be in it); this one answers before it.
     let failing = true;
     // No Retry-After: the subject is the notice and its Retry, not the pause (P5's own cases).
     await page.route("**/api/v1/rooms", (route) => failing ? route.fulfill({ status: 503, contentType: "application/json", body: FAILURE }) : route.continue());

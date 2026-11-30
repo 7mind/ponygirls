@@ -90,8 +90,8 @@ test("2c, 7f: loading; 2j: an error with Retry keeps what was read", async () =>
     await page.getByText("Loading the roster…").waitFor({ state: "attached" });
     release();
     await message(page, seq).waitFor();
-    await page.unroute("**/api/v1/history");
-    await page.unroute("**/api/v1/roster");
+    // The held routes stay and pass everything through (a later read of the room may still be in them); the route below
+    // answers history first.
     let failing = true;
     // No Retry-After: the subject is the notice and its Retry, not the pause (P5's own cases).
     await page.route("**/api/v1/history", (route) => failing ? route.fulfill({ status: 503, contentType: "application/json", body: FAILURE }) : route.continue());
@@ -112,7 +112,10 @@ test("a refusal that is not a Failure of the contract on a room's read is an ans
   const seq = await world.say("alice", "askew", "already here");
   await scene(world, "alice", "#/rooms", async ({ page }) => {
     // A not-found without its reason: no Failure of the contract, so neither a lost room nor an empty one.
-    await page.route("**/api/v1/history", (route) => route.fulfill({ status: 404, contentType: "application/json", body: JSON.stringify({ code: "not-found", message: "no such room" }) }));
+    let refusing = true;
+    await page.route("**/api/v1/history", (route) => refusing
+      ? route.fulfill({ status: 404, contentType: "application/json", body: JSON.stringify({ code: "not-found", message: "no such room" }) })
+      : route.continue());
     await page.evaluate(() => { location.hash = "#/room/askew"; });
     // The server answered: the notice of an answer with an error, not the connection bar's "Offline".
     const alert = page.getByRole("alert").filter({ hasText: "New messages could not be read" });
@@ -124,7 +127,7 @@ test("a refusal that is not a Failure of the contract on a room's read is an ans
     assert.equal(await page.getByRole("heading", { name: "You are not a member of this room" }).count(), 0, "not a lost room");
     assert.equal(await timeline(page).getByText("No messages yet.", { exact: true }).count(), 0, "not an empty room");
     assert.equal(await message(page, seq).count(), 0);
-    await page.unroute("**/api/v1/history");
+    refusing = false;
     await alert.getByRole("button", { name: "Retry" }).click();
     await message(page, seq).waitFor();
     await alert.waitFor({ state: "detached" });

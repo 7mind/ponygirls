@@ -27,6 +27,9 @@ export async function scene(world: World, account: string | null, hash: string, 
     if (options.prepare !== undefined) await options.prepare(page);
     await page.goto(`${world.origin}/${hash}`);
     await body({ context, page, errors, session });
+    // The page's routes go here, once, with Playwright's waiting removal: no handler is dispatched to any more, the
+    // invocations still running finish, then the interception ends (`unroute` cuts off an invocation still running).
+    if (!page.isClosed()) await page.unrouteAll({ behavior: "wait" });
     assert.equal(errors.length, 0, `no page error or policy violation (${errors.length})`);
   } finally { await context.close(); }
 }
@@ -182,7 +185,8 @@ export async function handOver(route: Route, act: () => Promise<void>): Promise<
 }
 
 /** Holds the page's requests of `path` (those whose body satisfies `where`) until `release`; `answered`: the service
- * answers each at once and the answer is held (an answer of the state before a change, handed over after it). */
+ * answers each at once and the answer is held (an answer of the state before a change, handed over after it). Released,
+ * the route passes every request through; it goes where the scene ends. */
 export async function holding(page: Page, path: string, answered: boolean, where: (body: string) => boolean): Promise<{ arrived: Promise<void>; release(): Promise<void> }> {
   const held: Array<() => Promise<void>> = [];
   let arrive: () => void = () => undefined;
@@ -192,7 +196,10 @@ export async function holding(page: Page, path: string, answered: boolean, where
     if (releasing || !where(route.request().postData() ?? "")) { await handOver(route, () => route.continue()); return; }
     if (answered) {
       const response = await route.fetch();
-      held.push(() => handOver(route, () => route.fulfill({ response })));
+      const handing = () => handOver(route, () => route.fulfill({ response }));
+      // Released while the service answered: nothing hands it over later.
+      if (releasing) { await handing(); return; }
+      held.push(handing);
     } else held.push(() => handOver(route, () => route.continue()));
     arrive();
   });
@@ -201,7 +208,6 @@ export async function holding(page: Page, path: string, answered: boolean, where
     async release() {
       releasing = true;
       for (const handing of held.splice(0)) await handing();
-      await page.unroute(`**${path}`);
     },
   };
 }

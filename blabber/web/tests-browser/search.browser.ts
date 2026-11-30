@@ -394,8 +394,7 @@ test("taking back for search: an administrator's hits and excerpts in a room of 
         new MutationObserver(() => { if (document.querySelector("li[data-hit]") !== null) document.documentElement.dataset.painted = "true"; })
           .observe(document, { subtree: true, childList: true });
       });
-      // Only the administrator's search is held: a request that reached the hold while it was released would be sent to
-      // the service a second time (the route's own fetch, then the browser's after the route is gone).
+      // Only the administrator's first search is held; the search after the demotion reaches the service normally.
       let first = true;
       const held = await holding(page, "/api/v1/search", true, () => { const hold = first; first = false; return hold; });
       const late = received(world, "operator").length;
