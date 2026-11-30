@@ -5,7 +5,7 @@ import blabber.api
 import blabber.auth.{AccountLayer, AuthConfig, BlabberAuth}
 import blabber.domain.{Caller, CallerStanding, Limits, LiveLimits}
 import blabber.storage.{ChatStore, MemoryChatStore}
-import blabber.support.{Credentials, Fixtures, World}
+import blabber.support.{Credentials, Fixtures, TempPaths, World}
 import cats.effect.{IO, Ref, Resource}
 import io.circe.Json
 import java.time.{Clock, Instant, ZoneId}
@@ -22,7 +22,10 @@ import scala.concurrent.duration.*
   * people with a login and a token; Root, a person and an administrator with a login and a token; CI, a service account
   * of type `agent` with a token; Mallory, a disabled service account with a token. Passwords and tokens are invented. */
 object Accounts {
-  private val credentials = Credentials.create()
+  private val temp = new TempPaths
+  private val credentials = Credentials.create(temp)
+  // The one exception to deletion per case or suite: this fixture serves every suite of the test JVM, so it goes when the JVM exits.
+  Runtime.getRuntime.addShutdownHook(new Thread(() => temp.release()))
   val Alice: String = credentials.token()
   val Bob: String = credentials.token()
   val Root: String = credentials.token()

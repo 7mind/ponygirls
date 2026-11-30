@@ -28,6 +28,8 @@ import scala.util.chaining.*
 /** Search on PostgreSQL with the shared library's tables: the modes that need an embedding endpoint (a scripted one),
   * its worker, the transactions of a post, a sweep and a search, and what the tables hold. */
 final class PostgresSearchSuite extends ChatSuite {
+  private val temp = new TempPaths
+  override def afterEach(context: AfterEach): Unit = temp.release()
   /** The index with the scripted endpoint's profile and the production ranking window. */
   private val embeddedIndex: PostgresRetrieval = SearchIndex.create(Projection, Some(ScriptedEmbedding.space), IndexingPolicy.defaults)
   /** The configuration's answer off: no account's messages are found or embedded while none has chosen otherwise. */
@@ -523,7 +525,7 @@ final class PostgresSearchSuite extends ChatSuite {
 
   test("U13-02: with the worker's request holding the endpoint's only document slot, a query is served through its own admission") {
     run(embeddedDatabase { database => for {
-      transport <- ScriptedTransport.create
+      transport <- ScriptedTransport.create(temp)
       queries <- transport.embeddingClient(1, 0, EmbeddingTelemetry.noop)
       documents <- transport.embeddingClient(1, 0, EmbeddingTelemetry.noop)
       plain = new PostgresChatStore(database, embeddedIndex, NoAccounts)

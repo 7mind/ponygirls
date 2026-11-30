@@ -79,7 +79,7 @@ final class PostgresDeclaredIdsSuite extends ChatSuite {
       _ = assert(refusal(refused).endsWith("newcomer)"), refusal(refused))
       _ <- w.routes.reload(Accounts.config(Accounts.users :+ newcomer, reinstated = Vector("newcomer"))).map(r => assert(r.isRight))
       // A new token and another display name keep the id and the principal.
-      fresh = blabber.support.Credentials.create().token()
+      fresh = blabber.support.Credentials.token()
       rotated = Accounts.users.map(user => if (user.id == "bob")
         user.copy(displayName = "Robert", tokens = Vector(DeclaredTokenConfig("bob-2", Accounts.tokenFile("bob-rotated", fresh)))) else user)
       _ <- w.routes.reload(Accounts.config(rotated :+ newcomer, reinstated = Vector("newcomer"))).map(r => assert(r.isRight, r.left.toOption.map(_.getMessage)))
