@@ -6,7 +6,9 @@ import scala.concurrent.duration.*
 
 /** T7 (claim-order DESIGN §9; spec R6): cases of today's suites rerun under the waiting order (`indexing.claimOrder`
   * "waiting"), every claim through ClaimOrder: holds, attempts, lease exhaustion, start-up supersession and the older-Running
-  * wait (PostgresBehaviorTest, TransientPublicationTest A2). The suites themselves stay as they are, under the default order. */
+  * wait (PostgresBehaviorTest, TransientPublicationTest A2). The suites themselves stay as they are, under the default order.
+  * PostgreSQL only: every claim of these cases is ClaimOrder's, lane by lane, and the in-memory archive has no waiting order
+  * (slice F7); what a hold, a failed attempt and an ended lease are under today's order, JobHoldsContract states on both stores. */
 final class ClaimOrderRerunTest extends munit.FunSuite {
   import ClaimOrderFixtures.*
   private def job(a: PostgresArchive,id: UUID): (JobState,Option[String]) = a.statuses("a",0,100).jobs.find(_.id==id).map(job => (job.state,job.error)).get
