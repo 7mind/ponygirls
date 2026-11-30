@@ -10,11 +10,20 @@ import java.util.concurrent.atomic.{AtomicBoolean,AtomicInteger}
 import scala.concurrent.duration.*
 import scala.jdk.CollectionConverters.*
 
-/** Publication after a database restart (restart-robustness spec §4, SMALL): the publication timeout, the transient hold
-  * and its count, the record's tries until the lease end, the control connection, an earlier attempt's leftover staging
-  * transaction, and down-029. PostgreSQL only: the cases state how PostgreSQL makes each failure (a statement or lock
-  * timeout, a login that does not come, a reply cut at a try's deadline) and what the hold stores in ch_jobs; the in-memory
-  * archive records no hold before slice F3b. */
+/** Publication after a database restart (restart-robustness spec §4, SMALL), the part that only PostgreSQL has. What the
+  * worker does with a transient storage failure, and what the archive answers its record, runs on both stores
+  * (TransientRecordContract, JobHoldsContract). The cases here state how PostgreSQL makes such a failure and what it
+  * keeps of one, by means the in-memory archive does not model:
+  *  - A1, A2, A6: the publication's statement timeout beside the requests', the statement PostgreSQL cancels at it, and
+  *    the lease renewed while one runs (A2 also what Activity lists of the held job);
+  *  - A3, A3 parallel, 55P03 at the leftover barrier: staged publication, where the search-row range a publication
+  *    stopped in (`transient_range`) and the staged steps restart the count or add to it;
+  *  - 55P03 on the staging lock and on a live writer's lock: the job's staging lock, lock timeouts, and an earlier
+  *    attempt's staging transaction still in PostgreSQL;
+  *  - connection-unavailable, T2, T3, T4a, T4c, control connection: the connection pool and its admissions, logins that
+  *    do not come, and a try's deadline kept by aborting its connection (a COMMIT's reply or a ROLLBACK cut by it);
+  *  - hold: a lease that ends between the record's read and its write, inside the record's own statement (a trigger);
+  *  - down-029: the down-migration of the hold's columns. */
 final class TransientPublicationTest extends munit.FunSuite {
   private final class Annotator extends ScriptedAnnotator {
     val calls=new AtomicInteger(0)
@@ -70,7 +79,6 @@ final class TransientPublicationTest extends munit.FunSuite {
   }
   /** What a port raises while PostgreSQL cannot connect now: the runtime's failure, classified at the boundary. */
   private val unavailable=PostgresFailures.failure(JdbcFailure("database-unavailable",Some("57P03")))
-  private val connectionLost=PostgresFailures.failure(JdbcFailure("database-unavailable",Some("08006")))
   /** A record try's bound in tests that do not exercise it. */
   private val recordTry=10.seconds
 
@@ -294,33 +302,6 @@ final class TransientPublicationTest extends munit.FunSuite {
     }
   }
 
-  // The answer's write: the checkpoint with annotation continuations off, acceptAnnotation with them on (ANNOT2).
-  List(false,true).foreach { on => test(s"record: refused while the database is unavailable, tried again until it is taken before the lease end: held once, attempts unchanged, no model call repeated (annotationContinuations=$on)") {
-    CurrentIndexDatabase.withDatabase { (fixture,db,archive) =>
-      val config=ModelFixtures.continuations(fixture,on)
-      val log=new WorkerLog; val annotator=new Annotator
-      val tries=new AtomicInteger(0); val answerLost=new AtomicBoolean(true)
-      val wrapper=new ForwardingArchive(archive) {
-        // The model's answer is written while the database goes away.
-        override def checkpoint(c: Claim,key: CheckpointKey,value: io.circe.Json): Unit =
-          if(!on && key.stage==IndexingStage.Annotation && answerLost.getAndSet(false)) throw connectionLost else super.checkpoint(c,key,value)
-        override def acceptAnnotation(c: Claim,key: CheckpointKey,attempt: Int,continuations: Int,value: io.circe.Json): Unit =
-          if(on && answerLost.getAndSet(false)) throw connectionLost else super.acceptAnnotation(c,key,attempt,continuations,value)
-        // Refused twice; the third try commits but its acknowledgement is lost; the fourth finds it recorded.
-        override def holdTransient(c: Claim,stage: Option[IndexingStage],deadline: Deadline): TransientOutcome = tries.incrementAndGet() match {
-          case 1 | 2 => throw unavailable
-          case 3 => super.holdTransient(c,stage,deadline); throw connectionLost
-          case _ => super.holdTransient(c,stage,deadline)
-        }
-      }
-      val receipt=archive.ingest("a",Fixtures.snapshot())
-      assert(lane(wrapper,config,log.logger,Worker.Leases.production,annotator).once.unsafeRunSync())
-      assertEquals(job(db,receipt.jobId).copy(heldSeconds=None),JobRow("Queued",0,Some(Jobs.transientCode),None,1,None,None))
-      assertEquals((tries.get,annotator.calls.get),(4,1))
-      assertEquals(log.lines.filter(_.startsWith("job ")),List(s"job held jobId=${receipt.jobId} code=database-transient sqlState=08006 class=JdbcFailure stage=none consecutive=1 nextAttemptAt=${nextAttempt(db,receipt.jobId)}"))
-    }
-  }}
-
   test("connection-unavailable without a SQLSTATE (a pool that gets no connection by its deadline) is transient: the failure and a refused record try, then a fenced hold and one refund") {
     CurrentIndexDatabase.withDatabase { (config,db,archive) =>
       // The work and its record run on a runtime with no connection yet whose logins take longer than its 1 s budget, so
@@ -351,71 +332,6 @@ final class TransientPublicationTest extends munit.FunSuite {
         assert(log.lines.exists(_.startsWith(s"job held jobId=${receipt.jobId} code=database-transient sqlState=none class=JdbcFailure ")),log.lines.mkString("\n"))
       } finally { logins.countDown(); stalled.close() }
     }
-  }
-
-  test("record: a claim taken over between tries writes nothing") {
-    CurrentIndexDatabase.withDatabase { (config,db,archive) =>
-      val log=new WorkerLog; val tries=new AtomicInteger(0)
-      val wrapper=new ForwardingArchive(archive) {
-        override def windowWork(c: Claim,key: CheckpointKey): Option[WindowWork] = throw unavailable
-        override def holdTransient(c: Claim,stage: Option[IndexingStage],deadline: Deadline): TransientOutcome = {
-          if(tries.incrementAndGet()==1) {
-            // Meanwhile the lease ended and another lane claimed the job.
-            db.transaction(x => Sql.exec(x,"UPDATE ch_jobs SET lease_until=clock_timestamp()-interval '1 second' WHERE id=?",c.jobId))
-            // Not munit's assert: the test thread holds its lock while the lane runs.
-            require(archive.claim(archive.knownProfiles,ClaimScope.Owner("a"),300).nonEmpty,"the other lane's claim")
-            throw unavailable
-          }
-          super.holdTransient(c,stage,deadline)
-        }
-      }
-      val receipt=archive.ingest("a",Fixtures.snapshot())
-      assert(lane(wrapper,config,log.logger,Worker.Leases.production).once.unsafeRunSync())
-      val taken=job(db,receipt.jobId)
-      assertEquals(taken.copy(heldSeconds=None),JobRow("Running",2,None,None,0,None,None))
-      assert(taken.heldSeconds.exists(_>290),taken.toString)
-      assertEquals(tries.get,2)
-      assertEquals(log.lines.filter(_.startsWith("job ")),List(s"job not held jobId=${receipt.jobId} code=database-transient sqlState=57P03 class=JdbcFailure stage=none: the claim ended"))
-    }
-  }
-
-  test("record: a database back at least the skew margin plus a try's bound before the lease end is held; one back inside the last margin is charged as today, through reclaim") {
-    CurrentIndexDatabase.withDatabase { (config,db,archive) =>
-      // A lease of 3 s tracked less 1 s, tries bounded at 1 s: the database must be back 2 s before the lease end.
-      val leases=Worker.Leases(3.seconds,30.seconds,1.second,1.second,Worker.Leases.production.minimumTry)
-      def attempt(owner: String,backAfter: FiniteDuration): (UUID,List[Deadline],Deadline,Deadline,WorkerLog) = {
-        val log=new WorkerLog
-        val tries=new ConcurrentLinkedQueue[Deadline]; val claimed=new java.util.concurrent.atomic.AtomicReference[Deadline]
-        val wrapper=new ForwardingArchive(archive) {
-          override def claim(profiles: Set[String],scope: ClaimScope,lease: Int,large: LargeJobs): Option[Claim] = { claimed.compareAndSet(null,Deadline.now); super.claim(profiles,scope,lease,large) }
-          override def windowWork(c: Claim,key: CheckpointKey): Option[WindowWork] = throw unavailable
-          override def holdTransient(c: Claim,stage: Option[IndexingStage],deadline: Deadline): TransientOutcome = {
-            tries.add(Deadline.now)
-            if(Deadline.now<claimed.get+backAfter) throw unavailable else super.holdTransient(c,stage,deadline)
-          }
-        }
-        val receipt=archive.ingest(owner,Fixtures.snapshot())
-        val started=Deadline.now
-        assert(lane(wrapper,config,log.logger,leases).once.unsafeRunSync())
-        (receipt.jobId,tries.asScala.toList,claimed.get,started,log)
-      }
-      // Back 0.7 s after the claim, 2.3 s before the lease end: held, not charged.
-      val (held,_,_,_,heldLog)=attempt("a",700.millis)
-      assertEquals(job(db,held).copy(heldSeconds=None),JobRow("Queued",0,Some(Jobs.transientCode),None,1,None,None))
-      assert(heldLog.lines.exists(_.startsWith(s"job held jobId=$held ")),heldLog.lines.mkString("\n"))
-      // Back 2.5 s after the claim, inside the last 0.5 s: no try after the tracked end (2 s) nor with less than minimumTry left
-      // to it (R-a2 M1), the job keeps its lease.
-      val (charged,tries,claimed,started,log)=attempt("b",2500.millis)
-      val ended=Deadline.now; val trackedEnd=claimed+leases.lease-leases.skewMargin
-      assert(tries.size>=2 && tries.forall(_<trackedEnd),tries.map(trackedEnd-_).toString)
-      assert(ended-started>=leases.lease-leases.skewMargin-leases.minimumTry,s"gave up ${leases.lease-leases.skewMargin-(ended-started)} before the tracked lease end")
-      assert(log.lines.exists(_.startsWith(s"job failure not recorded jobId=$charged failureCode=database-transient")),log.lines.mkString("\n"))
-      assertEquals(job(db,charged).copy(heldSeconds=None),JobRow("Running",1,None,None,0,None,None))
-      db.transaction(x => Sql.exec(x,"UPDATE ch_jobs SET lease_until=clock_timestamp()-interval '1 second' WHERE id=?",charged))
-      assert(archive.claim(archive.knownProfiles,ClaimScope.Owner("b"),300).nonEmpty)
-      assertEquals(job(db,charged).attempts,2)
-    }
-    assertEquals((Worker.Leases.production,Worker.FailureBackoff.production.delay),(Worker.Leases(300.seconds,30.seconds,5.seconds,4500.millis,100.millis),2.seconds))
   }
 
   /** R-a2 M1: a try's end may follow its deadline by the abort of its connection; with `recordTry` a try ends within

@@ -47,3 +47,4 @@ chronicle.RecordedYoloProfileTest
 chronicle.RevisionSortAnchorTest
 chronicle.SessionMessageSearchDummyTest
 chronicle.TimingDefaultsTest
+chronicle.TransientRecordDummyTest
