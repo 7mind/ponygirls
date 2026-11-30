@@ -2,6 +2,8 @@ package haystack.storage
 
 import cats.effect.IO
 import haystack.domain.*
+import haystack.retrieval.{HaystackRetrieval, ProjectionPolicy}
+import ponygirls.retrieval.{IndexingAllowance, MemoryRetrieval, RetrievalUnit}
 import java.time.Instant
 
 final case class CommitSuccess(revision: Long, metadata: ItemMetadata, replayed: Boolean)
@@ -66,27 +68,85 @@ private[storage] object Mutation {
 }
 
 /** Handwritten atomic dummy. Tuple identities deliberately avoid concatenation
-  * collisions in the historical TypeScript dummy. */
-final class MemoryItemRepository extends ItemRepository {
-  private var items = Map.empty[ItemKey, Vector[(StoredItem, String)]]
-  private var replays = Map.empty[(String, String, String), (OperationDigest, Either[Fault, CommitSuccess])]
-  def current(key: ItemKey): IO[Option[StoredItem]] = IO(synchronized(items.get(key).flatMap(_.lastOption).map(_._1)))
-  def revision(key: ItemKey, revision: Long): IO[Option[StoredItem]] = IO(synchronized(items.get(key).flatMap(_.find(_._1.revision == revision)).map(_._1)))
-  def history(key: ItemKey): IO[Vector[RevisionMeta]] = IO(synchronized(items.getOrElse(key, Vector.empty).reverse.map { case (s, token) => RevisionMeta(s.revision, s.metadata.modifiedAt, s.metadata.modifiedBy, token) }))
-  def allCurrent(): IO[Vector[StoredItem]] = IO(synchronized(items.valuesIterator.map(_.last._1).toVector))
-  def commit(operation: AcceptedOperation, principal: Principal, now: Instant): IO[CommitSuccess] = IO(synchronized {
+  * collisions in the historical TypeScript dummy.
+  *
+  * `rows`: what the repository stores. Repositories over the same rows see the same items and recorded writes, as two
+  * PostgreSQL repositories of one database do. `projection`: the corpus policy and the in-memory index that commits
+  * project into; a commit then runs inside one unit of work of that index and keeps nothing when the index refuses the
+  * projection. `indexing`: the accounts' indexing preferences that `search` reads for free-text atoms.
+  *
+  * Where it differs from PostgreSQL: commits run one at a time and take no time, so nothing waits for a lock and no
+  * failure leaves an outcome unknown; nothing survives the process; a stored text is the document it was accepted as,
+  * so the PostgreSQL adapter's refusals of rows stored under an earlier codec do not occur; `complete` and
+  * `observedValues` are computed from all current items, where PostgreSQL bounds what it reads. */
+final class MemoryItemRepository(rows: MemoryItemRepository.Rows, projection: Option[(ProjectionPolicy, MemoryRetrieval)], indexing: Option[IndexingAllowance]) extends ItemRepository {
+  import MemoryItemRepository.*
+  def this() = this(new MemoryItemRepository.Rows, None, None)
+  private def revisions(key: ItemKey): Vector[(StoredItem, String)] = rows.state.items.getOrElse(key, Vector.empty)
+  private def latest(state: State): Vector[StoredItem] = state.items.valuesIterator.map(_.last._1).toVector
+  def current(key: ItemKey): IO[Option[StoredItem]] = IO(revisions(key).lastOption.map(_._1))
+  def revision(key: ItemKey, revision: Long): IO[Option[StoredItem]] = IO(revisions(key).find(_._1.revision == revision).map(_._1))
+  def history(key: ItemKey): IO[Vector[RevisionMeta]] = IO(revisions(key).reverse.map { case (s, token) => RevisionMeta(s.revision, s.metadata.modifiedAt, s.metadata.modifiedBy, token) })
+  def allCurrent(): IO[Vector[StoredItem]] = IO(latest(rows.state))
+  override def search(input: haystack.query.SearchInput): IO[haystack.query.SearchResult] = indexing.fold(super.search(input)) { accounts =>
+    IO.blocking {
+      // Each account is asked once for a search, as one statement reads one state of the preferences.
+      val asked = scala.collection.mutable.Map.empty[String, Boolean]
+      def allows(owner: String): Boolean = asked.getOrElseUpdate(owner, accounts.allows(owner))
+      haystack.query.Search.search(latest(rows.state), input, item => allows(item.metadata.createdBy) && allows(item.metadata.modifiedBy))
+    }
+  }
+  /** One unit of work: alone on the rows and, where the repository projects, inside one unit of work of the index. */
+  private def unit[A](work: Option[(ProjectionPolicy, RetrievalUnit)] => A): A = projection match {
+    case Some((policy, index)) => index.unit(view => rows.synchronized(work(Some(policy -> view))))
+    case None => rows.synchronized(work(None))
+  }
+  def commit(operation: AcceptedOperation, principal: Principal, now: Instant): IO[CommitSuccess] = IO.blocking(unit { projected =>
+    val held = rows.state
     val identity = (principal.userId, principal.tokenId, operation.requestId)
-    replays.get(identity) match {
+    held.replays.get(identity) match {
       case Some((digest, result)) =>
         if (digest != operation.digest) Left(Fault("replay-conflict", "request identity reused"))
         else result.map(_.copy(replayed = true))
       case None =>
-        val result = Mutation.decide(operation, principal, now, items.get(operation.key).flatMap(_.lastOption).map(_._1)).map { stored =>
-          items += operation.key -> (items.getOrElse(operation.key, Vector.empty) :+ (stored -> principal.tokenId))
-          CommitSuccess(stored.revision, stored.metadata, false)
-        }
-        replays += identity -> (operation.digest -> result)
+        val decision = Mutation.decide(operation, principal, now, held.items.get(operation.key).flatMap(_.lastOption).map(_._1))
+        // Before anything is kept: a projection the index refuses leaves neither the revision nor its recorded outcome.
+        for (stored <- decision; (policy, index) <- projected) index.put(policy.project(stored))
+        val result = decision.map(stored => CommitSuccess(stored.revision, stored.metadata, false))
+        rows.state = State(decision.fold(_ => held.items, stored => held.items.updated(operation.key, held.items.getOrElse(operation.key, Vector.empty) :+ (stored -> principal.tokenId))),
+          held.replays.updated(identity, operation.digest -> result))
         result
     }
   }).flatMap(IO.fromEither)
+  /** Start-up, where the repository projects: every current item in key order, each in a unit of work of its own, as
+    * `HaystackRetrieval.reproject` states. Repeating it changes nothing. */
+  def initializeProjection(): IO[Unit] = IO.blocking {
+    val keys = rows.state.items.keys.toVector.sortWith { (a, b) =>
+      val project = haystack.query.Search.compareSearchText(a.project, b.project)
+      if (project != 0) project < 0 else haystack.query.Search.compareSearchText(a.item, b.item) < 0
+    }
+    if (projection.nonEmpty) keys.foreach { key => unit { projected =>
+      val held = revisions(key)
+      projected.foreach((policy, index) => HaystackRetrieval.reproject(index, policy, held.last._1, revision => held.find(_._1.revision == revision).map(_._1.metadata.modifiedBy)))
+    } }
+  }
+}
+object MemoryItemRepository {
+  private final case class State(items: Map[ItemKey, Vector[(StoredItem, String)]], replays: Map[(String, String, String), (OperationDigest, Either[Fault, CommitSuccess])])
+  /** What repositories store: every revision of every item with the token that wrote it, and the recorded outcome of
+    * every write. A commit replaces the whole state at once, so a read sees the state between two commits. */
+  final class Rows {
+    @volatile private[MemoryItemRepository] var state = State(Map.empty, Map.empty)
+    /** How many writes are recorded, whatever their outcomes. */
+    def recorded: Int = state.replays.size
+    /** Whether the rows name the identity as the creator of an item, the author of a revision or the principal of a
+      * recorded write, compared as the accounts compare a retained name: ASCII letters without case, `username` in
+      * lower case. What Haystack adds to the identities the accounts retain. */
+    def retained(username: String): Boolean = {
+      val held = state
+      def named(identity: String): Boolean = identity.map(c => if (c >= 'A' && c <= 'Z') (c + ('a' - 'A')).toChar else c) == username
+      held.items.valuesIterator.exists(_.exists((item, _) => named(item.metadata.createdBy) || named(item.metadata.modifiedBy))) ||
+        held.replays.keysIterator.exists(identity => named(identity._1))
+    }
+  }
 }
