@@ -389,6 +389,7 @@ object ClaimOrderSetting {
 trait SessionArchive extends IndexCheckpoints {
   def knownProfiles: Set[String]
   def ingest(owner: String, request: IngestRequest): IngestReceipt
+  /** [[SessionReads.session]], which states it: here for a caller of this port that reads what a publication left. */
   def session(reader: String, id: UUID): SessionInfo
   /** A claim of today's order (`indexing.claimOrder` "source-id"): the owners in `scope`, in the order of their ids, are each
     * asked for a job the claim may take (claimable, of a profile in `profiles`, a large one as `large` says) until one is
