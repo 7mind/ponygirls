@@ -9,9 +9,8 @@ import scala.jdk.CollectionConverters.*
 import ProviderBackoffFixtures.*
 
 /** The lane cool-down of `indexing.providerBackoff` (design note 20261126-1845 §3.5, option c; owner's decision Q177): the
-  * state machine, and the lanes on PostgreSQL against the loopback provider stub with a cool-down given through the Worker
-  * constructor (the production default is asserted on its own). */
-class ProviderCoolDownTest extends munit.FunSuite {
+  * state machine, its production default and what counts as an answer. No store. */
+class ProviderCoolDownStateTest extends munit.FunSuite {
   private val annotation=IndexingStage.Annotation; private val embedding=IndexingStage.Embedding
   private def attempt(failed: Option[IndexingStage],answered: IndexingStage*): Worker.Attempt = Worker.Attempt(failed,answered.toSet)
 
@@ -50,18 +49,17 @@ class ProviderCoolDownTest extends munit.FunSuite {
     assert(Worker.Answers.Off.observed(annotation)(call) eq call)
     assert(Worker.Answers.Off.observed(embedding)(call) eq call)
   }
-  private final case class Lanes(config: Config,db: Database,archive: PostgresArchive,stub: ProviderStub,client: org.http4s.client.Client[IO],log: WorkerLog) {
-    def row(id: UUID): JobRow = ProviderBackoffFixtures.row(db,id)
-    def rewind(id: UUID): Unit = db.transaction { c => Sql.exec(c,"UPDATE ch_jobs SET lease_until=clock_timestamp()-interval '1 second' WHERE id=?",id); () }
-  }
-  private def lanes(order: ClaimOrderSetting,backoff: Boolean=true)(f: Lanes => Unit): Unit = {
-    val config=configured(ClaimOrderPostgres.config(),order,continuations=false,backoff=backoff)
-    provider.use { (stub,client) => IO {
-      ClaimOrderPostgres.withDatabase(stub.configure(config)) { (c,db,a) => f(Lanes(c,db,a,stub,client,new WorkerLog)) }
-    }}.unsafeRunSync()
-  }
+}
+
+/** The lanes' cool-down of `indexing.providerBackoff` (design note 20261126-1845 §3.5, option c; owner's decision Q177) on
+  * both stores, against the loopback provider stub with a cool-down given through the Worker constructor
+  * (ProviderCoolDownStateTest asserts the production default). A pause is the worker's own; the store gives the claims and
+  * the holds, whose ends a case lets come by moving the store's time. `orders`: the claim orders of the leg's store. */
+abstract class ProviderCoolDownContract(adapter: StoreAdapter,orders: List[ClaimOrderSetting]) extends munit.FunSuite {
+  private val annotation=IndexingStage.Annotation; private val embedding=IndexingStage.Embedding
+  private def lanes(order: ClaimOrderSetting,backoff: Boolean=true)(f: ProviderCase[ContractStore] => Unit): Unit = scenario(adapter,order,continuations=false,backoff)(f)
   private val coolDown=Worker.CoolDown(1.second,2,8.seconds)
-  for(order <- List(ClaimOrderSetting.SourceId,ClaimOrderSetting.Waiting)) {
+  for(order <- orders) {
     val index=if(order==ClaimOrderSetting.Waiting) 2 else 0
     test(s"Cool-down: a lane pauses 1, 2, 4 by its level after its provider failures; the failed upstream's 2xx resets it, the other's does not; another failure keeps the level; a restart starts again at the first pause (claimOrder ${order.key})") {
       lanes(order) { l =>
@@ -71,7 +69,7 @@ class ProviderCoolDownTest extends munit.FunSuite {
         l.stub.embedding=n => if(n<=2) 503 else 200
         val w=workerWith(l.archive,l.config,l.client,l.log.logger,ModelAdmission.make(l.config.indexing).unsafeRunSync(),coolDown)
         val lane=new w.Lane(index)
-        def next(): FiniteDuration = { val pause=w.step(lane).unsafeRunSync(); if(l.row(id).state=="Queued") l.rewind(id); pause }
+        def next(): FiniteDuration = { val pause=w.step(lane).unsafeRunSync(); if(l.row(id).state=="Queued") l.due(id); pause }
         assertEquals(List.fill(3)(next()),List(1,2,4).map(_.seconds),"429, 429, 429 at annotation")
         assertEquals(next(),Duration.Zero,"HTTP 400: recorded as before, no pause")
         assertEquals(next(),8.seconds,"429 again: the level was kept")
@@ -87,9 +85,9 @@ class ProviderCoolDownTest extends munit.FunSuite {
           s"indexing lane paused lane=$index upstream=Embedding level=2 pauseSeconds=2",s"indexing lane cool-down reset lane=$index upstream=Embedding"))
         val again=l.archive.ingest("a",Fixtures.snapshot()).jobId; l.stub.chat=_ => 429
         assertEquals(w.step(lane).unsafeRunSync(),1.second)
-        l.rewind(again)
+        l.due(again)
         assertEquals(w.step(lane).unsafeRunSync(),2.seconds)
-        l.rewind(again)
+        l.due(again)
         val restarted=workerWith(l.archive,l.config,l.client,l.log.logger,ModelAdmission.make(l.config.indexing).unsafeRunSync(),coolDown)
         assertEquals(restarted.step(new restarted.Lane(index)).unsafeRunSync(),1.second,"a restart clears the cool-down")
       }
@@ -107,25 +105,32 @@ class ProviderCoolDownTest extends munit.FunSuite {
       }
     }
   }
-  test("Cool-down: an oversized streaming 2xx cut off before its end is no completed answer: the lane's level stays, and the next provider failure takes the incremented pause") {
+  /** The oversized case, the lane's side; then `rejected` reads how the store kept the cut-off answer of the job. */
+  protected def oversized(l: ProviderCase[ContractStore])(rejected: UUID => Unit): Unit = {
+    val id=l.archive.ingest("a",Fixtures.snapshot()).jobId
+    // Chat: 429; then, in the next attempt, a 200 whose streamed body exceeds the response bound (the client stops
+    // reading at maxResponseBytes + 1, before the body ends: a response-byte-bound rejection, asked again), then 429.
+    l.stub.chat=n => if(n==2) 200 else 429
+    l.stub.oversized=_==2
+    assert(l.stub.oversizedBytes>l.config.annotation.maxResponseBytes*16)
+    val w=workerWith(l.archive,l.config,l.client,l.log.logger,ModelAdmission.make(l.config.indexing).unsafeRunSync(),coolDown)
+    val lane=new w.Lane(0)
+    assertEquals(w.step(lane).unsafeRunSync(),1.second,"429: the first pause")
+    l.due(id)
+    assertEquals(w.step(lane).unsafeRunSync(),2.seconds,"the cut-off 2xx did not reset the level: the 429 after it takes the second pause")
+    assertEquals(l.stub.chatCalls.get,3)
+    assertEquals(lane.pause.current,(2,Some(annotation)))
+    assertEquals(l.log.lines.filter(_.startsWith("indexing lane")),List(
+      "indexing lane paused lane=0 upstream=Annotation level=1 pauseSeconds=1","indexing lane paused lane=0 upstream=Annotation level=2 pauseSeconds=2"))
+    rejected(id)
+  }
+  test("Cool-down: an oversized streaming 2xx cut off before its end is no completed answer and is rejected for its size: the lane's level stays, and the next provider failure takes the incremented pause") {
     lanes(ClaimOrderSetting.SourceId) { l =>
-      val id=l.archive.ingest("a",Fixtures.snapshot()).jobId
-      // Chat: 429; then, in the next attempt, a 200 whose streamed body exceeds the response bound (the client stops
-      // reading at maxResponseBytes + 1, before the body ends: a response-byte-bound rejection, asked again), then 429.
-      l.stub.chat=n => if(n==2) 200 else 429
-      l.stub.oversized=_==2
-      assert(l.stub.oversizedBytes>l.config.annotation.maxResponseBytes*16)
-      val w=workerWith(l.archive,l.config,l.client,l.log.logger,ModelAdmission.make(l.config.indexing).unsafeRunSync(),coolDown)
-      val lane=new w.Lane(0)
-      assertEquals(w.step(lane).unsafeRunSync(),1.second,"429: the first pause")
-      l.rewind(id)
-      assertEquals(w.step(lane).unsafeRunSync(),2.seconds,"the cut-off 2xx did not reset the level: the 429 after it takes the second pause")
-      assertEquals(l.stub.chatCalls.get,3)
-      assertEquals(lane.pause.current,(2,Some(annotation)))
-      assertEquals(l.log.lines.filter(_.startsWith("indexing lane")),List(
-        "indexing lane paused lane=0 upstream=Annotation level=1 pauseSeconds=1","indexing lane paused lane=0 upstream=Annotation level=2 pauseSeconds=2"))
-      assertEquals(l.db.transaction(c => Sql.rows(c,"SELECT rejection_reason FROM ch_annotation_attempts WHERE job_id=? ORDER BY attempt",id)(r => Option(r.getString(1)))),
-        List(None,Some(ModelRejectionReason.ResponseByteBound.value),None),"the cut-off answer was rejected as response-byte-bound")
+      oversized(l) { id =>
+        assertEquals(l.store.evidence(id),WorkerEvidence(0,3,1),"three reservations of the window and one rejected answer; both attempts refunded")
+        val line=l.lines("annotation attempt failed"); assertEquals(line.size,1)
+        assert(line.head.matches(s"annotation attempt failed jobId=$id .* attempt=2 rejected=1 .* code=model-output reason=${ModelRejectionReason.ResponseByteBound.value} .*"),line.head)
+      }
     }
   }
   test("Cool-down: off, a lane never pauses after a provider failure") { lanes(ClaimOrderSetting.SourceId,backoff=false) { l =>
@@ -135,12 +140,14 @@ class ProviderCoolDownTest extends munit.FunSuite {
     assertEquals(List.fill(3)(w.step(lane).unsafeRunSync()),List.fill(3)(Duration.Zero))
     assertEquals(l.log.lines.filter(_.startsWith("indexing lane")),Nil)
   }}
-  test("Cool-down: a paused lane makes no claim before its pause ends and claims again after it, while the other lanes keep claiming (waiting order, 3 lanes)") {
+  // The lanes name themselves to the archive only in their claims of the waiting order (claimInLane): a case of the legs
+  // whose store has that order.
+  if(orders.contains(ClaimOrderSetting.Waiting)) test("Cool-down: a paused lane makes no claim before its pause ends and claims again after it, while the other lanes keep claiming (waiting order, 3 lanes)") {
     lanes(ClaimOrderSetting.Waiting) { l =>
       val pause=4.seconds
       val claims=new ConcurrentLinkedQueue[(Int,Long,Option[UUID])]()
       @volatile var held=Option.empty[Long]
-      val traced=new ProviderForwardingArchive(l.archive) {
+      val traced=new ForwardingArchive(l.archive) {
         override def claimInLane(profiles: Set[String],scope: ClaimScope,lease: Int,lane: ClaimLane): ClaimOutcome = {
           val outcome=super.claimInLane(profiles,scope,lease,lane)
           claims.add((lane.index,System.nanoTime(),outcome match { case ClaimOutcome.Claimed(c) => Some(c.jobId); case _ => None })); outcome
@@ -168,12 +175,13 @@ class ProviderCoolDownTest extends munit.FunSuite {
       assertEquals(l.log.lines.count(_.startsWith(s"indexing lane paused lane=$lane upstream=Annotation level=1 pauseSeconds=4")),1)
     }
   }
-  for(order <- List(ClaimOrderSetting.Waiting,ClaimOrderSetting.SourceId)) {
+  for(order <- orders) {
     val holds=order==ClaimOrderSetting.Waiting
     test(s"Cool-down: while lane 0 is paused the large-job permit is ${if(holds) "kept by it (waiting order)" else "free (claimOrder source-id)"}") {
       lanes(order) { l =>
         val id=l.archive.ingest("a",Fixtures.snapshot()).jobId; l.stub.chat=_ => 429
-        l.db.transaction { c => Sql.exec(c,"UPDATE ch_jobs SET total_windows=150 WHERE id=?",id); () }
+        // A sized job: deferred with a window count above LargeJobs.windows.
+        assert(l.archive.defer(l.claimed("a"),150))
         val admission=ModelAdmission.make(l.config.indexing).unsafeRunSync()
         // A pause far longer than the check: the lane is cancelled once the permit is observed.
         val w=workerWith(l.archive,l.config,l.client,l.log.logger,admission,Worker.CoolDown(60.seconds,2,60.seconds))
@@ -186,6 +194,18 @@ class ProviderCoolDownTest extends munit.FunSuite {
           assertEquals(l.row(id).state,"Queued")
         } finally fiber.cancel.unsafeRunSync()
         assert(admission.largeJob.use(IO.pure).unsafeRunSync(),"free once the lane stops")
+      }
+    }
+  }
+}
+final class ProviderCoolDownDummyTest extends ProviderCoolDownContract(MemoryAdapter,memoryOrders)
+final class ProviderCoolDownPostgresTest extends ProviderCoolDownContract(PostgresAdapter,postgresOrders) {
+  // PostgreSQL-only: which reservation's row carries the rejection and its reason (ch_annotation_attempts) is read by SQL; the adapters give the counts.
+  test("Cool-down: an oversized streaming 2xx cut off before its end is no completed answer: the lane's level stays, and the next provider failure takes the incremented pause") {
+    postgresOnly(ClaimOrderSetting.SourceId,continuations=false,backoff=true) { l =>
+      oversized(l) { id =>
+        assertEquals(l.store.db.transaction(c => Sql.rows(c,"SELECT rejection_reason FROM ch_annotation_attempts WHERE job_id=? ORDER BY attempt",id)(r => Option(r.getString(1)))),
+          List(None,Some(ModelRejectionReason.ResponseByteBound.value),None),"the cut-off answer was rejected as response-byte-bound")
       }
     }
   }
