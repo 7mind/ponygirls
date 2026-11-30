@@ -250,7 +250,7 @@ lazy val chronicleIsolatedSuites = Seq(
   IsolatedSuite("chronicle.IndexedSearchSnapshotTest", "seeds a search corpus; 23 s"),
   IsolatedSuite("chronicle.PostgresContextWorkerRecoveryTest", "real 2 s worker back-off per failure case; 27 s"),
   IsolatedSuite("chronicle.PostgresPassageWorkerTest", "real 2 s worker back-off per failure case; 22 s"),
-  IsolatedSuite("chronicle.ArchivePostgresTest", "order-dependent: its fixture keeps ch_groups/ch_members, so two cases fail after ArchivePublishedFormatTest")
+  IsolatedSuite("chronicle.ArchivePostgresTest", "not order-dependent since PostgresAdapter empties its store; alone for the wall time: shared, 7 round-robin groups put 276 s of suites into one (162 s with 6)")
 )
 // Set by chronicle/scripts/test-postgres.sh: CHRONICLE_TEST_GROUP_JDBC lists one JDBC URL per group.
 // Unset (plain sbt test/testOnly): sbt's single forked group against CHRONICLE_TEST_JDBC.
