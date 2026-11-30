@@ -65,6 +65,7 @@ lock, a constraint violation) cannot be implemented there; a port that names the
 | H2 | Blabber test correction for `EmberSuite` (Q259: setup in process, last wait `count == 0`, the fixture owns its HTTP client) | `agent/ember-suite-own-connection` | started 2026-11-30 |
 | G1 | `shared/service-auth`: the in-memory storage implementations in main code; Haystack and Blabber without a test-to-test dependency; ports and PostgreSQL building blocks named in its README | `agent/service-auth-memory-main` | on `agent/storage-ports`, not on `main` (see Log) |
 | G2 | `shared/service-auth`: the PostgreSQL building blocks in a package of their own (imports in all four services; after F3a, to avoid conflicts in Chronicle) | | not started |
+| S2-E | Step 2: `shared/clickhouse-runtime`, the ClickHouse storage engine of the design's section 5 (the commit protocol of 5.2, snapshot reads, a unit's own writes, staged tables, an adapter's own `SELECT` at a snapshot), no adapter and no port; an owned test server (`nix/tests/with-owned-clickhouse.py`: the nixpkgs binary, or Docker for development); check `clickhouse-runtime-jvm`, a member of `verify-all` only | `agent/clickhouse-runtime` | built, reviewed and corrected 2026-11-30; not merged |
 | G3 | Manure: its hand-written in-memory accounts replaced by the library's logic over in-memory rows (needs a public facade in the library; G1's report lists the steps) | | not started |
 
 Integration branch: `agent/storage-ports` (worktree `.worktrees/wt-ponygirls-storage-ports`). Slice branches start
@@ -140,6 +141,13 @@ from it and are merged into it; it is merged into `main` after `scripts/verify a
   the session's report, not in this repository).
 - 2026-11-30: Q258 answered (any no-row UPDATE goes on to the owner's next candidate, bounded) and Q259 answered
   (O3 with O1) -> slice H2 started on `agent/ember-suite-own-connection`.
+- 2026-11-30: S2-E, the shared ClickHouse engine, built on `agent/clickhouse-runtime` and corrected after its review
+  (an unreadable 200 answer, the chain scan outside the first unit, the writers' queue, close, the native fixture's
+  kill, durable staged tables, an entry point for an adapter's own `SELECT`). Its suites run against a ClickHouse
+  server the runner owns, also inside the Nix build sandbox (the design's "not verified" item). The design has five
+  corrections from the implementation (its section 11), among them: a token used up by a real kill is an ordinary
+  outcome (twice in about 450 kills), and staged tables are as durable as `control`. Not run for it: `scripts/verify`
+  and every check but its own; `build.sbt` and the shared source list changed, so every JVM check is to be rebuilt.
 
 ## Owner decisions
 
