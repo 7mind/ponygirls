@@ -12,14 +12,14 @@ abstract class SessionMessageSearchContract(adapter: StoreAdapter) extends munit
   private def find(f: ContractStore,id: UUID,view: ContentView,q: String,cursor: Option[String],reader: String,limit: Int): SessionMessageSearchResult =
     f.reader.searchSessionMessages(reader,id,view,q,cursor,limit)
   private val sourceViewBytes=JsonUtf8Size(io.circe.Json.obj("revision"->io.circe.Json.fromInt(1),"published"->io.circe.Json.Null,"indexed"->io.circe.Json.Null))
-  // PostgreSQL jsonb::text adds a space after each of two colons and the comma.
-  private def locatorSourceBytes(hit: MessageSearchHit): Long = JsonUtf8Size(Wire.encode(MessageSearchHit.codecJson,hit))+3L
+  // A selected locator costs the read budget's measure of its row: `{"messageId": "m0", "position": 0}` is 34 bytes.
+  private def locatorSourceBytes(hit: MessageSearchHit): Long = ReadBudget.bytes(Wire.encode(MessageSearchHit.codecJson,hit))
 
   // Regression-origin: dummy previously omitted the metadata charge on no-match reads.
   test("BG/GoodCommunication: no-match reads still consume the caller view metadata budget") { withFixture { f =>
     val out=f.archive.ingest("a",request(List("source text")))
-    val materialization=ReadBudget.admitted(ReadAdmission.limited(0).unsafeRunSync())
-    assertEquals(intercept[DomainError](f.reader.searchSessionMessages("a",out.sessionId,ContentView(1,None),"absent",None,1,materialization)).code,"read-budget")
+    val budget=ReadBudget.admitted(ReadAdmission.limited(0).unsafeRunSync())
+    assertEquals(intercept[DomainError](f.reader.searchSessionMessages("a",out.sessionId,ContentView(1,None),"absent",None,1,budget)).code,"read-budget")
   }}
   test("BG/GoodCommunication: caller budget admits metadata then fails on the separate selected locator charge") { withFixture { f =>
     val out=f.archive.ingest("a",request(List("source text")))
@@ -28,6 +28,7 @@ abstract class SessionMessageSearchContract(adapter: StoreAdapter) extends munit
     val admission=new ReadAdmission { def consume(bytes: Long): Unit = { charges+=bytes; limit.consume(bytes) } }
     assertEquals(intercept[DomainError](f.reader.searchSessionMessages("a",out.sessionId,ContentView(1,None),"source",None,1,ReadBudget.admitted(admission))).code,"read-budget")
     assertEquals(charges.toList,List(sourceViewBytes,locatorSourceBytes(MessageSearchHit("m0",0))))
+    assertEquals(charges.toList,List(46L,34L))
   }}
   test("BG/GoodCommunication: caller admission accumulates metadata and exact locator framing across reads") { withFixture { f =>
     val out=f.archive.ingest("a",request(List("source text"))); val view=ContentView(1,None)
@@ -49,8 +50,10 @@ abstract class SessionMessageSearchContract(adapter: StoreAdapter) extends munit
     val admission=new ReadAdmission { def consume(bytes: Long): Unit = { charges+=bytes; () } }
     val hits=f.reader.searchSessionMessages("a",out.sessionId,ContentView(1,None),"source",None,1,ReadBudget.admitted(admission)).hits
     assertEquals(hits,List(MessageSearchHit(messageId,0)))
-    // JSONB leaves DEL/C1 scalars literal, saving 5+4 bytes over Circe's escapes.
-    assertEquals(charges.toList,List(sourceViewBytes,locatorSourceBytes(hits.head)-9L))
+    // The measure leaves DEL and the C1 controls literal (1 and 2 bytes); the wire's compact form escapes them (6 each).
+    assertEquals(charges.toList,List(sourceViewBytes,locatorSourceBytes(hits.head)))
+    assertEquals(charges.toList,List(46L,47L))
+    assertEquals(JsonUtf8Size(Wire.encode(MessageSearchHit.codecJson,hits.head)),53L)
   }}
   test("BG/GoodCommunication: historical text pin charges current view metadata without following HEAD") { withFixture { f =>
     val original=request(List("source text")); val out=f.archive.ingest("a",original)

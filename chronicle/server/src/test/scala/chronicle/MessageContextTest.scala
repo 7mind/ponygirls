@@ -2,16 +2,26 @@ package chronicle
 
 import chronicle.api.*
 import cats.effect.unsafe.implicits.global
+import io.circe.Json
 import java.nio.charset.StandardCharsets.UTF_8
 import java.util.UUID
 
 private[chronicle] object DummyMessageContext {
+  /** `budget`: the context read's own (MessageContextPolicy.budget), which its caller charged the session's view. What is
+    * charged here, as the port states (ContextReader): the anchor's locator, the sizes of the messages a side may reach,
+    * a boundary for every message a side reads and the excerpts, each a row measured by ReadBudget.bytes. */
   def read(id: UUID,view: ContentView,messages: List[Message],anchor: Span,before: Int,after: Int,budget: ReadBudget): MessageContextResult = {
+    def charge(rows: List[Json]): Unit = budget.admit(rows.map(ReadBudget.bytes).sum)
+    def number(name: String,value: Int): (String,Json) = name -> Json.fromInt(value)
     val position=messages.indexWhere(_.id==anchor.messageId)
-    Check(position>=0,"not-found","message not found")
     val bytes=messages.map(_.text.getBytes(UTF_8)).toVector
     def boundary(p: Int,n: Int): Boolean = n>=0 && n<=bytes(p).length && (n==bytes(p).length || (bytes(p)(n)&192)!=128)
+    charge(if(position<0) Nil else List(Json.obj(number("position",position),number("bytes",bytes(position).length),number("total",messages.size),"valid"->Json.fromBoolean(boundary(position,anchor.start) && boundary(position,anchor.end)))))
+    Check(position>=0,"not-found","message not found")
     Check(boundary(position,anchor.start) && boundary(position,anchor.end),"invalid","invalid scalar boundary")
+    List((-1,before),(1,after)).foreach { (direction,side) =>
+      if(side>0) charge((1 to MessageContextPolicy.maximumAdjacentMessages).map(position+direction*_).filter(messages.indices.contains).map(p => Json.obj(number("position",p),number("bytes",bytes(p).length))).toList)
+    }
     val ranges=scala.collection.mutable.Map(position -> (anchor.start,anchor.end))
     def walk(direction: Int,budget: Int): Unit = if(budget>0) {
       var p=position; var remaining=budget; var stopped=false
@@ -19,6 +29,7 @@ private[chronicle] object DummyMessageContext {
         val at=if(p==position) { if(direction<0) anchor.start else anchor.end } else if(direction<0) bytes(p).length else 0
         var outer=if(direction<0) math.max(0,at-remaining) else math.min(bytes(p).length,at+remaining)
         while(!boundary(p,outer)) outer-=direction
+        charge(List(Json.obj(number("boundary",outer))))
         val (start,end)=ranges.getOrElse(p,(at,at))
         if(p==position || bytes(p).isEmpty || outer!=at) ranges(p)=if(direction<0) (outer,end) else (start,outer)
         remaining-=math.abs(outer-at)
@@ -31,11 +42,8 @@ private[chronicle] object DummyMessageContext {
     val first=excerpts.head.source; val last=excerpts.last.source
     val previous=if(first.start>0 || first.messagePosition>0) Some(Span(first.messageId,first.start,first.start)) else None
     val next=if(last.end<bytes(last.messagePosition).length || last.messagePosition<messages.size-1) Some(Span(last.messageId,last.end,last.end)) else None
-    val result=MessageContextResult(id,view,PassageSourceSpan(anchor.messageId,position,anchor.start,anchor.end),excerpts,previous,next)
-    val measured=JsonUtf8Size(Wire.encode(MessageContextResult.codecJson,result))
-    Check(measured<=MessageContextPolicy.maximumSourceBytes,"read-budget","context source byte budget exceeded")
-    budget.admit(measured)
-    MessageContextPolicy.result(result)
+    charge(excerpts.map(Wire.encode(ContextExcerpt.codecJson,_)))
+    MessageContextPolicy.result(MessageContextResult(id,view,PassageSourceSpan(anchor.messageId,position,anchor.start,anchor.end),excerpts,previous,next))
   }
 }
 // Specified behavioral blackbox contract, shared by the manual dummy and PostgreSQL adapter.
@@ -153,6 +161,22 @@ abstract class MessageContextContract(adapter: StoreAdapter) extends munit.FunSu
     val shared=ReadBudget.admitted(ReadAdmission.limited(bytes*2-1).unsafeRunSync())
     assertEquals(f.reader.readMessageContext("a",out.sessionId,view,anchor,0,2048,shared),result)
     assertEquals(intercept[DomainError](f.reader.readMessageContext("a",out.sessionId,view,anchor,0,2048,shared)).code,"read-budget")
+  }}
+  test("BG/GoodCommunication: a context read charges its view, then its locator, sizes, boundaries and excerpts as rows of the read budget's measure") { withFixture { f =>
+    val out=f.archive.ingest("a",request(List("first one","\u03b1\u03b2\u03b3 needle \u03b4\u03b5\u03b6","third"))); val view=ContentView(1,None)
+    val charges=scala.collection.mutable.ListBuffer.empty[Long]
+    val budget=ReadBudget.admitted(new ReadAdmission { def consume(bytes: Long): Unit = { charges+=bytes; () } })
+    def charged(read: => Any): List[Long] = { charges.clear(); read; charges.toList }
+    // The view (46, a derived value), the locator, the sizes of the messages before and after, a boundary a side, the excerpt.
+    assertEquals(charged(assertEquals(f.reader.readMessageContext("a",out.sessionId,view,Span("m1",7,13),4,4,budget).excerpts,
+      List(ContextExcerpt(PassageSourceSpan("m1",1,4,16),"assistant","\u03b3 needle \u03b4")))),List(46L,55L,27L,27L,15L,16L,121L))
+    // One side: no sizes and no boundary for the other; a boundary for each of the two messages read; two excerpts in one charge.
+    assertEquals(charged(assertEquals(f.reader.readMessageContext("a",out.sessionId,view,Span("m1",7,13),2048,0,budget).excerpts,
+      List(ContextExcerpt(PassageSourceSpan("m0",0,0,9),"user","first one"),ContextExcerpt(PassageSourceSpan("m1",1,0,13),"assistant","\u03b1\u03b2\u03b3 needle")))),List(46L,55L,27L,15L,15L,234L))
+    // A message the session does not have: the view and an empty locator.
+    assertEquals(charged(assertEquals(intercept[DomainError](f.reader.readMessageContext("a",out.sessionId,view,Span("absent",0,0),4,0,budget)).code,"not-found")),List(46L,0L))
+    // An anchor that cuts a character: the view and the locator that says so.
+    assertEquals(charged(assertEquals(intercept[DomainError](f.reader.readMessageContext("a",out.sessionId,view,Span("m1",1,7),4,0,budget)).code,"invalid")),List(46L,56L))
   }}
   test("BG/GoodCommunication: exact old source and indexed pins survive append and republication; foreign pins never fall back") { withFixture { f =>
     val original=request(List("old source")); val out=f.archive.ingest("a",original)
