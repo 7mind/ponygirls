@@ -347,7 +347,16 @@ service's refusals, a dialog that cannot be retargeted and closes with its opene
 refuses `othersDirect`). The harness can withhold `rooms` frames (`dropRooms`: a role change the page learns only from
 an answer); a case holds a page's request with Playwright's routing
 (`holding` in `scenes.ts`; `handOver` accepts a failed hand-over only of a request the page aborted, as the browser
-recorded it).
+recorded it). A page's routes are removed once, where the scene ends, with Playwright's waiting removal
+(`unrouteAll({ behavior: "wait" })`: no handler is dispatched to any more, the invocations still running finish, then the
+interception ends); `page.unroute` cuts off an invocation still running, which then fails its hand-over. A case that only
+needs its handler to stop interfering leaves it or switches it to pass-through (a released `holding` passes everything
+through); the removals that remain inside cases each follow the one request they served. Recorded limits: the Retry
+cases "1e: loading; 1f: …" (`rooms.browser.ts`), "2c, 7f: loading; 2j: …" and "a refusal that is not a Failure of the
+contract …" (`timeline.browser.ts`) can pass without the Retry having caused the successful read when the socket's
+resync is late and a further automatic read is queued, because scenes do not start from a settled page (a possible
+follow-up for the harness); and when a case's body fails, the scene closes without the waiting removal, so a handler
+still in its fetch can report a second error after the case's own.
 
 Participation (U16): `tests/participation.test.ts` runs the workspace's mutations through the bridge, with a transport
 that loses the answer after the service acted (an uncertain send) and `heedlessFetch` (obsolete answers delivered despite
