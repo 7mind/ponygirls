@@ -49,6 +49,8 @@ export const SCENARIOS = new Map([
   auth('rate-limited', { fixture: f => { f.login = 'rate-limited'; }, steps: d => signIn(d, 'alice'), ready: '[data-account-login-error]:not([hidden])' }),
   // A held password lock: the password alone is refused, and the refusal offers the optional code field.
   auth('locked', { fixture: f => { f.login = 'locked'; }, steps: d => signIn(d, 'alice'), ready: `${LOGIN} input[name="totp"]` }),
+  // The same lock with the policy read held by the fake until a test releases it (pending[0]).
+  auth('locked-policy-held', { fixture: f => { f.login = 'locked'; f.hold = 'GET /policy'; } }),
   auth('signup-off', { fixture: f => { f.policy.signup = false; }, ready: `${LOGIN} .auth-foot:not([hidden])` }),
   auth('legacy', { fixture: f => { f.policy = null; f.profile = null; } }),
   signup('default', { steps: d => signupValues(d, 'bob', 'hunter2hunter2', '731905'), ready: '[data-view="signup"] [data-account-qr] i' }),

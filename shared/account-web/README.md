@@ -24,12 +24,19 @@ its own. Both files and `account-client.js` are served next to each other
   password. It stays until the page is left: through further attempts, the
   "too many attempts" notice and "Use a different account". A code entered there
   is sent as `totp` with login and password (a right password with a current
-  code opens an account whose password lock holds); an empty field sends no
-  `totp`; a value that is not six digits is refused in the field ("Enter the
-  6-digit code.") and nothing is sent. The field is cleared after every submit,
-  as the password is, and the credentials kept for the second step never hold
-  the code. The alert of a refused attempt is chosen from what the page sent:
-  "Invalid username or password. Check both and try again." without a code,
+  code opens an account whose password lock holds). The value is trimmed, as the
+  second step trims its code: empty after trimming sends no `totp`; not six
+  digits after trimming is refused in the field ("Enter the 6-digit code."),
+  nothing is sent, the password and the code stay as typed and the focus goes to
+  the code. After every request sent both fields are empty, and the credentials
+  kept for the second step never hold the code. The hint is the field's
+  accessible description (`aria-describedby`; the error joins it while shown);
+  the page's other hints are not descriptions. When the policy answers while a
+  sign-in is in flight, the field appears disabled until that request settles,
+  so the request carries what the form held when it was sent and no code stays
+  in the document during a successful sign-in. The alert of a refused attempt
+  is chosen from what the page sent: "Invalid username or password. Check both
+  and try again." without a code,
   "Invalid username, password or authenticator code. Check them and try again."
   with one.
 - **Pauses.** A `429` at sign-in, in either step, reads "Sign-in is paused. Try
@@ -278,9 +285,13 @@ or deployment behaviour; per-service smokes against the real endpoints belong
 to the host integration.
 
 `tests/e2e/flow.mjs` is that smoke: one scenario (sign-up → approval → opt-in
-TOTP → recovery → invitation → admin flag → reset → disable) through a service's
+TOTP → recovery → invitation → admin flag → reset → lock → disable) through a service's
 real dashboard and server, run by `haystack/web/tests-browser/accounts-e2e.mjs`
 (`test:browser`, check `haystack-browser`), `manure/tests/test_browser_accounts.py`
 (target suite, check `manure-native`) and `chronicle/scripts/account-e2e.mjs`
-(check `chronicle-account-e2e`). `ACCOUNT_E2E_EVIDENCE_DIR=/absolute/dir` saves a
-screenshot of each step.
+(check `chronicle-account-e2e`). Its step g2 locks an account from another
+client address (a stranger's ten refused sign-ins, sent as the page sends them)
+and opens it at the person's own address with the password and a current code;
+it relies on each harness trusting `X-Forwarded-For` from its loopback peer and
+on a sign-in window of at least ten attempts a minute per client.
+`ACCOUNT_E2E_EVIDENCE_DIR=/absolute/dir` saves a screenshot of each step.
