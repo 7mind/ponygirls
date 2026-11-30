@@ -176,6 +176,17 @@ final class DummyArchive(config: Config,catalog: IndexProfileCatalog,clock: java
     annotationEpochs(jobId)=annotationEpochs.getOrElse(jobId,0L)+1; waiting(jobId)=(Some(now),Some(false))
     partials.filterInPlace((slot,_) => slot._1!=jobId)
   }
+  /** The owner's bulk retry (ContractStore.retryFailed; RetryFailedJobs): the same jobs, the same writes. */
+  def retryFailed(owner: String): Long = synchronized {
+    Check(enabled(owner),"unauthorized","owner disabled"); Check(eligibility(owner)._1,"forbidden","indexing is disabled for this account")
+    val profile=target(owner).profile; val applied=now
+    val failed=jobs.values.filter(j => j.claim.owner==owner && j.claim.profile==profile && j.state==JobState.Failed && !removed(j.claim.sessionId) && headRevision(j.claim)==j.claim.revision).toList
+    failed.foreach { j =>
+      j.state=JobState.Queued; j.attempts=0; j.until=None; j.consecutive=0; j.claim=j.claim.copy(fence=j.claim.fence+1); j.completed=0; j.total=None
+      annotationEpochs(j.claim.jobId)=annotationEpochs.getOrElse(j.claim.jobId,0L)+1; waiting(j.claim.jobId)=(Some(applied),Some(true))
+    }
+    failed.size.toLong
+  }
   private def authorized(claim: Claim,prefix: Boolean): Unit =
     Check(valid(claim) && (!prefix || headRevision(claim)==claim.revision),"stale-claim","indexing claim is no longer current")
   private def ledger(claim: Claim,key: CheckpointKey,continuations: Boolean): (Long,Vector[(Int,Attempt)]) = {

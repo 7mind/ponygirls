@@ -179,6 +179,7 @@ final class MemoryStore(val config: Config) extends ContractStore {
   def indexing(owner: String,allowed: Boolean,epoch: Long): Unit = value.setIndexing(owner,allowed,epoch)
   def chooseIndexing(owner: String,on: Boolean): Unit = value.chooseIndexing(owner,on)
   def enable(user: String): Unit = value.setEnabled(user,true)
+  def retryFailed(owner: String): Long = value.retryFailed(owner)
   def purge(id: UUID): Unit = value.purge(id)
   def failing(fault: StoreFault): FaultNames = { value.failing(fault); FaultNames(classOf[MemoryFault].getName,None) }
   def retire(generation: UUID): Unit = value.retireGeneration(generation)
@@ -196,6 +197,7 @@ final class MemoryStore(val config: Config) extends ContractStore {
   def evidence(job: UUID): WorkerEvidence = value.workerEvidence(job)
 }
 object MemoryStore {
-  /** Where an in-memory store's clock starts: an instant of its own, so that no case reads it as this process's time. */
-  val start: Instant = Instant.parse("2026-01-01T00:00:00Z")
+  /** Where an in-memory store's clock starts: an instant of its own, so that no case reads it as this process's time, and
+    * one after every time the suites plant as a past one (since when a job waits), as PostgreSQL's clock is. */
+  val start: Instant = Instant.parse("2030-01-01T00:00:00Z")
 }

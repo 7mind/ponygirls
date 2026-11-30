@@ -48,4 +48,9 @@ trait QueueHooks {
   def chooseIndexing(owner: String,on: Boolean): Unit
   /** Enables a user that `disable` disabled. */
   def enable(user: String): Unit
+  /** The owner's bulk retry of its failed jobs, its plan confirmed (RetryFailedJobs): the Failed jobs of the owner's
+    * target profile for the head revisions of its live sources are queued again under a new fence and a new annotation
+    * budget, their attempts and counts cleared, all waiting from one time, the apply's, as bulk work; their last failure
+    * stays. Returns how many. */
+  def retryFailed(owner: String): Long
 }
