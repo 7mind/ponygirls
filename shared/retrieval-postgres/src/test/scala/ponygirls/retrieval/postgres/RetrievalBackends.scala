@@ -4,6 +4,7 @@ import cats.effect.IO
 import cats.effect.unsafe.implicits.global
 import ponygirls.auth.{IndexingChoice,IndexingPolicy,IndexingPreference,IndexingPreferenceSql,IndexingService}
 import ponygirls.retrieval.*
+import ponygirls.storage.{StorageFailure,StorageFailureClass}
 import java.sql.{Connection,DriverManager}
 import java.time.{Duration,Instant}
 import java.util.UUID
@@ -88,6 +89,7 @@ private[postgres] object PostgresBackend extends Backend {
 private[postgres] final class IndexUnderTest(val store: RetrievalStore) {
   def namespace: String = store.namespace
   def unit[A](work: RetrievalUnit => A): A = store.unit(work).unsafeRunSync()
+  def read[A](work: RetrievalReads => A): A = store.read(work).unsafeRunSync()
   def put(source: SourceProjection): Unit = unit(_.put(source))
   def remove(id: String): Unit = unit(_.remove(id))
   def purge(id: String): Unit = unit(_.purge(id))
@@ -102,8 +104,68 @@ private[postgres] final class IndexUnderTest(val store: RetrievalStore) {
       next=claim()
     }
   }
-  def search(query: RetrievalQuery): RetrievalPage = unit(_.search(query,Option.when(query.mode!=RetrievalMode.Lexical)(ControlledFixtures.vector)))
-  def visible(query: RetrievalQuery,id: String): Boolean = unit(_.visible(query,id))
+  /** As a service's queries read: in a unit of work that only reads. */
+  def search(query: RetrievalQuery): RetrievalPage = read(_.search(query,Option.when(query.mode!=RetrievalMode.Lexical)(ControlledFixtures.vector)))
+  def visible(query: RetrievalQuery,id: String): Boolean = read(_.visible(query,id))
+}
+/** A call of the index that a unit of work makes. */
+private[postgres] enum IndexCall { case Put, BackfillPublishedOwners, Remove, Purge, Claim, Renew, Accepted, Accept, Publish, Fail, RequireCurrent, Search, Visible }
+/** Where a failure of the store falls. */
+private[postgres] enum FailurePoint {
+  /** The store runs `work` to its end and then refuses the unit: nothing of it exists. */
+  case Refused
+  /** The store commits the unit and then fails: all of it exists, and the caller is not told. */
+  case AfterCommit
+}
+/** A store that fails by itself, once, where a case says: the next unit of work that makes `call` fails with a
+  * [[StorageFailure]] of the class, refused or after its commit. Only an unknown outcome can follow a commit: the
+  * other classes say that nothing of the unit exists. Every other unit is the inner store's. */
+private[postgres] final class FailingStore(inner: RetrievalStore) extends RetrievalStore {
+  private val armed=new AtomicReference(Option.empty[(IndexCall,StorageFailureClass,FailurePoint)])
+  def failNext(call: IndexCall,failureClass: StorageFailureClass,point: FailurePoint): Unit = {
+    require(point==FailurePoint.Refused || failureClass==StorageFailureClass.OutcomeUnknown,"only an unknown outcome can follow a commit")
+    armed.set(Some((call,failureClass,point)))
+  }
+  def namespace: String = inner.namespace
+  def controlsIndexing: Boolean = inner.controlsIndexing
+  def failureCode(error: Throwable): Option[String] = inner.failureCode(error)
+  private class Reads(view: RetrievalReads,made: IndexCall => Unit) extends RetrievalReads {
+    def accepted(claim: WorkClaim,firstOrdinal: Int,count: Int): Option[List[List[Double]]] = { made(IndexCall.Accepted); view.accepted(claim,firstOrdinal,count) }
+    def requireCurrent(claim: WorkClaim): Unit = { made(IndexCall.RequireCurrent); view.requireCurrent(claim) }
+    def search(query: RetrievalQuery,vector: Option[List[Double]]): RetrievalPage = { made(IndexCall.Search); view.search(query,vector) }
+    def visible(query: RetrievalQuery,id: String): Boolean = { made(IndexCall.Visible); view.visible(query,id) }
+    def visible(query: RetrievalQuery,hit: RetrievalHit): Boolean = { made(IndexCall.Visible); view.visible(query,hit) }
+  }
+  private final class Whole(view: RetrievalUnit,made: IndexCall => Unit) extends Reads(view,made) with RetrievalUnit {
+    def put(source: SourceProjection): Unit = { made(IndexCall.Put); view.put(source) }
+    def backfillPublishedOwners(id: String)(ownersForVersion: String => Set[String]): Unit = { made(IndexCall.BackfillPublishedOwners); view.backfillPublishedOwners(id)(ownersForVersion) }
+    def remove(id: String): Unit = { made(IndexCall.Remove); view.remove(id) }
+    def purge(id: String): Unit = { made(IndexCall.Purge); view.purge(id) }
+    def claim(leaseSeconds: Int,now: Instant): Option[WorkClaim] = { made(IndexCall.Claim); view.claim(leaseSeconds,now) }
+    def renew(claim: WorkClaim,leaseSeconds: Int): Unit = { made(IndexCall.Renew); view.renew(claim,leaseSeconds) }
+    def accept(claim: WorkClaim,firstOrdinal: Int,vectors: List[List[Double]]): Unit = { made(IndexCall.Accept); view.accept(claim,firstOrdinal,vectors) }
+    def publish(claim: WorkClaim): String = { made(IndexCall.Publish); view.publish(claim) }
+    def fail(claim: WorkClaim,now: Instant): Option[Instant] = { made(IndexCall.Fail); view.fail(claim,now) }
+  }
+  /** `run` gets what tells the store of a call; the armed failure is taken by the first unit that makes its call. */
+  private def failing[A](run: ((IndexCall => Unit),(A => A)) => IO[A]): IO[A] = IO.defer {
+    val taken=new AtomicReference(Option.empty[(StorageFailureClass,FailurePoint)])
+    def made(call: IndexCall): Unit = {
+      val plan=armed.get
+      plan.filter(_._1==call).foreach { (_,failureClass,point) => if(armed.compareAndSet(plan,None)) taken.set(Some((failureClass,point))) }
+    }
+    // Inside the unit, once `work` has returned: a refused unit throws there, so the inner store keeps nothing of it.
+    def refused(result: A): A = taken.get match {
+      case Some((failureClass,FailurePoint.Refused)) => throw StorageFailure(failureClass,None)
+      case _ => result
+    }
+    run(made,refused).flatMap(result => taken.get match {
+      case Some((failureClass,FailurePoint.AfterCommit)) => IO.raiseError(StorageFailure(failureClass,None))
+      case _ => IO.pure(result)
+    })
+  }
+  def unit[A](work: RetrievalUnit => A): IO[A] = failing[A]((made,refused) => inner.unit(view => refused(work(new Whole(view,made)))))
+  def read[A](work: RetrievalReads => A): IO[A] = failing[A]((made,refused) => inner.read(view => refused(work(new Reads(view,made)))))
 }
 /** One namespace of a backend for one case. `index`: as a service without account control opens it. */
 private[postgres] final class IndexFixture(val backend: Backend,val profile: Option[RetrievalProfile],val candidatesPerLeg: Int) {

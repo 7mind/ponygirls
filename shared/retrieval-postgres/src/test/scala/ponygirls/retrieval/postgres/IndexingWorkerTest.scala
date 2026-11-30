@@ -2,6 +2,7 @@ package ponygirls.retrieval.postgres
 
 import ponygirls.retrieval.*
 import ponygirls.runtime.{JdbcFailure,RuntimeFailure}
+import ponygirls.storage.{StorageFailure,StorageFailureClass}
 import cats.effect.{Deferred,IO}
 import cats.effect.unsafe.implicits.global
 import cats.syntax.all.*
@@ -123,6 +124,72 @@ abstract class IndexingWorkerTest extends BackendSuite {
     } yield ()).unsafeRunSync()
     val page=f.index.search(query(RetrievalMode.Semantic))
     assertEquals((page.hits.map(_.id),page.pending),(List("one"),1L))
+  }
+  /** An embedder that answers every chunk with the fixtures' vector and counts its calls. */
+  private def counting(calls: AtomicInteger): EmbeddingClient = new EmbeddingClient {
+    def documents(text: List[String]): IO[List[List[Double]]] = IO { calls.incrementAndGet(); text.map(_ => vector) }
+    def query(text: String): IO[List[Double]] = IO.raiseError(new AssertionError("worker must not embed queries"))
+  }
+  private val twoChunks=List(InputChunk("a","alpha first",provenance),InputChunk("b","alpha second",provenance))
+  StorageFailureClass.values.foreach { failureClass =>
+    test(s"Blackbox-GoodCommunication: a step the store refuses as ${failureClass.code} ends the attempt under that code: nothing of the step exists, the job is returned with its back-off and the next attempt makes the step again") {
+      val f=fixture(); val calls=new AtomicInteger(); val clock=new ManualClock(start); val events=new ConcurrentLinkedQueue[IndexingEvent]()
+      f.index.put(source("one","alpha",Set("reader")).copy(chunks=twoChunks))
+      val store=new FailingStore(f.index.store)
+      val worker=new IndexingWorker(store,counting(calls),1,30,100.millis,clock.now,recorded(events))
+      store.failNext(IndexCall.Accept,failureClass,FailurePoint.Refused)
+      assertEquals(worker.once.attempt.unsafeRunSync(),Left(StorageFailure(failureClass,None)))
+      assertEquals(calls.get(),1)
+      assertEquals(events.asScala.toList,List(IndexingEvent.AttemptFailed(f.namespace,"one",1,Some(start.plusSeconds(2)),failureClass.code)))
+      assertEquals(worker.once.unsafeRunSync(),false) // not due before its back-off
+      clock.advance(RetrievalUnit.RetryBase)
+      assertEquals(worker.once.unsafeRunSync(),true)
+      assertEquals(calls.get(),3) // the refused batch was sent again: the store kept nothing of the refused unit
+      assertEquals(f.index.search(query(RetrievalMode.Semantic)).total,1L)
+      assertEquals(events.size,1)
+    }
+  }
+  test("Blackbox-GoodCommunication: a claim the store refuses because another writer committed first gives the worker no job and costs the job nothing: its next claim is its first") {
+    val f=fixture(); val calls=new AtomicInteger(); val events=new ConcurrentLinkedQueue[IndexingEvent]()
+    f.index.put(source("one","alpha",Set("reader")))
+    val store=new FailingStore(f.index.store)
+    val worker=new IndexingWorker(store,counting(calls),1,30,100.millis,IO.realTimeInstant,recorded(events))
+    store.failNext(IndexCall.Claim,StorageFailureClass.ConflictWithWriter,FailurePoint.Refused)
+    assertEquals(worker.once.attempt.unsafeRunSync(),Left(StorageFailure(StorageFailureClass.ConflictWithWriter,None)))
+    assertEquals((calls.get(),events.asScala.toList),(0,List(IndexingEvent.ClaimFailed(f.namespace,"conflict-with-writer"))))
+    assertEquals(f.index.claim().map(claim => (claim.sourceId,claim.attempt)),Some(("one",1)))
+  }
+  test("Blackbox-GoodCommunication: a unit that committed although the store could not tell is not made twice: accepted vectors are not sent again, a publication stands, a claim runs out with its lease") {
+    val f=fixture(); val calls=new AtomicInteger(); val clock=new ManualClock(start); val events=new ConcurrentLinkedQueue[IndexingEvent]()
+    val store=new FailingStore(f.index.store)
+    val worker=new IndexingWorker(store,counting(calls),1,30,100.millis,clock.now,recorded(events))
+    val unknown=StorageFailure(StorageFailureClass.OutcomeUnknown,None)
+    def published: Set[String] = f.index.search(query(RetrievalMode.Semantic)).hits.map(_.id).toSet
+    // The acceptance of the first batch commits and its unit fails: the attempt ends, and the next one does not send that batch again.
+    f.index.put(source("one","alpha",Set("reader")).copy(chunks=twoChunks))
+    store.failNext(IndexCall.Accept,StorageFailureClass.OutcomeUnknown,FailurePoint.AfterCommit)
+    assertEquals(worker.once.attempt.unsafeRunSync(),Left(unknown))
+    assertEquals(calls.get(),1)
+    clock.advance(RetrievalUnit.RetryBase)
+    assertEquals(worker.once.unsafeRunSync(),true)
+    assertEquals((calls.get(),published),(2,Set("one")))
+    // The publication commits and its unit fails: the job is complete, so `fail` returns no time and nothing is due.
+    f.index.put(source("two","alpha",Set("reader")))
+    store.failNext(IndexCall.Publish,StorageFailureClass.OutcomeUnknown,FailurePoint.AfterCommit)
+    assertEquals(worker.once.attempt.unsafeRunSync(),Left(unknown))
+    assertEquals((calls.get(),published),(3,Set("one","two")))
+    assertEquals(worker.once.unsafeRunSync(),false)
+    // The claim commits and its unit fails: no worker holds it, and the job is claimed again once its lease has ended.
+    f.index.put(source("three","alpha",Set("reader")))
+    store.failNext(IndexCall.Claim,StorageFailureClass.OutcomeUnknown,FailurePoint.AfterCommit)
+    assertEquals(worker.once.attempt.unsafeRunSync(),Left(unknown))
+    assertEquals(worker.once.unsafeRunSync(),false)
+    f.endLeases()
+    assertEquals(f.index.claim().map(claim => (claim.sourceId,claim.attempt)),Some(("three",2)))
+    assertEquals(events.asScala.toList,List(
+      IndexingEvent.AttemptFailed(f.namespace,"one",1,Some(start.plusSeconds(2)),"outcome-unknown"),
+      IndexingEvent.AttemptFailed(f.namespace,"two",1,None,"outcome-unknown"),
+      IndexingEvent.ClaimFailed(f.namespace,"outcome-unknown")))
   }
 }
 class MemoryIndexingWorkerTest extends IndexingWorkerTest with OnMemory
