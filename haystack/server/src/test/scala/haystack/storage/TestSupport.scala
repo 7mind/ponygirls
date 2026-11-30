@@ -9,7 +9,7 @@ import java.lang.reflect.{InvocationTargetException, Method, Proxy}
 import java.nio.file.Path
 import java.time.Instant
 import java.util.concurrent.atomic.{AtomicBoolean, AtomicInteger, AtomicLong}
-import ponygirls.auth.{AccountCredential, AccountIssued, AccountLogin, AccountStorage, AccountStore, AccountUser, IndexingPolicy}
+import ponygirls.auth.{AccountCredential, AccountIssued, AccountLogin, AccountReads, AccountStorage, AccountStore, AccountUser, IndexingPolicy}
 import ponygirls.retrieval.{CandidatePolicy, MemoryRetrieval, RetrievalProfile, RetrievalReads, RetrievalStore, RetrievalUnit}
 import ponygirls.retrieval.postgres.{PostgresRetrieval, RetrievalTransactions}
 import ponygirls.runtime.{CredentialFile, JdbcConfig, JdbcDatabase, JdbcLimits}
@@ -121,12 +121,16 @@ object MemoryStorageAdapter extends StorageAdapter {
   private final class Store(wrap: HaystackStorage => HaystackStorage) extends StoreUnderTest {
     private val state = new MemoryState
     private val sessionsLost = new AtomicBoolean(false)
-    /** The account store once its browser sessions are lost: an operation of the store that reads one fails. What the
-      * imperative core reads of them is not cut: no case of a lost store reaches it. */
-    private final class Sessionless(inner: AccountStore) extends AccountStore {
-      export inner.{directory, installDeclared, activeImperativeUsers, bearer, tokens, imperative, indexing}
-      private def lost: Nothing = throw new IllegalStateException("memory store: the browser sessions are lost")
+    /** The account store once its browser sessions are lost: an operation of the store that reads one fails, in a
+      * unit of work that only reads as in a transaction. What the imperative core reads of them is not cut: no case of
+      * a lost store reaches it. */
+    private class SessionlessReads(inner: AccountReads) extends AccountReads {
+      export inner.{directory, activeImperativeUsers, bearer, tokens, administrator}
+      protected def lost: Nothing = throw new IllegalStateException("memory store: the browser sessions are lost")
       def browser(users: Vector[AccountUser], secret: String): Option[AccountCredential] = lost
+    }
+    private final class Sessionless(inner: AccountStore) extends SessionlessReads(inner) with AccountStore {
+      export inner.{installDeclared, imperative, indexing}
       def loginReplacing(users: Vector[AccountUser], login: String, password: String, previous: Option[String]): AccountLogin = lost
       def logout(users: Vector[AccountUser], secret: String): Unit = lost
       def issue(users: Vector[AccountUser], session: AccountCredential, name: String): AccountIssued = lost
@@ -138,6 +142,7 @@ object MemoryStorageAdapter extends StorageAdapter {
         export storage.{migrate, items, index, background, initializeProjection}
         val accounts: AccountStorage = new AccountStorage {
           def transaction[A](work: AccountStore => A): IO[A] = storage.accounts.transaction(store => work(if (sessionsLost.get) new Sessionless(store) else store))
+          def read[A](work: AccountReads => A): IO[A] = storage.accounts.read(store => work(if (sessionsLost.get) new SessionlessReads(store) else store))
           def afterCommit(failure: Throwable): Boolean = storage.accounts.afterCommit(failure)
         }
       })
@@ -148,8 +153,9 @@ object MemoryStorageAdapter extends StorageAdapter {
     def loseSessions: IO[Unit] = IO(sessionsLost.set(true))
   }
   def store: Resource[IO, StoreUnderTest] = Resource.eval(IO(new Store(identity)))
-  /** Counted at the ports: every call of a member of a storage, and the account transactions begun, committed (their
-    * work returned) and rolled back (it threw), as `AccountStorage` states them. */
+  /** Counted at the ports: every call of a member of a storage, and the units of work of the accounts, those that only
+    * read among them, begun, committed (their work returned) and rolled back (it threw), as `AccountStorage` states
+    * them: what a transaction of the database is to the PostgreSQL count. */
   def counted: Resource[IO, (StoreUnderTest, IO[Vector[Int]])] = Resource.eval(IO {
     val calls = new AtomicInteger; val begun = new AtomicInteger; val committed = new AtomicInteger; val rolledBack = new AtomicInteger
     val called = IO { calls.incrementAndGet(); () }
@@ -171,10 +177,12 @@ object MemoryStorageAdapter extends StorageAdapter {
         def commit(operation: AcceptedOperation, principal: Principal, now: Instant): IO[CommitSuccess] = called *> inner.items.commit(operation, principal, now)
       }
       val accounts: AccountStorage = new AccountStorage {
-        def transaction[A](work: AccountStore => A): IO[A] = called *> IO(begun.incrementAndGet()) *> inner.accounts.transaction(work).guaranteeCase {
+        private def counting[A](unit: IO[A]): IO[A] = called *> IO(begun.incrementAndGet()) *> unit.guaranteeCase {
           case Outcome.Succeeded(_) => IO { committed.incrementAndGet(); () }
           case _ => IO { rolledBack.incrementAndGet(); () }
         }
+        def transaction[A](work: AccountStore => A): IO[A] = counting(inner.accounts.transaction(work))
+        def read[A](work: AccountReads => A): IO[A] = counting(inner.accounts.read(work))
         def afterCommit(failure: Throwable): Boolean = inner.accounts.afterCommit(failure)
       }
       val index: RetrievalStore = countedIndex(inner.index)

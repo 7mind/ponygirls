@@ -177,9 +177,10 @@ abstract class ServiceCallersContract extends munit.FunSuite {
   }
   /** A failure to release the connection after a commit. */
   private case object ReleaseFailed extends RuntimeException("synthetic failure after the commit")
-  /** The store the service uses, with probes: an effect run once before the next transaction starts (`gate`); a failure
-    * before the commit of the next transaction that changes sessions or tokens (`failMutation`); an effect run once after
-    * the next commit (`afterCommitted`); a failure after the next commit (`failRelease`); the count of session lookups. */
+  /** The store the service uses, with probes: an effect run once before the next unit of work starts, one that only
+    * reads included (`gate`); a failure before the commit of the next transaction that changes sessions or tokens
+    * (`failMutation`); an effect run once after the next commit (`afterCommitted`); a failure after the next commit
+    * (`failRelease`); the count of session lookups. */
   private final class Probe(underlying: AccountStorage) extends AccountStorage {
     val gate = new AtomicReference[Option[IO[Unit]]](None)
     val failMutation = new AtomicBoolean(false)
@@ -199,17 +200,21 @@ abstract class ServiceCallersContract extends munit.FunSuite {
         if (!mutated.get) IO.unit
         else afterCommitted.getAndSet(None).getOrElse(IO.unit) *> IO(if (failRelease.getAndSet(false)) throw ReleaseFailed)))
     }
-    private final class Recording(store: AccountStore) extends AccountStore {
-      var mutated = false
+    def read[A](work: AccountReads => A): IO[A] = IO.defer(gate.getAndSet(None).getOrElse(IO.unit)) *> underlying.read(store => work(new Counting(store)))
+    private class Counting(store: AccountReads) extends AccountReads {
       def directory(settings: Option[ImperativeSettings], declared: DeclaredDirectory): Vector[AccountUser] = store.directory(settings, declared)
-      def installDeclared(declared: DeclaredDirectory, users: Vector[AccountUser]): Unit = store.installDeclared(declared, users)
       def activeImperativeUsers(): Int = store.activeImperativeUsers()
       def browser(users: Vector[AccountUser], secret: String): Option[AccountCredential] = { sessionLookups.incrementAndGet(); store.browser(users, secret) }
       def bearer(users: Vector[AccountUser], secret: String): Option[AccountCredential] = store.bearer(users, secret)
+      def tokens(owner: String): Vector[AccountToken] = store.tokens(owner)
+      def administrator(settings: Option[ImperativeSettings], declared: DeclaredDirectory, userId: String): Boolean = store.administrator(settings, declared, userId)
+    }
+    private final class Recording(store: AccountStore) extends Counting(store) with AccountStore {
+      var mutated = false
+      def installDeclared(declared: DeclaredDirectory, users: Vector[AccountUser]): Unit = store.installDeclared(declared, users)
       def loginReplacing(users: Vector[AccountUser], login: String, password: String, previous: Option[String]): AccountLogin =
         store.loginReplacing(users, login, password, previous)
       def logout(users: Vector[AccountUser], secret: String): Unit = { mutated = true; store.logout(users, secret) }
-      def tokens(owner: String): Vector[AccountToken] = store.tokens(owner)
       def issue(users: Vector[AccountUser], session: AccountCredential, name: String): AccountIssued = store.issue(users, session, name)
       def revoke(users: Vector[AccountUser], session: AccountCredential, id: String): Unit = { mutated = true; store.revoke(users, session, id) }
       def imperative(settings: Option[ImperativeSettings], declared: DeclaredDirectory, directory: () => Vector[AccountUser],
