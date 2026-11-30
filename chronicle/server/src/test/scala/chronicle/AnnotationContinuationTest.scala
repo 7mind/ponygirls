@@ -14,13 +14,14 @@ import ProblemPassages.{Carry,Decision,Part,Point,Window}
 
 /** Resumable annotation continuations (R-g part 2, ANNOT2; REL-B section r5 §3.6) on both stores, with
   * `indexing.annotationContinuations` on: what a failed, interrupted or killed attempt leaves of a window and what the next
-  * claim makes of it (G2-T2, T4, T8(b,c,d), T15 and SWITCH S7), and a window loaded after a newer revision of its source
-  * arrived (G2-T14's load miss). A storage failure is a store-neutral StorageFailure that the case's device raises (its
-  * annotator, its embedder, a ForwardingArchive), so the worker meets what a port of any store may raise; a "kill" is a
-  * cancelled worker fiber, asserted to leave everything the store keeps of the job as it was when the call was in flight.
-  * A case reads the job, its ledger, its partial answers and its chain markers through ContractStore. Time is the store's
-  * (ContractStore.now, advance): a case passes a lease or reaches a hold's end by moving the store's time forward, which
-  * moves every job of the store, so it has one unfinished job whenever it does. */
+  * claim makes of it (G2-T2, T4, T8(b,c,d), T15 and SWITCH S7), and what becomes of a window when a newer revision of its
+  * source arrives (G2-T14's accept, reject and load-miss cases, SWITCH (ii)). A storage failure is a store-neutral
+  * StorageFailure that the case's device raises (its annotator, its embedder, a ForwardingArchive), so the worker meets
+  * what a port of any store may raise; a "kill" is a cancelled worker fiber, asserted to leave everything the store keeps
+  * of the job as it was when the call was in flight. A case reads the job, its ledger, its partial answers and its chain
+  * markers through ContractStore. Time is the store's (ContractStore.now, advance): a case passes a lease or reaches a
+  * hold's end by moving the store's time forward, which moves every job of the store, so it has one unfinished job
+  * whenever it does. */
 abstract class AnnotationContinuationContract(adapter: StoreAdapter) extends munit.FunSuite {
   override val munitTimeout=5.minutes
   /** The claim order of the suite's claims and worker iterations, through ClaimOrderFixtures (ClaimOrderAnnotationContinuationTest:
@@ -283,6 +284,22 @@ abstract class AnnotationContinuationContract(adapter: StoreAdapter) extends mun
     assertEquals((dAgain.seen.map(_.position),ledger(f,d.jobId)),(List(10),List("continued","none","accepted(1)")))
   }}
 
+  /** A window kept at (10,0) whose rest is answered by `rest` after the session's next revision arrived during the call. */
+  private def staleRest(archive: SessionArchive,config: Config,rest: (Window,Option[Carry]) => Decision): IngestReceipt = {
+    val request=source(texts(64)); val receipt=archive.ingest("a",request)
+    once(archive,config,new Provider((n,window,previous) =>
+      if(n==0) IO.pure(upTo(10,false)) else IO.blocking(archive.ingest("a",append(request,texts(65),1))).as(rest(window,previous))))
+    receipt
+  }
+  test("G2-T14 (accept): a complete rest answered after a newer revision arrived is not accepted; the job ends superseded") { withStore { (config,f,archive) =>
+    val receipt=staleRest(archive,config,whole)
+    assertEquals((job(f,receipt.jobId).error,ledger(f,receipt.jobId),f.partials(receipt.jobId)),(Some(Jobs.supersededRevision),List("continued","none"),Nil))
+    assertEquals(f.acceptedParts(receipt.jobId,IndexingStage.Annotation),0)
+  }}
+  test("G2-T14 (reject): a rejected rest answered after a newer revision arrived records no rejection; the job ends superseded") { withStore { (config,f,archive) =>
+    val receipt=staleRest(archive,config,(_,_) => Decision(Vector(problem(Point(0,0),Point(0,1),true))))
+    assertEquals((job(f,receipt.jobId).error,ledger(f,receipt.jobId),f.partials(receipt.jobId)),(Some(Jobs.supersededRevision),List("continued","none"),Nil))
+  }}
   test("G2-T14 (load miss): a newer revision arriving before an older leased job loads a window without a partial leaves today's authority: the window is annotated and the job publishes") { withStore { (config,f,archive) =>
     val request=source(texts(128)); val receipt=archive.ingest("a",request)
     val appending=new ForwardingArchive(archive) {
@@ -314,6 +331,27 @@ abstract class AnnotationContinuationContract(adapter: StoreAdapter) extends mun
     }
     assert(iteration(worker(archive,config,new Provider((_,window,previous) => IO.pure(whole(window,previous))),embedding=failing)).unsafeRunSync())
     assertEquals((job(f,receipt.jobId).copy(attempts=0),ledger(f,receipt.jobId)),(Job("Queued",Some(Jobs.transientCode),0,1),List("continued","none","accepted(1)")))
+  }}
+
+  test("SWITCH (ii): a job that ends superseded loses its partials and chain markers: on, held when a newer revision arrives; off, kept while its claim is leased, deleted when its transient failure ends it superseded") { withStore { (config,f,archive) =>
+    def keptAt10(request: IngestRequest): IngestReceipt = {
+      val receipt=archive.ingest("a",request)
+      once(archive,config,new Provider((n,_,_) => if(n==0) IO.pure(upTo(10,false)) else interrupted))
+      assertEquals((f.partials(receipt.jobId).map(_.covered),f.chainMarkers(receipt.jobId).map(_.nonEmpty)),(List(10),List(true)))
+      receipt
+    }
+    val heldRequest=source(texts(64)); val held=keptAt10(heldRequest)
+    archive.ingest("a",append(heldRequest,texts(65),1))
+    assertEquals((job(f,held.jobId).error,f.partials(held.jobId),f.chainMarkers(held.jobId),ledger(f,held.jobId)),(Some(Jobs.supersededRevision),Nil,Nil,List("continued","none")))
+    once(archive,config,new Provider((_,window,previous) => IO.pure(whole(window,previous))))
+    val leasedRequest=source(texts(64)); val leased=keptAt10(leasedRequest); due(f,leased.jobId)
+    @volatile var whileLeased=(0,0)
+    val appending=new Provider((_,_,_) => IO.blocking {
+      archive.ingest("a",append(leasedRequest,texts(65),1))
+      whileLeased=(f.partials(leased.jobId).size,f.chainMarkers(leased.jobId).size)
+    } *> interrupted)
+    once(archive,ModelFixtures.continuations(config,false),appending)
+    assertEquals((whileLeased,job(f,leased.jobId).error,f.partials(leased.jobId),f.chainMarkers(leased.jobId)),((1,1),Some(Jobs.supersededRevision),Nil,Nil))
   }}
 
   /** A failure of a window's paid-answer write: the throwable the write raises and what the job meets (held: SMALL's
@@ -383,7 +421,6 @@ final class AnnotationContinuationDummyTest extends AnnotationContinuationContra
   *  - G2-T1 and the "on PostgreSQL" cases of G2-T2(c) and G2-T4: what a job stored and published, compared row by row by SQL;
   *  - G2-T3, T9, T12, T18 + T16, SWITCH off (changed input; warnings): stored rows rewritten by SQL into what no port writes;
   *  - G2-T5, T11, T14, SWITCH (iii): accepted work reused across runs and revisions, incremental publication, jobs set by SQL;
-  *  - G2-T14 (accept), (reject), SWITCH (ii): a superseded job loses its partials and markers, which the in-memory archive keeps;
   *  - G2-T7, SWITCH (i), down-031: scripts run through `psql` (annotation-counts.sql, down-031) and the schema they leave;
   *  - G2-T8(a): an acceptance that fails inside its transaction, by a trigger;
   *  - G2-T13: a second Database with another model configuration, the owners' targets moved by SQL;
@@ -828,23 +865,6 @@ class AnnotationContinuationTest extends AnnotationContinuationContract(Postgres
     assertEquals((job(f,j5.jobId),ledger(f,j5.jobId),f.partials(j5.jobId),f.chainMarkers(j5.jobId)),(Job("Failed",Some("stale-claim"),5,0),List("none"),Nil,Nil))
   }}
 
-  /** A window kept at (10,0) whose rest is answered by `rest` after the session's next revision arrived during the call. */
-  private def staleRest(archive: PostgresArchive,config: Config,rest: (Window,Option[Carry]) => Decision): IngestReceipt = {
-    val request=source(texts(64)); val receipt=archive.ingest("a",request)
-    once(archive,config,new Provider((n,window,previous) =>
-      if(n==0) IO.pure(upTo(10,false)) else IO.blocking(archive.ingest("a",append(request,texts(65),1))).as(rest(window,previous))))
-    receipt
-  }
-  test("G2-T14 (accept): a complete rest answered after a newer revision arrived is not accepted; the job ends superseded") { database { (config,f,db,archive) =>
-    val receipt=staleRest(archive,config,whole)
-    assertEquals((job(f,receipt.jobId).error,ledger(f,receipt.jobId),f.partials(receipt.jobId)),(Some(Jobs.supersededRevision),List("continued","none"),Nil))
-    assertEquals(db.transaction(c => Sql.one(c,"SELECT count(*) FROM ch_index_checkpoints WHERE job_id=? AND stage='Annotation'",receipt.jobId)(_.getInt(1))),Some(0))
-  }}
-  test("G2-T14 (reject): a rejected rest answered after a newer revision arrived records no rejection; the job ends superseded") { database { (config,f,db,archive) =>
-    val receipt=staleRest(archive,config,(_,_) => Decision(Vector(problem(Point(0,0),Point(0,1),true))))
-    assertEquals((job(f,receipt.jobId).error,ledger(f,receipt.jobId),f.partials(receipt.jobId)),(Some(Jobs.supersededRevision),List("continued","none"),Nil))
-  }}
-
   test("G2-T18 + G2-T16: only the active chain resumes: a discarded chain's restored row is discarded, a fallback chain resumes, a restored row after a clear is discarded") { database { (config,f,db,archive) =>
     def row(id: UUID): String = db.transaction(c => Sql.one(c,"SELECT row_to_json(p)::text FROM ch_annotation_partials p WHERE job_id=?",id)(_.getString(1)).get)
     def restore(id: UUID,value: String): Unit = db.transaction { c =>
@@ -1008,26 +1028,6 @@ class AnnotationContinuationTest extends AnnotationContinuationContract(Postgres
     assertEquals(log.lines.filter(line => line.startsWith("annotation partial") || line.startsWith("annotation answer")),Nil)
     assertEquals(matching(log,s"annotation attempt failed jobId=${receipt.jobId} fence=\\d+ windowOrdinal=0 totalWindows=1 attempt=3 rejected=2 .* reason=annotation-partition-incomplete .*"),1)
     assertEquals((ledger(f,receipt.jobId),f.partials(receipt.jobId),f.chainMarkers(receipt.jobId),job(f,receipt.jobId).state),(List("continued","none","annotation-partition-incomplete","none"),Nil,Nil,"Complete"))
-  }}
-  test("SWITCH (ii): a job that ends superseded loses its partials and chain markers: on, held when a newer revision arrives; off, kept while its claim is leased, deleted when its transient failure ends it superseded") { database { (config,f,db,archive) =>
-    def keptAt10(request: IngestRequest): IngestReceipt = {
-      val receipt=archive.ingest("a",request)
-      once(archive,config,new Provider((n,_,_) => if(n==0) IO.pure(upTo(10,false)) else interrupted))
-      assertEquals((f.partials(receipt.jobId).map(_.covered),f.chainMarkers(receipt.jobId).map(_.nonEmpty)),(List(10),List(true)))
-      receipt
-    }
-    val heldRequest=source(texts(64)); val held=keptAt10(heldRequest)
-    archive.ingest("a",append(heldRequest,texts(65),1))
-    assertEquals((job(f,held.jobId).error,f.partials(held.jobId),f.chainMarkers(held.jobId),ledger(f,held.jobId)),(Some(Jobs.supersededRevision),Nil,Nil,List("continued","none")))
-    once(archive,config,new Provider((_,window,previous) => IO.pure(whole(window,previous))))
-    val leasedRequest=source(texts(64)); val leased=keptAt10(leasedRequest); due(db,leased.jobId)
-    @volatile var whileLeased=(0,0)
-    val appending=new Provider((_,_,_) => IO.blocking {
-      archive.ingest("a",append(leasedRequest,texts(65),1))
-      whileLeased=(f.partials(leased.jobId).size,f.chainMarkers(leased.jobId).size)
-    } *> interrupted)
-    once(archive,ModelFixtures.continuations(config,false),appending)
-    assertEquals((whileLeased,job(f,leased.jobId).error,f.partials(leased.jobId),f.chainMarkers(leased.jobId)),((1,1),Some(Jobs.supersededRevision),Nil,Nil))
   }}
   test("SWITCH (ii) at start: an older-revision job the previous process left Running (kept at (10,0), a newer revision arrived while its rest was asked, the process ended there) is ended superseded by the start, on or off, with its partial and chain marker; a head job keeps both") { database { (config,f,db,archive) =>
     /** Queued jobs wait (their next attempt an hour away): only the job ingested next is claimed. */
