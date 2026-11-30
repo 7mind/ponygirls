@@ -1,4 +1,5 @@
-# Full JVM suites as exact-input checks (Tier F): each runs its suite runner on an owned PostgreSQL cluster in the sandbox.
+# Full JVM suites as exact-input checks (Tier F): each runs its suite runner on an owned PostgreSQL cluster in the sandbox
+# (clickhouse-runtime-jvm: on an owned ClickHouse server).
 { pkgs, squishLib }:
 let
   sources = pkgs.callPackage ../pkg/chronicle/source.nix { };
@@ -65,5 +66,14 @@ in {
     runner = "bash ${./shared-jvm.sh}";
     reports = map (module: "shared/${module}/target/test-reports")
       [ "lossless-json" "service-runtime" "service-auth" "model-http" "retrieval-core" "retrieval-postgres" ];
+  };
+  # The storage engine's suites against a ClickHouse server the runner owns: a process of nixpkgs' build on loopback
+  # ports, data in a private temporary directory, killed with SIGKILL and started again by the fault cases.
+  clickhouse-runtime-jvm = suite {
+    name = "clickhouse-runtime-jvm";
+    source = sources.clickhouseRuntimeJvmTests;
+    nativeBuildInputs = [ ];
+    runner = "env CLICKHOUSE_BIN=${pkgs.clickhouse}/bin/clickhouse bash shared/clickhouse-runtime/scripts/test-clickhouse.sh";
+    reports = [ "shared/clickhouse-runtime/target/test-reports" ];
   };
 }
