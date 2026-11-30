@@ -77,7 +77,7 @@ final class ClickHouseEngine private (client: ClickHouseClient, config: EngineCo
     * again: units run in the order in which their arrivals ended. */
   private[clickhouse] def write[A](work: WriteView => A, arrived: IO[Unit]): IO[A] = IO.uncancelable { poll =>
     IO {
-      val ticket = new Ticket[A](answer => writer.run(work, answer))
+      val ticket = new Ticket[A](answer => writer.run(work, answer), () => queue.closing)
       queue.enqueue(ticket)
       ticket
     }.flatMap { ticket =>
@@ -114,8 +114,9 @@ final class ClickHouseEngine private (client: ClickHouseClient, config: EngineCo
   }
 }
 object ClickHouseEngine {
-  /** An engine over its own HTTP client. Closing rejects new units, lets the units that arrived run, stops resolving a
-    * commit that is still in doubt (its caller is told `outcome-unknown`), then closes the client. */
+  /** An engine over its own HTTP client. Closing rejects new units, answers the units that still wait `runtime-closed`
+    * without running them, lets the unit that runs end (a commit still in doubt is no longer resolved: its caller is told
+    * `outcome-unknown`, and no unit follows it, design 5.2), then closes the client. */
   def resource(config: EngineConfig): Resource[IO, ClickHouseEngine] = for {
     _ <- Resource.eval(IO(config.validate()))
     wire <- Resource.make(IO.blocking(HttpWire(config.endpoint, config.connectTimeout, config.maxAnswerBytes)))(wire => IO.blocking(wire.close()))
@@ -126,33 +127,46 @@ object ClickHouseEngine {
   private[clickhouse] def over(wire: Wire, config: EngineConfig, pace: Pace): Resource[IO, ClickHouseEngine] = for {
     _ <- Resource.eval(IO(config.validate()))
     readers <- Admission.resource(config.readers)
-    stopping = new AtomicBoolean(false)
-    queue <- Resource.make(IO(new WriteQueue(config.writers.maxQueued)))(queue => IO(stopping.set(true)) *> IO.blocking(queue.close()))
+    queue <- Resource.make(IO(new WriteQueue(config.writers.maxQueued)))(queue => IO.blocking(queue.close()))
   } yield {
     val client = new ClickHouseClient(wire, config.endpoint.database, config.statements)
     val ids = () => java.util.UUID.randomUUID().toString
     val fault = new FaultLatch
     val staging = new Staging(client, ids)
-    val writer = new Writer(client, config.statements, config.units, pace, ids, staging, fault, () => stopping.get)
+    val writer = new Writer(client, config.statements, config.units, pace, ids, staging, fault, () => queue.closing)
     new ClickHouseEngine(client, config, queue, writer, new Reader(client, config.units, pace, staging, fault), staging, readers)
   }
 }
 
-/** A unit in the writers' queue: it runs unless it was withdrawn before its turn. */
-private[clickhouse] final class Ticket[A](unit: CompletableFuture[A] => Unit) extends Runnable {
+/** A unit in the writers' queue: it runs unless it was withdrawn or refused before its turn. */
+private[clickhouse] final class Ticket[A](unit: CompletableFuture[A] => Unit, closing: () => Boolean) extends Runnable {
   val started = new CompletableFuture[Unit]()
   val answer = new CompletableFuture[A]()
   private val state = new AtomicInteger(Ticket.Queued)
   /** True when the unit will never run. */
   def withdraw(): Boolean = state.compareAndSet(Ticket.Queued, Ticket.Withdrawn)
-  def run(): Unit = if (state.compareAndSet(Ticket.Queued, Ticket.Running)) {
+  /** The unit will not run and its caller is told why: false when it runs already or was withdrawn. */
+  def refuse(error: Throwable): Boolean = {
+    val refused = withdraw()
+    if (refused) answered(error)
+    refused
+  }
+  private def answered(error: Throwable): Unit = {
+    answer.completeExceptionally(error)
     started.complete(())
-    try unit(answer)
-    catch {
-      // No caller waits for ever: an error that ends the thread is told too.
-      case error: Throwable =>
-        answer.completeExceptionally(error)
-        if (!NonFatal(error)) throw error
+  }
+  def run(): Unit = if (state.compareAndSet(Ticket.Queued, Ticket.Running)) {
+    // A unit whose turn comes while the queue closes does not start.
+    if (closing()) answered(RuntimeFailure(WriteQueue.Closed))
+    else {
+      started.complete(())
+      try unit(answer)
+      catch {
+        // No caller waits for ever: an error that ends the thread is told too.
+        case error: Throwable =>
+          answer.completeExceptionally(error)
+          if (!NonFatal(error)) throw error
+      }
     }
   }
 }
@@ -164,11 +178,14 @@ private[clickhouse] object Ticket {
 
 /** The writers' queue of one process: one thread, units in arrival order (design 5.4), `maxQueued` waiting at most. */
 private[clickhouse] final class WriteQueue(maxQueued: Int) {
+  private val closed = new AtomicBoolean(false)
   private val executor = new ThreadPoolExecutor(1, 1, 0L, TimeUnit.MILLISECONDS, new ArrayBlockingQueue[Runnable](maxQueued), (work: Runnable) => {
     val thread = new Thread(work, "clickhouse-writer")
     thread.setDaemon(true)
     thread
   })
+  /** True from the start of [[close]]: the running unit stops resolving a commit in doubt, and no unit starts. */
+  def closing: Boolean = closed.get
   def enqueue(ticket: Runnable): Unit =
     try executor.execute(ticket)
     catch { case _: RejectedExecutionException => throw RuntimeFailure(if (executor.isShutdown) WriteQueue.Closed else WriteQueue.Full) }
@@ -181,9 +198,15 @@ private[clickhouse] final class WriteQueue(maxQueued: Int) {
   }
   /** Units waiting for their turn. */
   def waiting: Int = executor.getQueue.size
-  /** New units are rejected; the units that arrived run; returns when the last one ended. */
+  /** New units are rejected; the units that still wait are answered `runtime-closed` and never run (while a unit is in
+    * doubt no other writing unit starts, design 5.2, and a closing engine no longer resolves one); returns when the unit
+    * that was running has ended. */
   def close(): Unit = {
+    closed.set(true)
     executor.shutdown()
+    val waiting = new java.util.ArrayList[Runnable]
+    executor.getQueue.drainTo(waiting)
+    waiting.forEach { case ticket: Ticket[?] => ticket.refuse(RuntimeFailure(WriteQueue.Closed)); () }
     while (!executor.awaitTermination(1, TimeUnit.MINUTES)) ()
   }
 }
