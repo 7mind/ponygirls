@@ -6,7 +6,6 @@ import blabber.storage.{ChatStore, ChatTransaction, SearchSource}
 import cats.effect.IO
 import cats.syntax.all.*
 import ponygirls.retrieval.*
-import ponygirls.retrieval.postgres.QueryVector
 
 final case class Search(query: String, mode: RetrievalMode, room: Option[String], direct: Option[Boolean], sender: Option[String], includeArchived: Boolean,
   othersDirect: Boolean, offset: Int, limit: Int)

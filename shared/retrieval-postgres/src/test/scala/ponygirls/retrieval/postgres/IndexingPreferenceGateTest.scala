@@ -34,9 +34,9 @@ class IndexingPreferenceGateTest extends munit.FunSuite {
       index.publish(c,claim)
       ()
     }
-    def worker(client: EmbeddingClient): IndexingWorker = new IndexingWorker(index,new RetrievalTransactions {
+    def worker(client: EmbeddingClient): IndexingWorker = new IndexingWorker(index.units(new RetrievalTransactions {
       def transaction[A](run: Connection => A): IO[A] = IO.blocking(db.tx(run))
-    },client,1,120,500.millis,IO.realTimeInstant,_ => IO.unit)
+    }),client,1,120,500.millis,IO.realTimeInstant,_ => IO.unit)
   }
   private def fixture(p: Option[RetrievalProfile]=Some(profile),defaultEnabled: Boolean=true): Fixture =
     new Fixture(new PgFixture(p),IndexingPolicy(defaultEnabled,allowOptIn=true,allowOptOut=true))
@@ -241,7 +241,7 @@ class IndexingPreferenceGateTest extends munit.FunSuite {
             _ <- IO.blocking(f.choice(f.owner,Disable))
             _ <- release.complete(())
             _ <- queryResult.flatMap(_.embedNever).map(assertEquals(_,vector))
-            _ <- workResult.flatMap(_.embedNever).map(r => assertEquals(r.left.toOption.map(IndexingEvent.code),Some("stale-claim")))
+            _ <- workResult.flatMap(_.embedNever).map(r => assertEquals(r.left.toOption.collect { case e: RetrievalError => e.code },Some("stale-claim")))
             _ <- calls.get.map(assertEquals(_,List(List("query:slot"))))
             _ <- worker.once.map(assertEquals(_,false))
             _ <- IO.blocking(f.choice(f.owner,Enable))
@@ -270,7 +270,7 @@ class IndexingPreferenceGateTest extends munit.FunSuite {
             f.choice(f.owner,Enable)
           }
           _ <- release.complete(())
-          _ <- result.flatMap(_.embedNever).map(r => assertEquals(r.left.toOption.map(IndexingEvent.code),Some("stale-claim")))
+          _ <- result.flatMap(_.embedNever).map(r => assertEquals(r.left.toOption.collect { case e: RetrievalError => e.code },Some("stale-claim")))
           _ <- calls.get.map(assertEquals(_,List(List("doc:alpha in flight"))))
           _ <- IO.blocking(assertEquals(f.search(RetrievalMode.Semantic).total,0L))
           _ <- worker.once.map(assertEquals(_,true))

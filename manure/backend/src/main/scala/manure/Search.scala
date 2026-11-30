@@ -5,7 +5,7 @@ import cats.syntax.all.*
 import java.sql.Connection
 import ponygirls.auth.IndexingService
 import ponygirls.retrieval.*
-import ponygirls.retrieval.postgres.{PostgresRetrieval,IndexingWorker,QueryVector,RetrievalTransactions,SemanticScan}
+import ponygirls.retrieval.postgres.{PostgresRetrieval,RetrievalTransactions,SemanticScan}
 import manure.{api => wire}
 import io.circe.Json
 
@@ -142,7 +142,7 @@ final class SearchWorker(database: JdbcTransactions,root: manure.storage.RootLea
   private val worker = for
     model <- client
     config <- settings
-  yield new IndexingWorker(engine,transactions,model,config.batchSize,config.leaseSeconds,config.pollInterval,IO.realTimeInstant,
+  yield new IndexingWorker(engine.units(transactions),model,config.batchSize,config.leaseSeconds,config.pollInterval,IO.realTimeInstant,
     event => IO(System.err.println("manure " + event.line)))
   def once(): IO[Boolean] = worker.fold(IO.pure(false))(_.once)
   def run: IO[Nothing] = worker.fold(IO.never)(_.run)

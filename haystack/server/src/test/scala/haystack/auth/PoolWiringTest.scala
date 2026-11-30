@@ -10,7 +10,7 @@ import org.http4s.{Header,Method,Request,Status,Uri}
 import org.http4s.server.websocket.WebSocketBuilder2
 import org.typelevel.ci.CIString
 import ponygirls.retrieval.{EmbeddingClient,EmbeddingSpace,RetrievalProfile}
-import ponygirls.retrieval.postgres.{IndexingEvent,PostgresRetrieval}
+import ponygirls.retrieval.postgres.PostgresRetrieval
 import ponygirls.runtime.{JdbcDatabase,JdbcPoolSizing,RuntimeFailure}
 import java.util.concurrent.CountDownLatch
 import scala.concurrent.duration.*

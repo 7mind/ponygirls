@@ -15,7 +15,7 @@ import java.util.concurrent.ConcurrentLinkedQueue
 import java.util.concurrent.atomic.AtomicInteger
 import ponygirls.auth.{IndexingChoice, IndexingPolicy, IndexingPreferenceSql, IndexingService}
 import ponygirls.retrieval.*
-import ponygirls.retrieval.postgres.{IndexingEvent, IndexingWorker, PostgresRetrieval}
+import ponygirls.retrieval.postgres.PostgresRetrieval
 import ponygirls.runtime.JdbcDatabase
 import scala.concurrent.duration.*
 import scala.jdk.CollectionConverters.*
