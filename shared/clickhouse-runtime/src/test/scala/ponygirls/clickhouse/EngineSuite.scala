@@ -436,7 +436,7 @@ final class EngineSuite extends ServerSuite {
     @volatile var failing = true
     // Every page of headers takes most of a unit's duration by the engine's clock; the second page of the first scan is lost.
     val slow: Wire = { val wire = db.wire(); request =>
-      if (new String(request.body, java.nio.charset.StandardCharsets.UTF_8).startsWith("SELECT seq, prev FROM control")) {
+      if (new String(request.body, java.nio.charset.StandardCharsets.UTF_8).startsWith("SELECT arrayMap(link -> link.1, links) AS slots")) {
         scans.add(request.query.toMap.apply("param_after"))
         pace.advance(paged.duration * 2 / 3)
         if (scans.size == 2 && failing) { failing = false; throw WireLost(WireLost.Reason.Connection) }

@@ -124,6 +124,11 @@ final class Record private (fields: JsonObject) {
     val numbers = items.flatMap(_.asNumber.map(_.toFloat))
     Option.when(numbers.size == items.size)(numbers)
   }).getOrElse(wrong(name))
+  /** An array of integers, each read as [[whole]] reads one. */
+  def wholes(name: String): Vector[Long] = field(name).asArray.flatMap(items => {
+    val numbers = items.flatMap(item => item.asNumber.flatMap(_.toLong).orElse(item.asString.flatMap(_.toLongOption)))
+    Option.when(numbers.size == items.size)(numbers)
+  }).getOrElse(wrong(name))
   /** A decimal number, also one the server writes as a string or as an integer. */
   def decimal(name: String): BigDecimal = {
     val value = field(name)
@@ -143,12 +148,15 @@ object Record {
   * Every statement runs in `database` with `wait_end_of_query = 1` (the status then tells whether it failed, also for an
   * error late in a `SELECT`: design 2.8, observed on 26.10.4.207), `max_execution_time` and `async_insert = 0` (2.1).
   * The client sends a statement once and never repeats it; what to do after a lost answer is the caller's decision.
-  * It is total: whatever the wire returns becomes an [[Answer]], also a 200 that cannot be read.
+  * It is total: whatever the wire returns becomes an [[Answer]], also a 200 that cannot be read. And a statement that
+  * reaches a limit fails: every overflow mode is set to `throw`, so that no profile of the server can turn a limit into
+  * a 200 with a part of the result ([[ClickHouseClient.OverflowModes]]).
   */
 final class ClickHouseClient(wire: Wire, database: String, limits: StatementLimits) {
   require(database.matches(Endpoint.Identifier), "invalid database name")
   limits.validate()
-  private val common = List("database" -> database, "wait_end_of_query" -> "1", "max_execution_time" -> limits.serverSeconds.toString, "async_insert" -> "0")
+  private val common = List("database" -> database, "wait_end_of_query" -> "1", "max_execution_time" -> limits.serverSeconds.toString, "async_insert" -> "0") ++
+    ClickHouseClient.OverflowModes.map(_ -> "throw")
 
   /** A statement that returns no rows (an `INSERT`, a `CREATE`): [[Answer.Done]] only for a 200 with an empty body. */
   def command(statement: Statement): Answer[Nothing] = command(statement, limits.deadline)
@@ -182,6 +190,11 @@ final class ClickHouseClient(wire: Wire, database: String, limits: StatementLimi
   }
 }
 object ClickHouseClient {
+  /** The settings that say what happens at a limit. With `break` (or `any`) the server stops there and answers 200 with
+    * what it has: a result cut short or empty, which would read as a smaller state. Sent as `throw` with every statement. */
+  val OverflowModes: List[String] = List("timeout_overflow_mode", "timeout_overflow_mode_leaf", "read_overflow_mode", "read_overflow_mode_leaf",
+    "result_overflow_mode", "group_by_overflow_mode", "sort_overflow_mode", "set_overflow_mode", "join_overflow_mode", "transfer_overflow_mode",
+    "distinct_overflow_mode")
   /** `JSONEachRow` lines hold no raw line break, so a line break followed by this boundary cannot occur in them. */
   private val Boundary = "ponygirls-clickhouse-external-data"
 }

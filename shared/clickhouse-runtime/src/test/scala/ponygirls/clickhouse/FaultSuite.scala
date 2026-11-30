@@ -169,6 +169,9 @@ final class FaultSuite extends ServerSuite {
           proxy.arm(FaultProxy.commit, Fault.Pause(parked, gate))
           proxy.arm(FaultProxy.slotRead, Fault.Garble(FaultProxy.Foreign))
           proxy.arm(FaultProxy.stampRead, Fault.Garble("{\"stamp\":"))
+          // And each once more without any row.
+          proxy.arm(FaultProxy.slotRead, Fault.Garble(""))
+          proxy.arm(FaultProxy.stampRead, Fault.Garble(""))
         }
         unit <- Engines.code(engine.write { unit => unit.relyOnLease(unit.stamp + 1500); unit.put(row("item", "a", "lost")) }).start
         _ <- IO.blocking { await(parked); passed(db, now(db) + 1500); gate.countDown() }
@@ -193,6 +196,41 @@ final class FaultSuite extends ServerSuite {
         })
         kept <- engine.read(unit => (unit.head, unit.get("item", "a").map(_.body)))
       } yield assertEquals((swallowed, kept, commits(proxy), proxy.unused), (Left("store-unavailable"), (1L, Some("base")), 1, 0))
+    })
+  }
+
+  // A 200 without a row is well-formed: what an intermediary answers with `Content-Length: 0`, or a server whose
+  // profile breaks a statement off at a limit instead of failing it.
+  store.test("an empty 200 on the read-back after the block landed is no answer: the unit is committed once, in its own slot") { db =>
+    run(proxied(db, Engines.Units).use { (engine, proxy) =>
+      for {
+        _ <- IO(proxy.arm(FaultProxy.slotRead, Fault.Garble("")))
+        answer <- Engines.code(engine.write(_.put(row("item", "a", "landed in slot 1"))))
+        landed <- IO.blocking(headers(db))
+        _ <- IO(assertEquals((answer, landed), (Right(()), Vector((1L, 0L, 0L))), "the block that landed in slot 1 was sent again for slot 2 with the same prev"))
+        next <- engine.write { unit => unit.put(row("item", "a", "next")); unit.head }
+      } yield assertEquals((next, headers(db), proxy.unused), (1L, Vector((1L, 0L, 0L), (2L, 1L, 0L)), 0))
+    })
+  }
+
+  // Real time against the server's clock: the lease is an instant of that clock.
+  store.test("an empty 200 on the slot reads of the close after the first attempt landed is no answer: the unit is reported committed") { db =>
+    run(proxied(db, Engines.Units).use { (engine, proxy) =>
+      val (parked, gate) = (new CountDownLatch(1), new CountDownLatch(1))
+      for {
+        _ <- IO {
+          proxy.arm(FaultProxy.commit, Fault.DropAnswer(nothing))
+          proxy.arm(FaultProxy.commit, Fault.Pause(parked, gate))
+          // The slot read that opens the close, and the one after the void header.
+          (1 to 2).foreach(_ => proxy.arm(FaultProxy.slotRead, Fault.Garble("")))
+        }
+        unit <- Engines.code(engine.write { unit => unit.relyOnLease(unit.stamp + 1500); unit.put(row("item", "a", "landed")) }).start
+        _ <- IO.blocking { await(parked); passed(db, now(db) + 1500); gate.countDown() }
+        answer <- unit.joinWithNever
+      } yield {
+        assertEquals((answer, slot(db, 1)), (Right(()), Vector(header(1, 0), ("item", "a", "landed", 0L))), "the unit is in its slot and was reported as not committed")
+        assertEquals((headers(db), proxy.unused), (Vector((1L, 0L, 0L)), 0))
+      }
     })
   }
 

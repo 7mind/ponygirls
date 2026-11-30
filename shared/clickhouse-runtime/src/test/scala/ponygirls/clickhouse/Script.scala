@@ -30,8 +30,8 @@ object Sent {
         val statement = text(request)
         if (statement.startsWith("SELECT ifNull((SELECT seq FROM control")) Open
         else if (statement.startsWith("SELECT toUnixTimestamp64Milli(now64(3)) AS stamp")) Stamp
-        else if (statement.startsWith("SELECT commit_id FROM control")) Slot(query("param_key"), request.within)
-        else if (statement.startsWith("SELECT seq, prev FROM control")) Headers(query("param_after"), query("param_head"), query("param_limit"))
+        else if (statement.startsWith("SELECT groupArray(commit_id) AS holders FROM control")) Slot(query("param_key"), request.within)
+        else if (statement.startsWith("SELECT arrayMap(link -> link.1, links) AS slots")) Headers(query("param_after"), query("param_head"), query("param_limit"))
         else if (statement.startsWith("SELECT seq, key, deleted")) Point(query("param_kind"), query("param_key"))
         else Other(request)
     }
@@ -70,9 +70,15 @@ object Script {
   val done: WireAnswer = answer(200, None, "")
   def rows(lines: String*): WireAnswer = answer(200, None, lines.map(_ + "\n").mkString)
   def opened(head: Long, stamp: Long): WireAnswer = rows(s"""{"head":$head,"stamp":$stamp}""")
-  def holder(commitId: String): WireAnswer = rows(s"""{"commit_id":"$commitId"}""")
+  /** The slot's one row: the commit ids of its headers. */
+  def holders(commitIds: String*): WireAnswer = rows(s"""{"holders":[${commitIds.map("\"" + _ + "\"").mkString(",")}]}""")
+  def holder(commitId: String): WireAnswer = holders(commitId)
+  /** A slot without a header. */
+  val vacant: WireAnswer = holders()
+  /** A 200 without any row. */
   val empty: WireAnswer = rows()
-  def links(headers: (Long, Long)*): WireAnswer = rows(headers.map((slot, prev) => s"""{"seq":$slot,"prev":$prev}""")*)
+  /** A page of the chain: one row of two arrays. */
+  def links(headers: (Long, Long)*): WireAnswer = rows(s"""{"slots":[${headers.map(_._1).mkString(",")}],"prevs":[${headers.map(_._2).mkString(",")}]}""")
   def refused(constraint: String): WireAnswer = answer(500, Some("469"),
     s"Code: 469. DB::Exception: Constraint `$constraint` for table db.control (41af67a0) is violated at row 1. (VIOLATED_CONSTRAINT)")
   def failed(status: Int, code: Int): WireAnswer = answer(status, Some(code.toString), s"Code: $code. DB::Exception: scripted")
