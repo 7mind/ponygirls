@@ -174,8 +174,11 @@ async function fixture(t: TestContext, replies: readonly Reply[]) {
       assert.ok(!Object.hasOwn(request, "instructions"));
       const [header] = request.input;
       assert.ok(header !== undefined && header.role === "developer" && typeof header.content === "string");
-      assert.doesNotMatch(header.content, /Codegraph project inventory/);
-      assert.ok(!header.content.includes(OFF));
+      for (const item of request.input) {
+        if (item.role !== "developer") continue;
+        assert.doesNotMatch(item.content, /Codegraph project inventory/);
+        assert.ok(!item.content.includes(OFF));
+      }
       if (replies[index] === "summary") {
         assert.match(header.content, /^You are a context summarization assistant\./);
       } else {
