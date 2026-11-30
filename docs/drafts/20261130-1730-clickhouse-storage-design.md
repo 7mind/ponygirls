@@ -508,7 +508,8 @@ at a time per database" stays true.
 `chlab.NativeServer` in the experiments directory does exactly this in 40 lines, and all 14 experiments pass against
 the nixpkgs binary run that way, Keeper included `[O]`. The embedded configuration is enough (user `default`, no
 password, loopback only); a `config.d` directory beside it is read. Costs: the package's closure is 1409 MiB, the
-binary 781 MB; a start takes 1 to 2 s. **Not verified:** inside the Nix build sandbox (it needs TCP on loopback, where
+binary 781 MB; the server answers its first statement about 1 s after its start (three ad-hoc starts: 0.8 to 1.0 s).
+**Not verified:** inside the Nix build sandbox (it needs TCP on loopback, where
 the PostgreSQL fixture uses a socket).
 
 **Development from Docker.** Two ways to get the same environment variable:
@@ -520,6 +521,7 @@ the PostgreSQL fixture uses a socket).
 | `deps.lock.json` | nothing | regenerated: it has 642 artifacts and none of docker-java, scalatest or distage-testkit today `[O]` |
 | Suites | unchanged: munit, endpoint from the environment | `ContainerDef` is made for distage-testkit specs (scalatest), which inject and memoize the container. From munit it has to be driven by hand (build an injector in a fixture, hold the resource for the suite), which keeps the dependency and loses the reuse; or the suites move to distage-testkit, which rewrites every suite of step 1. Not tried |
 | Nix checks | the same variable from `with-owned-clickhouse.py` | no Docker daemon there: the suites need the environment path anyway, so there are two mechanisms |
+| Behaviour to know | none | a matching running container is reused across test processes by default, and a failed availability check cancels the tests instead of failing them (read in the izumi skill, section 4.3; not tried). The first is hostile to tests that kill the server, the second to the rule that store-backed cases never skip |
 | Same server as the checks | no (image 26.10.18.3, nixpkgs 26.10.4.207) unless developers also use the Nix binary | no |
 
 Recommendation: the runner script, and `nix develop` shells that offer the Nix binary through the same script
