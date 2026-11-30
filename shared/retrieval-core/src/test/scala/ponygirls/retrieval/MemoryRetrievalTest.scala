@@ -1,0 +1,37 @@
+package ponygirls.retrieval
+
+import java.time.Instant
+
+/** What the in-memory index alone states; the port's contract runs on it beside PostgreSQL in `retrieval-postgres`. */
+class MemoryRetrievalTest extends munit.FunSuite {
+  private val provenance=ChunkProvenance("metadata",None,None,None)
+  private val start=Instant.parse("2030-01-01T00:00:00Z")
+  private def index(namespace: String,rows: MemoryRetrieval.Rows): MemoryRetrieval = new MemoryRetrieval(namespace,None,CandidatePolicy.candidatesPerLeg,None,rows,() => start)
+  private def source(id: String,chunks: String*): SourceProjection =
+    SourceProjection(id,"version-1",chunks.toList.zipWithIndex.map((text,i) => InputChunk(s"chunk-$i",text,provenance)),Vector.empty,Set("reader"),true,false,None)
+  private def query(text: String): RetrievalQuery = RetrievalQuery(Principals.one("reader"),text,RetrievalMode.Lexical,Vector.empty,false,0,100,EpochSeconds.fromInstant(start))
+
+  test("BA: a unit of work that fails leaves the rows as they were; a unit inside another unit of the same rows is refused") {
+    val rows=new MemoryRetrieval.Rows; val one=index("one",rows); val two=index("two",rows)
+    one.unit(_.put(source("kept","alpha")))
+    intercept[IllegalStateException](one.unit { u => u.put(source("lost","alpha")); u.remove("kept"); throw new IllegalStateException("controlled failure") })
+    assertEquals(one.unit(_.search(query("alpha"),None)).hits.map(_.id),List("kept"))
+    List(one,two).foreach { inner =>
+      val refused=intercept[IllegalStateException](one.unit { u => u.put(source("outer","alpha")); inner.unit(_.put(source("inner","alpha"))) })
+      assertEquals(refused.getMessage,"memory retrieval invariant: a unit of work inside another")
+    }
+    List(one,two).foreach(index => assertEquals(index.unit(_.search(query("alpha"),None)).hits.map(_.id),if(index eq one) List("kept") else Nil))
+  }
+  test("BA: a chunk matches a text when every word of the text is one of its words, without case; its score counts those words") {
+    val memory=index("words",new MemoryRetrieval.Rows)
+    memory.unit(_.put(source("one","Alpha beta-gamma","alpha ALPHA delta")))
+    def found(text: String): List[(String,Double)] = memory.unit(_.search(query(text),None)).hits.map(hit => (hit.chunk.text,hit.score))
+    assertEquals(found("alpha"),List(("alpha ALPHA delta",2.0)))
+    assertEquals(found("GAMMA beta"),List(("Alpha beta-gamma",2.0)))
+    // No stemming, no prefix, and every word is required.
+    List("alph","alphas","alpha epsilon","beta delta").foreach(text => assertEquals(found(text),Nil,text))
+    // A text without a word finds nothing; an empty text finds every source by its first chunk, with score 0.
+    assertEquals(found("!?"),Nil)
+    assertEquals(found(""),List(("Alpha beta-gamma",0.0)))
+  }
+}

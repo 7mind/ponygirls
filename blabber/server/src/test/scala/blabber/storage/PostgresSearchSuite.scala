@@ -18,7 +18,7 @@ import ponygirls.auth.IndexingPolicy
 import ponygirls.retrieval.*
 import java.time.Instant
 import java.time.temporal.ChronoUnit
-import ponygirls.retrieval.postgres.{IndexingEvent, IndexingWorker, PostgresRetrieval}
+import ponygirls.retrieval.postgres.PostgresRetrieval
 import ponygirls.runtime.JdbcDatabase
 import scala.concurrent.duration.*
 import scala.jdk.CollectionConverters.*
@@ -220,14 +220,14 @@ final class PostgresSearchSuite extends ChatSuite {
     _ = assert(failed.isLeft)
     now <- e.world.time.now
     _ = assertEquals(e.events.asScala.toVector, Vector(IndexingEvent.AttemptFailed(SearchIndex.Namespace, SearchSource.id(MainRoom, 1), 1,
-      Some(now.plusMillis(ponygirls.retrieval.postgres.PostgresRetrieval.RetryBase.toMillis)), "model-http")))
+      Some(now.plusMillis(ponygirls.retrieval.RetrievalUnit.RetryBase.toMillis)), "model-http")))
     _ = assert(!e.events.asScala.exists(_.line.contains("harbour")))
     _ = e.embedding.failDocuments.set(false)
     early <- e.worker.once
     _ = assertEquals(early, false)
     pending <- e.world.find(Alice, "harbour", RetrievalMode.Semantic)
     _ = assertEquals((pending.total, pending.pending), (0L, 1L))
-    _ <- e.world.time.advance(ponygirls.retrieval.postgres.PostgresRetrieval.RetryBase - 1.milli)
+    _ <- e.world.time.advance(ponygirls.retrieval.RetrievalUnit.RetryBase - 1.milli)
     stillEarly <- e.worker.once
     _ = assertEquals(stillEarly, false)
     _ <- e.world.time.advance(1.milli)

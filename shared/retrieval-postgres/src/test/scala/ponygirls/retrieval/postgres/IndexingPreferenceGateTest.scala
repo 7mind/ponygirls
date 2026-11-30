@@ -5,41 +5,39 @@ import cats.effect.unsafe.implicits.global
 import cats.syntax.all.*
 import org.http4s.{Response,Status}
 import org.http4s.client.Client
-import ponygirls.auth.{IndexingChoice,IndexingPolicy,IndexingPreferenceSql,IndexingService}
+import ponygirls.auth.{IndexingChoice,IndexingPolicy}
 import ponygirls.retrieval.*
 import java.nio.charset.StandardCharsets.UTF_8
 import java.nio.file.Files
-import java.sql.Connection
 import java.time.Instant
 import scala.concurrent.duration.*
 
-class IndexingPreferenceGateTest extends munit.FunSuite {
+/** Account-controlled indexing, stated against the port and run on both implementations. */
+abstract class IndexingPreferenceGateTest extends BackendSuite {
   import ControlledFixtures.*
   import IndexingChoice.*
-  private val service=IndexingService.Manure
-  private val vector=List(1.0,0.0,0.0)
-  private final class Fixture(val db: PgFixture,policy: IndexingPolicy) {
-    val owner=s"${db.index.namespace}\u0000/α"
-    val editor=s"${db.index.namespace}/editor"
-    val index=new PostgresRetrieval(db.index.namespace,db.profile,service,policy)
-    db.tx(index.initialize)
-    def choice(owner: String,value: IndexingChoice): Unit = db.tx(c => { IndexingPreferenceSql.store(c,service,policy).setChoice(owner,value); () })
+  /** The account-controlled index of a fixture's namespace; `db.index` is the same rows without account control. */
+  protected final class Controlled(val db: IndexFixture,val policy: IndexingPolicy) {
+    val owner=s"${db.namespace}\u0000/α"
+    val editor=s"${db.namespace}/editor"
+    val index=db.open(db.profile,db.candidatesPerLeg,Some(policy))
+    def choice(owner: String,value: IndexingChoice): Unit = db.backend.choose(policy,owner,value)
     def projected(id: String,text: String): SourceProjection = source(id,text,Set("reader")).copy(owners=Set(owner))
-    def put(s: SourceProjection): Unit = db.tx(c => index.put(c,s))
+    def put(s: SourceProjection): Unit = index.put(s)
     def search(mode: RetrievalMode,text: String="alpha"): RetrievalPage = search(index,query(mode).copy(text=text),vector)
-    def search(store: PostgresRetrieval,q: RetrievalQuery,v: List[Double]): RetrievalPage = db.tx(c => store.search(c,q,Option.when(q.mode!=RetrievalMode.Lexical)(v)))
-    def claim(): Option[WorkClaim] = db.tx(c => index.claim(c,120,Instant.now()))
-    def publish(claim: WorkClaim,v: List[Double]=vector): Unit = db.tx { c =>
-      index.accept(c,claim,0,List.fill(claim.chunks.size)(v))
-      index.publish(c,claim)
+    def search(store: IndexUnderTest,q: RetrievalQuery,v: List[Double]): RetrievalPage = store.unit(_.search(q,Option.when(q.mode!=RetrievalMode.Lexical)(v)))
+    def claim(): Option[WorkClaim] = index.unit(_.claim(120,Instant.now()))
+    def publish(claim: WorkClaim,v: List[Double]=vector): Unit = index.unit { u =>
+      u.accept(claim,0,List.fill(claim.chunks.size)(v))
+      u.publish(claim)
       ()
     }
-    def worker(client: EmbeddingClient): IndexingWorker = new IndexingWorker(index,new RetrievalTransactions {
-      def transaction[A](run: Connection => A): IO[A] = IO.blocking(db.tx(run))
-    },client,1,120,500.millis,IO.realTimeInstant,_ => IO.unit)
+    def worker(client: EmbeddingClient): IndexingWorker = new IndexingWorker(index.store,client,1,120,500.millis,IO.realTimeInstant,_ => IO.unit)
   }
-  private def fixture(p: Option[RetrievalProfile]=Some(profile),defaultEnabled: Boolean=true): Fixture =
-    new Fixture(new PgFixture(p),IndexingPolicy(defaultEnabled,allowOptIn=true,allowOptOut=true))
+  protected def controlled(p: Option[RetrievalProfile]=Some(profile),defaultEnabled: Boolean=true): Controlled =
+    new Controlled(fixture(p),IndexingPolicy(defaultEnabled,allowOptIn=true,allowOptOut=true))
+  /** The chunk bodies the lexical index holds for the namespace, where an implementation has rows a case can read. */
+  protected def indexedBodies(namespace: String): Option[List[String]]
   /** Scoped recording transport: runs the production admission, credential and JSON pipeline, with no external models. */
   private def provider(calls: Ref[IO,List[List[String]]],telemetry: EmbeddingTelemetry=EmbeddingTelemetry.noop)(beforeResponse: List[String] => IO[Unit]): Resource[IO,EmbeddingClient] =
     Resource.make(IO.blocking(Files.createTempFile("indexing-gate-credential",".txt")))(file => IO.blocking(Files.delete(file))).evalMap { file =>
@@ -52,10 +50,7 @@ class IndexingPreferenceGateTest extends munit.FunSuite {
     }
 
   test("Effectual-GoodCommunication: opt-out hides and retains both indexes, parks newer payloads without deriving lexical entries or sending them") {
-    val f=fixture(); val old=f.projected("artifact","alpha original")
-    def indexedBodies: List[String] = f.db.tx { c =>
-      Jdbc.rows(c,"SELECT body FROM pony_retrieval_head_chunks WHERE namespace=? ORDER BY source_id,ordinal",Jdbc.key(f.index.namespace))(r => new String(r.getBytes(1),UTF_8))
-    }
+    val f=controlled(); val old=f.projected("artifact","alpha original")
     (for {
       calls <- Ref.of[IO,List[List[String]]](Nil)
       _ <- provider(calls)(_ => IO.unit).use { client =>
@@ -76,7 +71,7 @@ class IndexingPreferenceGateTest extends munit.FunSuite {
             f.choice(f.owner,Disable)
             f.put(old.copy(version="version-2",chunks=List(InputChunk("new","alpha\u0000changed",provenance))))
             f.put(f.projected("new-source","alpha newly written"))
-            assertEquals(indexedBodies,List("alpha original"))
+            indexedBodies(f.db.namespace).foreach(assertEquals(_,List("alpha original")))
             assertEquals(f.search(RetrievalMode.Lexical).total,0L)
             assertEquals(f.search(RetrievalMode.Semantic).pending,0L)
           }
@@ -95,7 +90,7 @@ class IndexingPreferenceGateTest extends munit.FunSuite {
           _ <- worker.once.map(assertEquals(_,false))
           _ <- calls.get.map(values => assertEquals(values.drop(1).toSet,Set(List("doc:alpha\u0000changed"),List("doc:alpha newly written"))))
           _ <- IO.blocking {
-            assertEquals(indexedBodies.toSet,Set("alpha\u0000changed","alpha newly written"))
+            indexedBodies(f.db.namespace).foreach(bodies => assertEquals(bodies.toSet,Set("alpha\u0000changed","alpha newly written")))
             val semantic=f.search(RetrievalMode.Semantic)
             assertEquals((semantic.hits.map(_.version).toSet,semantic.pending),(Set("version-1","version-2"),0L))
           }
@@ -105,7 +100,7 @@ class IndexingPreferenceGateTest extends munit.FunSuite {
   }
 
   test("Blackbox-GoodCommunication: default-off lexical-only, multi-owner policy, and explicit source removal") {
-    val f=fixture(None,defaultEnabled=false)
+    val f=controlled(None,defaultEnabled=false)
     val source=f.projected("cold","alpha cold").copy(owners=Set(f.owner,f.editor))
     f.put(source)
     f.put(f.projected("unknown","alpha unknown").copy(owners=Set.empty))
@@ -116,26 +111,26 @@ class IndexingPreferenceGateTest extends munit.FunSuite {
     val lexical=f.search(RetrievalMode.Lexical)
     assertEquals(lexical.hits.map(_.id),List("cold"))
     assertEquals(f.search(RetrievalMode.Lexical,"").hits,lexical.hits.map(_.copy(score=0.0)))
-    assert(f.db.tx(c => f.index.visible(c,query(RetrievalMode.Lexical),lexical.hits.head)))
+    assert(f.index.unit(_.visible(query(RetrievalMode.Lexical),lexical.hits.head)))
     f.choice(f.owner,Disable)
-    assert(!f.db.tx(c => f.index.visible(c,query(RetrievalMode.Lexical),lexical.hits.head)))
-    f.db.tx(c => f.index.remove(c,source.id))
+    assert(!f.index.unit(_.visible(query(RetrievalMode.Lexical),lexical.hits.head)))
+    f.index.remove(source.id)
     f.choice(f.owner,Enable)
     assertEquals(f.search(RetrievalMode.Lexical).total,0L)
   }
 
   test("Blackbox-GoodCommunication: legacy publication is reattributed by indexed version without borrowing its editor's policy") {
-    val f=fixture(); val old=f.projected("item","alpha old")
+    val f=controlled(); val old=f.projected("item","alpha old")
     // An old backend published this exact revision with no stored owner keys.
-    f.db.store.put(old); f.db.store.publishAll()
-    val published=f.db.store.search(query(RetrievalMode.Semantic)).hits.head
-    val lexicalPin=f.db.store.search(query(RetrievalMode.Lexical)).hits.head
+    f.db.index.put(old); f.db.index.publishAll()
+    val published=f.db.index.search(query(RetrievalMode.Semantic)).hits.head
+    val lexicalPin=f.db.index.search(query(RetrievalMode.Lexical)).hits.head
     assertEquals(f.search(RetrievalMode.Semantic).total,0L)
     assertEquals(f.search(RetrievalMode.Lexical).total,0L)
     val edited=old.copy(version="version-2",chunks=List(InputChunk("edit","alpha revised",provenance)),owners=Set(f.editor))
     f.put(edited)
     f.choice(f.owner,Disable)
-    f.db.tx { c => f.index.backfillPublishedOwners(c,old.id) { version =>
+    f.index.unit { u => u.backfillPublishedOwners(old.id) { version =>
       assertEquals(version,old.version)
       Set(f.owner)
     } }
@@ -143,21 +138,21 @@ class IndexingPreferenceGateTest extends munit.FunSuite {
     List(RetrievalMode.Semantic,RetrievalMode.Hybrid).foreach { mode =>
       val hidden=f.search(mode)
       assertEquals((hidden.hits,hidden.total,hidden.pending),(Nil,0L,1L))
-      assert(!f.db.tx(c => f.index.visible(c,query(mode),published)))
+      assert(!f.index.unit(_.visible(query(mode),published)))
     }
     f.choice(f.owner,Enable)
-    assert(!f.db.tx(c => f.index.visible(c,query(RetrievalMode.Lexical),lexicalPin)))
+    assert(!f.index.unit(_.visible(query(RetrievalMode.Lexical),lexicalPin)))
     assertEquals(f.search(RetrievalMode.Semantic).hits,List(published))
     val pinned=f.search(RetrievalMode.Semantic).hits.head
-    assert(f.db.tx(c => f.index.visible(c,query(RetrievalMode.Semantic),pinned)))
+    assert(f.index.unit(_.visible(query(RetrievalMode.Semantic),pinned)))
     f.choice(f.owner,Disable)
-    assert(!f.db.tx(c => f.index.visible(c,query(RetrievalMode.Semantic),pinned)))
+    assert(!f.index.unit(_.visible(query(RetrievalMode.Semantic),pinned)))
     f.publish(f.claim().get)
     assertEquals(f.search(RetrievalMode.Semantic).hits.map(_.version),List(edited.version))
   }
 
   test("a disabled new editor parks the head but does not withdraw an independently eligible older publication") {
-    val f=fixture()
+    val f=controlled()
     val previous=f.projected("shared-item","alpha approved revision")
     f.put(previous)
     f.publish(f.claim().get)
@@ -171,19 +166,19 @@ class IndexingPreferenceGateTest extends munit.FunSuite {
       val page=f.search(mode)
       assertEquals(page.hits.map(h => (h.version,h.generation,h.chunk.text)),List((pinned.version,pinned.generation,pinned.chunk.text)))
       assertEquals((page.total,page.pending),(1L,0L))
-      assert(f.db.tx(c => f.index.visible(c,query(mode),pinned)))
+      assert(f.index.unit(_.visible(query(mode),pinned)))
     }
     f.choice(f.owner,Disable)
     assertEquals(f.search(RetrievalMode.Semantic).total,0L)
   }
 
   test("Blackbox-GoodCommunication: unavailable legacy attribution stays hidden and schedules one head rebuild") {
-    val f=fixture(); val s=f.projected("legacy","alpha legacy")
-    f.db.store.put(s); f.db.store.publishAll()
-    val old=f.db.store.search(query(RetrievalMode.Semantic)).hits.head
+    val f=controlled(); val s=f.projected("legacy","alpha legacy")
+    f.db.index.put(s); f.db.index.publishAll()
+    val old=f.db.index.search(query(RetrievalMode.Semantic)).hits.head
     f.put(s)
     (1 to 2).foreach { _ =>
-      f.db.tx(c => f.index.backfillPublishedOwners(c,s.id)(_ => Set.empty))
+      f.index.unit(_.backfillPublishedOwners(s.id)(_ => Set.empty))
       val hidden=f.search(RetrievalMode.Semantic)
       assertEquals((hidden.total,hidden.pending),(0L,1L))
     }
@@ -195,34 +190,34 @@ class IndexingPreferenceGateTest extends munit.FunSuite {
   }
 
   test("Blackbox-GoodCommunication: off/on fences checkpoint, accept and publish even before another worker reclaims") {
-    val f=fixture(); val s=f.projected("two","alpha first")
+    val f=controlled(); val s=f.projected("two","alpha first")
     f.put(s.copy(chunks=s.chunks :+ InputChunk("second","alpha second",provenance)))
     val old=f.claim().get
-    f.db.tx(c => f.index.accept(c,old,0,List(vector)))
-    def stale(ops: Connection => Any): Unit = assertEquals(intercept[RetrievalError](f.db.tx(ops)).code,"stale-claim")
+    f.index.unit(_.accept(old,0,List(vector)))
+    def stale(ops: RetrievalUnit => Any): Unit = assertEquals(intercept[RetrievalError](f.index.unit(ops)).code,"stale-claim")
     f.choice(f.owner,Disable)
     assertEquals(f.claim(),None)
-    stale(c => f.index.renew(c,old,120))
-    stale(c => f.index.accepted(c,old,0,1))
-    stale(c => f.index.accept(c,old,1,List(vector)))
-    stale(c => f.index.publish(c,old))
+    stale(_.renew(old,120))
+    stale(_.accepted(old,0,1))
+    stale(_.accept(old,1,List(vector)))
+    stale(_.publish(old))
     f.choice(f.owner,Enable)
-    stale(c => f.index.accept(c,old,1,List(vector)))
-    stale(c => f.index.publish(c,old))
-    assertEquals(f.db.tx(c => f.index.fail(c,old,Instant.now())),None)
+    stale(_.accept(old,1,List(vector)))
+    stale(_.publish(old))
+    assertEquals(f.index.unit(_.fail(old,Instant.now())),None)
     val reclaimed=f.claim().get // without waiting for lease expiry
     assertEquals(reclaimed.jobId,old.jobId)
-    assertEquals(f.db.tx(c => f.index.accepted(c,reclaimed,0,1)),Some(List(vector)))
-    assertEquals(f.db.tx(c => f.index.accepted(c,reclaimed,1,1)),None)
-    f.db.tx(c => f.index.accept(c,reclaimed,1,List(vector)))
-    f.db.tx(c => f.index.publish(c,reclaimed))
+    assertEquals(f.index.unit(_.accepted(reclaimed,0,1)),Some(List(vector)))
+    assertEquals(f.index.unit(_.accepted(reclaimed,1,1)),None)
+    f.index.unit(_.accept(reclaimed,1,List(vector)))
+    f.index.unit(_.publish(reclaimed))
     assertEquals(f.search(RetrievalMode.Semantic).pending,0L)
     f.choice(f.owner,Disable)
-    stale(c => f.index.publish(c,reclaimed)) // even completed idempotent publish cannot bypass policy
+    stale(_.publish(reclaimed)) // even completed idempotent publish cannot bypass policy
   }
 
   test("Effectual-GoodCommunication: work waiting inside actual model admission cannot send after opt-out") {
-    val f=fixture(); f.put(f.projected("queued","alpha queued"))
+    val f=controlled(); f.put(f.projected("queued","alpha queued"))
     (for {
       calls <- Ref.of[IO,List[List[String]]](Nil)
       inQuery <- Deferred[IO,Unit]
@@ -241,7 +236,7 @@ class IndexingPreferenceGateTest extends munit.FunSuite {
             _ <- IO.blocking(f.choice(f.owner,Disable))
             _ <- release.complete(())
             _ <- queryResult.flatMap(_.embedNever).map(assertEquals(_,vector))
-            _ <- workResult.flatMap(_.embedNever).map(r => assertEquals(r.left.toOption.map(IndexingEvent.code),Some("stale-claim")))
+            _ <- workResult.flatMap(_.embedNever).map(r => assertEquals(r.left.toOption.map(refusal),Some("stale-claim")))
             _ <- calls.get.map(assertEquals(_,List(List("query:slot"))))
             _ <- worker.once.map(assertEquals(_,false))
             _ <- IO.blocking(f.choice(f.owner,Enable))
@@ -254,7 +249,7 @@ class IndexingPreferenceGateTest extends munit.FunSuite {
   }
 
   test("Effectual-GoodCommunication: an already admitted provider response cannot land across a quick off/on") {
-    val f=fixture(); val s=f.projected("in-flight","alpha in flight")
+    val f=controlled(); val s=f.projected("in-flight","alpha in flight")
     f.put(s.copy(chunks=s.chunks :+ InputChunk("second","alpha second",provenance)))
     (for {
       calls <- Ref.of[IO,List[List[String]]](Nil)
@@ -270,7 +265,7 @@ class IndexingPreferenceGateTest extends munit.FunSuite {
             f.choice(f.owner,Enable)
           }
           _ <- release.complete(())
-          _ <- result.flatMap(_.embedNever).map(r => assertEquals(r.left.toOption.map(IndexingEvent.code),Some("stale-claim")))
+          _ <- result.flatMap(_.embedNever).map(r => assertEquals(r.left.toOption.map(refusal),Some("stale-claim")))
           _ <- calls.get.map(assertEquals(_,List(List("doc:alpha in flight"))))
           _ <- IO.blocking(assertEquals(f.search(RetrievalMode.Semantic).total,0L))
           _ <- worker.once.map(assertEquals(_,true))
@@ -281,29 +276,44 @@ class IndexingPreferenceGateTest extends munit.FunSuite {
     } yield ()).unsafeRunSync()
   }
 
-  test("Blackbox-GoodCommunication: opt-out gates both exact and ANN hybrid candidate windows before ranking") {
-    val window=2; val dimensions=5
-    val p=profile.copy(space=profile.space.copy(dimensions=dimensions)); val f=fixture(Some(p))
-    val policy=IndexingPolicy.defaults.copy(allowOptIn=true,allowOptOut=true)
-    def leaning(offset: Double): List[Double] = vector.take(1)++List(offset)++List.fill(dimensions-2)(0.0)
-    val exclusions=(1 to (window*CandidatePolicy.annChunksPerCandidate+1)).map(i => f.projected(s"excluded-$i","alpha alpha alpha alpha nearest"))
-    val expected=(1 to window).map(i => f.projected(s"allowed-$i","alpha permitted").copy(owners=Set(f.editor)))
+  protected val GateWindow = 2
+  protected val GateDimensions = 5
+  protected val gateProfile: RetrievalProfile = profile.copy(space=profile.space.copy(dimensions=GateDimensions))
+  protected val gatePolicy: IndexingPolicy = IndexingPolicy.defaults.copy(allowOptIn=true,allowOptOut=true)
+  /** The account-controlled indexes of window `GateWindow` the window case reads its rows through: every way the
+    * implementation has to rank them. */
+  protected def gateReaders(db: IndexFixture): List[IndexUnderTest] = List(db.open(Some(gateProfile),GateWindow,Some(gatePolicy)))
+  test("Blackbox-GoodCommunication: opt-out gates the hybrid candidate windows before ranking") {
+    val f=controlled(Some(gateProfile))
+    def leaning(offset: Double): List[Double] = vector.take(1)++List(offset)++List.fill(GateDimensions-2)(0.0)
+    val exclusions=(1 to (GateWindow*CandidatePolicy.annChunksPerCandidate+1)).map(i => f.projected(s"excluded-$i","alpha alpha alpha alpha nearest"))
+    val expected=(1 to GateWindow).map(i => f.projected(s"allowed-$i","alpha permitted").copy(owners=Set(f.editor)))
+    val ordinal=(exclusions++expected).map(_.id).zipWithIndex.toMap
     (exclusions++expected).foreach(f.put)
-    (exclusions++expected).sortBy(s => Jdbc.key(s.id)).zipWithIndex.foreach { (s,i) =>
-      val claim=f.claim().get
-      assertEquals(claim.sourceId,s.id)
-      f.publish(claim,leaning(if(s.id.startsWith("excluded-")) 0.01+i*0.001 else 0.2+i*0.001))
+    Iterator.continually(f.claim()).takeWhile(_.nonEmpty).flatten.foreach { claim =>
+      f.publish(claim,leaning((if(claim.sourceId.startsWith("excluded-")) 0.01 else 0.2)+ordinal(claim.sourceId)*0.001))
     }
     // Both gates are necessary: some retained publications have an enabled current head with a different author.
     exclusions.take(4).foreach(s => f.put(s.copy(version="new-head",owners=Set(f.editor))))
     f.choice(f.owner,Disable)
-    val stores=List(new PostgresRetrieval(f.index.namespace,Some(p),window,CandidatePolicy.exactScanChunks,Some(service->policy)),
-      new PostgresRetrieval(f.index.namespace,Some(p),window,0,Some(service->policy)))
-    stores.foreach { store =>
+    gateReaders(f.db).foreach { store =>
       List(RetrievalMode.Semantic,RetrievalMode.Hybrid).foreach { mode =>
         val page=f.search(store,query(mode),leaning(0.0))
-        assertEquals((page.hits.map(_.id).toSet,page.total,page.pending),(expected.map(_.id).toSet,window.toLong,4L))
+        assertEquals((page.hits.map(_.id).toSet,page.total,page.pending),(expected.map(_.id).toSet,GateWindow.toLong,4L))
       }
     }
   }
+}
+class MemoryIndexingPreferenceGateTest extends IndexingPreferenceGateTest with OnMemory {
+  // The in-memory index has no rows a case can read beside the port.
+  protected def indexedBodies(namespace: String): Option[List[String]] = None
+}
+/** Beside the dual cases, what only PostgreSQL has: the rows of its lexical index, and a second reader of the window
+  * case, the approximate (HNSW) index. */
+class PostgresIndexingPreferenceGateTest extends IndexingPreferenceGateTest with OnPostgres {
+  protected def indexedBodies(namespace: String): Option[List[String]] = Some(PostgresBackend.tx { c =>
+    Jdbc.rows(c,"SELECT body FROM pony_retrieval_head_chunks WHERE namespace=? ORDER BY source_id,ordinal",Jdbc.key(namespace))(r => new String(r.getBytes(1),UTF_8))
+  })
+  override protected def gateReaders(db: IndexFixture): List[IndexUnderTest] =
+    super.gateReaders(db):+new IndexUnderTest(PostgresBackend.store(new PostgresRetrieval(db.namespace,Some(gateProfile),GateWindow,0,Some(PostgresBackend.service -> gatePolicy))))
 }

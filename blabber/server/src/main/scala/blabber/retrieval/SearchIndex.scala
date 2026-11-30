@@ -5,8 +5,8 @@ import cats.syntax.all.*
 import java.sql.Connection
 import java.time.Instant
 import ponygirls.auth.{IndexingPolicy, IndexingService}
-import ponygirls.retrieval.{EmbeddingClient, EmbeddingEndpoint, EmbeddingSpace, EmbeddingTelemetry, RetrievalProfile}
-import ponygirls.retrieval.postgres.{IndexingEvent, IndexingWorker, PostgresRetrieval, RetrievalTransactions, SemanticScan}
+import ponygirls.retrieval.{EmbeddingClient, EmbeddingEndpoint, EmbeddingSpace, EmbeddingTelemetry, IndexingEvent, IndexingWorker, RetrievalProfile}
+import ponygirls.retrieval.postgres.{PostgresRetrieval, RetrievalTransactions, SemanticScan}
 import ponygirls.runtime.JdbcDatabase
 import scala.concurrent.duration.FiniteDuration
 
@@ -38,9 +38,9 @@ object SearchIndex {
     * for its back-off; `leaseSeconds` and `pollInterval` are the configuration's. */
   def worker(index: PostgresRetrieval, database: JdbcDatabase, documents: EmbeddingClient, batchSize: Int, leaseSeconds: Int, pollInterval: FiniteDuration,
     clock: IO[Instant], events: IndexingEvent => IO[Unit]): IndexingWorker =
-    new IndexingWorker(index, new RetrievalTransactions {
+    new IndexingWorker(index.units(new RetrievalTransactions {
       def transaction[A](run: Connection => A): IO[A] = database.transaction(run)
-    }, documents, batchSize, leaseSeconds, pollInterval, clock, events)
+    }), documents, batchSize, leaseSeconds, pollInterval, clock, events)
 
   /** The configured endpoint's two clients. */
   def clients(endpoint: EmbeddingEndpoint, maxConcurrent: Int, maxQueued: Int): Resource[IO, EmbeddingClients] =
