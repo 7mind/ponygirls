@@ -9,9 +9,11 @@ import java.util.UUID
 /** PostgreSQL through the production adapters, on the database the runner owns (CHRONICLE_TEST_JDBC). The SQL a case needs
   * beside the ports to arrange or observe state is in this file, not in the suites. */
 object PostgresAdapter extends StoreAdapter {
+  /** The variable in which a runner names the JDBC URL of the database it owns. */
+  private val runnerDatabase = "CHRONICLE_TEST_JDBC"
   /** Chronicle's convention for a missing database: outside the runners a PostgreSQL case is skipped, explicitly; the
     * runners set CHRONICLE_REQUIRE_POSTGRES, under which it fails. */
-  def required(): Unit = if(!sys.env.contains("CHRONICLE_TEST_JDBC")) {
+  def required(): Unit = if(!sys.env.contains(runnerDatabase)) {
     Check(!sys.env.contains("CHRONICLE_REQUIRE_POSTGRES"),"test","PostgreSQL required")
     munit.Assertions.assume(false,"PostgreSQL explicitly skipped: use scripts/test-postgres.sh")
   }
@@ -21,15 +23,22 @@ object PostgresAdapter extends StoreAdapter {
     * annotation ledger, generations and what they publish, members and invitations); the owners' indexing choices; and
     * every owner target, set to `config`'s profile at epoch 0. What a start writes alike for every case stays: users,
     * profiles and spaces, the schema ledger, and the security epoch, which only grows. A configured static token goes
-    * with the tokens; a case that needs one starts the database again. */
-  def empty(db: Database,config: Config): Unit = db.transaction { c =>
+    * with the tokens; a case that needs one starts the database again. Reached through [[database]] only, which has
+    * refused every database but the runner's by then. */
+  private def empty(db: Database,config: Config): Unit = db.transaction { c =>
     Sql.exec(c,"TRUNCATE ch_sources,ch_epochs,ch_uploads,ch_ingest_receipts,ch_reindex_requests,ch_groups,ch_sessions,ch_tokens,ch_mutations,ch_collector_progress CASCADE")
     Sql.exec(c,"DELETE FROM ponygirls_indexing_preferences WHERE service='chronicle'")
     Sql.exec(c,"UPDATE ch_owner_targets SET profile=?,epoch=0",config.profile); ()
   }
   /** The database started with `config` and emptied, for one case; its pool is closed afterwards. */
-  def database(config: Config)(run: PostgresStore => Unit): Unit = {
-    required()
+  def database(config: Config)(run: PostgresStore => Unit): Unit = { required(); database(config,sys.env.get(runnerDatabase))(run) }
+  /** The refusal of a configuration that names another database than the runner's. */
+  val foreignDatabase = s"the configuration's JDBC URL is not the one $runnerDatabase names: this fixture starts and empties only the runner's database"
+  /** [[database]] for a runner that names the JDBC URL `runner` (none: the variable is unset). The safety interlock: a start
+    * migrates and the reset empties, so `config` is refused before its database is opened unless it names that URL exactly,
+    * whatever configuration a caller builds. */
+  private[chronicle] def database(config: Config,runner: Option[String])(run: PostgresStore => Unit): Unit = {
+    Check(runner.contains(config.jdbcUrl),"test",foreignDatabase)
     val catalog=IndexProfileCatalog.current(config); val db=new Database(config,catalog)
     try { db.initialize(); empty(db,config); run(new PostgresStore(config,catalog,db)) } finally db.close()
   }
