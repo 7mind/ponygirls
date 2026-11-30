@@ -261,7 +261,8 @@ abstract class AccountContract extends munit.FunSuite {
       "a token digest that is too short" -> (_.insertToken(token.copy(digest = digest.dropRight(1)))),
       "a fingerprint that is not a digest" -> (_.putUser(StoredUser("dave", "synthetic", true))),
       "U+0000 in a text to store" -> (_.insertToken(token.copy(name = "Synthetic\u0000client"))),
-      "U+0000 in a text to look up" -> (_.tokens("ali\u0000ce"))
+      "U+0000 in a text to look up" -> (_.tokens("ali\u0000ce")),
+      "U+0000 in the id of an owner to lock" -> (_.lockOwner("ali\u0000ce"))
     ).foreach { case (refusal, write) =>
       withRepository { repository =>
         val fault = Try(write(repository)).failed.toOption.getOrElse(fail(s"the store accepted $refusal"))

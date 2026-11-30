@@ -774,9 +774,11 @@ abstract class ImperativeAccountContract extends munit.FunSuite {
       fault("a pending administrator")(_.insertUser(stored("bob", start).copy(status = AccountStatus.Pending, admin = true)))
       fault("a pending administrator by an update")(_.updateUser(alice.copy(status = AccountStatus.Pending, admin = true)))
       fault("an e-mail address of two characters")(_.insertUser(stored("bob", start).copy(email = "\uD83D\uDE00\uD83D\uDE00")))
+      fault("an e-mail address of 255 characters")(_.insertUser(stored("bob", start).copy(email = "a" * 253 + "@b")))
       fault("a negative failure counter")(_.updateUser(alice.copy(recoveryFailures = FailureCounter(-1, None))))
       fault("U+0000 in a text to store")(_.updateUser(alice.copy(email = "alice\u0000@example.test")))
       fault("U+0000 in a text to look up")(_.user("ali\u0000ce"))
+      fault("U+0000 in the id of an application to reject")(_.deleteUser("ali\u0000ce"))
       assertEquals(backend.transaction((users, _) => users.users.map(row => (row.id, row.email, row.status, row.admin))),
         Vector(("alice", alice.email, AccountStatus.Active, false), ("zoe", "zoe@example.test", AccountStatus.Active, false)))
 
@@ -787,6 +789,14 @@ abstract class ImperativeAccountContract extends munit.FunSuite {
       fault("an enrollment under another name's digest")(_.putEnrollment(first.copy(id = "enrollment-d", username = "carol")))
       fault("an enrollment under another name's id")(_.putEnrollment(first.copy(digest = Secrets.digest("other code"), username = "carol")))
       fault("an enrollment digest that is not a digest")(_.putEnrollment(first.copy(id = "enrollment-d", digest = "synthetic", username = "carol")))
+      // `free` would be stored as it is: a free id, a free digest, a name without an enrollment. Each row below differs
+      // from it by U+0000 in one text. (In the digest it would be no digest either, which the line above refuses.)
+      val free = first.copy(id = "enrollment-d", digest = Secrets.digest("free code"), username = "carol")
+      fault("U+0000 in an enrollment's id")(_.putEnrollment(free.copy(id = "enrollment-\u0000")))
+      fault("U+0000 in an enrollment's username")(_.putEnrollment(free.copy(username = "car\u0000ol")))
+      fault("U+0000 in the id of an enrollment's creator")(_.putEnrollment(free.copy(createdBy = "ro\u0000ot")))
+      fault("U+0000 in a digest to look up")(_.enrollmentByDigest("\u0000" + first.digest.drop(1)))
+      fault("U+0000 in the id of an enrollment to delete")(_.deleteEnrollment("enrollment-\u0000"))
       assertEquals(backend.transaction((users, _) => users.enrollments), Vector(first, same, later))
     }
   }
