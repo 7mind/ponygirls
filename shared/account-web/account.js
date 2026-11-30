@@ -660,7 +660,11 @@ export function installAccountUI(environment) {
       const password = input({ class: 'input input-lg', id: passwordId, name: 'password', type: 'password', autocomplete: 'current-password', required: true, maxlength: 1000 });
       const passwordRow = h('div', { class: 'row row-between' }, h('label', { class: 'label', for: passwordId }, 'Password'));
       const passwordField = h('div', { class: 'field' }, passwordRow, password);
-      const code = field({ label: ['Authenticator code ', h('span', { class: 'muted xs' }, 'optional')], input: codeInput({ name: 'totp' }), hint: LOGIN_CODE_HINT, id: nextId('login-code') });
+      const codeId = nextId('login-code');
+      const code = field({ label: ['Authenticator code ', h('span', { class: 'muted xs' }, 'optional')], input: codeInput({ name: 'totp' }), hint: LOGIN_CODE_HINT, id: codeId });
+      // This field's hint is its description (the page's other hints are not); the error joins it while shown.
+      code.node.querySelector('.hint').id = `${codeId}-hint`;
+      code.input.setAttribute('aria-describedby', `${codeId}-hint ${codeId}-error`);
       const foot = h('p', { class: 'auth-foot', hidden: true });
       const form = h('form', { class: 'auth-card', 'data-account-login': true, method: 'post', action: `${ACCOUNT_API_PATH}/login`, novalidate: true, 'data-view': 'login' },
         h('div', {}, h('h1', { class: 'auth-title' }, name === null ? 'Sign in' : `Sign in to ${name}`), h('p', { class: 'auth-sub' }, 'Use your account for this service.')),
@@ -677,6 +681,9 @@ export function installAccountUI(environment) {
       const showCode = () => {
         if (!state.codeOffered || policy() === null || card.code !== null) return;
         passwordField.after(code.node); card.code = code;
+        // Shown while a sign-in is in flight (the policy answered late): disabled with the form's other controls, and
+        // enabled by setBusy when that request settles.
+        if (form.getAttribute('aria-busy') === 'true') { code.input.dataset.accountWasDisabled = 'false'; code.input.disabled = true; }
       };
       ownLoginCards.set(form, card);
       // Links appear only where GET /policy allows them; without the endpoint the card is today's login.

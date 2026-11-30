@@ -1,8 +1,10 @@
 // The accounts feature end to end through a service's REAL dashboard and REAL server (accounts design §4, §12;
 // shared/account-web/README.md): self-signup with authenticator set-up → pending → admin approval → sign-in without a
 // code → indexing choice/override → opt-in TOTP at login → recovery → admin enrollment by one-time link → admin flag rules → credential reset →
-// disable → no sideways scrolling at a phone width. One browser, one context per person and device. Only the pages are driven; the one direct request checks
-// that an API token survives recovery, which no page shows. Each service has a thin harness that starts its server.
+// a password lock set from another address, opened with the password and a code →
+// disable → no sideways scrolling at a phone width. One browser, one context per person and device. Only the pages are driven, with two exceptions: one direct
+// request checks that an API token survives recovery, which no page shows, and a stranger's refused sign-ins are sent as
+// the page sends them, from the stranger's own page. Each service has a thin harness that starts its server.
 //
 // Time steps: every TOTP time step is usable once per account (design §4.2.3) and the server accepts {T-1, T, T+1}.
 // Codes are therefore taken in ascending steps from that window instead of waiting 30 s per code; set-up proofs of a
@@ -31,6 +33,10 @@ const PASSWORD_BYTES = 18;
 // Each person gets its own client address (TEST-NET-2) through the X-Forwarded-For header that the servers accept
 // from their loopback proxy; the per-address credential-endpoint windows then count one person each, as in use.
 const ADDRESS_PREFIX = '198.51.100.';
+// Refused sign-ins that lock an account's password (LockSchedule.Password's threshold in shared/service-auth).
+const PASSWORD_LOCK_FAILURES = 10;
+// What the page sends with every account request (account-client.js ACCOUNT_REQUEST_HEADERS).
+const ACCOUNT_REQUEST_HEADERS = { Accept: 'application/json', 'X-Account-Request': '1', 'X-Account-Scopes': 'all' };
 // 32 random bytes, base64url without padding (design §4.4).
 const ENROLLMENT_CODE = /^[A-Za-z0-9_-]{43}$/;
 const ALICE = 'alice';
@@ -526,6 +532,38 @@ export async function runAccountFlow({ baseUrl, service, admin, browserType, lau
       await button(confirm, 'Require codes').click();
       await toast(aliceDesk, 'Codes are now required at sign-in');
       await twoFactor.getByText('On', { exact: true }).waitFor();
+    });
+
+    // The lock belongs to the account, the attempt window to the client: a stranger at another address locks alice's
+    // password; at her own address the password alone is refused like a wrong one, the card offers the code field, and
+    // the password with a current code signs her in. No wait: alice's address has spent nothing of its window.
+    await step('g2. a password lock set from another address is opened with the password and a current code', async () => {
+      const stranger = await device(person('stranger'));
+      await openSignedOut(stranger);
+      const refusals = await stranger.evaluate(async ({ login, password, attempts, headers }) => {
+        const answers = [];
+        for (let index = 0; index < attempts; index++) {
+          const response = await fetch('/api/account/v1/login', { method: 'POST', credentials: 'same-origin', cache: 'no-store', redirect: 'error',
+            headers: { ...headers, 'Content-Type': 'application/json' }, body: JSON.stringify({ login, password }) });
+          const body = await response.json().catch(() => null);
+          answers.push([response.status, body !== null && typeof body.error === 'object' && body.error !== null ? body.error.code : null, response.headers.has('Retry-After')]);
+        }
+        return answers;
+      }, { login: ALICE, password: newPassword(), attempts: PASSWORD_LOCK_FAILURES, headers: ACCOUNT_REQUEST_HEADERS });
+      assert.deepEqual(refusals, refusals.map(() => [401, 'unauthorized', false]), 'every refused sign-in of the stranger is the ordinary refusal');
+
+      const aliceKiosk = await device(alice);
+      await openSignedOut(aliceKiosk);
+      await rejectedLogin(aliceKiosk, ALICE, passwords.aliceReset);
+      const card = loginCard(aliceKiosk);
+      assert.equal(await card.getByRole('alert').innerText(), 'Invalid username or password. Check both and try again.', 'the password alone is refused as a wrong one');
+      const code = card.getByRole('textbox', { name: 'Authenticator code optional', exact: true });
+      await code.waitFor();
+      await shot(aliceKiosk, 'locked-sign-in-offers-code');
+      await card.getByLabel('Password', { exact: true }).fill(passwords.aliceReset);
+      await code.fill(await nextCode(ALICE, keys.alice, 'opening the password lock'));
+      await button(card, 'Sign in').click();
+      await signedIn(aliceKiosk, ALICE);
     });
 
     await step('h. disabling ends the open session and refuses sign-in', async () => {
