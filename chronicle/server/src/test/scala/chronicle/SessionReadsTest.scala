@@ -678,7 +678,7 @@ final class SessionReadsDummyTest extends SessionReadsContract(MemoryAdapter)
 final class SessionReadsPostgresTest extends SessionReadsContract(PostgresAdapter) {
   import ponygirls.auth.{IndexingChoice,IndexingPreferenceSql,IndexingService}
   // PostgreSQL-only: the in-memory archive has no indexing choice of an owner, so none changes under its reads.
-  test("Blackbox GoodCommunication: a read that can return indexed content is unavailable when an indexing choice changes while it runs, any owner's; a read of a view without a generation is answered") {
+  test("Blackbox GoodCommunication: a read that can return indexed content is unavailable when an owner's indexing is switched off or on while it runs, any owner's; a read of a view without a generation is answered, and so is any read across a choice that switches nothing") {
     PostgresAdapter.database(Fixtures.config()) { s =>
       val id=s.archive.ingest("a",request(List("first source text","second source text"))).sessionId
       val view=publish(s,claim(s)); val source=ContentView(1,None)
@@ -706,6 +706,21 @@ final class SessionReadsPostgresTest extends SessionReadsContract(PostgresAdapte
         ("searchSessionMessages of the source view",s.reader.searchSessionMessages("a",id,source,"source",None,10,_)),("readMessageContext of the source view",s.reader.readMessageContext("a",id,source,Span("m1",0,6),8,8,_)))
       unindexed.foreach { (name,read) => assertEquals(read(changing),read(ReadBudget.unrestricted),name) }
       assertEquals(changes,indexed.size+unindexed.size,"every read charged its budget, and so every read ran across a change")
+      // Owner c chooses what the policy gives it anyway, then leaves the choice to the policy again, and so on: every
+      // charge changes c's choice, c's indexing stays as it was, and no read is refused for it.
+      def preferences(c: java.sql.Connection) = IndexingPreferenceSql.store(c,IndexingService.Chronicle,s.config.indexingPolicy)
+      val same=if(s.db.transaction(c => preferences(c).get("c").enabled(s.config.indexingPolicy))) IndexingChoice.Enable else IndexingChoice.Disable
+      var choice=same; var choices=0
+      def choosing: ReadBudget = {
+        var fired=false
+        ReadBudget.admitted(new ReadAdmission { def consume(bytes: Long): Unit = if(!fired) {
+          fired=true; choices+=1
+          s.db.transaction { c => assertNotEquals(preferences(c).get("c").choice,choice); preferences(c).setChoice("c",choice); () }
+          choice=if(choice==same) IndexingChoice.Inherit else same
+        } })
+      }
+      indexed.foreach { (name,read) => assertEquals(read(choosing),read(ReadBudget.unrestricted),s"$name: a choice that switches nothing") }
+      assertEquals(choices,indexed.size)
     }
   }
 }
