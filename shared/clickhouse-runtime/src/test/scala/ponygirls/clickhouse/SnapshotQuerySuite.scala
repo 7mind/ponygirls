@@ -1,0 +1,172 @@
+package ponygirls.clickhouse
+
+import cats.effect.IO
+import cats.syntax.all.*
+import java.util.concurrent.CountDownLatch
+import scala.concurrent.duration.*
+
+/** An adapter's own `SELECT` at a unit's snapshot (`ReadView.select`) against the owned server: filters, orders,
+  * aggregates and joins over the typed columns see the unit's one state and, in a writing unit, its own rows. */
+final class SnapshotQuerySuite extends ServerSuite {
+  import Engines.await
+
+  private def job(key: String, state: String, attempts: Long, due: Long, audience: String*): Row =
+    Row("job", key, s"body of $key", Columns(state, "", attempts, 0, due, audience.toVector, Vector.empty))
+  private val Jobs = SnapshotTable("jobs", "job", "")
+  /** Queued jobs with at least so many attempts that an audience may see: how many, their attempts, their keys. */
+  private val Due = SnapshotQuery(
+    "SELECT count() AS jobs, sum(n1) AS attempts, arraySort(groupArray(key)) AS keys FROM jobs WHERE s1 = {state:String} AND n1 >= {least:Int64} AND has(a1, {label:String})",
+    List(Jobs), List("state" -> Parameter.Text("queued"), "least" -> Parameter.Whole(3), "label" -> Parameter.Text("x")))
+  private def due(unit: ReadView): (Long, Long, Vector[String]) = unit.select(Due)(row => (row.whole("jobs"), row.whole("attempts"), row.texts("keys"))).head
+  private def seed(engine: ClickHouseEngine): IO[Unit] =
+    // t/1 matches only by its first version, t/3 only by a version that is deleted afterwards.
+    engine.write(unit => List(job("t/1", "queued", 5, 100, "x"), job("t/2", "queued", 3, 300, "x", "y"), job("t/3", "queued", 9, 200, "x"), job("t/4", "queued", 7, 50, "y"),
+      job("u/5", "queued", 4, 10, "x")).foreach(unit.put)) *>
+      engine.write { unit => unit.put(job("t/1", "running", 1, 100, "x")); unit.delete("job", "t/3") }
+
+  store.test("a filter and an aggregate over the typed columns are of the unit's snapshot while another writer commits; an older version never matches") { db =>
+    run((Engines.engine(db, Engines.Units), Engines.engine(db, Engines.Units)).tupled.use { (engine, other) =>
+      val (reading, moved) = (new CountDownLatch(1), new CountDownLatch(1))
+      val listing = SnapshotQuery("SELECT key, n1, t1 FROM jobs WHERE s1 = 'queued' ORDER BY t1 DESC, key LIMIT 2", List(Jobs), Nil)
+      def list(unit: ReadView): Vector[(String, Long, Long)] = unit.select(listing)(row => (row.text("key"), row.whole("n1"), row.whole("t1")))
+      for {
+        _ <- seed(engine)
+        reader <- engine.read { unit =>
+          val before = (unit.head, due(unit), list(unit))
+          reading.countDown()
+          await(moved)
+          (before, (unit.head, due(unit), list(unit)))
+        }.start
+        _ <- IO.blocking(await(reading))
+        _ <- other.write { unit => unit.put(job("t/2", "running", 3, 300, "x")); unit.put(job("t/6", "queued", 8, 400, "x")); unit.delete("job", "u/5") }
+        _ <- IO(moved.countDown())
+        seen <- reader.joinWithNever
+        after <- engine.read(unit => (unit.head, due(unit), list(unit)))
+      } yield {
+        val old = (2L, (2L, 7L, Vector("t/2", "u/5")), Vector(("t/2", 3L, 300L), ("t/4", 7L, 50L)))
+        assertEquals(seen, (old, old))
+        assertEquals(after, (3L, (1L, 8L, Vector("t/6")), Vector(("t/6", 8L, 400L), ("t/4", 7L, 50L))))
+      }
+    })
+  }
+
+  store.test("in a writing unit a statement sees the unit's own puts and deletes, joined with a kind it did not touch; nobody else sees them before the commit") { db =>
+    run(Engines.engine(db, Engines.Units).use { engine =>
+      val (written, looked) = (new CountDownLatch(1), new CountDownLatch(1))
+      // The jobs of one tenant whose source is eligible: a join of two kinds, the first narrowed by its key prefix.
+      val eligible = SnapshotQuery("SELECT count() AS jobs, sum(mine.n1) AS attempts FROM mine INNER JOIN sources ON sources.key = mine.s2 WHERE sources.s1 = 'eligible' AND mine.s1 = 'queued'",
+        List(SnapshotTable("mine", "job", "t/"), SnapshotTable("sources", "source", "")), Nil)
+      def joined(unit: ReadView): (Long, Long) = unit.select(eligible)(row => (row.whole("jobs"), row.whole("attempts"))).head
+      def of(source: String)(row: Row): Row = row.copy(columns = row.columns.copy(s2 = source))
+      for {
+        _ <- engine.write { unit =>
+          List("a" -> "eligible", "b" -> "barred").foreach((key, state) => unit.put(Row("source", key, "", Columns.empty.copy(s1 = state))))
+          List(of("a")(job("t/1", "queued", 5, 0, "x")), of("a")(job("t/2", "queued", 3, 0, "x")), of("b")(job("t/3", "queued", 9, 0, "x")), of("a")(job("u/4", "queued", 7, 0, "x"))).foreach(unit.put)
+        }
+        writer <- engine.write { unit =>
+          val before = (due(unit), joined(unit))
+          unit.put(of("a")(job("t/5", "queued", 4, 0, "x")))
+          unit.delete("job", "t/1")
+          unit.put(of("a")(job("t/3", "queued", 9, 0, "x")))
+          written.countDown()
+          await(looked)
+          (before, (due(unit), joined(unit)))
+        }.start
+        _ <- IO.blocking(await(written))
+        outside <- engine.read(unit => (due(unit), joined(unit)))
+        _ <- IO(looked.countDown())
+        inside <- writer.joinWithNever
+        after <- engine.read(unit => (due(unit), joined(unit)))
+      } yield {
+        val committed = ((4L, 24L, Vector("t/1", "t/2", "t/3", "u/4")), (2L, 8L))
+        val own = ((4L, 23L, Vector("t/2", "t/3", "t/5", "u/4")), (3L, 16L))
+        assertEquals((outside, inside, after), (committed, (committed, own), own))
+      }
+    })
+  }
+
+  store.test("a statement reads staged rows through the stages its tables name, and no others") { db =>
+    val chunks = StagedTable("head_chunks", List(StagedColumn.Text("chunk_id"), StagedColumn.SearchableText("body"), StagedColumn.Text("provenance")))
+    def row(ordinal: Int, body: String): StagedRow = StagedRow(ordinal, List(StagedValue.Text(s"c$ordinal"), StagedValue.Text(body), StagedValue.Text("")))
+    // Sources whose published chunks hold a word, with how many of them do.
+    val search = SnapshotQuery("SELECT source, count() AS chunks FROM head_chunks WHERE namespace = 'ns' AND (source, stage) IN (SELECT key, body FROM heads) " +
+      "AND hasToken(lower(body), {word:String}) GROUP BY source ORDER BY source", List(SnapshotTable("heads", "head", "")), List("word" -> Parameter.Text("needle")))
+    run(ClickHouseEngine.resource(Engines.config(db, Engines.Units)).evalTap(_.createTables(List(chunks))).use { engine =>
+      def staged(source: String, bodies: String*): IO[Stage] = engine.staging { staging =>
+        val stage = staging.open(chunks, "ns", source)
+        stage.insert(bodies.zipWithIndex.map((body, ordinal) => row(ordinal, body)))
+        stage
+      }
+      for {
+        first <- staged("a", "a needle in hay", "hay", "another Needle")
+        _ <- staged("a", "needle needle needle")
+        second <- staged("b", "no such word")
+        unnamed <- staged("c", "a needle nothing names")
+        _ <- engine.write { unit => unit.put(Row("head", "a", unit.record(first), Columns.empty)); unit.put(Row("head", "b", unit.record(second), Columns.empty)) }
+        found <- engine.read(_.select(search)(row => row.text("source") -> row.whole("chunks")))
+        later <- engine.write { unit => unit.put(Row("head", "c", unit.record(unnamed), Columns.empty)); unit.delete("head", "a"); unit.select(search)(row => row.text("source") -> row.whole("chunks")) }
+      } yield assertEquals((found, later), (Vector("a" -> 2L), Vector("c" -> 1L)))
+    })
+  }
+
+  // Real time against the server's clock: the snapshot's deadline, given short through the engine's configuration.
+  store.test("a statement is refused after the snapshot's deadline, cannot write, and one that fails or cannot be read ends its unit") { db =>
+    val short = Engines.Units.copy(duration = 2.seconds)
+    def passed(instant: Long): Unit = while (db.rows("SELECT toUnixTimestamp64Milli(now64(3)) AS now").head.whole("now") <= instant) Thread.sleep(20)
+    def swallowing(unit: WriteView)(query: SnapshotQuery, decode: Record => Any): Unit = {
+      try unit.select(query)(decode) catch { case _: ClickHouseFailure => () }
+      unit.put(job("t/9", "queued", 1, 0, "x"))
+    }
+    val count = SnapshotQuery("SELECT count() AS jobs FROM jobs", List(Jobs), Nil)
+    run(Engines.over(db, short, db.wire(), new ManualPace).use { engine =>
+      for {
+        _ <- seed(engine)
+        expired <- Engines.code(engine.read { unit => passed(unit.stamp + 2000); unit.select(count)(_.whole("jobs")) })
+        refused <- engine.write(swallowing(_)(SnapshotQuery("SELECT nonsense( FROM jobs", List(Jobs), Nil), _.whole("jobs"))).attempt
+        unread <- Engines.code(engine.write(swallowing(_)(count, _.whole("another_column"))))
+        escaped <- engine.read(_.select(count)(identity)).map(records => intercept[IllegalStateException](records.head.whole("jobs")).getMessage)
+        thrown <- engine.read(_.select(count)(row => 1 / (row.whole("jobs") - 4))).attempt
+        writing <- engine.read(unit => intercept[IllegalArgumentException](unit.select(SnapshotQuery("INSERT INTO control SELECT * FROM jobs", List(Jobs), Nil))(identity)).getMessage)
+        kept <- engine.read(unit => (unit.head, unit.select(count)(_.whole("jobs"))))
+      } yield {
+        assertEquals(expired, Left("unit-too-long"))
+        assertEquals(refused.left.map { case failure: ClickHouseFailure => (failure.code, failure.exception) }, Left(("store-unavailable", Some(62))))
+        assertEquals((unread, escaped, writing), (Left("store-unavailable"), "a record is read inside its decoder", "requirement failed: a snapshot statement is one SELECT"))
+        assert(thrown.left.exists(_.isInstanceOf[ArithmeticException]), s"what the decoder throws of its own is passed on: $thrown")
+        assertEquals(kept, (2L, Vector(4L)), "no unit committed after a statement of its own failed")
+      }
+    })
+  }
+
+  test("a snapshot statement that declares no table, does not read one it declares, or uses a name of the engine's is refused") {
+    val jobs = List(Jobs)
+    List(SnapshotQuery("SELECT 1", Nil, Nil), SnapshotQuery("SELECT count() FROM job", jobs, Nil), SnapshotQuery("SELECT count() FROM jobs", jobs :+ SnapshotTable("sources", "source", ""), Nil),
+      SnapshotQuery("SELECT count() FROM jobs", List(Jobs, Jobs), Nil), SnapshotQuery("SELECT count() FROM control", List(SnapshotTable("control", "job", "")), Nil),
+      SnapshotQuery("SELECT count() FROM snapshot_x", List(SnapshotTable("snapshot_x", "job", "")), Nil), SnapshotQuery("SELECT count() FROM jobs", List(SnapshotTable("jobs", "commit", "")), Nil),
+      SnapshotQuery("SELECT count() FROM jobs WHERE n1 = {snapshot_head:UInt64}", jobs, List("snapshot_head" -> Parameter.Whole(1))),
+      SnapshotQuery("SELECT count() FROM jobs WHERE n1 = {a:Int64}", jobs, List("a" -> Parameter.Whole(1), "a" -> Parameter.Whole(2))),
+      SnapshotQuery("WITH 1 AS one SELECT count() FROM jobs", jobs, Nil), SnapshotQuery("selection FROM jobs", jobs, Nil), SnapshotQuery("SELECT 'lone \ud83d' FROM jobs", jobs, Nil))
+      .foreach(query => intercept[IllegalArgumentException](query.validate()))
+    SnapshotQuery("  select count() FROM jobs", jobs, List("least" -> Parameter.Whole(1))).validate()
+  }
+
+  test("a snapshot statement on the wire: its tables as common table expressions, the engine's parameters beside its own, the unit's rows as external tables, read-only") {
+    val at = Snapshot(7, 1000, 0, 61000)
+    val query = SnapshotQuery("SELECT count() AS c FROM mine, sources WHERE n1 > {least:Int64}", List(SnapshotTable("mine", "job", "t/"), SnapshotTable("sources", "source", "")), List("least" -> Parameter.Whole(3)))
+    val own = Vector[Change](Change.Put(job("t/1", "queued", 1, 0)), Change.Delete("job", "t/2"))
+    val statement = Statements.select(at, query, kind => if (kind == "job") own else Vector.empty)
+    def state(index: Int, versions: String): String =
+      "(SELECT key, newest.1 AS body, newest.2 AS s1, newest.3 AS s2, newest.4 AS n1, newest.5 AS n2, newest.6 AS t1, newest.7 AS a1, newest.8 AS a2 " +
+        s"FROM (SELECT key, argMax((body, s1, s2, n1, n2, t1, a1, a2, deleted), seq) AS newest FROM ($versions) GROUP BY key) WHERE newest.9 = 0)"
+    def committed(index: Int): String = "SELECT seq, key, deleted, body, s1, s2, n1, n2, toUnixTimestamp64Micro(t1) AS t1, a1, a2 FROM control " +
+      s"WHERE kind = {snapshot_kind_$index:String} AND startsWith(key, {snapshot_prefix_$index:String}) AND seq <= {snapshot_head:UInt64} " +
+      "AND (SELECT throwIf(now64(3) > fromUnixTimestamp64Milli({snapshot_deadline:Int64}), 'snapshot-expired')) = 0"
+    assertEquals(statement.text, "WITH mine AS " + state(0, committed(0) + " UNION ALL SELECT seq, key, deleted, body, s1, s2, n1, n2, t1, a1, a2 FROM snapshot_own_0 WHERE startsWith(key, {snapshot_prefix_0:String})") +
+      ", sources AS " + state(1, committed(1)) + " SELECT count() AS c FROM mine, sources WHERE n1 > {least:Int64} FORMAT JSONEachRow")
+    assertEquals(statement.parameters, List("least" -> Parameter.Whole(3), "snapshot_kind_0" -> Parameter.Text("job"), "snapshot_prefix_0" -> Parameter.Text("t/"),
+      "snapshot_kind_1" -> Parameter.Text("source"), "snapshot_prefix_1" -> Parameter.Text(""), "snapshot_head" -> Parameter.Whole(7), "snapshot_deadline" -> Parameter.Whole(61000)))
+    assertEquals(statement.settings, List("readonly" -> "2"))
+    val Payload.Tables(List(external)) = statement.payload: @unchecked
+    assertEquals((external.name, external.structure, new String(external.lines, java.nio.charset.StandardCharsets.UTF_8).linesIterator.size), ("snapshot_own_0", Rows.OverlayStructure, 2))
+  }
+}

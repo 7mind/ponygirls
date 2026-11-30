@@ -20,6 +20,7 @@ engine.staging[A](work: Staging => A): IO[A]                       // staging ou
 view.head; view.stamp                                              // the snapshot: the head and the server's clock
 view.get(kind, key): Option[Row]; view.range(KeyRange(kind, prefix, beyond, limit, reverse)): Vector[Row]
 view.staged(table, namespace, source, stage, from, limit): Vector[StagedRow]
+view.select(SnapshotQuery(text, tables: List[SnapshotTable(name, kind, prefix)], parameters))(decode: Record => A): Vector[A]
 view.put(Row(kind, key, body, Columns(s1, s2, n1, n2, t1, a1, a2))); view.delete(kind, key)
 view.relyOnLease(until); view.record(stage): String; view.staging.open(table, namespace, source): Stage
 stage.insert(rows: Seq[StagedRow]); stage.rows; stage.id
@@ -65,6 +66,26 @@ What it does not guarantee: nothing waits between processes (the later commit is
 The writers' queue and the readers' admission fail with the runtime's `RuntimeFailure`: `admission-full`,
 `admission-timeout`, `runtime-closed` (the unit did not start). What `work` threw is passed on; such a unit commits
 nothing.
+
+## An adapter's own statement
+
+`view.select(SnapshotQuery(text, tables, parameters))(decode)` runs one `SELECT` of the adapter at the unit's snapshot,
+in a reading and in a writing unit [5.5]. Each `SnapshotTable(name, kind, prefix)` is, under `name`, the unit's state of
+one kind: one row per key (`key`, `body`, `s1`, `s2`, `n1`, `n2`, `t1` in microseconds, `a1`, `a2`), its newest version
+at or before the head, without deleted keys, and with the unit's own puts and deletes in a writing unit. The engine
+writes the tables as common table expressions before the text, appends `FORMAT JSONEachRow`, and passes its own
+parameters (`snapshot_…`) beside the adapter's.
+
+- May assume: all tables, statements and reads of one unit are of one state; filters, orders, aggregates and joins are
+  exact and see newest versions only; text compares by its UTF-8 bytes.
+- Must not: read `control` or `incarnation` by name (no snapshot predicate there); read staged rows other than through
+  stages that rows of its declared tables name, in the same statement (I5); use the server's `now()` in place of
+  `view.stamp`. It cannot write: the statement runs with `readonly = 2`.
+- Limits: the deadline is enforced through the declared tables, so each must be read (the engine checks only that the
+  name occurs in the text); a declared table reads every version of its kind under its prefix, whatever the statement
+  filters; the statement carries its own `LIMIT`; a `Record` is read inside `decode`.
+- Fails `unit-too-long` after the deadline and `store-unavailable` otherwise, with the server's exception code when the
+  server refused the text (62 for a syntax error). Either ends the unit: it will not commit.
 
 ## The commit protocol
 
@@ -199,9 +220,9 @@ share only the table, a reader, five kills; bounded by counts of committed units
   superseded versions nor staged rows that nothing names.
 - Lease renewals outside the log [5.6], validation of read sets instead of refusal [5.4], several units in one block,
   several point reads in one statement [5.9].
-- Reads other than a key, a key range and one stage: no filter or order by the typed columns, no aggregate, no lexical
-  or semantic query. The typed columns are written and returned. An adapter's own statement at the unit's snapshot
-  (with the unit's own rows as `overlay`) needs an entry point that is not public yet.
+- Canned reads other than a key, a key range and one stage. Everything else (a filter, an order, an aggregate or a
+  join over the typed columns, a lexical or semantic query over staged rows) is an adapter's own statement through
+  `select`; the engine writes none of them.
 - Layout changes and their version [P5], a store epoch [P6], a replicated cluster [5.10], ClickHouse Cloud.
 - Logging and metrics. A commit in doubt, a used-up token and a void header are not reported anywhere but in the
   answers of the units.

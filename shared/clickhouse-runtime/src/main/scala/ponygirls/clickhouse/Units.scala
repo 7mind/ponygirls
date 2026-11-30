@@ -16,6 +16,39 @@ final case class KeyRange(kind: String, prefix: String, beyond: Option[String], 
   }
 }
 
+/** A table of a snapshot statement: under `name`, the rows of `kind` in the unit's state whose keys start with `prefix`
+  * (`""`: all of the kind). Its columns are `key String`, `body String`, `s1 String`, `s2 String`, `n1 Int64`,
+  * `n2 Int64`, `t1 Int64` (microseconds since the epoch), `a1 Array(String)`, `a2 Array(String)`: one row per key, its
+  * newest version at the snapshot; a deleted key has no row. */
+final case class SnapshotTable(name: String, kind: String, prefix: String) {
+  private[clickhouse] def validate(): Unit = {
+    require(name.matches(Endpoint.Identifier) && !name.startsWith(SnapshotQuery.Reserved) && !SnapshotQuery.Tables.contains(name), "invalid snapshot table name")
+    Rows.requireName(kind)
+    Rows.requireText(prefix)
+  }
+}
+
+/** An adapter's own `SELECT` at a unit's snapshot (design 5.5): a filter, an order, an aggregate or a join over the
+  * typed columns, a search over staged rows. `text` is one `SELECT` without a `FORMAT` clause; it reads the state
+  * through `tables`, by their names, and takes its values through `parameters` (`{name:Type}` in the text; names that
+  * start with `snapshot_` are the engine's). See [[ReadView.select]] for what it may assume and must not do. */
+final case class SnapshotQuery(text: String, tables: List[SnapshotTable], parameters: List[(String, Parameter)]) {
+  private[clickhouse] def validate(): Unit = {
+    Rows.requireText(text)
+    require(text.trim.matches("(?is)select\\s.*"), "a snapshot statement is one SELECT")
+    require(tables.nonEmpty, "a snapshot statement reads the state through its tables")
+    tables.foreach(_.validate())
+    require(tables.map(_.name).distinct.size == tables.size, "duplicate snapshot table")
+    tables.foreach(table => require(("\\b" + table.name + "\\b").r.findFirstIn(text).nonEmpty, "the statement does not read a table it declares"))
+    parameters.foreach((name, _) => require(name.matches(Endpoint.Identifier) && !name.startsWith(SnapshotQuery.Reserved), "invalid parameter name"))
+    require(parameters.map(_._1).distinct.size == parameters.size, "duplicate parameter")
+  }
+}
+object SnapshotQuery {
+  private[clickhouse] val Reserved = "snapshot_"
+  private[clickhouse] val Tables = Set("control", "incarnation")
+}
+
 /** What a unit of work reads: one state of the store, the state at the head the unit opened at (invariant I4: per kind
   * and key the version with the greatest slot not above the head, unless it is deleted).
   *
@@ -39,6 +72,33 @@ trait ReadView {
     * part of the unit's state only through a row of that state that names its stage (invariant I5): the caller passes
     * stage ids it read from such rows and no others. */
   def staged(table: StagedTable, namespace: String, source: String, stage: String, from: Long, limit: Int): Vector[StagedRow]
+  /** Runs the adapter's own `SELECT` at the unit's snapshot and reads each row of its answer by `decode`.
+    *
+    * What the statement may assume. Each table it declares is the unit's state of one kind: per key the newest version
+    * at or before the unit's head, without the keys whose newest version is a delete; in a writing unit, with the
+    * unit's own puts and deletes so far, which win. All tables of one statement, and all statements and reads of one
+    * unit, are of that one state, whatever commits meanwhile. Filters, orders, aggregates and joins over the declared
+    * tables are exact and are evaluated on those rows only: an older version never matches. Text compares and orders
+    * by its UTF-8 bytes.
+    *
+    * What it must not do. It must not read `control` or `incarnation` by their own names: without the snapshot's
+    * predicate it would see versions of other snapshots, deleted rows and headers. It may read a staged table by its
+    * name, but only the rows of stages that rows of its declared tables name, in the same statement (for example
+    * `WHERE (source, stage) IN (SELECT key, body FROM heads)`): rows under any other stage are not part of any state
+    * (invariant I5). It must not rely on the server's clock (`now()`): the unit's clock is [[stamp]], passed as a
+    * parameter. It cannot write: the statement runs read-only.
+    *
+    * Limits. The snapshot's deadline is enforced through the declared tables, so every declared table must be read
+    * (the engine checks only that its name occurs in the text). A declared table costs a read of every version of its
+    * kind under its prefix, whatever the statement then filters (design 5.5); only the prefix narrows it. The answer is
+    * bounded by the engine's answer bound: the statement carries its own `LIMIT`. A [[Record]] is read inside `decode`
+    * and not afterwards.
+    *
+    * Failures. `unit-too-long` after the snapshot's deadline. `store-unavailable` when the server or the network
+    * failed, when a row could not be read by `decode` ([[UnreadableAnswer]]), and when the server refused the statement
+    * (then with the server's exception code, for example 62 for a syntax error: that is the adapter's fault, reported
+    * the same way). Each of these ends the unit: it will not commit. What `decode` throws of its own is passed on. */
+  def select[A](query: SnapshotQuery)(decode: Record => A): Vector[A]
 }
 
 /** What a unit of work that may write does. Its writes are the unit's own until the commit: its later reads see them
@@ -135,7 +195,9 @@ private[clickhouse] object Statements {
   val Expired = 395
   /** A scalar subquery is evaluated whatever the rest of the statement selects (observed: a plain condition is not
     * when no row reaches it). */
-  private val Alive = "(SELECT throwIf(now64(3) > fromUnixTimestamp64Milli({deadline:Int64}), 'snapshot-expired')) = 0"
+  private def alive(deadline: String): String = s"(SELECT throwIf(now64(3) > fromUnixTimestamp64Milli({$deadline:Int64}), 'snapshot-expired')) = 0"
+  private val Alive = alive("deadline")
+  private val Own = "seq, key, deleted, body, s1, s2, n1, n2, t1, a1, a2"
   private val Version = "seq, key, deleted, body, s1, s2, n1, n2, toUnixTimestamp64Micro(t1) AS t1, a1, a2"
 
   /** The head (the newest header, void or not) and the server's clock, in one statement (design 5.2 step 1). */
@@ -173,12 +235,33 @@ private[clickhouse] object Statements {
     val direction = if (range.reverse) "DESC" else "ASC"
     val keys = "startsWith(key, {prefix:String})" + range.beyond.fold("")(_ => if (range.reverse) " AND key < {beyond:String}" else " AND key > {beyond:String}")
     val committed = s"SELECT $Version FROM control WHERE kind = {kind:String} AND $keys AND seq <= {head:UInt64} AND $Alive"
-    val versions = if (own.isEmpty) committed else s"$committed UNION ALL SELECT seq, key, deleted, body, s1, s2, n1, n2, t1, a1, a2 FROM overlay WHERE $keys"
+    val versions = if (own.isEmpty) committed else s"$committed UNION ALL SELECT $Own FROM overlay WHERE $keys"
     Statement(
       s"SELECT key, body, s1, s2, n1, n2, t1, a1, a2 FROM (SELECT * FROM ($versions) ORDER BY key $direction, seq DESC LIMIT 1 BY key) WHERE deleted = 0 ORDER BY key $direction LIMIT {limit:UInt64} FORMAT JSONEachRow",
       List("kind" -> Parameter.Text(range.kind), "prefix" -> Parameter.Text(range.prefix), "limit" -> Parameter.Whole(range.limit.toLong)) ++
         range.beyond.map(key => "beyond" -> Parameter.Text(key)) ++ snapshot(at),
-      Nil, if (own.isEmpty) Payload.Alone else Payload.Table("overlay", Rows.OverlayStructure, Rows.overlay(at.head + 1, own)))
+      Nil, if (own.isEmpty) Payload.Alone else Payload.Tables(List(ExternalTable("overlay", Rows.OverlayStructure, Rows.overlay(at.head + 1, own)))))
+  }
+
+  /** An adapter's statement at the snapshot: each declared table is a common table expression, the newest version per
+    * key over the committed versions of its kind and the unit's own (which travel as `snapshot_own_<n>`), without the
+    * deleted keys. The aggregation by key keeps a filter of the statement above it: it is evaluated on newest versions
+    * only. The statement runs read-only (`readonly = 2` still takes settings and external data). */
+  def select(at: Snapshot, query: SnapshotQuery, own: String => Vector[Change]): Statement = {
+    val tables = query.tables.zipWithIndex.map { (table, index) =>
+      val mine = own(table.kind)
+      val keys = s"startsWith(key, {snapshot_prefix_$index:String})"
+      val committed = s"SELECT $Version FROM control WHERE kind = {snapshot_kind_$index:String} AND $keys AND seq <= {snapshot_head:UInt64} AND ${alive("snapshot_deadline")}"
+      val versions = if (mine.isEmpty) committed else s"$committed UNION ALL SELECT $Own FROM snapshot_own_$index WHERE $keys"
+      val state = "SELECT key, newest.1 AS body, newest.2 AS s1, newest.3 AS s2, newest.4 AS n1, newest.5 AS n2, newest.6 AS t1, newest.7 AS a1, newest.8 AS a2 " +
+        s"FROM (SELECT key, argMax((body, s1, s2, n1, n2, t1, a1, a2, deleted), seq) AS newest FROM ($versions) GROUP BY key) WHERE newest.9 = 0"
+      val parameters = List(s"snapshot_kind_$index" -> Parameter.Text(table.kind), s"snapshot_prefix_$index" -> Parameter.Text(table.prefix))
+      (s"${table.name} AS ($state)", parameters, Option.when(mine.nonEmpty)(ExternalTable(s"snapshot_own_$index", Rows.OverlayStructure, Rows.overlay(at.head + 1, mine))))
+    }
+    val external = tables.flatMap(_._3)
+    Statement(s"WITH ${tables.map(_._1).mkString(", ")} ${query.text.trim} FORMAT JSONEachRow",
+      query.parameters ++ tables.flatMap(_._2) ++ List("snapshot_head" -> Parameter.Whole(at.head), "snapshot_deadline" -> Parameter.Whole(at.deadline)),
+      List("readonly" -> "2"), if (external.isEmpty) Payload.Alone else Payload.Tables(external))
   }
 
   /** One staged `INSERT` under a token of its own, with one thread as the commit (design 2.7: threads derived from the
@@ -218,6 +301,8 @@ private[clickhouse] final class Reads(client: ClickHouseClient, at: Snapshot) {
   private def row(kind: String, record: Record): Row = Row(kind, record.text("key"), record.text("body"), Columns(record.text("s1"), record.text("s2"),
     record.whole("n1"), record.whole("n2"), record.whole("t1"), record.texts("a1"), record.texts("a2")))
 
+  def select[A](query: SnapshotQuery, own: String => Vector[Change])(decode: Record => A): Vector[A] =
+    rows(Statements.select(at, query, own))(record => try decode(record) finally record.close())
   def point(kind: String, key: String): Option[Row] =
     rows(Statements.point(at, kind, key))(record => (record.whole("deleted"), row(kind, record))).headOption.collect { case (0, found) => found }
   def range(range: KeyRange, own: Vector[Change]): Vector[Row] = rows(Statements.range(at, range, own))(row(range.kind, _))
@@ -266,6 +351,11 @@ private[clickhouse] final class UnitView(reads: Reads, at: Snapshot, val staging
   def staged(table: StagedTable, namespace: String, source: String, stage: String, from: Long, limit: Int): Vector[StagedRow] = {
     live()
     reads.staged(table, namespace, source, stage, from, limit)
+  }
+  def select[A](query: SnapshotQuery)(decode: Record => A): Vector[A] = {
+    live()
+    query.validate()
+    reads.select(query, kind => own.values.filter(_.kind == kind).toVector)(decode)
   }
   def put(row: Row): Unit = {
     mine()

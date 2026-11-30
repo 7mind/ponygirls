@@ -36,10 +36,13 @@ enum Payload {
   /** The rows of an `INSERT … FORMAT JSONEachRow`: one JSON object per line. One request body is one block and one part
     * up to the limits of design 2.1; the caller keeps below them. */
   case Rows(lines: Array[Byte])
-  /** Rows the statement reads as the table `name` (external data: a unit's own writes, design 5.5), `JSONEachRow` with
-    * the given column structure. */
-  case Table(name: String, structure: String, lines: Array[Byte])
+  /** Rows the statement reads as tables (external data: a unit's own writes, design 5.5). */
+  case Tables(tables: List[ExternalTable])
 }
+
+/** Rows that travel beside a statement and are read by it as the table `name`: `JSONEachRow` lines with the given
+  * column structure. */
+final case class ExternalTable(name: String, structure: String, lines: Array[Byte])
 
 /** One statement: its text with `{name:Type}` placeholders, their values, its own settings and its payload. A `SELECT`
   * ends in `FORMAT JSONEachRow`. */
@@ -101,7 +104,13 @@ final class UnreadableAnswer private[clickhouse] (what: String) extends RuntimeE
   * strings.
   */
 final class Record private (fields: JsonObject) {
-  private def field(name: String): Json = fields(name).getOrElse(throw new UnreadableAnswer(s"column $name is absent from the answer"))
+  private var open = true
+  /** After the decoder of a snapshot statement returned, its record is not read any more. */
+  private[clickhouse] def close(): Unit = open = false
+  private def field(name: String): Json = {
+    if (!open) throw new IllegalStateException("a record is read inside its decoder")
+    fields(name).getOrElse(throw new UnreadableAnswer(s"column $name is absent from the answer"))
+  }
   def text(name: String): String = field(name).asString.getOrElse(wrong(name))
   def whole(name: String): Long = {
     val value = field(name)
@@ -158,12 +167,15 @@ final class ClickHouseClient(wire: Wire, database: String, limits: StatementLimi
     val request = statement.payload match {
       case Payload.Alone => WireRequest(query, statement.text.getBytes(StandardCharsets.UTF_8), None, within)
       case Payload.Rows(lines) => WireRequest(("query" -> statement.text) :: query, lines, None, within)
-      case Payload.Table(name, structure, lines) =>
-        val head = s"--${ClickHouseClient.Boundary}\r\nContent-Disposition: form-data; name=\"$name\"; filename=\"$name\"\r\n\r\n"
-        val tail = s"\r\n--${ClickHouseClient.Boundary}--\r\n"
-        val body = head.getBytes(StandardCharsets.UTF_8) ++ lines ++ tail.getBytes(StandardCharsets.UTF_8)
-        val table = List("query" -> statement.text, name + "_structure" -> structure, name + "_format" -> "JSONEachRow")
-        WireRequest(table ++ query, body, Some("multipart/form-data; boundary=" + ClickHouseClient.Boundary), within)
+      case Payload.Tables(tables) =>
+        require(tables.nonEmpty && tables.forall(_.name.matches(Endpoint.Identifier)), "invalid external table")
+        val parts = tables.map { table =>
+          s"--${ClickHouseClient.Boundary}\r\nContent-Disposition: form-data; name=\"${table.name}\"; filename=\"${table.name}\"\r\n\r\n".getBytes(StandardCharsets.UTF_8) ++
+            table.lines ++ "\r\n".getBytes(StandardCharsets.UTF_8)
+        }
+        val body = parts.reduce(_ ++ _) ++ s"--${ClickHouseClient.Boundary}--\r\n".getBytes(StandardCharsets.UTF_8)
+        val named = tables.flatMap(table => List(table.name + "_structure" -> table.structure, table.name + "_format" -> "JSONEachRow"))
+        WireRequest(("query" -> statement.text) :: named ++ query, body, Some("multipart/form-data; boundary=" + ClickHouseClient.Boundary), within)
     }
     val answer = try wire.send(request) catch { case lost: WireLost => return Answer.Lost(lost.reason) }
     Answer.of(answer)(read)
