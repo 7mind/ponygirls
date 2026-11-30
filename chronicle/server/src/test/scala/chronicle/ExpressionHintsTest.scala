@@ -5,7 +5,7 @@ import io.circe.Json
 import java.nio.charset.StandardCharsets.UTF_8
 import java.time.{Instant,ZoneOffset}
 import java.time.format.DateTimeFormatter
-import java.util.{Locale,UUID}
+import java.util.UUID
 
 private object HintTestData {
   val now=Instant.parse("2026-10-26T12:00:00Z")
@@ -34,22 +34,6 @@ private object HintTestData {
       head(6,"c","disabled/child",List("disabled-c"),Nil,Nil),head(7,"a","purged",List("purged-project"),Nil,List("purged-published")).copy(tombstone=true))
     val jobs=List(Job(id(101),id(1),2,target,"current-reason"),Job(id(102),id(1),1,target,"historical-reason"),Job(id(103),id(1),2,"obsolete-profile","obsolete-reason"),Job(id(104),id(2),1,target,"orphan-reason"),Job(id(105),id(3),1,target,"wildcard-reason"),Job(id(106),id(4),1,target,"percent-reason"),Job(id(107),id(5),1,target,"private-reason"),Job(id(108),id(7),1,target,"purged-reason"))
     Seed(heads,jobs,List(Report("a","base",now),Report("a","base/episode",now),Report("a","percent%",now),Report("a","report-only",now),Report("b","orphan",now)),List("a","b","c"),Set("c"),Set.empty)
-  }
-  private val caseIgnorableCategories=Set[Int](Character.NON_SPACING_MARK,Character.ENCLOSING_MARK,Character.FORMAT,Character.MODIFIER_LETTER,Character.MODIFIER_SYMBOL)
-  private val caseIgnorablePunctuation="'’‘.:··״‧՟﹒﹕：．＇︓".codePoints().toArray.toSet
-  def fold(value: String): String = {
-    val points=value.codePoints().toArray
-    def cased(position: Int,step: Int): Boolean = {
-      var at=position
-      while(at>=0 && at<points.length && (caseIgnorableCategories.contains(Character.getType(points(at))) || caseIgnorablePunctuation.contains(points(at)))) at+=step
-      at>=0 && at<points.length && (Character.isLowerCase(points(at)) || Character.isUpperCase(points(at)) || Character.isTitleCase(points(at)))
-    }
-    val result=new java.lang.StringBuilder
-    points.indices.foreach { n =>
-      // JVM contextual sigma uses word boundaries; PostgreSQL skips Unicode Case_Ignorable scalars.
-      result.appendCodePoint(if(points(n)=='Σ') { if(cased(n-1,-1) && !cased(n+1,1)) 'ς' else 'σ' } else points(n))
-    }
-    result.toString.toLowerCase(Locale.ROOT)
   }
   def compare(left: String,right: String): Int = {
     val a=left.codePoints().toArray; val b=right.codePoints().toArray
@@ -181,6 +165,19 @@ abstract class ExpressionHintsContract(adapter: StoreAdapter) extends munit.FunS
       assert(all.contains("é") && all.contains("e\u0301"))
     }
   }
+  test("Blackbox Atomic/GoodCommunication specified: a sigma's form is the fold's in a candidate and in a prefix, also where the JVM's lower case gives the other") {
+    // The JVM reads a sigma's word; the fold reads the code points beside it (TextFold.fold). The two differ on both capitals.
+    val projects=List("Α1Σ","α1ς","ΟΣ_ΑΒ","οσ_αβ")
+    val heads=projects.zipWithIndex.map { case (value,n) => head(n+1,"a","sigma-"+n,List(value),Nil,Nil) }
+    fixture(seed.copy(heads=heads,jobs=Nil,reports=Nil)) { f =>
+      assertEquals(labels(f,"a",archive,"project:α1σ"),List("Α1Σ"))
+      assertEquals(labels(f,"a",archive,"project:α1ς"),List("α1ς"))
+      assertEquals(labels(f,"a",archive,"project:Α1Σ"),List("Α1Σ"))
+      assertEquals(labels(f,"a",archive,"project:ος"),List("ΟΣ_ΑΒ"))
+      assertEquals(labels(f,"a",archive,"project:οσ"),List("οσ_αβ"))
+      assertEquals(labels(f,"a",archive,"project:"),List("α1ς","Α1Σ","ΟΣ_ΑΒ","οσ_αβ"))
+    }
+  }
   test("Blackbox Atomic/GoodCommunication specified: opaque empty, long, control and Unicode identities/filter IDs are retained, while uninsertable whole values are omitted observably") {
     val owners=List("","o"*50000,"o"*50000+"x","🙂é\t\n\u0001", "é","e\u0301")
     val heads=owners.zipWithIndex.map { case (owner,n) => head(n+1,owner,"collector-"+n,List("owned-"+n),Nil,Nil) }
@@ -268,9 +265,9 @@ private final class DummyHints(initial: HintTestData.Seed) extends HintFixture {
           }}
         }
       }}
-      val matched=universe.distinct.filter(value => fold(value).startsWith(fold(prefix)))
+      val matched=universe.distinct.filter(value => TextFold.fold(value).startsWith(TextFold.fold(prefix)))
       val bounded=matched.filter(value => value.nonEmpty && value.getBytes(UTF_8).length<=512).sortWith { (a,b) =>
-        val folded=compare(fold(a),fold(b))
+        val folded=compare(TextFold.fold(a),TextFold.fold(b))
         if(folded!=0) folded<0 else compare(a,b)<0
       }
       HintValues(now,bounded.take(limit),bounded.size!=matched.size)
