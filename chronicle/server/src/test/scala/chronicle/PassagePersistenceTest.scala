@@ -4,25 +4,13 @@ import chronicle.api.*
 import java.util.UUID
 import java.nio.charset.StandardCharsets.UTF_8
 
-trait PassagePersistenceFixture {
-  def archive: SessionArchive
-  def reader: PassageReader
-  def catalog: IndexProfileCatalog
-  def chunks(reader: String,id: UUID,view: ContentView): ChunksResult
-  def raw(reader: String,id: UUID,revision: Int): RawResult
-  def share(): Unit
-  def revoke(): Unit
-  def disableReader(): Unit
-  def purge(id: UUID): Unit
-  /** Runs `body` while the generation carries an old-format label without being retired (a leftover), then restores it. */
-  def leftover(generation: UUID)(body: => Unit): Unit
-  def transition(owner: String): Unit
-}
-abstract class PassagePersistenceContract extends munit.FunSuite {
+abstract class PassagePersistenceContract(adapter: StoreAdapter) extends munit.FunSuite {
   import ProblemPublicationFixtures.*
-  def withFixture(f: PassagePersistenceFixture => Unit): Unit
-  private def claim(f: PassagePersistenceFixture,owner: String): Claim = f.archive.claim(f.catalog.knownProfiles,ClaimScope.Owner(owner),300).get
-  private def publish(f: PassagePersistenceFixture,request: IngestRequest): (IngestReceipt,Claim,ProblemsPublication,ContentView) = {
+  /** Every case starts after a confirmed rebuild of owner a, made while a's archive is empty: a's claims then carry a target
+    * epoch other than the default 0 and a rebuild request without members exists, also in the cases that rebuild nothing. */
+  def withFixture(f: ContractStore => Unit): Unit = adapter.store(Fixtures.config()) { store => store.rebuild("a"); f(store) }
+  private def claim(f: ContractStore,owner: String): Claim = f.archive.claim(f.catalog.knownProfiles,ClaimScope.Owner(owner),300).get
+  private def publish(f: ContractStore,request: IngestRequest): (IngestReceipt,Claim,ProblemsPublication,ContentView) = {
     val receipt=f.archive.ingest("a",request); val current=claim(f,"a"); val publication=topics(current)
     assert(f.archive.publishProblems(current,publication))
     (receipt,current,publication,f.archive.session("a",receipt.sessionId).view)
@@ -34,7 +22,7 @@ abstract class PassagePersistenceContract extends munit.FunSuite {
     assertEquals(f.raw("a",receipt.sessionId,1).files,original.files)
     assertEquals(intercept[DomainError](source("b",view)).code,"not-found")
     assertEquals(intercept[DomainError](f.raw("b",receipt.sessionId,1)).code,"not-found")
-    f.share(); assertEquals(source("b",view),original.messages.head.text)
+    f.share("a","b"); assertEquals(source("b",view),original.messages.head.text)
     val revised=HistorianFixtures.next(original); val updated=f.archive.ingest("a",revised)
     assertEquals(updated.sessionId,receipt.sessionId)
     val current=claim(f,"a"); assert(f.archive.publishProblems(current,oneProblem(current)))
@@ -43,7 +31,7 @@ abstract class PassagePersistenceContract extends munit.FunSuite {
     assertEquals(source("b",view),original.messages.head.text)
     assertEquals(f.raw("b",receipt.sessionId,1).files,original.files)
     assertEquals(f.raw("b",receipt.sessionId,2).files,revised.files)
-    f.revoke()
+    f.revokeSharing("a","b")
     List(view,latest).foreach(selected => assertEquals(intercept[DomainError](source("b",selected)).code,"not-found"))
     List(1,2).foreach(revision => assertEquals(intercept[DomainError](f.raw("b",receipt.sessionId,revision)).code,"not-found"))
   }}
@@ -128,7 +116,7 @@ abstract class PassagePersistenceContract extends munit.FunSuite {
     val view=f.archive.session("b",old.sessionId).view
     assertEquals(f.reader.passages("b",old.sessionId,0,100,Some(view)).format,PassageFormat.ContextAwareProblems)
     assert(f.chunks("b",old.sessionId,view).chunks.nonEmpty)
-    f.transition("b")
+    f.rebuild("b")
     assertEquals(f.archive.session("b",old.sessionId).view,view)
     val replacement=claim(f,"b"); assert(f.archive.publishProblems(replacement,oneProblem(replacement)))
     assertEquals(f.reader.passages("b",old.sessionId,0,100,None).format,PassageFormat.ContextAwareProblems)
@@ -156,12 +144,12 @@ abstract class PassagePersistenceContract extends munit.FunSuite {
   }}
   test("BG/GoodCommunication: sharing revocation, disabled reader and purge reauthorize every pinned metadata/span read") { withFixture { f =>
     val (receipt,_,_,view)=publish(f,request(List("A🙂"))); val passage=f.reader.passages("a",receipt.sessionId,0,100,Some(view)).passages.head
-    f.share(); assertEquals(f.reader.passages("b",receipt.sessionId,0,100,Some(view)).total,1L)
+    f.share("a","b"); assertEquals(f.reader.passages("b",receipt.sessionId,0,100,Some(view)).total,1L)
     assertEquals(f.reader.passageSpans("b",receipt.sessionId,passage.id,0,100,Some(view)).total,1L)
-    f.revoke()
+    f.revokeSharing("a","b")
     assertEquals(intercept[DomainError](f.reader.passages("b",receipt.sessionId,0,100,Some(view))).code,"not-found")
     assertEquals(intercept[DomainError](f.reader.passageSpans("b",receipt.sessionId,passage.id,0,100,Some(view))).code,"not-found")
-    f.share(); f.disableReader()
+    f.share("a","b"); f.disable("b")
     assertEquals(intercept[DomainError](f.reader.passages("b",receipt.sessionId,0,100,Some(view))).code,"not-found")
     f.purge(receipt.sessionId)
     assertEquals(intercept[DomainError](f.reader.passages("a",receipt.sessionId,0,100,Some(view))).code,"not-found")
@@ -174,7 +162,7 @@ abstract class PassagePersistenceContract extends munit.FunSuite {
     List(current.copy(owner="b"),current.copy(fence=current.fence+1),current.copy(targetEpoch=current.targetEpoch+1),current.copy(jobId=UUID.randomUUID())).foreach { bad =>
       assert(!f.archive.publishProblems(bad,publication))
     }
-    f.archive.ingest("a",original.copy(requestId=UUID.randomUUID(),expectedRevision=1)); f.transition("a")
+    f.archive.ingest("a",original.copy(requestId=UUID.randomUUID(),expectedRevision=1)); f.rebuild("a")
     assert(!f.archive.publishProblems(current,publication)); assertEquals(f.archive.session("a",receipt.sessionId).indexedRevision,None)
     val fresh=claim(f,"a"); assertEquals(fresh.revision,2); assert(f.archive.publishProblems(fresh,oneProblem(fresh)))
     val expired=f.archive.ingest("a",request(List("A expired")))
@@ -196,37 +184,5 @@ abstract class PassagePersistenceContract extends munit.FunSuite {
     assertEquals(f.chunks("a",receipt.sessionId,view),chunks)
   }}
 }
-final class PassagePersistenceDummyTest extends PassagePersistenceContract {
-  def withFixture(f: PassagePersistenceFixture => Unit): Unit = {
-    val config=Fixtures.config(); val profiles=IndexProfileCatalog.current(config)
-    val value=new DummyArchive(config,profiles); value.retainTarget("b",config.profile)
-    f(new PassagePersistenceFixture {
-      val archive: SessionArchive=value; val reader: PassageReader=value; val catalog: IndexProfileCatalog=profiles
-      def chunks(reader: String,id: UUID,view: ContentView): ChunksResult=value.pageChunks(reader,id,0,100,Some(view))
-      def raw(reader: String,id: UUID,revision: Int): RawResult=value.raw(reader,id,Some(revision))
-      def share(): Unit=value.share("a","b")
-      def revoke(): Unit=value.revokeSharing("a","b")
-      def disableReader(): Unit=value.setEnabled("b",false)
-      def purge(id: UUID): Unit=value.purge(id)
-      def leftover(generation: UUID)(body: => Unit): Unit=value.leftover(generation)(body)
-      def transition(owner: String): Unit={ val plan=value.preview(owner); value(owner,UUID.randomUUID(),plan.targetProfile,plan.selectionHash,true); () }
-    })
-  }
-}
-final class PassagePersistencePostgresTest extends PassagePersistenceContract {
-  def withFixture(f: PassagePersistenceFixture => Unit): Unit = OwnerProfilePostgres.withDatabase { (config,db,value,profiles) =>
-    val service=new PostgresOwnerReindex(db); val plan=service.preview("a"); service("a",UUID.randomUUID(),plan.targetProfile,plan.selectionHash,true)
-    val group=UUID.randomUUID()
-    f(new PassagePersistenceFixture {
-      val archive: SessionArchive=value; val reader: PassageReader=value; val catalog: IndexProfileCatalog=profiles
-      def chunks(reader: String,id: UUID,view: ContentView): ChunksResult=value.pageChunks(reader,id,0,100,Some(view))
-      def raw(reader: String,id: UUID,revision: Int): RawResult=value.raw(reader,id,Some(revision))
-      def share(): Unit=db.transaction { c => Sql.exec(c,"INSERT INTO ch_groups VALUES(?,'a','synthetic') ON CONFLICT DO NOTHING",group); Sql.exec(c,"INSERT INTO ch_members VALUES(?,'a'),(?,'b') ON CONFLICT DO NOTHING",group,group); () }
-      def revoke(): Unit=db.transaction { c => Sql.exec(c,"DELETE FROM ch_members WHERE group_id=? AND user_id='b'",group); () }
-      def disableReader(): Unit=db.transaction { c => Sql.exec(c,"UPDATE ch_users SET enabled=false WHERE id='b'"); () }
-      def purge(id: UUID): Unit={ val auth=new Auth(db,config); val owner=auth.browser(Fixtures.signIn(auth,LoginRequest("a","synthetic"))._2); auth.mutate(owner,ClientEnvelope(UUID.randomUUID(),Operation.Purge(id))); () }
-      def leftover(generation: UUID)(body: => Unit): Unit=Fixtures.leftover(db,generation)(body)
-      def transition(owner: String): Unit={ val plan=service.preview(owner); service(owner,UUID.randomUUID(),plan.targetProfile,plan.selectionHash,true); () }
-    })
-  }
-}
+final class PassagePersistenceDummyTest extends PassagePersistenceContract(MemoryAdapter)
+final class PassagePersistencePostgresTest extends PassagePersistenceContract(PostgresAdapter)

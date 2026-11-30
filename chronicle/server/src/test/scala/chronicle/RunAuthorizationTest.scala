@@ -121,28 +121,14 @@ final class DummyRunAuthorizationTest extends RunAuthorizationContract {
 
 final class PostgresRunAuthorizationTest extends RunAuthorizationContract {
   def withFixture(f: RunAuthorizationFixture => IO[Unit]): Unit = withDatabaseFixture((fixture,_) => f(fixture))
-  private def withDatabaseFixture(f: (RunAuthorizationFixture,Database) => IO[Unit]): Unit = {
-    if(!sys.env.contains("CHRONICLE_TEST_JDBC")) {
-      Check(!sys.env.contains("CHRONICLE_REQUIRE_POSTGRES"),"test","PostgreSQL required")
-      assume(false,"PostgreSQL explicitly skipped: use scripts/test-postgres.sh")
-    }
-    val config=Fixtures.config()
-    val db=new Database(config,IndexProfileCatalog.current(config))
-    db.initialize()
-    db.transaction { c =>
-      Sql.exec(c,"TRUNCATE ch_sources,ch_groups,ch_sessions CASCADE")
-      config.users.foreach(user => Sql.exec(c,"UPDATE ch_owner_targets SET profile=?,epoch=0 WHERE owner=?",config.profile,user.id))
-    }
+  private def withDatabaseFixture(f: (RunAuthorizationFixture,Database) => IO[Unit]): Unit = PostgresAdapter.database(Fixtures.config()) { store =>
+    val config=store.config; val db=store.db
     val auth=new Auth(db,config)
-    val archive=new PostgresArchive(db,config)
+    val archive=store.postgres
     val original=Fixtures.snapshot()
     val source=archive.ingest("a",original)
     assert(archive.publish(archive.claim(archive.knownProfiles,ClaimScope.Owner("a"),300).get,Nil))
-    val group=UUID.randomUUID()
-    db.transaction { c =>
-      Sql.exec(c,"INSERT INTO ch_groups VALUES(?,?,?)",group,"a","synthetic sharing")
-      Sql.exec(c,"INSERT INTO ch_members VALUES(?,?),(?,?)",group,"a",group,"b")
-    }
+    store.share("a","b")
     val reader=auth.browser(Fixtures.signIn(auth,LoginRequest("b","synthetic"))._2)
     val owner=auth.browser(Fixtures.signIn(auth,LoginRequest("a","synthetic"))._2)
     assertEquals(archive.session("b",source.sessionId).ownerId,"a")
@@ -151,18 +137,13 @@ final class PostgresRunAuthorizationTest extends RunAuthorizationContract {
       def authorization: RunAuthorization = authority
       def identity: Identity = reader
       def revokeSession(): IO[Unit] = IO.blocking(auth.logout(reader))
-      def revokeSharing(): IO[Unit] = IO.blocking(db.transaction { c =>
-        Sql.exec(c,"DELETE FROM ch_members WHERE group_id=? AND user_id=?",group,"b"); ()
-      })
-      def restoreSharing(): IO[Unit] = IO.blocking(db.transaction { c =>
-        Sql.exec(c,"INSERT INTO ch_members VALUES(?,?)",group,"b"); ()
-      })
+      def revokeSharing(): IO[Unit] = IO.blocking(store.revokeSharing("a","b"))
+      def restoreSharing(): IO[Unit] = IO.blocking(store.share("a","b"))
+      // The statement trigger's path: PostgreSQL only.
       def truncateSharing(): IO[Unit] = IO.blocking(db.transaction { c =>
         Sql.exec(c,"TRUNCATE ch_members"); ()
       })
-      def disableReader(): IO[Unit] = IO.blocking(db.transaction { c =>
-        Sql.exec(c,"UPDATE ch_users SET enabled=false WHERE id=?","b"); ()
-      })
+      def disableReader(): IO[Unit] = IO.blocking(store.disable("b"))
       def purgeSource(): IO[Unit] = IO.blocking {
         auth.mutate(owner,ClientEnvelope(UUID.randomUUID(),Operation.Purge(source.sessionId))); ()
       }
@@ -170,7 +151,7 @@ final class PostgresRunAuthorizationTest extends RunAuthorizationContract {
         archive.ingest("a",original.copy(requestId=UUID.randomUUID(),expectedRevision=1,metadata=original.metadata.copy(title="new synthetic head"))); ()
       }
     }
-    try f(fixture,db).unsafeRunSync() finally db.close()
+    f(fixture,db).unsafeRunSync()
   }
 
   test("GoodCommunication: ordinary database startup registers the authorization epoch migration") { withDatabaseFixture { (_,db) =>

@@ -11,16 +11,6 @@ extension (archive: SessionArchive) {
     if(published) archive.retire(claim)
     published
   }
-  /** The head revision as it was stored (no production read materializes a whole revision). */
-  def headSnapshot(reader: String,id: java.util.UUID): IngestRequest = archive match {
-    case postgres: PostgresArchive => postgres.db.transaction { c =>
-      postgres.authorized(c,reader,id)
-      val revision=Sql.one(c,"SELECT revision FROM ch_sources WHERE id=?",id)(_.getInt(1)).get
-      RevisionContent.request(c,RevisionContent.resolve(c,id,revision).get)
-    }
-    case dummy: DummyArchive => dummy.headSnapshot(reader,id)
-    case other => throw new AssertionError(s"no stored head snapshot for ${other.getClass.getName}")
-  }
 }
 /** Message fetching without an admission or a per-message bound (production fetching is the Worker's). */
 object TestFetch {

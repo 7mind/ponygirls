@@ -5,20 +5,11 @@ import cats.effect.unsafe.implicits.global
 import java.util.UUID
 import java.util.concurrent.{CountDownLatch,TimeUnit}
 
-trait MessageSearchFixture {
-  def archive: SessionArchive
-  def reader: MessageSearchReader
-  def share(): Unit
-  def revoke(): Unit
-  def disableReader(): Unit
-  def disableOwner(): Unit
-  def purge(id: UUID): Unit
-}
 // Specified-origin: one behavioral blackbox contract, dummy and controllable PostgreSQL legs.
-abstract class SessionMessageSearchContract extends munit.FunSuite {
-  def withFixture(f: MessageSearchFixture => Unit): Unit
+abstract class SessionMessageSearchContract(adapter: StoreAdapter) extends munit.FunSuite {
+  def withFixture(f: ContractStore => Unit): Unit = adapter.store(Fixtures.config())(f)
   private def request(texts: List[String]): IngestRequest = Fixtures.snapshot().copy(messages=texts.zipWithIndex.map { (text,i) => Message(s"m$i",None,"user",text,None,2) })
-  private def find(f: MessageSearchFixture,id: UUID,view: ContentView,q: String,cursor: Option[String],reader: String,limit: Int): SessionMessageSearchResult =
+  private def find(f: ContractStore,id: UUID,view: ContentView,q: String,cursor: Option[String],reader: String,limit: Int): SessionMessageSearchResult =
     f.reader.searchSessionMessages(reader,id,view,q,cursor,limit)
   private val sourceViewBytes=JsonUtf8Size(io.circe.Json.obj("revision"->io.circe.Json.fromInt(1),"published"->io.circe.Json.Null,"indexed"->io.circe.Json.Null))
   // PostgreSQL jsonb::text adds a space after each of two colons and the comma.
@@ -124,7 +115,7 @@ abstract class SessionMessageSearchContract extends munit.FunSuite {
     assertEquals(next.hits.map(_.position),(100 until 105).toList); assertEquals(next.nextCursor,None)
     assertEquals(find(f,out.sessionId,view,"echo",first.nextCursor,"a",100),next)
     assertEquals(intercept[DomainError](find(f,out.sessionId,view,"other",first.nextCursor,"a",100)).code,"invalid")
-    f.share()
+    f.share("a","b")
     assertEquals(intercept[DomainError](find(f,out.sessionId,view,"echo",first.nextCursor,"b",100)).code,"invalid")
     val token=first.nextCursor.get
     assertEquals(intercept[DomainError](find(f,out.sessionId,view,"echo",Some(token.dropRight(5)+"AAAAA"),"a",100)).code,"invalid")
@@ -154,10 +145,10 @@ abstract class SessionMessageSearchContract extends munit.FunSuite {
   }}
   test("BG/GoodCommunication: fresh authorization on later pages after revocation, reader disable, owner disable and purge") { withFixture { f =>
     val out=f.archive.ingest("a",request(List.fill(3)("echo"))); val view=ContentView(1,None)
-    f.share(); val page=find(f,out.sessionId,view,"echo",None,"b",1)
-    f.revoke(); assertEquals(intercept[DomainError](find(f,out.sessionId,view,"echo",page.nextCursor,"b",100)).code,"not-found")
-    f.share(); f.disableReader(); assertEquals(intercept[DomainError](find(f,out.sessionId,view,"echo",page.nextCursor,"b",100)).code,"not-found")
-    f.disableOwner(); assertEquals(intercept[DomainError](find(f,out.sessionId,view,"echo",None,"a",100)).code,"not-found")
+    f.share("a","b"); val page=find(f,out.sessionId,view,"echo",None,"b",1)
+    f.revokeSharing("a","b"); assertEquals(intercept[DomainError](find(f,out.sessionId,view,"echo",page.nextCursor,"b",100)).code,"not-found")
+    f.share("a","b"); f.disable("b"); assertEquals(intercept[DomainError](find(f,out.sessionId,view,"echo",page.nextCursor,"b",100)).code,"not-found")
+    f.disable("a"); assertEquals(intercept[DomainError](find(f,out.sessionId,view,"echo",None,"a",100)).code,"not-found")
   }}
   test("BG/GoodCommunication: a cursor grants no access to a purged source") { withFixture { f =>
     val out=f.archive.ingest("a",request(List.fill(3)("echo"))); val view=ContentView(1,None)
@@ -175,29 +166,8 @@ abstract class SessionMessageSearchContract extends munit.FunSuite {
     assertEquals(find(f,out.sessionId,view,"x"*2048,None,"a",100).hits,Nil)
   }}
 }
-final class SessionMessageSearchDummyTest extends SessionMessageSearchContract {
-  def withFixture(f: MessageSearchFixture => Unit): Unit = {
-    val c=Fixtures.config(); val value=new DummyArchive(c,IndexProfileCatalog.current(c))
-    f(new MessageSearchFixture {
-      val archive: SessionArchive=value; val reader: MessageSearchReader=value
-      def share(): Unit=value.share("a","b"); def revoke(): Unit=value.revokeSharing("a","b")
-      def disableReader(): Unit=value.setEnabled("b",false); def disableOwner(): Unit=value.setEnabled("a",false)
-      def purge(id: UUID): Unit=value.purge(id)
-    })
-  }
-}
-final class SessionMessageSearchPostgresTest extends SessionMessageSearchContract {
-  def withFixture(f: MessageSearchFixture => Unit): Unit = OwnerProfilePostgres.withDatabase { (c,db,value,_) =>
-    val group=UUID.randomUUID()
-    f(new MessageSearchFixture {
-      val archive: SessionArchive=value; val reader: MessageSearchReader=value
-      def share(): Unit=db.transaction { x => Sql.exec(x,"INSERT INTO ch_groups VALUES(?,'a','synthetic') ON CONFLICT DO NOTHING",group); Sql.exec(x,"INSERT INTO ch_members VALUES(?,'a'),(?,'b') ON CONFLICT DO NOTHING",group,group); () }
-      def revoke(): Unit=db.transaction { x => Sql.exec(x,"DELETE FROM ch_members WHERE group_id=? AND user_id='b'",group); () }
-      def disableReader(): Unit=db.transaction { x => Sql.exec(x,"UPDATE ch_users SET enabled=false WHERE id='b'"); () }
-      def disableOwner(): Unit=db.transaction { x => Sql.exec(x,"UPDATE ch_users SET enabled=false WHERE id='a'"); () }
-      def purge(id: UUID): Unit={ val auth=new Auth(db,c); val owner=auth.browser(Fixtures.signIn(auth,LoginRequest("a","synthetic"))._2); auth.mutate(owner,ClientEnvelope(UUID.randomUUID(),Operation.Purge(id))); () }
-    })
-  }
+final class SessionMessageSearchDummyTest extends SessionMessageSearchContract(MemoryAdapter)
+final class SessionMessageSearchPostgresTest extends SessionMessageSearchContract(PostgresAdapter) {
   // Specified-origin: exact database resource/isolation behavior is intentionally not simulated by the dummy.
   test("GoodCommunication: restarting the archive reader instance invalidates its old search cursor") { OwnerProfilePostgres.withDatabase { (config,db,a,_) =>
     val original=Fixtures.snapshot()

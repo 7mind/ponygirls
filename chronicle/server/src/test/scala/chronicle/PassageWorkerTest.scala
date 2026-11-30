@@ -12,8 +12,11 @@ import java.nio.charset.StandardCharsets.UTF_8
 import scala.collection.mutable.ListBuffer
 import scala.concurrent.duration.*
 
-abstract class PassageWorkerContract extends munit.FunSuite {
-  protected def withArchive(f: (Config,IndexProfileCatalog,SessionArchive & PassageReader,(String,String) => Unit) => Unit): Unit
+abstract class PassageWorkerContract(adapter: StoreAdapter) extends munit.FunSuite {
+  protected def suiteConfig(): Config = { val base=Fixtures.config(); base.copy(annotation=base.annotation.copy(timeoutSeconds=900,requestPolicy=AnnotationRequestPolicy.GlmMaxReasoning),indexing=IndexingCapacity(2,2,3)) }
+  /** A case's configuration, catalog and archive, and the change of an owner's target profile. */
+  protected def withArchive(f: (Config,IndexProfileCatalog,SessionArchive & PassageReader,(String,String) => Unit) => Unit): Unit =
+    adapter.store(suiteConfig())(store => f(store.config,store.catalog,store.archive,store.retarget))
   private final class Recording(delegate: SessionArchive) extends SessionArchive {
     val progressCalls=ListBuffer.empty[(Int,Int)]
     val publications=ListBuffer.empty[ProblemsPublication]
@@ -21,7 +24,6 @@ abstract class PassageWorkerContract extends munit.FunSuite {
     def knownProfiles: Set[String] = delegate.knownProfiles
     def ingest(owner: String,r: IngestRequest): IngestReceipt = delegate.ingest(owner,r)
     def session(reader: String,id: UUID): SessionInfo = delegate.session(reader,id)
-    def headSnapshot(reader: String,id: UUID): IngestRequest = delegate.headSnapshot(reader,id)
     def claim(profiles: Set[String],scope: ClaimScope,lease: Int,large: LargeJobs): Option[Claim] = delegate.claim(profiles,scope,lease,large)
     def renew(claim: Claim,lease: Int): Boolean = delegate.renew(claim,lease)
     def authorizeModelDispatch(claim: Claim): Unit = delegate.authorizeModelDispatch(claim)
@@ -242,7 +244,6 @@ abstract class PassageWorkerContract extends munit.FunSuite {
         def knownProfiles=delegate.knownProfiles
         def ingest(owner: String,r: IngestRequest)=delegate.ingest(owner,r)
         def session(owner: String,id: UUID)=delegate.session(owner,id)
-        def headSnapshot(owner: String,id: UUID)=delegate.headSnapshot(owner,id)
         def claim(p: Set[String],s: ClaimScope,l: Int,large: LargeJobs)=delegate.claim(p,s,l,large)
         def renew(c: Claim,l: Int)=delegate.renew(c,l)
         def authorizeModelDispatch(c: Claim): Unit=delegate.authorizeModelDispatch(c)
@@ -281,24 +282,9 @@ abstract class PassageWorkerContract extends munit.FunSuite {
     } yield ()).unsafeRunSync()
   }}
 }
-class DummyPassageWorkerTest extends PassageWorkerContract {
-  protected def withArchive(f: (Config,IndexProfileCatalog,SessionArchive & PassageReader,(String,String) => Unit) => Unit): Unit = {
-    val base=Fixtures.config(); val config=base.copy(annotation=base.annotation.copy(timeoutSeconds=900,requestPolicy=AnnotationRequestPolicy.GlmMaxReasoning),indexing=IndexingCapacity(2,2,3))
-    val catalog=IndexProfileCatalog.current(config); val archive=new DummyArchive(config,catalog)
-    f(config,catalog,archive,(owner,profile) => archive.retainTarget(owner,profile))
-  }
-}
-class PostgresPassageWorkerTest extends PassageWorkerContract {
-  private def withDatabase(f: (Config,IndexProfileCatalog,Database) => Unit): Unit = {
-    if(!sys.env.contains("CHRONICLE_TEST_JDBC")) { Check(!sys.env.contains("CHRONICLE_REQUIRE_POSTGRES"),"test","PostgreSQL required"); assume(false,"PostgreSQL explicitly skipped: use scripts/test-postgres.sh") }
-    val base=Fixtures.config(); val config=base.copy(annotation=base.annotation.copy(timeoutSeconds=900,requestPolicy=AnnotationRequestPolicy.GlmMaxReasoning),indexing=IndexingCapacity(2,2,3))
-    val catalog=IndexProfileCatalog.current(config); val db=new Database(config,catalog); db.initialize()
-    db.transaction(c => { Sql.exec(c,"TRUNCATE ch_sources,ch_revisions,ch_ingest_receipts,ch_jobs,ch_generations,ch_chunks CASCADE"); Sql.exec(c,"UPDATE ch_owner_targets SET profile=?,epoch=0",catalog.preferred.profile) })
-    try f(config,catalog,db) finally db.close()
-  }
-  protected def withArchive(f: (Config,IndexProfileCatalog,SessionArchive & PassageReader,(String,String) => Unit) => Unit): Unit = withDatabase { (config,catalog,db) =>
-    f(config,catalog,new PostgresArchive(db,config),(owner,profile) => { db.transaction(c => Sql.exec(c,"UPDATE ch_owner_targets SET profile=?,epoch=epoch+1 WHERE owner=?",profile,owner)); () })
-  }
+class DummyPassageWorkerTest extends PassageWorkerContract(MemoryAdapter)
+class PostgresPassageWorkerTest extends PassageWorkerContract(PostgresAdapter) {
+  private def withDatabase(f: (Config,IndexProfileCatalog,Database) => Unit): Unit = PostgresAdapter.database(suiteConfig())(store => f(store.config,store.catalog,store.db))
   test("R-g part 1: an HTTP answer with points at fragments' scalar counts completes in one attempt and stores and publishes what a canonical answer does") { withDatabase { (config,catalog,db) =>
     val archive=new PostgresArchive(db,config)
     // Problems A, B, A in three one-fragment messages; an alias provider writes each fragment end at its scalar count.

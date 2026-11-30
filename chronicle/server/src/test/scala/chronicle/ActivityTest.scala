@@ -2,7 +2,7 @@ package chronicle
 import chronicle.api.*
 import io.circe.Json
 import java.nio.charset.StandardCharsets.UTF_8
-import java.time.{Clock,Instant,ZoneOffset}
+import java.time.{Clock,Instant}
 import java.util.{Base64,UUID}
 
 private object ActivityTestData {
@@ -39,9 +39,9 @@ private object ActivityTestData {
     List(report("a","base",120),report("a","base/episode",121),report("a","under_score",0),report("a","percent%",0),report("a","report-only",0),report("b","base",1)),Set.empty,now)
 }
 
-abstract class ActivityContract extends munit.FunSuite {
+abstract class ActivityContract(adapter: StoreAdapter) extends munit.FunSuite {
   import ActivityTestData.*
-  def withIndex(seed: Seed)(f: ActivityIndex => Unit): Unit
+  def withIndex(seed: Seed)(f: ActivityIndex => Unit): Unit = adapter.activity(seed)(f)
   def allJobs(index: ActivityIndex,query: ActivityJobsQuery): List[ActivityJob] = {
     val out=List.newBuilder[ActivityJob]
     var cursor: Option[String]=None
@@ -420,71 +420,9 @@ abstract class ActivityContract extends munit.FunSuite {
 
 }
 
-final class ActivityDummyTest extends ActivityContract {
-  def withIndex(seed: ActivityTestData.Seed)(f: ActivityIndex => Unit): Unit = f(new DummyActivity(seed,Clock.fixed(seed.observedAt,ZoneOffset.UTC)))
-}
-final class ActivityPostgresTest extends ActivityContract {
+final class ActivityDummyTest extends ActivityContract(MemoryAdapter)
+final class ActivityPostgresTest extends ActivityContract(PostgresAdapter) {
   import ActivityTestData.*
-  def withIndex(seed: Seed)(f: ActivityIndex => Unit): Unit = {
-    if(!sys.env.contains("CHRONICLE_TEST_JDBC")) {
-      Check(!sys.env.contains("CHRONICLE_REQUIRE_POSTGRES"),"test","PostgreSQL required")
-      assume(false,"PostgreSQL explicitly skipped: set CHRONICLE_TEST_JDBC for Activity adapter verification")
-    }
-    val config=Fixtures.config(); val admin=Fixtures.database(config,IndexProfileCatalog.current(config))
-    val schema="activity_test_"+UUID.randomUUID().toString.replace("-","")
-    admin.transaction(c => Sql.exec(c,s"CREATE SCHEMA $schema"))
-    try {
-      val separator=if(config.jdbcUrl.contains("?")) "&" else "?"
-      val db=Fixtures.database(config.copy(jdbcUrl=config.jdbcUrl+separator+"currentSchema="+schema),IndexProfileCatalog.current(config.copy(jdbcUrl=config.jdbcUrl+separator+"currentSchema="+schema)))
-      db.transaction { c =>
-        val ddl="""CREATE TABLE ch_users(id text PRIMARY KEY,login text UNIQUE NOT NULL,enabled boolean NOT NULL,credential text NOT NULL);
-          CREATE TABLE ch_sources(id uuid PRIMARY KEY,owner text REFERENCES ch_users(id),source_key text NOT NULL,revision integer NOT NULL,published uuid,tombstone boolean NOT NULL,UNIQUE(owner,source_key));
-          CREATE TABLE ch_revisions(session_id uuid REFERENCES ch_sources(id),revision integer,snapshot jsonb NOT NULL,PRIMARY KEY(session_id,revision));
-          CREATE TABLE ch_revision_info(session_id uuid,revision integer,metadata jsonb NOT NULL,source jsonb NOT NULL,completion text NOT NULL,redacted boolean NOT NULL,last_timestamp text,last_timestamp_order numeric,message_count integer NOT NULL,PRIMARY KEY(session_id,revision),FOREIGN KEY(session_id,revision) REFERENCES ch_revisions(session_id,revision) ON DELETE CASCADE);
-          CREATE TABLE ch_generations(id uuid PRIMARY KEY,session_id uuid,revision integer,profile text);
-          CREATE TABLE ch_jobs(id uuid PRIMARY KEY,session_id uuid REFERENCES ch_sources(id),revision integer NOT NULL,profile text NOT NULL,state text NOT NULL,attempts integer NOT NULL,fence bigint NOT NULL,lease_until timestamptz,error text,completed_windows integer NOT NULL,total_windows integer,failure_stage text,indexing_epoch bigint NOT NULL DEFAULT 0,UNIQUE(session_id,revision,profile));
-          CREATE TABLE ch_security_epoch(singleton boolean PRIMARY KEY,indexing_revision bigint NOT NULL);
-          INSERT INTO ch_security_epoch VALUES(true,0);
-          CREATE TABLE ch_collector_progress(owner text REFERENCES ch_users(id),collector_id text,sequence bigint NOT NULL CHECK(sequence>0),report jsonb NOT NULL,received_at timestamptz NOT NULL,PRIMARY KEY(owner,collector_id));
-          CREATE TABLE ch_groups(id uuid PRIMARY KEY,owner text REFERENCES ch_users(id),name text NOT NULL);
-          CREATE TABLE ch_members(group_id uuid REFERENCES ch_groups(id),user_id text REFERENCES ch_users(id),PRIMARY KEY(group_id,user_id));"""
-        scala.util.Using.resource(c.createStatement())(_.execute(ddl))
-        ponygirls.auth.IndexingPreferenceSql.initialize(c)
-        scala.util.Using.resource(getClass.getResourceAsStream("/007_owner_profiles.sql")) { stream =>
-          val sql=scala.util.Using.resource(scala.io.Source.fromInputStream(stream))(_.mkString)
-          scala.util.Using.resource(c.createStatement())(_.execute(sql))
-        }
-        db.profiles.register(c)
-        List("a","b","c").foreach(owner => Sql.exec(c,"INSERT INTO ch_users VALUES(?,?,?,'synthetic')",owner,owner,!seed.disabled.contains(owner)))
-        Sql.exec(c,"INSERT INTO ch_owner_targets(owner,profile) SELECT id,? FROM ch_users",target)
-        Sql.exec(c,"INSERT INTO ch_groups VALUES(?,'a','shared')",id(1000))
-        List("a","b").foreach(owner => Sql.exec(c,"INSERT INTO ch_members VALUES(?,?)",id(1000),owner))
-        seed.heads.foreach { h =>
-          Sql.exec(c,"INSERT INTO ch_sources VALUES(?,?,?,?,NULL,?)",h.id,h.owner,h.id.toString,h.revision,h.tombstone)
-          (1 to h.revision).foreach { revision =>
-            Sql.exec(c,"INSERT INTO ch_revisions VALUES(?,?,?::jsonb)",h.id,revision,"{\"notAnIngestRequest\":true,\"files\":[\"must not decode snapshots\"]}")
-            val metadataJson=Wire.encode(Metadata.codecJson,metadata(h,revision)).noSpaces
-            val sourceJson=Wire.encode(SourceIdentity.codecJson,source(h,revision)).noSpaces
-            val at=activity(h,revision)
-            val timestamp=at.fold("NULL")(_ => "?")
-            val numeric=at.fold("NULL")(_ => "?::numeric")
-            val params=List[Sql.Param](h.id,revision,metadataJson,sourceJson)++at.toList.flatMap(t => List[Sql.Param](t.toString,ArchiveProjection.timestampOrder(t)))
-            Sql.exec(c,s"INSERT INTO ch_revision_info VALUES(?,?,?::jsonb,?::jsonb,'Quiescent',false,$timestamp,$numeric,0)",params*)
-          }
-        }
-        seed.jobs.foreach { j =>
-          val i=j.info
-          val lease=j.lease.fold("NULL")(_ => "?::timestamptz")
-          val error=i.error.fold("NULL")(_ => "?")
-          val windows=i.totalWindows.fold("NULL")(_ => "?")
-          val params=List[Sql.Param](i.id,i.sessionId,i.revision,j.profile,i.state.toString,i.attempts)++j.lease.map(_.toString).toList++i.error.toList++List[Sql.Param](i.completedWindows)++i.totalWindows.toList
-          Sql.exec(c,s"INSERT INTO ch_jobs(id,session_id,revision,profile,state,attempts,fence,lease_until,error,completed_windows,total_windows) VALUES(?,?,?,?,?,?,1,$lease,$error,?,$windows)",params*)
-        }
-        seed.reports.foreach { r => Sql.exec(c,"INSERT INTO ch_collector_progress VALUES(?,?,?,?::jsonb,?::timestamptz)",r.owner,r.value.collectorId,r.value.sequence,Wire.encode(CollectorProgressUpdate.codecJson,r.value).noSpaces,r.received.toString) }
-      }
-      try f(new PostgresActivity(db,Clock.fixed(seed.observedAt,ZoneOffset.UTC))) finally db.close()
-    } finally try admin.transaction(c => Sql.exec(c,s"DROP SCHEMA $schema CASCADE")) finally admin.close()
-  }
   test("Behavioral-Blackbox GoodCommunication specified: Unicode matching lowercases each entire metadata value before literal LIKE") {
     val marks="\u0345"*3000
     val heads=(1 to 5).map(n => head(n,"a",1,s"unicode-$n",false)).toList.map { h =>

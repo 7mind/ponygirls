@@ -3,7 +3,7 @@ package chronicle
 import chronicle.api.*
 import io.circe.Json
 import java.nio.charset.StandardCharsets.UTF_8
-import java.time.{Clock,Instant,ZoneOffset}
+import java.time.{Instant,ZoneOffset}
 import java.time.format.DateTimeFormatter
 import java.util.{Locale,UUID}
 
@@ -68,9 +68,9 @@ private trait HintFixture {
   def target(owner: String,profile: String): Unit
 }
 
-abstract class ExpressionHintsContract extends munit.FunSuite {
+abstract class ExpressionHintsContract(adapter: StoreAdapter) extends munit.FunSuite {
   import HintTestData.*
-  def fixture(seed: Seed)(f: HintFixture => Unit): Unit
+  def fixture(seed: Seed)(f: HintFixture => Unit): Unit = adapter.hints(seed)(f)
   private def query(target: ExpressionHintTarget,expression: String,limit: Int): ExpressionHintQuery = ExpressionHintQuery(target,expression,expression.length,limit)
   private def labels(f: HintFixture,reader: String,target: ExpressionHintTarget,expression: String): List[String] = f.index.hints(reader,query(target,expression,20)).hints.map(_.label)
   test("Blackbox Atomic/GoodCommunication specified: format hints include Historian independently of corpus and preserve parser insertion contracts") { fixture(seed.copy(heads=Nil,jobs=Nil,reports=Nil)) { f =>
@@ -220,136 +220,75 @@ abstract class ExpressionHintsContract extends munit.FunSuite {
   }
 }
 
-final class ExpressionHintsDummyTest extends ExpressionHintsContract {
+final class ExpressionHintsDummyTest extends ExpressionHintsContract(MemoryAdapter)
+/** The in-memory side of the hint contract: a store over the seed's rows and the changes the cases make to them. */
+private final class DummyHints(initial: HintTestData.Seed) extends HintFixture {
   import HintTestData.*
-  def fixture(initial: Seed)(f: HintFixture => Unit): Unit = {
-    val fixture=new HintFixture {
-      private var state=initial
-      private var profiles=initial.users.map(_ -> HintTestData.target).toMap
-      private def live(reader: String): List[Head] = state.heads.filter(head => !head.tombstone && !state.disabled.contains(head.owner) && (head.owner==reader || state.shared.contains((reader,head.owner))))
-      private def assignment(reader: String,head: Head): String = {
-        val namespace=head.current.source.collectorNamespace
-        state.reports.filter(r => r.owner==reader && (namespace==r.collector || namespace.startsWith(r.collector+"/"))).map(_.collector).sortWith { (a,b) =>
-          val lengths=Integer.compare(b.codePointCount(0,b.length),a.codePointCount(0,a.length))
-          if(lengths!=0) lengths<0 else compare(a,b)<0
-        }.headOption.getOrElse(namespace)
-      }
-      private def metadata(owner: String,revision: Revision,tags: List[String],field: HintField): List[String] = field match {
-        case HintField.User => List(owner)
-        case HintField.Project => revision.metadata.project.toList
-        case HintField.Branch => revision.metadata.gitBranch.toList
-        case HintField.Producer => List(revision.metadata.producer)
-        case HintField.Model => revision.metadata.model.toList
-        case HintField.YoloProfile => RecordedYoloProfile.fromRootId(revision.source.discoveryRootId).toList
-        case HintField.Tag | HintField.Tags => revision.metadata.tags++tags
-        case HintField.After | HintField.Before => List(revision.time)
-        case _ => throw new AssertionError("unexpected metadata hint field")
-      }
-      val index: ExpressionHintIndex = new CorpusExpressionHintIndex(new ExpressionHintStore {
-        def read(reader: String,target: ExpressionHintTarget,field: Option[HintField],prefix: String,limit: Int): HintValues = {
-          Check(state.users.contains(reader) && !state.disabled.contains(reader),"unauthorized","reader disabled")
-          val owned=live(reader).filter(_.owner==reader)
-          val universe=field.toList.flatMap { selected => target match {
-            case _: ExpressionHintTarget.Archive => live(reader).flatMap(h => metadata(h.owner,h.current,h.publishedTags,selected))
-            case _: ExpressionHintTarget.ActivityCollectors => selected match {
-              case HintField.Collector => state.reports.filter(_.owner==reader).map(_.collector)++owned.map(assignment(reader,_))
-              case HintField.After | HintField.Before => state.reports.filter(_.owner==reader).map(r => DateTimeFormatter.ofPattern("uuuu-MM-dd'T'HH:mm:ss.SSSSSS'Z'").withZone(ZoneOffset.UTC).format(r.received))
-              case _ => throw new AssertionError("unexpected collector hint field")
-            }
-            case ExpressionHintTarget.ActivityJobs(scope,collector) => owned.flatMap { head =>
-              state.jobs.filter(_.session==head.id).filter { job =>
-                val current=job.revision==head.current.number && job.profile==profiles(reader)
-                (scope==ActivityJobScope.All || ((scope==ActivityJobScope.Current)==current)) && collector.forall(_==assignment(reader,head))
-              }.flatMap { job => selected match {
-                case HintField.Collector => List(assignment(reader,head))
-                case HintField.Profile => List(job.profile)
-                case HintField.Reason => List(job.reason)
-                case _ => metadata(head.owner,head.revisions.find(_.number==job.revision).get,Nil,selected)
-              }}
-            }
-          }}
-          val matched=universe.distinct.filter(value => fold(value).startsWith(fold(prefix)))
-          val bounded=matched.filter(value => value.nonEmpty && value.getBytes(UTF_8).length<=512).sortWith { (a,b) =>
-            val folded=compare(fold(a),fold(b))
-            if(folded!=0) folded<0 else compare(a,b)<0
-          }
-          HintValues(now,bounded.take(limit),bounded.size!=matched.size)
-        }
-      })
-      def sharing(reader: String,owner: String,enabled: Boolean): Unit = state=state.copy(shared=if(enabled) state.shared+((reader,owner)) else state.shared-((reader,owner)))
-      def enabled(user: String,value: Boolean): Unit = state=state.copy(disabled=if(value) state.disabled-user else state.disabled+user)
-      def purge(id: UUID): Unit = state=state.copy(heads=state.heads.map(h => if(h.id==id) h.copy(tombstone=true) else h))
-      def append(id: UUID,project: String): Unit = state=state.copy(heads=state.heads.map(h => if(h.id==id) h.copy(revisions=h.revisions:+h.current.copy(number=h.current.number+1,metadata=h.current.metadata.copy(project=Some(project)))) else h))
-      def report(owner: String,collector: String): Unit = state=state.copy(reports=state.reports.filterNot(r => r.owner==owner && r.collector==collector):+Report(owner,collector,now))
-      def target(owner: String,profile: String): Unit = profiles=profiles.updated(owner,profile)
-    }
-    f(fixture)
+  private var state=initial
+  private var profiles=initial.users.map(_ -> HintTestData.target).toMap
+  private def live(reader: String): List[Head] = state.heads.filter(head => !head.tombstone && !state.disabled.contains(head.owner) && (head.owner==reader || state.shared.contains((reader,head.owner))))
+  private def assignment(reader: String,head: Head): String = {
+    val namespace=head.current.source.collectorNamespace
+    state.reports.filter(r => r.owner==reader && (namespace==r.collector || namespace.startsWith(r.collector+"/"))).map(_.collector).sortWith { (a,b) =>
+      val lengths=Integer.compare(b.codePointCount(0,b.length),a.codePointCount(0,a.length))
+      if(lengths!=0) lengths<0 else compare(a,b)<0
+    }.headOption.getOrElse(namespace)
   }
+  private def metadata(owner: String,revision: Revision,tags: List[String],field: HintField): List[String] = field match {
+    case HintField.User => List(owner)
+    case HintField.Project => revision.metadata.project.toList
+    case HintField.Branch => revision.metadata.gitBranch.toList
+    case HintField.Producer => List(revision.metadata.producer)
+    case HintField.Model => revision.metadata.model.toList
+    case HintField.YoloProfile => RecordedYoloProfile.fromRootId(revision.source.discoveryRootId).toList
+    case HintField.Tag | HintField.Tags => revision.metadata.tags++tags
+    case HintField.After | HintField.Before => List(revision.time)
+    case _ => throw new AssertionError("unexpected metadata hint field")
+  }
+  val index: ExpressionHintIndex = new CorpusExpressionHintIndex(new ExpressionHintStore {
+    def read(reader: String,target: ExpressionHintTarget,field: Option[HintField],prefix: String,limit: Int): HintValues = {
+      Check(state.users.contains(reader) && !state.disabled.contains(reader),"unauthorized","reader disabled")
+      val owned=live(reader).filter(_.owner==reader)
+      val universe=field.toList.flatMap { selected => target match {
+        case _: ExpressionHintTarget.Archive => live(reader).flatMap(h => metadata(h.owner,h.current,h.publishedTags,selected))
+        case _: ExpressionHintTarget.ActivityCollectors => selected match {
+          case HintField.Collector => state.reports.filter(_.owner==reader).map(_.collector)++owned.map(assignment(reader,_))
+          case HintField.After | HintField.Before => state.reports.filter(_.owner==reader).map(r => DateTimeFormatter.ofPattern("uuuu-MM-dd'T'HH:mm:ss.SSSSSS'Z'").withZone(ZoneOffset.UTC).format(r.received))
+          case _ => throw new AssertionError("unexpected collector hint field")
+        }
+        case ExpressionHintTarget.ActivityJobs(scope,collector) => owned.flatMap { head =>
+          state.jobs.filter(_.session==head.id).filter { job =>
+            val current=job.revision==head.current.number && job.profile==profiles(reader)
+            (scope==ActivityJobScope.All || ((scope==ActivityJobScope.Current)==current)) && collector.forall(_==assignment(reader,head))
+          }.flatMap { job => selected match {
+            case HintField.Collector => List(assignment(reader,head))
+            case HintField.Profile => List(job.profile)
+            case HintField.Reason => List(job.reason)
+            case _ => metadata(head.owner,head.revisions.find(_.number==job.revision).get,Nil,selected)
+          }}
+        }
+      }}
+      val matched=universe.distinct.filter(value => fold(value).startsWith(fold(prefix)))
+      val bounded=matched.filter(value => value.nonEmpty && value.getBytes(UTF_8).length<=512).sortWith { (a,b) =>
+        val folded=compare(fold(a),fold(b))
+        if(folded!=0) folded<0 else compare(a,b)<0
+      }
+      HintValues(now,bounded.take(limit),bounded.size!=matched.size)
+    }
+  })
+  def sharing(reader: String,owner: String,enabled: Boolean): Unit = state=state.copy(shared=if(enabled) state.shared+((reader,owner)) else state.shared-((reader,owner)))
+  def enabled(user: String,value: Boolean): Unit = state=state.copy(disabled=if(value) state.disabled-user else state.disabled+user)
+  def purge(id: UUID): Unit = state=state.copy(heads=state.heads.map(h => if(h.id==id) h.copy(tombstone=true) else h))
+  def append(id: UUID,project: String): Unit = state=state.copy(heads=state.heads.map(h => if(h.id==id) h.copy(revisions=h.revisions:+h.current.copy(number=h.current.number+1,metadata=h.current.metadata.copy(project=Some(project)))) else h))
+  def report(owner: String,collector: String): Unit = state=state.copy(reports=state.reports.filterNot(r => r.owner==owner && r.collector==collector):+Report(owner,collector,now))
+  def target(owner: String,profile: String): Unit = profiles=profiles.updated(owner,profile)
 }
 
-final class ExpressionHintsPostgresTest extends ExpressionHintsContract {
+final class ExpressionHintsPostgresTest extends ExpressionHintsContract(PostgresAdapter) {
   import HintTestData.*
-  def fixture(seed: Seed)(f: HintFixture => Unit): Unit = database(seed)((provided,_) => f(provided))
-  private def database(seed: Seed)(f: (HintFixture,Database) => Unit): Unit = {
-    Check(sys.env.contains("CHRONICLE_TEST_JDBC"),"test","PostgreSQL is required for expression hint contracts")
-    val base=Fixtures.config()
-    val config=base.copy(users=seed.users.zipWithIndex.map { case (id,n) => UserConfig(id,"hint-login-"+n,base.users.head.passwordHashFile,true,false) })
-    val admin=Fixtures.database(config,IndexProfileCatalog.current(config))
-    val schema="hint_test_"+UUID.randomUUID().toString.replace("-","")
-    admin.transaction { c => Sql.exec(c,"CREATE EXTENSION IF NOT EXISTS vector WITH SCHEMA public"); Sql.exec(c,"CREATE EXTENSION IF NOT EXISTS pg_trgm WITH SCHEMA public"); Sql.exec(c,s"CREATE SCHEMA $schema") }
-    try {
-      val separator=if(config.jdbcUrl.contains("?")) "&" else "?"
-      val scoped=config.copy(jdbcUrl=config.jdbcUrl+separator+"currentSchema="+schema+",public")
-      val db=Fixtures.database(scoped,IndexProfileCatalog.current(scoped)); db.initialize()
-      def revision(c: java.sql.Connection,id: UUID,value: Revision): Unit = {
-        Sql.exec(c,"INSERT INTO ch_revisions VALUES(?,?,?::jsonb)",id,value.number,"{\"mustNotDecodeRawSnapshot\":true}")
-        Sql.exec(c,"INSERT INTO ch_revision_info(session_id,revision,metadata,source,completion,redacted,last_timestamp,last_timestamp_order,message_count,lexical_version) VALUES(?,?,?::jsonb,?::jsonb,'Quiescent',false,?,?::numeric,0,1)",id,value.number,Wire.encode(Metadata.codecJson,value.metadata).noSpaces,Wire.encode(SourceIdentity.codecJson,value.source).noSpaces,value.time,ArchiveProjection.timestampOrder(Instant.parse(value.time)))
-      }
-      def setSharing(reader: String,owner: String,enabled: Boolean): Unit = db.transaction { c =>
-        val group=UUID.nameUUIDFromBytes(Json.arr(Json.fromString(reader),Json.fromString(owner)).noSpaces.getBytes(UTF_8))
-        Sql.exec(c,"DELETE FROM ch_groups WHERE id=?",group)
-        if(enabled) { Sql.exec(c,"INSERT INTO ch_groups VALUES(?,?,?)",group,owner,"synthetic hint sharing"); Sql.exec(c,"INSERT INTO ch_members VALUES(?,?),(?,?)",group,reader,group,owner) }
-      }
-      def putReport(owner: String,collector: String): Unit = db.transaction { c =>
-        val value=CollectorProgressUpdate(collector,1,id(1000),CollectorPhase.Idle,now.toString,CollectorCounters(0,0,0,0,0,0,0,0,0,0,0,0,0),0,0,None,None)
-        Sql.exec(c,"INSERT INTO ch_collector_progress(owner,collector_id,sequence,report,received_at) VALUES(?,?,1,?::jsonb,?::timestamptz) ON CONFLICT(owner,collector_id) DO UPDATE SET report=excluded.report,received_at=excluded.received_at",owner,collector,Wire.encode(CollectorProgressUpdate.codecJson,value).noSpaces,now.toString)
-      }
-      db.transaction { c =>
-        Sql.exec(c,"UPDATE ch_owner_targets SET profile=?",target)
-        seed.disabled.foreach(user => Sql.exec(c,"UPDATE ch_users SET enabled=false WHERE id=?",user))
-        seed.heads.foreach { head =>
-          Sql.exec(c,"INSERT INTO ch_sources(id,owner,source_key,revision,tombstone) VALUES(?,?,?,?,?)",head.id,head.owner,head.id.toString,head.current.number,head.tombstone)
-          head.revisions.foreach(revision(c,head.id,_))
-          if(head.publishedTags.nonEmpty) {
-            val generation=UUID.randomUUID()
-            Sql.exec(c,"INSERT INTO ch_generations(id,session_id,revision,profile,passage_format) VALUES(?,?,?,?,'ContextAwareProblems')",generation,head.id,1,target)
-            Sql.exec(c,"UPDATE ch_sources SET published=? WHERE id=?",generation,head.id)
-            head.publishedTags.foreach(tag => Sql.exec(c,"INSERT INTO ch_generation_tags VALUES(?,?)",generation,tag))
-          }
-        }
-        seed.jobs.foreach { job => Sql.exec(c,"INSERT INTO ch_jobs(id,session_id,revision,profile,state,error) VALUES(?,?,?,?,'Failed',?)",job.id,job.session,job.revision,job.profile,job.reason) }
-      }
-      seed.shared.foreach { case (reader,owner) => setSharing(reader,owner,true) }
-      seed.reports.foreach(r => putReport(r.owner,r.collector))
-      val provided=new HintFixture {
-        val index: ExpressionHintIndex = new PostgresExpressionHintIndex(db,new PostgresArchive(db,scoped),Clock.fixed(now,ZoneOffset.UTC))
-        def sharing(reader: String,owner: String,enabled: Boolean): Unit = setSharing(reader,owner,enabled)
-        def enabled(user: String,value: Boolean): Unit = db.transaction(c => { Sql.exec(c,"UPDATE ch_users SET enabled=? WHERE id=?",value,user); () })
-        def purge(id: UUID): Unit = db.transaction(c => { Sql.exec(c,"UPDATE ch_sources SET tombstone=true WHERE id=?",id); () })
-        def append(id: UUID,project: String): Unit = db.transaction { c =>
-          val head=seed.heads.find(_.id==id).get
-          val next=head.current.copy(number=head.current.number+1,metadata=head.current.metadata.copy(project=Some(project)))
-          revision(c,id,next); Sql.exec(c,"UPDATE ch_sources SET revision=? WHERE id=?",next.number,id); ()
-        }
-        def report(owner: String,collector: String): Unit = putReport(owner,collector)
-        def target(owner: String,profile: String): Unit = db.transaction(c => { Sql.exec(c,"UPDATE ch_owner_targets SET profile=? WHERE owner=?",profile,owner); () })
-      }
-      try f(provided,db) finally db.close()
-    } finally try admin.transaction(c => { Sql.exec(c,s"DROP SCHEMA $schema CASCADE"); () }) finally admin.close()
-  }
   test("Blackbox GoodCommunication specified: numeric preflight and bounded fetch share one RR authority/metadata snapshot") {
     val shared=head(1,"b","shared",List("shared-before"),Nil,Nil)
-    database(seed.copy(heads=List(shared),jobs=Nil,reports=Nil,disabled=Set.empty,shared=Set(("a","b")))) { (provided,db) =>
+    PostgresAdapter.hintsDatabase(seed.copy(heads=List(shared),jobs=Nil,reports=Nil,disabled=Set.empty,shared=Set(("a","b")))) { (provided,db) =>
       val barrier=91731402L
       val timeoutSeconds=10
       db.transaction { c =>
