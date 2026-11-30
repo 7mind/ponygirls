@@ -16,7 +16,9 @@ import scala.util.Using
 /** Communication on the shared PostgreSQL tables, with bearer secrets refused as passwords: a wrong or refused sign-in does
   * no session work. Writes to the session table are counted by a trigger into a sequence, which a rollback does not undo;
   * an owner's lock is held by another connection, so that taking it would fail the attempt (`lock_timeout`) instead of
-  * answering `unauthorized`. */
+  * answering `unauthorized`. PostgreSQL only: both observations are the database's (a trigger, a lock held by a second
+  * connection); what the port shows of the rule, no session lookup and the same answer, is `ServiceCallersContract`'s,
+  * on both stores. */
 final class PostgresDeclaredRefusalSuite extends munit.FunSuite {
   private given IORuntime = FrozenTime.runtime
   private val Password = "synthetic-refusal-password-not-a-secret"

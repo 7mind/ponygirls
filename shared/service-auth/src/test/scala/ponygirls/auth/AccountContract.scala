@@ -2,6 +2,7 @@ package ponygirls.auth
 
 import java.time.Instant
 import scala.collection.mutable
+import scala.util.Try
 
 abstract class AccountContract extends munit.FunSuite {
   protected def withRepository(body: AccountRepository => Unit): Unit
@@ -233,6 +234,42 @@ abstract class AccountContract extends munit.FunSuite {
       assertEquals(accounts.tokens("alice").count(!_.revoked), Accounts.maximumActiveTokens)
     }
   }
+
+  test("BG specified: the store keeps a session unique by digest and id and a token by id and digest, and refuses what its tables refuse") {
+    val digest = Secrets.digest("synthetic-row")
+    val other = Secrets.digest("synthetic-other-row")
+    val session = StoredSession("session-synthetic", "alice", digest, Secrets.digest(passwordHash))
+    val token = StoredToken("issued-synthetic", "alice", digest, "Synthetic client", Instant.parse("2026-01-01T00:00:00Z"), false)
+    withRepository { repository =>
+      // What is not stored stays absent, and nothing else changes.
+      repository.revokeToken(token.id)
+      repository.deleteToken(token.id)
+      repository.deleteSession(digest)
+      assertEquals((repository.sessions, repository.allTokens), (Vector.empty, Vector.empty))
+      repository.insertSession(session)
+      repository.insertToken(token)
+      assertEquals((repository.session(digest), repository.token(token.id), repository.tokenByDigest(digest)), (Some(session), Some(token), Some(token)))
+    }
+    // Each refusal in a transaction of its own: a database ends the transaction of a refused statement.
+    Vector[(String, AccountRepository => Unit)](
+      "a second session under a stored digest" -> (repository => { repository.insertSession(session); repository.insertSession(session.copy(id = "session-other")) }),
+      "a second session under a stored id" -> (repository => { repository.insertSession(session); repository.insertSession(session.copy(digest = other)) }),
+      "a session digest that is not lower-case hexadecimal" -> (_.insertSession(session.copy(digest = digest.toUpperCase))),
+      "a password identity that is not a digest" -> (_.insertSession(session.copy(passwordIdentity = "synthetic"))),
+      "a second token under a stored id" -> (repository => { repository.insertToken(token); repository.insertToken(token.copy(digest = other)) }),
+      "a second token under a stored digest" -> (repository => { repository.insertToken(token); repository.insertToken(token.copy(id = "issued-other")) }),
+      "a token digest that is too short" -> (_.insertToken(token.copy(digest = digest.dropRight(1)))),
+      "a fingerprint that is not a digest" -> (_.putUser(StoredUser("dave", "synthetic", true))),
+      "U+0000 in a text to store" -> (_.insertToken(token.copy(name = "Synthetic\u0000client"))),
+      "U+0000 in a text to look up" -> (_.tokens("ali\u0000ce")),
+      "U+0000 in the id of an owner to lock" -> (_.lockOwner("ali\u0000ce"))
+    ).foreach { case (refusal, write) =>
+      withRepository { repository =>
+        val fault = Try(write(repository)).failed.toOption.getOrElse(fail(s"the store accepted $refusal"))
+        assert(!fault.isInstanceOf[AccountFailure], s"$refusal is a fault of the store, not a refusal of the account logic")
+      }
+    }
+  }
 }
 
 final class MemoryAccountSuite extends AccountContract {
@@ -241,35 +278,6 @@ final class MemoryAccountSuite extends AccountContract {
     new Accounts(repository).reconcile(users)
     body(repository)
   }
-}
-
-private final class MemoryAccounts extends AccountRepository {
-  private val userRows = mutable.Map.empty[String, StoredUser]
-  private val sessionRows = mutable.Map.empty[String, StoredSession]
-  private val tokenRows = mutable.Map.empty[String, StoredToken]
-  def lockDirectory(): Unit = ()
-  def lockOwner(owner: String): Unit = ()
-  def allUsers: Vector[StoredUser] = userRows.values.toVector
-  def user(owner: String): Option[StoredUser] = userRows.get(owner)
-  def putUser(row: StoredUser): Unit = userRows.update(row.id, row)
-  def sessions: Vector[StoredSession] = sessionRows.values.toVector
-  def ownerSessions(owner: String): Vector[StoredSession] = sessionRows.values.filter(_.owner == owner).toVector
-  def session(digest: String): Option[StoredSession] = sessionRows.get(digest)
-  def insertSession(row: StoredSession): Unit = {
-    require(!sessionRows.contains(row.digest) && !sessionRows.values.exists(_.id == row.id))
-    sessionRows.update(row.digest, row)
-  }
-  def deleteSession(digest: String): Unit = { sessionRows.remove(digest); () }
-  def allTokens: Vector[StoredToken] = tokenRows.values.toVector
-  def tokenByDigest(digest: String): Option[StoredToken] = tokenRows.values.find(_.digest == digest)
-  def token(id: String): Option[StoredToken] = tokenRows.get(id)
-  def tokens(owner: String): Vector[StoredToken] = tokenRows.values.filter(_.owner == owner).toVector.sortBy(t => (t.revoked, t.createdAt, t.id))
-  def insertToken(row: StoredToken): Unit = {
-    require(!tokenRows.contains(row.id) && !tokenRows.values.exists(_.digest == row.digest))
-    tokenRows.update(row.id, row)
-  }
-  def revokeToken(id: String): Unit = { val row = tokenRows(id); tokenRows.update(id, row.copy(revoked = true)) }
-  def deleteToken(id: String): Unit = { tokenRows.remove(id); () }
 }
 
 /** Records repository calls so a contract can assert that an operation takes no locks and writes nothing. */

@@ -117,11 +117,10 @@ what a reader sees, what is recorded, what start-up does); the shared ports stat
   identities on its own connection, queries run on the request admission of the pool and the worker on the background
   admission. Only this package and `Main` name these classes; `Main` is the one place that chooses the backend.
 - **In memory**, `haystack.storage.MemoryStorage` over a `MemoryState` (test sources; tests only): `MemoryItemRepository`
-  (main sources, beside the port), the shared `MemoryRetrieval` and the shared `MemoryAccountStorage`, which the build
-  takes from `shared/service-auth`'s test sources (sbt `test->test`; the Nix source of the `haystack-jvm` check lists
-  the two files). Its Scaladoc and those of its parts say where it differs from PostgreSQL: word matching without
-  stemming and the lexical scores, the order among nearly equal semantic distances, no lock waits and no unknown
-  outcomes, one capacity for queries and worker, nothing durable.
+  (main sources, beside the port), the shared `MemoryRetrieval` and the shared `MemoryAccountStorage` (main sources of
+  `shared/retrieval-core` and `shared/service-auth`). Its Scaladoc and those of its parts say where it differs from
+  PostgreSQL: word matching without stemming and the lexical scores, the order among nearly equal semantic distances,
+  no lock waits and no unknown outcomes, one capacity for queries and worker, nothing durable.
 
 Suites that state behaviour of the service are written once, as an abstract class over a `StorageAdapter`
 (`src/test/scala/haystack/storage/TestSupport.scala`), and run by a `Memory...` and a `Postgres...` class: the item

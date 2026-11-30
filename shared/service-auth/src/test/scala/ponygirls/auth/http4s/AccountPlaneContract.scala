@@ -449,12 +449,13 @@ abstract class AccountPlaneContract extends munit.FunSuite {
     assertEquals((refused.status, code(body), retryAfter(refused), setCookie(refused).isEmpty), (Status.TooManyRequests, Some("rate-limited"), Some(WholeWindow), true))
   }
   private lazy val selfService = switchedOn.copy(imperative = switchedOn.imperative.map(_.copy(signup = true, requireApproval = false)))
-  private def signUp(w: World, user: String, requireTotp: Boolean): Response[IO] = {
+  private def signingUp(w: World, user: String, requireTotp: Boolean): (Response[IO], Json) = {
     val totp = Totp.code(Totp.decodeSecret(PlaneTotpSecret).getOrElse(fail("secret")), Totp.stepAt(FrozenTime.Now))
     w.run(Method.POST, "/api/account/v1/signup", Some(Json.obj("username" -> Json.fromString(user), "email" -> Json.fromString(s"$user@example.test"),
       "password" -> Json.fromString(ImperativePassword), "totpSecret" -> Json.fromString(PlaneTotpSecret), "totpCode" -> Json.fromString(totp),
-      "requireTotp" -> Json.fromBoolean(requireTotp)).noSpaces), (json :+ from("192.0.2.200"))*)._1
+      "requireTotp" -> Json.fromBoolean(requireTotp)).noSpaces), (json :+ from("192.0.2.200"))*)
   }
+  private def signUp(w: World, user: String, requireTotp: Boolean): Response[IO] = signingUp(w, user, requireTotp)._1
   private val modes: Vector[(String, () => PlaneSnapshot)] = Vector("imperative accounts off" -> (() => switchedOff), "imperative accounts on" -> (() => switchedOn))
 
   modes.foreach { (mode, snapshot) =>
@@ -594,6 +595,17 @@ abstract class AccountPlaneContract extends munit.FunSuite {
       ninthWrongThenRefused(w, "192.0.2.1")
     }
   }
+  test("a declared id that left the configuration keeps its name from a sign-up, compared in ASCII lower case only") { world() { w =>
+    // The second id is a Kelvin sign before "en": lower-cased as Unicode it would be "ken", lower-cased in ASCII it is not.
+    val departing = Vector("Gus", "\u212Aen").map(id => AccountUser(id, "agent", id, None, None, true, AccountOrigin.Declarative))
+    w.service.install(switchedOff.copy(users = declared.users ++ departing,
+      declared = DeclaredDirectory(declared.directory.users ++ departing, declared.directory.admins))).unsafeRunSync()
+    w.service.install(selfService).unsafeRunSync()
+    w.snapshot.set(selfService)
+    val (kept, keptBody) = signingUp(w, "gus", requireTotp = false)
+    assertEquals((kept.status, code(keptBody), setCookie(kept).isEmpty), (Status.Conflict, Some("username-unavailable"), true))
+    assertEquals(signUp(w, "ken", requireTotp = false).status, Status.Ok)
+  }}
   test("an admission is used once: its second use is refused before anything is verified") { world() { w =>
     val (first, verified, again) = w.service.admitting("192.0.2.1") { attempt =>
       for {

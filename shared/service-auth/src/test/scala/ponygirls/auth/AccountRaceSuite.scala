@@ -7,6 +7,9 @@ import java.util.concurrent.{Callable, Executors, TimeUnit}
 import scala.util.Using
 import scala.concurrent.duration.*
 
+/** PostgreSQL only: every case makes one connection wait for a lock that another holds (`pg_blocking_pids`) and asserts
+  * what the waiter decides afterwards, or that no deadlock follows. The in-memory storage runs one transaction at a
+  * time, so it has no such interleaving. */
 final class AccountRaceSuite extends munit.FunSuite {
   override val munitTimeout = 60.seconds
   private def connection(): Connection = {

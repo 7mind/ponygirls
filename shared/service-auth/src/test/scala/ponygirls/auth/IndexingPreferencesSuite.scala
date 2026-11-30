@@ -38,25 +38,24 @@ abstract class IndexingPreferencesContract extends munit.FunSuite {
       assertEquals(store.get(owner), IndexingPreference(Inherit, Inherit, 2))
     }
   }
+
+  test("an account id that UTF-8 cannot encode is refused as invalid, in a read as in a write") {
+    withStores { (store, _) =>
+      val unpaired = "owner\uD800"
+      def refused(call: => Any): Unit = assertEquals(intercept[AccountFailure](call).code, "invalid")
+      refused(store.get(unpaired))
+      refused(store.lock(unpaired))
+      refused(store.setChoice(unpaired, Disable))
+      refused(store.setOverride(unpaired, Disable))
+      assertEquals(store.setChoice("owner", Disable), IndexingPreference(Disable, Inherit, 1))
+    }
+  }
 }
 
 final class MemoryIndexingPreferencesSuite extends IndexingPreferencesContract {
   protected def withStores(test: (IndexingPreferences, IndexingPreferences) => Unit): Unit = {
-    def fresh(): IndexingPreferences = new IndexingPreferences {
-      private var values = Map.empty[String, IndexingPreference]
-      def lock(owner: String): Unit = ()
-      def get(owner: String): IndexingPreference = values.getOrElse(owner, IndexingPreference.inherited)
-      private def save(owner: String, wanted: IndexingPreference): IndexingPreference = {
-        val previous = get(owner)
-        val policy = IndexingPolicy.defaults
-        val saved = if (previous.enabled(policy) == wanted.enabled(policy)) wanted else wanted.copy(epoch = wanted.epoch + 1)
-        values += owner -> saved
-        saved
-      }
-      def setChoice(owner: String, choice: IndexingChoice): IndexingPreference = save(owner, get(owner).copy(choice = choice))
-      def setOverride(owner: String, overrideChoice: IndexingChoice): IndexingPreference = save(owner, get(owner).copy(overrideChoice = overrideChoice))
-    }
-    test(fresh(), fresh())
+    val preferences = new MemoryIndexingPreferences
+    test(preferences.store(IndexingService.Manure, IndexingPolicy.defaults), preferences.store(IndexingService.Haystack, IndexingPolicy.defaults))
   }
 }
 
@@ -81,6 +80,7 @@ final class PostgresIndexingPreferencesSuite extends IndexingPreferencesContract
       IndexingPreferenceSql.store(c, IndexingService.Haystack, IndexingPolicy.defaults))
   }
 
+  // PostgreSQL only: the SQL forms of the table's rules (`allowsAllSql`, `epochSql`) and a connection's commit and rollback.
   test("SQL eligibility and generation fences use all producers; changes survive commit and not rollback") {
     import IndexingChoice.*
     import IndexingPreferenceSql.*
@@ -122,6 +122,7 @@ final class PostgresIndexingPreferencesSuite extends IndexingPreferencesContract
     }
   }
 
+  // PostgreSQL only: a lock wait between connections (`lockRead`, shared, against a change), which one in-memory transaction at a time cannot have.
   test("a write waits for admitted work's DB transaction without holding up other owners") {
     import IndexingChoice.*
     import IndexingPreferenceSql.*

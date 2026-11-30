@@ -750,4 +750,54 @@ abstract class ImperativeAccountContract extends munit.FunSuite {
       assertEquals(written(world.row("alice")), before.copy(_2 = FailureCounter(1, Some(world.now))))
     }
   }
+
+  test("22 the user store: creation is insert-only, a change needs its one row, rows are listed in order, and what the tables refuse is a fault") {
+    withBackend { backend =>
+      def stored(id: String, at: Instant): StoredImperativeUser = StoredImperativeUser(id, AccountStatus.Active, s"$id@example.test",
+        FastPasswordHasher.hash("synthetic password".toCharArray), SealedTotp("key", new Array[Byte](12), new Array[Byte](36)), 0L, false, false,
+        FailureCounter.Clear, FailureCounter.Clear, FailureCounter.Clear, at, CreatedVia.Signup, None, None, None, at, at)
+      def write(change: ImperativeUserRepository => Unit): Unit = backend.transaction((users, _) => change(users))
+      def refused(code: String)(change: ImperativeUserRepository => Unit): Unit = assertEquals(intercept[AccountFailure](write(change)).code, code)
+      /** A refusal of the store itself, in a transaction of its own that rolls back. */
+      def fault(refusal: String)(change: ImperativeUserRepository => Unit): Unit = {
+        val failure = Try(write(change)).failed.toOption.getOrElse(fail(s"the store accepted $refusal"))
+        assert(!failure.isInstanceOf[AccountFailure], s"$refusal is a fault of the store, not a rejection")
+      }
+      val alice = stored("alice", start)
+      write(_.insertUser(stored("zoe", start)))
+      write(_.insertUser(alice))
+      refused("username-unavailable")(_.insertUser(alice.copy(email = "other@example.test")))
+      refused("unavailable")(_.updateUser(stored("bob", start)))
+      refused("unavailable")(_.deleteUser("bob"))
+      refused("unavailable")(_.deleteUser("alice"))
+      fault("a user id outside the username pattern")(_.insertUser(stored("Bob", start)))
+      fault("a pending administrator")(_.insertUser(stored("bob", start).copy(status = AccountStatus.Pending, admin = true)))
+      fault("a pending administrator by an update")(_.updateUser(alice.copy(status = AccountStatus.Pending, admin = true)))
+      fault("an e-mail address of two characters")(_.insertUser(stored("bob", start).copy(email = "\uD83D\uDE00\uD83D\uDE00")))
+      fault("an e-mail address of 255 characters")(_.insertUser(stored("bob", start).copy(email = "a" * 253 + "@b")))
+      fault("a negative failure counter")(_.updateUser(alice.copy(recoveryFailures = FailureCounter(-1, None))))
+      fault("U+0000 in a text to store")(_.updateUser(alice.copy(email = "alice\u0000@example.test")))
+      fault("U+0000 in a text to look up")(_.user("ali\u0000ce"))
+      fault("U+0000 in the id of an application to reject")(_.deleteUser("ali\u0000ce"))
+      assertEquals(backend.transaction((users, _) => users.users.map(row => (row.id, row.email, row.status, row.admin))),
+        Vector(("alice", alice.email, AccountStatus.Active, false), ("zoe", "zoe@example.test", AccountStatus.Active, false)))
+
+      val first = StoredEnrollment("enrollment-b", Secrets.digest("first code"), "bob", EnrollmentKind.Invite, "root", start, start.plusSeconds(60))
+      val later = StoredEnrollment("enrollment-a", Secrets.digest("later code"), "dan", EnrollmentKind.Invite, "root", start.plusSeconds(1), start.plusSeconds(60))
+      val same = later.copy(id = "enrollment-c", digest = Secrets.digest("same instant"), username = "eve", createdAt = start)
+      Vector(later, same, first).foreach(row => write(_.putEnrollment(row)))
+      fault("an enrollment under another name's digest")(_.putEnrollment(first.copy(id = "enrollment-d", username = "carol")))
+      fault("an enrollment under another name's id")(_.putEnrollment(first.copy(digest = Secrets.digest("other code"), username = "carol")))
+      fault("an enrollment digest that is not a digest")(_.putEnrollment(first.copy(id = "enrollment-d", digest = "synthetic", username = "carol")))
+      // `free` would be stored as it is: a free id, a free digest, a name without an enrollment. Each row below differs
+      // from it by U+0000 in one text. (In the digest it would be no digest either, which the line above refuses.)
+      val free = first.copy(id = "enrollment-d", digest = Secrets.digest("free code"), username = "carol")
+      fault("U+0000 in an enrollment's id")(_.putEnrollment(free.copy(id = "enrollment-\u0000")))
+      fault("U+0000 in an enrollment's username")(_.putEnrollment(free.copy(username = "car\u0000ol")))
+      fault("U+0000 in the id of an enrollment's creator")(_.putEnrollment(free.copy(createdBy = "ro\u0000ot")))
+      fault("U+0000 in a digest to look up")(_.enrollmentByDigest("\u0000" + first.digest.drop(1)))
+      fault("U+0000 in the id of an enrollment to delete")(_.deleteEnrollment("enrollment-\u0000"))
+      assertEquals(backend.transaction((users, _) => users.enrollments), Vector(first, same, later))
+    }
+  }
 }
