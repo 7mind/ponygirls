@@ -156,6 +156,9 @@ trait ContractStore {
   def references(job: UUID): Map[(IndexingStage,Int,Int),(UUID,Int,Int)]
   /** The generation that the job's current run has staged and not switched to, which no reader selects. */
   def staged(job: UUID): Option[UUID]
+  /** The resume hint the job's next claim hands to its attempt (ClaimAttempt), in the store's own words: None when the
+    * job has none. A case compares what it read at two moments, or of two jobs. */
+  def resumeHint(job: UUID): Option[String]
   def evidence(job: UUID): WorkerEvidence
 }
 
@@ -209,6 +212,7 @@ final class MemoryStore(val config: Config) extends ContractStore {
   def acceptedParts(job: UUID,stage: IndexingStage): Int = value.acceptedParts(job,stage)
   def references(job: UUID): Map[(IndexingStage,Int,Int),(UUID,Int,Int)] = value.referenceRecords(job)
   def staged(job: UUID): Option[UUID] = value.stagedGeneration(job)
+  def resumeHint(job: UUID): Option[String] = value.resumeHint(job)
   def evidence(job: UUID): WorkerEvidence = value.workerEvidence(job)
 }
 object MemoryStore {

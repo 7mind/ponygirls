@@ -427,6 +427,7 @@ final class DummyArchive(config: Config,catalog: IndexProfileCatalog,clock: java
   /** The generation the job's current run has staged (ContractStore.staged) and the references of that run
     * (ContractStore.references). */
   def stagedGeneration(job: UUID): Option[UUID] = synchronized(publications.stagedBy(job))
+  def resumeHint(job: UUID): Option[String] = synchronized(jobs(job).range.map(_.toString))
   def referenceRecords(job: UUID): Map[(IndexingStage,Int,Int),(UUID,Int,Int)] = synchronized(publications.referencesOf(job))
   private def publishGeneration(c: Claim,generation: UUID,chunks: List[IndexedChunk],policy: IndexPolicy,format: PassageFormat,problems: Option[ProblemsPublication]): Boolean = synchronized {
     if(!valid(c)) false else {
