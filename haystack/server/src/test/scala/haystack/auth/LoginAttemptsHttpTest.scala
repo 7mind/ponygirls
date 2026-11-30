@@ -3,29 +3,21 @@ package haystack.auth
 import cats.effect.IO
 import cats.syntax.all.*
 import com.comcast.ip4s.{IpAddress,Port,SocketAddress}
-import haystack.application.ItemService
-import haystack.http.{Http,LiveHub}
-import haystack.retrieval.{HaystackRetrieval,ProjectionPolicy}
-import haystack.storage.{ContractSuite,Migrations,PostgresItemRepository,TestSupport}
-import java.lang.reflect.{InvocationTargetException,Method as JavaMethod,Proxy}
-import java.sql.{Connection,Driver,DriverManager}
+import haystack.http.ServerUnderTest
+import haystack.storage.{ContractSuite,MemoryStorageAdapter,PostgresStorageAdapter,StorageAdapter}
 import java.time.{Clock,Duration,Instant,ZoneId,ZoneOffset}
-import java.util.Properties
-import java.util.concurrent.atomic.AtomicInteger
 import org.http4s.{Header,Method,Request,Response,Uri}
 import org.http4s.server.websocket.WebSocketBuilder2
 import org.typelevel.ci.CIString
-import ponygirls.auth.{PasswordHasher,Secrets}
-import ponygirls.retrieval.postgres.PostgresRetrieval
-import scala.jdk.CollectionConverters.*
+import ponygirls.auth.{IndexingPolicy,PasswordHasher,Secrets}
 
-/** Communication through the production routes, their request log included, and an owned PostgreSQL: the per-client
-  * window of password sign-in attempts with accounts from the configuration only, on a controlled clock. A JDBC driver
-  * registered ahead of PostgreSQL's for the test observes what the pool's connections do: how many connections it
-  * opens, the transactions begun (`setAutoCommit(false)`), committed and rolled back, and every call made on a
-  * connection. It observes the database, not the password verifier: that a refused attempt verifies no password is
-  * the shared plane's case, which counts verifications. */
-class LoginAttemptsHttpTest extends ContractSuite {
+/** Communication through the production routes, their request log included, over each storage: the per-client
+  * window of password sign-in attempts with accounts from the configuration only, on a controlled clock. The store is
+  * a counted one (`StorageAdapter.counted`): the transactions begun, committed and rolled back, and every call the
+  * backend can count below the ports (in PostgreSQL the connections opened and every call made on one). It observes
+  * the store, not the password verifier: that a refused attempt verifies no password is the shared plane's case,
+  * which counts verifications. */
+abstract class LoginAttemptsHttpContract(adapter:StorageAdapter) extends ContractSuite {
   import AuthFixtures.*
 
   private final class MovableClock(var now:Instant) extends Clock {
@@ -33,44 +25,6 @@ class LoginAttemptsHttpTest extends ContractSuite {
     override def withZone(zone:ZoneId):Clock=this
     def instant():Instant=now
     def advance(by:Duration):Unit=now=now.plus(by)
-  }
-  /** Counts what the connections it opens do. */
-  private final class JdbcCounter extends Driver {
-    private val postgres=new org.postgresql.Driver
-    val connections=new AtomicInteger
-    val calls=new AtomicInteger
-    val begun=new AtomicInteger
-    val commits=new AtomicInteger
-    val rollbacks=new AtomicInteger
-    private def counted(connection:Connection):Connection=classOf[Connection].cast(Proxy.newProxyInstance(getClass.getClassLoader,
-      Array[Class[?]](classOf[Connection]),(_,method:JavaMethod,args:Array[AnyRef])=>{
-        calls.incrementAndGet()
-        val none=args==null || args.isEmpty
-        method.getName match {
-          case "setAutoCommit" if !none && args(0)==java.lang.Boolean.FALSE=>begun.incrementAndGet()
-          case "commit" if none=>commits.incrementAndGet()
-          case "rollback" if none=>rollbacks.incrementAndGet()
-          case _=>()
-        }
-        try method.invoke(connection,(if(none)Array.empty[AnyRef] else args)*) catch { case failure:InvocationTargetException=>throw failure.getCause }
-      }))
-    /** Everything counted so far. */
-    def snapshot:Vector[Int]=Vector(connections.get,calls.get,begun.get,commits.get,rollbacks.get)
-    def connect(url:String,info:Properties):Connection=Option(postgres.connect(url,info)).map { opened=>connections.incrementAndGet(); counted(opened) }.orNull
-    def acceptsURL(url:String):Boolean=postgres.acceptsURL(url)
-    def getPropertyInfo(url:String,info:Properties):Array[java.sql.DriverPropertyInfo]=postgres.getPropertyInfo(url,info)
-    def getMajorVersion:Int=postgres.getMajorVersion
-    def getMinorVersion:Int=postgres.getMinorVersion
-    def jdbcCompliant:Boolean=postgres.jdbcCompliant
-    def getParentLogger:java.util.logging.Logger=postgres.getParentLogger
-  }
-  private def counting[A](body:JdbcCounter=>A):A={
-    val counter=new JdbcCounter
-    val registered=DriverManager.getDrivers.asScala.toVector.filter(_.isInstanceOf[org.postgresql.Driver])
-    registered.foreach(DriverManager.deregisterDriver)
-    DriverManager.registerDriver(counter)
-    registered.foreach(DriverManager.registerDriver)
-    try body(counter) finally DriverManager.deregisterDriver(counter)
   }
   /** The local reverse proxy: a loopback peer that names its client as the right-most `X-Forwarded-For` element. */
   private val Proxied=Request.Connection(SocketAddress(IpAddress.fromString("127.0.0.1").get,Port.fromInt(8445).get),
@@ -93,30 +47,27 @@ class LoginAttemptsHttpTest extends ContractSuite {
   private val WrongPassword="synthetic-wrong-password"
 
   test("with accounts from the configuration only, a client's ten wrong passwords in a minute each run one sign-in transaction that rolls back; "+
-      "the eleventh, with a stale session cookie, is 429 with Retry-After and makes no database call, its request log line included, "+
+      "the eleventh, with a stale session cookie, is 429 with Retry-After and makes no call of the store, its request log line included, "+
       "also under a percent-encoded spelling of the path; another client behind the same proxy is admitted, and its later failed "+
-      "sign-in with its session is logged with its account; the first client again after the window") { directory { dir=>
+      "sign-in with its session is logged with its account; the first client again after the window ["+adapter.label+"]") { directory { dir=>
     val auth=Auth.load(passwordConfig(dir))
     val clock=new MovableClock(Instant.parse("2026-11-27T12:00:00Z"))
-    counting { counter=>
-      run(TestSupport.emptyDatabase.use { db=>ImperativeRuntime.resource(clock,PasswordHasher.Pbkdf2).use { runtime=>for{
-        _<-Migrations.initialize(db,TestSupport.Activity)
-        accounts=new AccountService(db,()=>auth,runtime)
-        _<-accounts.install(auth)
-        hub<-LiveHub.create
-        retrieval=new HaystackRetrieval(db,ProjectionPolicy("attempts-test",true,Vector.empty,4096),new PostgresRetrieval("attempts-test",None),None,4)
-        http=new Http(()=>auth,new ItemService(new PostgresItemRepository(db),(_,_)=>IO.unit),hub,None,retrieval,accounts)
+    run(adapter.counted.use { (store,counted)=>ImperativeRuntime.resource(clock,PasswordHasher.Pbkdf2).use { runtime=>for{
+        server<-ServerUnderTest.start(store,auth,()=>auth,runtime,IndexingPolicy.defaults,None)
+        http=server.http
         ws<-WebSocketBuilder2[IO]
         send=(request:Request[IO])=>http.routes(ws).orNotFound(request).flatMap(response=>response.bodyText.compile.string.as(response))
-        wrong<-(1 to 10).toVector.traverse(_=>IO(counter.snapshot).flatMap(before=>
-          send(signIn("198.51.100.7",WrongPassword)).map(response=>(response.status.code,counter.snapshot.zip(before).map(_-_).drop(2)))))
+        wrong<-(1 to 10).toVector.traverse(_=>counted.flatMap(before=>
+          send(signIn("198.51.100.7",WrongPassword)).flatMap(response=>counted.map(after=>(response.status.code,after.zip(before).map(_-_).takeRight(3))))))
         _=assertEquals(wrong.distinct,Vector((401,Vector(1,0,1))))
         _=clock.advance(Duration.ofSeconds(20))
-        before=counter.snapshot
+        before<-counted
         refused<-send(withStaleSession(signIn("198.51.100.7",WrongPassword)))
-        _=assertEquals((refused.status.code,retryAfter(refused),counter.snapshot),(429,Some("40"),before))
+        afterRefused<-counted
+        _=assertEquals((refused.status.code,retryAfter(refused),afterRefused),(429,Some("40"),before))
         encoded<-send(withStaleSession(signIn("/api/account/v1/%6Cogin","198.51.100.7",WrongPassword)))
-        _=assertEquals((encoded.status.code,retryAfter(encoded),counter.snapshot),(429,Some("40"),before))
+        afterEncoded<-counted
+        _=assertEquals((encoded.status.code,retryAfter(encoded),afterEncoded),(429,Some("40"),before))
         other<-send(signIn("198.51.100.8",AlicePassword))
         _=assertEquals(other.status.code,200)
         session=other.headers.get(CIString("Set-Cookie")).map(_.head.value).getOrElse(fail("session cookie expected")).takeWhile(_!=';')
@@ -129,6 +80,7 @@ class LoginAttemptsHttpTest extends ContractSuite {
         _=clock.advance(Duration.ofSeconds(40))
         again<-send(signIn("198.51.100.7",AlicePassword))
       }yield assertEquals(again.status.code,200)}})
-    }
   }}
 }
+class MemoryLoginAttemptsHttpTest extends LoginAttemptsHttpContract(MemoryStorageAdapter)
+class PostgresLoginAttemptsHttpTest extends LoginAttemptsHttpContract(PostgresStorageAdapter)

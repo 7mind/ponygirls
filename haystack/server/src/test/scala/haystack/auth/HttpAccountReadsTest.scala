@@ -1,10 +1,8 @@
 package haystack.auth
 
 import cats.effect.IO
-import haystack.application.ItemService
-import haystack.http.{Http,LiveHub}
-import haystack.retrieval.{HaystackRetrieval,ProjectionPolicy}
-import haystack.storage.{ContractSuite,Migrations,PostgresItemRepository,TestSupport}
+import haystack.http.ServerUnderTest
+import haystack.storage.{ContractSuite,PostgresStorageAdapter}
 import java.lang.reflect.{InvocationHandler,InvocationTargetException,Method as JavaMethod,Proxy}
 import java.sql.{Connection,Driver,DriverManager,Statement}
 import java.time.{Clock,Instant,ZoneOffset}
@@ -13,13 +11,13 @@ import java.util.concurrent.ConcurrentLinkedQueue
 import org.http4s.{Header,Method,Request,Status,Uri}
 import org.http4s.server.websocket.WebSocketBuilder2
 import org.typelevel.ci.CIString
-import ponygirls.auth.{PasswordHasher,Secrets,Totp}
-import ponygirls.retrieval.postgres.PostgresRetrieval
+import ponygirls.auth.{IndexingPolicy,PasswordHasher,Secrets,Totp}
 import scala.jdk.CollectionConverters.*
 
 /** Communication through the production routes and an owned PostgreSQL: the statements one authenticated request makes
   * on the shared account tables. A JDBC driver registered ahead of PostgreSQL's for the test opens the pool's
-  * PostgreSQL connections and records the SQL of every statement they prepare or execute. */
+  * PostgreSQL connections and records the SQL of every statement they prepare or execute.
+  * PostgreSQL only: the SQL statements of a request. */
 class HttpAccountReadsTest extends ContractSuite {
   import AuthFixtures.*
   private val Now=Instant.parse("2026-11-27T12:00:00Z")
@@ -69,13 +67,9 @@ class HttpAccountReadsTest extends ContractSuite {
       Some(write(dir,"accounts.key",Secrets.generate())),SignupConfig(true,false,100),EnrollmentConfig(false,86400),Some("Haystack test"),Vector.empty))))
     val code=Totp.code(Totp.decodeSecret(TotpSecret).get,Totp.stepAt(Now))
     recording { recorder=>
-      run(TestSupport.emptyDatabase.use { db=>ImperativeRuntime.resource(Clock.fixed(Now,ZoneOffset.UTC),PasswordHasher.Pbkdf2).use { runtime=>for{
-        _<-Migrations.initialize(db,TestSupport.Activity)
-        accounts=new AccountService(db,()=>auth,runtime)
-        _<-accounts.install(auth)
-        hub<-LiveHub.create
-        retrieval=new HaystackRetrieval(db,ProjectionPolicy("reads-test",true,Vector.empty,4096),new PostgresRetrieval("reads-test",None),None,4)
-        http=new Http(()=>auth,new ItemService(new PostgresItemRepository(db),(_,_)=>IO.unit),hub,None,retrieval,accounts)
+      run(PostgresStorageAdapter.store.use { store=>ImperativeRuntime.resource(Clock.fixed(Now,ZoneOffset.UTC),PasswordHasher.Pbkdf2).use { runtime=>for{
+        server<-ServerUnderTest.start(store,auth,()=>auth,runtime,IndexingPolicy.defaults,None)
+        http=server.http
         ws<-WebSocketBuilder2[IO]
         signup=Request[IO](Method.POST,Uri.unsafeFromString("/api/account/v1/signup")).withEntity(
           s"""{"username":"carol","email":"carol@example.test","password":"synthetic imperative password","totpSecret":"$TotpSecret","totpCode":"$code","requireTotp":false}""")

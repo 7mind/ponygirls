@@ -1,0 +1,59 @@
+package haystack.storage
+
+import cats.effect.IO
+import haystack.domain.{Fault, QualifiedId}
+import haystack.retrieval.ProjectionPolicy
+import ponygirls.auth.{AccountStorage, IdentityHistory, IndexingPolicy, IndexingService, MemoryAccountStorage}
+import ponygirls.retrieval.{CandidatePolicy, IndexingAllowance, MemoryRetrieval, RetrievalProfile, RetrievalStore}
+import java.time.{Clock, Instant}
+
+/** One in-memory state of Haystack: what one database is to the PostgreSQL storage. Storages opened over the same state
+  * see the same items, the same accounts and the same index rows, whatever configuration each was opened with. */
+final class MemoryState {
+  val items = new MemoryItemRepository.Rows
+  val index = new MemoryRetrieval.Rows
+  /** The shared in-memory account storage on the system clock, as the shared tables are; it retains the names its own
+    * rows hold and the identities the items name, read from the items' last committed state without a lock. */
+  val accounts = new MemoryAccountStorage(Clock.systemUTC(), fingerprints => new IdentityHistory {
+    def retained(username: String): Boolean = fingerprints.retained(username) || items.retained(username)
+  })
+  private var activity = Option.empty[String]
+  /** The activity project of the state, set by the first `migrate`: another one is refused as PostgreSQL's is. */
+  def bind(activityProjectId: String): Unit = synchronized {
+    QualifiedId.encodeComponent(activityProjectId)
+    if (activity.exists(_ != activityProjectId)) throw Fault("config", "activity namespace mismatch")
+    activity = Some(activityProjectId)
+  }
+}
+
+/** Haystack's storage in memory: `MemoryItemRepository`, the shared `MemoryRetrieval` and the shared
+  * `MemoryAccountStorage` over one [[MemoryState]], composed as [[HaystackStorage]] states. Tests only.
+  *
+  * A commit runs inside one unit of work of the index and writes the item's rows last, so the revision, its recorded
+  * outcome and its projection are kept together or not at all. The index and the item search read the indexing
+  * preferences as the last account transaction that ended left them, under `indexing`; an account transaction reads
+  * the identities of the items' last committed state. Units of work take the index's lock, then the items', then the
+  * accounts'; an account transaction takes only its own, so none waits for another in a cycle.
+  *
+  * Where it differs from PostgreSQL:
+  *  - Ranked retrieval matches whole words, without stemming or stop words, scores a match differently and can order
+  *    nearly equal semantic distances differently (the list is `MemoryRetrieval`'s Scaladoc). A case that runs on both
+  *    stores asserts which sources are found, never a lexical score or the order among sources of equal rank.
+  *  - The units of work of the index (item commits among them) run one at a time, as do the account transactions,
+  *    and none takes time: nothing waits for a lock held across a statement, no failure leaves an outcome unknown,
+  *    and the refusals of stored rows of an earlier codec do not occur (`MemoryItemRepository`).
+  *  - There is one capacity, so `background` is `index`; the layout never changes, so `migrate` only binds the
+  *    activity project; nothing survives the process. */
+final class MemoryStorage(state: MemoryState, policy: ProjectionPolicy, profile: Option[RetrievalProfile], indexing: IndexingPolicy) extends HaystackStorage {
+  private val preferences = new IndexingAllowance {
+    def allows(owner: String): Boolean = state.accounts.preference(IndexingService.Haystack, owner).enabled(indexing)
+    def epoch(owner: String): Long = state.accounts.preference(IndexingService.Haystack, owner).epoch
+  }
+  private val retrieval = new MemoryRetrieval(HaystackStorage.IndexNamespace, profile, CandidatePolicy.candidatesPerLeg, Some(preferences), state.index, () => Instant.now())
+  val items: MemoryItemRepository = new MemoryItemRepository(state.items, Some(policy -> retrieval), Some(preferences))
+  val accounts: AccountStorage = state.accounts
+  val index: RetrievalStore = RetrievalStore.memory(retrieval)
+  val background: RetrievalStore = index
+  def migrate(activityProjectId: String): IO[Unit] = IO(state.bind(activityProjectId))
+  def initializeProjection: IO[Unit] = items.initializeProjection()
+}

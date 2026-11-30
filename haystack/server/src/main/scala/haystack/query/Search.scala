@@ -117,7 +117,9 @@ object Search {
       p
     } catch { case _: InvalidCursor => bad(); case NonFatal(_) => bad() }
   }
-  def search(items: Vector[StoredItem], input: SearchInput): SearchResult = {
+  def search(items: Vector[StoredItem], input: SearchInput): SearchResult = search(items, input, _ => true)
+  /** `indexable`: whether an item's text may be found by its words now (`Evaluator.evaluate`). */
+  def search(items: Vector[StoredItem], input: SearchInput, indexable: StoredItem => Boolean): SearchResult = {
     validateSort(input.sort)
     if (input.limit < 1 || input.limit > 100) throw new InvalidQuery(Vector(QueryDiagnostic("limit must be 1–100", Span(0, 0))))
     val ast = Query.applyArchiveDefault(Parser.parseQuery(input.query))
@@ -127,7 +129,7 @@ object Search {
     val reverse = items.flatMap(s => s.document.links.map { case (_, target) => target -> s.key }).groupMap(_._1)(_._2)
     val incoming: Evaluator.IncomingLinks = (p, i) => reverse.getOrElse(QualifiedId.encodeKey(haystack.domain.ItemKey(p, i)), Vector.empty)
     val eligible = items.iterator.filter(s => input.project.forall(_ == s.key.project))
-      .filter(Evaluator.evaluate(ast, _, incoming)).map(summary)
+      .filter(Evaluator.evaluate(ast, _, incoming, indexable)).map(summary)
       .filter(s => after.forall(p => compareSearchPositions(searchPosition(s, input.sort), p, input.sort) > 0)).toVector
       .sortWith((a, b) => compareSearchPositions(searchPosition(a, input.sort), searchPosition(b, input.sort), input.sort) < 0)
     val page = eligible.take(input.limit)

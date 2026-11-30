@@ -3,7 +3,8 @@ package haystack.storage
 import cats.effect.IO
 import cats.syntax.all.*
 import haystack.domain.*
-import haystack.retrieval.{HaystackRetrieval, ProjectionPolicy}
+import haystack.retrieval.ProjectionPolicy
+import haystack.storage.postgres.{Migrations, PostgresItemRepository, PostgresProjection, Sql}
 import ponygirls.retrieval.postgres.PostgresRetrieval
 import ponygirls.runtime.JdbcDatabase
 import TestSupport.*
@@ -11,6 +12,7 @@ import TestSupport.*
 /** Real PostgreSQL synthetic legacy rows. Payload bytes were acknowledged by
   * the actual old TS production validator/service (see fixture manifest), then
   * admitted by real JSONB here. No live reads, migrations or history rewrites.
+  * PostgreSQL only: legacy data, rows of an earlier codec seeded with SQL.
   */
 class HistoricalStoredReadTest extends ContractSuite {
   private def seed(db: JdbcDatabase, key: ItemKey, text: String): IO[Unit] = db.transaction { c =>
@@ -86,7 +88,7 @@ class HistoricalStoredReadTest extends ContractSuite {
     val badLink = doc("bad-link").replace("\"links\":[]", "\"links\":[[\"ref\",\"p:%FF\"]]")
     val wideKey = ItemKey("historical", "wide"); val badLinkKey = ItemKey("historical", "bad-link")
     run(emptyDatabase.use { db =>
-      val repo = new PostgresItemRepository(db, Some(new HaystackRetrieval(db, ProjectionPolicy("leftover-test", true, Vector.empty, 4096), new PostgresRetrieval("haystack", None), None, 4)))
+      val repo = new PostgresItemRepository(db, Some(new PostgresProjection(ProjectionPolicy("leftover-test", true, Vector.empty, 4096), new PostgresRetrieval("haystack", None))))
       for {
         _ <- Migrations.initialize(db, Activity)
         _ <- seed(db, wideKey, wide)

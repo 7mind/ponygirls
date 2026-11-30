@@ -507,3 +507,8 @@ The same behavioral account contracts run against a handwritten memory repositor
 and real owned PostgreSQL; the script fails on any failure, error or skip and on
 an empty run (`scripts/junit-gate.py`). Service-specific transport, scopes,
 live-delivery and content-grant checks remain in their respective full suites.
+The memory store of the test sources, `MemoryAccountStorage`, is what a service's own
+suites run their account layer on (sbt `test->test`: Blabber, Haystack). Its second
+constructor argument adds the service's retained identities to the fingerprint rows, as
+`SharedAccountStorage`'s `history` does; `preference(service, owner)` gives an in-memory
+index of the service the indexing preference the last finished transaction left.

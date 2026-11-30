@@ -3,12 +3,14 @@ package haystack.storage
 import cats.effect.IO
 import cats.syntax.all.*
 import haystack.domain.*
+import haystack.storage.postgres.{MigrationRefused, Migrations, PostgresItemRepository, Sql}
 import ponygirls.runtime.{JdbcDatabase, JdbcFailure}
 import java.nio.charset.StandardCharsets
 import TestSupport.*
 
 /** Effectual-GoodCommunication: actual legacy schema fixtures and production
   * migration transactions, not rewritten golden expectations or a fake upgrader.
+  * PostgreSQL only: the schema migrations of the PostgreSQL adapter.
   */
 class MigrationsTest extends ContractSuite {
   private def legacy(database: JdbcDatabase, versions: Vector[String] = Vector("0001-initial", "0002-search", "0003-tags")): IO[Unit] = database.transaction { c =>

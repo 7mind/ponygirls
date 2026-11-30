@@ -3,37 +3,20 @@ package haystack.auth
 import cats.effect.IO
 import haystack.domain.{Fault,Principal}
 import io.circe.Json
-import ponygirls.auth.{AccountIssued,AccountRefusal,AccountRefused,AccountReply,AccountLifecycle,Authority,BearerSecretPasswords,Captured,ConnectionTransactions,DeclarativeAccountService,DeclaredInstallation,IdentityHistory,IndexingPolicy,IndexingService,ImperativeSettings,LoginAttempt,SharedAccountStorage,SignedIn}
+import ponygirls.auth.{AccountIssued,AccountRefusal,AccountRefused,AccountReply,AccountLifecycle,AccountStorage,Authority,BearerSecretPasswords,Captured,DeclarativeAccountService,DeclaredInstallation,IndexingPolicy,IndexingService,ImperativeSettings,LoginAttempt,SignedIn}
 import ponygirls.auth.boundary
 import ponygirls.auth.boundary.{BoundaryRefused,ConfigRefused}
-import ponygirls.runtime.JdbcDatabase
-import java.sql.Connection
-import scala.util.Using
 
 type AccountView=ponygirls.auth.AccountView
 val AccountView=ponygirls.auth.AccountView
 type ImperativeRuntime=ponygirls.auth.ImperativeRuntime
 val ImperativeRuntime=ponygirls.auth.ImperativeRuntime
 
-/** Retained identities (design §4.1.3 rule 3): fingerprint rows, live or tombstoned, and every author or
-  * replay identity stored in Haystack data, compared ASCII case-insensitively like the fingerprints. */
-private final class HaystackIdentityHistory(c:Connection,fingerprints:IdentityHistory) extends IdentityHistory {
-  private val Fold="translate(%s,'ABCDEFGHIJKLMNOPQRSTUVWXYZ','abcdefghijklmnopqrstuvwxyz')=?"
-  private val Columns=Vector("items"->"created_by","items"->"modified_by","item_revisions"->"modified_by","write_requests"->"principal_user")
-  private val Retained=Columns.map((table,column)=>s"EXISTS(SELECT 1 FROM $table WHERE ${Fold.format(column)})").mkString("SELECT ", " OR ", "")
-  def retained(username:String):Boolean=fingerprints.retained(username) || Using.resource(c.prepareStatement(Retained)) { statement=>
-    Columns.indices.foreach(index=>statement.setString(index+1,username))
-    Using.resource(statement.executeQuery())(result=>result.next() && result.getBoolean(1))
-  }
-}
-
-/** Haystack's account service: the shared `DeclarativeAccountService` over the shared tables in Haystack's
-  * transactions, with Haystack's retained identities and `Fault`s. Reuses the application's connection admission
-  * and transaction owner. Every account decision uses the merged directory: the declared users plus, while
-  * `auth.accounts.enabled` is on, the active imperative users. */
-final class AccountService(database:JdbcDatabase,getAuth:()=>Auth,imperative:ImperativeRuntime,indexingPolicy:IndexingPolicy=IndexingPolicy.defaults) {
-  private val transactions=ConnectionTransactions.jdbc(database)
-  private[haystack] val shared=new DeclarativeAccountService[Auth](new SharedAccountStorage(transactions,(c,sessions)=>new HaystackIdentityHistory(c,sessions)),
+/** Haystack's account service: the shared `DeclarativeAccountService` over the account storage of Haystack's storage
+  * (its transactions, with Haystack's retained identities), with Haystack's `Fault`s. Every account decision uses
+  * the merged directory: the declared users plus, while `auth.accounts.enabled` is on, the active imperative users. */
+final class AccountService(storage:AccountStorage,getAuth:()=>Auth,imperative:ImperativeRuntime,indexingPolicy:IndexingPolicy=IndexingPolicy.defaults) {
+  private[haystack] val shared=new DeclarativeAccountService[Auth](storage,
     getAuth,imperative,IndexingService.Haystack,indexingPolicy,
     // Without a supplied hash the Home Manager stack derives the operator's browser password from its token: it signs in.
     BearerSecretPasswords.Accepted,DeclaredInstallation.Reconciled,
