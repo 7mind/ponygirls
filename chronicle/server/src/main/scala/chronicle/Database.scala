@@ -838,25 +838,13 @@ final class PostgresArchive(private[chronicle] val db: Database, config: Config,
       val abandoned=PassageStorage.abandonOtherRuns(c,claim)
       val horizon=config.indexing.metadataHorizonWindows
       val current=PassageStorage.staged(c,claim.jobId,claim.runId)
-      val other=current.filter(value => value.parent!=parent.map(_.generation) || !value.horizon.contains(horizon))
+      val other=current.filterNot(PublicationRules.continues(_,parent,horizon))
       other.foreach(value => PassageStorage.abandon(c,value.generation))
       val resumed=current.filter(_ => other.isEmpty)
       (resumed.getOrElse(parent.fold(PassageStorage.stage(c,claim,horizon))(PassageStorage.stageIncremental(c,claim,_,horizon))),abandoned++other.map(_.generation),resumed.nonEmpty)
     }
   }
-  /** Fills batches of rows of consecutive steps; `flush` commits one with the step a resumed run starts at. */
-  private final class Batches[A](bytes: A => Long,flush: (Vector[A],Int) => Unit) {
-    private var pending=Vector.empty[A]; private var size=0L
-    def add(step: Int,row: A): Unit = {
-      pending:+=row; size+=bytes(row)
-      if(pending.size>=PassageStorage.rowsPerBatch || size>=PassageStorage.bytesPerBatch) flush(drain(),step)
-    }
-    def drain(): Vector[A] = { val rows=pending; pending=Vector.empty; size=0; rows }
-  }
   private def writePassages(claim: Claim,staged: StagedGeneration,rows: ProblemRows): StagedGeneration = {
-    def text(value: String): Long = 2L*value.length
-    def bytes(row: ProblemRows.Passages): Long = 64+(row.opened++row.closed).map(p => 256+text(p.initialSummary)+2*text(p.summary)+p.tags.map(text).sum).sum+
-      row.spans.map(span => 64+text(span.span.messageId)).sum+row.context.map((_,span) => 64+text(span.messageId)).sum
     def written(next: StagedGeneration,cut: Option[ProblemRows.Cut])(batch: Vector[ProblemRows.Passages]): Unit = {
       staging(claim,staged.generation,StagedLock.Write) { c =>
         PassageStorage.writePassages(c,staged.generation,batch)
@@ -865,7 +853,7 @@ final class PostgresArchive(private[chronicle] val db: Database, config: Config,
       }
       attemptOf(claim).advance()
     }
-    val batches=new Batches[ProblemRows.Passages](bytes,(batch,step) => written(staged.copy(step=step),None)(batch))
+    val batches=new PublicationRules.Batches[ProblemRows.Passages](PublicationRules.passageBytes,(batch,step) => written(staged.copy(step=step),None)(batch))
     val replayed=rows.passages(staged.step) { (step,value) =>
       value.opened.foreach(p => batches.add(step,ProblemRows.Passages(Vector(p),Vector.empty,Vector.empty,Vector.empty)))
       value.closed.foreach(p => batches.add(step,ProblemRows.Passages(Vector.empty,Vector(p),Vector.empty,Vector.empty)))
@@ -901,7 +889,6 @@ final class PostgresArchive(private[chronicle] val db: Database, config: Config,
       def members(from: Long,until: Long): Vector[ProblemRows.Piece] =
         staging(claim,staged.generation,StagedLock.Share)(c => PassageStorage.members(c,parent.generation,claim.sessionId,claim.revision,from,until))
     }
-    def bytes(piece: ProblemRows.Piece): Long = 256+6L*piece.chunk.text.length+4L*(piece.chunk.summary.length+piece.chunk.tags.map(_.length).sum)+24L*piece.vector.size
     def written(step: Int)(batch: Vector[ProblemRows.Piece]): Unit = {
       staging(claim,staged.generation,StagedLock.Write) { c =>
         Check(batch.forall(_.vector.size==config.embedding.dimensions),"invalid","publication embedding")
@@ -910,7 +897,7 @@ final class PostgresArchive(private[chronicle] val db: Database, config: Config,
       }
       attemptOf(claim).advance()
     }
-    val batches=new Batches[ProblemRows.Piece](bytes,(batch,step) => written(step)(batch))
+    val batches=new PublicationRules.Batches[ProblemRows.Piece](PublicationRules.pieceBytes,(batch,step) => written(step)(batch))
     rows.pieces(staged.step,stored) { (step,pieces) => pieces.foreach(batches.add(step,_)) }
     written(counts.steps)(batches.drain())
   }
@@ -928,7 +915,7 @@ final class PostgresArchive(private[chronicle] val db: Database, config: Config,
       catch { case failed if PostgresFailures.jdbc(failed) => attemptOf(claim).stoppedAt(from); throw failed }
       finally PostgresArchive.searchRowWriters.release()
     }
-    val stoppedBefore=attemptOf(claim).transientRange.filter(range => resumed && range>=first && range<pieces && (range-first)%size==0)
+    val stoppedBefore=PublicationRules.resumedRange(attemptOf(claim).transientRange,resumed,first,pieces)
     stoppedBefore.foreach { range => write(range); attemptOf(claim).advance() }
     val next=new java.util.concurrent.atomic.AtomicInteger(first)
     val stopped=new java.util.concurrent.atomic.AtomicBoolean(false)
@@ -958,31 +945,33 @@ final class PostgresArchive(private[chronicle] val db: Database, config: Config,
     // Publication is monotonic: a job never replaces the published generation of a newer revision; it ends superseded.
     val superseded=authorized && Sql.one(c,"SELECT g.revision>? FROM ch_sources s JOIN ch_generations g ON g.id=s.published WHERE s.id=?",claim.revision,claim.sessionId)(_.getBoolean(1)).contains(true)
     val previous=Sql.one(c,"SELECT published FROM ch_sources WHERE id=?",claim.sessionId)(r => Option(r.getObject(1,classOf[UUID]))).flatten
-    if(superseded) { Jobs.supersede(c,s"UPDATE ch_jobs SET ${Jobs.superseding} WHERE $validJob RETURNING id",jobArgs(claim)*); false }
-    // An incremental publication whose parent is no longer published is abandoned: the job's next attempt chooses again.
-    else if(authorized && parent.exists(value => !previous.contains(value.generation))) { PassageStorage.abandon(c,generation); false }
-    else authorized && {
-      // All of the switch or none: its last statement can still find the lease ended.
-      val switching=c.setSavepoint()
-      val lineageTags=Sql.one(c,"DELETE FROM ch_staged_generations WHERE generation=? AND job_id=? AND run_id=? RETURNING coalesce((resume->>'lineageTags')::boolean,false)",generation,claim.jobId,claim.runId)(_.getBoolean(1))
-      val completed=lineageTags.nonEmpty && {
-        Sql.exec(c,"UPDATE ch_generations SET passage_count=? WHERE id=?",passages.toLong,generation)
-        parent match {
-          // The parent's rows stay members; only its superseded ranges' search rows go (ch_search_retirements).
-          case Some(value) => PassageStorage.switchIncremental(c,claim.sessionId,generation,value)
-          case None =>
-            previous.foreach { previous =>
-              Sql.exec(c,"INSERT INTO ch_generation_retirements(generation,payload) VALUES(?,false) ON CONFLICT DO NOTHING",previous)
-            }
-            PassageStorage.switchRoot(c,generation,previous,lineageTags.get)
+    PublicationRules.switch(authorized,superseded,previous,parent) match {
+      case PublicationRules.Switch.Superseded => Jobs.supersede(c,s"UPDATE ch_jobs SET ${Jobs.superseding} WHERE $validJob RETURNING id",jobArgs(claim)*); false
+      // An incremental publication whose parent is no longer published is abandoned: the job's next attempt chooses again.
+      case PublicationRules.Switch.Abandoned => PassageStorage.abandon(c,generation); false
+      case PublicationRules.Switch.Refused => false
+      case PublicationRules.Switch.Complete =>
+        // All of the switch or none: its last statement can still find the lease ended.
+        val switching=c.setSavepoint()
+        val lineageTags=Sql.one(c,"DELETE FROM ch_staged_generations WHERE generation=? AND job_id=? AND run_id=? RETURNING coalesce((resume->>'lineageTags')::boolean,false)",generation,claim.jobId,claim.runId)(_.getBoolean(1))
+        val completed=lineageTags.nonEmpty && {
+          Sql.exec(c,"UPDATE ch_generations SET passage_count=? WHERE id=?",passages.toLong,generation)
+          parent match {
+            // The parent's rows stay members; only its superseded ranges' search rows go (ch_search_retirements).
+            case Some(value) => PassageStorage.switchIncremental(c,claim.sessionId,generation,value)
+            case None =>
+              previous.foreach { previous =>
+                Sql.exec(c,"INSERT INTO ch_generation_retirements(generation,payload) VALUES(?,false) ON CONFLICT DO NOTHING",previous)
+              }
+              PassageStorage.switchRoot(c,generation,previous,lineageTags.get)
+          }
+          Sql.exec(c,"UPDATE ch_sources SET published=? WHERE id=?",generation,claim.sessionId)
+          ReindexCohort.published(c,claim,generation)
+          Sql.exec(c,s"UPDATE ch_jobs SET state='Complete',error=NULL,failure_stage=NULL,lease_until=NULL WHERE $validJob",jobArgs(claim)*)==1
         }
-        Sql.exec(c,"UPDATE ch_sources SET published=? WHERE id=?",generation,claim.sessionId)
-        ReindexCohort.published(c,claim,generation)
-        Sql.exec(c,s"UPDATE ch_jobs SET state='Complete',error=NULL,failure_stage=NULL,lease_until=NULL WHERE $validJob",jobArgs(claim)*)==1
-      }
-      if(!completed) c.rollback(switching)
-      c.releaseSavepoint(switching)
-      completed
+        if(!completed) c.rollback(switching)
+        c.releaseSavepoint(switching)
+        completed
     }
   }
   /** Deletes the search rows of the generations a switch of the claim's source replaced (with every generation of a
