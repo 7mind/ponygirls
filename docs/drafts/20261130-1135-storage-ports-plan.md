@@ -135,7 +135,7 @@ from it and are merged into it; it is merged into `main` after `scripts/verify a
   under a deduplication token that acts as put-if-absent. Two costs it cannot remove (measured on this host):
   roughly 10 to 25 writing units per second per service through one queue, and a semantic search under a scope that
   is an exact scan of the vectors (the vector index is not used with a filter). It lists 21 port sentences the
-  design cannot keep as written (its section 6) and 11 questions for the owner (its section 9) -> decision Q260.
+  design cannot keep as written (its section 6) and 11 questions for the owner (its section 9) -> decision Q261.
   Published for reading as artifact `a31b460bdf4708376d3859ad56dc003f` on the team's artifact host (the link is in
   the session's report, not in this repository).
 - 2026-11-30: Q258 answered (any no-row UPDATE goes on to the owner's next candidate, bounded) and Q259 answered
@@ -156,7 +156,7 @@ from it and are merged into it; it is merged into `main` after `scripts/verify a
 - Q258: any no-row UPDATE of `claimHead` goes on to the owner's next candidate, bounded (both reasons alike).
 - Q259: `EmberSuite` corrected by O3 with O1 (setup in process, `count == 0`, the fixture owns its client; no
   product code).
-- Pending: Q260 (the ClickHouse design: what drives the move, the deployment, and its two costs).
+- Pending: Q261 (the ClickHouse design: what drives the move, the deployment, and its two costs).
 - Owner instruction: ClickHouse runs in Docker for development; `distage-framework-docker` may manage it.
 
 ## Open points
