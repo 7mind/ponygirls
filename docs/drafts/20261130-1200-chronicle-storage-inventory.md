@@ -267,6 +267,10 @@ Store time: the in-memory archive judges leases and holds by a clock it is given
 store time through its store (`ContractStore.advance`, `now`). The line numbers of the other rows are still those of
 the inventory's commit.
 
+Slice F11 (2026-11-30) closed the case-folding row: the fold is defined in backend-neutral code (`TextFold.fold`),
+`TextFoldPostgresTest` holds PostgreSQL's `lower(… COLLATE pg_unicode_fast)` equal to it, and `DummyArchive` (Find),
+`DummyActivity` and the in-test hint store fold with it. Section 4.12 has what was measured.
+
 ### 3.3 Runner facts that bear on rule R4
 
 - A PostgreSQL case without `CHRONICLE_TEST_JDBC` is skipped by `assume(false)` unless `CHRONICLE_REQUIRE_POSTGRES` is
@@ -549,6 +553,65 @@ a difference.
 | Orders that pages and cursors depend on: tags bytewise (`COLLATE "C"`), sort keys lower-cased by the database, relevance scores as PostgreSQL `numeric` text inside cursors | PostgreSQL collations and `numeric::text` | `Search.scala:207`; `ArchiveIndex.scala:261`; `ArchiveIndex.scala:24` |
 | Timestamps at microsecond precision | `timestamptz` | `Activity.scala:232` |
 | Hint values: prefix match and order by the database's lower-casing | PostgreSQL | `ExpressionHints.scala:177` |
+
+**After slice F11 (2026-11-30): the fold and Find's match are the port's.** The first two rows are defined in
+backend-neutral code now (owner decision Q254): `TextFold.fold` is the case fold, `TextFold.position` the place of a
+literal under it, `SessionMessageSearchPolicy.matches` Find's rule, for which the wire name
+`normalized-message-text/pg-lower-strpos/v1` stands. PostgreSQL goes on folding and matching in SQL; `TextFoldPostgresTest`
+holds its expressions equal to the definition, `TextFoldTest` holds the definition to fixed values without a store.
+
+Measured on PostgreSQL 18.7 (`unicode_version()` 16.0) against the pinned GraalVM CE 25.0.5, whose `java.lang.Character`
+follows Unicode 16.0 (raw results outside the repository: `.local/storage-ports/evidence/chronicle-text-fold/` of the
+main checkout):
+
+- One code point alone, all 1,112,063 scalar values but U+0000: PostgreSQL's fold is the JVM's
+  `String.toLowerCase(Locale.ROOT)` for every one, and `Character.toLowerCase(int)` for every one but U+0130 (two code
+  points, U+0069 U+0307). 1,460 do not fold to themselves.
+- In a text the two differ, and only at a capital sigma: of 926,929 texts (all of up to 4 of 23 chosen characters, all
+  of 5 to 7 of 6 of them, 300,000 generated ones) 75,138 fold differently, each of them with a U+03A3. PostgreSQL reads
+  the standard's Final_Sigma from the code points beside the sigma: it passes case-ignorable ones, and one that is
+  also cased counts as case-ignorable only. The JDK reads the sigma's word (`ConditionalSpecialCasing.isFinalCased`
+  asks a word `BreakIterator`). So `Α1Σ` is `α1σ` in PostgreSQL and `α1ς` in the JVM, and `ΟΣ_ΑΒ` is `ος_αβ` and `οσ_αβ`.
+- For that rule PostgreSQL has three classes of code points, and they are the JVM's general categories and case
+  properties exactly: 2,749 case-ignorable (Mn, Me, Cf, Lm, Sk and seventeen punctuation characters), 4,311 cased and
+  not case-ignorable, the others neither.
+- `strpos` counts characters (code points) from 1, gives 0 for no occurrence and 1 for the empty needle, in the empty
+  text too. On 926,933 pairs of a text and a query the definition agrees with it on all; a position in UTF-16 units
+  would differ on 139,801, and the JVM's lower case with `indexOf` differs on 13,513 (on 13,025 of them in whether the
+  query occurs at all).
+- The definition is therefore the JVM's mapping with two exceptions that are written out (U+0130; the sigma rule with
+  its seventeen punctuation characters): no mapping table is committed. It follows the JDK's Unicode version;
+  `TextFoldTest` pins that with a digest over every code point, so a JDK of another version fails a test.
+
+**For the search slice (F8): the other results that a collation or the database's lower-casing decides.** Nothing of
+this was changed by F11. "Covered" says whether `TextFold` already states what the port would have to fix.
+
+| Place | What decides today | What the port would fix under Q254 | Covered by `TextFold` |
+|---|---|---|---|
+| Archive, lexical membership of a text operand (`PostgresArchiveIndex.compile`) | `fragment.value LIKE lower(pattern)` over the head's stored fragments | the operand matches a head when its fold occurs in one stored fragment of the head: every occurrence of at most 512 code points, a longer one only where one fragment holds it whole | yes: `position` over `ArchiveProjection.fragments` of `fold`; the fold of the LIKE pattern is the pattern of the fold (926,929 texts) |
+| Archive, literal evidence: which messages (`ArchiveSearchWitnesses.literalSelection`) | `strpos(lower(text),lower(operand))>0`, the first by operand and position | Find's rule | yes |
+| Archive, literal evidence: the span (same function) | `strpos-1` and `char_length` of the folded operand, mapped to code points of the text by the lengths of folded prefixes, then to UTF-8 byte offsets | the span rule: the smallest run of whole code points of the stored text whose folds hold the occurrence, in UTF-8 bytes (by `CONTRACT.md`, an occurrence that begins or ends inside the fold of U+0130 takes the whole letter; not measured here) | its inputs: `position`, and a fold has one code point for each code point of its text and two for U+0130 (pinned). The span function is not written |
+| Archive and Activity, a field's text (tag, project, branch, producer, model, format; Activity's reason) | `lower(column)=lower(?)` | equal folds | yes |
+| Activity, a bare text of an expression (`PostgresActivity.text`) | `lower(value) LIKE lower(pattern)` over the row's values and tags | the fold of the text occurs in the fold of a value | yes; the in-memory index does so since F11 |
+| Archive and Activity, sort keys of text (title, owner, project, branch, producer, format, model, first tag; state, reason, classification, phase) | `lower(value COLLATE pg_unicode_fast)`, ordered under that collation; a cursor carries the key, or an anchor from which the key is read again | the key is the fold; the order is by code point (measured: `pg_unicode_fast` orders all scalar values by code point, as `"C"` does), which is not the order of UTF-16 units; nulls last, ties by id; a cursor's key is the fold | the key. The order and the cursor formats are F8's |
+| Archive, the order of a row's tags (the `corpus` of `PostgresArchiveIndex`) | `ORDER BY lower(tag COLLATE pg_unicode_fast),tag`: the second key under the database's default collation | an order for tags of one fold (`Tag`, `tag`): by code point | the first key; the second is the deployment's today (below) |
+| Tag search (`PostgresSearch.tags`) | match: `strpos(lower(tag),lower(?))>0`, so the empty query matches every tag; distinct values, order and cursor under `COLLATE "C"` | match: Find's rule; values distinct as stored; ordered by code point of the tag itself; the cursor is the last tag | the match. The order needs no fold |
+| Facets (`PostgresSearch.facets`) | `GROUP BY value ORDER BY n DESC,value LIMIT 100`: the values of equal count, and which of them the limit keeps, by the database's default collation | an order for values of equal count: by code point | not a fold |
+| Hint values (`PostgresExpressionHintStore.read`) | `starts_with(lower(value),lower(?))`; `DISTINCT` and both order keys under `COLLATE "C"` | prefix under the fold; distinct as stored; ordered by fold, then by value, both by code point | yes; stated on `ExpressionHintStore.read`, and the in-test store does so since F11 |
+| Hint field names, operators and fixed values (`CorpusExpressionHintIndex.matching`) | the JVM's `toLowerCase(Locale.ROOT)`, in backend-neutral code already | nothing: the candidates are ASCII, and the JVM and the fold differ only on a prefix with a capital sigma, which begins no ASCII text under either | same answers; it could call `TextFold.fold` |
+| Activity, the collector a head belongs to (`ActivityMetadataCorpus.base`) | the longest reported id that is a prefix, `length` in characters, ties under `COLLATE "C"` | no fold | n/a |
+| Recorded yolo profile, owner, collector and profile predicates; the filters of indexed search | exact equality | exact | n/a |
+| The lexical query language, ranking, relevance scores in cursors | `websearch_to_tsquery('english')`, `ts_rank_cd`, `numeric::text` | backend-defined (Q254) | n/a |
+
+The database's default collation is `C` in the test clusters (`initdb --no-locale`) and `C.UTF-8` in a cluster that the
+repository's provider creates (`nix/postgres/provider.py`). Both order single code points by code point (measured for
+`C.utf8` over all scalar values), so fixing code point order for the tags of one fold, for facet values of equal count
+and for Archive's sort by status (four ASCII names) changes neither kind. A database created with another locale
+orders them otherwise; no production database was inspected.
+
+Outside the search slice the default collation also orders collector reports (`PostgresCollectorProgressStore.status`,
+with a limit of 100), a group's members (`Auth.groups`) and the owners a claim asks in turn (`claimHead` of
+`PostgresArchive`, `ClaimOrder.eligible`).
 
 ## 5. Numbers
 
