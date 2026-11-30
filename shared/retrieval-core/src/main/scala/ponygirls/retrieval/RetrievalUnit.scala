@@ -62,9 +62,9 @@ final case class WorkClaim(jobId: String,sourceId: String,version: String,epoch:
 trait RetrievalUnit {
   /** Projects the source: stores its head and replaces its attributes, audience, eligibility, archive flag, expiry and
     * owners (the exact account ids of this version's contributors; none in an index without account control, whatever
-    * the projection names). Called in the unit
-    * of work of the authoritative write it projects, the projection and that write take effect together: no query
-    * sees one without the other, and a write that is rolled back leaves neither a projection nor a job.
+    * the projection names). Called in the unit of work of the authoritative write it projects, the projection and that
+    * write take effect together: no query sees one without the other, and a write that is rolled back leaves neither a
+    * projection nor a job.
     * A new version, a first projection, a projection after `remove` and a projection for another profile start a new
     * head: its chunks replace the earlier ones for lexical queries, unfinished jobs of the source are superseded and,
     * with a profile, a job for the head is queued; the publication of the earlier version keeps serving semantic and
@@ -91,10 +91,10 @@ trait RetrievalUnit {
     * `invalid`) from now on the store's clock; None when no job is due or the index has no profile. A job is due
     * when it is queued and its earliest retry is not after `now` (read to the nearest microsecond), or when it was
     * claimed and that claim's lease has ended or, in an account-controlled index, an owner's preference has changed
-    * since. Only jobs of the head of an
-    * eligible source that targets the index's profile, is not expired at `now` and, in an account-controlled index,
-    * is allowed by each owner. `now` is the caller's retry clock: it decides back-off and expiry, never a lease.
-    * The claim has a greater `fence` and `attempt` than every earlier claim of the job and the same `run`. */
+    * since. Only jobs of the head of an eligible source that targets the index's profile, is not expired at `now` and,
+    * in an account-controlled index, is allowed by each owner. `now` is the caller's retry clock: it decides back-off
+    * and expiry, never a lease. The claim has a greater `fence` and `attempt` than every earlier claim of the job and
+    * the same `run`. */
   def claim(leaseSeconds: Int,now: Instant): Option[WorkClaim]
   /** Extends the current claim's lease to `leaseSeconds` from now on the store's clock. */
   def renew(claim: WorkClaim,leaseSeconds: Int): Unit
@@ -131,14 +131,14 @@ trait RetrievalUnit {
     * rank the publications under that profile of the sources in scope: the semantic leg keeps the nearest sources by
     * the cosine distance of their nearest chunk, as many as the index's candidate window (a store may find them
     * through an approximate index where it says so, and then miss some); hybrid adds the chunks that match the text
-    * best, as many as the window, and fuses both ranks. `total` counts the sources among these
-    * candidates ([[CountScope.CandidateWindow]], `rankingLimit` the most it can be); `offset` is below `rankingLimit`.
-    * `pending` counts the sources in scope whose head has no publication under the profile yet. Hits carry the
-    * version, publication id, profile and embedding space they were built from, never the head's. */
+    * best, as many as the window, and fuses both ranks. `total` counts the sources among these candidates
+    * ([[CountScope.CandidateWindow]], `rankingLimit` the most it can be); `offset` is below `rankingLimit`. `pending`
+    * counts the sources in scope whose head has no publication under the profile yet. Hits carry the version,
+    * publication id, profile and embedding space they were built from, never the head's. */
   def search(query: RetrievalQuery,vector: Option[List[Double]]): RetrievalPage
   /** Whether the source is in the query's scope now and, in an account-controlled index, could be found in the query's
-    * mode: by words when each owner of the head allows indexing, otherwise when it has a publication under the
-    * profile whose owners each allow it. */
+    * mode: for a lexical query when each owner of the head allows indexing, for a semantic or hybrid query when it has
+    * a publication under the profile whose owners each allow it. */
   def visible(query: RetrievalQuery,id: String): Boolean
   /** As `visible` for the hit's source and, in an account-controlled index, for the hit itself: the head (lexical) or
     * the publication (semantic, hybrid) still is the version and the publication the hit names. For the delivery of a
