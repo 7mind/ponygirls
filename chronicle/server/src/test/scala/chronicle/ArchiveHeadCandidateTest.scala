@@ -2,7 +2,7 @@ package chronicle
 
 import chronicle.api.*
 import io.circe.Json
-import java.sql.{Connection,SQLException}
+import java.sql.Connection
 import java.util.UUID
 import java.util.concurrent.{Callable,Executors,TimeUnit}
 import scala.concurrent.duration.*
@@ -68,8 +68,8 @@ class ArchiveHeadCandidateTest extends munit.FunSuite {
       assert(valid && ready)
       complete(c,out.sessionId)
     }
-    val error=intercept[SQLException](db.transaction(c => Sql.exec(c,"UPDATE ch_archive_fragments SET head_candidate=NULL WHERE session_id=?",out.sessionId)))
-    assertEquals(error.getSQLState,"23502")
+    val error=intercept[StorageFailure](db.transaction(c => Sql.exec(c,"UPDATE ch_archive_fragments SET head_candidate=NULL WHERE session_id=?",out.sessionId)))
+    assertEquals(error.state,Some("23502"))
   }}
 
   test("Effectual GoodCommunication regression: normal CAS advance preserves historical bytes and all new HEAD candidates") { database { (config,db,archive,index) =>
@@ -143,8 +143,8 @@ class ArchiveHeadCandidateTest extends munit.FunSuite {
     val next=revision(first,List("rollback-new-marker"),1)
     db.transaction(c => Sql.exec(c,"ALTER TABLE ch_archive_fragments ADD CONSTRAINT head_candidate_prune_reject CHECK(head_candidate OR value<>'rollback-old-marker')"))
     try {
-      val error=intercept[SQLException](archive.ingest("a",next))
-      assertEquals(error.getSQLState,"23514","fixture must fail at the old-fragment mask UPDATE constraint")
+      val error=intercept[StorageFailure](archive.ingest("a",next))
+      assertEquals(error.state,Some("23514"),"fixture must fail at the old-fragment mask UPDATE constraint")
       assertEquals(archive.session("a",out.sessionId).revision,1)
       db.transaction { c =>
         assertEquals(fragments(c,out.sessionId),before)

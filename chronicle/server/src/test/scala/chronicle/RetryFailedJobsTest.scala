@@ -288,8 +288,8 @@ final class RetryFailedJobsTest extends munit.FunSuite {
     }
   }
   private def locked(db: Database,sql: String,args: Sql.Param*): Unit = {
-    val failure=intercept[java.sql.SQLException](db.transaction(c => Sql.rows(c,sql,args*)(_ => ())))
-    assertEquals(failure.getSQLState,"55P03")
+    val failure=intercept[StorageFailure](db.transaction(c => Sql.rows(c,sql,args*)(_ => ())))
+    assertEquals((failure.failureClass,failure.state),(StorageFailureClass.LockTimeout,Some("55P03")))
   }
   test("Behavioral-Effectual-GoodCommunication specified: concurrent target retarget is serialized before sources and forces repreview") {
     withDatabase { db =>

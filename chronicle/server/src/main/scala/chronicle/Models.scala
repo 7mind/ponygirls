@@ -12,7 +12,7 @@ import java.util.UUID
 import java.nio.charset.StandardCharsets.UTF_8
 import scala.concurrent.duration.*
 import ponygirls.retrieval.{JsonHttp,EmbeddingCodec,RetrievalError}
-import ponygirls.runtime.{BlockingJdbcDatabase,JdbcFailure,JdbcTransient}
+import ponygirls.runtime.BlockingJdbcDatabase
 
 object Fragments {
   val maxBytes = 2048
@@ -157,7 +157,7 @@ final class Worker(archive: SessionArchive,problemAnnotator: ProblemPassageAnnot
     def code: String = if(reason==AnnotationAttempts.callLimitReason) AnnotationAttempts.reservationExhaustedCode else AnnotationAttempts.exhaustedCode
   }
   private def failureCode(error: Throwable): String = error match { case exhausted: AnnotationExhausted => exhausted.code; case d: DomainError => d.code; case _ => "worker-fault" }
-  private def failureOrigin(error: Throwable): String = error.getStackTrace.find(frame => !Set("chronicle.DomainError","chronicle.DomainError$","chronicle.Check","chronicle.Check$").contains(frame.getClassName)).map(frame => s"${frame.getClassName}.${frame.getMethodName}:${frame.getLineNumber}").getOrElse("unavailable")
+  private def failureOrigin(error: Throwable): String = StorageFailure.reported(error).getStackTrace.find(frame => !Set("chronicle.DomainError","chronicle.DomainError$","chronicle.Check","chronicle.Check$").contains(frame.getClassName)).map(frame => s"${frame.getClassName}.${frame.getMethodName}:${frame.getLineNumber}").getOrElse("unavailable")
   private final case class FailureDetails(reason: String,httpStatus: String,structure: Json)
   private def failureDetails(error: Throwable): FailureDetails = {
     val status=error match {
@@ -232,7 +232,7 @@ final class Worker(archive: SessionArchive,problemAnnotator: ProblemPassageAnnot
         case _ => throw DomainError("internal","unknown indexing failure stage")
       }
       val code=failureCode(error)
-      val exceptionClass=error.getClass.getName
+      val exceptionClass=Worker.exceptionClass(error)
       val origin=failureOrigin(error); val details=failureDetails(error); val reason=details.reason; val httpStatus=details.httpStatus; val structure=details.structure.noSpaces
       val annotationAttempt=if(attempt==0) "checkpoint" else attempt.toString
       IO(logger.warn(s"window failed jobId=${claim.jobId} fence=${claim.fence} windowOrdinal=$index totalWindows=$total stage=$stage annotationAttempt=$annotationAttempt annotationRejectionLimit=${AnnotationAttempts.rejectionLimit} code=$code exceptionClass=$exceptionClass origin=$origin reason=$reason httpStatus=$httpStatus structure=$structure")) *>
@@ -564,7 +564,7 @@ final class Worker(archive: SessionArchive,problemAnnotator: ProblemPassageAnnot
       IO(logger.info(s"publication switched jobId=${claim.jobId} fence=${claim.fence} totalWindows=$total seconds=$seconds"))
     } *>
       IO.blocking(archive.retire(claim)).handleErrorWith { error =>
-        val exceptionClass=error.getClass.getName; val sqlState=Worker.sqlState(error)
+        val exceptionClass=Worker.exceptionClass(error); val sqlState=Worker.sqlState(error)
         IO(logger.warn(s"search row retirement left to maintenance jobId=${claim.jobId} exceptionClass=$exceptionClass sqlState=$sqlState"))
       }
   }
@@ -597,7 +597,7 @@ final class Worker(archive: SessionArchive,problemAnnotator: ProblemPassageAnnot
         case _ if provider.nonEmpty && stage.nonEmpty => holdProvider(claim,ProviderFailure(failureCode(error),stage.get,provider.get,reservation),error,lease).as(stage)
         case _ =>
           val code=failureCode(error)
-          val exceptionClass=error.getClass.getName
+          val exceptionClass=Worker.exceptionClass(error)
           val origin=failureOrigin(error); val details=failureDetails(error); val reason=details.reason; val httpStatus=details.httpStatus
           val sqlState=Worker.sqlState(error)
           val alert=if(providerBackoff) ProviderBackoff.alert(stage,error) else None
@@ -613,16 +613,17 @@ final class Worker(archive: SessionArchive,problemAnnotator: ProblemPassageAnnot
       }
     }
   }
-  /** A transient database failure (restart-robustness spec §4): the job held with back-off, or failed at the consecutive
-    * limit. The record is the fenced transaction of `fail`, tried again after a failure back-off (at most the lease left)
-    * while the database cannot take it, a try's lock wait ran out, or a try reached its deadline (R-a2 M1: an unknown
-    * outcome, read again under the fence), as long as the lease has `minimumTry` left; each try by one deadline
-    * min(now + `leases.recordTry`, the tracked lease end); then, as any failure not recorded, the job keeps its lease.
-    * Every other error is reported at once. A try writes only while the claim still holds the job; cancellation schedules
-    * no further try (the one in flight ends by its deadline); no model is called meanwhile. */
+  /** A transient storage failure (restart-robustness spec §4; Worker.transientClasses): the job held with back-off, or
+    * failed at the consecutive limit. The record is the fenced transaction of `fail`, tried again after a failure back-off
+    * (at most the lease left) while the store cannot take it, a try's lock wait ran out, or a try reached its deadline
+    * (R-a2 M1: an unknown outcome, read again under the fence; Worker.recordRetriedClasses), as long as the lease has
+    * `minimumTry` left; each try by one deadline min(now + `leases.recordTry`, the tracked lease end); then, as any failure
+    * not recorded, the job keeps its lease. Every other error is reported at once. A try writes only while the claim still
+    * holds the job; cancellation schedules no further try (the one in flight ends by its deadline); no model is called
+    * meanwhile. */
   private def holdTransient(claim: Claim,stage: Option[IndexingStage],error: Throwable,lease: AttemptLease): IO[Unit] = {
-    val sqlState=error match { case sql: java.sql.SQLException => Option(sql.getSQLState).getOrElse("none"); case _ => "none" }
-    val errorClass=error.getClass.getSimpleName; val failureStage=stage.fold("none")(_.toString); val code=Jobs.transientCode
+    val sqlState=StorageFailure.state(error).getOrElse("none")
+    val errorClass=StorageFailure.reported(error).getClass.getSimpleName; val failureStage=stage.fold("none")(_.toString); val code=Jobs.transientCode
     fencedRecord(lease,error)(deadline => archive.holdTransient(claim,stage,deadline)).flatMap {
       case TransientOutcome.Held(consecutive,nextAttemptAt) =>
         IO(logger.warn(s"job held jobId=${claim.jobId} code=$code sqlState=$sqlState class=$errorClass stage=$failureStage consecutive=$consecutive nextAttemptAt=$nextAttemptAt"))
@@ -636,14 +637,15 @@ final class Worker(archive: SessionArchive,problemAnnotator: ProblemPassageAnnot
     } *> IO.sleep(failureBackoff.delay)
   }
   /** A failure record's tries (`holdTransient`): `write` by one deadline min(now + `leases.recordTry`, the tracked lease end),
-    * tried again after a failure back-off (at most the lease left) while the database cannot take it, a try's lock wait ran
-    * out, or a try reached its deadline, as long as the lease has `minimumTry` left; then the last error is raised. */
+    * tried again after a failure back-off (at most the lease left) while the store cannot take it, a try's lock wait ran
+    * out, or a try reached its deadline (Worker.recordRetriedClasses), as long as the lease has `minimumTry` left; then
+    * the last error is raised. */
   private def fencedRecord[A](lease: AttemptLease,first: Throwable)(write: Deadline => A): IO[A] = {
     def record(last: Throwable): IO[A] = IO(Deadline.now).flatMap { now =>
       val end=lease.end; val deadline=if(now+leases.recordTry<end) now+leases.recordTry else end
       if(end-now<BlockingJdbcDatabase.minimumTry) IO.raiseError(last)
       else IO.blocking(write(deadline)).handleErrorWith {
-        case refused if JdbcTransient.job(refused) || Worker.lockTimeout(refused) || JdbcTransient.deadline(refused) => IO.sleep(failureBackoff.delay.min(lease.timeLeft.max(Duration.Zero))) *> record(refused)
+        case refused if Worker.recordRetried(refused) => IO.sleep(failureBackoff.delay.min(lease.timeLeft.max(Duration.Zero))) *> record(refused)
         case other => IO.raiseError(other)
       }
     }
@@ -672,11 +674,11 @@ final class Worker(archive: SessionArchive,problemAnnotator: ProblemPassageAnnot
   }
   /** The job keeps its lease: it is claimed again once the lease expires, or ends lease-exhausted. */
   private def failureNotRecorded(claim: Claim,failureCode: String,error: Throwable): IO[Unit] = {
-    val code=this.failureCode(error); val exceptionClass=error.getClass.getName; val origin=failureOrigin(error); val sqlState=Worker.sqlState(error)
+    val code=this.failureCode(error); val exceptionClass=Worker.exceptionClass(error); val origin=failureOrigin(error); val sqlState=Worker.sqlState(error)
     IO(logger.warn(s"job failure not recorded jobId=${claim.jobId} failureCode=$failureCode code=$code exceptionClass=$exceptionClass sqlState=$sqlState origin=$origin"))
   }
   private def claimFailed(error: Throwable): IO[Worker.Iteration] = {
-    val code=failureCode(error); val exceptionClass=error.getClass.getName; val origin=failureOrigin(error); val sqlState=Worker.sqlState(error)
+    val code=failureCode(error); val exceptionClass=Worker.exceptionClass(error); val origin=failureOrigin(error); val sqlState=Worker.sqlState(error)
     IO(logger.warn(s"job claim failed code=$code exceptionClass=$exceptionClass sqlState=$sqlState origin=$origin")).as(Worker.Iteration.ClaimFailed)
   }
   private def iteration: IO[Worker.Iteration] = admission.annotationSession.use { _ =>
@@ -841,7 +843,10 @@ object Worker {
     MessageFetch(config.maxIndexingBudgetBytes,new LargeDecodes {
       def apply[A](decode: => A): A = dispatcher.unsafeRunSync(snapshots.claim(IO.blocking(decode)))
     })
-  private def sqlState(error: Throwable): String = error match { case sql: java.sql.SQLException => Option(sql.getSQLState).getOrElse("unavailable"); case _ => "unavailable" }
+  /** What the lines of a failure name (their `exceptionClass` and `sqlState`): of a storage failure what its backend
+    * reported (StorageFailure.reported, StorageFailure.state), of any other error its own class and no state. */
+  private def exceptionClass(error: Throwable): String = StorageFailure.reported(error).getClass.getName
+  private def sqlState(error: Throwable): String = StorageFailure.state(error).getOrElse("unavailable")
   /** Invariant and configuration faults end the worker run (and with it the server), wherever they arise in a job. */
   private def fatal(error: DomainError): Boolean = Set("model-telemetry-invariant","internal","config").contains(error.code)
   /** How long a worker lane stays idle after recording a failed job; also the interval of a transient failure's record tries. */
@@ -856,15 +861,14 @@ object Worker {
   object Leases {
     val production: Leases = Leases(300.seconds,30.seconds,5.seconds,4500.millis)
   }
-  /** Not charged to the attempts (restart-robustness spec §4): a transient database failure (JdbcTransient.job), and P0's
-    * lock timeout on the staging lock of its job, held by an earlier attempt's staging transaction still in PostgreSQL. */
-  private def transient(error: Throwable): Boolean = JdbcTransient.job(error) || (error match {
-    case JdbcFailure(PostgresArchive.leftoverStaging,_) => true
-    case _ => false
-  })
-  /** A record try's lock wait that ran out of the try's bound (its lock timeout): tried again like a refused record. */
-  private def lockTimeout(error: Throwable): Boolean = error match {
-    case JdbcFailure(_,Some(PostgresArchive.lockTimeout)) => true
-    case _ => false
-  }
+  /** The storage failures not charged to the attempts (restart-robustness spec §4), a job's transient ones: the store
+    * could not take the work now (unavailable, out of capacity), it ended a statement at its time limit, or a publication
+    * met an earlier attempt of its job still writing in the store. */
+  private[chronicle] val transientClasses: Set[StorageFailureClass] =
+    Set(StorageFailureClass.Unavailable,StorageFailureClass.Overloaded,StorageFailureClass.DeadlineExceeded,StorageFailureClass.LeftoverStaging)
+  /** The storage failures after which a try of a failure record is made again (`fencedRecord`): the transient ones, a
+    * try's lock wait that ran out of the try's bound, and a try that reached its deadline (its outcome unknown). */
+  private[chronicle] val recordRetriedClasses: Set[StorageFailureClass] = transientClasses++Set(StorageFailureClass.LockTimeout,StorageFailureClass.OutcomeUnknown)
+  private def transient(error: Throwable): Boolean = StorageFailure.classOf(error).exists(transientClasses)
+  private def recordRetried(error: Throwable): Boolean = StorageFailure.classOf(error).exists(recordRetriedClasses)
 }

@@ -12,7 +12,9 @@ import scala.jdk.CollectionConverters.*
 
 /** Publication after a database restart (restart-robustness spec §4, SMALL): the publication timeout, the transient hold
   * and its count, the record's tries until the lease end, the control connection, an earlier attempt's leftover staging
-  * transaction, and down-029. */
+  * transaction, and down-029. PostgreSQL only: the cases state how PostgreSQL makes each failure (a statement or lock
+  * timeout, a login that does not come, a reply cut at a try's deadline) and what the hold stores in ch_jobs; the in-memory
+  * archive records no hold before slice F3b. */
 final class TransientPublicationTest extends munit.FunSuite {
   private final class Annotator extends ScriptedAnnotator {
     val calls=new AtomicInteger(0)
@@ -66,7 +68,9 @@ final class TransientPublicationTest extends munit.FunSuite {
     while(!holds && deadline.hasTimeLeft()) Thread.sleep(10)
     assert(holds,what)
   }
-  private val unavailable=JdbcFailure("database-unavailable",Some("57P03"))
+  /** What a port raises while PostgreSQL cannot connect now: the runtime's failure, classified at the boundary. */
+  private val unavailable=PostgresFailures.failure(JdbcFailure("database-unavailable",Some("57P03")))
+  private val connectionLost=PostgresFailures.failure(JdbcFailure("database-unavailable",Some("08006")))
   /** A record try's bound in tests that do not exercise it. */
   private val recordTry=10.seconds
 
@@ -129,7 +133,7 @@ final class TransientPublicationTest extends munit.FunSuite {
       def attempt(): (Option[TransientOutcome],JobRow) = {
         val claim=publisher.claim(publisher.knownProfiles,ClaimScope.Owner("a"),300).get
         val outcome=try { assert(publisher.publishProblems(claim,rows)); None } catch {
-          case failure: JdbcFailure => assertEquals(failure.sqlState,Some("57014")); Some(publisher.holdTransient(claim,Some(IndexingStage.Publication),Deadline.now+recordTry))
+          case failure: StorageFailure => assertEquals(failure.state,Some("57014")); Some(publisher.holdTransient(claim,Some(IndexingStage.Publication),Deadline.now+recordTry))
         }
         val row=job(db,receipt.jobId); due(db,receipt.jobId); (outcome,row)
       }
@@ -197,14 +201,14 @@ final class TransientPublicationTest extends munit.FunSuite {
             Sql.exec(x,"CREATE FUNCTION ch_test_pieces() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'synthetic step failure'; END $$")
             Sql.exec(x,"CREATE TRIGGER ch_test_pieces BEFORE INSERT ON ch_chunks FOR EACH STATEMENT EXECUTE FUNCTION ch_test_pieces()")
           }
-          try intercept[JdbcFailure](publisher.publishProblems(again(None),rows))
+          try intercept[StorageFailure](publisher.publishProblems(again(None),rows))
           finally db.transaction(x => Sql.exec(x,"DROP FUNCTION ch_test_pieces() CASCADE"))
           def writing(condition: String): String = s"(SELECT count(*) FROM pg_stat_activity WHERE datname=current_database() AND $condition AND query LIKE 'INSERT INTO ch_search_chunks%')"
           def written: Option[Int] = db.transaction(x => Sql.one(x,"SELECT count(*) FROM ch_search_chunks WHERE session_id=?",receipt.sessionId)(_.getInt(1)))
           val outcome=new java.util.concurrent.atomic.AtomicReference[Either[Throwable,Boolean]](null)
           val publishing=IO.blocking(publisher.publishProblems(again(Some(a)),rows)).attempt.flatTap(value => IO(outcome.set(value))).start.unsafeRunSync()
           def ended(what: String): Unit = Option(outcome.get).foreach(value => fail(s"the publication ended $what: "+value.left.map {
-            case failure: JdbcFailure => s"${failure.code} SQLSTATE ${failure.sqlState.getOrElse("none")}"
+            case failure: StorageFailure => s"${failure.origin.getMessage} SQLSTATE ${failure.state.getOrElse("none")}"
             case other => other.toString
           }))
           try {
@@ -299,13 +303,13 @@ final class TransientPublicationTest extends munit.FunSuite {
       val wrapper=new ForwardingArchive(archive) {
         // The model's answer is written while the database goes away.
         override def checkpoint(c: Claim,key: CheckpointKey,value: io.circe.Json): Unit =
-          if(!on && key.stage==IndexingStage.Annotation && answerLost.getAndSet(false)) throw JdbcFailure("database-unavailable",Some("08006")) else super.checkpoint(c,key,value)
+          if(!on && key.stage==IndexingStage.Annotation && answerLost.getAndSet(false)) throw connectionLost else super.checkpoint(c,key,value)
         override def acceptAnnotation(c: Claim,key: CheckpointKey,attempt: Int,continuations: Int,value: io.circe.Json): Unit =
-          if(on && answerLost.getAndSet(false)) throw JdbcFailure("database-unavailable",Some("08006")) else super.acceptAnnotation(c,key,attempt,continuations,value)
+          if(on && answerLost.getAndSet(false)) throw connectionLost else super.acceptAnnotation(c,key,attempt,continuations,value)
         // Refused twice; the third try commits but its acknowledgement is lost; the fourth finds it recorded.
         override def holdTransient(c: Claim,stage: Option[IndexingStage],deadline: Deadline): TransientOutcome = tries.incrementAndGet() match {
           case 1 | 2 => throw unavailable
-          case 3 => super.holdTransient(c,stage,deadline); throw JdbcFailure("database-unavailable",Some("08006"))
+          case 3 => super.holdTransient(c,stage,deadline); throw connectionLost
           case _ => super.holdTransient(c,stage,deadline)
         }
       }
@@ -340,7 +344,7 @@ final class TransientPublicationTest extends munit.FunSuite {
         }
         val receipt=archive.ingest("a",Fixtures.snapshot())
         assert(lane(wrapper,config,log.logger,Worker.Leases.production).once.unsafeRunSync())
-        assertEquals(failures.asScala.toList,List.fill(2)(JdbcFailure("connection-unavailable",None)))
+        assertEquals(failures.asScala.toList,List.fill(2)(PostgresFailures.failure(JdbcFailure("connection-unavailable",None))))
         val held=job(db,receipt.jobId)
         assertEquals((held.state,held.attempts,held.error,held.transient,tries.get),("Queued",0,Some(Jobs.transientCode),1,2))
         assert(held.heldSeconds.exists(_>0),held.toString)
@@ -526,7 +530,7 @@ final class TransientPublicationTest extends munit.FunSuite {
         }
         def cutAtDeadline(failure: (Throwable,Deadline,Deadline)): Unit = {
           val (error,deadline,ended)=failure
-          assertEquals(error,JdbcFailure("deadline-expired",None))
+          assertEquals(error,PostgresFailures.failure(JdbcFailure("deadline-expired",None)))
           assert(ended<=deadline+abortAllowance,s"ended ${ended-deadline} after its deadline")
         }
         // (a) Held: try 2 reports the committed hold and writes nothing.
@@ -619,7 +623,7 @@ final class TransientPublicationTest extends munit.FunSuite {
         drop()
         assert(lane(wrapper,config,log.logger,leases,pause=Worker.FailureBackoff(200.millis)).once.unsafeRunSync())
         val recorded=tries.asScala.toList
-        assertEquals(recorded.map(_._1),List(JdbcFailure("database-unavailable",Some("P0001"))))
+        assertEquals(recorded.map(_._1),List(PostgresFailures.failure(JdbcFailure("database-unavailable",Some("P0001")))))
         val (_,deadline,delivered)=recorded.head
         assert(delivered>=deadline,s"delivered ${deadline-delivered} before its deadline")
         assertEquals(rollbacks.get,1)
@@ -667,7 +671,7 @@ final class TransientPublicationTest extends munit.FunSuite {
         def attempt(): (Boolean,Int,Option[Int]) = {
           val claim=publisher.claim(publisher.knownProfiles,ClaimScope.Owner("a"),300).get
           val switched=try publisher.publishProblems(claim,rows) catch {
-            case failure: JdbcFailure if failure.sqlState.exists(Set("57014","55P03")) => assert(publisher.holdTransient(claim,Some(IndexingStage.Publication),Deadline.now+recordTry).isInstanceOf[TransientOutcome.Held]); false
+            case failure: StorageFailure if failure.state.exists(Set("57014","55P03")) => assert(publisher.holdTransient(claim,Some(IndexingStage.Publication),Deadline.now+recordTry).isInstanceOf[TransientOutcome.Held]); false
           }
           val row=job(db,receipt.jobId); due(db,receipt.jobId); (switched,row.transient,row.range)
         }

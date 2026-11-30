@@ -202,7 +202,7 @@ final class Uploads(db: Database,config: Config,policy: UploadPolicy) {
   private def write(c: Connection,owner: String,a: Attempt,part: UploadPart,content: Received): Unit = {
     val digest=ResumableSha256.resume(a.rawState)
     val appended=try EpochWriter.append(c,a.epoch,a.messageEnd,content.messages,part.raw,0,a.rawEnd,Math.toIntExact(a.recordEnd),digest) catch {
-      case error: SQLException if uniqueViolation(error) => throw DomainError("invalid","duplicate message IDs")
+      case error: SQLException if PostgresFailures.uniqueViolationWithin(error) => throw DomainError("invalid","duplicate message IDs")
     }
     Check(appended.records==content.records,"internal","written records differ from the validated part")
     Using.resource(c.prepareStatement("DELETE FROM ch_upload_parents WHERE upload=? AND parent_key IN(SELECT decode(k,'hex') FROM unnest(?::text[]) k)")) { s =>
@@ -383,9 +383,5 @@ object Uploads {
       index+=1
     }
     bytes
-  }
-  private def uniqueViolation(error: Throwable): Boolean = error match {
-    case sql: SQLException => sql.getSQLState=="23505" || Option(sql.getNextException).exists(uniqueViolation) || Option(sql.getCause).exists(uniqueViolation)
-    case other => Option(other.getCause).exists(uniqueViolation)
   }
 }

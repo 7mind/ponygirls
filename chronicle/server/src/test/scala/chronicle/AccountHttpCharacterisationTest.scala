@@ -38,6 +38,9 @@ import scala.concurrent.duration.*
   * of its wiring (`Auth`'s `clock`, which `AccountPlane.resource` receives too); the fixture gives `Auth` a controlled one
   * that moves only when a case moves it. The `429`'s `Retry-After` is pinned exactly, and TOTP codes are computed for the
   * controlled clock's instant: a sign-up's code for its step, a wrong code as one matching no step within ten of it.
+  *
+  * PostgreSQL only: the routes are built on Auth, which is built on Database until slice F5; a storage failure is a SQLSTATE
+  * the recorded driver injects.
   */
 final class AccountHttpCharacterisationTest extends munit.FunSuite {
   override val munitTimeout=90.seconds

@@ -10,6 +10,7 @@ import ponygirls.runtime.{JdbcFailure, RuntimeFailure}
 import scala.concurrent.duration.*
 import scala.util.Using
 
+/** PostgreSQL only: the JDBC runtime under Database and what its boundary makes of a statement timeout and a closed pool. */
 final class ChronicleJdbcRuntimeTest extends FunSuite {
   private def requirePostgres(): Unit = {
     if (!sys.env.contains("CHRONICLE_TEST_JDBC")) {
@@ -55,7 +56,9 @@ final class ChronicleJdbcRuntimeTest extends FunSuite {
     requirePostgres()
     val c = Fixtures.config(); val timed = c.copy(databaseLimits=c.databaseLimits.copy(statementTimeout=100.millis))
     Using.resource(new Database(timed,IndexProfileCatalog.current(timed))) { db =>
-      val error = intercept[JdbcFailure](db.transaction(c => Sql.exec(c,"SELECT pg_sleep(2)")))
+      val failure = intercept[StorageFailure](db.transaction(c => Sql.exec(c,"SELECT pg_sleep(2)")))
+      assertEquals(failure.failureClass,StorageFailureClass.DeadlineExceeded); assertEquals(failure.state,Some("57014")); assertEquals(failure.getMessage,"database-unavailable")
+      val error = failure.origin.asInstanceOf[JdbcFailure]
       assertEquals(error.getSQLState,"57014"); assertEquals(error.getMessage,"database-unavailable"); assertEquals(error.getCause,null)
       assertEquals(db.transaction(c => Sql.one(c,"SELECT 1")(_.getInt(1))),Some(1))
     }
@@ -71,7 +74,7 @@ final class ChronicleJdbcRuntimeTest extends FunSuite {
     val database = ChronicleInjector().produceGet[Database](module).use { db =>
       IO.blocking { assertEquals(db.transaction(c => Sql.one(c,"SELECT 1")(_.getInt(1))),Some(1)); db }
     }.unsafeRunSync()
-    assertEquals(intercept[RuntimeFailure](database.transaction(_ => ())).code,"runtime-closed")
+    assertEquals(intercept[StorageFailure](database.transaction(_ => ())),StorageFailure(StorageFailureClass.Closed,None,RuntimeFailure("runtime-closed")))
   }
   test("migrate CLI initializes idempotently without HTTP, model clients or workers") {
     requirePostgres()

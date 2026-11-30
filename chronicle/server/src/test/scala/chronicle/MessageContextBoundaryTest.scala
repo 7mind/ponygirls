@@ -98,7 +98,7 @@ class MessageContextBoundaryTest extends munit.FunSuite {
     }
     try {
       val config=f.config.copy(databaseUser=role); val db=f.database(config); val reader=new PostgresArchive(db,config)
-      assertEquals(intercept[java.sql.SQLException](db.transaction(c => Sql.exec(c,"CREATE TEMP TABLE forbidden(i integer)"))).getSQLState,"42501")
+      assertEquals(intercept[StorageFailure](db.transaction(c => Sql.exec(c,"CREATE TEMP TABLE forbidden(i integer)"))).state,Some("42501"))
       assertEquals(reader.readMessageContext("a",out.sessionId,ContentView(1,None),Span(original.messages.head.id,0,1),4,4).excerpts.head.text,original.messages.head.text.take(5))
     } finally f.db.transaction { c => Sql.exec(c,s"GRANT TEMP ON DATABASE $identifier TO PUBLIC"); Sql.exec(c,s"DROP OWNED BY $role"); Sql.exec(c,s"DROP ROLE $role") }
   }}

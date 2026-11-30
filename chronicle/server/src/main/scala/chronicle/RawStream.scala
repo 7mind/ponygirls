@@ -68,7 +68,7 @@ final class RawStream(db: Database,archive: PostgresArchive,auth: Auth,logger: l
       if(at==until) IO.pure(None)
       else { val end=math.min(until,at+windowBytes); IO.blocking(window(reader,pinned,at,end)).map(bytes => Some(Chunk.array(bytes) -> end)) }
     }.handleErrorWith { failure =>
-      val code=failure match { case d: DomainError => d.code; case other => other.getClass.getSimpleName }
+      val code=failure match { case d: DomainError => d.code; case other => StorageFailure.reported(other).getClass.getSimpleName }
       Stream.exec(IO(logger.warn(s"raw download stopped before its end ${pinned.content.id -> "sessionId"} $code"))) ++ Stream.raiseError[IO](failure)
     }
   }

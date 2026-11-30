@@ -6,7 +6,7 @@ import ponygirls.runtime.ServerTimeout
 import io.circe.Json
 import java.nio.ByteBuffer
 import java.nio.charset.StandardCharsets.UTF_8
-import java.sql.{Connection,ResultSet,SQLException}
+import java.sql.{Connection,ResultSet}
 import java.util.{Base64,Locale,UUID}
 import scala.util.Try
 
@@ -285,7 +285,7 @@ final class PostgresArchiveIndex(db: Database,archive: PostgresArchive,config: C
       }
       ArchiveSearchPolicy.result(ArchiveSearchResult(page,evidence))
     } catch {
-      case error: SQLException if error.getSQLState=="57014" => throw DomainError("deadline","archive search statement deadline exceeded")
+      case error if PostgresFailures.statementCancelled(error) => throw DomainError("deadline","archive search statement deadline exceeded")
     }
   }
   private[chronicle] def execute(c: Connection,reader: String,query: ArchiveQuery,parsed: ParsedArchiveExpression,vectors: List[ArchiveVector],materialization: Option[ReadMaterialization]): (ArchiveResult,List[PageRow]) = {

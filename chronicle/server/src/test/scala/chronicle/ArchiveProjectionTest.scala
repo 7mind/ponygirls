@@ -193,7 +193,7 @@ class ArchiveProjectionTest extends munit.FunSuite {
     }
     val legacy=indexIdentity
     try {
-      intercept[java.sql.SQLException](db.initialize())
+      intercept[StorageFailure](db.initialize())
       assertEquals(indexIdentity,legacy)
       db.transaction { c =>
         assertEquals(Sql.one(c,"SELECT count(*) FROM ch_revision_info")(_.getInt(1)),Some(4))
@@ -245,7 +245,7 @@ class ArchiveProjectionTest extends munit.FunSuite {
     val legacy=identity
     val flags=db.transaction(c => Sql.rows(c,"SELECT revision,ordinal,head_candidate FROM ch_archive_fragments WHERE session_id=? ORDER BY revision,ordinal",out.sessionId)(r => (r.getInt(1),r.getInt(2),r.getBoolean(3))))
     try {
-      assertEquals(intercept[java.sql.SQLException](db.initialize()).getSQLState,"23514")
+      assertEquals(intercept[StorageFailure](db.initialize()).state,Some("23514"))
       assertEquals(identity,legacy)
       db.transaction { c =>
         assertEquals(Sql.one(c,"SELECT count(*) FROM ch_schema_migrations WHERE version=17")(_.getInt(1)),Some(0))
@@ -259,7 +259,7 @@ class ArchiveProjectionTest extends munit.FunSuite {
   test("Effectual GoodCommunication specified: failed ingest rolls back every projection and receipt") { database { (config,db,archive) =>
     db.transaction(c => Sql.exec(c,"ALTER TABLE ch_archive_fragments ADD CONSTRAINT projection_reject CHECK(value<>'projection-reject')"))
     val original=Fixtures.snapshot(); val request=original.copy(messages=original.messages.map(_.copy(text="projection-reject")))
-    try intercept[java.sql.SQLException](archive.ingest("a",request))
+    try intercept[StorageFailure](archive.ingest("a",request))
     finally db.transaction(c => Sql.exec(c,"ALTER TABLE ch_archive_fragments DROP CONSTRAINT projection_reject"))
     db.transaction { c =>
       List("ch_sources","ch_revisions","ch_revision_info","ch_messages","ch_archive_fragments","ch_ingest_receipts","ch_jobs").foreach { table =>

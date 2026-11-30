@@ -29,6 +29,7 @@ chronicle.NativeResourcesTest
 chronicle.OwnerProfilesDummyTest
 chronicle.PassagePersistenceDummyTest
 chronicle.PostgresAdapterInterlockTest
+chronicle.PostgresFailuresTest
 chronicle.ProblemPassagesTest
 chronicle.ProblemsPublicationTest
 chronicle.ProvenanceTest
