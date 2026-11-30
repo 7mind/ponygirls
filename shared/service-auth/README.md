@@ -43,7 +43,7 @@ in-memory implementation in the main sources and a contract suite that runs on b
 | `AccountSessions` | The sessions, tokens and owner exclusion of the service the imperative core runs in, in the caller's transaction. One `lockOwners` call per operation, after any directory lock: of two units that name a common owner in it, one takes effect after the other and reads of that owner, after its call, what the earlier one left, or one fails with the store's `conflict-with-writer`. A store that excludes by a lock takes the locks in one order, declared owners sorted, then imperative owners sorted. `establish` creates a session and ends the presented one in the same transaction |
 | `IdentityHistory` | Whether the service still holds an identity under a name, read in the caller's transaction |
 | `IndexingPreferences` | One preference per service and exact account id. After `lock(owner)` no change that another unit of work makes to that preference takes effect before this unit ends: of two units that lock one owner, one takes effect after the other, or one fails with the store's `conflict-with-writer`. `epoch` never falls and advances exactly when a change turns effective indexing on or off. An id that UTF-8 cannot encode is `invalid` |
-| `ImperativeTransactions`, `IndexingAccountTransactions` | One unit of work per call, committed whatever `work` returns (a rejection is a value and may carry a failure counter), rolled back when it throws; the second gives the account core and the indexing preferences the same unit. No call is a unit that only reads: an operation that answers a read still excludes the other units of its owner and may delete expired enrollments. A failure of the store itself is as `AccountStorage` states |
+| `ImperativeTransactions`, `IndexingAccountTransactions` | One unit of work per call, committed whatever `work` returns (a rejection is a value and may carry a failure counter), rolled back when it throws; the second gives the account core and the indexing preferences the same unit. No call is known to only read before it runs: an operation that answers a read may still exclude the other units of its owner or of the directory and delete expired enrollments, and one that is refused early does neither. A failure of the store itself is as `AccountStorage` states |
 | `AccountRepository`, `ImperativeUserRepository` (`private[auth]`) | The rows beneath the module's own logic (`Accounts`, `ImperativeAccounts`), in the caller's transaction, with the keys that are unique and the refusals that are faults; `lockDirectory` and `lockOwner` exclude as `lockOwners` does, by their effect; a second backend implements them inside the module |
 
 `PasswordHasher` and `DeclarativeLogin` are ports too, of a derivation's cost and of the service's declared login, not of
@@ -148,8 +148,9 @@ service's retained identities as `IdentityHistory`; owner keys are the user ids.
 Its units of work that only read are the storage's `read`: the resolution of a credential
 (`resolve`, `live`, `identify`, `standing`), the presented session of an account request,
 `account`, `suspended` and the directory a reload announces. Everything else is a
-`transaction`: it writes, or it is a request of the imperative or indexing dispatcher, which
-excludes the other units of its owner before it answers, also when it only answers a read.
+`transaction`: it writes, or it is a request of the imperative or indexing dispatcher, of which
+none is known to only read before it runs: it may exclude the other units of its owner or of the
+directory and write, also when it answers a read, or be refused before either.
 A failure of the store is raised as the storage raised it, whatever its class: the plane
 answers it `503 unavailable` (with `Retry-After` where the service chose so), and a reload
 whose installation failed publishes the failure, so that requests fail closed until a later

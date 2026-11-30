@@ -6,7 +6,8 @@ package ponygirls.storage
   * `code` is the class's fixed text, fit for a log line and for a comparison.
   *
   * Not a storage failure: what a port refuses by its own rules (a revision conflict, a stale claim, an argument outside
-  * its bounds) and what the caller's own work throws inside a unit. Such a unit never commits: nothing of it exists.
+  * its bounds), and what the caller's own work throws inside a unit. What a refusal leaves is the port's to state (a
+  * refused write may be recorded); a unit whose work threw never commits, and nothing of it exists.
   *
   * A failure of a store that carries no class (a backend that does not classify: the PostgreSQL adapters fail with the
   * JDBC runtime's own failures) is to be taken as [[OutcomeUnknown]], unless its port says more of it. */

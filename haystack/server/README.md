@@ -130,8 +130,9 @@ What the ports say of a store that is not PostgreSQL, which PostgreSQL keeps as 
   interval. `StartFailure` prints the class's code for a failure at start-up.
 - **Exclusion is stated by its effect.** Commits of one item or one identity are each decided against what the ones
   before left, or fail with `conflict-with-writer`; `migrate` called concurrently takes effect once, and another call
-  takes effect after it or fails so and, made again, finds the work done; after a `migrate` that failed every reader
-  finds what it found before. `initializeProjection` works in units of a bounded number of items.
+  takes effect after it or fails so and, made again, finds the work done; after a `migrate` that was refused every
+  reader finds what it found before, and one that failed by the store itself took effect as a whole or not at all.
+  `initializeProjection` works in units of a bounded number of items.
 
 - **PostgreSQL**, package `haystack.storage.postgres` (main sources): `PostgresStorage(database, policy, profile,
   indexingPolicy)` builds `PostgresItemRepository` (with `PostgresSearch`), the account storage (`SharedAccountStorage`

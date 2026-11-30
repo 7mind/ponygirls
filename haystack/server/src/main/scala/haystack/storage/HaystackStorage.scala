@@ -21,17 +21,19 @@ import ponygirls.retrieval.RetrievalStore
   *    free-text atom: `items` and both index stores read the preferences `accounts` writes, under the indexing policy
   *    the storage was opened with.
   *
-  * '''Failures of the store.''' A unit of work that a member refuses by its own rules (a `Fault`, a refusal of the
-  * index, a refusal of the accounts) writes nothing. Every other failure is the store's own, and its classes are those
-  * of every storage port ([[ponygirls.storage.StorageFailureClass]]). A store may bound how long one unit of work lasts
-  * and how much it changes: beyond a bound the unit fails `unit-too-long` or `unit-too-large`. A store may fail a unit
-  * because another writer committed first, `conflict-with-writer`, after which the unit may be run again. Nothing of
-  * a unit that failed in one of these three ways exists. Any other failure of the store leaves the outcome unknown,
-  * the whole unit or nothing: the caller learns which by reading, and repeats only what the store recognises (a write
-  * under its request id); a store that knows it could not learn the outcome says `outcome-unknown`.
+  * '''Failures of the store.''' What a member refuses by its own rules (a `Fault`, a refusal of the index, a refusal
+  * of the accounts) leaves what that member says: [[ItemRepository]] records the final refusal of a commit, and a
+  * commit whose projection the index refuses keeps nothing. Every other failure is the store's own, and its classes
+  * are those of every storage port ([[ponygirls.storage.StorageFailureClass]]). A store may bound how long one unit
+  * of work lasts and how much it changes: beyond a bound the unit fails `unit-too-long` or `unit-too-large`. A store
+  * may fail a unit because another writer committed first, `conflict-with-writer`, after which the unit may be run
+  * again. Nothing of a unit that failed in one of these three ways exists. Any other failure of the store leaves the outcome unknown, the whole
+  * unit or nothing, and a read made right after it may still precede the unit's effect: the caller repeats only what
+  * the store recognises (a write under its request id). A store that knows it could not learn the outcome says
+  * `outcome-unknown`.
   *
   * '''Units that only read.''' Every operation of `items` but `commit`, and the `read` of `accounts`, of `index` and
-  * of `background`, only read. They take no part in the order of the units that write: where the backend can, they
+  * of `background`, only read. Where the backend can, they take no part in the order of the units that write: they
   * do not wait for those, nor those for them. After any failure they may be made again.
   *
   * '''Start-up.''' `migrate` first: no other member is used before it has succeeded. `accounts` needs nothing more.
@@ -40,11 +42,13 @@ import ponygirls.retrieval.RetrievalStore
   * policy the current items are projected. */
 trait HaystackStorage {
   /** Brings the store to the layout this binary reads and binds it to the activity project, or verifies both: a store
-    * bound to another project, or laid out by a binary this one does not know, is refused as `Fault("config", ..)`. A
-    * backend may also refuse, with a failure of its own, a store whose data it cannot bring to that layout. After a
-    * call that was refused or that failed, every reader finds what it found before and the store counts as laid out
-    * as it was; a backend may keep what the call had prepared, and the next call uses it. Repeating it changes
-    * nothing. Of concurrent calls one takes effect; another takes effect after it, or fails with the store's
+    * bound to another project, or laid out by a binary this one does not know, is refused as a configuration fault
+    * (`Fault("config", ..)`; of the account tables, the accounts' own). A backend may also refuse, with a failure of its
+    * own, a store whose data it cannot bring to that layout. After a call that was refused every reader finds what it
+    * found before and the store counts as laid out as it was; a backend may keep what the call had prepared, and the
+    * next call uses it. A call that failed by the store itself is as any unit of work that did: it took effect as a
+    * whole, or as a refused call leaves the store, and the next call finds which. Repeating it changes nothing. Of
+    * concurrent calls one takes effect; another takes effect after it, or fails with the store's
     * `conflict-with-writer` and, made again, finds the work done. */
   def migrate(activityProjectId: String): IO[Unit]
   /** The items. Its commits project under the corpus policy and its `search` reads the indexing preferences. */

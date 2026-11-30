@@ -260,7 +260,8 @@ final class SharedAccountStorage(transactions: ConnectionTransactions, history: 
   * Units of work that only read are the storage's `read`: the resolution of a credential (`resolve`, `live`,
   * `identify`, `standing`), the presented session of an account request, `account`, `suspended` and the directory a
   * reload announces. Everything else is a `transaction`: it writes, or it is a request of the imperative or indexing
-  * dispatcher, which excludes the other units of work of its owner before it answers, whatever it then does.
+  * dispatcher, of which none is known to only read before it runs: it may exclude the other units of work of its
+  * owner or of the directory and write, also when it answers a read, or be refused before either.
   */
 final class DeclarativeAccountService[S <: AccountSnapshot[S]](storage: AccountStorage, current: () => S, runtime: ImperativeRuntime,
     indexing: IndexingService, indexingPolicy: IndexingPolicy, passwords: BearerSecretPasswords, installation: DeclaredInstallation[S],

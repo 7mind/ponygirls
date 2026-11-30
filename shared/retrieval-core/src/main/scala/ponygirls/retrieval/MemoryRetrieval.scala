@@ -45,6 +45,9 @@ trait IndexingAllowance {
   *    time: lock waits, a claim that skips a source another transaction holds, and a lease that ends during a
   *    publication do not occur. No unit fails by the store itself: none is too long or too large, none meets another
   *    writer, and no outcome is unknown.
+  *  - Preferences. An account-controlled index asks `indexing` at each use, also within one call: a preference that
+  *    changes while a call runs can decide one part of its answer and not another (the hits and the `pending` of one
+  *    `search`), which the port does not allow. PostgreSQL reads the preferences in the statement that answers.
   *  - Refusals. An owner id that is not encodable is `invalid` here and a failure of the account library in
   *    PostgreSQL. NUL in a query text is `invalid` here and, as in the job id, run or profile of a claim or the
   *    generation of a hit, a failure of the database in PostgreSQL. PostgreSQL knows the chunks of a version by a
