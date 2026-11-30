@@ -139,6 +139,51 @@ abstract class WindowReuseContract(adapter: StoreAdapter) extends munit.FunSuite
     val (annotated,_)=calls(annotator,vectors) { third=Some(appended(store,first.sessionId,moved,2)); assert(worker.once.unsafeRunSync()) }
     assertEquals((store.job(third.get.jobId).state,annotated,store.references(third.get.jobId).count(_._1._1==IndexingStage.Annotation)),(JobState.Complete,PublicationFixtures.windows(moved),0))
   }}
+
+  for(published <- List(true,false))
+  test(s"two runs hold different outputs for one window input: ${if(published) "the published generation's is taken first, before a newer revision's" else "where neither run published, the newest revision's is taken"}") { withStore { (store,archive,config) =>
+    val (annotator,vectors)=(new Annotator("first"),new Vectors)
+    val worker=lane(archive,config,annotator,vectors)
+    // Revision 1 (windows of 64 and 6 messages): its run accepts window 0 as "first", and publishes or fails at its first
+    // embedding part.
+    val first=archive.ingest("a",request(messages(0,70)))
+    vectors.failing= !published
+    assert(worker.once.unsafeRunSync())
+    assertEquals(archive.session("a",first.sessionId).indexedRevision,if(published) Some(1) else None)
+    // Revision 2 is the head when the owner rebuilds: its job's run is the rebuild's, which takes no other run's work. It
+    // accepts window 0 as "second" and fails at its first embedding part: nothing of it is published.
+    val second=appended(store,first.sessionId,messages(0,80),1)
+    store.rebuild("a")
+    annotator.label="second"; vectors.failing=true
+    assertEquals(calls(annotator,vectors)(assert(worker.once.unsafeRunSync())),(1,0))
+    assertEquals(store.job(second.jobId).state,JobState.Queued)
+    // Revision 3's run finds both outputs for window 0's input and asks the model for window 1 alone.
+    val third=appended(store,first.sessionId,messages(0,90),2)
+    annotator.label="third"
+    assertEquals(calls(annotator,vectors)(assert(worker.once.unsafeRunSync()))._1,1)
+    assertEquals(store.job(third.jobId).state,JobState.Complete)
+    assertEquals(store.references(third.jobId).get((IndexingStage.Annotation,0,0)),Some((if(published) first.jobId else second.jobId,0,0)))
+    assertEquals(read(store,first.sessionId).passages.map(_.summary),List(if(published) "first s0" else "second s0","third s64"))
+  }}
+
+  test("the first write of a checkpoint decides whether it can be reused: one first stored without a content hash is never taken by another run, whatever a later write of the same coordinates names; one first stored with it is") { withStore { (store,archive,config) =>
+    val first=archive.ingest("a",request(messages(0,3)))
+    val claim=archive.claim(Set(config.profile),ClaimScope.Owner("a"),300).get
+    val value=Json.obj("accepted"->Json.fromString("work"))
+    def key(of: Claim,window: Int): CheckpointKey = IndexCheckpoints.key(of,IndexingStage.Annotation,window,0,"window-reuse-contract",Json.fromInt(window))
+    def content(window: Int): Option[String] = Some(IndexCheckpoints.hash(Json.arr(Json.fromString("one input"),Json.fromInt(window))))
+    // Window 0: stored without a content hash, then written again with one. Window 1: stored with one.
+    archive.checkpoint(claim,key(claim,0),value); archive.checkpoint(claim,key(claim,0).copy(contentHash=content(0)),value)
+    archive.checkpoint(claim,key(claim,1).copy(contentHash=content(1)),value)
+    // The next revision's job is another run of the source, claimed once the first job's lease has ended.
+    store.advance(301.seconds)
+    val second=appended(store,first.sessionId,messages(0,4),1)
+    val next=archive.claim(Set(config.profile),ClaimScope.Owner("a"),300).get
+    assertEquals(next.jobId,second.jobId)
+    assertEquals(archive.windowWork(next,key(next,0).copy(contentHash=content(0))),None)
+    assertEquals(archive.windowWork(next,key(next,1).copy(contentHash=content(1))),Some(WindowWork.Reused(value)))
+    assertEquals(store.references(next.jobId),Map((IndexingStage.Annotation,1,0)->(first.jobId,1,0)))
+  }}
 }
 final class WindowReuseDummyTest extends WindowReuseContract(MemoryAdapter)
 /** The contract on PostgreSQL, and the cases only PostgreSQL has. The first three state what the contract's three state
