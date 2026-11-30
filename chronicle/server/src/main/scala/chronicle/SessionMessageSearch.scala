@@ -17,7 +17,11 @@ import scala.util.Try
   * `{"revision","published","indexed"}`: the head revision, the published generation and its revision, absent as `null`);
   * then, in one charge, the selected locator rows `{"messageId","position"}`, the lookahead row of a further page
   * included (0 when nothing matches). Whatever the caller's budget, the locators of one read are at most
-  * SessionMessageSearchPolicy.maximumLocatorBytes. */
+  * SessionMessageSearchPolicy.maximumLocatorBytes.
+  *
+  * Which messages contain the literal is fixed by the port, for every backend (owner decision Q254): those whose stored
+  * text SessionMessageSearchPolicy.matches holds of, under the one case fold of the archive's text ([[TextFold]]). The
+  * pages of a Find give one locator for each of them, in the order of the messages' positions. */
 trait MessageSearchReader {
   final def searchSessionMessages(reader: String,id: UUID,view: ContentView,literal: String,cursor: Option[String],limit: Int): SessionMessageSearchResult =
     searchSessionMessages(reader,id,view,literal,cursor,limit,ReadBudget.unrestricted)
@@ -31,7 +35,15 @@ object SessionMessageSearchPolicy {
   val statementDeadlineMillis=5000
   /** Find in a current epoch scans under this limit first, then verifies the candidates of the epoch's trigram index. */
   val scanDeadlineMillis=1000
+  /** The name of Find's matching rule, bound into every cursor (MessageSearchCursors): a wire value, which does not
+    * change. It stands for the port's definition, [[matches]]: `pg-lower-strpos` names the PostgreSQL functions that were
+    * the rule before the port defined it, and that compute it in the PostgreSQL adapter. */
   val matchingPolicy="normalized-message-text/pg-lower-strpos/v1"
+  /** Find's matching rule: whether a message with the stored text `text` contains `literal`. The literal is taken as the
+    * archive stores text (SnapshotProjection.text: U+0000 as six characters) and matches when its fold occurs in the fold
+    * of the text, [[TextFold.position]] above 0. Find reports that a message matches, not where: its locators carry the
+    * message's place in the session. */
+  def matches(text: String,literal: String): Boolean = TextFold.position(text,SnapshotProjection.text(literal))>0
   def validate(literal: String,cursor: Option[String],limit: Int): Unit = {
     Check(literal.nonEmpty && literal.length<=maximumQueryBytes && UTF_8.newEncoder().canEncode(literal) && literal.getBytes(UTF_8).length<=maximumQueryBytes,"invalid","invalid message search literal")
     Check(limit>=1 && limit<=maximumPageSize,"invalid","invalid message search page bounds")
@@ -76,6 +88,7 @@ private[chronicle] final class MessageSearchCursors {
 private[chronicle] final class PostgresMessageSearch(db: Database,archive: PostgresArchive,cursors: MessageSearchCursors,val scanDeadlineMillis: Int) extends MessageSearchReader {
   private def deadline(c: Connection,millis: Int): Unit =
     Sql.exec(c,ServerTimeout.tightenTransaction(ServerTimeout.Statement),millis)
+  // SessionMessageSearchPolicy.matches in SQL, for the needle the read has projected; TextFoldPostgresTest holds the two equal.
   private val matches="strpos(lower((value->>'text') COLLATE pg_unicode_fast),lower(? COLLATE pg_unicode_fast))>0"
   def searchSessionMessages(reader: String,id: UUID,selector: ContentView,literal: String,cursor: Option[String],limit: Int,budget: ReadBudget): SessionMessageSearchResult = {
     SessionMessageSearchPolicy.validate(literal,cursor,limit)
