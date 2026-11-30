@@ -8,7 +8,8 @@ and two vectors each are committed in slot 1; later slots change an audience, pu
 sources. Rows of units that never committed are staged too: vectors equal to the query vector and chunks with the
 query's words, under stages no row names. Steps: (A) the semantic query at two snapshots against the answer computed
 here from the model; (B) the lexical query likewise; (C) what the semantic query reads; (D) `accept`, a refused
-`accept`, a repeated `accept`, `accepted` and `publish` of one job, as the design's 5.6 states them.
+`accept` whose remaining ordinals are not one run, the repeated `accept`, `accepted` and `publish` of one job, as the
+design's 5.6 states them.
 Run from the repository root: python3 docs/drafts/20261130-1730-clickhouse-storage-design/15_model_queries.py
 """
 import base64, json, math, os, random, re, statistics, time
@@ -101,24 +102,25 @@ with chlab.server("queries") as s:
         return round(statistics.median(out), 1)
     r.note(f"C: ms median of the semantic and of the lexical query ({SOURCES} sources, {len(visible(4))} in scope)", (ms(SEMANTIC.format(h=4)), ms(LEXICAL.format(h=4))))
 
-    # D. One job of 4 chunks. accept(0..1) commits under stage A; accept(2..3) is refused after it staged its vectors
-    #    under stage R; the worker calls accept(2..3) again, with the same vectors: a new unit, stage B, committed.
+    # D. One job of 4 chunks. accept(1..1) commits under stage A. accept(0..3) finds ordinal 1 accepted with the same
+    #    digest and stages the others, 0, 2 and 3 (not one run), under stage R; its commit is refused. The worker
+    #    calls accept(0..3) again: a new unit, stage B, committed. An accepted row names its stage and its ordinals.
     job, good = "job-x", [vec() for _ in range(4)]
-    def accept(stage, first, vs, slot):
-        staged("vectors_64", [dict(namespace="ns", source="x", stage=stage, ordinal=first + o, digest=f"d{first + o}", embedding=v) for o, v in enumerate(vs)])
-        if slot: commit(slot, [dict(kind="accepted", key=f"{job}/{first:08d}", deleted=0, s1=stage, n1=first, n2=len(vs), a1=[f"d{first + o}" for o in range(len(vs))], body="{}")])
-    accept("stage-A", 0, good[0:2], 5)
-    accept("stage-R", 2, [QUERY, QUERY], None)          # refused: its commit never lands
+    def accept(stage, ordinals, vs, slot):
+        staged("vectors_64", [dict(namespace="ns", source="x", stage=stage, ordinal=o, digest=f"d{o}", embedding=v) for o, v in zip(ordinals, vs)])
+        if slot: commit(slot, [dict(kind="accepted", key=f"{job}/{stage}", deleted=0, s1=stage, a2=[str(o) for o in ordinals], a1=[f"d{o}" for o in ordinals], body="{}")])
+    accept("stage-A", [1], [good[1]], 5)
+    accept("stage-R", [0, 2, 3], [QUERY, QUERY, QUERY], None)          # refused: its commit never lands
     ACCEPTED = """SELECT ordinal, embedding FROM vectors_64 WHERE namespace = 'ns' AND source = 'x' AND (stage, ordinal) IN (
-                    SELECT stage, first + o FROM (SELECT argMax(s1, seq) AS stage, argMax(n1, seq) AS first, argMax(n2, seq) AS n FROM control
-                      WHERE kind = 'accepted' AND startsWith(key, '%s/') AND seq <= {h} GROUP BY key HAVING NOT argMax(deleted, seq)) ARRAY JOIN range(n) AS o)
+                    SELECT stage, toUInt32(o) FROM (SELECT argMax(s1, seq) AS stage, argMax(a2, seq) AS ordinals FROM control
+                      WHERE kind = 'accepted' AND startsWith(key, '%s/') AND seq <= {h} GROUP BY key HAVING NOT argMax(deleted, seq)) ARRAY JOIN ordinals AS o)
                   ORDER BY ordinal""" % job
-    r.check("D: accepted(0..3) after one accept committed and one was refused: only the committed ordinals", [0, 1], [x[0] for x in s.rows(ACCEPTED.format(h=5))])
-    accept("stage-B", 2, good[2:4], 6)
+    r.check("D: accepted(0..3) after one accept committed and one was refused: only the committed ordinal", [1], [x[0] for x in s.rows(ACCEPTED.format(h=5))])
+    accept("stage-B", [0, 2, 3], [good[0], good[2], good[3]], 6)
     got = s.rows(ACCEPTED.format(h=6))
     r.check("D: accepted(0..3) after the accept was repeated: four vectors, each the one a committed accept wrote", True, [x[0] for x in got] == [0, 1, 2, 3] and all(max(abs(a - b) for a, b in zip(x[1], g)) < 1e-6 for x, g in zip(got, good)))
     commit(7, [dict(kind="source", key="x", deleted=0, n1=1, a1=["reader"], s1="", a2=["stage-A", "stage-B"], body="{}")])   # publish: names the stages of the committed accepts
     got = [g for g in s.rows(SEMANTIC.format(h=7).replace("LIMIT 10", "LIMIT 100000")) if g[0] == "x"]
     r.check("D: the published source's distance is that of its nearest committed vector, not 0 (the refused accept's rows are equal to the query)", round(min(distance(QUERY, v) for v in good), 4), round(float(got[0][1]), 4))
-    r.check("D: rows of the refused accept are in the table", 2, int(s.one("SELECT count() FROM vectors_64 WHERE stage = 'stage-R'")))
+    r.check("D: rows of the refused accept are in the table", 3, int(s.one("SELECT count() FROM vectors_64 WHERE stage = 'stage-R'")))
 r.done()

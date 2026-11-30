@@ -31,10 +31,10 @@
       expected: 300
       observed: 300
 [observed] C: plan lines of the semantic query about the vectors table's primary key: ['│  Keys: source', 'Parts: 2 | Granules: 2', 'Keys:', "Condition: and(((source, stage) in 1901-element set), (namespace in [\\'ns\\', \\'ns\\']))", 'Granules: 2/2']
-[observed] C: ms median of the semantic and of the lexical query (3000 sources, 1901 in scope): (17.0, 12.6)
-[ok] D: accepted(0..3) after one accept committed and one was refused: only the committed ordinals
-      expected: [0, 1]
-      observed: [0, 1]
+[observed] C: ms median of the semantic and of the lexical query (3000 sources, 1901 in scope): (24.7, 18.6)
+[ok] D: accepted(0..3) after one accept committed and one was refused: only the committed ordinal
+      expected: [1]
+      observed: [1]
 [ok] D: accepted(0..3) after the accept was repeated: four vectors, each the one a committed accept wrote
       expected: True
       observed: True
@@ -42,6 +42,6 @@
       expected: 0.7388
       observed: 0.7388
 [ok] D: rows of the refused accept are in the table
-      expected: 2
-      observed: 2
+      expected: 3
+      observed: 3
 == all as expected

@@ -1,0 +1,24 @@
+== 17 cost of the exact semantic scan
+[observed] server, max_threads by default: ('26.10.4.207', 64)
+[ok] v_256_400000: every query returned its window
+      expected: [1000, 1000, 1000, 1000, 1000]
+      observed: [1000, 1000, 1000, 1000, 1000]
+[observed] 256 dimensions, 400000 vectors (275.32 MiB on disk, loaded in 10 s): ms by scope, default threads; all rows with 4 threads: {'all': 223, 'scattered 10 %': 239, 'scattered 1 %': 186, 'contiguous 10 %': 123, 'contiguous 1 %': 18}; 529
+[ok] v_1024_200000: every query returned its window
+      expected: [1000, 1000, 1000, 1000, 1000]
+      observed: [1000, 1000, 1000, 1000, 1000]
+[observed] 1024 dimensions, 200000 vectors (547.23 MiB on disk, loaded in 16 s): ms by scope, default threads; all rows with 4 threads: {'all': 241, 'scattered 10 %': 202, 'scattered 1 %': 197, 'contiguous 10 %': 199, 'contiguous 1 %': 33}; 641
+[ok] v_2048_100000: every query returned its window
+      expected: [1000, 1000, 1000, 1000, 1000]
+      observed: [1000, 1000, 1000, 1000, 1000]
+[observed] 2048 dimensions, 100000 vectors (550.30 MiB on disk, loaded in 17 s): ms by scope, default threads; all rows with 4 threads: {'all': 219, 'scattered 10 %': 205, 'scattered 1 %': 200, 'contiguous 10 %': 201, 'contiguous 1 %': 35}; 659
+[observed] 2048 dimensions, 100000 vectors: ms to read every vector without computing a distance (median of 3): 184
+[ok] v_small_granules: every query returned its window
+      expected: [1000, 1000, 1000, 1000, 1000]
+      observed: [1000, 1000, 1000, 1000, 1000]
+[observed] 2048 dimensions, 100000 vectors, 16 rows per granule: ms by scope: {'all': 1723, 'scattered 10 %': 1604, 'scattered 1 %': 299, 'contiguous 10 %': 187, 'contiguous 1 %': 28}
+[ok] v_2048_300000: every query returned its window
+      expected: [1000, 1000, 1000, 1000, 1000]
+      observed: [1000, 1000, 1000, 1000, 1000]
+[observed] 2048 dimensions, 300000 vectors (1.61 GiB on disk, loaded in 42 s): ms by scope, default threads; all rows with 4 threads: {'all': 327, 'scattered 10 %': 305, 'scattered 1 %': 284, 'contiguous 10 %': 570, 'contiguous 1 %': 69}; 1467
+== all as expected

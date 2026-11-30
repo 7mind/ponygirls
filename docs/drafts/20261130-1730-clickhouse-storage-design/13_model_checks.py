@@ -5,7 +5,7 @@ A `control` table as in experiment 11, widened to COLUMNS typed columns, with HE
 VERSIONS versions each. Steps: (A) the head of the log by a reverse read of the primary key; (B) a point read of the
 newest version at a snapshot; (C) the newest version of every key at a snapshot (the read that replaces FINAL), and
 the same after versions were merged into one part; (D) a unit reads its own uncommitted rows: an overlay passed in
-the statement; (E) a small INSERT into the wide table; (F) values the ports require to survive: NUL and other bytes
+the statement, and a large one as external data in the request body; (E) a small INSERT into the wide table; (F) values the ports require to survive: NUL and other bytes
 in a String through JSONEachRow, an expiry compared exactly as a decimal, the order of base64url ids; (G) the table
 definitions of the design's section 5.1, read from the document and run as written.
 Run from the repository root: python3 docs/drafts/20261130-1730-clickhouse-storage-design/13_model_checks.py
@@ -50,6 +50,20 @@ with chlab.server("model") as s:
                 UNION ALL SELECT seq, key, body FROM format(JSONEachRow, 'seq UInt64, kind String, key String, deleted UInt8, body String', {{overlay:String}}) WHERE kind='source')
               GROUP BY key ORDER BY key"""
     r.check("D: a read that sees committed rows at the snapshot and the unit's own rows", [["new-key", "mine too"], ["s0000001", "2"], ["s0123456", "mine"]], s.rows(own, param_overlay=overlay.replace("\\", "\\\\").replace("\n", "\\n").replace("\t", "\\t")))   # a String parameter is read in the escaped (TSV) form
+
+    # D2. A large overlay does not fit a URL: sent as external data in the body of the request (multipart).
+    big = "".join(json.dumps({"seq": h + 1, "kind": "source", "key": "o%07d" % i, "deleted": 0, "body": "mine"}) + "\n" for i in range(100_000))
+    boundary = "designboundary"
+    body = (f"--{boundary}\r\nContent-Disposition: form-data; name=\"overlay\"; filename=\"overlay\"\r\n\r\n" + big + f"\r\n--{boundary}--\r\n").encode()
+    params = {"query": f"SELECT count(), countIf(b = 'mine') FROM (SELECT key, argMax(body, seq) AS b FROM (SELECT seq, key, body FROM control WHERE kind='source' AND seq <= {h} UNION ALL SELECT seq, key, body FROM overlay WHERE kind='source') GROUP BY key) FORMAT JSONCompact",
+              "overlay_structure": "seq UInt64, kind String, key String, deleted UInt8, body String", "overlay_format": "JSONEachRow"}
+    import urllib.parse, urllib.request
+    req = urllib.request.Request(f"http://127.0.0.1:{s.port}/?" + urllib.parse.urlencode(params), data=body, method="POST", headers={**s.headers(), "Content-Type": f"multipart/form-data; boundary={boundary}"})
+    t0 = time.perf_counter()
+    with urllib.request.urlopen(req, timeout=120) as resp:
+        got = json.loads(resp.read())["data"][0]
+    r.check(f"D2: a set read over the committed rows and an overlay of 100 000 rows ({len(big) // 1048576} MiB) sent as external data: keys, keys whose newest version is the unit's own", [KEYS + 100_000, 100_000], [int(got[0]), int(got[1])])
+    r.note("D2: ms for that read", round((time.perf_counter() - t0) * 1000))
 
     lat = []
     for i in range(300):

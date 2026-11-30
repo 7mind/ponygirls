@@ -66,7 +66,9 @@ with chlab.server("vec") as s:
     r.check("D: prefilter returns the exact top 10 of the filtered rows for every query", (10.0, 10), seen["prefilter"][:2])
     r.check("D: postfilter returns fewer than 10 rows for some query (here: none for any)", True, seen["postfilter"][1] < 10)
     r.check("D: auto behaves as postfilter", seen["postfilter"][:2], seen["auto"][:2])
-    r.note("D: is the index in the plan under prefilter (the description says brute force)", seen["prefilter"][2])
+    r.check("D: the index is in the plan under [auto, postfilter, prefilter]", [True, True, False], [seen[x][2] for x in ("auto", "postfilter", "prefilter")])
+    scan = statistics.median(top(v, 10, where, use_skip_indexes=0)[1] for v in vectors)
+    r.check("D: prefilter costs what the scan of the filtered rows costs (between half and twice), and at least twice the index path", [True, True], [scan / 2 <= seen["prefilter"][3] <= scan * 2, seen["prefilter"][3] >= 2 * seen["postfilter"][3]])
 
     half = "AND tenant < 50"
     exact_half = [top(v, 10, half, use_skip_indexes=0)[0] for v in vectors]

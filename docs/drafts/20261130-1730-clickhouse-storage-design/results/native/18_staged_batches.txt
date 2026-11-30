@@ -1,0 +1,39 @@
+== 18 staged batches of a generation: resumable, never twice, never late
+[observed] server: 26.10.4.207
+[ok] batch 1: staged, then recorded
+      expected: recorded
+      observed: recorded
+[ok] (a) the resumed run reads the resume point
+      expected: 1
+      observed: 1
+[ok] (a) batch 2 staged again under a new stage and recorded
+      expected: recorded
+      observed: recorded
+[ok] (b) batch 3 under a new stage after an INSERT of unknown outcome, recorded
+      expected: recorded
+      observed: recorded
+[ok] (c) attempt 2 continues after the batches attempt 1 recorded
+      expected: 3
+      observed: 3
+[ok] (c) attempt 1's record of its batch 4
+      expected: stale-claim
+      observed: stale-claim
+[ok] (c) attempt 2 stages and records batch 4
+      expected: recorded
+      observed: recorded
+[ok] the stages the switch named
+      expected: ['s1', 's2', 's3', 's4']
+      observed: ['s1', 's2', 's3', 's4']
+[ok] rows visible through the generation: 40, each ordinal once, from the named stages only
+      expected: [40, 40, ['s1', 's2', 's3', 's4']]
+      observed: [40, 40, ['s1', 's2', 's3', 's4']]
+[ok] nothing is visible at the snapshot before the switch
+      expected: 0
+      observed: 0
+[ok] rows in the table under stages nothing names [stage, rows]
+      expected: [['s2-first', 10], ['s3-unknown', 10], ['s4-old', 20]]
+      observed: [['s2-first', 10], ['s3-unknown', 10], ['s4-old', 20]]
+[ok] (d) rows under the stage whose INSERT was delivered twice
+      expected: 10
+      observed: 10
+== all as expected

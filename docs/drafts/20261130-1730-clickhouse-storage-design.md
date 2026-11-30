@@ -6,8 +6,10 @@ in `docs/drafts/20261130-1730-clickhouse-storage-design/` (`README.md` there lis
 
 ## 0. Summary
 
-Revised 2026-11-30 after review: the restart branch of the commit protocol (5.2), the staging of vectors (5.6), what
-`prefilter` does to the vector index (2.6) and the throughput figure (5.9) changed; each is marked where it stands.
+Revised twice on 2026-11-30 after review. First: the restart branch of the commit protocol (5.2), the staging of
+vectors (5.6), what `prefilter` does to the vector index (2.6) and the throughput figure (5.9). Second: staged batches
+of a publication (5.7), the cost of a contiguous scope (2.6), and the figures of P11 and P12. Latencies were measured
+in two runs; during the second the host had a load average near 100 on 128 cores, and both are given.
 
 **Recommendation, in ten lines.**
 
@@ -21,20 +23,23 @@ Revised 2026-11-30 after review: the restart branch of the commit protocol (5.2)
    skipped). An `INSERT` whose outcome is unknown is repeated unchanged; the repeat cannot write twice.
 5. Readers read at a snapshot `H`: rows with `seq <= H`, newest version per key. One statement or twenty, one process
    or three: the same state. A unit sees its own writes through an overlay passed in its statements.
-6. Large data (chunks, vectors, Chronicle's passages) goes to separate append-only tables **before** the commit, under
-   a stage id of its unit, and is visible only through a `control` row that names that stage. A crash or a refused
-   commit leaves rows nothing names, never a partial state.
+6. Large data (chunks, vectors, Chronicle's passages) goes to separate append-only tables **before** a commit, each
+   staging step under a stage id of its own, and is visible only through a `control` row that names that stage; a
+   stage is recorded by at most one committed unit. A crash, a refused commit or a late `INSERT` leaves rows nothing
+   names, never a partial or a doubled state.
 7. The server itself refuses a stale writer's block through three `CHECK` constraints: session not known to this
    incarnation of the server (a writer takes a fresh session id at every registration), snapshot older than a bound,
    lease ended.
 8. Inside a process, units that write run one at a time (a queue). Between processes nothing waits: the later commit
    is refused and its unit fails. A second process (`migrate`, a stand-by) is therefore safe, and slower.
-9. Measured on this host, from the opening read to the acknowledged commit, with `fsync`: a Haystack item commit
-   (8 statements) 42 to 48 ms, a Blabber post (10 statements) 53 to 55 ms, a unit with one read 22 to 28 ms. One
-   queue carries **about 20 writing units per second** of the kind the services make, 36 to 45 of the smallest.
+9. Measured on this host, from the opening read to the acknowledged commit, with `fsync`, over two runs: a Haystack
+   item commit (8 statements) 42 to 66 ms, a Blabber post (10 statements) 53 to 107 ms, a unit with one read 22 to
+   38 ms. One queue carries **roughly 10 to 25 writing units per second** of the kind the services make, 26 to 45 of
+   the smallest.
 10. The lexical leg uses ClickHouse's text index. The semantic leg under a scope **does not use the vector index**: it
-    is an exact scan, about 0.5 s per GiB of vectors on 4 CPUs, of all vectors of the table unless the scope is
-    contiguous in the primary key (2.6). Not recommended: experimental transactions, a journal with materialized
+    is an exact scan of all vectors of the table, 0.5 to 1.4 s per GiB of raw vectors on 4 CPUs in the cases
+    measured. Only a scope that is contiguous in the primary key and small is cheaper: it is read by one thread, at 2
+    to 4 ms per MiB of its vectors (2.6). Not recommended: experimental transactions, a journal with materialized
     views, state in memory (section 4).
 
 **The four facts that constrain the design most** (details and evidence in section 2):
@@ -73,7 +78,7 @@ or is absent.
 | Docker | 26.10.18.3, official build, image `clickhouse/clickhouse-server:26.10`, digest `sha256:27ee5c679cf6c69784ac3f8cac4a6b51fa876f61add555668501f6d1d5955ace` | 4 CPUs, 6 GiB (16 GiB for E01 and E06), data in the image's anonymous volume on the host's data volume (ext4 on LVM, virtual disk) |
 | Native | 26.10.4.207, the build of the flake's pinned nixpkgs (`nix build --inputs-from . nixpkgs#clickhouse`, fetched from cache.nixos.org) | a process the script owns, embedded configuration, data in a temporary directory on the root disk (ext4, virtual disk), 128 cores |
 
-The tag `26.10` is 14 patch releases ahead of nixpkgs. All 17 experiments were run on both and gave the same
+The tag `26.10` is 14 patch releases ahead of nixpkgs. All 18 experiments were run on both and gave the same
 outcomes; latencies differ and are reported per server.
 
 **What the design assumes.** One ClickHouse server per service or per host (single node), self-hosted, non-replicated
@@ -165,11 +170,11 @@ English stemming and stop words, the `websearch` syntax as PostgreSQL parses it,
 | Fact | Evidence |
 |---|---|
 | `vector_similarity('hnsw', 'cosineDistance', N)`: the enabling settings are tier Obsolete (always on); all vectors of the column must have the index's dimension | `[R bin]`, `[R doc]` mergetree-family/annindexes |
-| Without a filter: recall against the exact scan, 120 000 vectors of 64 dimensions, 20 queries: 0.99 mean for the nearest 10 (worst 0.90) and for the nearest 100 (worst 0.97); 5 ms against 26 ms; the plan names the index | `[O E05 B]` |
+| Without a filter: recall against the exact scan, 120 000 vectors of 64 dimensions, 20 queries: 0.99 mean for the nearest 10 (worst 0.90) and for the nearest 100 (worst 0.97); 6 ms against 28 ms (Docker); the plan names the index | `[O E05 B]` |
 | A `LIMIT` above `max_limit_for_vector_search_queries` silently uses the exact scan: index in the plan at 1000, not at 1001; with the setting at 4000, in the plan at 4000. The binary's default is 1000; the documentation page says 100 | `[O E05 C]`, `[R bin]`, `[R doc]` |
 | `vector_search_filter_strategy`: "'auto' - Postfiltering (the exact semantics may change in future). 'postfilter' - Use vector similarity index to identify the nearest neighbours, then apply other filters. 'prefilter' - Evaluate other filters first, then perform brute-force search to identify neighbours." | `[R bin]` `system.settings.description`, 26.10.18.3 |
 | "most relational databases (including ClickHouse) will fall back to exact neighbor search, i.e., a brute-force scan without index" for pre-filtering; `auto` pre-filters only where a filter on the primary key removes rows of a part | `[R doc]` mergetree-family/annindexes, "Post-filtering and Pre-filtering" |
-| With a filter that keeps 1 % of the rows: `auto` and `postfilter` use the index and returned **no row** for each of 20 queries (4 to 5 ms); `prefilter` returned the exact 10 for each, **without the index in the plan**, in 21 to 24 ms, which is what the exact scan with skip indexes off costs (22 to 24 ms) | `[O E05 D]` |
+| With a filter that keeps 1 % of the rows: `auto` and `postfilter` have the index in the plan and returned **no row** for each of 20 queries; `prefilter` returned the exact 10 for each, **without the index in the plan**, in 26 ms (Docker) and 34 ms (native), which is what the exact scan with skip indexes off costs (25 and 31 ms). All of this is checked by the script | `[O E05 D]` |
 | Post-filtering with `vector_search_postfilter_multiplier`: on the 1 % filter still no row at 10 and at 100 (the rows in scope are not among the nearest overall); on a filter that keeps half: 10 rows for 20 of 20 queries at multiplier 10, 9.9 of the exact 10. Whenever 10 rows came back, at least 9 were of the exact 10 | `[O E05 E]` |
 | The library's shape without a filter (nearest chunk per source from 4 chunks per window slot) gives 99 of the exact 100 sources, in another order | `[O E05 F]` |
 | The index is rebuilt for a merged part; 120 000 vectors of 64 dimensions loaded and indexed in 11 s on 4 CPUs | `[O E05]`; not measured at 768 or more dimensions |
@@ -177,32 +182,46 @@ English stemming and stop words, the `websearch` syntax as PostgreSQL parses it,
 So the reviewer's recollection is what the pinned version says of itself: **under `prefilter` the index is not used.**
 Every query of the retrieval library has a scope (audience, eligibility, expiry, filters), and the port puts the scope
 before every candidate limit. On ClickHouse the semantic leg is therefore an exact scan of vectors, and its cost is
-the cost of reading them `[O E17]`, nearest 1000 sources, median of 3:
+the cost of reading them. Nearest 1000 sources, median of 3, first run (`17_exact_scan_cost.earlier.txt`) `[O E17]`:
 
-| Vectors (one table) | On disk | Docker, 4 CPUs: all rows / 10 % / 1 % scattered | Docker: 10 % / 1 % contiguous | Native, 64 threads: all rows | Native: 1 % contiguous |
-|---|---|---|---|---|---|
-| 400 000 × 256 dimensions | 275 MiB | 466 / 424 / 346 ms | 97 / 16 ms | 223 ms | 18 ms |
-| 200 000 × 1024 | 547 MiB | 522 / 481 / 487 ms | 154 / 28 ms | 241 ms | 33 ms |
-| 100 000 × 2048 | 550 MiB | 570 / 533 / 494 ms | 157 / 31 ms | 219 ms | 35 ms |
-| 300 000 × 2048 | 1.61 GiB | 1051 / 1015 / 1016 ms | 412 / 53 ms | 327 ms | 69 ms |
+| Vectors (one table), raw size | Docker, 4 CPUs: all rows / 10 % / 1 % scattered | Docker: 10 % / 1 % contiguous | Native, 64 threads: all rows | Native: 10 % / 1 % contiguous |
+|---|---|---|---|---|
+| 400 000 × 256, 0.38 GiB (275 MiB on disk) | 466 / 424 / 346 ms | 97 / 16 ms | 223 ms | 123 / 18 ms |
+| 200 000 × 1024, 0.76 GiB (547 MiB) | 522 / 481 / 487 ms | 154 / 28 ms | 241 ms | 199 / 33 ms |
+| 100 000 × 2048, 0.76 GiB (550 MiB) | 570 / 533 / 494 ms | 157 / 31 ms | 219 ms | 201 / 35 ms |
+| 300 000 × 2048, 2.29 GiB (1.61 GiB) | 1051 / 1015 / 1016 ms | 412 / 53 ms | 327 ms | 570 / 69 ms |
+
+The second run (host under load) is 2 to 53 % slower with the same pattern.
 
 - The cost is that of reading the vectors: 516 ms of the 570 ms (Docker) is the read without any distance.
 - A scope **scattered** over the primary key costs what all rows cost: a part is read by granules, and every granule
   holds some row in scope. With 16 rows per granule the 1 % scope fell to 293 ms and all rows rose to 1455 ms.
-- A scope that is **contiguous** in the primary key costs in proportion to its size.
-- Extrapolated, not measured: about 0.5 s per GiB of vectors on 4 CPUs and 0.2 s with 64 threads; 10 GiB in one
-  table (1.3 million vectors of 2048 dimensions) would be about 5 s and 2 s per query for a scope that is not
-  contiguous.
+- A scope that is **contiguous** in the primary key is not cheaper in proportion to its share of the table. It is
+  read by **one thread**, while the full scan uses all of them: the 10 % contiguous scope cost 21 to 39 % of the full
+  scan on 4 CPUs and 55 to 174 % with 64 threads (59 to 188 % in the second run), more than the whole table in the
+  largest case. Its cost follows its own size: 1.8 to 3.9 ms per MiB of raw vectors in the scope over both servers
+  and runs, so 16 to 86 ms for the 1 % scopes (4 to 23 MiB) and 97 to 629 ms for the 10 % scopes (39 to 234 MiB).
+- The cause, observed: the plan reads the contiguous 10 % of the largest case by one stream. ClickHouse reads a range
+  below `merge_tree_min_rows_for_concurrent_read = 163840` rows and `merge_tree_min_bytes_for_concurrent_read`
+  = 240 MiB with one thread `[R bin]`. With both set to 1 the plan has 3 streams and the query took 245 ms (Docker)
+  and 259 ms (native) instead of 541 and 629 ms: better, still not in proportion.
+- The full scan, per GiB of raw vectors: 0.46 to 1.22 s on 4 CPUs (0.68 to 1.42 in the second run) and 0.14 to
+  0.58 s with 64 threads (0.15 to 0.68); the largest case is the cheapest per GiB in each. Extrapolated by the
+  largest case's rate, not measured: 10 GiB of raw vectors in one table (1.3 million vectors of 2048 dimensions)
+  would be 5 to 7 s per query on 4 CPUs and about 1.5 s with 64 threads.
 
 What this means, service by service (sizes are my reading of the services, not measurements): Haystack and Manure
-hold thousands of sources, so tens of milliseconds whatever the scope (E15: 16 ms for 3 000 sources of 64
+hold thousands of sources, so tens of milliseconds whatever the scope (E15: 19 and 25 ms for 3 000 sources of 64
 dimensions through the model's own query). Blabber's scope is a set of rooms and its source ids begin with the room
-(`SearchSource`), so with the table ordered by source the scope is contiguous. Chronicle is the one at risk: a reader
-whose scope is wide or scattered pays for every vector of the dimension's table. Three levers, none built: order the
-vectors table by what scopes are made of (owner, room), which needs the port to say what that is (P16); for wide
-scopes use the index with post-filtering and a multiplier and accept its answer only when the window comes back full,
-else scan (E05 E shows both halves); more cores. What `PostgresRetrieval` does today, an HNSW scan that evaluates
-the authorisation inside the scan, has no counterpart in this version.
+(`SearchSource`), so with the table ordered by source a reader's scope is a few contiguous ranges; that is cheap
+while the reader's rooms hold tens of MiB of vectors and costs seconds per GiB beyond. Chronicle is the one at risk:
+a reader whose scope is wide or scattered pays for every vector of the dimension's table, and a reader whose scope
+is contiguous pays 2 to 4 s per GiB of its own vectors. Three levers, none built: order the vectors table by what
+scopes are made of (owner, room), which needs the port to say what that is (P16) and helps small scopes only; for
+wide scopes use the index with post-filtering and a multiplier and accept its answer only when the window comes back
+full, else scan (E05 E shows both halves); more cores, which help the full scan and, as measured, not the contiguous
+one. What `PostgresRetrieval` does today, an HNSW scan that evaluates the authorisation inside the scan, has no
+counterpart in this version.
 
 ### 2.7 Many small inserts
 
@@ -225,7 +244,7 @@ the authorisation inside the scan, has no counterpart in this version.
   both. With 4 CPUs (Docker): 2.0 ms and 1.5 ms `[O E14 C]`. It is neither the build nor the disk: the official
   binary run natively was as slow, and a tmpfs data directory changed nothing (two ad-hoc runs, not kept). The
   adapter sets both to 1 on commits and point reads; E03, E11 and E13 do.
-- Width: 8 rows into a table of 307 columns cost 13.6 ms (Docker) against 2.2 ms for 3 columns `[O E13 E]`. `control`
+- Width: 8 rows into a table of 307 columns cost 12.0 to 19.8 ms (Docker, two runs) against 2.2 ms for 3 columns `[O E13 E]`. `control`
   must stay narrow.
 
 ### 2.8 The HTTP interface
@@ -281,9 +300,9 @@ the authorisation inside the scan, has no counterpart in this version.
 | Compare-and-set, uniqueness | not given: needs the slot token anyway | in memory, one process only | not given `[O E09 E]`: needs our own serialisation anyway | the slot token |
 | A second process | can write a second journal entry for the same state unless slots are added | cannot exist: its memory is another state | allowed; no conflict detection between inserts | allowed; refused at the slot, detected by the read-back |
 | Reads use ClickHouse's indexes | yes | **no**: text and vector search in the JVM | yes | primary key and text index: yes. Vector index: **no** under a scope, the semantic leg is an exact scan in ClickHouse (2.6). The same holds for A and C |
-| Write latency (this host) | 6.7 ms without `fsync` for a journal and two views `[O E03]` | one `INSERT` | 50 ms `[O E09 D]` | one `INSERT` and one read: 12 to 16 ms with `fsync`; 22 to 55 ms for a whole unit with its reads `[O E16]` |
+| Write latency (this host) | 6.7 ms without `fsync` for a journal and two views `[O E03]` | one `INSERT` | 50 ms `[O E09 D]` | one `INSERT` and one read: 12 to 25 ms with `fsync`; 22 to 107 ms for a whole unit with its reads `[O E16]` |
 | Keeper | no | no | **yes** | no |
-| Chronicle (tens of GB, long publications) | fits | **does not fit in memory** | long transactions hold parts invisible; lightweight updates unsupported inside `[O E09 F]` | publications fit: staged tables and one small switch. Its semantic leg is the open risk: an exact scan (2.6) |
+| Chronicle (tens of GB, long publications) | fits | **does not fit in memory** | long transactions hold parts invisible; lightweight updates unsupported inside `[O E09 F]` | publications fit: batches staged under stages of their own and recorded one by one, one small switch that names the recorded stages (5.7, `[O E18]`). Its semantic leg is the open risk: an exact scan (2.6) |
 | Status in 26.10 | production features | production features | experimental, not on replicated tables, not in Cloud `[R doc]` | production features |
 
 B is the smallest thing that would pass the contract suites, and it is what the in-memory implementations already
@@ -319,24 +338,27 @@ SETTINGS non_replicated_deduplication_window = 100000, fsync_after_insert = 1, f
          enable_block_number_column = 1, enable_block_offset_column = 1;
 
 -- Staged tables: append-only, their rows never change. A row is visible only through a control row that names its
--- stage. A stage id is fresh for every unit of work that stages rows (5.2, step 2).
+-- stage. A stage id is used for one staging step and recorded by at most one committed unit (I5, 5.7). The window
+-- only drops a statement that is delivered twice under its token.
 CREATE TABLE head_chunks(
   namespace String, source String, stage String, ordinal UInt32, chunk_id String, body String, provenance String,
   INDEX body_text body TYPE text(tokenizer = splitByNonAlpha, preprocessor = lower(body)))
-ENGINE = MergeTree ORDER BY (namespace, source, stage, ordinal);
+ENGINE = MergeTree ORDER BY (namespace, source, stage, ordinal)
+SETTINGS non_replicated_deduplication_window = 10000;
 
 -- One such table per embedding dimension. No vector similarity index (2.6).
 CREATE TABLE vectors_64(
   namespace String, source String, stage String, ordinal UInt32, digest String, embedding Array(Float32),
   CONSTRAINT dimension CHECK length(embedding) = 64)
-ENGINE = MergeTree ORDER BY (namespace, source, stage, ordinal);
+ENGINE = MergeTree ORDER BY (namespace, source, stage, ordinal)
+SETTINGS non_replicated_deduplication_window = 10000;
 ```
 
 `control` is not partitioned (one block must be one part) and narrow on purpose (2.7). Its last two settings are what
 lightweight deletes in `lightweight_update` mode need (5.8). The staged tables are ordered so that the filter every
 query puts on them, `(source, stage) IN (…)`, is a filter on the primary key. Chronicle's passages and raw streams
-are further staged tables of the same shape. Experiments 13 and 15 read these statements from this file and run them
-as written `[O E13 G]`, `[O E15]`.
+are further staged tables of the same shape. Experiments 13, 15, 16 and 18 read these statements from this file and
+run them as written.
 
 ### 5.2 The commit protocol
 
@@ -350,13 +372,14 @@ that carries it is evaluated by that incarnation, or refused `registered` by any
 `NotCommitted(reason)`, with `InDoubt(k)` between `Committing` and the last three.
 
 1. **Open.** One statement returns the head `H` (the `seq` of the newest header, void or not: `SELECT seq FROM
-   control WHERE kind='commit' ORDER BY key DESC LIMIT 1`, 4.7 to 5.3 ms over 1 000 000 headers in the wide test table
+   control WHERE kind='commit' ORDER BY key DESC LIMIT 1`, 4.4 to 7.5 ms (two runs) over 1 000 000 headers in the wide test table
    `[O E13 A]`) and the server's clock `stamp`. The writer checks that the headers since its last known head form a
    chain; a break is a fault that stops the service (fail fast), never a state to continue from.
 2. **Work.** Reads are at `H` (5.5). Writes go to the unit's overlay. Large rows are inserted into their staged
-   tables as they are produced, under a stage id that is fresh for this unit: plain `INSERT`s, any number. A staged
-   `INSERT` whose outcome is unknown is not repeated under the same stage (it could write its rows twice): the unit
-   fails, and whoever repeats the call gets a new unit and a new stage.
+   tables under a stage id that is used for this staging step only (plain `INSERT`s, any number, each under a token
+   of its own). A stage is recorded, by the unit's commit, only if every `INSERT` under it was acknowledged: after an
+   `INSERT` of unknown outcome the stage is abandoned, and the rows are staged again under a new one or the unit
+   fails. Staging may also happen before the recording unit opens, outside the queue (5.7).
 3. **Commit.** If the overlay is empty, the unit ends without a commit: a unit that changes nothing costs no slot. Else
    one block: the header (`kind='commit'`, `key` = `k` in 20 digits, `seq = k = H+1`, `prev = H`, a fresh `commit_id`,
    `issued_at = stamp`, `valid_until` = the earliest lease the unit relied on, else the far future) and one row per
@@ -409,11 +432,12 @@ reproduces that with the earlier rule and shows the held `INSERT` refused under 
   state before it. A slot whose token is used up has no header: the slot numbers have a gap there, the chain does
   not. Headers are never removed one by one (5.8), so no header ever names a `prev` that was removed from under it.
 - I4. The state at `H` is, per `(kind, key)`, the version with the greatest `seq <= H`, unless it is `deleted`.
-- I5. A stage id belongs to one unit of work. A staged row is visible only through a version in the state at `H`
-  that names its stage: a head names the stage of its chunks; an `accepted` row names the stage and the ordinals of
-  its vectors; a publication names the stages of the `accepted` rows it was built from (5.6). Rows under a stage
-  that no version in the state names are never read. A staged row was inserted before the commit that names it and
-  is deleted only after no version within the retention horizon names it.
+- I5. A stage id is used for one staging step and is recorded by at most one committed unit, and only after every
+  `INSERT` under it was acknowledged. A staged row is visible only through a version in the state at `H` that names
+  its stage: a head names the stage of its chunks; an `accepted` row names the stage and the ordinals of its vectors;
+  a publication names the stages of the `accepted` rows it was built from (5.6); a generation names the stages of its
+  recorded batches (5.7). Rows under a stage that no version in the state names are never read, whenever they land.
+  A staged row is deleted only after no version within the retention horizon names its stage.
 - I6. A unit that committed in slot `k` with `prev = H` read the state that immediately precedes its own: its reads
   and its writes are one serial step. Two headers cannot name the same `prev`: the second writer's `INSERT` for the
   slot the first one took is answered as a duplicate, and an answered duplicate implies that the block holding the
@@ -475,15 +499,19 @@ implementations run them. Units that only read do not queue (5.5), provided the 
 ### 5.5 Reads, and a unit's own writes
 
 - Every statement of a unit carries the unit's `H`: `… WHERE kind = ? AND seq <= H` and then the newest version per
-  key (`ORDER BY seq DESC LIMIT 1` for a key: 5.8 to 6.7 ms in the 307-column test table, 2.6 ms with `FINAL` in a
-  narrow one; `argMax(…, seq) GROUP BY key` for a set: 19 to 34 ms for 200 000 keys of 3 versions) `[O E13 B, C]`,
+  key (`ORDER BY seq DESC LIMIT 1` for a key: 5.7 to 10.4 ms in the 307-column table (two runs), 2.6 ms with `FINAL` in a
+  narrow one; `argMax(…, seq) GROUP BY key` for a set: 19 to 36 ms for 200 000 keys of 3 versions) `[O E13 B, C]`,
   `[O E10]`.
 - Staged tables are read through the stages the state at `H` names:
   `… FROM head_chunks WHERE (source, stage) IN (<heads in scope at H>)`.
 - Own writes: point reads look in the overlay first. Set reads pass the overlay's rows in the statement and take the
   newest version over both: `… FROM (SELECT … FROM control WHERE … AND seq <= H UNION ALL SELECT … FROM
-  format(JSONEachRow, '<structure>', {overlay:String}))` `[O E13 D]`. Own staged rows are already in their tables
-  and are reached through the overlay's row that names their stage.
+  format(JSONEachRow, '<structure>', {overlay:String}))` `[O E13 D]`. A statement parameter travels in the URL, so
+  this form is for overlays of a few rows. A larger overlay is sent as external data in the body of the request (a
+  multipart `POST` with `<name>_structure` and `<name>_format`) and read as a table: 100 000 rows, 8 MiB, in 132 to
+  161 ms `[O E13 D2]`. Only the overlay's rows of the kinds a statement reads are sent. Up to the unit's limit
+  (1 048 449 row versions, 256 MiB) this was not tried. Own staged rows are already in their tables and are reached
+  through the overlay's row that names their stage.
 - A snapshot is usable for a bounded time (the unit's deadline, below the retention horizon of 5.8); a statement
   carries the deadline as a server-side check.
 - Lexical and semantic queries: 2.5 and 2.6. Both were run against the tables of 5.1 with the scope taken from
@@ -508,11 +536,11 @@ The job is a logical row: state, fence, attempts, run, earliest retry, `lease_un
   Chronicle inventory asks for in 7.2: "none of those can change between the check and the write".
 - `accept`: the unit reads the job's `accepted` rows at `H`. An ordinal that has one with the same digest is left
   alone ("the same vector again changes nothing"); with another digest the call is a `conflict`. The remaining
-  vectors are staged in `vectors_<dimension>` under a stage id that is fresh for this unit, and the commit adds one
-  `accepted` row: the job, the first ordinal, the count, **the stage**, the digests. So every ordinal of a job is
-  named by at most one `accepted` row, and that row says under which stage its vector is.
+  vectors, which need not be one run of ordinals, are staged in `vectors_<dimension>` under a stage id of their own,
+  and the commit adds one `accepted` row: the job, **the stage, and the ordinals it holds**, each with its digest. So
+  every ordinal of a job is named by at most one `accepted` row, and that row says under which stage its vector is.
 - `accepted`: the job's `accepted` rows at `H` give a `(stage, ordinal)` per chunk; the vectors are read by exactly
-  those pairs `[O E15 D]`.
+  those pairs `[O E15 D]` (there with an `accept` whose remaining ordinals are 0, 2 and 3).
 - `publish`: a row change only. It reads the `accepted` rows at `H`, fails `incomplete-generation` unless they cover
   every ordinal, and writes the publication: the source's `published` lists the stages of those rows. Nothing is
   copied, so a lease cannot end during a large insert, and the port's "all or nothing" is one block.
@@ -547,11 +575,50 @@ committed vector, not 0.
 
 ### 5.7 Large units: Chronicle's publications
 
-A generation is written as today, in batches: each batch is a plain `INSERT` into a staged table under the attempt's
-stage id, outside the writer queue, in parallel if wanted; a small unit records the resume point. A superseded
-attempt's late rows land under its own stage id, which nothing will ever name: no advisory lock is needed to keep
-them out. The switch is one small unit: the rows of the generation, lineage, counts, retirement queues, `published`
-and the job, in one block. Every reader moves from the old generation to the new one at one `H`.
+*Rewritten after the second review: the first version staged all batches of an attempt under one stage and recorded
+resume points apart from them, which is the shape 5.6 had to give up.*
+
+A generation is written in batches, and no batch is a unit of work: a batch can take minutes and must not hold the
+queue. The rule that makes a batch visible only through a committed unit:
+
+1. **Stage.** The worker inserts the batch's rows into the staged table under a stage id used for this batch attempt
+   only, outside the queue, in as many `INSERT`s as it needs, each under a token of its own (`<stage>/<n>`).
+2. **Record.** When every one of those `INSERT`s was acknowledged, a small unit records the batch: it reads the job
+   at `H`, requires the claim to be current (fence, lease) and the batch to be the next one (the resume point is a
+   compare-and-set), and writes the resume point and a `batch` row that names the stage. Its commit carries the
+   lease as `valid_until`. Until this unit commits, nothing names the stage.
+3. **Switch.** One small unit reads the job's `batch` rows at `H`, requires all of them, and writes the generation,
+   which **names exactly the recorded stages**, with lineage, counts, retirement queues, `published` and the job, in
+   one block. Every reader moves from the old generation to the new one at one `H`, and reads its rows through
+   `stage IN (the stages the generation names)`.
+
+Parallel writers of one publication each stage and record their own batches; the recording units pass through the
+queue one by one, so the resume point is then a set of recorded batches rather than a counter.
+
+The cases `[O E18]`, one generation of 4 batches:
+
+- *A crash between a batch and its record.* The batch's rows are in the table under a stage nothing names. The
+  resumed run reads the resume point, which did not move, stages the batch again under a new stage and records that
+  one. The switch names the second stage only: each row of the batch is visible once.
+- *A batch `INSERT` with unknown outcome.* Its stage is abandoned, whatever landed or lands later under it; the batch
+  is staged again under a new stage and recorded. Only that batch is redone; the generation names one stage per
+  batch by design, so nothing starts from zero.
+- *A superseded attempt.* The batches it recorded while its claim was current stay recorded: they are committed
+  work, and the successor resumes after them (the resume point belongs to the job, not to the attempt). Its batch
+  that was not recorded can land at any time, before or after the switch, under its own stage; its record cannot
+  commit any more, because the unit finds another fence at `H` (`stale-claim`), or loses its slot, or is refused by
+  `lease`. Nothing names that stage, so the rows are never read. And nothing can be added to a stage that *is*
+  named: it was recorded only after all its `INSERT`s were acknowledged, and an acknowledged `INSERT` is complete.
+- *An acknowledged `INSERT` delivered twice* (a repeat by the transport) is dropped by its token while it is among
+  the last 10 000 blocks of the staged table (5.1). That window covers this case only; none of the three above
+  depends on it.
+
+The Chronicle inventory (7.4) asks that "batches are idempotent and resumable after a crash at any point" and that
+"work of a superseded attempt cannot land after its successor started". The first holds as stated. The second holds
+for every reader: such work can still reach the disk, it cannot become visible, and its rows are collected (5.8).
+As a check for the collector, a `batch` row also carries the number of rows of its stage; a stage that holds
+another number is reported as a fault. Not prototyped beyond E18, which runs the rule on the tables of 5.1 with
+statements, not with a worker.
 
 ### 5.8 Deletion and collection
 
@@ -569,32 +636,34 @@ nothing is removed until it has been invisible for twice that. Not prototyped be
 ### 5.9 Cost
 
 A writing unit holds the queue from its opening read to its acknowledged commit. Measured per statement, one
-keep-alive connection, one thread per statement, `fsync` of every part, tables of 5.1 `[O E16]`:
+keep-alive connection, one thread per statement, `fsync` of every part, tables of 5.1 `[O E16]`. Two runs: the first
+(`16_unit_throughput.earlier.txt`), and a second with the final tables while the host had a load average near 100:
 
-| Statement | Docker 26.10.18.3 | Native 26.10.4.207 |
+| Statement, median | Docker 26.10.18.3: first / second run | Native 26.10.4.207: first / second run |
 |---|---|---|
-| opening read (head and clock) | 5.2 ms | 5.2 ms |
-| point read at the snapshot | 4.7 ms | 4.7 ms |
-| set read (20 keys of one prefix) | 4.7 ms | 4.6 ms |
-| staged `INSERT` (1 to 3 rows) | 3.1 ms | 3.2 ms |
-| commit `INSERT` | 8.6 ms | 11.6 ms |
-| read-back | 3.8 ms | 4.1 ms |
+| opening read (head and clock) | 5.2 / 7.3 ms | 5.2 / 7.3 ms |
+| point read at the snapshot | 4.7 / 7.0 ms | 4.7 / 7.1 ms |
+| set read (20 keys of one prefix) | 4.7 / 6.9 ms | 4.6 / 7.3 ms |
+| staged `INSERT` (1 to 3 rows) | 3.1 / 4.7 ms | 3.2 / 5.2 ms |
+| commit `INSERT` | 8.6 / 11.1 ms | 11.6 / 18.8 ms |
+| read-back | 3.8 / 6.2 ms | 4.1 / 6.6 ms |
 
-Measured per unit, 300 of each, one after another:
+Measured per unit, 300 of each, one after another (mean ms per unit, units per second):
 
-| Unit | Statements | Docker: ms per unit (mean), units per second | Native |
+| Unit | Statements | Docker: first / second run | Native: first / second run |
 |---|---|---|---|
-| Blabber pull (`seen`): 1 read, 1 row | 4 | 22.0 ms, 45 | 28.0 ms, 36 |
-| Haystack item commit: 4 reads, 3 chunks staged, 6 rows | 8 | 42.5 ms, 24 | 48.1 ms, 21 |
-| Blabber post: 6 reads, 1 chunk staged, 4 rows | 10 | 52.6 ms, 19 | 54.7 ms, 18 |
+| Blabber pull (`seen`): 1 read, 1 row | 4 | 22.0 ms, 45 / 32.0 ms, 31 | 28.0 ms, 36 / 38.2 ms, 26 |
+| Haystack item commit: 4 reads, 3 chunks staged, 6 rows | 8 | 42.5 ms, 24 / 61.8 ms, 16 | 48.1 ms, 21 / 66.0 ms, 15 |
+| Blabber post: 6 reads, 1 chunk staged, 4 rows | 10 | 52.6 ms, 19 / 70.9 ms, 14 | 54.7 ms, 18 / 106.9 ms, 9 |
 
-So **one queue carries about 20 writing units per second of the kind the services make, and about 40 of the
-smallest**. The earlier figure of this document, 50 to 100, counted the commit and the read-back only. The reads of
-the Haystack unit are those of `PostgresItemRepository.commit` and `PostgresRetrieval.put` as I read them; those of
-the Blabber post are assumed from the primitives of `ChatTransaction` (`ChatService.post` was not traced through its
-helpers). Without `fsync` the commit `INSERT` is about 5 ms shorter (2.7): a tenth of such a unit.
+So **one queue carries roughly 10 to 25 writing units per second of the kind the services make, and 26 to 45 of the
+smallest**; the lower ends are those of a busy host. The earlier figure of this document, 50 to 100, counted the
+commit and the read-back only. The reads of the Haystack unit are those of `PostgresItemRepository.commit` and
+`PostgresRetrieval.put` as I read them; those of the Blabber post are assumed from the primitives of
+`ChatTransaction` (`ChatService.post` was not traced through its helpers). Without `fsync` the commit `INSERT` is
+about 5 ms shorter (2.7): a tenth of such a unit.
 
-The cost is the number of statements, at 4 to 5 ms each, more than the commit. Levers, none measured: several point
+The cost is the number of statements, at 4 to 7 ms each, more than the commit. Levers, none measured: several point
 reads in one statement; several queued units in one block; a snapshot-read cache inside a unit. PostgreSQL commits
 concurrently; this does not.
 
@@ -628,17 +697,18 @@ Sentences the design cannot keep as written, or keeps only at a cost. Each with 
 | P6 | `RootMigrationStore`: "the store must show no other client connected to it: `migration-active-clients`" | HTTP has no connected clients; the server knows running statements and the sessions registered since its start, not who is alive | Replace the sample by a fence: the migration's first commit raises a store epoch that every writer's block must name (a fourth `CHECK`, not tried), so an older process cannot commit afterwards. Stronger than a sample. `RootMigrationDatabase`'s "name and number the store has for itself" can be the database's name and UUID (the `default` database is Atomic and has one: an ad-hoc query, not a result file) |
 | P7 | `RetrievalUnit`: "not expired at the query's own `now` (compared exactly, no rounding)", `EpochSeconds(BigDecimal)` | The widest decimal has 76 digits. `Decimal(76, 38)` compared exactly 1e-38 apart `[O E13 F]`; a value with more than 38 fractional digits or above 10^38 cannot be stored | Bound `EpochSeconds` in the port (digits before and after the point), as `Vectors` and the lease already are bounded |
 | P8 | `RetrievalUnit.search`: "hits are ordered by score"; the Chronicle inventory 4.12 (ranking, `websearch` syntax, stemming as observable results) | **Decided by Q254** (6.1): ranking and the lexical query language are backend-defined, and cursors name the rule that produced them. ClickHouse has no rank function and no stemming in the index: this store's score is a count of matched words and `run` does not find `running` | Give this store's rule a name of its own in cursors and say it in the adapter's Scaladoc |
-| P9 | `RetrievalUnit.search`: the semantic leg "(a store may find them through an approximate index where it says so, and then miss some)" | The permission does not help: under a scope ClickHouse's index either answers before the scope is applied (too few rows, or none) or is not used (2.6). This store's semantic leg is exact and costs a scan | The adapter says: exact; cost in proportion to all vectors of the dimension's table unless the scope is contiguous in the order of source ids (P16, Q7). `max_limit_for_vector_search_queries` matters only if the index is used later |
+| P9 | `RetrievalUnit.search`: the semantic leg "(a store may find them through an approximate index where it says so, and then miss some)" | The permission does not help: under a scope ClickHouse's index either answers before the scope is applied (too few rows, or none) or is not used (2.6). This store's semantic leg is exact and costs a scan | The adapter says: exact; a scan of all vectors of the dimension's table, 0.5 to 1.4 s per GiB on 4 CPUs as measured; only a scope that is contiguous in the order of source ids and small is cheaper, at 2 to 4 ms per MiB of its vectors (P16, Q7). `max_limit_for_vector_search_queries` matters only if the index is used later |
 | P10 | All "durable when the effect ends/succeeds" sentences | Kept only with `fsync` of every part: 5 to 15 ms per commit here, and not tested against power loss | Owner decision (Q3) |
-| P11 | `ChatTransaction.seen`, `touch`, `markRead` ("Takes no lock on the room"); `reattach` ("a pull, which holds no room lock, …") | Not false. But every pull of every participant becomes a commit in the service's one queue: the dominant write load of Blabber, at 10 to 15 ms each | Say that acknowledgements are monotone and may be recorded late, so that the adapter can commit several in one block; or accept the cost |
-| P12 | `HaystackStorage.initializeProjection`: "Item by item, each with its projection in one unit of work" | One commit per item whose projection changes: 10 000 items are 2 to 3 minutes of start-up after a policy change. Items whose projection is unchanged cost a read only | Allow a bounded batch of items per unit |
+| P11 | `ChatTransaction.seen`, `touch`, `markRead` ("Takes no lock on the room"); `reattach` ("a pull, which holds no room lock, …") | Not false. But every pull of every participant becomes a writing unit in the service's one queue: the unit E16 measured as "pull" (opening read, one read, commit, read-back), 22 to 38 ms each, so 26 to 45 pulls per second for the whole service with nothing else in the queue. It is the dominant write load of Blabber | Say that acknowledgements are monotone and may be recorded late, so that the adapter can commit several in one block; or accept the cost |
+| P12 | `HaystackStorage.initializeProjection`: "Item by item, each with its projection in one unit of work" | One writing unit per item whose projection changes. No such unit was measured; it lies between E16's smallest unit (22 to 38 ms) and its Haystack item commit (4 reads, 3 chunks staged, 6 rows: 42 to 66 ms), which it resembles more. 10 000 items are then 4 to 6 minutes at the least and 7 to 11 minutes by the second figure, after a policy change. Items whose projection is unchanged cost their reads only | Allow a bounded batch of items per unit |
 | P13 | `Metadata` (Scaladoc): "Lock order: root lease -> process exclusion -> quota advisory -> artifact rows -> receipts/grants" | Names PostgreSQL's mechanisms in a port (rule R2) | "Mutators run one after another; a quota sum or a session count is of the state the mutator writes to" |
 | P14 | `RetrievalUnit.claim`: "measured on the store's clock" | Kept on one node. On a cluster it is one replica's clock | Nothing now; a note for the replicated case |
 | P15 | Chronicle inventory 7.1: "a claimer never waits for another claimer, for an ingest or for a publication"; 7.3: a renewal's latency "bounded independently of every other load on the store" | In a process a claim or a renewal waits behind the unit in front of it (publication batches are not units). ClickHouse has no reserved lane: a stalled server delays renewals with everything else | 7.1: "waits at most for one short unit; between processes it never waits and may be refused". 7.3: the bound is the queue's; or renewals outside the log (5.6) |
 
-| P16 | `RetrievalUnit` ("Sources": ids "are opaque"; "Scope": an audience is a set of labels) | Nothing tells the store which sources share scopes, so it cannot keep the vectors of one scope together, and a scattered scope costs a scan of every vector of the table (2.6). PostgreSQL's index walk does not have this cost | An optional clustering key in `SourceProjection` (what the service's scopes are made of: an owner, a room), used for physical order only; or the statement that sources of one audience share an id prefix, which Blabber's ids already do |
+| P16 | `RetrievalUnit` ("Sources": ids "are opaque"; "Scope": an audience is a set of labels) | Nothing tells the store which sources share scopes, so it cannot keep the vectors of one scope together, and a scattered scope costs a scan of every vector of the table (2.6). PostgreSQL's index walk does not have this cost | An optional clustering key in `SourceProjection` (what the service's scopes are made of: an owner, a room), used for physical order only; or the statement that sources of one audience share an id prefix, which Blabber's ids already do. What it buys is limited: a contiguous scope is read by one thread at 2 to 4 ms per MiB of its vectors, so it helps scopes of tens of MiB and not a tenth of a large table on a many-core server (2.6) |
 | P17 | `ChatTransaction.lockParticipants` ("against every other write of them until the transaction ends"), `lockOrCreateRoom`; `lockDirectory` of the account repositories (README: "an installation of the declared directory under the directory lock"); `IndexingPreferences.lock` ("no other transaction changes that preference until this one ends") | The same as P2: kept in one process by the queue; between processes nothing waits and the later commit fails `conflict-with-writer`, whatever it touched | As P2: state the effect, not the wait |
 | P18 | `HaystackStorage.migrate`: "concurrent calls take effect one after another". `RootBindingStore.migrate`: "one such run at a time" | Two processes can run their layout statements at the same time (each statement must therefore be repeatable); only the commit of the version row is decided, by its slot: one lands, the other fails `conflict-with-writer` | "Of concurrent calls one takes effect; another fails with the store's conflict and, run again, finds the work done" |
+| P21 | Chronicle inventory 7.4: "work of a superseded attempt cannot land after its successor started" | Its rows can reach the disk at any time (an `INSERT` the client gave up is finished by the server, 2.8). They cannot become visible, because nothing can record their stage any more (5.7) | "… cannot become visible after its successor started"; the collector removes what landed |
 | P19 | Every unit-of-work port; no sentence today | A unit must commit within the `not_stale` bound of its opening read (60 s): a longer one is refused by the server, `unit-too-long`. PostgreSQL has no such limit | State a bound on a unit's duration in each port, with the code. Long work is already outside units (publication batches, `reproject` "in bounded steps") |
 | P20 | Every unit-of-work port; `ChatTransaction.expire`, `RetrievalUnit.purge`, `MetadataTxn.delete`, Chronicle's purge and cascades | A unit can change at most 1 048 449 row versions and 256 MiB (one block, 2.1): a larger one is refused before it is sent, `unit-too-large`. PostgreSQL has no such limit. Staged rows do not count | State the bound, with the code; let operations that can be large proceed in parts (`expire` already returns counts and can be called again) |
 
@@ -660,8 +730,9 @@ ranking and query language. What the fixed part costs on ClickHouse:
   apply reproduces what PostgreSQL stored is a question for the port's definition and for the migration tool (not
   examined).
 - *Find's matching rule* (a substring of the folded text) is `position(text, needle) > 0`, on bytes `[O E13 F]`. As
-  written it is a scan of the folded column of the rows in scope. An index for substring search exists as a
-  tokenizer of the text index; not tried.
+  written it is a scan of the folded column of the rows in scope. The binary has settings for evaluating `LIKE` through the text index
+  (`text_index_like_min_pattern_length`, `use_text_index_like_evaluation_by_dictionary_scan`, tier Production `[R
+  bin]`); whether that serves this rule was not tried.
 - *The read budget's byte measure and byte-exact page cuts.* `length()` of a `String` is its length in bytes `[O E13
   F]`; a budget charged before rows are fetched is a `sum(length(…))` statement over the stored columns. The measure
   has to be the port's, computed alike by every store, not `to_jsonb(row)::text`.
@@ -682,7 +753,7 @@ at a time per database" stays true.
 **A Nix check that owns its server.** `nix/tests/with-owned-clickhouse.py`, the counterpart of
 `with-owned-postgres.py`: a private temporary directory, free loopback ports, `clickhouse server -- --path=…
 --http_port=… --listen_host=127.0.0.1`, wait for `SELECT 1`, export the URL, run the bounded command, kill, remove.
-`chlab.NativeServer` in the experiments directory does exactly this in 40 lines, and all 17 experiments pass against
+`chlab.NativeServer` in the experiments directory does exactly this in 40 lines, and all 18 experiments pass against
 the nixpkgs binary run that way, Keeper included (`results/native/`). The embedded configuration is enough (user `default`, no
 password, loopback only); a `config.d` directory beside it is read. Costs: the package's closure is 1409 MiB, the
 binary 781 MB; the server answers its first statement about 1 s after its start (three ad-hoc starts: 0.8 to 1.0 s).
@@ -749,13 +820,13 @@ The first two are not answered yet and decide the most.
 
 | # | Question | Options | Recommendation |
 |---|---|---|---|
-| Q1 | What drives the move to ClickHouse (not stated in the plan) | — | Needed to judge the two costs this design cannot remove: about 20 writing units per second per service through one queue (5.9), and a semantic leg that is an exact scan (2.6). If the driver is write scale or vector search at scale, this design is the wrong direction |
+| Q1 | What drives the move to ClickHouse (not stated in the plan) | — | Needed to judge the two costs this design cannot remove: roughly 10 to 25 writing units per second per service through one queue (5.9), and a semantic leg that is an exact scan (2.6). If the driver is write scale or vector search at scale, this design is the wrong direction |
 | Q2 | Target deployment | single node, self-hosted; replicated; managed | Decide before step 2 starts. This design assumes single node, self-hosted. Replicated changes cost and reads (5.10); managed is unexamined |
 | Q3 | Durability of a commit | (a) `fsync` of every part: 5 to 15 ms more per commit on this host; (b) process-crash durability only: a power loss may lose or damage the last parts | (a). It is what PostgreSQL gives today. Test it against a power cut before production |
 | Q4 | More than one process per service | (a) stand-by processes do not write (forward or read only); (b) they write and lose a share of their units; (c) validation of read sets in the adapter | (b) for `migrate`, (a) for Chronicle's `serve-standby` now, (c) only if measured need |
 | Q5 | Read-only entry points on the unit-of-work ports (P3) | add them; or queue every unit | Add them, before the adapters are written |
 | Q6 | New failures every port may raise: `outcome-unknown` (P1), `conflict-with-writer` (P2, P17, P18), `unit-too-long` (P19), `unit-too-large` (P20) | adopt; or keep the sentences and accept that this store breaks them | Adopt |
-| Q7 | The semantic leg at Chronicle's size (2.6) | (a) exact scan, vectors ordered by what scopes are made of (needs P16); (b) the vector index for wide scopes, post-filtered with a multiplier, its answer accepted only when the window is full, else the scan; (c) accept seconds per query | Measure (a) on Chronicle's real vectors first; (b) is the follow-up. Neither is built |
+| Q7 | The semantic leg at Chronicle's size (2.6) | (a) exact scan, vectors ordered by what scopes are made of (needs P16): cheap only for scopes of tens of MiB of vectors, since a contiguous scope is read by one thread at 2 to 4 ms per MiB; (b) the vector index for wide scopes, post-filtered with a multiplier, its answer accepted only when the window is full, else the scan; (c) accept seconds per query | Measure on Chronicle's real vectors and scopes first: (a) fits readers with small scopes, (b) is needed for wide ones. Neither is built |
 | Q8 | Lexical matching | ranking and query language are backend-defined (Q254, decided). Left: stemming in the adapter or not | No stemming: all words, case folded, score by matched words, under a rule name of its own |
 | Q9 | Development fixture | runner script; `ContainerDef` | Runner script (section 7) |
 | Q10 | Which ClickHouse | the nixpkgs build everywhere; the official image | One version for checks, development and production. nixpkgs has 26.10.4.207, the `26.10` tag is 26.10.18.3 today |
@@ -773,7 +844,14 @@ The first two are not answered yet and decide the most.
 - The semantic leg at scale: E17 measures up to 1.6 GiB of vectors in one part, read from the page cache, one query
   at a time. The figures per GiB are extrapolations. Not measured: Chronicle's volume, cold reads, several queries at
   once, a table of many parts, the hybrid query, and the index with post-filtering as a fallback scheme.
-- The reads of a Blabber post in E16 are assumed, not traced; no unit of Chronicle was modelled.
+- The reads of a Blabber post in E16 are assumed, not traced; no unit of Chronicle or of `initializeProjection` was
+  modelled. E16's two runs differ by up to a factor of two (host load); neither is a benchmark.
+- Staged batches (5.7): E18 runs the rule with statements. Not built or tested: a worker, parallel writers of one
+  publication, the collector's row-count check, and a transport that repeats an acknowledged `INSERT` after more
+  than 10 000 other blocks.
+- Why a contiguous scope is read by so few threads even with both thresholds at 1 (3 streams, 2.6); other settings
+  or a smaller granule were not tried for that case.
+- An overlay larger than 100 000 rows (8 MiB) as external data, up to the limits of a unit (5.5).
 - A replicated cluster, quorum settings, ClickHouse Cloud.
 - The Nix build sandbox; a native image with any ClickHouse client; the http4s adapter itself (nothing in Scala was
   written). No contract suite ran against anything.

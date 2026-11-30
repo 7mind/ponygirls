@@ -6,7 +6,8 @@ Per case a table shaped as the design's `vectors_<dimension>` (no vector index) 
 source. Queries: the nearest 1000 sources by cosine distance over all rows, over a scope of 10 % and of 1 % of the
 sources scattered evenly over the primary key, and over 10 % and 1 % that are contiguous in the primary key; the scope
 is a `(source, stage) IN (...)` set, as the design's query has it. Median of 3 runs, default threads, and all rows
-with 4 threads. For one case also: reading the vectors without computing a distance, and the same table with 16 rows
+with 4 threads. For the largest case also: how many read streams the plan has for the contiguous 10 %, by default and
+with the two thresholds below which a range is read by one thread set to 1. For one case also: reading the vectors without computing a distance, and the same table with 16 rows
 per granule instead of the default.
 Run from the repository root: python3 docs/drafts/20261130-1730-clickhouse-storage-design/17_exact_scan_cost.py
 """
@@ -37,6 +38,15 @@ with chlab.server("scan", memory="24g") as s:
             return len(got), round(statistics.median(out))
         got = {name: run(name) for name in scopes}
         r.check(f"{t}: every query returned its window", [1000, 1000, min(1000, rows // 100), 1000, min(1000, rows // 100)], [got[n][0] for n in scopes])
+        if (dim, rows) == CASES[-1]:
+            low = dict(merge_tree_min_rows_for_concurrent_read=1, merge_tree_min_bytes_for_concurrent_read=1)
+            def streams(**settings):
+                plan = s.q(f"EXPLAIN PIPELINE SELECT source, min(cosineDistance(embedding, {q})) AS d FROM {t} WHERE namespace='ns' AND (source, stage) IN ({scopes['contiguous 10 %']}) GROUP BY source ORDER BY d, source LIMIT 1000", **settings)
+                line = [l.strip() for l in plan.splitlines() if "MergeTreeSelect" in l][0]
+                return int(line.split("\u00d7 ")[1].split()[0]) if "\u00d7" in line else 1
+            r.note("thresholds below which a range is read by one thread [name, value]", s.rows("SELECT name, value FROM system.settings WHERE name IN ('merge_tree_min_rows_for_concurrent_read','merge_tree_min_bytes_for_concurrent_read') ORDER BY name"))
+            r.check(f"{t}: the contiguous 10 % ({rows // 10} rows) is read by one stream by default", 1, streams())
+            r.note(f"{t}: contiguous 10 %: read streams and ms with both thresholds at 1", (streams(**low), run("contiguous 10 %", **low)[1]))
         return {n: got[n][1] for n in scopes}, run("all", max_threads=4)[1]
     for dim, rows in CASES:
         t = f"v_{dim}_{rows}"; t0 = time.time()
