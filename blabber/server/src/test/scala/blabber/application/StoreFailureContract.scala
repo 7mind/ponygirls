@@ -6,7 +6,6 @@ import blabber.support.*
 import blabber.support.Fixtures.*
 import cats.effect.{IO, Ref}
 import cats.syntax.all.*
-import java.time.Duration
 import ponygirls.storage.{StorageFailure, StorageFailureClass}
 import scala.concurrent.duration.*
 
@@ -14,7 +13,7 @@ import scala.concurrent.duration.*
   * store"), class by class, written once and run on the in-memory store and on PostgreSQL behind a store that fails
   * where a case says ([[FailingChatStore]]): what is left and what is counted after a refusal, what a retention pass,
   * a person's report and the live hints' reads do when no client makes the unit again, and a store that deletes what
-  * retention names in parts ([[PartialExpiryStore]]). Neither store of today raises one of the classes by itself. */
+  * retention names in parts ([[RowByRowExpiryStore]]). Neither store of today raises one of the classes by itself. */
 abstract class StoreFailureContract(adapter: StoreAdapter) extends ChatSuite {
   private final class Failing(val world: World, val store: FailingChatStore)
   private def check(name: String, limits: Limits = Fixtures.limits)(body: Failing => IO[Unit]): Unit = test(s"$name [${adapter.label}]") {
@@ -176,10 +175,10 @@ abstract class StoreFailureContract(adapter: StoreAdapter) extends ChatSuite {
 
   check("a store that deletes what retention names in parts is asked again, each part in a unit of work of its own, until nothing is left; a pass counts all of it") { f =>
     val parts = 3
-    val partial = new PartialExpiryStore(f.store, Duration.ofSeconds(10), parts)
+    val partial = new RowByRowExpiryStore(f.store)
     World.create(partial, Fixtures.limits).flatMap { world => for {
       _ <- world.attach(Alice, "pi:a1", "api")
-      // One message in each of the parts the store will delete in, and one that is not due.
+      // One message for each of the parts the store will delete in, and one that is not due.
       _ <- (1 to parts).toList.traverse_(n => world.post(Alice, "pi:a1", s"old $n") *> world.time.advance(10.seconds))
       _ <- world.post(Alice, "pi:a1", "young")
       _ <- world.pull(Alice, "pi:a1", after = 0)
