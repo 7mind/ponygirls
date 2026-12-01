@@ -252,6 +252,11 @@ the password is loaded as the credential `clickhouse-password` and the file name
   stops answering while its unit stays as it is (in the check `haystack-clickhouse-vm`, with the ClickHouse process
   stopped by a signal: the same Haystack process answered `GET /api/v1/health` 200 and reads `503`, and served again
   once the server went on).
+- No start timeout supervises the projection at start ("The native executable": 24 ms an item). The set-up unit
+  runs `check-config` and `migrate` only, which do not grow with the store (a oneshot: no start timeout on NixOS, 180 s
+  under Home Manager). The server's unit is of the type `simple`: systemd counts it started when its process exists,
+  so a start of minutes is neither killed nor marked failed, and the unit is `active` while the port is not yet bound
+  (the modules' proxies answer `503` `unavailable` meanwhile). Nothing bounds the executable's heap either.
 - The options refuse at evaluation what `check-config` would refuse at the unit's start: ClickHouse selected without
   its options, PostgreSQL without `database`, a `url` outside the rule above, a database or user name the section
   refuses (the options admit visible ASCII in a user's name; the server also admits U+00A0 to U+00FF), a start wait

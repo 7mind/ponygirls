@@ -686,6 +686,25 @@ adopted: the provider uses a new marked PostgreSQL 18 state directory.
     selected. A store that is configured and not selected is not waited for.
   - Selecting a store moves no data: a start on a new store starts empty (the
     migration tool is not built yet).
+  - **A start takes time that grows with the store.** On ClickHouse the
+    server visits every item before it listens: about 24 ms an item, 71.9 s
+    at 3 000 items against 11.4 s on PostgreSQL (`haystack/server/README.md`,
+    "The native executable"). `migrate` does not grow with the store (about
+    0.13 s), so the migrate unit, a oneshot with a start bound of 180 s here
+    and none on NixOS, is not concerned. The server's unit is of the type
+    `simple` in both module families: systemd counts it started once its
+    process exists and applies no start timeout after that, so a start of
+    minutes is neither killed nor marked failed. For the same reason the unit
+    is `active` before the server listens: until then the proxy answers `503`
+    `unavailable` on `/api/` and `/mcp`, a client of the backend port is
+    refused the connection, and a unit ordered after it does not wait. Every
+    start costs this again, and so does every restart or death of the
+    ClickHouse server's unit, which restarts the server.
+  - **No heap bound.** The native server takes a heap of up to 80 % of the
+    memory it sees, the machine's or its control group's (same section:
+    439 MB resident after eight searches at once over 3 000 items; 179 MB
+    with `-Xmx256m` as the executable's first argument, which works). The
+    modules have no option for it yet.
   - **No backup.** The backup unit, its timer and its directory exist only
     while PostgreSQL is selected. No backup tool exists for ClickHouse, and a
     module warning says so at every evaluation. What an operator can rely on
