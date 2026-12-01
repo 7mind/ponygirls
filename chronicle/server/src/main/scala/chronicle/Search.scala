@@ -28,9 +28,22 @@ import ponygirls.retrieval.{CandidatePolicy,CandidateSql,RetrievalMode,Vectors}
   *    it is not the decimal rounding. A bound that [[SearchPolicy.validate]] admits and that rule does not place (one
   *    outside its domain: a year other than `0001` to `9999`, an offset of 16 hours or more) cannot be compared: the
   *    read fails, whatever its corpus, with `invalid` from a backend that refuses the bound itself, or with a
-  *    [[StorageFailure]] from one whose own statement fails on it. What a time-filtered read does when a ''stored''
-  *    start is outside the domain (an ingest admits every instant) the port does not fix: a backend may fail the
-  *    read, and not only for a session of the reader's corpus ([[PostgresSearch]] says what PostgreSQL does).
+  *    [[StorageFailure]] from one whose own statement fails on it. A ''stored'' start can be outside the domain as
+  *    well (an ingest admits every instant), and what it may do to a read depends on whose it is:
+  *     - ''The start a session of the reader's corpus is filtered by'' (its published revision's). A backend may
+  *       refuse a time-filtered read that has to compare it, as the in-memory index does (`projection`), or fail
+  *       it with a [[StorageFailure]] where its own statement fails on it. The port fixes no more of it.
+  *     - ''Any other stored start'': of a session outside the reader's corpus (another owner's that the reader may
+  *       not read, one with nothing published, one whose owner's indexing is off), or of a revision that is not the
+  *       published one. It is nothing of the reader's corpus, so no read may fail for it; otherwise one owner's
+  *       upload could take the time-filtered reads from every reader. PostgreSQL's `facets` and `tags` do fail for
+  *       it: a known deviation of [[PostgresSearch]], stated there and recorded with owner decision Q282, which
+  *       has it corrected in a slice of its own; it is not corrected yet. No other backend may share it. The
+  *       in-memory index is held to both halves by MemorySearchRulesTest: "a stored start outside the domain of
+  *       the port's time rule fails `projection` the time-filtered reads that compare it ..." (the reader's own
+  *       published session fails her reads; another reader, who may not read it, is answered) and "a stored start
+  *       outside the domain that is not of the reader's corpus fails no read ..." (the other kinds of the list
+  *       above).
   *  - '''What a backend defines''' (owner decision Q254): which pieces a non-empty text matches (the lexical query
   *    language) and every score. So two backends may answer one text with different sessions in a different order.
   *    What follows holds for each of them.
@@ -41,8 +54,10 @@ trait SearchIndex {
   /** The sessions of the reader's corpus that `q` finds, one hit a session.
     *
     *  - '''Lexical''' (`vector` unused): the sessions with a piece that matches `q.query` in the backend's language; the
-    *    empty text matches every piece, so it lists the whole filtered corpus. `total` is the exact count of those
-    *    sessions (`ExactMatches`, no `rankingLimit`).
+    *    empty text matches every piece, so it lists the sessions of the filtered corpus that have a piece. A session
+    *    whose published generation has no piece is in the corpus all the same ([[facets]] and [[tags]] count its
+    *    metadata) and is a hit of no text, the empty one included. `total` is the exact count of the sessions found
+    *    (`ExactMatches`, no `rankingLimit`).
     *  - '''Semantic''' and '''Hybrid''' need `vector`, the query's embedding in the configured space (`unavailable`
     *    without one, `invalid` for one of another dimension, not finite or all zero). The ''candidate window'' is at most
     *    [[SearchPolicy.candidatesPerLeg]] pieces of the corpus nearest to the vector; Hybrid with a non-empty text adds at
@@ -193,7 +208,25 @@ private[chronicle] final case class SearchStatement(sql: String,args: List[Sql.P
   *    `search` failed for a session of the reader's corpus that the filter's project did not exclude, in every mode;
   *    `facets` and `tags` failed for a stored revision of ''any'' session that the filter's project did not exclude:
   *    another owner's that the reader may not read, an unpublished head, a revision before or after the published one,
-  *    a session whose owner's indexing is off (not a purged one, whose revisions are gone). */
+  *    a session whose owner's indexing is off (not a purged one, whose revisions are gone).
+  *
+  * '''A known deviation from the port''' (owner decision Q282: to be corrected by a slice of its own; not corrected
+  * yet, and no statement changed for it). The port lets a time-filtered read fail for the start that a session of
+  * the reader's corpus is filtered by, and for no other stored start ([[SearchIndex]], ''Times''). `search` kept to
+  * that in every measurement.
+  * `facets` and `tags` do not: wherever their corpus relation (`facetCorpus`) is planned with the cast as a filter
+  * of a scan of `ch_revision_info`, every stored revision's start is cast, whoever owns it and whether or not it is
+  * published. An ingest admits such a start (UploadValidation.metadata admits what `java.time.Instant.parse`
+  * accepts), so while one such revision is stored, one owner's upload takes the time-filtered facets and tag catalog
+  * from every reader, those who may not read that session included. Reproduced for the year `0000`, a year with a
+  * sign, an offset of 17 hours and a second 60 with a fraction: through this adapter with tables of four sessions and
+  * of several hundred with statistics, and through the HTTP layer with four. The other owner's `facets` and `tags`
+  * under a time bound failed with a [[StorageFailure]] of class `Fault` (state 22008, 22009 or 22007), which her
+  * WebSocket and her MCP tool call answer as `unavailable`, "operation failed". Her reads without a time bound, her
+  * `facets` and `tags` under a project filter that the stored revision does not pass, and her `search` under a time
+  * bound answered. Which reads fail remains the planner's choice: on the larger tables a reader without a published
+  * session was answered under one bound and failed under two. No other backend may fail so, and the in-memory index
+  * does not (MemorySearchRulesTest). */
 final class PostgresSearch(db: Database, archive: PostgresArchive,config: Config,budget: SemanticLegBudget) extends SearchIndex {
   def this(db: Database,archive: PostgresArchive,config: Config) = this(db,archive,config,SemanticLegBudget.production)
   /** The filters of a relation with ch_sources `s`, the published revision's metadata `r.metadata` and the published

@@ -6,9 +6,12 @@ import java.util.UUID
 /** What the in-memory indexes define for themselves, as the ports leave it to a backend (owner decision Q254): the
   * lexical language `words` and the scores of search, and the archive's ranking with the name its cursors carry
   * ([[MemorySearch]]); and what a time-filtered read does with a stored start that the port's time rule does not
-  * place, which [[SearchIndex]] leaves open. In memory only: PostgreSQL's language and ranking are another rule, held
-  * by its own suites (McpSearchGuidanceTest, IndexedSearchTest, ArchiveRelevanceTest). What both keep is
-  * SearchIndexContract's and ArchiveIndexContract's. */
+  * place. Of that [[SearchIndex]] leaves one half to the backend (the start a session of the reader's corpus is
+  * filtered by: this index refuses the read) and fixes the other (no read fails for any other stored start), which
+  * is held here and not in a contract because PostgreSQL's `facets` and `tags` do not keep it yet (its known
+  * deviation, to be corrected under owner decision Q282: [[PostgresSearch]]). In memory only: PostgreSQL's language
+  * and ranking are another rule, held by its own suites (McpSearchGuidanceTest, IndexedSearchTest,
+  * ArchiveRelevanceTest). What both keep is SearchIndexContract's and ArchiveIndexContract's. */
 final class MemorySearchRulesTest extends munit.FunSuite {
   private def withStore(f: ContractStore => Unit): Unit = MemoryAdapter.store(Fixtures.config())(f)
   private val none=SearchFilter(None,None,None,None,Nil)
@@ -76,6 +79,48 @@ final class MemorySearchRulesTest extends munit.FunSuite {
     assertEquals(s.search.facets("b",timed).projects,List(Facet("p",1))); assertEquals(s.search.tags("b",TagSearchQuery("",timed,None,10)),List(Facet("t",1)))
     // A bound of that last instant is refused as every bound outside the domain is.
     reads("b",none.copy(after=Some("+1000000000-12-31T23:59:59.999999999Z"))).foreach(read => assertEquals(intercept[DomainError](read()).code,"invalid"))
+  }}
+
+  test("a stored start outside the domain that is not of the reader's corpus fails no read: the reader's own unpublished head, a head newer than her publication, a revision her publication replaced, a purged session, another owner's unpublished head and a shared session whose owner's indexing is off") { withStore { s =>
+    val outside="0000-01-01T00:00:00Z"; val placed="2026-02-03T00:00:00Z"; val east=List(1.0,0.0,0.0)
+    /** A revision with that start: of a new session, or the next one of the session `of` (the session and its head). */
+    def ingest(owner: String,started: String,of: Option[(UUID,Int)]=None): IngestReceipt = {
+      val base=Fixtures.snapshot()
+      s.archive.ingest(owner,base.copy(source=of.fold(base.source)((id,_) => s.headSnapshot(owner,id).source),expectedRevision=of.fold(0)(_._2),metadata=base.metadata.copy(startedAt=Some(started),tags=List("t"))))
+    }
+    /** Publishes the owner's one queued job, the revision of `receipt`. */
+    def publish(owner: String,receipt: IngestReceipt): Unit = {
+      val claim=s.archive.claim(Set(s.config.profile),ClaimScope.Owner(owner),300).get
+      assertEquals((claim.sessionId,claim.revision),(receipt.sessionId,receipt.revision))
+      assert(s.archive.publish(claim,List(IndexedChunk(Fragments.split(claim.messages.decoded).head.copy(sessionId=receipt.sessionId),east))))
+    }
+    def published(owner: String,started: String,of: Option[(UUID,Int)]=None): UUID = { val receipt=ingest(owner,started,of); publish(owner,receipt); receipt.sessionId }
+    val own=published("a",placed)
+    val newerHead=published("a",placed)
+    val replaced=published("a",outside); published("a",placed,Some((replaced,1)))
+    val purged=published("a",outside); s.purge(purged)
+    val shared=published("b",outside); ingest("b",outside); s.share("b","a")
+    val timed=List(none.copy(after=Some("2026-01-01T00:00:00Z")),none.copy(before=Some("2026-12-31T00:00:00Z")),none.copy(after=Some("2026-01-01T00:00:00Z"),before=Some("2026-12-31T00:00:00Z")))
+    def reads(reader: String,filter: SearchFilter): List[() => Any] = SearchMode.all.map(mode => () => s.search.search(reader,SearchQuery("",mode,filter,10,0),Option.when(mode!=SearchMode.Lexical)(east)))++
+      List(() => s.search.facets(reader,filter),() => s.search.tags(reader,TagSearchQuery("",filter,None,10)))
+    // While b's indexing is on, her published session is of a's corpus, and a's time-filtered reads have to compare its start.
+    timed.foreach(filter => reads("a",filter).foreach(read => assertEquals(intercept[DomainError](read()).code,"projection",filter.toString)))
+    s.chooseIndexing("b",false)
+    ingest("a",outside,Some((newerHead,1))); ingest("a",outside)
+    // Each such start is stored, and none is of a's corpus: every read answers, and with what the corpus holds.
+    assertEquals(s.headSnapshot("a",newerHead).metadata.startedAt,Some(outside)); assertEquals(s.archive.session("a",shared).indexedRevision,None)
+    for(filter <- none::timed) {
+      SearchMode.all.foreach { mode =>
+        val result=s.search.search("a",SearchQuery("",mode,filter,10,0),Option.when(mode!=SearchMode.Lexical)(east))
+        assertEquals((result.hits.map(_.session.id).toSet,result.total),(Set(own,newerHead,replaced),3),s"$mode $filter")
+      }
+      assertEquals(s.search.facets("a",filter).tags,List(Facet("t",3)),filter.toString); assertEquals(s.search.tags("a",TagSearchQuery("",filter,None,10)),List(Facet("t",3)),filter.toString)
+    }
+    // b herself, whose indexing is off, and c, who has nothing, are answered too.
+    for(reader <- List("b","c"); filter <- timed) {
+      assertEquals(s.search.search(reader,SearchQuery("",SearchMode.Lexical,filter,10,0),None).total,0,s"$reader $filter")
+      assertEquals(s.search.facets(reader,filter),FacetsResult(Nil,Nil,Nil),s"$reader $filter"); assertEquals(s.search.tags(reader,TagSearchQuery("",filter,None,10)),Nil,s"$reader $filter")
+    }
   }}
 
   test("the archive's ranking: a row's score is the number of pairs of a text operand that is not negated and a leg that selected it, before recency; a relevance cursor carries the score under the rule's name") { withStore { s =>
