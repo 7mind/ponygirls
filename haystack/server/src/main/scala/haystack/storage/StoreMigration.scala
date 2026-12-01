@@ -32,7 +32,8 @@ final case class StoreMigrationRefused(refusal: StoreMigrationRefusal) extends R
   *     once and counted and digested by kind ([[StoreDigest]]): that is the ''content'' the run carries, and with the
   *     store's own name what the target is told its records come from.
   *  2. `target`. An empty target begins the import. A target in the middle of an import of the same store with the
-  *     same content goes on after the last piece it holds; any other target is refused, and nothing is written.
+  *     same content goes on after the last piece it holds; any other target is refused, and nothing is written (one
+  *     that holds a completed import or rows of another origin, before the source is read through).
   *  3. `copy`. Piece by piece, in the kinds' order (revisions, recorded writes), each piece one unit of the target
   *     that also records where to go on.
   *  4. `verify`, with the source's export closed. The target is read through its own export, and holds the content
@@ -102,17 +103,23 @@ final class StoreMigration(source: HaystackStorage & StoreExport, target: Haysta
     _ <- report(s"verify answers items=${current.size} revisions=${revisions.sum}")
   } yield ()
 
-  def run: IO[Summary] = stage("source", source.exporting(bounds) { view =>
+  def run: IO[Summary] = proceed *> stage("source", source.exporting(bounds) { view =>
     for {
-      carried <- IO.raiseWhen(view.activityProject != activityProjectId)(StoreMigrationRefused(StoreMigrationRefusal.OtherProject)) *> content(view)
-      _ <- report("source " + carried.counts)
-      from = ImportSource(view.origin, carried.text)
-      progress <- stage("target", target.importState.flatMap {
-        case ImportState.Empty => target.beginImport(activityProjectId, from, Resume(Revisions, None).text) *> report("target begun") *> after(Step.Begun).as(ImportProgress(0L, Resume(Revisions, None).text))
-        case ImportState.Unfinished(held, progress) if held == from => report(s"target resumed after piece=${progress.sequence}").as(progress)
-        case ImportState.Unfinished(_, _) => refuse(StoreMigrationRefusal.TargetOtherSource)
+      _ <- IO.raiseWhen(view.activityProject != activityProjectId)(StoreMigrationRefused(StoreMigrationRefusal.OtherProject))
+      // A target that takes no import is refused before the source is read through.
+      state <- stage("target", target.importState.flatTap {
         case ImportState.Complete(_) => refuse(StoreMigrationRefusal.TargetComplete)
         case ImportState.Occupied => refuse(StoreMigrationRefusal.TargetOccupied)
+        case _ => IO.unit
+      })
+      carried <- content(view)
+      _ <- report("source " + carried.counts)
+      from = ImportSource(view.origin, carried.text)
+      progress <- stage("target", state match {
+        case ImportState.Unfinished(held, progress) if held == from => report(s"target resumed after piece=${progress.sequence}").as(progress)
+        case ImportState.Unfinished(_, _) => refuse(StoreMigrationRefusal.TargetOtherSource)
+        // The store itself refuses the first unit if it is no longer empty.
+        case _ => target.beginImport(activityProjectId, from, Resume(Revisions, None).text) *> report("target begun") *> after(Step.Begun).as(ImportProgress(0L, Resume(Revisions, None).text))
       })
       pieces <- stage("copy", copyFrom(view, progress))
     } yield (carried, view.origin, pieces)

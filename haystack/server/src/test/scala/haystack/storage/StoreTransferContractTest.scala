@@ -358,3 +358,6 @@ class PostgresToMemoryTransferTest extends StoreTransferContract(PostgresStorage
 class MemoryToClickHouseTransferTest extends StoreTransferContract(MemoryStorageAdapter, ClickHouseStorageAdapter)
 class ClickHouseToMemoryTransferTest extends StoreTransferContract(ClickHouseStorageAdapter, MemoryStorageAdapter)
 class ClickHouseToClickHouseTransferTest extends StoreTransferContract(ClickHouseStorageAdapter, ClickHouseStorageAdapter)
+/** PostgreSQL to ClickHouse, the pair a deployment migrates: it needs both owned stores, so it runs in the
+  * configuration of its own (`BothStoresSuites`, `haystack/scripts/test-both-stores.sh`). */
+class BothStoresTransferTest extends StoreTransferContract(PostgresStorageAdapter, ClickHouseStorageAdapter)
