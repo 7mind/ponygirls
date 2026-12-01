@@ -87,7 +87,10 @@ The port leaves the lexical query language and ranking to the store (owner decis
   the rule, when a chunk is written and when a query is asked: a chunk's words are stored beside its text, joined by
   spaces, and the server's text index (`splitByNonAlpha`, `lower`) splits them at those spaces only. It is the rule
   of the in-memory index, and `ClickHouseSearchSuite` holds the two equal, query by query. It is not PostgreSQL's
-  (English stemming, stop words, `websearch` syntax, cover-density ranks).
+  (English stemming, stop words, `websearch` syntax, cover-density ranks). A text has as many words as its 2048
+  characters allow. ClickHouse documents the function that asks the text index (`hasAllTokens`) as taking at most 64
+  words, so a longer text is asked in several calls of at most 64 words each, joined by AND
+  (`RetrievalStatements.WordsPerCall`); the pinned server took 400 words in one call, so the bound was not met there.
 - **The semantic leg is exact** (P9 of the design): the cosine distance of every vector that the publications in
   scope name, computed in double precision over the single-precision components, each source by its nearest chunk,
   the nearest `candidatesPerLeg` sources. No approximate index: under a scope the server would not use one [2.6].
@@ -151,9 +154,21 @@ JSON body.
 - **A version's chunks are known by a digest of their UTF-8 bytes**, as in PostgreSQL: chunks that differ only in text
   that cannot be encoded are the same version here and a `conflict` in the in-memory index.
 - **P8, P9** of the design (ranking, the semantic leg): stated above. **P14**: the lease is on the one server's clock.
+- **`purge` deletes every live row of the source, not its bytes.** The port says it "deletes everything the index
+  holds of the source". Here no query, claim or later projection can reach anything of a purged source, but the
+  chunks' text, the vectors and the earlier versions of its rows stay on disk until the engine collects [5.8, not
+  built]. A service that uses `purge` to erase content must not take the port's sentence as kept by this store.
+  `remove` and a replaced head leave their rows the same way.
 - **Nothing is collected** [5.8]: replaced chunks, the vectors of refused or superseded work and earlier versions of
   rows stay. Every statement of the index reads every version of the namespace's rows of the kinds it uses, so its
   cost grows with the history until the engine collects.
+- **A claim reads the head's chunks in pages of 500 rows**, whatever their size. A source whose 500 chunks do not fit
+  the engine's answer bound fails its claim each time, and because the first due source by id is always tried first,
+  every job behind it waits: no size-aware paging is built. Haystack bounds a chunk (`maxChunkBytes`), which keeps a
+  page far below the bound.
+- **A worker's poll is a unit that writes.** `claim` holds the process's queue of writing units while its statement
+  reads every job and every source of the namespace (26 ms at 1 030 sources, growing with the rows and their
+  history), also when nothing is due.
 
 ## Measured
 
@@ -219,9 +234,11 @@ they fail without its environment.
   over a database of its own and each fixture a namespace; the accounts' preferences are a stand-in of the account
   adapter (`TestPreferences`); "the end of leases" is a commit that moves the running jobs' leases into the past of
   the server's clock.
-- **The bound of a case.** The ClickHouse classes declare `munitTimeout` of 5 minutes instead of munit's default of
-  30 s (`OnClickHouse`): a unit that writes is one synced block, and two cases make hundreds of units or of
-  statements (the table below). It is a guard against a hang, not a budget.
+- **The bound of a case.** Two ClickHouse classes, `ClickHouseRetrievalContractTest` and
+  `ClickHouseAuthorizedCandidateTest`, declare `munitTimeout` of 5 minutes instead of munit's default of 30 s
+  (`ManyUnits`, decision Q265): a unit that writes is one synced block, and each of the two suites holds a case that
+  makes hundreds of units or of statements (the table below). It is a guard against a hang, not a budget; the other
+  legs, whose longest case takes under 5 s, keep the default.
 - **What only this store has** (`ClickHouseRetrievalSuite`): two engines on one database (the unit that commits second
   is refused `conflict-with-writer`, nothing of it visible, its chunks in their table); vectors staged before an
   `accept` lost its slot, or before its lease ended at the server, never read; the vectors accepted for a newer head
@@ -229,7 +246,9 @@ they fail without its environment.
   engine's commit and made again; another adapter's row under the same key, and a namespace whose name begins with
   another's.
 - **The search rules** (`ClickHouseSearchSuite`): `words-v1` and the ranking of a corpus held against the in-memory
-  index query by query (hits, totals, `pending`, scores); account control over preference rows of both shapes.
+  index query by query (hits, totals, `pending`, scores); texts of 63 to 409 words, by words and in a hybrid query,
+  held against it the same way; account control over preference rows of both shapes. `RetrievalStatementsTest` reads
+  the statements' text, without a server: a text of any number of words is asked in calls of at most 64.
 - **The account adapter's rows** (`ClickHouseAccountLayoutSuite`, one case, the only one that knows that adapter): an
   account that opted out is not found and is found again once it opts in, at the snapshot of the unit that asks and
   inside one unit; its job is due and its claim fenced by the same rows.
