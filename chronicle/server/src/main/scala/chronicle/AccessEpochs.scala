@@ -14,26 +14,32 @@ package chronicle
   *    not take effect. By how much a change advances a counter is the store's (PostgreSQL: one for each row changed).
   *  - '''The security epoch''' ([[security]]) advances with each of these, whoever makes it and through whichever port:
   *    a member is added to a group, changed or removed from it (sharing and its revocation); a user changes (its
-  *    login, whether it is enabled, its credential); a browser session is deleted, or its credential or its owner
-  *    changes, or an end is set for it, or its end is moved earlier, or it is changed after its end; a source changes
-  *    its owner, is purged or is deleted; a revision is deleted; a generation is deleted, a staged one that no reader
-  *    could select among them; an owner's indexing is switched on or off.
+  *    login, whether it is enabled, its credential), by a start of the archive too; a browser session is deleted, or
+  *    its credential or its owner changes, or an end is set for it, or its end is moved earlier, or it is changed
+  *    after its end; a source changes its owner, is purged or is deleted; a revision is deleted; a generation is
+  *    deleted, a staged one that no reader could select among them; an owner's indexing is switched on or off.
   *  - '''The indexing epoch''' ([[indexing]]) advances when an owner's indexing is switched on or off, any owner's,
   *    and with nothing else. A choice that leaves the owner's indexing as it was (on again while it is on, another
   *    service's choice) advances neither counter.
-  *  - '''What advances neither.''' A read of any port. New content: an ingest (a new source, a new revision), a claim,
-  *    the work accepted under it, the parts of a publication and its switch. A caller that holds a reading therefore
-  *    keeps it across new content of the sources it read. (The start of a publication removes the staged generations
-  *    that other runs of its job left, and the store's maintenance those no run continues: removing a generation is of
-  *    the security epoch's list. A start of the archive writes its users again and may advance the security epoch
-  *    though nothing changed.)
+  *  - '''What advances neither.''' A read of the archive's content: the reads of a session ([[SessionReads]]), the
+  *    raw files of a revision, and a reading of these counters. New content: an ingest (a new source, a new
+  *    revision), a claim, the work accepted under it, the parts of a publication, its switch and the retirement after
+  *    it. A caller that holds a reading therefore keeps it across new content of the sources it read.
+  *  - '''What advances the security epoch although no reader could tell the change.''' The removal of a staged
+  *    generation, which is the deletion of a generation: by the start of a publication, for the staged generations
+  *    that other runs of its job left, and by the store's maintenance ([[StorageMaintenance.sweepStaged]]), for those
+  *    no run continues. A start of the archive ([[ArchiveLifecycle]]): it writes its users again and may advance the
+  *    epoch though the declaration changed none of them. A caller that holds a reading across one of these asks again.
   *
-  * Each call is a read of its own: it answers the counter as it stands when the call runs, and waits for no unit of
-  * work that writes. A failure of the store itself is a [[StorageFailure]]. */
+  * Each call is a unit of work of its own that only reads: it answers the counter as it stands when the call runs.
+  * Where the store can, it waits for no unit of work that writes. PostgreSQL makes it wait for the first phase of a
+  * start of another process, which holds the counters' table to its end, and fails it as the store fails when that
+  * wait outlasts the store's bound for one. A failure of the store itself is a [[StorageFailure]]. */
 trait AccessEpochs {
-  /** The security epoch, from 0. `security-state` when the store holds none (an archive that was never started). */
+  /** The security epoch, from 0. On a store that no start has prepared the reading fails as the store fails, a
+    * [[StorageFailure]]; `security-state` when a prepared store holds no counter (an inconsistency of what it holds). */
   def security(): Long
-  /** The indexing epoch, from 0. `security-state` as [[security]]. */
+  /** The indexing epoch, from 0. Its failures are those of [[security]]. */
   def indexing(): Long
   /** Refuses `unavailable` unless the indexing epoch is still `observed`: the last step of a read of indexed content
     * that began by reading it ([[SessionReads]], ''Indexing choices''). */

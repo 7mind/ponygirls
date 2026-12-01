@@ -9,12 +9,14 @@ import ponygirls.auth.{AccountFailure,ImperativeAccountSql,IndexingPreferenceSql
   * (the vector index of the configured dimensions); `startupCandidateIndexBytes` is the largest heap a start builds the
   * candidate index on.
   *
-  * How the port's guarantees are kept here. A phase is a transaction, or a sequence of them (the backfill's batches).
-  * The first phase and the last take the start lock first (`pg_advisory_xact_lock(71393721)`, as the reseed does): a
-  * second process's phase waits for the lock, and it is released at the phase's commit, so the lock never spans the
-  * start. Each batch of the backfill takes a lock of its own (`archive-projection-backfill`). A statement that waits
-  * longer than the pool's lock timeout fails its phase, which then leaves nothing. Every statement of the migrations is
-  * written to be run again. */
+  * How the port's guarantees are kept here. The first phase and the last are one transaction each; the middle one, the
+  * backfill, is a transaction that checks and can refuse the start, then one committed transaction for each batch of
+  * revisions. The first phase and the last take the start lock first (`pg_advisory_xact_lock(71393721)`, as the
+  * reseed does): a second process's such unit waits for the lock, and it is released at the unit's commit, so the lock
+  * never spans the start. Each batch of the backfill takes a lock of its own (`archive-projection-backfill`); nothing
+  * but the table locks of their statements orders a batch and another process's first phase. A statement that waits
+  * longer than the pool's lock timeout fails its transaction, which then leaves nothing. Every statement of the
+  * migrations is written to be run again. */
 final class PostgresLifecycle(db: Database,config: Config,startupCandidateIndexBytes: Long) extends ArchiveLifecycle {
   def this(db: Database,config: Config) = this(db,config,Database.startupCandidateIndexBytes)
   private def migrate(c: Connection,name: String): Unit = {
@@ -78,7 +80,8 @@ final class PostgresLifecycle(db: Database,config: Config,startupCandidateIndexB
     AnnotationPartials.supersededAtStart(c)
     val dimensions=SearchPolicy.dimensions(config)
     Sql.exec(c,s"CREATE INDEX IF NOT EXISTS ch_search_hnsw_d$dimensions ON ch_search_chunks USING hnsw ((l2_normalize(embedding)::halfvec($dimensions)) halfvec_cosine_ops) WHERE vector_dims(embedding)=$dimensions")
-    declaration.profiles.register(c)
+    // The declaration's profiles, registered by this adapter's own statements (as IndexProfileCatalog.register runs them).
+    declaration.profiles.profiles.foreach(IndexProfiles.register(c,_))
     val configured=declaration.users
     try {
       ImperativeAccountSql.initialize(c)

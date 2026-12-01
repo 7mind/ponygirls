@@ -152,6 +152,33 @@ abstract class ArchiveLifecycleContract(adapter: StoreAdapter) extends munit.Fun
     assertEquals(archive.messages("c",owned.sessionId,0,100,None).messages.map(_.text),List("question"))
     assertEquals(code(archive.ingest("e",revision(source(),0,question))),"unauthorized")
   }}
+  test("a start advances the security epoch with each user it changes: one it enables, one it disables, one whose credential or login it replaces; no start moves the indexing epoch") { store { s =>
+    val base=s.config
+    // Declared disabled, a user is written as it stands: only the user a start changes is a changed row.
+    def declared(change: UserConfig => UserConfig): Config = base.copy(users=base.users.map(user => change(user.copy(enabled=false))))
+    val other=Files.createTempFile("chronicle-test-","-password"); Files.writeString(other,Password.hash("another synthetic".toCharArray))
+    started(s,declared(identity))
+    val indexing=s.epochs.indexing()
+    def advances(what: String,declaration: Config): Unit = {
+      val security=s.epochs.security()
+      started(s,declaration)
+      assert(s.epochs.security()>security,s"a start that $what advances the security epoch")
+      assertEquals(s.epochs.indexing(),indexing,what)
+    }
+    advances("enables a user",declared(user => if(user.id=="b") user.copy(enabled=true) else user))
+    assertEquals(List("a","b","c").map(s.queue.owners(_).enabled),List(false,true,false))
+    advances("disables a user",declared(identity))
+    advances("replaces a user's credential",declared(user => if(user.id=="b") user.copy(passwordHashFile=other.toString) else user))
+    val renamed: UserConfig => UserConfig = user => if(user.id=="b") user.copy(passwordHashFile=other.toString,login="b-renamed") else user
+    advances("replaces a user's login",declared(renamed))
+    // c alone enabled, then no longer declared: the one row that start changes is the removed user's.
+    advances("enables another user",declared(user => renamed(if(user.id=="c") user.copy(enabled=true) else user)))
+    advances("no longer declares a user that was enabled",{ val all=declared(renamed); all.copy(users=all.users.filterNot(_.id=="c")) })
+    assertEquals(List("a","b","c").map(s.queue.owners(_).enabled),List(false,false,false))
+    started(s,base)
+    assertEquals(s.epochs.indexing(),indexing)
+    assertEquals(List("a","b","c").map(s.queue.owners(_).enabled),List(true,true,true))
+  }}
   test("a start that its declaration refuses in the first phase changes nothing and reports nothing; the next start does it all") { store { s =>
     val archive=s.archive; val base=s.config
     val identity=source(); val older=archive.ingest("a",revision(identity,0,question))

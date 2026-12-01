@@ -734,8 +734,9 @@ final class DummyArchive(config: Config,catalog: IndexProfileCatalog,clock: java
         val superseded=jobs.values.filter(j => j.state==JobState.Failed && j.error.contains(Jobs.supersededRevision)).map(_.claim.jobId).toSet
         partials.filterInPlace((slot,_) => !superseded(slot._1)); activeChains.filterInPlace((slot,_) => !superseded(slot._1))
         declaration.profiles.profiles.foreach(register)
-        // The users: all disabled, then the declared ones written; a row that changes advances the security epoch (a new
-        // row does not). A login is unique among the users (`ch_users.login`): the store refuses a second one.
+        // The users: all disabled, then the declared ones written; a row that a write changes advances the security
+        // epoch, at either of the two writes (a new row does not: it is no change of a user). A login is unique among
+        // the users (`ch_users.login`): the store refuses a second one.
         val declared=declaration.users
         users.keys.toList.foreach(id => if(users(id).enabled) { users(id)=users(id).copy(enabled=false); secured() })
         declared.foreach { user =>

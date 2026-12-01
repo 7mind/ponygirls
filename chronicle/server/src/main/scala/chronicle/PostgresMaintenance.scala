@@ -19,7 +19,9 @@ import java.util.UUID
   * staged generation meet on the job's row (`FOR SHARE OF j`); two retirements of one generation, lineage or range meet
   * on its retirement row (`FOR UPDATE`); the delete guard of migration 024 refuses the deletion of a row below a count
   * of a revision of its epoch, behind the floors the sweeps compute; a merge that the statement timeout cuts off fails
-  * the pass. */
+  * the pass. The last statement of an abandoned staged generation's removal deletes its row of `ch_generations`, and
+  * migration 009's trigger on that table advances the security epoch in that transaction: what the port says the
+  * security epoch tells of `sweepStaged`. No other statement of a pass fires a trigger of the epochs. */
 final class PostgresMaintenance(db: Database) extends StorageMaintenance {
   import PostgresMaintenance.rowsPerStatement
   private def transaction[A](f: java.sql.Connection => A): IO[A] = IO.blocking(db.transaction(f))

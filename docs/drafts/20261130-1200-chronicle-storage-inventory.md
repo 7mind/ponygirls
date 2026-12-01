@@ -344,7 +344,7 @@ an `ArchiveDeclaration`, `reseedClaimOrder`, two diagnostics) each have a Postgr
 `PostgresMaintenance`, `PostgresLifecycle`: the statements of `Application`'s epoch transactions, of `EpochMaintenance`
 and of `Database.initialize`, moved as they were; a statement trace of 1,224 statements in 126 transactions is
 identical before and after), an in-memory side in `DummyArchive` and one contract on both stores:
-`AccessEpochsContract` (8 cases), `StorageMaintenanceContract` (9), `ArchiveLifecycleContract` (6). The in-memory
+`AccessEpochsContract` (8 cases), `StorageMaintenanceContract` (9), `ArchiveLifecycleContract` (7). The in-memory
 archive now keeps: the two epochs, advanced by hand at every write that the triggers of migrations 009, 014, 020 and
 032 advance them at (a membership, a user, a purge's tombstone, revisions and generations, a deleted staged
 generation, an owner's indexing choice); its users, targets and registered profiles as state that a start
@@ -352,11 +352,19 @@ reconciles in one atomic phase, with the supersession of older unfinished jobs, 
 reseed; a purge that removes a source's jobs, accepted work, references, generations and staged generations and
 leaves the revisions' stored content for `deletePurged`; the sweep of staged generations no run continues; the
 retirement queue. The owner's indexing choice is honoured in the reads and at every part of a publication, with two
-more cases of `SessionReadsContract` and one of `PublicationContract` on both stores. Two facts the slice found:
-every start advances the security epoch on PostgreSQL (it writes each enabled user's row twice), so "a repeated
-start changes nothing a port can observe" holds but for that epoch, and the port says so; and the removal of a
-staged generation that no reader could select advances it as well (the trigger on deleted generations), by a
-publication's start and by the maintenance. Waiting: the session, token and imperative-account cases of the three
+more cases of `SessionReadsContract` and one of `PublicationContract` on both stores. Three facts the slice found,
+each now a sentence of a port. Every start advances the security epoch on PostgreSQL (it writes each enabled
+user's row twice), so "a repeated start changes nothing a port can observe" holds but for that epoch. The removal
+of a staged generation that no reader could select advances it as well (the trigger on deleted generations), by a
+publication's start and by the maintenance's `sweepStaged`: a maintenance pass is invisible to the reads of
+content, not to a caller that holds a reading of the security epoch across it (a context read that straddles such
+a pass is refused `authorization-changed`, an MCP run captured before it ends), which `StorageMaintenance`,
+`AccessEpochs` and `SessionArchive` now say alike and `StorageMaintenanceContract` asserts. And a start is not
+"phases, each atomic": the first and the last are one transaction each under the start lock, the backfill between
+them commits batch by batch under a lock of its own, so `ArchiveLifecycle` states the first phase as one atomic
+unit and a later phase as one unit or a sequence of them. Read from PostgreSQL's lock rules and not run: a reading
+of the epochs waits for the first phase of another process's start (migration 032's `ALTER TABLE` on the epochs'
+table). Waiting: the session, token and imperative-account cases of the three
 contracts (F5), the upload cases of `StorageMaintenanceContract` (F6), search in its invisibility case (F8).
 
 ### 3.3 Runner facts that bear on rule R4
@@ -858,8 +866,8 @@ guarantees. R3: PostgreSQL adapter, strict in-memory implementation, one contrac
 | Trait | R1 | R2 | R3 | What has to change |
 |---|---|---|---|---|
 | `AccessEpochs` (F4) | clean | stated: only grow, advance in the unit of the change, what advances each, what advances neither | yes: `PostgresEpochs`, `DummyArchive`, `AccessEpochsContract` (8) | the session cases (F5) |
-| `StorageMaintenance` (F4) | clean; each step is an effect (`IO`), so that the loop can be cancelled between two units of a step as before | stated: invisible to readers, never removes committed content, bounded, idempotent and resumable, safe beside writers | yes: `PostgresMaintenance`, `DummyArchive`, `StorageMaintenanceContract` (9) | the upload cases (F6); search in the invisibility case (F8) |
-| `ArchiveLifecycle` (F4) | clean, but `ArchiveDeclaration.profiles` is an `IndexProfileCatalog`, which still has `register(c: Connection)` (F10) | stated: phases, each atomic and exclusive across processes, idempotent; the first phase step by step; the reseed | yes: `PostgresLifecycle`, `DummyArchive`, `ArchiveLifecycleContract` (6) | the session, token and account cases with the diagnostics (F5) |
+| `StorageMaintenance` (F4) | clean; each step is an effect (`IO`), so that the loop can be cancelled between two units of a step as before | stated: invisible to the readers of the archive's content, with the one thing a pass is told by (`sweepStaged` deletes staged generations, which advances the security epoch); never removes committed content; bounded; idempotent and resumable; safe beside writers | yes: `PostgresMaintenance`, `DummyArchive`, `StorageMaintenanceContract` (9) | the upload cases (F6); search in the invisibility case (F8) |
+| `ArchiveLifecycle` (F4) | clean in its own signature. `ArchiveDeclaration.profiles` is an `IndexProfileCatalog`, a type that still has `register(c: Connection)` (F10); the adapter no longer calls it (it registers `profiles.profiles` by its own statements) | stated: the first phase one atomic unit, a later phase one unit or a sequence of them (the backfill's batches); which units exclude each other across processes; every unit idempotent; the first phase step by step; the reseed | yes: `PostgresLifecycle`, `DummyArchive`, `ArchiveLifecycleContract` (7) | the session, token and account cases with the diagnostics (F5) |
 | `SessionArchive` (`Core.scala:347`) | signature clean. Leaks around it: `Application` took `PostgresArchive` (since F2 it takes `SessionReads`, and `PostgresArchive` for `GetRaw` alone); `ClaimOrder.claim` takes `PostgresArchive` and is the PostgreSQL adapter's own since F7: the worker's lanes claim through `JobClaims`, which the trait extends (the resume hint is opaque since F3b, the failure classes are the port's since F3a) | claims, failure records and holds since F3b; the claim of both orders with its rule since F7 (`JobClaims`: whom a claim asks, what it may take, what it ends on its way, what is free and what it passes, the bound, the take, the store's clock; `ClaimRule`); publications since F9 (invisible before the switch, the switch all or nothing, monotonic, resumable, a claim that is no longer current, incremental generations, retirement; `publicationParent`'s conditions; what the resume hint carries); `ingest` and the remaining write operations not yet | adapter and `DummyArchive` exist; the double lacks what 3.2 lists | `ingest`'s guarantees on the trait; what 3.2 leaves of a publication for F8 |
 | `IndexCheckpoints` | clean | documented | yes (2 contracts, 12 definitions) | none beyond the shared in-memory archive |
 | `SessionReads` (F2) | clean | stated: one state, visibility, views, indexing choices, budget, pages, and each read's charges | yes: `MemorySessionReads`, `SessionReadsContract` (32), `SessionReadsBoundaryContract` (2) | the whole-file read `raw` (F6); `Application` still takes `Auth` and `Database` (for its two credential transactions) and, for `GetRaw`, `PostgresArchive` (F5, F6) |
@@ -1012,7 +1020,11 @@ in; the case references are the surveys' (section 0), not re-checked one by one.
 F4 is verified by these three suites on both stores and by the PostgreSQL-only suites that cover maintenance and
 start-up today, unchanged. The seed cases were chosen by their titles; their bodies were not re-read.
 
-**F4 as built (2026-12-01), where it differs from the text above.** (1) `start` takes one `ArchiveDeclaration` (the
+**F4 as built (2026-12-01), where it differs from the text above.** (0) 6.3 words the two ports more strongly
+than PostgreSQL keeps them, and the ports as built say less: a maintenance step is invisible to the reads of
+content and, for `sweepStaged`, told by the security epoch; of a start only the first phase is one atomic unit,
+and the units that exclude each other across processes are the first phase, the last and the reseed (the start
+lock), and the backfill's batches among themselves. (1) `start` takes one `ArchiveDeclaration` (the
 profile catalog, the users, the master switch of the imperative accounts, the configured tokens) and a receiver of
 its progress lines; the start reads each member inside its first phase, where `Database.initialize` read the
 configuration, so the order of a start's refusals is unchanged. (2) A repeated start changes nothing a port can
