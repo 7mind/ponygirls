@@ -3,6 +3,7 @@ package ponygirls.clickhouse
 import cats.effect.IO
 import cats.syntax.all.*
 import java.util.concurrent.{CopyOnWriteArrayList, CountDownLatch}
+import ponygirls.storage.{StorageFailure, StorageFailureClass}
 import scala.concurrent.duration.*
 import scala.jdk.CollectionConverters.*
 
@@ -106,7 +107,7 @@ final class EngineSuite extends ServerSuite {
         state <- second.read(unit => (unit.head, unit.get("item", "a").map(_.body), unit.get("item", "only-first")))
         again <- first.write { unit => unit.put(row("item", "a", "of the first, read at " + unit.head)) } *> first.read(_.get("item", "a").map(_.body))
       } yield {
-        assertEquals(lost.left.map { case failure: ClickHouseFailure => failure.code }, Left("conflict-with-writer"))
+        assertEquals(lost.left.map(StorageFailure.classOf), Left(Some(StorageFailureClass.ConflictWithWriter)))
         assertEquals(state, (2L, Some("of the second"), None))
         assertEquals(again, Some("of the first, read at 2"))
         assertEquals(db.rows("SELECT count() AS headers, uniqExact(seq) AS slots FROM control WHERE kind = 'commit'").map(r => (r.whole("headers"), r.whole("slots"))), Vector((3L, 3L)))
@@ -274,7 +275,7 @@ final class EngineSuite extends ServerSuite {
       wire.send(request)
     }
     def code(io: IO[?]): IO[String] = io.attempt.map {
-      case Left(failure: ClickHouseFailure) => failure.code
+      case Left(failure: StorageFailure) => failure.failureClass.code
       case Left(failure: ponygirls.runtime.RuntimeFailure) => failure.code
       case other => other.toString
     }
@@ -290,6 +291,35 @@ final class EngineSuite extends ServerSuite {
     } yield {
       assertEquals(answers, List("outcome-unknown", "runtime-closed", "runtime-closed", "runtime-closed"))
       assertEquals((late, ran.asScala.toList), ("runtime-closed", List("in doubt")))
+    })
+  }
+
+  // Real time: the unit's duration and the pause, given short through the engine's configuration; UnitMachineSuite holds
+  // the same against a clock the test moves, and the production bounds.
+  store.test("a store that acknowledges every block and shows every slot empty: the caller is told outcome-unknown at the unit's deadline, the slots are taken at the pace of repeats, and the engine closes") { db =>
+    val short = Engines.Units.copy(duration = 2.seconds)
+    val blocks = new java.util.concurrent.atomic.AtomicInteger
+    // No block reaches the server, and every slot is read as empty, in answers that name the statement's query id.
+    val forgetful: Wire = { val wire = db.wire(); request =>
+      if (request.query.contains("query" -> "INSERT INTO control FORMAT JSONEachRow")) { blocks.incrementAndGet(); Engines.answered(request, "") }
+      else if (new String(request.body, java.nio.charset.StandardCharsets.UTF_8).startsWith("SELECT groupArray(commit_id) AS holders FROM control")) Engines.answered(request, "{\"holders\":[]}\n")
+      else wire.send(request)
+    }
+    run(for {
+      allocated <- Engines.over(db, short, forgetful, Pace.system).allocated
+      (engine, close) = allocated
+      started <- IO.monotonic
+      unknown <- Engines.code(engine.write(_.put(row("item", "a", "in no slot"))))
+      waited <- IO.monotonic.map(_ - started)
+      sent <- IO(blocks.get)
+      // The close waits for the writer's thread and cannot be cancelled: the test waits beside it.
+      closing <- close.start
+      closed <- IO.race(closing.joinWithNever, IO.sleep(5.seconds)).map(_.isLeft)
+    } yield {
+      assert(waited >= short.duration && waited < short.duration + 3.seconds, s"answered after $waited")
+      // One pause before every block but the first.
+      assertEquals((unknown, closed, sent <= (waited / short.repeatPause).toInt + 1), (Left("outcome-unknown"), true, true), s"$sent blocks in $waited")
+      assertEquals(head(db), 0L)
     })
   }
 
