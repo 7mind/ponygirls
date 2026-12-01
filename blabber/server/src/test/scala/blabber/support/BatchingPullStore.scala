@@ -68,4 +68,7 @@ object BatchingAdapter extends StoreAdapter {
   val label = "batching"
   def store(indexing: IndexingPolicy): Resource[IO, ChatStore] = batching(indexing).widen
   def batching(indexing: IndexingPolicy): Resource[IO, BatchingPullStore[ChatStore]] = MemoryAdapter.store(indexing).map(BatchingPullStore.over)
+  /** The test store under the store that writes later: a failure it is armed with meets a step. */
+  override def around[S <: ChatStore](inside: ChatStore => S): Resource[IO, (ChatStore, S)] =
+    MemoryAdapter.store.map { plain => val made = inside(plain); (BatchingPullStore.over(made), made) }
 }
