@@ -49,6 +49,83 @@ final class BatchingPullSuite extends PullFixture {
     }
   }
 
+  check("through the service, a post between a waiting pull's empty answer and its step is returned by the same request, without the clock moving") { store =>
+    World.create(store, limits).flatMap { world => for {
+      _ <- world.attach(Alice, "pi:a1", "api")
+      _ <- world.attach(Bob, "pi:b1", "reviewer")
+      _ <- store.hold
+      pulling <- world.pull(Bob, "pi:b1", after = 0, waitMs = 20000).start
+      _ <- waits(store, 1)
+      posted <- world.post(Alice, "pi:a1", "in the gap")
+      _ <- store.release
+      pulled <- pulling.joinWithNever
+      left <- (world.time.now, world.signals.rooms, world.time.sleepers).tupled
+      _ = assertEquals((pulled.messages.map(_.body), pulled.next, left), (Vector("in the gap"), posted.seq, (Start, 0, Vector.empty)))
+    } yield () }
+  }
+
+  check("through the service, a detach or an archive between a pull's answer and its step ends the pull forbidden, and nothing of it is recorded") { store =>
+    World.create(store, limits).flatMap { world =>
+      def recorded(room: String) = world.participant(Root, "bob/reviewer", room).map(v => (v.participant.ackedSeq, v.participant.lastSeenAt, v.participant.activity))
+      /** A pull of Bob in `room`, `ends` run between its answer and its step: its refusal, what was recorded of Bob
+        * before and after, and his presence after. */
+      def gap(room: String, ends: IO[Unit]) = for {
+        _ <- world.attach(Alice, "pi:a1", "api", room = room)
+        _ <- world.attach(Bob, "pi:b1", "reviewer", room = room)
+        _ <- world.post(Alice, "pi:a1", "one", room = room)
+        before <- recorded(room)
+        _ <- world.time.advance(10.seconds)
+        _ <- store.hold
+        pulling <- world.pull(Bob, "pi:b1", after = 1, activity = Activity.Busy, room = room).attempt.start
+        _ <- waits(store, 1)
+        _ <- ends
+        _ <- store.release
+        outcome <- pulling.joinWithNever
+        after <- recorded(room)
+        presence <- world.participant(Root, "bob/reviewer", room).map(_.presence)
+      } yield (outcome.left.toOption.collect { case fault: Fault => fault.code }, after == before, presence)
+      for {
+        detached <- gap("r-detach", world.detachSession(Bob, "pi:b1", room = "r-detach"))
+        archived <- gap("r-archive", world.archive(Root, true, room = "r-archive").void)
+        _ = assertEquals((detached, archived), ((Some(FaultCode.Forbidden), true, Presence.Left), (Some(FaultCode.Forbidden), true, Presence.Left)))
+      } yield ()
+    }
+  }
+
+  check("through the service, a credential that ends between a pull's answer and its step: a pull that nothing else touched answers what it read while its caller stood, and is recorded; one that is decided again is judged again, refused, and records nothing") { store =>
+    val ended = new java.util.concurrent.atomic.AtomicBoolean(false)
+    val caller = Bob.copy(check = (admitted, _) => if (ended.get) throw Fault.unauthorized else admitted)
+    World.create(store, limits).flatMap { world =>
+      def recorded = world.participant(Root, "bob/reviewer").map(v => (v.participant.ackedSeq, v.participant.lastSeenAt))
+      for {
+        _ <- world.attach(Alice, "pi:a1", "api")
+        _ <- world.attach(Bob, "pi:b1", "reviewer")
+        _ <- world.post(Alice, "pi:a1", "one")
+        _ <- world.time.advance(10.seconds)
+        _ <- store.hold
+        first <- world.pull(caller, "pi:b1", after = 1).attempt.start
+        _ <- waits(store, 1)
+        _ = ended.set(true)
+        _ <- store.release
+        stood <- first.joinWithNever
+        kept <- recorded
+        _ = assertEquals((stood.map(pulled => (pulled.messages, pulled.next)), kept), (Right((Vector.empty, 1)), (1, Some(Start.plusSeconds(10)))))
+        // Again, and this time a message is stored in the gap too: the pull is decided again where it is written.
+        _ = ended.set(false)
+        _ <- world.time.advance(10.seconds)
+        _ <- store.hold
+        second <- world.pull(caller, "pi:b1", after = 2).attempt.start
+        _ <- waits(store, 1)
+        _ = ended.set(true)
+        _ <- world.post(Alice, "pi:a1", "two")
+        _ <- store.release
+        refused <- second.joinWithNever
+        after <- recorded
+        _ = assertEquals((refused.left.toOption.collect { case fault: Fault => fault.code }, after), (Some(FaultCode.Unauthorized), kept))
+      } yield ()
+    }
+  }
+
   check("a message stored between a pull's answer and its step: the pull is decided again where its acknowledgement is written, and answers and acknowledges the room as it is then") { store => for {
     alice <- agent(store, "alice", "pi:a1", "api")
     bob <- agent(store, "bob", "pi:b1", "reviewer")
