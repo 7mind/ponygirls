@@ -201,17 +201,24 @@ def clean_env(**extra):
 
 
 # The port choice asks the kernel for at most this many numbers. The kernel's own choice is passed over only when a process
-# listens on that number on another address than 127.0.0.1, which is rare per choice: the kernel draws from thousands.
+# listens on that number on another address than 127.0.0.1 or when this run was handed the number before; both are rare per
+# choice: the kernel draws from thousands.
 PORT_CANDIDATES = 16
+# The numbers the port choice has handed out in this process, that is in this run: each at most once. A number looks free to
+# the kernel and to the scan until its listener is up and whenever that listener is down: for the services of a trio before
+# they bind, for PostgreSQL while a case keeps the cluster stopped.
+HANDED_OUT = set()
 
 
 def free_port(candidates=None):
-    """A loopback port number for a listener of this run (PostgreSQL, the stub model server, a service, case 5's own): the kernel finds it free on
-    127.0.0.1 and, by the interlock's own scan (`listeners`), no process listens on it on any address. The kernel's choice
-    alone is not enough: it also gives out a number on which another process listens on [::1] or another address, and the
-    interlock (`holds_listener`) then refuses every request to the service that got it. `candidates`: the numbers to ask
-    the kernel for in turn, 0 = its own choice; default: its own choice PORT_CANDIDATES times (the self-check names them).
-    None of them can be handed out: NoFreePort."""
+    """A loopback port number for a listener of this run (PostgreSQL, the stub model server, a service, case 5's own): the
+    kernel finds it free on 127.0.0.1, by the interlock's own scan (`listeners`) no process listens on it on any address, and
+    this run was not handed it before (HANDED_OUT). The kernel's choice alone is not enough: it also gives out a number on
+    which another process listens on [::1] or another address, and the interlock (`holds_listener`) then refuses every
+    request to the service that got it; and it gives a number out again while nothing listens on it (to the next service of
+    a trio; PostgreSQL's while the cluster is stopped). `candidates`: the numbers to ask the kernel for in turn, 0 = its own
+    choice; default: its own choice PORT_CANDIDATES times (the self-check names them). None of them can be handed out:
+    NoFreePort."""
     rejected = []
     for requested in (0,) * PORT_CANDIDATES if candidates is None else candidates:
         with socket.socket() as probe:
@@ -221,11 +228,15 @@ def free_port(candidates=None):
                 rejected.append(f'bind {requested}: {error.strerror}')
                 continue
             port = probe.getsockname()[1]
-            if not listeners(port):
+            if port in HANDED_OUT:
+                rejected.append(f'{port} was handed out before')
+            elif listeners(port):
+                rejected.append(f'{port} has a listener')
+            else:
+                HANDED_OUT.add(port)
                 return port
-            rejected.append(f'{port} has a listener')
-    raise NoFreePort(f'harness error, not a verdict: none of {len(rejected)} candidate port numbers is free on 127.0.0.1 and without a listener on any address '
-                     f'({"; ".join(rejected)})')
+    raise NoFreePort(f'harness error, not a verdict: none of {len(rejected)} candidate port numbers is free on 127.0.0.1, without a listener on any address and '
+                     f'not handed out before in this run ({"; ".join(rejected)})')
 
 
 def closed(port):
@@ -2782,9 +2793,9 @@ def enforcement_checks(m):
 
 def self_check():
     """The interlocks refuse what this run does not own, the port choice hands out no number on which another process
-    listens (on any address), also to the stub model server, PostgreSQL tools get no inherited override, the set table is
-    rule set r7's, r7's enforcement holds (enforcement_checks), and the line patterns take the spec's formats and nothing
-    near them. No packages, no cluster, loopback stubs only; seconds."""
+    listens (on any address) and none twice, also to the stub model server, PostgreSQL tools get no inherited override, the
+    set table is rule set r7's, r7's enforcement holds (enforcement_checks), and the line patterns take the spec's formats
+    and nothing near them. No packages, no cluster, loopback stubs only; seconds."""
     failures, stops = [], (signal.SIGTERM, signal.SIGINT, signal.SIGHUP)
 
     def stopped(signum, frame):
@@ -2845,6 +2856,7 @@ def self_check():
         # The port choice (owner decision Q264). Another process listens on a number on [::1] only: the kernel still gives the
         # number out for 127.0.0.1, and the interlock refuses whoever listens there. So the choice must pass the number over.
         number = free_port()
+        HANDED_OUT.discard(number)  # taken back: below, the choice must pass the number over for its listener alone, not as one it handed out
         loopback6 = spawn([sys.executable, '-c', 'import socket,sys,time\ns=socket.socket(socket.AF_INET6);s.bind(("::1",int(sys.argv[1])));s.listen();'
                            'print(s.getsockname()[1],flush=True);time.sleep(60)', str(number)], stdout=subprocess.PIPE, text=True)
         assert loopback6.stdout.readline().strip() == str(number), 'the self-check\'s other process listens on [::1] on the number it was given'
@@ -2862,11 +2874,23 @@ def self_check():
         try:
             exhausted = False, f'handed out {free_port(candidates=(number, number))}'
         except NoFreePort as error:
-            exhausted = True, str(error)
+            exhausted = str(error).count(f'{number} has a listener') == 2, str(error)
         print(f'{"ok" if exhausted[0] else "not ok"} - port choice: with no other candidate than that number it ends in NoFreePort, not in a port '
               f'({exhausted[1]})', flush=True)
         if not exhausted[0]:
             failures.append('port choice: no candidate left')
+        # A number is handed out at most once in a run. While nothing listens on a number handed out (not yet, or its listener is
+        # down), the kernel offers it again and the scan finds no listener: two services of a trio could get the same number.
+        again = free_port(candidates=(chosen,) + (0,) * PORT_CANDIDATES)
+        try:
+            only = False, f'handed out {free_port(candidates=(chosen, chosen))}'
+        except NoFreePort as error:
+            only = str(error).count(f'{chosen} was handed out before') == 2, str(error)
+        once = again != chosen and only[0]
+        print(f'{"ok" if once else "not ok"} - port choice: a number is handed out at most once in a run (candidates: {chosen}, handed out before and '
+              f'without a listener, then the kernel\'s choices; handed out: {again}; with no other candidate than {chosen}: {only[1]})', flush=True)
+        if not once:
+            failures.append('port choice: a number handed out twice')
         # The stub model server is a service this run starts: its number comes from the port choice too. Left to the stub, the kernel's
         # choice can be a number on which another process listens on another address, and the run ends in its setup (Refused).
         handed, real_choice, module = [], free_port, sys.modules[__name__]
