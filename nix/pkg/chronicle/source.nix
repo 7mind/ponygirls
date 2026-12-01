@@ -93,6 +93,10 @@ in {
   haystackClickhouseJvmTests = backendSource "haystack-clickhouse-jvm-tests-source" (common ++ shared ++ clickhouseRuntimeTests ++ [
     "haystack/generated/scala" "haystack/models" "haystack/server/src" "haystack/migrations"
     "haystack/scripts/test-clickhouse.sh" "nix/tests/with-owned-clickhouse.py" "scripts/junit-gate.py" ]);
+  # The migration from PostgreSQL to ClickHouse: the same test sources, its runner and the ClickHouse fixture it starts.
+  haystackBothStoresJvmTests = backendSource "haystack-both-stores-jvm-tests-source" (common ++ shared ++ clickhouseRuntimeTests ++ [
+    "haystack/generated/scala" "haystack/models" "haystack/server/src" "haystack/migrations"
+    "haystack/scripts/test-both-stores.sh" "nix/tests/with-owned-clickhouse.py" "scripts/junit-gate.py" ]);
   # The provisioned lane: the same test sources, its runner, the fixture and the provider's script that the fixture runs.
   haystackClickhouseProvisionedJvmTests = backendSource "haystack-clickhouse-provisioned-jvm-tests-source" (common ++ shared ++ clickhouseRuntimeTests ++ [
     "haystack/generated/scala" "haystack/models" "haystack/server/src" "haystack/migrations"

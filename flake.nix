@@ -1335,7 +1335,8 @@
           chronicle-backend = self.packages.${system}.chronicle.backendValidation;
           chronicle-protocol = self.packages.${system}.chronicle.protocolValidation;
           inherit (import ./nix/tests/jvm-suites.nix { inherit pkgs; squishLib = inputs.squish.lib; })
-            chronicle-backend-full haystack-jvm haystack-clickhouse-jvm haystack-clickhouse-provisioned-jvm blabber-jvm shared-jvm clickhouse-runtime-jvm
+            chronicle-backend-full haystack-jvm haystack-clickhouse-jvm haystack-clickhouse-provisioned-jvm haystack-both-stores-jvm blabber-jvm shared-jvm
+            clickhouse-runtime-jvm
             service-auth-clickhouse-jvm retrieval-clickhouse-jvm;
           chronicle-browser = pkgs.callPackage ./nix/tests/chronicle-browser.nix { };
           chronicle-account-e2e = pkgs.callPackage ./nix/tests/chronicle-account-e2e.nix {
@@ -1515,7 +1516,9 @@
                 # The same storage as the restricted user of a database the managed ClickHouse provider made (nix/clickhouse).
                 haystack-clickhouse-provisioned-jvm
                 # The native executable serving its HTTP API on ClickHouse: haystack-native's suites on that store.
-                haystack-clickhouse-native;
+                haystack-clickhouse-native
+                # The migration from PostgreSQL to ClickHouse (haystack-server migrate-store) on both owned stores.
+                haystack-both-stores-jvm;
               inherit (packages) haystack-cli;
             };
             manure = {
