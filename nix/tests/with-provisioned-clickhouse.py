@@ -101,7 +101,8 @@ class Lane:
     under `root/secrets`; nothing else of them is changed."""
     def __init__(self, root, manifest, provider, state='state'):
         self.root = Path(root)
-        self.provider_script = str(provider)
+        # The server is started in the private directory: the script is named from the root.
+        self.provider_script = str(Path(provider).resolve())
         self.process = None
         self.state = self.root / state
         self.log = self.root / f'server-{state}.log'

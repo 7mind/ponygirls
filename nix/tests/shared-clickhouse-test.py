@@ -253,6 +253,8 @@ def main():
             "('query_log', 'query_thread_log', 'query_views_log', 'text_log', 'trace_log', 'part_log', 'session_log', 'processors_profile_log', 'asynchronous_insert_log', 'crash_log')") == '0')
         check('no-cluster-and-no-keeper', lane.as_admin('SELECT count() FROM system.clusters') == '0' and lane.ask(admin_user, admin_secret,
             "CREATE TABLE default.replicated(a Int32) ENGINE = ReplicatedMergeTree('/x', 'r') ORDER BY a").status != 200)
+        backups = [lane.ask(admin_user, admin_secret, f"BACKUP DATABASE default TO {place}") for place in ("File('backup')", "Disk('default', 'backup')")]
+        check('administrator-has-no-place-for-a-backup', all(answer.refused(318) for answer in backups), backups)
         check('server-clock-is-utc', lane.as_admin('SELECT serverTimezone()') == 'UTC')
 
         # Provisioning: a database and a restricted user per key, by the provider's script.
