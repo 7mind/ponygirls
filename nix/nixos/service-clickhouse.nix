@@ -23,6 +23,12 @@ in {
           description = "Managed single-node ClickHouse";
           wantedBy = [ "multi-user.target" ];
           after = [ "network.target" ];
+          # A server that dies right after it became ready is started again at once (below), round after round,
+          # and each such start costs two start requests. More requests than the burst in the interval end that: the
+          # unit fails (`start-limit-hit`) and waits for an operator. The retry of a start attempt that fails makes
+          # one request in RestartSec (5 s), at most 13 in 60 s, and is never to be ended, since its cause may pass:
+          # the limit lies above it, with room for an operator's own restarts (nix/clickhouse/README.md, "Lifecycle").
+          inherit (policy.startLimit) startLimitIntervalSec startLimitBurst;
           serviceConfig = {
             # The server tells systemd when it listens: a database unit starts against a server that answers.
             Type = "notify";

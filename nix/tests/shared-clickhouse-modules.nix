@@ -98,6 +98,12 @@ assert lib.all (name: units.${name}.Service.Type == "oneshot" && units.${name}.S
 assert units.ponygirls-clickhouse.Service.Type == "notify" && units.ponygirls-clickhouse.Service.Restart == "on-failure";
 # A failed start attempt that is tried again keeps the keys' start jobs waiting; a refusal of the script ends them.
 assert units.ponygirls-clickhouse.Service.RestartMode == "direct" && units.ponygirls-clickhouse.Service.RestartPreventExitStatus == 1;
+# The start limit is set, not inherited: the 21st start request within 60 s is refused, which ends a server that keeps
+# dying right after it became ready. It lies above the retry of a failing start attempt, one request in RestartSec,
+# which is never to be ended: at most 60 / 5 + 1 = 13 requests in the interval.
+assert units.ponygirls-clickhouse.Unit.StartLimitIntervalSec == 60 && units.ponygirls-clickhouse.Unit.StartLimitBurst == 20;
+assert units.ponygirls-clickhouse.Service.RestartSec == 5
+  && units.ponygirls-clickhouse.Unit.StartLimitBurst > units.ponygirls-clickhouse.Unit.StartLimitIntervalSec / units.ponygirls-clickhouse.Service.RestartSec + 1;
 # The server's end restarts the keys' units that are up: named by a pattern, so that the server's unit names no key.
 assert units.ponygirls-clickhouse.Service.ExecStopPost == "-${pkgs.systemd}/bin/systemctl --user --no-block try-restart ponygirls-clickhouse-database-*.service";
 assert units.ponygirls-clickhouse.Service.ExecStart == policy.start && units.ponygirls-clickhouse-database-haystack.Service.ExecStart == policy.provision "haystack";
@@ -162,6 +168,9 @@ assert builtins.elem "d /var/lib/ponygirls-clickhouse 0700 ponygirls-clickhouse 
 assert server.Type == "notify" && server.User == "ponygirls-clickhouse" && server.ProtectSystem == "strict" && server.ReadWritePaths == [ "/var/lib/ponygirls-clickhouse" ];
 assert server.NoNewPrivileges && server.ProtectHome && server.PrivateTmp && server.UMask == "0077";
 assert server.Restart == "on-failure" && server.RestartMode == "direct" && server.RestartPreventExitStatus == 1;
+# The same start limit as under Home Manager, in the unit as systemd reads it.
+assert system.systemd.services.ponygirls-clickhouse.startLimitIntervalSec == 60 && system.systemd.services.ponygirls-clickhouse.startLimitBurst == 20 && server.RestartSec == 5;
+assert lib.hasInfix "\nStartLimitBurst=20\n" system.systemd.units."ponygirls-clickhouse.service".text && lib.hasInfix "\nStartLimitIntervalSec=60\n" system.systemd.units."ponygirls-clickhouse.service".text;
 assert server.ExecStopPost == "-+${system.systemd.package}/bin/systemctl --no-block try-restart ponygirls-clickhouse-database-*.service";
 assert system.systemd.services.ponygirls-clickhouse.wantedBy == [ "multi-user.target" ];
 assert system.systemd.services.ponygirls-clickhouse-database-haystack.requires == [ "ponygirls-clickhouse.service" ];
