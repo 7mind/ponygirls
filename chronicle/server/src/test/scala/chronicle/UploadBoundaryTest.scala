@@ -23,7 +23,7 @@ final class UploadBoundaryTest extends munit.FunSuite {
   /** Runs one pass of the maintenance loop with `interval`: answers its first wait and returns once it waits again. */
   private def maintenancePass(db: Database,interval: FiniteDuration): FiniteDuration = (for {
     sleeps <- Queue.unbounded[IO,(FiniteDuration,Deferred[IO,Unit])]
-    waited <- EpochMaintenance.resource(db,logstage.IzLogger(),interval,duration => Deferred[IO,Unit].flatMap(gate => sleeps.offer(duration -> gate) *> gate.get)).use { _ =>
+    waited <- EpochMaintenance.resource(new PostgresMaintenance(db),logstage.IzLogger(),interval,duration => Deferred[IO,Unit].flatMap(gate => sleeps.offer(duration -> gate) *> gate.get)).use { _ =>
       sleeps.take.timeout(10.seconds).flatMap { case (duration,gate) => gate.complete(()) *> sleeps.take.timeout(60.seconds).as(duration) }
     }
   } yield waited).unsafeRunSync()
@@ -235,7 +235,7 @@ final class UploadBoundaryTest extends munit.FunSuite {
     send(uploads,"a",committed,part(0,head)); uploads.commit("a",committed)
     val aborted=uploads.open("a",declaration(source(),0,head,None)).uploadId
     uploads.abort("a",aborted)
-    val fanOut=EpochMaintenance.rowsPerStatement+1
+    val fanOut=PostgresMaintenance.rowsPerStatement+1
     db.transaction { c =>
       Sql.exec(c,"INSERT INTO ch_upload_parts(upload,ordinal,sha256,messages_end,raw_end,records_end) SELECT ?,g,'synthetic',0,0,0 FROM generate_series(1,?) g",aborted,fanOut)
       Sql.exec(c,"INSERT INTO ch_upload_parents(upload,parent_key) SELECT ?,sha256(g::text::bytea) FROM generate_series(1,?) g",aborted,fanOut)
@@ -251,7 +251,7 @@ final class UploadBoundaryTest extends munit.FunSuite {
         assertEquals(Sql.rows(c,"SELECT upload,count(*) FROM ch_upload_parts GROUP BY upload")(r => (r.getObject(1,classOf[UUID]),r.getInt(2))),List((committed,1)))
         assertEquals(Sql.one(c,"SELECT count(*) FROM ch_upload_parents")(_.getInt(1)),Some(0))
         val deleted=Sql.rows(c,"SELECT relation,max(count),sum(count) FROM ch_test_deleted GROUP BY relation ORDER BY relation")(r => (r.getString(1),r.getLong(2),r.getLong(3)))
-        assertEquals(deleted,List(("ch_upload_parents",EpochMaintenance.rowsPerStatement.toLong,fanOut.toLong),("ch_upload_parts",EpochMaintenance.rowsPerStatement.toLong,fanOut.toLong)))
+        assertEquals(deleted,List(("ch_upload_parents",PostgresMaintenance.rowsPerStatement.toLong,fanOut.toLong),("ch_upload_parts",PostgresMaintenance.rowsPerStatement.toLong,fanOut.toLong)))
       }
     } finally db.transaction { c => Sql.exec(c,"DROP TABLE ch_test_deleted"); Sql.exec(c,"DROP FUNCTION ch_test_count_deleted() CASCADE") }
   }}

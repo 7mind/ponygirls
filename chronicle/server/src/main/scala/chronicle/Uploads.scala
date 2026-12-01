@@ -343,8 +343,8 @@ object Uploads {
   private def releaseTail(c: Connection,epoch: UUID): Unit =
     Sql.one(c,"SELECT e.tail_upload,u.phase FROM ch_epochs e LEFT JOIN ch_uploads u ON u.id=e.tail_upload WHERE e.id=? AND e.tail_upload IS NOT NULL",epoch)(r => (r.getObject(1,classOf[UUID]),Option(r.getString(2)))).foreach { case (owner,phase) =>
       Check(!phase.contains("Open"),"upload-busy","another upload of this source is in progress")
-      val floors=EpochMaintenance.Floors.staged(c,epoch)
-      while(EpochMaintenance.deleteRows(c,epoch,floors)) ()
+      val floors=PostgresMaintenance.Floors.staged(c,epoch)
+      while(PostgresMaintenance.deleteRows(c,epoch,floors)) ()
       Sql.exec(c,"UPDATE ch_epochs SET tail_upload=NULL WHERE id=?",epoch)
       Sql.exec(c,"UPDATE ch_uploads SET cleaned=true WHERE id=?",owner)
     }
@@ -358,13 +358,13 @@ object Uploads {
         .foreach(releaseTail(c,_))
   }
   /** One step of the sweep for attempt `id`, under its source's ingest lock: a passed lease ends Expired; the staging of
-    * an attempt that ended is deleted, `EpochMaintenance.rowsPerStatement` rows per step, while the attempt still owns it,
+    * an attempt that ended is deleted, `PostgresMaintenance.rowsPerStatement` rows per step, while the attempt still owns it,
     * then the tail is released (an epoch that no revision references goes with it) and the attempt is marked cleaned
     * (also when another attempt took its tail over). True while staging remains. */
   private[chronicle] def sweep(c: Connection,id: UUID): Boolean =
     Sql.one(c,s"$selectAttempt WHERE u.id=? FOR UPDATE OF u",id)(attempt).map(expired(c,_)).filter(a => a.phase!=UploadPhase.Open && !a.cleaned).exists { a =>
       val owned=Sql.one(c,"SELECT 1 FROM ch_epochs WHERE id=? AND tail_upload=?",a.epoch,id)(_ => true).nonEmpty
-      val more=owned && EpochMaintenance.deleteRows(c,a.epoch,EpochMaintenance.Floors.staged(c,a.epoch))
+      val more=owned && PostgresMaintenance.deleteRows(c,a.epoch,PostgresMaintenance.Floors.staged(c,a.epoch))
       if(!more) {
         if(owned) {
           val referenced=Sql.one(c,"SELECT 1 FROM ch_revisions WHERE epoch=? LIMIT 1",a.epoch)(_ => true).nonEmpty

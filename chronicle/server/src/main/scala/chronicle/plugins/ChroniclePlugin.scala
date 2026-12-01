@@ -10,6 +10,8 @@ object ChroniclePlugin extends PluginDef {
   make[logstage.IzLogger].fromValue(logstage.IzLogger())
   make[IndexProfileCatalog].from { (config: Config) => IndexProfileCatalog.current(config) }
   make[Database].fromResource[DatabaseResource]
+  make[ArchiveLifecycle].from { (db: Database,config: Config) => new PostgresLifecycle(db,config) }
+  make[ArchiveDeclaration].from { (config: Config,catalog: IndexProfileCatalog) => ArchiveDeclaration.of(config,catalog) }
   make[JobBudget].from { (clock: java.time.Clock) => new JobBudget(JobLimits.production,clock) }
   make[Auth]
   make[RevisionLayoutPolicy].fromValue(RevisionLayoutPolicy.production)
@@ -44,6 +46,7 @@ object ChroniclePlugin extends PluginDef {
   make[java.time.Clock].fromValue(java.time.Clock.systemUTC())
   make[CollectorProgressStore].from[PostgresCollectorProgressStore]
   make[CollectorProgress]
+  make[AccessEpochs].from[PostgresEpochs]
   make[Application]
   make[Mcp]
   make[RunAuthorization].from[PostgresRunAuthorization]
@@ -63,6 +66,7 @@ object ChroniclePlugin extends PluginDef {
   make[Uploads]
   make[RawStream.Policy].fromValue(RawStream.Policy.production)
   make[RawStream]
+  make[StorageMaintenance].from { (db: Database) => new PostgresMaintenance(db.maintenance) }
   make[EpochMaintenance].fromResource[EpochMaintenanceResource]
   make[BrowserRpc]
   make[Http]
