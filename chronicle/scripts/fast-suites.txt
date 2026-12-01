@@ -1,3 +1,4 @@
+chronicle.ActivityClaimOrderDummyTest
 chronicle.ActivityDummyTest
 chronicle.ActivityExpressionTest
 chronicle.AgentKindTest
