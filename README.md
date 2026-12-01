@@ -165,11 +165,12 @@ What each level proves, and the on-demand checks, are in the "Validation" sectio
 
 The native Haystack, Manure and Blabber executables are built by default for x86-64 level 3 with the SHA extensions
 (`nativeCpuTarget` below). The checks that run such a default executable in the build sandbox (`haystack-native`,
-`haystack-clickhouse-native`, `haystack-browser`, `manure-native`, `manure-client`, `manure-config`, `blabber-native`,
-`blabber-contract-native`, `blabber-hm-server`) need a builder CPU with those features. The virtual-machine checks that
-run one (`onDemand.manure-vm`, `onDemand.manure-portable-root`) run under software emulation with the test driver's CPU
-model (`-cpu max`), which has them; with hardware acceleration (KVM) the guest gets the host's CPU, so the host needs
-them too. `manure-posix-acceptance` runs a probe still built for the oldest baseline.
+`haystack-clickhouse-native`, `haystack-browser`, `haystack-module-config`, `manure-native`, `manure-client`,
+`manure-config`, `blabber-native`, `blabber-contract-native`, `blabber-hm-server`) need a builder CPU with those
+features. The virtual-machine checks that run one (`haystack-clickhouse-vm`, `onDemand.manure-vm`,
+`onDemand.manure-portable-root`) run under software emulation with the test driver's CPU model (`-cpu max`), which has
+them; with hardware acceleration (KVM) the guest gets the host's CPU, so the host needs them too.
+`manure-posix-acceptance` runs a probe still built for the oldest baseline.
 
 Restart acceptance (on demand, not part of verify): [`scripts/restart-acceptance.sh`](scripts/restart-acceptance.sh)
 runs the three service packages of the tree against a PostgreSQL cluster of its own and stops, restarts, fences and
@@ -613,6 +614,126 @@ adopted: the provider uses a new marked PostgreSQL 18 state directory.
   only. Static reads are unauthenticated; writes require a provisioned token.
   Neither the proxy nor disabled browser hooks provide Crawl4AI egress isolation.
 
+  **Haystack on ClickHouse.** `haystack.storage` selects the store Haystack
+  keeps its state in: `"postgresql"` (the default: the `database` options) or
+  `"clickhouse"` (the `clickhouse` options: `url`, `database`, `user`,
+  `passwordFile`, and optionally `startWaitMs` and `readinessUnit`). The module
+  brings the options of the managed ClickHouse provider
+  (`ponygirls.serviceClickhouse`, [`nix/clickhouse/README.md`](nix/clickhouse/README.md)) as it
+  brings the PostgreSQL provider's, and a key's `connections.<key>` is a value
+  of the `clickhouse` option. Manure, Blabber and Chronicle have no such option
+  yet and stay on PostgreSQL:
+
+  ```nix
+  { config, inputs, ... }:
+  let
+    manure = config.ponygirls.servicePostgres.connections.manure;
+  in {
+    imports = [ inputs.ponygirls.homeManagerModules.agenticServicesServer ];
+    # Haystack's store: the key `haystack` of the managed ClickHouse.
+    ponygirls.serviceClickhouse = {
+      enable = true;
+      stateDirectory = "/home/alice/.local/state/ponygirls-clickhouse";
+      databases.haystack = { passwordFile = "/home/alice/.secrets/haystack-clickhouse"; createPassword = true; };
+    };
+    # Manure stays on PostgreSQL.
+    ponygirls.servicePostgres = {
+      enable = true;
+      stateDirectory = "/home/alice/.local/state/ponygirls-postgres-18";
+      databases.manure = { passwordFile = "/run/user/1000/secrets/manure-db"; schemas = [ "public" "manure" ]; };
+    };
+    smind.hm.services.agentic = {
+      enable = true;
+      stateDirectory = "/home/alice/.local/state/agentic-services";
+      host = { hostname = "services.example.net"; address = "127.0.0.1"; };
+      tls = { certificateFile = "/run/user/1000/services/cert.pem"; keyFile = "/run/user/1000/services/key.pem"; };
+      crawl4ai.tokenFile = "/run/user/1000/secrets/crawl4ai";
+      haystack = {
+        agentTokenFile = "/run/user/1000/secrets/haystack";
+        storage = "clickhouse";
+        clickhouse = config.ponygirls.serviceClickhouse.connections.haystack;
+      };
+      manure = {
+        agentTokenFile = "/run/user/1000/secrets/manure";
+        database = {
+          inherit (manure) jdbcUrl readinessUnit;
+          user = manure.databaseUser;
+          passwordFile = manure.databasePasswordFile;
+          limits.maxConnections = manure.maxConnections;
+        };
+      };
+    };
+  }
+  ```
+
+  What the selection changes:
+
+  - The configuration file gains `storage` and the section `clickhouse`
+    (`haystack/server/README.md`, "Storage on ClickHouse"); with the default
+    it is the file it was, byte for byte.
+  - The migrate unit (`check-config`, then `migrate`) is ordered after and
+    requires `clickhouse.readinessUnit` instead of PostgreSQL's, and the server
+    requires the migrate unit as before. A restart of the ClickHouse server's
+    unit, and a death of its process, therefore restart the key's unit, the
+    migrate unit and the server (`nix/clickhouse/README.md`, "Lifecycle"), as
+    a restart of PostgreSQL's does; a ClickHouse server that only stops
+    answering for a while leaves the same Haystack process running, which
+    answers `503` for what needs the store and serves again afterwards.
+  - `database` is optional. Given too, it is rendered beside the ClickHouse
+    section, so that one file names both stores (the migration between them
+    will read both), and the service does not use it; not given, nothing of
+    PostgreSQL is rendered. The same holds for `clickhouse` while PostgreSQL is
+    selected. A store that is configured and not selected is not waited for,
+    and its password file is not read: to prepare a cut-over, a host that
+    serves on PostgreSQL can be given the ClickHouse provider (with a password
+    the provider creates) and the `clickhouse` section in one activation. That
+    activation restarts Haystack's set-up and server units once, because their
+    configuration file changes, and the service serves again without a start
+    by hand; nothing of the unselected store is waited for or read.
+  - Selecting a store moves no data: a start on a new store starts empty (the
+    migration tool is not built yet).
+  - **A start takes time that grows with the store.** On ClickHouse the
+    server visits every item before it listens: about 24 ms an item, 71.9 s
+    at 3 000 items against 11.4 s on PostgreSQL (`haystack/server/README.md`,
+    "The native executable"). `migrate` does not grow with the store (about
+    0.13 s), so the migrate unit, a oneshot with a start bound of 180 s here
+    and none on NixOS, is not concerned. The server's unit sets no `Type=`
+    in either module family and has no readiness protocol: by systemd's
+    default (`exec` on the pinned NixOS's systemd 262, `simple` on older
+    ones) it counts as started once its process runs, and no start timeout
+    applies after that, so a start of minutes is neither killed nor marked
+    failed. For the same reason the unit
+    is `active` before the server listens: until then the proxy answers `503`
+    `unavailable` on `/api/` and `/mcp`, a client of the backend port is
+    refused the connection, and a unit ordered after it does not wait. Every
+    start costs this again, and so does every restart or death of the
+    ClickHouse server's unit, which restarts the server.
+  - **No heap bound.** The native server takes a heap of up to 80 % of the
+    memory it sees, the machine's or its control group's (same section:
+    439 MB resident after eight searches at once over 3 000 items; 179 MB
+    with `-Xmx256m` as the executable's first argument, which works). The
+    modules have no option for it yet.
+  - **No backup.** The backup unit, its timer and its directory exist only
+    while PostgreSQL is selected. No backup tool exists for ClickHouse, and a
+    module warning says so at every evaluation. What an operator can rely on
+    is a cold copy: stop `ponygirls-clickhouse.service` (the units that require
+    it stop with it), copy the provider's whole state root with ownership and
+    modes, then start Haystack's unit, `<prefix>-haystack.service` (NixOS:
+    `haystack.service`), which starts the key's unit and the server through
+    `Requires`. Starting `ponygirls-clickhouse.service` alone is not enough:
+    it brings back neither the key's unit nor Haystack. The password files
+    are kept separately. A copy taken while the server runs is not a backup.
+  - Refused at evaluation: `storage = "clickhouse"` without the `clickhouse`
+    options, PostgreSQL without `database`, a `clickhouse.url` the server
+    would refuse (anything but `http` or `https`, user information, a path, a
+    query or a fragment, a port outside 1 to 65535, a host
+    that is no host name or address), a database name the server cannot write
+    into a statement, a user that is not visible ASCII (the server also admits
+    U+00A0 to U+00FF), a start wait outside 1 000 to 3 600 000 ms, a member the
+    server's section does not have, and a password file that is no absolute
+    runtime path. The password is one line of visible ASCII: it travels in an
+    HTTP header.
+
   Blabber (`smind.hm.services.agentic.blabber`) is off by default and needs its
   own database (`ponygirls.servicePostgres.databases.blabber`); its options,
   accounts and proxy listener (port 8448) are described in
@@ -710,8 +831,46 @@ Haystack and Manure.
   a managed single-node ClickHouse on loopback, with one database and one
   restricted user per key (`ponygirls.serviceClickhouse`): the store of the
   ClickHouse storage adapters. It refuses a state root it did not mark and never
-  rotates a password; see `nix/clickhouse/README.md`. No service module consumes
-  it yet.
+  rotates a password; see `nix/clickhouse/README.md`. Haystack's modules import
+  it and consume a key's connection (below, and "Haystack on ClickHouse" above);
+  a configuration may import it beside them.
+- **`nixosModules.haystack`** — the native Haystack server
+  (`smind.services.haystack`): declared users with token digests loaded as
+  credentials, a set-up unit (`check-config`, then `migrate`) before the server,
+  an optional nginx virtual host and, on PostgreSQL, `pg_dump` backups. The
+  store is selected by `storage`, as under Home Manager: `"postgresql"` with the
+  `database` options, or `"clickhouse"` with the `clickhouse` options. On the
+  managed ClickHouse:
+
+  ```nix
+  { config, inputs, ... }:
+  {
+    imports = [ inputs.ponygirls.nixosModules.haystack ];
+    ponygirls.serviceClickhouse = {
+      enable = true;
+      databases.haystack.passwordFile = "/run/secrets/haystack-clickhouse";
+    };
+    smind.services.haystack = {
+      enable = true;
+      publicUrl = "https://memory.example.net";
+      storage = "clickhouse";
+      clickhouse = config.ponygirls.serviceClickhouse.connections.haystack;
+      users.alice = { type = "human"; tokens.laptop.tokenHashFile = "/run/secrets/haystack-alice-sha256"; };
+    };
+  }
+  ```
+
+  The password reaches the provider's unit and Haystack's two units through
+  `LoadCredential` (in Haystack's as `clickhouse-password`, which the
+  configuration names as `$CREDENTIALS_DIRECTORY/clickhouse-password`), and
+  `haystack-setup.service` is ordered after and requires the key's readiness
+  unit, `ponygirls-clickhouse-database-haystack.service`. What else the
+  selection changes, the absence of a backup and what is refused are as in
+  "Haystack on ClickHouse" above. The units that set up and serve load the
+  selected store's password only: a section given for the other store names
+  its place (`$CREDENTIALS_DIRECTORY/database-password` or
+  `…/clickhouse-password`) without the file being loaded or read, so it need
+  not exist yet when they start.
 - **`nixosModules.chronicle`** — the native archive/search server, consuming an
   explicit database connection, runtime credentials and optional reverse proxy.
   `homeManagerModules.chronicle` configures MCP access and the opt-in Linux

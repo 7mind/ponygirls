@@ -549,35 +549,35 @@
               };
               # Negative cases run our module under evalModules with stubbed
               # NixOS options: full nixosSystem carries unrelated assertions
-              # that fail in minimal configs, and projecting one attr skips
-              # assertion checks entirely. Our messages are pure strings, so
-              # forcing the filtered list is safe here.
-              forceChecked = extra: builtins.tryEval (
-                let
-                  sys = nixpkgs.lib.evalModules {
-                    specialArgs = { pkgs = import nixpkgs { inherit system; }; };
-                    modules = [
-                      self.nixosModules.haystack
-                      ({ lib, ... }: {
-                        options.services.postgresql = lib.mkOption { type = lib.types.attrsOf lib.types.anything; default = { }; };
-                        options.systemd.tmpfiles.rules = lib.mkOption { type = lib.types.listOf lib.types.str; default = [ ]; };
-                        options.systemd.services = lib.mkOption { type = lib.types.attrsOf lib.types.anything; default = { }; };
-                        options.services.nginx = lib.mkOption { type = lib.types.attrsOf lib.types.anything; default = { }; };
-                        options.networking.firewall = lib.mkOption { type = lib.types.attrsOf lib.types.anything; default = { }; };
-                      })
-                      ({ lib, ... }: lib.recursiveUpdate
-                        { smind.services.haystack.enable = true;
-                      smind.services.haystack.database = { jdbcUrl = "jdbc:postgresql://127.0.0.1:15434/haystack"; passwordFile = "/run/secrets/haystack-database"; readinessUnit = "ponygirls-database-haystack.service"; }; }
-                        extra)
-                    ];
-                  };
-                  ours = builtins.filter
-                    (a: nixpkgs.lib.hasPrefix "smind.services.haystack" a.message)
-                    sys.config.assertions;
-                in
-                builtins.deepSeq (map (a: a.assertion) ours) true
-              );
-              humanMapping = forceChecked {
+              # that fail in minimal configs. A case is refused by the
+              # message of a failed assertion of ours; `accepted` holds the
+              # same harness to a configuration that fails none.
+              checked = extra: (nixpkgs.lib.evalModules {
+                specialArgs = { pkgs = import nixpkgs { inherit system; }; };
+                modules = [
+                  self.nixosModules.haystack
+                  ({ lib, ... }: {
+                    options.assertions = lib.mkOption { type = lib.types.listOf lib.types.attrs; default = [ ]; };
+                    options.warnings = lib.mkOption { type = lib.types.listOf lib.types.str; default = [ ]; };
+                    options.services = lib.mkOption { type = lib.types.attrsOf lib.types.anything; default = { }; };
+                    options.systemd = lib.mkOption { type = lib.types.attrsOf lib.types.anything; default = { }; };
+                    options.networking = lib.mkOption { type = lib.types.attrsOf lib.types.anything; default = { }; };
+                    options.users = lib.mkOption { type = lib.types.attrsOf lib.types.anything; default = { }; };
+                  })
+                  ({ lib, ... }: lib.recursiveUpdate
+                    { smind.services.haystack.enable = true;
+                  smind.services.haystack.database = { jdbcUrl = "jdbc:postgresql://127.0.0.1:15434/haystack"; passwordFile = "/run/secrets/haystack-database"; readinessUnit = "ponygirls-database-haystack.service"; }; }
+                    extra)
+                ];
+              }).config;
+              failed = extra: map (a: a.message) (builtins.filter (a: !a.assertion) (checked extra).assertions);
+              refused = needle: extra: failed extra != [ ] && nixpkgs.lib.all (nixpkgs.lib.hasInfix needle) (failed extra);
+              accepted = failed {
+                smind.services.haystack.users = fullUsers;
+                smind.services.haystack.clients = fullClients;
+                smind.services.haystack.publicUrl = "https://memory.example.net";
+              } == [ ];
+              humanMapping = refused "every clients.<account> mapping must reference an existing agent userId" {
                 smind.services.haystack.users = fullUsers;
                 smind.services.haystack.clients.alice = {
                   userId = "operator";
@@ -585,7 +585,7 @@
                   tokenFile = "/run/secrets/x";
                 };
               };
-              unknownToken = forceChecked {
+              unknownToken = refused "every clients.<account> mapping must reference an existing agent userId" {
                 smind.services.haystack.users = fullUsers;
                 smind.services.haystack.clients.alice = {
                   userId = "w-agent";
@@ -593,13 +593,15 @@
                   tokenFile = "/run/secrets/x";
                 };
               };
-              firewallWithoutProxy = forceChecked {
+              firewallWithoutProxy = refused "proxy.openFirewall without proxy.enable" {
                 smind.services.haystack.users = fullUsers;
                 smind.services.haystack.clients = fullClients;
                 smind.services.haystack.publicUrl = "https://memory.example.net";
                 smind.services.haystack.proxy.enable = false;
                 smind.services.haystack.proxy.openFirewall = true;
               };
+              # The same module on ClickHouse (`storage`, `clickhouse`): its units, what it refuses, its configurations.
+              onClickhouse = import ./nix/tests/haystack-nixos-clickhouse-eval.nix { inherit pkgs nixpkgs; haystackModule = self.nixosModules.haystack; };
             in
             assert full.systemd.services.haystack.description != "";
             assert builtins.elem "multi-user.target" full.systemd.services.haystack.wantedBy;
@@ -626,12 +628,25 @@
             assert full.services.nginx.virtualHosts."memory.example.net".locations."/api/".proxyWebsockets;
             assert full.services.nginx.virtualHosts."memory.example.net".locations."/mcp".proxyWebsockets;
             assert full.networking.firewall.allowedTCPPorts == [ ];
+            # PostgreSQL is the store unless `storage` says otherwise: the dump and its timer exist, no warning is given.
+            assert full.smind.services.haystack.storage == "postgresql" && full.smind.services.haystack.clickhouse == null;
+            assert full.systemd.services ? haystack-backup && full.systemd.timers ? haystack-backup;
+            assert !(nixpkgs.lib.any (nixpkgs.lib.hasPrefix "smind.services.haystack") full.warnings);
             # Human credentials and unknown tokens are rejected as mappings.
-            assert !humanMapping.success;
-            assert !unknownToken.success;
+            assert accepted;
+            assert humanMapping;
+            assert unknownToken;
             # Firewall ports without a managed proxy are rejected.
-            assert !firewallWithoutProxy.success;
-            pkgs.runCommandLocal "haystack-nixos-eval-test" { } "touch $out";
+            assert firewallWithoutProxy;
+            assert builtins.deepSeq onClickhouse.checked true;
+            pkgs.runCommandLocal "haystack-nixos-eval-test" {
+              nativeBuildInputs = [ pkgs.python3 ];
+              renderings = builtins.toJSON onClickhouse.renderings;
+              expected = builtins.toJSON onClickhouse.expected;
+            } ''
+              python3 ${./nix/tests/haystack-store-renderings-test.py} "$renderings" "$expected"
+              touch $out
+            '';
           haystack-hm-eval =
             let
               evalHaystackHm = sys: tokenFile: osConfig: (nixpkgs.lib.evalModules {
@@ -1361,6 +1376,14 @@
           # The managed ClickHouse provider's own units under real systemd: the NixOS module's, and Home Manager's user units.
           clickhouse-unit-graph-vm = import ./nix/tests/clickhouse-unit-graph-vm.nix { inherit pkgs; clickhouseModule = self.nixosModules.service-clickhouse; };
           hm-clickhouse-unit-graph-vm = import ./nix/tests/hm-clickhouse-unit-graph-vm.nix { inherit pkgs; clickhouseHmModule = self.homeManagerModules.service-clickhouse; };
+          # What follows an end of the provider's server process by its unit's policy (a start at once, the pause, the start limit).
+          clickhouse-unit-restart-policy-vm = import ./nix/tests/clickhouse-unit-restart-policy-vm.nix { inherit pkgs; clickhouseModule = self.nixosModules.service-clickhouse; };
+          # Haystack's NixOS module on that provider, with the native server: the units at boot, the API, the server's restarts.
+          haystack-clickhouse-vm = import ./nix/tests/haystack-clickhouse-vm.nix {
+            inherit pkgs;
+            haystackModule = self.nixosModules.haystack;
+            haystackPackage = self.packages.${system}.haystack;
+          };
           haystack-browser = import ./nix/tests/haystack-browser.nix {
             inherit pkgs;
             haystackPackage = self.packages.${system}.haystack;
@@ -1374,6 +1397,12 @@
             inherit pkgs;
             haystackPackage = self.packages.${system}.haystack;
             storage = "clickhouse";
+          };
+          # What both module families render for PostgreSQL and for ClickHouse, given to the native check-config.
+          haystack-module-config = import ./nix/tests/haystack-module-config.nix {
+            inherit pkgs nixpkgs;
+            haystackPackage = self.packages.${system}.haystack;
+            haystackModule = self.nixosModules.haystack;
           };
           # `haystack-server migrate-store` as the same executable runs it, on an owned PostgreSQL database and an owned
           # ClickHouse server in one sandbox.
@@ -1513,6 +1542,8 @@
             haystack = {
               inherit (checks) haystack haystack-jvm haystack-native haystack-browser haystack-proxy haystack-nixos-eval
                 haystack-hm-eval haystack-run-check shared-jvm account-web-browser
+                # The modules' renderings for both stores against the native check-config.
+                haystack-module-config
                 # Haystack's ClickHouse storage, and the engine and the two shared adapters it is built on
                 # (shared/clickhouse-runtime, shared/service-auth-clickhouse, shared/retrieval-clickhouse).
                 haystack-clickhouse-jvm clickhouse-runtime-jvm service-auth-clickhouse-jvm retrieval-clickhouse-jvm
@@ -1538,7 +1569,9 @@
                 provider-credential-transports agentic-services-credentials agentic-services-hm-eval runtime-token oci-images
                 service-unit-graph-vm hm-service-unit-graph-vm
                 # The managed ClickHouse provider (nix/clickhouse), check for check beside the PostgreSQL provider's.
-                shared-clickhouse shared-clickhouse-modules clickhouse-unit-graph-vm hm-clickhouse-unit-graph-vm;
+                shared-clickhouse shared-clickhouse-modules clickhouse-unit-graph-vm hm-clickhouse-unit-graph-vm clickhouse-unit-restart-policy-vm
+                # Haystack on that provider under real systemd, beside the unit-graph checks of both providers.
+                haystack-clickhouse-vm;
             };
           in {
             verify-chronicle = pkgs.linkFarm "verify-chronicle" chronicle;
@@ -1567,8 +1600,10 @@
         homeManagerModules.manure = import ./nix/hm/manure.nix;
         homeManagerModules.service-postgres = import ./nix/hm/service-postgres.nix;
         nixosModules.service-postgres = import ./nix/nixos/service-postgres.nix;
-        homeManagerModules.service-clickhouse = import ./nix/hm/service-clickhouse.nix;
-        nixosModules.service-clickhouse = import ./nix/nixos/service-clickhouse.nix;
+        # By path: Haystack's modules import the same files (as they import the PostgreSQL provider's), and a
+        # configuration that imports both a service's module and this one then has the provider once, not twice.
+        homeManagerModules.service-clickhouse = { imports = [ ./nix/hm/service-clickhouse.nix ]; };
+        nixosModules.service-clickhouse = { imports = [ ./nix/nixos/service-clickhouse.nix ]; };
         # OCI image packaging: `lib.oci` exposes one spec per service plus the
         # generic mkServiceImage builder (see nix/pkg/oci/default.nix).
         lib.oci = { pkgs }: pkgs.callPackage ./nix/pkg/oci/default.nix { };
