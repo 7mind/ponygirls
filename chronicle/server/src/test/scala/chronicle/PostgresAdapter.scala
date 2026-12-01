@@ -125,8 +125,49 @@ final class PostgresStore(val config: Config,val catalog: IndexProfileCatalog,va
   def revokeSharing(owner: String,reader: String): Unit = db.transaction { c => Sql.exec(c,"DELETE FROM ch_members WHERE group_id=? AND user_id=?",group(owner,reader),reader); () }
   def disable(user: String): Unit = db.transaction { c => Sql.exec(c,"UPDATE ch_users SET enabled=false WHERE id=?",user); () }
   def now: Instant = db.transaction(c => Sql.one(c,"SELECT clock_timestamp()")(_.getTimestamp(1).toInstant).get)
-  /** The database's clock runs on by itself: every stored end of a lease or a hold moves back instead. */
-  def advance(duration: FiniteDuration): Unit = db.transaction { c => Sql.exec(c,"UPDATE ch_jobs SET lease_until=lease_until-?*interval '1 microsecond' WHERE lease_until IS NOT NULL",duration.toMicros); () }
+  /** The database's clock runs on by itself: every stored end of a lease or a hold moves back instead, and with them
+    * the lease ends of the Open upload attempts and the times at which the ended ones ended. */
+  def advance(duration: FiniteDuration): Unit = db.transaction { c =>
+    Sql.exec(c,"UPDATE ch_jobs SET lease_until=lease_until-?*interval '1 microsecond' WHERE lease_until IS NOT NULL",duration.toMicros)
+    Sql.exec(c,"UPDATE ch_uploads SET expires_at=expires_at-?*interval '1 microsecond' WHERE phase='Open'",duration.toMicros)
+    Sql.exec(c,"UPDATE ch_uploads SET terminal_at=terminal_at-?*interval '1 microsecond' WHERE terminal_at IS NOT NULL",duration.toMicros); ()
+  }
+  def uploads(config: Config,policy: UploadPolicy): UploadStore = new PostgresUploads(db,config,policy)
+  def uploadRecord(upload: UUID): Option[UploadRecord] =
+    db.transaction(c => Sql.one(c,"SELECT attempt,phase,cleaned FROM ch_uploads WHERE id=?",upload)(r => UploadRecord(r.getInt(1),UploadPhase.parse(r.getString(2)).get,r.getBoolean(3))))
+  /** The message rows past every committed count of the attempt's epoch, while the attempt owns them (`tail_upload`). */
+  def stagedMessages(upload: UUID): Int = db.transaction(c => Sql.one(c,"""SELECT count(*) FROM ch_uploads u JOIN ch_epochs e ON e.id=u.epoch AND e.tail_upload=u.id JOIN ch_epoch_messages m ON m.epoch=e.id
+      WHERE u.id=? AND m.position>=(SELECT coalesce(max(r.message_count),0) FROM ch_revisions r WHERE r.epoch=e.id)""",upload)(_.getInt(1)).get)
+  def liveUploads(owner: String): Int = db.transaction(c => Sql.one(c,"SELECT count(*) FROM ch_uploads WHERE owner=? AND phase='Open' AND expires_at>clock_timestamp()",owner)(_.getInt(1)).get)
+  /** The sessions of this database that wait for a lock. */
+  private def lockWaits(like: String): Int = db.transaction(c => Sql.one(c,"SELECT count(*) FROM pg_stat_activity WHERE datname=current_database() AND wait_event_type='Lock' AND query LIKE ?",like)(_.getInt(1)).get)
+  /** The table whose first insert by the unit a held transaction's SHARE lock stops: every point is past the unit's
+    * reads and checks and before anything of the unit can be seen by another transaction. */
+  def held[A](point: UploadPoint)(unit: => A)(meanwhile: => Unit): A = {
+    val table=point match { case UploadPoint.Open => "ch_uploads"; case UploadPoint.Part => "ch_epoch_fragments"; case UploadPoint.Commit => "ch_archive_fragments" }
+    val running=new java.util.concurrent.atomic.AtomicReference[java.util.concurrent.Future[A]]()
+    try db.transaction { holder =>
+      Sql.exec(holder,s"LOCK TABLE $table IN SHARE MODE")
+      val (_,task)=UploadHooks.started("postgres-store-held")(unit)
+      running.set(task)
+      Check(UploadHooks.await(lockWaits(s"INSERT INTO $table%")>0 || task.isDone) && !task.isDone,"test",s"the unit ended without reaching $point")
+      meanwhile
+    } catch { case failed: Throwable =>
+      // The lock went with the holder's transaction: the unit ends before the case's failure is raised.
+      Option(running.get).foreach(task => scala.util.Try(UploadHooks.outcome(task))); throw failed
+    }
+    UploadHooks.outcome(running.get)
+  }
+  def arriving[A](unit: => A): Arrival[A] = {
+    val before=lockWaits("%")
+    val (_,task)=UploadHooks.started("postgres-store-arriving")(unit)
+    Check(UploadHooks.await(lockWaits("%")>before || task.isDone) && !task.isDone,"test","the arriving unit does not wait for the unit in flight")
+    new Arrival(task)
+  }
+  def passLease(upload: UUID): Unit = {
+    def passed: Boolean = db.transaction(c => Sql.one(c,"SELECT expires_at<=clock_timestamp() FROM ch_uploads WHERE id=?",upload)(_.getBoolean(1)).getOrElse(throw DomainError("test","no such upload attempt")))
+    Check(UploadHooks.await(passed),"test","the attempt's lease did not pass: a case opens such an attempt with a lease of seconds")
+  }
   /** The archive's own retry of the job for its owner (PostgresArchive.retry: the owner's target profile executable here,
     * then Jobs.retry), as the suites called it before they asked a store. */
   def retry(job: UUID): Unit = postgres.retry(db.transaction(c => Sql.one(c,"SELECT s.owner FROM ch_jobs j JOIN ch_sources s ON s.id=j.session_id WHERE j.id=?",job)(_.getString(1)).get),job)
