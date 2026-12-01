@@ -80,8 +80,9 @@ until step 3.
   Q278; the provider's grants and its sandbox check with it), then X3 (group commit, Q277), one after another
   because they change the same core, the later one merging the integration branch in before it delivers; then
   S2-PC1. After S2-M: S2-M2 (the migration as a unit of the modules, a heap bound option, a VM check of the
-  cut-over). After F6a and C3: `RawStore` (F6b). After S2-PB2's follow-up and B2: S2-B. F10 last. U0's slices: C1
-  can start now (it needs nothing); L1 after S2-AP2; then L2, C2a, C2b, C3.
+  cut-over). After F6a and C3: `RawStore` (F6b). After S2-PB2's follow-up and B2: S2-B. F10 last. U0's slices: L1
+  and C1 after S2-AP2 (C1 needs nothing of the library, but it extends `AccountHttpCharacterisationTest`, which
+  S2-AP changed); then L2, C2a, C2b, C3.
 - **Session mechanics learned the hard way:** the session's agent capacity (8 runnable, 12 resident) counts
   nested agents that slices start, so briefs say "do the work yourself" and new slices queue; `list_agents`
   answers with tens of thousands of characters, so agents are followed with `wait_agent`, a cursor and explicit
