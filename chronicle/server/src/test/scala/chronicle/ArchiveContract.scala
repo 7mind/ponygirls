@@ -19,7 +19,8 @@ final class MemoryAttempt(val resumeRange: Option[Int]) extends ClaimAttempt {
 /** The in-memory archive: one object and one lock for every port of the archive, as the PostgreSQL adapters share one
   * database. `clock` is the store's clock: leases and holds are judged by it alone, as PostgreSQL judges them by the
   * database's. It stands as the first start of `config` with `catalog` left it: the users `config` declares, each with
-  * the catalog's preferred profile as its target, and the catalog's profiles registered. */
+  * the catalog's preferred profile as its target, and the catalog's profiles registered. Part uploads are `uploads`'
+  * (MemoryUploads), over the same state and under the same lock: their commit is this archive's head switch. */
 final class DummyArchive(config: Config,catalog: IndexProfileCatalog,clock: java.time.Clock) extends SessionArchive with OwnerReindex with MemorySessionReads with MemorySearch with AccessEpochs with StorageMaintenance with ArchiveLifecycle {
   def retireGeneration(id: UUID): Unit = synchronized { retired+=id; () }
   // The epochs (AccessEpochs): advanced by hand at every write that PostgreSQL's triggers advance them at (migrations
@@ -399,7 +400,9 @@ final class DummyArchive(config: Config,catalog: IndexProfileCatalog,clock: java
     * the annotation ledger, partial answers, retirements). The revisions' stored content stays for `deletePurged`. The
     * tombstone and each deleted revision and generation advance the security epoch. */
   def purge(id: UUID): Unit = synchronized {
-    val source=sources.values.find(_.id==id).getOrElse(throw new NoSuchElementException("no such source"))
+    val ((owner,key),source)=sources.find(_._2.id==id).getOrElse(throw new NoSuchElementException("no such source"))
+    // First the source's live upload, as the owner's purge does (Auth, Operation.Purge): it ends Aborted, `purged`.
+    memoryUploads.purged(owner,key)
     if(removed.add(id)) secured()
     published.remove(id); source.indexed=None
     val gone=jobs.values.filter(_.claim.sessionId==id).map(_.claim.jobId).toSet
@@ -474,27 +477,75 @@ final class DummyArchive(config: Config,catalog: IndexProfileCatalog,clock: java
     receipts.get((owner,k,r.requestId)) match {
       case Some((d,out)) => Check(d==digest,"conflict","request changed"); out
       case None =>
-        val selected=target(owner); catalog.resolve(selected.profile)
+        // Refused while an upload attempt of the source is live (PostgresUploads.admitIngest).
+        memoryUploads.refuseIngest(owner,k)
+        admitTarget(owner)
         val h=sources.getOrElseUpdate((owner,k),Head(UUID.randomUUID(),owner,r,0,None))
         Check(!removed(h.id),"gone","source purged")
         Check(h.revision==r.expectedRevision,"conflict","revision mismatch")
-        h.request=SnapshotProjection(r); h.revision+=1
-        revisions((h.id,h.revision))=h.request; revisionIdentities((h.id,h.revision))=UUID.randomUUID()
-        publications.ingested(h.id,h.revision,revisions.get((h.id,h.revision-1)),h.request)
-        // Jobs.switched: the unfinished jobs of older revisions end superseded, but a Running one with a valid lease; the
-        // new job waits since, and in the class of, the predecessor that Jobs.successorOrder names, else from now as fresh work.
-        val (ended,kept)=jobs.values.filter(j => j.claim.sessionId==h.id && j.claim.revision<h.revision && Set(JobState.Queued,JobState.Running)(j.state)).toList.partition(!leased(_))
-        def predecessors(of: List[Job]): List[Jobs.Predecessor] = of.map(j => Jobs.Predecessor(j.claim.jobId,j.claim.revision,j.state==JobState.Queued,ClaimRule.invalidated(j.state,j.claim.indexingEpoch,eligibility(owner)._2)))
-        val inherited=Jobs.successorOrder(predecessors(ended),predecessors(kept)).map(waiting)
-        ended.foreach(supersede)
-        // Like PostgresArchive.claim: indexing carries the envelope and a reader of the messages.
-        val indexed=h.request.copy(messages=Nil,files=Nil); val messages=ClaimedMessages.decoded(h.request.messages)
-        val claim=Claim(UUID.randomUUID(),h.id,h.revision,0L,selected.profile,indexed,owner,selected.epoch,UUID.randomUUID(),RevisionBinding.captured(revisionIdentities((h.id,h.revision)),h.id,h.revision,indexed,messages),messages)
-        jobs(claim.jobId)=Job(claim,JobState.Queued,0,None,0,None,None,0)
-        waiting(claim.jobId)=inherited.map((since,bulk) => (since.orElse(Some(now)),bulk.orElse(Some(false)))).getOrElse((Some(now),Some(false)))
-        val out=IngestReceipt(r.requestId,h.id,h.revision,claim.jobId); receipts((owner,k,r.requestId))=(digest,out); out
+        // What an ended upload attempt left after the head goes before the revision is written.
+        memoryUploads.ingesting(owner,k,publications.epochOf(h.id,h.revision))
+        switchHead(owner,k,h,SnapshotProjection(r),r.requestId,digest)(publications.ingested(h.id,h.revision,revisions.get((h.id,h.revision-1)),h.request))
     }
   }
+  /** The admission of an owner's target that an ingest and an upload make alike (Database.ingestTarget): its profile
+    * must be one this archive's catalog executes. */
+  private def admitTarget(owner: String): Unit = { catalog.resolve(target(owner).profile); () }
+  /** The head switch, an ingest's and an upload's commit alike (PostgresArchive.ingest from its switch on): `request`
+    * becomes the source's next revision, `layout` records where that revision is stored (its epoch), the jobs switch,
+    * and the receipt is stored under the request id with `digest`. */
+  private def switchHead(owner: String,k: String,h: Head,request: IngestRequest,requestId: UUID,digest: String)(layout: => Unit): IngestReceipt = {
+    val selected=target(owner)
+    h.request=request; h.revision+=1
+    revisions((h.id,h.revision))=h.request; revisionIdentities((h.id,h.revision))=UUID.randomUUID()
+    layout
+    // Jobs.switched: the unfinished jobs of older revisions end superseded, but a Running one with a valid lease; the
+    // new job waits since, and in the class of, the predecessor that Jobs.successorOrder names, else from now as fresh work.
+    val (ended,kept)=jobs.values.filter(j => j.claim.sessionId==h.id && j.claim.revision<h.revision && Set(JobState.Queued,JobState.Running)(j.state)).toList.partition(!leased(_))
+    def predecessors(of: List[Job]): List[Jobs.Predecessor] = of.map(j => Jobs.Predecessor(j.claim.jobId,j.claim.revision,j.state==JobState.Queued,ClaimRule.invalidated(j.state,j.claim.indexingEpoch,eligibility(owner)._2)))
+    val inherited=Jobs.successorOrder(predecessors(ended),predecessors(kept)).map(waiting)
+    ended.foreach(supersede)
+    // Like PostgresArchive.claim: indexing carries the envelope and a reader of the messages.
+    val indexed=h.request.copy(messages=Nil,files=Nil); val messages=ClaimedMessages.decoded(h.request.messages)
+    val claim=Claim(UUID.randomUUID(),h.id,h.revision,0L,selected.profile,indexed,owner,selected.epoch,UUID.randomUUID(),RevisionBinding.captured(revisionIdentities((h.id,h.revision)),h.id,h.revision,indexed,messages),messages)
+    jobs(claim.jobId)=Job(claim,JobState.Queued,0,None,0,None,None,0)
+    waiting(claim.jobId)=inherited.map((since,bulk) => (since.orElse(Some(now)),bulk.orElse(Some(false)))).getOrElse((Some(now),Some(false)))
+    val out=IngestReceipt(requestId,h.id,h.revision,claim.jobId); receipts((owner,k,requestId))=(digest,out); out
+  }
+  // Part uploads (UploadStore): MemoryUploads over this archive's state, each operation one unit under its monitor.
+  /** A case's hold of an upload's unit (ContractStore.held): armed for one unit that reaches `point`, where `hold`
+    * runs inside the monitor. */
+  @volatile private var holding=Option.empty[(UploadPoint,() => Unit)]
+  def holdAt(point: UploadPoint,hold: () => Unit): Unit = holding=Some((point,hold))
+  private val memoryUploads=new MemoryUploads(new MemoryUploads.Archive {
+    def now: Instant = DummyArchive.this.now
+    def reading: Instant = DummyArchive.this.reading
+    def enabled(owner: String): Unit = Check(DummyArchive.this.enabled(owner),"unauthorized","owner disabled")
+    def admit(owner: String): Unit = admitTarget(owner)
+    def source(owner: String,key: String): Option[MemoryUploads.Source] = sources.get((owner,key)).map(h => MemoryUploads.Source(h.id,h.revision,removed(h.id)))
+    def head(source: UUID,revision: Int): Option[(UUID,IngestRequest)] = for { epoch <- publications.epochOf(source,revision); request <- revisions.get((source,revision)) } yield (epoch,request)
+    def receipt(owner: String,key: String,requestId: UUID): Option[String] = receipts.get((owner,key,requestId)).map(_._1)
+    def switch(owner: String,key: String,session: UUID,request: IngestRequest,epoch: UUID,requestId: UUID,digest: String): IngestReceipt = {
+      val h=sources.getOrElseUpdate((owner,key),Head(session,owner,request,0,None))
+      switchHead(owner,key,h,request,requestId,digest)(publications.stored(h.id,h.revision,epoch,request.messages.size))
+    }
+    def at(point: UploadPoint): Unit = holding.filter(_._1==point).foreach { (_,hold) => holding=None; hold() }
+  })
+  /** The uploads' port on this archive, as a server configured with `settings` and `policy` has it: the attempts are
+    * the archive's, whichever view opened them. */
+  def uploads(settings: Config,policy: UploadPolicy): UploadStore = new UploadStore {
+    def limits: UploadLimits = UploadPolicy.limits(settings)
+    def open(owner: String,open: UploadOpen): UploadState = DummyArchive.this.synchronized(memoryUploads.open(settings,policy,owner,open))
+    def status(owner: String,id: UUID): UploadState = DummyArchive.this.synchronized(memoryUploads.status(settings,owner,id))
+    def appendPart(owner: String,id: UUID,part: UploadPart,bodyBytes: Long): UploadState = DummyArchive.this.synchronized(memoryUploads.appendPart(settings,policy,owner,id,part,bodyBytes))
+    def commit(owner: String,id: UUID): IngestReceipt = DummyArchive.this.synchronized(memoryUploads.commit(owner,id))
+    def abort(owner: String,id: UUID): UploadState = DummyArchive.this.synchronized(memoryUploads.abort(settings,owner,id))
+  }
+  def uploadRecord(id: UUID): Option[UploadRecord] = synchronized(memoryUploads.record(id))
+  def stagedMessages(id: UUID): Int = synchronized(memoryUploads.receivedMessages(id))
+  def liveUploads(owner: String): Int = synchronized(memoryUploads.liveOf(owner))
+  /** The end of an attempt's lease, read without the monitor (a unit may be held inside it). */
+  def leaseEnd(id: UUID): Option[Instant] = memoryUploads.leaseEnd(id)
   /** Whether `reader` may read the source (PostgresArchive.visible). */
   private def readable(h: Head,reader: String): Boolean = !removed(h.id) && enabled(h.owner) && enabled(reader) && (h.owner==reader || sharing((h.owner,reader)))
   private def head(reader: String,id: UUID): Head = sources.values.find(h => h.id==id && readable(h,reader)).getOrElse(throw DomainError("not-found","session not found"))
@@ -749,12 +800,14 @@ final class DummyArchive(config: Config,catalog: IndexProfileCatalog,clock: java
   }
 
   // StorageMaintenance. Each step is one unit under the archive's lock. The in-memory archive keeps no literal-search
-  // aids, no uploads and nothing to tune: those steps find nothing to do.
+  // aids and nothing to tune: those steps find nothing to do.
   private def step(work: => Unit): cats.effect.IO[Unit] = cats.effect.IO(synchronized(work))
   def pruneCandidates: cats.effect.IO[Unit] = step(())
   /** The stored content of purged sources goes; the tombstone stays (`removed`). */
   def deletePurged: cats.effect.IO[Unit] = step(purgedContent.clear())
-  def sweepUploads: cats.effect.IO[Unit] = step(())
+  /** Part uploads (MemoryUploads.sweep): ended leases recorded, what ended attempts received removed, old ended
+    * attempts forgotten. */
+  def sweepUploads: cats.effect.IO[Unit] = step(memoryUploads.sweep())
   def tune: cats.effect.IO[Unit] = step(())
   def sweepStaged: cats.effect.IO[Unit] = step(publications.sweep())
   /** Every source's retirements, completed (StorageMaintenance.retire). */

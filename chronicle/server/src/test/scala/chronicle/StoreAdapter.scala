@@ -86,9 +86,66 @@ final class StoreClock(start: Instant) extends Clock {
   override def withZone(zone: ZoneId): Clock = this
 }
 
+/** An upload attempt as its store keeps it, read without an operation of the attempt (which would record an ended
+  * lease): which try of its intent it is, counted from 1; its phase as it is recorded (an Open one whose lease has ended
+  * stays Open until an operation or the maintenance records it Expired); and `cleaned`, whether nothing of what it
+  * received is left for the store to remove (it committed, or what it received was removed). */
+final case class UploadRecord(attempt: Int,phase: UploadPhase,cleaned: Boolean)
+/** A unit that a case started beside a unit in flight (UploadHooks.arriving). */
+final class Arrival[A](task: java.util.concurrent.Future[A]) {
+  /** What the unit answered, or its refusal: asked for once the unit in flight was let go. */
+  def outcome: A = UploadHooks.outcome(task)
+}
+/** What the suites of part uploads arrange and read of a store beside the uploads' port; both backends honour every
+  * member (ContractStore). */
+trait UploadHooks {
+  /** The uploads' port on this store, as a server configured with `config` and `policy` has it: the limits and the
+    * lease are the view's, the attempts the store's. */
+  def uploads(config: Config,policy: UploadPolicy): UploadStore
+  /** The attempt as the store keeps it; None for one it does not keep (never opened, or forgotten). */
+  def uploadRecord(upload: UUID): Option[UploadRecord]
+  /** The messages the store holds of what the attempt received and no revision holds: 0 once the attempt committed
+    * (they are its revision's) and once they were removed. */
+  def stagedMessages(upload: UUID): Int
+  /** The owner's live attempts: Open, with a lease that the store's clock has not passed. */
+  def liveUploads(owner: String): Int
+  /** Runs `unit`, one operation of the uploads' port, on a thread of its own and holds it at `point`
+    * ([[UploadPoint]]): decided, with nothing of it in effect yet. `meanwhile` runs while it is held; then the unit is
+    * let go, and its answer returned or its refusal raised. Fails when the unit ends without reaching the point.
+    * PostgreSQL holds the unit at its first insert into a table that the point writes, by a lock on that table; the
+    * in-memory archive holds it inside its monitor. */
+  def held[A](point: UploadPoint)(unit: => A)(meanwhile: => Unit): A
+  /** Starts `unit` on a thread of its own and returns once it waits for a unit in flight (one that `held` holds):
+    * PostgreSQL shows one more session waiting for a lock, the in-memory archive a thread blocked at its monitor.
+    * Fails when the unit does not come to wait. */
+  def arriving[A](unit: => A): Arrival[A]
+  /** Returns once the store's clock has passed the lease of the attempt, also while a unit of the attempt is held:
+    * the in-memory store's clock is moved to the lease's end; PostgreSQL's runs by itself and is waited for (a case
+    * opens such an attempt with a lease of seconds, through its policy). */
+  def passLease(upload: UUID): Unit
+}
+object UploadHooks {
+  /** How long a case waits for a unit to reach a point, to come to wait, or to end once it is let go. */
+  val patience: java.time.Duration = java.time.Duration.ofSeconds(10)
+  def outcome[A](task: java.util.concurrent.Future[A]): A =
+    try task.get(patience.toSeconds,java.util.concurrent.TimeUnit.SECONDS) catch { case failed: java.util.concurrent.ExecutionException => throw failed.getCause }
+  /** `unit` on a daemon thread of its own. */
+  def started[A](name: String)(unit: => A): (Thread,java.util.concurrent.FutureTask[A]) = {
+    val task=new java.util.concurrent.FutureTask[A](() => unit)
+    val thread=new Thread(task,name); thread.setDaemon(true); thread.start()
+    (thread,task)
+  }
+  /** Waits until `reached`, at most `patience`. */
+  def await(reached: => Boolean): Boolean = {
+    val deadline=System.nanoTime()+patience.toNanos
+    while(!reached && System.nanoTime()<deadline) Thread.sleep(2)
+    reached
+  }
+}
+
 /** One empty store for one case of a contract suite: its ports, and what a case arranges or observes that no port gives.
   * A suite states its behaviour once against this trait; both backends honour every member. */
-trait ContractStore extends QueueHooks with ActivityHooks {
+trait ContractStore extends QueueHooks with ActivityHooks with UploadHooks {
   def config: Config
   def catalog: IndexProfileCatalog
   /** The archive with its reads: one object, as production wires them. */
@@ -133,10 +190,12 @@ trait ContractStore extends QueueHooks with ActivityHooks {
   /** The store's clock now: the one clock by which its leases and holds are judged. */
   def now: Instant
   /** Moves the store's time forward by `duration` for what the archive judges by it: afterwards every lease and every
-    * hold of the store's jobs is that much nearer its end, or past it. The in-memory store's clock moves. PostgreSQL's
+    * hold of the store's jobs is that much nearer its end, or past it, and so is the lease of every Open upload
+    * attempt; an ended upload attempt ended that much longer ago. The in-memory store's clock moves. PostgreSQL's
     * clock cannot be moved, and runs on by itself: there the stored ends move back by `duration` instead (and `now` stays
     * the database's), so a case states what is due after an advance, and what is not yet due only with a margin for the
-    * time its own statements take. Nothing else of the store is moved (not when a job began to wait). */
+    * time its own statements take. Nothing else of the store is moved (not when a job began to wait). PostgreSQL cannot
+    * move the lease of an attempt that a unit in flight holds (`passLease`). */
   def advance(duration: FiniteDuration): Unit
   /** The owner's retry of one job: queued again with a new fence and a new annotation budget, a Complete one as a new run. */
   def retry(job: UUID): Unit
@@ -246,6 +305,34 @@ final class MemoryStore(val config: Config) extends ContractStore {
   def targetEpoch(owner: String,epoch: Long): Unit = value.setTargetEpoch(owner,epoch)
   def indexing(owner: String,allowed: Boolean,epoch: Long): Unit = value.setIndexing(owner,allowed,epoch)
   def chooseIndexing(owner: String,on: Boolean): Unit = value.chooseIndexing(owner,on)
+  def uploads(config: Config,policy: UploadPolicy): UploadStore = value.uploads(config,policy)
+  def uploadRecord(upload: UUID): Option[UploadRecord] = value.uploadRecord(upload)
+  def stagedMessages(upload: UUID): Int = value.stagedMessages(upload)
+  def liveUploads(owner: String): Int = value.liveUploads(owner)
+  def held[A](point: UploadPoint)(unit: => A)(meanwhile: => Unit): A = {
+    val reached=new java.util.concurrent.CountDownLatch(1); val release=new java.util.concurrent.CountDownLatch(1)
+    // Inside the archive's monitor: the unit is in flight until the case lets it go.
+    value.holdAt(point,() => { reached.countDown(); if(!release.await(6*UploadHooks.patience.toSeconds,java.util.concurrent.TimeUnit.SECONDS)) throw DomainError("test",s"the unit held at $point was never let go") })
+    val (_,task)=UploadHooks.started("memory-store-held")(unit)
+    try {
+      Check(UploadHooks.await(reached.getCount==0L || task.isDone) && reached.getCount==0L,"test",s"the unit ended without reaching $point")
+      meanwhile
+    } finally release.countDown()
+    UploadHooks.outcome(task)
+  }
+  def arriving[A](unit: => A): Arrival[A] = {
+    val (thread,task)=UploadHooks.started("memory-store-arriving")(unit)
+    val threads=java.lang.management.ManagementFactory.getThreadMXBean
+    // Blocked at this archive's monitor, and at no other lock.
+    def waiting: Boolean = Option(threads.getThreadInfo(thread.threadId())).exists(info => info.getThreadState==Thread.State.BLOCKED && Option(info.getLockInfo).exists(_.getIdentityHashCode==System.identityHashCode(value)))
+    Check(UploadHooks.await(waiting || task.isDone) && waiting,"test","the arriving unit does not wait for the unit in flight")
+    new Arrival(task)
+  }
+  def passLease(upload: UUID): Unit = {
+    val end=value.leaseEnd(upload).getOrElse(throw DomainError("test","no such upload attempt"))
+    val left=java.time.Duration.between(clock.instant(),end)
+    if(!left.isNegative) clock.advance(scala.concurrent.duration.Duration.fromNanos(left.toNanos))
+  }
   def enable(user: String): Unit = value.setEnabled(user,true)
   def retryFailed(owner: String): Long = value.retryFailed(owner)
   def purge(id: UUID): Unit = value.purge(id)
