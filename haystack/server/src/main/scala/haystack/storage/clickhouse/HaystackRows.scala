@@ -1,0 +1,169 @@
+package haystack.storage.clickhouse
+
+import haystack.domain.*
+import haystack.storage.CommitSuccess
+import io.circe.{Json, JsonObject}
+import io.circe.parser.parse
+import java.nio.charset.StandardCharsets.UTF_8
+import java.security.MessageDigest
+import java.time.Instant
+import ponygirls.clickhouse.{Columns, KeyRange, Parameter, ReadView, Row, SnapshotQuery, SnapshotTable}
+
+/** The name space of Haystack's own rows in its `control` table: every kind that starts with `haystack.`, and no other.
+  * The account adapter owns `account.` and the retrieval adapter `retrieval.`; a row of theirs is read here only through
+  * what they publish (`ClickHouseAccounts`, `IndexingPreferenceLayout`, `ClickHouseRetrieval`).
+  *
+  * Keys. An item's key is its qualified id, `QualifiedId.encodeKey`: the two components percent-encoded and joined by
+  * `:`. It holds no `/`, so `<qualified id>/` is the prefix of exactly one item's revisions, and keys order as the
+  * qualified ids do, by their bytes. A revision is its number in ten digits (the greatest is 2147483647), so the
+  * revisions of an item order as numbers. An identity inside a key is a SHA-256 in hexadecimal: a key has one reading
+  * whatever the identity holds. */
+object HaystackKinds {
+  /** The prefix of every kind of Haystack's own. */
+  val Prefix = "haystack."
+  /** The store's own two rows. Key `layout`: the number of the layout of these kinds. Key `activity-project`: the
+    * activity project the store is bound to (`store_metadata` in PostgreSQL). */
+  val Store = "haystack.store"
+  /** The current revision of an item (`items`). Key: the qualified id. Body: [[ItemRow]]. */
+  val Item = "haystack.item"
+  /** One row for each revision of an item (`item_revisions` without the text). Key: `<qualified id>/<revision>`.
+    * Body: [[RevisionRow]]. */
+  val Revision = "haystack.revision"
+  /** The text of a revision. Key: as its revision's. Body: the canonical text, byte for byte. */
+  val Document = "haystack.document"
+  /** The recorded outcome of a write (`write_requests`). Key: [[Keys.write]]. Body: [[WriteRow]]. */
+  val Write = "haystack.write"
+  /** An identity the items name: the creator of an item, the author of a revision, the principal of a recorded write.
+    * Key: [[Keys.identity]] of the name with its ASCII letters in lower case. Body: empty. Never removed. */
+  val Identity = "haystack.identity"
+
+  val LayoutKey = "layout"
+  val ActivityKey = "activity-project"
+  /** The layout of these kinds that this code reads and writes. */
+  val LayoutVersion = 1
+}
+
+private[clickhouse] object Keys {
+  private def digest(text: String): String = MessageDigest.getInstance("SHA-256").digest(text.getBytes(UTF_8)).map(b => f"${b & 255}%02x").mkString
+  def revision(item: String, revision: Long): String = f"$item/$revision%010d"
+  def revisions(item: String): String = item + "/"
+  /** The identity of a write: the user and the token of its principal and its request id, as one unambiguous text (a
+    * JSON array), digested. [[WriteRow]] keeps the three as they are and is compared with them when it is read. */
+  def write(principal: Principal, requestId: String): String =
+    digest(Json.arr(Json.fromString(principal.userId), Json.fromString(principal.tokenId), Json.fromString(requestId)).noSpaces)
+  /** `name` as the accounts compare a retained name: ASCII letters without case. */
+  def folded(name: String): String = name.map(c => if (c >= 'A' && c <= 'Z') (c + ('a' - 'A')).toChar else c)
+  def identity(name: String): String = digest(name)
+}
+
+/** A stored row that this code cannot read is a broken store invariant: `unavailable`, as PostgreSQL's adapter answers
+  * a stored text outside the write envelope. Never a default. */
+private[clickhouse] object Stored {
+  def broken(what: String): Nothing = throw Fault("unavailable", "invalid stored " + what)
+  def fields(text: String, what: String): JsonObject = parse(text).toOption.flatMap(_.asObject).getOrElse(broken(what))
+  extension (fields: JsonObject) {
+    def text(name: String, what: String): String = fields(name).flatMap(_.asString).getOrElse(broken(what))
+    def whole(name: String, what: String): Long = fields(name).flatMap(_.asNumber).flatMap(_.toLong).getOrElse(broken(what))
+    def instant(name: String, what: String): Instant = try Instant.parse(text(name, what)) catch { case _: java.time.format.DateTimeParseException => broken(what) }
+  }
+  def metadata(m: ItemMetadata): List[(String, Json)] = List("createdAt" -> Json.fromString(m.createdAt.toString), "createdBy" -> Json.fromString(m.createdBy),
+    "modifiedAt" -> Json.fromString(m.modifiedAt.toString), "modifiedBy" -> Json.fromString(m.modifiedBy))
+  def metadata(fields: JsonObject, what: String): ItemMetadata =
+    ItemMetadata(fields.instant("createdAt", what), fields.text("createdBy", what), fields.instant("modifiedAt", what), fields.text("modifiedBy", what))
+}
+
+/** The current revision of an item. The body is one line of JSON (the revision's number and the item's metadata), a
+  * line feed, and then the document's canonical text as it was accepted, which is never rewritten: a read parses the
+  * text once, and nothing escapes it a second time. */
+private[clickhouse] object ItemRow {
+  import Stored.*
+  private val What = "item"
+  def row(item: StoredItem): Row = Row(HaystackKinds.Item, item.key.qualified,
+    Json.fromFields(("revision" -> Json.fromLong(item.revision)) :: metadata(item.metadata)).noSpaces + "\n" + item.documentCanonical, Columns.empty)
+  def stored(key: String, body: String): StoredItem = {
+    val cut = body.indexOf('\n')
+    if (cut < 0) broken(What)
+    val head = fields(body.substring(0, cut), What)
+    val text = body.substring(cut + 1)
+    StoredItem(QualifiedId.decodeKey(key), head.whole("revision", What), DocumentCodec.decodeStored(text), text, metadata(head, What))
+  }
+  def stored(row: Row): StoredItem = stored(row.key, row.body)
+
+  /** The rows of [[HaystackKinds.Item]] after the key `after` (`""`: from the first) in key order, as one statement at the
+    * unit's snapshot: at most `rows` of them, and as many as fit `bytes` of keys and bodies (always one). A document
+    * is up to 1 MiB, so a page is cut by what it weighs and not by a number of rows: an answer stays below the
+    * engine's bound whatever the items hold, and a store of small items is read in few statements. */
+  def page(view: ReadView, after: String, rows: Int, bytes: Long): Vector[StoredItem] = view.select(SnapshotQuery(
+    s"""SELECT key, body FROM (SELECT key, body, sum(length(key) + length(body) + $LineBytes) OVER (ORDER BY key ASC ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) AS reach
+       |FROM items WHERE key > {after:String}) WHERE reach <= {weight:UInt64} OR reach = length(key) + length(body) + $LineBytes ORDER BY key ASC LIMIT {most:UInt64}""".stripMargin,
+    List(SnapshotTable("items", HaystackKinds.Item, "")), List("after" -> Parameter.Text(after), "weight" -> Parameter.Whole(bytes), "most" -> Parameter.Whole(rows.toLong))))(
+    record => (record.text("key"), record.text("body"))).map(stored(_, _))
+  /** What a row costs in an answer beside its key and its body. */
+  private val LineBytes = 64
+  /** Every current item, page by page; the pages are of the unit's one state. */
+  def all(view: ReadView, rows: Int, bytes: Long): Vector[StoredItem] = {
+    val found = Vector.newBuilder[StoredItem]
+    var after = ""
+    var more = true
+    while (more) {
+      val items = page(view, after, rows, bytes)
+      found ++= items
+      items.lastOption.foreach(last => after = last.key.qualified)
+      more = items.nonEmpty
+    }
+    found.result()
+  }
+}
+
+/** One revision of an item, without its text: what `history` lists, and what `revision` adds to the text. */
+private[clickhouse] final case class RevisionRow(metadata: ItemMetadata, token: String) {
+  def row(key: String): Row = Row(HaystackKinds.Revision, key, Json.fromFields(Stored.metadata(metadata) :+ ("token" -> Json.fromString(token))).noSpaces, Columns.empty)
+}
+private[clickhouse] object RevisionRow {
+  import Stored.*
+  private val What = "revision"
+  def of(row: Row): RevisionRow = {
+    val held = fields(row.body, What)
+    RevisionRow(metadata(held, What), held.text("token", What))
+  }
+  /** The number of the revision a key names. */
+  def number(key: String): Long = key.substring(key.lastIndexOf('/') + 1).toLongOption.getOrElse(broken(What))
+  /** The revisions of an item, newest first, page by page at the unit's one state. */
+  def newestFirst(view: ReadView, item: String): Vector[Row] = {
+    val found = Vector.newBuilder[Row]
+    var beyond = Option.empty[String]
+    var more = true
+    while (more) {
+      val page = view.range(KeyRange(HaystackKinds.Revision, Keys.revisions(item), beyond, Page, reverse = true))
+      found ++= page
+      beyond = page.lastOption.map(_.key)
+      more = page.size == Page
+    }
+    found.result()
+  }
+  private val Page = 1000
+}
+
+/** The recorded outcome of a write: its identity as it was given, the digest of its operation, and what the first
+  * commit under the identity decided (the new revision with the item's metadata, or the final refusal). */
+private[clickhouse] final case class WriteRow(user: String, token: String, request: String, format: String, digest: String, outcome: Either[Fault, CommitSuccess], at: Instant) {
+  def row(key: String): Row = Row(HaystackKinds.Write, key, Json.obj("user" -> Json.fromString(user), "token" -> Json.fromString(token), "request" -> Json.fromString(request),
+    "format" -> Json.fromString(format), "digest" -> Json.fromString(digest), "outcome" -> WriteRow.encode(outcome), "at" -> Json.fromString(at.toString)).noSpaces, Columns.empty)
+}
+private[clickhouse] object WriteRow {
+  import Stored.*
+  private val What = "replay"
+  private val Committed = "committed"
+  private def encode(outcome: Either[Fault, CommitSuccess]): Json = outcome.fold(
+    refused => Json.obj("kind" -> Json.fromString(refused.code), "message" -> Json.fromString(refused.message), "currentRevision" -> refused.currentRevision.fold(Json.Null)(Json.fromLong)),
+    done => Json.fromFields(("kind" -> Json.fromString(Committed)) :: ("revision" -> Json.fromLong(done.revision)) :: metadata(done.metadata)))
+  private def decode(outcome: JsonObject): Either[Fault, CommitSuccess] = outcome.text("kind", What) match {
+    case Committed => Right(CommitSuccess(outcome.whole("revision", What), metadata(outcome, What), replayed = false))
+    case code => Left(Fault(code, outcome.text("message", What), outcome("currentRevision").filterNot(_.isNull).map(_.asNumber.flatMap(_.toLong).getOrElse(broken(What)))))
+  }
+  def of(row: Row): WriteRow = {
+    val held = fields(row.body, What)
+    WriteRow(held.text("user", What), held.text("token", What), held.text("request", What), held.text("format", What), held.text("digest", What),
+      decode(held("outcome").flatMap(_.asObject).getOrElse(broken(What))), held.instant("at", What))
+  }
+}
