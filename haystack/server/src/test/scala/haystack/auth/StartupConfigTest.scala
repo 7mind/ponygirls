@@ -2,7 +2,7 @@ package haystack.auth
 
 import cats.effect.{ExitCode, IO}
 import cats.effect.unsafe.implicits.global
-import haystack.{Config, Main}
+import haystack.{ClickHouseConfig, Config, Main, StoreConfig}
 import haystack.domain.Fault
 import haystack.storage.TestSupport
 import io.circe.Json
@@ -23,54 +23,8 @@ class StartupConfigTest extends munit.FunSuite {
   override val munitTimeout = 30.seconds
   /** A failed start exits within seconds; the bound only stops a hung child. */
   private val ChildExitBound = 25.seconds
-  /** The child JVM must not inherit the JVM option variables of the test environment (the Nix check sets JAVA_TOOL_OPTIONS),
-    * whose "Picked up …" notice would be a stderr line that is not the service's; the complete stderr stays asserted. */
-  private def childEnvironment(builder: ProcessBuilder): ProcessBuilder = {
-    Vector("JAVA_TOOL_OPTIONS", "_JAVA_OPTIONS", "JDK_JAVA_OPTIONS").foreach(builder.environment().remove)
-    builder
-  }
-  /** The known notices a fresh JVM prints on stderr that are not the service's, matched exactly: the JDK's warning about
-    * Scala's LazyVals, SLF4J's no-binding notice and cats-effect's CPU-starvation warning on a loaded host. */
-  private val KnownJvmNotices = Vector(
-    """WARNING: A terminally deprecated method in sun\.misc\.Unsafe has been called""",
-    """WARNING: sun\.misc\.Unsafe::objectFieldOffset has been called by scala\.runtime\.LazyVals\$ \(file:[^)]+\)""",
-    """WARNING: Please consider reporting this to the maintainers of class scala\.runtime\.LazyVals\$""",
-    """WARNING: sun\.misc\.Unsafe::objectFieldOffset will be removed in a future release""",
-    """SLF4J: Failed to load class "org\.slf4j\.impl\.StaticLoggerBinder"\.""",
-    """SLF4J: Defaulting to no-operation \(NOP\) logger implementation""",
-    """SLF4J: See http://www\.slf4j\.org/codes\.html#StaticLoggerBinder for further details\.""",
-    """.+ \[WARNING\] Your app's responsiveness to a new asynchronous event \(such as a new connection, an upstream response, or a timer\) was in excess of .+\. Your CPU is probably starving\. .+""")
   import AuthFixtures.*
-  private def valid(dir: Path): Json = {
-    val auth = config(dir)
-    Json.obj(
-      "listenHost" -> Json.fromString("127.0.0.1"), "listenPort" -> Json.fromInt(8765), "webRoot" -> Json.Null, "authReloadMs" -> Json.fromInt(1000),
-      "auth" -> Json.obj(
-        "activityProjectId" -> Json.fromString(auth.activityProjectId), "users" -> Json.arr(auth.users.map { user => Json.obj(
-          "id" -> Json.fromString(user.id), "type" -> Json.fromString(user.userType), "displayName" -> Json.fromString(user.displayName),
-          "tokens" -> Json.arr(user.tokens.map(token => Json.obj("id" -> Json.fromString(token.id), "hashFile" -> Json.fromString(token.hashFile)))*)) }*),
-        "cookieSecure" -> Json.True, "allowedHosts" -> Json.arr(Json.fromString("nb.test"), Json.fromString("ts.test")),
-        "allowedOrigins" -> Json.arr(Json.fromString(Plain), Json.fromString(Secure)), "insecureHttpOrigins" -> Json.arr(Json.fromString(Plain)), "rateLimit" -> Json.Null),
-      // Deliberately unreachable: valid check-config must never contact a DB;
-      // invalid auth must fail before serve/migrate acquires DB resources.
-      "database" -> Json.obj("jdbcUrl" -> Json.fromString("jdbc:postgresql://127.0.0.1:1/haystack_synthetic_test"), "user" -> Json.fromString("synthetic"),
-        "passwordFile" -> Json.fromString(write(dir, "database.password", "synthetic-not-a-secret")), "limits" -> Json.obj(
-          "maxConnections" -> Json.fromInt(4), "maxQueued" -> Json.fromInt(4), "queueTimeoutMs" -> Json.fromInt(1000), "connectTimeoutMs" -> Json.fromInt(1000),
-          "statementTimeoutMs" -> Json.fromInt(3000), "lockTimeoutMs" -> Json.fromInt(1000), "idleTransactionTimeoutMs" -> Json.fromInt(3000), "socketTimeoutMs" -> Json.fromInt(5000))),
-      "retrieval" -> Json.obj("policy" -> Json.fromString("synthetic-approved"), "includeMetadata" -> Json.True, "approvedFieldPrefixes" -> Json.arr(Json.fromString("/public")),
-        "maxChunkBytes" -> Json.fromInt(4096), "embedding" -> Json.Null, "maxConcurrent" -> Json.fromInt(2), "maxQueued" -> Json.fromInt(2), "batchSize" -> Json.fromInt(16)))
-  }
-  private def set(json: Json, path: String, value: Json): Json = {
-    def update(current: Json, parts: List[String]): Json = parts match {
-      case key :: Nil => current.mapObject(_.add(key, value))
-      case key :: rest => current.mapObject(obj => obj.add(key, update(obj(key).get, rest)))
-      case Nil => value
-    }
-    update(json, path.split('/').toList)
-  }
-  private def file(dir: Path, json: Json): Path = {
-    val path = dir.resolve("service.json"); Files.writeString(path, json.noSpaces); path
-  }
+  import MainFixtures.{clickhouse, file, onClickHouse, set, valid}
   /** Runs one command in process; keeps its exit code, its complete stderr and its complete stdout. */
   private def captured(command: String, path: String): (ExitCode, String, String) = {
     val err = new ByteArrayOutputStream(); val out = new ByteArrayOutputStream(); val (originalErr, originalOut) = (System.err, System.out)
@@ -80,21 +34,8 @@ class StartupConfigTest extends munit.FunSuite {
     } finally { System.setErr(originalErr); System.setOut(originalOut) }
     (exit, err.toString(UTF_8), out.toString(UTF_8))
   }
-  /** Runs `haystack.Main` as deployed (IOApp's own runtime and failure reporter) in a child JVM with the given JVM options:
-    * exit code, the stderr lines other than [[KnownJvmNotices]], and stdout. */
-  private def child(dir: Path, options: Vector[String], arguments: String*): (Int, List[String], String) = {
-    val (err, out) = (dir.resolve("child.err"), dir.resolve("child.out"))
-    val launcher = Path.of(System.getProperty("java.home"), "bin", "java").toString
-    val classpath = classOf[Main.type].getClassLoader match {
-      case loader: java.net.URLClassLoader => loader.getURLs.map(url => Path.of(url.toURI).toString).mkString(java.io.File.pathSeparator)
-      case other => fail("the child needs the URL class loader of sbt's forked test JVM, got " + other)
-    }
-    val process = childEnvironment(new ProcessBuilder((Vector(launcher) ++ options ++ Vector("-cp", classpath, "haystack.Main") ++ arguments)*))
-      .redirectInput(ProcessBuilder.Redirect.from(new java.io.File("/dev/null"))).redirectError(err.toFile).redirectOutput(out.toFile).start()
-    try assert(process.waitFor(ChildExitBound.toSeconds, java.util.concurrent.TimeUnit.SECONDS), "the child did not exit")
-    finally { process.destroyForcibly(); process.waitFor() }
-    (process.exitValue, Files.readString(err).linesIterator.filterNot(line => KnownJvmNotices.exists(line.matches)).toList, Files.readString(out))
-  }
+  /** Runs `haystack.Main` as deployed in a child JVM ([[MainFixtures.child]]), bounded by [[ChildExitBound]]. */
+  private def child(dir: Path, options: Vector[String], arguments: String*): (Int, List[String], String) = MainFixtures.child(dir, options, ChildExitBound, arguments*)
   /** A disposable database on the owned test cluster, dropped afterwards. */
   private def freshDatabase[A](body: String => A): A = {
     val config = TestSupport.databaseConfig
@@ -109,9 +50,10 @@ class StartupConfigTest extends munit.FunSuite {
     val path = file(dir, valid(dir)); val loaded = Config.load(path)
     assertEquals(loaded.listenHost, "127.0.0.1"); assertEquals(loaded.listenPort, 8765)
     assertEquals(loaded.authReloadMs, 1000); assertEquals(loaded.auth.users.map(_.userType), Vector("human", "agent"))
-    assertEquals(loaded.databaseStartWait, 120.seconds)
-    assertEquals(loaded.databasePool, JdbcPoolSizing.compatible(loaded.database.limits))
-    val pool = Config.load(file(dir, set(set(valid(dir), "database/limits/requestConnections", Json.fromInt(1)), "database/limits/backgroundConnections", Json.fromInt(1)))).databasePool
+    val database = loaded.postgresql.getOrElse(fail("the section database"))
+    assertEquals(database.startWait, 120.seconds)
+    assertEquals(database.pool, JdbcPoolSizing.compatible(database.database.limits))
+    val pool = Config.load(file(dir, set(set(valid(dir), "database/limits/requestConnections", Json.fromInt(1)), "database/limits/backgroundConnections", Json.fromInt(1)))).postgresql.map(_.pool).getOrElse(fail("the section database"))
     assertEquals((pool.request, pool.background, pool.fixed), (1, 1, true))
     assertEquals(loaded.retrieval.embedding, None); assertEquals(loaded.retrieval.policy.approvedFieldPrefixes, Vector("/public"))
     assertEquals(Auth.load(loaded.auth).authenticate(AliceToken).map(_.userId), Some("alice"))
@@ -202,6 +144,106 @@ class StartupConfigTest extends munit.FunSuite {
     assertEquals(captured("migrate", file(dir, set(valid(dir), "database/limits/startWaitMs", Json.fromInt(1000))).toString),
       (ExitCode.Error, "haystack database-wait code=jdbc-08001\nhaystack failure stage=database-wait code=jdbc-08001 error=JdbcFailure message=\"database-wait-timeout\"\n", ""))
     assert((System.nanoTime() - started).nanos >= 1.second)
+  } }
+  /** The section `clickhouse` of a server that nothing listens for, with a password file. */
+  private def unreachable(dir: Path, members: (String, Json)*): Json =
+    clickhouse("http://127.0.0.1:1", "haystack_synthetic", "synthetic", (("passwordFile" -> Json.fromString(write(dir, "clickhouse.password", "synthetic-not-a-secret"))) +: members)*)
+  private val ConfigFault = "haystack failure stage=config code=config error=Fault message=\"invalid service configuration\"\n"
+  test("a configuration without the key storage selects PostgreSQL, as storage postgresql does; a clickhouse section beside it is read and not selected") { directory { dir =>
+    val loaded = Config.load(file(dir, valid(dir)))
+    assertEquals((loaded.store, loaded.clickhouse), (StoreConfig.Postgresql(loaded.postgresql.getOrElse(fail("the section database"))), None))
+    assertEquals(Config.load(file(dir, set(valid(dir), "storage", Json.fromString("postgresql")))), loaded)
+    val both = Config.load(file(dir, set(valid(dir), "clickhouse", unreachable(dir))))
+    assertEquals((both.store, both.postgresql), (loaded.store, loaded.postgresql))
+    assertEquals(both.clickhouse, Some(ClickHouseConfig(ponygirls.clickhouse.Endpoint(java.net.URI.create("http://127.0.0.1:1"), "haystack_synthetic", "synthetic",
+      Some(dir.resolve("clickhouse.password"))), 120.seconds)))
+  } }
+  test("storage clickhouse selects the clickhouse section: the endpoint, its password file if it names one, and a start wait of 120 seconds unless it configures one; the database section may be absent, and beside it is read and not selected") { directory { dir =>
+    def load(json: Json): Config = Config.load(file(dir, json))
+    val selected = load(onClickHouse(valid(dir), unreachable(dir)))
+    val section = selected.clickhouse.getOrElse(fail("the section clickhouse"))
+    assertEquals((selected.store, section.startWait, section.startWait), (StoreConfig.ClickHouse(section), ponygirls.clickhouse.ClickHouseWait.defaultBound, 120.seconds))
+    assertEquals(selected.postgresql, load(valid(dir)).postgresql)
+    assertEquals(load(onClickHouse(valid(dir), unreachable(dir, "startWaitMs" -> Json.fromInt(1000)))).clickhouse.map(_.startWait), Some(1.second))
+    val alone = load(onClickHouse(valid(dir).mapObject(_.remove("database")), clickhouse("https://clickhouse.test:8443/", "haystack", "haystack")))
+    assertEquals((alone.postgresql, alone.clickhouse.map(_.endpoint), alone.store), (None, Some(ponygirls.clickhouse.Endpoint(java.net.URI.create("https://clickhouse.test:8443/"), "haystack", "haystack", None)),
+      StoreConfig.ClickHouse(alone.clickhouse.get)))
+    // check-config reads no store: nothing listens at either endpoint.
+    assertEquals(captured("check-config", file(dir, onClickHouse(valid(dir), unreachable(dir))).toString), (ExitCode.Success, "", ""))
+  } }
+  test("the password file of the clickhouse section expands $CREDENTIALS_DIRECTORY/ as the other files do") { directory { dir =>
+    val path = file(dir, onClickHouse(valid(dir).mapObject(_.remove("database")), clickhouse("http://127.0.0.1:1", "haystack", "haystack", "passwordFile" -> Json.fromString("$CREDENTIALS_DIRECTORY/clickhouse-password"))))
+    assertEquals(MainFixtures.child(dir, Vector.empty, Map("CREDENTIALS_DIRECTORY" -> dir.toString), ChildExitBound, "check-config", path.toString), (0, Nil, ""))
+    // Without the directory the reference has no meaning.
+    assertEquals(captured("check-config", path.toString), (ExitCode.Error, ConfigFault, ""))
+  } }
+  Vector[(String, Json => Json)](
+    "storage names no store this server has" -> (set(_, "storage", Json.fromString("mysql"))),
+    "storage in another spelling" -> (set(_, "storage", Json.fromString("ClickHouse"))),
+    "storage empty" -> (set(_, "storage", Json.fromString(""))),
+    "storage null" -> (set(_, "storage", Json.Null)),
+    "storage not a string" -> (set(_, "storage", Json.True)),
+    "storage clickhouse without the clickhouse section" -> (set(_, "storage", Json.fromString("clickhouse"))),
+    "storage postgresql without the database section" -> (json => set(json, "storage", Json.fromString("postgresql")).mapObject(_.remove("database"))),
+    "no storage and no database section" -> (_.mapObject(_.remove("database")))
+  ).foreach { (name, change) =>
+    test(s"a configuration is refused as a configuration fault, at check-config too: $name") { directory { dir =>
+      val path = file(dir, change(valid(dir)))
+      assertEquals(intercept[Fault](Config.load(path)).code, "config")
+      assertEquals(captured("check-config", path.toString), (ExitCode.Error, ConfigFault, ""))
+    } }
+  }
+  Vector[(String, Path => Json)](
+    "not an object" -> (_ => Json.fromString("http://127.0.0.1:8123")),
+    "null" -> (_ => Json.Null),
+    "without url" -> (unreachable(_).mapObject(_.remove("url"))),
+    "without database" -> (unreachable(_).mapObject(_.remove("database"))),
+    "without user" -> (unreachable(_).mapObject(_.remove("user"))),
+    "url not a string" -> (unreachable(_, "url" -> Json.fromInt(8123))),
+    "url that is no URL" -> (unreachable(_, "url" -> Json.fromString("not a url"))),
+    "url without a scheme" -> (unreachable(_, "url" -> Json.fromString("127.0.0.1:8123"))),
+    "url of another scheme" -> (unreachable(_, "url" -> Json.fromString("jdbc:clickhouse://127.0.0.1:8123"))),
+    "url without a host" -> (unreachable(_, "url" -> Json.fromString("http:///haystack"))),
+    "url with credentials" -> (unreachable(_, "url" -> Json.fromString("http://user:secret@127.0.0.1:8123"))),
+    "url with a path" -> (unreachable(_, "url" -> Json.fromString("http://127.0.0.1:8123/haystack"))),
+    "url with a query" -> (unreachable(_, "url" -> Json.fromString("http://127.0.0.1:8123/?database=haystack"))),
+    "url with port 0" -> (unreachable(_, "url" -> Json.fromString("http://127.0.0.1:0"))),
+    "url with a port beyond 65535" -> (unreachable(_, "url" -> Json.fromString("http://127.0.0.1:65536"))),
+    "database that is no name" -> (unreachable(_, "database" -> Json.fromString("haystack-production"))),
+    "database empty" -> (unreachable(_, "database" -> Json.fromString(""))),
+    "user empty" -> (unreachable(_, "user" -> Json.fromString(""))),
+    "user not a string" -> (unreachable(_, "user" -> Json.fromInt(1))),
+    "password file that is not absolute" -> (unreachable(_, "passwordFile" -> Json.fromString("clickhouse.password"))),
+    "password file null" -> (unreachable(_, "passwordFile" -> Json.Null)),
+    "start wait below a second" -> (unreachable(_, "startWaitMs" -> Json.fromInt(999))),
+    "start wait beyond an hour" -> (unreachable(_, "startWaitMs" -> Json.fromInt(3600001))),
+    "start wait not a number" -> (unreachable(_, "startWaitMs" -> Json.fromString("1000"))),
+    "a member the section does not have" -> (unreachable(_, "passwordFiel" -> Json.fromString("/run/secrets/clickhouse"))),
+    "a limit of the engine" -> (unreachable(_, "limits" -> Json.obj("unitSeconds" -> Json.fromInt(120))))
+  ).foreach { (name, section) =>
+    test(s"a clickhouse section is refused as a configuration fault, at check-config too, whichever store is selected: $name") { directory { dir =>
+      Vector(onClickHouse(valid(dir), section(dir)), set(valid(dir), "clickhouse", section(dir))).foreach { json =>
+        val path = file(dir, json)
+        assertEquals(intercept[Fault](Config.load(path)).code, "config")
+        assertEquals(captured("check-config", path.toString), (ExitCode.Error, ConfigFault, ""))
+      }
+    } }
+  }
+  test("a database section beside storage clickhouse is validated as it is when it is selected") { directory { dir =>
+    Vector("database/jdbcUrl" -> Json.fromString("jdbc:postgresql://secret:password@localhost/test"), "database/limits/maxConnections" -> Json.fromInt(0),
+        "database/limits/startWaitMs" -> Json.fromInt(999), "database/limits" -> Json.Null, "database" -> Json.Null).foreach { (key, value) =>
+      val path = file(dir, onClickHouse(set(valid(dir), key, value), unreachable(dir)))
+      intercept[Exception](Config.load(path))
+      assertEquals(Main.run(List("check-config", path.toString)).unsafeRunSync(), ExitCode.Error, key)
+    }
+  } }
+  test("a ClickHouse server that is away is waited for until clickhouse.startWaitMs, then the start fails the database-wait stage with what the wait met and without the URL; the database section beside it is not asked") { directory { dir =>
+    Vector("migrate", "serve").foreach { command =>
+      val started = System.nanoTime()
+      assertEquals(captured(command, file(dir, onClickHouse(valid(dir), unreachable(dir, "startWaitMs" -> Json.fromInt(1000)))).toString),
+        (ExitCode.Error, "haystack database-wait code=clickhouse-unreachable\nhaystack failure stage=database-wait code=clickhouse-unreachable error=ClickHouseWaitFailure message=\"database-wait-timeout\"\n", ""), command)
+      assert((System.nanoTime() - started).nanos >= 1.second, command)
+    }
   } }
   test("an unusable config path or serve's listen host fails the config stage before anything starts") { directory { dir =>
     assertEquals(captured("serve", "config\u0000.json"),
