@@ -12,8 +12,10 @@ import scala.util.{Failure,Random,Success,Try,Using}
   * the storage ports): over generated inputs, what it computes in SQL is what the backend-neutral definitions say. Each
   * case names its definition. The first four ask PostgreSQL the expressions as the adapters write them; the others ask
   * the production adapters ([[PostgresSearch]], [[PostgresArchiveIndex]]) over a store the case ingested and published,
-  * and apply the definition to what the case stored. PostgreSQL only: the in-memory indexes apply the definitions
-  * themselves, and what a page is beside these rules is the contracts' of both stores (SearchIndexContract).
+  * and apply the definition to what the case stored; the last two ask PostgresExpressionHintStore and
+  * [[PostgresActivity]], whose orders are the same text order, over rows their fixtures plant. PostgreSQL only: the
+  * in-memory indexes apply the definitions themselves, and what a page is beside these rules is the contracts' of both
+  * stores (SearchIndexContract).
   *
   * Every generator is seeded, so a case's inputs are the same in every run; the ids a store gives its sessions are not,
   * and no input is derived from one. A case compares every input before it fails: its failure says how many inputs it
@@ -966,4 +968,78 @@ final class SearchRulesPostgresTest extends munit.FunSuite {
     assertEquals(rows.map(_.head.id).toSet,heads.keySet,measured)
     assert(states==5 && expressions.size>300 && some>170,measured)
   }}
+
+  test("specified: the values PostgresExpressionHintStore reads are in the order of their folds and then of themselves, both by TextOrder.codePoints, for generated tags") {
+    val g=new Generator(20261226L)
+    // Tags of the archive's values of mixed case (so many are of one fold) and generated ones; a head's own, and those of its publication.
+    def value(): String = if(g.chance(3)) g.pick(archiveValues) else g.text(orderAlphabet,1,4)
+    val heads=List.tabulate(12)(index => HintTestData.head(index+1,"a",s"hinted-$index",List("project"),List.fill(g.between(5,40))(value()),List.fill(g.between(0,20))(value()).distinct))
+    // Another owner's head, which the reader may not read, holds tags of its own.
+    val foreign=HintTestData.head(100,"b","hinted-private",List("project"),List("private only"),List("private generated"))
+    PostgresAdapter.hintsDatabase(HintTestData.seed.copy(heads=heads:+foreign,jobs=Nil,reports=Nil,disabled=Set.empty,shared=Set.empty)) { (_,db) =>
+      val store=new PostgresExpressionHintStore(db,new PostgresArchive(db,Fixtures.config()),java.time.Clock.fixed(HintTestData.now,java.time.ZoneOffset.UTC))
+      val stored=heads.flatMap(head => head.current.metadata.tags++head.publishedTags).distinct
+      // ExpressionHintStore.read: the candidates by their folds and then by themselves.
+      def defined(prefix: String): List[String] = stored.filter(tag => TextFold.fold(tag).startsWith(TextFold.fold(prefix))).sortBy(tag => (TextFold.fold(tag),tag))(using Ordering.Tuple2(using TextOrder.codePoints,TextOrder.codePoints))
+      val prefixes=""::List.fill(60)(g.slice(g.pick(stored.toVector),2)).distinct
+      val differing=new Differences
+      var listed=0
+      for(prefix <- prefixes; limit <- List(1000,5)) {
+        val wanted=defined(prefix).take(limit); listed+=wanted.size
+        Try(store.read("a",HintTestData.archive,Some(HintField.Tag),prefix,limit)) match {
+          case Failure(error) => differing.add(s"prefix ${show(prefix)}, limit $limit: PostgreSQL failed with $error")
+          case Success(found) => if(found.values!=wanted) {
+            val place=found.values.zip(wanted).indexWhere(_!=_) match { case -1 => math.min(found.values.size,wanted.size); case at => at }
+            differing.add(s"prefix ${show(prefix)}, limit $limit: ${found.values.size} values and ${wanted.size}; at place $place PostgreSQL ${found.values.lift(place).fold("nothing")(show)}, definition ${wanted.lift(place).fold("nothing")(show)}")
+          }
+        }
+      }
+      val all=defined("")
+      val folds=all.groupBy(TextFold.fold).values.count(_.size>1)
+      val units=all!=stored.sortBy(tag => (TextFold.fold(tag),tag))
+      val measured=s"${all.size} tags of ${heads.size} heads, $folds folds that several tags share; ${prefixes.size} prefixes under two limits, $listed values listed; the order of UTF-16 units ${if(units) "orders them otherwise" else "orders them alike"}"
+      assertEquals(differing.result,none,measured)
+      assert(all.size>200 && folds>8 && units && listed>400 && !all.exists(_.startsWith("private")),measured)
+    }
+  }
+
+  test("specified: PostgresActivity pages collectors by their ids, and jobs by the fold of a text sort key, in TextOrder.codePoints") {
+    val g=new Generator(20261236L)
+    val ids=Iterator.continually(g.text(orderAlphabet,1,4)).distinct.take(150).toList
+    // A job's reason is its sort key under the fold; one job in eight has none, and many share a fold.
+    val reasons=List.fill(70)(Option.when(!g.chance(8))(if(g.chance(3)) g.pick(archiveValues) else g.text(foldAlphabet,1,4)))
+    val heads=reasons.indices.toList.map(index => ActivityTestData.head(index+1,"a",1,s"job/$index",false))
+    val jobs=reasons.zipWithIndex.map { (reason,index) => val planted=ActivityTestData.job(index+1001,index+1,1,ActivityTestData.target,JobState.Failed,None); planted.copy(info=planted.info.copy(error=reason)) }
+    PostgresAdapter.activity(ActivityTestData.Seed(heads,jobs,ids.map(ActivityTestData.report("a",_,0)),Set.empty,ActivityTestData.now)) { index =>
+      val differing=new Differences
+      var pages=0
+      /** Every page of a read from its first, by its cursors. */
+      def paged[A](page: Option[String] => (List[A],Option[String])): List[A] = {
+        val out=List.newBuilder[A]; var cursor=Option.empty[String]; var more=true
+        while(more) { val (rows,next)=page(cursor); out++=rows; cursor=next; pages+=1; more=next.nonEmpty && pages<2000 }
+        out.result()
+      }
+      // A head's namespace is its collector where no report names one: these ids are collectors too.
+      val collectors=ids++heads.map(_.namespace)
+      for(direction <- SortDirection.all; limit <- List(100,7)) {
+        val order=if(direction==SortDirection.Asc) TextOrder.codePoints else TextOrder.codePoints.reverse
+        def place=s"$direction, pages of $limit"
+        Try(paged(cursor => { val page=index.summary(ActivityTestData.user,ActivityQuery("",ActivityCollectorSort.CollectorId,direction,cursor,limit)); (page.collectors.map(_.collectorId),page.nextCursor) })) match {
+          case Failure(error) => differing.add(s"collectors $place: PostgreSQL failed with $error")
+          case Success(found) => val wanted=collectors.sorted(using order); if(found!=wanted) differing.add(s"collectors $place: ${found.size} ids and ${wanted.size}; at place ${found.zip(wanted).indexWhere(_!=_)} PostgreSQL ${found.zip(wanted).find(_!=_).fold("the same")((stored,defined) => s"${show(stored)}, definition ${show(defined)}")}")
+        }
+        // The jobs by the folds of their reasons, a job without one last in both directions, jobs of one fold by their ids.
+        val wanted=jobs.sortBy(job => (job.info.error.map(TextFold.fold),job.info.id.toString))(using Ordering.Tuple2(using TextOrder.absentLast(order),Ordering.String)).map(_.info.id)
+        Try(paged(cursor => { val page=index.jobs("a",ActivityJobsQuery(None,ActivityJobScope.All,"",ActivityJobSort.Reason,direction,cursor,limit)); (page.jobs.map(_.job.id),page.nextCursor) })) match {
+          case Failure(error) => differing.add(s"jobs $place: PostgreSQL failed with $error")
+          case Success(found) => if(found!=wanted) differing.add(s"jobs $place: ${found.size} jobs and ${wanted.size}; from place ${found.zip(wanted).indexWhere(_!=_)} PostgreSQL and the definition differ")
+        }
+      }
+      val keys=reasons.flatten.map(TextFold.fold)
+      val units=collectors.sorted!=collectors.sorted(using TextOrder.codePoints) && keys.sorted!=keys.sorted(using TextOrder.codePoints)
+      val measured=s"${collectors.size} collectors and ${jobs.size} jobs (${reasons.count(_.isEmpty)} without a reason, ${keys.size-keys.distinct.size} with the fold of a job before them) in both directions, $pages pages; the order of UTF-16 units ${if(units) "orders both otherwise" else "orders one of them alike"}"
+      assertEquals(differing.result,none,measured)
+      assert(collectors.size==220 && reasons.count(_.isEmpty)>3 && keys.size-keys.distinct.size>8 && units && pages>80,measured)
+    }
+  }
 }
