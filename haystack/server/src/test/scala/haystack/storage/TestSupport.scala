@@ -292,6 +292,18 @@ object ClickHouseStorageAdapter extends StorageAdapter {
       * acknowledged (a unit commits by one), and the units that ended without one: nothing of those exists. Read
       * while no unit is in progress. */
     def counts: Vector[Int] = Vector(statements.get, opened.get, committed.get, opened.get - committed.get)
+    private val named = new java.util.concurrent.ConcurrentLinkedQueue[String]
+    /** Every statement the engine gave the wire, in order, each by what it is ([[Observed.name]]). */
+    def sent: Vector[String] = named.asScala.toVector
+    private val gone = new java.util.concurrent.atomic.AtomicReference(Option.empty[WireRequest => Boolean])
+    private val lost = new AtomicBoolean(false)
+    /** From the first statement that `matches` on, nothing of this engine reaches the server and nothing is answered:
+      * what a server process that was killed at that statement leaves. The store is of no use afterwards. */
+    def cut(matches: WireRequest => Boolean): Unit = gone.set(Some(matches))
+    private val interposed = new java.util.concurrent.atomic.AtomicReference(Option.empty[(WireRequest => Boolean, () => Unit)])
+    /** Before each statement that `matches` is sent, `effect` runs to its end, on the engine's thread: what another
+      * process does between two statements of this one. */
+    def interpose(matches: WireRequest => Boolean)(effect: () => Unit): Unit = interposed.set(Some((matches, effect)))
     private val asked = new java.util.concurrent.ConcurrentLinkedQueue[(List[String], Observed.Read)]
     /** How each statement that read `kind` asked for its rows, in the order they were sent. */
     def reads(kind: String): Vector[Observed.Read] = asked.asScala.toVector.collect { case (kinds, read) if kinds.contains(kind) => read }
@@ -301,10 +313,13 @@ object ClickHouseStorageAdapter extends StorageAdapter {
     def send(request: WireRequest): WireAnswer = {
       // The three kinds a session's rows are of are what the sessions table is to PostgreSQL.
       if (sessionsLost.get && Observed.kinds(request).exists(Observed.Sessions)) throw WireLost(WireLost.Reason.Connection)
+      if (lost.get || gone.get.exists(_(request))) { lost.set(true); throw WireLost(WireLost.Reason.Connection) }
+      interposed.get.filter(_._1(request)).foreach(_._2())
       val waiting = held.get
       waiting.filter(_._1(request)).foreach { (_, arrived, release) =>
         if (held.compareAndSet(waiting, None)) { arrived.countDown(); Engines.await(release) }
       }
+      named.add(Observed.name(request))
       val text = request.query.collectFirst { case ("query", text) => text }.getOrElse(new String(request.body, java.nio.charset.StandardCharsets.UTF_8))
       statements.incrementAndGet()
       if (text.startsWith(Observed.OpeningRead)) opened.incrementAndGet()
@@ -337,6 +352,33 @@ object ClickHouseStorageAdapter extends StorageAdapter {
         else parameters.get("param_limit").flatMap(_.toLongOption).fold(Point)(Range(_))
       }
     }
+    /** A statement of the engine as itself. */
+    val Opening = "opening read"
+    val Block = "block"
+    val ReadBack = "read-back"
+    val Staged = "staged INSERT"
+    val Created = "CREATE TABLE"
+    def text(request: WireRequest): String = request.query.collectFirst { case ("query", text) => text }.getOrElse(new String(request.body, java.nio.charset.StandardCharsets.UTF_8))
+    /** What a statement is: one of the names above; a read of rows of `control` as `<how> of <kinds>` ([[key]],
+      * [[range]], [[tables]]); anything else by the beginning of its text. */
+    def name(request: WireRequest): String = {
+      val statement = text(request)
+      val read = kinds(request)
+      if (statement.startsWith(OpeningRead)) Opening
+      else if (statement == Commit) Block
+      else if (statement.startsWith("SELECT groupArray(commit_id) AS holders")) ReadBack
+      else if (statement.startsWith("INSERT INTO retrieval_")) Staged
+      else if (statement.startsWith("CREATE TABLE IF NOT EXISTS")) Created
+      else if (read.nonEmpty) Read.of(request) match {
+        case Read.Point => key(read.head)
+        case Read.Range(limit) => range(read.head, limit)
+        case Read.Tables => tables(read*)
+      }
+      else statement.take(48)
+    }
+    def key(kind: String): String = s"key of $kind"
+    def range(kind: String, limit: Long): String = s"range of $kind, $limit"
+    def tables(kinds: String*): String = s"statement over ${kinds.mkString(", ")}"
     /** The kinds of `control` a statement reads: of a point or a range read, and of the tables of an adapter's own. */
     def kinds(request: WireRequest): List[String] = request.query.collect { case (name, kind) if name == "param_kind" || name.startsWith("param_snapshot_kind_") => kind }
   }
