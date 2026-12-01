@@ -16,7 +16,6 @@ import scala.concurrent.duration.*
   * from the server. */
 final class ClickHouseAccountFaultSuite extends munit.FunSuite {
   import Synthetic.{declared, head, state, users}
-  override val munitTimeout: FiniteDuration = 3.minutes
 
   private val clock = Clock.fixed(Instant.parse("2026-01-01T00:00:00Z"), ZoneOffset.UTC)
   private val policy = IndexingPolicy(defaultEnabled = true, allowOptIn = true, allowOptOut = true)

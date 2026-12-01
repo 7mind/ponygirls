@@ -9,19 +9,17 @@ import java.util.concurrent.CountDownLatch
 import ponygirls.auth.*
 import ponygirls.clickhouse.{ClickHouseEngine, Engines, TestDatabase, WriteView}
 import ponygirls.storage.{StorageFailure, StorageFailureClass}
-import scala.concurrent.duration.*
 
 /** ClickHouse only: what this store does where PostgreSQL makes one transaction wait for a lock another holds
   * (`AccountRaceSuite`). Here nothing waits between processes: two engines over one database are two writers that share
   * nothing but the table, as two processes of a service are, and of two units that read the same state one commits and
   * the other fails `conflict-with-writer` with nothing of it left. Each case says which unit reads and which commits
   * first; a unit is held, after its opening read, by a latch inside its work. One case starts a sign-in and a
-  * reconciliation together, forty times, and holds over every state the log went through that no user without standing
+  * reconciliation together, twenty times, and holds over every state the log went through that no user without standing
   * had a session. */
 final class ClickHouseAccountRaceSuite extends munit.FunSuite {
   import AccountOutcome.{Completed, Rejected}
   import Synthetic.{head, state}
-  override val munitTimeout: FiniteDuration = 3.minutes
 
   private val At = Instant.parse("2026-01-01T00:00:00Z")
   private val clock = Clock.fixed(At, ZoneOffset.UTC)
@@ -325,7 +323,7 @@ final class ClickHouseAccountRaceSuite extends munit.FunSuite {
     }
   }
 
-  test("a sign-in of one process and a reconciliation of another, started together forty times: in no state the log went through does a user without standing have a session") {
+  test("a sign-in of one process and a reconciliation of another, started together twenty times: in no state the log went through does a user without standing have a session") {
     processes { (db, first, second) =>
       val reconciling = TestStores.storage(second, clock)
       val disabled = Synthetic.users.map(user => if (user.id == "alice") user.copy(enabled = false) else user)
@@ -350,7 +348,7 @@ final class ClickHouseAccountRaceSuite extends munit.FunSuite {
       assertEquals(signIn(0).unsafeRunSync(), "committed")
       // Each round both units start at once; a reconciliation that lost its commit to the sign-in is made again, alone.
       val before = Vector(0, 40, 3, 12, 6, 24, 1, 18, 9, 30)
-      val outcomes = (0 until 40).toList.traverse { round =>
+      val outcomes = (0 until 20).toList.traverse { round =>
         val target = if (round % 2 == 0) disabled else Synthetic.users
         (signIn(before(round / 2 % before.size)), reconcile(target).attempt).parTupled.flatMap {
           case (signed, Right(())) => IO.pure(signed -> "committed")

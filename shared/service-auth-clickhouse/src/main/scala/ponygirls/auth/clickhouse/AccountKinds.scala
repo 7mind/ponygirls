@@ -37,13 +37,7 @@ object AccountKinds {
   val ImperativeUser = "account.imperative-user"
   /** The pending invitations and resets (`ponygirls_imperative_enrollments`). Key: the enrollment id. */
   val Enrollment = "account.enrollment"
-  /** The indexing preferences (`ponygirls_indexing_preferences`). Key: `<service>/<owner key>`, where `<service>` is the
-    * service's name in the preferences (`manure`, `haystack`, `chronicle`, `blabber`). Besides the body, for another
-    * adapter's own statement at a snapshot: `s1` the account's choice and `s2` the administrator's override, each
-    * `inherit`, `enabled` or `disabled`, and `n1` the epoch. The override decides, then the choice, then the service's
-    * default. */
+  /** The indexing preferences (`ponygirls_indexing_preferences`). Key: `<service>/<owner key>`. Besides the body, the
+    * typed columns hold the preference for a statement of another adapter: [[IndexingPreferenceLayout]]. */
   val IndexingPreference = "account.indexing-preference"
-
-  /** `<service>/`: the keys of one service's indexing preferences. */
-  def preferencePrefix(service: String): String = service + "/"
 }
