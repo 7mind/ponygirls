@@ -1,8 +1,8 @@
 package blabber.http
 
 import blabber.api
-import blabber.domain.{FaultReason, Limits, Message, Syntax}
-import blabber.storage.{ChatReads, ChatStore, ChatTransaction, MemoryChatStore}
+import blabber.domain.{CallerStanding, FaultReason, Limits, Message, Syntax}
+import blabber.storage.{ChatReads, ChatStore, ChatTransaction, MemoryChatStore, Pending, SessionPull}
 import blabber.support.{ChatSuite, Fixtures, ForwardingTransaction}
 import cats.effect.IO
 import cats.syntax.all.*
@@ -437,6 +437,7 @@ final class HttpSuite extends ChatSuite {
   private final class BrokenStore(text: String) extends ChatStore {
     def transaction[A](work: ChatTransaction => A): IO[A] = IO.raiseError(new IllegalStateException(text))
     def read[A](work: ChatReads => A): IO[A] = IO.raiseError(new IllegalStateException(text))
+    def pull(pull: SessionPull, judge: CallerStanding => Unit): IO[Option[Pending]] = IO.raiseError(new IllegalStateException(text))
   }
 
   test("an unexpected failure is unavailable, with a fixed message and a log line that names only its class") {

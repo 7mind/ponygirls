@@ -1,12 +1,14 @@
 package blabber.support
 
+import blabber.domain.CallerStanding
 import blabber.storage.*
 import cats.effect.IO
 import java.time.Instant
 import java.util.concurrent.atomic.{AtomicInteger, AtomicReference}
 import ponygirls.storage.{StorageFailure, StorageFailureClass}
 
-/** The entry of a chat store that a case makes fail. */
+/** The entry of a chat store that a case makes fail: the units of work that may write, a pull among them
+  * (`Transaction`), or those that only read (`Read`). */
 enum StoreEntry { case Transaction, Read }
 /** Where a failure of the store falls. */
 enum FailurePoint {
@@ -49,6 +51,14 @@ final class FailingChatStore(inner: ChatStore) extends ChatStore {
   })
   def transaction[A](work: ChatTransaction => A): IO[A] = unit(StoreEntry.Transaction, inner.transaction[A])(work)
   def read[A](work: ChatReads => A): IO[A] = unit(StoreEntry.Read, inner.read[A])(work)
+  /** A pull is armed and counted with the units that may write. Refused, its rule runs to its end in a unit of work of
+    * the inner store that then fails, so that nothing of it exists; failed after its commit, it is the inner store's
+    * pull, recorded, and the caller is not told. */
+  def pull(pull: SessionPull, judge: CallerStanding => Unit): IO[Option[Pending]] = IO.defer(take(StoreEntry.Transaction) match {
+    case Some((failure, FailurePoint.Refused)) => PullRule.asUnit(work => inner.transaction { view => work(view); throw failure })(pull, judge)
+    case Some((failure, FailurePoint.AfterCommit)) => inner.pull(pull, judge) *> IO.raiseError(failure)
+    case None => inner.pull(pull, judge)
+  })
 }
 object FailingChatStore {
   /** Each class of the stores' common vocabulary, as a store raises it. */
@@ -79,6 +89,7 @@ final class RowByRowExpiryStore(inner: ChatStore) extends ChatStore {
     }
   }))
   def read[A](work: ChatReads => A): IO[A] = inner.read(work)
+  def pull(pull: SessionPull, judge: CallerStanding => Unit): IO[Option[Pending]] = inner.pull(pull, judge)
 }
 object RowByRowExpiryStore {
   /** How many messages of a room one call looks at: more than a case stores. */
