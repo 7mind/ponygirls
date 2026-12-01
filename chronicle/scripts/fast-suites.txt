@@ -6,6 +6,7 @@ chronicle.AnnotationContinuationDummyTest
 chronicle.ApiVersionCompatibilityTest
 chronicle.ArchiveDummyTest
 chronicle.ArchiveExpressionTest
+chronicle.ArchiveIndexDummyTest
 chronicle.ClaimFactsTest
 chronicle.ClaimOrderAnnotationContinuationDummyTest
 chronicle.ClaimOrderColumnsDummyTest

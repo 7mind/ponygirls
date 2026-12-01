@@ -8,6 +8,11 @@ import org.http4s.client.Client
 import java.util.UUID
 import scala.collection.mutable.ListBuffer
 
+/** PostgreSQL-only: every case runs through Mcp and Application (slice F5), and the three about the text of a query
+  * assert PostgreSQL's lexical language (websearch syntax, phrases, OR, minus, what earns lexical credit in hybrid),
+  * which the port leaves to a backend (owner decision Q254). What the port fixes of the last two cases (tags as exact
+  * conjunctive filters over source and generation tags, facets as counts of distinct sessions, the 100 values of the
+  * highest counts) runs on both stores in SearchIndexContract. */
 class McpSearchGuidanceTest extends munit.FunSuite {
   private val vector=ProblemPublicationFixtures.vector
   private def string(value: String): Json=Json.fromString(value)

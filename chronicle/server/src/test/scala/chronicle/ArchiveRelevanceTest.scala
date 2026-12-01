@@ -8,6 +8,14 @@ import java.nio.charset.StandardCharsets.UTF_8
 import java.time.Clock
 import java.util.{Base64,UUID}
 
+/** PostgreSQL-only, every case, for two reasons that its cases share. Each runs through Application, which takes
+  * Database and Auth until slice F5 and so has no in-memory leg. And most assert PostgreSQL's ranking, which the port
+  * leaves to a backend (owner decision Q254): the order of rows that text operands selected (operand coverage, the
+  * nearest vector, a literal with a semantic match), and the reciprocal ranks as numeric text in a cursor of version 3.
+  * What the port fixes of a relevance-ordered page runs on both stores in ArchiveIndexContract: its rows, count and
+  * provenance are the column-ordered page's in every mode, its pages repeat and skip nothing, a preference without a
+  * text operand that is not negated changes nothing, and its cursor names its rule and is refused by any other order or
+  * rule. That a malformed cursor fails before a vector is asked for is Application's, and stays here. */
 class ArchiveRelevanceTest extends munit.FunSuite {
   private final class QueryEmbedder extends Embedder {
     var queries=List.empty[String]

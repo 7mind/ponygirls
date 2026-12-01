@@ -50,4 +50,21 @@ final class MemorySearchRulesTest extends munit.FunSuite {
     assertEqualsDouble(hybrid(near),1.0/61,1e-15); assertEqualsDouble(hybrid(middle),1.0/62+1.0/61,1e-15); assertEqualsDouble(hybrid(far),1.0/63+1.0/62,1e-15)
     assertEquals(scored(SearchMode.Hybrid,"bridge").map(_._1),List(middle,far,near))
   }}
+
+  test("the archive's ranking: a row's score is the number of pairs of a text operand that is not negated and a leg that selected it, before recency; a relevance cursor carries the score under the rule's name") { withStore { s =>
+    val older=publish(s,List("needle amber"),List(List(1.0,0.0,0.0)),title="older",time=Some("2026-01-01T00:00:00Z"))
+    val newer=publish(s,List("needle"),List(List(0.0,1.0,0.0)),title="newer",time=Some("2026-02-01T00:00:00Z"))
+    val newest=publish(s,List("amber"),List(List(0.0,1.0,0.0)),title="newest",time=Some("2026-03-01T00:00:00Z"))
+    def rows(expression: String,limit: Int=100): ArchiveResult = {
+      val q=ArchiveQuery(expression,ArchiveSort.LastTimestamp,SortDirection.Desc,None,limit,true); val parsed=ArchiveExpression.parse(expression)
+      s.archiveIndex.browse("a",q,parsed,if(parsed.mode==SearchMode.Lexical) Nil else parsed.textOperands.map(ArchiveVector(_,List(1.0,0.0,0.0))))
+    }
+    assertEquals(rows("mode:lexical (needle OR amber)").rows.map(_.head.id),List(older,newest,newer),"two operands held, then one each by recency")
+    assertEquals(rows("mode:lexical (needle OR NOT amber)").rows.map(_.head.id),List(newer,older),"a negated operand adds nothing")
+    assertEquals(rows("mode:hybrid needle").rows.map(_.head.id),List(newer,older,newest),"literal and window are two legs: 2, 2, 1, whatever the distance")
+    val cursor=io.circe.parser.parse(new String(java.util.Base64.getUrlDecoder.decode(rows("mode:lexical (needle OR amber)",1).nextCursor.get),java.nio.charset.StandardCharsets.UTF_8)).toOption.get.hcursor
+    assertEquals(cursor.get[Int]("version"),Right(4)); assertEquals(cursor.get[String]("ranking"),Right("chronicle-memory/operand-evidence-count/v1"))
+    assertEquals(cursor.downField("last").downN(0).as[String],Right("2"))
+    assertEquals(s.archiveIndex.ranking,MemorySearch.ranking); assertNotEquals(MemorySearch.ranking.name,PostgresArchiveIndex.ranking.name)
+  }}
 }

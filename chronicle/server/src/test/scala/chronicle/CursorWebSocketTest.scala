@@ -16,7 +16,10 @@ import java.util.UUID
 import java.util.concurrent.{CompletableFuture,CompletionStage,LinkedBlockingQueue,TimeUnit}
 import scala.concurrent.duration.*
 
-final class CursorWebSocketTest extends munit.FunSuite {
+final /** PostgreSQL-only: real WebSocket frames through Http, a browser session of Auth and Application (slice F5). That a
+  * cursor over a key without a bound stays within a frame is ArchiveIndexContract's on both stores ("admitted unbounded
+  * ... keys page in transport-sized envelopes"); the Activity cursors are ActivityContract's. */
+class CursorWebSocketTest extends munit.FunSuite {
   import ApplicationFixture.{call,database,ingest}
   override val munitTimeout=45.seconds
   test("BG GoodCommunication regression: long-title Archive and Activity continuations pass the unchanged real WebSocket frame guard") {

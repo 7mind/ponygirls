@@ -6,6 +6,13 @@ import java.util.UUID
 import ponygirls.auth.{IndexingChoice,IndexingPreferenceSql,IndexingPreferences,IndexingService}
 
 /** The SQL policy and each read policy boundary run against one owned PostgreSQL database. */
+/** PostgreSQL-only, each case for what it arranges: the first an administrator's override, profiles written by SQL, the
+  * adapter's exact search and a second configuration; the second the legacy revision layout and a hint index; the
+  * third Activity and the status read of a parked job; the fourth the session reads of an owner whose indexing is off,
+  * which the in-memory archive does not model yet (slices F2 and F4). What the ports fix of an owner's indexing choice
+  * for search and for the archive runs on both stores: SearchIndexContract ("the owner's indexing choice gates the
+  * corpus", "a read fails unavailable when an owner's indexing is switched while it runs") and ArchiveIndexContract
+  * ("an owner whose indexing is off keeps its heads in the archive by their metadata"). */
 final class IndexingReadPolicyTest extends munit.FunSuite {
   private val vector=List(1.0,0.0,0.0)
   private val filter=SearchFilter(None,None,None,None,Nil)

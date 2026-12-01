@@ -5,6 +5,9 @@ import io.circe.Json
 import java.util.{Base64,UUID}
 import java.nio.charset.StandardCharsets.UTF_8
 
+/** What only PostgreSQL has of the archive index: the SQL twins of two predicates, corpora written by SQL beyond the
+  * candidate bound, and the plans of its statements. The cases that assert what the port fixes (fields, text
+  * operands, column orders, cursors and their anchors, provenance) run on both stores in ArchiveIndexContract. */
 class ArchiveIndexTest extends munit.FunSuite {
   private def database(f: (Config,Database,PostgresArchive,PostgresArchiveIndex) => Unit): Unit = {
     if(!sys.env.contains("CHRONICLE_TEST_JDBC")) { Check(!sys.env.contains("CHRONICLE_REQUIRE_POSTGRES"),"test","PostgreSQL required"); assume(false,"PostgreSQL explicitly skipped: use scripts/test-postgres.sh") }
@@ -38,76 +41,20 @@ class ArchiveIndexTest extends munit.FunSuite {
     }
     values.result()
   }
-  test("BG GoodCommunication specified: all raw HEAD rows browse by actual message time without publication/profile availability") { database { (config,db,archive,index) =>
-    val first=snapshot(List("older conversation")); val older=first.copy(messages=first.messages.map(_.copy(timestamp=Some("2026-01-01T00:00:00Z"))),metadata=first.metadata.copy(endedAt=Some("2026-10-26T00:00:00Z")))
-    val newer=snapshot(List("newer conversation")).copy(messages=List(Message("m0",None,"user","newer conversation",Some("2026-02-01T00:00:00Z"),0)))
-    val newest=archive.ingest("a",newer); val oldest=archive.ingest("a",older)
-    val page=browse(index,"a",query("",ArchiveSort.LastTimestamp,SortDirection.Desc,None,100))
-    assertEquals(page.total,2L); assertEquals(page.rows.map(_.head.id),List(newest.sessionId,oldest.sessionId))
-    assertEquals(page.rows.map(_.publishedView),List(None,None)); assert(page.rows.forall(_.head.view.generationId.isEmpty))
-    assertEquals(page.textScope,ArchiveTextScope.ExactLexical); assertEquals(page.annChunkLimitPerOperand,None)
-    assertEquals(page.rows.last.lastTimestamp,Some("2026-01-01T00:00:00Z"))
-  }}
-  test("BG GoodCommunication specified: exact literals preserve phrase/message boundaries, long words, wildcard characters and Unicode overlap") { database { (config,db,archive,index) =>
-    val request=snapshot(List("alpha","beta","x"*4090+"Needle Boundary"+"z"*5000,"j"*20000+"longwordneedle"+"j"*1000,"literal %_\\.*","x"*3500+"K"*512+"z"*4000))
-    val out=archive.ingest("a",request)
-    def matches(expression: String): Long = browse(index,"a",query("mode:lexical "+expression,ArchiveSort.LastTimestamp,SortDirection.Desc,None,100)).total
-    assertEquals(matches("alpha AND beta"),1L)
-    assertEquals(matches("\"alpha beta\""),0L)
-    assertEquals(matches("\"needle boundary\""),1L)
-    assertEquals(matches("longwordneedle"),1L)
-    assertEquals(matches(Json.fromString("%_\\.*").noSpaces),1L)
-    assertEquals(matches(Json.fromString("k"*512).noSpaces),1L)
-    val literal=matches("%_")
-    assertEquals(literal,1L)
-    assertEquals(browse(index,"b",query("mode:lexical (alpha OR NOT alpha)",ArchiveSort.Title,SortDirection.Asc,None,100)).total,0L)
-    assertEquals(archive.locateMessage("a",out.sessionId,ContentView(1,None),"m5").position,5)
-  }}
-  test("BG GoodCommunication specified: full Boolean metadata predicates and user filters never broaden live ACL") { database { (config,db,archive,index) =>
-    val first=snapshot(List("needlealpha")).copy(metadata=snapshot(List("unused")).metadata.copy(project=Some("ProjectA"),gitBranch=Some("Main"),model=Some("ModelA"),tags=List("work")))
-    val visible=archive.ingest("a",first)
-    archive.ingest("b",snapshot(List("needlebeta")))
-    def count(expression: String): Long = browse(index,"a",query(expression,ArchiveSort.Title,SortDirection.Asc,None,100)).total
-    assertEquals(count("mode:lexical (user:b OR user:a) project:projecta branch:main model:modela tag:WORK"),1L)
-    assertEquals(count("mode:lexical (user:b OR needlebeta)"),0L)
-    assertEquals(count("mode:lexical NOT (project:other AND needlealpha)"),1L)
-    assertEquals(count("mode:lexical NOT project:ProjectA"),0L)
-    assertEquals(count("mode:lexical (needlealpha OR NOT needlealpha)"),1L)
-    assertEquals(count("mode:lexical needlealpha AND NOT needlealpha"),0L)
-    val shared=UUID.randomUUID()
-    db.transaction { c => Sql.exec(c,"INSERT INTO ch_groups VALUES(?,'a','shared')",shared); Sql.exec(c,"INSERT INTO ch_members VALUES(?,'a'),(?,'b')",shared,shared) }
-    assertEquals(count("mode:lexical (user:b OR needlealpha)"),2L)
-    db.transaction(c => Sql.exec(c,"UPDATE ch_users SET enabled=false WHERE id='b'"))
-    assertEquals(count("mode:lexical (user:b OR needlealpha)"),1L)
-    assertEquals(browse(index,"a",query("user:a",ArchiveSort.Title,SortDirection.Asc,None,100)).rows.head.head.id,visible.sessionId)
-  }}
-  test("BG GoodCommunication specified: agent predicates partition visible HEADs by identity, including absent and null subagent IDs") { database { (config,db,archive,index) =>
-    def ingest(owner: String,subagent: Option[String],title: String,format: SourceFormat) = {
-      val base=snapshot(List("agent needle"))
-      val raw=Json.obj("parentSession"->Json.fromString("parent"),"title"->Json.fromString(title)).noSpaces+"\n"
-      archive.ingest(owner,base.copy(source=base.source.copy(format=format,subagentId=subagent),metadata=base.metadata.copy(title=title),files=List(RawFile("source.jsonl",Wire.hash(raw),raw)),digest=Wire.hash(raw)))
-    }
-    val missing=ingest("a",None,"subagent worker",SourceFormat.Claude)
-    val main=ingest("a",None,"subagent helper",SourceFormat.Pi)
-    val child=ingest("a",Some("child"),"main session",SourceFormat.Codex)
-    ingest("b",Some("private-child"),"main private",SourceFormat.Pi)
-    // Missing-key SQL semantics are tested without inventing a browseable malformed wire record.
+  // PostgreSQL-only: the SQL twin of AgentKind.classify over a stored source without the key, which no ingest writes.
+  // The predicate's meaning over the heads a reader sees is ArchiveIndexContract's.
+  test("BG GoodCommunication specified: the agent predicate's SQL classifies a source without a subagentId key as main") { database { (config,db,archive,index) =>
+    val base=snapshot(List("agent needle"))
+    val missing=archive.ingest("a",base.copy(source=base.source.copy(format=SourceFormat.Claude,subagentId=None)))
     db.transaction { c =>
       val sql=AgentKind.sql("source",AgentKind.Main)
       val classified=Sql.one(c,s"SELECT $sql FROM (SELECT source-'subagentId' AS source FROM ch_revision_info WHERE session_id=?) candidate",missing.sessionId)(_.getBoolean(1)).get
       assert(classified)
     }
-    def ids(expression: String): Set[UUID] = all(index,expression,ArchiveSort.Title,SortDirection.Asc,1).map(_.head.id).toSet
-    assertEquals(ids("agent:MAIN"),Set(missing.sessionId,main.sessionId))
-    assertEquals(ids("agent:subagent"),Set(child.sessionId))
-    assertEquals(ids("NOT agent:main"),ids("agent:subagent"))
-    assertEquals(ids("NOT agent:subagent"),ids("agent:main"))
-    assertEquals(ids("agent:main AND agent:subagent"),Set.empty[UUID])
-    assertEquals(ids("agent:main OR agent:subagent"),Set(missing.sessionId,main.sessionId,child.sessionId))
-    assertEquals(ids("mode:lexical agent:subagent needle"),Set(child.sessionId))
-    assertEquals(ids("agent:main format:claude"),Set(missing.sessionId))
   }}
-  test("BG GoodCommunication specified: recorded yolo profiles match exact authorized root claims without relabeling archives") { database { (config,db,archive,index) =>
+  // PostgreSQL-only: the SQL twin of RecordedYoloProfile.fromRootId over the shared cases. The predicate's meaning over
+  // the heads a reader sees is ArchiveIndexContract's.
+  test("BG GoodCommunication specified: the recorded yolo profile's SQL derives the profile of every shared case") { database { (config,db,archive,index) =>
     RecordedYoloProfileTest.cases.filterNot(_.rootId.contains('\u0000')).foreach { fixture =>
       db.transaction { c =>
         val source=io.circe.Json.obj("discoveryRootId"->io.circe.Json.fromString(fixture.rootId))
@@ -115,106 +62,8 @@ class ArchiveIndexTest extends munit.FunSuite {
         assertEquals(actual,fixture.profile,fixture.rootId)
       }
     }
-    def ingest(owner: String,root: String) = {
-      val base=snapshot(List("profile needle"))
-      archive.ingest(owner,base.copy(source=base.source.copy(discoveryRootId=root),metadata=base.metadata.copy(title="yolo:Foo",tags=List("yolo-profile:Foo"))))
-    }
-    val upper=ingest("a","yolo:Foo"); val lower=ingest("a","yolo:foo"); val native=ingest("a","native")
-    ingest("b","yolo:Foo")
-    def ids(expression: String): Set[UUID] = all(index,expression,ArchiveSort.Title,SortDirection.Asc,1).map(_.head.id).toSet
-    assertEquals(ids("yolo-profile:Foo"),Set(upper.sessionId))
-    assertEquals(ids("yolo-profile:foo"),Set(lower.sessionId))
-    assertEquals(ids("yolo-profile:FOO"),Set.empty[UUID])
-    assertEquals(ids("NOT (yolo-profile:Foo OR yolo-profile:foo)"),Set(native.sessionId))
-    assertEquals(ids("mode:lexical yolo-profile:Foo needle"),Set(upper.sessionId))
-    assertEquals(ids("user:b yolo-profile:Foo"),Set.empty[UUID])
   }}
-  test("BG GoodCommunication specified: every global header sort pages with stable UUID ties and nulls last") { database { (config,db,archive,index) =>
-    (0 until 7).foreach { number =>
-      val base=snapshot(List.fill(number+1)("message"))
-      archive.ingest("a",base.copy(metadata=base.metadata.copy(title=if(number<3) "tie" else s"title-$number",project=if(number%2==0) Some(s"project-$number") else None,gitBranch=Some(s"branch-${7-number}"),model=if(number%3==0) None else Some(s"model-$number"),tags=if(number%3==0) Nil else List(s"tag-$number"))))
-    }
-    ArchiveSort.all.foreach { sort => List(SortDirection.Asc,SortDirection.Desc).foreach { direction =>
-      val complete=browse(index,"a",query("",sort,direction,None,100)).rows
-      val pages=all(index,"",sort,direction,2)
-      assertEquals(pages.map(_.head.id),complete.map(_.head.id),s"sort=$sort direction=$direction")
-      assertEquals(pages.map(_.head.id).distinct.size,7)
-    }}
-    val first=browse(index,"a",query("",ArchiveSort.Title,SortDirection.Asc,None,2))
-    assertEquals(intercept[DomainError](browse(index,"a",query("project:p",ArchiveSort.Title,SortDirection.Asc,first.nextCursor,2))).code,"invalid")
-  }}
-  List(ArchiveSort.Title,ArchiveSort.Project,ArchiveSort.Branch,ArchiveSort.Producer,ArchiveSort.Model).foreach { sort =>
-    test(s"BG GoodCommunication regression: admitted unbounded $sort keys page in transport-sized envelopes in both directions") { database { (config,db,archive,index) =>
-      val longKey="X"*50000
-      def metadata(base: Metadata,value: String): Metadata = sort match {
-        case ArchiveSort.Title => base.copy(title=value)
-        case ArchiveSort.Project => base.copy(project=Some(value))
-        case ArchiveSort.Branch => base.copy(gitBranch=Some(value))
-        case ArchiveSort.Producer => base.copy(producer=value)
-        case ArchiveSort.Model => base.copy(model=Some(value))
-        case _ => throw new AssertionError("unbounded metadata sort required")
-      }
-      (0 until 2).foreach { _ =>
-        val request=snapshot(List("small message"))
-        archive.ingest("a",request.copy(metadata=metadata(request.metadata,longKey)))
-      }
-      List(SortDirection.Asc,SortDirection.Desc).foreach { direction =>
-        val first=query("",sort,direction,None,1)
-        val page=browse(index,"a",first)
-        assert(page.nextCursor.nonEmpty)
-        val next=first.copy(cursor=page.nextCursor)
-        val envelope=Wire.encode(ClientEnvelope.codecJson,ClientEnvelope(UUID.randomUUID(),Operation.Archive(next))).noSpaces.getBytes(UTF_8)
-        assert(envelope.length<=Http.socketFrameBytes,s"sort=$sort direction=$direction envelope=${envelope.length} frame=${Http.socketFrameBytes}")
-        assertEquals(all(index,"",sort,direction,1).map(_.head.id),browse(index,"a",first.copy(limit=100)).rows.map(_.head.id))
-      }
-    }}
-  }
-  private def changeCursor(cursor: String)(f: Json => Json): String =
-    Base64.getUrlEncoder.withoutPadding.encodeToString(f(Wire.parse(new String(Base64.getUrlDecoder.decode(cursor),UTF_8))).noSpaces.getBytes(UTF_8))
 
-  test("BG GoodCommunication specified: referenced archive keys retain their original revision and reject drift, missing anchors and foreign rows") { database { (config,db,archive,index) =>
-    val original=snapshot(List("first")).copy(metadata=Fixtures.snapshot().metadata.copy(title="a"))
-    val first=archive.ingest("a",original)
-    val secondRequest=snapshot(List("second")); val second=archive.ingest("a",secondRequest.copy(metadata=secondRequest.metadata.copy(title="b")))
-    val q=query("",ArchiveSort.Title,SortDirection.Asc,None,1)
-    val cursor=browse(index,"a",q).nextCursor.get
-    archive.ingest("a",original.copy(requestId=UUID.randomUUID(),expectedRevision=1,metadata=original.metadata.copy(title="z")))
-    assertEquals(browse(index,"a",q.copy(cursor=Some(cursor))).rows.head.head.id,second.sessionId)
-    def altered(revision: Int,hash: String): String = changeCursor(cursor)(_.mapObject(_.add("last",Json.arr(Json.fromInt(revision),Json.fromString(hash)))))
-    val hash=Wire.parse(new String(Base64.getUrlDecoder.decode(cursor),UTF_8)).hcursor.downField("last").as[List[Json]].toOption.get(1).asString.get
-    assertEquals(intercept[DomainError](browse(index,"a",q.copy(cursor=Some(altered(2,hash))))).code,"conflict")
-    assertEquals(intercept[DomainError](browse(index,"a",q.copy(cursor=Some(altered(99,hash))))).code,"conflict")
-    assertEquals(intercept[DomainError](browse(index,"a",q.copy(cursor=Some(altered(1,"0"*64))))).code,"conflict")
-    val foreign=archive.ingest("b",original.copy(requestId=UUID.randomUUID()))
-    val forged=changeCursor(cursor)(_.mapObject(_.add("id",Json.fromString(foreign.sessionId.toString))))
-    assertEquals(intercept[DomainError](browse(index,"a",q.copy(cursor=Some(forged)))).code,"conflict")
-    db.transaction(c => Sql.exec(c,"UPDATE ch_sources SET tombstone=true WHERE id=?",first.sessionId))
-    assertEquals(intercept[DomainError](browse(index,"a",q.copy(cursor=Some(cursor)))).code,"conflict")
-  }}
-  test("BG GoodCommunication specified: referenced cursor resolution rechecks live group visibility") { database { (config,db,archive,index) =>
-    val request=snapshot(List("shared"))
-    archive.ingest("b",request.copy(metadata=request.metadata.copy(title="a")))
-    archive.ingest("a",snapshot(List("owned")).copy(metadata=request.metadata.copy(title="b")))
-    val group=UUID.randomUUID()
-    db.transaction { c =>
-      Sql.exec(c,"INSERT INTO ch_groups VALUES(?,'a','shared')",group)
-      Sql.exec(c,"INSERT INTO ch_members VALUES(?,'a'),(?,'b')",group,group)
-    }
-    val q=query("",ArchiveSort.Title,SortDirection.Asc,None,1)
-    val cursor=browse(index,"a",q).nextCursor.get
-    db.transaction(c => Sql.exec(c,"DELETE FROM ch_members WHERE group_id=? AND user_id='b'",group))
-    assertEquals(intercept[DomainError](browse(index,"a",q.copy(cursor=Some(cursor)))).code,"conflict")
-  }}
-  test("BG GoodCommunication regression: oversized numeric cursor positions are rejected before SQL execution") { database { (config,db,archive,index) =>
-    (1 to 2).foreach { _ =>
-      val request=snapshot(List("timestamp"))
-      archive.ingest("a",request.copy(metadata=request.metadata.copy(startedAt=Some("2026-01-01T00:00:00Z"))))
-    }
-    val q=query("",ArchiveSort.LastTimestamp,SortDirection.Asc,None,1)
-    val cursor=browse(index,"a",q).nextCursor.get
-    val oversized=changeCursor(cursor)(_.mapObject(_.add("last",Json.fromString("1e1000000"))))
-    assertEquals(intercept[DomainError](browse(index,"a",q.copy(cursor=Some(oversized)))).code,"invalid")
-  }}
   private def seed(config: Config,db: Database,size: Int,published: Boolean): Unit = {
     val request=snapshot(List("needlealpha")); val snapshotJson=Wire.encode(IngestRequest.codecJson,request).noSpaces
     val messageJson=Wire.encode(Message.codecJson,request.messages.head).noSpaces
@@ -234,6 +83,7 @@ class ArchiveIndexTest extends munit.FunSuite {
       }
     }
   }
+  // PostgreSQL-only: its 1,105 sources are rows written by SQL, which no port writes that fast.
   test("BG GoodCommunication specified: raw browsing and Hybrid literal membership remain unbounded beyond ANN1000") { database { (config,db,archive,index) =>
     seed(config,db,1105,false)
     val rows=all(index,"",ArchiveSort.LastTimestamp,SortDirection.Desc,100)
@@ -246,24 +96,7 @@ class ArchiveIndexTest extends munit.FunSuite {
     val complement=browse(index,"a",query("mode:semantic NOT absent",ArchiveSort.LastTimestamp,SortDirection.Desc,None,100))
     assertEquals(complement.total,1105L); assert(complement.rows.forall(_.matchedView.isEmpty))
   }}
-  test("BG GoodCommunication specified: stale published ANN and current literal provenance stay separate and immutable") { database { (config,db,archive,index) =>
-    val original=snapshot(List("antecedent")); val out=archive.ingest("a",original)
-    val claim=archive.claim(Set(config.profile),ClaimScope.AllOwners,300).get
-    val chunk=Fragments.split(original.messages).head.copy(sessionId=out.sessionId,tags=List("annotation-work"))
-    assert(archive.publish(claim,List(IndexedChunk(chunk,List(1.0,0.0,0.0)))))
-    val published=archive.session("a",out.sessionId).view
-    val next=snapshot(List("successor")).copy(source=original.source,expectedRevision=1)
-    archive.ingest("a",next)
-    val semantic=browse(index,"a",query("mode:semantic unrelated",ArchiveSort.LastTimestamp,SortDirection.Desc,None,100)).rows.head
-    assertEquals(semantic.head.revision,2); assertEquals(semantic.head.metadata,next.metadata)
-    assertEquals(semantic.head.view,ContentView(2,None)); assertEquals(semantic.publishedView,Some(published)); assertEquals(semantic.matchedView,Some(published))
-    assertEquals(Wire.encode(ArchiveRow.codecJson,semantic).hcursor.get[Option[String]]("publishedFormat"),Right(Some("ContextAwareProblems")))
-    assert(semantic.tags.contains("annotation-work"))
-    val hybrid=browse(index,"a",query("successor",ArchiveSort.LastTimestamp,SortDirection.Desc,None,100)).rows.head
-    assertEquals(hybrid.matchedView,Some(ContentView(2,None)))
-    assertEquals(archive.messages("a",out.sessionId,0,100,semantic.matchedView).messages.head.text,"antecedent")
-    assertEquals(archive.messages("a",out.sessionId,0,100,hybrid.matchedView).messages.head.text,"successor")
-  }}
+  // PostgreSQL-only: a corpus written by SQL, planner settings of the connection and the statement's plan.
   test("BG GoodCommunication specified: required metadata-only subtrees restrict candidate SQL before limit under exact scan control; mixed Boolean syntax does not") { database { (config,db,archive,index) =>
     seed(config,db,1100,true)
     val target=snapshot(List("far candidate")).copy(metadata=snapshot(List("unused")).metadata.copy(project=Some("target"),tags=List("keep")))
@@ -305,6 +138,7 @@ class ArchiveIndexTest extends munit.FunSuite {
     assert(candidateScanFirst("abcd"),"multi-trigram literal must scan head candidates before the corpus join")
     assert(!candidateScanFirst("aaaa"),"single-trigram literal must keep the per-session probe")
   }}
+  // PostgreSQL-only: the plan of the adapter's statement over a poisoned raw row.
   test("Perf GoodCommunication: empty metadata projection does not touch100MiB raw snapshot or message payloads") { database { (config,db,archive,index) =>
     val out=archive.ingest("a",snapshot(List("tiny visible message")))
     // Explicitly poison only the owned raw fixture, retaining the thin projected read surface.

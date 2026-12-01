@@ -6,6 +6,9 @@ import cats.effect.unsafe.implicits.global
 import java.time.Clock
 import java.util.UUID
 
+/** PostgreSQL-only: every case runs through Application (which operation asks a model, which scope a read needs, what
+  * is validated before an embedding), and Application takes Database and Auth until slice F5. The archive's own
+  * answers are ArchiveIndexContract's on both stores. */
 class ArchiveApplicationTest extends munit.FunSuite {
   private final class FailingEmbedder extends Embedder {
     var queries=0
