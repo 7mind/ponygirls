@@ -18,6 +18,16 @@ in {
             ExecStart = policy.start;
             Restart = "on-failure";
             RestartSec = 5;
+            # A start attempt that failed and will be tried again does not pass through `failed`: the start jobs of
+            # the keys' units, and of what requires those, stay queued and run when an attempt succeeds. Without
+            # this the first failed attempt ends them (`dependency`), and the attempt that succeeds starts the
+            # server alone.
+            RestartMode = "direct";
+            # That mode also keeps a death of the server from those units: systemd then restarts the server alone.
+            # So whenever the server's process has ended, every key's unit that is up or starting is restarted (and
+            # with it, by its `Requires`, what requires that key): stopped at once, started again after the server.
+            # A unit that is down, by hand or after a stop of the server, is left down.
+            ExecStopPost = "-${pkgs.systemd}/bin/systemctl --user --no-block try-restart ponygirls-clickhouse-database-*.service";
             # What the provider's script refuses (a state root that is not its own) is not tried again: it exits 1.
             RestartPreventExitStatus = 1;
             UMask = "0077";

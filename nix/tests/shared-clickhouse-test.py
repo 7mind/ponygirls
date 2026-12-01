@@ -16,7 +16,10 @@ from pathlib import Path
 import re
 import secrets
 import shutil
+import signal
 import socket
+import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -141,6 +144,53 @@ def refused_init(root, reason, prepare, manifest=None):
     return status == 1 and f'shared ClickHouse provider failed: {reason};' in output and before == after, f'{status} {output!r}'
 
 
+# `init` in a process that kills itself right after its Nth step on the file system (a directory made, a file opened,
+# synced, linked or unlinked): what such a death leaves is on the disk as a real one leaves it, no cleanup having run.
+INTERRUPTED = r'''
+import importlib.util, io, json, os, signal, sys
+spec = importlib.util.spec_from_file_location('provider', sys.argv[1])
+provider = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(provider)
+limit, done = int(sys.argv[3]), 0
+def counted(function):
+    def call(*arguments, **named):
+        global done
+        result = function(*arguments, **named)
+        done += 1
+        if done == limit:
+            os.kill(os.getpid(), signal.SIGKILL)
+        return result
+    return call
+for module, name in ((os, 'mkdir'), (os, 'open'), (os, 'fdopen'), (os, 'fsync'), (os, 'link'), (os, 'unlink'), (io, 'open')):
+    setattr(module, name, counted(getattr(module, name)))
+provider.initialize(json.loads(sys.argv[2]))
+'''
+
+
+def interrupted_inits(root):
+    """`init` of a new state root, killed after each of its steps in turn: for each, the names it left in the root,
+    whether a marker it left is whole, and whether the provider's `init` then completes the root."""
+    text, left = 'clickhouse-26.10\n', []
+    for limit in range(1, 100):
+        state = root / f'interrupted-{limit}'
+        cfg = dict(MANIFEST, stateDirectory=str(state))
+        died = subprocess.run([sys.executable, '-c', INTERRUPTED, os.environ['CH_PROVIDER'], json.dumps(cfg), str(limit)], capture_output=True, timeout=60)
+        if died.returncode == 0:
+            return left
+        if died.returncode != -signal.SIGKILL:
+            raise AssertionError(f'init ended otherwise than by its own kill at step {limit}: {died}')
+        names = sorted(path.name for path in state.iterdir()) if state.exists() else []
+        marker = state / 'ponygirls-provider-v1'
+        whole = not marker.exists() or marker.read_text() == text
+        manifest = root / f'interrupted-{limit}.json'
+        manifest.write_text(json.dumps(cfg))
+        again = subprocess.run([sys.executable, os.environ['CH_PROVIDER'], 'init', str(manifest)], capture_output=True, text=True, timeout=60)
+        completed = (again.returncode == 0 and marker.read_text() == text and (state / 'data').is_dir()
+            and len((state / 'admin-password').read_text().strip()) == 64 and state.stat().st_mode & 0o777 == 0o700)
+        left.append({'step': limit, 'names': names, 'whole': whole, 'completed': completed, 'said': again.stderr.strip()})
+    raise AssertionError('init did not end within a hundred steps')
+
+
 class Recorder(http.server.BaseHTTPRequestHandler):
     """A listener that is not the server: it answers nothing with success and keeps what it was sent."""
     seen = []
@@ -177,6 +227,20 @@ def main():
             and lane.state.stat().st_mode & 0o777 == 0o700 and secret.stat().st_mode & 0o777 == 0o600, output)
         kept = secret.read_bytes()
         check('init-again-changes-nothing', run('init')[0] == 0 and secret.read_bytes() == kept and marker.read_text() == 'clickhouse-26.10\n')
+        # A start that dies anywhere in init: the marker is there whole or not at all, and the next start goes on.
+        left = interrupted_inits(root)
+        check('init-killed-at-any-step-leaves-no-partial-marker', all(entry['whole'] for entry in left), [entry for entry in left if not entry['whole']])
+        check('init-after-one-killed-at-any-step-completes-the-root', all(entry['completed'] for entry in left), [entry for entry in left if not entry['completed']])
+        temporary = lambda entry, name: any(found.startswith('.' + name + '.') for found in entry['names'])
+        shapes = {
+            'before-the-marker-with-its-temporary': lambda e: 'ponygirls-provider-v1' not in e['names'] and temporary(e, 'ponygirls-provider-v1'),
+            'marked-with-the-temporary-still-there': lambda e: 'ponygirls-provider-v1' in e['names'] and temporary(e, 'ponygirls-provider-v1'),
+            'marked-without-data': lambda e: 'ponygirls-provider-v1' in e['names'] and 'data' not in e['names'],
+            'data-without-the-administrator-secret': lambda e: 'data' in e['names'] and 'admin-password' not in e['names'],
+            'secret-with-its-temporary-still-there': lambda e: 'admin-password' in e['names'] and temporary(e, 'admin-password'),
+        }
+        check('init-was-killed-at-every-point-of-its-sequence', all(any(shape(entry) for entry in left) for shape in shapes.values()),
+            ([name for name, shape in shapes.items() if not any(shape(entry) for entry in left)], [(entry['step'], entry['names']) for entry in left]))
         check('unmarked-state-root-refused', *refused_init(root, 'refusing adoption of an unmarked state root', lambda state: (state / 'data').mkdir(parents=True, mode=0o700) or state.chmod(0o700)))
         def foreign(text):
             def prepare(state):
@@ -362,21 +426,42 @@ def main():
         lane.as_admin(f'ALTER USER {user} HOST ANY')
         status, output = run('provision', subject)
         check('user-is-bound-to-this-host-again', status == 0 and lane.as_admin(f"SELECT host_names, host_ip, host_names_like FROM system.users WHERE name = '{user}'") == "['localhost']\t[]\t[]", output)
+        # The last field: whether the user's own view of its settings shows the change (a setting or a constraint
+        # that reached it), which the provider asks as the user beside what it reads as the administrator.
         nonconforming = [
-            ('a-quota', f'CREATE QUOTA probe FOR INTERVAL 1 hour MAX queries = 1000000 TO {user}', 'DROP QUOTA probe'),
-            ('a-quota-for-all', 'CREATE QUOTA probe FOR INTERVAL 1 hour MAX queries = 1000000 TO ALL', 'DROP QUOTA probe'),
-            ('a-row-policy', f'CREATE ROW POLICY probe ON {database}.control USING 1 TO ALL', f'DROP ROW POLICY probe ON {database}.control'),
-            ('a-setting-of-the-user', f'ALTER USER {user} SETTINGS max_threads = 1', f'ALTER USER {user} SETTINGS NONE'),
-            ('a-constraint-of-the-user', f'ALTER USER {user} SETTINGS max_execution_time = 20 READONLY', f'ALTER USER {user} SETTINGS NONE'),
-            ('a-role', f'CREATE ROLE probe; GRANT probe TO {user}', 'DROP ROLE probe'),
+            ('a-quota', f'CREATE QUOTA probe FOR INTERVAL 1 hour MAX queries = 1000000 TO {user}', 'DROP QUOTA probe', False),
+            ('a-quota-for-all', 'CREATE QUOTA probe FOR INTERVAL 1 hour MAX queries = 1000000 TO ALL', 'DROP QUOTA probe', False),
+            ('a-row-policy', f'CREATE ROW POLICY probe ON {database}.control USING 1 TO ALL', f'DROP ROW POLICY probe ON {database}.control', False),
+            ('a-setting-of-the-user', f'ALTER USER {user} SETTINGS max_threads = 1', f'ALTER USER {user} SETTINGS NONE', True),
+            ('a-constraint-of-the-user', f'ALTER USER {user} SETTINGS max_execution_time = 20 READONLY', f'ALTER USER {user} SETTINGS NONE', True),
+            ('a-role', f'CREATE ROLE probe; GRANT probe TO {user}', 'DROP ROLE probe', False),
+            # Bound from the profile's side: nothing of these is recorded with the user.
+            ('a-settings-profile-bound-to-the-user', f'CREATE SETTINGS PROFILE probe SETTINGS max_threads = 1 TO {user}', 'DROP SETTINGS PROFILE probe', True),
+            ('a-settings-profile-bound-to-all', 'CREATE SETTINGS PROFILE probe SETTINGS max_threads = 1 TO ALL', 'DROP SETTINGS PROFILE probe', True),
+            ('a-constraint-of-a-profile-bound-to-all', 'CREATE SETTINGS PROFILE probe SETTINGS max_execution_time = 20 READONLY TO ALL', 'DROP SETTINGS PROFILE probe', True),
+            ('a-filter-of-a-profile-bound-to-the-user', f"CREATE SETTINGS PROFILE probe SETTINGS filter = '1' TO {user}", 'DROP SETTINGS PROFILE probe', True),
         ]
-        for name, change, undo in nonconforming:
+        seen = {}
+        for name, change, undo, reaches_settings in nonconforming:
             for statement in change.split('; '):
                 lane.as_admin(statement)
             status, output = run('provision', subject)
+            # The provider's own question to the user's settings, alone: it must not depend on the administrator's view.
+            seen[name] = provider.plain_settings(provider.Server(lane.config), user, lane.password(subject)) if hasattr(provider, 'plain_settings') else None
             lane.as_admin(undo)
             check(f'provisioning-refuses-{name}', status == 1 and 'provisioned database or user is not as this provider leaves them' in output, output)
-        check('provisioning-passes-once-they-are-gone', run('provision', subject)[0] == 0)
+        check('the-user-itself-sees-every-setting-and-constraint-that-reached-it', seen == {name: not reaches for name, _, _, reaches in nonconforming}, seen)
+        # Bound to all but the key's user, or to the administrator alone, nothing is bound to the key: it conforms.
+        for name, change, undo in [
+                ('a-settings-profile-for-all-but-the-user', f'CREATE SETTINGS PROFILE probe SETTINGS max_threads = 1 TO ALL EXCEPT {user}', 'DROP SETTINGS PROFILE probe'),
+                ('a-quota-for-all-but-the-user', f'CREATE QUOTA probe FOR INTERVAL 1 hour MAX queries = 1000000 TO ALL EXCEPT {user}', 'DROP QUOTA probe'),
+                ('a-settings-profile-of-the-administrator', f'CREATE SETTINGS PROFILE probe SETTINGS max_threads = 1 TO {admin_user}', 'DROP SETTINGS PROFILE probe')]:
+            lane.as_admin(change)
+            status, output = run('provision', subject)
+            other = lane.provider('provision', keys[1])[0]
+            lane.as_admin(undo)
+            check(f'provisioning-passes-with-{name}', status == 0 and other == (0 if name.endswith('administrator') else 1), (status, other, output))
+        check('provisioning-passes-once-they-are-gone', run('provision', subject)[0] == 0 and provider.plain_settings(provider.Server(lane.config), user, lane.password(subject)))
 
         # A password that does not match is a failure, never a rotation.
         file = Path(lane.config['databases'][subject]['passwordFile'])
