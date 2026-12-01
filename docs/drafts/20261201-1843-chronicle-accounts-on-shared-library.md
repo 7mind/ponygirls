@@ -31,7 +31,7 @@ again:
 | 12 statements outside the account code read `ch_users` | R `Activity.scala:145`, `IndexProfiles.scala:37,40,50,83`, `ClaimOrder.scala:108`, `RetryFailedJobs.scala:31`, `CollectorProgress.scala:12`, `Database.scala:262,434,449`, `ExpressionHints.scala:171` |
 | 34 statements name `ch_sessions` or `ch_tokens`, 17 each, 8 join `ch_users` | R `ch_sessions`: `Auth.scala:69,74,75,79,80,88,89,106,161,208,214,228,232,259,441`, `PostgresLifecycle.scala:93,105`. `ch_tokens`: `Auth.scala:224,237,266,267,269,274,275,276,366`, `StaticTokens.scala:33,35,39,42,45` (two statements),`47,50`. With `ch_users`: `Auth.scala:75,79,80,208,224,366`, `PostgresLifecycle.scala:93,105` |
 | `currentBrowser` is re-checked at 13 call sites | R `RunAuthorization.scala:27`, `Auth.scala:239,250,253,260,313,323,336,345,355`, `Application.scala:27,37`, `RawStream.scala:55` |
-| about 69 places of raw SQL in nine suites, three lock cases | H 100 lines in 30 test files name one of the two tables: 32 resets (`TRUNCATE`) in 23 files, 38 that set state up, 21 that assert on rows, 6 that match SQL text or DDL, and 3 lock statements (PBS:164, AHT:207, AHT:301) which five test sites use (PBS:177, 196, 243; AHT:170, 294). The 68 lines that are not resets are in 14 files |
+| about 69 places of raw SQL in nine suites, three lock cases | H 100 lines in 30 test files name one of the two tables: 32 resets (`TRUNCATE`) in 25 files, 38 that set state up, 21 that assert on rows, 6 others (four match the text of a statement), and 3 lock statements (PBS:164, AHT:207, AHT:301) which five test sites use (PBS:177, 196, 243; AHT:170, 294). The 68 lines that are not resets are in 14 files |
 
 ## 1. The target
 
@@ -90,8 +90,7 @@ Per-service choices are one value, `AccountRules`, given where a service builds 
 the other three call today keep their signatures and mean `AccountRules.standard`, which is today's behaviour, so no
 line of their main sources changes (D; the library's own convention is "no default: each service states its choice",
 R AP:`shared/service-auth/README.md:301`, `DeclarativeAccounts.scala:79`; the existing signatures are that statement
-for the three). Working names
-throughout.
+for the three). Names of new things are working names.
 
 What the other three see is the same for every extension below unless a row says otherwise: **their rules are the
 standard ones, their behaviour does not change, and their tables gain three columns** (section 5).
@@ -176,7 +175,8 @@ standard ones, their behaviour does not change, and their tables gain three colu
   (they list `None`, R AP:`Declared.scala:102`) and a token removed by a start stays valid in every other process
   until it restarts. Building those around digest files needs rows again. The cost of rows in the library is one
   operation, one repository call and two fields (below).
-- **Port sentence.** `installManaged(tokens)`, in the unit of an installation, under the directory's exclusion and the
+- **Port sentence.** The installation takes the managed tokens with the declared directory (the part is called
+  `installManaged` below), under the directory's exclusion and, in the installation's one call of the lock order, the
   exclusion of every owner it changes: each token of the list is added, or written again with its digest, name and
   scopes, its creation time kept, and is active; a managed token that the list no longer has is removed; issued
   tokens stay. Refused `config` before any write: an id or a digest that an issued token holds, two of the list
@@ -277,8 +277,9 @@ trait AccountEffects {
     AP:`ImperativeAccounts.scala:72-75`).
   - **`live(users, credential)`** on the reads (new there; R exists as AP:`Accounts.scala:194-198` and
     `AccountSessions.live`). The 13 re-checks are this call, judged by the credential's kind.
-  - **`grant(users, secret)`** on the reads: the bearer's credential with its token's scopes and `managed`, from the
-    same row as `bearer` (one read, I).
+  - **`grant`** on the reads, by the secret and by the credential: a bearer's credential with its token's scopes and
+    `managed`, from the same row as `bearer` (no further read, I). A token's job mutation reads it again after
+    `hold`, for the right it acts by.
   - **`endSession(users, session)`**: a sign-out by the credential, for callers that hold no secret (the WebSocket's
     `Logout`, R `Auth.scala:441`); `logout(users, secret)` exists.
   - **An installation that sweeps**, `AccountRules.installation = Sweeping` (the standard is `Scoped`, today's).
@@ -288,7 +289,8 @@ trait AccountEffects {
     order. This is the start's rule "the browser sessions of every disabled user and every session past its end are
     deleted" (R `ArchiveLifecycle.scala:92`, `PostgresLifecycle.scala:105`), which the scoped installation does not
     keep for imperative owners (R AP:`Accounts.scala:84-88`: "imperative owners have none and are never touched").
-- **The cases that block on locks today, and what they block on after** (H for the tests):
+- **The cases that block on locks today, and what they block on after** (H for the tests; the first three are
+  the ones a test holds a lock for, the other three are read from the code):
 
 | Case | Today | After |
 |---|---|---|
@@ -303,7 +305,16 @@ trait AccountEffects {
   memory: one unit at a time. ClickHouse: nothing waits; the unit that commits second fails `conflict-with-writer`
   (R AP:`shared/service-auth-clickhouse/README.md:55,136-138`).
 - **The lock order** (R design D22, `docs/drafts/20261117-2040-self-signup-admin-enrollment-design.md:760-772`) is
-  kept: a start takes the directory, then its whole owner set in one call. Chronicle's units name one owner.
+  kept: a start takes the directory, then its whole owner set in one call (the owners whose fingerprints change,
+  whose sessions the sweep ends and whose managed tokens change). Chronicle's units name one owner.
+- **The order against Chronicle's own rows** (D). A unit takes its owners' exclusion before it writes a row of
+  `ch_users`. So the start writes the projection after the library's installation has returned, not in the rule
+  that runs before it. Otherwise a mutation that holds its owner's exclusion and waits for a `ch_users` row the
+  start has written, and the start waiting for that owner's exclusion, would wait for each other. Today the order
+  is the other way round and also one order: user rows first (R `Auth.scala:83`). What the move does not change: a
+  start beside a serving process holds tables its migrations altered until its first phase ends, and a mutation
+  that waits for one of them while it holds what the start needs ends at a lock timeout, on either side, as today
+  (R `PostgresLifecycle.scala:17-18`).
 
 ### 2.10 Summary
 
@@ -313,7 +324,7 @@ trait AccountEffects {
 | token id | `AccountRules.tokenIds` | - | - | - | nothing |
 | disabled owner's tokens | `AccountRules.disabledOwnerTokens` | - | - | - | nothing |
 | a session's end | liveness, `AccountRepository.now` | column `expires_at` | field | field, layout 2 | column; always null |
-| managed tokens | `installManaged`, `AccountRules.bearerForm` | column `managed`, `updateToken` | field | field, layout 2 | column; always false |
+| managed tokens | the installation's managed part, `AccountRules.bearerForm` | column `managed`, `updateToken` | field | field, layout 2 | column; always false |
 | limit over both | follows from the rows | - | - | - | nothing |
 | presented session | none (an argument) | - | - | - | nothing |
 | hook | `AccountEffects`; the service's unit | the service's connection | G3's facade | the caller's view | nothing |
@@ -322,7 +333,7 @@ trait AccountEffects {
 ## 3. Every behaviour difference, decided
 
 "Built around" means Chronicle behaves as today; the column says by what. "Accepted" is a proposal (P) the owner can
-veto; the cost of building it around is given. Rows 1 to 9 are the comparison's list, 10 to 27 are those it did not
+veto; the cost of building it around is given. Rows 1 to 9 are the comparison's list, 10 to 28 are those it did not
 list.
 
 | # | Today, and the test that pins it | After the move | Decision |
@@ -404,11 +415,13 @@ in this order (D):
    columns renamed and the password identity added. `035` adds no trigger: no change of a token advances an epoch
    today (R `009_transient_security_epoch.sql:18-57` names no token table).
 4. The data migration of 4.2, then `DROP TABLE` of the moved table, then the ledger row.
-5. The installation (in place of `:90-105`): the directory's exclusion and the shared check as today (`:90`); the
-   projection of the declared users into `ch_users` with today's two statements (`:91`, `:94`), and of the active
-   imperative accounts (`:99-103`); the library's sweeping installation of the declared directory (2.9), which ends
-   what `:93` and `:105` ended; from `035` on `installManaged` in place of `StaticTokens.reconcile` (`:104`); the
-   owner targets (`:106`).
+5. The installation (in place of `:90-105`), in this order: the library's sweeping installation of the declared
+   directory (2.9), which takes the directory's exclusion and makes the shared check as today (`:90`), takes its
+   owners' exclusion, writes the fingerprints and ends the sessions that `:93` and `:105` ended, and from `035` on
+   installs the managed tokens in place of `StaticTokens.reconcile` (`:104`); then the projection of the declared
+   users into `ch_users` with today's two statements (`:91`, `:94`) and of the active imperative accounts
+   (`:99-103`); then the owner targets (`:106`). The projection comes after the owners' exclusion (2.9); the shared
+   check still precedes the upsert, which is what `:88-89` asks.
 
 ### 4.2 The data migration
 
@@ -576,7 +589,9 @@ SELECT k, v FROM (VALUES
  ('shared_account_tables_present',(SELECT count(*) FROM (VALUES ('ponygirls_account_users'),('ponygirls_account_sessions'),
      ('ponygirls_account_tokens')) t(n) WHERE to_regclass(n) IS NOT NULL))
 ) q(k, v);
-SELECT 'scope.' || s AS k, count(*) AS v FROM ch_tokens, jsonb_array_elements_text(info->'scopes') s GROUP BY 1 ORDER BY 1;
+SELECT 'scope.' || s AS k, count(*) AS v
+FROM (SELECT info FROM ch_tokens WHERE jsonb_typeof(info->'scopes') = 'array') t, jsonb_array_elements_text(t.info->'scopes') s
+GROUP BY 1 ORDER BY 1;
 ROLLBACK;
 ```
 
@@ -749,7 +764,8 @@ L2 adds operations these services do not call: their traces after L2 equal those
   AP:`shared/service-auth/README.md:110-112`).
 - The dummy derivation becomes equal: one derivation whether the login selects a user or not (row 19;
   R AP:`Accounts.scala:131-143`).
-- Chronicle states `BearerSecretPasswords.Accepted`, which is what it does today (no such check exists; I).
+- Chronicle refuses no password for being a bearer's secret, today and after (the library's `Accepted`; it gives
+  the derivations no refusal rule; I).
 - Open: with imperative accounts on, a configured login passes the dispatcher and then the declared sign-in; C2a's
   trace must show one derivation for it, not two.
 
@@ -776,8 +792,8 @@ H: 100 lines of 30 test files name `ch_sessions` or `ch_tokens`.
 
 | What | Where | Change |
 |---|---|---|
-| Resets (32 lines, 23 files; 16 files hold nothing else) | the fixtures' `TRUNCATE` lists, the shared one at `PostgresAdapter.scala:31` | the library's two tables in place of Chronicle's |
-| State set up by SQL (38 lines) | PBS 12, RAT 7, BWS 5, ORA 4, AHT 3, TVT 2, LegacyFreeCheckTest 2, HttpTest, ClaimOrderColumnsTest, AAT 1 each | table and column names (`hash` to `digest`, `expires` to `expires_at`, `operate_jobs` to the scope, `info` to columns). A session reassigned to another user (AAT:32, BWS:130, RAT:175, AHT:312) is refused after the move as before, now also by its password identity |
+| Resets (32 lines, 25 files; 16 files hold nothing else) | the fixtures' `TRUNCATE` lists, the shared one at `PostgresAdapter.scala:31` | the library's two tables in place of Chronicle's |
+| State set up by SQL (38 lines) | PBS 12, RAT 7, BWS 5, ORA 4, AHT 3, TVT 2, LegacyFreeCheckTest 2, HttpTest, ClaimOrderColumnsTest, AAT 1 each | table and column names (`hash` to `digest`, `expires` to `expires_at`, `operate_jobs` to the scope, `info` to columns). A session reassigned to another user (AAT:32, BWS:130, RAT:175, AHT:312) is refused after the move as before: `live` compares the row's owner with the credential's (R AP:`Accounts.scala:196`) |
 | Rows asserted on (21 lines) | PBS 9, AHT 5, JOH 3, LAH 2, STT, BWS 1 each | the same names |
 | SQL text matched by a recorder or an injected fault (4 lines) | ORA:208, LAH:70, BWS:249, AHC:359 | the prefix of the library's session statement |
 | Locks (3 lines, 5 test sites, 8 cases) | PBS:164 for PBS:177 twice, 196, 243; AHT:207 for AHT:170; AHT:301 for AHT:294 three times | PBS:177, 243 and AHT:170 hold the owner's advisory lock where they held the session's row (2.9); AHT:294 locks the library's token table; PBS:196 holds a row of the library's table against its own `UPDATE` and is otherwise unchanged |
@@ -866,8 +882,8 @@ token's job operation, the list, a start with configured tokens added, rotated a
 
 ## 8. The slice plan
 
-Sizes: S about a day of an agent with its review, M two to three, L more. Every slice ends with the verify target of what it touches
-(`scripts/verify all` for `shared/`, `AGENTS.md:5-9`).
+Sizes: S about a day of an agent with its review, M two to three, L more. Every slice ends with the verify target
+of what it touches (`scripts/verify all` for `shared/`, R `AGENTS.md:5-9`).
 
 | Slice | What | Needs | Size | Shown by |
 |---|---|---|---|---|
@@ -920,7 +936,7 @@ dropped) and P5 (the split in two moves); none of C1.
   Haystack's storage composes its items with the accounts this way
   (R AP:`haystack/server/src/main/scala/haystack/storage/clickhouse/ClickHouseStorage.scala:57,70`). The account
   rows are the kinds `account.*` of Chronicle's `control` table, beside the kinds of Chronicle's own prefix
-  (R AP:`shared/service-auth-clickhouse/README.md:74-93`).
+  (R AP:`shared/service-auth-clickhouse/README.md:73-93`).
 - **`IndexingPreferenceLayout`**, for Chronicle's indexed reads of the owners' choices at the unit's snapshot
   (R the same README `:114-127`), in the place of `IndexingPreferenceSql`'s SQL forms.
 - **Not needed any more**: the "public entry in the ClickHouse account module for the imperative core over a
@@ -932,7 +948,7 @@ dropped) and P5 (the split in two moves); none of C1.
 
 - `AccountRules` and `AccountEffects` on `writing`, on `ClickHouseAccountStorage` and on its `checked` installation;
   the sweeping installation and `installManaged` come with `RepositoryAccountStore`, which the module is over
-  (R AP:`ClickHouseAccounts.scala:38-39`).
+  (R AP:`ClickHouseAccounts.scala:39-40`).
 - The bodies of layout 2: `scopes` and `managed` on a token, `expires` on a session.
 - The store's clock for a session's end: the stamp of the unit (`ReadView.stamp`); the README's sentence that nothing
   is judged by it gets its exception (2.4).
