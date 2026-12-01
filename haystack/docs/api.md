@@ -51,7 +51,11 @@ text. It never `JSON.parse`s arbitrary document numbers into JS numbers.
 invalid-document/query/cursor, bad-envelope, not-found, conflict/replay-conflict,
 unauthorized, forbidden, ambiguous-credentials, too-large, rate-limited,
 version-mismatch and unavailable. Messages never contain submitted values, SQL,
-paths or credentials. Query spans are half-open UTF16 offsets.
+paths or credentials. Query spans are half-open UTF16 offsets. `too-large` (413) is
+a request beyond a bound of the service: its body, or the unit of work the store
+would have to make for it, where the store bounds one (on ClickHouse 60 seconds and
+one block); it is final, the same request sent again meets the same bound.
+`unavailable` (503) is to be sent again, a write under its request id.
 
 ## Independent account API
 
