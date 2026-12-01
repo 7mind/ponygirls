@@ -21,3 +21,61 @@ C. is a slot's token still used after ...; load ['14.69', '20.07', '25.63']
   a block stamped 61 s ago, as every block for a slot below a floor would be at the least: answered 500/469 (not_stale)
 
 B. forms of the delete; load ['14.69', '20.07', '25.63']
+  ALTER DELETE of listed versions: 650017 superseded versions in 14 statements of at most 50 000; listing 2735 ms, deleting 60408 ms
+    before: 1000160 rows in 8 parts, 22.5 MiB; point read: n=200 p50=9.9 ms p90=11.0 p99=13.2 mean=10.1
+    after these deletes: 350143 rows in 6 parts, 7.8 MiB, visible rows 350143; point read: n=200 p50=8.6 ms p90=9.3 p99=12.1 mean=8.7
+    then the lone tombstones by ALTER DELETE, 286 ms: 345164 rows in 6 parts, 7.7 MiB, visible rows 345164; heads from the floor on with the same state 11 of 11; heads whose state changed [25, 29]
+    OPTIMIZE FINAL 155 ms: 345164 rows in 1 parts, 7.7 MiB; point read: n=200 p50=8.3 ms p90=11.6 p99=18.5 mean=9.0; states as before: True
+  lightweight DELETE, mode alter_update (the default): 650018 superseded versions in 14 statements of at most 50 000; listing 2670 ms, deleting 76556 ms
+    before: 1000160 rows in 8 parts, 22.5 MiB; point read: n=200 p50=9.5 ms p90=10.0 p99=11.8 mean=9.5
+    after these deletes: 1000160 rows in 8 parts, 22.7 MiB, visible rows 350142; point read: n=200 p50=12.9 ms p90=19.4 p99=41.0 mean=14.8
+    then the lone tombstones by ALTER DELETE, 1082 ms: 345233 rows in 6 parts, 7.7 MiB, visible rows 345233; heads from the floor on with the same state 11 of 11; heads whose state changed [25, 29]
+    OPTIMIZE FINAL 304 ms: 345233 rows in 1 parts, 7.7 MiB; point read: n=200 p50=14.3 ms p90=27.9 p99=55.1 mean=17.3; states as before: True
+  lightweight DELETE, mode lightweight_update (patch parts): 650020 superseded versions in 14 statements of at most 50 000; listing 3836 ms, deleting 20559 ms
+    before: 1000160 rows in 4 parts, 22.5 MiB; point read: n=200 p50=10.6 ms p90=13.4 p99=17.0 mean=11.0
+    after these deletes: 1650180 rows in 8 parts, 28.8 MiB, visible rows 350140; point read: n=200 p50=15.5 ms p90=17.6 p99=20.8 mean=15.7
+    then the lone tombstones by ALTER DELETE, 609 ms: 995360 rows in 8 parts, 14.1 MiB, visible rows 345340; heads from the floor on with the same state 11 of 11; heads whose state changed [25, 29]
+    OPTIMIZE FINAL 232 ms: 995360 rows in 5 parts, 14.0 MiB; point read: n=200 p50=8.0 ms p90=10.5 p99=13.2 mean=8.5; states as before: True
+  lightweight DELETE in mode lightweight_update with the superseded versions as a subquery: answered 200 in 350 ms ; visible rows 350148
+
+D. staged rows; load ['38.35', '27.00', '26.63']
+  staged, values that do not compress: 12000 rows in 1 parts, 137.4 MiB; 1200 stages of 10 rows of 16 KiB, 400 of them named by nothing
+  lightweight DELETE (patch parts) of the unnamed stages: answered 200 in 48 ms; visible rows 8000; on disk 12000 rows in 1 parts, 137.4 MiB
+  read with apply_deleted_mask = 0: {'all_rows': 12000, 'masked': 4000}
+  ALTER TABLE messages APPLY DELETED MASK: answered 200 in 539 ms ; on disk 8000 rows in 1 parts, 91.6 MiB
+  ALTER TABLE messages APPLY PATCHES: answered 200 in 9 ms ; on disk 8000 rows in 1 parts, 91.6 MiB
+  OPTIMIZE TABLE messages FINAL: answered 200 in 312 ms ; on disk 8000 rows in 1 parts, 122.6 MiB
+  ALTER DELETE of the unnamed stages, waited for: answered 200 in 554 ms; visible rows 8000; on disk 8000 rows in 1 parts, 91.6 MiB
+
+E. a kill of the server in the middle of the delete; load ['36.16', '26.73', '26.55']
+  THE START FAILED. The last error lines of the server:
+    2026.12.01 19:23:51.912477 [ 952939 ] {9a8bdaa8196e4a7f8bd59a7dbb0c4b27} <Error> executeQuery: Code: 469. DB::Exception: Constraint `not_stale` for table ponygirls_cd_a_f969696019074e11.control (11f2c000-9ad9-48bc-965e-376417e0e32a) is violated at row 1. Expression: (issued_at >= (now64(3) - toIntervalSecond(60))). Column values: issued_at = '1796152970.908'. (VIOLATED_CONSTRAINT) (version 26.10.4.207) (from 127.0.0.1:47344) (in query: INSERT INTO control FORMAT JSONEachRow ), Stack trace (when copying this message, always include the lines below):
+    2026.12.01 19:23:51.912720 [ 952939 ] {9a8bdaa8196e4a7f8bd59a7dbb0c4b27} <Error> DynamicQueryHandler: Code: 469. DB::Exception: Constraint `not_stale` for table ponygirls_cd_a_f969696019074e11.control (11f2c000-9ad9-48bc-965e-376417e0e32a) is violated at row 1. Expression: (issued_at >= (now64(3) - toIntervalSecond(60))). Column values: issued_at = '1796152970.908'. (VIOLATED_CONSTRAINT), Stack trace (when copying this message, always include the lines below):
+    2026.12.01 19:28:44.844984 [ 1071918 ] {} <Error> Application: Code: 76. DB::Exception: Cannot lock file /tmp/nix-shell.5NJtRJ/ponygirls-owned-ch-incdt2p_/data/status. Another server instance in same directory is already running. (CANNOT_OPEN_FILE), Stack trace (when copying this message, always include the lines below):
+    2026.12.01 19:23:51.912477 [ 952939 ] {9a8bdaa8196e4a7f8bd59a7dbb0c4b27} <Error> executeQuery: Code: 469. DB::Exception: Constraint `not_stale` for table ponygirls_cd_a_f969696019074e11.control (11f2c000-9ad9-48bc-965e-376417e0e32a) is violated at row 1. Expression: (issued_at >= (now64(3) - toIntervalSecond(60))). Column values: issued_at = '1796152970.908'. (VIOLATED_CONSTRAINT) (version 26.10.4.207) (from 127.0.0.1:47344) (in query: INSERT INTO control FORMAT JSONEachRow ), Stack trace (when copying this message, always include the lines below):
+    2026.12.01 19:23:51.912720 [ 952939 ] {9a8bdaa8196e4a7f8bd59a7dbb0c4b27} <Error> DynamicQueryHandler: Code: 469. DB::Exception: Constraint `not_stale` for table ponygirls_cd_a_f969696019074e11.control (11f2c000-9ad9-48bc-965e-376417e0e32a) is violated at row 1. Expression: (issued_at >= (now64(3) - toIntervalSecond(60))). Column values: issued_at = '1796152970.908'. (VIOLATED_CONSTRAINT), Stack trace (when copying this message, always include the lines below):
+    2026.12.01 19:28:44.844984 [ 1071918 ] {} <Error> Application: Code: 76. DB::Exception: Cannot lock file /tmp/nix-shell.5NJtRJ/ponygirls-owned-ch-incdt2p_/data/status. Another server instance in same directory is already running. (CANNOT_OPEN_FILE), Stack trace (when copying this message, always include the lines below):
+  a second start succeeded
+  the delete of the superseded versions, not waited for, then the kill. Right after the restart: visible rows 1000160 (of 1000160; superseded 650013, garbage 654987); heads from the floor on with the same state 11 of 11; heads whose state changed []
+  later, nothing sent again: visible rows 350147 (expected 350147); mutations [{'mutation_id': 'mutation_61.txt', 'is_done': 1}]
+  then the lone tombstones: visible rows 345173 (expected 345173); heads from the floor on with the same state 11 of 11; heads whose state changed [25, 29]
+  listed form, one statement of 50 000 done, then the kill: visible rows 950160 of 1000160; heads from the floor on with the same state 11 of 11; heads whose state changed [25, 29]
+  the pass run again: 13 more statements and the lone tombstones; visible rows 345158; heads from the floor on with the same state 11 of 11; heads whose state changed [25, 29]
+
+F. privileges; load ['32.11', '29.06', '27.47']
+| statement | the engine's five | with ALTER DELETE | with ALTER DELETE, ALTER UPDATE | with those and OPTIMIZE |
+|---|---|---|---|---|
+| lightweight DELETE on control, mode lightweight_update | refused 403/497 | passes | passes | passes |
+| lightweight DELETE on control, mode alter_update | refused 403/497 | passes | passes | passes |
+| ALTER TABLE control DELETE | refused 403/497 | passes | passes | passes |
+| lightweight DELETE on a staged table | refused 403/497 | passes | passes | passes |
+| ALTER TABLE messages APPLY DELETED MASK | refused 403/497 | passes | passes | passes |
+| ALTER TABLE messages APPLY PATCHES | refused 403/497 | refused 403/497 | passes | passes |
+| OPTIMIZE TABLE messages FINAL | refused 403/497 | refused 403/497 | refused 403/497 | passes |
+| read of masked rows (apply_deleted_mask = 0, _row_exists) | passes | passes | passes | passes |
+| read of system.parts for its own tables | refused 403/497 | refused 403/497 | refused 403/497 | refused 403/497 |
+| read of system.mutations for its own tables | refused 403/497 | refused 403/497 | refused 403/497 | refused 403/497 |
+| TRUNCATE TABLE messages | refused 403/497 | refused 403/497 | refused 403/497 | refused 403/497 |
+| ALTER TABLE messages DROP PARTITION | refused 403/497 | passes | passes | passes |
+load at the end ['32.11', '29.06', '27.47']
+exit 0

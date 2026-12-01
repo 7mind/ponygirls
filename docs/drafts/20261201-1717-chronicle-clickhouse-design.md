@@ -14,8 +14,8 @@ state (C5 to C8). It does **not** fit the engine as built, in three respects:
 
 1. **Nothing is collected.** Chronicle rewrites a job row at every renewal, progress report and checkpoint, purges
    sources and retires generations. Without collection its log, the claim's statement and every read of a kind grow
-   with everything ever written: the claim's candidates statement cost 106 to 116 ms over a queue index of 50 000
-   keys of which 2 000 were live, and 18 to 19 ms after collection `[O 04]`. Section 3 designs collection; it needs
+   with everything ever written: the claim's candidates statement cost 107 to 112 ms over a queue index of 50 000
+   keys of which 2 000 were live, and 16 to 19 ms after collection `[O 04]`. Section 3 designs collection; it needs
    one privilege more for the service's user, `ALTER DELETE` on its own database `[O 03 F]`.
 2. **One unit at a time is too slow at the account plane's default size.** Chronicle's fenced units read six rows
    before they write. As the engine runs them today one queue carries 6 to 12 of them a second (a renewal 83 ms, an
@@ -26,9 +26,9 @@ state (C5 to C8). It does **not** fit the engine as built, in three respects:
 3. **Reads cost a statement each.** A read of `control` costs 6 to 10 ms whatever it returns; the engine offers one
    key or one prefix a statement.
 
-**What must be added to the engine**, in this order (section 7): collection (3); several reads in one statement
-(4.4); several queued units in one block (4.5: group commit); a scope inside a unit whose writes can be dropped
-(`OwnerMutations.attempt`, and a member of a group whose work fails). Not needed: renewals outside the log, and
+**What must be added to the engine** (section 7): a scope inside a unit whose writes can be dropped
+(`OwnerMutations.attempt`, and a member of a group whose work fails); several reads in one statement (4.4);
+collection (3); several queued units in one block (4.5: group commit). Not needed: renewals outside the log, and
 validation instead of refusal while one process writes (4.6).
 
 **Group commit, measured with real blocks** `[O 02]`: 64 submitters of a renewal's unit got 28 units a second from
@@ -38,10 +38,15 @@ beside 16 busy submitters waited 502 ms at the median as things are and 54 to 81
 version of a key in a slot, serial semantics inside a block, a second writer, an ended lease, a failing member and
 eight kills of the server were each checked (4.5).
 
-**Sizes** `[O 04]` (one part per table, warm, 4 threads a statement): a page of 100 messages 6 ms and its charge
-5 ms whatever the archive holds; Find in a session of 200 messages 14 ms; the lexical search of 200 000 pieces 12 ms
-under one owner and 76 ms under all; the semantic search an exact scan, 38 ms for one owner's 2 000 vectors of 1024
-dimensions, 183 ms for ten owners' and 700 ms for all 200 000 (781 MiB), so the vectors are ordered by owner.
+**Sizes** `[O 04]` (one part per table, warm, 4 threads a statement): a page of 100 messages 6 to 8 ms and its
+charge 4 ms whatever the archive holds; Find in a session of 200 messages 14 ms; the lexical search of 200 000
+pieces 11 ms under one owner and 64 ms under all; the semantic search an exact scan, 36 ms for one owner's 2 000
+vectors of 1 024 dimensions, 178 ms for ten owners' and 701 ms for all 200 000 (781 MiB), so the vectors are ordered
+by owner. Reading a search's scope from `control` adds 8 ms for 500 published sources and 85 ms for 50 000.
+
+**Two findings that changed the design.** Collection must delete superseded versions first and tombstones only
+when they are alone: the one-statement rule gave readers a deleted row back while it ran `[O 03c]` (3.2). And a
+slot's token stays used through every operation of a collector that was tried `[O 03 C]`.
 
 The questions that only the owner can answer are in section 8; what was not verified in section 9.
 
@@ -65,7 +70,7 @@ and are used only for 4.1.
 **Server.** ClickHouse 26.10.4.207, the build of the flake's pinned nixpkgs, as a process that
 `nix/tests/with-owned-clickhouse.py` owns (embedded configuration, data in a private temporary directory on the
 root disk, ext4 on a virtual disk), started inside `nix develop .#chronicle`. The host has 128 cores and is shared:
-every result file prints the load average at its parts (14 to 65 during these runs). The experiments send the
+every result file prints the load average at its parts (12 to 58 during the kept runs). The experiments send the
 engine's statements with the settings the engine sends (`lab.py`: copied from the engine's design's `chengine.py`
 and the engine's README), over one kept connection, as the engine's client does. Timings are of this host under
 that load; none is a benchmark. Docker was not used.
@@ -100,8 +105,16 @@ beside which `migrate`, `reseed-claim-order` and, if the owner wants it (Q-C2), 
   every version of every key under its prefix `[R shared/clickhouse-runtime/README.md:144]`. So what a claim
   orders (`ch.jobq`), what a reader's page lists (`ch.jobby`, `ch.srcby`) and what belongs to one source are index
   rows of their own, keyed by what the statement selects by (the owner, the source), and are deleted when they stop
-  applying. Measured: 2 500 keys under five owner prefixes 29 to 35 ms, the same answer from 50 000 keys by id 90
-  to 100 ms `[O 04]`.
+  applying. Measured: 2 500 keys under five owner prefixes 25 to 28 ms, the same answer from 50 000 keys by id 89
+  to 90 ms `[O 04]`.
+
+- **M9. A search's scope is one kind, read in the search's own statement.** Staged pieces and vectors are visible
+  only through the stages a published generation holds (I5), so every search first needs the stages of the
+  published generations of the sources its reader may read. They are kept as one small row for each published
+  source, keyed by owner (`ch.pub`), written by the switch and deleted by a purge and a retirement, and the search's
+  statement restricts the staged table to them. Measured `[O 04]`: 8 to 9 ms for one owner's 500 sources, 82 to 85 ms
+  for 50 000 sources under one prefix, and 46 to 49 ms for ten owners' 5 000, because each declared table costs about 5 ms
+  whatever it holds: a declared table of several prefixes belongs to X2.
 
 ### 2.2 Row kinds of `control`
 
@@ -140,6 +153,7 @@ row's key (a uniqueness or an index row). The typed columns are what ClickHouse 
 | `ch.batch` | `<generation>/<phase>/<n>` | a recorded part: its stage, its count of rows, its last step | `s1` stage | the committed batches of `PassageStorage` |
 | `ch.gen` | `<source>/<generation>` | revision, profile, format, lineage, version, counts, cut, published, retired | `s1` state | `ch_generations`, `ch_generation_lineage` |
 | `ch.lseg` | `<lineage>/<kind>/<origin>/<lo>` | the range of an origin's rows | `n1` since, `n2` until | `ch_lineage_segments` |
+| `ch.pub` | `<owner>/<source id>` | the published generation of the source: the stages, with their ranges of ordinals, that hold its pieces and vectors | `a1` stages | what `GenerationRows.piece` joins for a search (M9) |
 | `ch.ltag`, `ch.gtag` | `<lineage>/<tag>`; `<generation>/<tag>` | counts | | `ch_lineage_tags`, `ch_generation_tags` |
 | `ch.retire` | `<source>/<n>` | what a switch left to remove | | the three retirement queues |
 | `ch.reindex`, `ch.cohort` | `<owner>/<request>`; `<request>/<source>` | | | `ch_reindex_requests`, `ch_reindex_members` |
@@ -208,8 +222,8 @@ session and its owner (`ch.session`, `ch.user`), the visibility (the owner's use
 tombstone of `ch.src`), the pinned revision (`ch.rev`) and its segments (`ch.seg`) at one head, then one statement
 over `ch_raw` for the segments that overlap the window, cut to its bytes in the JVM. That is "its checks in one
 state" by M2: the staged rows are immutable and are there as long as a version within the collection's horizon
-names them (3.2). Measured `[O 04]`: a window of 4 MiB (five segments fetched) 24 to 36 ms, of 1 MiB 8 to 11 ms,
-the file's size from 64 segments 4 to 5 ms. The content is text: the PostgreSQL column is `text`, segments are cut
+names them (3.2). Measured `[O 04]`: a window of 4 MiB (five segments fetched) 28 ms, of 1 MiB 6 to 7 ms,
+the file's size from 64 segments 3 to 4 ms. The content is text: the PostgreSQL column is `text`, segments are cut
 at line ends (`EpochWriter.scala:146-171`), so a `String` through `JSONEachRow` carries it `[D 2.8]`. The window is
 1 MiB larger than its bytes at the most; `RawStream`'s 4 MiB (`RawStream.scala:87`) stays below the engine's bound
 of 64 MiB an answer (`shared/clickhouse-runtime/src/main/scala/ponygirls/clickhouse/ClickHouseEngine.scala:36-37`).
@@ -218,7 +232,7 @@ of 64 MiB an answer (`shared/clickhouse-runtime/src/main/scala/ponygirls/clickho
 
 | Operation | On the engine | How its guarantees hold |
 |---|---|---|
-| `claim`, `claimInLane` | A read first: the candidates statement over `ch.jobq`, the users, targets and preferences (one statement; 18 ms over 2 000 live keys `[O 04]`). No candidate and nothing to end: `Idle`, without a unit. Else one unit ends the older-revision Running jobs with ended leases (`ClaimRule.endedOlder`), and a second one reads the candidates again at its head, takes the first by `ClaimRule`'s plan, reads its revision's envelope and writes `ch.job` and `ch.jobq` (fence + 1, attempt charged, lease `stamp + leaseSeconds`) and the `lease-exhausted` jobs of the owners it asked | "At most one takes it": I6. "The job is, at the take, the job of its head": the source is read at `H`. "Never waits for a claim": in a process a claim waits for the unit or the block in front of it (C1). Nothing is ever held, so nothing is passed and no claim ends `Contended`, which the port already says of an archive whose claims run one at a time (`JobClaims.scala:52-54`). Both orders are `ClaimRule`'s plan over the same rows; the owners' and sources' orders are orders of text by bytes |
+| `claim`, `claimInLane` | A read first: the candidates statement over `ch.jobq`, the users, targets and preferences (one statement; 16 to 19 ms over 2 000 live keys `[O 04]`). No candidate and nothing to end: `Idle`, without a unit. Else one unit ends the older-revision Running jobs with ended leases (`ClaimRule.endedOlder`), and a second one reads the candidates again at its head, takes the first by `ClaimRule`'s plan, reads its revision's envelope and writes `ch.job` and `ch.jobq` (fence + 1, attempt charged, lease `stamp + leaseSeconds`) and the `lease-exhausted` jobs of the owners it asked | "At most one takes it": I6. "The job is, at the take, the job of its head": the source is read at `H`. "Never waits for a claim": in a process a claim waits for the unit or the block in front of it (C1). Nothing is ever held, so nothing is passed and no claim ends `Contended`, which the port already says of an archive whose claims run one at a time (`JobClaims.scala:52-54`). Both orders are `ClaimRule`'s plan over the same rows; the owners' and sources' orders are orders of text by bytes |
 | `renew`, `progress`, `defer` (`Database.scala:648-672`) | One unit: authority, put `ch.job` (and `ch.jobq`, `ch.jobby`), `valid_until` the lease | "A renewal that lost its claim says so": the comparison at `H` answers false. The lease is judged by the store's clock twice: `lease > stamp` at the read, and the server's `lease` constraint at the commit |
 | `authorizeModelDispatch`, `checkpoint` (read), `loadPartial`, `windowWork` on its own work or a miss | A read: the authority at one head | They lock today and write nothing (census, 12). A check at a snapshot says the claim was current at that head, which is what "this transaction ends before dispatch" leaves of the lock |
 | `reserveAnnotation`, `rejectAnnotation`, `continueAnnotation`, `acceptAnnotation`, `checkpoint` (write), `discardPartial`, `discardCheckpoints`, `windowWork` that reuses | The value is staged (`ch_values`); one unit: authority, the window's ledger (`ch.att` under one prefix), put the ledger row, `ch.ckpt` with `ch.ckhash`, or `ch.ckref` | Dense attempt numbers and "recorded once, repeatable with the same values": the ledger is read at `H`. A checkpoint is immutable: read, compare, put if absent. A reference names the exact checkpoint and the read of it finds it or is `internal`, as today |
@@ -241,7 +255,7 @@ of 64 MiB an answer (`shared/clickhouse-runtime/src/main/scala/ponygirls/clickho
 4. *The switch* (`Database.scala:847`): one unit reads the authority, `ch.sgen`, the generation's `ch.batch` rows,
    the source and its published generation, the parent, the rebuild cohort; applies `PublicationRules.switch`; and
    writes `ch.gen`, the lineage's segments (`since`, `until`), the tag counts, `ch.retire`, `ch.src.published`,
-   `ch.srcby`, the cohort and the job, Complete. `valid_until` is the lease: a lease that ends inside the unit
+   `ch.srcby`, `ch.pub` (M9), the cohort and the job, Complete. `valid_until` is the lease: a lease that ends inside the unit
    leaves nothing of it, which is the sentence of `Core.scala:409-410`.
 5. *What a generation holds* is `GenerationRows`' rule over rows instead of joins: the ranges of each origin's rows
    for the segments valid at its version (`GenerationRows.scala:7-12`); an origin's rows are those of its recorded
@@ -412,8 +426,8 @@ server's, as `[D 5.8]` has it; no reader registers anywhere.
 below `F` but the newest live one of its key"). Before and after such a statement every state from `F` on is the
 same `[O 03 A]`; **during it, it is not**: a mutation rewrites one part after another, and where a tombstone's part
 is rewritten before the part of an older version of its key, that version is the newest again and a deleted row is
-read. Four readers beside the collector met it: 6 wrong states of 448 in one run, 1 of 482 in another (95 091 keys
-at head 32 where there were 94 921) `[O 03c one]`. With the two deletes in order, the second sent only when the
+read. Four readers beside the collector met it: 1 wrong state of 482 (95 091 keys at head 32 where there were
+94 921) `[O 03c one]`, and 6 of 448 in the run that found it, whose output was replaced. With the two deletes in order, the second sent only when the
 first has ended, 789 reads were all right, and 389 units committed beside the pass `[O 03c two]`. The second
 delete protects itself: its condition is evaluated against what the table holds then ("the only version at or
 below `F`"), so a tombstone whose older versions are still there, after a crash of the first delete, stays for
@@ -453,22 +467,23 @@ Chronicle). Only its second step is a unit of work.
 
 Why `ALTER … DELETE` with the rule as a subquery, and not the forms `[D 5.8]` names `[O 03 B]`:
 
-| Form, for the 655 000 superseded versions of that log | Time | After it |
+| Form, for the 650 000 superseded versions of that log | Time | After it |
 |---|---|---|
-| `ALTER DELETE`, the rule as a subquery, waited for | 0.5 s for one statement `[O 03 A]` | 345 217 rows, 7.7 MiB (from 22.5 MiB): the bytes are gone |
-| `ALTER DELETE` of versions listed as tuples, 14 statements of 50 000 | 64 to 67 s, and 3 s to list them | the same |
-| lightweight `DELETE` of listed tuples, mode `alter_update` | 80 to 86 s | rows masked, 22.7 MiB until parts merge |
-| lightweight `DELETE` of listed tuples, mode `lightweight_update` (patch parts) | 21 to 24 s | 28.9 MiB; a point read 15 to 16 ms instead of 10 to 11 until the patches are merged in |
-| lightweight `DELETE`, mode `lightweight_update`, the rule as a subquery | accepted | rows masked |
+| `ALTER DELETE`, the rule as a subquery, waited for | 0.4 s; and 0.8 s for the 5 000 lone tombstones `[O 03 A]` | 345 217 rows, 7.7 MiB (from 22.5 MiB): the bytes are gone |
+| `ALTER DELETE` of versions listed as tuples, 14 statements of 50 000 | 60 to 67 s, and 3 s to list them | the same |
+| lightweight `DELETE` of listed tuples, mode `alter_update` | 77 to 86 s | rows masked: 22.7 MiB until the parts are rewritten; a point read 12.9 ms instead of 9.5 |
+| lightweight `DELETE` of listed tuples, mode `lightweight_update` (patch parts) | 20 to 24 s | 28.8 MiB; a point read 15.5 ms instead of 10.6 until the patches are merged in |
+| lightweight `DELETE`, mode `lightweight_update`, the rule as a subquery | 0.35 s | rows masked, as the row above |
 
-A listed statement of 50 000 tuples is also longer than the server's `max_query_size` (262 144 bytes), which the
-statement has to raise. The 4.1 ms of `[D 2.4]` for a lightweight delete is for one row.
+The times of the listed forms are of the kept run and of earlier ones whose output was replaced. A listed statement of 50 000 tuples is
+also longer than the server's `max_query_size` (262 144 bytes), which the statement has to raise. The 4.1 ms of
+`[D 2.4]` for a lightweight delete is for one row.
 
 **A crash in the middle.** Nothing of a pass needs another statement of it to be correct: step 3 removes only what
 is shadowed, step 4 checks its own condition, the headers are below a recorded floor. Killed at six random moments
 of step 3, the server started, every state from the floor on was what it had been, and the mutation went on by
 itself to its end `[O 03b]`; killed between two statements of the listed form, the pass was run again and ended
-where an uninterrupted one ends `[O 03 E]`. Twice a start of the fixture's server failed after a kill, with the
+where an uninterrupted one ends `[O 03 E]`. A start of the fixture's server failed after a kill (once in the kept run, twice in an earlier one), with the
 server's own words "Cannot lock file …/data/status. Another server instance in same directory is already
 running": the killed process was not gone yet, and the second start succeeded `[O 03 E]`. (It also shows what the
 engine's design left unexamined: one server runs on a data directory at a time.)
@@ -505,8 +520,8 @@ late, or again after a crash, against a later `control`.
 
 *The delete*: `ALTER TABLE <staged> DELETE WHERE stage < '<bound>' AND (namespace, source, stage) NOT IN (<named
 set>)`. Measured on 137 MiB of values that do not compress, a third of the stages unnamed `[O 03 D]`: a lightweight
-`DELETE` masked them in 53 ms and left the bytes; `APPLY DELETED MASK` then took 0.56 s and left 91.6 MiB; the
-`ALTER DELETE` alone 0.63 s. So about 4 to 5 s for each GiB of the parts that hold a matching row, whatever share of
+`DELETE` masked them in 48 ms and left the bytes; `APPLY DELETED MASK` then took 0.54 s and left 91.6 MiB; the
+`ALTER DELETE` alone 0.55 s. So about 4 to 5 s for each GiB of the parts that hold a matching row, whatever share of
 them goes: a pass over the staged tables is run when the unnamed share is worth it (a count of rows whose stage is
 unnamed is a read of one column), not every minute. The disk needs room for a second copy of the largest part
 while it is rewritten. Not measured: tens of GiB, and the vectors' table.
@@ -533,7 +548,8 @@ database only. Today's "the engine removes and changes nothing in place" (`nix/c
 true of units of work and no longer of the user. Two ways (question Q-C3): grant it to the service's user; or a
 second user for each key that holds `SELECT`, `INSERT` (for the floor's unit) and `ALTER DELETE`, used by the
 collection pass alone. `apply_deleted_mask` joins the settings the engine sends with every statement, as its README
-foresees (`shared/clickhouse-runtime/README.md:261`), if lightweight deletes are used at all; with `ALTER DELETE` alone no row is ever masked.
+foresees (`shared/clickhouse-runtime/README.md:261`), if lightweight deletes are used at all; with `ALTER DELETE`
+alone no row is ever masked.
 
 ### 3.6 What it means for Chronicle's ports
 
@@ -765,26 +781,41 @@ worker's unit and every Activity page read.
 `[O 04]`: tables filled by the server itself; 100 owners; at "scale 1" 2 000 sessions of 200 messages (410 000
 messages, 676 MiB uncompressed), 200 000 pieces and as many vectors of 1 024 dimensions (793 MiB); at "scale 4" four
 times that (1.6 million messages, 2.65 GiB; 800 000 vectors, 3.1 GiB). One part a table, read from the page cache,
-one query at a time, `max_threads = 4` for each statement, load 22 to 47. Medians of 5 or 7.
+one query at a time, `max_threads = 4` for each statement, load 15 to 27. Medians of 5 or 7.
 
 | Read | Scale 1 | Scale 4 | Grows with |
 |---|---|---|---|
-| The claim's candidates statement, queue index of 50 000 keys, 2 000 live | 106 to 115 ms | 117 ms | every key that was ever in the kind, until collected |
-| The same after collection (2 000 keys) | 18 to 19 ms | 17 ms | the unfinished jobs |
-| `statuses` for a reader of 5 owners, jobs keyed by id (50 000 keys read) | 90 to 100 ms | 113 ms | all jobs |
-| The same over `ch.jobby`, 5 prefixes (2 500 keys) | 29 to 35 ms | 27 ms | the jobs of the owners the reader may read |
-| Collection of that `control` (248 000 rows) | 0.3 s | 0.3 s | its rows |
-| A page's charge: `sum(cost)` of 100 messages | 4.0 to 4.7 ms | 4.1 ms | nothing: a range of the primary key |
-| The page: 100 messages, 81 KiB | 6.4 ms | 8.1 ms | the page |
-| Where a message stands, by its id in a session of 200 | 3.3 ms | 3.3 ms | the session |
-| Find in a session of 200 messages (300 KiB of fold) | 14 ms | 15 ms | the session; 10 000 messages were scanned in 3 ms for a needle that is not there |
-| A window of a raw file: 1 MiB; 4 MiB (five segments) | 8 to 11 ms; 24 to 36 ms | 9 ms; 28 ms | the window |
+| The claim's candidates statement, queue index of 50 000 keys, 2 000 live | 107 ms | 112 ms | every key that was ever in the kind, until collected |
+| The same after collection (2 000 keys) | 16 ms | 19 ms | the unfinished jobs |
+| `statuses` for a reader of 5 owners, jobs keyed by id (50 000 keys read) | 89 ms | 90 ms | all jobs |
+| The same over `ch.jobby`, 5 prefixes (2 500 keys) | 25 ms | 28 ms | the jobs of the owners the reader may read |
+| Collection of that `control` (300 000 rows, the two deletes) | 0.7 s | 0.7 s | its rows |
+| A page's charge: `sum(cost)` of 100 messages | 4.1 ms | 3.9 ms | nothing: a range of the primary key |
+| The page: 100 messages, 81 KiB | 6.3 ms | 7.9 ms | the page |
+| Where a message stands, by its id in a session of 200 | 3.2 ms | 3.2 ms | the session |
+| Find in a session of 200 messages (300 KiB of fold) | 14 ms | 14 ms | the session; 10 000 messages were scanned in 3 ms for a needle that is not there |
+| A window of a raw file: 1 MiB; 4 MiB (five segments) | 7 ms; 28 ms | 6 ms; 28 ms | the window |
 
 Extrapolated by these slopes, not measured: a session read costs the same in an archive of any size, since
 `(source, stage, position)` is the primary key; what a reader pays for an archive's size is in the kinds of
 `control` it lists (M8) and in search.
 
 ### 5.3 Search
+
+**The scope first** (M9). The figures below filter the staged tables by owner alone. Through the scope read from
+`ch.pub` in the same statement, with 500 published sources for each owner `[O 04, part 7]`:
+
+| Scope (scale 1 / scale 4) | The scope alone | Lexical, two words | Semantic, 4 threads |
+|---|---|---|---|
+| one owner, 500 sources | 8 / 9 ms | 12 / 14 ms | 45 / 96 ms |
+| 10 owners, 5 000 sources, ten declared tables | 46 / 49 ms | 56 / 68 ms | 235 / 254 ms |
+| all owners, 50 000 sources, one declared table | 85 / 82 ms | 104 / 111 ms | 755 / 1 922 ms |
+
+So a scope costs about 2 ms for each 1 000 published sources and 5 ms for each declared table, on top of the
+search. Kept as 16 rows of arrays for each owner instead of a row for each source, all owners' scope was read in
+15 to 22 ms instead of 82 to 85; that form rewrites a row of some thirty sources at each switch and is not proposed while a
+row for each source costs this little. Not measured: a generation of several stages with ranges (a lineage's
+versions), which joins on the stage and compares the ordinal instead of testing membership.
 
 **Lexical: the pieces.** ClickHouse's `text` index over the column `words`, which holds the folded words of a
 piece's text, summary and tags, written by the adapter: the rule is the retrieval adapter's `words-v1` `[D 11 g]`
@@ -795,18 +826,18 @@ sources the reader may read, by the primary key, since the table is ordered by o
 
 | Scope | Scale 1: index on / off | Scale 4: index on / off |
 |---|---|---|
-| one owner (1 % of the pieces) | 12 / 17 ms | 20 / 31 ms |
-| 10 owners | 42 / 42 ms | 71 / 127 ms |
-| all owners (200 000; 800 000 pieces) | 76 / 109 ms | 183 / 298 ms |
+| one owner (1 % of the pieces) | 11 / 15 ms | 17 / 28 ms |
+| 10 owners | 20 / 39 ms | 69 / 123 ms |
+| all owners (200 000; 800 000 pieces) | 64 / 100 ms | 176 / 289 ms |
 
 **Literal: the archive index's text operands and Find.** The port fixes the rule (the fold of the operand occurs
 in a stored fragment; `TextFold.position`), so the store compares bytes: `position(value, needle) > 0` over the
 fragments of the heads in scope, or over one session's folds for Find. That is a scan. Measured over the messages'
-folds: one owner's 20 sessions 3 ms, 10 owners' 4 to 15 ms, all 14 ms at scale 1 (330 MiB of fold) and 55 ms at
+folds: one owner's 20 sessions 3 ms, 10 owners' 5 ms, all 14 ms at scale 1 (330 MiB of fold), and 4, 10 and 49 ms at
 scale 4 (1.3 GiB), so about 40 ms for each GiB on four threads; the generated text has eleven distinct characters,
 and real text was not measured. *Which index:* a `text` index with `tokenizer = ngrams(3)` is used by the planner
-for `LIKE '%needle%'` and not for `position` (the plans are in the result files); with it the same queries took 80
-to 686 ms, slower than the scan in every case, and its build made the merge of 2.65 GiB take minutes. On text of
+for `LIKE '%needle%'` and not for `position` (the plans are in the result files); with it the same queries took 78
+to 668 ms, slower than the scan in every case, and its build made the merge of 2.65 GiB take minutes. On text of
 eleven characters every trigram is in every granule, so this says that the index can be used, not what it saves.
 Recommended: no index; the scan under the reader's scope, with the port's deadline.
 
@@ -814,21 +845,21 @@ Recommended: no index; the scan under the reader's scope, with the port's deadli
 
 | Scope | Vectors, as numbers | 4 threads | 16 threads |
 |---|---|---|---|
-| one owner, scale 1 | 2 000, 7.8 MiB | 38 ms | 37 ms |
-| one owner, scale 4 | 8 000, 31 MiB | 81 ms | 81 ms |
-| 10 owners side by side, scale 1 | 20 000, 78 MiB | 183 ms | 181 ms |
-| 10 owners side by side, scale 4 | 80 000, 312 MiB | 183 ms | 192 ms |
-| 10 owners spread over the order, scale 1 / scale 4 | 78 / 312 MiB | 324 / 231 ms | 318 / 183 ms |
-| all owners, scale 1 | 200 000, 781 MiB | 699 ms | 259 ms |
-| all owners, scale 4 | 800 000, 3.1 GiB | 1 884 ms | 777 ms |
+| one owner, scale 1 | 2 000, 7.8 MiB | 36 ms | 35 ms |
+| one owner, scale 4 | 8 000, 31 MiB | 83 ms | 79 ms |
+| 10 owners side by side, scale 1 | 20 000, 78 MiB | 178 ms | 173 ms |
+| 10 owners side by side, scale 4 | 80 000, 312 MiB | 184 ms | 180 ms |
+| 10 owners spread over the order, scale 1 / scale 4 | 78 / 312 MiB | 327 / 230 ms | 328 / 170 ms |
+| all owners, scale 1 | 200 000, 781 MiB | 701 ms | 191 ms |
+| all owners, scale 4 | 800 000, 3.1 GiB | 2 097 ms | 734 ms |
 
-So: 2.3 to 2.6 ms for each MiB of a scope that is one run of the primary key and below 240 MiB, read by one thread
+So: 2.3 to 2.7 ms for each MiB of a scope that is one run of the primary key and below 240 MiB, read by one thread
 whatever the statement may use (`[D 2.6]` found the same); above that size the run is read in parallel (312 MiB in
-the time of 78); all vectors 0.6 to 0.9 s a GiB on four threads. Setting the two thresholds of concurrent reads to 1
-helped the spread scope at scale 1 (318 to 170 ms) and nothing else. This is why `ch_vectors_<d>` and `ch_pieces`
+the time of 78); all vectors 0.7 to 0.9 s a GiB on four threads. Setting the two thresholds of concurrent reads to 1
+helped the spread scope at scale 1 (328 to 173 ms) and nothing else. This is why `ch_vectors_<d>` and `ch_pieces`
 are ordered by owner: a reader's scope is the owner and the owners who share a group with it, a few runs. By these
 rates, not measured: an owner with 50 000 pieces (195 MiB) about 0.5 s; a reader whose groups reach every owner of
-a 10 GiB table 6 to 9 s on four threads (Q-C6). The hybrid query, several queries at once, a table of many parts
+a 10 GiB table 7 to 9 s on four threads (Q-C6). The hybrid query, several queries at once, a table of many parts
 and cold reads were not measured.
 
 **Tags, facets, hints, the archive's browse, Activity** are statements over `ch.srcby`, `ch.gtag`, `ch.ltag`,
@@ -841,8 +872,8 @@ order `[D 6.1]`.
 The tables' statements are repeatable and cost milliseconds each when the tables exist. The first unit of a
 process checks the chain of headers from the floor: 1.0 s for a million headers
 `[R shared/clickhouse-runtime/README.md:189]`. Once collection runs, what is above the floor is ten minutes of
-blocks, 18 000 headers at 30 blocks a second, and nothing that grows with the archive. The first phase's unit reads `ch.jobq` (18 ms for
-2 000 unfinished jobs), the users, tokens and sessions.
+blocks, 18 000 headers at 30 blocks a second, and nothing that grows with the archive. The first phase's unit
+reads `ch.jobq` (16 to 19 ms for 2 000 unfinished jobs), the users, tokens and sessions.
 
 ## 6. Experiments
 
@@ -857,9 +888,10 @@ at its parts. `lab.py` holds the engine's statements and settings and the two de
 | 03 | `03_collection.py` | `03_collection.txt` | the rule and its two deletes (A); tokens after a collector's operations (C); forms of the delete (B); staged rows (D); a kill (E); privileges (F) (3) |
 | 03b | `03b_kill_during_delete.py 6` | `03b_kill_during_delete.txt` | six kills at random moments of the first delete |
 | 03c | `03c_readers_beside_delete.py one`, `… two` | `03c_readers_beside_delete_one.txt`, `…_two.txt` | readers and a writer beside a pass: the one-statement rule gives wrong reads, the two deletes in order none (3.2) |
-| 04 | `04_sizes.py 1.0`, `04_sizes.py 4.0` | `04_sizes_scale1.txt`, `04_sizes_scale4.txt` | the reads of section 5 |
+| 04 | `04_sizes.py 1.0`, `04_sizes.py 4.0` | `04_sizes_scale1.txt`, `04_sizes_scale4.txt` | the reads of section 5; a search's scope read from `control` (its part 7) |
 
-Two things in the scripts are not what is designed: experiment 02 runs the members' work again after a refusal by
+`check_citations.py` checks that every cited file has the cited lines (95 citations). Two things in the scripts
+are not what is designed: experiment 02 runs the members' work again after a refusal by
 `lease` (4.5), and experiment 01 stages inside the measured time (the table of 4.3 subtracts it).
 
 ## 7. A slice plan for Chronicle's step 2
