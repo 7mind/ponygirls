@@ -127,6 +127,8 @@ abstract class SearchIndexContract(adapter: StoreAdapter) extends munit.FunSuite
     assertEquals(found(none.copy(gitBranch=Some("branch"))),Set(chosen,other))
     assertEquals(found(none.copy(after=Some("2026-02-03T00:00:00Z"))),Set(chosen,other),"the lower bound is inclusive, and a session without a start passes no bound")
     assertEquals(found(none.copy(before=Some("2026-02-03T00:00:00Z"))),Set(chosen),"the upper bound is inclusive")
+    assertEquals(found(none.copy(after=Some("2026-02-03T00:00:00.000000400Z"),before=Some("2026-02-02T23:59:59.999999600Z"))),Set(chosen),"times are compared to the microsecond")
+    assertEquals(found(none.copy(after=Some("2026-02-03T00:00:00.000001Z"),before=Some("2026-02-28T00:00:00Z"))),Set.empty[UUID])
     assertEquals(found(none.copy(after=Some("2026-02-03T00:00:01Z"),before=Some("2026-02-28T00:00:00Z"))),Set.empty[UUID])
     assertEquals(found(none.copy(tags=List("source","generated"))),Set(chosen)); assertEquals(found(none.copy(tags=List("shared","generated"))),Set(chosen,other))
     assertEquals(found(none.copy(tags=List("Generated"))),Set.empty[UUID],"a tag is compared exactly")

@@ -88,9 +88,9 @@ trait MemorySearch extends SearchIndex with ArchiveIndex {
   private def sessionTags(published: MemoryPublished): List[String] = (published.request.metadata.tags++published.tags).distinct
   private def passes(filter: SearchFilter,published: MemoryPublished): Boolean = {
     val metadata=published.request.metadata
-    val started=ArchiveProjection.parsedTime(metadata.startedAt)
+    val started=metadata.startedAt.flatMap(SearchPolicy.microsecond)
     filter.project.forall(metadata.project.contains) && filter.gitBranch.forall(metadata.gitBranch.contains) &&
-      filter.after.forall(bound => started.exists(!_.isBefore(java.time.Instant.parse(bound)))) && filter.before.forall(bound => started.exists(!_.isAfter(java.time.Instant.parse(bound)))) &&
+      filter.after.forall(bound => started.exists(_>=SearchPolicy.microsecond(bound).get)) && filter.before.forall(bound => started.exists(_<=SearchPolicy.microsecond(bound).get)) &&
       { val tags=sessionTags(published).toSet; filter.tags.forall(tags) }
   }
   /** PassageStorage.requireCurrentPublications. */
