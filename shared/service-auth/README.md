@@ -767,7 +767,9 @@ The writes are counted by each leg: by the in-memory rows themselves, by a trigg
 PostgreSQL, by the row versions of `control` on ClickHouse; where a lock has to end, the runtime's clock is one the
 case moves; the imperative accounts of these cases are hashed by the test hasher, since their subject is the number
 of derivations. `PasswordDerivationsSuite` holds the loop by itself, and the three rules of a sign-in's questions on
-`Derived`. The suites that call the logic inside a unit they hold open
+`Derived`: among them rule 2 for a refusal that changed either way, of which the cases on the stores make only the one
+(a password ceases to be refused; one that comes to be refused between the units is held there alone).
+The suites that call the logic inside a unit they hold open
 (`AccountContract`, `AccountRaceSuite`, the ClickHouse suites) derive before it (`DerivedBefore`).
 
 PostgreSQL only, each for the reason its source states: `AccountRaceSuite` (one connection waits for a lock another
