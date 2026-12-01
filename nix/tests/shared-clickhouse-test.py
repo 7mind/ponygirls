@@ -16,7 +16,10 @@ from pathlib import Path
 import re
 import secrets
 import shutil
+import signal
 import socket
+import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -141,6 +144,53 @@ def refused_init(root, reason, prepare, manifest=None):
     return status == 1 and f'shared ClickHouse provider failed: {reason};' in output and before == after, f'{status} {output!r}'
 
 
+# `init` in a process that kills itself right after its Nth step on the file system (a directory made, a file opened,
+# synced, linked or unlinked): what such a death leaves is on the disk as a real one leaves it, no cleanup having run.
+INTERRUPTED = r'''
+import importlib.util, io, json, os, signal, sys
+spec = importlib.util.spec_from_file_location('provider', sys.argv[1])
+provider = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(provider)
+limit, done = int(sys.argv[3]), 0
+def counted(function):
+    def call(*arguments, **named):
+        global done
+        result = function(*arguments, **named)
+        done += 1
+        if done == limit:
+            os.kill(os.getpid(), signal.SIGKILL)
+        return result
+    return call
+for module, name in ((os, 'mkdir'), (os, 'open'), (os, 'fdopen'), (os, 'fsync'), (os, 'link'), (os, 'unlink'), (io, 'open')):
+    setattr(module, name, counted(getattr(module, name)))
+provider.initialize(json.loads(sys.argv[2]))
+'''
+
+
+def interrupted_inits(root):
+    """`init` of a new state root, killed after each of its steps in turn: for each, the names it left in the root,
+    whether a marker it left is whole, and whether the provider's `init` then completes the root."""
+    text, left = 'clickhouse-26.10\n', []
+    for limit in range(1, 100):
+        state = root / f'interrupted-{limit}'
+        cfg = dict(MANIFEST, stateDirectory=str(state))
+        died = subprocess.run([sys.executable, '-c', INTERRUPTED, os.environ['CH_PROVIDER'], json.dumps(cfg), str(limit)], capture_output=True, timeout=60)
+        if died.returncode == 0:
+            return left
+        if died.returncode != -signal.SIGKILL:
+            raise AssertionError(f'init ended otherwise than by its own kill at step {limit}: {died}')
+        names = sorted(path.name for path in state.iterdir()) if state.exists() else []
+        marker = state / 'ponygirls-provider-v1'
+        whole = not marker.exists() or marker.read_text() == text
+        manifest = root / f'interrupted-{limit}.json'
+        manifest.write_text(json.dumps(cfg))
+        again = subprocess.run([sys.executable, os.environ['CH_PROVIDER'], 'init', str(manifest)], capture_output=True, text=True, timeout=60)
+        completed = (again.returncode == 0 and marker.read_text() == text and (state / 'data').is_dir()
+            and len((state / 'admin-password').read_text().strip()) == 64 and state.stat().st_mode & 0o777 == 0o700)
+        left.append({'step': limit, 'names': names, 'whole': whole, 'completed': completed, 'said': again.stderr.strip()})
+    raise AssertionError('init did not end within a hundred steps')
+
+
 class Recorder(http.server.BaseHTTPRequestHandler):
     """A listener that is not the server: it answers nothing with success and keeps what it was sent."""
     seen = []
@@ -177,6 +227,20 @@ def main():
             and lane.state.stat().st_mode & 0o777 == 0o700 and secret.stat().st_mode & 0o777 == 0o600, output)
         kept = secret.read_bytes()
         check('init-again-changes-nothing', run('init')[0] == 0 and secret.read_bytes() == kept and marker.read_text() == 'clickhouse-26.10\n')
+        # A start that dies anywhere in init: the marker is there whole or not at all, and the next start goes on.
+        left = interrupted_inits(root)
+        check('init-killed-at-any-step-leaves-no-partial-marker', all(entry['whole'] for entry in left), [entry for entry in left if not entry['whole']])
+        check('init-after-one-killed-at-any-step-completes-the-root', all(entry['completed'] for entry in left), [entry for entry in left if not entry['completed']])
+        temporary = lambda entry, name: any(found.startswith('.' + name + '.') for found in entry['names'])
+        shapes = {
+            'before-the-marker-with-its-temporary': lambda e: 'ponygirls-provider-v1' not in e['names'] and temporary(e, 'ponygirls-provider-v1'),
+            'marked-with-the-temporary-still-there': lambda e: 'ponygirls-provider-v1' in e['names'] and temporary(e, 'ponygirls-provider-v1'),
+            'marked-without-data': lambda e: 'ponygirls-provider-v1' in e['names'] and 'data' not in e['names'],
+            'data-without-the-administrator-secret': lambda e: 'data' in e['names'] and 'admin-password' not in e['names'],
+            'secret-with-its-temporary-still-there': lambda e: 'admin-password' in e['names'] and temporary(e, 'admin-password'),
+        }
+        check('init-was-killed-at-every-point-of-its-sequence', all(any(shape(entry) for entry in left) for shape in shapes.values()),
+            ([name for name, shape in shapes.items() if not any(shape(entry) for entry in left)], [(entry['step'], entry['names']) for entry in left]))
         check('unmarked-state-root-refused', *refused_init(root, 'refusing adoption of an unmarked state root', lambda state: (state / 'data').mkdir(parents=True, mode=0o700) or state.chmod(0o700)))
         def foreign(text):
             def prepare(state):

@@ -58,30 +58,36 @@ def decode_secret(raw):
     return value.decode('ascii')
 
 
+def place_whole(path, content):
+    """`content` under the name `path`, whole or not at all, replacing nothing: written and synced beside its place
+    under another name, then given its name, then the directory synced. A process that dies on the way leaves no
+    file of that name, or the whole one; at most a file `.<name>.<random>` stays behind, which nothing reads. A file
+    (or a dangling reference) that got the name meanwhile is kept."""
+    temporary = path.with_name('.' + path.name + '.' + secrets.token_hex(8))
+    fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+    try:
+        with os.fdopen(fd, 'wb') as out:
+            out.write(content)
+            out.flush()
+            os.fsync(out.fileno())
+        try:
+            os.link(temporary, path)
+        except FileExistsError:
+            pass
+    finally:
+        os.unlink(temporary)
+    directory = os.open(path.parent, os.O_DIRECTORY)
+    try:
+        os.fsync(directory)
+    finally:
+        os.close(directory)
+
+
 def private_secret(path, create=False):
     path = Path(path)
     if create and not path.exists():
         path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-        # Written whole beside its place and then given its name, which replaces nothing: a crash leaves no empty
-        # credential, and a file (or a dangling reference) that appeared meanwhile is kept.
-        temporary = path.with_name('.' + path.name + '.' + secrets.token_hex(8))
-        fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
-        try:
-            with os.fdopen(fd, 'wb') as out:
-                out.write(secrets.token_urlsafe(48).encode() + b'\n')
-                out.flush()
-                os.fsync(out.fileno())
-            try:
-                os.link(temporary, path)
-            except FileExistsError:
-                pass
-        finally:
-            os.unlink(temporary)
-        directory = os.open(path.parent, os.O_DIRECTORY)
-        try:
-            os.fsync(directory)
-        finally:
-            os.close(directory)
+        place_whole(path, secrets.token_urlsafe(48).encode() + b'\n')
     # Explicit operator credential paths may be agenix-managed symlinks.
     # Validate the opened target, not the symlink inode.
     resolved = path.resolve(strict=True)
@@ -262,15 +268,13 @@ def initialize(cfg):
     marker = root / MARKER
     if data.exists() and not marker.exists():
         raise ProviderError('refusing adoption of an unmarked state root')
-    if marker.exists() and marker.read_text() != expected:
-        raise ProviderError('unknown state root ownership marker')
     if not marker.exists():
-        # The marker precedes everything the server writes: a crash after it leaves a marked root that the next start
-        # completes, never unmarked data.
-        with marker.open('x') as out:
-            out.write(expected)
-            out.flush()
-            os.fsync(out.fileno())
+        # The marker precedes everything the server writes, and it exists whole or not at all: a start that died
+        # anywhere on the way leaves a root that the next start marks or completes, never unmarked data and never a
+        # marker it would itself refuse.
+        place_whole(marker, expected.encode())
+    if marker.read_text() != expected:
+        raise ProviderError('unknown state root ownership marker')
     data.mkdir(mode=0o700, exist_ok=True)
     # The administrator exists only in the written configuration, by this secret's hash: nothing in the data refers to
     # it, so a missing file is a new secret and not a rotation of anything stored.
