@@ -53,8 +53,13 @@ trait ConnectionStanding {
   * store. `accounts`: the account system, whose tables are in the same database: a transaction judges a caller on its
   * own connection, so the judgement and the operation are one PostgreSQL transaction.
   *
-  * How it keeps [[ChatStore]]: a unit of work is one transaction under READ COMMITTED, so each statement reads the
-  * state at its own start and a later statement of a unit can see what ended after an earlier one. It excludes by row
+  * How it keeps [[ChatStore]]: a unit of work is one transaction under READ COMMITTED. A statement that only reads
+  * (every call of [[ChatReads]] but `standing` is one) reads the state at its own start, so a later statement of a
+  * unit can see what ended after an earlier one. A statement that writes a row which another unit holds, or has
+  * changed since that start, waits for that unit and applies itself to the row's newest version, while whatever else
+  * it reads stays of its start: `seen`, `markRead`, `touch` and `withdraw` then write a participant that is newer
+  * than the head of the room they use, unless the unit locked the participant before (`lockParticipants`), which
+  * makes the two one state. It excludes by row
   * locks, which the later unit waits for: it never fails a unit `conflict-with-writer`. It bounds neither what a unit
   * changes nor, by itself, how long a unit lasts (the role's statement and lock timeouts fail a unit with the JDBC
   * runtime's failure, which carries no class), so `unit-too-long` and `unit-too-large` never occur, and it classifies
@@ -310,7 +315,9 @@ object PostgresChatStore {
       if (update(c, "UPDATE participants SET state='left',left_at=? WHERE id=?", at, id) != 1) refuse("unknown participant")
     def seen(id: Long, after: Int, at: Instant, activity: Option[Activity]): Option[Seen] =
       // The update locks the participant's row until the transaction ends: an attach that would change it waits. The head
-      // is read once, by this statement, without a lock on the room: the acknowledgement and the answer's head agree.
+      // is read once, by this statement, without a lock on the room: the acknowledgement is clamped to the answer's head.
+      // A row that another transaction changed after this statement started is written in its newest version, whose
+      // acknowledgement can be above that head; a caller that locked the row before (lockParticipants) meets none.
       rows(c,
         s"""WITH room AS (SELECT r.last_seq FROM rooms r JOIN participants q ON q.room_id=r.id WHERE q.id=?)
             UPDATE participants p SET acked_seq=GREATEST(p.acked_seq,LEAST(?,room.last_seq)),last_seen_at=?,activity=COALESCE(?,p.activity)

@@ -126,6 +126,42 @@ abstract class ChatStoreContract(adapter: StoreAdapter) extends ChatSuite {
     _ = assertEquals(gone, (None, None))
   } yield () }
 
+  check("acknowledgements that race with posts never pass the head of the room: each answers a head the room had and a sequence the room has reached, and where the unit named the participant first the two are one state") { store =>
+    val Posts = 24
+    val Pulls = 12
+    /** One acknowledgement of everything there is, in a unit of work of its own: whether the unit named the
+      * participant first, the acknowledged sequence and the head it answers, and the head a later unit reads. */
+    def acknowledged(id: Long, named: Boolean): IO[(Boolean, Int, Int, Int)] = for {
+      seen <- store.transaction { t =>
+        if (named) t.lockParticipants(Vector(id))
+        t.seen(id, Int.MaxValue, Start, None).getOrElse(fail("the participant is not active"))
+      }
+      later <- store.read(_.room(MainRoom).map(_.lastSeq).getOrElse(fail("the room is absent")))
+    } yield (named, seen.participant.ackedSeq, seen.head, later)
+    for {
+      alice <- agent(store, MainRoom, "alice", "pi:a1", "api")
+      bob <- agent(store, MainRoom, "bob", "pi:b1", "reviewer")
+      posts = (1 to Posts).toList.map(n => store.transaction(append(_, MainRoom, alice, s"harbour $n", Start)).as(Option.empty[(Boolean, Int, Int, Int)]))
+      pulls = (1 to Pulls).toList.flatMap(n => List(acknowledged(bob.id, named = n % 2 == 0).map(Option(_)), acknowledged(bob.id, named = n % 2 == 1).map(Option(_))))
+      // Two posts, then two acknowledgements, and so on: all of them at once.
+      units = posts.grouped(2).toList.zipAll(pulls.grouped(2).toList, Nil, Nil).flatMap((p, a) => p ++ a)
+      (outcomes, refused) <- raced(units)
+      answers = outcomes.flatten
+      _ = assertEquals(outcomes.size + refused, Posts + 2 * Pulls)
+      _ = answers.foreach { case answer @ (named, acked, head, later) =>
+        // It acknowledged at least up to the head it answers, and nothing the room had not reached.
+        assert(head <= acked && acked <= later, answer.toString)
+        // Named first: the participant and the head are of one state, so everything up to that head and no more.
+        if (named) assertEquals(acked, head, answer.toString)
+      }
+      last <- acknowledged(bob.id, named = true)
+      kept <- store.read(_.participants(MainRoom).find(_.id == bob.id).map(_.ackedSeq))
+      // Nothing went back: what is kept is at least what any acknowledgement answered, and it is the head.
+      _ = assertEquals((last._2, last._3, kept, kept.exists(k => answers.forall(_._2 <= k))), (last._4, last._4, Some(last._4), true))
+      _ = assertEquals(last._4, outcomes.count(_.isEmpty))
+    } yield ()
+  }
+
   /** Retention of one room through `store`: three messages and a participant that are due, a message and a participant
     * that are not. `expire` is called in units of work of its own until it answers that nothing more is left: a store
     * may delete all of it in one call or a part in each. */
