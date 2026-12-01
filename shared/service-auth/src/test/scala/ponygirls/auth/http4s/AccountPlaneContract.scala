@@ -66,13 +66,26 @@ private object FrozenTime {
     ExecutionContext.fromExecutor(Executors.newCachedThreadPool(threads("plane-blocking"))), NeverFires, () => (), IORuntimeConfig())
 }
 
+/** A clock that a case moves: it stands at the suites' fixed instant until the case advances it, and then at the new one.
+  * A world's runtime is given it where a lock has to end: the imperative core reads its lock schedules and the second
+  * factor's step from the runtime's clock, and the sign-in windows theirs. */
+private final class MovedClock extends Clock {
+  private val now = new AtomicReference[Instant](FrozenTime.Now)
+  def instant(): Instant = now.get
+  def getZone: java.time.ZoneId = ZoneOffset.UTC
+  override def withZone(zone: java.time.ZoneId): Clock = this
+  def advance(by: Duration): Unit = { now.updateAndGet(_.plus(by)); () }
+}
+
 /** BA and Communication: the account service and the account plane, specified once over the shared types and run
   * against the in-memory store and the shared PostgreSQL tables (dual tests). Synthetic `.test` names, synthetic
   * credentials in temporary files, a fixed clock and timers that never fire. */
 abstract class AccountPlaneContract extends munit.FunSuite {
   private given IORuntime = FrozenTime.runtime
-  /** Starts from empty stores. */
-  protected def withStorage(body: AccountStorage => Unit): Unit
+  /** Starts from empty stores. `body` is given the store and a count that its leg keeps of it: the writes of imperative
+    * user rows the store has made so far, one for each row inserted, updated or deleted (each leg says how it counts).
+    * A case compares the count before and after the attempts whose cost it states. */
+  protected def withStorage(body: (AccountStorage, () => Long) => Unit): Unit
 
   private val Host = "svc.test:8443"
   private val Origin = "https://svc.test:8443"
@@ -200,8 +213,9 @@ abstract class AccountPlaneContract extends munit.FunSuite {
     codes: Throwable => String, passwords: BearerSecretPasswords)
   private val Defaults = Choices(retryAfterOn503 = true, SecureAttribute.Last, plainJson, failureCode, BearerSecretPasswords.Accepted)
 
-  /** One service and plane over a store, with a fresh credential runtime (limiter windows, gate) on the fixed clock. */
-  private final class World(storage: AccountStorage, runtime: ImperativeRuntime, choices: Choices, verifications: AtomicInteger) {
+  /** One service and plane over a store, with a fresh credential runtime (limiter windows, gate) on the fixed clock, or
+    * on the clock its case moves. `rowWrites` is the leg's count of the writes of imperative user rows. */
+  private final class World(storage: AccountStorage, runtime: ImperativeRuntime, choices: Choices, verifications: AtomicInteger, val rowWrites: () => Long) {
     val snapshot = new AtomicReference[PlaneSnapshot](switchedOff)
     val store = new Observed(storage, verifications)
     val events = new ConcurrentLinkedQueue[AccountEvent]
@@ -290,14 +304,15 @@ abstract class AccountPlaneContract extends munit.FunSuite {
       }
     }
   }
-  private def world(choices: Choices = Defaults, gate: Resource[IO, CredentialGate] = CredentialGate.resource, paced: Option[Paced] = None)(body: World => Unit): Unit = withStorage { storage =>
+  private def world(choices: Choices = Defaults, gate: Resource[IO, CredentialGate] = CredentialGate.resource, paced: Option[Paced] = None,
+      clock: Clock = FrozenTime.clock)(body: World => Unit): Unit = withStorage { (storage, rowWrites) =>
     // A declared sign-in's password is verified by the runtime, outside the store: counted there.
     val verifications = new AtomicInteger
     def hasher(underlying: PasswordHasher): PasswordHasher = paced.fold(underlying)(_.over(underlying))
     val derivations = new PasswordDerivations(hasher(PasswordHasher.Pbkdf2), hasher(counting(verifications)))
-    val (runtime, release) = ImperativeRuntime.resource(FrozenTime.clock, derivations, gate).allocated.unsafeRunSync()
+    val (runtime, release) = ImperativeRuntime.resource(clock, derivations, gate).allocated.unsafeRunSync()
     try {
-      val w = new World(storage, runtime, choices, verifications)
+      val w = new World(storage, runtime, choices, verifications, rowWrites)
       w.service.install(w.snapshot.get).unsafeRunSync()
       body(w)
     } finally {

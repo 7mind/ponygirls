@@ -6,14 +6,19 @@ import java.nio.file.Files
 import ponygirls.auth.{AccountFailure, AccountLifecycle, AccountStorage, BearerSecretPasswords, DeclarativeAccountService, DeclaredDirectory, DeclaredInstallation,
   DeclaredSignIn, ImperativeRuntime, ImperativeSettings, IndexingPolicy, IndexingService, PasswordHasher, Secrets}
 import ponygirls.auth.boundary.{DeclaredIdRules, DeclaredTokenConfig, DeclaredUserConfig, DeclaredUsers, DigestRead, DigestReader, OriginPolicy, Presented}
-import ponygirls.auth.clickhouse.{ClickHouseAccounts, Synthetic, TestStores}
+import ponygirls.auth.clickhouse.{AccountKinds, ClickHouseAccounts, Synthetic, TestStores}
 import ponygirls.clickhouse.{Columns, KeyRange, ReadView, Row, WriteView}
 import scala.jdk.CollectionConverters.*
 
 /** The account service and the account plane on ClickHouse: `ClickHouseAccountStorage` on an engine of its own for each
-  * case, every unit of work committed, on the suites' fixed clock. */
+  * case, every unit of work committed, on the suites' fixed clock. The writes of imperative user rows are the row
+  * versions of their kind in `control`, read straight from the table: one for each row a unit that committed put or
+  * deleted (a unit that ended without committing left none). */
 final class ClickHouseAccountPlaneSuite extends AccountPlaneContract {
-  protected def withStorage(body: AccountStorage => Unit): Unit = TestStores.storage(FrozenTime.clock)(body)
+  protected def withStorage(body: (AccountStorage, () => Long) => Unit): Unit = TestStores.engine { (db, engine) =>
+    body(TestStores.storage(engine, FrozenTime.clock),
+      () => db.rows(s"SELECT count() AS versions FROM control WHERE kind = '${AccountKinds.ImperativeUser}'").head.whole("versions"))
+  }
 }
 
 /** A service's own routes on ClickHouse. The consumer keeps its declared-id records as rows of a kind of its own in the
