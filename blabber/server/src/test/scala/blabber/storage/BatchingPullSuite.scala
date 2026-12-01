@@ -3,7 +3,7 @@ package blabber.storage
 import blabber.domain.*
 import blabber.support.*
 import blabber.support.Fixtures.*
-import cats.effect.{IO, Ref}
+import cats.effect.{Deferred, IO, Ref}
 import cats.syntax.all.*
 import java.util.concurrent.atomic.AtomicInteger
 import ponygirls.auth.IndexingPolicy
@@ -153,6 +153,27 @@ final class BatchingPullSuite extends PullFixture {
     kept <- (recorded(store, bob.id), store.steps).tupled
     _ = assertEquals(kept, ((3, Some(Start.plusSeconds(5)), Activity.Idle, true), before :+ 4))
   } yield () }
+
+  check("a pull that is cancelled while it waits for its step: the cancellation ends no earlier than the step, no unit of work reads the acknowledgement before, and then it is recorded whole") { store =>
+    val later = Start.plusSeconds(60)
+    for {
+      alice <- agent(store, "alice", "pi:a1", "api")
+      bob <- agent(store, "bob", "pi:b1", "reviewer")
+      _ <- post(store, alice, "one")
+      before <- (recorded(store, bob.id), store.steps).tupled
+      _ <- store.hold
+      pulling <- pull(store, bob, after = 1, at = later, activity = Some(Activity.Busy)).start
+      _ <- waits(store, 1)
+      cancelled <- Deferred[IO, Unit]
+      cancelling <- (pulling.cancel *> cancelled.complete(())).start
+      held <- (cancelled.tryGet, recorded(store, bob.id)).tupled
+      _ = assertEquals(held, (None, before._1))
+      _ <- store.release
+      _ <- cancelling.joinWithNever
+      after <- (recorded(store, bob.id), store.steps).tupled
+      _ = assertEquals(after, ((1, Some(later), Activity.Busy, true), before._2 :+ 1))
+    } yield ()
+  }
 
   test("a step that the store fails fails every pull it took, with the store's failure: refused, nothing of them exists and they are made again; of an outcome the store could not tell, all of them are recorded or none") {
     run(MemoryAdapter.store.use { memory =>

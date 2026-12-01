@@ -99,7 +99,11 @@ trait ChatStore {
     * '''Failures''' are those of a unit of work ([[ChatStore]], "Failures of the store"). After
     * `conflict-with-writer`, `unit-too-long` and `unit-too-large` nothing of the pull exists; any other failure of the
     * store leaves the outcome unknown, the whole acknowledgement or nothing of it, and no answer is given. After any
-    * failure a pull may be made again: it finds what the earlier attempt left. */
+    * failure a pull may be made again: it finds what the earlier attempt left.
+    *
+    * '''Cancellation.''' A pull whose caller is cancelled leaves its whole acknowledgement or nothing of it, and never
+    * gives an answer whose acknowledgement is not recorded. A store may defer the cancellation until what the pull
+    * decided is written. */
   def pull(pull: SessionPull, judge: CallerStanding => Unit): IO[Option[Pending]]
 }
 
