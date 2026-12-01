@@ -459,7 +459,8 @@ object ClaimOrderSetting {
   * '''Retirement.''' After a switch some of what the store keeps has no reader left: what made a replaced generation,
   * or the pieces an incremental version wrote again, searchable; and the content of generations that a rebuild's
   * publication retired. `retire` removes it, as the store's maintenance does for what `retire` left. Neither changes
-  * the answer of any read. */
+  * what a read of a session or of a raw file answers, nor a hit of a search; whether a semantic search is answered at
+  * all can depend on them ([[StorageMaintenance]], ''Search''). */
 trait SessionArchive extends IndexCheckpoints with JobClaims {
   def knownProfiles: Set[String]
   /** With each revision it stores, the archive stores the revision's lexical projection, which the archive index's
