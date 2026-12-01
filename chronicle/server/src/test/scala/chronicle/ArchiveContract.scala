@@ -422,6 +422,8 @@ final class DummyArchive(config: Config,catalog: IndexProfileCatalog,clock: java
     SessionInfo(view,id,h.owner,h.revision,h.indexed,r.metadata,r.source,r.completion,r.redacted)
   }
   def headSnapshot(reader: String,id: UUID): IngestRequest = synchronized(head(reader,id).request)
+  /** The archive as its Activity index reads it, in one reading (MemoryActivity): the queue, and what its snapshot leaves out. */
+  def activityReading: ActivityReading = synchronized(ActivityReading(queueSnapshot,jobs.keys.map(id => id -> queueRow(id)).toMap,failedStages.toMap,revisions.toMap,published.map((id,value) => id -> value._1.revision).toMap))
   def claim(profiles: Set[String],scope: ClaimScope,leaseSeconds: Int,large: LargeJobs): Option[Claim] = synchronized {
     claimable(profiles,leaseSeconds); MemoryClaims.claim(queue,profiles,scope,leaseSeconds,large)(taking)
   }

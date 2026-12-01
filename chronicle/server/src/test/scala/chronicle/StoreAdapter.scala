@@ -79,7 +79,7 @@ final class StoreClock(start: Instant) extends Clock {
 
 /** One empty store for one case of a contract suite: its ports, and what a case arranges or observes that no port gives.
   * A suite states its behaviour once against this trait; both backends honour every member. */
-trait ContractStore extends QueueHooks {
+trait ContractStore extends QueueHooks with ActivityHooks {
   def config: Config
   def catalog: IndexProfileCatalog
   /** The archive with its reads: one object, as production wires them. */
@@ -191,6 +191,8 @@ final class MemoryStore(val config: Config) extends ContractStore {
   def opened(): SessionArchive = value
   def reindex: OwnerReindex = value
   val collectors: CollectorProgressStore = new DummyCollectorProgressStore
+  def activity(view: ActivityClaimOrderView,observed: Clock): ActivityIndex = new MemoryActivity(value,collectors,catalog,view,observed)
+  def activityOf(executed: IndexProfileCatalog)(run: ((ActivityClaimOrderView,Clock) => ActivityIndex) => Unit): Unit = run((view,observed) => new MemoryActivity(value,collectors,executed,view,observed))
   def share(owner: String,reader: String): Unit = value.share(owner,reader)
   def revokeSharing(owner: String,reader: String): Unit = value.revokeSharing(owner,reader)
   def disable(user: String): Unit = value.setEnabled(user,false)
