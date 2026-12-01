@@ -559,6 +559,17 @@ from it and are merged into it; it is merged into `main` after `scripts/verify a
   the same inputs by the follow-up's author); `haystack-native` 4 / 42. Log:
   `.local/storage-ports/verify-800f1b29-1/` (untracked). For a landing, the restart acceptance (Q264) and the
   native indexing-recovery acceptance are still missing.
+- 2026-12-01 10:30 UTC: owner decisions Q263 to Q266 answered (see the update at the top of "State and how to
+  resume"). Q263: merged at `ce9325ec`. Q264: the harness correction merged (`4164eec1`, review: approved, one
+  round): `free_port` asks the kernel for at most 16 numbers and hands one out only if the interlock's own scan
+  (`listeners`) finds no listener on it on any address, else it ends the run with `NoFreePort` (never INVALID of
+  a case, never a pass); three self-check rows for a foreign `[::1]` listener failed first; self-check 81 ok.
+  **Left by its review, not done:** the stub model server still binds its own port 0 (`STUB` in
+  `chronicle/scripts/upload-bounds.py`): a foreign listener on that number ends the run in setup with `Refused`
+  (estimated 0.3 % of runs on this host, not verified); numbers are not reserved between choices (two services
+  of a trio can get the same one, about 3 in 14,116); the header of `scripts/restart-acceptance.sh` still calls
+  exit 1 "a case FAILed" and does not name the new self-check rows. Each of these ends a run loudly; if a
+  landing run meets one, it is diagnosed, not repeated blindly.
 
 ### Before production use of ClickHouse (collected from the reviews; none blocks the Haystack milestone)
 
