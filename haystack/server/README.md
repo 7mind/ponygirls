@@ -705,7 +705,10 @@ haystack migrate-store complete pieces=10
 | `verify` | reads the target through its own readers and compares its content with the source's, kind by kind; compares what `items` answers on both stores (all current items, each item's history and every revision, the four value sets); exports the source once more, outside the first transaction, and compares its content | `verification-failed`; `source-changed` |
 | `complete` | the target's last unit: the layout's number and the import's row say that it ended | the engine's codes |
 
-A signal (SIGTERM, SIGINT) stops the run before its next unit: `code=interrupted`, exit 1.
+A signal (SIGTERM, SIGINT) is told at once, `haystack migrate-store stopping after the unit in progress`, and ends
+the run before its next unit: `haystack failure stage=copy code=interrupted error=StoreMigrationRefused
+message="interrupted: run the command again to go on"` (the stage is the one the run was in), exit 1. The next run
+goes on from the target.
 
 **The target's marker.** From the first unit to the last the store's layout row holds `2/importing` and its row
 `import` the source and the progress ("What it owns"). `migrate` and `serve` of this binary end at once:
@@ -780,26 +783,32 @@ haystack/scripts/test.sh migrate-store-native                     # the command 
 nix build .#checks.x86_64-linux.haystack-migrate-store-native     # the check, a member of verify-haystack and verify-all
 ```
 
-- **The ports' contracts** (`StoreTransferContractTest.scala`): `StoreExportContract` on three stores (3 cases
-  each: every revision and recorded write once and as the ports answer them, in pieces within their bounds; one
+- **The ports' contracts** (`StoreTransferContractTest.scala`): `StoreExportContract` on three stores (4 cases
+  each: every revision and recorded write once and as the ports answer them, in pieces within their bounds; pieces
+  cut where the bounds fall, also at an item's current revision while items follow, by the number of records and by
+  the weight of the texts exactly and a byte below it, with no piece of several records beyond its weight; one
   state while the store is written to; an empty store and one never laid out), `StoreImportContract` on memory and
   ClickHouse (6 cases each: an import piece by piece with a server refused until its last unit; a piece sent twice
   or out of turn; revisions out of order, within and across pieces; an item and a recorded write a second time; a
   record the readers would not read; a store that holds something), and `StoreTransferContract` on six pairs of
-  stores (4 cases each): memory to memory and PostgreSQL to memory in `Test`, memory to ClickHouse, ClickHouse to
+  stores (6 cases each): memory to memory and PostgreSQL to memory in `Test`, memory to ClickHouse, ClickHouse to
   memory and ClickHouse to ClickHouse in `ClickHouseSuites`, PostgreSQL to ClickHouse in `BothStoresSuites`. Its
   corpus is written through the ordinary ports (items of several revisions by several principals, one archived
   and restored, links, tags, keys that the two stores order differently, a document heavier than a small piece,
-  refused writes of each final kind, a request sent twice; and the account library's corpus: declared users with a
+  refused writes of each final kind, a request sent twice, an author and the principal of a refused write that no
+  account row names; and the account library's corpus: declared users with a
   tombstone, sessions, an issued and a revoked token, imperative accounts active, disabled and pending with a
   required second factor and failures on their counters, an invitation, preferences changed more than once). After
   a migration in pieces of three records every answer of `items` and of the account port is the same on both
   stores (`get`, `history`, every revision, the search's grammar and its pages in every order, the value sets,
   completion, each write sent again and its identity with another operation; sessions and tokens, a sign-in with the
-  second factor, the lock at the same instants, the preferences with their epochs), and a lexical query of the
-  rebuilt index finds what the source's finds. A run that dies after each unit in turn is resumed each time and ends
-  as an uninterrupted one; a run that dies between verification and completion is completed without a piece; a
-  source written during a run fails it and leaves a target no run goes on from.
+  second factor, the lock at the same instants, the preferences with their epochs; a sign-up under the name of an
+  item's author or of a refused write's principal, which both stores refuse), and a lexical query of the rebuilt
+  index finds what the source's finds. A run in pieces of three records of any weight, whose pieces end at items'
+  ends while items follow, completes: the verification reads the target's own export in as many pieces. A run that
+  dies after each unit in turn is resumed each time and ends as an uninterrupted one; a run that dies between
+  verification and completion is completed without a piece; a source written during a run fails it and leaves a
+  target no run goes on from, also when one account row is changed in place and nothing is added or removed.
 - **`PostgresExportRowsTest`** (15 cases, PostgreSQL only): rows no port writes, made by SQL (a history without its
   first revision, with a gap, without its last; items without revisions at the start, in the middle and at the end
   of the key order; revisions without their item; an item's row that is not its current revision; a text outside
@@ -807,7 +816,7 @@ nix build .#checks.x86_64-linux.haystack-migrate-store-native     # the check, a
   `SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY`, ten statements to open, two for each piece of
   revisions, one for each piece of recorded writes and of account rows, every one a range of a primary key with a
   `LIMIT`, the same texts at 3 items and at 60.
-- **`BothStoresMigrateStoreTest`** (3 cases): the command as `Main` runs it in a child JVM. A server on PostgreSQL
+- **`BothStoresMigrateStoreTest`** (4 cases): the command as `Main` runs it in a child JVM. A server on PostgreSQL
   takes writes, a sign-in and an issued token through HTTP and is stopped; the command's lines and exit code;
   no row version of a carried PostgreSQL table changed; a server on each store answers the same requests alike
   (`get`, `history`, `search`, `values`, `complete`, each write again, the session's cookie, the issued token,
@@ -815,13 +824,17 @@ nix build .#checks.x86_64-linux.haystack-migrate-store-native     # the check, a
   a file without one of the sections, a source no server laid out and one with a later migration, another project,
   a target a server laid out, a target with another source's migration. A target left in the middle by a run that
   died after its first piece: `migrate` and `serve` end with the configuration fault, and the command finishes it.
+  And the runs that are disturbed, each held at a request to ClickHouse by the engine's fault proxy until the
+  disturbance is made: a signal (its line at once, `code=interrupted`, exit 1, and the next run goes on); another
+  text put under a copied revision before the run reads the target back (`verify content differs in revisions`,
+  `code=verification-failed`); a commit on PostgreSQL during the run (`code=source-changed`).
 - **The native executable** (`tests-current/migrate-store.native.mjs`, one case; not a file of the transport
   suite): the same through the static ELF on the owned fixture's PostgreSQL database, as its least-privileged
   role, and a database of an owned ClickHouse server.
 - The account rows' own contract is the account library's (`shared/service-auth/README.md`).
 
-Twenty mutations of the export, the import and the migration each failed cases of these suites (the list and the
-logs: `.local/storage-ports/evidence/haystack-migrate-store/mutations/`).
+Twenty-three mutations of the export, the import and the migration each failed cases of these suites (the list and
+the logs: `.local/storage-ports/evidence/haystack-migrate-store/mutations/`).
 
 ### Tests
 
