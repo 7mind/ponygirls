@@ -16,12 +16,12 @@ abstract class AccountContract extends munit.FunSuite {
 
   /** Every password check these cases need, made once, before any of them opens its unit of work (owner decision
     * Q266: nothing is derived while a unit is open, and a case runs inside the one `withRepository` holds): the right
-    * and a wrong password against the users' hash, and the right one against the dummy hash of a login that selects
-    * nobody. `Accounts` finds each by its material, or ends the case `DerivationRequired`. */
+    * and a wrong password against the users' hash. `Accounts` finds each by its material, or ends the case
+    * `DerivationRequired`. A login that selects nobody is refused whatever its password, and the check of its password
+    * that was made stands for the one against the dummy hash (`Derived.signInDiscarded`). */
   private lazy val derived: Derived = new PasswordDerivations(PasswordHasher.Pbkdf2).blocking { derived =>
     derived.signIn("synthetic-account-password", passwordHash)
     derived.signIn("wrong", passwordHash)
-    derived.signIn("synthetic-account-password", Password.dummyHash)
     derived
   }
   override def beforeAll(): Unit = {

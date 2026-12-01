@@ -31,12 +31,13 @@ final class ClickHouseAccountRaceSuite extends munit.FunSuite {
     * (owner decision Q266: nothing is derived while a unit is open, and these cases hold their units open). As in a
     * service, an operation has the derivations made for it. `hashed`: the hashes of the two new passwords, which a
     * sign-up and a recovery store. `checked`: the checks a sign-in may ask for, of its password against the hash its
-    * account's row holds in the state the unit reads (the one the sign-up stored, the one the recovery stored) and
-    * against the dummy hash, which the core names for an account that is disabled. The core finds each by its
-    * material; a unit that asks for another ends `DerivationRequired`. */
+    * account's row holds in the state the unit reads (the one the sign-up stored, the one the recovery stored). The
+    * core finds each by its material; a unit that asks for another ends `DerivationRequired`. For an account that is
+    * disabled the core discards the result, and a check of the password that was made stands for the one against the
+    * dummy hash (`Derived.discarded`). */
   private lazy val hashed: Derived = DerivedBefore.imperative(FastPasswordHasher, Vector(ImperativePassword, RecoveredPassword), Vector.empty)
   private lazy val checked: Derived = DerivedBefore.imperative(FastPasswordHasher, Vector.empty,
-    Vector(hashed.hashed(ImperativePassword), hashed.hashed(RecoveredPassword), Password.dummyHash).map(ImperativePassword -> _))
+    Vector(hashed.hashed(ImperativePassword), hashed.hashed(RecoveredPassword)).map(ImperativePassword -> _))
   /** Before the first unit of a case: the check of the declared users' password (`Synthetic.verified`, and the hash it
     * is made against) and everything above. Forced first inside a unit, each would be derived there. */
   override def beforeAll(): Unit = {

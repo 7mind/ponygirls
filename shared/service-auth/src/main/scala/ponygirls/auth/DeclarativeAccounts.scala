@@ -160,12 +160,14 @@ trait AccountReads {
   * hold the store's exclusion for it (on a store whose writing units run one at a time, every other write of the
   * service). The two calls that depend on a derivation, `loginReplacing` and `imperative`, take [[Derived]] instead:
   * the results of the derivations made before the unit began, each bound to the material it was computed against.
-  * They name the material themselves, from the rows as the unit reads them, and use a result only for exactly that
-  * material; otherwise they raise [[DerivationRequired]], which the caller must let end the unit, so that nothing of
-  * it is written ([[PasswordDerivations]] makes the derivation with no unit open and runs the operation in a new
-  * unit). Every decision other than the derivation's yes or no is taken inside the unit that completes, under its
-  * exclusion: the standing of the user, the lock schedules and their counters, the second factor's step, the
-  * sessions. */
+  * They name the material themselves, from the rows as the unit reads them, and use a yes or no only for exactly that
+  * material; an operation that lacks the derivation it needs raises [[DerivationRequired]], which the caller must let
+  * end the unit, so that nothing of it is written ([[PasswordDerivations]] makes the derivation with no unit open and
+  * runs the operation in a new unit). A sign-in costs one derivation, whatever lock starts or ends and whichever
+  * account comes or goes between its two units; a second one is made only when the hash it is judged against was
+  * replaced ([[Derived]] states the rules). Every decision other than the derivation's yes or no is taken inside the
+  * unit that completes, under its exclusion: the standing of the user, the lock schedules and their counters, the
+  * second factor's step, the sessions. */
 trait AccountStore extends AccountReads {
   /** Refuses a declared id or login of an existing imperative account, then reconciles `users`. It excludes every
     * other installation and every operation of the imperative core that takes the directory's exclusion
@@ -174,10 +176,14 @@ trait AccountStore extends AccountReads {
   def installDeclared(declared: DeclaredDirectory, users: Vector[AccountUser]): Unit
   /** The declared sign-in: a session for the declared user `login` selects among `users`, when `derived` holds that
     * `password` is the password of that user's hash, and the end of the presented session `previous` when it is valid.
-    * The material is the hash of the selected user in `users` (the dummy hash when the login selects none): a login
-    * that selects none, a wrong password and a missing result are decided before any lock and any write, the first two
-    * as `unauthorized`, the last as [[DerivationRequired]]. The user's standing is judged afterwards, under the
-    * owner's exclusion, against the fingerprint row. */
+    * The material is the hash of the selected user in `users`, and only a result made against exactly it signs in. A
+    * login that selects none is `unauthorized` whatever the password: the check this sign-in already made stands for
+    * it, and a sign-in that made none needs one against the dummy hash. A sign-in that was verified against the dummy
+    * hash and whose login now selects a user is `unauthorized` without a second derivation; one verified against a
+    * hash that was replaced since needs the derivation against the new one ([[Derived.signInDiscarded]],
+    * [[Derived.signInAttempted]]). A login that selects none, a wrong password and a missing derivation are decided
+    * before any lock and any write, the first two as `unauthorized`, the last as [[DerivationRequired]]. The user's
+    * standing is judged afterwards, under the owner's exclusion, against the fingerprint row. */
   def loginReplacing(users: Vector[AccountUser], login: String, password: String, derived: Derived, previous: Option[String]): AccountLogin
   def logout(users: Vector[AccountUser], secret: String): Unit
   def issue(users: Vector[AccountUser], session: AccountCredential, name: String): AccountIssued

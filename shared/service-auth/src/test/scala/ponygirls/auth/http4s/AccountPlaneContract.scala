@@ -933,7 +933,7 @@ abstract class AccountPlaneContract extends munit.FunSuite {
     }
   }
   test("a right password that was verified before the lock started is refused once the lock holds: the deciding unit judges the lock again, " +
-      "and the attempt is verified a second time, against the dummy hash") {
+      "and the attempt makes no second derivation and enters two units of work") {
     val paced = new Paced
     world(paced = Some(paced)) { w =>
       w.snapshot.set(selfService)
@@ -941,18 +941,29 @@ abstract class AccountPlaneContract extends munit.FunSuite {
       val stored = paced.hashed.asScala.toVector.last
       (1 until LockSchedule.Password.threshold).foreach(n => assertEquals(answered(signingIn(w, s"198.51.100.$n", "carol", "synthetic-wrong-password")), Refused, s"failure $n"))
       val hold = paced.hold(ImperativePassword, 1)
-      val (verified, tenth, right) = (for {
+      val units = IO(w.store.transactions.get)
+      val checkedBefore = paced.checked.size
+      val (verified, tenth, right, entered) = (for {
+        before <- units
         signing <- sending(w, "203.0.113.1", "carol", ImperativePassword).start
         _ <- IO.blocking(hold.derived.await())
         verified <- IO(paced.checked.asScala.toVector.last)
+        held <- units
         // The tenth wrong password is counted and starts the lock while the right one waits between its derivation and its unit.
         tenth <- sending(w, "203.0.113.2", "carol", "synthetic-wrong-password")
+        counted <- units
         _ <- IO(hold.release.countDown())
         right <- signing.joinWithNever
-      } yield (verified, tenth, right)).unsafeRunSync()
+        decided <- units
+      } yield (verified, tenth, right, (held - before, counted - held, decided - counted))).unsafeRunSync()
       assertEquals((verified, answered(tenth), w.events.asScala.toVector.count(_.kind == AccountEventKind.Locked)), (stored, Refused, 1))
       assertEquals(answered(right), Refused, "a password verified before the lock signed in during it")
-      assertEquals(paced.checked.asScala.toVector.last, ponygirls.auth.Password.dummyHash, "the attempt was not verified again, against the dummy hash")
+      // The two attempts made one derivation each, and the last check is still one against the account's hash, the
+      // tenth wrong password's: the attempt in the lock was not verified a second time, against the dummy hash. Its
+      // units of work are two, the one that ended for want of its derivation and, after the two of the tenth wrong
+      // password, the one that decided.
+      assertEquals(paced.checked.asScala.toVector.drop(checkedBefore), Vector(stored, stored), "the attempt made a second derivation once the lock held")
+      assertEquals(entered, (1, 2, 1), "the units of work the attempt entered before its derivation, the tenth wrong password's, and the attempt's after it")
     }
   }
   test("an imperative sign-in verified against the hash a password change then replaced is decided against the new hash: the old password is " +
