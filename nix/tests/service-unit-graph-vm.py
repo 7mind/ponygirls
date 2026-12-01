@@ -11,11 +11,12 @@ PROVIDER='postgresql.service'
 DATABASES=['ponygirls-database-'+s+'.service' for s in ['chronicle','haystack','manure']]
 MIGRATIONS=['chronicle-migrate.service','haystack-setup.service','manure-migrate.service']
 UNITS=[PROVIDER]+DATABASES+MIGRATIONS+APPS
-# A guard, not a subject of this check: how long the owned VM may take to come up before the matrix starts. Measured
-# on a host without KVM (the VM is emulated), 2026-12-01: multi-user.target was reached after 110 s in a passing run
-# (the boot itself 62 s); in a run beside other builds (host load 99) the boot alone took 98 s and the bound of 120 s
-# that stood here expired with postgresql.service still starting and no case executed. The cases' own bounds are as
-# they were.
+# A guard, not a subject of this check: how long the owned VM may take to come up before the matrix starts. On a host
+# without KVM the VM is emulated. Measured there: in a passing run of 2026-11-30 the guest's shell answered after 62 s
+# and multi-user.target was reached 110 s into this wait; in a run beside other builds on 2026-12-01 (host load 42
+# rising to 99) the shell answered after 98 s and the bound of 120 s that stood here expired with postgresql.service
+# still starting and no case executed. The deadlines inside the guest (the provider's initdb among them) and the
+# cases' own bounds are as they were, so the check still needs a host that is not busy.
 BOOTSTRAP_TIMEOUT=600
 results=[]
 out=pathlib.Path(os.environ['out']);out.mkdir(exist_ok=True)
