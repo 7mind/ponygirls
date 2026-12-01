@@ -239,6 +239,10 @@ def main():
             'administrator-with-a-wrong-password': lane.ask(admin_user, admin_secret[:-1], 'SELECT 1'),
         }
         check('request-without-a-secret-refused', all(answer.refused(194, 516) for answer in refusals.values()), refusals)
+        pages = {path: lane.opener.open(lane.url + path, timeout=10).read() for path in ('/ping', '/replicas_status', '/play', '/dashboard')}
+        asked_by_address = lane.ask(None, None, '', settings=[('query', 'SELECT 1')])
+        check('without-credentials-only-the-liveness-word-and-static-pages-are-answered', pages['/ping'] == b'Ok.\n' and pages['/replicas_status'] == b'Ok.\n'
+            and all(pages[path].lstrip().lower().startswith((b'<!doctype html', b'<html')) for path in ('/play', '/dashboard')) and asked_by_address.refused(194), asked_by_address)
         check('administrator-answers-with-the-state-root-secret', lane.as_admin('SELECT currentUser()') == admin_user)
         passwordless = [lane.ask(admin_user, admin_secret, statement) for statement in ('CREATE USER nobody', 'CREATE USER nobody NOT IDENTIFIED',
             'CREATE USER nobody IDENTIFIED WITH no_password', "CREATE USER nobody IDENTIFIED WITH plaintext_password BY 'visible'")]
@@ -304,6 +308,12 @@ def main():
         denied = {statement: lane.as_key(subject, statement) for statement in forbidden}
         check('a-key-can-do-nothing-beyond-its-privileges', all(answer.refused(ACCESS_DENIED) for answer in denied.values()),
             {statement: answer for statement, answer in denied.items() if not answer.refused(ACCESS_DENIED)})
+
+        # What the privileges allow beyond the engine's statements, so that the README's list of it stays true.
+        beyond = [lane.as_key(subject, statement, settings=settings) for statement, settings in [
+            ('CREATE VIEW seen AS SELECT key, body FROM control', []), ('SELECT count() FROM seen', []), ('SELECT count() FROM numbers(3)', [('max_threads', '64')]),
+            ("SELECT * FROM format(JSONEachRow, '{\"a\":1}')", [])]]
+        check('a-key-can-also-make-a-view-of-its-own-tables-and-send-its-own-settings', all(answer.done for answer in beyond), beyond)
 
         # Each privilege is needed: without it a statement of the engine is refused for want of it, and provisioning
         # again gives it back.
