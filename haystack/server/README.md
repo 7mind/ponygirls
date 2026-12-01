@@ -93,11 +93,55 @@ by writes or metadata browsing. Approved projections and durable shared index jo
 are written in the unit of work of the item write (in PostgreSQL the authoritative JDBC
 transaction); worker calls are outside it.
 
+### A start that the index refuses
+
+`serve` projects every current item again before it listens (stage `projection`), and a commit projects the revision
+it writes. Both are one function of the revision's canonical text, the text every store keeps
+(`ProjectionPolicy.project`): the chunks of an item's fields come in the order of that text, which has the members of
+every object in the order of their keys, whatever order and spelling the request had. A start therefore finds what
+the commits left and changes nothing.
+
+A server before this correction (owner decision Q274) projected a commit in the order of its request. Where such a
+server wrote, as an item's current revision, approved strings of `fields` in another order than their keys' (two or
+more of them, at any depth), the index holds that item's chunks in an order that no start projects, under the same
+version. An index holds one content under a version and refuses the other, so every start on such a store ends with
+
+    haystack failure stage=projection code=conflict error=RetrievalError message="conflict"
+
+and exit 1, on PostgreSQL and on ClickHouse alike (a server before the correction printed `code=internal
+error=RetrievalError message="unexpected failure"` on the same store). `migrate` succeeds, since it projects nothing.
+Items, their history and the recorded writes are untouched, and the refused start changes nothing that a query
+answers. A policy that approves no fields (`"approvedFieldPrefixes": []`, as in the example configuration) cannot
+have left such a store: title, description and tags have one order.
+
+**The way out is a corpus policy of another name.** Give `retrieval.policy` another name, leave the approvals and the
+chunk bound as they are, and start. The name is part of the policy's identity and the identity is part of every
+version, so start-up no longer meets the old heads' versions: it projects every current item afresh, the affected
+ones and all others. What it costs:
+
+- That start writes every item's head again: measured here on 200 items of about 940 bytes, 5.2 ms an item on
+  PostgreSQL (4.1 when nothing changes) and 65 ms an item on ClickHouse (20 when nothing changes).
+- With an embedding endpoint every item is embedded again, since the embedding profile is bound to the policy's
+  identity. Lexical queries find every item as soon as the server is ready. Semantic and hybrid queries find an item
+  once the worker has embedded it again and count the others as `pending` until then.
+- Hits name the new policy's identity (`policy` of a retrieved source).
+- On ClickHouse nothing that is replaced is collected yet (the engine does not collect: "Reads grow with history"
+  below). Each start under another name therefore adds, for good, one more copy of every item's index rows to what
+  the store holds and to what its reads cost.
+
+After one start under another name the earlier name may be configured again: by then it names another version of
+every head too, and no start refuses it; it costs the same once more, on ClickHouse another lasting copy, and is
+never needed. A store that only servers with the correction wrote never needs any of this.
+
+What the order of an item's chunks decides besides: the order in which the worker sends an item's texts to the
+embedding endpoint, and, on ClickHouse only, which of several chunks of one item that match a query equally a hit
+names (the first; PostgreSQL takes the first by chunk id, which no order of the fields changes).
+
 ## Storage ports
 
 The application (`haystack.application`), the routes (`haystack.http`), the account service
 (`haystack.auth.AccountService`) and the retrieval logic (`haystack.retrieval.HaystackRetrieval`, with the corpus
-policy `ProjectionPolicy` and its pure `project(item)`) reach storage through ports only: none of them names a
+policy `ProjectionPolicy` and its pure `project(item)`, a function of the item's canonical text) reach storage through ports only: none of them names a
 database, a connection or SQL. `haystack.storage.HaystackStorage` is the storage of one server, whatever keeps it:
 
 | Member | Port | Content |
@@ -154,7 +198,8 @@ What the ports say of a store that is not PostgreSQL, which PostgreSQL keeps as 
   admission. Only this package and `Main` name these classes; `Main` is the one place that chooses the backend.
 - **In memory**, `haystack.storage.MemoryStorage` over a `MemoryState` (test sources; tests only): `MemoryItemRepository`
   (main sources, beside the port), the shared `MemoryRetrieval` and the shared `MemoryAccountStorage` (main sources of
-  `shared/retrieval-core` and `shared/service-auth`). Its Scaladoc and those of its parts say where it differs from
+  `shared/retrieval-core` and `shared/service-auth`). It keeps of a revision what the other two keep, the canonical
+  text, and returns the item as that text reads. Its Scaladoc and those of its parts say where it differs from
   PostgreSQL: word matching without stemming and the lexical scores, the order among nearly equal semantic distances,
   no lock waits and no unknown outcomes, one capacity for queries and worker, nothing durable.
 
@@ -187,7 +232,10 @@ Scaladoc: migrations and legacy data (`MigrationsTest`, `LegacyFreeCheckTest`, `
 `AccountLockOrderTest`), the rows of its tables and its query plans (`ProjectionTransactionTest`,
 `TagCompletionProjectionTest`, `PostgresQueryResourceTest`), statements and pool (`HttpAccountReadsTest`,
 `PoolWiringTest`), and what the routes answer at PostgreSQL's time bounds (`PostgresTimeBoundsHttpTest`). `StartupConfigTest` starts `Main` from configurations of both stores, with PostgreSQL where a case
-needs a store; `ClickHouseMainTest` starts it on ClickHouse.
+needs a store; `ClickHouseMainTest` starts it on ClickHouse; `RefusedProjectionStart` starts it, on PostgreSQL and on
+ClickHouse, on a store whose index refuses start-up's projection ("A start that the index refuses"). What a commit
+and start-up project of one revision is held by `StorageContract` on the three stores, also for generated documents
+(`GeneratedDocuments`), and by `GeneratedProjectionTest` without a store.
 
 ## Storage on ClickHouse
 
@@ -250,7 +298,7 @@ robustness spec §3 and R-c); the codes are this store's.
 | `database-wait` | `ClickHouseWait` (`shared/clickhouse-runtime`): `SELECT 1` in the database, as the user, until the server answers or `startWaitMs` has passed, an attempt each second. Reports `haystack database-wait code=<code>` once and `haystack database-wait ready seconds=<n>` after a wait | at the bound `code=<what the last attempt met> … message="database-wait-timeout"`: `clickhouse-unreachable` (no answer), `clickhouse-unreadable` (an answer that is not the server's), `clickhouse-http-502`…`504`. At once, `message="database-unavailable"`, for what waiting does not change: `clickhouse-<exception code>` (516 a user the server does not know, 194 a wrong password, 81 no such database), `clickhouse-http-<status>`. At once too, with a line of its own, `haystack failure stage=database-wait code=credential-file error=RuntimeFailure message="credential-file"`: the password file cannot be read, or its password cannot be an HTTP header value |
 | `database` | the process's one engine is made (`ClickHouseEngine.resource(EngineConfig.production(endpoint))`); it sends nothing before its first statement, where PostgreSQL's pool opens its connections here | |
 | `migrate` | the engine's tables and the staged tables of the index, then one unit: the layout, the activity project, the account layout | `code=config` for a store of another layout or project; `store-unavailable`, `conflict-with-writer` (another process migrated at the same moment: start again) |
-| `accounts`, `projection`, `wiring`, `bind` | as for PostgreSQL, through the ports | the engine's codes (`store-unavailable`, `store-fault`), the four classes, the queue's (`admission-timeout`) |
+| `accounts`, `projection`, `wiring`, `bind` | as for PostgreSQL, through the ports | the engine's codes (`store-unavailable`, `store-fault`), the four classes, the queue's (`admission-timeout`); in `projection` also a refusal of the index by its code, as on PostgreSQL (`code=conflict`: "A start that the index refuses") |
 | `serve` | as for PostgreSQL, and the process ends by itself when the engine raises its fault (`ClickHouseEngine.faulted`), after which every unit fails and nothing is to be continued from this engine, whichever unit met it, a request's or the reload's. The fault has two causes: the log contradicts itself (a broken chain of headers, a head that moved back, two headers in a slot); or something was thrown inside the engine after a unit's block was sent, so that the engine cannot say what became of that unit (its caller was told `outcome-unknown`) and lets no unit follow it | `haystack failure stage=serve code=store-fault error=ClickHouseFailure message="store-fault"`, exit 1, for both causes. The supervisor starts the service again. After the second cause the new process serves: the unit is whole in the log or absent, as after a crash of the process, and a new engine reads the head and goes on. After the first the next start fails with the same code until the store is repaired |
 
 So `haystack failure stage=database-wait code=clickhouse-unreachable error=ClickHouseWaitFailure
@@ -258,10 +306,17 @@ message="database-wait-timeout"` is this store's `… code=jdbc-08001 error=Jdbc
 No line carries the URL, a name, a password or a text of the server. `Main`'s `StartFailure.Known` takes the engine's
 names from `ClickHouseStart.known`.
 
-Two start failures are `code=internal` on both stores, as they were before a store could be selected, and are the
-owner's to decide (naming them changes PostgreSQL's lines): an invalid `retrieval.embedding` ends a start
-`haystack failure stage=config code=internal error=RetrievalError message="unexpected failure"`, because
-`StartFailure.Known` does not name `RetrievalError`; and a `database` section that breaks `JdbcConfig.validate` (a URL
+A refusal of the index or of the embedding client (`RetrievalError`) is named by its own code on both stores, since
+owner decision Q274; before, such a start ended `code=internal error=RetrievalError message="unexpected failure"`.
+An invalid `retrieval.embedding` ends `check-config` and a start
+`haystack failure stage=config code=config error=RetrievalError message="config"`, and a projection that the index
+refuses ends `serve` `haystack failure stage=projection code=conflict error=RetrievalError message="conflict"`
+(`code=invalid` for a projection beyond the index's bounds, more than 100 000 chunks of one item; `code=config` on
+PostgreSQL for retrieval tables that another version of the index laid out). The text of such a refusal is never
+printed: it may hold a value.
+
+One start failure is still `code=internal` on both stores, as it was before a store could be selected, and is the
+owner's to decide (naming it changes PostgreSQL's line): a `database` section that breaks `JdbcConfig.validate` (a URL
 with credentials, a limit out of range) ends `check-config` and a start
 `… stage=config code=internal error=IllegalArgumentException message="unexpected failure"`, where the same fault of
 the `clickhouse` section is `code=config`.

@@ -263,6 +263,29 @@ class StartupConfigTest extends munit.FunSuite {
     assertEquals(captured("serve", file(dir, set(valid(dir), "listenHost", Json.fromString("not a host"))).toString),
       (ExitCode.Error, "haystack failure stage=config code=config error=Fault message=\"invalid listen host\"\n", ""))
   } }
+  test("an invalid retrieval.embedding fails the config stage with the embedding client's own code, at check-config, migrate and serve and whichever store is selected, before any store is reached") { directory { dir =>
+    /** A complete embedding endpoint that fits the fixture's corpus policy and batch size; nothing listens at it. */
+    val embedding = Json.obj("operationUrl" -> Json.fromString("http://127.0.0.1:1/v1/embeddings"), "model" -> Json.fromString("synthetic-fixture"), "revision" -> Json.fromString("v1"),
+      "dimensions" -> Json.fromInt(3), "sendDimensions" -> Json.False, "documentPrefix" -> Json.fromString(""), "queryPrefix" -> Json.fromString(""), "normalization" -> Json.fromString("cosine"),
+      "credentialFile" -> Json.fromString(write(dir, "embedding.credential", "")), "deadlineMs" -> Json.fromInt(1000), "maxResponseBytes" -> Json.fromInt(65536), "maxBatch" -> Json.fromInt(16),
+      "maxInputBytes" -> Json.fromInt(8192), "maxRequestBytes" -> Json.fromInt(262144))
+    val stores = Vector("postgresql" -> valid(dir), "clickhouse" -> onClickHouse(valid(dir), unreachable(dir)))
+    stores.foreach { (store, json) =>
+      val path = file(dir, set(json, "retrieval/embedding", embedding))
+      assertEquals(Config.load(path).retrieval.embedding.map(_.space.dimensions), Some(3), store)
+      assertEquals(captured("check-config", path.toString), (ExitCode.Success, "", ""), store)
+    }
+    Vector("operationUrl" -> Json.fromString("not a url"), "operationUrl" -> Json.fromString("ftp://127.0.0.1/v1/embeddings"), "operationUrl" -> Json.fromString("http://user@127.0.0.1:1/v1/embeddings"),
+      "model" -> Json.fromString(""), "revision" -> Json.fromString(""), "dimensions" -> Json.fromInt(0), "dimensions" -> Json.fromInt(4001), "normalization" -> Json.fromString("euclidean"),
+      "credentialFile" -> Json.fromString(""), "maxResponseBytes" -> Json.fromInt(0), "maxBatch" -> Json.fromInt(1025), "maxInputBytes" -> Json.fromInt(0), "maxRequestBytes" -> Json.fromInt(0)).foreach { (member, value) =>
+      stores.foreach { (store, json) =>
+        val path = file(dir, set(set(json, "retrieval/embedding", embedding), "retrieval/embedding/" + member, value))
+        Vector("check-config", "migrate", "serve").foreach { command =>
+          assertEquals(captured(command, path.toString), (ExitCode.Error, "haystack failure stage=config code=config error=RetrievalError message=\"config\"\n", ""), s"$store $command $member ${value.noSpaces}")
+        }
+      }
+    }
+  } }
   test("serve on an occupied listen port, or a listen host it cannot resolve, prints the bind stage's line once") { directory { dir => freshDatabase { url =>
     Using.resource(new java.net.ServerSocket(0, 1, java.net.InetAddress.getByName("127.0.0.1"))) { occupied =>
       val port = occupied.getLocalPort
