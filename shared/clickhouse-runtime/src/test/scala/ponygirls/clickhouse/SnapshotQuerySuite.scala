@@ -169,4 +169,53 @@ final class SnapshotQuerySuite extends ServerSuite {
     val Payload.Tables(List(external)) = statement.payload: @unchecked
     assertEquals((external.name, external.structure, new String(external.lines, java.nio.charset.StandardCharsets.UTF_8).linesIterator.size), ("snapshot_own_0", Rows.OverlayStructure, 2))
   }
+
+  store.test("a declared table of several prefixes is one table, read by one statement: the rows under any of its prefixes, each once, with the unit's own rows") { db =>
+    val wire = new RecordingWire(db.wire())
+    val listing = "SELECT key, n1 FROM jobs ORDER BY key"
+    def list(unit: ReadView, table: SnapshotTable): Vector[(String, Long)] = unit.select(SnapshotQuery(listing, List(table), Nil))(row => row.text("key") -> row.whole("n1"))
+    // Two prefixes, one of them inside the other, and one that no key has.
+    val several = SnapshotTable.under("jobs", "job", List("t/", "u/", "t/2", "none/"))
+    run(Engines.over(db, Engines.Units, wire, Pace.system).use { engine =>
+      for {
+        _ <- seed(engine)
+        _ <- engine.write(_.put(job("v/6", "queued", 6, 10, "x")))
+        read <- engine.read { unit =>
+          val sent = wire.requests.size
+          (list(unit, several), wire.requests.size - sent, list(unit, SnapshotTable("jobs", "job", "t/")) ++ list(unit, SnapshotTable("jobs", "job", "u/")), list(unit, Jobs).map(_._1))
+        }
+        own <- engine.write { unit => unit.put(job("u/7", "queued", 8, 10, "x")); unit.delete("job", "t/2"); unit.put(job("w/8", "queued", 2, 10, "x")); list(unit, several) }
+      } yield {
+        assertEquals(read, (Vector("t/1" -> 1L, "t/2" -> 3L, "t/4" -> 7L, "u/5" -> 4L), 1, Vector("t/1" -> 1L, "t/2" -> 3L, "t/4" -> 7L, "u/5" -> 4L), Vector("t/1", "t/2", "t/4", "u/5", "v/6")))
+        assertEquals(own, Vector("t/1" -> 1L, "t/4" -> 7L, "u/5" -> 4L, "u/7" -> 8L))
+        assertEquals(several, SnapshotTable("jobs", "job", "t/", List("u/", "t/2", "none/")))
+        intercept[IllegalArgumentException](SnapshotTable.under("jobs", "job", Nil))
+        intercept[IllegalArgumentException](SnapshotQuery(listing, List(SnapshotTable.under("jobs", "job", List.fill(129)("p/"))), Nil).validate())
+      }
+    })
+  }
+
+  // Real time against the server's clock: the statement's bound is the adapter's, given short with the statement.
+  store.test("a statement with a time bound of its own is ended by the server at that bound and not before, and fails unit-too-long: the unit does not commit; within its bound it answers") { db =>
+    // A scan without an end, in a scalar subquery of a statement that reads its declared table.
+    val endless = "SELECT (SELECT count() FROM system.numbers WHERE sipHash64(number) = 1) AS found, count() AS jobs FROM jobs"
+    val counted = SnapshotQuery("SELECT count() AS jobs FROM jobs", List(Jobs), Nil, Some(1.second))
+    run(Engines.engine(db, Engines.Units).use { engine =>
+      for {
+        _ <- seed(engine)
+        within <- engine.read(_.select(counted)(_.whole("jobs")))
+        started <- IO.monotonic
+        ended <- Engines.code(engine.write { unit =>
+          try unit.select(SnapshotQuery(endless, List(Jobs), Nil, Some(1.second)))(_.whole("jobs")) catch { case scala.util.control.NonFatal(_) => Vector.empty }
+          unit.put(job("t/9", "queued", 1, 1, "x"))
+        })
+        took <- IO.monotonic.map(_ - started)
+        after <- engine.read(unit => (unit.head, unit.get("job", "t/9")))
+      } yield {
+        assertEquals((within, ended, after), (Vector(4L), Left("unit-too-long"), (2L, None)))
+        assert(took >= 1.second, s"ended after $took, before its bound")
+        List(0.seconds, 1500.micros, 2.hours).foreach(bound => intercept[IllegalArgumentException](counted.copy(within = Some(bound)).validate()))
+      }
+    })
+  }
 }

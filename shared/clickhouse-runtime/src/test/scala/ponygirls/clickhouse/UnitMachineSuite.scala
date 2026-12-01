@@ -854,4 +854,25 @@ final class UnitMachineSuite extends munit.FunSuite {
     }, Right(5))
     ended(b)
   }
+
+  test("a statement's own time bound travels as its max_execution_time, once, and only its end at that bound is the unit's unit-too-long; a table of several prefixes is one term for each") {
+    val counted = SnapshotQuery("SELECT count() AS n FROM items", List(SnapshotTable.under("items", "item", List("p/", "q/")), SnapshotTable("heads", "head", "h/")), Nil)
+    def read(query: SnapshotQuery, reply: Reply): (Bench, Either[String, Vector[Long]]) = {
+      val b = bench()
+      b.script.step { case Sent.Open => opened(3, Stamp0) }.step { case Sent.Other(_) => reply }
+      b -> (try Right(b.reader.run(_.select(query.copy(text = query.text + " WHERE key NOT IN (SELECT key FROM heads)"))(_.whole("n")))) catch { case scala.util.control.NonFatal(error) => Left(Engines.storeCode(error).get) })
+    }
+    val (plain, answered) = read(counted, rows("""{"n":"2"}"""))
+    val (bounded, timedOut) = read(counted.copy(within = Some(1500.millis)), failed(408, Statements.TimedOut))
+    assertEquals((answered, timedOut), (Right(Vector(2L)), Left("unit-too-long")))
+    // Without a bound of its own the statement has the engine's, and its end there is the store's failure, as before; so is any other failure of a bounded one.
+    assertEquals((read(counted, failed(408, Statements.TimedOut))._2, read(counted.copy(within = Some(1.second)), failed(500, 241))._2), (Left("store-unavailable"), Left("store-unavailable")))
+    def settings(bench: Bench): List[(String, String)] = bench.script.requests.last.query.filter((name, _) => name == "max_execution_time" || name == "readonly" || name.startsWith("param_"))
+    assertEquals(settings(plain), List("max_execution_time" -> "20", "readonly" -> "2", "param_snapshot_kind_0" -> "item", "param_snapshot_prefix_0" -> "p/", "param_snapshot_prefix_0_1" -> "q/",
+      "param_snapshot_kind_1" -> "head", "param_snapshot_prefix_1" -> "h/", "param_snapshot_head" -> "3", "param_snapshot_deadline" -> (Stamp0 + 60000).toString))
+    assertEquals(settings(bounded).take(2), List("readonly" -> "2", "max_execution_time" -> "1.500"))
+    val text = new String(plain.script.requests.last.body, java.nio.charset.StandardCharsets.UTF_8)
+    assert(text.contains("WHERE kind = {snapshot_kind_0:String} AND (startsWith(key, {snapshot_prefix_0:String}) OR startsWith(key, {snapshot_prefix_0_1:String})) AND seq <= {snapshot_head:UInt64}"), text)
+    assert(text.contains("WHERE kind = {snapshot_kind_1:String} AND startsWith(key, {snapshot_prefix_1:String}) AND seq <= {snapshot_head:UInt64}"), text)
+  }
 }
