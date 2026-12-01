@@ -500,11 +500,12 @@ final class ChatService(
   /** One retention pass through the background admission: each room in units of work of its own, under the room's
     * exclusion. Active participants not seen within the room's retention are marked as left; then messages older than
     * the retention and participants that left before it are deleted, in as many units as the store needs
-    * ([[blabber.storage.ChatTransaction.expire]]). A unit the store refuses for another writer is made again at once
-    * ([[StoreFailures.repeated]]); a room whose unit the store still refuses, or refuses as too long or too large, is
-    * left to the next pass, and the pass goes on with the next room. Any other failure of the store ends the pass. */
+    * ([[blabber.storage.ChatTransaction.expire]]). A unit the store refuses for another writer, the read of the room
+    * ids too, is made again at once ([[StoreFailures.repeated]]); a room whose unit the store still refuses, or refuses
+    * as too long or too large, is left to the next pass, and the pass goes on with the next room. Any other failure of
+    * the store ends the pass. */
   def sweepRooms: IO[Swept] = clock.flatMap { now =>
-    IO(limiter.prune(now)) *> background.read(_.roomIds).flatMap(_.traverse(sweepRoom(_, now)))
+    IO(limiter.prune(now)) *> StoreFailures.repeated(background.read(_.roomIds)).flatMap(_.traverse(sweepRoom(_, now)))
       .map(rooms => Swept(rooms.map(_.expired).foldLeft(Expired.none)(_ + _), rooms.flatMap(_.left)))
   }
   /** What a pass deleted and marked. */
